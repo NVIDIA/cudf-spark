@@ -682,7 +682,6 @@ def test_parquet_variant_pass_through_filter_project(spark_tmp_path):
 
 
 @incompat
-@allow_non_gpu('And', 'IsNotNull', 'GreaterThan')
 @pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
 def test_parquet_variant_try_get_direct_filter(spark_tmp_path):
     data_path = spark_tmp_path + '/VARIANT_FILTER_PARQUET'
@@ -1497,3 +1496,84 @@ def test_variant_try_get_json_event_on_gpu(spark_tmp_path, tz):
         do_it, exist_classes='GpuProjectExec,GpuVariantGet', conf=_timestamp_conf(tz),
         require_non_empty=True,
         gpu_plan_assertion=lambda cpu, gpu: _assert_variant_bridge(gpu, False))
+
+
+@incompat
+@ignore_order(local=True)
+@pytest.mark.parametrize('query', ['predicate', 'is_not_null', 'is_null', 'project', 'nested'])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_null_checks_run_on_gpu(spark_tmp_path, query):
+    # A comparison on a Variant field makes Spark add isnotnull(v) to the filter. IS NULL and
+    # IS NOT NULL check only the row's own validity, so they run on the GPU rather than through
+    # the CPU bridge, which this test does not allow. An encoded Variant null is not a SQL null.
+    data_path = spark_tmp_path + '/VARIANT_NULL_CHECK_PARQUET'
+
+    def write(spark):
+        spark.sql("""
+          SELECT id, v,
+                 IF(id % 5 = 0, NULL, named_struct('v', v)) AS s,
+                 IF(id % 7 = 0, NULL, array(v)) AS a,
+                 IF(id % 11 = 0, NULL, map('k', v)) AS m
+          FROM (SELECT id, CASE WHEN id % 4 = 0 THEN CAST(NULL AS VARIANT)
+                                WHEN id % 4 = 1 THEN parse_json('null')
+                                WHEN id % 3 = 0 THEN parse_json('{"b": 1}')
+                                ELSE parse_json(format_string('{"a": %d}', id)) END AS v
+                FROM range(200))
+        """).repartition(2).write.mode('overwrite').parquet(data_path)
+
+    _with_cpu_variant_session(write)
+
+    def do_it(spark):
+        df = spark.read.parquet(data_path)
+        if query == 'predicate':
+            return df.filter("try_variant_get(v, '$.a', 'int') > 50").selectExpr(
+                'id', "try_variant_get(v, '$.a', 'int') AS a")
+        if query == 'is_not_null':
+            return df.filter('v IS NOT NULL').selectExpr(
+                'id', "try_variant_get(v, '$.a', 'int') AS a")
+        if query == 'is_null':
+            return df.filter('v IS NULL').selectExpr('id')
+        if query == 'project':
+            return df.selectExpr('id', 'v IS NULL AS n', 'v IS NOT NULL AS nn')
+        # s.v is null both where v is null and where s itself is null.
+        return df.selectExpr('id', 's IS NULL AS sn', 's IS NOT NULL AS snn',
+                             's.v IS NULL AS svn', 's.v IS NOT NULL AS svnn',
+                             'a IS NULL AS an', 'a IS NOT NULL AS ann',
+                             'm IS NULL AS mn', 'm IS NOT NULL AS mnn')
+
+    exist = {'predicate': 'GpuFilterExec,GpuIsNotNull',
+             'is_not_null': 'GpuFilterExec,GpuIsNotNull',
+             'is_null': 'GpuFilterExec,GpuIsNull'}.get(
+                 query, 'GpuProjectExec,GpuIsNull,GpuIsNotNull')
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes=exist, conf=_variant_parquet_conf, require_non_empty=True)
+
+
+@incompat
+@ignore_order(local=True)
+@allow_non_gpu('BroadcastHashJoinExec', 'BroadcastExchangeExec', 'ColumnarToRowExec')
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_null_checks_on_outer_join_nulls(spark_tmp_path):
+    # Joins do not support Variant on the GPU, so the join runs on the CPU. The null checks above
+    # it run on the GPU and see both stored nulls and nulls that the join adds.
+    data_path = spark_tmp_path + '/VARIANT_NULL_CHECK_JOIN_PARQUET'
+
+    def write(spark):
+        spark.sql("""
+          SELECT id, IF(id % 4 = 0, CAST(NULL AS VARIANT),
+                        parse_json(format_string('{"a": %d}', id))) AS v
+          FROM range(100)
+        """).write.mode('overwrite').parquet(data_path)
+
+    _with_cpu_variant_session(write)
+
+    def do_it(spark):
+        df = spark.read.parquet(data_path)
+        left = df.selectExpr('id AS lid')
+        right = df.filter('id % 3 = 0').selectExpr('id AS rid', 'v')
+        return left.join(right, left.lid == right.rid, 'left').selectExpr(
+            'lid', 'rid', 'v IS NULL AS n', 'v IS NOT NULL AS nn')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuIsNull,GpuIsNotNull', conf=_variant_parquet_conf,
+        require_non_empty=True)
