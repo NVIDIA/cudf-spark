@@ -13,7 +13,7 @@ Hive text tables, DSv2 file scans (Parquet, ORC, CSV, JSON, Avro), and Iceberg b
 | `spark.rapids.sql.history.metrics.provider` | `none` | any other value enables history-backed planning |
 | `spark.rapids.sql.history.planningTimeoutMillis` | 100 | budget for one history lookup while planning |
 | `spark.rapids.sql.history.declareTimeoutMillis` | 5000 | budget for declaring each metric family to the store |
-| `spark.rapids.sql.history.scanSplit.enabled` | `false` | `true` turns on the scan split heuristic when a provider is set |
+| `spark.rapids.sql.history.scanSplit.mode` | `off` | when a provider is set: `record` records ratios and keeps static splits (the driver log shows the split history would give); `apply` also sizes splits from history |
 | `spark.rapids.sql.history.scanSplit.aggregate` | `latest` | how the readings that a scan finds are combined: `latest` (the newest reading, a bounded read), `mean`, `min`, `max` (the largest ratio gives the smallest split) or `consistent` (the mean when the readings are within 3x of each other, else Spark's split) |
 | `spark.rapids.sql.history.scanSplit.maxAgeDays` | 7 | how old a ratio may be; lookup only, capped at the store's 14 day retention |
 | `spark.rapids.sql.history.scanSplit.minBytes` | 64 MiB | lower bound of a learned split |
@@ -98,7 +98,7 @@ extract what the two have in common, rather than to guess it now.
    changed, because stored observations are keyed by the id. A clash between two families makes
    building the catalog fail, which leaves history off.
 2. Write the heuristic as `ScanSplitHeuristic` is written (key, static decision, formula, bounds,
-   observation, and `enabled`, which reads its own `spark.rapids.sql.history.<name>.enabled`
-   switch) as a singleton over `MetricStores.current()`, and add it to the list in
+   observation, and `enabled`, which reads its own `spark.rapids.sql.history.<name>.mode`) as
+   a singleton over `MetricStores.current()`, and add it to the list in
    `HistoryHeuristics`, whose lifecycle is typed to `ScanSplitHeuristic` today.
 3. Call `decide` and `register` from the planning site.

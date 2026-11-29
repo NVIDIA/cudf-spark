@@ -55,7 +55,7 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with BeforeAndAfterAll
       .set("spark.rapids.sql.history.metrics.provider", "local")
       .set("spark.rapids.sql.history.metrics.local.path",
         new java.io.File(dir, "history.db").getAbsolutePath)
-      .set("spark.rapids.sql.history.scanSplit.enabled", "true")
+      .set("spark.rapids.sql.history.scanSplit.mode", "apply")
       // The test tables are small; let history size them.
       .set("spark.rapids.sql.history.scanSplit.minBytes", "16k")
     spark = SparkSession.builder().config(conf).getOrCreate()

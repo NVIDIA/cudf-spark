@@ -23,7 +23,7 @@ import scala.collection.JavaConverters._
 
 import com.nvidia.spark.history.{DimMatch, DimValue, LookupResponse, MetricStore, MetricStores,
   Observation, Reading, SchemaStatus, Status}
-import com.nvidia.spark.rapids.LocalGpuMetric
+import com.nvidia.spark.rapids.{LocalGpuMetric, RapidsConf}
 import com.nvidia.spark.rapids.shims.PartitionedFileUtilsShim
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -277,6 +277,28 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
       (GiB / 2.25).toLong)
     // latest keeps the closest tier: its newest reading, 4.
     assert(decide(heuristic(store)) == 256 * MiB)
+  }
+
+  test("record mode keeps Spark's split and still records the ratio") {
+    val store = storeWith(4.0 -> (now - 1000))
+    val h = new ScanSplitHeuristic(() => store)
+    h.enable(policy.copy(recordOnly = true))
+    assert(decide(h) == Static)
+    val before = store.stored.size
+    h.recordAll(scanContext(decoded = 400 * MiB))
+    assert(store.stored.size == before + 1 && store.stored.last.value() == 4.0)
+  }
+
+  test("mode: off, record or apply, in any case; only record keeps every static split") {
+    def conf(mode: String) =
+      new RapidsConf(Map("spark.rapids.sql.history.scanSplit.mode" -> mode))
+    val modes = Seq("off", "Record", "APPLY")
+    val h = new ScanSplitHeuristic(() => new FakeMetricStore)
+    assert(new RapidsConf(Map.empty[String, String]).historyScanSplitMode == ScanSplitMode.Off)
+    assert(modes.map(m => h.enabled(conf(m))) == Seq(false, true, true))
+    assert(modes.map(m => HistoryHeuristics.policy(conf(m)).recordOnly) ==
+      Seq(false, true, false))
+    assertThrows[IllegalArgumentException](conf("true").historyScanSplitMode)
   }
 
   test("disabled heuristic never touches the store") {

@@ -29,12 +29,16 @@ import com.nvidia.spark.rapids.HistoryMetricsManager
 import org.apache.spark.internal.Logging
 
 /**
- * Time budgets for store calls.
+ * Time budgets for store calls, and whether decisions are applied.
  *
  * @param planningTimeout budget for one lookup on the planning path
  * @param declareTimeout budget for each family's one declaration per store
+ * @param recordOnly record observations, but keep every static decision
  */
-case class HistoryPolicy(planningTimeout: Duration, declareTimeout: Duration)
+case class HistoryPolicy(
+    planningTimeout: Duration,
+    declareTimeout: Duration,
+    recordOnly: Boolean = false)
 
 /**
  * One metric family over the installed `MetricStore`: declare, record, look up readings.

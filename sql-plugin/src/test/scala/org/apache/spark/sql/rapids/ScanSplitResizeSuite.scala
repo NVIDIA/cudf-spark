@@ -138,22 +138,42 @@ class ScanSplitResizeSuite extends AnyFunSuite {
     }
   }
 
+  /** Runs `body` with a ratio of 1e7 recorded for the scan of `out`, history on. */
+  private def withRecordedRatio(spark: SparkSession, out: Path, schema: StructType,
+      recordOnly: Boolean)(body: InMemoryFileIndex => Unit): Unit = {
+    val store = new FakeMetricStore
+    store.declare(Collections.singletonList(ScanExpansionRatio.schema), Duration.ofSeconds(1))
+    val index = newIndex(spark, out)
+    // What the scan itself derives: its plan, no literals, and the bucket of its listed bytes.
+    val key = PlanKey.forFileScan(None, index.rootPaths, schema, Seq.empty, Seq.empty).get
+    val listed = index.listFiles(Nil, Nil).flatMap(_.files.map(_.getLen)).sum
+    // 1 GiB target batch / 1e7 = 107 bytes, above the configured 100 byte floor.
+    store.record(new Observation(ScanExpansionRatio.metric,
+      ScanHistoryKey.of(key, listed).get.dimensions.asJava, 1e7,
+      System.currentTimeMillis() - 1000))
+    val registration = MetricStores.install(store)
+    ScanSplitHeuristic.instance.enable(
+      HistoryPolicy(Duration.ofMillis(100), Duration.ofSeconds(5), recordOnly))
+    try {
+      body(index)
+    } finally {
+      ScanSplitHeuristic.instance.disable()
+      registration.close()
+    }
+  }
+
+  test("in record mode a recorded ratio leaves the partitions Spark's own") {
+    withScans() { (spark, out, schema) =>
+      withRecordedRatio(spark, out, schema, recordOnly = true) { index =>
+        assert(plan(new HistoryParquetScan(spark, index, schema)) ==
+          plan(newSparkScan(spark, out, schema)))
+      }
+    }
+  }
+
   test("a recorded ratio cuts the files at the learned split") {
     withScans() { (spark, out, schema) =>
-      val store = new FakeMetricStore
-      store.declare(Collections.singletonList(ScanExpansionRatio.schema), Duration.ofSeconds(1))
-      val index = newIndex(spark, out)
-      // What the scan itself derives: its plan, no literals, and the bucket of its listed bytes.
-      val key = PlanKey.forFileScan(None, index.rootPaths, schema, Seq.empty, Seq.empty).get
-      val listed = index.listFiles(Nil, Nil).flatMap(_.files.map(_.getLen)).sum
-      // 1 GiB target batch / 1e7 = 107 bytes, above the configured 100 byte floor.
-      store.record(new Observation(ScanExpansionRatio.metric,
-        ScanHistoryKey.of(key, listed).get.dimensions.asJava, 1e7,
-        System.currentTimeMillis() - 1000))
-      val registration = MetricStores.install(store)
-      ScanSplitHeuristic.instance.enable(
-        HistoryPolicy(Duration.ofMillis(100), Duration.ofSeconds(5)))
-      try {
+      withRecordedRatio(spark, out, schema, recordOnly = false) { index =>
         val sparkPlan = plan(newSparkScan(spark, out, schema))
         val ours = plan(new HistoryParquetScan(spark, index, schema))
         val chunks = ours.flatMap(_._2)
@@ -161,9 +181,6 @@ class ScanSplitResizeSuite extends AnyFunSuite {
         assert(chunks.map(_._3).sum == sparkPlan.flatMap(_._2).map(_._3).sum, "all bytes planned")
         assert(chunks.size > sparkPlan.flatMap(_._2).size, "smaller split means more chunks")
         assert(ours.map(_._1) == ours.indices, "partition indexes are 0..n-1")
-      } finally {
-        ScanSplitHeuristic.instance.disable()
-        registration.close()
       }
     }
   }

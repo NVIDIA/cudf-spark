@@ -189,11 +189,14 @@ object HistoryHeuristics {
 
   /** At driver plugin init. */
   def start(sc: SparkContext, conf: RapidsConf): Unit =
-    lifecycle.start(conf.historyMetricsProvider,
-      HistoryPolicy(Duration.ofMillis(conf.historyPlanningTimeoutMs),
-        Duration.ofMillis(conf.historyDeclareTimeoutMs)),
-      sc.addSparkListener,
+    lifecycle.start(conf.historyMetricsProvider, policy(conf), sc.addSparkListener,
       _.enabled(conf))
+
+  /** The policy `conf` sets. */
+  private[perf] def policy(conf: RapidsConf): HistoryPolicy =
+    HistoryPolicy(Duration.ofMillis(conf.historyPlanningTimeoutMs),
+      Duration.ofMillis(conf.historyDeclareTimeoutMs),
+      recordOnly = conf.historyScanSplitMode == ScanSplitMode.Record)
 
   /** The catalog to open the history provider with. */
   def catalog: HistoryMetricCatalog = lifecycle.catalog

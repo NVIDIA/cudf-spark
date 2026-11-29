@@ -194,6 +194,14 @@ object ScanContext {
       drainReads = drainReads)
 }
 
+/** The values of `spark.rapids.sql.history.scanSplit.mode`. */
+object ScanSplitMode {
+  val Off: String = "off"
+  val Record: String = "record"
+  val Apply: String = "apply"
+  val all: Set[String] = Set(Off, Record, Apply)
+}
+
 /** Sizes a scan's split from the decode-expansion ratio of earlier scans that read the same. */
 class ScanSplitHeuristic(store: () => MetricStore) extends Logging {
 
@@ -203,7 +211,7 @@ class ScanSplitHeuristic(store: () => MetricStore) extends Logging {
    * Whether this is switched on in `conf`. Read once at driver plugin init, and only consulted
    * when a history provider is requested.
    */
-  def enabled(conf: RapidsConf): Boolean = conf.historyScanSplitEnabled
+  def enabled(conf: RapidsConf): Boolean = conf.historyScanSplitMode != ScanSplitMode.Off
 
   /** The families this reads and writes. */
   def metrics: Seq[HistoryMetric] = Seq(ScanExpansionRatio)
@@ -296,14 +304,20 @@ class ScanSplitHeuristic(store: () => MetricStore) extends Logging {
         case Some(historyKey) =>
           val ctx = context(historyKey)
           val decided = decide(ctx, nowMs)
-          if (decided == sparkMaxSplitBytes) {
+          if (active.exists(_.recordOnly)) {
             logInfo(s"scan.split: ${describe(historyKey)} listed=${ctx.listedBytes} " +
-              "-> spark default")
+              s"-> record only, would split=$decided bytes")
+            sparkMaxSplitBytes
           } else {
-            logInfo(s"scan.split: ${describe(historyKey)} listed=${ctx.listedBytes} " +
-              s"-> split=$decided bytes")
+            if (decided == sparkMaxSplitBytes) {
+              logInfo(s"scan.split: ${describe(historyKey)} listed=${ctx.listedBytes} " +
+                "-> spark default")
+            } else {
+              logInfo(s"scan.split: ${describe(historyKey)} listed=${ctx.listedBytes} " +
+                s"-> split=$decided bytes")
+            }
+            decided
           }
-          decided
         case None => sparkMaxSplitBytes
       }
     case _ => sparkMaxSplitBytes

@@ -431,14 +431,18 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.rapids.gpu.coreDump.pipePattern")
     .checkValue(v => v > 0, "History declare timeout must be positive")
     .createWithDefault(5000)
 
-  val HISTORY_SCAN_SPLIT_ENABLED = conf("spark.rapids.sql.history.scanSplit.enabled")
-    .doc("When a history metrics provider is set and this is true, sizes scan splits from the " +
-      "decode-expansion ratio recorded by earlier runs. Off by default. When false, scan " +
-      "splits keep their static size and no ratio is recorded.")
+  val HISTORY_SCAN_SPLIT_MODE = conf("spark.rapids.sql.history.scanSplit.mode")
+    .doc("What the scan split heuristic does when a history metrics provider is set: off, " +
+      "record or apply. off: scan splits keep their static size and no ratio is recorded. " +
+      "record: scan splits keep their static size, each scan's decode-expansion ratio is " +
+      "recorded, and the driver log shows the split history would give. apply: also sizes " +
+      "scan splits from the ratios recorded by earlier runs.")
     .sinceVersion(ConfVersionInfo.UNRELEASED_VERSION)
     .startupOnly()
-    .booleanConf
-    .createWithDefault(false)
+    .stringConf
+    .transform(_.toLowerCase(java.util.Locale.ROOT))
+    .checkValues(com.nvidia.spark.rapids.perf.ScanSplitMode.all)
+    .createWithDefault(com.nvidia.spark.rapids.perf.ScanSplitMode.Off)
 
   val HISTORY_SCAN_SPLIT_MAX_AGE_DAYS = conf("spark.rapids.sql.history.scanSplit.maxAgeDays")
     .doc("How old, in days, a recorded decode-expansion ratio may be and still size scan " +
