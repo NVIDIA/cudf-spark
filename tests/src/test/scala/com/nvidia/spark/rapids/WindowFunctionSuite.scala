@@ -16,6 +16,8 @@
 
 package com.nvidia.spark.rapids
 
+import com.nvidia.spark.rapids.window.GpuRunningWindowExec
+
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.expressions.{Window, WindowSpec}
 import org.apache.spark.sql.functions._
@@ -23,6 +25,32 @@ import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
 import org.apache.spark.sql.types.DecimalType
 
 class WindowFunctionSuite extends SparkQueryCompareTestSuite {
+  Seq((Long.MaxValue, 1L), (Long.MinValue, -1L)).foreach { case (initial, increment) =>
+    testBothCpuGpuExpectedException[Exception](
+      s"partitioned ANSI running sum overflows across batches: $initial + $increment",
+      error => Iterator.iterate(error: Throwable)(_.getCause).takeWhile(_ != null)
+        .exists(e => Option(e.getMessage).exists(_.toLowerCase.contains("overflow"))),
+      spark => spark.range(0L, 10001L, 1L, 1).selectExpr(
+        "id",
+        "CASE WHEN id < 10000 THEN 0 ELSE 1 END AS p",
+        s"CASE id WHEN 0 THEN CAST('$initial' AS BIGINT) " +
+          s"WHEN 9999 THEN CAST('$increment' AS BIGINT) ELSE 0L END AS x"),
+      conf = new SparkConf()
+        .set("spark.sql.ansi.enabled", "true")
+        .set("spark.sql.adaptive.enabled", "false")
+        .set("spark.rapids.sql.batchSizeBytes", "64k"),
+      repart = 0) { df =>
+      val result = df.selectExpr("id",
+        "SUM(x) OVER (PARTITION BY p ORDER BY id ROWS UNBOUNDED PRECEDING) AS running")
+        .filter("id = 9999")
+      if (df.sparkSession.conf.get("spark.rapids.sql.enabled").toBoolean) {
+        assert(result.queryExecution.executedPlan.find(
+          _.isInstanceOf[GpuRunningWindowExec]).isDefined)
+      }
+      result
+    }
+  }
+
   // The logical plan optimizer in Spark 3.0.x is non-deterministic when planning windows
   // over the same range, so avoid trying to compare canonicalized plans on Spark 3.0.x
   private val skipRangeCanon = cmpSparkVersion(3, 1, 1) < 0
