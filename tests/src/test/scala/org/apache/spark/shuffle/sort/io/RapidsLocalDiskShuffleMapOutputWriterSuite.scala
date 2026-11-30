@@ -19,10 +19,14 @@ package org.apache.spark.shuffle.sort.io
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.file.Files
+import java.util.Arrays
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import com.nvidia.spark.rapids.ShimLoader
 import org.mockito.ArgumentMatchers.{any, anyInt, anyLong, eq => meq}
-import org.mockito.Mockito.{never, verify, when}
+import org.mockito.Mockito.{doAnswer, never, verify, when}
+import org.mockito.invocation.InvocationOnMock
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar
 
@@ -163,5 +167,83 @@ class RapidsLocalDiskShuffleMapOutputWriterSuite extends AnyFunSuite with Mockit
       writer.abort(null)
       directory.delete()
     }
+  }
+
+  test("abort() waits for an in-flight commitAllPartitions() without deleting temp data") {
+    val directory = Files.createTempDirectory("shuffle-commit-before-abort-").toFile
+    val blockResolver = mock[IndexShuffleBlockResolver]
+    when(blockResolver.getDataFile(1, 6L)).thenReturn(new File(directory, "shuffle.data"))
+
+    val payload = Array[Byte](11, 22, 33, 44)
+    val insideResolver = new CountDownLatch(1)
+    val releaseResolver = new CountDownLatch(1)
+    val observedBytes = new AtomicReference[Array[Byte]](null)
+    val commitError = new AtomicReference[Throwable](null)
+    val abortError = new AtomicReference[Throwable](null)
+    val abortFinished = new AtomicBoolean(false)
+
+    doAnswer((invocation: InvocationOnMock) => {
+      val dataTmp = invocation.getArgument[File](4)
+      insideResolver.countDown()
+      assert(releaseResolver.await(5, TimeUnit.SECONDS))
+      observedBytes.set(Files.readAllBytes(dataTmp.toPath))
+      null
+    }).when(blockResolver).writeMetadataFileAndCommit(
+      anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]())
+
+    val writer = new RapidsLocalDiskShuffleMapOutputWriter(
+      1, 6L, 2, blockResolver, new SparkConf(false))
+    writer.setForceFileOnlyMode()
+
+    val partWriter = writer.getPartitionWriter(0)
+    val stream = partWriter.openStream()
+    stream.write(payload, 0, payload.length)
+    stream.close()
+
+    val commitThread = new Thread(() => {
+      try {
+        writer.commitAllPartitions(Array.emptyLongArray)
+      } catch {
+        case t: Throwable => commitError.set(t)
+      }
+    }, "disk-commit-wins-committer")
+    val abortThread = new Thread(() => {
+      try {
+        writer.abort(null)
+      } catch {
+        case t: Throwable => abortError.set(t)
+      } finally {
+        abortFinished.set(true)
+      }
+    }, "disk-commit-wins-aborter")
+
+    try {
+      commitThread.start()
+      assert(insideResolver.await(5, TimeUnit.SECONDS),
+        "commit thread did not enter writeMetadataFileAndCommit")
+
+      abortThread.start()
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+      while (abortThread.getState != Thread.State.WAITING && System.nanoTime() < deadline) {
+        Thread.`yield`()
+      }
+      assert(abortThread.getState == Thread.State.WAITING,
+        s"abort() should wait while commitAllPartitions() is active, state=${abortThread.getState}")
+      assert(!abortFinished.get(), "abort() must not finish while commit is in resolver")
+    } finally {
+      releaseResolver.countDown()
+      commitThread.join(5000)
+      abortThread.join(5000)
+      writer.abort(null)
+      Option(directory.listFiles()).foreach(_.foreach(_.delete()))
+      directory.delete()
+    }
+
+    assert(!commitThread.isAlive, "commit thread did not finish")
+    assert(!abortThread.isAlive, "abort thread did not finish")
+    assert(commitError.get() == null, s"commit failed: ${commitError.get()}")
+    assert(abortError.get() == null, s"abort failed: ${abortError.get()}")
+    assert(Arrays.equals(observedBytes.get(), payload),
+      "temp data file was modified or deleted before resolver completed")
   }
 }
