@@ -335,7 +335,7 @@ case class RowCountOnlyMergeResult(rowCount: Int) extends CoalescedHostResult {
 
   override def getDataSize: Long = 0
 
-  override def close(): Unit = {}
+  override def close(): Unit = { /* Holds only a row count; no buffers to close */ }
 }
 
 class KudoTableOperator(kudo: Option[KudoSerializer])
@@ -869,7 +869,7 @@ abstract class GpuMetricIteratorBase[T](
     val inputBatch = GpuMetric.ns(readTimeMetric, opTimeMetric) {
       iter.next()
     }
-    GpuMetric.ns(opTimeMetric) {
+    opTimeMetric.ns {
       NvtxRegistry.SHUFFLE_CONCAT_LOAD_BATCH {
         val batch = convertToOutputBatch(inputBatch)
         outputBatchesMetric += 1
