@@ -1509,4 +1509,169 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       s"expected newly created map output writer to be aborted once, got ${abortCount.get()}")
     assert(writer.getBytesInFlight == 0L)
   }
+
+  private def readManagedBufferBytes(buf: ManagedBuffer): Array[Byte] = {
+    val in = buf.createInputStream()
+    try {
+      val out = new ByteArrayOutputStream()
+      val tmp = new Array[Byte](4096)
+      var n = in.read(tmp)
+      while (n != -1) {
+        out.write(tmp, 0, n)
+        n = in.read(tmp)
+      }
+      out.toByteArray
+    } finally {
+      in.close()
+      buf.release()
+    }
+  }
+
+  test("skip-merge: stop(false) before catalog publish aborts handles without stale entries") {
+    useUncompressedShuffleOutput()
+    withSkipMergeCatalog { catalog =>
+      catalog.registerShuffle(0)
+      try {
+        val reachedBeforePublish = new CountDownLatch(1)
+        val releaseBeforePublish = new CountDownLatch(1)
+        val writeError = new AtomicReference[Throwable](null)
+        val writeFatal = new AtomicReference[Throwable](null)
+
+        val writer = new RapidsShuffleThreadedWriter[Int, ColumnarBatch](
+          blockManager, shuffleHandle, 0L, conf,
+          new ThreadSafeShuffleWriteMetricsReporter(taskContext.taskMetrics().shuffleWriteMetrics),
+          1024 * 1024, shuffleExecutorComponents, numWriterThreads) {
+          override private[rapids] def beforeCatalogPublish(): Unit = {
+            reachedBeforePublish.countDown()
+            assert(releaseBeforePublish.await(5, TimeUnit.SECONDS))
+          }
+        }
+
+        val writeThread = new Thread(() => {
+          try {
+            writer.write(createTestRecords(Iterator(0, 1, 2)))
+          } catch {
+            case NonFatal(e) => writeError.set(e)
+            case t: Throwable =>
+              writeFatal.set(t)
+              throw t
+          }
+        }, "catalog-abort-before-publish-writer")
+
+        try {
+          writeThread.start()
+          assert(reachedBeforePublish.await(5, TimeUnit.SECONDS),
+            "writer did not reach beforeCatalogPublish hook")
+          assert(writer.stop(false).isEmpty)
+        } finally {
+          releaseBeforePublish.countDown()
+          try { writer.stop(false) } catch { case _: Exception => }
+          writeThread.join(5000)
+        }
+
+        assert(!writeThread.isAlive, "write thread did not exit")
+        assert(writeFatal.get() == null, s"unexpected fatal error: ${writeFatal.get()}")
+        assert(writeError.get().isInstanceOf[IOException],
+          s"expected IOException when stop(false) won before publish, got ${writeError.get()}")
+        assert((0 until 7).forall(r => !catalog.hasData(ShuffleBlockId(0, 0L, r))),
+          "aborted attempt must not leave stale entries in catalog")
+
+        // A retry for the same mapId publishes cleanly and serves intact bytes to reducers.
+        val retryWriter = createWriter()
+        retryWriter.write(createTestRecords(Iterator(0, 1, 2)))
+        assert(retryWriter.stop(true).isDefined)
+        Seq(0, 1, 2).foreach { r =>
+          val data = readManagedBufferBytes(
+            catalog.getMergedBuffer(ShuffleBlockId(0, 0L, r)))
+          assert(data.nonEmpty, s"partition $r data should be readable after retry")
+        }
+      } finally {
+        catalog.unregisterShuffle(0)
+      }
+    }
+  }
+
+  test("skip-merge: stop(false) after catalog publish leaves published handles readable") {
+    useUncompressedShuffleOutput()
+    withSkipMergeCatalog { catalog =>
+      // Capture expected bytes from a baseline un-stopped write on shuffle 0, mapId 0.
+      catalog.registerShuffle(0)
+      val expectedByPartition = try {
+        val baselineWriter = createWriter()
+        baselineWriter.write(createTestRecords(Iterator(0, 1, 2)))
+        assert(baselineWriter.stop(true).isDefined)
+        Seq(0, 1, 2).map { r =>
+          r -> readManagedBufferBytes(catalog.getMergedBuffer(ShuffleBlockId(0, 0L, r)))
+        }.toMap
+      } finally {
+        catalog.unregisterShuffle(0)
+      }
+
+      catalog.registerShuffle(0)
+      try {
+        val reachedAfterPublish = new CountDownLatch(1)
+        val releaseAfterPublish = new CountDownLatch(1)
+        val writeError = new AtomicReference[Throwable](null)
+        val stopError = new AtomicReference[Throwable](null)
+
+        val writer = new RapidsShuffleThreadedWriter[Int, ColumnarBatch](
+          blockManager, shuffleHandle, 0L, conf,
+          new ThreadSafeShuffleWriteMetricsReporter(taskContext.taskMetrics().shuffleWriteMetrics),
+          1024 * 1024, shuffleExecutorComponents, numWriterThreads) {
+          override private[rapids] def afterCatalogPublish(): Unit = {
+            reachedAfterPublish.countDown()
+            assert(releaseAfterPublish.await(5, TimeUnit.SECONDS))
+          }
+        }
+
+        val writeThread = new Thread(() => {
+          try {
+            writer.write(createTestRecords(Iterator(0, 1, 2)))
+          } catch {
+            case t: Throwable => writeError.set(t)
+          }
+        }, "catalog-publish-before-abort-writer")
+        val stopThread = new Thread(() => {
+          try {
+            writer.stop(false)
+          } catch {
+            case t: Throwable => stopError.set(t)
+          }
+        }, "catalog-publish-before-abort-stopper")
+
+        try {
+          writeThread.start()
+          assert(reachedAfterPublish.await(5, TimeUnit.SECONDS),
+            "writer did not reach afterCatalogPublish hook")
+
+          stopThread.start()
+          val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+          while (stopThread.getState != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.`yield`()
+          }
+          assert(stopThread.getState == Thread.State.BLOCKED,
+            s"stop(false) should wait for ownership handoff, state=${stopThread.getState}")
+        } finally {
+          releaseAfterPublish.countDown()
+          try { writer.stop(false) } catch { case _: Exception => }
+          stopThread.join(5000)
+          writeThread.join(5000)
+        }
+
+        assert(!writeThread.isAlive, "write thread did not exit")
+        assert(!stopThread.isAlive, "stop thread did not exit")
+        assert(writeError.get() == null, s"write failed: ${writeError.get()}")
+        assert(stopError.get() == null, s"stop(false) failed: ${stopError.get()}")
+
+        expectedByPartition.foreach { case (r, expectedBytes) =>
+          val actualBytes = readManagedBufferBytes(
+            catalog.getMergedBuffer(ShuffleBlockId(0, 0L, r)))
+          assert(java.util.Arrays.equals(actualBytes, expectedBytes),
+            s"partition $r bytes corrupted or closed after concurrent stop(false)")
+        }
+      } finally {
+        catalog.unregisterShuffle(0)
+      }
+    }
+  }
 }

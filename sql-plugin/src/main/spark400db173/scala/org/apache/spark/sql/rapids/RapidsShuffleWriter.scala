@@ -79,6 +79,23 @@ abstract class RapidsShuffleWriter[K, V]()
   /** Hook called before aborting map output writers so subclasses can stop background tasks. */
   protected def onAbort(): Unit = ()
 
+  /**
+   * Atomically run `publish` and release ownership of tracked map output writers only if the
+   * writer has not started stopping. Prevents a concurrent `stop(false)` from closing handles
+   * that are being handed off to the shuffle catalog, and prevents publishing handles that
+   * `stop(false)` has already begun aborting.
+   */
+  protected def transferMapOutputWritersIfNotStopping[T](publish: => T): T = {
+    mapOutputWriters.synchronized {
+      if (stopping) {
+        throw new IOException("Shuffle writer has already been stopped")
+      }
+      val result = publish
+      mapOutputWriters.clear()
+      result
+    }
+  }
+
   override def stop(success: Boolean): Option[MapStatusWithStats] = {
     val shouldStop = mapOutputWriters.synchronized {
       if (stopping) {

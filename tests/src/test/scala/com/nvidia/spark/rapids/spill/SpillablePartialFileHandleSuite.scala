@@ -1089,6 +1089,15 @@ class SpillablePartialFileHandleSuite
           if (tempFileB.exists()) {
             tempFileB.delete()
           }
+        } else {
+          // Unregister handles from hostStore without acquiring their monitors so afterEach()
+          // SpillFramework.shutdown() -> hostStore.close() cannot hang on a deadlocked worker.
+          Option(handleA).foreach { h =>
+            try { SpillFramework.removeFromHostStore(h) } catch { case _: Exception => }
+          }
+          Option(handleB).foreach { h =>
+            try { SpillFramework.removeFromHostStore(h) } catch { case _: Exception => }
+          }
         }
       }
     } finally {
