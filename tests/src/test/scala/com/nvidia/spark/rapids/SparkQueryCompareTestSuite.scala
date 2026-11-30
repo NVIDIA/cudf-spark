@@ -23,6 +23,7 @@ import java.util.{Locale, TimeZone, UUID}
 import scala.reflect.ClassTag
 import scala.util.{Failure, Try}
 
+import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 import org.apache.hadoop.fs.FileUtil
 import org.scalatest.{Assertion, BeforeAndAfterAll}
 import org.scalatest.funsuite.AnyFunSuite
@@ -141,9 +142,27 @@ object SparkSessionHolder extends Logging {
     logDebug(s"RESET CONF TO: ${spark.conf.getAll}")
   }
 
+  /**
+   * A plugin setting passed under one name replaces a session value under its alias, such as
+   * one from `SPARK_CONF`, unless the caller passes both names.
+   */
+  private def unsetSessionAliases(confs: Array[(String, String)]): Unit = {
+    val keys = confs.map(_._1).toSet
+    keys.iterator
+      .filter(k => CudfConfKeys.isCanonical(k) || CudfConfKeys.isLegacy(k))
+      .map { k =>
+        if (CudfConfKeys.isCanonical(k)) CudfConfKeys.legacyKey(k)
+        else CudfConfKeys.canonicalKey(k)
+      }
+      .filterNot(keys.contains)
+      .filter(spark.conf.getOption(_).isDefined)
+      .foreach(spark.conf.unset)
+  }
+
   def withSparkSession[U](conf: SparkConf, f: SparkSession => U): U = {
     resetSparkSessionConf
     logDebug(s"SETTING  CONF: ${conf.getAll.toMap}")
+    unsetSessionAliases(conf.getAll)
     setAllConfs(conf.getAll)
     logDebug(s"RUN WITH CONF: ${spark.conf.getAll}\n")
     f(spark)
