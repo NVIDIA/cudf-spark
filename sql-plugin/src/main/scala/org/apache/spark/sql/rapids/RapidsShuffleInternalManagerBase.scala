@@ -1273,6 +1273,16 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     private val futures = new mutable.Queue[Future[Option[BlockState]]]()
     private val serializerInstance = serializer.newInstance()
     private val limiter = new BytesInFlightLimiter(maxBytesInFlight)
+
+    // Spark fetches only non-empty blocks, and every writer puts a batch in each one, so a block
+    // with no batch lost its data. Reading on would wait forever for a batch, or skip the block.
+    private def requireBatch(blockId: BlockId, batches: Iterator[_]): Unit = {
+      if (!batches.hasNext) {
+        throw new IllegalStateException(s"Shuffle block $blockId is not empty but holds no " +
+          "batch, so the map task that wrote it lost its data")
+      }
+    }
+
     private val fallbackIter: Iterator[(Any, Any)] with AutoCloseable =
       if (numReaderThreads == 1) {
         // this is the non-optimized case, where we add metrics to capture the blocked
@@ -1295,11 +1305,12 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             var readBlockedTime = 0L
             if (currentIter == null || !currentIter.hasNext) {
               val readBlockedStart = System.nanoTime()
-              val (_, stream) = fetcherIterator.next()
+              val (blockId, stream) = fetcherIterator.next()
               readBlockedTime = System.nanoTime() - readBlockedStart
               // this is stored only to call close on it
               currentStream = stream
               currentIter = serializerInstance.deserializeStream(stream).asKeyValueIterator
+              requireBatch(blockId, currentIter)
             }
             val res = currentIter.next()
             val fetchTime = System.nanoTime() - fetchTimeStart
@@ -1602,6 +1613,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
               val batchIter = deserStream.asKeyValueIterator
                 .asInstanceOf[BaseSerializedTableIterator]
               val blockState = BlockState(blockId, batchIter, inputStream)
+              requireBatch(blockId, blockState)
               // get the next known batch size (there could be multiple batches)
               val nextBatchSize = blockState.getNextBatchSize
               limiterAcquireCount.foreach(_ += 1)
