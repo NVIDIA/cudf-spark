@@ -65,6 +65,9 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   private var storageInitAttempted: Boolean = false
   private var forceFileOnly: Boolean = false
   @volatile private var aborted: Boolean = false
+  // Guarded by this writer's monitor so abort() waits for an in-flight commit without holding
+  // the writer monitor across handle/blockResolver calls.
+  private var committing: Boolean = false
 
   // Track completed partition count for predictive buffer sizing
   private var completedPartitionCount: Int = 0
@@ -191,59 +194,87 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     new RapidsPartitionWriter(reducePartitionId)
   }
 
-  override def commitAllPartitions(checksums: Array[Long]): MapOutputCommitMessage = synchronized {
-    if (aborted) {
-      throw new IllegalStateException("Map output writer has been aborted")
+  override def commitAllPartitions(checksums: Array[Long]): MapOutputCommitMessage = {
+    val (handleOpt, tempFile) = synchronized {
+      if (aborted) {
+        throw new IllegalStateException("Map output writer has been aborted")
+      }
+      committing = true
+      (partialFileHandle, outputTempFile)
     }
 
-    // Finish write phase to enable spilling and finalize data
-    partialFileHandle.foreach { handle =>
-      handle.finishWrite()
+    try {
+      // Finish write phase to enable spilling and finalize data
+      handleOpt.foreach { handle =>
+        handle.finishWrite()
 
-      // If memory-based and not spilled yet, force spill to create file
-      // writeMetadataFileAndCommit requires a valid file
-      if (handle.isMemoryBased && !handle.isSpilled) {
-        handle.spillForCommit()
+        // If memory-based and not spilled yet, force spill to create file
+        // writeMetadataFileAndCommit requires a valid file
+        if (handle.isMemoryBased && !handle.isSpilled) {
+          handle.spillForCommit()
+        }
+      }
+
+      val resolvedTmp = if (tempFile != null && tempFile.isFile) {
+        tempFile
+      } else {
+        null
+      }
+      if (resolvedTmp == null && partitionLengths.exists(_ > 0L)) {
+        throw new IllegalStateException(
+          s"Cannot commit non-empty shuffle output for mapId $mapId without temporary data file")
+      }
+
+      logDebug(s"Writing shuffle index file for mapId $mapId with length " +
+        s"${partitionLengths.length}")
+      blockResolver.writeMetadataFileAndCommit(
+        shuffleId, mapId, partitionLengths, checksums, resolvedTmp)
+
+      // Close the partial file handle to release any remaining resources
+      // (e.g., host buffer if spill() was not called due to empty partitions)
+      handleOpt.foreach(_.close())
+      synchronized {
+        partialFileHandle = None
+        outputTempFile = null
+      }
+
+      MapOutputCommitMessage.of(partitionLengths)
+    } finally {
+      synchronized {
+        committing = false
+        notifyAll()
       }
     }
-
-    val resolvedTmp = if (outputTempFile != null && outputTempFile.isFile) {
-      outputTempFile
-    } else {
-      null
-    }
-    if (resolvedTmp == null && partitionLengths.exists(_ > 0L)) {
-      throw new IllegalStateException(
-        s"Cannot commit non-empty shuffle output for mapId $mapId without temporary data file")
-    }
-
-    logDebug(s"Writing shuffle index file for mapId $mapId with length " +
-      s"${partitionLengths.length}")
-    blockResolver.writeMetadataFileAndCommit(
-      shuffleId, mapId, partitionLengths, checksums, resolvedTmp)
-
-    // Close the partial file handle to release any remaining resources
-    // (e.g., host buffer if spill() was not called due to empty partitions)
-    partialFileHandle.foreach(_.close())
-    partialFileHandle = None
-    outputTempFile = null
-
-    MapOutputCommitMessage.of(partitionLengths)
   }
 
   override def abort(error: Throwable): Unit = {
+    var interrupted = false
     val (handleToClose, tempFileToDelete) = synchronized {
       aborted = true
+      while (committing) {
+        try {
+          wait()
+        } catch {
+          case _: InterruptedException =>
+            interrupted = true
+        }
+      }
       val handle = partialFileHandle
       val tempFile = outputTempFile
       partialFileHandle = None
       outputTempFile = null
       (handle, tempFile)
     }
-    handleToClose.foreach(_.close())
-    if (tempFileToDelete != null && tempFileToDelete.exists() && !tempFileToDelete.delete()) {
-      logWarning(s"Failed to delete temporary shuffle file at " +
-        s"${tempFileToDelete.getAbsolutePath}")
+    try {
+      handleToClose.foreach(_.close())
+      if (tempFileToDelete != null && tempFileToDelete.exists() && !tempFileToDelete.delete()) {
+        logWarning(s"Failed to delete temporary shuffle file at " +
+          s"${tempFileToDelete.getAbsolutePath}")
+      }
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt()
+      }
     }
   }
 
