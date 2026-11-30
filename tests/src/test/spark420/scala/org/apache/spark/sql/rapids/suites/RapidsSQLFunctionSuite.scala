@@ -19,15 +19,7 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import com.nvidia.spark.rapids.GpuHashAggregateExec
-
 import org.apache.spark.sql.execution.SQLFunctionSuite
-import org.apache.spark.sql.rapids.utils.RapidsGpuPlanTest
+import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
-class RapidsSQLFunctionSuite extends SQLFunctionSuite with RapidsGpuPlanTest {
-  override protected def gpuTestNames: Set[String] = Set(
-    "SQL scalar function with subquery in the function body")
-  override protected def requireGpuForEveryAnswer: Boolean = true
-  override protected def gpuOperator: Class[GpuHashAggregateExec] =
-    classOf[GpuHashAggregateExec]
-}
+class RapidsSQLFunctionSuite extends SQLFunctionSuite with RapidsSQLTestsTrait

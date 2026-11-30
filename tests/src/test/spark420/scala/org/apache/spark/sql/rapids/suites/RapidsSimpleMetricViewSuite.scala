@@ -19,13 +19,11 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import com.nvidia.spark.rapids.GpuHashAggregateExec
-
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.SimpleMetricViewSuite
-import org.apache.spark.sql.rapids.utils.RapidsGpuPlanTest
+import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
-class RapidsSimpleMetricViewSuite extends SimpleMetricViewSuite with RapidsGpuPlanTest {
+class RapidsSimpleMetricViewSuite extends SimpleMetricViewSuite with RapidsSQLTestsTrait {
   override protected def checkAnswer(df: => DataFrame, expectedAnswer: DataFrame): Unit = {
     val actual = df
     if (actual.columns.toSeq == Seq("region", "measure(total_revenue)")) {
@@ -39,10 +37,4 @@ class RapidsSimpleMetricViewSuite extends SimpleMetricViewSuite with RapidsGpuPl
       super.checkAnswer(actual, expectedAnswer)
     }
   }
-
-  override protected def gpuTestNames: Set[String] = Set(
-    "test multiple measures with different aggregations")
-  override protected def requireGpuForEveryAnswer: Boolean = true
-  override protected def gpuOperator: Class[GpuHashAggregateExec] =
-    classOf[GpuHashAggregateExec]
 }

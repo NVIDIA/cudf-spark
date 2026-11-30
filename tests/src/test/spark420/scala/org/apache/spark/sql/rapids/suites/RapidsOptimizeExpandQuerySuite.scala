@@ -19,15 +19,8 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import com.nvidia.spark.rapids.GpuHashAggregateExec
-
 import org.apache.spark.sql.OptimizeExpandQuerySuite
-import org.apache.spark.sql.rapids.utils.RapidsGpuPlanTest
+import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsOptimizeExpandQuerySuite
-  extends OptimizeExpandQuerySuite with RapidsGpuPlanTest {
-  override protected def gpuTestNames: Set[String] = Set(
-    "correctness: pure count distinct with group by")
-  override protected def requireGpuForEveryAnswer: Boolean = true
-  override protected def gpuOperator: Class[GpuHashAggregateExec] = classOf[GpuHashAggregateExec]
-}
+  extends OptimizeExpandQuerySuite with RapidsSQLTestsTrait

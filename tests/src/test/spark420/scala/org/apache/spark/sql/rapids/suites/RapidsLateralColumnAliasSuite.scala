@@ -19,14 +19,7 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import com.nvidia.spark.rapids.GpuProjectExec
-
 import org.apache.spark.sql.LateralColumnAliasSuite
-import org.apache.spark.sql.rapids.utils.RapidsGpuPlanTest
+import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
-class RapidsLateralColumnAliasSuite extends LateralColumnAliasSuite with RapidsGpuPlanTest {
-  override protected def gpuTestNames: Set[String] = Set(
-    "Lateral alias chaining")
-  override protected def gpuOperator: Class[GpuProjectExec] =
-    classOf[GpuProjectExec]
-}
+class RapidsLateralColumnAliasSuite extends LateralColumnAliasSuite with RapidsSQLTestsTrait

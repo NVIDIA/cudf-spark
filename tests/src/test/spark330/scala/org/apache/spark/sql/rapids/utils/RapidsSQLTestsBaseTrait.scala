@@ -172,10 +172,18 @@ object RapidsSQLTestsBaseTrait extends Logging {
       .set("spark.sql.warehouse.dir", warehouse)
       .set("spark.sql.cache.serializer", "com.nvidia.spark.ParquetCachedBatchSerializer")
       .set("spark.rapids.sql.explain", "ALL")
-      // uncomment below config to run `strict mode`, where fallback to CPU is treated as fail
-      // .set("spark.rapids.sql.test.enabled", "true")
-      // .set("spark.rapids.sql.test.allowedNonGpu",
-      // "SerializeFromObjectExec,DeserializeToObjectExec,ExternalRDDScanExec")
+      // Fail migrated SQL tests when data processing unexpectedly falls back to the CPU.
+      .set("spark.rapids.sql.test.enabled", "true")
+      .set("spark.rapids.sql.test.allowedNonGpu", Seq(
+        // Dataset input/output serialization is a CPU boundary.
+        "SerializeFromObjectExec", "DeserializeToObjectExec", "ExternalRDDScanExec",
+        // Catalog/session commands run on the driver. Queries they start are checked separately.
+        "AlterTableExec", "CreateNamespaceExec", "DropNamespaceExec",
+        "CreateVariableExec", "SetVariableExec", "DropVariableExec",
+        "SetCatalogAndNamespaceExec", "ShowCreateTableExec", "ShowTablePropertiesExec",
+        "CacheTableAsSelectExec", "UncacheTableExec",
+        // AQE may replace the result with an empty relation after GPU stages have run.
+        "EmptyRelationExec").mkString(","))
       .set("spark.rapids.sql.csv.read.decimal.enabled", "true")
       .set("spark.rapids.sql.format.avro.enabled", "true")
       .set("spark.rapids.sql.format.avro.read.enabled", "true")

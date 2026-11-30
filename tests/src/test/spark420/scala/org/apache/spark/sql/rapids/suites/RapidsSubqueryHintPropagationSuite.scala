@@ -20,13 +20,7 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
 import org.apache.spark.sql.SubqueryHintPropagationSuite
-import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExec
-import org.apache.spark.sql.rapids.utils.RapidsGpuPlanTest
+import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsSubqueryHintPropagationSuite
-  extends SubqueryHintPropagationSuite with RapidsGpuPlanTest {
-  override protected def gpuTestNames: Set[String] = Set(
-    "Correlated Exists with hints in tempView")
-  override protected def gpuOperator: Class[GpuBroadcastHashJoinExec] =
-    classOf[GpuBroadcastHashJoinExec]
-}
+  extends SubqueryHintPropagationSuite with RapidsSQLTestsTrait

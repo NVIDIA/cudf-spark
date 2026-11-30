@@ -19,15 +19,8 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import com.nvidia.spark.rapids.GpuHashAggregateExec
-
 import org.apache.spark.sql.InlineTableParsingImprovementsSuite
-import org.apache.spark.sql.rapids.utils.RapidsGpuPlanTest
+import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsInlineTableParsingImprovementsSuite
-  extends InlineTableParsingImprovementsSuite with RapidsGpuPlanTest {
-  override protected def gpuTestNames: Set[String] = Set(
-    "SPARK-49269: Value list in projection list subquery")
-  override protected def gpuOperator: Class[GpuHashAggregateExec] =
-    classOf[GpuHashAggregateExec]
-}
+  extends InlineTableParsingImprovementsSuite with RapidsSQLTestsTrait

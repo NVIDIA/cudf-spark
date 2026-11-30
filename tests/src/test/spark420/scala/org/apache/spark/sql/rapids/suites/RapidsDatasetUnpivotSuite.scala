@@ -19,14 +19,8 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import com.nvidia.spark.rapids.GpuExpandExec
-
 import org.apache.spark.sql.DatasetUnpivotSuite
-import org.apache.spark.sql.rapids.utils.RapidsGpuPlanTest
+import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsDatasetUnpivotSuite
-  extends DatasetUnpivotSuite with RapidsGpuPlanTest {
-  override protected def gpuTestNames: Set[String] = Set(
-    "unpivot with single id")
-  override protected def gpuOperator: Class[GpuExpandExec] = classOf[GpuExpandExec]
-}
+  extends DatasetUnpivotSuite with RapidsSQLTestsTrait

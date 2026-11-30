@@ -19,16 +19,8 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import com.nvidia.spark.rapids.GpuFilterExec
-
 import org.apache.spark.sql.StringLiteralCoalescingSuite
-import org.apache.spark.sql.rapids.utils.RapidsGpuPlanTest
+import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsStringLiteralCoalescingSuite
-  extends StringLiteralCoalescingSuite with RapidsGpuPlanTest {
-  override protected def gpuTestNames: Set[String] = Set(
-    "string coalescing in WHERE clause")
-  override protected def requireGpuForEveryAnswer: Boolean = true
-  override protected def gpuOperator: Class[GpuFilterExec] =
-    classOf[GpuFilterExec]
-}
+  extends StringLiteralCoalescingSuite with RapidsSQLTestsTrait

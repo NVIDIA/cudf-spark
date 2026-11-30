@@ -19,15 +19,36 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import com.nvidia.spark.rapids.GpuHashAggregateExec
+import org.scalactic.source.Position
+import org.scalatest.Tag
 
 import org.apache.spark.sql.ParametersSuite
-import org.apache.spark.sql.rapids.utils.RapidsGpuPlanTest
+import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
-class RapidsParametersSuite extends ParametersSuite with RapidsGpuPlanTest {
-  override protected def gpuTestNames: Set[String] = Set(
-    "named parameters in subquery expression")
-  override protected def requireGpuForEveryAnswer: Boolean = true
-  override protected def gpuOperator: Class[GpuHashAggregateExec] =
-    classOf[GpuHashAggregateExec]
+class RapidsParametersSuite extends ParametersSuite with RapidsSQLTestsTrait {
+  override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit
+      pos: Position): Unit = {
+    super.test(testName, testTags: _*) {
+      val cpuExecs = testName match {
+        // Spark uses a CPU JSON writer. Keep checking the parameterized GPU query and read.
+        case "named parameters in INSERT" | "positional parameters in INSERT" |
+            "legacy mode - named parameters in INSERT" |
+            "legacy mode - positional parameters in INSERT" =>
+          Seq("DataWritingCommandExec", "WriteFilesExec")
+        // Spark drives recursive iteration on the CPU; its child SQL queries remain checked.
+        case "SPARK-50892: parameterized identifier in outer query referencing a recursive CTE" |
+            "SPARK-50892: parameterized identifier inside a recursive CTE" =>
+          Seq("UnionLoopExec")
+        case _ => Seq.empty
+      }
+      if (cpuExecs.nonEmpty) {
+        val key = "spark.rapids.sql.test.allowedNonGpu"
+        withSQLConf(key -> (spark.conf.get(key).split(",").toSeq ++ cpuExecs).mkString(",")) {
+          testFun
+        }
+      } else {
+        testFun
+      }
+    }
+  }
 }

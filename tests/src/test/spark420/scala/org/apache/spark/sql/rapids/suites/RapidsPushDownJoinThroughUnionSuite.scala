@@ -20,13 +20,7 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
 import org.apache.spark.sql.PushDownJoinThroughUnionSuite
-import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExec
-import org.apache.spark.sql.rapids.utils.RapidsGpuPlanTest
+import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsPushDownJoinThroughUnionSuite
-  extends PushDownJoinThroughUnionSuite with RapidsGpuPlanTest {
-  override protected def gpuTestNames: Set[String] = Set(
-    "UNION ALL + broadcast JOIN produces correct results")
-  override protected def gpuOperator: Class[GpuBroadcastHashJoinExec] =
-    classOf[GpuBroadcastHashJoinExec]
-}
+  extends PushDownJoinThroughUnionSuite with RapidsSQLTestsTrait
