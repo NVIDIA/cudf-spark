@@ -14,7 +14,7 @@ Hive text tables, DSv2 file scans (Parquet, ORC, CSV, JSON, Avro), and Iceberg b
 | `spark.rapids.sql.history.planningTimeoutMillis` | 100 | budget for one history lookup while planning |
 | `spark.rapids.sql.history.declareTimeoutMillis` | 5000 | budget for declaring each metric family to the store |
 | `spark.rapids.sql.history.scanSplit.enabled` | `false` | `true` turns on the scan split heuristic when a provider is set |
-| `spark.rapids.sql.history.scanSplit.aggregate` | `latest` | how the readings that a scan finds are combined: `latest` (the newest reading, a bounded read), `mean`, `min`, `max` (the largest ratio gives the smallest split) or `consistent` (the mean when the readings are within 3x of each other, else Spark's split) |
+| `spark.rapids.sql.history.scanSplit.aggregate` | `latest` | how the readings that a scan finds are combined: `latest` (the newest reading), `mean`, `min`, `max` (the largest ratio gives the smallest split), `strict` (the newest exact reading, else Spark's split) or `consistent` (not implemented yet: Spark's split) |
 | `spark.rapids.sql.history.scanSplit.maxAgeDays` | 7 | how old a ratio may be; lookup only, capped at the store's 14 day retention |
 | `spark.rapids.sql.history.scanSplit.minBytes` | 64 MiB | lower bound of a learned split |
 | `spark.rapids.sql.history.scanSplit.maxBytes` | 4 GiB | upper bound of a learned split |
@@ -37,18 +37,16 @@ the history metrics API (`MetricStores.current()`) only; the driver plugin's
     different partition directory, an expanded glob, a new file list) starts with no history.
   - DSv2 file scans are always keyed by path, so one table read through v1 and through DSv2 has
     two histories.
-- **Decide**: one lookup in the store with three tiers (the same plan and literals and size; the
-  same plan and literals and a neighbouring size; the same plan, any literals, a neighbouring or
-  the same size). The store returns every tier's readings (at most `maxAgeDays`, default 7, old),
-  each in its closest tier. `aggregate` (default: the latest) picks: `latest`, `mean`, `min` and
-  `max` the closest tier with readings, `consistent` the closest tier whose readings are within 3x
-  of each other (else the scan keeps Spark's split). The ratio sets
+- **Decide**: one lookup in the store: the same plan, any literals, the same or a neighbouring
+  size, the newest 1000 readings at most `maxAgeDays` (default 7) old, each with its literals and
+  size. The scan ranks them, closest first: exact (the same literals and size), near (the same
+  literals, a neighbouring size), related (other literals). `aggregate` (default: the latest)
+  picks: `latest`, `mean`, `min` and `max` the closest group with readings, `strict` the exact
+  group only, `consistent` not implemented yet (the scan keeps Spark's split). The ratio sets
   `split = targetBatchBytes / ratio`, clamped to `[minBytes, min(maxBytes, listedBytes / minPartitionNum)]`
   (defaults 64 MiB and 4 GiB). If `listedBytes / minPartitionNum` is below `minBytes`, the scan
-  keeps Spark's split. Known limitation: each lookup reads every reading of the plan in the
-  window, with no cap. A query planned very often (for example a micro-batch every few seconds)
-  builds up many readings; a lookup that runs past `planningTimeoutMillis` gives no ratio, and the
-  scan keeps Spark's split.
+  keeps Spark's split. Known limitation: the 1000 newest readings span every literal, so a query
+  planned far more often with other literals can crowd out the exact readings.
 - **minPartitionNum**: resolved as Spark does for file scans: `spark.sql.files.minPartitionNum`,
   else `spark.sql.leafNodeDefaultParallelism`, else the SparkContext's default parallelism (the
   cores registered when the query plans, if nothing is configured).
@@ -68,7 +66,7 @@ grouping, a `split-size` read option, and scans with delete files.
 Driver log lines, kept stable for tooling:
 
 ```
-scan.split: <k> tier=<n> ratio=<r> targetBatch=<b> rawSplit=<s>
+scan.split: <k> match=<exact|near|related> ratio=<r> targetBatch=<b> rawSplit=<s>
 scan.split: <k> listed=<l> -> split=<n> bytes
 scan.split: <k> listed=<l> -> spark default
 scan.split: <k> not recorded: <reason>
