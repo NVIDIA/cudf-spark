@@ -180,9 +180,8 @@ List<Result<Summary>> summaries =
 ```
 
 A dimension the query does not name matches any value. It is not a fuzzy or pattern match.
-`limit(n)` keeps the newest `n` matching observations; `limit(0)` keeps them all, but a lookup
-never returns more than `HistoryMetricsApi.MAX_LOOKUP_READINGS`. Benchmark every query shape
-before putting it on a planning path.
+`limit(n)` keeps the newest `n` matching observations; `limit(0)` keeps them all, so set a limit
+to bound a lookup. Benchmark every query shape before putting it on a planning path.
 
 An `OK` lookup result holds the matching `Reading`s, newest first (observation time, then
 acceptance order, descending), each with its value, observation time and the values of the

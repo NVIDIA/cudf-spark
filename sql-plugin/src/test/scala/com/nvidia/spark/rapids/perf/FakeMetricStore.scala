@@ -104,8 +104,8 @@ class FakeMetricStore extends MetricStore {
       }
       // Most recent first; on equal timestamps the later-recorded one first.
       val ordered = matching.sortBy { case (o, seq) => (-o.timestampMs(), -seq) }.map(_._1)
-      val limit = if (query.limit() == 0) HistoryMetricsApi.MAX_LOOKUP_READINGS else query.limit()
-      Result.ok(ordered.take(limit).map { o =>
+      val kept = if (query.limit() == 0) ordered else ordered.take(query.limit())
+      Result.ok(kept.map { o =>
         val dims = o.dimensions().asScala.filter { case (name, _) =>
           where.get(name).forall(_.values().size() > 1)
         }
