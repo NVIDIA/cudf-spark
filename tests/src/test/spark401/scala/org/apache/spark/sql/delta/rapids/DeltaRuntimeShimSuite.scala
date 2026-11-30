@@ -137,6 +137,9 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
         "4.3.3", "4.3.", "4.3.x").foreach { deltaVersion =>
       assert(DeltaRuntimeShim.getShimClassName(deltaVersion).isEmpty, deltaVersion)
     }
+    assert(DeltaRuntimeShim.getDelta42PlusShimClassName(null, "4.0.1").isEmpty)
+    assert(DeltaRuntimeShim.getShimClassName(null).isEmpty)
+    assert(!DeltaRuntimeShim.isSupportedDelta43Version(null))
   }
 
   test("existing Delta versions use the pre-4.2 runtime shim selection") {
@@ -283,9 +286,9 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
   }
 
   test("Delta 4.3 is_managed_location filtering applies to 4.3.1 and 4.3.2.x") {
-    Seq("4.2.0", "4.3.", "4.3.x", "4.3.0", "4.3.0-rc1", "4.3.0-SNAPSHOT", "4.3.2",
+    Seq(null, "4.2.0", "4.3.", "4.3.x", "4.3.0", "4.3.0-rc1", "4.3.0-SNAPSHOT", "4.3.2",
       "4.3.2.", "4.3.2.x", "4.3.2.2-SNAPSHOT", "4.3.2.2.1", "4.3.3", "4.4.0").foreach { version =>
-      assert(!DeltaRuntimeShim.shouldFilterIsManagedLocationProperty(version), version)
+      assert(!DeltaRuntimeShim.shouldFilterIsManagedLocationProperty(version), s"$version")
     }
     Seq("4.3.1", "4.3.2.0", "4.3.2.2", "4.3.2.3", "4.3.2.10").foreach { version =>
       assert(DeltaRuntimeShim.shouldFilterIsManagedLocationProperty(version), version)

@@ -137,7 +137,7 @@ SPARK_LINE=${SPARK_VER%.*}
 [[ "$SCALA_BINARY_VER" == "2.13" ]] ||
   die "Delta Lake $DELTA_VERSION requires Scala 2.13, found $SCALA_BINARY_VER"
 if [[ "$DELTA_VERSION" != "4.2.0" && "$DELTA_VERSION" != "4.3.0" && \
-    "$DELTA_VERSION" != "4.3.1" && ! "$DELTA_VERSION" =~ ^4\.3\.2\.[0-9]+$ ]]; then
+    "$DELTA_VERSION" != "4.3.1" && ! "$DELTA_VERSION" =~ ^4\.3\.2\.[0123456789]+$ ]]; then
   die "Unity Catalog tests support Delta Lake 4.2.0, 4.3.0, 4.3.1, and 4.3.2.x, found $DELTA_VERSION"
 fi
 case "$SPARK_VER" in

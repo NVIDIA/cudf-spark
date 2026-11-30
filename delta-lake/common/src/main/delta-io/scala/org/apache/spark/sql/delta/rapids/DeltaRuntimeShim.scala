@@ -112,7 +112,7 @@ trait DeltaRuntimeShim {
 
 object DeltaRuntimeShim {
   private val SparkVersion = """^(\d+)\.(\d+)\.(\d+).*""".r
-  private val Delta432PatchVersion = """^4\.3\.2\.\d+$""".r
+  private val DELTA_432_PATCH_VERSION = """^4\.3\.2\.\d+$""".r
   private val SUPPORTED_OSS_DELTA_43_VERSIONS = Set("4.3.0", "4.3.1")
 
   private def isDelta42Plus(deltaVersion: String): Boolean =
@@ -120,7 +120,7 @@ object DeltaRuntimeShim {
       (deltaVersion.startsWith("4.2.") || deltaVersion.startsWith("4.3."))
 
   private def isDelta432PatchVersion(deltaVersion: String): Boolean =
-    deltaVersion != null && Delta432PatchVersion.pattern.matcher(deltaVersion).matches()
+    deltaVersion != null && DELTA_432_PATCH_VERSION.pattern.matcher(deltaVersion).matches()
 
   private[rapids] def isSupportedDelta43Version(deltaVersion: String): Boolean =
     SUPPORTED_OSS_DELTA_43_VERSIONS.contains(deltaVersion) ||
@@ -148,7 +148,7 @@ object DeltaRuntimeShim {
    * checked before the shim is loaded.
    */
   private[rapids] def getDelta33ShimClassName(deltaVersion: String): Option[String] = {
-    if (deltaVersion.startsWith("3.3.")) {
+    if (deltaVersion != null && deltaVersion.startsWith("3.3.")) {
       Some("org.apache.spark.sql.delta.rapids.delta33x.Delta33xRuntimeShim")
     } else {
       None
@@ -188,7 +188,9 @@ object DeltaRuntimeShim {
 
   private[rapids] def getShimClassName(
       deltaVersion: String = io.delta.VERSION): Option[String] = {
-    if (isDelta42Plus(deltaVersion)) {
+    if (deltaVersion == null) {
+      None
+    } else if (isDelta42Plus(deltaVersion)) {
       getDelta42PlusShimClassName(deltaVersion, SPARK_VERSION)
     } else {
       getPreDelta42ShimClassName(deltaVersion)
