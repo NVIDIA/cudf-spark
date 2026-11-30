@@ -726,10 +726,13 @@ trait GpuAggregateWindowFunction extends GpuWindowFunction {
 
   /**
    * Do a final pass over the window aggregation output. This lets us cast the result to a desired
-   * type or check for overflow. This is not used for GpuRunningWindowFunction. There you can use
-   * `scanCombine`.
+   * type or check for overflow. Optimized ROWS running windows use `scanCombine` instead.
    */
   def windowOutput(result: ColumnVector): ColumnVector = result.incRefCount()
+
+  /** A running fixer may need the intermediate type until the previous batch is included. */
+  def windowOutput(result: ColumnVector, isRunningBatched: Boolean): ColumnVector =
+    windowOutput(result)
 }
 
 /**
@@ -1372,8 +1375,11 @@ class LastRunningWindowFixer(ignoreNulls: Boolean = false)
  * This class fixes up batched running windows for sum. Sum is a lot like other binary op
  * fixers, but it has to special case nulls and that is not super generic.  In the future we
  * might be able to make this more generic but we need to see what the use case really is.
+ *
+ * @param inputType type of the batch-local sums and carry; ANSI integral sums use Decimal128
+ *                  until the carry has been added and the full prefixes can be checked
  */
-class SumBinaryFixer(toType: DataType, isAnsi: Boolean)
+class SumBinaryFixer(toType: DataType, isAnsi: Boolean, inputType: DataType)
     extends BatchedRunningWindowFixer with Logging {
   private val name = "sum"
   private var previousResult: Option[Scalar] = None
@@ -1384,7 +1390,7 @@ class SumBinaryFixer(toType: DataType, isAnsi: Boolean)
   private var checkpointOverflow: Option[Scalar] = None
 
   private val needsBasicOverflowCheck = isAnsi &&
-    GpuAnsi.needBasicOpOverflowCheck(toType)
+    GpuAnsi.needBasicOpOverflowCheck(inputType)
 
   override def checkpoint(): Unit = {
     checkpointOverflow = previousOverflow
@@ -1505,9 +1511,17 @@ class SumBinaryFixer(toType: DataType, isAnsi: Boolean)
           incRef(windowedColumnOutput)
         }
     }
-    closeOnExcept(ret) { ret =>
-      updateState(ret, None)
-      ret
+    withResource(ret) { _ =>
+      val result = if (inputType != toType) {
+        GpuCast.doCast(ret, inputType, toType, CastOptions.ARITH_ANSI_OPTIONS)
+      } else {
+        ret.incRefCount()
+      }
+      closeOnExcept(result) { _ =>
+        // Keep the carry in the same wide type as the next batch's local prefixes.
+        updateState(ret, None)
+        result
+      }
     }
   }
 

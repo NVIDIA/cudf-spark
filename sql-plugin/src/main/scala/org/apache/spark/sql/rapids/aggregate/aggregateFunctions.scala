@@ -1055,9 +1055,18 @@ abstract class GpuSum(
     }
   }
 
+  override def windowOutput(result: ColumnVector, isRunningBatched: Boolean): ColumnVector = {
+    // RANGE running windows use this path rather than scanCombine.
+    if (isRunningBatched && internalSumForWindowDataType != resultType) {
+      result.incRefCount()
+    } else {
+      windowOutput(result)
+    }
+  }
+
   // RUNNING WINDOW
   override def newFixer(): BatchedRunningWindowFixer =
-    new SumBinaryFixer(resultType, failOnErrorOverride)
+    new SumBinaryFixer(resultType, failOnErrorOverride, internalSumForWindowDataType)
 
   override def groupByScanInputProjection(isRunningBatched: Boolean): Seq[Expression] =
     windowInputProjection
@@ -1073,7 +1082,9 @@ abstract class GpuSum(
     Seq(AggAndReplace(ScanAggregation.sum(), Some(ReplacePolicy.PRECEDING)))
 
   override def scanCombine(isRunningBatched: Boolean, cols: Seq[ColumnVector]): ColumnVector = {
-    if (internalSumForWindowDataType != resultType) {
+    // A batch-local prefix may exceed the result type even when the full prefix is valid.
+    // The running fixer must add the previous batch's sum before checking the result bounds.
+    if (!isRunningBatched && internalSumForWindowDataType != resultType) {
       GpuCast.doCast(cols.head, internalSumForWindowDataType, resultType, castOptions)
     } else {
       cols.head.incRefCount()

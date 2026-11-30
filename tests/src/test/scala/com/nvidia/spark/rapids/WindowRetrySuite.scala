@@ -23,8 +23,8 @@ import com.nvidia.spark.rapids.window._
 import org.mockito.Mockito._
 import org.scalatestplus.mockito.MockitoSugar
 
-import org.apache.spark.sql.catalyst.expressions.{Ascending, CurrentRow, ExprId, RangeFrame, RowFrame, SortOrder, UnboundedFollowing, UnboundedPreceding}
-import org.apache.spark.sql.rapids.aggregate.GpuCount
+import org.apache.spark.sql.catalyst.expressions.{Ascending, CurrentRow, ExprId, FrameType, RangeFrame, RowFrame, SortOrder, UnboundedFollowing, UnboundedPreceding}
+import org.apache.spark.sql.rapids.aggregate.{GpuBasicSum, GpuCount}
 import org.apache.spark.sql.types.{DataType, DataTypes, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -218,6 +218,95 @@ class WindowRetrySuite
         }
       }
       assert(runningIter.isEmpty)
+    }
+  }
+
+  private def runningSumIterator(
+      frameType: FrameType,
+      partitioned: Boolean,
+      batches: Seq[(Seq[Int], Seq[java.lang.Long])]): GpuRunningWindowIterator = {
+    val partSpec = if (partitioned) {
+      Seq(GpuBoundReference(0, IntegerType, nullable = false)(ExprId(0), "part"))
+    } else {
+      Seq.empty
+    }
+    val value = GpuBoundReference(2, LongType, nullable = true)(ExprId(2), "value")
+    val order = Seq(SortOrder(
+      GpuBoundReference(1, LongType, nullable = false)(ExprId(1), "order"), Ascending))
+    val frame = GpuSpecifiedWindowFrame(frameType,
+      GpuSpecialFrameBoundary(UnboundedPreceding), GpuSpecialFrameBoundary(CurrentRow))
+    val spec = GpuWindowSpecDefinition(partSpec, order, frame)
+    val sum = GpuWindowExpression(GpuBasicSum(value, LongType, true), spec)
+    // Allocate lazily so an overflow does not leave unconsumed GPU batches open.
+    val starts = batches.map(_._2.size).scanLeft(0)(_ + _)
+    val input = batches.iterator.zip(starts.iterator).map { case ((parts, values), start) =>
+      withResource(new Table.TestBuilder()
+          .column(parts.map(Int.box): _*)
+          .column((start until start + values.size).map(i => Long.box(i.toLong)): _*)
+          .column(values: _*)
+          .build()) { table =>
+        GpuColumnVector.from(table, Array[DataType](IntegerType, LongType, LongType))
+      }
+    }
+    new GpuRunningWindowIterator(input, Seq(GpuAlias(sum, "sum")()), partSpec, order,
+      Array(LongType), NoopMetric, NoopMetric, NoopMetric)
+  }
+
+  for (frameType <- Seq(RowFrame, RangeFrame);
+      partitioned <- Seq(false, true); negative <- Seq(false, true)) {
+    test(s"ANSI running sum checks full prefixes: $frameType " +
+        s"partitioned=$partitioned negative=$negative") {
+      val initial = if (negative) Long.MaxValue else Long.MinValue
+      val later = if (negative) Long.MinValue else Long.MaxValue
+      val last = if (negative) -1L else 1L
+      val total = if (negative) -2L else 0L
+      val batches = Seq(
+        (Seq(0, 0), Seq[java.lang.Long](null, initial)),
+        (Seq(0, 0, 0, 1, 1), Seq[java.lang.Long](null, later, last, null, 7L)),
+        (Seq(1, 1), Seq[java.lang.Long](null, 8L)))
+      val expected = if (partitioned) {
+        Seq(Seq[java.lang.Long](null, initial),
+          Seq[java.lang.Long](initial, -1L, total, null, 7L), Seq[java.lang.Long](7L, 15L))
+      } else {
+        Seq(Seq[java.lang.Long](null, initial),
+          Seq[java.lang.Long](initial, -1L, total, total, total + 7),
+          Seq[java.lang.Long](total + 7, total + 15))
+      }
+      withResource(runningSumIterator(frameType, partitioned, batches)) { iter =>
+        expected.foreach { rows =>
+          withResource(iter.next()) { batch =>
+            withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+              assertResult(rows.size)(host.getRowCount.toInt)
+              rows.zipWithIndex.foreach { case (value, row) =>
+                if (value == null) {
+                  assert(host.isNullAt(row))
+                } else {
+                  assert(!host.isNullAt(row))
+                  assertResult(value.longValue())(host.getLong(row))
+                }
+              }
+            }
+          }
+        }
+        assert(iter.isEmpty)
+      }
+    }
+
+    test(s"ANSI running sum rejects full prefix overflow: $frameType " +
+        s"partitioned=$partitioned negative=$negative") {
+      val initial = if (negative) Long.MinValue else Long.MaxValue
+      val increment = if (negative) -1L else 1L
+      val batches = Seq(
+        (Seq(0), Seq[java.lang.Long](initial)),
+        (Seq(0, 0, 1), Seq[java.lang.Long](null, increment, 0L)))
+      withResource(runningSumIterator(frameType, partitioned, batches)) { iter =>
+        withResource(iter.next()) { batch =>
+          assertResult(1)(batch.numRows())
+        }
+        intercept[ArithmeticException] {
+          withResource(iter.next()) { _ => () }
+        }
+      }
     }
   }
 

@@ -444,6 +444,33 @@ class WindowFunctionSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  for (frameType <- Seq("ROWS", "RANGE");
+      partitioned <- Seq(false, true); negative <- Seq(false, true)) {
+    val initial = if (negative) Long.MaxValue else Long.MinValue
+    val later = if (negative) Long.MinValue else Long.MaxValue
+    val last = if (negative) -1L else 1L
+    val partitionBy = if (partitioned) "PARTITION BY p " else ""
+    // RANGE must retain every peer in the current order-by group, including near a batch edge.
+    val orderBy = if (frameType == "RANGE") "id DIV 2" else "id"
+    testSparkResultsAreEqual(
+      s"[Window] ANSI running sum valid prefixes: $frameType " +
+        s"partitioned=$partitioned negative=$negative",
+      spark => spark.range(0L, 10005L, 1L, 1).selectExpr(
+        "id", "CASE WHEN id < 10000 THEN 0 ELSE 1 END AS p",
+        s"CASE WHEN id = 0 THEN CAST('$initial' AS BIGINT) " +
+          s"WHEN id = 9998 THEN CAST('$later' AS BIGINT) " +
+          s"WHEN id = 9999 THEN CAST('$last' AS BIGINT) ELSE 0L END AS x"),
+      conf = new SparkConf()
+        .set("spark.sql.ansi.enabled", "true")
+        .set("spark.sql.adaptive.enabled", "false")
+        .set("spark.rapids.sql.batchSizeBytes", "64k"),
+      sort = frameType == "RANGE",
+      existClasses = "GpuRunningWindowExec") { df =>
+      df.selectExpr("id", s"SUM(x) OVER (${partitionBy}ORDER BY $orderBy " +
+        s"$frameType BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running")
+    }
+  }
+
   testSparkResultsAreEqual(
     "[Window] [ROWS] mixed running and bounded windows preserve pre-projected inputs",
     spark => {

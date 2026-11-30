@@ -86,9 +86,9 @@ case class BoundGpuWindowFunction(
     aggFunc.windowAggregation(inputs).overWindow(windowOpts)
   }
 
-  def windowOutput(cv: cudf.ColumnVector): cudf.ColumnVector = {
+  def windowOutput(cv: cudf.ColumnVector, isRunningBatched: Boolean): cudf.ColumnVector = {
     val aggFunc = windowFunc.asInstanceOf[GpuAggregateWindowFunction]
-    aggFunc.windowOutput(cv)
+    aggFunc.windowOutput(cv, isRunningBatched)
   }
 
   val dataType: DataType = windowFunc.dataType
@@ -373,6 +373,7 @@ class GroupedAggregations {
 
   private def doAggInternal(
       frameType: FrameType,
+      isRunningBatched: Boolean,
       boundOrderSpec: Seq[SortOrder],
       orderByPositions: Array[Int],
       partByPositions: Array[Int],
@@ -406,7 +407,7 @@ class GroupedAggregations {
                 outputIndexes.foreach { outIndex =>
                   require(outputColumns(outIndex) == null,
                     "Attempted to overwrite a window output column!!")
-                  outputColumns(outIndex) = func.windowOutput(aggColumn)
+                  outputColumns(outIndex) = func.windowOutput(aggColumn, isRunningBatched)
                 }
             }
           }
@@ -414,23 +415,27 @@ class GroupedAggregations {
     }
   }
 
-  private def doRowAggs(boundOrderSpec: Seq[SortOrder],
+  private def doRowAggs(isRunningBatched: Boolean,
+      boundOrderSpec: Seq[SortOrder],
       orderByPositions: Array[Int],
       partByPositions: Array[Int],
       inputCb: ColumnarBatch,
       outputColumns: Array[cudf.ColumnVector]): Unit = {
     doAggInternal(
-      RowFrame, boundOrderSpec, orderByPositions, partByPositions, inputCb, outputColumns,
+      RowFrame, isRunningBatched, boundOrderSpec, orderByPositions, partByPositions,
+      inputCb, outputColumns,
       (groupBy, aggs) => groupBy.aggregateWindows(aggs: _*))
   }
 
-  private def doRangeAggs(boundOrderSpec: Seq[SortOrder],
+  private def doRangeAggs(isRunningBatched: Boolean,
+      boundOrderSpec: Seq[SortOrder],
       orderByPositions: Array[Int],
       partByPositions: Array[Int],
       inputCb: ColumnarBatch,
       outputColumns: Array[cudf.ColumnVector]): Unit = {
     doAggInternal(
-      RangeFrame, boundOrderSpec, orderByPositions, partByPositions, inputCb, outputColumns,
+      RangeFrame, isRunningBatched, boundOrderSpec, orderByPositions, partByPositions,
+      inputCb, outputColumns,
       (groupBy, aggs) => groupBy.aggregateWindowsOverRanges(aggs: _*))
   }
 
@@ -655,8 +660,10 @@ class GroupedAggregations {
       inputCb: ColumnarBatch,
       outputColumns: Array[cudf.ColumnVector]): Unit = {
     doRunningWindowOptimizedAggs(isRunningBatched, partByPositions, inputCb, outputColumns)
-    doRowAggs(boundOrderSpec, orderByPositions, partByPositions, inputCb, outputColumns)
-    doRangeAggs(boundOrderSpec, orderByPositions, partByPositions, inputCb, outputColumns)
+    doRowAggs(isRunningBatched, boundOrderSpec, orderByPositions, partByPositions,
+      inputCb, outputColumns)
+    doRangeAggs(isRunningBatched, boundOrderSpec, orderByPositions, partByPositions,
+      inputCb, outputColumns)
   }
 
   /**
