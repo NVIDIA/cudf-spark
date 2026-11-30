@@ -38,6 +38,8 @@ class GpuParquetMetadataReadSuite extends AnyFunSuite with Matchers {
     try {
       val spark = getBuilder().master("local[1]").appName("Iceberg footer reads")
         .config("spark.plugins", "com.nvidia.spark.SQLPlugin")
+        .config("spark.sql.extensions",
+          "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
         .config("spark.rapids.filecache.enabled", "true")
         .config("spark.sql.adaptive.enabled", "false")
         .getOrCreate()
@@ -71,6 +73,50 @@ class GpuParquetMetadataReadSuite extends AnyFunSuite with Matchers {
               val df = spark.sql(query)
               df.collect().toSeq.sortBy(_.getLong(0)) shouldBe expected
               df.queryExecution.executedPlan.find(_.isInstanceOf[GpuBatchScanExec])
+                .isDefined shouldBe true
+            }
+          }
+        }
+      }
+    } finally {
+      FileUtil.fullyDelete(warehouse.toFile)
+    }
+  }
+
+  test("cached split footers preserve file-global row positions and position deletes") {
+    val warehouse = Files.createTempDirectory("iceberg-footer-positions")
+    try {
+      withSession { spark =>
+        spark.conf.set("spark.sql.catalog.footer_test", "org.apache.iceberg.spark.SparkCatalog")
+        spark.conf.set("spark.sql.catalog.footer_test.type", "hadoop")
+        spark.conf.set("spark.sql.catalog.footer_test.warehouse", warehouse.toUri.toString)
+        spark.conf.set("spark.rapids.sql.enabled", "false")
+        spark.sql("CREATE TABLE footer_test.default.positions USING ICEBERG " +
+          "TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read', " +
+          "'write.parquet.row-group-size-bytes'='1024', 'write.parquet.page-size-bytes'='512', " +
+          "'write.parquet.page-row-limit'='100', 'read.split.target-size'='1024', " +
+          "'read.split.open-file-cost'='0') AS " +
+          "SELECT id, CAST(id % 4 AS STRING) AS payload FROM range(0, 2000, 1, 1)")
+        for (withDeletes <- Seq(false, true)) {
+          spark.conf.set("spark.rapids.sql.enabled", "false")
+          if (withDeletes) {
+            spark.sql("DELETE FROM footer_test.default.positions WHERE id % 7 = 0")
+            spark.sql("SELECT * FROM footer_test.default.positions.delete_files")
+              .count() should be > 0L
+          }
+          val query = "SELECT id, payload, _file, _pos FROM footer_test.default.positions " +
+            "WHERE payload = '2' AND id > 100"
+          val cpu = spark.sql(query)
+          cpu.rdd.getNumPartitions should be > 1
+          val expected = cpu.collect().toSeq.sortBy(_.getLong(0))
+          expected should not be empty
+          spark.conf.set("spark.rapids.sql.enabled", "true")
+          for (reader <- Seq("COALESCING", "MULTITHREADED")) {
+            spark.conf.set("spark.rapids.sql.format.parquet.reader.type", reader)
+            (0 until 2).foreach { _ =>
+              val gpu = spark.sql(query)
+              gpu.collect().toSeq.sortBy(_.getLong(0)) shouldBe expected
+              gpu.queryExecution.executedPlan.find(_.isInstanceOf[GpuBatchScanExec])
                 .isDefined shouldBe true
             }
           }
