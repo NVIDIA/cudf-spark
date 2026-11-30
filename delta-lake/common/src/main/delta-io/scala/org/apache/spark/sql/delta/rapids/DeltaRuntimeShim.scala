@@ -112,18 +112,22 @@ trait DeltaRuntimeShim {
 
 object DeltaRuntimeShim {
   private val SparkVersion = """^(\d+)\.(\d+)\.(\d+).*""".r
-  private val SUPPORTED_DELTA_43_VERSIONS = Set("4.3.0", "4.3.1", "4.3.2.2")
-  private val DELTA_43_FILTER_IS_MANAGED_LOCATION_VERSIONS =
-    SUPPORTED_DELTA_43_VERSIONS - "4.3.0"
+  private val Delta432PatchVersion = """^4\.3\.2\.\d+$""".r
+  private val SUPPORTED_OSS_DELTA_43_VERSIONS = Set("4.3.0", "4.3.1")
 
   private def isDelta42Plus(deltaVersion: String): Boolean =
-    deltaVersion.startsWith("4.2.") || deltaVersion.startsWith("4.3.")
+    deltaVersion != null &&
+      (deltaVersion.startsWith("4.2.") || deltaVersion.startsWith("4.3."))
+
+  private def isDelta432PatchVersion(deltaVersion: String): Boolean =
+    deltaVersion != null && Delta432PatchVersion.pattern.matcher(deltaVersion).matches()
 
   private[rapids] def isSupportedDelta43Version(deltaVersion: String): Boolean =
-    SUPPORTED_DELTA_43_VERSIONS.contains(deltaVersion)
+    SUPPORTED_OSS_DELTA_43_VERSIONS.contains(deltaVersion) ||
+      isDelta432PatchVersion(deltaVersion)
 
   private[rapids] def shouldFilterIsManagedLocationProperty(deltaVersion: String): Boolean =
-    DELTA_43_FILTER_IS_MANAGED_LOCATION_VERSIONS.contains(deltaVersion)
+    deltaVersion == "4.3.1" || isDelta432PatchVersion(deltaVersion)
 
   private[rapids] def getDelta42PlusShimClassName(
       deltaVersion: String,
