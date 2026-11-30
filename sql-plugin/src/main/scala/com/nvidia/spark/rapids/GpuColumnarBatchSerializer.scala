@@ -171,13 +171,17 @@ class GpuColumnarBatchSerializer(metrics: Map[String, GpuMetric], dataTypes: Arr
                                  kudoMeasureBufferCopy: Boolean)
   extends Serializer with Serializable {
 
+  /**
+   * Whether this serializer writes with `KudoGpuSerializerInstance`, which needs each batch
+   * with columns sliced and serialized on the GPU by the partitioner.
+   */
+  def needsKudoGPUSlicing: Boolean = useKudo && kudoMode == ShuffleKudoMode.GPU
+
   override def newInstance(): SerializerInstance = {
-    if (useKudo) {
-      if (kudoMode == ShuffleKudoMode.GPU) {
-        new KudoGpuSerializerInstance(metrics, dataTypes)
-      } else {
-        new KudoSerializerInstance(metrics, dataTypes, kudoMeasureBufferCopy)
-      }
+    if (needsKudoGPUSlicing) {
+      new KudoGpuSerializerInstance(metrics, dataTypes)
+    } else if (useKudo) {
+      new KudoSerializerInstance(metrics, dataTypes, kudoMeasureBufferCopy)
     } else {
       new GpuColumnarBatchSerializerInstance(metrics)
     }

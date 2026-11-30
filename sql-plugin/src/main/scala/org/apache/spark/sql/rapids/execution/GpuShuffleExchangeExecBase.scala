@@ -478,7 +478,8 @@ object GpuShuffleExchangeExecBase {
       rdd
     }
     val partitioner: GpuExpression = getPartitioner(newRdd, outputAttributes,
-      newPartitioning, metrics, rangeBoundaryPlan)
+      newPartitioning, metrics, rangeBoundaryPlan, serializer, useGPUShuffle,
+      useMultiThreadedShuffle)
     val useRangeInputBatching = rangeInputBatchingEnabled &&
       newPartitioning.isInstanceOf[GpuRangePartitioning]
     // Inject debugging subMetrics, such as D2HTime before SliceOnCpu
@@ -644,7 +645,10 @@ object GpuShuffleExchangeExecBase {
     outputAttributes: Seq[Attribute],
     newPartitioning: GpuPartitioning,
     metrics: Map[String, GpuMetric],
-    rangeBoundaryPlan: Option[GpuRangeBoundaryExec]): GpuExpression with GpuPartitioning = {
+    rangeBoundaryPlan: Option[GpuRangeBoundaryExec],
+    serializer: Serializer,
+    useGPUShuffle: Boolean,
+    useMultiThreadedShuffle: Boolean): GpuExpression with GpuPartitioning = {
     newPartitioning match {
       case h: GpuHashPartitioning =>
         GpuBindReferences.bindReference(h, outputAttributes, metrics)
@@ -670,7 +674,9 @@ object GpuShuffleExchangeExecBase {
         new GpuRangePartitioner(bounds, sorter,
           boundaryProjection.map(_ => boundarySorter), boundaryProjection)
       case GpuSinglePartitioning =>
-        GpuSinglePartitioning
+        // Slice exactly as this shuffle's writer and serializer expect.
+        GpuSinglePartitioner(useGPUShuffle, useMultiThreadedShuffle,
+          serializer.asInstanceOf[GpuColumnarBatchSerializer].needsKudoGPUSlicing)
       case rrp: GpuRoundRobinPartitioning =>
         GpuBindReferences.bindReference(rrp, outputAttributes, metrics)
       case _ => sys.error(s"Exchange not implemented for $newPartitioning")

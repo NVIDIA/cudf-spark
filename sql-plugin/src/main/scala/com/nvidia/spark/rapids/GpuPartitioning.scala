@@ -30,7 +30,10 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-trait GpuPartitioning extends Partitioning {
+// Serializable so a map task gets this trait's fields as the driver set them. Scala keeps them
+// in the first class that mixes the trait in, and Java deserialization reruns the constructor
+// of a class that is not Serializable, which reads the task's conf and resets the debug metric.
+trait GpuPartitioning extends Partitioning with Serializable {
   private[this] val (
     maxCpuBatchSize, maxCompressionBatchSize, _useGPUShuffle,
         _useKudoGPUSlicing, _useMultiThreadedShuffle) = {
