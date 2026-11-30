@@ -328,10 +328,14 @@ def test_delta_eager_clustered_append_writes_once(spark_tmp_path, spark_tmp_tabl
         spark.sql(f"INSERT INTO {delta_path_identifier(path)} "
                   f"SELECT /*+ REPARTITION(4) */ * FROM {view_name}").collect()
 
+    def assert_no_gpu_delta_writer(callback, plans):
+        assert not any(callback.contains(plan, "GpuRapidsDeltaWriteExec") for plan in plans), \
+            "Eager clustering should write through the CPU Delta writer"
+
     # Eager clustering writes through the CPU Delta writer; no GPU data-writing operator runs.
     assert_gpu_and_cpu_writes_are_equal_collect(
         append, lambda spark, path: spark.read.format("delta").load(path), data_path,
-        conf=conf, required_gpu_classes=[])
+        conf=conf, required_gpu_classes=[], plan_assertion=assert_no_gpu_delta_writer)
 
     def committed_files(spark, run):
         history = spark.sql(f"DESCRIBE HISTORY {delta_path_identifier(data_path + '/' + run)}")
@@ -340,6 +344,8 @@ def test_delta_eager_clustered_append_writes_once(spark_tmp_path, spark_tmp_tabl
 
     cpu_files = with_cpu_session(lambda spark: committed_files(spark, "CPU"))
     gpu_files = with_cpu_session(lambda spark: committed_files(spark, "GPU"))
+    # Without eager clustering both runs would commit one file per shuffle partition.
+    assert cpu_files == ["1"], f"CPU run did not eagerly cluster, committed {cpu_files} files"
     assert gpu_files == cpu_files, \
         f"GPU run committed {gpu_files} files, CPU run committed {cpu_files}"
 
