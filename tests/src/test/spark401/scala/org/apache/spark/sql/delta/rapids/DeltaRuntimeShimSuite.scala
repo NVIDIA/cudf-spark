@@ -157,6 +157,7 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
     Seq("3.2.1", "3.1.0", "4.0.0").foreach { deltaVersion =>
       assert(DeltaRuntimeShim.getDelta33ShimClassName(deltaVersion).isEmpty)
     }
+    assert(DeltaRuntimeShim.getDelta33ShimClassName(null).isEmpty)
   }
 
   test("claimed DeltaParquetFileFormat scan runs on GPU") {

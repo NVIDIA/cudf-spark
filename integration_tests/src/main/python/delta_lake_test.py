@@ -2164,6 +2164,7 @@ def test_delta_deletion_vector_count_star_after_empty_batch(
         ("4.3.2", False, False, False, False, False),
         ("4.3.2.", False, False, False, False, False),
         ("4.3.2.x", False, False, False, False, False),
+        ("4.3.2.\u0663", False, False, False, False, False),
         ("4.3.2.2-SNAPSHOT", False, False, False, False, False),
         ("4.3.2.2.1", False, False, False, False, False),
         ("4.3.3", False, False, False, False, False),
