@@ -803,6 +803,46 @@ class SpillablePartialFileHandleSuite
     }
   }
 
+  private def closeHandleBounded(handle: SpillablePartialFileHandle, timeoutMs: Long): Boolean = {
+    val closer = new Thread(() => {
+      try {
+        handle.close()
+      } catch {
+        case _: Exception =>
+      }
+    }, "partial-file-bounded-closer")
+    closer.setDaemon(true)
+    closer.start()
+    closer.join(timeoutMs)
+    !closer.isAlive
+  }
+
+  private def cleanupHandleAfterWorkers(
+      handle: SpillablePartialFileHandle,
+      tempFile: File,
+      workers: Thread*): Unit = {
+    workers.foreach { t =>
+      if (t != null) {
+        t.interrupt()
+        t.join(5000)
+      }
+    }
+    val allStopped = workers.forall(t => t == null || !t.isAlive)
+    if (allStopped && closeHandleBounded(handle, 5000)) {
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    } else {
+      // Unregister from hostStore without acquiring handle's monitor so afterEach()
+      // SpillFramework.shutdown() -> hostStore.close() cannot hang on a stuck worker.
+      try {
+        SpillFramework.removeFromHostStore(handle)
+      } catch {
+        case _: Exception =>
+      }
+    }
+  }
+
   test("close() waits for an in-flight write() before freeing the HostMemoryBuffer") {
     val tempFile = File.createTempFile("test-deterministic-write-close-", ".tmp")
     val insideWrite = new CountDownLatch(1)
@@ -831,6 +871,7 @@ class SpillablePartialFileHandleSuite
         case t: Throwable => writeError.set(t)
       }
     }, "partial-file-deterministic-writer")
+    writerThread.setDaemon(true)
 
     val closeFinished = new AtomicBoolean(false)
     val closeThread = new Thread(() => {
@@ -842,6 +883,7 @@ class SpillablePartialFileHandleSuite
         closeFinished.set(true)
       }
     }, "partial-file-deterministic-closer")
+    closeThread.setDaemon(true)
 
     try {
       writerThread.start()
@@ -875,12 +917,7 @@ class SpillablePartialFileHandleSuite
       }
     } finally {
       releaseWrite.countDown()
-      writerThread.join(5000)
-      closeThread.join(5000)
-      handle.close()
-      if (tempFile.exists()) {
-        tempFile.delete()
-      }
+      cleanupHandleAfterWorkers(handle, tempFile, writerThread, closeThread)
     }
   }
 
@@ -913,6 +950,7 @@ class SpillablePartialFileHandleSuite
         case t: Throwable => writeError.set(t)
       }
     }, "partial-file-finish-writer")
+    writerThread.setDaemon(true)
 
     val finishThread = new Thread(() => {
       try {
@@ -923,6 +961,7 @@ class SpillablePartialFileHandleSuite
         finishCompleted.set(true)
       }
     }, "partial-file-finish-caller")
+    finishThread.setDaemon(true)
 
     try {
       writerThread.start()
@@ -953,12 +992,7 @@ class SpillablePartialFileHandleSuite
       assert(Arrays.equals(readBack, chunk))
     } finally {
       releaseWrite.countDown()
-      writerThread.join(5000)
-      finishThread.join(5000)
-      handle.close()
-      if (tempFile.exists()) {
-        tempFile.delete()
-      }
+      cleanupHandleAfterWorkers(handle, tempFile, writerThread, finishThread)
     }
   }
 
@@ -1134,6 +1168,7 @@ class SpillablePartialFileHandleSuite
           case t: Throwable => unexpectedError.set(t)
         }
       }, s"partial-file-writer-$iter")
+      writerThread.setDaemon(true)
 
       try {
         writerThread.start()
@@ -1141,7 +1176,7 @@ class SpillablePartialFileHandleSuite
         if (iter % 2 == 0) {
           Thread.`yield`()
         }
-        handle.close()
+        assert(closeHandleBounded(handle, 5000), s"handle.close() hung on iteration $iter")
         writerThread.join(5000)
         assert(!writerThread.isAlive, s"writer thread stuck on iteration $iter")
         assert(unexpectedError.get() == null,
@@ -1155,11 +1190,7 @@ class SpillablePartialFileHandleSuite
           handle.write(1)
         }
       } finally {
-        handle.close()
-        writerThread.join(5000)
-        if (tempFile.exists()) {
-          tempFile.delete()
-        }
+        cleanupHandleAfterWorkers(handle, tempFile, writerThread)
       }
     }
   }

@@ -222,32 +222,39 @@ class SpillablePartialFileHandle private (
           return false
         }
 
-        try {
+        // Only fall back to spilling currentBuffer for failures before newBuffer takes ownership.
+        val newBufferOpt = try {
           // Allocate new larger buffer outside this handle's monitor so spill selection
           // triggered by HostAlloc cannot cycle with another handle's monitor.
-          val newBuffer = ai.rapids.cudf.HostMemoryBuffer.allocate(newCapacity, false)
-          closeOnExcept(newBuffer) { _ =>
+          val allocated = ai.rapids.cudf.HostMemoryBuffer.allocate(newCapacity, false)
+          closeOnExcept(allocated) { _ =>
             // Copy existing data
-            newBuffer.copyFromHostBuffer(0, currentBuffer, 0, writePosition)
+            allocated.copyFromHostBuffer(0, currentBuffer, 0, writePosition)
           }
-          // Remove old buffer tracking and swap host reference before closing old buffer
-          SpillFramework.removeFromHostStore(this)
-          synchronized {
-            host = Some(newBuffer)
-            currentBufferCapacity = newCapacity
-          }
-          currentBuffer.close()
-          SpillFramework.stores.hostStore.trackNoSpill(this)
-
-          expansionCount += 1
-          logDebug(s"Expanded buffer from $oldCapacity to $newCapacity bytes " +
-            s"(required $requiredCapacity bytes)")
-          true
+          Some(allocated)
         } catch {
           case e: Exception =>
             logDebug(s"Failed to allocate buffer of $newCapacity bytes, " +
               s"spilling to disk", e)
             spillBufferToFileAndSwitch(currentBuffer)
+            None
+        }
+        newBufferOpt match {
+          case Some(newBuffer) =>
+            // Remove old buffer tracking and swap host reference before closing old buffer
+            SpillFramework.removeFromHostStore(this)
+            synchronized {
+              host = Some(newBuffer)
+              currentBufferCapacity = newCapacity
+            }
+            currentBuffer.close()
+            SpillFramework.stores.hostStore.trackNoSpill(this)
+
+            expansionCount += 1
+            logDebug(s"Expanded buffer from $oldCapacity to $newCapacity bytes " +
+              s"(required $requiredCapacity bytes)")
+            true
+          case None =>
             false
         }
       case None =>

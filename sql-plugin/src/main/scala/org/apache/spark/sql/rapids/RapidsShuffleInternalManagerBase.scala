@@ -636,6 +636,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       partitionRecords,
       maxPartitionIdQueued,
       merger)
+    beforeRegisterActiveBatch(batchId)
     val alreadyAborted = activeBatchesLock.synchronized {
       if (aborted) {
         true
@@ -1069,6 +1070,9 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       }
     }
   }
+
+  /** Test hook invoked after a batch writer is registered and before active batch tracking. */
+  private[rapids] def beforeRegisterActiveBatch(batchId: Int): Unit = ()
 
   /** Test hook invoked after partial files are finalized and before catalog ownership transfer. */
   private[rapids] def beforeCatalogPublish(): Unit = ()

@@ -70,7 +70,7 @@ abstract class RapidsShuffleWriter[K, V]()
         writer.abort(null)
       } catch {
         case NonFatal(e) =>
-          logWarning(s"Failed to abort map output writer: ${e.getMessage}")
+          logWarning("Failed to abort map output writer", e)
       }
       throw new IOException("Shuffle writer has already been stopped")
     }
