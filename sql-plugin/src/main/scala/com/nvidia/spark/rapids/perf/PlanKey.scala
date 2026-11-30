@@ -229,6 +229,8 @@ object PlanKey extends PredicateHelper {
           case s: String => shape = addStringToHash(shape, s)
           case v @ (_: Boolean | _: Char | _: Byte | _: Short | _: Int | _: Long) =>
             shape = addToHash(shape, hashOfValue(v))
+          case Some(s: String) => shape = addStringToHash(shape, s) // e.g. a time zone id
+          // Other fields, such as an ANSI evaluation mode, are not part of the key yet.
           case _ =>
         }
         e.children.foreach(add)

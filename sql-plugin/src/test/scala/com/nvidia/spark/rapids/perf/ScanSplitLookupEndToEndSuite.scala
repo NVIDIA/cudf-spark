@@ -46,21 +46,20 @@ class ScanSplitLookupEndToEndSuite extends AnyFunSuite {
   private final class Env(heuristic: ScanSplitHeuristic) {
 
     /**
-     * The lookup as `fileSourceSplit` makes it: the group number from 1 (1 exact, 2 near,
-     * 3 related) and the ratio, if any.
+     * The lookup as `fileSourceSplit` makes it: the number from 1 of the closest query that
+     * finds a reading (1 exact, 2 near, 3 related) and its ratio, if any.
      */
-    def find(key: PlanKey, size: Long,
-        aggregate: RatioAggregate = RatioAggregate.Latest): Option[(Int, Double)] = {
-      readings(key, size).flatMap(aggregate.choose)
-        .collect { case (ratio, group) if MetricHistory.isUsable(ratio) => (group + 1, ratio) }
-    }
+    def find(key: PlanKey, size: Long): Option[(Int, Double)] =
+      readings(key, size).flatMap { results =>
+        val closest = results.indexWhere(_.nonEmpty)
+        if (closest < 0) None else Some((closest + 1, results(closest).head))
+      }
 
-    /** The scan's readings, as the store returns them, ranked into its groups. */
-    def readings(key: PlanKey, size: Long): Option[Seq[Seq[Double]]] = {
-      val historyKey = ScanHistoryKey(key, size)
-      heuristic.historyOf.lookup(historyKey.query, ScanHistoryKey.LookupLimit,
-        System.currentTimeMillis(), Policy, Some(Duration.ofDays(7))).map(historyKey.groups)
-    }
+    /** The newest reading of each of the scan's queries, as the store returns them. */
+    def readings(key: PlanKey, size: Long): Option[Seq[Seq[Double]]] =
+      heuristic.historyOf.lookup(ScanHistoryKey(key, size).queries, 1,
+        System.currentTimeMillis(), Policy, Some(Duration.ofDays(7)))
+        .map(_.map(_.map(_.value())))
 
     /** Records `ratio` (asynchronous in the store) and waits until its own key finds it. */
     def record(key: PlanKey, size: Long, ratio: Double): Unit = {
@@ -142,15 +141,15 @@ class ScanSplitLookupEndToEndSuite extends AnyFunSuite {
     }
   }
 
-  test("the store returns every reading once, and the scan ranks each in its closest group") {
+  test("each query returns its newest matching reading, in one call") {
     withHistory { env =>
       env.record(day1, Size, 4.0)
       env.record(day1, Size + 1, 5.0)
       env.record(day2, Size, 6.0)
       env.record(day1, Size, 3.0)
-      assert(env.readings(day1, Size).contains(Seq(Seq(3.0, 4.0), Seq(5.0), Seq(6.0))))
-      assert(env.readings(PlanKey(plan, 21L), Size)
-        .contains(Seq(Seq(), Seq(), Seq(3.0, 6.0, 5.0, 4.0))))
+      // Related matches any literals, so its newest reading is day 1's exact one.
+      assert(env.readings(day1, Size).contains(Seq(Seq(3.0), Seq(5.0), Seq(3.0))))
+      assert(env.readings(PlanKey(plan, 21L), Size).contains(Seq(Seq(), Seq(), Seq(3.0))))
       assert(env.readings(PlanKey(plan ^ 1L, 21L), Size).contains(Seq(Seq(), Seq(), Seq())))
     }
   }
@@ -167,26 +166,6 @@ class ScanSplitLookupEndToEndSuite extends AnyFunSuite {
         assert(env.find(PlanKey(key.plan, 777L), Size - 1) == Some((3, ratio)))
         assert(env.find(PlanKey(key.plan ^ 1L, key.literals), Size).isEmpty)
       }
-    }
-  }
-
-  private val newDay = PlanKey(plan, 999L)
-
-  test("strict uses the exact readings only; mean the closest group's") {
-    withHistory { env =>
-      env.record(PlanKey(plan, 100L), Size, 3.0)
-      env.record(PlanKey(plan, 101L), Size, 4.0)
-      assert(env.find(newDay, Size, RatioAggregate.Strict).isEmpty)
-      assert(env.find(newDay, Size, RatioAggregate.Mean) == Some((3, 3.5)))
-      env.record(newDay, Size, 2.0)
-      assert(env.find(newDay, Size, RatioAggregate.Strict) == Some((1, 2.0)))
-    }
-  }
-
-  test("consistent is not implemented yet: no ratio, so Spark's split") {
-    withHistory { env =>
-      env.record(newDay, Size, 2.0)
-      assert(env.find(newDay, Size, RatioAggregate.Consistent).isEmpty)
     }
   }
 }

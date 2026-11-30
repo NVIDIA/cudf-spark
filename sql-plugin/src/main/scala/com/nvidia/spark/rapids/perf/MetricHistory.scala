@@ -56,17 +56,17 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
   def declare(policy: HistoryPolicy): Boolean = declaredIn(store(), policy)
 
   /**
-   * One call to the store: the newest readings, at most `limit`, within `maxAge` whose
-   * dimensions match `where` (a dimension it leaves out matches any value), each with the values
-   * of the dimensions `where` leaves out or lists. None if the lookup could not be made
-   * (untrackable match, not declared, error); else the usable readings, newest first.
+   * One call to the store for a batch of queries: for each, the newest readings, at most
+   * `limit`, within `maxAge` whose dimensions match it (a dimension it leaves out matches any
+   * value). None if the lookup could not be made (untrackable match, not declared, error); else
+   * each query's usable readings, newest first, in the order of `where`.
    */
   def lookup(
-      where: => Map[String, DimMatch],
+      where: => Seq[Map[String, DimMatch]],
       limit: Int,
       nowMs: Long,
       policy: HistoryPolicy,
-      maxAge: Option[Duration] = None): Option[IndexedSeq[Reading]] = {
+      maxAge: Option[Duration] = None): Option[IndexedSeq[IndexedSeq[Reading]]] = {
     checkedMatches(where).flatMap { matches =>
       val current = store()
       if (!declaredIn(current, policy)) {
@@ -76,12 +76,14 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
           val ageMs = math.min(
             maxAge.getOrElse(family.retention.planningMaxAge()).toMillis,
             family.retention.storageRetention().toMillis)
-          val query = MetricQuery.builder(family.metric)
-            .where(matches.asJava)
-            .window(nowMs - ageMs, nowMs + 1)
-            .limit(limit)
-            .build()
-          looked(current.lookup(Collections.singletonList(query), policy.planningTimeout))
+          val queries = matches.map { m =>
+            MetricQuery.builder(family.metric)
+              .where(m.asJava)
+              .window(nowMs - ageMs, nowMs + 1)
+              .limit(limit)
+              .build()
+          }
+          looked(current.lookup(queries.asJava, policy.planningTimeout), queries.size)
         } catch {
           case t: Throwable if MetricHistory.isContained(t) =>
             abstain(s"lookup-${t.getClass.getName}", s"lookup failed (${t.getClass.getName})")
@@ -115,25 +117,26 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
   /** For tests. */
   private[perf] def reportedReasons: Set[String] = reported.asScala.toSet
 
-  /** The usable readings of a lookup's one result. */
+  /** The usable readings of each of a lookup's `expected` results; None if any is not OK. */
   private def looked(
-      responses: JList[Result[JList[Reading]]]): Option[IndexedSeq[Reading]] = {
-    if (responses == null || responses.size() != 1 || responses.get(0) == null ||
-        responses.get(0).status() == null) {
+      responses: JList[Result[JList[Reading]]],
+      expected: Int): Option[IndexedSeq[IndexedSeq[Reading]]] = {
+    if (responses == null || responses.size() != expected ||
+        responses.asScala.exists(r => r == null || r.status() == null)) {
       abstain("lookup-malformed", "lookup returned a malformed response")
       None
     } else {
-      val response = responses.get(0)
-      val status = response.status()
-      if (status.code() != Status.Code.OK) {
-        abstain(s"lookup-${status.code()}", s"lookup returned ${status.code()}")
-        None
-      } else if (response.value() == null) {
-        abstain("lookup-malformed", "lookup returned a malformed response")
-        None
-      } else {
-        // No readings is no evidence, not an error.
-        Some(response.value().asScala.filter(r => MetricHistory.isUsable(r.value())).toIndexedSeq)
+      responses.asScala.find(_.status().code() != Status.Code.OK) match {
+        case Some(failed) =>
+          abstain(s"lookup-${failed.status().code()}", s"lookup returned ${failed.status().code()}")
+          None
+        case None if responses.asScala.exists(_.value() == null) =>
+          abstain("lookup-malformed", "lookup returned a malformed response")
+          None
+        case None =>
+          // No readings is no evidence, not an error.
+          Some(responses.asScala.map(_.value().asScala
+            .filter(r => MetricHistory.isUsable(r.value())).toIndexedSeq).toIndexedSeq)
       }
     }
   }
@@ -213,11 +216,11 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
    * They may name fewer dimensions than the family has; the rest match any value.
    */
   private def checkedMatches(
-      where: => Map[String, DimMatch]): Option[Map[String, DimMatch]] = {
+      where: => Seq[Map[String, DimMatch]]): Option[Seq[Map[String, DimMatch]]] = {
     try {
       val all = where
       val declared = family.dimensions.map(d => d.name() -> d.kind()).toMap
-      val matched = all.toSeq
+      val matched = all.flatten
       if (!matched.forall { case (name, match_) =>
           declared.contains(name) && match_.values().asScala.forall(_.kind() == declared(name)) }) {
         report("key-mismatch", s"History metric ${family.name} v${family.version}: the key does " +

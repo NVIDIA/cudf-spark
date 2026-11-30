@@ -86,30 +86,36 @@ class HistoryMetricSuite extends AnyFunSuite {
     (store, history)
   }
 
-  /** The value and the `columns` label of each reading of a lookup. */
-  private def found(readings: Option[IndexedSeq[Reading]]): Option[Seq[(Double, Option[Long])]] =
-    readings.map(_.map(r => r.value() -> Option(r.dims().get("columns")).map(_.longValue())))
+  /** The value and the `columns` label of each reading of a one-query lookup. */
+  private def found(
+      results: Option[IndexedSeq[IndexedSeq[Reading]]]): Option[Seq[(Double, Option[Long])]] =
+    results.map(_.head.map(r => r.value() -> Option(r.dims().get("columns")).map(_.longValue())))
 
   test("one lookup returns the newest matching readings, labelled with their listed dimensions") {
     val now = System.currentTimeMillis()
     val (store, history) = withTwoReadings(now)
     val listed = Map("table" -> is(DimValue.of("t")), "columns" -> oneOf(3L, 4L, 5L))
     // Both readings, newest first, each with the columns it was recorded with.
-    assert(found(history.lookup(listed, 10, now, policy))
+    assert(found(history.lookup(Seq(listed), 10, now, policy))
       .contains(Seq(2.0 -> Some(5L), 4.0 -> Some(3L))))
     assert(store.lookupCalls.size == 1, "one request")
     assert(store.lookupCalls.head._1.limit() == 10)
     // A dimension matched with one value is not a label; the limit keeps the newest.
     val exact = Map("table" -> is(DimValue.of("t")), "columns" -> is(DimValue.of(3L)))
-    assert(found(history.lookup(exact, 10, now, policy)).contains(Seq(4.0 -> None)))
-    assert(found(history.lookup(listed, 1, now, policy)).contains(Seq(2.0 -> Some(5L))))
+    assert(found(history.lookup(Seq(exact), 10, now, policy)).contains(Seq(4.0 -> None)))
+    assert(found(history.lookup(Seq(listed), 1, now, policy)).contains(Seq(2.0 -> Some(5L))))
     // A dimension left out is a label too.
     val byTable = Map("table" -> is(DimValue.of("t")))
-    assert(found(history.lookup(byTable, 10, now, policy))
+    assert(found(history.lookup(Seq(byTable), 10, now, policy))
       .contains(Seq(2.0 -> Some(5L), 4.0 -> Some(3L))))
     // No reading is an answer, not a failure.
-    assert(history.lookup(Map("table" -> is(DimValue.of("u"))), 10, now, policy)
-      .contains(Vector()))
+    assert(history.lookup(Seq(Map("table" -> is(DimValue.of("u")))), 10, now, policy)
+      .contains(Vector(Vector())))
+    // A batch answers each query, in order, in one call.
+    val calls = store.lookupCalls.size
+    assert(history.lookup(Seq(exact, byTable), 10, now, policy).map(_.map(_.map(_.value())))
+      .contains(Vector(Vector(4.0), Vector(2.0, 4.0))))
+    assert(store.lookupCalls.size == calls + 2)
     assert(history.reportedReasons.isEmpty)
   }
 
@@ -119,8 +125,8 @@ class HistoryMetricSuite extends AnyFunSuite {
     val none = java.util.Collections.emptyMap[String, DimValue]()
     store.lookupRaw = Some(java.util.Collections.singletonList(Result.ok(java.util.Arrays.asList(
       Reading.of(-1.0, now, none), Reading.of(0.0, now, none), Reading.of(3.0, now - 1, none)))))
-    assert(history.lookup(Map("table" -> is(DimValue.of("t"))), 10, now, policy)
-      .map(_.map(_.value())).contains(Vector(3.0)))
+    assert(history.lookup(Seq(Map("table" -> is(DimValue.of("t")))), 10, now, policy)
+      .map(_.head.map(_.value())).contains(Vector(3.0)))
   }
 
   test("an error status, a malformed response or a store without lookup gives no answer") {
@@ -142,7 +148,7 @@ class HistoryMetricSuite extends AnyFunSuite {
     cases.foreach { case (reason, breakStore) =>
       val (store, history) = withTwoReadings(now)
       breakStore(store)
-      assert(history.lookup(byTable, 10, now, policy).isEmpty, reason)
+      assert(history.lookup(Seq(byTable), 10, now, policy).isEmpty, reason)
       assert(history.reportedReasons == Set(reason))
     }
   }
@@ -155,7 +161,7 @@ class HistoryMetricSuite extends AnyFunSuite {
     history.record(Map("table" -> DimValue.of("t")), 4.0, now, policy)
     history.record(Map("table" -> DimValue.of(1L), "columns" -> DimValue.of(3L)), 4.0, now, policy)
     // A lookup may name fewer dimensions, but each one in its declared kind.
-    assert(history.lookup(Map("table" -> is(DimValue.of(1L))), 10, now, policy).isEmpty)
+    assert(history.lookup(Seq(Map("table" -> is(DimValue.of(1L)))), 10, now, policy).isEmpty)
     assert(store.offered.isEmpty && store.lookupCalls.isEmpty)
     assert(history.reportedReasons == Set("key-mismatch"))
   }

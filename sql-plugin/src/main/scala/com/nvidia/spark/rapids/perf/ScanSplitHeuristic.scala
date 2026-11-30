@@ -23,7 +23,7 @@ import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
 import com.nvidia.spark.history.{DimensionSpec, DimMatch, DimValue, MetricStore, MetricStores,
-  Reading, Retention}
+  Retention}
 import com.nvidia.spark.rapids.{GpuMetric, NoopMetric, RapidsConf, ScanWithMetrics}
 
 import org.apache.spark.SparkContext
@@ -91,48 +91,30 @@ final case class ScanHistoryKey(key: PlanKey, size: Long) {
     ScanExpansionRatio.sizeDimension -> DimValue.of(size))
 
   /**
-   * The one lookup of this scan: the same plan, any literals, the same or a neighbouring size
-   * bucket. Each reading comes back with its literals and size, which `groups` ranks.
-   */
-  def query: Map[String, DimMatch] = Map(
-    ScanExpansionRatio.planDimension -> DimMatch.equalTo(DimValue.of(key.plan)),
-    ScanExpansionRatio.sizeDimension ->
-      DimMatch.in(Seq(size - 1, size, size + 1).filter(_ >= 0L).map(DimValue.of).asJava))
-
-  /**
-   * The readings of `query`, newest first, ranked into groups, closest first; a reading is in
-   * the first group it fits:
-   *  1. exact: the same literals and size bucket;
-   *  2. near: the same literals, a neighbouring size bucket;
-   *  3. related: other literals.
+   * The lookups of this scan, closest first; the first that finds a reading gives the ratio:
+   *  1. exact: the same plan, literals and size bucket;
+   *  2. near: the same plan and literals, a neighbouring size bucket;
+   *  3. related: the same plan and the same or a neighbouring size bucket, any literals.
    * A scan of the same query that ran on another day has other literals, so it finds the earlier
-   * days in the related group.
+   * days as related.
    */
-  def groups(readings: Seq[Reading]): Seq[Seq[Double]] = {
-    def label(reading: Reading, name: String): Option[Long] =
-      Option(reading.dims().get(name)).map(_.longValue())
-    val rank = readings.map { reading =>
-      val sameLiterals =
-        label(reading, ScanExpansionRatio.literalsDimension).contains(key.literals)
-      val group = if (!sameLiterals) {
-        2
-      } else if (label(reading, ScanExpansionRatio.sizeDimension).contains(size)) {
-        0
-      } else {
-        1
-      }
-      group -> reading.value()
-    }
-    (0 until 3).map(group => rank.collect { case (`group`, value) => value })
+  def queries: Seq[Map[String, DimMatch]] = {
+    def sizes(buckets: Long*): DimMatch =
+      DimMatch.in(buckets.filter(_ >= 0L).map(DimValue.of).asJava)
+    val plan = ScanExpansionRatio.planDimension -> DimMatch.equalTo(DimValue.of(key.plan))
+    val literals =
+      ScanExpansionRatio.literalsDimension -> DimMatch.equalTo(DimValue.of(key.literals))
+    val sizeDim = ScanExpansionRatio.sizeDimension
+    Seq(
+      Map(plan, literals, sizeDim -> sizes(size)),
+      Map(plan, literals, sizeDim -> sizes(size - 1, size + 1)),
+      Map(plan, sizeDim -> sizes(size - 1, size, size + 1)))
   }
 }
 
 object ScanHistoryKey {
 
-  /** The most readings one lookup returns, the newest; ample for a week of one scan's runs. */
-  val LookupLimit: Int = 1000
-
-  /** The names of `ScanHistoryKey.groups`, by index, for the log. */
+  /** The names of `ScanHistoryKey.queries`, by index, for the log. */
   val GroupNames: Seq[String] = Seq("exact", "near", "related")
 
 
@@ -153,18 +135,15 @@ object ScanHistoryKey {
  * @param minBytes lower bound of a learned split (`minBytes`)
  * @param maxBytes upper bound of a learned split (`maxBytes`)
  * @param maxAge how old a reading may be (`maxAgeDays`)
- * @param aggregate how the readings of the closest group that has any are combined (`aggregate`)
  */
 final case class ScanSplitLimits(
     minBytes: Long,
     maxBytes: Long,
-    maxAge: Duration,
-    aggregate: RatioAggregate = RatioAggregate.Latest)
+    maxAge: Duration)
 
 object ScanSplitLimits {
   def apply(conf: RapidsConf): ScanSplitLimits = ScanSplitLimits(
-    conf.historyScanSplitMinBytes, conf.historyScanSplitMaxBytes, conf.historyScanSplitMaxAge,
-    RatioAggregate.byName(conf.historyScanSplitAggregate))
+    conf.historyScanSplitMinBytes, conf.historyScanSplitMaxBytes, conf.historyScanSplitMaxAge)
 }
 
 /**
@@ -245,18 +224,19 @@ class ScanSplitHeuristic(store: () => MetricStore) extends Logging {
   private[perf] def historyOf: MetricHistory = history
 
   /**
-   * The ratio the aggregate chooses from the readings of the scan's one lookup (see
-   * `ScanHistoryKey.query` and `groups`), and the index of its group. None if no group gives a
-   * ratio, or the lookup failed.
+   * The newest reading of the closest of the scan's lookups that finds one (see
+   * `ScanHistoryKey.queries`), and that lookup's index. None if none finds one, or the lookup
+   * failed.
    */
   private def lookup(
       key: ScanHistoryKey,
       nowMs: Long,
       policy: HistoryPolicy,
       limits: ScanSplitLimits): Option[(Double, Int)] =
-    history.lookup(key.query, ScanHistoryKey.LookupLimit, nowMs, policy, Some(limits.maxAge))
-      .flatMap(readings => limits.aggregate.choose(key.groups(readings)))
-      .filter { case (ratio, _) => MetricHistory.isUsable(ratio) }
+    history.lookup(key.queries, 1, nowMs, policy, Some(limits.maxAge)).flatMap { results =>
+      val closest = results.indexWhere(_.nonEmpty)
+      if (closest < 0) None else Some((results(closest).head.value(), closest))
+    }
 
   /**
    * History-based or static, never a blend: the static split is `ctx.maxSplitBytes`, which is
