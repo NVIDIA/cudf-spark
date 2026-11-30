@@ -134,7 +134,7 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
       // CastStrings performs Int arithmetic with the cuDF scale, and floating-point conversion
       // uses powers of ten within Spark's precision range. Fall back for more extreme scales
       // before either native conversion can overflow its intermediate arithmetic.
-      math.abs(to.scale.toLong) <= DecimalType.MAX_PRECISION
+      GpuCast.isNativeDecimalScaleSupported(to)
     case (ArrayType(from, _), ArrayType(to, _)) =>
       areGpuNativeToDecimalScalesSupported(from, to)
     case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
@@ -363,6 +363,9 @@ class CastOptions(
 }
 
 object GpuCast {
+  private[rapids] def isNativeDecimalScaleSupported(decimalType: DecimalType): Boolean =
+    math.abs(decimalType.scale.toLong) <= DecimalType.MAX_PRECISION
+
   private val BIG_DECIMAL_LONG_MIN = BigDecimal(Long.MinValue)
   private val BIG_DECIMAL_LONG_MAX = BigDecimal(Long.MaxValue)
 

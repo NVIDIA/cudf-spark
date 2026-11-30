@@ -20,6 +20,7 @@ from asserts import *
 from conftest import is_databricks_runtime, spark_jvm
 from conftest import is_not_utc
 from data_gen import *
+from decimal import Decimal
 from functools import reduce
 from pyspark.sql import Row
 from pyspark.sql.dataframe import DataFrame
@@ -2886,6 +2887,21 @@ def test_hash_groupby_approx_percentile_partial_fallback_to_cpu(aqe_enabled):
         return spark.sql("select k, approx_percentile(v, array(0.1, 0.2)) from t group by k")
 
     assert_gpu_fallback_collect(lambda spark: approx_percentile_query(spark), 'ApproximatePercentile', conf)
+
+@incompat
+@allow_non_gpu('Alias', 'ObjectHashAggregateExec', 'AggregateExpression',
+    'ApproximatePercentile', 'Literal', 'ShuffleExchangeExec')
+@pytest.mark.parametrize('percentile', ['0.5', 'array(0.25, 0.75)'], ids=['scalar', 'array'])
+def test_approx_percentile_extreme_decimal_scale_fallback(percentile):
+    schema = StructType([StructField('v', DecimalType(9, -50))])
+    values = [(Decimal('1e50'),), (Decimal('2e50'),), (Decimal('3e50'),)]
+    assert_gpu_fallback_collect(
+        lambda spark: spark.createDataFrame(values, schema).selectExpr(
+            f'percentile_approx(v, {percentile})'),
+        'ApproximatePercentile',
+        {'spark.sql.legacy.allowNegativeScaleOfDecimal': 'true',
+         'spark.sql.adaptive.enabled': 'false'})
+
 
 @incompat
 @ignore_order(local=True)
