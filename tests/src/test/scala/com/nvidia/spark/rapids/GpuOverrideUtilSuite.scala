@@ -29,6 +29,7 @@ import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS,
   Exchange, REPARTITION_BY_NUM, ShuffleExchangeExec}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.execution.GpuShuffleMetaBase
 
 /**
  * Unit tests for `GpuOverrideUtil.tryOverride` and the top-level rule entry points
@@ -270,6 +271,65 @@ class GpuOverrideUtilSuite extends AnyFunSuite {
       assert(recovered.isInstanceOf[ShuffleExchangeExec])
       assert(recovered.asInstanceOf[ShuffleExchangeExec]
           .child.getTagValue(RapidsMeta.gpuSupportedTag).isEmpty)
+    }
+  }
+
+  test("GpuQueryStagePrepOverrides skips plan conversion when driverless broadcast is disabled") {
+    val conversions = new AtomicInteger(0)
+    val listener: GpuOverridesListener = (_, _, _) => conversions.incrementAndGet()
+    GpuOverrides.addListener(listener)
+    try {
+      val defaultConf = newConf(testConf = false, suppressFailure = false)
+      withTestConf(defaultConf) {
+        val exchange = newExchange(new AtomicInteger(0), defaultConf)
+        val res = GpuQueryStagePrepOverrides(null).apply(exchange)
+        assert(res eq exchange)
+        assert(conversions.get() == 0)
+        assert(exchange.getTagValue(GpuTransitionOverrides.aqeQueryStageExchange).contains(true))
+        assert(exchange.getTagValue(RapidsMeta.gpuSupportedTag).exists(
+          _.exists(_.contains("Columnar exchange without columnar children is inefficient"))))
+        assert(exchange.child.getTagValue(RapidsMeta.gpuSupportedTag).nonEmpty)
+        assert(exchange.getTagValue(GpuShuffleMetaBase.shuffleExOutputAttributes).nonEmpty)
+        assert(exchange.getTagValue(GpuShuffleMetaBase.availableRuntimeDataTransition).nonEmpty)
+      }
+
+      val nonAqeDriverlessConf = newConf(testConf = false, suppressFailure = false)
+      nonAqeDriverlessConf.setConfString(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "false")
+      nonAqeDriverlessConf.setConfString(RapidsConf.DRIVERLESS_BROADCAST_ENABLED.key, "true")
+      withTestConf(nonAqeDriverlessConf) {
+        val exchange = newExchange(new AtomicInteger(0), nonAqeDriverlessConf)
+        val res = GpuQueryStagePrepOverrides(null).apply(exchange)
+        assert(res eq exchange)
+        assert(conversions.get() == 0)
+        assert(exchange.child.getTagValue(RapidsMeta.gpuSupportedTag).nonEmpty)
+        assert(exchange.getTagValue(GpuShuffleMetaBase.shuffleExOutputAttributes).nonEmpty)
+      }
+
+      val explainOnlyConf = newConf(testConf = false, suppressFailure = false)
+      explainOnlyConf.setConfString(RapidsConf.SQL_MODE.key, "explainonly")
+      withTestConf(explainOnlyConf) {
+        val exchange = newExchange(new AtomicInteger(0), explainOnlyConf)
+        val res = GpuQueryStagePrepOverrides(null).apply(exchange)
+        assert(res eq exchange)
+        assert(conversions.get() == 0)
+        assert(exchange.getTagValue(GpuTransitionOverrides.aqeQueryStageExchange).contains(true))
+        assert(exchange.child.getTagValue(RapidsMeta.gpuSupportedTag).nonEmpty)
+        assert(exchange.getTagValue(GpuShuffleMetaBase.shuffleExOutputAttributes).nonEmpty)
+      }
+
+      val disabledConf = newConf(testConf = false, suppressFailure = false)
+      disabledConf.setConfString(RapidsConf.SQL_ENABLED.key, "false")
+      withTestConf(disabledConf) {
+        val exchange = newExchange(new AtomicInteger(0), disabledConf)
+        val res = GpuQueryStagePrepOverrides(null).apply(exchange)
+        assert(res eq exchange)
+        assert(conversions.get() == 0)
+        assert(exchange.getTagValue(GpuTransitionOverrides.aqeQueryStageExchange).contains(true))
+        assert(exchange.child.getTagValue(RapidsMeta.gpuSupportedTag).isEmpty)
+        assert(exchange.getTagValue(GpuShuffleMetaBase.shuffleExOutputAttributes).isEmpty)
+      }
+    } finally {
+      GpuOverrides.removeListener(listener)
     }
   }
 }
