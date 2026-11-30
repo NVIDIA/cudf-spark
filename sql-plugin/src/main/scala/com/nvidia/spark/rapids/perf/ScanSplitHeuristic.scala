@@ -23,7 +23,7 @@ import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
 import com.nvidia.spark.history.{DimensionSpec, DimMatch, DimValue, MetricStore, MetricStores,
-  Retention}
+  Reading, Retention}
 import com.nvidia.spark.rapids.{GpuMetric, NoopMetric, RapidsConf, ScanWithMetrics}
 
 import org.apache.spark.SparkContext
@@ -91,30 +91,50 @@ final case class ScanHistoryKey(key: PlanKey, size: Long) {
     ScanExpansionRatio.sizeDimension -> DimValue.of(size))
 
   /**
-   * The tiers of the search list, most specific first, for one lookup: the store returns every
-   * tier's readings, each reading in the first tier that matches it, and the aggregate picks.
-   *  1. the same plan and literals, the same size bucket;
-   *  2. the same plan and literals, a neighbouring size bucket;
-   *  3. the same plan, any literals, the same or a neighbouring size bucket.
-   * A scan of the same query that ran on another day has other literals, so it finds the earlier
-   * days in tier 3.
+   * The one lookup of this scan: the same plan, any literals, the same or a neighbouring size
+   * bucket. Each reading comes back with its literals and size, which `groups` ranks.
    */
-  def searchList: Seq[Map[String, DimMatch]] = {
-    val plan = ScanExpansionRatio.planDimension -> DimMatch.equalTo(DimValue.of(key.plan))
-    val literals =
-      ScanExpansionRatio.literalsDimension -> DimMatch.equalTo(DimValue.of(key.literals))
-    def sizes(buckets: Seq[Long]) = ScanExpansionRatio.sizeDimension ->
-      DimMatch.in(buckets.map(bucket => DimValue.of(bucket)).asJava)
-    Seq(
-      Map(plan, literals, ScanExpansionRatio.sizeDimension -> DimMatch.equalTo(DimValue.of(size))),
-      Map(plan, literals, sizes(neighbours)),
-      Map(plan, sizes((size +: neighbours).sorted)))
-  }
+  def query: Map[String, DimMatch] = Map(
+    ScanExpansionRatio.planDimension -> DimMatch.equalTo(DimValue.of(key.plan)),
+    ScanExpansionRatio.sizeDimension ->
+      DimMatch.in(Seq(size - 1, size, size + 1).filter(_ >= 0L).map(DimValue.of).asJava))
 
-  private def neighbours: Seq[Long] = Seq(size - 1, size + 1).filter(_ >= 0L)
+  /**
+   * The readings of `query`, newest first, ranked into groups, closest first; a reading is in
+   * the first group it fits:
+   *  1. exact: the same literals and size bucket;
+   *  2. near: the same literals, a neighbouring size bucket;
+   *  3. related: other literals.
+   * A scan of the same query that ran on another day has other literals, so it finds the earlier
+   * days in the related group.
+   */
+  def groups(readings: Seq[Reading]): Seq[Seq[Double]] = {
+    def label(reading: Reading, name: String): Option[Long] =
+      Option(reading.dims().get(name)).map(_.longValue())
+    val rank = readings.map { reading =>
+      val sameLiterals =
+        label(reading, ScanExpansionRatio.literalsDimension).contains(key.literals)
+      val group = if (!sameLiterals) {
+        2
+      } else if (label(reading, ScanExpansionRatio.sizeDimension).contains(size)) {
+        0
+      } else {
+        1
+      }
+      group -> reading.value()
+    }
+    (0 until 3).map(group => rank.collect { case (`group`, value) => value })
+  }
 }
 
 object ScanHistoryKey {
+
+  /** The most readings one lookup returns, the newest; ample for a week of one scan's runs. */
+  val LookupLimit: Int = 1000
+
+  /** The names of `ScanHistoryKey.groups`, by index, for the log. */
+  val GroupNames: Seq[String] = Seq("exact", "near", "related")
+
 
   /** The key of a scan that lists `listedBytes`; None if it lists nothing. */
   def of(key: PlanKey, listedBytes: Long): Option[ScanHistoryKey] =
@@ -133,8 +153,7 @@ object ScanHistoryKey {
  * @param minBytes lower bound of a learned split (`minBytes`)
  * @param maxBytes upper bound of a learned split (`maxBytes`)
  * @param maxAge how old a reading may be (`maxAgeDays`)
- * @param aggregate how the readings of the first search tier that has any are combined
- *                  (`aggregate`)
+ * @param aggregate how the readings of the closest group that has any are combined (`aggregate`)
  */
 final case class ScanSplitLimits(
     minBytes: Long,
@@ -226,18 +245,18 @@ class ScanSplitHeuristic(store: () => MetricStore) extends Logging {
   private[perf] def historyOf: MetricHistory = history
 
   /**
-   * The ratio the aggregate chooses from the readings of every tier of the search list (see
-   * `ScanHistoryKey.searchList`), and the number of its tier (from 1). One request and one
-   * response. None if no tier gives a ratio, or the lookup failed.
+   * The ratio the aggregate chooses from the readings of the scan's one lookup (see
+   * `ScanHistoryKey.query` and `groups`), and the index of its group. None if no group gives a
+   * ratio, or the lookup failed.
    */
   private def lookup(
       key: ScanHistoryKey,
       nowMs: Long,
       policy: HistoryPolicy,
       limits: ScanSplitLimits): Option[(Double, Int)] =
-    history.lookup(key.searchList, nowMs, policy, Some(limits.maxAge))
-      .flatMap(limits.aggregate.choose)
-      .collect { case (ratio, tier) if MetricHistory.isUsable(ratio) => (ratio, tier + 1) }
+    history.lookup(key.query, ScanHistoryKey.LookupLimit, nowMs, policy, Some(limits.maxAge))
+      .flatMap(readings => limits.aggregate.choose(key.groups(readings)))
+      .filter { case (ratio, _) => MetricHistory.isUsable(ratio) }
 
   /**
    * History-based or static, never a blend: the static split is `ctx.maxSplitBytes`, which is
@@ -247,10 +266,10 @@ class ScanSplitHeuristic(store: () => MetricStore) extends Logging {
     case None => ctx.maxSplitBytes
     case Some(policy) =>
       lookup(ctx.key, nowMs, policy, ctx.limits) match {
-        case Some((ratio, tier)) =>
+        case Some((ratio, group)) =>
           val raw = ScanSplitSizer.rawSplit(ratio, ctx.batchSizeBytes)
-          logInfo(s"scan.split: ${describe(ctx.key)} tier=$tier ratio=$ratio " +
-            s"targetBatch=${ctx.batchSizeBytes} rawSplit=$raw")
+          logInfo(s"scan.split: ${describe(ctx.key)} match=${ScanHistoryKey.GroupNames(group)} " +
+            s"ratio=$ratio targetBatch=${ctx.batchSizeBytes} rawSplit=$raw")
           ScanSplitSizer.bound(raw, ctx.listedBytes, ctx.minPartitionNum, ctx.maxSplitBytes,
             ctx.limits.minBytes, ctx.limits.maxBytes)
         case None => ctx.maxSplitBytes

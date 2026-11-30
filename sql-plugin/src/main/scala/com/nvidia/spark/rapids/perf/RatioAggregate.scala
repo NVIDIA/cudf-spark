@@ -17,72 +17,69 @@
 package com.nvidia.spark.rapids.perf
 
 /**
- * Which readings size a scan, and how they become one ratio. The history store answers a lookup
- * with every tier's readings in the window, newest first, each reading in its closest tier; the
- * aggregate picks a tier and combines its readings.
+ * Which readings size a scan, and how they become one ratio. The scan ranks the readings of its
+ * lookup into groups, closest first (see `ScanHistoryKey.groups`); the aggregate picks a group and
+ * combines its readings.
  *
  * @param name the name in the configuration
  */
 sealed abstract class RatioAggregate(val name: String) {
 
   /**
-   * The ratio and the index of the tier it comes from, or None for no ratio (the scan keeps
-   * Spark's split). By default the closest tier that has readings.
+   * The ratio and the index of the group it comes from, or None for no ratio (the scan keeps
+   * Spark's split): the closest group that has readings, among the first `groups` of them.
    *
-   * @param tiers the readings of each tier, closest tier first, each tier newest first
+   * @param ranked the readings of each group, closest group first, each group newest first
    */
-  final def choose(tiers: Seq[Seq[Double]]): Option[(Double, Int)] = {
-    val index = tiers.indexWhere(r => r.nonEmpty && accepts(r))
-    if (index < 0) None else Some((value(tiers(index)), index))
+  final def choose(ranked: Seq[Seq[Double]]): Option[(Double, Int)] = {
+    val index = ranked.take(groups).indexWhere(_.nonEmpty)
+    if (index < 0) None else value(ranked(index)).map((_, index))
   }
 
-  /** Whether one tier's readings, never empty, may give the ratio; by default any. */
-  protected def accepts(readings: Seq[Double]): Boolean = true
+  /** How many of the closest groups may give the ratio; by default all. */
+  protected def groups: Int = Int.MaxValue
 
-  /** The ratio of one tier's readings, newest first; never empty. */
-  protected def value(readings: Seq[Double]): Double
+  /** The ratio of one group's readings, newest first, never empty; None for no ratio. */
+  protected def value(readings: Seq[Double]): Option[Double]
 }
 
 object RatioAggregate {
 
-  /** The newest reading of the closest tier. */
+  /** The newest reading of the closest group. */
   case object Latest extends RatioAggregate("latest") {
-    override protected def value(readings: Seq[Double]): Double = readings.head
+    override protected def value(readings: Seq[Double]): Option[Double] = Some(readings.head)
   }
 
-  /** The mean of the closest tier's readings. */
+  /** The mean of the closest group's readings. */
   case object Mean extends RatioAggregate("mean") {
-    override protected def value(readings: Seq[Double]): Double = mean(readings)
+    override protected def value(readings: Seq[Double]): Option[Double] =
+      Some(readings.sum / readings.size)
   }
 
   /** The smallest reading, which gives the largest split. */
   case object Min extends RatioAggregate("min") {
-    override protected def value(readings: Seq[Double]): Double = readings.min
+    override protected def value(readings: Seq[Double]): Option[Double] = Some(readings.min)
   }
 
   /** The largest reading, which gives the smallest split, the cautious choice. */
   case object Max extends RatioAggregate("max") {
-    override protected def value(readings: Seq[Double]): Double = readings.max
+    override protected def value(readings: Seq[Double]): Option[Double] = Some(readings.max)
   }
 
-  /**
-   * The mean of the closest tier whose readings agree, every one within `MaxSpread` times the
-   * others; a single reading agrees. None when no tier agrees, so the scan keeps Spark's split.
-   */
+  /** The newest reading of the exact group only; with none the scan keeps Spark's split. */
+  case object Strict extends RatioAggregate("strict") {
+    override protected def groups: Int = 1
+
+    override protected def value(readings: Seq[Double]): Option[Double] = Some(readings.head)
+  }
+
+  /** Not implemented yet: the scan always keeps Spark's split. */
   case object Consistent extends RatioAggregate("consistent") {
-    override protected def accepts(readings: Seq[Double]): Boolean =
-      readings.max <= MaxSpread * readings.min
-
-    override protected def value(readings: Seq[Double]): Double = mean(readings)
+    override protected def value(readings: Seq[Double]): Option[Double] = None
   }
 
-  /** How far apart, as a factor, the readings `Consistent` averages may be. */
-  val MaxSpread: Double = 3.0
-
-  val all: Seq[RatioAggregate] = Seq(Latest, Mean, Min, Max, Consistent)
+  val all: Seq[RatioAggregate] = Seq(Latest, Mean, Min, Max, Strict, Consistent)
 
   /** Each aggregate by its name in the configuration, which only admits these names. */
   val byName: Map[String, RatioAggregate] = all.map(a => a.name -> a).toMap
-
-  private def mean(readings: Seq[Double]): Double = readings.sum / readings.size
 }

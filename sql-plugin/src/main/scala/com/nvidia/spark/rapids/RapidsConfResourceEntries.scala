@@ -468,13 +468,14 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.rapids.gpu.coreDump.pipePattern")
 
   val HISTORY_SCAN_SPLIT_AGGREGATE = conf("spark.rapids.sql.history.scanSplit.aggregate")
     .doc("How the recorded decode-expansion ratios that a scan finds are combined into the one " +
-      "that sizes its splits: latest, mean, min, max or consistent. A scan looks for earlier " +
-      "scans that read the same columns and filters, with the same literals and about the same " +
-      "listed size, then with any literals. latest, mean, min and max use the closest of these " +
-      "search steps that has readings: latest its newest reading, the others every reading " +
-      "within the maximum age. consistent uses the mean of the closest step whose readings are " +
-      "within a factor of three of each other; if none is, the scan keeps its static split. A " +
-      "larger ratio gives a smaller split, so max is the most cautious choice.")
+      "that sizes its splits: latest, mean, min, max, strict or consistent. A scan finds earlier " +
+      "scans that read the same columns and filters with about the same listed size, and ranks " +
+      "them: the same literals and size, then the same literals, then any literals. latest, " +
+      "mean, min and max use the closest of these groups that has readings: latest its newest " +
+      "reading, the others every reading within the maximum age. strict uses the newest reading " +
+      "with the same literals and size, or none. consistent is not implemented yet and keeps " +
+      "the static split. A larger ratio gives a smaller split, so max is the most cautious " +
+      "choice.")
     .sinceVersion(ConfVersionInfo.UNRELEASED_VERSION)
     .stringConf
     .transform(_.toLowerCase(java.util.Locale.ROOT))

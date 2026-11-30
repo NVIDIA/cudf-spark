@@ -119,7 +119,7 @@ remain isolated. Providers never translate or combine them. A consumer may compa
 exact-version responses only under an explicit metric-owner-reviewed mapping and within the same
 single-call deadline and 128-request cap; otherwise it abstains.
 
-## Declare, record, and summarize
+## Declare, record, look up, and summarize
 
 Heuristic code accesses the store installed by the embedding plugin:
 
@@ -148,7 +148,7 @@ if (declared.code() != SchemaStatus.Code.ACCEPTED) {
 ```
 
 Those retention values are example inputs, not policy guidance. `operationBudget` is a `Duration`
-chosen by the heuristic to bound each call. `declare` and `summarize` are synchronous but bounded by
+chosen by the heuristic to bound each call. `declare`, `lookup` and `summarize` are synchronous but bounded by
 their relative operation budgets. Do not record under a version whose
 declaration was not accepted. Each observation is one scalar occurrence defined by the heuristic. It
 supplies every declared dimension, a finite value, and an observation-time timestamp. If task-level
@@ -162,44 +162,37 @@ mean the observation was persisted, and there is no planning-facing flush or dra
 store.record(new Observation(metric, dimensions, 2.0, observationTimeMs));
 ```
 
-A summary request always has an explicit `[from, to)` window. Binding every declared dimension asks
-for an exact context:
+Both reads take a `MetricQuery`: a metric, an explicit `[from, to)` window, a limit, and how each
+named dimension must match, `DimMatch.equalTo(value)` or `DimMatch.in(values)`:
 
 ```java
-SummaryRequest exact = SummaryRequest.builder(metric)
-    .bind("relation", DimValue.of("orders"))
-    .bind("format", DimValue.of("parquet"))
+MetricQuery query = MetricQuery.builder(metric)
+    .where("relation", DimMatch.equalTo(DimValue.of("orders")))
+    .where("format", DimMatch.in(Arrays.asList(DimValue.of("parquet"), DimValue.of("orc"))))
     .window(windowStartMs, windowEndMs)
     .limit(5)
     .build();
 
-List<SummaryResponse> responses =
-    store.summarize(Collections.singletonList(exact), operationBudget);
+List<Result<List<Reading>>> readings =
+    store.lookup(Collections.singletonList(query), operationBudget);
+List<Result<Summary>> summaries =
+    store.summarize(Collections.singletonList(query), operationBudget);
 ```
 
-Omitting a dimension makes it a deliberate equality wildcard. It is not a fuzzy or pattern match.
-Independently, `limit(0)` means all eligible rows subject to the request deadline, not an invented
-cap. Keep dimension order consistent with the declared schema. Benchmark every declared request
-shape before putting it on a planning path.
+A dimension the query does not name matches any value. It is not a fuzzy or pattern match.
+`limit(n)` keeps the newest `n` matching observations; `limit(0)` keeps them all, but a lookup
+never returns more than `HistoryMetricsApi.MAX_LOOKUP_READINGS`. Benchmark every query shape
+before putting it on a planning path.
 
-The request belongs to the heuristic. One heuristic may use the latest matching observation while
+An `OK` lookup result holds the matching `Reading`s, newest first (observation time, then
+acceptance order, descending), each with its value, observation time and the values of the
+dimensions the query left open or matched with a list, so the caller can rank them itself; an
+empty list means none matched. An `OK` summary result holds the `Summary` of the same readings,
+or null if there are none. The store narrows the window to its planning-visibility age.
+
+The query belongs to the heuristic. One heuristic may use the latest matching observation while
 another uses several observations or the entire bounded window. The store provides selection and
 summary operations; it does not impose one evidence policy on every heuristic.
-
-## Look up earlier evidence for several tiers in one request
-
-`store.lookup(requests, budget)` returns the evidence of several tiers in one call, and the caller
-decides which to use. A `LookupRequest` has a metric, ordered tiers (each a
-`Map<String, DimMatch>` built with `.tier(...)`, from the most specific to the most general) and a
-window. A tier names the dimensions it constrains with `DimMatch.equalTo(value)` or
-`DimMatch.in(values)`; a dimension it leaves out matches any value.
-
-An `OK` `LookupResponse` has one list of `Reading`s (value and observation time) per tier
-(`tiers()`), newest first (observation time, then acceptance order, descending), with every
-observation in the window returned once, in the first tier that matches it; an empty list means
-that tier had none. The store narrows the window to its planning-visibility age. Statuses, deadlines and the batch cap are
-those of `summarize`. A store that does not implement `lookup` answers every request
-`UNAVAILABLE`, which a consumer treats as abstention.
 
 ## Treat responses as permission to consider evidence
 
@@ -208,8 +201,8 @@ decision logic:
 
 | Result | Integration action |
 | --- | --- |
-| `OK` with a non-null summary | Structurally eligible; apply the separately reviewed evidence policy |
-| `OK` with no summary | Successful absence of evidence; abstain |
+| `OK` with readings or a summary | Structurally eligible; apply the separately reviewed evidence policy |
+| `OK` with no readings or no summary | Successful absence of evidence; abstain |
 | `NOT_DECLARED` | Abstain; the provider has no authoritative declaration |
 | `INVALID_REQUEST` | Abstain and fix the integration |
 | `DEADLINE_EXCEEDED` | Abstain; do not extend the planning budget by retrying inline |

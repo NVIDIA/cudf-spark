@@ -17,19 +17,19 @@
 package com.nvidia.spark.rapids.perf
 
 import java.time.Duration
-import java.util.{Collections, List => JList}
+import java.util.{List => JList}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
-import com.nvidia.spark.history.{BackendInfo, DimMatch, HistoryMetricsApi, LookupRequest,
-  LookupResponse, MetricSchema, MetricStore, MetricVersionId, Observation, Reading, SchemaStatus,
-  Status, Summary, SummaryRequest, SummaryResponse}
+import com.nvidia.spark.history.{BackendInfo, HistoryMetricsApi, MetricQuery, MetricSchema,
+  MetricStore, MetricVersionId, Observation, Reading, Result, SchemaStatus, Status}
 
 /**
- * In-memory `MetricStore` following the API contract: declaration gates recording, requests
- * select by exact dimension values within `[from, to)`, and `limit(n)` keeps the n most recent
- * observations, later-recorded first on equal timestamps. Failure modes are switchable.
+ * In-memory `MetricStore` following the API contract: declaration gates recording, a lookup
+ * selects by its matches within `[from, to)`, newest first (later-recorded first on equal
+ * timestamps), at most its limit, each reading labelled with the dimensions the query left open
+ * or listed. `summarize` is the API's fold over `lookup`. Failure modes are switchable.
  */
 class FakeMetricStore extends MetricStore {
 
@@ -37,17 +37,13 @@ class FakeMetricStore extends MetricStore {
   @volatile var declareCode: SchemaStatus.Code = SchemaStatus.Code.ACCEPTED
   @volatile var declareReason: String = _
 
-  /** When set, `summarize` answers every request with this error status. */
-  @volatile var summarizeError: Option[Status] = None
+  /** When set, `lookup` answers every query with this error status. */
+  @volatile var lookupError: Option[Status] = None
 
-  /** When set, `summarize` returns this list as is, whatever was asked. */
-  @volatile var summarizeRaw: Option[JList[SummaryResponse]] = None
-
-  /** When set, `summarize` throws it. */
-  @volatile var summarizeThrows: Option[RuntimeException] = None
+  /** When set, `lookup` throws it. */
+  @volatile var lookupThrows: Option[RuntimeException] = None
 
   val declareCalls = new ArrayBuffer[(JList[MetricSchema], Duration)]()
-  val summarizeCalls = new ArrayBuffer[(SummaryRequest, Duration)]()
   /** Observations the store kept, in recording order. */
   val stored = new ArrayBuffer[Observation]()
   /** Observations offered, kept or not. */
@@ -79,86 +75,45 @@ class FakeMetricStore extends MetricStore {
     }
   }
 
-  override def summarize(requests: JList[SummaryRequest], timeout: Duration)
-      : JList[SummaryResponse] = synchronized {
-    requests.asScala.foreach(r => summarizeCalls += ((r, timeout)))
-    summarizeThrows.foreach(e => throw e)
-    summarizeRaw.getOrElse {
-      requests.asScala.map { request =>
-        summarizeError.map(SummaryResponse.error).getOrElse(answer(request))
-      }.asJava
-    }
-  }
-
   /** When set, `lookup` returns this list as is, whatever was asked. */
-  @volatile var lookupRaw: Option[JList[LookupResponse]] = None
+  @volatile var lookupRaw: Option[JList[Result[JList[Reading]]]] = None
 
-  /** Every lookup request received, with its timeout. */
-  val lookupCalls = new ArrayBuffer[(LookupRequest, Duration)]()
+  /** Every lookup query received, with its timeout. */
+  val lookupCalls = new ArrayBuffer[(MetricQuery, Duration)]()
 
-  /**
-   * The readings of every tier in the window, newest first, each observation in the first tier
-   * that matches it; the failure switches of `summarize` apply as well.
-   */
-  override def lookup(requests: JList[LookupRequest], timeout: Duration)
-      : JList[LookupResponse] = synchronized {
-    requests.asScala.foreach(r => lookupCalls += ((r, timeout)))
-    summarizeThrows.foreach(e => throw e)
+  override def lookup(queries: JList[MetricQuery], timeout: Duration)
+      : JList[Result[JList[Reading]]] = synchronized {
+    queries.asScala.foreach(q => lookupCalls += ((q, timeout)))
+    lookupThrows.foreach(e => throw e)
     lookupRaw.getOrElse {
-      requests.asScala.map { request =>
-        summarizeError.map(LookupResponse.error).getOrElse(answerLookup(request))
+      queries.asScala.map { query =>
+        lookupError.map(Result.error[JList[Reading]]).getOrElse(answer(query))
       }.asJava
     }
   }
 
-  private def answerLookup(request: LookupRequest): LookupResponse = {
-    if (!accepted.contains(request.metric())) {
-      LookupResponse.error(Status.of(Status.Code.NOT_DECLARED, "not declared"))
+  private def answer(query: MetricQuery): Result[JList[Reading]] = {
+    if (!accepted.contains(query.metric())) {
+      Result.error(Status.of(Status.Code.NOT_DECLARED, "not declared"))
     } else {
-      val tiers = request.tiers().asScala
+      val where = query.where().asScala
+      val matching = stored.zipWithIndex.filter { case (o, _) =>
+        o.metric() == query.metric() &&
+          where.forall { case (name, m) => m.values().contains(o.dimensions().get(name)) } &&
+          o.timestampMs() >= query.fromMs() && o.timestampMs() < query.toMs()
+      }
       // Most recent first; on equal timestamps the later-recorded one first.
-      val inWindow = stored.zipWithIndex.filter { case (o, _) =>
-        o.metric() == request.metric() &&
-          o.timestampMs() >= request.fromMs() && o.timestampMs() < request.toMs()
-      }.sortBy { case (o, seq) => (-o.timestampMs(), -seq) }.map(_._1)
-      val byTier = inWindow.groupBy(o => tiers.indexWhere(matches(o, _)))
-      LookupResponse.ok(tiers.indices.map { index =>
-        byTier.getOrElse(index, Seq.empty).map(o => Reading.of(o.value(), o.timestampMs())).asJava
+      val ordered = matching.sortBy { case (o, seq) => (-o.timestampMs(), -seq) }.map(_._1)
+      val limit = if (query.limit() == 0) HistoryMetricsApi.MAX_LOOKUP_READINGS else query.limit()
+      Result.ok(ordered.take(limit).map { o =>
+        val dims = o.dimensions().asScala.filter { case (name, _) =>
+          where.get(name).forall(_.values().size() > 1)
+        }
+        Reading.of(o.value(), o.timestampMs(), dims.asJava)
       }.asJava)
     }
   }
 
-  private def matches(o: Observation, tier: java.util.Map[String, DimMatch]): Boolean =
-    tier.asScala.forall { case (name, m) => m.values().contains(o.dimensions().get(name)) }
-
   override def info(): BackendInfo =
     new BackendInfo(HistoryMetricsApi.CURRENT_API_VERSION, "in-memory test store")
-
-  private def answer(request: SummaryRequest): SummaryResponse = {
-    if (!accepted.contains(request.metric())) {
-      SummaryResponse.error(Status.of(Status.Code.NOT_DECLARED, "not declared"))
-    } else {
-      val matching = stored.zipWithIndex.filter { case (o, _) =>
-        o.metric() == request.metric() &&
-          request.bound().asScala.forall { case (k, v) => o.dimensions().get(k) == v } &&
-          o.timestampMs() >= request.fromMs() && o.timestampMs() < request.toMs()
-      }
-      // Most recent first; on equal timestamps the later-recorded one wins.
-      val ordered = matching.sortBy { case (o, seq) => (-o.timestampMs(), -seq) }.map(_._1)
-      val selected = if (request.limit() > 0) ordered.take(request.limit()) else ordered
-      if (selected.isEmpty) {
-        SummaryResponse.ok(null)
-      } else {
-        val values = selected.map(_.value())
-        val times = selected.map(_.timestampMs())
-        val mean = math.min(values.max, math.max(values.min, values.sum / values.size))
-        SummaryResponse.ok(Summary.of(values.size.toLong, mean, values.min, values.max,
-          times.min, times.max))
-      }
-    }
-  }
-}
-
-object FakeMetricStore {
-  def emptyResponses: JList[SummaryResponse] = Collections.emptyList[SummaryResponse]()
 }
