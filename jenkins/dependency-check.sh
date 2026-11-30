@@ -89,13 +89,31 @@ rm -rf "$WARMUP_REPO/com/nvidia"
 
 # Step 4: Use only file repositories and the staging host. Adding repositories to dependency:get
 # alone still lets Maven try Central first, even when all dependencies are already warmed.
+# Keep staging credentials and plugin settings, but don't let a profile's artifact repository
+# (in particular "snapshots") take precedence over the explicitly supplied staging repository.
+validation_settings=$(mktemp)
+trap 'rm -f "$validation_settings"' EXIT
+python3 - "$MVN_SETTINGS" "$validation_settings" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+settings = ET.parse(sys.argv[1])
+namespace = settings.getroot().tag.partition("}")[0].lstrip("{")
+if namespace:
+    ET.register_namespace("", namespace)
+for profile in settings.findall("./{*}profiles/{*}profile"):
+    for repos in profile.findall("{*}repositories"):
+        profile.remove(repos)
+settings.write(sys.argv[2], encoding="utf-8", xml_declaration=True)
+PY
 stage_host=$(python3 -c 'from urllib.parse import urlsplit; import sys; print(urlsplit(sys.argv[1]).hostname or "")' "$SERVER_URL")
 while read -r line; do
     artifact=$line # artifact=groupId:artifactId:version:[[packaging]:classifier]
     # Clean up $M2_CACHE to avoid side-effect of previous dependency:get
     rm -rf $M2_CACHE/com/nvidia
     ART_URL="file://$WARMUP_REPO" \
-        $MVN -B -o -Daether.offline.protocols=file -Daether.offline.hosts="$stage_host" \
+        mvn -s "$validation_settings" -B -o \
+            -Daether.offline.protocols=file -Daether.offline.hosts="$stage_host" \
             org.apache.maven.plugins:maven-dependency-plugin:2.8:get \
             -DremoteRepositories="$validation_maven_repos" -Dmaven.repo.local="$M2_CACHE" \
             -Dartifact="$artifact" -Ddest="$DEST_PATH"
