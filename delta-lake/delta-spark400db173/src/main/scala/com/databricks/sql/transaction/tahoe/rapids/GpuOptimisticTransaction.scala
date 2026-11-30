@@ -181,17 +181,20 @@ class GpuOptimisticTransaction(
     fileActions
   }
 
+  // Parameter names follow DBR 17.3 TransactionalWriteEdge. Eager clustering, CDC-typed and
+  // column-mapping-removal writes use the CPU writer, as on DBR 18.3. Eager clustering casts the
+  // returned executedPlan to AdaptiveSparkPlanExec, which the GPU write query cannot provide.
   override def writeFiles(
       inputData: Dataset[_],
       writeOptions: TransactionalWriteOptions,
       isOptimize: Boolean,
-      isLiquidClustering: Boolean,
+      keepPartitionIdTag: Boolean,
       additionalConstraints: Seq[Constraint],
-      isCDCWritePhase: Boolean,
-      context: Option[String]): Seq[FileAction] = {
-    if (isCDCWritePhase) {
-      super.writeFiles(inputData, writeOptions, isOptimize, isLiquidClustering,
-        additionalConstraints, isCDCWritePhase, context)
+      isRemoveColumnMapping: Boolean,
+      cdcTypeForAllFiles: Option[String]): Seq[FileAction] = {
+    if (isRemoveColumnMapping || cdcTypeForAllFiles.nonEmpty) {
+      super.writeFiles(inputData, writeOptions, isOptimize, keepPartitionIdTag,
+        additionalConstraints, isRemoveColumnMapping, cdcTypeForAllFiles)
     } else {
       val (fileActions, _) =
         gpuWriteFiles(
@@ -199,9 +202,9 @@ class GpuOptimisticTransaction(
           Option(writeOptions).flatMap(_.deltaOptions),
           additionalConstraints,
           Some(isOptimize),
-          keepPartitionIdTag = false,
+          keepPartitionIdTag,
           writeOptions.forcePreserveInputOrder,
-          context)
+          context = None)
       fileActions
     }
   }
@@ -210,24 +213,26 @@ class GpuOptimisticTransaction(
       inputData: Dataset[_],
       writeOptions: TransactionalWriteOptions,
       isOptimize: Boolean,
-      isLiquidClustering: Boolean,
+      keepPartitionIdTag: Boolean,
       additionalConstraints: Seq[Constraint],
-      isCDCWritePhase: Boolean,
-      context: Option[String],
-      trailing: Boolean): (Seq[FileAction], QueryExecution) = {
-    if (isCDCWritePhase) {
+      isRemoveColumnMapping: Boolean,
+      cdcTypeForAllFiles: Option[String],
+      isEagerClustering: Boolean): (Seq[FileAction], QueryExecution) = {
+    val requiresCpuWrite = isRemoveColumnMapping || cdcTypeForAllFiles.nonEmpty ||
+      isEagerClustering
+    if (requiresCpuWrite) {
       super.writeFilesAndGetQueryExecution(
-        inputData, writeOptions, isOptimize, isLiquidClustering,
-        additionalConstraints, isCDCWritePhase, context, trailing)
+        inputData, writeOptions, isOptimize, keepPartitionIdTag, additionalConstraints,
+        isRemoveColumnMapping, cdcTypeForAllFiles, isEagerClustering)
     } else {
       gpuWriteFiles(
         inputData,
         Option(writeOptions).flatMap(_.deltaOptions),
         additionalConstraints,
         Some(isOptimize),
-        trailing,
+        keepPartitionIdTag,
         writeOptions.forcePreserveInputOrder,
-        context)
+        context = None)
     }
   }
 
@@ -235,28 +240,34 @@ class GpuOptimisticTransaction(
       inputData: Dataset[_],
       writeOptions: Either[Option[DeltaOptions], TransactionalWriteOptions],
       isOptimize: Boolean,
-      isLiquidClustering: Boolean,
+      keepPartitionIdTag: Boolean,
       additionalConstraints: Seq[Constraint],
-      context: Option[String],
-      trailing: Boolean): (Seq[FileAction], SparkPlan) = {
-    val deltaOpts = writeOptions match {
-      case Left(opt) => opt
-      case Right(opts) => Option(opts).flatMap(_.deltaOptions)
+      cdcTypeForAllFiles: Option[String],
+      isEagerClustering: Boolean): (Seq[FileAction], SparkPlan) = {
+    if (cdcTypeForAllFiles.nonEmpty || isEagerClustering) {
+      super.writeFilesAndGetExecutedPlan(
+        inputData, writeOptions, isOptimize, keepPartitionIdTag, additionalConstraints,
+        cdcTypeForAllFiles, isEagerClustering)
+    } else {
+      val deltaOpts = writeOptions match {
+        case Left(opt) => opt
+        case Right(opts) => Option(opts).flatMap(_.deltaOptions)
+      }
+      val forcePreserveInputOrder = writeOptions match {
+        case Left(_) => false
+        case Right(opts) => opts.forcePreserveInputOrder
+      }
+      val (fileActions, qe) =
+        gpuWriteFiles(
+          inputData,
+          deltaOpts,
+          additionalConstraints,
+          Some(isOptimize),
+          keepPartitionIdTag,
+          forcePreserveInputOrder,
+          context = None)
+      (fileActions, qe.executedPlan)
     }
-    val forcePreserveInputOrder = writeOptions match {
-      case Left(_) => false
-      case Right(opts) => opts.forcePreserveInputOrder
-    }
-    val (fileActions, qe) =
-      gpuWriteFiles(
-        inputData,
-        deltaOpts,
-        additionalConstraints,
-        Some(isOptimize),
-        trailing,
-        forcePreserveInputOrder,
-        context)
-    (fileActions, qe.executedPlan)
   }
 }
 

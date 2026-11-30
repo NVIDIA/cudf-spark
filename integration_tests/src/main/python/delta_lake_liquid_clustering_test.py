@@ -294,12 +294,62 @@ def test_delta_repeated_clustered_insert_with_broadcast(spark_tmp_path, spark_tm
         write_func, read_func, spark_tmp_path + "/DELTA_CLUSTERED_INSERT_BROADCAST", conf=conf)
 
 
+@allow_non_gpu(*delta_meta_allow, *delta_write_fallback_allow.split(","))
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not (is_databricks_version(17, 3) or is_databricks_version(18, 3)),
+                    reason="Databricks late-stage eager clustering")
+def test_delta_eager_clustered_append_writes_once(spark_tmp_path, spark_tmp_table_factory):
+    # https://github.com/NVIDIA/cudf-spark/issues/17132
+    # An INSERT from a non-file source into a clustered table uses late-stage eager clustering.
+    # On DBR 17.3 the GPU write aborted eager clustering with a ClassCastException and ran the
+    # query again without clustering, committing one file per shuffle partition.
+    data_path = spark_tmp_path + "/DELTA_EAGER_CLUSTERED_APPEND"
+    view_name = spark_tmp_table_factory.get()
+    conf = copy_and_update(delta_writes_enabled_conf, {
+        "spark.sql.adaptive.enabled": "true",
+        "spark.sql.adaptive.coalescePartitions.enabled": "false",
+        "spark.databricks.delta.liquid.eagerClustering.enabled": "true",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.optimizeWrite.enabled": "false"})
+
+    def setup(spark):
+        for run in ["CPU", "GPU"]:
+            create_clustered_table_sql(
+                spark, spark_tmp_table_factory.get(), data_path + "/" + run,
+                enable_deletion_vectors=False)
+        gen_df_and_replace_view(spark, view_name)
+
+    with_cpu_session(setup, conf=conf)
+
+    def append(spark, path):
+        # The repartition gives the query a shuffle, so a write that drops eager clustering
+        # commits several files where the clustered write commits one.
+        spark.sql(f"INSERT INTO {delta_path_identifier(path)} "
+                  f"SELECT /*+ REPARTITION(4) */ * FROM {view_name}").collect()
+
+    # Eager clustering writes through the CPU Delta writer; no GPU data-writing operator runs.
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        append, lambda spark, path: spark.read.format("delta").load(path), data_path,
+        conf=conf, required_gpu_classes=[])
+
+    def committed_files(spark, run):
+        history = spark.sql(f"DESCRIBE HISTORY {delta_path_identifier(data_path + '/' + run)}")
+        return [r.operationMetrics["numFiles"] for r in
+                history.where("operation = 'WRITE'").collect()]
+
+    cpu_files = with_cpu_session(lambda spark: committed_files(spark, "CPU"))
+    gpu_files = with_cpu_session(lambda spark: committed_files(spark, "GPU"))
+    assert gpu_files == cpu_files, \
+        f"GPU run committed {gpu_files} files, CPU run committed {cpu_files}"
+
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_databricks_version(18, 3),
-                    reason="DBR 18.3 clustered append transaction hooks")
-def test_delta_db183_non_eager_clustered_append_uses_gpu_writer(
+@pytest.mark.skipif(not (is_databricks_version(17, 3) or is_databricks_version(18, 3)),
+                    reason="Databricks clustered append transaction hooks")
+def test_delta_db_non_eager_clustered_append_uses_gpu_writer(
         spark_tmp_path, spark_tmp_table_factory):
     data_path = spark_tmp_path + "/DELTA_CLUSTERED_APPEND"
     view_name = spark_tmp_table_factory.get()
