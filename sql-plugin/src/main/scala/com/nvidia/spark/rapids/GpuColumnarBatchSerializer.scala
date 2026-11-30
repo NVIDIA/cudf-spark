@@ -576,7 +576,11 @@ private class KudoGpuSerializerInstance(
                 remaining = remaining - read
               }
               flush()
-            case _ =>
+            case other =>
+              // Writing nothing would lose the batch's rows. A reader would find no block, or a
+              // block with no batch, which only the RAPIDS threaded reader rejects.
+              throw new IllegalStateException("The GPU kudo serializer writes only batches " +
+                s"serialized on the GPU, but got a column of ${other.getClass.getName}")
           }
         } else {
           dataSize += KudoSerializer.writeRowCountToStream(out, batch.numRows())

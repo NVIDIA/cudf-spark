@@ -16,10 +16,12 @@
 
 package com.nvidia.spark.rapids
 
+import java.io.ByteArrayOutputStream
 import java.math.RoundingMode
 
 import ai.rapids.cudf.Table
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkConf
@@ -73,6 +75,30 @@ class GpuSinglePartitioningSuite extends AnyFunSuite {
               result.foreach(_._1.close())
             }
           }
+        }
+      }
+    }
+  }
+
+  test("GPU kudo serializer rejects CPU slices") {
+    // The session asks for CPU kudo writes, so the partitioner slices on the CPU.
+    TestUtils.withGpuSparkSession(new SparkConf()) { _ =>
+      withResource(buildBatch()) { batch =>
+        val serializer = new GpuColumnarBatchSerializer(
+          Map[String, GpuMetric]().withDefaultValue(NoopMetric),
+          GpuColumnVector.extractTypes(batch), ShuffleKudoMode.GPU, useKudo = true,
+          kudoMeasureBufferCopy = false)
+        // partition will consume batch, so increment refcounts enabling withResource to close
+        GpuColumnVector.extractBases(batch).foreach(_.incRefCount())
+        val slices = GpuSinglePartitioning.columnarEvalAny(batch)
+          .asInstanceOf[Array[(ColumnarBatch, Int)]]
+        withResource(slices.map(_._1)) { batches =>
+          val e = intercept[IllegalStateException] {
+            withResource(serializer.newInstance().serializeStream(new ByteArrayOutputStream())) {
+              _.writeValue(batches.head)
+            }
+          }
+          assert(e.getMessage.contains(classOf[SlicedGpuColumnVector].getName))
         }
       }
     }
