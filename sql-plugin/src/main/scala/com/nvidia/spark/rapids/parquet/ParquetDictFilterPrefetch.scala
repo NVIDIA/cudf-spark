@@ -59,7 +59,14 @@ object ParquetDictFilterPrefetch extends Logging {
   /** Reads (offset, length) ranges of the file, returning the bytes of each range. */
   type RangeReader = Seq[(Long, Int)] => Seq[Array[Byte]]
 
+  private val successes = new AtomicLong
   private val failures = new AtomicLong
+
+  /** Number of rowGroups calls that filtered without falling back, for tests. */
+  private[parquet] def successCount: Long = successes.get
+
+  /** Number of rowGroups calls that fell back to `legacy`, for tests. */
+  private[parquet] def failureCount: Long = failures.get
 
   /**
    * Row groups of `blocks` kept by parquet-mr filtering with `predicate` and the filter levels
@@ -86,7 +93,10 @@ object ParquetDictFilterPrefetch extends Logging {
       read: RangeReader,
       legacy: () => util.List[BlockMetaData]): util.List[BlockMetaData] = {
     try {
-      filter(conf, footerFile, fileLength, range, blocks, predicate, filterColumns, read)
+      val kept = filter(conf, footerFile, fileLength, range, blocks, predicate, filterColumns,
+        read)
+      successes.incrementAndGet()
+      kept
     } catch {
       case NonFatal(e) =>
         if (failures.incrementAndGet() <= 10) {
@@ -104,11 +114,12 @@ object ParquetDictFilterPrefetch extends Logging {
       blocks: util.List[BlockMetaData],
       predicate: FilterPredicate,
       filterColumns: Set[String],
-      read: RangeReader): util.List[BlockMetaData] = {
+      read: RangeReader,
+      maxPrefetchBytes: Long = MAX_PREFETCH_BYTES): util.List[BlockMetaData] = {
     if (blocks.isEmpty) {
       blocks
     } else {
-      val ranges = dictionaryRanges(conf, blocks, predicate, filterColumns)
+      val ranges = dictionaryRanges(conf, blocks, predicate, filterColumns, maxPrefetchBytes)
       val data = if (ranges.isEmpty) Seq.empty else read(ranges)
       require(data.length == ranges.length, s"read ${data.length} of ${ranges.length} ranges")
       // Dictionary pages of these row groups lie below dataEnd; other offsets parquet-mr takes
@@ -140,7 +151,8 @@ object ParquetDictFilterPrefetch extends Logging {
       conf: Configuration,
       blocks: util.List[BlockMetaData],
       predicate: FilterPredicate,
-      filterColumns: Set[String]): Seq[(Long, Int)] = {
+      filterColumns: Set[String],
+      maxPrefetchBytes: Long): Seq[(Long, Int)] = {
     if (!conf.getBoolean(ParquetInputFormat.DICTIONARY_FILTERING_ENABLED, true)) {
       Seq.empty
     } else {
@@ -164,7 +176,7 @@ object ParquetDictFilterPrefetch extends Logging {
           }
         }
       }
-      if (ranges.map(_._2.toLong).sum > MAX_PREFETCH_BYTES) {
+      if (ranges.map(_._2.toLong).sum > maxPrefetchBytes) {
         Seq.empty
       } else {
         ranges.sortBy(_._1).toList

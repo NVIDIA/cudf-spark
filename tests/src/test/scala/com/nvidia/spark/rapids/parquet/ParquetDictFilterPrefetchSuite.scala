@@ -22,6 +22,7 @@ import java.nio.file.Files
 import java.util.Collections
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable.ArrayBuffer
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
@@ -109,9 +110,11 @@ class ParquetDictFilterPrefetchSuite extends AnyFunSuite with BeforeAndAfterAll 
   private class LocalReader(f: File = file) extends ParquetDictFilterPrefetch.RangeReader {
     var calls = 0
     var bytes = 0L
+    val requests = new ArrayBuffer[Seq[(Long, Int)]]
 
     override def apply(ranges: Seq[(Long, Int)]): Seq[Array[Byte]] = {
       calls += 1
+      requests += ranges
       bytes += ranges.map(_._2.toLong).sum
       val raf = new RandomAccessFile(f, "r")
       try {
@@ -172,10 +175,17 @@ class ParquetDictFilterPrefetchSuite extends AnyFunSuite with BeforeAndAfterAll 
     assert(footer(None).getBlocks.size >= 4)
   }
 
-  for ((name, p, columns) <- predicates;
-       (label, range) <- Seq(("whole file", None), ("split", Some((0L, file.length / 2))))) {
+  for ((name, p, columns) <- predicates; split <- Seq(false, true)) {
+    val label = if (split) "split" else "whole file"
     test(s"same row groups as the path based reader: $name, $label") {
+      // beforeAll writes the file after the tests are registered, so its length is read here
+      val range = if (split) Some((0L, file.length / 2)) else None
       val f = footer(range)
+      if (split) {
+        val all = footer(None).getBlocks.size
+        assert(f.getBlocks.size > 0 && f.getBlocks.size < all,
+          s"the split holds ${f.getBlocks.size} of $all row groups")
+      }
       val expected = pathBased(conf(p), f)
       val reader = new LocalReader
       val kept = ParquetDictFilterPrefetch.rowGroups(conf(p), path, footerFile(), fileLen, range,
@@ -203,13 +213,24 @@ class ParquetDictFilterPrefetchSuite extends AnyFunSuite with BeforeAndAfterAll 
     assertResult(pathBased(conf(p, dictionary = false), f).size)(kept.size)
   }
 
-  test("pages of columns the filters do not reference are read on demand") {
+  test("dictionary pages over the prefetch limit are read on demand") {
     val p = FilterApi.eq(s, str("b"))
     val f = footer(None)
     val reader = new LocalReader
-    val kept = ParquetDictFilterPrefetch.rowGroups(conf(p), path, footerFile(), fileLen, None,
-      f.getBlocks, p, Set.empty, reader, () => fail("fell back"))
-    assert(reader.calls >= 1, "dictionary pages are read on demand")
+    val kept = ParquetDictFilterPrefetch.filter(conf(p), footerFile(), fileLen, None,
+      f.getBlocks, p, Set("s"), reader, maxPrefetchBytes = 0)
+    // nothing is prefetched, so parquet-mr misses on each dictionary of s it reads: every
+    // request is one window that starts inside a column chunk of s
+    val chunks = f.getBlocks.asScala.flatMap(_.getColumns.asScala)
+      .filter(_.getPath.toDotString == "s")
+      .map(c => (c.getStartingPos, c.getStartingPos + c.getTotalSize))
+    assert(reader.requests.nonEmpty, "dictionary pages are read on demand")
+    reader.requests.foreach { request =>
+      assert(request.size == 1, s"an on-demand read asks for one window: $request")
+      val offset = request.head._1
+      assert(chunks.exists { case (start, end) => offset >= start && offset < end },
+        s"on-demand read at $offset is outside the column chunks of s")
+    }
     assertResult(pathBased(conf(p), f).asScala.map(_.getStartingPos))(
       kept.asScala.map(_.getStartingPos))
   }
