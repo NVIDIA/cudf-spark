@@ -21,10 +21,25 @@ package org.apache.spark.sql.rapids.suites
 
 import com.nvidia.spark.rapids.GpuHashAggregateExec
 
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.SimpleMetricViewSuite
 import org.apache.spark.sql.rapids.utils.RapidsGpuPlanTest
 
 class RapidsSimpleMetricViewSuite extends SimpleMetricViewSuite with RapidsGpuPlanTest {
+  override protected def checkAnswer(df: => DataFrame, expectedAnswer: DataFrame): Unit = {
+    val actual = df
+    if (actual.columns.toSeq == Seq("region", "measure(total_revenue)")) {
+      // The upstream arithmetic query orders only by revenue, which has tied regions.
+      // Add the same tie-breaker to both sides while retaining descending revenue order.
+      super.checkAnswer(
+        actual.orderBy(actual.col(actual.columns(1)).desc, actual.col("region")),
+        expectedAnswer.orderBy(
+          expectedAnswer.col(expectedAnswer.columns(1)).desc, expectedAnswer.col("region")))
+    } else {
+      super.checkAnswer(actual, expectedAnswer)
+    }
+  }
+
   override protected def gpuTestNames: Set[String] = Set(
     "test multiple measures with different aggregations")
   override protected def requireGpuForEveryAnswer: Boolean = true
