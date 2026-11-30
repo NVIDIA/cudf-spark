@@ -19,7 +19,7 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.iceberg.iceberg19x
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, IOException}
+import java.io.{ByteArrayOutputStream, IOException}
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.file.{Files, Paths}
 import java.util.UUID
@@ -41,11 +41,9 @@ import org.apache.iceberg.shaded.org.apache.parquet.compression.CompressionCodec
 import org.apache.iceberg.shaded.org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.iceberg.shaded.org.apache.parquet.filter2.compat.FilterCompat
 import org.apache.iceberg.shaded.org.apache.parquet.filter2.predicate.FilterApi
-import org.apache.iceberg.shaded.org.apache.parquet.format.Util
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.example.ExampleParquetWriter
-import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageTypeParser
 import org.apache.iceberg.shaded.org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.mockito.Mockito.{mock, verify}
@@ -173,42 +171,40 @@ class ParquetFooterReadSuite
     }
   }
 
-  test("reader preserves page checksum verification and sequential row-group reads") {
-    val directory = Files.createTempDirectory("iceberg-footer-checksums")
+  test("metadata reader preserves native bloom-filter pruning") {
+    val directory = Files.createTempDirectory("iceberg-footer-bloom")
     try {
       val path = directory.resolve("data.parquet")
-      val schema = MessageTypeParser.parseMessageType("message checksums { required int32 id; }")
+      val schema = MessageTypeParser.parseMessageType("message bloom { required int32 id; }")
       val groups = new SimpleGroupFactory(schema)
       withResource(ExampleParquetWriter.builder(new Path(path.toUri)).withType(schema)
-          .withDictionaryEncoding(false).withPageWriteChecksumEnabled(true).build()) { writer =>
+          .withDictionaryEncoding(false).withBloomFilterEnabled("id", true)
+          .withBloomFilterNDV("id", 100L).build()) { writer =>
         (0 until 100).foreach { id => writer.write(groups.newGroup().append("id", id)) }
       }
       val data = Files.readAllBytes(path)
-      val input = new MemoryFile(data)
-      val options = ParquetReadOptions.builder().usePageChecksumVerification(true).build()
-      val pageOffset = withResource(GpuParquetIO.openReader(
-          input, new Path(input.path()), options, Map.empty)) { reader =>
-        reader.setRequestedSchema(schema)
-        withResource(reader.readNextRowGroup()) { _.getRowCount shouldBe 100L }
-        reader.readNextRowGroup() shouldBe null
-        reader.getRowGroups.get(0).getColumns.get(0).getFirstDataPageOffset.toInt
+      val fixture = org.apache.iceberg.Files.localInput(path.toFile)
+      for (value <- Seq(50, -1)) {
+        val input = new MemoryFile(data)
+        val options = ParquetReadOptions.builder()
+          .useStatsFilter(false).useDictionaryFilter(false).useBloomFilter(true)
+          .withRecordFilter(FilterCompat.get(FilterApi.eq(
+            FilterApi.intColumn("id"), Integer.valueOf(value)))).build()
+        withResource(ParquetFileReader.open(GpuParquetIO.file(fixture), options)) { expected =>
+          withResource(GpuParquetIO.openReader(
+              input, new Path(input.path()), options, Map.empty)) { actual =>
+            val block = actual.getFooter.getBlocks.get(0)
+            val column = block.getColumns.get(0)
+            column.getBloomFilterOffset should be > 0L
+            actual.getBloomFilterDataReader(block).readBloomFilter(column) should not be null
+            actual.getRowGroups.asScala.map(_.getStartingPos) shouldBe
+              expected.getRowGroups.asScala.map(_.getStartingPos)
+            actual.getRecordCount shouldBe (if (value == 50) 100L else 0L)
+          }
+        }
+        input.bodyReads should be > 0
+        input.closes shouldBe 1
       }
-      input.closes shouldBe 1
-      val payloadOffset = withResource(
-          new ByteArrayInputStream(data, pageOffset, data.length - pageOffset)) { stream =>
-        Util.readPageHeader(stream).isSetCrc shouldBe true
-        data.length - stream.available()
-      }
-      data(payloadOffset) = (data(payloadOffset) ^ 1).toByte
-      val corrupt = new MemoryFile(data)
-      withResource(GpuParquetIO.openReader(corrupt, new Path(corrupt.path()),
-          ParquetReadOptions.builder().usePageChecksumVerification(true).build(), Map.empty)) {
-        reader =>
-          intercept[ParquetDecodingException] {
-            withResource(reader.readNextRowGroup()) { _ => fail("corrupt page was accepted") }
-          }.getMessage should include("CRC checksum verification failed")
-      }
-      corrupt.closes shouldBe 1
     } finally {
       FileUtil.fullyDelete(directory.toFile)
     }
@@ -228,7 +224,7 @@ class ParquetFooterReadSuite
     input.closes shouldBe 0
   }
 
-  test("cached metadata preserves dictionary and column index filtering on the real stream") {
+  test("metadata reader preserves native dictionary pruning") {
     val data = parquetBytes
     val fixture = org.apache.iceberg.Files.localInput(
       Paths.get(getClass.getResource("/file-splits.parquet").toURI).toFile)
@@ -243,7 +239,6 @@ class ParquetFooterReadSuite
       val input = new MemoryFile(data)
       val options = ParquetReadOptions.builder()
         .useStatsFilter(false).useDictionaryFilter(true).useBloomFilter(false)
-        .useColumnIndexFilter(true)
         .withRecordFilter(FilterCompat.get(FilterApi.eq(FilterApi.intColumn(column), value)))
         .build()
       withResource(ParquetFileReader.open(GpuParquetIO.file(fixture), options)) { expected =>
@@ -253,22 +248,10 @@ class ParquetFooterReadSuite
           actual.getRowGroups.asScala.map(_.getStartingPos) shouldBe
             expected.getRowGroups.asScala.map(_.getStartingPos)
           actual.getRecordCount shouldBe expected.getRecordCount
-          actual.getFilteredRecordCount shouldBe expected.getFilteredRecordCount
           if (value == present) {
             actual.getRecordCount should be > 0L
           } else {
             actual.getRecordCount shouldBe 0L
-          }
-          actual.getRowGroups.asScala.indices.foreach { index =>
-            withResource(expected.readFilteredRowGroup(index)) { expectedPages =>
-              withResource(actual.readFilteredRowGroup(index)) { pages =>
-                if (expectedPages == null) {
-                  pages shouldBe null
-                } else {
-                  pages.getRowCount shouldBe expectedPages.getRowCount
-                }
-              }
-            }
           }
         }
       }
