@@ -20,7 +20,8 @@ import java.time.Duration
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.history.{DimensionSpec, DimMatch, DimValue, Retention}
+import com.nvidia.spark.history.{DimensionSpec, DimMatch, DimValue, Reading, Result, Retention,
+  Status}
 import org.scalatest.funsuite.AnyFunSuite
 
 /** The catalog the plugin builds from its metric families. */
@@ -85,64 +86,63 @@ class HistoryMetricSuite extends AnyFunSuite {
     (store, history)
   }
 
-  test("one lookup returns every tier's readings, each in the first tier that matches it") {
+  /** The value and the `columns` label of each reading of a lookup. */
+  private def found(readings: Option[IndexedSeq[Reading]]): Option[Seq[(Double, Option[Long])]] =
+    readings.map(_.map(r => r.value() -> Option(r.dims().get("columns")).map(_.longValue())))
+
+  test("one lookup returns the newest matching readings, labelled with their listed dimensions") {
     val now = System.currentTimeMillis()
     val (store, history) = withTwoReadings(now)
-    val tiers = Seq(
-      Map("table" -> is(DimValue.of("t")), "columns" -> is(DimValue.of(4L))),
-      Map("table" -> is(DimValue.of("t")), "columns" -> oneOf(3L, 4L, 5L)),
-      Map("table" -> is(DimValue.of("t"))))
-    // The first tier matches nothing, the second both readings (newest first), so the third,
-    // which would match both too, gets none.
-    assert(history.lookup(tiers, now, policy).contains(Vector(Vector(), Vector(2.0, 4.0),
-      Vector())))
-    assert(store.lookupCalls.size == 1 && store.summarizeCalls.isEmpty, "one request")
-    // A tier that names every dimension finds only its own reading.
+    val listed = Map("table" -> is(DimValue.of("t")), "columns" -> oneOf(3L, 4L, 5L))
+    // Both readings, newest first, each with the columns it was recorded with.
+    assert(found(history.lookup(listed, 10, now, policy))
+      .contains(Seq(2.0 -> Some(5L), 4.0 -> Some(3L))))
+    assert(store.lookupCalls.size == 1, "one request")
+    assert(store.lookupCalls.head._1.limit() == 10)
+    // A dimension matched with one value is not a label; the limit keeps the newest.
     val exact = Map("table" -> is(DimValue.of("t")), "columns" -> is(DimValue.of(3L)))
-    assert(history.lookup(Seq(exact), now, policy).contains(Vector(Vector(4.0))))
-    // A tier may leave a dimension out; a reading it takes is not repeated in a later tier.
+    assert(found(history.lookup(exact, 10, now, policy)).contains(Seq(4.0 -> None)))
+    assert(found(history.lookup(listed, 1, now, policy)).contains(Seq(2.0 -> Some(5L))))
+    // A dimension left out is a label too.
     val byTable = Map("table" -> is(DimValue.of("t")))
-    assert(history.lookup(Seq(byTable, exact), now, policy)
-      .contains(Vector(Vector(2.0, 4.0), Vector())))
-    // No tier with a reading is an answer, not a failure.
-    assert(history.lookup(Seq(Map("table" -> is(DimValue.of("u")))), now, policy)
-      .contains(Vector(Vector())))
+    assert(found(history.lookup(byTable, 10, now, policy))
+      .contains(Seq(2.0 -> Some(5L), 4.0 -> Some(3L))))
+    // No reading is an answer, not a failure.
+    assert(history.lookup(Map("table" -> is(DimValue.of("u"))), 10, now, policy)
+      .contains(Vector()))
     assert(history.reportedReasons.isEmpty)
   }
 
-  test("a reading that is not a usable ratio is dropped from its tier") {
-    import com.nvidia.spark.history.{LookupResponse, Reading}
+  test("a reading that is not a usable ratio is dropped") {
     val now = System.currentTimeMillis()
     val (store, history) = withTwoReadings(now)
-    store.lookupRaw = Some(java.util.Collections.singletonList(LookupResponse.ok(
-      java.util.Collections.singletonList(java.util.Arrays.asList(
-        Reading.of(-1.0, now), Reading.of(0.0, now), Reading.of(3.0, now - 1))))))
-    assert(history.lookup(Seq(Map("table" -> is(DimValue.of("t")))), now, policy)
-      .contains(Vector(Vector(3.0))))
+    val none = java.util.Collections.emptyMap[String, DimValue]()
+    store.lookupRaw = Some(java.util.Collections.singletonList(Result.ok(java.util.Arrays.asList(
+      Reading.of(-1.0, now, none), Reading.of(0.0, now, none), Reading.of(3.0, now - 1, none)))))
+    assert(history.lookup(Map("table" -> is(DimValue.of("t"))), 10, now, policy)
+      .map(_.map(_.value())).contains(Vector(3.0)))
   }
 
   test("an error status, a malformed response or a store without lookup gives no answer") {
-    import com.nvidia.spark.history.{LookupResponse, Reading, Status}
     val now = System.currentTimeMillis()
-    val byTable = Seq(Map("table" -> is(DimValue.of("t"))))
+    val byTable = Map("table" -> is(DimValue.of("t")))
     val unavailable = Status.of(Status.Code.UNAVAILABLE, "lookup is not supported")
     val cases: Seq[(String, FakeMetricStore => Unit)] = Seq(
       "lookup-DENIED" -> { s: FakeMetricStore =>
-        s.summarizeError = Some(Status.of(Status.Code.DENIED, "injected")) },
+        s.lookupError = Some(Status.of(Status.Code.DENIED, "injected")) },
       "lookup-UNAVAILABLE" -> { s: FakeMetricStore =>
-        s.lookupRaw =
-          Some(java.util.Collections.singletonList(LookupResponse.error(unavailable))) },
+        s.lookupRaw = Some(java.util.Collections.singletonList(
+          Result.error[java.util.List[Reading]](unavailable))) },
       "lookup-malformed" -> { s: FakeMetricStore =>
-        s.lookupRaw = Some(java.util.Collections.emptyList[LookupResponse]()) },
-      // One list for each of two tiers, for a request of one tier.
+        s.lookupRaw = Some(java.util.Collections.emptyList[Result[java.util.List[Reading]]]()) },
+      // OK, but with no list of readings.
       "lookup-malformed" -> { s: FakeMetricStore =>
-        s.lookupRaw = Some(java.util.Collections.singletonList(LookupResponse.ok(
-          java.util.Arrays.asList(java.util.Collections.emptyList[Reading](),
-            java.util.Collections.emptyList[Reading]())))) })
+        s.lookupRaw = Some(java.util.Collections.singletonList(
+          Result.ok[java.util.List[Reading]](null))) })
     cases.foreach { case (reason, breakStore) =>
       val (store, history) = withTwoReadings(now)
       breakStore(store)
-      assert(history.lookup(byTable, now, policy).isEmpty, reason)
+      assert(history.lookup(byTable, 10, now, policy).isEmpty, reason)
       assert(history.reportedReasons == Set(reason))
     }
   }
@@ -155,8 +155,8 @@ class HistoryMetricSuite extends AnyFunSuite {
     history.record(Map("table" -> DimValue.of("t")), 4.0, now, policy)
     history.record(Map("table" -> DimValue.of(1L), "columns" -> DimValue.of(3L)), 4.0, now, policy)
     // A lookup may name fewer dimensions, but each one in its declared kind.
-    assert(history.lookup(Seq(Map("table" -> is(DimValue.of(1L)))), now, policy).isEmpty)
-    assert(store.offered.isEmpty && store.summarizeCalls.isEmpty && store.lookupCalls.isEmpty)
+    assert(history.lookup(Map("table" -> is(DimValue.of(1L))), 10, now, policy).isEmpty)
+    assert(store.offered.isEmpty && store.lookupCalls.isEmpty)
     assert(history.reportedReasons == Set("key-mismatch"))
   }
 

@@ -22,8 +22,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.history.{DimMatch, DimValue, LookupRequest, LookupResponse, MetricStore,
-  Observation, SchemaStatus, Status}
+import com.nvidia.spark.history.{DimMatch, DimValue, MetricQuery, MetricStore, Observation,
+  Reading, Result, SchemaStatus, Status}
 import com.nvidia.spark.rapids.HistoryMetricsManager
 
 import org.apache.spark.internal.Logging
@@ -60,18 +60,18 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
   def declare(policy: HistoryPolicy): Boolean = declaredIn(store(), policy)
 
   /**
-   * One call to the store for several `tiers`, from the most specific to the most general (each
-   * names the dimensions that must match; one it leaves out matches any value): the readings of
-   * every tier within `maxAge`, newest first, each reading in the first tier that matches it.
-   * None if the lookup could not be made (untrackable tier, not declared, error); else one
-   * sequence per tier, empty when the tier has no usable reading.
+   * One call to the store: the newest readings, at most `limit`, within `maxAge` whose
+   * dimensions match `where` (a dimension it leaves out matches any value), each with the values
+   * of the dimensions `where` leaves out or lists. None if the lookup could not be made
+   * (untrackable match, not declared, error); else the usable readings, newest first.
    */
   def lookup(
-      tiers: => Seq[Map[String, DimMatch]],
+      where: => Map[String, DimMatch],
+      limit: Int,
       nowMs: Long,
       policy: HistoryPolicy,
-      maxAge: Option[Duration] = None): Option[IndexedSeq[IndexedSeq[Double]]] = {
-    checkedTiers(tiers).flatMap { all =>
+      maxAge: Option[Duration] = None): Option[IndexedSeq[Reading]] = {
+    checkedMatches(where).flatMap { matches =>
       val current = store()
       if (!declaredIn(current, policy)) {
         None
@@ -80,11 +80,12 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
           val ageMs = math.min(
             maxAge.getOrElse(family.retention.planningMaxAge()).toMillis,
             family.retention.storageRetention().toMillis)
-          val builder = LookupRequest.builder(family.metric)
+          val query = MetricQuery.builder(family.metric)
+            .where(matches.asJava)
             .window(nowMs - ageMs, nowMs + 1)
-          all.foreach(tier => builder.tier(tier.asJava))
-          looked(current.lookup(Collections.singletonList(builder.build()),
-            policy.planningTimeout), all.size)
+            .limit(limit)
+            .build()
+          looked(current.lookup(Collections.singletonList(query), policy.planningTimeout))
         } catch {
           case t: Throwable if MetricHistory.isContained(t) =>
             abstain(s"lookup-${t.getClass.getName}", s"lookup failed (${t.getClass.getName})")
@@ -118,10 +119,9 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
   /** For tests. */
   private[perf] def reportedReasons: Set[String] = reported.asScala.toSet
 
-  /** The usable readings of each of the `tierCount` tiers of a lookup's response. */
+  /** The usable readings of a lookup's one result. */
   private def looked(
-      responses: JList[LookupResponse],
-      tierCount: Int): Option[IndexedSeq[IndexedSeq[Double]]] = {
+      responses: JList[Result[JList[Reading]]]): Option[IndexedSeq[Reading]] = {
     if (responses == null || responses.size() != 1 || responses.get(0) == null ||
         responses.get(0).status() == null) {
       abstain("lookup-malformed", "lookup returned a malformed response")
@@ -132,16 +132,12 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
       if (status.code() != Status.Code.OK) {
         abstain(s"lookup-${status.code()}", s"lookup returned ${status.code()}")
         None
+      } else if (response.value() == null) {
+        abstain("lookup-malformed", "lookup returned a malformed response")
+        None
       } else {
-        val read = response.tiers()
-        if (read.size() != tierCount) {
-          abstain("lookup-malformed", "lookup returned a malformed response")
-          None
-        } else {
-          // Empty tiers are no evidence, not an error.
-          Some(read.asScala.map(_.asScala.map(_.value())
-            .filter(MetricHistory.isUsable).toIndexedSeq).toIndexedSeq)
-        }
+        // No readings is no evidence, not an error.
+        Some(response.value().asScala.filter(r => MetricHistory.isUsable(r.value())).toIndexedSeq)
       }
     }
   }
@@ -217,15 +213,15 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
   }
 
   /**
-   * The tiers, or None if the family cannot track one (as boundKey, reported the same way). A
-   * tier may name fewer dimensions than the family has; the rest match any value.
+   * The matches, or None if the family cannot track one (as boundKey, reported the same way).
+   * They may name fewer dimensions than the family has; the rest match any value.
    */
-  private def checkedTiers(
-      tiers: => Seq[Map[String, DimMatch]]): Option[Seq[Map[String, DimMatch]]] = {
+  private def checkedMatches(
+      where: => Map[String, DimMatch]): Option[Map[String, DimMatch]] = {
     try {
-      val all = tiers
+      val all = where
       val declared = family.dimensions.map(d => d.name() -> d.kind()).toMap
-      val matched = all.flatMap(_.toSeq)
+      val matched = all.toSeq
       if (!matched.forall { case (name, match_) =>
           declared.contains(name) && match_.values().asScala.forall(_.kind() == declared(name)) }) {
         report("key-mismatch", s"History metric ${family.name} v${family.version}: the key does " +

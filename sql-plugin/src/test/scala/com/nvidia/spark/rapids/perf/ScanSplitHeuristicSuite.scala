@@ -21,8 +21,8 @@ import java.util.Collections
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.history.{DimMatch, DimValue, LookupResponse, MetricStore, MetricStores,
-  Observation, Reading, SchemaStatus, Status}
+import com.nvidia.spark.history.{DimMatch, DimValue, MetricStore, MetricStores, Observation,
+  Reading, Result, SchemaStatus, Status}
 import com.nvidia.spark.rapids.{LocalGpuMetric, RapidsConf}
 import com.nvidia.spark.rapids.shims.PartitionedFileUtilsShim
 import org.scalatest.funsuite.AnyFunSuite
@@ -125,19 +125,31 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
       Seq(0L, 1L, 29L, 30L, 62L).map(Some(_)))
   }
 
-  test("search list: exact, then the size neighbours, then any literals within one bucket") {
-    val list = sized(scan).searchList
-    def one(value: DimValue): DimMatch = DimMatch.equalTo(value)
-    def oneOf(buckets: Long*): DimMatch = DimMatch.in(buckets.map(b => DimValue.of(b)).asJava)
-    val plan = "plan" -> one(DimValue.of(scan.plan))
-    val literals = "literals" -> one(DimValue.of(scan.literals))
-    assert(list == Seq(
-      Map(plan, literals, "size" -> one(DimValue.of(39L))),
-      Map(plan, literals, "size" -> oneOf(38L, 40L)),
-      Map(plan, "size" -> oneOf(38L, 39L, 40L))))
+  private def oneOf(buckets: Long*): DimMatch =
+    DimMatch.in(buckets.map(b => DimValue.of(b)).asJava)
+
+  test("one query: the same plan, any literals, the size bucket and its neighbours") {
+    val plan = "plan" -> DimMatch.equalTo(DimValue.of(scan.plan))
+    assert(sized(scan).query == Map(plan, "size" -> oneOf(38L, 39L, 40L)))
     // There is no bucket below 0.
-    assert(sized(scan, 0L).searchList(1) == Map(plan, literals, "size" -> oneOf(1L)))
-    assert(sized(scan, 0L).searchList(2) == Map(plan, "size" -> oneOf(0L, 1L)))
+    assert(sized(scan, 0L).query == Map(plan, "size" -> oneOf(0L, 1L)))
+  }
+
+  /** A reading of `scan`'s plan, labelled with its literals and size bucket. */
+  private def labelled(value: Double, literals: Long, bucket: Long): Reading =
+    Reading.of(value, now, Map("literals" -> DimValue.of(literals),
+      "size" -> DimValue.of(bucket)).asJava)
+
+  test("readings rank exact, then near (same literals), then related (other literals)") {
+    val readings = Seq(
+      labelled(1.0, nextDay.literals, Bucket),
+      labelled(2.0, scan.literals, Bucket + 1),
+      labelled(3.0, scan.literals, Bucket),
+      labelled(4.0, nextDay.literals, Bucket - 1),
+      labelled(5.0, scan.literals, Bucket))
+    // Each group keeps the newest-first order of the lookup.
+    assert(sized(scan).groups(readings) == Seq(Seq(3.0, 5.0), Seq(2.0), Seq(1.0, 4.0)))
+    assert(sized(scan).groups(Seq.empty) == Seq(Seq.empty, Seq.empty, Seq.empty))
   }
 
   test("decides from a reading of the same scan") {
@@ -145,18 +157,18 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     assert(decide(heuristic(store)) == 256 * MiB)
   }
 
-  test("one request carries the whole search list, over the planning window") {
+  test("one request carries the scan's query, over the planning window") {
     val store = storeWith(4.0 -> (now - 1000))
     decide(heuristic(store))
     assert(store.lookupCalls.size == 1, "one request, one call")
-    assert(store.summarizeCalls.isEmpty, "no request per tier")
     val (request, timeout) = store.lookupCalls.head
     assert(timeout == policy.planningTimeout)
     assert(request.metric() == ScanExpansionRatio.metric)
     // The window is the configured maximum age, 7 days by default.
     assert(request.fromMs() == now - Duration.ofDays(7).toMillis)
     assert(request.toMs() == now + 1)
-    assert(request.tiers().asScala == sized(scan).searchList.map(_.asJava))
+    assert(request.where().asScala == sized(scan).query)
+    assert(request.limit() == ScanHistoryKey.LookupLimit)
   }
 
   /** Like `decide`, with the configured maximum age of a reading. */
@@ -208,8 +220,8 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     assert(decide(heuristic(new FakeMetricStore)) == Static)
   }
 
-  test("the aggregate combines the readings of the closest tier that has any") {
-    // Tier 3 holds three readings in three size buckets: 2, 4 and 6, the newest being 4.
+  test("the aggregate combines the readings of the closest group that has any") {
+    // Only related readings (another day), in three size buckets: 2, 4 and 6, the newest 4.
     val store = new FakeMetricStore
     store.declare(Collections.singletonList(ScanExpansionRatio.schema), Duration.ofSeconds(1))
     Seq((Bucket - 1, 2.0, 3000L), (Bucket, 4.0, 1000L), (Bucket + 1, 6.0, 2000L)).foreach {
@@ -219,64 +231,50 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     assert(Limits.aggregate == RatioAggregate.Latest)
     Seq(RatioAggregate.Latest -> 256 * MiB, RatioAggregate.Mean -> 256 * MiB,
         RatioAggregate.Min -> 512 * MiB, RatioAggregate.Max -> (GiB / 6.0).toLong,
-        // 2, 4 and 6 are within a factor of three, so consistent takes their mean.
-        RatioAggregate.Consistent -> 256 * MiB).foreach {
+        // strict uses exact readings only, and there are none.
+        RatioAggregate.Strict -> Static,
+        RatioAggregate.Consistent -> Static).foreach {
       case (aggregate, expected) =>
         assert(decide(heuristic(store), limits = Limits.copy(aggregate = aggregate)) == expected,
           aggregate.name)
     }
   }
 
-  test("consistent: readings within a factor of three give their mean, others Spark's split") {
-    val consistent = Limits.copy(aggregate = RatioAggregate.Consistent)
-    val agree = storeHolding(sized(scan) -> 3.0)
-    agree.record(observation(sized(scan), 5.0, now - 500))
-    assert(decide(heuristic(agree), limits = consistent) == 256 * MiB)
-    val disagree = storeHolding(sized(scan) -> 1.0)
-    disagree.record(observation(sized(scan), 4.0, now - 500))
-    assert(decide(heuristic(disagree), limits = consistent) == Static)
-    // Exactly 3x apart still agrees: the mean of 1 and 3.
-    val boundary = storeHolding(sized(scan) -> 1.0)
-    boundary.record(observation(sized(scan), 3.0, now - 500))
-    assert(decide(heuristic(boundary), limits = consistent) == 512 * MiB)
-  }
-
-  test("every aggregate uses only the closest tier with readings, not the farther ones") {
-    // Tier 1 holds 2 and 4; tier 3 (another day) holds 8, which no aggregate may use.
+  test("every aggregate uses only the closest group with readings, not the farther ones") {
+    // Exact readings 2 and 4 (the newer); a related reading 8, which no aggregate may use.
     val store = storeHolding(sized(scan) -> 2.0)
     store.record(observation(sized(scan), 4.0, now - 500))
     store.record(observation(sized(nextDay), 8.0, now - 100))
     Seq(RatioAggregate.Latest -> 256 * MiB, RatioAggregate.Mean -> (GiB / 3.0).toLong,
         RatioAggregate.Min -> 512 * MiB, RatioAggregate.Max -> 256 * MiB,
-        RatioAggregate.Consistent -> (GiB / 3.0).toLong).foreach {
+        RatioAggregate.Strict -> 256 * MiB, RatioAggregate.Consistent -> Static).foreach {
       case (aggregate, expected) =>
         assert(decide(heuristic(store), limits = Limits.copy(aggregate = aggregate)) == expected,
           aggregate.name)
     }
   }
 
-  test("a closer tier whose readings are all unusable falls through to the next with readings") {
-    val store = storeWith(4.0 -> (now - 1000))
-    store.lookupRaw = Some(Collections.singletonList(LookupResponse.ok(java.util.Arrays.asList(
-      java.util.Arrays.asList(Reading.of(-1.0, now - 10), Reading.of(0.0, now - 20)),
-      Collections.emptyList[Reading](),
-      Collections.singletonList(Reading.of(2.0, now - 30))))))
-    Seq(RatioAggregate.Latest, RatioAggregate.Consistent).foreach { aggregate =>
-      assert(decide(heuristic(store), limits = Limits.copy(aggregate = aggregate)) == 512 * MiB,
-        aggregate.name)
-    }
+  test("strict ignores near readings: only the same literals and size bucket") {
+    val strict = Limits.copy(aggregate = RatioAggregate.Strict)
+    val near = storeHolding(sized(scan, Bucket + 1) -> 4.0)
+    assert(decide(heuristic(near), limits = strict) == Static)
+    assert(decide(heuristic(near)) == 256 * MiB)
   }
 
-  test("consistent passes over a closer tier that disagrees for a farther one that agrees") {
-    // Tier 1 holds 1 and 4, more than 3x apart; tier 3 (another day) holds 2 and 2.5.
-    val store = storeHolding(sized(scan) -> 1.0)
-    store.record(observation(sized(scan), 4.0, now - 500))
-    store.record(observation(sized(nextDay), 2.0, now - 300))
-    store.record(observation(sized(nextDay), 2.5, now - 200))
-    assert(decide(heuristic(store), limits = Limits.copy(aggregate = RatioAggregate.Consistent)) ==
-      (GiB / 2.25).toLong)
-    // latest keeps the closest tier: its newest reading, 4.
-    assert(decide(heuristic(store)) == 256 * MiB)
+  test("consistent is not implemented yet: the scan always keeps Spark's split") {
+    val store = storeHolding(sized(scan) -> 4.0)
+    assert(decide(heuristic(store),
+      limits = Limits.copy(aggregate = RatioAggregate.Consistent)) == Static)
+  }
+
+  test("a closer group whose readings are all unusable falls through to the next with readings") {
+    val store = storeWith(4.0 -> (now - 1000))
+    store.lookupRaw = Some(Collections.singletonList(Result.ok(java.util.Arrays.asList(
+      labelled(-1.0, scan.literals, Bucket), labelled(0.0, scan.literals, Bucket),
+      labelled(2.0, nextDay.literals, Bucket)))))
+    assert(decide(heuristic(store)) == 512 * MiB)
+    assert(decide(heuristic(store),
+      limits = Limits.copy(aggregate = RatioAggregate.Strict)) == Static)
   }
 
   test("record mode keeps Spark's split and still records the ratio") {
@@ -352,11 +350,11 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     assert(h.historyOf.reportedReasons == Set("declare-ACCEPTED"))
   }
 
-  test("summarize errors and timeouts: no decision, one log line per code") {
+  test("lookup errors and timeouts: no decision, one log line per code") {
     Seq(Status.Code.NOT_DECLARED, Status.Code.INVALID_REQUEST, Status.Code.DEADLINE_EXCEEDED,
         Status.Code.UNAVAILABLE, Status.Code.DENIED).foreach { code =>
       val store = storeWith(4.0 -> (now - 1000))
-      store.summarizeError = Some(Status.of(code, "injected"))
+      store.lookupError = Some(Status.of(code, "injected"))
       val h = heuristic(store)
       assert(decide(h) == Static, code)
       assert(decide(h) == Static, code)
@@ -365,14 +363,14 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
   }
 
   test("malformed or failing lookup: no decision") {
-    def okWith(tiers: Int): LookupResponse =
-      LookupResponse.ok(Seq.fill(tiers)(Collections.emptyList[Reading]()).asJava)
-    val malformed: Seq[java.util.List[LookupResponse]] = Seq(
-      Collections.emptyList[LookupResponse](),
-      // Two responses to one request.
-      java.util.Arrays.asList(okWith(3), okWith(3)),
-      // One list for a request of three tiers.
-      Collections.singletonList(okWith(1)),
+    type Readings = java.util.List[Reading]
+    val ok: Result[Readings] = Result.ok(Collections.emptyList[Reading]())
+    val malformed: Seq[java.util.List[Result[Readings]]] = Seq(
+      Collections.emptyList[Result[Readings]](),
+      // Two results for one query.
+      java.util.Arrays.asList(ok, ok),
+      // OK, but with no list of readings.
+      Collections.singletonList(Result.ok[Readings](null)),
       null)
     malformed.foreach { responses =>
       val store = storeWith(4.0 -> (now - 1000))
@@ -382,7 +380,7 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
       assert(h.historyOf.reportedReasons == Set("lookup-malformed"))
     }
     val store = storeWith(4.0 -> (now - 1000))
-    store.summarizeThrows = Some(new IllegalStateException("boom"))
+    store.lookupThrows = Some(new IllegalStateException("boom"))
     val h = heuristic(store)
     assert(decide(h) == Static)
     assert(h.historyOf.reportedReasons ==
