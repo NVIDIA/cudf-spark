@@ -20,8 +20,8 @@ import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.delta.{DeltaWriteUtils, GpuDeltaCatalogBase}
-import com.nvidia.spark.rapids.delta.common.DeleteCommandMeta
 import com.nvidia.spark.rapids.delta.common.{GpuDelta4xParquetFileFormat, GpuDeltaParquetFileFormat2}
+import com.nvidia.spark.rapids.delta.common.DeleteCommandMeta
 import com.nvidia.spark.rapids.delta.common.DeltaProviderBase
 import com.nvidia.spark.rapids.delta.delta42x.Delta42xProvider
 import com.nvidia.spark.rapids.shims.InvalidateCacheShims
