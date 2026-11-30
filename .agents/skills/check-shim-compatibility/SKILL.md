@@ -21,16 +21,22 @@ checkout, limit the evidence to that head. Check later target changes separately
 when reusing evidence from an older target.
 
 Review versioned implementations, shared callers, Spark/Databricks profiles,
-dependencies, and source-selection tools. For unrelated changes, explain why
-this specialized review does not apply and follow the normal validation workflow.
+dependencies, and source-selection tools. For unrelated changes, follow the normal
+review workflow without a shim-specific acknowledgement. Reviewers without local
+git, CI, or build tools should review the visible diff and available sources,
+report concrete findings, and avoid routine tool-unavailability boilerplate. Do
+not infer a clean compatibility result or successful compilation from that review.
 
 ## Trace source selection and callers
 
 Read the affected module's sources, root `pom.xml` and `scala2.13/pom.xml`.
 Use the current build implementation as the source of truth:
 
-- `build/get_buildvers.py` builds the `all.buildvers` list from `release*`
-  profiles and applies build exclusions.
+- `build/get_buildvers.py` builds release-profile lists such as `no_snapshots`,
+  `databricks`, and `all.buildvers`, applying exclusions by default (as used by
+  `jenkins/version-def.sh`). Maven's `build/dyn_shim_detection.py` requests
+  `all.buildvers` with `ignore_excluded_shims=True` and appends the active
+  `buildver` if absent.
 - `build/shimpler_source_graph.py` reads all source targets and their inheritance
   from each Scala POM.
 - `build/shimpler_source_selectors.py` and `build/shimpler_source_resolver.py`
@@ -40,7 +46,17 @@ Use the current build implementation as the source of truth:
 
 Use the graph and resolver to identify affected targets, including targets that
 inherit a changed variant. For source-selection changes, compare the variants
-selected before and after the change.
+selected before and after the change. Prefer the existing inspector documented in
+[Shim Development](../../../docs/dev/shims.md):
+
+```bash
+./build/shimpler sources --target <ver> --scala <2.12|2.13> --module <mod> --explain
+```
+
+`--module` is optional. Pass `--scala` explicitly when a target exists in both
+Scala trees: shared `350`-`359` targets otherwise default to Scala 2.12. The
+inspector reports annotated sources only; inspect unannotated shared sources
+and their callers separately.
 
 Trace each changed shim API to its callers and sibling implementations across
 applicable profiles and Scala versions. Inspect wildcard imports, fully qualified
@@ -79,15 +95,36 @@ remain uninspected if time or access limits the review.
 
 ## Validate and report
 
-Use applicable Blossom premerge evidence and the repository's build
-instructions. Check that evidence covers the actual target revision, head, and
-affected profiles, including newly added Databricks targets and Scala versions.
-Build unverified affected profiles when needed. Do not repeat an equivalent
-validated build merely to produce a separate compatibility result.
+Use applicable GitHub Actions `.github/workflows/mvn-verify-check.yml` evidence
+alongside Blossom premerge and the repository's build instructions. The GitHub
+workflow compiles the non-snapshot OSS release matrix and runs
+`shim-source-graph-tests`; Blossom runs its configured OSS build/test subset.
+Read the actual matrix and job commands rather than assuming either covers every
+target. Source-graph checks do not prove that every shared caller has a provider.
+
+Check evidence for the actual target revision, head, and all affected profiles
+and Scala versions, including existing Databricks targets and opt-in `500`.
+Databricks profiles (`350db143`, `400db173`, `410db183`) are inheritance roots;
+OSS inheritance coverage does not cover them. Neither the normal GitHub matrix
+nor default non-Databricks Blossom premerge compiles these profiles or `500`.
+For affected Databricks profiles, use applicable `[databricks]` CI evidence or the
+Databricks build environment (`jenkins/databricks/build.sh` requires runtime JARs
+under `/databricks/jars`); plain local Maven is insufficient. If that environment
+is unavailable, verify selected providers and caller/API compatibility statically
+and record the remaining compilation gap. Check `500` separately when affected.
+Build unverified affected profiles when needed and feasible. Do not repeat an
+equivalent validated build merely to produce a separate compatibility result.
+
+For selector or Shimpler tool changes, also run:
+
+```bash
+python3 -m unittest discover -s build/tests -p 'test_shimpler*.py'
+```
 
 Report the reviewed head/target and relevant peer SHAs, concrete findings with
 file/symbol/profile evidence, required dependency order, observed validation,
 and remaining gaps. Keep existing target defects separate from new regressions.
-If tools, dependencies, or GitHub access are unavailable, state the limitation;
-do not claim a clean review or successful compilation. Refresh affected evidence
-when relevant revisions or the build matrix change before publication or merge.
+Report specific compatibility evidence gaps that affect the result; do not add
+generic tool-availability notices or claim unverified compilation. Refresh
+affected evidence when relevant revisions or the build matrix change before
+publication or merge.

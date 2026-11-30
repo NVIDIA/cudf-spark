@@ -150,6 +150,7 @@
       "rule": "Follow .agents/skills/check-shim-compatibility/SKILL.md for shim compatibility review.",
       "scope": [
         "**/src/main/**",
+        "**/src/test/spark*/**",
         "pom.xml",
         "scala2.13/pom.xml",
         "shim-deps/**",

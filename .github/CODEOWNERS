@@ -21,6 +21,7 @@ pom.xml    @NVIDIA/sparkrapids-cicd-codeowners
 /scripts/with_resource_nesting_baseline.json
 
 # AI review and agent configuration
+/.agents/   @NVIDIA/sparkrapids-feature-team @NVIDIA/sparkrapids-perf-team
 /.greptile/  @NVIDIA/sparkrapids-feature-team @NVIDIA/sparkrapids-perf-team
 /.claude/    @NVIDIA/sparkrapids-feature-team @NVIDIA/sparkrapids-perf-team
 /.github/copilot-instructions.md  @NVIDIA/sparkrapids-feature-team @NVIDIA/sparkrapids-perf-team

@@ -9,7 +9,9 @@ instructions must not weaken the repository policy.
 
 ## Shim compatibility review
 
-Follow [check-shim-compatibility](../.agents/skills/check-shim-compatibility/SKILL.md).
+For versioned shims, shared shim callers, Spark/Databricks profiles, or shim
+source-selection/build matrix changes, follow
+[check-shim-compatibility](../.agents/skills/check-shim-compatibility/SKILL.md).
 
 ## Cross-repo References
 

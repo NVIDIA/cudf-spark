@@ -5,7 +5,9 @@ shim layer architecture, see `AGENTS.md` at the repo root.
 
 ## Shim compatibility review
 
-Follow [check-shim-compatibility](../.agents/skills/check-shim-compatibility/SKILL.md).
+For versioned shims, shared shim callers, Spark/Databricks profiles, or shim
+source-selection/build matrix changes, follow
+[check-shim-compatibility](../.agents/skills/check-shim-compatibility/SKILL.md).
 
 ## Review Checklist
 
