@@ -1674,4 +1674,58 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       }
     }
   }
+
+  test("non-catalog: stop(false) before disk commit fails write without publishing index") {
+    val reachedCommit = new CountDownLatch(1)
+    val releaseCommit = new CountDownLatch(1)
+    val writeError = new AtomicReference[Throwable](null)
+    val writeFatal = new AtomicReference[Throwable](null)
+
+    shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
+      conf, blockManager, blockResolver) {
+      override def createMapOutputWriter(
+          shuffleId: Int,
+          mapTaskId: Long,
+          numPartitions: Int): ShuffleMapOutputWriter = {
+        new RapidsLocalDiskShuffleMapOutputWriter(
+          shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
+          override def commitAllPartitions(checksums: Array[Long]) = {
+            reachedCommit.countDown()
+            assert(releaseCommit.await(5, TimeUnit.SECONDS))
+            super.commitAllPartitions(checksums)
+          }
+        }
+      }
+    }
+
+    val writer = createWriter()
+    val writeThread = new Thread(() => {
+      try {
+        writer.write(createTestRecords(Iterator(0, 1, 2)))
+      } catch {
+        case NonFatal(e) => writeError.set(e)
+        case t: Throwable =>
+          writeFatal.set(t)
+          throw t
+      }
+    }, "disk-commit-abort-writer")
+
+    try {
+      writeThread.start()
+      assert(reachedCommit.await(5, TimeUnit.SECONDS),
+        "writer did not reach commitAllPartitions")
+      assert(writer.stop(false).isEmpty)
+    } finally {
+      releaseCommit.countDown()
+      try { writer.stop(false) } catch { case _: Exception => }
+      writeThread.join(5000)
+    }
+
+    assert(!writeThread.isAlive, "write thread did not exit")
+    assert(writeFatal.get() == null, s"unexpected fatal error: ${writeFatal.get()}")
+    assert(writeError.get().isInstanceOf[IllegalStateException],
+      s"expected IllegalStateException when stop(false) won before commit, got ${writeError.get()}")
+    verify(blockResolver, never()).writeMetadataFileAndCommit(
+      anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]())
+  }
 }

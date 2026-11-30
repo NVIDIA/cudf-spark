@@ -191,7 +191,11 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     new RapidsPartitionWriter(reducePartitionId)
   }
 
-  override def commitAllPartitions(checksums: Array[Long]): MapOutputCommitMessage = {
+  override def commitAllPartitions(checksums: Array[Long]): MapOutputCommitMessage = synchronized {
+    if (aborted) {
+      throw new IllegalStateException("Map output writer has been aborted")
+    }
+
     // Finish write phase to enable spilling and finalize data
     partialFileHandle.foreach { handle =>
       handle.finishWrite()
@@ -208,6 +212,10 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     } else {
       null
     }
+    if (resolvedTmp == null && partitionLengths.exists(_ > 0L)) {
+      throw new IllegalStateException(
+        s"Cannot commit non-empty shuffle output for mapId $mapId without temporary data file")
+    }
 
     logDebug(s"Writing shuffle index file for mapId $mapId with length " +
       s"${partitionLengths.length}")
@@ -218,6 +226,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     // (e.g., host buffer if spill() was not called due to empty partitions)
     partialFileHandle.foreach(_.close())
     partialFileHandle = None
+    outputTempFile = null
 
     MapOutputCommitMessage.of(partitionLengths)
   }
@@ -226,8 +235,10 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     val (handleToClose, tempFileToDelete) = synchronized {
       aborted = true
       val handle = partialFileHandle
+      val tempFile = outputTempFile
       partialFileHandle = None
-      (handle, outputTempFile)
+      outputTempFile = null
+      (handle, tempFile)
     }
     handleToClose.foreach(_.close())
     if (tempFileToDelete != null && tempFileToDelete.exists() && !tempFileToDelete.delete()) {

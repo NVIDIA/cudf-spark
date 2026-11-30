@@ -21,7 +21,8 @@ import java.nio.ByteBuffer
 import java.nio.file.Files
 
 import com.nvidia.spark.rapids.ShimLoader
-import org.mockito.Mockito.when
+import org.mockito.ArgumentMatchers.{any, anyInt, anyLong, eq => meq}
+import org.mockito.Mockito.{never, verify, when}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar
 
@@ -113,6 +114,51 @@ class RapidsLocalDiskShuffleMapOutputWriterSuite extends AnyFunSuite with Mockit
       assertThrows[IllegalStateException] {
         writer.getPartitionWriter(1)
       }
+    } finally {
+      writer.abort(null)
+      directory.delete()
+    }
+  }
+
+  test("commitAllPartitions after abort fails without publishing shuffle index") {
+    val directory = Files.createTempDirectory("shuffle-abort-commit-").toFile
+    val blockResolver = mock[IndexShuffleBlockResolver]
+    when(blockResolver.getDataFile(1, 4L)).thenReturn(new File(directory, "shuffle.data"))
+    val writer = new RapidsLocalDiskShuffleMapOutputWriter(
+      1, 4L, 2, blockResolver, new SparkConf(false))
+    writer.setForceFileOnlyMode()
+
+    try {
+      val partWriter = writer.getPartitionWriter(0)
+      val stream = partWriter.openStream()
+      stream.write(Array[Byte](1, 2, 3, 4), 0, 4)
+      stream.close()
+
+      writer.abort(null)
+
+      assertThrows[IllegalStateException] {
+        writer.commitAllPartitions(Array.emptyLongArray)
+      }
+      verify(blockResolver, never()).writeMetadataFileAndCommit(
+        anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]())
+    } finally {
+      writer.abort(null)
+      directory.delete()
+    }
+  }
+
+  test("commitAllPartitions commits legitimate empty output when not aborted") {
+    val directory = Files.createTempDirectory("shuffle-empty-commit-").toFile
+    val blockResolver = mock[IndexShuffleBlockResolver]
+    when(blockResolver.getDataFile(1, 5L)).thenReturn(new File(directory, "shuffle.data"))
+    val writer = new RapidsLocalDiskShuffleMapOutputWriter(
+      1, 5L, 2, blockResolver, new SparkConf(false))
+
+    try {
+      val msg = writer.commitAllPartitions(Array.emptyLongArray)
+      assert(msg.getPartitionLengths.sameElements(Array[Long](0L, 0L)))
+      verify(blockResolver).writeMetadataFileAndCommit(
+        meq(1), meq(5L), any[Array[Long]](), any[Array[Long]](), meq(null.asInstanceOf[File]))
     } finally {
       writer.abort(null)
       directory.delete()
