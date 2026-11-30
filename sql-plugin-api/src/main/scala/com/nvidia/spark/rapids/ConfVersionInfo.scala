@@ -79,7 +79,6 @@ object ConfVersionInfo {
     "spark.cudf.shuffle.transport.earlyStart.heartbeatInterval" -> "v21.06.0",
     "spark.cudf.shuffle.transport.earlyStart.heartbeatTimeout" -> "v21.08.0",
     "spark.cudf.shuffle.transport.maxReceiveInflightBytes" -> "v21.06.0",
-    "spark.cudf.shuffle.ucx.cleanupOnQueryEnd.enabled" -> "Unreleased",
     "spark.cudf.shuffle.ucx.useWakeup" -> "v0.1.0",
     "spark.cudf.sql.acceleratedColumnarToRow.enabled" -> "v26.08.0",
     "spark.cudf.sql.allowMultipleJars" -> "v24.02.0",

@@ -70,6 +70,22 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(true)
 
+  val RANGE_PARTITIONING_PRUNE_THROUGH_OPERATORS =
+    conf("spark.cudf.sql.rangePartitioning.pruneThroughOperators")
+      .doc("Disabled by default. When enabled along with sampleKeysOnly, range boundary " +
+        "collection may also step through row-boundary islands (columnar-to-row, batch or " +
+        "arrow Python, row-to-columnar), GPU shuffle exchanges of any partitioning and their " +
+        "post-shuffle coalesce, materialized GPU shuffle stages and AQE custom shuffle " +
+        "readers over them, and asymmetric shuffled-hash LeftOuter joins whose required keys " +
+        "all resolve from the left leg. Stepping through an island skips Python UDF execution " +
+        "while collecting boundaries when nothing above it reads a UDF output; a key or " +
+        "filter that depends on one still falls back to full-width collection. This extends " +
+        "sampleKeysOnly, which still applies its project, filter, batch-coalesce, and scan " +
+        "pruning; disabling this leaves that behavior unchanged.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   val SQL_MODE = conf("spark.cudf.sql.mode")
     .doc("Set the mode for the cuDF plugin. The supported modes are explainOnly and " +
          "executeOnGPU. This config can not be changed at runtime, you must restart the " +
@@ -1007,12 +1023,10 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .createWithDefault(true)
 
   val ENABLE_ICEBERG_V3 = conf("spark.cudf.sql.format.iceberg.v3.enabled")
-    .doc("Internal temporary configuration to allow Iceberg table format versions greater " +
-      "than 2 to use GPU paths while v3 support is under development. This configuration " +
-      "will be removed after most Iceberg v3 features are supported.")
+    .doc("When set to false, disables GPU acceleration for Iceberg table format version 3.")
     .internal()
     .booleanConf
-    .createWithDefault(false)
+    .createWithDefault(true)
 
   val VALIDATE_ICEBERG_DELETION_VECTOR_CRC =
     conf("spark.cudf.sql.format.iceberg.deletionVector.crcCheck.enabled")
