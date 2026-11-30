@@ -92,20 +92,31 @@ object GpuScalar extends Logging {
    * 'validateLiteralValue' in Spark.
    */
 
-  /** Converts a decimal, `dec` should not be null. */
-  private def convertDecimalTo(dec: Decimal, dt: DecimalType): Any = {
+  /** Normalizes a non-null `dec` to `dt`'s precision and scale without mutating `dec`. */
+  private[rapids] def normalizeDecimal(dec: Decimal, dt: DecimalType): Decimal = {
     if (dec.scale > dt.scale) {
       throw new IllegalArgumentException(s"Unexpected decimals rounding.")
     }
-    if (!dec.changePrecision(dt.precision, dt.scale)) {
-      throw new IllegalArgumentException(s"Cannot change precision to $dt for decimal: $dec")
-    }
-    if (DecimalType.is32BitDecimalType(dt)) {
-      dec.toUnscaledLong.toInt
-    } else if (DecimalType.is64BitDecimalType(dt)) {
-      dec.toUnscaledLong
+    if (dec.precision == dt.precision && dec.scale == dt.scale) {
+      dec
     } else {
-      dec.toBigDecimal.bigDecimal.unscaledValue()
+      val copy = dec.clone()
+      if (!copy.changePrecision(dt.precision, dt.scale)) {
+        throw new IllegalArgumentException(s"Cannot change precision to $dt for decimal: $dec")
+      }
+      copy
+    }
+  }
+
+  /** Converts a decimal, `dec` should not be null. */
+  private def convertDecimalTo(dec: Decimal, dt: DecimalType): Any = {
+    val normalized = normalizeDecimal(dec, dt)
+    if (DecimalType.is32BitDecimalType(dt)) {
+      normalized.toUnscaledLong.toInt
+    } else if (DecimalType.is64BitDecimalType(dt)) {
+      normalized.toUnscaledLong
+    } else {
+      normalized.toBigDecimal.bigDecimal.unscaledValue()
     }
   }
 
@@ -768,8 +779,8 @@ case class GpuLiteral (value: Any, dataType: DataType) extends GpuLeafExpression
         if (value == null) {
           ast.Literal.ofNull(cudfType)
         } else {
-          ast.Literal.ofDecimal(cudfType,
-            value.asInstanceOf[Decimal].toJavaBigDecimal.unscaledValue)
+          val normalized = GpuScalar.normalizeDecimal(value.asInstanceOf[Decimal], dt)
+          ast.Literal.ofDecimal(cudfType, normalized.toJavaBigDecimal.unscaledValue)
         }
       case TimestampType =>
         ast.Literal.ofTimestampFromLong(DType.TIMESTAMP_MICROSECONDS,

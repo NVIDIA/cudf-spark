@@ -983,15 +983,19 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     val dec64Type = DecimalType(18, 3)
     val dec128Type = DecimalType(25, 2)
     val dec128Expected = new java.math.BigDecimal("123456789012345678901.23")
+    val mismatchedDec32 = Decimal(1)
+    val mismatchedDec128 = Decimal(1)
     val literalExprs = Seq(
       GpuLiteral(null, StringType),
       GpuLiteral(UTF8String.fromString("hello"), StringType),
       GpuLiteral(null, dec32Type),
       GpuLiteral(Decimal(12345, 9, 2), dec32Type),
+      GpuLiteral(mismatchedDec32, dec32Type),
       GpuLiteral(null, dec64Type),
       GpuLiteral(Decimal(123456789012L, 18, 3), dec64Type),
       GpuLiteral(null, dec128Type),
       GpuLiteral(Decimal(BigDecimal(dec128Expected), 25, 2), dec128Type),
+      GpuLiteral(mismatchedDec128, dec128Type),
       GpuLiteral(null, DateType),
       GpuLiteral(null, TimestampType))
     withResource(gpuTable(
@@ -1017,32 +1021,133 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
             withResource(result.getColumn(3).copyToHost()) { h =>
               assertResult(Seq(12345, 12345))(Seq(h.getInt(0), h.getInt(1)))
             }
-            checkAllNull(4, DType.create(DType.DTypeEnum.DECIMAL64, -3))
-            assertResult(DType.create(DType.DTypeEnum.DECIMAL64, -3))(result.getColumn(5).getType)
-            withResource(result.getColumn(5).copyToHost()) { h =>
+            assertResult(DType.create(DType.DTypeEnum.DECIMAL32, -2))(result.getColumn(4).getType)
+            withResource(result.getColumn(4).copyToHost()) { h =>
+              assertResult(Seq(100, 100))(Seq(h.getInt(0), h.getInt(1)))
+            }
+            checkAllNull(5, DType.create(DType.DTypeEnum.DECIMAL64, -3))
+            assertResult(DType.create(DType.DTypeEnum.DECIMAL64, -3))(result.getColumn(6).getType)
+            withResource(result.getColumn(6).copyToHost()) { h =>
               assertResult(Seq(123456789012L, 123456789012L))(Seq(h.getLong(0), h.getLong(1)))
             }
-            checkAllNull(6, DType.create(DType.DTypeEnum.DECIMAL128, -2))
-            assertResult(DType.create(DType.DTypeEnum.DECIMAL128, -2))(result.getColumn(7).getType)
-            withResource(result.getColumn(7).copyToHost()) { h =>
+            checkAllNull(7, DType.create(DType.DTypeEnum.DECIMAL128, -2))
+            assertResult(DType.create(DType.DTypeEnum.DECIMAL128, -2))(result.getColumn(8).getType)
+            withResource(result.getColumn(8).copyToHost()) { h =>
               assertResult(Seq(dec128Expected, dec128Expected))(
                 Seq(h.getBigDecimal(0), h.getBigDecimal(1)))
             }
-            checkAllNull(8, DType.TIMESTAMP_DAYS)
-            checkAllNull(9, DType.TIMESTAMP_MICROSECONDS)
+            assertResult(DType.create(DType.DTypeEnum.DECIMAL128, -2))(result.getColumn(9).getType)
+            withResource(result.getColumn(9).copyToHost()) { h =>
+              val onePointZero = new java.math.BigDecimal("1.00")
+              assertResult(Seq(onePointZero, onePointZero))(
+                Seq(h.getBigDecimal(0), h.getBigDecimal(1)))
+            }
+            checkAllNull(10, DType.TIMESTAMP_DAYS)
+            checkAllNull(11, DType.TIMESTAMP_MICROSECONDS)
           }
         }
       }
     }
+    // Normalization must operate on a copy and reject rounding or precision overflow.
+    assertResult(0)(mismatchedDec32.scale)
+    assertResult(1L)(mismatchedDec32.toUnscaledLong)
+    assertResult(0)(mismatchedDec128.scale)
+    assertResult(1L)(mismatchedDec128.toUnscaledLong)
+    intercept[IllegalArgumentException] {
+      GpuLiteral(Decimal(123, 3, 2), DecimalType(9, 1)).convertToAst(Int.MaxValue)
+    }
+    intercept[IllegalArgumentException] {
+      GpuLiteral(Decimal(12345678, 8, 0), DecimalType(9, 2)).convertToAst(Int.MaxValue)
+    }
 
-    // Transparent wrappers pass through AST JIT
+    // Transparent wrappers pass through AST JIT without triggering compilation on their own.
     withResource(gpuTable(
         ColumnVector.fromBoxedInts(1, null, -5),
-        ColumnVector.fromBoxedInts(0, 0, 0))) { input =>
-      val wrapped = GpuKnownNotNull(GpuUnaryPositive(
-        GpuAdd(boundRef(0, IntegerType), GpuLiteral(2, IntegerType), failOnError = false)()))
+        ColumnVector.fromBoxedDoubles(1.5, null, -2.25))) { input =>
+      val intRef = boundRef(0, IntegerType)
+      val doubleRef = boundRef(1, DoubleType)
+      assert(!GpuAstJitExpression.canUseAstJit(GpuKnownNotNull(intRef)))
+      assert(!GpuAstJitExpression.canUseAstJit(GpuKnownFloatingPointNormalized(doubleRef)))
+      assert(!GpuAstJitExpression.canUseAstJit(GpuUnaryPositive(intRef)))
+      assert(!GpuAstJitExpression.canUseAstJit(GpuAlias(intRef, "inner")()))
+      assert(!GpuAlias(reference(0, IntegerType), "non_gpu")().selfSupportsAstJit)
+
+      val wrapped = GpuKnownNotNull(GpuUnaryPositive(GpuAlias(
+        GpuAdd(GpuAlias(intRef, "inner_ref")(), GpuLiteral(2, IntegerType), failOnError = false)(),
+        "inner_add")()))
       assert(GpuAstJitExpression.canUseAstJit(wrapped))
+      assert(GpuAstJitExpression.extractTopLevel(
+        wrapOutputs(Seq(alias(wrapped, "wrapped_out"))).head).isDefined)
       assertResult(Seq(longs(3L, null, -3L)))(jitOnly(Seq(wrapped), input))
+
+      val normalizedDouble = GpuKnownFloatingPointNormalized(doubleRef)
+      val triggerOverNorm = TestAstJitUnaryOp(normalizedDouble, DoubleType)
+      assert(normalizedDouble.supportsAstJit)
+      assert(GpuAstJitExpression.canUseAstJit(triggerOverNorm))
+      assert(GpuAstJitExpression.extractTopLevel(
+        wrapOutputs(Seq(alias(triggerOverNorm, "norm_out"))).head).isDefined)
+      withResource(GpuAstJitExpression(normalizedDouble)) { root =>
+        withResource(root.getJitProgram(Seq(root), input).computeTable(input)) { result =>
+          assertResult(DType.FLOAT64)(result.getColumn(0).getType)
+          withResource(result.getColumn(0).copyToHost()) { h =>
+            val expected = Seq(java.lang.Double.valueOf(1.5), null,
+              java.lang.Double.valueOf(-2.25))
+            assertResult(expected)(
+              (0 until h.getRowCount.toInt).map { row =>
+                if (h.isNull(row)) null else java.lang.Double.valueOf(h.getDouble(row))
+              })
+          }
+        }
+      }
     }
   }
+
+  test("AST JIT planner allows StringType outputs and guards AttributeReference inputs") {
+    val strAttr = reference(0, StringType)
+    val binAttr = reference(1, BinaryType)
+    val arrAttr = reference(2, ArrayType(IntegerType))
+
+    // StringType output gate through canUseAstJit, wrapOutputs, and multi-tier planning.
+    val strOp = TestAstJitUnaryOp(strAttr, StringType)
+    assert(GpuAstJitExpression.canUseAstJit(strOp))
+    val wrappedStr = wrapOutputs(Seq(alias(strOp, "str_out")))
+    assert(GpuAstJitExpression.extractTopLevel(wrappedStr.head).exists(_.child == strOp))
+
+    val regularStr = GpuGreatest(Seq(strAttr, GpuLiteral(UTF8String.fromString("a"), StringType)))
+    val strRegion = TestAstJitUnaryOp(GpuKnownNotNull(regularStr), StringType)
+    val tieredStr = bindProject(Seq(alias(strRegion, "str_region")), Seq(strAttr), projectConf())
+    assertResult(2)(tieredStr.exprTiers.size)
+    assert(collectExpressions[GpuGreatest](tieredStr.exprTiers.head).nonEmpty)
+    assert(GpuAstJitExpression.extractTopLevel(tieredStr.exprTiers.last.head)
+      .exists(_.child.find(_.isInstanceOf[GpuKnownNotNull]).isDefined))
+
+    // Unsupported output type is rejected even with a supported AttributeReference child.
+    val binaryOut = TestAstJitUnaryOp(strAttr, BinaryType)
+    assert(!GpuAstJitExpression.canUseAstJit(binaryOut))
+    assert(GpuAstJitExpression.extractTopLevel(
+      wrapOutputs(Seq(alias(binaryOut, "bin_out"))).head).isEmpty)
+    assert(collectExpressions[GpuAstJitExpression](
+      bindProject(Seq(alias(binaryOut, "bin_out")), Seq(strAttr), projectConf())
+        .exprTiers.flatten).isEmpty)
+
+    // Unsupported AttributeReference children are rejected even with a supported output type.
+    val overBinary = TestAstJitUnaryOp(binAttr, StringType)
+    val overArray = TestAstJitUnaryOp(arrAttr, IntegerType)
+    assert(!overBinary.supportsAstJit)
+    assert(!GpuAstJitExpression.canUseAstJit(overBinary))
+    assert(GpuAstJitExpression.extractTopLevel(
+      wrapOutputs(Seq(alias(overBinary, "bin_in"))).head).isEmpty)
+    assert(!overArray.supportsAstJit)
+    assert(!GpuAstJitExpression.canUseAstJit(overArray))
+    assert(GpuAstJitExpression.extractTopLevel(
+      wrapOutputs(Seq(alias(overArray, "arr_in"))).head).isEmpty)
+  }
+}
+
+private case class TestAstJitUnaryOp(
+    child: Expression,
+    dataType: DataType) extends GpuUnevaluableUnaryExpression {
+  override def nullable: Boolean = child.nullable
+  override def selfSupportsAstJit: Boolean = true
+  override def selfIsAstJitOperator: Boolean = true
 }
