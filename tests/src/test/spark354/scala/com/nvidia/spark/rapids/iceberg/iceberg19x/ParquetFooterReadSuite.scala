@@ -19,7 +19,7 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.iceberg.iceberg19x
 
-import java.io.{ByteArrayOutputStream, IOException}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, IOException}
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.file.{Files, Paths}
 import java.util.UUID
@@ -32,17 +32,23 @@ import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.filecache.FileCache
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.iceberg.io.{InputFile, SeekableInputStream => IcebergSeekableInputStream}
 import org.apache.iceberg.parquet.GpuParquetIO
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPageReadStore
+import org.apache.iceberg.shaded.org.apache.parquet.compression.CompressionCodecFactory
+import org.apache.iceberg.shaded.org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.iceberg.shaded.org.apache.parquet.filter2.compat.FilterCompat
 import org.apache.iceberg.shaded.org.apache.parquet.filter2.predicate.FilterApi
+import org.apache.iceberg.shaded.org.apache.parquet.format.Util
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.example.ExampleParquetWriter
+import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException
+import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageTypeParser
 import org.apache.iceberg.shaded.org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
-import org.mockito.Mockito.mock
+import org.mockito.Mockito.{mock, verify}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.concurrent.Eventually
 import org.scalatest.funsuite.AnyFunSuite
@@ -88,6 +94,7 @@ class ParquetFooterReadSuite
     var tailReads = 0
     var failBodyRead = false
     var failTailRead = false
+    var failOpen = false
     private val name = s"s3://test-bucket/${UUID.randomUUID()}.parquet"
 
     override def path(): String = name
@@ -119,6 +126,7 @@ class ParquetFooterReadSuite
 
     override def open(): SeekableInputStream = {
       opens += 1
+      if (failOpen) throw new IOException("stream open failed")
       new SeekableInputStream {
         private var position = 0
         override def getPos: Long = position
@@ -140,6 +148,84 @@ class ParquetFooterReadSuite
         override def close(): Unit = { closes += 1 }
       }
     }
+  }
+
+  for ((resource, tailReads) <- Seq("disorder-read-schema.parquet" -> 1,
+      "file-splits.parquet" -> 2)) {
+    test(s"footer uses $tailReads tail reads and no native reads for $resource") {
+      val fixture = Paths.get(getClass.getResource(s"/$resource").toURI)
+      val input = new MemoryFile(Files.readAllBytes(fixture))
+      input.failBodyRead = true
+      withResource(ParquetFileReader.open(
+          GpuParquetIO.file(org.apache.iceberg.Files.localInput(fixture.toFile)))) { expected =>
+        withResource(GpuParquetIO.openReader(input, new Path(input.path()),
+            ParquetReadOptions.builder().build(), Map.empty)) { actual =>
+          actual.getFileMetaData.getSchema shouldBe expected.getFileMetaData.getSchema
+          actual.getRowGroups.asScala.map(_.getStartingPos) shouldBe
+            expected.getRowGroups.asScala.map(_.getStartingPos)
+          actual.getRecordCount shouldBe expected.getRecordCount
+        }
+      }
+      input.tailReads shouldBe tailReads
+      input.bodyReads shouldBe 0
+      input.opens shouldBe 1
+      input.closes shouldBe 1
+    }
+  }
+
+  test("reader preserves page checksum verification and sequential row-group reads") {
+    val directory = Files.createTempDirectory("iceberg-footer-checksums")
+    try {
+      val path = directory.resolve("data.parquet")
+      val schema = MessageTypeParser.parseMessageType("message checksums { required int32 id; }")
+      val groups = new SimpleGroupFactory(schema)
+      withResource(ExampleParquetWriter.builder(new Path(path.toUri)).withType(schema)
+          .withDictionaryEncoding(false).withPageWriteChecksumEnabled(true).build()) { writer =>
+        (0 until 100).foreach { id => writer.write(groups.newGroup().append("id", id)) }
+      }
+      val data = Files.readAllBytes(path)
+      val input = new MemoryFile(data)
+      val options = ParquetReadOptions.builder().usePageChecksumVerification(true).build()
+      val pageOffset = withResource(GpuParquetIO.openReader(
+          input, new Path(input.path()), options, Map.empty)) { reader =>
+        reader.setRequestedSchema(schema)
+        withResource(reader.readNextRowGroup()) { _.getRowCount shouldBe 100L }
+        reader.readNextRowGroup() shouldBe null
+        reader.getRowGroups.get(0).getColumns.get(0).getFirstDataPageOffset.toInt
+      }
+      input.closes shouldBe 1
+      val payloadOffset = withResource(
+          new ByteArrayInputStream(data, pageOffset, data.length - pageOffset)) { stream =>
+        Util.readPageHeader(stream).isSetCrc shouldBe true
+        data.length - stream.available()
+      }
+      data(payloadOffset) = (data(payloadOffset) ^ 1).toByte
+      val corrupt = new MemoryFile(data)
+      withResource(GpuParquetIO.openReader(corrupt, new Path(corrupt.path()),
+          ParquetReadOptions.builder().usePageChecksumVerification(true).build(), Map.empty)) {
+        reader =>
+          intercept[ParquetDecodingException] {
+            withResource(reader.readNextRowGroup()) { _ => fail("corrupt page was accepted") }
+          }.getMessage should include("CRC checksum verification failed")
+      }
+      corrupt.closes shouldBe 1
+    } finally {
+      FileUtil.fullyDelete(directory.toFile)
+    }
+  }
+
+  test("reader initialization releases codecs if opening the native stream fails") {
+    val input = new MemoryFile(parquetBytes)
+    input.failOpen = true
+    val codecs = mock(classOf[CompressionCodecFactory])
+    val options = ParquetReadOptions.builder().withCodecFactory(codecs).build()
+    intercept[IOException] {
+      GpuParquetIO.openReader(input, new Path(input.path()), options, Map.empty)
+    }.getMessage shouldBe "stream open failed"
+    verify(codecs).release()
+    input.tailReads should be > 0
+    input.opens shouldBe 1
+    input.closes shouldBe 0
   }
 
   test("cached metadata preserves dictionary and column index filtering on the real stream") {
