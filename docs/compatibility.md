@@ -770,6 +770,12 @@ will only be GPU-accelerated if the time zone used by the JVM is UTC.
 
 ### Window Functions
 
+With ANSI mode enabled, `SUM` of `BIGINT` values falls back to CPU for `ROWS` frames
+with finite lower and upper bounds that can contain more than one row. Spark checks
+each addition in frame order, so an intermediate `BIGINT` overflow must raise an error
+even if later values bring the final sum back into range. Single-row frames and
+non-ANSI sums remain eligible for GPU execution.
+
 Because of ordering differences between the CPU and the GPU window functions especially row based
 window functions like `row_number`, `lead`, and `lag` can produce different results if the ordering
 includes both `-0.0` and `0.0`, or if the ordering is ambiguous. Spark can produce different results

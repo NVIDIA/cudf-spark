@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{TypeCheckFailure, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, CollectList, CollectSet, Count, Max, Min, Sum}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{AddOverflowChecks, GpuAdd, GpuAnsi, GpuCreateNamedStruct,
   GpuDivide, GpuGreatest, GpuIntegralDivide, GpuLessThanOrEqual, GpuMultiply, GpuRemainder,
   GpuSubtract}
@@ -47,6 +48,16 @@ abstract class GpuWindowExpressionMetaBase(
     parent: Option[RapidsMeta[_,_,_]],
     rule: DataFromReplacementRule)
   extends ExprMeta[WindowExpression](windowExpression, conf, parent, rule) {
+
+  private def isSmallDecimalSumInput(input: Expression): Boolean = input match {
+    // DecimalAggregates rewrites small decimal sums to SUM(UnscaledValue(...)). Even the
+    // largest finite ROWS frame (at most 2^32 rows) cannot overflow BIGINT for these inputs.
+    case UnscaledValue(child) => child.dataType match {
+      case dt: DecimalType => dt.precision + 10 <= Decimal.MAX_LONG_DIGITS
+      case _ => false
+    }
+    case _ => false
+  }
 
   private def getAndCheckRowBoundaryValue(boundary: Expression) : Int = boundary match {
     case literal: Literal =>
@@ -85,6 +96,20 @@ abstract class GpuWindowExpressionMetaBase(
             // Will also verify that the types are what we expect.
             val lower = getAndCheckRowBoundaryValue(spec.lower)
             val upper = getAndCheckRowBoundaryValue(spec.upper)
+            if (SQLConf.get.ansiEnabled && spec.lower != UnboundedPreceding &&
+                spec.upper != UnboundedFollowing && lower != upper) {
+              windowFunction match {
+                case agg: AggregateExpression if
+                    agg.aggregateFunction.isInstanceOf[Sum] &&
+                    agg.aggregateFunction.children.head.dataType == LongType &&
+                    !isSmallDecimalSumInput(agg.aggregateFunction.children.head) =>
+                  // Spark checks each addition in frame order. A wide rolling sum followed by
+                  // a BIGINT cast misses intermediate overflows cancelled by later values.
+                  willNotWorkOnGpu("ANSI BIGINT SUM over bounded ROWS frames cannot preserve " +
+                    "intermediate overflow checks (cudf-spark issue #17072)")
+                case _ =>
+              }
+            }
             windowFunction match {
               case _: Lead | _: Lag => // ignored we are good
               case _ =>

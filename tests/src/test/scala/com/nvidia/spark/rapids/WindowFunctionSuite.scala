@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.expressions.{Window, WindowSpec}
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
 import org.apache.spark.sql.types.DecimalType
 
@@ -26,6 +27,102 @@ class WindowFunctionSuite extends SparkQueryCompareTestSuite {
   // The logical plan optimizer in Spark 3.0.x is non-deterministic when planning windows
   // over the same range, so avoid trying to compare canonicalized plans on Spark 3.0.x
   private val skipRangeCanon = cmpSparkVersion(3, 1, 1) < 0
+
+  private def boundedSumInput(first: Long, second: Long, third: Long,
+      withNulls: Boolean = false): SparkSession => DataFrame = spark => {
+    val (size, secondId, thirdId) = if (withNulls) (5L, 2, 4) else (3L, 1, 2)
+    spark.range(0L, size, 1L, 1).selectExpr("id",
+      s"CASE id WHEN 0 THEN ${first}L WHEN $secondId THEN ${second}L " +
+        s"WHEN $thirdId THEN ${third}L ELSE CAST(NULL AS BIGINT) END AS x")
+  }
+
+  private def boundedSum(df: DataFrame, bound: Long = 2L): DataFrame =
+    df.select(col("id"), sum("x").over(Window.orderBy("id")
+      .rowsBetween(-bound, bound)).as("s"))
+
+  private def boundedSumConf(ansi: Boolean): SparkConf = new SparkConf()
+    .set("spark.sql.ansi.enabled", ansi.toString)
+    .set("spark.sql.adaptive.enabled", "false")
+
+  for (first <- Seq(Long.MaxValue, Long.MinValue)) {
+    val step = if (first > 0) 1L else -1L
+    for (withNulls <- Seq(false, true)) {
+      testBothCpuGpuExpectedException[Exception](
+        s"[Window] ANSI bounded SUM intermediate overflow first=$first nulls=$withNulls",
+        e => Iterator.iterate(e: Throwable)(_.getCause).takeWhile(_ != null).exists {
+          case a: ArithmeticException => a.getMessage.toLowerCase.contains("overflow")
+          case _ => false
+        },
+        boundedSumInput(first, step, -step, withNulls),
+        conf = boundedSumConf(ansi = true),
+        repart = 0,
+        execsAllowedNonGpu = Seq("WindowExec")) { df =>
+        val result = boundedSum(df, if (withNulls) 4L else 2L)
+        if (df.sparkSession.conf.get("spark.rapids.sql.enabled").toBoolean) {
+          ExecutionPlanCaptureCallback.assertDidFallBack(result.queryExecution.executedPlan,
+            "WindowExec")
+        }
+        result
+      }
+    }
+
+    for (withNulls <- Seq(false, true)) {
+      testGpuFallback(
+        s"[Window] ANSI bounded SUM cancels before overflow first=$first nulls=$withNulls",
+        "WindowExec",
+        boundedSumInput(first, -step, step, withNulls),
+        conf = boundedSumConf(ansi = true),
+        repart = 0,
+        execsAllowedNonGpu = Seq("WindowExec")) { df =>
+        boundedSum(df, if (withNulls) 4L else 2L)
+      }
+    }
+
+    for (cancelFirst <- Seq(false, true)) {
+      val second = if (cancelFirst) -step else step
+      testSparkResultsAreEqual(
+        s"[Window] non-ANSI bounded SUM stays on GPU first=$first cancelFirst=$cancelFirst",
+        boundedSumInput(first, second, -second),
+        conf = boundedSumConf(ansi = false),
+        repart = 0,
+        existClasses = "GpuBatchedBoundedWindowExec",
+        nonExistClasses = "WindowExec") { df => boundedSum(df) }
+    }
+  }
+
+  for (inputType <- Seq("TINYINT", "SMALLINT", "INT", "BIGINT", "DOUBLE",
+      "DECIMAL(8, 0)", "DECIMAL(18, 0)")) {
+    val fallsBack = inputType == "BIGINT"
+    testSparkResultsAreEqual(
+      s"[Window] ANSI bounded SUM fallback scope $inputType",
+      spark => spark.range(0L, 3L, 1L, 1)
+        .selectExpr("id", s"CAST(id AS $inputType) AS x"),
+      conf = boundedSumConf(ansi = true)
+        .set("spark.rapids.sql.variableFloatAgg.enabled", "true"),
+      repart = 0,
+      execsAllowedNonGpu = if (fallsBack) Seq("WindowExec") else Seq.empty,
+      existClasses = if (fallsBack) "WindowExec" else "GpuBatchedBoundedWindowExec",
+      nonExistClasses = if (fallsBack) "GpuBatchedBoundedWindowExec" else "WindowExec") {
+      df => boundedSum(df)
+    }
+  }
+
+  testSparkResultsAreEqual("[Window] ANSI single-row SUM stays on GPU",
+    boundedSumInput(Long.MaxValue, 1L, -1L),
+    conf = boundedSumConf(ansi = true),
+    repart = 0,
+    existClasses = "GpuBatchedBoundedWindowExec",
+    nonExistClasses = "WindowExec") { df => boundedSum(df, 0L) }
+
+  testSparkResultsAreEqual("[Window] ANSI running SUM stays on GPU",
+    boundedSumInput(Long.MaxValue, -1L, 1L),
+    conf = boundedSumConf(ansi = true),
+    repart = 0,
+    existClasses = "GpuRunningWindowExec",
+    nonExistClasses = "WindowExec") { df =>
+    df.select(col("id"), sum("x").over(Window.orderBy("id")
+      .rowsBetween(Window.unboundedPreceding, Window.currentRow)).as("s"))
+  }
 
   def windowAggregationTester(windowSpec: WindowSpec): DataFrame => DataFrame =
     (df : DataFrame) => df.select(
