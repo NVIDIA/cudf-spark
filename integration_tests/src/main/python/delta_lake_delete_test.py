@@ -525,7 +525,9 @@ def test_delta_deletion_vector_read(spark_tmp_path, reader_type, condition):
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors() or is_before_spark_353(),
     reason="Persistent-DV command acceleration requires Delta Lake DV support and Spark 3.5.3+")
 @pytest.mark.skipif(is_databricks_runtime(),
-                    reason="Databricks runs its own DV writer, not the one this test covers")
+                    reason="Databricks runs its own DV writer, not the one this test covers, and "
+                           "fails on partition values with spaces: "
+                           "https://github.com/NVIDIA/cudf-spark/issues/17194")
 @pytest.mark.parametrize("command", ["DELETE", "UPDATE", "MERGE_DELETE", "MERGE_UPSERT"])
 @pytest.mark.parametrize("random_prefixes", [False, True], ids=["plain", "random_prefixes"])
 def test_delta_dml_many_packed_dv_files(spark_tmp_path, command, random_prefixes):
