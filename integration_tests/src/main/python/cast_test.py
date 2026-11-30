@@ -522,9 +522,10 @@ def test_cast_floating_point_to_decimal_valid_scale_boundaries(
 @validate_execs_in_gpu_plan('GpuProjectExec')
 @pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
 @pytest.mark.parametrize('nested', [False, True], ids=['scalar', 'array'])
-@pytest.mark.parametrize('scale', [-39, -50, -60], ids=idfn)
-def test_cast_floating_point_to_decimal_extreme_scale_cpu_bridge(source_type, nested, scale):
-    to_type = DecimalType(9, scale)
+@pytest.mark.parametrize('to_type', [
+    DecimalType(9, -39), DecimalType(9, -50), DecimalType(9, -60), DecimalType(0, 0)
+], ids=idfn)
+def test_cast_floating_point_to_decimal_unsupported_type_cpu_bridge(source_type, nested, to_type):
     values = [(1.0,), (-1.0,), (0.0,), (None,)]
     if isinstance(source_type, DoubleType):
         # Include nonzero rounded results and overflow at the extreme negative scales.
@@ -540,6 +541,21 @@ def test_cast_floating_point_to_decimal_extreme_scale_cpu_bridge(source_type, ne
         lambda spark: spark.createDataFrame(values,
             StructType([StructField('a', source_type)])).select(f.col('a').cast(to_type)),
         'Cast', conf=conf)
+
+
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('nested', [False, True], ids=['scalar', 'array'])
+def test_cast_floating_point_to_decimal_ansi_short_circuit(nested):
+    value = 'array(v)' if nested else 'v'
+    target = 'ARRAY<DECIMAL(9,2)>' if nested else 'DECIMAL(9,2)'
+    cast = f'CAST({value} AS {target})'
+    rows = [(False, 43000000.0), (True, 0.125)]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(spark.sparkContext.parallelize(rows, 1),
+            'use_cast boolean, v double').selectExpr(
+                f'IF(use_cast, {cast}, NULL)',
+                f'CASE WHEN use_cast THEN {cast} ELSE NULL END'),
+        conf=_float_decimal_conf(True))
 
 
 # casting these types to string should be passed

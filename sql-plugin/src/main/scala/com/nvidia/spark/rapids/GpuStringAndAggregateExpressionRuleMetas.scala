@@ -636,9 +636,9 @@ case class ApproximatePercentileRuleMeta(
   override def tagAggForGpu(): Unit = {
     // The t-digest returns doubles, which are cast back to the input type for each percentile.
     c.children.head.dataType match {
-      case dt: DecimalType if !GpuCast.isNativeDecimalScaleSupported(dt) =>
+      case dt: DecimalType if !GpuCast.isNativeFloatingPointDecimalSupported(dt) =>
         willNotWorkOnGpu(
-          s"approx_percentile cannot convert its result to decimal scale ${dt.scale} on the GPU")
+          s"approx_percentile cannot convert its result to ${dt.catalogString} on the GPU")
       case _ =>
     }
 

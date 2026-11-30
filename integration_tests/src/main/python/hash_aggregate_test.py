@@ -2900,6 +2900,7 @@ def test_approx_percentile_extreme_decimal_scale_fallback(percentile):
             f'percentile_approx(v, {percentile})'),
         'ApproximatePercentile',
         {'spark.sql.legacy.allowNegativeScaleOfDecimal': 'true',
+         'spark.sql.ansi.enabled': 'false',
          'spark.sql.adaptive.enabled': 'false'})
 
 
