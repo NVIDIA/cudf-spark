@@ -91,9 +91,16 @@ rm -rf "$WARMUP_REPO/com/nvidia"
 # alone still lets Maven try Central first, even when all dependencies are already warmed.
 # Keep staging credentials and plugin settings, but don't let a profile's artifact repository
 # (in particular "snapshots") take precedence over the explicitly supplied staging repository.
-validation_settings=$(mktemp)
-trap 'rm -f "$validation_settings"' EXIT
-python3 - "$MVN_SETTINGS" "$validation_settings" <<'PY'
+validation_dir=$(mktemp -d)
+trap 'rm -rf "$validation_dir"' EXIT
+# The checkout POM also declares repositories. Validate the staged artifact, not the checkout.
+cat > "$validation_dir/pom.xml" <<'XML'
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>local</groupId><artifactId>dependency-check</artifactId><version>1</version>
+</project>
+XML
+python3 - "$MVN_SETTINGS" "$validation_dir/settings.xml" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
 
@@ -112,7 +119,7 @@ while read -r line; do
     # Clean up $M2_CACHE to avoid side-effect of previous dependency:get
     rm -rf $M2_CACHE/com/nvidia
     ART_URL="file://$WARMUP_REPO" \
-        mvn -s "$validation_settings" -B -o \
+        mvn -f "$validation_dir/pom.xml" -s "$validation_dir/settings.xml" -B -o \
             -Daether.offline.protocols=file -Daether.offline.hosts="$stage_host" \
             org.apache.maven.plugins:maven-dependency-plugin:2.8:get \
             -DremoteRepositories="$validation_maven_repos" -Dmaven.repo.local="$M2_CACHE" \
