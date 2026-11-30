@@ -207,6 +207,7 @@ class RapidsLocalDiskShuffleMapOutputWriterSuite extends AnyFunSuite with Mockit
         case t: Throwable => commitError.set(t)
       }
     }, "disk-commit-wins-committer")
+    commitThread.setDaemon(true)
     val abortThread = new Thread(() => {
       try {
         writer.abort(null)
@@ -216,6 +217,7 @@ class RapidsLocalDiskShuffleMapOutputWriterSuite extends AnyFunSuite with Mockit
         abortFinished.set(true)
       }
     }, "disk-commit-wins-aborter")
+    abortThread.setDaemon(true)
 
     try {
       commitThread.start()
@@ -234,9 +236,11 @@ class RapidsLocalDiskShuffleMapOutputWriterSuite extends AnyFunSuite with Mockit
       releaseResolver.countDown()
       commitThread.join(5000)
       abortThread.join(5000)
-      writer.abort(null)
-      Option(directory.listFiles()).foreach(_.foreach(_.delete()))
-      directory.delete()
+      if (!commitThread.isAlive && !abortThread.isAlive) {
+        writer.abort(null)
+        Option(directory.listFiles()).foreach(_.foreach(_.delete()))
+        directory.delete()
+      }
     }
 
     assert(!commitThread.isAlive, "commit thread did not finish")

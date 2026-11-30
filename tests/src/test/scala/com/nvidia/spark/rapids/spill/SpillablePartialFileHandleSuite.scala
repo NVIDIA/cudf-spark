@@ -804,17 +804,18 @@ class SpillablePartialFileHandleSuite
   }
 
   private def closeHandleBounded(handle: SpillablePartialFileHandle, timeoutMs: Long): Boolean = {
+    val closeError = new AtomicReference[Throwable](null)
     val closer = new Thread(() => {
       try {
         handle.close()
       } catch {
-        case _: Exception =>
+        case t: Throwable => closeError.set(t)
       }
     }, "partial-file-bounded-closer")
     closer.setDaemon(true)
     closer.start()
     closer.join(timeoutMs)
-    !closer.isAlive
+    !closer.isAlive && closeError.get() == null
   }
 
   private def cleanupHandleAfterWorkers(

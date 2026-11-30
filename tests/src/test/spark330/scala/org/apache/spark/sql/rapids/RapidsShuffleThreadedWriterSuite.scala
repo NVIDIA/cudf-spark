@@ -1334,6 +1334,32 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       "Bytes in flight should be released after stop(false)")
   }
 
+  private def cleanupThreadedWriter(
+      writer: RapidsShuffleThreadedWriter[_, _],
+      workers: Thread*): Unit = {
+    workers.foreach { t =>
+      if (t != null) {
+        t.join(5000)
+      }
+    }
+    val stopper = new Thread(() => {
+      try {
+        writer.stop(false)
+      } catch {
+        case _: Exception =>
+      }
+    }, "threaded-writer-bounded-stopper")
+    stopper.setDaemon(true)
+    stopper.start()
+    stopper.join(5000)
+    workers.foreach { t =>
+      if (t != null && t.isAlive) {
+        t.interrupt()
+        t.join(5000)
+      }
+    }
+  }
+
   test("stop(false) waits for active multi-batch mergers before aborting map output writers") {
     // Deterministic regression test for #17081: hold two concurrent BatchMerger threads inside
     // OutputStream.write() via latches, call stop(false), and verify abort() does not run until
@@ -1431,6 +1457,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
           throw t
       }
     }, "deterministic-abort-writer")
+    writeThread.setDaemon(true)
     val stopThread = new Thread(() => {
       try {
         writer.stop(false)
@@ -1438,6 +1465,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
         case t: Throwable => stopError.set(t)
       }
     }, "deterministic-abort-stopper")
+    stopThread.setDaemon(true)
 
     try {
       writeThread.start()
@@ -1453,13 +1481,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
         "mapOutputWriter.abort() must wait for active BatchMerger steps to finish")
     } finally {
       releaseMergers.countDown()
-      try {
-        writer.stop(false)
-      } catch {
-        case _: Exception =>
-      }
-      stopThread.join(5000)
-      writeThread.join(5000)
+      cleanupThreadedWriter(writer, stopThread, writeThread)
     }
 
     assert(!stopThread.isAlive, "stop(false) thread did not finish")
@@ -1557,6 +1579,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
               throw t
           }
         }, "catalog-abort-before-publish-writer")
+        writeThread.setDaemon(true)
 
         try {
           writeThread.start()
@@ -1565,8 +1588,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
           assert(writer.stop(false).isEmpty)
         } finally {
           releaseBeforePublish.countDown()
-          try { writer.stop(false) } catch { case _: Exception => }
-          writeThread.join(5000)
+          cleanupThreadedWriter(writer, writeThread)
         }
 
         assert(!writeThread.isAlive, "write thread did not exit")
@@ -1631,6 +1653,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
             case t: Throwable => writeError.set(t)
           }
         }, "catalog-publish-before-abort-writer")
+        writeThread.setDaemon(true)
         val stopThread = new Thread(() => {
           try {
             writer.stop(false)
@@ -1638,6 +1661,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
             case t: Throwable => stopError.set(t)
           }
         }, "catalog-publish-before-abort-stopper")
+        stopThread.setDaemon(true)
 
         try {
           writeThread.start()
@@ -1653,9 +1677,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
             s"stop(false) should wait for ownership handoff, state=${stopThread.getState}")
         } finally {
           releaseAfterPublish.countDown()
-          try { writer.stop(false) } catch { case _: Exception => }
-          stopThread.join(5000)
-          writeThread.join(5000)
+          cleanupThreadedWriter(writer, stopThread, writeThread)
         }
 
         assert(!writeThread.isAlive, "write thread did not exit")
@@ -1709,6 +1731,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
           throw t
       }
     }, "disk-commit-abort-writer")
+    writeThread.setDaemon(true)
 
     try {
       writeThread.start()
@@ -1717,8 +1740,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       assert(writer.stop(false).isEmpty)
     } finally {
       releaseCommit.countDown()
-      try { writer.stop(false) } catch { case _: Exception => }
-      writeThread.join(5000)
+      cleanupThreadedWriter(writer, writeThread)
     }
 
     assert(!writeThread.isAlive, "write thread did not exit")
@@ -1775,6 +1797,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
           throw t
       }
     }, "second-batch-already-aborted-writer")
+    writeThread.setDaemon(true)
 
     try {
       writeThread.start()
@@ -1783,8 +1806,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       assert(writer.stop(false).isEmpty)
     } finally {
       releaseSecondBatch.countDown()
-      try { writer.stop(false) } catch { case _: Exception => }
-      writeThread.join(5000)
+      cleanupThreadedWriter(writer, writeThread)
     }
 
     assert(!writeThread.isAlive, "write thread did not exit")
@@ -1898,6 +1920,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
           throw t
       }
     }, "cleanup-race-writer")
+    writeThread.setDaemon(true)
     val stopThread = new Thread(() => {
       try {
         writer.stop(false)
@@ -1905,6 +1928,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
         case t: Throwable => stopError.set(t)
       }
     }, "cleanup-race-stopper")
+    stopThread.setDaemon(true)
 
     try {
       writeThread.start()
@@ -1927,9 +1951,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
         s"abort() must wait for active merger drain, got abortCount=${abortCount.get()}")
     } finally {
       releaseMerger.countDown()
-      try { writer.stop(false) } catch { case _: Exception => }
-      stopThread.join(5000)
-      writeThread.join(5000)
+      cleanupThreadedWriter(writer, stopThread, writeThread)
     }
 
     assert(!stopThread.isAlive, "stop(false) thread did not finish")
