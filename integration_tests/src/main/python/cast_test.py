@@ -435,6 +435,113 @@ def test_cast_floating_point_to_decimal_ansi_on(data_gen, to_type):
         error_message="cannot be represented as Decimal")
 
 
+# These finite inputs used to wrap in an intermediate integer before the decimal bounds check.
+# Include the source column so the cast cannot be folded into a literal by the optimizer.
+_float_decimal_overflow_cases = [
+    pytest.param(43000000.0, DecimalType(9, 2), id='decimal32-integer-wrap'),
+    pytest.param(4.35, DecimalType(9, 9), id='decimal32-fraction-wrap'),
+    pytest.param(18.5, DecimalType(18, 18), id='decimal64-wrap'),
+    pytest.param(340.2823669209385, DecimalType(38, 36), id='decimal128-wrap'),
+    pytest.param(9.999, DecimalType(3, 2), id='rounding-carry'),
+    pytest.param(9e12, DecimalType(9, -3), id='negative-scale-decimal32'),
+    pytest.param(9e21, DecimalType(18, -3), id='negative-scale-decimal64'),
+    pytest.param(9e34, DecimalType(32, -2), id='negative-scale-decimal128')
+]
+
+
+def _float_decimal_conf(ansi_on=False):
+    return copy_and_update(ansi_enabled_conf if ansi_on else ansi_disabled_conf, {
+        'spark.rapids.sql.castFloatToDecimal.enabled': True,
+        'spark.sql.legacy.allowNegativeScaleOfDecimal': True
+    })
+
+
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
+@pytest.mark.parametrize('value, to_type', _float_decimal_overflow_cases)
+def test_cast_floating_point_to_decimal_wrapping_overflow(source_type, value, to_type):
+    # Both signs must produce null, while ordinary values and nonfinite inputs keep their
+    # existing behavior. Null and signed zero also exercise validity and sign handling.
+    values = [value, -value, 0.0, -0.0, None,
+              float('nan'), float('inf'), float('-inf')]
+    # At high positive scales the documented float-to-decimal rounding differences can
+    # affect even binary-exact fractions. Keep nonzero parity controls below that range.
+    if to_type.scale <= 15:
+        values.extend([0.125, -0.125])
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame([(x,) for x in values],
+            StructType([StructField('a', source_type)])).select(f.col('a').cast(to_type)),
+        conf=_float_decimal_conf())
+
+
+@pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
+@pytest.mark.parametrize('value, to_type', _float_decimal_overflow_cases)
+def test_cast_floating_point_to_decimal_wrapping_overflow_ansi(source_type, value, to_type):
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame([(value,), (-value,)],
+            StructType([StructField('a', source_type)])).select(
+                f.col('a').cast(to_type)).collect(),
+        conf=_float_decimal_conf(True),
+        error_message='cannot be represented as Decimal')
+
+
+@pytest.mark.skipif(not (is_spark_340_or_later() or is_databricks113_or_later()),
+                    reason='Cast with EvalMode requires Spark 3.4+ or DBR 11.3+')
+@allow_non_gpu('Cast')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
+def test_try_cast_floating_point_to_decimal_wrapping_overflow(source_type):
+    # TRY mode currently uses the CPU bridge; verify that path rather than requiring GpuCast.
+    assert_gpu_fallback_collect(
+        lambda spark: spark.createDataFrame([(43000000.0,), (-43000000.0,), (0.125,), (None,)],
+            StructType([StructField('a', source_type)])).selectExpr(
+                'try_cast(a as decimal(9,2))'),
+        'Cast', conf=copy_and_update(_float_decimal_conf(True), {
+            'spark.rapids.sql.expression.cpuBridge.enabled': True
+        }))
+
+
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('source_type, value, to_type', [
+    pytest.param(FloatType(), 9e11, DecimalType(9, -3), id='float-negative-scale'),
+    pytest.param(DoubleType(), 9e11, DecimalType(9, -3), id='double-negative-scale'),
+    pytest.param(DoubleType(), 5e39, DecimalType(38, -2), id='decimal128-negative-scale'),
+    pytest.param(DoubleType(), 1e38, DecimalType(9, -38), id='minimum-native-scale'),
+    pytest.param(DoubleType(), 0.0, DecimalType(38, 38), id='maximum-native-scale')
+])
+@pytest.mark.parametrize('ansi_on', [False, True], ids=idfn)
+def test_cast_floating_point_to_decimal_valid_scale_boundaries(
+        source_type, value, to_type, ansi_on):
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame([(value,), (-value,), (0.0,), (None,)],
+            StructType([StructField('a', source_type)])).select(f.col('a').cast(to_type)),
+        conf=_float_decimal_conf(ansi_on))
+
+
+@allow_non_gpu('Cast')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
+@pytest.mark.parametrize('nested', [False, True], ids=['scalar', 'array'])
+@pytest.mark.parametrize('scale', [-39, -50, -60], ids=idfn)
+def test_cast_floating_point_to_decimal_extreme_scale_cpu_bridge(source_type, nested, scale):
+    to_type = DecimalType(9, scale)
+    values = [(1.0,), (-1.0,), (0.0,), (None,)]
+    if isinstance(source_type, DoubleType):
+        # Include nonzero rounded results and overflow at the extreme negative scales.
+        values.extend([(1e50,), (-1e50,), (1e60,), (-1e60,)])
+    if nested:
+        source_type = ArrayType(source_type)
+        to_type = ArrayType(to_type)
+        values = [([value],) for value, in values]
+    conf = copy_and_update(_float_decimal_conf(), {
+        'spark.rapids.sql.expression.cpuBridge.enabled': True
+    })
+    assert_gpu_fallback_collect(
+        lambda spark: spark.createDataFrame(values,
+            StructType([StructField('a', source_type)])).select(f.col('a').cast(to_type)),
+        'Cast', conf=conf)
+
+
 # casting these types to string should be passed
 basic_gens_for_cast_to_string = [ByteGen, ShortGen, IntegerGen, LongGen, StringGen, BooleanGen, DateGen, TimestampGen]
 basic_array_struct_gens_for_cast_to_string = [f() for f in basic_gens_for_cast_to_string] + [null_gen] + decimal_gens

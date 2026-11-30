@@ -127,22 +127,22 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
     case _ => true
   }
 
-  private def areGpuStringToDecimalScalesSupported(
+  private def areGpuNativeToDecimalScalesSupported(
       fromType: DataType,
       toType: DataType): Boolean = (fromType, toType) match {
-    case (StringType, to: DecimalType) =>
-      // CastStrings performs Int arithmetic between the parsed exponent and the cuDF scale.
-      // Limit the scale to Spark's decimal precision range so extreme, but otherwise valid,
-      // DecimalTypes cannot overflow that arithmetic.
+    case (StringType | FloatType | DoubleType, to: DecimalType) =>
+      // CastStrings performs Int arithmetic with the cuDF scale, and floating-point conversion
+      // uses powers of ten within Spark's precision range. Fall back for more extreme scales
+      // before either native conversion can overflow its intermediate arithmetic.
       math.abs(to.scale.toLong) <= DecimalType.MAX_PRECISION
     case (ArrayType(from, _), ArrayType(to, _)) =>
-      areGpuStringToDecimalScalesSupported(from, to)
+      areGpuNativeToDecimalScalesSupported(from, to)
     case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
-      areGpuStringToDecimalScalesSupported(fromKey, toKey) &&
-          areGpuStringToDecimalScalesSupported(fromValue, toValue)
+      areGpuNativeToDecimalScalesSupported(fromKey, toKey) &&
+          areGpuNativeToDecimalScalesSupported(fromValue, toValue)
     case (from: StructType, to: StructType) =>
       from.zip(to).forall { case (fromField, toField) =>
-        areGpuStringToDecimalScalesSupported(fromField.dataType, toField.dataType)
+        areGpuNativeToDecimalScalesSupported(fromField.dataType, toField.dataType)
       }
     case _ => true
   }
@@ -153,7 +153,7 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
     areGpuDecimalScalesSupported(fromType) &&
         areGpuDecimalScalesSupported(toType) &&
         areGpuDecimalScaleChangesSupported(fromType, toType) &&
-        areGpuStringToDecimalScalesSupported(fromType, toType)
+        areGpuNativeToDecimalScalesSupported(fromType, toType)
   }
 
   override def isBridgeCompatible: Boolean = {
