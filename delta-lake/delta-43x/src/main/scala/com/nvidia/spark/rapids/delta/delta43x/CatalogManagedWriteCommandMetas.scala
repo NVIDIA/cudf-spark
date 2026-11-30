@@ -50,7 +50,7 @@ class CatalogManagedUpdateCommandMeta(
 
 /**
  * A dynamic partition overwrite of a partitioned catalog-managed table without optimized write
- * stays on the CPU (see [[SmallFilePartitionedWrite]]).
+ * stays on the CPU (see `SmallFilePartitionedWrite`).
  */
 class CatalogManagedDynamicPartitionOverwriteCommandMeta(
     overwriteCommand: DeltaDynamicPartitionOverwriteCommand,
