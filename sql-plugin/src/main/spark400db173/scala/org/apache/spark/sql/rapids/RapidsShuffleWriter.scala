@@ -23,6 +23,7 @@ package org.apache.spark.sql.rapids
 import java.io.IOException
 
 import scala.collection.mutable.ArrayBuffer
+import scala.util.control.NonFatal
 
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.shuffle.{RapidsShuffleServer, RapidsShuffleTransport}
@@ -68,7 +69,7 @@ abstract class RapidsShuffleWriter[K, V]()
       try {
         writer.abort(null)
       } catch {
-        case e: Exception =>
+        case NonFatal(e) =>
           logWarning(s"Failed to abort map output writer: ${e.getMessage}")
       }
       throw new IOException("Shuffle writer has already been stopped")

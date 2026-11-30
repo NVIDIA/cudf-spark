@@ -1036,6 +1036,8 @@ class SpillablePartialFileHandleSuite
           }
         }, "partial-file-concurrent-expand-b")
 
+        threadA.setDaemon(true)
+        threadB.setDaemon(true)
         threadA.start()
         threadB.start()
         threadA.join(10000)
@@ -1072,17 +1074,21 @@ class SpillablePartialFileHandleSuite
         } catch {
           case _: Exception =>
         }
-        Option(handleA).foreach { h =>
-          try { h.close() } catch { case _: Exception => }
-        }
-        Option(handleB).foreach { h =>
-          try { h.close() } catch { case _: Exception => }
-        }
-        if (tempFileA.exists()) {
-          tempFileA.delete()
-        }
-        if (tempFileB.exists()) {
-          tempFileB.delete()
+        val workersStopped = !Option(threadA).exists(_.isAlive) &&
+          !Option(threadB).exists(_.isAlive)
+        if (workersStopped) {
+          Option(handleA).foreach { h =>
+            try { h.close() } catch { case _: Exception => }
+          }
+          Option(handleB).foreach { h =>
+            try { h.close() } catch { case _: Exception => }
+          }
+          if (tempFileA.exists()) {
+            tempFileA.delete()
+          }
+          if (tempFileB.exists()) {
+            tempFileB.delete()
+          }
         }
       }
     } finally {
@@ -1113,7 +1119,9 @@ class SpillablePartialFileHandleSuite
             i += 1
           }
         } catch {
-          case _: IllegalStateException => // expected once close() wins
+          case e: IllegalStateException
+              if Option(e.getMessage).contains("Partial file handle is closed") =>
+            // expected once close() wins
           case t: Throwable => unexpectedError.set(t)
         }
       }, s"partial-file-writer-$iter")

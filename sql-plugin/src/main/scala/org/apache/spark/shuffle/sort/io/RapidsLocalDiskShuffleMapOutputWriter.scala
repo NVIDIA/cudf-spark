@@ -236,11 +236,13 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     }
   }
 
-  private def currentPartialFileHandle(): Option[SpillablePartialFileHandle] = {
+  private def currentPartialFileHandle(): SpillablePartialFileHandle = {
     if (aborted) {
       throw new IllegalStateException("Map output writer has been aborted")
     }
-    partialFileHandle
+    partialFileHandle.getOrElse {
+      throw new IllegalStateException("Map output writer storage is not available")
+    }
   }
 
   /**
@@ -298,13 +300,13 @@ class RapidsLocalDiskShuffleMapOutputWriter(
 
     override def write(b: Int): Unit = {
       verifyNotClosed()
-      currentPartialFileHandle().foreach(_.write(b))
+      currentPartialFileHandle().write(b)
       count += 1
     }
 
     override def write(buf: Array[Byte], pos: Int, length: Int): Unit = {
       verifyNotClosed()
-      currentPartialFileHandle().foreach(_.write(buf, pos, length))
+      currentPartialFileHandle().write(buf, pos, length)
       count += length
     }
 
@@ -343,7 +345,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
         val remaining = src.remaining()
         val temp = new Array[Byte](remaining)
         src.get(temp)
-        currentPartialFileHandle().foreach(_.write(temp, 0, remaining))
+        currentPartialFileHandle().write(temp, 0, remaining)
         count += remaining
         remaining
       }
