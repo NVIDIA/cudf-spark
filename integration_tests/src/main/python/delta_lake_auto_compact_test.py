@@ -163,12 +163,17 @@ def test_auto_compact_basic(spark_tmp_path, auto_compact_conf, enable_deletion_v
                     reason="Normalized timestamp partition grouping was added in Delta Lake 4.3")
 @pytest.mark.parametrize("normalize_partition_values_on_read", [False, True], ids=idfn)
 @pytest.mark.parametrize("session_time_zone", ["UTC", "America/Los_Angeles"], ids=idfn)
+@pytest.mark.parametrize("modified_partitions_only", [True, False], ids=idfn)
 def test_auto_compact_mixed_timestamp_partition_forms(
-        spark_tmp_path, normalize_partition_values_on_read, session_time_zone):
+        spark_tmp_path, normalize_partition_values_on_read, session_time_zone,
+        modified_partitions_only):
     """
     Logically equal timestamp partition values written in different textual forms are
     compacted into one bin only when `spark.databricks.delta.normalizePartitionValuesOnRead`
-    is true, while a logically different value stays in its own bin. Auto compaction is
+    is true. With `modified_partitions_only` (Delta's default) the hook scans only the
+    triggering insert's partition, so a logically different value (13:00) is just left
+    untouched. Without it, the predicate is empty and 13:00 is a compaction candidate, so
+    the grouping itself must keep it in its own bin. Auto compaction is
     enabled only for the last insert, which the test captures, so in both settings exactly one
     compaction runs inside the capture window and its GPU execution is asserted. Compares CPU
     and GPU file counts, data and OPTIMIZE metrics. The local form is written in the session
@@ -177,15 +182,17 @@ def test_auto_compact_mixed_timestamp_partition_forms(
     data_path = spark_tmp_path + "/AUTO_COMPACT_TS_PARTITIONS"
     cpu_path, gpu_path = data_path + "/CPU", data_path + "/GPU"
     auto_compact_key = "spark.databricks.delta.autoCompact.enabled"
-    conf = copy_and_update(_conf, {
+    scope_conf = {} if modified_partitions_only else {
+        "spark.databricks.delta.autoCompact.modifiedPartitionsOnly.enabled": "false",
+        "spark.databricks.delta.autoCompact.earlySkipPartitionTable.enabled": "false"}
+    conf = copy_and_update(_conf, scope_conf, {
         auto_compact_key: "true",
         "spark.sql.session.timeZone": session_time_zone,
         "spark.databricks.delta.normalizePartitionValuesOnRead":
             str(normalize_partition_values_on_read).lower()})
-    # Delta still records partition stats while auto compaction is off.
     setup_conf = copy_and_update(conf, {auto_compact_key: "false"})
     # 12:00 UTC written as a local string and as a UTC string, then a different instant (13:00
-    # UTC) that must never join the 12:00 bin, then the local 12:00 form again.
+    # UTC) that must not be merged into the 12:00 bin, then the local 12:00 form again.
     local_12, local_13 = ("2000-01-01 12:00:00", "2000-01-01 13:00:00") \
         if session_time_zone == "UTC" else ("2000-01-01 04:00:00", "2000-01-01 05:00:00")
     inserts = [(False, local_12), (True, "2000-01-01T12:00:00.000Z"), (False, local_13),
@@ -197,20 +204,16 @@ def test_auto_compact_mixed_timestamp_partition_forms(
 
     for path in [cpu_path, gpu_path]:
         with_cpu_session(lambda spark: create_timestamp_partitioned_table(spark, path), conf)
-    # Auto compaction is off for the setup inserts. Delta's partition stats are keyed by the raw
-    # partition string, so a compaction on an earlier insert would run outside the capture
-    # window and depend on the insert order.
+    # Only the captured insert may auto compact: the first insert into each raw partition key is
+    # compaction-eligible regardless of minNumFiles, so compaction during setup would run
+    # outside the capture window and depend on the insert order.
     last = len(inserts) - 1
     with_cpu_session(lambda spark: insert(spark, cpu_path, 0, last), setup_conf)
     with_gpu_session(lambda spark: insert(spark, gpu_path, 0, last), setup_conf)
     with_cpu_session(lambda spark: insert(spark, cpu_path, last, last + 1), conf)
-    plan_callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
-    plan_callback.startCapture()
-    try:
-        with_gpu_session(lambda spark: insert(spark, gpu_path, last, last + 1), conf)
-        captured_plans = plan_callback.getResultsWithTimeout(10000)
-    finally:
-        plan_callback.endCapture()
+    captured_plans = []
+    assert_rapids_delta_write(lambda spark: insert(spark, gpu_path, last, last + 1), conf,
+                              require_non_empty=True, captured_plans_out=captured_plans)
 
     def summarize(spark, path):
         raw_partitions = get_raw_timestamp_partition_values(spark, path)
@@ -233,12 +236,10 @@ def test_auto_compact_mixed_timestamp_partition_forms(
     utc_12, utc_13 = 946728000, 946731600
     assert rows == [(0, utc_12), (1, utc_12), (2, utc_13), (3, utc_12)], \
         f"Unexpected (id, ts) rows: {rows}"
-    for class_name in delta_write:
-        assert any(plan_callback.contains(plan, class_name) for plan in captured_plans), \
-            f"Expected a {class_name} plan for the GPU insert"
     assert num_raw_partitions == 3, \
         "Inputs must use three distinct raw partition strings across the log history"
-    # The 12:00 forms are one file only when normalized; 13:00 always keeps its own file.
+    # The 12:00 forms are one file only when normalized; 13:00 always keeps its own file,
+    # including when it is a compaction candidate (modified_partitions_only is false).
     # Exactly one OPTIMIZE ran, in the captured insert, in both settings.
     if normalize_partition_values_on_read:
         expected = ([("1", "3")], [1, 1], 2)
