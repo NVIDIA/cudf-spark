@@ -23,13 +23,14 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
 import com.nvidia.spark.history.{BackendInfo, HistoryMetricsApi, MetricQuery, MetricSchema,
-  MetricStore, MetricVersionId, Observation, Reading, Result, SchemaStatus, Status}
+  MetricStore, MetricVersionId, Observation, Reading, Result, SchemaStatus, Status,
+  SummaryRequest, SummaryResponse}
 
 /**
  * In-memory `MetricStore` following the API contract: declaration gates recording, a lookup
  * selects by its matches within `[from, to)`, newest first (later-recorded first on equal
  * timestamps), at most its limit, each reading labelled with the dimensions the query left open
- * or listed. `summarize` is the API's fold over `lookup`. Failure modes are switchable.
+ * or listed. `summarize` is not used and answers UNAVAILABLE. Failure modes are switchable.
  */
 class FakeMetricStore extends MetricStore {
 
@@ -113,6 +114,12 @@ class FakeMetricStore extends MetricStore {
       }.asJava)
     }
   }
+
+  override def summarize(requests: JList[SummaryRequest], timeout: Duration)
+      : JList[SummaryResponse] =
+    Option(requests).map(_.asScala.map(_ => SummaryResponse.error(
+      Status.of(Status.Code.UNAVAILABLE, "not implemented"))).asJava)
+      .getOrElse(java.util.Collections.emptyList[SummaryResponse]())
 
   override def info(): BackendInfo =
     new BackendInfo(HistoryMetricsApi.CURRENT_API_VERSION, "in-memory test store")
