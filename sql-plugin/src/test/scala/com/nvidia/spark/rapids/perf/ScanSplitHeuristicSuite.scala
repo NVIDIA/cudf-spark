@@ -289,6 +289,18 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     assert(store.stored.size == before + 1 && store.stored.last.value() == 4.0)
   }
 
+  test("a ratio recorded in record mode sizes the split once the mode is apply") {
+    val store = storeHolding()
+    val h = new ScanSplitHeuristic(() => store)
+    h.enable(policy.copy(recordOnly = true))
+    val first = System.currentTimeMillis()
+    assert(decide(h, nowMs = first) == Static, "nothing recorded yet")
+    h.recordAll(scanContext(decoded = 400 * MiB))
+    assert(decide(h, nowMs = System.currentTimeMillis()) == Static, "record mode never sizes")
+    h.enable(policy)
+    assert(decide(h, nowMs = System.currentTimeMillis()) == 256 * MiB)
+  }
+
   test("mode: off, record or apply, in any case; only record keeps every static split") {
     def conf(mode: String) =
       new RapidsConf(Map("spark.rapids.sql.history.scanSplit.mode" -> mode))
