@@ -76,7 +76,15 @@ case class GpuDriverlessBroadcastHashJoinExec(
       "buildStageBytes" -> fallbackBroadcast.gpuLongMetric("driverlessBuildBytes"))
     else Map.empty[String, GpuMetric])
 
-  override protected def doColumnarBroadcastJoin(): RDD[ColumnarBatch] = {
+  override protected def doColumnarBroadcastJoin(): RDD[ColumnarBatch] =
+    GpuDriverlessBroadcastHashJoinExec.execute(this)
+}
+
+object GpuDriverlessBroadcastHashJoinExec extends Logging {
+  private[execution] def execute(plan: GpuDriverlessBroadcastHashJoinExec): RDD[ColumnarBatch] = {
+    import GpuMetric._
+    val (buildPlan, streamedPlan) =
+      if (plan.buildSide == GpuBuildLeft) (plan.left, plan.right) else (plan.right, plan.left)
     val exchange = buildPlan match {
       case shuffle: GpuShuffleExchangeExec => shuffle
       case ReusedExchangeExec(_, shuffle: GpuShuffleExchangeExec) => shuffle
@@ -85,30 +93,30 @@ case class GpuDriverlessBroadcastHashJoinExec(
     // Both upstreams belong to this RDD graph. The scheduler can submit independent map
     // stages together; constructing this plan must not wait for the build map stage.
     // A copy of the join can have a different streamed subtree from the planned join.
-    GpuDriverlessBroadcastHashJoinExec.prefetchStreamScan(streamedPlan)
+    prefetchStreamScan(streamedPlan)
     val stream = streamedPlan.executeColumnar()
     val schema = buildPlan.schema
     val output = buildPlan.output
-    val localMetrics = allMetrics
-    val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
-    val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val streamTime = gpuLongMetric(STREAM_TIME)
-    val joinTime = gpuLongMetric(JOIN_TIME)
+    val localMetrics = plan.allMetrics
+    val numOutputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
+    val numOutputBatches = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
+    val streamTime = plan.gpuLongMetric(STREAM_TIME)
+    val joinTime = plan.gpuLongMetric(JOIN_TIME)
+    val conf = plan.conf
     val joinOptions = RapidsConf.getJoinOptions(conf, RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf))
     val build = exchange.executeDriverlessBroadcastBuild(schema, output, localMetrics, conf)
+    val joinConfig = GpuHashJoin.extractJoinConfig(plan)
     new GpuDriverlessBroadcastJoinRDD[ColumnarBatch, ColumnarBatch, ColumnarBatch](
       stream, build, (input, openBuild) => {
         val streamIter = new CollectTimeIterator(
           NvtxRegistry.BROADCAST_JOIN_STREAM, input, streamTime)
         val built = openBuild().next()
-        doJoin(built, streamIter, joinOptions, numOutputRows, numOutputBatches,
-          opTime, joinTime)
+        GpuHashJoin.doJoin(joinConfig, built, streamIter, joinOptions, numOutputRows,
+          numOutputBatches, opTime, joinTime)
       })
   }
-}
 
-object GpuDriverlessBroadcastHashJoinExec extends Logging {
   // Follow only the narrow stream pipeline. Other joins and exchanges own their inputs.
   @scala.annotation.tailrec
   private def prefetchStreamScan(plan: SparkPlan): Unit = plan match {

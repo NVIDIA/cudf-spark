@@ -242,37 +242,55 @@ case class GpuShuffledHashJoinExec(
     }
   }
 
-  override def internalDoExecuteColumnar() : RDD[ColumnarBatch] = {
-    val buildDataSize = gpuLongMetric(BUILD_DATA_SIZE)
-    val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
-    val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val streamTime = gpuLongMetric(STREAM_TIME)
-    val joinTime = gpuLongMetric(JOIN_TIME)
-    val numPartitions = RapidsConf.NUM_SUB_PARTITIONS.get(conf)
+  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] =
+    GpuShuffledHashJoinExec.execute(this)
+
+  override def nodeName: String = {
+    if (isSkewJoin) super.nodeName + "(skew=true)" else super.nodeName
+  }
+}
+
+object GpuShuffledHashJoinExec extends Logging {
+  private[rapids] def execute(plan: GpuShuffledHashJoinExec): RDD[ColumnarBatch] = {
+    import GpuMetric._
+    val buildDataSize = plan.gpuLongMetric(BUILD_DATA_SIZE)
+    val numOutputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
+    val numOutputBatches = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
+    val streamTime = plan.gpuLongMetric(STREAM_TIME)
+    val joinTime = plan.gpuLongMetric(JOIN_TIME)
+    val conf = plan.conf
+    val numPartitions: Int = RapidsConf.NUM_SUB_PARTITIONS.get(conf)
     val subPartConf = RapidsConf.HASH_SUB_PARTITION_TEST_ENABLED.get(conf)
-       .map(_ && RapidsConf.TEST_CONF.get(conf))
+      .map(_ && RapidsConf.TEST_CONF.get(conf))
+    val (buildPlan, streamedPlan) =
+      if (plan.buildSide == GpuBuildLeft) (plan.left, plan.right) else (plan.right, plan.left)
     val localBuildOutput = buildPlan.output
+    val localBuildSchema = buildPlan.schema
 
     // Create a map of metrics that can be handed down to shuffle and coalesce
     // iterators, setting as noop certain metrics that the coalesce iterators
     // normally update, but that in the case of the join they would produce
     // the wrong statistics (since there are conflicts)
-    val coalesceMetrics = allMetrics ++
+    val coalesceMetrics = plan.allMetrics ++
       Map(GpuMetric.NUM_INPUT_ROWS -> NoopMetric,
           GpuMetric.NUM_INPUT_BATCHES -> NoopMetric,
           GpuMetric.NUM_OUTPUT_BATCHES -> NoopMetric,
           GpuMetric.NUM_OUTPUT_ROWS -> NoopMetric)
 
-    val realTarget = realTargetBatchSize()
+    val realTarget = plan.realTargetBatchSize()
     val joinOptions = RapidsConf.getJoinOptions(conf, realTarget)
+    val localBuildGoal = plan.buildGoal
+    val localReadOption = plan.readOption
+    val joinConfig = GpuHashJoin.extractJoinConfig(plan)
 
     streamedPlan.executeColumnar().zipPartitions(buildPlan.executeColumnar()) {
       (streamIter, buildIter) => {
         val (buildData, maybeBufferedStreamIter) =
-          GpuShuffledHashJoinExec.prepareBuildBatchesForJoin(buildIter,
+          prepareBuildBatchesForJoin(buildIter,
             new CollectTimeIterator(NvtxRegistry.SHUFFLED_JOIN_STREAM, streamIter, streamTime),
-            realTarget, localBuildOutput, buildGoal, subPartConf, coalesceMetrics, readOption)
+            realTarget, localBuildOutput, localBuildGoal, subPartConf, coalesceMetrics,
+            localReadOption)
 
         buildData match {
           case Left(singleBatch) =>
@@ -280,7 +298,7 @@ case class GpuShuffledHashJoinExec(
               buildDataSize += GpuColumnVector.getTotalDeviceMemoryUsed(singleBatch)
             }
             // doJoin will close singleBatch
-            doJoin(singleBatch, maybeBufferedStreamIter, joinOptions,
+            GpuHashJoin.doJoin(joinConfig, singleBatch, maybeBufferedStreamIter, joinOptions,
               numOutputRows, numOutputBatches, opTime, joinTime)
           case Right(builtBatchIter) =>
             // For big joins, when the build data can not fit into a single batch.
@@ -290,19 +308,14 @@ case class GpuShuffledHashJoinExec(
               }
               cb
             }
-            doJoinBySubPartition(sizeBuildIter, maybeBufferedStreamIter, joinOptions,
-              numPartitions, numOutputRows, numOutputBatches, opTime, joinTime)
+            GpuSubPartitionHashJoin.doJoinBySubPartition(joinConfig, localBuildSchema,
+              sizeBuildIter, maybeBufferedStreamIter, joinOptions, numPartitions,
+              numOutputRows, numOutputBatches, opTime, joinTime)
         }
       }
     }
   }
 
-  override def nodeName: String = {
-    if (isSkewJoin) super.nodeName + "(skew=true)" else super.nodeName
-  }
-}
-
-object GpuShuffledHashJoinExec extends Logging {
   /**
    * Return the build data as a single ColumnarBatch when sub-partitioning is not enabled,
    * while as an iterator of ColumnarBatch when sub-partitioning is enabled.
