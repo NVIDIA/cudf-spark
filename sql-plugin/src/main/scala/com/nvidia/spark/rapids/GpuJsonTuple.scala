@@ -86,14 +86,14 @@ case class GpuJsonTuple(children: Seq[Expression]) extends GpuGenerator
           }: _*)
 
         var validPathsIndex = 0
-        withResource(new Array[ColumnVector](fieldInstructions.length)) { validPathColumns =>
+        withResource(new Array[ColumnVector](fieldInstructions.length)) { fieldColumns =>
           if (!validPaths.isEmpty) {
             // A parallel override of -1 uses automatically calculated parallelism.
             withResource(JSONUtils.getJsonObjectMultiplePaths(
                 json, validPaths, 4 * targetBatchSize, -1,
                 JSONUtils.NamedFieldMatchPolicy.LAST_NON_NULL)) { chunkedResult =>
               chunkedResult.foreach { cr =>
-                validPathColumns(validFieldIndices(validPathsIndex)) = cr.incRefCount()
+                fieldColumns(validFieldIndices(validPathsIndex)) = cr.incRefCount()
                 validPathsIndex += 1
               }
             }
@@ -106,12 +106,12 @@ case class GpuJsonTuple(children: Seq[Expression]) extends GpuGenerator
             }
             withResource(nullCol) { _ =>
               nullFieldIndices.foreach { idx =>
-                validPathColumns(idx) = nullCol.incRefCount()
+                fieldColumns(idx) = nullCol.incRefCount()
               }
             }
           }
 
-          val generatorCols = validPathColumns.safeMap(_.incRefCount).safeMap {
+          val generatorCols = fieldColumns.safeMap(_.incRefCount).safeMap {
             col => GpuColumnVector.from(col, StringType)
           }
           val nonGeneratorCols = (0 until generatorOffset).safeMap { i =>
