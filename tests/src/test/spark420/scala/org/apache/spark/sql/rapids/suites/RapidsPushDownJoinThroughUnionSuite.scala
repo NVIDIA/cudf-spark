@@ -21,52 +21,58 @@ package org.apache.spark.sql.rapids.suites
 
 import com.nvidia.spark.rapids.GpuUnionExec
 
-import org.apache.spark.sql.PushDownJoinThroughUnionSuite
+import org.apache.spark.sql.{DataFrame, PushDownJoinThroughUnionSuite, Row}
+import org.apache.spark.sql.catalyst.optimizer.PushDownJoinThroughUnion
+import org.apache.spark.sql.catalyst.plans.logical.Join
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.joins.BaseJoinExec
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExec
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastHashJoinExec,
+  GpuBroadcastNestedLoopJoinExecBase, GpuJoinExec}
 import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsPushDownJoinThroughUnionSuite
   extends PushDownJoinThroughUnionSuite with RapidsSQLTestsTrait {
-  import testImplicits._
+  override protected def checkAnswer(df: => DataFrame, expectedAnswer: Seq[Row]): Unit = {
+    lazy val result = df
+    super.checkAnswer(result, expectedAnswer)
 
-  testRapids("broadcast join executes on GPU in every union branch") {
-    // Preserve the original two-branch query and verify the rule-disabled plan as a control.
-    withTempView("fact1", "fact2", "dim") {
-      Seq((1, "a"), (2, "b")).toDF("id", "val1").createOrReplaceTempView("fact1")
-      Seq((3, "c"), (4, "d")).toDF("id", "val1").createOrReplaceTempView("fact2")
-      Seq((1, "x"), (2, "y"), (3, "z")).toDF("id", "label")
-        .createOrReplaceTempView("dim")
-      val query = "SELECT f.id, f.val1, d.label FROM " +
-        "(SELECT * FROM fact1 UNION ALL SELECT * FROM fact2) f JOIN dim d ON f.id = d.id"
-      val expected = withSQLConf("spark.rapids.sql.enabled" -> "false") {
-        sql(query).collect().toSeq
-      }
-      Seq(false, true).foreach { enabled =>
-        val excludedRule = if (enabled) "" else {
-          "org.apache.spark.sql.catalyst.optimizer.PushDownJoinThroughUnion"
-        }
-        withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10485760",
-          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRule) {
-          val df = sql(query)
-          checkAnswer(df, expected)
-          val plan = df.queryExecution.executedPlan
-          val unions = collect(plan) { case union: GpuUnionExec => union }
-          assert(unions.size == 1, plan.toString)
-          assert(unions.head.children.size == 2)
-          unions.head.children.foreach { branch =>
-            val joins = collect(branch) { case join: GpuBroadcastHashJoinExec => join }
-            assert(joins.nonEmpty == enabled, plan.toString)
-          }
-          if (!enabled) {
-            val joinsAboveUnion = collect(plan) {
-              case join: GpuBroadcastHashJoinExec if collect(join) {
-                case union: GpuUnionExec => union
-              }.nonEmpty => join
-            }
-            assert(joinsAboveUnion.size == 1, plan.toString)
-          }
-        }
+    // AQE permits CPU broadcast joins in strict mode. Check each inherited result query.
+    // The exchange-reuse test calls collect directly and checks its stage shape instead.
+    val plan = result.queryExecution.executedPlan
+    val unions = collect(plan) { case union: GpuUnionExec => union }
+    assert(unions.size == 1, s"Expected one GPU union in:\n$plan")
+    val union = unions.head
+    val joinTypes = result.queryExecution.analyzed.collect { case join: Join => join.joinType }
+    assert(joinTypes.size == 1, s"Expected one analyzed join in:\n${result.queryExecution}")
+    val expectedJoinType = joinTypes.head
+
+    def joins(subtree: SparkPlan): Seq[SparkPlan] = collect(subtree) {
+      case join: GpuJoinExec => join
+      case join: GpuBroadcastNestedLoopJoinExecBase => join
+      case join: BaseJoinExec => join
+    }
+
+    val pushdownDisabled = SQLConf.get.optimizerExcludedRules.exists { rules =>
+      rules.split(",").map(_.trim).contains(classOf[PushDownJoinThroughUnion].getName)
+    }
+    if (pushdownDisabled) {
+      val resultJoins = joins(plan)
+      assert(resultJoins.size == 1, s"Expected one join above the GPU union in:\n$plan")
+      assert(resultJoins.exists {
+        case join: GpuBroadcastHashJoinExec if join.joinType == expectedJoinType =>
+          exists(join)(_ eq union)
+        case _ => false
+      }, s"Expected a GPU broadcast $expectedJoinType join above the union in:\n$plan")
+    } else {
+      assert(joins(plan).size == union.children.size,
+        s"Expected all joins to be inside GPU union branches in:\n$plan")
+      union.children.foreach { branch =>
+        val branchJoins = joins(branch)
+        assert(branchJoins.size == 1 && branchJoins.exists {
+          case join: GpuBroadcastHashJoinExec => join.joinType == expectedJoinType
+          case _ => false
+        }, s"Expected one GPU broadcast $expectedJoinType join in every union branch:\n$plan")
       }
     }
   }

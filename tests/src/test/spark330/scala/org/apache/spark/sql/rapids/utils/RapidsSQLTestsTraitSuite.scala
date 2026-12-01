@@ -23,6 +23,7 @@ import com.nvidia.spark.rapids.GpuProjectExec
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{QueryTest, Row}
+import org.apache.spark.sql.rapids.GpuInMemoryTableScanExec
 
 /** Regression tests for the shared inherited SQL-suite adapter. */
 class RapidsSQLTestsTraitSuite extends QueryTest with RapidsSQLTestsTrait {
@@ -63,6 +64,12 @@ class RapidsSQLTestsTraitSuite extends QueryTest with RapidsSQLTestsTrait {
     val cached = spark.range(3).toDF().cache()
     try {
       cached.count()
+      val filtered = cached.filter("id > 1")
+      checkAnswer(filtered, Seq(Row(2L)))
+      assert(getExecutedPlan(filtered).exists {
+        case scan: GpuInMemoryTableScanExec => scan.predicates.nonEmpty
+        case _ => false
+      })
       withSQLConf("spark.rapids.sql.exec.FilterExec" -> "false") {
         val error = intercept[IllegalArgumentException] {
           checkAnswer(cached.filter("id > 1"), Seq(Row(2L)))

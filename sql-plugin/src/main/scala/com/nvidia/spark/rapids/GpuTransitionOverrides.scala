@@ -751,9 +751,6 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
           throw new IllegalArgumentException("It looks like some operations were " +
             s"pushed down to LocalTableScanExec ${lts.expressions.mkString(",")}")
         }
-      case _: org.apache.spark.sql.rapids.GpuInMemoryTableScanExec =>
-        // Spark retains CPU pruning predicates here, but filteredCachedBatches does not
-        // evaluate them. The separate filter operator still undergoes normal validation.
       case imts: InMemoryTableScanExec =>
         if (!imts.expressions.forall(_.isInstanceOf[AttributeReference])) {
           throw new IllegalArgumentException("It looks like some operations were " +

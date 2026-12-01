@@ -22,7 +22,10 @@ package org.apache.spark.sql.rapids.suites
 import org.scalactic.source.Position
 import org.scalatest.Tag
 
-import org.apache.spark.sql.SubqueryHintPropagationSuite
+import org.apache.spark.sql.{DataFrame, Row, SubqueryHintPropagationSuite}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.joins.BaseJoinExec
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastNestedLoopJoinExecBase, GpuJoinExec}
 import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsSubqueryHintPropagationSuite
@@ -32,8 +35,8 @@ class RapidsSubqueryHintPropagationSuite
       pos: Position): Unit = {
     super.test(testName, testTags: _*) {
       if (testName == "Correlated Exists containing join with hint") {
-        // #17163: AQE keeps the object-RDD input's shuffle on CPU. Preserve the original
-        // hint/result assertions and continue checking that the joins execute on GPU.
+        // #17163: AQE keeps the object-RDD input's shuffle on CPU. The original hint
+        // assertion is logical, and checkAnswer checks the executed joins separately.
         val key = "spark.rapids.sql.test.allowedNonGpu"
         withSQLConf(key -> s"${spark.conf.get(key)},ShuffleExchangeExec,AQEShuffleReadExec") {
           testFun
@@ -41,6 +44,24 @@ class RapidsSubqueryHintPropagationSuite
       } else {
         testFun
       }
+    }
+  }
+
+  override protected def checkAnswer(df: => DataFrame, expectedAnswer: Seq[Row]): Unit = {
+    lazy val actual = df
+    super.checkAnswer(actual, expectedAnswer)
+
+    // The nonempty answers in this suite depend on join results. Empty answers
+    // preserve the logical hint assertions even when AQE eliminates the join.
+    if (expectedAnswer.nonEmpty) {
+      val plan = actual.queryExecution.executedPlan
+      assert(!AdaptiveSparkPlanHelper.existsWithSubqueries(plan)(_.isInstanceOf[BaseJoinExec]),
+        s"Unexpected CPU join in the executed plan:\n$plan")
+      val hasGpuJoin = AdaptiveSparkPlanHelper.exists(plan) {
+        case _: GpuJoinExec | _: GpuBroadcastNestedLoopJoinExecBase => true
+        case _ => false
+      }
+      assert(hasGpuJoin, s"Expected a GPU join in the executed plan:\n$plan")
     }
   }
 }

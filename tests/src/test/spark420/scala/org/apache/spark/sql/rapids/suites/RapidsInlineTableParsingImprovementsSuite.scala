@@ -37,8 +37,8 @@ class RapidsInlineTableParsingImprovementsSuite
             "Insert Into Values with defaults." =>
           // These tests check eager parsing and equivalent INSERT results in both modes.
           // Keep their CHAR/VARCHAR/default-valued fixture and all original assertions.
-          // CPU CHAR/VARCHAR checks (#8324, #11233) and default-sensitive scans (#9766)
-          // preserve that contract; other query operators remain under strict validation.
+          // Permit CPU projects and scans for the fixture's CHAR/VARCHAR checks and
+          // default-sensitive reads (#8324, #11233, #9766).
           val key = "spark.rapids.sql.test.allowedNonGpu"
           val cpuExecs = Seq("ProjectExec", "ColumnarToRowExec", "FileSourceScanExec")
           withSQLConf(key -> (spark.conf.get(key).split(",").toSeq ++ cpuExecs).mkString(",")) {
