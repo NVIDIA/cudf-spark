@@ -577,7 +577,7 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val historyDeclareTimeoutMs: Int = get(HISTORY_DECLARE_TIMEOUT_MS)
 
-  lazy val historyScanSplitEnabled: Boolean = get(HISTORY_SCAN_SPLIT_ENABLED)
+  lazy val historyScanSplitMode: String = get(HISTORY_SCAN_SPLIT_MODE)
 
   lazy val historyScanSplitMaxAge: java.time.Duration =
     java.time.Duration.ofDays(get(HISTORY_SCAN_SPLIT_MAX_AGE_DAYS).toLong)
@@ -585,6 +585,8 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
   lazy val historyScanSplitMaxBytes: Long = get(HISTORY_SCAN_SPLIT_MAX_BYTES)
 
   lazy val historyScanSplitMinBytes: Long = get(HISTORY_SCAN_SPLIT_MIN_BYTES)
+
+  lazy val historyScanSplitAggregate: String = get(HISTORY_SCAN_SPLIT_AGGREGATE)
 
   lazy val isWindowCollectListEnabled: Boolean = get(ENABLE_WINDOW_COLLECT_LIST)
 

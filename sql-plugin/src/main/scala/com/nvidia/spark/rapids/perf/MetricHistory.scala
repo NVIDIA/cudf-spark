@@ -22,22 +22,26 @@ import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.history.{DimValue, MetricStore, Observation, SchemaStatus, Status,
-  SummaryRequest, SummaryResponse}
+import com.nvidia.spark.history.{DimMatch, DimValue, MetricQuery, MetricStore, Observation,
+  Reading, Result, SchemaStatus, Status}
 import com.nvidia.spark.rapids.HistoryMetricsManager
 
 import org.apache.spark.internal.Logging
 
 /**
- * Time budgets for store calls.
+ * Time budgets for store calls, and whether decisions are applied.
  *
  * @param planningTimeout budget for one lookup on the planning path
  * @param declareTimeout budget for each family's one declaration per store
+ * @param recordOnly record observations, but keep every static decision
  */
-case class HistoryPolicy(planningTimeout: Duration, declareTimeout: Duration)
+case class HistoryPolicy(
+    planningTimeout: Duration,
+    declareTimeout: Duration,
+    recordOnly: Boolean = false)
 
 /**
- * One metric family over the installed `MetricStore`: declare, record, read the latest value.
+ * One metric family over the installed `MetricStore`: declare, record, look up readings.
  * Never manages the provider.
  *
  * Every failure abstains (caller keeps its static decision) and is logged once per JVM per
@@ -56,20 +60,18 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
   def declare(policy: HistoryPolicy): Boolean = declaredIn(store(), policy)
 
   /**
-   * Latest value for `key` within the planning age, or None (untrackable, no data, error).
-   *
-   * @param key a value for each of the family's dimensions; evaluated here, so a value the API
-   *            rejects is contained as an untrackable key
-   * @param maxAge how old a value may be; defaults to the family's declared planning age. It is
-   *               a lookup window only, never declared, and never longer than the storage
-   *               retention, past which the store no longer holds values.
+   * One call to the store: the newest readings, at most `limit`, within `maxAge` whose
+   * dimensions match `where` (a dimension it leaves out matches any value), each with the values
+   * of the dimensions `where` leaves out or lists. None if the lookup could not be made
+   * (untrackable match, not declared, error); else the usable readings, newest first.
    */
-  def latest(
-      key: => Map[String, DimValue],
+  def lookup(
+      where: => Map[String, DimMatch],
+      limit: Int,
       nowMs: Long,
       policy: HistoryPolicy,
-      maxAge: Option[Duration] = None): Option[Double] = {
-    boundKey(key).flatMap { dims =>
+      maxAge: Option[Duration] = None): Option[IndexedSeq[Reading]] = {
+    checkedMatches(where).flatMap { matches =>
       val current = store()
       if (!declaredIn(current, policy)) {
         None
@@ -78,13 +80,12 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
           val ageMs = math.min(
             maxAge.getOrElse(family.retention.planningMaxAge()).toMillis,
             family.retention.storageRetention().toMillis)
-          val request = SummaryRequest.builder(family.metric)
-            .bound(dims.asJava)
+          val query = MetricQuery.builder(family.metric)
+            .where(matches.asJava)
             .window(nowMs - ageMs, nowMs + 1)
-            .limit(1)
+            .limit(limit)
             .build()
-          summarized(current.summarize(Collections.singletonList(request),
-            policy.planningTimeout))
+          looked(current.lookup(Collections.singletonList(query), policy.planningTimeout))
         } catch {
           case t: Throwable if MetricHistory.isContained(t) =>
             abstain(s"lookup-${t.getClass.getName}", s"lookup failed (${t.getClass.getName})")
@@ -118,7 +119,9 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
   /** For tests. */
   private[perf] def reportedReasons: Set[String] = reported.asScala.toSet
 
-  private def summarized(responses: JList[SummaryResponse]): Option[Double] = {
+  /** The usable readings of a lookup's one result. */
+  private def looked(
+      responses: JList[Result[JList[Reading]]]): Option[IndexedSeq[Reading]] = {
     if (responses == null || responses.size() != 1 || responses.get(0) == null ||
         responses.get(0).status() == null) {
       abstain("lookup-malformed", "lookup returned a malformed response")
@@ -129,12 +132,12 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
       if (status.code() != Status.Code.OK) {
         abstain(s"lookup-${status.code()}", s"lookup returned ${status.code()}")
         None
+      } else if (response.value() == null) {
+        abstain("lookup-malformed", "lookup returned a malformed response")
+        None
       } else {
-        // OK with no summary means no evidence, not an error.
-        Option(response.summary()).filter(_.count() > 0)
-          // limit(1): the mean is the single latest observation.
-          .map(_.mean())
-          .filter(MetricHistory.isUsable)
+        // No readings is no evidence, not an error.
+        Some(response.value().asScala.filter(r => MetricHistory.isUsable(r.value())).toIndexedSeq)
       }
     }
   }
@@ -199,6 +202,37 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
         None
       } else {
         Some(dims)
+      }
+    } catch {
+      case _: IllegalArgumentException =>
+        report("untrackable-key", s"History metric ${family.name} v${family.version}: keys " +
+          s"over ${DimValue.MAX_CANONICAL_BYTES - 3} UTF-8 bytes or with malformed characters " +
+          "are not tracked; their decisions stay static")
+        None
+    }
+  }
+
+  /**
+   * The matches, or None if the family cannot track one (as boundKey, reported the same way).
+   * They may name fewer dimensions than the family has; the rest match any value.
+   */
+  private def checkedMatches(
+      where: => Map[String, DimMatch]): Option[Map[String, DimMatch]] = {
+    try {
+      val all = where
+      val declared = family.dimensions.map(d => d.name() -> d.kind()).toMap
+      val matched = all.toSeq
+      if (!matched.forall { case (name, match_) =>
+          declared.contains(name) && match_.values().asScala.forall(_.kind() == declared(name)) }) {
+        report("key-mismatch", s"History metric ${family.name} v${family.version}: the key does " +
+          "not match the declared dimensions; its decisions stay static")
+        None
+      } else if (matched.exists { case (_, match_) =>
+          match_.values().asScala.exists(v => v.kind() == DimValue.Kind.STRING &&
+            v.stringValue().isEmpty) }) {
+        None
+      } else {
+        Some(all)
       }
     } catch {
       case _: IllegalArgumentException =>
