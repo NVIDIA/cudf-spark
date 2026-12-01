@@ -130,11 +130,8 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
   private def areGpuNativeToDecimalTypesSupported(
       fromType: DataType,
       toType: DataType): Boolean = (fromType, toType) match {
-    case (StringType, to: DecimalType) =>
-      // CastStrings performs Int arithmetic with the cuDF scale.
-      math.abs(to.scale.toLong) <= DecimalType.MAX_PRECISION
-    case (FloatType | DoubleType, to: DecimalType) =>
-      GpuCast.isNativeFloatingPointDecimalSupported(to)
+    case (StringType | FloatType | DoubleType, to: DecimalType) =>
+      GpuCast.isNativeDecimalTargetSupported(to)
     case (ArrayType(from, _), ArrayType(to, _)) =>
       areGpuNativeToDecimalTypesSupported(from, to)
     case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
@@ -363,8 +360,8 @@ class CastOptions(
 }
 
 object GpuCast {
-  // The JNI converter rejects nonpositive precision and scales outside [-38, 38].
-  private[rapids] def isNativeFloatingPointDecimalSupported(decimalType: DecimalType): Boolean =
+  // Use Spark for nonpositive precision. The JNI conversions also require scales in [-38, 38].
+  private[rapids] def isNativeDecimalTargetSupported(decimalType: DecimalType): Boolean =
     decimalType.precision > 0 && math.abs(decimalType.scale.toLong) <= DecimalType.MAX_PRECISION
 
   private def hasFloatingPointToDecimalCast(from: DataType, to: DataType): Boolean =

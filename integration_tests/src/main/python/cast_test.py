@@ -476,9 +476,10 @@ def test_cast_floating_point_to_decimal_wrapping_overflow(source_type, value, to
 
 @pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
 @pytest.mark.parametrize('value, to_type', _float_decimal_overflow_cases)
-def test_cast_floating_point_to_decimal_wrapping_overflow_ansi(source_type, value, to_type):
+@pytest.mark.parametrize('sign', [1, -1], ids=['positive', 'negative'])
+def test_cast_floating_point_to_decimal_wrapping_overflow_ansi(source_type, value, to_type, sign):
     assert_gpu_and_cpu_error(
-        lambda spark: spark.createDataFrame([(value,), (-value,)],
+        lambda spark: spark.createDataFrame([(sign * value,)],
             StructType([StructField('a', source_type)])).select(
                 f.col('a').cast(to_type)).collect(),
         conf=_float_decimal_conf(True),
@@ -543,18 +544,59 @@ def test_cast_floating_point_to_decimal_unsupported_type_cpu_bridge(source_type,
         'Cast', conf=conf)
 
 
+def _nested_decimal_cast_types(shape, source, target):
+    if shape == 'array':
+        return ArrayType(source), ArrayType(target), lambda v: [v]
+    if shape == 'map-key':
+        return MapType(source, IntegerType()), MapType(target, IntegerType()), lambda v: {v: 1}
+    if shape == 'map-value':
+        return MapType(IntegerType(), source), MapType(IntegerType(), target), lambda v: {1: v}
+    if shape == 'struct':
+        return (StructType([StructField('field', source)]),
+                StructType([StructField('field', target)]),
+                lambda v: (v,))
+    assert shape == 'scalar'
+    return source, target, lambda v: v
+
+
+@allow_non_gpu('Cast')
 @validate_execs_in_gpu_plan('GpuProjectExec')
-@pytest.mark.parametrize('nested', [False, True], ids=['scalar', 'array'])
-def test_cast_floating_point_to_decimal_ansi_short_circuit(nested):
-    value = 'array(v)' if nested else 'v'
-    target = 'ARRAY<DECIMAL(9,2)>' if nested else 'DECIMAL(9,2)'
-    cast = f'CAST({value} AS {target})'
-    rows = [(False, 43000000.0), (True, 0.125)]
+@pytest.mark.parametrize('shape', ['map-key', 'map-value', 'struct'])
+def test_cast_floating_point_to_decimal_nested_type_cpu_bridge(shape):
+    source, target, wrap = _nested_decimal_cast_types(shape, DoubleType(), DecimalType(9, -39))
+    # ANSI allows a cast of map keys that could otherwise become null on overflow.
+    conf = copy_and_update(_float_decimal_conf(True), {
+        'spark.rapids.sql.expression.cpuBridge.enabled': True
+    })
+    assert_gpu_fallback_collect(
+        lambda spark: spark.createDataFrame([(wrap(1e39),), (wrap(-1e39),), (None,)],
+            StructType([StructField('a', source)])).select(f.col('a').cast(target)),
+        'Cast', conf=conf)
+
+
+@allow_non_gpu('Cast')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+def test_cast_string_to_decimal_zero_precision_cpu_bridge():
+    conf = copy_and_update(ansi_disabled_conf, {
+        'spark.rapids.sql.expression.cpuBridge.enabled': True
+    })
+    assert_gpu_fallback_collect(
+        lambda spark: spark.createDataFrame([('0',), ('0.1',), ('1',), ('bad',), (None,)],
+            'a string').select(f.col('a').cast(DecimalType(0, 0))),
+        'Cast', conf=conf)
+
+
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('shape', ['scalar', 'array', 'map-value', 'struct'])
+def test_cast_floating_point_to_decimal_ansi_short_circuit(shape):
+    source, target, wrap = _nested_decimal_cast_types(shape, DoubleType(), DecimalType(9, 2))
+    schema = StructType([StructField('use_cast', BooleanType()), StructField('v', source)])
+    cast = f'CAST(v AS {target.simpleString()})'
+    rows = [(False, wrap(43000000.0)), (True, wrap(0.125))]
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: spark.createDataFrame(spark.sparkContext.parallelize(rows, 1),
-            'use_cast boolean, v double').selectExpr(
-                f'IF(use_cast, {cast}, NULL)',
-                f'CASE WHEN use_cast THEN {cast} ELSE NULL END'),
+        lambda spark: spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+            .selectExpr(f'IF(use_cast, {cast}, NULL) AS if_result',
+                f'CASE WHEN use_cast THEN {cast} ELSE NULL END AS case_result'),
         conf=_float_decimal_conf(True))
 
 
