@@ -157,9 +157,33 @@ public final class GpuSparkScanAccess {
     return false;
   }
 
-  /** The split size Iceberg groups this scan by, after its adaptive adjustment. */
+  /**
+   * SparkScan.adjustSplitSize(List, long), or null where Iceberg has no adaptive split size (its
+   * Spark 3.3 and 3.4 runtimes), which then group by the configured split size.
+   */
+  private static final Method ADJUST_SPLIT_SIZE = adjustSplitSizeMethod();
+
+  private static Method adjustSplitSizeMethod() {
+    try {
+      Method m = SparkScan.class.getDeclaredMethod("adjustSplitSize", List.class, long.class);
+      m.setAccessible(true);
+      return m;
+    } catch (NoSuchMethodException e) {
+      return null;
+    }
+  }
+
+  /** The split size Iceberg groups this scan by, after its adaptive adjustment if it has one. */
   public static long splitSize(Scan scan) {
-    return sparkScan(scan).adjustSplitSize(tasks(scan), readConf(scan).splitSize());
+    long configured = readConf(scan).splitSize();
+    if (ADJUST_SPLIT_SIZE == null) {
+      return configured;
+    }
+    try {
+      return (Long) ADJUST_SPLIT_SIZE.invoke(sparkScan(scan), tasks(scan), configured);
+    } catch (IllegalAccessException | InvocationTargetException e) {
+      throw new IllegalStateException("Unable to invoke adjustSplitSize", e);
+    }
   }
 
   /** Whether the split size is set as a read option. */
