@@ -33,8 +33,7 @@ import org.apache.spark.sql.types.StructType
 object OrcFiltersShims {
   def createFilter(
       schema: StructType,
-      filters: Seq[Filter],
-      readSchema: StructType): Option[SearchArgument] = {
+      filters: Seq[Filter]): Option[SearchArgument] = {
     OrcFilters.createFilter(schema, filters)
   }
 }

@@ -28,12 +28,15 @@ import org.apache.spark.sql.types.StructType
 /**
  * Keeps the SPARK-60397 binary-incompatible call in each Spark parallel world. Spark 5.0 adds
  * `readSchema`; a shared compiled wrapper would call different JVM methods across versions.
+ *
+ * The GPU ORC scan rejects the nanosecond timestamp types that need Spark's read-schema guard.
+ * Passing `None` preserves the previous filter behavior and avoids building another schema map
+ * for every file split.
  */
 object OrcFiltersShims {
   def createFilter(
       schema: StructType,
-      filters: Seq[Filter],
-      readSchema: StructType): Option[SearchArgument] = {
-    OrcFilters.createFilter(schema, filters, Some(readSchema))
+      filters: Seq[Filter]): Option[SearchArgument] = {
+    OrcFilters.createFilter(schema, filters, None)
   }
 }

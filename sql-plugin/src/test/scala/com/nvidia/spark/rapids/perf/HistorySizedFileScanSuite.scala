@@ -24,13 +24,9 @@ import org.apache.hadoop.fs.Path
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.connector.read.PartitionReaderFactory
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.datasources.InMemoryFileIndex
-import org.apache.spark.sql.execution.datasources.v2.FileScan
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
-import org.apache.spark.sql.types.StructType
 
 /**
  * When a DSv2 file scan is queued for recording: every time its exec runs, inside a SQL execution.
@@ -39,25 +35,6 @@ import org.apache.spark.sql.types.StructType
 class HistorySizedFileScanSuite extends AnyFunSuite {
 
   private val policy = HistoryPolicy(Duration.ofMillis(100), Duration.ofSeconds(5))
-
-  /**
-   * Extends `FileScan` as GPU scans do. Spark 5's `ParquetScan` inherits a final `partitions`
-   * from `RuntimePartitionPruningFileScan`, so it cannot be mixed with `HistorySizedFileScan`.
-   */
-  private class HistoryFileScan(
-      override val sparkSession: SparkSession,
-      override val fileIndex: InMemoryFileIndex,
-      override val dataSchema: StructType) extends FileScan with HistorySizedFileScan {
-    override val readDataSchema: StructType = dataSchema
-    override val readPartitionSchema: StructType = StructType(Nil)
-    override val partitionFilters: Seq[Expression] = Seq.empty
-    override val dataFilters: Seq[Expression] = Seq.empty
-
-    override def isSplitable(path: Path): Boolean = true
-
-    override def createReaderFactory(): PartitionReaderFactory =
-      throw new UnsupportedOperationException("not used by planning tests")
-  }
 
   /** Runs `body` with a scan over real Parquet files; history is on unless `historyOn` is false. */
   private def withScan(historyOn: Boolean = true)(
@@ -74,7 +51,7 @@ class HistorySizedFileScanSuite extends AnyFunSuite {
       spark.range(0, 1000).write.parquet(out.toString)
       val schema = spark.read.parquet(out.toString).schema
       val index = new InMemoryFileIndex(spark, Seq(out), Map.empty, None)
-      val scan = new HistoryFileScan(spark, index, schema)
+      val scan = new TestHistoryFileScan(spark, index, schema)
       scan.planInputPartitions() // the exec's inputRDD plans the partitions first
       body(spark, scan)
     } finally {

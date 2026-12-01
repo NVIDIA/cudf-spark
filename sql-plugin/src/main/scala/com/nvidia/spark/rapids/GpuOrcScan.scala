@@ -1623,7 +1623,7 @@ private case class GpuOrcFileFilterHandler(
         }
         val fullSchema = StructType(dataSchema ++ partitionSchema)
         val readerOpts =
-          buildOrcReaderOpts(taskConf, orcReader, partFile, fullSchema, readDataSchema)
+          buildOrcReaderOpts(taskConf, orcReader, partFile, fullSchema)
 
         withResource(OrcTools.buildDataReader(orcReader.getCompressionSize,
           orcReader.getCompressionKind, orcReader.getSchema, readerOpts, filePath, fs, taskConf,
@@ -1642,13 +1642,12 @@ private case class GpuOrcFileFilterHandler(
       conf: Configuration,
       orcReader: Reader,
       partFile: PartitionedFile,
-      fullSchema: StructType,
-      readDataSchema: StructType): Reader.Options = {
+      fullSchema: StructType): Reader.Options = {
     val readerOpts = OrcInputFormat.buildOptions(
       conf, orcReader, partFile.start, partFile.length)
     // Spark can pass pushed filters even when ORC predicate pushdown is disabled.
     if (orcFilterPushDown) {
-      OrcFiltersShims.createFilter(fullSchema, pushedFilters, readDataSchema).foreach { f =>
+      OrcFiltersShims.createFilter(fullSchema, pushedFilters).foreach { f =>
         readerOpts.searchArgument(f, fullSchema.fieldNames)
       }
     }
