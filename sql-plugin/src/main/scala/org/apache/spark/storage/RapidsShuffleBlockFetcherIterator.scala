@@ -741,7 +741,23 @@ final class RapidsShuffleBlockFetcherIterator(
    *
    * Throws a FetchFailedException if the next block could not be fetched.
    */
-  override def next(): (BlockId, InputStream) = {
+  override def next(): (BlockId, InputStream) = nextBlock(deferCodec = false)
+
+  // Task thread only: transfer a raw block without creating its compression codec.
+  private[spark] def nextDeferred(): (BlockId, InputStream) = nextBlock(deferCodec = true)
+
+  // Worker failures carry metadata only: the worker closes its failed input before returning.
+  // All fetch requests, retry tracking and processed-block accounting remain task-thread owned.
+  private[spark] def retryDeferredInitialization(failure: RapidsDeferredShuffleCorruption): Unit = {
+    val block = failure.block
+    corruptedBlocks += block.blockId
+    numBlocksProcessed -= 1
+    fetchRequests += FetchRequest(block.address,
+      Array(FetchBlockInfo(block.blockId, block.size, block.mapIndex)))
+    fetchUpToMaxBytes()
+  }
+
+  private def nextBlock(deferCodec: Boolean): (BlockId, InputStream) = {
     if (!hasNext) {
       // from SparkCoreErrors
       throw new NoSuchElementException()
@@ -836,7 +852,57 @@ final class RapidsShuffleBlockFetcherIterator(
                 throwFetchFailedException(blockId, mapIndex, address, e)
               }
           }
-          if (in != null) {
+          if (in != null && deferCodec && !blockId.isShuffleChunk) {
+            val block = result.asInstanceOf[SuccessFetchResult]
+            val alreadyRetried = corruptedBlocks.contains(blockId)
+            val checked = checkedIn
+            input = new RapidsDeferredShuffleInputStream(in, () => {
+              var wrapped: InputStream = null
+              try {
+                wrapped = streamWrapper(blockId, in)
+                val compressed = !wrapped.eq(in)
+                if (compressed && detectCorruptUseExtraMemory) {
+                  wrapped = Utils.copyStreamUpTo(wrapped, maxBytesInFlight / 3)
+                }
+                new RapidsBufferReleasingInputStream(wrapped, this, block, blockId,
+                  mapIndex, address, detectCorrupt && compressed, isNetworkReqDone,
+                  Option(checked))
+              } catch {
+                case e: IOException =>
+                  try {
+                    if (buf.isInstanceOf[FileSegmentManagedBuffer] || alreadyRetried) {
+                      val diagnosis = if (alreadyRetried && checksumEnabled) {
+                        Some(diagnoseCorruption(checked, address, blockId))
+                      } else None
+                      throwFetchFailedException(blockId, mapIndex, address, e, diagnosis)
+                    } else {
+                      throw new RapidsDeferredShuffleCorruption(block, e)
+                    }
+                  } catch {
+                    case failure: Throwable =>
+                      if (wrapped != null) {
+                        try wrapped.close() catch {
+                          case closeError: Throwable => failure.addSuppressed(closeError)
+                        }
+                      }
+                      throw failure
+                  }
+                case failure: Throwable =>
+                  if (wrapped != null) {
+                    try wrapped.close() catch {
+                      case closeError: Throwable => failure.addSuppressed(closeError)
+                    }
+                  }
+                  throw failure
+              }
+            }, () => {
+              try buf.release() finally {
+                if (isNetworkReqDone) resetNettyOOMFlagIfPossible(maxReqSizeShuffleToMem)
+              }
+            })
+          } else if (in != null) {
+            // Push-merged chunks keep eager initialization: their fallback expands one chunk
+            // into multiple blocks and mutates chunk metadata inside this task-thread loop.
             try {
               input = streamWrapper(blockId, in)
               // If the stream is compressed or wrapped, then we optionally decompress/unwrap the
@@ -1013,18 +1079,22 @@ final class RapidsShuffleBlockFetcherIterator(
       fetchUpToMaxBytes()
     }
 
-    val currentResult = result.asInstanceOf[SuccessFetchResult]
-    (currentResult.blockId,
-      new RapidsBufferReleasingInputStream(
-        input,
-        this,
-        currentResult,
-        currentResult.blockId,
-        currentResult.mapIndex,
-        currentResult.address,
-        detectCorrupt && streamCompressedOrEncrypted,
-        currentResult.isNetworkReqDone,
-        Option(checkedIn)))
+    if (input.isInstanceOf[RapidsDeferredShuffleInputStream]) {
+      (result.asInstanceOf[SuccessFetchResult].blockId, input)
+    } else {
+      val currentResult = result.asInstanceOf[SuccessFetchResult]
+      (currentResult.blockId,
+        new RapidsBufferReleasingInputStream(
+          input,
+          this,
+          currentResult,
+          currentResult.blockId,
+          currentResult.mapIndex,
+          currentResult.address,
+          detectCorrupt && streamCompressedOrEncrypted,
+          currentResult.isNetworkReqDone,
+          Option(checkedIn)))
+    }
   }
 
   /**
@@ -1285,23 +1355,22 @@ private class RapidsBufferReleasingInputStream(
     private val isNetworkReqDone: Boolean,
     private val checkedInOpt: Option[CheckedInputStream])
   extends InputStream {
-  private[this] var closed = false
+  // Worker error cleanup can race with serializer task-completion cleanup.
+  private[this] val closed = new AtomicBoolean(false)
 
   override def read(): Int =
     tryOrFetchFailedException(delegate.read())
 
   override def close(): Unit = {
-    if (!closed) {
+    if (closed.compareAndSet(false, true)) {
       try {
-        delegate.close()
-        currentResult.buf.release()
+        try delegate.close() finally currentResult.buf.release()
       } finally {
         // Unset the flag when a remote request finished and free memory is fairly enough.
         if (isNetworkReqDone) {
           RapidsShuffleBlockFetcherIterator.
               resetNettyOOMFlagIfPossible(iterator.maxReqSizeShuffleToMem)
         }
-        closed = true
       }
     }
   }
@@ -1370,6 +1439,56 @@ private class RapidsShuffleFetchCompletionListener(var data: RapidsShuffleBlockF
 
   // Just an alias for onTaskCompletion to avoid confusing
   def onComplete(context: TaskContext): Unit = this.onTaskCompletion(context)
+}
+
+/** A worker can request a retry without touching task-owned fetch state. */
+private[spark] class RapidsDeferredShuffleCorruption private[storage](
+    private[storage] val block: RapidsShuffleBlockFetcherIterator.SuccessFetchResult,
+    cause: IOException) extends IOException("Deferred shuffle codec initialization failed", cause)
+
+/**
+ * Owns a fetched block before codec initialization. The task may close an unclaimed input;
+ * after handoff the worker initializes it before registering serializer completion callbacks.
+ * Closing an unopened input never constructs a codec. On successful initialization the returned
+ * buffer-releasing stream takes over ownership of the block.
+ */
+private[spark] class RapidsDeferredShuffleInputStream(
+    raw: InputStream,
+    open: () => InputStream,
+    release: () => Unit) extends InputStream {
+  private var delegate: InputStream = null
+  private var closed = false
+
+  def initialize(): Unit = synchronized {
+    if (closed) throw new IOException("Shuffle input already closed")
+    if (delegate == null) {
+      try delegate = open() catch {
+        case t: Throwable =>
+          try close() catch { case closeError: Throwable => t.addSuppressed(closeError) }
+          throw t
+      }
+    }
+  }
+
+  override def close(): Unit = synchronized {
+    if (!closed) {
+      closed = true
+      if (delegate != null) delegate.close()
+      else try raw.close() finally release()
+    }
+  }
+
+  private def opened: InputStream = {
+    initialize()
+    delegate
+  }
+  override def read(): Int = opened.read()
+  override def read(b: Array[Byte], off: Int, len: Int): Int = opened.read(b, off, len)
+  override def skip(n: Long): Long = opened.skip(n)
+  override def available(): Int = opened.available()
+  override def markSupported(): Boolean = opened.markSupported()
+  override def mark(limit: Int): Unit = opened.mark(limit)
+  override def reset(): Unit = opened.reset()
 }
 
 object RapidsShuffleBlockFetcherIterator {
