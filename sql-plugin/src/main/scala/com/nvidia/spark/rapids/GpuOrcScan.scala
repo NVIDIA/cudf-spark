@@ -1622,8 +1622,7 @@ private case class GpuOrcFileFilterHandler(
           Some(requestedColIds)
         }
         val fullSchema = StructType(dataSchema ++ partitionSchema)
-        val readerOpts =
-          buildOrcReaderOpts(taskConf, orcReader, partFile, fullSchema)
+        val readerOpts = buildOrcReaderOpts(taskConf, orcReader, partFile, fullSchema)
 
         withResource(OrcTools.buildDataReader(orcReader.getCompressionSize,
           orcReader.getCompressionKind, orcReader.getSchema, readerOpts, filePath, fs, taskConf,
