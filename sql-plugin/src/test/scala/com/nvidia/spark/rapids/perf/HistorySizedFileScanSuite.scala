@@ -40,6 +40,10 @@ class HistorySizedFileScanSuite extends AnyFunSuite {
 
   private val policy = HistoryPolicy(Duration.ofMillis(100), Duration.ofSeconds(5))
 
+  /**
+   * Extends `FileScan` as GPU scans do. Spark 5's `ParquetScan` inherits a final `partitions`
+   * from `RuntimePartitionPruningFileScan`, so it cannot be mixed with `HistorySizedFileScan`.
+   */
   private class HistoryFileScan(
       override val sparkSession: SparkSession,
       override val fileIndex: InMemoryFileIndex,
