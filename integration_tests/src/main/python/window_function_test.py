@@ -207,6 +207,8 @@ def test_sum_long_ansi_unbounded_negative_overflow():
         "SUM(long_val) over (PARTITION BY part_key ORDER BY o_key ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) as r").collect(),
         conf=conf, error_message='overflow')
 
+# ANSI BIGINT SUM over bounded ROWS frames falls back to CPU (#17072).
+@allow_non_gpu('WindowExec')
 def test_sum_long_ansi_rows_overflow():
     # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
     conf = {'spark.sql.ansi.enabled': 'true',
@@ -217,6 +219,8 @@ def test_sum_long_ansi_rows_overflow():
         "SUM(long_val) over (PARTITION BY part_key ORDER BY o_key ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) as r").collect(),
         conf=conf, error_message='overflow')
 
+# ANSI BIGINT SUM over bounded ROWS frames falls back to CPU (#17072).
+@allow_non_gpu('WindowExec')
 def test_sum_long_ansi_rows_negative_overflow():
     # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
     conf = {'spark.sql.ansi.enabled': 'true',
