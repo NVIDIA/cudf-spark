@@ -20,10 +20,12 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.iceberg.spark.source
 
+import scala.annotation.nowarn
 import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.perf.PlanKey
+import org.apache.iceberg.ContentFile
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.DataFrame
@@ -40,6 +42,10 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
   private val kb = 1024L
 
   override protected def padColumn: String = "uuid()"
+
+  /** A data or delete file's location; Iceberg 1.6 has no `location()`. */
+  private def locationOf(file: ContentFile[_]): String =
+    (file.path(): @nowarn("cat=deprecation")).toString
 
   private def scanOf(df: DataFrame): Scan =
     df.queryExecution.sparkPlan.collectFirst { case b: BatchScanExec => b.scan }.get
@@ -65,11 +71,11 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
    * file's first row group, not at byte 0), and the delete files it is read with.
    */
   private def coverage(tasks: Seq[org.apache.iceberg.FileScanTask]) = {
-    val ends = tasks.groupBy(_.file().location()).map { case (file, pieces) =>
+    val ends = tasks.groupBy(t => locationOf(t.file())).map { case (file, pieces) =>
       file -> (pieces.map(_.length()).sum + pieces.map(_.start()).min)
     }
-    val deletes = tasks.groupBy(_.file().location()).map { case (file, pieces) =>
-      file -> pieces.flatMap(_.deletes().asScala.map(_.location())).toSet
+    val deletes = tasks.groupBy(t => locationOf(t.file())).map { case (file, pieces) =>
+      file -> pieces.flatMap(_.deletes().asScala.map(locationOf(_))).toSet
     }
     (ends, deletes)
   }
@@ -122,8 +128,8 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     assert(seen("one")._1 < seen("full")._1 / 2, s"$seen")
     assert(seen("full")._2 == GpuSparkScanAccess.splitSize(full))
     // The learned split follows the bytes read, so the two scans got different splits.
-    assert(cpuTasks(oneParts).map(_.file().location()).toSet.size <
-      cpuTasks(fullParts).map(_.file().location()).toSet.size)
+    assert(cpuTasks(oneParts).map(t => locationOf(t.file())).toSet.size <
+      cpuTasks(fullParts).map(t => locationOf(t.file())).toSet.size)
     assert(groupsOf(oneParts).map(_.sizeBytes()).max < groupsOf(fullParts).map(_.sizeBytes()).max)
   }
 
