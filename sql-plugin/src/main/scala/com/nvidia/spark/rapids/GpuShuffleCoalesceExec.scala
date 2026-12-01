@@ -31,7 +31,7 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitTargetSizeInHalfGpu, withRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.io.async.{ThrottlingExecutor, TrafficController}
-import com.nvidia.spark.rapids.jni.kudo.{KudoGpuSerializer, KudoHostMergeResultWrapper, KudoSerializer}
+import com.nvidia.spark.rapids.jni.kudo.{KudoGpuSerializer, KudoHostMergeResultWrapper, KudoSerializer, LshfShuffle}
 import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
 import org.apache.spark.TaskContext
@@ -357,6 +357,15 @@ class KudoTableOperator(kudo: Option[KudoSerializer])
       val totalRowsNum = columns.map(getNumRows).sum
       RowCountOnlyMergeResult(totalRowsNum)
     } else {
+      val hasLshfFrame = columns.exists { col =>
+        val skt = col.spillableKudoTable
+        skt.header.getTotalDataLen >= 16 && skt.peekMagicInt() == LshfShuffle.MAGIC
+      }
+      if (hasLshfFrame) {
+        throw new IllegalStateException(
+          s"Received LSHF-compressed shuffle frame while ${RapidsConf.SHUFFLE_KUDO_READ_MODE.key}" +
+            " is CPU. Set spark.rapids.shuffle.kudo.serializer.read.mode=GPU.")
+      }
       // "lock" all input tables in memory before merge
       withResource(columns.safeMap(_.spillableKudoTable.makeKudoTable)) { kudoTables =>
         val result = kudo.get.mergeOnHost(kudoTables)
@@ -378,6 +387,71 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
     column.spillableKudoTable.header
       .getNumRows
 
+  private def decodeLshfTable(frames: Array[SpillableKudoTable]): ai.rapids.cudf.Table = {
+    val hostOffArr = new Array[Long](frames.length + 1)
+    var alignedSize = 0L
+    frames.zipWithIndex.foreach { case (skt, i) =>
+      hostOffArr(i) = alignedSize
+      alignedSize = (alignedSize + skt.header.getTotalDataLen + 7L) & ~7L
+    }
+    hostOffArr(frames.length) = alignedSize
+    val dataHostAlloc = withRetryNoSplit[HostMemoryBuffer] {
+      HostMemoryBuffer.allocate(math.max(alignedSize, 8L), false)
+    }
+    withResource(dataHostAlloc) { dataHost =>
+      frames.zipWithIndex.foreach { case (skt, i) =>
+        if (skt.header.getTotalDataLen > 0) {
+          skt.materializeInto(dataHost, hostOffArr(i))
+        }
+      }
+      withResource(DeviceMemoryBuffer.allocate(dataHost.getLength)) { dataDev =>
+        dataDev.copyFromHostBuffer(dataHost)
+        val dtypes = dataTypes.map(GpuColumnVector.getNonNestedRapidsType)
+        LshfShuffle.assembleAndDecodeFromDevice(dataHost, dataDev, hostOffArr, dtypes)
+      }
+    }
+  }
+
+  private def decodeKudoTable(frames: Array[SpillableKudoTable]): ai.rapids.cudf.Table = {
+    val dataBufSize = frames.foldLeft(0L) { (acc, skt) =>
+      acc + skt.header.getTotalDataLen + skt.header.getSerializedSize
+    }
+    val offsetsBufSize = 8L * (frames.length + 1)
+    val dataHostBuf = HostMemoryBuffer.allocate(dataBufSize)
+    val hostBuffers = closeOnExcept(dataHostBuf) { _ =>
+      KudoBuffers(dataHostBuf, HostMemoryBuffer.allocate(offsetsBufSize))
+    }
+    withResource(hostBuffers) { case KudoBuffers(dataHost, offsetsHost) =>
+      var currentOffset = 0L
+      frames.zipWithIndex.foreach { case (skt, i) =>
+        offsetsHost.setLong(i * 8L, currentOffset)
+        skt.header.writeTo(dataHost, currentOffset)
+        currentOffset += skt.header.getSerializedSize
+        skt.materializeInto(dataHost, currentOffset)
+        currentOffset += skt.header.getTotalDataLen
+      }
+      offsetsHost.setLong(frames.length * 8L, currentOffset)
+      val dataDevBuf = DeviceMemoryBuffer.allocate(dataHost.getLength)
+      val devBuffers = closeOnExcept(dataDevBuf) { _ =>
+        KudoBuffers(dataDevBuf, DeviceMemoryBuffer.allocate(offsetsHost.getLength))
+      }
+      withResource(devBuffers) { case KudoBuffers(dataDev, offsetsDev) =>
+        dataDev.copyFromHostBuffer(dataHost)
+        offsetsDev.copyFromHostBuffer(offsetsHost)
+        val schema = GpuColumnVector.from(dataTypes)
+        KudoGpuSerializer.assembleFromDeviceRaw(schema, dataDev, offsetsDev)
+      }
+    }
+  }
+
+  private def concatTablesToBatch(
+      tLshf: ai.rapids.cudf.Table,
+      tKudo: ai.rapids.cudf.Table): ColumnarBatch = {
+    withResource(ai.rapids.cudf.Table.concatenate(tLshf, tKudo)) { combined =>
+      GpuColumnVector.from(combined, dataTypes)
+    }
+  }
+
   override def concat(columns: Array[KudoSerializedTableColumn]): ColumnarBatch = {
     require(columns.nonEmpty, "no tables to be concatenated")
     val numCols = columns.head.spillableKudoTable.header.getNumColumns
@@ -385,41 +459,23 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
       val totalRowsNum = columns.map(getNumRows).sum
       new ColumnarBatch(Array.empty, totalRowsNum)
     } else {
-      // Each spilled table is copied straight into the staging buffer rather
-      // than being materialized into a host buffer of its own first. That is
-      // one host allocation per batch instead of one per table, and every
-      // pinned allocation serializes on a single lock.
       val spillables = columns.map(_.spillableKudoTable)
-      val dataBufSize = spillables.foldLeft(0L) { (acc, skt) =>
-        acc + skt.header.getTotalDataLen + skt.header.getSerializedSize
+      val (lshfFrames, kudoFrames) = spillables.partition { skt =>
+        skt.header.getTotalDataLen >= 16 && skt.peekMagicInt() == LshfShuffle.MAGIC
       }
-      val offsetsBufSize = 8L * (spillables.length + 1)
-      val dataHostBuf = HostMemoryBuffer.allocate(dataBufSize)
-      val hostBuffers = closeOnExcept(dataHostBuf) { _ =>
-        KudoBuffers(dataHostBuf, HostMemoryBuffer.allocate(offsetsBufSize))
-      }
-      withResource(hostBuffers) { case KudoBuffers(dataHost, offsetsHost) =>
-        var currentOffset = 0L
-        spillables.zipWithIndex.foreach { case (skt, i) =>
-          offsetsHost.setLong(i * 8L, currentOffset)
-          skt.header.writeTo(dataHost, currentOffset)
-          currentOffset += skt.header.getSerializedSize
-          skt.materializeInto(dataHost, currentOffset)
-          currentOffset += skt.header.getTotalDataLen
+      val hasNonEmptyKudo = kudoFrames.exists(_.header.getTotalDataLen > 0)
+      if (lshfFrames.nonEmpty && !hasNonEmptyKudo) {
+        withResource(decodeLshfTable(lshfFrames)) { t =>
+          GpuColumnVector.from(t, dataTypes)
         }
-        offsetsHost.setLong(spillables.length * 8L, currentOffset)
-        val dataDevBuf = DeviceMemoryBuffer.allocate(dataHost.getLength)
-        val devBuffers = closeOnExcept(dataDevBuf) { _ =>
-          KudoBuffers(dataDevBuf, DeviceMemoryBuffer.allocate(offsetsHost.getLength))
+      } else if (lshfFrames.isEmpty) {
+        withResource(decodeKudoTable(kudoFrames)) { t =>
+          GpuColumnVector.from(t, dataTypes)
         }
-        withResource(devBuffers) { case KudoBuffers(dataDev, offsetsDev) =>
-          dataDev.copyFromHostBuffer(dataHost)
-          offsetsDev.copyFromHostBuffer(offsetsHost)
-
-          val schema = GpuColumnVector.from(dataTypes)
-          withResource(KudoGpuSerializer.assembleFromDeviceRaw(
-              schema, dataDev, offsetsDev)) { table =>
-            GpuColumnVector.from(table, dataTypes)
+      } else {
+        withResource(decodeLshfTable(lshfFrames)) { tLshf =>
+          withResource(decodeKudoTable(kudoFrames)) { tKudo =>
+            concatTablesToBatch(tLshf, tKudo)
           }
         }
       }

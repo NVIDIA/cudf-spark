@@ -111,9 +111,12 @@ class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
       conf.get("spark.shuffle.manager") == GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS
   }
 
+  lazy val isLshfShuffleCodec: Boolean =
+    rapidsConf.shuffleCompressionCodec.toLowerCase(Locale.ROOT) == "lshf"
+
   lazy val rapidsShuffleCodec: Option[TableCompressionCodec] = {
     val codecName = rapidsConf.shuffleCompressionCodec.toLowerCase(Locale.ROOT)
-    if (codecName == "none") {
+    if (codecName == "none" || codecName == "lshf") {
       None
     } else {
       val codecConfigs = TableCompressionCodec.makeCodecConfig(rapidsConf)
@@ -131,6 +134,12 @@ class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
       // 1. skipMerge is enabled
       // 2. External Shuffle Service is disabled (ESS cannot access in-memory catalog)
       // 3. Off-heap memory limits are enabled (prevents OOM from unbounded buffer growth)
+      if (rapidsConf.shuffleKudoLshfEnabled &&
+          SparkEnv.get.conf.get(config.SHUFFLE_COMPRESS)) {
+        logWarning(s"${RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key}=lshf is enabled while " +
+          "spark.shuffle.compress=true; Spark's CPU shuffle compression will redundantly " +
+          "re-compress LSHF payloads. Set spark.shuffle.compress=false for best performance.")
+      }
       if (rapidsConf.isMultiThreadedShuffleManagerMode) {
         if (!rapidsConf.isMultithreadedShuffleSkipMergeEnabled) {
           logInfo("MultithreadedShuffleBufferCatalog disabled - " +
@@ -352,6 +361,8 @@ object GpuShuffleEnv extends Logging {
   def getReceivedCatalog: ShuffleReceivedBufferCatalog = env.getReceivedCatalog
 
   def rapidsShuffleCodec: Option[TableCompressionCodec] = env.rapidsShuffleCodec
+
+  def isLshfShuffleCodec: Boolean = Option(env).exists(_.isLshfShuffleCodec)
 
   def shuffleFetchTimeoutSeconds: Long = env.getShuffleFetchTimeoutSeconds
 }

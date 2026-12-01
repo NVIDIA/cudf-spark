@@ -20,8 +20,12 @@ public final class CodecType {
    * data compressed with the nvcomp ZSTD codec
    */
   public static final byte NVCOMP_ZSTD = 2;
+  /**
+   * data compressed with the GPU-native LSHF lightweight columnar codec
+   */
+  public static final byte LSHF = 3;
 
-  public static final String[] names = { "COPY", "UNCOMPRESSED", "NVCOMP_LZ4", "NVCOMP_ZSTD", };
+  public static final String[] names = { "COPY", "UNCOMPRESSED", "NVCOMP_LZ4", "NVCOMP_ZSTD", "LSHF", };
 
   public static String name(int e) { return names[e - COPY]; }
 }
