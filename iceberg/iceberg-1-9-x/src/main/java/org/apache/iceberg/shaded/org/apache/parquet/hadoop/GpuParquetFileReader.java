@@ -18,6 +18,7 @@ package org.apache.iceberg.shaded.org.apache.parquet.hadoop;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -55,6 +56,7 @@ import org.apache.iceberg.shaded.org.apache.parquet.internal.column.columnindex.
 import org.apache.iceberg.shaded.org.apache.parquet.internal.filter2.columnindex.ColumnIndexStore;
 import org.apache.iceberg.shaded.org.apache.parquet.internal.filter2.columnindex.RowRanges;
 import org.apache.iceberg.shaded.org.apache.parquet.io.InputFile;
+import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
 import org.apache.iceberg.shaded.org.apache.parquet.io.SeekableInputStream;
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType;
 import org.apache.iceberg.shaded.org.apache.parquet.schema.Type;
@@ -66,11 +68,12 @@ import org.apache.iceberg.shaded.org.apache.parquet.util.AutoCloseables;
  * This package gives access to Parquet's dictionary hook and its allocator-owned page cache.
  */
 public class GpuParquetFileReader extends ParquetFileReader {
+  private static final Field FOOTER_FIELD = footerField();
+
   private final IcebergInputFile inputFile;
   private final Path filePath;
   private final ParquetReadOptions options;
-  private final ParquetMetadata cachedFooter;
-  private final FileMetaData fileMetadata;
+  private final scala.collection.immutable.Map<String, GpuMetric> metrics;
   private final GpuParquetBloomReadAhead bloomReadAhead;
   private final Map<Long, GpuParquetRowGroupMetadata> groups = new HashMap<>();
   private final Map<GpuParquetColumnKey, BlockMetaData> blocksByColumn = new HashMap<>();
@@ -84,22 +87,32 @@ public class GpuParquetFileReader extends ParquetFileReader {
       IcebergInputFile inputFile,
       Path filePath,
       ParquetReadOptions options,
+      scala.collection.immutable.Map<String, GpuMetric> metrics,
       InputFile footerFile,
       SeekableInputStream footerStream) throws IOException {
     super(footerFile, footerOptions(options), footerStream);
     this.inputFile = inputFile;
     this.filePath = filePath;
     this.options = options;
-    // The parent receives only FileCache/readTail bytes through an in-memory InputFile.
-    // Its constructor has already parsed and cached them; this accessor performs no I/O.
-    cachedFooter = super.getFooter();
-    fileMetadata = cachedFooter.getFileMetaData();
-    selectedBlocks = cachedFooter.getBlocks();
+    this.metrics = metrics;
+    ParquetMetadata footer = getFooter();
+    selectedBlocks = footer.getBlocks();
     bloomReadAhead = new GpuParquetBloomReadAhead(this::getFileLength);
-    for (BlockMetaData block : cachedFooter.getBlocks()) {
+    for (BlockMetaData block : footer.getBlocks()) {
       for (ColumnChunkMetaData column : block.getColumns()) {
         blocksByColumn.put(new GpuParquetColumnKey(column), block);
       }
+    }
+  }
+
+  private static Field footerField() {
+    try {
+      // Parquet exposes no accessor for its cache without also allowing a native stream read.
+      Field field = ParquetFileReader.class.getDeclaredField("footer");
+      field.setAccessible(true);
+      return field;
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException("Cannot access ParquetFileReader.footer", e);
     }
   }
 
@@ -156,15 +169,33 @@ public class GpuParquetFileReader extends ParquetFileReader {
     }
   }
 
-  /** Returns the parsed cache-backed footer; never opens or reads the source file. */
+  /** Uses the parent's parsed-footer cache and fills it through FileCache/readTail on a miss. */
   @Override
   public ParquetMetadata getFooter() {
-    return cachedFooter;
+    try {
+      ParquetMetadata footer = (ParquetMetadata) FOOTER_FIELD.get(this);
+      if (footer == null) {
+        checkOpen();
+        try (HostMemoryBuffer buffer = ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
+            () -> ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) {
+          InputFile file = ToIcebergShaded.shade(new HMBInputFile(buffer));
+          try (SeekableInputStream stream = file.newStream()) {
+            footer = ParquetFileReader.readFooter(file, options, stream);
+          }
+        }
+        FOOTER_FIELD.set(this, footer);
+      }
+      return footer;
+    } catch (IllegalAccessException e) {
+      throw new IllegalStateException("Cannot access ParquetFileReader.footer", e);
+    } catch (IOException e) {
+      throw new ParquetDecodingException("Unable to read file footer for " + inputFile.path(), e);
+    }
   }
 
   @Override
   public FileMetaData getFileMetaData() {
-    return fileMetadata;
+    return getFooter().getFileMetaData();
   }
 
   @Override
@@ -221,7 +252,8 @@ public class GpuParquetFileReader extends ParquetFileReader {
   }
 
   private void filterBlocks() throws IOException {
-    if (fileMetadata.getEncryptionType() != EncryptionType.UNENCRYPTED) {
+    ParquetMetadata footer = getFooter();
+    if (footer.getFileMetaData().getEncryptionType() != EncryptionType.UNENCRYPTED) {
       throw new UnsupportedOperationException("GPU Iceberg does not support encrypted Parquet");
     }
     if (FilterCompat.isFilteringRequired(options.getRecordFilter())) {
@@ -236,7 +268,7 @@ public class GpuParquetFileReader extends ParquetFileReader {
         levels.add(FilterLevel.BLOOMFILTER);
       }
       List<BlockMetaData> selected = new ArrayList<>();
-      for (BlockMetaData block : cachedFooter.getBlocks()) {
+      for (BlockMetaData block : footer.getBlocks()) {
         try {
           selected.addAll(RowGroupFilter.filterRowGroups(levels, options.getRecordFilter(),
               Collections.singletonList(block), this));
@@ -351,7 +383,7 @@ public class GpuParquetFileReader extends ParquetFileReader {
         InputFile file = ToIcebergShaded.shade(new HMBInputFile(buffer));
         SeekableInputStream stream = file.newStream();
         try {
-          reader = new GpuParquetFileReader(inputFile, filePath, options, file, stream);
+          reader = new GpuParquetFileReader(inputFile, filePath, options, metrics, file, stream);
         } catch (Throwable failure) {
           try (SeekableInputStream failedStream = stream) {
             throw failure;

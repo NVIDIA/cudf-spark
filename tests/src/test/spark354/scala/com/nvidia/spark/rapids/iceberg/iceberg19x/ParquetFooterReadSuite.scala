@@ -51,6 +51,7 @@ import org.apache.iceberg.shaded.org.apache.parquet.format.{FileMetaData => Form
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{GpuParquetFileReader, ParquetFileReader}
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.example.ExampleParquetWriter
+import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageTypeParser
 import org.apache.iceberg.shaded.org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.iceberg.types.Types
@@ -371,6 +372,83 @@ class ParquetFooterReadSuite
   private def awaitCachedFooter(input: IcebergInputFile): Unit = {
     eventually(timeout(Span(30, Seconds))) {
       withResource(FileCache.get.getFooter(input)) { _.isDefined shouldBe true }
+    }
+  }
+
+  private val parentFooter = {
+    val field = classOf[ParquetFileReader].getDeclaredField("footer")
+    field.setAccessible(true)
+    field
+  }
+
+  test("getFooter repopulates the parent cache through FileCache") {
+    val input = new MemoryFile(parquetBytes)
+    input.failOpen = true
+    input.failBodyRead = true
+    val hits = new LocalGpuMetric
+    val misses = new LocalGpuMetric
+    val metrics: Map[String, GpuMetric] = Map(
+      GpuMetric.FILECACHE_FOOTER_HITS -> hits, GpuMetric.FILECACHE_FOOTER_MISSES -> misses)
+    withResource(GpuParquetIO.openReader(input, new Path(input.path()),
+        ParquetReadOptions.builder().build(), metrics)) { reader =>
+      val original = reader.getFooter
+      (parentFooter.get(reader) eq original) shouldBe true
+      awaitCachedFooter(input)
+      val tailReads = input.tailReads
+      input.failTailRead = true
+      input.failVectorRead = true
+      parentFooter.set(reader, null)
+
+      val reloaded = reader.getFooter
+      (parentFooter.get(reader) eq reloaded) shouldBe true
+      reloaded.getBlocks.asScala.map(b => (b.getStartingPos, b.getRowCount)) shouldBe
+        original.getBlocks.asScala.map(b => (b.getStartingPos, b.getRowCount))
+      reloaded.getFileMetaData.getSchema shouldBe original.getFileMetaData.getSchema
+      (reader.getFileMetaData eq reloaded.getFileMetaData) shouldBe true
+      (0 until 5).foreach { _ => (reader.getFooter eq reloaded) shouldBe true }
+      hits.value shouldBe 1L
+      misses.value shouldBe 1L
+      input.tailReads shouldBe tailReads
+      input.vectorReads shouldBe empty
+      input.opens shouldBe 0
+      input.bodyReads shouldBe 0
+    }
+  }
+
+  test("failed getFooter tail reads leave the parent cache empty and can be retried") {
+    val fixture = Paths.get(getClass.getResource("/disorder-read-schema.parquet").toURI)
+    val input = new MemoryFile(Files.readAllBytes(fixture))
+    input.failOpen = true
+    input.failBodyRead = true
+    input.failVectorRead = true
+    // Reserve the cache entry so these loads exercise misses without asynchronous population.
+    val cacheToken = FileCache.get.startFooterCache(input).get
+    try {
+      withResource(GpuParquetIO.openReader(input, new Path(input.path()),
+          ParquetReadOptions.builder().build(), Map.empty)) { reader =>
+        val original = reader.getFooter
+        parentFooter.set(reader, null)
+        input.failTailRead = true
+        intercept[ParquetDecodingException] {
+          reader.getFooter
+        }.getCause.getMessage shouldBe "tail read failed"
+        parentFooter.get(reader) shouldBe null
+
+        input.failTailRead = false
+        val reloaded = reader.getFooter
+        (parentFooter.get(reader) eq reloaded) shouldBe true
+        reloaded.getFileMetaData.getSchema shouldBe original.getFileMetaData.getSchema
+        (reader.getFileMetaData eq reloaded.getFileMetaData) shouldBe true
+        input.tailReads shouldBe 3
+        (reader.getFooter eq reloaded) shouldBe true
+        input.tailReads shouldBe 3
+        all(input.tailBuffers.map(_.getRefCount)) shouldBe 0
+        input.vectorReads shouldBe empty
+        input.opens shouldBe 0
+        input.bodyReads shouldBe 0
+      }
+    } finally {
+      cacheToken.cancel()
     }
   }
 
