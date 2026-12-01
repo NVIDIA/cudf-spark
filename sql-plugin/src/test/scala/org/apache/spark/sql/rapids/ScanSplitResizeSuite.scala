@@ -27,7 +27,10 @@ import org.apache.hadoop.fs.Path
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.connector.read.PartitionReaderFactory
 import org.apache.spark.sql.execution.datasources.{FilePartition, InMemoryFileIndex}
+import org.apache.spark.sql.execution.datasources.v2.FileScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
 import org.apache.spark.sql.execution.rapids.shims.FilePartitionShims
 import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
@@ -39,16 +42,25 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  */
 class ScanSplitResizeSuite extends AnyFunSuite {
 
-  /** A Spark Parquet scan whose partitions come from our override. */
-  private class HistoryParquetScan(
-      spark: SparkSession, index: InMemoryFileIndex, schema: StructType,
-      readPartitions: StructType = StructType(Nil))
-    extends ParquetScan(spark, spark.sessionState.newHadoopConf(), index, schema, schema,
-      readPartitions, Array.empty, CaseInsensitiveStringMap.empty())
-      with HistorySizedFileScan
+  /** A test file scan whose partitions come from our override. */
+  private class HistoryFileScan(
+      override val sparkSession: SparkSession,
+      override val fileIndex: InMemoryFileIndex,
+      override val dataSchema: StructType,
+      override val readPartitionSchema: StructType = StructType(Nil))
+    extends FileScan with HistorySizedFileScan {
+    override val readDataSchema: StructType = dataSchema
+    override val partitionFilters: Seq[Expression] = Seq.empty
+    override val dataFilters: Seq[Expression] = Seq.empty
+
+    override def isSplitable(path: Path): Boolean = true
+
+    override def createReaderFactory(): PartitionReaderFactory =
+      throw new UnsupportedOperationException("not used by planning tests")
+  }
 
   /** Each partition's index and files as (path, start, length, partition values). */
-  private def plan(scan: ParquetScan, partitionColumns: StructType = StructType(Nil))
+  private def plan(scan: FileScan, partitionColumns: StructType = StructType(Nil))
     : Seq[(Int, Seq[(String, Long, Long, Seq[Any])])] =
     scan.planInputPartitions().toSeq.map { p =>
       val fp = p.asInstanceOf[FilePartition]
@@ -91,7 +103,7 @@ class ScanSplitResizeSuite extends AnyFunSuite {
         HistoryPolicy(Duration.ofMillis(100), Duration.ofSeconds(5)))
       try {
         val sparkPlan = plan(newSparkScan(spark, out, schema))
-        val ours = plan(new HistoryParquetScan(spark, newIndex(spark, out), schema))
+        val ours = plan(new HistoryFileScan(spark, newIndex(spark, out), schema))
         assert(sparkPlan.size > 3, "files must be cut into several partitions")
         assert(ours == sparkPlan)
       } finally {
@@ -104,7 +116,7 @@ class ScanSplitResizeSuite extends AnyFunSuite {
   test("with history off the partitions are Spark's own") {
     withScans() { (spark, out, schema) =>
       assert(!ScanSplitHeuristic.instance.isEnabled)
-      assert(plan(new HistoryParquetScan(spark, newIndex(spark, out), schema)) ==
+      assert(plan(new HistoryFileScan(spark, newIndex(spark, out), schema)) ==
         plan(newSparkScan(spark, out, schema)))
     }
   }
@@ -124,7 +136,7 @@ class ScanSplitResizeSuite extends AnyFunSuite {
       try {
         // One column, and two in the opposite order to the table's own.
         Seq(StructType(Seq(a)), StructType(Seq(b, a))).foreach { read =>
-          val ours = plan(new HistoryParquetScan(spark, newIndex(spark, table), data, read), read)
+          val ours = plan(new HistoryFileScan(spark, newIndex(spark, table), data, read), read)
           val sparkPlan = plan(newSparkScan(spark, table, data, read), read)
           assert(sparkPlan.flatMap(_._2).map(_._4).toSet.size > 1, "values must differ by file")
           assert(ours == sparkPlan, s"read columns ${read.fieldNames.mkString(",")}")
@@ -151,7 +163,7 @@ class ScanSplitResizeSuite extends AnyFunSuite {
         HistoryPolicy(Duration.ofMillis(100), Duration.ofSeconds(5)))
       try {
         val sparkPlan = plan(newSparkScan(spark, out, schema))
-        val ours = plan(new HistoryParquetScan(spark, index, schema))
+        val ours = plan(new HistoryFileScan(spark, index, schema))
         val chunks = ours.flatMap(_._2)
         assert(chunks.nonEmpty && chunks.forall(_._3 <= 107L), "chunks are at most the split")
         assert(chunks.map(_._3).sum == sparkPlan.flatMap(_._2).map(_._3).sum, "all bytes planned")
