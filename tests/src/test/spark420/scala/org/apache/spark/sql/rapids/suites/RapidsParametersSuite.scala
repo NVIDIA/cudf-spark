@@ -35,6 +35,13 @@ class RapidsParametersSuite extends ParametersSuite with RapidsSQLTestsTrait {
             "legacy mode - named parameters in INSERT" |
             "legacy mode - positional parameters in INSERT" =>
           Seq("DataWritingCommandExec", "WriteFilesExec")
+        // These regressions check named/positional parameter binding into DEFAULT metadata,
+        // not native GPU default-value reads. Keep the original DDL, INSERT and value checks;
+        // permit the CPU Parquet scan and its columnar-to-row boundary until #9766 is supported.
+        case "SPARK-44680: parameters in DEFAULT work" |
+            "named parameters in DEFAULT expressions" |
+            "positional parameters in DEFAULT expressions" =>
+          Seq("ColumnarToRowExec", "FileSourceScanExec")
         // Spark drives recursive iteration on the CPU; its child SQL queries remain checked.
         case "SPARK-50892: parameterized identifier in outer query referencing a recursive CTE" |
             "SPARK-50892: parameterized identifier inside a recursive CTE" =>

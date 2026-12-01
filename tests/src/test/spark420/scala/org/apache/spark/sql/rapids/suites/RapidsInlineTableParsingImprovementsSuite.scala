@@ -19,8 +19,33 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
+import org.scalactic.source.Position
+import org.scalatest.Tag
+
 import org.apache.spark.sql.InlineTableParsingImprovementsSuite
 import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsInlineTableParsingImprovementsSuite
-  extends InlineTableParsingImprovementsSuite with RapidsSQLTestsTrait
+  extends InlineTableParsingImprovementsSuite with RapidsSQLTestsTrait {
+
+  override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit
+      pos: Position): Unit = {
+    super.test(testName, testTags: _*) {
+      testName match {
+        case "Insert Into Values optimization - Basic literals." |
+            "Insert Into Values optimization - Basic literals & expressions." |
+            "Insert Into Values with defaults." =>
+          // These tests check eager parsing and equivalent INSERT results in both modes.
+          // Keep their CHAR/VARCHAR/default-valued fixture and all original assertions.
+          // CPU CHAR/VARCHAR checks (#8324, #11233) and default-sensitive scans (#9766)
+          // preserve that contract; other query operators remain under strict validation.
+          val key = "spark.rapids.sql.test.allowedNonGpu"
+          val cpuExecs = Seq("ProjectExec", "ColumnarToRowExec", "FileSourceScanExec")
+          withSQLConf(key -> (spark.conf.get(key).split(",").toSeq ++ cpuExecs).mkString(",")) {
+            testFun
+          }
+        case _ => testFun
+      }
+    }
+  }
+}
