@@ -52,7 +52,9 @@ class DeferredShuffleAdmissionSuite extends AnyFunSuite with BeforeAndAfterEach 
       gate: Option[CountDownLatch] = None, entered: Option[CountDownLatch] = None,
       fetchFailure: Option[IOException] = None, headerFailure: Option[IOException] = None,
       beforeFetch: Int => Unit = _ => (), beforeHeader: Int => Unit = _ => (),
-      metrics: Map[String, SQLMetric] = Map.empty)
+      metrics: Map[String, SQLMetric] = Map.empty,
+      closeFailure: Int => Option[IOException] = _ => None,
+      batchCloseFailure: Option[IOException] = None)
       extends AutoCloseable {
     val context = TaskContext.empty()
     private val dependency = mock(classOf[GpuShuffleDependency[Int, Int, Int]])
@@ -70,10 +72,14 @@ class DeferredShuffleAdmissionSuite extends AnyFunSuite with BeforeAndAfterEach 
     val closed = new AtomicInteger
     val workerFinished = new CountDownLatch(1)
     val openStreams = new AtomicInteger
-    val streams = counts.map(_ => new ByteArrayInputStream(Array.emptyByteArray) {
+    val streams = counts.indices.map(index => new ByteArrayInputStream(Array.emptyByteArray) {
       private var closed = false
       override def close(): Unit = synchronized {
-        if (!closed) { closed = true; openStreams.decrementAndGet() }
+        if (!closed) {
+          closed = true
+          openStreams.decrementAndGet()
+          closeFailure(index).foreach(throw _)
+        }
       }
     })
     @volatile private var fetched = 0
@@ -128,6 +134,7 @@ class DeferredShuffleAdmissionSuite extends AnyFunSuite with BeforeAndAfterEach 
               super.close()
               closed.incrementAndGet()
               workerFinished.countDown()
+              batchCloseFailure.foreach(throw _)
             }
           }
           (key, batch)
@@ -210,6 +217,31 @@ class DeferredShuffleAdmissionSuite extends AnyFunSuite with BeforeAndAfterEach 
       f.close()
       assert(f.open == 0)
       assert(f.initialized.get() == 2)
+    }
+  }
+
+  for (reserveBudget <- Seq(false, true)) {
+    test(s"raw input close failure does not skip remaining cleanup: paused=$reserveBudget") {
+      val failure = new IOException("raw input close failed")
+      val batchFailure = new IOException("batch close failed")
+      val f = new Fixture(Seq.fill(80)(1), limit = 128L,
+        closeFailure = index => if (index == 2) Some(failure) else None,
+        batchCloseFailure = Some(batchFailure))
+      def checkCleanup(): Unit = {
+        f.prime()
+        f.awaitWorkers()
+        assert(f.initialized.get() == 2)
+        val error = intercept[Exception] { f.close() }
+        assert(error.getMessage.contains(failure.getMessage))
+        assert(f.iterator.workerFuturesForTesting.isEmpty)
+        assert(f.queued == 0)
+        assert(f.open == 0)
+        assert(f.created.get() == f.closed.get())
+        if (!reserveBudget) assert(failure.getSuppressed.contains(batchFailure))
+      }
+      if (reserveBudget) f.withReservedBudget(128L) { checkCleanup() }
+      else checkCleanup()
+      assert(f.reserved == 0)
     }
   }
 

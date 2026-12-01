@@ -1414,8 +1414,19 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         unclaimedInputs.clear()
         inputs
       }
+      var cleanupFailure: Option[Throwable] = None
+      def attemptCleanup(body: => Unit): Unit = {
+        try body catch {
+          case t: Throwable =>
+            cleanupFailure match {
+              case Some(first) => if (t ne first) first.addSuppressed(t)
+              case None => cleanupFailure = Some(t)
+            }
+        }
+      }
       pendingInputs.clear()
-      inputsToClose.safeClose()
+      // A close failure must not skip cleanup of independently owned resources.
+      attemptCleanup { inputsToClose.safeClose() }
       // Interrupt work where possible; serializer completion also closes its streams.
       val futuresAndCancellations = futures.map { f =>
         val didCancel = try { f.cancel(true) } catch { case _: Exception => false }
@@ -1425,11 +1436,10 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       // if we weren't able to cancel, we are going to make a best attempt at getting the future
       // and we are going to close it. The timeout is to prevent an (unlikely) infinite wait.
       // If we do timeout then this handler is going to throw.
-      var failedFuture: Option[Throwable] = None
       futuresAndCancellations
         .filter { case (_, didCancel) => !didCancel }
         .foreach { case (future, _) =>
-          try {
+          attemptCleanup {
             // this could either be a successful future, or it finished with exception
             // the case when it will fail with exception is when the underlying stream is closed
             // as part of the shutdown process of the task.
@@ -1446,14 +1456,6 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             }
             // Keep close failures separate from exceptions returned by a failed worker.
             pending.foreach(_.close())
-          } catch {
-            case t: Throwable =>
-              // this is going to capture the first exception and not worry about others
-              // because we probably don't want to spam the UI or log with an exception per
-              // block we are fetching
-              if (failedFuture.isEmpty) {
-                failedFuture = Some(t)
-              }
           }
         }
       futures.clear()
@@ -1461,33 +1463,23 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       // Publication is disabled, including for workers still returning from decode.
       // Results published before the stop flag are owned by this cleanup.
       queued.forEach {
-        case (_, cb: ColumnarBatch) => cb.close()
+        case (_, cb: ColumnarBatch) => attemptCleanup { cb.close() }
       }
       queued.clear()
 
       // close any materialized BlockState objects that are holding onto netty buffers or
       // file descriptors
-      pendingIts.safeClose()
+      attemptCleanup { pendingIts.safeClose() }
       pendingIts.clear()
-      try {
+      attemptCleanup {
         if (fallbackIter != null) {
           fallbackIter.close()
         }
-      } catch {
-        case t: Throwable =>
-          if (failedFuture.isEmpty) {
-            failedFuture = Some(t)
-          } else {
-            failedFuture.get.addSuppressed(t)
-          }
-      } finally {
-        // Cancellation does not join workers. Capture diagnostics available now; late worker
-        // updates remain private counters and must not mutate a completed task's SQL metrics.
-        mergeWorkerMetrics()
-        failedFuture.foreach { e =>
-          throw e
-        }
       }
+      // Cancellation does not join workers. Capture diagnostics available now; late worker
+      // updates remain private counters and must not mutate a completed task's SQL metrics.
+      attemptCleanup { mergeWorkerMetrics() }
+      cleanupFailure.foreach(throw _)
     }
 
     override def hasNext: Boolean = {
