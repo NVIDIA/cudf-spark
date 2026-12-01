@@ -39,22 +39,13 @@ import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPage;
-import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPageReadStore;
-import org.apache.iceberg.shaded.org.apache.parquet.column.page.PageReadStore;
 import org.apache.iceberg.shaded.org.apache.parquet.column.values.bloomfilter.BloomFilter;
-import org.apache.iceberg.shaded.org.apache.parquet.filter2.compat.FilterCompat;
-import org.apache.iceberg.shaded.org.apache.parquet.filter2.compat.RowGroupFilter;
-import org.apache.iceberg.shaded.org.apache.parquet.filter2.compat.RowGroupFilter.FilterLevel;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.FileMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.FileMetaData.EncryptionType;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ParquetMetadata;
-import org.apache.iceberg.shaded.org.apache.parquet.internal.column.columnindex.ColumnIndex;
-import org.apache.iceberg.shaded.org.apache.parquet.internal.column.columnindex.OffsetIndex;
-import org.apache.iceberg.shaded.org.apache.parquet.internal.filter2.columnindex.ColumnIndexStore;
-import org.apache.iceberg.shaded.org.apache.parquet.internal.filter2.columnindex.RowRanges;
 import org.apache.iceberg.shaded.org.apache.parquet.io.InputFile;
 import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
 import org.apache.iceberg.shaded.org.apache.parquet.io.SeekableInputStream;
@@ -71,13 +62,11 @@ public class GpuParquetFileReader extends ParquetFileReader {
   private static final Field FOOTER_FIELD = footerField();
 
   private final IcebergInputFile inputFile;
-  private final Path filePath;
   private final ParquetReadOptions options;
   private final scala.collection.immutable.Map<String, GpuMetric> metrics;
   private final GpuParquetBloomReadAhead bloomReadAhead;
   private final Map<Long, GpuParquetRowGroupMetadata> groups = new HashMap<>();
   private final Map<GpuParquetColumnKey, BlockMetaData> blocksByColumn = new HashMap<>();
-  private List<BlockMetaData> selectedBlocks;
   private Set<ColumnPath> predicateColumns = Collections.emptySet();
   private boolean closed;
   private boolean fileLengthLoaded;
@@ -85,24 +74,16 @@ public class GpuParquetFileReader extends ParquetFileReader {
 
   private GpuParquetFileReader(
       IcebergInputFile inputFile,
-      Path filePath,
       ParquetReadOptions options,
       scala.collection.immutable.Map<String, GpuMetric> metrics,
       InputFile footerFile,
       SeekableInputStream footerStream) throws IOException {
-    super(footerFile, footerOptions(options), footerStream);
+    // GPU reader options contain split bounds; Iceberg predicates run after construction.
+    super(footerFile, options, footerStream);
     this.inputFile = inputFile;
-    this.filePath = filePath;
     this.options = options;
     this.metrics = metrics;
-    ParquetMetadata footer = getFooter();
-    selectedBlocks = footer.getBlocks();
     bloomReadAhead = new GpuParquetBloomReadAhead(this::getFileLength);
-    for (BlockMetaData block : footer.getBlocks()) {
-      for (ColumnChunkMetaData column : block.getColumns()) {
-        blocksByColumn.put(new GpuParquetColumnKey(column), block);
-      }
-    }
   }
 
   private static Field footerField() {
@@ -140,6 +121,15 @@ public class GpuParquetFileReader extends ParquetFileReader {
   }
 
   private GpuParquetRowGroupMetadata group(ColumnChunkMetaData column) {
+    checkOpen();
+    // Statistics-only filtering needs no column index. Build it on the first metadata read.
+    if (blocksByColumn.isEmpty()) {
+      for (BlockMetaData candidate : getRowGroups()) {
+        for (ColumnChunkMetaData entry : candidate.getColumns()) {
+          blocksByColumn.put(new GpuParquetColumnKey(entry), candidate);
+        }
+      }
+    }
     BlockMetaData block = blocksByColumn.get(new GpuParquetColumnKey(column));
     if (block == null) {
       throw new IllegalArgumentException("Column " + column.getPath() + " is not in this reader");
@@ -169,7 +159,7 @@ public class GpuParquetFileReader extends ParquetFileReader {
     }
   }
 
-  /** Uses the parent's parsed-footer cache and fills it through FileCache/readTail on a miss. */
+  /** Supplies file-global row positions and schema metadata from the parent's footer cache. */
   @Override
   public ParquetMetadata getFooter() {
     try {
@@ -177,7 +167,8 @@ public class GpuParquetFileReader extends ParquetFileReader {
       if (footer == null) {
         checkOpen();
         try (HostMemoryBuffer buffer = ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-            () -> ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) {
+            () -> ParquetFooterUtils.readFooterBufferFromInputFile(
+                inputFile, new Path(inputFile.path())))) {
           InputFile file = ToIcebergShaded.shade(new HMBInputFile(buffer));
           try (SeekableInputStream stream = file.newStream()) {
             footer = ParquetFileReader.readFooter(file, options, stream);
@@ -193,162 +184,37 @@ public class GpuParquetFileReader extends ParquetFileReader {
     }
   }
 
+  /** Called by GpuIcebergParquetReader.filterParquetBlocks for schema projection. */
   @Override
   public FileMetaData getFileMetaData() {
     return getFooter().getFileMetaData();
   }
 
-  @Override
-  public List<BlockMetaData> getRowGroups() {
-    return selectedBlocks;
-  }
-
-  @Override
-  public long getRecordCount() {
-    return selectedBlocks.stream().mapToLong(BlockMetaData::getRowCount).sum();
-  }
-
-  @Override
-  public String getFile() {
-    return inputFile.path();
-  }
-
-  @Deprecated
-  @Override
-  public Path getPath() {
-    return filePath;
-  }
-
+  /** Called by ParquetReadUtils.rowGroupFilter before Iceberg dictionary pruning. */
   @Override
   public DictionaryPageReader getDictionaryReader(BlockMetaData block) {
     return group(block).dictionaryReader();
   }
 
+  /** Parquet's DictionaryPageReader calls this hook on a decoded-cache miss. */
   @Override
-  public DictionaryPageReader getDictionaryReader(int index) {
-    return index < 0 || index >= selectedBlocks.size() ? null :
-        getDictionaryReader(selectedBlocks.get(index));
-  }
-
-  @Override
-  public DictionaryPage readDictionary(ColumnChunkMetaData column) throws IOException {
+  DictionaryPage readDictionary(ColumnChunkMetaData column) throws IOException {
     return group(column).readDictionary(column);
   }
 
+  /** Called by ParquetReadUtils.rowGroupFilter before Iceberg bloom pruning. */
   @Override
   public BloomFilterReader getBloomFilterDataReader(BlockMetaData block) {
     return group(block).bloomReader();
   }
 
-  @Override
-  public BloomFilterReader getBloomFilterDataReader(int index) {
-    return index < 0 || index >= selectedBlocks.size() ? null :
-        getBloomFilterDataReader(selectedBlocks.get(index));
-  }
-
+  /** Parquet's BloomFilterReader calls this hook on a decoded-cache miss. */
   @Override
   public BloomFilter readBloomFilter(ColumnChunkMetaData column) throws IOException {
     return group(column).readBloomFilter(column);
   }
 
-  private void filterBlocks() throws IOException {
-    ParquetMetadata footer = getFooter();
-    if (footer.getFileMetaData().getEncryptionType() != EncryptionType.UNENCRYPTED) {
-      throw new UnsupportedOperationException("GPU Iceberg does not support encrypted Parquet");
-    }
-    if (FilterCompat.isFilteringRequired(options.getRecordFilter())) {
-      List<FilterLevel> levels = new ArrayList<>();
-      if (options.useStatsFilter()) {
-        levels.add(FilterLevel.STATISTICS);
-      }
-      if (options.useDictionaryFilter()) {
-        levels.add(FilterLevel.DICTIONARY);
-      }
-      if (options.useBloomFilter()) {
-        levels.add(FilterLevel.BLOOMFILTER);
-      }
-      List<BlockMetaData> selected = new ArrayList<>();
-      for (BlockMetaData block : footer.getBlocks()) {
-        try {
-          selected.addAll(RowGroupFilter.filterRowGroups(levels, options.getRecordFilter(),
-              Collections.singletonList(block), this));
-        } finally {
-          releaseRowGroup(block);
-        }
-      }
-      selectedBlocks = selected;
-    }
-  }
-
-  // The superclass stream contains only footer bytes, so data/index APIs must not use it.
-  private UnsupportedOperationException unsupported() {
-    return new UnsupportedOperationException("GPU ParquetFileReader reads pruning metadata only");
-  }
-
-  @Override
-  public PageReadStore readRowGroup(int index) {
-    throw unsupported();
-  }
-
-  @Override
-  public PageReadStore readNextRowGroup() {
-    throw unsupported();
-  }
-
-  @Override
-  public PageReadStore readFilteredRowGroup(int index) {
-    throw unsupported();
-  }
-
-  @Override
-  public ColumnChunkPageReadStore readFilteredRowGroup(int index, RowRanges ranges) {
-    throw unsupported();
-  }
-
-  @Override
-  public PageReadStore readNextFilteredRowGroup() {
-    throw unsupported();
-  }
-
-  @Override
-  public ColumnIndex readColumnIndex(ColumnChunkMetaData column) {
-    throw unsupported();
-  }
-
-  @Override
-  public OffsetIndex readOffsetIndex(ColumnChunkMetaData column) {
-    throw unsupported();
-  }
-
-  @Override
-  public ColumnIndexStore getColumnIndexStore(int index) {
-    throw unsupported();
-  }
-
-  @Override
-  public void appendTo(ParquetFileWriter writer) {
-    throw unsupported();
-  }
-
-  @Override
-  public boolean skipNextRowGroup() {
-    throw unsupported();
-  }
-
-  @Override
-  public DictionaryPageReadStore getNextDictionaryReader() {
-    throw unsupported();
-  }
-
-  @Override
-  public long getFilteredRecordCount() {
-    if (options.useColumnIndexFilter() &&
-        FilterCompat.isFilteringRequired(options.getRecordFilter())) {
-      throw unsupported();
-    }
-    return getRecordCount();
-  }
-
+  /** The GPU reader's withResource scope closes outstanding metadata and native resources. */
   @Override
   public void close() throws IOException {
     if (!closed) {
@@ -364,14 +230,8 @@ public class GpuParquetFileReader extends ParquetFileReader {
     }
   }
 
-  // A constructor must not invoke the subclass's pruning methods before its fields exist.
-  private static ParquetReadOptions footerOptions(ParquetReadOptions options) {
-    return ParquetReadOptions.builder().copy(options).withRecordFilter(FilterCompat.NOOP).build();
-  }
-
   public static ParquetFileReader openReader(
       IcebergInputFile inputFile,
-      Path filePath,
       ParquetReadOptions options,
       scala.collection.immutable.Map<String, GpuMetric> metrics) throws IOException {
     GpuParquetFileReader reader = null;
@@ -379,18 +239,21 @@ public class GpuParquetFileReader extends ParquetFileReader {
       // The footer buffer is needed only while the parent parses its in-memory contents.
       // The shared cache keeps its own entry; this reader needs only the parsed metadata.
       try (HostMemoryBuffer buffer = ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-          () -> ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) {
+          () -> ParquetFooterUtils.readFooterBufferFromInputFile(
+              inputFile, new Path(inputFile.path())))) {
         InputFile file = ToIcebergShaded.shade(new HMBInputFile(buffer));
         SeekableInputStream stream = file.newStream();
         try {
-          reader = new GpuParquetFileReader(inputFile, filePath, options, metrics, file, stream);
+          reader = new GpuParquetFileReader(inputFile, options, metrics, file, stream);
         } catch (Throwable failure) {
           try (SeekableInputStream failedStream = stream) {
             throw failure;
           }
         }
       }
-      reader.filterBlocks();
+      if (reader.getFileMetaData().getEncryptionType() != EncryptionType.UNENCRYPTED) {
+        throw new UnsupportedOperationException("GPU Iceberg does not support encrypted Parquet");
+      }
       return reader;
     } catch (Throwable failure) {
       if (reader == null) {

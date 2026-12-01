@@ -45,15 +45,12 @@ import org.apache.iceberg.shaded.org.apache.parquet.bytes.ByteBufferAllocator
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPageReadStore
 import org.apache.iceberg.shaded.org.apache.parquet.compression.CompressionCodecFactory
 import org.apache.iceberg.shaded.org.apache.parquet.example.data.simple.SimpleGroupFactory
-import org.apache.iceberg.shaded.org.apache.parquet.filter2.compat.FilterCompat
-import org.apache.iceberg.shaded.org.apache.parquet.filter2.predicate.FilterApi
 import org.apache.iceberg.shaded.org.apache.parquet.format.{FileMetaData => FormatFileMetaData, Util}
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{GpuParquetFileReader, ParquetFileReader}
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageTypeParser
-import org.apache.iceberg.shaded.org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.iceberg.types.Types
 import org.mockito.Mockito.{mock, verify}
 import org.scalatest.BeforeAndAfterAll
@@ -201,43 +198,33 @@ class ParquetFooterReadSuite
     }
   }
 
-  test("metadata reader preserves native bloom-filter pruning") {
-    val directory = Files.createTempDirectory("iceberg-footer-bloom")
-    try {
-      val path = directory.resolve("data.parquet")
-      val schema = MessageTypeParser.parseMessageType("message bloom { required int32 id; }")
-      val groups = new SimpleGroupFactory(schema)
-      withResource(ExampleParquetWriter.builder(new Path(path.toUri)).withType(schema)
-          .withDictionaryEncoding(false).withBloomFilterEnabled("id", true)
-          .withBloomFilterNDV("id", 100L).build()) { writer =>
-        (0 until 100).foreach { id => writer.write(groups.newGroup().append("id", id)) }
-      }
-      val data = Files.readAllBytes(path)
-      val fixture = org.apache.iceberg.Files.localInput(path.toFile)
-      for (value <- Seq(50, -1)) {
-        val input = new MemoryFile(data)
-        val options = ParquetReadOptions.builder()
-          .useStatsFilter(false).useDictionaryFilter(false).useBloomFilter(true)
-          .withRecordFilter(FilterCompat.get(FilterApi.eq(
-            FilterApi.intColumn("id"), Integer.valueOf(value)))).build()
-        withResource(ParquetFileReader.open(GpuParquetIO.file(fixture), options)) { expected =>
-          withResource(GpuParquetIO.openReader(
-              input, new Path(input.path()), options, Map.empty)) { actual =>
-            val block = actual.getFooter.getBlocks.get(0)
-            val column = block.getColumns.get(0)
-            column.getBloomFilterOffset should be > 0L
-            actual.getBloomFilterDataReader(block).readBloomFilter(column) should not be null
-            actual.getRowGroups.asScala.map(_.getStartingPos) shouldBe
-              expected.getRowGroups.asScala.map(_.getStartingPos)
-            actual.getRecordCount shouldBe (if (value == 50) 100L else 0L)
+  for (dictionary <- Seq(true, false)) {
+    test(s"Iceberg pruning matches the native metadata reader: dictionary=$dictionary") {
+      val data = pruningBytes(dictionary)
+      val source = new MemoryFile(data)
+      val input = new MemoryFile(data)
+      input.failOpen = true
+      input.failBodyRead = true
+      val options = ParquetReadOptions.builder().build()
+      withResource(ParquetFileReader.open(GpuParquetIO.file(source.getDelegate), options)) {
+        expected =>
+          withResource(GpuParquetIO.openReader(input, new Path(input.path()), options, Map.empty)) {
+            actual =>
+              for (value <- Seq(2, 3, -1)) {
+                val filter = Expressions.equal("id", Int.box(value))
+                val nativeFilter = ShimUtils.rowGroupFilter(expected, filterSchema,
+                  expected.getFileMetaData.getSchema, filter, true, NoopMetric)
+                val gpuFilter = ShimUtils.rowGroupFilter(actual, filterSchema,
+                  actual.getFileMetaData.getSchema, filter, true, NoopMetric)
+                val selected = actual.getRowGroups.asScala.indices.filter(gpuFilter.test)
+                selected shouldBe expected.getRowGroups.asScala.indices.filter(nativeFilter.test)
+                selected.nonEmpty shouldBe (value == 2)
+              }
           }
-        }
-        input.vectorReads should not be empty
-        input.bodyReads shouldBe 0
-        input.opens shouldBe 0
       }
-    } finally {
-      FileUtil.fullyDelete(directory.toFile)
+      input.vectorReads should not be empty
+      input.opens shouldBe 0
+      input.bodyReads shouldBe 0
     }
   }
 
@@ -253,43 +240,6 @@ class ParquetFooterReadSuite
     input.tailReads should be > 0
     input.opens shouldBe 0
     input.closes shouldBe 0
-  }
-
-  test("metadata reader preserves native dictionary pruning") {
-    val data = parquetBytes
-    val fixture = org.apache.iceberg.Files.localInput(
-      Paths.get(getClass.getResource("/file-splits.parquet").toURI).toFile)
-    val (column, present) = withResource(ParquetFileReader.open(GpuParquetIO.file(fixture))) {
-      reader =>
-        val metadata = reader.getRowGroups.asScala.flatMap(_.getColumns.asScala)
-          .find(c => c.hasDictionaryPage &&
-            c.getPrimitiveType.getPrimitiveTypeName == PrimitiveTypeName.INT32).get
-        (metadata.getPath.toDotString, metadata.getStatistics.genericGetMin.asInstanceOf[Integer])
-    }
-    for (value <- Seq(present, Integer.valueOf(Int.MinValue))) {
-      val input = new MemoryFile(data)
-      val options = ParquetReadOptions.builder()
-        .useStatsFilter(false).useDictionaryFilter(true).useBloomFilter(false)
-        .withRecordFilter(FilterCompat.get(FilterApi.eq(FilterApi.intColumn(column), value)))
-        .build()
-      withResource(ParquetFileReader.open(GpuParquetIO.file(fixture), options)) { expected =>
-        withResource(GpuParquetIO.openReader(
-            input, new Path(input.path()), options, Map.empty)) { actual =>
-          actual.getFooter.getBlocks.size() shouldBe expected.getFooter.getBlocks.size()
-          actual.getRowGroups.asScala.map(_.getStartingPos) shouldBe
-            expected.getRowGroups.asScala.map(_.getStartingPos)
-          actual.getRecordCount shouldBe expected.getRecordCount
-          if (value == present) {
-            actual.getRecordCount should be > 0L
-          } else {
-            actual.getRecordCount shouldBe 0L
-          }
-        }
-      }
-      input.vectorReads should not be empty
-      input.bodyReads shouldBe 0
-      input.opens shouldBe 0
-    }
   }
 
   test("prefetched footer preserves split filtering and dictionary contents") {
@@ -340,27 +290,19 @@ class ParquetFooterReadSuite
     }
   }
 
-  test("reader initialization releases codecs when dictionary vector reads fail") {
-    val input = new MemoryFile(parquetBytes)
-    val column = withResource(GpuParquetIO.openReader(input, new Path(input.path()),
-        ParquetReadOptions.builder().build(), Map.empty)) { reader =>
-      reader.getRowGroups.asScala.flatMap(_.getColumns.asScala)
-        .find(c => c.hasDictionaryPage &&
-          c.getPrimitiveType.getPrimitiveTypeName == PrimitiveTypeName.INT32)
-        .get.getPath.toDotString
-    }
-    input.opens shouldBe 0
-    input.closes shouldBe 0
+  test("reader releases codecs when Iceberg dictionary vector reads fail") {
+    val input = new MemoryFile(pruningBytes(dictionary = true))
+    input.failOpen = true
     input.failVectorRead = true
     val codecs = mock(classOf[CompressionCodecFactory])
-    val options = ParquetReadOptions.builder()
-      .useStatsFilter(false).useDictionaryFilter(true).useBloomFilter(false)
-      .withRecordFilter(FilterCompat.get(FilterApi.eq(
-        FilterApi.intColumn(column), Integer.valueOf(0))))
-      .withCodecFactory(codecs)
-      .build()
+    val options = ParquetReadOptions.builder().withCodecFactory(codecs).build()
     val failure = intercept[Exception] {
-      GpuParquetIO.openReader(input, new Path(input.path()), options, Map.empty)
+      withResource(GpuParquetIO.openReader(input, new Path(input.path()), options, Map.empty)) {
+        reader =>
+          val filter = ShimUtils.rowGroupFilter(reader, filterSchema,
+            reader.getFileMetaData.getSchema, Expressions.equal("id", Int.box(2)), true, NoopMetric)
+          filter.test(0)
+      }
     }
     Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null)
       .exists(_.getMessage == "vector read failed") shouldBe true
@@ -619,7 +561,7 @@ class ParquetFooterReadSuite
         reader.setFilterColumns(filterSchema, fileMeta.getSchema, predicate, true)
         val block = reader.getRowGroups.get(0)
         val dictionaries: DictionaryPageReadStore = reader.getDictionaryReader(block)
-        (reader.getDictionaryReader(0) eq dictionaries) shouldBe true
+        (reader.getDictionaryReader(block) eq dictionaries) shouldBe true
         val columns = fileMeta.getSchema.getColumns.asScala
         val first = dictionaries.readDictionaryPage(columns.head)
         first should not be null
@@ -683,7 +625,7 @@ class ParquetFooterReadSuite
       val block = reader.getRowGroups.get(0)
       val column = block.getColumns.get(0)
       val blooms = reader.getBloomFilterDataReader(block)
-      (reader.getBloomFilterDataReader(0) eq blooms) shouldBe true
+      (reader.getBloomFilterDataReader(block) eq blooms) shouldBe true
       val first = blooms.readBloomFilter(column)
       first should not be null
       val reads = input.vectorReads.size
@@ -720,7 +662,7 @@ class ParquetFooterReadSuite
       withResource(GpuParquetIO.openReader(input, new Path(input.path()),
           ParquetReadOptions.builder().build(), Map.empty)) { actual =>
         val column = actual.getFileMetaData.getSchema.getColumns.get(0)
-        val left: DictionaryPageReadStore = actual.getDictionaryReader(0)
+        val left: DictionaryPageReadStore = actual.getDictionaryReader(actual.getRowGroups.get(0))
         val right: DictionaryPageReadStore = expected.getDictionaryReader(0)
         withResource(right) { _ =>
           left.readDictionaryPage(column).getBytes.toByteArray shouldBe

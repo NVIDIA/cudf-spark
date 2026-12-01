@@ -105,7 +105,7 @@ public class ShimUtilsImpl extends Iceberg19PlusShimUtils {
             Path filePath,
             ParquetReadOptions options,
             scala.collection.immutable.Map<String, GpuMetric> metrics) throws IOException {
-        return GpuParquetFileReader.openReader(inputFile, filePath, options, metrics);
+        return GpuParquetFileReader.openReader(inputFile, options, metrics);
     }
 
     @Override
