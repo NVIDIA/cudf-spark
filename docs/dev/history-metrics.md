@@ -162,8 +162,28 @@ mean the observation was persisted, and there is no planning-facing flush or dra
 store.record(new Observation(metric, dimensions, 2.0, observationTimeMs));
 ```
 
-Both reads take a `MetricQuery`: a metric, an explicit `[from, to)` window, a limit, and how each
-named dimension must match, `DimMatch.equalTo(value)` or `DimMatch.in(values)`:
+A summary request always has an explicit `[from, to)` window. Binding every declared dimension asks
+for an exact context:
+
+```java
+SummaryRequest exact = SummaryRequest.builder(metric)
+    .bind("relation", DimValue.of("orders"))
+    .bind("format", DimValue.of("parquet"))
+    .window(windowStartMs, windowEndMs)
+    .limit(5)
+    .build();
+
+List<SummaryResponse> responses =
+    store.summarize(Collections.singletonList(exact), operationBudget);
+```
+
+Omitting a dimension makes it a deliberate equality wildcard. It is not a fuzzy or pattern match.
+Independently, `limit(0)` means all eligible rows subject to the request deadline, not an invented
+cap. Keep dimension order consistent with the declared schema. Benchmark every declared request
+shape before putting it on a planning path.
+
+`lookup` takes a batch of `MetricQuery`: a metric, an explicit `[from, to)` window, a limit, and
+how each named dimension must match, `DimMatch.equalTo(value)` or `DimMatch.in(values)`:
 
 ```java
 MetricQuery query = MetricQuery.builder(metric)
@@ -175,21 +195,18 @@ MetricQuery query = MetricQuery.builder(metric)
 
 List<Result<List<Reading>>> readings =
     store.lookup(Collections.singletonList(query), operationBudget);
-List<Result<Summary>> summaries =
-    store.summarize(Collections.singletonList(query), operationBudget);
 ```
 
-A dimension the query does not name matches any value. It is not a fuzzy or pattern match.
-`limit(n)` keeps the newest `n` matching observations; `limit(0)` keeps them all, so set a limit
-to bound a lookup. Benchmark every query shape before putting it on a planning path.
+A dimension the query does not name matches any value. `limit(n)` keeps the newest `n` matching
+observations; `limit(0)` keeps them all, so set a limit to bound a lookup.
 
 An `OK` lookup result holds the matching `Reading`s, newest first (observation time, then
 acceptance order, descending), each with its value, observation time and the values of the
-dimensions the query left open or matched with a list, so the caller can rank them itself; an
-empty list means none matched. An `OK` summary result holds the `Summary` of the same readings,
-or null if there are none. The store narrows the window to its planning-visibility age.
+dimensions the query left open or matched with more than one value; an empty list means none
+matched. The store narrows the window to its planning-visibility age. A batch of queries, one per
+preference, lets the caller take the closest that finds a reading, as the scan split does.
 
-The query belongs to the heuristic. One heuristic may use the latest matching observation while
+The request belongs to the heuristic. One heuristic may use the latest matching observation while
 another uses several observations or the entire bounded window. The store provides selection and
 summary operations; it does not impose one evidence policy on every heuristic.
 

@@ -24,10 +24,11 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference,
-  DynamicPruningExpression, EqualTo, Expression, ExprId, GreaterThan, In, InSet, IsNotNull,
+  DynamicPruningExpression, EqualTo, Expression, ExprId, GreaterThan, Hour, In, InSet, IsNotNull,
   Literal}
 import org.apache.spark.sql.execution.{InSubqueryExec, LeafExecNode, SubqueryExec}
-import org.apache.spark.sql.types.{DateType, DecimalType, LongType, StructField, StructType}
+import org.apache.spark.sql.types.{DateType, DecimalType, LongType, StructField, StructType,
+  TimestampType}
 
 /** A leaf node with the given output, built the same way on every Spark version. */
 private case class Leaf(output: Seq[Attribute]) extends LeafExecNode {
@@ -83,6 +84,13 @@ class PlanKeySuite extends AnyFunSuite {
     val columns = lineitem.fields
     assert(keyOf(Nil, schema = StructType(columns.reverse)) == keyOf(Nil), "column order")
     assert(keyOf(Nil, schema = StructType(columns.drop(1))).plan != keyOf(Nil).plan)
+  }
+
+  test("a time-zone-aware filter is keyed by its time zone") {
+    val ts = AttributeReference("ts", TimestampType)()
+    def hourIs1(zone: String): PlanKey = keyOf(Seq(EqualTo(Hour(ts, Some(zone)), Literal(1))))
+    assert(hourIs1("UTC") == hourIs1("UTC"))
+    assert(hourIs1("UTC").plan != hourIs1("America/Los_Angeles").plan)
   }
 
   /** A dynamic pruning filter; `keys` is what its broadcast produced, if it has run. */
