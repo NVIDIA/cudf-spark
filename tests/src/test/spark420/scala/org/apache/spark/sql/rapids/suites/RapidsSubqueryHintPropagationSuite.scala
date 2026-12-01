@@ -19,8 +19,28 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
+import org.scalactic.source.Position
+import org.scalatest.Tag
+
 import org.apache.spark.sql.SubqueryHintPropagationSuite
 import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsSubqueryHintPropagationSuite
-  extends SubqueryHintPropagationSuite with RapidsSQLTestsTrait
+  extends SubqueryHintPropagationSuite with RapidsSQLTestsTrait {
+
+  override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit
+      pos: Position): Unit = {
+    super.test(testName, testTags: _*) {
+      if (testName == "Correlated Exists containing join with hint") {
+        // #17163: AQE keeps the object-RDD input's shuffle on CPU. Preserve the original
+        // hint/result assertions and continue checking that the joins execute on GPU.
+        val key = "spark.rapids.sql.test.allowedNonGpu"
+        withSQLConf(key -> s"${spark.conf.get(key)},ShuffleExchangeExec,AQEShuffleReadExec") {
+          testFun
+        }
+      } else {
+        testFun
+      }
+    }
+  }
+}

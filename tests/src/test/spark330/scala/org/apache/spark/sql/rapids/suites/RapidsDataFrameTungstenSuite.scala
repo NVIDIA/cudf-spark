@@ -19,28 +19,8 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import org.scalactic.source.Position
-import org.scalatest.Tag
-
 import org.apache.spark.sql.DataFrameTungstenSuite
 import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsDataFrameTungstenSuite
-    extends DataFrameTungstenSuite with RapidsSQLTestsTrait {
-
-  override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit
-      pos: Position): Unit = {
-    super.test(testName, testTags: _*) {
-      if (testName == "access only some column of the all of columns") {
-        // Dataset.map builds the cache input using a CPU Scala closure. Keep strict GPU
-        // validation for the subsequent cache read, filter and aggregation.
-        val key = "spark.rapids.sql.test.allowedNonGpu"
-        withSQLConf(key -> s"${spark.conf.get(key)},MapElementsExec") {
-          testFun
-        }
-      } else {
-        testFun
-      }
-    }
-  }
-}
+    extends DataFrameTungstenSuite with RapidsSQLTestsTrait

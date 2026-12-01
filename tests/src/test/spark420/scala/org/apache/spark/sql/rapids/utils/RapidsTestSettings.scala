@@ -22,13 +22,12 @@ package org.apache.spark.sql.rapids.utils
 import org.apache.spark.sql.rapids.suites._
 
 class RapidsTestSettings extends BackendTestSettings {
+  override def strictGpuValidation: Boolean = true
+
   enableSuite[RapidsConditionalExpressionSuite]
   enableSuite[RapidsDataFrameTungstenSuite]
   enableSuite[RapidsDatasetUnpivotSuite]
   enableSuite[RapidsSubqueryHintPropagationSuite]
-    .exclude("Correlated Exists containing join with hint",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/17163 " +
-        "AQE materializes a row-based shuffle stage. Restore with GPU shuffle under AQE (P2)."))
   enableSuite[RapidsOptimizeExpandQuerySuite]
   enableSuite[RapidsPushDownJoinThroughUnionSuite]
   enableSuite[RapidsInlineTableParsingImprovementsSuite]

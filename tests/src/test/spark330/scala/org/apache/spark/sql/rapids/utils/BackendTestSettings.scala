@@ -30,6 +30,10 @@ import org.apache.spark.sql.rapids.utils.RapidsTestConstants.RAPIDS_TEST
 
 abstract class BackendTestSettings {
 
+  // Existing migrations include intentional CPU paths. Enable strict validation for a registry
+  // once its suites have been audited, without adding a different trait to each suite.
+  def strictGpuValidation: Boolean = false
+
   private val enabledSuites: java.util.Map[String, SuiteSettings] = new util.HashMap()
 
   protected def enableSuite[T: ClassTag]: SuiteSettings = {

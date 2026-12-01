@@ -21,11 +21,15 @@ package org.apache.spark.sql.rapids.utils
 
 import com.nvidia.spark.rapids.GpuProjectExec
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.{QueryTest, Row}
 
 /** Regression tests for the shared inherited SQL-suite adapter. */
 class RapidsSQLTestsTraitSuite extends QueryTest with RapidsSQLTestsTrait {
   override def shouldRun(testName: String): Boolean = true
+
+  // Exercise strict validation on both targets, including registries that retain legacy defaults.
+  override def sparkConf: SparkConf = super.sparkConf.set("spark.rapids.sql.test.enabled", "true")
 
   test("checkAnswer executes supported computation on the GPU") {
     assert(spark.conf.get("spark.rapids.sql.test.enabled").toBoolean)

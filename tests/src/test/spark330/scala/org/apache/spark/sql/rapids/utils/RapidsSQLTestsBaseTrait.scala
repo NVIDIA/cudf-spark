@@ -172,8 +172,9 @@ object RapidsSQLTestsBaseTrait extends Logging {
       .set("spark.sql.warehouse.dir", warehouse)
       .set("spark.sql.cache.serializer", "com.nvidia.spark.ParquetCachedBatchSerializer")
       .set("spark.rapids.sql.explain", "ALL")
-      // Fail migrated SQL tests when data processing unexpectedly falls back to the CPU.
-      .set("spark.rapids.sql.test.enabled", "true")
+      // Apply the target registry's validation policy to inherited tests and direct actions.
+      .set("spark.rapids.sql.test.enabled",
+        BackendTestSettings.instance.strictGpuValidation.toString)
       .set("spark.rapids.sql.test.allowedNonGpu", Seq(
         // Dataset input/output serialization is a CPU boundary.
         "SerializeFromObjectExec", "DeserializeToObjectExec", "ExternalRDDScanExec",

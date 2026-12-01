@@ -21,18 +21,21 @@ package org.apache.spark.sql.rapids.suites
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.SimpleMetricViewSuite
-import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
+import org.apache.spark.sql.rapids.utils.{RapidsQueryTestUtil, RapidsSQLTestsTrait}
 
 class RapidsSimpleMetricViewSuite extends SimpleMetricViewSuite with RapidsSQLTestsTrait {
   override protected def checkAnswer(df: => DataFrame, expectedAnswer: DataFrame): Unit = {
     val actual = df
     if (actual.columns.toSeq == Seq("region", "measure(total_revenue)")) {
-      // The upstream arithmetic query orders only by revenue, which has tied regions.
-      // Add the same tie-breaker to both sides while retaining descending revenue order.
-      super.checkAnswer(
-        actual.orderBy(actual.col(actual.columns(1)).desc, actual.col("region")),
-        expectedAnswer.orderBy(
-          expectedAnswer.col(expectedAnswer.columns(1)).desc, expectedAnswer.col("region")))
+      // Preserve the original query's descending order; only tied regions may swap places.
+      val actualRows = actual.collect().toSeq
+      val expectedRows = expectedAnswer.collect().toSeq
+      val revenues = Seq(1900.0, 1900.0, 1100.0, 1100.0)
+      assert(actualRows.map(_.getDouble(1)) == revenues)
+      assert(expectedRows.map(_.getDouble(1)) == revenues)
+      RapidsQueryTestUtil.sameRows(expectedRows, actualRows, isSorted = false).foreach { error =>
+        fail(error)
+      }
     } else {
       super.checkAnswer(actual, expectedAnswer)
     }

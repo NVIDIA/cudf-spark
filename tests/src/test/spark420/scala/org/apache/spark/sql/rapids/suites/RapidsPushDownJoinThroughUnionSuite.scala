@@ -19,8 +19,55 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
+import com.nvidia.spark.rapids.GpuUnionExec
+
 import org.apache.spark.sql.PushDownJoinThroughUnionSuite
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExec
 import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
 class RapidsPushDownJoinThroughUnionSuite
-  extends PushDownJoinThroughUnionSuite with RapidsSQLTestsTrait
+  extends PushDownJoinThroughUnionSuite with RapidsSQLTestsTrait {
+  import testImplicits._
+
+  testRapids("broadcast join executes on GPU in every union branch") {
+    // Preserve the original two-branch query and verify the rule-disabled plan as a control.
+    withTempView("fact1", "fact2", "dim") {
+      Seq((1, "a"), (2, "b")).toDF("id", "val1").createOrReplaceTempView("fact1")
+      Seq((3, "c"), (4, "d")).toDF("id", "val1").createOrReplaceTempView("fact2")
+      Seq((1, "x"), (2, "y"), (3, "z")).toDF("id", "label")
+        .createOrReplaceTempView("dim")
+      val query = "SELECT f.id, f.val1, d.label FROM " +
+        "(SELECT * FROM fact1 UNION ALL SELECT * FROM fact2) f JOIN dim d ON f.id = d.id"
+      val expected = withSQLConf("spark.rapids.sql.enabled" -> "false") {
+        sql(query).collect().toSeq
+      }
+      Seq(false, true).foreach { enabled =>
+        val excludedRule = if (enabled) "" else {
+          "org.apache.spark.sql.catalyst.optimizer.PushDownJoinThroughUnion"
+        }
+        withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10485760",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRule) {
+          val df = sql(query)
+          checkAnswer(df, expected)
+          val plan = df.queryExecution.executedPlan
+          val unions = collect(plan) { case union: GpuUnionExec => union }
+          assert(unions.size == 1, plan.toString)
+          assert(unions.head.children.size == 2)
+          unions.head.children.foreach { branch =>
+            val joins = collect(branch) { case join: GpuBroadcastHashJoinExec => join }
+            assert(joins.nonEmpty == enabled, plan.toString)
+          }
+          if (!enabled) {
+            val joinsAboveUnion = collect(plan) {
+              case join: GpuBroadcastHashJoinExec if collect(join) {
+                case union: GpuUnionExec => union
+              }.nonEmpty => join
+            }
+            assert(joinsAboveUnion.size == 1, plan.toString)
+          }
+        }
+      }
+    }
+  }
+}
