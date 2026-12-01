@@ -22,8 +22,8 @@ import scala.util.{Failure, Success, Try}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.iceberg.{IcebergEncryptionSupport, IcebergFormatVersionSupport, ShimUtils}
 import com.nvidia.spark.rapids.parquet.GpuParquetScan
-import com.nvidia.spark.rapids.perf.{ExecutionEndCallbacks, PlanKey, ScanContext, ScanHistoryKey,
-  ScanSplitHeuristic, SplitTotals}
+import com.nvidia.spark.rapids.perf.{ExecutionEndCallbacks, PlanKey, RegistersForExecution,
+  ScanContext, ScanHistoryKey, ScanSplitHeuristic, SplitTotals}
 import org.apache.iceberg.{MetadataColumns, ScanTaskGroup}
 import org.apache.iceberg.spark.GpuSparkReadConf
 import org.apache.iceberg.types.Types
@@ -39,7 +39,7 @@ import org.apache.spark.sql.types.StructType
 abstract class GpuSparkScan(val cpuScan: Scan,
     val rapidsConf: RapidsConf,
     val queryUsesInputFile: Boolean,
-) extends GpuScan with SupportsReportStatistics {
+) extends GpuScan with SupportsReportStatistics with RegistersForExecution {
   private val readConf: GpuSparkReadConf = new GpuSparkReadConf(
     GpuSparkScanAccess.readConf(cpuScan))
 
@@ -96,21 +96,18 @@ abstract class GpuSparkScan(val cpuScan: Scan,
       None
     }
 
-  /** Only the newest planning is recorded. */
-  @transient @volatile private var latestPlanning = 0
+  /** What to record if this scan runs: its newest planning, since runtime filters re-plan it. */
+  @transient @volatile private var planned: Option[ScanContext] = None
 
-  /** Queues this planning for recording when its query ends. */
-  def registerPlanning(planned: Int, listedBytes: => Long, key: Option[PlanKey]): Unit =
+  /** Notes a planning; the scan's exec queues the newest for recording when it runs. */
+  def notePlanning(plannedSplits: Int, listedBytes: => Long, key: Option[PlanKey]): Unit =
     for (totals <- splitTotals; scanKey <- key; sized <- ScanHistoryKey.of(scanKey, listedBytes)) {
-      val planning = synchronized {
-        latestPlanning += 1
-        latestPlanning
-      }
-      ScanSplitHeuristic.instance.register(
-        ExecutionEndCallbacks.currentExecutionId(SparkContext.getOrCreate()),
-        ScanContext.forObservation(sized, planned, () => totals.drain())
-          .copy(isCurrent = () => planning == latestPlanning))
+      planned = Some(ScanContext.forObservation(sized, plannedSplits, () => totals.drain()))
     }
+
+  override def registerForExecution(sc: SparkContext): Unit = planned.foreach { ctx =>
+    ScanSplitHeuristic.instance.register(ExecutionEndCallbacks.currentExecutionId(sc), ctx)
+  }
 
   override def toMicroBatchStream(checkpointLocation: String): MicroBatchStream =
     throw new UnsupportedOperationException(

@@ -21,7 +21,11 @@ spark-rapids-shim-json-lines ***/
 package org.apache.iceberg.spark.source
 
 import java.io.File
+import java.time.Duration
+import java.util.Collections
 
+import com.nvidia.spark.history.{MetricQuery, MetricStores}
+import com.nvidia.spark.rapids.perf.ScanExpansionRatio
 import org.scalatest.concurrent.Eventually._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.SpanSugar._
@@ -60,6 +64,25 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
     spark.sql(sql).collect().toSeq.sortBy(_.getLong(0))
 
   private def partitions(sql: String): Int = spark.sql(sql).rdd.getNumPartitions
+
+  /** Scan split ratios in the history store, from every scan recorded so far. */
+  private def recorded(): Int = {
+    val query = MetricQuery.builder(ScanExpansionRatio.metric)
+      .window(0L, System.currentTimeMillis() + 1).build()
+    MetricStores.current().lookup(Collections.singletonList(query), Duration.ofSeconds(10))
+      .get(0).value().size()
+  }
+
+  // First, so that no other test's recording can land while it counts.
+  test("a scan is recorded each time its plan executes, and not when it is only planned") {
+    val df = spark.sql("SELECT id, p, pad FROM local.db.t WHERE p = 3")
+    df.queryExecution.executedPlan // plans the scan without running it
+    assert(recorded() == 0)
+    df.collect()
+    eventually(timeout(10.seconds), interval(100.millis))(assert(recorded() == 1))
+    df.collect() // the same executed plan, run again
+    eventually(timeout(10.seconds), interval(100.millis))(assert(recorded() == 2))
+  }
 
   test("a regrouped GPU Iceberg scan returns the same rows as the CPU") {
     val sql = "SELECT id, p, pad FROM local.db.t WHERE p < 3"

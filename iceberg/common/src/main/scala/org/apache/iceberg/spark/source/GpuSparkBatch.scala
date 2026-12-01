@@ -72,7 +72,7 @@ class GpuSparkBatch(
         hadoopConf,
         expectedSchemaString)
     }
-    parentScan.registerPlanning(partitions.length, listedBytes, key)
+    parentScan.notePlanning(partitions.length, listedBytes, key)
     partitions
   }
 

@@ -54,9 +54,9 @@ the history metrics API (`MetricStores.current()`) only; the driver plugin's
 | decide / observe (DSv2) | `HistorySizedFileScan.partitions` / `GpuBatchScanExec.internalDoExecuteColumnar` (`registerForExecution`) |
 | decide / observe (Iceberg) | `GpuSparkBatch.planInputPartitions` (regroups Iceberg's planned tasks) / `GpuReaderFactory` |
 
-The v1, Hive and DSv2 scans register every time the exec runs, so a plan that is executed again
-is recorded again. Iceberg scans register each planning and record only the newest, since runtime
-filtering re-plans them. Iceberg's own groups are kept for metadata tables, partition-key
+The v1, Hive, DSv2 and Iceberg scans register every time the exec runs, so a plan that is
+executed again is recorded again. An Iceberg scan registers its newest planning, since runtime
+filtering re-plans it. Iceberg's own groups are kept for metadata tables, partition-key
 grouping, a `split-size` read option, and scans with delete files.
 
 Only a `split-size` option on the read itself keeps Iceberg's split. History replaces the split
