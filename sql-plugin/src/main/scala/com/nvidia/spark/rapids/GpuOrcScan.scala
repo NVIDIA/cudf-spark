@@ -68,7 +68,7 @@ import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, Par
 import org.apache.spark.sql.execution.QueryExecutionException
 import org.apache.spark.sql.execution.datasources.{PartitionedFile, PartitioningAwareFileIndex}
 import org.apache.spark.sql.execution.datasources.orc.OrcUtils
-import org.apache.spark.sql.execution.datasources.rapids.shims.OrcFiltersShims
+import org.apache.spark.sql.execution.datasources.rapids.OrcFiltersWrapper
 import org.apache.spark.sql.execution.datasources.v2.{EmptyPartitionReader, FileScan}
 import org.apache.spark.sql.execution.datasources.v2.orc.OrcScan
 import org.apache.spark.sql.internal.SQLConf
@@ -1646,7 +1646,7 @@ private case class GpuOrcFileFilterHandler(
       conf, orcReader, partFile.start, partFile.length)
     // Spark can pass pushed filters even when ORC predicate pushdown is disabled.
     if (orcFilterPushDown) {
-      OrcFiltersShims.createFilter(fullSchema, pushedFilters).foreach { f =>
+      OrcFiltersWrapper.createFilter(fullSchema, pushedFilters).foreach { f =>
         readerOpts.searchArgument(f, fullSchema.fieldNames)
       }
     }

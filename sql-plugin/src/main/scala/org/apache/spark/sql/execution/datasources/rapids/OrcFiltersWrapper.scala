@@ -14,11 +14,7 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["330","350","400","420"],"carryForward":"all"}
-{"spark":["400db173","410db183"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
-package org.apache.spark.sql.execution.datasources.rapids.shims
+package org.apache.spark.sql.execution.datasources.rapids
 
 import org.apache.hadoop.hive.ql.io.sarg.SearchArgument
 
@@ -27,13 +23,19 @@ import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
 
 /**
- * Keeps the SPARK-60397 binary-incompatible call in each Spark parallel world. Spark 5.0 adds
- * `readSchema`; a shared compiled wrapper would call different JVM methods across versions.
+ * Keeps the package-private `OrcFilters` call in code compiled for every Spark parallel world.
+ * SPARK-60397 adds a defaulted `readSchema` argument, so the same source call compiles to the
+ * matching JVM method while binary de-duplication retains the different bytecode per world.
  */
-object OrcFiltersShims {
+object OrcFiltersWrapper {
   def createFilter(
       schema: StructType,
       filters: Seq[Filter]): Option[SearchArgument] = {
+    // Spark versions with SPARK-60397 default `readSchema` to `None`. GPU ORC currently rejects
+    // nanosecond timestamp types during planning, so this preserves supported behavior and avoids
+    // constructing another schema map for every file split. Supporting those types requires the
+    // per-file ORC schema as `schema` and the actual requested schema as `readSchema`, because the
+    // precision guard compares both.
     OrcFilters.createFilter(schema, filters)
   }
 }
