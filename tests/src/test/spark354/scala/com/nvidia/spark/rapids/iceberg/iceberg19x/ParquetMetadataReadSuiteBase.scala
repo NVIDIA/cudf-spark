@@ -39,6 +39,7 @@ import org.apache.iceberg.shaded.org.apache.parquet.example.data.simple.SimpleGr
 import org.apache.iceberg.shaded.org.apache.parquet.format.{FileMetaData => FormatFileMetaData, Util}
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.example.ExampleParquetWriter
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.CompressionCodecName
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageTypeParser
 import org.apache.iceberg.types.Types
 import org.mockito.Mockito.mock
@@ -173,6 +174,7 @@ abstract class ParquetMetadataReadSuiteBase
       withResource(ExampleParquetWriter.builder(new Path(path.toUri)).withType(schema)
           .withRowGroupSize(rowGroupBytes)
           .withDictionaryEncoding(dictionary)
+          .withCompressionCodec(CompressionCodecName.SNAPPY)
           .withDictionaryEncoding("bloom_only", false)
           .withBloomFilterEnabled("id", true).withBloomFilterNDV("id", bloomNDV)
           .withBloomFilterEnabled("other", true).withBloomFilterNDV("other", bloomNDV)
