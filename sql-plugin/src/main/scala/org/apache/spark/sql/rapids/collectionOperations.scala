@@ -217,18 +217,24 @@ case class GpuSlice(x: Expression, start: Expression, length: Expression)
     } else {
       val list = listCol.getBase
       val start = startS.getValue.asInstanceOf[Int]
-      if (start == 0) {
-        throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
-      }
-      // keep null as original, or null it out if `list[i]`  is null
+      // keep null as original, or null it out if `list[i]` is null
       withResource(NullUtilities.mergeNulls(lengthCol.getBase, list)) { length =>
-        withResource(length.min()) { minLen =>
-          if (minLen.isValid && minLen.getInt < 0) {
-            throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName,
-              minLen.getInt)
+        // If all rows are null after merging (complementary nulls), return all nulls
+        // without checking start == 0, matching CPU behavior
+        if (length.getNullCount == length.getRowCount) {
+          GpuColumnVector.columnVectorFromNull(listCol.getRowCount.toInt, dataType)
+        } else {
+          if (start == 0) {
+            throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
           }
+          withResource(length.min()) { minLen =>
+            if (minLen.isValid && minLen.getInt < 0) {
+              throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName,
+                minLen.getInt)
+            }
+          }
+          GpuListSliceUtils.listSlice(list, start, length, false)
         }
-        GpuListSliceUtils.listSlice(list, start, length, false)
       }
     }
   }
@@ -247,18 +253,24 @@ case class GpuSlice(x: Expression, start: Expression, length: Expression)
       // null out the start of the rows the CPU never evaluates, so that neither the check
       // below nor the slice itself sees a start value Spark would have ignored
       withResource(NullUtilities.mergeNulls(start, list)) { checkedStart =>
-        withResource(Scalar.fromInt(0)) { zero =>
-          if (checkedStart.contains(zero)) {
-            throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
+        // If all rows are null after merging (complementary nulls), return all nulls
+        // without checking start == 0 or length < 0, matching CPU behavior
+        if (checkedStart.getNullCount == checkedStart.getRowCount) {
+          GpuColumnVector.columnVectorFromNull(listCol.getRowCount.toInt, dataType)
+        } else {
+          withResource(Scalar.fromInt(0)) { zero =>
+            if (checkedStart.contains(zero)) {
+              throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
+            }
           }
+          if (length < 0) {
+            // we know not all rows in list/start are nulls since we checked for that at the
+            // beginning of this function, and length is scalar: for _some_ rows we will have
+            // non-null list/start, and a guaranteed negative index.
+            throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName, length)
+          }
+          GpuListSliceUtils.listSlice(list, checkedStart, length, false)
         }
-        if (length < 0) {
-          // we know not all rows in list/start are nulls since we checked for that at the
-          // beginning of this function, and length is scalar: for _some_ rows we will have
-          // non-null list/start, and a guaranteed negative index.
-          throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName, length)
-        }
-        GpuListSliceUtils.listSlice(list, checkedStart, length, false)
       }
     }
   }
@@ -276,20 +288,26 @@ case class GpuSlice(x: Expression, start: Expression, length: Expression)
       // null out the start of the rows the CPU never evaluates, so that neither the check
       // below nor the slice itself sees a start value Spark would have ignored
       withResource(NullUtilities.mergeNulls(start, list, lengthCol.getBase)) { checkedStart =>
-        withResource(Scalar.fromInt(0)) { zero =>
-          if (checkedStart.contains(zero)) {
-            throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
-          }
-        }
-        // keep null as original, or null it out if `list[i]` or `start[i]` is null
-        withResource(NullUtilities.mergeNulls(lengthCol.getBase, list, start)) { length =>
-          withResource(length.min()) { minLen =>
-            if (minLen.isValid && minLen.getInt < 0) {
-              throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName,
-                minLen.getInt)
+        // If all rows are null after merging (complementary nulls), return all nulls
+        // without checking start == 0 or length < 0, matching CPU behavior
+        if (checkedStart.getNullCount == checkedStart.getRowCount) {
+          GpuColumnVector.columnVectorFromNull(listCol.getRowCount.toInt, dataType)
+        } else {
+          withResource(Scalar.fromInt(0)) { zero =>
+            if (checkedStart.contains(zero)) {
+              throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
             }
           }
-          GpuListSliceUtils.listSlice(list, checkedStart, length, false)
+          // keep null as original, or null it out if `list[i]` or `start[i]` is null
+          withResource(NullUtilities.mergeNulls(lengthCol.getBase, checkedStart)) { length =>
+            withResource(length.min()) { minLen =>
+              if (minLen.isValid && minLen.getInt < 0) {
+                throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName,
+                  minLen.getInt)
+              }
+            }
+            GpuListSliceUtils.listSlice(list, checkedStart, length, false)
+          }
         }
       }
     }

@@ -519,6 +519,31 @@ def test_array_slice_zero_start_only_on_null_list_rows():
                 'slice(a, b, c)'))
 
 
+def test_array_slice_complementary_nulls():
+    # The list is null on the even rows, and the start and length columns are null exactly on
+    # the odd rows where the list is not null. No row has a non-null list together with a
+    # non-null start and length, so the CPU returns all nulls without validating either
+    # argument, even though the start is zero and the length is negative wherever they are set.
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.range(0, 512, 1, 2).selectExpr(
+            'if(id % 2 = 0, NULL, array(1, 2, 3)) AS a',
+            'if(id % 2 = 0, 0, cast(NULL AS int)) AS b',
+            'if(id % 2 = 0, -5, cast(NULL AS int)) AS c',
+            # non-null list whose length is null on the same row
+            'if(id % 4 = 1, array(1, 2, 3), NULL) AS d',
+            'if(id % 4 = 1, 0, 1) AS e',
+            'if(id % 4 = 1, cast(NULL AS int), 2) AS f').selectExpr(
+                # list and length complementary, so mergeNulls(length, list) is all null
+                'slice(a, 0, c)',
+                # list and start complementary, so mergeNulls(start, list) is all null
+                'slice(a, b, -5)',
+                # both columns complementary at once
+                'slice(a, b, c)',
+                # non-null list with a null length must stay null, not throw
+                'slice(d, e, f)',
+                'slice(d, 1, f)'))
+
+
 @pytest.mark.parametrize('data_gen', [ArrayGen(int_gen)], ids=idfn)
 def test_array_slice_invalid_args_on_rows_a_conditional_selects(data_gen):
     # Here the predicate holds for every row, so Spark on the CPU does evaluate slice and
@@ -527,9 +552,11 @@ def test_array_slice_invalid_args_on_rows_a_conditional_selects(data_gen):
     length_error = "The value of parameter(s) `length` in `slice` is invalid: Expects `length` greater than or equal to 0"\
         if is_databricks_runtime() or is_spark_400_or_later()\
         else 'Unexpected value for length in function slice: length must be greater than or equal to 0.'
+    # b >= 5 selects only part of the batch, so GpuCaseWhen takes the filterEvaluateWhenThen
+    # path instead of the isAllTrue short circuit.
     assert_gpu_and_cpu_error(
         lambda spark: two_col_df(spark, data_gen, small_gen).selectExpr(
-            'CASE WHEN b >= 0 THEN slice(a, 1, b - 11) END').collect(),
+            'CASE WHEN b >= 5 THEN slice(a, 1, b - 11) END').collect(),
         conf={},
         error_message=length_error)
     start_error = "The value of parameter(s) `start` in `slice` is invalid: Expects a positive or a negative value for `start`, but got"\
@@ -537,7 +564,7 @@ def test_array_slice_invalid_args_on_rows_a_conditional_selects(data_gen):
         else "Unexpected value for start in function slice: SQL array indices start at 1."
     assert_gpu_and_cpu_error(
         lambda spark: two_col_df(spark, data_gen, small_gen).selectExpr(
-            'if(b >= 0, slice(a, b - b, 5), NULL)').collect(),
+            'if(b >= 5, slice(a, b - b, 5), NULL)').collect(),
         conf={},
         error_message=start_error)
 
