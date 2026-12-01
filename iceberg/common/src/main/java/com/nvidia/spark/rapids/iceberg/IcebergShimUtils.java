@@ -114,6 +114,14 @@ public interface IcebergShimUtils {
      * field with an initial default. Later shims can use their default-aware native filters.
      */
     default IntPredicate rowGroupFilter(
+            ParquetFileReader reader, IcebergInputFile inputFile, ParquetReadOptions options,
+            Schema requiredSchema, MessageType fileSchema, Expression filter,
+            boolean caseSensitive, GpuMetric dictFilterTime) {
+        return rowGroupFilter(reader, requiredSchema, fileSchema,
+                filter, caseSensitive, dictFilterTime);
+    }
+
+    default IntPredicate rowGroupFilter(
             ParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
             Expression filter, boolean caseSensitive, GpuMetric dictFilterTime) {
         return ParquetReadUtils.rowGroupFilter(

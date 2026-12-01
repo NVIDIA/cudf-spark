@@ -109,6 +109,14 @@ public class ShimUtils {
     }
 
     public static IntPredicate rowGroupFilter(
+            ParquetFileReader reader, IcebergInputFile inputFile, ParquetReadOptions options,
+            Schema requiredSchema, MessageType fileSchema, Expression filter,
+            boolean caseSensitive, GpuMetric dictFilterTime) {
+        return IMPL.rowGroupFilter(reader, inputFile, options, requiredSchema, fileSchema,
+                filter, caseSensitive, dictFilterTime);
+    }
+
+    public static IntPredicate rowGroupFilter(
             ParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
             Expression filter, boolean caseSensitive, GpuMetric dictFilterTime) {
         return IMPL.rowGroupFilter(reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime);
