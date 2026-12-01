@@ -1500,8 +1500,10 @@ private case class GpuOrcFileFilterHandler(
 
   private[rapids] val isCaseSensitive = sqlConf.caseSensitiveAnalysis
   private val orcFilterPushDown = sqlConf.orcFilterPushDown
-  private val fileIOConfig = RapidsConf.fileIOConfig(sqlConf)
-  @transient private lazy val fileIO = fileIOConfig.load(broadcastedConf.value.value)
+  private val broadcastedFileIOConfig =
+    SparkSession.active.sparkContext.broadcast(RapidsConf.fileIOConfig(sqlConf))
+  @transient private lazy val fileIO =
+    broadcastedFileIOConfig.value.load(broadcastedConf.value.value)
 
   def filterStripes(
       partFile: PartitionedFile,

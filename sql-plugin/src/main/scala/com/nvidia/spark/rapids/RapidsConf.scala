@@ -60,7 +60,7 @@ object RapidsConf extends Logging with RapidsConfEntries {
   }
 
   def fileIOConfig(conf: SQLConf): FileIOConfig =
-    new FileIOConfig(FILE_IO_IMPL.get(conf), conf.getAllConfs.asJava)
+    new FileIOConfig(FILE_IO_IMPL.get(conf), conf.getAllConfs.iterator.asJava)
 
   private[rapids] def shouldExplain(explain: String): Boolean =
     !explain.equalsIgnoreCase("NONE")

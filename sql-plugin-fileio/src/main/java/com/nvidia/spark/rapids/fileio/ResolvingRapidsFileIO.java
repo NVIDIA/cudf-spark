@@ -35,19 +35,21 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /** Chooses a FileIO when an input or output file is created. */
 public final class ResolvingRapidsFileIO implements RapidsFileIO {
+    // Serialization version for the routing configuration; live delegates are transient.
     private static final long serialVersionUID = 1L;
 
+    // All unconfigured schemes share one lazily created Hadoop delegate per resolver.
     private static final FileIOConfig HADOOP =
-            new FileIOConfig(FileIOConfig.HADOOP_IMPL, Collections.emptyMap());
+            new FileIOConfig(FileIOConfig.HADOOP_IMPL, FileIOConfig.IMPL_KEY, Collections.emptyMap());
 
+    // Per-scheme implementations and their scoped options, validated during construction.
     private final Map<String, FileIOConfig> routes;
+    // The job configuration supplies Hadoop credentials, filesystems, and path qualification.
     private final SerializableConfiguration hadoopConf;
+    // Paths without a scheme are routed using the job's default filesystem URI.
     private final URI defaultUri;
+    // Thread-safe cache of lazily created clients; each JVM rebuilds it after deserialization.
     private transient Map<FileIOConfig, RapidsFileIO> delegates = new ConcurrentHashMap<>();
-
-    public ResolvingRapidsFileIO(Map<String, String> options) {
-        this(options, new Configuration());
-    }
 
     ResolvingRapidsFileIO(Map<String, String> options, Configuration conf) {
         this.hadoopConf = new SerializableConfiguration(conf);
@@ -102,8 +104,7 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
     @Override
     public RapidsInputFile newInputFile(String path) throws IOException {
         Path location = new Path(path);
-        return location.toUri().getScheme() == null ? newInputFile(location)
-                : delegateFor(location).newInputFile(path);
+        return newInputFile(location);
     }
 
     @Override
@@ -114,7 +115,6 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
     @Override
     public RapidsOutputFile newOutputFile(String path) throws IOException {
         Path location = new Path(path);
-        return location.toUri().getScheme() == null ? newOutputFile(location)
-                : delegateFor(location).newOutputFile(path);
+        return newOutputFile(location);
     }
 }

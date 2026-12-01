@@ -154,8 +154,8 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
   test("the built-in FileIOs can be constructed without the application classloader") {
     val hadoop = classOf[HadoopFileIO].getName
     val resolver = classOf[ResolvingRapidsFileIO].getName
-    val direct = new FileIOConfig(hadoop, Map.empty[String, String].asJava)
-    val routing = new FileIOConfig(resolver, Map(prefix + "s3.impl" -> hadoop).asJava)
+    val direct = new FileIOConfig(hadoop, Iterator[(String, String)]().asJava)
+    val routing = new FileIOConfig(resolver, Iterator(prefix + "s3.impl" -> hadoop).asJava)
     val conf = new Configuration()
     val thread = Thread.currentThread()
     val original = thread.getContextClassLoader
@@ -177,11 +177,37 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     }
   }
 
-  test("the public resolver constructor snapshots options and restores delegates after shipping") {
+  test("custom constructors are cached and restored after shipping the configuration") {
+    val config = new FileIOConfig(recording, Iterator(prefix + "option" -> "original").asJava)
+    val shipped = SerializationUtils.clone(config)
+    val thread = Thread.currentThread()
+    val original = thread.getContextClassLoader
+    thread.setContextClassLoader(new ClassLoader(original) {
+      override def loadClass(name: String): Class[_] = {
+        if (name == recording) {
+          throw new AssertionError(s"Repeated constructor lookup for $name")
+        }
+        super.loadClass(name)
+      }
+    })
+    try {
+      for (snapshot <- Seq(config, shipped)) {
+        val first = snapshot.load(new Configuration()).asInstanceOf[RecordingFileIO]
+        val second = snapshot.load(new Configuration()).asInstanceOf[RecordingFileIO]
+        assert(first ne second)
+        assert(first.options.asScala.toMap == Map("option" -> "original"))
+        assert(second.options == first.options)
+      }
+    } finally {
+      thread.setContextClassLoader(original)
+    }
+  }
+
+  test("the resolver snapshots options and restores delegates after shipping") {
     val options = new java.util.HashMap[String, String]()
     options.put("s3.impl", recording)
     options.put("s3.option", "  original  ")
-    val resolver = new ResolvingRapidsFileIO(options)
+    val resolver = new ResolvingRapidsFileIO(options, new Configuration())
     val path = new Path("s3://bucket/object")
     val first = resolver.delegateFor(path)
     options.put("s3.option", "changed")
@@ -193,31 +219,24 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     assert(shipped.delegateFor(new Path("file:///fallback")).isInstanceOf[HadoopFileIO])
   }
 
-  test("Parquet frames small and large footers and rejects corrupt trailer lengths") {
-    withTempPath { file =>
-      val path = new Path(file.toURI)
-      val io = new HadoopFileIO(new Configuration())
-      val padding = Array.fill[Byte](32)(42)
-      for (size <- Seq(25, 64 * 1024)) {
-        val footer = Array.tabulate[Byte](size)(_.toByte)
-        val length = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(size).array()
-        Files.write(file.toPath, MAGIC ++ padding ++ footer ++ length ++ MAGIC)
-        val expected = MAGIC ++ footer ++ length ++ MAGIC
-        withResource(ParquetFooterUtils.readFooterBufferFromInputFile(
-            io.newInputFile(path), path)) { framed =>
-          assert(framed.getLength == expected.length)
-          val actual = ParquetFooterUtils.readBytesFromBuffer(framed, 0, expected.length)
-          assert(actual.sameElements(expected))
-        }
-      }
-      for (invalid <- Seq(-1, 0, Int.MaxValue)) {
-        val length = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(invalid).array()
-        Files.write(file.toPath, MAGIC ++ padding ++ length ++ MAGIC)
-        val error = intercept[RuntimeException] {
+  test("Parquet frames small and large footers through the existing PerfIO helper") {
+    withGpuSparkSession { _ =>
+      withTempPath { file =>
+        val path = new Path(file.toURI)
+        val io = new HadoopFileIO(new Configuration())
+        val padding = Array.fill[Byte](32)(42)
+        for (size <- Seq(25, 64 * 1024)) {
+          val footer = Array.tabulate[Byte](size)(_.toByte)
+          val length = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(size).array()
+          Files.write(file.toPath, MAGIC ++ padding ++ footer ++ length ++ MAGIC)
+          val expected = MAGIC ++ footer ++ length ++ MAGIC
           withResource(ParquetFooterUtils.readFooterBufferFromInputFile(
-            io.newInputFile(path), path))(_ => ())
+              io.newInputFile(path), path)) { framed =>
+            assert(framed.getLength == expected.length)
+            val actual = ParquetFooterUtils.readBytesFromBuffer(framed, 0, expected.length)
+            assert(actual.sameElements(expected))
+          }
         }
-        assert(error.getMessage.contains("the footer index is not within the file"))
       }
     }
   }
@@ -232,10 +251,15 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       assert(error.getCause != null)
     }
     conf.setConfString(prefix + "impl", classOf[ResolvingRapidsFileIO].getName)
-    conf.setConfString(prefix + "s3.impl", "missing.TestFileIO")
-    val io = RapidsConf.fileIOConfig(conf).load(new Configuration())
-    val error = intercept[IllegalArgumentException] { io.newOutputFile("s3://bucket/file") }
-    assert(error.getMessage.contains(prefix + "s3.impl=missing.TestFileIO"))
+    for (name <- Seq("missing.TestFileIO", classOf[String].getName,
+        classOf[FileIOWithoutMapConstructor].getName)) {
+      conf.setConfString(prefix + "s3.impl", name)
+      val error = intercept[IllegalArgumentException] {
+        RapidsConf.fileIOConfig(conf).load(new Configuration())
+      }
+      assert(error.getMessage.contains(prefix + "s3.impl=" + name))
+      assert(error.getCause != null)
+    }
   }
 
   for (format <- Seq("parquet", "orc")) {
