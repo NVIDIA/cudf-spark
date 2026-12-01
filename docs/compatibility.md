@@ -128,6 +128,19 @@ with Spark for operations, prior to Spark 3.1.0, like sorting, and distinct coun
 differences with [joins, and comparisons](https://github.com/NVIDIA/cudf-spark/issues/294) even
 after Spark 3.1.0.
 
+Partition keys for GPU writes distinguish `0.0` from `-0.0`. Iceberg equality-delete keys also
+distinguish the two zeros while treating all NaN values as equal. These key-specific semantics do
+not change the plugin's behavior for general floating-point comparisons or sorting.
+
+GPU partitioned writes can revisit a signed-zero partition across batches and create an
+additional file for that partition. GPU Iceberg appends tolerate these revisits with one
+partition writer open at a time, even for inputs rejected by CPU Spark or Iceberg's clustered
+writer. Ordered Iceberg merge-on-read UPDATE/MERGE still use clustered data and position-delete
+writers: interleaved signed zeros spanning batches can fail with
+`Incoming records violate the writer assumption`. The append workaround does not apply to
+these operations. Independently, arbitrary group ordering in large Iceberg batches can affect
+other partition types; see [#17034](https://github.com/NVIDIA/cudf-spark/issues/17034).
+
 We do not disable operations that produce different results due to `-0.0` in the data because it is
 considered to be a rare occurrence.
 
@@ -417,7 +430,7 @@ as follows:
 | Iceberg CPU | Reads valid shredded Variant data. |
 | RAPIDS Iceberg GPU | Fails during execution with `UnsupportedOperationException`. |
 
-Set `spark.sql.variant.allowReadingShredded=false` with the Iceberg v3 opt-in only
+Set `spark.sql.variant.allowReadingShredded=false` for Iceberg v3 only
 when the requested Variant columns are stored in unshredded files. The GPU execution
 reader validates every projected Variant leaf against the physical-layout predicate
 used by the Raw Parquet reader. Exactly two children named `value` and `metadata`,

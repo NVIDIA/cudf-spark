@@ -35,6 +35,44 @@ from spark_session import *
 delta_write_gens = [x for sublist in parquet_write_gens_list for x in sublist]
 
 
+@delta_lake
+@allow_non_gpu(*delta_meta_allow)
+@pytest.mark.parametrize('float_type', ['FLOAT', 'DOUBLE'])
+@pytest.mark.parametrize('max_writers', [0, 8])
+def test_delta_partition_write_signed_zero(spark_tmp_path, float_type, max_writers):
+    path = spark_tmp_path + '/delta-signed-zero'
+    schema = StructType([StructField('id', LongType()),
+                         StructField('f', FloatType() if float_type == 'FLOAT' else DoubleType())])
+
+    def write(spark, output_path):
+        (spark.createDataFrame([(i, 0.0 if i % 2 == 0 else -0.0) for i in range(400)], schema)
+         .coalesce(1).write.format('delta').mode('overwrite').partitionBy('f').save(output_path))
+
+    try:
+        assert_gpu_and_cpu_writes_are_equal_collect(
+            write,
+            lambda spark, output_path: spark.read.format('delta').load(output_path)
+                .selectExpr('id', 'CAST(f AS STRING) AS partition_value').orderBy('id'),
+            path,
+            conf=copy_and_update(_delta_confs, {
+                'spark.sql.maxConcurrentOutputFileWriters': max_writers,
+                'spark.rapids.sql.batchSizeBytes': 1024}))
+    finally:
+        reset_spark_session_conf()
+
+    def check(spark):
+        files = spark.sparkContext.wholeTextFiles(path + '/GPU/_delta_log/*.json').collect()
+        actions = [json.loads(line) for _, content in files for line in content.splitlines()]
+        adds = [a['add'] for a in actions if 'add' in a]
+        counts = {}
+        for add in adds:
+            value = add['partitionValues']['f']
+            counts[value] = counts.get(value, 0) + json.loads(add['stats'])['numRecords']
+        assert counts == {'0.0': 200, '-0.0': 200}
+
+    with_cpu_session(check)
+
+
 delta_part_write_gens = [
     byte_gen,
     short_gen,
@@ -1739,7 +1777,8 @@ def test_delta_insert_by_name_schema_evolution_disabled(spark_tmp_path):
 @ignore_order(local=True)
 @pytest.mark.skipif(is_before_spark_340() and not is_databricks_runtime(), reason="Schema evolution fixed in later releases")
 @pytest.mark.parametrize("enable_deletion_vectors", deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+                            enabled_xfail_reason=None if is_databricks173_or_later() else
+                            'https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
 def test_delta_overwrite_schema_evolution_arrays(spark_tmp_path, enable_deletion_vectors):
     data_path = spark_tmp_path + "/DELTA_DATA"
     src_path = data_path + "/SRC"
@@ -1796,10 +1835,7 @@ def test_delta_overwrite_dynamic_missing_clauses(spark_tmp_table_factory, spark_
 # tracked by issue #11169. Older shims resolve the same SQL through V2
 # OverwriteByExpressionExecV1 and can be intercepted by GpuOverwriteByExpressionExecV1.
 @pytest.mark.xfail(is_databricks173_or_later(), reason="https://github.com/NVIDIA/spark-rapids/issues/11169")
-@pytest.mark.parametrize("mode", [
-    "STATIC",
-    pytest.param("DYNAMIC", marks=pytest.mark.xfail(condition=is_databricks_runtime(), reason="https://github.com/NVIDIA/spark-rapids/issues/9543"))
-], ids=idfn)
+@pytest.mark.parametrize("mode", ["STATIC", "DYNAMIC"], ids=idfn)
 @pytest.mark.parametrize("clause", ["PARTITION (id, p = 2)", "PARTITION (p = 2, id)", "PARTITION (p = 2)"])
 def test_delta_overwrite_mixed_clause(spark_tmp_table_factory, spark_tmp_path, mode, clause):
     data_path = spark_tmp_path + "/DELTA_DATA"
@@ -3328,13 +3364,14 @@ def test_delta_write_column_name_mapping(spark_tmp_path, mapping, optimized_writ
 # Hash aggregate can be used in a metadata query for compaction which completely falls back
 compaction_allow = "HashAggregateExec"
 if is_databricks_runtime():
-    # The native OPTIMIZE command stays on CPU while its nested write runs on GPU.
+    # Native OPTIMIZE stays on CPU; capture also includes the preceding append.
     compaction_allow += ",ExecutedCommandExec"
 @allow_non_gpu(compaction_allow, *delta_meta_allow)
 @delta_lake
 @ignore_order
 @pytest.mark.parametrize("enable_deletion_vectors", deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+                            enabled_xfail_reason=None if is_databricks173_or_later() else
+                            'https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
 def test_delta_compaction(spark_tmp_path, enable_deletion_vectors):
     from delta.tables import DeltaTable
     def do_write(spark,  path):
@@ -3342,7 +3379,9 @@ def test_delta_compaction(spark_tmp_path, enable_deletion_vectors):
         DeltaTable.forPath(spark, path).optimize().executeCompaction()
     data_path = spark_tmp_path + "/DELTA_DATA"
     with_cpu_session(
-        lambda spark: _create_cpu_gpu_tables(spark, data_path, "id bigint"), conf=_delta_confs)
+        lambda spark: _create_cpu_gpu_tables(
+            spark, data_path, "id bigint", enable_deletion_vectors=enable_deletion_vectors),
+        conf=_delta_confs)
     assert_gpu_and_cpu_writes_are_equal_collect(
         do_write,
         lambda spark, path: spark.read.format("delta").load(path),
