@@ -24,7 +24,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{functions, DataFrame, SparkSession}
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec, QueryStageExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastHashJoinExecBase, GpuCustomShuffleReaderExec}
@@ -591,9 +591,13 @@ class GpuLoreSuite extends SparkQueryCompareTestSuite with FunSuiteWithTempDir w
       case adaptive: AdaptiveSparkPlanExec => adaptive.executedPlan
       case other => other
     }
-    executedPlan.collectFirst {
+    val finalPlan = executedPlan match {
+      case stage: QueryStageExec => stage.plan
+      case other => other
+    }
+    finalPlan.collectFirst {
       case node if matcher.isDefinedAt(node) && matcher(node) => GpuLore.loreIdOf(node)
-    }.flatten.getOrElse(fail(s"Failed to find target node lore id in plan:\n$executedPlan"))
+    }.flatten.getOrElse(fail(s"Failed to find target node lore id in plan:\n$finalPlan"))
   }
 
   private def doTestReplayForNode(
