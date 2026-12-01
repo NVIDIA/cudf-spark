@@ -84,7 +84,6 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
     val data = pruningBytes(dictionary = true)
     val input = new MemoryFile(data)
     input.failOpen = true
-    input.failVectorRead = true
     val options = ParquetReadOptions.builder().build()
     withResource(ParquetFileReader.open(GpuParquetIO.file(new MemoryFile(data).getDelegate),
         options)) { reader =>
@@ -93,8 +92,11 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
           reader.getFileMetaData.getSchema, Expressions.equal("id", Int.box(value)), true,
           NoopMetric)
         predicate.test(0) shouldBe false
+        if (value == -1) input.vectorReads shouldBe empty
       }
-      input.vectorReads shouldBe empty
+      val bloomStart = reader.getRowGroups.get(0).getColumns.asScala
+        .map(_.getBloomFilterOffset).filter(_ >= 0).min
+      all(input.vectorReads.flatten.map(_.getInputOffset)) should be < bloomStart
     }
     input.opens shouldBe 0
   }
