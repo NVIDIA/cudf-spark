@@ -98,6 +98,7 @@ class ParquetFooterReadSuite
     var closes = 0
     var bodyReads = 0
     var tailReads = 0
+    val tailBuffers = ArrayBuffer.empty[HostMemoryBuffer]
     val vectorReads = ArrayBuffer.empty[Seq[CopyRange]]
     var failBodyRead = false
     var failTailRead = false
@@ -129,6 +130,7 @@ class ParquetFooterReadSuite
 
     override def readTail(length: Long, output: HostMemoryBuffer): Unit = {
       tailReads += 1
+      tailBuffers += output
       if (failTailRead) throw new IOException("tail read failed")
       output.setBytes(0, data, data.length - length, length)
     }
@@ -427,6 +429,47 @@ class ParquetFooterReadSuite
     awaitCachedFooter(input)
     input.opens shouldBe 0
     input.closes shouldBe 0
+  }
+
+  test("footer buffers are released before reader close and getters need no source reads") {
+    val fixture = Paths.get(getClass.getResource("/disorder-read-schema.parquet").toURI)
+    val input = new MemoryFile(Files.readAllBytes(fixture))
+    input.failOpen = true
+    input.failBodyRead = true
+    val hits = new LocalGpuMetric
+    val misses = new LocalGpuMetric
+    val metrics: Map[String, GpuMetric] = Map(
+      GpuMetric.FILECACHE_FOOTER_HITS -> hits, GpuMetric.FILECACHE_FOOTER_MISSES -> misses)
+    withResource(GpuParquetIO.openReader(input, new Path(input.path()),
+        ParquetReadOptions.builder().build(), metrics)) { reader =>
+      val footer = reader.getFooter
+      val metadata = reader.getFileMetaData
+      input.tailReads shouldBe 1
+      awaitCachedFooter(input)
+      eventually(timeout(Span(10, Seconds))) {
+        all(input.tailBuffers.map(_.getRefCount)) shouldBe 0
+      }
+      input.failTailRead = true
+      input.failVectorRead = true
+      (0 until 5).foreach { _ =>
+        (reader.getFooter eq footer) shouldBe true
+        (reader.getFileMetaData eq metadata) shouldBe true
+      }
+      misses.value shouldBe 1L
+      hits.value shouldBe 0L
+      withResource(GpuParquetIO.openReader(input, new Path(input.path()),
+          ParquetReadOptions.builder().build(), metrics)) { cached =>
+        cached.getFooter.getBlocks.asScala.map(b => (b.getStartingPos, b.getRowCount)) shouldBe
+          footer.getBlocks.asScala.map(b => (b.getStartingPos, b.getRowCount))
+        cached.getFileMetaData.getSchema shouldBe metadata.getSchema
+      }
+      hits.value shouldBe 1L
+      misses.value shouldBe 1L
+      input.tailReads shouldBe 1
+      input.vectorReads shouldBe empty
+      input.opens shouldBe 0
+      input.bodyReads shouldBe 0
+    }
   }
 
   private val filterSchema = new Schema(

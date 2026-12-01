@@ -24,7 +24,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 
 import ai.rapids.cudf.HostMemoryBuffer;
@@ -38,7 +37,6 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
-import org.apache.iceberg.shaded.org.apache.parquet.column.ColumnDescriptor;
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPage;
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPageReadStore;
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.PageReadStore;
@@ -71,12 +69,11 @@ public class GpuParquetFileReader extends ParquetFileReader {
   private final IcebergInputFile inputFile;
   private final Path filePath;
   private final ParquetReadOptions options;
-  private final HostMemoryBuffer footerBuffer;
-  private final ParquetMetadata metadata;
+  private final ParquetMetadata cachedFooter;
   private final FileMetaData fileMetadata;
-  private final GpuParquetMetadataReader.BloomReadAhead bloomReadAhead;
-  private final Map<Long, RowGroupMetadata> groups = new HashMap<>();
-  private final Map<ColumnKey, BlockMetaData> blocksByColumn = new HashMap<>();
+  private final GpuParquetBloomReadAhead bloomReadAhead;
+  private final Map<Long, GpuParquetRowGroupMetadata> groups = new HashMap<>();
+  private final Map<GpuParquetColumnKey, BlockMetaData> blocksByColumn = new HashMap<>();
   private List<BlockMetaData> selectedBlocks;
   private Set<ColumnPath> predicateColumns = Collections.emptySet();
   private boolean closed;
@@ -87,50 +84,22 @@ public class GpuParquetFileReader extends ParquetFileReader {
       IcebergInputFile inputFile,
       Path filePath,
       ParquetReadOptions options,
-      HostMemoryBuffer footerBuffer,
       InputFile footerFile,
       SeekableInputStream footerStream) throws IOException {
     super(footerFile, footerOptions(options), footerStream);
     this.inputFile = inputFile;
     this.filePath = filePath;
     this.options = options;
-    this.footerBuffer = footerBuffer;
-    // Reuse the parent's parsed objects, not just the shared cache of serialized footer bytes.
-    metadata = super.getFooter();
-    fileMetadata = metadata.getFileMetaData();
-    selectedBlocks = metadata.getBlocks();
-    bloomReadAhead = new GpuParquetMetadataReader.BloomReadAhead(this::getFileLength);
-    for (BlockMetaData block : metadata.getBlocks()) {
+    // The parent receives only FileCache/readTail bytes through an in-memory InputFile.
+    // Its constructor has already parsed and cached them; this accessor performs no I/O.
+    cachedFooter = super.getFooter();
+    fileMetadata = cachedFooter.getFileMetaData();
+    selectedBlocks = cachedFooter.getBlocks();
+    bloomReadAhead = new GpuParquetBloomReadAhead(this::getFileLength);
+    for (BlockMetaData block : cachedFooter.getBlocks()) {
       for (ColumnChunkMetaData column : block.getColumns()) {
-        blocksByColumn.put(new ColumnKey(column), block);
+        blocksByColumn.put(new GpuParquetColumnKey(column), block);
       }
-    }
-  }
-
-  private static final class ColumnKey {
-    private final int rowGroupOrdinal;
-    private final long startingPos;
-    private final ColumnPath path;
-
-    private ColumnKey(ColumnChunkMetaData column) {
-      rowGroupOrdinal = column.getRowGroupOrdinal();
-      startingPos = column.getStartingPos();
-      path = column.getPath();
-    }
-
-    @Override
-    public boolean equals(Object other) {
-      if (!(other instanceof ColumnKey)) {
-        return false;
-      }
-      ColumnKey that = (ColumnKey) other;
-      return rowGroupOrdinal == that.rowGroupOrdinal && startingPos == that.startingPos &&
-          path.equals(that.path);
-    }
-
-    @Override
-    public int hashCode() {
-      return Objects.hash(rowGroupOrdinal, startingPos, path);
     }
   }
 
@@ -142,19 +111,23 @@ public class GpuParquetFileReader extends ParquetFileReader {
     return fileLength;
   }
 
-  private void checkOpen() {
+  void checkOpen() {
     if (closed) {
       throw new IllegalArgumentException("Parquet metadata reader is closed");
     }
   }
 
-  private RowGroupMetadata group(BlockMetaData block) {
+  private GpuParquetRowGroupMetadata group(BlockMetaData block) {
     checkOpen();
-    return groups.computeIfAbsent(block.getStartingPos(), ignored -> new RowGroupMetadata(block));
+    return groups.computeIfAbsent(block.getStartingPos(), ignored -> {
+      GpuParquetMetadataReader reads = new GpuParquetMetadataReader(inputFile,
+          this::getFileLength, options, block, () -> predicateColumns, bloomReadAhead);
+      return new GpuParquetRowGroupMetadata(this, block, options.getAllocator(), reads);
+    });
   }
 
-  private RowGroupMetadata group(ColumnChunkMetaData column) {
-    BlockMetaData block = blocksByColumn.get(new ColumnKey(column));
+  private GpuParquetRowGroupMetadata group(ColumnChunkMetaData column) {
+    BlockMetaData block = blocksByColumn.get(new GpuParquetColumnKey(column));
     if (block == null) {
       throw new IllegalArgumentException("Column " + column.getPath() + " is not in this reader");
     }
@@ -178,81 +151,15 @@ public class GpuParquetFileReader extends ParquetFileReader {
 
   /** The GPU filter consumes one row group's dictionaries/blooms before moving to the next. */
   public void releaseRowGroup(BlockMetaData block) {
-    try (RowGroupMetadata ignored = groups.remove(block.getStartingPos())) {
+    try (GpuParquetRowGroupMetadata ignored = groups.remove(block.getStartingPos())) {
       // Closing the removed context invalidates its stores and releases its buffers.
     }
   }
 
-  private final class RowGroupMetadata implements AutoCloseable {
-    private final BlockMetaData block;
-    private final GpuParquetMetadataReader reads;
-    private DictionaryPageReader dictionaries;
-    private BloomFilterReader blooms;
-    private boolean released;
-
-    private RowGroupMetadata(BlockMetaData block) {
-      this.block = block;
-      reads = new GpuParquetMetadataReader(inputFile, GpuParquetFileReader.this::getFileLength,
-          options, block, () -> predicateColumns, bloomReadAhead);
-    }
-
-    private DictionaryPageReader dictionaryReader() {
-      if (dictionaries == null) {
-        dictionaries = new DictionaryPageReader(GpuParquetFileReader.this, block,
-            options.getAllocator()) {
-          private boolean storeClosed;
-
-          @Override
-          public DictionaryPage readDictionaryPage(ColumnDescriptor column) {
-            checkOpen();
-            if (storeClosed) {
-              throw new IllegalArgumentException("Parquet dictionary reader is closed");
-            }
-            return super.readDictionaryPage(column);
-          }
-
-          @Override
-          public void close() {
-            if (!storeClosed) {
-              storeClosed = true;
-              dictionaries = null;
-              super.close();
-            }
-          }
-        };
-      }
-      return dictionaries;
-    }
-
-    private BloomFilterReader bloomReader() {
-      if (blooms == null) {
-        blooms = new BloomFilterReader(GpuParquetFileReader.this, block) {
-          @Override
-          public BloomFilter readBloomFilter(ColumnChunkMetaData column) {
-            checkOpen();
-            if (released) {
-              throw new IllegalArgumentException("Parquet row-group metadata is released");
-            }
-            return super.readBloomFilter(column);
-          }
-        };
-      }
-      return blooms;
-    }
-
-    @Override
-    public void close() {
-      released = true;
-      try (DictionaryPageReader ignored = dictionaries) {
-        blooms = null;
-        reads.clear();
-      }
-    }
-  }
-
+  /** Returns the parsed cache-backed footer; never opens or reads the source file. */
   @Override
   public ParquetMetadata getFooter() {
-    return metadata;
+    return cachedFooter;
   }
 
   @Override
@@ -294,7 +201,7 @@ public class GpuParquetFileReader extends ParquetFileReader {
 
   @Override
   public DictionaryPage readDictionary(ColumnChunkMetaData column) throws IOException {
-    return group(column).reads.readDictionary(column);
+    return group(column).readDictionary(column);
   }
 
   @Override
@@ -310,7 +217,7 @@ public class GpuParquetFileReader extends ParquetFileReader {
 
   @Override
   public BloomFilter readBloomFilter(ColumnChunkMetaData column) throws IOException {
-    return group(column).reads.readBloomFilter(column);
+    return group(column).readBloomFilter(column);
   }
 
   private void filterBlocks() throws IOException {
@@ -329,7 +236,7 @@ public class GpuParquetFileReader extends ParquetFileReader {
         levels.add(FilterLevel.BLOOMFILTER);
       }
       List<BlockMetaData> selected = new ArrayList<>();
-      for (BlockMetaData block : metadata.getBlocks()) {
+      for (BlockMetaData block : cachedFooter.getBlocks()) {
         try {
           selected.addAll(RowGroupFilter.filterRowGroups(levels, options.getRecordFilter(),
               Collections.singletonList(block), this));
@@ -414,15 +321,13 @@ public class GpuParquetFileReader extends ParquetFileReader {
   public void close() throws IOException {
     if (!closed) {
       closed = true;
-      try (HostMemoryBuffer ignored = footerBuffer) {
-        try {
-          List<RowGroupMetadata> remaining = new ArrayList<>(groups.values());
-          groups.clear();
-          bloomReadAhead.clear();
-          AutoCloseables.uncheckedClose(remaining);
-        } finally {
-          super.close(); // Owns the shared codec factory and the in-memory stream.
-        }
+      try {
+        List<GpuParquetRowGroupMetadata> remaining = new ArrayList<>(groups.values());
+        groups.clear();
+        bloomReadAhead.clear();
+        AutoCloseables.uncheckedClose(remaining);
+      } finally {
+        super.close(); // Owns the shared codec factory and the in-memory stream.
       }
     }
   }
@@ -437,27 +342,30 @@ public class GpuParquetFileReader extends ParquetFileReader {
       Path filePath,
       ParquetReadOptions options,
       scala.collection.immutable.Map<String, GpuMetric> metrics) throws IOException {
-    HostMemoryBuffer buffer = null;
-    SeekableInputStream stream = null;
-    GpuParquetFileReader reader;
-    // These owners transfer to the reader only after construction succeeds.
+    GpuParquetFileReader reader = null;
     try {
-      buffer = ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-          () -> ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath));
-      InputFile file = ToIcebergShaded.shade(new HMBInputFile(buffer));
-      stream = file.newStream();
-      reader = new GpuParquetFileReader(inputFile, filePath, options, buffer, file, stream);
-    } catch (Throwable failure) {
-      try (Closeable codecs = () -> options.getCodecFactory().release();
-           HostMemoryBuffer failedBuffer = buffer;
-           SeekableInputStream failedStream = stream) {
-        throw failure;
+      // The footer buffer is needed only while the parent parses its in-memory contents.
+      // The shared cache keeps its own entry; this reader needs only the parsed metadata.
+      try (HostMemoryBuffer buffer = ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
+          () -> ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) {
+        InputFile file = ToIcebergShaded.shade(new HMBInputFile(buffer));
+        SeekableInputStream stream = file.newStream();
+        try {
+          reader = new GpuParquetFileReader(inputFile, filePath, options, file, stream);
+        } catch (Throwable failure) {
+          try (SeekableInputStream failedStream = stream) {
+            throw failure;
+          }
+        }
       }
-    }
-    try {
       reader.filterBlocks();
       return reader;
     } catch (Throwable failure) {
+      if (reader == null) {
+        try (Closeable codecs = () -> options.getCodecFactory().release()) {
+          throw failure;
+        }
+      }
       try (GpuParquetFileReader failedReader = reader) {
         throw failure;
       }
