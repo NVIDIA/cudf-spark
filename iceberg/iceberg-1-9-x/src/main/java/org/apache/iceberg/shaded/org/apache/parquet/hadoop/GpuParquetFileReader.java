@@ -105,7 +105,7 @@ public class GpuParquetFileReader extends ParquetFileReader {
     return fileLength;
   }
 
-  void checkOpen() {
+  private void checkOpen() {
     if (closed) {
       throw new IllegalArgumentException("Parquet metadata reader is closed");
     }
@@ -155,7 +155,7 @@ public class GpuParquetFileReader extends ParquetFileReader {
   /** The GPU filter consumes one row group's dictionaries/blooms before moving to the next. */
   public void releaseRowGroup(BlockMetaData block) {
     try (GpuParquetRowGroupMetadata ignored = groups.remove(block.getStartingPos())) {
-      // Closing the removed context invalidates its stores and releases its buffers.
+      // Closing the removed context releases its dictionary buffers and prefetched bytes.
     }
   }
 

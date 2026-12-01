@@ -30,9 +30,8 @@ final class GpuParquetRowGroupMetadata implements AutoCloseable {
   private final BlockMetaData block;
   private final ByteBufferAllocator allocator;
   private final GpuParquetMetadataReader reads;
-  private GpuParquetDictionaryPageReader dictionaries;
-  private GpuParquetBloomFilterReader blooms;
-  private boolean released;
+  private DictionaryPageReader dictionaries;
+  private BloomFilterReader blooms;
 
   GpuParquetRowGroupMetadata(GpuParquetFileReader reader, BlockMetaData block,
       ByteBufferAllocator allocator, GpuParquetMetadataReader reads) {
@@ -43,15 +42,15 @@ final class GpuParquetRowGroupMetadata implements AutoCloseable {
   }
 
   DictionaryPageReader dictionaryReader() {
-    if (dictionaries == null || dictionaries.isClosed()) {
-      dictionaries = new GpuParquetDictionaryPageReader(reader, block, allocator);
+    if (dictionaries == null) {
+      dictionaries = new DictionaryPageReader(reader, block, allocator);
     }
     return dictionaries;
   }
 
   BloomFilterReader bloomReader() {
     if (blooms == null) {
-      blooms = new GpuParquetBloomFilterReader(reader, block, this);
+      blooms = new BloomFilterReader(reader, block);
     }
     return blooms;
   }
@@ -64,14 +63,9 @@ final class GpuParquetRowGroupMetadata implements AutoCloseable {
     return reads.readBloomFilter(column);
   }
 
-  boolean isReleased() {
-    return released;
-  }
-
   @Override
   public void close() {
-    released = true;
-    try (GpuParquetDictionaryPageReader ignored = dictionaries) {
+    try (DictionaryPageReader ignored = dictionaries) {
       dictionaries = null;
       blooms = null;
       reads.clear();

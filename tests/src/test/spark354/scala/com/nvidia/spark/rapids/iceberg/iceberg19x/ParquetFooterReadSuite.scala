@@ -264,7 +264,7 @@ class ParquetFooterReadSuite
               val dictionaries: DictionaryPageReadStore = actual.getDictionaryReader(block)
               val expectedDictionaries: DictionaryPageReadStore =
                 expected.getDictionaryReader(index)
-              withResource(Seq(dictionaries, expectedDictionaries)) { _ =>
+              withResource(expectedDictionaries) { _ =>
                 columns.foreach { column =>
                   val page = dictionaries.readDictionaryPage(column)
                   val expectedPage = expectedDictionaries.readDictionaryPage(column)
@@ -280,6 +280,7 @@ class ParquetFooterReadSuite
                   }
                 }
               }
+              actual.asInstanceOf[GpuParquetFileReader].releaseRowGroup(block)
             }
             dictionaryCount should be > 0
             input.vectorReads should not be empty
@@ -570,10 +571,9 @@ class ParquetFooterReadSuite
         (dictionaries.readDictionaryPage(columns.head) eq first) shouldBe true
         dictionaries.readDictionaryPage(columns(1)) should not be null
         input.vectorReads.size shouldBe reads
-        withResource(dictionaries) { _ => () }
-        (reader.getDictionaryReader(block) eq dictionaries) shouldBe false
         reader.releaseRowGroup(block)
         val reloaded: DictionaryPageReadStore = reader.getDictionaryReader(block)
+        (reloaded eq dictionaries) shouldBe false
         reloaded.readDictionaryPage(columns.head) should not be null
     }
     input.opens shouldBe 0
@@ -695,9 +695,6 @@ class ParquetFooterReadSuite
       dictionaries.readDictionaryPage(schema.getColumns.get(1)) should not be null
       (dictionaries.readDictionaryPage(schema.getColumns.get(0)) eq first) shouldBe true
       reader.releaseRowGroup(block)
-      intercept[IllegalArgumentException] {
-        dictionaries.readDictionaryPage(schema.getColumns.get(0))
-      }
     }
     input.opens shouldBe 0
   }
@@ -756,7 +753,6 @@ class ParquetFooterReadSuite
         val present = column.getStatistics.genericGetMin.asInstanceOf[Integer].intValue()
         bloom.findHash(bloom.hash(present)) shouldBe true
         reader.releaseRowGroup(block)
-        intercept[IllegalArgumentException] { blooms.readBloomFilter(column) }
       }
       input.vectorReads.size - failedReads should be < blocks.size
       all(input.vectorReads.flatten.map(_.getLength)) should be <= 32L * 1024
