@@ -39,7 +39,7 @@ class GpuSparkBatch(
       parentScan.metrics,
       parentScan.rapidsConf,
       parentScan.queryUsesInputFile,
-      parentScan.splitTotals)
+      parentScan.splitTotals.filter(_ => GpuSparkBatch.sizable(parentScan.cpuScan)))
   }
 
   override def planInputPartitions(): Array[InputPartition] = {
@@ -52,8 +52,8 @@ class GpuSparkBatch(
     val hadoopConf = sparkContext.broadcast(
       new SerializableConfiguration(sparkContext.hadoopConfiguration))
 
-    // The same key and size are used to decide and to record.
-    val key = parentScan.historyKey()
+    // The same key and size are used to decide and to record; no key, nothing recorded.
+    val key = if (GpuSparkBatch.sizable(parentScan.cpuScan)) parentScan.historyKey() else None
     lazy val listedBytes =
       GpuSparkScanAccess.dataBytes(GpuSparkScanAccess.tasks(parentScan.cpuScan))
     val cpuPartitions = key.flatMap { k =>
@@ -92,10 +92,28 @@ class GpuSparkBatch(
 object GpuSparkBatch extends Logging {
 
   private val warnedNotRegrouped = new AtomicBoolean(false)
+
+  /**
+   * Whether history sizes and records this scan. Not metadata tables, scans grouped by partition
+   * key, or scans with delete files (merge-on-read, deletion vectors): their delete files' bytes
+   * and columns are not the data files' ratio, and the GPU reader disables coalescing for them.
+   * A `split-size` read option keeps Iceberg's groups (see `regroup`) but is still recorded.
+   */
+  def sizable(cpuScan: Scan): Boolean =
+    try {
+      GpuSparkScanAccess.isBatchQueryScan(cpuScan) &&
+        !GpuSparkScanAccess.isMetadataScan(cpuScan) &&
+        GpuSparkScanAccess.groupingKeyType(cpuScan).fields().isEmpty &&
+        !GpuSparkScanAccess.hasDeletes(GpuSparkScanAccess.tasks(cpuScan))
+    } catch {
+      case NonFatal(e) =>
+        logDebug(s"Iceberg scan not sized by history: $e")
+        false
+    }
+
   /**
    * The scan's tasks regrouped by `decide(listedBytes, icebergSplit)`, or None to keep Iceberg's
-   * groups. Scans with delete files are skipped: the GPU reader disables coalescing for any
-   * partition that has them.
+   * groups: for a scan that is not `sizable`, or has a `split-size` read option.
    */
   def regroup(
       cpuScan: Scan,
@@ -103,11 +121,7 @@ object GpuSparkBatch extends Logging {
       listedBytes: => Long,
       decide: (Long, Long) => Long): Option[Array[InputPartition]] = {
     try {
-      if (!GpuSparkScanAccess.isBatchQueryScan(cpuScan) ||
-          GpuSparkScanAccess.isMetadataScan(cpuScan) ||
-          !GpuSparkScanAccess.groupingKeyType(cpuScan).fields().isEmpty ||
-          GpuSparkScanAccess.hasExplicitSplitSize(cpuScan) ||
-          GpuSparkScanAccess.hasDeletes(GpuSparkScanAccess.tasks(cpuScan))) {
+      if (!sizable(cpuScan) || GpuSparkScanAccess.hasExplicitSplitSize(cpuScan)) {
         None
       } else {
         val icebergSplit = GpuSparkScanAccess.splitSize(cpuScan)

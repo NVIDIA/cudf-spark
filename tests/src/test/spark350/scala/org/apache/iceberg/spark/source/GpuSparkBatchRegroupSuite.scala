@@ -139,6 +139,18 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     }
   }
 
+  test("history neither sizes nor records metadata, partition-key-grouped or delete-file scans") {
+    assert(GpuSparkBatch.sizable(scanOf(spark.table("local.db.t"))))
+    // A split-size read option keeps Iceberg's groups, but the scan is still recorded.
+    assert(GpuSparkBatch.sizable(
+      scanOf(spark.read.option("split-size", (64 * kb).toString).table("local.db.t"))))
+    assert(!GpuSparkBatch.sizable(scanOf(spark.table("local.db.mor"))))
+    assert(!GpuSparkBatch.sizable(scanOf(spark.table("local.db.t.files"))))
+    withSqlConf("spark.sql.iceberg.planning.preserve-data-grouping" -> "true") {
+      assert(!GpuSparkBatch.sizable(scanOf(spark.table("local.db.t"))))
+    }
+  }
+
   test("Iceberg's groups are kept when there is nothing to regroup by or it is not safe") {
     val notAsked: (Long, Long) => Long = (_, _) => fail("the decision must not be asked")
     def table = scanOf(spark.table("local.db.t"))
