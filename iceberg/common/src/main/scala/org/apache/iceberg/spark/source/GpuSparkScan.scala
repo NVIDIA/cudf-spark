@@ -76,7 +76,8 @@ abstract class GpuSparkScan(val cpuScan: Scan,
 
   /** History key at this planning (runtime filters can change it); None when history is off. */
   def historyKey(): Option[PlanKey] = ScanSplitHeuristic.historyKey {
-    // Only batch query scans hold runtime filters as expressions.
+    // History sizes only batch query scans (see GpuSparkBatch.sizable); read their runtime
+    // filters, and no other scan's.
     val runtimeFilters =
       if (GpuSparkScanAccess.isBatchQueryScan(cpuScan)) {
         Option(GpuSparkScanAccess.runtimeFilterExpressions(cpuScan))
