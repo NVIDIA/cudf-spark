@@ -22,8 +22,8 @@ import java.nio.charset.StandardCharsets.UTF_8
 import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.perf.PlanKey
-import org.apache.iceberg.expressions.{And, BoundPredicate, BoundReference, Expression,
-  NamedReference, Not, Or, UnboundPredicate}
+import org.apache.iceberg.expressions.{And, Expression, NamedReference, Not, Or,
+  UnboundPredicate}
 
 import org.apache.spark.sql.catalyst.expressions.XXH64
 import org.apache.spark.sql.types.StructType
@@ -49,14 +49,30 @@ object IcebergPlanKey {
       unordered(runtime.map(c => hash(shape(c))))).reduce(mix)
     val withValues = (pushed ++ runtime).exists(c => values(c).nonEmpty)
     val literals = if (withValues) {
-      def keyed(cs: Seq[Expression]) =
-        unordered(cs.map(c => hash(shape(c) + "=" + values(c).mkString(","))))
+      def keyed(cs: Seq[Expression]) = unordered(cs.map(c => mix(hash(shape(c)), valuesHash(c))))
       mix(keyed(pushed), keyed(runtime))
     } else {
       PlanKey.NONE
     }
-    Some(PlanKey(plan, literals))
+    def describe(all: Boolean): String = {
+      val literalsText = capped((pushed ++ runtime).flatMap(values).mkString(", "), MaxLiteralChars)
+      if (all) {
+        s"$table columns=${capped(readSchema.fieldNames.mkString(","), MaxPartChars)} " +
+          s"filters=${capped((pushed ++ runtime).map(shape).mkString(", "), MaxPartChars)} " +
+          s"literals=$literalsText"
+      } else {
+        literalsText
+      }
+    }
+    Some(new PlanKey(plan, literals, table, describe))
   }
+
+  /** Longest part of the readable key, as for file scan keys. */
+  private val MaxPartChars = 300
+  private val MaxLiteralChars = 100
+
+  private def capped(s: String, max: Int): String =
+    if (s.length <= max) s else s.take(max) + "..."
 
   private def conjuncts(e: Expression): Seq[Expression] = e match {
     case and: And => conjuncts(and.left()) ++ conjuncts(and.right())
@@ -69,28 +85,35 @@ object IcebergPlanKey {
     case or: Or => s"or(${shape(or.left())},${shape(or.right())})"
     case not: Not => s"not(${shape(not.child())})"
     case p: UnboundPredicate[_] => s"${p.op()}(${column(p.term())})"
-    case p: BoundPredicate[_] => s"${p.op()}(${column(p.term())})"
     case other => other.op().toString
   }
 
-  /** The values, in a fixed order; empty for a filter without values. */
+  /** The values as text, for the log; empty for a filter without values. */
   private def values(e: Expression): Seq[String] = e match {
     case and: And => values(and.left()) ++ values(and.right())
     case or: Or => values(or.left()) ++ values(or.right())
     case not: Not => values(not.child())
     case p: UnboundPredicate[_] =>
-      Option(p.literals()).map(_.asScala.map(l => text(l.value())).sorted.toSeq)
-        .getOrElse(Seq.empty)
-    case p: BoundPredicate[_] if p.isLiteralPredicate =>
-      Seq(text(p.asLiteralPredicate().literal().value()))
-    case p: BoundPredicate[_] if p.isSetPredicate =>
-      p.asSetPredicate().literalSet().asScala.map(text).toSeq.sorted
+      Option(p.literals()).map(_.asScala.map(l => text(l.value())).toSeq).getOrElse(Seq.empty)
     case _ => Seq.empty
+  }
+
+  /**
+   * The values' hash: a predicate's values each hashed on their own and combined in any order
+   * (an IN list), the parts of a compound filter in the order its shape fixes.
+   */
+  private def valuesHash(e: Expression): Long = e match {
+    case and: And => mix(valuesHash(and.left()), valuesHash(and.right()))
+    case or: Or => mix(valuesHash(or.left()), valuesHash(or.right()))
+    case not: Not => valuesHash(not.child())
+    case p: UnboundPredicate[_] =>
+      Option(p.literals()).map(ls => unordered(ls.asScala.map(l => hash(text(l.value()))).toSeq))
+        .getOrElse(0L)
+    case _ => 0L
   }
 
   private def column(term: AnyRef): String = term match {
     case ref: NamedReference[_] => ref.name()
-    case ref: BoundReference[_] => ref.name()
     case other => String.valueOf(other)
   }
 

@@ -21,9 +21,7 @@ spark-rapids-shim-json-lines ***/
 package org.apache.iceberg.spark.source
 
 import com.nvidia.spark.rapids.perf.PlanKey
-import org.apache.iceberg.Schema
-import org.apache.iceberg.expressions.{Binder, Expression, Expressions}
-import org.apache.iceberg.types.Types
+import org.apache.iceberg.expressions.{Expression, Expressions}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
@@ -49,7 +47,9 @@ class IcebergPlanKeySuite extends AnyFunSuite {
         Expressions.equal("p", 1) -> Expressions.equal("p", 2),
         Expressions.greaterThan("id", 5L) -> Expressions.greaterThan("id", 6L),
         Expressions.equal("s", "a") -> Expressions.equal("s", "b"),
-        Expressions.in("p", 1, 2) -> Expressions.in("p", 1, 3))) {
+        Expressions.in("p", 1, 2) -> Expressions.in("p", 1, 3),
+        // values are hashed one by one, so a comma inside a value does not join two values
+        Expressions.in("s", "a,b") -> Expressions.in("s", "a", "b"))) {
       assert(key(x).plan == key(y).plan, x)
       assert(key(x).literals != key(y).literals, x)
     }
@@ -76,14 +76,10 @@ class IcebergPlanKeySuite extends AnyFunSuite {
     assert(one.plan == other.plan && one.literals != other.literals)
   }
 
-  test("a bound filter keys like the unbound one") {
-    val schema = new Schema(
-      Types.NestedField.required(1, "id", Types.LongType.get()),
-      Types.NestedField.required(2, "p", Types.IntegerType.get()),
-      Types.NestedField.optional(3, "s", Types.StringType.get()))
-    val filters = Seq(Expressions.and(Expressions.greaterThan("id", 5L), Expressions.in("p", 1, 2)),
-      Expressions.startsWith("s", "ab"), Expressions.notNull("s"))
-    val bound = filters.map(f => Binder.bind(schema.asStruct(), f, true))
-    assert(key(bound: _*) == key(filters: _*))
+  test("the key carries the table, and the literals as text for the log") {
+    val k = key(Expressions.equal("p", 1), Expressions.in("s", "x", "y"))
+    assert(k.source == "db.t")
+    assert(k.literalsText.split(", ").toSet == Set("1", "x", "y"))
+    assert(k.text.startsWith("db.t columns=id,p,s filters="))
   }
 }
