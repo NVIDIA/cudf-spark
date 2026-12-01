@@ -540,8 +540,9 @@ def test_hash_partition_zero_column_literal_key(num_parts, by_partition):
 
 @pytest.mark.skipif(not is_spark_500_or_later(),
                     reason="SPARK-58317 PartitioningCollection intersection is Spark 5.0+ only")
+@pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
 @ignore_order(local=True)
-def test_union_partitioning_collection_intersection():
+def test_union_partitioning_collection_intersection(aqe_enabled):
     def doit(spark):
         spark.sql("CREATE OR REPLACE TEMPORARY VIEW t1 AS "
                   "SELECT * FROM VALUES (1, 2, 4), (1, 3, 5), (2, 2, 3) AS t1(c1, c2, c3)")
@@ -564,18 +565,70 @@ def test_union_partitioning_collection_intersection():
         "spark.sql.unionOutputPartitioning": "true",
         "spark.sql.autoBroadcastJoinThreshold": "-1",
         "spark.sql.join.preferSortMergeJoin": "false",
-        "spark.sql.adaptive.enabled": "false"
+        "spark.sql.adaptive.enabled": aqe_enabled,
     }
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         doit,
-        exist_classes = 'GpuUnionExec',
-        conf = conf)
+        exist_classes='GpuUnionExec',
+        conf=conf)
+
+
+@pytest.mark.skipif(not is_spark_500_or_later(),
+                    reason="SPARK-58317 PartitioningCollection pass-through is Spark 5.0+ only")
+@pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
+@ignore_order(local=True)
+def test_union_partitioning_collection_multi_candidate(aqe_enabled):
+    def doit(spark):
+        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t1 AS "
+                  "SELECT * FROM VALUES (1, 10), (2, 20), (3, 30) AS t1(c1, v)")
+        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t2 AS "
+                  "SELECT * FROM VALUES (1, 100), (2, 200) AS t2(c1, w)")
+        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t3 AS "
+                  "SELECT * FROM VALUES (1, 40), (3, 50) AS t3(c1, v)")
+        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t4 AS "
+                  "SELECT * FROM VALUES (1, 300), (3, 400) AS t4(c1, w)")
+        return spark.sql("""
+            SELECT b, sum(v), sum(w) FROM (
+              SELECT /*+ SHUFFLE_HASH(t2) */ t1.c1 AS a, t2.c1 AS b, t1.v, t2.w
+              FROM t1 JOIN t2 ON t1.c1 = t2.c1
+              UNION ALL
+              SELECT /*+ SHUFFLE_HASH(t4) */ t3.c1 AS a, t4.c1 AS b, t3.v, t4.w
+              FROM t3 JOIN t4 ON t3.c1 = t4.c1
+            ) GROUP BY b
+        """)
+    conf = {
+        "spark.sql.unionOutputPartitioning": "true",
+        "spark.sql.autoBroadcastJoinThreshold": "-1",
+        "spark.sql.join.preferSortMergeJoin": "false",
+        "spark.sql.adaptive.enabled": aqe_enabled,
+        "spark.sql.adaptive.coalescePartitions.enabled": "false",
+        "spark.sql.shuffle.partitions": "4",
+    }
+
+    def _assert_multi_candidate_collection(cpu_plan, gpu_plan):
+        union_nodes = [
+            node for node in collect_plan_nodes(gpu_plan, include_wrapped=True, deduplicate=True)
+            if node.getClass().getSimpleName() == "GpuUnionExec"
+        ]
+        assert len(union_nodes) == 1, f"Expected 1 GpuUnionExec, got {len(union_nodes)}"
+        partitioning = union_nodes[0].outputPartitioning()
+        assert partitioning.getClass().getSimpleName() == "PartitioningCollection", \
+            f"Expected PartitioningCollection, got {partitioning.getClass().getSimpleName()}"
+        assert partitioning.partitionings().size() == 2, \
+            f"Expected 2 candidate partitionings, got {partitioning.partitionings().size()}"
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        doit,
+        exist_classes='GpuUnionExec',
+        conf=conf,
+        gpu_plan_assertion=_assert_multi_candidate_collection)
 
 
 @pytest.mark.skipif(not is_spark_500_or_later(),
                     reason="SPARK-58819 attribute normalization is Spark 5.0+ only")
+@pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
 @ignore_order(local=True)
-def test_union_attribute_normalization():
+def test_union_attribute_normalization(aqe_enabled):
     def doit(spark):
         # t1 and t2 include nulls to ensure nullable input columns
         spark.sql("CREATE OR REPLACE TEMPORARY VIEW t1 AS "
@@ -593,20 +646,66 @@ def test_union_attribute_normalization():
         """)
     conf = {
         "spark.sql.unionOutputPartitioning": "true",
-        "spark.sql.adaptive.enabled": "false"
+        "spark.sql.adaptive.enabled": aqe_enabled,
+        "spark.sql.adaptive.coalescePartitions.enabled": "false",
     }
 
     def _assert_union_preserves_hash_partitioning(cpu_plan, gpu_plan):
-        union_nodes = [node for node in collect_plan_nodes(gpu_plan)
-                       if node.getClass().getSimpleName() == "GpuUnionExec"]
+        union_nodes = [
+            node for node in collect_plan_nodes(gpu_plan, include_wrapped=True, deduplicate=True)
+            if node.getClass().getSimpleName() == "GpuUnionExec"
+        ]
         assert len(union_nodes) == 1, f"Expected 1 GpuUnionExec, got {len(union_nodes)}"
         union_node = union_nodes[0]
         partitioning = union_node.outputPartitioning()
-        assert partitioning.getClass().getSimpleName() == "HashPartitioning",             f"Expected HashPartitioning, got {partitioning.getClass().getSimpleName()}"
+        assert partitioning.getClass().getSimpleName() == "HashPartitioning", \
+            f"Expected HashPartitioning, got {partitioning.getClass().getSimpleName()}"
         assert partitioning.numPartitions() == 4
 
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         doit,
-        exist_classes = 'GpuUnionExec',
-        conf = conf,
-        gpu_plan_assertion = _assert_union_preserves_hash_partitioning)
+        exist_classes='GpuUnionExec',
+        conf=conf,
+        gpu_plan_assertion=_assert_union_preserves_hash_partitioning)
+
+
+@allow_non_gpu("BatchScanExec")
+@pytest.mark.skipif(not is_spark_500_or_later(),
+                    reason="Spark 5.0 KeyedPartitioning union support")
+@pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
+@ignore_order(local=True)
+def test_union_keyed_partitioning(aqe_enabled):
+    def doit(spark):
+        source = "com.nvidia.spark.rapids.tests.datasourcev2.GroupPartitionsDataSource"
+        spark.read.format(source).option("side", "left").load() \
+            .createOrReplaceTempView("gp_union_left")
+        spark.read.format(source).option("side", "right").load() \
+            .createOrReplaceTempView("gp_union_right")
+        return spark.sql("""
+            SELECT id, sum(value) FROM (
+              SELECT id, value FROM gp_union_left
+              UNION ALL
+              SELECT id, value FROM gp_union_right
+            ) GROUP BY id
+        """)
+    conf = {
+        "spark.sql.unionOutputPartitioning": "true",
+        "spark.sql.adaptive.enabled": aqe_enabled,
+        "spark.sql.sources.v2.bucketing.enabled": "true",
+        "spark.sql.sources.v2.bucketing.pushPartValues.enabled": "true",
+    }
+
+    def _assert_union_preserves_keyed_partitioning(cpu_plan, gpu_plan):
+        nodes = collect_plan_nodes(gpu_plan, include_wrapped=True, deduplicate=True)
+        union_nodes = [n for n in nodes if n.getClass().getSimpleName() == "GpuUnionExec"]
+        assert len(union_nodes) == 1, f"Expected 1 GpuUnionExec, got {len(union_nodes)}"
+        partitioning = union_nodes[0].outputPartitioning()
+        assert partitioning.getClass().getSimpleName() == "KeyedPartitioning", \
+            f"Expected KeyedPartitioning, got {partitioning.getClass().getSimpleName()}"
+        assert partitioning.numPartitions() == 6
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        doit,
+        exist_classes='GpuUnionExec,GpuGroupPartitionsExec',
+        conf=conf,
+        gpu_plan_assertion=_assert_union_preserves_keyed_partitioning)
