@@ -36,6 +36,7 @@ object OrcFiltersShims {
     // Spark 5's JVM method requires the third argument. Currently only nanosecond timestamp types
     // use the read-schema guard, and GPU ORC rejects those types during planning. Therefore `None`
     // preserves supported behavior and avoids building another schema map for every file split.
+    // If GPU ORC adds nanosecond timestamp support, pass the actual `readSchema` instead of `None`.
     OrcFilters.createFilter(schema, filters, None)
   }
 }
