@@ -36,16 +36,21 @@ the history metrics API (`MetricStores.current()`) only; the driver plugin's
     different partition directory, an expanded glob, a new file list) starts with no history.
   - DSv2 file scans are always keyed by path, so one table read through v1 and through DSv2 has
     two histories.
+
+  An Iceberg scan's `plan` hash covers its table name, the columns read and the shape of its
+  Iceberg filters, pushed and runtime; `literals` covers their values.
 - **Decide**: one call to the store with three queries, each for the newest reading at most
   `maxAgeDays` (default 7) old with the same plan, closest first: exact (the same literals and
   size), near (the same literals, a neighbouring size), related (any literals, the same or a
   neighbouring size). The first that finds a reading gives the ratio, which sets
   `split = targetBatchBytes / ratio`, clamped to `[minBytes, min(maxBytes, listedBytes / minPartitionNum)]`
   (defaults 64 MiB and 4 GiB). If `listedBytes / minPartitionNum` is below `minBytes`, the scan
-  keeps Spark's split.
+  keeps Spark's split (an Iceberg scan, Iceberg's).
 - **minPartitionNum**: resolved as Spark does for file scans: `spark.sql.files.minPartitionNum`,
   else `spark.sql.leafNodeDefaultParallelism`, else the SparkContext's default parallelism (the
-  cores registered when the query plans, if nothing is configured).
+  cores registered when the query plans, if nothing is configured). For an Iceberg scan, the
+  parallelism Iceberg's adaptive split size aims for (by default the larger of the default
+  parallelism and `spark.sql.shuffle.partitions`), where Iceberg has one (not on Spark 3.3/3.4).
 
 | Step | Where |
 |---|---|
@@ -56,8 +61,10 @@ the history metrics API (`MetricStores.current()`) only; the driver plugin's
 
 The v1, Hive, DSv2 and Iceberg scans register every time the exec runs, so a plan that is
 executed again is recorded again. An Iceberg scan registers its newest planning, since runtime
-filtering re-plans it. Iceberg's own groups are kept for metadata tables, partition-key
-grouping, a `split-size` read option, and scans with delete files.
+filtering re-plans it. Iceberg's own groups are kept, and nothing is recorded, for scans other
+than batch query scans (copy-on-write rewrites, changelog and staged scans), metadata tables,
+partition-key grouping, and scans with delete files (merge-on-read, deletion vectors). A
+`split-size` read option also keeps Iceberg's groups, but the scan is still recorded.
 
 Only a `split-size` option on the read itself keeps Iceberg's split. History replaces the split
 that comes from the session conf `spark.sql.iceberg.read.split-size`, the table property
