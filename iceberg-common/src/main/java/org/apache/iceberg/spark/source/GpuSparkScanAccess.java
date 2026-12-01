@@ -23,6 +23,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import org.apache.iceberg.BaseMetadataTable;
 import org.apache.iceberg.Schema;
@@ -31,6 +32,7 @@ import org.apache.iceberg.ScanTaskGroup;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.spark.SparkReadConf;
+import org.apache.iceberg.spark.SparkReadOptions;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.TableScanUtil;
 import org.apache.spark.sql.connector.read.Batch;
@@ -186,9 +188,18 @@ public final class GpuSparkScanAccess {
     }
   }
 
-  /** Whether the split size is set as a read option. */
+  /**
+   * Whether the split size is set as an option on this read. Not Iceberg's splitSizeOption(),
+   * which on newer versions also returns the session conf spark.sql.iceberg.read.split-size.
+   */
   public static boolean hasExplicitSplitSize(Scan scan) {
-    return readConf(scan).splitSizeOption() != null;
+    Object parser = readField(readConf(scan), Object.class, "confParser");
+    for (Object key : readField(parser, Map.class, "options").keySet()) {
+      if (SparkReadOptions.SPLIT_SIZE.equalsIgnoreCase(String.valueOf(key))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Iceberg's input partitions for the scan's tasks regrouped by {@code splitBytes}. */

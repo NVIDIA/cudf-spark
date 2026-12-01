@@ -170,6 +170,16 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(groupsOf(oneParts).map(_.sizeBytes()).max < groupsOf(fullParts).map(_.sizeBytes()).max)
   }
 
+  test("a session-level split size does not keep Iceberg's groups; only a read option does") {
+    withSqlConf("spark.sql.iceberg.read.split-size" -> (64 * kb).toString) {
+      val scan = scanOf(spark.table("local.db.t"))
+      assert(!GpuSparkScanAccess.hasExplicitSplitSize(scan))
+      assert(regroup(scan, (_, split) => split / 2).isDefined)
+    }
+    assert(GpuSparkScanAccess.hasExplicitSplitSize(
+      scanOf(spark.read.option("SPLIT-SIZE", (64 * kb).toString).table("local.db.t"))))
+  }
+
   test("Iceberg's groups are kept when there is nothing to regroup by or it is not safe") {
     val notAsked: (Long, Long) => Long = (_, _) => fail("the decision must not be asked")
     def table = scanOf(spark.table("local.db.t"))
