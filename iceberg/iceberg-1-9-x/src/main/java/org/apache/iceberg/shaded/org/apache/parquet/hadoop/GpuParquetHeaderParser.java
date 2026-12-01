@@ -16,9 +16,10 @@
 
 package org.apache.iceberg.shaded.org.apache.parquet.hadoop;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 
 @FunctionalInterface
 interface GpuParquetHeaderParser<T> {
-  GpuParquetMetadataHeader<T> parse(GpuParquetHeaderInput input) throws IOException;
+  GpuParquetMetadataHeader<T> parse(ByteArrayInputStream input) throws IOException;
 }

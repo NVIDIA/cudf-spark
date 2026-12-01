@@ -16,16 +16,13 @@
 
 package org.apache.iceberg.shaded.org.apache.parquet.hadoop;
 
+import static org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetFileReader.MAX_BATCH_BYTES;
+
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
 
-import ai.rapids.cudf.HostMemoryBuffer;
-import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
-import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
-import com.nvidia.spark.rapids.parquet.ParquetFooterUtils;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.bytes.BytesInput;
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPage;
@@ -40,50 +37,53 @@ import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.BlockMetaDat
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnPath;
 
-/** Bounded, batched metadata reads and prefetched bytes for one row group. */
-final class GpuParquetMetadataReader {
+/** Owns one row group's native decoded caches and prefetched metadata. */
+final class GpuParquetMetadataReader implements AutoCloseable {
   private static final int HEADER_READ_SIZE = 4096;
-  static final int MAX_BATCH_BYTES = 8 * 1024 * 1024;
-  static final int MAX_BATCH_RANGES = 32;
 
-  private final RapidsInputFile input;
-  private final GpuParquetFileLength fileLength;
+  private final GpuParquetFileReader reader;
   private final ParquetReadOptions options;
+  private final BlockMetaData block;
   private final ParquetMetadataConverter converter;
-  private final GpuParquetMetadataPrefetch<PageHeader> dictionaries;
-  private final GpuParquetMetadataPrefetch<BloomFilterHeader> blooms;
+  private final GpuParquetMetadataPrefetch<PageHeader> dictionaryPrefetch;
+  private final GpuParquetMetadataPrefetch<BloomFilterHeader> bloomPrefetch;
+  private DictionaryPageReader dictionaries;
+  private BloomFilterReader blooms;
 
   GpuParquetMetadataReader(
-      RapidsInputFile input,
-      GpuParquetFileLength fileLength,
+      GpuParquetFileReader reader,
       ParquetReadOptions options,
       BlockMetaData block,
-      Supplier<Set<ColumnPath>> predicateColumns,
-      GpuParquetBloomReadAhead bloomReadAhead) {
-    this.input = input;
-    this.fileLength = fileLength;
+      Supplier<Set<ColumnPath>> predicateColumns) {
+    this.reader = reader;
     this.options = options;
+    this.block = block;
     converter = new ParquetMetadataConverter(options);
-    dictionaries = new GpuParquetMetadataPrefetch<>(block, predicateColumns,
+    dictionaryPrefetch = new GpuParquetMetadataPrefetch<>(block, predicateColumns,
         ColumnChunkMetaData::hasDictionaryPage, this::dictionaryRequest, this::dictionaryHeader,
-        this::readRanges);
-    blooms = new GpuParquetMetadataPrefetch<>(block, predicateColumns,
+        reader::readRanges);
+    bloomPrefetch = new GpuParquetMetadataPrefetch<>(block, predicateColumns,
         column -> column.getBloomFilterOffset() >= 0, this::bloomRequest, this::bloomHeader,
-        ranges -> bloomReadAhead.read(ranges, this::readRanges));
+        reader::readBloomRanges);
   }
 
-  private long end(long offset, long length) throws IOException {
-    long size = fileLength.get();
-    if (offset < 0 || length <= 0 || length > size || offset > size - length) {
-      throw new IOException("Invalid Parquet metadata range: " + offset + " + " + length +
-          " in " + size + " bytes");
+  DictionaryPageReader dictionaryReader() {
+    if (dictionaries == null) {
+      dictionaries = new DictionaryPageReader(reader, block, options.getAllocator());
     }
-    return offset + length;
+    return dictionaries;
+  }
+
+  BloomFilterReader bloomReader() {
+    if (blooms == null) {
+      blooms = new BloomFilterReader(reader, block);
+    }
+    return blooms;
   }
 
   private GpuParquetMetadataRequest request(
       ColumnChunkMetaData column, long offset, long limit, long knownLength) throws IOException {
-    end(offset, limit - offset);
+    reader.rangeEnd(offset, limit - offset);
     long initial = knownLength > 0 && knownLength <= MAX_BATCH_BYTES ? knownLength :
         Math.min(HEADER_READ_SIZE, limit - offset);
     return new GpuParquetMetadataRequest(column, offset, limit, (int) initial);
@@ -93,7 +93,7 @@ final class GpuParquetMetadataReader {
       throws IOException {
     // Match Parquet's starting-position workaround for old writers' dictionary offsets.
     long start = column.getStartingPos();
-    long limit = end(start, column.getTotalSize());
+    long limit = reader.rangeEnd(start, column.getTotalSize());
     long span = column.getFirstDataPageOffset() - start;
     return request(column, start, limit, span > 0 && span <= limit - start ? span : 0);
   }
@@ -101,12 +101,13 @@ final class GpuParquetMetadataReader {
   private GpuParquetMetadataRequest bloomRequest(ColumnChunkMetaData column) throws IOException {
     long start = column.getBloomFilterOffset();
     int length = column.getBloomFilterLength();
-    long limit = length > 0 ? end(start, length) : fileLength.get();
+    long limit = length > 0 ? reader.rangeEnd(start, length) : reader.getFileLength();
     return request(column, start, limit, length);
   }
 
-  private GpuParquetMetadataHeader<PageHeader> dictionaryHeader(GpuParquetHeaderInput in)
+  private GpuParquetMetadataHeader<PageHeader> dictionaryHeader(ByteArrayInputStream in)
       throws IOException {
+    int available = in.available();
     PageHeader page = Util.readPageHeader(in);
     if (!page.isSetDictionary_page_header()) {
       return null;
@@ -115,11 +116,13 @@ final class GpuParquetMetadataReader {
         page.getDictionary_page_header().getNum_values() < 0) {
       throw new IOException("Negative Parquet dictionary size");
     }
-    return new GpuParquetMetadataHeader<>(page, in.position(), page.getCompressed_page_size());
+    return new GpuParquetMetadataHeader<>(page,
+        available - in.available(), page.getCompressed_page_size());
   }
 
-  private GpuParquetMetadataHeader<BloomFilterHeader> bloomHeader(GpuParquetHeaderInput in)
+  private GpuParquetMetadataHeader<BloomFilterHeader> bloomHeader(ByteArrayInputStream in)
       throws IOException {
+    int available = in.available();
     BloomFilterHeader header = Util.readBloomFilterHeader(in);
     int size = header.getNumBytes();
     if (size <= 0 || size > BlockSplitBloomFilter.UPPER_BOUND_BYTES || size % 32 != 0 ||
@@ -127,14 +130,14 @@ final class GpuParquetMetadataReader {
         !header.getCompression().isSetUNCOMPRESSED()) {
       return null;
     }
-    return new GpuParquetMetadataHeader<>(header, in.position(), size);
+    return new GpuParquetMetadataHeader<>(header, available - in.available(), size);
   }
 
   DictionaryPage readDictionary(ColumnChunkMetaData column) throws IOException {
     if (!column.hasDictionaryPage()) {
       return null;
     }
-    GpuParquetMetadataRecord<PageHeader> record = dictionaries.take(column);
+    GpuParquetMetadataRecord<PageHeader> record = dictionaryPrefetch.take(column);
     if (record == null) {
       return null;
     }
@@ -150,46 +153,17 @@ final class GpuParquetMetadataReader {
     if (column.getBloomFilterOffset() < 0) {
       return null;
     }
-    GpuParquetMetadataRecord<BloomFilterHeader> record = blooms.take(column);
+    GpuParquetMetadataRecord<BloomFilterHeader> record = bloomPrefetch.take(column);
     return record == null ? null : new BlockSplitBloomFilter(record.body);
   }
 
-  void clear() {
-    dictionaries.clear();
-    blooms.clear();
-  }
-
-  private List<byte[]> readRanges(List<GpuParquetMetadataRange> ranges) throws IOException {
-    List<byte[]> result = new ArrayList<>(ranges.size());
-    int first = 0;
-    while (first < ranges.size()) {
-      long size = 0;
-      int limit = first;
-      while (limit < ranges.size() && limit - first < MAX_BATCH_RANGES) {
-        GpuParquetMetadataRange range = ranges.get(limit);
-        if (size != 0 && size + range.length > MAX_BATCH_BYTES) {
-          break;
-        }
-        size += range.length;
-        ++limit;
-      }
-      try (HostMemoryBuffer output = HostMemoryBuffer.allocate(size)) {
-        long destination = 0;
-        List<CopyRange> copies = new ArrayList<>(limit - first);
-        for (int i = first; i < limit; ++i) {
-          GpuParquetMetadataRange range = ranges.get(i);
-          end(range.offset, range.length);
-          copies.add(new CopyRange(range.offset, range.length, destination));
-          destination += range.length;
-        }
-        input.readVectored(output, copies);
-        for (CopyRange copy : copies) {
-          result.add(ParquetFooterUtils.readBytesFromBuffer(
-              output, copy.getOutputOffset(), (int) copy.getLength()));
-        }
-      }
-      first = limit;
+  @Override
+  public void close() {
+    try (DictionaryPageReader ignored = dictionaries) {
+      dictionaries = null;
+      blooms = null;
+      dictionaryPrefetch.clear();
+      bloomPrefetch.clear();
     }
-    return result;
   }
 }

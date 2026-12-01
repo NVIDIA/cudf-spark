@@ -16,9 +16,10 @@
 
 package org.apache.iceberg.shaded.org.apache.parquet.hadoop;
 
-import static org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetMetadataReader.MAX_BATCH_BYTES;
-import static org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetMetadataReader.MAX_BATCH_RANGES;
+import static org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetFileReader.MAX_BATCH_BYTES;
+import static org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetFileReader.MAX_BATCH_RANGES;
 
+import java.io.ByteArrayInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -122,11 +123,11 @@ final class GpuParquetMetadataPrefetch<T> {
         remaining -= value.length;
       }
       for (GpuParquetMetadataRequest request : pending) {
-        GpuParquetHeaderInput in = new GpuParquetHeaderInput(bytes.get(request));
+        ByteArrayInputStream in = new ByteArrayInputStream(bytes.get(request));
         try {
           headers.put(request, parse.parse(in));
         } catch (IOException failure) {
-          if (!in.isExhausted()) {
+          if (in.available() != 0) {
             throw failure;
           }
           int length = bytes.get(request).length;

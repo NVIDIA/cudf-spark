@@ -646,32 +646,34 @@ class ParquetFooterReadSuite
     }
   }
 
-  test("dictionary reads discover payload sizes when the footer has no useful dictionary span") {
-    val original = pruningBytes(dictionary = true, rows = 20000, distinct = 2000)
-    val modified = rewriteFooter(original) { footer =>
-      footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach { column =>
-        val meta = column.getMeta_data
-        if (meta.isSetDictionary_page_offset) {
-          meta.setData_page_offset(meta.getDictionary_page_offset)
-        }
-      })
-    }
-    val input = new MemoryFile(modified)
-    val baseline = new MemoryFile(original)
-    withResource(ParquetFileReader.open(GpuParquetIO.file(baseline.getDelegate))) { expected =>
-      withResource(GpuParquetIO.openReader(input, new Path(input.path()),
-          ParquetReadOptions.builder().build(), Map.empty)) { actual =>
-        val column = actual.getFileMetaData.getSchema.getColumns.get(0)
-        val left: DictionaryPageReadStore = actual.getDictionaryReader(actual.getRowGroups.get(0))
-        val right: DictionaryPageReadStore = expected.getDictionaryReader(0)
-        withResource(right) { _ =>
-          left.readDictionaryPage(column).getBytes.toByteArray shouldBe
-            right.readDictionaryPage(column).getBytes.toByteArray
+  for (dictionarySpan <- Seq(0, 1)) {
+    test(s"dictionary reads discover headers and payloads with footer span $dictionarySpan") {
+      val original = pruningBytes(dictionary = true, rows = 20000, distinct = 2000)
+      val modified = rewriteFooter(original) { footer =>
+        footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach { column =>
+          val meta = column.getMeta_data
+          if (meta.isSetDictionary_page_offset) {
+            meta.setData_page_offset(meta.getDictionary_page_offset + dictionarySpan)
+          }
+        })
+      }
+      val input = new MemoryFile(modified)
+      val baseline = new MemoryFile(original)
+      withResource(ParquetFileReader.open(GpuParquetIO.file(baseline.getDelegate))) { expected =>
+        withResource(GpuParquetIO.openReader(input, new Path(input.path()),
+            ParquetReadOptions.builder().build(), Map.empty)) { actual =>
+          val column = actual.getFileMetaData.getSchema.getColumns.get(0)
+          val left: DictionaryPageReadStore = actual.getDictionaryReader(actual.getRowGroups.get(0))
+          val right: DictionaryPageReadStore = expected.getDictionaryReader(0)
+          withResource(right) { _ =>
+            left.readDictionaryPage(column).getBytes.toByteArray shouldBe
+              right.readDictionaryPage(column).getBytes.toByteArray
+          }
         }
       }
+      input.vectorReads.size should be >= 2
+      input.opens shouldBe 0
     }
-    input.vectorReads.size should be >= 2
-    input.opens shouldBe 0
   }
 
   test("failed speculative ranges do not fail an unused column or poison dictionary caches") {
