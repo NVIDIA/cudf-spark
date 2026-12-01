@@ -26,8 +26,8 @@ import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
 
 /**
- * Keeps the SPARK-60397 binary-incompatible call in each Spark parallel world. Spark 4.3/5.0
- * added `readSchema`; a shared compiled wrapper would call different JVM methods across versions.
+ * Keeps the SPARK-60397 binary-incompatible call in each Spark parallel world. Spark 5.0 adds
+ * `readSchema`; a shared compiled wrapper would call different JVM methods across versions.
  */
 object OrcFiltersShims {
   def createFilter(
