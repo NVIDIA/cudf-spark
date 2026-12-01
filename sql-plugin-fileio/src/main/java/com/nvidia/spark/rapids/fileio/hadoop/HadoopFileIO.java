@@ -20,10 +20,11 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
-import org.apache.hadoop.util.functional.BiFunctionRaisingIOE;
 import org.apache.spark.util.SerializableConfiguration;
+import scala.Option;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.Objects;
 
 /**
@@ -33,18 +34,7 @@ public class HadoopFileIO implements RapidsFileIO {
     // Preserve instances serialized by the SQL plugin before this class moved to FileIO.
     private static final long serialVersionUID = 8083356750845075727L;
 
-    private static final BiFunctionRaisingIOE<Path, Configuration, RapidsInputFile> HADOOP_INPUT =
-            HadoopInputFile::create;
-    private static volatile BiFunctionRaisingIOE<Path, Configuration, RapidsInputFile> openInput =
-            HADOOP_INPUT;
-
     private final SerializableConfiguration hadoopConf;
-
-    /** The SQL executor installs its optimized input readers here and clears them on shutdown. */
-    public static void setInputFileOpener(
-            BiFunctionRaisingIOE<Path, Configuration, RapidsInputFile> opener) {
-        openInput = opener == null ? HADOOP_INPUT : opener;
-    }
 
     public HadoopFileIO(Configuration hadoopConf) {
         Objects.requireNonNull(hadoopConf, "hadoopConf can't be null");
@@ -58,7 +48,25 @@ public class HadoopFileIO implements RapidsFileIO {
 
     @Override
     public RapidsInputFile newInputFile(Path path) throws IOException {
-        return openInput.apply(path, hadoopConf.value());
+        return newInputFile(path, HadoopCloudReadSupport.current());
+    }
+
+    RapidsInputFile newInputFile(Path path, HadoopCloudReadSupport cloud) throws IOException {
+        URI uri = path.toUri();
+        String scheme = uri.getScheme();
+        Configuration conf = hadoopConf.value();
+        if (scheme != null && scheme.startsWith("s3")) {
+            Option<HadoopCloudReadSupport.RangeReader> reader = cloud.s3Reader(uri, conf);
+            if (reader.isDefined()) {
+                return new S3InputFile(path, conf, reader.get());
+            }
+        } else if ("gs".equals(scheme) || "gcs".equals(scheme)) {
+            Option<HadoopCloudReadSupport.RangeReader> reader = cloud.gcsReader(uri, conf);
+            if (reader.isDefined()) {
+                return new GCSInputFile(path, conf, reader.get());
+            }
+        }
+        return HadoopInputFile.create(path, conf);
     }
 
     @Override
