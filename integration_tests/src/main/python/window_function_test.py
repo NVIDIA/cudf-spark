@@ -15,7 +15,7 @@ import math
 import pytest
 import re
 
-from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_are_equal_sql, assert_gpu_and_cpu_error, assert_gpu_fallback_collect, assert_gpu_sql_fallback_collect
+from asserts import assert_cpu_and_gpu_are_equal_sql_with_capture, assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_are_equal_sql, assert_gpu_and_cpu_error, assert_gpu_fallback_collect, assert_gpu_sql_fallback_collect
 from conftest import is_apache_runtime
 from data_gen import *
 from marks import *
@@ -371,6 +371,20 @@ def test_decimal128_count_window_no_part(data_gen, ansi):
         conf = {'spark.sql.ansi.enabled': ansi,
                 'spark.sql.adaptive.enabled': 'false'})
 
+def _bounded_sum_window_plan_classes(data_gen, ansi, bounded=True):
+    # Only the bounded ANSI BIGINT SUM node may fall back (#17072).
+    if not ansi or not bounded:
+        return '', 'WindowExec'
+    sum_type = data_gen[-1][1].data_type
+    if isinstance(sum_type, LongType):
+        return 'WindowExec', ''
+    if isinstance(sum_type, DecimalType) and sum_type.precision <= 8:
+        # DecimalAggregates may inline UnscaledValue (GPU eligible), or project it
+        # into a BIGINT attribute before the window (conservative CPU fallback).
+        return '', ''
+    return '', 'WindowExec'
+
+
 @ignore_order
 @pytest.mark.parametrize('data_gen', decimal_gens, ids=idfn)
 def test_decimal_sum_window_no_ansi(data_gen):
@@ -388,15 +402,19 @@ def test_decimal_sum_window_no_ansi(data_gen):
 
 @ignore_order
 @pytest.mark.parametrize('data_gen', decimal_gens, ids=idfn)
+@allow_non_gpu('WindowExec')
 def test_decimal_sum_window_ansi(data_gen):
-    assert_gpu_and_cpu_are_equal_sql(
+    exist_classes, non_exist_classes = _bounded_sum_window_plan_classes([('value', data_gen)], True)
+    assert_cpu_and_gpu_are_equal_sql_with_capture(
         lambda spark: three_col_df(spark, byte_gen, UniqueLongGen(), data_gen),
-        'window_agg_table',
-        'select '
+        table_name='window_agg_table',
+        sql='select '
         ' sum(c) over '
         '   (partition by a order by b asc '
         '      rows between 2 preceding and 10 following) as sum_c_asc '
         'from window_agg_table',
+        exist_classes=exist_classes,
+        non_exist_classes=non_exist_classes,
         conf = {'spark.sql.ansi.enabled': True,
                 # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
                 'spark.sql.adaptive.enabled': 'false'})
@@ -418,15 +436,19 @@ def test_decimal_sum_window_no_part_no_ansi(data_gen):
 
 @ignore_order
 @pytest.mark.parametrize('data_gen', decimal_gens, ids=idfn)
+@allow_non_gpu('WindowExec')
 def test_decimal_sum_window_no_part_ansi(data_gen):
-    assert_gpu_and_cpu_are_equal_sql(
+    exist_classes, non_exist_classes = _bounded_sum_window_plan_classes([('value', data_gen)], True)
+    assert_cpu_and_gpu_are_equal_sql_with_capture(
         lambda spark: two_col_df(spark, UniqueLongGen(), data_gen),
-        'window_agg_table',
-        'select '
+        table_name='window_agg_table',
+        sql='select '
         ' sum(b) over '
         '   (order by a asc '
         '      rows between 2 preceding and 10 following) as sum_b_asc '
         'from window_agg_table',
+        exist_classes=exist_classes,
+        non_exist_classes=non_exist_classes,
         conf = {'spark.sql.ansi.enabled': True,
                 # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
                 'spark.sql.adaptive.enabled': 'false'})
@@ -621,15 +643,18 @@ def test_window_aggs_for_range_numeric_date(data_gen, batch_size):
                                       _grpkey_longs_with_nullable_decimals,
                                       _grpkey_longs_with_nullable_larger_decimals,
                                       _grpkey_decimals_with_nulls], ids=idfn)
-def test_window_aggs_for_rows(data_gen, batch_size):
-    conf = {'spark.rapids.sql.batchSizeBytes': batch_size,
+@allow_non_gpu('WindowExec')
+@pytest.mark.parametrize('ansi', [False, True], ids=['NOT_ANSI', 'ANSI'])
+def test_window_aggs_for_rows(data_gen, batch_size, ansi):
+    exist_classes, non_exist_classes = _bounded_sum_window_plan_classes(data_gen, ansi)
+    conf = {'spark.sql.ansi.enabled': ansi, 'spark.rapids.sql.batchSizeBytes': batch_size,
             'spark.rapids.sql.castFloatToDecimal.enabled': True,
             # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
             'spark.sql.adaptive.enabled': 'false'}
-    assert_gpu_and_cpu_are_equal_sql(
+    assert_cpu_and_gpu_are_equal_sql_with_capture(
         lambda spark : gen_df(spark, data_gen, length=2048),
-        "window_agg_table",
-        'select '
+        table_name="window_agg_table",
+        sql='select '
         ' sum(c) over '
         '   (partition by a order by b,c asc rows between 1 preceding and 1 following) as sum_c_asc, '
         ' max(c) over '
@@ -651,6 +676,8 @@ def test_window_aggs_for_rows(data_gen, batch_size):
         ' row_number() over '
         '   (partition by a order by b,c rows between UNBOUNDED preceding and CURRENT ROW) as row_num '
         'from window_agg_table ',
+        exist_classes=exist_classes,
+        non_exist_classes=non_exist_classes,
         conf = conf)
 
 
@@ -3053,17 +3080,20 @@ def test_to_date_with_window_functions(ansi):
                                          "-1 PRECEDING AND UNBOUNDED FOLLOWING",
                                          "10 PRECEDING AND -1 FOLLOWING",
                                          "5 PRECEDING AND -2 FOLLOWING"], ids=idfn)
-def test_window_aggs_for_negative_rows_partitioned(data_gen, batch_size, window_spec):
-    conf = {'spark.rapids.sql.batchSizeBytes': batch_size,
+@allow_non_gpu('WindowExec')
+@pytest.mark.parametrize('ansi', [False, True], ids=['NOT_ANSI', 'ANSI'])
+def test_window_aggs_for_negative_rows_partitioned(data_gen, batch_size, window_spec, ansi):
+    exist_classes, non_exist_classes = _bounded_sum_window_plan_classes(data_gen, ansi, 'UNBOUNDED' not in window_spec)
+    conf = {'spark.sql.ansi.enabled': ansi, 'spark.rapids.sql.batchSizeBytes': batch_size,
             'spark.rapids.sql.castFloatToDecimal.enabled': True,
             'spark.rapids.sql.window.collectSet.enabled': True,
             'spark.rapids.sql.window.collectList.enabled': True,
             # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
             'spark.sql.adaptive.enabled': 'false'}
-    assert_gpu_and_cpu_are_equal_sql(
+    assert_cpu_and_gpu_are_equal_sql_with_capture(
         lambda spark: gen_df(spark, data_gen, length=2048),
-        "window_agg_table",
-        'SELECT '
+        table_name="window_agg_table",
+        sql='SELECT '
         ' SUM(c) OVER '
         '   (PARTITION BY a ORDER BY b,c ASC ROWS BETWEEN {window}) AS sum_c_asc, '
         ' MAX(c) OVER '
@@ -3081,6 +3111,8 @@ def test_window_aggs_for_negative_rows_partitioned(data_gen, batch_size, window_
         ' SORT_ARRAY(COLLECT_SET(c) OVER '
         '   (PARTITION BY a ORDER BY b,c ROWS BETWEEN {window})) AS sorted_set_c '
         'FROM window_agg_table '.format(window=window_spec),
+        exist_classes=exist_classes,
+        non_exist_classes=non_exist_classes,
         conf=conf)
 
 def spark_bugs_in_decimal_sorting():
@@ -3112,16 +3144,19 @@ def spark_bugs_in_decimal_sorting():
                                                      condition=spark_bugs_in_decimal_sorting(),
                                                      reason='https://github.com/NVIDIA/spark-rapids/issues/7429'))],
                          ids=idfn)
-def test_window_aggs_for_negative_rows_unpartitioned(data_gen, batch_size):
-    conf = {'spark.rapids.sql.batchSizeBytes': batch_size,
+@allow_non_gpu('WindowExec')
+@pytest.mark.parametrize('ansi', [False, True], ids=['NOT_ANSI', 'ANSI'])
+def test_window_aggs_for_negative_rows_unpartitioned(data_gen, batch_size, ansi):
+    exist_classes, non_exist_classes = _bounded_sum_window_plan_classes(data_gen, ansi)
+    conf = {'spark.sql.ansi.enabled': ansi, 'spark.rapids.sql.batchSizeBytes': batch_size,
             'spark.rapids.sql.castFloatToDecimal.enabled': True,
             'spark.rapids.sql.window.collectSet.enabled': True,
             'spark.rapids.sql.window.collectList.enabled': True}
 
-    assert_gpu_and_cpu_are_equal_sql(
+    assert_cpu_and_gpu_are_equal_sql_with_capture(
         lambda spark: gen_df(spark, data_gen, length=2048),
-        "window_agg_table",
-        'SELECT '
+        table_name="window_agg_table",
+        sql='SELECT '
         ' SUM(c) OVER '
         '   (ORDER BY b,c,a ROWS BETWEEN 3 PRECEDING AND -1 FOLLOWING) AS sum_c_asc, '
         ' MAX(c) OVER '
@@ -3139,6 +3174,8 @@ def test_window_aggs_for_negative_rows_unpartitioned(data_gen, batch_size):
         ' SORT_ARRAY(COLLECT_SET(c) OVER '
         '   (PARTITION BY a ORDER BY b,c,a ROWS BETWEEN 5 PRECEDING AND -2 FOLLOWING)) AS set_c '
         'FROM window_agg_table ',
+        exist_classes=exist_classes,
+        non_exist_classes=non_exist_classes,
         conf=conf)
 
 
@@ -3150,14 +3187,19 @@ def test_window_aggs_for_negative_rows_unpartitioned(data_gen, batch_size):
     _grpkey_long_with_nulls,
     _grpkey_date_with_nulls,
 ], ids=idfn)
-def test_window_aggs_for_batched_finite_row_windows_partitioned(data_gen, batch_size):
+@allow_non_gpu('WindowExec')
+@pytest.mark.parametrize('ansi', [False, True], ids=['NOT_ANSI', 'ANSI'])
+def test_window_aggs_for_batched_finite_row_windows_partitioned(data_gen, batch_size, ansi):
+    exist_classes, non_exist_classes = _bounded_sum_window_plan_classes(data_gen, ansi)
+    if not ansi:
+        exist_classes = 'GpuBatchedBoundedWindowExec'
     # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
-    conf = {'spark.rapids.sql.batchSizeBytes': batch_size,
+    conf = {'spark.sql.ansi.enabled': ansi, 'spark.rapids.sql.batchSizeBytes': batch_size,
             'spark.sql.adaptive.enabled': 'false'}
-    assert_gpu_and_cpu_are_equal_sql(
+    assert_cpu_and_gpu_are_equal_sql_with_capture(
         lambda spark: gen_df(spark, data_gen, length=2048),
-        'window_agg_table',
-        """
+        table_name='window_agg_table',
+        sql="""
         SELECT
           COUNT(1) OVER (PARTITION BY a ORDER BY b,c ASC
                          ROWS BETWEEN CURRENT ROW AND 100 FOLLOWING) AS count_1_asc,
@@ -3179,7 +3221,8 @@ def test_window_aggs_for_batched_finite_row_windows_partitioned(data_gen, batch_
           LEAD(c, 40) OVER (PARTITION BY a ORDER BY b,c ASC) AS lead_c_40_asc
         FROM window_agg_table
         """,
-        validate_execs_in_gpu_plan=['GpuBatchedBoundedWindowExec'],
+        exist_classes=exist_classes,
+        non_exist_classes=non_exist_classes,
         conf=conf)
 
 
@@ -3191,14 +3234,19 @@ def test_window_aggs_for_batched_finite_row_windows_partitioned(data_gen, batch_
     _grpkey_long_with_nulls,
     _grpkey_date_with_nulls,
 ], ids=idfn)
-def test_window_aggs_for_batched_finite_row_windows_unpartitioned(data_gen, batch_size):
+@allow_non_gpu('WindowExec')
+@pytest.mark.parametrize('ansi', [False, True], ids=['NOT_ANSI', 'ANSI'])
+def test_window_aggs_for_batched_finite_row_windows_unpartitioned(data_gen, batch_size, ansi):
+    exist_classes, non_exist_classes = _bounded_sum_window_plan_classes(data_gen, ansi)
+    if not ansi:
+        exist_classes = 'GpuBatchedBoundedWindowExec'
     # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
-    conf = {'spark.rapids.sql.batchSizeBytes': batch_size,
+    conf = {'spark.sql.ansi.enabled': ansi, 'spark.rapids.sql.batchSizeBytes': batch_size,
             'spark.sql.adaptive.enabled': 'false'}
-    assert_gpu_and_cpu_are_equal_sql(
+    assert_cpu_and_gpu_are_equal_sql_with_capture(
         lambda spark: gen_df(spark, data_gen, length=2048),
-        'window_agg_table',
-        """
+        table_name='window_agg_table',
+        sql="""
         SELECT
           COUNT(1) OVER (ORDER BY b,c,a ASC
                          ROWS BETWEEN CURRENT ROW AND 100 FOLLOWING) AS count_1_asc,
@@ -3220,7 +3268,8 @@ def test_window_aggs_for_batched_finite_row_windows_unpartitioned(data_gen, batc
           LEAD(c,4)  OVER (PARTITION BY a ORDER BY b,c,a ASC) AS lead_c_4
         FROM window_agg_table
         """,
-        validate_execs_in_gpu_plan=['GpuBatchedBoundedWindowExec'],
+        exist_classes=exist_classes,
+        non_exist_classes=non_exist_classes,
         conf=conf)
 
 @ignore_order(local=True)

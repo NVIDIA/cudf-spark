@@ -775,6 +775,9 @@ with finite lower and upper bounds that can contain more than one row. Spark che
 each addition in frame order, so an intermediate `BIGINT` overflow must raise an error
 even if later values bring the final sum back into range. Single-row frames and
 non-ANSI sums remain eligible for GPU execution.
+This also applies when an optimizer projects small Decimal values into `BIGINT`
+attributes before the window. An inline `SUM(UnscaledValue(...))` for Decimal
+precision at most 8 remains GPU eligible.
 
 Because of ordering differences between the CPU and the GPU window functions especially row based
 window functions like `row_number`, `lead`, and `lag` can produce different results if the ordering
