@@ -15,7 +15,8 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["330","350","400","400db173","410db183","420"],"carryForward":"all"}
+{"spark":["330","350","400","420"],"carryForward":"all"}
+{"spark":["400db173","410db183"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.execution.datasources.rapids.shims
 
@@ -25,6 +26,10 @@ import org.apache.spark.sql.execution.datasources.orc.OrcFilters
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
 
+/**
+ * Keeps the SPARK-60397 binary-incompatible call in each Spark parallel world. Spark 4.3/5.0
+ * added `readSchema`; a shared compiled wrapper would call different JVM methods across versions.
+ */
 object OrcFiltersShims {
   def createFilter(
       schema: StructType,
