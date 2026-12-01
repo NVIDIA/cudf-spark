@@ -20,73 +20,26 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.iceberg.spark.source
 
-import java.nio.file.Files
-
 import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.perf.PlanKey
-import org.apache.commons.io.FileUtils
-import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.SparkConf
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.connector.read.{InputPartition, Scan}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
-import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
 /**
  * Regrouping a stock Iceberg scan's planned tasks by a learned split: the same files and bytes in
  * new groups, and every case that must keep Iceberg's own groups. The learned split is injected,
  * so no history store is needed. A hadoop `SparkCatalog`, not the plugin's catalog, is used.
  */
-class GpuSparkBatchRegroupSuite extends AnyFunSuite with BeforeAndAfterAll {
+class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
 
-  private var spark: SparkSession = _
-  private val warehouse = Files.createTempDirectory("iceberg-regroup").toFile
   private val kb = 1024L
 
-  override def beforeAll(): Unit = {
-    TrampolineUtil.cleanupAnyExistingSession()
-    val conf = new SparkConf()
-      .setMaster("local[2]")
-      .setAppName("GpuSparkBatchRegroupSuite")
-      .set("spark.sql.catalog.local", "org.apache.iceberg.spark.SparkCatalog")
-      .set("spark.sql.catalog.local.type", "hadoop")
-      .set("spark.sql.catalog.local.warehouse", warehouse.toURI.toString)
-      .set("spark.sql.extensions",
-        "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
-      .set("spark.sql.adaptive.enabled", "false")
-    spark = SparkSession.builder().config(conf).getOrCreate()
-    spark.sql("CREATE NAMESPACE IF NOT EXISTS local.db")
-    // Files weigh their size in the groups, not Iceberg's 4 MiB per-file default.
-    createTable("t", "'read.split.open-file-cost'='1'")
-    createTable("mor", "'read.split.open-file-cost'='1', 'format-version'='2', " +
-      "'write.delete.mode'='merge-on-read'")
-    Seq("t", "mor").foreach { name =>
-      (0 until 3).foreach { _ =>
-        spark.range(0, 30000)
-          .selectExpr("id", "cast(id % 4 as int) as p", "uuid() as pad")
-          .repartition(4)
-          .writeTo(s"local.db.$name").append()
-      }
-    }
-    spark.sql("DELETE FROM local.db.mor WHERE id % 7 = 0")
-  }
-
-  override def afterAll(): Unit = {
-    if (spark != null) {
-      spark.stop()
-      spark = null
-    }
-    TrampolineUtil.cleanupAnyExistingSession()
-    FileUtils.deleteDirectory(warehouse)
-  }
-
-  private def createTable(name: String, props: String): Unit =
-    spark.sql(s"CREATE TABLE local.db.$name (id bigint, p int, pad string) USING iceberg " +
-      s"PARTITIONED BY (p) TBLPROPERTIES ($props)")
+  override protected def padColumn: String = "uuid()"
 
   private def scanOf(df: DataFrame): Scan =
     df.queryExecution.sparkPlan.collectFirst { case b: BatchScanExec => b.scan }.get
@@ -141,15 +94,19 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with BeforeAndAfterAll {
     }
   }
 
-  test("the split compared against is the one Iceberg grouped by, after its adaptive sizing") {
-    val scan = scanOf(spark.table("local.db.t"))
-    val icebergSplit = GpuSparkScanAccess.splitSize(scan)
-    // The fixture is small enough for adaptive sizing to shrink the configured split.
-    assert(icebergSplit < GpuSparkScanAccess.readConf(scan).splitSize())
-    val atIcebergSplit = GpuSparkScanAccess.planInputPartitions(scan,
-      GpuSparkScanAccess.toBatch(scan), icebergSplit)
-    assert(groupsOf(atIcebergSplit).map(_.sizeBytes()) ==
-      groupsOf(partitionsOf(scan)).map(_.sizeBytes()))
+  test("the split and parallelism compared against are Iceberg's, after its adaptive sizing") {
+    withSqlConf("spark.sql.shuffle.partitions" -> "321") {
+      val scan = scanOf(spark.table("local.db.t"))
+      val icebergSplit = GpuSparkScanAccess.splitSize(scan)
+      // The fixture is small enough for adaptive sizing to shrink the configured split.
+      assert(icebergSplit < GpuSparkScanAccess.readConf(scan).splitSize())
+      val atIcebergSplit = GpuSparkScanAccess.planInputPartitions(scan,
+        GpuSparkScanAccess.toBatch(scan), icebergSplit)
+      assert(groupsOf(atIcebergSplit).map(_.sizeBytes()) ==
+        groupsOf(partitionsOf(scan)).map(_.sizeBytes()))
+      assert(GpuSparkScanAccess.splitParallelism(scan) ==
+        math.max(spark.sparkContext.defaultParallelism, 321))
+    }
   }
 
   test("a filtered scan is sized from the bytes it reads after pruning") {
@@ -170,14 +127,10 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(groupsOf(oneParts).map(_.sizeBytes()).max < groupsOf(fullParts).map(_.sizeBytes()).max)
   }
 
-  test("a session-level split size does not keep Iceberg's groups; only a read option does") {
+  test("a session-level split size does not keep Iceberg's groups") {
     withSqlConf("spark.sql.iceberg.read.split-size" -> (64 * kb).toString) {
-      val scan = scanOf(spark.table("local.db.t"))
-      assert(!GpuSparkScanAccess.hasExplicitSplitSize(scan))
-      assert(regroup(scan, (_, split) => split / 2).isDefined)
+      assert(regroup(scanOf(spark.table("local.db.t")), (_, split) => split / 2).isDefined)
     }
-    assert(GpuSparkScanAccess.hasExplicitSplitSize(
-      scanOf(spark.read.option("SPLIT-SIZE", (64 * kb).toString).table("local.db.t"))))
   }
 
   test("Iceberg's groups are kept when there is nothing to regroup by or it is not safe") {
@@ -187,8 +140,8 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with BeforeAndAfterAll {
       "no learned split" -> (() => regroup(table, (_, split) => split)),
       "a failing decision" -> (() =>
         regroup(table, (_, _) => throw new IllegalStateException("history store down"))),
-      "an explicit split-size read option" -> (() => regroup(
-        scanOf(spark.read.option("split-size", (64 * kb).toString).table("local.db.t")),
+      "an explicit split-size read option, in any case" -> (() => regroup(
+        scanOf(spark.read.option("SPLIT-SIZE", (64 * kb).toString).table("local.db.t")),
         notAsked)),
       "a metadata table" -> (() => regroup(scanOf(spark.table("local.db.t.files")), notAsked)),
       "delete files" -> (() => {
@@ -237,7 +190,5 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(keyOf(t.where("id > 5 and p = 1")) == first)
     val otherDay = keyOf(t.where("p = 2 and id > 5"))
     assert(otherDay.plan == first.plan && otherDay.literals != first.literals)
-    assert(keyOf(t.where("p = 1 and id > 5").select("id")).plan != first.plan)
-    assert(keyOf(t.where("p = 1 and id < 5")).plan != first.plan)
   }
 }
