@@ -21,7 +21,7 @@ package org.apache.spark.sql.rapids.utils
 
 import com.nvidia.spark.rapids.GpuProjectExec
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SPARK_VERSION, SparkConf}
 import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.rapids.GpuInMemoryTableScanExec
 
@@ -29,8 +29,16 @@ import org.apache.spark.sql.rapids.GpuInMemoryTableScanExec
 class RapidsSQLTestsTraitSuite extends QueryTest with RapidsSQLTestsTrait {
   override def shouldRun(testName: String): Boolean = true
 
-  // Exercise strict validation on both targets, including registries that retain legacy defaults.
-  override def sparkConf: SparkConf = super.sparkConf.set("spark.rapids.sql.test.enabled", "true")
+  // Spark 3.3 keeps the legacy registry default, so force strict mode for this suite.
+  // Spark 4.2 must inherit RapidsTestSettings.strictGpuValidation. Forcing it here would
+  // keep these tests green after that registry override was removed.
+  override def sparkConf: SparkConf = {
+    val conf = super.sparkConf
+    if (SPARK_VERSION.startsWith("3.")) {
+      conf.set("spark.rapids.sql.test.enabled", "true")
+    }
+    conf
+  }
 
   test("checkAnswer executes supported computation on the GPU") {
     assert(spark.conf.get("spark.rapids.sql.test.enabled").toBoolean)

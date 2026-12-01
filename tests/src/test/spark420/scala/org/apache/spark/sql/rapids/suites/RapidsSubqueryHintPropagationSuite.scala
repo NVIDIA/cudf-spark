@@ -51,12 +51,13 @@ class RapidsSubqueryHintPropagationSuite
     lazy val actual = df
     super.checkAnswer(actual, expectedAnswer)
 
-    // The nonempty answers in this suite depend on join results. Empty answers
-    // preserve the logical hint assertions even when AQE eliminates the join.
+    val plan = actual.queryExecution.executedPlan
+    // An empty answer can still be produced by a CPU join. Reject that on every
+    // result. AQE removing the join entirely leaves no CPU join and still passes.
+    // Only nonempty answers must contain a GPU join.
+    assert(!AdaptiveSparkPlanHelper.existsWithSubqueries(plan)(_.isInstanceOf[BaseJoinExec]),
+      s"Unexpected CPU join in the executed plan:\n$plan")
     if (expectedAnswer.nonEmpty) {
-      val plan = actual.queryExecution.executedPlan
-      assert(!AdaptiveSparkPlanHelper.existsWithSubqueries(plan)(_.isInstanceOf[BaseJoinExec]),
-        s"Unexpected CPU join in the executed plan:\n$plan")
       val hasGpuJoin = AdaptiveSparkPlanHelper.exists(plan) {
         case _: GpuJoinExec | _: GpuBroadcastNestedLoopJoinExecBase => true
         case _ => false
