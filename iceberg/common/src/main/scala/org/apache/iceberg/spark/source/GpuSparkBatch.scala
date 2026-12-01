@@ -61,7 +61,9 @@ class GpuSparkBatch(
         // Planning can run without an active session.
         SparkSession.getActiveSession.orElse(SparkSession.getDefaultSession)
           .fold(icebergSplit) { spark =>
-            ScanSplitHeuristic.learnedFileSplit(Some(k), spark, listed, icebergSplit)
+            // Keep at least the tasks Iceberg's adaptive split size aims for.
+            ScanSplitHeuristic.learnedFileSplit(Some(k), spark, listed, icebergSplit,
+              Option(GpuSparkScanAccess.splitParallelism(parentScan.cpuScan)).map(_.toLong))
           })
     }.getOrElse(cpuBatch.planInputPartitions())
     val partitions: Array[InputPartition] = cpuPartitions.map { partition =>
@@ -90,7 +92,6 @@ class GpuSparkBatch(
 object GpuSparkBatch extends Logging {
 
   private val warnedNotRegrouped = new AtomicBoolean(false)
-
   /**
    * The scan's tasks regrouped by `decide(listedBytes, icebergSplit)`, or None to keep Iceberg's
    * groups. Scans with delete files are skipped: the GPU reader disables coalescing for any
