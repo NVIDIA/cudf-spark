@@ -329,6 +329,7 @@ def test_delta_eager_clustered_append_writes_once(spark_tmp_path, spark_tmp_tabl
                   f"SELECT /*+ REPARTITION(4) */ * FROM {view_name}").collect()
 
     def assert_no_gpu_delta_writer(callback, plans):
+        assert len(plans) > 0, "No execution plans captured for eager clustered append"
         assert not any(callback.contains(plan, "GpuRapidsDeltaWriteExec") for plan in plans), \
             "Eager clustering should write through the CPU Delta writer"
 
