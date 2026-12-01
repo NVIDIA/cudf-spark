@@ -25,14 +25,12 @@ import com.nvidia.spark.rapids.iceberg.parquet.converter.ParquetUnshader;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.*;
-import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.io.*;
 import org.apache.iceberg.io.StorageCredential;
 import org.apache.iceberg.io.SupportsStorageCredentials;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetFileReader;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader;
-import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType;
 import org.apache.iceberg.spark.SparkUtil;
 import org.apache.iceberg.spark.source.GpuSparkCopyOnWriteV1Scan;
 import org.apache.iceberg.spark.source.GpuSparkScan;
@@ -44,7 +42,6 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.function.IntPredicate;
 
 /** Iceberg 1.9.x shim: uses {@code SparkUtil::internalToSpark}. */
 public class ShimUtilsImpl extends Iceberg19PlusShimUtils {
@@ -106,26 +103,6 @@ public class ShimUtilsImpl extends Iceberg19PlusShimUtils {
             ParquetReadOptions options,
             scala.collection.immutable.Map<String, GpuMetric> metrics) throws IOException {
         return GpuParquetFileReader.openReader(inputFile, options, metrics);
-    }
-
-    @Override
-    public IntPredicate rowGroupFilter(
-            ParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
-            Expression filter, boolean caseSensitive, GpuMetric dictFilterTime) {
-        IntPredicate predicate = super.rowGroupFilter(
-                reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime);
-        if (!(reader instanceof GpuParquetFileReader)) {
-            return predicate;
-        }
-        GpuParquetFileReader gpuReader = (GpuParquetFileReader) reader;
-        gpuReader.setFilterColumns(requiredSchema, fileSchema, filter, caseSensitive);
-        return index -> {
-            try {
-                return predicate.test(index);
-            } finally {
-                gpuReader.releaseRowGroup(reader.getRowGroups().get(index));
-            }
-        };
     }
 
     @Override

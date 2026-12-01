@@ -19,39 +19,32 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.iceberg.iceberg19x
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, IOException}
+import java.io.{ByteArrayOutputStream, IOException}
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.file.{Files, Paths}
-import java.util.{IdentityHashMap, UUID}
+import java.util.UUID
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric, NoopMetric}
+import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.filecache.FileCache
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
-import com.nvidia.spark.rapids.iceberg.ShimUtils
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream
 import org.apache.hadoop.fs.{FileUtil, Path}
-import org.apache.iceberg.Schema
-import org.apache.iceberg.expressions.Expressions
 import org.apache.iceberg.io.{InputFile, SeekableInputStream => IcebergSeekableInputStream}
 import org.apache.iceberg.parquet.GpuParquetIO
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
-import org.apache.iceberg.shaded.org.apache.parquet.bytes.ByteBufferAllocator
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPageReadStore
 import org.apache.iceberg.shaded.org.apache.parquet.compression.CompressionCodecFactory
 import org.apache.iceberg.shaded.org.apache.parquet.example.data.simple.SimpleGroupFactory
-import org.apache.iceberg.shaded.org.apache.parquet.format.{FileMetaData => FormatFileMetaData, Util}
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{GpuParquetFileReader, ParquetFileReader}
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.example.ExampleParquetWriter
-import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageTypeParser
-import org.apache.iceberg.types.Types
 import org.mockito.Mockito.{mock, verify}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.concurrent.Eventually
@@ -198,36 +191,6 @@ class ParquetFooterReadSuite
     }
   }
 
-  for (dictionary <- Seq(true, false)) {
-    test(s"Iceberg pruning matches the native metadata reader: dictionary=$dictionary") {
-      val data = pruningBytes(dictionary)
-      val source = new MemoryFile(data)
-      val input = new MemoryFile(data)
-      input.failOpen = true
-      input.failBodyRead = true
-      val options = ParquetReadOptions.builder().build()
-      withResource(ParquetFileReader.open(GpuParquetIO.file(source.getDelegate), options)) {
-        expected =>
-          withResource(GpuParquetIO.openReader(input, new Path(input.path()), options, Map.empty)) {
-            actual =>
-              for (value <- Seq(2, 3, -1)) {
-                val filter = Expressions.equal("id", Int.box(value))
-                val nativeFilter = ShimUtils.rowGroupFilter(expected, filterSchema,
-                  expected.getFileMetaData.getSchema, filter, true, NoopMetric)
-                val gpuFilter = ShimUtils.rowGroupFilter(actual, filterSchema,
-                  actual.getFileMetaData.getSchema, filter, true, NoopMetric)
-                val selected = actual.getRowGroups.asScala.indices.filter(gpuFilter.test)
-                selected shouldBe expected.getRowGroups.asScala.indices.filter(nativeFilter.test)
-                selected.nonEmpty shouldBe (value == 2)
-              }
-          }
-      }
-      input.vectorReads should not be empty
-      input.opens shouldBe 0
-      input.bodyReads shouldBe 0
-    }
-  }
-
   test("reader initialization releases codecs if reading the footer fails") {
     val input = new MemoryFile(parquetBytes)
     input.failTailRead = true
@@ -264,134 +227,38 @@ class ParquetFooterReadSuite
               val dictionaries: DictionaryPageReadStore = actual.getDictionaryReader(block)
               val expectedDictionaries: DictionaryPageReadStore =
                 expected.getDictionaryReader(index)
-              withResource(expectedDictionaries) { _ =>
-                columns.foreach { column =>
-                  val page = dictionaries.readDictionaryPage(column)
-                  val expectedPage = expectedDictionaries.readDictionaryPage(column)
-                  if (expectedPage == null) {
-                    page shouldBe null
-                  } else {
-                    dictionaryCount += 1
-                    val bytes = new ByteArrayOutputStream
-                    val expectedBytes = new ByteArrayOutputStream
-                    page.getBytes.writeAllTo(bytes)
-                    expectedPage.getBytes.writeAllTo(expectedBytes)
-                    bytes.toByteArray shouldBe expectedBytes.toByteArray
+              withResource(dictionaries) { _ =>
+                withResource(expectedDictionaries) { _ =>
+                  columns.foreach { column =>
+                    val page = dictionaries.readDictionaryPage(column)
+                    val expectedPage = expectedDictionaries.readDictionaryPage(column)
+                    if (expectedPage == null) {
+                      page shouldBe null
+                    } else {
+                      dictionaryCount += 1
+                      val bytes = new ByteArrayOutputStream
+                      val expectedBytes = new ByteArrayOutputStream
+                      page.getBytes.writeAllTo(bytes)
+                      expectedPage.getBytes.writeAllTo(expectedBytes)
+                      bytes.toByteArray shouldBe expectedBytes.toByteArray
+                    }
                   }
                 }
               }
-              actual.asInstanceOf[GpuParquetFileReader].releaseRowGroup(block)
             }
             dictionaryCount should be > 0
-            input.vectorReads should not be empty
-            input.bodyReads shouldBe 0
+            input.vectorReads shouldBe empty
+            input.bodyReads should be > 0
+            input.opens shouldBe 1
           }
       }
       input.closes shouldBe input.opens
     }
   }
 
-  test("reader releases codecs when Iceberg dictionary vector reads fail") {
-    val input = new MemoryFile(pruningBytes(dictionary = true))
-    input.failOpen = true
-    input.failVectorRead = true
-    val codecs = mock(classOf[CompressionCodecFactory])
-    val options = ParquetReadOptions.builder().withCodecFactory(codecs).build()
-    val failure = intercept[Exception] {
-      withResource(GpuParquetIO.openReader(input, new Path(input.path()), options, Map.empty)) {
-        reader =>
-          val filter = ShimUtils.rowGroupFilter(reader, filterSchema,
-            reader.getFileMetaData.getSchema, Expressions.equal("id", Int.box(2)), true, NoopMetric)
-          filter.test(0)
-      }
-    }
-    Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null)
-      .exists(_.getMessage == "vector read failed") shouldBe true
-    verify(codecs).release()
-    input.opens shouldBe 0
-    input.closes shouldBe 0
-  }
-
   private def awaitCachedFooter(input: IcebergInputFile): Unit = {
     eventually(timeout(Span(30, Seconds))) {
       withResource(FileCache.get.getFooter(input)) { _.isDefined shouldBe true }
-    }
-  }
-
-  private val parentFooter = {
-    val field = classOf[ParquetFileReader].getDeclaredField("footer")
-    field.setAccessible(true)
-    field
-  }
-
-  test("getFooter repopulates the parent cache through FileCache") {
-    val input = new MemoryFile(parquetBytes)
-    input.failOpen = true
-    input.failBodyRead = true
-    val hits = new LocalGpuMetric
-    val misses = new LocalGpuMetric
-    val metrics: Map[String, GpuMetric] = Map(
-      GpuMetric.FILECACHE_FOOTER_HITS -> hits, GpuMetric.FILECACHE_FOOTER_MISSES -> misses)
-    withResource(GpuParquetIO.openReader(input, new Path(input.path()),
-        ParquetReadOptions.builder().build(), metrics)) { reader =>
-      val original = reader.getFooter
-      (parentFooter.get(reader) eq original) shouldBe true
-      awaitCachedFooter(input)
-      val tailReads = input.tailReads
-      input.failTailRead = true
-      input.failVectorRead = true
-      parentFooter.set(reader, null)
-
-      val reloaded = reader.getFooter
-      (parentFooter.get(reader) eq reloaded) shouldBe true
-      reloaded.getBlocks.asScala.map(b => (b.getStartingPos, b.getRowCount)) shouldBe
-        original.getBlocks.asScala.map(b => (b.getStartingPos, b.getRowCount))
-      reloaded.getFileMetaData.getSchema shouldBe original.getFileMetaData.getSchema
-      (reader.getFileMetaData eq reloaded.getFileMetaData) shouldBe true
-      (0 until 5).foreach { _ => (reader.getFooter eq reloaded) shouldBe true }
-      hits.value shouldBe 1L
-      misses.value shouldBe 1L
-      input.tailReads shouldBe tailReads
-      input.vectorReads shouldBe empty
-      input.opens shouldBe 0
-      input.bodyReads shouldBe 0
-    }
-  }
-
-  test("failed getFooter tail reads leave the parent cache empty and can be retried") {
-    val fixture = Paths.get(getClass.getResource("/disorder-read-schema.parquet").toURI)
-    val input = new MemoryFile(Files.readAllBytes(fixture))
-    input.failOpen = true
-    input.failBodyRead = true
-    input.failVectorRead = true
-    // Reserve the cache entry so these loads exercise misses without asynchronous population.
-    val cacheToken = FileCache.get.startFooterCache(input).get
-    try {
-      withResource(GpuParquetIO.openReader(input, new Path(input.path()),
-          ParquetReadOptions.builder().build(), Map.empty)) { reader =>
-        val original = reader.getFooter
-        parentFooter.set(reader, null)
-        input.failTailRead = true
-        intercept[ParquetDecodingException] {
-          reader.getFooter
-        }.getCause.getMessage shouldBe "tail read failed"
-        parentFooter.get(reader) shouldBe null
-
-        input.failTailRead = false
-        val reloaded = reader.getFooter
-        (parentFooter.get(reader) eq reloaded) shouldBe true
-        reloaded.getFileMetaData.getSchema shouldBe original.getFileMetaData.getSchema
-        (reader.getFileMetaData eq reloaded.getFileMetaData) shouldBe true
-        input.tailReads shouldBe 3
-        (reader.getFooter eq reloaded) shouldBe true
-        input.tailReads shouldBe 3
-        all(input.tailBuffers.map(_.getRefCount)) shouldBe 0
-        input.vectorReads shouldBe empty
-        input.opens shouldBe 0
-        input.bodyReads shouldBe 0
-      }
-    } finally {
-      cacheToken.cancel()
     }
   }
 
@@ -493,11 +360,6 @@ class ParquetFooterReadSuite
     }
   }
 
-  private val filterSchema = new Schema(
-    Types.NestedField.required(1, "id", Types.IntegerType.get()),
-    Types.NestedField.required(2, "other", Types.IntegerType.get()),
-    Types.NestedField.required(3, "bloom_only", Types.IntegerType.get()))
-
   private def pruningBytes(dictionary: Boolean, rows: Int = 100,
       distinct: Int = 5, bloomNDV: Long = 10,
       rowGroupBytes: Long = 128 * 1024 * 1024): Array[Byte] = {
@@ -527,238 +389,29 @@ class ParquetFooterReadSuite
     }
   }
 
-  private def rewriteFooter(data: Array[Byte])(
-      edit: FormatFileMetaData => Unit): Array[Byte] = {
-    val length = ByteBuffer.wrap(data, data.length - 8, 4)
-      .order(ByteOrder.LITTLE_ENDIAN).getInt
-    val metadata = Util.readFileMetaData(new ByteArrayInputStream(
-      data, data.length - 8 - length, length))
-    edit(metadata)
-    val footer = new ByteArrayOutputStream
-    Util.writeFileMetaData(metadata, footer)
-    data.take(data.length - 8 - length) ++ footer.toByteArray ++
-      ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(footer.size()).array() ++ MAGIC
-  }
-
-  test("footer and dictionary caches avoid repeated reads and decoding") {
-    val input = new MemoryFile(pruningBytes(dictionary = true))
-    input.failOpen = true
-    val misses = new LocalGpuMetric
-    withResource(GpuParquetIO.openReader(input, new Path(input.path()),
-        ParquetReadOptions.builder().build(), Map(GpuMetric.FILECACHE_FOOTER_MISSES -> misses))) {
-      base =>
-        val reader = base.asInstanceOf[GpuParquetFileReader]
-        val footer = reader.getFooter
-        val fileMeta = reader.getFileMetaData
-        val tails = input.tailReads
-        (0 until 5).foreach { _ =>
-          (reader.getFooter eq footer) shouldBe true
-          (reader.getFileMetaData eq fileMeta) shouldBe true
-        }
-        input.tailReads shouldBe tails
-        misses.value shouldBe 1L
-        val predicate = Expressions.and(Expressions.equal("id", Int.box(2)),
-          Expressions.equal("other", Int.box(22)))
-        reader.setFilterColumns(filterSchema, fileMeta.getSchema, predicate, true)
-        val block = reader.getRowGroups.get(0)
-        val dictionaries: DictionaryPageReadStore = reader.getDictionaryReader(block)
-        (reader.getDictionaryReader(block) eq dictionaries) shouldBe true
-        val columns = fileMeta.getSchema.getColumns.asScala
-        val first = dictionaries.readDictionaryPage(columns.head)
-        first should not be null
-        input.vectorReads.exists(_.size == 2) shouldBe true
-        val reads = input.vectorReads.size
-        (dictionaries.readDictionaryPage(columns.head) eq first) shouldBe true
-        dictionaries.readDictionaryPage(columns(1)) should not be null
-        input.vectorReads.size shouldBe reads
-        reader.releaseRowGroup(block)
-        val reloaded: DictionaryPageReadStore = reader.getDictionaryReader(block)
-        (reloaded eq dictionaries) shouldBe false
-        reloaded.readDictionaryPage(columns.head) should not be null
-    }
-    input.opens shouldBe 0
-  }
-
-  for (dictionary <- Seq(true, false)) {
-    test(s"Iceberg pruning batches ranges and preserves short circuiting: dictionary=$dictionary") {
-      val input = new MemoryFile(pruningBytes(dictionary))
-      input.failOpen = true
-      withResource(GpuParquetIO.openReader(input, new Path(input.path()),
-          ParquetReadOptions.builder().build(), Map.empty)) { reader =>
-        val schema = reader.getFileMetaData.getSchema
-        val statsReject = ShimUtils.rowGroupFilter(reader, filterSchema, schema,
-          Expressions.equal("id", Int.box(-1)), true, NoopMetric)
-        statsReject.test(0) shouldBe false
-        input.vectorReads shouldBe empty
-        val filter = Expressions.and(Expressions.equal("id", Int.box(3)),
-          Expressions.and(Expressions.equal("other", Int.box(23)),
-            Expressions.equal("bloom_only", Int.box(43))))
-        val shouldRead = ShimUtils.rowGroupFilter(reader, filterSchema, schema, filter, true,
-          NoopMetric)
-        shouldRead.test(0) shouldBe false
-        if (dictionary) {
-          input.vectorReads.exists(_.size == 2) shouldBe true
-        } else {
-          input.vectorReads.size shouldBe 1 // Adjacent blooms share one bounded read-ahead range.
-        }
-        val bloomStart = reader.getRowGroups.get(0).getColumns.asScala
-          .map(_.getBloomFilterOffset).filter(_ >= 0).min
-        if (dictionary) {
-          all(input.vectorReads.flatten.map(_.getInputOffset)) should be < bloomStart
-        } else {
-          all(input.vectorReads.flatten.map(_.getInputOffset)) should be >= bloomStart
-        }
-      }
-      input.opens shouldBe 0
-    }
-  }
-
-  test("bloom readers cache successful reads and handle missing lengths conservatively") {
-    val data = rewriteFooter(pruningBytes(dictionary = false, bloomNDV = 100000)) { footer =>
-      footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach(
-        _.getMeta_data.unsetBloom_filter_length()))
-    }
+  test("cached footer leaves native bloom reads usable and closes their stream") {
+    val data = pruningBytes(dictionary = false)
     val input = new MemoryFile(data)
-    input.failOpen = true
-    withResource(GpuParquetIO.openReader(input, new Path(input.path()),
-        ParquetReadOptions.builder().build(), Map.empty)) { reader =>
-      val block = reader.getRowGroups.get(0)
-      val column = block.getColumns.get(0)
-      val blooms = reader.getBloomFilterDataReader(block)
-      (reader.getBloomFilterDataReader(block) eq blooms) shouldBe true
-      val first = blooms.readBloomFilter(column)
-      first should not be null
-      val reads = input.vectorReads.size
-      reads should be >= 2
-      (blooms.readBloomFilter(column) eq first) shouldBe true
-      input.vectorReads.size shouldBe reads
-      first.findHash(first.hash(2)) shouldBe true
-    }
-    val truncated = rewriteFooter(data) { footer =>
-      footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach(
-        _.getMeta_data.setBloom_filter_length(1)))
-    }
-    val broken = new MemoryFile(truncated)
-    withResource(GpuParquetIO.openReader(broken, new Path(broken.path()),
-        ParquetReadOptions.builder().build(), Map.empty)) { reader =>
-      val block = reader.getRowGroups.get(0)
-      reader.getBloomFilterDataReader(block).readBloomFilter(block.getColumns.get(0)) shouldBe null
-    }
-  }
-
-  for (dictionarySpan <- Seq(0, 1)) {
-    test(s"dictionary reads discover headers and payloads with footer span $dictionarySpan") {
-      val original = pruningBytes(dictionary = true, rows = 20000, distinct = 2000)
-      val modified = rewriteFooter(original) { footer =>
-        footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach { column =>
-          val meta = column.getMeta_data
-          if (meta.isSetDictionary_page_offset) {
-            meta.setData_page_offset(meta.getDictionary_page_offset + dictionarySpan)
-          }
-        })
-      }
-      val input = new MemoryFile(modified)
-      val baseline = new MemoryFile(original)
-      withResource(ParquetFileReader.open(GpuParquetIO.file(baseline.getDelegate))) { expected =>
-        withResource(GpuParquetIO.openReader(input, new Path(input.path()),
-            ParquetReadOptions.builder().build(), Map.empty)) { actual =>
-          val column = actual.getFileMetaData.getSchema.getColumns.get(0)
-          val left: DictionaryPageReadStore = actual.getDictionaryReader(actual.getRowGroups.get(0))
-          val right: DictionaryPageReadStore = expected.getDictionaryReader(0)
-          withResource(right) { _ =>
-            left.readDictionaryPage(column).getBytes.toByteArray shouldBe
-              right.readDictionaryPage(column).getBytes.toByteArray
-          }
-        }
-      }
-      input.vectorReads.size should be >= 2
-      input.opens shouldBe 0
-    }
-  }
-
-  test("failed speculative ranges do not fail an unused column or poison dictionary caches") {
-    val input = new MemoryFile(pruningBytes(dictionary = true))
-    input.failOpen = true
-    withResource(GpuParquetIO.openReader(input, new Path(input.path()),
-        ParquetReadOptions.builder().build(), Map.empty)) { base =>
-      val reader = base.asInstanceOf[GpuParquetFileReader]
-      val block = reader.getRowGroups.get(0)
-      val schema = reader.getFileMetaData.getSchema
-      reader.setFilterColumns(filterSchema, schema, Expressions.and(
-        Expressions.equal("id", Int.box(2)), Expressions.equal("other", Int.box(22))), true)
-      input.rejectedOffsets = Set(block.getColumns.get(1).getStartingPos)
-      val dictionaries: DictionaryPageReadStore = reader.getDictionaryReader(block)
-      val first = dictionaries.readDictionaryPage(schema.getColumns.get(0))
-      first should not be null
-      input.vectorReads.head.size shouldBe 2
-      input.vectorReads(1).size shouldBe 1
-      intercept[Exception] { dictionaries.readDictionaryPage(schema.getColumns.get(1)) }
-      input.rejectedOffsets = Set.empty
-      dictionaries.readDictionaryPage(schema.getColumns.get(1)) should not be null
-      (dictionaries.readDictionaryPage(schema.getColumns.get(0)) eq first) shouldBe true
-      reader.releaseRowGroup(block)
-    }
-    input.opens shouldBe 0
-  }
-
-  test("dictionary cache owns its buffers until row-group release or reader close") {
-    val allocated = new IdentityHashMap[ByteBuffer, java.lang.Boolean]()
-    val allocator = new ByteBufferAllocator {
-      override def isDirect: Boolean = true
-      override def allocate(size: Int): ByteBuffer = {
-        val buffer = ByteBuffer.allocateDirect(size)
-        allocated.put(buffer, java.lang.Boolean.TRUE)
-        buffer
-      }
-      override def release(buffer: ByteBuffer): Unit = {
-        allocated.remove(buffer) shouldBe java.lang.Boolean.TRUE
-      }
-    }
-    val input = new MemoryFile(pruningBytes(dictionary = true))
-    withResource(GpuParquetIO.openReader(input, new Path(input.path()),
-        ParquetReadOptions.builder().withAllocator(allocator).build(), Map.empty)) { base =>
-      val reader = base.asInstanceOf[GpuParquetFileReader]
-      allocated.size shouldBe 0 // Footer parsing released its temporary allocation.
-      val block = reader.getRowGroups.get(0)
-      val columns = reader.getFileMetaData.getSchema.getColumns
-      val dictionaries: DictionaryPageReadStore = reader.getDictionaryReader(block)
-      dictionaries.readDictionaryPage(columns.get(0)) should not be null
-      allocated.size should be > 0
-      reader.releaseRowGroup(block)
-      allocated.size shouldBe 0
-      val reloaded: DictionaryPageReadStore = reader.getDictionaryReader(block)
-      reloaded.readDictionaryPage(columns.get(0)) should not be null
-      allocated.size should be > 0
-    }
-    allocated.size shouldBe 0
-  }
-
-  test("bounded bloom read ahead is reused across row groups and retries failed reads") {
-    val input = new MemoryFile(pruningBytes(dictionary = false, rows = 5000,
-      distinct = 1000, bloomNDV = 1000, rowGroupBytes = 4096))
-    input.failOpen = true
-    withResource(GpuParquetIO.openReader(input, new Path(input.path()),
-        ParquetReadOptions.builder().build(), Map.empty)) { base =>
-      val reader = base.asInstanceOf[GpuParquetFileReader]
-      val blocks = reader.getRowGroups.asScala
-      blocks.size should be > 1
-      val first = reader.getBloomFilterDataReader(blocks.head)
-      input.failVectorRead = true
-      first.readBloomFilter(blocks.head.getColumns.get(0)) shouldBe null
-      input.failVectorRead = false
-      val failedReads = input.vectorReads.size
-      blocks.foreach { block =>
-        val blooms = reader.getBloomFilterDataReader(block)
-        val column = block.getColumns.get(0)
-        val bloom = blooms.readBloomFilter(column)
+    val baseline = new MemoryFile(data)
+    withResource(ParquetFileReader.open(GpuParquetIO.file(baseline.getDelegate))) { expected =>
+      withResource(GpuParquetIO.openReader(input, new Path(input.path()),
+          ParquetReadOptions.builder().build(), Map.empty)) { actual =>
+        input.opens shouldBe 0
+        val block = actual.getRowGroups.get(0)
+        val nativeBlock = expected.getRowGroups.get(0)
+        val bloom = actual.getBloomFilterDataReader(block).readBloomFilter(block.getColumns.get(0))
+        val nativeBloom = expected.getBloomFilterDataReader(nativeBlock)
+          .readBloomFilter(nativeBlock.getColumns.get(0))
         bloom should not be null
-        val present = column.getStatistics.genericGetMin.asInstanceOf[Integer].intValue()
-        bloom.findHash(bloom.hash(present)) shouldBe true
-        reader.releaseRowGroup(block)
+        val bytes = new ByteArrayOutputStream
+        val nativeBytes = new ByteArrayOutputStream
+        bloom.writeTo(bytes)
+        nativeBloom.writeTo(nativeBytes)
+        bytes.toByteArray shouldBe nativeBytes.toByteArray
+        input.opens shouldBe 1
+        input.vectorReads shouldBe empty
       }
-      input.vectorReads.size - failedReads should be < blocks.size
-      all(input.vectorReads.flatten.map(_.getLength)) should be <= 32L * 1024
     }
-    input.opens shouldBe 0
+    input.closes shouldBe 1
   }
 }
