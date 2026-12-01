@@ -20,7 +20,7 @@ import scala.collection.JavaConverters.asScalaIteratorConverter
 import scala.collection.mutable.{ArrayBuffer, ListBuffer}
 import scala.collection.mutable
 
-import ai.rapids.cudf.{ColumnVector, CompressionType, DType, ParquetTableWriter, Rmm, Table}
+import ai.rapids.cudf.{ColumnVector, CompressionType, DType, ParquetTableWriter, Rmm, Scalar, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.CudfTestHelper.withRecordedHostAllocations
 import com.nvidia.spark.rapids.RapidsHostColumnBuilderSuite.{limits, withLimits}
@@ -560,7 +560,11 @@ class CachedBatchWriterSuite extends SparkQueryCompareTestSuite {
 
   def copyOf(in: Seq[ColumnVector]): Array[ColumnVector] = {
     val buffers = ArrayBuffer[ColumnVector]()
-    in.foreach(e => buffers += e.copyToColumnVector())
+    // The input spies advertise large row counts over tiny native columns. Materialize matching
+    // byte columns: Table now validates its row count against the native column sizes.
+    withResource(Scalar.fromByte(0.toByte)) { value =>
+      in.foreach(e => buffers += ColumnVector.fromScalar(value, e.getRowCount.toInt))
+    }
     buffers.toArray
   }
 
@@ -575,13 +579,17 @@ class CachedBatchWriterSuite extends SparkQueryCompareTestSuite {
      testResources: TestResources,
      cudfCols: Array[ColumnVector],
      gpuCols: Array[org.apache.spark.sql.vectorized.ColumnVector], splitAt: Int*): Unit = {
-    // mock static method for Table
-    val theTableMock = mockStatic(classOf[Table], (_: InvocationOnMock) => {
-      val ret = mock(classOf[ParquetTableWriter])
-      doAnswer( invocation =>
-        checkSize(invocation.getArgument(0, classOf[Table]))
-      ).when(ret).write(isA(classOf[Table]))
-      ret
+    // Mock only the writer factory; Table construction also calls static helpers.
+    val theTableMock = mockStatic(classOf[Table], (invocation: InvocationOnMock) => {
+      if (invocation.getMethod.getName == "writeParquetChunked") {
+        val ret = mock(classOf[ParquetTableWriter])
+        doAnswer( writeInvocation =>
+          checkSize(writeInvocation.getArgument(0, classOf[Table]))
+        ).when(ret).write(isA(classOf[Table]))
+        ret
+      } else {
+        invocation.callRealMethod()
+      }
     })
     val cb = new ColumnarBatch(gpuCols, ROWS)
     try {
