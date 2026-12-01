@@ -1,5 +1,5 @@
 # Change log
-Generated on 2026-11-26
+Generated on 2026-12-01
 
 ## Release 26.10
 
@@ -179,6 +179,8 @@ Generated on 2026-11-26
 ### PRs
 |||
 |:---|:---|
+|[#17176](https://github.com/NVIDIA/cudf-spark/pull/17176)|Allow Delta Lake 4.3.2.x patch releases in the Delta 4.3 runtime shim|
+|[#17165](https://github.com/NVIDIA/cudf-spark/pull/17165)|Update CHANGELOG for the v26.10.1 release [skip ci]|
 |[#17164](https://github.com/NVIDIA/cudf-spark/pull/17164)|[DOC] Update download links for v26.10.1 [skip ci]|
 |[#17033](https://github.com/NVIDIA/cudf-spark/pull/17033)|Allow Delta Lake 4.3.1 and 4.3.2.2 in the Delta 4.3 runtime shim|
 |[#17094](https://github.com/NVIDIA/cudf-spark/pull/17094)|Fix GpuUnionExec partitioning attribute matching  [reduced-it]|
@@ -421,7 +423,6 @@ Generated on 2026-11-26
 |[#15710](https://github.com/NVIDIA/cudf-spark/pull/15710)|[FEA] Support dynamic expressions in IN [fast-ut]|
 |[#15718](https://github.com/NVIDIA/cudf-spark/pull/15718)|Enable pre-epoch ORC timestamp tests [fast-ut] [reduced-it]|
 |[#15740](https://github.com/NVIDIA/cudf-spark/pull/15740)|Fix class-initialization deadlock between GpuOverrides and SparkShimImpl|
-|[#14983](https://github.com/NVIDIA/cudf-spark/pull/14983)|Replace deprecated JSON read overload|
 |[#15064](https://github.com/NVIDIA/cudf-spark/pull/15064)|Fix skip-merge shuffle handle lifetime|
 |[#15732](https://github.com/NVIDIA/cudf-spark/pull/15732)|Optimize dist packaging hot paths|
 |[#15733](https://github.com/NVIDIA/cudf-spark/pull/15733)|Reuse unpacked native dependencies in dist builds|
