@@ -39,6 +39,7 @@ import org.apache.spark.sql.execution.datasources.{FilePartition, PartitionedFil
 import org.apache.spark.sql.execution.datasources.v2.FileScan
 import org.apache.spark.sql.execution.rapids.shims.FilePartitionShims
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.LongAccumulator
 
@@ -258,7 +259,7 @@ class ScanSplitHeuristic(store: () => MetricStore) extends Logging {
 
   /** The key for the log: the hashes in full, so that a tool can find the scans of one query. */
   private def describe(key: ScanHistoryKey): String =
-    s"${key.key.source} literals=${key.key.literalsText} size=${key.size} " +
+    s"${key.key.source} literals=${TrampolineUtil.redact(key.key.literalsText)} size=${key.size} " +
       s"plan=${key.key.planHex} lit=${key.key.literalsHex}"
 
   /** Queues `ctx` for observation at execution end; untracked outside a SQL execution. */
@@ -271,9 +272,10 @@ class ScanSplitHeuristic(store: () => MetricStore) extends Logging {
     }
   }
 
-  /** Records what `ctx` observed; called at execution end. */
-  private[perf] def recordAll(ctx: ScanContext): Unit = active.foreach { policy =>
-    val atMs = System.currentTimeMillis()
+  /** Records what `ctx` observed, at `atMs`; called at execution end. */
+  private[perf] def recordAll(
+      ctx: ScanContext,
+      atMs: Long = System.currentTimeMillis()): Unit = active.foreach { policy =>
     observe(ctx).foreach(ratio => history.record(ctx.key.dimensions, ratio, atMs, policy))
   }
 
@@ -472,7 +474,8 @@ object ScanSplitHeuristic extends Logging {
   def historyKey(derive: => Option[PlanKey]): Option[PlanKey] = {
     val key = if (instance.isEnabled) derived(derive) else None
     key.foreach { k =>
-      logDebug(s"scan.split: key plan=${k.planHex} literals=${k.literalsHex} ${k.text}")
+      logDebug(s"scan.split: key plan=${k.planHex} literals=${k.literalsHex} " +
+        TrampolineUtil.redact(k.text))
     }
     key
   }

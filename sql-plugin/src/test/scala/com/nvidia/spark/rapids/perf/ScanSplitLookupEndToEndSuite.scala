@@ -22,7 +22,9 @@ import java.util
 
 import com.nvidia.spark.history.MetricStores
 import com.nvidia.spark.rapids.HistoryMetricsManager
+import org.scalatest.concurrent.Eventually._
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.SpanSugar._
 
 /**
  * The scan split lookup against the real local provider and a real SQLite database, wired as the
@@ -61,16 +63,16 @@ class ScanSplitLookupEndToEndSuite extends AnyFunSuite {
         System.currentTimeMillis(), Policy, Some(Duration.ofDays(7)))
         .map(_.map(_.map(_.value())))
 
+    private var nextMs = System.currentTimeMillis() - Duration.ofHours(1).toMillis
+
     /** Records `ratio` (asynchronous in the store) and waits until its own key finds it. */
     def record(key: PlanKey, size: Long, ratio: Double): Unit = {
+      nextMs += 1
       heuristic.recordAll(ScanContext.forObservation(
-        ScanHistoryKey(key, size), 1, () => ReadTotals((ratio * MiB).toLong, MiB, 1L)))
-      val deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos
-      while (find(key, size) != Some((1, ratio)) && System.nanoTime() < deadline) {
-        Thread.sleep(20L)
+        ScanHistoryKey(key, size), 1, () => ReadTotals((ratio * MiB).toLong, MiB, 1L)), nextMs)
+      eventually(timeout(10.seconds), interval(20.millis)) {
+        assert(find(key, size) == Some((1, ratio)))
       }
-      assert(find(key, size) == Some((1, ratio)))
-      Thread.sleep(5L) // the next reading is newer
     }
   }
 

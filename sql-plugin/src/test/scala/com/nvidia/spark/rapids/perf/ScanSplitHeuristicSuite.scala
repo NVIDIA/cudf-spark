@@ -30,6 +30,8 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.PartitionReader
 import org.apache.spark.sql.execution.datasources.PartitionedFile
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.LongAccumulator
 
@@ -228,6 +230,17 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
       values.map(v => Reading.of(v, now, Collections.emptyMap[String, DimValue]())).asJava)
     store.lookupRaw = Some(java.util.Arrays.asList(readings(-1.0, 0.0), readings(), readings(2.0)))
     assert(decide(heuristic(store)) == 512 * MiB)
+  }
+
+  test("logged filter values follow spark.sql.redaction.string.regex") {
+    val text = "nation literals=MOZAMBIQUE"
+    val conf = new SQLConf
+    conf.setConfString("spark.sql.redaction.string.regex", "MOZ\\w+")
+    SQLConf.withExistingConf(conf) {
+      val redacted = TrampolineUtil.redact(text)
+      assert(!redacted.contains("MOZAMBIQUE") && redacted.contains("redacted"), redacted)
+    }
+    SQLConf.withExistingConf(new SQLConf)(assert(TrampolineUtil.redact(text) == text))
   }
 
   test("disabled heuristic never touches the store") {
