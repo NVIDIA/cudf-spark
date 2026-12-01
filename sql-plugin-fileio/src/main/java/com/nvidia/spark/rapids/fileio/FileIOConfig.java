@@ -16,6 +16,7 @@
 
 package com.nvidia.spark.rapids.fileio;
 
+import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import org.apache.hadoop.conf.Configuration;
 
@@ -32,83 +33,69 @@ public final class FileIOConfig implements Serializable {
     private static final long serialVersionUID = 1L;
     static final String PREFIX = "spark.sql.rapids.fileio.";
     public static final String IMPL_KEY = PREFIX + "impl";
-    // The SQL plugin supplies this implementation and its Hadoop Configuration constructor.
-    static final String HADOOP_IMPL = "com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO";
+    private static final String HADOOP_IMPL = HadoopFileIO.class.getName();
 
-    private final Class<? extends RapidsFileIO> hadoopImpl;
     private final String impl;
+    private final String selector;
     private final Map<String, String> options;
 
-    public FileIOConfig(String impl, Map<String, String> settings,
-                        Class<? extends RapidsFileIO> hadoopImpl) {
-        this.hadoopImpl = Objects.requireNonNull(hadoopImpl, "hadoopImpl");
-        this.impl = Objects.requireNonNull(impl, "impl");
-        if (HADOOP_IMPL.equals(impl)) {
-            options = Collections.emptyMap();
-        } else {
-            if (!isResolver(impl)) {
-                constructor(impl, null, Map.class, IMPL_KEY);
-            }
-            options = scoped(settings, PREFIX);
+    public FileIOConfig(String impl, Map<String, String> settings) {
+        this(impl, IMPL_KEY, HADOOP_IMPL.equals(impl) ? Collections.emptyMap() : options(settings));
+        if (!HADOOP_IMPL.equals(impl) && !isResolver()) {
+            customConstructor();
         }
     }
 
-    public RapidsFileIO load(Configuration hadoopConf) {
-        return instantiate(impl, options, hadoopConf, hadoopImpl, IMPL_KEY);
+    // Callers supply a newly scoped map, so custom implementations receive a read-only snapshot.
+    FileIOConfig(String impl, String selector, Map<String, String> options) {
+        this.impl = Objects.requireNonNull(impl, "impl");
+        this.selector = selector;
+        this.options = Collections.unmodifiableMap(options);
     }
 
-    static Map<String, String> scoped(Map<String, String> properties, String prefix) {
+    private static Map<String, String> options(Map<String, String> settings) {
         Map<String, String> options = new HashMap<>();
-        String selector = prefix + "impl";
-        properties.forEach((key, value) -> {
-            if (key.startsWith(prefix) && !key.equals(selector)) {
-                options.put(key.substring(prefix.length()), value);
+        settings.forEach((key, value) -> {
+            if (key.startsWith(PREFIX) && !key.equals(IMPL_KEY)) {
+                options.put(key.substring(PREFIX.length()), value);
             }
         });
-        return Collections.unmodifiableMap(options);
+        return options;
     }
 
-    private static boolean isResolver(String name) {
-        return name.equals(ResolvingRapidsFileIO.class.getName())
-                || name.equals(ResolvingRapidsFileIO.class.getSimpleName());
+    private boolean isResolver() {
+        return impl.equals(ResolvingRapidsFileIO.class.getName())
+                || impl.equals(ResolvingRapidsFileIO.class.getSimpleName());
     }
 
-    private static Constructor<? extends RapidsFileIO> constructor(
-            String name, Class<? extends RapidsFileIO> knownClass, Class<?> parameter, String key) {
+    private Constructor<? extends RapidsFileIO> customConstructor() {
         try {
-            if (knownClass != null) {
-                return knownClass.getConstructor(parameter);
-            }
             ClassLoader loader = Thread.currentThread().getContextClassLoader();
             if (loader == null) {
                 loader = FileIOConfig.class.getClassLoader();
             }
-            return Class.forName(name, false, loader).asSubclass(RapidsFileIO.class)
-                    .getConstructor(parameter);
+            return Class.forName(impl, false, loader).asSubclass(RapidsFileIO.class)
+                    .getConstructor(Map.class);
         } catch (ReflectiveOperationException | ClassCastException | LinkageError e) {
-            throw new IllegalArgumentException(key + "=" + name
-                    + " must implement RapidsFileIO and have a public "
-                    + parameter.getName() + " constructor", e);
+            throw new IllegalArgumentException(selector + "=" + impl
+                    + " must implement RapidsFileIO and have a public java.util.Map constructor", e);
         }
     }
 
-    static RapidsFileIO instantiate(String name, Map<String, String> options,
-                                    Configuration hadoopConf,
-                                    Class<? extends RapidsFileIO> hadoopImpl, String key) {
-        if (isResolver(name)) {
-            return new ResolvingRapidsFileIO(options, hadoopConf, hadoopImpl);
+    public RapidsFileIO load(Configuration hadoopConf) {
+        if (HADOOP_IMPL.equals(impl)) {
+            return new HadoopFileIO(hadoopConf);
         }
-        boolean hadoop = HADOOP_IMPL.equals(name);
-        Constructor<? extends RapidsFileIO> ctor =
-                constructor(name, hadoop ? hadoopImpl : null,
-                        hadoop ? Configuration.class : Map.class, key);
+        if (isResolver()) {
+            return new ResolvingRapidsFileIO(options, hadoopConf);
+        }
         try {
-            return ctor.newInstance(hadoop ? hadoopConf : options);
+            return customConstructor().newInstance(options);
         } catch (InvocationTargetException e) {
-            throw new IllegalArgumentException("Failed to initialize " + key + "=" + name,
+            throw new IllegalArgumentException("Failed to initialize " + selector + "=" + impl,
                     e.getCause());
         } catch (ReflectiveOperationException | LinkageError e) {
-            throw new IllegalArgumentException("Failed to instantiate " + key + "=" + name, e);
+            throw new IllegalArgumentException("Failed to instantiate " + selector + "=" + impl, e);
         }
     }
 }

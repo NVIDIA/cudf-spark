@@ -92,6 +92,9 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       conf.setConfString(prefix + "key1", "root")
       conf.setConfString(prefix + "s3.impl", recording)
       conf.setConfString(prefix + "s3.key1", " S3 ")
+      conf.setConfString(prefix + "s3.client.impl", " custom.Client ")
+      conf.setConfString(prefix + "s3.empty", "")
+      conf.setConfString(prefix + "s3a.option", "no selector")
       conf.setConfString(prefix + "s3.target", new File(root, "object").toURI.toString)
       conf.setConfString(prefix + "s3.recordDir", root.getPath)
       conf.setConfString(prefix + "gs.impl", recording)
@@ -103,13 +106,15 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       hadoop.setBoolean("fs.hdfs.impl.disable.cache", true)
       val io = RapidsConf.fileIOConfig(conf).load(hadoop).asInstanceOf[ResolvingRapidsFileIO]
       val s3 = io.delegateFor(new Path("s3://bucket/a")).asInstanceOf[RecordingFileIO]
-      assert(s3.options.asScala.toMap == Map("key1" -> " S3 ", "recordDir" -> root.getPath,
+      assert(s3.options.asScala.toMap == Map("key1" -> " S3 ", "client.impl" -> " custom.Client ",
+        "empty" -> "", "recordDir" -> root.getPath,
         "target" -> new File(root, "object").toURI.toString))
       assert(io.delegateFor(new Path("S3://another-bucket/b")) eq s3)
       val gs = io.delegateFor(new Path("gs://bucket/c")).asInstanceOf[RecordingFileIO]
       assert(gs.options.asScala.toMap == Map("key1" -> "GCS"))
-      assert(io.delegateFor(new Path("hdfs://nn/a")).isInstanceOf[HadoopFileIO])
-      assert(io.delegateFor(new Path("s3a://bucket/a")).isInstanceOf[HadoopFileIO])
+      val fallback = io.delegateFor(new Path("hdfs://nn/a"))
+      assert(fallback.isInstanceOf[HadoopFileIO])
+      assert(io.delegateFor(new Path("s3a://bucket/a")) eq fallback)
 
       withResource(io.newOutputFile("S3://bucket/a").create())(_.write(42))
       assert(new String(Files.readAllBytes(new File(root, "write").toPath), UTF_8) ==
@@ -143,6 +148,32 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
         withResource(io.newOutputFile(file).create())(_.write(7))
         withResource(io.newInputFile(file).open())(in => assert(in.read() == 7))
       }
+    }
+  }
+
+  test("the built-in FileIOs can be constructed without the application classloader") {
+    val hadoop = classOf[HadoopFileIO].getName
+    val resolver = classOf[ResolvingRapidsFileIO].getName
+    val direct = new FileIOConfig(hadoop, Map.empty[String, String].asJava)
+    val routing = new FileIOConfig(resolver, Map(prefix + "s3.impl" -> hadoop).asJava)
+    val conf = new Configuration()
+    val thread = Thread.currentThread()
+    val original = thread.getContextClassLoader
+    thread.setContextClassLoader(new ClassLoader(original) {
+      override def loadClass(name: String): Class[_] = {
+        if (name == hadoop || name == resolver) {
+          throw new AssertionError(s"Application classloader lookup for $name")
+        }
+        super.loadClass(name)
+      }
+    })
+    try {
+      assert(direct.load(conf).isInstanceOf[HadoopFileIO])
+      val io = routing.load(conf).asInstanceOf[ResolvingRapidsFileIO]
+      assert(io.delegateFor(new Path("s3://bucket/configured")).isInstanceOf[HadoopFileIO])
+      assert(io.delegateFor(new Path("file:///fallback")).isInstanceOf[HadoopFileIO])
+    } finally {
+      thread.setContextClassLoader(original)
     }
   }
 

@@ -16,6 +16,16 @@
 
 package com.nvidia.spark.rapids.fileio;
 
+import com.nvidia.spark.rapids.fileio.hadoop.GCSInputFile;
+import com.nvidia.spark.rapids.fileio.hadoop.HadoopInputFile;
+import com.nvidia.spark.rapids.fileio.hadoop.S3InputFile;
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.Path;
+import org.apache.spark.sql.rapids.GpuTaskMetrics;
+
+import java.io.IOException;
+
 /**
  * Static helpers shared by {@code com.nvidia.spark.rapids.jni.fileio.RapidsInputFile}
  * implementations.
@@ -39,4 +49,19 @@ public final class RapidsInputFiles {
         return com.nvidia.spark.rapids.PerfIO$.MODULE$.isGCSPerfEnabled();
     }
 
+    /** Selects the Hadoop input reader available on this executor. */
+    public static RapidsInputFile newInputFile(Path path, Configuration conf) throws IOException {
+        String scheme = path.toUri().getScheme();
+        if (scheme != null && scheme.startsWith("s3")) {
+            GpuTaskMetrics.get().recordPerfioS3BackendOnce();
+            if (isS3PerfEnabled()) {
+                return S3InputFile.create(path, conf);
+            }
+        }
+        if (scheme != null && (scheme.equals("gs") || scheme.equals("gcs")) &&
+                isGCSPerfEnabled()) {
+            return GCSInputFile.create(path, conf);
+        }
+        return HadoopInputFile.create(path, conf);
+    }
 }

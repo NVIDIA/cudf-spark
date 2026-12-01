@@ -33,6 +33,8 @@ import com.nvidia.spark.rapids.RapidsConf.AllowMultipleJars
 import com.nvidia.spark.rapids.RapidsPluginUtils.buildInfoEvent
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.filecache.{FileCache, FileCacheLocalityManager, FileCacheLocalityMsg}
+import com.nvidia.spark.rapids.fileio.RapidsInputFiles
+import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.io.async.TrafficController
 import com.nvidia.spark.rapids.jni.{GpuTimeZoneDB, Hash, JSONUtils, RmmSpark, TaskPriority}
 import com.nvidia.spark.rapids.parquet.HybridScanPipeline
@@ -790,6 +792,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
       logDebug("Loading extra executor plugins: " +
         s"${extraExecutorPlugins.map(_.getClass.getName).mkString(",")}")
       extraExecutorPlugins.foreach(_.init(pluginContext, extraConf))
+      HadoopFileIO.setInputFileOpener(RapidsInputFiles.newInputFile)
       GpuSemaphore.initialize(conf.maxConcurrentGpuTasks)
       FileCache.init(pluginContext)
       TrafficController.initialize(conf)
@@ -876,6 +879,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         () => Option(shuffleCleanupEndpoint).foreach(_.close())) ++
         extraExecutorPlugins.map(plugin => () => plugin.shutdown()) ++
         Seq(
+          () => HadoopFileIO.setInputFileOpener(null),
           () => FileCache.shutdown(),
           () => GpuCoreDumpHandler.shutdown(),
           () => TrafficController.shutdown()))

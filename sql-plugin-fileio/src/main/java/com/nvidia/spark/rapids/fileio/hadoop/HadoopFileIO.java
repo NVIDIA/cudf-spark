@@ -16,24 +16,32 @@
 
 package com.nvidia.spark.rapids.fileio.hadoop;
 
-import com.nvidia.spark.rapids.fileio.RapidsInputFiles;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
-import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
-import org.apache.spark.sql.rapids.GpuTaskMetrics;
+import org.apache.hadoop.util.functional.BiFunctionRaisingIOE;
 import org.apache.spark.util.SerializableConfiguration;
 
 import java.io.IOException;
 import java.util.Objects;
 
 /**
- * Implementation {@code RapidsFileIO} using the hadoop file system.
- * <br/>
+ * Hadoop-backed FileIO using the job's filesystem configuration.
  */
 public class HadoopFileIO implements RapidsFileIO {
+    private static final BiFunctionRaisingIOE<Path, Configuration, RapidsInputFile> HADOOP_INPUT =
+            HadoopInputFile::create;
+    private static volatile BiFunctionRaisingIOE<Path, Configuration, RapidsInputFile> openInput =
+            HADOOP_INPUT;
+
     private final SerializableConfiguration hadoopConf;
+
+    /** The SQL executor installs its optimized input readers here and clears them on shutdown. */
+    public static void setInputFileOpener(
+            BiFunctionRaisingIOE<Path, Configuration, RapidsInputFile> opener) {
+        openInput = opener == null ? HADOOP_INPUT : opener;
+    }
 
     public HadoopFileIO(Configuration hadoopConf) {
         Objects.requireNonNull(hadoopConf, "hadoopConf can't be null");
@@ -47,18 +55,7 @@ public class HadoopFileIO implements RapidsFileIO {
 
     @Override
     public RapidsInputFile newInputFile(Path path) throws IOException {
-        String scheme = path.toUri().getScheme();
-        if (scheme != null && scheme.startsWith("s3")) {
-            GpuTaskMetrics.get().recordPerfioS3BackendOnce();
-            if (RapidsInputFiles.isS3PerfEnabled()) {
-                return S3InputFile.create(path, hadoopConf.value());
-            }
-        }
-        if (scheme != null && (scheme.equals("gs") || scheme.equals("gcs")) &&
-                RapidsInputFiles.isGCSPerfEnabled()) {
-            return GCSInputFile.create(path, hadoopConf.value());
-        }
-        return HadoopInputFile.create(path, hadoopConf.value());
+        return openInput.apply(path, hadoopConf.value());
     }
 
     @Override

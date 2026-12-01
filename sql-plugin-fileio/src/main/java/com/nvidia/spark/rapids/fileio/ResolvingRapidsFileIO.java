@@ -16,6 +16,7 @@
 
 package com.nvidia.spark.rapids.fileio;
 
+import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
@@ -37,22 +38,37 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class ResolvingRapidsFileIO implements RapidsFileIO {
     private static final long serialVersionUID = 1L;
 
-    private final Map<String, String> options;
+    private static final FileIOConfig HADOOP =
+            new FileIOConfig(HadoopFileIO.class.getName(), Collections.emptyMap());
+
+    private final Map<String, FileIOConfig> routes;
     private final SerializableConfiguration hadoopConf;
     private final URI defaultUri;
-    private final Class<? extends RapidsFileIO> hadoopImpl;
-    private transient Map<String, RapidsFileIO> delegates = new ConcurrentHashMap<>();
+    private transient Map<FileIOConfig, RapidsFileIO> delegates = new ConcurrentHashMap<>();
 
     public ResolvingRapidsFileIO(Map<String, String> options) {
-        this(options, new Configuration(), null);
+        this(options, new Configuration());
     }
 
-    ResolvingRapidsFileIO(Map<String, String> options, Configuration conf,
-                          Class<? extends RapidsFileIO> hadoopImpl) {
-        this.hadoopImpl = hadoopImpl;
-        this.options = Collections.unmodifiableMap(new HashMap<>(options));
+    ResolvingRapidsFileIO(Map<String, String> options, Configuration conf) {
         this.hadoopConf = new SerializableConfiguration(conf);
         this.defaultUri = FileSystem.getDefaultUri(conf);
+        Map<String, Map<String, String>> scopes = new HashMap<>();
+        options.forEach((key, value) -> {
+            int dot = key.indexOf('.');
+            if (dot > 0) {
+                scopes.computeIfAbsent(key.substring(0, dot), ignored -> new HashMap<>())
+                        .put(key.substring(dot + 1), value);
+            }
+        });
+        routes = new HashMap<>();
+        scopes.forEach((scheme, settings) -> {
+            String impl = settings.remove("impl");
+            if (impl != null) {
+                String selector = FileIOConfig.PREFIX + scheme + ".impl";
+                routes.put(scheme, new FileIOConfig(impl, selector, settings));
+            }
+        });
     }
 
     private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
@@ -65,18 +81,8 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
         if (scheme == null) {
             scheme = defaultUri.getScheme();
         }
-        String scope = scheme.toLowerCase(Locale.ROOT) + ".";
-        String selector = scope + "impl";
-        String name = options.get(selector);
-        if (name == null) {
-            // The empty scope shares one Hadoop fallback across all unconfigured schemes.
-            return delegates.computeIfAbsent("", ignored -> FileIOConfig.instantiate(
-                    FileIOConfig.HADOOP_IMPL, Collections.emptyMap(), hadoopConf.value(), hadoopImpl,
-                    FileIOConfig.IMPL_KEY));
-        }
-        return delegates.computeIfAbsent(scope, ignored -> FileIOConfig.instantiate(
-                name, FileIOConfig.scoped(options, scope), hadoopConf.value(), hadoopImpl,
-                FileIOConfig.PREFIX + selector));
+        FileIOConfig route = routes.getOrDefault(scheme.toLowerCase(Locale.ROOT), HADOOP);
+        return delegates.computeIfAbsent(route, config -> config.load(hadoopConf.value()));
     }
 
     private Path qualify(Path path) throws IOException {
