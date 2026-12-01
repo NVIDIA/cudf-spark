@@ -16,7 +16,6 @@
 
 package com.nvidia.spark.rapids.fileio;
 
-import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
@@ -39,7 +38,7 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
     private static final long serialVersionUID = 1L;
 
     private static final FileIOConfig HADOOP =
-            new FileIOConfig(HadoopFileIO.class.getName(), Collections.emptyMap());
+            new FileIOConfig(FileIOConfig.HADOOP_IMPL, Collections.emptyMap());
 
     private final Map<String, FileIOConfig> routes;
     private final SerializableConfiguration hadoopConf;

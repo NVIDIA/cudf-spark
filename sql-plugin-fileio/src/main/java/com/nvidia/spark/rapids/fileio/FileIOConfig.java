@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.fileio;
 
-import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO;
+import com.nvidia.spark.rapids.ShimReflectionUtils;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import org.apache.hadoop.conf.Configuration;
 
@@ -33,7 +33,8 @@ public final class FileIOConfig implements Serializable {
     private static final long serialVersionUID = 1L;
     static final String PREFIX = "spark.sql.rapids.fileio.";
     public static final String IMPL_KEY = PREFIX + "impl";
-    private static final String HADOOP_IMPL = HadoopFileIO.class.getName();
+    // HadoopFileIO lives in the SQL plugin with its optimized readers and task metrics.
+    static final String HADOOP_IMPL = "com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO";
 
     private final String impl;
     private final String selector;
@@ -83,18 +84,19 @@ public final class FileIOConfig implements Serializable {
     }
 
     public RapidsFileIO load(Configuration hadoopConf) {
-        if (HADOOP_IMPL.equals(impl)) {
-            return new HadoopFileIO(hadoopConf);
-        }
         if (isResolver()) {
             return new ResolvingRapidsFileIO(options, hadoopConf);
         }
         try {
+            if (HADOOP_IMPL.equals(impl)) {
+                return ShimReflectionUtils.loadClass(impl).asSubclass(RapidsFileIO.class)
+                        .getConstructor(Configuration.class).newInstance(hadoopConf);
+            }
             return customConstructor().newInstance(options);
         } catch (InvocationTargetException e) {
             throw new IllegalArgumentException("Failed to initialize " + selector + "=" + impl,
                     e.getCause());
-        } catch (ReflectiveOperationException | LinkageError e) {
+        } catch (ReflectiveOperationException | ClassCastException | LinkageError e) {
             throw new IllegalArgumentException("Failed to instantiate " + selector + "=" + impl, e);
         }
     }

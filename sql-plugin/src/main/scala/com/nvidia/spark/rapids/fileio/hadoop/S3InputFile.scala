@@ -17,12 +17,18 @@
 package com.nvidia.spark.rapids.fileio.hadoop
 
 import java.io.IOException
+import java.net.URI
+import java.util.OptionalLong
+
+import scala.collection.JavaConverters._
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.fileio.hadoop.HadoopCloudReadSupport.RangeReader
-import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
+import com.nvidia.spark.rapids.{IntRangeWithOffset, PerfIO, RangeWithOffset, SuffixRangeWithOffset}
+import com.nvidia.spark.rapids.jni.fileio.{RapidsInputFile, SeekableInputStream}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
+
+import org.apache.spark.sql.rapids.GpuTaskMetrics
 
 /**
  * S3-backed `RapidsInputFile` for Hadoop-conf-driven (non-iceberg) reads.
@@ -30,17 +36,37 @@ import org.apache.hadoop.fs.Path
  * vectored-read path; the other operations delegate to the standard
  * `HadoopInputFile`.
  */
-class S3InputFile private[hadoop] (
-    filePath: Path,
-    conf: Configuration,
-    reader: RangeReader)
-  extends HadoopInputFile(filePath, conf) {
+class S3InputFile private (
+    delegate: HadoopInputFile,
+    fileUri: URI,
+    hadoopConf: Configuration)
+  extends RapidsInputFile {
+
+  private val taskMetrics = GpuTaskMetrics.get
+
+  override def path(): String = delegate.path()
+
+  @throws[IOException]
+  override def getLength(): Long = delegate.getLength()
+
+  @throws[IOException]
+  override def getLastModificationTime(): OptionalLong = delegate.getLastModificationTime()
+
+  @throws[IOException]
+  override def open(): SeekableInputStream = delegate.open()
 
   @throws[IOException]
   override def readVectored(
       output: HostMemoryBuffer,
       copyRanges: java.util.List[RapidsInputFile.CopyRange]): Unit = {
-    require(reader.readVectored(output, copyRanges), "expected to use PerfIO to read")
+    val ranges = copyRanges.asScala.map { r =>
+      IntRangeWithOffset(r.getInputOffset, r.getLength, r.getOutputOffset)
+    }.toSeq
+    require(
+      PerfIO.readToHostMemory(
+        hadoopConf, output, fileUri, ranges,
+        taskMetrics.perfioS3RequestLimiterMetricsRecorder).isDefined,
+      "expected to use PerfIO to read")
   }
 
   /**
@@ -56,14 +82,18 @@ class S3InputFile private[hadoop] (
     if (length < 0) {
       throw new IllegalArgumentException("length must be non-negative")
     }
-    require(reader.readTail(length, output), "expected to use PerfIO to read")
+    val ranges = Seq[RangeWithOffset](SuffixRangeWithOffset(length, /*destOffset*/ 0L))
+    require(
+      PerfIO.readToHostMemory(
+        hadoopConf, output, fileUri, ranges,
+        taskMetrics.perfioS3RequestLimiterMetricsRecorder).isDefined,
+      "expected to use PerfIO to read")
   }
 }
 
 object S3InputFile {
   @throws[IOException]
   def create(filePath: Path, conf: Configuration): S3InputFile = {
-    val reader = HadoopCloudReadSupport.current.s3Reader(filePath.toUri, conf)
-    new S3InputFile(filePath, conf, reader.getOrElse(HadoopCloudReadSupport.unavailable))
+    new S3InputFile(HadoopInputFile.create(filePath, conf), filePath.toUri, conf)
   }
 }

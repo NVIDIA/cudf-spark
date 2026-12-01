@@ -17,29 +17,49 @@
 package com.nvidia.spark.rapids.fileio.hadoop
 
 import java.io.IOException
+import java.net.URI
+import java.util.OptionalLong
+
+import scala.collection.JavaConverters._
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.fileio.hadoop.HadoopCloudReadSupport.RangeReader
-import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
+import com.nvidia.spark.rapids.{IntRangeWithOffset, PerfIO, RangeWithOffset, SuffixRangeWithOffset}
+import com.nvidia.spark.rapids.jni.fileio.{RapidsInputFile, SeekableInputStream}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
+
+import org.apache.spark.sql.rapids.GpuTaskMetrics
 
 /**
  * GCS-backed `RapidsInputFile` for Hadoop-conf-driven (non-iceberg) reads.
  * {@code readVectored} issues batched byte-range reads through the optimized
  * PerfIO path; the other operations delegate to the standard `HadoopInputFile`.
  */
-class GCSInputFile private[hadoop] (
-    filePath: Path,
-    conf: Configuration,
-    reader: RangeReader)
-  extends HadoopInputFile(filePath, conf) {
+class GCSInputFile private (
+    delegate: HadoopInputFile,
+    fileUri: URI,
+    hadoopConf: Configuration)
+  extends RapidsInputFile {
+
+  override def path(): String = delegate.path()
+
+  @throws[IOException]
+  override def getLength(): Long = delegate.getLength()
+
+  @throws[IOException]
+  override def getLastModificationTime(): OptionalLong = delegate.getLastModificationTime()
+
+  @throws[IOException]
+  override def open(): SeekableInputStream = delegate.open()
 
   @throws[IOException]
   override def readVectored(
       output: HostMemoryBuffer,
       copyRanges: java.util.List[RapidsInputFile.CopyRange]): Unit = {
-    checkRead(reader.readVectored(output, copyRanges))
+    val ranges = copyRanges.asScala.map { r =>
+      IntRangeWithOffset(r.getInputOffset, r.getLength, r.getOutputOffset)
+    }.toSeq
+    readWithPerfIO(output, ranges)
   }
 
   /**
@@ -51,22 +71,23 @@ class GCSInputFile private[hadoop] (
   override def readTail(length: Long, output: HostMemoryBuffer): Unit = {
     require(length >= 0, s"length must be non-negative, actual: $length")
     if (length > 0) {
-      checkRead(reader.readTail(length, output))
+      val ranges = Seq[RangeWithOffset](SuffixRangeWithOffset(length, /*destOffset*/ 0L))
+      readWithPerfIO(output, ranges)
     }
   }
 
   @throws[IOException]
-  private def checkRead(success: Boolean): Unit = {
-    if (!success) {
-      throw new IOException(s"expected PerfIO to read GCS file ${path()}")
+  private def readWithPerfIO(output: HostMemoryBuffer, ranges: Seq[RangeWithOffset]): Unit = {
+    if (PerfIO.readToHostMemory(hadoopConf, output, fileUri, ranges).isEmpty) {
+      throw new IOException(s"expected PerfIO to read GCS file ${fileUri.toString}")
     }
+    GpuTaskMetrics.get.recordPerfioGCSBackendOnce()
   }
 }
 
 object GCSInputFile {
   @throws[IOException]
   def create(filePath: Path, conf: Configuration): GCSInputFile = {
-    val reader = HadoopCloudReadSupport.current.gcsReader(filePath.toUri, conf)
-    new GCSInputFile(filePath, conf, reader.getOrElse(HadoopCloudReadSupport.unavailable))
+    new GCSInputFile(HadoopInputFile.create(filePath, conf), filePath.toUri, conf)
   }
 }

@@ -16,22 +16,22 @@
 
 package com.nvidia.spark.rapids.fileio.hadoop;
 
+import com.nvidia.spark.rapids.fileio.RapidsInputFiles;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
+import org.apache.spark.sql.rapids.GpuTaskMetrics;
 import org.apache.spark.util.SerializableConfiguration;
-import scala.Option;
 
 import java.io.IOException;
-import java.net.URI;
 import java.util.Objects;
 
 /**
- * Hadoop-backed FileIO using the job's filesystem configuration.
+ * Implementation {@code RapidsFileIO} using the hadoop file system.
+ * <br/>
  */
 public class HadoopFileIO implements RapidsFileIO {
-    // Preserve instances serialized by the SQL plugin before this class moved to FileIO.
     private static final long serialVersionUID = 8083356750845075727L;
 
     private final SerializableConfiguration hadoopConf;
@@ -48,25 +48,18 @@ public class HadoopFileIO implements RapidsFileIO {
 
     @Override
     public RapidsInputFile newInputFile(Path path) throws IOException {
-        return newInputFile(path, HadoopCloudReadSupport.current());
-    }
-
-    RapidsInputFile newInputFile(Path path, HadoopCloudReadSupport cloud) throws IOException {
-        URI uri = path.toUri();
-        String scheme = uri.getScheme();
-        Configuration conf = hadoopConf.value();
+        String scheme = path.toUri().getScheme();
         if (scheme != null && scheme.startsWith("s3")) {
-            Option<HadoopCloudReadSupport.RangeReader> reader = cloud.s3Reader(uri, conf);
-            if (reader.isDefined()) {
-                return new S3InputFile(path, conf, reader.get());
-            }
-        } else if ("gs".equals(scheme) || "gcs".equals(scheme)) {
-            Option<HadoopCloudReadSupport.RangeReader> reader = cloud.gcsReader(uri, conf);
-            if (reader.isDefined()) {
-                return new GCSInputFile(path, conf, reader.get());
+            GpuTaskMetrics.get().recordPerfioS3BackendOnce();
+            if (RapidsInputFiles.isS3PerfEnabled()) {
+                return S3InputFile.create(path, hadoopConf.value());
             }
         }
-        return HadoopInputFile.create(path, conf);
+        if (scheme != null && (scheme.equals("gs") || scheme.equals("gcs")) &&
+                RapidsInputFiles.isGCSPerfEnabled()) {
+            return GCSInputFile.create(path, hadoopConf.value());
+        }
+        return HadoopInputFile.create(path, hadoopConf.value());
     }
 
     @Override
