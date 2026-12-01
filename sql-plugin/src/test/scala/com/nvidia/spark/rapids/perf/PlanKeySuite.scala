@@ -95,9 +95,9 @@ class PlanKeySuite extends AnyFunSuite {
 
   /** A dynamic pruning filter; `keys` is what its broadcast produced, if it has run. */
   private def pruning(keys: Option[Array[Any]], id: Long): Expression =
-    DynamicPruningExpression(InSubqueryExec(shipdate,
-      SubqueryExec("dynamicpruning", Leaf(Nil)), ExprId(id), false, null,
-      keys.orNull))
+    DynamicPruningExpression(InSubqueryExec(child = shipdate,
+      plan = SubqueryExec("dynamicpruning", Leaf(Nil)), exprId = ExprId(id),
+      result = keys.orNull))
 
   test("an IN list or a dynamic pruning key set goes into the literals, in any order") {
     def in(values: Long*): Expression = In(orderkey, values.map(Literal(_)))
