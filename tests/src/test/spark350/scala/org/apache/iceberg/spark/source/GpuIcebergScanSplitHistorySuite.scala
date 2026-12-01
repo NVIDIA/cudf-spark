@@ -74,13 +74,15 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
   }
 
   // First, so that no other test's recording can land while it counts.
-  test("a scan is recorded each time its plan executes, and not when it is only planned") {
-    val df = spark.sql("SELECT id, p, pad FROM local.db.t WHERE p = 3")
-    df.queryExecution.executedPlan // plans the scan without running it
+  test("a scan is recorded each time its query runs, and not when it is only planned") {
+    val sql = "SELECT id, p, pad FROM local.db.t WHERE p = 3"
+    spark.sql(sql).queryExecution.executedPlan // plans the scan without running it
     assert(recorded() == 0)
-    df.collect()
+    spark.sql(sql).collect()
     eventually(timeout(10.seconds), interval(100.millis))(assert(recorded() == 1))
-    df.collect() // the same executed plan, run again
+    // A new query: from Spark 4.0 an executed plan keeps its RDD, so running the same Dataset
+    // again does not execute its scan again.
+    spark.sql(sql).collect()
     eventually(timeout(10.seconds), interval(100.millis))(assert(recorded() == 2))
   }
 
