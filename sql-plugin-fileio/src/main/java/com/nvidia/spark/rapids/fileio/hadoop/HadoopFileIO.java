@@ -30,6 +30,9 @@ import java.util.Objects;
  * Hadoop-backed FileIO using the job's filesystem configuration.
  */
 public class HadoopFileIO implements RapidsFileIO {
+    // Preserve instances serialized by the SQL plugin before this class moved to FileIO.
+    private static final long serialVersionUID = 8083356750845075727L;
+
     private static final BiFunctionRaisingIOE<Path, Configuration, RapidsInputFile> HADOOP_INPUT =
             HadoopInputFile::create;
     private static volatile BiFunctionRaisingIOE<Path, Configuration, RapidsInputFile> openInput =
