@@ -495,17 +495,12 @@ object ScanSplitHeuristic extends Logging {
     }
   }
 
-  /**
-   * Learned split for `key` in `spark`, else `sparkMaxSplitBytes`.
-   *
-   * @param parallelism the tasks a learned split keeps, instead of Spark's `minPartitionNum`
-   */
+  /** Learned split for `key` in `spark`, else `sparkMaxSplitBytes`. */
   def learnedFileSplit(
       key: Option[PlanKey],
       spark: SparkSession,
       listedBytes: => Long,
-      sparkMaxSplitBytes: Long,
-      parallelism: Option[Long] = None): Long = {
+      sparkMaxSplitBytes: Long): Long = {
     lazy val listed = listedBytes
     instance.fileSourceSplit(key, sparkMaxSplitBytes, listed, scanHistoryKey => {
       val rapidsConf = new RapidsConf(spark.sessionState.conf)
@@ -513,7 +508,7 @@ object ScanSplitHeuristic extends Logging {
         key = scanHistoryKey,
         listedBytes = listed,
         batchSizeBytes = rapidsConf.gpuTargetBatchSizeBytes,
-        minPartitionNum = parallelism.getOrElse(minPartitionNum(spark)),
+        minPartitionNum = minPartitionNum(spark),
         maxSplitBytes = sparkMaxSplitBytes,
         limits = ScanSplitLimits(rapidsConf))
     }, System.currentTimeMillis())

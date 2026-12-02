@@ -45,10 +45,8 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
     .set("spark.rapids.sql.history.metrics.local.path",
       new File(dir, "history.db").getAbsolutePath)
     .set("spark.rapids.sql.history.scanSplit.enabled", "true")
-    // The test tables are small; let history size them. Iceberg's parallelism, which caps a
-    // learned split, is at least the shuffle partitions: keep it in line with the tables.
+    // The test tables are small; let history size them.
     .set("spark.rapids.sql.history.scanSplit.minBytes", "16k")
-    .set("spark.sql.shuffle.partitions", "2")
 
   // Deterministic, so that GPU and CPU rows can be compared.
   override protected def padColumn: String = "repeat(cast(id as string), 8)"

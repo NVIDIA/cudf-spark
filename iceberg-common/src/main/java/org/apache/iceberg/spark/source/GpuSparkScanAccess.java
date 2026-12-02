@@ -189,14 +189,6 @@ public final class GpuSparkScanAccess {
   }
 
   /**
-   * The parallelism Iceberg's adaptive split size aims for: splitParallelism() on 1.11, else
-   * parallelism(); null where Iceberg has no adaptive split size (its Spark 3.3 and 3.4 runtimes).
-   */
-  public static Integer splitParallelism(Scan scan) {
-    return invokeMethod(readConf(scan), Integer.class, "splitParallelism", "parallelism");
-  }
-
-  /**
    * Whether the split size is set as an option on this read. Not Iceberg's splitSizeOption(),
    * which on newer versions also returns the session conf spark.sql.iceberg.read.split-size.
    */

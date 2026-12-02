@@ -48,9 +48,10 @@ the history metrics API (`MetricStores.current()`) only; the driver plugin's
   keeps Spark's split (an Iceberg scan, Iceberg's).
 - **minPartitionNum**: resolved as Spark does for file scans: `spark.sql.files.minPartitionNum`,
   else `spark.sql.leafNodeDefaultParallelism`, else the SparkContext's default parallelism (the
-  cores registered when the query plans, if nothing is configured). For an Iceberg scan, the
-  parallelism Iceberg's adaptive split size aims for (by default the larger of the default
-  parallelism and `spark.sql.shuffle.partitions`), where Iceberg has one (not on Spark 3.3/3.4).
+  cores registered when the query plans, if nothing is configured), for Iceberg scans too. Like
+  an explicit split size (a `split-size` read option or `spark.sql.iceberg.read.split-size`), a
+  learned split is not held to the parallelism Iceberg's adaptive split size aims for (by
+  default at least `spark.sql.shuffle.partitions`).
 
 | Step | Where |
 |---|---|

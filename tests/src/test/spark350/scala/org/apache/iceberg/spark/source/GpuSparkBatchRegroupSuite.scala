@@ -100,7 +100,7 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     }
   }
 
-  test("the split and parallelism compared against are Iceberg's, after its adaptive sizing") {
+  test("the split compared against is Iceberg's, after its adaptive sizing") {
     withSqlConf("spark.sql.shuffle.partitions" -> "321") {
       val scan = scanOf(spark.table("local.db.t"))
       val icebergSplit = GpuSparkScanAccess.splitSize(scan)
@@ -110,8 +110,6 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
         GpuSparkScanAccess.toBatch(scan), icebergSplit)
       assert(groupsOf(atIcebergSplit).map(_.sizeBytes()) ==
         groupsOf(partitionsOf(scan)).map(_.sizeBytes()))
-      assert(GpuSparkScanAccess.splitParallelism(scan) ==
-        math.max(spark.sparkContext.defaultParallelism, 321))
     }
   }
 

@@ -61,9 +61,9 @@ class GpuSparkBatch(
         // Planning can run without an active session.
         SparkSession.getActiveSession.orElse(SparkSession.getDefaultSession)
           .fold(icebergSplit) { spark =>
-            // Keep at least the tasks Iceberg's adaptive split size aims for.
-            ScanSplitHeuristic.learnedFileSplit(Some(k), spark, listed, icebergSplit,
-              Option(GpuSparkScanAccess.splitParallelism(parentScan.cpuScan)).map(_.toLong))
+            // Like an explicit split size, a learned split is not held to Iceberg's adaptive
+            // parallelism; it keeps the parallelism Spark keeps for file scans.
+            ScanSplitHeuristic.learnedFileSplit(Some(k), spark, listed, icebergSplit)
           })
     }.getOrElse(cpuBatch.planInputPartitions())
     val partitions: Array[InputPartition] = cpuPartitions.map { partition =>
