@@ -19,10 +19,24 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
+import com.nvidia.spark.rapids.fileio.FileIOConfig
+import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
+
+import org.apache.spark.broadcast.Broadcast
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.datasources.v2.FilePartitionReaderFactory
+import org.apache.spark.util.SerializableConfiguration
 
 abstract class ShimFilePartitionReaderFactory(
-    @transient private val parameters: Map[String, String])
+    @transient private val parameters: Map[String, String],
+    @transient fileIOConfig: FileIOConfig,
+    broadcastedConf: Broadcast[SerializableConfiguration])
   extends FilePartitionReaderFactory {
+
+  private val broadcastedFileIOConfig = SparkSession.active.sparkContext.broadcast(fileIOConfig)
+
+  // Defer Hadoop configuration access and FileIO construction until a task needs them (#13353).
+  @transient protected lazy val fileIO: RapidsFileIO =
+    broadcastedFileIOConfig.value.load(broadcastedConf.value.value)
 
 }

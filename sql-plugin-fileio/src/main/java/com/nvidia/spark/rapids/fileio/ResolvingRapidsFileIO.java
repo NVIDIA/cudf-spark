@@ -35,9 +35,8 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /** Chooses a FileIO when an input or output file is created. */
 public final class ResolvingRapidsFileIO implements RapidsFileIO {
-    // All unconfigured schemes share one lazily created Hadoop delegate per resolver.
-    private static final FileIOConfig HADOOP =
-            new FileIOConfig(FileIOConfig.HADOOP_IMPL, FileIOConfig.IMPL_KEY, Collections.emptyMap());
+    // All unconfigured schemes use this resolver's Hadoop fallback with the supplied job settings.
+    private final RapidsFileIO defaultFileIO;
 
     // Per-scheme implementations and their scoped options, validated during construction.
     private final Map<String, FileIOConfig> routes;
@@ -51,6 +50,8 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
     ResolvingRapidsFileIO(Map<String, String> options, Configuration conf) {
         this.hadoopConf = new SerializableConfiguration(conf);
         this.defaultUri = FileSystem.getDefaultUri(conf);
+        this.defaultFileIO = new FileIOConfig(FileIOConfig.HADOOP_IMPL, FileIOConfig.IMPL_KEY,
+                Collections.emptyMap()).load(conf);
         Map<String, Map<String, String>> scopes = new HashMap<>();
         options.forEach((key, value) -> {
             int dot = key.indexOf('.');
@@ -79,7 +80,10 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
         if (scheme == null) {
             scheme = defaultUri.getScheme();
         }
-        FileIOConfig route = routes.getOrDefault(scheme.toLowerCase(Locale.ROOT), HADOOP);
+        FileIOConfig route = routes.get(scheme.toLowerCase(Locale.ROOT));
+        if (route == null) {
+            return defaultFileIO;
+        }
         return delegates.computeIfAbsent(route, config -> config.load(hadoopConf.value()));
     }
 

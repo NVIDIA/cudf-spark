@@ -1224,15 +1224,6 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
     hybridScanAllowed: Boolean = false)
   extends MultiFilePartitionReaderFactoryBase(sqlConf, broadcastedConf, rapidsConf) {
 
-  private val broadcastedFileIOConfig =
-    SparkSession.active.sparkContext.broadcast(rapidsConf.fileIOConfig)
-
-  // we make sure we mark this as a transient lazy val, so we only materialize it
-  // from a task when we need to create the fileIO instance. This stops a regression
-  // when we materialize the hadoop conf eagerly, see:
-  // https://github.com/NVIDIA/spark-rapids/issues/13353
-  @transient protected lazy val fileIO: RapidsFileIO =
-    broadcastedFileIOConfig.value.load(broadcastedConf.value.value)
   protected val isCaseSensitive = sqlConf.caseSensitiveAnalysis
   protected val debugDumpPrefix = rapidsConf.parquetDebugDumpPrefix
   protected val debugDumpAlways = rapidsConf.parquetDebugDumpAlways
@@ -1599,17 +1590,8 @@ abstract class GpuParquetPartitionReaderFactoryBase(
     rapidsConf: RapidsConf,
     metrics: Map[String, GpuMetric],
     params: Map[String, String])
-  extends ShimFilePartitionReaderFactory(params) {
+  extends ShimFilePartitionReaderFactory(params, rapidsConf.fileIOConfig, broadcastedConf) {
 
-  private val broadcastedFileIOConfig =
-    SparkSession.active.sparkContext.broadcast(rapidsConf.fileIOConfig)
-
-  // we make sure we mark this as a transient lazy val, so we only materialize it
-  // from a task when we need to create the fileIO instance. This stops a regression
-  // when we materialize the hadoop conf eagerly, see:
-  // https://github.com/NVIDIA/spark-rapids/issues/13353
-  @transient protected lazy val fileIO: RapidsFileIO =
-    broadcastedFileIOConfig.value.load(broadcastedConf.value.value)
   protected val isCaseSensitive = sqlConf.caseSensitiveAnalysis
   protected val debugDumpPrefix = rapidsConf.parquetDebugDumpPrefix
   protected val debugDumpAlways = rapidsConf.parquetDebugDumpAlways

@@ -483,7 +483,8 @@ case class GpuHiveTextPartitionReaderFactory(sqlConf: SQLConf,
                                              maxGpuColumnSizeBytes: Long,
                                              metrics: Map[String, GpuMetric],
                                              params: Map[String, String])
-  extends ShimFilePartitionReaderFactory(params) {
+  extends ShimFilePartitionReaderFactory(
+    params, new RapidsConf(sqlConf).fileIOConfig, broadcastConf) {
 
   override def buildReader(partitionedFile: PartitionedFile): PartitionReader[InternalRow] = {
     throw new IllegalStateException("Row-based text parsing is not supported on GPU.")

@@ -82,8 +82,10 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     conf.setConfString(prefix + "Mixed.Key", "  01 TRUE  ")
     conf.setConfString(prefix + "empty", "")
     conf.setConfString("spark.sql.other.key", "unrelated")
-    val config = new RapidsConf(conf).fileIOConfig
+    val rapidsConf = new RapidsConf(conf)
+    val config = rapidsConf.fileIOConfig
     conf.setConfString(prefix + "Mixed.Key", "changed")
+    assert(rapidsConf.fileIOConfig eq config)
 
     val options = config.load(new Configuration()).asInstanceOf[RecordingFileIO].options
     assert(options.asScala.toMap == Map("Mixed.Key" -> "  01 TRUE  ", "empty" -> ""))
@@ -153,6 +155,29 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
         val file = new Path("hdfs", "test-nn", new File(root, explicit.toString).getPath)
         withResource(io.newOutputFile(file).create())(_.write(7))
         withResource(io.newInputFile(file).open())(in => assert(in.read() == 7))
+      }
+    }
+  }
+
+  test("each resolver retains its own Hadoop fallback configuration after shipping") {
+    withTempPath { root =>
+      Files.createDirectories(root.toPath)
+      val hadoop = new Configuration(false)
+      FileSystem.setDefaultUri(hadoop, "hdfs://test-nn")
+      hadoop.setClass("fs.hdfs.impl", classOf[LocalTestHdfs], classOf[FileSystem])
+      hadoop.setBoolean("fs.hdfs.impl.disable.cache", true)
+      val readable = new ResolvingRapidsFileIO(Map.empty[String, String].asJava, hadoop)
+      val metadataConf = new Configuration(hadoop)
+      metadataConf.setClass("fs.hdfs.impl", classOf[MetadataOnlyTestHdfs], classOf[FileSystem])
+      val metadataOnly = new ResolvingRapidsFileIO(Map.empty[String, String].asJava, metadataConf)
+      val file = new File(root, "fallback").getAbsolutePath
+      withResource(readable.newOutputFile(file).create())(_.write(42))
+
+      for (io <- Seq(readable, SerializationUtils.clone(readable))) {
+        withResource(io.newInputFile(file).open())(in => assert(in.read() == 42))
+      }
+      for (io <- Seq(metadataOnly, SerializationUtils.clone(metadataOnly))) {
+        intercept[AssertionError] { withResource(io.newInputFile(file).open())(_.read()) }
       }
     }
   }

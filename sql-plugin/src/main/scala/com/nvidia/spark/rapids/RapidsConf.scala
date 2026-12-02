@@ -357,7 +357,7 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   def getStr(key: String): Option[String] = conf.get(key)
 
-  def fileIOConfig: FileIOConfig =
+  lazy val fileIOConfig: FileIOConfig =
     new FileIOConfig(get(FILE_IO_IMPL), conf.iterator.asJava)
 
   lazy val rapidsConfMap: util.Map[String, String] = conf.filterKeys(
