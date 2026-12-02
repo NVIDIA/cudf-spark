@@ -184,6 +184,13 @@ class GpuOptimisticTransaction(
   // Parameter names follow DBR 17.3 TransactionalWriteEdge. Eager clustering, CDC-typed and
   // column-mapping-removal writes use the CPU writer, as on DBR 18.3. Eager clustering casts the
   // returned executedPlan to AdaptiveSparkPlanExec, which the GPU write query cannot provide.
+  // On DBR 17.3 a GPU transaction never receives keepPartitionIdTag = true,
+  // isRemoveColumnMapping = true or a cdcTypeForAllFiles value. Only CPU DML, OPTIMIZE and
+  // column mapping removal pass keepPartitionIdTag; only column mapping removal, on a CPU
+  // transaction, passes isRemoveColumnMapping. cdcTypeForAllFiles comes from REPLACE
+  // WHERE/ON/USING with change data feed, whose data Databricks' WriteIntoDeltaCommand writes
+  // without calling these overrides. The CDC-typed and column-mapping-removal checks keep such
+  // writes off the GPU writer if a GPU command starts passing them.
   override def writeFiles(
       inputData: Dataset[_],
       writeOptions: TransactionalWriteOptions,
