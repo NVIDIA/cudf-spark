@@ -24,7 +24,8 @@ import java.io.File
 import java.time.Duration
 import java.util.Collections
 
-import com.nvidia.spark.history.{MetricQuery, MetricStores}
+import com.nvidia.spark.history.{DimMatch, DimValue, MetricQuery, MetricStores}
+import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.perf.ScanExpansionRatio
 import org.scalatest.concurrent.Eventually._
 import org.scalatest.funsuite.AnyFunSuite
@@ -32,6 +33,7 @@ import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
 /**
  * GPU reads of Iceberg scans regrouped by scan split history return the same rows as CPU reads.
@@ -63,25 +65,29 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
 
   private def partitions(sql: String): Int = spark.sql(sql).rdd.getNumPartitions
 
-  /** Scan split ratios in the history store, from every scan recorded so far. */
-  private def recorded(): Int = {
+  /** Scan split ratios in the history store recorded for `sql`'s scan plan. */
+  private def recorded(sql: String): Int = {
+    val cpuScan = spark.sql(sql).queryExecution.sparkPlan
+      .collectFirst { case b: BatchScanExec => b.scan }.get
+    val plan = new GpuSparkBatchQueryScan(cpuScan, new RapidsConf(Map.empty[String, String]),
+      false).historyKey().get.plan
     val query = MetricQuery.builder(ScanExpansionRatio.metric)
+      .where(ScanExpansionRatio.planDimension, DimMatch.equalTo(DimValue.of(plan)))
       .window(0L, System.currentTimeMillis() + 1).build()
     MetricStores.current().lookup(Collections.singletonList(query), Duration.ofSeconds(10))
       .get(0).value().size()
   }
 
-  // First, so that no other test's recording can land while it counts.
   test("a scan is recorded each time its query runs, and not when it is only planned") {
     val sql = "SELECT id, p, pad FROM local.db.t WHERE p = 3"
     partitions(sql) // plans the scan outside a SQL execution
-    assert(recorded() == 0)
+    assert(recorded(sql) == 0)
     spark.sql(sql).collect()
-    eventually(timeout(10.seconds), interval(100.millis))(assert(recorded() == 1))
+    eventually(timeout(10.seconds), interval(100.millis))(assert(recorded(sql) == 1))
     // A new query: from Spark 4.0 an executed plan keeps its RDD, so running the same Dataset
     // again does not execute its scan again.
     spark.sql(sql).collect()
-    eventually(timeout(10.seconds), interval(100.millis))(assert(recorded() == 2))
+    eventually(timeout(10.seconds), interval(100.millis))(assert(recorded(sql) == 2))
   }
 
   test("a regrouped GPU Iceberg scan returns the same rows as the CPU") {
