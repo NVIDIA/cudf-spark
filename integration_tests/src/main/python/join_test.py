@@ -2107,7 +2107,7 @@ def test_sized_join_conditional(join_type, is_ast_supported, is_left_smaller, ba
 @ignore_order(local=True)
 @validate_execs_in_gpu_plan('GpuShuffledAsymmetricHashJoinExec')
 @pytest.mark.parametrize(
-    'join_strategy', ['AUTO', 'HASH_ONLY', 'INNER_SORT_WITH_POST'], ids=idfn)
+    'join_strategy', ['AUTO', 'HASH_ONLY', 'INNER_HASH_WITH_POST'], ids=idfn)
 def test_right_outer_join_root_boolean_condition(join_strategy):
     join_conf = {
         'spark.sql.adaptive.enabled': 'false',
@@ -2144,7 +2144,7 @@ def test_right_outer_join_root_boolean_condition(join_strategy):
 @ignore_order(local=True)
 @validate_execs_in_gpu_plan('GpuShuffledSymmetricHashJoinExec')
 @pytest.mark.parametrize(
-    'join_strategy', ['AUTO', 'HASH_ONLY', 'INNER_SORT_WITH_POST'], ids=idfn)
+    'join_strategy', ['AUTO', 'HASH_ONLY', 'INNER_HASH_WITH_POST'], ids=idfn)
 def test_full_outer_join_root_boolean_condition(join_strategy):
     join_conf = {
         'spark.sql.adaptive.enabled': 'false',
