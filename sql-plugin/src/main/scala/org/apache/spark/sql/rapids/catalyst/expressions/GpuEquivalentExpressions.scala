@@ -473,6 +473,109 @@ object GpuEquivalentExpressions {
     }
   }
 
+  private case class ExpressionAnalysis(
+      keys: Set[GpuExpressionEquals],
+      hasCommonSubexpressions: Boolean)
+
+  private case class SuffixAnalysis(
+      expression: Expression,
+      hasSideEffects: Boolean,
+      analysis: Option[ExpressionAnalysis])
+
+  private val noAnalysisObserver: Expression => Unit = _ => ()
+
+  private def analyzeExpression(
+      expr: Expression,
+      onAnalyze: Expression => Unit): ExpressionAnalysis = {
+    onAnalyze(expr)
+    val equivalentExpressions = new GpuEquivalentExpressions
+    equivalentExpressions.addExprTree(expr)
+    ExpressionAnalysis(
+      equivalentExpressions.equivalenceMap.keySet.toSet,
+      equivalentExpressions.equivalenceMap.valuesIterator.exists(_.useCount > 1))
+  }
+
+  /**
+   * Finds the earliest proper suffix of a homogeneous logical chain that can use scoped CSE.
+   * Each operand is analyzed at most once, except for one full suffix analysis when a
+   * side-effecting operand is first prepended to a side-effect-free tail.
+   *
+   * @param operands the flattened logical operands in evaluation order
+   * @param makeExpression constructs the homogeneous logical operator
+   * @param onAnalyze test hook invoked for each complete expression analysis
+   * @return the suffix start index and right-associated suffix expression
+   */
+  private[sql] def findScopedSuffix(
+      operands: IndexedSeq[Expression],
+      makeExpression: (Expression, Expression) => Expression,
+      onAnalyze: Expression => Unit = noAnalysisObserver): Option[(Int, Expression)] = {
+    if (operands.length < 3) {
+      None
+    } else {
+      val last = operands.last
+      val lastHasSideEffects = hasSideEffects(last)
+      var suffix = SuffixAnalysis(
+        last,
+        lastHasSideEffects,
+        if (lastHasSideEffects) Some(analyzeExpression(last, onAnalyze)) else None)
+      var earliest = Option.empty[(Int, Expression)]
+      var index = operands.length - 2
+
+      while (index >= 1) {
+        val left = operands(index)
+        val leftHasSideEffects = hasSideEffects(left)
+        val combined = makeExpression(left, suffix.expression)
+        val combinedHasSideEffects = leftHasSideEffects || suffix.hasSideEffects
+
+        val combinedAnalysis = if (!combinedHasSideEffects) {
+          None
+        } else if (!suffix.hasSideEffects) {
+          // This is the only possible transition from a safe tail to a side-effecting suffix.
+          Some(analyzeExpression(combined, onAnalyze))
+        } else {
+          val leftAnalysis = analyzeExpression(left, onAnalyze)
+          val rightAnalysis = suffix.analysis.get
+          val rootKey = if (combined.deterministic) {
+            Some(GpuExpressionEquals(combined))
+          } else {
+            None
+          }
+          val rootRepeated = rootKey.exists(leftAnalysis.keys.contains)
+          val overlapsRight = leftAnalysis.keys.exists(rightAnalysis.keys.contains)
+          Some(ExpressionAnalysis(
+            leftAnalysis.keys ++ rootKey,
+            leftAnalysis.hasCommonSubexpressions || rootRepeated || overlapsRight))
+        }
+
+        suffix = SuffixAnalysis(combined, combinedHasSideEffects, combinedAnalysis)
+        if (combinedAnalysis.exists(_.hasCommonSubexpressions)) {
+          // The scan runs right-to-left, so the last match is the earliest suffix.
+          earliest = Some(index -> combined)
+        }
+        index -= 1
+      }
+      earliest
+    }
+  }
+
+  private def flattenLogical(
+      expr: Expression,
+      split: Expression => Option[(Expression, Expression)]): IndexedSeq[Expression] = {
+    val operands = mutable.ArrayBuffer.empty[Expression]
+    val pending = mutable.ArrayBuffer(expr)
+    while (pending.nonEmpty) {
+      val current = pending.remove(pending.length - 1)
+      split(current) match {
+        case Some((left, right)) =>
+          pending += right
+          pending += left
+        case None =>
+          operands += current
+      }
+    }
+    operands.toIndexedSeq
+  }
+
   /**
    * Keep CSE within the rows selected by a side-effecting AND/OR. SQL builds homogeneous logical
    * chains left-associatively, so also look for the earliest suffix with reusable expressions and
@@ -488,12 +591,11 @@ object GpuEquivalentExpressions {
         case Some(tiers) =>
           makeExpression(addScopedTieredProjects(left), GpuScopedTieredProject(tiers))
         case None =>
-          val scopedSuffix = operands.indices.drop(1).dropRight(1).iterator.flatMap { index =>
-            val suffix = operands.drop(index).reduceRight(makeExpression)
-            scopedTiers(suffix).map(index -> _)
-          }.take(1).toSeq.headOption
-          scopedSuffix match {
-            case Some((index, tiers)) =>
+          findScopedSuffix(operands.toIndexedSeq, makeExpression) match {
+            case Some((index, suffix)) =>
+              val tiers = getExprTiersInternal(Seq(suffix))
+              require(tiers.length > 1,
+                s"Expected scoped tiers for logical suffix at operand $index")
               val prefix = operands.take(index).map(addScopedTieredProjects)
               (prefix :+ GpuScopedTieredProject(tiers)).reduceLeft(makeExpression)
             case None =>
@@ -504,17 +606,17 @@ object GpuEquivalentExpressions {
 
     expr match {
       case and: GpuAnd =>
-        def flattenAnd(current: Expression): Seq[Expression] = current match {
-          case GpuAnd(left, right) => flattenAnd(left) ++ flattenAnd(right)
-          case other => Seq(other)
-        }
-        scopeLogical(and.left, and.right, flattenAnd(and), GpuAnd)
+        val operands = flattenLogical(and, {
+          case GpuAnd(left, right) => Some(left -> right)
+          case _ => None
+        })
+        scopeLogical(and.left, and.right, operands, GpuAnd)
       case or: GpuOr =>
-        def flattenOr(current: Expression): Seq[Expression] = current match {
-          case GpuOr(left, right) => flattenOr(left) ++ flattenOr(right)
-          case other => Seq(other)
-        }
-        scopeLogical(or.left, or.right, flattenOr(or), GpuOr)
+        val operands = flattenLogical(or, {
+          case GpuOr(left, right) => Some(left -> right)
+          case _ => None
+        })
+        scopeLogical(or.left, or.right, operands, GpuOr)
       case other =>
         other.mapChildren(addScopedTieredProjects)
     }
