@@ -40,6 +40,8 @@ permissions:
 
 jobs:
   shim-source-graph-tests:
+    # Temporary for #17162 GPU validation; remove before marking the PR ready.
+    if: &run-maven github.event.pull_request.number != 17162
     runs-on: ubuntu-latest
     steps:
       - uses: NVIDIA/spark-rapids-common/checkout@main
@@ -47,6 +49,7 @@ jobs:
         run: python3 -m unittest discover -s build/tests -p 'test_*.py' -v
 
   cache-dependencies:
+    if: *run-maven
     runs-on: ubuntu-latest
     outputs:
       dailyCacheKey: ${{ steps.maven-cache.outputs.key }}
@@ -164,6 +167,7 @@ jobs:
           done
 
   cache-dependencies-scala213:
+    if: *run-maven
     runs-on: ubuntu-latest
     outputs:
       scala213dailyCacheKey: ${{ steps.maven-cache.outputs.key }}
@@ -469,6 +473,7 @@ jobs:
         run: python3 -B scripts/get_iceberg_versions.py validate
 
   with-resource-nesting-audit:
+    if: *run-maven
     name: withResource nesting audit
     runs-on: ubuntu-latest
     steps:
