@@ -373,6 +373,11 @@ class HistoryMetricsManagerSuite extends AnyFunSuite {
 
     override def record(observation: Observation): Unit = delegate.record(observation)
 
+    override def lookup(
+        queries: util.List[MetricQuery],
+        timeout: Duration): util.List[Result[util.List[Reading]]] =
+      delegate.lookup(queries, timeout)
+
     override def summarize(
         requests: util.List[SummaryRequest],
         timeout: Duration): util.List[SummaryResponse] = delegate.summarize(requests, timeout)

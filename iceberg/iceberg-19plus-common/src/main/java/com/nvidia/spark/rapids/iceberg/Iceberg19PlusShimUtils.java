@@ -17,6 +17,7 @@
 package com.nvidia.spark.rapids.iceberg;
 
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.BaseDeleteLoader;
@@ -45,6 +46,11 @@ import java.util.function.Function;
 
 /** Shared default-value and deletion-vector shim implementations for Iceberg 1.9 and later. */
 public abstract class Iceberg19PlusShimUtils implements IcebergShimUtils {
+    @Override
+    public int bloomFilterLength(ColumnChunkMetaData column) {
+        return column.getBloomFilterLength();
+    }
+
     @Override
     public boolean hasInitialDefault(Types.NestedField field) {
         return field.initialDefaultLiteral() != null;

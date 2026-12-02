@@ -15,9 +15,9 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["354"],"carryForward":"sameMinor"}
+{"spark":["350","400","411"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
-package com.nvidia.spark.rapids.iceberg.iceberg19x
+package com.nvidia.spark.rapids.iceberg.parquet
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, IOException}
 import java.nio.{ByteBuffer, ByteOrder}
@@ -35,11 +35,13 @@ import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream
 import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.iceberg.Schema
 import org.apache.iceberg.io.{InputFile, SeekableInputStream => IcebergSeekableInputStream}
+import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPageReadStore
 import org.apache.iceberg.shaded.org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.iceberg.shaded.org.apache.parquet.format.{FileMetaData => FormatFileMetaData, Util}
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.example.ExampleParquetWriter
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.CompressionCodecName
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.{BlockMetaData, CompressionCodecName}
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageTypeParser
 import org.apache.iceberg.types.Types
 import org.mockito.Mockito.mock
@@ -67,6 +69,20 @@ abstract class ParquetMetadataReadSuiteBase
       TrampolineUtil.cleanupAnyExistingSession()
     } finally {
       super.afterAll()
+    }
+  }
+
+  protected def withNativeDictionary[T](reader: ParquetFileReader, block: BlockMetaData)(
+      f: DictionaryPageReadStore => T): T = {
+    val store: DictionaryPageReadStore = reader.getDictionaryReader(block)
+    try {
+      f(store)
+    } finally {
+      // The 1.6 store has no close contract; newer stores own allocator buffers.
+      store match {
+        case closeable: AutoCloseable => closeable.close()
+        case _ =>
+      }
     }
   }
 

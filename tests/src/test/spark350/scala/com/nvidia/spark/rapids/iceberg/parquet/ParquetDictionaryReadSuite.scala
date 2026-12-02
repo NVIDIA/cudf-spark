@@ -15,9 +15,9 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["354"],"carryForward":"sameMinor"}
+{"spark":["350","400","411"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
-package com.nvidia.spark.rapids.iceberg.iceberg19x
+package com.nvidia.spark.rapids.iceberg.parquet
 
 import java.nio.ByteBuffer
 import java.util.{Collections, IdentityHashMap}
@@ -27,14 +27,12 @@ import scala.collection.JavaConverters._
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.NoopMetric
 import com.nvidia.spark.rapids.iceberg.ShimUtils
-import com.nvidia.spark.rapids.iceberg.parquet.ParquetReadUtils
 import org.apache.iceberg.expressions.Expressions
 import org.apache.iceberg.parquet.GpuParquetIO
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.bytes.ByteBufferAllocator
-import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPageReadStore
 import org.apache.iceberg.shaded.org.apache.parquet.compression.CompressionCodecFactory
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{GpuParquetDictionaryPageReadStore, ParquetFileReader}
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.mockito.Mockito.{mock, verify}
 
 class ParquetDictionaryReadSuite extends ParquetMetadataReadSuiteBase {
@@ -51,8 +49,7 @@ class ParquetDictionaryReadSuite extends ParquetMetadataReadSuiteBase {
       val factory = GpuParquetDictionaryPageReadStore.factory(input, options,
         ParquetReadUtils.filterColumns(filterSchema, schema, predicate, true))
       val block = reader.getRowGroups.get(0)
-      val nativeStore: DictionaryPageReadStore = reader.getDictionaryReader(block)
-      withResource(nativeStore) { expected =>
+      withNativeDictionary(reader, block) { expected =>
         withResource(factory.apply(block)) { actual =>
           val columns = schema.getColumns.asScala
           val first = actual.readDictionaryPage(columns.head)
@@ -99,8 +96,7 @@ class ParquetDictionaryReadSuite extends ParquetMetadataReadSuiteBase {
         val baselineFile = GpuParquetIO.file(new MemoryFile(original).getDelegate)
         withResource(ParquetFileReader.open(baselineFile)) {
           baseline =>
-            val expected: DictionaryPageReadStore = baseline.getDictionaryReader(0)
-            withResource(expected) { nativeStore =>
+            withNativeDictionary(baseline, baseline.getRowGroups.get(0)) { nativeStore =>
               withResource(GpuParquetDictionaryPageReadStore.factory(input, options,
                   Collections.emptySet()).apply(reader.getRowGroups.get(0))) { actual =>
                 val column = reader.getFileMetaData.getSchema.getColumns.get(0)

@@ -14,19 +14,25 @@
  * limitations under the License.
  */
 
-package org.apache.iceberg.shaded.org.apache.parquet.hadoop;
+package com.nvidia.spark.rapids.iceberg.parquet;
 
 import java.io.ByteArrayInputStream;
+import java.io.Closeable;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetMetadataPrefetch.Header;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetMetadataPrefetch.Record;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetMetadataPrefetch.Request;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
-import org.apache.iceberg.shaded.org.apache.parquet.bytes.ByteBufferReleaser;
 import org.apache.iceberg.shaded.org.apache.parquet.bytes.BytesInput;
 import org.apache.iceberg.shaded.org.apache.parquet.column.ColumnDescriptor;
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPage;
@@ -35,20 +41,17 @@ import org.apache.iceberg.shaded.org.apache.parquet.format.DictionaryPageHeader;
 import org.apache.iceberg.shaded.org.apache.parquet.format.PageHeader;
 import org.apache.iceberg.shaded.org.apache.parquet.format.Util;
 import org.apache.iceberg.shaded.org.apache.parquet.format.converter.ParquetMetadataConverter;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetMetadataPrefetch.Header;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetMetadataPrefetch.Record;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetMetadataPrefetch.Request;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
 
 /** Owns reusable dictionary pages loaded directly through PerfIO for one row group. */
-public final class GpuParquetDictionaryPageReadStore implements DictionaryPageReadStore {
+public final class GpuParquetDictionaryPageReadStore implements DictionaryPageReadStore, Closeable {
   private static final int HEADER_READ_SIZE = 4096;
   private final ParquetReadOptions options;
   private final ParquetMetadataConverter converter;
-  private final ByteBufferReleaser releaser;
+  private final List<ByteBuffer> buffers = new ArrayList<>();
   private final Map<ColumnPath, ColumnChunkMetaData> columns = new HashMap<>();
   private final Map<ColumnPath, Optional<DictionaryPage>> cache = new HashMap<>();
   private final GpuParquetMetadataPrefetch<PageHeader> prefetch;
@@ -57,7 +60,6 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
       ParquetReadOptions options, BlockMetaData block, Set<ColumnPath> predicateColumns) {
     this.options = options;
     this.converter = new ParquetMetadataConverter(options);
-    this.releaser = new ByteBufferReleaser(options.getAllocator());
     for (ColumnChunkMetaData column : block.getColumns()) {
       columns.put(column.getPath(), column);
     }
@@ -107,8 +109,18 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
         BytesInput decoded = options.getCodecFactory().getDecompressor(column.getCodec())
             .decompress(BytesInput.from(record.body), record.header.getUncompressed_page_size());
         // Decompressors may reuse their output; the store owns a copy until close, like Parquet.
-        return Optional.of(new DictionaryPage(decoded.copy(releaser), dictionary.getNum_values(),
-            converter.getEncoding(dictionary.getEncoding())));
+        ByteBuffer buffer = options.getAllocator().allocate(Math.toIntExact(decoded.size()));
+        try {
+          buffer.put(decoded.toByteBuffer());
+          buffer.flip();
+          DictionaryPage page = new DictionaryPage(BytesInput.from(buffer),
+              dictionary.getNum_values(), converter.getEncoding(dictionary.getEncoding()));
+          buffers.add(buffer);
+          return Optional.of(page);
+        } catch (Throwable failure) {
+          options.getAllocator().release(buffer);
+          throw failure;
+        }
       } catch (IOException failure) {
         throw new ParquetDecodingException("Failed to read dictionary", failure);
       }
@@ -117,15 +129,17 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
 
   @Override
   public void close() {
-    try (ByteBufferReleaser ignored = releaser) {
-      cache.clear();
-      prefetch.clear();
+    cache.clear();
+    prefetch.clear();
+    for (ByteBuffer buffer : buffers) {
+      options.getAllocator().release(buffer);
     }
+    buffers.clear();
   }
 
   /** Borrows the file reader's codec factory; each returned store owns its page buffers. */
-  public static Function<BlockMetaData, DictionaryPageReadStore> factory(IcebergInputFile inputFile,
-      ParquetReadOptions options, Set<ColumnPath> predicateColumns) {
+  public static Function<BlockMetaData, GpuParquetDictionaryPageReadStore> factory(
+      IcebergInputFile inputFile, ParquetReadOptions options, Set<ColumnPath> predicateColumns) {
     GpuParquetRangeReader ranges = new GpuParquetRangeReader(inputFile);
     return block -> new GpuParquetDictionaryPageReadStore(ranges, options, block, predicateColumns);
   }
