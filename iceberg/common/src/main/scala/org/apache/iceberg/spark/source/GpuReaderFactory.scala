@@ -63,7 +63,8 @@ class GpuReaderFactory(private val metrics: Map[String, GpuMetric],
         splitTotals.fold[PartitionReader[ColumnarBatch]](reader) { totals =>
           // Records this split's decoded and data bytes.
           ScanSplitHeuristic.observeReader(reader,
-            GpuSparkScanAccess.dataBytes(gpuPartition.taskGroup.tasks()),
+            GpuSparkScanAccess.dataBytes(
+              GpuSparkScanAccess.taskGroup(gpuPartition.cpuPartition).tasks()),
             metrics.getOrElse(GpuMetric.GPU_OUTPUT_BATCH_BYTES, NoopMetric), totals)
         }
       case _ =>
@@ -74,7 +75,8 @@ class GpuReaderFactory(private val metrics: Map[String, GpuMetric],
   override def supportColumnarReads(partition: InputPartition) = true
 
   private def calcThreadConf(partition: GpuSparkInputPartition): ThreadConf = {
-    val scans = partition.taskGroup
+    val scans = GpuSparkScanAccess
+      .taskGroup(partition.cpuPartition)
       .tasks
       .asScala
       .map(_.asFileScanTask())

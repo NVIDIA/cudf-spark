@@ -108,7 +108,8 @@ class GpuIcebergPartitionReader(
   }
 
   private def collectFiles() = {
-    val tasks: Seq[FileScanTask] = task.taskGroup
+    val tasks: Seq[FileScanTask] = GpuSparkScanAccess
+      .taskGroup(task.cpuPartition)
       .tasks()
       .asScala
       .map(t => t.asFileScanTask())
