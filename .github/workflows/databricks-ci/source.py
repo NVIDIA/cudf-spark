@@ -52,11 +52,13 @@ def api(path, *, timeout=45):
 
 
 def check(ok, message):
+    """Raise a validation error when the required condition is not met."""
     if not ok:
         raise ValueError(message)
 
 
 def request(original=None, *, allow_newer_attempt=False):
+    """Verify the latest copy-bot run for the copied head and return it with the PR number."""
     if original is None:
         original = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
     run = api("actions/runs/" + str(int(original["id"])))
@@ -79,11 +81,13 @@ def request(original=None, *, allow_newer_attempt=False):
 
 
 def verify(run, number):
+    """Verify the open PR, title policy and synthetic merge parents against the copied revision."""
     head = run["head_sha"]
     deadline = time.monotonic() + 45
     initial = None
 
     def remaining():
+        """Return the time left in the shared merge-readiness budget."""
         left = deadline - time.monotonic()
         check(left > 0, f"Timed out waiting for the test merge of PR #{number}")
         return left
@@ -125,6 +129,7 @@ def verify(run, number):
 
 
 def db_rows(candidate, revisions, title):
+    """Select Databricks runtime and test-part pairs for the verified merge."""
     plan = json.loads(subprocess.check_output([
         sys.executable, "-I", str(HERE / "select-impact.py"), "--repo", str(candidate),
         "--base", revisions["base"], "--head", revisions["head"], "--merge", revisions["merge"],
@@ -145,11 +150,13 @@ def db_rows(candidate, revisions, title):
 
 
 def eligible_branch(branch, policy):
+    """Check whether the target release or main branch and skip policy allow GPU CI."""
     release = re.fullmatch(r"release/([0-9]{2}\.[0-9]{2})", branch)
     return policy[0] == "0" and (branch == "main" or bool(release and release[1] >= "27.02"))
 
 
 def standalone_rows(candidate, revisions):
+    """Run the trusted standalone selector on the candidate and validate its matrix rows."""
     matrix = json.loads(subprocess.check_output([
         "bash", str(HERE.parent / "gpu-ci" / "select-groups.sh"), str(candidate), revisions["base"], revisions["merge"],
     ], cwd=HERE.parents[2], timeout=90))
@@ -160,6 +167,7 @@ def standalone_rows(candidate, revisions):
 
 
 def require_lanes(rows):
+    """Verify successful job and step receipts for the selected lanes across attempts."""
     # python -I: load only trusted controller code, never the checked-out candidate.
     sys.path.insert(0, str(HERE.parent / "gpu-ci"))
     from job_receipts import require_lanes as verify_jobs
@@ -169,6 +177,7 @@ def require_lanes(rows):
 
 
 def post_status(sha, state, description, run_id=None):
+    """Publish the combined GPU gate status on the specified commit and return its status ID."""
     result = subprocess.run(["gh", "api", "--jq", ".id", "--method", "POST", f"repos/{REPO}/statuses/{sha}",
                              "-f", "context=GPU CI gate", "-f", "state=" + state, "-f", "description=" + description,
                              "-f", "target_url=" + f"https://github.com/{REPO}/actions/runs/{run_id or os.environ['GITHUB_RUN_ID']}"],
@@ -177,6 +186,7 @@ def post_status(sha, state, description, run_id=None):
 
 
 def main():
+    """Verify the approved source, plan Databricks cells or confirm their completion and cleanup."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, help="Also select tests for the checked-out merge")
     parser.add_argument("--cell", action="store_true", help="Verify this Databricks runtime and part before allocation")

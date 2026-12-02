@@ -12,6 +12,7 @@ import sys
 
 
 def local_build(selector, version, platform):
+    """Return the candidate Ubuntu builder recipe and attempt-local tag for this platform."""
     _, entry = selector["at_revision"]("HEAD")["spark-build"]
     _, _, ignores = selector["inputs_for"](entry)
     tracked = {path for path in ignores if Path(path).is_file()}
@@ -27,6 +28,7 @@ def local_build(selector, version, platform):
 
 
 def main():
+    """Emit a compatible published image digest or the recipe to build locally if no tag matches."""
     tools = Path(".github/workflows/ci-images")
     arch = os.environ.get("GPU_ARCH", "amd64")
     if arch not in ("amd64", "arm64"):

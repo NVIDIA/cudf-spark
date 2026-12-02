@@ -16,31 +16,65 @@ from source import REPO, api, check, verify
 
 
 def check_revision(inputs, pr, rev):
+    """Reject a skipped or changed PR target, merge or title policy after workload selection."""
     check(rev["policy"][0] == "0" and inputs["title-policy"] == rev["policy"]
           and inputs["base-branch"] == pr["base"]["ref"] and inputs["base-sha"] == rev["base"]
           and inputs["merge-sha"] == rev["merge"], "PR revision or test policy changed")
 
 
 def active_copy(number, sha, run_id, attempt):
+    """Verify the latest copy and its active attempt; allow for startup delays, never for denied API reads."""
     branch = f"pull-request/{number}"
     check(os.environ["GITHUB_REPOSITORY"] == REPO and all(re.fullmatch(r"[1-9][0-9]*", s) for s in (number, run_id, attempt))
           and os.environ["GITHUB_REF"] == "refs/heads/" + branch
           and os.environ["GITHUB_SHA"] == sha and re.fullmatch(r"[0-9a-f]{40}", sha),
           "Invalid approved GPU source or run attempt")
-    check(api(f"git/ref/heads/{branch}")["object"]["sha"] == sha, "Copied branch has advanced")
-    # Also reject an older run on the same SHA when a newer copy owns the check.
-    runs = api(f"actions/workflows/gpu-ci.yml/runs?branch={branch}&event=push&head_sha={sha}&per_page=1")["workflow_runs"]
-    copy = runs[0] if runs else {}
-    check(str(copy.get("id")) == run_id and str(copy.get("run_attempt")) == attempt
-          and copy["path"] == ".github/workflows/gpu-ci.yml" and copy["event"] == "push"
-          and copy["actor"]["login"] == "copy-pr-bot[bot]" and copy["head_repository"]["full_name"] == REPO
-          and copy["head_branch"] == branch and copy["head_sha"] == sha
-          and copy["status"] == "in_progress" and copy["conclusion"] is None,
-          "Not the current active GPU CI copy-push attempt")
-    return verify(copy, number)
+    label = f"GPU CI run {run_id} attempt {attempt}"
+    deadline = time.monotonic() + 30
+    reason = "not yet visible"
+
+    def remaining():
+        """Return the seconds left for startup checks, or fail with the last observation."""
+        left = deadline - time.monotonic()
+        check(left > 0, f"{label}: startup check timed out ({reason})")
+        return left
+
+    for delay in (0, 2, 5):
+        if delay:
+            check(remaining() > delay, f"{label}: startup check timed out ({reason})")
+            time.sleep(delay)
+        ref = api(f"git/ref/heads/{branch}", timeout=remaining())["object"]["sha"]
+        check(ref == sha, f"Copied branch has advanced: expected {sha}, got {ref!r}")
+        # The list establishes which copy owns this SHA; read lifecycle state from the run itself.
+        runs = api(f"actions/workflows/gpu-ci.yml/runs?branch={branch}&event=push&head_sha={sha}&per_page=1",
+                   timeout=remaining())["workflow_runs"]
+        check(isinstance(runs, list) and len(runs) <= 1, f"{label}: invalid latest-run response")
+        if not runs:
+            reason = "no matching push visible in workflow run list"
+            continue
+        latest = runs[0].get("id")
+        check(type(latest) is int and latest == int(run_id), f"{label}: latest copy run ID is {latest!r}")
+        copy = api(f"actions/runs/{run_id}", timeout=remaining())
+        expected = {"id": int(run_id), "run_attempt": int(attempt), "path": ".github/workflows/gpu-ci.yml",
+                    "event": "push", "head_branch": branch, "head_sha": sha,
+                    "actor_login": "copy-pr-bot[bot]", "head_repo": REPO}
+        observed = dict(copy, actor_login=(copy.get("actor") or {}).get("login"),
+                        head_repo=(copy.get("head_repository") or {}).get("full_name"))
+        for key, value in expected.items():
+            actual = observed.get(key)
+            check(type(actual) is type(value) and actual == value,
+                  f"{label}: expected {key}={value!r}, got {actual!r}")
+        check("conclusion" in copy, f"{label}: missing run conclusion")
+        status, conclusion = copy.get("status"), copy["conclusion"]
+        if status == "in_progress" and conclusion is None:
+            return verify(copy, number)
+        reason = f"run status={status!r}, conclusion={conclusion!r}"
+        check(status in ("queued", "requested", "pending", "waiting") and conclusion is None, f"{label}: {reason}")
+    raise ValueError(f"{label}: not active after 3 startup checks ({reason})")
 
 
 def validate(inputs, run_id, attempt):
+    """Bind a unit or integration workload to its approval attempt and return its row and verified title policy."""
     row = json.loads(inputs["row"])
     check(inputs["approval-run-id"] == run_id and inputs["approval-run-attempt"] == attempt
           and row["kind"] in ("unit", "integration"), "Invalid approved GPU source or run attempt")
@@ -50,6 +84,7 @@ def validate(inputs, run_id, attempt):
 
 
 def worker():
+    """Check approval and runner architecture, then export the test flags and workload deadline."""
     row, policy = validate(json.loads(os.environ["INPUTS"]), os.environ["APPROVAL_RUN_ID"],
                            os.environ["APPROVAL_RUN_ATTEMPT"])
     arch = row["arch"]

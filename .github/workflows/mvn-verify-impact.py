@@ -16,6 +16,7 @@ import subprocess
 
 
 def matches(path, rule):
+    """Match a filename within the configured directories or subtrees."""
     return fnmatchcase(path.name, rule["filename"]) and (
         str(path.parent) in rule["directories"]
         or any(PurePosixPath(tree) in path.parents for tree in rule.get("subtrees", []))
@@ -23,6 +24,7 @@ def matches(path, rule):
 
 
 def verify_mode(files, rules):
+    """Choose the broadest Maven check required by any of the changed files."""
     mode = "skip"
     for filename in files:
         # Even documentation can be generated or packaged by the Maven build.

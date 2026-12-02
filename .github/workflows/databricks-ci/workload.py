@@ -30,11 +30,13 @@ CLEAN_ENV = {"PATH": os.defpath, "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1",
 
 
 def source_manifest(candidate, merge_sha):
+    """Verify the checkout, submodule pins and origins before preparing the driver source manifest."""
     if not re.fullmatch("[0-9a-f]{40}", merge_sha):
         raise ValueError("Expected an exact candidate revision")
     candidate = Path(candidate).resolve()
 
     def read(*args):
+        """Read candidate Git metadata locally without replacement objects or network access."""
         return subprocess.check_output(["git", "--no-replace-objects", "-c", "protocol.allow=never", "-C",
                                         str(candidate), *args], env=CLEAN_ENV, stderr=subprocess.DEVNULL, timeout=60)
 
@@ -52,6 +54,7 @@ def source_manifest(candidate, merge_sha):
 
 
 def profile_config(profile):
+    """Load a supported provider profile and validate its protected workspace URL."""
     if profile not in CLOUD:
         raise ValueError("Unknown Databricks CI provider")
     config = json.loads(os.environ["DATABRICKS_PROFILES_JSON"])[profile]
@@ -63,6 +66,7 @@ def profile_config(profile):
 
 
 def cleanup_env(profile):
+    """Build the cleanup environment with only the selected provider's workspace and token."""
     token = os.environ[f"DATABRICKS_{profile.upper()}_TOKEN"]
     if not token:
         raise ValueError("Missing provider credential")
@@ -71,6 +75,7 @@ def cleanup_env(profile):
 
 
 def creator_name(profile):
+    """Return the configured CI service principal used to verify cluster ownership."""
     creator = profile_config(profile).get("creator_user_name")
     if not isinstance(creator, str) or not creator or creator.strip() != creator:
         raise ValueError("Configure the exclusive CI service principal for the Databricks profile")
@@ -78,6 +83,7 @@ def creator_name(profile):
 
 
 def attempt_env(profile, runtime, spark, part, reduced, directory):
+    """Build the provider environment for the selected runtime and test part."""
     creator_name(profile)
     runtime_label(runtime)
     if (not re.fullmatch(SPARK_VERSION, spark) or part not in ("CI_PART1", "CI_PART2")
@@ -96,6 +102,7 @@ def attempt_env(profile, runtime, spark, part, reduced, directory):
 
 
 def report_console(snapshot, phase, rc):
+    """Print bounded, locally filtered driver output with workflow command processing disabled."""
     hidden = [v for k, v in os.environ.items() if k.startswith("DATABRICKS_") and k.endswith("_TOKEN") and v]
     for channel in ("stdout", "stderr", "diagnostics"):
         if not rc and channel == "diagnostics":
@@ -119,6 +126,7 @@ def report_console(snapshot, phase, rc):
 
 
 def driver_payload(plan, files):
+    """Build the remote Python program from the trusted runner, phase plan and helper files."""
     return ((DB / "workload_v2.py").read_text() +
             f"\nprint(json.dumps(run_phase({plan!r}, {files!r}, Path.cwd())))\n")
 
@@ -161,6 +169,7 @@ def run_workload(phase, env, cluster_id, directory, source):
 
 
 def finish_phase(plan, report, snapshot):
+    """Report the driver exit status and require test readiness and passing JUnit evidence."""
     phase, mode = plan["phase"], plan["mode"]
     rc = report.get("exit")
     if type(rc) is not int or not 0 <= rc <= 255 or report.get("ok") is not (rc == 0):

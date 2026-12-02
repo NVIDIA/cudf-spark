@@ -12,6 +12,7 @@ class NotVisible(ValueError):
 
 
 def passed(row, label):
+    """Require a completed success; distinguish a still-running job or step from a terminal failure."""
     if row["status"] in ("queued", "in_progress", "waiting", "pending", "requested") and row["conclusion"] is None:
         raise NotVisible(f"{label}: still {row['status']}")
     if (row["status"], row["conclusion"]) != ("completed", "success"):
@@ -19,6 +20,7 @@ def passed(row, label):
 
 
 def _timestamp(row, key):
+    """Read a timezone-aware timestamp for comparison across run attempts."""
     value = row.get(key)
     if isinstance(value, str):
         timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -30,6 +32,7 @@ def _timestamp(row, key):
 def attempt_jobs(run, attempt, api, *, deadline=None):
     """Return this attempt's jobs, excluding only successes completed before the attempt."""
     def get(path):
+        """Fetch receipt data without exceeding the remaining verification budget."""
         timeout = 15 if deadline is None else min(15, deadline - time.monotonic())
         if timeout <= 0:
             raise ValueError("Timed out checking matrix job receipts")
@@ -48,6 +51,7 @@ def attempt_jobs(run, attempt, api, *, deadline=None):
     if not jobs:
         raise NotVisible(f"No visible jobs for run {run} attempt {attempt}")
     def successful(job):
+        """Identify completed successes eligible for the rerun timestamp check."""
         return (job.get("status"), job.get("conclusion")) == ("completed", "success")
 
     if attempt == 1 or not any(map(successful, jobs)):
@@ -73,6 +77,7 @@ def attempt_jobs(run, attempt, api, *, deadline=None):
 
 
 def require_jobs(run, current, steps, inactive, api, selection_attempt):
+    """Verify jobs and steps for this selection. Poll delayed receipts, but propagate denied API reads."""
     if not steps or run < 1 or not 1 <= selection_attempt <= current:
         raise ValueError("Invalid run, selection attempt or empty matrix")
     deadline = time.monotonic() + 90
@@ -115,6 +120,7 @@ def require_jobs(run, current, steps, inactive, api, selection_attempt):
 
 
 def require_lanes(run, current, rows, *, api, selection_attempt=1):
+    """Check each selected lane's required steps, including cluster cleanup for Databricks."""
     steps, inactive, groups = {}, set(), set()
     for row in rows:
         group, kind = row["group"], row["kind"]

@@ -35,6 +35,7 @@ PATH = "/databricks/python/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/
 
 
 def gitlinks(tree):
+    """Extract submodule pins from git ls-tree output, rejecting unsafe paths and special files."""
     links = {}
     for record in tree.rstrip(b"\0").split(b"\0"):
         meta, name = record.split(b"\t", 1)
@@ -51,6 +52,7 @@ def gitlinks(tree):
 
 
 def validate_source(source):
+    """Require a pinned project revision and a commit for each expected submodule."""
     if (not isinstance(source, dict) or set(source) != {"revision", "submodules"}
             or not isinstance(source["submodules"], dict) or source["submodules"].keys() != SUBMODULES.keys()
             or any(not isinstance(s, str) or not re.fullmatch("[0-9a-f]{40}", s)
@@ -59,6 +61,7 @@ def validate_source(source):
 
 
 def checkout(source, destination):
+    """Fetch the pinned project and submodules from their public remotes into a fresh directory."""
     validate_source(source)
     destination = destination.parent.resolve() / destination.name
     destination.mkdir(mode=0o700)  # A fresh, caller-owned cluster; never reuse an earlier build tree.
@@ -67,10 +70,12 @@ def checkout(source, destination):
                "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https", "GIT_LFS_SKIP_SMUDGE": "1"}
 
         def git(repo, *args):
+            """Run Git with isolated configuration and hooks disabled, returning its stdout."""
             return subprocess.check_output(["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
                                             "-C", str(repo), *args], env=env, stderr=subprocess.DEVNULL, timeout=240)
 
         def fetch(repo, url, pin, expected_links):
+            """Verify the fetched commit and its submodule pins before checking it out."""
             git(repo, "init", "--quiet", "--template=")
             git(repo, "fetch", "--quiet", "--depth=1", "--no-tags", url, pin)
             if git(repo, "rev-parse", "FETCH_HEAD").strip().decode() != pin:
@@ -89,6 +94,7 @@ def checkout(source, destination):
 
 
 def verify_checkout(source, destination):
+    """Check the repository roots and HEADs left by the build before running tests."""
     destination = destination.parent.resolve() / destination.name
     for path, pin in [("", source["revision"]), *source["submodules"].items()]:
         repo = destination / path
@@ -101,6 +107,7 @@ def verify_checkout(source, destination):
 
 
 def junit(root):
+    """Count total, skipped and failed or errored pytest cases in the driver reports."""
     total = skipped = failed = 0
     for path in root.glob("run_dir*/TEST-pytest-*.xml"):
         if not path.is_file() or path.is_symlink() or path.stat().st_size > 64 * 1024 * 1024:
@@ -113,6 +120,7 @@ def junit(root):
 
 
 def stage_launchers(revision, phase, work):
+    """Copy the phase scripts from pinned Git blobs rather than the mutable build tree."""
     # Build output can modify the checkout. Read the selected Git blobs for both phases.
     names = ("build.sh",) if phase == "build" else ("test.sh", "spark_readiness.sh", "run-test-command.sh")
     for name in names:
@@ -141,6 +149,7 @@ def restore_seed(work, digest, env):
 
 
 def run_phase(plan, files, work):
+    """Run one build or test phase and report its exit code and verification evidence."""
     phase, mode, runtime = plan["phase"], plan["mode"], plan["runtime"]
     if (phase not in ("build", "test") or mode not in ("CI_PART1", "CI_PART2")
             or type(plan["reduced"]) is not bool or not re.fullmatch(r"\d+\.\d+", runtime)

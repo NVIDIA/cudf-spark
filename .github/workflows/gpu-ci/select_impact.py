@@ -11,6 +11,7 @@ See ut_impact.py and it_impact.py for inputs that select individual suites or ca
 """
 
 import argparse
+from fnmatch import fnmatchcase
 import json
 from pathlib import Path
 import re
@@ -26,16 +27,20 @@ DB_RULES_PATH = ".github/workflows/databricks-ci/paths.json"
 
 
 def base_json(root, base, path):
+    """Read selection policy from the target commit, not the proposed branch."""
     raw = subprocess.check_output(["git", "show", f"{base}:{path}"], cwd=root,
                                   stderr=subprocess.DEVNULL)
     return json.loads(raw)
 
 
 def load_rules(root, base):
+    """Validate the configuration that permits narrowing a standalone run."""
     # A PR cannot opt itself into narrower testing by changing its own rules.
     rules = base_json(root, base, RULES_PATH)
-    if not isinstance(rules, dict) or rules.keys() != {"file_owners", "scala_suite_bases", "pytest_decorators"}:
-        raise ValueError("expected file_owners, scala_suite_bases and pytest_decorators")
+    if not isinstance(rules, dict) or rules.keys() != {"file_owners", "scala_suite_bases", "pytest_decorators", "ignore_paths"}:
+        raise ValueError("Incomplete GPU impact rules")
+    if not isinstance(rules["ignore_paths"], list) or not all(isinstance(p, str) and p for p in rules["ignore_paths"]):
+        raise ValueError("Invalid GPU ignore paths")
     owners = rules["file_owners"]
     if not isinstance(owners, dict) or any(v not in ("unit", "integration") for v in owners.values()):
         raise ValueError("file_owners must map exact paths to unit or integration")
@@ -49,6 +54,7 @@ def load_rules(root, base):
 
 
 def db_only_files(root, base, paths):
+    """Return DB-owned files only when the controller and target branch agree."""
     # Do not omit standalone coverage if the target branch and the running DB
     # controller disagree about a file's ownership.
     controller = Path(__file__).resolve().parents[1] / "databricks-ci/paths.json"
@@ -63,30 +69,39 @@ def db_only_files(root, base, paths):
     return hits
 
 
-def modified_files(root, base, merge):
-    """Only ordinary edits are eligible; additions, deletions, renames and mode changes need full CI."""
+def modified_files(root, base, merge, ignored):
+    """Return non-doc edits and modes; None means the change cannot safely be narrowed."""
     if not all(re.fullmatch(r"[0-9a-f]{40}", rev) for rev in (base, merge)):
-        return {}
-    raw = subprocess.check_output(["git", "diff", "--raw", "-z", "--no-renames", "--no-ext-diff",
+        return None
+    raw = subprocess.check_output(["git", "diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
                                    base, merge, "--"], cwd=root).decode("utf-8")
-    fields = raw.rstrip("\0").split("\0")
-    if len(fields) % 2 or not all(re.fullmatch(r":(100644|100755) \1 [0-9a-f]+ [0-9a-f]+ M", meta)
-                                  for meta in fields[::2]):
-        return {}
-    return {path: meta[1:7] for meta, path in zip(fields[::2], fields[1::2])}
+    fields = raw.rstrip("\0").split("\0") if raw else []
+    if len(fields) % 2:
+        return None
+    edits = {}
+    for meta, path in zip(fields[::2], fields[1::2]):
+        if any(fnmatchcase(path.lower() if glob.startswith("*.") else path, glob) for glob in ignored):
+            continue
+        if not re.fullmatch(r":(100644|100755) \1 [0-9a-f]+ [0-9a-f]+ M", meta):
+            return None
+        edits[path] = meta[1:7]
+    return edits
 
 
 def select_impact(root, base, merge, *, runtime):
+    """Choose suites and cases, keeping full coverage when an edit is ambiguous."""
     full = {"unit": None, "integration": None}
     if runtime == "databricks":
         return full
     if runtime != "standalone":
         raise ValueError(f"Unknown test runtime: {runtime}")
     try:
-        paths = modified_files(root, base, merge)
-        if not paths:
-            return full
         rules = load_rules(root, base)
+        paths = modified_files(root, base, merge, rules["ignore_paths"])
+        if paths is None:
+            return full
+        if not paths:
+            return {"unit": [], "integration": {}}
         exclusive = db_only_files(root, base, paths)
         if exclusive.intersection(rules["file_owners"]):
             raise ValueError("conflicting standalone and Databricks file owners")

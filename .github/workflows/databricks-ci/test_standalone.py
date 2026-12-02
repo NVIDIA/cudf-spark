@@ -79,10 +79,12 @@ class ApprovedWorkerTest(unittest.TestCase):
                    "title": "Change [reduced-it] [serial-ut]"}
         self.ref = {"object": {"sha": self.head}}
         self.commit = {"sha": self.merge, "parents": [{"sha": self.base}, {"sha": self.head}]}
+        self.listing = {"workflow_runs": [{"id": 40, "run_attempt": 1, "status": "queued"}]}
         self.data = {
             f"git/ref/heads/{self.branch}": self.ref,
             f"actions/workflows/gpu-ci.yml/runs?branch={self.branch}&event=push&head_sha={self.head}&per_page=1":
-                {"workflow_runs": [self.parent]},
+                self.listing,
+            "actions/runs/40": self.parent,
             "pulls/8": self.pr, f"git/commits/{self.merge}": self.commit,
         }
         def get(path, **_):
@@ -124,6 +126,52 @@ class ApprovedWorkerTest(unittest.TestCase):
         with patch.dict(os.environ, RUNNER_ARCH="ARM64"), self.assertRaisesRegex(ValueError, "architecture"):
             standalone.worker()
 
+    def test_startup_requires_both_visible_ownership_and_a_fresh_active_run(self):
+        def recheck(delay):
+            if delay == 2:
+                self.listing["workflow_runs"] = [{"id": 40}]
+            else:
+                self.parent["status"] = "in_progress"
+
+        with (patch.dict(self.listing, workflow_runs=[]), patch.dict(self.parent, status="queued"),
+              patch.object(standalone.time, "sleep", side_effect=recheck) as sleep):
+            standalone.validate(self.inputs, "40", "2")
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5])
+
+        with (patch.dict(self.parent, status="queued"), patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "after 3 startup checks.*queued")):
+            standalone.validate(self.inputs, "40", "2")
+        self.assertEqual(sleep.call_count, 2)
+
+        with (patch.dict(self.listing, workflow_runs=[]), patch.object(standalone.time, "monotonic", side_effect=[0, 1, 2, 29]),
+              patch.object(standalone.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, "timed out.*no matching")):
+            standalone.validate(self.inputs, "40", "2")
+        sleep.assert_not_called()
+
+        def supersede(_):
+            self.listing["workflow_runs"] = [{"id": 41}]
+            self.parent["status"] = "in_progress"
+
+        with (patch.dict(self.parent, status="queued"), patch.object(standalone.time, "sleep", side_effect=supersede) as sleep,
+              self.assertRaisesRegex(ValueError, "latest copy run ID is 41")):
+            standalone.validate(self.inputs, "40", "2")
+        sleep.assert_called_once_with(2)
+
+    def test_supersession_terminal_and_unknown_state_do_not_retry(self):
+        for record, changes, reason in (
+            (self.listing, {"workflow_runs": [{"id": 41}]}, "latest copy run ID is 41"),
+            (self.parent, {"run_attempt": 3}, "expected run_attempt=2, got 3"),
+            (self.parent, {"status": "completed", "conclusion": "cancelled"}, "completed.*cancelled"),
+            (self.parent, {"status": "in_progress", "conclusion": "failure"}, "in_progress.*failure"),
+        ):
+            with (self.subTest(changes=changes), patch.dict(record, changes), patch.object(standalone.time, "sleep") as sleep,
+                  self.assertRaisesRegex(ValueError, reason)):
+                standalone.validate(self.inputs, "40", "2")
+            sleep.assert_not_called()
+        del self.parent["conclusion"]
+        with self.assertRaisesRegex(ValueError, "missing run conclusion"):
+            standalone.validate(self.inputs, "40", "2")
+
     def gate(self, rows, registered, lane, *, plan_result="success", selected_at=1):
         plan = {"result": plan_result, "outputs": {"head": self.head, "merge": self.merge, "base": self.base,
                 "policy": "0011", "branch": "main", "number": "8", "registered": registered,
@@ -149,7 +197,7 @@ class ApprovedWorkerTest(unittest.TestCase):
                                  ([self.row], "cancelled", "success")):
             with self.subTest(lane=lane, plan=plan), self.assertRaises(ValueError):
                 self.gate(rows, "false", lane, plan_result=plan)
-        with patch.dict(self.parent, id=41), self.assertRaisesRegex(ValueError, "current active"):
+        with patch.dict(self.parent, id=41), self.assertRaisesRegex(ValueError, "expected id=40, got 41"):
             self.gate([], "false", "skipped")
         self.receipts.assert_not_called()
 

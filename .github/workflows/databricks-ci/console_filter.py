@@ -60,6 +60,7 @@ _TRUNCATED = re.compile(rb"\[\.\.\. \d+ bytes omitted \.\.\.\]")
 
 
 def _safe_text(line):
+    """Check a line for private network identifiers, unsafe URLs and workflow control sequences."""
     if (_NETWORK.search(line) or _GH_COMMAND.search(line)
             or not all(c == "\t" or c.isprintable() for c in line)):
         return False
@@ -72,6 +73,7 @@ def _safe_text(line):
             return False
 
     def public_url(match):
+        """Accept only plain HTTP or HTTPS URLs on approved public repository hosts."""
         try:
             url = urlsplit(match[0].rstrip(".,);]"))
             return (url.scheme in ("https", "http") and url.hostname in _PUBLIC_REPOS
@@ -84,6 +86,7 @@ def _safe_text(line):
 
 
 def public_lines(records, hidden=()):
+    """Filter driver records for display, including sensitive text that spans multiple lines."""
     clipped = False
     public = []
     armor = False

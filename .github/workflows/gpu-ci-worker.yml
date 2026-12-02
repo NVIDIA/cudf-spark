@@ -35,7 +35,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'push' && github.actor == 'copy-pr-bot[bot]' && !github.event.deleted && github.event.after == github.sha))
     runs-on: ${{ fromJSON(inputs.runner) }}
-    timeout-minutes: &worker-minutes ${{ fromJSON(fromJSON(inputs.workload).row).kind == 'integration' && 240 || fromJSON(fromJSON(inputs.workload).row).shims[1] && 180 || 150 }}
+    timeout-minutes: &worker-minutes ${{ fromJSON(fromJSON(inputs.workload).row).kind == 'integration' && 240 || 180 }}
     env:
       SCALA: ${{ fromJSON(fromJSON(inputs.workload).row).scala }}
       GROUP: ${{ fromJSON(fromJSON(inputs.workload).row).group }}

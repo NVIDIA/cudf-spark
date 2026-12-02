@@ -25,7 +25,7 @@ jobs:
       github.repository == 'NVIDIA/cudf-spark' && github.event_name == 'push' && github.actor == 'copy-pr-bot[bot]' &&
       !github.event.deleted && inputs.worker-registered && fromJSON(inputs.row).kind != 'databricks'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ fromJSON(inputs.row).kind == 'integration' && 360 || fromJSON(inputs.row).shims[1] && 300 || 270 }}
+    timeout-minutes: ${{ fromJSON(inputs.row).kind == 'integration' && 360 || 300 }}
     permissions: {contents: read, actions: write}
     steps:
       - name: Run the shim group
@@ -38,7 +38,7 @@ jobs:
           workload: ${{ toJSON(inputs) }}
           runner-type: gpu-${{ fromJSON(inputs.row).arch }}
           queue-timeout-minutes: '15'
-          execution-timeout-minutes: ${{ fromJSON(inputs.row).kind == 'integration' && '240' || fromJSON(inputs.row).shims[1] && '180' || '150' }}
+          execution-timeout-minutes: ${{ fromJSON(inputs.row).kind == 'integration' && '240' || '180' }}
 
   direct:
     name: Direct

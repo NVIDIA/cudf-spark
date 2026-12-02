@@ -19,6 +19,7 @@ TEST_ROOT = Path("integration_tests/src/main/python")
 
 @lru_cache(maxsize=1)
 def shard_overrides(root):
+    """Load the validated filename-to-shard assignments from the GPU suite catalog."""
     catalog = json.loads((root / ".github/gpu-ci-suites.json").read_text())
     overrides = catalog["suites"]["integration"]["shard_overrides"]
     if not isinstance(overrides, dict) or any(type(s) is not int or s not in (1, 2) for s in overrides.values()):
@@ -27,10 +28,12 @@ def shard_overrides(root):
 
 
 def shard_for(filename, root=Path(".")):
+    """Choose the configured shard for a file, or split by a stable filename hash."""
     return shard_overrides(root).get(filename, 1 + hashlib.sha256(filename.encode()).digest()[0] % 2)
 
 
 def targets(shard):
+    """Return this shard's validated pytest node IDs, or an empty list for a full-shard run."""
     if "TARGETS_JSON" not in os.environ:
         return []
     nodes = json.loads(os.environ["TARGETS_JSON"])
@@ -48,6 +51,7 @@ def targets(shard):
 
 
 def select_files(shard):
+    """Format the targeted node IDs or the full shard's test files for the pytest launcher."""
     nodes = targets(shard)
     if nodes:
         return " ".join(nodes)
@@ -60,6 +64,7 @@ def select_files(shard):
 
 
 def collect(target, output, phase, before):
+    """Copy this phase's new JUnit reports and verify case execution; return 42 when skipped targets need a full shard."""
     previous = set(before.read_text(encoding="utf-8").splitlines())
     reports = sorted(p for p in target.glob("run_dir-*/TEST-pytest-*.xml") if str(p) not in previous)
     if not reports:

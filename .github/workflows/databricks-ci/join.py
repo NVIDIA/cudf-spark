@@ -23,6 +23,7 @@ NATIVE = ".github/workflows/gpu-ci.yml"
 
 
 def db_parent(run, workflow_id):
+    """Verify the Databricks controller identity and return its originating native run ID."""
     title = re.fullmatch(r"Databricks for GPU ([1-9][0-9]*)", run["display_title"])
     check(title and run["path"] == DB and run["workflow_id"] == workflow_id and run["head_branch"] == "main"
           and run["event"] == "workflow_run" and run["repository"]["full_name"] == REPO
@@ -31,10 +32,12 @@ def db_parent(run, workflow_id):
 
 
 def event_run():
+    """Read the triggering workflow run from the GitHub event payload."""
     return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
 
 
 def identity():
+    """Resolve the event to its current approved copy and verified PR merge."""
     event = event_run()
     if event["path"] == DB:
         current = api(f"actions/runs/{int(event['id'])}")
@@ -50,6 +53,7 @@ def identity():
 
 
 def db_run(native, notified_id=None):
+    """Find the unique trusted Databricks run scheduled by the first native attempt."""
     # The first native start schedules the DB work; newer native attempts do not.
     first = native if native["run_attempt"] == 1 else api(f"actions/runs/{native['id']}/attempts/1")
     check(first["id"] == native["id"] and first["run_attempt"] == 1 and first["head_sha"] == native["head_sha"],
@@ -80,14 +84,17 @@ def db_run(native, notified_id=None):
 
 
 def passed(row):
+    """Return whether a workflow, job or step finished successfully."""
     return (row["status"], row["conclusion"]) == ("completed", "success")
 
 
 def marker_name(label, rev):
+    """Format the result job name that binds a merge, title policy and target branch."""
     return f"{label} result {rev['merge']} policy {rev['policy']} target {rev['target']}"
 
 
 def receipt(run, rev, label, deadline):
+    """Check the current attempt's result marker and return its job records."""
     rows = attempt_jobs(run["id"], run["run_attempt"], api, deadline=deadline)
     expected = marker_name(label, rev)
     markers = [r for r in rows if r["name"].startswith(label + " result ")]
@@ -100,6 +107,7 @@ def receipt(run, rev, label, deadline):
 
 
 def native_lanes(run, current_rows, groups, deadline):
+    """Verify each selected group ran on exactly one route since the most recent selection."""
     routes = {}
     for group in groups:
         check(re.fullmatch(r"[a-z0-9-]+", group) and group not in routes, "Invalid selected standalone group")
@@ -136,6 +144,7 @@ def native_lanes(run, current_rows, groups, deadline):
 
 
 def decision(native, db, rev, groups):
+    """Determine the combined gate state, description and run to link from the status."""
     pair = [(native, "Standalone"), (db, "Databricks")]
     # A sibling cancelled by fail-fast must not hide the original test failure.
     for run, label in sorted(pair, key=lambda item: bool(item[0] and item[0]["conclusion"] == "cancelled")):
@@ -154,16 +163,19 @@ def decision(native, db, rev, groups):
 
 
 def stamp(run):
+    """Identify a workflow run attempt and its observed state for a later comparison."""
     return run and tuple(run[k] for k in ("id", "run_attempt", "status", "conclusion"))
 
 
 def attempt_start(run):
+    """Read the start time for the exact attempt involved in a cancellation decision."""
     exact = run if run["run_attempt"] == 1 else api(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}", timeout=10)
     check(stamp(exact) == stamp(run) and exact["head_sha"] == run["head_sha"], "Sibling cancellation attempt changed")
     return datetime.fromisoformat(exact["run_started_at"].replace("Z", "+00:00"))
 
 
 def cancel_sibling(event, native, db, rev, failed_id):
+    """Request normal cancellation only while the failed attempt still owns a running sibling."""
     if (not db or os.environ["EVENT_ACTION"] != "completed" or os.environ["GITHUB_RUN_ATTEMPT"] != "1"
             or event["id"] != failed_id):
         return
@@ -213,12 +225,14 @@ def cancel_sibling(event, native, db, rev, failed_id):
 
 
 def output(**values):
+    """Append named step outputs to the GitHub Actions output file."""
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         for key, value in values.items():
             print(f"{key}={value}", file=out)
 
 
 def main(mode):
+    """Resolve the source, select standalone groups or report the combined result."""
     if mode == "groups":
         rev = json.loads(os.environ["REVISION"])
         rows = standalone_rows(Path("candidate").resolve(), rev) if os.environ["ELIGIBLE"] == "true" else []

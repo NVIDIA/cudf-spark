@@ -40,6 +40,7 @@ EXCLUDED = ("com/nvidia/", "com/databricks/", "ai/rapids/")
 
 
 def release(name):
+    """Return whether a repository-relative path names a release JAR or POM eligible for seeding."""
     p = PurePosixPath(name)
     if (len(p.parts) < 4 or str(p) != name or p.is_absolute() or name.startswith(EXCLUDED)
             or any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", x) for x in p.parts)
@@ -53,10 +54,12 @@ def release(name):
 
 
 def regular_under(root, path):
+    """Check that the path is a regular file under the root with no symlinks along the way."""
     return path.is_file() and path.resolve().is_relative_to(root) and path.resolve() == path
 
 
 def pack(repository, archive):
+    """Archive eligible Central releases and their origin markers within the seed budget."""
     root = repository.resolve()
     candidates = {}
     for marker in root.rglob("_remote.repositories"):
@@ -107,6 +110,7 @@ def pack(repository, archive):
 
 
 def restore(repository, archive, expected):
+    """Verify the archive digest and restore only missing artifact versions to the local repository."""
     if not re.fullmatch("[0-9a-f]{64}", expected):
         raise ValueError("Missing trusted Maven seed digest")
     if not archive.is_file() or not 0 < archive.stat().st_size <= MAX_ARCHIVE:
@@ -157,6 +161,7 @@ def restore(repository, archive, expected):
 
 
 def main():
+    """Pack a release seed or restore it with normal Maven resolution as the fallback."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=["pack", "restore"])
     parser.add_argument("--repository", type=Path, default=Path.home() / ".m2/repository")

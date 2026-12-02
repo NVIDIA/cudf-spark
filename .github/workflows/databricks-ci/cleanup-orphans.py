@@ -33,6 +33,7 @@ class InvalidClusterLookup(SweepError):
 
 
 def ownership(info, profile, creator, *, listing=False):
+    """Identify the run attempt that owns a cluster, or return None for an unrelated cluster."""
     if not isinstance(info, dict):
         raise SweepError("Invalid cluster record")
     actual_creator = info.get("creator_user_name")
@@ -61,6 +62,7 @@ def ownership(info, profile, creator, *, listing=False):
 
 
 def terminal_attempt(github, workflow_id, run_id, attempt):
+    """Verify the owning workflow attempt and report whether it has finished."""
     run = github(f"actions/runs/{run_id}/attempts/{attempt}")
     if (not isinstance(run, dict) or any(not isinstance(run.get(k), dict) or run[k].get("full_name") != REPO
                                          for k in ("repository", "head_repository")) or run.get("event") != "workflow_run"
@@ -77,6 +79,7 @@ def terminal_attempt(github, workflow_id, run_id, attempt):
 
 
 def candidates(db, profile, creator):
+    """Collect matching clusters across all inventory pages before deleting any."""
     # Finish pagination before deleting; mutation can change the contents of later pages.
     result, tokens = {}, set()
     params = {"page_size": 100}
@@ -115,6 +118,7 @@ def candidates(db, profile, creator):
 
 
 def remove(db, profile, creator, cid, owner):
+    """Terminate and purge one verified orphan and report whether this sweep removed it."""
     data = {"cluster_id": cid}
     deadline = time.monotonic() + 180
     terminating = purging = False
@@ -159,6 +163,7 @@ def remove(db, profile, creator, cid, owner):
 
 
 def sweep(db, github, profile, creator):
+    """Remove clusters owned by finished attempts and return the matched and removed counts."""
     matches = candidates(db, profile, creator)
     if not matches:
         return 0, 0
@@ -180,9 +185,11 @@ def sweep(db, github, profile, creator):
 
 
 def transport(base, token):
+    """Create an authenticated JSON API client for one cleanup service."""
     import requests
 
     def call(method, endpoint, data=None):
+        """Send a bounded request without redirects and distinguish missing clusters from rejected lookups."""
         try:
             response = requests.request(method, base + endpoint, headers={"Authorization": "Bearer " + token},
                                         **({"params": data} if method == "GET" else {"json": data}),
@@ -211,6 +218,7 @@ def transport(base, token):
 
 
 def main():
+    """Sweep the selected workspace profile and report how many managed clusters were removed."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=PROVIDERS, required=True)
     profile = parser.parse_args().profile

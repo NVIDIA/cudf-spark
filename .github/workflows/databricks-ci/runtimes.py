@@ -20,18 +20,21 @@ PROVIDER = re.compile(
 
 
 def runtime_label(value):
+    """Validate and return a dotted Databricks runtime label."""
     if not isinstance(value, str) or not re.fullmatch(RUNTIME, value):
         raise ValueError("Expected a numeric major.minor DBR version")
     return value
 
 
 def discover(candidate, merge_sha):
+    """Map enabled Databricks runtimes to Spark versions using the pinned POM and shim providers."""
     if not re.fullmatch(r"[0-9a-f]{40}", merge_sha):
         raise ValueError("Expected a full merge SHA for DBR discovery")
     git = ["git", "--no-replace-objects", "-c", "protocol.allow=never", "-C", str(candidate), "cat-file"]
     env = {"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_LAZY_FETCH": "1"}
 
     def blob(path):
+        """Read a size-limited Git blob directly from the selected merge commit."""
         spec = f"{merge_sha}:{path}"
         if int(subprocess.check_output(git + ["-s", spec], env=env, timeout=10)) > 1024 * 1024:
             raise ValueError(f"DBR metadata is too large: {path}")

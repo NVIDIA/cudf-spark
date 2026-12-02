@@ -1,4 +1,5 @@
 {
+  "ignore_paths": ["skills/*", "docs/img/*", "*.md", "*.rst", "*.adoc", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg"],
   "file_owners": {
     ".github/workflows/gpu-ci/check-reports.py": "unit",
     ".github/workflows/gpu-ci/it.sh": "integration"

@@ -16,11 +16,13 @@ import time
 
 class Window:
     def __init__(self, head, tail):
+        """Set the byte limits for the retained beginning and end of a stream."""
         self.head_limit, self.tail_limit = head, tail
         self.head, self.tail = bytearray(), bytearray()
         self.size = 0
 
     def add(self, data):
+        """Keep the first and last bytes within their limits while counting the entire stream."""
         self.size += len(data)
         split = min(self.head_limit - len(self.head), len(data))
         self.head.extend(data[:split])
@@ -28,6 +30,7 @@ class Window:
         del self.tail[:max(0, len(self.tail) - self.tail_limit)]
 
     def value(self):
+        """Return the retained output with an omission marker if bytes were dropped."""
         lost = self.size - len(self.head) - len(self.tail)
         if not lost:
             return bytes(self.head + self.tail)
@@ -38,6 +41,7 @@ class Window:
 
 class Stream:
     def __init__(self):
+        """Set up separate buffers for the log tail and diagnostic excerpts."""
         self.log = Window(0, 128 * 1024)
         self.diagnostics = Window(16 * 1024, 16 * 1024)
         self.pending = b""
@@ -45,6 +49,7 @@ class Stream:
         self.end = None
 
     def feed(self, data):
+        """Append a chunk and collect complete diagnostic lines across chunk boundaries."""
         self.log.add(data)
         lines = (self.pending + data).split(b"\n")
         self.pending = lines.pop()
@@ -70,6 +75,7 @@ class Stream:
 
 
 def capture(destination, command):
+    """Capture bounded stdout and stderr evidence and return the command's exit status."""
     streams = [Stream(), Stream()]
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc, selectors.DefaultSelector() as ready:

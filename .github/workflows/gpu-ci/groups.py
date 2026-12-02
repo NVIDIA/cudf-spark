@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 
 
 def gpu_matrix(root, suites, base=None, merge=None):
+    """Validate the configured shim groups and return the Actions matrix, narrowed to affected tests when possible."""
     catalog = json.loads((root / ".github/gpu-ci-suites.json").read_text())
     archives = json.loads((root / ".github/actions/spark-archive-cache/releases.json").read_text())
     groups = []

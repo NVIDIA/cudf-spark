@@ -11,6 +11,7 @@ esac
 scratch=$(mktemp -d "${RUNNER_TEMP:?}/gpu-group.XXXXXXXX")
 home="$scratch/home"
 name="spark-ci-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
+# Remove only this job's container and temporary home, preserving its exit status.
 cleanup() {
   local status=$?
   trap - EXIT
@@ -61,6 +62,7 @@ uid=$(id -u)
 gid=$(id -g)
 printf 'sparkci:x:%s:%s::/home/ci:/bin/bash\n' "$uid" "$gid" > "$scratch/passwd"
 printf 'sparkci:x:%s:\n' "$gid" > "$scratch/group"
+# Run a shim in the selected GPU image within the group's remaining time budget.
 run_in_image() {
   local remaining
   local -a workload_env=()
@@ -117,6 +119,7 @@ if [[ -n ${TARGETS_JSON:-} ]]; then
   IFS=, read -r -a suites <<< "$suite_csv"
 fi
 
+# Compile dependencies, then run the named ScalaTest suites in the tests module.
 run_selected_suites() {
   local project
   case "$SCALA" in

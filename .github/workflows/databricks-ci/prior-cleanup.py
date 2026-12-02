@@ -27,17 +27,20 @@ TERMINAL = {"success", "failure", "cancelled", "skipped", "timed_out", "action_r
 
 
 def require(ok, message):
+    """Reject evidence that cannot establish whether a prior allocation was cleaned up."""
     if not ok:
         raise ValueError(message)
 
 
 def timestamp(value):
+    """Parse a UTC Actions timestamp for comparing attempt and cleanup times."""
     require(isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z", value),
             "Expected a UTC timestamp from Actions")
     return datetime.fromisoformat(value[:-1] + "+00:00")
 
 
 def jobs(get, run, attempt):
+    """Read a complete page of jobs belonging to the exact workflow run attempt."""
     require(type(run) is int and run > 0 and type(attempt) is int and attempt > 0, "Invalid Actions run/attempt ID")
     result = get(f"actions/runs/{run}/attempts/{attempt}/jobs?per_page=100")
     rows = result["jobs"]
@@ -49,16 +52,19 @@ def jobs(get, run, attempt):
 
 
 def named(rows, name):
+    """Find a single named record, returning an empty mapping when it is absent."""
     hits = [r for r in rows if r["name"] == name]
     require(len(hits) <= 1, f"Ambiguous Actions record for {name}")
     return hits[0] if hits else {}
 
 
 def completed(row, conclusion):
+    """Check whether a job or step finished with the specified conclusion."""
     return row.get("status") == "completed" and row.get("conclusion") == conclusion
 
 
 def reconciled(get, after):
+    """Look for a successful sweep of all managed profiles that started after the prior attempt."""
     # A later queued/completed time is insufficient: the sweep must *start* after the old attempt.
     result = get("actions/workflows/databricks-cleanup.yml/runs?branch=main&event=schedule&status=success&per_page=10")
     for run in result["workflow_runs"][:10]:
@@ -81,6 +87,7 @@ def reconciled(get, after):
 
 
 def verify(get, run, attempt, runtime, mode):
+    """Admit a new cell attempt only after accounting for earlier allocations and cleanup."""
     require(run > 0 and 1 <= attempt <= 32, "Invalid run or more than 31 previous attempts to check")
     runtime_label(runtime)
     require(mode in ("CI_PART1", "CI_PART2"), "Unknown Databricks test part")
@@ -129,6 +136,7 @@ def verify(get, run, attempt, runtime, mode):
 
 
 def main():
+    """Check cleanup evidence before retrying a cell from the trusted main workflow."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=runtime_label)
     parser.add_argument("--mode", required=True, choices=("CI_PART1", "CI_PART2"))
@@ -140,6 +148,7 @@ def main():
     deadline = time.monotonic() + 90
 
     def get(path):
+        """Read GitHub API evidence within the remaining cleanup-check deadline."""
         remaining = deadline - time.monotonic()
         require(remaining > 0, "Timed out checking prior Databricks cleanup")
         return json.loads(subprocess.check_output(["gh", "api", "--method", "GET", f"repos/{REPO}/{path}"],

@@ -17,6 +17,7 @@ from it import TEST_ROOT, shard_for
 
 
 def ordinary_decorator(node, decorators):
+    """Check that a test decorator is allowed for targeting and that parameter sets are literal."""
     marker = ast.unparse(node.func if isinstance(node, ast.Call) else node)
     if marker not in decorators:
         return False
@@ -56,6 +57,7 @@ def split_cases(source, decorators):
 
 
 def referenced(root, rev, path, names):
+    """Check whether other standalone Python or shell code refers to the changed module or test cases."""
     stem = Path(path).stem
     words = [stem, *names]
     patterns = [arg for word in words for arg in ("-e", word)]
@@ -82,6 +84,7 @@ def referenced(root, rev, path, names):
 def affected_cases(root, base, merge, paths, decorators):
     """Return shard -> pytest node IDs, or {} to keep the full configured workload."""
     def git(*args):
+        """Read UTF-8 Git output from the repository being compared."""
         return subprocess.check_output(["git", *args], cwd=root).decode("utf-8")
 
     selected = {}

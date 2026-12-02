@@ -23,6 +23,7 @@ PROFILES = ("aws2", "aws", "azure3")
 
 
 def publish(host, token, file, same, path=PATH):
+    """Upload a seed to DBFS and confirm its size, or reuse a matching file when allowed."""
     api = workspace_api(host, token)  # Enforce HTTPS workspace allowlist before passing any token.
     if same:
         try:
@@ -49,6 +50,7 @@ def publish(host, token, file, same, path=PATH):
 
 
 def main():
+    """Pack the Maven seed and write its digest receipt only after all selected workspaces succeed."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, default=Path.home() / ".m2/repository")
     parser.add_argument("--receipt", type=Path, required=True)

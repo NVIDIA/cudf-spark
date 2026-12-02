@@ -106,6 +106,7 @@ def test_impact_zero():
         self.base = self.commit({
             self.scala: self.suite, self.python: self.cases,
             select_impact.RULES_PATH: (source.HERE.parents[2] / select_impact.RULES_PATH).read_text(),
+            select_impact.DB_RULES_PATH: (source.HERE / "paths.json").read_text(),
             ".github/gpu-ci-suites.json": json.dumps({"suites": {"integration": {
                 "shard_overrides": {"impact_fixture_test.py": 2}}}}),
         })
@@ -179,6 +180,23 @@ def test_impact_zero():
         ]:
             with self.subTest(label):
                 self.assertEqual(self.plan(self.base, self.commit({self.python: changed})), self.full)
+
+    def test_images_and_docs_do_not_hide_or_broaden_real_edits(self):
+        docs = self.commit({"jenkins/databricks/README.md": "Guide", "guide/graph.PNG": b"\x89PNG",
+                            "skills/databricks/example.py": "# handled by Skills CI"})
+        self.assertEqual(self.plan(self.base, docs), {"unit": [], "integration": {}})
+        merge = self.git("commit-tree", f"{docs}^{{tree}}", "-p", self.base, "-p", docs, "-m", "test merge")
+        db = runpy.run_path(str(source.HERE / "select-impact.py"))["select"]
+        for title, expected in (("Update guide", False), ("[Databricks] guide", True),
+                                ("[skip ci] [databricks] guide", False)):
+            self.assertEqual(db(self.root, self.base, docs, merge, title)["run"], expected)
+        changed = self.commit({self.python: self.cases.replace("2 * value", "value * 2")})
+        self.assertEqual(self.plan(self.base, changed),
+                         {"unit": [], "integration": {2: ["impact_fixture_test.py::test_impact_twice"]}})
+        renamed = self.commit({self.python: None, "guide/renamed.png": self.cases})
+        self.assertEqual(self.plan(self.base, renamed), self.full)
+        different_dir = self.commit({"DOCS/IMG/build.sh": "# new code"})
+        self.assertEqual(self.plan(renamed, different_dir), self.full)
 
     def test_shared_scala_suite_keeps_full_coverage(self):
         base = self.commit({"tests/src/test/scala/example/Consumer.scala":
@@ -490,7 +508,11 @@ class SourceTest(unittest.TestCase):
             (["sql-plugin/src/main/spark400db173/Compat.scala"], True),
             (["sql-plugin/src/main/spark400/Compat.scala"], False),
             (["skills/databricks/setup.sh", "skills/docs.md"], False),
-            (["skills/databricks/setup.sh", "README.md"], True),
+            (["skills/databricks/setup.sh", "README.md"], False),
+            (["jenkins/databricks/README.md", "docs/img/databricks.png", "delta-lake/usage.rst"], False),
+            (["guide/databricks.PNG", "screenshots/delta-lake/overview.webp"], False),
+            (["SKILLS/databricks/entry.sh"], True),
+            (["jenkins/databricks/README.md", "scala2.13/delta-lake/pom.xml"], True),
         ]
         for paths, expected in cases:
             with self.subTest(paths=paths):

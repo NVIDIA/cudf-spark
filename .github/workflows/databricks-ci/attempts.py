@@ -30,6 +30,7 @@ MANAGER = "cudf-spark-databricks-ci"
 
 
 def managed_tags(profile, tag, repository=REPO, workflow=WORKFLOW):
+    """Build the ownership tags used to identify clusters created by this CI run."""
     return {"CI_MANAGED_BY": MANAGER if repository == REPO else MANAGER + "-fork",
             "CI_REPOSITORY": repository, "CI_WORKFLOW": workflow,
             "CI_PROFILE": profile, "CI_BUILD_TAG": tag}
@@ -54,6 +55,7 @@ class Retryable(Failure):
 
 
 def state_at(path, env, expected_id=None):
+    """Read saved cluster state only if its owner and cluster ID match this attempt."""
     try:
         state = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
@@ -70,6 +72,7 @@ def state_at(path, env, expected_id=None):
 
 
 def cluster_spec(env):
+    """Build a dedicated single-node cluster specification for the selected profile and creator."""
     # Keep the Jenkins cloud/node/disk defaults, but use a dedicated command-capable driver.
     from clusterutils import ClusterUtils
     spec = ClusterUtils.generate_create_templ(
@@ -85,12 +88,14 @@ def cluster_spec(env):
 
 
 def save_state(path, state):
+    """Replace the saved cluster state atomically."""
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(state))
     temporary.replace(path)
 
 
 def owned(api, env, cid):
+    """Fetch a cluster and verify its ID, name, creator and ownership tags."""
     info = api("GET", https.CLUSTERS + "/get", cluster_id=cid)
     tags = managed_tags(env["DB_TYPE"], env["BUILD_TAG"], env["CI_REPO"], env["CI_WORKFLOW"])
     observed = info.get("custom_tags")
@@ -102,6 +107,7 @@ def owned(api, env, cid):
 
 
 def confirmed_infra(info):
+    """Return the provider termination code only when it permits an infrastructure retry."""
     if info.get("state") not in {"TERMINATING", "TERMINATED", "INTERNAL_ERROR", "ERROR"}:
         return None
     reason = info.get("termination_reason")
@@ -117,6 +123,7 @@ def confirmed_infra(info):
 
 
 def absent_from_inventory(list_page, cid, deadline):
+    """Return whether a complete cluster listing confirms the ID is absent before the deadline."""
     # Unfiltered list includes recently terminated clusters. An incomplete scan proves nothing.
     params = {"page_size": 50}
     seen = set()
@@ -148,6 +155,7 @@ def absent_from_inventory(list_page, cid, deadline):
 
 
 def cleanup(path, env, cluster=None):
+    """Terminate and purge the owned cluster, then record confirmation that it is gone."""
     receipt = path.with_name("cluster-id")
     if receipt.exists():
         original = receipt.read_text()
@@ -161,6 +169,7 @@ def cleanup(path, env, cluster=None):
     api = https.workspace_api(env["DATABRICKS_HOST"], env["DATABRICKS_TOKEN"])
     if not state.get("purge_requested"):
         def observe():
+            """Check ownership and request termination once if the cluster is still active."""
             info = owned(api, env, cid)
             if info.get("state") in {"PENDING", "RUNNING", "RESTARTING", "RESIZING", "ERROR", "INTERNAL_ERROR"}:
                 if not state.get("termination_requested"):
@@ -187,6 +196,7 @@ def cleanup(path, env, cluster=None):
     deadline = time.monotonic() + 90
 
     def removed():
+        """Check that the purged cluster is absent, using the listing when lookup is inconclusive."""
         try:
             return {"removed": False} if owned(api, env, cid)["state"] == "TERMINATED" else {}
         except https.MissingCluster:
@@ -207,6 +217,7 @@ def cleanup(path, env, cluster=None):
 
 
 def run_attempt(path, env, workload):
+    """Create one cluster, run the build and tests, and always attempt cleanup."""
     cluster = None
     api = https.workspace_api(env["DATABRICKS_HOST"], env["DATABRICKS_TOKEN"])
     if api("GET", "/api/2.0/preview/scim/v2/Me", attributes="userName").get("userName") != env["CI_CREATOR"]:
@@ -225,6 +236,7 @@ def run_attempt(path, env, workload):
             file.write(cluster)
 
         def starting():
+            """Poll the owned cluster and identify retryable provider failures during startup."""
             info = owned(api, env, cluster)
             reason = confirmed_infra(info)
             if reason:
@@ -263,6 +275,7 @@ def run_attempt(path, env, workload):
 
 
 def run_row(args, adapter, *, profiles=PROVIDERS, attempts_per_profile=2, repository=REPO, workflow=WORKFLOW):
+    """Run one runtime and test part across eligible profiles, or clean up its recorded attempts."""
     runtime_label(args.runtime)
     fork = repository != REPO
     if (repository != os.environ["GITHUB_REPOSITORY"]
@@ -345,6 +358,7 @@ def run_row(args, adapter, *, profiles=PROVIDERS, attempts_per_profile=2, reposi
 
 
 def main():
+    """Run or clean up the selected Databricks cell using the trusted workload adapter."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("run", "cleanup"))
     parser.add_argument("--runtime", required=True, type=runtime_label)
@@ -358,6 +372,7 @@ def main():
     import workload
 
     def interrupt(signum, _frame):
+        """Stop the attempt on cancellation without authorizing a replacement cluster."""
         raise Failure(f"Cancelled by signal {signum}; no replacement permitted")
 
     for sig in (signal.SIGINT, signal.SIGTERM):

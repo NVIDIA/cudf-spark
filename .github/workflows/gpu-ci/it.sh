@@ -31,6 +31,7 @@ out="$PWD/target/gpu-it-junit/$SCALA_BINARY_VER-$IT_SHARD"
 mkdir -p "$out"
 before=$(mktemp)
 active=
+# Collect partial JUnit reports without replacing the test's exit status.
 finish() {
   local status=$?
   trap - EXIT
@@ -41,6 +42,7 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
+# Run one test phase and verify that it produced fresh JUnit results.
 run_phase() {
   local phase=$1 report_status=0
   shift

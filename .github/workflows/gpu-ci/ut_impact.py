@@ -18,6 +18,7 @@ SUITE_PATH = re.compile(r"tests/src/test/scala/((?:[a-zA-Z_]\w*/)+)([A-Z]\w*Suit
 
 
 def suite_header(source, package, name, bases):
+    """Return the header of a single targetable ScalaTest suite, or None for an unrecognized file shape."""
     # Recognize a small file shape, not arbitrary Scala. Counting even words in comments or
     # strings may reject a valid suite, but cannot hide a second type or companion object.
     if (re.findall(r"\b(?:package|class|object|trait)\b", source) != ["package", "class"]
@@ -34,6 +35,7 @@ def suite_header(source, package, name, bases):
 def affected_suites(root, base, merge, paths, bases):
     """Return sorted leaf suite FQCNs. An empty list means run the full plan, never skip."""
     def git(*args):
+        """Read UTF-8 Git output for the suite comparison."""
         return subprocess.check_output(["git", *args], cwd=root).decode("utf-8")
 
     suites = []

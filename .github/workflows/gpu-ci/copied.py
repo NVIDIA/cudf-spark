@@ -18,12 +18,14 @@ from standalone import active_copy
 
 
 def output(**values):
+    """Append single-line step outputs for the caller's GitHub Actions job."""
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         for name, value in values.items():
             print(f"{name}={value}", file=out)
 
 
 def revision():
+    """Verify the active bot copy and return its PR revisions, title policy and target eligibility."""
     ref = re.fullmatch(r"refs/heads/pull-request/([1-9][0-9]*)", os.environ["GITHUB_REF"])
     check(ref and os.environ["GITHUB_EVENT_NAME"] == "push", "Expected a copied PR push")
     pr, rev = active_copy(ref[1], os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"],
@@ -34,6 +36,7 @@ def revision():
 
 
 def select():
+    """Emit the selected GPU groups and whether main has a dispatchable worker definition."""
     rev = json.loads(os.environ["REVISION"])
     rows = standalone_rows(Path("candidate").resolve(), rev) if rev["eligible"] == "true" else []
     registered = False
@@ -46,6 +49,7 @@ def select():
 
 
 def result():
+    """Recheck the approved revision and require passing steps for each selected standalone group."""
     plan = json.loads(os.environ["PLAN"])
     check(plan["result"] == "success", "Standalone GPU selection did not succeed")
     selected = plan["outputs"]

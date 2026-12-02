@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 
 
 def stage(reports, destination, filecache=False, expected=None):
+    """Stage JUnit reports; return 0 on success, 3 for skipped target suites that need a full rerun, or 1 on failure."""
     cases = skipped = failures = invalid = 0
     observed = set()
     executed = set()
@@ -53,6 +54,7 @@ def stage(reports, destination, filecache=False, expected=None):
 
 
 def main():
+    """Check the required unit, file-cache and Delta reports for the requested shim and test mode."""
     scala, shim, group, *suites = sys.argv[1:]
     module = Path.cwd() / ("scala2.13/tests" if scala == "2.13" else "tests")
     build = module / "target" / f"spark{shim}"

@@ -8,6 +8,7 @@ README.md + [databricks] -> run; [skip ci] + [databricks] -> skip.
 """
 
 import argparse
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -16,25 +17,34 @@ import subprocess
 
 
 def cluster_impact(paths):
+    """Decide whether the non-documentation paths need a Databricks cluster."""
     # Read the policy next to this trusted script, not from the PR checkout.
-    rules = json.loads(Path(__file__).with_name("paths.json").read_text())["cluster"]
-    patterns, excluded, exclusive = rules["include_regex"], rules["skip_if_all_under"], rules["exclusive_files"]
-    if not (isinstance(patterns, list) and patterns and isinstance(excluded, list) and isinstance(exclusive, list)
-            and all(isinstance(s, str) and s for s in patterns + excluded + exclusive)):
-        raise ValueError("Invalid Databricks cluster rules in paths.json")
-    match = re.compile("|".join(f"(?:{p})" for p in patterns).encode(), re.DOTALL)
-    prefixes = tuple(p.encode() for p in excluded)
-    return (bool({p.encode() for p in exclusive}.intersection(paths)) or
-            (any(not path.startswith(prefixes) for path in paths) and any(match.search(path) for path in paths)))
+    here = Path(__file__).resolve().parent
+    rules = json.loads((here / "paths.json").read_text())["cluster"]
+    patterns, exclusive = rules["include_regex"], rules["exclusive_files"]
+    ignored = json.loads((here.parent / "gpu-ci/impact-rules.json").read_text())["ignore_paths"]
+    if not (isinstance(patterns, list) and patterns and isinstance(exclusive, list) and isinstance(ignored, list)
+            and all(isinstance(s, str) and s for s in patterns + exclusive + ignored)):
+        raise ValueError("Invalid GPU ignore paths or Databricks cluster rules")
+    match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
+    for path in map(os.fsdecode, paths):
+        # Only filename extensions are case-insensitive; Git directory names are literal.
+        if any(fnmatchcase(path.lower() if glob.startswith("*.") else path, glob) for glob in ignored):
+            continue
+        if path in exclusive or match.search(path):
+            return True
+    return False
 
 
 def select(repo, base, head, merge, title):
+    """Verify the merge parents, then apply title overrides before changed-path rules."""
     if not all(re.fullmatch(r"[0-9a-f]{40}", rev) for rev in (base, head, merge)):
         raise ValueError("Expected full PR base, head and merge commit SHAs")
     if not title.strip():
         raise ValueError("Missing authenticated PR title")
 
     def git(*args):
+        """Read the requested objects without honoring local Git replacement refs."""
         return subprocess.check_output(["git", "--no-replace-objects", "-C", repo, *args],
                                        timeout=30)
 

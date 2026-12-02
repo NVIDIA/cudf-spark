@@ -42,6 +42,7 @@ class InvalidClusterParameter(RuntimeError):
 
 
 def observe(call):
+    """Retry a read-only observation up to twice after transient failures."""
     for delay in (2, 5, None):
         try:
             return call()
@@ -52,11 +53,13 @@ def observe(call):
 
 
 def workspace_api(host, token):
+    """Return an authenticated API client restricted to one Databricks workspace."""
     origin = re.fullmatch(r"https://([a-z0-9.-]+\.(?:cloud\.databricks\.com|azuredatabricks\.net|gcp\.databricks\.com))/?", host)
     if not origin or not token or not token.isascii() or not token.isprintable():
         raise RuntimeError("Expected one HTTPS Databricks workspace and a token")
 
     def request(method, path, /, **fields):
+        """Send one HTTPS request and decode a bounded response without following redirects."""
         # Connect directly to the configured origin; never follow a redirect with the token.
         conn = http.client.HTTPSConnection(origin[1], timeout=15)
         try:
@@ -103,6 +106,7 @@ def workspace_api(host, token):
             conn.close()
 
     def call(method, path, /, **fields):
+        """Retry transient GET failures but send mutations only once."""
         # Never repeat cluster creation or a command submission after an ambiguous response.
         if method == "GET":
             return observe(lambda: request(method, path, **fields))
@@ -111,6 +115,7 @@ def workspace_api(host, token):
 
 
 def wait(label, read, key, target, pending, seconds, interval=8):
+    """Poll for the target state, failing on an unexpected state or an expired deadline."""
     deadline = time.monotonic() + seconds
     notice = 0
     while time.monotonic() < deadline:
@@ -131,6 +136,7 @@ def wait(label, read, key, target, pending, seconds, interval=8):
 
 
 def identifier(record, key):
+    """Return the named API identifier or reject a missing or malformed value."""
     value = record.get(key)
     if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value):
         raise RuntimeError(f"Missing or invalid {key} in API response")
@@ -155,6 +161,7 @@ def command_context(call, cluster_id):
             raise RuntimeError("Unexpected execution context in status response")
 
         def query(code, *, timeout_seconds=100):
+            """Submit one Python command and decode its complete JSON result."""
             command = identifier(call("POST", COMMANDS + "/commands/execute", **ids,
                                       language="python", command=code), "id")
             result = wait("Driver command", lambda: call("GET", COMMANDS + "/commands/status",
