@@ -246,9 +246,14 @@ class RapidsShuffleThreadedReaderSuite
         val e = failAfter(Span(60, Seconds)) {
           intercept[IllegalStateException](shuffleReader.read().length)
         }
+        // The reader sees no batch only after the block's deserializer reached the end of its
+        // stream and closed it, which releases the buffer. Count before the task completes, since
+        // with one reader thread completion closes the block too.
+        val failedBlockReleases = emptyFrameMapIds.toSeq
+          .filter(id => e.getMessage.contains(ShuffleBlockId(shuffleId, id, reduceId).name))
+          .map(buffers(_).callsToRelease)
         taskContext.markTaskCompleted(Some(e))
-        val emptyBlocks = emptyFrameMapIds.map(ShuffleBlockId(shuffleId, _, reduceId).name)
-        assert(emptyBlocks.exists(e.getMessage.contains), e.getMessage)
+        assert(failedBlockReleases === Seq(1), e.getMessage)
       } else {
         val results = shuffleReader.read().toArray
         try {
@@ -300,8 +305,9 @@ class RapidsShuffleThreadedReaderSuite
 
     test(s"read() fails on one block that holds no batch among blocks with batches - " +
         s"numThreads=$numReaderThreads") {
-      // First, so the read fails before it queues another block's task. This harness sets no
-      // TaskContext on the thread, so nothing closes a block whose queued task the reader cancels.
+      // First, so the read fails before it queues a task for another block. This harness sets no
+      // TaskContext on the thread, so nothing would close that block if the reader cancelled
+      // its task.
       runShuffleRead(numReaderThreads, emptyFrameMapIds = Set(0))
     }
   }
