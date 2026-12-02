@@ -44,6 +44,7 @@ import org.apache.iceberg.shaded.org.apache.parquet.example.data.simple.SimpleGr
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.example.ExampleParquetWriter
+import org.apache.iceberg.shaded.org.apache.parquet.io.{InputFile => ParquetInputFile, ParquetDecodingException}
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageTypeParser
 import org.mockito.Mockito.{mock, verify}
 import org.scalatest.BeforeAndAfterAll
@@ -173,11 +174,11 @@ class ParquetFooterReadSuite
       val fixture = Paths.get(getClass.getResource(s"/$resource").toURI)
       val input = new MemoryFile(Files.readAllBytes(fixture))
       input.failBodyRead = true
-      input.failOpen = true
       withResource(ParquetFileReader.open(
           GpuParquetIO.file(org.apache.iceberg.Files.localInput(fixture.toFile)))) { expected =>
         withResource(GpuParquetIO.openReader(input, new Path(input.path()),
             ParquetReadOptions.builder().build(), Map.empty)) { actual =>
+          parentFile.get(actual).asInstanceOf[ParquetInputFile].getLength shouldBe input.getLength
           actual.getFileMetaData.getSchema shouldBe expected.getFileMetaData.getSchema
           actual.getRowGroups.asScala.map(_.getStartingPos) shouldBe
             expected.getRowGroups.asScala.map(_.getStartingPos)
@@ -186,8 +187,8 @@ class ParquetFooterReadSuite
       }
       input.tailReads shouldBe tailReads
       input.bodyReads shouldBe 0
-      input.opens shouldBe 0
-      input.closes shouldBe 0
+      input.opens shouldBe 1
+      input.closes shouldBe 1
     }
   }
 
@@ -202,6 +203,24 @@ class ParquetFooterReadSuite
     verify(codecs).release()
     input.tailReads should be > 0
     input.opens shouldBe 0
+    input.closes shouldBe 0
+  }
+
+  test("reader initialization releases footer buffers and codecs if opening the source fails") {
+    val input = new MemoryFile(parquetBytes)
+    input.failOpen = true
+    val codecs = mock(classOf[CompressionCodecFactory])
+    val options = ParquetReadOptions.builder().withCodecFactory(codecs).build()
+    intercept[IOException] {
+      GpuParquetIO.openReader(input, new Path(input.path()), options, Map.empty)
+    }.getMessage shouldBe "stream open failed"
+    verify(codecs).release()
+    awaitCachedFooter(input)
+    eventually(timeout(Span(10, Seconds))) {
+      all(input.tailBuffers.map(_.getRefCount)) shouldBe 0
+    }
+    input.bodyReads shouldBe 0
+    input.opens shouldBe 1
     input.closes shouldBe 0
   }
 
@@ -262,6 +281,87 @@ class ParquetFooterReadSuite
     }
   }
 
+  private val parentFooter = {
+    val field = classOf[ParquetFileReader].getDeclaredField("footer")
+    field.setAccessible(true)
+    field
+  }
+
+  private val parentFile = {
+    val field = classOf[ParquetFileReader].getDeclaredField("file")
+    field.setAccessible(true)
+    field
+  }
+
+  test("getFooter repopulates the parent cache through FileCache") {
+    val input = new MemoryFile(parquetBytes)
+    input.failBodyRead = true
+    val hits = new LocalGpuMetric
+    val misses = new LocalGpuMetric
+    val metrics: Map[String, GpuMetric] = Map(
+      GpuMetric.FILECACHE_FOOTER_HITS -> hits, GpuMetric.FILECACHE_FOOTER_MISSES -> misses)
+    withResource(GpuParquetIO.openReader(input, new Path(input.path()),
+        ParquetReadOptions.builder().build(), metrics)) { reader =>
+      val original = reader.getFooter
+      (parentFooter.get(reader) eq original) shouldBe true
+      awaitCachedFooter(input)
+      val tailReads = input.tailReads
+      input.failTailRead = true
+      input.failVectorRead = true
+      parentFooter.set(reader, null)
+
+      val reloaded = reader.getFooter
+      (parentFooter.get(reader) eq reloaded) shouldBe true
+      reloaded.getBlocks.asScala.map(b => (b.getStartingPos, b.getRowCount)) shouldBe
+        original.getBlocks.asScala.map(b => (b.getStartingPos, b.getRowCount))
+      reloaded.getFileMetaData.getSchema shouldBe original.getFileMetaData.getSchema
+      (0 until 5).foreach { _ => (reader.getFooter eq reloaded) shouldBe true }
+      hits.value shouldBe 1L
+      misses.value shouldBe 1L
+      input.tailReads shouldBe tailReads
+      input.vectorReads shouldBe empty
+      input.opens shouldBe 1
+      input.bodyReads shouldBe 0
+    }
+    input.closes shouldBe 1
+  }
+
+  test("failed getFooter tail reads leave the parent cache empty and can be retried") {
+    val fixture = Paths.get(getClass.getResource("/disorder-read-schema.parquet").toURI)
+    val input = new MemoryFile(Files.readAllBytes(fixture))
+    input.failBodyRead = true
+    input.failVectorRead = true
+    // Reserve the entry so these reads exercise misses without asynchronous cache population.
+    val cacheToken = FileCache.get.startFooterCache(input).get
+    try {
+      withResource(GpuParquetIO.openReader(input, new Path(input.path()),
+          ParquetReadOptions.builder().build(), Map.empty)) { reader =>
+        val original = reader.getFooter
+        parentFooter.set(reader, null)
+        input.failTailRead = true
+        intercept[ParquetDecodingException] {
+          reader.getFooter
+        }.getCause.getMessage shouldBe "tail read failed"
+        parentFooter.get(reader) shouldBe null
+
+        input.failTailRead = false
+        val reloaded = reader.getFooter
+        (parentFooter.get(reader) eq reloaded) shouldBe true
+        reloaded.getFileMetaData.getSchema shouldBe original.getFileMetaData.getSchema
+        input.tailReads shouldBe 3
+        (reader.getFooter eq reloaded) shouldBe true
+        input.tailReads shouldBe 3
+        all(input.tailBuffers.map(_.getRefCount)) shouldBe 0
+        input.vectorReads shouldBe empty
+        input.opens shouldBe 1
+        input.bodyReads shouldBe 0
+      }
+      input.closes shouldBe 1
+    } finally {
+      cacheToken.cancel()
+    }
+  }
+
   test("warm footer reads hit the cache without reading the source again") {
     val input = new MemoryFile(parquetBytes)
     val hits = new LocalGpuMetric
@@ -293,8 +393,8 @@ class ParquetFooterReadSuite
     hitBytes.value shouldBe missBytes.value
     input.tailReads shouldBe reads
     input.bodyReads shouldBe 0
-    input.opens shouldBe 0
-    input.closes shouldBe 0
+    input.opens shouldBe 2
+    input.closes shouldBe 2
   }
 
   test("failed tail reads release the cache token and can be retried") {
@@ -315,14 +415,13 @@ class ParquetFooterReadSuite
     }
     misses.value shouldBe 2L
     awaitCachedFooter(input)
-    input.opens shouldBe 0
-    input.closes shouldBe 0
+    input.opens shouldBe 1
+    input.closes shouldBe 1
   }
 
   test("footer buffers are released before reader close and getters need no source reads") {
     val fixture = Paths.get(getClass.getResource("/disorder-read-schema.parquet").toURI)
     val input = new MemoryFile(Files.readAllBytes(fixture))
-    input.failOpen = true
     input.failBodyRead = true
     val hits = new LocalGpuMetric
     val misses = new LocalGpuMetric
@@ -355,9 +454,10 @@ class ParquetFooterReadSuite
       misses.value shouldBe 1L
       input.tailReads shouldBe 1
       input.vectorReads shouldBe empty
-      input.opens shouldBe 0
+      input.opens shouldBe 2
       input.bodyReads shouldBe 0
     }
+    input.closes shouldBe 2
   }
 
   private def pruningBytes(dictionary: Boolean, rows: Int = 100,
@@ -396,7 +496,8 @@ class ParquetFooterReadSuite
     withResource(ParquetFileReader.open(GpuParquetIO.file(baseline.getDelegate))) { expected =>
       withResource(GpuParquetIO.openReader(input, new Path(input.path()),
           ParquetReadOptions.builder().build(), Map.empty)) { actual =>
-        input.opens shouldBe 0
+        input.opens shouldBe 1
+        input.bodyReads shouldBe 0
         val block = actual.getRowGroups.get(0)
         val nativeBlock = expected.getRowGroups.get(0)
         val bloom = actual.getBloomFilterDataReader(block).readBloomFilter(block.getColumns.get(0))
