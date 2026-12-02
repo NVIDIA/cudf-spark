@@ -361,7 +361,7 @@ case class InsertIntoHadoopFsRelationCommandMeta(
     val format = fileFormat.getOrElse(
       throw new IllegalStateException("fileFormat missing, tagSelfForGpu not called?"))
 
-    GpuInsertIntoHadoopFsRelationCommand(
+    val gpuCommand = GpuInsertIntoHadoopFsRelationCommand(
       cmd.outputPath,
       cmd.staticPartitions,
       cmd.ifPartitionNotExists,
@@ -377,6 +377,8 @@ case class InsertIntoHadoopFsRelationCommandMeta(
       conf.stableSort,
       conf.concurrentWriterPartitionFlushSize,
       conf.outputDebugDumpPrefix)
+    GpuFileWriteJobShim.copyBeforeWriteJob(cmd, gpuCommand)
+    gpuCommand
   }
 }
 
@@ -875,7 +877,8 @@ object GpuOverrides extends Logging {
     (IcebergFormatType, FileFormatChecks(
       cudfRead = (TypeSig.commonCudfTypes + TypeSig.DECIMAL_128 + TypeSig.STRUCT + TypeSig.BINARY +
           TypeSig.ARRAY + TypeSig.MAP +
-          GpuTypeShims.additionalParquetCommonSupportedTypes).nested(),
+          GpuTypeShims.additionalParquetCommonSupportedTypes +
+          ParquetVariantShims.additionalIcebergReadSupportedTypes).nested(),
       cudfWrite = (TypeSig.commonCudfTypes + TypeSig.DECIMAL_128 + TypeSig.STRUCT +
           TypeSig.ARRAY + TypeSig.MAP + TypeSig.BINARY +
           GpuTypeShims.additionalParquetCommonSupportedTypes).nested(),
@@ -1216,14 +1219,14 @@ object GpuOverrideUtil extends Logging {
   }
 
   def tryOverride(fn: SparkPlan => SparkPlan): SparkPlan => SparkPlan = { plan =>
-    val planOriginal = plan.clone()
     val failOnError = TEST_CONF.get(plan.conf) || !SUPPRESS_PLANNING_FAILURE.get(plan.conf)
+    val fallbackPlan = if (failOnError) None else Some(plan.clone())
     try {
       fn(plan)
     } catch {
-      case NonFatal(t) if !failOnError =>
+      case NonFatal(t) if fallbackPlan.isDefined =>
         logWarning("Failed to apply GPU overrides, falling back on the original plan: " + t, t)
-        planOriginal
+        fallbackPlan.get
       case fatal: Throwable =>
         logError("Encountered an exception applying GPU overrides " + fatal, fatal)
         throw fatal
@@ -1257,11 +1260,14 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
   // gets called once for each query stage (where a query stage is an `Exchange`).
   override def apply(sparkPlan: SparkPlan): SparkPlan =
     GpuOverrideUtil.withActiveSession(sparkSession) {
-      applyWithContext(sparkPlan, None)
+      GpuOverrideUtil.tryOverride { plan =>
+        applyWithContext(plan, None)
+      }(sparkPlan)
     }
 
-  def applyWithContext(sparkPlan: SparkPlan, context: Option[String]): SparkPlan =
-      GpuOverrideUtil.tryOverride { plan =>
+  private[rapids] def applyWithContext(
+      plan: SparkPlan,
+      context: Option[String]): SparkPlan = {
     val conf = new RapidsConf(plan.conf)
     if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
       GpuOverrides.logDuration(conf.shouldExplain,
@@ -1285,7 +1291,7 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
     } else {
       plan
     }
-  }(sparkPlan)
+  }
 
   private def updateForAdaptivePlan(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
     if (plan.conf.adaptiveExecutionEnabled) {
