@@ -132,21 +132,23 @@ class GpuSinglePartitioningSuite extends AnyFunSuite with TimeLimits {
         out.writeObject((sent, copyTime))
       }
       // A map task outside a SQL execution reads only the defaults from its conf.
-      val (partitioner, receivedCopyTime) = SQLConf.withExistingConf(new SQLConf) {
-        withResource(new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray))) {
-          _.readObject().asInstanceOf[(GpuSinglePartitioner, LocalGpuMetric)]
+      SQLConf.withExistingConf(new SQLConf) {
+        val (partitioner, receivedCopyTime) =
+          withResource(new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray))) {
+            _.readObject().asInstanceOf[(GpuSinglePartitioner, LocalGpuMetric)]
+          }
+        withResource(buildBatch()) { batch =>
+          // partition will consume batch, so increment refcounts enabling withResource to close
+          GpuColumnVector.extractBases(batch).foreach(_.incRefCount())
+          val slices =
+            partitioner.columnarEvalAny(batch).asInstanceOf[Array[(ColumnarBatch, Int)]]
+          withResource(slices.map(_._1)) { _ =>
+            // Only the 64-byte limit set on the driver splits this batch.
+            assert(slices.length > 1)
+          }
         }
+        assert(receivedCopyTime.value > 0)
       }
-      withResource(buildBatch()) { batch =>
-        // partition will consume batch, so increment refcounts enabling withResource to close
-        GpuColumnVector.extractBases(batch).foreach(_.incRefCount())
-        val slices = partitioner.columnarEvalAny(batch).asInstanceOf[Array[(ColumnarBatch, Int)]]
-        withResource(slices.map(_._1)) { _ =>
-          // Only the 64-byte limit set on the driver splits this batch.
-          assert(slices.length > 1)
-        }
-      }
-      assert(receivedCopyTime.value > 0)
     }
   }
 
