@@ -16,6 +16,7 @@
 
 package com.nvidia.spark.rapids
 
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, ObjectInputStream, ObjectOutputStream}
 import java.math.RoundingMode
 
 import scala.collection.mutable.ArrayBuffer
@@ -37,6 +38,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId, Literal, Murmur3Hash, Pmod}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RangePartitioning}
 import org.apache.spark.sql.functions.{col, count, lit}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.rapids.execution.{GpuShuffleExchangeExecBase, TrampolineUtil}
 import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, IntegerType, LongType,
@@ -392,6 +394,42 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
         }
         assertResult(Seq((42, 100), (42, 200)))(fusedCalls.toSeq)
         assertResult(0)(rawHashCalls)
+      }
+    }
+  }
+
+  test("hash partitioner keeps its batch size and debug metric through serialization") {
+    TrampolineUtil.cleanupAnyExistingSession()
+    val conf = new SparkConf().set(RapidsConf.SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE.key, "64")
+    TestUtils.withGpuSparkSession(conf) { _ =>
+      GpuShuffleEnv.init(new RapidsConf(conf))
+      val copyTime = new LocalGpuMetric
+      val key = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "key")
+      val sent = GpuHashPartitioning(Seq(key), 4)
+      sent.setupDebugMetrics(Map(GpuMetric.COPY_TO_HOST_TIME -> copyTime))
+      val bytes = new ByteArrayOutputStream()
+      withResource(new ObjectOutputStream(bytes)) { out =>
+        // One stream writes copyTime once, so the metric read back is the partitioner's own.
+        out.writeObject((sent, copyTime))
+      }
+      // A map task outside a SQL execution reads only the defaults from its conf.
+      SQLConf.withExistingConf(new SQLConf) {
+        val (partitioner, receivedCopyTime) =
+          withResource(new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray))) {
+            _.readObject().asInstanceOf[(GpuHashPartitioning, LocalGpuMetric)]
+          }
+        withResource(buildBatch()) { batch =>
+          // partition will consume batch, so increment refcounts enabling withResource to close
+          GpuColumnVector.incRefCounts(batch)
+          val slices =
+            partitioner.columnarEvalAny(batch).asInstanceOf[Array[(ColumnarBatch, Int)]]
+          withResource(slices.map(_._1)) { _ =>
+            // The default limit gives each partition with rows one slice. Only the 64-byte limit
+            // set on the driver splits one.
+            assert(slices.length > slices.map(_._2).distinct.length)
+          }
+        }
+        assert(receivedCopyTime.value > 0)
       }
     }
   }
