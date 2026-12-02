@@ -99,6 +99,7 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
   test("a GPU Iceberg scan with delete files keeps Iceberg's groups and the CPU's rows") {
     // That regroup declines delete files is checked in GpuSparkBatchRegroupSuite.
     val sql = "SELECT id, p, pad FROM local.db.mor WHERE p < 3"
+    assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))
     val icebergParts = onCpu(partitions(sql))
     assert(rows(sql) == onCpu(rows(sql)))
     assert(partitions(sql) == icebergParts)
