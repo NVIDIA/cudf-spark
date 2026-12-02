@@ -412,6 +412,8 @@ trait GpuOverridesListener {
 }
 
 object GpuOverrides extends Logging {
+  ClassInitializationTestHook.onGpuOverridesInitialization()
+
   val FLOAT_DIFFERS_GROUP_INCOMPAT =
     "when enabling these, there may be extra groups produced for floating point grouping " +
     "keys (e.g. -0.0, and 0.0)"
