@@ -31,7 +31,6 @@ import com.nvidia.spark.rapids.shims.{GpuHashPartitioning, GpuRangePartitioning,
 import org.apache.spark.{MapOutputStatistics, Partition, ShuffleDependency, SparkContext, SparkEnv, SparkException, TaskContext}
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.{DeterministicLevel, MapPartitionsRDD, RDD, RDDCheckpointData}
-import org.apache.spark.serializer.Serializer
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
@@ -242,7 +241,7 @@ abstract class GpuShuffleExchangeExecBase(
 
   // This value must be lazy because the child's output may not have been resolved
   // yet in all cases.
-  private lazy val serializer: Serializer = new GpuColumnarBatchSerializer(
+  private lazy val serializer: GpuColumnarBatchSerializer = new GpuColumnarBatchSerializer(
     allMetrics, sparkTypes, kudoMode, useKudo, kudoBufferCopyMeasurementEnabled)
 
   @transient lazy val inputBatchRDD: RDD[ColumnarBatch] = child.executeColumnar()
@@ -438,7 +437,7 @@ object GpuShuffleExchangeExecBase {
       outputAttributes: Seq[Attribute],
       newPartitioning: GpuPartitioning,
       sparkTypes: Array[DataType],
-      serializer: Serializer,
+      serializer: GpuColumnarBatchSerializer,
       useGPUShuffle: Boolean,
       useMultiThreadedShuffle: Boolean,
       rangeInputBatchingEnabled: Boolean,
@@ -646,7 +645,7 @@ object GpuShuffleExchangeExecBase {
     newPartitioning: GpuPartitioning,
     metrics: Map[String, GpuMetric],
     rangeBoundaryPlan: Option[GpuRangeBoundaryExec],
-    serializer: Serializer,
+    serializer: GpuColumnarBatchSerializer,
     useGPUShuffle: Boolean,
     useMultiThreadedShuffle: Boolean): GpuExpression with GpuPartitioning = {
     newPartitioning match {
@@ -676,7 +675,7 @@ object GpuShuffleExchangeExecBase {
       case GpuSinglePartitioning =>
         // Slice exactly as this shuffle's writer and serializer expect.
         GpuSinglePartitioner(useGPUShuffle, useMultiThreadedShuffle,
-          serializer.asInstanceOf[GpuColumnarBatchSerializer].needsKudoGPUSlicing)
+          serializer.needsKudoGPUSlicing)
       case rrp: GpuRoundRobinPartitioning =>
         GpuBindReferences.bindReference(rrp, outputAttributes, metrics)
       case _ => sys.error(s"Exchange not implemented for $newPartitioning")
