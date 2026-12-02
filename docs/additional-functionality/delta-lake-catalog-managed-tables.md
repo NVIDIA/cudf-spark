@@ -18,7 +18,8 @@ context while accelerating the data operation.
 
 This support is limited to the following open-source combination:
 
-- Delta Lake 4.2.0 (or 4.3.0, see below) with the Scala 2.13 artifact;
+- Delta Lake 4.2.0, or Delta Lake 4.3.0, 4.3.1 or 4.3.2.2 (see below), with the Scala 2.13
+  artifact;
 - Apache Spark 4.0.1 or 4.1.1; and
 - the Unity Catalog 0.6.0 `UCSingleCatalog` staging protocol.
 
@@ -57,8 +58,8 @@ behave as they do on the CPU. A rejected commit leaves the existing table unchan
 On Spark 4.0.1 and 4.1.1 the following run on the GPU when Delta routes them through its REST
 client (a managed Unity Catalog Delta table without `LOCATION`, `EXTERNAL`, or a path
 identifier): CTAS, RTAS, create-or-replace, appends, overwrites, dynamic partition overwrite,
-and copy-on-write `DELETE` and `MERGE`, with the optimized-write and row-tracking exceptions
-below. Schema-only `CREATE` and `REPLACE`, external
+and copy-on-write `DELETE` and `MERGE`, with the optimized-write, row-tracking and
+deletion-vector exceptions below. Schema-only `CREATE` and `REPLACE`, external
 tables, path-based tables, non-Delta tables, and Unity Catalog without the Delta REST API stay on
 the CPU.
 
@@ -71,6 +72,24 @@ CPU in cluster tests (about half as fast for a 64-partition CTAS, and 1.9x slowe
 append). They stay on the CPU, and the plan explains why. Optimized write consolidates files per
 partition and removes that cost. Enabling it only through DataFrameWriter options is not detected,
 so those writes also stay on the CPU.
+
+Unity Catalog managed tables are created with deletion vectors enabled
+(`delta.enableDeletionVectors=true`). `DELETE` and `MERGE` run on the GPU only when Delta rewrites
+the affected files, which means
+`spark.databricks.delta.delete.deletionVectors.persistent` and
+`spark.databricks.delta.merge.deletionVectors.persistent` must be `false`. When either is `true`,
+Delta writes persistent deletion vectors, which is not accelerated for catalog-managed tables, and
+the operation stays on the CPU. Delta's default for these settings is `true`, so with the settings
+unset these operations stay on the CPU. The same applies to `UPDATE` with
+`spark.databricks.delta.update.deletionVectors.persistent`, which also stays on the CPU for the
+row-tracking reason below. Check the effective values of these settings in your environment,
+because they decide whether `DELETE` and `MERGE` are accelerated.
+
+A catalog-owned table is written on the GPU only when its catalog has an active Delta REST client.
+Appends and overwrites of a catalog-owned table that is reached without such a catalog stay on the
+CPU. This check is not applied to `UPDATE`, `DELETE`, `MERGE` or dynamic partition overwrite, and
+that case is not covered by tests. Streaming writes and `RESTORE` are not covered by the GPU rules
+described here and were not tested.
 
 ## Current limitations
 

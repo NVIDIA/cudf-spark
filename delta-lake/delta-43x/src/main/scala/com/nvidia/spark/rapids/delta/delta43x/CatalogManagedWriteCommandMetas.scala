@@ -18,11 +18,44 @@ package com.nvidia.spark.rapids.delta.delta43x
 
 import com.nvidia.spark.rapids.{DataFromReplacementRule, RapidsConf, RapidsMeta}
 import com.nvidia.spark.rapids.delta.DeltaWriteUtils
-import com.nvidia.spark.rapids.delta.common.{DeltaDynamicPartitionOverwriteCommandMeta =>
-  CommonDynamicOverwriteMeta, UpdateCommandMeta => CommonUpdateCommandMeta}
+import com.nvidia.spark.rapids.delta.common.{DeleteCommandMeta => CommonDeleteCommandMeta,
+  DeltaDynamicPartitionOverwriteCommandMeta => CommonDynamicOverwriteMeta,
+  UpdateCommandMeta => CommonUpdateCommandMeta}
 
-import org.apache.spark.sql.delta.{DeltaDynamicPartitionOverwriteCommand, DeltaOptions, RowTracking}
-import org.apache.spark.sql.delta.commands.UpdateCommand
+import org.apache.spark.sql.delta.{DeltaDynamicPartitionOverwriteCommand, DeltaOptions, RowTracking,
+  Snapshot}
+import org.apache.spark.sql.delta.commands.{DeleteCommand, DeletionVectorUtils, UpdateCommand}
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
+
+object CatalogManagedDeletionVectors {
+  /**
+   * Writing persistent deletion vectors to a catalog-managed table is not accelerated, as for
+   * Delta 4.2. A catalog-managed table that can write deletion vectors stays on the CPU when the
+   * operation is configured to use them.
+   */
+  def usesPersistentDeletionVectors(snapshot: Snapshot, persistentConfigured: Boolean): Boolean =
+    snapshot.isCatalogOwned && DeletionVectorUtils.deletionVectorsWritable(snapshot) &&
+      persistentConfigured
+}
+
+/** DELETE on a catalog-managed table with persistent deletion vectors stays on the CPU. */
+class CatalogManagedDeleteCommandMeta(
+    deleteCmd: DeleteCommand,
+    conf: RapidsConf,
+    parent: Option[RapidsMeta[_, _, _]],
+    rule: DataFromReplacementRule)
+  extends CommonDeleteCommandMeta(deleteCmd, conf, parent, rule) {
+
+  override def tagSelfForGpu(): Unit = {
+    super.tagSelfForGpu()
+    if (CatalogManagedDeletionVectors.usesPersistentDeletionVectors(
+        deleteCmd.deltaLog.unsafeVolatileSnapshot,
+        deleteCmd.conf.getConf(DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS))) {
+      willNotWorkOnGpu(
+        "Persistent deletion-vector DELETE is not yet supported for catalog-managed tables")
+    }
+  }
+}
 
 /**
  * UPDATE on a catalog-managed table with row tracking stays on the CPU. The rewrite scan has to
@@ -40,6 +73,11 @@ class CatalogManagedUpdateCommandMeta(
   override def tagSelfForGpu(): Unit = {
     super.tagSelfForGpu()
     val snapshot = updateCmd.tahoeFileIndex.deltaLog.unsafeVolatileSnapshot
+    if (CatalogManagedDeletionVectors.usesPersistentDeletionVectors(
+        snapshot, updateCmd.conf.getConf(DeltaSQLConf.UPDATE_USE_PERSISTENT_DELETION_VECTORS))) {
+      willNotWorkOnGpu(
+        "Persistent deletion-vector UPDATE is not yet supported for catalog-managed tables")
+    }
     if (snapshot.isCatalogOwned && RowTracking.isEnabled(snapshot.protocol, snapshot.metadata)) {
       willNotWorkOnGpu("Delta 4.3 UPDATE on a catalog-managed table with row tracking is slower " +
         "on GPU than on CPU because the row-tracking metadata columns force the scan onto the " +

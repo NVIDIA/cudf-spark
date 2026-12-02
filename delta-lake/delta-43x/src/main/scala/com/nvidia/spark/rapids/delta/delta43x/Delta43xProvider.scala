@@ -17,11 +17,11 @@
 package com.nvidia.spark.rapids.delta.delta43x
 
 import scala.collection.JavaConverters._
+import scala.util.Try
 
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.delta.{DeltaWriteUtils, GpuDeltaCatalogBase}
 import com.nvidia.spark.rapids.delta.common.{GpuDelta4xParquetFileFormat, GpuDeltaParquetFileFormat2}
-import com.nvidia.spark.rapids.delta.common.DeleteCommandMeta
 import com.nvidia.spark.rapids.delta.common.DeltaProviderBase
 import com.nvidia.spark.rapids.delta.delta42x.Delta42xProvider
 import com.nvidia.spark.rapids.shims.InvalidateCacheShims
@@ -244,6 +244,33 @@ object Delta43xProvider extends DeltaProviderBase with Logging {
   }
 
   /**
+   * A catalog-owned table is written on the GPU only when it is served by a catalog with an
+   * active Delta REST client, the case the tests cover. Anything else, such as a catalog-owned
+   * table reached without a catalog or through a catalog without the REST client, stays on the
+   * CPU.
+   */
+  private def tagIfCatalogOwnedOutsideRestCatalog(
+      meta: RapidsMeta[_, _, _],
+      table: DeltaTableV2): Unit = {
+    if (table.deltaLog.unsafeVolatileSnapshot.isCatalogOwned && !isServedByRestCatalog(table)) {
+      meta.willNotWorkOnGpu(CATALOG_MANAGED_FALLBACK_REASON)
+    }
+  }
+
+  private def isServedByRestCatalog(table: DeltaTableV2): Boolean = {
+    val catalogName = table.catalogTable.flatMap(_.identifier.catalog)
+    catalogName.exists { name =>
+      Try(table.spark.sessionState.catalogManager.catalog(name)).toOption.exists {
+        case catalog: StagingTableCatalog if GpuDeltaCatalog.isUnityCatalog(catalog) =>
+          GpuDeltaCatalog.unsupportedUnityCatalogReason(catalog).isEmpty &&
+            DeltaCatalogRestApiShim.isRestApiEnabled(GpuUnityCatalogWrapper.deltaCatalog(catalog))
+        case catalog: DeltaCatalog => DeltaCatalogRestApiShim.isRestApiEnabled(catalog)
+        case _ => false
+      }
+    }
+  }
+
+  /**
    * Appends and overwrites of an existing partitioned catalog-managed table without optimized
    * write stay on the CPU for the same reason as the partitioned CTAS and RTAS above.
    */
@@ -253,7 +280,7 @@ object Delta43xProvider extends DeltaProviderBase with Logging {
     val snapshot = table.deltaLog.unsafeVolatileSnapshot
     if (snapshot.isCatalogOwned && snapshot.metadata.partitionColumns.nonEmpty) {
       val optimizeWrite = DeltaWriteUtils.shouldOptimizeWrite(
-        None, SparkSession.active.sessionState.conf, snapshot.metadata)
+        None, table.spark.sessionState.conf, snapshot.metadata)
       SmallFilePartitionedWrite.tagUnlessOptimizeWrite(
         meta, "writes to a partitioned catalog-managed table", optimizeWrite)
     }
@@ -304,6 +331,7 @@ object Delta43xProvider extends DeltaProviderBase with Logging {
     cpuExec.table match {
       case table: DeltaTableV2 =>
         super.tagForGpu(cpuExec, meta)
+        tagIfCatalogOwnedOutsideRestCatalog(meta, table)
         tagIfSmallFilePartitionedTableWrite(meta, table)
       case _: GpuDeltaCatalogBase#GpuStagedDeltaTableV2 =>
       case _ => meta.willNotWorkOnGpu(s"${cpuExec.table} table class not supported on GPU")
@@ -321,6 +349,7 @@ object Delta43xProvider extends DeltaProviderBase with Logging {
     cpuExec.table match {
       case table: DeltaTableV2 =>
         super.tagForGpu(cpuExec, meta)
+        tagIfCatalogOwnedOutsideRestCatalog(meta, table)
         tagIfSmallFilePartitionedTableWrite(meta, table)
       case _: GpuDeltaCatalogBase#GpuStagedDeltaTableV2 =>
       case _ => meta.willNotWorkOnGpu(s"${cpuExec.table} table class not supported on GPU")
@@ -332,7 +361,7 @@ object Delta43xProvider extends DeltaProviderBase with Logging {
     Seq(
       GpuOverrides.runnableCmd[DeleteCommand](
           "Delete rows from a Delta Lake table",
-          (a, conf, p, r) => new DeleteCommandMeta(a, conf, p, r)),
+          (a, conf, p, r) => new CatalogManagedDeleteCommandMeta(a, conf, p, r)),
       GpuOverrides.runnableCmd[DeltaInsertReplaceOnOrUsingCommand](
           "Atomically replace matching rows in a Delta Lake table",
           (a, conf, p, r) => new InsertReplaceOnOrUsingCommandMeta(a, conf, p, r)),
