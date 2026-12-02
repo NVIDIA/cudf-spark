@@ -85,7 +85,8 @@ abstract class GpuSparkScan(val cpuScan: Scan,
       } else {
         Seq.empty
       }
-    IcebergPlanKey.of(GpuSparkScanAccess.table(cpuScan).name(), readSchema(),
+    val table = GpuSparkScanAccess.table(cpuScan)
+    IcebergPlanKey.of(table.name(), table.uuid().toString, readSchema(),
       GpuSparkScanAccess.filterExpressions(cpuScan).asScala.toSeq, runtimeFilters)
   }
 

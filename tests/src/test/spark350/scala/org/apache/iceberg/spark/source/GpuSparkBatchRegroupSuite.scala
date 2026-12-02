@@ -196,7 +196,8 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
 
   private def keyOf(df: DataFrame): PlanKey = {
     val scan = scanOf(df)
-    IcebergPlanKey.of(GpuSparkScanAccess.table(scan).name(), scan.readSchema(),
+    val table = GpuSparkScanAccess.table(scan)
+    IcebergPlanKey.of(table.name(), table.uuid().toString, scan.readSchema(),
       GpuSparkScanAccess.filterExpressions(scan).asScala.toSeq, Nil).get
   }
 

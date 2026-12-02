@@ -32,7 +32,8 @@ class IcebergPlanKeySuite extends AnyFunSuite {
   private val read = StructType(Seq(StructField("id", LongType), StructField("p", IntegerType),
     StructField("s", StringType)))
 
-  private def key(filters: Expression*): PlanKey = IcebergPlanKey.of("db.t", read, filters, Nil).get
+  private def key(filters: Expression*): PlanKey =
+    IcebergPlanKey.of("db.t", "uuid-t", read, filters, Nil).get
 
   test("the order of conjuncts and of IN values does not change the key") {
     val a = Expressions.equal("p", 1)
@@ -61,17 +62,20 @@ class IcebergPlanKeySuite extends AnyFunSuite {
     assert(key(Expressions.lessThan("p", 1)).plan != base.plan)
     assert(key(Expressions.equal("id", 1)).plan != base.plan)
     assert(key(Expressions.isNull("p")).plan != base.plan)
-    assert(IcebergPlanKey.of("db.u", read, Seq(Expressions.equal("p", 1)), Nil).get.plan !=
-      base.plan)
+    assert(IcebergPlanKey.of("db.t", "uuid-u", read, Seq(Expressions.equal("p", 1)), Nil).get
+      .plan != base.plan)
+    // The table is identified by its UUID; a renamed table keeps its history.
+    assert(IcebergPlanKey.of("db.renamed", "uuid-t", read, Seq(Expressions.equal("p", 1)), Nil)
+      .get.plan == base.plan)
     assert(key().literals == PlanKey.NONE)
     assert(key(Expressions.isNull("p")).literals == PlanKey.NONE)
   }
 
   test("runtime filters are part of the key, their values in the literals hash") {
     val pushed = Seq(Expressions.greaterThan("id", 5L))
-    val without = IcebergPlanKey.of("db.t", read, pushed, Nil).get
-    val one = IcebergPlanKey.of("db.t", read, pushed, Seq(Expressions.in("p", 1, 2))).get
-    val other = IcebergPlanKey.of("db.t", read, pushed, Seq(Expressions.in("p", 3))).get
+    val without = IcebergPlanKey.of("db.t", "uuid-t", read, pushed, Nil).get
+    val one = IcebergPlanKey.of("db.t", "uuid-t", read, pushed, Seq(Expressions.in("p", 1, 2))).get
+    val other = IcebergPlanKey.of("db.t", "uuid-t", read, pushed, Seq(Expressions.in("p", 3))).get
     assert(one.plan != without.plan)
     assert(one.plan == other.plan && one.literals != other.literals)
   }

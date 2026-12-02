@@ -30,7 +30,7 @@ import org.apache.spark.sql.types.StructType
 import org.apache.spark.unsafe.Platform
 
 /**
- * History key of an Iceberg scan. The plan hash covers the table, the columns read and the
+ * History key of an Iceberg scan. The plan hash covers the table's UUID, the columns read and the
  * filters' operators and columns; the literals hash covers the filter values. Conjuncts and IN
  * values may come in any order.
  */
@@ -38,6 +38,7 @@ object IcebergPlanKey {
 
   def of(
       table: String,
+      tableUuid: String,
       readSchema: StructType,
       filters: Seq[Expression],
       runtimeFilters: Seq[Expression]): Option[PlanKey] = {
@@ -45,7 +46,7 @@ object IcebergPlanKey {
     val runtime = runtimeFilters.flatMap(conjuncts)
     val columns =
       unordered(readSchema.fields.map(f => hash(s"${f.name}:${f.dataType.catalogString}")))
-    val plan = Seq(hash(table), columns, unordered(pushed.map(c => hash(shape(c)))),
+    val plan = Seq(hash(tableUuid), columns, unordered(pushed.map(c => hash(shape(c)))),
       unordered(runtime.map(c => hash(shape(c))))).reduce(mix)
     val withValues = (pushed ++ runtime).exists(c => values(c).nonEmpty)
     val literals = if (withValues) {
