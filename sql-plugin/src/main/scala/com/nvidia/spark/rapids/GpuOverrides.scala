@@ -1037,9 +1037,9 @@ object GpuOverrides extends Logging {
     }
   }
 
-  private[rapids] sealed trait PlanTagResult
-  private[rapids] final case class PlanDisabled(reasons: Set[String]) extends PlanTagResult
-  private[rapids] final case class PlanTagged(
+  private sealed trait PlanTagResult
+  private final case class PlanDisabled(reasons: Set[String]) extends PlanTagResult
+  private final case class PlanTagged(
       wrap: SparkPlanMeta[SparkPlan],
       optimizations: Seq[Optimization]) extends PlanTagResult
 
@@ -1408,7 +1408,7 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
   def isDeltaLakeMetadataQuery(plan: SparkPlan, detectDeltaCheckpoint: Boolean): Boolean =
     GpuOverrides.isDeltaLakeMetadataQuery(plan, detectDeltaCheckpoint)
 
-  private[rapids] def tagPlanForOverrides(
+  private def tagPlanForOverrides(
       plan: SparkPlan,
       conf: RapidsConf): GpuOverrides.PlanTagResult = {
     val wrap = GpuOverrides.wrapAndTagPlan(plan, conf)
