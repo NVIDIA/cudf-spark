@@ -328,7 +328,7 @@ class RapidsShuffleThreadedReaderSuite
           val first = iter.next()
           val second = iter.next()
           val fetchedAfterSecond = fetchedStreams.get()
-          val results = Array(first, second) ++ iter.toArray
+          val results = (Iterator(first, second) ++ iter).toArray
           try {
             assert(results.length === keyValuePairsPerMap * numMaps)
             if (verifySubmissionLimit) {
