@@ -18,6 +18,8 @@ package org.apache.spark.sql.rapids.execution
 
 import java.util.concurrent.{ExecutorService, ScheduledExecutorService, ThreadPoolExecutor}
 
+import scala.collection.mutable.ArrayBuffer
+
 import org.apache.hadoop.conf.Configuration
 import org.json4s.JsonAST
 
@@ -189,6 +191,21 @@ object TrampolineUtil {
 
   def getSparkConf(spark: SparkSession): SQLConf = {
     spark.sessionState.conf
+  }
+
+  def getPrefixedSqlConfs(conf: SQLConf, prefix: String): Seq[(String, String)] = {
+    val settings = conf.settings
+    settings.synchronized {
+      val matched = ArrayBuffer.empty[(String, String)]
+      val iter = settings.entrySet().iterator()
+      while (iter.hasNext) {
+        val entry = iter.next()
+        if (entry.getKey.startsWith(prefix)) {
+          matched += ((entry.getKey, entry.getValue))
+        }
+      }
+      matched.toSeq
+    }
   }
 
   def setExecutorEnv(sc: SparkContext, key: String, value: String): Unit = {

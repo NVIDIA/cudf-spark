@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.fileio
 
-import java.io.File
+import java.io.{File, NotSerializableException, ObjectOutputStream}
 import java.net.URI
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -56,10 +56,15 @@ class RecordingFileIO(val options: JMap[String, String]) extends RapidsFileIO {
     local.newOutputFile(location(path, "write"))
 }
 
-/** Fails if a write constructs its FileIO again in a task or more than once on the driver. */
-class DriverConstructedFileIO(options: JMap[String, String]) extends RecordingFileIO(options) {
-  require(TaskContext.get() == null, "The write must construct FileIO on the driver")
-  Files.createFile(new File(options.get("recordDir"), "constructed").toPath)
+/** Fails if serialized, constructed on the driver, or constructed more than once per task. */
+class TaskConstructedNonSerializableFileIO(options: JMap[String, String])
+    extends RecordingFileIO(options) {
+  require(TaskContext.get() != null, "The write must construct FileIO inside a task")
+  Files.createFile(new File(options.get("recordDir"),
+    s"constructed-${TaskContext.get().taskAttemptId()}").toPath)
+
+  private def writeObject(out: ObjectOutputStream): Unit =
+    throw new NotSerializableException("Write jobs must serialize FileIOConfig, not RapidsFileIO")
 }
 
 /** Serves the test nameservice from disk using the filesystem configured on the Hadoop job. */
@@ -90,6 +95,31 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     val options = config.load(new Configuration()).asInstanceOf[RecordingFileIO].options
     assert(options.asScala.toMap == Map("Mixed.Key" -> "  01 TRUE  ", "empty" -> ""))
     intercept[UnsupportedOperationException] { options.put("new", "value") }
+  }
+
+  test("RapidsConf.fileIOConfig reads SQLConf without copying all settings") {
+    val conf = new SQLConf() {
+      override def getAllConfs: Map[String, String] =
+        throw new AssertionError("fileIOConfig(SQLConf) must not call getAllConfs")
+    }
+    conf.setConfString("spark.sql.other.key", "unrelated")
+    assert(RapidsConf.fileIOConfig(conf).load(new Configuration()).isInstanceOf[HadoopFileIO])
+
+    conf.setConfString(prefix + "impl", recording)
+    conf.setConfString(prefix + "Mixed.Key", "  01 TRUE  ")
+    conf.setConfString(prefix + "empty", "")
+    val direct = RapidsConf.fileIOConfig(conf)
+    conf.setConfString(prefix + "Mixed.Key", "changed")
+    val options = direct.load(new Configuration()).asInstanceOf[RecordingFileIO].options
+    assert(options.asScala.toMap == Map("Mixed.Key" -> "  01 TRUE  ", "empty" -> ""))
+
+    conf.setConfString(prefix + "impl", "ResolvingRapidsFileIO")
+    conf.setConfString(prefix + "s3.impl", recording)
+    conf.setConfString(prefix + "s3.key1", "S3")
+    val resolving = RapidsConf.fileIOConfig(conf).load(new Configuration())
+      .asInstanceOf[ResolvingRapidsFileIO]
+    val s3 = resolving.delegateFor(new Path("s3://bucket/a")).asInstanceOf[RecordingFileIO]
+    assert(s3.options.asScala.toMap == Map("key1" -> "S3"))
   }
 
   test("the resolver scopes each delegate and uses the job's Hadoop fallback") {
@@ -318,15 +348,19 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       }
     }
 
-    test(s"a $format write constructs FileIO once and ships it to all tasks") {
+    test(s"a $format write serializes FileIOConfig and constructs FileIO once per task") {
       withTempPath { root =>
         Files.createDirectories(root.toPath)
         val conf = new SparkConf()
-          .set(prefix + "impl", classOf[DriverConstructedFileIO].getName)
+          .set(prefix + "impl", classOf[TaskConstructedNonSerializableFileIO].getName)
           .set(prefix + "recordDir", root.getPath)
         val data = new File(root, "data").getPath
-        withGpuSparkSession(spark => spark.range(0, 12, 1, 4).write.format(format).save(data), conf)
-        assert(new File(root, "constructed").isFile)
+        withGpuSparkSession(spark => spark.range(0, 12, 1, 2).write
+          .option("maxRecordsPerFile", "3").format(format).save(data), conf)
+        val constructed = root.listFiles().filter(_.getName.startsWith("constructed-"))
+        assert(constructed.length == 2)
+        val writtenFiles = new File(data).listFiles().filter(_.getName.endsWith("." + format))
+        assert(writtenFiles.length == 4)
         assert(new File(root, "write").isFile)
         val actual = withCpuSparkSession(spark =>
           spark.read.format(format).load(data).collect().map(_.getLong(0)).sorted.toSeq)

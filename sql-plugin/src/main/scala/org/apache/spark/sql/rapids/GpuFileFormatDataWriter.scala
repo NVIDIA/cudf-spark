@@ -26,6 +26,7 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
+import com.nvidia.spark.rapids.fileio.FileIOConfig
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import com.nvidia.spark.rapids.shims.GpuFileFormatDataWriterShim
 import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
@@ -991,7 +992,7 @@ case class GpuWriterBucketSpec(
 class GpuWriteJobDescription(
     val uuid: String, // prevent collision between different (appending) write jobs
     val serializableHadoopConf: SerializableConfiguration,
-    val fileIO: RapidsFileIO,
+    val fileIOConfig: FileIOConfig,
     val outputWriterFactory: ColumnarOutputWriterFactory,
     val allColumns: Seq[Attribute],
     val dataColumns: Seq[Attribute],
@@ -1004,6 +1005,8 @@ class GpuWriteJobDescription(
     val statsTrackers: Seq[ColumnarWriteJobStatsTracker],
     val concurrentWriterPartitionFlushSize: Long)
   extends Serializable {
+
+  @transient lazy val fileIO: RapidsFileIO = fileIOConfig.load(serializableHadoopConf.value)
 
   assert(AttributeSet(allColumns) == AttributeSet(partitionColumns ++ dataColumns),
     s"""

@@ -34,7 +34,7 @@ import java.util.Objects;
 
 /** Serializable snapshot of a session's FileIO settings. */
 public final class FileIOConfig implements Serializable {
-    static final String PREFIX = "spark.sql.rapids.fileio.";
+    public static final String PREFIX = "spark.sql.rapids.fileio.";
     public static final String IMPL_KEY = PREFIX + "impl";
     // HadoopFileIO lives in the SQL plugin with its optimized readers and task metrics.
     static final String HADOOP_IMPL = "com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO";

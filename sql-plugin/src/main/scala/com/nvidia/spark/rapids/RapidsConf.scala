@@ -30,7 +30,7 @@ import org.apache.spark.SparkConf
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPrivateUtil
-import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy}
+import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy, TrampolineUtil}
 
 object RapidsConf extends Logging with RapidsConfEntries {
   object RapidsShuffleManagerMode extends Enumeration {
@@ -335,6 +335,16 @@ object RapidsConf extends Logging with RapidsConfEntries {
     val logCardinality = LOG_JOIN_CARDINALITY.get(conf)
     val sizeEstimateThreshold = JOIN_GATHERER_SIZE_ESTIMATE_THRESHOLD.get(conf)
     JoinOptions(strategy, buildSideSelection, targetSize, logCardinality, sizeEstimateThreshold)
+  }
+
+  def fileIOConfig(conf: SQLConf): FileIOConfig = {
+    val impl = FILE_IO_IMPL.get(conf)
+    if (impl == FILE_IO_IMPL.defaultValue) {
+      new FileIOConfig(impl, util.Collections.emptyIterator())
+    } else {
+      new FileIOConfig(impl,
+        TrampolineUtil.getPrefixedSqlConfs(conf, FileIOConfig.PREFIX).iterator.asJava)
+    }
   }
 }
 

@@ -130,8 +130,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
     val description = new GpuWriteJobDescription(
       uuid = UUID.randomUUID.toString,
       serializableHadoopConf = new SerializableConfiguration(job.getConfiguration),
-      fileIO = new RapidsConf(sparkSession.sessionState.conf).fileIOConfig
-        .load(job.getConfiguration),
+      fileIOConfig = RapidsConf.fileIOConfig(sparkSession.sessionState.conf),
       outputWriterFactory = outputWriterFactory,
       allColumns = finalOutputSpec.outputColumns,
       dataColumns = dataColumns,

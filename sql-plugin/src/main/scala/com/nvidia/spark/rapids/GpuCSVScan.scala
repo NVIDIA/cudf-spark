@@ -415,7 +415,7 @@ case class GpuCSVPartitionReaderFactory(
     maxGpuColumnSizeBytes: Long,
     metrics: Map[String, GpuMetric],
     @transient params: Map[String, String]) extends ShimFilePartitionReaderFactory(
-    params, new RapidsConf(sqlConf).fileIOConfig, broadcastedConf) {
+    params, RapidsConf.fileIOConfig(sqlConf), broadcastedConf) {
 
   override def buildReader(partitionedFile: PartitionedFile): PartitionReader[InternalRow] = {
     throw new IllegalStateException("ROW BASED PARSING IS NOT SUPPORTED ON THE GPU...")
