@@ -158,6 +158,16 @@ class GpuSinglePartitioningSuite extends AnyFunSuite with TimeLimits {
     "MULTITHREADED mode with GPU kudo writes" -> Seq(
       "spark.rapids.shuffle.mode" -> RapidsConf.RapidsShuffleManagerMode.MULTITHREADED.toString,
       RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key -> "GPU"),
+    // With compression off, a dropped batch leaves a zero-byte block, which no reader fetches.
+    "MULTITHREADED mode with GPU kudo writes and shuffle compression off" -> Seq(
+      "spark.rapids.shuffle.mode" -> RapidsConf.RapidsShuffleManagerMode.MULTITHREADED.toString,
+      RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key -> "GPU",
+      "spark.shuffle.compress" -> "false"),
+    // Spark's own reader does not reject a block that holds no batch. The suite sets the RAPIDS
+    // shuffle manager for every case, so this case names Spark's own.
+    "Spark's sort shuffle with GPU kudo writes" -> Seq(
+      "spark.shuffle.manager" -> "sort",
+      RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key -> "GPU"),
     // Local mode builds no UCX transport, and still runs the GPU shuffle's caching writer.
     "UCX mode" -> Seq(
       "spark.rapids.shuffle.mode" -> RapidsConf.RapidsShuffleManagerMode.UCX.toString)
@@ -168,8 +178,9 @@ class GpuSinglePartitioningSuite extends AnyFunSuite with TimeLimits {
         .setAll(settings)
       TestUtils.withGpuSparkSession(conf) { spark =>
         // Without the RAPIDS shuffle manager the shuffle mode does nothing, and the UCX case
-        // would pass even without the fix, so check that it is in use.
-        assert(GpuShuffleEnv.isRapidsShuffleAvailable(new RapidsConf(spark.sparkContext.getConf)))
+        // would pass even without the fix. So every case runs on it unless it names another.
+        assertResult(!settings.exists(_._1 == "spark.shuffle.manager"))(
+          GpuShuffleEnv.isRapidsShuffleAvailable(new RapidsConf(spark.sparkContext.getConf)))
         implicit val signaler: Signaler = ThreadSignaler
         failAfter(Span(120, Seconds)) {
           val repartitioned = spark.range(0, 1000, 1, 4).repartition(1)
