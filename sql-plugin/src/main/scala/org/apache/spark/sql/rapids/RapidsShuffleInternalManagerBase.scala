@@ -1274,12 +1274,13 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     private val serializerInstance = serializer.newInstance()
     private val limiter = new BytesInFlightLimiter(maxBytesInFlight)
 
-    // Spark fetches only non-empty blocks, and every writer puts a batch in each one, so a block
-    // with no batch lost its data. Reading on would wait forever for a batch, or skip the block.
+    // Every serializer writes a header for each batch or throws. One that wrote nothing would
+    // still leave the codec's frame when shuffle compression is on, so its map task would succeed
+    // with a non-empty block that holds no batch. Reading on would hang or drop that batch's rows.
     private def requireBatch(blockId: BlockId, batches: Iterator[_]): Unit = {
       if (!batches.hasNext) {
         throw new IllegalStateException(s"Shuffle block $blockId is not empty but holds no " +
-          "batch, so the map task that wrote it lost its data")
+          "batch. Its map task wrote nothing for a batch, so that batch's rows are lost")
       }
     }
 
