@@ -13,15 +13,16 @@
 # limitations under the License.
 
 import math
-import pytest
 import re
+from decimal import Decimal
+from functools import reduce
+
+import pytest
 
 from asserts import *
 from conftest import is_databricks_runtime, spark_jvm
 from conftest import is_not_utc
 from data_gen import *
-from decimal import Decimal
-from functools import reduce
 from pyspark.sql import Row
 from pyspark.sql.dataframe import DataFrame
 from pyspark.sql.types import *
@@ -2892,9 +2893,12 @@ def test_hash_groupby_approx_percentile_partial_fallback_to_cpu(aqe_enabled):
 @allow_non_gpu('Alias', 'ObjectHashAggregateExec', 'AggregateExpression',
     'ApproximatePercentile', 'Literal', 'ShuffleExchangeExec')
 @pytest.mark.parametrize('percentile', ['0.5', 'array(0.25, 0.75)'], ids=['scalar', 'array'])
-def test_approx_percentile_extreme_decimal_scale_fallback(percentile):
-    schema = StructType([StructField('v', DecimalType(9, -50))])
-    values = [(Decimal('1e50'),), (Decimal('2e50'),), (Decimal('3e50'),)]
+@pytest.mark.parametrize('decimal_type, values', [
+    (DecimalType(9, -50), [(Decimal('1e50'),), (Decimal('2e50'),), (Decimal('3e50'),)]),
+    (DecimalType(0, 0), [(None,)]),
+], ids=['extreme_scale', 'zero_precision'])
+def test_approx_percentile_unsupported_decimal_type_fallback(percentile, decimal_type, values):
+    schema = StructType([StructField('v', decimal_type)])
     assert_gpu_fallback_collect(
         lambda spark: spark.createDataFrame(values, schema).selectExpr(
             f'percentile_approx(v, {percentile})'),
