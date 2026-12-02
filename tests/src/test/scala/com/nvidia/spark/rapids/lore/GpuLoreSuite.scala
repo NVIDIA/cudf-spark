@@ -16,16 +16,18 @@
 
 package com.nvidia.spark.rapids.lore
 
-import com.nvidia.spark.rapids.{FunSuiteWithTempDir, GpuColumnarToRowExec, GpuProjectExec, RapidsConf, ShimLoader, SparkQueryCompareTestSuite}
+import com.nvidia.spark.rapids.{FunSuiteWithTempDir, GpuColumnarToRowExec, GpuHashAggregateExec, GpuProjectExec, GpuShuffledSymmetricHashJoinExec, RapidsConf, ShimLoader, SparkQueryCompareTestSuite}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.shims.SparkShimImpl
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{functions, DataFrame, SparkSession}
-import org.apache.spark.sql.execution.SQLExecution
+import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec, QueryStageExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastHashJoinExecBase, GpuCustomShuffleReaderExec}
 
 class GpuLoreSuite extends SparkQueryCompareTestSuite with FunSuiteWithTempDir with Logging {
   /**
@@ -156,7 +158,10 @@ class GpuLoreSuite extends SparkQueryCompareTestSuite with FunSuiteWithTempDir w
 
   test("AQE broadcast") {
     // The max value and number of values make it so that SUM will not overflow, so ANIS is good
-    doTestReplay("93[*]") { spark =>
+    doTestReplayForNode {
+      case p: GpuProjectExec if p.child.isInstanceOf[GpuBroadcastHashJoinExecBase] &&
+          p.child.children.exists(_.isInstanceOf[BroadcastQueryStageExec]) => true
+    } { spark =>
       spark.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "true")
 
       val df1 = spark.range(0, 1000, 1, 10)
@@ -175,7 +180,10 @@ class GpuLoreSuite extends SparkQueryCompareTestSuite with FunSuiteWithTempDir w
 
   test("AQE Exchange") {
     // The max value and number of values make it so that SUM will not overflow, so ANIS is good
-    doTestReplay("28[*]") { spark =>
+    doTestReplayForNode {
+      case agg: GpuHashAggregateExec
+          if agg.exists(_.isInstanceOf[ShuffleQueryStageExec]) => true
+    } { spark =>
       spark.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "true")
 
       spark.range(0, 1000, 1, 100)
@@ -337,7 +345,10 @@ class GpuLoreSuite extends SparkQueryCompareTestSuite with FunSuiteWithTempDir w
   }
 
   test("GpuShuffledSymmetricHashJoin with SerializedTableColumn") {
-    doTestReplay("56[*]") { spark =>
+    doTestReplayForNode {
+      case join: GpuShuffledSymmetricHashJoinExec
+          if join.children.exists(_.isInstanceOf[GpuCustomShuffleReaderExec]) => true
+    } { spark =>
       // Disable broadcast join, force hash join
       spark.conf.set(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key, "-1")
       spark.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "true")
@@ -353,7 +364,10 @@ class GpuLoreSuite extends SparkQueryCompareTestSuite with FunSuiteWithTempDir w
   }
 
   test("GpuShuffledSymmetricHashJoin with in Kudo mode") {
-    doTestReplay("56[*]") { spark =>
+    doTestReplayForNode {
+      case join: GpuShuffledSymmetricHashJoinExec
+          if join.children.exists(_.isInstanceOf[GpuCustomShuffleReaderExec]) => true
+    } { spark =>
       // Disable broadcast join, force hash join
       spark.conf.set(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key, "-1")
       spark.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "true")
@@ -567,6 +581,50 @@ class GpuLoreSuite extends SparkQueryCompareTestSuite with FunSuiteWithTempDir w
 
       val directDf = spark.read.parquet(parquetFile.toString)
       assert(directDf.columns.toSeq == expectedNames)
+    }
+  }
+
+  private def findLoreId(
+      plan: SparkPlan)(
+      matcher: PartialFunction[SparkPlan, Boolean]): String = {
+    val executedPlan = plan match {
+      case adaptive: AdaptiveSparkPlanExec => adaptive.executedPlan
+      case other => other
+    }
+    val finalPlan = executedPlan match {
+      case stage: QueryStageExec => stage.plan
+      case other => other
+    }
+    finalPlan.collectFirst {
+      case node if matcher.isDefinedAt(node) && matcher(node) => GpuLore.loreIdOf(node)
+    }.flatten.getOrElse(fail(s"Failed to find target node lore id in plan:\n$finalPlan"))
+  }
+
+  private def doTestReplayForNode(
+      matcher: PartialFunction[SparkPlan, Boolean])(
+      dfFunc: SparkSession => DataFrame): Unit = {
+    withGpuSparkSession { spark =>
+      val probeDf = dfFunc(spark)
+      val expectedLength = probeDf.collect().length
+      val loreId = findLoreId(probeDf.queryExecution.executedPlan)(matcher)
+
+      spark.conf.set(RapidsConf.LORE_DUMP_PATH.key, TEST_FILES_ROOT.getAbsolutePath)
+      spark.conf.set(RapidsConf.LORE_DUMP_IDS.key, s"$loreId[*]")
+      try {
+        val dumpDf = dfFunc(spark)
+        assert(dumpDf.collect().length == expectedLength)
+
+        val restoredResultLength = GpuColumnarToRowExec(GpuLore.restoreGpuExec(
+          new Path(s"${TEST_FILES_ROOT.getAbsolutePath}/loreId-$loreId"),
+          spark))
+          .executeCollect()
+          .length
+
+        assert(expectedLength == restoredResultLength)
+      } finally {
+        spark.conf.unset(RapidsConf.LORE_DUMP_IDS.key)
+        spark.conf.unset(RapidsConf.LORE_DUMP_PATH.key)
+      }
     }
   }
 
