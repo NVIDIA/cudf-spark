@@ -80,6 +80,113 @@ def test_cast_string_to_boolean_invalid_ansi_on(invalid_value):
         error_message="SparkRuntimeException")
 
 
+# Canonical signed NaN and unsigned case-insensitive NaN are valid in Spark for
+# both FLOAT and DOUBLE casts, while signed noncanonical spellings are rejected.
+# Include 32-byte parser window boundaries (NVIDIA/cudf-spark#17074,
+# NVIDIA/cudf-spark-jni#5535).
+_valid_float_nan_strings = [
+    'NaN',
+    '+NaN',
+    '-NaN',
+    'nan',
+    'naN',
+    'nAn',
+    'nAN',
+    'Nan',
+    'NAn',
+    'NAN',
+    ' +NaN ',
+    '\t-NaN\r\n',
+    ' ' * 30 + '+NaN',
+    ' ' * 31 + '-NaN',
+    ' ' * 32 + '+NaN',
+    ' ' * 29 + 'NaN' + ' ' * 33,
+    ' ' * 31 + 'nan' + ' ' * 33,
+    '+NaN' + ' ' * 33,
+    '-NaN' + ' ' * 33,
+    '1.5',
+    None,
+]
+
+_invalid_float_nan_strings = [
+    '+nan',
+    '-nan',
+    '+nAn',
+    '-naN',
+    '+NAN',
+    '-Nan',
+    '+NAn',
+    '-nAN',
+    '+ NaN',
+    '- NaN',
+    '++NaN',
+    '--NaN',
+    '+-NaN',
+    '+NaNf',
+    '-NaNd',
+    'NaNf',
+    'NaNd',
+    '+NaNx',
+    'NaNx',
+    ' ' * 30 + '-nan',
+    ' ' * 31 + '+nAn' + ' ' * 33,
+    ' ' * 28 + '+nAn' + ' ' * 33,
+    ' ' * 31 + '+NaNx',
+]
+
+_ansi_invalid_float_nan_strings = [
+    pytest.param('+nan', id='plus-nan'),
+    pytest.param('-nAn', id='minus-mixed-case'),
+    pytest.param('+ NaN', id='sign-space-nan'),
+    pytest.param('+NaNf', id='signed-nan-suffix'),
+    pytest.param(' ' * 31 + '+nAn' + ' ' * 33, id='window-boundary-mixed-case'),
+    pytest.param(' ' * 31 + '+NaNx', id='window-boundary-suffix'),
+]
+
+_cast_string_to_float_conf = {'spark.rapids.sql.castStringToFloat.enabled': 'true'}
+
+
+@validate_execs_in_gpu_plan('GpuProjectExec')
+def test_cast_string_to_float_nan_ansi_off():
+    values = _valid_float_nan_strings + _invalid_float_nan_strings
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: unary_op_df(
+            spark,
+            RepeatSeqGen(values, data_type=StringType()),
+            length=len(values)).selectExpr(
+                'a',
+                'CAST(a AS FLOAT) AS f',
+                'CAST(a AS DOUBLE) AS d'),
+        conf=copy_and_update(ansi_disabled_conf, _cast_string_to_float_conf))
+
+
+@validate_execs_in_gpu_plan('GpuProjectExec')
+def test_cast_string_to_float_nan_valid_ansi_on():
+    values = _valid_float_nan_strings
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: unary_op_df(
+            spark,
+            RepeatSeqGen(values, data_type=StringType()),
+            length=len(values)).selectExpr(
+                'a',
+                'CAST(a AS FLOAT) AS f',
+                'CAST(a AS DOUBLE) AS d'),
+        conf=copy_and_update(ansi_enabled_conf, _cast_string_to_float_conf))
+
+
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('to_type', ['FLOAT', 'DOUBLE'])
+@pytest.mark.parametrize('invalid_value', _ansi_invalid_float_nan_strings)
+def test_cast_string_to_float_nan_invalid_ansi_on(to_type, invalid_value):
+    assert_gpu_and_cpu_error(
+        lambda spark: unary_op_df(
+            spark,
+            RepeatSeqGen([invalid_value], data_type=StringType()),
+            length=1).selectExpr(f'CAST(a AS {to_type})').collect(),
+        conf=copy_and_update(ansi_enabled_conf, _cast_string_to_float_conf),
+        error_message='cannot be cast to ')
+
+
 _ansi_cast_corner_case_params = [
     pytest.param(BooleanGen(), StringType(), id='boolean-to-string'),
     pytest.param(
