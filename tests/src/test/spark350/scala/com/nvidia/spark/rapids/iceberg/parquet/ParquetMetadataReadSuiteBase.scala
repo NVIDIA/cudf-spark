@@ -37,9 +37,9 @@ import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream
 import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.iceberg.Schema
 import org.apache.iceberg.expressions.Expression
+import org.apache.iceberg.io.{InputFile, SeekableInputStream => IcebergSeekableInputStream}
 import org.apache.iceberg.parquet.GpuParquetIO
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
-import org.apache.iceberg.io.{InputFile, SeekableInputStream => IcebergSeekableInputStream}
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPageReadStore
 import org.apache.iceberg.shaded.org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.iceberg.shaded.org.apache.parquet.format.{FileMetaData => FormatFileMetaData, Util}
