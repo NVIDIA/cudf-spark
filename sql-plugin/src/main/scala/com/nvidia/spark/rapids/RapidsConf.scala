@@ -56,12 +56,34 @@ object RapidsConf extends Logging with RapidsConfEntries {
   }
 
   private lazy val registeredConfs = new ListBuffer[ConfEntry[_]]()
-  // The application already warned about legacy names. One SparkContext is active per JVM.
-  @volatile private var warnedAboutLegacyConfs = new WeakReference[SparkContext](null)
+
+  /** Settings that no longer have any effect. Setting one under either name logs a warning. */
+  private[rapids] val retiredConfKeys: Set[String] = Set(
+    "spark.cudf.memory.gpu.unspill.enabled",
+    "spark.cudf.sql.decimalOverflowGuarantees",
+    "spark.cudf.sql.hasExtendedYearValues")
+  private val retiredConfNames = retiredConfKeys.flatMap(k => Seq(k, CudfConfKeys.legacyKey(k)))
+
+  /**
+   * Configuration warnings the application already logged: the deprecated namespace once, and
+   * each shadowed or retired name once. One SparkContext is active per JVM.
+   */
+  private case class LoggedConfWarnings(
+      sparkContext: WeakReference[SparkContext],
+      legacyNamespace: Boolean,
+      names: Set[String])
+
+  @volatile private var loggedConfWarnings =
+    LoggedConfWarnings(new WeakReference[SparkContext](null), legacyNamespace = false,
+      Set.empty)
 
   private def register(entry: ConfEntry[_]): Unit = {
     registeredConfs += entry
   }
+
+  /** Every documented configuration, including the private module's. */
+  private[rapids] def documentedConfs: Seq[ConfEntry[_]] =
+    registeredConfs.toList ++ RapidsPrivateUtil.getPrivateConfigs()
 
   def conf(key: String): ConfBuilder = {
     new ConfBuilder(key, register)
@@ -80,30 +102,55 @@ object RapidsConf extends Logging with RapidsConfEntries {
 
   def contains(conf: SQLConf, key: String): Boolean = getOption(conf, key).isDefined
 
-  private[rapids] def warnIfLegacyConfs(
+  private[rapids] def warnAboutConfs(
       sparkContext: SparkContext,
       keys: Iterable[String]): Unit = {
-    if (warnedAboutLegacyConfs.get() ne sparkContext) {
-      val legacyKeys = keys.filter(CudfConfKeys.isLegacy)
-      if (legacyKeys.nonEmpty) {
+    val retiredKeys = keys.filter(retiredConfNames.contains)
+    val legacyKeys = keys.filter(key => CudfConfKeys.isLegacy(key) && !retiredConfNames(key))
+    if (legacyKeys.nonEmpty || retiredKeys.nonEmpty) {
+      val keySet = keys.toSet
+      val shadowedKeys = legacyKeys.filter(key => keySet(CudfConfKeys.canonicalKey(key)))
+      val names = (shadowedKeys ++ retiredKeys).toSet
+      def isLogged(logged: LoggedConfWarnings): Boolean =
+        (logged.sparkContext.get() eq sparkContext) &&
+          (logged.legacyNamespace || legacyKeys.isEmpty) &&
+          names.subsetOf(logged.names)
+      if (!isLogged(loggedConfWarnings)) {
         synchronized {
-          if (warnedAboutLegacyConfs.get() ne sparkContext) {
-            warnedAboutLegacyConfs = new WeakReference(sparkContext)
-            val replacements = legacyKeys.toSeq.sorted
-              .map(key => s"$key -> ${CudfConfKeys.canonicalKey(key)}")
-              .mkString(", ")
-            logWarning("The spark.rapids.* configuration namespace is deprecated. " +
-              "Use the corresponding spark.cudf.* names instead. " +
-              s"Detected: $replacements")
+          val logged = loggedConfWarnings
+          if (!isLogged(logged)) {
+            val sameApp = logged.sparkContext.get() eq sparkContext
+            val legacyNamespaceLogged = sameApp && logged.legacyNamespace
+            val loggedNames = if (sameApp) logged.names else Set.empty[String]
+            if (!legacyNamespaceLogged && legacyKeys.nonEmpty) {
+              val replacements = legacyKeys.toSeq.sorted
+                .map(key => s"$key -> ${CudfConfKeys.canonicalKey(key)}")
+                .mkString(", ")
+              logWarning("The spark.rapids.* configuration namespace is deprecated. " +
+                "Use the corresponding spark.cudf.* names instead. " +
+                s"Detected: $replacements")
+            }
+            val newShadowedKeys = shadowedKeys.filterNot(loggedNames).toSeq.sorted
+            if (newShadowedKeys.nonEmpty) {
+              logWarning("These spark.rapids.* settings are ignored because their spark.cudf.* " +
+                s"names are also set: ${newShadowedKeys.mkString(", ")}")
+            }
+            val newRetiredKeys = retiredKeys.filterNot(loggedNames).toSeq.sorted
+            if (newRetiredKeys.nonEmpty) {
+              logWarning("These settings no longer have any effect and are ignored: " +
+                newRetiredKeys.mkString(", "))
+            }
+            loggedConfWarnings = LoggedConfWarnings(new WeakReference(sparkContext),
+              legacyNamespaceLogged || legacyKeys.nonEmpty, loggedNames ++ names)
           }
         }
       }
     }
   }
 
-  private[rapids] def warnIfLegacyConfs(keys: Iterable[String]): Unit = {
+  private[rapids] def warnAboutConfs(keys: Iterable[String]): Unit = {
     SparkSession.getActiveSession.foreach { session =>
-      warnIfLegacyConfs(session.sparkContext, keys)
+      warnAboutConfs(session.sparkContext, keys)
     }
   }
 
@@ -399,7 +446,7 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   import ConfHelper._
   import RapidsConf._
 
-  warnIfLegacyConfs(rawConf.keys)
+  warnAboutConfs(rawConf.keys)
 
   private val conf = rawConf
 
@@ -631,10 +678,6 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val partialFileBufferMemoryThreshold: Double = get(PARTIAL_FILE_BUFFER_MEMORY_THRESHOLD)
 
-  lazy val isUnspillEnabled: Boolean = get(UNSPILL)
-
-  lazy val needDecimalGuarantees: Boolean = get(NEED_DECIMAL_OVERFLOW_GUARANTEES)
-
   lazy val gpuTargetBatchSizeBytes: Long = get(GPU_BATCH_SIZE_BYTES)
 
   lazy val historyMetricsProvider: String = get(HISTORY_METRICS_PROVIDER)
@@ -755,8 +798,6 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   lazy val isFloatFormatNumberEnabled: Boolean = get(ENABLE_FLOAT_FORMAT_NUMBER)
 
   lazy val isCastStringToTimestampEnabled: Boolean = get(ENABLE_CAST_STRING_TO_TIMESTAMP)
-
-  lazy val hasExtendedYearValues: Boolean = get(HAS_EXTENDED_YEAR_VALUES)
 
   lazy val isCastStringToFloatEnabled: Boolean = get(ENABLE_CAST_STRING_TO_FLOAT)
 
@@ -1001,11 +1042,7 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val shuffleMaxClientThreads: Int = get(SHUFFLE_MAX_CLIENT_THREADS)
 
-  lazy val shuffleMaxClientTasks: Int = get(SHUFFLE_MAX_CLIENT_TASKS)
-
   lazy val shuffleClientThreadKeepAliveTime: Int = get(SHUFFLE_CLIENT_THREAD_KEEPALIVE)
-
-  lazy val shuffleMaxServerTasks: Int = get(SHUFFLE_MAX_SERVER_TASKS)
 
   lazy val shuffleMaxMetadataSize: Long = get(SHUFFLE_MAX_METADATA_SIZE)
 

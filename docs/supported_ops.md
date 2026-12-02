@@ -24654,8 +24654,8 @@ and the accelerator produces the same result.
 <td>S</td>
 <td>S</td>
 <td>S</td>
-<td><em>PS<br/>Only 4 digit year parsing is available. To enable parsing anyways set spark.cudf.sql.hasExtendedYearValues to false.</em></td>
-<td><em>PS<br/>Only 4 digit year parsing is available. To enable parsing anyways set spark.cudf.sql.hasExtendedYearValues to false.;<br/>UTC is only supported TZ for TIMESTAMP</em></td>
+<td>S</td>
+<td><em>PS<br/>UTC is only supported TZ for TIMESTAMP</em></td>
 <td>S</td>
 <td>S</td>
 <td> </td>

@@ -197,7 +197,6 @@ object RapidsSQLTestsBaseTrait extends Logging {
       .set("spark.rapids.sql.exec.CollectLimitExec", "true")
       .set("spark.rapids.sql.exec.FlatMapCoGroupsInPandasExec", "true")
       .set("spark.rapids.sql.exec.WindowInPandasExec", "true")
-      .set("spark.rapids.sql.hasExtendedYearValues", "false")
       .setAppName("rapids spark plugin running Vanilla Spark UT")
 
     Seq("allocFraction", "maxAllocFraction", "minAllocFraction").foreach { key =>

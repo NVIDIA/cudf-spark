@@ -351,14 +351,6 @@ private[rapids] trait RapidsConfEntries extends RapidsConfSqlEntries {
     .integerConf
     .createWithDefault(50)
 
-  val SHUFFLE_MAX_CLIENT_TASKS = conf("spark.cudf.shuffle.maxClientTasks")
-    .doc("The maximum number of tasks shuffle clients will queue before adding threads " +
-      s"(up to spark.cudf.shuffle.maxClientThreads), or slowing down the transport")
-    .internal()
-    .startupOnly()
-    .integerConf
-    .createWithDefault(100)
-
   val SHUFFLE_CLIENT_THREAD_KEEPALIVE = conf("spark.cudf.shuffle.clientThreadKeepAlive")
     .doc("The number of seconds that the ThreadPoolExecutor will allow an idle client " +
       "shuffle thread to stay alive, before reclaiming.")
@@ -366,13 +358,6 @@ private[rapids] trait RapidsConfEntries extends RapidsConfSqlEntries {
     .startupOnly()
     .integerConf
     .createWithDefault(30)
-
-  val SHUFFLE_MAX_SERVER_TASKS = conf("spark.cudf.shuffle.maxServerTasks")
-    .doc("The maximum number of tasks the shuffle server will queue up for its thread")
-    .internal()
-    .startupOnly()
-    .integerConf
-    .createWithDefault(1000)
 
   val SHUFFLE_MAX_METADATA_SIZE = conf("spark.cudf.shuffle.maxMetadataSize")
     .doc("The maximum size of a metadata message that the shuffle plugin will keep in its " +

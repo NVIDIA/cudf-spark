@@ -534,7 +534,7 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
   override def init(
     sc: SparkContext, pluginContext: PluginContext): java.util.Map[String, String] = {
     val sparkConf = pluginContext.conf
-    RapidsConf.warnIfLegacyConfs(sc, sparkConf.getAll.map(_._1))
+    RapidsConf.warnAboutConfs(sc, sparkConf.getAll.map(_._1))
     RapidsPluginUtils.fixupConfigsOnDriver(sparkConf)
     val conf = new RapidsConf(sparkConf)
     RapidsPluginUtils.detectMultipleJars(conf)

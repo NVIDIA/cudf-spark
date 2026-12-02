@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids
 import java.util.LinkedHashMap
 
 import scala.collection.JavaConverters._
+import scala.util.Try
 
 import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 import org.scalatest.funsuite.AnyFunSuite
@@ -55,7 +56,7 @@ class CudfConfKeysSuite extends AnyFunSuite {
 
     val messages = LogCaptureUtils.captureLogsFrom(Seq(
       "com.nvidia.spark.rapids.RapidsConf")) {
-      RapidsConf.warnIfLegacyConfs(mock[SparkContext], Seq(foreign))
+      RapidsConf.warnAboutConfs(mock[SparkContext], Seq(foreign))
     }
     assert(!messages.exists(_.contains("configuration namespace is deprecated")))
   }
@@ -170,9 +171,9 @@ class CudfConfKeysSuite extends AnyFunSuite {
     val sparkContext = mock[SparkContext]
     val messages = LogCaptureUtils.captureLogsFrom(Seq(
       "com.nvidia.spark.rapids.RapidsConf")) {
-      RapidsConf.warnIfLegacyConfs(sparkContext,
+      RapidsConf.warnAboutConfs(sparkContext,
         Seq(legacySqlEnabled, "spark.rapids.memory.gpu.allocFraction"))
-      RapidsConf.warnIfLegacyConfs(sparkContext,
+      RapidsConf.warnAboutConfs(sparkContext,
         Seq("spark.rapids.shuffle.mode"))
     }
 
@@ -180,5 +181,68 @@ class CudfConfKeysSuite extends AnyFunSuite {
     assert(warnings.length === 1)
     assert(warnings.head.contains(s"$legacySqlEnabled -> $canonicalSqlEnabled"))
     assert(!warnings.head.contains("false"))
+  }
+
+  test("legacy names shadowed by canonical names are reported once each") {
+    val sparkContext = mock[SparkContext]
+    val canonicalExplain = RapidsConf.EXPLAIN.key
+    val legacyExplain = RapidsConf.EXPLAIN.legacyKey
+    val messages = LogCaptureUtils.captureLogsFrom(Seq(
+      "com.nvidia.spark.rapids.RapidsConf")) {
+      RapidsConf.warnAboutConfs(sparkContext, Seq(legacySqlEnabled))
+      // Set later, as a notebook's spark.conf.set would, after the deprecation warning
+      RapidsConf.warnAboutConfs(sparkContext,
+        Seq(legacySqlEnabled, canonicalExplain, legacyExplain))
+      RapidsConf.warnAboutConfs(sparkContext, Seq(canonicalExplain, legacyExplain))
+    }
+
+    assert(messages.count(_.contains("configuration namespace is deprecated")) === 1)
+    val shadowed = messages.filter(_.contains("names are also set"))
+    assert(shadowed.length === 1)
+    assert(shadowed.head.contains(s"names are also set: $legacyExplain"))
+    assert(!shadowed.head.contains(legacySqlEnabled))
+  }
+
+  test("retired settings are reported once per name") {
+    val sparkContext = mock[SparkContext]
+    val retired = "spark.cudf.sql.hasExtendedYearValues"
+    val legacyRetired = CudfConfKeys.legacyKey(retired)
+    assert(RapidsConf.retiredConfKeys.contains(retired))
+    assert(!RapidsConf.documentedConfs.exists(entry =>
+      RapidsConf.retiredConfKeys.contains(entry.key)))
+    val messages = LogCaptureUtils.captureLogsFrom(Seq(
+      "com.nvidia.spark.rapids.RapidsConf")) {
+      RapidsConf.warnAboutConfs(sparkContext, Seq(legacyRetired))
+      RapidsConf.warnAboutConfs(sparkContext, Seq(legacyRetired))
+      RapidsConf.warnAboutConfs(sparkContext, Seq(retired))
+    }
+
+    val warnings = messages.filter(_.contains("no longer have any effect"))
+    assert(warnings.length === 2)
+    assert(warnings(0).contains(legacyRetired))
+    assert(warnings(1).contains(retired))
+    assert(!messages.exists(_.contains("configuration namespace is deprecated")))
+  }
+
+  test("the private module's resolver copy agrees with this resolver") {
+    // The private module keeps its own copy, which premerge builds against as a snapshot
+    val privateKeys: Try[Class[_]] =
+      Try(Class.forName("com.nvidia.spark.rapids.internal.CudfConfKeys"))
+    assume(privateKeys.isSuccess, "the private module has no resolver copy")
+    def call(method: String, key: String): AnyRef =
+      privateKeys.get.getMethod(method, classOf[String]).invoke(null, key)
+
+    val documented = RapidsConf.documentedConfs.map(_.key)
+    val edgeCases = Seq("", "spark.app.name", "spark.rapids.", "spark.cudf.",
+      "spark.rapidsx.sql.enabled", "other.spark.rapids.sql.enabled", "spark.rapids.ml",
+      "spark.rapids.ml.", "spark.rapids.ml.uvm.enabled", "spark.cudf.ml.uvm.enabled",
+      "spark.rapids.sql.exec.ProjectExec", "spark.cudf.sql.optimizer.gpu.exec.CustomExec")
+    val keys = documented.flatMap(key => Seq(key, CudfConfKeys.legacyKey(key))) ++ edgeCases
+    keys.foreach { key =>
+      assert(call("isCanonical", key) === CudfConfKeys.isCanonical(key), key)
+      assert(call("isLegacy", key) === CudfConfKeys.isLegacy(key), key)
+      assert(call("canonicalKey", key) === CudfConfKeys.canonicalKey(key), key)
+      assert(call("legacyKey", key) === CudfConfKeys.legacyKey(key), key)
+    }
   }
 }

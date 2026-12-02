@@ -138,12 +138,6 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .booleanConf
     .createWithDefault(true)
 
-  val NEED_DECIMAL_OVERFLOW_GUARANTEES = conf("spark.cudf.sql.decimalOverflowGuarantees")
-      .doc("FOR TESTING ONLY. DO NOT USE IN PRODUCTION. Please see the decimal section of " +
-          "the compatibility documents for more information on this config.")
-      .booleanConf
-      .createWithDefault(true)
-
   val ENABLE_WINDOW_COLLECT_LIST = conf("spark.cudf.sql.window.collectList.enabled")
       .doc("The output size of collect list for a window operation is proportional to " +
           "the window size squared. The current GPU implementation does not handle this well " +
@@ -249,16 +243,6 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .doc("When set to false, this disables casting from string to timestamp on the GPU.")
     .booleanConf
     .createWithDefault(true)
-
-  val HAS_EXTENDED_YEAR_VALUES = conf("spark.cudf.sql.hasExtendedYearValues")
-      .doc("Spark 3.2.0+ extended parsing of years in dates and " +
-          "timestamps to support the full range of possible values. Prior " +
-          "to this it was limited to a positive 4 digit year. The Accelerator does not " +
-          "support the extended range yet. This config indicates if your data includes " +
-          "this extended range or not, or if you don't care about getting the correct " +
-          "values on values with the extended range.")
-      .booleanConf
-      .createWithDefault(true)
 
   val ENABLE_INNER_JOIN = conf("spark.cudf.sql.join.inner.enabled")
       .doc("When set to true inner joins are enabled on the GPU")

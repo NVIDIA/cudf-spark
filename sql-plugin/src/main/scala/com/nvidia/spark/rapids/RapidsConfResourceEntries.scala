@@ -353,15 +353,6 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
       "The memory threshold must be in the range (0.0, 1.0]")
     .createWithDefault(0.5)
 
-  val UNSPILL = conf("spark.cudf.memory.gpu.unspill.enabled")
-    .doc("When a spilled GPU buffer is needed again, should it be unspilled, or only copied " +
-        "back into GPU memory temporarily. Unspilling may be useful for GPU buffers that are " +
-        "needed frequently, for example, broadcast variables; however, it may also increase GPU " +
-        "memory usage")
-    .startupOnly()
-    .booleanConf
-    .createWithDefault(false)
-
   val RMM_POOL = conf("spark.cudf.memory.gpu.pool")
     .doc("Select the RMM pooling allocator to use. Valid values are \"DEFAULT\", \"ARENA\", " +
       "\"ASYNC\", and \"NONE\". With \"DEFAULT\", the RMM pool allocator is used; with " +
