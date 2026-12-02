@@ -21,8 +21,8 @@ from asserts import *
 from conftest import is_not_utc, is_supported_time_zone, is_dataproc_serverless_runtime
 from data_gen import *
 from spark_session import *
-from marks import (allow_non_gpu, approximate_float, disable_ansi_mode, tz_sensitive_test,
-                   validate_execs_in_gpu_plan)
+from marks import (allow_non_gpu, approximate_float, disable_ansi_mode, ignore_order,
+                   tz_sensitive_test, validate_execs_in_gpu_plan)
 from pyspark.sql.types import *
 from spark_init_internal import spark_version
 from datetime import date, datetime, timedelta
@@ -576,14 +576,47 @@ def test_cast_floating_point_to_decimal_nested_type_cpu_bridge(shape):
 
 @allow_non_gpu('Cast')
 @validate_execs_in_gpu_plan('GpuProjectExec')
-def test_cast_string_to_decimal_zero_precision_cpu_bridge():
+@pytest.mark.parametrize('source_type, target_type, values', [
+    pytest.param(StringType(), DecimalType(0, 0), ['0', '0.1', '1', 'bad', None], id='string'),
+    pytest.param(IntegerType(), DecimalType(0, 0), [1, 0, -1, None], id='int'),
+    pytest.param(BooleanType(), DecimalType(0, 0), [True, False, None], id='boolean'),
+    pytest.param(ArrayType(IntegerType()), ArrayType(DecimalType(0, 0)),
+                 [[1, 0, -1, None], None], id='int-array')
+])
+def test_cast_to_zero_precision_decimal_cpu_bridge(source_type, target_type, values):
     conf = copy_and_update(ansi_disabled_conf, {
         'spark.rapids.sql.expression.cpuBridge.enabled': True
     })
+    schema = StructType([StructField('a', source_type)])
     assert_gpu_fallback_collect(
-        lambda spark: spark.createDataFrame([('0',), ('0.1',), ('1',), ('bad',), (None,)],
-            'a string').select(f.col('a').cast(DecimalType(0, 0))),
+        lambda spark: spark.createDataFrame([(value,) for value in values], schema)
+            .select(f.col('a').cast(target_type)),
         'Cast', conf=conf)
+
+
+@allow_non_gpu(any=True)
+@ignore_order(local=True)
+@pytest.mark.parametrize('shape', ['scalar', 'array'])
+@pytest.mark.parametrize('aqe_enabled', [False, True], ids=['aqe-off', 'aqe-on'])
+def test_cast_decimal_to_zero_precision_decimal_cpu_plan(shape, aqe_enabled):
+    source, target, wrap = _nested_decimal_cast_types(shape, DecimalType(3, 1), DecimalType(0, 0))
+    # A GPU filter would change the representation of the input zeros before Spark casts them.
+    values = [(0, wrap(Decimal('0.0'))), (1, wrap(Decimal('0.1'))), (2, wrap(Decimal('1.0')))]
+    schema = StructType([StructField('id', IntegerType()), StructField('a', source)])
+    conf = copy_and_update(ansi_disabled_conf, {
+        'spark.rapids.sql.expression.cpuBridge.enabled': True,
+        'spark.sql.adaptive.enabled': aqe_enabled
+    })
+
+    def do_cast(spark):
+        # Put the shuffle after the cast so it exercises AQE without changing the cast inputs.
+        return (spark.createDataFrame(values, schema).where(f.col('id') < 2)
+            .select(f.col('a').cast(target)).repartition(1))
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_cast, exist_classes='FilterExec,ProjectExec',
+        non_exist_classes='GpuFilterExec,GpuProjectExec,GpuShuffleExchangeExec',
+        conf=conf, require_non_empty=True)
 
 
 @validate_execs_in_gpu_plan('GpuProjectExec')

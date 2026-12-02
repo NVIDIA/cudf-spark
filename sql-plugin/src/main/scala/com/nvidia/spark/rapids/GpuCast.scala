@@ -127,19 +127,19 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
     case _ => true
   }
 
-  private def areGpuNativeToDecimalTypesSupported(
+  private def decimalCastTargetsSatisfy(
       fromType: DataType,
-      toType: DataType): Boolean = (fromType, toType) match {
-    case (StringType | FloatType | DoubleType, to: DecimalType) =>
-      GpuCast.isNativeDecimalTargetSupported(to)
+      toType: DataType)(
+      check: (DataType, DecimalType) => Boolean): Boolean = (fromType, toType) match {
+    case (_, to: DecimalType) => check(fromType, to)
     case (ArrayType(from, _), ArrayType(to, _)) =>
-      areGpuNativeToDecimalTypesSupported(from, to)
+      decimalCastTargetsSatisfy(from, to)(check)
     case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
-      areGpuNativeToDecimalTypesSupported(fromKey, toKey) &&
-          areGpuNativeToDecimalTypesSupported(fromValue, toValue)
+      decimalCastTargetsSatisfy(fromKey, toKey)(check) &&
+          decimalCastTargetsSatisfy(fromValue, toValue)(check)
     case (from: StructType, to: StructType) =>
       from.zip(to).forall { case (fromField, toField) =>
-        areGpuNativeToDecimalTypesSupported(fromField.dataType, toField.dataType)
+        decimalCastTargetsSatisfy(fromField.dataType, toField.dataType)(check)
       }
     case _ => true
   }
@@ -150,13 +150,27 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
     areGpuDecimalScalesSupported(fromType) &&
         areGpuDecimalScalesSupported(toType) &&
         areGpuDecimalScaleChangesSupported(fromType, toType) &&
-        areGpuNativeToDecimalTypesSupported(fromType, toType)
+        decimalCastTargetsSatisfy(fromType, toType) {
+          case (StringType | FloatType | DoubleType, to) =>
+            GpuCast.isNativeDecimalTargetSupported(to)
+          case (_, to) => to.precision > 0
+        }
   }
+
+  // Spark can return different results for compact and BigDecimal-backed inputs when
+  // casting to precision zero. GPU-to-row conversions, including the bridge, can change
+  // the input's representation, so let Spark run the input plan as well as the cast.
+  private[rapids] lazy val requiresCpuDecimalInputs: Boolean =
+    !decimalCastTargetsSatisfy(fromType, toType) {
+      case (_: DecimalType, to) => to.precision > 0
+      case _ => true
+    }
 
   override def isBridgeCompatible: Boolean = {
     super.isBridgeCompatible &&
         areGpuDecimalScalesSupported(fromType) &&
-        areGpuDecimalScalesSupported(toType)
+        areGpuDecimalScalesSupported(toType) &&
+        !requiresCpuDecimalInputs
   }
 
   override def isTimeZoneSupported: Boolean = {
