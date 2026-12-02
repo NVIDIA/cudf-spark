@@ -16,10 +16,11 @@
       "paths": ["**"],
       "jobs": ["gpu-test"],
       "shard_overrides": {
-        "array_test.py": 1,
         "conditionals_test.py": 2,
+        "csv_test.py": 1,
         "hash_aggregate_test.py": 2,
-        "parquet_test.py": 2
+        "parquet_test.py": 2,
+        "udf_test.py": 1
       },
       "groups": [
         {"group": "it-212-1", "scala": "2.12", "shim": "330", "shard": 1},

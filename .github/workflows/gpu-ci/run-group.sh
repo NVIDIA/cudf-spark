@@ -138,7 +138,7 @@ run_selected_suites() {
     shift
     set -- "$@" "-Dcuda.version=$CLASSIFIER"
     mvn "$@" -U -am clean install -DskipTests
-    mvn "$@" test "-Dsuites=$suites"
+    mvn "$@" test "-Dsuites=$suites" -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
   ' bash "$suite_csv" -B -f "$project/pom.xml" -pl tests -Dbuildver="$SPARK_SHIM" \
     -Drat.skip=true -Dmaven.scaladoc.skip -Dmaven.scalastyle.skip=true \
     -Dmaven.wagon.http.retryHandler.count=3
