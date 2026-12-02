@@ -22,6 +22,7 @@ package org.apache.spark.sql.rapids
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, FilterInputStream, InputStream, IOException}
 import java.nio.ByteBuffer
 import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 
 import ai.rapids.cudf.{HostColumnVector, HostMemoryBuffer}
 import ai.rapids.cudf.JCudfSerialization.SerializedTableHeader
@@ -107,7 +108,8 @@ class RapidsShuffleThreadedReaderSuite
       maxBytesInFlight: Long = 1024 * 1024,
       useNonEmptyBatches: Boolean = false,
       forceInitialAdmissionFailure: Boolean = false,
-      corruptFirstHeader: Boolean = false): Unit = {
+      corruptFirstHeader: Boolean = false,
+      verifySubmissionLimit: Boolean = false): Unit = {
     // SparkSessionHolder applies SQL settings, while the fetcher reads SparkEnv.conf.
     SparkSessionHolder.withSparkSession(new SparkConf(false), _ => {
       val conf = SparkEnv.get.conf
@@ -172,11 +174,13 @@ class RapidsShuffleThreadedReaderSuite
         // Setup the mocked BlockManager to return RecordingManagedBuffers.
         val localBlockManagerId = BlockManagerId("test-client", "test-client", 1)
         when(blockManager.blockManagerId).thenReturn(localBlockManagerId)
+        val fetchedStreams = new AtomicInteger()
         val buffers = (0 until numMaps).map { mapId =>
           // Create a ManagedBuffer with the shuffle data.
           val nioBuffer = new NioManagedBuffer(ByteBuffer.wrap(byteOutputStream.toByteArray))
           val managedBuffer = new RecordingManagedBuffer(nioBuffer, injectError) {
             override def createInputStream(): InputStream = {
+              fetchedStreams.incrementAndGet()
               val raw = super.createInputStream()
               if (!forceInitialAdmissionFailure) {
                 raw
@@ -320,9 +324,21 @@ class RapidsShuffleThreadedReaderSuite
               assert(completion.getMessage.contains(failure.getClass.getName))
           }
         } else {
-          val results = shuffleReader.read().toArray
+          val iter = shuffleReader.read()
+          val first = iter.next()
+          val second = iter.next()
+          val fetchedAfterSecond = fetchedStreams.get()
+          val results = Array(first, second) ++ iter.toArray
           try {
             assert(results.length === keyValuePairsPerMap * numMaps)
+            if (verifySubmissionLimit) {
+              // Each next() reaps one future and can refill that one slot.
+              // After two calls, at most the pool size plus two blocks are fetched.
+              // Multiple batches per block ensure
+              // the first completed worker has queued output without needing more work.
+              assert(fetchedAfterSecond <= numReaderThreads + 2,
+                s"Fetched $fetchedAfterSecond blocks with $numReaderThreads reader threads")
+            }
           } finally {
             results.foreach { result =>
               result.asInstanceOf[Product2[Any, Any]]._2 match {
@@ -355,6 +371,10 @@ class RapidsShuffleThreadedReaderSuite
         }
       }
     })
+  }
+
+  test("multi-batch blocks respect the reader submission limit") {
+    runShuffleRead(numReaderThreads = 2, verifySubmissionLimit = true)
   }
 
   test("worker first-header corruption registers the task fetch failure") {

@@ -1658,7 +1658,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       // ready results.
       if (pendingIts.nonEmpty) {
         var continue = true
-        while(pendingIts.nonEmpty && continue) {
+        while (pendingIts.nonEmpty && continue && futures.size < numReaderThreads) {
           val blockState = pendingIts.head
           // check if we can handle the head batch now
           val nextBatchSize = blockState.getNextBatchSize
@@ -1673,7 +1673,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           }
         }
       } else {
-        if (fetcherIterator.hasNext) {
+        if (futures.size < numReaderThreads && fetcherIterator.hasNext) {
           NvtxRegistry.QUEUE_FETCHED {
             // `resultCount` is exposed from the fetcher iterator and if non-zero,
             // it means that there are pending results that need to be handled.
@@ -1688,8 +1688,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             // onto our queue until the results in the fetcher iterator
             // are all dequeued (the ones that were completed up until now).
             var readBlockedTime = 0L
-            var didFit = true
-            while (amountToDrain > 0 && fetcherIterator.hasNext && didFit) {
+            while (amountToDrain > 0 && futures.size < numReaderThreads &&
+                fetcherIterator.hasNext) {
               amountToDrain -= 1
               // fetch block time accounts for time spent waiting for streams.next()
               val readBlockedStart = System.nanoTime()
@@ -1703,8 +1703,6 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
               val batchIter = serializerInstance.deserializeStream(inputStream)
                 .asKeyValueIterator.asInstanceOf[BaseSerializedTableIterator]
               initializeTask(blockId, batchIter, inputStream)
-              // Bound the blocks whose codecs may be created concurrently by the reader pool.
-              didFit = futures.size < numReaderThreads
             }
             // keep track of the overall metric which includes blocked time
             val fetchTime = System.nanoTime() - fetchTimeStart
