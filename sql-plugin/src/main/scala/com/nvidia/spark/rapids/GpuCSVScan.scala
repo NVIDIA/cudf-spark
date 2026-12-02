@@ -29,6 +29,7 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.{CastStrings, GpuSplitAndRetryOOM}
 import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, ShimFilePartitionReaderFactory}
+import com.univocity.parsers.csv.UnescapedQuoteHandling
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 
@@ -178,10 +179,22 @@ object GpuCSVScan extends Logging {
         s"${supportedCharsets().mkString("[", ", ", "]")} encoded data")
     }
 
-    // TODO parsedOptions.ignoreLeadingWhiteSpaceInRead cudf always does this, but not for strings
-    // TODO parsedOptions.ignoreTrailingWhiteSpaceInRead cudf always does this, but not for strings
-    // TODO parsedOptions.multiLine cudf always does this, but it is not the default and it is not
-    //  consistent
+    if (parsedOptions.ignoreLeadingWhiteSpaceInRead) {
+      meta.willNotWorkOnGpu("GpuCSVScan does not support ignoreLeadingWhiteSpace")
+    }
+
+    if (parsedOptions.ignoreTrailingWhiteSpaceInRead) {
+      meta.willNotWorkOnGpu("GpuCSVScan does not support ignoreTrailingWhiteSpace")
+    }
+
+    if (parsedOptions.multiLine) {
+      meta.willNotWorkOnGpu("GpuCSVScan does not support multiLine")
+    }
+
+    if (parsedOptions.unescapedQuoteHandling != UnescapedQuoteHandling.STOP_AT_DELIMITER) {
+      meta.willNotWorkOnGpu("GpuCSVScan does not support unescapedQuoteHandling=" +
+        parsedOptions.unescapedQuoteHandling)
+    }
 
     if (parsedOptions.lineSeparator.getOrElse("\n") != "\n") {
       meta.willNotWorkOnGpu("GpuCSVScan only supports \"\\n\" as a line separator")
@@ -241,15 +254,6 @@ object GpuCSVScan extends Logging {
       if (!supportsCorrectedDateParsing(parsedOptions)) {
         GpuTextBasedDateUtils.tagCudfFormat(meta,
           GpuCsvUtils.dateFormatInRead(parsedOptions), parseString = true)
-      }
-
-      if (supportsCorrectedDateParsing(parsedOptions) &&
-          (parsedOptions.ignoreLeadingWhiteSpaceInRead ||
-            parsedOptions.ignoreTrailingWhiteSpaceInRead)) {
-        // Univocity trims only unquoted fields. cuDF returns the same string for quoted
-        // and unquoted whitespace, so the date parser cannot recover that distinction.
-        meta.willNotWorkOnGpu("GPU CSV date parsing does not support " +
-          "ignoreLeadingWhiteSpace or ignoreTrailingWhiteSpace")
       }
 
       // For date type, whether the timezone needs to be checked depends on the time parser policy.
@@ -483,17 +487,13 @@ abstract class CSVPartitionReaderBase[BUFF <: LineBufferer, FACT <: LineBufferer
    * CSV supports "true" and "false" (case-insensitive) as valid boolean values.
    */
   override def castStringToBool(input: ColumnVector): ColumnVector = {
-    val lowerStripped = withResource(input.strip()) {
-      _.lower()
-    }
-
-    val (isTrue, isValidBool) = withResource(lowerStripped) { _ =>
+    val (isTrue, isValidBool) = withResource(input.lower()) { lower =>
       val isTrueRes = withResource(Scalar.fromString(true.toString)) {
-        lowerStripped.equalTo
+        lower.equalTo
       }
       val isValidBoolRes = closeOnExcept(isTrueRes) { _ =>
         withResource(ColumnVector.fromStrings(true.toString, false.toString)) {
-          lowerStripped.contains
+          lower.contains
         }
       }
       (isTrueRes, isValidBoolRes)
@@ -510,7 +510,7 @@ abstract class CSVPartitionReaderBase[BUFF <: LineBufferer, FACT <: LineBufferer
       withResource(Scalar.fromString(",")) { groupingSeparator =>
         withResource(Scalar.fromString("")) { emptyString =>
           withResource(input.stringReplace(groupingSeparator, emptyString)) { withoutGrouping =>
-            CastStrings.toDecimal(withoutGrouping, false, dt.precision, -dt.scale)
+            CastStrings.toDecimal(withoutGrouping, false, false, dt.precision, -dt.scale)
           }
         }
       }
@@ -688,10 +688,7 @@ class CSVPartitionReader(
     LineBuffererFactory[HostLineBufferer]](conf, partFile,
     dataSchema, readDataSchema, parsedOptions, maxRowsPerChunk,
     maxBytesPerChunk, execMetrics,
-    // In multiLine mode, empty lines within quoted fields are
-    // legitimate data and must not be filtered out.
-    if (parsedOptions.multiLine) HostLineBuffererFactory
-    else new FilterCsvEmptyHostLineBuffererFactory(parsedOptions, dataSchema.length,
+    new FilterCsvEmptyHostLineBuffererFactory(parsedOptions, dataSchema.length,
       partFile.start == 0 && parsedOptions.headerFlag)) {
 
   private var headerPending = partFile.start == 0 && parsedOptions.headerFlag
@@ -703,22 +700,16 @@ class CSVPartitionReader(
       cudfReadDataSchema: Schema,
       isFirstChunk: Boolean,
       decodeTime: GpuMetric): Iterator[Table] = {
-    if (parsedOptions.multiLine) {
-      // Physical newlines are not record boundaries for multiline CSV.
-      super.readToTables(dataBufferer, cudfDataSchema, readDataSchema, cudfReadDataSchema,
-        isFirstChunk, decodeTime)
-    } else {
-      val hasHeader = headerPending
-      if (headerPending && CSVPartitionReader.headerStart(dataBufferer.getBuffer,
-          dataBufferer.getLength, parsedOptions.comment.toByte) < dataBufferer.getLength) {
-        // A header-only chunk consumes the header, but a comment-only chunk does not.
-        headerPending = false
-      }
-      CSVPartitionReader.readToTables(dataBufferer, cudfDataSchema, decodeTime,
-        hasHeader => buildCsvOptions(parsedOptions, readDataSchema, hasHeader).build(),
-        hasHeader, parsedOptions.comment.toByte, partFile,
-        readDataSchema.fieldNames.map(dataSchema.fieldIndex).toSeq)
+    val hasHeader = headerPending
+    if (headerPending && CSVPartitionReader.headerStart(dataBufferer.getBuffer,
+        dataBufferer.getLength, parsedOptions.comment.toByte) < dataBufferer.getLength) {
+      // A header-only chunk consumes the header, but a comment-only chunk does not.
+      headerPending = false
     }
+    CSVPartitionReader.readToTables(dataBufferer, cudfDataSchema, decodeTime,
+      hasHeader => buildCsvOptions(parsedOptions, readDataSchema, hasHeader).build(),
+      hasHeader, parsedOptions.comment.toByte, partFile,
+      readDataSchema.fieldNames.map(dataSchema.fieldIndex).toSeq)
   }
 
   def buildCsvOptions(
