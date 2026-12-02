@@ -42,6 +42,7 @@ import org.apache.spark.sql.rapids.shims.RapidsShuffleThreadedReader
 import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.storage.{BlockManager, BlockManagerId, ShuffleBlockId}
+import org.apache.spark.util.TaskCompletionListenerException
 
 class InjectedShuffleErrorInTests extends Exception {
 }
@@ -215,7 +216,14 @@ class RapidsShuffleThreadedReaderSuite
               throw t
           }
         }
-        taskContext.markTaskCompleted(Some(e))
+        try {
+          taskContext.markTaskCompleted(Some(e))
+        } catch {
+          // Multiple workers can now fail their header reads. Completion may report
+          // another injected failure while closing the remaining futures.
+          case completion: TaskCompletionListenerException if numReaderThreads > 1 =>
+            assert(completion.getMessage.contains(classOf[InjectedShuffleErrorInTests].getName))
+        }
       } else {
         val results = shuffleReader.read().toArray
         try {

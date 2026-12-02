@@ -1609,6 +1609,19 @@ object RapidsShuffleBlockFetcherIterator {
       bitmaps: Array[RoaringBitmap],
       localDirs: Array[String]) extends FetchResult
 
+  /**
+   * Defer codec creation (e.g. zstd workspaces) from the fetching task thread to the first
+   * read, which happens on a reader thread. Shuffle chunks and detectCorrupt.useExtraMemory
+   * need the stream opened at fetch time, so they keep the eager wrapper.
+   */
+  private def deferredWrapper(
+      wrap: (BlockId, InputStream) => InputStream,
+      eager: Boolean): (BlockId, InputStream) => InputStream = {
+    (blockId, in) =>
+      if (eager || blockId.isShuffleChunk) wrap(blockId, in)
+      else new RapidsDeferredWrapInputStream(blockId, in, wrap)
+  }
+
   def makeIterator(
       context: TaskContext,
       blockManager: BlockManager,
@@ -1623,7 +1636,8 @@ object RapidsShuffleBlockFetcherIterator {
       blockManager,
       sparkEnv.mapOutputTracker,
       blocksByAddress,
-      serializerManager.wrapStream,
+      deferredWrapper(serializerManager.wrapStream,
+        sparkEnv.conf.get(config.SHUFFLE_DETECT_CORRUPT_MEMORY)),
       // Note: we use getSizeAsMb when no suffix is provided for backwards compatibility
       sparkEnv.conf.get(config.REDUCER_MAX_SIZE_IN_FLIGHT) * 1024 * 1024, // 48mb default per task
       sparkEnv.conf.get(config.REDUCER_MAX_REQS_IN_FLIGHT), //Int.MaxValue by default
@@ -1636,5 +1650,32 @@ object RapidsShuffleBlockFetcherIterator {
       sparkEnv.conf.get(config.SHUFFLE_CHECKSUM_ALGORITHM),
       readMetrics,
       fetchContinuousBlocksInBatch)
+  }
+}
+
+/** Applies `wrap` to `in` on first use. close() before first use closes `in` without wrapping. */
+private class RapidsDeferredWrapInputStream(
+    blockId: BlockId,
+    in: InputStream,
+    wrap: (BlockId, InputStream) => InputStream) extends InputStream {
+  private[this] var wrapped: InputStream = _
+  private[this] var closed = false
+
+  private def stream: InputStream = synchronized {
+    if (closed) throw new IOException(s"Stream for $blockId is closed")
+    if (wrapped == null) wrapped = wrap(blockId, in)
+    wrapped
+  }
+
+  override def read(): Int = stream.read()
+  override def read(b: Array[Byte], off: Int, len: Int): Int = stream.read(b, off, len)
+  override def skip(n: Long): Long = stream.skip(n)
+  override def available(): Int = if (wrapped == null) 0 else wrapped.available()
+
+  override def close(): Unit = {
+    val toClose = synchronized {
+      if (closed) null else { closed = true; if (wrapped != null) wrapped else in }
+    }
+    if (toClose != null) toClose.close()
   }
 }
