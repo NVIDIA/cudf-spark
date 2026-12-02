@@ -41,7 +41,7 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
 
   private val kb = 1024L
 
-  override protected def padColumn: String = "uuid()"
+  override protected def padColumn: String = "md5(cast(id as string))"
 
   /** A data or delete file's location; Iceberg 1.6 has no `location()`. */
   private def locationOf(file: ContentFile[_]): String =
