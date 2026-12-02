@@ -72,7 +72,7 @@ Only a `split-size` option on the read itself keeps Iceberg's split. History rep
 that comes from the session conf `spark.sql.iceberg.read.split-size`, the table property
 `read.split.target-size`, or adaptive sizing turned off (`read.split.adaptive-size.enabled=false`,
 or `spark.sql.iceberg.read.adaptive-split-size.enabled=false` on Iceberg 1.11): these set a
-default for every read, and `spark.rapids.sql.history.scanSplit.mode` turns history on or off.
+default for every read, and `spark.rapids.sql.history.scanSplit.enabled` turns history on or off.
 With `RapidsSparkCatalog`, the `spark.rapids.iceberg.*-setting.read-split-target-size` confs reach
 Iceberg as that read option, so they keep Iceberg's split.
 
