@@ -53,9 +53,9 @@ class GpuUnionExecShimSuite extends AnyFunSuite {
     val unionAttrB = AttributeReference("b", IntegerType)(exprId = ExprId(20))
     val unionOutput = Seq(unionAttrA, unionAttrB)
 
-    // Child 0: inner join leg reporting PartitioningCollection(Hash(a), Hash(b))
+    // Child 0: nested PartitioningCollection(PartitioningCollection(Hash(a)), Hash(b))
     val child0Part = PartitioningCollection(Seq(
-      HashPartitioning(Seq(attrA), 4),
+      PartitioningCollection(Seq(HashPartitioning(Seq(attrA), 4))),
       HashPartitioning(Seq(attrB), 4)
     ))
     val child0 = mockPlan(Seq(attrA, attrB), child0Part)
@@ -123,6 +123,24 @@ class GpuUnionExecShimSuite extends AnyFunSuite {
 
     val child1Part = HashPartitioning(Seq(attrB), 4)
     val child1 = mockPlan(Seq(attrA, attrB), child1Part)
+
+    val actual = GpuUnionExecShim.getOutputPartitioning(
+      Seq(child0, child1),
+      unionOutput,
+      conf
+    )
+
+    assert(actual == UnknownPartitioning(0))
+  }
+
+  test("SPARK-58317: equal expressions with different partition counts reduce to Unknown") {
+    val conf = newConf(enabled = true)
+    val attrA = AttributeReference("a", IntegerType)(exprId = ExprId(1))
+    val unionAttrA = AttributeReference("a", IntegerType)(exprId = ExprId(10))
+    val unionOutput = Seq(unionAttrA)
+
+    val child0 = mockPlan(Seq(attrA), HashPartitioning(Seq(attrA), 4))
+    val child1 = mockPlan(Seq(attrA), HashPartitioning(Seq(attrA), 8))
 
     val actual = GpuUnionExecShim.getOutputPartitioning(
       Seq(child0, child1),
@@ -319,7 +337,30 @@ class GpuUnionExecShimSuite extends AnyFunSuite {
     assert(actual == UnknownPartitioning(0))
   }
 
-  test("KeyedPartitioning: incompatible marked-key metadata reduces to UnknownPartitioning") {
+  test("KeyedPartitioning: mismatched declared keys reduce to UnknownPartitioning") {
+    val conf = newConf(enabled = true)
+    val attrA = AttributeReference("a", IntegerType)(exprId = ExprId(1))
+    val attrB = AttributeReference("a", IntegerType)(exprId = ExprId(2))
+    val unionAttr = AttributeReference("a", IntegerType)(exprId = ExprId(10))
+    val unionOutput = Seq(unionAttr)
+
+    val kp0 = KeyedPartitioning(Seq(attrA), Seq(InternalRow(1), InternalRow(2)))
+      .withLayout(_.copy(unknownKeysOrigin = Some(HASH_ROUTING)))
+    val kp1 = KeyedPartitioning(Seq(attrB), Seq(InternalRow(1)))
+      .withLayout(_.copy(unknownKeysOrigin = Some(HASH_ROUTING)))
+    val child0 = mockPlan(Seq(attrA), kp0)
+    val child1 = mockPlan(Seq(attrB), kp1)
+
+    val actual = GpuUnionExecShim.getOutputPartitioning(
+      Seq(child0, child1),
+      unionOutput,
+      conf
+    )
+
+    assert(actual == UnknownPartitioning(0))
+  }
+
+  test("KeyedPartitioning: ROUTING_LOST with multiple marked children reduces to Unknown") {
     val conf = newConf(enabled = true)
     val attrA = AttributeReference("a", IntegerType)(exprId = ExprId(1))
     val attrB = AttributeReference("a", IntegerType)(exprId = ExprId(2))
@@ -328,7 +369,7 @@ class GpuUnionExecShimSuite extends AnyFunSuite {
 
     val kp0 = KeyedPartitioning(Seq(attrA), Seq(InternalRow(1), InternalRow(2)))
       .withLayout(_.copy(unknownKeysOrigin = Some(ROUTING_LOST)))
-    val kp1 = KeyedPartitioning(Seq(attrB), Seq(InternalRow(1)))
+    val kp1 = KeyedPartitioning(Seq(attrB), Seq(InternalRow(1), InternalRow(2)))
       .withLayout(_.copy(unknownKeysOrigin = Some(HASH_ROUTING)))
     val child0 = mockPlan(Seq(attrA), kp0)
     val child1 = mockPlan(Seq(attrB), kp1)

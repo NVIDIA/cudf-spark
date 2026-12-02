@@ -588,13 +588,13 @@ def test_union_partitioning_collection_multi_candidate(aqe_enabled):
         spark.sql("CREATE OR REPLACE TEMPORARY VIEW t4 AS "
                   "SELECT * FROM VALUES (1, 300), (3, 400) AS t4(c1, w)")
         return spark.sql("""
-            SELECT b, sum(v), sum(w) FROM (
+            SELECT a, b, sum(v), sum(w) FROM (
               SELECT /*+ SHUFFLE_HASH(t2) */ t1.c1 AS a, t2.c1 AS b, t1.v, t2.w
               FROM t1 JOIN t2 ON t1.c1 = t2.c1
               UNION ALL
               SELECT /*+ SHUFFLE_HASH(t4) */ t3.c1 AS a, t4.c1 AS b, t3.v, t4.w
               FROM t3 JOIN t4 ON t3.c1 = t4.c1
-            ) GROUP BY b
+            ) GROUP BY a, b
         """)
     conf = {
         "spark.sql.unionOutputPartitioning": "true",
