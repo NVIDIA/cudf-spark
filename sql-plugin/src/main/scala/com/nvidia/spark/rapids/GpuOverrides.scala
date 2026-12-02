@@ -1049,6 +1049,91 @@ object GpuOverrides extends Logging {
     wrap
   }
 
+  /**
+   *  Determine whether query is running against Delta Lake _delta_log JSON files or
+   *  if Delta is doing stats collection that ends up hardcoding the use of AQE,
+   *  even though the AQE setting is disabled. To protect against the latter, we
+   *  check for a ScalaUDF using a tahoe.Snapshot function and if we ever see
+   *  an AdaptiveSparkPlan on a Spark version we don't expect, fallback to the
+   *  CPU for those plans.
+   *  Note that the Delta Lake delta log checkpoint parquet files are just inefficient
+   *  to have to copy the data to GPU and then back off after it does the scan on
+   *  Delta Table Checkpoint, so have the entire plan fallback to CPU at that point.
+   */
+  def isDeltaLakeMetadataQuery(plan: SparkPlan, detectDeltaCheckpoint: Boolean): Boolean = {
+    val deltaLogScans = PlanUtils.findOperators(plan, {
+      case f: FileSourceScanExec if DeltaLakeUtils.isDatabricksDeltaLakeScan(f) =>
+        logDebug(s"Fallback for FileSourceScanExec with _databricks_internal: $f")
+        true
+      case f: FileSourceScanExec =>
+        val checkDeltaFunc = (name: String) => if (detectDeltaCheckpoint) {
+          name.contains("/_delta_log/") && (name.endsWith(".json") ||
+            (name.endsWith(".parquet") && new Path(name).getName().contains("checkpoint")))
+        } else {
+          name.contains("/_delta_log/") && name.endsWith(".json")
+        }
+
+        // example filename: "file:/tmp/delta-table/_delta_log/00000000000000000000.json"
+        val found = StaticPartitionShims.getStaticPartitions(f.relation).map { parts =>
+          parts.exists { part =>
+            SparkShimImpl.getPartitionFiles(part).exists(partFile =>
+              checkDeltaFunc(partFile.filePath.toString))
+          }
+        }.getOrElse {
+          f.relation.location.rootPaths.exists { path =>
+            checkDeltaFunc(path.toString)
+          }
+        }
+        if (found) {
+          logDebug(s"Fallback for FileSourceScanExec delta log: $f")
+        }
+        found
+      case rdd: RDDScanExec =>
+        // example rdd name: "Delta Table State #1 - file:///tmp/delta-table/_delta_log" or
+        // "Scan ExistingRDD Delta Table Checkpoint with Stats #1 -
+        // file:///tmp/delta-table/_delta_log"
+        val found = rdd.inputRDD != null &&
+          rdd.inputRDD.name != null &&
+          (rdd.inputRDD.name.startsWith("Delta Table State")
+            || rdd.inputRDD.name.startsWith("Delta Table Checkpoint")) &&
+          rdd.inputRDD.name.endsWith("/_delta_log")
+        if (found) {
+          logDebug(s"Fallback for RDDScanExec delta log: $rdd")
+        }
+        found
+      case aqe: AdaptiveSparkPlanExec if
+        !AQEUtils.isAdaptiveExecutionSupportedInSparkVersion(plan.conf) =>
+        logDebug(s"AdaptiveSparkPlanExec found on unsupported Spark Version: $aqe")
+        true
+      case project: ProjectExec if
+        !AQEUtils.isAdaptiveExecutionSupportedInSparkVersion(plan.conf) =>
+        val foundExprs = project.expressions.flatMap { e =>
+          PlanUtils.findExpressions(e, {
+            case udf: ScalaUDF =>
+              val functionClass = udf.function.getClass
+              val functionClassName = Option(functionClass.getCanonicalName)
+                .getOrElse(functionClass.getName)
+              val contains = functionClassName.contains("tahoe.Snapshot")
+              if (contains) {
+                logDebug(s"Found ScalaUDF with tahoe.Snapshot: $udf," +
+                  s" function class name is: $functionClassName")
+              }
+              contains
+            case _ => false
+          })
+        }
+        if (foundExprs.nonEmpty) {
+          logDebug(s"Project with Snapshot ScalaUDF: $project")
+        }
+        foundExprs.nonEmpty
+      case mp: MapPartitionsExec if mp.func.toString.contains(".tahoe.Snapshot") =>
+        true
+      case _ =>
+        false
+    })
+    deltaLogScans.nonEmpty
+  }
+
   private def doConvertPlan(wrap: SparkPlanMeta[SparkPlan], conf: RapidsConf,
       optimizations: Seq[Optimization]): SparkPlan = {
     val convertedPlan = wrap.convertIfNeeded()
@@ -1224,91 +1309,6 @@ object GpuOverrideUtil extends Logging {
     }
   }
 
-  /**
-   *  Determine whether query is running against Delta Lake _delta_log JSON files or
-   *  if Delta is doing stats collection that ends up hardcoding the use of AQE,
-   *  even though the AQE setting is disabled. To protect against the latter, we
-   *  check for a ScalaUDF using a tahoe.Snapshot function and if we ever see
-   *  an AdaptiveSparkPlan on a Spark version we don't expect, fallback to the
-   *  CPU for those plans.
-   *  Note that the Delta Lake delta log checkpoint parquet files are just inefficient
-   *  to have to copy the data to GPU and then back off after it does the scan on
-   *  Delta Table Checkpoint, so have the entire plan fallback to CPU at that point.
-   */
-  def isDeltaLakeMetadataQuery(plan: SparkPlan, detectDeltaCheckpoint: Boolean): Boolean = {
-    val deltaLogScans = PlanUtils.findOperators(plan, {
-      case f: FileSourceScanExec if DeltaLakeUtils.isDatabricksDeltaLakeScan(f) =>
-        logDebug(s"Fallback for FileSourceScanExec with _databricks_internal: $f")
-        true
-      case f: FileSourceScanExec =>
-        val checkDeltaFunc = (name: String) => if (detectDeltaCheckpoint) {
-          name.contains("/_delta_log/") && (name.endsWith(".json") ||
-            (name.endsWith(".parquet") && new Path(name).getName().contains("checkpoint")))
-        } else {
-          name.contains("/_delta_log/") && name.endsWith(".json")
-        }
-
-        // example filename: "file:/tmp/delta-table/_delta_log/00000000000000000000.json"
-        val found = StaticPartitionShims.getStaticPartitions(f.relation).map { parts =>
-          parts.exists { part =>
-            SparkShimImpl.getPartitionFiles(part).exists(partFile =>
-              checkDeltaFunc(partFile.filePath.toString))
-          }
-        }.getOrElse {
-          f.relation.location.rootPaths.exists { path =>
-            checkDeltaFunc(path.toString)
-          }
-        }
-        if (found) {
-          logDebug(s"Fallback for FileSourceScanExec delta log: $f")
-        }
-        found
-      case rdd: RDDScanExec =>
-        // example rdd name: "Delta Table State #1 - file:///tmp/delta-table/_delta_log" or
-        // "Scan ExistingRDD Delta Table Checkpoint with Stats #1 -
-        // file:///tmp/delta-table/_delta_log"
-        val found = rdd.inputRDD != null &&
-          rdd.inputRDD.name != null &&
-          (rdd.inputRDD.name.startsWith("Delta Table State")
-            || rdd.inputRDD.name.startsWith("Delta Table Checkpoint")) &&
-          rdd.inputRDD.name.endsWith("/_delta_log")
-        if (found) {
-          logDebug(s"Fallback for RDDScanExec delta log: $rdd")
-        }
-        found
-      case aqe: AdaptiveSparkPlanExec if
-        !AQEUtils.isAdaptiveExecutionSupportedInSparkVersion(plan.conf) =>
-        logDebug(s"AdaptiveSparkPlanExec found on unsupported Spark Version: $aqe")
-        true
-      case project: ProjectExec if
-        !AQEUtils.isAdaptiveExecutionSupportedInSparkVersion(plan.conf) =>
-        val foundExprs = project.expressions.flatMap { e =>
-          PlanUtils.findExpressions(e, {
-            case udf: ScalaUDF =>
-              val functionClass = udf.function.getClass
-              val functionClassName = Option(functionClass.getCanonicalName)
-                .getOrElse(functionClass.getName)
-              val contains = functionClassName.contains("tahoe.Snapshot")
-              if (contains) {
-                logDebug(s"Found ScalaUDF with tahoe.Snapshot: $udf," +
-                  s" function class name is: $functionClassName")
-              }
-              contains
-            case _ => false
-          })
-        }
-        if (foundExprs.nonEmpty) {
-          logDebug(s"Project with Snapshot ScalaUDF: $project")
-        }
-        foundExprs.nonEmpty
-      case mp: MapPartitionsExec if mp.func.toString.contains(".tahoe.Snapshot") =>
-        true
-      case _ =>
-        false
-    })
-    deltaLogScans.nonEmpty
-  }
-
   def tryOverride(fn: SparkPlan => SparkPlan): SparkPlan => SparkPlan = { plan =>
     val failOnError = TEST_CONF.get(plan.conf) || !SUPPRESS_PLANNING_FAILURE.get(plan.conf)
     val fallbackPlan = if (failOnError) None else Some(plan.clone())
@@ -1404,9 +1404,9 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
     }
   }
 
-  /** Delegates to [[GpuOverrideUtil.isDeltaLakeMetadataQuery]]. */
+  /** Delegates to `GpuOverrides.isDeltaLakeMetadataQuery` on the companion object. */
   def isDeltaLakeMetadataQuery(plan: SparkPlan, detectDeltaCheckpoint: Boolean): Boolean =
-    GpuOverrideUtil.isDeltaLakeMetadataQuery(plan, detectDeltaCheckpoint)
+    GpuOverrides.isDeltaLakeMetadataQuery(plan, detectDeltaCheckpoint)
 
   private[rapids] def tagPlanForOverrides(
       plan: SparkPlan,
