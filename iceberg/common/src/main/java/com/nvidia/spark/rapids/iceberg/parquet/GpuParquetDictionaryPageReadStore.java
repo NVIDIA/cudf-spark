@@ -111,7 +111,9 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
         // Decompressors may reuse their output; the store owns a copy until close, like Parquet.
         ByteBuffer buffer = options.getAllocator().allocate(Math.toIntExact(decoded.size()));
         try {
-          buffer.put(decoded.toByteBuffer());
+          for (ByteBuffer part : decoded.toInputStream().remainingBuffers()) {
+            buffer.put(part);
+          }
           buffer.flip();
           DictionaryPage page = new DictionaryPage(BytesInput.from(buffer),
               dictionary.getNum_values(), converter.getEncoding(dictionary.getEncoding()));
