@@ -53,7 +53,7 @@ class GpuSparkBatch(
       new SerializableConfiguration(sparkContext.hadoopConfiguration))
 
     // The same key and size are used to decide and to record; no key, nothing recorded.
-    val key = if (GpuSparkBatch.sizable(parentScan.cpuScan)) parentScan.historyKey() else None
+    val key = parentScan.historyKey().filter(_ => GpuSparkBatch.sizable(parentScan.cpuScan))
     lazy val listedBytes =
       GpuSparkScanAccess.dataBytes(GpuSparkScanAccess.tasks(parentScan.cpuScan))
     val cpuPartitions = key.flatMap { k =>
