@@ -98,11 +98,20 @@ def inventory(api, tag):
 def controller_env():
     """Use only the dedicated environment's AWS2 endpoint, expected principal and compute policy."""
     e = os.environ
-    require(re.fullmatch(r"https://[a-z0-9.-]+\.cloud\.databricks\.com", e["SANDBOX_HOST"]) and
-            e["SANDBOX_CREATOR"].strip() == e["SANDBOX_CREATOR"] and e["SANDBOX_CREATOR"] and
-            re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", e["SANDBOX_POLICY"]), "Incomplete AWS2 sandbox configuration")
+    fields = {"SANDBOX_HOST": "SANDBOX_17162_HOST", "SANDBOX_CREATOR": "SANDBOX_17162_CREATOR",
+              "SANDBOX_POLICY": "SANDBOX_17162_POLICY_ID", "DATABRICKS_SANDBOX_TOKEN": "DATABRICKS_AWS2_TOKEN"}
+    missing = [name for key, name in fields.items() if not e.get(key, "").strip()]
+    require(not missing, "Missing AWS2 sandbox settings: " + ", ".join(missing))
+    require(re.fullmatch(r"https://[a-z0-9.-]+\.cloud\.databricks\.com", e["SANDBOX_HOST"]),
+            "Invalid AWS2 sandbox setting: SANDBOX_17162_HOST")
+    require(e["SANDBOX_CREATOR"].strip() == e["SANDBOX_CREATOR"],
+            "Invalid AWS2 sandbox setting: SANDBOX_17162_CREATOR")
+    require(re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", e["SANDBOX_POLICY"]),
+            "Invalid AWS2 sandbox setting: SANDBOX_17162_POLICY_ID")
+    token = e["DATABRICKS_SANDBOX_TOKEN"]
+    require(token.isascii() and token.isprintable() and token == token.strip(),
+            "Invalid AWS2 sandbox setting: DATABRICKS_AWS2_TOKEN")
     tag = f"pr17162-aws2-{e['APPROVED_RUN']}-1"
-    require(bool(e.get("DATABRICKS_SANDBOX_TOKEN")), "Missing AWS2 test credential in the validation environment")
     return dict(DATABRICKS_HOST=e["SANDBOX_HOST"], DATABRICKS_TOKEN=e["DATABRICKS_SANDBOX_TOKEN"],
                 CI_CREATOR=e["SANDBOX_CREATOR"], CI_REPO=REPO, CI_WORKFLOW=WORKFLOW,
                 WORKSPACE="pr17162-sandbox", NODE_NAME=tag, DB_TYPE="aws2", BUILD_TAG=tag, DB_RUNTIME="17.3",
@@ -181,14 +190,26 @@ def exercise(api, cid, manifest):
             print(f"Confirmed {phase}: " + (CASE if phase == "test" else manifest["revision"]), flush=True)
 
 
+def preflight(api, env, path):
+    """Check eligibility without allocating; the ready receipt means no create was submitted."""
+    tag = env["BUILD_TAG"]
+    require(not os.path.lexists(path), f"Create intent already exists for {tag}; reconcile before retry")
+    require(not inventory(api, tag), f"Cluster already exists for {tag}; refusing to create")
+    create_intent(path.with_suffix(".ready"), env)
+
+
 def run(api, env, path):
-    """Record intent before the sole create call; poll and execute only on the verified single GPU."""
+    """Claim the trusted preflight receipt once, before any create can reach the provider."""
+    ready = path.with_suffix(".ready")
+    state = json.loads(ready.read_text())
+    require(not os.path.lexists(path) and state["cluster_id"] is None and
+            all(state[k] == env[v] for k, v in attempts.IDENTITY.items()),
+            "Missing or mismatched AWS2 create intent")
     manifest = workload.source_manifest("objects", os.environ["APPROVED_MERGE"])
     spec = dict(attempts.cluster_spec(env), policy_id=os.environ["SANDBOX_POLICY"])
     tag = env["BUILD_TAG"]
-    require(not inventory(api, tag), f"Cluster already exists for {tag}; refusing to create")
-    state = create_intent(path, env)
     print(f"Submitting one AWS2 create: tag={tag}, merge={manifest['revision']}", flush=True)
+    ready.rename(path)
     result = api("POST", attempts.https.CLUSTERS + "/create", **spec)
     cid = attempts.https.identifier(result, "cluster_id")
     print(f"AWS2 allocation: tag={tag}, cluster_id={cid}", flush=True)
@@ -220,18 +241,27 @@ def main(op):
         verify()
         return
     state = Path(os.environ["RUNNER_TEMP"]) / f"pr17162-aws2-{os.environ['APPROVED_RUN']}.json"
+    if op == "cleanup" and not os.path.lexists(state):
+        require(state.with_suffix(".ready").is_file(), "No local receipt; reconcile the ownership tag independently")
+        print("AWS2 create was not submitted; no cleanup required")
+        return
     env = controller_env()
     api = workload.workspace_api(env["DATABRICKS_HOST"], env["DATABRICKS_TOKEN"])
     require(api("GET", "/api/2.0/preview/scim/v2/Me", attributes="userName").get("userName") == env["CI_CREATOR"],
             "Sandbox principal does not match the approved identity")
+    if op == "preflight":
+        preflight(api, env, state)
+        return
+    if op == "run":
+        run(api, env, state)
+        return
     if op in ("cleanup", "recover"):
         if op == "recover" and not state.exists():
             create_intent(state, env)
         require(state.is_file(), "No local receipt; reconcile the ownership tag independently")
         cleanup(api, env, state)
         return
-    require(op == "run", "Unknown sandbox operation")
-    run(api, env, state)
+    raise ValueError("Unknown sandbox operation")
 
 
 if __name__ == "__main__":

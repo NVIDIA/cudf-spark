@@ -38,6 +38,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          : "${APPROVED_RUN:?Missing SANDBOX_17162_RUN_ID}"
+          : "${APPROVED_MERGE:?Missing SANDBOX_17162_MERGE}"
+          : "${ADAPTER_SHA256:?Missing SANDBOX_17162_ADAPTER_SHA256}"
           [[ "$APPROVED_RUN" == "$GITHUB_RUN_ID" && "$APPROVED_MERGE" =~ ^[a-f0-9]{40}$ ]]
           [[ "$ADAPTER_SHA256" =~ ^[a-f0-9]{64}$ && "$(git -C control rev-parse HEAD)" == "$CONTROL" ]]
           # Fetch objects only: no candidate worktree, hooks, submodules, or imports on this runner.
@@ -48,17 +51,21 @@ jobs:
           git -C objects cat-file blob "$GITHUB_SHA:.github/workflows/databricks-ci/17162-sandbox.py" > "$RUNNER_TEMP/sandbox.py"
           printf '%s  %s\n' "$ADAPTER_SHA256" "$RUNNER_TEMP/sandbox.py" | sha256sum --strict --check
           /usr/bin/python3 -IB "$RUNNER_TEMP/sandbox.py" verify
-      - name: One AWS2 build, targeted GPU test and negative control
-        id: cell
-        timeout-minutes: 150
+      - name: Check AWS2 sandbox configuration and allocation eligibility
+        id: preflight
         env: &sandbox
           SANDBOX_HOST: ${{ vars.SANDBOX_17162_HOST }}
           SANDBOX_CREATOR: ${{ vars.SANDBOX_17162_CREATOR }}
           SANDBOX_POLICY: ${{ vars.SANDBOX_17162_POLICY_ID }}
           DATABRICKS_SANDBOX_TOKEN: ${{ secrets.DATABRICKS_AWS2_TOKEN }}
+        run: /usr/bin/python3 -IB "$RUNNER_TEMP/sandbox.py" preflight
+      - name: One AWS2 build, targeted GPU test and negative control
+        id: cell
+        timeout-minutes: 150
+        env: *sandbox
         run: /usr/bin/python3 -IB "$RUNNER_TEMP/sandbox.py" run
       - name: Confirm removal or report the exact unresolved ownership tag
-        if: always() && steps.verify.outcome == 'success' && steps.cell.outcome != 'skipped'
+        if: always() && steps.preflight.outcome == 'success' && steps.cell.outcome != 'skipped'
         timeout-minutes: 9
         env: *sandbox
         run: /usr/bin/python3 -IB "$RUNNER_TEMP/sandbox.py" cleanup
