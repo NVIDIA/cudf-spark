@@ -22,7 +22,7 @@ def check_revision(inputs, pr, rev):
           and inputs["merge-sha"] == rev["merge"], "PR revision or test policy changed")
 
 
-def active_copy(number, sha, run_id, attempt):
+def active_copy(number, sha, run_id, attempt, *, worker=False):
     """Verify the latest copy and its active attempt; allow for startup delays, never for denied API reads."""
     branch = f"pull-request/{number}"
     check(os.environ["GITHUB_REPOSITORY"] == REPO and all(re.fullmatch(r"[1-9][0-9]*", s) for s in (number, run_id, attempt))
@@ -30,6 +30,11 @@ def active_copy(number, sha, run_id, attempt):
           and os.environ["GITHUB_SHA"] == sha and re.fullmatch(r"[0-9a-f]{40}", sha),
           "Invalid approved GPU source or run attempt")
     label = f"GPU CI run {run_id} attempt {attempt}"
+    # A native worker is already executing in this push even if the run API still reports queued.
+    native_worker = (worker and os.environ.get("GITHUB_EVENT_NAME") == "push"
+                     and os.environ.get("GITHUB_ACTOR") == "copy-pr-bot[bot]"
+                     and os.environ.get("GITHUB_RUN_ID") == run_id
+                     and os.environ.get("GITHUB_RUN_ATTEMPT") == attempt)
     deadline = time.monotonic() + 30
     reason = "not yet visible"
 
@@ -66,7 +71,7 @@ def active_copy(number, sha, run_id, attempt):
                   f"{label}: expected {key}={value!r}, got {actual!r}")
         check("conclusion" in copy, f"{label}: missing run conclusion")
         status, conclusion = copy.get("status"), copy["conclusion"]
-        if status == "in_progress" and conclusion is None:
+        if conclusion is None and (status == "in_progress" or (native_worker and status == "queued")):
             return verify(copy, number)
         reason = f"run status={status!r}, conclusion={conclusion!r}"
         check(status in ("queued", "requested", "pending", "waiting") and conclusion is None, f"{label}: {reason}")
@@ -78,7 +83,7 @@ def validate(inputs, run_id, attempt):
     row = json.loads(inputs["row"])
     check(inputs["approval-run-id"] == run_id and inputs["approval-run-attempt"] == attempt
           and row["kind"] in ("unit", "integration"), "Invalid approved GPU source or run attempt")
-    pr, rev = active_copy(inputs["pull-number"], inputs["head-sha"], run_id, attempt)
+    pr, rev = active_copy(inputs["pull-number"], inputs["head-sha"], run_id, attempt, worker=True)
     check_revision(inputs, pr, rev)
     return row, rev["policy"]
 

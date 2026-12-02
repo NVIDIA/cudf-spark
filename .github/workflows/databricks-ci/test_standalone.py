@@ -95,22 +95,60 @@ class ApprovedWorkerTest(unittest.TestCase):
         patch.object(sys.modules["source"], "api", get).start()
         patch.dict(os.environ, {"GITHUB_REPOSITORY": standalone.REPO, "GITHUB_REF": "refs/heads/" + self.branch,
                                 "GITHUB_SHA": self.head, "GITHUB_RUN_ID": "40", "GITHUB_RUN_ATTEMPT": "2",
-                                "GITHUB_EVENT_NAME": "push",
+                                "GITHUB_EVENT_NAME": "push", "GITHUB_ACTOR": "copy-pr-bot[bot]",
                                 "APPROVAL_RUN_ID": "40", "APPROVAL_RUN_ATTEMPT": "2", "RUNNER_ARCH": "X64",
                                 "WORKER_MINUTES": "150", "INPUTS": json.dumps(self.inputs)}, clear=True).start()
 
     def test_native_and_queued_worker_recheck_same_copy_and_merge_on_retry(self):
         standalone.active_copy("8", self.head, "40", "2")
-        for run_id, run_attempt in (("40", "2"), ("12345", "1")):
-            with self.subTest(run=run_id), TemporaryDirectory() as directory:
+        for event, run_id, run_attempt, status in (("push", "40", "1", "queued"), ("push", "40", "2", "queued"),
+                                                   ("workflow_dispatch", "12345", "1", "in_progress")):
+            approval_attempt = run_attempt if event == "push" else "2"
+            workload = {**self.inputs, "approval-run-attempt": approval_attempt}
+            with self.subTest(event=event, attempt=approval_attempt), TemporaryDirectory() as directory:
                 output, env = Path(directory) / "output", Path(directory) / "env"
-                with patch.dict(os.environ, GITHUB_RUN_ID=run_id, GITHUB_RUN_ATTEMPT=run_attempt,
-                                GITHUB_OUTPUT=str(output), GITHUB_ENV=str(env)):
+                with (patch.dict(self.parent, status=status, run_attempt=int(approval_attempt)),
+                      patch.object(standalone.time, "sleep") as sleep,
+                      patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_RUN_ID=run_id, GITHUB_RUN_ATTEMPT=run_attempt,
+                                 APPROVAL_RUN_ATTEMPT=approval_attempt, INPUTS=json.dumps(workload),
+                                 GITHUB_OUTPUT=str(output), GITHUB_ENV=str(env))):
                     standalone.worker()
+                sleep.assert_not_called()
                 self.assertEqual(output.read_text().splitlines(), ["parallel-ut=false", "reduced-it=true"])
                 self.assertIn("GPU_ARCH=amd64", env.read_text().splitlines())
 
+    def test_queued_exception_is_only_for_a_worker_in_its_own_approved_push(self):
+        self.parent["status"] = "queued"
+        for changes in ({"GITHUB_EVENT_NAME": "workflow_dispatch"}, {"GITHUB_ACTOR": "maintainer"},
+                        {"GITHUB_RUN_ID": "41"}, {"GITHUB_RUN_ATTEMPT": "1"}):
+            with (self.subTest(changes=changes), patch.dict(os.environ, changes), patch.object(standalone.time, "sleep"),
+                  self.assertRaisesRegex(ValueError, "after 3 startup checks.*queued")):
+                standalone.validate(self.inputs, "40", "2")
+        for check in (copied.revision, lambda: self.gate([], "false", "skipped")):
+            with (self.subTest(check=check), patch.object(standalone.time, "sleep"),
+                  self.assertRaisesRegex(ValueError, "after 3 startup checks.*queued")):
+                check()
+        for status in ("requested", "pending", "waiting"):
+            with (self.subTest(status=status), patch.dict(self.parent, status=status), patch.object(standalone.time, "sleep"),
+                  self.assertRaisesRegex(ValueError, f"after 3 startup checks.*{status}")):
+                standalone.validate(self.inputs, "40", "2")
+        self.receipts.assert_not_called()
+
+    def test_native_queued_worker_cannot_skip_denied_latest_run_lookup(self):
+        self.parent["status"] = "queued"
+        with (patch.object(standalone, "api", side_effect=[self.ref, ValueError("HTTP 403")]) as read,
+              patch.object(standalone, "verify") as verify, patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "HTTP 403")):
+            standalone.validate(self.inputs, "40", "2")
+        self.assertEqual([call.args[0] for call in read.call_args_list], [
+            "git/ref/heads/" + self.branch,
+            f"actions/workflows/gpu-ci.yml/runs?branch={self.branch}&event=push&head_sha={self.head}&per_page=1",
+        ])
+        sleep.assert_not_called()
+        verify.assert_not_called()
+
     def test_refuse_superseded_run_attempt_source_and_title(self):
+        self.parent["status"] = "queued"
         cases = [(self.parent, {"id": 41}), (self.parent, {"run_attempt": 3}),
                  (self.parent, {"conclusion": "cancelled", "status": "completed"}),
                  (self.parent, {"actor": {"login": "maintainer"}}), (self.parent, {"path": "other.yml"}),
@@ -126,6 +164,7 @@ class ApprovedWorkerTest(unittest.TestCase):
         with patch.dict(os.environ, RUNNER_ARCH="ARM64"), self.assertRaisesRegex(ValueError, "architecture"):
             standalone.worker()
 
+    @patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="12345", GITHUB_RUN_ATTEMPT="1")
     def test_startup_requires_both_visible_ownership_and_a_fresh_active_run(self):
         def recheck(delay):
             if delay == 2:
@@ -158,10 +197,12 @@ class ApprovedWorkerTest(unittest.TestCase):
         sleep.assert_called_once_with(2)
 
     def test_supersession_terminal_and_unknown_state_do_not_retry(self):
+        self.parent["status"] = "queued"
         for record, changes, reason in (
             (self.listing, {"workflow_runs": [{"id": 41}]}, "latest copy run ID is 41"),
             (self.parent, {"run_attempt": 3}, "expected run_attempt=2, got 3"),
             (self.parent, {"status": "completed", "conclusion": "cancelled"}, "completed.*cancelled"),
+            (self.parent, {"conclusion": "failure"}, "queued.*failure"),
             (self.parent, {"status": "in_progress", "conclusion": "failure"}, "in_progress.*failure"),
         ):
             with (self.subTest(changes=changes), patch.dict(record, changes), patch.object(standalone.time, "sleep") as sleep,
