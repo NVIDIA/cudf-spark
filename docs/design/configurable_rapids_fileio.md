@@ -83,9 +83,11 @@ also accepts the full class name `com.nvidia.spark.rapids.fileio.ResolvingRapids
 1. When the driver plans a scan or prepares a write, it captures the session settings in
    `FileIOConfig` and checks the top-level custom class and constructor signature. Later session
    changes apply to newly planned operations.
-2. Each executor-side reader or writer creates its FileIO on first use. `HadoopFileIO` uses the
-   scan's broadcast Hadoop configuration or the writer's prepared job configuration. Delta scans
-   open on-disk deletion vectors through the FileIO selected for the scan.
+2. Reader factories broadcast `FileIOConfig` and create their FileIO lazily on an executor.
+   Writes create FileIO once after preparing the Hadoop job and pass that serializable instance
+   in the write job description to all writer tasks. `HadoopFileIO` uses the scan's broadcast
+   Hadoop configuration or the writer's prepared job configuration. Delta scans open on-disk
+   deletion vectors through the FileIO selected for the scan.
 3. Each resolver creates a delegate on the first open for its scheme and shares it across
    concurrent opens. A bad class or a failed constructor for an explicit route raises an error
    naming the selecting key and class.
@@ -98,7 +100,7 @@ also accepts the full class name `com.nvidia.spark.rapids.fileio.ResolvingRapids
   will now load the named class.
 - **Extension code.** The `RapidsFileIO` methods keep their signatures. Custom classes need the
   public `Map` constructor to opt into configuration-based loading. Direct callers of plugin
-  internals must pass `FileIOConfig` to the `GpuWriteJobDescription` constructor or replace
+  internals must pass `RapidsFileIO` to the `GpuWriteJobDescription` constructor or replace
   `RapidsDeletionVectorStore.createInstance(fileIO)` with `new RapidsDeletionVectorStore(fileIO)`,
   as applicable.
 - **Spark filesystem operations.** Spark handles path discovery, schema inference, and output
@@ -108,6 +110,6 @@ also accepts the full class name `com.nvidia.spark.rapids.fileio.ResolvingRapids
   `Table.io()` in `IcebergFileIO` and use the table's storage settings, including any credentials
   supplied by the catalog. An Iceberg table and a direct Parquet scan can therefore use different
   clients for the same URI scheme in one session.
-- **Filtered Parquet scans.** A custom FileIO or resolver uses the selected input file for
-  dictionary and Bloom filter pruning. This can read the footer a second time, including when
-  the resolver falls back to Hadoop. The default `HadoopFileIO` path can reuse the parsed footer.
+- **Filtered Parquet scans.** The existing Parquet dictionary and Bloom filter pruning path
+  reuses the parsed footer and opens the file through Hadoop. The configured Hadoop filesystem
+  must therefore support those reads even when a custom FileIO serves the data and footer reads.
