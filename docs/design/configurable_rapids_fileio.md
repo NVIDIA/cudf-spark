@@ -88,9 +88,9 @@ also accepts the full class name `com.nvidia.spark.rapids.fileio.ResolvingRapids
    in the write job description to all writer tasks. `HadoopFileIO` uses the scan's broadcast
    Hadoop configuration or the writer's prepared job configuration. Delta scans open on-disk
    deletion vectors through the FileIO selected for the scan.
-3. Each resolver creates a delegate on the first open for its scheme and shares it across
-   concurrent opens. A bad class or a failed constructor for an explicit route raises an error
-   naming the selecting key and class.
+3. Each resolver creates its Hadoop fallback with the supplied job configuration. Configured
+   scheme delegates are created on first use and shared across concurrent opens. A bad class
+   or a failed constructor for an explicit route raises an error naming the selecting key and class.
 
 ## Breaking changes and compatibility
 
