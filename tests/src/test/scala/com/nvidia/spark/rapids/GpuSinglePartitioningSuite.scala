@@ -167,7 +167,8 @@ class GpuSinglePartitioningSuite extends AnyFunSuite with TimeLimits {
         .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
         .setAll(settings)
       TestUtils.withGpuSparkSession(conf) { spark =>
-        // On Spark's own shuffle manager the UCX case passes with or without the fix.
+        // Without the RAPIDS shuffle manager the shuffle mode does nothing, and the UCX case
+        // would pass even without the fix, so check that it is in use.
         assert(GpuShuffleEnv.isRapidsShuffleAvailable(new RapidsConf(spark.sparkContext.getConf)))
         implicit val signaler: Signaler = ThreadSignaler
         failAfter(Span(120, Seconds)) {
