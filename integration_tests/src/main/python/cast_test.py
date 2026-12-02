@@ -588,8 +588,9 @@ def test_cast_string_to_decimal_zero_precision_cpu_bridge():
 
 @validate_execs_in_gpu_plan('GpuProjectExec')
 @pytest.mark.parametrize('shape', ['scalar', 'array', 'map-value', 'struct'])
-def test_cast_floating_point_to_decimal_ansi_short_circuit(shape):
-    source, target, wrap = _nested_decimal_cast_types(shape, DoubleType(), DecimalType(9, 2))
+@pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
+def test_cast_floating_point_to_decimal_ansi_short_circuit(shape, source_type):
+    source, target, wrap = _nested_decimal_cast_types(shape, source_type, DecimalType(9, 2))
     schema = StructType([StructField('use_cast', BooleanType()), StructField('v', source)])
     cast = f'CAST(v AS {target.simpleString()})'
     rows = [(False, wrap(43000000.0)), (True, wrap(0.125))]
