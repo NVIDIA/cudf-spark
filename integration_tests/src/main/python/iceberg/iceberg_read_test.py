@@ -1008,6 +1008,10 @@ def test_iceberg_v3_default_with_unprojected_timestamp_ntz(spark_tmp_table_facto
 
 
 @iceberg
+@pytest.mark.skipif(
+    runtime_iceberg_version is not None and
+    tuple(int(part) for part in runtime_iceberg_version.split('.')[:2]) < (1, 8),
+    reason='Iceberg GenericParquetWriter UUID support requires Iceberg 1.8.0 or later')
 @pytest.mark.parametrize('format_version', ['2', pytest.param('3', marks=pytest.mark.skipif(
     not supports_iceberg_v3, reason=ICEBERG_V3_UNSUPPORTED_REASON))])
 @pytest.mark.parametrize('reader_type', rapids_reader_types)

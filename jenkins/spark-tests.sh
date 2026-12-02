@@ -287,8 +287,6 @@ run_delta_lake_tests() {
   # Delta 4.1.0 is binary-incompatible with Spark 4.1.2+ after Spark changed internal
   # Catalyst and Parquet APIs. Keep coverage on the compatible Spark patch releases.
   SPARK_41_0_1_PATTERN="^(4\.1\.[0-1])$"
-  # Delta 4.2 and 4.3 publish Spark 4.1-line artifacts that are compatible with Spark 4.1.4.
-  SPARK_414_PATTERN="^(4\.1\.4)$"
 
   if [[ $SPARK_VER =~ $SPARK_32X_PATTERN ]]; then
     # There are multiple versions of deltalake that support SPARK 3.2.X
@@ -330,19 +328,11 @@ run_delta_lake_tests() {
       else
         DELTA_LAKE_VERSIONS="4.0.1"
       fi
-      if [[ "$SPARK_VER" == "4.0.1" || "$SPARK_VER" == "4.0.5" ]]; then
+      if [[ "$SPARK_VER" == "4.0.1" ]]; then
         DELTA_LAKE_VERSIONS="$DELTA_LAKE_VERSIONS 4.2.0 4.3.0"
       fi
     else
       echo "Skipping Delta Lake 4.0.x tests for Scala $SCALA_BINARY_VER (requires Scala 2.13)"
-    fi
-  fi
-
-  if [[ $SPARK_VER =~ $SPARK_414_PATTERN ]]; then
-    if [[ "$SCALA_BINARY_VER" == "2.13" ]]; then
-      DELTA_LAKE_VERSIONS="4.2.0 4.3.1"
-    else
-      echo "Skipping Delta Lake 4.2/4.3 tests for Scala $SCALA_BINARY_VER (requires Scala 2.13)"
     fi
   fi
 
@@ -413,10 +403,10 @@ run_delta_lake_uc_tests() {
   fi
 
   # These conditions mirror the Delta Lake 4.2.0 and 4.3.x (4.3.0/4.3.1) rows of run_delta_lake_tests above:
-  # those versions are only exercised on Scala 2.13 with Spark 4.0.1, 4.0.5, 4.1.1, or 4.1.4.
-  # They are repeated rather than read from DELTA_LAKE_VERSIONS because that variable is assigned
-  # inside run_delta_lake_tests, which TEST_MODE=DELTA_LAKE_UC_ONLY never runs.
-  # run_unity_catalog_server.sh rejects the same combinations outright; CI skips them instead.
+  # those versions are only exercised on Scala 2.13 with Spark 4.0.1 or 4.1.1. They are repeated
+  # rather than read from DELTA_LAKE_VERSIONS because that variable is assigned inside
+  # run_delta_lake_tests, which TEST_MODE=DELTA_LAKE_UC_ONLY never runs. run_unity_catalog_server.sh
+  # rejects the same combinations outright; CI skips them instead.
   if [[ "$SCALA_BINARY_VER" != "2.13" ]]; then
     if [[ "$TEST_MODE" == "DELTA_LAKE_UC_ONLY" ]]; then
       echo "!!!! Unity Catalog tests require Scala 2.13, found $SCALA_BINARY_VER"
@@ -425,15 +415,14 @@ run_delta_lake_uc_tests() {
     echo "!!!! Skipping Unity Catalog tests. They require Scala 2.13, found $SCALA_BINARY_VER"
     return 0
   fi
-  if [[ "$SPARK_VER" != "4.0.1" && "$SPARK_VER" != "4.0.5" &&
-      "$SPARK_VER" != "4.1.1" && "$SPARK_VER" != "4.1.4" ]]; then
+  if [[ "$SPARK_VER" != "4.0.1" && "$SPARK_VER" != "4.1.1" ]]; then
     if [[ "$TEST_MODE" == "DELTA_LAKE_UC_ONLY" ]]; then
-      echo "!!!! Delta Lake $delta_version Unity Catalog tests require Spark 4.0.1, 4.0.5," \
-        "4.1.1, or 4.1.4; found $SPARK_VER"
+      echo "!!!! Delta Lake $delta_version Unity Catalog tests require Spark 4.0.1 or 4.1.1," \
+        "found $SPARK_VER"
       return 1
     fi
     echo "!!!! Skipping Unity Catalog tests. Delta Lake $delta_version is only tested against" \
-      "Spark 4.0.1, 4.0.5, 4.1.1, and 4.1.4; found $SPARK_VER"
+      "Spark 4.0.1 and 4.1.1, found $SPARK_VER"
     return 0
   fi
 
@@ -602,9 +591,9 @@ com.amazonaws:aws-java-sdk-bundle:${AWS_SDK_BUNDLE_VERSION}"
       # Requires to setup s3 buckets and namespaces to run iceberg s3tables tests.
       # These steps are included in the test pipeline.
       # Please refer to integration_tests/README.md#run-apache-iceberg-s3tables-tests
-      # filecache.enabled is a startup-only config, so it must be set here via
-      # PYSP_TEST_ env var rather than as a session-level Spark config, because
-      # FileCacheManager is initialized at executor startup time.
+      # File cache and PerfIO are initialized at executor startup. Select the
+      # Netty S3 backend explicitly so path tests verify its read metrics rather
+      # than depending on opportunistic HTTP client discovery.
       env \
         HOST_NAME=$PROJECT_REPO_HOST \
         EXPECTED_ICEBERG_VERSION=${ICEBERG_VERSION} \
@@ -613,11 +602,13 @@ com.amazonaws:aws-java-sdk-bundle:${AWS_SDK_BUNDLE_VERSION}"
         PYSP_TEST_spark_driver_memory=1G \
         PYSP_TEST_spark_executor_memory=2G \
         PYSP_TEST_spark_rapids_filecache_enabled=true \
+        PYSP_TEST_spark_rapids_perfio_s3_enabled=true \
+        PYSP_TEST_spark_rapids_perfio_s3_httpClient=NETTY \
         PYSP_TEST_spark_sql_extensions="org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions" \
         PYSP_TEST_spark_sql_catalog_spark__catalog="org.apache.iceberg.spark.SparkSessionCatalog" \
         "PYSP_TEST_spark_sql_catalog_spark__catalog_catalog-impl=software.amazon.s3tables.iceberg.S3TablesCatalog" \
         PYSP_TEST_spark_sql_catalog_spark__catalog_warehouse="${S3TABLES_BUCKET_ARN}" \
-        TEST_TAGS="$iceberg_test_tags" ./run_pyspark_from_build.sh -s --iceberg
+        TEST_TAGS="$iceberg_test_tags" ./run_pyspark_from_build.sh -s --iceberg --path_backend=s3-netty
     fi
   done
 }

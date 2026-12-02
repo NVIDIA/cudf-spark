@@ -15,8 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["350"],"carryForward":"sameMinor"}
-{"spark":["411"],"carryForward":"sameMinor"}
+{"spark":["350","400","411"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
 package org.apache.iceberg.parquet
 

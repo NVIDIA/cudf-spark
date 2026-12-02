@@ -17,15 +17,13 @@
 package com.nvidia.spark.rapids.iceberg;
 
 import com.nvidia.spark.rapids.GpuMetric;
-import com.nvidia.spark.rapids.NoopMetric$;
 import com.nvidia.spark.rapids.RapidsConf;
-import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
 import com.nvidia.spark.rapids.iceberg.parquet.BaseActionBuildingVisitor;
 import com.nvidia.spark.rapids.iceberg.parquet.ColumnAction;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetFileReader;
 import com.nvidia.spark.rapids.iceberg.parquet.ParquetReadUtils;
 import com.nvidia.spark.rapids.iceberg.parquet.converter.ParquetUnshader;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
-import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
@@ -40,10 +38,8 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.io.PartitioningWriter;
 import org.apache.iceberg.io.WriteResult;
-import org.apache.iceberg.parquet.GpuParquetIO;
 import org.apache.iceberg.schema.SchemaWithPartnerVisitor;
-import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType;
 import org.apache.iceberg.spark.source.GpuSparkScan;
 import org.apache.iceberg.types.Type;
@@ -51,7 +47,6 @@ import org.apache.iceberg.types.Types;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.read.Scan;
 import org.apache.spark.sql.connector.write.DeltaBatchWrite;
-import scala.Option;
 
 import java.io.IOException;
 import java.io.Serializable;
@@ -114,10 +109,15 @@ public interface IcebergShimUtils {
      * field with an initial default. Later shims can use their default-aware native filters.
      */
     default IntPredicate rowGroupFilter(
-            ParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
+            GpuParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
             Expression filter, boolean caseSensitive, GpuMetric dictFilterTime) {
         return ParquetReadUtils.rowGroupFilter(
                 reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime);
+    }
+
+    /** Iceberg 1.6 does not expose bloom lengths; read the header to find the body size. */
+    default int bloomFilterLength(ColumnChunkMetaData column) {
+        return -1;
     }
 
     /**
@@ -205,30 +205,6 @@ public interface IcebergShimUtils {
      * against 1.6.x without hard-referencing the missing interface.
      */
     Map<String, Map<String, String>> storageCredentialOverlays(FileIO fileIO);
-
-    /**
-     * Open a shaded {@link ParquetFileReader} for an iceberg {@link IcebergInputFile}.
-     *
-     * <p>The default impl opens via
-     * {@code ParquetFileReader.open(InputFile, ParquetReadOptions)} without footer caching
-     * and bumps the footer-miss counter on every call so dashboards see non-zero activity
-     * instead of silently interpreting "all zeros" as "everything was cached". This default
-     * is used by 1.6.x. 1.9.x overrides it to cache footer bytes read through PerfIO.
-     * 1.10.x and later also route through
-     * {@code FileCache} via the 4-arg
-     * {@code (InputFile, ParquetMetadata, ParquetReadOptions, SeekableInputStream)}
-     * constructor.
-     */
-    default ParquetFileReader openParquetReader(
-            IcebergInputFile inputFile,
-            Path filePath,
-            ParquetReadOptions options,
-            scala.collection.immutable.Map<String, GpuMetric> metrics) throws IOException {
-        Option<GpuMetric> opt = metrics.get(GpuMetric.FILECACHE_FOOTER_MISSES());
-        GpuMetric missCounter = opt.isDefined() ? opt.get() : NoopMetric$.MODULE$;
-        missCounter.$plus$eq(1L);
-        return ParquetFileReader.open(GpuParquetIO.file(inputFile.getDelegate()), options);
-    }
 
     /**
      * Constructs the version-appropriate {@code GpuSparkCopyOnWriteScan} subclass.

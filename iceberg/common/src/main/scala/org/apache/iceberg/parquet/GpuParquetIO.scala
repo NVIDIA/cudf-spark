@@ -18,15 +18,10 @@ package org.apache.iceberg.parquet
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.rapids.GpuMetric
-import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
-import org.apache.hadoop.fs.Path
 import org.apache.iceberg.Schema
 import org.apache.iceberg.io.InputFile
 import org.apache.iceberg.mapping.NameMapping
-import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.iceberg.shaded.org.apache.parquet.io.{InputFile => ShadedInputFile}
 import org.apache.iceberg.shaded.org.apache.parquet.schema.{GroupType => ShadedGroupType,
   MessageType => ShadedMessageType, OriginalType, Type => ShadedType}
@@ -103,16 +98,4 @@ object GpuParquetIO {
     GpuParquetIOAccess.file(file)
   }
 
-  /**
-   * Open a shaded `ParquetFileReader`. Footer caching is version-dependent and resolved via
-   * `IcebergShimUtils.openParquetReader`: 1.9.x and later cache footer bytes read through
-   * PerfIO via `FileCache`, and 1.6.x uses the native reader.
-   */
-  def openReader(
-      inputFile: IcebergInputFile,
-      filePath: Path,
-      options: ParquetReadOptions,
-      metrics: Map[String, GpuMetric]): ParquetFileReader = {
-    ShimUtils.openParquetReader(inputFile, filePath, options, metrics)
-  }
 }
