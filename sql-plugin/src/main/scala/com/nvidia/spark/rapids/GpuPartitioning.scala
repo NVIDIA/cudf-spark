@@ -30,9 +30,10 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-// Serializable so a map task gets this trait's fields as the driver set them. Scala keeps them
-// in the first class that mixes the trait in, and Java deserialization reruns the constructor
-// of a class that is not Serializable, which reads the task's conf and resets the debug metric.
+// Serializable so the class holding this trait's fields, the first one to mix it in, is too.
+// Only GpuSinglePartitioningBase needs it. Case classes that mix the trait in directly already
+// are, and so is GpuHashPartitioningBase, through GpuHashPartitioner. Without it, deserializing
+// on a map task would rerun GpuSinglePartitioningBase's constructor, which reads the task's conf.
 trait GpuPartitioning extends Partitioning with Serializable {
   private[this] val (
     maxCpuBatchSize, maxCompressionBatchSize, _useGPUShuffle,
