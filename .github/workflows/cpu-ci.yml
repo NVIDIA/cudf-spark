@@ -93,7 +93,19 @@ jobs:
               if (pr.mergeable !== true || !/^[0-9a-f]{40}$/.test(pr.merge_commit_sha)) throw new Error('Invalid PR merge metadata');
               const {data: merge} = await read(github.rest.git.getCommit, {commit_sha: pr.merge_commit_sha});
               if (merge.sha !== pr.merge_commit_sha) throw new Error('Unexpected merge commit identity');
-              if (merge.parents.map(p => p.sha).join(' ') !== `${pr.base.sha} ${context.sha}`) return false;
+              const parents = merge.parents.map(p => p.sha);
+              if (parents.length !== 2 || parents[1] !== context.sha) return false;
+              if (parents[0] !== pr.base.sha) {
+                // The PR record can lag behind the test merge. Corroborate only a disputed base.
+                const ref = 'heads/' + pr.base.ref;
+                const {data: target} = await read(github.rest.git.getRef, {ref});
+                const object = target?.object;
+                if (target?.ref !== 'refs/' + ref || object?.type !== 'commit' ||
+                    typeof object.sha !== 'string' || !/^[0-9a-f]{40}$/.test(object.sha))
+                  throw new Error('Invalid target ref: ' + ref);
+                if (parents[0] !== object.sha) return false;
+                core.info(`Verified merge base ${parents[0]} against refs/${ref} (PR reported ${pr.base.sha})`);
+              }
               core.setOutput('base-branch', pr.base.ref);
               core.setOutput('merge-sha', pr.merge_commit_sha);
               core.setOutput('skip-ci', /\[skip ci\]/i.test(pr.title));

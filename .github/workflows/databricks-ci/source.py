@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import time
+from urllib.parse import quote
 
 REPO = "NVIDIA/cudf-spark"
 HERE = Path(__file__).resolve().parent
@@ -111,7 +112,7 @@ def verify(run, number):
         check(initial is None or initial == identity, "PR source, target or test policy changed while waiting")
         initial = identity
         revisions = {"base": base, "head": head, "merge": merge, "policy": policy}
-        for key, value in {**revisions, "target": pr["base"]["ref"]}.items():
+        for key, value in {"head": head, "merge": merge, "policy": policy, "target": pr["base"]["ref"]}.items():
             expected = os.environ.get("EXPECTED_" + key.upper())
             check(not expected or (key == "merge" and value is None) or expected == value,
                   "PR revision changed after selection")
@@ -121,7 +122,21 @@ def verify(run, number):
         commit = api(f"git/commits/{merge}", timeout=remaining())
         check(commit["sha"] == merge, "Unexpected synthetic merge commit identity")
         parents = [p["sha"] for p in commit["parents"]]
+        if len(parents) == 2 and parents[1] == head and parents[0] != base:
+            # pulls.get can lag the merge ref after the target advances. Corroborate its first parent.
+            target = pr["base"]["ref"]
+            live = api(f"git/ref/heads/{quote(target, safe='/')}", timeout=remaining())
+            obj = live.get("object") if isinstance(live, dict) else None
+            check(isinstance(obj, dict) and live.get("ref") == f"refs/heads/{target}"
+                  and obj.get("type") == "commit" and isinstance(obj.get("sha"), str)
+                  and re.fullmatch(r"[0-9a-f]{40}", obj["sha"]), f"Invalid target branch ref: {target}")
+            if parents[0] == obj["sha"]:
+                print(f"Verified merge base {parents[0]} against refs/heads/{target} (PR reported {base})",
+                      file=sys.stderr)
+            base = revisions["base"] = obj["sha"]
         if parents == [base, head]:
+            expected = os.environ.get("EXPECTED_BASE")
+            check(not expected or expected == base, "PR revision changed after selection")
             return pr, revisions
         reason = f"Synthetic merge {merge} has unexpected parents: expected {[base, head]}, got {parents}"
         check(not os.environ.get("EXPECTED_MERGE"), reason)  # A pinned Git commit cannot acquire new parents.

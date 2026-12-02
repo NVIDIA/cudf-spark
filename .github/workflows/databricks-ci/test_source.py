@@ -445,6 +445,7 @@ class SourceTest(unittest.TestCase):
                        head={"sha": HEAD, "ref": "topic", "repo": {"full_name": "contributor/fork"}},
                        base={"sha": BASE, "ref": "main", "repo": {"full_name": source.REPO}})
         self.parents = [{"sha": BASE}, {"sha": HEAD}]
+        self.target_ref = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}}
         self.db = [dict(kind="databricks", runtime=v, mode=f"CI_PART{i}", group=f"db-{v}-part{i}")
                    for v in ("17.3", "18.3") for i in (1, 2)]
         self.matrix = json.dumps({"include": self.db})
@@ -475,6 +476,7 @@ class SourceTest(unittest.TestCase):
         branch = f"pull-request/{self.pr_number}"
         views = {f"actions/runs/{self.run_id}": self.run, "actions/workflows/gpu-ci.yml": {"id": 7},
                  f"git/ref/heads/{branch}": {"object": {"sha": self.copy}},
+                 f"git/ref/heads/{self.pr['base']['ref']}": self.target_ref,
                  f"actions/workflows/7/runs?branch={branch}&event=push&head_sha={HEAD}&per_page=1":
                      {"workflow_runs": [{"id": self.latest}]},
                  f"pulls/{self.pr_number}": self.pr,
@@ -749,6 +751,8 @@ class SourceTest(unittest.TestCase):
                 self.assertEqual([c.args[0] for c in get.call_args_list].count("git/ref/heads/pull-request/12"), len(waits))
                 self.assertEqual(sum(c.args[0].startswith("git/commits/") for c in get.call_args_list),
                                  sum(p["mergeable"] is True for p in snapshots))
+                if not waits:
+                    self.assertEqual(get.call_count, 2)  # Matching PR base needs no target-ref GET.
                 budgets = [c.kwargs["timeout"] for c in get.call_args_list]
                 self.assertTrue(45 >= max(budgets) >= min(budgets) > 0)
                 self.assertEqual(budgets, sorted(budgets, reverse=True))
@@ -762,10 +766,12 @@ class SourceTest(unittest.TestCase):
         sleep.assert_not_called()
 
         self.parents = [{"sha": OTHER}, {"sha": HEAD}]
-        with (patch.dict(os.environ, EXPECTED_MERGE=""), patch.object(source.time, "sleep") as sleep,
+        with (patch.dict(os.environ, EXPECTED_BASE="", EXPECTED_MERGE=""), patch.object(source.time, "sleep") as sleep,
+              patch.object(source, "api", side_effect=self.api) as get,
               self.assertRaisesRegex(ValueError, "3 readiness checks.*unexpected parents")):
             source.verify(self.run, "12")
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5])
+        self.assertLessEqual(get.call_count, 11)  # Three PR/commit/ref observations and two copy rechecks.
 
     def test_readiness_retry_does_not_follow_changed_identity(self):
         pending = dict(self.pr, mergeable=None, merge_commit_sha=None)
@@ -798,9 +804,49 @@ class SourceTest(unittest.TestCase):
 
     def test_base_advanced_after_plan_with_same_head(self):
         self.pr["base"]["sha"] = OTHER
+        self.parents[0]["sha"] = OTHER
+        self.target_ref["object"]["sha"] = OTHER
         with self.assertRaisesRegex(ValueError, "revision changed"):
             self.invoke("--receipt")
         self.posts.assert_not_called()
+
+    def test_stale_pr_base_accepts_only_verified_target_parent(self):
+        self.parents[0]["sha"] = OTHER
+        for target, pinned_base, pinned_merge in (("main", "", ""), ("release/99.01", OTHER, MERGE)):
+            with (self.subTest(target=target), patch.dict(self.pr["base"], ref=target),
+                  patch.dict(os.environ, EXPECTED_BASE=pinned_base, EXPECTED_MERGE=pinned_merge, EXPECTED_TARGET=target)):
+                self.target_ref = {"ref": f"refs/heads/{target}", "object": {"type": "commit", "sha": OTHER}}
+                source.api.reset_mock()
+                # Model eight seconds spent on each completed GET, including the commit lookup.
+                with patch.object(source.time, "monotonic", side_effect=lambda: 8 * source.api.call_count):
+                    _, revisions = source.verify(self.run, "12")
+                self.assertEqual((revisions["base"], revisions["head"], revisions["merge"]), (OTHER, HEAD, MERGE))
+                calls = source.api.call_args_list
+                self.assertEqual([c.args[0] for c in calls],
+                                 ["pulls/12", f"git/commits/{MERGE}", f"git/ref/heads/{target}"])
+                self.assertEqual([c.kwargs["timeout"] for c in calls], [45, 37, 29])
+                source.time.sleep.assert_not_called()
+        self.posts.assert_not_called()
+
+    def test_unproven_parent_or_changed_pin_cannot_replace_pr_base(self):
+        cases = (
+            ("wrong ref", OTHER, HEAD, "refs/heads/topic", "commit", OTHER, ""),
+            ("tag object", OTHER, HEAD, "refs/heads/main", "tag", OTHER, ""),
+            ("target moved", OTHER, HEAD, "refs/heads/main", "commit", BASE, ""),
+            ("wrong head", OTHER, BASE, "refs/heads/main", "commit", OTHER, ""),
+            ("malformed sha", "short", HEAD, "refs/heads/main", "commit", "short", ""),
+            ("old pin", OTHER, HEAD, "refs/heads/main", "commit", OTHER, BASE),
+        )
+        for label, first, second, ref, kind, sha, pinned in cases:
+            with self.subTest(label=label), patch.dict(os.environ, EXPECTED_BASE=pinned):
+                self.parents = [{"sha": first}, {"sha": second}]
+                self.target_ref = {"ref": ref, "object": {"type": kind, "sha": sha}}
+                source.api.reset_mock()
+                with self.assertRaises(ValueError):
+                    source.verify(self.run, "12")
+                self.assertLessEqual(source.api.call_count, 3)  # The pinned merge's parents cannot change.
+                source.time.sleep.assert_not_called()
+                self.posts.assert_not_called()
 
     def test_wrong_actor_repository_or_attempt_cannot_publish(self):
         for change in ({"actor": {"login": "someone"}}, {"head_repository": {"full_name": "fork/repo"}},
