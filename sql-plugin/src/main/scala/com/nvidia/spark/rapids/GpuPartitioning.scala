@@ -139,20 +139,7 @@ trait GpuPartitioning extends Partitioning {
   }
 
   private def isLshfSupportedColumns(partitionColumns: Array[GpuColumnVector]): Boolean = {
-    partitionColumns.forall { col =>
-      val cv = col.getBase
-      val dt = cv.getType
-      if (!LshfShuffle.isTypeSupported(dt)) {
-        false
-      } else if (dt == ai.rapids.cudf.DType.STRING &&
-          cv.getRowCount > 0 && cv.getNumChildren > 0) {
-        withResource(cv.getChildColumnView(0)) { offs =>
-          offs.getType == ai.rapids.cudf.DType.INT32
-        }
-      } else {
-        true
-      }
-    }
+    LshfShuffle.areColumnsSupported(partitionColumns.map(_.getBase))
   }
 
   def sliceInternalOnGpuAndClose(numRows: Int, partitionIndexes: Array[Int],

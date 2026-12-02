@@ -357,10 +357,7 @@ class KudoTableOperator(kudo: Option[KudoSerializer])
       val totalRowsNum = columns.map(getNumRows).sum
       RowCountOnlyMergeResult(totalRowsNum)
     } else {
-      val hasLshfFrame = columns.exists { col =>
-        val skt = col.spillableKudoTable
-        skt.header.getTotalDataLen >= 16 && skt.peekMagicInt() == LshfShuffle.MAGIC
-      }
+      val hasLshfFrame = columns.exists(_.spillableKudoTable.header.isLshf)
       if (hasLshfFrame) {
         throw new IllegalStateException(
           s"Received LSHF-compressed shuffle frame while ${RapidsConf.SHUFFLE_KUDO_READ_MODE.key}" +
@@ -444,10 +441,30 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
     }
   }
 
-  private def concatTablesToBatch(
-      tLshf: ai.rapids.cudf.Table,
-      tKudo: ai.rapids.cudf.Table): ColumnarBatch = {
-    withResource(ai.rapids.cudf.Table.concatenate(tLshf, tKudo)) { combined =>
+  private def groupContiguousRuns(
+      spillables: Array[SpillableKudoTable]): Array[(Boolean, Array[SpillableKudoTable])] = {
+    val runs = ArrayBuffer.empty[(Boolean, Array[SpillableKudoTable])]
+    var i = 0
+    while (i < spillables.length) {
+      val curIsLshf = spillables(i).header.isLshf
+      val start = i
+      i += 1
+      while (i < spillables.length && spillables(i).header.isLshf == curIsLshf) {
+        i += 1
+      }
+      runs.append((curIsLshf, spillables.slice(start, i)))
+    }
+    runs.toArray
+  }
+
+  private def decodeRunToTable(
+      isLshf: Boolean,
+      frames: Array[SpillableKudoTable]): ai.rapids.cudf.Table = {
+    if (isLshf) decodeLshfTable(frames) else decodeKudoTable(frames)
+  }
+
+  private def concatTablesToBatch(tables: Array[ai.rapids.cudf.Table]): ColumnarBatch = {
+    withResource(ai.rapids.cudf.Table.concatenate(tables: _*)) { combined =>
       GpuColumnVector.from(combined, dataTypes)
     }
   }
@@ -460,23 +477,17 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
       new ColumnarBatch(Array.empty, totalRowsNum)
     } else {
       val spillables = columns.map(_.spillableKudoTable)
-      val (lshfFrames, kudoFrames) = spillables.partition { skt =>
-        skt.header.getTotalDataLen >= 16 && skt.peekMagicInt() == LshfShuffle.MAGIC
-      }
-      val hasNonEmptyKudo = kudoFrames.exists(_.header.getTotalDataLen > 0)
-      if (lshfFrames.nonEmpty && !hasNonEmptyKudo) {
-        withResource(decodeLshfTable(lshfFrames)) { t =>
-          GpuColumnVector.from(t, dataTypes)
-        }
-      } else if (lshfFrames.isEmpty) {
-        withResource(decodeKudoTable(kudoFrames)) { t =>
+      val runs = groupContiguousRuns(spillables)
+      if (runs.length == 1) {
+        val (isLshf, frames) = runs(0)
+        withResource(decodeRunToTable(isLshf, frames)) { t =>
           GpuColumnVector.from(t, dataTypes)
         }
       } else {
-        withResource(decodeLshfTable(lshfFrames)) { tLshf =>
-          withResource(decodeKudoTable(kudoFrames)) { tKudo =>
-            concatTablesToBatch(tLshf, tKudo)
-          }
+        withResource(runs.safeMap { case (isLshf, frames) =>
+          decodeRunToTable(isLshf, frames)
+        }) { decodedTables =>
+          concatTablesToBatch(decodedTables)
         }
       }
     }
