@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.apache.iceberg.shaded.org.apache.parquet.hadoop;
+package com.nvidia.spark.rapids.iceberg.parquet;
 
 import java.io.IOException;
 import java.util.ArrayList;

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.apache.iceberg.shaded.org.apache.parquet.hadoop;
+package com.nvidia.spark.rapids.iceberg.parquet;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -28,14 +28,16 @@ import java.util.Set;
 import java.util.function.Function;
 
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
+import com.nvidia.spark.rapids.iceberg.ShimUtils;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetMetadataPrefetch.Header;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetMetadataPrefetch.Record;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetMetadataPrefetch.Request;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetRangeReader.Range;
 import org.apache.iceberg.shaded.org.apache.parquet.column.values.bloomfilter.BlockSplitBloomFilter;
 import org.apache.iceberg.shaded.org.apache.parquet.column.values.bloomfilter.BloomFilter;
 import org.apache.iceberg.shaded.org.apache.parquet.format.BloomFilterHeader;
 import org.apache.iceberg.shaded.org.apache.parquet.format.Util;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetMetadataPrefetch.Header;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetMetadataPrefetch.Record;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetMetadataPrefetch.Request;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetRangeReader.Range;
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.BloomFilterReader;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnPath;
@@ -50,13 +52,14 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
   private final Map<ColumnPath, BloomFilter> cache = new HashMap<>();
 
   private GpuParquetBloomFilterReader(Factory factory, BlockMetaData block) {
-    // Iceberg 1.9 requires this concrete superclass; readBloomFilter below owns the I/O.
-    super(factory.reader, block);
+    // Iceberg requires this concrete type. Its constructor only stores the reader;
+    // our readBloomFilter override owns all I/O and never calls the superclass reader.
+    super(null, block);
     prefetch = new GpuParquetMetadataPrefetch<>(block, factory.predicateColumns,
         column -> column.getBloomFilterOffset() >= 0,
         column -> {
           long start = column.getBloomFilterOffset();
-          int length = column.getBloomFilterLength();
+          int length = ShimUtils.bloomFilterLength(column);
           long limit = length > 0 ? factory.ranges.rangeEnd(start, length) :
               factory.ranges.getFileLength();
           factory.ranges.rangeEnd(start, limit - start);
@@ -99,22 +102,20 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
     }
   }
 
-  public static Function<BlockMetaData, BloomFilterReader> factory(ParquetFileReader reader,
-      IcebergInputFile inputFile, Set<ColumnPath> predicateColumns) {
-    return new Factory(reader, inputFile, predicateColumns);
+  public static Function<BlockMetaData, BloomFilterReader> factory(IcebergInputFile inputFile,
+      Set<ColumnPath> predicateColumns) {
+    return new Factory(inputFile, predicateColumns);
   }
 
   /** Shares a bounded read-ahead window across this file's row-group evaluations. */
   private static final class Factory implements Function<BlockMetaData, BloomFilterReader> {
     private static final int READ_AHEAD_BYTES = 32 * 1024;
-    private final ParquetFileReader reader;
     private final GpuParquetRangeReader ranges;
     private final Set<ColumnPath> predicateColumns;
     private long start;
     private byte[] bytes = new byte[0];
 
-    Factory(ParquetFileReader reader, IcebergInputFile inputFile, Set<ColumnPath> predicateColumns) {
-      this.reader = reader;
+    Factory(IcebergInputFile inputFile, Set<ColumnPath> predicateColumns) {
       this.ranges = new GpuParquetRangeReader(inputFile);
       this.predicateColumns = predicateColumns;
     }

@@ -15,9 +15,9 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["354"],"carryForward":"sameMinor"}
+{"spark":["350","400","411"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
-package com.nvidia.spark.rapids.iceberg.iceberg19x
+package com.nvidia.spark.rapids.iceberg.parquet
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, IOException}
 import java.nio.{ByteBuffer, ByteOrder}

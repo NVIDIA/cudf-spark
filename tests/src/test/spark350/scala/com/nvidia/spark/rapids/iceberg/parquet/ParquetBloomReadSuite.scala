@@ -15,9 +15,9 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["354"],"carryForward":"sameMinor"}
+{"spark":["350","400","411"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
-package com.nvidia.spark.rapids.iceberg.iceberg19x
+package com.nvidia.spark.rapids.iceberg.parquet
 
 import java.io.ByteArrayOutputStream
 import java.util.Collections
@@ -30,7 +30,7 @@ import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.iceberg.expressions.Expressions
 import org.apache.iceberg.parquet.GpuParquetIO
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{GpuParquetBloomFilterReader, ParquetFileReader}
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 
 class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
   test("direct bloom reads match native bytes and cache decoded objects") {
@@ -40,7 +40,7 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
     withResource(ParquetFileReader.open(GpuParquetIO.file(new MemoryFile(data).getDelegate))) {
       reader =>
         val block = reader.getRowGroups.get(0)
-        val actual = GpuParquetBloomFilterReader.factory(reader, input, Collections.emptySet())
+        val actual = GpuParquetBloomFilterReader.factory(input, Collections.emptySet())
           .apply(block)
         val expected = reader.getBloomFilterDataReader(block)
         block.getColumns.asScala.foreach { column =>
@@ -104,13 +104,15 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
   test("missing bloom lengths and truncated records preserve native behavior") {
     val data = rewriteFooter(pruningBytes(dictionary = false, bloomNDV = 100000)) { footer =>
       footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach(
-        _.getMeta_data.unsetBloom_filter_length()))
+        column => column.getMeta_data.getClass.getMethods
+          .find(_.getName == "unsetBloom_filter_length")
+          .foreach(_.invoke(column.getMeta_data))))
     }
     val input = new MemoryFile(data)
     withResource(ParquetFileReader.open(GpuParquetIO.file(new MemoryFile(data).getDelegate))) {
       reader =>
         val block = reader.getRowGroups.get(0)
-        val bloom = GpuParquetBloomFilterReader.factory(reader, input, Collections.emptySet())
+        val bloom = GpuParquetBloomFilterReader.factory(input, Collections.emptySet())
           .apply(block).readBloomFilter(block.getColumns.get(0))
         bloom should not be null
         bloom.findHash(bloom.hash(2)) shouldBe true
@@ -118,14 +120,14 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
     }
     val truncated = rewriteFooter(data) { footer =>
       footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach(
-        _.getMeta_data.setBloom_filter_length(1)))
+        _.getMeta_data.setBloom_filter_offset(data.length - 1L)))
     }
     val broken = new MemoryFile(truncated)
     val options = ParquetReadOptions.builder().build()
     withResource(ParquetFileReader.open(GpuParquetIO.file(new MemoryFile(truncated).getDelegate),
         options)) { reader =>
       val block = reader.getRowGroups.get(0)
-      GpuParquetBloomFilterReader.factory(reader, broken, Collections.emptySet()).apply(block)
+      GpuParquetBloomFilterReader.factory(broken, Collections.emptySet()).apply(block)
         .readBloomFilter(block.getColumns.get(0)) shouldBe null
       val filter = Expressions.equal("id", Int.box(3))
       val actual = ShimUtils.rowGroupFilter(reader, broken, options, filterSchema,
@@ -146,7 +148,7 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
       reader =>
         val blocks = reader.getRowGroups.asScala
         blocks.size should be > 1
-        val factory = GpuParquetBloomFilterReader.factory(reader, input, Collections.emptySet())
+        val factory = GpuParquetBloomFilterReader.factory(input, Collections.emptySet())
         val first = factory.apply(blocks.head)
         input.failVectorRead = true
         first.readBloomFilter(blocks.head.getColumns.get(0)) shouldBe null

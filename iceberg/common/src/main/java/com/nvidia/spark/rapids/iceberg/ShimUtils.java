@@ -42,6 +42,7 @@ import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.schema.SchemaWithPartnerVisitor;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType;
 import org.apache.iceberg.spark.source.GpuSparkScan;
 import org.apache.iceberg.types.Type;
@@ -120,6 +121,10 @@ public class ShimUtils {
             ParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
             Expression filter, boolean caseSensitive, GpuMetric dictFilterTime) {
         return IMPL.rowGroupFilter(reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime);
+    }
+
+    public static int bloomFilterLength(ColumnChunkMetaData column) {
+        return IMPL.bloomFilterLength(column);
     }
 
     public static boolean hasWriteDefault(Types.NestedField field) {

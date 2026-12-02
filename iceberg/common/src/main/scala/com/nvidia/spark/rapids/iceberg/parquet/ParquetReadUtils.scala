@@ -22,10 +22,13 @@ import java.util.function.{BiPredicate, Function => JFunction, IntPredicate}
 import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.GpuMetric
+import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.iceberg.Schema
 import org.apache.iceberg.expressions.{Binder, Expression}
 import org.apache.iceberg.parquet.{ParquetBloomRowGroupFilter, ParquetDictionaryRowGroupFilter, ParquetMetricsRowGroupFilter, ParquetSchemaUtil}
+import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
+import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPageReadStore
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{BloomFilterReader, ParquetFileReader}
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnPath}
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType
@@ -55,6 +58,31 @@ object ParquetReadUtils {
       dictFilterTime, (block, dictionary) =>
         dictionary.shouldRead(fileSchema, block, reader.getDictionaryReader(block)),
       block => reader.getBloomFilterDataReader(block))
+  }
+
+  def rowGroupFilter(
+      reader: ParquetFileReader,
+      inputFile: IcebergInputFile,
+      options: ParquetReadOptions,
+      requiredSchema: Schema,
+      fileSchema: MessageType,
+      filter: Expression,
+      caseSensitive: Boolean,
+      dictFilterTime: GpuMetric): IntPredicate = {
+    rowGroupFilter(reader.getRowGroups, requiredSchema, fileSchema, filter, caseSensitive,
+      dictFilterTime, (block, dictionary) => {
+        val store: DictionaryPageReadStore = reader.getDictionaryReader(block)
+        try {
+          dictionary.shouldRead(fileSchema, block, store)
+        } finally {
+          // Parquet in Iceberg 1.6 has no dictionary-store close contract.
+          store match {
+            case closeable: AutoCloseable => closeable.close()
+            case _ =>
+          }
+        }
+      }, GpuParquetBloomFilterReader.factory(inputFile,
+        filterColumns(requiredSchema, fileSchema, filter, caseSensitive)))
   }
 
   // The caller owns dictionary lifetime: older Parquet stores have no close method.

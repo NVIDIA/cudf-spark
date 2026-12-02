@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 
-package org.apache.iceberg.shaded.org.apache.parquet.hadoop;
+package com.nvidia.spark.rapids.iceberg.parquet;
 
-import static org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetRangeReader.MAX_BATCH_BYTES;
-import static org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetRangeReader.MAX_BATCH_RANGES;
+import static com.nvidia.spark.rapids.iceberg.parquet.GpuParquetRangeReader.MAX_BATCH_BYTES;
+import static com.nvidia.spark.rapids.iceberg.parquet.GpuParquetRangeReader.MAX_BATCH_RANGES;
 
 import java.io.ByteArrayInputStream;
 import java.io.EOFException;
@@ -31,7 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.GpuParquetRangeReader.Range;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetRangeReader.Range;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnPath;
