@@ -12,6 +12,7 @@ on:
       - '.github/actions/maven-cache/**'
       - '.github/actions/spark-archive-cache/**'
       - 'jenkins/databricks/maven_seed_v2.py'
+      - 'jenkins/databricks/maven-settings.xml'
       - '.github/workflows/databricks-ci/*maven_seed*.py'
       - '.github/workflows/databricks-ci/prime_legacy_maven.sh'
       - '**/pom.xml'
@@ -34,6 +35,10 @@ on:
       - '.github/workflows/cache.yml'
       - '.github/actions/maven-cache/settings.xml'
       - '.github/actions/spark-archive-cache/**'
+      - 'jenkins/databricks/maven_seed_v2.py'
+      - 'jenkins/databricks/maven-settings.xml'
+      - '.github/workflows/databricks-ci/publish_maven_seed.py'
+      - '.github/workflows/databricks-ci/prime_legacy_maven.sh'
   schedule:
     # JNI and private SNAPSHOTs can advance without a change in this repository.
     - cron: '43 4 * * *'
@@ -110,7 +115,7 @@ jobs:
     if: >-
       github.repository == 'NVIDIA/cudf-spark' && github.ref == 'refs/heads/main' &&
       github.workflow_ref == 'NVIDIA/cudf-spark/.github/workflows/cache.yml@refs/heads/main' &&
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       vars.DATABRICKS_CI_ENABLED == 'true'
     environment: databricks-ci
     runs-on:
