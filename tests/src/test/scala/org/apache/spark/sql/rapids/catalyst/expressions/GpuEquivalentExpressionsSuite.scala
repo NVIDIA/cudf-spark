@@ -16,12 +16,13 @@
 
 package org.apache.spark.sql.rapids.catalyst.expressions
 
-import com.nvidia.spark.rapids.{GpuAlias, GpuCaseWhen, GpuCast, GpuCoalesce, GpuIf, GpuIsNull, GpuLiteral, GpuMonotonicallyIncreasingID}
+import com.nvidia.spark.rapids.{GpuAlias, GpuCaseWhen, GpuCast, GpuCoalesce, GpuIf, GpuIsNull, GpuLiteral, GpuMonotonicallyIncreasingID, GpuScopedTieredProject}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq, Expression}
-import org.apache.spark.sql.rapids.{GpuAbs, GpuAdd, GpuAnd, GpuDecimalMultiply, GpuGreaterThan, GpuLessThanOrEqual, GpuMultiply, GpuSqrt, GpuSubtract}
+import org.apache.spark.sql.rapids.{GpuAbs, GpuAdd, GpuAnd, GpuDecimalMultiply, GpuGreaterThan,
+  GpuLessThanOrEqual, GpuMultiply, GpuOr, GpuSqrt, GpuSubtract}
 import org.apache.spark.sql.rapids.aggregate.GpuExtractChunk32
 import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, StringType}
 
@@ -195,6 +196,100 @@ class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
       Seq.empty, // No subexpressions
       Seq(sum),  // Should be unchanged
       Seq.empty) // No modified expressions
+  }
+
+  test("GpuAnd and GpuOr keep repeated side effects within a conditional right operand") {
+    val input = AttributeReference("input", IntegerType)()
+    val other = AttributeReference("other", IntegerType)()
+    val guard = GpuGreaterThan(input, GpuLiteral(0))
+    val logicalOperators: Seq[(String, (Expression, Expression) => Expression)] = Seq(
+      "GpuAnd" -> ((left, right) => GpuAnd(left, right)),
+      "GpuOr" -> ((left, right) => GpuOr(left, right)))
+
+    logicalOperators.foreach { case (name, operator) =>
+      val add = GpuAdd(input, other, failOnError = true)()
+      val firstPredicate = GpuGreaterThan(add, GpuLiteral(1))
+      val secondPredicate = GpuLessThanOrEqual(add, GpuLiteral(20))
+      val unrelatedPredicate = GpuGreaterThan(other, GpuLiteral(0))
+      val subtract = GpuSubtract(input, other, failOnError = true)()
+      val thirdPredicate = GpuGreaterThan(subtract, GpuLiteral(2))
+      val fourthPredicate = GpuLessThanOrEqual(subtract, GpuLiteral(30))
+      val expressions = Seq(
+        ("right operand",
+          operator(guard, GpuAnd(firstPredicate, secondPredicate)),
+          Seq(add)),
+        ("left-associative chain",
+          operator(operator(guard, firstPredicate), secondPredicate),
+          Seq(add)),
+        ("later left-associative suffix",
+          operator(operator(operator(guard, unrelatedPredicate), firstPredicate), secondPredicate),
+          Seq(add)),
+        ("scoped regions in both operands",
+          operator(
+            operator(guard, GpuAnd(firstPredicate, secondPredicate)),
+            GpuAnd(thirdPredicate, fourthPredicate)),
+          Seq(add, subtract)))
+
+      expressions.foreach { case (description, expression, expectedCommonExpressions) =>
+        withClue(s"$name $description: ") {
+          val tiers = GpuEquivalentExpressions.getExprTiers(Seq(expression))
+          assertResult(1)(tiers.size)
+          val scopedProjects = tiers.last.head.collect {
+            case scoped: GpuScopedTieredProject => scoped
+          }
+          assertResult(expectedCommonExpressions.size, tiers.last.head.treeString)(
+            scopedProjects.size)
+          val localExpressions = scopedProjects.flatMap { scoped =>
+            assert(scoped.exprTiers.size > 1)
+            undoSubstitutions(scoped.exprTiers.dropRight(1).flatten)
+          }
+          expectedCommonExpressions.foreach { expected =>
+            assert(localExpressions.exists(checkEquals(_, expected)))
+          }
+        }
+      }
+    }
+  }
+
+  test("GpuAnd and GpuOr extract safe or unconditionally evaluated subexpressions") {
+    val input = AttributeReference("input", IntegerType)()
+    val other = AttributeReference("other", IntegerType)()
+    val inputAttrs = AttributeSeq(Seq(input, other))
+    val guard = GpuGreaterThan(input, GpuLiteral(0))
+    val logicalOperators: Seq[(String, (Expression, Expression) => Expression)] = Seq(
+      "GpuAnd" -> ((left, right) => GpuAnd(left, right)),
+      "GpuOr" -> ((left, right) => GpuOr(left, right)))
+
+    logicalOperators.foreach { case (name, operator) =>
+      val safeAdd = GpuAdd(input, other, failOnError = false)()
+      val safeRight = GpuAnd(
+        GpuGreaterThan(safeAdd, GpuLiteral(1)),
+        GpuLessThanOrEqual(safeAdd, GpuLiteral(20)))
+      val safeExpression = operator(guard, safeRight)
+
+      withClue(s"$name safe right operand: ") {
+        validateExpressionTiers(
+          Seq(safeExpression),
+          inputAttrs,
+          Seq(safeAdd),
+          Seq.empty,
+          Seq(safeExpression))
+      }
+
+      val unconditionalAdd = GpuAdd(input, other, failOnError = true)()
+      val unconditionalExpression = operator(
+        GpuGreaterThan(unconditionalAdd, GpuLiteral(1)),
+        GpuLessThanOrEqual(unconditionalAdd, GpuLiteral(20)))
+
+      withClue(s"$name unconditional subexpression: ") {
+        validateExpressionTiers(
+          Seq(unconditionalExpression),
+          inputAttrs,
+          Seq(unconditionalAdd),
+          Seq.empty,
+          Seq(unconditionalExpression))
+      }
+    }
   }
 
   test("Children of conditional expressions: GpuIf with side effects") {

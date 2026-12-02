@@ -22,12 +22,13 @@ package org.apache.spark.sql.rapids.catalyst.expressions
 import scala.annotation.tailrec
 import scala.collection.mutable
 
-import com.nvidia.spark.rapids.{GpuAlias, GpuCaseWhen, GpuCoalesce, GpuCpuBridgeExpression, GpuExpression, GpuIf, GpuLeafExpression, GpuUnevaluable, RapidsConf}
+import com.nvidia.spark.rapids.{GpuAlias, GpuCaseWhen, GpuCoalesce, GpuCpuBridgeExpression, GpuExpression, GpuIf, GpuLeafExpression, GpuScopedTieredProject, GpuUnevaluable, RapidsConf}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSeq, AttributeSet, Expression, LeafExpression, PlanExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.{GpuAnd, GpuOr}
 
 /**
  * This class is used to compute equality of (sub)expression trees. Expressions can be added
@@ -118,9 +119,9 @@ class GpuEquivalentExpressions {
    * There are some special expressions that we should not recurse into all of its children.
    * Really this comes down to conditionals with side effects. This is because a conditional
    * on the CPU will not execute all of the paths and then pick the final answer out of the results.
-   * So if a conditional expression GpuIf, GpuCaseWhen, and GpuCoalesce show up we can only
-   * deduplicate expressions that are unconditionally executed. This is typically the first
-   * predicate, or the first expression for GpuCoalesce. We also skip CodegenFallback
+   * So if a conditional expression GpuIf, GpuCaseWhen, GpuCoalesce, GpuAnd, or GpuOr shows
+   * up we can only deduplicate expressions that are unconditionally executed. This is typically
+   * the first predicate, or the first expression for GpuCoalesce. We also skip CodegenFallback
    * but we don't use it on the GPU so it is kind of unneeded.
    */
   private def childrenToRecurse(expr: Expression): Seq[Expression] = expr match {
@@ -145,6 +146,18 @@ class GpuEquivalentExpressions {
         c.children.head :: Nil
       } else {
         c.children
+      }
+    case a: GpuAnd =>
+      if (hasSideEffects(a.right)) {
+        a.left :: Nil
+      } else {
+        a.children
+      }
+    case o: GpuOr =>
+      if (hasSideEffects(o.right)) {
+        o.left :: Nil
+      } else {
+        o.children
       }
     case other => other.children
   }
@@ -214,6 +227,10 @@ class GpuEquivalentExpressions {
       } else {
         Nil
       }
+    case a: GpuAnd if hasSideEffects(a.right) =>
+      Seq(a.children)
+    case o: GpuOr if hasSideEffects(o.right) =>
+      Seq(o.children)
     case _ => Nil
   }
 
@@ -429,12 +446,82 @@ object GpuEquivalentExpressions {
     }
   }
 
-  def getExprTiers(expressions: Seq[Expression]): Seq[Seq[Expression]] = {
+  private def getExprTiersInternal(expressions: Seq[Expression]): Seq[Seq[Expression]] = {
     // Get tiers of common expressions
     val expressionTiers = recurseCommonExpressions(expressions, Seq(expressions))
     val substitutionMap = mutable.HashMap.empty[Expression, Expression]
     // Update expression with common expressions from previous tiers
     recurseUpdateTiers(expressionTiers, Seq.empty, substitutionMap, 0)
+  }
+
+  private def hasSideEffects(expr: Expression): Boolean = expr match {
+    case gpu: GpuExpression => gpu.hasSideEffects
+    case _: AttributeReference => false
+    case _ => true
+  }
+
+  private def scopedTiers(expr: Expression): Option[Seq[Seq[Expression]]] = {
+    if (hasSideEffects(expr)) {
+      val tiers = getExprTiersInternal(Seq(expr))
+      if (tiers.length > 1) {
+        Some(tiers)
+      } else {
+        None
+      }
+    } else {
+      None
+    }
+  }
+
+  /**
+   * Keep CSE within the rows selected by a side-effecting AND/OR. SQL builds homogeneous logical
+   * chains left-associatively, so also look for the earliest suffix with reusable expressions and
+   * group that suffix into the conditional scope without changing operand order.
+   */
+  private def addScopedTieredProjects(expr: Expression): Expression = {
+    def scopeLogical(
+        left: Expression,
+        right: Expression,
+        operands: Seq[Expression],
+        makeExpression: (Expression, Expression) => Expression): Expression = {
+      scopedTiers(right) match {
+        case Some(tiers) =>
+          makeExpression(addScopedTieredProjects(left), GpuScopedTieredProject(tiers))
+        case None =>
+          val scopedSuffix = operands.indices.drop(1).dropRight(1).iterator.flatMap { index =>
+            val suffix = operands.drop(index).reduceRight(makeExpression)
+            scopedTiers(suffix).map(index -> _)
+          }.take(1).toSeq.headOption
+          scopedSuffix match {
+            case Some((index, tiers)) =>
+              val prefix = operands.take(index).map(addScopedTieredProjects)
+              (prefix :+ GpuScopedTieredProject(tiers)).reduceLeft(makeExpression)
+            case None =>
+              operands.map(addScopedTieredProjects).reduceLeft(makeExpression)
+          }
+      }
+    }
+
+    expr match {
+      case and: GpuAnd =>
+        def flattenAnd(current: Expression): Seq[Expression] = current match {
+          case GpuAnd(left, right) => flattenAnd(left) ++ flattenAnd(right)
+          case other => Seq(other)
+        }
+        scopeLogical(and.left, and.right, flattenAnd(and), GpuAnd)
+      case or: GpuOr =>
+        def flattenOr(current: Expression): Seq[Expression] = current match {
+          case GpuOr(left, right) => flattenOr(left) ++ flattenOr(right)
+          case other => Seq(other)
+        }
+        scopeLogical(or.left, or.right, flattenOr(or), GpuOr)
+      case other =>
+        other.mapChildren(addScopedTieredProjects)
+    }
+  }
+
+  def getExprTiers(expressions: Seq[Expression]): Seq[Seq[Expression]] = {
+    getExprTiersInternal(expressions.map(addScopedTieredProjects))
   }
 
   // Determine which of the inputAttrs are needed for remaining tiers
