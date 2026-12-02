@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import join
 import source
 
 with patch.object(sys, "path", [str(source.HERE.parent / "gpu-ci"), *sys.path]):
@@ -22,6 +23,10 @@ with patch.object(sys, "path", [str(source.HERE.parent / "gpu-ci"), *sys.path]):
 
 
 BASE, HEAD, MERGE, OTHER = (c * 40 for c in "abcd")
+
+
+def rerun_job(row):
+    return dict(row, run_attempt=2, started_at="2026-12-02T02:00:01Z", completed_at="2026-12-02T02:00:15Z")
 
 
 class GithubReadTest(unittest.TestCase):
@@ -139,9 +144,12 @@ def test_impact_zero():
         for suites, expected in (({}, None), ({"unit": {"enabled": False}}, None),
                                  ({"unit": {"groups": [group]}}, group["group"])):
             with self.subTest(suites=suites):
-                merge = self.commit({**files, catalog: json.dumps({"suites": suites})})
+                base = self.commit({**files, catalog: json.dumps({"suites": suites})})
+                # A proposed catalog must not suppress its own validation.
+                candidate = {"unit": {"enabled": False, "exclude_paths": ["**"], "groups": [group]}}
+                merge = self.commit({catalog: json.dumps({"suites": candidate}), "change": str(base)})
                 # This workspace intentionally has no checkout of the shared path selector.
-                result = subprocess.run(["bash", runner, self.root, self.base, merge],
+                result = subprocess.run(["bash", runner, self.root, base, merge],
                                         env={**os.environ, "GITHUB_WORKSPACE": str(self.root)},
                                         capture_output=True, text=True)
                 if expected is None:
@@ -192,19 +200,232 @@ def test_impact_zero():
         self.assertEqual(self.plan(self.base, renamed), self.full)
 
 
+class JoinedGateTest(unittest.TestCase):
+    def setUp(self):
+        self.rev = dict(base=BASE, head=HEAD, merge=MERGE, policy="0000", target="main", native=88)
+        self.native = dict(id=88, run_attempt=1, head_sha=HEAD, run_started_at="2026-12-02T01:00:00Z",
+                           status="completed", conclusion="success", path=join.NATIVE, event="push", workflow_id=7,
+                           head_branch="pull-request/12", actor={"login": "copy-pr-bot[bot]"},
+                           repository={"full_name": source.REPO}, head_repository={"full_name": source.REPO})
+        self.db = dict(self.native, id=99, path=join.DB, workflow_id=10, display_title="Databricks for GPU 88",
+                       event="workflow_run", head_branch="main", head_repository={"full_name": source.REPO},
+                       repository={"full_name": source.REPO})
+        def row(run, name, *steps):
+            passed = {"status": "completed", "conclusion": "success"}
+            return dict(run_id=run, run_attempt=1, name=name, steps=[dict(name=s, **passed) for s in steps], **passed)
+        self.queued = row(88, "Lane ut-1 / Standalone", "Run the shim group")
+        self.direct = row(88, "Lane it-1 / Direct / worker", "Run GPU tests for it-1", "Upload group JUnit results")
+        self.rows = {88: [row(88, "select"), self.queued, self.direct,
+                          row(88, f"Standalone GPU result {MERGE} policy 0000 target main")],
+                     99: [row(99, f"Databricks result {MERGE} policy 0000 target main", "Confirm Databricks receipts")]}
+        self.groups = ["ut-1", "it-1"]
+        self.first = self.native.copy()
+        self.extra = {}
+        get = patch.object(join, "api", side_effect=self.get)
+        self.getter = get.start()
+        self.addCleanup(get.stop)
+
+    def get(self, path, *, timeout=45):
+        if path.startswith("actions/workflows/10/runs?"):
+            self.assertIn("branch=main&event=workflow_run&created=", path)
+            return {"total_count": 1, "workflow_runs": [self.db]}
+        for run, rows in self.rows.items():
+            if path == f"actions/runs/{run}/attempts/1/jobs?per_page=100":
+                return {"total_count": len(rows), "jobs": rows}
+        return ({"actions/runs/99": self.db, "actions/workflows/databricks-ci.yml": {"id": 10},
+                 "actions/runs/88/attempts/1": self.first} | self.extra)[path]
+
+    def decision(self):
+        return join.decision(self.native, self.db, self.rev, self.groups)[0]
+
+    def test_independent_finish_orders_failure_and_cancellation(self):
+        self.assertEqual(self.decision(), "success")
+        for run in (self.native, self.db):
+            with patch.dict(run, status="in_progress", conclusion=None):
+                self.assertEqual(self.decision(), "pending")
+            for outcome in ("cancelled", "failure", "timed_out", "skipped", None):
+                with patch.dict(run, conclusion=outcome):
+                    self.assertEqual(self.decision(), "failure")
+            with patch.dict(run, status="in_progress", conclusion="success"), self.assertRaises(ValueError):
+                self.decision()
+        self.assertEqual(join.decision(self.native, None, self.rev, [])[0], "pending")
+
+    def test_stale_revision_skipped_and_spoofed_job_evidence(self):
+        for row, changes in ((self.rows[99][0], {"name": f"Databricks result {OTHER} policy 0000 target main"}),
+                             (self.rows[88][-1], {"conclusion": "skipped"}), (self.rows[99][0], {"steps": []}),
+                             (self.queued, {"run_id": 89}), (self.direct, {"steps": self.direct["steps"][:1]}),
+                             (self.direct, {"conclusion": "skipped"})):
+            with self.subTest(changes=changes), patch.dict(row, changes), self.assertRaises(ValueError):
+                self.decision()
+        self.rows[88].append(dict(self.queued, name="Lane it-1 / Standalone"))
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            self.decision()
+
+    def test_same_merge_retarget_needs_both_new_receipts_even_for_empty_plan(self):
+        self.groups = []
+        self.rows[88] = [self.rows[88][0], self.rows[88][-1]]
+        self.rev["target"] = "release/27.02"
+        for run_id, label in ((88, "Standalone GPU"), (99, "Databricks")):
+            with self.assertRaisesRegex(ValueError, f"Missing passing revision receipt: {label}"):
+                self.decision()
+            self.rows[run_id][-1]["name"] = f"{label} result {MERGE} policy 0000 target release/27.02"
+        self.assertEqual(self.decision(), "success")
+
+    def test_attempt_two_reuses_only_successful_work_from_same_selection(self):
+        self.native["run_attempt"] = 2
+        self.assertEqual(join.db_run(self.native)["id"], 99)
+        jobs = [rerun_job(self.rows[88][-1]), rerun_job(self.queued)]
+        self.extra["actions/runs/88/attempts/2"] = dict(self.native, run_started_at="2026-12-02T02:00:00Z")
+        self.extra["actions/runs/88/attempts/2/jobs?per_page=100"] = {"jobs": jobs, "total_count": 2}
+        self.assertEqual(self.decision(), "success")  # The direct native sibling and DB cells did not rerun.
+        for bad in ("cancelled", "skipped", "failure"):
+            with patch.dict(jobs[1], conclusion=bad), self.assertRaises(ValueError):
+                self.decision()
+        jobs[1] = rerun_job(self.rows[88][0])
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            self.decision()
+
+    def test_projected_select_and_lane_are_not_executions_or_a_fresh_result(self):
+        self.native["run_attempt"] = 2
+        prior = {"run_attempt": 2, "started_at": "2026-12-02T01:01:00Z", "completed_at": "2026-12-02T01:50:00Z",
+                 "steps": []}
+        fresh = rerun_job(self.rows[88][-1])
+        rows = [dict(self.rows[88][0], **prior), dict(self.direct, **prior), rerun_job(self.queued), fresh]
+        self.extra["actions/runs/88/attempts/2"] = dict(self.native, run_started_at="2026-12-02T02:00:00Z")
+        self.extra["actions/runs/88/attempts/2/jobs?per_page=100"] = {"jobs": rows, "total_count": len(rows)}
+        self.assertEqual(self.decision(), "success")
+        with patch.dict(fresh, prior), self.assertRaisesRegex(ValueError, "revision receipt"):
+            self.decision()
+        with patch.dict(rows[1], conclusion="cancelled"), self.assertRaisesRegex(ValueError, "did not pass"):
+            self.decision()
+
+    def test_only_trusted_controller_can_bind_native_run(self):
+        self.assertEqual(join.db_run(self.native)["id"], 99)
+        for changes in ({"workflow_id": 9}, {"head_branch": "pull-request/12"}, {"event": "push"},
+                        {"repository": {"full_name": "example/fork"}}, {"path": join.NATIVE}):
+            with patch.dict(self.db, changes), self.assertRaises(ValueError):
+                join.db_run(self.native)
+        with patch.dict(self.db, display_title="Databricks already scheduled"):
+            self.assertIsNone(join.db_run(self.native))
+        with self.assertRaisesRegex(ValueError, "More than one"):
+            join.db_run(self.native, notified_id=101)
+
+    def test_stale_notification_cannot_post_after_second_identity_read(self):
+        original = (self.native, "12", self.rev)
+        changed = (self.native, "12", dict(self.rev, merge=OTHER))
+        with (patch.dict(os.environ, REVISION=json.dumps(self.rev), GROUPS_JSON=json.dumps(self.groups), PLAN="success"),
+              patch.object(join, "event_run", return_value={"path": join.NATIVE}),
+              patch.object(join, "identity", side_effect=[original, changed]), patch.object(join, "post_status") as post,
+              self.assertRaisesRegex(ValueError, "state changed")):
+            join.main("gate")
+        post.assert_not_called()
+
+    def test_failure_requests_only_normal_cancel_of_opposite_running_attempt(self):
+        for failed, target in ((self.native, self.db), (self.db, self.native)):
+            with (self.subTest(source=failed["path"]), patch.dict(failed, conclusion="failure"),
+                  patch.dict(target, status="in_progress", conclusion=None),
+                  patch.dict(self.rows[failed["id"]][-1], conclusion="failure"),
+                  patch.dict(os.environ, EVENT_ACTION="completed", GITHUB_RUN_ATTEMPT="1"),
+                  patch.object(join, "identity", return_value=(self.native, "12", self.rev)),
+                  patch.object(join.subprocess, "run") as send):
+                self.extra["actions/runs/88"] = self.native
+                event = dict(failed, updated_at="2026-12-02T02:00:00Z")
+                def cancel():
+                    join.cancel_sibling(event, self.native, self.db, self.rev, failed["id"])
+                cancel()
+                send.assert_called_once_with(["gh", "api", "--method", "POST", "--silent",
+                    f"repos/{source.REPO}/actions/runs/{target['id']}/cancel"], check=True, timeout=15)
+                send.reset_mock()
+                with patch.dict(target, run_started_at=event["updated_at"]):
+                    cancel()
+                with patch.dict(target, run_attempt=2), patch.dict(self.extra, {f"actions/runs/{target['id']}/attempts/2":
+                        dict(target, run_started_at="2026-12-02T02:01:00Z")}):
+                    cancel()  # The run-level start may refer to the first attempt; the exact retry is newer.
+                with patch.dict(target, status="completed", conclusion="success"):
+                    cancel()
+                with patch.dict(event, run_attempt=2):
+                    cancel()
+                with patch.dict(os.environ, EVENT_ACTION="in_progress"):
+                    cancel()
+                with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"):
+                    cancel()
+                with patch.dict(self.rows[failed["id"]][-1], name="result for a different revision"):
+                    cancel()
+                with patch.dict(self.rev, target="release/27.02"):
+                    cancel()
+                send.assert_not_called()
+                with patch.dict(target, status="completed", conclusion="cancelled"):
+                    self.assertEqual(join.decision(self.native, self.db, self.rev, self.groups)[2], failed["id"])
+
+    def test_cancel_rechecks_actual_target_after_binding_and_never_retries_an_uncertain_post(self):
+        self.native["conclusion"] = "failure"
+        self.rows[88][-1]["conclusion"] = "failure"
+        self.db.update(status="in_progress", conclusion=None)
+        event = dict(self.native, updated_at="2026-12-02T02:00:00Z")
+        def cancel():
+            join.cancel_sibling(event, self.native, self.db, self.rev, 88)
+        with (patch.dict(os.environ, EVENT_ACTION="completed", GITHUB_RUN_ATTEMPT="1"),
+              patch.object(join, "identity", return_value=(self.native, "12", self.rev)),
+              patch.object(join.subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 15)) as send):
+            for changes in ({"run_attempt": 2}, {"status": "completed", "conclusion": "success"},
+                            {"head_branch": "other"}, {"repository": {"full_name": "example/fork"}},
+                            {"display_title": "Databricks for GPU 101"}):
+                reads = iter((self.db, dict(self.db, **changes)))
+                with self.subTest(changes=changes), patch.object(join, "api", side_effect=lambda path, **kw:
+                        next(reads) if path == "actions/runs/99" else self.get(path, **kw)):
+                    cancel()
+            send.assert_not_called()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                cancel()
+            self.assertEqual(send.call_count, 1)
+
+    def test_cancellation_needs_failure_from_current_attempt(self):
+        self.native.update(conclusion="failure", run_attempt=2, run_started_at="2026-12-02T02:00:00Z")
+        self.db.update(status="in_progress", conclusion=None)
+        event = dict(self.native, updated_at="2026-12-02T02:01:00Z")
+        marker = dict(rerun_job(self.rows[88][-1]), conclusion="failure")
+        self.extra.update({"actions/runs/88/attempts/2/jobs?per_page=100": {"jobs": [marker], "total_count": 1},
+                           "actions/runs/88/attempts/2": self.native})
+        with (patch.dict(os.environ, EVENT_ACTION="completed", GITHUB_RUN_ATTEMPT="1"),
+              patch.object(join, "identity", return_value=(self.native, "12", self.rev)),
+              patch.object(join.subprocess, "run") as send):
+            with patch.dict(marker, started_at="2026-12-02T01:01:00Z", completed_at="2026-12-02T01:15:00Z"):
+                join.cancel_sibling(event, self.native, self.db, self.rev, 88)
+            send.assert_not_called()
+            join.cancel_sibling(event, self.native, self.db, self.rev, 88)
+            send.assert_called_once()
+
+    def test_join_records_primary_failure_before_uncertain_cancel(self):
+        self.native["conclusion"] = self.rows[88][-1]["conclusion"] = "failure"
+        self.db.update(status="in_progress", conclusion=None)
+        event = dict(self.native, updated_at="2026-12-02T02:00:00Z")
+        with (patch.dict(os.environ, EVENT_ACTION="completed", GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="111",
+                         PLAN="success", REVISION=json.dumps(self.rev), GROUPS_JSON=json.dumps(self.groups)),
+              patch.object(join, "event_run", return_value=event),
+              patch.object(join, "identity", return_value=(self.native, "12", self.rev)),
+              patch.object(join, "post_status") as post):
+            def uncertain(*args, **kwargs):
+                post.assert_called_once_with(MERGE, "failure", "Standalone did not pass; inspect or re-run failed jobs", 88)
+                raise subprocess.TimeoutExpired("gh", 15)
+            with patch.object(join.subprocess, "run", side_effect=uncertain) as send, self.assertRaises(subprocess.TimeoutExpired):
+                join.main("gate")
+            send.assert_called_once()
+
+
 class SourceTest(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         self.event, self.output = root / "event.json", root / "output"
-        self.run = dict(id=88, run_attempt=2, workflow_id=7, path=".github/workflows/gpu-ci.yml",
+        self.run = dict(id=88, run_attempt=1, workflow_id=7, path=".github/workflows/gpu-ci.yml",
                         event="push", head_branch="pull-request/12", head_sha=HEAD,
                         actor={"login": "copy-pr-bot[bot]"}, head_repository={"full_name": source.REPO},
                         status="completed", conclusion="success")
-        self.event.write_text(json.dumps({"action": "completed", "workflow_run": deepcopy(self.run)}))
+        self.event.write_text(json.dumps({"action": "in_progress", "workflow_run": deepcopy(self.run)}))
         self.pr = dict(number=12, state="open", title="Documentation", mergeable=True, merge_commit_sha=MERGE,
-                       head={"sha": HEAD}, base={"sha": BASE, "ref": "main", "repo": {"full_name": source.REPO}})
+                       head={"sha": HEAD, "ref": "topic", "repo": {"full_name": "contributor/fork"}},
+                       base={"sha": BASE, "ref": "main", "repo": {"full_name": source.REPO}})
         self.parents = [{"sha": BASE}, {"sha": HEAD}]
         self.db = [dict(kind="databricks", runtime=v, mode=f"CI_PART{i}", group=f"db-{v}-part{i}")
                    for v in ("17.3", "18.3") for i in (1, 2)]
@@ -239,7 +460,8 @@ class SourceTest(unittest.TestCase):
                  f"actions/workflows/7/runs?branch={branch}&event=push&head_sha={HEAD}&per_page=1":
                      {"workflow_runs": [{"id": self.latest}]},
                  f"pulls/{self.pr_number}": self.pr,
-                 f'git/commits/{self.pr["merge_commit_sha"]}': {"parents": self.parents}}
+                 f'git/commits/{self.pr["merge_commit_sha"]}': {"sha": self.pr["merge_commit_sha"], "parents": self.parents}}
+        views["actions/runs/99/attempts/2"] = dict(id=99, run_attempt=2, run_started_at="2026-12-02T02:00:00Z")
         views.update({f"actions/runs/99/attempts/{n}/jobs?per_page=100": page for n, page in self.db_history.items()})
         return deepcopy(views[path])
 
@@ -247,25 +469,14 @@ class SourceTest(unittest.TestCase):
         with patch.object(sys, "argv", ["source.py", *args]):
             source.main()
 
-    def assert_post(self, state, sha=MERGE):
-        self.posts.assert_called_once()
-        cmd = self.posts.call_args.args[0]
-        self.assertIn("state=" + state, cmd)
-        self.assertIn(f"repos/{source.REPO}/statuses/{sha}", cmd)
-        self.assertNotIn(f"repos/{source.REPO}/statuses/{HEAD}", cmd)
-
-    def test_no_db_plan_is_not_a_standalone_skip(self):
-        oss = [{"kind": "unit", "group": "ut-1"}]
-        with patch.object(source.subprocess, "check_output", side_effect=[
-                b'{"run":false,"reduced_it":false}', json.dumps({"include": oss}).encode()]) as plan:
+    def test_db_controller_never_dispatches_standalone(self):
+        with patch.object(source.subprocess, "check_output", return_value=b'{"run":false,"reduced_it":false}') as plan:
             self.invoke("--candidate", ".")
-        cmd = plan.call_args_list[0].args[0]
+        cmd = plan.call_args.args[0]
         self.assertEqual(Path(cmd[2]).resolve(), source.HERE / "select-impact.py")
         self.assertEqual(cmd[-6:], ["--base", BASE, "--head", HEAD, "--merge", MERGE])
-        self.assertEqual(plan.call_args_list[1].args[0], ["bash", str(source.HERE.parent / "gpu-ci/select-groups.sh"),
-                                                        str(Path(".").resolve()), BASE, MERGE])
-        outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
-        self.assertEqual(json.loads(outputs["matrix"])["include"], oss)
+        self.assertEqual(plan.call_count, 1)
+        self.assertIn('matrix={"include":[]}', self.output.read_text().splitlines())
         self.posts.assert_not_called()
 
     def test_cluster_impact_is_independent_of_cpu_helper_tests(self):
@@ -336,14 +547,14 @@ class SourceTest(unittest.TestCase):
                 self.output.unlink(missing_ok=True)
                 with (
                     patch.dict(os.environ, DB_ENABLED="true", DB_RUNNER_GROUP="test-only"),
-                    patch.object(source, "standalone_rows", return_value=standalone),
+                    patch.object(source, "standalone_rows", side_effect=AssertionError("DB must not dispatch UT/IT")),
                     patch.object(subprocess, "check_output", side_effect=[json.dumps(db_plan), versions]),
                 ):
                     self.invoke("--candidate", str(root))
                 outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
                 rows = json.loads(outputs["matrix"])["include"]
-                self.assertEqual({r["group"]: r.get("targets") for r in rows if r["kind"] != "databricks"}, ut | it)
-                self.assertEqual([r for r in rows if r["kind"] == "databricks"], self.db if needs_db else [])
+                self.assertEqual({r["group"]: r.get("targets") for r in standalone}, ut | it)
+                self.assertEqual(rows, self.db if needs_db else [])
 
     def test_missing_invalid_or_disagreeing_base_rules_keep_full_standalone(self):
         root = source.HERE.parents[2]
@@ -379,11 +590,10 @@ class SourceTest(unittest.TestCase):
             with patch.dict(os.environ, DB_RUNNER_GROUP="test-only"):
                 with patch.dict(os.environ, DB_ENABLED="false"), self.assertRaisesRegex(ValueError, "required"):
                     self.invoke("--candidate", ".")
-                oss = [{"kind": "integration", "group": "it-1"}]
-                cmd.side_effect = [impact, versions, json.dumps({"include": oss}).encode()]
+                cmd.side_effect = [impact, versions]
                 self.invoke("--candidate", ".")
                 outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
-                self.assertEqual(json.loads(outputs["matrix"])["include"], oss + self.db)
+                self.assertEqual(json.loads(outputs["matrix"])["include"], self.db)
                 self.assertEqual((outputs["policy"], outputs["selection_attempt"]), ("0110", "1"))
                 for runtime, valid in (("17.3", True), ("99.1", False)):
                     cmd.side_effect = [impact, versions]
@@ -395,92 +605,23 @@ class SourceTest(unittest.TestCase):
                                 self.invoke("--cell", "--candidate", ".")
         self.posts.assert_not_called()
 
-    def test_skip_success_reports_on_the_exact_merge_only(self):
-        self.db_history.clear()  # No DB inventory lookup for a verified no-DB plan.
-        self.invoke("--status", "result")
-        self.assert_post("success")
-
-    def test_two_prs_sharing_one_head_receive_independent_results(self):
-        self.invoke("--status", "result")
-        self.assert_post("success")
-        self.posts.reset_mock()
-        self.run_id, self.latest, self.pr_number = 89, 89, 13
-        self.run.update(id=89, head_branch="pull-request/13")
-        self.event.write_text(json.dumps({"action": "completed", "workflow_run": self.run}))
-        self.pr.update(number=13, merge_commit_sha=OTHER)
-        self.pr["base"]["sha"] = "e" * 40
-        self.parents = [{"sha": "e" * 40}, {"sha": HEAD}]
-        with patch.dict(os.environ, {"EXPECTED_BASE": "e" * 40, "EXPECTED_MERGE": OTHER,
-                                     "MATRIX": self.matrix, "LANE_RESULT": "failure"}):
-            with self.assertRaisesRegex(ValueError, "lanes did not all pass"):
-                self.invoke("--status", "result")
-        self.assert_post("failure", OTHER)
-
-    def test_late_pending_event_cannot_overwrite_a_finished_run(self):
+    def test_only_first_native_start_can_schedule_db(self):
+        for action, attempt in (("completed", 1), ("in_progress", 2)):
+            self.event.write_text(json.dumps({"action": action, "workflow_run": dict(self.run, run_attempt=attempt)}))
+            with self.assertRaisesRegex(ValueError, "original native"):
+                self.invoke()
         self.event.write_text(json.dumps({"action": "in_progress", "workflow_run": self.run}))
-        self.invoke("--status", "pending")
+        with patch.dict(self.run, run_attempt=2, status="in_progress", conclusion=None):
+            self.invoke()
+        with patch.dict(self.run, status="completed", conclusion="cancelled"), self.assertRaises(ValueError):
+            self.invoke()
         self.posts.assert_not_called()
-        with patch.dict(self.run, {"status": "in_progress", "conclusion": None}):
-            self.invoke("--status", "pending")
-        self.assert_post("pending")
-
-    def test_completed_notification_sets_pending_before_databricks_work(self):
-        self.invoke("--status", "pending")
-        self.assert_post("pending")
-        self.assertEqual(self.output.read_text().strip(), f"receipt={MERGE}:1:67")
-
-    def test_exhausted_parent_read_finalizes_only_our_current_pending_status(self):
-        parent = f"git/commits/{MERGE}"
-        status = f"commits/{MERGE}/status?per_page=100"
-        receipt = f"{MERGE}:1:67"
-        gate = {"context": "GPU CI gate", "id": 67, "state": "pending",
-                "target_url": f"https://github.com/{source.REPO}/actions/runs/99"}
-        def exercise(*, gates=None, env=None, missing=parent, status_sha=MERGE, status_down=False, post_down=False, change=None,
-                     lookup=True, writes=0):
-            failed = False
-            def read(path):
-                nonlocal failed
-                if failed and change and path == change[0]:
-                    return change[1]
-                if path == missing or (path == status and status_down):
-                    failed = True
-                    raise source.GitHubReadUnavailable(f"GitHub GET {path} failed (HTTP 503, attempt 3/3)")
-                if path == status:
-                    return {"sha": status_sha, "statuses": [gate] if gates is None else gates}
-                return self.api(path)
-            self.posts.reset_mock()
-            self.posts.side_effect = subprocess.TimeoutExpired("status POST", 45) if post_down else None
-            with (patch.dict(os.environ, {"PENDING_RECEIPT": receipt, "EXPECTED_TARGET": "main", **(env or {})}),
-                  patch.object(source, "api", side_effect=read) as get,
-                  self.assertRaises(source.GitHubReadUnavailable) as error):
-                self.invoke("--status", "result")
-            self.assertIn(missing, str(error.exception))
-            self.assertEqual(sum(c.args[0] == status for c in get.call_args_list), int(lookup))
-            self.assertEqual(self.posts.call_count, writes)
-            if writes:
-                self.assert_post("failure", MERGE)
-        exercise(writes=1)
-        for g in (dict(gate, state="success"), dict(gate, id=68), dict(gate, target_url=gate["target_url"]+"1"),
-                  dict(gate, context="other")):
-            exercise(gates=[g])
-        exercise(gates=[])
-        exercise(gates=[gate, gate])
-        exercise(status_sha=HEAD)
-        exercise(status_down=True)
-        exercise(post_down=True, writes=1)
-        exercise(change=("git/ref/heads/pull-request/12", {"object": {"sha": OTHER}}), lookup=False)
-        exercise(change=("pulls/12", dict(self.pr, base=dict(self.pr["base"], ref="release/27.02"))), lookup=False)
-        for env in ({"PENDING_RECEIPT": ""}, {"PENDING_RECEIPT": f"{OTHER}:1:67"}, {"GITHUB_RUN_ATTEMPT": "2"},
-                    {"EXPECTED_MERGE": ""}, {"EXPECTED_POLICY": ""}, {"EXPECTED_TARGET": ""}, {"PLAN_RESULT": "failure"}):
-            exercise(env=env, lookup=False)
-        for path in ("actions/runs/88", "git/ref/heads/pull-request/12", "pulls/12"):
-            exercise(missing=path, lookup=False)
 
     def test_changed_title_cannot_reuse_previous_green(self):
         for title in ("[Databricks]", "[REDUCED-IT]", "[serial ut]", "[skip ci]"):
             with self.subTest(title=title), patch.dict(self.pr, {"title": title}):
                 with self.assertRaises(ValueError):
-                    self.invoke("--status", "result")
+                    self.invoke("--receipt")
                 self.posts.assert_not_called()
 
     def test_selected_requires_success_and_skip_requires_no_cells(self):
@@ -490,40 +631,40 @@ class SourceTest(unittest.TestCase):
                     {"MATRIX": selected, "LANE_RESULT": result}):
                 self.posts.reset_mock()
                 if ok:
-                    self.invoke("--status", "result")
+                    self.invoke("--receipt")
                 else:
                     with self.assertRaises(ValueError):
-                        self.invoke("--status", "result")
-                self.assert_post("success" if ok else "failure")
+                        self.invoke("--receipt")
+                self.posts.assert_not_called()
 
     def test_failed_or_cancelled_work_never_reports_success(self):
-        for field, result in (("parent", "failure"), ("parent", "cancelled"), ("plan", "failure"),
+        for field, result in (("plan", "failure"),
                               ("plan", "cancelled"), ("db", "failure"), ("db", "cancelled")):
             with self.subTest(field=field, result=result):
                 self.posts.reset_mock()
-                with patch.dict(self.run, {"conclusion": result} if field == "parent" else {}), patch.dict(
+                with patch.dict(
                         os.environ, {"PLAN_RESULT": result} if field == "plan" else
                         {"LANE_RESULT": result} if field == "db" else {}):
                     with self.assertRaises((ValueError, SystemExit)):
-                        self.invoke("--status", "result")
-                self.assert_post("failure")
+                        self.invoke("--receipt")
+                self.posts.assert_not_called()
 
     def test_failed_only_replay_keeps_verified_siblings_from_same_controller(self):
         with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", MATRIX=self.matrix, LANE_RESULT="success"):
-            rerun = dict(self.cells[-1], run_attempt=2)
+            rerun = rerun_job(self.cells[-1])
             self.cells[-1]["conclusion"] = "failure"
             self.db_history[2] = {"total_count": 1, "jobs": [rerun]}
-            self.invoke("--status", "result")
-            self.assert_post("success")
+            self.invoke("--receipt")
+            self.posts.assert_not_called()
             self.posts.reset_mock()
-            new_plan = dict(name="select", run_id=99, run_attempt=2, status="completed", conclusion="success")
+            new_plan = rerun_job(dict(name="select", run_id=99, status="completed", conclusion="success"))
             self.db_history[2] = {"total_count": 2, "jobs": [rerun, new_plan]}
             with self.assertRaisesRegex(ValueError, "Missing passing jobs"):
-                self.invoke("--status", "result")
-            self.assert_post("failure")
+                self.invoke("--receipt")
+            self.posts.assert_not_called()
 
     def test_bad_current_cell_cannot_fall_back_to_its_older_success(self):
-        cell = dict(self.cells[-1], run_attempt=2)
+        cell = rerun_job(self.cells[-1])
         cases = ([dict(cell, conclusion="cancelled")], [dict(cell, conclusion="skipped")],
                  [dict(cell, status="queued", conclusion=None)], [cell, cell],
                  [dict(cell, steps=[dict(step, conclusion="skipped") for step in cell["steps"]])],
@@ -535,8 +676,8 @@ class SourceTest(unittest.TestCase):
                 self.posts.reset_mock()
                 self.db_history[2] = {"total_count": len(rows), "jobs": rows}
                 with self.assertRaises(ValueError):
-                    self.invoke("--status", "result")
-                self.assert_post("failure")
+                    self.invoke("--receipt")
+                self.posts.assert_not_called()
 
     def test_missing_unseen_truncated_job_history_or_api_failure_sets_failure(self):
         for page in ({"total_count": 4, "jobs": self.cells[:-1]},
@@ -545,70 +686,112 @@ class SourceTest(unittest.TestCase):
                 self.posts.reset_mock()
                 self.db_history = {1: page} if page is not None else {}
                 with self.assertRaises((ValueError, KeyError)):
-                    self.invoke("--status", "result")
-                self.assert_post("failure")
+                    self.invoke("--receipt")
+                self.posts.assert_not_called()
 
     def test_result_only_rerun_requires_four_actual_previous_successes(self):
         self.db_history[2] = {"total_count": 1, "jobs": [{"name": "result", "run_id": 99, "run_attempt": 2}]}
         with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", MATRIX=self.matrix, LANE_RESULT="success"):
-            self.invoke("--status", "result")
-            self.assert_post("success")
+            self.invoke("--receipt")
+            self.posts.assert_not_called()
             for conclusion in ("failure", "cancelled", "skipped"):
                 self.posts.reset_mock()
                 with patch.dict(self.cells[-1], conclusion=conclusion), self.assertRaisesRegex(ValueError, "attempt 1"):
-                    self.invoke("--status", "result")
-                self.assert_post("failure")
+                    self.invoke("--receipt")
+                self.posts.assert_not_called()
             self.posts.reset_mock()
-            with patch.object(source.time, "monotonic", side_effect=[0, 1, 91]), self.assertRaisesRegex(ValueError, "Timed out"):
-                self.invoke("--status", "result")
-            self.assert_post("failure")
+            with patch("job_receipts.time") as clock, self.assertRaisesRegex(ValueError, "Timed out"):
+                clock.monotonic.side_effect = [0, 1, 91]
+                self.invoke("--receipt")
+            self.posts.assert_not_called()
 
-    def test_combined_gate_requires_each_standalone_and_databricks_lane(self):
-        rows = [{"kind": "unit", "group": "ut"}, {"kind": "integration", "group": "it"}, self.db[0]]
-        step = dict(name="Run the shim group", status="completed", conclusion="success")
-        jobs = [dict(run_id=99, name=f"Lane {group} / Standalone", status="completed", conclusion="success",
-                     steps=[step]) for group in ("ut", "it")] + [self.cells[0]]
-        jobs.append(dict(run_id=99, name="Lane ut / Databricks", status="completed", conclusion="skipped"))
-        self.db_history[1] = {"total_count": len(jobs), "jobs": jobs}
-        with patch.dict(os.environ, MATRIX=json.dumps({"include": rows}), LANE_RESULT="success"):
-            self.invoke("--status", "result")
-            self.assert_post("success")
-            for lane in jobs[:3]:
-                self.posts.reset_mock()
-                with patch.dict(lane, conclusion="cancelled"), self.assertRaises(ValueError):
-                    self.invoke("--status", "result")
-                self.assert_post("failure")
-            self.posts.reset_mock()
-            with patch.dict(jobs[-1], conclusion="success"), self.assertRaisesRegex(ValueError, "Inactive route"):
-                self.invoke("--status", "result")
-            self.assert_post("failure")
+    def test_pending_and_stale_parents_share_readiness_budget(self):
+        pending = dict(self.pr, mergeable=None, merge_commit_sha=None)
+        stale = dict(self.pr, merge_commit_sha=OTHER)
+        for snapshots, waits in (([self.pr], []), ([stale, self.pr], [2]), ([pending, stale, self.pr], [2, 5])):
+            pr_reads = iter(snapshots)
+
+            def read(path, *, timeout):
+                if path == "pulls/12":
+                    return next(pr_reads)
+                if path == f"git/commits/{OTHER}":
+                    return {"sha": OTHER, "parents": [{"sha": OTHER}, {"sha": HEAD}]}
+                return self.api(path)
+
+            with (self.subTest(waits=waits), patch.dict(os.environ, EXPECTED_MERGE=""),
+                  patch.object(source.time, "sleep") as sleep, patch.object(source, "api", side_effect=read) as get):
+                _, revisions = source.verify(self.run, "12")
+                self.assertEqual(revisions["merge"], MERGE)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], waits)
+                self.assertEqual([c.args[0] for c in get.call_args_list].count("pulls/12"), len(snapshots))
+                self.assertEqual([c.args[0] for c in get.call_args_list].count("git/ref/heads/pull-request/12"), len(waits))
+                self.assertEqual(sum(c.args[0].startswith("git/commits/") for c in get.call_args_list),
+                                 sum(p["mergeable"] is True for p in snapshots))
+                budgets = [c.kwargs["timeout"] for c in get.call_args_list]
+                self.assertTrue(45 >= max(budgets) >= min(budgets) > 0)
+                self.assertEqual(budgets, sorted(budgets, reverse=True))
+                self.posts.assert_not_called()
+
+        with (patch.object(source.time, "monotonic", side_effect=[0, 0, 44]),
+              patch.object(source, "api", return_value=pending) as get, patch.object(source.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "Timed out")):
+            source.verify(self.run, "12")
+        get.assert_called_once()
+        sleep.assert_not_called()
+
+        self.parents = [{"sha": OTHER}, {"sha": HEAD}]
+        with (patch.dict(os.environ, EXPECTED_MERGE=""), patch.object(source.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "3 readiness checks.*unexpected parents")):
+            source.verify(self.run, "12")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5])
+
+    def test_readiness_retry_does_not_follow_changed_identity(self):
+        pending = dict(self.pr, mergeable=None, merge_commit_sha=None)
+        for changes in ({"base": dict(self.pr["base"], sha=OTHER)}, {"base": dict(self.pr["base"], ref="release/27.02")},
+                        {"head": dict(self.pr["head"], ref="another")}, {"head": dict(self.pr["head"], sha=OTHER)},
+                        {"head": dict(self.pr["head"], repo={"full_name": "another/fork"})}, {"title": "[skip ci]"}):
+            snapshots = iter((pending, dict(self.pr, **changes)))
+
+            def read(path, *, timeout):
+                return next(snapshots) if path == "pulls/12" else self.api(path)
+
+            with (self.subTest(changes=changes), patch.dict(os.environ, EXPECTED_BASE="", EXPECTED_POLICY=""),
+                  patch.object(source, "api", side_effect=read) as get, self.assertRaises(ValueError)):
+                source.verify(self.run, "12")
+            self.assertEqual(get.call_count, 3)  # PR, copied ref, changed PR; never fetch its commit.
+        for changed in (dict(self.pr, mergeable=False), dict(self.pr, merge_commit_sha=OTHER)):
+            with patch.object(source, "api", return_value=changed) as get, self.assertRaises(ValueError):
+                source.verify(self.run, "12")
+            get.assert_called_once()
+        self.posts.assert_not_called()
 
     def test_wrong_merge_lineage_cannot_publish(self):
         for parents in ([HEAD, BASE], [BASE, OTHER], [OTHER, HEAD], [BASE, HEAD, OTHER]):
             with self.subTest(parents=parents):
                 self.parents = [{"sha": sha} for sha in parents]
-                with self.assertRaisesRegex(ValueError, "parents"):
-                    self.invoke("--status", "result")
+                with patch.object(source.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, "parents"):
+                    self.invoke("--receipt")
+                sleep.assert_not_called()
                 self.posts.assert_not_called()
 
     def test_base_advanced_after_plan_with_same_head(self):
         self.pr["base"]["sha"] = OTHER
         with self.assertRaisesRegex(ValueError, "revision changed"):
-            self.invoke("--status", "result")
+            self.invoke("--receipt")
         self.posts.assert_not_called()
 
     def test_wrong_actor_repository_or_attempt_cannot_publish(self):
         for change in ({"actor": {"login": "someone"}}, {"head_repository": {"full_name": "fork/repo"}},
-                       {"run_attempt": 3}, {"workflow_id": 8}, {"event": "workflow_dispatch"}):
+                       {"run_attempt": 0}, {"workflow_id": 8}, {"event": "workflow_dispatch"}):
             with self.subTest(change=change), patch.dict(self.run, change):
                 with self.assertRaisesRegex(ValueError, "copy-pr-bot"):
-                    self.invoke("--status", "result")
+                    self.invoke("--receipt")
                 self.posts.assert_not_called()
 
     def test_approval_superseded_or_copy_moved(self):
         for self.latest, self.copy in ((90, HEAD), (88, OTHER)):
             with self.assertRaises(ValueError):
-                self.invoke("--status", "result")
+                self.invoke("--receipt")
             self.posts.assert_not_called()
 
     def test_skip_or_unsupported_branch_does_not_call_selectors(self):
@@ -619,14 +802,8 @@ class SourceTest(unittest.TestCase):
                     cmd.assert_not_called()
                     self.assertIn('matrix={"include":[]}', self.output.read_text().splitlines())
 
-    def test_lane_limit_keeps_combined_job_receipts_on_one_page(self):
-        standalone = [{"kind": "unit", "group": f"ut-{i}"} for i in range(44)]
-        with patch.object(source, "db_rows", return_value=self.db), patch.object(source, "standalone_rows", return_value=standalone):
+    def test_db_lane_limit_keeps_receipts_on_one_page(self):
+        rows = [{"group": str(i)} for i in range(source.MAX_LANES + 1)]
+        with patch.object(source, "db_rows", return_value=rows), self.assertRaisesRegex(ValueError, "at most"):
             self.invoke("--candidate", ".")
-            outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
-            self.assertEqual(len(json.loads(outputs["matrix"])["include"]), 48)
-            self.output.unlink()
-            standalone.append({"kind": "unit", "group": "another"})
-            with self.assertRaisesRegex(ValueError, "selected 49 lanes; at most 48"):
-                self.invoke("--candidate", ".")
-            self.assertFalse(self.output.exists())
+        self.assertFalse(self.output.exists())

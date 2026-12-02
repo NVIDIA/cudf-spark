@@ -3,6 +3,7 @@
 
 """Verify the latest execution of each required matrix job on a selective rerun."""
 
+from datetime import datetime
 import time
 
 
@@ -17,6 +18,60 @@ def passed(row, label):
         raise ValueError(f"{label}: {row['status']} / {row['conclusion']}; a passing execution is required")
 
 
+def _timestamp(row, key):
+    value = row.get(key)
+    if isinstance(value, str):
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if timestamp.tzinfo is not None:
+            return timestamp
+    raise ValueError(f"Missing or ambiguous {key} in rerun receipts")
+
+
+def attempt_jobs(run, attempt, api, *, deadline=None):
+    """Return this attempt's jobs, excluding only successes completed before the attempt."""
+    def get(path):
+        timeout = 15 if deadline is None else min(15, deadline - time.monotonic())
+        if timeout <= 0:
+            raise ValueError("Timed out checking matrix job receipts")
+        return api(path, timeout=timeout)
+
+    path = f"actions/runs/{run}/attempts/{attempt}"
+    page = get(path + "/jobs?per_page=100")
+    jobs = page["jobs"]
+    if (not isinstance(jobs, list) or type(page["total_count"]) is not int
+            or len(jobs) != page["total_count"] or len(jobs) > 100
+            or any(not isinstance(j, dict) or not isinstance(j.get("name"), str)
+                   or type(j.get("run_id")) is not int or j["run_id"] != run
+                   or type(j.get("run_attempt", attempt)) is not int
+                   or j.get("run_attempt", attempt) != attempt for j in jobs)):
+        raise ValueError(f"Incomplete or mismatched jobs for run {run} attempt {attempt}")
+    if not jobs:
+        raise NotVisible(f"No visible jobs for run {run} attempt {attempt}")
+    def successful(job):
+        return (job.get("status"), job.get("conclusion")) == ("completed", "success")
+
+    if attempt == 1 or not any(map(successful, jobs)):
+        return jobs
+
+    meta = get(path)
+    if (type(meta.get("id")) is not int or meta["id"] != run
+            or type(meta.get("run_attempt")) is not int or meta["run_attempt"] != attempt):
+        raise ValueError(f"Mismatched rerun metadata for run {run} attempt {attempt}")
+    boundary = _timestamp(meta, "run_started_at")
+    # GitHub can repeat prior successes under new job IDs, with or without steps.
+    # Never count these copies: verify the original execution in the older attempt.
+    current_jobs = []
+    for job in jobs:
+        if successful(job):
+            start, end = _timestamp(job, "started_at"), _timestamp(job, "completed_at")
+            if start <= end < boundary:
+                continue
+            if not boundary <= start <= end:
+                raise ValueError(f"Ambiguous execution time for {job['name']} in attempt {attempt}")
+        current_jobs.append(job)
+    return current_jobs
+
+
 def require_jobs(run, current, steps, inactive, api, selection_attempt):
     if not steps or run < 1 or not 1 <= selection_attempt <= current:
         raise ValueError("Invalid run, selection attempt or empty matrix")
@@ -26,20 +81,7 @@ def require_jobs(run, current, steps, inactive, api, selection_attempt):
         try:
             # Newest execution wins. An explicit cancellation/failure must never borrow an older pass.
             for attempt in range(current, max(selection_attempt - 1, current - 32), -1):
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise ValueError("Timed out checking matrix job receipts")
-                page = api(f"actions/runs/{run}/attempts/{attempt}/jobs?per_page=100", timeout=min(15, left))
-                jobs = page["jobs"]
-                if (not isinstance(jobs, list) or type(page["total_count"]) is not int
-                        or len(jobs) != page["total_count"] or len(jobs) > 100
-                        or any(not isinstance(j, dict) or not isinstance(j.get("name"), str)
-                               or type(j.get("run_id")) is not int or j["run_id"] != run
-                               or type(j.get("run_attempt", attempt)) is not int
-                               or j.get("run_attempt", attempt) != attempt for j in jobs)):
-                    raise ValueError(f"Incomplete or mismatched jobs for run {run} attempt {attempt}")
-                if not jobs:
-                    raise NotVisible(f"No visible jobs for run {run} attempt {attempt}")
+                jobs = attempt_jobs(run, attempt, api, deadline=deadline)
                 by_name = {}
                 for job in jobs:
                     name = job["name"]

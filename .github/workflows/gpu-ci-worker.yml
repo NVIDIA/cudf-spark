@@ -5,6 +5,12 @@ name: GPU CI worker
 run-name: ${{ inputs.request-id }}
 
 on:
+  workflow_call:
+    inputs:
+      source-ref: {required: true, type: string}
+      source-sha: {required: true, type: string}
+      runner: {required: true, type: string}
+      workload: {required: true, type: string}
   workflow_dispatch:
     inputs:
       request-id: {required: true, type: string}
@@ -23,15 +29,20 @@ permissions:
 jobs:
   worker:
     name: worker
-    if: github.repository == 'NVIDIA/cudf-spark'
+    if: >-
+      github.repository == 'NVIDIA/cudf-spark' &&
+      startsWith(github.ref, 'refs/heads/pull-request/') && github.ref == inputs.source-ref && github.sha == inputs.source-sha &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.actor == 'copy-pr-bot[bot]' && !github.event.deleted && github.event.after == github.sha))
     runs-on: ${{ fromJSON(inputs.runner) }}
-    timeout-minutes: &worker-minutes ${{ fromJSON(inputs.workload).kind == 'integration' && 240 || fromJSON(inputs.workload).shims[1] && 180 || 150 }}
+    timeout-minutes: &worker-minutes ${{ fromJSON(fromJSON(inputs.workload).row).kind == 'integration' && 240 || fromJSON(fromJSON(inputs.workload).row).shims[1] && 180 || 150 }}
     env:
-      SCALA: ${{ fromJSON(inputs.workload).scala }}
-      GROUP: ${{ fromJSON(inputs.workload).group }}
-      KIND: ${{ fromJSON(inputs.workload).kind }}
+      SCALA: ${{ fromJSON(fromJSON(inputs.workload).row).scala }}
+      GROUP: ${{ fromJSON(fromJSON(inputs.workload).row).group }}
+      KIND: ${{ fromJSON(fromJSON(inputs.workload).row).kind }}
     steps:
       - name: Verify coordinator and source
+        if: github.event_name == 'workflow_dispatch'
         uses: NVIDIA/spark-rapids-common/runner-queue-fallback/guard@main
         with:
           request-id: ${{ inputs.request-id }}
@@ -40,9 +51,8 @@ jobs:
           source-ref: ${{ inputs.source-ref }}
           source-sha: ${{ inputs.source-sha }}
 
-      # No candidate code or checkout until the coordinator, runner and live PR all match.
-      - name: Locate controller code
-        id: controller
+      - name: Verify dispatch came from the approved copy
+        if: github.event_name == 'workflow_dispatch'
         timeout-minutes: 3
         uses: actions/github-script@v9
         env:
@@ -55,13 +65,13 @@ jobs:
             const {data: parent} = await api.rest.actions.getWorkflowRun({
               ...context.repo, run_id: Number(process.env.PARENT),
             });
-            if (parent.path !== '.github/workflows/databricks-ci.yml' || parent.event !== 'workflow_run' ||
-                parent.head_branch !== 'main' || parent.head_repository?.full_name !== process.env.GITHUB_REPOSITORY ||
-                !/^[0-9a-f]{40}$/.test(parent.head_sha)) throw new Error('Invalid GPU CI controller');
-            core.setOutput('sha', parent.head_sha);
+            if (parent.path !== '.github/workflows/gpu-ci.yml' || parent.event !== 'push' ||
+                parent.actor?.login !== 'copy-pr-bot[bot]' || parent.head_repository?.full_name !== process.env.GITHUB_REPOSITORY ||
+                parent.head_sha !== context.sha || 'refs/heads/' + parent.head_branch !== context.ref)
+              throw new Error('Dispatch has no matching approved copy');
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ steps.controller.outputs.sha }}
+          ref: ${{ github.sha }}
           path: control
           sparse-checkout: |
             .github/workflows/gpu-ci/standalone.py
@@ -69,13 +79,14 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Check PR revision
+        id: revision
         env:
-          SOURCE_REF: ${{ inputs.source-ref }}
-          SOURCE_SHA: ${{ inputs.source-sha }}
-          WORKLOAD: ${{ inputs.workload }}
+          APPROVAL_RUN_ID: ${{ inputs.parent-run-id || github.run_id }}
+          APPROVAL_RUN_ATTEMPT: ${{ inputs.parent-run-attempt || github.run_attempt }}
+          INPUTS: ${{ inputs.workload }}
           WORKER_MINUTES: *worker-minutes
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I control/.github/workflows/gpu-ci/standalone.py worker
+        run: python3 -I control/.github/workflows/gpu-ci/standalone.py
 
       - name: Checkout tested merge and pinned submodules
         uses: NVIDIA/spark-rapids-common/checkout@main
@@ -90,7 +101,7 @@ jobs:
           MERGE_SHA: ${{ fromJSON(inputs.workload).merge-sha }}
           BASE_SHA: ${{ fromJSON(inputs.workload).base-sha }}
           HEAD_SHA: ${{ inputs.source-sha }}
-          WORKLOAD: ${{ inputs.workload }}
+          WORKLOAD: ${{ fromJSON(inputs.workload).row }}
         run: |
           set -euo pipefail
           if [[ "$(git rev-parse HEAD)" != "$MERGE_SHA" || "$(git show -s --format=%P HEAD)" != "$BASE_SHA $HEAD_SHA" ]]; then
@@ -174,20 +185,20 @@ jobs:
         env:
           IMAGE: ${{ steps.local-image.outputs.image || steps.image.outputs.image }}
           CACHE_HIT: ${{ steps.cache.outcome == 'success' && (steps.cache.outputs.cache-hit == 'true' || (env.KIND == 'unit' && startsWith(steps.cache.outputs.cache-matched-key, format('{0}-premerge-', steps.key.outputs.stem)))) }}
-          PARALLEL_UT: ${{ fromJSON(inputs.workload).parallel-ut }}
-          SHIMS: ${{ toJSON(fromJSON(inputs.workload).shims) }}
-          SPARK_SHIM: ${{ fromJSON(inputs.workload).shim }}
-          SHARD: ${{ fromJSON(inputs.workload).shard }}
+          PARALLEL_UT: ${{ steps.revision.outputs.parallel-ut }}
+          SHIMS: ${{ toJSON(fromJSON(fromJSON(inputs.workload).row).shims) }}
+          SPARK_SHIM: ${{ fromJSON(fromJSON(inputs.workload).row).shim }}
+          SHARD: ${{ fromJSON(fromJSON(inputs.workload).row).shard }}
           SPARK_TARBALL: ${{ steps.spark.outputs.path }}
-          REDUCED_IT: ${{ fromJSON(inputs.workload).reduced-it }}
+          REDUCED_IT: ${{ steps.revision.outputs.reduced-it }}
           TARGETS_JSON: ${{ steps.group.outputs.targets }}
         run: bash .github/workflows/gpu-ci/run-group.sh
       - name: Upload group JUnit results
         if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ${{ env.GROUP }}-junit-${{ github.run_id }}
-          path: ${{ env.KIND == 'unit' && format('{0}/unit-junit/', runner.temp) || format('target/gpu-it-junit/{0}-{1}/*.xml', env.SCALA, fromJSON(inputs.workload).shard) }}
+          name: ${{ env.GROUP }}-junit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.KIND == 'unit' && format('{0}/unit-junit/', runner.temp) || format('target/gpu-it-junit/{0}-{1}/*.xml', env.SCALA, fromJSON(fromJSON(inputs.workload).row).shard) }}
           if-no-files-found: error
           retention-days: 7
       - name: Remove local build tag

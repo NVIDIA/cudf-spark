@@ -23,9 +23,9 @@ groups. See the [impact rules](gpu-ci/AGENTS.md). The same GPU gate requires
 or the Databricks detector selects the change; otherwise it allocates no clusters.
 A `[skip ci]` title takes precedence over all three.
 
-[Selected UT, IT and Databricks groups](gpu-ci/AGENTS.md) run in parallel as
-runners and clusters become available. A terminal failure cancels outstanding
-groups; cluster cleanup still runs.
+The copy-bot push runs standalone UT and IT directly. The trusted Databricks
+workflow starts alongside them, without giving the copied branch workspace
+credentials. The [GPU CI gate](gpu-ci-result.yml) requires both results.
 
 ## Shared dependency caches
 

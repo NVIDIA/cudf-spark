@@ -26,9 +26,9 @@ reconciliation before retrying it.
 
 ## Configuration
 
-- Use a protected GitHub environment named `databricks-ci`. Allow deployments
-  from the exact `main` branch only, not tags or copied PR branches. Do not
-  put these tokens in repository or organization secrets.
+- Use the `databricks-ci` environment. Allow only the branch rules `main` and
+  `release/*`; do not allow tags or copied PR branches. Keep workspace tokens
+  out of repository and organization secrets.
 - Store one token per workspace in that environment: `DATABRICKS_AWS2_TOKEN`,
   `DATABRICKS_AWS_TOKEN` and `DATABRICKS_AZURE3_TOKEN`. Its
   `DATABRICKS_PROFILES_JSON` variable maps each profile to its HTTPS `host`,

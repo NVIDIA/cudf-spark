@@ -19,7 +19,8 @@ jobs:
     if: >-
       github.repository == 'NVIDIA/cudf-spark' && github.ref == 'refs/heads/main' &&
       github.workflow_ref == 'NVIDIA/cudf-spark/.github/workflows/databricks-ci.yml@refs/heads/main' &&
-      github.event_name == 'workflow_run' && github.event.action == 'completed' &&
+      github.event_name == 'workflow_run' && github.event.action == 'in_progress' &&
+      github.event.workflow_run.run_attempt == 1 &&
       github.event.workflow_run.actor.login == 'copy-pr-bot[bot]' && vars.DATABRICKS_CI_ENABLED == 'true'
     runs-on:
       group: ${{ vars.DATABRICKS_CI_RUNNER_GROUP }}

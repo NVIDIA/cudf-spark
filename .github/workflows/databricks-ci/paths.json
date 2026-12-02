@@ -8,6 +8,8 @@
     ".github/workflows/databricks-ci/",
     ".github/workflows/gpu-ci.yml",
     ".github/workflows/gpu-ci-lane.yml",
+    ".github/workflows/gpu-ci-worker.yml",
+    ".github/workflows/gpu-ci-result.yml",
     ".github/workflows/gpu-ci/",
     ".github/gpu-ci-suites.json",
     "jenkins/databricks/"

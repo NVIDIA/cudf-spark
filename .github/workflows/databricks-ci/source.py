@@ -14,8 +14,8 @@ import time
 
 REPO = "NVIDIA/cudf-spark"
 HERE = Path(__file__).resolve().parent
-# Each lane has two routes; pending, select and result also occupy the 100-job receipt page.
-MAX_LANES = (100 - 3) // 2
+# Keep room for selection and result in the 100-job receipt page.
+MAX_LANES = 98
 
 
 class GitHubReadUnavailable(ValueError):
@@ -56,9 +56,9 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def request():
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    original = event["workflow_run"]
+def request(original=None, *, allow_newer_attempt=False):
+    if original is None:
+        original = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
     run = api("actions/runs/" + str(int(original["id"])))
     branch = run["head_branch"]
     match = re.fullmatch(r"pull-request/([1-9][0-9]*)", branch)
@@ -66,7 +66,8 @@ def request():
           and match and run["event"] == "push" and run["path"] == ".github/workflows/gpu-ci.yml"
           and run["head_repository"]["full_name"] == REPO and run["actor"]["login"] == "copy-pr-bot[bot]"
           and run["workflow_id"] == api("actions/workflows/gpu-ci.yml")["id"]
-          and run["id"] == original["id"] and run["run_attempt"] == original["run_attempt"]
+          and run["id"] == original["id"] and (run["run_attempt"] == original["run_attempt"] or
+              (allow_newer_attempt and 0 < original["run_attempt"] < run["run_attempt"]))
           and run["head_sha"] == original["head_sha"],
           "Not the current copy-pr-bot GPU CI request")
     head = run["head_sha"]
@@ -77,36 +78,50 @@ def request():
     return run, match[1]
 
 
-def pr_revision(run, number):
+def verify(run, number):
     head = run["head_sha"]
+    deadline = time.monotonic() + 45
+    initial = None
+
+    def remaining():
+        left = deadline - time.monotonic()
+        check(left > 0, f"Timed out waiting for the test merge of PR #{number}")
+        return left
+
     for delay in (0, 2, 5):
-        time.sleep(delay)
-        pr = api(f"pulls/{number}")
-        check(pr["state"] == "open" and pr["head"]["sha"] == head and pr["base"]["repo"]["full_name"] == REPO,
-              "PR is closed or no longer matches the copied head")
-        if pr.get("mergeable") is not None:
-            break
-    base, merge = pr["base"]["sha"], pr["merge_commit_sha"]
-    check(pr.get("mergeable") is True and all(re.fullmatch(r"[0-9a-f]{40}", x or "") for x in (base, head, merge)),
-          "No current testable PR merge; retry once GitHub has computed it")
-    policy = "".join("1" if re.search(regex, pr["title"], re.I) else "0" for regex in
-                     (r"\[skip ci\]", r"\[databricks\]", r"\[reduced-it\]", r"\[serial[ -]ut\]"))
-    for name, value in (("EXPECTED_BASE", base), ("EXPECTED_HEAD", head), ("EXPECTED_MERGE", merge),
-                        ("EXPECTED_POLICY", policy)):
-        check(not os.environ.get(name) or os.environ[name] == value, "PR revision changed after selection")
-    return pr, {"base": base, "head": head, "merge": merge, "policy": policy}
-
-
-def verify(run, number, *, on_parent_read_failure=None):
-    pr, revisions = pr_revision(run, number)
-    try:
-        parents = api(f"git/commits/{revisions['merge']}")["parents"]
-    except GitHubReadUnavailable:
-        if on_parent_read_failure is not None:
-            on_parent_read_failure(revisions)
-        raise
-    check([p["sha"] for p in parents] == [revisions["base"], revisions["head"]], "Synthetic merge has unexpected parents")
-    return pr, revisions
+        if delay:
+            check(remaining() > delay, f"Timed out waiting for the test merge of PR #{number}")
+            time.sleep(delay)
+            copy = api(f"git/ref/heads/{run['head_branch']}", timeout=remaining())
+            check(copy["object"]["sha"] == head, "Copied branch has advanced")
+        pr = api(f"pulls/{number}", timeout=remaining())
+        base, merge = pr["base"]["sha"], pr.get("merge_commit_sha")
+        check(pr["number"] == int(number) and pr["state"] == "open" and pr["head"]["sha"] == head
+              and pr["base"]["repo"]["full_name"] == REPO, "PR is closed or no longer matches the copied head")
+        check(pr["mergeable"] is True or pr["mergeable"] is None, "No current testable PR merge")
+        check(all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head))
+              and (merge is None or re.fullmatch(r"[0-9a-f]{40}", merge)), "Invalid PR revision")
+        policy = "".join("1" if re.search(regex, pr["title"], re.I) else "0" for regex in
+                         (r"\[skip ci\]", r"\[databricks\]", r"\[reduced-it\]", r"\[serial[ -]ut\]"))
+        identity = (pr["base"]["ref"], base, pr["head"]["repo"]["full_name"], pr["head"]["ref"], policy)
+        check(initial is None or initial == identity, "PR source, target or test policy changed while waiting")
+        initial = identity
+        revisions = {"base": base, "head": head, "merge": merge, "policy": policy}
+        for key, value in {**revisions, "target": pr["base"]["ref"]}.items():
+            expected = os.environ.get("EXPECTED_" + key.upper())
+            check(not expected or (key == "merge" and value is None) or expected == value,
+                  "PR revision changed after selection")
+        if pr["mergeable"] is None or merge is None:
+            reason = "GitHub has not computed a test merge"
+            continue
+        commit = api(f"git/commits/{merge}", timeout=remaining())
+        check(commit["sha"] == merge, "Unexpected synthetic merge commit identity")
+        parents = [p["sha"] for p in commit["parents"]]
+        if parents == [base, head]:
+            return pr, revisions
+        reason = f"Synthetic merge {merge} has unexpected parents: expected {[base, head]}, got {parents}"
+        check(not os.environ.get("EXPECTED_MERGE"), reason)  # A pinned Git commit cannot acquire new parents.
+    raise ValueError(f"PR #{number} after 3 readiness checks: {reason}")
 
 
 def db_rows(candidate, revisions, title):
@@ -127,6 +142,11 @@ def db_rows(candidate, revisions, title):
           "No supported Databricks runtime found for the selected merge")
     return [dict(kind="databricks", group=f"db-{version}-part{n}", runtime=version, mode=f"CI_PART{n}")
             for version in sorted(versions) for n in (1, 2)]
+
+
+def eligible_branch(branch, policy):
+    release = re.fullmatch(r"release/([0-9]{2}\.[0-9]{2})", branch)
+    return policy[0] == "0" and (branch == "main" or bool(release and release[1] >= "27.02"))
 
 
 def standalone_rows(candidate, revisions):
@@ -156,86 +176,46 @@ def post_status(sha, state, description, run_id=None):
     return result.stdout.strip()
 
 
-def fail_owned_pending(revisions):
-    if os.environ.get("PLAN_RESULT") != "success" or any(
-            os.environ.get("EXPECTED_" + key.upper()) != value for key, value in revisions.items()):
-        return
-    merge = revisions["merge"]
-    receipt = re.fullmatch(r"([0-9a-f]{40}):([1-9][0-9]*):([1-9][0-9]*)", os.environ.get("PENDING_RECEIPT", ""))
-    if not receipt or receipt[1] != merge or receipt[2] != os.environ["GITHUB_RUN_ATTEMPT"]:
-        return
-    # The pending job verified the merge before posting. Only replace its still-current status.
-    try:
-        run, number = request()
-        if (run["status"], run["conclusion"]) != ("completed", "success"):
-            return
-        pr, latest = pr_revision(run, number)
-        if latest != revisions or pr["number"] != int(number) or pr["base"]["ref"] != os.environ.get("EXPECTED_TARGET"):
-            return
-        current = api(f"commits/{merge}/status?per_page=100")
-        target = f"https://github.com/{REPO}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-        gates = [s for s in current["statuses"] if s["context"] == "GPU CI gate"]
-        if (current["sha"] == merge and len(gates) == 1 and gates[0]["state"] == "pending"
-                and gates[0]["id"] == int(receipt[3]) and gates[0]["target_url"] == target):
-            post_status(merge, "failure", "GPU CI could not verify the final result; see this run")
-    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-        print(f"Could not finalize the pending GPU status: {exc}", file=sys.stderr)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, help="Also select tests for the checked-out merge")
     parser.add_argument("--cell", action="store_true", help="Verify this Databricks runtime and part before allocation")
-    parser.add_argument("--status", choices=("pending", "result"))
+    parser.add_argument("--receipt", action="store_true", help="Confirm the required DB cells and cleanup")
     args = parser.parse_args()
-    if args.cell and (not args.candidate or args.status):
-        parser.error("--cell requires --candidate without --status")
-    run, number = request()
-    pr, revisions = verify(run, number, on_parent_read_failure=fail_owned_pending if args.status == "result" else None)
-    if args.status == "pending":
-        if run["status"] != "completed" or json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()).get("action") == "completed":
-            merge = revisions["merge"]
-            status_id = post_status(merge, "pending", "GPU CI is running")
-            check(re.fullmatch(r"[1-9][0-9]*", status_id), "GitHub did not return a pending status ID")
-            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-                print(f"receipt={merge}:{os.environ['GITHUB_RUN_ATTEMPT']}:{status_id}", file=out)
-        return
+    if args.cell and not args.candidate:
+        parser.error("--cell requires --candidate")
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    check(event["action"] == "in_progress" and event["workflow_run"]["run_attempt"] == 1,
+          "Databricks can start only on the original native GPU run")
+    run, number = request(allow_newer_attempt=True)
+    pr, revisions = verify(run, number)
     if args.cell:
         check(all(os.environ.get("EXPECTED_" + k.upper()) == v for k, v in revisions.items()),
               "Missing or mismatched Databricks cell revision")
-    if args.status == "result":
-        if run["status"] != "completed" or run["conclusion"] != "success":
-            post_status(revisions["merge"], "failure", "GPU CI registration did not pass; see this run", run_id=run["id"])
-            raise SystemExit("GPU CI registration did not pass")
-        try:
-            check(os.environ["PLAN_RESULT"] == "success", "GPU CI selection did not pass")
-            check(all(os.environ.get("EXPECTED_" + k.upper()) == v for k, v in revisions.items()),
-                  "Missing or mismatched selection revision")
-            rows = json.loads(os.environ["MATRIX"])["include"]
-            check(isinstance(rows, list), "Missing selected GPU CI matrix")
-            check(os.environ["LANE_RESULT"] == ("success" if rows else "skipped"),
-                  "Selected GPU CI lanes did not all pass")
-            if rows:
-                require_lanes(rows)
-        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
-            post_status(revisions["merge"], "failure", "GPU CI did not pass; inspect the lanes and re-run failed jobs here")
-            raise
-        post_status(revisions["merge"], "success",
-                    "All selected GPU CI lanes passed" if rows else "GPU CI passed; no lanes were selected")
+    if args.receipt:
+        check(os.environ["PLAN_RESULT"] == "success", "Databricks selection did not pass")
+        check(all(os.environ.get("EXPECTED_" + k.upper()) == v for k, v in revisions.items()),
+              "Missing or changed Databricks selection revision")
+        rows = json.loads(os.environ["MATRIX"])["include"]
+        check(isinstance(rows, list) and all(r["kind"] == "databricks" for r in rows)
+              and os.environ["LANE_RESULT"] == ("success" if rows else "skipped"),
+              "Selected Databricks cells did not all pass")
+        if rows:
+            require_lanes(rows)
         return
-    check(run["status"] == "completed" and run["conclusion"] == "success", "GPU CI registration did not pass")
+    check((run["status"], run["conclusion"]) == ("completed", "success") or
+          (run["status"] == "in_progress" and run["conclusion"] is None),
+          "GPU CI registration did not pass")
     target = pr["base"]["ref"]
-    release = re.fullmatch(r"release/([0-9]{2}\.[0-9]{2})", target)
-    eligible = (target == "main" or bool(release and release[1] >= "27.02")) and revisions["policy"][0] == "0"
+    eligible = eligible_branch(target, revisions["policy"])
     outputs = {**revisions, "base_branch": target, "pull_number": number, "eligible": str(eligible).lower()}
     if args.candidate:
         candidate = args.candidate.resolve()
-        db = db_rows(candidate, revisions, pr["title"]) if eligible else []
+        rows = db_rows(candidate, revisions, pr["title"]) if eligible else []
         if args.cell:
-            check(any((r["runtime"], r["mode"]) == (os.environ["DB_RUNTIME"], os.environ["DB_MODE"]) for r in db),
+            check(any((r["runtime"], r["mode"]) == (os.environ["DB_RUNTIME"], os.environ["DB_MODE"]) for r in rows),
                   "Databricks cell is not selected for this merge")
         else:
-            rows = (standalone_rows(candidate, revisions) if eligible else []) + db
             check(len(rows) <= MAX_LANES, f"GPU CI selected {len(rows)} lanes; at most {MAX_LANES} fit on one job receipt page")
             check(len({r["group"] for r in rows}) == len(rows), "Duplicate GPU CI lane groups")
             outputs.update(matrix=json.dumps({"include": rows}, separators=(",", ":")),
