@@ -1,0 +1,131 @@
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: PR 17162 validation rounds
+on:
+  push:
+    branches: ['pull-request/17162']
+
+permissions: {}
+
+jobs:
+  selection:
+    name: Selector scenarios
+    if: >-
+      github.repository == 'NVIDIA/cudf-spark' && github.actor == 'copy-pr-bot[bot]' &&
+      !github.event.deleted && github.event.after == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {contents: read, pull-requests: read}
+    outputs:
+      base: ${{ steps.source.outputs.base }}
+      merge: ${{ steps.source.outputs.merge }}
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - uses: &checkout actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: {path: control, persist-credentials: false}
+      - name: Verify PR head, copy and merge parents
+        id: source
+        env: {GH_TOKEN: '${{ github.token }}'}
+        shell: python
+        run: |
+          import os, runpy
+          api = runpy.run_path("control/.github/workflows/databricks-ci/source.py")
+          branch, head = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_SHA"]
+          if api["api"](f"git/ref/heads/{branch}")["object"]["sha"] != head:
+              raise SystemExit("A newer copy owns PR 17162")
+          pr, revision = api["verify"]({"head_sha": head, "head_branch": branch}, "17162")
+          if pr["base"]["ref"] != "main" or revision["policy"][0] != "0":
+              raise SystemExit("This diagnostic requires a non-skipped PR targeting main")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("base=" + revision["base"], "merge=" + revision["merge"], sep="\n", file=output)
+      - uses: *checkout
+        with:
+          ref: ${{ steps.source.outputs.merge }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: *checkout
+        with:
+          repository: NVIDIA/spark-rapids-common
+          ref: main
+          path: common
+          sparse-checkout: workflow-suite-selector
+          persist-credentials: false
+      - name: Compare each scenario with its expected selection
+        id: plan
+        working-directory: candidate
+        env:
+          BASE: ${{ steps.source.outputs.base }}
+          MERGE: ${{ steps.source.outputs.merge }}
+        run: |
+          set -euo pipefail
+          [[ "$(git show -s --format=%P HEAD)" == "$BASE $GITHUB_SHA" && "$(git rev-parse HEAD)" == "$MERGE" ]]
+          python3 -I .github/workflows/gpu-ci/validation-rounds.py \
+            --base "$BASE" --head "$GITHUB_SHA" --merge "$MERGE" > "$RUNNER_TEMP/rounds.json"
+          echo "plan=$(jq -ce . "$RUNNER_TEMP/rounds.json")" >> "$GITHUB_OUTPUT"
+      - name: Verify Databricks failure and cleanup contracts (simulated provider)
+        working-directory: candidate
+        run: |
+          python3 -I -m unittest discover -v -s jenkins/databricks/tests -p test_gha_attempts.py
+          python3 -I -m unittest discover -v -s .github/workflows/databricks-ci -p test_cleanup_orphans.py
+
+  targeted:
+    name: Targeted UT and IT on one GPU
+    needs: selection
+    runs-on: {group: nv-gpu-amd64-rtxpro6000-1gpu, labels: linux-amd64-gpu-rtxpro6000-latest-1}
+    timeout-minutes: 120
+    permissions: {contents: read}
+    steps:
+      - uses: NVIDIA/spark-rapids-common/checkout@main
+        with:
+          ref: ${{ needs.selection.outputs.merge }}
+          fetch-depth: 2
+          submodules: true
+          persist-credentials: false
+      - name: Verify the workload checkout
+        env: {BASE: '${{ needs.selection.outputs.base }}', MERGE: '${{ needs.selection.outputs.merge }}'}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$MERGE" && "$(git show -s --format=%P HEAD)" == "$BASE $GITHUB_SHA" ]]
+          echo "GPU_DEADLINE=$(( $(date +%s) + 108 * 60 ))" >> "$GITHUB_ENV"
+      - uses: *checkout
+        with:
+          repository: NVIDIA/spark-rapids-common
+          ref: main
+          path: .ci-common
+          sparse-checkout: container-image
+          persist-credentials: false
+      - name: Select the Spark build image
+        id: image
+        env:
+          BASE_BRANCH: main
+          CI_IMAGE_METADATA_HELPER: ${{ github.workspace }}/.ci-common/container-image/metadata.py
+        run: python3 .github/workflows/gpu-ci/select-image.py
+      - name: Build a missing compatible image locally
+        id: local-image
+        if: steps.image.outputs.build != ''
+        env: {IMAGE_CONFIG: '${{ steps.image.outputs.build }}', GPU_ARCH: amd64}
+        run: bash .github/workflows/gpu-ci/build-local-image.sh
+      - uses: ./.github/actions/spark-archive-cache
+        id: spark
+        with: {scala: '2.12'}
+      - name: Execute and verify the selected ScalaTest suite
+        id: unit
+        env: &workload
+          ROUND_PLAN: ${{ needs.selection.outputs.plan }}
+          IMAGE: ${{ steps.local-image.outputs.image || steps.image.outputs.image }}
+          SPARK_TARBALL: ${{ steps.spark.outputs.path }}
+        run: bash .github/workflows/gpu-ci/validation-workload.sh unit
+      - name: Execute and verify the selected pytest case
+        id: integration
+        if: ${{ !cancelled() && (steps.unit.outcome == 'success' || steps.unit.outcome == 'failure') }}
+        env: *workload
+        run: bash .github/workflows/gpu-ci/validation-workload.sh integration
+      - name: Upload diagnostic JUnit separately
+        if: ${{ !cancelled() && (steps.unit.outcome == 'success' || steps.unit.outcome == 'failure') }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: targeted-rounds-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/validation-evidence
+          if-no-files-found: error
+          retention-days: 7
