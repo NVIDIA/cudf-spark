@@ -264,9 +264,8 @@ case class GpuSlice(x: Expression, start: Expression, length: Expression)
             }
           }
           if (length < 0) {
-            // we know not all rows in list/start are nulls since we checked for that at the
-            // beginning of this function, and length is scalar: for _some_ rows we will have
-            // non-null list/start, and a guaranteed negative index.
+            // checkedStart above is not all null, so for _some_ row the list and start are
+            // non-null, and length is scalar: that row gets a guaranteed negative index.
             throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName, length)
           }
           GpuListSliceUtils.listSlice(list, checkedStart, length, false)

@@ -546,8 +546,9 @@ def test_array_slice_complementary_nulls():
 
 @pytest.mark.parametrize('data_gen', [ArrayGen(int_gen)], ids=idfn)
 def test_array_slice_invalid_args_on_rows_a_conditional_selects(data_gen):
-    # Here the predicate holds for every row, so Spark on the CPU does evaluate slice and
-    # throws. Filtering the batch down to the selected rows must not hide invalid arguments.
+    # Here the predicate selects part of the batch but every selected row has invalid
+    # arguments, so Spark on the CPU does evaluate slice and throws. Filtering the batch
+    # down to the selected rows must not hide those invalid arguments.
     small_gen = IntegerGen(nullable=False, min_val=0, max_val=10, special_cases=[])
     length_error = "The value of parameter(s) `length` in `slice` is invalid: Expects `length` greater than or equal to 0"\
         if is_databricks_runtime() or is_spark_400_or_later()\
