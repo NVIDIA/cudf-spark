@@ -19,10 +19,12 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids
 
-import java.io.{ByteArrayOutputStream, InputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, FilterInputStream, InputStream, IOException}
 import java.nio.ByteBuffer
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import ai.rapids.cudf.{HostColumnVector, HostMemoryBuffer}
+import ai.rapids.cudf.JCudfSerialization.SerializedTableHeader
 import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuColumnVector, GpuMetric,
   LocalGpuMetric, NoopMetric, RapidsConf, RapidsHostColumnVector, SlicedSerializedColumnVector,
   SparkSessionHolder}
@@ -30,18 +32,21 @@ import com.nvidia.spark.rapids.Arm.withResource
 import org.mockito.ArgumentMatchers.{eq => meq}
 import org.mockito.Mockito.{mock, when}
 import org.scalatest.BeforeAndAfterAll
+import org.scalatest.concurrent.{ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark._
 import org.apache.spark.internal.config
 import org.apache.spark.network.buffer.{ManagedBuffer, NioManagedBuffer}
 import org.apache.spark.serializer.SerializerManager
+import org.apache.spark.shuffle.FetchFailedException
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase
 import org.apache.spark.sql.rapids.shims.RapidsShuffleThreadedReader
 import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.sql.vectorized.ColumnarBatch
-import org.apache.spark.storage.{BlockManager, BlockManagerId, ShuffleBlockId}
+import org.apache.spark.storage.{BlockId, BlockManager, BlockManagerId, ShuffleBlockId}
 import org.apache.spark.util.TaskCompletionListenerException
 
 class InjectedShuffleErrorInTests extends Exception {
@@ -90,7 +95,7 @@ class RecordingManagedBuffer(
 }
 
 class RapidsShuffleThreadedReaderSuite
-    extends AnyFunSuite with BeforeAndAfterAll {
+    extends AnyFunSuite with BeforeAndAfterAll with TimeLimits {
 
   override def afterAll(): Unit = {
     RapidsShuffleInternalManagerBase.stopThreadPool()
@@ -100,156 +105,268 @@ class RapidsShuffleThreadedReaderSuite
       numReaderThreads: Int,
       injectError: Boolean = false,
       maxBytesInFlight: Long = 1024 * 1024,
-      useNonEmptyBatches: Boolean = false): Unit = {
-    val testConf = new SparkConf(false)
-    // this sets the session and the SparkEnv
-    SparkSessionHolder.withSparkSession(testConf, _ => {
-      if (numReaderThreads > 1) {
-        RapidsShuffleInternalManagerBase.startThreadPoolIfNeeded(0, numReaderThreads)
-      }
-
-      val reduceId = 15
-      val shuffleId = 22
-      val numMaps = 6
-      val keyValuePairsPerMap = 10
-      val serializer = new GpuColumnarBatchSerializer(Map.empty.withDefaultValue(NoopMetric),
-        Array.empty, RapidsConf.ShuffleKudoMode.CPU, false, false)
-
-      // Make a mock BlockManager that will return RecordingManagedByteBuffers of data, so that we
-      // can ensure retain() and release() are properly called.
-      val blockManager = mock(classOf[BlockManager])
-
-      // Create a buffer with some randomly generated key-value pairs to use as the shuffle data
-      // from each mappers (all mappers return the same shuffle data).
-      val byteOutputStream = new ByteArrayOutputStream()
-      val serializationStream = serializer.newInstance().serializeStream(byteOutputStream)
-      (0 until keyValuePairsPerMap).foreach { i =>
-        if (useNonEmptyBatches) {
-          val hostColumn = new RapidsHostColumnVector(
-            IntegerType, HostColumnVector.fromInts(i))
-          withResource(new ColumnarBatch(Array(hostColumn), 1)) { batch =>
-            serializationStream.writeKey(i)
-            serializationStream.writeValue(batch)
-          }
-        } else {
-          withResource(GpuColumnVector.emptyBatchFromTypes(Array.empty)) { emptyBatch =>
-            serializationStream.writeKey(i)
-            serializationStream.writeValue(GpuColumnVector.incRefCounts(emptyBatch))
-          }
+      useNonEmptyBatches: Boolean = false,
+      forceInitialAdmissionFailure: Boolean = false,
+      corruptFirstHeader: Boolean = false): Unit = {
+    // SparkSessionHolder applies SQL settings, while the fetcher reads SparkEnv.conf.
+    SparkSessionHolder.withSparkSession(new SparkConf(false), _ => {
+      val conf = SparkEnv.get.conf
+      val settings = Map(
+        "spark.shuffle.compress" -> corruptFirstHeader.toString,
+        "spark.shuffle.detectCorrupt" -> "true",
+        "spark.shuffle.detectCorrupt.useExtraMemory" -> "false",
+        "spark.shuffle.checksum.enabled" -> "false")
+      val previous = settings.keys.map(key => key -> conf.getOption(key)).toMap
+      settings.foreach { case (key, value) => conf.set(key, value) }
+      try {
+        if (numReaderThreads > 1) {
+          RapidsShuffleInternalManagerBase.startThreadPoolIfNeeded(0, numReaderThreads)
         }
-      }
-      serializationStream.close()
 
-      // Setup the mocked BlockManager to return RecordingManagedBuffers.
-      val localBlockManagerId = BlockManagerId("test-client", "test-client", 1)
-      when(blockManager.blockManagerId).thenReturn(localBlockManagerId)
-      val buffers = (0 until numMaps).map { mapId =>
-        // Create a ManagedBuffer with the shuffle data.
-        val nioBuffer = new NioManagedBuffer(ByteBuffer.wrap(byteOutputStream.toByteArray))
-        val managedBuffer = new RecordingManagedBuffer(nioBuffer, injectError)
+        val reduceId = 15
+        val shuffleId = 22
+        val numMaps = if (forceInitialAdmissionFailure) 2 else 6
+        val keyValuePairsPerMap = if (forceInitialAdmissionFailure) 1 else 10
+        val serializer = new GpuColumnarBatchSerializer(Map.empty.withDefaultValue(NoopMetric),
+          Array.empty, RapidsConf.ShuffleKudoMode.CPU, false, false)
 
-        // Setup the blockManager mock so the buffer gets returned when the shuffle code tries to
-        // fetch shuffle data.
-        val shuffleBlockId = ShuffleBlockId(shuffleId, mapId, reduceId)
-        when(blockManager.getLocalBlockData(meq(shuffleBlockId))).thenReturn(managedBuffer)
-        managedBuffer
-      }
+        // Make a mock BlockManager that will return RecordingManagedByteBuffers of data, so that we
+        // can ensure retain() and release() are properly called.
+        val blockManager = mock(classOf[BlockManager])
 
-      // Make a mocked MapOutputTracker for the shuffle reader to use to determine what
-      // shuffle data to read.
-      val mapOutputTracker = mock(classOf[MapOutputTracker])
-      when(mapOutputTracker.getMapSizesByExecutorId(
-        shuffleId, 0, numMaps, reduceId, reduceId + 1)).thenReturn {
-        // Test a scenario where all data is local, to avoid creating a bunch of additional mocks
-        // for the code to read data over the network.
-        val shuffleBlockIdsAndSizes = (0 until numMaps).map { mapId =>
-          val shuffleBlockId = ShuffleBlockId(shuffleId, mapId, reduceId)
-          (shuffleBlockId, byteOutputStream.size().toLong, mapId)
-        }
-        Seq((localBlockManagerId, shuffleBlockIdsAndSizes)).iterator
-      }
-
-      // Create a mocked shuffle handle to pass into HashShuffleReader.
-      val limiterAcquireFailCount = new SQLMetric("sum", 0)
-      val shuffleHandle = {
-        val dependency = mock(classOf[GpuShuffleDependency[Int, Int, Int]])
-        when(dependency.serializer).thenReturn(serializer)
-        when(dependency.aggregator).thenReturn(None)
-        when(dependency.keyOrdering).thenReturn(None)
-        new ShuffleHandleWithMetrics[Int, Int, Int](
-          shuffleId,
-          Map(GpuShuffleExchangeExecBase.METRIC_THREADED_READER_LIMITER_ACQUIRE_FAIL_COUNT ->
-            limiterAcquireFailCount),
-          dependency)
-      }
-
-      val serializerManager = new SerializerManager(
-        serializer,
-        new SparkConf()
-          .set(config.SHUFFLE_COMPRESS, false)
-          .set(config.SHUFFLE_SPILL_COMPRESS, false))
-
-      val taskContext = TaskContext.empty()
-      val metrics = taskContext.taskMetrics.createTempShuffleReadMetrics()
-      val shuffleReader = new RapidsShuffleThreadedReader[Int, Int](
-        0,
-        numMaps,
-        reduceId,
-        reduceId + 1,
-        shuffleHandle,
-        taskContext,
-        metrics,
-        maxBytesInFlight,
-        serializerManager,
-        blockManager,
-        mapOutputTracker = mapOutputTracker,
-        numReaderThreads = numReaderThreads)
-
-      if (injectError) {
-        var e: Throwable = null
-        assertThrows[InjectedShuffleErrorInTests] {
-          try {
-            shuffleReader.read().length
-          } catch {
-            case t: Throwable =>
-              e = t
-              throw t
-          }
-        }
-        try {
-          taskContext.markTaskCompleted(Some(e))
-        } catch {
-          // Multiple workers can now fail their header reads. Completion may report
-          // another injected failure while closing the remaining futures.
-          case completion: TaskCompletionListenerException if numReaderThreads > 1 =>
-            assert(completion.getMessage.contains(classOf[InjectedShuffleErrorInTests].getName))
-        }
-      } else {
-        val results = shuffleReader.read().toArray
-        try {
-          assert(results.length === keyValuePairsPerMap * numMaps)
-        } finally {
-          results.foreach { result =>
-            result.asInstanceOf[Product2[Any, Any]]._2 match {
-              case batch: ColumnarBatch => batch.close()
-              case _ =>
+        // Create a buffer with some randomly generated key-value pairs to use as the shuffle data
+        // from each mappers (all mappers return the same shuffle data).
+        val byteOutputStream = new ByteArrayOutputStream()
+        val serializationStream = serializer.newInstance().serializeStream(byteOutputStream)
+        (0 until keyValuePairsPerMap).foreach { i =>
+          if (useNonEmptyBatches) {
+            val hostColumn = new RapidsHostColumnVector(
+              IntegerType, HostColumnVector.fromInts(i))
+            withResource(new ColumnarBatch(Array(hostColumn), 1)) { batch =>
+              serializationStream.writeKey(i)
+              serializationStream.writeValue(batch)
+            }
+          } else {
+            withResource(GpuColumnVector.emptyBatchFromTypes(Array.empty)) { emptyBatch =>
+              serializationStream.writeKey(i)
+              serializationStream.writeValue(GpuColumnVector.incRefCounts(emptyBatch))
             }
           }
         }
-        taskContext.markTaskCompleted(None)
-      }
+        serializationStream.close()
 
-      // Calling .length above will have exhausted the iterator; make sure that exhausting the
-      // iterator caused retain and release to be called on each buffer.
-      buffers.foreach { buffer =>
-        assert(buffer.callsToRetain === 1)
-        assert(buffer.callsToRelease === 1)
-      }
-      if (useNonEmptyBatches) {
-        assert(limiterAcquireFailCount.value > 0,
-          "Expected a BlockState to pause when the limiter rejected its next batch")
+        // With one batch per block, a pending block must have failed initial admission.
+        // Hold the admitted worker at its first payload read until another worker has
+        // returned a paused block. This forces the scheduling path without sleeps.
+        val initialAdmissionFailed = new CountDownLatch(1)
+        val headerSize = if (forceInitialAdmissionFailure) {
+          val bytes = byteOutputStream.toByteArray
+          withResource(new DataInputStream(new ByteArrayInputStream(bytes))) { in =>
+            assert(new SerializedTableHeader(in).wasInitialized)
+            bytes.length - in.available()
+          }
+        } else {
+          0
+        }
+
+        // Setup the mocked BlockManager to return RecordingManagedBuffers.
+        val localBlockManagerId = BlockManagerId("test-client", "test-client", 1)
+        when(blockManager.blockManagerId).thenReturn(localBlockManagerId)
+        val buffers = (0 until numMaps).map { mapId =>
+          // Create a ManagedBuffer with the shuffle data.
+          val nioBuffer = new NioManagedBuffer(ByteBuffer.wrap(byteOutputStream.toByteArray))
+          val managedBuffer = new RecordingManagedBuffer(nioBuffer, injectError) {
+            override def createInputStream(): InputStream = {
+              val raw = super.createInputStream()
+              if (!forceInitialAdmissionFailure) {
+                raw
+              } else {
+                new InputStream {
+                  private var position = 0
+                  private def awaitAdmissionFailure(): Unit = {
+                    if (position >= headerSize) {
+                      assert(initialAdmissionFailed.await(30, TimeUnit.SECONDS),
+                        "Another worker did not fail initial byte admission")
+                    }
+                  }
+                  override def read(): Int = {
+                    awaitAdmissionFailure()
+                    val value = raw.read()
+                    if (value >= 0) position += 1
+                    value
+                  }
+                  override def read(b: Array[Byte], off: Int, len: Int): Int = {
+                    awaitAdmissionFailure()
+                    // Do not let BufferedInputStream prefetch payload while reading the header.
+                    val allowed = if (position < headerSize) {
+                      math.min(len, headerSize - position)
+                    } else {
+                      len
+                    }
+                    val count = raw.read(b, off, allowed)
+                    if (count > 0) position += count
+                    count
+                  }
+                  override def close(): Unit = raw.close()
+                }
+              }
+            }
+          }
+
+          // Setup the blockManager mock so the buffer gets returned when the shuffle code tries to
+          // fetch shuffle data.
+          val shuffleBlockId = ShuffleBlockId(shuffleId, mapId, reduceId)
+          when(blockManager.getLocalBlockData(meq(shuffleBlockId))).thenReturn(managedBuffer)
+          managedBuffer
+        }
+
+        // Make a mocked MapOutputTracker for the shuffle reader to use to determine what
+        // shuffle data to read.
+        val mapOutputTracker = mock(classOf[MapOutputTracker])
+        when(mapOutputTracker.getMapSizesByExecutorId(
+          shuffleId, 0, numMaps, reduceId, reduceId + 1)).thenReturn {
+          // Test a scenario where all data is local, to avoid creating a bunch of additional mocks
+          // for the code to read data over the network.
+          val shuffleBlockIdsAndSizes = (0 until numMaps).map { mapId =>
+            val shuffleBlockId = ShuffleBlockId(shuffleId, mapId, reduceId)
+            (shuffleBlockId, byteOutputStream.size().toLong, mapId)
+          }
+          Seq((localBlockManagerId, shuffleBlockIdsAndSizes)).iterator
+        }
+
+        // Create a mocked shuffle handle to pass into HashShuffleReader.
+        val limiterAcquireFailCount = new SQLMetric("sum", 0)
+        val pendingBlockCount = new SQLMetric("sum", 0) {
+          override def +=(value: Long): Unit = {
+            super.+=(value)
+            initialAdmissionFailed.countDown()
+          }
+        }
+        val shuffleHandle = {
+          val dependency = mock(classOf[GpuShuffleDependency[Int, Int, Int]])
+          when(dependency.serializer).thenReturn(serializer)
+          when(dependency.aggregator).thenReturn(None)
+          when(dependency.keyOrdering).thenReturn(None)
+          new ShuffleHandleWithMetrics[Int, Int, Int](
+            shuffleId,
+            Map(GpuShuffleExchangeExecBase.METRIC_THREADED_READER_LIMITER_ACQUIRE_FAIL_COUNT ->
+              limiterAcquireFailCount,
+              GpuShuffleExchangeExecBase.METRIC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT ->
+                pendingBlockCount),
+            dependency)
+        }
+
+        val serializerManager = new SerializerManager(
+          serializer,
+          new SparkConf()
+            .set(config.SHUFFLE_COMPRESS, corruptFirstHeader)
+            .set(config.SHUFFLE_SPILL_COMPRESS, false)) {
+          override def wrapForCompression(blockId: BlockId, stream: InputStream): InputStream = {
+            if (corruptFirstHeader) {
+              // Simulate a codec detecting corruption on the first header read. Use the
+              // real fetcher's IOException-to-FetchFailedException conversion.
+              new FilterInputStream(stream) {
+                override def read(): Int = throw new IOException("corrupt first header")
+                override def read(b: Array[Byte], off: Int, len: Int): Int =
+                  throw new IOException("corrupt first header")
+              }
+            } else {
+              super.wrapForCompression(blockId, stream)
+            }
+          }
+        }
+
+        val taskContext = TaskContext.empty()
+        val metrics = taskContext.taskMetrics.createTempShuffleReadMetrics()
+        val shuffleReader = new RapidsShuffleThreadedReader[Int, Int](
+          0,
+          numMaps,
+          reduceId,
+          reduceId + 1,
+          shuffleHandle,
+          taskContext,
+          metrics,
+          maxBytesInFlight,
+          serializerManager,
+          blockManager,
+          mapOutputTracker = mapOutputTracker,
+          numReaderThreads = numReaderThreads)
+
+        if (injectError || corruptFirstHeader) {
+          var e: Throwable = null
+          val failure = intercept[Exception] {
+            try {
+              shuffleReader.read().length
+            } catch {
+              case t: Throwable =>
+                e = t
+                throw t
+            }
+          }
+          if (corruptFirstHeader) {
+            assert(failure.isInstanceOf[FetchFailedException])
+            assert(taskContext.fetchFailed.isDefined,
+              "Worker header failure must be registered on the owning task context")
+            assert(taskContext.fetchFailed.get.getCause.getMessage == "corrupt first header")
+          } else {
+            assert(failure.isInstanceOf[InjectedShuffleErrorInTests])
+          }
+          try {
+            taskContext.markTaskCompleted(Some(e))
+          } catch {
+            // Multiple workers can now fail their header reads. Completion may report
+            // another injected failure while closing the remaining futures.
+            case completion: TaskCompletionListenerException if numReaderThreads > 1 =>
+              assert(completion.getMessage.contains(failure.getClass.getName))
+          }
+        } else {
+          val results = shuffleReader.read().toArray
+          try {
+            assert(results.length === keyValuePairsPerMap * numMaps)
+          } finally {
+            results.foreach { result =>
+              result.asInstanceOf[Product2[Any, Any]]._2 match {
+                case batch: ColumnarBatch => batch.close()
+                case _ =>
+              }
+            }
+          }
+          taskContext.markTaskCompleted(None)
+        }
+
+        // Calling .length above will have exhausted the iterator; make sure that exhausting the
+        // iterator caused retain and release to be called on each buffer.
+        buffers.foreach { buffer =>
+          assert(buffer.callsToRetain === 1)
+          assert(buffer.callsToRelease === 1)
+        }
+        if (forceInitialAdmissionFailure) {
+          assert(pendingBlockCount.value > 0,
+            "Expected a worker to return a paused block without publishing its first batch")
+        }
+        if (useNonEmptyBatches) {
+          assert(limiterAcquireFailCount.value > 0,
+            "Expected a BlockState to pause when the limiter rejected its next batch")
+        }
+      } finally {
+        previous.foreach {
+          case (key, Some(value)) => conf.set(key, value)
+          case (key, None) => conf.remove(key)
+        }
       }
     })
+  }
+
+  test("worker first-header corruption registers the task fetch failure") {
+    runShuffleRead(numReaderThreads = 2, corruptFirstHeader = true)
+  }
+
+  test("reader resumes a block whose worker failed initial byte admission") {
+    // Interrupt the consumer if it incorrectly waits on an empty output queue.
+    failAfter(Span(60, Seconds)) {
+      runShuffleRead(numReaderThreads = 2, maxBytesInFlight = 1,
+        useNonEmptyBatches = true, forceInitialAdmissionFailure = true)
+    }(ThreadSignaler)
   }
 
   test("reader pool safely resumes a BlockState after a limiter pause") {

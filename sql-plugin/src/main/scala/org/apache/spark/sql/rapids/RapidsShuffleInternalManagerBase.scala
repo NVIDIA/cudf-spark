@@ -1499,8 +1499,10 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           var waitTimeStart: Long = 0L
           popFetchedIfAvailable()
           waitTime = 0L
-          // Initialization can return a paused block without publishing a batch.
-          // Reap workers and retry admission before waiting for their output.
+          // Workers now read the first header and check byte admission. A worker can
+          // finish with a paused block without queuing a batch. Reap worker results
+          // and retry admission until output is available; calling queued.take()
+          // immediately could otherwise block indefinitely.
           var awaitOutput = futures.nonEmpty
           while (awaitOutput) {
             NvtxRegistry.BATCH_WAIT {
@@ -1576,16 +1578,28 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       res
     }
 
+    private def withReaderTaskContext[T](body: => T): T = {
+      val previousContext = TaskContext.get()
+      try {
+        // FetchFailedException registers itself with the current thread's task context.
+        // Install it for initial header reads and for reads of resumed blocks alike.
+        TaskContext.setTaskContext(context)
+        body
+      } finally {
+        TaskContext.setTaskContext(previousContext)
+      }
+    }
+
     private def deserializeTask(blockState: BlockState, acquiredSize: Long): Unit = {
       futures += RapidsShuffleInternalManagerBase.queueReadTask(
-        () => deserializeBlock(blockState, acquiredSize))
+        () => withReaderTaskContext { deserializeBlock(blockState, acquiredSize) })
     }
 
     // Reader thread: reads the first header (this is where the codec gets created), then
     // admits and decodes the block, or hands the paused BlockState back to the task thread.
     private def initializeTask(blockId: BlockId, batchIter: BaseSerializedTableIterator,
         inputStream: InputStream): Unit = {
-      futures += RapidsShuffleInternalManagerBase.queueReadTask(() => {
+      futures += RapidsShuffleInternalManagerBase.queueReadTask(() => withReaderTaskContext {
         val blockState = BlockState(blockId, batchIter, inputStream)
         val nextBatchSize = blockState.getNextBatchSize
         limiterAcquireCount.foreach(_ += 1)

@@ -1614,12 +1614,21 @@ object RapidsShuffleBlockFetcherIterator {
    * read, which happens on a reader thread. Shuffle chunks and detectCorrupt.useExtraMemory
    * need the stream opened at fetch time, so they keep the eager wrapper.
    */
-  private def deferredWrapper(
-      wrap: (BlockId, InputStream) => InputStream,
+  private[storage] def deferredWrapper(
+      serializerManager: SerializerManager,
+      compressShuffle: Boolean,
       eager: Boolean): (BlockId, InputStream) => InputStream = {
     (blockId, in) =>
-      if (eager || blockId.isShuffleChunk) wrap(blockId, in)
-      else new RapidsDeferredWrapInputStream(blockId, in, wrap)
+      if (eager || blockId.isShuffleChunk || !compressShuffle) {
+        // Preserve stream identity when neither compression nor encryption is enabled.
+        serializerManager.wrapStream(blockId, in)
+      } else {
+        // Keep IV reads and their errors in the fetcher's existing retry path.
+        // Only codec initialization is deferred to the reader worker.
+        val decrypted = serializerManager.wrapForEncryption(in)
+        new RapidsDeferredWrapInputStream(blockId, decrypted,
+          (id, stream) => serializerManager.wrapForCompression(id, stream))
+      }
   }
 
   def makeIterator(
@@ -1636,7 +1645,8 @@ object RapidsShuffleBlockFetcherIterator {
       blockManager,
       sparkEnv.mapOutputTracker,
       blocksByAddress,
-      deferredWrapper(serializerManager.wrapStream,
+      deferredWrapper(serializerManager,
+        sparkEnv.conf.get(config.SHUFFLE_COMPRESS),
         sparkEnv.conf.get(config.SHUFFLE_DETECT_CORRUPT_MEMORY)),
       // Note: we use getSizeAsMb when no suffix is provided for backwards compatibility
       sparkEnv.conf.get(config.REDUCER_MAX_SIZE_IN_FLIGHT) * 1024 * 1024, // 48mb default per task
@@ -1653,24 +1663,59 @@ object RapidsShuffleBlockFetcherIterator {
   }
 }
 
-/** Applies `wrap` to `in` on first use. close() before first use closes `in` without wrapping. */
+/**
+ * Applies `wrap` on the first read or skip. Closing an unused stream never opens the codec.
+ * Before initialization, markSupported is false, mark is a no-op, reset throws, and available
+ * is zero. Afterwards these methods delegate. In particular, markSupported may change after
+ * initialization; querying capabilities must not eagerly allocate a codec workspace.
+ */
 private class RapidsDeferredWrapInputStream(
     blockId: BlockId,
     in: InputStream,
     wrap: (BlockId, InputStream) => InputStream) extends InputStream {
-  private[this] var wrapped: InputStream = _
-  private[this] var closed = false
+  @volatile private[this] var wrapped: InputStream = _
+  @volatile private[this] var closed = false
 
-  private def stream: InputStream = synchronized {
+  private def ensureOpen(): Unit = {
     if (closed) throw new IOException(s"Stream for $blockId is closed")
-    if (wrapped == null) wrapped = wrap(blockId, in)
-    wrapped
+  }
+
+  private def stream: InputStream = {
+    ensureOpen()
+    val initialized = wrapped
+    if (initialized != null) {
+      initialized
+    } else {
+      synchronized {
+        ensureOpen()
+        if (wrapped == null) wrapped = wrap(blockId, in)
+        wrapped
+      }
+    }
   }
 
   override def read(): Int = stream.read()
   override def read(b: Array[Byte], off: Int, len: Int): Int = stream.read(b, off, len)
   override def skip(n: Long): Long = stream.skip(n)
-  override def available(): Int = if (wrapped == null) 0 else wrapped.available()
+
+  override def available(): Int = synchronized {
+    ensureOpen()
+    if (wrapped == null) 0 else wrapped.available()
+  }
+
+  override def markSupported(): Boolean = synchronized {
+    !closed && wrapped != null && wrapped.markSupported()
+  }
+
+  override def mark(readlimit: Int): Unit = synchronized {
+    if (!closed && wrapped != null) wrapped.mark(readlimit)
+  }
+
+  override def reset(): Unit = synchronized {
+    ensureOpen()
+    if (wrapped == null) throw new IOException("Cannot reset an uninitialized stream")
+    wrapped.reset()
+  }
 
   override def close(): Unit = {
     val toClose = synchronized {
