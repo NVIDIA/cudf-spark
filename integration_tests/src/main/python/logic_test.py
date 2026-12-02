@@ -109,11 +109,13 @@ def test_logical_repeated_side_effect_in_conditional_rhs(condition):
 @pytest.mark.parametrize('condition, rows', [
     pytest.param(
         'guard AND n / d > 1 AND n / d < 20',
-        [(None, 10, 2), (False, 1, 2), (True, 10, 2), (True, 1, 2)],
+        [(None, 10, 2), (None, 1, 2), (False, 1, 0), (False, 1, 2),
+         (True, 10, 2), (True, 1, 2)],
         id='and_nullable'),
     pytest.param(
         'guard OR n / d > 10 OR n / d < 0',
-        [(None, 10, 2), (True, 1, 2), (False, 30, 2), (False, 10, 2)],
+        [(None, 10, 2), (None, 30, 2), (True, 1, 0), (True, 1, 2),
+         (False, 30, 2), (False, 10, 2)],
         id='or_nullable')])
 def test_logical_repeated_side_effect_nullable_projection(condition, rows):
     def do_it(spark):
@@ -126,6 +128,38 @@ def test_logical_repeated_side_effect_nullable_projection(condition, rows):
 
     conf = {
         'spark.sql.ansi.enabled': 'true',
+        'spark.sql.subexpressionElimination.enabled': 'false',
+        'spark.rapids.sql.tiered.project.enabled': 'true'
+    }
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+
+@pytest.mark.parametrize('condition, rows', [
+    pytest.param(
+        'b <> 0 AND a / b > 1 AND a / b < 20 '
+        'AND d <> 0 AND n / d > 1 AND n / d < 20',
+        [(1, 0, 1, 0), (20, 2, 20, 2), (1, 2, 1, 2), (2, None, 2, None)],
+        id='and'),
+    pytest.param(
+        'b = 0 OR a / b > 1 OR a / b < -20 '
+        'OR d = 0 OR n / d > 1 OR n / d < -20',
+        [(1, 0, 1, 0), (0, 2, 1, 0), (0, 2, 0, 2), (2, None, 2, None)],
+        id='or')])
+def test_logical_multiple_scoped_regions_and_duplicate_outputs(condition, rows):
+    def do_it(spark):
+        schema = StructType([
+            StructField("a", LongType()),
+            StructField("b", LongType()),
+            StructField("n", LongType()),
+            StructField("d", LongType())])
+        data = spark.sparkContext.parallelize(rows, 1)
+        df = spark.createDataFrame(data, schema=schema)
+        return df.selectExpr(
+            '{} AS first_result'.format(condition),
+            '{} AS second_result'.format(condition))
+
+    conf = {
+        'spark.sql.ansi.enabled': 'true',
+        'spark.sql.subexpressionElimination.enabled': 'false',
         'spark.rapids.sql.tiered.project.enabled': 'true'
     }
     assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
@@ -141,7 +175,7 @@ def test_logical_repeated_side_effect_nullable_projection(condition, rows):
         id='equality_guard'),
     pytest.param(
         ('y', 'x'),
-        [(1, 0), (5, 20)],
+        [(1, 0), (5, 0), (5, 20)],
         '(y > 3 OR (10 / x > 1 AND 10 / x < 5)) AND y = 5',
         id='equality_guard_over_or')])
 def test_logical_constant_propagation_with_repeated_side_effect_spark500(
