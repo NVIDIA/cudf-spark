@@ -161,7 +161,7 @@ public final class GpuSparkScanAccess {
 
   /**
    * SparkScan.adjustSplitSize(List, long), or null where Iceberg has no adaptive split size (its
-   * Spark 3.3 and 3.4 runtimes), which then group by the configured split size.
+   * Spark 3.3 runtime), which then groups by the configured split size.
    */
   private static final Method ADJUST_SPLIT_SIZE = adjustSplitSizeMethod();
 
