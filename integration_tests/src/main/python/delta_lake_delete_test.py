@@ -682,7 +682,7 @@ def test_delta_dml_with_dv_lookup_column_name(spark_tmp_path, command, column_na
     either name, in any case, must not break a DML statement on a table that already has DVs."""
     # Delta's own CPU lookup has the same name problem with its own column name, so there is
     # nothing to compare the GPU with in that case.
-    if column_name.lower() == ("dvfilepath" if is_oss_delta_lake_43() else "path"):
+    if column_name.lower() == ("dvfilepath" if is_supported_oss_delta_lake_43() else "path"):
         pytest.skip("Delta's own DML fails on a table column named " + column_name)
     data_path = spark_tmp_path + "/DELTA_DATA"
     conf = copy_and_update(delta_delete_enabled_conf, {
@@ -710,8 +710,10 @@ def test_delta_dml_with_dv_lookup_column_name(spark_tmp_path, command, column_na
             return "DELETE FROM delta.`{}` WHERE {}".format(path, condition)
         if command == "UPDATE":
             return "UPDATE delta.`{}` SET b = -1 WHERE {}".format(path, condition)
-        return ("MERGE INTO delta.`{}` t USING (SELECT id AS a FROM range(100) WHERE {}) s "
-                "ON t.a = s.a WHEN MATCHED THEN DELETE").format(path, source_condition)
+        # The source carries the column too: every source column goes through the lookup join.
+        return ("MERGE INTO delta.`{}` t USING (SELECT id AS a, CAST(id AS STRING) AS `{}` "
+                "FROM range(100) WHERE {}) s ON t.a = s.a WHEN MATCHED THEN DELETE").format(
+                    path, column_name, source_condition)
     def dv_count(path):
         return with_cpu_session(lambda spark: spark.read.json(path + "/_delta_log/*.json")
                                 .where("add.deletionVector IS NOT NULL").count(), conf=conf)
