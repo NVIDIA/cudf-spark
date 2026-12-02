@@ -75,6 +75,8 @@ property `read.split.target-size`, or adaptive sizing turned off
 (`read.split.adaptive-size.enabled=false`,
 or `spark.sql.iceberg.read.adaptive-split-size.enabled=false` on Iceberg 1.11): these set a
 default for every read, and `spark.rapids.sql.history.scanSplit.enabled` turns history on or off.
+Unlike Iceberg, which only shrinks its configured split, history can grow it: a learned split
+can exceed `read.split.target-size`, up to `maxBytes`.
 With `RapidsSparkCatalog`, the `spark.rapids.iceberg.*-setting.read-split-target-size` confs reach
 Iceberg as that read option, so they keep Iceberg's split.
 
