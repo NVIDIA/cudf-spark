@@ -19,7 +19,7 @@ concurrency:
 jobs:
   select:
     name: Select CPU checks
-    # Selection may run a cold Maven RAT check and the affected CI helper tests.
+    # Selection also runs the affected CI helper tests.
     timeout-minutes: 20
     if: github.repository == 'NVIDIA/cudf-spark' && !github.event.deleted
     runs-on: ubuntu-latest
@@ -27,11 +27,9 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      base: ${{ steps.pr.outputs.base-branch }}
       merge: ${{ steps.pr.outputs.merge-sha }}
       cpu-scope: ${{ steps.pr.outputs.cpu-scope }}
       validate: ${{ steps.recipes.outputs.validate }}
-      maven: ${{ steps.maven.outputs.mode }}
       required: ${{ steps.required.outputs.jobs }}
     steps:
       - name: Resolve the PR revision
@@ -141,17 +139,6 @@ jobs:
           ref: ${{ steps.pr.outputs.merge-sha }}
           fetch-depth: 2
           persist-credentials: false
-      - name: Select hosted Maven checks
-        if: steps.pr.outputs.cpu-scope == 'true'
-        id: maven
-        shell: bash
-        run: |
-          mode=$(python3 .github/workflows/mvn-verify-impact.py)
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "Hosted Maven checks: $mode" >> "$GITHUB_STEP_SUMMARY"
-      - name: Check licenses for standalone pytest edits
-        if: steps.maven.outputs.mode == 'rat'
-        run: mvn --batch-mode -s .github/actions/maven-cache/settings.xml -N -f integration_tests/pom.xml apache-rat:check
       - name: Test Databricks CI helpers when changed
         if: steps.pr.outputs.cpu-scope == 'true'
         run: bash .github/workflows/cpu-ci.sh db-tests
@@ -170,18 +157,7 @@ jobs:
         shell: bash
         env:
           VALIDATE: ${{ steps.pr.outputs.skip-ci == 'true' && '[]' || steps.recipes.outputs.validate }}
-          MAVEN: ${{ steps.maven.outputs.mode }}
         run: bash .github/workflows/cpu-ci.sh required
-
-  maven:
-    name: Maven Verify
-    needs: select
-    # Other PR bases retain their existing full Maven Verify.
-    if: needs.select.outputs.maven == 'full' || (needs.select.outputs.cpu-scope == 'false' && needs.select.outputs.merge != '')
-    uses: ./.github/workflows/mvn-verify-check.yml
-    with:
-      merge-sha: ${{ needs.select.outputs.merge }}
-      base-branch: ${{ needs.select.outputs.base }}
 
   validate:
     name: Validate ${{ matrix.image.id }}
@@ -200,47 +176,10 @@ jobs:
     name: CPU CI gate
     timeout-minutes: 5
     if: always() && needs.select.result != 'skipped' && needs.select.outputs.cpu-scope != 'false'
-    needs: [select, validate, maven]
+    needs: [select, validate]
     runs-on: ubuntu-latest
     steps:
       - uses: NVIDIA/spark-rapids-common/workflow-result-gate@main
         with:
           needs: ${{ toJSON(needs) }}
-          required-jobs: ${{ needs.select.outputs.required || '["select","validate","maven"]' }}
-
-  # Remove after main and release branch rules require CPU CI gate instead.
-  legacy-maven-check:
-    name: ${{ matrix.context }}
-    timeout-minutes: 5
-    needs: [select, maven]
-    if: always() && needs.select.result != 'skipped' && needs.select.outputs.cpu-scope != 'false'
-    runs-on: ubuntu-slim
-    strategy:
-      fail-fast: false
-      matrix:
-        context:
-          - package-tests (340, false)
-          - package-tests (356, false)
-          - package-tests-scala213 (400, false)
-          - verify-213-modules (400, 17)
-        include: >-
-          ${{ fromJSON(needs.select.outputs.base == 'main' &&
-          '[{"context":"package-tests (333, false)"},{"context":"package-tests-scala213 (350, false)"},{"context":"package-tests-scala213 (356, false)"}]'
-          || '[]') }}
-    steps:
-      - name: Check the selected Maven result
-        shell: bash
-        env:
-          SELECT: ${{ needs.select.result }}
-          MAVEN: ${{ needs.maven.result }}
-          MODE: ${{ needs.select.outputs.maven }}
-          CONTEXT: ${{ matrix.context }}
-          VERIFIED: ${{ needs.maven.outputs.contexts }}
-        run: |
-          case "$SELECT:$MODE:$MAVEN" in
-            success:full:success)
-              jq -en --arg context "$CONTEXT" --argjson verified "$VERIFIED" \
-                '$verified | type == "array" and index($context) != null' ;;
-            success:rat:skipped|success:skip:skipped) echo "Full Maven Verify not selected ($MODE)." ;;
-            *) echo "::error::Maven check $CONTEXT: selector=$SELECT mode=$MODE workload=$MAVEN"; exit 1 ;;
-          esac
+          required-jobs: ${{ needs.select.outputs.required || '["select","validate"]' }}

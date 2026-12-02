@@ -2,7 +2,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Small operations used by the CPU selector and the reusable Maven result job.
+# CPU selector operations and the reserved Maven context helper.
 set -euo pipefail
 
 case "${1:?missing CPU CI operation}" in
@@ -20,11 +20,10 @@ case "${1:?missing CPU CI operation}" in
     python3 -B -m unittest discover -s jenkins/databricks/tests -p '*test*.py'
     ;;
   required)
-    jobs=$(jq -cne --argjson images "$VALIDATE" --arg maven "$MAVEN" '
-      if ($images | type) != "array" or (["full","rat","skip"] | index($maven)) == null
+    jobs=$(jq -cne --argjson images "$VALIDATE" '
+      if ($images | type) != "array"
       then error("Invalid CPU selection")
-      else ["select", (if ($images | length) > 0 then "validate" else empty end),
-           (if $maven == "full" then "maven" else empty end)] end')
+      else ["select", (if ($images | length) > 0 then "validate" else empty end)] end')
     echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
     ;;
   maven-contexts)

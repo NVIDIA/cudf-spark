@@ -1,8 +1,9 @@
 # Maintaining GitHub Actions
 
-- **CPU CI:** [cpu-ci.yml](cpu-ci.yml) gates the selected Maven and image checks.
-  Keep Maven path policy in [mvn-verify-paths.json](mvn-verify-paths.json) and
-  its matrices non-fail-fast. Keep existing check names until branch rules change.
+- **CPU CI:** [cpu-ci.yml](cpu-ci.yml) gates image and CI helper checks, not Maven.
+  [Maven Verify](mvn-verify-check.yml) owns its PR triggers and check names.
+  [mvn-verify-impact.py](mvn-verify-impact.py), its [rules](mvn-verify-paths.json),
+  and the `maven-contexts` helper are reserved for a future integration.
 - [Standalone GPU tests](gpu-ci/AGENTS.md) and [Databricks](databricks-ci/AGENTS.md)
   share one GPU result. Keep cloud credentials out of standalone workers.
 - For cache keys and inputs, see [Maven dependencies](../actions/maven-cache/AGENTS.md)

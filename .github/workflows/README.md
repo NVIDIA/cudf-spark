@@ -2,15 +2,14 @@
 
 ## CPU CI
 
-PR CPU and GPU checks start from a `copy-pr-bot` push after `/ok to test`,
+The CPU CI and GPU CI workflows start from a `copy-pr-bot` push after `/ok to test`,
 not from opening or updating a PR. Use `/ok to test <full-head-SHA>` for a new
 revision. Scheduled and post-merge jobs keep their own triggers.
 
-[CPU CI](cpu-ci.yml) gates the selected [Maven Verify](mvn-verify-check.yml)
-and [Docker image](ci-images/README.md) checks on PRs to `main` or `release/YY.MM`.
-Standalone pytest-only changes need a license check instead of the Maven build
-matrix. Documentation used by Maven still gets verified. The Docker title
-skip does not bypass Maven checks. A Maven failure does not cancel its siblings.
+[CPU CI](cpu-ci.yml) gates the selected [Docker image](ci-images/README.md)
+and CI helper checks on PRs to `main` or `release/YY.MM`.
+[Maven Verify](mvn-verify-check.yml) runs independently when a PR opens,
+is updated, or reopens. It does not wait for `/ok to test` or report through the CPU CI gate.
 
 ## GPU CI
 
