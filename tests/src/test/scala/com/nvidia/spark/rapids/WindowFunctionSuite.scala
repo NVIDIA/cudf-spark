@@ -471,6 +471,27 @@ class WindowFunctionSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  for (ansi <- Seq(false, true)) {
+    val negNine = "-9" + "0" * 37
+    val six = "6" + "0" * 37
+    testSparkResultsAreEqual(
+      s"[Window] decimal running sum valid prefixes: RANGE ansi=$ansi",
+      spark => spark.range(0L, 10005L, 1L, 1).selectExpr(
+        "id", "CASE WHEN id < 10000 THEN 0 ELSE 1 END AS p",
+        s"CASE WHEN id = 0 THEN CAST('$negNine' AS DECIMAL(38, 0)) " +
+          s"WHEN id IN (9998, 9999) THEN CAST('$six' AS DECIMAL(38, 0)) " +
+          "ELSE CAST(0 AS DECIMAL(38, 0)) END AS x"),
+      conf = new SparkConf()
+        .set("spark.sql.ansi.enabled", ansi.toString)
+        .set("spark.sql.adaptive.enabled", "false")
+        .set("spark.rapids.sql.batchSizeBytes", "64k"),
+      sort = true,
+      existClasses = "GpuRunningWindowExec") { df =>
+      df.selectExpr("id", "SUM(x) OVER (PARTITION BY p ORDER BY id DIV 2 " +
+        "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running")
+    }
+  }
+
   testSparkResultsAreEqual(
     "[Window] [ROWS] mixed running and bounded windows preserve pre-projected inputs",
     spark => {

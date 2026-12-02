@@ -1381,6 +1381,9 @@ class LastRunningWindowFixer(ignoreNulls: Boolean = false)
  */
 class SumBinaryFixer(toType: DataType, isAnsi: Boolean, inputType: DataType)
     extends BatchedRunningWindowFixer with Logging {
+  require(!isAnsi || !GpuAnsi.needBasicOpOverflowCheck(inputType),
+    s"ANSI running sum fixer requires a non-integral input type, got $inputType")
+
   private val name = "sum"
   private var previousResult: Option[Scalar] = None
   private var previousOverflow: Option[Scalar] = None
@@ -1388,9 +1391,6 @@ class SumBinaryFixer(toType: DataType, isAnsi: Boolean, inputType: DataType)
   // checkpoint
   private var checkpointResult: Option[Scalar] = None
   private var checkpointOverflow: Option[Scalar] = None
-
-  private val needsBasicOverflowCheck = isAnsi &&
-    GpuAnsi.needBasicOpOverflowCheck(inputType)
 
   override def checkpoint(): Unit = {
     checkpointOverflow = previousOverflow
@@ -1465,15 +1465,8 @@ class SumBinaryFixer(toType: DataType, isAnsi: Boolean, inputType: DataType)
                 nulls.ifElse(zero, windowedColumnOutput)
               }
             }
-            withResource(nullsReplaced) { nullsReplaced =>
-              if (needsBasicOverflowCheck) {
-                closeOnExcept(nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)) { ret =>
-                  AddOverflowChecks.basicOpOverflowCheck(nullsReplaced, prev, ret)
-                  ret
-                }
-              } else {
-                nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)
-              }
+            withResource(nullsReplaced) { _ =>
+              nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)
             }
           } else {
             // prev is NULL but NULL + something == NULL which we don't want
@@ -1492,18 +1485,9 @@ class SumBinaryFixer(toType: DataType, isAnsi: Boolean, inputType: DataType)
               }
             }
           }
-          withResource(nullsReplaced) { nullsReplaced =>
-            if (needsBasicOverflowCheck) {
-              withResource(nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)) { updated =>
-                closeOnExcept(mask.ifElse(updated, windowedColumnOutput)) { ret =>
-                  AddOverflowChecks.basicOpOverflowCheck(updated, prev, ret, mask = Some(mask))
-                  ret
-                }
-              }
-            } else {
-              withResource(nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)) { updated =>
-                mask.ifElse(updated, windowedColumnOutput)
-              }
+          withResource(nullsReplaced) { _ =>
+            withResource(nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)) { updated =>
+              mask.ifElse(updated, windowedColumnOutput)
             }
           }
         } else {
@@ -1513,7 +1497,7 @@ class SumBinaryFixer(toType: DataType, isAnsi: Boolean, inputType: DataType)
     }
     withResource(ret) { _ =>
       val result = if (inputType != toType) {
-        GpuCast.doCast(ret, inputType, toType, CastOptions.ARITH_ANSI_OPTIONS)
+        GpuCast.doCast(ret, inputType, toType, CastOptions.getArithmeticCastOptions(isAnsi))
       } else {
         ret.incRefCount()
       }

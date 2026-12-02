@@ -16,6 +16,8 @@
 
 package com.nvidia.spark.rapids
 
+import java.math.{BigDecimal => JBigDecimal, BigInteger}
+
 import ai.rapids.cudf._
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
@@ -24,8 +26,8 @@ import org.mockito.Mockito._
 import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark.sql.catalyst.expressions.{Ascending, CurrentRow, ExprId, FrameType, RangeFrame, RowFrame, SortOrder, UnboundedFollowing, UnboundedPreceding}
-import org.apache.spark.sql.rapids.aggregate.{GpuBasicSum, GpuCount}
-import org.apache.spark.sql.types.{DataType, DataTypes, IntegerType, LongType}
+import org.apache.spark.sql.rapids.aggregate.{GpuBasicSum, GpuCount, GpuSum}
+import org.apache.spark.sql.types.{DataType, DataTypes, DecimalType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class WindowRetrySuite
@@ -298,13 +300,148 @@ class WindowRetrySuite
       val increment = if (negative) -1L else 1L
       val batches = Seq(
         (Seq(0), Seq[java.lang.Long](initial)),
-        (Seq(0, 0, 1), Seq[java.lang.Long](null, increment, 0L)))
+        (Seq(0, 0, 0, 1), Seq[java.lang.Long](null, increment, -increment, 0L)))
       withResource(runningSumIterator(frameType, partitioned, batches)) { iter =>
         withResource(iter.next()) { batch =>
           assertResult(1)(batch.numRows())
         }
         intercept[ArithmeticException] {
           withResource(iter.next()) { _ => () }
+        }
+      }
+    }
+  }
+
+  for (frameType <- Seq(RowFrame, RangeFrame); partitioned <- Seq(false, true)) {
+    test(s"ANSI running sum handles GpuSplitAndRetryOOM: $frameType partitioned=$partitioned") {
+      val batches = Seq(
+        (Seq(0, 0, 0, 0), Seq[java.lang.Long](Long.MinValue, 0L, Long.MaxValue, 1L)))
+      val expected = Seq(
+        Seq(Long.MinValue, Long.MinValue),
+        Seq(-1L, 0L))
+      withResource(runningSumIterator(frameType, partitioned, batches)) { iter =>
+        // Materialize the single input batch before injecting OOM so the retry splits inside
+        // computeRunningAndClose rather than failing during lazy test batch creation.
+        assert(iter.hasNext)
+        RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+          RmmSpark.OomInjectionType.GPU.ordinal, 0)
+        expected.foreach { rows =>
+          withResource(iter.next()) { batch =>
+            withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+              assertResult(rows.size)(host.getRowCount.toInt)
+              rows.zipWithIndex.foreach { case (value, row) =>
+                assert(!host.isNullAt(row))
+                assertResult(value)(host.getLong(row))
+              }
+            }
+          }
+        }
+        assert(iter.isEmpty)
+      }
+    }
+  }
+
+  test("SumBinaryFixer validates input type and honors isAnsi cast options") {
+    intercept[IllegalArgumentException] {
+      new SumBinaryFixer(LongType, isAnsi = true, LongType)
+    }
+    val overflowValue = BigInteger.valueOf(Long.MaxValue).add(BigInteger.ONE)
+    withResource(new SumBinaryFixer(LongType, isAnsi = false, DecimalType(38, 0))) { fixer =>
+      withResource(ColumnVector.decimalFromBigInt(0, overflowValue)) { unfixed =>
+        withResource(fixer.fixUp(Right(false), None, unfixed)) { fixed =>
+          withResource(fixed.copyToHost()) { host =>
+            assertResult(1)(host.getRowCount.toInt)
+            assertResult(Long.MinValue)(host.getLong(0))
+          }
+        }
+      }
+    }
+  }
+
+  private def runningDecimalSumIterator(
+      frameType: FrameType,
+      dt: DecimalType,
+      isAnsi: Boolean,
+      batches: Seq[(Seq[Int], Seq[BigInteger])]): GpuRunningWindowIterator = {
+    val partSpec = Seq(GpuBoundReference(0, IntegerType, nullable = false)(ExprId(0), "part"))
+    val order = Seq(SortOrder(
+      GpuBoundReference(1, LongType, nullable = false)(ExprId(1), "order"), Ascending))
+    val value = GpuBoundReference(2, dt, nullable = true)(ExprId(2), "value")
+    val frame = GpuSpecifiedWindowFrame(frameType,
+      GpuSpecialFrameBoundary(UnboundedPreceding), GpuSpecialFrameBoundary(CurrentRow))
+    val spec = GpuWindowSpecDefinition(partSpec, order, frame)
+    val sum = GpuWindowExpression(
+      GpuSum(value, dt, failOnErrorOverride = isAnsi, forceWindowSumToNotBeReplaced = true),
+      spec)
+    val starts = batches.map(_._2.size).scanLeft(0)(_ + _)
+    val input = batches.iterator.zip(starts.iterator).map { case ((parts, values), start) =>
+      withResource(ColumnVector.fromBoxedInts(parts.map(Int.box): _*)) { partCol =>
+        withResource(ColumnVector.fromBoxedLongs(
+          (start until start + values.size).map(i => Long.box(i.toLong)): _*)) { orderCol =>
+          withResource(ColumnVector.decimalFromBigInt(0, values: _*)) { valCol =>
+            withResource(new Table(partCol, orderCol, valCol)) { table =>
+              GpuColumnVector.from(table, Array[DataType](IntegerType, LongType, dt))
+            }
+          }
+        }
+      }
+    }
+    new GpuRunningWindowIterator(input, Seq(GpuAlias(sum, "sum")()), partSpec,
+      order, Array(dt), NoopMetric, NoopMetric, NoopMetric)
+  }
+
+  for (frameType <- Seq(RowFrame, RangeFrame); isAnsi <- Seq(false, true)) {
+    test(s"decimal running sum checks full prefixes: $frameType ansi=$isAnsi") {
+      val dt = DecimalType(38, 0)
+      val negNine = new BigInteger("-9" + "0" * 37)
+      val six = new BigInteger("6" + "0" * 37)
+      val batches = Seq(
+        (Seq(0), Seq(negNine)),
+        (Seq(0, 0), Seq(six, six)))
+      val expected = Seq(
+        Seq(new JBigDecimal("-9" + "0" * 37)),
+        Seq(new JBigDecimal("-3" + "0" * 37), new JBigDecimal("3" + "0" * 37)))
+      withResource(runningDecimalSumIterator(frameType, dt, isAnsi, batches)) { iter =>
+        expected.foreach { rows =>
+          withResource(iter.next()) { batch =>
+            withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+              assertResult(rows.size)(host.getRowCount.toInt)
+              rows.zipWithIndex.foreach { case (expectedVal, row) =>
+                assert(!host.isNullAt(row))
+                assertResult(expectedVal)(host.getBase.getBigDecimal(row))
+              }
+            }
+          }
+        }
+        assert(iter.isEmpty)
+      }
+    }
+
+    test(s"decimal running sum handles full prefix overflow: $frameType ansi=$isAnsi") {
+      val dt = DecimalType(38, 0)
+      val six = new BigInteger("6" + "0" * 37)
+      val batches = Seq(
+        (Seq(0), Seq(six)),
+        (Seq(0), Seq(six)))
+      withResource(runningDecimalSumIterator(frameType, dt, isAnsi, batches)) { iter =>
+        withResource(iter.next()) { batch =>
+          withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+            assertResult(1)(host.getRowCount.toInt)
+            assertResult(new JBigDecimal("6" + "0" * 37))(host.getBase.getBigDecimal(0))
+          }
+        }
+        if (isAnsi) {
+          intercept[ArithmeticException] {
+            withResource(iter.next()) { _ => () }
+          }
+        } else {
+          withResource(iter.next()) { batch =>
+            withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+              assertResult(1)(host.getRowCount.toInt)
+              assert(host.isNullAt(0))
+            }
+          }
+          assert(iter.isEmpty)
         }
       }
     }
