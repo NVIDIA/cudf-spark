@@ -279,8 +279,11 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
           .set(prefix + "hdfs.impl", recording).set(prefix + "hdfs.target", part.toURI.toString)
           .set(prefix + "hdfs.recordDir", data.getPath)
         // Parquet dictionary pruning still opens the file through Hadoop.
-        val fileSystem = if (format == "parquet") classOf[LocalTestHdfs] else
+        val fileSystem = if (format == "parquet") {
+          classOf[LocalTestHdfs]
+        } else {
           classOf[MetadataOnlyTestHdfs]
+        }
         val rows = withGpuSparkSession(spark => spark.read.format(format).schema("id BIGINT")
           .option("fs.hdfs.impl", fileSystem.getName)
           .option("fs.hdfs.impl.disable.cache", "true")
