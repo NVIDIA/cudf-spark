@@ -81,8 +81,8 @@ def request(original=None, *, allow_newer_attempt=False):
     return run, match[1]
 
 
-def verify(run, number):
-    """Verify the open PR, title policy and synthetic merge parents against the copied revision."""
+def verify(run, number, *, selected=None):
+    """Verify the current PR identity; after selection, keep the exact base and merge already chosen."""
     head = run["head_sha"]
     deadline = time.monotonic() + 45
     initial = None
@@ -100,12 +100,13 @@ def verify(run, number):
             copy = api(f"git/ref/heads/{run['head_branch']}", timeout=remaining())
             check(copy["object"]["sha"] == head, "Copied branch has advanced")
         pr = api(f"pulls/{number}", timeout=remaining())
-        base, merge = pr["base"]["sha"], pr.get("merge_commit_sha")
+        base, merge = selected if selected is not None else (pr["base"]["sha"], pr.get("merge_commit_sha"))
         check(pr["number"] == int(number) and pr["state"] == "open" and pr["head"]["sha"] == head
               and pr["base"]["repo"]["full_name"] == REPO, "PR is closed or no longer matches the copied head")
-        check(pr["mergeable"] is True or pr["mergeable"] is None, "No current testable PR merge")
-        check(all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head))
-              and (merge is None or re.fullmatch(r"[0-9a-f]{40}", merge)), "Invalid PR revision")
+        if selected is None:
+            check(pr["mergeable"] is True or pr["mergeable"] is None, "No current testable PR merge")
+        shas = (base, head) if selected is None and merge is None else (base, head, merge)
+        check(all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in shas), "Invalid PR revision")
         policy = "".join("1" if re.search(regex, pr["title"], re.I) else "0" for regex in
                          (r"\[skip ci\]", r"\[databricks\]", r"\[reduced-it\]", r"\[serial[ -]ut\]"))
         identity = (pr["base"]["ref"], base, pr["head"]["repo"]["full_name"], pr["head"]["ref"], policy)
@@ -116,13 +117,15 @@ def verify(run, number):
             expected = os.environ.get("EXPECTED_" + key.upper())
             check(not expected or (key == "merge" and value is None) or expected == value,
                   "PR revision changed after selection")
-        if pr["mergeable"] is None or merge is None:
+        if selected is None and (pr["mergeable"] is None or merge is None):
             reason = "GitHub has not computed a test merge"
             continue
         commit = api(f"git/commits/{merge}", timeout=remaining())
         check(commit["sha"] == merge, "Unexpected synthetic merge commit identity")
         parents = [p["sha"] for p in commit["parents"]]
-        if len(parents) == 2 and parents[1] == head and parents[0] != base:
+        if selected is not None:
+            check(parents == [base, head], "Selected merge does not have the selected base and PR head as parents")
+        elif len(parents) == 2 and parents[1] == head and parents[0] != base:
             # pulls.get can lag the merge ref after the target advances. Corroborate its first parent.
             target = pr["base"]["ref"]
             live = api(f"git/ref/heads/{quote(target, safe='/')}", timeout=remaining())
@@ -213,14 +216,14 @@ def main():
     check(event["action"] == "in_progress" and event["workflow_run"]["run_attempt"] == 1,
           "Databricks can start only on the original native GPU run")
     run, number = request(allow_newer_attempt=True)
-    pr, revisions = verify(run, number)
-    if args.cell:
-        check(all(os.environ.get("EXPECTED_" + k.upper()) == v for k, v in revisions.items()),
-              "Missing or mismatched Databricks cell revision")
+    selected = None
+    if args.candidate or args.receipt:
+        check(all(os.environ.get("EXPECTED_" + k) for k in ("BASE", "HEAD", "MERGE", "TARGET", "POLICY")),
+              "Missing trusted Databricks selection revision")
+        selected = (os.environ["EXPECTED_BASE"], os.environ["EXPECTED_MERGE"])
+    pr, revisions = verify(run, number, selected=selected)
     if args.receipt:
         check(os.environ["PLAN_RESULT"] == "success", "Databricks selection did not pass")
-        check(all(os.environ.get("EXPECTED_" + k.upper()) == v for k, v in revisions.items()),
-              "Missing or changed Databricks selection revision")
         rows = json.loads(os.environ["MATRIX"])["include"]
         check(isinstance(rows, list) and all(r["kind"] == "databricks" for r in rows)
               and os.environ["LANE_RESULT"] == ("success" if rows else "skipped"),

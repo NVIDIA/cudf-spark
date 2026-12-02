@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from source import REPO, api, check, eligible_branch, post_status, request, standalone_rows, verify
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gpu-ci"))
-from job_receipts import attempt_jobs
+from job_receipts import NotVisible, attempt_jobs
 
 DB = ".github/workflows/databricks-ci.yml"
 NATIVE = ".github/workflows/gpu-ci.yml"
@@ -39,17 +39,32 @@ def event_run():
 def identity():
     """Resolve the event to its current approved copy and verified PR merge."""
     event = event_run()
+    notified_id = None
     if event["path"] == DB:
         current = api(f"actions/runs/{int(event['id'])}")
         check((current["id"], current["run_attempt"], current["head_sha"]) ==
               (event["id"], event["run_attempt"], event["head_sha"]), "Superseded Databricks notification")
         parent = db_parent(current, api("actions/workflows/databricks-ci.yml")["id"])
+        notified_id = current["id"]
         event = api(f"actions/runs/{parent}")
     else:
         check(event["path"] == NATIVE, "Unexpected GPU workflow")
     native, number = request(event)
-    pr, rev = verify(native, number)
-    return native, number, dict(**rev, target=pr["base"]["ref"], native=native["id"])
+    db = db_run(native, notified_id)
+    marker = db_marker(db) if db else None
+    selected = None
+    if marker:
+        # The trusted marker records the merge, whose immutable first parent is the selected base.
+        commit = api(f"git/commits/{marker[1]}")
+        parents = [p["sha"] for p in commit["parents"]]
+        check(commit["sha"] == marker[1] and len(parents) == 2 and parents[1] == native["head_sha"],
+              "Databricks result does not identify a merge of this copied head")
+        selected = (parents[0], marker[1])
+    pr, rev = verify(native, number, selected=selected)
+    rev = dict(**rev, target=pr["base"]["ref"], native=native["id"])
+    if marker:
+        check((rev["policy"], rev["target"]) == (marker[2], marker[3]), "Databricks result policy or target changed")
+    return native, number, rev, db
 
 
 def db_run(native, notified_id=None):
@@ -88,9 +103,47 @@ def passed(row):
     return (row["status"], row["conclusion"]) == ("completed", "success")
 
 
+def revision_names(run, rows, label):
+    """Identify active work from its completed selector before the result job exists."""
+    prefix = label + " result "
+    names = [row["name"] for row in rows if row["name"].startswith(prefix)]
+    if run["status"] == "completed":
+        return names  # A selection step is never a completion receipt.
+    selectors = [row for row in rows if row["name"] == "select"]
+    check(len(selectors) <= 1, f"Ambiguous {label} selector")
+    if selectors and passed(selectors[0]):
+        plans = [prefix + step["name"].removeprefix("Selected ") for step in selectors[0]["steps"]
+                 if step["name"].startswith("Selected ") and passed(step)]
+        check(len(plans) <= 1 and (not names or not plans or names == plans),
+              f"Conflicting {label} revision markers")
+        return names or plans
+    return names
+
+
+def db_marker(db):
+    """Read the selected or terminal merge from the verified controller's current attempt."""
+    try:
+        rows = attempt_jobs(db["id"], db["run_attempt"], api)
+    except NotVisible:
+        if db["status"] == "completed":
+            raise
+        return None
+    names = revision_names(db, rows, "Databricks")
+    check(len(names) <= 1, "Ambiguous Databricks result marker")
+    marker = re.fullmatch(r"Databricks result ([0-9a-f]{40}) policy ([01]{4}) target (\S+)", names[0]) if names else None
+    check(marker or db["status"] != "completed", "Terminal Databricks run has no verified revision marker")
+    return marker
+
+
 def marker_name(label, rev):
     """Format the result job name that binds a merge, title policy and target branch."""
     return f"{label} result {rev['merge']} policy {rev['policy']} target {rev['target']}"
+
+
+def marker_matches(run, rev, label):
+    """Confirm this attempt selected the revision before reporting failure or cancelling work."""
+    rows = attempt_jobs(run["id"], run["run_attempt"], api)
+    return revision_names(run, rows, label) == [marker_name(label, rev)]
 
 
 def receipt(run, rev, label, deadline):
@@ -204,11 +257,13 @@ def cancel_sibling(event, native, db, rev, failed_id):
         if not (first <= execution <= finished <= ended):
             print("Not cancelling sibling for a failure predating the current attempt")
             return
-    notified_id = db["id"] if event["path"] == DB else None
-    confirmed_db = db_run(native, notified_id)
-    latest, _, latest_rev = identity()
+    latest, _, latest_rev, confirmed_db = identity()
     if latest_rev != rev or stamp(latest) != stamp(native) or stamp(confirmed_db) != stamp(db):
         print("Not cancelling sibling: ownership or attempt changed")
+        return
+    target_label = "Standalone GPU" if target["id"] == native["id"] else "Databricks"
+    if not marker_matches(target, rev, target_label):
+        print(f"Not cancelling {target_label} sibling without a matching revision marker")
         return
     # GitHub's normal cancel endpoint takes a run ID, not an attempt. Read the target immediately before POST.
     current = api(f"actions/runs/{target['id']}", timeout=10)
@@ -238,15 +293,13 @@ def main(mode):
         rows = standalone_rows(Path("candidate").resolve(), rev) if os.environ["ELIGIBLE"] == "true" else []
         output(groups=json.dumps([r["group"] for r in rows], separators=(",", ":")))
         return
-    native, number, rev = identity()
+    native, number, rev, db = identity()
     if mode == "source":
         output(number=number, revision=json.dumps(rev, separators=(",", ":")), merge=rev["merge"],
                eligible=str(eligible_branch(rev["target"], rev["policy"])).lower())
         return
     check(mode == "gate" and json.loads(os.environ["REVISION"]) == rev, "Gate selection is stale")
     event = event_run()
-    notified_id = event["id"] if event["path"] == DB else None
-    db = db_run(native, notified_id)
     try:
         check(os.environ["PLAN"] == "success", "Trusted standalone selection did not pass")
         status = decision(native, db, rev, json.loads(os.environ["GROUPS_JSON"]))
@@ -254,8 +307,10 @@ def main(mode):
         print(f"Cannot confirm GPU receipts: {exc}", file=sys.stderr)
         status = ("failure", "Could not confirm GPU test receipts; inspect the result workflow",
                   int(os.environ["GITHUB_RUN_ID"]))
-    latest, _, latest_rev = identity()
-    check(latest_rev == rev and stamp(latest) == stamp(native) and stamp(db_run(latest, notified_id)) == stamp(db),
+    if status[0] == "failure":
+        check(marker_matches(native, rev, "Standalone GPU"), "Native and Databricks do not confirm the same tested revision")
+    latest, _, latest_rev, confirmed_db = identity()
+    check(latest_rev == rev and stamp(latest) == stamp(native) and stamp(confirmed_db) == stamp(db),
           "Workflow state changed during reconciliation; the newer notification owns the gate")
     post_status(rev["merge"], *status)
     if status[0] == "failure" and status[2] in (native["id"], db and db["id"]):

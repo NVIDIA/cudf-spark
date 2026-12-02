@@ -24,12 +24,12 @@ def output(**values):
             print(f"{name}={value}", file=out)
 
 
-def revision():
+def revision(selected=None):
     """Verify the active bot copy and return its PR revisions, title policy and target eligibility."""
     ref = re.fullmatch(r"refs/heads/pull-request/([1-9][0-9]*)", os.environ["GITHUB_REF"])
     check(ref and os.environ["GITHUB_EVENT_NAME"] == "push", "Expected a copied PR push")
     pr, rev = active_copy(ref[1], os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"],
-                          os.environ["GITHUB_RUN_ATTEMPT"])
+                          os.environ["GITHUB_RUN_ATTEMPT"], selected=selected)
     branch = pr["base"]["ref"]
     eligible = eligible_branch(branch, rev["policy"])
     return dict(**rev, number=ref[1], branch=branch, eligible=str(eligible).lower())
@@ -53,7 +53,8 @@ def result():
     plan = json.loads(os.environ["PLAN"])
     check(plan["result"] == "success", "Standalone GPU selection did not succeed")
     selected = plan["outputs"]
-    check(all(selected.get(k) == v for k, v in revision().items() if k != "eligible"),
+    tested = revision((selected["base"], selected["merge"]))
+    check(all(selected.get(k) == v for k, v in tested.items() if k != "eligible"),
           "PR changed after standalone GPU selection")
     rows = json.loads(selected["matrix"])["include"]
     check(isinstance(rows, list) and os.environ["LANE_RESULT"] == ("success" if rows else "skipped"),

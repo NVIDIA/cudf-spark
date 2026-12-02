@@ -6,6 +6,7 @@ on:
   workflow_call:
     inputs:
       row: {required: true, type: string}
+      base-branch: {required: true, type: string}
       base-sha: {required: true, type: string}
       head-sha: {required: true, type: string}
       merge-sha: {required: true, type: string}
@@ -35,6 +36,7 @@ jobs:
       DB_RUNNER_GROUP: ${{ vars.DATABRICKS_CI_RUNNER_GROUP }}
       DB_RUNTIME: ${{ fromJSON(inputs.row).runtime }}
       DB_MODE: ${{ fromJSON(inputs.row).mode }}
+      EXPECTED_TARGET: ${{ inputs.base-branch }}
       EXPECTED_BASE: ${{ inputs.base-sha }}
       EXPECTED_HEAD: ${{ inputs.head-sha }}
       EXPECTED_MERGE: ${{ inputs.merge-sha }}

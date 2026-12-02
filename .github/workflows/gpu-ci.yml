@@ -47,6 +47,7 @@ jobs:
           sparse-checkout: workflow-suite-selector
           persist-credentials: false
       - id: plan
+        name: Selected ${{ steps.revision.outputs.merge }} policy ${{ steps.revision.outputs.policy }} target ${{ steps.revision.outputs.branch }}
         run: python3 -I control/.github/workflows/gpu-ci/copied.py select
         env:
           GH_TOKEN: ${{ github.token }}

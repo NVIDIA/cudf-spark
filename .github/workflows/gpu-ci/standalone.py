@@ -22,7 +22,7 @@ def check_revision(inputs, pr, rev):
           and inputs["merge-sha"] == rev["merge"], "PR revision or test policy changed")
 
 
-def active_copy(number, sha, run_id, attempt, *, worker=False):
+def active_copy(number, sha, run_id, attempt, *, worker=False, selected=None):
     """Verify the latest copy and its active attempt; allow for startup delays, never for denied API reads."""
     branch = f"pull-request/{number}"
     check(os.environ["GITHUB_REPOSITORY"] == REPO and all(re.fullmatch(r"[1-9][0-9]*", s) for s in (number, run_id, attempt))
@@ -72,7 +72,8 @@ def active_copy(number, sha, run_id, attempt, *, worker=False):
         check("conclusion" in copy, f"{label}: missing run conclusion")
         status, conclusion = copy.get("status"), copy["conclusion"]
         if conclusion is None and (status == "in_progress" or (native_worker and status == "queued")):
-            return verify(copy, number)
+            # Only a native call receives selection outputs directly; dispatch inputs are not proof.
+            return verify(copy, number, selected=selected if not worker or native_worker else None)
         reason = f"run status={status!r}, conclusion={conclusion!r}"
         check(status in ("queued", "requested", "pending", "waiting") and conclusion is None, f"{label}: {reason}")
     raise ValueError(f"{label}: not active after 3 startup checks ({reason})")
@@ -83,7 +84,8 @@ def validate(inputs, run_id, attempt):
     row = json.loads(inputs["row"])
     check(inputs["approval-run-id"] == run_id and inputs["approval-run-attempt"] == attempt
           and row["kind"] in ("unit", "integration"), "Invalid approved GPU source or run attempt")
-    pr, rev = active_copy(inputs["pull-number"], inputs["head-sha"], run_id, attempt, worker=True)
+    pr, rev = active_copy(inputs["pull-number"], inputs["head-sha"], run_id, attempt, worker=True,
+                          selected=(inputs["base-sha"], inputs["merge-sha"]))
     check_revision(inputs, pr, rev)
     return row, rev["policy"]
 

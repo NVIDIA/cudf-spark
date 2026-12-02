@@ -242,6 +242,28 @@ class ApprovedWorkerTest(unittest.TestCase):
             self.gate([], "false", "skipped")
         self.receipts.assert_not_called()
 
+    def test_main_advancing_after_selection_does_not_invalidate_work(self):
+        """Keep the tested merge even if GitHub has refreshed, or is rebuilding, its synthetic merge."""
+        for current_merge in (self.merge, "e" * 40, None):
+            with (self.subTest(current_merge=current_merge), patch.dict(self.pr["base"], sha="f" * 40),
+                  patch.dict(self.pr, merge_commit_sha=current_merge, mergeable=None)):
+                standalone.validate(self.inputs, "40", "2")
+                self.gate([], "false", "skipped")
+                with self.assertRaisesRegex(ValueError, "did not all pass"):
+                    self.gate([self.row], "false", "failure")
+        for record, change in ((self.pr["head"], {"sha": "d" * 40}), (self.pr["base"], {"ref": "release/27.02"}),
+                               (self.pr, {"title": "[skip ci]"}), (self.pr, {"state": "closed"}),
+                               (self.commit, {"parents": [{"sha": "f" * 40}, {"sha": self.head}]})):
+            with self.subTest(change=change), patch.dict(record, change), self.assertRaises(ValueError):
+                self.gate([], "false", "skipped")
+
+    def test_dispatched_worker_cannot_supply_an_alternative_merge_with_the_same_parents(self):
+        other = "e" * 40
+        self.data[f"git/commits/{other}"] = dict(self.commit, sha=other)
+        with (patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="41"),
+              self.assertRaisesRegex(ValueError, "revision or test policy changed")):
+            standalone.validate(dict(self.inputs, **{"merge-sha": other}), "40", "2")
+
     def test_selected_route_requires_current_passing_work_on_failed_only_rerun(self):
         def job(name, attempt, steps=(), result="success"):
             return {"run_id": 40, "run_attempt": attempt, "name": name, "status": "completed", "conclusion": result,

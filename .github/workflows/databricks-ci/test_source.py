@@ -328,9 +328,61 @@ class JoinedGateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "More than one"):
             join.db_run(self.native, notified_id=101)
 
+    def test_join_posts_only_on_the_merge_named_by_the_trusted_db_result(self):
+        newer = "e" * 40
+        self.extra[f"git/commits/{MERGE}"] = {"sha": MERGE, "parents": [{"sha": BASE}, {"sha": HEAD}]}
+        self.extra[f"git/commits/{newer}"] = {"sha": newer, "parents": [{"sha": OTHER}, {"sha": HEAD}]}
+        self.extra["pulls/12"] = {"number": 12, "state": "open", "mergeable": True, "merge_commit_sha": newer,
+                                 "head": {"sha": HEAD, "ref": "topic", "repo": {"full_name": "contributor/fork"}},
+                                 "base": {"sha": OTHER, "ref": "main", "repo": {"full_name": source.REPO}}, "title": "PR"}
+        with (patch.object(join, "event_run", return_value=self.native), patch.object(source, "api", side_effect=self.get),
+              patch.object(join, "request", return_value=(self.native, "12")),
+              patch.dict(os.environ, REVISION=json.dumps(self.rev), PLAN="success", GROUPS_JSON=json.dumps(self.groups),
+                         GITHUB_RUN_ID="111"), patch.object(join, "post_status") as post):
+            join.main("gate")
+            post.assert_called_once_with(MERGE, "success", "All selected standalone and Databricks tests passed", 88)
+            post.reset_mock()
+            with (patch.dict(self.rows[88][-1], name=f"Standalone GPU result {newer} policy 0000 target main"),
+                  self.assertRaisesRegex(ValueError, "same tested revision")):
+                join.main("gate")
+            with (patch.dict(self.native, status="in_progress", conclusion=None),
+                  patch.dict(self.db, conclusion="failure"),
+                  patch.dict(self.rows[88][-1], name=f"Standalone GPU result {newer} policy 0000 target main"),
+                  patch.object(join, "cancel_sibling") as cancel, self.assertRaisesRegex(ValueError, "same tested revision")):
+                join.main("gate")
+            cancel.assert_not_called()
+            post.assert_not_called()
+            with patch.dict(self.extra["pulls/12"]["base"], ref="release/27.02"), self.assertRaisesRegex(ValueError, "target"):
+                join.main("gate")
+            with patch.dict(self.extra["pulls/12"], title="[skip ci]"), self.assertRaisesRegex(ValueError, "policy"):
+                join.main("gate")
+            with patch.dict(self.extra[f"git/commits/{MERGE}"], parents=[{"sha": HEAD}, {"sha": BASE}]), self.assertRaisesRegex(ValueError, "merge"):
+                join.main("gate")
+            self.rows[99].append(dict(self.rows[99][0]))
+            with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                join.main("gate")
+            self.rows[99].clear()
+            self.rows[99].append(dict(self.queued, run_id=99))  # No trusted DB marker. A copied marker is not sufficient.
+            with self.assertRaisesRegex(ValueError, "no verified revision marker"):
+                join.main("gate")
+            post.assert_not_called()
+            with (patch.dict(self.db, status="in_progress", conclusion=None),
+                  patch.dict(os.environ, REVISION=json.dumps(dict(self.rev, base=OTHER, merge=newer)))):
+                join.main("gate")
+                post.assert_called_once_with(newer, "pending", "Waiting for standalone and Databricks results", 88)
+                with patch.dict(self.native, conclusion="failure"), self.assertRaisesRegex(ValueError, "same tested revision"):
+                    join.main("gate")
+                post.assert_called_once()
+                post.reset_mock()
+                with (patch.dict(self.native, conclusion="failure"),
+                      patch.dict(self.rows[88][-1], name=f"Standalone GPU result {newer} policy 0000 target main"),
+                      patch.object(join, "cancel_sibling")):
+                    join.main("gate")
+                self.assertEqual(post.call_args.args[:2], (newer, "failure"))
+
     def test_stale_notification_cannot_post_after_second_identity_read(self):
-        original = (self.native, "12", self.rev)
-        changed = (self.native, "12", dict(self.rev, merge=OTHER))
+        original = (self.native, "12", self.rev, self.db)
+        changed = (self.native, "12", dict(self.rev, merge=OTHER), self.db)
         with (patch.dict(os.environ, REVISION=json.dumps(self.rev), GROUPS_JSON=json.dumps(self.groups), PLAN="success"),
               patch.object(join, "event_run", return_value={"path": join.NATIVE}),
               patch.object(join, "identity", side_effect=[original, changed]), patch.object(join, "post_status") as post,
@@ -344,7 +396,7 @@ class JoinedGateTest(unittest.TestCase):
                   patch.dict(target, status="in_progress", conclusion=None),
                   patch.dict(self.rows[failed["id"]][-1], conclusion="failure"),
                   patch.dict(os.environ, EVENT_ACTION="completed", GITHUB_RUN_ATTEMPT="1"),
-                  patch.object(join, "identity", return_value=(self.native, "12", self.rev)),
+                  patch.object(join, "identity", return_value=(self.native, "12", self.rev, self.db)),
                   patch.object(join.subprocess, "run") as send):
                 self.extra["actions/runs/88"] = self.native
                 event = dict(failed, updated_at="2026-12-02T02:00:00Z")
@@ -371,6 +423,13 @@ class JoinedGateTest(unittest.TestCase):
                     cancel()
                 with patch.dict(self.rev, target="release/27.02"):
                     cancel()
+                label = "Standalone GPU" if target is self.native else "Databricks"
+                with patch.dict(self.rows[target["id"]][-1], name=f"{label} result {OTHER} policy 0000 target main"):
+                    cancel()
+                # A failed-only rerun can show active work but no selector executed in that attempt.
+                with patch.dict(self.rows, {target["id"]: [dict(self.rows[target["id"]][0], name="Active lane",
+                                                                status="in_progress", conclusion=None)]}):
+                    cancel()
                 send.assert_not_called()
                 with patch.dict(target, status="completed", conclusion="cancelled"):
                     self.assertEqual(join.decision(self.native, self.db, self.rev, self.groups)[2], failed["id"])
@@ -383,14 +442,13 @@ class JoinedGateTest(unittest.TestCase):
         def cancel():
             join.cancel_sibling(event, self.native, self.db, self.rev, 88)
         with (patch.dict(os.environ, EVENT_ACTION="completed", GITHUB_RUN_ATTEMPT="1"),
-              patch.object(join, "identity", return_value=(self.native, "12", self.rev)),
+              patch.object(join, "identity", return_value=(self.native, "12", self.rev, self.db)),
               patch.object(join.subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 15)) as send):
             for changes in ({"run_attempt": 2}, {"status": "completed", "conclusion": "success"},
                             {"head_branch": "other"}, {"repository": {"full_name": "example/fork"}},
                             {"display_title": "Databricks for GPU 101"}):
-                reads = iter((self.db, dict(self.db, **changes)))
                 with self.subTest(changes=changes), patch.object(join, "api", side_effect=lambda path, **kw:
-                        next(reads) if path == "actions/runs/99" else self.get(path, **kw)):
+                        dict(self.db, **changes) if path == "actions/runs/99" else self.get(path, **kw)):
                     cancel()
             send.assert_not_called()
             with self.assertRaises(subprocess.TimeoutExpired):
@@ -405,7 +463,7 @@ class JoinedGateTest(unittest.TestCase):
         self.extra.update({"actions/runs/88/attempts/2/jobs?per_page=100": {"jobs": [marker], "total_count": 1},
                            "actions/runs/88/attempts/2": self.native})
         with (patch.dict(os.environ, EVENT_ACTION="completed", GITHUB_RUN_ATTEMPT="1"),
-              patch.object(join, "identity", return_value=(self.native, "12", self.rev)),
+              patch.object(join, "identity", return_value=(self.native, "12", self.rev, self.db)),
               patch.object(join.subprocess, "run") as send):
             with patch.dict(marker, started_at="2026-12-02T01:01:00Z", completed_at="2026-12-02T01:15:00Z"):
                 join.cancel_sibling(event, self.native, self.db, self.rev, 88)
@@ -420,7 +478,7 @@ class JoinedGateTest(unittest.TestCase):
         with (patch.dict(os.environ, EVENT_ACTION="completed", GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="111",
                          PLAN="success", REVISION=json.dumps(self.rev), GROUPS_JSON=json.dumps(self.groups)),
               patch.object(join, "event_run", return_value=event),
-              patch.object(join, "identity", return_value=(self.native, "12", self.rev)),
+              patch.object(join, "identity", return_value=(self.native, "12", self.rev, self.db)),
               patch.object(join, "post_status") as post):
             def uncertain(*args, **kwargs):
                 post.assert_called_once_with(MERGE, "failure", "Standalone did not pass; inspect or re-run failed jobs", 88)
@@ -428,6 +486,41 @@ class JoinedGateTest(unittest.TestCase):
             with patch.object(join.subprocess, "run", side_effect=uncertain) as send, self.assertRaises(subprocess.TimeoutExpired):
                 join.main("gate")
             send.assert_called_once()
+
+    def test_failed_lane_cancels_running_sibling_before_its_result_job_exists(self):
+        newer = "e" * 40
+        self.extra[f"git/commits/{MERGE}"] = {"sha": MERGE, "parents": [{"sha": BASE}, {"sha": HEAD}]}
+        self.extra["pulls/12"] = {"number": 12, "state": "open", "title": "PR", "merge_commit_sha": newer,
+                                 "mergeable": True, "head": {"sha": HEAD, "ref": "topic", "repo": {"full_name": "u/f"}},
+                                 "base": {"sha": OTHER, "ref": "main", "repo": {"full_name": source.REPO}}}
+        for failed, running in ((self.db, self.native), (self.native, self.db)):
+            event = dict(failed, status="completed", conclusion="failure", updated_at="2026-12-02T02:00:00Z")
+            self.extra["actions/runs/88"] = self.native
+            step = dict(name=f"Selected {MERGE} policy 0000 target main", status="completed", conclusion="success")
+            selector = dict(self.rows[running["id"]][0], name="select", steps=[step])
+            with (self.subTest(failed=failed["path"]), patch.dict(failed, conclusion="failure"),
+                  patch.dict(running, status="in_progress", conclusion=None),
+                  patch.dict(self.rows[failed["id"]][-1], conclusion="failure"),
+                  patch.dict(self.rows, {running["id"]: [selector]}), patch.object(join, "event_run", return_value=event),
+                  patch.object(join, "request", return_value=(self.native, "12")),
+                  patch.object(source, "api", side_effect=self.get), patch.object(join, "post_status") as post,
+                  patch.object(join.subprocess, "run") as send,
+                  patch.dict(os.environ, REVISION=json.dumps(self.rev), PLAN="success", GROUPS_JSON=json.dumps(self.groups),
+                             EVENT_ACTION="completed", GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="111")):
+                join.main("gate")
+                self.assertEqual(post.call_args.args[:2], (MERGE, "failure"))
+                self.assertEqual(send.call_args.args[0][-1], f"repos/{source.REPO}/actions/runs/{running['id']}/cancel")
+                send.assert_called_once()
+
+    def test_selector_does_not_substitute_for_terminal_or_conflicting_result(self):
+        step = dict(name=f"Selected {MERGE} policy 0000 target main", status="completed", conclusion="success")
+        select = dict(self.rows[88][0], steps=[step])
+        running = dict(self.native, status="in_progress", conclusion=None)
+        self.assertEqual(join.revision_names(self.native, [select], "Standalone GPU"), [])
+        self.assertEqual(join.revision_names(running, [dict(select, conclusion="failure")], "Standalone GPU"), [])
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            join.revision_names(running, [select, dict(self.rows[88][-1], name=f"Standalone GPU result {OTHER}")],
+                                "Standalone GPU")
 
 
 class SourceTest(unittest.TestCase):
@@ -462,7 +555,7 @@ class SourceTest(unittest.TestCase):
                    "GITHUB_OUTPUT": str(self.output),
                    "PATH": os.defpath, "PLAN_RESULT": "success", "MATRIX": '{"include":[]}',
                    "LANE_RESULT": "skipped", "SELECTION_ATTEMPT": "1", "EXPECTED_BASE": BASE, "EXPECTED_HEAD": HEAD,
-                   "EXPECTED_MERGE": MERGE, "EXPECTED_POLICY": "0000"}, clear=True))
+                   "EXPECTED_MERGE": MERGE, "EXPECTED_TARGET": "main", "EXPECTED_POLICY": "0000"}, clear=True))
         self.patch(patch.object(source, "api", side_effect=self.api))
         self.patch(patch.object(source.time, "sleep"))
         self.posts = self.patch(patch.object(source.subprocess, "run"))
@@ -498,6 +591,22 @@ class SourceTest(unittest.TestCase):
         self.assertEqual(plan.call_count, 1)
         self.assertIn('matrix={"include":[]}', self.output.read_text().splitlines())
         self.posts.assert_not_called()
+
+    def test_only_initial_db_lookup_is_unpinned(self):
+        pin = dict(base=BASE, head=HEAD, merge=MERGE, target="main", policy="0000")
+        rev = {k: v for k, v in pin.items() if k != "target"}
+        with (patch.object(source, "verify", return_value=(self.pr, rev)) as verify,
+              patch.object(source, "db_rows", return_value=self.db), patch.dict(os.environ, DB_RUNTIME="17.3", DB_MODE="CI_PART1")):
+            self.invoke()
+            verify.assert_called_once_with(self.run, "12", selected=None)
+            for args in (("--candidate", "."), ("--candidate", ".", "--cell"), ("--receipt",)):
+                with self.subTest(args=args):
+                    verify.reset_mock()
+                    self.invoke(*args)
+                    verify.assert_called_once_with(self.run, "12", selected=(BASE, MERGE))
+                    with patch.dict(os.environ, EXPECTED_TARGET=""), self.assertRaisesRegex(ValueError, "Missing trusted"):
+                        self.invoke(*args)
+                    self.assertEqual(verify.call_count, 1)
 
     def test_cluster_impact_is_independent_of_cpu_helper_tests(self):
         impact = runpy.run_path(str(source.HERE / "select-impact.py"))["cluster_impact"]
@@ -804,9 +913,17 @@ class SourceTest(unittest.TestCase):
 
     def test_base_advanced_after_plan_with_same_head(self):
         self.pr["base"]["sha"] = OTHER
-        self.parents[0]["sha"] = OTHER
+        self.pr["merge_commit_sha"] = "e" * 40
         self.target_ref["object"]["sha"] = OTHER
-        with self.assertRaisesRegex(ValueError, "revision changed"):
+        def read(path, *, timeout=45):
+            if path == f"git/commits/{MERGE}":
+                return {"sha": MERGE, "parents": [{"sha": BASE}, {"sha": HEAD}]}
+            self.assertNotEqual(path, f"git/commits/{self.pr['merge_commit_sha']}")
+            return self.api(path)
+        with patch.object(source, "api", side_effect=read), patch.object(source, "db_rows", return_value=self.db) as rows:
+            with patch.dict(os.environ, DB_RUNTIME="17.3", DB_MODE="CI_PART1"):
+                self.invoke("--candidate", ".", "--cell")
+            self.assertEqual(rows.call_args.args[1]["merge"], MERGE)
             self.invoke("--receipt")
         self.posts.assert_not_called()
 
@@ -865,7 +982,7 @@ class SourceTest(unittest.TestCase):
     def test_skip_or_unsupported_branch_does_not_call_selectors(self):
         for branch, title, policy in (("main", "[skip ci]", "1000"), ("release/26.12", "[databricks]", "0100")):
             with self.subTest(branch=branch), patch.dict(self.pr["base"], ref=branch), patch.dict(self.pr, title=title):
-                with patch.dict(os.environ, EXPECTED_POLICY=policy), patch.object(source.subprocess, "check_output") as cmd:
+                with patch.dict(os.environ, EXPECTED_POLICY=policy, EXPECTED_TARGET=branch), patch.object(source.subprocess, "check_output") as cmd:
                     self.invoke("--candidate", ".")
                     cmd.assert_not_called()
                     self.assertIn('matrix={"include":[]}', self.output.read_text().splitlines())
