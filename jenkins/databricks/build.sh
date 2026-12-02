@@ -18,12 +18,12 @@
 # This script installs dependencies required to build RAPIDS Accelerator for Apache Spark on DB.
 # All the environments can be overwritten by shell variables:
 #   SPARKSRCTGZ: Archive file location of the plugin repository. Default is empty.
-#   BASE_SPARK_VERSION: Spark version [3.2.1, 3.3.0]. Default is pulled from current instance.
+#   BASE_SPARK_VERSION: Spark version. Default is read from the current instance.
 #   MVN_OPT: Options to be passed to the MVN commands. Note that "-DskipTests" is hardcoded in the
 #       build command.
 # Usage:
-# - build for DB10.4/Spark 3.2.1:
-#       `BASE_SPARK_VERSION=3.2.1 ./jenkins/databricks/build.sh`
+# - build for DBR 17.3/Spark 4.0.0:
+#       `BASE_SPARK_VERSION=4.0.0 ./jenkins/databricks/build.sh`
 # The Databricks runtime jars are not installed into the local Maven repository. Instead,
 # thirdparty/spark-rapids-common/spark-home-deps/gen-spark-home-deps.py renders
 # shim-deps/databricks/pom.xml.template into a BOM that references
@@ -114,12 +114,9 @@ initialize()
     fi
 
     DBR_VER=$(cat /databricks/DBR_VERSION)
-    if [ $DBR_VER == '14.3' ] || [ $DBR_VER == '17.3' ] || [ $DBR_VER == '18.3' ]; then
-        DBR_VER=$(echo $DBR_VER | sed 's/\.//g')
-        # We are appending 143 in addition to the base spark version because Databricks 14.3
-        # and Databricks 15.4 are both based on spark version 3.5.0. Similarly, we are appending 173
-        # for Databricks 17.3 and 183 for Databricks 18.3 to identify their exact runtimes.
-        BUILDVER="$BUILDVER$DBR_VER"
+    if [[ "$DBR_VER" == '17.3' || "$DBR_VER" == '18.3' ]]; then
+        # The Databricks build version identifies both the Spark and DBR versions.
+        BUILDVER="$BUILDVER${DBR_VER//./}"
     fi
 
     # Databricks runtime jars referenced as system-scoped dependencies.
@@ -136,8 +133,10 @@ initialize()
 
     # Now, we can set the WORKSPACE
     export WORKSPACE=$PWD
-    # set the retry count for mvn commands
-    MVN_CMD="mvn -Dmaven.wagon.http.retryHandler.count=3"
+    # Limit HTTP 429 backoff to 5 + 10 + 20 seconds before repository fallback.
+    MVN_CMD="mvn -s jenkins/databricks/maven-settings.xml \
+        -Dmaven.wagon.http.retryHandler.count=3 \
+        -Dmaven.wagon.httpconnectionManager.maxBackoffSeconds=30"
 
     # Determine which pom to use based on Scala version
     if [[ "$SCALA_BINARY_VER" == "2.13" ]]; then
@@ -150,7 +149,7 @@ initialize()
     SPARK_PLUGIN_JAR_VERSION=$($MVN_CMD help:evaluate -q -f $POM_FILE -pl dist -Dexpression=project.version -DforceStdout)
     SCALA_VERSION=$($MVN_CMD help:evaluate -q -f $POM_FILE -pl dist -Dexpression=scala.binary.version -DforceStdout)
     CUDA_VERSION=$($MVN_CMD help:evaluate -q -f $POM_FILE -pl dist -Dexpression=cuda.version -DforceStdout)
-    RAPIDS_BUILT_JAR=rapids-4-spark_$SCALA_VERSION-$SPARK_PLUGIN_JAR_VERSION.jar
+    RAPIDS_BUILT_JAR=cudf-spark_$SCALA_VERSION-$SPARK_PLUGIN_JAR_VERSION.jar
     # whether to build a two-shim jar with the lowest supported upstream Spark version
     WITH_DEFAULT_UPSTREAM_SHIM=${WITH_DEFAULT_UPSTREAM_SHIM:-1}
 
@@ -176,12 +175,14 @@ initialize()
 generate_dependencies()
 {
     local pomDir=$(dirname $POM_FILE)
+    local generatedPom="$pomDir/shim-deps/databricks/pom.xml"
     python thirdparty/spark-rapids-common/spark-home-deps/gen-spark-home-deps.py \
-        --output-pom "$pomDir/shim-deps/databricks/pom.xml" \
+        --output-pom "$generatedPom" \
         --project-pom "$POM_FILE" \
         --scala-binary-version "$SCALA_VERSION" \
         --jar-dir "$JARDIR" \
         shim-deps/databricks/pom.xml.template
+    sed -i "s|<!--DATABRICKS_BUILDVER_PROPERTY-->|<rapids.audit.databricks.buildver>${BUILDVER}</rapids.audit.databricks.buildver>|" "$generatedPom"
 }
 
 ##########################
@@ -234,7 +235,7 @@ if [[ "$SCALA_BINARY_VER" == "2.13" ]]; then
 else
     DIST_TARGET="dist/target"
 fi
-rm -rf $DIST_TARGET/jni-deps/
+rm -rf $DIST_TARGET/jni-deps/ $DIST_TARGET/jni-archive/
 find $DIST_TARGET/parallel-world/ -mindepth 1 -maxdepth 1 ! -name META-INF -exec rm -rf {} +
 
 cd /home/ubuntu

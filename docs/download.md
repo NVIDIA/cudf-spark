@@ -13,7 +13,7 @@ The accelerator is built upon the [cuDF project](https://github.com/rapidsai/cud
 The cuDF plugin requires each worker node in the cluster to have an NVIDIA GPU and the [NVIDIA
 driver](https://www.nvidia.com/en-us/drivers/) installed.
 
-The cuDF plugin consists of the rapids-4-spark plugin jar.  The jar is either preinstalled in the Spark
+The cuDF plugin is distributed as a JAR.  The jar is either preinstalled in the Spark
 classpath on all nodes or submitted with each job that uses the cuDF plugin. See the
 [getting-started
 guide](https://docs.nvidia.com/spark-rapids/user-guide/latest/getting-started/overview.html) for
@@ -22,7 +22,7 @@ more details.
 Note: The NVIDIA cuDF plugin for Apache Spark was formerly known as the RAPIDS Accelerator for Apache Spark.  The RAPIDS name will be sunset over time.  Github links from
 `spark-rapids` will redirect to `cudf-spark`.  Artifact names will remain the same for now.
 
-## Release v26.10.0
+## Release v26.10.1
 ### Hardware Requirements:
 
 The plugin is designed to work on NVIDIA Volta, Turing, Ampere, Ada Lovelace, Hopper and Blackwell generation GPUs.  The plugin jar is tested on the following GPUs:
@@ -49,15 +49,15 @@ The plugin is designed to work on NVIDIA Volta, Turing, Ampere, Ada Lovelace, Ho
 		Apache Spark 3.3.0, 3.3.1, 3.3.2, 3.3.3, 3.3.4
 		Apache Spark 3.4.0, 3.4.1, 3.4.2, 3.4.3, 3.4.4
 		Apache Spark 3.5.0, 3.5.1, 3.5.2, 3.5.3, 3.5.4, 3.5.5, 3.5.6, 3.5.7, 3.5.8, 3.5.9
-		Apache Spark 4.0.0, 4.0.1, 4.0.2, 4.0.3, 4.0.4
-		Apache Spark 4.1.1, 4.1.2, 4.1.3
-		Apache Spark 4.2.0
+		Apache Spark 4.0.0, 4.0.1, 4.0.2, 4.0.3, 4.0.4, 4.0.5
+		Apache Spark 4.1.1, 4.1.2, 4.1.3, 4.1.4
+		Apache Spark 4.2.0, 4.2.1
 		Scala 2.12: Spark 3.3.0 through 3.5.9
-		Scala 2.13: Spark 3.5.0 through 3.5.9, and Spark 4.0.0 through 4.0.4, Spark 4.1.1 through 4.1.3, and Spark 4.2.0
+		Scala 2.13: Spark 3.5.0 through 3.5.9, and Spark 4.0.0 through 4.0.5, Spark 4.1.1 through 4.1.4, and Spark 4.2.0 through 4.2.1
 	
 	Supported Databricks runtime versions for Azure and AWS:
-		Databricks 14.3 ML LTS (GPU, Scala 2.12, Spark 3.5.0)
 		Databricks 17.3 ML LTS (GPU, Scala 2.13, Spark 4.0.0)
+		Databricks 18 ML LTS (GPU, Scala 2.13, Spark 4.1.0)
 
 	Supported Dataproc versions (Debian/Ubuntu/Rocky):
 		GCP Dataproc 2.1
@@ -85,31 +85,33 @@ Use the JDK provided by the Databricks runtime.
 
 | Databricks Runtime | Apache Spark | Scala | JDK runtime | CUDA jar variants | Minimum NVIDIA driver |
 |---------------------|--------------|-------|-------------|-------------------|-----------------------|
-| 14.3 ML LTS GPU | 3.5.0 | 2.12 | Databricks runtime default | CUDA 12, CUDA 13 | CUDA 12: R525+; CUDA 13: R580+ |
 | 17.3 ML LTS GPU | 4.0.0 | 2.13 | Databricks runtime default | CUDA 12, CUDA 13 | CUDA 12: R525+; CUDA 13: R580+ |
+| 18 ML LTS GPU | 4.1.0 | 2.13 | Databricks runtime default | CUDA 12, CUDA 13 | CUDA 12: R525+; CUDA 13: R580+ |
 
 Use the Scala artifact that matches the runtime's Spark/Scala line. The CUDA
 classifier selects the bundled cuDF native libraries.
 
+The 26.12 release retires support for Databricks 14.3 ML LTS. The 26.10 release supports this runtime.
+
 #### Delta Lake GPU Support on Databricks
 
-| Delta feature | DBR 14.3 | DBR 17.3 |
-|---------------|----------|----------|
-| Reads without deletion vectors | GPU | GPU |
-| Deletion vector reads | CPU fallback | GPU with metadata row index and cuDF plugin deletion-vector predicate pushdown |
-| Delta writes | GPU for append, overwrite, CTAS, and RTAS | GPU for append, overwrite, CTAS, and RTAS |
-| Delta writes with deletion vectors | CPU fallback | GPU for persistent-DV DELETE, UPDATE, and MERGE when metadata row indexes and cuDF plugin deletion-vector predicate pushdown are enabled; CPU fallback otherwise |
-| DELETE and UPDATE | GPU for copy-on-write. Operations that write deletion vectors fall back to CPU. | GPU for copy-on-write, including liquid-clustered tables, and for supported persistent-DV writes |
-| MERGE | GPU, including liquid clustering | GPU, including supported persistent-DV writes |
-| OPTIMIZE | GPU for supported native non-clustered write paths; the outer command remains on CPU | GPU for supported native non-clustered and ordinary liquid-clustering write paths; the outer command remains on CPU |
-| Auto compaction | GPU when triggered by supported GPU writes | GPU for supported inline, deletion-vector-free paths |
-| Liquid clustering | GPU | GPU for writes, DELETE, UPDATE, MERGE, and ordinary OPTIMIZE |
+| Delta feature | DBR 17.3 |
+|---------------|----------|
+| Reads without deletion vectors | GPU |
+| Deletion vector reads | GPU with metadata row index and cuDF plugin deletion-vector predicate pushdown |
+| Delta writes | GPU for append, overwrite, CTAS, and RTAS |
+| Delta writes with deletion vectors | GPU for persistent-DV DELETE, UPDATE, and MERGE when metadata row indexes and cuDF plugin deletion-vector predicate pushdown are enabled; CPU fallback otherwise |
+| DELETE and UPDATE | GPU for copy-on-write, including liquid-clustered tables, and for supported persistent-DV writes |
+| MERGE | GPU, including supported persistent-DV writes |
+| OPTIMIZE | GPU for supported native non-clustered and ordinary liquid-clustering write paths; the outer command remains on CPU |
+| Auto compaction | GPU for supported inline, deletion-vector-free paths |
+| Liquid clustering | GPU for writes, DELETE, UPDATE, MERGE, and ordinary OPTIMIZE |
 
 DBR 17.3 supports GPU data-file writes for qualified liquid-clustering,
 CTAS, and RTAS paths while retaining Databricks-native planning and commit
 semantics. See [#15278](https://github.com/NVIDIA/cudf-spark/pull/15278) and
 [#15320](https://github.com/NVIDIA/cudf-spark/pull/15320) for details and
-expected fallback cases.
+expected fallback cases. See the [DBR 18 LTS Delta shim notes](https://github.com/NVIDIA/cudf-spark/blob/main/delta-lake/delta-spark410db183/README.md) for the separate DBR 18 LTS implementation and fallback details.
 
 Databricks may patch existing runtime versions without changing the public
 runtime line. If a binary compatibility error such as `NoSuchMethodError`
@@ -122,26 +124,26 @@ identify CPU fallback in a query plan.
 ### cuDF Plugin Support Policy for Apache Spark
 The cuDF plugin maintains support for Apache Spark versions available for download from [Apache Spark](https://spark.apache.org/downloads.html)
 
-### Download the NVIDIA cuDF plugin for Apache Spark v26.10.0
+### Download the NVIDIA cuDF plugin for Apache Spark v26.10.1
 
 #### CUDA 12
 
 | Processor | Scala Version | Download Jar | Download Signature | Download From Maven |
 |-----------|---------------|--------------|--------------------|---------------------|
-| x86_64    | Scala 2.12    | [cuDF plugin v26.10.0](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.0/rapids-4-spark_2.12-26.10.0.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.0/rapids-4-spark_2.12-26.10.0.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.12&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.0&lt;/version&gt;<br/>&lt;/dependency&gt;</pre> |
-| x86_64    | Scala 2.13    | [cuDF plugin v26.10.0](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.0/rapids-4-spark_2.13-26.10.0.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.0/rapids-4-spark_2.13-26.10.0.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.13&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.0&lt;/version&gt;<br/>&lt;/dependency&gt;</pre> |
-| arm64     | Scala 2.12    | [cuDF plugin v26.10.0](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.0/rapids-4-spark_2.12-26.10.0-cuda12-arm64.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.0/rapids-4-spark_2.12-26.10.0-cuda12-arm64.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.12&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.0&lt;/version&gt;<br/>    &lt;classifier&gt;cuda12-arm64&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
-| arm64     | Scala 2.13    | [cuDF plugin v26.10.0](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.0/rapids-4-spark_2.13-26.10.0-cuda12-arm64.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.0/rapids-4-spark_2.13-26.10.0-cuda12-arm64.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.13&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.0&lt;/version&gt;<br/>    &lt;classifier&gt;cuda12-arm64&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
+| x86_64    | Scala 2.12    | [cuDF plugin v26.10.1](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.1/rapids-4-spark_2.12-26.10.1.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.1/rapids-4-spark_2.12-26.10.1.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.12&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.1&lt;/version&gt;<br/>&lt;/dependency&gt;</pre> |
+| x86_64    | Scala 2.13    | [cuDF plugin v26.10.1](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.1/rapids-4-spark_2.13-26.10.1.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.1/rapids-4-spark_2.13-26.10.1.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.13&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.1&lt;/version&gt;<br/>&lt;/dependency&gt;</pre> |
+| arm64     | Scala 2.12    | [cuDF plugin v26.10.1](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.1/rapids-4-spark_2.12-26.10.1-cuda12-arm64.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.1/rapids-4-spark_2.12-26.10.1-cuda12-arm64.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.12&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.1&lt;/version&gt;<br/>    &lt;classifier&gt;cuda12-arm64&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
+| arm64     | Scala 2.13    | [cuDF plugin v26.10.1](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.1/rapids-4-spark_2.13-26.10.1-cuda12-arm64.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.1/rapids-4-spark_2.13-26.10.1-cuda12-arm64.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.13&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.1&lt;/version&gt;<br/>    &lt;classifier&gt;cuda12-arm64&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
 
 
 #### CUDA 13
 
 | Processor | Scala Version | Download Jar | Download Signature | Download From Maven |
 |-----------|---------------|--------------|--------------------|---------------------|
-| x86_64    | Scala 2.12    | [cuDF plugin v26.10.0](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.0/rapids-4-spark_2.12-26.10.0-cuda13.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.0/rapids-4-spark_2.12-26.10.0-cuda13.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.12&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.0&lt;/version&gt;<br/>    &lt;classifier&gt;cuda13&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
-| x86_64    | Scala 2.13    | [cuDF plugin v26.10.0](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.0/rapids-4-spark_2.13-26.10.0-cuda13.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.0/rapids-4-spark_2.13-26.10.0-cuda13.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.13&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.0&lt;/version&gt;<br/>    &lt;classifier&gt;cuda13&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
-| arm64     | Scala 2.12    | [cuDF plugin v26.10.0](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.0/rapids-4-spark_2.12-26.10.0-cuda13-arm64.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.0/rapids-4-spark_2.12-26.10.0-cuda13-arm64.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.12&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.0&lt;/version&gt;<br/>    &lt;classifier&gt;cuda13-arm64&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
-| arm64     | Scala 2.13    | [cuDF plugin v26.10.0](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.0/rapids-4-spark_2.13-26.10.0-cuda13-arm64.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.0/rapids-4-spark_2.13-26.10.0-cuda13-arm64.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.13&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.0&lt;/version&gt;<br/>    &lt;classifier&gt;cuda13-arm64&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
+| x86_64    | Scala 2.12    | [cuDF plugin v26.10.1](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.1/rapids-4-spark_2.12-26.10.1-cuda13.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.1/rapids-4-spark_2.12-26.10.1-cuda13.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.12&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.1&lt;/version&gt;<br/>    &lt;classifier&gt;cuda13&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
+| x86_64    | Scala 2.13    | [cuDF plugin v26.10.1](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.1/rapids-4-spark_2.13-26.10.1-cuda13.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.1/rapids-4-spark_2.13-26.10.1-cuda13.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.13&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.1&lt;/version&gt;<br/>    &lt;classifier&gt;cuda13&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
+| arm64     | Scala 2.12    | [cuDF plugin v26.10.1](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.1/rapids-4-spark_2.12-26.10.1-cuda13-arm64.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.12/26.10.1/rapids-4-spark_2.12-26.10.1-cuda13-arm64.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.12&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.1&lt;/version&gt;<br/>    &lt;classifier&gt;cuda13-arm64&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
+| arm64     | Scala 2.13    | [cuDF plugin v26.10.1](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.1/rapids-4-spark_2.13-26.10.1-cuda13-arm64.jar) | [Signature](https://repo1.maven.org/maven2/com/nvidia/rapids-4-spark_2.13/26.10.1/rapids-4-spark_2.13-26.10.1-cuda13-arm64.jar.asc) | <pre>&lt;dependency&gt;<br/>    &lt;groupId&gt;com.nvidia&lt;/groupId&gt;<br/>    &lt;artifactId&gt;rapids-4-spark_2.13&lt;/artifactId&gt;<br/>    &lt;version&gt;26.10.1&lt;/version&gt;<br/>    &lt;classifier&gt;cuda13-arm64&lt;/classifier&gt;<br/>&lt;/dependency&gt;</pre> |
 
 
 The above packages are built against CUDA 12.9 or CUDA 13.1. They are tested on V100, T4, A10, A100, L4, H100, GB100, RTX PRO 4500 and RTX PRO 6000 GPUs.
@@ -150,15 +152,24 @@ The above packages are built against CUDA 12.9 or CUDA 13.1. They are tested on 
 * Download the [PUB_KEY](https://keys.openpgp.org/search?q=sw-spark@nvidia.com).
 * Import the public key: `gpg --import PUB_KEY`
 * Verify the signature for Scala 2.12 jar:
-    `gpg --verify rapids-4-spark_2.12-26.10.0.jar.asc rapids-4-spark_2.12-26.10.0.jar`
+    `gpg --verify rapids-4-spark_2.12-26.10.1.jar.asc rapids-4-spark_2.12-26.10.1.jar`
 * Verify the signature for Scala 2.13 jar:
-    `gpg --verify rapids-4-spark_2.13-26.10.0.jar.asc rapids-4-spark_2.13-26.10.0.jar`
+    `gpg --verify rapids-4-spark_2.13-26.10.1.jar.asc rapids-4-spark_2.13-26.10.1.jar`
 
 The output of signature verify:
 
 	gpg: Good signature from "NVIDIA Spark (For the signature of spark-rapids release jars) <sw-spark@nvidia.com>"
 
 ### Release Notes
+v26.10.1 is a hotfix release on top of v26.10.0 with the following updates:
+
+* Fixed an `IllegalAccessError` when reading cached Parquet data with `ParquetCachedBatchSerializer` and the plugin supplied through `--jars`. The cache reader also preserves Parquet settings during schema conversion. ([#17091](https://github.com/NVIDIA/cudf-spark/pull/17091))
+* Delta scans now fall back to the CPU when the plugin cannot load a compatible Delta provider. This preserves column mapping and allows unrelated queries to continue using the GPU. ([#16877](https://github.com/NVIDIA/cudf-spark/pull/16877))
+* Fixed GPU partitioning after a `UNION` on Spark 4.1 and 4.2. The fix prevents downstream joins from failing and aggregations from returning incorrect results. ([#17094](https://github.com/NVIDIA/cudf-spark/pull/17094))
+* Added support for Delta Lake 4.3.1 and 4.3.2.2 on Spark 4.0.1 and 4.1.1. ([#17033](https://github.com/NVIDIA/cudf-spark/pull/17033))
+
+The full v26.10.0 release notes are included below.
+
 v26.10.0 includes the following updates:
 * Added GPU acceleration for Spark Variant extraction on Apache Spark 4.x and Databricks 17.3, including nested object and array paths and Boolean, integer, floating-point, and string targets ([#15644](https://github.com/NVIDIA/cudf-spark/pull/15644), [#15645](https://github.com/NVIDIA/cudf-spark/pull/15645), [#16020](https://github.com/NVIDIA/cudf-spark/pull/16020), [#16021](https://github.com/NVIDIA/cudf-spark/pull/16021))
 * Expanded Delta Lake support with basic Delta 4.2 and 4.3 compatibility, Change Data Feed reads, GPU-accelerated `REORG TABLE ... APPLY (PURGE)`, and DML writes to deletion-vector-enabled tables ([#15796](https://github.com/NVIDIA/cudf-spark/pull/15796), [#15992](https://github.com/NVIDIA/cudf-spark/pull/15992), [#15790](https://github.com/NVIDIA/cudf-spark/pull/15790), [#15500](https://github.com/NVIDIA/cudf-spark/pull/15500), [#15869](https://github.com/NVIDIA/cudf-spark/pull/15869))

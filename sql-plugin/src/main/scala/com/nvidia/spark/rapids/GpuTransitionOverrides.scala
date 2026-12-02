@@ -33,14 +33,16 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive._
-import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
+import org.apache.spark.sql.execution.columnar.{DefaultCachedBatchSerializer, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.command.{DataWritingCommandExec, ExecutedCommandExec}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanExecBase, DropTableExec, ShowTablesExec}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, ENSURE_REQUIREMENTS,
   Exchange, ReusedExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.rapids.{GpuDataSourceScanExec, GpuFileSourceScanExec, GpuShuffleEnv, GpuTaskMetrics}
-import org.apache.spark.sql.rapids.execution.{ExchangeMappingCache, GpuBroadcastExchangeExec, GpuBroadcastExchangeExecBase, GpuBroadcastToRowExec, GpuCustomShuffleReaderExec, GpuHashJoin, GpuShuffleExchangeExecBase, GpuSubqueryBroadcastExec}
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, GpuBroadcastExchangeExecBase, GpuBroadcastToRowExec, GpuCustomShuffleReaderExec, GpuHashJoin, GpuShuffleExchangeExecBase, GpuSubqueryBroadcastExec}
+import org.apache.spark.sql.rapids.execution.GpuDriverlessBroadcastHashJoinExec
+import org.apache.spark.sql.rapids.execution.PCBSNullSafeRowToColumnarExec
 import org.apache.spark.sql.types.StructType
 
 /**
@@ -52,7 +54,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
   var rapidsConf: RapidsConf = null
 
   def optimizeGpuPlanTransitions(plan: SparkPlan): SparkPlan = plan match {
-    case HostColumnarToGpu(r2c: RowToColumnarExec, goal) =>
+    case HostColumnarToGpu(r2c: RowToColumnarExec, goal, _) =>
       val optimizedChild = optimizeGpuPlanTransitions(r2c.child)
       val projectedChild = checkInjectedProject(optimizedChild, optimizedChild, isRowToCol = true)
       GpuRowToColumnarExec(projectedChild, goal)
@@ -106,7 +108,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
       optimizeAdaptiveTransitions(child, Some(bb))
 
     // HostColumnarToGpu(RowToColumnarExec(..)) => GpuRowToColumnarExec(..)
-    case HostColumnarToGpu(r2c: RowToColumnarExec, goal) =>
+    case HostColumnarToGpu(r2c: RowToColumnarExec, goal, _) =>
       val child = optimizeAdaptiveTransitions(r2c.child, Some(r2c))
       child match {
         case a: AdaptiveSparkPlanExec =>
@@ -218,9 +220,10 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
       val c2r = GpuColumnarToRowExec(optimizeAdaptiveTransitions(e, Some(plan)))
       SparkShimImpl.addRowShuffleToQueryStageTransitionIfNeeded(c2r, e)
 
-    // If Spark wrapped a TableCache query stage with a CPU ColumnarToRow, replace it with
-    // a GPU ColumnarToRow to avoid CPU accessing GPU vectors.
-    case ColumnarToRowExec(e) if SparkShimImpl.getTableCacheNonQueryStagePlan(e).nonEmpty =>
+    // If Spark wrapped a GPU TableCache query stage with a CPU ColumnarToRow, replace it with
+    // a GPU ColumnarToRow to avoid CPU accessing GPU vectors. Leave CPU cache plans unchanged.
+    case ColumnarToRowExec(e) if SparkShimImpl.getTableCacheNonQueryStagePlan(e)
+        .exists(_.isInstanceOf[GpuExec]) =>
       GpuColumnarToRowExec(optimizeAdaptiveTransitions(e, Some(plan)))
 
     case ColumnarToRowExec(e: BroadcastQueryStageExec) =>
@@ -272,7 +275,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
    * looking for HostColumnarToGpu when optimizing transitions.
    */
   def fixupHostColumnarTransitions(plan: SparkPlan): SparkPlan = plan match {
-    case HostColumnarToGpu(child, goal) if DataTypeUtils.hasNestedTypes(child.schema) ||
+    case HostColumnarToGpu(child, goal, _) if DataTypeUtils.hasNestedTypes(child.schema) ||
         child.schema.fields.exists(field => GpuColumnVector.isVariantType(field.dataType)) =>
       GpuRowToColumnarExec(ColumnarToRowExec(fixupHostColumnarTransitions(child)), goal)
     case p => p.withNewChildren(p.children.map(fixupHostColumnarTransitions))
@@ -415,7 +418,8 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
   // InputFileBlockStart, or InputFileBlockLength when we use a Parquet read because
   // we can't support the coalesce file reader optimization when this is used.
   private def updateScansForInputAndOrder(plan: SparkPlan,
-      disableUntilInput: Boolean = false): SparkPlan = {
+      disableUntilInput: Boolean = false,
+      nameUntilInput: Boolean = false): SparkPlan = {
     plan match {
       case batchScan: GpuBatchScanExec =>
         if (disableUntilInput || disableScanUntilInput(batchScan)) {
@@ -430,15 +434,22 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         }
       case fileSourceScan: GpuFileSourceScanExec =>
         if ((disableUntilInput || disableScanUntilInput(fileSourceScan))) {
-          fileSourceScan.copy(queryUsesInputFile = true)(
+          // Only input_file_name() builds a string column that can overflow, so only it
+          // needs the scan to slice big batches.
+          val usesName = nameUntilInput ||
+            InputFileBlockRule.hasInputFileNameExpression(fileSourceScan)
+          fileSourceScan.copy(queryUsesInputFile = true, queryUsesInputFileName = usesName)(
             fileSourceScan.rapidsConf, fileSourceScan.partitionPlanningScan)
         } else {
           fileSourceScan
         }
       case p =>
-        val planDisableUntilInput = disableScanUntilInput(p) && hasDirectLineToInput(p)
+        val directLine = hasDirectLineToInput(p)
+        val planDisableUntilInput = disableScanUntilInput(p) && directLine
+        val planNameUntilInput = InputFileBlockRule.hasInputFileNameExpression(p) && directLine
         p.withNewChildren(p.children.map(c => {
-          updateScansForInputAndOrder(c, planDisableUntilInput || disableUntilInput)
+          updateScansForInputAndOrder(c, planDisableUntilInput || disableUntilInput,
+            planNameUntilInput || nameUntilInput)
         }))
     }
   }
@@ -592,7 +603,10 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
   private def insertColumnarToGpu(plan: SparkPlan): SparkPlan = {
     val nonQueryStagePlan = GpuTransitionOverrides.getNonQueryStagePlan(plan)
     if (isHostColumnar(nonQueryStagePlan)) {
-      HostColumnarToGpu(insertColumnarFromGpu(plan), TargetSize(rapidsConf.gpuTargetBatchSizeBytes))
+      HostColumnarToGpu(
+        insertColumnarFromGpu(plan),
+        TargetSize(rapidsConf.gpuTargetBatchSizeBytes),
+        GpuTransitionOverrides.hostBatchCleanupFor(nonQueryStagePlan))
     } else {
       plan.withNewChildren(plan.children.map(insertColumnarToGpu))
     }
@@ -722,6 +736,12 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
     }
     val isAdaptiveEnabled = plan.conf.adaptiveExecutionEnabled
     plan match {
+      case reused: ReusedExchangeExec if conf.isDriverlessBroadcastEnabled =>
+        // Reuse is a leaf wrapper; validate the actual exchange and its subtree.
+        assertIsOnTheGpu(reused.child, conf)
+      case _: WholeStageCodegenExec | _: InputAdapter if conf.isDriverlessBroadcastEnabled =>
+        // Materialized reused stages can wrap permitted CPU nodes in codegen containers.
+        // Their children still undergo the GPU and allowed-CPU checks below.
       case _: BroadcastExchangeLike if isAdaptiveEnabled =>
         // broadcasts are left on CPU for now when AQE is enabled
       case _: BroadcastHashJoinExec | _: BroadcastNestedLoopJoinExec
@@ -811,19 +831,24 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
   /**
    * On some Spark platforms, AQE planning ends up not reusing as many GPU exchanges as possible.
    * This searches the plan for any GPU broadcast exchanges and checks if their original CPU plans
-   * match any other previously seen GPU broadcasts with the same CPU plan.
+   * match any other previously seen GPU broadcasts with the same CPU plan in this plan.
    */
   private def fixupAdaptiveExchangeReuse(p: SparkPlan): SparkPlan = {
+    // Only an exchange in this plan is reused. A match from ExchangeMappingCache can belong to
+    // another plan, and rules that rewrite a plan on its own, such as Databricks'
+    // ReuseExchangeAndSubquery, look the original of a reused exchange up in that same plan and
+    // fail with "key not found" when it is somewhere else.
+    val firstByCpuPlan = mutable.HashMap.empty[Exchange, GpuBroadcastExchangeExec]
+
     def doFixup(plan: SparkPlan): SparkPlan = {
       plan.transformUp {
         case g: GpuBroadcastExchangeExec =>
-          ExchangeMappingCache.findGpuExchangeReplacement(g.cpuCanonical).map { other =>
-            if (other eq g) {
+          firstByCpuPlan.get(g.cpuCanonical) match {
+            case Some(first) => ReusedExchangeExec(g.output, first)
+            case None =>
+              firstByCpuPlan.put(g.cpuCanonical, g)
               g
-            } else {
-              ReusedExchangeExec(g.output, other)
-            }
-          }.getOrElse(g)
+          }
       }
     }
 
@@ -978,6 +1003,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         if (rapidsConf.shuffledHashJoinOptimizeShuffle || rapidsConf.useShuffledSymmetricHashJoin) {
           updatedPlan = shuffledHashJoinOptimizeShuffle(updatedPlan)
         }
+        updatedPlan = GpuDriverlessBroadcastHashJoinExec.rewrite(updatedPlan, rapidsConf)
         if (rapidsConf.exportColumnarRdd) {
           updatedPlan = detectAndTagFinalColumnarOutput(updatedPlan)
         }
@@ -1017,7 +1043,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         updatedPlan
       }
     } else {
-      plan
+      PCBSNullSafeRowToColumnarExec.replaceUnsupportedTransition(plan)
     }
     }(sparkPlan)
   }
@@ -1025,6 +1051,18 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
 
 object GpuTransitionOverrides {
   val aqeQueryStageExchange = TreeNodeTag[Boolean]("rapids.aqe.queryStageExchange")
+
+  private[rapids] def hostBatchCleanupFor(plan: SparkPlan): HostBatchCleanupPolicy = plan match {
+    case scan: InMemoryTableScanExec
+        if scan.relation.cacheBuilder.serializer.getClass ==
+            classOf[DefaultCachedBatchSerializer] =>
+      // The default serializer allocates fresh vectors per batch and closes them again at task
+      // completion; vector close is idempotent. Release their backing memory after the synchronous
+      // copy so a large cache partition does not retain every decoded batch's data.
+      HostBatchCleanupPolicy.CloseAfterCopy
+    case _ =>
+      HostBatchCleanupPolicy.ProducerCloses
+  }
 
   def tagAqeQueryStageExchanges(plan: SparkPlan): Unit = {
     def tagPlanAndSubqueries(plan: SparkPlan): Unit = {

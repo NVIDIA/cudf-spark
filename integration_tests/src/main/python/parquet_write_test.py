@@ -94,6 +94,36 @@ parquet_map_gens = parquet_map_gens_sample + [
 parquet_write_gens_list = [[binary_gen], parquet_basic_gen, decimal_gens] +  [ [single_gen] for single_gen in parquet_struct_gen + parquet_array_gen + parquet_map_gens]
 parquet_ts_write_options = ['INT96', 'TIMESTAMP_MICROS', 'TIMESTAMP_MILLIS']
 
+def _spark_has_save_as_table_overwrite_fix():
+    version = spark_version_tuple()
+    return ((is_spark_40x() and version >= (4, 0, 5))
+            or (is_spark_41x() and version >= (4, 1, 4))
+            or version >= (4, 2, 1))
+
+
+@pytest.mark.skipif(not _spark_has_save_as_table_overwrite_fix(),
+                    reason="Tests saveAsTable overwrite in Spark maintenance releases")
+def test_save_as_table_overwrite(spark_tmp_table_factory):
+    table_name = spark_tmp_table_factory.get()
+    with_cpu_session(
+        lambda spark: spark.range(3).write.format("parquet").saveAsTable(table_name))
+
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    callback.startCaptureWithWritePlans()
+    try:
+        with_gpu_session(
+            lambda spark: spark.range(3, 5).write.mode("overwrite")
+                .format("parquet").saveAsTable(table_name))
+        plans = callback.getResultsWithTimeout(10000)
+        assert any(callback.contains(plan, "GpuDataWritingCommandExec") for plan in plans)
+    finally:
+        callback.endCapture()
+
+    with_cpu_session(
+        lambda spark: assert_equal(
+            [row.id for row in spark.table(table_name).orderBy("id").collect()],
+            [3, 4]))
+
 @pytest.mark.order(1) # at the head of xdist worker queue if pytest-order is installed
 @pytest.mark.parametrize('parquet_gens', parquet_write_gens_list, ids=idfn)
 @allow_non_gpu(*non_utc_allow)
@@ -361,6 +391,38 @@ def test_ts_write_twice_fails_exception(spark_tmp_path, spark_tmp_table_factory)
     with_gpu_session(
             lambda spark : writeParquetNoOverwriteCatchException(spark, unary_op_df(spark, gen), data_path, table_name))
 
+# Spark 4.2.1 (SPARK-51830) keeps a non-numeric value of a numeric partition column when
+# partition column validation is disabled, instead of failing the insert.
+@pytest.mark.skipif(not is_spark_421_or_later(), reason='SPARK-51830 is in Spark 4.2.1+')
+@pytest.mark.parametrize('insert', ['dynamic', 'static'])
+def test_insert_with_non_numeric_partition_value(spark_tmp_path, spark_tmp_table_factory, insert):
+    table_name = spark_tmp_table_factory.get()
+    data_path = spark_tmp_path + '/PARQUET_DATA'
+    conf = {'spark.sql.legacy.skipTypeValidationOnAlterPartition': 'true',
+            'spark.sql.sources.validatePartitionColumns': 'false',
+            # Keeps the non-numeric static partition value out of an ANSI cast
+            'spark.sql.storeAssignmentPolicy': 'LEGACY'}
+    def create(spark):
+        spark.sql(f'CREATE TABLE {table_name} (c1 INT, p1 INT) USING parquet '
+                  f"PARTITIONED BY (p1) LOCATION '{data_path}'")
+        spark.sql(f"ALTER TABLE {table_name} ADD PARTITION (p1 = 'legacy_value')")
+    with_cpu_session(create, conf=conf)
+    if insert == 'dynamic':
+        # Collecting the custom partition locations computes the path of every existing partition
+        sql = f'INSERT INTO {table_name} SELECT id, id FROM range(1, 2)'
+        expected_partitions = ['p1=1', 'p1=legacy_value']
+    else:
+        # An empty insert into a static partition registers it from its path fragment
+        sql = f"INSERT INTO {table_name} PARTITION (p1 = 'legacy_value') SELECT id FROM range(0)"
+        expected_partitions = ['p1=legacy_value']
+    with_gpu_session(lambda spark: spark.sql(sql).collect(), conf=conf)
+    partitions = with_cpu_session(
+        lambda spark: spark.sql(f'SHOW PARTITIONS {table_name}').collect(), conf=conf)
+    assert sorted(r[0] for r in partitions) == expected_partitions
+    if insert == 'dynamic':
+        rows = with_cpu_session(lambda spark: spark.read.parquet(data_path + '/p1=1').collect())
+        assert [r['c1'] for r in rows] == [1]
+
 @allow_non_gpu('DataWritingCommandExec,ExecutedCommandExec,WriteFilesExec')
 @pytest.mark.parametrize('write_options', [{"parquet.encryption.footer.key": "k1"},
                                            {"parquet.encryption.column.keys": "k2:a"},
@@ -626,7 +688,7 @@ def test_non_empty_ctas(spark_tmp_path, spark_tmp_table_factory, allow_non_empty
             spark.sql("CREATE TABLE {} LOCATION '{}/ctas' AS SELECT * FROM {}".format(
                 ctas_with_existing_name, data_path, src_name))
         except pyspark.sql.utils.AnalysisException as e:
-            description = e._desc if (is_spark_400_or_later() or is_databricks_version_or_later(14, 3)) else e.desc
+            description = e._desc if (is_spark_400_or_later() or is_databricks173_or_later()) else e.desc
             if allow_non_empty or description.find('non-empty directory') == -1:
                 raise e
     with_gpu_session(test_it, conf)
@@ -734,6 +796,38 @@ def test_concurrent_writer(spark_tmp_path):
             {"spark.sql.maxConcurrentOutputFileWriters": 26,
              'spark.sql.adaptive.enabled': 'false'}
         ))
+
+
+@pytest.mark.parametrize('float_type', ['FLOAT', 'DOUBLE'])
+@pytest.mark.parametrize('max_writers', [0, 1, 8])
+@validate_execs_in_gpu_plan('GpuDataWritingCommandExec')
+def test_partition_write_signed_zero(spark_tmp_path, float_type, max_writers):
+    path = spark_tmp_path + '/signed-zero-partitions'
+
+    def write(spark):
+        schema = StructType([StructField('id', LongType()), StructField('p', IntegerType()),
+                             StructField('f', FloatType() if float_type == 'FLOAT' else DoubleType())])
+        values = [0.0, -0.0, float('nan'), None]
+        (spark.createDataFrame([(i, i % 3, values[i % 4])
+                                for i in range(400)], schema).coalesce(1)
+         .write.mode('overwrite').partitionBy('f', 'p').parquet(path))
+
+    try:
+        with_gpu_session(write, conf={
+            'spark.sql.maxConcurrentOutputFileWriters': max_writers,
+            'spark.rapids.sql.batchSizeBytes': 1024,
+            'spark.sql.files.maxRecordsPerFile': 20,
+            'spark.sql.adaptive.enabled': 'false'})
+    finally:
+        reset_spark_session_conf()
+
+    def check(spark):
+        for partition, offset in [('0.0', 0), ('-0.0', 1), ('NaN', 2),
+                                  ('__HIVE_DEFAULT_PARTITION__', 3)]:
+            rows = spark.read.parquet(f'{path}/f={partition}/*').select('id').collect()
+            assert sorted(r.id for r in rows) == list(range(offset, 400, 4))
+
+    with_cpu_session(check)
 
 
 @ignore_order
