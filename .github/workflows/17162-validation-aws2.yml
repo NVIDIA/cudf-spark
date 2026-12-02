@@ -1,0 +1,64 @@
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: PR 17162 AWS2 sandbox
+on:
+  push:
+    branches: ['pull-request/17162']
+
+permissions: {}
+concurrency:
+  group: pr-17162-aws2-sandbox
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: >-
+      github.repository == 'NVIDIA/cudf-spark' && github.actor == 'copy-pr-bot[bot]' &&
+      github.run_attempt == 1 && !github.event.deleted && github.event.after == github.sha
+    environment: databricks-validation-17162
+    runs-on: ubuntu-latest
+    permissions: {contents: read, pull-requests: read}
+    timeout-minutes: 165
+    env:
+      CONTROL: 8cbed59fe8afa7000ce0574afbf8a1b5eac05c23
+      APPROVED_RUN: ${{ vars.SANDBOX_17162_RUN_ID }}
+      APPROVED_MERGE: ${{ vars.SANDBOX_17162_MERGE }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.CONTROL }}
+          path: control
+          persist-credentials: false
+      - name: Verify the bot copy, approved test merge and adapter bytes
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADAPTER_SHA256: ${{ vars.SANDBOX_17162_ADAPTER_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$APPROVED_RUN" == "$GITHUB_RUN_ID" && "$APPROVED_MERGE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$ADAPTER_SHA256" =~ ^[a-f0-9]{64}$ && "$(git -C control rev-parse HEAD)" == "$CONTROL" ]]
+          # Fetch objects only: no candidate worktree, hooks, submodules, or imports on this runner.
+          git init -q --template= objects
+          git -C objects fetch -q --depth=2 --no-tags https://github.com/NVIDIA/cudf-spark.git refs/pull/17162/merge
+          git -C objects update-ref --no-deref HEAD "$(git -C objects rev-parse FETCH_HEAD)"
+          [[ "$(git -C objects rev-parse HEAD)" == "$APPROVED_MERGE" ]]
+          git -C objects cat-file blob "$GITHUB_SHA:.github/workflows/databricks-ci/17162-sandbox.py" > "$RUNNER_TEMP/sandbox.py"
+          printf '%s  %s\n' "$ADAPTER_SHA256" "$RUNNER_TEMP/sandbox.py" | sha256sum --strict --check
+          /usr/bin/python3 -IB "$RUNNER_TEMP/sandbox.py" verify
+      - name: One AWS2 build, targeted GPU test and negative control
+        id: cell
+        timeout-minutes: 150
+        env: &sandbox
+          SANDBOX_HOST: ${{ vars.SANDBOX_17162_HOST }}
+          SANDBOX_CREATOR: ${{ vars.SANDBOX_17162_CREATOR }}
+          SANDBOX_POLICY: ${{ vars.SANDBOX_17162_POLICY_ID }}
+          DATABRICKS_SANDBOX_TOKEN: ${{ secrets.DATABRICKS_AWS2_TOKEN }}
+        run: /usr/bin/python3 -IB "$RUNNER_TEMP/sandbox.py" run
+      - name: Confirm removal or report the exact unresolved ownership tag
+        if: always() && steps.verify.outcome == 'success' && steps.cell.outcome != 'skipped'
+        timeout-minutes: 9
+        env: *sandbox
+        run: /usr/bin/python3 -IB "$RUNNER_TEMP/sandbox.py" cleanup
