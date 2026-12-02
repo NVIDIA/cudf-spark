@@ -666,6 +666,70 @@ def test_delta_dml_many_packed_dv_files(spark_tmp_path, command, random_prefixes
             assert writers, "No DV file was written by the concurrent DV writer"
         assert_equal(read_table(data_path + "/CPU"), read_table(data_path + "/GPU"))
 
+@allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not supports_delta_lake_deletion_vectors() or is_before_spark_353(),
+    reason="Persistent-DV command acceleration requires Delta Lake DV support and Spark 3.5.3+")
+@pytest.mark.skipif(is_databricks_runtime(),
+                    reason="Databricks runs its own DV bitmap generator, not the one this test "
+                           "covers")
+@pytest.mark.parametrize("command", ["DELETE", "UPDATE", "MERGE_DELETE"])
+@pytest.mark.parametrize("column_name", ["dvFilePath", "path", "DVFILEPATH"])
+def test_delta_dml_with_dv_lookup_column_name(spark_tmp_path, command, column_name):
+    """The lookup that attaches existing deletion vectors to the matched rows has a path column
+    named `path` in Delta 3.3 to 4.2 and `dvFilePath` in Delta 4.3. A column of the table with
+    either name, in any case, must not break a DML statement on a table that already has DVs."""
+    # Delta's own CPU lookup has the same name problem with its own column name, so there is
+    # nothing to compare the GPU with in that case.
+    if column_name.lower() == ("dvfilepath" if is_oss_delta_lake_43() else "path"):
+        pytest.skip("Delta's own DML fails on a table column named " + column_name)
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(delta_delete_enabled_conf, {
+        "spark.rapids.sql.command.UpdateCommand": "true",
+        "spark.rapids.sql.command.UpdateCommandEdge": "true",
+        "spark.rapids.sql.command.MergeIntoCommand": "true",
+        "spark.rapids.sql.command.MergeIntoCommandEdge": "true",
+        "spark.rapids.sql.delta.lowShuffleMerge.enabled": "false",
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.update.deletionVectors.persistent": "true",
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        # AQE is on: see https://github.com/NVIDIA/cudf-spark/issues/17147.
+        "spark.sql.adaptive.enabled": "true"})
+    def setup(spark):
+        for path in [data_path + "/CPU", data_path + "/GPU"]:
+            spark.range(100).selectExpr("id AS a", "id % 7 AS b", "CAST(id AS STRING) AS `{}`"
+                                        .format(column_name)) \
+                .repartition(4, "a").write.format("delta") \
+                .option("delta.enableDeletionVectors", "true").save(path)
+    with_cpu_session(setup, conf=conf)
+
+    def statement(path, condition, source_condition):
+        if command == "DELETE":
+            return "DELETE FROM delta.`{}` WHERE {}".format(path, condition)
+        if command == "UPDATE":
+            return "UPDATE delta.`{}` SET b = -1 WHERE {}".format(path, condition)
+        return ("MERGE INTO delta.`{}` t USING (SELECT id AS a FROM range(100) WHERE {}) s "
+                "ON t.a = s.a WHEN MATCHED THEN DELETE").format(path, source_condition)
+    def dv_count(path):
+        return with_cpu_session(lambda spark: spark.read.json(path + "/_delta_log/*.json")
+                                .where("add.deletionVector IS NOT NULL").count(), conf=conf)
+    # The first statement creates DVs, the second finds them and must merge them.
+    for condition, source_condition in [("a < 30", "id < 30"), ("b = 3", "id % 7 = 3")]:
+        with_cpu_session(lambda spark: spark.sql(
+            statement(data_path + "/CPU", condition, source_condition)).collect(), conf=conf)
+        gpu_sql = statement(data_path + "/GPU", condition, source_condition)
+        assert_rapids_delta_write(
+            lambda spark: spark.sql(gpu_sql).collect(),
+            conf=conf, expected_command="GpuMergeIntoCommand" if command.startswith("MERGE")
+            else "Gpu{}Command".format(command.capitalize()))
+        assert dv_count(data_path + "/GPU") > 0
+    def read_table(path):
+        return with_cpu_session(lambda spark: spark.sql(
+            "SELECT * FROM delta.`{}`".format(path)).sort("a").collect(), conf=conf)
+    assert_equal(read_table(data_path + "/CPU"), read_table(data_path + "/GPU"))
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order

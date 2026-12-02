@@ -89,9 +89,11 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
   /**
    * The rows matching `condition` with their file path, row index and the file's existing
    * deletion vector (if any). Mirrors the first half of Delta's
-   * `buildRowIndexSetsForFilesMatchingCondition` in Delta 3.3 through 4.2. It is kept here
-   * because only Delta 4.1+ exposes this step apart from the DV persistence, so compare it with
-   * Delta's when moving to a new version.
+   * `buildRowIndexSetsForFilesMatchingCondition` in Delta 3.3 through 4.2, except that the
+   * lookup's path column is handled by reference, so no column of the table or of a MERGE source
+   * can collide with it (Delta 3.3 to 4.2 call it `path`, Delta 4.3 `dvFilePath`). It is kept
+   * here because only Delta 4.1+ exposes this step apart from the DV persistence, so compare it
+   * with Delta's when moving to a new version.
    */
   private def matchedRowsWithDVs(
       spark: SparkSession,
@@ -120,9 +122,11 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
         .withColumnRenamed("path", LookupPathCol)
       // A left outer join keeps rows whose path was not matched, so that the bitmap
       // persistence fails on them instead of silently dropping deletes.
+      // The lookup column is referenced, not renamed by name, so that a table or MERGE source
+      // column with the same name is left alone.
       matchedRows.join(lookup, lookup(LookupPathCol) === matchedRows(FileNameCol), "leftOuter")
-        .drop(FileNameCol)
-        .withColumnRenamed(LookupPathCol, FileNameCol)
+        .withColumn(FileNameCol, lookup(LookupPathCol))
+        .drop(lookup(LookupPathCol))
     } else {
       matchedRows.withColumn(DvIdCol, lit(null))
     }
