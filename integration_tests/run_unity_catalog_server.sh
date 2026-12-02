@@ -23,7 +23,7 @@
 # Options:
 #   --port N          client port, the server binds its REST API at N+1 (default 18080)
 #   --uc-version V    Unity Catalog version; this suite is pinned to 0.6.0 (default 0.6.0)
-#   --delta-version V Delta Lake version, either 4.2.0 or 4.3.0 (default 4.2.0)
+#   --delta-version V Delta Lake version: 4.2.0, 4.3.0, 4.3.1, or 4.3.2.2 (default 4.2.0)
 #   --run-dir DIR     parent for the server's scratch directory (default $TMPDIR or /tmp)
 #   --refresh         re-resolve the cached classpaths before starting
 #   --resolve-only    resolve Maven classpaths and exit before starting the server
@@ -89,7 +89,7 @@ Usage:
 Options:
   --port N          client port, the server binds its REST API at N+1 (default 18080)
   --uc-version V    Unity Catalog version; this suite is pinned to 0.6.0 (default 0.6.0)
-  --delta-version V Delta Lake version, either 4.2.0 or 4.3.0 (default 4.2.0)
+  --delta-version V Delta Lake version: 4.2.0, 4.3.0, 4.3.1, or 4.3.2.2 (default 4.2.0)
   --run-dir DIR     parent for the server's scratch directory (default $TMPDIR or /tmp)
   --refresh         re-resolve the cached classpaths before starting
   --resolve-only    resolve Maven classpaths and exit before starting the server
@@ -145,12 +145,12 @@ SPARK_LINE=${SPARK_VER%.*}
 [[ "$SCALA_BINARY_VER" == "2.13" ]] ||
   die "Delta Lake $DELTA_VERSION requires Scala 2.13, found $SCALA_BINARY_VER"
 case "$DELTA_VERSION" in
-  4.2.0|4.3.0) ;;
-  *) die "Unity Catalog tests support Delta Lake 4.2.0 and 4.3.0, found $DELTA_VERSION" ;;
+  4.2.0|4.3.0|4.3.1|4.3.2.2) ;;
+  *) die "Unity Catalog tests support Delta Lake 4.2.0, 4.3.0, 4.3.1, and 4.3.2.2, found $DELTA_VERSION" ;;
 esac
 case "$SPARK_VER" in
-  4.0.1|4.0.5|4.1.1|4.1.4) ;;
-  *) die "Delta Lake $DELTA_VERSION is not tested against Spark $SPARK_VER" ;;
+  4.0.1|4.1.1) ;;
+  *) die "Delta Lake $DELTA_VERSION is only tested against Spark 4.0.1 and 4.1.1, found $SPARK_VER" ;;
 esac
 # The implementation relies on the UCSingleCatalog 0.6.0 staging shape. Keep the test dependency
 # pinned so a connector refactor cannot silently turn compatibility fallback coverage into an
