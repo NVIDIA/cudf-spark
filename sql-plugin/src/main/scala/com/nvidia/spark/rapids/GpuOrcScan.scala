@@ -41,7 +41,7 @@ import com.nvidia.spark.rapids.SchemaUtils._
 import com.nvidia.spark.rapids.filecache.FileCache
 import com.nvidia.spark.rapids.io.async._
 import com.nvidia.spark.rapids.jni.{CastStrings, GpuTimeZoneDB, RmmSpark}
-import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
+import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, GpuOrcDataReader, NullOutputStreamShim, OrcCastingShims, OrcReadingShims, OrcShims, ShimFilePartitionReaderFactory}
@@ -669,6 +669,11 @@ case class GpuOrcMultiFilePartitionReaderFactory(
     queryUsesInputFile: Boolean)
   extends MultiFilePartitionReaderFactoryBase(sqlConf, broadcastedConf, rapidsConf) {
 
+  private val broadcastedFileIOConfig =
+    SparkSession.active.sparkContext.broadcast(rapidsConf.fileIOConfig)
+  @transient private lazy val fileIO =
+    broadcastedFileIOConfig.value.load(broadcastedConf.value.value)
+
   private val debugDumpPrefix = rapidsConf.orcDebugDumpPrefix
   private val debugDumpAlways = rapidsConf.orcDebugDumpAlways
   private val maxNumFileProcessed = rapidsConf.maxNumOrcFilesParallel
@@ -701,7 +706,7 @@ case class GpuOrcMultiFilePartitionReaderFactory(
     val combineConf = CombineConf(combineThresholdSize, combineWaitTime)
     val poolConf = poolConfBuilder.build()
     val reader = new MultiFileCloudOrcPartitionReader(
-      conf, files, dataSchema, readDataSchema, partitionSchema,
+      conf, fileIO, files, dataSchema, readDataSchema, partitionSchema,
       maxReadBatchSizeRows, maxReadBatchSizeBytes, targetBatchSizeBytes, maxGpuColumnSizeBytes,
       useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate, poolConf,
       maxNumFileProcessed,
@@ -733,7 +738,7 @@ case class GpuOrcMultiFilePartitionReaderFactory(
       metrics.getOrElse(SCAN_TIME, NoopMetric).ns {
         files.foreach { file =>
           try {
-            val orcPartitionReaderContext = filterHandler.filterStripes(file, dataSchema,
+            val orcPartitionReaderContext = filterHandler.filterStripes(fileIO, file, dataSchema,
               readDataSchema, partitionSchema)
             // filterStripes returns null for an empty ORC file; it has no stripes to
             // contribute, so skip it (the single-file path uses an EmptyPartitionReader).
@@ -791,6 +796,11 @@ case class GpuOrcPartitionReaderFactory(
     @transient params: Map[String, String])
   extends ShimFilePartitionReaderFactory(params) {
 
+  private val broadcastedFileIOConfig =
+    SparkSession.active.sparkContext.broadcast(rapidsConf.fileIOConfig)
+  @transient private lazy val fileIO =
+    broadcastedFileIOConfig.value.load(broadcastedConf.value.value)
+
   private val isCaseSensitive = sqlConf.caseSensitiveAnalysis
   private val debugDumpPrefix = rapidsConf.orcDebugDumpPrefix
   private val debugDumpAlways = rapidsConf.orcDebugDumpAlways
@@ -817,7 +827,7 @@ case class GpuOrcPartitionReaderFactory(
 
   override def buildColumnarReader(partFile: PartitionedFile): PartitionReader[ColumnarBatch] = {
     val startTime = System.nanoTime()
-    val ctx = filterHandler.filterStripes(partFile, dataSchema, readDataSchema,
+    val ctx = filterHandler.filterStripes(fileIO, partFile, dataSchema, readDataSchema,
       partitionSchema)
     metrics.get(FILTER_TIME).foreach {
       _ += (System.nanoTime() - startTime)
@@ -1500,12 +1510,9 @@ private case class GpuOrcFileFilterHandler(
 
   private[rapids] val isCaseSensitive = sqlConf.caseSensitiveAnalysis
   private val orcFilterPushDown = sqlConf.orcFilterPushDown
-  private val broadcastedFileIOConfig =
-    SparkSession.active.sparkContext.broadcast(RapidsConf.fileIOConfig(sqlConf))
-  @transient private lazy val fileIO =
-    broadcastedFileIOConfig.value.load(broadcastedConf.value.value)
 
   def filterStripes(
+      fileIO: RapidsFileIO,
       partFile: PartitionedFile,
       dataSchema: StructType,
       readDataSchema: StructType,
@@ -2301,6 +2308,7 @@ private object GpuOrcFileFilterHandler {
  */
 class MultiFileCloudOrcPartitionReader(
     override val conf: Configuration,
+    fileIO: RapidsFileIO,
     files: Array[PartitionedFile],
     dataSchema: StructType,
     override val readDataSchema: StructType,
@@ -2388,7 +2396,7 @@ class MultiFileCloudOrcPartitionReader(
 
       val hostBuffers = new ArrayBuffer[SingleHMBAndMeta]
       val filterStartTime = System.nanoTime()
-      val ctx = filterHandler.filterStripes(partFile, dataSchema, readDataSchema,
+      val ctx = filterHandler.filterStripes(fileIO, partFile, dataSchema, readDataSchema,
         partitionSchema)
       val filterTime = System.nanoTime() - filterStartTime
       val bufferTimeStart = System.nanoTime()

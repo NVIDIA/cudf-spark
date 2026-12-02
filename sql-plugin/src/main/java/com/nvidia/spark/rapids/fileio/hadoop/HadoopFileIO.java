@@ -32,8 +32,6 @@ import java.util.Objects;
  * <br/>
  */
 public class HadoopFileIO implements RapidsFileIO {
-    private static final long serialVersionUID = 8083356750845075727L;
-
     private final SerializableConfiguration hadoopConf;
 
     public HadoopFileIO(Configuration hadoopConf) {

@@ -38,7 +38,6 @@ import com.nvidia.spark.rapids.RapidsConf.ParquetFooterReaderType
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.filecache.FileCache
-import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.io.async._
 import com.nvidia.spark.rapids.jni.{DateTimeRebase, ParquetFooter, RmmSpark}
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
@@ -52,7 +51,6 @@ import org.apache.commons.io.output.{CountingOutputStream, NullOutputStream}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.IOUtils
-import org.apache.parquet.HadoopReadOptions
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.ColumnDescriptor
 import org.apache.parquet.filter2.predicate.FilterApi
@@ -62,8 +60,7 @@ import org.apache.parquet.hadoop.{CodecFactory, ParquetFileReader, ParquetInputF
   ParquetOutputFormat, ParquetWriter}
 import org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 import org.apache.parquet.hadoop.metadata._
-import org.apache.parquet.io.{DelegatingSeekableInputStream, InputFile,
-  SeekableInputStream => ParquetSeekableInputStream}
+import org.apache.parquet.io.{InputFile, SeekableInputStream => ParquetSeekableInputStream}
 import org.apache.parquet.schema.{DecimalMetadata, GroupType, LogicalTypeAnnotation, MessageType, OriginalType, PrimitiveType, Type}
 import org.apache.parquet.schema.LogicalTypeAnnotation.{DateLogicalTypeAnnotation, IntLogicalTypeAnnotation, TimestampLogicalTypeAnnotation}
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
@@ -599,18 +596,6 @@ class HMBSeekableInputStream(
   }
 }
 
-private class RapidsParquetInputFile(input: RapidsInputFile) extends InputFile {
-  override def getLength: Long = input.getLength
-
-  override def newStream(): ParquetSeekableInputStream = {
-    val stream = input.open()
-    new DelegatingSeekableInputStream(stream) {
-      override def getPos: Long = stream.getPos
-      override def seek(pos: Long): Unit = stream.seek(pos)
-    }
-  }
-}
-
 class HMBInputFile(buffer: HostMemoryBuffer) extends InputFile {
 
   override def getLength: Long = buffer.getLength
@@ -865,16 +850,11 @@ protected case class GpuParquetFileFilterHandler(
         NvtxRegistry.PARQUET_GET_BLOCKS_WITH_FILTER {
           // Use the ParquetFileReader to perform dictionary-level filtering
           ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
-          val reader = if (fileIO.getClass == classOf[HadoopFileIO]) {
-            // This constructor reuses the parsed footer, but opens the path through Hadoop.
-            new ParquetFileReader(conf, footer.getFileMetaData, filePath,
-              footer.getBlocks, Collections.emptyList[ColumnDescriptor])
-          } else {
-            val options = HadoopReadOptions.builder(conf, filePath)
-              .withRange(file.start, file.start + file.length).build()
-            ParquetFileReader.open(new RapidsParquetInputFile(inputFile), options)
+          //noinspection ScalaDeprecation
+          withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
+            footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
+            parquetReader.getRowGroups
           }
-          withResource(reader)(_.getRowGroups)
         }
       } else {
         footer.getBlocks
@@ -1245,7 +1225,7 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
   extends MultiFilePartitionReaderFactoryBase(sqlConf, broadcastedConf, rapidsConf) {
 
   private val broadcastedFileIOConfig =
-    SparkSession.active.sparkContext.broadcast(RapidsConf.fileIOConfig(sqlConf))
+    SparkSession.active.sparkContext.broadcast(rapidsConf.fileIOConfig)
 
   // we make sure we mark this as a transient lazy val, so we only materialize it
   // from a task when we need to create the fileIO instance. This stops a regression
@@ -1622,7 +1602,7 @@ abstract class GpuParquetPartitionReaderFactoryBase(
   extends ShimFilePartitionReaderFactory(params) {
 
   private val broadcastedFileIOConfig =
-    SparkSession.active.sparkContext.broadcast(RapidsConf.fileIOConfig(sqlConf))
+    SparkSession.active.sparkContext.broadcast(rapidsConf.fileIOConfig)
 
   // we make sure we mark this as a transient lazy val, so we only materialize it
   // from a task when we need to create the fileIO instance. This stops a regression

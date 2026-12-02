@@ -59,9 +59,6 @@ object RapidsConf extends Logging with RapidsConfEntries {
     new ConfBuilder(key, register)
   }
 
-  def fileIOConfig(conf: SQLConf): FileIOConfig =
-    new FileIOConfig(FILE_IO_IMPL.get(conf), conf.getAllConfs.iterator.asJava)
-
   private[rapids] def shouldExplain(explain: String): Boolean =
     !explain.equalsIgnoreCase("NONE")
 
@@ -359,6 +356,9 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
   }
 
   def getStr(key: String): Option[String] = conf.get(key)
+
+  def fileIOConfig: FileIOConfig =
+    new FileIOConfig(get(FILE_IO_IMPL), conf.iterator.asJava)
 
   lazy val rapidsConfMap: util.Map[String, String] = conf.filterKeys(
     _.startsWith("spark.rapids.")).toMap.asJava

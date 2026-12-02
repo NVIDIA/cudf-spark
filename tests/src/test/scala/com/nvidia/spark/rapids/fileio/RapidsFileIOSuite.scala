@@ -35,7 +35,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, FSDataInputStream, Path, RawLocalFileSystem}
 import org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, TaskContext}
 import org.apache.spark.sql.internal.SQLConf
 
 /** Records which locations Spark opened and can serve a remote URI from a local test file. */
@@ -54,6 +54,12 @@ class RecordingFileIO(val options: JMap[String, String]) extends RapidsFileIO {
 
   override def newOutputFile(path: String): RapidsOutputFile =
     local.newOutputFile(location(path, "write"))
+}
+
+/** Fails if a write constructs its FileIO again in a task or more than once on the driver. */
+class DriverConstructedFileIO(options: JMap[String, String]) extends RecordingFileIO(options) {
+  require(TaskContext.get() == null, "The write must construct FileIO on the driver")
+  Files.createFile(new File(options.get("recordDir"), "constructed").toPath)
 }
 
 /** Serves the test nameservice from disk using the filesystem configured on the Hadoop job. */
@@ -76,7 +82,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     conf.setConfString(prefix + "Mixed.Key", "  01 TRUE  ")
     conf.setConfString(prefix + "empty", "")
     conf.setConfString("spark.sql.other.key", "unrelated")
-    val config = RapidsConf.fileIOConfig(conf)
+    val config = new RapidsConf(conf).fileIOConfig
     conf.setConfString(prefix + "Mixed.Key", "changed")
 
     val options = config.load(new Configuration()).asInstanceOf[RecordingFileIO].options
@@ -104,7 +110,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       FileSystem.setDefaultUri(hadoop, "s3://default-bucket")
       hadoop.setClass("fs.hdfs.impl", classOf[LocalTestHdfs], classOf[FileSystem])
       hadoop.setBoolean("fs.hdfs.impl.disable.cache", true)
-      val io = RapidsConf.fileIOConfig(conf).load(hadoop).asInstanceOf[ResolvingRapidsFileIO]
+      val io = new RapidsConf(conf).fileIOConfig.load(hadoop).asInstanceOf[ResolvingRapidsFileIO]
       val s3 = io.delegateFor(new Path("s3://bucket/a")).asInstanceOf[RecordingFileIO]
       assert(s3.options.asScala.toMap == Map("key1" -> " S3 ", "client.impl" -> " custom.Client ",
         "empty" -> "", "recordDir" -> root.getPath,
@@ -142,7 +148,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
         if (explicit) {
           conf.setConfString(prefix + "impl", name)
         }
-        val io = RapidsConf.fileIOConfig(conf).load(hadoop)
+        val io = new RapidsConf(conf).fileIOConfig.load(hadoop)
         assert(io.isInstanceOf[HadoopFileIO])
         val file = new Path("hdfs", "test-nn", new File(root, explicit.toString).getPath)
         withResource(io.newOutputFile(file).create())(_.write(7))
@@ -246,7 +252,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     for (name <- Seq("missing.TestFileIO", classOf[String].getName,
         classOf[FileIOWithoutMapConstructor].getName)) {
       conf.setConfString(prefix + "impl", name)
-      val error = intercept[IllegalArgumentException] { RapidsConf.fileIOConfig(conf) }
+      val error = intercept[IllegalArgumentException] { new RapidsConf(conf).fileIOConfig }
       assert(error.getMessage.contains(prefix + "impl=" + name))
       assert(error.getCause != null)
     }
@@ -255,7 +261,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
         classOf[FileIOWithoutMapConstructor].getName)) {
       conf.setConfString(prefix + "s3.impl", name)
       val error = intercept[IllegalArgumentException] {
-        RapidsConf.fileIOConfig(conf).load(new Configuration())
+        new RapidsConf(conf).fileIOConfig.load(new Configuration())
       }
       assert(error.getMessage.contains(prefix + "s3.impl=" + name))
       assert(error.getCause != null)
@@ -263,7 +269,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
   }
 
   for (format <- Seq("parquet", "orc")) {
-    test(s"filtered $format scans use Hadoop only for file discovery") {
+    test(s"filtered $format scans use the configured FileIO") {
       withTempPath { data =>
         withCpuSparkSession(spark =>
           spark.range(0, 12, 1, 1).write.format(format).save(data.getPath))
@@ -271,11 +277,32 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
         val location = new Path("hdfs", "test-nn", part.getAbsolutePath).toString
         val conf = new SparkConf().set(prefix + "impl", "ResolvingRapidsFileIO")
           .set(prefix + "hdfs.impl", recording).set(prefix + "hdfs.target", part.toURI.toString)
+          .set(prefix + "hdfs.recordDir", data.getPath)
+        // Parquet dictionary pruning still opens the file through Hadoop.
+        val fileSystem = if (format == "parquet") classOf[LocalTestHdfs] else
+          classOf[MetadataOnlyTestHdfs]
         val rows = withGpuSparkSession(spark => spark.read.format(format).schema("id BIGINT")
-          .option("fs.hdfs.impl", classOf[MetadataOnlyTestHdfs].getName)
+          .option("fs.hdfs.impl", fileSystem.getName)
           .option("fs.hdfs.impl.disable.cache", "true")
           .load(location).where("id >= 5 AND id < 8").collect(), conf)
         assert(rows.map(_.getLong(0)).toSeq == Seq(5L, 6L, 7L))
+        assert(new File(data, "read").isFile)
+      }
+    }
+
+    test(s"a $format write constructs FileIO once and ships it to all tasks") {
+      withTempPath { root =>
+        Files.createDirectories(root.toPath)
+        val conf = new SparkConf()
+          .set(prefix + "impl", classOf[DriverConstructedFileIO].getName)
+          .set(prefix + "recordDir", root.getPath)
+        val data = new File(root, "data").getPath
+        withGpuSparkSession(spark => spark.range(0, 12, 1, 4).write.format(format).save(data), conf)
+        assert(new File(root, "constructed").isFile)
+        assert(new File(root, "write").isFile)
+        val actual = withCpuSparkSession(spark =>
+          spark.read.format(format).load(data).collect().map(_.getLong(0)).sorted.toSeq)
+        assert(actual == (0L until 12L))
       }
     }
 

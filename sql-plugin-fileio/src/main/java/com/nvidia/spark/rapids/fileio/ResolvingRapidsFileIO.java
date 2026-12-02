@@ -35,9 +35,6 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /** Chooses a FileIO when an input or output file is created. */
 public final class ResolvingRapidsFileIO implements RapidsFileIO {
-    // Serialization version for the routing configuration; live delegates are transient.
-    private static final long serialVersionUID = 1L;
-
     // All unconfigured schemes share one lazily created Hadoop delegate per resolver.
     private static final FileIOConfig HADOOP =
             new FileIOConfig(FileIOConfig.HADOOP_IMPL, FileIOConfig.IMPL_KEY, Collections.emptyMap());
