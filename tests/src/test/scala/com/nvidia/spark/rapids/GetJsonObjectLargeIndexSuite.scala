@@ -16,7 +16,13 @@
 
 package com.nvidia.spark.rapids
 
+import org.apache.spark.SparkConf
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.GpuGetStructField
+import org.apache.spark.sql.rapids.catalyst.expressions.GpuEquivalentExpressions
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
+import org.apache.spark.sql.types.StringType
 
 /**
  * Array indexes above Int.MaxValue are valid Spark paths and select nothing.
@@ -39,14 +45,60 @@ class GetJsonObjectLargeIndexSuite extends SparkQueryCompareTestSuite {
     assert(prepared("$[9223372036854775807]").isEmpty)
     assert(prepared("$.a[2147483648]").isEmpty)
     assert(prepared("$.a[0][2147483648]").isEmpty)
+    assert(prepared("$[*][2147483648]").isEmpty)
     // Separate wildcards already select nothing. Keep that behavior.
     assert(prepared("$.*").isEmpty)
     assert(prepared("$[not-an-index]").isEmpty)
   }
 
+  test("replaceMultiExpressions keeps in-range paths and drops out-of-range paths") {
+    val jsonAttr = AttributeReference("j", StringType)()
+    def getJson(path: String): GpuGetJsonObject =
+      GpuGetJsonObject(jsonAttr, GpuLiteral(path))(None, 0)
+
+    val conf = new SQLConf()
+    conf.setConfString(
+      RapidsConf.ENABLE_COMBINED_EXPR_PREFIX + classOf[GpuGetJsonObject].getSimpleName,
+      "true")
+
+    def verifyCombinedPaths(
+        cases: Seq[(String, Option[List[PathInstruction]])]): Unit = {
+      val exprs = cases.map { case (path, _) => getJson(path) }
+      val replaced = GpuEquivalentExpressions.replaceMultiExpressions(exprs, conf)
+      assert(replaced.length == exprs.length)
+      val fields = replaced.map {
+        case field @ GpuGetStructField(_: GpuMultiGetJsonObject, _, _) => field
+        case other => fail(s"Expected GpuGetStructField(GpuMultiGetJsonObject), got $other")
+      }
+      val multiGet = fields.head.child.asInstanceOf[GpuMultiGetJsonObject]
+      assert(fields.forall(_.child eq multiGet))
+      assert(multiGet.paths.length == exprs.length)
+      cases.zip(fields).foreach { case ((path, expected), field) =>
+        assert(
+          multiGet.paths(field.ordinal) === expected,
+          s"Unexpected combined JNI path for $path")
+      }
+    }
+
+    verifyCombinedPaths(Seq(
+      "$[0]" -> Some(List(PathInstruction.Index(0L))),
+      "$[2147483648]" -> None,
+      "$.a[0]" -> Some(List(PathInstruction.Named("a"), PathInstruction.Index(0L))),
+      "$.a[2147483648]" -> None))
+
+    verifyCombinedPaths(Seq(
+      "$[2147483648]" -> None,
+      "$[9223372036854775807]" -> None))
+  }
+
+  private def combinedProjectConf: SparkConf = new SparkConf()
+    .set(RapidsConf.ENABLE_TIERED_PROJECT.key, "true")
+    .set(RapidsConf.ENABLE_COMBINED_EXPRESSIONS.key, "true")
+    .set(RapidsConf.ENABLE_COMBINED_EXPR_PREFIX + classOf[GpuGetJsonObject].getSimpleName, "true")
+
   private def jsonDf(session: SparkSession): DataFrame = {
     import session.implicits._
-    Seq[String]("[7,8]", "[]", null, """{"a":[7]}""").toDF("j")
+    Seq[String]("[7,8]", "[[7],[8]]", "[]", null, """{"a":[7]}""").toDF("j")
   }
 
   testSparkResultsAreEqual(
@@ -98,8 +150,17 @@ class GetJsonObjectLargeIndexSuite extends SparkQueryCompareTestSuite {
   }
 
   testSparkResultsAreEqual(
+      "wildcard followed by index above Int.MaxValue returns null",
+      jsonDf,
+      sort = true,
+      existClasses = "GpuGetJsonObject") { frame =>
+    frame.selectExpr("get_json_object(j, '$[*][2147483648]')")
+  }
+
+  testSparkResultsAreEqual(
       "combined projection keeps the in-range path",
       jsonDf,
+      conf = combinedProjectConf,
       sort = true,
       existClasses = "GpuGetJsonObject") { frame =>
     frame.selectExpr(
@@ -112,6 +173,7 @@ class GetJsonObjectLargeIndexSuite extends SparkQueryCompareTestSuite {
   testSparkResultsAreEqual(
       "combined projection of only out-of-range indexes returns null",
       jsonDf,
+      conf = combinedProjectConf,
       sort = true,
       existClasses = "GpuGetJsonObject") { frame =>
     frame.selectExpr(

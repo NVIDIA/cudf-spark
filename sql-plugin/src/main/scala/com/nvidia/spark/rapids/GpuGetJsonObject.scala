@@ -335,7 +335,8 @@ object GpuGetJsonObject {
    * stores that index in a 32-bit field which rejects it. Returning None
    * keeps the query on GPU and produces a null column instead.
    */
-  def pathForJni(instructions: Option[List[PathInstruction]]): Option[List[PathInstruction]] = {
+  private[rapids] def pathForJni(
+      instructions: Option[List[PathInstruction]]): Option[List[PathInstruction]] = {
     if (hasSeparateWildcard(instructions) || hasIndexBeyondInt(instructions)) {
       None
     } else {
