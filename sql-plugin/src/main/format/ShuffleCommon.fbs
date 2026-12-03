@@ -27,8 +27,8 @@ enum CodecType : byte {
   /// data compressed with the nvcomp ZSTD codec
   NVCOMP_ZSTD = 2,
 
-  /// data compressed with the GPU-native LSHF lightweight columnar codec
-  LSHF = 3,
+  /// data compressed with the GPU-native ColPack lightweight columnar codec
+  COLPACK = 3,
 }
 
 /// Descriptor for a compressed buffer

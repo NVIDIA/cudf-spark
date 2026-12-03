@@ -22,7 +22,7 @@ import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuff
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
-import com.nvidia.spark.rapids.jni.kudo.{KudoGpuSerializer, LshfShuffle}
+import com.nvidia.spark.rapids.jni.kudo.{ColPackShuffle, KudoGpuSerializer}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
@@ -34,16 +34,16 @@ trait GpuPartitioning extends Partitioning {
   private[this] val (
     maxCpuBatchSize, maxCompressionBatchSize, _useGPUShuffle,
         _useKudoGPUSlicing, _useMultiThreadedShuffle,
-        _useKudoLshf, _kudoLshfMinRows, _kudoLshfMinBytes) = {
+        _useKudoColPack, _kudoColPackMinRows, _kudoColPackMinBytes) = {
     val rapidsConf = new RapidsConf(SQLConf.get)
     (rapidsConf.shuffleParitioningMaxCpuBatchSize,
       rapidsConf.shuffleCompressionMaxBatchMemory,
       GpuShuffleEnv.useGPUShuffle(rapidsConf),
       rapidsConf.shuffleKudoGpuSerializerEnabled,
       GpuShuffleEnv.useMultiThreadedShuffle(rapidsConf),
-      rapidsConf.shuffleKudoLshfEnabled,
-      rapidsConf.shuffleKudoLshfMinRows,
-      rapidsConf.shuffleKudoLshfMinBytes)
+      rapidsConf.shuffleKudoColPackEnabled,
+      rapidsConf.shuffleKudoColPackMinRows,
+      rapidsConf.shuffleKudoColPackMinBytes)
   }
 
   // Lift once GPU shuffle supports long (64-bit) serialized-slice offsets.
@@ -61,11 +61,11 @@ trait GpuPartitioning extends Partitioning {
 
   def usesMultiThreadedShuffle: Boolean = _useMultiThreadedShuffle
 
-  def usesKudoLshf: Boolean = _useKudoLshf
+  def usesKudoColPack: Boolean = _useKudoColPack
 
-  def kudoLshfMinRows: Long = _kudoLshfMinRows
+  def kudoColPackMinRows: Long = _kudoColPackMinRows
 
-  def kudoLshfMinBytes: Long = _kudoLshfMinBytes
+  def kudoColPackMinBytes: Long = _kudoColPackMinBytes
 
   def sliceBatch(vectors: Array[RapidsHostColumnVector], start: Int, end: Int): ColumnarBatch = {
     var ret: ColumnarBatch = null
@@ -77,14 +77,14 @@ trait GpuPartitioning extends Partitioning {
     ret
   }
 
-  private def encodeLshfUcxAndClose(
+  private def encodeColPackUcxAndClose(
       partitionColumns: Array[GpuColumnVector],
       parts: Array[Int]): Array[DeviceMemoryBuffer] = {
     partitionColumns.foreach(_.getBase.getNullCount)
     withResource(partitionColumns) { cols =>
       withResource(new Table(cols.map(_.getBase): _*)) { table =>
         withRetryNoSplit {
-          LshfShuffle.splitAndEncodeToDevice(table, false, parts: _*)
+          ColPackShuffle.splitAndEncodeToDevice(table, false, parts: _*)
         }
       }
     }
@@ -103,14 +103,14 @@ trait GpuPartitioning extends Partitioning {
     result
   }
 
-  private def sliceLshfOnGpuAndClose(
+  private def sliceColPackOnGpuAndClose(
       numRows: Int,
       parts: Array[Int],
       partitionColumns: Array[GpuColumnVector],
       splits: ArrayBuffer[ColumnarBatch]): Unit = {
     val totalInputBytes = GpuColumnVector.getTotalDeviceMemoryUsed(partitionColumns)
     val nParts = parts.length + 1
-    withResource(encodeLshfUcxAndClose(partitionColumns, parts)) { bufs =>
+    withResource(encodeColPackUcxAndClose(partitionColumns, parts)) { bufs =>
       val dData = bufs(0)
       val hOffs = readDeviceLongs(bufs(1), nParts + 1)
       var p = 0
@@ -122,7 +122,7 @@ trait GpuPartitioning extends Partitioning {
         val pLen = hOffs(p + 1) - pOff
         if (pRows > 0 && pLen > 0L) {
           val estUncomp = math.max(pLen, (totalInputBytes.toDouble * pRows / numRows).toLong)
-          val meta = MetaUtils.buildLshfTableMeta(pLen, estUncomp, pRows.toLong)
+          val meta = MetaUtils.buildColPackTableMeta(pLen, estUncomp, pRows.toLong)
           val partBuf = withRetryNoSplit[DeviceMemoryBuffer] {
             DeviceMemoryBuffer.allocate(pLen)
           }
@@ -138,8 +138,8 @@ trait GpuPartitioning extends Partitioning {
     }
   }
 
-  private def isLshfSupportedColumns(partitionColumns: Array[GpuColumnVector]): Boolean = {
-    LshfShuffle.areColumnsSupported(partitionColumns.map(_.getBase))
+  private def isColPackSupportedColumns(partitionColumns: Array[GpuColumnVector]): Boolean = {
+    ColPackShuffle.areColumnsSupported(partitionColumns.map(_.getBase))
   }
 
   def sliceInternalOnGpuAndClose(numRows: Int, partitionIndexes: Array[Int],
@@ -148,8 +148,8 @@ trait GpuPartitioning extends Partitioning {
     val batches = if (numRows > 0) {
       val parts = partitionIndexes.slice(1, partitionIndexes.length)
       closeOnExcept(new ArrayBuffer[ColumnarBatch](numPartitions)) { splits =>
-        if (GpuShuffleEnv.isLshfShuffleCodec && isLshfSupportedColumns(partitionColumns)) {
-          sliceLshfOnGpuAndClose(numRows, parts, partitionColumns, splits)
+        if (GpuShuffleEnv.isColPackShuffleCodec && isColPackSupportedColumns(partitionColumns)) {
+          sliceColPackOnGpuAndClose(numRows, parts, partitionColumns, splits)
         } else {
           val contiguousTables = withResource(partitionColumns) { _ =>
             withResource(new Table(partitionColumns.map(_.getBase).toArray: _*)) { table =>
@@ -166,7 +166,7 @@ trait GpuPartitioning extends Partitioning {
               }
           }
         }
-        // synchronize our stream to ensure we have caught up with contiguous split / LSHF encode
+        // synchronize our stream to ensure we have caught up with contiguous split / ColPack encode
         // as downstream consumers (RapidsShuffleManager) will add hundreds of buffers
         // to the spill framework, this makes it so here we synchronize once.
         Cuda.DEFAULT_STREAM.sync()
@@ -277,9 +277,9 @@ trait GpuPartitioning extends Partitioning {
     }
   }
 
-  private def shouldUseKudoLshf(table: Table): Boolean = {
-    if (!usesKudoLshf || table.getRowCount < kudoLshfMinRows ||
-        !LshfShuffle.isTableSupported(table)) {
+  private def shouldUseKudoColPack(table: Table): Boolean = {
+    if (!usesKudoColPack || table.getRowCount < kudoColPackMinRows ||
+        !ColPackShuffle.isTableSupported(table)) {
       false
     } else {
       var i = 0
@@ -289,15 +289,15 @@ trait GpuPartitioning extends Partitioning {
         totalDevBytes += table.getColumn(i).getDeviceMemorySize
         i += 1
       }
-      totalDevBytes >= kudoLshfMinBytes
+      totalDevBytes >= kudoColPackMinBytes
     }
   }
 
   private def gpuSplitAndSerialize(table: Table, slices: Int*): Array[DeviceMemoryBuffer] = {
     NvtxRegistry.GPU_KUDO_SERIALIZE {
       withRetryNoSplit {
-        if (shouldUseKudoLshf(table)) {
-          LshfShuffle.splitAndEncodeToDevice(table, true, slices: _*)
+        if (shouldUseKudoColPack(table)) {
+          ColPackShuffle.splitAndEncodeToDevice(table, true, slices: _*)
         } else {
           KudoGpuSerializer.splitAndSerializeToDevice(table, slices: _*)
         }

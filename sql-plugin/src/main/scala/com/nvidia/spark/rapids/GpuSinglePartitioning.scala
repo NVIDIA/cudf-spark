@@ -62,14 +62,14 @@ case object GpuSinglePartitioning extends GpuExpression with ShimExpression
   override def usesKudoGPUSlicing: Boolean =
     new RapidsConf(SQLConf.get).shuffleKudoGpuSerializerEnabled
 
-  override def usesKudoLshf: Boolean =
-    new RapidsConf(SQLConf.get).shuffleKudoLshfEnabled
+  override def usesKudoColPack: Boolean =
+    new RapidsConf(SQLConf.get).shuffleKudoColPackEnabled
 
-  override def kudoLshfMinRows: Long =
-    new RapidsConf(SQLConf.get).shuffleKudoLshfMinRows
+  override def kudoColPackMinRows: Long =
+    new RapidsConf(SQLConf.get).shuffleKudoColPackMinRows
 
-  override def kudoLshfMinBytes: Long =
-    new RapidsConf(SQLConf.get).shuffleKudoLshfMinBytes
+  override def kudoColPackMinBytes: Long =
+    new RapidsConf(SQLConf.get).shuffleKudoColPackMinBytes
 
   override def nullable: Boolean = false
 

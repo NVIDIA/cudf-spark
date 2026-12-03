@@ -23,7 +23,7 @@ import ai.rapids.cudf.{ColumnVector, DType, Scalar, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
 import com.nvidia.spark.rapids.jni.RmmSpark
-import com.nvidia.spark.rapids.jni.kudo.{KudoSerializer, LshfShuffle}
+import com.nvidia.spark.rapids.jni.kudo.{ColPackShuffle, KudoSerializer}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -34,7 +34,7 @@ import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, IntegerType, LongType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
+class GpuColPackShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   override def afterEach(): Unit = {
     super.afterEach()
@@ -62,7 +62,7 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
       doubles(i) = java.lang.Double.valueOf((v % 50) * 0.25)
       lowStrs(i) = if (i % 11 == 0) null else s"CAT_${v % 10}"
       highStrs(i) = if (i % 13 == 0) null
-        else s"compressible_lshf_payload_row_${v}_suffix_data"
+        else s"compressible_colpack_payload_row_${v}_suffix_data"
       dec128(i) = if (i % 9 == 0) null else BigInteger.valueOf(v * 123L - 50000L)
       i += 1
     }
@@ -151,17 +151,17 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
     gp.sliceInternalGpuOrCpuAndClose(batch.numRows(), partIndices, cols).map(_._1)
   }
 
-  test("kudo LSHF auto-enables GPU write and roundtrips cleanly with KLSH header") {
+  test("kudo ColPack auto-enables GPU write and roundtrips cleanly with KCPK header") {
     val conf = new SparkConf()
       .set(RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key, "true")
       .set(RapidsConf.SHUFFLE_KUDO_READ_MODE.key, "GPU")
-      .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "lshf")
-      .set(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_ROWS.key, "0")
-      .set(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_BYTES.key, "0")
+      .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "colpack")
+      .set(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_ROWS.key, "0")
+      .set(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_BYTES.key, "0")
 
     TestUtils.withGpuSparkSession(conf) { _ =>
       val rConf = new RapidsConf(SQLConf.get)
-      assert(rConf.shuffleKudoLshfEnabled)
+      assert(rConf.shuffleKudoColPackEnabled)
       assert(rConf.effectiveShuffleKudoWriteMode == ShuffleKudoMode.GPU)
       assert(rConf.shuffleKudoGpuSerializerEnabled)
       GpuShuffleEnv.init(rConf)
@@ -171,7 +171,7 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
         val bytes = withResource(sliced) { s => serializeKudoFrames(s, flatTypes) }
         val kudoCols = deserializeToKudoColumns(bytes, flatTypes)
         withResource(kudoCols) { cols =>
-          assert(cols.forall(_.spillableKudoTable.header.isLshf))
+          assert(cols.forall(_.spillableKudoTable.header.isColPack))
           val op = new KudoGpuTableOperator(flatTypes)
           withResource(op.concat(cols)) { decoded =>
             compareBatches(input, decoded)
@@ -181,7 +181,7 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
-  test("ordinary 32-col Kudo frame starting with LSHF magic bytes is not misclassified") {
+  test("ordinary 32-col Kudo frame starting with ColPack magic bytes is not misclassified") {
     val conf = new SparkConf()
       .set(RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key, "true")
       .set(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key, "GPU")
@@ -194,7 +194,7 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
       GpuShuffleEnv.init(new RapidsConf(conf))
       val rawCols = (0 until numCols).map { c =>
         if (c == 0) {
-          ColumnVector.fromInts(LshfShuffle.MAGIC, 2, 3, 4)
+          ColumnVector.fromInts(ColPackShuffle.MAGIC, 2, 3, 4)
         } else {
           ColumnVector.fromInts(c, c + 1, c + 2, c + 3)
         }
@@ -204,15 +204,15 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
           withResource(GpuColumnVector.from(tbl, intTypes)) { input =>
             val sliced = sliceInSession(input, Array(0))
             val bytes = withResource(sliced) { s => serializeKudoFrames(s, intTypes) }
-            // Verify GPU reader decodes as Kudo without misclassifying as LSHF
+            // Verify GPU reader decodes as Kudo without misclassifying as ColPack
             withResource(deserializeToKudoColumns(bytes, intTypes)) { kudoCols =>
-              assert(kudoCols.forall(!_.spillableKudoTable.header.isLshf))
+              assert(kudoCols.forall(!_.spillableKudoTable.header.isColPack))
               val gpuOp = new KudoGpuTableOperator(intTypes)
               withResource(gpuOp.concat(kudoCols)) { decoded =>
                 compareBatches(input, decoded)
               }
             }
-            // Verify CPU reader also accepts the frame without throwing LSHF mismatch
+            // Verify CPU reader also accepts the frame without throwing ColPack mismatch
             withResource(deserializeToKudoColumns(bytes, intTypes)) { kudoCols =>
               val cpuOp = new KudoTableOperator(
                 Some(new KudoSerializer(GpuColumnVector.from(intTypes))))
@@ -228,23 +228,23 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
-  test("KudoGpuTableOperator preserves row order on alternating [Kudo A, LSHF B, Kudo C]") {
+  test("KudoGpuTableOperator preserves row order on alternating [Kudo A, ColPack B, Kudo C]") {
     val conf = new SparkConf()
       .set(RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key, "true")
       .set(RapidsConf.SHUFFLE_KUDO_READ_MODE.key, "GPU")
-      .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "lshf")
-      .set(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_ROWS.key, "500")
-      .set(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_BYTES.key, "0")
+      .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "colpack")
+      .set(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_ROWS.key, "500")
+      .set(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_BYTES.key, "0")
 
     TestUtils.withGpuSparkSession(conf) { _ =>
       GpuShuffleEnv.init(new RapidsConf(conf))
       withResource(buildFlatBatch(100, seedOffset = 0)) { kudoA =>
-        withResource(buildFlatBatch(600, seedOffset = 1000)) { lshfB =>
+        withResource(buildFlatBatch(600, seedOffset = 1000)) { colPackB =>
           withResource(buildFlatBatch(80, seedOffset = 2000)) { kudoC =>
             val bytesA = withResource(sliceInSession(kudoA, Array(0))) { s =>
               serializeKudoFrames(s, flatTypes)
             }
-            val bytesB = withResource(sliceInSession(lshfB, Array(0, 300))) { s =>
+            val bytesB = withResource(sliceInSession(colPackB, Array(0, 300))) { s =>
               serializeKudoFrames(s, flatTypes)
             }
             val bytesC = withResource(sliceInSession(kudoC, Array(0))) { s =>
@@ -255,14 +255,14 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
               deserializeToKudoColumns(bytesC, flatTypes)
             withResource(allCols) { cols =>
               assertResult(Seq(false, true, true, false))(
-                cols.map(_.spillableKudoTable.header.isLshf).toSeq)
+                cols.map(_.spillableKudoTable.header.isColPack).toSeq)
               val op = new KudoGpuTableOperator(flatTypes)
               withResource(op.concat(cols)) { decoded =>
                 GpuColumnVector.incRefCounts(kudoA)
-                GpuColumnVector.incRefCounts(lshfB)
+                GpuColumnVector.incRefCounts(colPackB)
                 GpuColumnVector.incRefCounts(kudoC)
                 withResource(ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(
-                    Array(kudoA, lshfB, kudoC), flatTypes)) { expected =>
+                    Array(kudoA, colPackB, kudoC), flatTypes)) { expected =>
                   compareBatches(expected, decoded)
                 }
               }
@@ -273,18 +273,18 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
-  test("CPU Kudo read mode disables LSHF config and KudoTableOperator rejects LSHF frames") {
+  test("CPU Kudo read mode disables ColPack config and KudoTableOperator rejects ColPack frames") {
     val cpuReadConf = new SQLConf()
     cpuReadConf.setConfString(RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key, "true")
     cpuReadConf.setConfString(RapidsConf.SHUFFLE_KUDO_READ_MODE.key, "CPU")
-    cpuReadConf.setConfString(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "lshf")
+    cpuReadConf.setConfString(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "colpack")
     val rConf = new RapidsConf(cpuReadConf)
-    assert(!rConf.shuffleKudoLshfEnabled)
+    assert(!rConf.shuffleKudoColPackEnabled)
 
     val conf = new SparkConf()
-      .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "lshf")
-      .set(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_ROWS.key, "0")
-      .set(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_BYTES.key, "0")
+      .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "colpack")
+      .set(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_ROWS.key, "0")
+      .set(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_BYTES.key, "0")
     TestUtils.withGpuSparkSession(conf) { _ =>
       GpuShuffleEnv.init(new RapidsConf(conf))
       withResource(buildFlatBatch(64)) { input =>
@@ -297,19 +297,19 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
           val ex = intercept[IllegalStateException] {
             cpuOp.concat(cols)
           }
-          assert(ex.getMessage.contains("LSHF"))
+          assert(ex.getMessage.contains("ColPack"))
         }
       }
     }
   }
 
-  test("coalesced LSHF string overflow triggers Spark split-and-retry seamlessly") {
+  test("coalesced ColPack string overflow triggers Spark split-and-retry seamlessly") {
     val conf = new SparkConf()
       .set(RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key, "true")
       .set(RapidsConf.SHUFFLE_KUDO_READ_MODE.key, "GPU")
-      .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "lshf")
-      .set(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_ROWS.key, "0")
-      .set(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_BYTES.key, "0")
+      .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "colpack")
+      .set(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_ROWS.key, "0")
+      .set(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_BYTES.key, "0")
 
     val strTypes: Array[DataType] = Array(StringType)
     val n = 1 << 20
@@ -353,9 +353,9 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   test("nested column table falls back cleanly to standard Kudo") {
     val conf = new SparkConf()
-      .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "lshf")
-      .set(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_ROWS.key, "0")
-      .set(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_BYTES.key, "0")
+      .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "colpack")
+      .set(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_ROWS.key, "0")
+      .set(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_BYTES.key, "0")
     val nestedTypes: Array[DataType] = Array(IntegerType, ArrayType(IntegerType))
 
     TestUtils.withGpuSparkSession(conf) { _ =>
@@ -375,7 +375,7 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
               val bytes = withResource(sliced) { s => serializeKudoFrames(s, nestedTypes) }
               val kudoCols = deserializeToKudoColumns(bytes, nestedTypes)
               withResource(kudoCols) { cols =>
-                assert(cols.forall(!_.spillableKudoTable.header.isLshf))
+                assert(cols.forall(!_.spillableKudoTable.header.isColPack))
                 val op = new KudoGpuTableOperator(nestedTypes)
                 withResource(op.concat(cols)) { decoded =>
                   assertResult(4)(decoded.numRows())
@@ -388,13 +388,13 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
-  test("UCX LSHF codec compresses without contiguousSplit and decodes via GpuCoalesceBatches") {
+  test("UCX ColPack codec compresses without contiguousSplit and decodes via GpuCoalesceBatches") {
     val conf = new SparkConf()
-      .set(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "lshf")
+      .set(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "colpack")
     TestUtils.withGpuSparkSession(conf) { _ =>
       val rConf = new RapidsConf(conf)
       GpuShuffleEnv.init(rConf)
-      assert(GpuShuffleEnv.isLshfShuffleCodec)
+      assert(GpuShuffleEnv.isColPackShuffleCodec)
       assert(GpuShuffleEnv.rapidsShuffleCodec.isEmpty)
 
       withResource(buildFlatBatch(1024)) { input =>
@@ -412,7 +412,7 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
           batches.foreach { cb =>
             assert(GpuCompressedColumnVector.isBatchCompressed(cb))
             val cv = cb.column(0).asInstanceOf[GpuCompressedColumnVector]
-            assert(MetaUtils.isLshfCompressed(cv))
+            assert(MetaUtils.isColPackCompressed(cv))
           }
         }
         val iter = new GpuCompressionAwareCoalesceIterator(
@@ -421,7 +421,7 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
           TargetSize(64L * 1024 * 1024),
           64L * 1024 * 1024,
           NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric,
-          NoopMetric, NoopMetric, "LshfTest",
+          NoopMetric, NoopMetric, "ColPackTest",
           TableCompressionCodec.makeCodecConfig(rConf))
         assert(iter.hasNext)
         withResource(iter.next()) { decoded =>
@@ -433,15 +433,15 @@ class GpuLshfShuffleSuite extends AnyFunSuite with BeforeAndAfterEach {
   }
 }
 
-class GpuLshfShuffleRetrySuite extends RmmSparkRetrySuiteBase {
-  test("kudo LSHF serializer retries on GPU OOM") {
+class GpuColPackShuffleRetrySuite extends RmmSparkRetrySuiteBase {
+  test("kudo ColPack serializer retries on GPU OOM") {
     val sqlConf = new SQLConf()
     sqlConf.setConfString(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "none")
     sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key, "true")
     sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_READ_MODE.key, "GPU")
-    sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "lshf")
-    sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_ROWS.key, "0")
-    sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_LSHF_MIN_BYTES.key, "0")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, "colpack")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_ROWS.key, "0")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_COLPACK_MIN_BYTES.key, "0")
 
     SQLConf.withExistingConf(sqlConf) {
       val gp = new GpuPartitioning {

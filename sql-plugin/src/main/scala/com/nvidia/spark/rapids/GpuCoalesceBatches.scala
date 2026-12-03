@@ -863,14 +863,14 @@ class GpuCompressionAwareCoalesceIterator(
 
   private[this] var codec: TableCompressionCodec = _
 
-  private def decodeLshfIndicesInPlace(
+  private def decodeColPackIndicesInPlace(
       wip: Array[ColumnarBatch],
-      lshfIndices: Array[Int]): Unit = {
-    lshfIndices.foreach { batchIndex =>
+      colpackIndices: Array[Int]): Unit = {
+    colpackIndices.foreach { batchIndex =>
       val compressedBatch = wip(batchIndex)
       val devBuf = compressedBatch.column(0).asInstanceOf[GpuCompressedColumnVector].getTableBuffer
       wip(batchIndex) = withResource(compressedBatch) { _ =>
-        MetaUtils.decodeLshfDeviceBuffers(Array(devBuf), sparkTypes)
+        MetaUtils.decodeColPackDeviceBuffers(Array(devBuf), sparkTypes)
       }
     }
   }
@@ -913,25 +913,25 @@ class GpuCompressionAwareCoalesceIterator(
   }
 
   private def concatBatches(batches: Array[SpillableColumnarBatch]): ColumnarBatch = {
-    var fusedLshfResult: ColumnarBatch = null
+    var fusedColPackResult: ColumnarBatch = null
     val toConcat = closeOnExcept(batches.safeMap(_.getColumnarBatch())) { wip =>
       val compressedBatchIndices = wip.zipWithIndex.filter { pair =>
         GpuCompressedColumnVector.isBatchCompressed(pair._1)
       }.map(_._2)
       if (compressedBatchIndices.nonEmpty) {
-        val lshfIndices = compressedBatchIndices.filter { idx =>
-          MetaUtils.isLshfCompressed(wip(idx).column(0).asInstanceOf[GpuCompressedColumnVector])
+        val colpackIndices = compressedBatchIndices.filter { idx =>
+          MetaUtils.isColPackCompressed(wip(idx).column(0).asInstanceOf[GpuCompressedColumnVector])
         }
-        if (lshfIndices.length == wip.length) {
+        if (colpackIndices.length == wip.length) {
           val devBufs = wip.map(_.column(0).asInstanceOf[GpuCompressedColumnVector].getTableBuffer)
-          fusedLshfResult = MetaUtils.decodeLshfDeviceBuffers(devBufs, sparkTypes)
+          fusedColPackResult = MetaUtils.decodeColPackDeviceBuffers(devBufs, sparkTypes)
           wip.safeClose()
           Array.empty[ColumnarBatch]
         } else {
-          if (lshfIndices.nonEmpty) {
-            decodeLshfIndicesInPlace(wip, lshfIndices)
+          if (colpackIndices.nonEmpty) {
+            decodeColPackIndicesInPlace(wip, colpackIndices)
           }
-          val remainingCompressed = compressedBatchIndices.filterNot(lshfIndices.contains)
+          val remainingCompressed = compressedBatchIndices.filterNot(colpackIndices.contains)
           if (remainingCompressed.nonEmpty) {
             decompressRegularIndicesInPlace(wip, remainingCompressed)
           }
@@ -941,8 +941,8 @@ class GpuCompressionAwareCoalesceIterator(
         wip
       }
     }
-    if (fusedLshfResult != null) {
-      fusedLshfResult
+    if (fusedColPackResult != null) {
+      fusedColPackResult
     } else {
       ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(toConcat, sparkTypes)
     }
@@ -1044,7 +1044,7 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
             numInputRows, numInputBatches, numOutputRows, numOutputBatches,
             concatTime, opTime, allMetrics)
           batches.mapPartitions { iter =>
-            f(iter.map(MetaUtils.maybeDecodeLshfBatch(_, dataTypes)))
+            f(iter.map(MetaUtils.maybeDecodeColPackBatch(_, dataTypes)))
           }
       }
     }

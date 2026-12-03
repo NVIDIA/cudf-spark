@@ -25,7 +25,7 @@ import com.google.flatbuffers.FlatBufferBuilder
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.format._
-import com.nvidia.spark.rapids.jni.kudo.LshfShuffle
+import com.nvidia.spark.rapids.jni.kudo.ColPackShuffle
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.types.DataType
@@ -40,12 +40,13 @@ object MetaUtils {
   val TableIdDefaultValue: Int = -1
   private val EMPTY_PACKED_META: ByteBuffer = ByteBuffer.allocateDirect(0)
 
-  def isLshfCompressed(cv: GpuCompressedColumnVector): Boolean = {
+  def isColPackCompressed(cv: GpuCompressedColumnVector): Boolean = {
     val bm = cv.getTableMeta.bufferMeta
-    bm != null && bm.codecBufferDescrsLength > 0 && bm.codecBufferDescrs(0).codec == CodecType.LSHF
+    bm != null && bm.codecBufferDescrsLength > 0 &&
+      bm.codecBufferDescrs(0).codec == CodecType.COLPACK
   }
 
-  def buildLshfTableMeta(
+  def buildColPackTableMeta(
       compressedSize: Long,
       uncompressedSize: Long,
       rowCount: Long): TableMeta = {
@@ -53,7 +54,7 @@ object MetaUtils {
     val uncomp = math.max(uncompressedSize, compressedSize)
     val codecDescrOffset = CodecBufferDescriptor.createCodecBufferDescriptor(
       fbb,
-      CodecType.LSHF,
+      CodecType.COLPACK,
       0L,
       compressedSize,
       0L,
@@ -69,26 +70,26 @@ object MetaUtils {
     buildTableMeta(fbb, bufferMetaOffset, EMPTY_PACKED_META.duplicate(), rowCount)
   }
 
-  def decodeLshfDeviceBuffers(
+  def decodeColPackDeviceBuffers(
       devBufs: Array[DeviceMemoryBuffer],
       sparkTypes: Array[DataType]): ColumnarBatch = {
     val dTypes = sparkTypes.map(GpuColumnVector.getNonNestedRapidsType)
-    withResource(LshfShuffle.decodeDeviceBuffers(devBufs, dTypes)) { tbl =>
+    withResource(ColPackShuffle.decodeDeviceBuffers(devBufs, dTypes)) { tbl =>
       GpuColumnVector.from(tbl, sparkTypes)
     }
   }
 
-  def maybeDecodeLshfBatch(
+  def maybeDecodeColPackBatch(
       batch: ColumnarBatch,
       sparkTypes: Array[DataType]): ColumnarBatch = {
     if (GpuCompressedColumnVector.isBatchCompressed(batch)) {
       val cv = batch.column(0).asInstanceOf[GpuCompressedColumnVector]
-      if (isLshfCompressed(cv)) {
+      if (isColPackCompressed(cv)) {
         val spillable = SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
         withRetryNoSplit(spillable) { attempt =>
           withResource(attempt.getColumnarBatch()) { cb =>
             val devBuf = cb.column(0).asInstanceOf[GpuCompressedColumnVector].getTableBuffer
-            decodeLshfDeviceBuffers(Array(devBuf), sparkTypes)
+            decodeColPackDeviceBuffers(Array(devBuf), sparkTypes)
           }
         }
       } else {

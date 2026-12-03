@@ -31,7 +31,7 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitTargetSizeInHalfGpu, withRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.io.async.{ThrottlingExecutor, TrafficController}
-import com.nvidia.spark.rapids.jni.kudo.{KudoGpuSerializer, KudoHostMergeResultWrapper, KudoSerializer, LshfShuffle}
+import com.nvidia.spark.rapids.jni.kudo.{ColPackShuffle, KudoGpuSerializer, KudoHostMergeResultWrapper, KudoSerializer}
 import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
 import org.apache.spark.TaskContext
@@ -357,11 +357,12 @@ class KudoTableOperator(kudo: Option[KudoSerializer])
       val totalRowsNum = columns.map(getNumRows).sum
       RowCountOnlyMergeResult(totalRowsNum)
     } else {
-      val hasLshfFrame = columns.exists(_.spillableKudoTable.header.isLshf)
-      if (hasLshfFrame) {
+      val hasColPackFrame = columns.exists(_.spillableKudoTable.header.isColPack)
+      if (hasColPackFrame) {
         throw new IllegalStateException(
-          s"Received LSHF-compressed shuffle frame while ${RapidsConf.SHUFFLE_KUDO_READ_MODE.key}" +
-            " is CPU. Set spark.rapids.shuffle.kudo.serializer.read.mode=GPU.")
+          "Received ColPack-compressed shuffle frame while " +
+            s"${RapidsConf.SHUFFLE_KUDO_READ_MODE.key} is CPU. " +
+            "Set spark.rapids.shuffle.kudo.serializer.read.mode=GPU.")
       }
       // "lock" all input tables in memory before merge
       withResource(columns.safeMap(_.spillableKudoTable.makeKudoTable)) { kudoTables =>
@@ -384,7 +385,7 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
     column.spillableKudoTable.header
       .getNumRows
 
-  private def decodeLshfTable(frames: Array[SpillableKudoTable]): ai.rapids.cudf.Table = {
+  private def decodeColPackTable(frames: Array[SpillableKudoTable]): ai.rapids.cudf.Table = {
     val hostOffArr = new Array[Long](frames.length + 1)
     var alignedSize = 0L
     frames.zipWithIndex.foreach { case (skt, i) =>
@@ -404,7 +405,7 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
       withResource(DeviceMemoryBuffer.allocate(dataHost.getLength)) { dataDev =>
         dataDev.copyFromHostBuffer(dataHost)
         val dtypes = dataTypes.map(GpuColumnVector.getNonNestedRapidsType)
-        LshfShuffle.assembleAndDecodeFromDevice(dataHost, dataDev, hostOffArr, dtypes)
+        ColPackShuffle.assembleAndDecodeFromDevice(dataHost, dataDev, hostOffArr, dtypes)
       }
     }
   }
@@ -446,21 +447,21 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
     val runs = ArrayBuffer.empty[(Boolean, Array[SpillableKudoTable])]
     var i = 0
     while (i < spillables.length) {
-      val curIsLshf = spillables(i).header.isLshf
+      val curIsColPack = spillables(i).header.isColPack
       val start = i
       i += 1
-      while (i < spillables.length && spillables(i).header.isLshf == curIsLshf) {
+      while (i < spillables.length && spillables(i).header.isColPack == curIsColPack) {
         i += 1
       }
-      runs.append((curIsLshf, spillables.slice(start, i)))
+      runs.append((curIsColPack, spillables.slice(start, i)))
     }
     runs.toArray
   }
 
   private def decodeRunToTable(
-      isLshf: Boolean,
+      isColPack: Boolean,
       frames: Array[SpillableKudoTable]): ai.rapids.cudf.Table = {
-    if (isLshf) decodeLshfTable(frames) else decodeKudoTable(frames)
+    if (isColPack) decodeColPackTable(frames) else decodeKudoTable(frames)
   }
 
   private def concatTablesToBatch(tables: Array[ai.rapids.cudf.Table]): ColumnarBatch = {
@@ -479,13 +480,13 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
       val spillables = columns.map(_.spillableKudoTable)
       val runs = groupContiguousRuns(spillables)
       if (runs.length == 1) {
-        val (isLshf, frames) = runs(0)
-        withResource(decodeRunToTable(isLshf, frames)) { t =>
+        val (isColPack, frames) = runs(0)
+        withResource(decodeRunToTable(isColPack, frames)) { t =>
           GpuColumnVector.from(t, dataTypes)
         }
       } else {
-        withResource(runs.safeMap { case (isLshf, frames) =>
-          decodeRunToTable(isLshf, frames)
+        withResource(runs.safeMap { case (isColPack, frames) =>
+          decodeRunToTable(isColPack, frames)
         }) { decodedTables =>
           concatTablesToBatch(decodedTables)
         }
