@@ -41,6 +41,23 @@ def test_assert_equal_row_count_mismatch_raises_assertion_error(capsys):
     assert "+1" in diff_lines
 
 
+def test_assert_equal_map_equal_regardless_of_insertion_order():
+    assert_equal({'a': 1, 'b': 2}, {'b': 2, 'a': 1})
+
+
+@pytest.mark.parametrize('cpu,gpu', [
+    ({'a': 1, 'b': 2}, {'a': 1, 'b': 3}),   # same keys, different value
+    ({'a': 1, 'b': 2}, {'a': 2, 'b': 1}),   # values attached to the wrong keys
+    ({'a': 1, 'b': 2}, {'a': 1}),           # entry missing on GPU
+    ({'a': 1}, {'a': 1, 'b': 2}),           # extra entry on GPU
+    ({'a': 1}, {'b': 1}),                   # different key
+], ids=['value', 'swapped_values', 'missing_entry', 'extra_entry', 'key'])
+def test_assert_equal_map_mismatch_raises_assertion_error(cpu, gpu):
+    # Guards against the dict branch becoming a no-op again (it once compared None to None).
+    with pytest.raises(AssertionError):
+        assert_equal(cpu, gpu)
+
+
 @pytest.mark.parametrize('deduplicate', [False, True])
 def test_collect_plan_nodes_handles_adaptive_stages_and_reuse(deduplicate):
     # The fixture deliberately keeps wrappers opaque to ordinary children traversal.
