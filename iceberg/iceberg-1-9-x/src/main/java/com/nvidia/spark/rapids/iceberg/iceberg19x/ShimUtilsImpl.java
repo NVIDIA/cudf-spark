@@ -17,8 +17,8 @@
 package com.nvidia.spark.rapids.iceberg.iceberg19x;
 
 import com.nvidia.spark.rapids.RapidsConf;
-import com.nvidia.spark.rapids.iceberg.Iceberg19PlusShimUtils;
 import com.nvidia.spark.rapids.iceberg.IcebergDeletionVector;
+import com.nvidia.spark.rapids.iceberg.Iceberg19PlusShimUtils;
 import com.nvidia.spark.rapids.iceberg.parquet.converter.ParquetUnshader;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import org.apache.iceberg.*;

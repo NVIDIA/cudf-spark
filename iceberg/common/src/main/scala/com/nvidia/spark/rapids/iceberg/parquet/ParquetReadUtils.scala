@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.iceberg.parquet
 
-import java.util.{Collections, List => JList, Set => JSet}
+import java.util.{Collections, List => JList}
 import java.util.function.{BiPredicate, Function => JFunction, IntPredicate}
 
 import scala.collection.JavaConverters._
@@ -30,7 +30,7 @@ import org.apache.iceberg.expressions.{Binder, Expression}
 import org.apache.iceberg.parquet.{ParquetBloomRowGroupFilter, ParquetDictionaryRowGroupFilter, ParquetMetricsRowGroupFilter, ParquetSchemaUtil}
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{BloomFilterReader, ParquetFileReader}
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnPath}
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.BlockMetaData
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType
 
 /** Compatibility implementations used by Iceberg shims before 1.12. */
@@ -69,14 +69,13 @@ object ParquetReadUtils {
       filter: Expression,
       caseSensitive: Boolean,
       dictFilterTime: GpuMetric): IntPredicate = {
-    val columns = filterColumns(requiredSchema, fileSchema, filter, caseSensitive)
-    val dictionaries = GpuParquetDictionaryPageReadStore.factory(inputFile, options, columns)
+    val dictionaries = GpuParquetDictionaryPageReadStore.factory(inputFile, options)
     rowGroupFilter(reader.getRowGroups, requiredSchema, fileSchema, filter, caseSensitive,
       dictFilterTime, (block, dictionary) => {
         withResource(dictionaries.apply(block)) { store =>
           dictionary.shouldRead(fileSchema, block, store)
         }
-      }, GpuParquetBloomFilterReader.factory(inputFile, columns))
+      }, GpuParquetBloomFilterReader.factory(inputFile))
   }
 
   // The caller owns dictionary lifetime: older Parquet stores have no close method.
@@ -107,16 +106,6 @@ object ParquetReadUtils {
       }
       shouldRead
     }
-  }
-
-  def filterColumns(requiredSchema: Schema, fileSchema: MessageType,
-      filter: Expression, caseSensitive: Boolean): JSet[ColumnPath] = {
-    val ids = Binder.boundReferences(requiredSchema.asStruct(),
-      Collections.singletonList(filter), caseSensitive)
-    fileSchema.getPaths.asScala.filter { path =>
-      val id = fileSchema.getType(path: _*).getId
-      id != null && ids.contains(id.intValue())
-    }.map(path => ColumnPath.get(path: _*)).toSet.asJava
   }
 
   private[iceberg] def hasMissingDefaultFilter(
