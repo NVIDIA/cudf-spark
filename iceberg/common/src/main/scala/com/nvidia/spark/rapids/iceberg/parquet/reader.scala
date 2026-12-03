@@ -25,8 +25,8 @@ import scala.collection.mutable
 import com.nvidia.spark.rapids.{CombineConf, DateTimeRebaseCorrected, GpuColumnVector, GpuMetric,
   LocalGpuMetric, NoopMetric, ThreadPoolConfBuilder}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.GpuMetric.{ICEBERG_BLOOM_FILTER_TIME, ICEBERG_BLOOM_LOAD_COUNT,
-  ICEBERG_BLOOM_LOAD_TIME, ICEBERG_DICT_FILTER_TIME, ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM}
+import com.nvidia.spark.rapids.GpuMetric.{ICEBERG_BLOOM_FILTER_TIME, ICEBERG_BLOOM_LOAD_TIME,
+  ICEBERG_DICT_FILTER_TIME}
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import com.nvidia.spark.rapids.parquet.{GpuParquetUtils, ParquetFileInfoWithBlockMeta,
@@ -307,31 +307,30 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
       .zipWithIndex
 
     filter.map { f =>
-      // GpuMetric.ns has mutable timer state, so each file needs its own local metrics.
-      def localTimer(name: String): GpuMetric = {
-        if (conf.metrics.get(name).exists(GpuMetric.isTimeMetric)) {
-          new LocalGpuMetric
-        } else {
-          NoopMetric
-        }
-      }
-      def localCounter(name: String): GpuMetric =
-        if (conf.metrics.contains(name)) new LocalGpuMetric else NoopMetric
-      val localMetrics = Map(
-        ICEBERG_DICT_FILTER_TIME -> localTimer(ICEBERG_DICT_FILTER_TIME),
-        ICEBERG_BLOOM_LOAD_TIME -> localTimer(ICEBERG_BLOOM_LOAD_TIME),
-        ICEBERG_BLOOM_LOAD_COUNT -> localCounter(ICEBERG_BLOOM_LOAD_COUNT),
-        ICEBERG_BLOOM_FILTER_TIME -> localTimer(ICEBERG_BLOOM_FILTER_TIME),
-        ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM -> localCounter(ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM))
+      val needRecordDictFilterTimer =
+        conf.metrics.get(ICEBERG_DICT_FILTER_TIME).exists(GpuMetric.isTimeMetric)
+      val needRecordBloomFilterTimer =
+        conf.metrics.get(ICEBERG_BLOOM_FILTER_TIME).exists(GpuMetric.isTimeMetric)
+      val needRecordBloomLoadTimer =
+        conf.metrics.get(ICEBERG_BLOOM_LOAD_TIME).exists(GpuMetric.isTimeMetric)
+      // GpuMetric.ns has mutable timer state, so each file needs its own timer.
+      val localDictFilterTime = if (needRecordDictFilterTimer) new LocalGpuMetric else NoopMetric
+      val localBloomFilterTime = if (needRecordBloomFilterTimer) new LocalGpuMetric else NoopMetric
+      val localBloomLoadTime = if (needRecordBloomLoadTimer) new LocalGpuMetric else NoopMetric
       try {
         val shouldRead = ShimUtils.rowGroupFilter(
           reader, requiredSchema, typeWithIds, f,
-          conf.caseSensitive, localMetrics)
+          conf.caseSensitive, localDictFilterTime, localBloomFilterTime, localBloomLoadTime)
         blocks.filter { case (_, index) => shouldRead.test(index) }
       } finally {
-        localMetrics.foreach {
-          case (name, m: LocalGpuMetric) => addTimeByMetric(name, m.value)
-          case _ =>
+        if (needRecordDictFilterTimer) {
+          addTimeByMetric(ICEBERG_DICT_FILTER_TIME, localDictFilterTime.value)
+        }
+        if (needRecordBloomFilterTimer) {
+          addTimeByMetric(ICEBERG_BLOOM_FILTER_TIME, localBloomFilterTime.value)
+        }
+        if (needRecordBloomLoadTimer) {
+          addTimeByMetric(ICEBERG_BLOOM_LOAD_TIME, localBloomLoadTime.value)
         }
       }
     }.getOrElse(blocks)

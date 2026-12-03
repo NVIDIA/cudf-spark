@@ -103,8 +103,8 @@ public final class GpuParquetFileReader implements Closeable {
   }
 
   public Function<BlockMetaData, BloomFilterReader> getBloomFilterReaders(
-      GpuMetric bloomLoadTime, GpuMetric bloomLoadCount) {
-    return GpuParquetBloomFilterReader.factory(inputFile, bloomLoadTime, bloomLoadCount);
+      GpuMetric localBloomLoadTime) {
+    return GpuParquetBloomFilterReader.factory(inputFile, localBloomLoadTime);
   }
 
   @Override

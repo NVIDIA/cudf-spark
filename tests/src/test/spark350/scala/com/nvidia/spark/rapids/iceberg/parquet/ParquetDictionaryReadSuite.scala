@@ -24,9 +24,8 @@ import java.nio.file.Files
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric, NoopMetric}
+import com.nvidia.spark.rapids.{LocalGpuMetric, NoopMetric}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.GpuMetric.ICEBERG_DICT_FILTER_TIME
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.hadoop.fs.FileUtil
@@ -84,7 +83,6 @@ class ParquetDictionaryReadSuite extends AnyFunSuite with Matchers {
         val localInput = org.apache.iceberg.Files.localInput(file.toFile)
         val gpuInput = new IcebergInputFile(localInput)
         val dictFilterTime = new LocalGpuMetric
-        val metrics: Map[String, GpuMetric] = Map(ICEBERG_DICT_FILTER_TIME -> dictFilterTime)
 
         withResource(ParquetFileReader.open(GpuParquetIO.file(localInput), options)) { reader =>
           withResource(new GpuParquetFileReader(gpuInput, options, Map.empty)) { gpuReader =>
@@ -117,10 +115,11 @@ class ParquetDictionaryReadSuite extends AnyFunSuite with Matchers {
             for (value <- Seq("2", "1.5")) {
               val expr = Expressions.equal("payload", value)
               val gpuFilter = ShimUtils.rowGroupFilter(
-                gpuReader, schema, fileSchema, expr, true, metrics)
+                gpuReader, schema, fileSchema, expr, true,
+                dictFilterTime, NoopMetric, NoopMetric)
               val cpuFilter = ParquetReadUtils.rowGroupFilter(
                 reader.getRowGroups, schema, fileSchema, expr, true,
-                NoopMetric, NoopMetric, NoopMetric, (block, dictionary) => {
+                NoopMetric, NoopMetric, (block, dictionary) => {
                   val cpuStore: DictionaryPageReadStore = reader.getDictionaryReader(block)
                   try {
                     dictionary.shouldRead(fileSchema, block, cpuStore)
