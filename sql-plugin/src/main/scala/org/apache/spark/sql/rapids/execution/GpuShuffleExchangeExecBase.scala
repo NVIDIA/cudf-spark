@@ -673,7 +673,7 @@ object GpuShuffleExchangeExecBase {
         new GpuRangePartitioner(bounds, sorter,
           boundaryProjection.map(_ => boundarySorter), boundaryProjection)
       case GpuSinglePartitioning =>
-        // Slice exactly as this shuffle's writer and serializer expect.
+        // Slice for this shuffle's writer and serializer. UCX does not support GPU kudo writes.
         GpuSinglePartitioner(useGPUShuffle, useMultiThreadedShuffle,
           serializer.needsKudoGPUSlicing)
       case rrp: GpuRoundRobinPartitioning =>
