@@ -38,7 +38,7 @@ import org.apache.spark._
 import org.apache.spark.internal.config
 import org.apache.spark.network.buffer.{ManagedBuffer, NioManagedBuffer}
 import org.apache.spark.serializer.SerializerManager
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{Dataset, SparkSession}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase
@@ -339,20 +339,24 @@ class RapidsShuffleThreadedReaderSuite
   // With 0 writer threads, Spark's writer writes the shuffle. Above 200 partitions it merges a
   // map task's spills partition by partition, and under IO encryption each empty partition then
   // becomes a 16-byte block that holds no batch. Only Spark's reader reads such a block as empty.
-  Seq[(String, Seq[(String, String)], SparkSession => Unit)](
+  Seq[(String, Seq[(String, String)], SparkSession => Dataset[_])](
     ("beside blocks with batches",
       Seq(config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD.key -> "50",
         RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "400000"),
       spark => {
-        val ids = spark.range(0, 400000, 1, 2).filter(col("id") < 200100).repartition(400)
-          .collect().map(_.longValue)
+        val df = spark.range(0, 400000, 1, 2).filter(col("id") < 200100).repartition(400)
+        val ids = df.collect().map(_.longValue)
         assertResult(200100)(ids.length)
         assertResult(200100L * 200099L / 2)(ids.sum)
+        df
       }),
     ("in every block of a reducer",
       Seq(config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD.key -> "1"),
-      spark => assertResult(200000L)(
-        spark.range(0, 200000, 1, 4).repartition(400, col("id") % 3).count()))
+      spark => {
+        val df = spark.range(0, 200000, 1, 4).repartition(400, col("id") % 3)
+        assertResult(200000L)(df.count())
+        df
+      })
   ).foreach { case (blocks, settings, query) =>
     test(s"a shuffle that Spark's writer wrote reads empty partitions $blocks") {
       val conf = new SparkConf()
@@ -368,7 +372,9 @@ class RapidsShuffleThreadedReaderSuite
         assert(GpuShuffleEnv.isRapidsShuffleAvailable(new RapidsConf(spark.sparkContext.getConf)))
         implicit val signaler: Signaler = ThreadSignaler
         failAfter(Span(120, Seconds)) {
-          query(spark)
+          // Spark's reader reads a CPU shuffle too, so only the plan shows this one was the GPU's.
+          val plan = query(spark).queryExecution.executedPlan
+          assert(plan.find(_.isInstanceOf[GpuShuffleExchangeExecBase]).isDefined, plan)
         }
       }
     }
