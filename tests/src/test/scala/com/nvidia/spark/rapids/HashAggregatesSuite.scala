@@ -27,10 +27,10 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference,
   BindReferences, Expression, ExprId, Literal}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, Partial, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Complete, Final, Partial, PartialMerge, Sum}
 import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec, QueryStageExec, ShuffleQueryStageExec}
-import org.apache.spark.sql.execution.aggregate.{ObjectHashAggregateExec, SortAggregateExec}
+import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
@@ -194,6 +194,75 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
 
       assert(!meta.canThisBeReplaced,
         "An unresolved positional typed aggregate result must prevent GPU conversion")
+    }, new SparkConf().set("spark.sql.adaptive.enabled", "false"))
+  }
+
+  test("#16925: only aggregates whose output is merged again may emit a key twice") {
+    val keys = Some(Seq[Expression](AttributeReference("k", IntegerType)()))
+    // (description, aggregate modes, required child distribution, expected eligibility)
+    val cases = Seq(
+      ("map-side partial", Set[AggregateMode](Partial), None, true),
+      ("single-distinct mixed stage before Final",
+        Set[AggregateMode](PartialMerge, Partial), None, true),
+      ("single-distinct dedup stage", Set[AggregateMode](PartialMerge), keys, false),
+      ("pure PartialMerge without a distribution", Set[AggregateMode](PartialMerge), None, false),
+      ("post-shuffle partial dedup (#3178)", Set[AggregateMode](Partial), keys, false),
+      ("mixed modes after a shuffle", Set[AggregateMode](PartialMerge, Partial), keys, false),
+      ("no aggregate functions before a shuffle", Set.empty[AggregateMode], None, false),
+      ("no aggregate functions after a shuffle", Set.empty[AggregateMode], keys, false),
+      ("final", Set[AggregateMode](Final), keys, false),
+      ("complete", Set[AggregateMode](Complete), None, false),
+      ("partial with complete", Set[AggregateMode](Partial, Complete), None, false))
+
+    cases.foreach { case (description, modes, distribution, expected) =>
+      assert(
+        GpuBaseAggregateMeta.allowNonFullyAggregatedOutput(modes, distribution) == expected,
+        s"$description: modes=$modes, requiredChildDistribution=$distribution")
+    }
+  }
+
+  test("#16925: GPU aggregate shortcuts require no child distribution") {
+    withCpuSparkSession({ spark =>
+      val plan = spark.range(10)
+        .groupBy((col("id") % 2).alias("key"))
+        .agg(sum(col("id")).alias("total"))
+        .queryExecution.sparkPlan
+
+      val partialAgg = plan.collectFirst {
+        case agg: HashAggregateExec
+            if agg.aggregateExpressions.nonEmpty &&
+              agg.aggregateExpressions.forall(_.mode == Partial) => agg
+      }.getOrElse(fail(s"Expected a partial HashAggregateExec in:\n$plan"))
+      assert(partialAgg.requiredChildDistributionExpressions.isEmpty,
+        s"Expected a map-side partial aggregate in:\n$plan")
+
+      // Force single-pass partial sort so allowSinglePassAgg reports canUsePartialSortAgg
+      // instead of the size heuristic.
+      val rapidsConf = new RapidsConf(Map(
+        RapidsConf.FORCE_SINGLE_PASS_PARTIAL_SORT_AGG.key -> "true"))
+
+      def convert(agg: HashAggregateExec): GpuHashAggregateExec = {
+        val meta = GpuOverrides.wrapPlan(agg, rapidsConf, None)
+        meta.tagForGpu()
+        assert(meta.canThisBeReplaced, meta.explain(all = true))
+        meta.convertToGpu() match {
+          case gpuAgg: GpuHashAggregateExec => gpuAgg
+          case other => fail(s"Expected a GpuHashAggregateExec, got:\n$other")
+        }
+      }
+
+      val mapSide = convert(partialAgg)
+      assert(mapSide.allowNonFullyAggregatedOutput)
+      assert(mapSide.allowSinglePassAgg)
+
+      // The same Partial aggregate planned after a shuffle on its keys, as in the fused
+      // post-shuffle dedup stage of #3178, must emit each key once.
+      val groupingAttributes = partialAgg.groupingExpressions.map(_.toAttribute)
+      val postShuffle = convert(partialAgg.copy(
+        requiredChildDistributionExpressions = Some(groupingAttributes)))
+      assert(!postShuffle.allowNonFullyAggregatedOutput)
+      assert(postShuffle.forceSinglePassAgg)
+      assert(!postShuffle.allowSinglePassAgg)
     }, new SparkConf().set("spark.sql.adaptive.enabled", "false"))
   }
 
