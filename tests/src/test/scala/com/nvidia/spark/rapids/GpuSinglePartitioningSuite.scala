@@ -177,6 +177,9 @@ class GpuSinglePartitioningSuite extends AnyFunSuite with TimeLimits {
     test(s"RDD actions over a single-partition exchange in $mode") {
       val conf = new SparkConf()
         .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
+        // With AQE on, Spark 4 runs Dataset.rdd's map stages inside a SQL execution, which hands
+        // them the session's settings. AQE off keeps every action below outside one.
+        .set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "false")
         .setAll(settings)
       TestUtils.withGpuSparkSession(conf) { spark =>
         // Every case must run on the RAPIDS shuffle manager, except one that sets
