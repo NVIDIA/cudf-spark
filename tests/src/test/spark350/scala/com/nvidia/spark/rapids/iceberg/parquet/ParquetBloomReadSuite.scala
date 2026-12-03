@@ -24,10 +24,8 @@ import java.nio.file.Files
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric, NoopMetric}
+import com.nvidia.spark.rapids.{LocalGpuMetric, NoopMetric}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.GpuMetric.{ICEBERG_BLOOM_FILTER_TIME, ICEBERG_BLOOM_LOAD_COUNT,
-  ICEBERG_BLOOM_LOAD_TIME, ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM}
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.hadoop.fs.FileUtil
@@ -79,19 +77,12 @@ class ParquetBloomReadSuite extends AnyFunSuite with Matchers {
         val localInput = org.apache.iceberg.Files.localInput(file.toFile)
         val gpuInput = new IcebergInputFile(localInput)
         val loadTime = new LocalGpuMetric
-        val loadCount = new LocalGpuMetric
         val filterTime = new LocalGpuMetric
-        val prunedCount = new LocalGpuMetric
-        val metrics: Map[String, GpuMetric] = Map(
-          ICEBERG_BLOOM_LOAD_TIME -> loadTime,
-          ICEBERG_BLOOM_LOAD_COUNT -> loadCount,
-          ICEBERG_BLOOM_FILTER_TIME -> filterTime,
-          ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM -> prunedCount)
 
         withResource(ParquetFileReader.open(GpuParquetIO.file(localInput), options)) { reader =>
           val blocks = reader.getRowGroups.asScala
           blocks should not be empty
-          val factory = GpuParquetBloomFilterReader.factory(gpuInput, loadTime, loadCount)
+          val factory = GpuParquetBloomFilterReader.factory(gpuInput, loadTime)
           blocks.foreach { block =>
             val actual = factory.apply(block)
             val expected = reader.getBloomFilterDataReader(block)
@@ -112,7 +103,8 @@ class ParquetBloomReadSuite extends AnyFunSuite with Matchers {
           for (value <- Seq(500, 501)) {
             val expr = Expressions.equal("id", Int.box(value))
             val gpuFilter = ShimUtils.rowGroupFilter(
-              reader, gpuInput, options, schema, fileSchema, expr, true, metrics)
+              reader, gpuInput, options, schema, fileSchema, expr, true,
+              NoopMetric, filterTime, loadTime)
             val cpuFilter = ShimUtils.rowGroupFilter(
               reader, schema, fileSchema, expr, true, NoopMetric)
             blocks.indices.foreach { idx =>
@@ -120,10 +112,8 @@ class ParquetBloomReadSuite extends AnyFunSuite with Matchers {
             }
           }
         }
-        loadCount.value should be > 0L
         loadTime.value should be > 0L
         filterTime.value should be > 0L
-        prunedCount.value should be > 0L
       }
     } finally {
       TrampolineUtil.cleanupAnyExistingSession()

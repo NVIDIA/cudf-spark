@@ -44,17 +44,15 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
   private static final int MAX_INITIAL_READ_BYTES =
       BlockSplitBloomFilter.UPPER_BOUND_BYTES + HEADER_READ_SIZE;
   private final IcebergInputFile inputFile;
-  private final GpuMetric bloomLoadTime;
-  private final GpuMetric bloomLoadCount;
+  private final GpuMetric localBloomLoadTime;
 
   private GpuParquetBloomFilterReader(IcebergInputFile inputFile, BlockMetaData block,
-      GpuMetric bloomLoadTime, GpuMetric bloomLoadCount) {
+      GpuMetric localBloomLoadTime) {
     // Iceberg requires this concrete type. Its constructor only stores the reader;
     // our readBloomFilter override owns all I/O and never calls the superclass reader.
     super(null, block);
     this.inputFile = inputFile;
-    this.bloomLoadTime = bloomLoadTime;
-    this.bloomLoadCount = bloomLoadCount;
+    this.localBloomLoadTime = localBloomLoadTime;
   }
 
   @Override
@@ -62,17 +60,19 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
     if (column.getBloomFilterOffset() < 0) {
       return null;
     }
+    long startNs = System.nanoTime();
     try {
       return loadBloomFilter(column);
     } catch (IOException failure) {
       // Match BloomFilterReader's error contract; Iceberg decides whether the bloom is required.
       LOG.error("Failed to read Bloom filter data", failure);
       return null;
+    } finally {
+      localBloomLoadTime.add(System.nanoTime() - startNs);
     }
   }
 
   private BloomFilter loadBloomFilter(ColumnChunkMetaData column) throws IOException {
-    long startNs = System.nanoTime();
     long offset = column.getBloomFilterOffset();
     long fileSize = inputFile.getLength();
     int length = ShimUtils.bloomFilterLength(column);
@@ -104,10 +104,7 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
           rest.getBytes(bitset, have, 0, numBytes - have);
         }
       }
-      BloomFilter bloom = new BlockSplitBloomFilter(bitset);
-      bloomLoadTime.add(System.nanoTime() - startNs);
-      bloomLoadCount.add(1L);
-      return bloom;
+      return new BlockSplitBloomFilter(bitset);
     }
   }
 
@@ -132,12 +129,12 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
   }
 
   public static Function<BlockMetaData, BloomFilterReader> factory(IcebergInputFile inputFile) {
-    return factory(inputFile, NoopMetric$.MODULE$, NoopMetric$.MODULE$);
+    return factory(inputFile, NoopMetric$.MODULE$);
   }
 
+  /** Uses a per-file LocalGpuMetric so multithreaded scan workers do not share timer state. */
   public static Function<BlockMetaData, BloomFilterReader> factory(IcebergInputFile inputFile,
-      GpuMetric bloomLoadTime, GpuMetric bloomLoadCount) {
-    return block -> new GpuParquetBloomFilterReader(inputFile, block, bloomLoadTime,
-        bloomLoadCount);
+      GpuMetric localBloomLoadTime) {
+    return block -> new GpuParquetBloomFilterReader(inputFile, block, localBloomLoadTime);
   }
 }
