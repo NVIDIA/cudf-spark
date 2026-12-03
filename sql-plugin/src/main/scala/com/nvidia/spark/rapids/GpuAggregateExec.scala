@@ -461,17 +461,22 @@ class AggHelper(
    * @return a pre-processed batch that can be later cuDF aggregated
    */
   def preProcess(
-      toAggregateBatch: ColumnarBatch,
+      inputBatch: SpillableColumnarBatch,
       metrics: GpuHashAggregateMetrics): SpillableColumnarBatch = {
-    val inputBatch = SpillableColumnarBatch(toAggregateBatch,
-      SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-
     val projectedCb = NvtxRegistry.AGG_PRE_PROCESS {
       preStepBound.projectAndCloseWithRetrySingleBatch(inputBatch)
     }
     SpillableColumnarBatch(
       projectedCb,
       SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+  }
+
+  def preProcess(
+      toAggregateBatch: ColumnarBatch,
+      metrics: GpuHashAggregateMetrics): SpillableColumnarBatch = {
+    val inputBatch = SpillableColumnarBatch(toAggregateBatch,
+      SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+    preProcess(inputBatch, metrics)
   }
 
   def aggregate(preProcessed: ColumnarBatch, numAggs: GpuMetric): ColumnarBatch = {
@@ -518,8 +523,24 @@ class AggHelper(
     // We need to merge the aggregated batches into 1 before calling post process,
     // if the aggregate code had to split on a retry
     if (aggregatedSeq.size > 1) {
-      val concatted = concatenateBatchesWithRetry(metrics, aggregatedSeq)
-      withRetryNoSplit(concatted) { attempt =>
+      val batchToReAggregate = if (cudfAggregates.forall(_.supportsReAggregation)) {
+        concatenateBatchesWithRetry(metrics, aggregatedSeq)
+      } else {
+        require(forceMerge,
+          "Split-and-retry re-aggregation for non-endomorphic CudfAggregate requires forceMerge")
+        // Non-endomorphic aggregates (e.g., CudfSumOverflow, which outputs STRUCT<sum, overflow>)
+        // cannot consume their own raw output directly. Finalize each split half through
+        // postProcess (back to aggBufferAttributes, preserving/throwing per-half overflows),
+        // concatenate, and re-run preProcess so the final merge receives valid input columns.
+        val postProcessed = closeOnExcept(
+          new AutoClosableArrayBuffer[SpillableColumnarBatch]()) { buf =>
+          aggregatedSeq.safeConsume(splitAgg => buf.append(postProcess(splitAgg, metrics)))
+          buf.data.toSeq
+        }
+        val concatted = concatenateBatchesWithRetry(metrics, postProcessed)
+        preProcess(concatted, metrics)
+      }
+      withRetryNoSplit(batchToReAggregate) { attempt =>
         withResource(attempt.getColumnarBatch()) { cb =>
           SpillableColumnarBatch(
             aggregate(cb, numAggs),

@@ -318,6 +318,8 @@ trait CudfAggregate extends Serializable {
   val groupByAggregate: GroupByAggregation
   def dataType: DataType
   val name: String
+  /** Whether this aggregate accepts its own output type if OOM split-and-retry re-merges. */
+  def supportsReAggregation: Boolean = true
   override def toString: String = name
 
   // the purpose of this attribute is for catalyst expressions that need to
