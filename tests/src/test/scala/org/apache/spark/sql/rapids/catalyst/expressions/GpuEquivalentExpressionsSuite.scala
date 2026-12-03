@@ -19,7 +19,7 @@ package org.apache.spark.sql.rapids.catalyst.expressions
 import scala.collection.mutable
 
 import com.nvidia.spark.rapids.{GpuAlias, GpuBoundScopedTieredProject, GpuCaseWhen, GpuCast,
-  GpuCoalesce, GpuExpression, GpuIf, GpuIsNull, GpuLambdaFunction, GpuLiteral,
+  GpuCoalesce, GpuIf, GpuIsNull, GpuLambdaFunction, GpuLiteral,
   GpuMonotonicallyIncreasingID, GpuNamedLambdaVariable, GpuScopedTieredProject}
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -265,57 +265,38 @@ class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
     }
   }
 
-  test("GpuAnd and GpuOr find scoped suffixes with linear expression analysis") {
+  test("GpuAnd and GpuOr find scoped regions with linear expression analysis") {
     val input = AttributeReference("input", IntegerType)()
     val other = AttributeReference("other", IntegerType)()
     val guard = GpuGreaterThan(input, GpuLiteral(0))
-    val logicalOperators: Seq[(String, (Expression, Expression) => Expression)] = Seq(
-      "GpuAnd" -> ((left, right) => GpuAnd(left, right)),
-      "GpuOr" -> ((left, right) => GpuOr(left, right)))
+    val logicalOperators = Seq(
+      ("GpuAnd",
+        (left: Expression, right: Expression) => GpuAnd(left, right),
+        (left: Expression, right: Expression) => GpuOr(left, right)),
+      ("GpuOr",
+        (left: Expression, right: Expression) => GpuOr(left, right),
+        (left: Expression, right: Expression) => GpuAnd(left, right)))
 
-    def slowSuffixIndex(
-        operands: IndexedSeq[Expression],
-        operator: (Expression, Expression) => Expression): Option[Int] = {
-      var found = Option.empty[Int]
-      var done = false
-      operands.indices.drop(1).dropRight(1).reverseIterator.takeWhile(_ => !done).foreach { index =>
-        val suffix = operands.drop(index).reduceRight(operator)
-        val equivalence = new GpuEquivalentExpressions
-        equivalence.addExprTree(suffix)
-        val matches = suffix.asInstanceOf[GpuExpression].hasSideEffects &&
-            equivalence.getCommonSubexpressions.nonEmpty
-        if (matches) {
-          found = Some(index)
-        } else if (found.nonEmpty) {
-          done = true
-        }
-      }
-      found
-    }
-
-    logicalOperators.foreach { case (name, operator) =>
+    logicalOperators.foreach { case (name, operator, nestedOperator) =>
       val uniquePredicates = (1 to 4).map { value =>
         val add = GpuAdd(input, GpuLiteral(value), failOnError = true)()
         GpuGreaterThan(add, GpuLiteral(value))
       }
       val repeatedAdd = GpuAdd(input, other, failOnError = true)()
-      val repeatedPredicates = Seq(
+      val repeatedPredicates: Seq[Expression] = Seq(
         GpuGreaterThan(repeatedAdd, GpuLiteral(1)),
         GpuLessThanOrEqual(repeatedAdd, GpuLiteral(20)),
         GpuGreaterThan(repeatedAdd, GpuLiteral(-10)))
 
       val withMatch = (Seq(guard) ++ uniquePredicates ++ repeatedPredicates).toIndexedSeq
       val matchedAnalyses = mutable.ArrayBuffer.empty[Expression]
-      val matched = GpuEquivalentExpressions.findScopedSuffix(
-        withMatch, operator, matchedAnalyses += _)
+      val matched = GpuEquivalentExpressions.findScopedRegions(
+        withMatch, matchedAnalyses += _)
 
       withClue(s"$name tail match: ") {
-        assertResult(slowSuffixIndex(withMatch, operator))(matched.map(_._1))
-        assertResult(Some(withMatch.length - repeatedPredicates.length))(matched.map(_._1))
-        assert(matchedAnalyses.forall { analyzed =>
-          withMatch.drop(1).exists(_ eq analyzed)
-        })
-        assert(matchedAnalyses.size <= withMatch.length - 1)
+        assertResult(Seq(
+          (withMatch.length - repeatedPredicates.length) -> withMatch.length))(matched)
+        assertResult(withMatch.drop(1))(matchedAnalyses)
 
         val tiers = GpuEquivalentExpressions.getExprTiers(Seq(withMatch.reduceLeft(operator)))
         val scopedProjects = tiers.last.head.collect {
@@ -329,16 +310,12 @@ class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
 
       val withoutMatch = (Seq(guard) ++ uniquePredicates).toIndexedSeq
       val unmatchedAnalyses = mutable.ArrayBuffer.empty[Expression]
-      val unmatched = GpuEquivalentExpressions.findScopedSuffix(
-        withoutMatch, operator, unmatchedAnalyses += _)
+      val unmatched = GpuEquivalentExpressions.findScopedRegions(
+        withoutMatch, unmatchedAnalyses += _)
 
       withClue(s"$name no match: ") {
-        assertResult(slowSuffixIndex(withoutMatch, operator))(unmatched.map(_._1))
         assert(unmatched.isEmpty)
-        assertResult(withoutMatch.length - 1)(unmatchedAnalyses.size)
-        assert(unmatchedAnalyses.forall { analyzed =>
-          withoutMatch.drop(1).exists(_ eq analyzed)
-        })
+        assertResult(withoutMatch.drop(1))(unmatchedAnalyses)
       }
 
       val longUniquePredicates = (1 to 64).map { value =>
@@ -347,36 +324,73 @@ class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
       }
       val longChain = (Seq(guard) ++ longUniquePredicates).toIndexedSeq
       val longChainAnalyses = mutable.ArrayBuffer.empty[Expression]
-      val longChainMatch = GpuEquivalentExpressions.findScopedSuffix(
-        longChain, operator, longChainAnalyses += _)
+      val longChainRegions = GpuEquivalentExpressions.findScopedRegions(
+        longChain, longChainAnalyses += _)
 
       withClue(s"$name long no-match chain: ") {
-        assert(longChainMatch.isEmpty)
-        assertResult(longChain.length - 1)(longChainAnalyses.size)
-        assert(longChainAnalyses.forall { analyzed =>
-          longChain.drop(1).exists(_ eq analyzed)
-        })
+        assert(longChainRegions.isEmpty)
+        assertResult(longChain.drop(1))(longChainAnalyses)
         val tiers = GpuEquivalentExpressions.getExprTiers(
           Seq(longChain.reduceLeft(operator)))
         assertResult(1)(tiers.size)
       }
 
-      val sideEffect = GpuGreaterThan(
-        GpuAdd(input, other, failOnError = true)(), GpuLiteral(0))
-      val safeTail = (1 to 4).map { value =>
-        val add = GpuAdd(input, GpuLiteral(value), failOnError = false)()
-        GpuGreaterThan(add, GpuLiteral(value))
+      val unrelatedPredicate = GpuGreaterThan(other, GpuLiteral(0))
+      val nonAdjacent = (Seq(guard, repeatedPredicates.head, unrelatedPredicate,
+        repeatedPredicates(1))).toIndexedSeq
+      withClue(s"$name non-adjacent repeats: ") {
+        assertResult(Seq(1 -> nonAdjacent.length))(
+          GpuEquivalentExpressions.findScopedRegions(nonAdjacent))
       }
-      val mixed = (Seq(guard, sideEffect) ++ safeTail).toIndexedSeq
-      val mixedAnalyses = mutable.ArrayBuffer.empty[Expression]
-      val mixedMatch = GpuEquivalentExpressions.findScopedSuffix(
-        mixed, operator, mixedAnalyses += _)
 
-      withClue(s"$name safe tail transition: ") {
-        assertResult(slowSuffixIndex(mixed, operator))(mixedMatch.map(_._1))
-        assert(mixedMatch.isEmpty)
-        assertResult(1)(mixedAnalyses.size)
-        assert(!mixed.exists(_ eq mixedAnalyses.head))
+      val repeatedSubtract = GpuSubtract(input, other, failOnError = true)()
+      val subtractPredicates: Seq[Expression] = Seq(
+        GpuGreaterThan(repeatedSubtract, GpuLiteral(1)),
+        GpuLessThanOrEqual(repeatedSubtract, GpuLiteral(20)))
+      val compoundOperand =
+        repeatedPredicates.take(2).reduceLeft(nestedOperator)
+      val independentRegions =
+        (Seq(guard, compoundOperand) ++ subtractPredicates).toIndexedSeq
+      withClue(s"$name compound operand and adjacent region: ") {
+        assertResult(Seq(1 -> 2, 2 -> independentRegions.length))(
+          GpuEquivalentExpressions.findScopedRegions(independentRegions))
+      }
+
+      val trailingCompound = Seq(
+        guard,
+        repeatedPredicates.head,
+        repeatedPredicates.tail.reduceLeft(nestedOperator)).toIndexedSeq
+      withClue(s"$name trailing compound overlap: ") {
+        assertResult(Seq(1 -> trailingCompound.length))(
+          GpuEquivalentExpressions.findScopedRegions(trailingCompound))
+        val tiers =
+          GpuEquivalentExpressions.getExprTiers(Seq(trailingCompound.reduceLeft(operator)))
+        val scopedProjects = tiers.last.head.collect {
+          case scoped: GpuScopedTieredProject => scoped
+        }
+        assertResult(1, tiers.last.head.treeString)(scopedProjects.size)
+        val localExpressions =
+          undoSubstitutions(scopedProjects.head.exprTiers.dropRight(1).flatten)
+        assert(localExpressions.exists(checkEquals(_, repeatedAdd)))
+      }
+
+      val interleaved = Seq(
+        guard,
+        repeatedPredicates.head,
+        subtractPredicates.head,
+        repeatedPredicates(1),
+        subtractPredicates(1)).toIndexedSeq
+      withClue(s"$name interleaved repeats: ") {
+        assertResult(Seq(1 -> interleaved.length))(
+          GpuEquivalentExpressions.findScopedRegions(interleaved))
+        val tiers =
+          GpuEquivalentExpressions.getExprTiers(Seq(interleaved.reduceLeft(operator)))
+        val localExpressions = tiers.last.head.collect {
+          case scoped: GpuScopedTieredProject =>
+            undoSubstitutions(scoped.exprTiers.dropRight(1).flatten)
+        }.flatten
+        assert(localExpressions.exists(checkEquals(_, repeatedAdd)))
+        assert(localExpressions.exists(checkEquals(_, repeatedSubtract)))
       }
     }
   }
@@ -407,6 +421,36 @@ class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
           case predicate: GpuLessThanOrEqual => predicate
         }
         assertResult(predicates.size, finalScopedExpression.treeString)(scopedPredicates.size)
+      }
+    }
+
+    val secondRepeated = GpuSubtract(input, other, failOnError = true)()
+    val secondPredicates: Seq[Expression] = Seq(
+      GpuGreaterThan(secondRepeated, GpuLiteral(1)),
+      GpuLessThanOrEqual(secondRepeated, GpuLiteral(20)))
+    val secondGuard = GpuGreaterThan(other, GpuLiteral(0))
+    val nestedExpressions = Seq(
+      "GpuAnd" -> GpuAnd(
+        guard,
+        (predicates.take(2) :+
+          (secondGuard +: secondPredicates).reduceLeft(GpuAnd)).reduceLeft(GpuOr)),
+      "GpuOr" -> GpuOr(
+        guard,
+        (predicates.take(2) :+
+          (secondGuard +: secondPredicates).reduceLeft(GpuOr)).reduceLeft(GpuAnd)))
+
+    nestedExpressions.foreach { case (name, expression) =>
+      withClue(s"$name nested guarded region: ") {
+        val tiers = GpuEquivalentExpressions.getExprTiers(Seq(expression))
+        val scopedProjects = tiers.last.head.collect {
+          case scoped: GpuScopedTieredProject => scoped
+        }
+        assertResult(2, tiers.last.head.treeString)(scopedProjects.size)
+        val localExpressions = scopedProjects.flatMap { scoped =>
+          undoSubstitutions(scoped.exprTiers.dropRight(1).flatten)
+        }
+        assert(localExpressions.exists(checkEquals(_, repeatedAdd)))
+        assert(localExpressions.exists(checkEquals(_, secondRepeated)))
       }
     }
   }
@@ -449,6 +493,54 @@ class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
           Seq(unconditionalAdd),
           Seq.empty,
           Seq(unconditionalExpression))
+      }
+    }
+  }
+
+  test("GpuAnd and GpuOr preserve top-down traversal of actual prefixes") {
+    val input = AttributeReference("input", IntegerType)()
+    val other = AttributeReference("other", IntegerType)()
+    val logicalOperators: Seq[(String, (Expression, Expression) => Expression)] = Seq(
+      "GpuAnd" -> ((left, right) => GpuAnd(left, right)),
+      "GpuOr" -> ((left, right) => GpuOr(left, right)))
+
+    logicalOperators.foreach { case (name, operator) =>
+      val sharedPredicates: Seq[Expression] = (1 to 10).map { value =>
+        GpuGreaterThan(
+          GpuAdd(input, GpuLiteral(value), failOnError = false)(),
+          GpuLiteral(value))
+      }
+      val sharedPrefix = sharedPredicates.reduceLeft(operator)
+      val extraPredicate = GpuGreaterThan(
+        GpuAdd(other, GpuLiteral(1), failOnError = false)(), GpuLiteral(0))
+      val extended = operator(sharedPrefix, extraPredicate)
+      val tiers = GpuEquivalentExpressions.getExprTiers(Seq(sharedPrefix, extended))
+
+      withClue(s"$name shared prefix: ") {
+        assertResult(2)(tiers.size)
+        assertResult(1)(tiers.head.size)
+        val commonExpressions = undoSubstitutions(tiers.head)
+        assert(commonExpressions.exists(checkEquals(_, sharedPrefix)))
+      }
+
+      val first = sharedPredicates.head
+      val second = sharedPredicates(1)
+      val third = sharedPredicates(2)
+      val fourth = sharedPredicates(3)
+      val rightAssociated = Seq(
+        operator(first, operator(second, third)),
+        operator(first, operator(second, fourth)))
+      val syntheticPrefix = operator(first, second)
+      val equivalence = new GpuEquivalentExpressions
+      rightAssociated.foreach(equivalence.addExprTree(_))
+
+      withClue(s"$name right-associated chain: ") {
+        assert(equivalence.getExprState(syntheticPrefix).isEmpty)
+        val rightAssociatedTiers =
+          GpuEquivalentExpressions.getExprTiers(rightAssociated)
+        val commonExpressions =
+          undoSubstitutions(rightAssociatedTiers.dropRight(1).flatten)
+        assert(!commonExpressions.exists(checkEquals(_, syntheticPrefix)))
       }
     }
   }

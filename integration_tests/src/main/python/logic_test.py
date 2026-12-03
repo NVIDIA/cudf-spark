@@ -128,6 +128,7 @@ def test_logical_repeated_side_effect_nullable_projection(condition, rows):
 
     conf = {
         'spark.sql.ansi.enabled': 'true',
+        # Prevent CPU ProjectExec CSE from hoisting division out of short-circuiting AND/OR.
         'spark.sql.subexpressionElimination.enabled': 'false',
         'spark.rapids.sql.tiered.project.enabled': 'true'
     }
@@ -159,6 +160,44 @@ def test_logical_multiple_scoped_regions_and_duplicate_outputs(condition, rows):
 
     conf = {
         'spark.sql.ansi.enabled': 'true',
+        # Prevent CPU ProjectExec CSE from hoisting division out of short-circuiting AND/OR.
+        'spark.sql.subexpressionElimination.enabled': 'false',
+        'spark.rapids.sql.tiered.project.enabled': 'true'
+    }
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+
+@pytest.mark.parametrize('condition', [
+    pytest.param(
+        'd <> 0 AND n / d > 1 AND x > 0 AND n / d < 20',
+        id='and_non_adjacent'),
+    pytest.param(
+        'd = 0 OR n / d > 1 OR x < 0 OR n / d < -20',
+        id='or_non_adjacent'),
+    pytest.param(
+        'd <> 0 AND n / d > 1 AND (n / d < 20 OR n / d = 0)',
+        id='trailing_compound'),
+    pytest.param(
+        'd <> 0 AND (n / d > 1 OR n / d < -1 '
+        'OR (b <> 0 AND a / b > 1 AND a / b < 20))',
+        id='nested_guarded_region')])
+def test_logical_nested_and_non_adjacent_scoped_regions(condition):
+    def do_it(spark):
+        schema = StructType([
+            StructField("a", LongType()),
+            StructField("b", LongType()),
+            StructField("n", LongType()),
+            StructField("d", LongType()),
+            StructField("x", LongType())])
+        rows = [
+            (1, 0, 1, 0, 1),
+            (20, 2, 20, 2, 1),
+            (1, 0, 1, 2, -1),
+            (1, 2, -20, 2, 1)]
+        return spark.createDataFrame(rows, schema=schema).selectExpr(condition)
+
+    conf = {
+        'spark.sql.ansi.enabled': 'true',
+        # Prevent CPU ProjectExec CSE from hoisting division out of short-circuiting AND/OR.
         'spark.sql.subexpressionElimination.enabled': 'false',
         'spark.rapids.sql.tiered.project.enabled': 'true'
     }
