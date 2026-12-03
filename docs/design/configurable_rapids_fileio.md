@@ -74,25 +74,27 @@ the scheme prefix and consumes the selector before passing options to the select
 | `hdfs://nameservice/events` | `HadoopFileIO` | The job's Hadoop configuration |
 | `/warehouse/result` with `fs.defaultFS=s3://analytics` | `com.example.S3FileIO` | `key1=value1`, `key2=value2` |
 
-Paths without a scheme use `fs.defaultFS`. Write scheme keys in lowercase. URI schemes match
-case-insensitively and exactly, so `s3` and `s3a` need separate entries. The top-level setting
-also accepts the full class name `com.nvidia.spark.rapids.fileio.ResolvingRapidsFileIO`.
+Paths without a scheme use `fs.defaultFS`. Scheme keys and URI schemes match case-insensitively
+and exactly, so `s3` and `s3a` need separate entries; conflicting case variants for the same
+scheme (such as `s3.*` and `S3.*`) are rejected. The top-level setting also accepts the full
+class name `com.nvidia.spark.rapids.fileio.ResolvingRapidsFileIO`.
 
 ### From planning to file access
 
 1. When the driver plans a scan or prepares a write, it captures the session settings in
-   `FileIOConfig` and checks the top-level custom class and constructor signature. Later session
+   `FileIOConfig` and eagerly validates both the top-level custom class and any configured
+   per-scheme custom classes, constructor signatures, and scheme-key casings. Later session
    changes apply to newly planned operations.
-2. Reader factories and write jobs broadcast `FileIOConfig`, and both construct their
-   `RapidsFileIO` lazily on executors rather than serializing a driver-side instance; each write
-   task reuses one `RapidsFileIO` across its output files. `HadoopFileIO` uses the scan's broadcast
-   Hadoop configuration or the writer's prepared job configuration. Delta scans open on-disk
-   deletion vectors through the FileIO selected for the scan.
+2. Parquet and ORC reader factories and write jobs broadcast `FileIOConfig`, and both construct
+   their `RapidsFileIO` lazily on executors rather than serializing a driver-side instance; each
+   write task reuses one `RapidsFileIO` across its output files. `HadoopFileIO` uses the scan's
+   broadcast Hadoop configuration or the writer's prepared job configuration. Delta scans open
+   on-disk deletion vectors through the FileIO selected for the scan.
 3. Each resolver creates its Hadoop fallback with the supplied job configuration. Configured
    scheme delegates are created on first use and shared across concurrent opens. A bad class
    or a failed constructor for an explicit route raises an error naming the selecting key and class.
 
-## Breaking changes and compatibility
+## Breaking changes, compatibility, and limitations
 
 - **Existing jobs and files.** With `spark.sql.rapids.fileio.impl` unset, jobs use
   `HadoopFileIO` with their existing Hadoop settings and credentials. They can upgrade without
@@ -103,6 +105,11 @@ also accepts the full class name `com.nvidia.spark.rapids.fileio.ResolvingRapids
   internals must pass `Broadcast[FileIOConfig]` to the `GpuWriteJobDescription` constructor or
   replace `RapidsDeletionVectorStore.createInstance(fileIO)` with
   `new RapidsDeletionVectorStore(fileIO)`, as applicable.
+- **Non-FileIO formats (CSV, JSON, Avro, Hive delimited text).** GPU CSV, JSON, and Hive
+  delimited text scans delegate reading to Spark's `HadoopFileLinesReader` (`LineRecordReader`),
+  and GPU Avro scans open Hadoop `FSDataInputStream` directly. None of these readers use
+  `RapidsFileIO`, so `spark.sql.rapids.fileio.impl` does not apply to them and they continue to
+  use the job's Hadoop `FileSystem` configuration.
 - **Spark filesystem operations.** Spark handles path discovery, schema inference, and output
   commits. Its filesystem and committer must recognize the job's locations even when RAPIDS
   opens the data through a custom client.
