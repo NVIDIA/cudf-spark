@@ -16,7 +16,7 @@
 
 /*** spark-rapids-shim-json-lines
 {"spark":["411","420"],"carryForward":"sameMinor"}
-{"spark":["500"],"carryForward":"all"}
+{"spark":["500"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.execution.datasources.parquet;
 
