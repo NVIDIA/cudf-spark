@@ -83,12 +83,11 @@ also accepts the full class name `com.nvidia.spark.rapids.fileio.ResolvingRapids
 1. When the driver plans a scan or prepares a write, it captures the session settings in
    `FileIOConfig` and checks the top-level custom class and constructor signature. Later session
    changes apply to newly planned operations.
-2. Reader factories broadcast `FileIOConfig`, and write jobs serialize `FileIOConfig` in
-   `GpuWriteJobDescription`. Both construct their `RapidsFileIO` lazily on executors rather than
-   serializing a driver-side instance; each write task reuses one `RapidsFileIO` across its output
-   files. `HadoopFileIO` uses the scan's broadcast Hadoop configuration or the writer's prepared
-   job configuration. Delta scans open on-disk deletion vectors through the FileIO selected for
-   the scan.
+2. Reader factories and write jobs broadcast `FileIOConfig`, and both construct their
+   `RapidsFileIO` lazily on executors rather than serializing a driver-side instance; each write
+   task reuses one `RapidsFileIO` across its output files. `HadoopFileIO` uses the scan's broadcast
+   Hadoop configuration or the writer's prepared job configuration. Delta scans open on-disk
+   deletion vectors through the FileIO selected for the scan.
 3. Each resolver creates its Hadoop fallback with the supplied job configuration. Configured
    scheme delegates are created on first use and shared across concurrent opens. A bad class
    or a failed constructor for an explicit route raises an error naming the selecting key and class.
@@ -101,9 +100,9 @@ also accepts the full class name `com.nvidia.spark.rapids.fileio.ResolvingRapids
   will now load the named class.
 - **Extension code.** The `RapidsFileIO` methods keep their signatures. Custom classes need the
   public `Map` constructor to opt into configuration-based loading. Direct callers of plugin
-  internals must pass `FileIOConfig` to the `GpuWriteJobDescription` constructor or replace
-  `RapidsDeletionVectorStore.createInstance(fileIO)` with `new RapidsDeletionVectorStore(fileIO)`,
-  as applicable.
+  internals must pass `Broadcast[FileIOConfig]` to the `GpuWriteJobDescription` constructor or
+  replace `RapidsDeletionVectorStore.createInstance(fileIO)` with
+  `new RapidsDeletionVectorStore(fileIO)`, as applicable.
 - **Spark filesystem operations.** Spark handles path discovery, schema inference, and output
   commits. Its filesystem and committer must recognize the job's locations even when RAPIDS
   opens the data through a custom client.
