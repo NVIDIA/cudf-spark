@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.iceberg.parquet
 
-import java.util.{Collections, List => JList, Set => JSet}
+import java.util.{Collections, List => JList}
 import java.util.function.{BiPredicate, Function => JFunction, IntPredicate}
 
 import scala.collection.JavaConverters._
@@ -30,7 +30,7 @@ import org.apache.iceberg.parquet.{ParquetBloomRowGroupFilter, ParquetDictionary
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPageReadStore
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{BloomFilterReader, ParquetFileReader}
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnPath}
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.BlockMetaData
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType
 
 /** Compatibility implementations used by Iceberg shims before 1.12. */
@@ -81,8 +81,7 @@ object ParquetReadUtils {
             case _ =>
           }
         }
-      }, GpuParquetBloomFilterReader.factory(inputFile,
-        filterColumns(requiredSchema, fileSchema, filter, caseSensitive)))
+      }, GpuParquetBloomFilterReader.factory(inputFile))
   }
 
   // The caller owns dictionary lifetime: older Parquet stores have no close method.
@@ -113,16 +112,6 @@ object ParquetReadUtils {
       }
       shouldRead
     }
-  }
-
-  def filterColumns(requiredSchema: Schema, fileSchema: MessageType,
-      filter: Expression, caseSensitive: Boolean): JSet[ColumnPath] = {
-    val ids = Binder.boundReferences(requiredSchema.asStruct(),
-      Collections.singletonList(filter), caseSensitive)
-    fileSchema.getPaths.asScala.filter { path =>
-      val id = fileSchema.getType(path: _*).getId
-      id != null && ids.contains(id.intValue())
-    }.map(path => ColumnPath.get(path: _*)).toSet.asJava
   }
 
   private[iceberg] def hasMissingDefaultFilter(

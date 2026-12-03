@@ -16,35 +16,32 @@
 
 package com.nvidia.spark.rapids.iceberg.parquet;
 
+import java.io.Closeable;
+import java.io.EOFException;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Collections;
 
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
+import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream;
 import com.nvidia.spark.rapids.parquet.ParquetFooterUtils;
 
-/** Reads bounded batches of metadata ranges through PerfIO. */
-final class GpuParquetRangeReader {
-  static final int MAX_BATCH_BYTES = 8 * 1024 * 1024;
-  static final int MAX_BATCH_RANGES = 32;
+/** Reads validated metadata byte ranges through PerfIO or a reused fallback stream. */
+final class GpuParquetRangeReader implements Closeable {
   private final IcebergInputFile inputFile;
+  private final boolean reuseStream;
   private boolean fileLengthLoaded;
   private long fileLength;
+  private SeekableInputStream stream;
 
   GpuParquetRangeReader(IcebergInputFile inputFile) {
-    this.inputFile = inputFile;
+    this(inputFile, false);
   }
 
-  static final class Range {
-    final long offset;
-    final int length;
-
-    Range(long offset, int length) {
-      this.offset = offset;
-      this.length = length;
-    }
+  GpuParquetRangeReader(IcebergInputFile inputFile, boolean reuseStream) {
+    this.inputFile = inputFile;
+    this.reuseStream = reuseStream;
   }
 
   long getFileLength() throws IOException {
@@ -64,38 +61,45 @@ final class GpuParquetRangeReader {
     return offset + length;
   }
 
-  List<byte[]> readRanges(List<Range> ranges) throws IOException {
-    List<byte[]> result = new ArrayList<>(ranges.size());
-    int first = 0;
-    while (first < ranges.size()) {
-      long size = 0;
-      int limit = first;
-      while (limit < ranges.size() && limit - first < MAX_BATCH_RANGES) {
-        Range range = ranges.get(limit);
-        if (size != 0 && size + range.length > MAX_BATCH_BYTES) {
-          break;
-        }
-        size += range.length;
-        ++limit;
-      }
-      try (HostMemoryBuffer output = HostMemoryBuffer.allocate(size)) {
-        long destination = 0;
-        List<CopyRange> copies = new ArrayList<>(limit - first);
-        for (int i = first; i < limit; ++i) {
-          Range range = ranges.get(i);
-          rangeEnd(range.offset, range.length);
-          copies.add(new CopyRange(range.offset, range.length, destination));
-          destination += range.length;
-        }
-        inputFile.readVectored(output, copies);
-        for (CopyRange copy : copies) {
-          result.add(ParquetFooterUtils.readBytesFromBuffer(
-              output, copy.getOutputOffset(), (int) copy.getLength()));
-        }
-      }
-      first = limit;
+  byte[] readRange(long offset, int length) throws IOException {
+    rangeEnd(offset, length);
+    if (reuseStream && inputFile.getClass() == IcebergInputFile.class) {
+      return readFromStream(offset, length);
     }
-    return result;
+    try (HostMemoryBuffer output = HostMemoryBuffer.allocate(length)) {
+      inputFile.readVectored(output, Collections.singletonList(new CopyRange(offset, length, 0)));
+      return ParquetFooterUtils.readBytesFromBuffer(output, 0, length);
+    }
   }
 
+  private byte[] readFromStream(long offset, int length) throws IOException {
+    if (stream == null) {
+      stream = inputFile.open();
+    }
+    if (stream.getPos() != offset) {
+      stream.seek(offset);
+    }
+    byte[] bytes = new byte[length];
+    int total = 0;
+    while (total < length) {
+      int read = stream.read(bytes, total, length - total);
+      if (read < 0) {
+        throw new EOFException("Unexpected end of stream at " + (offset + total));
+      }
+      if (read == 0) {
+        throw new IOException("No progress reading stream at " + (offset + total));
+      }
+      total += read;
+    }
+    return bytes;
+  }
+
+  @Override
+  public void close() throws IOException {
+    if (stream != null) {
+      SeekableInputStream toClose = stream;
+      stream = null;
+      toClose.close();
+    }
+  }
 }

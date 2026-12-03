@@ -35,6 +35,7 @@ import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream
 import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.iceberg.Schema
 import org.apache.iceberg.io.{InputFile, SeekableInputStream => IcebergSeekableInputStream}
+import org.apache.iceberg.shaded.org.apache.parquet.bytes.BytesInput
 import org.apache.iceberg.shaded.org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.iceberg.shaded.org.apache.parquet.format.{FileMetaData => FormatFileMetaData, Util}
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
@@ -68,6 +69,12 @@ abstract class ParquetMetadataReadSuiteBase
     } finally {
       super.afterAll()
     }
+  }
+
+  protected def readBytes(input: BytesInput): Array[Byte] = {
+    val out = new ByteArrayOutputStream(Math.toIntExact(input.size()))
+    input.writeAllTo(out)
+    out.toByteArray
   }
 
   protected def parquetBytes: Array[Byte] =
