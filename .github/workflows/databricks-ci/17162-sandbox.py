@@ -3,6 +3,7 @@
 
 """One reviewed AWS2 diagnostic. A lost create response never authorizes another create."""
 
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ CONTROL = "8cbed59fe8afa7000ce0574afbf8a1b5eac05c23"
 REPO = "NVIDIA/cudf-spark"
 BRANCH = "pull-request/17162"
 WORKFLOW = ".github/workflows/17162-validation-aws2.yml"
+CELL_STEP = "One AWS2 build, targeted GPU test and negative control"
 CASE = "range" + "_test.py::test_simple_" + "range"
 NODE = "g4dn.4xlarge"
 
@@ -35,11 +37,11 @@ def gate():
     require(e["GITHUB_REPOSITORY"] == REPO and e["GITHUB_REF"] == ref and
             e["GITHUB_WORKFLOW_REF"] == f"{REPO}/{WORKFLOW}@{ref}" and
             e["GITHUB_EVENT_NAME"] == "push" and e["GITHUB_ACTOR"] == "copy-pr-bot[bot]" and
-            e["GITHUB_RUN_ATTEMPT"] == "1" and e["GITHUB_RUN_ID"] == e["APPROVED_RUN"] and
+            e["GITHUB_RUN_ID"] == e["APPROVED_RUN"] and
             re.fullmatch(r"[1-9][0-9]*", e["APPROVED_RUN"]) and
             re.fullmatch("[0-9a-f]{40}", e["APPROVED_MERGE"]) and
             re.fullmatch("[0-9a-f]{40}", e["GITHUB_SHA"]) and e["GITHUB_WORKFLOW_SHA"] == e["GITHUB_SHA"],
-            "Not the independently approved first bot push for PR 17162")
+            "Not the independently approved bot push for PR 17162")
 
 
 def verify():
@@ -60,18 +62,50 @@ def verify():
     print(f"Verified PR 17162: base={parents[1]} head={head} tested merge={merge}")
 
 
-def terminal_run():
-    """Allow independent operator recovery only for the exact concluded sandbox run and tested head."""
+def terminal_attempt(rid, attempt, head, get):
+    """Read GitHub's terminal record for exactly this bot push, workflow, head and attempt."""
+    run = get(f"actions/runs/{rid}/attempts/{attempt}")
+    require(run["id"] == int(rid) and run["run_attempt"] == attempt and run["status"] == "completed" and
+            run["conclusion"] and run["path"] == WORKFLOW and run["event"] == "push" and
+            run["repository"]["full_name"] == REPO and run["head_sha"] == head and
+            run["head_repository"]["full_name"] == REPO and run["head_branch"] == BRANCH and
+            run["actor"]["login"] == "copy-pr-bot[bot]", f"Cannot verify terminal sandbox attempt {attempt}")
+    return run
+
+
+def verify_retry(attempt):
+    """Permit another create only if the single allocation step explicitly skipped in every prior attempt."""
+    rid, head = os.environ["APPROVED_RUN"], os.environ["GITHUB_SHA"]
+    deadline = time.monotonic() + 90
+
+    def get(path):
+        """Bound the entire history check without using the sandbox credentials."""
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "Timed out verifying earlier sandbox attempts; refusing retry")
+        return source.api(path, timeout=min(15, remaining))
+
+    for previous in range(1, attempt):
+        run = terminal_attempt(rid, previous, head, get)
+        page = get(f"actions/runs/{rid}/attempts/{previous}/jobs?per_page=100")
+        reason = f"Cannot prove attempt {previous} failed before the AWS2 allocation step; refusing retry"
+        require(run["conclusion"] == "failure" and page["total_count"] == len(page["jobs"]) == 1, reason)
+        job = page["jobs"][0]
+        require(job["run_id"] == int(rid) and job["run_attempt"] == previous and job["head_sha"] == head and
+                job["name"] == "validate" and (job["status"], job["conclusion"]) == ("completed", "failure"), reason)
+        times = [datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ") for t in
+                 (run["run_started_at"], job["started_at"], job["completed_at"], run["updated_at"])]
+        steps = [step for step in job["steps"] if step["name"] == CELL_STEP]
+        require(times == sorted(times) and len(steps) == 1 and
+                (steps[0]["status"], steps[0]["conclusion"]) == ("completed", "skipped"), reason)
+
+
+def terminal_run(attempt):
+    """Bind independent recovery to the specified terminal attempt and the approved merge's tested head."""
     rid, merge = os.environ["APPROVED_RUN"], os.environ["APPROVED_MERGE"]
     require(re.fullmatch(r"[1-9][0-9]*", rid) and re.fullmatch("[0-9a-f]{40}", merge), "Invalid recovery pins")
-    run = source.api(f"actions/runs/{rid}/attempts/1")
     commit = source.api(f"git/commits/{merge}")
-    require(run["id"] == int(rid) and run["run_attempt"] == 1 and run["status"] == "completed" and
-            run["conclusion"] and run["path"] == WORKFLOW and run["event"] == "push" and
-            run["head_repository"]["full_name"] == REPO and run["head_branch"] == BRANCH and
-            run["actor"]["login"] == "copy-pr-bot[bot]" and commit["sha"] == merge and
-            len(commit["parents"]) == 2 and commit["parents"][1]["sha"] == run["head_sha"],
-            "Cannot establish the terminal sandbox run and tested head; refusing recovery")
+    require(commit["sha"] == merge and len(commit["parents"]) == 2, "Cannot verify the approved merge for recovery")
+    terminal_attempt(rid, attempt, commit["parents"][1]["sha"], source.api)
 
 
 def inventory(api, tag):
@@ -95,7 +129,7 @@ def inventory(api, tag):
     raise RuntimeError("Cluster inventory exceeded page limit")
 
 
-def controller_env():
+def controller_env(attempt):
     """Use only the dedicated environment's AWS2 endpoint, expected principal and compute policy."""
     e = os.environ
     fields = {"SANDBOX_HOST": "SANDBOX_17162_HOST", "SANDBOX_CREATOR": "SANDBOX_17162_CREATOR",
@@ -111,7 +145,7 @@ def controller_env():
     token = e["DATABRICKS_SANDBOX_TOKEN"]
     require(token.isascii() and token.isprintable() and token == token.strip(),
             "Invalid AWS2 sandbox setting: DATABRICKS_AWS2_TOKEN")
-    tag = f"pr17162-aws2-{e['APPROVED_RUN']}-1"
+    tag = f"pr17162-aws2-{e['APPROVED_RUN']}-{attempt}"
     return dict(DATABRICKS_HOST=e["SANDBOX_HOST"], DATABRICKS_TOKEN=e["DATABRICKS_SANDBOX_TOKEN"],
                 CI_CREATOR=e["SANDBOX_CREATOR"], CI_REPO=REPO, CI_WORKFLOW=WORKFLOW,
                 WORKSPACE="pr17162-sandbox", NODE_NAME=tag, DB_TYPE="aws2", BUILD_TAG=tag, DB_RUNTIME="17.3",
@@ -231,21 +265,29 @@ def create_intent(path, env):
     return state
 
 
-def main(op):
-    """Needing cleanup is independent of whether the candidate PR or its branch is still open."""
+def main(op, recovery_attempt=None):
+    """Run a workflow step or recover [ATTEMPT] independently of the PR; recovery defaults to attempt 1."""
     if op == "recover":
-        terminal_run()
+        number = "1" if recovery_attempt is None else recovery_attempt
     else:
+        require(recovery_attempt is None, "Only recovery takes an explicit attempt number")
         gate()
+        number = os.environ["GITHUB_RUN_ATTEMPT"]
+    require(re.fullmatch(r"[1-9][0-9]*", number), "Invalid sandbox attempt number")
+    attempt = int(number)
+    if op == "recover":
+        terminal_run(attempt)
     if op == "verify":
+        verify_retry(attempt)
         verify()
         return
-    state = Path(os.environ["RUNNER_TEMP"]) / f"pr17162-aws2-{os.environ['APPROVED_RUN']}.json"
+    suffix = "" if attempt == 1 else f"-{attempt}"
+    state = Path(os.environ["RUNNER_TEMP"]) / f"pr17162-aws2-{os.environ['APPROVED_RUN']}{suffix}.json"
     if op == "cleanup" and not os.path.lexists(state):
         require(state.with_suffix(".ready").is_file(), "No local receipt; reconcile the ownership tag independently")
         print("AWS2 create was not submitted; no cleanup required")
         return
-    env = controller_env()
+    env = controller_env(attempt)
     api = workload.workspace_api(env["DATABRICKS_HOST"], env["DATABRICKS_TOKEN"])
     require(api("GET", "/api/2.0/preview/scim/v2/Me", attributes="userName").get("userName") == env["CI_CREATOR"],
             "Sandbox principal does not match the approved identity")
@@ -276,4 +318,4 @@ if __name__ == "__main__":
     # This private controller uses one sandbox owner tag for create, lookup and cleanup.
     attempts.MANAGER = "cudf-spark-pr17162-validation"
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("Cancelled; reconcile the sandbox ownership tag"))
-    main(sys.argv[1])
+    main(*sys.argv[1:])

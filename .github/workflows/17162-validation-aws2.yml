@@ -15,10 +15,10 @@ jobs:
   validate:
     if: >-
       github.repository == 'NVIDIA/cudf-spark' && github.actor == 'copy-pr-bot[bot]' &&
-      github.run_attempt == 1 && !github.event.deleted && github.event.after == github.sha
+      !github.event.deleted && github.event.after == github.sha
     environment: databricks-validation-17162
     runs-on: ubuntu-latest
-    permissions: {contents: read, pull-requests: read}
+    permissions: {actions: read, contents: read, pull-requests: read}
     timeout-minutes: 165
     env:
       CONTROL: 8cbed59fe8afa7000ce0574afbf8a1b5eac05c23
