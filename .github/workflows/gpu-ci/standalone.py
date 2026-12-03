@@ -10,8 +10,11 @@ import re
 import sys
 import time
 
-# Both files come from the same copy approved by the bot.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "databricks-ci"))
+# All helpers come from the same copy approved by the bot.
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "databricks-ci"))
+from job_receipts import NotVisible, attempt_jobs, passed
 from source import REPO, api, check, verify
 
 
@@ -23,38 +26,28 @@ def check_revision(inputs, pr, rev):
 
 
 def dispatch_marker(parent, deadline):
-    """Read the parent attempt's successful selection; allow brief API lag, never a failed or ambiguous receipt."""
-    run, attempt = parent["id"], parent["run_attempt"]
-    path = f"actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
+    """Verify the latest executed selector, walking back only past proven copies of older successes."""
+    run, current = parent["id"], parent["run_attempt"]
     for delay in (0, 2, 5):
         if time.monotonic() + delay >= deadline:
             break
         if delay:
             time.sleep(delay)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        page = api(path, timeout=remaining)
-        jobs = page["jobs"]
-        check(isinstance(jobs, list) and type(page["total_count"]) is int and len(jobs) == page["total_count"] <= 100,
-              "Incomplete parent jobs while verifying dispatched GPU selection")
-        selectors = [job for job in jobs if job["name"] == "select"]
-        check(len(selectors) <= 1, "Ambiguous parent GPU selector")
-        if not selectors:
+        try:
+            for attempt in range(current, max(0, current - 32), -1):
+                jobs = attempt_jobs(run, attempt, api, deadline=deadline, name="select", head_sha=parent["head_sha"])
+                if not jobs:  # Only timestamp-proven inherited successes were visible in this attempt.
+                    continue
+                check(len(jobs) == 1, "Ambiguous parent GPU selector")
+                passed(jobs[0], f"Parent GPU selector in attempt {attempt}")
+                markers = [step for step in jobs[0]["steps"] if step["name"].startswith("Selected ")]
+                check(len(markers) == 1 and (markers[0]["status"], markers[0]["conclusion"]) == ("completed", "success"),
+                      "Missing or ambiguous successful parent GPU selection; re-run all jobs")
+                return markers[0]["name"]
+            raise ValueError(f"No original GPU selector found within 32 attempts of run {run}; re-run all jobs")
+        except NotVisible:
             continue
-        job = selectors[0]
-        check(type(job["run_id"]) is int and type(job["run_attempt"]) is int
-              and (job["run_id"], job["run_attempt"], job["head_sha"]) == (run, attempt, parent["head_sha"]),
-              "Parent GPU selector identity does not match")
-        state = job["status"], job["conclusion"]
-        if state[0] in ("queued", "in_progress", "pending", "waiting", "requested") and state[1] is None:
-            continue
-        check(state == ("completed", "success"), f"Parent GPU selector did not pass: {state}")
-        markers = [step for step in job["steps"] if step["name"].startswith("Selected ")]
-        check(len(markers) == 1 and (markers[0]["status"], markers[0]["conclusion"]) == ("completed", "success"),
-              "Missing or ambiguous successful parent GPU selection; re-run all jobs")
-        return markers[0]["name"]
-    raise ValueError(f"No completed GPU selector visible for run {run} attempt {attempt}; re-run failed jobs")
+    raise ValueError(f"No completed GPU selector visible for run {run} attempt {current}; re-run failed jobs")
 
 
 def active_copy(number, sha, run_id, attempt, *, worker=False, selected=None):

@@ -29,8 +29,8 @@ def _timestamp(row, key):
     raise ValueError(f"Missing or ambiguous {key} in rerun receipts")
 
 
-def attempt_jobs(run, attempt, api, *, deadline=None):
-    """Return this attempt's jobs, excluding only successes completed before the attempt."""
+def attempt_jobs(run, attempt, api, *, deadline=None, name=None, head_sha=None):
+    """Return actual executions, optionally requiring a visible job with the expected name and head."""
     def get(path):
         """Fetch receipt data without exceeding the remaining verification budget."""
         timeout = 15 if deadline is None else min(15, deadline - time.monotonic())
@@ -48,8 +48,12 @@ def attempt_jobs(run, attempt, api, *, deadline=None):
                    or type(j.get("run_attempt", attempt)) is not int
                    or j.get("run_attempt", attempt) != attempt for j in jobs)):
         raise ValueError(f"Incomplete or mismatched jobs for run {run} attempt {attempt}")
+    if name is not None:
+        jobs = [j for j in jobs if j["name"] == name]
+        if any(j.get("head_sha") != head_sha or j.get("run_attempt") != attempt for j in jobs):
+            raise ValueError(f"Mismatched {name} receipt for run {run} attempt {attempt}")
     if not jobs:
-        raise NotVisible(f"No visible jobs for run {run} attempt {attempt}")
+        raise NotVisible(f"No visible {name or 'jobs'} for run {run} attempt {attempt}")
     def successful(job):
         """Identify completed successes eligible for the rerun timestamp check."""
         return (job.get("status"), job.get("conclusion")) == ("completed", "success")

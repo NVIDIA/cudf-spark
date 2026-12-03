@@ -85,6 +85,7 @@ class ApprovedWorkerTest(unittest.TestCase):
         self.listing = {"workflow_runs": [{"id": 40, "run_attempt": 1, "status": "queued"}]}
         self.marker = dict(name=f"Selected {self.merge} policy 0011 target main", status="completed", conclusion="success")
         self.selector = dict(name="select", run_id=40, run_attempt=2, head_sha=self.head,
+                             started_at="2026-01-02T01:00:01Z", completed_at="2026-01-02T01:00:30Z",
                              status="completed", conclusion="success", steps=[self.marker])
         self.selection_page = {"total_count": 1, "jobs": [self.selector]}
         self.data = {
@@ -92,6 +93,7 @@ class ApprovedWorkerTest(unittest.TestCase):
             f"actions/workflows/gpu-ci.yml/runs?branch={self.branch}&event=push&head_sha={self.head}&per_page=1":
                 self.listing,
             "actions/runs/40": self.parent,
+            "actions/runs/40/attempts/2": dict(id=40, run_attempt=2, run_started_at="2026-01-02T01:00:00Z"),
             "actions/runs/40/attempts/2/jobs?per_page=100": self.selection_page,
             "pulls/8": self.pr, f"git/commits/{self.merge}": self.commit,
         }
@@ -292,6 +294,34 @@ class ApprovedWorkerTest(unittest.TestCase):
                 standalone.validate(self.inputs, "40", "2")
 
     @patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="41", GITHUB_RUN_ATTEMPT="1")
+    def test_dispatched_retry_verifies_original_selection_not_its_copied_steps(self):
+        original = dict(self.selector, run_attempt=1, started_at="2026-01-01T01:00:01Z",
+                        completed_at="2026-01-01T01:00:30Z")
+        self.data["actions/runs/40/attempts/1/jobs?per_page=100"] = {"total_count": 1, "jobs": [original]}
+        for copied_steps in ([], [self.marker]):
+            with (self.subTest(copied_steps=bool(copied_steps)),
+                  patch.dict(self.selector, started_at=original["started_at"], completed_at=original["completed_at"],
+                             steps=copied_steps)):
+                self.assertEqual(standalone.validate(self.inputs, "40", "2"), (self.row, "0011"))
+                for mutation in ({"conclusion": "failure"}, {"head_sha": "d" * 40}, {"steps": []}):
+                    with self.subTest(mutation=mutation), patch.dict(original, mutation), self.assertRaises(ValueError):
+                        standalone.validate(self.inputs, "40", "2")
+        for mutation in ({"conclusion": "failure"}, {"conclusion": "cancelled"}, {"steps": []}):
+            with self.subTest(mutation=mutation), patch.dict(self.selector, mutation), self.assertRaises(ValueError):
+                standalone.validate(self.inputs, "40", "2")
+
+    def test_inherited_selector_does_not_hide_intervening_failure(self):
+        inherited = dict(self.selector, run_attempt=3, steps=[])
+        failed = dict(self.selector, conclusion="failure")
+        with patch.object(standalone, "api", side_effect=[
+            {"total_count": 1, "jobs": [inherited]},
+            dict(id=40, run_attempt=3, run_started_at="2026-01-03T00:00:00Z"),
+            {"total_count": 1, "jobs": [failed]},
+        ]) as get, self.assertRaisesRegex(ValueError, "attempt 2.*failure"):
+            standalone.dispatch_marker(dict(self.parent, run_attempt=3), standalone.time.monotonic() + 30)
+        self.assertEqual(get.call_count, 3)
+
+    @patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="41", GITHUB_RUN_ATTEMPT="1")
     def test_dispatch_rejects_an_unproven_parent_selection(self):
         for record, update in ((self.selection_page, dict(jobs=[], total_count=0)),
                                (self.selection_page, dict(total_count=101)),
@@ -308,11 +338,12 @@ class ApprovedWorkerTest(unittest.TestCase):
 
     def test_only_delayed_parent_receipt_visibility_is_polled(self):
         pending = {**self.selector, "status": "in_progress", "conclusion": None}
-        pages = [{"total_count": 0, "jobs": []}, {"total_count": 1, "jobs": [pending]}, self.selection_page]
+        pages = [{"total_count": 0, "jobs": []}, {"total_count": 1, "jobs": [pending]}, self.selection_page,
+                 self.data["actions/runs/40/attempts/2"]]
         with (patch.object(standalone, "api", side_effect=pages) as get,
               patch.object(standalone.time, "sleep") as sleep):
             self.assertEqual(standalone.dispatch_marker(self.parent, standalone.time.monotonic() + 30), self.marker["name"])
-            self.assertEqual(get.call_count, 3)
+            self.assertEqual(get.call_count, 4)
             self.assertEqual([c.args for c in sleep.call_args_list], [(2,), (5,)])
         failed = {"total_count": 1, "jobs": [{**self.selector, "conclusion": "failure"}]}
         for failure in (PermissionError("HTTP 403"), failed):
