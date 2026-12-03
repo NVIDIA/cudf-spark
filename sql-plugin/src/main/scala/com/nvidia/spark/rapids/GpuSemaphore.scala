@@ -319,7 +319,7 @@ object GpuSemaphore {
 private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
                                       memoryEstimator: GpuStageMemoryEstimator,
                                       bubbleTimerMgr: GpuBubbleTimerManager,
-                                      val taskMetrics: GpuTaskMetrics = GpuTaskMetrics.get)
+                                      val taskMetrics: GpuTaskMetrics)
     extends Logging {
   /**
    * This holds threads that are not on the GPU yet. Most of the time they are
@@ -560,7 +560,8 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
     })
     val taskInfo = tasks.computeIfAbsent(taskAttemptId, _ => {
       onTaskCompletion(context, completeTask)
-      new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr)
+      new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr,
+        GpuTaskMetrics.get(context))
     })
     if (taskInfo.tryAcquire(semaphore, taskAttemptId)) {
       GpuDeviceManager.initializeFromTask()
@@ -581,7 +582,7 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
   def acquireIfNecessary(context: TaskContext): Unit = {
     // Make sure that the thread/task is registered before we try and block
     TaskRegistryTracker.registerThreadForRetry()
-    GpuTaskMetrics.get.semWaitTime {
+    GpuTaskMetrics.get(context).semWaitTime {
       val stageId = context.stageId()
       val stageEstimate = stageEstimators.computeIfAbsent(stageId, _ => {
         new GpuStageMemoryEstimator(stageId,
@@ -591,7 +592,8 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
       val taskAttemptId = context.taskAttemptId()
       val taskInfo = tasks.computeIfAbsent(taskAttemptId, _ => {
         onTaskCompletion(context, completeTask)
-        new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr)
+        new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr,
+          GpuTaskMetrics.get(context))
       })
       taskInfo.blockUntilReady(semaphore)
       GpuDeviceManager.initializeFromTask()
@@ -603,7 +605,7 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
     NvtxRegistry.RELEASE_GPU {
       val taskAttemptId = context.taskAttemptId()
       val taskInfo = tasks.get(taskAttemptId)
-      val metrics = if (taskInfo != null) taskInfo.taskMetrics else GpuTaskMetrics.get
+      val metrics = if (taskInfo != null) taskInfo.taskMetrics else GpuTaskMetrics.get(context)
       metrics.updateRetry(taskAttemptId)
       metrics.updateFootprint(taskAttemptId)
       if (taskInfo != null) {

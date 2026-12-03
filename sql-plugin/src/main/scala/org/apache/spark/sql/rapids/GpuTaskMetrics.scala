@@ -419,7 +419,7 @@ object GpuTaskMetrics extends Logging {
       // avoid double registering the task metrics...
       if (taskLevelMetrics.putIfAbsent(id, metrics) == null) {
         onTaskCompletion(tc, tc =>
-          taskLevelMetrics.remove(tc.taskAttemptId())
+          cleanUpTaskMetrics(tc.taskAttemptId())
         )
       }
     }
@@ -441,8 +441,9 @@ object GpuTaskMetrics extends Logging {
     taskLevelMetrics.remove(taskAttemptId)
   }
 
-  def get: GpuTaskMetrics = {
-    val tc = TaskContext.get()
+  def get: GpuTaskMetrics = get(TaskContext.get())
+
+  def get(tc: TaskContext): GpuTaskMetrics = {
     val metrics = if (tc != null) {
       Option(taskLevelMetrics.get(tc.taskAttemptId()))
     } else {

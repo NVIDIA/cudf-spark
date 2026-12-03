@@ -231,18 +231,19 @@ class GpuSemaphoreSuite extends AnyFunSuite
       // Allocate mock host memory tracked by taskMetrics
       taskMetrics.incHostBytesAllocated(1024L, isPinned = false)
 
-      // Release semaphore to record semaphore holding time
-      GpuSemaphore.releaseIfNecessary(context)
-      assert(taskMetrics.getSemaphoreHoldingTime > 0,
-        "holding time should be recorded on the task's GpuTaskMetrics")
-
       // Simulate GpuTaskMetrics completion callback running first and removing it
-      // from taskLevelMetrics while GpuSemaphore task completion has not yet executed.
+      // from taskLevelMetrics while GpuSemaphore has not yet released or completed.
       GpuTaskMetrics.cleanUpTaskMetrics(taskAttemptId)
 
       // Calling GpuTaskMetrics.get now returns a fresh fallback instance
       assert(GpuTaskMetrics.get ne taskMetrics,
         "GpuTaskMetrics.get after task completion callback should return a fresh fallback instance")
+
+      // Release semaphore after cleanup to verify releaseSemaphore records holding time
+      // on the retained taskMetrics instance
+      GpuSemaphore.releaseIfNecessary(context)
+      assert(taskMetrics.getSemaphoreHoldingTime > 0,
+        "holding time should be recorded on the task's GpuTaskMetrics")
 
       // Prior to task completion, gpuMaxHostMemoryBytes accumulator on taskMetrics
       // is not yet updated
@@ -252,7 +253,8 @@ class GpuSemaphoreSuite extends AnyFunSuite
       // and must update the retained taskMetrics instance, not the throwaway GpuTaskMetrics.get.
       context.markTaskComplete()
 
-      assertResult(1024L)(taskMetrics.getGpuMaxHostMemoryBytes)
+      assert(taskMetrics.getMaxHostBytesAllocated >= 1024L)
+      assertResult(taskMetrics.getMaxHostBytesAllocated)(taskMetrics.getGpuMaxHostMemoryBytes)
     } finally {
       taskMetrics.decHostBytesAllocated(1024L, isPinned = false)
       GpuSemaphore.releaseIfNecessary(context)
