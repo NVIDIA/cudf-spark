@@ -454,8 +454,7 @@ class SourceTest(unittest.TestCase):
         self.posts.assert_not_called()
 
     def test_protected_databricks_jobs_use_github_hosted_runners(self):
-        jobs = (("databricks-ci-cell.yml", "cell"), ("databricks-cleanup.yml", "reconcile"),
-                ("cache.yml", "databricks-dependencies"))
+        jobs = (("databricks-ci-cell.yml", "cell"), ("databricks-cleanup.yml", "reconcile"))
         for filename, job in jobs:
             with self.subTest(job=job):
                 workflow = (source.HERE.parent / filename).read_text()

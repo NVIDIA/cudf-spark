@@ -264,44 +264,27 @@ sys.exit(int(sys.argv[1]))
                 else:
                     self.assertIn("actual-output", snapshot(work, True, result["ok"])["stdout"])
 
-    def test_optional_seed_never_changes_product_exit(self):
-        source = {"revision": "a" * 40, "submodules": dict.fromkeys(workload.SUBMODULES, "b" * 40)}
-        digest = "d" * 64
-        for configured, seed_rc, product_rc, receipt, status in [
-                (digest, 0, 0, "Maven seed: restored 2 released artifact versions (512 bytes)", 2),
-                (digest, 0, 0, "Maven seed unavailable", "cold"),
-                (digest, 17, 42, "", "cold"), ("invalid", 0, 3, "", "disabled")]:
-            with self.subTest(status=status), tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
+    def test_driver_build_preserves_product_exit(self):
+        for product_rc in (0, 42):
+            with self.subTest(product_rc=product_rc), tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
                 home = Path(tmp).resolve()
                 version = home / "version"
                 version.write_text("17.3")
                 work = home / "work"
                 work.mkdir()
                 tree = home / "source"
-                marker = work / "seed-env"
-                plan = dict(phase="build", mode="CI_PART1", reduced=False, runtime="17.3", spark="4.0.0",
-                            source=source, seed=configured)
-                files = {"capture.py": Path(capture_console.__file__).read_text(),
-                         "maven_seed_v2.py": ("import os,sys\nfrom pathlib import Path\n"
-                                              f"assert sys.argv[1:] == ['restore','--sha256','{digest}']\n"
-                                              f"Path({str(marker)!r}).write_text(os.environ['HOME'])\n"
-                                              f"print({receipt!r})\n"
-                                              f"sys.exit({seed_rc})")}
+                files = {"capture.py": Path(capture_console.__file__).read_text()}
                 script = ('test -z "${DATABRICKS_TOKEN:-}${DBFS_CACHE_DIR:-}" || exit 99\n'
                           f'echo "building"; exit {product_rc}')
-                plan["source"] = dict(source, revision=commit_launchers(tree, {"build.sh": script}))
+                source = {"revision": commit_launchers(tree, {"build.sh": script}),
+                          "submodules": dict.fromkeys(workload.SUBMODULES, "b" * 40)}
+                plan = dict(phase="build", mode="CI_PART1", reduced=False, runtime="17.3", spark="4.0.0", source=source)
                 with patch.multiple(driver, HOME=home, SOURCE=tree, DBR_VERSION=version), \
                         patch.object(driver, "checkout"), \
                         patch.dict(os.environ, DATABRICKS_TOKEN="host-only"):
                     result = driver.run_phase(plan, files, work)
-                self.assertEqual((result["exit"], result["seed"]), (product_rc, status))
+                self.assertEqual(result["exit"], product_rc)
                 self.assertIn("building", snapshot(work, True, result["ok"])["stdout"])
-                if status == "disabled":
-                    self.assertFalse(marker.exists())
-                else:
-                    self.assertEqual(marker.read_text(), driver.pwd.getpwuid(os.geteuid()).pw_dir)
-        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("fixture", 180)):
-            self.assertEqual(driver.restore_seed(self.tmp, digest, {}), "cold")
 
     def test_console_bounds_and_unavailable_receipt(self):
         receipt = self.tmp / "console.json"

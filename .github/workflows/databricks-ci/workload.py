@@ -93,8 +93,7 @@ def attempt_env(profile, runtime, spark, part, reduced, directory):
     for key in ("driver", "worker"):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", cfg[key]):
             raise ValueError("Invalid configured node type")
-    digest = os.environ.get("DB_MAVEN_SEED_SHA256", "")
-    return {**cleanup_env(profile), **({"DB_MAVEN_SEED_SHA256": digest} if re.fullmatch("[0-9a-f]{64}", digest) else {}),
+    return {**cleanup_env(profile),
             "DATABRICKS_CLOUD": CLOUD[profile], "DATABRICKS_DRIVER": cfg["driver"],
             "DATABRICKS_WORKER": cfg["worker"], "NUM_WORKERS": "0",
             "DATABRICKS_RUNTIME": runtime + ".x-gpu-ml-scala2.13", "BASE_SPARK_VERSION": spark,
@@ -146,12 +145,6 @@ def run_workload(phase, env, cluster_id, directory, source):
     plan = dict(source=source, runtime=runtime, spark=spark, mode=mode, phase=phase,
                 reduced=options[2] == "true")
     files = {"capture.py": (HERE / "capture_console.py").read_text()}
-    if phase == "build" and re.fullmatch("[0-9a-f]{64}", env.get("DB_MAVEN_SEED_SHA256", "")):
-        try:
-            files["maven_seed_v2.py"] = (DB / "maven_seed_v2.py").read_text()
-            plan["seed"] = env["DB_MAVEN_SEED_SHA256"]
-        except OSError:
-            print("Maven seed helper unavailable; continuing cold", flush=True)
     payload = driver_payload(plan, files)
     call = workspace_api(env["DATABRICKS_HOST"], env["DATABRICKS_TOKEN"])
     outcome = None
@@ -179,11 +172,6 @@ def finish_phase(plan, report, snapshot):
     except (OSError, UnicodeError, ValueError):
         print("Driver console unavailable; preserving phase result", flush=True)
     stage = report.get("stage")
-    if phase == "build" and "seed" in plan:
-        restored = report.get("seed")
-        status = (f"restored {restored} released versions" if type(restored) is int and 0 < restored < 10**9
-                  else "no confirmed restore; normal Maven resolution")
-        print(f"Databricks Maven seed: {status}", flush=True)
     if rc:
         reason = stage if stage in ("runtime", "checkout", "build", "test-inputs", "test", "junit", "readiness") else "driver"
         detail = report.get("detail")

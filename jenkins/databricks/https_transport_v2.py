@@ -91,8 +91,7 @@ def workspace_api(host, token):
             if len(raw) > 1024 * 1024:
                 raise ValueError("Oversized API response")
             if not raw and method == "POST" and path in (
-                    COMMANDS + "/contexts/destroy", CLUSTERS + "/delete", CLUSTERS + "/permanent-delete",
-                    "/api/2.0/dbfs/mkdirs"):
+                    COMMANDS + "/contexts/destroy", CLUSTERS + "/delete", CLUSTERS + "/permanent-delete"):
                 return {}
             response = json.loads(raw)
             if not isinstance(response, dict):

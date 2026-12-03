@@ -17,7 +17,6 @@
 import json
 import os
 from pathlib import Path
-import pwd
 import re
 import subprocess
 import tempfile
@@ -131,23 +130,6 @@ def stage_launchers(revision, phase, work):
                                                           "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": ""})
 
 
-def restore_seed(work, digest, env):
-    """The product needs /home/ubuntu; Maven's default user.home follows the Linux account."""
-    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
-        return "disabled"
-    try:
-        with tempfile.TemporaryFile() as output:
-            result = subprocess.run(["/usr/bin/python3", "-I", str(work / "maven_seed_v2.py"), "restore",
-                                     "--sha256", digest], env=dict(env, HOME=pwd.getpwuid(os.geteuid()).pw_dir),
-                                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL, timeout=180)
-            output.seek(0)
-            match = re.fullmatch(rb"Maven seed: restored ([1-9]\d{0,8}) released artifact versions "
-                                 rb"\([1-9]\d{0,11} bytes\)\n", output.read(256))
-        return int(match[1]) if not result.returncode and match else "cold"
-    except (OSError, KeyError, subprocess.SubprocessError):
-        return "cold"
-
-
 def run_phase(plan, files, work):
     """Run one build or test phase and report its exit code and verification evidence."""
     phase, mode, runtime = plan["phase"], plan["mode"], plan["runtime"]
@@ -156,7 +138,7 @@ def run_phase(plan, files, work):
             or not re.fullmatch(r"\d+\.\d+\.\d+", plan["spark"])):
         raise ValueError("Invalid phase inputs")
     validate_source(plan["source"])
-    rc, counts, ready, stage, seed, detail = 0, None, [], "runtime", "disabled", None
+    rc, counts, ready, stage, detail = 0, None, [], "runtime", None
     try:
         if DBR_VERSION.read_text().strip() != runtime:
             raise ValueError("Unexpected Databricks runtime")
@@ -173,7 +155,6 @@ def run_phase(plan, files, work):
         if phase == "build":
             stage = "checkout"
             checkout(plan["source"], SOURCE)
-            seed = restore_seed(work, plan.get("seed"), env)
             env["MVN_OPT"] = ""
         else:
             stage = "test-inputs"
@@ -214,4 +195,4 @@ def run_phase(plan, files, work):
     except (OSError, ValueError, ET.ParseError) as exc:
         rc = rc or 1
         detail = f"errno {exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else "invalid evidence"
-    return {"ok": rc == 0, "exit": rc, "stage": stage, "junit": counts, "ready": ready, "seed": seed, "detail": detail}
+    return {"ok": rc == 0, "exit": rc, "stage": stage, "junit": counts, "ready": ready, "detail": detail}

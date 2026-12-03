@@ -18,10 +18,5 @@
   GitHub selection, attempt reporting and orphan cleanup belong here.
   The existing build and test scripts select and cache the Maven and Spark
   distributions in `/dbfs/cached_jars`. Do not duplicate their version list.
-- The protected [cache job](../cache.yml) seeds only released third-party POMs
-  and JARs from Central. Drivers verify the digest from trusted main, not DBFS,
-  before copying them into a private Maven repository. Do not seed local
-  installs, repository credentials, JNI/private artifacts or SNAPSHOTs.
-  A manual cache refresh replaces even a same-size damaged workspace seed.
 - Run `python3 -m unittest discover -s .github/workflows/databricks-ci` and
   `python3 -m unittest discover -s jenkins/databricks/tests -p '*test*.py'` from the repo root.

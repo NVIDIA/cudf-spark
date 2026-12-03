@@ -11,6 +11,11 @@ The **GPU CI gate** on the PR covers standalone UT and IT.
 [paths.json](paths.json) separates the CPU helper-test paths from the cluster
 selection rules. The controller reads the cluster rules from trusted `main`.
 
+On the driver, the [build script](../../../jenkins/databricks/build.sh) caches the
+maven distribution and the [test script](../../../jenkins/databricks/test.sh)
+caches the spark distribution in `/dbfs/cached_jars`. Maven resolves project
+dependencies on the driver.
+
 Each cell tries **aws2, aws, then azure3**, at most twice per profile. Only
 classified infrastructure failures can advance, and only after confirmed
 termination and cleanup. Build failures, product-test failures and ambiguous
@@ -29,8 +34,7 @@ reconciliation before retrying it.
 ## Configuration
 
 Provision the protected environment before merging the workflows into `main`.
-The cache publisher runs on qualifying pushes and its daily schedule. Hourly
-cleanup reports an error if it cannot verify a workspace.
+Hourly cleanup reports an error if it cannot verify a workspace.
 
 - Use the `databricks-ci` environment. Allow only the branch rules `main` and
   `release/*`; do not allow tags or copied PR branches. Keep workspace tokens
@@ -49,7 +53,3 @@ cleanup reports an error if it cannot verify a workspace.
 After each phase, the Actions console shows stdout and stderr tails. Failed
 phases also show bounded diagnostic excerpts. No cloud credentials are passed
 to the source under test.
-
-Fresh drivers start with prewarmed third-party Maven dependencies when available.
-A missing or corrupt seed leaves Maven free to download dependencies normally;
-JNI and private SNAPSHOTs are never supplied by this cache.
