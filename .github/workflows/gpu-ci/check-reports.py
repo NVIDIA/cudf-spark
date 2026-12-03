@@ -71,9 +71,11 @@ def main():
                for name, needs_filecache in checks]
     if delta:
         for spark in ("401", "411"):
+            expected = {"org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite"}
+            if spark == "411":
+                expected.add("org.apache.spark.sql.delta.rapids.GpuDeletionVectorWriterSuite")
             results.append(stage(module / "target" / f"spark{spark}" / "surefire-reports",
-                                 destination / f"delta-{spark}",
-                                 expected={"org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite"}))
+                                 destination / f"delta-{spark}", expected=expected))
     if any(results):
         sys.exit(f"Missing or failed GPU unit-test evidence for Spark {shim} ({group})")
 

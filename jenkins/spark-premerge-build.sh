@@ -56,7 +56,9 @@ run_unit_shim() {
 
 run_delta43_shim_tests() {
     local shim=$1 delta=$2
+    local suites=org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite
     if [[ "$shim" == 411 ]]; then
+        suites+=,org.apache.spark.sql.delta.rapids.GpuDeletionVectorWriterSuite
         # Build against Delta 4.3.0 before testing the plugin with Delta 4.3.1.
         env -u SPARK_HOME \
             $MVN -f scala2.13/ -B $MVN_URM_MIRROR -pl tests -am -Dbuildver="$shim" -Pdelta43-tests \
@@ -66,7 +68,7 @@ run_delta43_shim_tests() {
         $MVN -f scala2.13/ -B $MVN_URM_MIRROR -pl tests -Dbuildver="$shim" -Pdelta43-tests \
         -Ddelta.test.version="$delta" test $MVN_BUILD_ARGS -Dpytest.TEST_TAGS='' \
         -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
-        -DwildcardSuites=org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite
+        -DwildcardSuites="$suites"
 }
 
 ci_unit() {
