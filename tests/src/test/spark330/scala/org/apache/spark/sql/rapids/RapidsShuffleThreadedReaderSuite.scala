@@ -25,7 +25,7 @@ import java.nio.ByteBuffer
 import ai.rapids.cudf.{HostColumnVector, HostMemoryBuffer}
 import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuColumnVector, GpuMetric,
   LocalGpuMetric, NoopMetric, RapidsConf, RapidsHostColumnVector, SlicedSerializedColumnVector,
-  SparkSessionHolder}
+  SparkSessionHolder, TestUtils}
 import com.nvidia.spark.rapids.Arm.withResource
 import org.mockito.ArgumentMatchers.{eq => meq}
 import org.mockito.Mockito.{mock, when}
@@ -38,7 +38,9 @@ import org.apache.spark._
 import org.apache.spark.internal.config
 import org.apache.spark.network.buffer.{ManagedBuffer, NioManagedBuffer}
 import org.apache.spark.serializer.SerializerManager
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase
 import org.apache.spark.sql.rapids.shims.RapidsShuffleThreadedReader
 import org.apache.spark.sql.types.IntegerType
@@ -332,5 +334,43 @@ class RapidsShuffleThreadedReaderSuite
     }
 
     assert(metrics("dataSize").value == 128)
+  }
+
+  // With 0 writer threads, Spark's writer writes the shuffle. Above 200 partitions it merges a
+  // map task's spills partition by partition, and under IO encryption each empty partition then
+  // becomes a 16-byte block that holds no batch. Only Spark's reader reads such a block as empty.
+  Seq[(String, Seq[(String, String)], SparkSession => Unit)](
+    ("beside blocks with batches",
+      Seq(config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD.key -> "50",
+        RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "400000"),
+      spark => {
+        val ids = spark.range(0, 400000, 1, 2).filter(col("id") < 200100).repartition(400)
+          .collect().map(_.longValue)
+        assertResult(200100)(ids.length)
+        assertResult(200100L * 200099L / 2)(ids.sum)
+      }),
+    ("in every block of a reducer",
+      Seq(config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD.key -> "1"),
+      spark => assertResult(200000L)(
+        spark.range(0, 200000, 1, 4).repartition(400, col("id") % 3).count()))
+  ).foreach { case (blocks, settings, query) =>
+    test(s"a shuffle that Spark's writer wrote reads empty partitions $blocks") {
+      val conf = new SparkConf()
+        .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
+        .set(RapidsConf.SHUFFLE_MANAGER_MODE.key,
+          RapidsConf.RapidsShuffleManagerMode.MULTITHREADED.toString)
+        .set(RapidsConf.SHUFFLE_MULTITHREADED_WRITER_THREADS.key, "0")
+        .set(RapidsConf.SHUFFLE_MULTITHREADED_READER_THREADS.key, "2")
+        .set(config.IO_ENCRYPTION_ENABLED.key, "true")
+        .set("spark.sql.adaptive.enabled", "false")
+        .setAll(settings)
+      TestUtils.withGpuSparkSession(conf) { spark =>
+        assert(GpuShuffleEnv.isRapidsShuffleAvailable(new RapidsConf(spark.sparkContext.getConf)))
+        implicit val signaler: Signaler = ThreadSignaler
+        failAfter(Span(120, Seconds)) {
+          query(spark)
+        }
+      }
+    }
   }
 }

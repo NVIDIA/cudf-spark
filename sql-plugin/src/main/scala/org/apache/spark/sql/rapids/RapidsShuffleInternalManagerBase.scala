@@ -1274,6 +1274,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     private val serializerInstance = serializer.newInstance()
     private val limiter = new BytesInFlightLimiter(maxBytesInFlight)
 
+    // Only the threaded writer's blocks reach this reader, as getReaderImpl makes sure.
     // Every serializer writes a header for each batch or throws. One that wrote nothing would
     // still leave the codec's frame when shuffle compression is on, so its map task would succeed
     // with a non-empty block that holds no batch. Reading on would hang or drop that batch's rows.
@@ -2141,8 +2142,12 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
         //   would need to be made to deal with missing metrics, for example, for a regular
         //   Exchange node.
         baseHandle.dependency match {
+          // Read only what the threaded writer wrote. With 0 writer threads Spark's writer wrote
+          // the shuffle, and it can leave an empty partition as a non-empty block that holds no
+          // batch, which only Spark's reader reads as empty.
           case gpuDep: GpuShuffleDependency[K, C, C]
-              if gpuDep.useMultiThreadedShuffle && !gpuDep.checksumFallback =>
+              if gpuDep.useMultiThreadedShuffle && !gpuDep.checksumFallback &&
+                rapidsConf.shuffleMultiThreadedWriterThreads > 0 =>
             // We want to use batch fetch in the non-push shuffle case. Spark
             // checks for a config to see if batch fetch is enabled (this check), and
             // it also checks when getting (potentially merged) map status from
