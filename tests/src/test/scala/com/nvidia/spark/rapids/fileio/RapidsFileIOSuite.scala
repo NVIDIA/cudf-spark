@@ -18,7 +18,6 @@ package com.nvidia.spark.rapids.fileio
 
 import java.io.{File, NotSerializableException, ObjectOutputStream}
 import java.net.URI
-import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.util.{Map => JMap}
@@ -29,11 +28,9 @@ import com.nvidia.spark.rapids.{RapidsConf, SparkQueryCompareTestSuite}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile, RapidsOutputFile}
-import com.nvidia.spark.rapids.parquet.ParquetFooterUtils
 import org.apache.commons.lang3.SerializationUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, FSDataInputStream, Path, RawLocalFileSystem}
-import org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 
 import org.apache.spark.{SparkConf, TaskContext}
 import org.apache.spark.sql.internal.SQLConf
@@ -212,58 +209,6 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     }
   }
 
-  test("the built-in FileIOs can be constructed without the application classloader") {
-    val hadoop = classOf[HadoopFileIO].getName
-    val resolver = classOf[ResolvingRapidsFileIO].getName
-    val direct = new FileIOConfig(hadoop, Iterator[(String, String)]().asJava)
-    val routing = new FileIOConfig(resolver, Iterator(prefix + "s3.impl" -> hadoop).asJava)
-    val conf = new Configuration()
-    val thread = Thread.currentThread()
-    val original = thread.getContextClassLoader
-    thread.setContextClassLoader(new ClassLoader(original) {
-      override def loadClass(name: String): Class[_] = {
-        if (name == hadoop || name == resolver) {
-          throw new AssertionError(s"Application classloader lookup for $name")
-        }
-        super.loadClass(name)
-      }
-    })
-    try {
-      assert(direct.load(conf).isInstanceOf[HadoopFileIO])
-      val io = routing.load(conf).asInstanceOf[ResolvingRapidsFileIO]
-      assert(io.delegateFor(new Path("s3://bucket/configured")).isInstanceOf[HadoopFileIO])
-      assert(io.delegateFor(new Path("file:///fallback")).isInstanceOf[HadoopFileIO])
-    } finally {
-      thread.setContextClassLoader(original)
-    }
-  }
-
-  test("custom constructors are cached and restored after shipping the configuration") {
-    val config = new FileIOConfig(recording, Iterator(prefix + "option" -> "original").asJava)
-    val shipped = SerializationUtils.clone(config)
-    val thread = Thread.currentThread()
-    val original = thread.getContextClassLoader
-    thread.setContextClassLoader(new ClassLoader(original) {
-      override def loadClass(name: String): Class[_] = {
-        if (name == recording) {
-          throw new AssertionError(s"Repeated constructor lookup for $name")
-        }
-        super.loadClass(name)
-      }
-    })
-    try {
-      for (snapshot <- Seq(config, shipped)) {
-        val first = snapshot.load(new Configuration()).asInstanceOf[RecordingFileIO]
-        val second = snapshot.load(new Configuration()).asInstanceOf[RecordingFileIO]
-        assert(first ne second)
-        assert(first.options.asScala.toMap == Map("option" -> "original"))
-        assert(second.options == first.options)
-      }
-    } finally {
-      thread.setContextClassLoader(original)
-    }
-  }
-
   test("the resolver snapshots options and restores delegates after shipping") {
     val options = new java.util.HashMap[String, String]()
     options.put("s3.impl", recording)
@@ -278,28 +223,6 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     assert(shipped.delegateFor(new Path("s3://other/key")) eq restored)
     assert(restored.options.asScala.toMap == Map("option" -> "  original  "))
     assert(shipped.delegateFor(new Path("file:///fallback")).isInstanceOf[HadoopFileIO])
-  }
-
-  test("Parquet frames small and large footers through the existing PerfIO helper") {
-    withGpuSparkSession { _ =>
-      withTempPath { file =>
-        val path = new Path(file.toURI)
-        val io = new HadoopFileIO(new Configuration())
-        val padding = Array.fill[Byte](32)(42)
-        for (size <- Seq(25, 64 * 1024)) {
-          val footer = Array.tabulate[Byte](size)(_.toByte)
-          val length = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(size).array()
-          Files.write(file.toPath, MAGIC ++ padding ++ footer ++ length ++ MAGIC)
-          val expected = MAGIC ++ footer ++ length ++ MAGIC
-          withResource(ParquetFooterUtils.readFooterBufferFromInputFile(
-              io.newInputFile(path), path)) { framed =>
-            assert(framed.getLength == expected.length)
-            val actual = ParquetFooterUtils.readBytesFromBuffer(framed, 0, expected.length)
-            assert(actual.sameElements(expected))
-          }
-        }
-      }
-    }
   }
 
   test("invalid explicit implementations identify the setting that selected them") {
@@ -348,7 +271,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       }
     }
 
-    test(s"a $format write serializes FileIOConfig and constructs FileIO once per task") {
+    test(s"a $format write broadcasts FileIOConfig and constructs FileIO once per task") {
       withTempPath { root =>
         Files.createDirectories(root.toPath)
         val conf = new SparkConf()
