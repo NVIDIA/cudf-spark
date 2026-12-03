@@ -1219,14 +1219,14 @@ object GpuOverrideUtil extends Logging {
   }
 
   def tryOverride(fn: SparkPlan => SparkPlan): SparkPlan => SparkPlan = { plan =>
-    val planOriginal = plan.clone()
     val failOnError = TEST_CONF.get(plan.conf) || !SUPPRESS_PLANNING_FAILURE.get(plan.conf)
+    val fallbackPlan = if (failOnError) None else Some(plan.clone())
     try {
       fn(plan)
     } catch {
-      case NonFatal(t) if !failOnError =>
+      case NonFatal(t) if fallbackPlan.isDefined =>
         logWarning("Failed to apply GPU overrides, falling back on the original plan: " + t, t)
-        planOriginal
+        fallbackPlan.get
       case fatal: Throwable =>
         logError("Encountered an exception applying GPU overrides " + fatal, fatal)
         throw fatal
@@ -1239,11 +1239,13 @@ case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
     extends Rule[SparkPlan] with Logging {
   override def apply(sparkPlan: SparkPlan): SparkPlan =
       GpuOverrideUtil.withActiveSession(sparkSession) {
+    // Exposing a bare exchange at the root is only valid while AQE is preparing a
+    // query stage. Tag the exchanges seen in this rule so transition cleanup can
+    // distinguish that path from final adaptive plan execution. The tag marks query-stage
+    // roots, not GPU decisions, so apply it before `tryOverride` takes its fallback clone:
+    // a suppressed planning failure must not drop it.
+    GpuTransitionOverrides.tagAqeQueryStageExchanges(sparkPlan)
     GpuOverrideUtil.tryOverride { plan =>
-      // Exposing a bare exchange at the root is only valid while AQE is preparing a
-      // query stage. Tag the exchanges seen in this rule so transition cleanup can
-      // distinguish that path from final adaptive plan execution.
-      GpuTransitionOverrides.tagAqeQueryStageExchanges(plan)
       // Note that we disregard the GPU plan returned here and instead rely on side effects of
       // tagging the underlying SparkPlan.
       val converted = GpuOverrides().applyWithContext(plan, Some("AQE Query Stage Prep"))
@@ -1260,11 +1262,14 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
   // gets called once for each query stage (where a query stage is an `Exchange`).
   override def apply(sparkPlan: SparkPlan): SparkPlan =
     GpuOverrideUtil.withActiveSession(sparkSession) {
-      applyWithContext(sparkPlan, None)
+      GpuOverrideUtil.tryOverride { plan =>
+        applyWithContext(plan, None)
+      }(sparkPlan)
     }
 
-  def applyWithContext(sparkPlan: SparkPlan, context: Option[String]): SparkPlan =
-      GpuOverrideUtil.tryOverride { plan =>
+  private[rapids] def applyWithContext(
+      plan: SparkPlan,
+      context: Option[String]): SparkPlan = {
     val conf = new RapidsConf(plan.conf)
     if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
       GpuOverrides.logDuration(conf.shouldExplain,
@@ -1288,7 +1293,7 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
     } else {
       plan
     }
-  }(sparkPlan)
+  }
 
   private def updateForAdaptivePlan(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
     if (plan.conf.adaptiveExecutionEnabled) {

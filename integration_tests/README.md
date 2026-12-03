@@ -378,7 +378,7 @@ individually, so you don't risk running unit tests along with the integration te
 http://www.scalatest.org/user_guide/using_the_scalatest_shell
 
 ```shell
-spark-shell --jars cudf-spark-tests_2.12-26.12.0-SNAPSHOT-tests.jar,cudf-spark-integration-tests_2.12-26.12.0-SNAPSHOT-tests.jar,scalatest_2.12-3.0.5.jar,scalactic_2.12-3.0.5.jar
+spark-shell --jars cudf-spark-tests_2.12-27.02.0-SNAPSHOT-tests.jar,cudf-spark-integration-tests_2.12-27.02.0-SNAPSHOT-tests.jar,scalatest_2.12-3.0.5.jar,scalactic_2.12-3.0.5.jar
 ```
 
 First you import the `scalatest_shell` and tell the tests where they can find the test files you
@@ -401,7 +401,7 @@ If you just want to verify the SQL replacement is working you will need to add t
 assumes CUDA 12 is being used and the Spark distribution is built with Scala 2.12.
 
 ```
-$SPARK_HOME/bin/spark-submit --jars "cudf-spark_2.12-26.12.0-SNAPSHOT-cuda12.jar" ./runtests.py
+$SPARK_HOME/bin/spark-submit --jars "cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar" ./runtests.py
 ```
 
 You don't have to enable the plugin for this to work, the test framework will do that for you.
@@ -634,7 +634,7 @@ To run cudf_udf tests, need following configuration changes:
 As an example, here is the `spark-submit` command with the cudf_udf parameter on CUDA 12:
 
 ```
-$SPARK_HOME/bin/spark-submit --jars "cudf-spark_2.12-26.12.0-SNAPSHOT-cuda12.jar,cudf-spark-tests_2.12-26.12.0-SNAPSHOT.jar" --conf spark.rapids.memory.gpu.allocFraction=0.3 --conf spark.rapids.python.memory.gpu.allocFraction=0.3 --conf spark.rapids.python.concurrentPythonWorkers=2 --py-files "cudf-spark_2.12-26.12.0-SNAPSHOT-cuda12.jar" --conf spark.executorEnv.PYTHONPATH="cudf-spark_2.12-26.12.0-SNAPSHOT-cuda12.jar" ./runtests.py --cudf_udf
+$SPARK_HOME/bin/spark-submit --jars "cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar,cudf-spark-tests_2.12-27.02.0-SNAPSHOT.jar" --conf spark.rapids.memory.gpu.allocFraction=0.3 --conf spark.rapids.python.memory.gpu.allocFraction=0.3 --conf spark.rapids.python.concurrentPythonWorkers=2 --py-files "cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar" --conf spark.executorEnv.PYTHONPATH="cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar" ./runtests.py --cudf_udf
 ```
 
 ### Enabling fuzz tests
@@ -771,14 +771,15 @@ API safety boundary. They need a running catalog server, so they are disabled by
 skipped unless both `--delta_lake` and `--unity_catalog` are passed and `DELTA_UC_URI` names a
 reachable server.
 
-The suites only apply to a narrow, pinned combination: Scala 2.13, Delta Lake 4.2.0 or 4.3.0,
-Unity Catalog 0.6.0, and Spark 4.0.1 or 4.1.1. The 4.2 implementation validates the expected 0.6.0
-`UCSingleCatalog` staging shape and falls back if that shape is not recognized. The 4.3 suite
-verifies that the CPU Delta catalog retains REST staging and commit control, including catalog
-identity, managed location, credentials, and metadata-changing operations. Failed staged writes
-are checked for partial table or Delta commit publication. Catalog staging-record cleanup is out
-of scope: Delta 4.3.0's staged-table abort does not remove those records, and Unity Catalog 0.6.0
-provides no staging-delete REST operation.
+The suites only apply to a narrow, pinned combination: Scala 2.13, Delta Lake 4.2.0 or supported
+4.3 releases (4.3.0, 4.3.1, 4.3.2.x), Unity Catalog 0.6.0, and Spark 4.0.1 or
+4.1.1. The 4.2 implementation validates the expected 0.6.0 `UCSingleCatalog` staging shape and
+falls back if that shape is not recognized. The 4.3 suite verifies that the CPU Delta catalog
+retains REST staging and commit control, including catalog identity, managed location,
+credentials, and metadata-changing operations. Failed staged writes are checked for partial
+table or Delta commit publication. Catalog staging-record cleanup is out of scope: Delta 4.3.0's
+staged-table abort does not remove those records, and Unity Catalog 0.6.0 provides no
+staging-delete REST operation.
 Reads and classic path tables can still use the GPU.
 
 In Delta 4.3.0, dynamic partition overwrite, UPDATE, and MERGE write generated row-tracking
@@ -796,8 +797,8 @@ bucket on local disk, and exports everything the tests need. To run the whole su
   ./integration_tests/run_pyspark_from_build.sh -m unity_catalog --delta_lake --unity_catalog
 ```
 
-The default is Delta 4.2.0. Pass `--delta-version 4.3.0` and select
-`delta_lake_catalog_rest_test.py` to run the REST safety suite.
+The default is Delta 4.2.0. Pass `--delta-version 4.3.0` (or another supported 4.3 release:
+4.3.1 or 4.3.2.x) and select `delta_lake_catalog_rest_test.py` to run the REST safety suite.
 
 To keep one server alive across repeated test runs, start it without a command. It stays in the
 foreground and prints an env file to source from a second terminal:
