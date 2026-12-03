@@ -25,7 +25,7 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuOverrides.wrapExpr
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
-import com.nvidia.spark.rapids.shims.{GpuWindowUtil, ShimExpression}
+import com.nvidia.spark.rapids.shims.{GpuWindowUtil, ShimExpression, TryModeShim}
 import scala.util.{Left, Right}
 
 import org.apache.spark.internal.Logging
@@ -33,7 +33,6 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{TypeCheckFailure, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, CollectList, CollectSet, Count, Max, Min, Sum}
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{AddOverflowChecks, GpuAdd, GpuAnsi, GpuCreateNamedStruct,
   GpuDivide, GpuGreatest, GpuIntegralDivide, GpuLessThanOrEqual, GpuMultiply, GpuRemainder,
   GpuSubtract}
@@ -96,17 +95,20 @@ abstract class GpuWindowExpressionMetaBase(
             // Will also verify that the types are what we expect.
             val lower = getAndCheckRowBoundaryValue(spec.lower)
             val upper = getAndCheckRowBoundaryValue(spec.upper)
-            if (SQLConf.get.ansiEnabled && spec.lower != UnboundedPreceding &&
+            if (spec.lower != UnboundedPreceding &&
                 spec.upper != UnboundedFollowing && lower != upper) {
               windowFunction match {
-                case agg: AggregateExpression if
-                    agg.aggregateFunction.isInstanceOf[Sum] &&
-                    agg.aggregateFunction.children.head.dataType == LongType &&
-                    !isSmallDecimalSumInput(agg.aggregateFunction.children.head) =>
-                  // Spark checks each addition in frame order. A wide rolling sum followed by
-                  // a BIGINT cast misses intermediate overflows cancelled by later values.
-                  willNotWorkOnGpu("ANSI BIGINT SUM over bounded ROWS frames cannot preserve " +
-                    "intermediate overflow checks (cudf-spark issue #17072)")
+                case agg: AggregateExpression =>
+                  agg.aggregateFunction match {
+                    case sum: Sum if TryModeShim.getEvalMode(sum) == GpuEvalMode.ANSI &&
+                        sum.child.dataType == LongType &&
+                        !isSmallDecimalSumInput(sum.child) =>
+                      // Spark checks each addition in frame order. A wide rolling sum followed by
+                      // a BIGINT cast misses intermediate overflows cancelled by later values.
+                      willNotWorkOnGpu("ANSI BIGINT SUM over bounded ROWS frames cannot preserve " +
+                        "intermediate overflow checks (cudf-spark issue #17072)")
+                    case _ =>
+                  }
                 case _ =>
               }
             }

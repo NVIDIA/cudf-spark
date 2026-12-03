@@ -17,6 +17,7 @@
 package com.nvidia.spark.rapids
 
 import org.apache.spark.SparkConf
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.expressions.{Window, WindowSpec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
@@ -44,15 +45,18 @@ class WindowFunctionSuite extends SparkQueryCompareTestSuite {
     .set("spark.sql.ansi.enabled", ansi.toString)
     .set("spark.sql.adaptive.enabled", "false")
 
+  private def isOverflowException(e: Throwable): Boolean =
+    Iterator.iterate(e)(_.getCause).takeWhile(_ != null).exists {
+      case a: ArithmeticException => a.getMessage.toLowerCase.contains("overflow")
+      case _ => false
+    }
+
   for (first <- Seq(Long.MaxValue, Long.MinValue)) {
     val step = if (first > 0) 1L else -1L
     for (withNulls <- Seq(false, true)) {
       testBothCpuGpuExpectedException[Exception](
         s"[Window] ANSI bounded SUM intermediate overflow first=$first nulls=$withNulls",
-        e => Iterator.iterate(e: Throwable)(_.getCause).takeWhile(_ != null).exists {
-          case a: ArithmeticException => a.getMessage.toLowerCase.contains("overflow")
-          case _ => false
-        },
+        isOverflowException,
         boundedSumInput(first, step, -step, withNulls),
         conf = boundedSumConf(ansi = true),
         repart = 0,
@@ -122,6 +126,63 @@ class WindowFunctionSuite extends SparkQueryCompareTestSuite {
     nonExistClasses = "WindowExec") { df =>
     df.select(col("id"), sum("x").over(Window.orderBy("id")
       .rowsBetween(Window.unboundedPreceding, Window.currentRow)).as("s"))
+  }
+
+  testBothCpuGpuExpectedException[Exception](
+    "[Window] analyzed ANSI bounded SUM still falls back after disabling ANSI",
+    isOverflowException,
+    boundedSumInput(Long.MaxValue, 1L, -1L),
+    conf = boundedSumConf(ansi = true),
+    repart = 0,
+    execsAllowedNonGpu = Seq("WindowExec")) { df =>
+    val result = boundedSum(df)
+    result.queryExecution.analyzed
+    df.sparkSession.conf.set("spark.sql.ansi.enabled", "false")
+    if (df.sparkSession.conf.get("spark.rapids.sql.enabled").toBoolean) {
+      ExecutionPlanCaptureCallback.assertDidFallBack(result.queryExecution.executedPlan,
+        "WindowExec")
+    }
+    result
+  }
+
+  testBothCpuGpuExpectedException[Exception](
+    "[Window] analyzed ANSI running SUM honors analyzed mode after disabling ANSI",
+    isOverflowException,
+    boundedSumInput(Long.MaxValue, 1L, -1L),
+    conf = boundedSumConf(ansi = true),
+    repart = 0) { df =>
+    val result = df.select(col("id"), sum("x").over(Window.orderBy("id")
+      .rowsBetween(Window.unboundedPreceding, Window.currentRow)).as("s"))
+    result.queryExecution.analyzed
+    df.sparkSession.conf.set("spark.sql.ansi.enabled", "false")
+    if (df.sparkSession.conf.get("spark.rapids.sql.enabled").toBoolean) {
+      ExecutionPlanCaptureCallback.assertContains(result.queryExecution.executedPlan,
+        "GpuRunningWindowExec")
+      ExecutionPlanCaptureCallback.assertNotContain(result.queryExecution.executedPlan,
+        "WindowExec")
+    }
+    result
+  }
+
+  test("[Window] analyzed non-ANSI bounded SUM stays on GPU after enabling ANSI") {
+    def runQuery(spark: SparkSession, checkGpuPlan: Boolean): Array[Row] = {
+      val result = boundedSum(boundedSumInput(Long.MaxValue, 1L, -1L)(spark))
+      result.queryExecution.analyzed
+      spark.conf.set("spark.sql.ansi.enabled", "true")
+      if (checkGpuPlan) {
+        ExecutionPlanCaptureCallback.assertContains(result.queryExecution.executedPlan,
+          "GpuBatchedBoundedWindowExec")
+        ExecutionPlanCaptureCallback.assertNotContain(result.queryExecution.executedPlan,
+          "WindowExec")
+      }
+      result.collect()
+    }
+
+    val cpuRows = withCpuSparkSession(runQuery(_, checkGpuPlan = false),
+      boundedSumConf(ansi = false))
+    val gpuRows = withGpuSparkSession(runQuery(_, checkGpuPlan = true),
+      boundedSumConf(ansi = false))
+    assertResult(cpuRows.toSeq)(gpuRows.toSeq)
   }
 
   def windowAggregationTester(windowSpec: WindowSpec): DataFrame => DataFrame =
