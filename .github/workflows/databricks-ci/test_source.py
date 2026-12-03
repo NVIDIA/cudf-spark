@@ -731,7 +731,8 @@ class SourceTest(unittest.TestCase):
 
     def test_release_eligibility_uses_configured_floor(self):
         for branch, eligible in ((self.previous_release_branch, False), (self.first_release_branch, True),
-                                 (self.next_release_branch, True), ("main", True), ("topic", False)):
+                                 (self.next_release_branch, True), ("main", True), ("topic", False),
+                                 ("release/99.00", False), ("release/99.13", False)):
             with (self.subTest(branch=branch), patch.dict(self.pr["base"], ref=branch),
                   patch.dict(os.environ, EXPECTED_TARGET=branch)):
                 self.output.unlink(missing_ok=True)

@@ -175,9 +175,10 @@ def eligible_branch(branch, policy):
     """Check whether the target release or main branch and skip policy allow GPU CI."""
     catalog = json.loads(GPU_POLICY.read_text(encoding="utf-8"))
     minimum = catalog.get("minimum_release") if isinstance(catalog, dict) else None
-    check(isinstance(minimum, str) and re.fullmatch(r"[0-9]{2}\.(0[1-9]|1[0-2])", minimum),
+    version_pattern = r"[0-9]{2}\.(?:0[1-9]|1[0-2])"
+    check(isinstance(minimum, str) and re.fullmatch(version_pattern, minimum),
           f"Expected minimum_release in YY.MM format in {GPU_POLICY}")
-    release = re.fullmatch(r"release/([0-9]{2}\.[0-9]{2})", branch)
+    release = re.fullmatch(rf"release/({version_pattern})", branch)
     return policy[0] == "0" and (branch == "main" or bool(release and release[1] >= minimum))
 
 
