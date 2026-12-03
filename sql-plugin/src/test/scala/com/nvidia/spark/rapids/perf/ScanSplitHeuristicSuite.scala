@@ -16,19 +16,22 @@
 
 package com.nvidia.spark.rapids.perf
 
-import java.nio.charset.StandardCharsets
 import java.time.Duration
-import java.util.Collections
+import java.util.{Collections, List => JList}
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.history.{DimValue, MetricStore, MetricStores, Observation, SchemaStatus,
-  Status, SummaryResponse}
+import com.nvidia.spark.history.{DimMatch, DimValue, MetricStore, MetricStores, Observation,
+  Reading, Result, SchemaStatus, Status}
 import com.nvidia.spark.rapids.LocalGpuMetric
-import org.apache.hadoop.fs.Path
+import com.nvidia.spark.rapids.shims.PartitionedFileUtilsShim
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.PartitionReader
+import org.apache.spark.sql.execution.datasources.PartitionedFile
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.LongAccumulator
 
@@ -37,9 +40,21 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
 
   private val GiB = 1024L * 1024 * 1024
   private val MiB = 1024L * 1024
-  private val table = "cat.db.events"
   private val now = 1790000000000L
   private val policy = HistoryPolicy(Duration.ofMillis(100), Duration.ofSeconds(5))
+
+  /** A scan of a table that filters on a date, as it ran on one day. */
+  private val scan = PlanKey(0x1234567890abcdefL, -0x0fedcba098765432L)
+
+  /** The same scan on another day. */
+  private val nextDay = PlanKey(scan.plan, 42L)
+
+  /** Every decision below lists 960 GiB, which is in the size bucket of 2^39. */
+  private val Listed = 960 * GiB
+  private val Bucket = 39L
+
+  private def sized(key: PlanKey, bucket: Long = Bucket): ScanHistoryKey =
+    ScanHistoryKey(key, bucket)
 
   private def heuristic(store: MetricStore, enabled: Boolean = true): ScanSplitHeuristic = {
     val h = new ScanSplitHeuristic(() => store)
@@ -56,27 +71,40 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
   private val Limits = ScanSplitLimits(64 * MiB, 4 * GiB, Duration.ofDays(7))
 
   /** Decides the file-source split for `key` over 960 GiB on 96 slots, 1 GiB batches. */
-  private def decide(h: ScanSplitHeuristic, key: String = table, nowMs: Long = now): Long =
-    h.fileSourceSplit(Some(key), Static,
-      name => ScanContext(name, 960 * GiB, GiB, 96L, Static, Limits), nowMs)
+  private def decide(
+      h: ScanSplitHeuristic,
+      key: PlanKey = scan,
+      nowMs: Long = now,
+      limits: ScanSplitLimits = Limits): Long =
+    h.fileSourceSplit(Some(key), Static, Listed,
+      hk => ScanContext(hk, Listed, GiB, 96L, Static, limits), nowMs)
 
-  private def observation(key: String, value: Double, atMs: Long): Observation =
-    new Observation(ScanExpansionRatio.metric,
-      Collections.singletonMap(ScanExpansionRatio.dimension, DimValue.of(key)), value, atMs)
+  private def observation(key: ScanHistoryKey, value: Double, atMs: Long): Observation =
+    new Observation(ScanExpansionRatio.metric, key.dimensions.asJava, value, atMs)
 
-  /** A store that already holds `values` for `table`, recorded at the given times. */
-  private def storeWith(values: (Double, Long)*): FakeMetricStore = {
+  /** A store that already holds these readings, each recorded a second ago. */
+  private def storeHolding(readings: (ScanHistoryKey, Double)*): FakeMetricStore = {
     val store = new FakeMetricStore
     store.declare(Collections.singletonList(ScanExpansionRatio.schema), Duration.ofSeconds(1))
-    values.foreach { case (v, at) => store.record(observation(table, v, at)) }
+    readings.foreach { case (key, v) => store.record(observation(key, v, now - 1000)) }
     store.declareCalls.clear()
     store.offered.clear()
     store
   }
 
-  /** A one-split scan of `table` whose split decoded `decoded` of its `listed` bytes. */
+  /** A store that already holds `values` for `scan`, recorded at the given times. */
+  private def storeWith(values: (Double, Long)*): FakeMetricStore = {
+    val store = new FakeMetricStore
+    store.declare(Collections.singletonList(ScanExpansionRatio.schema), Duration.ofSeconds(1))
+    values.foreach { case (v, at) => store.record(observation(sized(scan), v, at)) }
+    store.declareCalls.clear()
+    store.offered.clear()
+    store
+  }
+
+  /** A one-split scan of `scan` whose split decoded `decoded` of its `listed` bytes. */
   private def scanContext(decoded: Long, listed: Long = 100 * MiB): ScanContext =
-    ScanContext.forObservation(table, 1, () => ReadTotals(decoded, listed, 1L))
+    ScanContext.forObservation(sized(scan), 1, () => ReadTotals(decoded, listed, 1L))
 
   test("the metric's id and name are permanent, and are in the catalog the plugin supplies") {
     // Stored observations are keyed by the id, so changing either value is a breaking change.
@@ -88,29 +116,53 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     assert(!entry.get.retired())
   }
 
-  test("decides from the table's last reading") {
+  test("the metric's dimensions are the plan, the literals and the size: floor(log2 bytes)") {
+    assert(ScanExpansionRatio.dimensions.map(d => d.name() -> d.kind()) == Seq(
+      "plan" -> DimValue.Kind.LONG,
+      "literals" -> DimValue.Kind.LONG,
+      "size" -> DimValue.Kind.LONG))
+    def bucket(bytes: Long): Option[Long] = ScanHistoryKey.of(scan, bytes).map(_.size)
+    assert(bucket(0L).isEmpty && bucket(-5L).isEmpty)
+    assert(Seq(1L, 3L, GiB - 1, GiB, Long.MaxValue).map(bucket) ==
+      Seq(0L, 1L, 29L, 30L, 62L).map(Some(_)))
+  }
+
+  private def oneOf(buckets: Long*): DimMatch =
+    DimMatch.in(buckets.map(b => DimValue.of(b)).asJava)
+
+  test("three queries, closest first: exact, near, related") {
+    val plan = "plan" -> DimMatch.equalTo(DimValue.of(scan.plan))
+    val literals = "literals" -> DimMatch.equalTo(DimValue.of(scan.literals))
+    assert(sized(scan).queries == Seq(
+      Map(plan, literals, "size" -> oneOf(Bucket)),
+      Map(plan, literals, "size" -> oneOf(Bucket - 1, Bucket + 1)),
+      Map(plan, "size" -> oneOf(Bucket - 1, Bucket, Bucket + 1))))
+    // There is no bucket below 0.
+    assert(sized(scan, 0L).queries.map(_("size")) == Seq(oneOf(0L), oneOf(1L), oneOf(0L, 1L)))
+  }
+
+  test("decides from a reading of the same scan") {
     val store = storeWith(4.0 -> (now - 1000))
     assert(decide(heuristic(store)) == 256 * MiB)
   }
 
-  test("summary request: table bound, window [now - 7 days, now + 1), limit 1") {
+  test("the lookup carries the scan's queries, the newest reading each, over the planning window") {
     val store = storeWith(4.0 -> (now - 1000))
     decide(heuristic(store))
-    assert(store.summarizeCalls.size == 1)
-    val (request, timeout) = store.summarizeCalls.head
-    assert(request.metric() == ScanExpansionRatio.metric)
-    assert(request.bound() == Collections.singletonMap("table", DimValue.of(table)))
-    // The window is the configured maximum age, 7 days by default.
-    assert(request.fromMs() == now - Duration.ofDays(7).toMillis)
-    assert(request.toMs() == now + 1)
-    assert(request.limit() == 1)
-    assert(timeout == policy.planningTimeout)
+    assert(store.lookupCalls.map(_._1.where().asScala) == sized(scan).queries)
+    store.lookupCalls.foreach { case (query, timeout) =>
+      assert(timeout == policy.planningTimeout)
+      assert(query.metric() == ScanExpansionRatio.metric)
+      // The window is the configured maximum age, 7 days by default.
+      assert(query.fromMs() == now - Duration.ofDays(7).toMillis)
+      assert(query.toMs() == now + 1)
+      assert(query.limit() == 1)
+    }
   }
 
   /** Like `decide`, with the configured maximum age of a reading. */
   private def decideWithin(h: ScanSplitHeuristic, maxAge: Duration): Long =
-    h.fileSourceSplit(Some(table), Static,
-      name => ScanContext(name, 960 * GiB, GiB, 96L, Static, Limits.copy(maxAge = maxAge)), now)
+    decide(h, limits = Limits.copy(maxAge = maxAge))
 
   test("a reading older than the planning age is ignored unless the age is raised") {
     val store = storeWith(4.0 -> (now - Duration.ofDays(9).toMillis))
@@ -125,9 +177,9 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
   test("the configured age sets the lookup window and is capped at the store retention") {
     val store = storeWith(4.0 -> (now - Duration.ofDays(20).toMillis))
     assert(decideWithin(heuristic(store), Duration.ofDays(30)) == Static)
-    assert(store.summarizeCalls.last._1.fromMs() == now - Duration.ofDays(14).toMillis)
+    assert(store.lookupCalls.last._1.fromMs() == now - Duration.ofDays(14).toMillis)
     decideWithin(heuristic(store), Duration.ofDays(3))
-    assert(store.summarizeCalls.last._1.fromMs() == now - Duration.ofDays(3).toMillis)
+    assert(store.lookupCalls.last._1.fromMs() == now - Duration.ofDays(3).toMillis)
     // Changing the lookup age never changes what is declared.
     assert(store.declareCalls.nonEmpty)
     assert(store.declareCalls.forall(_._1.asScala.forall(
@@ -149,22 +201,52 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     assert(decide(heuristic(store)) == Static)
   }
 
-  test("no history for the table means no decision") {
-    val store = storeWith(4.0 -> (now - 1000))
-    assert(decide(heuristic(store), "cat.db.other") == Static)
+  test("another plan, even by one bit, has no history, whatever its literals") {
+    val store = storeHolding(sized(scan) -> 4.0)
+    val otherPlan = PlanKey(scan.plan ^ 1L, scan.literals)
+    assert(decide(heuristic(store), otherPlan) == Static)
+    assert(decide(heuristic(store), PlanKey(otherPlan.plan, nextDay.literals)) == Static)
     assert(decide(heuristic(new FakeMetricStore)) == Static)
   }
 
-  test("table keys are exact: case differs, history differs") {
+  test("the closest query that finds a reading gives the ratio: its newest reading") {
+    val store = new FakeMetricStore
+    store.declare(Collections.singletonList(ScanExpansionRatio.schema), Duration.ofSeconds(1))
+    // Related only (another day): 2 in the bucket below, and 4, the newest, in the scan's bucket.
+    store.record(observation(sized(nextDay, Bucket - 1), 2.0, now - 3000))
+    store.record(observation(sized(nextDay), 4.0, now - 1000))
+    assert(decide(heuristic(store)) == 256 * MiB)
+    // An older near reading (same literals, the bucket above) is closer.
+    store.record(observation(sized(scan, Bucket + 1), 8.0, now - 5000))
+    assert(decide(heuristic(store)) == 128 * MiB)
+    // An even older exact reading is closer still.
+    store.record(observation(sized(scan), 2.0, now - 9000))
+    assert(decide(heuristic(store)) == 512 * MiB)
+  }
+
+  test("a closer query whose readings are all unusable falls through to the next with one") {
     val store = storeWith(4.0 -> (now - 1000))
-    assert(decide(heuristic(store), table.toUpperCase(java.util.Locale.ROOT)) ==
-      Static)
+    def readings(values: Double*): Result[JList[Reading]] = Result.ok(
+      values.map(v => Reading.of(v, now, Collections.emptyMap[String, DimValue]())).asJava)
+    store.lookupRaw = Some(java.util.Arrays.asList(readings(-1.0, 0.0), readings(), readings(2.0)))
+    assert(decide(heuristic(store)) == 512 * MiB)
+  }
+
+  test("logged filter values follow spark.sql.redaction.string.regex") {
+    val text = "nation literals=MOZAMBIQUE"
+    val conf = new SQLConf
+    conf.setConfString("spark.sql.redaction.string.regex", "MOZ\\w+")
+    SQLConf.withExistingConf(conf) {
+      val redacted = TrampolineUtil.redact(text)
+      assert(!redacted.contains("MOZAMBIQUE") && redacted.contains("redacted"), redacted)
+    }
+    SQLConf.withExistingConf(new SQLConf)(assert(TrampolineUtil.redact(text) == text))
   }
 
   test("disabled heuristic never touches the store") {
     val store = storeWith(4.0 -> (now - 1000))
     assert(decide(heuristic(store, enabled = false)) == Static)
-    assert(store.declareCalls.isEmpty && store.summarizeCalls.isEmpty)
+    assert(store.declareCalls.isEmpty && store.lookupCalls.isEmpty)
   }
 
   test("built-in no-op store: no decision, one log line") {
@@ -186,7 +268,7 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
       assert(decide(h) == Static, code)
       h.recordAll(scanContext(decoded = 400 * MiB))
       assert(store.declareCalls.size == 1, s"$code: declared once and cached")
-      assert(store.summarizeCalls.isEmpty, code)
+      assert(store.lookupCalls.isEmpty, code)
       assert(store.offered.isEmpty, code)
       assert(h.historyOf.reportedReasons == Set(s"declare-$code"))
     }
@@ -200,11 +282,11 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     assert(h.historyOf.reportedReasons == Set("declare-ACCEPTED"))
   }
 
-  test("summarize errors and timeouts: no decision, one log line per code") {
+  test("lookup errors and timeouts: no decision, one log line per code") {
     Seq(Status.Code.NOT_DECLARED, Status.Code.INVALID_REQUEST, Status.Code.DEADLINE_EXCEEDED,
         Status.Code.UNAVAILABLE, Status.Code.DENIED).foreach { code =>
       val store = storeWith(4.0 -> (now - 1000))
-      store.summarizeError = Some(Status.of(code, "injected"))
+      store.lookupError = Some(Status.of(code, "injected"))
       val h = heuristic(store)
       assert(decide(h) == Static, code)
       assert(decide(h) == Static, code)
@@ -212,90 +294,37 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     }
   }
 
-  test("malformed or failing summarize: no decision") {
-    val malformed = Seq(
-      FakeMetricStore.emptyResponses,
-      java.util.Arrays.asList(SummaryResponse.ok(null), SummaryResponse.ok(null)),
+  test("malformed or failing lookup: no decision") {
+    type Readings = java.util.List[Reading]
+    val ok: Result[Readings] = Result.ok(Collections.emptyList[Reading]())
+    val malformed: Seq[java.util.List[Result[Readings]]] = Seq(
+      Collections.emptyList[Result[Readings]](),
+      // Two results for three queries.
+      java.util.Arrays.asList(ok, ok),
+      // OK, but with no list of readings.
+      java.util.Arrays.asList(ok, Result.ok[Readings](null), ok),
       null)
     malformed.foreach { responses =>
       val store = storeWith(4.0 -> (now - 1000))
-      store.summarizeRaw = Some(responses)
+      store.lookupRaw = Some(responses)
       val h = heuristic(store)
       assert(decide(h) == Static)
       assert(h.historyOf.reportedReasons == Set("lookup-malformed"))
     }
     val store = storeWith(4.0 -> (now - 1000))
-    store.summarizeThrows = Some(new IllegalStateException("boom"))
+    store.lookupThrows = Some(new IllegalStateException("boom"))
     val h = heuristic(store)
     assert(decide(h) == Static)
     assert(h.historyOf.reportedReasons ==
       Set("lookup-java.lang.IllegalStateException"))
   }
 
-  test("malformed table names are not tracked") {
-    val store = storeWith(4.0 -> (now - 1000))
-    val h = heuristic(store)
-    val badUtf16 = "db.\ud800"
-    assert(decide(h, badUtf16) == Static)
-    h.recordAll(scanContext(400 * MiB).copy(table = badUtf16))
-    assert(store.summarizeCalls.isEmpty && store.offered.isEmpty)
-    assert(h.historyOf.reportedReasons == Set("untrackable-key"))
-  }
-
-  test("over-long table names are tracked under their capped key") {
-    val store = new FakeMetricStore
-    val h = heuristic(store)
-    val long = "t" * 300
-    h.recordAll(scanContext(400 * MiB).copy(table = long))
-    assert(store.stored.map(_.dimensions().get("table")) ==
-      Seq(DimValue.of(ScanSplitHeuristic.capped(long))))
-    assert(decide(h, long, store.stored.head.timestampMs() + 1) == 256 * MiB)
-  }
-
-  private def utf8(s: String): Int = s.getBytes(StandardCharsets.UTF_8).length
-
-  test("capped: keys at the cap are kept, longer ones hashed with a readable prefix") {
-    val limit = ScanSplitHeuristic.MAX_KEY_BYTES
-    assert(limit == 253)
-    val atCap = "k" * limit
-    assert(ScanSplitHeuristic.capped(atCap) eq atCap)
-    val long = "cat.db." + "x" * 400
-    val c = ScanSplitHeuristic.capped(long)
-    assert(c == ScanSplitHeuristic.capped(long), "deterministic")
-    assert(utf8(c) == limit)
-    assert(c.matches("cat\\.db\\.x+#[0-9a-f]{16}"))
-    assert(ScanSplitHeuristic.capped(long + "y") != c)
-    // Never cuts a multi-byte character: 2-byte and 4-byte code points.
-    Seq("\u00e9", "\ud83d\ude00").foreach { ch =>
-      val capped = ScanSplitHeuristic.capped(ch * 200)
-      val prefix = capped.substring(0, capped.indexOf('#'))
-      assert(prefix.codePoints().allMatch(_ == ch.codePointAt(0)))
-      assert(utf8(capped) <= limit)
-      assert(DimValue.of(capped) != null)
-    }
-  }
-
-  private def p(s: String): Path = new Path(s)
-
-  test("scanKey: catalog name, else sorted distinct normalized roots") {
-    assert(ScanSplitHeuristic.scanKey(Some(table), fail("roots read")) ==
-      Right(table))
-    val key = ScanSplitHeuristic.scanKey(None,
-      Seq(p("s3a://b/t2/"), p("s3a://user:secret@b/t1"), p("s3a://b/t2")))
-    assert(key == Right("path:s3a://b/t1,s3a://b/t2"))
-    assert(ScanSplitHeuristic.scanKey(None, Seq(p("s3a://b/t1"))) !=
-      ScanSplitHeuristic.scanKey(None, Seq(p("s3a://b/t1"), p("s3a://b/t3"))))
-    val roots = (0 until 20).map(i => p(s"hdfs://nn/warehouse/some/long/table/path/dt=$i"))
-    val capped = ScanSplitHeuristic.scanKey(None, roots).toOption.get
-    assert(capped.startsWith("path:hdfs://nn/warehouse/") && utf8(capped) <= 253)
-  }
-
-  test("scanKey: no usable key without roots; a file list keys on its exact files") {
-    assert(ScanSplitHeuristic.scanKey(None, Nil) == Left("no root paths"))
-    assert(ScanSplitHeuristic.scanKey(None, Seq(p("file:/d/b.parquet"), p("file:/d/a.parquet"))) ==
-      Right("path:file:/d/a.parquet,file:/d/b.parquet"))
-    assert(ScanSplitHeuristic.scanKey(None, Seq(p("file:/d/a.parquet"))) !=
-      ScanSplitHeuristic.scanKey(None, Seq(p("file:/d/a.parquet"), p("file:/d/b.parquet"))))
+  test("a key that cannot be derived is no key, and never an exception") {
+    val key = PlanKey(7L, PlanKey.NONE)
+    assert(ScanSplitHeuristic.derived(Some(key)) == Some(key))
+    assert(ScanSplitHeuristic.derived(None).isEmpty)
+    assert(ScanSplitHeuristic.derived(throw new IllegalStateException("boom")).isEmpty)
+    assert(ScanSplitHeuristic.derived(throw new NoSuchElementException("no part")).isEmpty)
   }
 
   test("observeReader records the split's decoded bytes once the reader is exhausted") {
@@ -321,17 +350,17 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     assert(totals.drain() == ReadTotals(10L, 7L, 1L))
   }
 
-  test("observe records decoded / listed under the table") {
+  test("observe records decoded / listed under the scan's key") {
     val store = new FakeMetricStore
     val h = heuristic(store)
     h.recordAll(scanContext(decoded = 400 * MiB))
     assert(store.stored.size == 1)
     val o = store.stored.head
     assert(o.metric() == ScanExpansionRatio.metric)
-    assert(o.dimensions() == Collections.singletonMap("table", DimValue.of(table)))
+    assert(o.dimensions() == sized(scan).dimensions.asJava)
     assert(o.value() == 4.0)
     // The next decision uses it.
-    assert(decide(h, table, o.timestampMs() + 1) == 256 * MiB)
+    assert(decide(h, scan, o.timestampMs() + 1) == 256 * MiB)
   }
 
   test("ratio of a complete scan: decoded over listed, over all its splits") {
@@ -417,6 +446,70 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     assert(totals.drain() == ReadTotals(5L, 21L, 1L))
   }
 
+  private def file(length: Long): PartitionedFile =
+    PartitionedFileUtilsShim.newPartitionedFile(
+      InternalRow.empty, s"file:/tmp/f-$length", 0L, length)
+
+  /** Reads `rows` rows from a file, each decoding 5 bytes; the rows are 0 until `rows`. */
+  private def reading(metric: LocalGpuMetric)(rows: PartitionedFile => Int)
+    : PartitionedFile => Iterator[Int] =
+    f => Iterator.range(0, rows(f)).map { i =>
+      metric += 5L
+      i
+    }
+
+  test("a per-file read records each file's own length and its decoded bytes at its end") {
+    val metric = new LocalGpuMetric
+    val totals = newTotals()
+    val read = reading(metric)(f => if (f.length == 100L) 2 else 1)
+    val wrapped = ScanSplitHeuristic.observeFileRead(read, Some(totals), metric)
+    // The rows come through unchanged.
+    assert(wrapped(file(100L)).toList == List(0, 1))
+    assert(wrapped(file(40L)).toList == List(0))
+    assert(totals.drain() == ReadTotals(15L, 140L, 2L))
+  }
+
+  test("a file read again is recorded again, for what it read") {
+    val metric = new LocalGpuMetric
+    val totals = newTotals()
+    val wrapped = ScanSplitHeuristic.observeFileRead(reading(metric)(_ => 1), Some(totals), metric)
+    wrapped(file(100L)).toList
+    wrapped(file(100L)).toList
+    assert(totals.drain() == ReadTotals(10L, 200L, 2L))
+  }
+
+  test("a per-file read records nothing for a file that is not read to the end") {
+    val metric = new LocalGpuMetric
+    val totals = newTotals()
+    val wrapped = ScanSplitHeuristic.observeFileRead(reading(metric)(_ => 3), Some(totals), metric)
+    val rows = wrapped(file(100L))
+    assert(rows.next() == 0)
+    assert(totals.drain() == ReadTotals(0L, 0L, 0L))
+  }
+
+  test("a per-file read counts an empty file, and counts a file once however often it is asked") {
+    val metric = new LocalGpuMetric
+    val totals = newTotals()
+    val wrapped = ScanSplitHeuristic.observeFileRead(reading(metric)(_ => 0), Some(totals), metric)
+    val rows = wrapped(file(100L))
+    assert(!rows.hasNext && !rows.hasNext)
+    assert(totals.drain() == ReadTotals(0L, 100L, 1L))
+  }
+
+  test("a per-file read excludes bytes decoded before the file was opened") {
+    val metric = new LocalGpuMetric
+    metric += 100L // an earlier file of the same task
+    val totals = newTotals()
+    val wrapped = ScanSplitHeuristic.observeFileRead(reading(metric)(_ => 2), Some(totals), metric)
+    wrapped(file(100L)).toList
+    assert(totals.drain() == ReadTotals(10L, 100L, 1L))
+  }
+
+  test("with no totals the read function is returned as it is, and the metric is not looked up") {
+    val read: PartitionedFile => Iterator[Int] = _ => Iterator.empty
+    assert(ScanSplitHeuristic.observeFileRead(read, None, fail("the metric was evaluated")) eq read)
+  }
+
   test("totals add up over splits, and draining returns them and leaves nothing") {
     val totals = newTotals()
     totals.add(30L, 20L)
@@ -425,17 +518,19 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
     assert(totals.drain() == ReadTotals(0L, 0L, 0L))
   }
 
-  test("file-source hook: catalog tables only, and only while enabled") {
+  test("file-source hook: scans with a key and listed bytes, and only while enabled") {
     val store = storeWith(4.0 -> (now - 1000))
-    def ctx(name: String): ScanContext = ScanContext(name, 960 * GiB, GiB, 96L, 123L, Limits)
-    val noContext: String => ScanContext = _ => fail("context built without a decision")
+    def ctx(hk: ScanHistoryKey): ScanContext =
+      ScanContext(hk, Listed, GiB, 96L, 123L, Limits)
+    val noContext: ScanHistoryKey => ScanContext = _ => fail("context built without a decision")
     val disabled = heuristic(store, enabled = false)
-    assert(disabled.fileSourceSplit(Some(table), 123L, noContext, now) == 123L)
+    assert(disabled.fileSourceSplit(Some(scan), 123L, Listed, noContext, now) == 123L)
     val h = heuristic(store)
-    assert(h.fileSourceSplit(None, 123L, noContext, now) == 123L)
-    assert(store.summarizeCalls.isEmpty)
-    assert(h.fileSourceSplit(Some(table), 123L, ctx, now) == 256 * MiB)
-    assert(h.fileSourceSplit(Some("cat.db.other"), 123L, ctx, now) == 123L)
+    assert(h.fileSourceSplit(None, 123L, Listed, noContext, now) == 123L)
+    assert(h.fileSourceSplit(Some(scan), 123L, 0L, noContext, now) == 123L, "nothing listed")
+    assert(store.lookupCalls.isEmpty)
+    assert(h.fileSourceSplit(Some(scan), 123L, Listed, ctx, now) == 256 * MiB)
+    assert(h.fileSourceSplit(Some(PlanKey(0L, 0L)), 123L, Listed, ctx, now) == 123L)
   }
 
 }

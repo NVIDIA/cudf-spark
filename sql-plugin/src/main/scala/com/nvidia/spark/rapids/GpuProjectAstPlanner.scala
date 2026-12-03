@@ -257,8 +257,8 @@ private[rapids] object GpuProjectAstPlanner {
           Some(AstJit)
         } else if (enableAst && canUseLegacy(gpu) && !isSimpleArithmetic(gpu)) {
           Some(AstInterpreted)
-        } else if (enableAstJit && gpu.selfSupportsAstJit && gpu.selfIsAstJitOperator &&
-            GpuBatchUtils.isFixedWidth(gpu.dataType) && canHostRegion(gpu, AstJit)) {
+        } else if (enableAstJit && gpu.selfSupportsAstJit && gpu.selfTriggersAstJit &&
+            GpuAstJitExpression.isSupportedDataType(gpu.dataType) && canHostRegion(gpu, AstJit)) {
           Some(AstJit)
         } else if (canHostLegacyRegion(gpu) && !leavesSimpleArithmetic(gpu, _ => false)) {
           Some(AstInterpreted)
@@ -271,7 +271,17 @@ private[rapids] object GpuProjectAstPlanner {
     private def backendWithin(expression: Expression, owner: Backend): Option[Backend] = {
       val child = stripAlias(expression)
       if (owner == AstInterpreted && joinsLegacyRegion(child)) Some(AstInterpreted)
+      else if (owner == AstJit && joinsJitRegion(child)) Some(AstJit)
       else backendOf(child)
+    }
+
+    // An operation that is not worth compiling alone, such as a widening cast, still joins an
+    // enclosing JIT region instead of becoming a tier output.
+    private def joinsJitRegion(node: Expression): Boolean = node match {
+      case gpu: GpuExpression if gpu.deterministic && !isLeaf(gpu) =>
+        gpu.selfSupportsAstJit && !gpu.selfTriggersAstJit &&
+          GpuAstJitExpression.isSupportedDataType(gpu.dataType) && canHostRegion(gpu, AstJit)
+      case _ => false
     }
 
     private def canHostLegacyRegion(gpu: GpuExpression): Boolean =

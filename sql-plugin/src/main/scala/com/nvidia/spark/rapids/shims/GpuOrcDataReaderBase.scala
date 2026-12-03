@@ -292,7 +292,7 @@ abstract class GpuOrcDataReaderBase(
     if (ranges.nonEmpty) inputFile.readVectored(output, ranges.asJava)
   }
 
-  override def close(): Unit = {}
+  override def close(): Unit = { /* Streams are opened and closed per read */ }
 
   private def getMetric(metricName: String): GpuMetric = metrics.getOrElse(metricName, NoopMetric)
 

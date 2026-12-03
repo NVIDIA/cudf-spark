@@ -22,7 +22,7 @@ from data_gen import *
 from delta_lake_utils import *
 from marks import *
 from spark_session import with_cpu_session, with_gpu_session, with_spark_session, is_before_spark_353, \
-    supports_delta_lake_deletion_vectors, is_databricks_runtime, is_databricks143, \
+    supports_delta_lake_deletion_vectors, is_databricks_runtime, \
     is_databricks173_or_later
 from pyspark.sql.types import IntegerType, StringType
 
@@ -70,8 +70,6 @@ def _with_gpu_session_no_test(func, conf):
 @delta_lake
 @allow_non_gpu('ExecutedCommandExec', *delta_meta_allow)
 @pytest.mark.skipif(is_before_spark_353(), reason="OPTIMIZE table command is supported in Spark 3.5.3+")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks173_or_later(),
-                    reason="OPTIMIZE table command is supported for Databricks 17.3+")
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors(), reason="Deletion vectors aren't supported")
 def test_delta_optimize_fallback_with_deletion_vectors(spark_tmp_path):
     _assert_optimize_fallback(True, spark_tmp_path)
@@ -157,31 +155,20 @@ def _write_mixed_timestamp_partition_files(
         raise ValueError("Mixed timestamp partition coverage requires deletion vectors disabled "
                          "and supplies its own timestamp partition column")
 
-    spark.sql(f"""
-        CREATE TABLE delta.`{path}` (id LONG, ts TIMESTAMP)
-        USING DELTA
-        TBLPROPERTIES ('delta.enableDeletionVectors' = 'false')
-        PARTITIONED BY (ts)
-    """)
-
-    utc_partition_conf = "spark.databricks.delta.write.utcTimestampPartitionValues"
-    previous_value = spark.conf.get(utc_partition_conf, None)
-    try:
-        spark.conf.set(utc_partition_conf, "false")
-        spark.sql(f"INSERT INTO delta.`{path}` VALUES (0, '2000-01-01 12:00:00')")
-        spark.sql(f"INSERT INTO delta.`{path}` VALUES (1, '2000-01-01 12:00:00')")
-
-        spark.conf.set(utc_partition_conf, "true")
-        spark.sql(f"INSERT INTO delta.`{path}` VALUES (2, '2000-01-01T12:00:00.000Z')")
-        spark.sql(f"INSERT INTO delta.`{path}` VALUES (3, '2000-01-01T12:00:00.000Z')")
-    finally:
-        if previous_value is None:
-            spark.conf.unset(utc_partition_conf)
-        else:
-            spark.conf.set(utc_partition_conf, previous_value)
+    create_timestamp_partitioned_table(spark, path)
+    for row_id, utc, literal in [(0, False, '2000-01-01 12:00:00'),
+                                 (1, False, '2000-01-01 12:00:00'),
+                                 (2, True, '2000-01-01T12:00:00.000Z'),
+                                 (3, True, '2000-01-01T12:00:00.000Z')]:
+        insert_timestamp_partition_row(spark, path, row_id, utc, literal)
 
     input_files = spark.read.format("delta").load(path).inputFiles()
     assert len(input_files) == 4, f"Expected 4 input files, but got {input_files}"
+    # Without two raw forms in the log the tests below could not tell grouping by raw strings
+    # from grouping by normalized values, e.g. if a runtime ignored the UTC-partition conf.
+    raw_partitions = get_raw_timestamp_partition_values(spark, path)
+    assert len(raw_partitions) == 2, \
+        f"Expected two raw timestamp partition strings, but got {raw_partitions}"
 
 
 def _write_many_small_row_tracking_files(
@@ -576,8 +563,6 @@ def _assert_native_optimize_gpu_write_parity(spark_tmp_path, enable_deletion_vec
 @delta_lake
 @ignore_order
 @pytest.mark.skipif(is_before_spark_353(), reason="OPTIMIZE table command is supported in Spark 3.5.3+")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks173_or_later(),
-                    reason="OPTIMIZE table command is supported for Databricks 17.3+")
 @pytest.mark.parametrize("enable_deletion_vectors", _optimize_deletion_vector_values, ids=idfn)
 def test_delta_optimize_unpartitioned_table(spark_tmp_path, enable_deletion_vectors):
     _assert_optimize_parity(enable_deletion_vectors, spark_tmp_path, partition_columns=None)
@@ -585,8 +570,8 @@ def test_delta_optimize_unpartitioned_table(spark_tmp_path, enable_deletion_vect
 
 @allow_non_gpu('ExecutedCommandExec', 'HashAggregateExec', *delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not (is_databricks143() or is_databricks173_or_later()),
-                    reason="Native DBR OPTIMIZE write coverage is for DBR 14.3 and 17.3+")
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Native DBR OPTIMIZE write coverage requires DBR 17.3+")
 @pytest.mark.parametrize("enable_deletion_vectors", deletion_vector_values, ids=idfn)
 def test_delta_native_optimize_gpu_write(spark_tmp_path, enable_deletion_vectors):
     _assert_native_optimize_gpu_write_parity(spark_tmp_path, enable_deletion_vectors)
@@ -596,8 +581,6 @@ def test_delta_native_optimize_gpu_write(spark_tmp_path, enable_deletion_vectors
 @delta_lake
 @ignore_order
 @pytest.mark.skipif(is_before_spark_353(), reason="OPTIMIZE table command is supported in Spark 3.5.3+")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks173_or_later(),
-                    reason="OPTIMIZE table command is supported for Databricks 17.3+")
 @pytest.mark.parametrize("enable_deletion_vectors", _optimize_deletion_vector_values, ids=idfn)
 def test_delta_optimize_partitioned_table(spark_tmp_path, enable_deletion_vectors):
     _assert_optimize_parity(enable_deletion_vectors, spark_tmp_path, partition_columns=["a"])
@@ -606,8 +589,9 @@ def test_delta_optimize_partitioned_table(spark_tmp_path, enable_deletion_vector
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
-                    reason="Normalized timestamp partition grouping was added in Delta Lake 4.3")
+@pytest.mark.skipif(not (is_supported_oss_delta_lake_43() or is_databricks173_or_later()),
+                    reason="Normalized timestamp partition grouping is in Delta Lake 4.3 "
+                           "and Databricks 17.3+")
 @pytest.mark.parametrize("normalize_partition_values_on_read", [False, True], ids=idfn)
 def test_delta_optimize_normalized_timestamp_partitions(
         spark_tmp_path, normalize_partition_values_on_read):
@@ -625,7 +609,10 @@ def test_delta_optimize_normalized_timestamp_partitions(
         write_func=_write_mixed_timestamp_partition_files,
         check_delta_log=False)
 
-    expected_file_count = 1 if normalize_partition_values_on_read else 2
+    # Databricks always normalizes partition values when selecting files (observed on 17.3 and
+    # 18.3), so both parameter values expect one file there. The writer asserts that two raw
+    # forms reached the log, which is what makes that 1-file result meaningful.
+    expected_file_count = 1 if normalize_partition_values_on_read or is_databricks_runtime() else 2
 
     def assert_compacted_file_count(spark, path):
         input_files = spark.read.format("delta").load(path).inputFiles()
@@ -651,8 +638,6 @@ def test_delta_optimize_row_tracking_table(spark_tmp_path):
 @delta_lake
 @allow_non_gpu('ExecutedCommandExec', *delta_meta_allow)
 @pytest.mark.skipif(is_before_spark_353(), reason="Liquid clustering requires Delta 3.3+")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks173_or_later(),
-                    reason="OPTIMIZE table command is supported for Databricks 17.3+")
 @pytest.mark.parametrize("enable_deletion_vectors", _optimize_clustered_deletion_vector_values, ids=idfn)
 def test_delta_optimize_clustered_table(spark_tmp_path, enable_deletion_vectors):
     _assert_optimize_parity(
@@ -832,7 +817,7 @@ def test_delta_optimize_zorder_with_deletion_vectors(spark_tmp_path, partition_c
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="Normalized timestamp partition grouping was added in Delta Lake 4.3")
 @pytest.mark.parametrize("normalize_partition_values_on_read", [False, True], ids=idfn)
 def test_delta_optimize_zorder_normalized_timestamp_partitions(
