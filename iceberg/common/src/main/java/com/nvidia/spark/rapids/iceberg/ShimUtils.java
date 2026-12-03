@@ -112,9 +112,10 @@ public class ShimUtils {
     public static IntPredicate rowGroupFilter(
             ParquetFileReader reader, IcebergInputFile inputFile, ParquetReadOptions options,
             Schema requiredSchema, MessageType fileSchema, Expression filter,
-            boolean caseSensitive, GpuMetric dictFilterTime) {
+            boolean caseSensitive,
+            scala.collection.immutable.Map<String, GpuMetric> metrics) {
         return IMPL.rowGroupFilter(reader, inputFile, options, requiredSchema, fileSchema,
-                filter, caseSensitive, dictFilterTime);
+                filter, caseSensitive, metrics);
     }
 
     public static IntPredicate rowGroupFilter(

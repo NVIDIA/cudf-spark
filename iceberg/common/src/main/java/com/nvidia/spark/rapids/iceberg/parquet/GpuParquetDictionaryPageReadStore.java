@@ -21,6 +21,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +31,7 @@ import java.util.function.Function;
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.HostMemoryInputStream;
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.bytes.BytesInput;
 import org.apache.iceberg.shaded.org.apache.parquet.column.ColumnDescriptor;
@@ -48,16 +50,16 @@ import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
 public final class GpuParquetDictionaryPageReadStore implements DictionaryPageReadStore, Closeable {
   private static final int INITIAL_HEADER_READ_SIZE = 4096;
   private static final int MAX_HEADER_READ_SIZE = 8 * 1024 * 1024;
-  private final GpuParquetRangeReader ranges;
+  private final IcebergInputFile inputFile;
   private final ParquetReadOptions options;
   private final ParquetMetadataConverter converter;
   private final List<ByteBuffer> buffers = new ArrayList<>();
   private final Map<ColumnPath, ColumnChunkMetaData> columns = new HashMap<>();
   private final Map<ColumnPath, Optional<DictionaryPage>> cache = new HashMap<>();
 
-  private GpuParquetDictionaryPageReadStore(GpuParquetRangeReader ranges,
+  private GpuParquetDictionaryPageReadStore(IcebergInputFile inputFile,
       ParquetReadOptions options, BlockMetaData block) {
-    this.ranges = ranges;
+    this.inputFile = inputFile;
     this.options = options;
     this.converter = new ParquetMetadataConverter(options);
     for (ColumnChunkMetaData column : block.getColumns()) {
@@ -86,13 +88,14 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
 
   private DictionaryPage loadDictionaryPage(ColumnChunkMetaData column) throws IOException {
     // Match Parquet's starting-position workaround for old writers' dictionary offsets.
+    long fileSize = inputFile.getLength();
     long start = column.getStartingPos();
-    long limit = ranges.rangeEnd(start, column.getTotalSize());
+    long limit = rangeEnd(fileSize, start, column.getTotalSize());
     long span = column.getFirstDataPageOffset() - start;
     int initialSize = span > 0 && span <= limit - start && span <= MAX_HEADER_READ_SIZE ?
         (int) span : (int) Math.min(INITIAL_HEADER_READ_SIZE, limit - start);
 
-    HostMemoryBuffer buf = ranges.readRange(start, initialSize);
+    HostMemoryBuffer buf = readRange(fileSize, start, initialSize);
     byte[] body;
     int uncompressedSize;
     DictionaryPageHeader dictionary;
@@ -115,7 +118,8 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
           if (next <= currentLen) {
             throw new EOFException("Truncated Parquet dictionary header at " + start);
           }
-          try (HostMemoryBuffer extra = ranges.readRange(start + currentLen, next - currentLen)) {
+          try (HostMemoryBuffer extra = readRange(fileSize, start + currentLen,
+              next - currentLen)) {
             HostMemoryBuffer combined = HostMemoryBuffer.allocate(next);
             combined.copyFromHostBuffer(0, buf, 0, currentLen);
             combined.copyFromHostBuffer(currentLen, extra, 0, next - currentLen);
@@ -144,7 +148,8 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
       int have = Math.min(compressedSize, currentLen - headerSize);
       buf.getBytes(body, 0, headerSize, have);
       if (have < compressedSize) {
-        try (HostMemoryBuffer rest = ranges.readRange(start + currentLen, compressedSize - have)) {
+        try (HostMemoryBuffer rest = readRange(fileSize, start + currentLen,
+            compressedSize - have)) {
           rest.getBytes(body, have, 0, compressedSize - have);
         }
       }
@@ -167,6 +172,26 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
       return page;
     } catch (Throwable failure) {
       options.getAllocator().release(buffer);
+      throw failure;
+    }
+  }
+
+  private static long rangeEnd(long size, long offset, long length) throws IOException {
+    if (offset < 0 || length <= 0 || length > size || offset > size - length) {
+      throw new IOException("Invalid Parquet metadata range: " + offset + " + " + length +
+          " in " + size + " bytes");
+    }
+    return offset + length;
+  }
+
+  private HostMemoryBuffer readRange(long size, long offset, int length) throws IOException {
+    rangeEnd(size, offset, length);
+    HostMemoryBuffer output = HostMemoryBuffer.allocate(length);
+    try {
+      inputFile.readVectored(output, Collections.singletonList(new CopyRange(offset, length, 0)));
+      return output;
+    } catch (Throwable failure) {
+      output.close();
       throw failure;
     }
   }
@@ -195,11 +220,6 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
   /** Borrows the file reader's codec factory; each returned store owns its page buffers. */
   public static Function<BlockMetaData, GpuParquetDictionaryPageReadStore> factory(
       IcebergInputFile inputFile, ParquetReadOptions options) {
-    return factory(new GpuParquetRangeReader(inputFile), options);
-  }
-
-  static Function<BlockMetaData, GpuParquetDictionaryPageReadStore> factory(
-      GpuParquetRangeReader ranges, ParquetReadOptions options) {
-    return block -> new GpuParquetDictionaryPageReadStore(ranges, options, block);
+    return block -> new GpuParquetDictionaryPageReadStore(inputFile, options, block);
   }
 }
