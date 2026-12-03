@@ -641,8 +641,10 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         }
 
         override def readBatches(meta: BufferInfo): Iterator[ColumnarBatch] = {
-          val rows = meta.memBuffersAndSizes.map(_.numRows.toInt).sum
-          Iterator(new ColumnarBatch(Array.empty, rows))
+          withResource(meta) { m =>
+            val rows = m.memBuffersAndSizes.map(_.numRows.toInt).sum
+            Iterator(new ColumnarBatch(Array.empty, rows))
+          }
         }
 
         override def getFileFormatShortName: String = "test"
@@ -652,12 +654,17 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         withResource(reader) { r =>
           val batches = new ArrayBuffer[Int]()
           val consumer = new Thread(() => {
-            while (r.next()) {
-              withResource(r.get()) { batch =>
-                batches.synchronized {
-                  batches.append(batch.numRows())
+            TrampolineUtil.setTaskContext(context)
+            try {
+              while (r.next()) {
+                withResource(r.get()) { batch =>
+                  batches.synchronized {
+                    batches.append(batch.numRows())
+                  }
                 }
               }
+            } finally {
+              TrampolineUtil.unsetTaskContext()
             }
           })
           consumer.start()
