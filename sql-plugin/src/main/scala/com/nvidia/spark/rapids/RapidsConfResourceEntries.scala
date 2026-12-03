@@ -433,18 +433,16 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.rapids.gpu.coreDump.pipePattern")
 
   val HISTORY_SCAN_SPLIT_ENABLED = conf("spark.rapids.sql.history.scanSplit.enabled")
     .doc("When a history metrics provider is set and this is true, sizes scan splits from the " +
-      "decode-expansion ratio recorded by earlier runs. Off by default: the ratio is recorded " +
-      "per table, so it does not account for the columns a scan reads, the filters it pushes " +
-      "down or dynamic partition pruning. When false, scan splits keep their static size and " +
-      "no ratio is recorded.")
+      "decode-expansion ratio recorded by earlier runs. Off by default. When false, scan " +
+      "splits keep their static size and no ratio is recorded.")
     .sinceVersion(ConfVersionInfo.UNRELEASED_VERSION)
     .startupOnly()
     .booleanConf
     .createWithDefault(false)
 
   val HISTORY_SCAN_SPLIT_MAX_AGE_DAYS = conf("spark.rapids.sql.history.scanSplit.maxAgeDays")
-    .doc("How old, in days, the last recorded decode-expansion ratio of a table may be and " +
-      "still size its scan splits. An older ratio is ignored and the scan keeps its static " +
+    .doc("How old, in days, a recorded decode-expansion ratio may be and still size scan " +
+      "splits. Older ratios are ignored; with none left the scan keeps its static " +
       "split. Values above the history store's retention, 14 days, have the same effect as 14. " +
       "This only changes the lookup; it does not change what is stored.")
     .sinceVersion(ConfVersionInfo.UNRELEASED_VERSION)
