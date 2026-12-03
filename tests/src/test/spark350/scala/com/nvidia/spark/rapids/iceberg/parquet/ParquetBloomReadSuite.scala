@@ -32,7 +32,7 @@ import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 
 class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
-  test("direct bloom reads match native bytes and cache decoded objects") {
+  test("direct bloom reads match native bytes") {
     val data = pruningBytes(dictionary = false)
     val input = new MemoryFile(data)
     input.failOpen = true
@@ -49,10 +49,8 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
           bloom.writeTo(bytes)
           expected.readBloomFilter(column).writeTo(nativeBytes)
           bytes.toByteArray shouldBe nativeBytes.toByteArray
-          val reads = input.vectorReads.size
-          (actual.readBloomFilter(column) eq bloom) shouldBe true
-          input.vectorReads.size shouldBe reads
         }
+        input.vectorReads.size shouldBe block.getColumns.size
     }
     input.opens shouldBe 0
   }
@@ -115,7 +113,7 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
           .apply(block).readBloomFilter(block.getColumns.get(0))
         bloom should not be null
         bloom.findHash(bloom.hash(2)) shouldBe true
-        input.vectorReads.size should be >= 2
+        input.vectorReads.size shouldBe 2
     }
     val truncated = rewriteFooter(data) { footer =>
       footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach(
@@ -155,12 +153,12 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
         GpuParquetBloomFilterReader.factory(input).apply(block)
           .readBloomFilter(block.getColumns.get(0)) shouldBe null
         input.vectorReads.size shouldBe 1
-        all(input.vectorReads.flatten.map(_.getLength)) should be <= 32L * 1024
+        all(input.vectorReads.flatten.map(_.getLength)) should be <= 4096L
     }
     input.opens shouldBe 0
   }
 
-  test("bloom read ahead is reused across row groups and failed reads can be retried") {
+  test("failed bloom reads can be retried across row groups") {
     val data = pruningBytes(dictionary = false, rows = 5000,
       distinct = 1000, bloomNDV = 1000, rowGroupBytes = 4096)
     val input = new MemoryFile(data)
@@ -174,7 +172,6 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
         input.failVectorRead = true
         first.readBloomFilter(blocks.head.getColumns.get(0)) shouldBe null
         input.failVectorRead = false
-        val failures = input.vectorReads.size
         first.readBloomFilter(blocks.head.getColumns.get(0)) should not be null
         blocks.foreach { block =>
           val bloom = factory.apply(block).readBloomFilter(block.getColumns.get(0))
@@ -183,8 +180,6 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
             .asInstanceOf[Integer].intValue()
           bloom.findHash(bloom.hash(present)) shouldBe true
         }
-        input.vectorReads.size - failures should be < blocks.size
-        all(input.vectorReads.flatten.map(_.getLength)) should be <= 32L * 1024
     }
     input.opens shouldBe 0
   }
