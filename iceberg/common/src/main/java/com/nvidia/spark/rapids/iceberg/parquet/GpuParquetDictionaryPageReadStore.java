@@ -16,19 +16,19 @@
 
 package com.nvidia.spark.rapids.iceberg.parquet;
 
-import java.io.ByteArrayInputStream;
 import java.io.Closeable;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
 
+import ai.rapids.cudf.HostMemoryBuffer;
+import com.nvidia.spark.rapids.HostMemoryInputStream;
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.bytes.BytesInput;
@@ -92,54 +92,64 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
     int initialSize = span > 0 && span <= limit - start && span <= MAX_HEADER_READ_SIZE ?
         (int) span : (int) Math.min(INITIAL_HEADER_READ_SIZE, limit - start);
 
-    byte[] buf = ranges.readRange(start, initialSize);
-    PageHeader pageHeader;
-    int headerSize;
-    while (true) {
-      ByteArrayInputStream in = new ByteArrayInputStream(buf);
-      try {
-        pageHeader = Util.readPageHeader(in);
-        headerSize = buf.length - in.available();
-        break;
-      } catch (IOException failure) {
-        if (in.available() != 0) {
-          throw failure;
-        }
-        long maxHeader = Math.min(limit - start, MAX_HEADER_READ_SIZE);
-        int next = (int) Math.min(maxHeader, (long) buf.length * 2);
-        if (next <= buf.length) {
-          throw new EOFException("Truncated Parquet dictionary header at " + start);
-        }
-        byte[] extra = ranges.readRange(start + buf.length, next - buf.length);
-        byte[] combined = Arrays.copyOf(buf, buf.length + extra.length);
-        System.arraycopy(extra, 0, combined, buf.length, extra.length);
-        buf = combined;
-      }
-    }
-
-    if (!pageHeader.isSetDictionary_page_header()) {
-      return null;
-    }
-    int compressedSize = pageHeader.getCompressed_page_size();
-    int uncompressedSize = pageHeader.getUncompressed_page_size();
-    DictionaryPageHeader dictionary = pageHeader.getDictionary_page_header();
-    if (compressedSize < 0 || uncompressedSize < 0 || dictionary.getNum_values() < 0) {
-      throw new IOException("Negative Parquet dictionary size");
-    }
-    long totalLength = (long) headerSize + compressedSize;
-    if (totalLength > limit - start) {
-      throw new IOException("Parquet dictionary page exceeds column chunk at " + start);
-    }
-
+    HostMemoryBuffer buf = ranges.readRange(start, initialSize);
     byte[] body;
-    if (totalLength <= buf.length) {
-      body = Arrays.copyOfRange(buf, headerSize, headerSize + compressedSize);
-    } else {
+    int uncompressedSize;
+    DictionaryPageHeader dictionary;
+    try {
+      PageHeader pageHeader;
+      int headerSize;
+      while (true) {
+        HostMemoryInputStream in = new HostMemoryInputStream(buf, buf.getLength());
+        try {
+          pageHeader = Util.readPageHeader(in);
+          headerSize = (int) in.getPos();
+          break;
+        } catch (IOException failure) {
+          if (in.available() != 0) {
+            throw failure;
+          }
+          int currentLen = (int) buf.getLength();
+          long maxHeader = Math.min(limit - start, MAX_HEADER_READ_SIZE);
+          int next = (int) Math.min(maxHeader, (long) currentLen * 2);
+          if (next <= currentLen) {
+            throw new EOFException("Truncated Parquet dictionary header at " + start);
+          }
+          try (HostMemoryBuffer extra = ranges.readRange(start + currentLen, next - currentLen)) {
+            HostMemoryBuffer combined = HostMemoryBuffer.allocate(next);
+            combined.copyFromHostBuffer(0, buf, 0, currentLen);
+            combined.copyFromHostBuffer(currentLen, extra, 0, next - currentLen);
+            buf.close();
+            buf = combined;
+          }
+        }
+      }
+
+      if (!pageHeader.isSetDictionary_page_header()) {
+        return null;
+      }
+      int compressedSize = pageHeader.getCompressed_page_size();
+      uncompressedSize = pageHeader.getUncompressed_page_size();
+      dictionary = pageHeader.getDictionary_page_header();
+      if (compressedSize < 0 || uncompressedSize < 0 || dictionary.getNum_values() < 0) {
+        throw new IOException("Negative Parquet dictionary size");
+      }
+      long totalLength = (long) headerSize + compressedSize;
+      if (totalLength > limit - start) {
+        throw new IOException("Parquet dictionary page exceeds column chunk at " + start);
+      }
+
       body = new byte[compressedSize];
-      int have = buf.length - headerSize;
-      System.arraycopy(buf, headerSize, body, 0, have);
-      byte[] rest = ranges.readRange(start + buf.length, compressedSize - have);
-      System.arraycopy(rest, 0, body, have, rest.length);
+      int currentLen = (int) buf.getLength();
+      int have = Math.min(compressedSize, currentLen - headerSize);
+      buf.getBytes(body, 0, headerSize, have);
+      if (have < compressedSize) {
+        try (HostMemoryBuffer rest = ranges.readRange(start + currentLen, compressedSize - have)) {
+          rest.getBytes(body, have, 0, compressedSize - have);
+        }
+      }
+    } finally {
+      buf.close();
     }
 
     BytesInput decoded = options.getCodecFactory().getDecompressor(column.getCodec())
