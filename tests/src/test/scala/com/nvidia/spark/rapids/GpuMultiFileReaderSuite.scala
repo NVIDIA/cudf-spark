@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import java.io.{FileNotFoundException, IOException}
 import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, ExecutionException, Executor, ExecutorCompletionService, Future, LinkedBlockingQueue, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable.ArrayBuffer
 
@@ -512,7 +512,6 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
       val enteredPostHook = new CountDownLatch(1)
       val proceedFromPostHook = new CountDownLatch(1)
       val releaseCallbackCalled = new AtomicBoolean(false)
-      val readError = new AtomicReference[Option[Throwable]](None)
 
       val poolConf = new ThreadPoolConfBuilder(
         maxThreadNumber = 2,
@@ -522,14 +521,16 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         stageLevelPool = false
       ).build()
 
-      val fakeFile = PartitionedFileUtilsShim.newPartitionedFile(
-        InternalRow.empty, "file:///tmp/test.parquet", 0, 1024)
+      val fakeFile0 = PartitionedFileUtilsShim.newPartitionedFile(
+        InternalRow.empty, "file:///tmp/test-0.parquet", 0, 1024)
+      val fakeFile1 = PartitionedFileUtilsShim.newPartitionedFile(
+        InternalRow.empty, "file:///tmp/test-1.parquet", 0, 1024)
 
       val reader = new MultiFileCloudPartitionReaderBase(
         new Configuration(false),
-        inputFiles = Array(fakeFile),
+        inputFiles = Array(fakeFile0, fakeFile1),
         poolConf = poolConf,
-        maxNumFileProcessed = 1,
+        maxNumFileProcessed = 2,
         filters = Array.empty,
         execMetrics = Map.empty,
         maxReadBatchSizeRows = 1000,
@@ -541,46 +542,48 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
             file: PartitionedFile,
             conf: Configuration,
             filters: Array[Filter]): AsyncRunner[HostMemoryBuffersWithMetaDataBase] = {
-          val runner = AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() => {
-            val result = new HostMemoryBuffersWithMetaDataBase {
-              override def partitionedFile: PartitionedFile = file
-              override def memBuffersAndSizes: Array[SingleHMBAndMeta] =
-                Array(SingleHMBAndMeta(Array(spillable), 1024, 100, Seq.empty))
-              override def bytesRead: Long = 1024
-            }
-            result.addReleaseResourceCallback(() => releaseCallbackCalled.set(true))
-            result
-          })
-          runner.addPostHook(() => {
-            enteredPostHook.countDown()
-            proceedFromPostHook.await(10, TimeUnit.SECONDS)
-          })
-          runner
+          if (file == fakeFile0) {
+            AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() =>
+              new HostMemoryBuffersWithMetaDataBase {
+                override def partitionedFile: PartitionedFile = file
+                override def memBuffersAndSizes: Array[SingleHMBAndMeta] =
+                  Array(SingleHMBAndMeta.empty(1))
+                override def bytesRead: Long = 0
+              })
+          } else {
+            val runner = AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() => {
+              val result = new HostMemoryBuffersWithMetaDataBase {
+                override def partitionedFile: PartitionedFile = file
+                override def memBuffersAndSizes: Array[SingleHMBAndMeta] =
+                  Array(SingleHMBAndMeta(Array(spillable), 1024, 100, Seq.empty))
+                override def bytesRead: Long = 1024
+              }
+              result.addReleaseResourceCallback(() => releaseCallbackCalled.set(true))
+              result
+            })
+            runner.addPostHook(() => {
+              enteredPostHook.countDown()
+              proceedFromPostHook.await(10, TimeUnit.SECONDS)
+            })
+            runner
+          }
         }
 
         override def readBatches(h: HostMemoryBuffersWithMetaDataBase): Iterator[ColumnarBatch] =
-          EmptyGpuColumnarBatchIterator
+          withResource(h) { _ =>
+            Iterator(new ColumnarBatch(Array.empty, 1))
+          }
 
         override def getFileFormatShortName: String = "test"
       }
 
-      val readThread = new Thread(() => {
-        TrampolineUtil.setTaskContext(new MockTaskContext(taskAttemptId = 1, partitionId = 0))
-        try {
-          reader.next()
-        } catch {
-          case t: Throwable => readError.set(Some(t))
-        } finally {
-          TrampolineUtil.unsetTaskContext()
-        }
-      }, "test-reader-thread")
-
+      TrampolineUtil.setTaskContext(new MockTaskContext(taskAttemptId = 1, partitionId = 0))
       try {
-        readThread.start()
+        assert(reader.next())
         assert(enteredPostHook.await(10, TimeUnit.SECONDS),
-          s"Reader runner did not reach post hook. Error: ${readError.get()}")
+          "Second reader runner did not reach post hook")
 
-        // Close the reader while runner is completing in background
+        // Close the reader while the second runner is completing in background
         reader.close()
         proceedFromPostHook.countDown()
 
@@ -590,7 +593,7 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         }
       } finally {
         proceedFromPostHook.countDown()
-        readThread.join(5000)
+        TrampolineUtil.unsetTaskContext()
         reader.close()
       }
     }
@@ -611,6 +614,10 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     }.toArray
 
     val createdRunners = ArrayBuffer[AsyncRunner[HostMemoryBuffersWithMetaDataBase]]()
+    val runner1Entered = new CountDownLatch(1)
+    val runner1Proceed = new CountDownLatch(1)
+    val runner1Exited = new CountDownLatch(1)
+    val runner2Started = new AtomicBoolean(false)
 
     def makeValidFile(file: PartitionedFile): HostMemoryBuffersWithMetaDataBase = {
       new HostMemoryBuffersWithMetaDataBase {
@@ -636,8 +643,25 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
           file: PartitionedFile,
           conf: Configuration,
           filters: Array[Filter]): AsyncRunner[HostMemoryBuffersWithMetaDataBase] = {
-        val runner = AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() =>
-          makeValidFile(file))
+        val runner = if (file == files(1)) {
+          AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() => {
+            runner1Entered.countDown()
+            try {
+              runner1Proceed.await(10, TimeUnit.SECONDS)
+              makeValidFile(file)
+            } finally {
+              runner1Exited.countDown()
+            }
+          })
+        } else if (file == files(2)) {
+          AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() => {
+            runner2Started.set(true)
+            makeValidFile(file)
+          })
+        } else {
+          AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() =>
+            makeValidFile(file))
+        }
         createdRunners += runner
         runner
       }
@@ -654,12 +678,17 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     try {
       assert(reader.next())
       assert(createdRunners.size == 3)
+      assert(runner1Entered.await(10, TimeUnit.SECONDS),
+        "Second runner did not start before close")
       reader.close()
-      // Runners in tasksToRun (runners 1 and 2) must be cancelled
+      // Runner 1 (running in tasks) and runner 2 (unstarted in tasksToRun) must be cancelled
       assert(createdRunners.tail.forall(_.isCancelled))
+      assert(!runner2Started.get())
     } finally {
+      runner1Proceed.countDown()
       TrampolineUtil.unsetTaskContext()
       reader.close()
+      assert(runner1Exited.await(5, TimeUnit.SECONDS))
     }
   }
 }
