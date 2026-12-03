@@ -101,12 +101,30 @@ class BatchScanExecMetaSuite extends SparkQueryCompareTestSuite with MockitoSuga
     assert(converted.appendsCheckedColumn)
   }
 
+  test("Spark 5 storage filter without a checked column falls back to CPU") {
+    val cpuScan = BatchScanExec(
+      output = Seq(id, data),
+      scan = mock[Scan],
+      runtimeFilters = Nil,
+      table = mock[Table],
+      storageFilters = Seq(EqualTo(id, Literal(1))))
+    val meta = newMeta(cpuScan)
+
+    meta.tagForGpu()
+
+    assert(!meta.canThisBeReplaced)
+    val converted = meta.convertToCpu().asInstanceOf[BatchScanExec]
+    assert(converted.storageFilters == cpuScan.storageFilters)
+    assert(!converted.appendsCheckedColumn)
+  }
+
   test("Spark 5 per-partition bloom filter state and child fall back to CPU") {
     val bloom = AttributeReference("bloom", BinaryType, nullable = false)()
     val aggregate = LocalTableScanExec(Seq(bloom), Nil, None)
     val perPartitionBloomFilter = PerPartitionBloomFilter(
       BloomFilterMightContain(bloom, Literal(1L)),
       PerPartitionSizing(100L, Some(1000L), 1L))
+    // Spark requires the per-partition filter and its aggregate child to be defined together.
     val cpuScan = BatchScanExec(
       output = Seq(id, data),
       scan = mock[Scan],
