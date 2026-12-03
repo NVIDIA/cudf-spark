@@ -22,13 +22,13 @@ package com.nvidia.spark.rapids;
  * so the holder is already initialized and cannot add a class-initialization dependency to the
  * scenario under test.</p>
  */
-final class ClassInitializationTestHook {
+public final class ClassInitializationTestHook {
   private static volatile Runnable gpuOverridesInitializerHook;
 
   private ClassInitializationTestHook() {
   }
 
-  static void onGpuOverridesInitialization() {
+  public static void onGpuOverridesInitialization() {
     Runnable hook = gpuOverridesInitializerHook;
     if (hook != null) {
       hook.run();
