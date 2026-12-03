@@ -212,12 +212,11 @@ trait SpillableHandle extends StoreHandle with Logging {
 
   /**
    * Method used to determine whether a handle tracks an object that could be spilled.
-   * This is just a primary filtering mechanism, because there is a case where a handle
-   * will appear spillable according to this check, but then a thread will not be able to
-   * spill upon an attempt, because another thread has already started spilling the handle.
-   * However, this is not expected to cause an issue, as it only would come up with multiple
-   * threads trying to spill with overlapping spill plans. It would not, for instance,
-   * produce any false negatives.
+   * A spill plan selects handles with this check and counts their `approxSizeInBytes`
+   * toward the amount it needs. A handle that passes this check but then returns 0 from
+   * `spill` leaves the plan short of what it counted. That can still happen when another
+   * thread claims the handle between this check and `spill`. Device handles that another
+   * thread is already spilling fail this check; see `DeviceSpillableHandle.spillable`.
    *
    * @note At the level of `SpillableHandle`, the only requirement of spillability
    *       is that the size of the handle is > 0. `approxSizeInBytes` is known at
@@ -328,8 +327,14 @@ trait DeviceStoreHandle extends SpillableHandle {
 trait DeviceSpillableHandle[T <: AutoCloseable] extends DeviceStoreHandle {
   private[spill] var dev: Option[T]
 
+  /**
+   * A device handle is not spillable while `spilling` is set. A device spill, successful or
+   * failed, keeps `spilling` set and the device data until `releaseSpilled`, which runs only
+   * after the spilling thread's post-spill synchronize. Without this check a spill plan would
+   * count those bytes again and could stop before it reaches handles that can still spill.
+   */
   private[spill] override def spillable: Boolean = synchronized {
-    super.spillable && dev.isDefined
+    super.spillable && dev.isDefined && !spilling
   }
 
   protected def releaseDeviceResource(): Unit = {
@@ -1818,7 +1823,7 @@ trait SpillableStore[T <: SpillableHandle]
     }
   }
 
-  private def makeSpillPlan(spillNeeded: Long): SpillPlan = {
+  private[spill] def makeSpillPlan(spillNeeded: Long): SpillPlan = {
     val plan = new SpillPlan()
     var amountToSpill = 0L
     val allHandles = synchronized {
