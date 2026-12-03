@@ -38,6 +38,11 @@ import org.apache.spark.sql.rapids.{GpuAnd, GpuOr}
 class GpuEquivalentExpressions {
   // For each expression, the set of equivalent expressions.
   private val equivalenceMap = mutable.HashMap.empty[GpuExpressionEquals, GpuExpressionStats]
+  // Right-nested logical chains can visit the same subtree once to build its profile and again
+  // to add it to the destination map. Cache profiles by subtree identity so the second traversal
+  // can reuse profile analyses for its descendants.
+  private val expressionProfileCache = new java.util.IdentityHashMap[
+    Expression, mutable.HashMap[GpuExpressionEquals, GpuExpressionStats]]()
 
   /**
    * Adds each expression to this data structure, grouping them with existing equivalent
@@ -116,9 +121,15 @@ class GpuEquivalentExpressions {
 
   private def expressionProfile(
       expr: Expression): mutable.HashMap[GpuExpressionEquals, GpuExpressionStats] = {
-    val equivalentExpressions = new GpuEquivalentExpressions
-    equivalentExpressions.addExprTree(expr)
-    equivalentExpressions.equivalenceMap
+    val cached = expressionProfileCache.get(expr)
+    if (cached != null) {
+      cached
+    } else {
+      val profile = mutable.HashMap.empty[GpuExpressionEquals, GpuExpressionStats]
+      addExprTree(expr, profile)
+      expressionProfileCache.put(expr, profile)
+      profile
+    }
   }
 
   private def mergeProfile(
@@ -166,15 +177,18 @@ class GpuEquivalentExpressions {
       addExprTree(operands.head, map)
       1 -> operands.head
     }
-    val prefixProfile = expressionProfile(initialPrefix)
+    // The prefix profile is extended as operands are processed, so copy the cached profile.
+    val prefixProfile = mutable.HashMap.empty[GpuExpressionEquals, GpuExpressionStats]
+    mergeProfile(prefixProfile, expressionProfile(initialPrefix))
     var index = initialOperandCount
 
     while (index < operands.length) {
       val right = operands(index)
       val combined = prefixes(index - 1)
+      val hasLaterOperands = index < operands.length - 1
 
-      val rightProfile = expressionProfile(right)
       if (GpuEquivalentExpressions.hasSideEffects(right)) {
+        val rightProfile = expressionProfile(right)
         val commonProfile =
           mutable.HashMap.empty[GpuExpressionEquals, GpuExpressionStats]
         rightProfile.keysIterator.foreach { key =>
@@ -183,10 +197,16 @@ class GpuEquivalentExpressions {
         addCommonExprsFromMap(commonProfile, map)
       } else {
         addExprTree(right, map)
-        mergeProfile(prefixProfile, rightProfile)
+        // The profile is only needed to analyze another operand. Avoid profiling the final
+        // safe right subtree, which keeps a purely right-nested logical chain linear.
+        if (hasLaterOperands) {
+          mergeProfile(prefixProfile, expressionProfile(right))
+        }
       }
 
-      addProfileExpr(combined, prefixProfile)
+      if (hasLaterOperands) {
+        addProfileExpr(combined, prefixProfile)
+      }
       index += 1
     }
   }

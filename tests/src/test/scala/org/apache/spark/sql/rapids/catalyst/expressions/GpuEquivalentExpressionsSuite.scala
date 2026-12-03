@@ -545,6 +545,30 @@ class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
     }
   }
 
+  test("GpuAnd and GpuOr plan long right-associated chains") {
+    val input = AttributeReference("input", IntegerType)()
+    val logicalOperators: Seq[(String, (Expression, Expression) => Expression)] = Seq(
+      "GpuAnd" -> ((left, right) => GpuAnd(left, right)),
+      "GpuOr" -> ((left, right) => GpuOr(left, right)))
+
+    logicalOperators.foreach { case (name, operator) =>
+      val predicates: Seq[Expression] = (1 to 64).map { value =>
+        GpuGreaterThan(
+          GpuAdd(input, GpuLiteral(value), failOnError = false)(),
+          GpuLiteral(value))
+      }
+      val expression = predicates.reduceRight(operator)
+
+      withClue(s"$name right-associated long chain: ") {
+        val tiers = GpuEquivalentExpressions.getExprTiers(Seq(expression))
+        assertResult(1)(tiers.size)
+        assertResult(predicates.size)(tiers.last.head.collect {
+          case _: GpuGreaterThan => true
+        }.size)
+      }
+    }
+  }
+
   test("GpuAnd and GpuOr preserve global CSE before adding scoped regions") {
     val input = AttributeReference("input", IntegerType)()
     val denominator = AttributeReference("denominator", IntegerType)()
