@@ -25,9 +25,7 @@ import org.apache.hadoop.fs.Path;
 import org.apache.spark.util.SerializableConfiguration;
 
 import java.io.IOException;
-import java.io.ObjectInputStream;
 import java.net.URI;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -44,14 +42,15 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
     private final SerializableConfiguration hadoopConf;
     // Paths without a scheme are routed using the job's default filesystem URI.
     private final URI defaultUri;
-    // Thread-safe cache of lazily created clients; each JVM rebuilds it after deserialization.
-    private transient Map<FileIOConfig, RapidsFileIO> delegates = new ConcurrentHashMap<>();
+    // Thread-safe cache of lazily created clients; rebuilt lazily after deserialization.
+    private transient volatile Map<FileIOConfig, RapidsFileIO> delegates =
+            new ConcurrentHashMap<>();
 
     ResolvingRapidsFileIO(Map<String, String> options, Configuration conf) {
         this.hadoopConf = new SerializableConfiguration(conf);
         this.defaultUri = FileSystem.getDefaultUri(conf);
         this.defaultFileIO = new FileIOConfig(FileIOConfig.HADOOP_IMPL, FileIOConfig.IMPL_KEY,
-                Collections.emptyMap()).load(conf);
+                new HashMap<>()).load(conf);
         Map<String, Map<String, String>> scopes = new HashMap<>();
         options.forEach((key, value) -> {
             int dot = key.indexOf('.');
@@ -70,9 +69,18 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
         });
     }
 
-    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
-        in.defaultReadObject();
-        delegates = new ConcurrentHashMap<>();
+    private Map<FileIOConfig, RapidsFileIO> delegates() {
+        Map<FileIOConfig, RapidsFileIO> map = delegates;
+        if (map == null) {
+            synchronized (this) {
+                map = delegates;
+                if (map == null) {
+                    map = new ConcurrentHashMap<>();
+                    delegates = map;
+                }
+            }
+        }
+        return map;
     }
 
     RapidsFileIO delegateFor(Path path) {
@@ -84,7 +92,7 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
         if (route == null) {
             return defaultFileIO;
         }
-        return delegates.computeIfAbsent(route, config -> config.load(hadoopConf.value()));
+        return delegates().computeIfAbsent(route, config -> config.load(hadoopConf.value()));
     }
 
     private Path qualify(Path path) throws IOException {

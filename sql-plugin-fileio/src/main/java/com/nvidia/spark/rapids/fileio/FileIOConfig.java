@@ -19,10 +19,9 @@ package com.nvidia.spark.rapids.fileio;
 import com.nvidia.spark.rapids.ShimReflectionUtils;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.spark.sql.rapids.execution.UnshimmedTrampolineUtil;
 import scala.Tuple2;
 
-import java.io.IOException;
-import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
@@ -42,24 +41,28 @@ public final class FileIOConfig implements Serializable {
     private final String impl;
     private final String selector;
     private final Map<String, String> options;
-    // Reflection objects are local to a JVM and must be resolved again after shipping the config.
-    private transient Constructor<? extends RapidsFileIO> customConstructor;
+    // Reflection objects are local to a JVM and resolved lazily after shipping the config.
+    private transient volatile Constructor<? extends RapidsFileIO> customConstructor;
 
     public FileIOConfig(String impl, Iterator<Tuple2<String, String>> settings) {
-        this(impl, IMPL_KEY, HADOOP_IMPL.equals(impl) ? Collections.emptyMap() : options(settings));
+        this(impl, IMPL_KEY, HADOOP_IMPL.equals(impl) ? new HashMap<>() : options(settings));
     }
 
     // Callers supply a newly scoped map, so custom implementations receive a read-only snapshot.
     FileIOConfig(String impl, String selector, Map<String, String> options) {
         this.impl = Objects.requireNonNull(impl, "impl");
         this.selector = selector;
-        this.options = Collections.unmodifiableMap(options);
+        this.options = options;
         this.customConstructor = resolveCustomConstructor();
     }
 
-    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
-        in.defaultReadObject();
-        customConstructor = resolveCustomConstructor();
+    private Constructor<? extends RapidsFileIO> customConstructor() {
+        Constructor<? extends RapidsFileIO> ctor = customConstructor;
+        if (ctor == null) {
+            ctor = resolveCustomConstructor();
+            customConstructor = ctor;
+        }
+        return ctor;
     }
 
     private static Map<String, String> options(Iterator<Tuple2<String, String>> settings) {
@@ -83,10 +86,7 @@ public final class FileIOConfig implements Serializable {
             return null;
         }
         try {
-            ClassLoader loader = Thread.currentThread().getContextClassLoader();
-            if (loader == null) {
-                loader = FileIOConfig.class.getClassLoader();
-            }
+            ClassLoader loader = UnshimmedTrampolineUtil.sparkClassLoader();
             return Class.forName(impl, false, loader).asSubclass(RapidsFileIO.class)
                     .getConstructor(Map.class);
         } catch (ReflectiveOperationException | ClassCastException | LinkageError e) {
@@ -104,7 +104,7 @@ public final class FileIOConfig implements Serializable {
                 return ShimReflectionUtils.loadClass(impl).asSubclass(RapidsFileIO.class)
                         .getConstructor(Configuration.class).newInstance(hadoopConf);
             }
-            return customConstructor.newInstance(options);
+            return customConstructor().newInstance(Collections.unmodifiableMap(options));
         } catch (InvocationTargetException e) {
             throw new IllegalArgumentException("Failed to initialize " + selector + "=" + impl,
                     e.getCause());

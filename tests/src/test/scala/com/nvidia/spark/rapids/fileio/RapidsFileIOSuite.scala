@@ -23,6 +23,7 @@ import java.nio.file.Files
 import java.util.{Map => JMap}
 
 import scala.collection.JavaConverters._
+import scala.reflect.ClassTag
 
 import com.nvidia.spark.rapids.{RapidsConf, SparkQueryCompareTestSuite}
 import com.nvidia.spark.rapids.Arm.withResource
@@ -33,6 +34,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, FSDataInputStream, Path, RawLocalFileSystem}
 
 import org.apache.spark.{SparkConf, TaskContext}
+import org.apache.spark.serializer.KryoSerializer
 import org.apache.spark.sql.internal.SQLConf
 
 /** Records which locations Spark opened and can serve a remote URI from a local test file. */
@@ -78,6 +80,11 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
   private val prefix = "spark.sql.rapids.fileio."
   private val recording = classOf[RecordingFileIO].getName
 
+  private def shipWithKryo[T: ClassTag](value: T): T = {
+    val ser = new KryoSerializer(new SparkConf()).newInstance()
+    ser.deserialize[T](ser.serialize(value))
+  }
+
   test("a direct implementation receives a snapshot of its original string options") {
     val conf = new SQLConf()
     conf.setConfString(prefix + "impl", recording)
@@ -89,9 +96,11 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     conf.setConfString(prefix + "Mixed.Key", "changed")
     assert(rapidsConf.fileIOConfig eq config)
 
-    val options = config.load(new Configuration()).asInstanceOf[RecordingFileIO].options
-    assert(options.asScala.toMap == Map("Mixed.Key" -> "  01 TRUE  ", "empty" -> ""))
-    intercept[UnsupportedOperationException] { options.put("new", "value") }
+    for (shipped <- Seq(config, SerializationUtils.clone(config), shipWithKryo(config))) {
+      val options = shipped.load(new Configuration()).asInstanceOf[RecordingFileIO].options
+      assert(options.asScala.toMap == Map("Mixed.Key" -> "  01 TRUE  ", "empty" -> ""))
+      intercept[UnsupportedOperationException] { options.put("new", "value") }
+    }
   }
 
   test("RapidsConf.fileIOConfig reads SQLConf without copying all settings") {
@@ -217,12 +226,13 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     val path = new Path("s3://bucket/object")
     val first = resolver.delegateFor(path)
     options.put("s3.option", "changed")
-    val shipped = SerializationUtils.clone(resolver)
-    val restored = shipped.delegateFor(path).asInstanceOf[RecordingFileIO]
-    assert(restored ne first)
-    assert(shipped.delegateFor(new Path("s3://other/key")) eq restored)
-    assert(restored.options.asScala.toMap == Map("option" -> "  original  "))
-    assert(shipped.delegateFor(new Path("file:///fallback")).isInstanceOf[HadoopFileIO])
+    for (shipped <- Seq(SerializationUtils.clone(resolver), shipWithKryo(resolver))) {
+      val restored = shipped.delegateFor(path).asInstanceOf[RecordingFileIO]
+      assert(restored ne first)
+      assert(shipped.delegateFor(new Path("s3://other/key")) eq restored)
+      assert(restored.options.asScala.toMap == Map("option" -> "  original  "))
+      assert(shipped.delegateFor(new Path("file:///fallback")).isInstanceOf[HadoopFileIO])
+    }
   }
 
   test("invalid explicit implementations identify the setting that selected them") {
