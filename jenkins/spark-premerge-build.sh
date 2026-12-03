@@ -297,7 +297,7 @@ ci_scala213() {
         $MVN -f scala2.13/ -B $MVN_URM_MIRROR -pl tests -Dbuildver=411 -Pdelta43-tests \
         -Ddelta.test.version=4.3.1 test $MVN_BUILD_ARGS -Dpytest.TEST_TAGS='' \
         -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
-        -DwildcardSuites=org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite
+        -DwildcardSuites=org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite,org.apache.spark.sql.delta.rapids.GpuDeletionVectorWriterSuite
 
     # Download a Scala 2.13 version of Spark (use Spark 4.0.1 for Spark 4 shuffle testing)
     # don't leak the new version here, it's only for use within this function
