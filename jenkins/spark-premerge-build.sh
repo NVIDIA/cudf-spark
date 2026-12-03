@@ -297,7 +297,7 @@ ci_scala213() {
         $MVN -f scala2.13/ -B $MVN_URM_MIRROR -pl tests -Dbuildver=411 -Pdelta43-tests \
         -Ddelta.test.version=4.3.1 test $MVN_BUILD_ARGS -Dpytest.TEST_TAGS='' \
         -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
-        -DwildcardSuites=org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite
+        -DwildcardSuites=org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite,org.apache.spark.sql.delta.rapids.GpuDeletionVectorWriterSuite
 
     # Download a Scala 2.13 version of Spark (use Spark 4.0.1 for Spark 4 shuffle testing)
     # don't leak the new version here, it's only for use within this function
@@ -322,7 +322,7 @@ ci_scala213() {
 
     # Exercise one catalog-managed Delta 4.2 operation in the actual Blossom premerge entrypoint.
     # TEST_MODE=DELTA_LAKE_UC_ONLY exposes the full operation/failure matrix for external jobs
-    # that must be scheduled separately for Spark 4.0.1, 4.0.5, 4.1.1, and 4.1.4.
+    # that must be scheduled separately for Spark 4.0.1 and 4.1.1.
     MVN="$MVN" SPARK_VER="$SPARK_VER" SCALA_BINARY_VER=2.13 \
         SPARK_HOME=$SPARK_HOME PYTHONPATH=$PYTHONPATH \
         TESTS=delta_lake_catalog_managed_test.py \
