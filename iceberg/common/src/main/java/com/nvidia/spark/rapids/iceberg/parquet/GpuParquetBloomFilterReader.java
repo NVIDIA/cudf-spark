@@ -16,13 +16,11 @@
 
 package com.nvidia.spark.rapids.iceberg.parquet;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.function.Function;
 
+import ai.rapids.cudf.HostMemoryBuffer;
+import com.nvidia.spark.rapids.HostMemoryInputStream;
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
 import com.nvidia.spark.rapids.iceberg.ShimUtils;
 import org.apache.iceberg.shaded.org.apache.parquet.column.values.bloomfilter.BlockSplitBloomFilter;
@@ -32,7 +30,6 @@ import org.apache.iceberg.shaded.org.apache.parquet.format.Util;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.BloomFilterReader;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,28 +39,22 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
   private static final int HEADER_READ_SIZE = 4096;
   private static final int MAX_INITIAL_READ_BYTES =
       BlockSplitBloomFilter.UPPER_BOUND_BYTES + HEADER_READ_SIZE;
-  private final Factory factory;
-  private final Map<ColumnPath, BloomFilter> cache = new HashMap<>();
+  private final GpuParquetRangeReader ranges;
 
-  private GpuParquetBloomFilterReader(Factory factory, BlockMetaData block) {
+  private GpuParquetBloomFilterReader(GpuParquetRangeReader ranges, BlockMetaData block) {
     // Iceberg requires this concrete type. Its constructor only stores the reader;
     // our readBloomFilter override owns all I/O and never calls the superclass reader.
     super(null, block);
-    this.factory = factory;
+    this.ranges = ranges;
   }
 
   @Override
   public BloomFilter readBloomFilter(ColumnChunkMetaData column) {
-    BloomFilter cached = cache.get(column.getPath());
-    if (cached != null || column.getBloomFilterOffset() < 0) {
-      return cached;
+    if (column.getBloomFilterOffset() < 0) {
+      return null;
     }
     try {
-      BloomFilter bloom = loadBloomFilter(column);
-      if (bloom != null) {
-        cache.put(column.getPath(), bloom);
-      }
-      return bloom;
+      return loadBloomFilter(column);
     } catch (IOException failure) {
       // Match BloomFilterReader's error contract; Iceberg decides whether the bloom is required.
       LOG.error("Failed to read Bloom filter data", failure);
@@ -74,37 +65,36 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
   private BloomFilter loadBloomFilter(ColumnChunkMetaData column) throws IOException {
     long offset = column.getBloomFilterOffset();
     int length = ShimUtils.bloomFilterLength(column);
-    long limit = length > 0 ? factory.ranges.rangeEnd(offset, length) :
-        factory.ranges.rangeEnd(offset, factory.ranges.getFileLength() - offset);
+    long limit = length > 0 ? ranges.rangeEnd(offset, length) :
+        ranges.rangeEnd(offset, ranges.getFileLength() - offset);
     int initialSize = length > 0 && length <= MAX_INITIAL_READ_BYTES ? length :
         (int) Math.min(HEADER_READ_SIZE, limit - offset);
 
-    byte[] initial = factory.readRange(offset, initialSize);
-    ByteArrayInputStream in = new ByteArrayInputStream(initial);
-    BloomFilterHeader header = Util.readBloomFilterHeader(in);
-    int numBytes = header.getNumBytes();
-    if (numBytes <= 0 || numBytes > BlockSplitBloomFilter.UPPER_BOUND_BYTES || numBytes % 32 != 0 ||
-        !header.getHash().isSetXXHASH() || !header.getAlgorithm().isSetBLOCK() ||
-        !header.getCompression().isSetUNCOMPRESSED()) {
-      return null;
-    }
-    int headerSize = initial.length - in.available();
-    long totalLength = (long) headerSize + numBytes;
-    if (totalLength > limit - offset) {
-      throw new IOException("Parquet bloom filter exceeds its range at " + offset);
-    }
+    try (HostMemoryBuffer initial = ranges.readRange(offset, initialSize);
+         HostMemoryInputStream in = new HostMemoryInputStream(initial, initial.getLength())) {
+      BloomFilterHeader header = Util.readBloomFilterHeader(in);
+      int numBytes = header.getNumBytes();
+      if (numBytes <= 0 || numBytes > BlockSplitBloomFilter.UPPER_BOUND_BYTES ||
+          numBytes % 32 != 0 || !header.getHash().isSetXXHASH() ||
+          !header.getAlgorithm().isSetBLOCK() || !header.getCompression().isSetUNCOMPRESSED()) {
+        return null;
+      }
+      int headerSize = (int) in.getPos();
+      long totalLength = (long) headerSize + numBytes;
+      if (totalLength > limit - offset) {
+        throw new IOException("Parquet bloom filter exceeds its range at " + offset);
+      }
 
-    byte[] bitset;
-    if (totalLength <= initial.length) {
-      bitset = Arrays.copyOfRange(initial, headerSize, headerSize + numBytes);
-    } else {
-      bitset = new byte[numBytes];
-      int have = initial.length - headerSize;
-      System.arraycopy(initial, headerSize, bitset, 0, have);
-      byte[] rest = factory.readRange(offset + initial.length, numBytes - have);
-      System.arraycopy(rest, 0, bitset, have, rest.length);
+      byte[] bitset = new byte[numBytes];
+      int have = Math.min(numBytes, initialSize - headerSize);
+      initial.getBytes(bitset, 0, headerSize, have);
+      if (have < numBytes) {
+        try (HostMemoryBuffer rest = ranges.readRange(offset + initialSize, numBytes - have)) {
+          rest.getBytes(bitset, have, 0, numBytes - have);
+        }
+      }
+      return new BlockSplitBloomFilter(bitset);
     }
-    return new BlockSplitBloomFilter(bitset);
   }
 
   public static Function<BlockMetaData, BloomFilterReader> factory(IcebergInputFile inputFile) {
@@ -112,37 +102,6 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
   }
 
   static Function<BlockMetaData, BloomFilterReader> factory(GpuParquetRangeReader ranges) {
-    return new Factory(ranges);
-  }
-
-  /** Shares a bounded read-ahead window across this file's row-group evaluations. */
-  private static final class Factory implements Function<BlockMetaData, BloomFilterReader> {
-    private static final int READ_AHEAD_BYTES = 32 * 1024;
-    private final GpuParquetRangeReader ranges;
-    private long windowStart;
-    private byte[] window = new byte[0];
-
-    Factory(GpuParquetRangeReader ranges) {
-      this.ranges = ranges;
-    }
-
-    @Override
-    public BloomFilterReader apply(BlockMetaData block) {
-      return new GpuParquetBloomFilterReader(this, block);
-    }
-
-    byte[] readRange(long offset, int length) throws IOException {
-      long end = ranges.rangeEnd(offset, length);
-      if (length > READ_AHEAD_BYTES) {
-        return ranges.readRange(offset, length);
-      }
-      if (offset < windowStart || end > windowStart + window.length) {
-        int readLen = (int) Math.min(READ_AHEAD_BYTES, ranges.getFileLength() - offset);
-        window = ranges.readRange(offset, readLen);
-        windowStart = offset;
-      }
-      int pos = (int) (offset - windowStart);
-      return Arrays.copyOfRange(window, pos, pos + length);
-    }
+    return block -> new GpuParquetBloomFilterReader(ranges, block);
   }
 }
