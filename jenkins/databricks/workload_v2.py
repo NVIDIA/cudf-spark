@@ -31,6 +31,7 @@ PUBLIC = "https://github.com/NVIDIA/cudf-spark.git"
 SUBMODULES = {"thirdparty/parquet-testing": "https://github.com/apache/parquet-testing.git",
               "thirdparty/spark-rapids-common": "https://github.com/NVIDIA/spark-rapids-common.git"}
 PATH = "/databricks/python/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+TEST_TYPES = ("developer", "pre-commit", "nightly")
 
 
 def gitlinks(tree):
@@ -106,16 +107,19 @@ def verify_checkout(source, destination):
 
 
 def junit(root):
-    """Count total, skipped and failed or errored pytest cases in the driver reports."""
+    """Return aggregate case counts and whether any pytest invocation executed no cases."""
     total = skipped = failed = 0
+    empty_report = False
     for path in root.glob("run_dir*/TEST-pytest-*.xml"):
         if not path.is_file() or path.is_symlink() or path.stat().st_size > 64 * 1024 * 1024:
             raise ValueError("Invalid pytest report")
+        before = total - skipped
         for case in ET.parse(path).getroot().iter("testcase"):
             total += 1
             skipped += case.find("skipped") is not None
             failed += case.find("failure") is not None or case.find("error") is not None
-    return [total, skipped, failed]
+        empty_report |= total - skipped == before
+    return [total, skipped, failed], empty_report
 
 
 def stage_launchers(revision, phase, work):
@@ -134,6 +138,7 @@ def run_phase(plan, files, work):
     """Run one build or test phase and report its exit code and verification evidence."""
     phase, mode, runtime = plan["phase"], plan["mode"], plan["runtime"]
     if (phase not in ("build", "test") or mode not in ("CI_PART1", "CI_PART2")
+            or (phase == "test" and plan.get("test_type") not in TEST_TYPES)
             or type(plan["reduced"]) is not bool or not re.fullmatch(r"\d+\.\d+", runtime)
             or not re.fullmatch(r"\d+\.\d+\.\d+", plan["spark"])):
         raise ValueError("Invalid phase inputs")
@@ -155,15 +160,13 @@ def run_phase(plan, files, work):
         if phase == "build":
             stage = "checkout"
             checkout(plan["source"], SOURCE)
-            env["MVN_OPT"] = ""
         else:
             stage = "test-inputs"
             verify_checkout(plan["source"], SOURCE)
             if any(reports.glob("run_dir*/TEST-pytest-*.xml")):
                 raise ValueError("Refusing stale pytest evidence")
             MARKERS.mkdir(mode=0o700)
-            env.update(SPARK_STARTUP_CHECK=str(work / "spark_readiness.sh"), TEST_TYPE="pre-commit",
-                       LOCAL_JAR_PATH="", SPARK_CONF="")
+            env.update(SPARK_STARTUP_CHECK=str(work / "spark_readiness.sh"), TEST_TYPE=plan["test_type"])
             capture = ["bash", str(work / "run-test-command.sh"), *capture]
         stage_launchers(plan["source"]["revision"], phase, work)
         stage = phase
@@ -175,8 +178,10 @@ def run_phase(plan, files, work):
             # A missing receipt is secondary evidence when the command itself failed.
             failed_command = bool(rc)
             stage = phase if failed_command else "junit"
-            counts = junit(reports)
-            if counts[0] <= counts[1] or counts[2]:
+            counts, empty_report = junit(reports)
+            if empty_report and not failed_command:
+                detail = "pytest report had no executed cases"
+            if empty_report or counts[0] <= counts[1] or counts[2]:
                 raise ValueError("Missing or failed product tests")
             stage = phase if failed_command else "readiness"
             for name in (["databricks", "upstream"] if mode == "CI_PART1" else ["databricks"]):
@@ -194,5 +199,6 @@ def run_phase(plan, files, work):
         detail = "subprocess"
     except (OSError, ValueError, ET.ParseError) as exc:
         rc = rc or 1
-        detail = f"errno {exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else "invalid evidence"
+        if detail is None:
+            detail = f"errno {exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else "invalid evidence"
     return {"ok": rc == 0, "exit": rc, "stage": stage, "junit": counts, "ready": ready, "detail": detail}

@@ -14,3 +14,5 @@
   a failed-jobs rerun, a cancelled group is not a passing result.
 - IT consumes the [standalone Spark archive](../../actions/spark-archive-cache/AGENTS.md).
   Never restore an AMD64 Maven cache on ARM64.
+- When changing test selection, compare parameterized case IDs per Spark shim and phase
+  against premerge logs, including `[reduced-it]`; equal totals can hide different cases.

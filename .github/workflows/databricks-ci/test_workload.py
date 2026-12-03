@@ -143,16 +143,20 @@ class WorkloadTest(unittest.TestCase):
         source = {"revision": "a" * 40, "submodules": dict.fromkeys(workload.SUBMODULES, "b" * 40)}
         profiles = {p: dict(host="https://sample.cloud.databricks.com", driver="gpu", worker="gpu",
                             creator_user_name="owned") for p in workload.CLOUD}
-        secrets = {"DATABRICKS_PROFILES_JSON": json.dumps(profiles),
+        secrets = {"DATABRICKS_PROFILES_JSON": json.dumps(profiles), "TEST_TYPE": "pre-commit",
                    **{f"DATABRICKS_{p.upper()}_TOKEN": "fixture-control-only" for p in profiles}}
         empty = {"stdout": [], "stderr": [], "diagnostics": []}
         with patch.dict(os.environ, secrets, clear=True):
             for p in profiles:
                 env = workload.attempt_env(p, "17.3", "4.0.0", "CI_PART1", False, self.tmp)
+                self.assertEqual(env["TEST_TYPE"], "pre-commit")
+                with patch.dict(os.environ, TEST_TYPE="typo"), self.assertRaisesRegex(ValueError, "TEST_TYPE"):
+                    workload.attempt_env(p, "17.3", "4.0.0", "CI_PART1", False, self.tmp)
                 self.assertFalse(any("SSH" in k or "PRIVKEY" in k for k in env))
                 self.assertEqual(list(self.tmp.iterdir()), [])
                 env["DATABRICKS_CLUSTER_ID"] = "owned"
                 with patch.object(workload, "workspace_api") as api, patch.object(workload, "command_context"), \
+                        patch.object(workload, "driver_payload", wraps=workload.driver_payload) as render, \
                         patch.object(workload, "run_driver") as remote:
                     for phase, report, expected in [
                             ("build", {"ok": True, "exit": 0, "stage": "complete"}, 0),
@@ -166,6 +170,7 @@ class WorkloadTest(unittest.TestCase):
                         remote.return_value = report, empty
                         self.assertEqual(workload.run_workload(phase, env, "owned", self.tmp, source), expected)
                         payload = remote.call_args.args[1]
+                        self.assertEqual(render.call_args.args[0].get("test_type"), "pre-commit" if phase == "test" else None)
                         self.assertNotIn("fixture-control-only", payload)
                         self.assertNotIn("stage_archive", payload)
                         self.assertEqual(hashlib.sha256(payload.encode()).hexdigest(), remote.call_args.args[2])
@@ -221,13 +226,16 @@ sys.exit(int(sys.argv[1]))
         source = {"revision": "a" * 40, "submodules": dict.fromkeys(workload.SUBMODULES, "b" * 40)}
         cap = Path(capture_console.__file__).read_text()
         xml = '<testsuite><testcase name="first"/><testcase name="another"/></testsuite>'
-        for part, rc, evidence, expected in [
-                ("CI_PART1", 0, "good", 0), ("CI_PART1", 0, "no-upstream", 1),
-                ("CI_PART2", 0, "good", 0), ("CI_PART2", 0, "missing-junit", 1),
-                ("CI_PART1", 0, "failure-in-junit", 1), ("CI_PART1", 0, "all-skipped", 1),
-                ("CI_PART1", 0, "stale", 1),
-                ("CI_PART2", 76, "missing-junit", 76)]:
-            with self.subTest(part=part, rc=rc, evidence=evidence), tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
+        for part, reduced, rc, evidence, expected in [
+                ("CI_PART1", False, 0, "good", 0), ("CI_PART1", True, 0, "good", 0),
+                ("CI_PART2", False, 0, "good", 0), ("CI_PART2", True, 0, "good", 0),
+                ("CI_PART1", False, 0, "nightly", 0),
+                ("CI_PART1", False, 0, "no-upstream", 1), ("CI_PART2", False, 0, "missing-junit", 1),
+                ("CI_PART1", False, 0, "failure-in-junit", 1), ("CI_PART1", False, 0, "all-skipped", 1),
+                ("CI_PART2", True, 0, "skipped-sibling", 1), ("CI_PART2", False, 0, "empty-sibling", 1),
+                ("CI_PART2", True, 76, "skipped-sibling", 76),
+                ("CI_PART1", False, 0, "stale", 1), ("CI_PART2", False, 76, "missing-junit", 76)]:
+            with self.subTest(part=part, reduced=reduced, rc=rc, evidence=evidence), tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
                 home = Path(tmp).resolve()
                 tree, work, markers, version = (home / n for n in ("spark-rapids", "work", ".databricks-fallback", "version"))
                 work.mkdir()
@@ -235,8 +243,13 @@ sys.exit(int(sys.argv[1]))
                 reports = tree / "scala2.13/integration_tests/target/run_dir_fixture"
                 reports.mkdir(parents=True)
                 report = reports / "TEST-pytest-fixture.xml"
-                plan = dict(phase="test", source=source, runtime="17.3", spark="4.0.0", reduced=False, mode=part)
+                test_type = "nightly" if evidence == "nightly" else "pre-commit"
+                plan = dict(phase="test", source=source, runtime="17.3", spark="4.0.0",
+                            reduced=reduced, mode=part, test_type=test_type)
                 script = 'test -z "${DATABRICKS_TOKEN:-}${DBFS_CACHE_DIR:-}" || exit 99\n'
+                # Assert what the pinned test launcher receives, not just what the controller sends.
+                expected_env = f"{test_type}:{part}:{str(reduced).lower()}"
+                script += f'[[ "$TEST_TYPE:$TEST_MODE:$REDUCED_IT" == "{expected_env}" ]] || exit 98\n'
                 script += 'bash "$SPARK_STARTUP_CHECK" databricks || exit $?\n'
                 if part == "CI_PART1" and evidence != "no-upstream":
                     script += 'bash "$SPARK_STARTUP_CHECK" upstream || exit $?\n'
@@ -244,6 +257,9 @@ sys.exit(int(sys.argv[1]))
                     text = {"failure-in-junit": "<testsuite><testcase><failure/></testcase></testsuite>",
                             "all-skipped": "<testsuite><testcase><skipped/></testcase></testsuite>"}.get(evidence, xml)
                     script += f"echo '{text}' > '{report}'\n"
+                if evidence in ("skipped-sibling", "empty-sibling"):
+                    sibling = "<testcase><skipped/></testcase>" if evidence == "skipped-sibling" else ""
+                    script += f"echo '<testsuite>{sibling}</testsuite>' > '{reports}/TEST-pytest-other.xml'\n"
                 if evidence == "stale":
                     report.write_text(xml)
                 hook = f"""printf '{{"phase":"READY","runtime":"%s"}}' "$1" > '{markers}'/spark-readiness-"$1".json"""
@@ -257,6 +273,9 @@ sys.exit(int(sys.argv[1]))
                     result = driver.run_phase(plan, files, work)
                 self.assertEqual(result["exit"], expected)
                 self.assertEqual(result["ok"], expected == 0)
+                if not rc and evidence in ("skipped-sibling", "empty-sibling"):
+                    self.assertEqual(result["detail"], "pytest report had no executed cases")
+                    self.assertEqual(result["stage"], "junit")
                 if evidence == "good":
                     self.assertEqual(result["junit"], [2, 0, 0])
                 if evidence == "stale":

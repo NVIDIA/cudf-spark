@@ -34,6 +34,7 @@ jobs:
     env:
       DB_RUNTIME: ${{ fromJSON(inputs.row).runtime }}
       DB_MODE: ${{ fromJSON(inputs.row).mode }}
+      TEST_TYPE: pre-commit
       EXPECTED_TARGET: ${{ inputs.base-branch }}
       EXPECTED_BASE: ${{ inputs.base-sha }}
       EXPECTED_HEAD: ${{ inputs.head-sha }}

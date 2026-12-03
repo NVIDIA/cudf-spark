@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 DB = HERE.parents[2] / "jenkins/databricks"
 sys.path.insert(0, str(DB))  # Trusted checkout, also with python -I.
 from https_transport_v2 import WORKSPACE_URL, command_context, run_driver, workspace_api
-from workload_v2 import SUBMODULES, gitlinks, validate_source
+from workload_v2 import SUBMODULES, TEST_TYPES, gitlinks, validate_source
 
 CLOUD = {"aws2": "aws", "aws": "aws", "azure3": "azure"}
 CLEAN_ENV = {"PATH": os.defpath, "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1",
@@ -82,6 +82,9 @@ def attempt_env(profile, runtime, spark, part, reduced, directory):
     """Build the provider environment for the selected runtime and test part."""
     creator_name(profile)
     runtime_label(runtime)
+    test_type = os.environ.get("TEST_TYPE")
+    if test_type not in TEST_TYPES:
+        raise ValueError("Missing or unsupported Databricks TEST_TYPE")
     if (not re.fullmatch(SPARK_VERSION, spark) or part not in ("CI_PART1", "CI_PART2")
             or type(reduced) is not bool):
         raise ValueError("Invalid Databricks test selection")
@@ -92,7 +95,7 @@ def attempt_env(profile, runtime, spark, part, reduced, directory):
     return {**cleanup_env(profile),
             "DATABRICKS_CLOUD": CLOUD[profile], "DATABRICKS_DRIVER": cfg["driver"],
             "DATABRICKS_WORKER": cfg["worker"], "NUM_WORKERS": "0",
-            "DATABRICKS_RUNTIME": runtime + ".x-gpu-ml-scala2.13", "BASE_SPARK_VERSION": spark,
+            "DATABRICKS_RUNTIME": runtime + ".x-gpu-ml-scala2.13", "BASE_SPARK_VERSION": spark, "TEST_TYPE": test_type,
             "EXTRA_ENVS": f"TEST_MODE={part},REDUCED_IT={str(reduced).lower()}"}
 
 
@@ -140,6 +143,8 @@ def run_workload(phase, env, cluster_id, directory, source):
     mode = options[1]
     plan = dict(source=source, runtime=runtime, spark=spark, mode=mode, phase=phase,
                 reduced=options[2] == "true")
+    if phase == "test":
+        plan["test_type"] = env["TEST_TYPE"]
     files = {"capture.py": (HERE / "capture_console.py").read_text()}
     payload = driver_payload(plan, files)
     call = workspace_api(env["DATABRICKS_HOST"], env["DATABRICKS_TOKEN"])
@@ -171,7 +176,8 @@ def finish_phase(plan, report, snapshot):
     if rc:
         reason = stage if stage in ("runtime", "checkout", "build", "test-inputs", "test", "junit", "readiness") else "driver"
         detail = report.get("detail")
-        safe = isinstance(detail, str) and re.fullmatch(r"timeout|subprocess|invalid evidence|errno [0-9]{1,3}", detail)
+        safe = isinstance(detail, str) and re.fullmatch(
+            r"timeout|subprocess|invalid evidence|pytest report had no executed cases|errno [0-9]{1,3}", detail)
         suffix = f", {detail}" if safe else ""
         print(f"Databricks {phase}: {reason} failed (exit={rc}{suffix})", flush=True)
     if phase == "test":
