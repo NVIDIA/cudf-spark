@@ -381,7 +381,7 @@ prepare_spark() {
     tar zxf $SPARK_HOME.tgz -C $ARTF_ROOT && rm -f $SPARK_HOME.tgz
     # copy python path libs to container /tmp instead of workspace to avoid ephemeral PVC issue
     TMP_PYTHON=/tmp/$(date +"%Y%m%d")
-    rm -rf $TMP_PYTHON && cp -r $SPARK_HOME/python $TMP_PYTHON
+    rm -rf $TMP_PYTHON && cp -R $SPARK_HOME/python $TMP_PYTHON
     export PYTHONPATH=$TMP_PYTHON/python:$TMP_PYTHON/python/pyspark/:$(echo -n $TMP_PYTHON/python/lib/py4j-*-src.zip)
 }
 
