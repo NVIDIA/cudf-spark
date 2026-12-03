@@ -223,10 +223,10 @@ class WindowRetrySuite
     }
   }
 
-  private def runningSumIterator(
+  private def runningSumIteratorWithOrders(
       frameType: FrameType,
       partitioned: Boolean,
-      batches: Seq[(Seq[Int], Seq[java.lang.Long])]): GpuRunningWindowIterator = {
+      batches: Seq[(Seq[Int], Seq[Long], Seq[java.lang.Long])]): GpuRunningWindowIterator = {
     val partSpec = if (partitioned) {
       Seq(GpuBoundReference(0, IntegerType, nullable = false)(ExprId(0), "part"))
     } else {
@@ -240,11 +240,10 @@ class WindowRetrySuite
     val spec = GpuWindowSpecDefinition(partSpec, order, frame)
     val sum = GpuWindowExpression(GpuBasicSum(value, LongType, true), spec)
     // Allocate lazily so an overflow does not leave unconsumed GPU batches open.
-    val starts = batches.map(_._2.size).scanLeft(0)(_ + _)
-    val input = batches.iterator.zip(starts.iterator).map { case ((parts, values), start) =>
+    val input = batches.iterator.map { case (parts, orders, values) =>
       withResource(new Table.TestBuilder()
           .column(parts.map(Int.box): _*)
-          .column((start until start + values.size).map(i => Long.box(i.toLong)): _*)
+          .column(orders.map(Long.box): _*)
           .column(values: _*)
           .build()) { table =>
         GpuColumnVector.from(table, Array[DataType](IntegerType, LongType, LongType))
@@ -252,6 +251,18 @@ class WindowRetrySuite
     }
     new GpuRunningWindowIterator(input, Seq(GpuAlias(sum, "sum")()), partSpec, order,
       Array(LongType), NoopMetric, NoopMetric, NoopMetric)
+  }
+
+  private def runningSumIterator(
+      frameType: FrameType,
+      partitioned: Boolean,
+      batches: Seq[(Seq[Int], Seq[java.lang.Long])]): GpuRunningWindowIterator = {
+    val starts = batches.map(_._2.size).scanLeft(0)(_ + _)
+    val withOrders = batches.zip(starts).map { case ((parts, values), start) =>
+      val orders = (start until start + values.size).map(_.toLong)
+      (parts, orders, values)
+    }
+    runningSumIteratorWithOrders(frameType, partitioned, withOrders)
   }
 
   for (frameType <- Seq(RowFrame, RangeFrame);
@@ -337,6 +348,95 @@ class WindowRetrySuite
           }
         }
         assert(iter.isEmpty)
+      }
+    }
+  }
+
+  for (partitioned <- Seq(false, true); negative <- Seq(false, true)) {
+    test(s"ANSI running RANGE sum rejects intra-peer overflow: " +
+        s"partitioned=$partitioned negative=$negative") {
+      val carry = if (negative) 1L else -1L
+      val edge = if (negative) Long.MinValue else Long.MaxValue
+      val over = if (negative) -2L else 2L
+      // Peer total is carry + edge + over + cancel == edge (valid), while the intermediate
+      // prefix carry + edge + over overflows by 1.
+      val cancel = carry
+      val batches = Seq(
+        (Seq(0), Seq(0L), Seq[java.lang.Long](carry)),
+        (Seq(0, 0, 0), Seq(1L, 1L, 1L), Seq[java.lang.Long](edge, over, cancel)))
+      withResource(runningSumIteratorWithOrders(RangeFrame, partitioned, batches)) { iter =>
+        withResource(iter.next()) { batch =>
+          assertResult(1)(batch.numRows())
+        }
+        intercept[ArithmeticException] {
+          withResource(iter.next()) { _ => () }
+        }
+      }
+    }
+  }
+
+  for (partitioned <- Seq(false, true)) {
+    test(s"ANSI running RANGE sum projects valid peer groups and preserves nulls: " +
+        s"partitioned=$partitioned") {
+      val batches = Seq(
+        (Seq(0, 0, 0), Seq(0L, 0L, 1L), Seq[java.lang.Long](null, null, -1L)),
+        (Seq(0, 0, 0, 0, 0), Seq(2L, 2L, 2L, 3L, 3L),
+          Seq[java.lang.Long](Long.MaxValue, -1L, 2L, null, null)),
+        (Seq(1, 1, 1), Seq(4L, 4L, 4L), Seq[java.lang.Long](null, -5L, null)))
+      val lastPeer = if (partitioned) -5L else Long.MaxValue - 5L
+      val expected = Seq(
+        Seq[java.lang.Long](null, null, -1L),
+        Seq[java.lang.Long](Long.MaxValue, Long.MaxValue, Long.MaxValue,
+          Long.MaxValue, Long.MaxValue),
+        Seq[java.lang.Long](lastPeer, lastPeer, lastPeer))
+      withResource(runningSumIteratorWithOrders(RangeFrame, partitioned, batches)) { iter =>
+        expected.foreach { rows =>
+          withResource(iter.next()) { batch =>
+            withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+              assertResult(rows.size)(host.getRowCount.toInt)
+              rows.zipWithIndex.foreach { case (value, row) =>
+                if (value == null) {
+                  assert(host.isNullAt(row))
+                } else {
+                  assert(!host.isNullAt(row))
+                  assertResult(value.longValue())(host.getLong(row))
+                }
+              }
+            }
+          }
+        }
+        assert(iter.isEmpty)
+      }
+    }
+
+    test(s"ANSI running RANGE sum restores fixer state on late GpuSplitAndRetryOOM: " +
+        s"partitioned=$partitioned") {
+      val batches = Seq(
+        (Seq(0), Seq(0L), Seq[java.lang.Long](10L)),
+        (Seq(0, 0, 0, 0), Seq(1L, 2L, 3L, 4L), Seq[java.lang.Long](1L, 2L, 3L, 4L)))
+      val expected = Seq(10L, 11L, 13L, 16L, 20L)
+      (0 to 12).foreach { skipCount =>
+        withResource(runningSumIteratorWithOrders(RangeFrame, partitioned, batches)) { iter =>
+          val actual = scala.collection.mutable.ArrayBuffer[Long]()
+          withResource(iter.next()) { batch1 =>
+            withResource(batch1.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+              (0 until host.getRowCount.toInt).foreach(i => actual += host.getLong(i))
+            }
+          }
+          // Materialize batch 2 before injecting OOM at varying allocation offsets so both
+          // pre-fixUp and post-fixUp (peer projection) retries are exercised.
+          assert(iter.hasNext)
+          RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+            RmmSpark.OomInjectionType.GPU.ordinal, skipCount)
+          while (iter.hasNext) {
+            withResource(iter.next()) { batch =>
+              withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+                (0 until host.getRowCount.toInt).foreach(i => actual += host.getLong(i))
+              }
+            }
+          }
+          assertResult(expected)(actual.toSeq)
+        }
       }
     }
   }

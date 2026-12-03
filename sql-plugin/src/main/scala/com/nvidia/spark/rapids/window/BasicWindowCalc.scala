@@ -22,7 +22,7 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf
-import ai.rapids.cudf.{AggregationOverWindow, DType, GroupByOptions, GroupByScanAggregation, NullPolicy, ReplacePolicyWithColumn, Scalar, ScanAggregation, ScanType, Table, WindowOptions}
+import ai.rapids.cudf.{AggregationOverWindow, DType, GroupByOptions, GroupByScanAggregation, NullPolicy, ReplacePolicyWithColumn, RollingAggregation, Scalar, ScanAggregation, ScanType, Table, WindowOptions}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.shims.GpuWindowUtil
@@ -354,6 +354,13 @@ class GroupedAggregations {
   private val runningWindowOptimizedData =
     mutable.HashMap[BoundGpuWindowFunction, ArrayBuffer[Int]]()
 
+  // ANSI integral running RANGE SUMs run through row-wise prefix scans first so every
+  // intra-peer addition is overflow-checked before projecting each peer group's final sum.
+  private val ansiRunningRangeSpecs =
+    mutable.LinkedHashMap[GpuSpecifiedWindowFrame, ArrayBuffer[Int]]()
+
+  def hasAnsiRunningRangeSums: Boolean = ansiRunningRangeSpecs.nonEmpty
+
   /**
    * Add an aggregation.
    * @param win the window this aggregation is over.
@@ -362,6 +369,10 @@ class GroupedAggregations {
    */
   def addAggregation(win: GpuWindowExpression, inputLocs: Array[Int], outputIndex: Int): Unit = {
     val forSpec = if (win.isOptimizedRunningWindow) {
+      if (win.isAnsiRunningRangeSum) {
+        ansiRunningRangeSpecs.getOrElseUpdate(
+          win.normalizedFrameSpec, ArrayBuffer.empty) += outputIndex
+      }
       runningWindowOptimizedData
     } else {
       data.getOrElseUpdate(win.normalizedFrameSpec, mutable.HashMap.empty)
@@ -650,6 +661,48 @@ class GroupedAggregations {
   }
 
   /**
+   * Project checked row-wise running prefix sums onto their RANGE peer groups by selecting the
+   * last prefix value in each (partition, order) peer group.
+   */
+  def projectAnsiRunningRangeSums(
+      boundOrderSpec: Seq[SortOrder],
+      partCols: Array[cudf.ColumnVector],
+      orderCols: Array[cudf.ColumnVector],
+      outputColumns: Array[cudf.ColumnVector]): Unit = {
+    if (ansiRunningRangeSpecs.nonEmpty && orderCols.nonEmpty && orderCols.head.getRowCount > 0) {
+      val partIndices = partCols.indices.toArray
+      val orderIndices = (partCols.length until (partCols.length + orderCols.length)).toArray
+      val valueStartIndex = partCols.length + orderCols.length
+      ansiRunningRangeSpecs.foreach { case (frameSpec, outputIndexes) =>
+        val tableCols = new Array[cudf.ColumnVector](valueStartIndex + outputIndexes.length)
+        System.arraycopy(partCols, 0, tableCols, 0, partCols.length)
+        System.arraycopy(orderCols, 0, tableCols, partCols.length, orderCols.length)
+        outputIndexes.indices.foreach { idx =>
+          tableCols(valueStartIndex + idx) = outputColumns(outputIndexes(idx))
+        }
+        val projected = withResource(GroupedAggregations.getWindowOptions(
+            boundOrderSpec, orderIndices, frameSpec, minPeriods = 1)) { windowOpts =>
+          val aggs = outputIndexes.indices.map { idx =>
+            RollingAggregation.nth(-1, NullPolicy.INCLUDE)
+              .onColumn(valueStartIndex + idx)
+              .overWindow(windowOpts)
+          }
+          withResource(new Table(tableCols: _*)) { table =>
+            table.groupBy(partIndices: _*).aggregateWindowsOverRanges(aggs: _*)
+          }
+        }
+        withResource(projected) { _ =>
+          outputIndexes.zipWithIndex.foreach { case (outIndex, resultIndex) =>
+            withResource(outputColumns(outIndex)) { _ =>
+              outputColumns(outIndex) = projected.getColumn(resultIndex).incRefCount()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Do all of the aggregations and put them in the output columns. There may be extra processing
    * after this before you get to a final result.
    */
@@ -660,6 +713,11 @@ class GroupedAggregations {
       inputCb: ColumnarBatch,
       outputColumns: Array[cudf.ColumnVector]): Unit = {
     doRunningWindowOptimizedAggs(isRunningBatched, partByPositions, inputCb, outputColumns)
+    if (!isRunningBatched && hasAnsiRunningRangeSums) {
+      val partCols = partByPositions.map(inputCb.column(_).asInstanceOf[GpuColumnVector].getBase)
+      val orderCols = orderByPositions.map(inputCb.column(_).asInstanceOf[GpuColumnVector].getBase)
+      projectAnsiRunningRangeSums(boundOrderSpec, partCols, orderCols, outputColumns)
+    }
     doRowAggs(isRunningBatched, boundOrderSpec, orderByPositions, partByPositions,
       inputCb, outputColumns)
     doRangeAggs(isRunningBatched, boundOrderSpec, orderByPositions, partByPositions,
@@ -781,6 +839,15 @@ trait BasicWindowCalc {
 
       outputColumns
     }
+  }
+
+  def hasAnsiRunningRangeSums: Boolean = aggregations.hasAnsiRunningRangeSums
+
+  def projectAnsiRunningRangeSums(
+      partCols: Array[cudf.ColumnVector],
+      orderCols: Array[cudf.ColumnVector],
+      outputColumns: Array[cudf.ColumnVector]): Unit = {
+    aggregations.projectAnsiRunningRangeSums(boundOrderSpec, partCols, orderCols, outputColumns)
   }
 
   def convertToBatch(dataTypes: Array[DataType],

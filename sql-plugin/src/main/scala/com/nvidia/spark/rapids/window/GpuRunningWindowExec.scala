@@ -123,30 +123,40 @@ class GpuRunningWindowIterator(
           var newParts: Option[Array[Scalar]] = None
           val fixedUp = try {
             // we backup the fixers state and restore it in the event of a retry
+            fixers.values.foreach(_.checkpoint())
             withRestoreOnRetry(fixers.values.toSeq) {
               withResource(GpuProjectExec.project(cb, boundPartitionSpec)) { parts =>
                 val partColumns = GpuColumnVector.extractBases(parts)
                 withResourceIfAllowed(arePartsEqual(lastParts, partColumns)) { partsEqual =>
-                  val fixedUp = if (fixerNeedsOrderMask) {
+                  val fixedUp = if (fixerNeedsOrderMask || hasAnsiRunningRangeSums) {
                     withResource(GpuProjectExec.project(cb, boundOrderColumns)) { order =>
                       val orderColumns = GpuColumnVector.extractBases(order)
-                      // We need to fix up the rows that are part of the same batch as the end of
-                      // the last batch
-                      withResourceIfAllowed(areOrdersEqual(lastOrder, orderColumns, partsEqual)) {
-                        orderEqual =>
-                          closeOnExcept(fixUpAll(basic, fixers, partsEqual, Some(orderEqual))) {
-                            fixedUp =>
-                              newOrder = Some(getScalarRow(numRows - 1, orderColumns))
-                              fixedUp
-                          }
+                      val rawFixedUp = if (fixerNeedsOrderMask) {
+                        // We need to fix up the rows that are part of the same batch as the end of
+                        // the last batch
+                        withResourceIfAllowed(areOrdersEqual(lastOrder, orderColumns, partsEqual)) {
+                          orderEqual =>
+                            fixUpAll(basic, fixers, partsEqual, Some(orderEqual))
+                        }
+                      } else {
+                        fixUpAll(basic, fixers, partsEqual, None)
+                      }
+                      closeOnExcept(rawFixedUp) { _ =>
+                        projectAnsiRunningRangeSums(partColumns, orderColumns, rawFixedUp)
+                        if (fixerNeedsOrderMask) {
+                          newOrder = Some(getScalarRow(numRows - 1, orderColumns))
+                        }
+                        rawFixedUp
                       }
                     }
                   } else {
                     // No ordering needed
                     fixUpAll(basic, fixers, partsEqual, None)
                   }
-                  newParts = Some(getScalarRow(numRows - 1, partColumns))
-                  fixedUp
+                  closeOnExcept(fixedUp) { _ =>
+                    newParts = Some(getScalarRow(numRows - 1, partColumns))
+                    fixedUp
+                  }
                 }
               }
             }
@@ -163,10 +173,11 @@ class GpuRunningWindowIterator(
         }
       }
     }.map { case (batch, newParts, newOrder) =>
-      // this section is outside of the retry logic because the calls to saveLastParts
-      // and saveLastOrders can potentially close GPU resources
+      // this section is outside of the retry logic because the calls to saveLastParts,
+      // saveLastOrders, and clearCheckpoint can potentially close GPU resources
       newParts.foreach(saveLastParts)
       newOrder.foreach(saveLastOrder)
+      fixers.values.foreach(_.clearCheckpoint())
       batch
     }
   }
