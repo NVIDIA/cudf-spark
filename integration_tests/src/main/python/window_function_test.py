@@ -379,8 +379,11 @@ def _bounded_sum_window_plan_classes(data_gen, ansi, bounded=True):
     if isinstance(sum_type, LongType):
         return 'WindowExec', ''
     if isinstance(sum_type, DecimalType) and sum_type.precision <= 8:
-        # DecimalAggregates may inline UnscaledValue (GPU eligible), or project it
-        # into a BIGINT attribute before the window (conservative CPU fallback).
+        # On Apache Spark, DecimalAggregates inlines UnscaledValue so isSmallDecimalSumInput
+        # keeps the window on GPU. Other runtimes (e.g. Databricks) may project UnscaledValue
+        # into a BIGINT attribute before the window, triggering the conservative CPU fallback.
+        if is_apache_runtime():
+            return '', 'WindowExec'
         return '', ''
     return '', 'WindowExec'
 
@@ -3191,8 +3194,7 @@ def test_window_aggs_for_negative_rows_unpartitioned(data_gen, batch_size, ansi)
 @pytest.mark.parametrize('ansi', [False, True], ids=['NOT_ANSI', 'ANSI'])
 def test_window_aggs_for_batched_finite_row_windows_partitioned(data_gen, batch_size, ansi):
     exist_classes, non_exist_classes = _bounded_sum_window_plan_classes(data_gen, ansi)
-    if not ansi:
-        exist_classes = 'GpuBatchedBoundedWindowExec'
+    exist_classes = f'{exist_classes},GpuBatchedBoundedWindowExec' if exist_classes else 'GpuBatchedBoundedWindowExec'
     # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
     conf = {'spark.sql.ansi.enabled': ansi, 'spark.rapids.sql.batchSizeBytes': batch_size,
             'spark.sql.adaptive.enabled': 'false'}
@@ -3238,8 +3240,7 @@ def test_window_aggs_for_batched_finite_row_windows_partitioned(data_gen, batch_
 @pytest.mark.parametrize('ansi', [False, True], ids=['NOT_ANSI', 'ANSI'])
 def test_window_aggs_for_batched_finite_row_windows_unpartitioned(data_gen, batch_size, ansi):
     exist_classes, non_exist_classes = _bounded_sum_window_plan_classes(data_gen, ansi)
-    if not ansi:
-        exist_classes = 'GpuBatchedBoundedWindowExec'
+    exist_classes = f'{exist_classes},GpuBatchedBoundedWindowExec' if exist_classes else 'GpuBatchedBoundedWindowExec'
     # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
     conf = {'spark.sql.ansi.enabled': ansi, 'spark.rapids.sql.batchSizeBytes': batch_size,
             'spark.sql.adaptive.enabled': 'false'}
