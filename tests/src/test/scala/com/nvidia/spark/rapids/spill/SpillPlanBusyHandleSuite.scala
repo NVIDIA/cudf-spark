@@ -52,7 +52,8 @@ class SpillPlanBusyHandleSuite extends AnyFunSuite {
     store.track(busy)
     store.track(ready)
     try {
-      val plan = store.makeSpillPlan(ready.approxSizeInBytes)
+      val plan = new store.SpillPlan()
+      store.addToSpillPlan(plan, store.handlesInSpillOrder(), ready.approxSizeInBytes)
       assertResult(ready.approxSizeInBytes)(plan.trySpill())
       assertResult(0)(busy.calls)
       assertResult(1)(ready.calls)
