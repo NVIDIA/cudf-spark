@@ -43,15 +43,13 @@ import org.apache.iceberg.shaded.org.apache.parquet.io.SeekableInputStream;
  * Metadata needed by GPU Iceberg scans. Footer bytes come from FileCache or PerfIO readTail;
  * the parsed footer is retained by this reader. Iceberg evaluates row-group predicates using
  * the direct metadata providers below, without opening a CPU ParquetFileReader.
- * Each scan task owns a reader, its range reader, and its codec factory; dictionary stores must
- * close before the reader.
+ * Each scan task owns a reader and its codec factory; dictionary stores must close before the reader.
  */
 public final class GpuParquetFileReader implements Closeable {
   private final IcebergInputFile inputFile;
   private final Path filePath;
   private final ParquetReadOptions options;
   private final scala.collection.immutable.Map<String, GpuMetric> metrics;
-  private final GpuParquetRangeReader ranges;
   private ParquetMetadata footer;
 
   public GpuParquetFileReader(IcebergInputFile inputFile, ParquetReadOptions options,
@@ -65,7 +63,6 @@ public final class GpuParquetFileReader implements Closeable {
     this.filePath = filePath;
     this.options = options;
     this.metrics = metrics;
-    this.ranges = new GpuParquetRangeReader(inputFile);
   }
 
   public ParquetMetadata getFooter() {
@@ -98,12 +95,16 @@ public final class GpuParquetFileReader implements Closeable {
 
   /** Each returned store owns its decoded pages and must be closed after that row group's filtering. */
   public Function<BlockMetaData, GpuParquetDictionaryPageReadStore> getDictionaryReaders() {
-    return GpuParquetDictionaryPageReadStore.factory(ranges, options);
+    return GpuParquetDictionaryPageReadStore.factory(inputFile, options);
   }
 
-  /** Readers from one factory share bounded bloom read-ahead across row groups. */
   public Function<BlockMetaData, BloomFilterReader> getBloomFilterReaders() {
-    return GpuParquetBloomFilterReader.factory(ranges);
+    return GpuParquetBloomFilterReader.factory(inputFile);
+  }
+
+  public Function<BlockMetaData, BloomFilterReader> getBloomFilterReaders(
+      GpuMetric bloomLoadTime, GpuMetric bloomLoadCount) {
+    return GpuParquetBloomFilterReader.factory(inputFile, bloomLoadTime, bloomLoadCount);
   }
 
   @Override

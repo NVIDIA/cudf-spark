@@ -108,9 +108,10 @@ public class ShimUtils {
 
     public static IntPredicate rowGroupFilter(
             GpuParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
-            Expression filter, boolean caseSensitive, GpuMetric dictFilterTime) {
+            Expression filter, boolean caseSensitive,
+            scala.collection.immutable.Map<String, GpuMetric> metrics) {
         return IMPL.rowGroupFilter(
-                reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime);
+                reader, requiredSchema, fileSchema, filter, caseSensitive, metrics);
     }
 
     public static int bloomFilterLength(ColumnChunkMetaData column) {

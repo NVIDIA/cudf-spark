@@ -21,8 +21,10 @@ import java.util.function.{BiPredicate, Function => JFunction, IntPredicate}
 
 import scala.collection.JavaConverters._
 
+import com.nvidia.spark.rapids.{GpuMetric, NoopMetric}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.GpuMetric
+import com.nvidia.spark.rapids.GpuMetric.{ICEBERG_BLOOM_FILTER_TIME, ICEBERG_BLOOM_LOAD_COUNT,
+  ICEBERG_BLOOM_LOAD_TIME, ICEBERG_DICT_FILTER_TIME, ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM}
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.iceberg.Schema
 import org.apache.iceberg.expressions.{Binder, Expression}
@@ -51,14 +53,19 @@ object ParquetReadUtils {
       fileSchema: MessageType,
       filter: Expression,
       caseSensitive: Boolean,
-      dictFilterTime: GpuMetric): IntPredicate = {
+      metrics: Map[String, GpuMetric]): IntPredicate = {
+    val dictFilterTime = metrics.getOrElse(ICEBERG_DICT_FILTER_TIME, NoopMetric)
+    val bloomLoadTime = metrics.getOrElse(ICEBERG_BLOOM_LOAD_TIME, NoopMetric)
+    val bloomLoadCount = metrics.getOrElse(ICEBERG_BLOOM_LOAD_COUNT, NoopMetric)
+    val bloomFilterTime = metrics.getOrElse(ICEBERG_BLOOM_FILTER_TIME, NoopMetric)
+    val bloomPruned = metrics.getOrElse(ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM, NoopMetric)
     val dictionaries = reader.getDictionaryReaders
     rowGroupFilter(reader.getRowGroups, requiredSchema, fileSchema, filter, caseSensitive,
-      dictFilterTime, (block, dictionary) => {
+      dictFilterTime, bloomFilterTime, bloomPruned, (block, dictionary) => {
         withResource(dictionaries.apply(block)) { store =>
           dictionary.shouldRead(fileSchema, block, store)
         }
-      }, reader.getBloomFilterReaders)
+      }, reader.getBloomFilterReaders(bloomLoadTime, bloomLoadCount))
   }
 
   // Dictionary callbacks own the store lifetime for each row group.
@@ -69,6 +76,8 @@ object ParquetReadUtils {
       filter: Expression,
       caseSensitive: Boolean,
       dictFilterTime: GpuMetric,
+      bloomFilterTime: GpuMetric,
+      bloomPrunedRowGroups: GpuMetric,
       readDictionary: BiPredicate[BlockMetaData, ParquetDictionaryRowGroupFilter],
       blooms: JFunction[BlockMetaData, BloomFilterReader]): IntPredicate = {
     // Older filters treat absent columns as null, ignoring initial defaults. Spark must
@@ -84,8 +93,15 @@ object ParquetReadUtils {
         stats.shouldRead(fileSchema, block) &&
           dictFilterTime.ns {
             readDictionary.test(block, dictionary)
-          } &&
-          bloom.shouldRead(fileSchema, block, blooms.apply(block))
+          } && {
+            val keep = bloomFilterTime.ns {
+              bloom.shouldRead(fileSchema, block, blooms.apply(block))
+            }
+            if (!keep) {
+              bloomPrunedRowGroups += 1L
+            }
+            keep
+          }
       }
       shouldRead
     }

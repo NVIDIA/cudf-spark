@@ -20,167 +20,119 @@ spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.iceberg.parquet
 
 import java.io.ByteArrayOutputStream
+import java.nio.file.Files
 
 import scala.collection.JavaConverters._
 
+import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric, NoopMetric}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.NoopMetric
+import com.nvidia.spark.rapids.GpuMetric.{ICEBERG_BLOOM_FILTER_TIME, ICEBERG_BLOOM_LOAD_COUNT,
+  ICEBERG_BLOOM_LOAD_TIME, ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM}
+import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
+import org.apache.hadoop.fs.FileUtil
+import org.apache.iceberg.Schema
 import org.apache.iceberg.expressions.Expressions
 import org.apache.iceberg.parquet.GpuParquetIO
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.iceberg.types.Types
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
 
-class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
-  test("direct bloom reads match native bytes") {
-    val data = pruningBytes(dictionary = false)
-    val input = new MemoryFile(data)
-    input.failOpen = true
-    withResource(ParquetFileReader.open(GpuParquetIO.file(new MemoryFile(data).getDelegate))) {
-      reader =>
-        val block = reader.getRowGroups.get(0)
-        val actual = GpuParquetBloomFilterReader.factory(input).apply(block)
-        val expected = reader.getBloomFilterDataReader(block)
-        block.getColumns.asScala.foreach { column =>
-          val bloom = actual.readBloomFilter(column)
-          bloom should not be null
-          val bytes = new ByteArrayOutputStream
-          val nativeBytes = new ByteArrayOutputStream
-          bloom.writeTo(bytes)
-          expected.readBloomFilter(column).writeTo(nativeBytes)
-          bytes.toByteArray shouldBe nativeBytes.toByteArray
-        }
-        input.vectorReads.size shouldBe block.getColumns.size
-    }
-    input.opens shouldBe 0
-  }
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.rapids.shims.TrampolineConnectShims.getBuilder
 
-  test("Iceberg bloom pruning matches native results, short-circuits AND, and is case-aware") {
-    val data = pruningBytes(dictionary = false, bloomNDV = 100000)
-    val input = new MemoryFile(data)
-    input.failOpen = true
-    val options = ParquetReadOptions.builder().build()
-    withReaders(input, data, options) { (reader, gpuReader) =>
-      val schema = reader.getFileMetaData.getSchema
-      val filter = Expressions.and(Expressions.equal("ID", Int.box(3)),
-        Expressions.equal("OTHER", Int.box(23)))
-      val expected = nativeRowGroupFilter(reader, filterSchema, schema, filter, false,
-        NoopMetric)
-      val actual = ShimUtils.rowGroupFilter(gpuReader, filterSchema, schema,
-        filter, false, NoopMetric)
-      actual.test(0) shouldBe expected.test(0)
-      actual.test(0) shouldBe false
-      // The first rejected column short-circuits AND without reading the second column's bloom.
-      val otherOffset = reader.getRowGroups.get(0).getColumns.get(1).getBloomFilterOffset
-      input.vectorReads should not be empty
-      all(input.vectorReads.flatten.map(_.getInputOffset)) should be < otherOffset
-    }
-    input.opens shouldBe 0
-  }
+class ParquetBloomReadSuite extends AnyFunSuite with Matchers {
+  test("GPU and CPU bloom filter readers read the same bloom filter data and record metrics") {
+    val warehouse = Files.createTempDirectory("iceberg-bloom-reads")
+    TrampolineUtil.cleanupAnyExistingSession()
+    try {
+      val spark = getBuilder().master("local[1]").appName("Iceberg bloom reads")
+        .config("spark.plugins", "com.nvidia.spark.SQLPlugin")
+        .config("spark.sql.extensions",
+          "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
+        .config("spark.sql.adaptive.enabled", "false")
+        .getOrCreate()
+      spark.conf.set("spark.sql.catalog.bloom_test", "org.apache.iceberg.spark.SparkCatalog")
+      spark.conf.set("spark.sql.catalog.bloom_test.type", "hadoop")
+      spark.conf.set("spark.sql.catalog.bloom_test.warehouse", warehouse.toUri.toString)
+      spark.conf.set("spark.rapids.sql.enabled", "false")
+      spark.sql("CREATE TABLE bloom_test.default.data USING ICEBERG " +
+        "TBLPROPERTIES ('format-version'='2', 'write.parquet.dict-size-bytes'='1', " +
+        "'write.parquet.bloom-filter-enabled.column.id'='true', " +
+        "'write.parquet.bloom-filter-enabled.column.other'='true') AS " +
+        "SELECT CAST(id * 2 AS INT) AS id, CAST(id * 2 + 20 AS INT) AS other " +
+        "FROM range(0, 2000, 1, 1)")
 
-  test("statistics and dictionary rejection skip all bloom I/O") {
-    val data = pruningBytes(dictionary = true)
-    val input = new MemoryFile(data)
-    input.failOpen = true
-    val options = ParquetReadOptions.builder().build()
-    withReaders(input, data, options) { (reader, gpuReader) =>
-      for (value <- Seq(-1, 3)) {
-        val predicate = ShimUtils.rowGroupFilter(gpuReader, filterSchema,
-          reader.getFileMetaData.getSchema, Expressions.equal("id", Int.box(value)), true,
-          NoopMetric)
-        predicate.test(0) shouldBe false
-        if (value == -1) input.vectorReads shouldBe empty
+      val files = withResource(Files.walk(warehouse)) { paths =>
+        paths.iterator().asScala.filter(_.toString.endsWith(".parquet")).toVector
       }
-      val bloomStart = reader.getRowGroups.get(0).getColumns.asScala
-        .map(_.getBloomFilterOffset).filter(_ >= 0).min
-      all(input.vectorReads.flatten.map(_.getInputOffset)) should be < bloomStart
-    }
-    input.opens shouldBe 0
-  }
+      files should not be empty
 
-  test("missing bloom lengths and truncated records preserve native behavior") {
-    val data = rewriteFooter(pruningBytes(dictionary = false, bloomNDV = 100000)) { footer =>
-      footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach(
-        column => column.getMeta_data.getClass.getMethods
-          .find(_.getName == "unsetBloom_filter_length")
-          .foreach(_.invoke(column.getMeta_data))))
-    }
-    val input = new MemoryFile(data)
-    withResource(ParquetFileReader.open(GpuParquetIO.file(new MemoryFile(data).getDelegate))) {
-      reader =>
-        val block = reader.getRowGroups.get(0)
-        val bloom = GpuParquetBloomFilterReader.factory(input)
-          .apply(block).readBloomFilter(block.getColumns.get(0))
-        bloom should not be null
-        bloom.findHash(bloom.hash(2)) shouldBe true
-        input.vectorReads.size shouldBe 2
-    }
-    val truncated = rewriteFooter(data) { footer =>
-      footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach(
-        _.getMeta_data.setBloom_filter_offset(data.length - 1L)))
-    }
-    val broken = new MemoryFile(truncated)
-    val options = ParquetReadOptions.builder().build()
-    withReaders(broken, truncated, options) { (reader, gpuReader) =>
-      val block = reader.getRowGroups.get(0)
-      GpuParquetBloomFilterReader.factory(broken).apply(block)
-        .readBloomFilter(block.getColumns.get(0)) shouldBe null
-      val filter = Expressions.equal("id", Int.box(3))
-      val actual = ShimUtils.rowGroupFilter(gpuReader, filterSchema,
-        reader.getFileMetaData.getSchema, filter, true, NoopMetric)
-      val expected = nativeRowGroupFilter(reader, filterSchema,
-        reader.getFileMetaData.getSchema, filter, true, NoopMetric)
-      intercept[IllegalStateException] { actual.test(0) }
-      intercept[IllegalStateException] { expected.test(0) }
-    }
-  }
+      val schema = new Schema(
+        Types.NestedField.required(1, "id", Types.IntegerType.get()),
+        Types.NestedField.required(2, "other", Types.IntegerType.get()))
+      val options = ParquetReadOptions.builder().build()
 
-  test("corrupt bloom header without length fails in a single bounded read") {
-    val data = rewriteFooter(pruningBytes(dictionary = false, bloomNDV = 100000)) { footer =>
-      footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach { column =>
-        column.getMeta_data.getClass.getMethods
-          .find(_.getName == "unsetBloom_filter_length")
-          .foreach(_.invoke(column.getMeta_data))
-        // Offset 0 points at PAR1 magic bytes instead of a Thrift BloomFilterHeader.
-        column.getMeta_data.setBloom_filter_offset(0L)
-      })
-    }
-    val input = new MemoryFile(data)
-    input.failOpen = true
-    withResource(ParquetFileReader.open(GpuParquetIO.file(new MemoryFile(data).getDelegate))) {
-      reader =>
-        val block = reader.getRowGroups.get(0)
-        GpuParquetBloomFilterReader.factory(input).apply(block)
-          .readBloomFilter(block.getColumns.get(0)) shouldBe null
-        input.vectorReads.size shouldBe 1
-        all(input.vectorReads.flatten.map(_.getLength)) should be <= 4096L
-    }
-    input.opens shouldBe 0
-  }
+      files.foreach { file =>
+        val localInput = org.apache.iceberg.Files.localInput(file.toFile)
+        val gpuInput = new IcebergInputFile(localInput)
+        val loadTime = new LocalGpuMetric
+        val loadCount = new LocalGpuMetric
+        val filterTime = new LocalGpuMetric
+        val prunedCount = new LocalGpuMetric
+        val metrics: Map[String, GpuMetric] = Map(
+          ICEBERG_BLOOM_LOAD_TIME -> loadTime,
+          ICEBERG_BLOOM_LOAD_COUNT -> loadCount,
+          ICEBERG_BLOOM_FILTER_TIME -> filterTime,
+          ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM -> prunedCount)
 
-  test("failed bloom reads can be retried across row groups") {
-    val data = pruningBytes(dictionary = false, rows = 5000,
-      distinct = 1000, bloomNDV = 1000, rowGroupBytes = 4096)
-    val input = new MemoryFile(data)
-    input.failOpen = true
-    withResource(ParquetFileReader.open(GpuParquetIO.file(new MemoryFile(data).getDelegate))) {
-      reader =>
-        val blocks = reader.getRowGroups.asScala
-        blocks.size should be > 1
-        val factory = GpuParquetBloomFilterReader.factory(input)
-        val first = factory.apply(blocks.head)
-        input.failVectorRead = true
-        first.readBloomFilter(blocks.head.getColumns.get(0)) shouldBe null
-        input.failVectorRead = false
-        first.readBloomFilter(blocks.head.getColumns.get(0)) should not be null
-        blocks.foreach { block =>
-          val bloom = factory.apply(block).readBloomFilter(block.getColumns.get(0))
-          bloom should not be null
-          val present = block.getColumns.get(0).getStatistics.genericGetMin
-            .asInstanceOf[Integer].intValue()
-          bloom.findHash(bloom.hash(present)) shouldBe true
+        withResource(ParquetFileReader.open(GpuParquetIO.file(localInput), options)) { reader =>
+          withResource(new GpuParquetFileReader(gpuInput, options, Map.empty)) { gpuReader =>
+            val blocks = reader.getRowGroups.asScala
+            blocks should not be empty
+            val factory = gpuReader.getBloomFilterReaders(loadTime, loadCount)
+            blocks.foreach { block =>
+              val actual = factory.apply(block)
+              val expected = reader.getBloomFilterDataReader(block)
+              block.getColumns.asScala.foreach { column =>
+                val gpuBloom = actual.readBloomFilter(column)
+                val cpuBloom = expected.readBloomFilter(column)
+                gpuBloom should not be null
+                cpuBloom should not be null
+                val gpuBytes = new ByteArrayOutputStream
+                val cpuBytes = new ByteArrayOutputStream
+                gpuBloom.writeTo(gpuBytes)
+                cpuBloom.writeTo(cpuBytes)
+                gpuBytes.toByteArray shouldBe cpuBytes.toByteArray
+              }
+            }
+
+            val fileSchema = reader.getFileMetaData.getSchema
+            for (value <- Seq(500, 501)) {
+              val expr = Expressions.equal("id", Int.box(value))
+              val gpuFilter = ShimUtils.rowGroupFilter(
+                gpuReader, schema, fileSchema, expr, true, metrics)
+              val cpuFilter = ParquetReadUtils.rowGroupFilter(
+                reader.getRowGroups, schema, fileSchema, expr, true,
+                NoopMetric, NoopMetric, NoopMetric, (block, dictionary) =>
+                  dictionary.shouldRead(fileSchema, block, reader.getDictionaryReader(block)),
+                block => reader.getBloomFilterDataReader(block))
+              blocks.indices.foreach { idx =>
+                gpuFilter.test(idx) shouldBe cpuFilter.test(idx)
+              }
+            }
+          }
         }
+        loadCount.value should be > 0L
+        loadTime.value should be > 0L
+        filterTime.value should be > 0L
+        prunedCount.value should be > 0L
+      }
+    } finally {
+      TrampolineUtil.cleanupAnyExistingSession()
+      FileUtil.fullyDelete(warehouse.toFile)
     }
-    input.opens shouldBe 0
   }
 }

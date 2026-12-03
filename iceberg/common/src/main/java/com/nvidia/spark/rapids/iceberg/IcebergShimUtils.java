@@ -110,9 +110,10 @@ public interface IcebergShimUtils {
      */
     default IntPredicate rowGroupFilter(
             GpuParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
-            Expression filter, boolean caseSensitive, GpuMetric dictFilterTime) {
+            Expression filter, boolean caseSensitive,
+            scala.collection.immutable.Map<String, GpuMetric> metrics) {
         return ParquetReadUtils.rowGroupFilter(
-                reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime);
+                reader, requiredSchema, fileSchema, filter, caseSensitive, metrics);
     }
 
     /** Iceberg 1.6 does not expose bloom lengths; read the header to find the body size. */

@@ -17,12 +17,16 @@
 package com.nvidia.spark.rapids.iceberg.parquet;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.function.Function;
 
 import ai.rapids.cudf.HostMemoryBuffer;
+import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.HostMemoryInputStream;
+import com.nvidia.spark.rapids.NoopMetric$;
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
 import com.nvidia.spark.rapids.iceberg.ShimUtils;
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
 import org.apache.iceberg.shaded.org.apache.parquet.column.values.bloomfilter.BlockSplitBloomFilter;
 import org.apache.iceberg.shaded.org.apache.parquet.column.values.bloomfilter.BloomFilter;
 import org.apache.iceberg.shaded.org.apache.parquet.format.BloomFilterHeader;
@@ -39,13 +43,18 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
   private static final int HEADER_READ_SIZE = 4096;
   private static final int MAX_INITIAL_READ_BYTES =
       BlockSplitBloomFilter.UPPER_BOUND_BYTES + HEADER_READ_SIZE;
-  private final GpuParquetRangeReader ranges;
+  private final IcebergInputFile inputFile;
+  private final GpuMetric bloomLoadTime;
+  private final GpuMetric bloomLoadCount;
 
-  private GpuParquetBloomFilterReader(GpuParquetRangeReader ranges, BlockMetaData block) {
+  private GpuParquetBloomFilterReader(IcebergInputFile inputFile, BlockMetaData block,
+      GpuMetric bloomLoadTime, GpuMetric bloomLoadCount) {
     // Iceberg requires this concrete type. Its constructor only stores the reader;
     // our readBloomFilter override owns all I/O and never calls the superclass reader.
     super(null, block);
-    this.ranges = ranges;
+    this.inputFile = inputFile;
+    this.bloomLoadTime = bloomLoadTime;
+    this.bloomLoadCount = bloomLoadCount;
   }
 
   @Override
@@ -63,14 +72,16 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
   }
 
   private BloomFilter loadBloomFilter(ColumnChunkMetaData column) throws IOException {
+    long startNs = System.nanoTime();
     long offset = column.getBloomFilterOffset();
+    long fileSize = inputFile.getLength();
     int length = ShimUtils.bloomFilterLength(column);
-    long limit = length > 0 ? ranges.rangeEnd(offset, length) :
-        ranges.rangeEnd(offset, ranges.getFileLength() - offset);
+    long limit = length > 0 ? rangeEnd(fileSize, offset, length) :
+        rangeEnd(fileSize, offset, fileSize - offset);
     int initialSize = length > 0 && length <= MAX_INITIAL_READ_BYTES ? length :
         (int) Math.min(HEADER_READ_SIZE, limit - offset);
 
-    try (HostMemoryBuffer initial = ranges.readRange(offset, initialSize);
+    try (HostMemoryBuffer initial = readRange(fileSize, offset, initialSize);
          HostMemoryInputStream in = new HostMemoryInputStream(initial, initial.getLength())) {
       BloomFilterHeader header = Util.readBloomFilterHeader(in);
       int numBytes = header.getNumBytes();
@@ -89,19 +100,44 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
       int have = Math.min(numBytes, initialSize - headerSize);
       initial.getBytes(bitset, 0, headerSize, have);
       if (have < numBytes) {
-        try (HostMemoryBuffer rest = ranges.readRange(offset + initialSize, numBytes - have)) {
+        try (HostMemoryBuffer rest = readRange(fileSize, offset + initialSize, numBytes - have)) {
           rest.getBytes(bitset, have, 0, numBytes - have);
         }
       }
-      return new BlockSplitBloomFilter(bitset);
+      BloomFilter bloom = new BlockSplitBloomFilter(bitset);
+      bloomLoadTime.add(System.nanoTime() - startNs);
+      bloomLoadCount.add(1L);
+      return bloom;
+    }
+  }
+
+  private static long rangeEnd(long size, long offset, long length) throws IOException {
+    if (offset < 0 || length <= 0 || length > size || offset > size - length) {
+      throw new IOException("Invalid Parquet metadata range: " + offset + " + " + length +
+          " in " + size + " bytes");
+    }
+    return offset + length;
+  }
+
+  private HostMemoryBuffer readRange(long size, long offset, int length) throws IOException {
+    rangeEnd(size, offset, length);
+    HostMemoryBuffer output = HostMemoryBuffer.allocate(length);
+    try {
+      inputFile.readVectored(output, Collections.singletonList(new CopyRange(offset, length, 0)));
+      return output;
+    } catch (Throwable failure) {
+      output.close();
+      throw failure;
     }
   }
 
   public static Function<BlockMetaData, BloomFilterReader> factory(IcebergInputFile inputFile) {
-    return factory(new GpuParquetRangeReader(inputFile));
+    return factory(inputFile, NoopMetric$.MODULE$, NoopMetric$.MODULE$);
   }
 
-  static Function<BlockMetaData, BloomFilterReader> factory(GpuParquetRangeReader ranges) {
-    return block -> new GpuParquetBloomFilterReader(ranges, block);
+  public static Function<BlockMetaData, BloomFilterReader> factory(IcebergInputFile inputFile,
+      GpuMetric bloomLoadTime, GpuMetric bloomLoadCount) {
+    return block -> new GpuParquetBloomFilterReader(inputFile, block, bloomLoadTime,
+        bloomLoadCount);
   }
 }
