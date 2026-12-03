@@ -91,7 +91,8 @@ class GhaAttemptsTest(unittest.TestCase):
         self.adapter.run_workload.return_value = 0
         self.adapter.source_manifest.return_value = {"sha": self.args.merge_sha, "pins": {}}
         self.enter(patch.dict(attempts.os.environ, {"GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1",
-                       "GITHUB_REPOSITORY": attempts.REPO, "RUNNER_TEMP": str(self.root)}, clear=True))
+                       "GITHUB_REPOSITORY": attempts.REPO, "RUNNER_TEMP": str(self.root),
+                       "GITHUB_WORKFLOW_REF": f"{attempts.REPO}/{attempts.WORKFLOW}@refs/heads/main"}, clear=True))
         self.enter(patch.dict(sys.modules, {"requests": Mock()}))  # Legacy template imports requests.
         self.client = self.enter(patch.object(attempts.https, "workspace_api", return_value=self.api.api))
         self.enter(patch.object(attempts.https.time, "sleep"))
@@ -102,12 +103,12 @@ class GhaAttemptsTest(unittest.TestCase):
         self.addCleanup(context.__exit__, None, None, None)
         return result
 
-    def run_row(self, **scope):
-        attempts.run_row(self.args, self.adapter, **scope)
+    def run_row(self):
+        attempts.run_row(self.args, self.adapter)
 
-    def post(self, **scope):
+    def post(self):
         self.args.operation = "cleanup"
-        self.run_row(**scope)
+        self.run_row()
 
     def test_manual_ssh_default_and_optional_config_unchanged(self):
         module = importlib.util.spec_from_file_location("clusterutils", attempts.DB / "clusterutils.py")
@@ -374,18 +375,16 @@ class GhaAttemptsTest(unittest.TestCase):
             self.post()
         self.assertFalse((self.args.state_dir / "cleanup-complete").exists())
 
-    def test_fork_single_allocation_cannot_use_production_tags(self):
-        scope = dict(profiles=("aws2",), attempts_per_profile=1, repository="example/cudf-spark",
-                     workflow=".github/workflows/fork.yml")
-        with self.assertRaisesRegex(attempts.Failure, "scope mismatch"):
-            self.run_row(**scope)
-        self.api.startups = [{"state": "TERMINATED", "termination_reason": {"code": "CLOUD_PROVIDER_RESOURCE_STOCKOUT"}}]
-        with patch.dict(attempts.os.environ, GITHUB_REPOSITORY=scope["repository"],
-                        GITHUB_WORKFLOW_REF=scope["repository"] + "/" + scope["workflow"] + "@refs/heads/pilot"):
-            with self.assertRaisesRegex(attempts.Failure, "exhausted"):
-                self.run_row(**scope)
-            self.post(**scope)
-        self.assertEqual(len(self.api.specs), 1)
-        self.assertEqual(self.api.specs[0]["autotermination_minutes"], 10)
-        self.assertTrue(self.api.specs[0]["cluster_name"].startswith("fork-gha-"))
-        self.assertEqual(self.api.specs[0]["custom_tags"]["CI_MANAGED_BY"], attempts.MANAGER + "-fork")
+    def test_rejects_foreign_repository_or_workflow_before_access(self):
+        for invalid in ({"GITHUB_REPOSITORY": "example/cudf-spark"},
+                        {"GITHUB_WORKFLOW_REF": f"{attempts.REPO}/.github/workflows/other.yml@refs/heads/main"},
+                        {"GITHUB_WORKFLOW_REF": f"{attempts.REPO}/{attempts.WORKFLOW}@refs/heads/other"}):
+            for operation in ("run", "cleanup"):
+                with self.subTest(invalid=invalid, operation=operation), patch.dict(attempts.os.environ, invalid):
+                    self.args.operation = operation
+                    with self.assertRaisesRegex(attempts.Failure, "trusted main Databricks workflow"):
+                        self.run_row()
+        self.discover.assert_not_called()
+        self.assertEqual(self.adapter.mock_calls, [])
+        self.client.assert_not_called()
+        self.assertFalse(self.args.state_dir.exists())

@@ -202,7 +202,7 @@ class CleanupOrphansTest(unittest.TestCase):
                             api("GET", endpoint)
                     self.assertFalse(requests.request.call_args.kwargs["allow_redirects"])
 
-    def test_selected_profile_token_only_and_principal_required_before_network(self):
+    def test_configured_principal_required_before_network(self):
         env = {"DATABRICKS_TOKEN": "fixture", "GH_TOKEN": "fixture",
                "DATABRICKS_PROFILES_JSON": json.dumps({"aws2": {"host": "https://test.invalid/"}})}
         with (patch.object(sys, "argv", ["cleanup-orphans.py", "--profile", "aws2"]),
@@ -210,8 +210,37 @@ class CleanupOrphansTest(unittest.TestCase):
             with patch.dict(s.os.environ, env, clear=True), self.assertRaisesRegex(ValueError, "principal"):
                 s.main()
             transport.assert_not_called()
-            env["DATABRICKS_PROFILES_JSON"] = json.dumps({"aws2": {"host": "https://test.invalid/",
-                                                                    "creator_user_name": "ci"}})
-            with patch.dict(s.os.environ, env, clear=True):
-                s.main()
-            transport.assert_any_call("https://test.invalid/api/2.1/clusters/", "fixture")
+
+    def test_verify_authenticated_principal_before_accepting_empty_inventory(self):
+        host = "https://test.invalid"
+        me = host + "/api/2.0/preview/scim/v2/Me"
+        inventory = host + "/api/2.1/clusters/list"
+        env = {"DATABRICKS_TOKEN": "profile-fixture", "GH_TOKEN": "github-fixture",
+               "DATABRICKS_PROFILES_JSON": json.dumps({"aws2": {"host": host + "/", "creator_user_name": "ci"}})}
+        for status, body, error in [(200, {"userName": "ci"}, None),
+                                    (200, {"userName": "other"}, "principal"),
+                                    (200, {}, "principal"),
+                                    (403, {}, "HTTP 403"),
+                                    (206, {"userName": "ci"}, "HTTP 206")]:
+            def request(method, url, **kwargs):
+                self.assertEqual(method, "GET")
+                self.assertFalse(kwargs["allow_redirects"])
+                self.assertEqual(kwargs["headers"]["Authorization"], "Bearer profile-fixture")
+                if url == me:
+                    self.assertEqual(kwargs["params"], {"attributes": "userName"})
+                    return Mock(status_code=status, json=lambda: body)
+                self.assertEqual(url, inventory)
+                return Mock(status_code=200, json=lambda: {"clusters": []})
+
+            requests = Mock(RequestException=RuntimeError)
+            requests.request.side_effect = request
+            with (self.subTest(status=status, body=body), patch.dict(sys.modules, requests=requests),
+                  patch.dict(s.os.environ, env, clear=True),
+                  patch.object(sys, "argv", ["cleanup-orphans.py", "--profile", "aws2"])):
+                if error:
+                    with self.assertRaisesRegex(s.SweepError, error):
+                        s.main()
+                else:
+                    s.main()
+                self.assertEqual([c.args[1] for c in requests.request.call_args_list],
+                                 [me] if error else [me, inventory])

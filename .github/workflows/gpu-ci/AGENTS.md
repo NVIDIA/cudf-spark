@@ -1,6 +1,6 @@
 # Maintaining standalone GPU tests
 
-- Edit [gpu-ci-suites.json](../../gpu-ci-suites.json) for runner architecture,
+- Edit [gpu-ci-suites.json](../../gpu-ci-suites.json) for the minimum GPU CI release, runner architecture,
   Scala/shim assignments and IT shard overrides. Balance using measured durations.
 - [impact-rules.json](impact-rules.json) lists paths both GPU selectors ignore,
   eligible Scala suite bases and pytest decorators. Ordinary tests need no entry. Add an exact path to

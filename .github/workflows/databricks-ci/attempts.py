@@ -24,15 +24,15 @@ sys.path.insert(0, str(DB))
 import https_transport_v2 as https
 
 PROVIDERS = ("aws2", "aws", "azure3")
+ATTEMPTS_PER_PROFILE = 2
 REPO = "NVIDIA/cudf-spark"
 WORKFLOW = ".github/workflows/databricks-ci.yml"
 MANAGER = "cudf-spark-databricks-ci"
 
 
-def managed_tags(profile, tag, repository=REPO, workflow=WORKFLOW):
+def managed_tags(profile, tag):
     """Build the ownership tags used to identify clusters created by this CI run."""
-    return {"CI_MANAGED_BY": MANAGER if repository == REPO else MANAGER + "-fork",
-            "CI_REPOSITORY": repository, "CI_WORKFLOW": workflow,
+    return {"CI_MANAGED_BY": MANAGER, "CI_REPOSITORY": REPO, "CI_WORKFLOW": WORKFLOW,
             "CI_PROFILE": profile, "CI_BUILD_TAG": tag}
 
 
@@ -80,7 +80,7 @@ def cluster_spec(env):
         0, env["DATABRICKS_DRIVER"], env["DATABRICKS_WORKER"], env["DATABRICKS_CLOUD"],
         env.get("INIT_SCRIPT_PATHS", ""), env.get("DB_ZONE", "auto"))
     del spec["ssh_public_keys"]
-    tags = managed_tags(env["DB_TYPE"], env["BUILD_TAG"], env["CI_REPO"], env["CI_WORKFLOW"])
+    tags = managed_tags(env["DB_TYPE"], env["BUILD_TAG"])
     spec.update(cluster_name=env["BUILD_TAG"], data_security_mode="SINGLE_USER",
                 single_user_name=env["CI_CREATOR"], custom_tags={**tags, "ResourceClass": "SingleNode"},
                 spark_conf={"spark.databricks.cluster.profile": "singleNode", "spark.master": "local[*, 4]"})
@@ -97,7 +97,7 @@ def save_state(path, state):
 def owned(api, env, cid):
     """Fetch a cluster and verify its ID, name, creator and ownership tags."""
     info = api("GET", https.CLUSTERS + "/get", cluster_id=cid)
-    tags = managed_tags(env["DB_TYPE"], env["BUILD_TAG"], env["CI_REPO"], env["CI_WORKFLOW"])
+    tags = managed_tags(env["DB_TYPE"], env["BUILD_TAG"])
     observed = info.get("custom_tags")
     if (info.get("cluster_id") != cid or info.get("cluster_name") != env["BUILD_TAG"]
             or info.get("creator_user_name") != env["CI_CREATOR"] or not isinstance(observed, dict)
@@ -274,15 +274,12 @@ def run_attempt(path, env, workload):
             raise Failure(f"Cleanup failed: {exc}") from exc
 
 
-def run_row(args, adapter, *, profiles=PROVIDERS, attempts_per_profile=2, repository=REPO, workflow=WORKFLOW):
+def run_row(args, adapter):
     """Run one runtime and test part across eligible profiles, or clean up its recorded attempts."""
     runtime_label(args.runtime)
-    fork = repository != REPO
-    if (repository != os.environ["GITHUB_REPOSITORY"]
-            or (not fork and (workflow != WORKFLOW or tuple(profiles) != PROVIDERS or attempts_per_profile != 2))
-            or (fork and (tuple(profiles) != ("aws2",) or attempts_per_profile != 1
-                          or not os.environ["GITHUB_WORKFLOW_REF"].startswith(f"{repository}/{workflow}@refs/heads/")))):
-        raise Failure("Workflow repository or validation scope mismatch")
+    if (os.environ.get("GITHUB_REPOSITORY") != REPO
+            or os.environ.get("GITHUB_WORKFLOW_REF") != f"{REPO}/{WORKFLOW}@refs/heads/main"):
+        raise Failure("Databricks attempts require the trusted main Databricks workflow")
     root = args.state_dir.absolute()
     if root.is_symlink() or root.parent.resolve() != Path(os.environ["RUNNER_TEMP"]).resolve():
         raise Failure("State directory must be a direct child of RUNNER_TEMP")
@@ -290,7 +287,7 @@ def run_row(args, adapter, *, profiles=PROVIDERS, attempts_per_profile=2, reposi
     run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
     if not all(re.fullmatch(r"[1-9][0-9]*", n) for n in (run, attempt)):
         raise Failure("Invalid GitHub run identity")
-    owner = ("fork-" if fork else "") + f"gha-{run}-{attempt}-{args.runtime}-{args.mode}"
+    owner = f"gha-{run}-{attempt}-{args.runtime}-{args.mode}"
     marker = root / "owner"
     private = root / "work"
     post = args.operation == "cleanup"
@@ -314,8 +311,8 @@ def run_row(args, adapter, *, profiles=PROVIDERS, attempts_per_profile=2, reposi
     try:
         if not post:
             source = adapter.source_manifest(args.candidate.resolve(), args.merge_sha)
-        for profile in profiles:
-            for number in range(1, attempts_per_profile + 1):
+        for profile in PROVIDERS:
+            for number in range(1, ATTEMPTS_PER_PROFILE + 1):
                 label = f"{profile}-{number}"
                 directory = root / label
                 path = directory / "state.json"
@@ -323,7 +320,7 @@ def run_row(args, adapter, *, profiles=PROVIDERS, attempts_per_profile=2, reposi
                 tag = f"{owner}-{label}"
                 identity = dict(DB_TYPE=profile, DB_RUNTIME=args.runtime, BUILD_TAG=tag,
                                 WORKSPACE=str(root), NODE_NAME=f"gha-{run}-{attempt}",
-                                CI_REPO=repository, CI_WORKFLOW=workflow)
+                                CI_REPO=REPO, CI_WORKFLOW=WORKFLOW)
                 if post:
                     if started.exists() or path.exists() or path.with_name("cluster-id").exists():
                         identity["CI_CREATOR"] = adapter.creator_name(profile)
@@ -334,14 +331,14 @@ def run_row(args, adapter, *, profiles=PROVIDERS, attempts_per_profile=2, reposi
                     scratch = Path(scratch)
                     env = adapter.attempt_env(profile, args.runtime, spark, args.mode, args.reduced, scratch)
                     env.update(identity, CI_CREATOR=adapter.creator_name(profile),
-                               IDLE_TIMEOUT="10" if fork else "390", DB_ZONE="auto")
+                               IDLE_TIMEOUT="390", DB_ZONE="auto")
                     print(f"DBR {args.runtime}, {args.mode}: {label}", flush=True)
                     try:
                         run_attempt(path, env, lambda phase, e, cid:
                                     adapter.run_workload(phase, e, cid, scratch, source))
                     except Retryable as exc:
                         print(f"{label}: {exc}; termination and cleanup confirmed", flush=True)
-                        if profile == profiles[-1] and number == attempts_per_profile:
+                        if profile == PROVIDERS[-1] and number == ATTEMPTS_PER_PROFILE:
                             raise Failure(f"Provider attempts exhausted: {exc}") from exc
                     else:
                         return

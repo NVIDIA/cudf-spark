@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 REPO = "NVIDIA/cudf-spark"
 HERE = Path(__file__).resolve().parent
+GPU_POLICY = HERE.parents[1] / "gpu-ci-suites.json"
 # Keep room for selection and result in the 100-job receipt page.
 MAX_LANES = 98
 
@@ -24,7 +25,7 @@ class GitHubReadUnavailable(ValueError):
 
 
 def api(path, *, timeout=45):
-    """Retry transient GETs within the caller's deadline; status writes stay single-shot."""
+    """Retry transient GitHub reads within the caller's deadline."""
     deadline = time.monotonic() + timeout
     for attempt in (1, 2, 3):
         remaining = deadline - time.monotonic()
@@ -81,6 +82,12 @@ def request(original=None, *, allow_newer_attempt=False):
     return run, match[1]
 
 
+def title_policy(title):
+    """Encode only the PR title flags that affect CI selection."""
+    return "".join("1" if re.search(regex, title, re.I) else "0" for regex in
+                   (r"\[skip ci\]", r"\[databricks\]", r"\[reduced-it\]", r"\[serial[ -]ut\]"))
+
+
 def verify(run, number, *, selected=None):
     """Verify the current PR identity; after selection, keep the exact base and merge already chosen."""
     head = run["head_sha"]
@@ -107,8 +114,7 @@ def verify(run, number, *, selected=None):
             check(pr["mergeable"] is True or pr["mergeable"] is None, "No current testable PR merge")
         shas = (base, head) if selected is None and merge is None else (base, head, merge)
         check(all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in shas), "Invalid PR revision")
-        policy = "".join("1" if re.search(regex, pr["title"], re.I) else "0" for regex in
-                         (r"\[skip ci\]", r"\[databricks\]", r"\[reduced-it\]", r"\[serial[ -]ut\]"))
+        policy = title_policy(pr["title"])
         identity = (pr["base"]["ref"], base, pr["head"]["repo"]["full_name"], pr["head"]["ref"], policy)
         check(initial is None or initial == identity, "PR source, target or test policy changed while waiting")
         initial = identity
@@ -167,8 +173,12 @@ def db_rows(candidate, revisions, title):
 
 def eligible_branch(branch, policy):
     """Check whether the target release or main branch and skip policy allow GPU CI."""
+    catalog = json.loads(GPU_POLICY.read_text(encoding="utf-8"))
+    minimum = catalog.get("minimum_release") if isinstance(catalog, dict) else None
+    check(isinstance(minimum, str) and re.fullmatch(r"[0-9]{2}\.(0[1-9]|1[0-2])", minimum),
+          f"Expected minimum_release in YY.MM format in {GPU_POLICY}")
     release = re.fullmatch(r"release/([0-9]{2}\.[0-9]{2})", branch)
-    return policy[0] == "0" and (branch == "main" or bool(release and release[1] >= "27.02"))
+    return policy[0] == "0" and (branch == "main" or bool(release and release[1] >= minimum))
 
 
 def standalone_rows(candidate, revisions):
@@ -192,15 +202,6 @@ def require_lanes(rows):
                 selection_attempt=int(os.environ["SELECTION_ATTEMPT"]), api=api)
 
 
-def post_status(sha, state, description, run_id=None):
-    """Publish the combined GPU gate status on the specified commit and return its status ID."""
-    result = subprocess.run(["gh", "api", "--jq", ".id", "--method", "POST", f"repos/{REPO}/statuses/{sha}",
-                             "-f", "context=GPU CI gate", "-f", "state=" + state, "-f", "description=" + description,
-                             "-f", "target_url=" + f"https://github.com/{REPO}/actions/runs/{run_id or os.environ['GITHUB_RUN_ID']}"],
-                            check=True, timeout=45, stdout=subprocess.PIPE, text=True)
-    return result.stdout.strip()
-
-
 def main():
     """Verify the approved source, plan Databricks cells or confirm their completion and cleanup."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -211,9 +212,11 @@ def main():
     if args.cell and not args.candidate:
         parser.error("--cell requires --candidate")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    check(event["action"] == "in_progress" and event["workflow_run"]["run_attempt"] == 1,
+    check(os.environ["GITHUB_EVENT_NAME"] == "workflow_run" and event["action"] == "in_progress"
+          and event["workflow_run"]["run_attempt"] == 1,
           "Databricks can start only on the original native GPU run")
-    run, number = request(allow_newer_attempt=True)
+    # The original copy starts Databricks once. Later standalone results and retries are independent.
+    run, number = request(event["workflow_run"], allow_newer_attempt=True)
     selected = None
     if args.candidate or args.receipt:
         check(all(os.environ.get("EXPECTED_" + k) for k in ("BASE", "HEAD", "MERGE", "TARGET", "POLICY")),
@@ -229,9 +232,6 @@ def main():
         if rows:
             require_lanes(rows)
         return
-    check((run["status"], run["conclusion"]) == ("completed", "success") or
-          (run["status"] == "in_progress" and run["conclusion"] is None),
-          "GPU CI registration did not pass")
     target = pr["base"]["ref"]
     eligible = eligible_branch(target, revisions["policy"])
     outputs = {**revisions, "base_branch": target, "pull_number": number, "eligible": str(eligible).lower()}

@@ -22,6 +22,41 @@ def check_revision(inputs, pr, rev):
           and inputs["merge-sha"] == rev["merge"], "PR revision or test policy changed")
 
 
+def dispatch_marker(parent, deadline):
+    """Read the parent attempt's successful selection; allow brief API lag, never a failed or ambiguous receipt."""
+    run, attempt = parent["id"], parent["run_attempt"]
+    path = f"actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
+    for delay in (0, 2, 5):
+        if time.monotonic() + delay >= deadline:
+            break
+        if delay:
+            time.sleep(delay)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        page = api(path, timeout=remaining)
+        jobs = page["jobs"]
+        check(isinstance(jobs, list) and type(page["total_count"]) is int and len(jobs) == page["total_count"] <= 100,
+              "Incomplete parent jobs while verifying dispatched GPU selection")
+        selectors = [job for job in jobs if job["name"] == "select"]
+        check(len(selectors) <= 1, "Ambiguous parent GPU selector")
+        if not selectors:
+            continue
+        job = selectors[0]
+        check(type(job["run_id"]) is int and type(job["run_attempt"]) is int
+              and (job["run_id"], job["run_attempt"], job["head_sha"]) == (run, attempt, parent["head_sha"]),
+              "Parent GPU selector identity does not match")
+        state = job["status"], job["conclusion"]
+        if state[0] in ("queued", "in_progress", "pending", "waiting", "requested") and state[1] is None:
+            continue
+        check(state == ("completed", "success"), f"Parent GPU selector did not pass: {state}")
+        markers = [step for step in job["steps"] if step["name"].startswith("Selected ")]
+        check(len(markers) == 1 and (markers[0]["status"], markers[0]["conclusion"]) == ("completed", "success"),
+              "Missing or ambiguous successful parent GPU selection; re-run all jobs")
+        return markers[0]["name"]
+    raise ValueError(f"No completed GPU selector visible for run {run} attempt {attempt}; re-run failed jobs")
+
+
 def active_copy(number, sha, run_id, attempt, *, worker=False, selected=None):
     """Verify the latest copy and its active attempt; allow for startup delays, never for denied API reads."""
     branch = f"pull-request/{number}"
@@ -72,8 +107,14 @@ def active_copy(number, sha, run_id, attempt, *, worker=False, selected=None):
         check("conclusion" in copy, f"{label}: missing run conclusion")
         status, conclusion = copy.get("status"), copy["conclusion"]
         if conclusion is None and (status == "in_progress" or (native_worker and status == "queued")):
-            # Only a native call receives selection outputs directly; dispatch inputs are not proof.
-            return verify(copy, number, selected=selected if not worker or native_worker else None)
+            # A dispatched worker must corroborate its inputs with the verified parent's selection.
+            dispatched = worker and not native_worker
+            marker = dispatch_marker(copy, deadline) if dispatched else None
+            pr, rev = verify(copy, number, selected=selected)
+            if dispatched:
+                check(marker == f"Selected {rev['merge']} policy {rev['policy']} target {pr['base']['ref']}",
+                      "PR revision or test policy changed from the parent GPU selection")
+            return pr, rev
         reason = f"run status={status!r}, conclusion={conclusion!r}"
         check(status in ("queued", "requested", "pending", "waiting") and conclusion is None, f"{label}: {reason}")
     raise ValueError(f"{label}: not active after 3 startup checks ({reason})")

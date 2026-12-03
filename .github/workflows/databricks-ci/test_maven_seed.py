@@ -78,6 +78,31 @@ class MavenSeedTests(unittest.TestCase):
             seed.pack(repo, duplicate)
             self.assertEqual(tar.read_bytes(), duplicate.read_bytes())
 
+    def test_publish_to_configured_workspaces_before_saving_receipt(self):
+        profiles = {p: {"host": f"https://{p}.example.test"} for p in ("aws2", "aws", "azure3", "extra")}
+        tokens = {f"DATABRICKS_{p.upper()}_TOKEN": p for p in ("aws2", "aws", "azure3")}
+
+        def pack_fixture(repository, archive):
+            archive.write_bytes(b"seed")
+            return 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "digest"
+            with (patch.object(sys, "argv", ["publish", "--receipt", str(receipt)]),
+                  patch.dict(publisher.os.environ, {**tokens, "DATABRICKS_PROFILES_JSON": json.dumps(profiles)},
+                             clear=True),
+                  patch.object(publisher, "pack", side_effect=pack_fixture),
+                  patch.object(publisher, "publish", return_value="uploaded") as publish):
+                publisher.main()
+                self.assertEqual([(call.args[0], call.args[1]) for call in publish.call_args_list],
+                                 [(profiles[p]["host"], p) for p in ("aws2", "aws", "azure3")])
+                self.assertEqual(receipt.read_text().strip(), hashlib.sha256(b"seed").hexdigest())
+                receipt.unlink()
+                publish.side_effect = RuntimeError("workspace unavailable")
+                with self.assertRaisesRegex(SystemExit, "Maven seed incomplete"):
+                    publisher.main()
+                self.assertFalse(receipt.exists())
+
     def test_upload_and_reuse(self):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp)/"seed.tar"

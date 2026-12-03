@@ -204,7 +204,7 @@ def transport(base, token):
                         return None
                     if (method, endpoint, error) == ("GET", "get", "INVALID_PARAMETER_VALUE"):
                         raise InvalidClusterLookup("Cleanup cluster GET: HTTP 400 INVALID_PARAMETER_VALUE")
-            if endpoint in {"list", "permanent-delete"} and response.status_code != 200:
+            if endpoint in {"Me", "list", "permanent-delete"} and response.status_code != 200:
                 raise SweepError(f"Cleanup API {method} {endpoint}: HTTP {response.status_code}")
             if not 200 <= response.status_code < 300:
                 raise SweepError(f"Cleanup API {method}: HTTP {response.status_code}")
@@ -223,7 +223,12 @@ def main():
     parser.add_argument("--profile", choices=PROVIDERS, required=True)
     profile = parser.parse_args().profile
     creator = creator_name(profile)
-    db = transport(profile_config(profile)["host"].rstrip("/") + "/api/2.1/clusters/", os.environ["DATABRICKS_TOKEN"])
+    host = profile_config(profile)["host"].rstrip("/")
+    token = os.environ["DATABRICKS_TOKEN"]
+    scim = transport(host + "/api/2.0/preview/scim/v2/", token)
+    if scim("GET", "Me", {"attributes": "userName"}).get("userName") != creator:
+        raise SweepError(f"{profile}: workspace principal does not match the configured cluster creator")
+    db = transport(host + "/api/2.1/clusters/", token)
     gh = transport(f"https://api.github.com/repos/{REPO}/", os.environ["GH_TOKEN"])
     matched, removed = sweep(db, lambda path: gh("GET", path), profile, creator)
     print(f"{profile}: {matched} managed cluster(s) listed, {removed} removed")

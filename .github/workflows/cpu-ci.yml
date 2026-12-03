@@ -30,7 +30,7 @@ jobs:
       merge: ${{ steps.pr.outputs.merge-sha }}
       cpu-scope: ${{ steps.pr.outputs.cpu-scope }}
       validate: ${{ steps.recipes.outputs.validate }}
-      required: ${{ steps.required.outputs.jobs }}
+      required: ${{ steps.pr.outputs.skip-ci == 'true' && '["select"]' || steps.required.outputs.jobs }}
     steps:
       - name: Resolve the PR revision
         id: pr
@@ -146,17 +146,17 @@ jobs:
             }
             throw new Error('GitHub did not return a test merge matching the current base and copied head after 3 reads');
       - uses: NVIDIA/spark-rapids-common/checkout@main
-        if: steps.pr.outputs.cpu-scope == 'true'
+        if: &run-checks steps.pr.outputs.cpu-scope == 'true' && steps.pr.outputs.skip-ci == 'false'
         with:
           ref: ${{ steps.pr.outputs.merge-sha }}
           fetch-depth: 2
           persist-credentials: false
-      - name: Test Databricks CI helpers when changed
-        if: steps.pr.outputs.cpu-scope == 'true'
+      - name: Test changed GPU and Databricks CI helpers
+        if: *run-checks
         run: bash .github/workflows/cpu-ci.sh db-tests
       - name: Select image recipes
         id: recipes
-        if: steps.pr.outputs.cpu-scope == 'true' && steps.pr.outputs.skip-ci == 'false'
+        if: *run-checks
         env:
           BASE: ${{ steps.pr.outputs.base-branch }}
         run: python3 .github/workflows/ci-images/select.py --pr-base "$BASE"
@@ -164,11 +164,11 @@ jobs:
         if: steps.recipes.outputs.run-tests == 'true'
         run: python3 -m unittest discover -s .github/workflows/ci-images/tests -v
       - name: Set required jobs
-        if: steps.pr.outputs.cpu-scope == 'true'
+        if: *run-checks
         id: required
         shell: bash
         env:
-          VALIDATE: ${{ steps.pr.outputs.skip-ci == 'true' && '[]' || steps.recipes.outputs.validate }}
+          VALIDATE: ${{ steps.recipes.outputs.validate }}
         run: bash .github/workflows/cpu-ci.sh required
 
   validate:

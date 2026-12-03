@@ -5,7 +5,8 @@ Databricks GPU clusters run the builds and tests alongside standalone UT and IT.
 A `[databricks]` title or a Databricks path match
 selects both test parts for each supported DBR. `[reduced-it]` changes the tests, not
 selection; `[skip ci]` wins. A verified no-impact change needs no cluster.
-The combined **GPU CI gate** reports on the PR.
+Find databricks results in the [Databricks CI workflow](../databricks-ci.yml) in Actions.
+The **GPU CI gate** on the PR covers standalone UT and IT.
 
 [paths.json](paths.json) separates the CPU helper-test paths from the cluster
 selection rules. The controller reads the cluster rules from trusted `main`.
@@ -20,12 +21,16 @@ cleanup after a runner is lost. An independent [hourly cleanup](../databricks-cl
 rechecks the cluster's CI creator, ownership tags, name, profile and completed
 GitHub attempt before deleting it. It leaves active and unrelated clusters alone.
 
-Use **Re-run failed jobs** in the run linked from the gate. If a required cancelled group
+Use **Re-run failed jobs** in the failed databricks workflow run. If a required cancelled group
 is not picked up on a failed-jobs rerun, use **Re-run all jobs**.
 If a previous cell's cleanup is unconfirmed, wait for a successful hourly
 reconciliation before retrying it.
 
 ## Configuration
+
+Provision the protected environment before merging the workflows into `main`.
+The cache publisher runs on qualifying pushes and its daily schedule. Hourly
+cleanup reports an error if it cannot verify a workspace.
 
 - Use the `databricks-ci` environment. Allow only the branch rules `main` and
   `release/*`; do not allow tags or copied PR branches. Keep workspace tokens

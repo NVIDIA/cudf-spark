@@ -1,4 +1,5 @@
 {
+  "minimum_release": "27.02",
   "suites": {
     "unit": {
       "enabled": true,

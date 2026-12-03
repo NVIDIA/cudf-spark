@@ -77,8 +77,8 @@ jobs:
       title-policy: ${{ needs.select.outputs.policy }}
       worker-registered: ${{ needs.select.outputs.registered == 'true' }}
 
-  result:
-    name: Standalone GPU result ${{ needs.select.outputs.merge }} policy ${{ needs.select.outputs.policy }} target ${{ needs.select.outputs.branch }}
+  gate:
+    name: GPU CI gate
     if: always() && github.repository == 'NVIDIA/cudf-spark' && github.actor == 'copy-pr-bot[bot]' && !github.event.deleted
     needs: [select, lane]
     runs-on: ubuntu-latest

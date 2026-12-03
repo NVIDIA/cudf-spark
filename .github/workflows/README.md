@@ -13,23 +13,21 @@ is updated, or reopens. It does not wait for `/ok to test` or report through the
 
 ## GPU CI
 
-[GPU CI](gpu-ci.yml) runs on PRs targeting `main` or `release/27.02` and later.
+[GPU CI](gpu-ci.yml) runs on PRs targeting `main` and release branches at or above the
+[configured minimum](../gpu-ci-suites.json).
 Documentation-only or Skills-only edits skip standalone tests. UT and IT are
 selected independently: an isolated ScalaTest suite or pytest case runs on its
 assigned shims; a UT-only runner change can require full UT without widening
 an unrelated pytest edit. Shared or uncertain changes run all eight standalone
-groups. See the [impact rules](gpu-ci/AGENTS.md). The same GPU gate requires
-[Databricks](databricks-ci/README.md) when the title includes `[databricks]`
-or the Databricks detector selects the change; otherwise it allocates no clusters.
-A `[skip ci]` title takes precedence over all three.
+groups. The [GPU CI gate](gpu-ci.yml) reports the standalone result on the copied
+PR head. See the [impact rules](gpu-ci/AGENTS.md).
 
-The copy-bot push runs standalone UT and IT directly. The trusted Databricks
-workflow starts alongside them, without giving the copied branch workspace
-credentials. The [GPU CI gate](gpu-ci-result.yml) requires both results.
+The trusted [databricks workflow](databricks-ci/README.md) records its result in Actions. A `[databricks]` title or a matching path
+selects both test parts for each supported runtime. An intentional skip uses
+no cluster. A `[skip ci]` title takes precedence for both checks.
 
 ## Shared dependency caches
 
 [Cache preparation](cache.yml) warms Maven dependencies and standalone IT Spark
 archives on relevant pushes to `main` and release branches. A daily check on
-`main` also picks up upstream SNAPSHOTs. Databricks smoke tests use the
-workspace cache, not the standalone archive cache.
+`main` also picks up upstream SNAPSHOTs. Databricks builds and tests use the workspace cache.

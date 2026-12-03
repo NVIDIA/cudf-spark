@@ -14,6 +14,9 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "gpu-c
     import job_receipts
     import standalone
 
+TEST_RELEASE_FLOOR = "90.12"
+TEST_RELEASE_BRANCH = f"release/{TEST_RELEASE_FLOOR}"
+
 
 class RerunReceiptTest(unittest.TestCase):
     def setUp(self):
@@ -80,11 +83,16 @@ class ApprovedWorkerTest(unittest.TestCase):
         self.ref = {"object": {"sha": self.head}}
         self.commit = {"sha": self.merge, "parents": [{"sha": self.base}, {"sha": self.head}]}
         self.listing = {"workflow_runs": [{"id": 40, "run_attempt": 1, "status": "queued"}]}
+        self.marker = dict(name=f"Selected {self.merge} policy 0011 target main", status="completed", conclusion="success")
+        self.selector = dict(name="select", run_id=40, run_attempt=2, head_sha=self.head,
+                             status="completed", conclusion="success", steps=[self.marker])
+        self.selection_page = {"total_count": 1, "jobs": [self.selector]}
         self.data = {
             f"git/ref/heads/{self.branch}": self.ref,
             f"actions/workflows/gpu-ci.yml/runs?branch={self.branch}&event=push&head_sha={self.head}&per_page=1":
                 self.listing,
             "actions/runs/40": self.parent,
+            "actions/runs/40/attempts/2/jobs?per_page=100": self.selection_page,
             "pulls/8": self.pr, f"git/commits/{self.merge}": self.commit,
         }
         def get(path, **_):
@@ -153,7 +161,7 @@ class ApprovedWorkerTest(unittest.TestCase):
                  (self.parent, {"conclusion": "cancelled", "status": "completed"}),
                  (self.parent, {"actor": {"login": "maintainer"}}), (self.parent, {"path": "other.yml"}),
                  (self.ref, {"object": {"sha": self.base}}), (self.pr, {"state": "closed"}),
-                 (self.pr, {"title": "changed title policy"}), (self.pr["base"], {"ref": "release/27.02"}),
+                 (self.pr, {"title": "changed title policy"}), (self.pr["base"], {"ref": TEST_RELEASE_BRANCH}),
                  (self.commit, {"parents": [{"sha": self.head}, {"sha": self.base}]})]
         for record, changes in cases:
             with self.subTest(changes=changes), patch.dict(record, changes), patch.dict(os.environ, EXPECTED_MERGE=self.merge):
@@ -221,16 +229,21 @@ class ApprovedWorkerTest(unittest.TestCase):
             copied.result()
 
     def test_copied_selection_and_no_work(self):
-        for branch, title, eligible in (("main", "Change", "true"), ("release/27.02", "Change", "true"),
-                                        ("release/26.12", "Change", "false"), ("topic", "Change", "false"),
-                                        ("main", "Change [skip ci]", "false")):
-            with self.subTest(branch=branch, title=title), patch.dict(self.pr["base"], ref=branch), patch.dict(self.pr, title=title):
-                rev = copied.revision()
-                self.assertEqual(rev["eligible"], eligible)
-                if eligible == "false":
-                    with TemporaryDirectory() as tmp, patch.dict(os.environ, GITHUB_OUTPUT=str(Path(tmp, "out")), REVISION=json.dumps(rev)):
-                        copied.select()  # No candidate checkout for an ineligible push.
-                        self.assertEqual(dict(line.split("=", 1) for line in Path(tmp, "out").read_text().splitlines()),
+        with TemporaryDirectory() as tmp, patch.object(sys.modules["source"], "GPU_POLICY", Path(tmp, "suites.json")):
+            policy = Path(tmp, "suites.json")
+            policy.write_text(json.dumps({"minimum_release": TEST_RELEASE_FLOOR}))
+            cases = (("main", "Change", "true"), ("release/90.11", "Change", "false"),
+                     (TEST_RELEASE_BRANCH, "Change", "true"), ("release/91.01", "Change", "true"),
+                     ("topic", "Change", "false"), ("main", "Change [skip ci]", "false"))
+            for index, (branch, title, eligible) in enumerate(cases):
+                with self.subTest(branch=branch, title=title), patch.dict(self.pr["base"], ref=branch), patch.dict(self.pr, title=title):
+                    rev = copied.revision()
+                    self.assertEqual(rev["eligible"], eligible)
+                    if eligible == "false":
+                        out = Path(tmp, f"out-{index}")
+                        with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REVISION=json.dumps(rev)):
+                            copied.select()  # No candidate checkout for an ineligible push.
+                        self.assertEqual(dict(line.split("=", 1) for line in out.read_text().splitlines()),
                                          {"matrix": '{"include":[]}', "registered": "false"})
         self.gate([], "false", "skipped")  # A successful docs-only selection.
         for rows, lane, plan in (([], "success", "success"), ([], "skipped", "failure"),
@@ -251,7 +264,7 @@ class ApprovedWorkerTest(unittest.TestCase):
                 self.gate([], "false", "skipped")
                 with self.assertRaisesRegex(ValueError, "did not all pass"):
                     self.gate([self.row], "false", "failure")
-        for record, change in ((self.pr["head"], {"sha": "d" * 40}), (self.pr["base"], {"ref": "release/27.02"}),
+        for record, change in ((self.pr["head"], {"sha": "d" * 40}), (self.pr["base"], {"ref": TEST_RELEASE_BRANCH}),
                                (self.pr, {"title": "[skip ci]"}), (self.pr, {"state": "closed"}),
                                (self.commit, {"parents": [{"sha": "f" * 40}, {"sha": self.head}]})):
             with self.subTest(change=change), patch.dict(record, change), self.assertRaises(ValueError):
@@ -263,6 +276,52 @@ class ApprovedWorkerTest(unittest.TestCase):
         with (patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="41"),
               self.assertRaisesRegex(ValueError, "revision or test policy changed")):
             standalone.validate(dict(self.inputs, **{"merge-sha": other}), "40", "2")
+
+    @patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="41", GITHUB_RUN_ATTEMPT="1")
+    def test_dispatch_keeps_selected_merge_but_requires_matching_live_pr_and_parents(self):
+        # The current attempt carries the successful select on a failed-jobs rerun.
+        new_base, new_merge = "d" * 40, "e" * 40
+        self.pr["base"]["sha"] = new_base
+        self.pr["merge_commit_sha"] = new_merge
+        self.data[f"git/commits/{new_merge}"] = dict(sha=new_merge, parents=[{"sha": new_base}, {"sha": self.head}])
+        self.assertEqual(standalone.validate(self.inputs, "40", "2"), (self.row, "0011"))
+        for record, update in ((self.pr["head"], dict(sha=new_base)), (self.pr, dict(state="closed")),
+                               (self.pr, dict(title="Skip [skip ci]")), (self.pr["base"], dict(ref=TEST_RELEASE_BRANCH)),
+                               (self.commit, dict(parents=[{"sha": self.head}, {"sha": self.base}]))):
+            with self.subTest(update=update), patch.dict(record, update), self.assertRaises(ValueError):
+                standalone.validate(self.inputs, "40", "2")
+
+    @patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="41", GITHUB_RUN_ATTEMPT="1")
+    def test_dispatch_rejects_an_unproven_parent_selection(self):
+        for record, update in ((self.selection_page, dict(jobs=[], total_count=0)),
+                               (self.selection_page, dict(total_count=101)),
+                               (self.selection_page, dict(jobs=[self.selector] * 2, total_count=2)),
+                               (self.selector, dict(run_id=41)), (self.selector, dict(run_attempt=1)),
+                               (self.selector, dict(head_sha="f" * 40)), (self.selector, dict(conclusion="failure")),
+                               (self.selector, dict(steps=[])), (self.selector, dict(steps=[self.marker] * 2)),
+                               (self.marker, dict(conclusion="skipped")), (self.marker, dict(status="in_progress")),
+                               (self.marker, dict(name=f"Selected {self.merge} policy 0011 target {TEST_RELEASE_BRANCH}")),
+                               (self.marker, dict(name=f"Selected {self.merge} policy 1011 target main"))):
+            with (self.subTest(update=update), patch.dict(record, update),
+                  patch.object(standalone.time, "sleep"), self.assertRaises(ValueError)):
+                standalone.validate(self.inputs, "40", "2")
+
+    def test_only_delayed_parent_receipt_visibility_is_polled(self):
+        pending = {**self.selector, "status": "in_progress", "conclusion": None}
+        pages = [{"total_count": 0, "jobs": []}, {"total_count": 1, "jobs": [pending]}, self.selection_page]
+        with (patch.object(standalone, "api", side_effect=pages) as get,
+              patch.object(standalone.time, "sleep") as sleep):
+            self.assertEqual(standalone.dispatch_marker(self.parent, standalone.time.monotonic() + 30), self.marker["name"])
+            self.assertEqual(get.call_count, 3)
+            self.assertEqual([c.args for c in sleep.call_args_list], [(2,), (5,)])
+        failed = {"total_count": 1, "jobs": [{**self.selector, "conclusion": "failure"}]}
+        for failure in (PermissionError("HTTP 403"), failed):
+            with (self.subTest(failure=failure), patch.object(standalone, "api", side_effect=[failure]) as get,
+                  patch.object(standalone.time, "sleep") as sleep):
+                with self.assertRaises((ValueError, PermissionError)):
+                    standalone.dispatch_marker(self.parent, standalone.time.monotonic() + 30)
+                get.assert_called_once()
+                sleep.assert_not_called()
 
     def test_selected_route_requires_current_passing_work_on_failed_only_rerun(self):
         def job(name, attempt, steps=(), result="success"):

@@ -74,6 +74,7 @@ jobs:
           ref: ${{ github.sha }}
           path: control
           sparse-checkout: |
+            .github/gpu-ci-suites.json
             .github/workflows/gpu-ci/standalone.py
             .github/workflows/databricks-ci/source.py
           sparse-checkout-cone-mode: false
