@@ -67,32 +67,51 @@ case class GpuJsonTuple(children: Seq[Expression]) extends GpuGenerator
         val fieldInstructions = fieldExpressions.map { field =>
           withResourceIfAllowed(field.columnarEvalAny(inputBatch)) {
             case fieldScalar: GpuScalar =>
-              val fieldString = fieldScalar.getBase.getJavaString
-              val named = new JSONUtils.PathInstructionJni(
-                  JSONUtils.PathInstructionType.NAMED, fieldString, -1)
-              Array(named)
+              if (fieldScalar.isValid) {
+                val named = new JSONUtils.PathInstructionJni(
+                    JSONUtils.PathInstructionType.NAMED, fieldScalar.getBase.getJavaString, -1)
+                Some(Array(named))
+              } else {
+                None
+              }
             case _ => throw new UnsupportedOperationException(s"JSON field must be a scalar value")
           }
         }
 
+        // A null field name never matches, including when the JSON contains an empty key.
+        val validFieldIndices = fieldInstructions.indices.filter(fieldInstructions(_).isDefined)
         val validPaths: java.util.List[java.util.List[JSONUtils.PathInstructionJni]] =
-          java.util.Arrays.asList(fieldInstructions.map { arr =>
+          java.util.Arrays.asList(fieldInstructions.flatten.map { arr =>
             java.util.Arrays.asList(arr: _*)
           }: _*)
 
         var validPathsIndex = 0
-        withResource(new Array[ColumnVector](fieldInstructions.length)) { validPathColumns =>
-          // A parallel override of -1 uses automatically calculated parallelism.
-          withResource(JSONUtils.getJsonObjectMultiplePaths(
-              json, validPaths, 4 * targetBatchSize, -1,
-              JSONUtils.NamedFieldMatchPolicy.LAST_NON_NULL)) { chunkedResult =>
+        withResource(new Array[ColumnVector](fieldInstructions.length)) { fieldColumns =>
+          if (!validPaths.isEmpty) {
+            // A parallel override of -1 uses automatically calculated parallelism.
+            withResource(JSONUtils.getJsonObjectMultiplePaths(
+                json, validPaths, 4 * targetBatchSize, -1,
+                JSONUtils.NamedFieldMatchPolicy.LAST_NON_NULL)) { chunkedResult =>
               chunkedResult.foreach { cr =>
-                validPathColumns(validPathsIndex) = cr.incRefCount()
+                fieldColumns(validFieldIndices(validPathsIndex)) = cr.incRefCount()
                 validPathsIndex += 1
               }
+            }
           }
 
-          val generatorCols = validPathColumns.safeMap(_.incRefCount).safeMap {
+          val nullFieldIndices = fieldInstructions.indices.filter(fieldInstructions(_).isEmpty)
+          if (nullFieldIndices.nonEmpty) {
+            val nullCol = withResource(GpuScalar.from(null, StringType)) { scalar =>
+              ColumnVector.fromScalar(scalar, inputBatch.numRows())
+            }
+            withResource(nullCol) { _ =>
+              nullFieldIndices.foreach { idx =>
+                fieldColumns(idx) = nullCol.incRefCount()
+              }
+            }
+          }
+
+          val generatorCols = fieldColumns.safeMap(_.incRefCount).safeMap {
             col => GpuColumnVector.from(col, StringType)
           }
           val nonGeneratorCols = (0 until generatorOffset).safeMap { i =>
