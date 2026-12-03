@@ -27,6 +27,7 @@ from urllib.parse import urlencode
 CHANNELS = ("stdout", "stderr", "diagnostics")
 CLUSTERS = "/api/2.1/clusters"
 COMMANDS = "/api/1.2"
+WORKSPACE_URL = re.compile(r"https://([a-z0-9.-]+\.(?:cloud\.databricks\.com|azuredatabricks\.net|gcp\.databricks\.com))/?")
 
 
 class TransientRequest(RuntimeError):
@@ -54,7 +55,7 @@ def observe(call):
 
 def workspace_api(host, token):
     """Return an authenticated API client restricted to one Databricks workspace."""
-    origin = re.fullmatch(r"https://([a-z0-9.-]+\.(?:cloud\.databricks\.com|azuredatabricks\.net|gcp\.databricks\.com))/?", host)
+    origin = WORKSPACE_URL.fullmatch(host)
     if not origin or not token or not token.isascii() or not token.isprintable():
         raise RuntimeError("Expected one HTTPS Databricks workspace and a token")
 

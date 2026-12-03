@@ -130,6 +130,34 @@ def test_impact_zero():
     def plan(self, base, merge):
         return select_impact.select_impact(self.root, base, merge, runtime="standalone")
 
+    def test_release_pr_cannot_change_its_own_gpu_cutoff(self):
+        catalog = ".github/gpu-ci-suites.json"
+        repo = source.HERE.parents[2]
+        config = json.loads((repo / catalog).read_text())
+        configs = {floor: json.dumps(dict(config, minimum_release=floor)) for floor in ("90.12", "91.01")}
+        expected = {g["group"] for suite in config["suites"].values() for g in suite["groups"]}
+        files = {p: (repo / p).read_text() for p in
+                 ("pom.xml", "scala2.13/pom.xml", ".github/actions/spark-archive-cache/releases.json")}
+        no_catalog = self.commit({**files, catalog: None})
+        base = self.commit({catalog: configs["90.12"]})
+        raised = self.commit({catalog: configs["91.01"], "product.scala": "changed"})
+
+        def groups(base, merge):
+            rev = dict(branch="release/90.12", base=base, merge=merge, policy="0000")
+            return {r["group"] for r in source.standalone_rows(self.root, rev)}
+
+        with patch.object(source, "GPU_POLICY", self.root / catalog), patch.dict(os.environ, GITHUB_WORKSPACE=str(self.root)):
+            self.assertEqual(groups(base, raised), expected)
+            self.assertEqual(groups(no_catalog, raised), set())  # First rollout: use the configured floor.
+            lowered = self.commit({catalog: configs["90.12"], "product.scala": "changed again"})
+            self.assertEqual(groups(raised, lowered), set())
+            self.assertEqual(groups(no_catalog, lowered), expected)
+            invalid = self.commit({catalog: "{}"})
+            with self.assertRaisesRegex(ValueError, "minimum_release"):
+                groups(invalid, lowered)
+            with self.assertRaises(subprocess.CalledProcessError):
+                groups("f" * 40, lowered)
+
     def test_unavailable_path_selector_requires_a_runnable_fallback(self):
         runner = source.HERE.parent / "gpu-ci/select-groups.sh"
         catalog = ".github/gpu-ci-suites.json"

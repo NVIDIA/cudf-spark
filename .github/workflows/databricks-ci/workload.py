@@ -11,7 +11,6 @@ import re
 import secrets
 import subprocess
 import sys
-from urllib.parse import urlsplit
 
 from console_filter import public_lines
 from runtimes import SPARK_VERSION, runtime_label
@@ -20,11 +19,10 @@ from runtimes import SPARK_VERSION, runtime_label
 HERE = Path(__file__).resolve().parent
 DB = HERE.parents[2] / "jenkins/databricks"
 sys.path.insert(0, str(DB))  # Trusted checkout, also with python -I.
-from https_transport_v2 import command_context, run_driver, workspace_api
+from https_transport_v2 import WORKSPACE_URL, command_context, run_driver, workspace_api
 from workload_v2 import SUBMODULES, gitlinks, validate_source
 
 CLOUD = {"aws2": "aws", "aws": "aws", "azure3": "azure"}
-HOSTNAME = r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
 CLEAN_ENV = {"PATH": os.defpath, "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1",
              "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
 
@@ -58,9 +56,7 @@ def profile_config(profile):
     if profile not in CLOUD:
         raise ValueError("Unknown Databricks CI provider")
     config = json.loads(os.environ["DATABRICKS_PROFILES_JSON"])[profile]
-    host = urlsplit(config["host"])
-    if (host.scheme != "https" or not re.fullmatch(HOSTNAME, host.netloc)
-            or host.path not in ("", "/") or host.query or host.fragment):
+    if not WORKSPACE_URL.fullmatch(config["host"]):
         raise ValueError("Invalid protected workspace URL")
     return config
 

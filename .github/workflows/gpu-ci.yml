@@ -31,14 +31,14 @@ jobs:
         run: python3 -I control/.github/workflows/gpu-ci/copied.py revision
         env: {GH_TOKEN: '${{ github.token }}'}
       - uses: *checkout
-        if: steps.revision.outputs.eligible == 'true'
+        if: steps.revision.outputs.checkout == 'true'
         with:
           ref: ${{ steps.revision.outputs.merge }}
           path: candidate
           fetch-depth: 2
           persist-credentials: false
       - uses: *checkout
-        if: steps.revision.outputs.eligible == 'true'
+        if: steps.revision.outputs.checkout == 'true'
         continue-on-error: true
         with:
           repository: NVIDIA/spark-rapids-common

@@ -194,20 +194,21 @@ def transport(base, token):
             response = requests.request(method, base + endpoint, headers={"Authorization": "Bearer " + token},
                                         **({"params": data} if method == "GET" else {"json": data}),
                                         timeout=(10, 30), allow_redirects=False)
-            if endpoint in {"get", "delete", "permanent-delete"}:
-                if response.status_code == 404:
-                    return None
-                if response.status_code == 400:
+            if endpoint in {"get", "delete", "permanent-delete"} and response.status_code in (400, 404):
+                try:
                     detail = response.json()
-                    error = detail.get("error_code") if isinstance(detail, dict) else None
-                    if error == "RESOURCE_DOES_NOT_EXIST":
-                        return None
-                    if (method, endpoint, error) == ("GET", "get", "INVALID_PARAMETER_VALUE"):
-                        raise InvalidClusterLookup("Cleanup cluster GET: HTTP 400 INVALID_PARAMETER_VALUE")
+                except ValueError:
+                    detail = None
+                error = detail.get("error_code") if isinstance(detail, dict) else None
+                # A route or proxy 404 is not proof that this cluster no longer exists.
+                if error == "RESOURCE_DOES_NOT_EXIST":
+                    return None
+                if (response.status_code, method, endpoint, error) == (400, "GET", "get", "INVALID_PARAMETER_VALUE"):
+                    raise InvalidClusterLookup("Cleanup cluster GET: HTTP 400 INVALID_PARAMETER_VALUE")
             if endpoint in {"Me", "list", "permanent-delete"} and response.status_code != 200:
                 raise SweepError(f"Cleanup API {method} {endpoint}: HTTP {response.status_code}")
             if not 200 <= response.status_code < 300:
-                raise SweepError(f"Cleanup API {method}: HTTP {response.status_code}")
+                raise SweepError(f"Cleanup API {method} {endpoint}: HTTP {response.status_code}")
             result = response.json() if response.content or method == "GET" else {}
             if not isinstance(result, dict):
                 raise SweepError(f"Cleanup API {method}: invalid response")

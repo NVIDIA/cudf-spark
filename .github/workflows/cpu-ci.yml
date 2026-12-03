@@ -28,6 +28,8 @@ jobs:
       pull-requests: read
     outputs:
       merge: ${{ steps.pr.outputs.merge-sha }}
+      base-branch: ${{ steps.pr.outputs.base-branch }}
+      skip-ci: ${{ steps.pr.outputs.skip-ci }}
       cpu-scope: ${{ steps.pr.outputs.cpu-scope }}
       validate: ${{ steps.recipes.outputs.validate }}
       required: ${{ steps.pr.outputs.skip-ci == 'true' && '["select"]' || steps.required.outputs.jobs }}
@@ -37,7 +39,7 @@ jobs:
         timeout-minutes: 3
         uses: actions/github-script@v9
         with:
-          script: |
+          script: &check-pr |
             if (context.actor !== 'copy-pr-bot[bot]') throw new Error('CPU CI requires a branch pushed by copy-pr-bot');
             const number = /^refs\/heads\/pull-request\/([1-9]\d*)$/.exec(context.ref)?.[1];
             if (!number) throw new Error('Expected a copied PR branch');
@@ -60,6 +62,17 @@ jobs:
             }
             let initial;
             async function select() {
+              // A failed-jobs rerun can reuse the original successful selection.
+              if (process.env.VERIFY_SELECTION === 'true') {
+                const {data: pr} = await read(github.rest.pulls.get, {pull_number: Number(number)});
+                const skip = /\[skip ci\]/i.test(pr.title);
+                if (pr.state !== 'open' || pr.head.sha !== context.sha || pr.base.ref !== process.env.SELECTED_BASE ||
+                    String(skip) !== process.env.SELECTED_SKIP) {
+                  throw new Error(`PR #${number} changed after CPU selection: ${pr.state}, head ${pr.head.sha}, target ${pr.base.ref}, skip-ci=${skip}. Request CI for the current PR.`);
+                }
+                core.info(`Confirmed PR #${number} at ${pr.head.sha} targeting ${pr.base.ref} (skip-ci=${skip}).`);
+                return true;
+              }
               let copyExists = true;
               try {
                 const {data: copy} = await read(github.rest.git.getRef, {ref: context.ref.slice(5)});
@@ -190,8 +203,19 @@ jobs:
     if: always() && needs.select.result != 'skipped' && needs.select.outputs.cpu-scope != 'false'
     needs: [select, validate]
     runs-on: ubuntu-latest
+    permissions: {contents: read, pull-requests: read}
     steps:
       - uses: NVIDIA/spark-rapids-common/workflow-result-gate@main
         with:
           needs: ${{ toJSON(needs) }}
           required-jobs: ${{ needs.select.outputs.required || '["select","validate"]' }}
+      - name: Confirm the PR still matches the CPU selection
+        if: github.event_name == 'push'
+        timeout-minutes: 3
+        uses: actions/github-script@v9
+        env:
+          VERIFY_SELECTION: 'true'
+          SELECTED_BASE: ${{ needs.select.outputs.base-branch }}
+          SELECTED_SKIP: ${{ needs.select.outputs.skip-ci }}
+        with:
+          script: *check-pr

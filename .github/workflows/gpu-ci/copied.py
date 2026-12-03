@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "databricks-ci"))
 from job_receipts import require_jobs
-from source import api, check, eligible_branch, standalone_rows
+from source import RELEASE_VERSION, api, check, eligible_branch, standalone_rows
 from standalone import active_copy
 
 
@@ -25,20 +25,23 @@ def output(**values):
 
 
 def revision(selected=None):
-    """Verify the active bot copy and return its PR revisions, title policy and target eligibility."""
+    """Verify the copy and identify targets whose checkout is needed for selection."""
     ref = re.fullmatch(r"refs/heads/pull-request/([1-9][0-9]*)", os.environ["GITHUB_REF"])
     check(ref and os.environ["GITHUB_EVENT_NAME"] == "push", "Expected a copied PR push")
     pr, rev = active_copy(ref[1], os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"],
                           os.environ["GITHUB_RUN_ATTEMPT"], selected=selected)
     branch = pr["base"]["ref"]
-    eligible = eligible_branch(branch, rev["policy"])
-    return dict(**rev, number=ref[1], branch=branch, eligible=str(eligible).lower())
+    checkout = eligible_branch(branch, rev["policy"])
+    if rev["policy"][0] == "0" and re.fullmatch(rf"release/{RELEASE_VERSION}", branch):
+        # The copy's proposed floor cannot decide whether we inspect the target's policy.
+        checkout = True
+    return dict(**rev, number=ref[1], branch=branch, checkout=str(checkout).lower())
 
 
 def select():
     """Emit the selected GPU groups and whether main has a dispatchable worker definition."""
     rev = json.loads(os.environ["REVISION"])
-    rows = standalone_rows(Path("candidate").resolve(), rev) if rev["eligible"] == "true" else []
+    rows = standalone_rows(Path("candidate").resolve(), rev) if rev["checkout"] == "true" else []
     registered = False
     if rows:
         # Relative workflow_call works on the first PR, before a dispatch worker exists on main.
@@ -54,7 +57,7 @@ def result():
     check(plan["result"] == "success", "Standalone GPU selection did not succeed")
     selected = plan["outputs"]
     tested = revision((selected["base"], selected["merge"]))
-    check(all(selected.get(k) == v for k, v in tested.items() if k != "eligible"),
+    check(all(selected.get(k) == v for k, v in tested.items() if k != "checkout"),
           "PR changed after standalone GPU selection")
     rows = json.loads(selected["matrix"])["include"]
     check(isinstance(rows, list) and os.environ["LANE_RESULT"] == ("success" if rows else "skipped"),

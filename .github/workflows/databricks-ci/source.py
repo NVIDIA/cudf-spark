@@ -16,6 +16,7 @@ from urllib.parse import quote
 REPO = "NVIDIA/cudf-spark"
 HERE = Path(__file__).resolve().parent
 GPU_POLICY = HERE.parents[1] / "gpu-ci-suites.json"
+RELEASE_VERSION = r"[0-9]{2}\.(?:0[1-9]|1[0-2])"
 # Keep room for selection and result in the 100-job receipt page.
 MAX_LANES = 98
 
@@ -171,19 +172,26 @@ def db_rows(candidate, revisions, title):
             for version in sorted(versions) for n in (1, 2)]
 
 
-def eligible_branch(branch, policy):
+def eligible_branch(branch, policy, *, catalog_text=None):
     """Check whether the target release or main branch and skip policy allow GPU CI."""
-    catalog = json.loads(GPU_POLICY.read_text(encoding="utf-8"))
+    catalog = json.loads(GPU_POLICY.read_text(encoding="utf-8") if catalog_text is None else catalog_text)
     minimum = catalog.get("minimum_release") if isinstance(catalog, dict) else None
-    version_pattern = r"[0-9]{2}\.(?:0[1-9]|1[0-2])"
-    check(isinstance(minimum, str) and re.fullmatch(version_pattern, minimum),
+    check(isinstance(minimum, str) and re.fullmatch(RELEASE_VERSION, minimum),
           f"Expected minimum_release in YY.MM format in {GPU_POLICY}")
-    release = re.fullmatch(rf"release/({version_pattern})", branch)
+    release = re.fullmatch(rf"release/({RELEASE_VERSION})", branch)
     return policy[0] == "0" and (branch == "main" or bool(release and release[1] >= minimum))
 
 
 def standalone_rows(candidate, revisions):
     """Run the trusted standalone selector on the candidate and validate its matrix rows."""
+    if revisions["branch"] != "main":
+        # Read the selected merge's verified first parent. Only an absent catalog uses the first-rollout floor.
+        path = ".github/gpu-ci-suites.json"
+        base = revisions["base"]
+        entry = subprocess.check_output(["git", "ls-tree", base, "--", path], cwd=candidate)
+        text = subprocess.check_output(["git", "show", f"{base}:{path}"], cwd=candidate) if entry else None
+        if not eligible_branch(revisions["branch"], revisions["policy"], catalog_text=text):
+            return []
     matrix = json.loads(subprocess.check_output([
         "bash", str(HERE.parent / "gpu-ci" / "select-groups.sh"), str(candidate), revisions["base"], revisions["merge"],
     ], cwd=HERE.parents[2], timeout=90))

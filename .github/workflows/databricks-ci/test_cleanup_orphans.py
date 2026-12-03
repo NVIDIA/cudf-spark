@@ -187,7 +187,9 @@ class CleanupOrphansTest(unittest.TestCase):
             requests.request.return_value = Mock(status_code=400, json=lambda: {"error_code": "INVALID_PARAMETER_VALUE"})
             with self.assertRaises(s.InvalidClusterLookup):
                 api("GET", "get", {"cluster_id": "offline-1"})
-            for status, body, endpoint, missing in [(404, {}, "get", True),
+            for status, body, endpoint, missing in [(404, {"error_code": "RESOURCE_DOES_NOT_EXIST"}, "get", True),
+                    (404, {}, "get", False), (404, {"error_code": "ENDPOINT_NOT_FOUND"}, "delete", False),
+                    (404, {}, "permanent-delete", False),
                     (400, {"error_code": "RESOURCE_DOES_NOT_EXIST"}, "permanent-delete", True),
                     (400, {"error_code": "other"}, "delete", False), (403, {}, "delete", False),
                     (404, {}, "actions/runs/42/attempts/1", False), (404, {}, "list", False),
@@ -195,16 +197,17 @@ class CleanupOrphansTest(unittest.TestCase):
                     (302, {}, "get", False), (503, {}, "get", False)]:
                 with self.subTest(status=status, endpoint=endpoint):
                     requests.request.return_value = Mock(status_code=status, content=b"{}", json=lambda: body)
+                    method = "POST" if endpoint in ("delete", "permanent-delete") else "GET"
                     if missing:
-                        self.assertIsNone(api("GET", endpoint))
+                        self.assertIsNone(api(method, endpoint))
                     else:
                         with self.assertRaises(s.SweepError):
-                            api("GET", endpoint)
+                            api(method, endpoint)
                     self.assertFalse(requests.request.call_args.kwargs["allow_redirects"])
 
     def test_configured_principal_required_before_network(self):
         env = {"DATABRICKS_TOKEN": "fixture", "GH_TOKEN": "fixture",
-               "DATABRICKS_PROFILES_JSON": json.dumps({"aws2": {"host": "https://test.invalid/"}})}
+               "DATABRICKS_PROFILES_JSON": json.dumps({"aws2": {"host": "https://sample.cloud.databricks.com/"}})}
         with (patch.object(sys, "argv", ["cleanup-orphans.py", "--profile", "aws2"]),
               patch.object(s, "transport", return_value=Mock(return_value={})) as transport):
             with patch.dict(s.os.environ, env, clear=True), self.assertRaisesRegex(ValueError, "principal"):
@@ -212,7 +215,7 @@ class CleanupOrphansTest(unittest.TestCase):
             transport.assert_not_called()
 
     def test_verify_authenticated_principal_before_accepting_empty_inventory(self):
-        host = "https://test.invalid"
+        host = "https://sample.cloud.databricks.com"
         me = host + "/api/2.0/preview/scim/v2/Me"
         inventory = host + "/api/2.1/clusters/list"
         env = {"DATABRICKS_TOKEN": "profile-fixture", "GH_TOKEN": "github-fixture",
@@ -244,3 +247,11 @@ class CleanupOrphansTest(unittest.TestCase):
                     s.main()
                 self.assertEqual([c.args[1] for c in requests.request.call_args_list],
                                  [me] if error else [me, inventory])
+
+    def test_invalid_workspace_rejected_before_sending_credentials(self):
+        env = {"DATABRICKS_PROFILES_JSON": json.dumps({"aws2": {
+            "host": "https://not-a-workspace.invalid", "creator_user_name": "ci"}})}
+        with (patch.dict(s.os.environ, env, clear=True), patch.object(sys, "argv", ["cleanup", "--profile", "aws2"]),
+              patch.object(s, "transport") as transport, self.assertRaisesRegex(ValueError, "workspace URL")):
+            s.main()
+        transport.assert_not_called()

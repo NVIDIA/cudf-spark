@@ -234,14 +234,15 @@ class ApprovedWorkerTest(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.object(sys.modules["source"], "GPU_POLICY", Path(tmp, "suites.json")):
             policy = Path(tmp, "suites.json")
             policy.write_text(json.dumps({"minimum_release": TEST_RELEASE_FLOOR}))
-            cases = (("main", "Change", "true"), ("release/90.11", "Change", "false"),
+            cases = (("main", "Change", "true"), ("release/90.11", "Change", "true"),
                      (TEST_RELEASE_BRANCH, "Change", "true"), ("release/91.01", "Change", "true"),
-                     ("topic", "Change", "false"), ("main", "Change [skip ci]", "false"))
-            for index, (branch, title, eligible) in enumerate(cases):
+                     ("release/90.13", "Change", "false"), ("topic", "Change", "false"),
+                     (TEST_RELEASE_BRANCH, "Change [skip ci]", "false"), ("main", "Change [skip ci]", "false"))
+            for index, (branch, title, checkout) in enumerate(cases):
                 with self.subTest(branch=branch, title=title), patch.dict(self.pr["base"], ref=branch), patch.dict(self.pr, title=title):
                     rev = copied.revision()
-                    self.assertEqual(rev["eligible"], eligible)
-                    if eligible == "false":
+                    self.assertEqual(rev["checkout"], checkout)
+                    if checkout == "false":
                         out = Path(tmp, f"out-{index}")
                         with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REVISION=json.dumps(rev)):
                             copied.select()  # No candidate checkout for an ineligible push.
