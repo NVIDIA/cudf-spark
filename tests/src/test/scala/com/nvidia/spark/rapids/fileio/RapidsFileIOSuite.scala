@@ -249,11 +249,27 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
         classOf[FileIOWithoutMapConstructor].getName)) {
       conf.setConfString(prefix + "s3.impl", name)
       val error = intercept[IllegalArgumentException] {
-        new RapidsConf(conf).fileIOConfig.load(new Configuration())
+        new RapidsConf(conf).fileIOConfig
       }
       assert(error.getMessage.contains(prefix + "s3.impl=" + name))
       assert(error.getCause != null)
     }
+  }
+
+  test("the resolver normalizes scheme keys to lowercase and rejects case conflicts") {
+    val conf = new SQLConf()
+    conf.setConfString(prefix + "impl", "ResolvingRapidsFileIO")
+    conf.setConfString(prefix + "S3.impl", recording)
+    conf.setConfString(prefix + "S3.Mixed.Key", "value")
+    val resolver = new RapidsConf(conf).fileIOConfig
+      .load(new Configuration()).asInstanceOf[ResolvingRapidsFileIO]
+    val s3 = resolver.delegateFor(new Path("s3://bucket/object")).asInstanceOf[RecordingFileIO]
+    assert(s3.options.asScala.toMap == Map("Mixed.Key" -> "value"))
+
+    conf.setConfString(prefix + "s3.other", "conflict")
+    val error = intercept[IllegalArgumentException] { new RapidsConf(conf).fileIOConfig }
+    assert(error.getMessage.contains("s3"))
+    assert(error.getMessage.contains("S3"))
   }
 
   for (format <- Seq("parquet", "orc")) {

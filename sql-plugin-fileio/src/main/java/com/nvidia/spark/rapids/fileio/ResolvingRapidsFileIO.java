@@ -51,22 +51,37 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
         this.defaultUri = FileSystem.getDefaultUri(conf);
         this.defaultFileIO = new FileIOConfig(FileIOConfig.HADOOP_IMPL, FileIOConfig.IMPL_KEY,
                 new HashMap<>()).load(conf);
+        this.routes = parseRoutes(options);
+    }
+
+    static Map<String, FileIOConfig> parseRoutes(Map<String, String> options) {
         Map<String, Map<String, String>> scopes = new HashMap<>();
+        Map<String, String> originalSchemes = new HashMap<>();
         options.forEach((key, value) -> {
             int dot = key.indexOf('.');
             if (dot > 0) {
-                scopes.computeIfAbsent(key.substring(0, dot), ignored -> new HashMap<>())
+                String rawScheme = key.substring(0, dot);
+                String scheme = rawScheme.toLowerCase(Locale.ROOT);
+                String existing = originalSchemes.putIfAbsent(scheme, rawScheme);
+                if (existing != null && !existing.equals(rawScheme)) {
+                    throw new IllegalArgumentException(
+                            "Conflicting scheme key casing for '" + scheme + "': "
+                                    + FileIOConfig.PREFIX + existing + ".* and "
+                                    + FileIOConfig.PREFIX + rawScheme + ".*");
+                }
+                scopes.computeIfAbsent(scheme, ignored -> new HashMap<>())
                         .put(key.substring(dot + 1), value);
             }
         });
-        routes = new HashMap<>();
+        Map<String, FileIOConfig> routes = new HashMap<>();
         scopes.forEach((scheme, settings) -> {
             String impl = settings.remove("impl");
             if (impl != null) {
-                String selector = FileIOConfig.PREFIX + scheme + ".impl";
+                String selector = FileIOConfig.PREFIX + originalSchemes.get(scheme) + ".impl";
                 routes.put(scheme, new FileIOConfig(impl, selector, settings));
             }
         });
+        return routes;
     }
 
     private Map<FileIOConfig, RapidsFileIO> delegates() {

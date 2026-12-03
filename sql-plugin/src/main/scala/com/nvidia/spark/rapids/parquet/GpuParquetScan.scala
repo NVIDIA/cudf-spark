@@ -1224,6 +1224,8 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
     hybridScanAllowed: Boolean = false)
   extends MultiFilePartitionReaderFactoryBase(sqlConf, broadcastedConf, rapidsConf) {
 
+  private val broadcastedFileIO = BroadcastedFileIO(rapidsConf, broadcastedConf)
+  protected def fileIO: RapidsFileIO = broadcastedFileIO.fileIO
   protected val isCaseSensitive = sqlConf.caseSensitiveAnalysis
   protected val debugDumpPrefix = rapidsConf.parquetDebugDumpPrefix
   protected val debugDumpAlways = rapidsConf.parquetDebugDumpAlways
@@ -1592,8 +1594,10 @@ abstract class GpuParquetPartitionReaderFactoryBase(
     rapidsConf: RapidsConf,
     metrics: Map[String, GpuMetric],
     params: Map[String, String])
-  extends ShimFilePartitionReaderFactory(params, rapidsConf.fileIOConfig, broadcastedConf) {
+  extends ShimFilePartitionReaderFactory(params) {
 
+  private val broadcastedFileIO = BroadcastedFileIO(rapidsConf, broadcastedConf)
+  protected def fileIO: RapidsFileIO = broadcastedFileIO.fileIO
   protected val isCaseSensitive = sqlConf.caseSensitiveAnalysis
   protected val debugDumpPrefix = rapidsConf.parquetDebugDumpPrefix
   protected val debugDumpAlways = rapidsConf.parquetDebugDumpAlways

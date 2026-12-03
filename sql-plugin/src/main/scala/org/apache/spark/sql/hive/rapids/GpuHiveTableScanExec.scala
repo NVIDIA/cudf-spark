@@ -27,7 +27,6 @@ import com.nvidia.spark.rapids.{ColumnarPartitionReaderWithPartitionValues, CSVP
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
-import com.nvidia.spark.rapids.fileio.FileIOConfig
 import com.nvidia.spark.rapids.jni.CastStrings
 import com.nvidia.spark.rapids.perf.{PlanKey, ScanSplitHeuristic, SplitTotals}
 import com.nvidia.spark.rapids.shims.{ShimFilePartitionReaderFactory, ShimSparkPlan, SparkShimImpl}
@@ -223,8 +222,7 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
       maxReaderBatchSizeBytes = rapidsConf.maxReadBatchSizeBytes,
       maxGpuColumnSizeBytes = rapidsConf.maxGpuColumnSizeBytes,
       metrics = allMetrics,
-      params = options,
-      fileIOConfig = rapidsConf.fileIOConfig
+      params = options
     )
 
     PartitionReaderIterator.buildReader(readerFactory)
@@ -491,10 +489,8 @@ case class GpuHiveTextPartitionReaderFactory(sqlConf: SQLConf,
                                              maxReaderBatchSizeBytes: Long,
                                              maxGpuColumnSizeBytes: Long,
                                              metrics: Map[String, GpuMetric],
-                                             params: Map[String, String],
-                                             @transient fileIOConfig: FileIOConfig)
-  extends ShimFilePartitionReaderFactory(
-    params, fileIOConfig, broadcastConf) {
+                                             params: Map[String, String])
+  extends ShimFilePartitionReaderFactory(params) {
 
   override def buildReader(partitionedFile: PartitionedFile): PartitionReader[InternalRow] = {
     throw new IllegalStateException("Row-based text parsing is not supported on GPU.")

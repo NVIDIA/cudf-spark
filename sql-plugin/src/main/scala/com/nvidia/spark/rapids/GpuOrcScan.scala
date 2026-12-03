@@ -686,6 +686,8 @@ case class GpuOrcMultiFilePartitionReaderFactory(
     queryUsesInputFile: Boolean)
   extends MultiFilePartitionReaderFactoryBase(sqlConf, broadcastedConf, rapidsConf) {
 
+  private val broadcastedFileIO = BroadcastedFileIO(rapidsConf, broadcastedConf)
+  private def fileIO: RapidsFileIO = broadcastedFileIO.fileIO
   private val debugDumpPrefix = rapidsConf.orcDebugDumpPrefix
   private val debugDumpAlways = rapidsConf.orcDebugDumpAlways
   private val maxNumFileProcessed = rapidsConf.maxNumOrcFilesParallel
@@ -811,8 +813,10 @@ case class GpuOrcPartitionReaderFactory(
     @transient rapidsConf: RapidsConf,
     metrics : Map[String, GpuMetric],
     @transient params: Map[String, String])
-  extends ShimFilePartitionReaderFactory(params, rapidsConf.fileIOConfig, broadcastedConf) {
+  extends ShimFilePartitionReaderFactory(params) {
 
+  private val broadcastedFileIO = BroadcastedFileIO(rapidsConf, broadcastedConf)
+  private def fileIO: RapidsFileIO = broadcastedFileIO.fileIO
   private val isCaseSensitive = sqlConf.caseSensitiveAnalysis
   private val debugDumpPrefix = rapidsConf.orcDebugDumpPrefix
   private val debugDumpAlways = rapidsConf.orcDebugDumpAlways

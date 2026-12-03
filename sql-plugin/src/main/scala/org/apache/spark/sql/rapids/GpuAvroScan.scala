@@ -163,8 +163,7 @@ case class GpuAvroPartitionReaderFactory(
     avroOptions: AvroOptions,
     metrics: Map[String, GpuMetric],
     @transient params: Map[String, String])
-  extends ShimFilePartitionReaderFactory(
-    params, rapidsConf.fileIOConfig, broadcastedConf) with Logging {
+  extends ShimFilePartitionReaderFactory(params) with Logging {
 
   private val debugDumpPrefix = rapidsConf.avroDebugDumpPrefix
   private val debugDumpAlways = rapidsConf.avroDebugDumpAlways

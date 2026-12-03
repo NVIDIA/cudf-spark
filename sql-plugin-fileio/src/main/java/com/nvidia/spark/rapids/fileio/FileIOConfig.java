@@ -53,7 +53,11 @@ public final class FileIOConfig implements Serializable {
         this.impl = Objects.requireNonNull(impl, "impl");
         this.selector = selector;
         this.options = options;
-        this.customConstructor = resolveCustomConstructor();
+        if (isResolver()) {
+            ResolvingRapidsFileIO.parseRoutes(options);
+        } else {
+            this.customConstructor = resolveCustomConstructor();
+        }
     }
 
     private Constructor<? extends RapidsFileIO> customConstructor() {

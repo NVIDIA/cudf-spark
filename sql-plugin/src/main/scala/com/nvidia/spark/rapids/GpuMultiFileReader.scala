@@ -33,7 +33,6 @@ import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.io.async._
-import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import com.nvidia.spark.rapids.shims.SparkShimImpl
 import org.apache.commons.io.IOUtils
 import org.apache.hadoop.conf.Configuration
@@ -42,7 +41,6 @@ import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory}
 import org.apache.spark.sql.execution.QueryExecutionException
@@ -319,13 +317,6 @@ abstract class MultiFilePartitionReaderFactoryBase(
     broadcastedConf: Broadcast[SerializableConfiguration],
     @transient rapidsConf: RapidsConf)
   extends PartitionReaderFactory with Logging {
-
-  private val broadcastedFileIOConfig =
-    SparkSession.active.sparkContext.broadcast(rapidsConf.fileIOConfig)
-
-  // Defer Hadoop configuration access and FileIO construction until a task needs them (#13353).
-  @transient protected lazy val fileIO: RapidsFileIO =
-    broadcastedFileIOConfig.value.load(broadcastedConf.value.value)
 
   protected val maxReadBatchSizeRows: Int = rapidsConf.maxReadBatchSizeRows
   protected val maxReadBatchSizeBytes: Long = rapidsConf.maxReadBatchSizeBytes
