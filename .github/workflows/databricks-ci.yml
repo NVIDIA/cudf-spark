@@ -25,14 +25,15 @@ jobs:
     timeout-minutes: 15
     permissions: {contents: read, actions: read, pull-requests: read}
     outputs:
-      base: ${{ steps.plan.outputs.base }}
-      head: ${{ steps.plan.outputs.head }}
-      merge: ${{ steps.plan.outputs.merge }}
-      base-branch: ${{ steps.plan.outputs.base_branch }}
-      pull-number: ${{ steps.plan.outputs.pull_number }}
+      # Bind the result to the verified revision even if checkout or lane selection fails.
+      base: ${{ steps.source.outputs.base }}
+      head: ${{ steps.source.outputs.head }}
+      merge: ${{ steps.source.outputs.merge }}
+      base-branch: ${{ steps.source.outputs.base_branch }}
+      pull-number: ${{ steps.source.outputs.pull_number }}
+      policy: ${{ steps.source.outputs.policy }}
       matrix: ${{ steps.plan.outputs.matrix }}
       selection-attempt: ${{ steps.plan.outputs.selection_attempt }}
-      policy: ${{ steps.plan.outputs.policy }}
     steps:
       - uses: &checkout actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: {ref: '${{ github.sha }}', path: control, persist-credentials: false}

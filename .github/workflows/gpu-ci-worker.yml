@@ -132,25 +132,12 @@ jobs:
           IMAGE_CONFIG: ${{ steps.image.outputs.build }}
         run: bash .github/workflows/gpu-ci/build-local-image.sh
 
-      # Temporary with the #17162 Maven pause: hash the production workflow, not its skip guards.
-      - name: Preserve the production Maven cache key during validation
-        id: maven-pause
-        if: fromJSON(inputs.workload).pull-number == '17162'
-        continue-on-error: true
-        env:
-          BASE: ${{ fromJSON(inputs.workload).base-sha }}
-        run: |
-          path=.github/workflows/mvn-verify-check.yml
-          git show "$BASE:$path" > "$RUNNER_TEMP/mvn-verify-cache-input"
-          mv "$RUNNER_TEMP/mvn-verify-cache-input" "$path"
-
       - name: Identify Maven cache
         id: key
         continue-on-error: true
         timeout-minutes: 6
         env:
           IMAGE: ${{ steps.local-image.outputs.image || steps.image.outputs.image }}
-          MAVEN_PAUSED: ${{ steps.maven-pause.outcome == 'success' }}
           BRANCH: ${{ fromJSON(inputs.workload).base-branch }}
           INPUT_HASH: >-
             ${{ hashFiles('**/pom.xml', 'build/get_buildvers.py', 'dist/build/package-parallel-worlds.py',
@@ -159,11 +146,7 @@ jobs:
                           '.github/actions/maven-cache/action.yml',
                           '.github/workflows/mvn-verify-check.yml', '.github/actions/maven-cache/settings.xml') }}
           PREMERGE_HASH: ${{ hashFiles('integration_tests/run_unity_catalog_server.sh') }}
-        run: |
-          if [[ "$MAVEN_PAUSED" == true ]]; then
-            git show HEAD:.github/workflows/mvn-verify-check.yml > .github/workflows/mvn-verify-check.yml
-          fi
-          bash .github/workflows/gpu-ci/cache-key.sh >> "$GITHUB_OUTPUT"
+        run: bash .github/workflows/gpu-ci/cache-key.sh >> "$GITHUB_OUTPUT"
       - name: Restore Maven dependencies
         id: cache
         if: steps.key.outcome == 'success' && steps.key.outputs.full != ''

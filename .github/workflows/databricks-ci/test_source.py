@@ -7,6 +7,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -607,6 +608,30 @@ class SourceTest(unittest.TestCase):
                     with patch.dict(os.environ, EXPECTED_TARGET=""), self.assertRaisesRegex(ValueError, "Missing trusted"):
                         self.invoke(*args)
                     self.assertEqual(verify.call_count, 1)
+
+    def test_failed_selection_retains_verified_job_identity(self):
+        self.invoke()
+        verified = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
+        self.output.unlink()  # Each Actions step has its own output file.
+        with (patch.object(source.subprocess, "check_output", return_value=b'{"run":true,"reduced_it":false}'),
+              self.assertRaisesRegex(ValueError, "Databricks is required")):
+            self.invoke("--candidate", ".")
+        self.assertFalse(self.output.exists())
+
+        workflow = (source.HERE.parent / "databricks-ci.yml").read_text()
+        select = workflow.split("\n  select:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        bindings = re.findall(r"^\s+([\w-]+): \$\{\{ steps\.(\w+)\.outputs\.(\w+) \}\}$", select, re.M)
+        steps = {"source": verified, "plan": {}}
+        outputs = {name: steps[step].get(key, "") for name, step, key in bindings}
+        self.assertEqual(outputs, {"base": BASE, "head": HEAD, "merge": MERGE, "base-branch": "main",
+                                   "pull-number": "12", "policy": "0000", "matrix": "", "selection-attempt": ""})
+        name = workflow.split("\n  result:\n    name: ", 1)[1].splitlines()[0]
+        marker = re.sub(r"\$\{\{ needs\.select\.outputs\.([\w-]+) \}\}", lambda m: outputs[m[1]], name)
+        self.assertEqual(marker, f"Databricks result {MERGE} policy 0000 target main")
+        with (patch.dict(os.environ, PLAN_RESULT="failure", MATRIX=outputs["matrix"],
+                         SELECTION_ATTEMPT=outputs["selection-attempt"]),
+              self.assertRaisesRegex(ValueError, "Databricks selection did not pass")):
+            self.invoke("--receipt")
 
     def test_cluster_impact_is_independent_of_cpu_helper_tests(self):
         impact = runpy.run_path(str(source.HERE / "select-impact.py"))["cluster_impact"]
