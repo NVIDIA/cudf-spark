@@ -36,6 +36,7 @@ import org.apache.iceberg.io._
 import org.apache.iceberg.spark.{GpuTypeToSparkType, Spark3Util, SparkSchemaUtil}
 import org.apache.iceberg.spark.functions.{GpuFieldTransform, GpuTransform}
 import org.apache.iceberg.spark.source.GpuWriteContext.positionDeleteSparkType
+import org.apache.iceberg.types.Type.TypeID
 
 import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.broadcast.Broadcast
@@ -113,7 +114,8 @@ class GpuSparkWrite(cpu: Write) extends GpuWrite with RequiresDistributionAndOrd
     // the GPU path uses Spark's Parquet infrastructure which requires field IDs in the
     // StructType metadata. Without them, Iceberg's ParquetMetrics cannot extract file-level
     // statistics, causing StrictMetricsEvaluator to fail during overwrite validation.
-    val dsSchema = GpuTypeToSparkType.toSparkType(writeSchema)
+    val dsSchema =
+      GpuSparkWrite.dataWriterSparkTypeFor(writeSchema)
     val useFanout = GpuSparkWriteAccess.useFanoutWriter(cpu)
     val writeProps = GpuSparkWriteAccess.writeProperties(cpu)
 
@@ -167,6 +169,11 @@ class GpuSparkWrite(cpu: Write) extends GpuWrite with RequiresDistributionAndOrd
 }
 
 object GpuSparkWrite {
+  /** Build the Spark schema embedded in GPU Parquet footers after Spark has resolved the input. */
+  private[source] def dataWriterSparkTypeFor(writeSchema: Schema): StructType = {
+    GpuTypeToSparkType.toSparkType(writeSchema, ShimUtils.newDefaultAccessor())
+  }
+
   def supports(cpuClass: Class[_ <: Write]): Boolean = {
     GpuSparkWriteAccess.supports(cpuClass)
   }
@@ -288,7 +295,11 @@ object GpuSparkWrite {
     val table: Table = GpuSparkWriteAccess.table(cpuWrite)
     val partitionSpec = table.spec()
 
-    IcebergFormatVersionSupport.tagForFormatVersion(table, meta)
+    // Keep eligibility conservative at table scope: Spark resolves omitted inputs using table
+    // defaults before writing, and the write schema can lose that default metadata. This also
+    // rejects unsupported write defaults for explicit inputs. Footer conversion preserves only
+    // defaults in the actual write schema; initial defaults do not gate writes.
+    IcebergFormatVersionSupport.tagForWriteSchema(table, table.schema(), meta)
     IcebergEncryptionSupport.tagForWrite(table, meta)
 
     val dsSchema = GpuSparkWriteAccess.dsSchema(cpuWrite)
@@ -597,14 +608,29 @@ class GpuPartitionedDataWriter(
   override protected val metadataSchema: StructType,
 ) extends GpuDataWriterWithRowLineage {
 
-  private val delegate: PartitioningWriter[SpillableColumnarBatch, DataWriteResult] =
+  private val hasFloatingPartition = spec.partitionType().fields().asScala.exists { field =>
+    val typeId = field.`type`().typeId()
+    typeId == TypeID.FLOAT || typeId == TypeID.DOUBLE
+  }
+
+  protected def createDelegate(): PartitioningWriter[SpillableColumnarBatch, DataWriteResult] =
     if (fanoutEnabled) {
       new GpuFanoutDataWriter(writerFactory, fileFactory, io,
+        targetFileSize)
+    } else if (hasFloatingPartition) {
+      // Spark's sort treats signed zeros as equal, so batch-local grouping can revisit
+      // Iceberg partitions. Close completed writers but allow a new file on each revisit.
+      // This float-specific workaround does not fix arbitrary group ordering for other
+      // partition types in large batches; that general issue is tracked in #17034.
+      new GpuRevisitableDataWriter(writerFactory, fileFactory, io,
         targetFileSize)
     } else {
       new GpuClusteredDataWriter(writerFactory, fileFactory, io,
         targetFileSize)
     }
+
+  private lazy val delegate: PartitioningWriter[SpillableColumnarBatch, DataWriteResult] =
+    createDelegate()
 
   private val partitioner = new GpuIcebergSpecPartitioner(spec, dataSchema.asStruct())
 

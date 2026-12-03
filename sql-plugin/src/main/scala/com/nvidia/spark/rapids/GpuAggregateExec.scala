@@ -1145,6 +1145,55 @@ object GpuBaseAggregateMeta {
   private val aggPairReplaceChecked = TreeNodeTag[Boolean](
     "rapids.gpu.aggPairReplaceChecked")
 
+  /**
+   * Whether an aggregate may emit the same grouping key in more than one output row.
+   *
+   * Two GPU shortcuts produce such non-fully-aggregated output:
+   *  - skip-pass aggregation (`spark.rapids.sql.agg.skipAggPassReductionRatio`) returns the
+   *    first-pass result of each batch without merging batches together;
+   *  - single-pass partial sort aggregation sorts the input and aggregates each sorted batch
+   *    independently, so a key that spans a batch boundary is emitted once per batch.
+   *
+   * Duplicate keys are only harmless when a later aggregate merges this output again on the
+   * same grouping keys. A `Partial` aggregate function produces an aggregation buffer, not a
+   * result, so Spark always plans a later `PartialMerge` or `Final` stage that merges its
+   * buffers by the same keys. That later merge also combines the duplicate rows. We therefore
+   * require all of the following:
+   *
+   *  - At least one function is `Partial`. A stage made only of `PartialMerge` functions has no
+   *    such guarantee. In Spark's single-distinct plan
+   *    (`AggUtils.planAggregateWithOneDistinct`), the pure `PartialMerge` stage groups by
+   *    `(keys, distinct columns)` and is the one that deduplicates the distinct values. The next
+   *    stage groups by `keys` only and counts every row it receives, so a duplicate becomes an
+   *    extra distinct value (#16925). The streaming state-store merges are also pure
+   *    `PartialMerge` and need one row per key.
+   *  - Every function is `Partial` or `PartialMerge`. A `Final` or `Complete` function must
+   *    produce finished results. The mixed `{PartialMerge, Partial}` stage of the
+   *    single-distinct plan stays eligible: the `Final` stage after it merges both kinds of
+   *    buffers by the same keys.
+   *  - There are aggregate functions at all. With none, the modes cannot tell a pre-shuffle
+   *    dedup from the terminal dedup of `distinct()` or a GROUP BY without aggregates, which has
+   *    no later stage to merge its output (#15953).
+   *  - The aggregate does not require its child to be clustered by its keys. Spark plans every
+   *    map-side partial stage with `requiredChildDistributionExpressions = None`. A stage that
+   *    requires a distribution runs after a shuffle and is expected to produce one row per key.
+   *    This covers plans the modes alone do not reveal, for example Databricks fusing the first
+   *    two single-distinct stages into one post-shuffle `Partial` stage that deduplicates the
+   *    distinct values (#3178). Spark's adaptive partial aggregation (SPARK-58860) uses the same
+   *    mode and distribution checks.
+   *
+   * @param aggModes the distinct modes of the aggregate's functions
+   * @param requiredChildDistributionExpressions the CPU aggregate's required child distribution
+   * @return true if the aggregate may emit a grouping key in more than one row
+   */
+  def allowNonFullyAggregatedOutput(
+      aggModes: Set[AggregateMode],
+      requiredChildDistributionExpressions: Option[Seq[Expression]]): Boolean = {
+    requiredChildDistributionExpressions.isEmpty &&
+      aggModes.contains(Partial) &&
+      aggModes.subsetOf(Set[AggregateMode](Partial, PartialMerge))
+  }
+
   def getAggregateOfAllStages(
       currentMeta: SparkPlanMeta[_], logical: LogicalPlan): List[GpuBaseAggregateMeta[_]] = {
     currentMeta match {
@@ -1324,22 +1373,14 @@ abstract class GpuBaseAggregateMeta[INPUT <: SparkPlan](
 
   override def convertToGpu(): GpuExec = {
     lazy val aggModes = agg.aggregateExpressions.map(_.mode).toSet
-    // `aggModes` is empty when there are no aggregate functions at all (a dedup, e.g.
-    // `distinct()` / `GROUP BY` with no aggregates). `forall` is vacuously true on an
-    // empty set, so without the `nonEmpty` check this would report that the aggregate is
-    // a safe Partial one. It is not: single pass partial sort agg deliberately emits
-    // non-fully-aggregated output and relies on a downstream final agg to merge it, which
-    // a terminal dedup does not have -- yielding duplicate rows. This mirrors the
-    // `aggregateExpressions.nonEmpty` guard on `allowNonFullyAggregatedOutput` below.
-    lazy val canUsePartialSortAgg = aggModes.nonEmpty && aggModes.forall { mode =>
-      mode == Partial || mode == PartialMerge
-    } && agg.groupingExpressions.nonEmpty // Don't do this for a reduce...
-
-    // for a aggregateExpressions.isEmpty case, we cannot distinguish between final and non-final,
-    // so don't allow it.
-    lazy val allowNonFullyAggregatedOutput = aggModes.forall { mode =>
-      mode == Partial || mode == PartialMerge
-    } && agg.aggregateExpressions.nonEmpty
+    // Both skip-pass and single-pass partial sort aggregation can emit a grouping key more than
+    // once, so both use the same eligibility check. See
+    // GpuBaseAggregateMeta.allowNonFullyAggregatedOutput for which stages may do that.
+    lazy val allowNonFullyAggregatedOutput = GpuBaseAggregateMeta.allowNonFullyAggregatedOutput(
+      aggModes, aggRequiredChildDistributionExpressions)
+    // Single-pass partial sort needs grouping keys to sort on. A reduction has one output row.
+    lazy val canUsePartialSortAgg =
+      allowNonFullyAggregatedOutput && agg.groupingExpressions.nonEmpty
 
     lazy val groupingCanBeSorted = agg.groupingExpressions.forall { expr =>
       orderable.isSupportedByPlugin(expr.dataType)

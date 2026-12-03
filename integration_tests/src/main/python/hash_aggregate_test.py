@@ -558,9 +558,10 @@ def _aggs_with_no_agg_functions(plan):
     """GpuHashAggregate nodes that have grouping keys but an empty aggregateExpressions.
 
     A GROUP BY with no aggregate functions is a distinct on the keys. aggModes is derived
-    from aggregateExpressions, so it is empty here, and `forall` on an empty set is
-    vacuously true -- this is the shape canUsePartialSortAgg's `aggModes.nonEmpty` guard
-    exists to reject.
+    from aggregateExpressions, so it is empty here. GpuBaseAggregateMeta
+    .allowNonFullyAggregatedOutput requires a Partial function, so this shape is never allowed
+    to emit a key more than once: the modes alone cannot tell a pre-shuffle dedup from the
+    terminal one, and the terminal dedup has no later aggregate to merge duplicates.
     """
     return [node for node in collect_plan_nodes(plan)
             if node.getClass().getSimpleName() == "GpuHashAggregateExec"
@@ -572,8 +573,8 @@ def _assert_no_agg_functions_not_single_pass(expect_forced=False):
     that aggregate was kept off the single pass partial sort path.
 
     allowSinglePassAgg is the plan-level output of canUsePartialSortAgg, so this pins the
-    guard directly. Removing the `aggModes.nonEmpty` check flips it to True and the query
-    returns duplicate rows.
+    eligibility decision directly. If the empty-modes case were allowed, allowSinglePassAgg
+    would flip to True and the query would return duplicate rows.
     """
     def do_assert(cpu_plan, plan):
         aggs = _aggs_with_no_agg_functions(plan)
@@ -686,14 +687,16 @@ def test_hash_reduction_count_action_after_join(override_batch_size_bytes):
 
 @pytest.mark.parametrize('override_batch_size_bytes', [None, 1], ids=idfn)
 def test_distinct_zero_columns(override_batch_size_bytes):
-    # Regression test for the `aggModes.nonEmpty` guard on canUsePartialSortAgg
-    # (GpuAggregateExec.scala). Catalyst plans this as
+    # Regression test for excluding empty aggregate modes from canUsePartialSortAgg
+    # (GpuBaseAggregateMeta.allowNonFullyAggregatedOutput in GpuAggregateExec.scala).
+    # Catalyst plans this as
     #   HashAggregate(keys=[0#x], functions=[], output=[])
     # -- a zero-column distinct() gets a literal 0 as its grouping key, so
     # groupingExpressions is non-empty while aggregateExpressions is empty, making aggModes
-    # empty and `forall` on it vacuously true. Without the guard the aggregate takes the
-    # single pass partial sort path and emits non-fully-aggregated output with no final agg
-    # to merge it: the GPU returns 1000 rows where the CPU returns 1.
+    # empty. Single pass partial sort agg deliberately emits non-fully-aggregated output and
+    # relies on a downstream aggregate to merge it, which this terminal dedup does not have.
+    # If the empty-modes case were allowed, the aggregate would take that path and the GPU
+    # would return 1000 rows where the CPU returns 1.
     #
     # This checks wrong results, not the zero-column crash.
     conf = dict(_plan_metric_conf)
@@ -729,11 +732,12 @@ def test_hash_grpby_literal_sum_count_action(data_gen, override_batch_size_bytes
 
 @pytest.mark.parametrize('override_batch_size_bytes', [None, 1024], ids=idfn)
 def test_hash_grpby_skewed_single_key_batch_size(override_batch_size_bytes):
-    # Regression test for the `aggModes.nonEmpty` guard on canUsePartialSortAgg, reached
+    # Regression test for excluding empty aggregate modes from canUsePartialSortAgg, reached
     # through a grouped aggregate rather than a distinct(). count() prunes sum('id') away and
     # leaves
     #   HashAggregate(keys=[key], functions=[], output=[key])
-    # so aggModes is empty. Without the guard the GPU returns 5 rows where the CPU returns 1.
+    # so aggModes is empty. If the empty-modes case were allowed, the GPU would return 5 rows
+    # where the CPU returns 1.
     #
     # DynamicGpuPartialAggregateIterator.singlePassSortedAgg sorts on the grouping key and
     # aggregates per batch with no cross-batch merge, assuming a group never spans two output
@@ -754,6 +758,44 @@ def test_hash_grpby_skewed_single_key_batch_size(override_batch_size_bytes):
         conf = conf,
         gpu_plan_assertion = _assert_no_agg_functions_not_single_pass(expect_forced=True)
     )
+
+@ignore_order(local=True)
+@validate_execs_in_gpu_plan('GpuHashAggregateExec')
+@pytest.mark.parametrize('grouping', [[], ['g']], ids=['global', 'grouped'])
+@pytest.mark.parametrize('shortcut_conf', [
+    {'spark.rapids.sql.agg.skipAggPassReductionRatio': '0',
+     'spark.rapids.sql.agg.singlePassPartialSortEnabled': 'false',
+     'spark.rapids.sql.agg.forceSinglePassPartialSort': 'false'},
+    {'spark.rapids.sql.agg.skipAggPassReductionRatio': '1',
+     'spark.rapids.sql.agg.forceSinglePassPartialSort': 'true'}
+], ids=['skip-pass', 'single-pass-sort'])
+def test_count_distinct_with_sum_across_batches(grouping, shortcut_conf):
+    # Regression test for #16925. On Apache Spark, a single COUNT(DISTINCT v) with a
+    # non-distinct SUM is planned in four stages (AggUtils.planAggregateWithOneDistinct):
+    #   1. keys=[g, v]  partial_sum                      {Partial}
+    #   -- shuffle on (g, v) --
+    #   2. keys=[g, v]  merge_sum                        {PartialMerge}
+    #   3. keys=[g]     merge_sum, partial_count(v)      {PartialMerge, Partial}
+    #   -- shuffle on g --
+    #   4. keys=[g]     sum, count(distinct v)           {Final}
+    # Stage 2 deduplicates (g, v) and stage 3 counts every row it receives, so stage 2 must
+    # emit each (g, v) once. Skip-pass and single-pass partial sort both return per-batch
+    # results without merging batches together, so if stage 2 used either one, a value seen in
+    # two batches would be counted twice (cnt=6 instead of 3 here). Both cases set
+    # batchSizeBytes=1 so stage 2 receives several batches; each case enables one shortcut and
+    # disables the other, so either shortcut alone would fail the test.
+    # Stages 1 and 3 may still use the shortcuts: stage 2 and stage 4 merge their output on
+    # the same keys.
+    def query(spark):
+        # Both input partitions contain v = 0, 1, 2, so with one shuffle partition each
+        # (g, v) key reaches stage 2 from two map outputs.
+        df = spark.range(0, 6, 1, 2).selectExpr('id', 'id % 3 AS v')
+        return df.withColumn('g', f.col('v') % 2).groupBy(*grouping).agg(
+            f.countDistinct('v'), f.sum('id'))
+
+    conf = {'spark.sql.shuffle.partitions': '1', 'spark.rapids.sql.batchSizeBytes': '1',
+            'spark.sql.adaptive.enabled': 'false'}
+    assert_gpu_and_cpu_are_equal_collect(query, conf=copy_and_update(conf, shortcut_conf))
 
 # Make sure that we can do computation in the group by columns
 @ignore_order
@@ -876,6 +918,60 @@ def test_exceptAll(data_gen):
             'spark.sql.ansi.enabled': False,
                 # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
                 'spark.sql.adaptive.enabled': False})
+
+@approximate_float
+@ignore_order
+@incompat
+@pytest.mark.skipif(not is_spark_420_or_later(),
+                    reason='SPARK-51262: fails in the Spark optimizer before 4.2.0')
+# AQE may fold an empty set-operation result (e.g., _grpkey_nulls) to EmptyRelationExec.
+@allow_non_gpu('EmptyRelationExec')
+@pytest.mark.parametrize('op', ['exceptAll', 'intersectAll', 'subtract', 'intersect'])
+@pytest.mark.parametrize('data_gen', _init_list_with_decimalbig, ids=idfn)
+def test_set_op_after_drop_duplicates_subset(data_gen, op):
+    def do_it(spark):
+        # dropDuplicates(subset) rewrites to Aggregate(First(...)); use num_slices=1 for
+        # deterministic first-row selection between CPU and GPU.
+        left = gen_df(spark, data_gen, length=100, num_slices=1).dropDuplicates(['a'])
+        zero = f.lit(0).cast(left.schema['b'].dataType)
+        right = gen_df(spark, data_gen, length=100, num_slices=1).filter(f.col('b') > zero)
+        return getattr(left, op)(right)
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it,
+        # Disable radix sort so CPU SortAggregate uses a stable sort before First.
+        conf={'spark.sql.sort.enableRadixSort': False})
+
+@ignore_order
+@pytest.mark.skipif(not is_spark_420_or_later(),
+                    reason='SPARK-51262: fails in the Spark optimizer before 4.2.0')
+@pytest.mark.parametrize('case', [
+    'same_relation_subtract',
+    'rhs_drop_duplicates_exceptAll',
+    'rhs_drop_duplicates_intersectAll',
+    'both_sides_multi_col_exceptAll',
+    'both_sides_multi_col_intersectAll',
+])
+def test_set_op_after_drop_duplicates_subset_variants(case):
+    data_gen = _grpkey_longs_with_nulls
+    def do_it(spark):
+        base = gen_df(spark, data_gen, length=100, num_slices=1)
+        if case == 'same_relation_subtract':
+            # Same deduped relation on both sides exercises ReplaceExceptWithFilter.
+            dedup = base.dropDuplicates(['a'])
+            return dedup.subtract(dedup.filter('b > 0'))
+        elif case == 'rhs_drop_duplicates_exceptAll':
+            return base.unionAll(base).exceptAll(base.filter('b > 0').dropDuplicates(['a']))
+        elif case == 'rhs_drop_duplicates_intersectAll':
+            return base.unionAll(base).intersectAll(base.filter('b > 0').dropDuplicates(['a']))
+        elif case == 'both_sides_multi_col_exceptAll':
+            return base.dropDuplicates(['a', 'b']).exceptAll(
+                base.filter('b > 0').dropDuplicates(['a', 'b']))
+        else:
+            return base.dropDuplicates(['a', 'b']).intersectAll(
+                base.filter('b > 0').dropDuplicates(['a', 'b']))
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it,
+        conf={'spark.sql.sort.enableRadixSort': False})
 
 # Spark fails to sort some decimal values due to overflow when calculating the sorting prefix.
 # See https://issues.apache.org/jira/browse/SPARK-40129
@@ -2730,7 +2826,6 @@ def test_hash_groupby_approx_percentile_reduction_no_rows(aqe_enabled):
         [0.05, 0.25, 0.5, 0.75, 0.95], conf, reduction = True)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/14634")
 @pytest.mark.parametrize(
     'data_gen', [ByteGen(), ShortGen(), FloatGen()], ids=idfn)
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
@@ -2743,7 +2838,6 @@ def test_hash_groupby_approx_percentile_small_numeric(data_gen, aqe_enabled):
 
 @incompat
 @disable_ansi_mode  # https://github.com/NVIDIA/spark-rapids/issues/11198
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/14634")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
 def test_hash_groupby_approx_percentile_byte_scalar(aqe_enabled):
     conf = {'spark.sql.adaptive.enabled': aqe_enabled}
@@ -2799,7 +2893,6 @@ def test_hash_groupby_approx_percentile_long_single_ansi(aqe_enabled):
 
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/14634")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
 def test_hash_groupby_approx_percentile_double(aqe_enabled):
     conf = {'spark.sql.adaptive.enabled': aqe_enabled}
@@ -2809,7 +2902,6 @@ def test_hash_groupby_approx_percentile_double(aqe_enabled):
         [0.05, 0.25, 0.5, 0.75, 0.95], conf)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/14634")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
 def test_hash_groupby_approx_percentile_double_single(aqe_enabled):
     conf = {'spark.sql.adaptive.enabled': aqe_enabled}
