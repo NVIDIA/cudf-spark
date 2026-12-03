@@ -20,7 +20,6 @@ spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.iceberg.parquet
 
 import java.io.ByteArrayOutputStream
-import java.util.Collections
 
 import scala.collection.JavaConverters._
 
@@ -40,8 +39,7 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
     withResource(ParquetFileReader.open(GpuParquetIO.file(new MemoryFile(data).getDelegate))) {
       reader =>
         val block = reader.getRowGroups.get(0)
-        val actual = GpuParquetBloomFilterReader.factory(input, Collections.emptySet())
-          .apply(block)
+        val actual = GpuParquetBloomFilterReader.factory(input).apply(block)
         val expected = reader.getBloomFilterDataReader(block)
         block.getColumns.asScala.foreach { column =>
           val bloom = actual.readBloomFilter(column)
@@ -59,7 +57,7 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
     input.opens shouldBe 0
   }
 
-  test("Iceberg bloom pruning batches separated columns and respects case sensitivity") {
+  test("Iceberg bloom pruning matches native results, short-circuits AND, and is case-aware") {
     val data = pruningBytes(dictionary = false, bloomNDV = 100000)
     val input = new MemoryFile(data)
     input.failOpen = true
@@ -74,7 +72,10 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
         filter, false, NoopMetric)
       actual.test(0) shouldBe expected.test(0)
       actual.test(0) shouldBe false
-      input.vectorReads.exists(_.size == 2) shouldBe true
+      // The first rejected column short-circuits AND without reading the second column's bloom.
+      val otherOffset = reader.getRowGroups.get(0).getColumns.get(1).getBloomFilterOffset
+      input.vectorReads should not be empty
+      all(input.vectorReads.flatten.map(_.getInputOffset)) should be < otherOffset
     }
     input.opens shouldBe 0
   }
@@ -110,7 +111,7 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
     withResource(ParquetFileReader.open(GpuParquetIO.file(new MemoryFile(data).getDelegate))) {
       reader =>
         val block = reader.getRowGroups.get(0)
-        val bloom = GpuParquetBloomFilterReader.factory(input, Collections.emptySet())
+        val bloom = GpuParquetBloomFilterReader.factory(input)
           .apply(block).readBloomFilter(block.getColumns.get(0))
         bloom should not be null
         bloom.findHash(bloom.hash(2)) shouldBe true
@@ -124,7 +125,7 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
     val options = ParquetReadOptions.builder().build()
     withReaders(broken, truncated, options) { (reader, gpuReader) =>
       val block = reader.getRowGroups.get(0)
-      GpuParquetBloomFilterReader.factory(broken, Collections.emptySet()).apply(block)
+      GpuParquetBloomFilterReader.factory(broken).apply(block)
         .readBloomFilter(block.getColumns.get(0)) shouldBe null
       val filter = Expressions.equal("id", Int.box(3))
       val actual = ShimUtils.rowGroupFilter(gpuReader, filterSchema,
@@ -136,6 +137,29 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
     }
   }
 
+  test("corrupt bloom header without length fails in a single bounded read") {
+    val data = rewriteFooter(pruningBytes(dictionary = false, bloomNDV = 100000)) { footer =>
+      footer.getRow_groups.asScala.foreach(_.getColumns.asScala.foreach { column =>
+        column.getMeta_data.getClass.getMethods
+          .find(_.getName == "unsetBloom_filter_length")
+          .foreach(_.invoke(column.getMeta_data))
+        // Offset 0 points at PAR1 magic bytes instead of a Thrift BloomFilterHeader.
+        column.getMeta_data.setBloom_filter_offset(0L)
+      })
+    }
+    val input = new MemoryFile(data)
+    input.failOpen = true
+    withResource(ParquetFileReader.open(GpuParquetIO.file(new MemoryFile(data).getDelegate))) {
+      reader =>
+        val block = reader.getRowGroups.get(0)
+        GpuParquetBloomFilterReader.factory(input).apply(block)
+          .readBloomFilter(block.getColumns.get(0)) shouldBe null
+        input.vectorReads.size shouldBe 1
+        all(input.vectorReads.flatten.map(_.getLength)) should be <= 32L * 1024
+    }
+    input.opens shouldBe 0
+  }
+
   test("bloom read ahead is reused across row groups and failed reads can be retried") {
     val data = pruningBytes(dictionary = false, rows = 5000,
       distinct = 1000, bloomNDV = 1000, rowGroupBytes = 4096)
@@ -145,7 +169,7 @@ class ParquetBloomReadSuite extends ParquetMetadataReadSuiteBase {
       reader =>
         val blocks = reader.getRowGroups.asScala
         blocks.size should be > 1
-        val factory = GpuParquetBloomFilterReader.factory(input, Collections.emptySet())
+        val factory = GpuParquetBloomFilterReader.factory(input)
         val first = factory.apply(blocks.head)
         input.failVectorRead = true
         first.readBloomFilter(blocks.head.getColumns.get(0)) shouldBe null

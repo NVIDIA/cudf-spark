@@ -21,8 +21,8 @@ package com.nvidia.spark.rapids.iceberg.parquet
 
 import java.io.ByteArrayOutputStream
 import java.nio.{ByteBuffer, ByteOrder}
+import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
-import java.util.Collections
 
 import scala.collection.JavaConverters._
 
@@ -30,9 +30,11 @@ import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.filecache.FileCache
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
+import org.apache.iceberg.io.{InputFile, SeekableInputStream => IcebergSeekableInputStream}
 import org.apache.iceberg.parquet.GpuParquetIO
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.compression.CompressionCodecFactory
+import org.apache.iceberg.shaded.org.apache.parquet.format.{AesGcmV1, EncryptionAlgorithm}
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
 import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException
@@ -177,6 +179,28 @@ class ParquetFooterReadSuite extends ParquetMetadataReadSuiteBase with Eventuall
     input.opens shouldBe 0
   }
 
+  test("encrypted Parquet footers are rejected") {
+    val plaintextEncrypted = rewriteFooter(parquetBytes) { footer =>
+      footer.setEncryption_algorithm(EncryptionAlgorithm.AES_GCM_V1(new AesGcmV1()))
+    }
+    withResource(new GpuParquetFileReader(new MemoryFile(plaintextEncrypted),
+        ParquetReadOptions.builder().build(), Map.empty)) { reader =>
+      intercept[UnsupportedOperationException] {
+        reader.getFooter
+      }.getMessage should include ("encrypted")
+    }
+
+    val encryptedMagic = parquetBytes.clone()
+    System.arraycopy("PARE".getBytes(StandardCharsets.US_ASCII), 0,
+      encryptedMagic, encryptedMagic.length - 4, 4)
+    withResource(new GpuParquetFileReader(new MemoryFile(encryptedMagic),
+        ParquetReadOptions.builder().build(), Map.empty)) { reader =>
+      intercept[RuntimeException] {
+        reader.getFooter
+      }.getMessage should include ("encrypted")
+    }
+  }
+
   test("dictionary and bloom providers use vectored reads after the footer load") {
     val data = pruningBytes(dictionary = true)
     val input = new MemoryFile(data)
@@ -188,17 +212,16 @@ class ParquetFooterReadSuite extends ParquetMetadataReadSuiteBase with Eventuall
           val block = actual.getRowGroups.get(0)
           val nativeBlock = expected.getRowGroups.get(0)
           withNativeDictionary(expected, nativeBlock) { nativeStore =>
-            withResource(actual.getDictionaryReaders(Collections.emptySet()).apply(block)) {
-              store =>
-                actual.getFileMetaData.getSchema.getColumns.asScala.foreach { column =>
-                  val page = store.readDictionaryPage(column)
-                  val nativePage = nativeStore.readDictionaryPage(column)
-                  if (nativePage == null) page shouldBe null
-                  else page.getBytes.toByteArray shouldBe nativePage.getBytes.toByteArray
-                }
+            withResource(actual.getDictionaryReaders.apply(block)) { store =>
+              actual.getFileMetaData.getSchema.getColumns.asScala.foreach { column =>
+                val page = store.readDictionaryPage(column)
+                val nativePage = nativeStore.readDictionaryPage(column)
+                if (nativePage == null) page shouldBe null
+                else readBytes(page.getBytes) shouldBe readBytes(nativePage.getBytes)
+              }
             }
           }
-          val blooms = actual.getBloomFilterReaders(Collections.emptySet()).apply(block)
+          val blooms = actual.getBloomFilterReaders.apply(block)
           val nativeBlooms = expected.getBloomFilterDataReader(nativeBlock)
           var bloomCount = 0
           block.getColumns.asScala.zip(nativeBlock.getColumns.asScala).foreach {
@@ -222,5 +245,64 @@ class ParquetFooterReadSuite extends ParquetMetadataReadSuiteBase with Eventuall
     }
     input.opens shouldBe 0
     input.bodyReads shouldBe 0
+  }
+
+  test("plain IcebergInputFile reuses a single metadata stream across row groups and closes it") {
+    val data = pruningBytes(dictionary = true, rows = 5000, distinct = 5,
+      bloomNDV = 100, rowGroupBytes = 4096)
+    var opens = 0
+    var closes = 0
+    val fileLocation = s"file:///tmp/plain-stream-${java.util.UUID.randomUUID()}.parquet"
+    val delegate = new InputFile {
+      override def getLength: Long = data.length
+      override def location(): String = fileLocation
+      override def exists(): Boolean = true
+      override def newStream(): IcebergSeekableInputStream = {
+        opens += 1
+        new IcebergSeekableInputStream {
+          private var position = 0
+          override def getPos: Long = position
+          override def seek(offset: Long): Unit = { position = offset.toInt }
+          override def read(): Int = {
+            if (position >= data.length) -1
+            else {
+              val b = data(position) & 0xff
+              position += 1
+              b
+            }
+          }
+          override def read(bytes: Array[Byte], offset: Int, length: Int): Int = {
+            if (length == 0) return 0
+            if (position >= data.length) return -1
+            val count = math.min(length, data.length - position)
+            System.arraycopy(data, position, bytes, offset, count)
+            position += count
+            count
+          }
+          override def close(): Unit = { closes += 1 }
+        }
+      }
+    }
+    val plainInput = new IcebergInputFile(delegate)
+    withResource(new GpuParquetFileReader(plainInput,
+        ParquetReadOptions.builder().build(), Map.empty)) { reader =>
+      val blocks = reader.getRowGroups.asScala
+      blocks.size should be > 1
+      val opensAfterFooter = opens
+      val closesAfterFooter = closes
+      val schema = reader.getFileMetaData.getSchema
+      val dictFactory = reader.getDictionaryReaders
+      val bloomFactory = reader.getBloomFilterReaders
+      blocks.foreach { block =>
+        withResource(dictFactory.apply(block)) { store =>
+          store.readDictionaryPage(schema.getColumns.get(0)) should not be null
+        }
+        bloomFactory.apply(block).readBloomFilter(block.getColumns.get(2)) should not be null
+      }
+      // Exactly one stream is opened for all dictionary + bloom reads across all row groups.
+      (opens - opensAfterFooter) shouldBe 1
+      (closes - closesAfterFooter) shouldBe 0
+    }
+    closes shouldBe opens
   }
 }

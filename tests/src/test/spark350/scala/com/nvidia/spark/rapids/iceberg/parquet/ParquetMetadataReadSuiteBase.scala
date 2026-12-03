@@ -40,6 +40,7 @@ import org.apache.iceberg.expressions.Expression
 import org.apache.iceberg.io.{InputFile, SeekableInputStream => IcebergSeekableInputStream}
 import org.apache.iceberg.parquet.GpuParquetIO
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
+import org.apache.iceberg.shaded.org.apache.parquet.bytes.BytesInput
 import org.apache.iceberg.shaded.org.apache.parquet.column.page.DictionaryPageReadStore
 import org.apache.iceberg.shaded.org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.iceberg.shaded.org.apache.parquet.format.{FileMetaData => FormatFileMetaData, Util}
@@ -110,6 +111,12 @@ abstract class ParquetMetadataReadSuiteBase
         case _ =>
       }
     }
+  }
+
+  protected def readBytes(input: BytesInput): Array[Byte] = {
+    val out = new ByteArrayOutputStream(Math.toIntExact(input.size()))
+    input.writeAllTo(out)
+    out.toByteArray
   }
 
   protected def parquetBytes: Array[Byte] =
@@ -205,7 +212,8 @@ abstract class ParquetMetadataReadSuiteBase
 
   protected def pruningBytes(dictionary: Boolean, rows: Int = 100,
       distinct: Int = 5, bloomNDV: Long = 10,
-      rowGroupBytes: Long = 128 * 1024 * 1024): Array[Byte] = {
+      rowGroupBytes: Long = 128 * 1024 * 1024,
+      codec: CompressionCodecName = CompressionCodecName.SNAPPY): Array[Byte] = {
     val directory = Files.createTempDirectory("iceberg-pruning-ranges")
     try {
       val path = directory.resolve("data.parquet")
@@ -216,7 +224,7 @@ abstract class ParquetMetadataReadSuiteBase
       withResource(ExampleParquetWriter.builder(new Path(path.toUri)).withType(schema)
           .withRowGroupSize(rowGroupBytes)
           .withDictionaryEncoding(dictionary)
-          .withCompressionCodec(CompressionCodecName.SNAPPY)
+          .withCompressionCodec(codec)
           .withDictionaryEncoding("bloom_only", false)
           .withBloomFilterEnabled("id", true).withBloomFilterNDV("id", bloomNDV)
           .withBloomFilterEnabled("other", true).withBloomFilterNDV("other", bloomNDV)

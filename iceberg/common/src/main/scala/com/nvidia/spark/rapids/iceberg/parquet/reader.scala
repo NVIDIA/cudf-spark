@@ -70,7 +70,7 @@ case class IcebergPartitionedFile(
 
   def newReader(metrics: Map[String, GpuMetric] = Map.empty,
       options: ParquetReadOptions = parquetReadOptions): GpuParquetFileReader = {
-    new GpuParquetFileReader(file, options, metrics)
+    new GpuParquetFileReader(file, path, options, metrics)
   }
 
   def sparkPartitionedFile: PartitionedFile = {
@@ -338,8 +338,7 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
   def filterParquetBlocks(file: IcebergPartitionedFile,
       requiredSchema: Schema,
       hasDeletionVector: Boolean = false): (ParquetFileInfoWithBlockMeta, ShadedMessageType) = {
-    val options = file.parquetReadOptions
-    withResource(file.newReader(conf.metrics, options)) { reader =>
+    withResource(file.newReader(conf.metrics)) { reader =>
       val fileSchema = reader.getFileMetaData.getSchema
       val needsRowPosition = {
         requiredSchema.findField(MetadataColumns.ROW_POSITION.fieldId()) != null ||
