@@ -117,9 +117,10 @@ public interface IcebergShimUtils {
     default IntPredicate rowGroupFilter(
             ParquetFileReader reader, IcebergInputFile inputFile, ParquetReadOptions options,
             Schema requiredSchema, MessageType fileSchema, Expression filter,
-            boolean caseSensitive, GpuMetric dictFilterTime) {
+            boolean caseSensitive,
+            scala.collection.immutable.Map<String, GpuMetric> metrics) {
         return ParquetReadUtils.rowGroupFilter(reader, inputFile, options, requiredSchema,
-                fileSchema, filter, caseSensitive, dictFilterTime);
+                fileSchema, filter, caseSensitive, metrics);
     }
 
     default IntPredicate rowGroupFilter(

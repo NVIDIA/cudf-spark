@@ -26,7 +26,8 @@ import scala.collection.mutable
 import com.nvidia.spark.rapids.{CombineConf, DateTimeRebaseCorrected, GpuColumnVector, GpuMetric,
   LocalGpuMetric, NoopMetric, ThreadPoolConfBuilder}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.GpuMetric.ICEBERG_DICT_FILTER_TIME
+import com.nvidia.spark.rapids.GpuMetric.{ICEBERG_BLOOM_FILTER_TIME, ICEBERG_BLOOM_LOAD_COUNT,
+  ICEBERG_BLOOM_LOAD_TIME, ICEBERG_DICT_FILTER_TIME, ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM}
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import com.nvidia.spark.rapids.parquet.{GpuParquetUtils, ParquetFileInfoWithBlockMeta,
@@ -316,18 +317,31 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
       .zipWithIndex
 
     filter.map { f =>
-      val needRecordDictFilterTimer =
-        conf.metrics.get(ICEBERG_DICT_FILTER_TIME).exists(GpuMetric.isTimeMetric)
-      // GpuMetric.ns has mutable timer state, so each file needs its own timer.
-      val localDictFilterTime = if (needRecordDictFilterTimer) new LocalGpuMetric else NoopMetric
+      // GpuMetric.ns has mutable timer state, so each file needs its own local metrics.
+      def localTimer(name: String): GpuMetric = {
+        if (conf.metrics.get(name).exists(GpuMetric.isTimeMetric)) {
+          new LocalGpuMetric
+        } else {
+          NoopMetric
+        }
+      }
+      def localCounter(name: String): GpuMetric =
+        if (conf.metrics.contains(name)) new LocalGpuMetric else NoopMetric
+      val localMetrics = Map(
+        ICEBERG_DICT_FILTER_TIME -> localTimer(ICEBERG_DICT_FILTER_TIME),
+        ICEBERG_BLOOM_LOAD_TIME -> localTimer(ICEBERG_BLOOM_LOAD_TIME),
+        ICEBERG_BLOOM_LOAD_COUNT -> localCounter(ICEBERG_BLOOM_LOAD_COUNT),
+        ICEBERG_BLOOM_FILTER_TIME -> localTimer(ICEBERG_BLOOM_FILTER_TIME),
+        ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM -> localCounter(ICEBERG_ROW_GROUPS_PRUNED_BY_BLOOM))
       try {
         val shouldRead = ShimUtils.rowGroupFilter(
           reader, inputFile, options, requiredSchema, typeWithIds, f,
-          conf.caseSensitive, localDictFilterTime)
+          conf.caseSensitive, localMetrics)
         blocks.filter { case (_, index) => shouldRead.test(index) }
       } finally {
-        if (needRecordDictFilterTimer) {
-          addTimeByMetric(ICEBERG_DICT_FILTER_TIME, localDictFilterTime.value)
+        localMetrics.foreach {
+          case (name, m: LocalGpuMetric) => addTimeByMetric(name, m.value)
+          case _ =>
         }
       }
     }.getOrElse(blocks)
