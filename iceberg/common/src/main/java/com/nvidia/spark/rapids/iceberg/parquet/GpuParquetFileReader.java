@@ -65,7 +65,7 @@ public final class GpuParquetFileReader implements Closeable {
     this.filePath = filePath;
     this.options = options;
     this.metrics = metrics;
-    this.ranges = new GpuParquetRangeReader(inputFile, true);
+    this.ranges = new GpuParquetRangeReader(inputFile);
   }
 
   public ParquetMetadata getFooter() {
@@ -107,11 +107,7 @@ public final class GpuParquetFileReader implements Closeable {
   }
 
   @Override
-  public void close() throws IOException {
-    try {
-      ranges.close();
-    } finally {
-      options.getCodecFactory().release();
-    }
+  public void close() {
+    options.getCodecFactory().release();
   }
 }

@@ -30,7 +30,6 @@ import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.filecache.FileCache
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
-import org.apache.iceberg.io.{InputFile, SeekableInputStream => IcebergSeekableInputStream}
 import org.apache.iceberg.parquet.GpuParquetIO
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.compression.CompressionCodecFactory
@@ -245,64 +244,5 @@ class ParquetFooterReadSuite extends ParquetMetadataReadSuiteBase with Eventuall
     }
     input.opens shouldBe 0
     input.bodyReads shouldBe 0
-  }
-
-  test("plain IcebergInputFile reuses a single metadata stream across row groups and closes it") {
-    val data = pruningBytes(dictionary = true, rows = 5000, distinct = 5,
-      bloomNDV = 100, rowGroupBytes = 4096)
-    var opens = 0
-    var closes = 0
-    val fileLocation = s"file:///tmp/plain-stream-${java.util.UUID.randomUUID()}.parquet"
-    val delegate = new InputFile {
-      override def getLength: Long = data.length
-      override def location(): String = fileLocation
-      override def exists(): Boolean = true
-      override def newStream(): IcebergSeekableInputStream = {
-        opens += 1
-        new IcebergSeekableInputStream {
-          private var position = 0
-          override def getPos: Long = position
-          override def seek(offset: Long): Unit = { position = offset.toInt }
-          override def read(): Int = {
-            if (position >= data.length) -1
-            else {
-              val b = data(position) & 0xff
-              position += 1
-              b
-            }
-          }
-          override def read(bytes: Array[Byte], offset: Int, length: Int): Int = {
-            if (length == 0) return 0
-            if (position >= data.length) return -1
-            val count = math.min(length, data.length - position)
-            System.arraycopy(data, position, bytes, offset, count)
-            position += count
-            count
-          }
-          override def close(): Unit = { closes += 1 }
-        }
-      }
-    }
-    val plainInput = new IcebergInputFile(delegate)
-    withResource(new GpuParquetFileReader(plainInput,
-        ParquetReadOptions.builder().build(), Map.empty)) { reader =>
-      val blocks = reader.getRowGroups.asScala
-      blocks.size should be > 1
-      val opensAfterFooter = opens
-      val closesAfterFooter = closes
-      val schema = reader.getFileMetaData.getSchema
-      val dictFactory = reader.getDictionaryReaders
-      val bloomFactory = reader.getBloomFilterReaders
-      blocks.foreach { block =>
-        withResource(dictFactory.apply(block)) { store =>
-          store.readDictionaryPage(schema.getColumns.get(0)) should not be null
-        }
-        bloomFactory.apply(block).readBloomFilter(block.getColumns.get(2)) should not be null
-      }
-      // Exactly one stream is opened for all dictionary + bloom reads across all row groups.
-      (opens - opensAfterFooter) shouldBe 1
-      (closes - closesAfterFooter) shouldBe 0
-    }
-    closes shouldBe opens
   }
 }
