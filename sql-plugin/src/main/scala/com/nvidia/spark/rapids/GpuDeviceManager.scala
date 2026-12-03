@@ -386,13 +386,6 @@ object GpuDeviceManager extends Logging {
   def rmmModeFromConf(
       conf: RapidsConf,
       features: Option[ArrayBuffer[String]] = None): Int = {
-    // Old config warning
-    val oldPoolConfKey = "spark.cudf.memory.gpu.pooling.enabled"
-    if (conf.rapidsConfMap.containsKey(oldPoolConfKey)) {
-      logWarning(s"Found '$oldPoolConfKey' is being used, but it will be ignored " +
-        s"since it is completely dropped now.")
-    }
-
     var init = conf.rmmPool match {
       case c if "default".equalsIgnoreCase(c) =>
         if (Cuda.isPtdsEnabled) {

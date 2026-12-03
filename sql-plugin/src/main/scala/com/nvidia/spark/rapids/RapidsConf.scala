@@ -59,6 +59,7 @@ object RapidsConf extends Logging with RapidsConfEntries {
 
   /** Settings that no longer have any effect. Setting one under either name logs a warning. */
   private[rapids] val retiredConfKeys: Set[String] = Set(
+    "spark.cudf.memory.gpu.pooling.enabled",
     "spark.cudf.memory.gpu.unspill.enabled",
     "spark.cudf.sql.decimalOverflowGuarantees",
     "spark.cudf.sql.hasExtendedYearValues")

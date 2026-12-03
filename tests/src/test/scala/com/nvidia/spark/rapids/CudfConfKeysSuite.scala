@@ -244,5 +244,12 @@ class CudfConfKeysSuite extends AnyFunSuite {
       assert(call("canonicalKey", key) === CudfConfKeys.canonicalKey(key), key)
       assert(call("legacyKey", key) === CudfConfKeys.legacyKey(key), key)
     }
+    // A family excluded by only one copy passes the cases above when no listed key is in it
+    def foreignFamilies(keys: Class[_]): Set[String] = {
+      val field = keys.getDeclaredField("FOREIGN_SUFFIX_PREFIXES")
+      field.setAccessible(true)
+      field.get(null).asInstanceOf[Array[String]].toSet
+    }
+    assert(foreignFamilies(privateKeys.get) === foreignFamilies(classOf[CudfConfKeys]))
   }
 }
