@@ -11,10 +11,6 @@ on:
 
 permissions: {}
 
-env:
-  DB_RUNNER_GROUP: ${{ vars.DATABRICKS_CI_RUNNER_GROUP }}
-  DB_ENABLED: ${{ vars.DATABRICKS_CI_ENABLED }}
-
 jobs:
   select:
     if: >-

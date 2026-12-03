@@ -22,18 +22,16 @@ jobs:
       github.workflow_ref == 'NVIDIA/cudf-spark/.github/workflows/databricks-ci.yml@refs/heads/main' &&
       github.event_name == 'workflow_run' && github.event.action == 'in_progress' &&
       github.event.workflow_run.run_attempt == 1 &&
-      github.event.workflow_run.actor.login == 'copy-pr-bot[bot]' && vars.DATABRICKS_CI_ENABLED == 'true'
-    runs-on:
-      group: ${{ vars.DATABRICKS_CI_RUNNER_GROUP }}
+      github.event.workflow_run.actor.login == 'copy-pr-bot[bot]'
+    runs-on: ubuntu-latest
     environment: databricks-ci
     concurrency:
       group: db-cell-${{ github.event.workflow_run.head_branch }}-${{ fromJSON(inputs.row).runtime }}-${{ fromJSON(inputs.row).mode }}
       cancel-in-progress: false
-    timeout-minutes: 380
+    # Keep time for teardown within the hosted runner's six-hour limit.
+    timeout-minutes: 360
     permissions: {contents: read, actions: read, pull-requests: read}
     env:
-      DB_ENABLED: ${{ vars.DATABRICKS_CI_ENABLED }}
-      DB_RUNNER_GROUP: ${{ vars.DATABRICKS_CI_RUNNER_GROUP }}
       DB_RUNTIME: ${{ fromJSON(inputs.row).runtime }}
       DB_MODE: ${{ fromJSON(inputs.row).mode }}
       EXPECTED_TARGET: ${{ inputs.base-branch }}
@@ -43,15 +41,18 @@ jobs:
       EXPECTED_POLICY: ${{ inputs.title-policy }}
     steps:
       - uses: &checkout actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        timeout-minutes: 5
         with: {ref: '${{ github.sha }}', path: control, persist-credentials: false}
       - uses: *checkout
+        timeout-minutes: 5
         with: {ref: '${{ inputs.merge-sha }}', path: candidate, fetch-depth: 2, persist-credentials: false}
       - name: Verify the selected revision
+        timeout-minutes: 10
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |
           python3 -I control/.github/workflows/databricks-ci/source.py --candidate candidate --cell
           python3 -I control/.github/workflows/databricks-ci/prior-cleanup.py --runtime "$DB_RUNTIME" --mode "$DB_MODE"
-          python3 -I -c 'import requests'
+          /usr/bin/python3 -I -c 'import requests'
           bash control/.github/workflows/databricks-ci/submodules.sh candidate
       - name: Look up the trusted Maven seed digest
         id: seed
@@ -71,7 +72,7 @@ jobs:
           fi
       - name: Build and test on Databricks
         id: attempts
-        timeout-minutes: 330
+        timeout-minutes: 320
         env: &db-credentials
           DATABRICKS_PROFILES_JSON: ${{ vars.DATABRICKS_PROFILES_JSON }}
           DATABRICKS_AWS2_TOKEN: ${{ secrets.DATABRICKS_AWS2_TOKEN }}
@@ -80,7 +81,7 @@ jobs:
         run: |
           args=()
           if [[ ${EXPECTED_POLICY:2:1} == 1 ]]; then args+=(--reduced); fi
-          python3 -I control/.github/workflows/databricks-ci/attempts.py run \
+          /usr/bin/python3 -I control/.github/workflows/databricks-ci/attempts.py run \
             --runtime "$DB_RUNTIME" --mode "$DB_MODE" --candidate candidate --merge-sha "$EXPECTED_MERGE" \
             --state-dir "$RUNNER_TEMP/db-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DB_RUNTIME-$DB_MODE" "${args[@]}"
       - name: Confirm cluster cleanup
@@ -88,6 +89,6 @@ jobs:
         timeout-minutes: 15
         env: *db-credentials
         run: |
-          python3 -I control/.github/workflows/databricks-ci/attempts.py cleanup \
+          /usr/bin/python3 -I control/.github/workflows/databricks-ci/attempts.py cleanup \
             --runtime "$DB_RUNTIME" --mode "$DB_MODE" \
             --state-dir "$RUNNER_TEMP/db-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DB_RUNTIME-$DB_MODE"

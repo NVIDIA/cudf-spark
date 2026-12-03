@@ -613,8 +613,8 @@ class SourceTest(unittest.TestCase):
         self.invoke()
         verified = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
         self.output.unlink()  # Each Actions step has its own output file.
-        with (patch.object(source.subprocess, "check_output", return_value=b'{"run":true,"reduced_it":false}'),
-              self.assertRaisesRegex(ValueError, "Databricks is required")):
+        with (patch.object(source.subprocess, "check_output", side_effect=[b'{"run":true,"reduced_it":false}', b'{}']),
+              self.assertRaisesRegex(ValueError, "No supported Databricks runtime")):
             self.invoke("--candidate", ".")
         self.assertFalse(self.output.exists())
 
@@ -704,7 +704,6 @@ class SourceTest(unittest.TestCase):
                     standalone = gpu_matrix(root, ["unit", "integration"], BASE, MERGE)["include"]
                 self.output.unlink(missing_ok=True)
                 with (
-                    patch.dict(os.environ, DB_ENABLED="true", DB_RUNNER_GROUP="test-only"),
                     patch.object(source, "standalone_rows", side_effect=AssertionError("DB must not dispatch UT/IT")),
                     patch.object(subprocess, "check_output", side_effect=[json.dumps(db_plan), versions]),
                 ):
@@ -737,31 +736,32 @@ class SourceTest(unittest.TestCase):
             ):
                 self.assertEqual(gpu_matrix(root, kinds, BASE, MERGE), full)
 
-    def test_db_selection_preserves_reduced_policy_and_requires_configured_runner(self):
+    def test_db_selection_preserves_reduced_policy_and_checks_selected_cells(self):
         self.pr["title"] = "[Databricks] [REDUCED-IT]"
-        env = {"EXPECTED_POLICY": "0110", "DB_ENABLED": "true"}
         impact = b'{"run":true,"reduced_it":true}'
         versions = b'{"17.3":"4.0.0","18.3":"4.1.0"}'
-        with patch.dict(os.environ, env), patch.object(source.subprocess, "check_output", return_value=impact) as cmd:
-            with self.assertRaisesRegex(ValueError, "runner group"):
-                self.invoke("--candidate", ".")
-            with patch.dict(os.environ, DB_RUNNER_GROUP="test-only"):
-                with patch.dict(os.environ, DB_ENABLED="false"), self.assertRaisesRegex(ValueError, "required"):
-                    self.invoke("--candidate", ".")
-                cmd.side_effect = [impact, versions]
-                self.invoke("--candidate", ".")
-                outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
-                self.assertEqual(json.loads(outputs["matrix"])["include"], self.db)
-                self.assertEqual((outputs["policy"], outputs["selection_attempt"]), ("0110", "1"))
-                for runtime, valid in (("17.3", True), ("99.1", False)):
-                    cmd.side_effect = [impact, versions]
-                    with patch.dict(os.environ, DB_RUNTIME=runtime, DB_MODE="CI_PART1"):
-                        if valid:
-                            self.invoke("--cell", "--candidate", ".")
-                        else:
-                            with self.assertRaisesRegex(ValueError, "not selected"):
-                                self.invoke("--cell", "--candidate", ".")
+        with (patch.dict(os.environ, EXPECTED_POLICY="0110", DB_MODE="CI_PART1"),
+              patch.object(source.subprocess, "check_output", side_effect=[impact, versions] * 3)):
+            self.invoke("--candidate", ".")
+            outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
+            self.assertEqual(json.loads(outputs["matrix"])["include"], self.db)
+            self.assertEqual((outputs["policy"], outputs["selection_attempt"]), ("0110", "1"))
+            with patch.dict(os.environ, DB_RUNTIME="17.3"):
+                self.invoke("--cell", "--candidate", ".")
+            with patch.dict(os.environ, DB_RUNTIME="99.1"), self.assertRaisesRegex(ValueError, "not selected"):
+                self.invoke("--cell", "--candidate", ".")
         self.posts.assert_not_called()
+
+    def test_protected_databricks_jobs_use_github_hosted_runners(self):
+        jobs = (("databricks-ci-cell.yml", "cell"), ("databricks-cleanup.yml", "reconcile"),
+                ("cache.yml", "databricks-dependencies"))
+        for filename, job in jobs:
+            with self.subTest(job=job):
+                workflow = (source.HERE.parent / filename).read_text()
+                settings = workflow.split(f"\n  {job}:\n", 1)[1].split("\n    steps:", 1)[0]
+                self.assertIn("    runs-on: ubuntu-latest", settings.splitlines())
+                self.assertIn("    environment: databricks-ci", settings.splitlines())
+                self.assertNotIn("vars.DATABRICKS_CI_ENABLED", settings)
 
     def test_only_first_native_start_can_schedule_db(self):
         for action, attempt in (("completed", 1), ("in_progress", 2)):

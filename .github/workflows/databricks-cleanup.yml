@@ -10,9 +10,8 @@ permissions: {contents: read, actions: read}
 
 jobs:
   reconcile:
-    if: github.repository == 'NVIDIA/cudf-spark' && github.ref == 'refs/heads/main' && vars.DATABRICKS_CI_ENABLED == 'true'
-    runs-on:
-      group: ${{ vars.DATABRICKS_CI_RUNNER_GROUP }}
+    if: github.repository == 'NVIDIA/cudf-spark' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
     environment: databricks-ci
     timeout-minutes: 45
     strategy:
@@ -31,4 +30,4 @@ jobs:
           PROFILE: ${{ matrix.profile }}
           DATABRICKS_TOKEN: ${{ secrets[format('DATABRICKS_{0}_TOKEN', matrix.profile)] }}
           DATABRICKS_PROFILES_JSON: ${{ vars.DATABRICKS_PROFILES_JSON }}
-        run: python3 -I .github/workflows/databricks-ci/cleanup-orphans.py --profile "$PROFILE"
+        run: /usr/bin/python3 -I .github/workflows/databricks-ci/cleanup-orphans.py --profile "$PROFILE"

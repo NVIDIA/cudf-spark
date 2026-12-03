@@ -156,8 +156,6 @@ def db_rows(candidate, revisions, title):
           and plan["reduced_it"] == (revisions["policy"][2] == "1"), "Invalid Databricks selection")
     if not plan["run"]:
         return []
-    check(os.environ.get("DB_ENABLED") == "true" and bool(os.environ.get("DB_RUNNER_GROUP")),
-          "Databricks is required: configure the protected environment and runner group before enabling it")
     versions = json.loads(subprocess.check_output([
         sys.executable, "-I", str(HERE / "runtimes.py"), "--candidate", str(candidate), "--merge-sha", revisions["merge"],
     ], timeout=45))

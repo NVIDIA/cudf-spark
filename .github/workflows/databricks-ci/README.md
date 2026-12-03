@@ -1,6 +1,7 @@
 # Databricks in GPU CI
 
-Selected Databricks cells run alongside standalone UT and IT.
+GitHub-hosted `ubuntu-latest` runners coordinate the jobs over HTTPS. The
+Databricks GPU clusters run the builds and tests alongside standalone UT and IT.
 A `[databricks]` title or a Databricks path match
 selects both test parts for each supported DBR. `[reduced-it]` changes the tests, not
 selection; `[skip ci]` wins. A verified no-impact change needs no cluster.
@@ -39,13 +40,6 @@ reconciliation before retrying it.
   shared with trusted workloads. Provide a read-only preseeded cache or an
   isolated CI cache. The runner uses the workspace HTTPS API; no SSH or
   bastion credentials are needed.
-- Set `DATABRICKS_CI_RUNNER_GROUP` to a dedicated ephemeral Linux runner
-  group restricted to [the DB cell](../databricks-ci-cell.yml),
-  [cache preparation](../cache.yml) and [hourly cleanup](../databricks-cleanup.yml)
-  on `main`. Install Git, GitHub CLI, Bash, curl, Python 3.9+ and Requests. Set
-  `DATABRICKS_CI_ENABLED=true` only after these controls are in place.
-  Missing configuration fails a required Databricks selection before allocation.
-  The cache publisher also needs a JDK, Maven, and HTTPS access to public Maven repositories.
 
 After each phase, the Actions console shows stdout and stderr tails. Failed
 phases also show bounded diagnostic excerpts. No cloud credentials are passed
