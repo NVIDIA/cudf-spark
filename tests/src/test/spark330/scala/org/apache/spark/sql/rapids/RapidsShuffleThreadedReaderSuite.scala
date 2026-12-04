@@ -116,7 +116,8 @@ class RapidsShuffleThreadedReaderSuite
     SparkSessionHolder.withSparkSession(new SparkConf(false), _ => {
       val conf = SparkEnv.get.conf
       val settings = Map(
-        "spark.shuffle.compress" -> (corruptFirstHeader || cleanupReadFailure || corruptResumedBlock).toString,
+        "spark.shuffle.compress" ->
+          (corruptFirstHeader || cleanupReadFailure || corruptResumedBlock).toString,
         "spark.shuffle.detectCorrupt" -> "true",
         "spark.shuffle.detectCorrupt.useExtraMemory" -> "false",
         "spark.shuffle.checksum.enabled" -> "false")
