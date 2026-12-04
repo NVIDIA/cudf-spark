@@ -184,6 +184,7 @@ class WorkloadTest(unittest.TestCase):
                             ("test", {"ok": False, "exit": 76, "stage": "test", "junit": None}, 76)]:
                         remote.return_value = report, empty
                         self.assertEqual(workload.run_workload(phase, env, "owned", self.tmp, source), expected)
+                        self.assertEqual(remote.call_args.kwargs["label"], phase)
                         payload = remote.call_args.args[1]
                         self.assertEqual(render.call_args.args[0].get("test_type"), "pre-commit" if phase == "test" else None)
                         self.assertNotIn("fixture-control-only", payload)
@@ -199,6 +200,19 @@ class WorkloadTest(unittest.TestCase):
                     remote.side_effect = RuntimeError("ambiguous HTTPS launch")
                     with self.assertRaisesRegex(RuntimeError, "ambiguous"):
                         workload.run_workload("test", env, "owned", self.tmp, source)
+
+    def test_driver_progress_and_timeout_name_only_the_current_phase(self):
+        for phase in ("build", "test"):
+            with (self.subTest(phase=phase), redirect_stdout(io.StringIO()) as out,
+                  patch.object(transport.time, "monotonic", return_value=100) as clock,
+                  patch.object(transport.time, "sleep", side_effect=lambda seconds: setattr(
+                      clock, "return_value", clock.return_value + seconds))):
+                responses = iter([{"started": True}, None])
+                with self.assertRaisesRegex(RuntimeError, f"Databricks {phase} exceeded its 15s deadline"):
+                    transport.run_driver(lambda _: next(responses), "", hashlib.sha256(b"").hexdigest(), "",
+                                         deadline_seconds=15, label=phase)
+                self.assertEqual(out.getvalue().splitlines(), [
+                    f"Started {phase}; waiting for completion", f"Databricks {phase} still running (0s elapsed)"])
 
     def test_postrun_streams_and_failure_evidence(self):
         receipt = self.tmp / "console.json"

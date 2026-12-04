@@ -5,43 +5,52 @@ Databricks GPU clusters run the builds and tests alongside standalone UT and IT.
 A `[databricks]` title or a Databricks path match
 selects both test parts for each supported DBR. `[reduced-it]` changes the tests, not
 selection; `[skip ci]` wins. A verified no-impact change needs no cluster.
-Find databricks results in the [Databricks CI workflow](../databricks-ci.yml) in Actions.
-The **GPU CI gate** on the PR covers standalone UT and IT.
+For a documentation-only PR, use `[databricks] [reduced-it]` in the title
+before requesting `/ok to test` to run reduced Databricks tests without
+standalone UT or IT. Each runtime/part job in **GPU CI** runs its own workload and
+shows its build and test logs. Failed or missing results block the **GPU CI gate**.
 
 [paths.json](paths.json) separates the CPU helper-test paths from the cluster
-selection rules. The controller reads the cluster rules from trusted `main`.
+selection rules.
 
 On the driver, the [build script](../../../jenkins/databricks/build.sh) caches the
 maven distribution and the [test script](../../../jenkins/databricks/test.sh)
 caches the spark distribution in `/dbfs/cached_jars`. Maven resolves project
 dependencies on the driver.
 
-Each cell tries **aws2, aws, then azure3**, at most twice per profile. Only
-classified infrastructure failures can advance, and only after confirmed
-termination and cleanup. Build failures, product-test failures and ambiguous
-cluster creation stop the cell. If creation or teardown is unconfirmed,
-reconcile the cluster by the CI build tag before retrying. An always-run
-cleanup step and the cluster idle timeout are safeguards, not proof of
-cleanup after a runner is lost. An independent [hourly cleanup](../databricks-cleanup.yml)
+The [part 2 module list](../../../jenkins/databricks/premerge-part2-modules.txt)
+moves whole test files out of part 1 for supervised source premerge runs. Compare
+test-phase durations within each runtime when adjusting it. SSH and manual jobs keep their
+previous split; upstream smoke and the specialized Databricks passes do not move.
+
+Each admitted runtime/part cell can request **one cluster per attempt**. If the
+read-only workspace check fails transiently, the cell can try **aws2**, **aws**,
+then **azure3**.
+A wrong principal stops the cell. Once a create request is sent, a timeout,
+capacity error or workload failure does not permit a replacement, even after
+confirmed cleanup. Reconcile uncertain creation or teardown by the CI build
+tag. An always-run cleanup step reports a warning if it cannot confirm teardown; that warning does
+not turn passing tests red. An independent [hourly cleanup](../databricks-cleanup.yml)
 rechecks the cluster's CI creator, ownership tags, name, profile and completed
 GitHub attempt before deleting it. It leaves active and unrelated clusters alone.
+If a run is force-cancelled before a cleanup change lands, a maintainer can
+dispatch the same cleanup workflow on the vetted copied ref. Normal PR approvals
+do not trigger that sweep.
 
-Use **Re-run failed jobs** in the failed databricks workflow run. If a required cancelled group
-is not picked up on a failed-jobs rerun, use **Re-run all jobs**.
-If a previous cell's cleanup is unconfirmed, wait for a successful hourly
-reconciliation before retrying it.
+Use **Re-run failed jobs** on the GPU run. A rescheduled cell can allocate if
+its workload never started, or if it failed or was cancelled and its cluster's
+removal was confirmed. Passing cells are not repeated. If GitHub omits a
+selected cancelled cell, its missing result still blocks the gate.
 
 ## Configuration
 
-Provision the protected environment before merging the workflows into `main`.
-Hourly cleanup reports an error if it cannot verify a workspace.
-
-- Use the `databricks-ci` environment. Allow only the branch rules `main` and
-  `release/*`; do not allow tags or copied PR branches. Keep workspace tokens
-  out of repository and organization secrets.
-- Store one token per workspace in that environment: `DATABRICKS_AWS2_TOKEN`,
-  `DATABRICKS_AWS_TOKEN` and `DATABRICKS_AZURE3_TOKEN`. Its
-  `DATABRICKS_PROFILES_JSON` variable maps each profile to its HTTPS `host`,
+- The `databricks-ci` environment allows branches `main`, `release/*` and
+  `pull-request/*`, not tags. Reserve creation, updates and deletion of copied
+  branches for the copy-pr-bot GitHub App. A vetter's `/ok to test <SHA>`
+  authorizes that revision, including its workflows, to use this environment.
+  Never put workspace tokens in repository or organization secrets.
+- Store one secret per workspace as `DATABRICKS_<PROFILE>_TOKEN` (uppercase).
+  The environment variable `DATABRICKS_PROFILES_JSON` maps each profile to its HTTPS `host`,
   `driver`, `worker` and dedicated CI `creator_user_name`.
 - Use isolated CI Databricks workspaces and compute identities: PR code runs
   on the driver. Do not expose shared production storage, credentials or
@@ -50,6 +59,7 @@ Hourly cleanup reports an error if it cannot verify a workspace.
   isolated CI cache. The runner uses the workspace HTTPS API; no SSH or
   bastion credentials are needed.
 
-After each phase, the Actions console shows stdout and stderr tails. Failed
+While a phase runs, the Actions console names it: `Databricks build still running`
+or `Databricks test still running`. After each phase it shows stdout and stderr tails. Failed
 phases also show bounded diagnostic excerpts. No cloud credentials are passed
 to the source under test.

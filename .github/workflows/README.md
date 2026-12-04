@@ -13,18 +13,19 @@ is updated, or reopens. It does not wait for `/ok to test` or report through the
 
 ## GPU CI
 
-[GPU CI](gpu-ci.yml) runs on PRs targeting `main` and release branches at or above the
+[GPU premerge CI](gpu-premerge.yml) runs on PRs targeting `main` and release branches at or above the
 [configured minimum](../gpu-ci-suites.json).
 Documentation-only or Skills-only edits skip standalone tests. UT and IT are
 selected independently: an isolated ScalaTest suite or pytest case runs on its
 assigned shims; a UT-only runner change can require full UT without widening
 an unrelated pytest edit. Shared or uncertain changes run all eight standalone
-groups. The [GPU CI gate](gpu-ci.yml) reports the standalone result on the copied
-PR head. See the [impact rules](gpu-ci/AGENTS.md).
+groups. See the [impact rules](gpu-ci/AGENTS.md).
 
-The trusted [databricks workflow](databricks-ci/README.md) records its result in Actions. A `[databricks]` title or a matching path
-selects both test parts for each supported runtime. An intentional skip uses
-no cluster. A `[skip ci]` title takes precedence for both checks.
+When a `[databricks]` title or a matching path selects [Databricks](databricks-ci/README.md),
+the same GPU run requests one batch and reports each runtime and test part as a lane.
+The **GPU CI gate** requires every selected standalone and Databricks workload to pass.
+Cleanup warnings do not block the gate. If Databricks is not selected, or `[skip ci]`
+applies, the GPU run does not request a Databricks batch.
 
 ## Shared dependency caches
 

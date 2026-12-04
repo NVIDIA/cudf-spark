@@ -188,6 +188,23 @@ PY
 # Include files whose names also match the CI_PART1 substring expression.
 CI_PART2_BALANCED_TESTS="json_test get_json_test orc_test parquet_test parquet_testing_test sort_test window_function_test"
 CI_PART2_BALANCED_TEST_EXPR="${CI_PART2_BALANCED_TESTS// / or }"
+part2_files="${CI_PART2_BALANCED_TESTS// /.py }.py"
+part1_ignores=()
+# Repartition only the normal source premerge pass. SSH, prebuilt and custom selections retain their old split.
+if [[ "$TEST_MODE" == CI_PART[12] && "$TEST_TYPE" == pre-commit && -z "${LOCAL_JAR_PATH:-}" &&
+      -z "${TESTS:-}" && "${DB_TEST_LAYOUT:-legacy}" == timed ]]; then
+    # pytest resolves --ignore from its per-invocation run directory, not from the checkout.
+    module_root=$(cd -- "${LOCAL_ROOTDIR:-integration_tests}/src/main/python" && pwd -P)
+    while IFS= read -r module || [[ -n "$module" ]]; do
+        [[ -z "$module" || "$module" == "#"* ]] && continue
+        if [[ ! "$module" =~ ^[a-z0-9_]+_test\.py$ || ! -f "$module_root/$module" ]]; then
+            echo "Invalid Databricks split module: $module" >&2
+            exit 1
+        fi
+        part1_ignores+=("--ignore=$module_root/$module")
+        part2_files+=" $module"
+    done < jenkins/databricks/premerge-part2-modules.txt
+fi
 
 ## Separate the integration tests into "CI_PART1" and "CI_PART2", run each part in parallel on separate Databricks clusters to speed up the testing process.
 if [[ $TEST_MODE == "DEFAULT" || $TEST_MODE == "CI_PART1" ]]; then
@@ -256,7 +273,7 @@ if [[ $TEST_MODE == "DEFAULT" || $TEST_MODE == "CI_PART1" ]]; then
     fi
     if [[ "$TEST_MODE" == "CI_PART1" ]]; then
         bash integration_tests/run_pyspark_from_build.sh --runtime_env="databricks" \
-            --test_type=$TEST_TYPE -k "not ($CI_PART2_BALANCED_TEST_EXPR)"
+            --test_type=$TEST_TYPE -k "not ($CI_PART2_BALANCED_TEST_EXPR)" "${part1_ignores[@]}"
     else
         bash integration_tests/run_pyspark_from_build.sh --runtime_env="databricks" --test_type=$TEST_TYPE
     fi
@@ -264,7 +281,7 @@ fi
 
 if [[ "$TEST_MODE" == "CI_PART2" ]]; then
     ## Run the balanced integration tests moved out of CI_PART1
-    TESTS="${CI_PART2_BALANCED_TESTS// /.py }.py" \
+    TESTS="$part2_files" \
         bash integration_tests/run_pyspark_from_build.sh --runtime_env="databricks" \
             --test_type=$TEST_TYPE
 fi
