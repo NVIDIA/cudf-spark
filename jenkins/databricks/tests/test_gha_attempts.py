@@ -27,6 +27,7 @@ from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[3] / ".github/workflows/databricks-ci/attempts.py"
+COPY_REF = "refs/heads/pull-request/52"
 spec = importlib.util.spec_from_file_location("gha_db_attempts", SCRIPT)
 attempts = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(attempts)
@@ -92,7 +93,9 @@ class GhaAttemptsTest(unittest.TestCase):
         self.adapter.source_manifest.return_value = {"sha": self.args.merge_sha, "pins": {}}
         self.enter(patch.dict(attempts.os.environ, {"GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1",
                        "GITHUB_REPOSITORY": attempts.REPO, "RUNNER_TEMP": str(self.root),
-                       "GITHUB_WORKFLOW_REF": f"{attempts.REPO}/{attempts.WORKFLOW}@refs/heads/main"}, clear=True))
+                       "GITHUB_REF": COPY_REF, "GITHUB_REF_PROTECTED": "true", "GITHUB_EVENT_NAME": "push",
+                       "GITHUB_ACTOR": "copy-pr-bot[bot]",
+                       "GITHUB_WORKFLOW_REF": f"{attempts.REPO}/.github/workflows/gpu-ci.yml@{COPY_REF}"}, clear=True))
         self.enter(patch.dict(sys.modules, {"requests": Mock()}))  # Legacy template imports requests.
         self.client = self.enter(patch.object(attempts.https, "workspace_api", return_value=self.api.api))
         self.enter(patch.object(attempts.https.time, "sleep"))
@@ -134,9 +137,13 @@ class GhaAttemptsTest(unittest.TestCase):
             self.assertNotIn("DATABRICKS_DRIVER_ADDRESS", call.args[1])
             self.assertIs(call.args[-1], self.adapter.source_manifest.return_value)
         config, = self.api.specs
-        name = "gha-42-1-17.3-CI_PART2-aws2-1"
+        name = "gpu-ci-42-1-17.3-CI_PART2-aws2-1"
         self.assertEqual(config["cluster_name"], name)
-        self.assertEqual(config["custom_tags"], {**attempts.managed_tags("aws2", name), "ResourceClass": "SingleNode"})
+        self.assertEqual(config["custom_tags"], {
+            "CI_MANAGED_BY": "cudf-spark-gpu-ci", "CI_REPOSITORY": "NVIDIA/cudf-spark",
+            "CI_WORKFLOW": ".github/workflows/gpu-ci.yml", "CI_PROFILE": "aws2", "CI_BUILD_TAG": name,
+            "ResourceClass": "SingleNode",
+        })
         self.assertNotIn("ssh_public_keys", config)
         self.assertEqual(config["autotermination_minutes"], 390)
         self.assertEqual((config["data_security_mode"], config["single_user_name"]), ("SINGLE_USER", self.api.creator))
@@ -157,17 +164,115 @@ class GhaAttemptsTest(unittest.TestCase):
         self.adapter.creator_name.return_value = "wrong-principal"
         with self.assertRaisesRegex(attempts.Failure, "principal"):
             self.run_row()
+        self.assertEqual(self.api.calls, [("GET", "Me")])
         self.assertEqual(self.api.writes(), [])
 
-    def test_capacity_bounded_and_ordered(self):
-        self.api.startups = [{"state": "TERMINATED", "termination_reason": {
-            "code": "CLOUD_PROVIDER_RESOURCE_STOCKOUT", "type": "CLIENT_ERROR"}}] * 6
-        with self.assertRaisesRegex(attempts.Failure, "exhausted.*STOCKOUT"):
+    def test_cleanup_step_outputs_only_verified_allocated_removal(self):
+        output = self.root / "outputs"
+
+        def cleanup_output():
+            output.write_text("")
+            argv = ["attempts.py", "cleanup", "--runtime", self.args.runtime, "--mode", self.args.mode,
+                    "--state-dir", str(self.args.state_dir)]
+            with patch.object(sys, "argv", argv), patch.dict(sys.modules, workload=self.adapter), \
+                    patch.object(attempts.signal, "signal"), patch.dict(attempts.os.environ, GITHUB_OUTPUT=str(output)):
+                attempts.main()
+            return output.read_text()
+
+        self.adapter.creator_name.return_value = "wrong-principal"
+        with self.assertRaisesRegex(attempts.Failure, "principal"):
             self.run_row()
-        self.assertEqual([s["cluster_name"].split("PART2-")[1] for s in self.api.specs],
-                         ["aws2-1", "aws2-2", "aws-1", "aws-2", "azure3-1", "azure3-2"])
-        self.assertEqual(self.api.writes(), ["create", "permanent-delete"] * 6)
+        self.assertEqual(cleanup_output(), "")
+        self.assertEqual(self.api.writes(), [])
+
+        self.args.state_dir = self.root / "failed-cell"
+        self.adapter.creator_name.return_value = self.api.creator
+        self.adapter.run_workload.return_value = 12
+        with self.assertRaisesRegex(attempts.Failure, "Build failed"):
+            self.run_row()
+        for _ in range(2):
+            self.assertEqual(cleanup_output(), "allocated_cleaned=true\n")
+        self.assertEqual(self.api.writes(), ["create", "delete", "permanent-delete"])
+
+    def test_four_cells_create_at_most_four_clusters_even_after_confirmed_stockouts(self):
+        self.discover.return_value["18.3"] = "4.1.0"
+        self.api.startups = [{"state": "TERMINATED", "termination_reason": {
+            "code": "CLOUD_PROVIDER_RESOURCE_STOCKOUT", "type": "CLIENT_ERROR"}}] * 4
+        for runtime in self.discover.return_value:
+            for mode in ("CI_PART1", "CI_PART2"):
+                with self.subTest(runtime=runtime, mode=mode):
+                    self.args.runtime, self.args.mode = runtime, mode
+                    self.args.state_dir = self.root / f"{runtime}-{mode}"
+                    self.args.operation = "run"
+                    with self.assertRaisesRegex(attempts.Failure, "STOCKOUT"):
+                        self.run_row()
+                    self.post()
+                    self.assertTrue((self.args.state_dir / "cleanup-complete").is_file())
+        self.assertEqual(self.api.writes(), ["create", "permanent-delete"] * 4)
         self.adapter.run_workload.assert_not_called()
+
+    def test_transient_preflight_can_use_another_profile_before_the_single_create(self):
+        unavailable = Mock(side_effect=attempts.https.TransientRequest("GET /Me: HTTP 503"))
+        self.client.side_effect = [unavailable, self.api.api, self.api.api]
+        self.run_row()
+        self.post()
+        unavailable.assert_called_once_with("GET", "/api/2.0/preview/scim/v2/Me", attributes="userName")
+        self.assertEqual(self.api.specs[0]["custom_tags"]["CI_PROFILE"], "aws")
+        self.assertEqual(self.api.writes(), ["create", "delete", "permanent-delete"])
+
+    def test_unavailable_preflights_fail_without_any_create(self):
+        self.client.return_value = Mock(side_effect=attempts.https.TransientRequest("GET /Me: HTTP 503"))
+        with self.assertRaisesRegex(attempts.Failure, "azure3.*503"):
+            self.run_row()
+        self.assertEqual(self.client.call_count, len(attempts.PROVIDERS))
+        self.assertEqual(self.api.writes(), [])
+
+    def test_passing_cell_cannot_reuse_its_cleaned_slot_or_another_retry_admission(self):
+        self.run_row()
+        self.post()
+        self.args.operation = "run"
+        self.args.state_dir = self.root / "fresh-runner"
+        self.client.reset_mock()
+        for stale in ("", "43:2:17.3:CI_PART2", "42:1:17.3:CI_PART2",
+                      "42:2:18.3:CI_PART2", "42:2:17.3:CI_PART1"):
+            with self.subTest(stale=stale), patch.dict(attempts.os.environ, GITHUB_RUN_ATTEMPT="2",
+                                                       DB_RETRY_SLOT=stale), self.assertRaisesRegex(
+                    attempts.Failure, "rerun"):
+                self.run_row()
+        self.client.assert_not_called()
+        self.assertFalse(self.args.state_dir.exists())
+        self.assertEqual(self.api.writes(), ["create", "delete", "permanent-delete"])
+
+    def test_failed_build_and_test_cells_can_run_once_each_in_an_admitted_retry(self):
+        self.discover.return_value["18.3"] = "4.1.0"
+        failures = {("17.3", "CI_PART1"): "build", ("18.3", "CI_PART2"): "test"}
+        for attempt in ("1", "2"):
+            for runtime in self.discover.return_value:
+                for mode in ("CI_PART1", "CI_PART2"):
+                    failed_phase = failures.get((runtime, mode))
+                    # The protected prior-attempt verifier grants only the failed cells a retry.
+                    slot = f"42:2:{runtime}:{mode}" if attempt == "2" and failed_phase else ""
+                    with self.subTest(attempt=attempt, runtime=runtime, mode=mode), patch.dict(
+                            attempts.os.environ, GITHUB_RUN_ATTEMPT=attempt, DB_RETRY_SLOT=slot,
+                            GITHUB_TRIGGERING_ACTOR="copy-pr-bot[bot]" if attempt == "1" else "maintainer"):
+                        self.args.operation = "run"
+                        self.args.runtime, self.args.mode = runtime, mode
+                        self.args.state_dir = self.root / f"{attempt}-{runtime}-{mode}"
+                        if attempt == "2" and not slot:
+                            with self.assertRaisesRegex(attempts.Failure, "rerun"):
+                                self.run_row()
+                            continue
+                        if attempt == "1" and failed_phase:
+                            self.adapter.run_workload.side_effect = [12] if failed_phase == "build" else [0, 12]
+                            with self.assertRaisesRegex(attempts.Failure, f"{failed_phase.capitalize()} failed"):
+                                self.run_row()
+                        else:
+                            self.adapter.run_workload.side_effect = None
+                            self.run_row()
+                        self.post()
+        retry_names = [s["cluster_name"] for s in self.api.specs[4:]]
+        self.assertEqual(retry_names, ["gpu-ci-42-2-17.3-CI_PART1-aws2-1", "gpu-ci-42-2-18.3-CI_PART2-aws2-1"])
+        self.assertEqual(self.api.writes(), ["create", "delete", "permanent-delete"] * 6)
 
     def test_unexpected_compute_is_cleaned_without_running_approved_source(self):
         self.api.startups = [{"state": "RUNNING", "data_security_mode": "NONE"}]
@@ -194,6 +299,11 @@ class GhaAttemptsTest(unittest.TestCase):
             self.run_row()
         with self.assertRaisesRegex(attempts.Failure, "No confirmed cluster ID"):
             self.post()
+        self.args.operation = "run"
+        self.args.state_dir = self.root / "fresh-runner"
+        with patch.dict(attempts.os.environ, GITHUB_RUN_ATTEMPT="2"), self.assertRaisesRegex(
+                attempts.Failure, "rerun"):
+            self.run_row()
         self.assertEqual(self.api.writes(), ["create"])
 
     def test_foreign_cluster_record_blocks_cleanup_and_retry(self):
@@ -207,6 +317,20 @@ class GhaAttemptsTest(unittest.TestCase):
             self.run_row()
         with self.assertRaisesRegex(attempts.Failure, "foreign cluster identity"):
             self.post()
+        self.assertEqual(self.api.writes(), ["create"])
+
+    def test_native_cleanup_does_not_adopt_a_legacy_cluster(self):
+        name = "gha-42-1-17.3-CI_PART2-aws2-1"
+        legacy = attempts.managed_tags("aws2", name, ".github/workflows/databricks-ci.yml")
+        self.assertEqual(legacy, {"CI_MANAGED_BY": "cudf-spark-databricks-ci", "CI_REPOSITORY": "NVIDIA/cudf-spark",
+                                  "CI_WORKFLOW": ".github/workflows/databricks-ci.yml",
+                                  "CI_PROFILE": "aws2", "CI_BUILD_TAG": name})
+        self.run_row()
+        record = self.api.records["fixture-1"]
+        for key in ("CI_MANAGED_BY", "CI_WORKFLOW", "CI_BUILD_TAG"):
+            with self.subTest(key=key), patch.dict(record["custom_tags"], {key: legacy[key]}), self.assertRaisesRegex(
+                    attempts.Failure, "foreign cluster identity"):
+                self.post()
         self.assertEqual(self.api.writes(), ["create"])
 
     def test_post_reconciles_ambiguous_purge_without_replay(self):
@@ -348,7 +472,7 @@ class GhaAttemptsTest(unittest.TestCase):
             self.run_row()
         self.assertEqual(len(self.api.specs), 2)
 
-    def test_only_provider_corroborated_failure_can_retry(self):
+    def test_provider_corroborated_test_failure_is_reported_but_not_retried(self):
         def fail(phase, env, cid, *args):
             if phase == "test" and cid == "fixture-1":
                 self.api.records[cid].update(state="TERMINATED", termination_reason={
@@ -356,10 +480,10 @@ class GhaAttemptsTest(unittest.TestCase):
                 return 1
             return 0
         self.adapter.run_workload.side_effect = fail
-        self.run_row()
-        self.assertEqual(self.api.writes(), ["create", "permanent-delete", "create"])
+        with self.assertRaisesRegex(attempts.Failure, "Test exit=1.*STOCKOUT"):
+            self.run_row()
         self.post()
-        self.assertEqual(self.api.writes(), ["create", "permanent-delete", "create", "delete", "permanent-delete"])
+        self.assertEqual(self.api.writes(), ["create", "permanent-delete"])
         self.assertIsNone(attempts.confirmed_infra({"state": "RUNNING", "termination_reason": {
             "code": "CLOUD_PROVIDER_RESOURCE_STOCKOUT"}}))
         self.assertIsNone(attempts.confirmed_infra({"state": "TERMINATED", "termination_reason": {
@@ -380,14 +504,28 @@ class GhaAttemptsTest(unittest.TestCase):
             self.post()
         self.assertFalse((self.args.state_dir / "cleanup-complete").exists())
 
-    def test_rejects_foreign_repository_or_workflow_before_access(self):
+    def test_rejects_non_native_or_unprotected_event_before_workspace_access(self):
+        wf = f"{attempts.REPO}/.github/workflows/gpu-ci.yml@"
         for invalid in ({"GITHUB_REPOSITORY": "example/cudf-spark"},
-                        {"GITHUB_WORKFLOW_REF": f"{attempts.REPO}/.github/workflows/other.yml@refs/heads/main"},
-                        {"GITHUB_WORKFLOW_REF": f"{attempts.REPO}/{attempts.WORKFLOW}@refs/heads/other"}):
+                        {"GITHUB_WORKFLOW_REF": f"example/cudf-spark/.github/workflows/gpu-ci.yml@{COPY_REF}"},
+                        {"GITHUB_WORKFLOW_REF": f"{attempts.REPO}/.github/workflows/other.yml@{COPY_REF}"},
+                        {"GITHUB_WORKFLOW_REF": wf + "refs/heads/pull-request/53"},
+                        {"GITHUB_WORKFLOW_REF": f"{attempts.REPO}/.github/workflows/databricks-ci.yml@refs/heads/main"},
+                        {"GITHUB_REF_PROTECTED": "false"}, {"GITHUB_REF_PROTECTED": ""},
+                        {"GITHUB_ACTOR": "maintainer", "GITHUB_TRIGGERING_ACTOR": "copy-pr-bot[bot]"},
+                        {"GITHUB_EVENT_NAME": "pull_request_target"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"},
+                        {"GITHUB_EVENT_NAME": "workflow_run"}):
             for operation in ("run", "cleanup"):
                 with self.subTest(invalid=invalid, operation=operation), patch.dict(attempts.os.environ, invalid):
                     self.args.operation = operation
-                    with self.assertRaisesRegex(attempts.Failure, "trusted main Databricks workflow"):
+                    with self.assertRaisesRegex(attempts.Failure, "protected copy-bot GPU"):
+                        self.run_row()
+        for ref in ("refs/pull/52/merge", "refs/heads/main", "refs/heads/pull-request/052",
+                    "refs/heads/pull-request/0", COPY_REF + "/other", "refs/tags/pull-request/52"):
+            with self.subTest(ref=ref), patch.dict(attempts.os.environ, GITHUB_REF=ref, GITHUB_WORKFLOW_REF=wf + ref):
+                for operation in ("run", "cleanup"):
+                    self.args.operation = operation
+                    with self.assertRaisesRegex(attempts.Failure, "protected copy-bot GPU"):
                         self.run_row()
         self.discover.assert_not_called()
         self.assertEqual(self.adapter.mock_calls, [])

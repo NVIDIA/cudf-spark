@@ -7,14 +7,14 @@ import json
 import os
 from pathlib import Path
 import re
-import runpy
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "databricks-ci"))
 from job_receipts import require_jobs
-from source import RELEASE_VERSION, api, check, eligible_branch, standalone_rows
+from profiles import secret_names
+from source import RELEASE_VERSION, api, check, db_rows, eligible_branch, eligible_target, standalone_rows, title_policy
 from standalone import active_copy
 
 
@@ -44,39 +44,27 @@ def revision(selected=None):
 
 
 def databricks_rows(candidate, rev):
-    """Use the trusted controller's branch and path rules, with runtime data from the tested merge."""
-    controller = runpy.run_path("db-control/.github/workflows/databricks-ci/source.py")
+    """Use the approved copy's selection rules and the tested merge's runtime data."""
     title = json.loads(rev["title_json"])
-    check(controller["title_policy"](title) == rev["policy"], "Databricks title policy does not match selection")
-    if not controller["eligible_branch"](rev["branch"], rev["policy"]):
-        return []
-    rows = controller["db_rows"](candidate, rev, title)
-    check(len(rows) <= controller["MAX_LANES"] and len({row["group"] for row in rows}) == len(rows),
-          "Too many or duplicate Databricks lanes")
-    return rows
+    check(title_policy(title) == rev["policy"], "Databricks title policy does not match selection")
+    return db_rows(candidate, rev, title)
 
 
 def select():
-    """Emit standalone groups for queue dispatch and Databricks groups for the protected controller."""
+    """Select standalone and Databricks jobs for the approved merge."""
     rev = json.loads(os.environ["REVISION"])
     rows, db = [], []
-    if rev["checkout"] == "true":
-        candidate = Path("candidate").resolve()
+    candidate = Path("candidate").resolve()
+    if rev["checkout"] == "true" and eligible_target(candidate, rev["base"], rev["branch"], rev["policy"]):
         rows = standalone_rows(candidate, rev)
         db = databricks_rows(candidate, rev)
     output(matrix=json.dumps({"include": rows}, separators=(",", ":")),
-           db_matrix=json.dumps({"include": db}, separators=(",", ":")))
-
-
-def confirm():
-    """Revalidate the active copy, its PR and the policy bound to the Databricks receipt."""
-    rev = revision((os.environ["EXPECTED_BASE"], os.environ["EXPECTED_MERGE"]))
-    check((rev["branch"], rev["policy"]) == (os.environ["EXPECTED_TARGET"], os.environ["EXPECTED_POLICY"]),
-          "Databricks target or test policy changed")
+           db_matrix=json.dumps({"include": db}, separators=(",", ":")),
+           profile_keys=json.dumps(secret_names() if db else {}, separators=(",", ":")))
 
 
 def result():
-    """Require the trusted DB result and passing standalone lanes for the approved revision."""
+    """Require the selected Databricks and standalone workloads to pass on the approved revision."""
     plan = json.loads(os.environ["PLAN"])
     check(plan["result"] == "success", "Standalone GPU selection did not succeed")
     selected = plan["outputs"]
@@ -94,7 +82,8 @@ def result():
         check(row["kind"] == "databricks" and re.fullmatch(r"[0-9]+\.[0-9]+", row["runtime"])
               and row["mode"] in ("CI_PART1", "CI_PART2")
               and row["group"] == f"db-{row['runtime']}-part{row['mode'][-1]}", "Invalid Databricks group")
-        steps[f"Databricks {row['runtime']} / {row['mode']}"] = ("Confirm Databricks cell build and tests",)
+        steps[f"Databricks {row['runtime']} / {row['mode']} / Cell"] = (
+            "Verify the selected revision", "Build and test on Databricks")
     for row in rows:
         group = row["group"]
         check(row["kind"] in ("unit", "integration") and re.fullmatch(r"[a-z0-9-]+", group),
@@ -102,10 +91,15 @@ def result():
         steps[f"Lane {group} / Standalone"] = ("Run the shim group",)
     check(len(steps) == len(rows) + len(db), "Duplicate GPU CI group")
     if steps:
+        inactive = set()
+        if not rows:
+            inactive.add("Lane ${{ matrix.group }}")
+        if not db:
+            inactive.add("Databricks ${{ matrix.runtime }} / ${{ matrix.mode }}")
         require_jobs(int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]),
-                     steps, set(), api, int(selected["attempt"]))
+                     steps, inactive, api, int(selected["attempt"]))
     print(f"GPU CI passed: {len(db)} Databricks and {len(rows)} standalone groups")
 
 
 if __name__ == "__main__":
-    {"revision": lambda: output(**revision()), "select": select, "confirm": confirm, "result": result}[sys.argv[1]]()
+    {"revision": lambda: output(**revision()), "select": select, "result": result}[sys.argv[1]]()

@@ -21,10 +21,11 @@ assigned shims; a UT-only runner change can require full UT without widening
 an unrelated pytest edit. Shared or uncertain changes run all eight standalone
 groups. See the [impact rules](gpu-ci/AGENTS.md).
 
-A `[databricks]` title or a matching path adds one [Databricks](databricks-ci/README.md)
-lane per runtime and test part to the GPU workflow. The **GPU CI gate** requires
-passing standalone and Databricks workloads. Cluster cleanup failures are reported
-separately. An intentional skip uses no cluster; `[skip ci]` takes precedence.
+When a `[databricks]` title or a matching path selects [Databricks](databricks-ci/README.md),
+the same GPU run requests one batch and reports each runtime and test part as a lane.
+The **GPU CI gate** requires every selected standalone and Databricks workload to pass.
+Cleanup warnings do not block the gate. If Databricks is not selected, or `[skip ci]`
+applies, the GPU run does not request a Databricks batch.
 
 ## Shared dependency caches
 

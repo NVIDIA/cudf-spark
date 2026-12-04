@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run one Databricks matrix cell; only classified infrastructure failures may retry."""
+"""Run one Databricks matrix cell with at most one cluster creation request per admitted attempt."""
 
 import argparse
 import json
@@ -25,19 +25,21 @@ sys.path.insert(0, str(DB))
 import https_transport_v2 as https
 
 PROVIDERS = tuple(CLOUD)
-ATTEMPTS_PER_PROFILE = 2
 REPO = "NVIDIA/cudf-spark"
-WORKFLOW = ".github/workflows/databricks-ci.yml"
-MANAGER = "cudf-spark-databricks-ci"
+WORKFLOW = ".github/workflows/gpu-ci.yml"
+MANAGER = "cudf-spark-gpu-ci"
+LEGACY_WORKFLOW = ".github/workflows/databricks-ci.yml"
+LEGACY_MANAGER = "cudf-spark-databricks-ci"
 
 
-def managed_tags(profile, tag):
-    """Build the ownership tags used to identify clusters created by this CI run."""
-    return {"CI_MANAGED_BY": MANAGER, "CI_REPOSITORY": REPO, "CI_WORKFLOW": WORKFLOW,
+def managed_tags(profile, tag, workflow=WORKFLOW):
+    """Return the exact ownership tags for the native or legacy allocating workflow."""
+    manager = {WORKFLOW: MANAGER, LEGACY_WORKFLOW: LEGACY_MANAGER}[workflow]
+    return {"CI_MANAGED_BY": manager, "CI_REPOSITORY": REPO, "CI_WORKFLOW": workflow,
             "CI_PROFILE": profile, "CI_BUILD_TAG": tag}
 
 
-# Only these retryable outcomes come from the provider API, not a marker on the PR driver.
+# These diagnostic codes come from the provider API, not a marker on the PR driver.
 PROVIDER_TERMINATIONS = {"AWS_INSUFFICIENT_INSTANCE_CAPACITY_FAILURE", "CLOUD_PROVIDER_RESOURCE_STOCKOUT",
                          "CLUSTER_OPERATION_TIMEOUT", "INSTANCE_UNREACHABLE", "SPOT_INSTANCE_TERMINATION",
                          "BOOTSTRAP_TIMEOUT"}
@@ -51,8 +53,14 @@ class Failure(Exception):
     pass
 
 
-class Retryable(Failure):
-    pass
+def require_native_workflow():
+    """Require the original bot push to a protected canonical copy ref, including on job reruns."""
+    ref = os.environ.get("GITHUB_REF", "")
+    if (os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_EVENT_NAME") != "push"
+            or os.environ.get("GITHUB_ACTOR") != "copy-pr-bot[bot]" or os.environ.get("GITHUB_REF_PROTECTED") != "true"
+            or not re.fullmatch(r"refs/heads/pull-request/[1-9][0-9]*", ref)
+            or os.environ.get("GITHUB_WORKFLOW_REF") != f"{REPO}/{WORKFLOW}@{ref}"):
+        raise Failure("Databricks attempts require a protected copy-bot GPU CI push in " + REPO)
 
 
 def state_at(path, env, expected_id=None):
@@ -66,7 +74,7 @@ def state_at(path, env, expected_id=None):
         raise Failure("Foreign cluster state; refusing to use or delete the cluster")
     cluster = state.get("cluster_id")
     if not isinstance(cluster, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", cluster):
-        raise Failure(f"No confirmed cluster ID; reconcile CI_BUILD_TAG={env['BUILD_TAG']} before retry")
+        raise Failure(f"No confirmed cluster ID; reconcile CI_BUILD_TAG={env['BUILD_TAG']}; no replacement permitted")
     if expected_id is not None and cluster != expected_id:
         raise Failure("Recorded cluster ID changed; refusing to act on the replacement")
     return state
@@ -108,7 +116,7 @@ def owned(api, env, cid):
 
 
 def confirmed_infra(info):
-    """Return the provider termination code only when it permits an infrastructure retry."""
+    """Return a confirmed infrastructure termination code to explain a failed allocation or test."""
     if info.get("state") not in {"TERMINATING", "TERMINATED", "INTERNAL_ERROR", "ERROR"}:
         return None
     reason = info.get("termination_reason")
@@ -217,12 +225,9 @@ def cleanup(path, env, cluster=None):
     save_state(path, state)
 
 
-def run_attempt(path, env, workload):
-    """Run one workload; clean failures before fallback and leave successful teardown to the post step."""
+def run_attempt(api, path, env, workload):
+    """Issue the cell's only create request, clean failures and leave successful teardown to the post step."""
     cluster = None
-    api = https.workspace_api(env["DATABRICKS_HOST"], env["DATABRICKS_TOKEN"])
-    if api("GET", "/api/2.0/preview/scim/v2/Me", attributes="userName").get("userName") != env["CI_CREATOR"]:
-        raise Failure("Workspace principal does not match the configured cluster creator")
     spec = cluster_spec(env)
     state = dict(schema=1, cluster_id=None, **{k: env[v] for k, v in IDENTITY.items()})
     with path.open("x") as file:
@@ -237,11 +242,11 @@ def run_attempt(path, env, workload):
             file.write(cluster)
 
         def starting():
-            """Poll the owned cluster and identify retryable provider failures during startup."""
+            """Poll the owned cluster and report provider failures during startup."""
             info = owned(api, env, cluster)
             reason = confirmed_infra(info)
             if reason:
-                raise Retryable(f"Cluster startup: {reason}")
+                raise Failure(f"Cluster startup: {reason}; no replacement permitted")
             return info
 
         ready = https.wait("Cluster startup", starting, "state", "RUNNING", {"PENDING", "RESTARTING", "RESIZING"}, 1800)
@@ -263,10 +268,9 @@ def run_attempt(path, env, workload):
                     except (Failure, RuntimeError) as exc:
                         raise Failure(f"Test failed (exit={rc}); provider classification unavailable: {exc}") from exc
                     if reason:
-                        raise Retryable(f"Test exit={rc}; provider terminated cluster: {reason}")
+                        raise Failure(f"Test exit={rc}; provider terminated cluster: {reason}; no replacement permitted")
                 raise Failure(f"{phase.capitalize()} failed (exit={rc}); not retrying")
     except BaseException as primary:
-        # A failed or interrupted attempt may not allocate a replacement until its cluster is gone.
         try:
             cleanup(path, env, cluster)
         except Exception as exc:
@@ -275,11 +279,9 @@ def run_attempt(path, env, workload):
 
 
 def run_row(args, adapter):
-    """Run one runtime and test part across eligible profiles, or clean up its recorded attempts."""
+    """Run one selected cell, or clean it up and report whether a known allocation was removed."""
+    require_native_workflow()
     runtime_label(args.runtime)
-    if (os.environ.get("GITHUB_REPOSITORY") != REPO
-            or os.environ.get("GITHUB_WORKFLOW_REF") != f"{REPO}/{WORKFLOW}@refs/heads/main"):
-        raise Failure("Databricks attempts require the trusted main Databricks workflow")
     root = args.state_dir.absolute()
     if root.is_symlink() or root.parent.resolve() != Path(os.environ["RUNNER_TEMP"]).resolve():
         raise Failure("State directory must be a direct child of RUNNER_TEMP")
@@ -287,16 +289,22 @@ def run_row(args, adapter):
     run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
     if not all(re.fullmatch(r"[1-9][0-9]*", n) for n in (run, attempt)):
         raise Failure("Invalid GitHub run identity")
-    owner = f"gha-{run}-{attempt}-{args.runtime}-{args.mode}"
+    node = f"gpu-ci-{run}-{attempt}"
+    owner = f"{node}-{args.runtime}-{args.mode}"
     marker = root / "owner"
+    receipt = root / "cleanup-complete"
     private = root / "work"
     post = args.operation == "cleanup"
     if post:
         if not marker.is_file() or marker.read_text() != owner:
             raise Failure("Cannot confirm ownership of the attempt directory")
-        if (root / "cleanup-complete").is_file():
-            return
+        if receipt.is_file():
+            return receipt.read_text() == "allocated"
+        removed = False
     else:
+        if attempt != "1" and os.environ.get("DB_RETRY_SLOT") != f"{run}:{attempt}:{args.runtime}:{args.mode}":
+            raise Failure(f"No verified failed-cell retry for {args.runtime}/{args.mode} in rerun {run}/{attempt}; "
+                          "no cluster requested")
         if args.candidate is None or not re.fullmatch(r"[0-9a-f]{40}", args.merge_sha or ""):
             raise Failure("Run requires a candidate checkout and merge SHA")
         if root.is_relative_to(args.candidate.resolve()) or args.candidate.resolve().is_relative_to(root):
@@ -312,42 +320,49 @@ def run_row(args, adapter):
         if not post:
             source = adapter.source_manifest(args.candidate.resolve(), args.merge_sha)
         for profile in PROVIDERS:
-            for number in range(1, ATTEMPTS_PER_PROFILE + 1):
-                label = f"{profile}-{number}"
-                directory = root / label
-                path = directory / "state.json"
-                started = root / (label + ".started")
-                tag = f"{owner}-{label}"
-                identity = dict(DB_TYPE=profile, DB_RUNTIME=args.runtime, BUILD_TAG=tag,
-                                WORKSPACE=str(root), NODE_NAME=f"gha-{run}-{attempt}",
-                                CI_REPO=REPO, CI_WORKFLOW=WORKFLOW)
-                if post:
+            identity = dict(DB_TYPE=profile, DB_RUNTIME=args.runtime, WORKSPACE=str(root),
+                            NODE_NAME=node, CI_REPO=REPO, CI_WORKFLOW=WORKFLOW)
+            if post:
+                # Older runs recorded up to two attempts in each profile.
+                for number in (1, 2):
+                    label = f"{profile}-{number}"
+                    path = root / label / "state.json"
+                    started = root / (label + ".started")
                     if started.exists() or path.exists() or path.with_name("cluster-id").exists():
-                        identity["CI_CREATOR"] = adapter.creator_name(profile)
-                        cleanup(path, dict(adapter.cleanup_env(profile), **identity))
+                        cleanup(path, dict(adapter.cleanup_env(profile), **identity, BUILD_TAG=f"{owner}-{label}",
+                                           CI_CREATOR=adapter.creator_name(profile)))
+                        removed = True
+                continue
+            label = f"{profile}-1"
+            directory = root / label
+            directory.mkdir(mode=0o700)
+            with TemporaryDirectory(dir=private) as scratch:
+                scratch = Path(scratch)
+                env = adapter.attempt_env(profile, args.runtime, spark, args.mode, args.reduced, scratch)
+                env.update(identity, CI_CREATOR=adapter.creator_name(profile), BUILD_TAG=f"{owner}-{label}",
+                           IDLE_TIMEOUT="390", DB_ZONE="auto")
+                print(f"DBR {args.runtime}, {args.mode}: {label}", flush=True)
+                api = https.workspace_api(env["DATABRICKS_HOST"], env["DATABRICKS_TOKEN"])
+                try:
+                    principal = api("GET", "/api/2.0/preview/scim/v2/Me", attributes="userName")
+                except https.TransientRequest as exc:
+                    print(f"{profile} preflight unavailable: {exc}; no cluster requested", flush=True)
+                    if profile == PROVIDERS[-1]:
+                        raise Failure(f"No available profile; {profile} preflight: {exc}") from exc
                     continue
-                directory.mkdir(mode=0o700)
-                with TemporaryDirectory(dir=private) as scratch:
-                    scratch = Path(scratch)
-                    env = adapter.attempt_env(profile, args.runtime, spark, args.mode, args.reduced, scratch)
-                    env.update(identity, CI_CREATOR=adapter.creator_name(profile),
-                               IDLE_TIMEOUT="390", DB_ZONE="auto")
-                    print(f"DBR {args.runtime}, {args.mode}: {label}", flush=True)
-                    try:
-                        run_attempt(path, env, lambda phase, e, cid:
-                                    adapter.run_workload(phase, e, cid, scratch, source))
-                    except Retryable as exc:
-                        print(f"{label}: {exc}; termination and cleanup confirmed", flush=True)
-                        if profile == PROVIDERS[-1] and number == ATTEMPTS_PER_PROFILE:
-                            raise Failure(f"Provider attempts exhausted: {exc}") from exc
-                    else:
-                        return
+                if principal.get("userName") != env["CI_CREATOR"]:
+                    raise Failure("Workspace principal does not match the configured cluster creator")
+                run_attempt(api, directory / "state.json", env, lambda phase, e, cid:
+                            adapter.run_workload(phase, e, cid, scratch, source))
+                return
         if post:
-            # Keep only a local, nonsecret receipt so repeated post-cleanup remains idempotent.
-            (root / "cleanup-complete").touch(exist_ok=False)
+            # An empty cleanup is a successful teardown, not proof that an allocated cluster was removed.
+            with receipt.open("x") as file:
+                file.write("allocated" if removed else "")
             for directory in root.iterdir():
                 if directory.is_dir():
                     shutil.rmtree(directory)
+            return removed
     finally:
         # Do not leave driver workload scratch on the worker.
         if private.is_dir():
@@ -374,7 +389,10 @@ def main():
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, interrupt)
-    run_row(args, workload)
+    removed = run_row(args, workload)
+    if args.operation == "cleanup" and removed:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("allocated_cleaned=true", file=output)
 
 
 if __name__ == "__main__":

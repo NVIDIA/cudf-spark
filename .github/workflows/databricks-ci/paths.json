@@ -3,7 +3,6 @@
     ".github/workflows/cpu-ci.yml",
     ".github/workflows/cpu-ci.sh",
     ".github/workflows/databricks-ci.yml",
-    ".github/workflows/databricks-ci-cell.yml",
     ".github/workflows/databricks-cleanup.yml",
     ".github/workflows/databricks-ci/",
     ".github/workflows/gpu-ci.yml",

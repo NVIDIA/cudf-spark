@@ -3,14 +3,16 @@
 - [paths.json](paths.json) separates CPU helper-test triggers from cluster
   selection. Both GPU selectors ignore the same [non-workload paths](../gpu-ci/impact-rules.json).
   Reserve `cluster.exclusive_files` for DB-only scripts: editing one
-  selects Databricks without requiring standalone tests. Keep credentials in the trusted controller;
-  do not execute PR code on the coordinator.
+  selects Databricks without requiring standalone tests. Keep workspace tokens
+  on the runner, out of build and test commands sent to the cluster.
 - [runtimes.py](runtimes.py) reads the Scala 2.13 release profiles and the
   corresponding `DatabricksShimVersion` declarations. Use that result for
   scheduling and reporting. For a new shim, also verify the driver
   [build script](../../../jenkins/databricks/build.sh) selects its Maven profile;
   discovery does not add product support.
-- [attempts.py](attempts.py) cleans failed attempts before fallback. After passing tests,
+- [attempts.py](attempts.py) permits provider fallback only before the cell's single
+  create request per attempt. A retry requires proof the cell never started the
+  workload, or a non-passing workload and verified removal; cleanup alone is not admission. After passing tests,
   the separate cleanup step reports teardown problems without failing the workload.
   If job names or ownership tags change, update [prior-cleanup.py](prior-cleanup.py)
   and [cleanup-orphans.py](cleanup-orphans.py) together. Never delete an
@@ -24,5 +26,5 @@
 - Run `python3 -m unittest discover -s .github/workflows/databricks-ci` and
   `python3 -m unittest discover -s jenkins/databricks/tests -p '*test*.py'` from the repo root.
 - [CPU CI](../cpu-ci.sh) runs these helper tests for changes matching `helper_tests`
-  in [paths.json](paths.json). The registration replay checks that one approval
-  releases one matrix without starting clusters.
+  in [paths.json](paths.json). Cover selection, failed-only retries and cleanup
+  without allocating clusters.

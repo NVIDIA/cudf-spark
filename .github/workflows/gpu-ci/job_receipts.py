@@ -94,7 +94,7 @@ def require_jobs(run, current, steps, inactive, api, selection_attempt):
                 by_name = {}
                 for job in jobs:
                     name = job["name"]
-                    if name == "select" or name.startswith("Lane ") or name in steps:
+                    if name == "select" or name.startswith(("Lane ", "Databricks ")) or name in steps:
                         if name in inactive and (job["status"], job["conclusion"]) != ("completed", "skipped"):
                             raise ValueError(f"Inactive route {name} did not skip in attempt {attempt}")
                         if name in by_name or (name != "select" and name not in steps and name not in inactive):
@@ -121,24 +121,3 @@ def require_jobs(run, current, steps, inactive, api, selection_attempt):
             if retry == 2 or time.monotonic() + 2 >= deadline:
                 raise
             time.sleep(2)
-
-
-def require_lanes(run, current, rows, *, api, selection_attempt=1):
-    """Require the actual workload steps; Databricks teardown is tracked independently for safe retries."""
-    steps, inactive, groups = {}, set(), set()
-    for row in rows:
-        group, kind = row["group"], row["kind"]
-        if not isinstance(group, str) or not group or group in groups:
-            raise ValueError("Invalid or duplicate selected GPU group")
-        groups.add(group)
-        standalone = f"Lane {group} / Standalone"
-        db = f"Lane {group} / Databricks"
-        if kind in ("unit", "integration"):
-            steps[standalone] = ("Run the shim group",)
-            inactive.update((db, db + " / Cell"))
-        elif kind == "databricks":
-            steps[db + " / Cell"] = ("Build and test on Databricks",)
-            inactive.add(standalone)
-        else:
-            raise ValueError(f"Unknown lane kind: {kind}")
-    require_jobs(run, current, steps, inactive, api, selection_attempt)
