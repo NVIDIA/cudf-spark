@@ -582,7 +582,10 @@ private[rapids] object GpuCollectionExpressionOverrides {
             (TypeSig.commonCudfTypes + TypeSig.DECIMAL_128 + TypeSig.NULL +
                 TypeSig.BINARY + TypeSig.ARRAY + TypeSig.STRUCT + TypeSig.MAP).nested(),
             TypeSig.all))),
-      MapZipWithRuleMeta),
+      MapZipWithRuleMeta)
+        .disabledByDefault("the GPU implementation can return values attached to the wrong " +
+            "keys, see https://github.com/NVIDIA/cudf-spark/issues/17281. Please consult the " +
+            "[compatibility documentation](../compatibility.md#map_zip_with-function)"),
     expr[MapFilter](
       "Filters entries in a map using the function",
       ExprChecks.projectOnly(TypeSig.MAP.nested(TypeSig.commonCudfTypes + TypeSig.DECIMAL_128 +

@@ -1,4 +1,4 @@
-# Copyright (c) 2020-2023, NVIDIA CORPORATION.
+# Copyright (c) 2020-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,6 +14,7 @@
 
 import pytest
 
+from asserts import assert_equal_with_local_sort
 from conftest import is_at_least_precommit_run
 from data_gen import copy_and_update
 
@@ -72,7 +73,9 @@ def _assert_cpu_gpu(cpu_func, gpu_func, cpu_conf={}, gpu_conf={}, is_sort=False)
     print('### WRITE: GPU TOOK {} CPU TOOK {} ###'.format(
         gpu_end - gpu_start, cpu_end - cpu_start))
     if is_sort:
-        assert cpu_ret.sort() == gpu_ret.sort()
+        # list.sort() returns None, so the old comparison never checked anything. Sort locally in a
+        # NaN-aware way and compare with assert_equal, since some of these results contain NaN.
+        assert_equal_with_local_sort(cpu_ret, gpu_ret)
     else:
         assert cpu_ret == gpu_ret
 

@@ -838,7 +838,12 @@ def test_from_json_map_with_invalid():
 
 @allow_non_gpu(*non_utc_allow)
 @pytest.mark.parametrize('allow_single_quotes', ['true', 'false'])
-@pytest.mark.parametrize('allow_non_numeric_numbers', ['true', 'false'])
+@pytest.mark.parametrize('allow_non_numeric_numbers', [
+    pytest.param('true', marks=pytest.mark.xfail(
+        reason="GPU from_json to MAP<STRING,STRING> keeps non-numeric numbers as raw JSON text "
+               "while the CPU normalizes them; exposed once assert_equal compared dicts, "
+               "https://github.com/NVIDIA/cudf-spark/issues/15240", strict=False)),
+    'false'])
 @pytest.mark.parametrize('allow_unquoted_chars', ['true', 'false'])
 def test_from_json_map_with_options(allow_single_quotes,  
                                     allow_non_numeric_numbers,

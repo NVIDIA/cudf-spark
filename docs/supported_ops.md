@@ -12193,7 +12193,7 @@ are limited.
 <td rowSpan="4">MapZipWith</td>
 <td rowSpan="4">`map_zip_with`</td>
 <td rowSpan="4">Filters entries in a map using the function</td>
-<td rowSpan="4">None</td>
+<td rowSpan="4">This is disabled by default because the GPU implementation can return values attached to the wrong keys, see https://github.com/NVIDIA/cudf-spark/issues/17281. Please consult the [compatibility documentation](../compatibility.md#map_zip_with-function)</td>
 <td rowSpan="4">project</td>
 <td>argument1</td>
 <td> </td>
