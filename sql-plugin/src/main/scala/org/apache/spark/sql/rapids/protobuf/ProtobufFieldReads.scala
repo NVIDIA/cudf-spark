@@ -152,9 +152,11 @@ object FieldReads {
       val (genReads, genHit, genCarried) = explodedArrayTarget(g)
         .flatMap { case (genChild, elemAttr) =>
           accessPath(genChild, sourcePath).map { case (fullPath, indices) =>
+            val elemHasStruct = hasStruct(elemAttr.dataType)
+            val leaf = if (elemHasStruct) Unread else All
             val nextReads = mergeIndexReads(
-              reads.merge(pathTo(fullPath, Unread)), indices, sourcePath)
-            val elemCarried = if (hasStruct(elemAttr.dataType)) {
+              reads.merge(pathTo(fullPath, leaf)), indices, sourcePath)
+            val elemCarried = if (elemHasStruct) {
               Map(elemAttr.exprId -> fullPath)
             } else {
               Map.empty[ExprId, Seq[String]]

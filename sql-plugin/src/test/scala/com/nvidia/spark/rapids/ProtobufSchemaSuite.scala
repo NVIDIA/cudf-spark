@@ -649,6 +649,20 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     FieldReads.analyzePlans(plans, pred)
   }
 
+  private def mockAggregate(
+      grouping: Seq[NamedExpression],
+      aggregates: Seq[AggregateExpression],
+      results: Seq[NamedExpression]): SparkPlan = {
+    val aggExec = mock(classOf[SparkPlan],
+      withSettings().extraInterfaces(classOf[BaseAggregateExec]))
+      .asInstanceOf[SparkPlan with BaseAggregateExec]
+    when(aggExec.groupingExpressions).thenReturn(grouping)
+    when(aggExec.aggregateExpressions).thenReturn(aggregates)
+    when(aggExec.resultExpressions).thenReturn(results)
+    when(aggExec.output).thenReturn(results.map(_.toAttribute))
+    aggExec
+  }
+
   private val itemStructType = StructType(Seq(
     StructField("a", IntegerType, nullable = true),
     StructField("b", StringType, nullable = true)))
@@ -682,20 +696,6 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     // Project (alias) -> BaseAggregateExec (grouping, aggregate function arg, aggregate filter).
     // Mock BaseAggregateExec rather than constructing HashAggregateExec so the test stays
     // independent of Spark/Databricks HashAggregateExec constructor differences.
-    def mockAggregate(
-        grouping: Seq[NamedExpression],
-        aggregates: Seq[AggregateExpression],
-        results: Seq[NamedExpression]): SparkPlan = {
-      val aggExec = mock(classOf[SparkPlan],
-        withSettings().extraInterfaces(classOf[BaseAggregateExec]))
-        .asInstanceOf[SparkPlan with BaseAggregateExec]
-      when(aggExec.groupingExpressions).thenReturn(grouping)
-      when(aggExec.aggregateExpressions).thenReturn(aggregates)
-      when(aggExec.resultExpressions).thenReturn(results)
-      when(aggExec.output).thenReturn(results.map(_.toAttribute))
-      aggExec
-    }
-
     val groupKey = Alias(GetStructField(GetStructField(d, 1, Some("child")), 0, Some("a")), "ca")()
     val itemsB = GetArrayStructFields(GetStructField(d, 2, Some("items")),
       itemStructType("b"), 1, 2, containsNull = true)
@@ -832,6 +832,27 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     assert(analyzeReads(Seq(childProj), decode) == path(Seq("child")))
     assert(analyzeReads(Seq(childProj, LocalLimitExec(5, childProj)), decode) ==
       path(Seq("child")))
+    // Carried sub-struct dropped by an outer projection or null-checked in an aggregate
+    // keeps the container visible with Unread children.
+    val dropChildProj = ProjectExec(Seq(Alias(Literal(1), "one")()), childProj)
+    assert(analyzeReads(Seq(childProj, dropChildProj), decode) == pathTo(Seq("child"), Unread))
+    val childNullKey = Alias(IsNotNull(childAttr), "has_c")()
+    val aggChildNull = mockAggregate(
+      grouping = Seq(childNullKey),
+      aggregates = Seq(AggregateExpression(Count(Seq(Literal(1))), Partial, isDistinct = false)),
+      results = Seq(childNullKey.toAttribute))
+    assert(analyzeReads(Seq(childProj, aggChildNull), decode) == pathTo(Seq("child"), Unread))
+
+    // Carried array element with dynamic index preserves both the index read and element pruning.
+    val firstItemAlias = Alias(
+      new ElementAt(GetStructField(decode, 2, Some("items")),
+        GetStructField(decode, 0, Some("top"))),
+      "first_item")()
+    val firstItemProj = ProjectExec(Seq(firstItemAlias), scan)
+    val firstItemRead = ProjectExec(
+      Seq(Alias(GetStructField(firstItemAlias.toAttribute, 0, Some("a")), "fa")()), firstItemProj)
+    assert(analyzeReads(Seq(firstItemProj, firstItemRead), decode) ==
+      path(Seq("items", "a")).merge(path(Seq("top"))))
 
     // Project([decode.items AS items]) -> GenerateExec(Explode/PosExplode, outer=false/true)
     // -> Project([item.a]).
@@ -923,5 +944,16 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     val g2 = GenerateExec(Explode(subsAlias.toAttribute), Nil, outer = false, Seq(subAttr), p1)
     val p2 = ProjectExec(Seq(Alias(GetStructField(subAttr, 0, Some("k")), "k")()), g2)
     assert(analyzeReads(Seq(p0, g1, p1, g2, p2), deepDecode) == path(Seq("mids", "subs", "k")))
+
+    // Exploding a scalar array records canonical path(Seq("nums")) (same leaf as Size/IsNotNull).
+    val scalarArrRootType = StructType(Seq(
+      StructField("nums", ArrayType(IntegerType, containsNull = false), nullable = true),
+      StructField("unused", StringType, nullable = true)))
+    val scalarArrDecode = FakeDecode(bin, scalarArrRootType)
+    val numAttr = AttributeReference("n", IntegerType, nullable = false)()
+    val scalarGen = GenerateExec(Explode(GetStructField(scalarArrDecode, 0, Some("nums"))),
+      Nil, outer = false, Seq(numAttr), scan)
+    val scalarRead = ProjectExec(Seq(numAttr), scalarGen)
+    assert(analyzeReads(Seq(scalarGen, scalarRead), scalarArrDecode) == path(Seq("nums")))
   }
 }

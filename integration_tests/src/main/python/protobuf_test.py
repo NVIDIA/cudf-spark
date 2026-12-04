@@ -1524,30 +1524,41 @@ def test_from_protobuf_explode_prunes_unread_item_fields(
 @ignore_order(local=True)
 def test_from_protobuf_null_check_and_size_validate_malformed_rows(
         local_tmp_path, from_protobuf_fn):
-    """Hidden fields must still be validated in PERMISSIVE mode when only nullness or array
-    size is checked (including missing required fields inside repeated child messages)."""
+    """Hidden fields must still be validated in PERMISSIVE mode for root null checks, array
+    size, and explode (including missing required fields and truncated hidden fields inside
+    repeated child messages)."""
     desc = _setup_protobuf_desc(
         local_tmp_path, "repeated_required_null_size.desc",
         lambda spark: _build_proto2_descriptor(spark, "repeated_required_null_size.proto", [
             _msg("ReqItem", [
                 _field("req_id", 1, "INT32", label="required"),
-                _field("opt_s", 2, "STRING"),
+                _field("keep_n", 2, "INT32"),
+                _field("opt_s", 3, "STRING"),
             ]),
             _msg("Root", [
                 _field("top", 1, "INT32"),
                 _field("items", 2, "MESSAGE", label="repeated", type_name=".test.ReqItem"),
             ]),
         ]))
-    good_item = _encode_varint_field(1, 7) + _encode_length_delimited_field(2, b"ok")
-    missing_req_item = _encode_length_delimited_field(2, b"no_req")
+    good_item = (_encode_varint_field(1, 7) +
+                 _encode_varint_field(2, 11) +
+                 _encode_length_delimited_field(3, b"ok"))
+    missing_req_item = (_encode_varint_field(2, 12) +
+                        _encode_length_delimited_field(3, b"no_req"))
+    # Field 3 (hidden opt_s) declares 10 bytes but only 1 byte follows.
+    truncated_hidden_opt_item = (_encode_varint_field(1, 8) +
+                                 _encode_varint_field(2, 13) +
+                                 bytes([0x1a, 0x0a, 0x61]))
     valid_row = (_encode_varint_field(1, 1) +
                  _encode_length_delimited_field(2, good_item) * 2)
     empty_row = _encode_varint_field(1, 2)
     malformed_req_row = (_encode_varint_field(1, 3) +
                          _encode_length_delimited_field(2, missing_req_item))
+    malformed_hidden_opt_row = (_encode_varint_field(1, 4) +
+                                _encode_length_delimited_field(2, truncated_hidden_opt_item))
     malformed_wire_row = bytes([0x08, 0x80])
     rows = [(0, valid_row), (1, empty_row), (2, malformed_req_row),
-            (3, malformed_wire_row), (4, None)]
+            (3, malformed_hidden_opt_row), (4, malformed_wire_row), (5, None)]
 
     def run_root_null(spark):
         df = _one_partition_df(spark, rows)
@@ -1565,9 +1576,31 @@ def test_from_protobuf_null_check_and_size_validate_malformed_rows(
                          decoded.getField("items").isNotNull().alias("has_items"))
 
     assert_gpu_and_cpu_are_equal_collect(run_items_size)
-    # Non-nullable required req_id stays visible under visible parent items, while opt_s stays
-    # hidden.
+    # Non-nullable required req_id stays visible under visible parent items, while keep_n and
+    # opt_s stay hidden.
     _assert_gpu_output_paths(run_items_size, [["items", "items.req_id"]])
+
+    def run_items_explode(spark):
+        df = _one_partition_df(spark, rows)
+        decoded = _decode(from_protobuf_fn, desc, "Root", {"mode": "PERMISSIVE"})
+        return df.select("idx", decoded.alias("d")) \
+            .select("idx", f.explode(f.col("d.items")).alias("it")) \
+            .select("idx", f.col("it.req_id"), f.col("it.keep_n"))
+
+    assert_gpu_and_cpu_are_equal_collect(run_items_explode)
+    _assert_gpu_output_paths(
+        run_items_explode, [["items", "items.req_id"], ["items", "items.req_id", "items.keep_n"]])
+
+    def run_items_explode_outer(spark):
+        df = _one_partition_df(spark, rows)
+        decoded = _decode(from_protobuf_fn, desc, "Root", {"mode": "PERMISSIVE"})
+        return df.select("idx", decoded.alias("d")) \
+            .select("idx", f.explode_outer(f.col("d.items")).alias("it")) \
+            .select("idx", f.col("it.req_id"), f.col("it.keep_n"))
+
+    assert_gpu_and_cpu_are_equal_collect(run_items_explode_outer)
+    _assert_gpu_output_paths(
+        run_items_explode_outer, [["items", "items.req_id", "items.keep_n"]])
 
 
 @pytest.mark.parametrize("api", ["descriptor_file", "binary_descriptor_set"], ids=idfn)
