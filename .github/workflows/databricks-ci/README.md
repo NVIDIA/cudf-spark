@@ -5,8 +5,10 @@ Databricks GPU clusters run the builds and tests alongside standalone UT and IT.
 A `[databricks]` title or a Databricks path match
 selects both test parts for each supported DBR. `[reduced-it]` changes the tests, not
 selection; `[skip ci]` wins. A verified no-impact change needs no cluster.
-Find databricks results in the [Databricks CI workflow](../databricks-ci.yml) in Actions.
-The **GPU CI gate** on the PR covers standalone UT and IT.
+For a documentation-only PR, use `[databricks] [reduced-it]` in the title
+before requesting `/ok to test` to run reduced Databricks tests without
+standalone UT or IT. Find the results in [Databricks CI runs](https://github.com/NVIDIA/cudf-spark/actions/workflows/databricks-ci.yml);
+the PR's **GPU CI gate** covers only standalone tests.
 
 [paths.json](paths.json) separates the CPU helper-test paths from the cluster
 selection rules. The controller reads the cluster rules from trusted `main`.
