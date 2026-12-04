@@ -988,60 +988,56 @@ trait GpuMapTwoArgumentHigherOrderFunction extends GpuTwoArgumentHigherOrderFunc
     val mapZipExpr = GpuMapZipExpression(arguments(0), arguments(1))
 
     val boundProject = boundIntermediate :+ mapZipExpr
-    val explodedTable = withResource(GpuProjectExec.project(inputBatch, boundProject)) {
-      projectedBatch =>
-        withResource(GpuColumnVector.from(projectedBatch)) { projectedTable =>
-          projectedTable.explode(boundIntermediate.length)
+    val (explodedTable, zippedMap) = withResource(
+      GpuProjectExec.project(inputBatch, boundProject)) { projectedBatch =>
+        val zippedMap = projectedBatch.column(boundIntermediate.length)
+          .asInstanceOf[GpuColumnVector].getBase.incRefCount()
+        closeOnExcept(zippedMap) { _ =>
+          val exploded = withResource(GpuColumnVector.from(projectedBatch)) { projectedTable =>
+            projectedTable.explode(boundIntermediate.length)
+          }
+          (exploded, zippedMap)
         }
     }
-    val moddedTable = withResource(explodedTable) { explodedTable =>
-      // The last column is a struct column with key/values pairs in it. We need to pull them
-      // out into stand alone columns
-      val cols = new Array[cudf.ColumnVector](explodedTable.getNumberOfColumns + 2)
-      val numOtherColumns = explodedTable.getNumberOfColumns - 1
-      (0 until numOtherColumns).foreach { index =>
-        cols(index) = explodedTable.getColumn(index)
-      }
-      val keyValuePairColumn = explodedTable.getColumn(numOtherColumns)
-      val keyCol = withResource(
-        keyValuePairColumn.getChildColumnView(GpuMapUtils.KEY_INDEX)) { keyView =>
-        keyView.copyToColumnVector()
-      }
-      withResource(keyCol) { keyCol =>
-        val val1Col = withResource(
-          keyValuePairColumn.getChildColumnView(GpuMapUtils.VALUE_INDEX).getChildColumnView(0)) 
-          { valueView =>
-          valueView.copyToColumnVector()
+    closeOnExcept(zippedMap) { _ =>
+      val moddedTable = withResource(explodedTable) { _ =>
+        // The last column is a struct column with key/values pairs in it. We need to pull them
+        // out into stand alone columns
+        val cols = new Array[cudf.ColumnVector](explodedTable.getNumberOfColumns + 2)
+        val numOtherColumns = explodedTable.getNumberOfColumns - 1
+        (0 until numOtherColumns).foreach { index =>
+          cols(index) = explodedTable.getColumn(index)
         }
-        val val2Col = withResource(
-          keyValuePairColumn.getChildColumnView(GpuMapUtils.VALUE_INDEX).getChildColumnView(1)) 
-         { valueView =>
-          valueView.copyToColumnVector()
+        val keyValuePairColumn = explodedTable.getColumn(numOtherColumns)
+        val keyCol = withResource(
+          keyValuePairColumn.getChildColumnView(GpuMapUtils.KEY_INDEX)) { keyView =>
+          keyView.copyToColumnVector()
         }
-        withResource(val1Col) { val1Col =>
-          withResource(val2Col) { val2Col =>
-            cols(numOtherColumns) = keyCol
-            cols(numOtherColumns + 1) = val1Col
-            cols(numOtherColumns + 2) = val2Col
-            new cudf.Table(cols: _*)
+        withResource(keyCol) { _ =>
+          withResource(keyValuePairColumn.getChildColumnView(GpuMapUtils.VALUE_INDEX)) {
+            valuePairView =>
+              val val1Col = withResource(valuePairView.getChildColumnView(0)) { val1View =>
+                val1View.copyToColumnVector()
+              }
+              withResource(val1Col) { _ =>
+                val val2Col = withResource(valuePairView.getChildColumnView(1)) { val2View =>
+                  val2View.copyToColumnVector()
+                }
+                withResource(val2Col) { _ =>
+                  cols(numOtherColumns) = keyCol
+                  cols(numOtherColumns + 1) = val1Col
+                  cols(numOtherColumns + 2) = val2Col
+                  new cudf.Table(cols: _*)
+                }
+              }
           }
         }
       }
+      val lambdaBatch = withResource(moddedTable) { _ =>
+        GpuColumnVector.from(moddedTable, inputToLambda.toArray)
+      }
+      (lambdaBatch, zippedMap)
     }
-    
-    // Get the original map structure for reconstruction
-    val zippedMap = withResource(GpuProjectExec.project(inputBatch, Seq(mapZipExpr))) {
-      projectedBatch =>
-        withResource(GpuColumnVector.from(projectedBatch)) { projectedTable =>
-          projectedTable.getColumn(0).copyToColumnVector()
-        }
-    }
-    
-    val lambdaBatch = withResource(moddedTable) { moddedTable =>
-      GpuColumnVector.from(moddedTable, inputToLambda.toArray)
-    }
-    
-    (lambdaBatch, zippedMap)
   }
 }
 
@@ -1073,14 +1069,12 @@ case class GpuMapZipWith(
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
     val (lambdaBatch, zippedMap) = makeElementProjectBatch(batch)
-    withResource(lambdaBatch) { lambdaBatch =>
-      withResource(zippedMap) { zippedMap =>
-        val newValueCol = function.columnarEval(lambdaBatch)
-        withResource(newValueCol) { newValueCol =>
+    withResource(lambdaBatch) { _ =>
+      withResource(zippedMap) { _ =>
+        withResource(function.columnarEval(lambdaBatch)) { newValueCol =>
           withResource(GpuMapUtils.replaceExplodedValueAsView(zippedMap,
-            newValueCol.getBase)) {
-            updatedMapView =>
-              GpuColumnVector.from(updatedMapView.copyToColumnVector(), dataType)
+            newValueCol.getBase)) { updatedMapView =>
+            GpuColumnVector.from(updatedMapView.copyToColumnVector(), dataType)
           }
         }
       }
