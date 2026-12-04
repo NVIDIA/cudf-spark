@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 from console_filter import public_lines
+from profiles import CLOUD, secret_names
 from runtimes import SPARK_VERSION, runtime_label
 
 
@@ -22,7 +23,6 @@ sys.path.insert(0, str(DB))  # Trusted checkout, also with python -I.
 from https_transport_v2 import WORKSPACE_URL, command_context, run_driver, workspace_api
 from workload_v2 import SUBMODULES, TEST_TYPES, gitlinks, validate_source
 
-CLOUD = {"aws2": "aws", "aws": "aws", "azure3": "azure"}
 CLEAN_ENV = {"PATH": os.defpath, "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1",
              "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
 
@@ -64,11 +64,10 @@ def profile_config(profile):
 def cleanup_env(profile):
     """Build the cleanup environment with only the selected provider's workspace and token."""
     host = profile_config(profile)["host"].rstrip("/")
-    name = f"DATABRICKS_{profile.upper()}_TOKEN"
-    token = os.environ.get(name)
+    token = os.environ.get(profile)
     if not token:
-        raise RuntimeError(f"No {name} supplied to the Databricks cell; "
-                           "check the workflow call and databricks-ci environment")
+        raise RuntimeError(f"No token supplied for Databricks profile {profile}; "
+                           f"check {secret_names()[profile]} in the databricks-ci environment")
     return {**CLEAN_ENV, "DATABRICKS_HOST": host, "DATABRICKS_TOKEN": token}
 
 
@@ -103,7 +102,7 @@ def attempt_env(profile, runtime, spark, part, reduced, directory):
 
 def report_console(snapshot, phase, rc):
     """Print bounded, locally filtered driver output with workflow command processing disabled."""
-    hidden = [v for k, v in os.environ.items() if k.startswith("DATABRICKS_") and k.endswith("_TOKEN") and v]
+    hidden = [os.environ[p] for p in CLOUD if os.environ.get(p)]
     for channel in ("stdout", "stderr", "diagnostics"):
         if not rc and channel == "diagnostics":
             continue

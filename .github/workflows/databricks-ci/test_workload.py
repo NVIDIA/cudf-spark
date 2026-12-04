@@ -52,7 +52,7 @@ class WorkloadTest(unittest.TestCase):
             name = f"DATABRICKS_{profile.upper()}_TOKEN"
             config = {profile: {"host": "https://sample.cloud.databricks.com", "creator_user_name": "ci",
                                 "driver": "gpu", "worker": "gpu"}}
-            for missing in ({}, {name: ""}):
+            for missing in ({}, {profile: ""}):
                 with self.subTest(profile=profile, missing=missing), patch.dict(
                         os.environ, {"DATABRICKS_PROFILES_JSON": json.dumps(config), "TEST_TYPE": "pre-commit",
                                      **missing}, clear=True), patch.object(workload, "workspace_api") as api:
@@ -157,11 +157,13 @@ class WorkloadTest(unittest.TestCase):
         profiles = {p: dict(host="https://sample.cloud.databricks.com", driver="gpu", worker="gpu",
                             creator_user_name="owned") for p in workload.CLOUD}
         secrets = {"DATABRICKS_PROFILES_JSON": json.dumps(profiles), "TEST_TYPE": "pre-commit",
-                   **{f"DATABRICKS_{p.upper()}_TOKEN": "fixture-control-only" for p in profiles}}
+                   **{p: f"fixture-control-only-{p}" for p in profiles}}
         empty = {"stdout": [], "stderr": [], "diagnostics": []}
         with patch.dict(os.environ, secrets, clear=True):
             for p in profiles:
                 env = workload.attempt_env(p, "17.3", "4.0.0", "CI_PART1", False, self.tmp)
+                self.assertEqual(env["DATABRICKS_TOKEN"], secrets[p])
+                self.assertTrue(set(env).isdisjoint(profiles))
                 self.assertEqual(env["TEST_TYPE"], "pre-commit")
                 with patch.dict(os.environ, TEST_TYPE="typo"), self.assertRaisesRegex(ValueError, "TEST_TYPE"):
                     workload.attempt_env(p, "17.3", "4.0.0", "CI_PART1", False, self.tmp)
@@ -187,7 +189,7 @@ class WorkloadTest(unittest.TestCase):
                         self.assertNotIn("fixture-control-only", payload)
                         self.assertNotIn("stage_archive", payload)
                         self.assertEqual(hashlib.sha256(payload.encode()).hexdigest(), remote.call_args.args[2])
-                    api.assert_called_with(profiles[p]["host"], "fixture-control-only")
+                        api.assert_called_with(profiles[p]["host"], secrets[p])
                     previous = remote.call_count
                     with self.assertRaises(ValueError):
                         workload.run_workload("test", env, "other", self.tmp, source)
@@ -215,7 +217,7 @@ print('pem-body-not-public')
 print('-----END PRIVATE KEY-----')
 sys.exit(int(sys.argv[1]))
 """
-        with patch.dict(os.environ, {"DATABRICKS_AWS2_TOKEN": "private-fixture-value"}):
+        with patch.dict(os.environ, {"aws2": "private-fixture-value"}):
             for rc in (0, 42):
                 with self.subTest(rc=rc), redirect_stdout(io.StringIO()) as out:
                     self.assertEqual(capture_console.capture(receipt, [sys.executable, "-c", program, str(rc)]), rc)

@@ -4,6 +4,8 @@
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -210,6 +212,19 @@ class RerunReceiptTest(unittest.TestCase):
 
 
 class ApprovedWorkerTest(unittest.TestCase):
+    def test_revision_check_imports_from_worker_sparse_checkout(self):
+        root = Path(standalone.__file__).resolve().parents[3]
+        workflow = (root / ".github/workflows/gpu-ci-worker.yml").read_text()
+        paths = workflow.split("sparse-checkout: |\n", 1)[1].split("sparse-checkout-cone-mode:", 1)[0].split()
+        with TemporaryDirectory() as tmp:
+            for path in paths:
+                dest = Path(tmp) / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(root / path, dest)
+            subprocess.run([sys.executable, "-I", "-B", "-c",
+                            "import runpy; runpy.run_path('.github/workflows/gpu-ci/standalone.py')"],
+                           cwd=tmp, check=True)
+
     def setUp(self):
         self.base, self.head, self.merge = (letter * 40 for letter in "abc")
         self.branch = "pull-request/8"

@@ -29,6 +29,7 @@ jobs:
       pull-number: ${{ steps.source.outputs.pull_number }}
       policy: ${{ steps.source.outputs.policy }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      profile-keys: ${{ steps.plan.outputs.profile_keys }}
       selection-attempt: ${{ steps.plan.outputs.selection_attempt }}
     steps:
       - uses: &checkout actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -66,11 +67,11 @@ jobs:
       matrix: ${{ fromJSON(needs.select.outputs.matrix || '{"include":[]}') }}
     uses: ./.github/workflows/databricks-ci-cell.yml
     permissions: {contents: read, actions: read, pull-requests: read}
-    # The cell's environment supplies the values; workflow_call still requires the names.
+    # Forward only the supported workspace profiles. The selector outputs names, never values.
     secrets:
-      DATABRICKS_AWS2_TOKEN: ${{ secrets.DATABRICKS_AWS2_TOKEN }}
-      DATABRICKS_AWS_TOKEN: ${{ secrets.DATABRICKS_AWS_TOKEN }}
-      DATABRICKS_AZURE3_TOKEN: ${{ secrets.DATABRICKS_AZURE3_TOKEN }}
+      aws2: ${{ secrets[fromJSON(needs.select.outputs.profile-keys).aws2] }}
+      aws: ${{ secrets[fromJSON(needs.select.outputs.profile-keys).aws] }}
+      azure3: ${{ secrets[fromJSON(needs.select.outputs.profile-keys).azure3] }}
     with:
       row: ${{ toJSON(matrix) }}
       base-branch: ${{ needs.select.outputs.base-branch }}

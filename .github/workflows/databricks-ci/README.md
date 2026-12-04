@@ -42,9 +42,8 @@ Hourly cleanup reports an error if it cannot verify a workspace.
 - Use the `databricks-ci` environment. Allow only the branch rules `main` and
   `release/*`; do not allow tags or copied PR branches. Keep workspace tokens
   out of repository and organization secrets.
-- Store one token per workspace in that environment: `DATABRICKS_AWS2_TOKEN`,
-  `DATABRICKS_AWS_TOKEN` and `DATABRICKS_AZURE3_TOKEN`. Its
-  `DATABRICKS_PROFILES_JSON` variable maps each profile to its HTTPS `host`,
+- Store one secret per workspace as `DATABRICKS_<PROFILE>_TOKEN` (uppercase).
+  The environment variable `DATABRICKS_PROFILES_JSON` maps each profile to its HTTPS `host`,
   `driver`, `worker` and dedicated CI `creator_user_name`.
 - Use isolated CI Databricks workspaces and compute identities: PR code runs
   on the driver. Do not expose shared production storage, credentials or
