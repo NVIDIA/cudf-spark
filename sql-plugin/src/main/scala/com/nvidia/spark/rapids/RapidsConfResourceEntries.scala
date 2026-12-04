@@ -533,12 +533,10 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.rapids.gpu.coreDump.pipePattern")
     conf("spark.rapids.sql.reader.useReadEstimateFromSchema")
       .doc("Use a schema based estimate of GPU memory to limit a read batch. The estimate is a " +
         s"worst case guess that ignores compression, so it can stop a batch short of " +
-        s"'${MAX_READER_BATCH_SIZE_BYTES.key}'. If unset, the estimate is used only when there " +
-        s"is no chunked reader (see '${CHUNKED_READER.key}'), since a chunked reader already " +
-        s"bounds its own output to '${GPU_BATCH_SIZE_BYTES.key}'. Set to true to use it " +
-        "everywhere, or false to use it nowhere and let batches fill up to the row and byte " +
-        "limits. Text based readers such as CSV and JSON never use it, they measure the bytes " +
-        "they actually read.")
+        s"'${MAX_READER_BATCH_SIZE_BYTES.key}'. If unset, the estimate is used. Set to true to " +
+        "use it everywhere, or false to use it nowhere and let batches fill up to the row and " +
+        "byte limits. Text based readers such as CSV and JSON never use it, they measure the " +
+        "bytes they actually read.")
       .booleanConf
       .createOptional
 
