@@ -16,21 +16,30 @@
 
 package com.nvidia.spark.rapids.window
 
+import java.math.BigInteger
+
 import ai.rapids.cudf.ColumnVector
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RmmSparkRetrySuiteBase
 
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{DecimalType, LongType}
 
 class SumBinaryFixerSuite extends RmmSparkRetrySuiteBase {
+  // ANSI integral running sums accumulate in this wide type until the carry is
+  // added back and the full prefix is range-checked by the cast to the result type.
+  private val ansiInternalType = DecimalType(38, 0)
+
+  private def decimal128Column(values: BigInteger*): ColumnVector =
+    ColumnVector.decimalFromBigInt(0, values: _*)
+
   Seq((Long.MaxValue, 1L), (Long.MinValue, -1L)).foreach { case (previous, next) =>
     test(s"ANSI running sum detects masked cross-batch overflow: $previous + $next") {
-      withResource(new SumBinaryFixer(LongType, isAnsi = true)) { fixer =>
-        withResource(ColumnVector.fromLongs(previous)) { firstBatch =>
+      withResource(new SumBinaryFixer(LongType, isAnsi = true, ansiInternalType)) { fixer =>
+        withResource(decimal128Column(BigInteger.valueOf(previous))) { firstBatch =>
           withResource(fixer.fixUp(Right(false), None, firstBatch)) { _ => }
         }
         // Both batch-local sums are valid. Only the first row continues the previous partition.
-        withResource(ColumnVector.fromLongs(next, 0L)) { secondBatch =>
+        withResource(decimal128Column(BigInteger.valueOf(next), BigInteger.ZERO)) { secondBatch =>
           withResource(ColumnVector.fromBooleans(true, false)) { mask =>
             val error = intercept[ArithmeticException] {
               withResource(fixer.fixUp(Left(mask), None, secondBatch)) { _ => }
@@ -42,11 +51,12 @@ class SumBinaryFixerSuite extends RmmSparkRetrySuiteBase {
     }
 
     test(s"ANSI running sum ignores overflow outside the partition mask: $previous") {
-      withResource(new SumBinaryFixer(LongType, isAnsi = true)) { fixer =>
-        withResource(ColumnVector.fromLongs(previous)) { firstBatch =>
+      withResource(new SumBinaryFixer(LongType, isAnsi = true, ansiInternalType)) { fixer =>
+        withResource(decimal128Column(BigInteger.valueOf(previous))) { firstBatch =>
           withResource(fixer.fixUp(Right(false), None, firstBatch)) { _ => }
         }
-        withResource(ColumnVector.fromBoxedLongs(null, 0L, next)) { secondBatch =>
+        withResource(
+          decimal128Column(null, BigInteger.ZERO, BigInteger.valueOf(next))) { secondBatch =>
           withResource(ColumnVector.fromBooleans(true, true, false)) { mask =>
             withResource(fixer.fixUp(Left(mask), None, secondBatch)) { result =>
               withResource(result.copyToHost()) { host =>
@@ -61,7 +71,7 @@ class SumBinaryFixerSuite extends RmmSparkRetrySuiteBase {
     }
 
     test(s"non-ANSI running sum wraps across batches: $previous + $next") {
-      withResource(new SumBinaryFixer(LongType, isAnsi = false)) { fixer =>
+      withResource(new SumBinaryFixer(LongType, isAnsi = false, LongType)) { fixer =>
         withResource(ColumnVector.fromLongs(previous)) { firstBatch =>
           withResource(fixer.fixUp(Right(false), None, firstBatch)) { _ => }
         }
