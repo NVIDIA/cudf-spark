@@ -816,6 +816,24 @@ _pcbs_gpu_scan_conf = {'spark.rapids.sql.exec.InMemoryTableScanExec': 'true',
 
 
 @_requires_pcbs_enabled
+@pytest.mark.parametrize('enable_vectorized_conf', enable_vectorized_confs, ids=idfn)
+def test_cache_project_nested_binary_and_map(enable_vectorized_conf):
+    def query(spark):
+        cached = gen_df(spark, [
+            ('discarded', StringGen('.{256,512}')),
+            ('selected_map', MapGen(IntegerGen(nullable=False), binary_gen)),
+            ('selected_binary', binary_gen)], length=4096).cache()
+        cached.count()
+        return cached.select('selected_binary', 'selected_map')
+
+    conf = copy_and_update(_pcbs_gpu_scan_conf, enable_vectorized_conf)
+    conf.update({'spark.rapids.sql.batchSizeBytes': '64k',
+                 'spark.cudf.sql.cache.serializer.rowGroupSizeBytes': '8k'})
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, exist_classes='GpuInMemoryTableScanExec', conf=conf)
+
+
+@_requires_pcbs_enabled
 def test_cache_cpu_columnar_read():
     def find_cache_scan(plan):
         if 'InMemoryTableScan' in plan.nodeName():
@@ -916,7 +934,7 @@ def test_cache_converted_rows_across_batches():
     # The CPU writer must honor the cache record target independently of the GPU batch target.
     assert with_cpu_session(check, conf={
         'spark.rapids.sql.batchSizeBytes': '1g',
-        'spark.rapids.sql.cache.serializer.rowGroupSizeBytes': '1k'}) == []
+        'spark.cudf.sql.cache.serializer.rowGroupSizeBytes': '1k'}) == []
 
 
 @_requires_pcbs_enabled
@@ -958,7 +976,7 @@ def test_cache_cpu_record_budget(target_bytes, batch_bytes, value_bytes, rows, r
         'spark.sql.adaptive.enabled': 'false',
         'spark.sql.inMemoryColumnarStorage.compressed': 'false',
         'spark.rapids.sql.batchSizeBytes': str(batch_bytes),
-        'spark.rapids.sql.cache.serializer.rowGroupSizeBytes': str(target_bytes)})
+        'spark.cudf.sql.cache.serializer.rowGroupSizeBytes': str(target_bytes)})
 
 
 # One partition of 2300 values of 1 MiB: 2411724800 bytes, more than a cuDF column can hold.
@@ -1083,7 +1101,7 @@ _pcbs_row_group_rows = 20001
 _pcbs_row_group_conf = copy_and_update(_pcbs_gpu_scan_conf, {
     'spark.sql.inMemoryColumnarStorage.compressed': 'false',
     'spark.rapids.sql.batchSizeBytes': '1g',
-    'spark.rapids.sql.cache.serializer.rowGroupSizeBytes': str(_pcbs_row_group_target)})
+    'spark.cudf.sql.cache.serializer.rowGroupSizeBytes': str(_pcbs_row_group_target)})
 
 
 def _row_group_cache_input(spark):

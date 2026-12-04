@@ -261,6 +261,187 @@ class CachedBatchWriterSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  Seq("generic", "unsafe", "host-columnar", "nested").foreach { entry =>
+    Seq(false, true).foreach { dictionary =>
+      test(s"CPU $entry records bound sudden width changes with dictionary=$dictionary") {
+        withCpuSparkSession(spark => {
+          val valueType = if (entry == "nested") ArrayType(StringType) else StringType
+          val attrs: Seq[Attribute] = Seq(AttributeReference("value", valueType)())
+          val cachedAttrs = PCBSSchemaHelper.getSupportedSchemaFromUnsupported(attrs)
+          val rowCount = 20000
+          def value(id: Int): String = if (id == 0) "" else s"$id-" + ("x" * 4096)
+          val rows = (0 until rowCount).iterator.map { id =>
+            val string = UTF8String.fromString(value(id))
+            if (entry == "nested") {
+              InternalRow(new org.apache.spark.sql.catalyst.util.GenericArrayData(Array(string)))
+            } else {
+              InternalRow(string)
+            }
+          }
+          val ser = new ParquetCachedBatchSerializer
+          val conf = TrampolineUtil.getSparkConf(spark)
+          val sharedConf = spark.sparkContext.broadcast(conf.getAllConfs)
+          val records = try {
+            if (entry == "host-columnar") {
+              val columns = org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
+                .allocateColumns(rowCount, attrs.toStructType)
+              val vectors = columns.map(_.asInstanceOf[
+                org.apache.spark.sql.vectorized.ColumnVector])
+              withResource(new ColumnarBatch(vectors, rowCount)) { batch =>
+                (0 until rowCount).foreach { id =>
+                  val bytes = value(id).getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                  columns(0).putByteArray(id, bytes)
+                }
+                val producer = new ser.CachedBatchIteratorProducer[ColumnarBatch](
+                  Iterator.single(batch), cachedAttrs, attrs, sharedConf)
+                producer.hadoopConf.setBoolean("parquet.enable.dictionary", dictionary)
+                withResource(new producer.ColumnarBatchToCachedBatchIterator)(_.toList)
+              }
+            } else {
+              val input = if (entry == "unsafe") {
+                val projection = org.apache.spark.sql.catalyst.expressions.UnsafeProjection
+                  .create(attrs.toStructType)
+                rows.map(row => projection(row))
+              } else rows
+              val producer = new ser.CachedBatchIteratorProducer[InternalRow](
+                input, cachedAttrs, attrs, sharedConf)
+              producer.hadoopConf.setBoolean("parquet.enable.dictionary", dictionary)
+              withResource(new producer.InternalRowToCachedBatchIterator)(_.toList)
+            }
+          } finally {
+            sharedConf.destroy()
+          }
+          assert(records.size > 1)
+          assert(records.forall(_.sizeInBytes < 8L * 1024 * 1024))
+          val decoded = ser.convertCachedBatchToInternalRow(
+            spark.sparkContext.parallelize[CachedBatch](records, 1), attrs, attrs, conf)
+            .map(_.copy()).collect()
+          assert(decoded.length == rowCount)
+          decoded.zipWithIndex.foreach { case (row, id) =>
+            val actual = if (entry == "nested") row.getArray(0).getUTF8String(0)
+              else row.getUTF8String(0)
+            assert(actual.toString == value(id))
+          }
+        })
+      }
+    }
+  }
+
+  test("CPU dictionary records leave room for dictionaries at close") {
+    withCpuSparkSession(spark => {
+      val attrs: Seq[Attribute] = (0 until 4).map(i => AttributeReference(s"value$i", StringType)())
+      val cachedAttrs = PCBSSchemaHelper.getSupportedSchemaFromUnsupported(attrs)
+      val rowCount = 200000
+      def value(row: Int, col: Int): String = f"${(row + col * 997) % 20000}%040d"
+      val rows = (0 until rowCount).iterator.map { row =>
+        InternalRow.fromSeq(attrs.indices.map(col => UTF8String.fromString(value(row, col))))
+      }
+      val ser = new ParquetCachedBatchSerializer
+      val conf = TrampolineUtil.getSparkConf(spark)
+      val sharedConf = spark.sparkContext.broadcast(conf.getAllConfs)
+      val records = try {
+        val producer = new ser.CachedBatchIteratorProducer[InternalRow](
+          rows, cachedAttrs, attrs, sharedConf)
+        withResource(new producer.InternalRowToCachedBatchIterator)(_.toList)
+      } finally {
+        sharedConf.destroy()
+      }
+      assert(records.length > 1)
+      assert(records.forall(_.sizeInBytes < 8L * 1024 * 1024))
+      val decoded = ser.convertCachedBatchToInternalRow(
+        spark.sparkContext.parallelize[CachedBatch](records, 1), attrs, attrs, conf)
+        .map(_.copy()).collect()
+      assert(decoded.length == rowCount)
+      decoded.zipWithIndex.foreach { case (row, index) =>
+        attrs.indices.foreach(col => assert(row.getUTF8String(col).toString == value(index, col)))
+      }
+    })
+  }
+
+  test("CPU columnar writer handles zero columns and borrows CPU input vectors") {
+    withCpuSparkSession { spark =>
+      val ser = new ParquetCachedBatchSerializer
+      val conf = TrampolineUtil.getSparkConf(spark)
+      val shared = spark.sparkContext.broadcast(conf.getAllConfs)
+      try {
+        val empty = new ser.CachedBatchIteratorProducer[ColumnarBatch](
+          Iterator.single(new ColumnarBatch(Array.empty, 7)), Seq.empty, Seq.empty, shared)
+        withResource(new empty.ColumnarBatchToCachedBatchIterator) { records =>
+          assert(records.map(_.numRows).toList == List(7))
+        }
+        val attrs: Seq[Attribute] = Seq(AttributeReference("value", LongType)())
+        val column = spy(new org.apache.spark.sql.execution.vectorized.OnHeapColumnVector(
+          4, LongType))
+        withResource(column) { _ =>
+          column.putLong(0, 42L)
+          val input = Iterator.fill(3)(new ColumnarBatch(Array(column), 1))
+          val producer = new ser.CachedBatchIteratorProducer[ColumnarBatch](
+            input, PCBSSchemaHelper.getSupportedSchemaFromUnsupported(attrs), attrs, shared)
+          withResource(new producer.ColumnarBatchToCachedBatchIterator) { records =>
+            assert(records.map(_.numRows).sum == 3)
+          }
+          // The upstream producer owns this reusable CPU vector.
+          verify(column, times(0)).close()
+          assert(column.getLong(0) == 42L)
+        }
+        val rowProducer = new ser.CachedBatchIteratorProducer[InternalRow](
+          Iterator.fill(7)(InternalRow.empty), Seq.empty, Seq.empty, shared)
+        withResource(new rowProducer.InternalRowToCachedBatchIterator) { records =>
+          assert(records.map(_.numRows).toList == List(7))
+        }
+      } finally shared.destroy()
+    }
+  }
+
+  test("GPU writer closes earlier converted columns when a later conversion fails") {
+    withGpuSparkSession { _ =>
+      val first = ColumnVector.fromLongs(1L)
+      val second = spy(ColumnVector.fromLongs(2L))
+      val schema = new StructType().add("first", LongType).add("second", LongType)
+      withResource(new ColumnarBatch(Array(GpuColumnVector.from(first, LongType),
+          GpuColumnVector.from(second, LongType)), 1)) { batch =>
+        doAnswer(_ => throw new IllegalStateException("conversion failed"))
+          .when(second).getType
+        val error = intercept[IllegalStateException] {
+          new ParquetCachedBatchSerializer().compressColumnarBatchWithParquet(
+            batch, schema, schema, 1024 * 1024, useCompression = false, rowGroupSizeBytes)
+        }
+        assert(error.getMessage == "conversion failed")
+        assert(first.getRefCount == 1)
+      }
+    }
+  }
+
+  test("CPU writer releases a copied GPU input before requesting the next batch") {
+    withGpuSparkSession { spark =>
+      val ser = new ParquetCachedBatchSerializer
+      val attrs: Seq[Attribute] = Seq(AttributeReference("value", LongType)())
+      val shared = spark.sparkContext.broadcast(TrampolineUtil.getSparkConf(spark).getAllConfs)
+      var previous: Option[RapidsHostColumnVector] = None
+      var produced = 0
+      val input = new Iterator[ColumnarBatch] {
+        override def hasNext: Boolean = produced < 3
+        override def next(): ColumnarBatch = {
+          previous.foreach(host => verify(host, times(1)).close())
+          produced += 1
+          val gpu = spy(GpuColumnVector.from(ColumnVector.fromLongs(produced.toLong), LongType))
+          val host = spy(gpu.copyToHost())
+          previous = Some(host)
+          doAnswer(_ => host).when(gpu).copyToHost()
+          new ColumnarBatch(Array(gpu), 1)
+        }
+      }
+      try {
+        val producer = new ser.CachedBatchIteratorProducer[ColumnarBatch](
+          input, PCBSSchemaHelper.getSupportedSchemaFromUnsupported(attrs), attrs, shared)
+        withResource(new producer.ColumnarBatchToCachedBatchIterator) { records =>
+          assert(records.map(_.numRows).sum == 3)
+        }
+        previous.foreach(host => verify(host, times(1)).close())
+      } finally shared.destroy()
+    }
+  }
+
   test("default CPU record target leaves room below an 8 MiB array") {
     withCpuSparkSession(spark => {
       val attrs: Seq[Attribute] = Seq(
@@ -283,6 +464,7 @@ class CachedBatchWriterSuite extends SparkQueryCompareTestSuite {
               sizeChecks += 1
               writer.getDataSize
             }
+            override def getWrittenValueBytes: Long = writer.getWrittenValueBytes
             override def write(key: Void, row: InternalRow): Unit = writer.write(key, row)
             override def close(context: TaskAttemptContext): Unit = writer.close(context)
           }
@@ -767,6 +949,7 @@ class CachedBatchWriterSuite extends SparkQueryCompareTestSuite {
       var thisBatchSize = 0L
 
       override def getDataSize: Long = thisBatchSize
+      override def getWrittenValueBytes: Long = thisBatchSize
 
       override def write(k: Void, v: InternalRow): Unit = {
         thisBatchSize += estimatedSize

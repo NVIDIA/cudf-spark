@@ -50,9 +50,8 @@ private[rapids] object ParquetCachedBatchReader {
   }
 
   private[parquet] def fits(
-      rows: Long, encoded: Long, estimated: Long, next: FileInfo, target: Long): Boolean = {
+      rows: Long, estimated: Long, next: FileInfo, target: Long): Boolean = {
     next.rows <= Int.MaxValue.toLong - rows &&
-      next.projectedEncodedBytes <= target - encoded &&
       next.estimatedDecodedBytes <= target - estimated
   }
 
@@ -95,7 +94,7 @@ private[rapids] object ParquetCachedBatchReader {
 
 /**
  * Stages cache records one at a time and bundles them independently of their stored size.
- * Full encoded host bytes and projected read estimates limit combining. An indivisible record
+ * Selected encoded host bytes and decoded read estimates limit combining. An indivisible record
  * always progresses; one staged lookahead record and reader/footer overhead are additional.
  */
 private[rapids] final class ParquetCachedBatchReader(
@@ -104,7 +103,7 @@ private[rapids] final class ParquetCachedBatchReader(
     options: ParquetOptions,
     targetBytes: Long,
     maxChunkReaderMemoryBytes: Long,
-    convertAndClose: Table => Table = identity)
+    convertAndClose: Table => Table)
     extends Iterator[ParquetCachedBatchReader.ReadBatch] with AutoCloseable {
   import ParquetCachedBatchReader._
 
@@ -158,15 +157,12 @@ private[rapids] final class ParquetCachedBatchReader(
       case Right(file) =>
         closeOnExcept(ArrayBuffer(file)) { files =>
           var rows = file.info.rows.toLong
-          var encoded = file.info.projectedEncodedBytes
-          // logicalFile borrows full parent buffers, even when only a few columns are read.
-          // Reuse the output batch target as a simple, practical bound on these host inputs,
-          // rather than introducing another setting or trying to predict total reader memory.
+          // Staging removes unselected chunks, so this bounds the actual pinned host inputs.
           // Encoded inputs and decoded output differ in size; this is only a batching limit.
           var hostBytes = file.info.encodedBytes.toLong
           var estimated = file.info.estimatedDecodedBytes
           var continue = true
-          while (continue && rows < Int.MaxValue && encoded < targetBytes &&
+          while (continue && rows < Int.MaxValue &&
               hostBytes < targetBytes && estimated < targetBytes && input.hasNext) {
             stageNext() match {
               case Left(emptyRows) =>
@@ -174,11 +170,10 @@ private[rapids] final class ParquetCachedBatchReader(
                 continue = false
               case Right(nextFile) =>
                 if (nextFile.info.encodedBytes <= targetBytes - hostBytes &&
-                    fits(rows, encoded, estimated, nextFile.info, targetBytes) &&
+                    fits(rows, estimated, nextFile.info, targetBytes) &&
                     nextFile.info.parquetSchema == file.info.parquetSchema) {
                   files += nextFile
                   rows += nextFile.info.rows
-                  encoded += nextFile.info.projectedEncodedBytes
                   hostBytes += nextFile.info.encodedBytes
                   estimated += nextFile.info.estimatedDecodedBytes
                 } else {

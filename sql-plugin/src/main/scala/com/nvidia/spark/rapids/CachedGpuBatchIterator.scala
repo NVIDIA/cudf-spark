@@ -51,7 +51,8 @@ class CachedGpuBatchIterator private(pending: mutable.Queue[SpillableColumnarBat
  * data to columnar batches, and make them all spillable so the GpuSemaphore can be released
  * in between each call to next. The first table must be spillable before probing hasNext,
  * because the producer may allocate GPU memory while preparing its next chunk. If there is
- * only one table, it is returned directly after that probe while the semaphore is still held.
+ * only one table, it is materialized from its spillable form after that probe, while the
+ * semaphore is still held.
  */
 object CachedGpuBatchIterator {
   private[this] def makeSpillableAndClose(table: Table,

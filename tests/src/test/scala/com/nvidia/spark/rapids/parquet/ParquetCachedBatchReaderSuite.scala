@@ -85,20 +85,23 @@ class ParquetCachedBatchReaderSuite extends AnyFunSuite with BeforeAndAfterEach 
     override def close(): Unit = FileUtils.deleteDirectory(path.toFile)
   }
 
-  private def encoded(start: Int, count: Int, dictionary: Boolean): ParquetCachedBatch = {
+  private def encoded(start: Int, count: Int, dictionary: Boolean,
+      labelBytes: Int = 0): ParquetCachedBatch = {
     withResource(new TemporaryDirectory) { directory =>
       val path = directory.path.resolve("input.parquet")
       val writer = ExampleParquetWriter.builder(new Path(path.toUri))
         .withConf(new Configuration()).withType(parquetSchema)
         .withRowGroupSize(1024L).withPageSize(128)
-        .withDictionaryEncoding(dictionary).withCompressionCodec(CompressionCodecName.SNAPPY)
+        .withDictionaryEncoding(dictionary).withCompressionCodec(
+          if (labelBytes == 0) CompressionCodecName.SNAPPY else CompressionCodecName.UNCOMPRESSED)
         .build()
       withResource(writer) { out =>
         val groups = new SimpleGroupFactory(parquetSchema)
         (start until start + count).foreach { value =>
           val group = groups.newGroup().append("id", value.toLong)
           if (value % 3 != 0) {
-            group.append("label", "dictionary-" + value % 7)
+            group.append("label", if (labelBytes == 0) "dictionary-" + value % 7
+              else "x" * labelBytes)
           }
           out.write(group)
         }
@@ -134,7 +137,8 @@ class ParquetCachedBatchReaderSuite extends AnyFunSuite with BeforeAndAfterEach 
     assert(plainLabels.nonEmpty && plainLabels.forall(!_.hasDictionaryPage))
     val allColumns = ParquetOptions.builder().build()
     withResource(new ParquetCachedBatchReader(
-        Iterator[CachedBatch](dictionary, plain), schema, allColumns, 1024 * 1024, 0)) { reader =>
+        Iterator[CachedBatch](dictionary, plain), schema, allColumns, 1024 * 1024, 0, identity)) {
+      reader =>
       withResource(reader.next()) { batch =>
         assert(batch.numRows == 800)
         val producer = batch.producer.get
@@ -172,11 +176,14 @@ class ParquetCachedBatchReaderSuite extends AnyFunSuite with BeforeAndAfterEach 
       val target = math.max(first.buffer.length.toLong + second.buffer.length,
         info.estimatedDecodedBytes + secondInfo.estimatedDecodedBytes)
       val full = ParquetCachedBatchFiles.describe(first, schema)
-      assert(full.encodedBytes > info.projectedEncodedBytes)
+      withResource(ParquetCachedBatchFiles.stage(first, info)) { staged =>
+        assert(full.encodedBytes > staged.info.encodedBytes)
+      }
       assert(full.estimatedDecodedBytes > info.estimatedDecodedBytes)
       val projectedOptions = ParquetOptions.builder().includeColumn(Seq("id").asJava).build()
       withResource(new ParquetCachedBatchReader(
-          Iterator[CachedBatch](first, second), selected, projectedOptions, target, 0)) { reader =>
+          Iterator[CachedBatch](first, second), selected, projectedOptions, target, 0, identity)) {
+        reader =>
         withResource(reader.next()) { batch =>
           assert(batch.numRows == 2 * count)
           assert(readValues(batch.producer.get) == (0L until 2L * count))
@@ -186,29 +193,33 @@ class ParquetCachedBatchReaderSuite extends AnyFunSuite with BeforeAndAfterEach 
     }
   }
 
-  test("narrow projections bound full encoded host buffers and release staged lookahead") {
+  test("narrow projections stage only selected bytes and bundle below a full-record target") {
     val count = 4
-    val record = encoded(0, count, dictionary = false)
+    val record = encoded(0, count, dictionary = false, labelBytes = 8192)
     val selected = StructType(schema.fields.filter(_.name == "id"))
     val info = ParquetCachedBatchFiles.describe(record, selected)
-    val target = record.buffer.length.toLong + 1
-    assert(info.projectedEncodedBytes * 2 < target)
-    assert(info.estimatedDecodedBytes * 2 < target)
-    assert(record.buffer.length.toLong * 2 > target)
+    val stagedLength = withResource(ParquetCachedBatchFiles.stage(record, info)) { staged =>
+      withResource(staged.getHostBuffer()) { buffer =>
+        assert(buffer.getLength == staged.info.encodedBytes)
+        assert(staged.info.parquetSchema.getFieldCount == 1)
+        buffer.getLength
+      }
+    }
+    val target = math.max(stagedLength * 2, info.estimatedDecodedBytes * 2)
+    assert(record.buffer.length > target)
     withResource(new ParquetCachedBatchReader(
-        Iterator.fill[CachedBatch](20)(record), selected, options, target, 0)) { reader =>
+        Iterator.fill[CachedBatch](20)(record), selected, options, target, 0, identity)) { reader =>
       var batches = 0
       while (reader.hasNext) {
         withResource(reader.next()) { batch =>
-          assert(batch.numRows == count)
-          // Only this full record and at most one staged lookahead may remain registered.
-          assert(SpillFramework.stores.hostStore.numHandles <= 2)
-          assert(readValues(batch.producer.get) == (0L until count.toLong))
+          assert(batch.numRows == count * 2)
+          assert(SpillFramework.stores.hostStore.numHandles <= 3)
+          assert(readValues(batch.producer.get) == Seq(0L, 1L, 2L, 3L, 0L, 1L, 2L, 3L))
         }
         assert(SpillFramework.stores.hostStore.numHandles <= 1)
         batches += 1
       }
-      assert(batches == 20)
+      assert(batches == 10)
     }
     assert(SpillFramework.stores.hostStore.numHandles == 0)
   }
@@ -220,7 +231,7 @@ class ParquetCachedBatchReaderSuite extends AnyFunSuite with BeforeAndAfterEach 
       consumed += 1
       batch
     }
-    withResource(new ParquetCachedBatchReader(input, schema, options, 1, 0)) { reader =>
+    withResource(new ParquetCachedBatchReader(input, schema, options, 1, 0, identity)) { reader =>
       withResource(reader.next()) { batch =>
         assert(batch.numRows == 4)
         assert(batch.producer.nonEmpty)
@@ -344,6 +355,53 @@ class ParquetCachedBatchReaderSuite extends AnyFunSuite with BeforeAndAfterEach 
     }
   }
 
+  test("production binary conversion releases decoded input before replaying a conversion OOM") {
+    val attrs = Seq(org.apache.spark.sql.catalyst.expressions.AttributeReference(
+      "value", org.apache.spark.sql.types.BinaryType)())
+    var injected = false
+    var readersOpened = 0
+    var failedColumn: Option[ai.rapids.cudf.ColumnVector] = None
+    val values = ArrayBuffer.empty[String]
+    withResource(new TableProducer(() => {
+      failedColumn.foreach(column => assert(column.getRefCount == 0))
+      readersOpened += 1
+      new ChunkedReader {
+        private var index = 0
+        override def hasNext: Boolean = index < 3
+        override def next: Table = {
+          val value = index
+          index += 1
+          val table = new Table.TestBuilder().column(s"value-$value").build()
+          if (value == 1 && !injected) {
+            injected = true
+            failedColumn = Some(table.getColumn(0))
+            // The next GPU allocation belongs to the production STRING-to-Binary conversion.
+            RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+              RmmSpark.OomInjectionType.GPU.ordinal, 0)
+          }
+          table
+        }
+        override def close(): Unit = {}
+      }
+    }, Seq.empty, table => ParquetCachedBatchSerializer.convertCachedTypesAndClose(table, attrs))) {
+      producer =>
+        while (producer.hasNext) {
+          withResource(producer.next) { table =>
+            assert(table.getColumn(0).getType == ai.rapids.cudf.DType.LIST)
+            withResource(table.getColumn(0).copyToHost()) { host =>
+              val bytes = host.getList(0).asScala
+                .map(_.asInstanceOf[java.lang.Byte].byteValue()).toArray
+              values += new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
+            }
+          }
+        }
+    }
+    assert(injected)
+    assert(readersOpened == 2)
+    assert(values.toSeq == Seq("value-0", "value-1", "value-2"))
+    assert(failedColumn.get.getRefCount == 0)
+  }
+
   test("task completion releases both an active logical file and staged lookahead") {
     val record = encoded(0, 4, dictionary = true)
     val info = ParquetCachedBatchFiles.describe(record, schema)
@@ -352,7 +410,7 @@ class ParquetCachedBatchReaderSuite extends AnyFunSuite with BeforeAndAfterEach 
     TrampolineUtil.setTaskContext(context)
     try {
       val reader = new ParquetCachedBatchReader(
-        Iterator[CachedBatch](record, record), schema, options, target, 0)
+        Iterator[CachedBatch](record, record), schema, options, target, 0, identity)
       val batch = reader.next()
       assert(batch.producer.nonEmpty)
       assert(SpillFramework.stores.hostStore.numHandles == 2)
@@ -381,7 +439,7 @@ class ParquetCachedBatchReaderSuite extends AnyFunSuite with BeforeAndAfterEach 
       }
     }
     withResource(new ParquetCachedBatchReader(
-        input, schema, options, 1024 * 1024, 0)) { reader =>
+        input, schema, options, 1024 * 1024, 0, identity)) { reader =>
       val error = intercept[IllegalStateException](reader.next())
       assert(error.getMessage == "failed input")
       assert(SpillFramework.stores.hostStore.numHandles == 0)

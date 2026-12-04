@@ -27,10 +27,12 @@ import com.nvidia.spark.rapids.{GpuBatchUtils, HostAlloc, SpillableHostBuffer, S
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
+import org.apache.hadoop.conf.Configuration
+import org.apache.parquet.{HadoopReadOptions, ParquetReadOptions}
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.ParquetFileReader
-import org.apache.parquet.hadoop.metadata.{BlockMetaData, ParquetMetadata}
+import org.apache.parquet.hadoop.metadata.{BlockMetaData, FileMetaData, ParquetMetadata}
 import org.apache.parquet.io.{DelegatingSeekableInputStream, InputFile, SeekableInputStream}
 import org.apache.parquet.schema.MessageType
 
@@ -39,7 +41,6 @@ import org.apache.spark.sql.types.StructType
 /** Parquet framing over encoded cache data, with explicit ownership of native buffers. */
 private[rapids] object ParquetCachedBatchFiles {
   private val Magic = "PAR1".getBytes(StandardCharsets.US_ASCII)
-  private val FramingBytes = 12L
 
   /** Borrowed encoded bytes; callers keep all backing storage alive through iteration. */
   trait EncodedSource extends AutoCloseable {
@@ -171,9 +172,14 @@ private[rapids] object ParquetCachedBatchFiles {
     }
   }
 
-  @scala.annotation.nowarn("msg=method readFooter in class ParquetFileReader is deprecated")
+  private lazy val footerReadOptions: ParquetReadOptions =
+    HadoopReadOptions.builder(new Configuration(false))
+      .withMetadataFilter(ParquetMetadataConverter.NO_FILTER).build()
+
   def readFooter(source: EncodedSource): ParquetMetadata = {
-    ParquetFileReader.readFooter(inputFile(source), ParquetMetadataConverter.NO_FILTER)
+    // The three-argument readFooter overload is not public in Parquet 1.12 (Spark 3.3).
+    // open with explicit options avoids default Hadoop resource loading on every version.
+    withResource(ParquetFileReader.open(inputFile(source), footerReadOptions))(_.getFooter)
   }
 
   // Call only after Parquet has validated the footer and its length.
@@ -184,9 +190,13 @@ private[rapids] object ParquetCachedBatchFiles {
     source.length - 8 - footerLength
   }
 
-  private def footerBytes(metadata: ParquetMetadata, blocks: Seq[BlockMetaData]): Array[Byte] = {
+  private def footerWithTrailer(metadata: ParquetMetadata,
+      blocks: Seq[BlockMetaData]): Array[Byte] = {
     val output = new ByteArrayOutputStream()
     GpuParquetUtils.writeFooter(output, metadata.getFileMetaData, blocks)
+    val footerLength = output.size()
+    BytesUtils.writeIntLittleEndian(output, footerLength)
+    output.write(Magic)
     output.toByteArray
   }
 
@@ -224,11 +234,11 @@ private[rapids] object ParquetCachedBatchFiles {
       require(original.getRowCount >= 0 && original.getRowCount <= Int.MaxValue,
         "A row group exceeds the cached-record row limit")
       val (rewritten, ranges) = layout(original, Magic.length, dataEnd)
-      val footer = footerBytes(metadata, Seq(rewritten))
+      val tail = footerWithTrailer(metadata, Seq(rewritten))
       val bodySize = ranges.foldLeft(0L) { case (size, (_, bytes)) =>
         Math.addExact(size, bytes.toLong)
       }
-      val size = Math.addExact(bodySize, FramingBytes + footer.length)
+      val size = Math.addExact(bodySize, Magic.length.toLong + tail.length)
       if (size > Int.MaxValue) {
         throw new IOException(s"Indivisible Parquet row group needs $size bytes; " +
           s"maximum Java array length is ${Int.MaxValue}")
@@ -240,18 +250,13 @@ private[rapids] object ParquetCachedBatchFiles {
         source.readFully(offset, output, position, bytes)
         position += bytes
       }
-      System.arraycopy(footer, 0, output, position, footer.length)
-      position += footer.length
-      val trailer = new ByteArrayOutputStream(8)
-      BytesUtils.writeIntLittleEndian(trailer, footer.length)
-      trailer.write(Magic)
-      System.arraycopy(trailer.toByteArray, 0, output, position, 8)
+      System.arraycopy(tail, 0, output, position, tail.length)
       ParquetCachedBatch(original.getRowCount.toInt, output)
     }
   }
 
   case class FileInfo(rows: Int, encodedBytes: Int, estimatedDecodedBytes: Long,
-      metadata: ParquetMetadata, footerStart: Long, projectedEncodedBytes: Long) {
+      metadata: ParquetMetadata, footerStart: Long, selectedSchema: MessageType) {
     def parquetSchema: MessageType =
       metadata.getFileMetaData.getSchema
     def rowGroups: Int = metadata.getBlocks.size
@@ -269,19 +274,23 @@ private[rapids] object ParquetCachedBatchFiles {
     require(rows == batch.numRows, "Cached rows differ from Parquet footer")
     // Projection selects whole top-level columns, including every leaf of nested values.
     val selectedNames = schema.fieldNames.toSet
-    val selectedChunks = metadata.getBlocks.asScala.flatMap(_.getColumns.asScala)
-      .filter(column => selectedNames.contains(column.getPath.toArray.head))
+    val physicalSchema = metadata.getFileMetaData.getSchema
+    require(selectedNames.subsetOf(physicalSchema.getFields.asScala.map(_.getName).toSet),
+      "Selected cache columns are absent from the physical schema")
+    val selectedSchema = new MessageType(physicalSchema.getName,
+      physicalSchema.getFields.asScala.filter { field =>
+        selectedNames.contains(field.getName)
+      }.asJava)
+    val blocks = GpuParquetUtils.clipBlocksToSchema(selectedSchema, metadata.getBlocks)
+    val selectedChunks = blocks.flatMap(_.getColumns.asScala)
     // PCBS owns both writers: parquet-mr and cuDF populate sizes for every leaf chunk,
     // including nested leaves. Relocation and standalone footer writing preserve these sizes.
     val uncompressed = selectedChunks.foldLeft(0L) { (total, column) =>
       Math.addExact(total, column.getTotalUncompressedSize)
     }
-    val encoded = selectedChunks.foldLeft(0L) { (total, column) =>
-      Math.addExact(total, column.getTotalSize)
-    }
     val gpuEstimate = GpuBatchUtils.estimateGpuMemory(schema, rows)
     FileInfo(batch.numRows, batch.buffer.length, math.max(uncompressed, gpuEstimate), metadata,
-      footerStart(source), encoded)
+      footerStart(source), selectedSchema)
   }
 
   /** Owns its spillable file; every materialized buffer reference belongs to its caller. */
@@ -305,13 +314,46 @@ private[rapids] object ParquetCachedBatchFiles {
   def stage(batch: ParquetCachedBatch, info: FileInfo): StagedFile = {
     require(batch.numRows == info.rows && batch.buffer.length == info.encodedBytes,
       "Staged record does not match its metadata")
-    val spillable = withRetryNoSplit[SpillableHostBuffer] {
-      closeOnExcept(HostAlloc.alloc(batch.buffer.length)) { buffer =>
-        buffer.setBytes(0, batch.buffer, 0, batch.buffer.length)
-        SpillableHostBuffer(buffer, batch.buffer.length, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    if (info.selectedSchema == info.parquetSchema) {
+      val spillable = withRetryNoSplit[SpillableHostBuffer] {
+        closeOnExcept(HostAlloc.alloc(batch.buffer.length)) { buffer =>
+          buffer.setBytes(0, batch.buffer, 0, batch.buffer.length)
+          SpillableHostBuffer(buffer, batch.buffer.length, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+        }
       }
+      new StagedFile(info, spillable)
+    } else {
+      // Reuse scan clipping and relocation; stage only the chunks cuDF will actually read.
+      // Whole top-level fields preserve all nested leaves, validity and dictionary pages.
+      var position = Magic.length.toLong
+      val ranges = ArrayBuffer.empty[(Long, Int)]
+      val blocks = GpuParquetUtils.clipBlocksToSchema(
+        info.selectedSchema, info.metadata.getBlocks).map { block =>
+        val (rewritten, copies) = layout(block, position, info.footerStart)
+        copies.foreach { case (_, bytes) => position = Math.addExact(position, bytes.toLong) }
+        ranges ++= copies
+        rewritten
+      }
+      val original = info.metadata.getFileMetaData
+      val metadata = new ParquetMetadata(new FileMetaData(info.selectedSchema,
+        original.getKeyValueMetaData, original.getCreatedBy), blocks.asJava)
+      val tail = footerWithTrailer(metadata, blocks)
+      val length = Math.toIntExact(Math.addExact(position, tail.length.toLong))
+      val spillable = withRetryNoSplit[SpillableHostBuffer] {
+        closeOnExcept(HostAlloc.alloc(length)) { buffer =>
+          buffer.setBytes(0, Magic, 0, Magic.length)
+          var output = Magic.length.toLong
+          ranges.foreach { case (offset, bytes) =>
+            buffer.setBytes(output, batch.buffer, offset, bytes)
+            output += bytes
+          }
+          buffer.setBytes(output, tail, 0, tail.length)
+          SpillableHostBuffer(buffer, length, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+        }
+      }
+      new StagedFile(info.copy(encodedBytes = length, metadata = metadata,
+        footerStart = position), spillable)
     }
-    new StagedFile(info, spillable)
   }
 
   def stage(batch: ParquetCachedBatch, schema: StructType): StagedFile =
@@ -362,12 +404,7 @@ private[rapids] object ParquetCachedBatchFiles {
       }.toVector
       (file, ranges)
     }
-    val footer = footerBytes(files.head.info.metadata, blocks.toSeq)
-    val trailer = new ByteArrayOutputStream()
-    trailer.write(footer)
-    BytesUtils.writeIntLittleEndian(trailer, footer.length)
-    trailer.write(Magic)
-    val footerAndTrailer = trailer.toByteArray
+    val footerAndTrailer = footerWithTrailer(files.head.info.metadata, blocks.toSeq)
     // A retry must release all earlier parents and slices before waiting for memory.
     withRetryNoSplit[LogicalFile] {
       closeOnExcept(ArrayBuffer.empty[HostMemoryBuffer]) { resources =>

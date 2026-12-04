@@ -455,7 +455,7 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .createWithDefault(true)
 
   val PARQUET_CACHE_ROW_GROUP_SIZE_BYTES =
-    conf("spark.rapids.sql.cache.serializer.rowGroupSizeBytes")
+    conf("spark.cudf.sql.cache.serializer.rowGroupSizeBytes")
       .doc("Uncompressed byte target for Parquet cache records. The GPU writer may exceed " +
         "this target because it cannot split below its page fragment granularity. " +
         "The CPU writer uses it as a row-size budget and always admits at least one row.")
@@ -463,10 +463,10 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .bytesConf(ByteUnit.BYTE)
       .checkValue(v => v >= 1024L,
         "The Parquet cache row group size bytes must be at least 1024.")
-      // With G1 and 8 MiB regions, a byte array just over 8 MiB occupies 16 MiB, while Spark
-      // accounts for only its length. Target 7.5 MiB (8 MiB minus 512 KiB) to leave room for
-      // row/page overshoot, the Parquet footer and the array header below that boundary.
-      // This remains a soft target: an indivisible large row/page can still exceed it.
+      // G1 treats objects of at least half a region as humongous, using whole regions.
+      // Below 8 MiB, arrays are ordinary objects with 16 MiB+ regions and use one region
+      // with 8 MiB regions. The 512 KiB margin allows for rows, pages, footer and array header.
+      // This is a soft target: large rows/pages and very wide schemas can exceed the boundary.
       .createWithDefault(8L * 1024 * 1024 - 512L * 1024)
 
   val PARQUET_WRITER_ROW_GROUP_SIZE_ROWS =
