@@ -343,35 +343,6 @@ object JoinImpl {
   }
 
   /**
-   * Do an inner hash join with build side selection based on the config.
-   *
-   * @param leftKeys the left equality join keys
-   * @param rightKeys the right equality join keys
-   * @param compareNullsEqual true if nulls should be compared as equal
-   * @param buildSideSelection the build side selection strategy (AUTO, FIXED, or SMALLEST)
-   * @param suggestedBuildSide the suggested build side from the query plan. This is only used
-   *                           directly when buildSideSelection is FIXED. For AUTO or SMALLEST
-   *                           strategies, this serves as a hint but the actual physical build side
-   *                           will be determined dynamically based on row counts. The returned
-   *                           gather maps maintain consistent left/right semantics regardless of
-   *                           which physical build side is chosen.
-   * @return the gather maps to use
-   */
-  def innerHashJoin(leftKeys: Table, rightKeys: Table,
-                    compareNullsEqual: Boolean,
-                    buildSideSelection: JoinBuildSideSelection.JoinBuildSideSelection,
-                    suggestedBuildSide: GpuBuildSide): GatherMapsResult = {
-    // Select the physical build side for the join algorithm based on the strategy.
-    // This may differ from suggestedBuildSide when using AUTO or SMALLEST strategies.
-    val selectedBuildSide = JoinBuildSideSelection.selectPhysicalBuildSide(
-      buildSideSelection, suggestedBuildSide, leftKeys.getRowCount, rightKeys.getRowCount)
-    selectedBuildSide match {
-      case GpuBuildLeft => innerHashJoinBuildLeft(leftKeys, rightKeys, compareNullsEqual)
-      case GpuBuildRight => innerHashJoinBuildRight(leftKeys, rightKeys, compareNullsEqual)
-    }
-  }
-
-  /**
    * Do a left outer hash join with the build table as the right table.
    * @param leftKeys the left equality join keys
    * @param rightKeys the right equality join keys
@@ -1772,19 +1743,6 @@ class HashJoinStreamSideIterator(
       throw new IllegalStateException(s"unsupported join type $t with $buildSide")
   }
 
-  // Mixed join plans bypass ResolvedHashJoin. Derive their default cuDF/AST orientation
-  // based on the subJoinType, not the original buildSide:
-  // - LeftOuter expects BuildRight
-  // - RightOuter expects BuildLeft
-  // - Inner defaults to BuildRight
-  // Hash plans that go through the ResolvedHashJoin backend resolve their build side separately.
-  private val cudfBuildSide: GpuBuildSide = subJoinType match {
-    case LeftOuter => GpuBuildRight
-    case RightOuter => GpuBuildLeft
-    case Inner => GpuBuildRight
-    case t => throw new IllegalStateException(s"unexpected subJoinType: $t")
-  }
-
   override protected def selectHashJoinPlan(
       leftRowCount: Long,
       rightRowCount: Long): HashJoinPlan = {
@@ -1965,10 +1923,10 @@ class HashJoinStreamSideIterator(
         JoinImpl.rightOuterHashJoinBuildLeft(leftKeys, rightKeys, leftTable, rightTable,
           lazyCondition.getForBuildLeft, nullEquality)
       case Inner =>
-        // This mixed path bypasses ResolvedHashJoin. Use the subjoin's cuDF orientation as the
-        // FIXED plan-side choice; AUTO and SMALLEST may still select either physical side.
+        // This mixed path bypasses ResolvedHashJoin. Inner subjoins default to BuildRight for
+        // FIXED; AUTO and SMALLEST may still select either physical side.
         val selectedBuildSide = JoinBuildSideSelection.selectPhysicalBuildSide(
-          joinOptions.buildSideSelection, cudfBuildSide,
+          joinOptions.buildSideSelection, GpuBuildRight,
           leftKeys.getRowCount, rightKeys.getRowCount)
         selectedBuildSide match {
           case GpuBuildLeft =>
