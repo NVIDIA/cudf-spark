@@ -138,12 +138,13 @@ class CleanupOrphansTest(unittest.TestCase):
                 db = Mock(side_effect=[{"clusters": [info]}, info, {}, None])
                 api = Mock(side_effect=[gpu, dict(owner, status=state, conclusion=conclusion)])
                 self.assertEqual(s.sweep(db, api, "aws2", "ci"), (1, int(done)))
-                self.assertEqual(api.call_args_list, [call("actions/workflows/gpu-ci.yml"),
+                self.assertEqual(api.call_args_list, [call("actions/workflows/gpu-premerge.yml"),
                                                       call("actions/runs/42/attempts/1")])
                 self.assertEqual(any(c.args[0] == "POST" for c in db.call_args_list), done)
         for change in ({"actor": {"login": "contributor"}}, {"head_branch": "main"},
                        {"head_branch": "pull-request/1/nested"}, {"event": "workflow_dispatch"},
-                       {"workflow_id": 87}, {"run_attempt": 2}, {"path": s.LEGACY_WORKFLOW}):
+                       {"workflow_id": 87}, {"run_attempt": 2}, {"path": s.LEGACY_WORKFLOW},
+                       {"path": ".github/workflows/gpu-ci.yml"}):
             with self.subTest(change=change), self.assertRaises(s.SweepError):
                 s.terminal_attempt(Mock(return_value=dict(owner, **change)), gpu, 42, 1)
 

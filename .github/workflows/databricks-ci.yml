@@ -24,7 +24,7 @@ jobs:
     if: >-
       github.repository == 'NVIDIA/cudf-spark' && github.event_name == 'push' && !github.event.deleted &&
       github.ref_protected && startsWith(github.ref, 'refs/heads/pull-request/') && github.actor == 'copy-pr-bot[bot]' &&
-      github.workflow_ref == format('NVIDIA/cudf-spark/.github/workflows/gpu-ci.yml@{0}', github.ref)
+      github.workflow_ref == format('NVIDIA/cudf-spark/.github/workflows/gpu-premerge.yml@{0}', github.ref)
     runs-on: ubuntu-latest
     environment: databricks-ci
     concurrency:

@@ -88,7 +88,7 @@ jobs:
     needs: select
     if: needs.select.outputs.db_matrix != '' && needs.select.outputs.db_matrix != '{"include":[]}'
     concurrency:
-      group: gpu-validation-${{ needs.select.outputs.number }}-${{ matrix.group }}-${{ github.run_attempt > 1 && github.run_id || 'auto' }}
+      group: gpu-premerge-db-${{ needs.select.outputs.number }}-${{ matrix.group }}-${{ github.run_attempt > 1 && github.run_id || 'auto' }}
       cancel-in-progress: true
     strategy:
       fail-fast: true

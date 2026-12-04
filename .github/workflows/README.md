@@ -13,7 +13,7 @@ is updated, or reopens. It does not wait for `/ok to test` or report through the
 
 ## GPU CI
 
-[GPU CI](gpu-ci.yml) runs on PRs targeting `main` and release branches at or above the
+[GPU premerge CI](gpu-premerge.yml) runs on PRs targeting `main` and release branches at or above the
 [configured minimum](../gpu-ci-suites.json).
 Documentation-only or Skills-only edits skip standalone tests. UT and IT are
 selected independently: an isolated ScalaTest suite or pytest case runs on its

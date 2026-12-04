@@ -26,7 +26,7 @@ import https_transport_v2 as https
 
 PROVIDERS = tuple(CLOUD)
 REPO = "NVIDIA/cudf-spark"
-WORKFLOW = ".github/workflows/gpu-ci.yml"
+WORKFLOW = ".github/workflows/gpu-premerge.yml"
 MANAGER = "cudf-spark-gpu-ci"
 LEGACY_WORKFLOW = ".github/workflows/databricks-ci.yml"
 LEGACY_MANAGER = "cudf-spark-databricks-ci"

@@ -56,7 +56,7 @@ jobs:
             const {data: parent} = await api.rest.actions.getWorkflowRun({
               ...context.repo, run_id: Number(process.env.PARENT),
             });
-            if (parent.path !== '.github/workflows/gpu-ci.yml' || parent.event !== 'push' ||
+            if (parent.path !== '.github/workflows/gpu-premerge.yml' || parent.event !== 'push' ||
                 parent.actor?.login !== 'copy-pr-bot[bot]' || parent.head_repository?.full_name !== process.env.GITHUB_REPOSITORY ||
                 parent.head_sha !== context.sha || 'refs/heads/' + parent.head_branch !== context.ref)
               throw new Error('Dispatch has no matching approved copy');

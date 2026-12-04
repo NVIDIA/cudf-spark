@@ -5,7 +5,7 @@
     ".github/workflows/databricks-ci.yml",
     ".github/workflows/databricks-cleanup.yml",
     ".github/workflows/databricks-ci/",
-    ".github/workflows/gpu-ci.yml",
+    ".github/workflows/gpu-premerge.yml",
     ".github/workflows/gpu-ci-lane.yml",
     ".github/workflows/gpu-ci-worker.yml",
     ".github/workflows/gpu-ci/",

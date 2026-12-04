@@ -100,11 +100,11 @@ def verify(get, run, attempt, runtime, mode, branch, head):
                 f"Wrong or missing job identity for {cell}, attempt {n}")
         steps = row["steps"]
         build, removal = named(steps, BUILD), named(steps, REMOVAL)
-        # Fail-fast can cancel a real cell after setup but before its only allocating step starts.
-        unstarted = (completed(row, "cancelled") and completed(build, "skipped")
+        # A setup failure or fail-fast cancellation can skip the only allocating step.
+        unsuccessful = row["status"] == "completed" and row["conclusion"] in UNSUCCESSFUL
+        unstarted = (unsuccessful and completed(build, "skipped")
                      and all(completed(s, "skipped") for s in steps if s["name"] in TEARDOWN_STEPS))
-        removed = (row["status"] == "completed" and row["conclusion"] in UNSUCCESSFUL
-                   and build.get("status") == "completed" and build.get("conclusion") in UNSUCCESSFUL
+        removed = (unsuccessful and build.get("status") == "completed" and build.get("conclusion") in UNSUCCESSFUL
                    and completed(removal, "success") and steps.index(build) < steps.index(removal))
         require(unstarted or removed,
                 f"{cell}, attempt {n}: no proven skipped workload or unsuccessful build with confirmed removal; "

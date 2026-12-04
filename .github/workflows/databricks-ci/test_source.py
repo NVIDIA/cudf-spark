@@ -41,6 +41,7 @@ class ControllerWorkflowTest(unittest.TestCase):
         cell = parsed["jobs"]["cell"]
         self.assertEqual(cell["environment"], "databricks-ci")
         self.assertIn("github.ref_protected", cell["if"])
+        self.assertIn(f"github.workflow_ref == format('{source.REPO}/{source.NATIVE_WORKFLOW}@{{0}}', github.ref)", cell["if"])
         steps = cell["steps"]
         verify = next(i for i, step in enumerate(steps) if step.get("name") == "Verify the selected revision")
         self.assertTrue(steps[verify]["run"].strip().endswith("source.py --candidate candidate"))
@@ -316,7 +317,7 @@ class SourceTest(unittest.TestCase):
         views = {"actions/runs/88": self.run, "actions/runs/88/attempts/1/jobs?per_page=100":
                  {"total_count": 1, "jobs": [selector]}, f"git/ref/heads/{branch}": {"object": {"sha": self.copy}},
                  f"git/ref/heads/{self.pr['base']['ref']}": self.target_ref,
-                 f"actions/workflows/gpu-ci.yml/runs?branch={branch}&event=push&head_sha={HEAD}&per_page=1":
+                 f"actions/workflows/7/runs?branch={branch}&event=push&head_sha={HEAD}&per_page=1":
                      {"workflow_runs": [{"id": self.latest}]},
                  "pulls/12": self.pr,
                  f'git/commits/{self.pr["merge_commit_sha"]}': {"sha": self.pr["merge_commit_sha"], "parents": self.parents}}
@@ -446,9 +447,11 @@ class SourceTest(unittest.TestCase):
                 self.assertNotIn("vars.DATABRICKS_CI_ENABLED", settings)
 
     def test_only_protected_copy_can_enter_databricks(self):
+        legacy = f"{source.REPO}/.github/workflows/gpu-ci.yml@{os.environ['GITHUB_REF']}"
         for change in (dict(GITHUB_REF="refs/heads/main"), dict(GITHUB_REF_PROTECTED="false"),
                        dict(GITHUB_ACTOR="someone"), dict(GITHUB_REPOSITORY="fork/project"),
-                       dict(GITHUB_WORKFLOW_REF="other"), dict(GITHUB_EVENT_NAME="workflow_dispatch"),
+                       dict(GITHUB_WORKFLOW_REF=legacy), dict(GITHUB_WORKFLOW_REF="other"),
+                       dict(GITHUB_EVENT_NAME="workflow_dispatch"),
                        dict(GITHUB_REF="refs/heads/pull-request/12-other")):
             with self.subTest(change=change), patch.dict(os.environ, change), self.assertRaises(ValueError):
                 self.cell()

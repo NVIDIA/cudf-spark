@@ -91,7 +91,8 @@ class ApprovedWorkerTest(unittest.TestCase):
                        "base-branch": "main", "base-sha": self.base, "merge-sha": self.merge,
                        "approval-run-id": "40", "approval-run-attempt": "2", "title-policy": "0011"}
         self.parent = {"id": 40, "run_attempt": 2, "event": "push", "status": "in_progress", "conclusion": None,
-                       "path": ".github/workflows/gpu-ci.yml", "head_branch": self.branch, "head_sha": self.head,
+                       "path": ".github/workflows/gpu-premerge.yml", "workflow_id": 7,
+                       "head_branch": self.branch, "head_sha": self.head,
                        "actor": {"login": "copy-pr-bot[bot]"}, "head_repository": {"full_name": standalone.REPO}}
         self.pr = {"number": 8, "state": "open", "head": {"sha": self.head, "ref": "feature",
                     "repo": {"full_name": "contributor/repo"}}, "base": {"sha": self.base, "ref": "main",
@@ -107,7 +108,7 @@ class ApprovedWorkerTest(unittest.TestCase):
         self.selection_page = {"total_count": 1, "jobs": [self.selector]}
         self.data = {
             f"git/ref/heads/{self.branch}": self.ref,
-            f"actions/workflows/gpu-ci.yml/runs?branch={self.branch}&event=push&head_sha={self.head}&per_page=1":
+            f"actions/workflows/7/runs?branch={self.branch}&event=push&head_sha={self.head}&per_page=1":
                 self.listing,
             "actions/runs/40": self.parent,
             "actions/runs/40/attempts/2": dict(id=40, run_attempt=2, run_started_at="2026-01-02T01:00:00Z"),
@@ -152,23 +153,28 @@ class ApprovedWorkerTest(unittest.TestCase):
                 standalone.validate(self.inputs, "40", "2")
         self.receipts.assert_not_called()
 
-    def test_worker_cannot_skip_denied_latest_run_lookup(self):
+    def test_worker_requires_a_visible_registered_parent_workflow(self):
         self.parent["status"] = "queued"
-        with (patch.object(standalone, "api", side_effect=[self.ref, ValueError("HTTP 403")]) as read,
-              patch.object(standalone, "verify") as verify, patch.object(standalone.time, "sleep") as sleep,
-              self.assertRaisesRegex(ValueError, "HTTP 403")):
-            standalone.validate(self.inputs, "40", "2")
-        self.assertEqual([call.args[0] for call in read.call_args_list], [
-            "git/ref/heads/" + self.branch,
-            f"actions/workflows/gpu-ci.yml/runs?branch={self.branch}&event=push&head_sha={self.head}&per_page=1",
-        ])
-        sleep.assert_not_called()
-        verify.assert_not_called()
+        for error in ("HTTP 403", "HTTP 404"):
+            with (self.subTest(error=error),
+                  patch.object(standalone, "api", side_effect=[self.ref, self.parent, ValueError(error)]) as read,
+                  patch.object(standalone, "verify") as verify, patch.object(standalone.time, "sleep") as sleep,
+                  self.assertRaisesRegex(ValueError, error)):
+                standalone.validate(self.inputs, "40", "2")
+            self.assertEqual([call.args[0] for call in read.call_args_list], [
+                "git/ref/heads/" + self.branch,
+                "actions/runs/40",
+                f"actions/workflows/7/runs?branch={self.branch}&event=push&head_sha={self.head}&per_page=1",
+            ])
+            sleep.assert_not_called()
+            verify.assert_not_called()
 
     def test_refuse_superseded_run_attempt_source_and_title(self):
         cases = [(self.parent, {"id": 41}), (self.parent, {"run_attempt": 3}),
                  (self.parent, {"conclusion": "cancelled", "status": "completed"}),
-                 (self.parent, {"actor": {"login": "maintainer"}}), (self.parent, {"path": "other.yml"}),
+                 (self.parent, {"actor": {"login": "maintainer"}}), (self.parent, {"path": ".github/workflows/gpu-ci.yml"}),
+                 (self.parent, {"workflow_id": None}), (self.parent, {"workflow_id": True}),
+                 (self.parent, {"workflow_id": 0}),
                  (self.ref, {"object": {"sha": self.base}}), (self.pr, {"state": "closed"}),
                  (self.pr, {"title": "changed title policy"}), (self.pr["base"], {"ref": TEST_RELEASE_BRANCH}),
                  (self.commit, {"parents": [{"sha": self.head}, {"sha": self.base}]})]
@@ -199,7 +205,7 @@ class ApprovedWorkerTest(unittest.TestCase):
             standalone.validate(self.inputs, "40", "2")
         self.assertEqual(sleep.call_count, 2)
 
-        with (patch.dict(self.listing, workflow_runs=[]), patch.object(standalone.time, "monotonic", side_effect=[0, 1, 2, 29]),
+        with (patch.dict(self.listing, workflow_runs=[]), patch.object(standalone.time, "monotonic", side_effect=[0, 1, 2, 3, 29]),
               patch.object(standalone.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, "timed out.*no matching")):
             standalone.validate(self.inputs, "40", "2")
         sleep.assert_not_called()
@@ -379,7 +385,7 @@ class ApprovedWorkerTest(unittest.TestCase):
         self.assertEqual(keys, expected)
 
         workflows = Path(__file__).resolve().parents[1]
-        caller = (workflows / "gpu-ci.yml").read_text()
+        caller = (workflows / "gpu-premerge.yml").read_text()
         self.assertIn("PROFILE_KEYS: ${{ steps.plan.outputs.profile_keys }}", caller)
         self.assertIn("steps.profiles.outcome == 'success' && steps.plan.outputs.profile_keys", caller)
         cell = caller.split("uses: ./.github/workflows/databricks-ci.yml", 1)[1].split("    with:", 1)[0]

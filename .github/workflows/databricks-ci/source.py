@@ -14,7 +14,7 @@ import time
 from urllib.parse import quote
 
 REPO = "NVIDIA/cudf-spark"
-NATIVE_WORKFLOW = ".github/workflows/gpu-ci.yml"
+NATIVE_WORKFLOW = ".github/workflows/gpu-premerge.yml"
 HERE = Path(__file__).resolve().parent
 GPU_POLICY = HERE.parents[1] / "gpu-ci-suites.json"
 RELEASE_VERSION = r"[0-9]{2}\.(?:0[1-9]|1[0-2])"

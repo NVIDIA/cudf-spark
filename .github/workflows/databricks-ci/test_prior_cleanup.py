@@ -102,6 +102,18 @@ class PriorCleanupTest(unittest.TestCase):
                         step(guard.BUILD, build_result), step(guard.REMOVAL, "success")]))
                     self.assertEqual(self.verify(), "1:2:17.3:CI_PART1")
 
+    def test_retry_after_checkout_or_revision_failure_requires_a_skipped_allocation(self):
+        for setup in ("Checkout", "Verify the selected revision"):
+            for outcome in ("failure", "timed_out"):
+                with self.subTest(setup=setup, outcome=outcome):
+                    steps = [step(setup, outcome), step(guard.BUILD, "skipped"), step("Clean up the cluster", "skipped")]
+                    self.data[self.history] = listing(job(outcome=outcome, steps=steps))
+                    self.assertEqual(self.verify(), "1:2:17.3:CI_PART1")
+                    for bad in (steps[:1], steps[:2] + [step("Clean up the cluster", "failure")]):
+                        self.data[self.history] = listing(job(outcome=outcome, steps=bad))
+                        with self.assertRaisesRegex(ValueError, "no new cluster"):
+                            self.verify()
+
     def test_passing_skipped_or_ambiguous_receipts_never_grant_retry(self):
         for outcome in ("success", "cancelled", "skipped", "timed_out", "neutral", "failure"):
             for steps in ([], [step(guard.BUILD, "failure"), step("Confirm cluster cleanup", "success")],

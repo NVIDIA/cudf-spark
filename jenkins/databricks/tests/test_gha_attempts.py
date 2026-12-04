@@ -95,7 +95,7 @@ class GhaAttemptsTest(unittest.TestCase):
                        "GITHUB_REPOSITORY": attempts.REPO, "RUNNER_TEMP": str(self.root),
                        "GITHUB_REF": COPY_REF, "GITHUB_REF_PROTECTED": "true", "GITHUB_EVENT_NAME": "push",
                        "GITHUB_ACTOR": "copy-pr-bot[bot]",
-                       "GITHUB_WORKFLOW_REF": f"{attempts.REPO}/.github/workflows/gpu-ci.yml@{COPY_REF}"}, clear=True))
+                       "GITHUB_WORKFLOW_REF": f"{attempts.REPO}/.github/workflows/gpu-premerge.yml@{COPY_REF}"}, clear=True))
         self.enter(patch.dict(sys.modules, {"requests": Mock()}))  # Legacy template imports requests.
         self.client = self.enter(patch.object(attempts.https, "workspace_api", return_value=self.api.api))
         self.enter(patch.object(attempts.https.time, "sleep"))
@@ -141,7 +141,7 @@ class GhaAttemptsTest(unittest.TestCase):
         self.assertEqual(config["cluster_name"], name)
         self.assertEqual(config["custom_tags"], {
             "CI_MANAGED_BY": "cudf-spark-gpu-ci", "CI_REPOSITORY": "NVIDIA/cudf-spark",
-            "CI_WORKFLOW": ".github/workflows/gpu-ci.yml", "CI_PROFILE": "aws2", "CI_BUILD_TAG": name,
+            "CI_WORKFLOW": ".github/workflows/gpu-premerge.yml", "CI_PROFILE": "aws2", "CI_BUILD_TAG": name,
             "ResourceClass": "SingleNode",
         })
         self.assertNotIn("ssh_public_keys", config)
@@ -505,9 +505,10 @@ class GhaAttemptsTest(unittest.TestCase):
         self.assertFalse((self.args.state_dir / "cleanup-complete").exists())
 
     def test_rejects_non_native_or_unprotected_event_before_workspace_access(self):
-        wf = f"{attempts.REPO}/.github/workflows/gpu-ci.yml@"
+        wf = f"{attempts.REPO}/.github/workflows/gpu-premerge.yml@"
         for invalid in ({"GITHUB_REPOSITORY": "example/cudf-spark"},
-                        {"GITHUB_WORKFLOW_REF": f"example/cudf-spark/.github/workflows/gpu-ci.yml@{COPY_REF}"},
+                        {"GITHUB_WORKFLOW_REF": f"example/cudf-spark/.github/workflows/gpu-premerge.yml@{COPY_REF}"},
+                        {"GITHUB_WORKFLOW_REF": f"{attempts.REPO}/.github/workflows/gpu-ci.yml@{COPY_REF}"},
                         {"GITHUB_WORKFLOW_REF": f"{attempts.REPO}/.github/workflows/other.yml@{COPY_REF}"},
                         {"GITHUB_WORKFLOW_REF": wf + "refs/heads/pull-request/53"},
                         {"GITHUB_WORKFLOW_REF": f"{attempts.REPO}/.github/workflows/databricks-ci.yml@refs/heads/main"},
