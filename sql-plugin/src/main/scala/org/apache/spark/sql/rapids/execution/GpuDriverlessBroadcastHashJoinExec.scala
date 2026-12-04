@@ -16,7 +16,11 @@
 package org.apache.spark.sql.rapids.execution
 
 import com.nvidia.spark.rapids._
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 
+import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
@@ -89,14 +93,90 @@ case class GpuDriverlessBroadcastHashJoinExec(
       stream, build, (input, openBuild) => {
         val streamIter = new CollectTimeIterator(
           NvtxRegistry.BROADCAST_JOIN_STREAM, input, streamTime)
-        val built = openBuild().next()
-        doJoin(built, streamIter, joinOptions, numOutputRows, numOutputBatches,
-          opTime, joinTime)
+        val tc = Option(TaskContext.get())
+        GpuDriverlessBroadcastHashJoinExec.runStreamBeforeBuild[SpillableColumnarBatch](
+          streamIter,
+          cb => closeOnExcept(cb)(
+            SpillableColumnarBatch(_, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)),
+          (sb: SpillableColumnarBatch) => withResource(sb) { spilled =>
+            withRetryNoSplit[ColumnarBatch](spilled.getColumnarBatch())
+          },
+          () => openBuild().next(),
+          cleanup => tc.foreach(_.addTaskCompletionListener[Unit](_ => cleanup))) {
+          (built, combinedStream) =>
+            doJoin(built, combinedStream, joinOptions, numOutputRows, numOutputBatches,
+              opTime, joinTime)
+        }
       })
   }
 }
 
 object GpuDriverlessBroadcastHashJoinExec extends Logging {
+  private final class PrefetchedStreamIterator[S <: AutoCloseable](
+      first: S,
+      tail: Iterator[ColumnarBatch],
+      unwrapFirst: S => ColumnarBatch)
+      extends Iterator[ColumnarBatch] with AutoCloseable {
+    private var pending: Option[S] = Some(first)
+
+    override def hasNext: Boolean = pending.isDefined || tail.hasNext
+
+    override def next(): ColumnarBatch = pending match {
+      case Some(spilled) =>
+        pending = None
+        unwrapFirst(spilled)
+      case None =>
+        tail.next()
+    }
+
+    override def close(): Unit = {
+      val toClose = pending
+      pending = None
+      toClose.toSeq.safeClose()
+    }
+  }
+
+  /**
+   * Pulls and spill-wraps the first streamed batch before invoking `openBuild`, allowing
+   * off-semaphore stream I/O to proceed across task slots before `openBuild` acquires
+   * `GpuSemaphore` while keeping the buffered batch spillable if `openBuild` waits on a
+   * peer build.
+   */
+  private[execution] def runStreamBeforeBuild[S <: AutoCloseable](
+      streamIter: Iterator[ColumnarBatch],
+      wrapFirst: ColumnarBatch => S,
+      unwrapFirst: S => ColumnarBatch,
+      openBuild: () => ColumnarBatch,
+      registerCleanup: (=> Unit) => Unit)(
+      runJoin: (ColumnarBatch, Iterator[ColumnarBatch]) => Iterator[ColumnarBatch])
+      : Iterator[ColumnarBatch] = {
+    var spilledFirst: Option[S] = None
+    try {
+      NvtxRegistry.FIRST_STREAM_BATCH {
+        if (streamIter.hasNext) {
+          spilledFirst = Some(wrapFirst(streamIter.next()))
+        }
+      }
+      val built = openBuild()
+      spilledFirst match {
+        case Some(first) =>
+          spilledFirst = None
+          closeOnExcept(new PrefetchedStreamIterator(first, streamIter, unwrapFirst)) {
+            combined =>
+              closeOnExcept(built) { _ =>
+                registerCleanup(combined.close())
+              }
+              runJoin(built, combined)
+          }
+        case None =>
+          runJoin(built, Iterator.empty)
+      }
+    } catch {
+      case error: Throwable =>
+        spilledFirst.toSeq.safeClose(error)
+        throw error
+    }
+  }
   /** Preserve the standard path for unsupported environments and exchange wrappers. */
   def rewrite(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
     if (!conf.isDriverlessBroadcastEnabled) {
