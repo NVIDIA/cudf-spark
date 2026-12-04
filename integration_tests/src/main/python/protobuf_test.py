@@ -1378,12 +1378,40 @@ def _read_whole_child(decoded, df):
     return df.select(decoded.getField("child").alias("child"))
 
 
-def _read_whole_struct_in_null_check(decoded, df):
+def _read_null_check_with_top(decoded, df):
     return df.select(decoded.getField("top").alias("top"),
                      decoded.isNotNull().alias("present"))
 
 
-# Each case lists the output paths of every decode in the plan.
+def _read_root_null_checks(decoded, df):
+    return df.select(decoded.isNotNull().alias("present"),
+                     decoded.isNull().alias("absent"))
+
+
+def _read_child_null_check(decoded, df):
+    return df.select(decoded.getField("child").isNotNull().alias("has_child"))
+
+
+def _read_items_size_and_null_check(decoded, df):
+    return df.select(f.size(decoded.getField("items")).alias("cnt"),
+                     decoded.getField("items").isNotNull().alias("has_items"))
+
+
+def _read_through_sub_struct_alias(decoded, df):
+    # Two references to c keep CollapseProject from folding the child projection.
+    return df.select(decoded.getField("child").alias("c")) \
+        .select(f.col("c.a"), f.col("c").isNotNull().alias("has_c"))
+
+
+def _explode_outer_elem_null_check(decoded, df):
+    # Checking nullness on the exploded struct element keeps Catalyst from rewriting
+    # explode_outer(d.items) into a single child field extraction, while reading no subfields.
+    return df.select(decoded.alias("d")) \
+        .select(f.explode_outer(f.col("d.items")).alias("it")) \
+        .select(f.col("it").isNotNull().alias("has_it"))
+
+
+# Each case lists the distinct output-path sets of all decodes in the plan.
 _field_read_cases = [
     pytest.param(_read_top_and_leaves, [["top", "child", "child.a", "items", "items.b"]],
                  id="top_and_leaves"),
@@ -1399,8 +1427,13 @@ _field_read_cases = [
     pytest.param(_aggregate_one_field, [["child", "child.a"]], id="aggregate"),
     pytest.param(_read_whole_struct, [_nested_smoke_all_paths], id="whole_struct"),
     pytest.param(_read_whole_child, [["child", "child.a", "child.b"]], id="whole_child"),
-    pytest.param(_read_whole_struct_in_null_check, [_nested_smoke_all_paths],
-                 id="whole_struct_in_null_check"),
+    pytest.param(_read_null_check_with_top, [["top"]], id="null_check_with_top"),
+    pytest.param(_read_root_null_checks, [[]], id="root_null_checks"),
+    pytest.param(_read_child_null_check, [["child"]], id="child_null_check"),
+    pytest.param(_read_items_size_and_null_check, [["items"]], id="items_size_and_null_check"),
+    pytest.param(_read_through_sub_struct_alias, [["child", "child.a"]],
+                 id="through_sub_struct_alias"),
+    pytest.param(_explode_outer_elem_null_check, [["items"]], id="explode_outer_elem_null_check"),
 ]
 
 
@@ -1418,6 +1451,123 @@ def test_from_protobuf_outputs_only_fields_read(
 
     assert_gpu_and_cpu_are_equal_collect(run_on_spark)
     _assert_gpu_output_paths(run_on_spark, decodes)
+
+
+def _build_explode_pruning_descriptor_set_bytes(spark):
+    """Repeated Item with three fields so reading two prevents Catalyst from rewriting
+    explode(items) into explode(items.field), keeping GenerateExec over the struct array."""
+    return _build_proto2_descriptor(spark, "explode_pruning.proto", [
+        _msg("Item", [
+            _field("a", 1, "INT32"),
+            _field("b", 2, "STRING"),
+            _field("c", 3, "STRING"),
+        ]),
+        _msg("Root", [
+            _field("top", 1, "INT32"),
+            _field("items", 2, "MESSAGE", label="repeated", type_name=".test.Item"),
+            _field("meta", 3, "STRING"),
+        ]),
+    ])
+
+
+def _encode_explode_pruning_rows():
+    item1 = (_encode_varint_field(1, 10) +
+             _encode_length_delimited_field(2, b"keep1") +
+             _encode_length_delimited_field(3, b"skip1"))
+    item2 = (_encode_varint_field(1, 20) +
+             _encode_length_delimited_field(2, b"keep2") +
+             _encode_length_delimited_field(3, b"skip2"))
+    row_two = (_encode_varint_field(1, 1) +
+               _encode_length_delimited_field(2, item1) +
+               _encode_length_delimited_field(2, item2) +
+               _encode_length_delimited_field(3, b"m1"))
+    row_empty = _encode_varint_field(1, 2) + _encode_length_delimited_field(3, b"m2")
+    return [(0, row_two), (1, row_empty), (2, None)]
+
+
+@pytest.mark.parametrize("gen_fn,has_filter", [
+    pytest.param("explode", True, id="explode"),
+    pytest.param("explode_outer", False, id="explode_outer"),
+    pytest.param("posexplode", True, id="posexplode"),
+    pytest.param("posexplode_outer", False, id="posexplode_outer"),
+])
+@ignore_order(local=True)
+def test_from_protobuf_explode_prunes_unread_item_fields(
+        local_tmp_path, from_protobuf_fn, gen_fn, has_filter):
+    desc = _setup_protobuf_desc(
+        local_tmp_path, "explode_pruning.desc", _build_explode_pruning_descriptor_set_bytes)
+    rows = _encode_explode_pruning_rows()
+
+    def run_on_spark(spark):
+        df = _one_partition_df(spark, rows)
+        decoded = _decode(from_protobuf_fn, desc, "Root")
+        with_struct = df.select("idx", decoded.alias("d"))
+        if gen_fn == "explode":
+            exploded = with_struct.select("idx", f.explode(f.col("d.items")).alias("it"))
+            return exploded.select("idx", f.col("it.a"), f.col("it.b"))
+        if gen_fn == "explode_outer":
+            exploded = with_struct.select("idx", f.explode_outer(f.col("d.items")).alias("it"))
+            return exploded.select("idx", f.col("it.a"), f.col("it.b"))
+        if gen_fn == "posexplode":
+            exploded = with_struct.select("idx", f.posexplode(f.col("d.items")).alias("pos", "it"))
+            return exploded.select("idx", "pos", f.col("it.a"), f.col("it.b"))
+        exploded = with_struct.select(
+            "idx", f.posexplode_outer(f.col("d.items")).alias("pos", "it"))
+        return exploded.select("idx", "pos", f.col("it.a"), f.col("it.b"))
+
+    assert_gpu_and_cpu_are_equal_collect(run_on_spark)
+    expected = ([["items"], ["items", "items.a", "items.b"]]
+                if has_filter else [["items", "items.a", "items.b"]])
+    _assert_gpu_output_paths(run_on_spark, expected)
+
+
+@ignore_order(local=True)
+def test_from_protobuf_null_check_and_size_validate_malformed_rows(
+        local_tmp_path, from_protobuf_fn):
+    """Hidden fields must still be validated in PERMISSIVE mode when only nullness or array
+    size is checked (including missing required fields inside repeated child messages)."""
+    desc = _setup_protobuf_desc(
+        local_tmp_path, "repeated_required_null_size.desc",
+        lambda spark: _build_proto2_descriptor(spark, "repeated_required_null_size.proto", [
+            _msg("ReqItem", [
+                _field("req_id", 1, "INT32", label="required"),
+                _field("opt_s", 2, "STRING"),
+            ]),
+            _msg("Root", [
+                _field("top", 1, "INT32"),
+                _field("items", 2, "MESSAGE", label="repeated", type_name=".test.ReqItem"),
+            ]),
+        ]))
+    good_item = _encode_varint_field(1, 7) + _encode_length_delimited_field(2, b"ok")
+    missing_req_item = _encode_length_delimited_field(2, b"no_req")
+    valid_row = (_encode_varint_field(1, 1) +
+                 _encode_length_delimited_field(2, good_item) * 2)
+    empty_row = _encode_varint_field(1, 2)
+    malformed_req_row = (_encode_varint_field(1, 3) +
+                         _encode_length_delimited_field(2, missing_req_item))
+    malformed_wire_row = bytes([0x08, 0x80])
+    rows = [(0, valid_row), (1, empty_row), (2, malformed_req_row),
+            (3, malformed_wire_row), (4, None)]
+
+    def run_root_null(spark):
+        df = _one_partition_df(spark, rows)
+        decoded = _decode(from_protobuf_fn, desc, "Root", {"mode": "PERMISSIVE"})
+        return df.select("idx", decoded.isNotNull().alias("present"),
+                         decoded.isNull().alias("absent"))
+
+    assert_gpu_and_cpu_are_equal_collect(run_root_null)
+    _assert_gpu_output_paths(run_root_null, [[]])
+
+    def run_items_size(spark):
+        df = _one_partition_df(spark, rows)
+        decoded = _decode(from_protobuf_fn, desc, "Root", {"mode": "PERMISSIVE"})
+        return df.select("idx", f.size(decoded.getField("items")).alias("cnt"),
+                         decoded.getField("items").isNotNull().alias("has_items"))
+
+    assert_gpu_and_cpu_are_equal_collect(run_items_size)
+    # Non-nullable required req_id stays visible under visible parent items, while opt_s stays
+    # hidden.
+    _assert_gpu_output_paths(run_items_size, [["items", "items.req_id"]])
 
 
 @pytest.mark.parametrize("api", ["descriptor_file", "binary_descriptor_set"], ids=idfn)

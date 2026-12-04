@@ -20,11 +20,12 @@ import scala.annotation.tailrec
 
 import com.nvidia.spark.rapids.{RapidsMeta, SparkPlanMeta}
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, ElementAt, Expression,
-  ExprId, GetArrayItem, GetArrayStructFields, GetStructField, NamedExpression}
-import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SortExec, SparkPlan}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, ElementAt, Explode,
+  Expression, ExprId, GetArrayItem, GetArrayStructFields, GetStructField, IsNotNull, IsNull,
+  PosExplode, Size}
+import org.apache.spark.sql.execution.{FilterExec, GenerateExec, ProjectExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
-import org.apache.spark.sql.types.{ArrayType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, StructType}
 
 /** The fields of a decoded protobuf struct that a query reads. */
 sealed trait FieldReads {
@@ -58,16 +59,21 @@ object FieldReads {
 
   val Unread: FieldReads = Fields(Map.empty)
 
-  def path(names: Seq[String]): FieldReads =
-    names.foldRight[FieldReads](All)((name, reads) => Fields(Map(name -> reads)))
+  def path(names: Seq[String]): FieldReads = pathTo(names, All)
+
+  def pathTo(names: Seq[String], leaf: FieldReads): FieldReads =
+    names.foldRight(leaf)((name, reads) => Fields(Map(name -> reads)))
+
+  private type SourceLookup = Expression => Option[Seq[String]]
 
   /**
    * The fields read from the struct that `isDecode` matches, by the plan that evaluates the
    * expression of `meta` and by the plans above it that receive the struct.
    *
-   * Reads are traced through struct field and array element accesses in projections, filters,
-   * sorts and aggregates. Any other use of the struct, a plan of another kind receiving it, or
-   * the struct reaching the query output reads it as a whole.
+   * Reads are traced through struct field, array element, null-check, array-size, and explode
+   * accesses in projections, filters, generates, sorts and aggregates. Any other use of a tracked
+   * value, a plan of another kind receiving it, or the value reaching the query output reads that
+   * carried subtree as a whole.
    */
   def analyze(meta: RapidsMeta[_, _, _], isDecode: Expression => Boolean): FieldReads =
     planMetaOf(meta).map(pm => analyzePlans(planChain(pm), isDecode)).getOrElse(All)
@@ -77,48 +83,137 @@ object FieldReads {
    * `isDecode` up to the root of the plan tree.
    */
   def analyzePlans(plans: Seq[SparkPlan], isDecode: Expression => Boolean): FieldReads =
-    if (plans.isEmpty) All else trace(plans.toList, isDecode, Unread, matched = false)
+    if (plans.isEmpty) {
+      All
+    } else {
+      val initialSource: SourceLookup = expr => if (isDecode(expr)) Some(Seq.empty) else None
+      trace(plans.toList, initialSource, Map.empty, Unread, matched = false)
+    }
 
   @tailrec
   private def trace(
       plans: List[SparkPlan],
-      isSource: Expression => Boolean,
+      sourcePath: SourceLookup,
+      carriedIn: Map[ExprId, Seq[String]],
       reads: FieldReads,
       matched: Boolean): FieldReads = plans match {
-    // The struct is part of the query output.
-    case Nil => All
+    // Carried values reach the query output, so each carried subtree is read as a whole.
+    case Nil => readAllCarried(carriedIn, reads)
     case plan :: rest =>
-      expressionsOf(plan) match {
-        case None => All
-        case Some(exprs) =>
-          // Project aliases and pass-through references carry the struct to the next plan.
-          val (carriers, uses) = plan match {
-            case _: ProjectExec => exprs.partition {
-              case Alias(child, _) => isSource(child)
-              case attr: Attribute => isSource(attr)
-              case _ => false
-            }
-            case _ => (Seq.empty, exprs)
-          }
-          val allReads = uses.foldLeft(reads)((r, expr) => r.merge(readsIn(expr, isSource)))
-          val carried: Set[ExprId] = plan match {
-            case _: ProjectExec => carriers.collect { case n: NamedExpression => n.exprId }.toSet
-            case _ => plan.output.filter(isSource).map(_.exprId).toSet
-          }
-          val found = matched || allReads != Unread || carried.nonEmpty
+      stepPlan(plan, sourcePath, carriedIn, reads) match {
+        case None =>
+          if (matched) readAllCarried(carriedIn, reads) else All
+        case Some((nextReads, hit, nextCarried)) =>
+          val found = matched || hit || nextCarried.nonEmpty
           if (!found) {
             // Never hide fields when the decode expression was not found in its own plan.
             All
-          } else if (allReads == All || carried.isEmpty) {
-            allReads
+          } else if (nextReads == All || nextCarried.isEmpty) {
+            nextReads
           } else {
-            val isCarried: Expression => Boolean = {
-              case attr: Attribute => carried.contains(attr.exprId)
-              case _ => false
+            val nextSource: SourceLookup = {
+              case attr: Attribute => nextCarried.get(attr.exprId)
+              case _ => None
             }
-            trace(rest, isCarried, allReads, matched = true)
+            trace(rest, nextSource, nextCarried, nextReads, matched = true)
           }
       }
+  }
+
+  private def readAllCarried(
+      carried: Map[ExprId, Seq[String]],
+      reads: FieldReads): FieldReads =
+    carried.values.foldLeft(reads)((r, prefix) => r.merge(path(prefix)))
+
+  private def stepPlan(
+      plan: SparkPlan,
+      sourcePath: SourceLookup,
+      carriedIn: Map[ExprId, Seq[String]],
+      reads: FieldReads): Option[(FieldReads, Boolean, Map[ExprId, Seq[String]])] = plan match {
+    case p: ProjectExec =>
+      Some(p.projectList.foldLeft((reads, false, Map.empty[ExprId, Seq[String]])) {
+        case ((accReads, accHit, accCarried), expr) =>
+          carryCandidate(expr, sourcePath) match {
+            case Some((exprId, fullPath, indices)) =>
+              val nextReads = mergeIndexReads(
+                accReads.merge(pathTo(fullPath, Unread)), indices, sourcePath)
+              (nextReads, true, accCarried.updated(exprId, fullPath))
+            case None =>
+              readsIn(expr, sourcePath) match {
+                case Some(r) => (accReads.merge(r), true, accCarried)
+                case None => (accReads, accHit, accCarried)
+              }
+          }
+      })
+
+    case g: GenerateExec =>
+      val passthrough = g.requiredChildOutput.flatMap(a =>
+        carriedIn.get(a.exprId).map(a.exprId -> _)).toMap
+      val (genReads, genHit, genCarried) = explodedArrayTarget(g)
+        .flatMap { case (genChild, elemAttr) =>
+          accessPath(genChild, sourcePath).map { case (fullPath, indices) =>
+            val nextReads = mergeIndexReads(
+              reads.merge(pathTo(fullPath, Unread)), indices, sourcePath)
+            val elemCarried = if (hasStruct(elemAttr.dataType)) {
+              Map(elemAttr.exprId -> fullPath)
+            } else {
+              Map.empty[ExprId, Seq[String]]
+            }
+            (nextReads, true, elemCarried)
+          }
+        }
+        .getOrElse {
+          readsIn(g.generator, sourcePath) match {
+            case Some(r) => (reads.merge(r), true, Map.empty[ExprId, Seq[String]])
+            case None => (reads, false, Map.empty[ExprId, Seq[String]])
+          }
+        }
+      Some((genReads, genHit, passthrough ++ genCarried))
+
+    case f: FilterExec =>
+      val (nextReads, hit) = mergeExprReads(reads, Seq(f.condition), sourcePath)
+      val nextCarried = f.output.flatMap(a => carriedIn.get(a.exprId).map(a.exprId -> _)).toMap
+      Some((nextReads, hit, nextCarried))
+
+    case s: SortExec =>
+      val (nextReads, hit) = mergeExprReads(reads, s.sortOrder, sourcePath)
+      val nextCarried = s.output.flatMap(a => carriedIn.get(a.exprId).map(a.exprId -> _)).toMap
+      Some((nextReads, hit, nextCarried))
+
+    case a: BaseAggregateExec =>
+      val exprs = a.groupingExpressions ++ a.aggregateExpressions ++ a.resultExpressions
+      val (nextReads, hit) = mergeExprReads(reads, exprs, sourcePath)
+      Some((nextReads, hit, Map.empty))
+
+    case _ => None
+  }
+
+  private def carryCandidate(
+      expr: Expression,
+      sourcePath: SourceLookup): Option[(ExprId, Seq[String], Seq[Expression])] = expr match {
+    case a @ Alias(child, _) if hasStruct(child.dataType) =>
+      accessPath(child, sourcePath).map { case (names, indices) => (a.exprId, names, indices) }
+    case attr: Attribute if hasStruct(attr.dataType) =>
+      sourcePath(attr).map(names => (attr.exprId, names, Seq.empty))
+    case _ => None
+  }
+
+  private def explodedArrayTarget(g: GenerateExec): Option[(Expression, Attribute)] =
+    g.generator match {
+      case e: Explode
+          if e.child.dataType.isInstanceOf[ArrayType] && g.generatorOutput.size == 1 =>
+        Some((e.child, g.generatorOutput.head))
+      case p: PosExplode
+          if p.child.dataType.isInstanceOf[ArrayType] && g.generatorOutput.size == 2 =>
+        Some((p.child, g.generatorOutput(1)))
+      case _ => None
+    }
+
+  @tailrec
+  private def hasStruct(dt: DataType): Boolean = dt match {
+    case _: StructType => true
+    case ArrayType(elemType, _) => hasStruct(elemType)
+    case _ => false
   }
 
   @tailrec
@@ -140,50 +235,86 @@ object FieldReads {
       case None => None
     }
 
-  private def expressionsOf(plan: SparkPlan): Option[Seq[Expression]] = plan match {
-    case p: ProjectExec => Some(p.projectList)
-    case f: FilterExec => Some(Seq(f.condition))
-    case s: SortExec => Some(s.sortOrder)
-    case a: BaseAggregateExec =>
-      Some(a.groupingExpressions ++ a.aggregateExpressions ++ a.resultExpressions)
-    case _ => None
-  }
-
-  private def readsIn(expr: Expression, isSource: Expression => Boolean): FieldReads =
-    accessPath(expr, isSource) match {
-      case Some((names, indices)) =>
-        indices.foldLeft(path(names))((r, index) => r.merge(readsIn(index, isSource)))
-      case None =>
-        expr.children.foldLeft(Unread)((r, child) => r.merge(readsIn(child, isSource)))
+  private def mergeExprReads(
+      base: FieldReads,
+      exprs: Seq[Expression],
+      sourcePath: SourceLookup): (FieldReads, Boolean) =
+    exprs.foldLeft((base, false)) { case ((accReads, accHit), expr) =>
+      readsIn(expr, sourcePath) match {
+        case Some(r) => (accReads.merge(r), true)
+        case None => (accReads, accHit)
+      }
     }
 
+  private def mergeIndexReads(
+      base: FieldReads,
+      indices: Seq[Expression],
+      sourcePath: SourceLookup): FieldReads =
+    indices.foldLeft(base) { (r, index) =>
+      readsIn(index, sourcePath).map(r.merge).getOrElse(r)
+    }
+
+  private def shallowReadsIn(
+      target: Expression,
+      sourcePath: SourceLookup): Option[FieldReads] =
+    if (hasStruct(target.dataType)) {
+      accessPath(target, sourcePath).map { case (names, indices) =>
+        mergeIndexReads(pathTo(names, Unread), indices, sourcePath)
+      }
+    } else {
+      None
+    }
+
+  private def readsInChildren(expr: Expression, sourcePath: SourceLookup): Option[FieldReads] = {
+    val (reads, hit) = mergeExprReads(Unread, expr.children, sourcePath)
+    if (hit) Some(reads) else None
+  }
+
+  private def readsIn(expr: Expression, sourcePath: SourceLookup): Option[FieldReads] = expr match {
+    case IsNull(child) =>
+      shallowReadsIn(child, sourcePath).orElse(readsInChildren(expr, sourcePath))
+    case IsNotNull(child) =>
+      shallowReadsIn(child, sourcePath).orElse(readsInChildren(expr, sourcePath))
+    case s: Size if s.child.dataType.isInstanceOf[ArrayType] =>
+      shallowReadsIn(s.child, sourcePath).orElse(readsInChildren(expr, sourcePath))
+    case _ =>
+      accessPath(expr, sourcePath) match {
+        case Some((names, indices)) =>
+          Some(mergeIndexReads(path(names), indices, sourcePath))
+        case None =>
+          readsInChildren(expr, sourcePath)
+      }
+  }
+
   /**
-   * The field names that `expr` reads from a source through field and element accesses, with
-   * the index expressions of those accesses, or None when `expr` is not such an access.
+   * The field names that `expr` reads from a tracked source through field and element accesses,
+   * with the index expressions of those accesses, or None when `expr` is not such an access.
    */
   private def accessPath(
       expr: Expression,
-      isSource: Expression => Boolean): Option[(Seq[String], Seq[Expression])] = expr match {
-    case _ if isSource(expr) => Some((Seq.empty, Seq.empty))
-    case g: GetStructField =>
-      accessPath(g.child, isSource).map { case (names, indices) =>
-        (names :+ g.child.dataType.asInstanceOf[StructType](g.ordinal).name, indices)
+      sourcePath: SourceLookup): Option[(Seq[String], Seq[Expression])] =
+    sourcePath(expr).map(prefix => (prefix, Seq.empty)).orElse {
+      expr match {
+        case g: GetStructField =>
+          accessPath(g.child, sourcePath).map { case (names, indices) =>
+            (names :+ g.child.dataType.asInstanceOf[StructType](g.ordinal).name, indices)
+          }
+        case g: GetArrayStructFields =>
+          accessPath(g.child, sourcePath).map { case (names, indices) =>
+            val elementStruct = g.child.dataType.asInstanceOf[ArrayType].elementType
+              .asInstanceOf[StructType]
+            (names :+ elementStruct(g.ordinal).name, indices)
+          }
+        // An array element has the fields of the array's element type.
+        case g: GetArrayItem =>
+          accessPath(g.child, sourcePath).map { case (names, indices) =>
+            (names, indices :+ g.ordinal)
+          }
+        case e: ElementAt if e.left.dataType.isInstanceOf[ArrayType] =>
+          accessPath(e.left, sourcePath).map { case (names, indices) =>
+            (names, indices :+ e.right)
+          }
+        case _ => None
       }
-    case g: GetArrayStructFields =>
-      accessPath(g.child, isSource).map { case (names, indices) =>
-        val elementStruct = g.child.dataType.asInstanceOf[ArrayType].elementType
-          .asInstanceOf[StructType]
-        (names :+ elementStruct(g.ordinal).name, indices)
-      }
-    // An array element has the fields of the array's element type.
-    case g: GetArrayItem =>
-      accessPath(g.child, isSource).map { case (names, indices) =>
-        (names, indices :+ g.ordinal)
-      }
-    case e: ElementAt if e.left.dataType.isInstanceOf[ArrayType] =>
-      accessPath(e.left, isSource).map { case (names, indices) =>
-        (names, indices :+ e.right)
-      }
-    case _ => None
-  }
+    }
 }
