@@ -22,10 +22,13 @@ import scala.util.{Failure, Success, Try}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.iceberg.{IcebergEncryptionSupport, IcebergFormatVersionSupport, ShimUtils}
 import com.nvidia.spark.rapids.parquet.GpuParquetScan
+import com.nvidia.spark.rapids.perf.{ExecutionEndCallbacks, PlanKey, RegistersForExecution,
+  ScanContext, ScanHistoryKey, ScanSplitHeuristic, SplitTotals}
 import org.apache.iceberg.{MetadataColumns, ScanTaskGroup}
 import org.apache.iceberg.spark.GpuSparkReadConf
 import org.apache.iceberg.types.Types
 
+import org.apache.spark.SparkContext
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Batch, Scan, Statistics, SupportsReportStatistics}
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream
@@ -36,7 +39,7 @@ import org.apache.spark.sql.types.StructType
 abstract class GpuSparkScan(val cpuScan: Scan,
     val rapidsConf: RapidsConf,
     val queryUsesInputFile: Boolean,
-) extends GpuScan with SupportsReportStatistics {
+) extends GpuScan with SupportsReportStatistics with RegistersForExecution {
   private val readConf: GpuSparkReadConf = new GpuSparkReadConf(
     GpuSparkScanAccess.readConf(cpuScan))
 
@@ -69,6 +72,43 @@ abstract class GpuSparkScan(val cpuScan: Scan,
 
   override def toBatch: Batch = {
     new GpuSparkBatch(GpuSparkScanAccess.toBatch(cpuScan), this)
+  }
+
+  /** History key at this planning (runtime filters can change it); None when history is off. */
+  def historyKey(): Option[PlanKey] = ScanSplitHeuristic.historyKey {
+    // History sizes only batch query scans (see GpuSparkBatch.sizable); read their runtime
+    // filters, and no other scan's.
+    val runtimeFilters =
+      if (GpuSparkScanAccess.isBatchQueryScan(cpuScan)) {
+        Option(GpuSparkScanAccess.runtimeFilterExpressions(cpuScan))
+          .map(_.asScala.toSeq).getOrElse(Seq.empty)
+      } else {
+        Seq.empty
+      }
+    val table = GpuSparkScanAccess.table(cpuScan)
+    IcebergPlanKey.of(table.name(), table.uuid().toString, readSchema(),
+      GpuSparkScanAccess.filterExpressions(cpuScan).asScala.toSeq, runtimeFilters)
+  }
+
+  /** Bytes of the splits read; None when history is off. */
+  @transient lazy val splitTotals: Option[SplitTotals] =
+    if (ScanSplitHeuristic.instance.isEnabled) {
+      Some(SplitTotals.create(SparkContext.getOrCreate()))
+    } else {
+      None
+    }
+
+  /** What to record if this scan runs: its newest planning, since runtime filters re-plan it. */
+  @transient @volatile private var planned: Option[ScanContext] = None
+
+  /** Notes a planning; the scan's exec queues the newest for recording when it runs. */
+  def notePlanning(plannedSplits: Int, listedBytes: => Long, key: Option[PlanKey]): Unit =
+    for (totals <- splitTotals; scanKey <- key; sized <- ScanHistoryKey.of(scanKey, listedBytes)) {
+      planned = Some(ScanContext.forObservation(sized, plannedSplits, () => totals.drain()))
+    }
+
+  override def registerForExecution(sc: SparkContext): Unit = planned.foreach { ctx =>
+    ScanSplitHeuristic.instance.register(ExecutionEndCallbacks.currentExecutionId(sc), ctx)
   }
 
   override def toMicroBatchStream(checkpointLocation: String): MicroBatchStream =
