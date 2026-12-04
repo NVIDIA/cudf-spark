@@ -234,6 +234,57 @@ class DatabricksGateTest(unittest.TestCase):
             with patch.dict(select["steps"][-1], conclusion="skipped"), self.assertRaisesRegex(ValueError, "skipped"):
                 self.cell()
 
+    def test_late_legacy_registration_keeps_completed_selection_and_rechecks_its_latest_attempt(self):
+        selection, cell = self.cell_jobs()
+        self.run.update(run_number=9, run_started_at="2026-12-03T00:00:00Z")
+        self.receipt["completed_at"] = "2026-12-03T01:00:00Z"
+        self.jobs.append(self.receipt)
+        original = dict(self.run)
+        original_jobs = [r.copy() for r in self.jobs]
+        cancelled = dict(original, id=49, run_number=8, conclusion="cancelled")
+        late = dict(original, id=51, run_number=10, created_at="2026-12-03T01:00:01Z",
+                    status="in_progress", conclusion=None)
+        self.runs = [cancelled, self.run, late]
+
+        def get(path, *, timeout):
+            if path == "actions/runs/50/attempts/1":
+                return original
+            if path == "actions/runs/50/attempts/1/jobs?per_page=100":
+                return dict(total_count=len(original_jobs), jobs=original_jobs)
+            if path == "actions/runs/51":
+                return late
+            if path == "actions/runs/51/attempts/1/jobs?per_page=100":
+                rows = [dict(r, run_id=51) for r in original_jobs]
+                rows[1] = dict(rows[1], conclusion="failure", steps=[dict(cell["steps"][1], conclusion="failure")])
+                return dict(total_count=len(rows), jobs=rows)
+            return self.get(path, timeout=timeout)
+
+        group = "db-17.3-part1"
+        with patch.object(db_result, "api", side_effect=get):
+            self.finalize(group)
+            self.assertEqual(self.waits, [])
+            self.assertEqual(sum("workflows/29/runs?" in req for req in self.requests), 1)
+            with patch.dict(late, run_number=11):
+                with self.assertRaisesRegex(ValueError, "runs/51/job/62"):
+                    self.finalize(group)  # Unknown intervening registration.
+                other_parent = dict(late, id=52, run_number=10, display_title="Databricks for GPU 41")
+                with patch.object(self, "runs", [*self.runs, other_parent]):
+                    self.finalize(group)
+            with patch.dict(original_jobs[-1], head_sha=self.sha), self.assertRaisesRegex(ValueError, "Historical"):
+                self.finalize(group)
+            with self.assertRaisesRegex(ValueError, "Unexpected Databricks selection"):
+                self.finalize("db-17.3-part2")
+            for registered in ("2026-12-03T00:59:59Z", original_jobs[-1]["completed_at"]):
+                with (self.subTest(registered=registered), patch.dict(late, created_at=registered),
+                      self.assertRaisesRegex(ValueError, "runs/51/job/62: Build and test on Databricks: failure")):
+                    self.finalize(group)
+            # A failed manual retry of the completed controller must supersede its first pass.
+            self.run.update(run_attempt=2, run_started_at="2026-12-03T02:00:00Z", conclusion="failure")
+            self.jobs = [dict(cell, run_attempt=2, conclusion="failure",
+                              steps=[dict(cell["steps"][1], conclusion="failure")])]
+            with self.assertRaisesRegex(ValueError, "runs/50/job/62: Build and test on Databricks: failure"):
+                self.finalize(group)
+
     def owned_registrations(self, listings, *, election="success"):
         """Model independent visibility of an elected owner and a later registration."""
         self.workflow_blob = "f" * 40

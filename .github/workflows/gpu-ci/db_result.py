@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "databricks-ci"))
 from copied import confirm
-from job_receipts import NotVisible, attempt_jobs, passed
+from job_receipts import NotVisible, _timestamp, attempt_jobs, passed
 from source import REPO, api, check
 
 WORKFLOW = ".github/workflows/databricks-ci.yml"
@@ -38,8 +38,8 @@ def controller(run, parent, workflow):
     return run
 
 
-def find_controller(parent, workflow, query, get, owned, *, before=None):
-    """Use the first registration for owned workflows and the last replacement only for known legacy workflows."""
+def find_controller(parent, workflow, query, get, owned, finished_before, *, before=None):
+    """Use the elected controller, or the legacy replacement whose verified result preceded the next registration."""
     path = f"actions/workflows/{workflow}/runs?{query}"
     page = get(path)
     count, runs = page["total_count"], list(page["workflow_runs"])
@@ -62,7 +62,13 @@ def find_controller(parent, workflow, query, get, owned, *, before=None):
             return None
     if protocols == {True}:
         return matches[0]["id"]  # The owner must also have executed its protected ownership step.
-    for earlier in matches[:-1]:
+    visible = {r.get("run_number") for r in runs}
+    for earlier, later in zip(matches, matches[1:]):
+        # An unaccounted-for registration could have overlapped the completed run.
+        first, last = earlier["run_number"], later["run_number"]
+        complete = last - first <= count and all(n in visible for n in range(first + 1, last))
+        if complete and finished_before(earlier, later):
+            return earlier["id"]
         if earlier["status"] != "completed" and earlier["conclusion"] is None:
             return None  # Give a superseded controller time to finish cancellation.
         check(earlier["status"] == "completed" and earlier["conclusion"] in ("cancelled", "success"),
@@ -256,6 +262,58 @@ def wait_for_result(parent, merge, policy, branch, *, cell=None, finalize=None, 
     query = urlencode(dict(event="workflow_run", branch="main", per_page=100,
                            created=f"{start.isoformat()}..{end.isoformat()}"))
     discovery = deadline if admit is not None else time.monotonic() + 5 * 60
+    revision = f"{merge} policy {policy} target {branch}"
+    marker = f"Databricks result {revision}"
+    sealed = set()
+
+    def finished_before(run, later):
+        """A completed legacy result keeps its controller ID across late deliveries and manual attempts."""
+        if (run["status"] != "completed" or run["conclusion"] != "success") and run["run_attempt"] == 1:
+            return False
+        if run["head_sha"] != later["head_sha"] or not later.get("created_at"):
+            return False
+        cutoff = _timestamp(later, "created_at")
+        candidate = run
+        for number in range(run["run_attempt"], max(0, run["run_attempt"] - 32), -1):
+            if number != run["run_attempt"]:
+                candidate = controller(get(f"actions/runs/{run['id']}/attempts/{number}"), parent, wf["id"])
+                check((candidate["id"], candidate["run_attempt"], candidate["head_sha"]) ==
+                      (run["id"], number, run["head_sha"]), "Mismatched historical Databricks attempt")
+            started = _timestamp(candidate, "run_started_at")
+            if started == cutoff:
+                return False
+            if started < cutoff:
+                break
+        else:
+            return False
+        if (candidate["status"], candidate["conclusion"]) != ("completed", "success"):
+            return False
+        # This protected aggregate verifies the exact selection and all of its executed cells.
+        @lru_cache(maxsize=32)
+        def jobs(n, name=None):
+            return attempt_jobs(run["id"], n, api, deadline=read_deadline, name=name, head_sha=run["head_sha"])
+
+        rows = jobs(number)
+        results = [r for r in rows if r["name"].startswith("Databricks result ")]
+        check(len(results) == 1, f"Ambiguous historical Databricks result in run {run['id']} attempt {number}")
+        result = results[0]
+        completed = _timestamp(result, "completed_at")
+        check(started <= completed, "Databricks result completed before its attempt started")
+        if completed >= cutoff:
+            return False
+        check(result["name"] == marker and result["head_sha"] == run["head_sha"] and result["run_attempt"] == number,
+              f"Historical Databricks result did not confirm {revision} in run {run['id']} attempt {number}")
+        passed(result, marker)
+        required_step(result, "Confirm Databricks receipts")
+        expected = finalize if finalize is not None else matrix_groups(os.environ["DB_MATRIX"])
+        for group in expected or [None]:
+            checked = selected_cell(candidate, group, revision, jobs, False, expected)
+            if checked is not None:
+                workload_receipt(checked, report_cleanup=False)
+        if run["id"] not in sealed:
+            print(f"Databricks run {run['id']} confirmed {revision} before later registration {later['id']}", flush=True)
+            sealed.add(run["id"])
+        return True
 
     def discover(until, before=None):
         """After a proven duplicate, only an earlier protected registration can be the owner."""
@@ -265,7 +323,7 @@ def wait_for_result(parent, merge, policy, branch, *, cell=None, finalize=None, 
         read_deadline = min(deadline, until)
         try:
             while True:
-                candidate = find_controller(parent, wf["id"], query, get, owned, before=before)
+                candidate = find_controller(parent, wf["id"], query, get, owned, finished_before, before=before)
                 if candidate is not None:
                     return candidate
                 check(time.monotonic() + pause < read_deadline,
@@ -280,8 +338,6 @@ def wait_for_result(parent, merge, policy, branch, *, cell=None, finalize=None, 
     owner_deadline = None
     last_id, last_number = None, 0
     delay = 10
-    revision = f"{merge} policy {policy} target {branch}"
-    marker = f"Databricks result {revision}"
     last_link = None
     last_attempt, terminal_reads = None, 0
 
@@ -297,11 +353,13 @@ def wait_for_result(parent, merge, policy, branch, *, cell=None, finalize=None, 
 
     def latest_id(cancelled):
         """A cancelled controller or cell can appear just before its replacement registration."""
+        if run_id in sealed:
+            return run_id  # The latest attempt of this proven owner is still re-read before returning.
         for pause in ((0, 4, 12) if cancelled else (0,)):
             check(time.monotonic() + pause < deadline, f"Timed out checking replacement for Databricks run {run_id}")
             if pause:
                 time.sleep(pause)
-            newest = find_controller(parent, wf["id"], query, get, owned)
+            newest = find_controller(parent, wf["id"], query, get, owned, finished_before)
             if newest is not None and newest != run_id:
                 break
         return newest
@@ -313,7 +371,8 @@ def wait_for_result(parent, merge, policy, branch, *, cell=None, finalize=None, 
         check(run["id"] == run_id, f"Unexpected Databricks run at {url}")
         uses_election = owned(run["head_sha"])
         if not uses_election and last_id != run_id:
-            check(run["run_number"] > last_number, f"Databricks lookup moved back to an older controller: {url}")
+            check(run["run_number"] > last_number or run_id in sealed,
+                  f"Databricks lookup moved back to an unverified older controller: {url}")
             link(f"Databricks workflow run {run_id}", url)
             last_id, last_number = run_id, run["run_number"]
         attempt = run["run_attempt"]
@@ -391,7 +450,7 @@ def wait_for_result(parent, merge, policy, branch, *, cell=None, finalize=None, 
                 required_step(rows[0], "Confirm Databricks receipts")
         except NotVisible as exc:
             if uses_election and last_id is None:
-                earlier = find_controller(parent, wf["id"], query, get, owned, before=run["run_number"])
+                earlier = find_controller(parent, wf["id"], query, get, owned, finished_before, before=run["run_number"])
                 if earlier is not None:
                     run_id = earlier
                     continue
