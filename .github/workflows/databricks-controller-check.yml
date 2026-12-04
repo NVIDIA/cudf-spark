@@ -4,20 +4,23 @@
 name: Databricks controller checks
 on:
   pull_request:
-    paths:
-      - '.github/copy-pr-bot.yaml'
-      - '.github/workflows/databricks*.yml'
-      - '.github/workflows/databricks-ci/**'
-      - '.github/workflows/gpu-ci*.yml'
-      - '.github/workflows/gpu-ci/**'
-      - '.github/gpu-ci-suites.json'
-      - 'jenkins/databricks/**'
+    paths-ignore:
+      - '**/*.md'
+      - '**/*.rst'
+      - '**/*.adoc'
+      - '**/*.png'
+      - '**/*.jpg'
+      - '**/*.jpeg'
+      - '**/*.gif'
+      - '**/*.webp'
+      - '**/*.svg'
 
 permissions: {contents: read}
 
 jobs:
   replay:
     name: Validate Databricks trigger and results
+    if: "!contains(github.event.pull_request.title, '[skip ci]')"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
