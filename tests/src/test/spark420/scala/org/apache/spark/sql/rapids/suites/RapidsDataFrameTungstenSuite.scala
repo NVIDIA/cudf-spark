@@ -33,7 +33,16 @@ class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQL
     super.test(testName, testTags: _*) {
       ExecutionPlanCaptureCallback.startCapture()
       try {
-        testFun
+        if (testName == "access only some column of the all of columns") {
+          // Dataset.map builds the cache input using a CPU Scala closure. The result
+          // query must still use the GPU filter asserted below.
+          val key = "spark.rapids.sql.test.allowedNonGpu"
+          withSQLConf(key -> s"${spark.conf.get(key)},MapElementsExec") {
+            testFun
+          }
+        } else {
+          testFun
+        }
         val plans = ExecutionPlanCaptureCallback.getResultsWithTimeout()
         val plan = plans.lastOption.getOrElse(fail(s"No executed query captured in $testName"))
         val planHelper = ShimLoaderTemp.newAdaptiveSparkPlanHelperShim()
