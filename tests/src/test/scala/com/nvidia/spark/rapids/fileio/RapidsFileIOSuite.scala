@@ -22,6 +22,8 @@ import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.util.{List => JList, Map => JMap, OptionalLong}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import scala.collection.JavaConverters._
 import scala.reflect.ClassTag
@@ -411,7 +413,8 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
           s"$readerType hybrid=$hybrid")
       }
 
-      // 2) Hybrid scan on local file: URI without .crc must not bypass custom FileIO via KvikIO.
+      // 2) Hybrid scan on local file: URI without .crc must not bypass custom FileIO (including a
+      // HadoopFileIO subclass) via KvikIO.
       for (readerType <- Seq("PERFILE", "MULTITHREADED")) {
         val markerDir = new File(root, s"local-hybrid-$readerType")
         Files.createDirectories(markerDir.toPath)
@@ -427,7 +430,56 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
         assert(new File(markerDir, "footer-read").isFile, readerType)
         assert(new File(markerDir, "data-read").isFile, readerType)
         assert(markerDir.listFiles().exists(_.getName.startsWith("closed-")), readerType)
+
+        val subclassConf = new SparkConf()
+          .set(prefix + "impl", classOf[RedirectingHadoopFileIO].getName)
+          .set(prefix + "target", expectedPart.toURI.toString)
+          .set("spark.rapids.sql.format.parquet.reader.type", readerType)
+          .set("spark.rapids.sql.format.parquet.reader.hybridScan.enabled", "true")
+        val subclassRows = withGpuSparkSession(spark => spark.read.parquet(decoyPart.toURI.toString)
+          .collect().map(_.getLong(0)).sorted.toSeq, subclassConf)
+        assert(subclassRows == (0L until 12L),
+          s"local hybrid $readerType bypassed HadoopFileIO subclass")
       }
+    }
+  }
+
+  test("the resolver closes delegates constructed concurrently with close()") {
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val closedCount = new AtomicInteger(0)
+    BlockingCloseableFileIO.entered = entered
+    BlockingCloseableFileIO.release = release
+    BlockingCloseableFileIO.closedCount = closedCount
+
+    val options = new java.util.HashMap[String, String]()
+    options.put("s3.impl", classOf[BlockingCloseableFileIO].getName)
+    val resolver = new ResolvingRapidsFileIO(options, new Configuration())
+    val workerError = new AtomicReference[Throwable]()
+    val worker = new Thread(() => {
+      try {
+        resolver.newInputFile("s3://bucket/object")
+      } catch {
+        case t: Throwable => workerError.set(t)
+      }
+    })
+    worker.start()
+    try {
+      assert(entered.await(10, TimeUnit.SECONDS))
+      // close() must return while delegate construction is blocked.
+      resolver.close()
+      assert(closedCount.get() == 0)
+      release.countDown()
+      worker.join(10000)
+      assert(!worker.isAlive)
+      assert(workerError.get().isInstanceOf[IllegalStateException])
+      assert(closedCount.get() == 1)
+      // A second close() must not double-close the delegate.
+      resolver.close()
+      assert(closedCount.get() == 1)
+    } finally {
+      release.countDown()
+      worker.join(5000)
     }
   }
 
@@ -520,3 +572,28 @@ object RapidsFileIOSuite {
 class FileIOWithoutMapConstructor extends RecordingFileIO(Map.empty[String, String].asJava)
 
 abstract class AbstractTestFileIO(options: JMap[String, String]) extends RecordingFileIO(options)
+
+class RedirectingHadoopFileIO(options: JMap[String, String])
+    extends HadoopFileIO(new Configuration()) {
+  private val target = new Path(options.get("target"))
+
+  override def newInputFile(path: Path): RapidsInputFile = super.newInputFile(target)
+
+  override def newInputFile(path: Path, length: Long): RapidsInputFile = super.newInputFile(target)
+}
+
+object BlockingCloseableFileIO {
+  @volatile var entered: CountDownLatch = _
+  @volatile var release: CountDownLatch = _
+  @volatile var closedCount: AtomicInteger = _
+}
+
+class BlockingCloseableFileIO(options: JMap[String, String])
+    extends RecordingFileIO(options) with AutoCloseable {
+  BlockingCloseableFileIO.entered.countDown()
+  assert(BlockingCloseableFileIO.release.await(10, TimeUnit.SECONDS))
+
+  override def close(): Unit = {
+    BlockingCloseableFileIO.closedCount.incrementAndGet()
+  }
+}

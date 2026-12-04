@@ -187,7 +187,7 @@ private[parquet] class HybridScanFileByteSource(
 
 private[parquet] object HybridScanFileByteSource extends Logging {
   private def usesHadoopFileIO(fileIO: RapidsFileIO, filePath: Path): Boolean = fileIO match {
-    case _: HadoopFileIO => true
+    case _ if fileIO.getClass == classOf[HadoopFileIO] => true
     case resolver: ResolvingRapidsFileIO => resolver.usesHadoop(filePath)
     case _ => false
   }

@@ -23,6 +23,8 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.spark.util.SerializableConfiguration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.net.URI;
@@ -36,6 +38,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /** Chooses a FileIO when an input or output file is created. */
 public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(ResolvingRapidsFileIO.class);
     private static final String IMPL_SUFFIX = ".impl";
 
     // All unconfigured schemes use this resolver's Hadoop fallback with the supplied job settings.
@@ -50,6 +53,9 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
     // Thread-safe cache of lazily created clients; rebuilt lazily after deserialization.
     private transient volatile Map<FileIOConfig, RapidsFileIO> delegates =
             new ConcurrentHashMap<>();
+    // Marked true on close() so concurrent delegate creation releases its delegate instead of
+    // leaving it unclosed in the cache.
+    private transient volatile boolean closed;
 
     ResolvingRapidsFileIO(Map<String, String> options, Configuration conf) {
         this.hadoopConf = new SerializableConfiguration(conf);
@@ -193,11 +199,27 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
     }
 
     RapidsFileIO delegateFor(Path path) {
+        if (closed) {
+            throw new IllegalStateException("ResolvingRapidsFileIO is closed");
+        }
         FileIOConfig route = routeFor(path);
         if (route == null) {
             return defaultFileIO;
         }
-        return delegates().computeIfAbsent(route, config -> config.load(hadoopConf.value()));
+        Map<FileIOConfig, RapidsFileIO> map = delegates();
+        RapidsFileIO io = map.computeIfAbsent(route, config -> config.load(hadoopConf.value()));
+        if (closed) {
+            if (map.remove(route, io) && io instanceof AutoCloseable) {
+                try {
+                    ((AutoCloseable) io).close();
+                } catch (Exception e) {
+                    LOG.warn("Failed to close delegate created during ResolvingRapidsFileIO "
+                            + "shutdown", e);
+                }
+            }
+            throw new IllegalStateException("ResolvingRapidsFileIO is closed");
+        }
+        return io;
     }
 
     private Path qualify(Path path) throws IOException {
@@ -248,6 +270,7 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
 
     @Override
     public void close() throws Exception {
+        closed = true;
         Exception firstError = null;
         Map<FileIOConfig, RapidsFileIO> map = delegates;
         if (map != null) {
@@ -264,17 +287,6 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
                             firstError.addSuppressed(e);
                         }
                     }
-                }
-            }
-        }
-        if (defaultFileIO instanceof AutoCloseable) {
-            try {
-                ((AutoCloseable) defaultFileIO).close();
-            } catch (Exception e) {
-                if (firstError == null) {
-                    firstError = e;
-                } else {
-                    firstError.addSuppressed(e);
                 }
             }
         }
