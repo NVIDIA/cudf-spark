@@ -67,10 +67,13 @@ case class IcebergPartitionedFile(
   lazy val urlEncodedPath: String = new Path(file.getDelegate.location()).toUri.toString
   lazy val path: Path = new Path(new URI(urlEncodedPath))
 
+  def parquetReadOptions: ParquetReadOptions = {
+    GpuIcebergParquetReaderUtils.buildReaderOptions(file.getDelegate, split)
+  }
+
   def newReader(metrics: Map[String, GpuMetric] = Map.empty): ParquetFileReader = {
-    val options = GpuIcebergParquetReaderUtils.buildReaderOptions(file.getDelegate, split)
     try {
-      GpuParquetIO.openReader(file, path, options, metrics)
+      GpuParquetIO.openReader(file, path, parquetReadOptions, metrics)
     } catch {
       case e: IOException =>
         throw new UncheckedIOException(s"Failed to newInputFile Parquet file: " +
