@@ -39,7 +39,9 @@ the history metrics API (`MetricStores.current()`) only; the driver plugin's
 
   An Iceberg scan's `plan` hash covers its table's UUID (the name is kept for the log), the
   columns read and the shape of its Iceberg filters, pushed and runtime; `literals` covers their
-  values.
+  values. Reads of a table's snapshots, branches and tags (time travel) share its history: only
+  the split size depends on it, and the `size` bucket keeps a much smaller or larger one from
+  steering the current read.
 - **Decide**: one call to the store with three queries, each for the newest reading at most
   `maxAgeDays` (default 7) old with the same plan, closest first: exact (the same literals and
   size), near (the same literals, a neighbouring size), related (any literals, the same or a
