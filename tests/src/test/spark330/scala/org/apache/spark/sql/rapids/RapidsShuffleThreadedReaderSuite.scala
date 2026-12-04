@@ -112,7 +112,11 @@ class RapidsShuffleThreadedReaderSuite
       verifySubmissionLimit: Boolean = false,
       cleanupReadFailure: Boolean = false,
       corruptResumedBlock: Boolean = false,
-      noBatchFrame: Boolean = false): Unit = {
+      noBatchFrame: Boolean = false,
+      codecOpenFailure: Boolean = false,
+      codecOpenRecovers: Boolean = false,
+      detectCorrupt: Boolean = true,
+      checksumEnabled: Boolean = false): Unit = {
     // SparkSessionHolder applies SQL settings, while the fetcher reads SparkEnv.conf.
     SparkSessionHolder.withSparkSession(new SparkConf(false), _ => {
       val conf = SparkEnv.get.conf
@@ -120,9 +124,9 @@ class RapidsShuffleThreadedReaderSuite
         "spark.shuffle.compress" ->
           (corruptFirstHeader || cleanupReadFailure ||
             corruptResumedBlock || noBatchFrame).toString,
-        "spark.shuffle.detectCorrupt" -> "true",
+        "spark.shuffle.detectCorrupt" -> detectCorrupt.toString,
         "spark.shuffle.detectCorrupt.useExtraMemory" -> "false",
-        "spark.shuffle.checksum.enabled" -> "false")
+        "spark.shuffle.checksum.enabled" -> checksumEnabled.toString)
       val previous = settings.keys.map(key => key -> conf.getOption(key)).toMap
       settings.foreach { case (key, value) => conf.set(key, value) }
       try {
@@ -140,6 +144,33 @@ class RapidsShuffleThreadedReaderSuite
         // Make a mock BlockManager that will return RecordingManagedByteBuffers of data, so that we
         // can ensure retain() and release() are properly called.
         val blockManager = mock(classOf[BlockManager])
+        when(blockManager.hostLocalDirManager).thenReturn(None)
+        var retryBuffers = Map.empty[String, ManagedBuffer]
+        val networkFetches = new AtomicInteger()
+        val diagnoses = new AtomicInteger()
+        val blockStoreClient = mock(classOf[org.apache.spark.network.shuffle.BlockStoreClient],
+          new org.mockito.stubbing.Answer[AnyRef] {
+            override def answer(inv: org.mockito.invocation.InvocationOnMock): AnyRef = {
+              if (inv.getMethod.getName == "fetchBlocks") {
+                val ids = inv.getArgument[Array[String]](3)
+                val listener = inv.getArgument[
+                  org.apache.spark.network.shuffle.BlockFetchingListener](4)
+                ids.foreach { id =>
+                  networkFetches.incrementAndGet()
+                  listener.onBlockFetchSuccess(id, retryBuffers(id))
+                }
+                null
+              } else {
+                if (inv.getMethod.getName == "diagnoseCorruption") {
+                  diagnoses.incrementAndGet()
+                  org.apache.spark.network.shuffle.checksum.Cause.CHECKSUM_VERIFY_PASS
+                } else {
+                  org.mockito.Mockito.RETURNS_DEFAULTS.answer(inv)
+                }
+              }
+            }
+          })
+        when(blockManager.blockStoreClient).thenReturn(blockStoreClient)
 
         // Create a buffer with some randomly generated key-value pairs to use as the shuffle data
         // from each mappers (all mappers return the same shuffle data).
@@ -249,18 +280,27 @@ class RapidsShuffleThreadedReaderSuite
           managedBuffer
         }
 
+        retryBuffers = buffers.zipWithIndex.map { case (buf, id) =>
+          ShuffleBlockId(shuffleId, id, reduceId).toString -> buf
+        }.toMap
+        val codecAttempts = new java.util.concurrent.ConcurrentHashMap[BlockId, AtomicInteger]()
+
         // Make a mocked MapOutputTracker for the shuffle reader to use to determine what
         // shuffle data to read.
         val mapOutputTracker = mock(classOf[MapOutputTracker])
         when(mapOutputTracker.getMapSizesByExecutorId(
           shuffleId, 0, numMaps, reduceId, reduceId + 1)).thenReturn {
-          // Test a scenario where all data is local, to avoid creating a bunch of additional mocks
-          // for the code to read data over the network.
+          // Use remote blocks for codec-opening retries; other cases use local buffers.
           val shuffleBlockIdsAndSizes = (0 until numMaps).map { mapId =>
             val shuffleBlockId = ShuffleBlockId(shuffleId, mapId, reduceId)
             (shuffleBlockId, byteOutputStream.size().toLong, mapId)
           }
-          Seq((localBlockManagerId, shuffleBlockIdsAndSizes)).iterator
+          val address = if (codecOpenFailure) {
+            BlockManagerId("remote-client", "remote-host", 2)
+          } else {
+            localBlockManagerId
+          }
+          Seq((address, shuffleBlockIdsAndSizes)).iterator
         }
 
         // Create a mocked shuffle handle to pass into HashShuffleReader.
@@ -326,6 +366,13 @@ class RapidsShuffleThreadedReaderSuite
                 new FilterInputStream(stream) {}
               }
             } else if (corruptResumedBlock) {
+              new FilterInputStream(stream) {}
+            } else if (codecOpenFailure) {
+              codecAttempts.putIfAbsent(blockId, new AtomicInteger())
+              val attempt = codecAttempts.get(blockId).incrementAndGet()
+              if (!codecOpenRecovers || attempt == 1) {
+                throw new IOException("corrupt codec opening")
+              }
               new FilterInputStream(stream) {}
             } else if (corruptFirstHeader) {
               // Simulate a codec detecting corruption on the first header read. Use the
@@ -411,7 +458,8 @@ class RapidsShuffleThreadedReaderSuite
             codecClosed.countDown()
             TaskContext.setTaskContext(previousContext)
           }
-        } else if (injectError || corruptFirstHeader || corruptResumedBlock) {
+        } else if (injectError || (corruptFirstHeader && !codecOpenRecovers) ||
+            corruptResumedBlock) {
           var e: Throwable = null
           val failure = intercept[Exception] {
             try {
@@ -426,7 +474,8 @@ class RapidsShuffleThreadedReaderSuite
             assert(failure.isInstanceOf[FetchFailedException])
             assert(taskContext.fetchFailed.isDefined,
               "Worker header failure must be registered on the owning task context")
-            val expected = if (corruptResumedBlock) "corrupt resumed payload"
+            val expected = if (codecOpenFailure) "corrupt codec opening"
+              else if (corruptResumedBlock) "corrupt resumed payload"
               else "corrupt first header"
             assert(taskContext.fetchFailed.get.getCause.getMessage == expected)
           } else {
@@ -438,7 +487,8 @@ class RapidsShuffleThreadedReaderSuite
             // Multiple workers can now fail their header reads. Completion may report
             // another injected failure while closing the remaining futures.
             case completion: TaskCompletionListenerException if numReaderThreads > 1 =>
-              assert(completion.getMessage.contains(failure.getClass.getName))
+              assert(completion.getMessage.contains(failure.getClass.getName) ||
+                (codecOpenFailure && completion.getMessage.contains("corrupt codec opening")))
           }
         } else {
           val iter = shuffleReader.read()
@@ -467,11 +517,31 @@ class RapidsShuffleThreadedReaderSuite
           taskContext.markTaskCompleted(None)
         }
 
+        if (codecOpenFailure) {
+          assert(codecAttempts.values().toArray.exists(
+            _.asInstanceOf[AtomicInteger].get() == 2),
+            "Codec opening failure must trigger a second opening attempt")
+          assert(codecAttempts.values().toArray.forall(
+            _.asInstanceOf[AtomicInteger].get() <= 2), "At most one refetch per block")
+          if (checksumEnabled && !codecOpenRecovers) {
+            assert(diagnoses.get() > 0, "Second corrupt copy must run checksum diagnosis")
+          }
+          if (codecOpenRecovers) {
+            assert(networkFetches.get() == 2 * numMaps)
+            assert(taskContext.fetchFailed.isEmpty)
+          }
+        }
+
         // Calling .length above will have exhausted the iterator; make sure that exhausting the
         // iterator caused retain and release to be called on each buffer.
         buffers.foreach { buffer =>
-          assert(buffer.callsToRetain === 1)
-          assert(buffer.callsToRelease === 1)
+          if (codecOpenFailure) {
+            assert(buffer.callsToRetain >= 1 && buffer.callsToRetain <= 2)
+            assert(buffer.callsToRelease == buffer.callsToRetain)
+          } else {
+            assert(buffer.callsToRetain === 1)
+            assert(buffer.callsToRelease === 1)
+          }
         }
         if (forceInitialAdmissionFailure) {
           assert(pendingBlockCount.value > 0,
@@ -510,6 +580,40 @@ class RapidsShuffleThreadedReaderSuite
 
   test("multi-batch blocks respect the reader submission limit") {
     runShuffleRead(numReaderThreads = 2, verifySubmissionLimit = true)
+  }
+
+  test("deferred codec-opening corruption fails after one refetch") {
+    failAfter(Span(30, Seconds)) {
+      runShuffleRead(numReaderThreads = 2, corruptFirstHeader = true, codecOpenFailure = true)
+    }(ThreadSignaler)
+  }
+
+  test("deferred codec-opening corruption recovers on refetch") {
+    failAfter(Span(30, Seconds)) {
+      runShuffleRead(numReaderThreads = 2, corruptFirstHeader = true,
+        codecOpenFailure = true, codecOpenRecovers = true)
+    }(ThreadSignaler)
+  }
+
+  test("codec-opening failures retry even with read corruption detection disabled") {
+    failAfter(Span(30, Seconds)) {
+      runShuffleRead(numReaderThreads = 2, corruptFirstHeader = true,
+        codecOpenFailure = true, detectCorrupt = false)
+    }(ThreadSignaler)
+  }
+
+  test("second codec-opening failure retains checksum diagnosis") {
+    failAfter(Span(30, Seconds)) {
+      runShuffleRead(numReaderThreads = 2, corruptFirstHeader = true,
+        codecOpenFailure = true, checksumEnabled = true)
+    }(ThreadSignaler)
+  }
+
+  test("single-reader codec-opening corruption recovers on refetch") {
+    failAfter(Span(30, Seconds)) {
+      runShuffleRead(numReaderThreads = 1, corruptFirstHeader = true,
+        codecOpenFailure = true, codecOpenRecovers = true)
+    }(ThreadSignaler)
   }
 
   test("worker first-header corruption registers the task fetch failure") {

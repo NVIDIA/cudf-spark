@@ -1509,6 +1509,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           // immediately could otherwise block indefinitely.
           var awaitOutput = futures.nonEmpty
           while (awaitOutput) {
+            var refetchScheduled = false
             NvtxRegistry.BATCH_WAIT {
               waitTimeStart = System.nanoTime()
               val pending = try {
@@ -1517,6 +1518,10 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
                 // Preserve the original header-read error now that it runs on a worker.
                 case e: ExecutionException if e.getCause != null =>
                   e.getCause match {
+                    case retry: RapidsDeferredCodecRetry =>
+                      retry.retry()
+                      refetchScheduled = true
+                      None
                     case failure: FetchFailedException =>
                       // Register only failures propagated to the task, not worker read errors
                       // caused by stream closure during task cleanup.
@@ -1535,7 +1540,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
                 case _ => // done
               }
             }
-            if (pendingIts.nonEmpty) {
+            if (pendingIts.nonEmpty || refetchScheduled) {
+              // A codec-opening retry needs a replacement reader even when no batch was queued.
               popFetchedIfAvailable()
             }
             awaitOutput = futures.nonEmpty && queued.isEmpty
@@ -1722,7 +1728,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       blocksByAddress,
       serializerManager,
       readMetrics,
-      fetchContinuousBlocksInBatch)
+      fetchContinuousBlocksInBatch,
+      // The synchronous reader can retain the fetcher's existing codec-opening retry loop.
+      deferCodec = numReaderThreads > 1)
 
     val recordIter = new RapidsShuffleThreadedBlockIterator(
       wrappedStreams,

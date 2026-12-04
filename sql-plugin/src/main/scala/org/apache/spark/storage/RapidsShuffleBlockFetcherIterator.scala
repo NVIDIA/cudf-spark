@@ -1014,6 +1014,20 @@ final class RapidsShuffleBlockFetcherIterator(
     }
 
     val currentResult = result.asInstanceOf[SuccessFetchResult]
+    // Snapshot retry eligibility on the task thread; workers must not mutate fetcher state.
+    val retryCodecOpen = if (input.isInstanceOf[RapidsDeferredWrapInputStream] &&
+        !currentResult.buf.isInstanceOf[FileSegmentManagedBuffer] &&
+        !corruptedBlocks.contains(currentResult.blockId)) {
+      Some(() => {
+        corruptedBlocks += currentResult.blockId
+        numBlocksProcessed -= 1
+        fetchRequests += FetchRequest(currentResult.address,
+          Array(FetchBlockInfo(currentResult.blockId, currentResult.size, currentResult.mapIndex)))
+        fetchUpToMaxBytes()
+      })
+    } else {
+      None
+    }
     (currentResult.blockId,
       new RapidsBufferReleasingInputStream(
         input,
@@ -1024,7 +1038,7 @@ final class RapidsShuffleBlockFetcherIterator(
         currentResult.address,
         detectCorrupt && streamCompressedOrEncrypted,
         currentResult.isNetworkReqDone,
-        Option(checkedIn)))
+        Option(checkedIn), retryCodecOpen))
   }
 
   /**
@@ -1283,7 +1297,8 @@ private class RapidsBufferReleasingInputStream(
     private val address: BlockManagerId,
     private val detectCorruption: Boolean,
     private val isNetworkReqDone: Boolean,
-    private val checkedInOpt: Option[CheckedInputStream])
+    private val checkedInOpt: Option[CheckedInputStream],
+    private val retryCodecOpen: Option[() => Unit])
   extends InputStream {
   private[this] var closed = false
 
@@ -1332,7 +1347,14 @@ private class RapidsBufferReleasingInputStream(
     try {
       block
     } catch {
-      case e: IOException if detectCorruption =>
+      case e: RapidsCodecOpenException if retryCodecOpen.isDefined =>
+        // BlockState construction closes this stream before the task processes this signal.
+        throw new RapidsDeferredCodecRetry(e, retryCodecOpen.get)
+      case error: IOException if detectCorruption || error.isInstanceOf[RapidsCodecOpenException] =>
+        val e = error match {
+          case opening: RapidsCodecOpenException => opening.original
+          case other => other
+        }
         val diagnosisResponse = checkedInOpt.map { checkedIn =>
           iterator.diagnoseCorruption(checkedIn, address, blockId)
         }
@@ -1638,7 +1660,8 @@ object RapidsShuffleBlockFetcherIterator {
       blocksByAddress: Iterator[(BlockManagerId, collection.Seq[(BlockId, Long, Int)])],
       serializerManager: SerializerManager,
       readMetrics: ShuffleReadMetricsReporter,
-      fetchContinuousBlocksInBatch: Boolean): RapidsShuffleBlockFetcherIterator = {
+      fetchContinuousBlocksInBatch: Boolean,
+      deferCodec: Boolean = true): RapidsShuffleBlockFetcherIterator = {
     new RapidsShuffleBlockFetcherIterator(
       context,
       blockManager.blockStoreClient,
@@ -1647,7 +1670,7 @@ object RapidsShuffleBlockFetcherIterator {
       blocksByAddress,
       deferredWrapper(serializerManager,
         sparkEnv.conf.get(config.SHUFFLE_COMPRESS),
-        sparkEnv.conf.get(config.SHUFFLE_DETECT_CORRUPT_MEMORY)),
+        !deferCodec || sparkEnv.conf.get(config.SHUFFLE_DETECT_CORRUPT_MEMORY)),
       // Note: we use getSizeAsMb when no suffix is provided for backwards compatibility
       sparkEnv.conf.get(config.REDUCER_MAX_SIZE_IN_FLIGHT) * 1024 * 1024, // 48mb default per task
       sparkEnv.conf.get(config.REDUCER_MAX_REQS_IN_FLIGHT), //Int.MaxValue by default
@@ -1662,6 +1685,13 @@ object RapidsShuffleBlockFetcherIterator {
       fetchContinuousBlocksInBatch)
   }
 }
+
+private[storage] class RapidsCodecOpenException(val original: IOException)
+  extends IOException(original.getMessage, original)
+
+// Only the consuming task thread invokes retry; cleanup must never invoke it.
+private[spark] class RapidsDeferredCodecRetry(cause: IOException, val retry: () => Unit)
+  extends RuntimeException(cause)
 
 /**
  * Applies `wrap` on the first read or skip. Closing an unused stream never opens the codec.
@@ -1688,7 +1718,13 @@ private class RapidsDeferredWrapInputStream(
     } else {
       synchronized {
         ensureOpen()
-        if (wrapped == null) wrapped = wrap(blockId, in)
+        if (wrapped == null) {
+          try {
+            wrapped = wrap(blockId, in)
+          } catch {
+            case e: IOException => throw new RapidsCodecOpenException(e)
+          }
+        }
         wrapped
       }
     }
