@@ -107,7 +107,7 @@ function build_shim() {
   local CODE_PATH="${SHIM_WORKSPACE}/workspace"
   if [ ! -d "${CODE_PATH}" ]; then
     mkdir -p "${SHIM_WORKSPACE}"
-    cp -r "${WORKSPACE}/" "${CODE_PATH}"
+    cp -R "${WORKSPACE}/" "${CODE_PATH}"
   fi
 
   # update SHIM_M2DIR for dev CI job
