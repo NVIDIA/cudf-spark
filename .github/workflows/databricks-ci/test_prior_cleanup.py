@@ -18,7 +18,7 @@ WORKFLOW_RUNS = "actions/workflows/databricks-cleanup.yml/runs?branch=main&event
 
 def job(run=1, attempt=1, name=CELL, outcome="failure", steps=()):
     return {"id": 123, "name": name, "run_id": run, "run_attempt": attempt, "status": "completed",
-            "conclusion": outcome, "completed_at": END, "steps": list(steps)}
+            "conclusion": outcome, "started_at": START, "completed_at": END, "steps": list(steps)}
 
 
 def step(name, outcome):
@@ -98,6 +98,50 @@ class PriorCleanupTest(unittest.TestCase):
         self.sweep["run_started_at"] = END
         with self.assertRaisesRegex(ValueError, "Re-run failed jobs"):
             self.verify(3)
+
+    def third_attempt(self, original, repeated):
+        self.current["run_attempt"] = 3
+        self.data[self.controller_jobs] = listing(original)
+        self.data["actions/runs/1/attempts/2/jobs?per_page=100"] = listing(repeated)
+        self.data["actions/runs/1/attempts/2"] = dict(self.data["actions/runs/1/attempts/1"],
+                                                      run_attempt=2, run_started_at=LATER,
+                                                      updated_at="2025-01-01T03:00:00Z")
+
+    def test_carried_success_uses_only_the_original_cleanup_evidence(self):
+        cleanup = dict(step(guard.CLEANUP, "success"), started_at=END, completed_at=END)
+        for confirmed in (True, False):
+            original = job(outcome="success", steps=[cleanup] if confirmed else [])
+            for copied_steps in ([], [cleanup]):
+                with self.subTest(confirmed=confirmed, copied_steps=copied_steps):
+                    self.third_attempt(original, dict(original, id=456, run_attempt=2, steps=copied_steps))
+                    self.data[WORKFLOW_RUNS] = {"workflow_runs": []}
+                    if not confirmed:
+                        with self.assertRaisesRegex(ValueError, "prior cluster cleanup is unconfirmed"):
+                            self.verify(3)
+                        # After the original execution, not after the later synthetic copy.
+                        self.data[WORKFLOW_RUNS] = {"workflow_runs": [self.sweep]}
+                    self.verify(3)
+
+    def test_reject_unmatched_or_ambiguous_carried_success(self):
+        original = job(outcome="success", steps=[step(guard.CLEANUP, "success")])
+        repeated = dict(original, id=456, run_attempt=2, steps=[])
+        for first, second in ((job(name="select"), repeated), (dict(original, conclusion="failure"), repeated),
+                              (dict(original, started_at=None), repeated),
+                              (original, dict(repeated, started_at=None)),
+                              (original, dict(repeated, completed_at=None)),
+                              (original, dict(repeated, started_at=END)),
+                              (original, dict(repeated, completed_at=LATER))):
+            with self.subTest(first=first, second=second), self.assertRaises(ValueError):
+                self.third_attempt(first, second)
+                self.verify(3)
+
+    def test_fresh_execution_still_needs_its_own_cleanup(self):
+        original = job(outcome="success", steps=[step(guard.CLEANUP, "success")])
+        for outcome in ("failure", "success"):
+            with self.subTest(outcome=outcome), self.assertRaisesRegex(ValueError, "prior cluster cleanup is unconfirmed"):
+                self.third_attempt(original, dict(job(attempt=2, outcome=outcome), started_at=LATER,
+                                                  completed_at=LATER))
+                self.verify(3)
 
     def test_janitor_must_cover_the_latest_unconfirmed_attempt(self):
         self.current["run_attempt"] = 3

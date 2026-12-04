@@ -63,6 +63,17 @@ def completed(row, conclusion):
     return row.get("status") == "completed" and row.get("conclusion") == conclusion
 
 
+def attempt_window(get, run, attempt):
+    """Read the time bounds of the exact completed controller attempt."""
+    prior = get(f"actions/runs/{run}/attempts/{attempt}")
+    require(prior["id"] == run and prior["run_attempt"] == attempt and prior["path"] == WORKFLOW and
+            prior["status"] == "completed" and prior["conclusion"] in TERMINAL,
+            f"Cannot establish when controller attempt {attempt} finished")
+    start, end = timestamp(prior["run_started_at"]), timestamp(prior["updated_at"])
+    require(start <= end, f"Inconsistent controller times for attempt {attempt}")
+    return start, end
+
+
 def reconciled(get, after):
     """Look for a successful sweep of all managed profiles that started after the prior attempt."""
     # A later queued/completed time is insufficient: the sweep must *start* after the old attempt.
@@ -99,6 +110,7 @@ def verify(get, run, attempt, runtime, mode):
             and current["path"] == WORKFLOW and current["event"] == "workflow_run"
             and current["repository"]["full_name"] == REPO, "Not the active Databricks controller attempt")
     after = None
+    last_success = None
     for n in range(1, attempt):
         history = jobs(get, run, n)
         require(history, f"No job history for controller attempt {n}")
@@ -113,6 +125,21 @@ def verify(get, run, attempt, runtime, mode):
             continue
         require(row["status"] == "completed" and row["conclusion"] in TERMINAL,
                 f"Unknown prior result for {cell}, attempt {n}")
+        window = None
+        if completed(row, "success"):
+            start, end = timestamp(row.get("started_at")), timestamp(row.get("completed_at"))
+            require(start <= end, f"Inconsistent completion time for {cell}, attempt {n}")
+            if n > 1:
+                window = attempt_window(get, run, n)
+                if end < window[0]:
+                    # GitHub may copy a success under a new job ID. Only its original owns cleanup.
+                    require((start, end) == last_success, f"Unmatched carried success for {cell}, attempt {n}")
+                    continue
+                require(window[0] <= start and end <= window[1],
+                        f"Inconsistent completion time for {cell}, attempt {n}")
+            last_success = (start, end)
+        else:
+            last_success = None
         if row["conclusion"] == "skipped":
             continue
         if (row["conclusion"] == "cancelled" and "started_at" in row and row["started_at"] is None
@@ -122,12 +149,8 @@ def verify(get, run, attempt, runtime, mode):
         steps = row.get("steps", [])
         if completed(named(steps, BUILD), "skipped") or completed(named(steps, CLEANUP), "success"):
             continue
-        prior = get(f"actions/runs/{run}/attempts/{n}")
-        require(prior["id"] == run and prior["run_attempt"] == n and prior["path"] == WORKFLOW and
-                prior["status"] == "completed" and prior["conclusion"] in TERMINAL,
-                f"Cannot establish when controller attempt {n} finished")
-        end = timestamp(prior["updated_at"])
-        require(timestamp(prior["run_started_at"]) <= timestamp(row["completed_at"]) <= end,
+        start, end = window or attempt_window(get, run, n)
+        require(start <= timestamp(row["completed_at"]) <= end,
                 f"Inconsistent completion time for {cell}, attempt {n}")
         after = max(after, end) if after else end
     if after and not reconciled(get, after):
