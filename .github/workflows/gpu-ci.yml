@@ -23,7 +23,6 @@ jobs:
       policy: ${{ steps.revision.outputs.policy }}
       matrix: ${{ steps.plan.outputs.matrix }}
       db_matrix: ${{ steps.plan.outputs.db_matrix }}
-      registered: ${{ steps.plan.outputs.registered }}
       attempt: ${{ github.run_attempt }}
     steps:
       - uses: &checkout actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -74,7 +73,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
-    permissions: {contents: read, pull-requests: read, actions: write}
+    permissions: {contents: read, actions: write}
     uses: ./.github/workflows/gpu-ci-lane.yml
     with:
       row: ${{ toJSON(matrix) }}
@@ -86,7 +85,6 @@ jobs:
       approval-run-id: ${{ format('{0}', github.run_id) }}
       approval-run-attempt: ${{ format('{0}', github.run_attempt) }}
       title-policy: ${{ needs.select.outputs.policy }}
-      worker-registered: ${{ needs.select.outputs.registered == 'true' }}
 
   db_ready:
     name: Wait for Databricks cells to start

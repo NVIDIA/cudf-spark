@@ -646,8 +646,8 @@ class DatabricksGateTest(unittest.TestCase):
 
 class RerunReceiptTest(unittest.TestCase):
     def setUp(self):
-        self.name = "Lane it / Direct / worker"
-        self.step = "Run GPU tests for it"
+        self.name = "Lane it / Standalone"
+        self.step = "Run the shim group"
         self.original = dict(id=100, run_id=40, run_attempt=1, name=self.name, status="completed", conclusion="success",
                              started_at="2026-12-01T14:03:12Z", completed_at="2026-12-01T14:16:23Z",
                              steps=[dict(name=self.step, status="completed", conclusion="success")])
@@ -748,42 +748,33 @@ class ApprovedWorkerTest(unittest.TestCase):
                                 "APPROVAL_RUN_ID": "40", "APPROVAL_RUN_ATTEMPT": "2", "RUNNER_ARCH": "X64",
                                 "WORKER_MINUTES": "150", "INPUTS": json.dumps(self.inputs)}, clear=True).start()
 
-    def test_native_and_queued_worker_recheck_same_copy_and_merge_on_retry(self):
+    def test_dispatched_worker_rechecks_approved_copy_and_merge_on_retry(self):
         standalone.active_copy("8", self.head, "40", "2")
-        for event, run_id, run_attempt, status in (("push", "40", "1", "queued"), ("push", "40", "2", "queued"),
-                                                   ("workflow_dispatch", "12345", "1", "in_progress")):
-            approval_attempt = run_attempt if event == "push" else "2"
-            workload = {**self.inputs, "approval-run-attempt": approval_attempt}
-            with self.subTest(event=event, attempt=approval_attempt), TemporaryDirectory() as directory:
-                output, env = Path(directory) / "output", Path(directory) / "env"
-                with (patch.dict(self.parent, status=status, run_attempt=int(approval_attempt)),
-                      patch.object(standalone.time, "sleep") as sleep,
-                      patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_RUN_ID=run_id, GITHUB_RUN_ATTEMPT=run_attempt,
-                                 APPROVAL_RUN_ATTEMPT=approval_attempt, INPUTS=json.dumps(workload),
-                                 GITHUB_OUTPUT=str(output), GITHUB_ENV=str(env))):
-                    standalone.worker()
-                sleep.assert_not_called()
-                self.assertEqual(output.read_text().splitlines(), ["parallel-ut=false", "reduced-it=true"])
-                self.assertIn("GPU_ARCH=amd64", env.read_text().splitlines())
+        with TemporaryDirectory() as directory:
+            output, env = Path(directory) / "output", Path(directory) / "env"
+            with (patch.object(standalone.time, "sleep") as sleep,
+                  patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="12345",
+                             GITHUB_RUN_ATTEMPT="1", GITHUB_OUTPUT=str(output), GITHUB_ENV=str(env))):
+                standalone.worker()
+            sleep.assert_not_called()
+            self.assertEqual(output.read_text().splitlines(), ["parallel-ut=false", "reduced-it=true"])
+            self.assertIn("GPU_ARCH=amd64", env.read_text().splitlines())
 
-    def test_queued_exception_is_only_for_a_worker_in_its_own_approved_push(self):
+    def test_pending_parent_is_insufficient_for_selection_worker_and_gate(self):
         self.parent["status"] = "queued"
-        for changes in ({"GITHUB_EVENT_NAME": "workflow_dispatch"}, {"GITHUB_ACTOR": "maintainer"},
-                        {"GITHUB_RUN_ID": "41"}, {"GITHUB_RUN_ATTEMPT": "1"}):
-            with (self.subTest(changes=changes), patch.dict(os.environ, changes), patch.object(standalone.time, "sleep"),
-                  self.assertRaisesRegex(ValueError, "after 3 startup checks.*queued")):
-                standalone.validate(self.inputs, "40", "2")
-        for check in (copied.revision, lambda: self.gate([], "false", "skipped")):
+        for check in (copied.revision, lambda: self.gate([], "skipped")):
             with (self.subTest(check=check), patch.object(standalone.time, "sleep"),
                   self.assertRaisesRegex(ValueError, "after 3 startup checks.*queued")):
                 check()
-        for status in ("requested", "pending", "waiting"):
-            with (self.subTest(status=status), patch.dict(self.parent, status=status), patch.object(standalone.time, "sleep"),
+        for status in ("queued", "requested", "pending", "waiting"):
+            with (self.subTest(status=status), patch.dict(self.parent, status=status),
+                  patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="41", GITHUB_RUN_ATTEMPT="1"),
+                  patch.object(standalone.time, "sleep"),
                   self.assertRaisesRegex(ValueError, f"after 3 startup checks.*{status}")):
                 standalone.validate(self.inputs, "40", "2")
         self.receipts.assert_not_called()
 
-    def test_native_queued_worker_cannot_skip_denied_latest_run_lookup(self):
+    def test_worker_cannot_skip_denied_latest_run_lookup(self):
         self.parent["status"] = "queued"
         with (patch.object(standalone, "api", side_effect=[self.ref, ValueError("HTTP 403")]) as read,
               patch.object(standalone, "verify") as verify, patch.object(standalone.time, "sleep") as sleep,
@@ -797,7 +788,6 @@ class ApprovedWorkerTest(unittest.TestCase):
         verify.assert_not_called()
 
     def test_refuse_superseded_run_attempt_source_and_title(self):
-        self.parent["status"] = "queued"
         cases = [(self.parent, {"id": 41}), (self.parent, {"run_attempt": 3}),
                  (self.parent, {"conclusion": "cancelled", "status": "completed"}),
                  (self.parent, {"actor": {"login": "maintainer"}}), (self.parent, {"path": "other.yml"}),
@@ -862,9 +852,9 @@ class ApprovedWorkerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing run conclusion"):
             standalone.validate(self.inputs, "40", "2")
 
-    def gate(self, rows, registered, lane, *, plan_result="success", selected_at=1, db_result="skipped", db=()):
+    def gate(self, rows, lane, *, plan_result="success", selected_at=1, db_result="skipped", db=()):
         plan = {"result": plan_result, "outputs": {"head": self.head, "merge": self.merge, "base": self.base,
-                "policy": "0011", "branch": "main", "number": "8", "registered": registered,
+                "policy": "0011", "branch": "main", "number": "8",
                 "matrix": json.dumps({"include": rows}), "db_matrix": json.dumps({"include": db}),
                 "attempt": str(selected_at)}}
         with patch.dict(os.environ, PLAN=json.dumps(plan), LANE_RESULT=lane, DB_RESULT=db_result):
@@ -874,15 +864,15 @@ class ApprovedWorkerTest(unittest.TestCase):
         db = [dict(kind="databricks", runtime="99.1", mode="CI_PART1", group="db-99.1-part1")]
         for result in ("failure", "cancelled", "skipped", ""):
             with self.subTest(result=result), self.assertRaisesRegex(ValueError, "Databricks CI did not pass"):
-                self.gate([], "false", "skipped", db_result=result, db=db)
+                self.gate([], "skipped", db_result=result, db=db)
         with self.assertRaisesRegex(ValueError, "Databricks CI did not pass"):
-            self.gate([], "false", "skipped", db_result="success")
+            self.gate([], "skipped", db_result="success")
         step = dict(name="Confirm Databricks cell build and tests", status="completed", conclusion="success")
         job = dict(self.selector, name="Databricks 99.1 / CI_PART1", steps=[step])
         self.data["actions/runs/40/attempts/2/jobs?per_page=100"] = {"total_count": 1, "jobs": [job]}
-        self.gate([], "false", "skipped", db_result="success", db=db)
+        self.gate([], "skipped", db_result="success", db=db)
         with patch.dict(step, conclusion="skipped"), self.assertRaisesRegex(ValueError, "passing execution"):
-            self.gate([], "false", "skipped", db_result="success", db=db)
+            self.gate([], "skipped", db_result="success", db=db)
 
     def test_db_check_cannot_turn_green_after_copy_or_selection_changed(self):
         with patch.dict(os.environ, EXPECTED_BASE=self.base, EXPECTED_MERGE=self.merge,
@@ -911,15 +901,24 @@ class ApprovedWorkerTest(unittest.TestCase):
                         with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REVISION=json.dumps(rev)):
                             copied.select()  # No candidate checkout for an ineligible push.
                         self.assertEqual(dict(line.split("=", 1) for line in out.read_text().splitlines()),
-                                         {"matrix": '{"include":[]}', "db_matrix": '{"include":[]}', "registered": "false"})
-        self.gate([], "false", "skipped")  # A successful docs-only selection.
+                                         {"matrix": '{"include":[]}', "db_matrix": '{"include":[]}'})
+        self.gate([], "skipped")  # A successful docs-only selection.
         for rows, lane, plan in (([], "success", "success"), ([], "skipped", "failure"),
                                  ([self.row], "skipped", "success"), ([self.row], "failure", "success"),
                                  ([self.row], "cancelled", "success")):
             with self.subTest(lane=lane, plan=plan), self.assertRaises(ValueError):
-                self.gate(rows, "false", lane, plan_result=plan)
+                self.gate(rows, lane, plan_result=plan)
         with patch.dict(self.parent, id=41), self.assertRaisesRegex(ValueError, "expected id=40, got 41"):
-            self.gate([], "false", "skipped")
+            self.gate([], "skipped")
+        self.receipts.assert_not_called()
+
+    def test_selected_standalone_lane_needs_no_registration_lookup(self):
+        rev = copied.revision()
+        with (patch.dict(os.environ, REVISION=json.dumps(rev)), patch.object(copied, "standalone_rows", return_value=[self.row]),
+              patch.object(copied, "databricks_rows", return_value=[]), patch.object(copied, "output") as emit):
+            copied.select()
+        self.assertEqual({key: json.loads(value) for key, value in emit.call_args.kwargs.items()},
+                         {"matrix": {"include": [self.row]}, "db_matrix": {"include": []}})
         self.receipts.assert_not_called()
 
     def test_copied_db_matrix_uses_trusted_rules_and_pinned_runtime_metadata(self):
@@ -973,14 +972,14 @@ class ApprovedWorkerTest(unittest.TestCase):
             with (self.subTest(current_merge=current_merge), patch.dict(self.pr["base"], sha="f" * 40),
                   patch.dict(self.pr, merge_commit_sha=current_merge, mergeable=None)):
                 standalone.validate(self.inputs, "40", "2")
-                self.gate([], "false", "skipped")
+                self.gate([], "skipped")
                 with self.assertRaisesRegex(ValueError, "did not all pass"):
-                    self.gate([self.row], "false", "failure")
+                    self.gate([self.row], "failure")
         for record, change in ((self.pr["head"], {"sha": "d" * 40}), (self.pr["base"], {"ref": TEST_RELEASE_BRANCH}),
                                (self.pr, {"title": "[skip ci]"}), (self.pr, {"state": "closed"}),
                                (self.commit, {"parents": [{"sha": "f" * 40}, {"sha": self.head}]})):
             with self.subTest(change=change), patch.dict(record, change), self.assertRaises(ValueError):
-                self.gate([], "false", "skipped")
+                self.gate([], "skipped")
 
     def test_dispatched_worker_cannot_supply_an_alternative_merge_with_the_same_parents(self):
         other = "e" * 40
@@ -1075,30 +1074,32 @@ class ApprovedWorkerTest(unittest.TestCase):
 
         self.data["actions/runs/40/attempts/2"] = dict(id=40, run_attempt=2, run_started_at="2026-12-02T01:00:00Z")
         rows = [self.row, dict(self.row, group="second", kind="integration")]
-        for flag, suffix in (("false", "Direct / worker"), ("true", "Standalone")):
-            def lane(group, attempt):
-                steps = (f"Run GPU tests for {group}", "Upload group JUnit results") if flag == "false" else ("Run the shim group",)
-                return job(f"Lane {group} / {suffix}", attempt, steps)
+        def lane(group, attempt):
+            return job(f"Lane {group} / Standalone", attempt, ("Set up job", "Run the shim group"))
 
-            first, second = lane("first", 1), lane("second", 2)
-            inactive = job("Lane second / " + ("Standalone" if flag == "false" else "Direct"), 2, result="skipped")
-            page(1, job("select", 1), first, lane("second", 1))
-            page(2, second, inactive)
-            with self.subTest(route=suffix):
-                self.gate(rows, flag, "success")
-                self.assertEqual([call.args[0] for call in self.receipts.call_args_list],
-                                 ["actions/runs/40/attempts/2/jobs?per_page=100", "actions/runs/40/attempts/2",
-                                  "actions/runs/40/attempts/1/jobs?per_page=100"])
-                self.receipts.reset_mock()
-                for state in ("failure", "cancelled", "skipped"):
-                    with patch.dict(second, conclusion=state), self.assertRaisesRegex(ValueError, "passing execution"):
-                        self.gate(rows, flag, "success")
-                for step in second["steps"]:
-                    with patch.dict(step, conclusion="skipped"), self.assertRaisesRegex(ValueError, "passing execution"):
-                        self.gate(rows, flag, "success")
-                with patch.dict(inactive, conclusion="success"), self.assertRaisesRegex(ValueError, "Inactive route"):
-                    self.gate(rows, flag, "success")
-                page(2, job("select", 2), second)
-                with patch.object(job_receipts.time, "sleep"), self.assertRaisesRegex(ValueError, "Missing passing"):
-                    self.gate(rows, flag, "success", selected_at=2)
-                self.receipts.reset_mock()
+        first, second = lane("first", 1), lane("second", 2)
+        page(1, job("select", 1), first, lane("second", 1))
+        page(2, second)
+        self.gate(rows, "success")
+        self.assertEqual([call.args[0] for call in self.receipts.call_args_list],
+                         ["actions/runs/40/attempts/2/jobs?per_page=100", "actions/runs/40/attempts/2",
+                          "actions/runs/40/attempts/1/jobs?per_page=100"])
+        for state in ("failure", "cancelled", "skipped"):
+            with (self.subTest(state=state), patch.dict(second, conclusion=state),
+                  self.assertRaisesRegex(ValueError, "passing execution")):
+                self.gate(rows, "success")
+        setup, work = second["steps"]
+        with patch.dict(work, conclusion="skipped"), self.assertRaisesRegex(ValueError, "passing execution"):
+            self.gate(rows, "success")
+        for steps in ([setup], [setup, work, work]):
+            with self.subTest(steps=steps), patch.dict(second, steps=steps), self.assertRaisesRegex(ValueError, "expected one"):
+                self.gate(rows, "success")
+        page(2, second, second)
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            self.gate(rows, "success")
+        page(2, job("Lane second / Direct / worker", 2, ("Run GPU tests for second", "Upload group JUnit results")))
+        with self.assertRaisesRegex(ValueError, "unexpected job"):
+            self.gate(rows, "success")
+        page(2, job("select", 2), second)
+        with patch.object(job_receipts.time, "sleep"), self.assertRaisesRegex(ValueError, "Missing passing"):
+            self.gate(rows, "success", selected_at=2)

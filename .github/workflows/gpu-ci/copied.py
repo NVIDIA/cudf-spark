@@ -57,21 +57,15 @@ def databricks_rows(candidate, rev):
 
 
 def select():
-    """Emit the selected GPU groups and whether main has a dispatchable worker definition."""
+    """Emit standalone groups for queue dispatch and Databricks groups for the protected controller."""
     rev = json.loads(os.environ["REVISION"])
     rows, db = [], []
     if rev["checkout"] == "true":
         candidate = Path("candidate").resolve()
         rows = standalone_rows(candidate, rev)
         db = databricks_rows(candidate, rev)
-    registered = False
-    if rows:
-        # Relative workflow_call works on the first PR, before a dispatch worker exists on main.
-        files = api("contents/.github/workflows?ref=main")
-        check(isinstance(files, list) and 0 < len(files) < 1000, "Incomplete main workflow listing")
-        registered = any(f["type"] == "file" and f["name"] == "gpu-ci-worker.yml" for f in files)
     output(matrix=json.dumps({"include": rows}, separators=(",", ":")),
-           db_matrix=json.dumps({"include": db}, separators=(",", ":")), registered=str(registered).lower())
+           db_matrix=json.dumps({"include": db}, separators=(",", ":")))
 
 
 def confirm():
@@ -95,31 +89,21 @@ def result():
     rows = json.loads(selected["matrix"])["include"]
     check(isinstance(rows, list) and os.environ["LANE_RESULT"] == ("success" if rows else "skipped"),
           "Selected standalone GPU lanes did not all pass")
-    check(selected["registered"] in ("true", "false"), "Missing standalone worker route")
-    steps, inactive = {}, set()
+    steps = {}
     for row in db:
         check(row["kind"] == "databricks" and re.fullmatch(r"[0-9]+\.[0-9]+", row["runtime"])
               and row["mode"] in ("CI_PART1", "CI_PART2")
               and row["group"] == f"db-{row['runtime']}-part{row['mode'][-1]}", "Invalid Databricks group")
         steps[f"Databricks {row['runtime']} / {row['mode']}"] = ("Confirm Databricks cell build and tests",)
-    if rows:
-        for row in rows:
-            group = row["group"]
-            check(row["kind"] in ("unit", "integration") and re.fullmatch(r"[a-z0-9-]+", group),
-                  "Invalid standalone job")
-            queued = f"Lane {group} / Standalone"
-            direct = f"Lane {group} / Direct"
-            native = direct + " / worker"
-            if selected["registered"] == "true":
-                steps[queued] = ("Run the shim group",)
-                inactive.update((direct, native))
-            else:
-                steps[native] = (f"Run GPU tests for {group}", "Upload group JUnit results")
-                inactive.add(queued)
+    for row in rows:
+        group = row["group"]
+        check(row["kind"] in ("unit", "integration") and re.fullmatch(r"[a-z0-9-]+", group),
+              "Invalid standalone job")
+        steps[f"Lane {group} / Standalone"] = ("Run the shim group",)
     check(len(steps) == len(rows) + len(db), "Duplicate GPU CI group")
     if steps:
         require_jobs(int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]),
-                     steps, inactive, api, int(selected["attempt"]))
+                     steps, set(), api, int(selected["attempt"]))
     print(f"GPU CI passed: {len(db)} Databricks and {len(rows)} standalone groups")
 
 

@@ -58,11 +58,6 @@ def active_copy(number, sha, run_id, attempt, *, worker=False, selected=None):
           and os.environ["GITHUB_SHA"] == sha and re.fullmatch(r"[0-9a-f]{40}", sha),
           "Invalid approved GPU source or run attempt")
     label = f"GPU CI run {run_id} attempt {attempt}"
-    # A native worker is already executing in this push even if the run API still reports queued.
-    native_worker = (worker and os.environ.get("GITHUB_EVENT_NAME") == "push"
-                     and os.environ.get("GITHUB_ACTOR") == "copy-pr-bot[bot]"
-                     and os.environ.get("GITHUB_RUN_ID") == run_id
-                     and os.environ.get("GITHUB_RUN_ATTEMPT") == attempt)
     deadline = time.monotonic() + 30
     reason = "not yet visible"
 
@@ -99,12 +94,11 @@ def active_copy(number, sha, run_id, attempt, *, worker=False, selected=None):
                   f"{label}: expected {key}={value!r}, got {actual!r}")
         check("conclusion" in copy, f"{label}: missing run conclusion")
         status, conclusion = copy.get("status"), copy["conclusion"]
-        if conclusion is None and (status == "in_progress" or (native_worker and status == "queued")):
+        if conclusion is None and status == "in_progress":
             # A dispatched worker must corroborate its inputs with the verified parent's selection.
-            dispatched = worker and not native_worker
-            marker = dispatch_marker(copy, deadline) if dispatched else None
+            marker = dispatch_marker(copy, deadline) if worker else None
             pr, rev = verify(copy, number, selected=selected)
-            if dispatched:
+            if worker:
                 check(marker == f"Selected {rev['merge']} policy {rev['policy']} target {pr['base']['ref']}",
                       "PR revision or test policy changed from the parent GPU selection")
             return pr, rev
