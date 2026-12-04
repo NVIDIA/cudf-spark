@@ -238,9 +238,12 @@ object GpuParquetFileFormat {
   private[rapids] val GZIP_PRE_SPLIT_POOL_DIVISOR = 64L
   private[rapids] val GZIP_PRE_SPLIT_MIN_BYTES = 64L * 1024L * 1024L
 
-  def maxWriteBatchBytes(
+  def maxWriteBatchBytes(compressionType: CompressionType): Option[Long] =
+    maxWriteBatchBytesForPool(compressionType, GpuDeviceManager.getPoolSizeLimit)
+
+  def maxWriteBatchBytesForPool(
       compressionType: CompressionType,
-      poolSize: Long = GpuDeviceManager.getPoolSizeLimit): Option[Long] = {
+      poolSize: Long): Option[Long] = {
     if (compressionType == CompressionType.GZIP && poolSize > 0) {
       Some(math.max(poolSize / GZIP_PRE_SPLIT_POOL_DIVISOR, GZIP_PRE_SPLIT_MIN_BYTES))
     } else {

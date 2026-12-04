@@ -205,20 +205,19 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
       dataTypes != null && dataTypes.nonEmpty
   }
 
-  private def splitBatchForWrite(
-      spillableBatch: SpillableColumnarBatch,
+  // protected for testing
+  protected[this] def contiguousSplitBatch(
+      sb: SpillableColumnarBatch,
       maxBytes: Long): Array[SpillableColumnarBatch] = {
-    val numRows = spillableBatch.numRows()
-    val sizeBytes = spillableBatch.sizeInBytes
-    val dataTypes = spillableBatch.dataTypes
+    val numRows = sb.numRows()
+    val sizeBytes = sb.sizeInBytes
+    val dataTypes = sb.dataTypes
     val ceilSplits = (sizeBytes - 1L) / maxBytes + 1L
     val numSplits = math.min(numRows.toLong, ceilSplits).toInt
     val splitIndices = GpuBatchUtils.generateSplitIndices(numRows, numSplits)
-    val cts = withRetryNoSplit(spillableBatch) { sb =>
-      withResource(sb.getColumnarBatch()) { cb =>
-        withResource(GpuColumnVector.from(cb)) { tbl =>
-          tbl.contiguousSplit(splitIndices: _*)
-        }
+    val cts = withResource(sb.getColumnarBatch()) { cb =>
+      withResource(GpuColumnVector.from(cb)) { tbl =>
+        tbl.contiguousSplit(splitIndices: _*)
       }
     }
     val slices = new Array[SpillableColumnarBatch](cts.length)
@@ -232,6 +231,30 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
         }
       }
       slices
+    }
+  }
+
+  private def splitBatchForWrite(
+      spillableBatch: SpillableColumnarBatch,
+      maxBytes: Long): Array[SpillableColumnarBatch] = {
+    if (includeRetry) {
+      val result = new mutable.ArrayBuffer[SpillableColumnarBatch]()
+      closeOnExcept(result) { _ =>
+        withResource(withRetry(spillableBatch, splitSpillableInHalfByRows) { sb =>
+          if (shouldPreSplit(sb, maxBytes)) {
+            contiguousSplitBatch(sb, maxBytes)
+          } else {
+            Array(sb.incRefCount())
+          }
+        }) { iter =>
+          iter.foreach(result ++= _)
+        }
+      }
+      result.toArray
+    } else {
+      withRetryNoSplit(spillableBatch) { sb =>
+        contiguousSplitBatch(sb, maxBytes)
+      }
     }
   }
 
@@ -267,9 +290,13 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
       while (pending.nonEmpty) {
         val batch = pending.remove(0)
         if (maxBytes.exists(shouldPreSplit(batch, _))) {
-          val slices = splitBatchForWrite(batch, maxBytes.get)
+          val splitStart = System.nanoTime
+          val slices = nvtxId {
+            splitBatchForWrite(batch, maxBytes.get)
+          }
+          totalGpuTime += System.nanoTime - splitStart
           // Prepend in reverse so slices stay in row order and oversized slices from skewed
-          // variable-width rows are split again before encoding.
+          // variable-width rows are split again before encoding (numRows strictly decreases).
           var i = slices.length - 1
           while (i >= 0) {
             slices(i) +=: pending
