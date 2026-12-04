@@ -111,13 +111,15 @@ class RapidsShuffleThreadedReaderSuite
       corruptFirstHeader: Boolean = false,
       verifySubmissionLimit: Boolean = false,
       cleanupReadFailure: Boolean = false,
-      corruptResumedBlock: Boolean = false): Unit = {
+      corruptResumedBlock: Boolean = false,
+      noBatchFrame: Boolean = false): Unit = {
     // SparkSessionHolder applies SQL settings, while the fetcher reads SparkEnv.conf.
     SparkSessionHolder.withSparkSession(new SparkConf(false), _ => {
       val conf = SparkEnv.get.conf
       val settings = Map(
         "spark.shuffle.compress" ->
-          (corruptFirstHeader || cleanupReadFailure || corruptResumedBlock).toString,
+          (corruptFirstHeader || cleanupReadFailure ||
+            corruptResumedBlock || noBatchFrame).toString,
         "spark.shuffle.detectCorrupt" -> "true",
         "spark.shuffle.detectCorrupt.useExtraMemory" -> "false",
         "spark.shuffle.checksum.enabled" -> "false")
@@ -181,7 +183,15 @@ class RapidsShuffleThreadedReaderSuite
         val fetchedStreams = new AtomicInteger()
         val buffers = (0 until numMaps).map { mapId =>
           // Create a ManagedBuffer with the shuffle data.
-          val nioBuffer = new NioManagedBuffer(ByteBuffer.wrap(byteOutputStream.toByteArray))
+          val bytes = if (noBatchFrame) {
+            val compressed = new ByteArrayOutputStream()
+            new com.github.luben.zstd.ZstdOutputStream(compressed).close()
+            assert(compressed.size() > 0, "Fetcher must receive a nonempty block")
+            compressed.toByteArray
+          } else {
+            byteOutputStream.toByteArray
+          }
+          val nioBuffer = new NioManagedBuffer(ByteBuffer.wrap(bytes))
           val managedBuffer = new RecordingManagedBuffer(nioBuffer, injectError) {
             override def createInputStream(): InputStream = {
               fetchedStreams.incrementAndGet()
@@ -277,10 +287,12 @@ class RapidsShuffleThreadedReaderSuite
           serializer,
           new SparkConf()
             .set(config.SHUFFLE_COMPRESS,
-              corruptFirstHeader || cleanupReadFailure || corruptResumedBlock)
+              corruptFirstHeader || cleanupReadFailure || corruptResumedBlock || noBatchFrame)
             .set(config.SHUFFLE_SPILL_COMPRESS, false)) {
           override def wrapForCompression(blockId: BlockId, stream: InputStream): InputStream = {
-            if (cleanupReadFailure) {
+            if (noBatchFrame) {
+              new com.github.luben.zstd.ZstdInputStream(stream)
+            } else if (cleanupReadFailure) {
               if (blockId == ShuffleBlockId(shuffleId, 1, reduceId)) {
                 new FilterInputStream(stream) {
                   private def awaitClose(): Nothing = {
@@ -341,7 +353,24 @@ class RapidsShuffleThreadedReaderSuite
           mapOutputTracker = mapOutputTracker,
           numReaderThreads = numReaderThreads)
 
-        if (cleanupReadFailure) {
+        if (noBatchFrame) {
+          try {
+            failAfter(Span(10, Seconds)) {
+              val error = intercept[IllegalStateException] {
+                shuffleReader.read().next()
+              }
+              assert(error.getMessage.contains("contains no batch"))
+              assert(error.getMessage.contains(s"shuffle_${shuffleId}_"))
+            }(ThreadSignaler)
+          } finally {
+            try {
+              taskContext.markTaskCompleted(None)
+            } catch {
+              case completion: TaskCompletionListenerException =>
+                assert(completion.getMessage.contains("contains no batch"))
+            }
+          }
+        } else if (cleanupReadFailure) {
           val previousContext = TaskContext.get()
           TaskContext.setTaskContext(taskContext)
           try {
@@ -455,6 +484,10 @@ class RapidsShuffleThreadedReaderSuite
         }
       }
     })
+  }
+
+  test("nonempty compressed block without a batch fails instead of hanging") {
+    runShuffleRead(numReaderThreads = 2, noBatchFrame = true)
   }
 
   test("resumed block corruption registers the task fetch failure") {

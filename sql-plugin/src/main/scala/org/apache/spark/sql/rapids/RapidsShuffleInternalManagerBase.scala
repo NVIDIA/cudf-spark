@@ -1449,7 +1449,11 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       private var nextBatchSize = {
         var success = false
         try {
-          val res = batchIter.peekNextBatchSize().getOrElse(0L)
+          // Spark fetches only nonempty blocks, each of which must contain a batch.
+          // An absent first header is invalid; a present zero-size batch is valid.
+          val res = batchIter.peekNextBatchSize().getOrElse {
+            throw new IllegalStateException(s"Shuffle block $blockId contains no batch")
+          }
           success = true
           res
         } finally {
