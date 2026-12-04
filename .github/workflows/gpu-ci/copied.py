@@ -1,12 +1,13 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Select and report standalone tests on a copy-pr-bot push. No workspace credentials."""
+"""Select and report GPU lanes on a copy-pr-bot push. No workspace credentials."""
 
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -35,20 +36,42 @@ def revision(selected=None):
     if rev["policy"][0] == "0" and re.fullmatch(rf"release/{RELEASE_VERSION}", branch):
         # The copy's proposed floor cannot decide whether we inspect the target's policy.
         checkout = True
-    return dict(**rev, number=ref[1], branch=branch, checkout=str(checkout).lower())
+    context = dict(**rev, number=ref[1], branch=branch, checkout=str(checkout).lower())
+    if selected is None:
+        # JSON keeps the verified title on one output line. Only policy flags bind the final result.
+        context["title_json"] = json.dumps(pr["title"])
+    return context
+
+
+def databricks_rows(candidate, rev):
+    """Use the trusted controller's branch and path rules, with runtime data from the tested merge."""
+    controller = runpy.run_path("db-control/.github/workflows/databricks-ci/source.py")
+    title = json.loads(rev["title_json"])
+    check(controller["title_policy"](title) == rev["policy"], "Databricks title policy does not match selection")
+    if not controller["eligible_branch"](rev["branch"], rev["policy"]):
+        return []
+    rows = controller["db_rows"](candidate, rev, title)
+    check(len(rows) <= controller["MAX_LANES"] and len({row["group"] for row in rows}) == len(rows),
+          "Too many or duplicate Databricks lanes")
+    return rows
 
 
 def select():
     """Emit the selected GPU groups and whether main has a dispatchable worker definition."""
     rev = json.loads(os.environ["REVISION"])
-    rows = standalone_rows(Path("candidate").resolve(), rev) if rev["checkout"] == "true" else []
+    rows, db = [], []
+    if rev["checkout"] == "true":
+        candidate = Path("candidate").resolve()
+        rows = standalone_rows(candidate, rev)
+        db = databricks_rows(candidate, rev)
     registered = False
     if rows:
         # Relative workflow_call works on the first PR, before a dispatch worker exists on main.
         files = api("contents/.github/workflows?ref=main")
         check(isinstance(files, list) and 0 < len(files) < 1000, "Incomplete main workflow listing")
         registered = any(f["type"] == "file" and f["name"] == "gpu-ci-worker.yml" for f in files)
-    output(matrix=json.dumps({"include": rows}, separators=(",", ":")), registered=str(registered).lower())
+    output(matrix=json.dumps({"include": rows}, separators=(",", ":")),
+           db_matrix=json.dumps({"include": db}, separators=(",", ":")), registered=str(registered).lower())
 
 
 def confirm():
@@ -62,8 +85,10 @@ def result():
     """Require the trusted DB result and passing standalone lanes for the approved revision."""
     plan = json.loads(os.environ["PLAN"])
     check(plan["result"] == "success", "Standalone GPU selection did not succeed")
-    check(os.environ["DB_RESULT"] == "success", f"Databricks CI did not pass: {os.environ['DB_RESULT']}")
     selected = plan["outputs"]
+    db = json.loads(selected["db_matrix"])["include"]
+    check(isinstance(db, list) and os.environ["DB_RESULT"] == ("success" if db else "skipped"),
+          f"Databricks CI did not pass the selected lanes: {os.environ['DB_RESULT']}")
     tested = revision((selected["base"], selected["merge"]))
     check(all(selected.get(k) == v for k, v in tested.items() if k != "checkout"),
           "PR changed after standalone GPU selection")
@@ -71,8 +96,13 @@ def result():
     check(isinstance(rows, list) and os.environ["LANE_RESULT"] == ("success" if rows else "skipped"),
           "Selected standalone GPU lanes did not all pass")
     check(selected["registered"] in ("true", "false"), "Missing standalone worker route")
+    steps, inactive = {}, set()
+    for row in db:
+        check(row["kind"] == "databricks" and re.fullmatch(r"[0-9]+\.[0-9]+", row["runtime"])
+              and row["mode"] in ("CI_PART1", "CI_PART2")
+              and row["group"] == f"db-{row['runtime']}-part{row['mode'][-1]}", "Invalid Databricks group")
+        steps[f"Databricks {row['runtime']} / {row['mode']}"] = ("Confirm Databricks cell build and tests",)
     if rows:
-        steps, inactive = {}, set()
         for row in rows:
             group = row["group"]
             check(row["kind"] in ("unit", "integration") and re.fullmatch(r"[a-z0-9-]+", group),
@@ -86,10 +116,11 @@ def result():
             else:
                 steps[native] = (f"Run GPU tests for {group}", "Upload group JUnit results")
                 inactive.add(queued)
-        check(len(steps) == len(rows), "Duplicate standalone group")
+    check(len(steps) == len(rows) + len(db), "Duplicate GPU CI group")
+    if steps:
         require_jobs(int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]),
                      steps, inactive, api, int(selected["attempt"]))
-    print(f"GPU CI passed: Databricks result verified, {len(rows)} standalone groups")
+    print(f"GPU CI passed: {len(db)} Databricks and {len(rows)} standalone groups")
 
 
 if __name__ == "__main__":

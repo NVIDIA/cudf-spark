@@ -24,7 +24,7 @@ jobs:
     if: >-
       github.repository == 'NVIDIA/cudf-spark' && github.ref == 'refs/heads/main' &&
       github.workflow_ref == 'NVIDIA/cudf-spark/.github/workflows/databricks-ci.yml@refs/heads/main' &&
-      github.event_name == 'workflow_run' && github.event.action == 'in_progress' &&
+      github.event_name == 'workflow_run' && github.event.action == 'requested' &&
       github.event.workflow_run.run_attempt == 1 &&
       github.event.workflow_run.actor.login == 'copy-pr-bot[bot]'
     runs-on: ubuntu-latest
@@ -73,7 +73,9 @@ jobs:
           /usr/bin/python3 -I control/.github/workflows/databricks-ci/attempts.py run \
             --runtime "$DB_RUNTIME" --mode "$DB_MODE" --candidate candidate --merge-sha "$EXPECTED_MERGE" \
             --state-dir "$RUNNER_TEMP/db-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DB_RUNTIME-$DB_MODE" "${args[@]}"
-      - name: Confirm cluster cleanup
+      - name: Clean up the cluster
+        id: teardown
+        continue-on-error: true
         if: always() && steps.attempts.outcome != 'skipped' && steps.attempts.outcome != ''
         timeout-minutes: 15
         env: *db-credentials
@@ -81,3 +83,12 @@ jobs:
           /usr/bin/python3 -I control/.github/workflows/databricks-ci/attempts.py cleanup \
             --runtime "$DB_RUNTIME" --mode "$DB_MODE" \
             --state-dir "$RUNNER_TEMP/db-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DB_RUNTIME-$DB_MODE"
+      - name: Confirm cluster cleanup
+        if: always() && steps.teardown.outcome == 'success'
+        run: echo 'Cluster cleanup confirmed.'
+      - name: Report unconfirmed cluster cleanup
+        if: always() && (steps.teardown.outcome == 'failure' || steps.teardown.outcome == 'cancelled')
+        run: |
+          message="Cleanup is unconfirmed for $DB_RUNTIME / $DB_MODE. Before retrying this cell, wait for the hourly cleanup on main to finish all three profiles after this controller attempt ends."
+          echo "::warning::$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"

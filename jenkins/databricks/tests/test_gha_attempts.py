@@ -124,7 +124,7 @@ class GhaAttemptsTest(unittest.TestCase):
 
     def test_success_then_post_cleanup(self):
         self.run_row()
-        self.assertEqual(self.api.writes(), ["create", "delete", "permanent-delete"])
+        self.assertEqual(self.api.writes(), ["create"])
         self.assertEqual(self.api.calls[-1], ("GET", "get"))
         self.adapter.source_manifest.assert_called_once_with(self.args.candidate.resolve(), self.args.merge_sha)
         build, test = self.adapter.run_workload.call_args_list
@@ -251,10 +251,10 @@ class GhaAttemptsTest(unittest.TestCase):
             return self.api.api(method, path, **fields)
         self.client.return_value = workspace
         self.run_row()
+        self.post()
         self.assertEqual([c.args[0].get("page_token") for c in listing.call_args_list],
                          [None, "next", None, "next"])
-        state = json.loads((self.args.state_dir / "aws2-1/state.json").read_text())
-        self.assertTrue(state["purge_accepted"] and state["cleanup_complete"])
+        self.assertTrue((self.args.state_dir / "cleanup-complete").is_file())
         self.post()
         self.assertEqual(self.api.writes(), ["create", "delete", "permanent-delete"])
 
@@ -268,8 +268,9 @@ class GhaAttemptsTest(unittest.TestCase):
                 return listing()
             return self.api.api(method, path, **fields)
         self.client.return_value = workspace
-        with self.assertRaisesRegex(attempts.Failure, "list denied"):
-            self.run_row()
+        self.run_row()
+        with self.assertRaisesRegex(RuntimeError, "list denied"):
+            self.post()
         self.post()
         self.assertEqual(listing.call_count, 2)
         self.assertEqual(self.api.writes(), ["create", "delete", "permanent-delete"])
@@ -283,8 +284,9 @@ class GhaAttemptsTest(unittest.TestCase):
                 raise attempts.https.TransientRequest("purge response lost")
             return result
         self.client.return_value = ambiguous
-        with self.assertRaisesRegex(attempts.Failure, "purge response lost"):
-            self.run_row()
+        self.run_row()
+        with self.assertRaisesRegex(attempts.https.TransientRequest, "purge response lost"):
+            self.post()
         with self.assertRaisesRegex(attempts.https.InvalidClusterParameter, "INVALID_PARAMETER_VALUE"):
             self.post()
         self.assertEqual(self.api.writes(), ["create", "delete", "permanent-delete"])
@@ -320,8 +322,9 @@ class GhaAttemptsTest(unittest.TestCase):
             result = self.api.api(method, path, **fields)
             return {"error_code": "INVALID_PARAMETER_VALUE"} if path.endswith("/permanent-delete") else result
         self.client.return_value = workspace
+        self.run_row()
         with self.assertRaisesRegex(attempts.Failure, "purge acceptance not confirmed"):
-            self.run_row()
+            self.post()
         with self.assertRaises(attempts.https.InvalidClusterParameter):
             self.post()
         self.assertEqual(self.api.writes(), ["create", "delete", "permanent-delete"])
@@ -354,6 +357,8 @@ class GhaAttemptsTest(unittest.TestCase):
             return 0
         self.adapter.run_workload.side_effect = fail
         self.run_row()
+        self.assertEqual(self.api.writes(), ["create", "permanent-delete", "create"])
+        self.post()
         self.assertEqual(self.api.writes(), ["create", "permanent-delete", "create", "delete", "permanent-delete"])
         self.assertIsNone(attempts.confirmed_infra({"state": "RUNNING", "termination_reason": {
             "code": "CLOUD_PROVIDER_RESOURCE_STOCKOUT"}}))

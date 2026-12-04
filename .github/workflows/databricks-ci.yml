@@ -6,7 +6,8 @@ run-name: ${{ github.event.workflow_run.run_attempt == 1 && format('Databricks f
 on:
   workflow_run:
     workflows: ['GPU CI']
-    types: [in_progress]
+    # Start on the original GPU request, not on later job starts or GPU reruns.
+    types: [requested]
     branches: ['pull-request/[0-9]+']
 
 permissions: {}
@@ -15,13 +16,14 @@ jobs:
   select:
     if: >-
       github.repository == 'NVIDIA/cudf-spark' &&
-      github.event.action == 'in_progress' && github.event.workflow_run.run_attempt == 1 &&
+      github.event.action == 'requested' && github.event.workflow_run.run_attempt == 1 &&
       github.event.workflow_run.actor.login == 'copy-pr-bot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: {contents: read, actions: read, pull-requests: read}
     outputs:
       # Bind the result to the verified revision even if checkout or lane selection fails.
+      controller: ${{ steps.owner.outputs.controller }}
       base: ${{ steps.source.outputs.base }}
       head: ${{ steps.source.outputs.head }}
       merge: ${{ steps.source.outputs.merge }}
@@ -34,16 +36,24 @@ jobs:
     steps:
       - uses: &checkout actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: {ref: '${{ github.sha }}', path: control, persist-credentials: false}
+      - id: owner
+        name: Identify the controller for this GPU run
+        run: python3 -I control/.github/workflows/databricks-ci/source.py --owner
+        env: {GH_TOKEN: '${{ github.token }}'}
       - id: source
+        name: Verify the owned GPU request
+        if: steps.owner.outputs.controller == github.run_id
         run: python3 -I control/.github/workflows/databricks-ci/source.py
         env: {GH_TOKEN: '${{ github.token }}'}
       - uses: *checkout
+        if: steps.owner.outputs.controller == github.run_id
         with:
           ref: ${{ steps.source.outputs.merge }}
           path: candidate
           fetch-depth: 2
           persist-credentials: false
       - id: plan
+        if: steps.owner.outputs.controller == github.run_id
         name: Selected ${{ steps.source.outputs.merge }} policy ${{ steps.source.outputs.policy }} target ${{ steps.source.outputs.base_branch }}
         run: python3 -I control/.github/workflows/databricks-ci/source.py --candidate candidate
         env:
@@ -57,7 +67,7 @@ jobs:
   lane:
     name: Lane ${{ matrix.group }} / Databricks
     needs: select
-    if: needs.select.outputs.matrix != '' && needs.select.outputs.matrix != '{"include":[]}'
+    if: needs.select.outputs.controller == github.run_id && needs.select.outputs.matrix != '' && needs.select.outputs.matrix != '{"include":[]}'
     # Only validated registrations compete; a manual retry does not displace a newer automatic run.
     concurrency:
       group: gpu-validation-${{ needs.select.outputs.pull-number }}-${{ matrix.group }}-${{ (github.run_attempt > 1 || github.event.workflow_run.run_attempt > 1) && github.run_id || 'auto' }}
@@ -83,8 +93,8 @@ jobs:
   result:
     name: Databricks result ${{ needs.select.outputs.merge }} policy ${{ needs.select.outputs.policy }} target ${{ needs.select.outputs.base-branch }}
     if: >-
-      always() && github.repository == 'NVIDIA/cudf-spark' &&
-      github.event.action == 'in_progress' && github.event.workflow_run.run_attempt == 1 &&
+      always() && needs.select.outputs.controller == github.run_id && github.repository == 'NVIDIA/cudf-spark' &&
+      github.event.action == 'requested' && github.event.workflow_run.run_attempt == 1 &&
       github.event.workflow_run.actor.login == 'copy-pr-bot[bot]'
     needs: [select, lane]
     runs-on: ubuntu-latest

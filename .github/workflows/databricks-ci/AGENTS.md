@@ -10,7 +10,8 @@
   scheduling and reporting. For a new shim, also verify the driver
   [build script](../../../jenkins/databricks/build.sh) selects its Maven profile;
   discovery does not add product support.
-- [attempts.py](attempts.py) owns retry decisions and immediate cleanup.
+- [attempts.py](attempts.py) cleans failed attempts before fallback. After passing tests,
+  the separate cleanup step reports teardown problems without failing the workload.
   If job names or ownership tags change, update [prior-cleanup.py](prior-cleanup.py)
   and [cleanup-orphans.py](cleanup-orphans.py) together. Never delete an
   unverified cluster or start a replacement after uncertain teardown.

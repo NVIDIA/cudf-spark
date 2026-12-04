@@ -113,11 +113,12 @@ def verify(get, run, attempt, runtime, mode):
             continue
         require(row["status"] == "completed" and row["conclusion"] in TERMINAL,
                 f"Unknown prior result for {cell}, attempt {n}")
-        if row["conclusion"] in ("success", "skipped"):
+        if row["conclusion"] == "skipped":
             continue
         if (row["conclusion"] == "cancelled" and "started_at" in row and row["started_at"] is None
                 and row.get("steps") == [] and row.get("runner_id") == 0):
             continue  # Cancelled before a runner or any step started.
+        # A passing workload can have an unconfirmed teardown. Only the confirmation step proves cleanup.
         steps = row.get("steps", [])
         if completed(named(steps, BUILD), "skipped") or completed(named(steps, CLEANUP), "success"):
             continue

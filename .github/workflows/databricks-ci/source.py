@@ -25,7 +25,7 @@ class GitHubReadUnavailable(ValueError):
     """The GET could not complete within its transient retry budget."""
 
 
-def api(path, *, timeout=45):
+def api(path, *, timeout=45, registering_run=False):
     """Retry transient GitHub reads within the caller's deadline."""
     deadline = time.monotonic() + timeout
     for attempt in (1, 2, 3):
@@ -43,6 +43,8 @@ def api(path, *, timeout=45):
             transport = re.search(r"\b(EOF|connection reset by peer|connection refused|"
                                   r"TLS handshake timeout|i/o timeout)\b", detail, re.I)
             transient = int(http[1]) in (408, 500, 502, 503, 504) if http else bool(transport)
+            if registering_run and http and http[1] == "404":
+                transient = True  # A requested event can precede the run ID becoming readable.
             match = http or transport
             cause = match[0] if match else f"gh exit {exc.returncode}"
             message = f"GitHub GET {path} failed ({cause}, attempt {attempt}/3)"
@@ -60,11 +62,12 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def request(original=None, *, allow_newer_attempt=False):
+def request(original=None, *, allow_newer_attempt=False, registering=False):
     """Verify the latest copy-bot run for the copied head and return it with the PR number."""
     if original is None:
         original = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
-    run = api("actions/runs/" + str(int(original["id"])))
+    path = "actions/runs/" + str(int(original["id"]))
+    run = api(path, timeout=15, registering_run=True) if registering else api(path)
     branch = run["head_branch"]
     match = re.fullmatch(r"pull-request/([1-9][0-9]*)", branch)
     check(os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_REF"] == "refs/heads/main"
@@ -77,10 +80,78 @@ def request(original=None, *, allow_newer_attempt=False):
           "Not the current copy-pr-bot GPU CI request")
     head = run["head_sha"]
     check(api(f"git/ref/heads/{branch}")["object"]["sha"] == head, "Copied branch has advanced")
-    runs = api(f"actions/workflows/{run['workflow_id']}/runs?branch={branch}&event=push&head_sha={head}&per_page=1")
-    check(runs["workflow_runs"] and runs["workflow_runs"][0]["id"] == run["id"],
-          "A newer GPU CI registration owns this PR result")
-    return run, match[1]
+    listing = f"actions/workflows/{run['workflow_id']}/runs?branch={branch}&event=push&head_sha={head}&per_page=1"
+    for delay in ((0, 1, 2) if registering else (0,)):
+        if delay:
+            time.sleep(delay)
+        runs = api(listing, timeout=10 if registering else 45)["workflow_runs"]
+        if runs and runs[0]["id"] == run["id"]:
+            return run, match[1]
+        check(registering and (not runs or runs[0]["run_number"] < run["run_number"]),
+              "A newer GPU CI registration owns this PR result")
+    raise ValueError(f"GPU registration {run['id']} did not become visible in the copied branch listing")
+
+
+def controller_owner(parent):
+    """Elect the first protected controller for this native run, including queued registrations."""
+    run_id = int(os.environ["GITHUB_RUN_ID"])
+    deadline = time.monotonic() + 45
+
+    def get(path):
+        """Keep every registration lookup inside the same ownership-verification deadline."""
+        remaining = deadline - time.monotonic()
+        check(remaining > 0, f"Timed out verifying controller ownership for GPU run {parent['id']}")
+        return api(path, timeout=min(remaining, 15))
+
+    current = api(f"actions/runs/{run_id}", timeout=15, registering_run=True)
+    title = f"Databricks for GPU {parent['id']}"
+    workflow = current["workflow_id"]
+
+    def protected_title(row):
+        """Return the run title only for registrations from the trusted workflow and bot."""
+        identity = (row.get("event"), row.get("head_branch"), row.get("path"),
+                    (row.get("repository") or {}).get("full_name"), (row.get("head_repository") or {}).get("full_name"),
+                    (row.get("actor") or {}).get("login"))
+        check(all(isinstance(value, str) and value for value in identity),
+              f"Incomplete identity for controller registration {row['id']}")
+        if identity != ("workflow_run", "main", ".github/workflows/databricks-ci.yml", REPO, REPO, "copy-pr-bot[bot]"):
+            return None
+        value = row["display_title"]
+        check(isinstance(value, str) and (value == "Databricks already scheduled"
+              or re.fullmatch(r"Databricks for GPU [1-9][0-9]*", value)),
+              f"Unrecognized protected controller title on run {row['id']}")
+        return value
+
+    last = current["run_number"]
+    check(current["id"] == run_id and last == int(os.environ["GITHUB_RUN_NUMBER"]) and last > 0
+          and 0 < current["run_attempt"] <= int(os.environ["GITHUB_RUN_ATTEMPT"])
+          and current["head_sha"] == os.environ["GITHUB_SHA"] and protected_title(current) == title,
+          f"Unexpected controller identity for run {run_id}")
+    start, end = parent["created_at"], current["created_at"]
+    check(start <= end, "Databricks controller predates native approval")
+    # Pin the upper bound to this controller's original creation, even on a much later retry.
+    window = f"actions/workflows/{workflow}/runs?created={quote('<=' + end, safe='')}&per_page=100"
+    for delay in (0, 1, 2):
+        if delay:
+            time.sleep(delay)
+        # Read all statuses, branches, and events. An omitted run number could hide a queued
+        # owner; the search ends only at a run strictly older than the native approval, or run 1.
+        rows = []
+        for page in range(1, 11):
+            batch = get(f"{window}&page={page}")["workflow_runs"]
+            rows.extend(r for r in batch if r["run_number"] <= last)
+            if len(batch) < 100 or any(r["created_at"] < start for r in rows):
+                break
+        first = 1 + max((r["run_number"] for r in rows if r["created_at"] < start), default=0)
+        ordered = sorted((r for r in rows if r["run_number"] >= first), key=lambda r: r["run_number"])
+        if not ordered or len(ordered) != last - first + 1 or any(
+                r["run_number"] != n for n, r in enumerate(ordered, first)):
+            continue
+        check(all(r["workflow_id"] == workflow and start <= r["created_at"] <= end for r in ordered)
+              and len({r["id"] for r in ordered}) == len(ordered) and ordered[-1]["id"] == run_id
+              and protected_title(ordered[-1]) == title, "Inconsistent controller registration history")
+        return next(r["id"] for r in ordered if protected_title(r) == title)
+    raise ValueError(f"Incomplete controller registrations for GPU run {parent['id']}; retry selection on run {run_id}")
 
 
 def title_policy(title):
@@ -212,20 +283,27 @@ def require_lanes(rows):
 
 
 def main():
-    """Verify the approved source, plan Databricks cells or confirm their completion and cleanup."""
+    """Verify the approved source, plan Databricks cells or confirm their workload results."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--owner", action="store_true", help="Identify the sole protected controller for this approval")
     parser.add_argument("--candidate", type=Path, help="Also select tests for the checked-out merge")
     parser.add_argument("--cell", action="store_true", help="Verify this Databricks runtime and part before allocation")
-    parser.add_argument("--receipt", action="store_true", help="Confirm the required DB cells and cleanup")
+    parser.add_argument("--receipt", action="store_true", help="Confirm the required DB builds and tests")
     args = parser.parse_args()
     if args.cell and not args.candidate:
         parser.error("--cell requires --candidate")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    check(os.environ["GITHUB_EVENT_NAME"] == "workflow_run" and event["action"] == "in_progress"
+    check(os.environ["GITHUB_EVENT_NAME"] == "workflow_run" and event["action"] == "requested"
           and event["workflow_run"]["run_attempt"] == 1,
           "Databricks can start only on the original native GPU run")
     # The original copy starts Databricks once. Later standalone results and retries are independent.
-    run, number = request(event["workflow_run"], allow_newer_attempt=True)
+    run, number = request(event["workflow_run"], allow_newer_attempt=True, registering=args.owner)
+    if args.owner:
+        owner = controller_owner(run)
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            print(f"controller={owner}", file=out)
+        print(f"Databricks controller for GPU run {run['id']}: {owner}")
+        return
     selected = None
     if args.candidate or args.receipt:
         check(all(os.environ.get("EXPECTED_" + k) for k in ("BASE", "HEAD", "MERGE", "TARGET", "POLICY")),

@@ -7,8 +7,9 @@ selects both test parts for each supported DBR. `[reduced-it]` changes the tests
 selection; `[skip ci]` wins. A verified no-impact change needs no cluster.
 For a documentation-only PR, use `[databricks] [reduced-it]` in the title
 before requesting `/ok to test` to run reduced Databricks tests without
-standalone UT or IT. Open the PR's **Databricks CI** check for the run link
-and per-cell logs. A failed Databricks run blocks the **GPU CI gate**.
+standalone UT or IT. Open the runtime/part lane in **GPU CI** for its protected
+job logs. The wait for a protected runner is separate from the test timeout.
+Failed or missing build or test results block the **GPU CI gate**.
 
 [paths.json](paths.json) separates the CPU helper-test paths from the cluster
 selection rules. The controller reads the cluster rules from trusted `main`.
@@ -23,8 +24,8 @@ classified infrastructure failures can advance, and only after confirmed
 termination and cleanup. Build failures, product-test failures and ambiguous
 cluster creation stop the cell. If creation or teardown is unconfirmed,
 reconcile the cluster by the CI build tag before retrying. An always-run
-cleanup step and the cluster idle timeout are safeguards, not proof of
-cleanup after a runner is lost. An independent [hourly cleanup](../databricks-cleanup.yml)
+cleanup step reports a warning if it cannot confirm teardown; that warning does
+not turn passing tests red. An independent [hourly cleanup](../databricks-cleanup.yml)
 rechecks the cluster's CI creator, ownership tags, name, profile and completed
 GitHub attempt before deleting it. It leaves active and unrelated clusters alone.
 
@@ -52,6 +53,7 @@ Hourly cleanup reports an error if it cannot verify a workspace.
   isolated CI cache. The runner uses the workspace HTTPS API; no SSH or
   bastion credentials are needed.
 
-After each phase, the Actions console shows stdout and stderr tails. Failed
+While a phase runs, the Actions console names it: `Databricks build still running`
+or `Databricks test still running`. After each phase it shows stdout and stderr tails. Failed
 phases also show bounded diagnostic excerpts. No cloud credentials are passed
 to the source under test.

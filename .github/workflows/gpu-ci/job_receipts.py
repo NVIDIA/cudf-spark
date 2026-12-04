@@ -94,7 +94,7 @@ def require_jobs(run, current, steps, inactive, api, selection_attempt):
                 by_name = {}
                 for job in jobs:
                     name = job["name"]
-                    if name == "select" or name.startswith("Lane "):
+                    if name == "select" or name.startswith("Lane ") or name in steps:
                         if name in inactive and (job["status"], job["conclusion"]) != ("completed", "skipped"):
                             raise ValueError(f"Inactive route {name} did not skip in attempt {attempt}")
                         if name in by_name or (name != "select" and name not in steps and name not in inactive):
@@ -124,7 +124,7 @@ def require_jobs(run, current, steps, inactive, api, selection_attempt):
 
 
 def require_lanes(run, current, rows, *, api, selection_attempt=1):
-    """Check each selected lane's required steps, including cluster cleanup for Databricks."""
+    """Require the actual workload steps; Databricks teardown is tracked independently for safe retries."""
     steps, inactive, groups = {}, set(), set()
     for row in rows:
         group, kind = row["group"], row["kind"]
@@ -137,7 +137,7 @@ def require_lanes(run, current, rows, *, api, selection_attempt=1):
             steps[standalone] = ("Run the shim group",)
             inactive.update((db, db + " / Cell"))
         elif kind == "databricks":
-            steps[db + " / Cell"] = ("Build and test on Databricks", "Confirm cluster cleanup")
+            steps[db + " / Cell"] = ("Build and test on Databricks",)
             inactive.add(standalone)
         else:
             raise ValueError(f"Unknown lane kind: {kind}")

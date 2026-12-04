@@ -49,6 +49,19 @@ class GithubReadTest(unittest.TestCase):
                     sleep.assert_not_called()
                 self.assertEqual(get.call_args.args[0][0:4], ["gh", "api", "--method", "GET"])
 
+    def test_only_newly_requested_run_reads_retry_not_found(self):
+        missing = subprocess.CalledProcessError(1, "gh", stderr=b"gh: not found (HTTP 404)")
+        for initial in (False, True):
+            with (self.subTest(initial=initial), patch.object(source.time, "sleep") as sleep,
+                  patch.object(subprocess, "check_output", side_effect=[missing, b'{"id":9}'])):
+                if initial:
+                    self.assertEqual(source.api("actions/runs/9", registering_run=True), {"id": 9})
+                    sleep.assert_called_once_with(1)
+                else:
+                    with self.assertRaisesRegex(ValueError, "HTTP 404"):
+                        source.api("actions/runs/9")
+                    sleep.assert_not_called()
+
     def test_deadline_exhaustion_and_invalid_response_are_not_retried(self):
         failure = subprocess.CalledProcessError(1, "gh", stderr=b"gh: (HTTP 502)")
         with (patch.object(source.time, "monotonic", side_effect=[0, 0, 14.8]),
@@ -261,8 +274,8 @@ class SourceTest(unittest.TestCase):
                         event="push", head_branch="pull-request/12", head_sha=HEAD,
                         actor={"login": "copy-pr-bot[bot]"}, head_repository={"full_name": source.REPO},
                         status="completed", conclusion="success")
-        original = dict(self.run, status="in_progress", conclusion=None)
-        self.event.write_text(json.dumps({"action": "in_progress", "workflow_run": original}))
+        original = dict(self.run, status="queued", conclusion=None)
+        self.event.write_text(json.dumps({"action": "requested", "workflow_run": original}))
         self.pr = dict(number=12, state="open", title="Documentation", mergeable=True, merge_commit_sha=MERGE,
                        head={"sha": HEAD, "ref": "topic", "repo": {"full_name": "contributor/fork"}},
                        base={"sha": BASE, "ref": "main", "repo": {"full_name": source.REPO}})
@@ -312,6 +325,95 @@ class SourceTest(unittest.TestCase):
         with patch.object(sys, "argv", ["source.py", *args]):
             source.main()
 
+    def owner_fixture(self):
+        start = "2001-01-01T00:00:00Z"
+        self.run.update(created_at=start, run_number=5)
+        self.patch(patch.dict(os.environ, GITHUB_RUN_NUMBER="4", GITHUB_SHA=BASE))
+        current = dict(self.run, id=99, run_number=4, workflow_id=9, head_sha=BASE, event="workflow_run",
+                       repository={"full_name": source.REPO}, head_branch="main", path=".github/workflows/databricks-ci.yml",
+                       display_title="Databricks for GPU 88")
+        anchor = dict(current, id=96, run_number=1, created_at="2000-12-31T23:59:59Z")
+        rows = [current, dict(current, id=98, run_number=3, event="workflow_dispatch"),
+                dict(current, id=97, run_number=2, display_title="Databricks for GPU 77")]
+        base_api = self.api
+
+        def get(path, **kwargs):
+            if path == "actions/runs/99":
+                return deepcopy(current)
+            if path.startswith("actions/workflows/9/runs?created=%3C%3D2001-") and "&per_page=100&page=" in path:
+                offset = (int(path.rsplit("=", 1)[1]) - 1) * 100
+                history = [*rows, anchor]
+                return {"workflow_runs": deepcopy(history[offset:offset + 100]), "total_count": len(history)}
+            return base_api(path, timeout=kwargs.get("timeout", 45))
+
+        self.patch(patch.object(source, "api", side_effect=get))
+        return current, rows
+
+    def test_first_protected_registration_owns_every_attempt(self):
+        current, rows = self.owner_fixture()
+        self.invoke("--owner")
+        self.assertEqual(self.output.read_text(), "controller=99\n")
+        # An earlier matching name on workflow_dispatch is not the protected controller.
+        rows[1]["display_title"] = current["display_title"]
+        self.assertEqual(source.controller_owner(self.run), current["id"])
+        for age in ("queued", "in_progress", "completed"):
+            with self.subTest(age=age):
+                rows[2].update(display_title=current["display_title"], status=age,
+                               conclusion="failure" if age == "completed" else None)
+                self.assertEqual(source.controller_owner(self.run), 97)
+        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"):  # The API can still show attempt 1.
+            self.assertEqual(source.controller_owner(self.run), 97)
+        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"), patch.dict(current, run_attempt=2):
+            self.assertEqual(source.controller_owner(self.run), 97)
+        self.posts.assert_not_called()
+
+    def test_missing_registration_never_authorizes_a_duplicate(self):
+        current, rows = self.owner_fixture()
+        earlier = rows.pop()
+        earlier["display_title"] = current["display_title"]
+        with self.assertRaisesRegex(ValueError, "Incomplete controller registrations"):
+            self.invoke("--owner")
+        self.assertFalse(self.output.exists())
+        self.assertEqual([call.args for call in source.time.sleep.call_args_list], [(1,), (2,)])
+        source.time.sleep.side_effect = lambda _: rows.append(earlier)
+        self.assertEqual(source.controller_owner(self.run), earlier["id"])
+        with patch.dict(earlier, head_branch=None):
+            with self.assertRaisesRegex(ValueError, "Incomplete identity"):
+                source.controller_owner(self.run)
+        with patch.dict(earlier, display_title=""):
+            with self.assertRaisesRegex(ValueError, "Unrecognized protected controller title"):
+                source.controller_owner(self.run)
+        self.posts.assert_not_called()
+
+    def test_requested_admission_waits_for_its_native_registration_only(self):
+        self.owner_fixture()
+        get = source.api.side_effect
+        listing = "actions/workflows/7/runs?"
+        for number, expected_delays in ((4, [1, 2]), (6, [])):
+            records = iter([[], [dict(id=87, run_number=number)], [self.run]] if number == 4 else
+                           [[dict(id=90, run_number=number)]])
+            def read(path, **kw):
+                return {"workflow_runs": next(records)} if path.startswith(listing) else get(path, **kw)
+            with self.subTest(number=number), patch.object(source, "api", side_effect=read):
+                source.time.sleep.reset_mock()
+                if number == 6:
+                    with self.assertRaisesRegex(ValueError, "newer GPU"):
+                        self.invoke("--owner")
+                else:
+                    self.invoke("--owner")
+                self.assertEqual([call.args[0] for call in source.time.sleep.call_args_list], expected_delays)
+
+    def test_owner_can_be_queued_on_the_second_page(self):
+        current, rows = self.owner_fixture()
+        current["run_number"] = 103
+        rows[:] = [dict(current, id=1000 + n, run_number=n, display_title="Databricks for GPU 77")
+                   for n in range(103, 1, -1)]
+        rows[0] = current
+        rows[-1].update(display_title=current["display_title"], status="queued", conclusion=None)
+        with patch.dict(os.environ, GITHUB_RUN_NUMBER="103"):
+            self.assertEqual(source.controller_owner(self.run), 1002)
+        self.posts.assert_not_called()
+
     def test_db_controller_never_dispatches_standalone(self):
         with patch.object(source.subprocess, "check_output", return_value=b'{"run":false,"reduced_it":false}') as plan:
             self.invoke("--candidate", ".")
@@ -350,9 +452,9 @@ class SourceTest(unittest.TestCase):
         workflow = (source.HERE.parent / "databricks-ci.yml").read_text()
         select = workflow.split("\n  select:\n", 1)[1].split("\n    steps:\n", 1)[0]
         bindings = re.findall(r"^\s+([\w-]+): \$\{\{ steps\.(\w+)\.outputs\.(\w+) \}\}$", select, re.M)
-        steps = {"source": verified, "plan": {}}
+        steps = {"owner": {"controller": "99"}, "source": verified, "plan": {}}
         outputs = {name: steps[step].get(key, "") for name, step, key in bindings}
-        self.assertEqual(outputs, {"base": BASE, "head": HEAD, "merge": MERGE, "base-branch": "main",
+        self.assertEqual(outputs, {"controller": "99", "base": BASE, "head": HEAD, "merge": MERGE, "base-branch": "main",
                                    "pull-number": "12", "policy": "0000", "matrix": "", "profile-keys": "",
                                    "selection-attempt": ""})
         name = workflow.split("\n  result:\n    name: ", 1)[1].splitlines()[0]
@@ -497,13 +599,14 @@ class SourceTest(unittest.TestCase):
     def test_only_first_native_start_can_schedule_db(self):
         with patch.dict(os.environ, GITHUB_EVENT_NAME="push"), self.assertRaisesRegex(ValueError, "original native"):
             self.invoke()
-        for action, attempt in (("completed", 1), ("in_progress", 2)):
+        for action, attempt in (("in_progress", 1), ("completed", 1), ("requested", 2), ("in_progress", 2)):
             self.event.write_text(json.dumps({"action": action, "workflow_run": dict(self.run, run_attempt=attempt)}))
             with self.assertRaisesRegex(ValueError, "original native"):
                 self.invoke()
+        source.api.assert_not_called()
 
     def test_db_plans_runs_and_confirms_cells_after_native_failure_or_rerun(self):
-        for attempt, status, conclusion in ((1, "completed", "failure"), (2, "queued", None),
+        for attempt, status, conclusion in ((1, "queued", None), (1, "completed", "failure"), (2, "queued", None),
                                             (2, "completed", "cancelled")):
             with (self.subTest(attempt=attempt, status=status),
                   patch.dict(self.run, run_attempt=attempt, status=status, conclusion=conclusion),
@@ -565,12 +668,22 @@ class SourceTest(unittest.TestCase):
                 self.invoke("--receipt")
             self.posts.assert_not_called()
 
+    def test_cleanup_warning_does_not_change_verified_workload_result(self):
+        build, cleanup = self.cells[-1]["steps"]
+        with patch.dict(os.environ, MATRIX=self.matrix, LANE_RESULT="success"):
+            for teardown in ("failure", "skipped"):
+                with self.subTest(teardown=teardown), patch.dict(cleanup, conclusion=teardown):
+                    self.invoke("--receipt")
+            for missing in ("failure", "skipped"):
+                with self.subTest(workload=missing), patch.dict(build, conclusion=missing), self.assertRaises(ValueError):
+                    self.invoke("--receipt")
+
     def test_bad_current_cell_cannot_fall_back_to_its_older_success(self):
         cell = rerun_job(self.cells[-1])
         cases = ([dict(cell, conclusion="cancelled")], [dict(cell, conclusion="skipped")],
                  [dict(cell, status="queued", conclusion=None)], [cell, cell],
                  [dict(cell, steps=[dict(step, conclusion="skipped") for step in cell["steps"]])],
-                 [dict(cell, steps=cell["steps"][:1])], [dict(cell, steps=cell["steps"] * 2)],
+                 [dict(cell, steps=cell["steps"][1:])], [dict(cell, steps=cell["steps"] * 2)],
                  [dict(cell, run_id=88)], [dict(cell, run_attempt=1)], [dict(cell, name="Lane db-99-part1 / Databricks / Cell")])
         for rows in cases:
             with self.subTest(rows=rows), patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", MATRIX=self.matrix,

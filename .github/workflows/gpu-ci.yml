@@ -22,6 +22,7 @@ jobs:
       number: ${{ steps.revision.outputs.number }}
       policy: ${{ steps.revision.outputs.policy }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      db_matrix: ${{ steps.plan.outputs.db_matrix }}
       registered: ${{ steps.plan.outputs.registered }}
       attempt: ${{ github.run_attempt }}
     steps:
@@ -36,6 +37,16 @@ jobs:
           ref: ${{ steps.revision.outputs.merge }}
           path: candidate
           fetch-depth: 2
+          persist-credentials: false
+      - uses: *checkout
+        if: steps.revision.outputs.checkout == 'true'
+        with:
+          # The protected Databricks controller uses main's rules even for release PRs.
+          ref: ${{ steps.revision.outputs.branch == 'main' && steps.revision.outputs.base || 'refs/heads/main' }}
+          path: db-control
+          sparse-checkout: |
+            .github/workflows/databricks-ci
+            .github/workflows/gpu-ci
           persist-credentials: false
       - uses: *checkout
         if: steps.revision.outputs.checkout == 'true'
@@ -77,39 +88,62 @@ jobs:
       title-policy: ${{ needs.select.outputs.policy }}
       worker-registered: ${{ needs.select.outputs.registered == 'true' }}
 
-  databricks:
-    name: Databricks CI
+  db_ready:
+    name: Wait for Databricks cells to start
     needs: select
+    if: needs.select.outputs.db_matrix != '' && needs.select.outputs.db_matrix != '{"include":[]}'
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 355
     permissions: {actions: read, contents: read, pull-requests: read}
     steps:
       - uses: *checkout
         with: {persist-credentials: false}
-      - name: Confirm trusted Databricks result
-        run: |
-          python3 -I .github/workflows/gpu-ci/db_result.py
-          python3 -I .github/workflows/gpu-ci/copied.py confirm
+      - name: Locate the selected protected cells
+        run: python3 -I .github/workflows/gpu-ci/db_admission.py
         env: &db-env
           GH_TOKEN: ${{ github.token }}
+          DB_MATRIX: ${{ needs.select.outputs.db_matrix }}
           EXPECTED_BASE: ${{ needs.select.outputs.base }}
           EXPECTED_MERGE: ${{ needs.select.outputs.merge }}
           EXPECTED_POLICY: ${{ needs.select.outputs.policy }}
           EXPECTED_TARGET: ${{ needs.select.outputs.branch }}
 
+  databricks:
+    name: Databricks ${{ matrix.runtime }} / ${{ matrix.mode }}
+    needs: [select, db_ready]
+    if: needs.select.outputs.db_matrix != '' && needs.select.outputs.db_matrix != '{"include":[]}'
+    strategy:
+      # These jobs observe results; the protected workload already owns fail-fast and cleanup.
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.db_matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions: {actions: read, contents: read, pull-requests: read}
+    env:
+      DB_GROUP: ${{ matrix.group }}
+    steps:
+      - uses: *checkout
+        with: {persist-credentials: false}
+      - name: Confirm Databricks cell build and tests
+        run: python3 -I .github/workflows/gpu-ci/db_result.py --cell "$DB_GROUP"
+        env: *db-env
+
   gate:
     name: GPU CI gate
     if: always() && github.repository == 'NVIDIA/cudf-spark' && github.actor == 'copy-pr-bot[bot]' && !github.event.deleted
-    needs: [select, lane, databricks]
+    needs: [select, lane, db_ready, databricks]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions: {actions: read, contents: read, pull-requests: read}
     steps:
       - uses: *checkout
         with: {persist-credentials: false}
-      - name: Recheck the latest Databricks attempt
-        if: needs.select.result == 'success' && needs.databricks.result == 'success' && (needs.lane.result == 'success' || needs.lane.result == 'skipped')
-        run: python3 -I .github/workflows/gpu-ci/db_result.py --verify-only
+      - name: Confirm the latest Databricks result
+        if: >-
+          needs.select.result == 'success' && (needs.db_ready.result == 'success' || needs.db_ready.result == 'skipped') &&
+          (needs.databricks.result == 'success' || needs.databricks.result == 'skipped') &&
+          (needs.lane.result == 'success' || needs.lane.result == 'skipped')
+        run: python3 -I .github/workflows/gpu-ci/db_result.py --finalize
         env: *db-env
       - run: python3 -I .github/workflows/gpu-ci/copied.py result
         env:

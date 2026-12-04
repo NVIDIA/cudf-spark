@@ -53,12 +53,27 @@ class PriorCleanupTest(unittest.TestCase):
     def test_first_or_no_allocation_or_confirmed_cleanup_needs_no_janitor(self):
         guard.verify(lambda _: self.fail("first attempt made an API call"), 1, 1, "17.3", "CI_PART1")
         del self.data[WORKFLOW_RUNS], self.data["actions/runs/1/attempts/1"]
-        for row in (job(name="select"), job(outcome="success"), job(outcome="skipped"),
+        for row in (job(name="select"), job(outcome="skipped"),
                     dict(job(outcome="cancelled"), started_at=None, runner_id=0),
+                    job(outcome="success", steps=[step(guard.BUILD, "success"), step(guard.CLEANUP, "success")]),
                     job(steps=[step(guard.BUILD, "skipped")]),
                     job(steps=[step(guard.BUILD, "failure"), step(guard.CLEANUP, "success")])):
             with self.subTest(row=row):
                 self.data[self.controller_jobs] = listing(row)
+                self.verify()
+
+    def test_passing_cell_with_unconfirmed_cleanup_requires_a_later_complete_sweep(self):
+        self.data["actions/runs/1/attempts/1"]["conclusion"] = "success"
+        for confirmation in ([], [step(guard.CLEANUP, "skipped")], [step(guard.CLEANUP, "failure")]):
+            with self.subTest(confirmation=confirmation):
+                # The API can mark the continue-on-error teardown green despite its raw failure.
+                steps = [step(guard.BUILD, "success"), step("Clean up the cluster", "success"), *confirmation]
+                self.data[self.controller_jobs] = listing(job(outcome="success", steps=steps))
+                for sweeps in ([], [dict(self.sweep, run_started_at=END)]):
+                    self.data[WORKFLOW_RUNS] = {"workflow_runs": sweeps}
+                    with self.assertRaisesRegex(ValueError, "prior cluster cleanup is unconfirmed"):
+                        self.verify()
+                self.data[WORKFLOW_RUNS] = {"workflow_runs": [self.sweep]}
                 self.verify()
 
     def test_missing_cell_after_unknown_or_successful_selection_blocks_rerun(self):

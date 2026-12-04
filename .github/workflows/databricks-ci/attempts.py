@@ -218,7 +218,7 @@ def cleanup(path, env, cluster=None):
 
 
 def run_attempt(path, env, workload):
-    """Create one cluster, run the build and tests, and always attempt cleanup."""
+    """Run one workload; clean failures before fallback and leave successful teardown to the post step."""
     cluster = None
     api = https.workspace_api(env["DATABRICKS_HOST"], env["DATABRICKS_TOKEN"])
     if api("GET", "/api/2.0/preview/scim/v2/Me", attributes="userName").get("userName") != env["CI_CREATOR"]:
@@ -265,14 +265,13 @@ def run_attempt(path, env, workload):
                     if reason:
                         raise Retryable(f"Test exit={rc}; provider terminated cluster: {reason}")
                 raise Failure(f"{phase.capitalize()} failed (exit={rc}); not retrying")
-    finally:
-        primary = sys.exc_info()[1]
+    except BaseException as primary:
+        # A failed or interrupted attempt may not allocate a replacement until its cluster is gone.
         try:
             cleanup(path, env, cluster)
         except Exception as exc:
-            if primary is not None:
-                raise Failure(f"{primary}; cleanup: {exc}") from exc
-            raise Failure(f"Cleanup failed: {exc}") from exc
+            raise Failure(f"{primary}; cleanup: {exc}") from exc
+        raise
 
 
 def run_row(args, adapter):
