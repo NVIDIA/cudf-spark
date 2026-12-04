@@ -16,11 +16,14 @@
 
 package org.apache.spark.sql.rapids.aggregate
 
+import scala.collection.mutable.ArrayBuffer
+
 import ai.rapids.cudf
-import ai.rapids.cudf.{BinaryOp, ColumnVector, ColumnView, DType, GroupByAggregation, GroupByScanAggregation, NaNEquality, NullEquality, NullPolicy, ReductionAggregation, ReplacePolicy, RollingAggregation, RollingAggregationOnColumn, Scalar, ScanAggregation}
+import ai.rapids.cudf.{Aggregation128Utils, BinaryOp, ColumnVector, ColumnView, DType, GroupByAggregation, GroupByScanAggregation, NaNEquality, NullEquality, NullPolicy, ReductionAggregation, ReplacePolicy, RollingAggregation, RollingAggregationOnColumn, Scalar, ScanAggregation}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.jni.Aggregation64Utils
 import com.nvidia.spark.rapids.shims.{GpuDeterministicFirstLastCollectShim, ShimExpression,
   TypeUtilsShims}
 import com.nvidia.spark.rapids.window._
@@ -78,6 +81,19 @@ object CudfSumOverflow {
  * decimals.
  */
 class CudfSumOverflow(val valueType: DataType) extends CudfAggregate {
+  private val isForDecimal: Boolean = valueType match {
+    case dt: DecimalType if dt.precision > DType.DECIMAL64_MAX_PRECISION => true
+    case LongType => false
+    case other => throw new IllegalArgumentException(s"$other is not supported by CudfSumOverflow")
+  }
+
+  @transient
+  private lazy val cudfValueType: DType = valueType match {
+    case dt: DecimalType => DecimalUtil.createCudfDecimal(dt)
+    case LongType => DType.INT64
+    case other => throw new IllegalArgumentException(s"$other is not supported by CudfSumOverflow")
+  }
+
   override val dataType: DataType = CudfSumOverflow.structType(valueType)
 
   override val reductionAggregate: ColumnVector => Scalar =
@@ -87,6 +103,52 @@ class CudfSumOverflow(val valueType: DataType) extends CudfAggregate {
     GroupByAggregation.sumOverflow()
 
   override def supportsReAggregation: Boolean = false
+
+  /** Number of 32-bit radix chunks needed for lossless split-retry re-aggregation. */
+  val numSplitChunks: Int = if (isForDecimal) 4 else 2
+
+  /**
+   * Extracts 32-bit chunks from a pre-processed input column so split-and-retry OOM halves can
+   * accumulate exact 64-bit partial limb sums and preserve cross-half cancellation before overflow
+   * detection.
+   */
+  def extractSplitChunks(input: ColumnVector): Seq[ColumnVector] = {
+    closeOnExcept(new ArrayBuffer[ColumnVector](numSplitChunks)) { chunks =>
+      (0 until numSplitChunks).foreach { idx =>
+        val chunkType = if (idx < numSplitChunks - 1) DType.UINT32 else DType.INT32
+        val chunk = if (isForDecimal) {
+          Aggregation128Utils.extractInt32Chunk(input, chunkType, idx)
+        } else {
+          Aggregation64Utils.extractInt32Chunk(input, chunkType, idx)
+        }
+        chunks += chunk
+      }
+      chunks.toSeq
+    }
+  }
+
+  /**
+   * Reassembles summed 64-bit chunks into the `{sum: T, overflow: BOOL8}` struct layout produced
+   * by native `SUM_OVERFLOW`. All-null groups have NULL `sum` and `overflow` children, matching
+   * the null contract handled by `GpuExtractSumOverflow` and `GpuIsSumOverflowEmpty`.
+   */
+  def combineSplitChunks(summedChunks: Seq[ColumnVector]): ColumnVector = {
+    require(summedChunks.length == numSplitChunks,
+      s"Expected $numSplitChunks summed chunks, got ${summedChunks.length}")
+    withResource(new cudf.Table(summedChunks: _*)) { chunkTable =>
+      val combined = if (isForDecimal) {
+        Aggregation128Utils.combineInt64SumChunks(chunkTable, cudfValueType)
+      } else {
+        Aggregation64Utils.combineInt64SumChunks(chunkTable, cudfValueType)
+      }
+      withResource(combined) { _ =>
+        assert(combined.getNumberOfColumns == 2)
+        // combineInt64SumChunks returns (overflow: BOOL8, sum: T); CudfSumOverflow layout is
+        // STRUCT<sum: T, overflow: BOOL8>.
+        ColumnVector.makeStruct(combined.getColumn(1), combined.getColumn(0))
+      }
+    }
+  }
 
   override val name: String = "CudfSumOverflow"
 }

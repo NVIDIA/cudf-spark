@@ -613,6 +613,7 @@ class SumOverflowAggSuite extends SparkQueryCompareTestSuite {
 
     for (mode <- Seq("partial", "final")) {
       val nonAnsiConf = new SparkConf()
+        .set(SQLConf.ANSI_ENABLED.key, "false")
         .set(RapidsConf.HASH_AGG_REPLACE_MODE.key, mode)
         .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
           "HashAggregateExec,AggregateExpression,AttributeReference,Alias,Sum,Average," +
