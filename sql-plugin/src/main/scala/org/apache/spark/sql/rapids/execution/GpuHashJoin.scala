@@ -2806,6 +2806,20 @@ trait GpuHashJoin extends GpuJoinExec {
       joinTime: GpuMetric,
       hashBackendProvider: HashBackendProvider =
         OnDemandHashBackendProvider): Iterator[ColumnarBatch] = {
+    doJoinWithSpillableBuilt(builtBatch, stream, joinOptions, numOutputRows, numOutputBatches,
+      opTime, joinTime, hashBackendProvider, allowBuiltSpillingBeforeStream = false)
+  }
+
+  private[execution] def doJoinWithSpillableBuilt(
+      builtBatch: ColumnarBatch,
+      stream: Iterator[ColumnarBatch],
+      joinOptions: JoinOptions,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      opTime: GpuMetric,
+      joinTime: GpuMetric,
+      hashBackendProvider: HashBackendProvider = OnDemandHashBackendProvider,
+      allowBuiltSpillingBeforeStream: Boolean): Iterator[ColumnarBatch] = {
 
     val filterOutNull = GpuHashJoin.buildSideNeedsNullFilter(joinType, compareNullsEqual,
       buildSide, buildKeys)
@@ -2820,6 +2834,11 @@ trait GpuHashJoin extends GpuJoinExec {
 
     val spillableBuiltBatch = withResource(nullFiltered) {
       LazySpillableColumnarBatch(_, "built")
+    }
+    closeOnExcept(spillableBuiltBatch) { _ =>
+      if (allowBuiltSpillingBeforeStream) {
+        spillableBuiltBatch.allowSpilling()
+      }
     }
 
     val lazyStream = stream.map { cb =>

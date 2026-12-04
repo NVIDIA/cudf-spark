@@ -19,6 +19,7 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
+import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
@@ -102,10 +103,16 @@ case class GpuDriverlessBroadcastHashJoinExec(
             withRetryNoSplit[ColumnarBatch](spilled.getColumnarBatch())
           },
           () => openBuild().next(),
-          cleanup => tc.foreach(_.addTaskCompletionListener[Unit](_ => cleanup))) {
+          cleanup => tc match {
+            case Some(context) =>
+              val handle = onTaskCompletion(context)(cleanup)
+              () => handle.removeCallback()
+            case None =>
+              () => ()
+          }) {
           (built, combinedStream) =>
-            doJoin(built, combinedStream, joinOptions, numOutputRows, numOutputBatches,
-              opTime, joinTime)
+            doJoinWithSpillableBuilt(built, combinedStream, joinOptions, numOutputRows,
+              numOutputBatches, opTime, joinTime, allowBuiltSpillingBeforeStream = true)
         }
       })
   }
@@ -118,21 +125,39 @@ object GpuDriverlessBroadcastHashJoinExec extends Logging {
       unwrapFirst: S => ColumnarBatch)
       extends Iterator[ColumnarBatch] with AutoCloseable {
     private var pending: Option[S] = Some(first)
+    private var tailIter: Iterator[ColumnarBatch] = tail
+    private var unregisterCleanup: () => Unit = () => ()
 
-    override def hasNext: Boolean = pending.isDefined || tail.hasNext
+    def setUnregisterCleanup(unregister: () => Unit): Unit = {
+      unregisterCleanup = unregister
+    }
+
+    private def detachCleanup(): Unit = {
+      val unregister = unregisterCleanup
+      unregisterCleanup = () => ()
+      unregister()
+    }
+
+    override def hasNext: Boolean = pending.isDefined || tailIter.hasNext
 
     override def next(): ColumnarBatch = pending match {
       case Some(spilled) =>
         pending = None
+        detachCleanup()
         unwrapFirst(spilled)
       case None =>
-        tail.next()
+        tailIter.next()
     }
 
     override def close(): Unit = {
       val toClose = pending
       pending = None
-      toClose.toSeq.safeClose()
+      tailIter = Iterator.empty
+      try {
+        detachCleanup()
+      } finally {
+        toClose.toSeq.safeClose()
+      }
     }
   }
 
@@ -147,7 +172,7 @@ object GpuDriverlessBroadcastHashJoinExec extends Logging {
       wrapFirst: ColumnarBatch => S,
       unwrapFirst: S => ColumnarBatch,
       openBuild: () => ColumnarBatch,
-      registerCleanup: (=> Unit) => Unit)(
+      registerCleanup: (=> Unit) => () => Unit)(
       runJoin: (ColumnarBatch, Iterator[ColumnarBatch]) => Iterator[ColumnarBatch])
       : Iterator[ColumnarBatch] = {
     var spilledFirst: Option[S] = None
@@ -164,7 +189,7 @@ object GpuDriverlessBroadcastHashJoinExec extends Logging {
           closeOnExcept(new PrefetchedStreamIterator(first, streamIter, unwrapFirst)) {
             combined =>
               closeOnExcept(built) { _ =>
-                registerCleanup(combined.close())
+                combined.setUnregisterCleanup(registerCleanup(combined.close()))
               }
               runJoin(built, combined)
           }

@@ -73,6 +73,7 @@ class GpuDriverlessBroadcastStreamFirstSuite extends AnyFunSuite with BeforeAndA
     val secondBatch = new ColumnarBatch(Array.empty, 20)
     val builtBatch = new ColumnarBatch(Array.empty, 5)
     var registeredCleanup: () => Unit = () => ()
+    val unregisterCalls = new AtomicInteger(0)
     var wrappedFirst: TrackedSpillable = null
 
     val stream = new Iterator[ColumnarBatch] {
@@ -105,17 +106,23 @@ class GpuDriverlessBroadcastStreamFirstSuite extends AnyFunSuite with BeforeAndA
         events += "openBuild"
         builtBatch
       },
-      cleanup => { registeredCleanup = () => cleanup }) { (built, combined) =>
+      cleanup => {
+        registeredCleanup = () => cleanup
+        () => { unregisterCalls.incrementAndGet(); () }
+      }) { (built, combined) =>
       assert(built eq builtBatch)
       combined
     }
 
+    assert(unregisterCalls.get() == 0)
     assert(joined.hasNext && (joined.next() eq firstBatch))
     assert(wrappedFirst.closeCount == 1)
+    assert(unregisterCalls.get() == 1)
     assert(joined.hasNext && (joined.next() eq secondBatch))
     assert(!joined.hasNext)
     registeredCleanup()
     assert(wrappedFirst.closeCount == 1)
+    assert(unregisterCalls.get() == 1)
   }
 
   test("stream read proceeds while openBuild is gated on a semaphore permit") {
@@ -148,7 +155,7 @@ class GpuDriverlessBroadcastStreamFirstSuite extends AnyFunSuite with BeforeAndA
             assert(allowBuild.await(10, TimeUnit.SECONDS))
             builtBatch
           },
-          _ => ()) { (_, combined) =>
+          _ => () => ()) { (_, combined) =>
           combined
         }
         outputRows = iter.next().numRows()
@@ -178,7 +185,7 @@ class GpuDriverlessBroadcastStreamFirstSuite extends AnyFunSuite with BeforeAndA
         openBuildCalls.incrementAndGet()
         builtBatch
       },
-      _ => ()) { (built, combined) =>
+      _ => () => ()) { (built, combined) =>
       assert(built eq builtBatch)
       assert(!combined.hasNext)
       Iterator.single(built)
@@ -199,7 +206,7 @@ class GpuDriverlessBroadcastStreamFirstSuite extends AnyFunSuite with BeforeAndA
         },
         spilled => withResource(spilled)(_.batch),
         () => throw new IllegalStateException("build failed"),
-        _ => ()) { (_, combined) =>
+        _ => () => ()) { (_, combined) =>
         combined
       }
     }
@@ -219,7 +226,7 @@ class GpuDriverlessBroadcastStreamFirstSuite extends AnyFunSuite with BeforeAndA
         },
         spilled => withResource(spilled)(_.batch),
         () => new ColumnarBatch(Array.empty, 1),
-        _ => ()) { (_, _) =>
+        _ => () => ()) { (_, _) =>
         throw new RuntimeException("join setup failed")
       }
     }
@@ -228,6 +235,7 @@ class GpuDriverlessBroadcastStreamFirstSuite extends AnyFunSuite with BeforeAndA
 
     var earlyStopWrapped: TrackedSpillable = null
     var completionCleanup: () => Unit = () => ()
+    val earlyUnregisterCalls = new AtomicInteger(0)
     val unusedIter = GpuDriverlessBroadcastHashJoinExec.runStreamBeforeBuild[TrackedSpillable](
       Iterator.single(new ColumnarBatch(Array.empty, 1)),
       cb => {
@@ -236,15 +244,20 @@ class GpuDriverlessBroadcastStreamFirstSuite extends AnyFunSuite with BeforeAndA
       },
       spilled => withResource(spilled)(_.batch),
       () => new ColumnarBatch(Array.empty, 1),
-      cleanup => { completionCleanup = () => cleanup }) { (_, combined) =>
+      cleanup => {
+        completionCleanup = () => cleanup
+        () => { earlyUnregisterCalls.incrementAndGet(); () }
+      }) { (_, combined) =>
       combined
     }
     assert(unusedIter.hasNext)
     assert(earlyStopWrapped.closeCount == 0)
     completionCleanup()
     assert(earlyStopWrapped.closeCount == 1)
+    assert(earlyUnregisterCalls.get() == 1)
     completionCleanup()
     assert(earlyStopWrapped.closeCount == 1)
+    assert(earlyUnregisterCalls.get() == 1)
   }
 
   test("GPU driverless broadcast preserves inner and empty-stream outer join results") {
