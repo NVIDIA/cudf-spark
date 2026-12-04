@@ -40,7 +40,6 @@ import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.io.PartitioningWriter;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.schema.SchemaWithPartnerVisitor;
-import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType;
@@ -110,18 +109,12 @@ public class ShimUtils {
     }
 
     public static IntPredicate rowGroupFilter(
-            ParquetFileReader reader, IcebergInputFile inputFile, ParquetReadOptions options,
-            Schema requiredSchema, MessageType fileSchema, Expression filter,
-            boolean caseSensitive, GpuMetric dictFilterTime, GpuMetric bloomFilterTime,
-            GpuMetric bloomLoadTime) {
-        return IMPL.rowGroupFilter(reader, inputFile, options, requiredSchema, fileSchema,
-                filter, caseSensitive, dictFilterTime, bloomFilterTime, bloomLoadTime);
-    }
-
-    public static IntPredicate rowGroupFilter(
-            ParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
-            Expression filter, boolean caseSensitive, GpuMetric dictFilterTime) {
-        return IMPL.rowGroupFilter(reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime);
+            ParquetFileReader reader, IcebergInputFile inputFile, Schema requiredSchema,
+            MessageType fileSchema, Expression filter, boolean caseSensitive,
+            GpuMetric dictFilterTime, GpuMetric bloomFilterTime, GpuMetric bloomLoadTime) {
+        return IMPL.rowGroupFilter(
+                reader, inputFile, requiredSchema, fileSchema, filter, caseSensitive,
+                dictFilterTime, bloomFilterTime, bloomLoadTime);
     }
 
     public static int bloomFilterLength(ColumnChunkMetaData column) {
