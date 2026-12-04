@@ -242,11 +242,16 @@ class DatabricksGateTest(unittest.TestCase):
         original = dict(self.run)
         original_jobs = [r.copy() for r in self.jobs]
         cancelled = dict(original, id=49, run_number=8, conclusion="cancelled")
+        prior_cell = dict(cell, id=59, run_id=49, conclusion="cancelled",
+                          steps=[dict(s, conclusion="skipped") for s in cell["steps"]])
+        prior_rows = [dict(selection, run_id=49), prior_cell]
         late = dict(original, id=51, run_number=10, created_at="2026-12-03T01:00:01Z",
                     status="in_progress", conclusion=None)
         self.runs = [cancelled, self.run, late]
 
         def get(path, *, timeout):
+            if path == "actions/runs/49/attempts/1/jobs?per_page=100":
+                return dict(total_count=len(prior_rows), jobs=prior_rows)
             if path == "actions/runs/50/attempts/1":
                 return original
             if path == "actions/runs/50/attempts/1/jobs?per_page=100":
@@ -264,6 +269,27 @@ class DatabricksGateTest(unittest.TestCase):
             self.finalize(group)
             self.assertEqual(self.waits, [])
             self.assertEqual(sum("workflows/29/runs?" in req for req in self.requests), 1)
+            for outcome in ("failure", "timed_out"):
+                with (self.subTest(outcome=outcome), patch.dict(prior_cell["steps"][1], conclusion=outcome),
+                      self.assertRaisesRegex(ValueError, f"runs/49/job/59.*Build and test on Databricks: {outcome}")):
+                    self.finalize(group)
+            for build in ("cancelled", "success"):
+                with (patch.dict(prior_cell["steps"][1], conclusion=build),
+                      patch.dict(prior_cell["steps"][-1], conclusion="failure")):
+                    self.finalize(group)  # Cleanup is not a product failure.
+            with patch.dict(prior_cell, steps=[], runner_id=0):
+                self.finalize(group)  # GitHub cancelled this job before assigning a runner.
+            with patch.dict(prior_cell, steps=[], runner_id=123), self.assertRaisesRegex(ValueError, "missing step"):
+                self.finalize(group)
+            with (patch.dict(prior_rows[0], conclusion="cancelled"),
+                  patch.dict(prior_cell, name="Lane ${{ matrix.group }} / Databricks", conclusion="skipped", steps=[])):
+                self.finalize(group)  # The initial selector was cancelled before it scheduled any cell.
+            with patch.dict(prior_cell, run_id=51), self.assertRaisesRegex(ValueError, "mismatched jobs"):
+                self.finalize(group)
+            with patch.dict(prior_cell, run_attempt=2), self.assertRaisesRegex(ValueError, "mismatched jobs"):
+                self.finalize(group)
+            with patch.dict(prior_cell, head_sha=self.sha), self.assertRaisesRegex(ValueError, "Ambiguous selection"):
+                self.finalize(group)
             with patch.dict(late, run_number=11):
                 with self.assertRaisesRegex(ValueError, "runs/51/job/62"):
                     self.finalize(group)  # Unknown intervening registration.
