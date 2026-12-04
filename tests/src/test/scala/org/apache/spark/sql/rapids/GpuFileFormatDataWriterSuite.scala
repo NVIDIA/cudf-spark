@@ -21,9 +21,9 @@ import java.util.concurrent.{ExecutorService, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{CudaFatalException, HostMemoryBuffer, Rmm, RmmAllocationMode, Table,
-  TableWriter}
-import com.nvidia.spark.rapids.{ColumnarOutputWriter, ColumnarOutputWriterFactory, GpuBoundReference, GpuColumnVector, GpuLiteral, NvtxId, NvtxRegistry, RapidsConf, ScalableTaskCompletion, SpillableColumnarBatch}
+import ai.rapids.cudf.{CompressionType, CudaFatalException, HostMemoryBuffer, Rmm,
+  RmmAllocationMode, Table, TableWriter}
+import com.nvidia.spark.rapids.{ColumnarOutputWriter, ColumnarOutputWriterFactory, GpuBoundReference, GpuColumnVector, GpuLiteral, GpuParquetFileFormat, NvtxId, NvtxRegistry, RapidsConf, ScalableTaskCompletion, SpillableColumnarBatch}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
@@ -90,6 +90,9 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     override val tableWriter: TableWriter = mock[TableWriter]
     var nativeGpuOomRetryEnabled: Boolean = true
     override protected def canRetryGpuOomFromNativeWrite: Boolean = nativeGpuOomRetryEnabled
+    var maxWriteBatchBytesOverride: Option[Long] = None
+    override protected def maxWriteBatchBytes: Option[Long] = maxWriteBatchBytesOverride
+    val writtenRowCounts: ArrayBuffer[Int] = ArrayBuffer.empty[Int]
     override def getOutputStream: FSDataOutputStream = mock[FSDataOutputStream]
     def outputStreamMock: FSDataOutputStream = outputStream.asInstanceOf[FSDataOutputStream]
     override def path(): String = null
@@ -102,6 +105,7 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
           throwOnce = None
           throw t
         }
+        writtenRowCounts += batch.numRows()
       }
       super.bufferBatchAndClose(batch)
     }
@@ -1419,6 +1423,87 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     assert(interrupted)
     assert(delegate.bytesWritten == 0)
     assertClosedOnWriterThread(delegate, pool)
+  }
+
+  test("GpuParquetFileFormat.maxWriteBatchBytes caps only GZIP based on pool size") {
+    val g1 = 1024L * 1024L * 1024L
+    val m64 = 64L * 1024L * 1024L
+    assert(GpuParquetFileFormat.maxWriteBatchBytes(CompressionType.SNAPPY, 14L * g1).isEmpty)
+    assert(GpuParquetFileFormat.maxWriteBatchBytes(CompressionType.ZSTD, 14L * g1).isEmpty)
+    assert(GpuParquetFileFormat.maxWriteBatchBytes(CompressionType.NONE, 14L * g1).isEmpty)
+    assert(GpuParquetFileFormat.maxWriteBatchBytes(CompressionType.GZIP, 0L).isEmpty)
+    // Small pool floors at 64 MiB.
+    assert(GpuParquetFileFormat.maxWriteBatchBytes(CompressionType.GZIP, g1).contains(m64))
+    // 14 GiB pool -> 14 GiB / 64 = 224 MiB.
+    assert(GpuParquetFileFormat.maxWriteBatchBytes(CompressionType.GZIP, 14L * g1)
+      .contains(14L * g1 / 64L))
+    // 80 GiB pool -> 1.25 GiB (exceeds default 1 GiB batch size, so no pre-split).
+    assert(GpuParquetFileFormat.maxWriteBatchBytes(CompressionType.GZIP, 80L * g1)
+      .contains(80L * g1 / 64L))
+  }
+
+  test("writeSpillableAndClose pre-splits oversized batches and preserves stats and retry") {
+    includeRetry = true
+    val statsTracker = mock[ColumnarWriteTaskStatsTracker]
+    val jobTracker = new ColumnarWriteJobStatsTracker {
+      override def newTaskInstance(): ColumnarWriteTaskStatsTracker = statsTracker
+      override def processStats(stats: Seq[WriteTaskStats], jobCommitTime: Long): Unit = {}
+    }
+    when(mockJobDescription.statsTrackers).thenReturn(Seq(jobTracker))
+
+    // 10 rows of 3 columns (Int + Int + Int = 12 bytes/row = 120 bytes total).
+    val allocBefore1 = Rmm.getTotalBytesAllocated
+    val cb = buildBatchWithPartitionedCol(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+    withColumnarBatchesVerifyClosed(Seq(spy(cb))) {
+      val sb = SpillableColumnarBatch(cb, ACTIVE_ON_DECK_PRIORITY)
+      // Cap at 40 bytes -> ceil(120 / 40) = 3 slices (rows 4, 3, 3).
+      mockOutputWriter.maxWriteBatchBytesOverride = Some(40L)
+      val writtenRows = mockOutputWriter.writeSpillableAndClose(sb)
+      assert(writtenRows == 10L)
+      assert(mockOutputWriter.writtenRowCounts == Seq(4, 3, 3))
+      verify(statsTracker, times(1)).newBatch(any(), any())
+    }
+    assert(Rmm.getTotalBytesAllocated == allocBefore1)
+
+    // 1-row batch exceeding maxWriteBatchBytes cannot be split and writes once.
+    val allocBefore2 = Rmm.getTotalBytesAllocated
+    val oneRowCb = buildBatchWithPartitionedCol(42)
+    withColumnarBatchesVerifyClosed(Seq(spy(oneRowCb))) {
+      val sb = SpillableColumnarBatch(oneRowCb, ACTIVE_ON_DECK_PRIORITY)
+      mockOutputWriter.maxWriteBatchBytesOverride = Some(1L)
+      assert(mockOutputWriter.writeSpillableAndClose(sb) == 1L)
+      assert(mockOutputWriter.writtenRowCounts == Seq(1))
+    }
+    assert(Rmm.getTotalBytesAllocated == allocBefore2)
+
+    // Retryable GpuSplitAndRetryOOM on the first pre-split slice splits that slice in half.
+    val allocBefore3 = Rmm.getTotalBytesAllocated
+    val retryCb = buildBatchWithPartitionedCol(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+    withColumnarBatchesVerifyClosed(Seq(spy(retryCb))) {
+      val sb = SpillableColumnarBatch(retryCb, ACTIVE_ON_DECK_PRIORITY)
+      mockOutputWriter.maxWriteBatchBytesOverride = Some(40L)
+      mockOutputWriter.throwOnNextBufferBatchAndClose(
+        new GpuSplitAndRetryOOM("mock split on pre-sliced batch"))
+      assert(mockOutputWriter.writeSpillableAndClose(sb) == 10L)
+      // First slice (4 rows) fails once, splits into (2, 2), followed by remaining slices (3, 3).
+      assert(mockOutputWriter.writtenRowCounts == Seq(2, 2, 3, 3))
+    }
+    assert(Rmm.getTotalBytesAllocated == allocBefore3)
+
+    // Unhandled failure on an early pre-split slice closes remaining queued slices without leaking.
+    val allocBefore4 = Rmm.getTotalBytesAllocated
+    val failCb = buildBatchWithPartitionedCol(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+    withColumnarBatchesVerifyClosed(Seq(spy(failCb))) {
+      val sb = SpillableColumnarBatch(failCb, ACTIVE_ON_DECK_PRIORITY)
+      mockOutputWriter.maxWriteBatchBytesOverride = Some(40L)
+      mockOutputWriter.throwOnNextBufferBatchAndClose(
+        new RuntimeException("fatal write error"))
+      assertThrows[RuntimeException] {
+        mockOutputWriter.writeSpillableAndClose(sb)
+      }
+      assert(mockOutputWriter.writtenRowCounts.isEmpty)
+    }
+    assert(Rmm.getTotalBytesAllocated == allocBefore4)
   }
 }
 
