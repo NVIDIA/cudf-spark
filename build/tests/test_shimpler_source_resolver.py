@@ -213,9 +213,8 @@ class SourceResolverTest(unittest.TestCase):
                                           EXTERNAL_EXACT_TARGETS)
         logical = 'src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala'
         expected = {
-            '350db143': 'spark350db143',
-            '400db173': 'spark350db143',
-            '410db183': 'spark350db143',
+            '400db173': 'spark400db173',
+            '410db183': 'spark400db173',
             '400': 'spark400',
             '401': 'spark400',
         }
@@ -231,7 +230,7 @@ class SourceResolverTest(unittest.TestCase):
         variants, _ = scan_module_sources(str(ROOT / 'sql-plugin'),
                                           set().union(*graphs), EXTERNAL_EXACT_TARGETS)
         selections = {}
-        for target in ('359', '413', '350db143', '400db173', '410db183', '500'):
+        for target in ('359', '413', '400db173', '410db183', '500'):
             graph = next(graph for graph in graphs if target in graph)
             selections[target] = resolve_sources(graph, variants, target)
 
@@ -250,6 +249,58 @@ class SourceResolverTest(unittest.TestCase):
         baselined_paths = set().union(*expected_paths.values())
         for target, expected in expected_paths.items():
             self.assertEqual(set(selections[target]) & baselined_paths, expected, target)
+
+    def test_spark_4_profiles_use_expected_delta_modules(self):
+        namespace = {'m': 'http://maven.apache.org/POM/4.0.0'}
+        pom = ROOT / 'scala2.13' / 'pom.xml'
+        root = ET.parse(str(pom)).getroot()
+        profiles = {
+            profile.findtext('m:id', namespaces=namespace): profile
+            for profile in root.findall('m:profiles/m:profile', namespace)
+        }
+        expected = {
+            '400': (['cudf-spark-delta-40x'], ['delta-lake/delta-40x']),
+            '401': (
+                ['cudf-spark-delta-40x',
+                 'cudf-spark-delta-42x',
+                 'cudf-spark-delta-43x'],
+                ['delta-lake/delta-40x',
+                 'delta-lake/delta-42x',
+                 'delta-lake/delta-43x']),
+            '402': (['cudf-spark-delta-40x'], ['delta-lake/delta-40x']),
+            '403': (['cudf-spark-delta-40x'], ['delta-lake/delta-40x']),
+            '404': (['cudf-spark-delta-40x'], ['delta-lake/delta-40x']),
+            '405': (['cudf-spark-delta-40x'], ['delta-lake/delta-40x']),
+            '411': (
+                ['cudf-spark-delta-41x',
+                 'cudf-spark-delta-42x',
+                 'cudf-spark-delta-43x'],
+                ['delta-lake/delta-41x',
+                 'delta-lake/delta-42x',
+                 'delta-lake/delta-43x']),
+            '412': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
+            '413': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
+            '414': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
+            '420': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
+            '421': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
+        }
+        for target, (artifact_ids, delta_modules) in expected.items():
+            profile = profiles['release' + target]
+            actual_artifact_ids = [
+                profile.findtext(
+                    'm:properties/m:rapids.delta.artifactId%d' % index,
+                    namespaces=namespace)
+                for index in range(1, 4)
+            ]
+            self.assertEqual(
+                [artifact_id for artifact_id in actual_artifact_ids if artifact_id],
+                artifact_ids,
+                target)
+            actual_delta_modules = [
+                module.text for module in profile.findall('m:modules/m:module', namespace)
+                if module.text.startswith('delta-lake/delta-')
+            ]
+            self.assertEqual(actual_delta_modules, delta_modules, target)
 
     def test_spark_421_maintenance_fixes_carry_to_future_lines(self):
         root_graph = load_source_graph(str(ROOT / 'pom.xml'))
@@ -319,11 +370,17 @@ class SourceResolverTest(unittest.TestCase):
              'spark405', ('421', '500'), ('420', '421', '500')),
             ('tests', 'src/test/scala/com/nvidia/spark/rapids/GpuFileFormatWriter405Suite.scala',
              'spark405', ('421', '500'), ('420', '421', '500')),
+            ('tests', 'src/test/scala/com/nvidia/spark/rapids/delta/DeltaProbeImplSuite.scala',
+             'spark401', ('401', '402', '411'),
+             ('401', '402', '405', '411', '412', '413', '414')),
+            ('tests', 'src/test/scala/org/apache/spark/sql/delta/rapids/'
+             'DeltaRuntimeShimSuite.scala', 'spark401', ('401', '402', '411'),
+             ('401', '402', '405', '411', '412', '413', '414')),
             ('tests', 'src/test/scala/com/nvidia/spark/rapids/shims/'
-             'Spark40GpuDataSourceCustomMetricsSuite.scala', 'spark350db143',
-             ('350db143', '400', '400db173', '401', '402', '403', '404',
+             'Spark40GpuDataSourceCustomMetricsSuite.scala', 'spark400',
+             ('400', '400db173', '401', '402', '403', '404',
               '410db183', '411'),
-             ('350db143', '400', '400db173', '401', '402', '403', '404',
+             ('400', '400db173', '401', '402', '403', '404',
               '410db183', '411', '412', '413', '420', '500')),
         )
         for module, logical, owner, expected, checked in cases:
@@ -348,19 +405,26 @@ class SourceResolverTest(unittest.TestCase):
                   load_source_graph(str(ROOT / 'scala2.13' / 'pom.xml')))
         variants, _ = scan_module_sources(str(ROOT / 'tests'),
                                           set().union(*graphs), EXTERNAL_EXACT_TARGETS)
-        suite_names = {
-            'GpuIcebergVariantPostProcessorSuite.scala',
-            'GpuIcebergVariantSchemaSuite.scala',
+        common_suite_names = {
             'GpuMultiThreadIcebergParquetReaderSuite.scala',
             'GpuPostProcessorSuite.scala',
             'IcebergDeletionVectorSuite.scala',
             'IcebergS3InputFileSuite.scala',
         }
+        spark40_suite_names = common_suite_names | {
+            'GpuIcebergVariantActionBuildingSuite.scala',
+        }
+        spark41_suite_names = common_suite_names | {
+            'GpuIcebergVariantPostProcessorSuite.scala',
+            'GpuIcebergVariantSchemaSuite.scala',
+        }
+        suite_names = spark40_suite_names | spark41_suite_names
         expected = {
-            '411': suite_names,
-            '412': suite_names,
-            '413': suite_names,
-            '414': {'IcebergDeletionVectorSuite.scala'},
+            '405': spark40_suite_names,
+            '411': spark41_suite_names,
+            '412': spark41_suite_names,
+            '413': spark41_suite_names,
+            '414': spark41_suite_names,
             '420': set(),
             '500': set(),
         }
