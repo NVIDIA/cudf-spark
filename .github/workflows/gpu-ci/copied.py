@@ -51,10 +51,18 @@ def select():
     output(matrix=json.dumps({"include": rows}, separators=(",", ":")), registered=str(registered).lower())
 
 
+def confirm():
+    """Revalidate the active copy, its PR and the policy bound to the Databricks receipt."""
+    rev = revision((os.environ["EXPECTED_BASE"], os.environ["EXPECTED_MERGE"]))
+    check((rev["branch"], rev["policy"]) == (os.environ["EXPECTED_TARGET"], os.environ["EXPECTED_POLICY"]),
+          "Databricks target or test policy changed")
+
+
 def result():
-    """Recheck the approved revision and require passing steps for each selected standalone group."""
+    """Require the trusted DB result and passing standalone lanes for the approved revision."""
     plan = json.loads(os.environ["PLAN"])
     check(plan["result"] == "success", "Standalone GPU selection did not succeed")
+    check(os.environ["DB_RESULT"] == "success", f"Databricks CI did not pass: {os.environ['DB_RESULT']}")
     selected = plan["outputs"]
     tested = revision((selected["base"], selected["merge"]))
     check(all(selected.get(k) == v for k, v in tested.items() if k != "checkout"),
@@ -81,8 +89,8 @@ def result():
         check(len(steps) == len(rows), "Duplicate standalone group")
         require_jobs(int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]),
                      steps, inactive, api, int(selected["attempt"]))
-    print(f"Standalone GPU CI passed: {len(rows)} selected groups")
+    print(f"GPU CI passed: Databricks result verified, {len(rows)} standalone groups")
 
 
 if __name__ == "__main__":
-    {"revision": lambda: output(**revision()), "select": select, "result": result}[sys.argv[1]]()
+    {"revision": lambda: output(**revision()), "select": select, "confirm": confirm, "result": result}[sys.argv[1]]()

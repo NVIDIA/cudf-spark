@@ -77,18 +77,43 @@ jobs:
       title-policy: ${{ needs.select.outputs.policy }}
       worker-registered: ${{ needs.select.outputs.registered == 'true' }}
 
+  databricks:
+    name: Databricks CI
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions: {actions: read, contents: read, pull-requests: read}
+    steps:
+      - uses: *checkout
+        with: {persist-credentials: false}
+      - name: Confirm trusted Databricks result
+        run: |
+          python3 -I .github/workflows/gpu-ci/db_result.py
+          python3 -I .github/workflows/gpu-ci/copied.py confirm
+        env: &db-env
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_BASE: ${{ needs.select.outputs.base }}
+          EXPECTED_MERGE: ${{ needs.select.outputs.merge }}
+          EXPECTED_POLICY: ${{ needs.select.outputs.policy }}
+          EXPECTED_TARGET: ${{ needs.select.outputs.branch }}
+
   gate:
     name: GPU CI gate
     if: always() && github.repository == 'NVIDIA/cudf-spark' && github.actor == 'copy-pr-bot[bot]' && !github.event.deleted
-    needs: [select, lane]
+    needs: [select, lane, databricks]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {actions: read, contents: read, pull-requests: read}
     steps:
       - uses: *checkout
         with: {persist-credentials: false}
+      - name: Recheck the latest Databricks attempt
+        if: needs.select.result == 'success' && needs.databricks.result == 'success' && (needs.lane.result == 'success' || needs.lane.result == 'skipped')
+        run: python3 -I .github/workflows/gpu-ci/db_result.py --verify-only
+        env: *db-env
       - run: python3 -I .github/workflows/gpu-ci/copied.py result
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ toJSON(needs.select) }}
           LANE_RESULT: ${{ needs.lane.result }}
+          DB_RESULT: ${{ needs.databricks.result }}

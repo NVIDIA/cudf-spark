@@ -7,8 +7,8 @@ selects both test parts for each supported DBR. `[reduced-it]` changes the tests
 selection; `[skip ci]` wins. A verified no-impact change needs no cluster.
 For a documentation-only PR, use `[databricks] [reduced-it]` in the title
 before requesting `/ok to test` to run reduced Databricks tests without
-standalone UT or IT. Find the results in [Databricks CI runs](https://github.com/NVIDIA/cudf-spark/actions/workflows/databricks-ci.yml);
-the PR's **GPU CI gate** covers only standalone tests.
+standalone UT or IT. Open the PR's **Databricks CI** check for the run link
+and per-cell logs. A failed Databricks run blocks the **GPU CI gate**.
 
 [paths.json](paths.json) separates the CPU helper-test paths from the cluster
 selection rules. The controller reads the cluster rules from trusted `main`.
@@ -28,8 +28,9 @@ cleanup after a runner is lost. An independent [hourly cleanup](../databricks-cl
 rechecks the cluster's CI creator, ownership tags, name, profile and completed
 GitHub attempt before deleting it. It leaves active and unrelated clusters alone.
 
-Use **Re-run failed jobs** in the failed databricks workflow run. If a required cancelled group
-is not picked up on a failed-jobs rerun, use **Re-run all jobs**.
+Retry failed jobs in the linked Databricks workflow. If GitHub omits a required
+cancelled cell, re-run all jobs there. Once Databricks passes, re-run failed
+jobs in the original GPU workflow to refresh the PR checks.
 If a previous cell's cleanup is unconfirmed, wait for a successful hourly
 reconciliation before retrying it.
 

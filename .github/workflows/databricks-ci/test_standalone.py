@@ -11,11 +11,155 @@ from unittest.mock import patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "gpu-ci"), *sys.path]):
     import copied
+    import db_result
     import job_receipts
     import standalone
 
 TEST_RELEASE_FLOOR = "90.12"
 TEST_RELEASE_BRANCH = f"release/{TEST_RELEASE_FLOOR}"
+
+
+class DatabricksGateTest(unittest.TestCase):
+    def setUp(self):
+        self.parent, self.sha, self.merge = 40, "a" * 40, "e" * 40
+        self.title = "Databricks for GPU 40"
+        self.run = dict(id=50, run_number=7, run_attempt=1, head_sha="c" * 40,
+                        repository=dict(full_name=db_result.REPO), head_repository=dict(full_name=db_result.REPO),
+                        head_branch="main", path=db_result.WORKFLOW, workflow_id=29, event="workflow_run",
+                        actor=dict(login="copy-pr-bot[bot]"), display_title=self.title, status="completed", conclusion="success")
+        self.runs = [self.run]
+        self.receipt = dict(name=f"Databricks result {self.merge} policy 0110 target main",
+                            id=60, run_id=50, run_attempt=1, head_sha=self.run["head_sha"], status="completed",
+                            conclusion="success", steps=[dict(name="Confirm Databricks receipts",
+                                                             status="completed", conclusion="success")])
+        self.jobs = [self.receipt]
+        self.requests = []
+        self.now = 0
+        self.waits = []
+        self.addCleanup(patch.stopall)
+        patch.dict(os.environ, GITHUB_SHA=self.sha).start()
+        patch.object(db_result, "api", side_effect=self.get).start()
+        patch.object(db_result.time, "monotonic", side_effect=lambda: self.now).start()
+        patch.object(db_result.time, "sleep", side_effect=self.advance).start()
+
+    def advance(self, delay):
+        self.now += delay
+        self.waits.append(delay)
+
+    def get(self, path, *, timeout):
+        self.requests.append(path)
+        self.assertTrue(0 < timeout <= 45)
+        if path == "actions/workflows/databricks-ci.yml":
+            return dict(id=29, path=db_result.WORKFLOW)
+        if path == "actions/runs/40/attempts/1":
+            return dict(id=40, run_attempt=1, head_sha=self.sha,
+                        created_at="2026-11-30T22:00:00Z", run_started_at="2026-11-30T22:01:00Z")
+        if path.startswith("actions/workflows/29/runs?"):
+            self.assertIn("created=2026-11-30", path)
+            return dict(total_count=len(self.runs), workflow_runs=self.runs)
+        if path == "actions/runs/50":
+            return self.run
+        if path == f"actions/runs/50/attempts/{self.run['run_attempt']}/jobs?per_page=100":
+            return dict(total_count=len(self.jobs), jobs=self.jobs)
+        if path == "actions/runs/50/attempts/2":
+            return dict(id=50, run_attempt=2, run_started_at="2026-12-03T00:00:00Z")
+        self.fail(f"Unexpected GET: {path}")
+
+    def gate(self):
+        db_result.wait_for_result(self.parent, self.merge, "0110", "main")
+
+    def test_success_requires_trusted_receipt_even_with_no_cells(self):
+        self.gate()  # The protected workflow proves its own no-impact decision.
+        for record, change in ((self.run, dict(path="gpu-ci.yml")), (self.run, dict(head_branch="feature")),
+                               (self.run, dict(event="workflow_dispatch")), (self.run, dict(workflow_id=30)),
+                               (self.run, dict(head_repository=dict(full_name="fork/repo"))),
+                               (self.run, dict(actor=dict(login="contributor"))),
+                               (self.receipt, dict(head_sha=self.merge)), (self.receipt, dict(run_id=51)),
+                               (self.receipt, dict(name=self.receipt["name"].replace("0110", "0000"))),
+                               (self.receipt, dict(name=self.receipt["name"].replace("main", TEST_RELEASE_BRANCH))),
+                               (self.receipt, dict(name=self.receipt["name"].replace(self.merge, self.sha))),
+                               (self.receipt, dict(conclusion="skipped")), (self.receipt, dict(steps=[])),
+                               (self.receipt["steps"][0], dict(conclusion="cancelled"))):
+            with self.subTest(change=change), patch.dict(record, change), self.assertRaises(ValueError):
+                self.gate()
+        for name in ("Databricks for GPU 41", "Databricks already scheduled"):
+            with patch.dict(self.run, display_title=name), self.assertRaisesRegex(ValueError, "No unique"):
+                self.gate()
+
+    def test_gpu_rerun_uses_latest_db_attempt_and_rejects_inherited_job(self):
+        self.run["run_attempt"] = self.receipt["run_attempt"] = 2
+        self.receipt.update(started_at="2026-12-03T00:00:15Z", completed_at="2026-12-03T00:00:31Z")
+        self.gate()
+        with patch.dict(self.receipt, started_at="2026-12-02T00:01:00Z", completed_at="2026-12-02T00:01:15Z"), \
+                self.assertRaisesRegex(ValueError, "No executed Databricks result"):
+            self.gate()
+        self.assertNotIn("actions/runs/50/attempts/1/jobs?per_page=100", self.requests)
+
+    def test_pending_controller_and_rerun_during_receipt_read(self):
+        sequence = [dict(self.run, status="in_progress", conclusion=None), self.run, self.run]
+
+        def get(path, *, timeout):
+            return sequence.pop(0) if path == "actions/runs/50" else self.get(path, timeout=timeout)
+
+        with patch.object(db_result, "api", side_effect=get):
+            self.gate()
+            self.assertEqual(self.waits, [10])
+            sequence.extend([self.run, dict(self.run, run_attempt=2, status="queued", conclusion=None)])
+            with self.assertRaisesRegex(ValueError, "attempt changed"):
+                self.gate()
+        with patch.object(db_result, "api", side_effect=PermissionError("HTTP 403")) as denied, \
+                self.assertRaises(PermissionError):
+            self.gate()
+        denied.assert_called_once()
+
+    def test_carried_native_job_cannot_hide_new_db_failure_on_gpu_rerun(self):
+        with TemporaryDirectory() as directory, patch.dict(os.environ, GITHUB_STEP_SUMMARY=directory + "/summary"):
+            db_result.wait_for_result(self.parent, self.merge, "0110", "main", verify_only=True)
+            self.assertIn("/actions/runs/50)", (Path(directory) / "summary").read_text())
+        for state, conclusion in (("in_progress", None), ("completed", "failure")):
+            with patch.dict(self.run, run_attempt=2, status=state, conclusion=conclusion), self.assertRaises(ValueError):
+                db_result.wait_for_result(self.parent, self.merge, "0110", "main", verify_only=True)
+        self.assertEqual(self.waits, [])
+
+    def test_no_borrowing_pass_from_a_duplicate_or_unrelated_controller(self):
+        older = dict(self.run, id=49, run_number=6, conclusion="cancelled")
+        self.runs.insert(0, older)
+        self.gate()
+        with patch.dict(older, conclusion="success"):
+            self.gate()  # Two no-impact controllers can both finish before either is superseded.
+            for state in ("failure", "cancelled", "timed_out"):
+                with patch.dict(self.run, conclusion=state), self.assertRaisesRegex(ValueError, f"attempt 1: {state}"):
+                    self.gate()
+        with patch.dict(older, conclusion="failure"), self.assertRaisesRegex(ValueError, "Conflicting"):
+            self.gate()
+        self.runs.clear()
+        start = self.now
+        with self.assertRaisesRegex(ValueError, "No unique"):
+            self.gate()
+        self.assertLessEqual(self.now - start, 5 * 60)
+
+    def test_replacement_after_first_listing_is_observed_before_concluding(self):
+        for conclusion in ("cancelled", "success"):
+            old = dict(self.run, id=49, run_number=6, conclusion=conclusion)
+            sequence = [[old], [old], [old, self.run]] if conclusion == "cancelled" else [[old], [old, self.run]]
+
+            def get(path, *, timeout):
+                if path.startswith("actions/workflows/29/runs?") and sequence:
+                    rows = sequence.pop(0)
+                    return dict(workflow_runs=rows, total_count=len(rows))
+                if path == "actions/runs/49":
+                    return old
+                if path == "actions/runs/49/attempts/1/jobs?per_page=100":
+                    return dict(jobs=[dict(self.receipt, run_id=49)], total_count=1)
+                return self.get(path, timeout=timeout)
+
+            with (self.subTest(conclusion=conclusion), TemporaryDirectory() as directory,
+                  patch.dict(os.environ, GITHUB_STEP_SUMMARY=directory + "/summary"),
+                  patch.object(db_result, "api", side_effect=get), patch.dict(self.run, conclusion="failure")):
+                with self.assertRaisesRegex(ValueError, "runs/50/attempts/1"):
+                    self.gate()
+                self.assertEqual((Path(directory) / "summary").read_text().splitlines(), [
+                    "[Databricks workflow run 50](https://github.com/NVIDIA/cudf-spark/actions/runs/50)"])
 
 
 class RerunReceiptTest(unittest.TestCase):
@@ -223,12 +367,27 @@ class ApprovedWorkerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing run conclusion"):
             standalone.validate(self.inputs, "40", "2")
 
-    def gate(self, rows, registered, lane, *, plan_result="success", selected_at=1):
+    def gate(self, rows, registered, lane, *, plan_result="success", selected_at=1, db_result="success"):
         plan = {"result": plan_result, "outputs": {"head": self.head, "merge": self.merge, "base": self.base,
                 "policy": "0011", "branch": "main", "number": "8", "registered": registered,
                 "matrix": json.dumps({"include": rows}), "attempt": str(selected_at)}}
-        with patch.dict(os.environ, PLAN=json.dumps(plan), LANE_RESULT=lane):
+        with patch.dict(os.environ, PLAN=json.dumps(plan), LANE_RESULT=lane, DB_RESULT=db_result):
             copied.result()
+
+    def test_gpu_gate_requires_db_even_with_no_standalone_lanes(self):
+        for result in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(result=result), self.assertRaisesRegex(ValueError, "Databricks CI did not pass"):
+                self.gate([], "false", "skipped", db_result=result)
+
+    def test_db_check_cannot_turn_green_after_copy_or_selection_changed(self):
+        with patch.dict(os.environ, EXPECTED_BASE=self.base, EXPECTED_MERGE=self.merge,
+                        EXPECTED_POLICY="0011", EXPECTED_TARGET="main"):
+            copied.confirm()
+            for record, changes in ((self.pr["base"], dict(ref=TEST_RELEASE_BRANCH)), (self.pr, dict(title="[databricks]")),
+                                    (self.pr, dict(state="closed")), (self.pr["head"], dict(sha="d" * 40)),
+                                    (self.ref["object"], dict(sha="d" * 40)), (self.listing["workflow_runs"][0], dict(id=41))):
+                with self.subTest(changes=changes), patch.dict(record, changes), self.assertRaises(ValueError):
+                    copied.confirm()
 
     def test_copied_selection_and_no_work(self):
         with TemporaryDirectory() as tmp, patch.object(sys.modules["source"], "GPU_POLICY", Path(tmp, "suites.json")):

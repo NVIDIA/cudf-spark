@@ -19,12 +19,12 @@ Documentation-only or Skills-only edits skip standalone tests. UT and IT are
 selected independently: an isolated ScalaTest suite or pytest case runs on its
 assigned shims; a UT-only runner change can require full UT without widening
 an unrelated pytest edit. Shared or uncertain changes run all eight standalone
-groups. The [GPU CI gate](gpu-ci.yml) reports the standalone result on the copied
-PR head. See the [impact rules](gpu-ci/AGENTS.md).
+groups. See the [impact rules](gpu-ci/AGENTS.md).
 
-The trusted [databricks workflow](databricks-ci/README.md) records its result in Actions. A `[databricks]` title or a matching path
-selects both test parts for each supported runtime. An intentional skip uses
-no cluster. A `[skip ci]` title takes precedence for both checks.
+The **Databricks CI** check on the PR reports the [Databricks workload](databricks-ci/README.md).
+A `[databricks]` title or a matching path selects both test parts for each supported
+runtime. An intentional skip uses no cluster. The **GPU CI gate** requires both
+standalone and Databricks results. A `[skip ci]` title takes precedence.
 
 ## Shared dependency caches
 
