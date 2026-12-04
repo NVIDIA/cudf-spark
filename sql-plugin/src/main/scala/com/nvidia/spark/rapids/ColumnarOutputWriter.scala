@@ -199,42 +199,39 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
   }
 
 
-  private def preSplitForWrite(
-      spillableBatch: SpillableColumnarBatch): mutable.Queue[SpillableColumnarBatch] = {
-    val maxBytes = maxWriteBatchBytes.filter(_ > 0)
+  private def shouldPreSplit(batch: SpillableColumnarBatch, maxBytes: Long): Boolean = {
+    val dataTypes = batch.dataTypes
+    batch.numRows() > 1 && batch.sizeInBytes > maxBytes &&
+      dataTypes != null && dataTypes.nonEmpty
+  }
+
+  private def splitBatchForWrite(
+      spillableBatch: SpillableColumnarBatch,
+      maxBytes: Long): Array[SpillableColumnarBatch] = {
     val numRows = spillableBatch.numRows()
     val sizeBytes = spillableBatch.sizeInBytes
     val dataTypes = spillableBatch.dataTypes
-    if (maxBytes.isEmpty || numRows <= 1 || sizeBytes <= maxBytes.get ||
-        dataTypes == null || dataTypes.isEmpty) {
-      mutable.Queue(spillableBatch)
-    } else {
-      val ceilSplits = (sizeBytes - 1L) / maxBytes.get + 1L
-      val numSplits = math.min(numRows.toLong, ceilSplits).toInt
-      if (numSplits <= 1) {
-        mutable.Queue(spillableBatch)
-      } else {
-        val splitIndices = GpuBatchUtils.generateSplitIndices(numRows, numSplits)
-        val cts = withRetryNoSplit(spillableBatch) { sb =>
-          withResource(sb.getColumnarBatch()) { cb =>
-            withResource(GpuColumnVector.from(cb)) { tbl =>
-              tbl.contiguousSplit(splitIndices: _*)
-            }
-          }
-        }
-        val queue = mutable.Queue[SpillableColumnarBatch]()
-        closeOnExcept(queue) { _ =>
-          withResource(cts) { _ =>
-            for (i <- cts.indices) {
-              val ct = cts(i)
-              cts(i) = null
-              queue.enqueue(SpillableColumnarBatch(
-                ct, dataTypes, SpillPriorities.ACTIVE_BATCHING_PRIORITY))
-            }
-          }
-          queue
+    val ceilSplits = (sizeBytes - 1L) / maxBytes + 1L
+    val numSplits = math.min(numRows.toLong, ceilSplits).toInt
+    val splitIndices = GpuBatchUtils.generateSplitIndices(numRows, numSplits)
+    val cts = withRetryNoSplit(spillableBatch) { sb =>
+      withResource(sb.getColumnarBatch()) { cb =>
+        withResource(GpuColumnVector.from(cb)) { tbl =>
+          tbl.contiguousSplit(splitIndices: _*)
         }
       }
+    }
+    val slices = new Array[SpillableColumnarBatch](cts.length)
+    closeOnExcept(slices) { _ =>
+      withResource(cts) { _ =>
+        for (i <- cts.indices) {
+          val ct = cts(i)
+          cts(i) = null
+          slices(i) = SpillableColumnarBatch(
+            ct, dataTypes, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+        }
+      }
+      slices
     }
   }
 
@@ -263,24 +260,36 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
         statsTrackers.foreach(_.newBatch(path(), cb))
       }
     }
-    val batches = preSplitForWrite(spillableBatch)
-    val gpuTime = closeOnExcept(batches) { _ =>
+    val maxBytes = maxWriteBatchBytes.filter(_ > 0)
+    val pending = mutable.ListBuffer(spillableBatch)
+    val gpuTime = closeOnExcept(pending) { _ =>
       var totalGpuTime = 0L
-      while (batches.nonEmpty) {
-        val batch = batches.dequeue()
-        totalGpuTime += (if (includeRetry) {
-          //TODO: we should really apply the transformations to cast timestamps
-          // to the expected types before spilling but we need a SpillableTable
-          // rather than a SpillableColumnBatch to be able to do that
-          // See https://github.com/NVIDIA/spark-rapids/issues/8262
-          withRetry(batch, splitSpillableInHalfByRows) { attempt =>
-            bufferBatchAndClose(attempt.getColumnarBatch())
-          }.sum
-        } else {
-          withResource(batch) { _ =>
-            bufferBatchAndClose(batch.getColumnarBatch())
+      while (pending.nonEmpty) {
+        val batch = pending.remove(0)
+        if (maxBytes.exists(shouldPreSplit(batch, _))) {
+          val slices = splitBatchForWrite(batch, maxBytes.get)
+          // Prepend in reverse so slices stay in row order and oversized slices from skewed
+          // variable-width rows are split again before encoding.
+          var i = slices.length - 1
+          while (i >= 0) {
+            slices(i) +=: pending
+            i -= 1
           }
-        })
+        } else {
+          totalGpuTime += (if (includeRetry) {
+            //TODO: we should really apply the transformations to cast timestamps
+            // to the expected types before spilling but we need a SpillableTable
+            // rather than a SpillableColumnBatch to be able to do that
+            // See https://github.com/NVIDIA/spark-rapids/issues/8262
+            withRetry(batch, splitSpillableInHalfByRows) { attempt =>
+              bufferBatchAndClose(attempt.getColumnarBatch())
+            }.sum
+          } else {
+            withResource(batch) { _ =>
+              bufferBatchAndClose(batch.getColumnarBatch())
+            }
+          })
+        }
       }
       totalGpuTime
     }
