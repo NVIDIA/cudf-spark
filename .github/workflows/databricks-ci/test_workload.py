@@ -47,6 +47,19 @@ class WorkloadTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
 
+    def test_missing_cell_secret_names_the_input_without_contacting_databricks(self):
+        for profile in workload.CLOUD:
+            name = f"DATABRICKS_{profile.upper()}_TOKEN"
+            config = {profile: {"host": "https://sample.cloud.databricks.com", "creator_user_name": "ci",
+                                "driver": "gpu", "worker": "gpu"}}
+            for missing in ({}, {name: ""}):
+                with self.subTest(profile=profile, missing=missing), patch.dict(
+                        os.environ, {"DATABRICKS_PROFILES_JSON": json.dumps(config), "TEST_TYPE": "pre-commit",
+                                     **missing}, clear=True), patch.object(workload, "workspace_api") as api:
+                    with self.assertRaisesRegex(RuntimeError, name):
+                        workload.attempt_env(profile, "17.3", "4.0.0", "CI_PART1", True, self.tmp)
+                    api.assert_not_called()
+
     def test_pinned_source_and_remote_checkout(self):
         repo = self.tmp / "candidate"
         repo.mkdir()

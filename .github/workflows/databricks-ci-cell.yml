@@ -11,6 +11,10 @@ on:
       head-sha: {required: true, type: string}
       merge-sha: {required: true, type: string}
       title-policy: {required: true, type: string}
+    secrets:
+      DATABRICKS_AWS2_TOKEN: {required: true}
+      DATABRICKS_AWS_TOKEN: {required: true}
+      DATABRICKS_AZURE3_TOKEN: {required: true}
 
 permissions: {}
 

@@ -63,11 +63,13 @@ def profile_config(profile):
 
 def cleanup_env(profile):
     """Build the cleanup environment with only the selected provider's workspace and token."""
-    token = os.environ[f"DATABRICKS_{profile.upper()}_TOKEN"]
+    host = profile_config(profile)["host"].rstrip("/")
+    name = f"DATABRICKS_{profile.upper()}_TOKEN"
+    token = os.environ.get(name)
     if not token:
-        raise ValueError("Missing provider credential")
-    return {**CLEAN_ENV, "DATABRICKS_HOST": profile_config(profile)["host"].rstrip("/"),
-            "DATABRICKS_TOKEN": token}
+        raise RuntimeError(f"No {name} supplied to the Databricks cell; "
+                           "check the workflow call and databricks-ci environment")
+    return {**CLEAN_ENV, "DATABRICKS_HOST": host, "DATABRICKS_TOKEN": token}
 
 
 def creator_name(profile):

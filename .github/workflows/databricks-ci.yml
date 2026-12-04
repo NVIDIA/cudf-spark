@@ -66,6 +66,11 @@ jobs:
       matrix: ${{ fromJSON(needs.select.outputs.matrix || '{"include":[]}') }}
     uses: ./.github/workflows/databricks-ci-cell.yml
     permissions: {contents: read, actions: read, pull-requests: read}
+    # The cell's environment supplies the values; workflow_call still requires the names.
+    secrets:
+      DATABRICKS_AWS2_TOKEN: ${{ secrets.DATABRICKS_AWS2_TOKEN }}
+      DATABRICKS_AWS_TOKEN: ${{ secrets.DATABRICKS_AWS_TOKEN }}
+      DATABRICKS_AZURE3_TOKEN: ${{ secrets.DATABRICKS_AZURE3_TOKEN }}
     with:
       row: ${{ toJSON(matrix) }}
       base-branch: ${{ needs.select.outputs.base-branch }}
