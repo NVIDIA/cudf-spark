@@ -1512,7 +1512,14 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
               } catch {
                 // Preserve the original header-read error now that it runs on a worker.
                 case e: ExecutionException if e.getCause != null =>
-                  throw e.getCause
+                  e.getCause match {
+                    case failure: FetchFailedException =>
+                      // Register only failures propagated to the task, not worker read errors
+                      // caused by stream closure during task cleanup.
+                      context.setFetchFailed(failure)
+                      throw failure
+                    case cause => throw cause
+                  }
               }
               val futureWaitThisCall = System.nanoTime() - waitTimeStart
               waitTime += futureWaitThisCall
@@ -1578,28 +1585,16 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       res
     }
 
-    private def withReaderTaskContext[T](body: => T): T = {
-      val previousContext = TaskContext.get()
-      try {
-        // FetchFailedException registers itself with the current thread's task context.
-        // Install it for initial header reads and for reads of resumed blocks alike.
-        TaskContext.setTaskContext(context)
-        body
-      } finally {
-        TaskContext.setTaskContext(previousContext)
-      }
-    }
-
     private def deserializeTask(blockState: BlockState, acquiredSize: Long): Unit = {
       futures += RapidsShuffleInternalManagerBase.queueReadTask(
-        () => withReaderTaskContext { deserializeBlock(blockState, acquiredSize) })
+        () => deserializeBlock(blockState, acquiredSize))
     }
 
     // Reader thread: reads the first header (this is where the codec gets created), then
     // admits and decodes the block, or hands the paused BlockState back to the task thread.
     private def initializeTask(blockId: BlockId, batchIter: BaseSerializedTableIterator,
         inputStream: InputStream): Unit = {
-      futures += RapidsShuffleInternalManagerBase.queueReadTask(() => withReaderTaskContext {
+      futures += RapidsShuffleInternalManagerBase.queueReadTask(() => {
         val blockState = BlockState(blockId, batchIter, inputStream)
         val nextBatchSize = blockState.getNextBatchSize
         limiterAcquireCount.foreach(_ += 1)

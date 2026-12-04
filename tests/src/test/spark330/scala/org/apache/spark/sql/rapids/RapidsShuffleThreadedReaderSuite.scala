@@ -109,12 +109,14 @@ class RapidsShuffleThreadedReaderSuite
       useNonEmptyBatches: Boolean = false,
       forceInitialAdmissionFailure: Boolean = false,
       corruptFirstHeader: Boolean = false,
-      verifySubmissionLimit: Boolean = false): Unit = {
+      verifySubmissionLimit: Boolean = false,
+      cleanupReadFailure: Boolean = false,
+      corruptResumedBlock: Boolean = false): Unit = {
     // SparkSessionHolder applies SQL settings, while the fetcher reads SparkEnv.conf.
     SparkSessionHolder.withSparkSession(new SparkConf(false), _ => {
       val conf = SparkEnv.get.conf
       val settings = Map(
-        "spark.shuffle.compress" -> corruptFirstHeader.toString,
+        "spark.shuffle.compress" -> (corruptFirstHeader || cleanupReadFailure || corruptResumedBlock).toString,
         "spark.shuffle.detectCorrupt" -> "true",
         "spark.shuffle.detectCorrupt.useExtraMemory" -> "false",
         "spark.shuffle.checksum.enabled" -> "false")
@@ -127,7 +129,7 @@ class RapidsShuffleThreadedReaderSuite
 
         val reduceId = 15
         val shuffleId = 22
-        val numMaps = if (forceInitialAdmissionFailure) 2 else 6
+        val numMaps = if (forceInitialAdmissionFailure || cleanupReadFailure) 2 else 6
         val keyValuePairsPerMap = if (forceInitialAdmissionFailure) 1 else 10
         val serializer = new GpuColumnarBatchSerializer(Map.empty.withDefaultValue(NoopMetric),
           Array.empty, RapidsConf.ShuffleKudoMode.CPU, false, false)
@@ -161,6 +163,7 @@ class RapidsShuffleThreadedReaderSuite
         // Hold the admitted worker at its first payload read until another worker has
         // returned a paused block. This forces the scheduling path without sleeps.
         val initialAdmissionFailed = new CountDownLatch(1)
+        val firstPayloadRead = new CountDownLatch(1)
         val headerSize = if (forceInitialAdmissionFailure) {
           val bytes = byteOutputStream.toByteArray
           withResource(new DataInputStream(new ByteArrayInputStream(bytes))) { in =>
@@ -188,9 +191,16 @@ class RapidsShuffleThreadedReaderSuite
                 new InputStream {
                   private var position = 0
                   private def awaitAdmissionFailure(): Unit = {
+                    if (corruptResumedBlock && mapId == 1 && position == 0) {
+                      assert(firstPayloadRead.await(30, TimeUnit.SECONDS))
+                    }
                     if (position >= headerSize) {
+                      if (corruptResumedBlock && mapId == 0) firstPayloadRead.countDown()
                       assert(initialAdmissionFailed.await(30, TimeUnit.SECONDS),
                         "Another worker did not fail initial byte admission")
+                      if (corruptResumedBlock && mapId == 1) {
+                        throw new IOException("corrupt resumed payload")
+                      }
                     }
                   }
                   override def read(): Int = {
@@ -260,13 +270,47 @@ class RapidsShuffleThreadedReaderSuite
             dependency)
         }
 
+        val workerReading = new CountDownLatch(1)
+        val codecClosed = new CountDownLatch(1)
         val serializerManager = new SerializerManager(
           serializer,
           new SparkConf()
-            .set(config.SHUFFLE_COMPRESS, corruptFirstHeader)
+            .set(config.SHUFFLE_COMPRESS,
+              corruptFirstHeader || cleanupReadFailure || corruptResumedBlock)
             .set(config.SHUFFLE_SPILL_COMPRESS, false)) {
           override def wrapForCompression(blockId: BlockId, stream: InputStream): InputStream = {
-            if (corruptFirstHeader) {
+            if (cleanupReadFailure) {
+              if (blockId == ShuffleBlockId(shuffleId, 1, reduceId)) {
+                new FilterInputStream(stream) {
+                  private def awaitClose(): Nothing = {
+                    workerReading.countDown()
+                    // Model a read that completes after close despite cancellation's interrupt.
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+                    var closed = false
+                    while (!closed && System.nanoTime() < deadline) {
+                      try {
+                        closed = codecClosed.await(deadline - System.nanoTime(),
+                          TimeUnit.NANOSECONDS)
+                      } catch {
+                        case _: InterruptedException => // closure still determines the read error
+                      }
+                    }
+                    assert(closed, "Cleanup never closed codec")
+                    throw new IOException("stream closed by task cleanup")
+                  }
+                  override def read(): Int = awaitClose()
+                  override def read(b: Array[Byte], off: Int, len: Int): Int = awaitClose()
+                  override def close(): Unit = {
+                    codecClosed.countDown()
+                    super.close()
+                  }
+                }
+              } else {
+                new FilterInputStream(stream) {}
+              }
+            } else if (corruptResumedBlock) {
+              new FilterInputStream(stream) {}
+            } else if (corruptFirstHeader) {
               // Simulate a codec detecting corruption on the first header read. Use the
               // real fetcher's IOException-to-FetchFailedException conversion.
               new FilterInputStream(stream) {
@@ -296,7 +340,44 @@ class RapidsShuffleThreadedReaderSuite
           mapOutputTracker = mapOutputTracker,
           numReaderThreads = numReaderThreads)
 
-        if (injectError || corruptFirstHeader) {
+        if (cleanupReadFailure) {
+          val previousContext = TaskContext.get()
+          TaskContext.setTaskContext(taskContext)
+          try {
+            val iter = shuffleReader.read()
+            val first = iter.next()
+            first.asInstanceOf[Product2[Any, Any]]._2.asInstanceOf[ColumnarBatch].close()
+            assert(workerReading.await(30, TimeUnit.SECONDS), "Second worker never started")
+            assert(taskContext.fetchFailed.isEmpty)
+            val originalFailure = new IllegalStateException("unrelated downstream failure")
+            try {
+              taskContext.markTaskCompleted(Some(originalFailure))
+            } catch {
+              case _: TaskCompletionListenerException => // cleanup may surface the worker error
+            }
+            // Occupy every reader thread to establish that earlier reads have unwound,
+            // even when cancellation marked their futures done before the workers exited.
+            val barriersEntered = new CountDownLatch(numReaderThreads)
+            val releaseBarriers = new CountDownLatch(1)
+            val barriers = (0 until numReaderThreads).map { _ =>
+              RapidsShuffleInternalManagerBase.queueReadTask(() => {
+                barriersEntered.countDown()
+                assert(releaseBarriers.await(30, TimeUnit.SECONDS))
+              })
+            }
+            try {
+              assert(barriersEntered.await(30, TimeUnit.SECONDS), "Readers did not finish cleanup")
+              assert(taskContext.fetchFailed.isEmpty,
+                "A cleanup-induced read failure must not register as the task's fetch failure")
+            } finally {
+              releaseBarriers.countDown()
+              barriers.foreach(_.get(30, TimeUnit.SECONDS))
+            }
+          } finally {
+            codecClosed.countDown()
+            TaskContext.setTaskContext(previousContext)
+          }
+        } else if (injectError || corruptFirstHeader || corruptResumedBlock) {
           var e: Throwable = null
           val failure = intercept[Exception] {
             try {
@@ -307,11 +388,13 @@ class RapidsShuffleThreadedReaderSuite
                 throw t
             }
           }
-          if (corruptFirstHeader) {
+          if (corruptFirstHeader || corruptResumedBlock) {
             assert(failure.isInstanceOf[FetchFailedException])
             assert(taskContext.fetchFailed.isDefined,
               "Worker header failure must be registered on the owning task context")
-            assert(taskContext.fetchFailed.get.getCause.getMessage == "corrupt first header")
+            val expected = if (corruptResumedBlock) "corrupt resumed payload"
+              else "corrupt first header"
+            assert(taskContext.fetchFailed.get.getCause.getMessage == expected)
           } else {
             assert(failure.isInstanceOf[InjectedShuffleErrorInTests])
           }
@@ -371,6 +454,20 @@ class RapidsShuffleThreadedReaderSuite
         }
       }
     })
+  }
+
+  test("resumed block corruption registers the task fetch failure") {
+    failAfter(Span(60, Seconds)) {
+      runShuffleRead(numReaderThreads = 2, maxBytesInFlight = 1,
+        useNonEmptyBatches = true, forceInitialAdmissionFailure = true,
+        corruptResumedBlock = true)
+    }(ThreadSignaler)
+  }
+
+  test("cleanup read failure does not register as a task fetch failure") {
+    failAfter(Span(60, Seconds)) {
+      runShuffleRead(numReaderThreads = 2, cleanupReadFailure = true)
+    }(ThreadSignaler)
   }
 
   test("multi-batch blocks respect the reader submission limit") {
