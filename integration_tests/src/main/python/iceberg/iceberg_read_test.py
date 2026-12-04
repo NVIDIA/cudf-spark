@@ -1360,3 +1360,121 @@ def test_iceberg_v3_default_with_variant(spark_tmp_table_factory, reader_type, p
                 if project_variant else [(0, None), (1, 11), (2, 11), (3, 11)])
     assert_gpu_and_cpu_are_equal_collect(
         read, conf=conf, result_canonicalize_func_before_compare=check_default_rows(expected))
+
+
+def _find_gpu_batch_scan_metric(frame, metric_name):
+    nodes = [frame._jdf.queryExecution().executedPlan()]
+    while nodes:
+        node = nodes.pop()
+        if node.getClass().getSimpleName() == 'GpuBatchScanExec':
+            return node.metrics().get(metric_name).get().value()
+        children = node.children()
+        nodes.extend(children.apply(i) for i in range(children.size()))
+    raise AssertionError('GpuBatchScanExec was not executed')
+
+
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@ignore_order(local=True)
+def test_iceberg_parquet_bloom_filter_read(spark_tmp_table_factory, reader_type):
+    table_name = get_full_table_name(spark_tmp_table_factory)
+
+    def setup(spark):
+        props = _build_tblprops({
+            'write.parquet.dict-size-bytes': '1',
+            'write.parquet.bloom-filter-enabled.column.c0': 'true',
+            'write.parquet.bloom-filter-enabled.column.c1': 'true',
+        })
+        props_sql = ', '.join(f"'{key}' = '{value}'" for key, value in props.items())
+        spark.sql(
+            f'CREATE TABLE {table_name} USING ICEBERG TBLPROPERTIES ({props_sql}) AS '
+            'SELECT CAST(id * 2 AS INT) AS c0, CAST(id * 2 + 20 AS STRING) AS c1 '
+            'FROM range(0, 1000, 1, 2)')
+
+    with_cpu_session(setup)
+
+    conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.rapids.sql.metrics.level': 'DEBUG',
+            'spark.sql.adaptive.enabled': 'false'}
+
+    for predicate in ("c0 = 500 AND c1 = '520'", "c0 = 501", "c0 IN (100, 501) AND c1 = '120'"):
+        gpu_frames = []
+
+        def read(spark, pred=predicate):
+            df = spark.sql(f'SELECT c0, c1 FROM {table_name} WHERE {pred}')
+            if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+                gpu_frames.append(df)
+            return df
+
+        assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+        assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergBloomLoadTime') > 0
+        assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergBloomFilterTime') > 0
+
+
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@ignore_order(local=True)
+def test_iceberg_parquet_dictionary_filter_read(spark_tmp_table_factory, reader_type):
+    table_name = get_full_table_name(spark_tmp_table_factory)
+
+    def setup(spark):
+        props = _build_tblprops({})
+        props_sql = ', '.join(f"'{key}' = '{value}'" for key, value in props.items())
+        spark.sql(
+            f'CREATE TABLE {table_name} USING ICEBERG TBLPROPERTIES ({props_sql}) AS '
+            'SELECT CAST(id % 4 AS INT) AS c0, CAST(id % 4 AS STRING) AS c1 '
+            'FROM range(0, 1000, 1, 2)')
+
+    with_cpu_session(setup)
+
+    conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.sql.adaptive.enabled': 'false'}
+
+    for predicate in ("c1 = '2'", "c1 = '1.5'", "c0 = 1 AND c1 = '1.5'"):
+        gpu_frames = []
+
+        def read(spark, pred=predicate):
+            df = spark.sql(f'SELECT c0, c1 FROM {table_name} WHERE {pred}')
+            if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+                gpu_frames.append(df)
+            return df
+
+        assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+        assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictFilterTime') > 0
+
+
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@ignore_order(local=True)
+def test_iceberg_parquet_split_footer_read(spark_tmp_table_factory, reader_type):
+    table_name = get_full_table_name(spark_tmp_table_factory)
+
+    def setup(spark):
+        props = _build_tblprops({
+            'write.delete.mode': 'merge-on-read',
+            'write.parquet.row-group-size-bytes': '1024',
+            'write.parquet.page-size-bytes': '512',
+            'write.parquet.page-row-limit': '100',
+            'read.split.target-size': '1024',
+            'read.split.open-file-cost': '0',
+        })
+        props_sql = ', '.join(f"'{key}' = '{value}'" for key, value in props.items())
+        spark.sql(
+            f'CREATE TABLE {table_name} USING ICEBERG TBLPROPERTIES ({props_sql}) AS '
+            'SELECT id, CAST(id % 4 AS STRING) AS payload FROM range(0, 2000, 1, 1)')
+        spark.sql(f'DELETE FROM {table_name} WHERE id % 7 = 0')
+
+    with_cpu_session(setup)
+
+    conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.sql.adaptive.enabled': 'false'}
+
+    for _ in range(2):
+        assert_gpu_and_cpu_are_equal_collect(
+            lambda spark: spark.sql(
+                f"SELECT id, payload, _file, _pos FROM {table_name} "
+                "WHERE payload = '2' AND id > 100"),
+            conf=conf)
+
+
+
