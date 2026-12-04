@@ -25,6 +25,33 @@ with patch.object(sys, "path", [str(source.HERE.parent / "gpu-ci"), *sys.path]):
 BASE, HEAD, MERGE, OTHER = (c * 40 for c in "abcd")
 
 
+class ControllerWorkflowTest(unittest.TestCase):
+    def test_only_elected_controller_can_plan_or_launch_cells(self):
+        """Check the YAML gates as well as the Python election; neither works alone."""
+        workflow = source.HERE.parent / "databricks-ci.yml"
+        # Ruby's standard YAML parser handles the anchors used by GitHub Actions.
+        parsed = json.loads(subprocess.check_output([
+            "ruby", "-rjson", "-ryaml", "-e",
+            "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: true))", str(workflow)]))
+        events = parsed.get("on", parsed.get("true"))  # YAML 1.1 can decode 'on' as a boolean.
+        self.assertEqual(events["workflow_run"]["types"], ["requested"])
+        jobs = parsed["jobs"]
+        steps = jobs["select"]["steps"]
+        owner, = [step for step in steps if step.get("id") == "owner"]
+        self.assertIn("source.py --owner", owner["run"])
+        protected_steps = [step for step in steps if step.get("id") in ("source", "plan")
+                           or step.get("with", {}).get("path") == "candidate"]
+        self.assertEqual(len(protected_steps), 3)
+        for step in protected_steps:
+            self.assertLess(steps.index(owner), steps.index(step))
+            self.assertEqual(step.get("if"), "steps.owner.outputs.controller == github.run_id")
+        self.assertEqual(jobs["select"]["outputs"]["controller"], "${{ steps.owner.outputs.controller }}")
+        self.assertEqual(jobs["lane"]["needs"], "select")
+        self.assertEqual(jobs["lane"]["uses"], "./.github/workflows/databricks-ci-cell.yml")
+        self.assertIn("needs.select.outputs.controller == github.run_id", jobs["lane"]["if"].split(" && "))
+        self.assertNotIn("||", jobs["lane"]["if"])
+
+
 def rerun_job(row):
     return dict(row, run_attempt=2, started_at="2026-12-02T02:00:01Z", completed_at="2026-12-02T02:00:15Z")
 
@@ -367,6 +394,38 @@ class SourceTest(unittest.TestCase):
             self.assertEqual(source.controller_owner(self.run), 97)
         self.posts.assert_not_called()
 
+    def test_four_registrations_for_one_approval_release_only_one_matrix(self):
+        current, rows = self.owner_fixture()
+        registrations = [dict(current, run_number=n, id=95 + n) for n in range(4, 8)]
+        original_get = source.api.side_effect
+        planned = []
+        rows.remove(current)
+
+        def read(path, **kwargs):
+            if path == f"actions/runs/{current['id']}":
+                return deepcopy(current)
+            return original_get(path, **kwargs)
+
+        with patch.object(source, "api", side_effect=read):
+            for row in registrations:
+                rows.insert(0, dict(row))
+                current.update(row)
+                with patch.dict(os.environ, GITHUB_RUN_ID=str(row["id"]), GITHUB_RUN_NUMBER=str(row["run_number"])):
+                    self.invoke("--owner")
+                    owner = int(self.output.read_text().strip().split("=")[1])
+                    self.output.unlink()
+                    self.assertEqual(owner, registrations[0]["id"])
+                    if owner == row["id"]:
+                        runtimes = {r["runtime"]: {} for r in self.db}
+                        with patch.object(source.subprocess, "check_output", side_effect=[
+                                b'{"run":true,"reduced_it":false}', json.dumps(runtimes).encode()]):
+                            self.invoke("--candidate", ".")
+                        outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
+                        planned.extend(r["group"] for r in json.loads(outputs["matrix"])["include"])
+                        self.output.unlink()
+        self.assertCountEqual(planned, [r["group"] for r in self.db])
+        self.posts.assert_not_called()
+
     def test_missing_registration_never_authorizes_a_duplicate(self):
         current, rows = self.owner_fixture()
         earlier = rows.pop()
@@ -472,6 +531,8 @@ class SourceTest(unittest.TestCase):
             ([".github/workflows/gpu-ci/job_receipts.py", "README.md"], False),
             ([".github/actions/spark-archive-cache/archive.py"], False),
             ([".github/workflows/databricks-cleanup.yml"], True),
+            ([".github/workflows/databricks-controller-check.yml"], False),
+            ([".github/workflows/databricks-controller-check.yml", "jenkins/databricks/build.sh"], True),
             (["scala2.13/delta-lake/pom.xml"], True),
             (["sql-plugin/src/main/spark400db173/Compat.scala"], True),
             (["sql-plugin/src/main/spark400/Compat.scala"], False),

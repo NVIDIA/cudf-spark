@@ -23,3 +23,6 @@
   distributions in `/dbfs/cached_jars`. Do not duplicate their version list.
 - Run `python3 -m unittest discover -s .github/workflows/databricks-ci` and
   `python3 -m unittest discover -s jenkins/databricks/tests -p '*test*.py'` from the repo root.
+- [Databricks controller checks](../databricks-controller-check.yml) runs the proposed
+  controller on affected PRs without workspace credentials. Its registration replay must
+  release one matrix per approval; it does not start clusters.
