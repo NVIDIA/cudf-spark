@@ -20,7 +20,7 @@ import scala.collection.JavaConverters.asScalaIteratorConverter
 import scala.collection.mutable.{ArrayBuffer, ListBuffer}
 import scala.collection.mutable
 
-import ai.rapids.cudf.{ColumnVector, CompressionType, DType, ParquetTableWriter, ParquetWriterOptions, Rmm, Table}
+import ai.rapids.cudf.{ColumnVector, CompressionType, DType, HostBufferConsumer, ParquetTableWriter, ParquetWriterOptions, Rmm, Scalar, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.CudfTestHelper.withRecordedHostAllocations
 import com.nvidia.spark.rapids.RapidsHostColumnBuilderSuite.{limits, withLimits}
@@ -40,7 +40,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference,
 import org.apache.spark.sql.columnar.CachedBatch
 import org.apache.spark.sql.execution.WholeStageCodegenExec
 import org.apache.spark.sql.execution.columnar.DefaultCachedBatchSerializer
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.rapids.{PCBSSchemaHelper, TestPrimitiveUDT}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
@@ -61,13 +61,9 @@ class CachedBatchWriterSuite extends SparkQueryCompareTestSuite {
     assert(Rmm.isInitialized, "Need to use this within Spark GPU session, or it may fail to " +
       "release column vector.")
     val byteCv1 = ColumnVector.fromBytes(1)
-    val byteCv3 = ColumnVector.fromBytes(3)
-    val byteCv456 = ColumnVector.fromBytes(4, 5, 6)
 
     override def close(): Unit = {
       byteCv1.close()
-      byteCv3.close()
-      byteCv456.close()
     }
   }
 
@@ -94,7 +90,7 @@ class CachedBatchWriterSuite extends SparkQueryCompareTestSuite {
       withResource(new TestResources()) { resources =>
         val (spyCol0, spyGpuCol0) = getCudfAndGpuVectors(resources)
         val splitAt = 2086912
-        testCompressColBatch(resources, Array(spyCol0), Array(spyGpuCol0), splitAt)
+        testCompressColBatch(Array(spyCol0), Array(spyGpuCol0), splitAt)
         verify(spyCol0).split(splitAt)
       })
   }
@@ -104,7 +100,7 @@ class CachedBatchWriterSuite extends SparkQueryCompareTestSuite {
       withResource(new TestResources()) { resources =>
         val (spyCol0, spyGpuCol0) = getCudfAndGpuVectors(resources)
         val splitAt = Seq(695637, 1391274, 2086911, 2782548)
-        testCompressColBatch(resources, Array(spyCol0, spyCol0, spyCol0),
+        testCompressColBatch(Array(spyCol0, spyCol0, spyCol0),
           Array(spyGpuCol0, spyGpuCol0, spyGpuCol0), splitAt: _*)
         verify(spyCol0, times(3)).split(splitAt: _*)
       })
@@ -316,6 +312,55 @@ class CachedBatchWriterSuite extends SparkQueryCompareTestSuite {
         assert(row.getUTF8String(0).toString == id.toString + ("x" * 1024))
       }
     }, new SparkConf().set("spark.sql.inMemoryColumnarStorage.compressed", "false"))
+  }
+
+  test("PCBS columnar input avoids unsupported row-to-columnar transitions") {
+    val ser = new ParquetCachedBatchSerializer
+    val unsupportedInputTypes = Seq(new TestPrimitiveUDT, CalendarIntervalType,
+      DataType.fromJson("\"timestamp_ntz\""))
+    unsupportedInputTypes.foreach { unsupported =>
+      val unsupportedTypes = Seq(unsupported, ArrayType(unsupported),
+        StructType(Seq(StructField("value", unsupported))),
+        MapType(StringType, unsupported), MapType(unsupported, IntegerType),
+        ArrayType(StructType(Seq(StructField("value", MapType(StringType, unsupported))))))
+      unsupportedTypes.foreach { dataType =>
+        val schema = Seq(AttributeReference("value", dataType)())
+        assert(!ser.supportsColumnarInput(schema),
+          s"Unexpected columnar input support for $dataType")
+      }
+    }
+    val ordinarySchema = Seq[DataType](BooleanType, ByteType, ShortType, IntegerType, LongType,
+      FloatType, DoubleType, DateType, TimestampType, StringType, BinaryType,
+      DecimalType(12, 2), DayTimeIntervalType(), YearMonthIntervalType(),
+      ArrayType(StructType(Seq(StructField("value", IntegerType)))),
+      MapType(StringType, ArrayType(LongType))).zipWithIndex.map { case (dataType, index) =>
+      AttributeReference(s"value$index", dataType)()
+    }
+    assert(ser.supportsColumnarInput(ordinarySchema))
+    assert(ser.supportsColumnarInput(Seq.empty))
+  }
+
+  test("PCBS NullType columnar input requires the SQL extension") {
+    val ser = new ParquetCachedBatchSerializer
+    val sqlExtension = classOf[SQLExecPlugin].getName
+    val nullTypes = Seq(NullType, ArrayType(NullType), MapType(IntegerType, NullType),
+      MapType(NullType, IntegerType), StructType(Seq(StructField("value", NullType))),
+      ArrayType(StructType(Seq(StructField("value", MapType(StringType, NullType))))))
+    Seq[(Option[String], Boolean)]((None, false), (Some(""), false),
+      (Some("other.Extension"), false), (Some(sqlExtension), true),
+      (Some(s"other.Extension, $sqlExtension"), true)).foreach { case (extensions, expected) =>
+      val conf = new SQLConf
+      extensions.foreach(conf.setConfString(StaticSQLConf.SPARK_SESSION_EXTENSIONS.key, _))
+      SQLConf.withExistingConf(conf) {
+        nullTypes.foreach { dataType =>
+          val schema = Seq(AttributeReference("value", dataType)())
+          assert(ser.supportsColumnarInput(schema) == expected,
+            s"Unexpected columnar support for $dataType with extensions '$extensions'")
+        }
+        assert(ser.supportsColumnarInput(Seq(AttributeReference("value", IntegerType)())))
+        assert(ser.supportsColumnarInput(Seq.empty))
+      }
+    }
   }
 
   test("PCBS schema conversion supports nested UDTs") {
@@ -644,38 +689,18 @@ class CachedBatchWriterSuite extends SparkQueryCompareTestSuite {
   val APPROX_PAR_META_DATA = 10 * 1024 * 1024 // we are estimating 10MB
   val BYTES_ALLOWED_PER_BATCH = _2GB - APPROX_PAR_META_DATA
 
-  private def whenSplitCalled(cb: ColumnarBatch, testResources: TestResources,
-      splitPoints: Int*): Unit = {
-    val rows = cb.numRows()
-    val eachRowSize = cb.numCols() * 1024
-    val rowsAllowedInABatch = BYTES_ALLOWED_PER_BATCH / eachRowSize
-    val spillOver = cb.numRows() % rowsAllowedInABatch
-    val splitRange = scala.Range(rowsAllowedInABatch.toInt, rows, rowsAllowedInABatch.toInt)
+  private def whenSplitCalled(cb: ColumnarBatch, splitPoints: Int*): Unit = {
     scala.Range(0, cb.numCols()).indices.foreach { i =>
       val spyCol = cb.column(i).asInstanceOf[GpuColumnVector].getBase
-      val splitCols0 = splitRange.indices.map { _ =>
-        val spySplitCol = spy(testResources.byteCv456)
-        when(spySplitCol.getRowCount()).thenReturn(rowsAllowedInABatch)
-        spySplitCol
-      }
-      val splitCols = if (spillOver > 0) {
-        val splitCol = spy(testResources.byteCv3)
-        when(splitCol.getRowCount()).thenReturn(spillOver)
-        splitCols0 :+ splitCol
-      } else {
-        splitCols0
-      }
-
-      // copy splitCols because ParquetCachedBatchSerializer.compressColumnarBatchWithParquet is
-      // responsible to close the copied splits
-      doAnswer(_ => copyOf(splitCols)).when(spyCol).split(splitPoints: _*)
+      doAnswer { _ =>
+        // A cuDF table checks that the native columns match its row count.
+        withResource(Scalar.fromByte(0.toByte)) { value =>
+          withResource(ColumnVector.fromScalar(value, cb.numRows())) { column =>
+            column.split(splitPoints: _*)
+          }
+        }
+      }.when(spyCol).split(splitPoints: _*)
     }
-  }
-
-  def copyOf(in: Seq[ColumnVector]): Array[ColumnVector] = {
-    val buffers = ArrayBuffer[ColumnVector]()
-    in.foreach(e => buffers += e.copyToColumnVector())
-    buffers.toArray
   }
 
   def checkSize(table: Table): Unit = {
@@ -686,20 +711,24 @@ class CachedBatchWriterSuite extends SparkQueryCompareTestSuite {
   }
 
   private def testCompressColBatch(
-     testResources: TestResources,
      cudfCols: Array[ColumnVector],
      gpuCols: Array[org.apache.spark.sql.vectorized.ColumnVector], splitAt: Int*): Unit = {
-    // mock static method for Table
-    val theTableMock = mockStatic(classOf[Table], (_: InvocationOnMock) => {
-      val ret = mock(classOf[ParquetTableWriter])
-      doAnswer( invocation =>
-        checkSize(invocation.getArgument(0, classOf[Table]))
-      ).when(ret).write(isA(classOf[Table]))
-      ret
+    val writerFactory = classOf[Table].getMethod(
+      "writeParquetChunked", classOf[ParquetWriterOptions], classOf[HostBufferConsumer])
+
+    val theTableMock = mockStatic(classOf[Table], (invocation: InvocationOnMock) => {
+      if (invocation.getMethod == writerFactory) {
+        val writer = mock(classOf[ParquetTableWriter])
+        doAnswer(inv => checkSize(inv.getArgument(0, classOf[Table])))
+          .when(writer).write(isA(classOf[Table]))
+        writer
+      } else {
+        invocation.callRealMethod()
+      }
     })
     val cb = new ColumnarBatch(gpuCols, ROWS)
     try {
-      whenSplitCalled(cb, testResources, splitAt: _*)
+      whenSplitCalled(cb, splitAt: _*)
       val ser = new ParquetCachedBatchSerializer
       val dummySchema = new StructType(
         gpuCols.map( _ => StructField("empty", ByteType, false)))

@@ -104,28 +104,28 @@ EOF
 }
 
 rm -rf $ARTF_ROOT && mkdir -p $ARTF_ROOT
-$WGET_CMD $PROJECT_TEST_REPO/com/nvidia/rapids-4-spark-integration-tests_$SCALA_BINARY_VER/$PROJECT_TEST_VER/rapids-4-spark-integration-tests_$SCALA_BINARY_VER-$PROJECT_TEST_VER-${SHUFFLE_SPARK_SHIM}.jar
+$WGET_CMD $PROJECT_TEST_REPO/com/nvidia/cudf-spark-integration-tests_$SCALA_BINARY_VER/$PROJECT_TEST_VER/cudf-spark-integration-tests_$SCALA_BINARY_VER-$PROJECT_TEST_VER-${SHUFFLE_SPARK_SHIM}.jar
 
 CLASSIFIER=${CLASSIFIER:-"$CUDA_CLASSIFIER"} # default as CUDA_CLASSIFIER for compatibility
 if [ "$CLASSIFIER"x == x ];then
-    $WGET_CMD $PROJECT_REPO/com/nvidia/rapids-4-spark_$SCALA_BINARY_VER/$PROJECT_VER/rapids-4-spark_$SCALA_BINARY_VER-${PROJECT_VER}.jar
-    export RAPIDS_PLUGIN_JAR=$ARTF_ROOT/rapids-4-spark_${SCALA_BINARY_VER}-${PROJECT_VER}.jar
+    $WGET_CMD $PROJECT_REPO/com/nvidia/cudf-spark_$SCALA_BINARY_VER/$PROJECT_VER/cudf-spark_$SCALA_BINARY_VER-${PROJECT_VER}.jar
+    export RAPIDS_PLUGIN_JAR=$ARTF_ROOT/cudf-spark_${SCALA_BINARY_VER}-${PROJECT_VER}.jar
 else
-    $WGET_CMD $PROJECT_REPO/com/nvidia/rapids-4-spark_$SCALA_BINARY_VER/$PROJECT_VER/rapids-4-spark_$SCALA_BINARY_VER-$PROJECT_VER-${CLASSIFIER}.jar
-    export RAPIDS_PLUGIN_JAR="$ARTF_ROOT/rapids-4-spark_${SCALA_BINARY_VER}-$PROJECT_VER-${CLASSIFIER}.jar"
+    $WGET_CMD $PROJECT_REPO/com/nvidia/cudf-spark_$SCALA_BINARY_VER/$PROJECT_VER/cudf-spark_$SCALA_BINARY_VER-$PROJECT_VER-${CLASSIFIER}.jar
+    export RAPIDS_PLUGIN_JAR="$ARTF_ROOT/cudf-spark_${SCALA_BINARY_VER}-$PROJECT_VER-${CLASSIFIER}.jar"
 fi
-RAPIDS_TEST_JAR="$ARTF_ROOT/rapids-4-spark-integration-tests_${SCALA_BINARY_VER}-$PROJECT_TEST_VER-$SHUFFLE_SPARK_SHIM.jar"
+RAPIDS_TEST_JAR="$ARTF_ROOT/cudf-spark-integration-tests_${SCALA_BINARY_VER}-$PROJECT_TEST_VER-$SHUFFLE_SPARK_SHIM.jar"
 
 export INCLUDE_SPARK_AVRO_JAR=${INCLUDE_SPARK_AVRO_JAR:-"true"}
 if [[ "${INCLUDE_SPARK_AVRO_JAR}" == "true" ]]; then
   $WGET_CMD $SPARK_REPO/org/apache/spark/spark-avro_$SCALA_BINARY_VER/$SPARK_VER/spark-avro_$SCALA_BINARY_VER-${SPARK_VER}.jar
 fi
 
-$WGET_CMD $PROJECT_TEST_REPO/com/nvidia/rapids-4-spark-integration-tests_$SCALA_BINARY_VER/$PROJECT_TEST_VER/rapids-4-spark-integration-tests_$SCALA_BINARY_VER-$PROJECT_TEST_VER-pytest.tar.gz
+$WGET_CMD $PROJECT_TEST_REPO/com/nvidia/cudf-spark-integration-tests_$SCALA_BINARY_VER/$PROJECT_TEST_VER/cudf-spark-integration-tests_$SCALA_BINARY_VER-$PROJECT_TEST_VER-pytest.tar.gz
 
 RAPIDS_INT_TESTS_HOME="$ARTF_ROOT/integration_tests/"
 # The version of pytest.tar.gz that is uploaded is the one built against spark330 but its being pushed without classifier for now
-RAPIDS_INT_TESTS_TGZ="$ARTF_ROOT/rapids-4-spark-integration-tests_${SCALA_BINARY_VER}-$PROJECT_TEST_VER-pytest.tar.gz"
+RAPIDS_INT_TESTS_TGZ="$ARTF_ROOT/cudf-spark-integration-tests_${SCALA_BINARY_VER}-$PROJECT_TEST_VER-pytest.tar.gz"
 
 tmp_info=${TMP_INFO_FILE:-'/tmp/artifacts-build.info'}
 rm -rf "$tmp_info"
@@ -146,11 +146,11 @@ getRevision() {
 
 set +x
 echo -e "\n==================== ARTIFACTS BUILD INFO ====================\n" >> "$tmp_info"
-echo "-------------------- rapids-4-spark BUILD INFO --------------------" >> "$tmp_info"
+echo "-------------------- cudf-spark BUILD INFO --------------------" >> "$tmp_info"
 p_ver=$(getRevision $RAPIDS_PLUGIN_JAR rapids4spark-version-info.properties)
-echo "-------------------- rapids-4-spark-integration-tests BUILD INFO --------------------" >> "$tmp_info"
+echo "-------------------- cudf-spark-integration-tests BUILD INFO --------------------" >> "$tmp_info"
 it_ver=$(getRevision $RAPIDS_TEST_JAR rapids4spark-version-info.properties)
-echo "-------------------- rapids-4-spark-integration-tests pytest BUILD INFO --------------------" >> "$tmp_info"
+echo "-------------------- cudf-spark-integration-tests pytest BUILD INFO --------------------" >> "$tmp_info"
 pt_ver=$(getRevision $RAPIDS_INT_TESTS_TGZ integration_tests/rapids4spark-version-info.properties)
 echo -e "\n==================== ARTIFACTS BUILD INFO ====================\n" >> "$tmp_info"
 set -x
@@ -184,7 +184,7 @@ fi
 
 # copy python path libs to container /tmp instead of workspace to avoid ephemeral PVC issue
 TMP_PYTHON=/tmp/$(date +"%Y%m%d")
-rm -rf $TMP_PYTHON && mkdir -p $TMP_PYTHON && cp -r $SPARK_HOME/python $TMP_PYTHON
+rm -rf $TMP_PYTHON && mkdir -p $TMP_PYTHON && cp -R $SPARK_HOME/python $TMP_PYTHON
 # Get the correct py4j file.
 PY4J_FILE=$(find $TMP_PYTHON/python/lib -type f -iname "py4j*.zip")
 export PYTHONPATH=$TMP_PYTHON/python:$TMP_PYTHON/python/pyspark/:$PY4J_FILE
@@ -341,7 +341,7 @@ run_delta_lake_tests() {
     if [[ "$SCALA_BINARY_VER" == "2.13" ]]; then
       DELTA_LAKE_VERSIONS="4.1.0"
       if [[ "$SPARK_VER" == "4.1.1" ]]; then
-        DELTA_LAKE_VERSIONS="$DELTA_LAKE_VERSIONS 4.2.0 4.3.0"
+        DELTA_LAKE_VERSIONS="$DELTA_LAKE_VERSIONS 4.2.0 4.3.1"
       fi
     else
       echo "Skipping Delta Lake 4.1.x tests for Scala $SCALA_BINARY_VER (requires Scala 2.13)"
@@ -353,7 +353,7 @@ run_delta_lake_tests() {
   else
     for v in $DELTA_LAKE_VERSIONS; do
       echo "Running Delta Lake tests for Delta Lake version $v"
-      if [[ "$v" == "4.2.0" || "$v" == "4.3.0" ]]; then
+      if [[ "$v" == "4.2.0" || "$v" == "4.3.0" || "$v" == "4.3.1" || "$v" =~ ^4\.3\.2\.[0123456789]+$ ]]; then
         DELTA_SPARK_LINE=${SPARK_VER%.*}
         DELTA_MAIN_JAR="io.delta:delta-spark_${DELTA_SPARK_LINE}_${SCALA_BINARY_VER}:$v"
       elif [[ "$v" == "4.1.0" ]]; then
@@ -402,7 +402,7 @@ run_delta_lake_uc_tests() {
     test_parallel=1
   fi
 
-  # These conditions mirror the Delta Lake 4.2.0 and 4.3.0 rows of run_delta_lake_tests above:
+  # These conditions mirror the Delta Lake 4.2.0 and 4.3.x (4.3.0/4.3.1) rows of run_delta_lake_tests above:
   # those versions are only exercised on Scala 2.13 with Spark 4.0.1 or 4.1.1. They are repeated
   # rather than read from DELTA_LAKE_VERSIONS because that variable is assigned inside
   # run_delta_lake_tests, which TEST_MODE=DELTA_LAKE_UC_ONLY never runs. run_unity_catalog_server.sh
@@ -591,9 +591,9 @@ com.amazonaws:aws-java-sdk-bundle:${AWS_SDK_BUNDLE_VERSION}"
       # Requires to setup s3 buckets and namespaces to run iceberg s3tables tests.
       # These steps are included in the test pipeline.
       # Please refer to integration_tests/README.md#run-apache-iceberg-s3tables-tests
-      # filecache.enabled is a startup-only config, so it must be set here via
-      # PYSP_TEST_ env var rather than as a session-level Spark config, because
-      # FileCacheManager is initialized at executor startup time.
+      # File cache and PerfIO are initialized at executor startup. Select the
+      # Netty S3 backend explicitly so path tests verify its read metrics rather
+      # than depending on opportunistic HTTP client discovery.
       env \
         HOST_NAME=$PROJECT_REPO_HOST \
         EXPECTED_ICEBERG_VERSION=${ICEBERG_VERSION} \
@@ -602,11 +602,13 @@ com.amazonaws:aws-java-sdk-bundle:${AWS_SDK_BUNDLE_VERSION}"
         PYSP_TEST_spark_driver_memory=1G \
         PYSP_TEST_spark_executor_memory=2G \
         PYSP_TEST_spark_rapids_filecache_enabled=true \
+        PYSP_TEST_spark_rapids_perfio_s3_enabled=true \
+        PYSP_TEST_spark_rapids_perfio_s3_httpClient=NETTY \
         PYSP_TEST_spark_sql_extensions="org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions" \
         PYSP_TEST_spark_sql_catalog_spark__catalog="org.apache.iceberg.spark.SparkSessionCatalog" \
         "PYSP_TEST_spark_sql_catalog_spark__catalog_catalog-impl=software.amazon.s3tables.iceberg.S3TablesCatalog" \
         PYSP_TEST_spark_sql_catalog_spark__catalog_warehouse="${S3TABLES_BUCKET_ARN}" \
-        TEST_TAGS="$iceberg_test_tags" ./run_pyspark_from_build.sh -s --iceberg
+        TEST_TAGS="$iceberg_test_tags" ./run_pyspark_from_build.sh -s --iceberg --path_backend=s3-netty
     fi
   done
 }
@@ -697,7 +699,7 @@ if [[ $TEST_MODE == "DEFAULT" ]]; then
     # Add the ivysettings.xml file to support --packages downloads from Artifactory using credentials
     # Set the HOST_NAME variable for ivysettings.xml (e.g., from https://usr:psw@HOST_NAME/path/to/repo)
     SPARK_SHELL_SMOKE_TEST=1 HOST_NAME=$PROJECT_REPO_HOST \
-    PYSP_TEST_spark_jars_packages=com.nvidia:rapids-4-spark_${SCALA_BINARY_VER}:${PROJECT_VER} \
+    PYSP_TEST_spark_jars_packages=com.nvidia:cudf-spark_${SCALA_BINARY_VER}:${PROJECT_VER} \
     PYSP_TEST_spark_jars_repositories=${PROJECT_REPO} \
     PYSP_TEST_spark_jars_ivySettings=${WORKSPACE}/jenkins/ivysettings.xml \
       ./run_pyspark_from_build.sh
@@ -714,16 +716,20 @@ fi
 if [[ "$TEST_MODE" == "DEFAULT" || "$TEST_MODE" == "DELTA_LAKE_ONLY" ]]; then
   run_delta_lake_tests
 fi
+DELTA_43_UC_VERSION="4.3.0"
+if [[ "$SPARK_VER" == "4.1.1" || "$SPARK_VER" == "4.1.4" ]]; then
+  DELTA_43_UC_VERSION="4.3.1"
+fi
 if [[ "$TEST_MODE" == "DEFAULT" ]]; then
   run_delta_lake_uc_tests 4.2.0 delta_lake_catalog_managed_test.py \
     "catalog_managed_ctas_insert_and_deletion_vector_scan"
-  run_delta_lake_uc_tests 4.3.0 delta_lake_catalog_rest_test.py
+  run_delta_lake_uc_tests "$DELTA_43_UC_VERSION" delta_lake_catalog_rest_test.py
 fi
 
 # Delta Lake catalog-managed table tests
 if [[ "$TEST_MODE" == "DELTA_LAKE_UC_ONLY" ]]; then
   run_delta_lake_uc_tests 4.2.0 delta_lake_catalog_managed_test.py
-  run_delta_lake_uc_tests 4.3.0 delta_lake_catalog_rest_test.py
+  run_delta_lake_uc_tests "$DELTA_43_UC_VERSION" delta_lake_catalog_rest_test.py
 fi
 
 # Iceberg tests
@@ -774,7 +780,7 @@ if [[ "$TEST_MODE" == "CUDF_UDF_ONLY" ]]; then
   # Create a separate conda env for cudf-udf tests to avoid affecting the base env (python 3.10)
   CUDF_UDF_ENV="cudf_udf_$(date +"%Y%m%d")"
   CUDF_UDF_PYTHON_VER="3.12"  # since 26.04, python 3.12+ is required for cudf-py
-  CUDF_VER=$(echo "${PROJECT_VER}" | cut -d '.' -f 1,2)
+  CUDF_VER=${CUDF_VER:-$(echo "${PROJECT_VER}" | cut -d '.' -f 1,2)}
   CUDA_VER_FOR_CUDF=${CUDA_VER_FOR_CUDF:-'12.9'}
 
   conda create -y -n ${CUDF_UDF_ENV} -c rapidsai-nightly -c conda-forge -c nvidia -c defaults \

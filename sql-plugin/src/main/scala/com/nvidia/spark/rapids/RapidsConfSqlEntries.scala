@@ -70,6 +70,22 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(true)
 
+  val RANGE_PARTITIONING_PRUNE_THROUGH_OPERATORS =
+    conf("spark.rapids.sql.rangePartitioning.pruneThroughOperators")
+      .doc("Disabled by default. When enabled along with sampleKeysOnly, range boundary " +
+        "collection may also step through row-boundary islands (columnar-to-row, batch or " +
+        "arrow Python, row-to-columnar), GPU shuffle exchanges of any partitioning and their " +
+        "post-shuffle coalesce, materialized GPU shuffle stages and AQE custom shuffle " +
+        "readers over them, and asymmetric shuffled-hash LeftOuter joins whose required keys " +
+        "all resolve from the left leg. Stepping through an island skips Python UDF execution " +
+        "while collecting boundaries when nothing above it reads a UDF output; a key or " +
+        "filter that depends on one still falls back to full-width collection. This extends " +
+        "sampleKeysOnly, which still applies its project, filter, batch-coalesce, and scan " +
+        "pruning; disabling this leaves that behavior unchanged.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   val SQL_MODE = conf("spark.rapids.sql.mode")
     .doc("Set the mode for the cuDF plugin. The supported modes are explainOnly and " +
          "executeOnGPU. This config can not be changed at runtime, you must restart the " +
@@ -558,11 +574,12 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
   val PARQUET_HYBRID_SCAN_ENABLED =
     conf("spark.rapids.sql.format.parquet.hybridScan.enabled")
       .doc("Internal temporary configuration to let Parquet reads use the libcudf hybrid scan " +
-          "reader while it is under development. It does not have the checks needed to be " +
-          "correct on every file and must not be used in production. When true, the reader " +
-          "bypasses parquet-mr: it parses only the footer, prunes row groups with the hybrid " +
-          "scan reader, and reads only the column chunk byte ranges the read needs. It applies " +
-          "only to non-chunked PERFILE reads; any other read falls back to the " +
+          "reader while it is under development; it is not yet supported in production. When " +
+          "true, the reader bypasses parquet-mr: it parses only the footer, prunes row groups " +
+          "with the hybrid scan reader, and reads only the column chunk byte ranges the read " +
+          "needs. It applies only to non-chunked reads of a schema it handles from Spark's " +
+          "Parquet source, not Delta, with the PERFILE or MULTITHREADED reader type, or AUTO " +
+          "when it picks MULTITHREADED for cloud files; any other read falls back to the " +
           "parquet-mr path.")
       .internal()
       .booleanConf
@@ -582,6 +599,61 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .doubleConf
       .checkValue(v => v > 0 && v <= 1, "The keep threshold must be in the range (0, 1].")
       .createWithDefault(0.9)
+
+  val READER_GPU_DIRECT_STORAGE_MODE =
+    conf("spark.rapids.sql.reader.gpuDirectStorage.mode")
+      .doc("How the Parquet hybrid scan reader " +
+          s"(${PARQUET_HYBRID_SCAN_ENABLED.key}) uses GPUDirect Storage. OFF reads through " +
+          "host memory. ON reads straight to device memory where it can. AUTO does the same " +
+          "when the task holds the GPU semaphore or can take it without waiting, and otherwise " +
+          "reads through host memory. Only the PERFILE reader type, set explicitly, reads to " +
+          "the device: MULTITHREADED reads through host memory, and the AUTO reader type picks " +
+          "MULTITHREADED for cloud files and COALESCING, which falls back to parquet-mr, for " +
+          "local ones. No file is read with GPUDirect Storage yet, so every mode reads through " +
+          "host memory.")
+      .internal()
+      .stringConf
+      .transform(_.toUpperCase(java.util.Locale.ROOT))
+      .checkValues(Set("OFF", "ON", "AUTO"))
+      .createWithDefault("OFF")
+
+  val READER_KVIKIO_NUM_THREADS =
+    conf("spark.rapids.sql.reader.kvikio.numThreads")
+      .doc("The number of threads in each executor's KvikIO thread pool, which the Parquet " +
+          s"hybrid scan reader (${PARQUET_HYBRID_SCAN_ENABLED.key}) splits each read of a " +
+          "local file across. Set once per executor at startup. If unset, KvikIO's own " +
+          "KVIKIO_NTHREADS or KVIKIO_NUM_THREADS environment variable applies if set, else " +
+          s"${MULTITHREAD_READ_NUM_THREADS.key}.")
+      .startupOnly()
+      .internal()
+      .integerConf
+      .checkValue(v => v > 0, "KvikIO needs at least 1 thread.")
+      .createOptional
+
+  val PARQUET_HYBRID_SCAN_MAX_H2D_PACK_SIZE =
+    conf("spark.rapids.sql.format.parquet.hybridScan.maxH2DPackSize")
+      .doc("Most bytes of column chunks a hybrid scan read packs into one device allocation when " +
+          "copying them to the device. Packing many chunks into one allocation saves allocations " +
+          "and copies, but past some size it saves nothing more while needing an ever larger " +
+          "contiguous block of free device memory; a chunk larger than this gets an allocation " +
+          "of its own. If an allocation fails, the copy is retried with half this size, down to " +
+          "spark.rapids.sql.format.parquet.hybridScan.minH2DPackSize. " +
+          s"Only used when ${PARQUET_HYBRID_SCAN_ENABLED.key} is true.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v > 0, "The maximum H2D pack size must be positive")
+      .createWithDefault(32L * 1024 * 1024)
+
+  val PARQUET_HYBRID_SCAN_MIN_H2D_PACK_SIZE =
+    conf("spark.rapids.sql.format.parquet.hybridScan.minH2DPackSize")
+      .doc("Smallest pack size a hybrid scan read's host-to-device copy is retried with after " +
+          s"failing to allocate; see ${PARQUET_HYBRID_SCAN_MAX_H2D_PACK_SIZE.key}, which it must " +
+          "not exceed. Halving it further fails the read instead. " +
+          s"Only used when ${PARQUET_HYBRID_SCAN_ENABLED.key} is true.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v > 0, "The minimum H2D pack size must be positive")
+      .createWithDefault(1024 * 1024)
 
   val PARQUET_DECOMPRESS_CPU =
     conf("spark.rapids.sql.format.parquet.decompressCpu")
@@ -955,6 +1027,19 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(true)
 
+  val DELTA_DV_WRITE_MAX_FILES_IN_FLIGHT_PER_TASK =
+    conf("spark.rapids.sql.delta.deletionVector.write.maxFilesInFlightPerTask")
+      .doc("Maximum number of packed deletion vector files a task writes concurrently. Each " +
+        "file is buffered up to spark.databricks.delta.deletionVectors.packing.targetSize, so a " +
+        "task buffers up to this many times that. A value of 1 writes the files one at a time on " +
+        "the task thread, as Delta does. The files of all tasks in an executor share a pool of " +
+        "at most 64 writer threads, however high this is set, so with many tasks writing at " +
+        "once the files queue for a thread.")
+      .internal()
+      .integerConf
+      .checkValue(v => v > 0, "The number of files in flight must be greater than 0.")
+      .createWithDefault(8)
+
   val ENABLE_ICEBERG = conf("spark.rapids.sql.format.iceberg.enabled")
     .doc("When set to false disables all Iceberg acceleration")
     .booleanConf
@@ -966,12 +1051,10 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .createWithDefault(true)
 
   val ENABLE_ICEBERG_V3 = conf("spark.rapids.sql.format.iceberg.v3.enabled")
-    .doc("Internal temporary configuration to allow Iceberg table format versions greater " +
-      "than 2 to use GPU paths while v3 support is under development. This configuration " +
-      "will be removed after most Iceberg v3 features are supported.")
+    .doc("When set to false, disables GPU acceleration for Iceberg table format version 3.")
     .internal()
     .booleanConf
-    .createWithDefault(false)
+    .createWithDefault(true)
 
   val VALIDATE_ICEBERG_DELETION_VECTOR_CRC =
     conf("spark.rapids.sql.format.iceberg.deletionVector.crcCheck.enabled")

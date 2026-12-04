@@ -35,7 +35,7 @@ delta_update_enabled_conf = copy_and_update(delta_writes_enabled_conf,
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="UPDATE record-count validation was added in OSS Delta 4.3")
 def test_delta_update_num_records_validation(spark_tmp_path):
     conf = copy_and_update(delta_update_enabled_conf, {
@@ -110,8 +110,6 @@ def assert_delta_sql_update_collect(spark_tmp_path, use_cdf, enable_deletion_vec
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors(), reason="Deletion vectors aren't supported")
 @pytest.mark.skipif((not is_databricks_runtime()) and is_before_spark_353(),
                     reason="Update with deletion vector is only supported after delta.io 3.0.0")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks173_or_later(),
-                    reason="Persistent-DV command acceleration requires DBR 17.3+")
 @pytest.mark.parametrize("update_sql", [
     "UPDATE delta.`{path}` SET a = 1 WHERE a = 0",
     "UPDATE delta.`{path}` SET a = 1"
@@ -142,8 +140,6 @@ def test_delta_update_with_deletion_vectors(
                     reason="Deletion vectors are not supported")
 @pytest.mark.skipif((not is_databricks_runtime()) and is_before_spark_353(),
                     reason="Update with deletion vector requires delta.io 3.0.0 or later")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks173_or_later(),
-                    reason="Persistent-DV command acceleration requires DBR 17.3+")
 def test_delta_update_twice_with_dv(spark_tmp_path):
     data_path = spark_tmp_path + "/DELTA_DATA"
 
@@ -405,16 +401,18 @@ def test_delta_update_persistent_dv_multi_file_file_name_conditions(
 @ignore_order
 @pytest.mark.skipif(not is_databricks173_or_later(),
                     reason="Persistent-DV command acceleration requires DBR 17.3+")
-def test_delta_update_persistent_dv_row_tracking_fallback(spark_tmp_path):
+@pytest.mark.parametrize("partitioned", [False, True], ids=["row", "mixed_predicate"])
+def test_delta_update_persistent_dv_row_tracking_fallback(spark_tmp_path, partitioned):
     conf = copy_and_update(delta_update_enabled_conf, delta_row_tracking_dml_conf)
     conf["spark.databricks.delta.update.deletionVectors.persistent"] = "true"
     data_path = spark_tmp_path + "/DELTA_DATA"
     with_cpu_session(lambda spark: setup_delta_row_tracking_dest_tables(
-        spark, data_path, row_tracking_dml_test_df, enable_deletion_vectors=True), conf=conf)
+        spark, data_path, row_tracking_dml_test_df, enable_deletion_vectors=True,
+        partition_columns=["b"] if partitioned else None), conf=conf)
+    predicate = "b IN ('b', 'c', 'd') AND a IN (1, 2, 3)" if partitioned else "a IN (2, 3)"
 
     def update(spark, path):
-        result = spark.sql(
-            f"UPDATE delta.`{path}` SET c = b WHERE a IN (2, 3)").collect()
+        result = spark.sql(f"UPDATE delta.`{path}` SET c = b WHERE {predicate}").collect()
         assert_equal(result, [Row(2)])
 
     assert_gpu_fallback_write(
@@ -426,23 +424,27 @@ def test_delta_update_persistent_dv_row_tracking_fallback(spark_tmp_path):
 @ignore_order
 @pytest.mark.skipif(not is_databricks173_or_later(),
                     reason="Persistent-DV command acceleration requires DBR 17.3+")
-def test_delta_update_persistent_dv_row_tracking_without_bitmap(spark_tmp_path):
+@pytest.mark.parametrize("partitioned", [False, True], ids=["whole_table", "partition"])
+def test_delta_update_persistent_dv_row_tracking_without_bitmap(spark_tmp_path, partitioned):
     conf = copy_and_update(delta_update_enabled_conf, delta_row_tracking_dml_conf)
     conf["spark.databricks.delta.update.deletionVectors.persistent"] = "true"
     data_path = spark_tmp_path + "/DELTA_DATA"
     with_cpu_session(lambda spark: setup_delta_row_tracking_dest_tables(
-        spark, data_path, row_tracking_dml_test_df, enable_deletion_vectors=True), conf=conf)
+        spark, data_path, row_tracking_dml_test_df, enable_deletion_vectors=True,
+        partition_columns=["b"] if partitioned else None), conf=conf)
 
     cpu_path = data_path + "/CPU"
     gpu_path = data_path + "/GPU"
     update_sql = "UPDATE delta.`{path}` SET c = b"
+    if partitioned:
+        update_sql += " WHERE b IN ('b', 'c')"
     cpu_result = with_cpu_session(
         lambda spark: spark.sql(update_sql.format(path=cpu_path)).collect(), conf=conf)
     gpu_result = assert_rapids_delta_write(
         lambda spark: spark.sql(update_sql.format(path=gpu_path)).collect(), conf=conf,
         expected_command="GpuUpdateCommand")
     assert_equal(cpu_result, gpu_result)
-    assert_equal(gpu_result, [Row(4)])
+    assert_equal(gpu_result, [Row(2 if partitioned else 4)])
     with_cpu_session(lambda spark: assert_gpu_and_cpu_latest_delta_log_equivalent(
         spark, data_path), conf=conf)
 
@@ -460,8 +462,7 @@ if is_before_spark_353():
 @ignore_order
 @pytest.mark.parametrize("disable_conf", fallback_test_params, ids=idfn)
 @pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values, ids=idfn)
 def test_delta_update_disabled_fallback(spark_tmp_path, disable_conf, enable_deletion_vector):
     data_path = spark_tmp_path + "/DELTA_DATA"
     def setup_tables(spark):
@@ -478,11 +479,63 @@ def test_delta_update_disabled_fallback(spark_tmp_path, disable_conf, enable_del
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
+@pytest.mark.skipif(not is_databricks_runtime() and is_before_spark_353(),
+                    reason="Delta Lake optimized writes require Spark 3.5.3 or later")
+@pytest.mark.parametrize("mapping", ["name", "id"])
+@pytest.mark.parametrize("aqe_enabled", [False, True], ids=idfn)
+def test_delta_update_optimized_column_mapping_cdf(spark_tmp_path, mapping, aqe_enabled):
+    # Include the synthetic __is_cdc partition column.
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(delta_update_enabled_conf, {
+        "spark.databricks.delta.properties.defaults.columnMapping.mode": mapping,
+        "spark.databricks.delta.properties.defaults.minReaderVersion": "2",
+        "spark.databricks.delta.properties.defaults.minWriterVersion": "5",
+        "spark.sql.parquet.fieldId.read.enabled": "true",
+        "spark.databricks.delta.optimizeWrite.enabled": "true",
+        "spark.sql.adaptive.enabled": str(aqe_enabled).lower(),
+        "spark.sql.shuffle.partitions": "4"
+    })
+
+    def generate_dest_data(spark):
+        return three_col_df(spark,
+                            SetValuesGen(IntegerType(), range(8)),
+                            SetValuesGen(StringType(), ["x", "y", "z"]),
+                            int_gen, length=128, num_slices=4)
+
+    # Isolate the CDC write: table setup must not depend on optimized-write planning.
+    setup_conf = copy_and_update(conf, {"spark.databricks.delta.optimizeWrite.enabled": "false"})
+    with_cpu_session(lambda spark: setup_delta_dest_tables(
+        spark, data_path, generate_dest_data, use_cdf=True,
+        enable_deletion_vectors=False, partition_columns=["b"]), conf=setup_conf)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        lambda spark, path: spark.sql(
+            f"UPDATE delta.`{path}` SET c = 42 WHERE a % 2 = 0").collect(),
+        read_delta_path, data_path, conf=conf, expected_command="GpuUpdateCommand",
+        plan_assertion=lambda callback, plans:
+            assert_delta_optimized_write(callback, plans, enabled=True,
+                                         expected_partition_keys={"b", "__is_cdc"}))
+
+    def check_cdf(spark):
+        results = []
+        for suffix in ["CPU", "GPU"]:
+            cdf = read_delta_path_with_cdf(spark, data_path + "/" + suffix)
+            rows = cdf.sort(cdf.columns).collect()
+            assert {row._change_type for row in rows} == {
+                "insert", "update_preimage", "update_postimage"}
+            results.append(rows)
+        assert_equal(*results)
+
+    with_cpu_session(check_cdf, conf=conf)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
 @pytest.mark.parametrize("use_cdf", [True, False], ids=idfn)
 @pytest.mark.parametrize("partition_columns", [None, ["a"]], ids=idfn)
 @pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values, ids=idfn)
 def test_delta_update_entire_table(spark_tmp_path, use_cdf, partition_columns, enable_deletion_vector):
     def generate_dest_data(spark):
         return three_col_df(spark,
@@ -499,8 +552,7 @@ def test_delta_update_entire_table(spark_tmp_path, use_cdf, partition_columns, e
 @pytest.mark.parametrize("use_cdf", [True, False], ids=idfn)
 @pytest.mark.parametrize("partition_columns", [["a"], ["a", "b"]], ids=idfn)
 @pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values, ids=idfn)
 def test_delta_update_partitions(spark_tmp_path, use_cdf, partition_columns, enable_deletion_vector):
     def generate_dest_data(spark):
         return three_col_df(spark,
@@ -518,8 +570,7 @@ def test_delta_update_partitions(spark_tmp_path, use_cdf, partition_columns, ena
 @pytest.mark.parametrize("partition_columns", [None, ["a"]], ids=idfn)
 @pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
 @datagen_overrides(seed=0, permanent=True, reason='https://github.com/NVIDIA/spark-rapids/issues/9884')
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values, ids=idfn)
 def test_delta_update_rows(spark_tmp_path, use_cdf, partition_columns, enable_deletion_vector):
     # Databricks changes the number of files being written, so we cannot compare logs unless there's only one slice
     num_slices_to_test = 1 if is_databricks_runtime() else 10
@@ -537,8 +588,7 @@ def test_delta_update_rows(spark_tmp_path, use_cdf, partition_columns, enable_de
 @ignore_order
 @pytest.mark.parametrize("use_cdf", [True, False], ids=idfn)
 @pytest.mark.parametrize("partition_columns", [None, ["a"]], ids=idfn)
-@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values, ids=idfn)
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors(), reason="Deletion vectors are new in Spark 3.4.0 / DBR 12.2")
 @datagen_overrides(seed=0, reason='https://github.com/NVIDIA/spark-rapids/issues/10025')
 def test_delta_update_rows_with_dv(spark_tmp_path, use_cdf, partition_columns, enable_deletion_vectors):
@@ -570,8 +620,7 @@ def test_delta_update_preserves_row_tracking(spark_tmp_path):
 @pytest.mark.parametrize("partition_columns", [None, ["a"]], ids=idfn)
 @pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
 @datagen_overrides(seed=0, reason='https://github.com/NVIDIA/spark-rapids/issues/10025')
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values, ids=idfn)
 def test_delta_update_dataframe_api(spark_tmp_path, use_cdf, partition_columns, enable_deletion_vector):
     from delta.tables import DeltaTable
     data_path = spark_tmp_path + "/DELTA_DATA"
