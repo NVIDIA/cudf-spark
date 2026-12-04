@@ -196,6 +196,7 @@ if [[ "$TEST_MODE" == CI_PART[12] && "$TEST_TYPE" == pre-commit && -z "${LOCAL_J
     # pytest resolves --ignore from its per-invocation run directory, not from the checkout.
     module_root=$(cd -- "${LOCAL_ROOTDIR:-integration_tests}/src/main/python" && pwd -P)
     while IFS= read -r module || [[ -n "$module" ]]; do
+        [[ -z "$module" || "$module" == "#"* ]] && continue
         if [[ ! "$module" =~ ^[a-z0-9_]+_test\.py$ || ! -f "$module_root/$module" ]]; then
             echo "Invalid Databricks split module: $module" >&2
             exit 1

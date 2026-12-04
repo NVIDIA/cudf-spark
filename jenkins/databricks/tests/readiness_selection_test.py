@@ -27,6 +27,12 @@ import unittest
 
 
 class ReadinessSelectionTest(unittest.TestCase):
+    @staticmethod
+    def split_modules():
+        """Read module entries, leaving license comments and blank lines out of the fixture."""
+        path = Path(__file__).resolve().parents[1] / "premerge-part2-modules.txt"
+        return [line for line in path.read_text().splitlines() if line and not line.startswith("#")]
+
     def stub_spark(self, root, jar_dir, env):
         spark = root / "spark"
         (spark / "bin").mkdir(parents=True)
@@ -87,7 +93,7 @@ class ReadinessSelectionTest(unittest.TestCase):
             shutil.copyfile(modules, db_dir / modules.name)
             sources = integration_dir / "src/main/python"
             sources.mkdir(parents=True)
-            for module in modules.read_text().splitlines():
+            for module in self.split_modules():
                 (sources / module).touch()
             (integration_dir / "run_pyspark_from_build.sh").write_text(
                 'echo "PRODUCT_TEST $*"\necho "TEST_FILES ${TESTS:-}"\n'
@@ -267,7 +273,7 @@ class ReadinessSelectionTest(unittest.TestCase):
                 self.assertEqual("TEST_FILES json_test.py" in result.stdout, mode == "CI_PART2")
 
     def test_source_premerge_moves_only_named_modules_between_normal_passes(self):
-        modules = (Path(__file__).resolve().parents[1] / "premerge-part2-modules.txt").read_text().splitlines()
+        modules = self.split_modules()
         self.assertTrue(modules)
         self.assertEqual(len(modules), len(set(modules)))
         for mode in ("CI_PART1", "CI_PART2"):
@@ -289,7 +295,7 @@ class ReadinessSelectionTest(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("pytest"), "Real collection requires pytest; launcher argument checks still run")
     def test_pytest_collects_moved_modules_only_in_part2_from_run_directory(self):
-        moved = (Path(__file__).resolve().parents[1] / "premerge-part2-modules.txt").read_text().splitlines()
+        moved = self.split_modules()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve() / "integration_tests"
             sources = root / "src/main/python"
