@@ -43,5 +43,5 @@ object GpuGenerateIdentityValuesRule {
     GpuOverrides.expr[GenerateIdentityValues](
       "Generates the values of a Delta identity column",
       ExprChecks.projectOnly(TypeSig.LONG, TypeSig.LONG),
-      (cpu, conf, parent, rule) => GpuGenerateIdentityValuesMeta(cpu, conf, parent, rule))
+      GpuGenerateIdentityValuesMeta)
 }
