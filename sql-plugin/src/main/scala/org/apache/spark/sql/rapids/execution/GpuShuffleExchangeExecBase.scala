@@ -178,8 +178,7 @@ abstract class GpuShuffleExchangeExecBase(
     child: SparkPlan) extends Exchange with ShimUnaryExecNode with GpuExec {
   import GpuMetric._
 
-  private lazy val kudoMode = RapidsConf.ShuffleKudoMode.withName(
-    RapidsConf.SHUFFLE_KUDO_WRITE_MODE.get(child.conf))
+  private lazy val kudoMode = new RapidsConf(child.conf).effectiveShuffleKudoWriteMode
   private lazy val useKudo = RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.get(child.conf)
   private lazy val kudoBufferCopyMeasurementEnabled = RapidsConf
     .SHUFFLE_KUDO_SERIALIZER_MEASURE_BUFFER_COPY_ENABLED
