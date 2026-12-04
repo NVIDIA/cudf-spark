@@ -16,7 +16,7 @@
 
 package org.apache.spark.sql.rapids
 
-import java.io.{IOException, OutputStream}
+import java.io.{InputStream, IOException, OutputStream}
 import java.util.concurrent.{Callable, CompletableFuture, ConcurrentHashMap, ConcurrentLinkedQueue,
   ExecutionException, Executors, ExecutorService, Future, FutureTask, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
@@ -1449,7 +1449,11 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       private var nextBatchSize = {
         var success = false
         try {
-          val res = batchIter.peekNextBatchSize().getOrElse(0L)
+          // Spark fetches only nonempty blocks, each of which must contain a batch.
+          // An absent first header is invalid; a present zero-size batch is valid.
+          val res = batchIter.peekNextBatchSize().getOrElse {
+            throw new IllegalStateException(s"Shuffle block $blockId contains no batch")
+          }
           success = true
           res
         } finally {
@@ -1499,10 +1503,33 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           var waitTimeStart: Long = 0L
           popFetchedIfAvailable()
           waitTime = 0L
-          if (futures.nonEmpty) {
+          // Workers now read the first header and check byte admission. A worker can
+          // finish with a paused block without queuing a batch. Reap worker results
+          // and retry admission until output is available; calling queued.take()
+          // immediately could otherwise block indefinitely.
+          var awaitOutput = futures.nonEmpty
+          while (awaitOutput) {
+            var refetchScheduled = false
             NvtxRegistry.BATCH_WAIT {
               waitTimeStart = System.nanoTime()
-              val pending = futures.dequeue().get // wait for one future
+              val pending = try {
+                futures.dequeue().get // wait for one future
+              } catch {
+                // Preserve the original header-read error now that it runs on a worker.
+                case e: ExecutionException if e.getCause != null =>
+                  e.getCause match {
+                    case retry: RapidsDeferredCodecRetry =>
+                      retry.retry()
+                      refetchScheduled = true
+                      None
+                    case failure: FetchFailedException =>
+                      // Register only failures propagated to the task, not worker read errors
+                      // caused by stream closure during task cleanup.
+                      context.setFetchFailed(failure)
+                      throw failure
+                    case cause => throw cause
+                  }
+              }
               val futureWaitThisCall = System.nanoTime() - waitTimeStart
               waitTime += futureWaitThisCall
               deserWaitTimeNs.foreach(_ += futureWaitThisCall)
@@ -1513,11 +1540,11 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
                 case _ => // done
               }
             }
-          }
-
-          if (pendingIts.nonEmpty) {
-            // if we had pending iterators, we should try to see if now one can be handled
-            popFetchedIfAvailable()
+            if (pendingIts.nonEmpty || refetchScheduled) {
+              // A codec-opening retry needs a replacement reader even when no batch was queued.
+              popFetchedIfAvailable()
+            }
+            awaitOutput = futures.nonEmpty && queued.isEmpty
           }
 
           // We either have added futures and so will have items queued
@@ -1569,44 +1596,66 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     }
 
     private def deserializeTask(blockState: BlockState, acquiredSize: Long): Unit = {
+      futures += RapidsShuffleInternalManagerBase.queueReadTask(
+        () => deserializeBlock(blockState, acquiredSize))
+    }
+
+    // Reader thread: reads the first header (this is where the codec gets created), then
+    // admits and decodes the block, or hands the paused BlockState back to the task thread.
+    private def initializeTask(blockId: BlockId, batchIter: BaseSerializedTableIterator,
+        inputStream: InputStream): Unit = {
       futures += RapidsShuffleInternalManagerBase.queueReadTask(() => {
-        var success = false
-        // Track the size we need to release (starts with the pre-acquired size)
-        var sizeToRelease = acquiredSize
-        try {
-          var currentBatchSize = blockState.getNextBatchSize
-          var didFit = true
-          while (blockState.hasNext && didFit) {
-            val batch = blockState.next()
-            queued.offer(batch)
-            // peek at the next batch
-            currentBatchSize = blockState.getNextBatchSize
-            limiterAcquireCount.foreach(_ += 1)
-            didFit = limiter.acquire(currentBatchSize)
-            if (didFit) {
-              // Successfully acquired, add to sizeToRelease for later release
-              sizeToRelease += currentBatchSize
-            } else {
-              limiterAcquireFailCount.foreach(_ += 1)
-            }
-          }
-          success = true
-          if (!didFit) {
-            Some(blockState)
-          } else {
-            None // no further batches
-          }
-        } finally {
-          // Release limiter immediately after deserialization completes
-          limiter.release(sizeToRelease)
-          // Close blockState (Netty buffer) immediately if:
-          // - failed (success = false), or
-          // - all batches processed (success = true and returned None)
-          if (!success || !blockState.hasNext) {
-            blockState.close()
-          }
+        val blockState = BlockState(blockId, batchIter, inputStream)
+        val nextBatchSize = blockState.getNextBatchSize
+        limiterAcquireCount.foreach(_ += 1)
+        if (limiter.acquire(nextBatchSize)) {
+          deserializeBlock(blockState, nextBatchSize)
+        } else {
+          limiterAcquireFailCount.foreach(_ += 1)
+          limiterPendingBlockCount.foreach(_ += 1)
+          Some(blockState)
         }
       })
+    }
+
+    private def deserializeBlock(blockState: BlockState,
+        acquiredSize: Long): Option[BlockState] = {
+      var success = false
+      // Track the size we need to release (starts with the pre-acquired size)
+      var sizeToRelease = acquiredSize
+      try {
+        var currentBatchSize = blockState.getNextBatchSize
+        var didFit = true
+        while (blockState.hasNext && didFit) {
+          val batch = blockState.next()
+          queued.offer(batch)
+          // peek at the next batch
+          currentBatchSize = blockState.getNextBatchSize
+          limiterAcquireCount.foreach(_ += 1)
+          didFit = limiter.acquire(currentBatchSize)
+          if (didFit) {
+            // Successfully acquired, add to sizeToRelease for later release
+            sizeToRelease += currentBatchSize
+          } else {
+            limiterAcquireFailCount.foreach(_ += 1)
+          }
+        }
+        success = true
+        if (!didFit) {
+          Some(blockState)
+        } else {
+          None // no further batches
+        }
+      } finally {
+        // Release limiter immediately after deserialization completes
+        limiter.release(sizeToRelease)
+        // Close blockState (Netty buffer) immediately if:
+        // - failed (success = false), or
+        // - all batches processed (success = true and returned None)
+        if (!success || !blockState.hasNext) {
+          blockState.close()
+        }
+      }
     }
 
     private def popFetchedIfAvailable(): Unit = {
@@ -1614,7 +1663,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       // ready results.
       if (pendingIts.nonEmpty) {
         var continue = true
-        while(pendingIts.nonEmpty && continue) {
+        while (pendingIts.nonEmpty && continue && futures.size < numReaderThreads) {
           val blockState = pendingIts.head
           // check if we can handle the head batch now
           val nextBatchSize = blockState.getNextBatchSize
@@ -1629,7 +1678,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           }
         }
       } else {
-        if (fetcherIterator.hasNext) {
+        if (futures.size < numReaderThreads && fetcherIterator.hasNext) {
           NvtxRegistry.QUEUE_FETCHED {
             // `resultCount` is exposed from the fetcher iterator and if non-zero,
             // it means that there are pending results that need to be handled.
@@ -1644,8 +1693,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             // onto our queue until the results in the fetcher iterator
             // are all dequeued (the ones that were completed up until now).
             var readBlockedTime = 0L
-            var didFit = true
-            while (amountToDrain > 0 && fetcherIterator.hasNext && didFit) {
+            while (amountToDrain > 0 && futures.size < numReaderThreads &&
+                fetcherIterator.hasNext) {
               amountToDrain -= 1
               // fetch block time accounts for time spent waiting for streams.next()
               val readBlockedStart = System.nanoTime()
@@ -1654,25 +1703,11 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
               readBlockedTime += ioWaitThisBlock
               ioWaitTimeNs.foreach(_ += ioWaitThisBlock)
 
-              val deserStream = serializerInstance.deserializeStream(inputStream)
-              val batchIter = deserStream.asKeyValueIterator
-                .asInstanceOf[BaseSerializedTableIterator]
-              val blockState = BlockState(blockId, batchIter, inputStream)
-              // get the next known batch size (there could be multiple batches)
-              val nextBatchSize = blockState.getNextBatchSize
-              limiterAcquireCount.foreach(_ += 1)
-              if (limiter.acquire(nextBatchSize)) {
-                // we can fit at least the first batch in this block
-                // kick off a deserialization task
-                deserializeTask(blockState, nextBatchSize)
-              } else {
-                // first batch didn't fit, put iterator aside and stop asking for results
-                // from the fetcher
-                limiterAcquireFailCount.foreach(_ += 1)
-                limiterPendingBlockCount.foreach(_ += 1)
-                pendingIts.enqueue(blockState)
-                didFit = false
-              }
+              // Neither call reads from the stream, so no codec is created on the task thread.
+              // Creating the serializer stream here also keeps its task-completion cleanup.
+              val batchIter = serializerInstance.deserializeStream(inputStream)
+                .asKeyValueIterator.asInstanceOf[BaseSerializedTableIterator]
+              initializeTask(blockId, batchIter, inputStream)
             }
             // keep track of the overall metric which includes blocked time
             val fetchTime = System.nanoTime() - fetchTimeStart
@@ -1693,7 +1728,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       blocksByAddress,
       serializerManager,
       readMetrics,
-      fetchContinuousBlocksInBatch)
+      fetchContinuousBlocksInBatch,
+      // The synchronous reader can retain the fetcher's existing codec-opening retry loop.
+      deferCodec = numReaderThreads > 1)
 
     val recordIter = new RapidsShuffleThreadedBlockIterator(
       wrappedStreams,
