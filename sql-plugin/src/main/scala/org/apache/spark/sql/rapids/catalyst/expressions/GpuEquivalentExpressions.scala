@@ -22,12 +22,13 @@ package org.apache.spark.sql.rapids.catalyst.expressions
 import scala.annotation.tailrec
 import scala.collection.mutable
 
-import com.nvidia.spark.rapids.{GpuAlias, GpuCaseWhen, GpuCoalesce, GpuCpuBridgeExpression, GpuExpression, GpuIf, GpuLeafExpression, GpuUnevaluable, RapidsConf}
+import com.nvidia.spark.rapids.{GpuAlias, GpuCaseWhen, GpuCoalesce, GpuCpuBridgeExpression, GpuExpression, GpuIf, GpuLeafExpression, GpuScopedTieredProject, GpuUnevaluable, RapidsConf}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSeq, AttributeSet, Expression, LeafExpression, PlanExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.{GpuAnd, GpuOr}
 
 /**
  * This class is used to compute equality of (sub)expression trees. Expressions can be added
@@ -37,6 +38,11 @@ import org.apache.spark.sql.internal.SQLConf
 class GpuEquivalentExpressions {
   // For each expression, the set of equivalent expressions.
   private val equivalenceMap = mutable.HashMap.empty[GpuExpressionEquals, GpuExpressionStats]
+  // Right-nested logical chains can visit the same subtree once to build its profile and again
+  // to add it to the destination map. Cache profiles by subtree identity so the second traversal
+  // can reuse profile analyses for its descendants.
+  private val expressionProfileCache = new java.util.IdentityHashMap[
+    Expression, mutable.HashMap[GpuExpressionEquals, GpuExpressionStats]]()
 
   /**
    * Adds each expression to this data structure, grouping them with existing equivalent
@@ -91,6 +97,12 @@ class GpuEquivalentExpressions {
       }
     }
 
+    addCommonExprsFromMap(localEquivalenceMap, map)
+  }
+
+  private def addCommonExprsFromMap(
+      localEquivalenceMap: mutable.HashMap[GpuExpressionEquals, GpuExpressionStats],
+      map: mutable.HashMap[GpuExpressionEquals, GpuExpressionStats]): Unit = {
     localEquivalenceMap.foreach { case (commonExpr, state) =>
       val possibleParents = localEquivalenceMap.filter { case (_, v) => v.height > state.height }
       val notChild = possibleParents.forall { case (k, _) =>
@@ -107,10 +119,96 @@ class GpuEquivalentExpressions {
     }
   }
 
-  private def hasSideEffects(e: Expression): Boolean = e match {
-    case e: GpuExpression => e.hasSideEffects
-    case _: AttributeReference => false // This is what we expect to see and it is okay
-    case _ => true // Just assume that it does because we don't know
+  private def expressionProfile(
+      expr: Expression): mutable.HashMap[GpuExpressionEquals, GpuExpressionStats] = {
+    val cached = expressionProfileCache.get(expr)
+    if (cached != null) {
+      cached
+    } else {
+      val profile = mutable.HashMap.empty[GpuExpressionEquals, GpuExpressionStats]
+      addExprTree(expr, profile)
+      expressionProfileCache.put(expr, profile)
+      profile
+    }
+  }
+
+  private def mergeProfile(
+      target: mutable.HashMap[GpuExpressionEquals, GpuExpressionStats],
+      source: mutable.HashMap[GpuExpressionEquals, GpuExpressionStats]): Unit = {
+    source.foreach { case (key, stats) =>
+      target.getOrElseUpdate(key, new GpuExpressionStats(stats.expr))
+    }
+  }
+
+  private def addProfileExpr(
+      expr: Expression,
+      profile: mutable.HashMap[GpuExpressionEquals, GpuExpressionStats]): Unit = {
+    if (expr.deterministic) {
+      val key = GpuExpressionEquals(expr)
+      profile.getOrElseUpdate(key, new GpuExpressionStats(expr))
+    }
+  }
+
+  /**
+   * Adds a homogeneous left spine without repeatedly analyzing it. Prefixes are checked in
+   * top-down order so an existing prefix stops recursion just like `addExprTree`. The profile
+   * contains exactly the expressions that are safe to evaluate with the accumulated prefix.
+   * A side-effecting right operand contributes only expressions already present in that profile.
+   */
+  private def addLogicalChain(
+      operands: IndexedSeq[Expression],
+      prefixes: IndexedSeq[Expression],
+      map: mutable.HashMap[GpuExpressionEquals, GpuExpressionStats]): Unit = {
+    require(prefixes.length == operands.length - 1)
+
+    // The complete expression was already added by addExprTree. Check only proper prefixes,
+    // longest first, and stop at the first match to preserve top-down traversal semantics.
+    var repeatedPrefix = Option.empty[(Int, Expression)]
+    var prefixIndex = prefixes.length - 2
+    while (prefixIndex >= 0 && repeatedPrefix.isEmpty) {
+      val prefix = prefixes(prefixIndex)
+      if (addExprToMap(prefix, map)) {
+        repeatedPrefix = Some((prefixIndex + 2, prefix))
+      }
+      prefixIndex -= 1
+    }
+
+    val (initialOperandCount, initialPrefix) = repeatedPrefix.getOrElse {
+      addExprTree(operands.head, map)
+      1 -> operands.head
+    }
+    // The prefix profile is extended as operands are processed, so copy the cached profile.
+    val prefixProfile = mutable.HashMap.empty[GpuExpressionEquals, GpuExpressionStats]
+    mergeProfile(prefixProfile, expressionProfile(initialPrefix))
+    var index = initialOperandCount
+
+    while (index < operands.length) {
+      val right = operands(index)
+      val combined = prefixes(index - 1)
+      val hasLaterOperands = index < operands.length - 1
+
+      if (GpuEquivalentExpressions.hasSideEffects(right)) {
+        val rightProfile = expressionProfile(right)
+        val commonProfile =
+          mutable.HashMap.empty[GpuExpressionEquals, GpuExpressionStats]
+        rightProfile.keysIterator.foreach { key =>
+          prefixProfile.get(key).foreach(stats => commonProfile.put(key, stats))
+        }
+        addCommonExprsFromMap(commonProfile, map)
+      } else {
+        addExprTree(right, map)
+        // The profile is only needed to analyze another operand. Avoid profiling the final
+        // safe right subtree, which keeps a purely right-nested logical chain linear.
+        if (hasLaterOperands) {
+          mergeProfile(prefixProfile, expressionProfile(right))
+        }
+      }
+
+      if (hasLaterOperands) {
+        addProfileExpr(combined, prefixProfile)
+      }
+      index += 1
+    }
   }
 
   /**
@@ -118,10 +216,11 @@ class GpuEquivalentExpressions {
    * There are some special expressions that we should not recurse into all of its children.
    * Really this comes down to conditionals with side effects. This is because a conditional
    * on the CPU will not execute all of the paths and then pick the final answer out of the results.
-   * So if a conditional expression GpuIf, GpuCaseWhen, and GpuCoalesce show up we can only
+   * So if a conditional expression GpuIf, GpuCaseWhen, or GpuCoalesce shows up we can only
    * deduplicate expressions that are unconditionally executed. This is typically the first
-   * predicate, or the first expression for GpuCoalesce. We also skip CodegenFallback
-   * but we don't use it on the GPU so it is kind of unneeded.
+   * predicate or the first expression for GpuCoalesce. GpuAnd and GpuOr are handled separately
+   * by `addLogicalChain`. We also skip CodegenFallback, but we don't use it on the GPU so it is
+   * kind of unneeded.
    */
   private def childrenToRecurse(expr: Expression): Seq[Expression] = expr match {
     case _: CodegenFallback => Nil
@@ -129,7 +228,8 @@ class GpuEquivalentExpressions {
       // Skip the CPU expressions we don't want to try and combine them
       bridge.gpuInputs
     case i: GpuIf =>
-      if (hasSideEffects(i.trueExpr) || hasSideEffects(i.falseExpr)) {
+      if (GpuEquivalentExpressions.hasSideEffects(i.trueExpr) ||
+          GpuEquivalentExpressions.hasSideEffects(i.falseExpr)) {
         i.predicateExpr :: Nil
       } else {
         i.children
@@ -141,7 +241,7 @@ class GpuEquivalentExpressions {
         c.children
       }
     case c: GpuCoalesce =>
-      if (c.children.exists(hasSideEffects)) {
+      if (c.children.exists(GpuEquivalentExpressions.hasSideEffects)) {
         c.children.head :: Nil
       } else {
         c.children
@@ -169,7 +269,8 @@ class GpuEquivalentExpressions {
   private def commonChildrenToRecurse(expr: Expression): Seq[Seq[Expression]] = expr match {
     case _: CodegenFallback => Nil
     case i: GpuIf =>
-      if (hasSideEffects(i.trueExpr) || hasSideEffects(i.falseExpr)) {
+      if (GpuEquivalentExpressions.hasSideEffects(i.trueExpr) ||
+          GpuEquivalentExpressions.hasSideEffects(i.falseExpr)) {
         Seq(Seq(i.trueExpr, i.falseExpr))
       } else {
         Nil
@@ -208,7 +309,7 @@ class GpuEquivalentExpressions {
     // If there is only one child, the first child is already covered by
     // `childrenToRecurse` and we should exclude it here.
     case c: GpuCoalesce if c.children.length > 1 =>
-      if (c.children.exists(hasSideEffects)) {
+      if (c.children.exists(GpuEquivalentExpressions.hasSideEffects)) {
         // We cannot strip off the first child because it is the only one guaranteed to execute
         Seq(c.children)
       } else {
@@ -234,8 +335,23 @@ class GpuEquivalentExpressions {
       (expr.find(_.isInstanceOf[PlanExpression[_]]).isDefined && TaskContext.get != null)
 
     if (!skip && !addExprToMap(expr, map)) {
-      childrenToRecurse(expr).foreach(addExprTree(_, map))
-      commonChildrenToRecurse(expr).filter(_.length > 1).foreach(addCommonExprs(_, map))
+      expr match {
+        case and: GpuAnd =>
+          val chain = GpuEquivalentExpressions.flattenLogicalLeftSpine(and, {
+            case GpuAnd(left, right) => Some(left -> right)
+            case _ => None
+          })
+          addLogicalChain(chain.operands, chain.prefixes, map)
+        case or: GpuOr =>
+          val chain = GpuEquivalentExpressions.flattenLogicalLeftSpine(or, {
+            case GpuOr(left, right) => Some(left -> right)
+            case _ => None
+          })
+          addLogicalChain(chain.operands, chain.prefixes, map)
+        case _ =>
+          childrenToRecurse(expr).foreach(addExprTree(_, map))
+          commonChildrenToRecurse(expr).filter(_.length > 1).foreach(addCommonExprs(_, map))
+      }
     }
   }
 
@@ -429,12 +545,216 @@ object GpuEquivalentExpressions {
     }
   }
 
-  def getExprTiers(expressions: Seq[Expression]): Seq[Seq[Expression]] = {
+  private def getExprTiersInternal(expressions: Seq[Expression]): Seq[Seq[Expression]] = {
     // Get tiers of common expressions
     val expressionTiers = recurseCommonExpressions(expressions, Seq(expressions))
     val substitutionMap = mutable.HashMap.empty[Expression, Expression]
     // Update expression with common expressions from previous tiers
     recurseUpdateTiers(expressionTiers, Seq.empty, substitutionMap, 0)
+  }
+
+  private def hasSideEffects(expr: Expression): Boolean = expr match {
+    case gpu: GpuExpression => gpu.hasSideEffects
+    case _: AttributeReference => false
+    case _ => true
+  }
+
+  private def canTraverseForScopedCse(expr: Expression): Boolean = {
+    !expr.isInstanceOf[LeafExpression] &&
+      !expr.isInstanceOf[GpuLeafExpression] &&
+      !expr.isInstanceOf[GpuUnevaluable] &&
+      !expr.isInstanceOf[CodegenFallback] &&
+      !(expr.isInstanceOf[GpuExpression] &&
+        expr.asInstanceOf[GpuExpression].disableTieredProjectCombine) &&
+      !(expr.find(_.isInstanceOf[PlanExpression[_]]).isDefined && TaskContext.get != null)
+  }
+
+  private def scopedTiers(expr: Expression): Option[Seq[Seq[Expression]]] = {
+    if (canTraverseForScopedCse(expr) && hasSideEffects(expr)) {
+      val tiers = getExprTiersInternal(Seq(expr))
+      if (tiers.length > 1) {
+        Some(applyScopedCseToTiers(tiers))
+      } else {
+        None
+      }
+    } else {
+      None
+    }
+  }
+
+  private case class ExpressionAnalysis(
+      keys: Set[GpuExpressionEquals],
+      hasCommonSubexpressions: Boolean)
+
+  private val noAnalysisObserver: Expression => Unit = _ => ()
+
+  private def analyzeExpression(
+      expr: Expression,
+      onAnalyze: Expression => Unit): ExpressionAnalysis = {
+    onAnalyze(expr)
+    val equivalentExpressions = new GpuEquivalentExpressions
+    equivalentExpressions.addExprTree(expr)
+    ExpressionAnalysis(
+      equivalentExpressions.equivalenceMap.keySet.toSet,
+      equivalentExpressions.equivalenceMap.valuesIterator.exists(_.useCount > 1))
+  }
+
+  /**
+   * Finds non-overlapping operand intervals that can use scoped CSE. Each operand after the
+   * unconditional first operand is analyzed once. Intervals cover repeated expressions across
+   * operands and side-effecting operands with internal CSE; overlapping intervals are merged.
+   *
+   * @return intervals with an inclusive start and exclusive end
+   */
+  private[sql] def findScopedRegions(
+      operands: IndexedSeq[Expression],
+      onAnalyze: Expression => Unit = noAnalysisObserver): Seq[(Int, Int)] = {
+    val keyRanges = mutable.HashMap.empty[GpuExpressionEquals, (Int, Int)]
+    val intervals = mutable.ArrayBuffer.empty[(Int, Int)]
+
+    var index = 1
+    while (index < operands.length) {
+      val operand = operands(index)
+      val analysis = analyzeExpression(operand, onAnalyze)
+      analysis.keys.foreach { key =>
+        keyRanges.get(key) match {
+          case Some((first, _)) => keyRanges.update(key, first -> index)
+          case None => keyRanges.put(key, index -> index)
+        }
+      }
+      if (hasSideEffects(operand) && analysis.hasCommonSubexpressions) {
+        intervals += index -> (index + 1)
+      }
+      index += 1
+    }
+
+    keyRanges.valuesIterator.foreach { case (first, last) =>
+      if (first < last) {
+        intervals += first -> (last + 1)
+      }
+    }
+
+    val merged = mutable.ArrayBuffer.empty[(Int, Int)]
+    intervals.sortBy(identity).foreach { case (start, end) =>
+      if (merged.nonEmpty && start < merged.last._2) {
+        val (previousStart, previousEnd) = merged.last
+        merged(merged.length - 1) = previousStart -> math.max(previousEnd, end)
+      } else {
+        merged += start -> end
+      }
+    }
+    merged.toSeq
+  }
+
+  private case class LogicalChain(
+      operands: IndexedSeq[Expression],
+      prefixes: IndexedSeq[Expression])
+
+  private def flattenLogicalLeftSpine(
+      expr: Expression,
+      split: Expression => Option[(Expression, Expression)]): LogicalChain = {
+    val rights = mutable.ArrayBuffer.empty[Expression]
+    val prefixes = mutable.ArrayBuffer.empty[Expression]
+    var current = expr
+    var done = false
+    while (!done) {
+      split(current) match {
+        case Some((left, right)) =>
+          prefixes += current
+          rights += right
+          current = left
+        case None =>
+          done = true
+      }
+    }
+    LogicalChain(current +: rights.reverse.toIndexedSeq, prefixes.reverse.toIndexedSeq)
+  }
+
+  private def flattenLogical(
+      expr: Expression,
+      split: Expression => Option[(Expression, Expression)]): IndexedSeq[Expression] = {
+    val operands = mutable.ArrayBuffer.empty[Expression]
+    val pending = mutable.ArrayBuffer(expr)
+    while (pending.nonEmpty) {
+      val current = pending.remove(pending.length - 1)
+      split(current) match {
+        case Some((left, right)) =>
+          pending += right
+          pending += left
+        case None =>
+          operands += current
+      }
+    }
+    operands.toIndexedSeq
+  }
+
+  private def applyScopedCseToTiers(
+      tiers: Seq[Seq[Expression]]): Seq[Seq[Expression]] = {
+    tiers.map { tier =>
+      tier.map {
+        case alias: GpuAlias => alias.mapChildren(addScopedTieredProjects)
+        case expression => addScopedTieredProjects(expression)
+      }
+    }
+  }
+
+  /**
+   * Keep CSE within the rows selected by a side-effecting AND/OR. Repeated-expression occurrence
+   * intervals partition each homogeneous chain into scoped regions without changing operand order.
+   */
+  private def addScopedTieredProjects(expr: Expression): Expression = {
+    def scopeLogical(
+        operands: Seq[Expression],
+        makeExpression: (Expression, Expression) => Expression): Expression = {
+      val regions = findScopedRegions(operands.toIndexedSeq)
+      val regionByStart = regions.map(region => region._1 -> region).toMap
+      val pieces = mutable.ArrayBuffer.empty[Expression]
+      var index = 0
+
+      while (index < operands.length) {
+        regionByStart.get(index) match {
+          case Some((_, end)) =>
+            val regionOperands = operands.slice(index, end)
+            val regionExpression = regionOperands.reduceLeft(makeExpression)
+            scopedTiers(regionExpression) match {
+              case Some(tiers) =>
+                pieces += GpuScopedTieredProject(tiers)
+              case None =>
+                pieces ++= regionOperands.map(addScopedTieredProjects)
+            }
+            index = end
+          case None =>
+            pieces += addScopedTieredProjects(operands(index))
+            index += 1
+        }
+      }
+      pieces.reduceLeft(makeExpression)
+    }
+
+    expr match {
+      case bridge: GpuCpuBridgeExpression =>
+        bridge.copy(gpuInputs = bridge.gpuInputs.map(addScopedTieredProjects))
+      case other if !canTraverseForScopedCse(other) =>
+        other
+      case and: GpuAnd =>
+        val operands = flattenLogical(and, {
+          case GpuAnd(left, right) => Some(left -> right)
+          case _ => None
+        })
+        scopeLogical(operands, GpuAnd)
+      case or: GpuOr =>
+        val operands = flattenLogical(or, {
+          case GpuOr(left, right) => Some(left -> right)
+          case _ => None
+        })
+        scopeLogical(operands, GpuOr)
+      case other =>
+        other.mapChildren(addScopedTieredProjects)
+    }
+  }
+
+  def getExprTiers(expressions: Seq[Expression]): Seq[Seq[Expression]] = {
+    applyScopedCseToTiers(getExprTiersInternal(expressions))
   }
 
   // Determine which of the inputAttrs are needed for remaining tiers

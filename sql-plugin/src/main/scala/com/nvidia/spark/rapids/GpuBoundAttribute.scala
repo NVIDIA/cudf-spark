@@ -17,10 +17,11 @@
 package com.nvidia.spark.rapids
 
 import ai.rapids.cudf.ast
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.shims.ShimExpression
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq, Expression, ExprId, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq, AttributeSet, Expression, ExprId, NamedExpression}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.catalyst.expressions.GpuEquivalentExpressions
 import org.apache.spark.sql.types.DataType
@@ -38,6 +39,103 @@ trait GpuBind {
    * expressions replaced with GpuBoundReference instances.
    */
   def bind(input: AttributeSeq): GpuExpression
+}
+
+/**
+ * Evaluates common subexpressions within a conditional scope. The tiers are bound against the
+ * input to the enclosing expression, which lets a side-effecting AND/OR evaluate them only after
+ * its short-circuit filter has selected the rows that may execute the scope.
+ */
+case class GpuScopedTieredProject(exprTiers: Seq[Seq[Expression]])
+    extends GpuExpression with GpuBind {
+  require(exprTiers.nonEmpty && exprTiers.last.size == 1,
+    "A scoped tiered project must have exactly one output")
+
+  override def children: Seq[Expression] = exprTiers.flatten
+  override def dataType: DataType = exprTiers.last.head.dataType
+  override def nullable: Boolean = exprTiers.last.head.nullable
+  override lazy val references: AttributeSet =
+    GpuScopedTieredProject.externalReferences(exprTiers)
+  override def disableTieredProjectCombine: Boolean = true
+
+  override def columnarEval(batch: ColumnarBatch): GpuColumnVector =
+    throw new IllegalStateException("GpuScopedTieredProject must be bound before evaluation")
+
+  override def bind(input: AttributeSeq): GpuExpression = {
+    val bound = GpuBindReferences.bindGpuExprTiersNoMetrics(exprTiers, input)
+    GpuBoundScopedTieredProject(bound.exprTiers)
+  }
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[Expression]): Expression =
+    copy(exprTiers = GpuScopedTieredProject.reshape(exprTiers, newChildren))
+}
+
+/**
+ * Provides helpers for preserving tier boundaries when replacing child expressions.
+ */
+object GpuScopedTieredProject {
+  private[rapids] def externalReferences(
+      tiers: Seq[Seq[_ <: Expression]]): AttributeSet = {
+    val intermediateExpressions = tiers.dropRight(1).flatMap { tier =>
+      tier.map(expr => expr: Expression)
+    }
+    val allExpressions = tiers.flatMap { tier =>
+      tier.map(expr => expr: Expression)
+    }
+    val internalExprIds = intermediateExpressions.collect {
+      case alias: GpuAlias => alias.exprId
+    }.toSet
+    AttributeSet(allExpressions.flatMap(_.references)
+        .filterNot(attr => internalExprIds.contains(attr.exprId)))
+  }
+
+  private[rapids] def reshape(
+      tiers: Seq[Seq[_ <: Expression]],
+      newChildren: IndexedSeq[Expression]): Seq[Seq[Expression]] = {
+    val expectedChildren = tiers.map(_.size).sum
+    require(expectedChildren == newChildren.size,
+      s"Expected $expectedChildren tier children, found ${newChildren.size}")
+    var offset = 0
+    tiers.map { tier =>
+      val updated = newChildren.slice(offset, offset + tier.size)
+      offset += tier.size
+      updated
+    }
+  }
+}
+
+/**
+ * Evaluates bound common-subexpression tiers within a conditional scope.
+ *
+ * @param exprTiers the bound expression tiers to evaluate
+ */
+case class GpuBoundScopedTieredProject(exprTiers: Seq[Seq[GpuExpression]])
+    extends GpuExpression {
+  require(exprTiers.nonEmpty && exprTiers.last.size == 1,
+    "A bound scoped tiered project must have exactly one output")
+
+  @transient private lazy val tieredProject = GpuTieredProject(exprTiers)
+
+  override def children: Seq[Expression] = exprTiers.flatten
+  override def dataType: DataType = exprTiers.last.head.dataType
+  override def nullable: Boolean = exprTiers.last.head.nullable
+  override lazy val references: AttributeSet =
+    GpuScopedTieredProject.externalReferences(exprTiers)
+  override def disableTieredProjectCombine: Boolean = true
+
+  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    withResource(tieredProject.project(batch)) { result =>
+      result.column(0).asInstanceOf[GpuColumnVector].incRefCount()
+    }
+  }
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[Expression]): Expression = {
+    val updatedTiers = GpuScopedTieredProject.reshape(exprTiers, newChildren)
+        .map(_.map(_.asInstanceOf[GpuExpression]))
+    copy(exprTiers = updatedTiers)
+  }
 }
 
 object GpuBindReferences extends Logging {
@@ -149,26 +247,7 @@ object GpuBindReferences extends Logging {
     val tieredProject = if (RapidsConf.ENABLE_TIERED_PROJECT.get(conf)) {
       val exprTiers = GpuProjectAstPlanner.buildExprTiers(
         expressions, conf, enableAst, enableAstJit)
-      val inputTiers = GpuEquivalentExpressions.getInputTiers(exprTiers, input)
-      // Update ExprTiers to include the columns that are pass through and drop unneeded columns
-      val newExprTiers = exprTiers.zipWithIndex.map {
-        case (exprTier, index) =>
-          // get what the output should look like.
-          val atInput = index + 1
-          if (atInput < inputTiers.length) {
-            inputTiers(atInput).attrs.map { attr =>
-              exprTier.find { expr =>
-                expr.asInstanceOf[NamedExpression].toAttribute == attr
-              }.getOrElse(attr)
-            }
-          } else {
-            exprTier
-          }
-      }
-      val tiered = newExprTiers.zip(inputTiers).map {
-        case (es: Seq[Expression], is: AttributeSeq) =>
-          es.map(GpuBindReferences.bindGpuReferenceNoMetrics(_, is)).toList
-      }
+      val bound = bindGpuExprTiersNoMetrics(exprTiers, input)
       logTrace {
         "INPUT:\n" +
           expressions.zipWithIndex.map {
@@ -176,7 +255,7 @@ object GpuBindReferences extends Logging {
               s"\t$idx:\t$expr"
           }.mkString("\n") +
           "\nOUTPUT:\n" +
-          tiered.zipWithIndex.map {
+          bound.exprTiers.zipWithIndex.map {
             case (exprs, tier) =>
               s"\tTIER $tier\n" +
                 exprs.zipWithIndex.map {
@@ -185,7 +264,7 @@ object GpuBindReferences extends Logging {
                 }.mkString("\n")
           }.mkString("\n")
       }
-      GpuTieredProject(tiered)
+      bound
     } else {
       val projectExpressions = GpuProjectAstPlanner.wrapOutputs(
         expressions.map(GpuProjectAstPlanner.unwrap), conf, enableAst, enableAstJit)
@@ -196,6 +275,38 @@ object GpuBindReferences extends Logging {
       explainFinalProjectAstSelection(tieredProject, conf, enableAstJit)
     }
     tieredProject
+  }
+
+  /**
+   * Binds precomputed expression tiers without injecting metrics.
+   *
+   * @param exprTiers the expression tiers to bind
+   * @param input the input attributes for the first tier
+   * @return the bound tiered project
+   */
+  private[rapids] def bindGpuExprTiersNoMetrics(
+      exprTiers: Seq[Seq[Expression]],
+      input: AttributeSeq): GpuTieredProject = {
+    val inputTiers = GpuEquivalentExpressions.getInputTiers(exprTiers, input)
+    // Include pass-through columns needed by later tiers and drop columns that are no longer used.
+    val newExprTiers = exprTiers.zipWithIndex.map {
+      case (exprTier, index) =>
+        val nextInput = index + 1
+        if (nextInput < inputTiers.length) {
+          inputTiers(nextInput).attrs.map { attr =>
+            exprTier.find { expr =>
+              expr.asInstanceOf[NamedExpression].toAttribute == attr
+            }.getOrElse(attr)
+          }
+        } else {
+          exprTier
+        }
+    }
+    val bound = newExprTiers.zip(inputTiers).map {
+      case (expressions: Seq[Expression], inputs: AttributeSeq) =>
+        expressions.map(bindGpuReferenceNoMetrics(_, inputs)).toList
+    }
+    GpuTieredProject(bound)
   }
 
   /**
