@@ -17,13 +17,14 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # Trusted checkout, including under python -I.
+from profiles import CLOUD
 from runtimes import discover, runtime_label
 
 DB = HERE.parents[2] / "jenkins/databricks"
 sys.path.insert(0, str(DB))
 import https_transport_v2 as https
 
-PROVIDERS = ("aws2", "aws", "azure3")
+PROVIDERS = tuple(CLOUD)
 ATTEMPTS_PER_PROFILE = 2
 REPO = "NVIDIA/cudf-spark"
 WORKFLOW = ".github/workflows/databricks-ci.yml"

@@ -353,7 +353,8 @@ class SourceTest(unittest.TestCase):
         steps = {"source": verified, "plan": {}}
         outputs = {name: steps[step].get(key, "") for name, step, key in bindings}
         self.assertEqual(outputs, {"base": BASE, "head": HEAD, "merge": MERGE, "base-branch": "main",
-                                   "pull-number": "12", "policy": "0000", "matrix": "", "selection-attempt": ""})
+                                   "pull-number": "12", "policy": "0000", "matrix": "", "profile-keys": "",
+                                   "selection-attempt": ""})
         name = workflow.split("\n  result:\n    name: ", 1)[1].splitlines()[0]
         marker = re.sub(r"\$\{\{ needs\.select\.outputs\.([\w-]+) \}\}", lambda m: outputs[m[1]], name)
         self.assertEqual(marker, f"Databricks result {MERGE} policy 0000 target main")
@@ -474,6 +475,8 @@ class SourceTest(unittest.TestCase):
             self.invoke("--candidate", ".")
             outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
             self.assertEqual(json.loads(outputs["matrix"])["include"], self.db)
+            self.assertEqual(json.loads(outputs["profile_keys"]),
+                             {p: f"DATABRICKS_{p.upper()}_TOKEN" for p in ("aws2", "aws", "azure3")})
             self.assertEqual((outputs["policy"], outputs["selection_attempt"]), ("0110", "1"))
             with patch.dict(os.environ, DB_RUNTIME="17.3"):
                 self.invoke("--cell", "--candidate", ".")
