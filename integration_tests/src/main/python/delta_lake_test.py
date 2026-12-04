@@ -413,7 +413,6 @@ def test_delta_deletion_vector_read_with_cdf(spark_tmp_path, chunk_size, parquet
                     reason="Delta Lake deletion vector feature is required")
 @pytest.mark.skipif(gpu_supports_delta_dv_scan(),
                     reason="GPU Delta deletion vector scans are supported")
-@pytest.mark.skipif(is_databricks_runtime(), reason="https://github.com/NVIDIA/cudf-spark/issues/15365")
 def test_delta_deletion_vector_read_with_cdf_fallback(
         spark_tmp_path, chunk_size, parquet_reader_type):
     _test_delta_deletion_vector_read_with_cdf(
@@ -2228,14 +2227,23 @@ def test_delta_deletion_vector_count_star_after_empty_batch(
         ("4.2.0", False, False, True, True, True),
         ("4.3.0", False, True, True, True, True),
         ("4.3.1", False, True, True, True, True),
+        ("4.3.2.0", False, True, True, True, True),
         ("4.3.2.2", False, True, True, True, True),
+        ("4.3.2.3", False, True, True, True, True),
+        ("4.3.2.10", False, True, True, True, True),
         ("4.3.2", False, False, False, False, False),
+        ("4.3.2.", False, False, False, False, False),
+        ("4.3.2.x", False, False, False, False, False),
+        ("4.3.2.\u0663", False, False, False, False, False),
+        ("4.3.2.2-SNAPSHOT", False, False, False, False, False),
+        ("4.3.2.2.1", False, False, False, False, False),
         ("4.3.3", False, False, False, False, False),
         ("4.3.", False, False, False, False, False),
         ("4.3.x", False, False, False, False, False),
         ("4.4.0", False, False, False, False, False),
         (None, False, False, False, False, False),
         ("4.3.0", True, False, False, False, False),
+        ("4.3.2.3", True, False, False, False, False),
     ])
 def test_oss_delta_lake_version_classifiers(
         monkeypatch, version, is_db,
