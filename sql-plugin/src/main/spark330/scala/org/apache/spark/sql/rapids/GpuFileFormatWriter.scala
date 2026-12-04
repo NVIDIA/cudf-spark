@@ -140,13 +140,11 @@ object GpuFileFormatWriter extends Logging {
     val outputWriterFactory =
       fileFormat.prepareWrite(sparkSession, job, caseInsensitiveOptions, dataSchema)
 
-    val fileIOConfig = RapidsConf.fileIOConfig(sparkSession.sessionState.conf)
-    fileIOConfig.validateForWrite(new Path(outputSpec.outputPath), job.getConfiguration)
-
     val description = new GpuWriteJobDescription(
       uuid = UUID.randomUUID.toString,
       serializableHadoopConf = new SerializableConfiguration(job.getConfiguration),
-      broadcastedFileIOConfig = sparkSession.sparkContext.broadcast(fileIOConfig),
+      broadcastedFileIOConfig = sparkSession.sparkContext.broadcast(
+        RapidsConf.fileIOConfig(sparkSession.sessionState.conf)),
       outputWriterFactory = outputWriterFactory,
       allColumns = finalOutputSpec.outputColumns,
       dataColumns = dataColumns,

@@ -19,21 +19,16 @@ package com.nvidia.spark.rapids.fileio;
 import com.nvidia.spark.rapids.ShimReflectionUtils;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.fs.FileSystem;
-import org.apache.hadoop.fs.Path;
 import org.apache.spark.sql.rapids.execution.UnshimmedTrampolineUtil;
 import scala.Tuple2;
 
 import java.io.Serializable;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.lang.reflect.Parameter;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -126,56 +121,6 @@ public final class FileIOConfig implements Serializable {
             throw new IllegalArgumentException(selector + "=" + impl
                     + " must implement RapidsFileIO and have a public java.util.Map constructor", e);
         }
-    }
-
-    /**
-     * Validate on the driver that the implementation selected for {@code outputPath} supports
-     * writes before any overwrite deletion removes existing data.
-     */
-    public void validateForWrite(Path outputPath, Configuration hadoopConf) {
-        if (isHadoop()) {
-            return;
-        }
-        if (isResolver()) {
-            String scheme = outputPath.toUri().getScheme();
-            if (scheme == null) {
-                scheme = FileSystem.getDefaultUri(hadoopConf).getScheme();
-            }
-            if (scheme != null) {
-                FileIOConfig route = ResolvingRapidsFileIO.parseRoutes(options)
-                        .get(scheme.toLowerCase(Locale.ROOT));
-                if (route != null) {
-                    route.validateForWrite(outputPath, hadoopConf);
-                }
-            }
-            return;
-        }
-        Class<? extends RapidsFileIO> ioClass = customConstructor().getDeclaringClass();
-        if (!overridesNewOutputFile(ioClass)) {
-            throw new IllegalArgumentException(selector + "=" + impl
-                    + " does not support writes (must override newOutputFile)");
-        }
-    }
-
-    private static boolean overridesNewOutputFile(Class<? extends RapidsFileIO> ioClass) {
-        try {
-            return isExplicitOverride(ioClass.getMethod("newOutputFile", String.class))
-                    || isExplicitOverride(ioClass.getMethod("newOutputFile", Path.class));
-        } catch (NoSuchMethodException e) {
-            return false;
-        }
-    }
-
-    private static boolean isExplicitOverride(Method method) {
-        if (method.getDeclaringClass() == RapidsFileIO.class) {
-            return false;
-        }
-        // Scala emits a public forwarder with parameter name "x$1" for inherited Java default
-        // methods; treat that forwarder as non-overridden so Scala read-only implementations
-        // are rejected on the driver as well.
-        Parameter[] params = method.getParameters();
-        return params.length != 1 || !params[0].isNamePresent()
-                || !"x$1".equals(params[0].getName());
     }
 
     public RapidsFileIO load(Configuration hadoopConf) {

@@ -101,12 +101,6 @@ class TaskConstructedNonSerializableFileIO(options: JMap[String, String])
     throw new NotSerializableException("Write jobs must serialize FileIOConfig, not RapidsFileIO")
 }
 
-/** Read-only FileIO that inherits the default UnsupportedOperationException for newOutputFile. */
-class ReadOnlyFileIO(val options: JMap[String, String]) extends RapidsFileIO {
-  @transient private lazy val local = new HadoopFileIO(new Configuration())
-  override def newInputFile(path: String): RapidsInputFile = local.newInputFile(path)
-}
-
 /** Serves the test nameservice from disk using the filesystem configured on the Hadoop job. */
 class LocalTestHdfs extends RawLocalFileSystem {
   override def getUri: URI = URI.create("hdfs://test-nn")
@@ -357,27 +351,6 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     conflict2.setConfString(prefix + "custom.io.other", "conflict")
     val err2 = intercept[IllegalArgumentException] { new RapidsConf(conflict2).fileIOConfig }
     assert(err2.getMessage.contains("Custom.IO") && err2.getMessage.contains("custom.io"))
-  }
-
-  test("static overwrite preserves existing output when FileIO config is invalid or read-only") {
-    withTempPath { root =>
-      val data = new File(root, "table").getAbsolutePath
-      withCpuSparkSession(spark => spark.range(0, 6, 1, 1).write.parquet(data))
-      val before = withCpuSparkSession(spark =>
-        spark.read.parquet(data).collect().map(_.getLong(0)).sorted.toSeq)
-      assert(before == (0L until 6L))
-
-      for (badImpl <- Seq("missing.TestFileIO", classOf[ReadOnlyFileIO].getName)) {
-        val conf = new SparkConf().set(prefix + "impl", badImpl)
-        intercept[IllegalArgumentException] {
-          withGpuSparkSession(spark =>
-            spark.range(10, 12, 1, 1).write.mode("overwrite").parquet(data), conf)
-        }
-        val after = withCpuSparkSession(spark =>
-          spark.read.parquet(data).collect().map(_.getLong(0)).sorted.toSeq)
-        assert(after == before, s"overwrite deleted table for impl=$badImpl")
-      }
-    }
   }
 
   test("corrupt Parquet footer length fails bounds check before allocating") {
