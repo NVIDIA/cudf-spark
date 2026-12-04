@@ -343,7 +343,7 @@ object RapidsConf extends Logging with RapidsConfEntries {
 
   def fileIOConfig(conf: SQLConf): FileIOConfig = {
     val impl = FILE_IO_IMPL.get(conf)
-    if (impl == FILE_IO_IMPL.defaultValue) {
+    if (impl == FILE_IO_IMPL.defaultValue || impl == "HadoopFileIO") {
       new FileIOConfig(impl, util.Collections.emptyIterator())
     } else {
       new FileIOConfig(impl,

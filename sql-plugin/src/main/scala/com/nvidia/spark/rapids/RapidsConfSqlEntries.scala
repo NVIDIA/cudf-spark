@@ -369,11 +369,12 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
 
   // FILE FORMATS
   val FILE_IO_IMPL = conf(FileIOConfig.IMPL_KEY)
-    .doc("RapidsFileIO implementation for GPU file reads and writes. Supply a class with a " +
-      "public java.util.Map constructor, or ResolvingRapidsFileIO for per-scheme selection. " +
-      "Each implementation receives the string options under its own prefix. " +
-      "The default is HadoopFileIO. See the " +
-      "[configuration examples](../design/configurable_rapids_fileio.md).")
+    .doc("RapidsFileIO implementation for GPU Parquet and ORC reads, writes through the GPU " +
+      "file-format writer, and OSS Delta Lake deletion-vector reads with pushdown enabled " +
+      "(does not apply to CSV, JSON, Avro, Hive delimited text, or Iceberg). Supply a class " +
+      "with a public java.util.Map constructor, HadoopFileIO, or ResolvingRapidsFileIO for " +
+      "per-scheme selection. Each implementation receives the string options under its own " +
+      "prefix. See the [configuration examples](../design/configurable_rapids_fileio.md).")
     .sinceVersion(ConfVersionInfo.UNRELEASED_VERSION)
     .stringConf
     .createWithDefault(classOf[HadoopFileIO].getName)

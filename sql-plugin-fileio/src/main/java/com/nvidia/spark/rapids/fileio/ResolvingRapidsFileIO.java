@@ -26,13 +26,18 @@ import org.apache.spark.util.SerializableConfiguration;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** Chooses a FileIO when an input or output file is created. */
-public final class ResolvingRapidsFileIO implements RapidsFileIO {
+public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable {
+    private static final String IMPL_SUFFIX = ".impl";
+
     // All unconfigured schemes use this resolver's Hadoop fallback with the supplied job settings.
     private final RapidsFileIO defaultFileIO;
 
@@ -55,33 +60,105 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
     }
 
     static Map<String, FileIOConfig> parseRoutes(Map<String, String> options) {
+        List<String> implKeys = new ArrayList<>();
+        for (String key : options.keySet()) {
+            if (key.endsWith(IMPL_SUFFIX) && key.length() > IMPL_SUFFIX.length()) {
+                implKeys.add(key);
+            }
+        }
+        // Check shorter prefixes first so dotted options like s3.client.impl remain scoped under
+        // s3 when s3.impl is set, while custom.io.impl registers dotted scheme custom.io.
+        implKeys.sort(Comparator.comparingInt(String::length)
+                .thenComparing(Comparator.naturalOrder()));
+
+        Map<String, String> routeOriginalSchemes = new HashMap<>();
+        for (String key : implKeys) {
+            String rawScheme = key.substring(0, key.length() - IMPL_SUFFIX.length());
+            if (rawScheme.startsWith(".") || rawScheme.endsWith(".") || rawScheme.contains("..")) {
+                throw new IllegalArgumentException("Invalid scheme in "
+                        + FileIOConfig.PREFIX + key);
+            }
+            String scheme = rawScheme.toLowerCase(Locale.ROOT);
+            if (hasDeclaredPrefix(scheme, routeOriginalSchemes)) {
+                continue;
+            }
+            String existing = routeOriginalSchemes.putIfAbsent(scheme, rawScheme);
+            if (existing != null && !existing.equals(rawScheme)) {
+                throw new IllegalArgumentException(
+                        "Conflicting scheme key casing for '" + scheme + "': "
+                                + FileIOConfig.PREFIX + existing + ".* and "
+                                + FileIOConfig.PREFIX + rawScheme + ".*");
+            }
+        }
+
         Map<String, Map<String, String>> scopes = new HashMap<>();
-        Map<String, String> originalSchemes = new HashMap<>();
+        routeOriginalSchemes.keySet().forEach(scheme -> scopes.put(scheme, new HashMap<>()));
+        Map<String, String> nonRouteSchemes = new HashMap<>();
+
         options.forEach((key, value) -> {
-            int dot = key.indexOf('.');
-            if (dot > 0) {
-                String rawScheme = key.substring(0, dot);
-                String scheme = rawScheme.toLowerCase(Locale.ROOT);
-                String existing = originalSchemes.putIfAbsent(scheme, rawScheme);
-                if (existing != null && !existing.equals(rawScheme)) {
+            String matchedScheme = findDeclaredScheme(key, routeOriginalSchemes);
+            if (matchedScheme != null) {
+                String rawPrefix = key.substring(0, matchedScheme.length());
+                String canonicalRaw = routeOriginalSchemes.get(matchedScheme);
+                if (!canonicalRaw.equals(rawPrefix)) {
                     throw new IllegalArgumentException(
-                            "Conflicting scheme key casing for '" + scheme + "': "
-                                    + FileIOConfig.PREFIX + existing + ".* and "
-                                    + FileIOConfig.PREFIX + rawScheme + ".*");
+                            "Conflicting scheme key casing for '" + matchedScheme + "': "
+                                    + FileIOConfig.PREFIX + canonicalRaw + ".* and "
+                                    + FileIOConfig.PREFIX + rawPrefix + ".*");
                 }
-                scopes.computeIfAbsent(scheme, ignored -> new HashMap<>())
-                        .put(key.substring(dot + 1), value);
+                scopes.get(matchedScheme).put(key.substring(matchedScheme.length() + 1), value);
+            } else {
+                int dot = key.indexOf('.');
+                if (dot > 0) {
+                    String rawScheme = key.substring(0, dot);
+                    String scheme = rawScheme.toLowerCase(Locale.ROOT);
+                    String existing = nonRouteSchemes.putIfAbsent(scheme, rawScheme);
+                    if (existing != null && !existing.equals(rawScheme)) {
+                        throw new IllegalArgumentException(
+                                "Conflicting scheme key casing for '" + scheme + "': "
+                                        + FileIOConfig.PREFIX + existing + ".* and "
+                                        + FileIOConfig.PREFIX + rawScheme + ".*");
+                    }
+                }
             }
         });
+
         Map<String, FileIOConfig> routes = new HashMap<>();
         scopes.forEach((scheme, settings) -> {
             String impl = settings.remove("impl");
             if (impl != null) {
-                String selector = FileIOConfig.PREFIX + originalSchemes.get(scheme) + ".impl";
+                String selector = FileIOConfig.PREFIX + routeOriginalSchemes.get(scheme)
+                        + IMPL_SUFFIX;
                 routes.put(scheme, new FileIOConfig(impl, selector, settings));
             }
         });
         return routes;
+    }
+
+    private static boolean hasDeclaredPrefix(
+            String scheme, Map<String, String> declaredSchemes) {
+        int dot = scheme.indexOf('.');
+        while (dot > 0) {
+            if (declaredSchemes.containsKey(scheme.substring(0, dot))) {
+                return true;
+            }
+            dot = scheme.indexOf('.', dot + 1);
+        }
+        return false;
+    }
+
+    private static String findDeclaredScheme(
+            String key, Map<String, String> declaredSchemes) {
+        String lower = key.toLowerCase(Locale.ROOT);
+        int dot = lower.indexOf('.');
+        while (dot > 0) {
+            String candidate = lower.substring(0, dot);
+            if (declaredSchemes.containsKey(candidate)) {
+                return candidate;
+            }
+            dot = lower.indexOf('.', dot + 1);
+        }
+        return null;
     }
 
     private Map<FileIOConfig, RapidsFileIO> delegates() {
@@ -98,12 +175,25 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
         return map;
     }
 
-    RapidsFileIO delegateFor(Path path) {
+    private FileIOConfig routeFor(Path path) {
         String scheme = path.toUri().getScheme();
         if (scheme == null) {
             scheme = defaultUri.getScheme();
         }
-        FileIOConfig route = routes.get(scheme.toLowerCase(Locale.ROOT));
+        if (scheme == null) {
+            return null;
+        }
+        return routes.get(scheme.toLowerCase(Locale.ROOT));
+    }
+
+    /** Returns true when {@code path} resolves to HadoopFileIO (default fallback or route). */
+    public boolean usesHadoop(Path path) {
+        FileIOConfig route = routeFor(path);
+        return route == null || route.isHadoop();
+    }
+
+    RapidsFileIO delegateFor(Path path) {
+        FileIOConfig route = routeFor(path);
         if (route == null) {
             return defaultFileIO;
         }
@@ -126,9 +216,24 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
     }
 
     @Override
+    public RapidsInputFile newInputFile(Path path, long length) throws IOException {
+        Path qualified = qualify(path);
+        RapidsFileIO delegate = delegateFor(path);
+        try {
+            return delegate.newInputFile(qualified, length);
+        } catch (UnsupportedOperationException e) {
+            return delegate.newInputFile(qualified);
+        }
+    }
+
+    @Override
     public RapidsInputFile newInputFile(String path) throws IOException {
-        Path location = new Path(path);
-        return newInputFile(location);
+        return newInputFile(new Path(path));
+    }
+
+    @Override
+    public RapidsInputFile newInputFile(String path, long length) throws IOException {
+        return newInputFile(new Path(path), length);
     }
 
     @Override
@@ -138,7 +243,43 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
 
     @Override
     public RapidsOutputFile newOutputFile(String path) throws IOException {
-        Path location = new Path(path);
-        return newOutputFile(location);
+        return newOutputFile(new Path(path));
+    }
+
+    @Override
+    public void close() throws Exception {
+        Exception firstError = null;
+        Map<FileIOConfig, RapidsFileIO> map = delegates;
+        if (map != null) {
+            List<FileIOConfig> keys = new ArrayList<>(map.keySet());
+            for (FileIOConfig key : keys) {
+                RapidsFileIO io = map.remove(key);
+                if (io instanceof AutoCloseable) {
+                    try {
+                        ((AutoCloseable) io).close();
+                    } catch (Exception e) {
+                        if (firstError == null) {
+                            firstError = e;
+                        } else {
+                            firstError.addSuppressed(e);
+                        }
+                    }
+                }
+            }
+        }
+        if (defaultFileIO instanceof AutoCloseable) {
+            try {
+                ((AutoCloseable) defaultFileIO).close();
+            } catch (Exception e) {
+                if (firstError == null) {
+                    firstError = e;
+                } else {
+                    firstError.addSuppressed(e);
+                }
+            }
+        }
+        if (firstError != null) {
+            throw firstError;
+        }
     }
 }

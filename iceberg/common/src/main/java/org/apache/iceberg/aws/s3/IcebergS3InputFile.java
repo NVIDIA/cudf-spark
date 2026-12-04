@@ -96,6 +96,9 @@ public final class IcebergS3InputFile extends IcebergInputFile {
       return delegate;
     }
     LOG.debug("IcebergS3RangeCopier path active for {}", inputFile.location());
+    if (TaskContext.get() != null) {
+      GpuTaskMetrics$.MODULE$.get().recordPerfioS3BackendOnce();
+    }
     Counter readBytes = IcebergS3InputFileAccess.readBytesCounter(inputFile);
     return new IcebergS3InputFile(
         inputFile, length, s3Bucket, s3Key, icebergS3Client, readBytes);

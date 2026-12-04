@@ -334,6 +334,22 @@ object GpuParquetScan {
     }
   }
 
+  private[parquet] def openInputFile(
+      fileIO: RapidsFileIO,
+      filePath: Path,
+      fileSize: Long): RapidsInputFile = {
+    if (fileSize > 0) {
+      try {
+        fileIO.newInputFile(filePath, fileSize)
+      } catch {
+        case _: UnsupportedOperationException =>
+          fileIO.newInputFile(filePath)
+      }
+    } else {
+      fileIO.newInputFile(filePath)
+    }
+  }
+
   /**
    * Read the given byte ranges from `inputFile` into `output` using the
    * vectored API. Returns the total number of bytes read.
@@ -698,8 +714,11 @@ protected case class GpuParquetFileFilterHandler(
    * or the trailing footer length and magic from the framed buffer. This is what the
    * hybrid scan reader takes.
    */
-  def readThriftFooter(fileIO: RapidsFileIO, filePath: Path): HostMemoryBuffer = {
-    val inputFile = fileIO.newInputFile(filePath)
+  def readThriftFooter(
+      fileIO: RapidsFileIO,
+      filePath: Path,
+      fileSize: Long = -1L): HostMemoryBuffer = {
+    val inputFile = GpuParquetScan.openInputFile(fileIO, filePath, fileSize)
     withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
         ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) { buf =>
       // Drop the leading magic, and the trailing footer length and magic, to leave the thrift
@@ -765,7 +784,7 @@ protected case class GpuParquetFileFilterHandler(
           conf.unset(encryptConf)
         }
       }
-      val inputFile = fileIO.newInputFile(filePath)
+      val inputFile = GpuParquetScan.openInputFile(fileIO, filePath, file.fileSize)
       val footer: ParquetMetadata = try {
         footerReader match {
           case reader
@@ -1539,7 +1558,7 @@ case class GpuParquetMultiFilePartitionReaderFactory(
       val readFooter = (file: PartitionedFile, _: Configuration) => {
         val filePath = new Path(new URI(file.filePath.toString()))
         NvtxRegistry.HYBRID_SCAN_READ_FOOTER {
-          filterHandler.readThriftFooter(fileIO, filePath)
+          filterHandler.readThriftFooter(fileIO, filePath, file.fileSize)
         }
       }
       // GPUDirect Storage is not supported here yet, so every mode reads through host memory.
@@ -1678,14 +1697,15 @@ case class GpuParquetPartitionReaderFactory(
     val filePath = new Path(new URI(file.filePath.toString()))
     val startTime = System.nanoTime()
     val footer = NvtxRegistry.HYBRID_SCAN_READ_FOOTER {
-      filterHandler.readThriftFooter(fileIO, filePath)
+      filterHandler.readThriftFooter(fileIO, filePath, file.fileSize)
     }
     metrics.get(FILTER_TIME).foreach {
       _ += (System.nanoTime() - startTime)
     }
     closeOnExcept(footer) { _ =>
-      val rangeReader = HybridScanFileByteSource.createRangeReader(filePath, metrics)
-      val byteSource = new HybridScanFileByteSource(fileIO, filePath, metrics, rangeReader)
+      val rangeReader = HybridScanFileByteSource.createRangeReader(fileIO, filePath, metrics)
+      val byteSource = new HybridScanFileByteSource(
+        fileIO, filePath, metrics, rangeReader, file.fileSize)
       val options = HybridScanPipeline.parquetOptions(readDataSchema.fieldNames)
       new HybridScanPerFileParquetPartitionReader(
         HybridScanSplit(byteSource, file.start, file.length), footer, options,

@@ -16,6 +16,8 @@
 
 package com.nvidia.spark.rapids
 
+import java.nio.file.Files
+
 import org.scalatest.BeforeAndAfter
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -62,6 +64,35 @@ class GpuKryoRegistratorSuite extends AnyFunSuite with BeforeAndAfter {
       val df = leftDf.join(rightDf.hint("broadcast"),
         leftDf("dept_name").equalTo(rightDf("dept_name")))
       df.collect()
+    }
+  }
+
+  test("GpuKryoRegistrator with registrationRequired supports GPU Parquet and ORC scans") {
+    val root = Files.createTempDirectory("kryo-fileio-test").toFile
+    try {
+      val parquetPath = s"${root.getAbsolutePath}/parquet"
+      val orcPath = s"${root.getAbsolutePath}/orc"
+      val setupConf = new SparkConf()
+        .set(RapidsConf.SQL_ENABLED.key, "false")
+      TestUtils.withGpuSparkSession(setupConf) { spark =>
+        spark.range(0, 10, 1, 2).write.parquet(parquetPath)
+        spark.range(0, 10, 1, 2).write.orc(orcPath)
+      }
+      TrampolineUtil.cleanupAnyExistingSession()
+      val conf = new SparkConf()
+        .set("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+        .set("spark.kryo.registrationRequired", "true")
+        .set("spark.kryo.registrator", "com.nvidia.spark.rapids.GpuKryoRegistrator")
+        .set(RapidsConf.SQL_ENABLED.key, "true")
+        .set(RapidsConf.TEST_CONF.key, "true")
+      TestUtils.withGpuSparkSession(conf) { spark =>
+        assert(spark.read.parquet(parquetPath).collect().map(_.getLong(0)).sorted.toSeq ==
+          (0L until 10L))
+        assert(spark.read.orc(orcPath).collect().map(_.getLong(0)).sorted.toSeq ==
+          (0L until 10L))
+      }
+    } finally {
+      org.apache.commons.io.FileUtils.deleteQuietly(root)
     }
   }
 

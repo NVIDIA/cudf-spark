@@ -1161,7 +1161,8 @@ class GpuWriteJobDescription(
   extends Serializable {
 
   @transient lazy val fileIO: RapidsFileIO =
-    broadcastedFileIOConfig.value.load(serializableHadoopConf.value)
+    BroadcastedFileIO.registerForTaskCleanup(
+      broadcastedFileIOConfig.value.load(serializableHadoopConf.value))
 
   assert(AttributeSet(allColumns) == AttributeSet(partitionColumns ++ dataColumns),
     s"""

@@ -24,6 +24,7 @@ import org.apache.spark.serializer.KryoRegistrator
 class GpuKryoRegistrator extends KryoRegistrator {
   override def registerClasses(kryo: Kryo): Unit = {
     val allClassesToRegister = Seq(
+      "com.nvidia.spark.rapids.fileio.FileIOConfig",
       "org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch",
       "org.apache.spark.sql.rapids.execution.SerializeBatchDeserializeHostBuffer")
     allClassesToRegister.foreach { classToRegister =>

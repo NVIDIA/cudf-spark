@@ -121,6 +121,10 @@ case class GpuInsertIntoHadoopFsRelationCommand(
       outputPath = outputPath.toString,
       dynamicPartitionOverwrite = dynamicPartitionOverwrite)
 
+    // Validate the configured FileIO (and write support) before static overwrite deletes data.
+    RapidsConf.fileIOConfig(sparkSession.sessionState.conf)
+      .validateForWrite(qualifiedOutputPath, hadoopConf)
+
     var deleteMatchingOutput = false
     val doInsertion = if (mode == SaveMode.Append) {
       true

@@ -19,25 +19,38 @@ package com.nvidia.spark.rapids
 import com.nvidia.spark.rapids.fileio.FileIOConfig
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 
+import org.apache.spark.TaskContext
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.util.SerializableConfiguration
 
-private[rapids] final class BroadcastedFileIO(
+final class BroadcastedFileIO(
     broadcastedFileIOConfig: Broadcast[FileIOConfig],
     broadcastedConf: Broadcast[SerializableConfiguration]) extends Serializable {
 
   // Defer Hadoop configuration access and FileIO construction until a task needs them (#13353).
   @transient lazy val fileIO: RapidsFileIO =
-    broadcastedFileIOConfig.value.load(broadcastedConf.value.value)
+    BroadcastedFileIO.registerForTaskCleanup(
+      broadcastedFileIOConfig.value.load(broadcastedConf.value.value))
 }
 
-private[rapids] object BroadcastedFileIO {
+object BroadcastedFileIO {
   def apply(
       rapidsConf: RapidsConf,
       broadcastedConf: Broadcast[SerializableConfiguration]): BroadcastedFileIO = {
     new BroadcastedFileIO(
       SparkSession.active.sparkContext.broadcast(rapidsConf.fileIOConfig),
       broadcastedConf)
+  }
+
+  def registerForTaskCleanup(io: RapidsFileIO): RapidsFileIO = {
+    io match {
+      case closeable: AutoCloseable =>
+        Option(TaskContext.get()).foreach { tc =>
+          tc.addTaskCompletionListener[Unit](_ => closeable.close())
+        }
+      case _ =>
+    }
+    io
   }
 }
