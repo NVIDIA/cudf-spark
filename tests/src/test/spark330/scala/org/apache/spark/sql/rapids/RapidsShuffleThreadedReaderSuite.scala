@@ -184,10 +184,14 @@ class RapidsShuffleThreadedReaderSuite
         val buffers = (0 until numMaps).map { mapId =>
           // Create a ManagedBuffer with the shuffle data.
           val bytes = if (noBatchFrame) {
-            val compressed = new ByteArrayOutputStream()
-            new com.github.luben.zstd.ZstdOutputStream(compressed).close()
-            assert(compressed.size() > 0, "Fetcher must receive a nonempty block")
-            compressed.toByteArray
+            // Closing an unwritten ZstdOutputStream emits no frame in older zstd-jni versions.
+            val compressed = com.github.luben.zstd.Zstd.compress(Array.empty[Byte])
+            assert(compressed.nonEmpty, "Fetcher must receive a nonempty block")
+            withResource(new com.github.luben.zstd.ZstdInputStream(
+                new ByteArrayInputStream(compressed))) { in =>
+              assert(in.read() == -1, "Frame must decompress to zero bytes")
+            }
+            compressed
           } else {
             byteOutputStream.toByteArray
           }
