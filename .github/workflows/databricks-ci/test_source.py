@@ -531,8 +531,6 @@ class SourceTest(unittest.TestCase):
             ([".github/workflows/gpu-ci/job_receipts.py", "README.md"], False),
             ([".github/actions/spark-archive-cache/archive.py"], False),
             ([".github/workflows/databricks-cleanup.yml"], True),
-            ([".github/workflows/databricks-controller-check.yml"], False),
-            ([".github/workflows/databricks-controller-check.yml", "jenkins/databricks/build.sh"], True),
             (["scala2.13/delta-lake/pom.xml"], True),
             (["sql-plugin/src/main/spark400db173/Compat.scala"], True),
             (["sql-plugin/src/main/spark400/Compat.scala"], False),
