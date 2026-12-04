@@ -42,6 +42,29 @@ private[rapids] object GpuVariantExtraction {
   def hasDecimalApis(loadClass: String => Class[_]): Boolean =
     hasApis(loadClass, statusCastRequired = true)
 
+  /**
+   * The decimal APIs plus the logical type of each value, which TIMESTAMP targets read to tell
+   * TIMESTAMP from TIMESTAMP_NTZ values and to find the types that Spark reads as null. No method
+   * signature shows that the plain cast decodes microsecond timestamps; cuDF Java gained that just
+   * before the status-aware cast, so the status-aware cast stands for it.
+   */
+  def hasTimestampApis(loadClass: String => Class[_]): Boolean =
+    hasDecimalApis(loadClass) && {
+      try {
+        val utils = loadClass("ai.rapids.cudf.VariantUtils")
+        val logicalType = loadClass("ai.rapids.cudf.VariantLogicalType")
+        val typeId = utils.getMethod("getVariantTypeId", classOf[ColumnView])
+        typeId.getReturnType == classOf[ColumnVector] &&
+          Modifier.isStatic(typeId.getModifiers) &&
+          logicalType.getMethod("getNativeId").getReturnType == java.lang.Integer.TYPE &&
+          Seq("OBJECT", "ARRAY", "BOOLEAN", "TIMESTAMP", "UUID")
+            .forall(logicalType.getField(_).getType == logicalType)
+      } catch {
+        case _: ClassNotFoundException | _: NoSuchMethodException | _: NoSuchFieldException |
+            _: LinkageError => false
+      }
+    }
+
   private def hasApis(loadClass: String => Class[_], statusCastRequired: Boolean): Boolean = {
     try {
       val utils = loadClass("ai.rapids.cudf.VariantUtils")

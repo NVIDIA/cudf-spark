@@ -57,16 +57,19 @@ trait Spark400PlusDBShims extends Spark341PlusDBShims {
       GpuOverrides.expr[VariantGet](
         "Extracts a field from a Variant value by path",
         ExprChecks.binaryProject(
-          (TypeSig.integral + TypeSig.fp + TypeSig.BOOLEAN + TypeSig.STRING + TypeSig.DECIMAL_128)
+          (TypeSig.integral + TypeSig.fp + TypeSig.BOOLEAN + TypeSig.STRING +
+            TypeSig.TIMESTAMP + TypeSig.DECIMAL_128)
             .withPsNote(TypeEnum.DECIMAL, "Only nonnegative scales are supported"),
-          TypeSig.integral + TypeSig.fp + TypeSig.BOOLEAN + TypeSig.STRING + TypeSig.DECIMAL_128,
+          TypeSig.integral + TypeSig.fp + TypeSig.BOOLEAN + TypeSig.STRING + TypeSig.TIMESTAMP +
+            TypeSig.DECIMAL_128,
           ("variant", TypeSig.VARIANT, TypeSig.VARIANT),
           ("path", TypeSig.lit(TypeEnum.STRING), TypeSig.STRING)),
         GpuVariantGetMeta)
         .incompat("Boolean, integer, floating-point, and string targets decode exact physical " +
-          "types and may differ from Spark casts. For those targets, object field ids that are " +
-          "unsorted or outside the metadata dictionary, which the Variant spec forbids, can " +
-          "return NULL where Spark returns a value or raises an error")
+          "types and may differ from Spark casts, and timestamp targets may differ from Spark " +
+          "for strings in the earliest second Spark holds. For targets other than decimal, " +
+          "object field ids that are unsorted or outside the metadata dictionary, which the " +
+          "Variant spec forbids, can return NULL where Spark returns a value or raises an error")
     ).map(r => (r.getClassFor.asSubclass(classOf[Expression]), r)).toMap
     super.getExprs ++ shimExprs
   }
