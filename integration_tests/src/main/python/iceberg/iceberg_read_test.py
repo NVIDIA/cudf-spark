@@ -1410,3 +1410,36 @@ def test_iceberg_parquet_bloom_filter_read(spark_tmp_table_factory, reader_type)
         assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergBloomLoadTime') > 0
         assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergBloomFilterTime') > 0
 
+
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@ignore_order(local=True)
+def test_iceberg_parquet_dictionary_filter_read(spark_tmp_table_factory, reader_type):
+    table_name = get_full_table_name(spark_tmp_table_factory)
+
+    def setup(spark):
+        props = _build_tblprops({})
+        props_sql = ', '.join(f"'{key}' = '{value}'" for key, value in props.items())
+        spark.sql(
+            f'CREATE TABLE {table_name} USING ICEBERG TBLPROPERTIES ({props_sql}) AS '
+            'SELECT CAST(id % 4 AS INT) AS c0, CAST(id % 4 AS STRING) AS c1 '
+            'FROM range(0, 1000, 1, 2)')
+
+    with_cpu_session(setup)
+
+    conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.sql.adaptive.enabled': 'false'}
+
+    for predicate in ("c1 = '2'", "c1 = '1.5'", "c0 = 1 AND c1 = '1.5'"):
+        gpu_frames = []
+
+        def read(spark, pred=predicate):
+            df = spark.sql(f'SELECT c0, c1 FROM {table_name} WHERE {pred}')
+            if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+                gpu_frames.append(df)
+            return df
+
+        assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+        assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictFilterTime') > 0
+
+

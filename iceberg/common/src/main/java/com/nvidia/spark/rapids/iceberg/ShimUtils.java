@@ -110,11 +110,12 @@ public class ShimUtils {
     }
 
     public static IntPredicate rowGroupFilter(
-            ParquetFileReader reader, IcebergInputFile inputFile, Schema requiredSchema,
-            MessageType fileSchema, Expression filter, boolean caseSensitive,
-            GpuMetric dictFilterTime, GpuMetric bloomFilterTime, GpuMetric bloomLoadTime) {
+            ParquetFileReader reader, IcebergInputFile inputFile, ParquetReadOptions options,
+            Schema requiredSchema, MessageType fileSchema, Expression filter,
+            boolean caseSensitive, GpuMetric dictFilterTime, GpuMetric bloomFilterTime,
+            GpuMetric bloomLoadTime) {
         return IMPL.rowGroupFilter(
-                reader, inputFile, requiredSchema, fileSchema, filter, caseSensitive,
+                reader, inputFile, options, requiredSchema, fileSchema, filter, caseSensitive,
                 dictFilterTime, bloomFilterTime, bloomLoadTime);
     }
 

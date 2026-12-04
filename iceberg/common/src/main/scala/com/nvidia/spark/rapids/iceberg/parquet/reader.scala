@@ -71,9 +71,10 @@ case class IcebergPartitionedFile(
     GpuIcebergParquetReaderUtils.buildReaderOptions(file.getDelegate, split)
   }
 
-  def newReader(metrics: Map[String, GpuMetric] = Map.empty): ParquetFileReader = {
+  def newReader(metrics: Map[String, GpuMetric] = Map.empty,
+      options: ParquetReadOptions = parquetReadOptions): ParquetFileReader = {
     try {
-      GpuParquetIO.openReader(file, path, parquetReadOptions, metrics)
+      GpuParquetIO.openReader(file, path, options, metrics)
     } catch {
       case e: IOException =>
         throw new UncheckedIOException(s"Failed to newInputFile Parquet file: " +
@@ -307,6 +308,7 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
 
   def filterRowGroups(reader: ParquetFileReader,
       inputFile: IcebergInputFile,
+      options: ParquetReadOptions,
       requiredSchema: Schema,
       typeWithIds: ShadedMessageType,
       filter: Option[Expression])
@@ -327,7 +329,7 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
       val localBloomLoadTime = if (needRecordBloomLoadTimer) new LocalGpuMetric else NoopMetric
       try {
         val shouldRead = ShimUtils.rowGroupFilter(
-          reader, inputFile, requiredSchema, typeWithIds, f,
+          reader, inputFile, options, requiredSchema, typeWithIds, f,
           conf.caseSensitive, localDictFilterTime, localBloomFilterTime, localBloomLoadTime)
         blocks.filter { case (_, index) => shouldRead.test(index) }
       } finally {
@@ -359,7 +361,8 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
   def filterParquetBlocks(file: IcebergPartitionedFile,
       requiredSchema: Schema,
       hasDeletionVector: Boolean = false): (ParquetFileInfoWithBlockMeta, ShadedMessageType) = {
-    withResource(file.newReader(conf.metrics)) { reader =>
+    val options = file.parquetReadOptions
+    withResource(file.newReader(conf.metrics, options)) { reader =>
       val fileSchema = reader.getFileMetaData.getSchema
       val needsRowPosition = {
         requiredSchema.findField(MetadataColumns.ROW_POSITION.fieldId()) != null ||
@@ -382,7 +385,7 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
       val fileReadSchema =
         GpuIcebergParquetReader.physicalHelperSchema(projectedSchema, requiredSchema)
       val filteredBlocks = filterRowGroups(
-        reader, file.file, requiredSchema, typeWithIds, file.filter)
+        reader, file.file, options, requiredSchema, typeWithIds, file.filter)
       val blockFirstRowIndices: Seq[Long] = if (needsRowPosition || hasDeletionVector) {
         // `_pos` and inherited `_row_id` are file-global. When file.split is set the reader is
         // opened with
