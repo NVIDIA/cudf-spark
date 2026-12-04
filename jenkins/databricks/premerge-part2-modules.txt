@@ -1,0 +1,3 @@
+array_test.py
+map_test.py
+conditionals_test.py

@@ -17,6 +17,7 @@
     "exclusive_files": [
       "jenkins/databricks/build.sh",
       "jenkins/databricks/test.sh",
+      "jenkins/databricks/premerge-part2-modules.txt",
       "jenkins/databricks/https_transport_v2.py",
       "jenkins/databricks/workload_v2.py"
     ],

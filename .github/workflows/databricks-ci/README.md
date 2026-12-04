@@ -19,6 +19,11 @@ maven distribution and the [test script](../../../jenkins/databricks/test.sh)
 caches the spark distribution in `/dbfs/cached_jars`. Maven resolves project
 dependencies on the driver.
 
+The [part 2 module list](../../../jenkins/databricks/premerge-part2-modules.txt)
+moves whole test files out of part 1 for supervised source premerge runs. Compare
+test-phase durations within each runtime when adjusting it. SSH and manual jobs keep their
+previous split; upstream smoke and the specialized Databricks passes do not move.
+
 Each cell tries **aws2, aws, then azure3**, at most twice per profile. Only
 classified infrastructure failures can advance, and only after confirmed
 termination and cleanup. Build failures, product-test failures and ambiguous
