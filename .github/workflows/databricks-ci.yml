@@ -26,7 +26,8 @@ jobs:
       github.ref_protected && startsWith(github.ref, 'refs/heads/pull-request/') && github.actor == 'copy-pr-bot[bot]' &&
       github.workflow_ref == format('NVIDIA/cudf-spark/.github/workflows/gpu-premerge.yml@{0}', github.ref)
     runs-on: ubuntu-latest
-    environment: databricks-ci
+    # Tests need protected credentials, not deployment records that pause the GPU queue.
+    environment: {name: databricks-ci, deployment: false}
     concurrency:
       group: db-cell-${{ github.ref_name }}-${{ fromJSON(inputs.row).runtime }}-${{ fromJSON(inputs.row).mode }}
       cancel-in-progress: false

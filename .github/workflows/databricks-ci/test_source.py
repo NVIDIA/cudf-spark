@@ -26,12 +26,16 @@ with patch.object(sys, "path", [str(source.HERE.parent / "gpu-ci"), *sys.path]):
 BASE, HEAD, MERGE, OTHER = (c * 40 for c in "abcd")
 
 
+def workflow_config(filename):
+    """Read the actual workflow, including its YAML aliases, without extra test dependencies."""
+    return json.loads(subprocess.check_output([
+        "ruby", "-rjson", "-ryaml", "-e",
+        "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: true))", str(source.HERE.parent / filename)]))
+
+
 class ControllerWorkflowTest(unittest.TestCase):
     def test_databricks_runs_only_as_one_native_reusable_cell(self):
-        workflow = source.HERE.parent / "databricks-ci.yml"
-        parsed = json.loads(subprocess.check_output([
-            "ruby", "-rjson", "-ryaml", "-e",
-            "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: true))", str(workflow)]))
+        parsed = workflow_config("databricks-ci.yml")
         events = parsed.get("on", parsed.get("true"))
         self.assertEqual(set(events), {"workflow_call"})
         aliases = ("aws2", "aws", "azure3")
@@ -39,7 +43,7 @@ class ControllerWorkflowTest(unittest.TestCase):
         self.assertEqual(set(events["workflow_call"]["inputs"]),
                          {"row", "base-branch", "base-sha", "head-sha", "merge-sha", "title-policy"})
         cell = parsed["jobs"]["cell"]
-        self.assertEqual(cell["environment"], "databricks-ci")
+        self.assertEqual(cell["environment"], {"name": "databricks-ci", "deployment": False})
         self.assertIn("github.ref_protected", cell["if"])
         self.assertIn(f"github.workflow_ref == format('{source.REPO}/{source.NATIVE_WORKFLOW}@{{0}}', github.ref)", cell["if"])
         steps = cell["steps"]
@@ -51,6 +55,16 @@ class ControllerWorkflowTest(unittest.TestCase):
         for step_id in ("attempts", "teardown"):
             bindings = next(step["env"] for step in steps if step.get("id") == step_id)
             self.assertEqual([bindings[a] for a in aliases], ["${{ secrets." + a + " }}" for a in aliases])
+
+    def test_protected_databricks_jobs_use_github_hosted_runners(self):
+        for filename, job in (("databricks-ci.yml", "cell"), ("databricks-cleanup.yml", "reconcile")):
+            with self.subTest(job=job):
+                settings = workflow_config(filename)["jobs"][job]
+                self.assertEqual(settings["runs-on"], "ubuntu-latest")
+                environment = settings["environment"]
+                name = environment.get("name") if isinstance(environment, dict) else environment
+                self.assertEqual(name, "databricks-ci")
+                self.assertNotIn("vars.DATABRICKS_CI_ENABLED", settings["if"])
 
 
 class GithubReadTest(unittest.TestCase):
@@ -435,16 +449,6 @@ class SourceTest(unittest.TestCase):
             with patch.dict(os.environ, DB_RUNTIME="99.1"), self.assertRaisesRegex(ValueError, "not selected"):
                 self.cell()
         self.posts.assert_not_called()
-
-    def test_protected_databricks_jobs_use_github_hosted_runners(self):
-        jobs = (("databricks-ci.yml", "cell"), ("databricks-cleanup.yml", "reconcile"))
-        for filename, job in jobs:
-            with self.subTest(job=job):
-                workflow = (source.HERE.parent / filename).read_text()
-                settings = workflow.split(f"\n  {job}:\n", 1)[1].split("\n    steps:", 1)[0]
-                self.assertIn("    runs-on: ubuntu-latest", settings.splitlines())
-                self.assertIn("    environment: databricks-ci", settings.splitlines())
-                self.assertNotIn("vars.DATABRICKS_CI_ENABLED", settings)
 
     def test_only_protected_copy_can_enter_databricks(self):
         legacy = f"{source.REPO}/.github/workflows/gpu-ci.yml@{os.environ['GITHUB_REF']}"
