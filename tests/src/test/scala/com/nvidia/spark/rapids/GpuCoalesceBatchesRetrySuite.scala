@@ -31,8 +31,8 @@ class GpuCoalesceBatchesRetrySuite
   extends RmmSparkRetrySuiteBase
     with MockitoSugar {
 
-  private def buildBatchesToCoalesce(): Seq[ColumnarBatch] = {
-    (0 until 10).map { _ =>
+  private def buildBatchesToCoalesce(numBatches: Int = 10): Seq[ColumnarBatch] = {
+    (0 until numBatches).map { _ =>
       withResource(new Table.TestBuilder()
           .column(1L.asInstanceOf[java.lang.Long])
           .build()) { tbl =>
@@ -41,8 +41,8 @@ class GpuCoalesceBatchesRetrySuite
     }
   }
 
-  private def buildHostBatchesToCoalesce(): Seq[ColumnarBatch] = {
-    buildBatchesToCoalesce().map { dcb =>
+  private def buildHostBatchesToCoalesce(numBatches: Int = 10): Seq[ColumnarBatch] = {
+    buildBatchesToCoalesce(numBatches).map { dcb =>
       withResource(dcb) { _ =>
         val hostColumns = (0 until dcb.numCols()).map(
           i => dcb.column(i).asInstanceOf[GpuColumnVector].copyToHost())
@@ -74,11 +74,14 @@ class GpuCoalesceBatchesRetrySuite
 
   def getHostIter(
       injectRetry: Int = 0,
-      goal: CoalesceSizeGoal = TargetSize(1024)): Iterator[ColumnarBatch] = {
+      injectSplitAndRetry: Int = 0,
+      goal: CoalesceSizeGoal = TargetSize(1024),
+      batches: Seq[ColumnarBatch] = buildHostBatchesToCoalesce()): Iterator[ColumnarBatch] = {
     new InjectableHostToGpuCoalesceIterator(
-      buildHostBatchesToCoalesce(),
+      batches,
       goal = goal,
-      injectRetry)
+      injectRetry = injectRetry,
+      injectSplitAndRetry = injectSplitAndRetry)
   }
 
   test("coalesce gpu batches without failures") {
@@ -131,6 +134,52 @@ class GpuCoalesceBatchesRetrySuite
       verify(x, times(0)).close()
     }
     allBatches.foreach(_.close())
+  }
+
+  test("coalesce host batches splits in half with GpuSplitAndRetryOOM") {
+    val iter = getHostIter(injectSplitAndRetry = 1)
+    withResource(iter.next()) { coalesced =>
+      assertResult(5)(coalesced.numRows())
+      assertResult(false)(GpuColumnVector.isTaggedAsFinalBatch(coalesced))
+    }
+    withResource(iter.next()) { coalesced =>
+      assertResult(5)(coalesced.numRows())
+      assertResult(true)(GpuColumnVector.isTaggedAsFinalBatch(coalesced))
+    }
+    assertResult(false)(iter.hasNext)
+    val allBatches = iter.asInstanceOf[CoalesceIteratorMocks].getBatches()
+    assertResult(10)(allBatches.length)
+    allBatches.foreach { x =>
+      verify(x, times(0)).close()
+    }
+    allBatches.foreach(_.close())
+  }
+
+  test("coalesce host batches splits in quarters with GpuSplitAndRetryOOM") {
+    val iter = getHostIter(injectSplitAndRetry = 2)
+    withResource(iter.next()) { coalesced =>
+      assertResult(2)(coalesced.numRows())
+      assertResult(false)(GpuColumnVector.isTaggedAsFinalBatch(coalesced))
+    }
+    withResource(iter.next()) { coalesced =>
+      assertResult(3)(coalesced.numRows())
+      assertResult(false)(GpuColumnVector.isTaggedAsFinalBatch(coalesced))
+    }
+    withResource(iter.next()) { coalesced =>
+      assertResult(5)(coalesced.numRows())
+      assertResult(true)(GpuColumnVector.isTaggedAsFinalBatch(coalesced))
+    }
+    assertResult(false)(iter.hasNext)
+    iter.asInstanceOf[CoalesceIteratorMocks].getBatches().foreach(_.close())
+  }
+
+  test("coalesce host batches fails with OOM if single row cannot split") {
+    val singleRowBatch = buildHostBatchesToCoalesce(numBatches = 1)
+    val iter = getHostIter(injectSplitAndRetry = 1, batches = singleRowBatch)
+    assertThrows[GpuSplitAndRetryOOM] {
+      iter.next()
+    }
+    singleRowBatch.foreach(_.close())
   }
 
   test("coalesce gpu batches splits in half with GpuSplitAndRetryOOM") {
@@ -265,7 +314,8 @@ class GpuCoalesceBatchesRetrySuite
   class InjectableHostToGpuCoalesceIterator(
       batchesToConcat: Seq[ColumnarBatch],
       goal: CoalesceSizeGoal,
-      injectRetry: Int = 0)
+      injectRetry: Int = 0,
+      injectSplitAndRetry: Int = 0)
     extends HostToGpuCoalesceIterator(
       batchesToConcat.iterator,
       goal,
@@ -285,7 +335,7 @@ class GpuCoalesceBatchesRetrySuite
 
     override def populateCandidateBatches(): Boolean = {
       val lastBatchTag = super.populateCandidateBatches()
-      injectError(injectRetry, injectSplitAndRetry = 0)
+      injectError(injectRetry, injectSplitAndRetry)
       lastBatchTag
     }
 
