@@ -42,7 +42,8 @@ class DatabricksGateTest(unittest.TestCase):
         self.now = 0
         self.waits = []
         self.addCleanup(patch.stopall)
-        patch.dict(os.environ, GITHUB_SHA=self.sha).start()
+        # Mock result links must never be written to the real runner's job summary.
+        patch.dict(os.environ, {"GITHUB_SHA": self.sha}, clear=True).start()
         patch.object(db_result, "api", side_effect=self.get).start()
         patch.object(db_result, "confirm").start()
         patch.object(db_result.time, "monotonic", side_effect=lambda: self.now).start()
