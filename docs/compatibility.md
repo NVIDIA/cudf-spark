@@ -466,6 +466,16 @@ For decimal targets, decimal payloads use Spark's HALF_UP rounding and return SQ
 final target overflow. Other source representations, including integer, string, boolean, and
 floating-point values, are converted by Spark through the CPU bridge.
 
+For timestamp targets, values stored as Variant timestamps stay on the GPU. `parse_json` stores
+timestamps as strings; these are converted on the GPU with the plugin's string to timestamp cast in
+the session time zone, which matches Spark's `try_variant_get` for the formats Spark reads. They
+use the bridge when `spark.rapids.sql.castStringToTimestamp.enabled` is false, or when the GPU cast
+does not support the session time zone, such as a fixed offset that is not a whole number of hours
+(`+05:30`) or a zone id that Java does not parse (`+8:00`). Booleans, objects, arrays and UUIDs are
+null, as in Spark. Values stored as TIMESTAMP_NTZ or DATE, which Spark shifts by the session time
+zone, numbers, which Spark reads as seconds, binaries, nanosecond timestamps and TIME values use
+the bridge.
+
 SQL-null parents stay on the GPU for every target, and missing paths and encoded Variant
 nulls do for every target except decimal. For decimal targets, a missing path or encoded
 Variant null uses the bridge, so that malformed object field ids raise Spark's error.
