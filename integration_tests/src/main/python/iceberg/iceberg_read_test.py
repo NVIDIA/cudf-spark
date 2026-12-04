@@ -1475,6 +1475,3 @@ def test_iceberg_parquet_split_footer_read(spark_tmp_table_factory, reader_type)
                 f"SELECT id, payload, _file, _pos FROM {table_name} "
                 "WHERE payload = '2' AND id > 100"),
             conf=conf)
-
-
-
