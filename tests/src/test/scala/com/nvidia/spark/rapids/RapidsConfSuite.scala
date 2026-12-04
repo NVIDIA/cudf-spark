@@ -20,7 +20,24 @@ import java.io.ByteArrayOutputStream
 
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.sql.internal.SQLConf
+
 class RapidsConfSuite extends AnyFunSuite {
+
+  for (strategy <- Seq("INNER_SORT_WITH_POST", "inner_sort_with_post", "Inner_Sort_With_Post")) {
+    test(s"join strategy $strategy aliases INNER_HASH_WITH_POST") {
+      val key = RapidsConf.JOIN_STRATEGY.key
+      val targetSize = 1024L
+      val expected = new RapidsConf(Map(key -> "INNER_HASH_WITH_POST"))
+        .getJoinOptions(targetSize)
+
+      assert(new RapidsConf(Map(key -> strategy)).getJoinOptions(targetSize) == expected)
+
+      val sqlConf = new SQLConf()
+      sqlConf.setConfString(key, strategy)
+      assert(RapidsConf.getJoinOptions(sqlConf, targetSize) == expected)
+    }
+  }
 
   test("config version metadata is included in table help") {
     var registered: Option[ConfEntry[_]] = None

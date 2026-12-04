@@ -569,12 +569,16 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
       "AUTO (default) - automatically determine the best join strategy using heuristics; " +
       "INNER_HASH_WITH_POST - use inner hash join with post-processing to convert to other " +
       "join types and apply join filtering; " +
-      "INNER_SORT_WITH_POST - use inner sort-merge join with post-processing, falls back to " +
-      "INNER_HASH_WITH_POST for ARRAY/STRUCT key types; " +
+      "INNER_SORT_WITH_POST - alias for INNER_HASH_WITH_POST; " +
       "HASH_ONLY - use traditional hash join only.")
     .internal()
     .stringConf
-    .transform(_.toUpperCase(java.util.Locale.ROOT))
+    .transform { value =>
+      value.toUpperCase(java.util.Locale.ROOT) match {
+        case "INNER_SORT_WITH_POST" => JoinStrategy.INNER_HASH_WITH_POST.toString
+        case other => other
+      }
+    }
     .checkValues(JoinStrategy.values.map(_.toString))
     .createWithDefault(JoinStrategy.AUTO.toString)
 
