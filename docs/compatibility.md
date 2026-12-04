@@ -180,17 +180,24 @@ will produce a different result compared to the plugin.
 
 ## CSV Reading
 
-Spark allows for stripping leading and trailing white space using various options that are off by
-default. For supported `CORRECTED` date formats, whitespace handling follows Spark as described
-below. The plugin strips leading and trailing space for other non-string values.
+Spark allows stripping leading and trailing white space using `ignoreLeadingWhiteSpace` and
+`ignoreTrailingWhiteSpace` (both `false` by default), reading multi-line records with
+`multiLine=true`, and configuring `unescapedQuoteHandling` (default `STOP_AT_DELIMITER`).
+CSV scans fall back to the CPU when `ignoreLeadingWhiteSpace=true`,
+`ignoreTrailingWhiteSpace=true`, `multiLine=true`, or `unescapedQuoteHandling` is set to a
+non-default value.
+
+With the default whitespace options (`false`), string, integer, boolean, decimal, and supported
+`CORRECTED` date columns do not strip leading or trailing whitespace, matching Spark.
 
 There are also discrepancies/issues with specific types that are detailed below.
 
 ### CSV Strings
 Writing strings to a CSV file in general for Spark can be problematic unless you can ensure that
-your data does not have any line deliminator in it. The GPU accelerated CSV parser handles quoted
-line deliminators similar to `multiLine` mode.  But there are still a number of issues surrounding
-it and they should be avoided.
+your data does not have any line deliminator in it. When `multiLine=false` (the default), the GPU
+accelerated CSV parser may still keep quoted fields open across newlines on malformed input
+(tracked in [issue 130](https://github.com/NVIDIA/cudf-spark/issues/130)). Explicit
+`multiLine=true` reads fall back to the CPU.
 
 Escaped quote characters `'\"'` are not supported well as described by this
 [issue](https://github.com/NVIDIA/cudf-spark/issues/129).
@@ -223,9 +230,9 @@ absent or is one of the following:
 
 The scan falls back to the CPU for these dates when:
 
-- `ignoreLeadingWhiteSpace` or `ignoreTrailingWhiteSpace` is `true`. Spark trims only unquoted
-  fields, and the GPU parser cannot preserve that distinction.
 - On Databricks, the format detected for a date column is not in the list above.
+  (`ignoreLeadingWhiteSpace=true` and `ignoreTrailingWhiteSpace=true` also fall back to the CPU
+  for all CSV scans.)
 
 With `EXCEPTION` (the default before Spark 4.0), date parsing supports only the following formats.
 `LEGACY` falls back to the CPU.
