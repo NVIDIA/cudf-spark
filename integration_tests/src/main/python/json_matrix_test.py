@@ -289,10 +289,13 @@ def test_from_json_allow_numeric_leading_zeros_on(std_input_path):
         lambda spark : read_json_as_text(spark, std_input_path + '/' + WITH_NUMERIC_LEAD_ZEROS_FILE, "json").select(f.col('json'), f.from_json(f.col('json'), schema, {"allowNumericLeadingZeros": "true"})),
         conf =_enable_json_to_structs_conf)
 
+_FROM_JSON_MAP_RAW_STRING_REASON = (
+    "GPU from_json to MAP<STRING,STRING> keeps each value as raw JSON text while the CPU "
+    "normalizes it; exposed once assert_equal compared dicts, "
+    "https://github.com/NVIDIA/cudf-spark/issues/15240")
+
 _FROM_JSON_MAP_RAW_STRING_XFAIL = pytest.mark.xfail(
-    reason="GPU from_json to MAP<STRING,STRING> keeps each value as raw JSON text while the CPU "
-           "normalizes it; exposed once assert_equal compared dicts, https://github.com/NVIDIA/cudf-spark/issues/17282",
-    strict=False)
+    reason=_FROM_JSON_MAP_RAW_STRING_REASON, strict=False)
 
 
 @allow_non_gpu(TEXT_INPUT_EXEC, *non_utc_allow) # https://github.com/NVIDIA/spark-rapids/issues/10453
@@ -730,7 +733,14 @@ COMMON_SCAN_TEST_FILES = COMMON_TEST_FILES + [
     "scan_emtpy_lines.json"]
 
 
-@pytest.mark.parametrize('input_file', [
+# These inputs are fixed files, so which ones match the CPU is deterministic. Only the inputs that
+# differ are expected to fail (strictly), so the passing ones stay guarded.
+_FROM_JSON_MAP_STRING_STRING_PASSING = {
+    "int_formatted_strings.json", "float_formatted_strings.json", "sci_formatted_strings.json",
+    "decimal_locale_formatted_strings.json", "bad_whitespace.json",
+    "timestamp_formatted_strings.json", "timestamp_tz_formatted_strings.json"}
+
+_FROM_JSON_MAP_STRING_STRING_FILES = [
     "int_formatted.json",
     "float_formatted.json",
     "sci_formatted.json",
@@ -749,9 +759,13 @@ COMMON_SCAN_TEST_FILES = COMMON_TEST_FILES + [
     "repeated_columns.json", # This works for maps, but not others.
     "mixed_objects.json",
     "timestamp_formatted_strings.json",
-    "timestamp_tz_formatted_strings.json"])
+    "timestamp_tz_formatted_strings.json"]
+
+@pytest.mark.parametrize('input_file', [
+    f if f in _FROM_JSON_MAP_STRING_STRING_PASSING
+    else pytest.param(f, marks=pytest.mark.xfail(reason=_FROM_JSON_MAP_RAW_STRING_REASON, strict=True))
+    for f in _FROM_JSON_MAP_STRING_STRING_FILES])
 @allow_non_gpu(TEXT_INPUT_EXEC, *non_utc_allow) # https://github.com/NVIDIA/spark-rapids/issues/10453
-@_FROM_JSON_MAP_RAW_STRING_XFAIL
 def test_from_json_map_string_string(std_input_path, input_file):
     schema = MapType(StringType(), StringType())
     assert_gpu_and_cpu_are_equal_collect(

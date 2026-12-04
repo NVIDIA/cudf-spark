@@ -24,7 +24,7 @@ from pyspark.sql.types import *
 from string_test import mk_str_gen
 import pyspark.sql.functions as f
 import pyspark.sql.utils
-from spark_session import with_cpu_session, with_gpu_session, is_before_spark_334, is_before_spark_342, is_before_spark_340, is_before_spark_400, is_databricks173_or_later, is_spark_350, is_spark_400_or_later, is_spark_40x, is_spark_41x, spark_version_tuple
+from spark_session import with_cpu_session, with_gpu_session, is_before_spark_334, is_before_spark_342, is_before_spark_340, is_databricks173_or_later, is_spark_350, is_spark_400_or_later, is_spark_40x, is_spark_41x, spark_version_tuple
 from conftest import get_datagen_seed
 from marks import allow_non_gpu
 
@@ -99,14 +99,11 @@ def test_concat_string():
                 f.concat(f.lit(''), f.col('b')),
                 f.concat(f.col('a'), f.lit(''))))
 
-@pytest.mark.parametrize('data_gen', map_gens_sample + decimal_64_map_gens + decimal_128_map_gens, ids=idfn)
-def test_map_concat(data_gen, request):
-    if is_before_spark_400() and isinstance(data_gen.data_type.keyType, (FloatType, DoubleType)):
-        request.applymarker(pytest.mark.xfail(
-            reason="Before Spark 4.0 the CPU keeps -0.0 and 0.0 as distinct map keys while the GPU treats them "
-                   "as one; exposed once assert_equal compared dicts, "
-                   "https://github.com/NVIDIA/cudf-spark/issues/17018",
-            strict=False))
+map_concat_gens = maps_without_neg_zero_keys_before_spark_400(
+    map_gens_sample + decimal_64_map_gens + decimal_128_map_gens)
+
+@pytest.mark.parametrize('data_gen', map_concat_gens, ids=idfn)
+def test_map_concat(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: three_col_df(spark, data_gen, data_gen, data_gen
                                    ).selectExpr('map_concat()',
@@ -116,7 +113,7 @@ def test_map_concat(data_gen, request):
         {"spark.sql.mapKeyDedupPolicy": "LAST_WIN"}
     )
 
-@pytest.mark.parametrize('data_gen', map_gens_sample + decimal_64_map_gens + decimal_128_map_gens, ids=idfn)
+@pytest.mark.parametrize('data_gen', map_concat_gens, ids=idfn)
 def test_map_concat_with_lit(data_gen):
     lit_col1 = with_cpu_session(lambda spark: f.lit(gen_scalar(data_gen))).cast(data_gen.data_type)
     lit_col2 = with_cpu_session(lambda spark: f.lit(gen_scalar(data_gen))).cast(data_gen.data_type)

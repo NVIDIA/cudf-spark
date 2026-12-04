@@ -852,10 +852,26 @@ def test_sql_map_scalars(query):
             lambda spark: spark.sql('SELECT {}'.format(query)))
 
 
+# MapZipWith is disabled by default because of https://github.com/NVIDIA/cudf-spark/issues/17281
+# (values attached to the wrong keys). Enable it so these tests keep exercising the GPU
+# implementation until the bug is fixed.
+_MAP_ZIP_WITH_CONF = {'spark.rapids.sql.expression.MapZipWith': 'true'}
+
 _MAP_ZIP_WITH_XFAIL = pytest.mark.xfail(
     reason="GPU map_zip_with returns values attached to the wrong keys; exposed once assert_equal compared dicts, "
            "https://github.com/NVIDIA/cudf-spark/issues/17281",
     strict=False)
+
+
+@allow_non_gpu('ProjectExec')
+def test_map_zip_with_disabled_by_default():
+    # The CPU bridge would otherwise evaluate the disabled expression inside a GPU project.
+    assert_gpu_fallback_collect(
+        lambda spark: two_col_df(spark, MapGen(IntegerGen(False), IntegerGen()),
+                                 MapGen(IntegerGen(False), IntegerGen())).selectExpr(
+            'map_zip_with(a, b, (key, value1, value2) -> value1) as ident1'),
+        'ProjectExec',
+        conf={'spark.rapids.sql.expression.cpuBridge.enabled': 'false'})
 
 
 @pytest.mark.parametrize('data_gen', map_gens_sample + maps_with_binary_value \
@@ -893,7 +909,8 @@ def test_map_zip_with(data_gen):
     # ANSI mode is disabled since this test verifies the behaviour of map_zip_with and the evaluation of the associated lambda. 
     # Exceptions during overflow conditions are tested in the arithmetic-ops tests.
     # Not using @disable_ansi_mode because of https://github.com/NVIDIA/spark-rapids/issues/13214.  Using explicit setting instead.
-    assert_gpu_and_cpu_are_equal_collect(do_it, conf={'spark.sql.ansi.enabled': False})
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it, conf=copy_and_update(_MAP_ZIP_WITH_CONF, {'spark.sql.ansi.enabled': False}))
 
 
 @pytest.mark.parametrize('data_gen', [
@@ -915,7 +932,8 @@ def test_map_zip_with_decimal_non_identity(data_gen):
             'map_zip_with(a, b, (key, value1, value2) -> 1) as one',
             'map_zip_with(a, b, (key, value1, value2) -> key) as indexed')
 
-    assert_gpu_and_cpu_are_equal_collect(do_it, conf={'spark.sql.ansi.enabled': False})
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it, conf=copy_and_update(_MAP_ZIP_WITH_CONF, {'spark.sql.ansi.enabled': False}))
 
 
 @pytest.mark.parametrize('data_gen', [
@@ -934,7 +952,8 @@ def test_map_zip_with_decimal_identity(data_gen):
             'map_zip_with(a, b, (key, value1, value2) -> value1) as ident1',
             'map_zip_with(a, b, (key, value1, value2) -> value2) as ident2')
 
-    assert_gpu_and_cpu_are_equal_collect(do_it, conf={'spark.sql.ansi.enabled': False})
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it, conf=copy_and_update(_MAP_ZIP_WITH_CONF, {'spark.sql.ansi.enabled': False}))
 
 @pytest.mark.parametrize('data_gen', [MapGen(IntegerGen(False, min_val=-5, max_val=5), ArrayGen(int_gen, max_length=5), min_length=7)], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
@@ -946,7 +965,7 @@ def test_map_zip_with_lambda(data_gen):
         b_gen = MapGen(IntegerGen(False), IntegerGen())
         df = two_col_df(spark, data_gen, b_gen)
         return df.selectExpr(columns)
-    assert_gpu_and_cpu_are_equal_collect(do_it)
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=_MAP_ZIP_WITH_CONF)
 
 @pytest.mark.parametrize('data_gen', [MapGen(IntegerGen(False, min_val=-15, max_val=-5), IntegerGen(), min_length=7)], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
@@ -957,7 +976,7 @@ def test_map_zip_with_bind(data_gen):
                     'map_zip_with(a, b, (k, v1, v2) -> (v1 | v2) & c) as bindtest',]
         df = three_col_df(spark, data_gen, data_gen, int_gen)
         return df.selectExpr(columns)
-    assert_gpu_and_cpu_are_equal_collect(do_it)
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=_MAP_ZIP_WITH_CONF)
 
 @pytest.mark.parametrize('data_gen', [MapGen(IntegerGen(False, min_val=5, max_val=15), IntegerGen(), min_length=7)], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
@@ -972,7 +991,8 @@ def test_map_zip_with_mismatch_keys(data_gen):
     # ANSI mode is disabled since this test verifies the behaviour of map_zip_with and the evaluation of the associated lambda. 
     # Exceptions during overflow conditions are tested in the arithmetic-ops tests.
     # Not using @disable_ansi_mode because of https://github.com/NVIDIA/spark-rapids/issues/13214.  Using explicit setting instead.
-    assert_gpu_and_cpu_are_equal_collect(do_it, conf={'spark.sql.ansi.enabled': False})
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it, conf=copy_and_update(_MAP_ZIP_WITH_CONF, {'spark.sql.ansi.enabled': False}))
 
 @pytest.mark.parametrize('data_gen', map_gens_sample + maps_with_binary_value, ids=idfn)
 @allow_non_gpu(*non_utc_allow)

@@ -15,7 +15,9 @@
 import pytest
 
 import asserts
-from asserts import assert_equal, collect_plan_nodes
+from pyspark.sql import Row
+
+from asserts import assert_equal, assert_equal_with_local_sort, collect_plan_nodes
 from spark_session import with_cpu_session, with_gpu_session
 
 
@@ -158,6 +160,33 @@ def test_assert_equal_map_mismatch_raises_assertion_error(cpu, gpu):
     # Guards against the dict branch becoming a no-op again (it once compared None to None).
     with pytest.raises(AssertionError):
         assert_equal(cpu, gpu)
+
+
+def test_assert_equal_nested_map_and_nan_key():
+    nan = float('nan')
+    # Nested map values and NaN keys go through the _RowCmp ordering the dict branch relies on.
+    assert_equal({'x': {2: 'b', 1: 'a'}, 'y': {}}, {'y': {}, 'x': {1: 'a', 2: 'b'}})
+    assert_equal({nan: 1, 1.0: 2, -1.0: 3}, {-1.0: 3, 1.0: 2, float('nan'): 1})
+
+
+@pytest.mark.parametrize('cpu,gpu', [
+    ({'x': {1: 'a', 2: 'b'}}, {'x': {1: 'a', 2: 'c'}}),       # nested value differs
+    ({'x': {1: 'a', 2: 'b'}}, {'x': {1: 'a'}}),               # nested entry missing
+    ({float('nan'): 1, 1.0: 2}, {float('nan'): 9, 1.0: 2}),   # value under a NaN key differs
+    ({float('nan'): 1}, {1.0: 1}),                            # NaN key vs. regular key
+], ids=['nested_value', 'nested_missing_entry', 'nan_key_value', 'nan_key_vs_regular'])
+def test_assert_equal_nested_map_and_nan_key_mismatch_raises_assertion_error(cpu, gpu):
+    with pytest.raises(AssertionError):
+        assert_equal(cpu, gpu)
+
+
+def test_assert_equal_with_local_sort_handles_nan_rows():
+    # The cudf UDF tests rely on this to compare unordered results that contain NaN.
+    cpu = [Row(id=2, v=float('nan')), Row(id=1, v=float('nan'))]
+    gpu = [Row(id=1, v=float('nan')), Row(id=2, v=float('nan'))]
+    assert_equal_with_local_sort(cpu, gpu)
+    with pytest.raises(AssertionError):
+        assert_equal_with_local_sort([Row(id=1, v=1.0)], [Row(id=1, v=2.0)])
 
 
 @pytest.mark.parametrize('deduplicate', [False, True])

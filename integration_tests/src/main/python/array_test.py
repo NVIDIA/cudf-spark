@@ -44,46 +44,18 @@ array_item_test_gens = array_gens_sample + [array_all_null_gen,
     ArrayGen(BinaryGen(max_length=10), max_length=10)]
 
 
-# Need these for set-based operations
-# See https://issues.apache.org/jira/browse/SPARK-39845
-_non_neg_zero_float_special_cases = [
-    FLOAT_MIN,
-    FLOAT_MAX,
-    -1.0,
-    1.0,
-    0.0,
-    float('inf'),
-    float('-inf'),
-    float('nan'),
-    NEG_FLOAT_NAN_MAX_VALUE
-]
-
-_non_neg_zero_double_special_cases = [
-    DoubleGen.make_from(1, DOUBLE_MAX_EXP, DOUBLE_MAX_FRACTION),
-    DoubleGen.make_from(0, DOUBLE_MAX_EXP, DOUBLE_MAX_FRACTION),
-    DoubleGen.make_from(1, DOUBLE_MIN_EXP, DOUBLE_MAX_FRACTION),
-    DoubleGen.make_from(0, DOUBLE_MIN_EXP, DOUBLE_MAX_FRACTION),
-    -1.0,
-    1.0,
-    0.0,
-    float('inf'),
-    float('-inf'),
-    float('nan'),
-    NEG_DOUBLE_NAN_MAX_VALUE
-]
-
 no_neg_zero_all_basic_gens = [byte_gen, short_gen, int_gen, long_gen,
         # -0.0 cannot work because of -0.0 == 0.0 in cudf for distinct
         # but nans and other default special cases do work
-        FloatGen(special_cases=_non_neg_zero_float_special_cases), 
-        DoubleGen(special_cases=_non_neg_zero_double_special_cases),
+        FloatGen(special_cases=non_neg_zero_float_special_cases), 
+        DoubleGen(special_cases=non_neg_zero_double_special_cases),
         string_gen, boolean_gen, date_gen, timestamp_gen]
 
 no_neg_zero_all_basic_gens_no_nulls = [StringGen(nullable=False), ByteGen(nullable=False),
         ShortGen(nullable=False), IntegerGen(nullable=False), LongGen(nullable=False),
         BooleanGen(nullable=False), DateGen(nullable=False), TimestampGen(nullable=False),
-        FloatGen(special_cases=_non_neg_zero_float_special_cases, nullable=False),
-        DoubleGen(special_cases=_non_neg_zero_double_special_cases, nullable=False)]
+        FloatGen(special_cases=non_neg_zero_float_special_cases, nullable=False),
+        DoubleGen(special_cases=non_neg_zero_double_special_cases, nullable=False)]
 
 decimal_gens_no_nulls = [DecimalGen(precision=7, scale=3, nullable=False),
         DecimalGen(precision=12, scale=2, nullable=False),
@@ -1185,8 +1157,8 @@ def test_array_remove_scalar(data_gen):
 
 @pytest.mark.parametrize('data_gen', [ByteGen(special_cases=[5]), ShortGen(special_cases=[5]),
                                       IntegerGen(special_cases=[5]), LongGen(special_cases=[5]),
-                                      FloatGen(special_cases=_non_neg_zero_float_special_cases + [-0.0]),
-                                      DoubleGen(special_cases=_non_neg_zero_double_special_cases + [-0.0]),
+                                      FloatGen(special_cases=non_neg_zero_float_special_cases + [-0.0]),
+                                      DoubleGen(special_cases=non_neg_zero_double_special_cases + [-0.0]),
                                       StringGen(pattern='[0-9]{1,5}'), boolean_gen, date_gen, timestamp_gen,
                                       StructGen([['child0', int_gen], ['child1', string_gen]], nullable=False)] + decimal_gens, ids=idfn)
 def test_array_remove(data_gen):
@@ -1242,9 +1214,12 @@ def test_array_distinct_neg_zero(data_gen):
 
 
 # No NULL keys are allowed
+# Before Spark 4.0 -0.0 and 0.0 are distinct CPU map keys, see non_neg_zero_double_special_cases.
 data_gen = [IntegerGen(nullable=False), StringGen(nullable=False),
             StructGen(nullable=False,children=[('a',IntegerGen())]), DateGen(nullable=False),
-            DoubleGen(nullable=False), TimestampGen(nullable=False)]
+            DoubleGen(special_cases=non_neg_zero_double_special_cases, nullable=False)
+            if is_before_spark_400() else DoubleGen(nullable=False),
+            TimestampGen(nullable=False)]
 
 @pytest.mark.parametrize('data_gen', data_gen, ids=idfn)
 def test_map_from_arrays(data_gen):
