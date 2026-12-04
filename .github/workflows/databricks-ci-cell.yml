@@ -11,6 +11,10 @@ on:
       head-sha: {required: true, type: string}
       merge-sha: {required: true, type: string}
       title-policy: {required: true, type: string}
+    secrets:
+      aws2: {required: true}
+      aws: {required: true}
+      azure3: {required: true}
 
 permissions: {}
 
@@ -60,9 +64,9 @@ jobs:
         timeout-minutes: 320
         env: &db-credentials
           DATABRICKS_PROFILES_JSON: ${{ vars.DATABRICKS_PROFILES_JSON }}
-          DATABRICKS_AWS2_TOKEN: ${{ secrets.DATABRICKS_AWS2_TOKEN }}
-          DATABRICKS_AWS_TOKEN: ${{ secrets.DATABRICKS_AWS_TOKEN }}
-          DATABRICKS_AZURE3_TOKEN: ${{ secrets.DATABRICKS_AZURE3_TOKEN }}
+          aws2: ${{ secrets.aws2 }}
+          aws: ${{ secrets.aws }}
+          azure3: ${{ secrets.azure3 }}
         run: |
           args=()
           if [[ ${EXPECTED_POLICY:2:1} == 1 ]]; then args+=(--reduced); fi

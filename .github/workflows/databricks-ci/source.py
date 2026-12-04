@@ -251,9 +251,14 @@ def main():
             check(any((r["runtime"], r["mode"]) == (os.environ["DB_RUNTIME"], os.environ["DB_MODE"]) for r in rows),
                   "Databricks cell is not selected for this merge")
         else:
+            # Standalone workers use this module from a sparse checkout without the DB planner.
+            sys.path.insert(0, str(HERE))
+            from profiles import secret_names
+
             check(len(rows) <= MAX_LANES, f"GPU CI selected {len(rows)} lanes; at most {MAX_LANES} fit on one job receipt page")
             check(len({r["group"] for r in rows}) == len(rows), "Duplicate GPU CI lane groups")
             outputs.update(matrix=json.dumps({"include": rows}, separators=(",", ":")),
+                           profile_keys=json.dumps(secret_names(), separators=(",", ":")),
                            selection_attempt=os.environ["GITHUB_RUN_ATTEMPT"])
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         for name, value in outputs.items():
