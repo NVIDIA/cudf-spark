@@ -94,9 +94,7 @@ scheme.
 1. When the driver plans a scan or prepares a write, it captures the session settings in
    `FileIOConfig` and eagerly validates both the top-level custom class and any configured
    per-scheme custom classes, public/concrete modifiers, `Map` constructor signatures, and
-   scheme-key casings. For writes, driver validation also checks that the implementation selected
-   for the target path overrides `newOutputFile` before static overwrite deletes existing output.
-   Later session changes apply to newly planned operations.
+   scheme-key casings. Later session changes apply to newly planned operations.
 2. Parquet and ORC reader factories and write jobs broadcast `FileIOConfig` (registered in
    `GpuKryoRegistrator` for `spark.kryo.registrationRequired=true`), and construct their
    `RapidsFileIO` lazily once per task on executors rather than serializing a driver-side instance;
