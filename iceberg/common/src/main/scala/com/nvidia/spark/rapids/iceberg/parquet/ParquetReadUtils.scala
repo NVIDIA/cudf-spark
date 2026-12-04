@@ -16,21 +16,20 @@
 
 package com.nvidia.spark.rapids.iceberg.parquet
 
-import java.util.{Collections, List => JList}
-import java.util.function.{BiPredicate, Function => JFunction, IntPredicate}
+import java.util.Collections
+import java.util.function.IntPredicate
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.rapids.{GpuMetric, NoopMetric}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.GpuMetric
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.iceberg.Schema
 import org.apache.iceberg.expressions.{Binder, Expression}
 import org.apache.iceberg.parquet.{ParquetBloomRowGroupFilter, ParquetDictionaryRowGroupFilter, ParquetMetricsRowGroupFilter, ParquetSchemaUtil}
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.{BloomFilterReader, ParquetFileReader}
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.BlockMetaData
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType
 
 /** Compatibility implementations used by Iceberg shims before 1.12. */
@@ -49,19 +48,6 @@ object ParquetReadUtils {
 
   def rowGroupFilter(
       reader: ParquetFileReader,
-      requiredSchema: Schema,
-      fileSchema: MessageType,
-      filter: Expression,
-      caseSensitive: Boolean,
-      dictFilterTime: GpuMetric): IntPredicate = {
-    rowGroupFilter(reader.getRowGroups, requiredSchema, fileSchema, filter, caseSensitive,
-      dictFilterTime, NoopMetric, (block, dictionary) =>
-        dictionary.shouldRead(fileSchema, block, reader.getDictionaryReader(block)),
-      block => reader.getBloomFilterDataReader(block))
-  }
-
-  def rowGroupFilter(
-      reader: ParquetFileReader,
       inputFile: IcebergInputFile,
       options: ParquetReadOptions,
       requiredSchema: Schema,
@@ -71,26 +57,6 @@ object ParquetReadUtils {
       dictFilterTime: GpuMetric,
       bloomFilterTime: GpuMetric,
       bloomLoadTime: GpuMetric): IntPredicate = {
-    val dictionaries = GpuParquetDictionaryPageReadStore.factory(inputFile, options)
-    rowGroupFilter(reader.getRowGroups, requiredSchema, fileSchema, filter, caseSensitive,
-      dictFilterTime, bloomFilterTime, (block, dictionary) => {
-        withResource(dictionaries.apply(block)) { store =>
-          dictionary.shouldRead(fileSchema, block, store)
-        }
-      }, GpuParquetBloomFilterReader.factory(inputFile, bloomLoadTime))
-  }
-
-  // Dictionary callbacks own the store lifetime for each row group.
-  def rowGroupFilter(
-      blocks: JList[BlockMetaData],
-      requiredSchema: Schema,
-      fileSchema: MessageType,
-      filter: Expression,
-      caseSensitive: Boolean,
-      dictFilterTime: GpuMetric,
-      bloomFilterTime: GpuMetric,
-      readDictionary: BiPredicate[BlockMetaData, ParquetDictionaryRowGroupFilter],
-      blooms: JFunction[BlockMetaData, BloomFilterReader]): IntPredicate = {
     // Older filters treat absent columns as null, ignoring initial defaults. Spark must
     // evaluate these residuals after defaults are materialized, so retain every row group.
     if (hasMissingDefaultFilter(fileSchema, requiredSchema, filter, caseSensitive)) {
@@ -99,11 +65,16 @@ object ParquetReadUtils {
       val stats = new ParquetMetricsRowGroupFilter(requiredSchema, filter, caseSensitive)
       val dictionary = new ParquetDictionaryRowGroupFilter(requiredSchema, filter, caseSensitive)
       val bloom = new ParquetBloomRowGroupFilter(requiredSchema, filter, caseSensitive)
+      val dictionaries = GpuParquetDictionaryPageReadStore.factory(inputFile, options)
+      val blooms = GpuParquetBloomFilterReader.factory(inputFile, bloomLoadTime)
+      val blocks = reader.getRowGroups
       val shouldRead: IntPredicate = (index: Int) => {
         val block = blocks.get(index)
         stats.shouldRead(fileSchema, block) &&
           dictFilterTime.ns {
-            readDictionary.test(block, dictionary)
+            withResource(dictionaries.apply(block)) { store =>
+              dictionary.shouldRead(fileSchema, block, store)
+            }
           } &&
           bloomFilterTime.ns {
             bloom.shouldRead(fileSchema, block, blooms.apply(block))
