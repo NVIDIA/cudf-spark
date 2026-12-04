@@ -26,12 +26,14 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
-import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
+import com.nvidia.spark.rapids.fileio.FileIOConfig
+import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import com.nvidia.spark.rapids.shims.GpuFileFormatDataWriterShim
 import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
 import org.apache.hadoop.mapreduce.TaskAttemptContext
 
 import org.apache.spark.TaskOutputFileAlreadyExistException
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.sql.catalyst.InternalRow
@@ -1144,6 +1146,7 @@ case class GpuWriterBucketSpec(
 class GpuWriteJobDescription(
     val uuid: String, // prevent collision between different (appending) write jobs
     val serializableHadoopConf: SerializableConfiguration,
+    val broadcastedFileIOConfig: Broadcast[FileIOConfig],
     val outputWriterFactory: ColumnarOutputWriterFactory,
     val allColumns: Seq[Attribute],
     val dataColumns: Seq[Attribute],
@@ -1157,7 +1160,9 @@ class GpuWriteJobDescription(
     val concurrentWriterPartitionFlushSize: Long)
   extends Serializable {
 
-  lazy val fileIO: HadoopFileIO = new HadoopFileIO(serializableHadoopConf.value)
+  @transient lazy val fileIO: RapidsFileIO =
+    BroadcastedFileIO.registerForTaskCleanup(
+      broadcastedFileIOConfig.value.load(serializableHadoopConf.value))
 
   assert(AttributeSet(allColumns) == AttributeSet(partitionColumns ++ dataColumns),
     s"""

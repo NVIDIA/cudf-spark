@@ -22,6 +22,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
 
 import ai.rapids.cudf.Cuda
+import com.nvidia.spark.rapids.fileio.FileIOConfig
 import com.nvidia.spark.rapids.jni.RmmSpark.OomInjectionType
 import com.nvidia.spark.rapids.lore.{LoreId, OutputLoreId}
 
@@ -29,7 +30,7 @@ import org.apache.spark.SparkConf
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPrivateUtil
-import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy}
+import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy, TrampolineUtil}
 
 object RapidsConf extends Logging with RapidsConfEntries {
   object RapidsShuffleManagerMode extends Enumeration {
@@ -339,6 +340,16 @@ object RapidsConf extends Logging with RapidsConfEntries {
     val sizeEstimateThreshold = JOIN_GATHERER_SIZE_ESTIMATE_THRESHOLD.get(conf)
     JoinOptions(strategy, buildSideSelection, targetSize, logCardinality, sizeEstimateThreshold)
   }
+
+  def fileIOConfig(conf: SQLConf): FileIOConfig = {
+    val impl = FILE_IO_IMPL.get(conf)
+    if (impl == FILE_IO_IMPL.defaultValue || impl == "HadoopFileIO") {
+      new FileIOConfig(impl, util.Collections.emptyIterator())
+    } else {
+      new FileIOConfig(impl,
+        TrampolineUtil.getPrefixedSqlConfs(conf, FileIOConfig.PREFIX).iterator.asJava)
+    }
+  }
 }
 
 class RapidsConf(conf: Map[String, String]) extends Logging {
@@ -359,6 +370,9 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
   }
 
   def getStr(key: String): Option[String] = conf.get(key)
+
+  lazy val fileIOConfig: FileIOConfig =
+    new FileIOConfig(get(FILE_IO_IMPL), conf.iterator.asJava)
 
   lazy val rapidsConfMap: util.Map[String, String] = conf.filterKeys(
     _.startsWith("spark.rapids.")).toMap.asJava

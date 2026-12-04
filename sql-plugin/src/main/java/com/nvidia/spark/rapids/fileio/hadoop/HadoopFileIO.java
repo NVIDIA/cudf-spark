@@ -19,10 +19,9 @@ package com.nvidia.spark.rapids.fileio.hadoop;
 import com.nvidia.spark.rapids.fileio.RapidsInputFiles;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
-import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
+import org.apache.spark.sql.rapids.GpuTaskMetrics;
 import org.apache.spark.util.SerializableConfiguration;
 
 import java.io.IOException;
@@ -46,16 +45,42 @@ public class HadoopFileIO implements RapidsFileIO {
     }
 
     @Override
+    public RapidsInputFile newInputFile(String path, long length) throws IOException {
+        return this.newInputFile(new Path(path), length);
+    }
+
+    @Override
     public RapidsInputFile newInputFile(Path path) throws IOException {
+        return createInputFile(path, -1L);
+    }
+
+    @Override
+    public RapidsInputFile newInputFile(Path path, long length) throws IOException {
+        if (length < 0) {
+            throw new IllegalArgumentException("File length must be non-negative: " + length);
+        }
+        return createInputFile(path, length);
+    }
+
+    private RapidsInputFile createInputFile(Path path, long length) throws IOException {
         String scheme = path.toUri().getScheme();
-        if (scheme != null && scheme.startsWith("s3") && RapidsInputFiles.isS3PerfEnabled()) {
-            return S3InputFile.create(path, hadoopConf.value());
+        if (scheme != null && scheme.startsWith("s3")) {
+            GpuTaskMetrics.get().recordPerfioS3BackendOnce();
+            if (RapidsInputFiles.isS3PerfEnabled()) {
+                return length >= 0
+                        ? S3InputFile.create(path, hadoopConf.value(), length)
+                        : S3InputFile.create(path, hadoopConf.value());
+            }
         }
         if (scheme != null && (scheme.equals("gs") || scheme.equals("gcs")) &&
                 RapidsInputFiles.isGCSPerfEnabled()) {
-            return GCSInputFile.create(path, hadoopConf.value());
+            return length >= 0
+                    ? GCSInputFile.create(path, hadoopConf.value(), length)
+                    : GCSInputFile.create(path, hadoopConf.value());
         }
-        return HadoopInputFile.create(path, hadoopConf.value());
+        return length >= 0
+                ? HadoopInputFile.create(path, hadoopConf.value(), length)
+                : HadoopInputFile.create(path, hadoopConf.value());
     }
 
     @Override
