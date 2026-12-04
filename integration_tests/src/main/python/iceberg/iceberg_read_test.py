@@ -1443,3 +1443,35 @@ def test_iceberg_parquet_dictionary_filter_read(spark_tmp_table_factory, reader_
         assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictFilterTime') > 0
 
 
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@ignore_order(local=True)
+def test_iceberg_parquet_split_footer_read(spark_tmp_table_factory, reader_type):
+    table_name = get_full_table_name(spark_tmp_table_factory)
+
+    def setup(spark):
+        props = _build_tblprops({
+            'write.delete.mode': 'merge-on-read',
+            'write.parquet.row-group-size-bytes': '1024',
+            'write.parquet.page-size-bytes': '512',
+            'write.parquet.page-row-limit': '100',
+            'read.split.target-size': '1024',
+            'read.split.open-file-cost': '0',
+        })
+        props_sql = ', '.join(f"'{key}' = '{value}'" for key, value in props.items())
+        spark.sql(
+            f'CREATE TABLE {table_name} USING ICEBERG TBLPROPERTIES ({props_sql}) AS '
+            'SELECT id, CAST(id % 4 AS STRING) AS payload FROM range(0, 2000, 1, 1)')
+        spark.sql(f'DELETE FROM {table_name} WHERE id % 7 = 0')
+
+    with_cpu_session(setup)
+
+    conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.sql.adaptive.enabled': 'false'}
+
+    for _ in range(2):
+        assert_gpu_and_cpu_are_equal_collect(
+            lambda spark: spark.sql(
+                f"SELECT id, payload, _file, _pos FROM {table_name} "
+                "WHERE payload = '2' AND id > 100"),
+            conf=conf)

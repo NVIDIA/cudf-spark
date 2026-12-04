@@ -23,13 +23,10 @@ import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric
-import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.iceberg.Schema
 import org.apache.iceberg.expressions.{Binder, Expression}
 import org.apache.iceberg.parquet.{ParquetBloomRowGroupFilter, ParquetDictionaryRowGroupFilter, ParquetMetricsRowGroupFilter, ParquetSchemaUtil}
-import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType
 
 /** Compatibility implementations used by Iceberg shims before 1.12. */
@@ -47,9 +44,7 @@ object ParquetReadUtils {
   }
 
   def rowGroupFilter(
-      reader: ParquetFileReader,
-      inputFile: IcebergInputFile,
-      options: ParquetReadOptions,
+      reader: GpuParquetFileReader,
       requiredSchema: Schema,
       fileSchema: MessageType,
       filter: Expression,
@@ -65,8 +60,8 @@ object ParquetReadUtils {
       val stats = new ParquetMetricsRowGroupFilter(requiredSchema, filter, caseSensitive)
       val dictionary = new ParquetDictionaryRowGroupFilter(requiredSchema, filter, caseSensitive)
       val bloom = new ParquetBloomRowGroupFilter(requiredSchema, filter, caseSensitive)
-      val dictionaries = GpuParquetDictionaryPageReadStore.factory(inputFile, options)
-      val blooms = GpuParquetBloomFilterReader.factory(inputFile, bloomLoadTime)
+      val dictionaries = reader.getDictionaryReaders
+      val blooms = reader.getBloomFilterReaders(bloomLoadTime)
       val blocks = reader.getRowGroups
       val shouldRead: IntPredicate = (index: Int) => {
         val block = blocks.get(index)
