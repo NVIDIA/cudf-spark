@@ -210,26 +210,30 @@ class GpuCachedDoublePassWindowIterator(
     }
   }
 
-  // Compute the window operation and cache/update caches as needed.
+  // Start the first pass for a batch. The result of the (possibly split) computation is
+  // consumed one piece at a time by firstPassProcessNext() because every piece has to
+  // update the fixer state, and possibly swap the queues, in order.
   // This method takes ownership of cb
-  def firstPassComputeAndCache(cb: ColumnarBatch): Unit = {
-    val fixers = fixerIndexMap
-    val numRows = cb.numRows()
-
+  def firstPassStart(cb: ColumnarBatch): Unit = {
     val sp = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    firstPassIter = Some(withRetry(sp, splitSpillableInHalfByRows) { sp =>
+      withResource(sp.getColumnarBatch()) { batch =>
+        closeOnExcept(computeBasicWindow(batch)) { basic =>
+          (basic, GpuProjectExec.project(batch, boundPartitionSpec))
+        }
+      }
+    })
+  }
 
-    val (basic, parts) = firstPassIter match {
-      case Some(it) if it.hasNext => it.next()
-      case _ =>
-        firstPassIter = Some(withRetry(sp, splitSpillableInHalfByRows) { sp =>
-          withResource(sp.getColumnarBatch()) { batch =>
-            closeOnExcept(computeBasicWindow(batch)) { basic =>
-              (basic, GpuProjectExec.project(batch, boundPartitionSpec))
-            }
-          }
-        })
-        firstPassIter.get.next()
-    }
+  private def firstPassHasPending: Boolean = firstPassIter.exists(_.hasNext)
+
+  // Compute the window operation for the next piece of the current batch and cache/update
+  // caches as needed.
+  def firstPassProcessNext(): Unit = {
+    val fixers = fixerIndexMap
+    val (basic, parts) = firstPassIter.get.next()
+    // The piece can be smaller than the batch that was passed to firstPassStart if it was split
+    val numRows = parts.numRows()
 
     withResource(basic) { _ =>
       withResource(parts) { _ =>
@@ -290,7 +294,8 @@ class GpuCachedDoublePassWindowIterator(
   }
 
   override def hasNext: Boolean = {
-    if (readyForPostProcessing.nonEmpty || firstPassProcessed.nonEmpty) {
+    if (readyForPostProcessing.nonEmpty || firstPassProcessed.nonEmpty ||
+        firstPassHasPending || postProcessedIter.exists(_.hasNext)) {
       true
     } else {
       cacheBatchIfNeeded()
@@ -327,15 +332,23 @@ class GpuCachedDoublePassWindowIterator(
   private def getReadyForPostProcessing(): SpillableColumnarBatch = {
     while (readyForPostProcessing.isEmpty) {
       // Keep reading and processing data until we have something to output
-      cacheBatchIfNeeded()
-      if (waitingForFirstPass.isEmpty) {
-        lastBatch()
-      } else {
-        val cb = waitingForFirstPass.get
-        waitingForFirstPass = None
+      if (firstPassHasPending) {
+        // A split retry left more pieces of the current batch to process
         NvtxIdWithMetrics(NvtxRegistry.DOUBLE_BATCHED_WINDOW_PRE, opTime) {
-          // firstPassComputeAndCache takes ownership of the batch passed to it
-          firstPassComputeAndCache(cb)
+          firstPassProcessNext()
+        }
+      } else {
+        cacheBatchIfNeeded()
+        if (waitingForFirstPass.isEmpty) {
+          lastBatch()
+        } else {
+          val cb = waitingForFirstPass.get
+          waitingForFirstPass = None
+          NvtxIdWithMetrics(NvtxRegistry.DOUBLE_BATCHED_WINDOW_PRE, opTime) {
+            // firstPassStart takes ownership of the batch passed to it
+            firstPassStart(cb)
+            firstPassProcessNext()
+          }
         }
       }
     }

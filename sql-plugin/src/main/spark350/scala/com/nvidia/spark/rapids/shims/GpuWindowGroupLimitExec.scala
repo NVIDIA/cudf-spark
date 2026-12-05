@@ -250,7 +250,7 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
   extends Iterator[ColumnarBatch]
   with Logging {
 
-  override def hasNext: Boolean = input.hasNext
+  override def hasNext: Boolean = subIterator.exists(_.hasNext) || input.hasNext
 
   // Caches input column schema on first read.
   private var inputTypes: Option[Array[DataType]] = None
