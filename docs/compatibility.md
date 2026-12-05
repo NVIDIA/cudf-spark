@@ -583,10 +583,15 @@ over this the JSON is considered invalid and all values will be returned as null
 the nesting depth goes over the maximum.
 
 Spark 3.5.0 and above have limits on maximum string length 20,000,000 and maximum number length of
-1,000. We do not have the string length limit on the GPU. The number length limit is enforced by
-`from_json` with a map schema, for integer and floating-point tokens alike: a number past the cap
-makes the record a bad record, so the whole row is returned as null, the same as Spark. The digit
-count excludes signs, `.`, `e`/`E`, and leading zeros.
+1,000, tunable through the `maxNumLen` option where supported. We do not have the string length
+limit on the GPU. The `from_json` map schemas (`MAP<STRING,STRING>` and
+`MAP<STRING,ARRAY<STRING>>`) enforce only the fixed default cap of 1,000, for integer and
+floating-point tokens alike: a number past it makes the record a bad record, so the whole row is
+returned as null, the same as Spark with the default `maxNumLen`. An explicit `maxNumLen` other
+than the default runs the `from_json` map path on the CPU, because the GPU has no matching option
+(the option key is matched case-insensitively, as Spark does). JSON Scan and the `from_json`
+struct path do not enforce any number-length cap, so a value the CPU rejects there can be read on
+the GPU. The digit count excludes signs, `.`, `e`/`E`, and leading zeros.
 
 We, like Spark, cannot support an JSON string that is larger than 2 GiB is size.
 
@@ -652,9 +657,10 @@ quotes, floating point numbers are parsed and converted back to strings possibly
 escaped characters are converted back to their simplest form. We try to support this on the GPU as well. Single quotes
 will be converted to double quotes. Only `get_json_object`, `json_tuple`, and the `from_json` map
 value/element path (`MAP<STRING,STRING>` and `MAP<STRING,ARRAY<STRING>>` schemas, see the
-`from_json` Function section below) attempt to normalize floating point numbers. The same
-`from_json` path is the only GPU implementation that normalizes escape characters; general JSON
-Scan still does not.
+`from_json` Function section below) attempt to normalize floating point numbers. The `from_json`
+map path also normalizes escape characters for top-level keys and leaf string values; nested
+values can diverge as described in the `from_json` Function section below, and the `from_json`
+struct path and general JSON Scan still do not normalize escape characters.
 
 ### `from_json` Function
 
@@ -672,13 +678,22 @@ values/elements are unescaped (escape sequences resolved to the characters they 
 objects and nested arrays are re-serialized compactly the way Spark re-serializes them, numbers
 are re-rendered canonically (`007` -> `7` with `allowNumericLeadingZeros`, `1.00000` -> `1.0`,
 `1e2` -> `100.0`), and non-numeric numbers are quoted (`NaN` -> `"NaN"`, `Infinity` ->
-`"Infinity"` with `allowNonNumericNumbers`). Two caveats are known. Invalid UTF-8 input is out of
+`"Infinity"` with `allowNonNumericNumbers`). Four caveats are known. Invalid UTF-8 input is out of
 scope: Spark decodes input through an `InputStreamReader`, which replaces invalid byte sequences
-with U+FFFD, while the GPU copies the raw bytes through unchanged. Floating-point parse fidelity
-matches the `get_json_object` path: numbers are parsed with a fast integer mantissa plus
+with U+FFFD, while the GPU copies the raw bytes through unchanged. Floating-point parity is
+approximate in both parsing and rendering: numbers are parsed with a fast integer mantissa plus
 power-of-ten exponent scan that is not correctly rounded once the mantissa exceeds 2^53, so an
-adversarial long-mantissa double can differ from Spark by 1 ULP and re-render to a different
-shortest string (see the `get_json_object` Function section below). A map value that is the JSON
+adversarial long-mantissa double can differ from Spark by 1 ULP, and the GPU's shortest-repr
+renderer does not reproduce Java `Double.toString` for every double, so even a correctly parsed
+value can re-render to a different string (e.g. `5e-324`; see the `get_json_object` Function
+section below). The nested string handling of the shared `json_parser.cuh` diverges from Spark
+CPU: a nested field name or string value carrying a `\uXXXX` escape, or carrying a literal astral
+(4-byte) UTF-8 character even without an escape, is rendered with decoded quotes, backslashes, and
+control characters left unescaped and with surrogate pairs emitted as raw UTF-8 rather than the
+`\uD83D`/`\uDE00` escape pair Spark writes back, which can produce syntactically invalid JSON, not
+just different bytes (the same caveats as `get_json_object`; top-level leaf strings and map keys
+are decoded without this nesting defect). An explicit `maxNumLen` option other than the Spark
+default runs the map path on the CPU (see the Limits section above). A map value that is the JSON
 `null` literal keeps its pair and yields a SQL NULL value -- for `MAP<STRING,ARRAY<STRING>>`, a null
 inner list. For `MAP<STRING,ARRAY<STRING>>` a map value that is neither a JSON array nor the JSON
 `null` literal (i.e. a scalar or object) makes the entire row null, matching Spark's PERMISSIVE
