@@ -25,8 +25,8 @@ import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.window._
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{ExprId, RowFrame, UnboundedFollowing, UnboundedPreceding}
-import org.apache.spark.sql.rapids.aggregate.GpuMax
+import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId, RowFrame, UnboundedFollowing, UnboundedPreceding}
+import org.apache.spark.sql.rapids.aggregate.{GpuCount, GpuMax}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType}
@@ -63,15 +63,17 @@ class GpuCachedDoublePassWindowRetrySuite extends RmmSparkRetrySuiteBase {
     }
   }
 
-  private def newIter(batches: Iterator[ColumnarBatch]): GpuCachedDoublePassWindowIterator = {
+  private def newIter(
+      batches: Iterator[ColumnarBatch],
+      windowFunc: Expression = GpuMax(valRef)): GpuCachedDoublePassWindowIterator = {
     val frame = GpuSpecifiedWindowFrame(RowFrame,
       GpuSpecialFrameBoundary(UnboundedPreceding), GpuSpecialFrameBoundary(UnboundedFollowing))
     val spec = GpuWindowSpecDefinition(Seq(partRef), Seq.empty, frame)
-    val max = GpuWindowExpression(GpuMax(valRef), spec)
+    val windowExpr = GpuWindowExpression(windowFunc, spec)
     // Like the real exec, windowOps = pass-through input columns ++ window functions, because
     // postProcess() re-evaluates boundPartitionSpec against the OUTPUT batch (ordinal 0 = p).
     new GpuCachedDoublePassWindowIterator(batches,
-      Seq(partRef, valRef, GpuAlias(max, "max")()), Seq(partRef),
+      Seq(partRef, valRef, GpuAlias(windowExpr, "w")()), Seq(partRef),
       Seq.empty, Array[DataType](IntegerType, LongType, LongType),
       NoopMetric, NoopMetric, NoopMetric)
   }
@@ -149,6 +151,40 @@ class GpuCachedDoublePassWindowRetrySuite extends RmmSparkRetrySuiteBase {
       inject(0)
       val r = Try(drain(it))
       assertResult(Success(expected2Batches))(r)
+    } finally {
+      it.close()
+    }
+  }
+
+  // max is idempotent, so it cannot show a split piece updating the fixer more than once.
+  // count accumulates across pieces: partition 2 starts in the first half of c1, continues past
+  // the point where c1 is split in half (after row 2) and ends in c2, so every piece of it must
+  // update the count fixer exactly once to produce 4.
+  private val c1 = (Seq(1, 2, 2, 2), Seq(1L, 2L, 3L, 4L))
+  private val c2 = (Seq(2, 3, 3, 3), Seq(5L, 6L, 7L, 8L))
+  // count(v) over the whole partition, for every input row, in input order
+  private val expectedCount: Seq[Long] = Seq(1L, 4L, 4L, 4L, 4L, 3L, 3L, 3L)
+
+  test("baseline: count, no injection, 2 input batches") {
+    val it = newIter(Seq(buildBatch(c1._1, c1._2), buildBatch(c2._1, c2._2)).iterator,
+      GpuCount(Seq(valRef)))
+    try {
+      assertResult(expectedCount)(drain(it))
+    } finally {
+      it.close()
+    }
+  }
+
+  test("split during first pass must update a count spanning the split once per piece") {
+    val it = newIter(Seq(buildBatch(c1._1, c1._2), buildBatch(c2._1, c2._2)).iterator,
+      GpuCount(Seq(valRef)))
+    try {
+      assert(it.hasNext)
+      RmmSpark.getAndResetNumSplitRetryThrow(1)
+      inject(0)
+      val r = Try(drain(it))
+      assert(RmmSpark.getAndResetNumSplitRetryThrow(1) >= 1, "the batch was not split")
+      assertResult(Success(expectedCount))(r)
     } finally {
       it.close()
     }
