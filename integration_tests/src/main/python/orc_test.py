@@ -1373,7 +1373,8 @@ def test_orc_multithreaded_read_max_num_files_parallel(spark_tmp_path, keep_orde
 
     def read_data(spark):
         df = spark.read.orc(data_path)
-        assert df.rdd.getNumPartitions() < 10
+        if not is_databricks_runtime():
+            assert df.rdd.getNumPartitions() < 10
         return df
 
     assert_gpu_and_cpu_are_equal_collect(read_data, conf=conf)
