@@ -25,8 +25,7 @@ import scala.collection.JavaConverters._
 import com.nvidia.spark.history.{DimMatch, DimValue, MetricQuery, MetricStore, Observation,
   Reading, Result, SchemaStatus, Status}
 import com.nvidia.spark.rapids.HistoryMetricsManager
-
-import org.apache.spark.internal.Logging
+import org.slf4j.LoggerFactory
 
 /**
  * Time budgets for store calls.
@@ -43,7 +42,9 @@ case class HistoryPolicy(planningTimeout: Duration, declareTimeout: Duration)
  * Every failure abstains (caller keeps its static decision) and is logged once per JVM per
  * reason.
  */
-final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) extends Logging {
+final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) {
+
+  private val log = LoggerFactory.getLogger(classOf[MetricHistory])
 
   /** Last store declared in, and whether it accepted. */
   private case class Declaration(in: MetricStore, accepted: Boolean)
@@ -166,7 +167,7 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
         val status = statuses.get(0)
         if (status.code() == SchemaStatus.Code.ACCEPTED) {
           if (status.reason() != null && reported.add("declare-ACCEPTED")) {
-            logInfo(s"History metric ${family.name} v${family.version} accepted with a warning")
+            log.info(s"History metric ${family.name} v${family.version} accepted with a warning")
           }
           true
         } else {
@@ -247,7 +248,7 @@ final class MetricHistory(val family: HistoryMetric, store: () => MetricStore) e
 
   private def report(reason: String, message: String): Unit = {
     if (reported.add(reason)) {
-      logWarning(message)
+      log.warn(message)
     }
   }
 }

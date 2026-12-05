@@ -34,20 +34,6 @@ import org.apache.spark.sql.sources._
 import org.apache.spark.sql.types._
 
 /**
- * How a set of Spark filters was split for a hybrid scan read.
- *
- * @param ast      uncompiled AST for `pushed`, or None if nothing was pushed. The reader only
- *                 references the compiled form, so compile it where it can stay open until every
- *                 reader using it is closed.
- * @param pushed   conjuncts the reader applies exactly
- * @param residual conjuncts the reader cannot apply; Spark's filter above the scan applies them
- */
-case class FilterPushdownPlan(
-    ast: Option[AstExpression],
-    pushed: Array[Filter],
-    residual: Array[Filter])
-
-/**
  * Converts Spark filters into cuDF AST expressions for the Parquet hybrid scan reader, which uses
  * them to prune row groups and filter rows.
  *

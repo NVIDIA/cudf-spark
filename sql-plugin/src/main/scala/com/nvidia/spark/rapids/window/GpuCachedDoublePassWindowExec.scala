@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -32,32 +32,6 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.rapids.aggregate.GpuAggregateExpression
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
-
-
-class FixerPair(op: GpuUnboundToUnboundWindowWithFixer) extends AutoCloseable {
-  var fixing: BatchedUnboundedToUnboundedWindowFixer = op.newUnboundedToUnboundedFixer
-  var collecting: BatchedUnboundedToUnboundedWindowFixer = op.newUnboundedToUnboundedFixer
-
-  def updateState(scalar: Scalar): Unit = {
-    collecting.updateState(scalar)
-  }
-
-  def fixUp(samePartitionMask: Either[cudf.ColumnVector, Boolean],
-      column: cudf.ColumnVector): cudf.ColumnVector =
-    fixing.fixUp(samePartitionMask, column)
-
-  def swap(): Unit = {
-    val tmp = fixing
-    tmp.reset()
-    fixing = collecting
-    collecting = tmp
-  }
-
-  override def close(): Unit = {
-    fixing.close()
-    collecting.close()
-  }
-}
 
 /**
  * An iterator that can do aggregations on window queries that need a small amount of

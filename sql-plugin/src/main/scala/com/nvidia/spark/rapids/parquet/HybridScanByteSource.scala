@@ -197,28 +197,6 @@ private[parquet] object HybridScanFileByteSource extends Logging {
   }
 }
 
-/** How a [[HybridScanFileByteSource]] reads the ranges of its file that it does not have. */
-private[parquet] trait HybridScanRangeReader extends AutoCloseable {
-  /** Read `ranges` of `inputFile` into `buffer` at their output offsets. */
-  def readToHost(
-      inputFile: RapidsInputFile,
-      buffer: HostMemoryBuffer,
-      ranges: Seq[CopyRange]): Unit
-
-  /** See [[HybridScanByteSource.isDeviceReadDirect]]. */
-  def isDeviceReadDirect(ranges: Array[ByteRange]): Boolean = false
-
-  /** Read `ranges` of the file into `buffer` at their output offsets. */
-  def readToDevice(buffer: DeviceMemoryBuffer, ranges: Seq[CopyRange]): Unit =
-    throw new UnsupportedOperationException("this reader cannot read to the device")
-
-  /** The size of the file, which a device read's aligned blocks must not run past. */
-  def fileSize: Long =
-    throw new UnsupportedOperationException("this reader cannot read to the device")
-
-  override def close(): Unit = { /* Nothing to close by default */ }
-}
-
 /** Reads through [[RapidsFileIO]], so from any filesystem or object store it supports. */
 private[parquet] class RapidsFileIORangeReader(execMetrics: Map[String, GpuMetric])
   extends HybridScanRangeReader {

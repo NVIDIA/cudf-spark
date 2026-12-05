@@ -324,26 +324,6 @@ case class GpuHashAggregateMetrics(
     heuristicTime: GpuMetric) {
 }
 
-/** Utility class to convey information on the aggregation modes being used */
-case class AggregateModeInfo(
-    uniqueModes: Seq[AggregateMode],
-    hasPartialMode: Boolean,
-    hasPartialMergeMode: Boolean,
-    hasFinalMode: Boolean,
-    hasCompleteMode: Boolean)
-
-object AggregateModeInfo {
-  def apply(uniqueModes: Seq[AggregateMode]): AggregateModeInfo = {
-    AggregateModeInfo(
-      uniqueModes = uniqueModes,
-      hasPartialMode = uniqueModes.contains(Partial),
-      hasPartialMergeMode = uniqueModes.contains(PartialMerge),
-      hasFinalMode = uniqueModes.contains(Final),
-      hasCompleteMode = uniqueModes.contains(Complete)
-    )
-  }
-}
-
 /**
  * Internal class used in `computeAggregates` for the pre, agg, and post steps
  *
@@ -875,7 +855,6 @@ object GpuAggFinalPassIterator {
   }
 }
 
-
 /**
  * Iterator that takes another columnar batch iterator as input and emits new columnar batches that
  * are aggregated based on the specified grouping and aggregation expressions. This iterator tries
@@ -1111,13 +1090,11 @@ class GpuMergeAggregateIterator(
     }
   }
 
-
   /** Build an iterator merging aggregated batches in each bucket. */
   private def buildBucketIterator(): Iterator[SpillableColumnarBatch] = {
     bucketIter = Some(RepartitionAggregateIterator(opTime = metrics.opTime))
     bucketIter.get
   }
-
 
   /**
    * Generates the result of a reduction-only aggregation on empty input by emitting the

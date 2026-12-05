@@ -295,7 +295,6 @@ object GpuOrcScan {
     }
   }
 
-
   /**
    * Cast the column to the target type for ORC schema evolution.
    * It is designed to support all the cases that `canCast` returns true.
@@ -861,53 +860,6 @@ case class GpuOrcPartitionReaderFactory(
     }
   }
 }
-
-/**
- * This class describes a stripe that will appear in the ORC output memory file.
- *
- * @param infoBuilder builder for output stripe info that has been populated with
- *                    all fields except those that can only be known when the file
- *                    is being written (e.g.: file offset, compressed footer length)
- * @param footer stripe footer
- * @param inputDataRanges input file ranges (based at file offset 0) of stripe data
- */
-case class OrcOutputStripe(
-    infoBuilder: OrcProto.StripeInformation.Builder,
-    footer: OrcProto.StripeFooter,
-    inputDataRanges: DiskRangeList)
-
-/**
- * This class holds fields needed to read and iterate over the OrcFile
- *
- * @param filePath  ORC file path
- * @param conf      the Hadoop configuration
- * @param fileSchema the schema of the whole ORC file
- * @param updatedReadSchema read schema mapped to the file's field names
- * @param evolution  infer and track the evolution between the schema as stored in the file and
- *                   the schema that has been requested by the reader.
- * @param fileTail   the ORC FileTail
- * @param compressionSize  the ORC compression size
- * @param compressionKind  the ORC compression type
- * @param readerOpts  options for creating a RecordReader.
- * @param blockIterator an iterator over the ORC output stripes
- * @param requestedMapping the optional requested column ids
- * @param writerTimezone the writer timezone ID from ORC stripe footers
- * @param writerUsedProlepticGregorian whether the writer used the proleptic Gregorian calendar
- */
-case class OrcPartitionReaderContext(
-    filePath: Path,
-    conf: Configuration,
-    fileSchema: TypeDescription,
-    updatedReadSchema: TypeDescription,
-    evolution: SchemaEvolution,
-    fileTail: OrcProto.FileTail,
-    compressionSize: Int,
-    compressionKind: CompressionKind,
-    readerOpts: Reader.Options,
-    blockIterator: BufferedIterator[OrcOutputStripe],
-    requestedMapping: Option[Array[Int]],
-    writerTimezone: String,
-    writerUsedProlepticGregorian: Boolean)
 
 case class OrcBlockMetaForSplitCheck(
     filePath: Path,

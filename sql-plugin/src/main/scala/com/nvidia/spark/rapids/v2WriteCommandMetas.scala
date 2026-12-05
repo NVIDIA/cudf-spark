@@ -53,35 +53,6 @@ class AtomicReplaceTableAsSelectExecMeta(
   }
 }
 
-trait HasCustomTaggingData {
-  private var customData: Option[Object] = None
-
-  def setCustomTaggingData(data: Object): Unit = {
-    assert(customData.isEmpty, "custom tagging data already exists")
-    customData = Some(data)
-  }
-
-  def getCustomTaggingData: Option[Object] = customData
-}
-
-sealed trait V2WriteCommand {
-  def execName: String
-}
-
-object V2WriteCommand {
-  // These CPU commands are shared by writer implementations such as noop and Iceberg. Other
-  // Iceberg write commands have provider-specific CPU plan classes and do not need recognition.
-  case object Append extends V2WriteCommand {
-    override val execName: String = "AppendDataExec"
-  }
-
-  case object OverwriteByExpression extends V2WriteCommand {
-    override val execName: String = "OverwriteByExpressionExec"
-  }
-
-  val all: Seq[V2WriteCommand] = Seq(Append, OverwriteByExpression)
-}
-
 sealed trait V2WriteRecognizerId
 
 object V2WriteRecognizerId {
@@ -215,4 +186,3 @@ class OverwriteByExpressionExecMeta(
     ExternalSource.convertToGpu(wrapped, this)
   }
 }
-
