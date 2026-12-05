@@ -806,6 +806,63 @@ def test_from_json_map_fallback():
         'JsonToStructs',
         conf=_enable_all_types_conf)
 
+# An explicit maxNumLen other than the Spark default 1000 runs the from_json map path on the
+# CPU: the GPU map renderer enforces only the fixed default cap, so honoring a raised cap
+# (or lowering it) is only possible where Spark does. maxNumLen needs Spark 3.5.0+.
+@pytest.mark.skipif(is_before_spark_350(), reason="maxNumLen is a Spark 3.5.0+ option")
+@pytest.mark.parametrize('schema', ['MAP<STRING,STRING>', 'MAP<STRING,ARRAY<STRING>>'])
+@pytest.mark.parametrize('max_num_len,max_num_len_key', [
+    ('2', 'maxNumLen'),          # lowered cap
+    ('1200', 'maxNumLen'),       # raised cap
+    ('2', 'maxnumlen'),          # option keys are case-insensitive in Spark
+    ('1200', 'MAXNUMLEN'),
+])
+@allow_non_gpu('ProjectExec', 'JsonToStructs')
+def test_from_json_map_max_num_len_fallback(schema, max_num_len, max_num_len_key):
+    # The data rows are cap-agnostic ('1' is accepted under every cap here), so this test proves
+    # the ROUTING only: the fallback assertion verifies the expression runs on the CPU, and the
+    # collect comparison confirms both engines agree on the same small rows. Row-level cap
+    # behavior at the boundaries is covered by test_from_json_map_1001_boundary_fallback.
+    json_string_gen = StringGen(r'{"a": "x", "b": 1}')
+    assert_gpu_fallback_collect(
+        lambda spark : unary_op_df(spark, json_string_gen) \
+            .select(f.from_json(f.col('a'), schema, {max_num_len_key: max_num_len})),
+        'JsonToStructs',
+        conf=_enable_all_types_conf)
+
+@pytest.mark.skipif(is_before_spark_350(), reason="maxNumLen is a Spark 3.5.0+ option")
+def test_from_json_map_default_max_num_len_gpu():
+    # The default cap 1000 stays on the GPU; an explicit 1000 must not trigger the fallback.
+    # 1001 exercises the boundary: CPU still accepts it (Jackson counts only on overflow), and
+    # the GPU cap of 1000 would reject it, so this value is NOT safe on the GPU path and is
+    # asserted against the CPU in a separate fallback-free check below instead. maxNumLen=1000
+    # exactly equals the GPU's fixed cap, so the row stays comparable.
+    schema = StructType([StructField("a", StringType())])
+    data = ['{"a": "x", "b": 1}']
+    for key in ('maxNumLen', 'MAXNUMLEN'):
+        options = {key: '1000'}
+        assert_gpu_and_cpu_are_equal_collect(
+            lambda spark : spark.createDataFrame(data, schema=schema) \
+                .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>', options))),
+            conf=_enable_all_types_conf)
+
+@pytest.mark.skipif(is_before_spark_350(), reason="maxNumLen is a Spark 3.5.0+ option")
+def test_from_json_map_1001_boundary_fallback():
+    # A number token of 1001 counted digits is accepted by the CPU at maxNumLen=1001 but would
+    # be rejected by the GPU's fixed 1000 cap, so the query must run on the CPU. '0e' followed
+    # by 1000 zeros is a 1001-digit token (Jackson's Reader path counts the exponent digits).
+    # assert_gpu_fallback_collect compares CPU and GPU results, and the fallback assertion
+    # verifies the routing.
+    schema = StructType([StructField("a", StringType())])
+    data = ['{"a": "0e' + '0' * 1000 + '"}']
+    assert_gpu_fallback_collect(
+        lambda spark : spark.createDataFrame(data, schema=schema) \
+            .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>',
+                                              {'maxNumLen': '1001'}))),
+        'JsonToStructs',
+        conf=_enable_all_types_conf)
+
+
 @allow_non_gpu('ProjectExec', 'JsonToStructs')
 @pytest.mark.parametrize('schema', ['MAP<STRING,ARRAY<INT>>', 'MAP<STRING,ARRAY<DOUBLE>>'])
 def test_from_json_map_array_fallback(schema):

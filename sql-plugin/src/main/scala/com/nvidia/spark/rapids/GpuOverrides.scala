@@ -4060,48 +4060,7 @@ object GpuOverrides extends Logging {
             "or ARRAY of STRING type, and is only supported at the top level"),
         (TypeSig.STRUCT + TypeSig.MAP + TypeSig.ARRAY).nested(TypeSig.all),
         Seq(ParamCheck("jsonStr", TypeSig.STRING, TypeSig.STRING))),
-      (a, conf, p, r) => new UnaryExprMeta[JsonToStructs](a, conf, p, r) {
-        def hasDuplicateFieldNames(dt: DataType): Boolean =
-          TrampolineUtil.dataTypeExistsRecursively(dt, {
-            case st: StructType =>
-              val fn = st.fieldNames
-              fn.length != fn.distinct.length
-            case _ => false
-          })
-
-        def hasDateTimeType(dt: DataType): Boolean =
-          TrampolineUtil.dataTypeExistsRecursively(dt, t =>
-            t.isInstanceOf[DateType] || t.isInstanceOf[TimestampType]
-          )
-
-        override def tagExprForGpu(): Unit = {
-          a.schema match {
-            // Both map schemas render to match Spark's Jackson output, so nothing to flag here.
-            // See `GpuJsonToStructs` and docs/compatibility.md for the contract and its caveats.
-            case MapType(StringType, StringType, _) => ()
-            case MapType(StringType, ArrayType(StringType, _), _) => ()
-            case st: StructType =>
-              if (hasDuplicateFieldNames(st)) {
-                willNotWorkOnGpu("from_json on GPU does not support duplicate field " +
-                    "names in a struct")
-              }
-              if (hasDateTimeType(st) && !this.conf.isJsonDateTimeReadEnabled) {
-                willNotWorkOnGpu("from_json on GPU does not support DateType or TimestampType" +
-                  " by default due to compatibility. " +
-                  "Set `spark.rapids.sql.json.read.datetime.enabled` to `true` to enable them.")
-              }
-            case _ =>
-              willNotWorkOnGpu("from_json on GPU only supports MapType<StringType, StringType>, " +
-                "MapType<StringType, ArrayType[StringType]>, or StructType schema")
-          }
-          GpuJsonScan.tagSupport(SQLConf.get, JsonToStructsReaderType, a.dataType, a.dataType,
-            a.options, this)
-        }
-
-        override def convertToGpu(child: Expression): GpuExpression =
-          // GPU implementation currently does not support duplicated json key names in input
-          GpuJsonToStructs(a.schema, a.options, child, a.timeZoneId)
-      }),
+      (a, conf, p, r) => new GpuJsonToStructsMeta(a, conf, p, r)),
     expr[StructsToJson](
       "Converts structs to JSON text format",
       ExprChecks.projectOnly(
