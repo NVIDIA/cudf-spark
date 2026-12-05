@@ -2420,12 +2420,12 @@ class HashJoinStreamSideIterator(
     }
     // Update all hits in the gather map with false (no longer needed) in the tracking table
     val updatedTrackingTable = withResource(filteredGatherMap) { filteredMap =>
-      // Get the current tracking table, or all true table to start with
+      // Get the current tracking table, or all true table to start with. The current tracker
+      // must stay open until the new one is installed below: this runs inside a retry block
+      // that does not restore the tracker, so a retry has to be able to read it again.
       val builtTrackingTable = builtSideTracker.map { spillableBatch =>
-        withResource(spillableBatch) { scb =>
-          withResource(scb.getColumnarBatch()) { trackingBatch =>
-            GpuColumnVector.from(trackingBatch)
-          }
+        withResource(spillableBatch.getColumnarBatch()) { trackingBatch =>
+          GpuColumnVector.from(trackingBatch)
         }
       }.getOrElse {
         trueColumnTable(built.numRows)
