@@ -510,7 +510,7 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         new Configuration(false), files,
         new ThreadPoolConfBuilder(4, true, 1L << 20, 10000L, false).build(),
         maxNumFileProcessed = 3, Array.empty, Map.empty, 1000, 1L << 20,
-        keepReadsInOrder = true, combineConf = CombineConf(1L << 20, 0)) {
+        keepReadsInOrder = true, combineConf = CombineConf(1L << 20, 1000)) {
 
         override def canUseCombine: Boolean = true
 
@@ -559,8 +559,8 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         override def getFileFormatShortName: String = "test"
       }
 
-      try {
-        withResource(reader) { r =>
+      withResource(reader) { r =>
+        try {
           // Batch 1: r.next() initializes the reader (submitting file0, file1, file2).
           // file0 waits for file1 while file2 is blocked, so batch 1 combines file0 and file1.
           assert(r.next())
@@ -579,10 +579,10 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
             withResource(r.get()) { _ => }
           }
           assert(tasksStarted.get() == 6)
+        } finally {
+          file1Finished.countDown()
+          file2Blocker.countDown()
         }
-      } finally {
-        file1Finished.countDown()
-        file2Blocker.countDown()
       }
     } finally {
       TrampolineUtil.unsetTaskContext()
@@ -650,8 +650,15 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         override def getFileFormatShortName: String = "test"
       }
 
-      try {
-        withResource(reader) { r =>
+      withResource(reader) { r =>
+        try {
+          // Pre-submit tasks and wait for file0 to finish and file1 to block
+          // before starting the consumer so file0 is guaranteed done and
+          // readReadyFiles must enter head.get(combineWaitTime) for file1.
+          r.eagerPrefetchInit()
+          assert(file0Finished.await(10, java.util.concurrent.TimeUnit.SECONDS))
+          assert(file1Entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+
           val batches = new ArrayBuffer[Int]()
           val consumer = new Thread(() => {
             TrampolineUtil.setTaskContext(context)
@@ -669,9 +676,14 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
           })
           consumer.start()
 
-          // Ensure file0 completes while file1 is actively held in progress
-          assert(file0Finished.await(10, java.util.concurrent.TimeUnit.SECONDS))
-          assert(file1Entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+          val deadline = System.nanoTime() +
+            java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+          while (consumer.getState != Thread.State.TIMED_WAITING &&
+              System.nanoTime() < deadline) {
+            java.util.concurrent.locks.LockSupport.parkNanos(1000000L)
+          }
+          assert(consumer.getState == Thread.State.TIMED_WAITING,
+            s"Expected consumer in TIMED_WAITING on head.get(combineWaitTime), got ${consumer.getState}")
 
           // Release file1 while readReadyFiles is waiting inside head.get(combineWaitTime)
           file1Release.countDown()
@@ -683,11 +695,12 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
           batches.synchronized {
             assert(batches.sum == 4)
             assert(batches.length >= 2)
+            assert(batches.head == 2)
             assert(batches.forall(_ <= 2))
           }
+        } finally {
+          file1Release.countDown()
         }
-      } finally {
-        file1Release.countDown()
       }
     } finally {
       TrampolineUtil.unsetTaskContext()

@@ -815,10 +815,16 @@ def test_parquet_multithreaded_read_max_num_files_parallel(spark_tmp_path, keep_
         'spark.rapids.sql.reader.multithreaded.combine.sizeBytes': '64m',
         'spark.rapids.sql.reader.multithreaded.read.keepOrder': keep_order,
         'spark.sql.files.maxPartitionBytes': '1g',
-        'spark.sql.files.openCostInBytes': '1'
+        'spark.sql.files.openCostInBytes': '1',
+        'spark.sql.files.minPartitionNum': '1'
     }
-    assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: spark.read.parquet(data_path), conf=conf)
+
+    def read_data(spark):
+        df = spark.read.parquet(data_path)
+        assert df.rdd.getNumPartitions() < 10
+        return df
+
+    assert_gpu_and_cpu_are_equal_collect(read_data, conf=conf)
 
 
 # The file-name queries read no data columns, which the hybrid reader does not take.

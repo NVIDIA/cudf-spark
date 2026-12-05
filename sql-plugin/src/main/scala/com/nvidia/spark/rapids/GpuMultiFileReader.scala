@@ -976,7 +976,7 @@ abstract class MultiFileCloudPartitionReaderBase(
   }
 
   private def addNextTaskIfNeeded(): Unit = {
-    while (tasks.size() < maxNumFileProcessed && tasksToRun.nonEmpty && !isDone) {
+    while (tasksToRun.nonEmpty && !isDone && tasks.size() < maxNumFileProcessed) {
       val runner = tasksToRun.dequeue()
       if (!keepReadsInOrder) {
         val futureRunner = fcs.submit(runner)
