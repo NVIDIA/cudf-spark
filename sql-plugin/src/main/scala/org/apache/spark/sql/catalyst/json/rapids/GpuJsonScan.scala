@@ -49,6 +49,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuJsonReadCommon
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.shims.GpuJsonToStructsShim
+import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.{DataType, DateType, DecimalType, DoubleType, FloatType, StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -254,6 +255,9 @@ case class GpuJsonScan(
     maxReaderBatchSizeBytes: Long,
     maxGpuColumnSizeBytes: Long)
   extends TextBasedFileScan(sparkSession, options) with GpuScan with HistorySizedFileScan {
+
+  /** The GPU JSON reader takes no data source filters. */
+  override def pushedFilters: Array[Filter] = Array.empty
 
   private lazy val parsedOptions: JSONOptions = new JSONOptions(
     options.asScala.toMap,
