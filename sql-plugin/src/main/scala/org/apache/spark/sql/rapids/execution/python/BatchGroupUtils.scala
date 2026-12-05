@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2021-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -32,19 +32,6 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.rapids.execution.python.shims.GpuBasePythonRunner
 import org.apache.spark.sql.rapids.shims.DataTypeUtilsShim
 import org.apache.spark.sql.vectorized.ColumnarBatch
-
-/**
- * A helper class to pack the group related items for the Python input.
- *
- * @param dedupAttrs the deduplicated attributes for the output of a Spark plan.
- * @param argOffsets the argument offsets which will be used to distinguish grouping columns
- *                   and data columns by the Python workers.
- * @param groupingOffsets the grouping offsets(aka column indices) in the deduplicated attributes.
- */
-case class GroupArgs(
-    dedupAttrs: Seq[Attribute],
-    argOffsets: Array[Int],
-    groupingOffsets: Seq[Int])
 
 /**
  * Basic functionality to deal with groups in a batch.
@@ -613,4 +600,3 @@ class CoGroupedIterator(
     keyOrdering.compare(leftKeyRow, rightKeyRow)
   }
 }
-

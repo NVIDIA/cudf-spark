@@ -24,7 +24,6 @@ import scala.util.Try
 
 import com.nvidia.spark.rapids.ShimReflectionUtils
 
-import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.rapids.protobuf._
@@ -34,7 +33,7 @@ import org.apache.spark.sql.types.StructType
  * Provides protobuf schema metadata through a common interface across Spark versions.
  * Subclasses handle version-specific APIs; reflection keeps spark-protobuf an optional dependency.
  */
-private[shims] abstract class SparkProtobufCompatBase extends Logging {
+private[shims] abstract class SparkProtobufCompatBase {
   private[this] val sparkProtobufUtilsObjectClassName =
     "org.apache.spark.sql.protobuf.utils.ProtobufUtils$"
 

@@ -28,8 +28,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 import scala.language.implicitConversions
 
-import ai.rapids.cudf._
-import ai.rapids.cudf.{ParquetChunkedReader => JniParquetChunkedReader}
+import ai.rapids.cudf.{ParquetChunkedReader => JniParquetChunkedReader, _}
 import com.github.luben.zstd.ZstdDecompressCtx
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -787,7 +786,6 @@ protected case class GpuParquetFileFilterHandler(
       }
     }
   }
-
 
   private def verifyParquetMagic(filePath: Path, magic: Array[Byte]): Unit = {
     ParquetFooterUtils.verifyParquetMagic(filePath, magic)
@@ -3802,23 +3800,6 @@ object MakeParquetTableProducer extends Logging {
       new SingleGpuDataProducer(outputTable)
     }
   }
-}
-
-/**
- * An interator that reads Parquet files in chunks and produce a `Table` for each chunk.
- */
-trait ChunkedReader extends AutoCloseable {
-  def hasNext: Boolean
-  def next: Table
-}
-
-/**
- * A simple wrapper to adapt the JniParquetChunkedReader to the ChunkedReader interface.
- */
-case class ParquetChunkedReader(delegate: JniParquetChunkedReader) extends ChunkedReader {
-  override def hasNext: Boolean = delegate.hasNext
-  override def next: Table = delegate.readChunk()
-  override def close(): Unit = delegate.close()
 }
 
 abstract class AbstractParquetTableReader(

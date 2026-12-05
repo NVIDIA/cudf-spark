@@ -20,14 +20,6 @@ import org.apache.spark.sql.rapids.{GpuRegExpReplace, GpuRegExpReplaceWithBackre
 import org.apache.spark.sql.types.DataTypes
 import org.apache.spark.unsafe.types.UTF8String
 
-trait GpuRegExpReplaceOpt extends Serializable
-
-@SerialVersionUID(100L)
-object GpuRegExpStringReplace extends GpuRegExpReplaceOpt
-
-@SerialVersionUID(100L)
-object GpuRegExpStringReplaceMulti extends GpuRegExpReplaceOpt
-
 class GpuRegExpReplaceMeta(
     expr: RegExpReplace,
     conf: RapidsConf,
