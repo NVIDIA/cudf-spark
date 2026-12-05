@@ -683,7 +683,8 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
             java.util.concurrent.locks.LockSupport.parkNanos(1000000L)
           }
           assert(consumer.getState == Thread.State.TIMED_WAITING,
-            s"Expected consumer in TIMED_WAITING on head.get(combineWaitTime), got ${consumer.getState}")
+            s"Expected consumer in TIMED_WAITING on head.get(combineWaitTime), " +
+              s"got ${consumer.getState}")
 
           // Release file1 while readReadyFiles is waiting inside head.get(combineWaitTime)
           file1Release.countDown()
