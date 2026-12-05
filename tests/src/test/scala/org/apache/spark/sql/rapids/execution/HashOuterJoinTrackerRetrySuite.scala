@@ -142,21 +142,24 @@ class HashOuterJoinTrackerRetrySuite extends RmmSparkRetrySuiteBase {
         lazyBatch(r, s"stream$i") }.toList
       val joinOptions = new RapidsConf(new SparkConf()).getJoinOptions(1024L * 1024)
       RmmSpark.getAndResetNumRetryThrow(taskId)
-      val out = withResource(new HashOuterJoinIterator(FullOuter, built, Seq(key), None,
-        initTracker, stream.iterator, Seq(key), streamAttrs, None, joinOptions, buildSide,
-        compareNullsEqual = false, None, NoopMetric, NoopMetric)) { iter =>
-        injectAtAlloc.foreach { k =>
-          RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
-            RmmSpark.OomInjectionType.GPU.ordinal, k)
-        }
-        try {
-          iter.flatMap { cb => withResource(cb)(readRows) }.toList
-        } finally {
-          // clear any unused injection while the thread is still associated with the task
-          if (injectAtAlloc.isDefined) RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 0)
+      // Closing the join iterator does not close stream batches it has not read, so close them
+      // all whether or not the join succeeds.
+      val out = withResource(stream) { _ =>
+        withResource(new HashOuterJoinIterator(FullOuter, built, Seq(key), None,
+          initTracker, stream.iterator, Seq(key), streamAttrs, None, joinOptions, buildSide,
+          compareNullsEqual = false, None, NoopMetric, NoopMetric)) { iter =>
+          injectAtAlloc.foreach { k =>
+            RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+              RmmSpark.OomInjectionType.GPU.ordinal, k)
+          }
+          try {
+            iter.flatMap { cb => withResource(cb)(readRows) }.toList
+          } finally {
+            // clear any unused injection while the thread is still associated with the task
+            if (injectAtAlloc.isDefined) RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 0)
+          }
         }
       }
-      stream.foreach(_.close())
       val rows = out.map { r => (r(0), r(1), r(2), r(3)): Row }
       (rows, RmmSpark.getAndResetNumRetryThrow(taskId))
     }
@@ -242,6 +245,10 @@ class HashOuterJoinTrackerRetrySuite extends RmmSparkRetrySuiteBase {
         s"failures=${failures.size}")
       failures.foreach(f => info(f))
       assert(failures.isEmpty, failures.mkString("\n"))
+      // The sweep must have injected retries and reached an allocation index past the end of
+      // the join (a run with no retry), so it covered every allocation point.
+      assert(retriedRuns > 0, "no injected run retried")
+      assert(done, s"the sweep stopped at its cap of $k allocation points before the join ended")
     }
   }
 }
