@@ -143,7 +143,9 @@ object PlanKey extends PredicateHelper with Logging {
   private final class NoKey(reason: String) extends Exception(reason, null, false, false)
 
   /**
-   * Spark's own file indexes, by exact class: they pick files by partition filters alone.
+   * Spark's own file indexes, by exact class: they pick files by partition filters, and by data
+   * filters only on hidden `_metadata` columns. `ScanExecShims` keeps scans of those on the CPU;
+   * running them on the GPU would need those data filters in the key.
    */
   private val SparkFileIndexes: Set[Class[_]] =
     Set(classOf[InMemoryFileIndex], classOf[CatalogFileIndex])
@@ -206,9 +208,6 @@ object PlanKey extends PredicateHelper with Logging {
 
   private final case class ValueSet(values: Iterable[Any], shown: Iterable[Any]) extends KeyFilter
 
-  /** A value not known yet: a dynamic pruning set or a scalar subquery that has not run. */
-  private case object NotYetKnown
-
   private def op(name: String, operands: KeyFilter*): KeyFilter = Op(name, operands)
 
   /**
@@ -252,7 +251,7 @@ object PlanKey extends PredicateHelper with Logging {
   /**
    * The allowlist of file index filters: columns, literals, the `IndexOperators`, `IN` lists of
    * literals and sets, casts (by type, time zone and mode), and dynamic pruning and scalar
-   * subqueries by their resolved values.
+   * subqueries by their values; one that has not run yet means no key.
    */
   private def fromIndex(e: Expression): KeyFilter = e match {
     case a: AttributeReference => Column(a.name, Some(a.dataType))
@@ -265,12 +264,13 @@ object PlanKey extends PredicateHelper with Logging {
       op("In", fromIndex(i.value), ValueSet(i.list.map(_.asInstanceOf[Literal].value), i.list))
     case i: InSet => op("In", fromIndex(i.child), ValueSet(i.hset, i.hset))
     case s: InSubqueryExec =>
-      // The key set the broadcast produced; known once the subquery has run.
-      op("In", fromIndex(s.child),
-        s.values().fold[KeyFilter](Value(NotYetKnown, "unresolved"))(vs => ValueSet(vs, vs)))
+      // The key set the broadcast produced; none until the subquery has run: no key.
+      val vs = s.values().getOrElse(throw new NoKey("dynamic pruning set not known yet"))
+      op("In", fromIndex(s.child), ValueSet(vs, vs))
     case d: DynamicPruningExpression => op("DynamicPruning", fromIndex(d.child))
     case s: ScalarSubquery =>
-      Try(s.eval(null)).toOption.fold(Value(NotYetKnown, "unresolved"))(v => Value(v, v))
+      val v = Try(s.eval(null)).getOrElse(throw new NoKey("scalar subquery not known yet"))
+      Value(v, v)
     case _ if IndexOperators.contains(e.getClass) =>
       Op(e.getClass.getSimpleName, e.children.map(fromIndex))
     case _ => throw new NoKey(s"file index filter ${e.getClass.getName}")
@@ -335,11 +335,10 @@ object PlanKey extends PredicateHelper with Logging {
     }
   }
 
-  // The kind of each part of a filter's shape, what stands for a value not known yet, and null.
+  // The kind of each part of a filter's shape, and what stands for null.
   private val OpTag = 1L
   private val ColumnTag = 2L
   private val ValueTag = 3L
-  private val Unresolved = 5L
   private val NullValue = 6L
 
   /** The first of every hash. */
@@ -370,7 +369,6 @@ object PlanKey extends PredicateHelper with Logging {
    */
   private def hashOfValue(v: Any): Long = v match {
     case null => NullValue
-    case NotYetKnown => Unresolved
     case s: UTF8String => XXH64.hashUTF8String(s, EmptyHash)
     case n @ (_: Byte | _: Short | _: Int | _: Long) =>
       addToHash(EmptyHash, n.asInstanceOf[Number].longValue)

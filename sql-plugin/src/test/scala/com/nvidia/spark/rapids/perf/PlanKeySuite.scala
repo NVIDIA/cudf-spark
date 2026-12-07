@@ -28,7 +28,8 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, AttributeReference, Cast,
   Contains, DynamicPruningExpression, EndsWith, EqualTo, Expression, ExprId, GreaterThan, In, InSet,
   IsNotNull, Literal, Not, ScalaUDF, StartsWith, Upper}
-import org.apache.spark.sql.execution.{InSubqueryExec, LeafExecNode, SubqueryExec}
+import org.apache.spark.sql.execution.{BaseSubqueryExec, InSubqueryExec, LeafExecNode,
+  ScalarSubquery, SparkPlan, SubqueryExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DecimalType, IntegerType,
@@ -36,6 +37,15 @@ import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DecimalType,
 
 /** A leaf node with the given output, built the same way on every Spark version. */
 private case class Leaf(output: Seq[Attribute]) extends LeafExecNode {
+  override protected def doExecute(): RDD[InternalRow] = throw new UnsupportedOperationException
+}
+
+/** A scalar subquery's plan that returns `rows`, one int column each. */
+private case class Collected(rows: Seq[InternalRow]) extends BaseSubqueryExec with LeafExecNode {
+  override val output: Seq[Attribute] = Seq(AttributeReference("v", IntegerType)())
+  override def name: String = "scalar"
+  override def child: SparkPlan = Leaf(output)
+  override def executeCollect(): Array[InternalRow] = rows.toArray
   override protected def doExecute(): RDD[InternalRow] = throw new UnsupportedOperationException
 }
 
@@ -260,11 +270,26 @@ class PlanKeySuite extends AnyFunSuite {
     assert(first == keyOf(Nil, Seq(pruning(Some(Array[Any](2, 3, 1)), 99L))),
       "neither the order of the keys nor the subquery id matters")
     assert(first != keyOf(Nil, Seq(pruning(Some(Array[Any](1, 2)), 7L))))
-    val unresolved = keyOf(Nil, Seq(pruning(None, 1L)))
-    assert(unresolved.plan == first.plan && unresolved.literals != first.literals)
-    assert(unresolved.literalsText == "unresolved" && first.literalsText == "3,1,2")
+    assert(first.literalsText == "3,1,2")
+    assert(maybeKey(Nil, Seq(pruning(None, 1L))).isEmpty, "a set not known yet")
     assert(keyOf(Nil, Seq(DynamicPruningExpression(Literal.TrueLiteral))).plan != first.plan,
       "a pruning filter Spark dropped")
+  }
+
+  /** `part > (scalar subquery)`; `rows` is what the subquery returned, if it has run. */
+  private def overScalar(rows: Option[Seq[InternalRow]]): Expression = {
+    val s = ScalarSubquery(Collected(rows.getOrElse(Nil)), ExprId(1))
+    rows.foreach(_ => s.updateResult())
+    GreaterThan(part, s)
+  }
+
+  test("a scalar subquery goes into the literals by its value, null included") {
+    val five = keyOf(Nil, Seq(overScalar(Some(Seq(InternalRow(5))))))
+    val six = keyOf(Nil, Seq(overScalar(Some(Seq(InternalRow(6))))))
+    val none = keyOf(Nil, Seq(overScalar(Some(Nil))))
+    assert(five.plan == six.plan && five.literals != six.literals)
+    assert(none.plan == five.plan && none.literals != five.literals, "no row gives null")
+    assert(maybeKey(Nil, Seq(overScalar(None))).isEmpty, "a subquery that has not run")
   }
 
   test("no literals gives NONE, and a scan with neither a name nor roots has no key") {
