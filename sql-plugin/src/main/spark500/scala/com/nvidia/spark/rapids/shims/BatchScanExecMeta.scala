@@ -21,6 +21,7 @@ package com.nvidia.spark.rapids.shims
 
 import com.nvidia.spark.rapids._
 
+import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
 class BatchScanExecMeta(p: BatchScanExec,
@@ -45,5 +46,14 @@ class BatchScanExecMeta(p: BatchScanExec,
   override def convertToGpu(): GpuExec = {
     GpuBatchScanExec(p.output, childScans.head.convertToGpu(), runtimeFilters,
       p.ordering, p.table, p.keyGroupedPartitioning)
+  }
+
+  override def convertToCpu(): SparkPlan = {
+    val cpu = super.convertToCpu()
+    if (childPlans.isEmpty) {
+      cpu
+    } else {
+      cpu.withNewChildren(childPlans.map(_.convertIfNeeded()))
+    }
   }
 }
