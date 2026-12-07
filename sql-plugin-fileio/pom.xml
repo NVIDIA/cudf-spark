@@ -44,13 +44,6 @@
             <artifactId>${cudf-spark-jni.artifactId}</artifactId>
             <classifier>${jni.classifier}</classifier>
         </dependency>
-        <dependency>
-            <groupId>com.nvidia</groupId>
-            <artifactId>${cudf-spark-private.artifactId}</artifactId>
-            <version>${cudf-spark-private.version}</version>
-            <classifier>${spark.version.classifier}</classifier>
-            <scope>provided</scope>
-        </dependency>
     </dependencies>
 
     <build>

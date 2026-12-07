@@ -26,19 +26,31 @@ import java.util.Objects;
 import java.util.OptionalLong;
 
 import ai.rapids.cudf.HostMemoryBuffer;
-import com.nvidia.spark.rapids.filecache.FileCache;
-import com.nvidia.spark.rapids.filecache.FileCache.FileCacheStartedToken;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream;
-import scala.Option;
 
 /**
  * A {@code RapidsInputFile} wrapper that transparently caches {@code readVectored} byte ranges
- * through {@code FileCache}.
+ * through a caller-supplied {@code RangeCache}.
  */
 public final class CachedRapidsInputFile implements RapidsInputFile {
 
-  /** Callbacks for recording FileCache range hits and misses without coupling to SQL metrics. */
+  /** Pluggable byte-range cache backend (implemented in sql-plugin over FileCache). */
+  public interface RangeCache {
+    /** Returns an open channel positioned at the start of the cached range, or null on miss. */
+    SeekableByteChannel getRange(RapidsInputFile file, long offset, long length) throws IOException;
+
+    /** Starts caching a newly fetched range, or returns null if the range is not cached. */
+    WriteHandle startCache(RapidsInputFile file, long offset, long length) throws IOException;
+
+    interface WriteHandle {
+      void complete(HostMemoryBuffer data) throws IOException;
+
+      void cancel();
+    }
+  }
+
+  /** Callbacks for recording range cache hits and misses without coupling to SQL metrics. */
   public interface CacheMetrics {
     CacheMetrics NOOP = new CacheMetrics() {
       @Override
@@ -71,18 +83,26 @@ public final class CachedRapidsInputFile implements RapidsInputFile {
   }
 
   private final RapidsInputFile delegate;
+  private final RangeCache cache;
   private final CacheMetrics metrics;
 
-  public CachedRapidsInputFile(RapidsInputFile delegate, CacheMetrics metrics) {
+  public CachedRapidsInputFile(
+      RapidsInputFile delegate,
+      RangeCache cache,
+      CacheMetrics metrics) {
     this.delegate = Objects.requireNonNull(delegate, "delegate can't be null");
+    this.cache = Objects.requireNonNull(cache, "cache can't be null");
     this.metrics = Objects.requireNonNull(metrics, "metrics can't be null");
   }
 
-  public static RapidsInputFile wrap(RapidsInputFile inputFile, CacheMetrics metrics) {
+  public static RapidsInputFile wrap(
+      RapidsInputFile inputFile,
+      RangeCache cache,
+      CacheMetrics metrics) {
     if (inputFile instanceof CachedRapidsInputFile) {
       return inputFile;
     }
-    return new CachedRapidsInputFile(inputFile, metrics);
+    return new CachedRapidsInputFile(inputFile, cache, metrics);
   }
 
   public RapidsInputFile getDelegate() {
@@ -119,17 +139,16 @@ public final class CachedRapidsInputFile implements RapidsInputFile {
     if (ranges.isEmpty()) {
       return;
     }
-    FileCache fileCache = FileCache.get();
     List<CopyRange> remoteRanges = new ArrayList<>(ranges.size());
     List<CachedCopy> cachedRanges = new ArrayList<>(ranges.size());
     try {
       for (CopyRange range : ranges) {
         if (range.getLength() > 0) {
-          Option<SeekableByteChannel> channel = fileCache.getDataRangeChannel(
-              delegate, range.getInputOffset(), range.getLength());
-          if (channel.isDefined()) {
+          SeekableByteChannel channel =
+              cache.getRange(delegate, range.getInputOffset(), range.getLength());
+          if (channel != null) {
             cachedRanges.add(
-                new CachedCopy(channel.get(), range.getLength(), range.getOutputOffset()));
+                new CachedCopy(channel, range.getLength(), range.getOutputOffset()));
           } else {
             remoteRanges.add(range);
           }
@@ -151,17 +170,16 @@ public final class CachedRapidsInputFile implements RapidsInputFile {
       delegate.readVectored(output, remoteRanges);
       for (CopyRange range : remoteRanges) {
         metrics.onMiss(range.getLength());
-        Option<FileCacheStartedToken> tokenOpt = fileCache.startDataRangeCache(
-            delegate, range.getInputOffset(), range.getLength());
-        if (tokenOpt.isDefined()) {
-          FileCacheStartedToken token = tokenOpt.get();
+        RangeCache.WriteHandle handle =
+            cache.startCache(delegate, range.getInputOffset(), range.getLength());
+        if (handle != null) {
           boolean completed = false;
           try {
-            token.complete(output.slice(range.getOutputOffset(), range.getLength()));
+            handle.complete(output.slice(range.getOutputOffset(), range.getLength()));
             completed = true;
           } finally {
             if (!completed) {
-              token.cancel();
+              handle.cancel();
             }
           }
         }

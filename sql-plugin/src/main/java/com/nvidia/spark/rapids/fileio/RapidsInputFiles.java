@@ -16,9 +16,14 @@
 
 package com.nvidia.spark.rapids.fileio;
 
+import java.nio.channels.SeekableByteChannel;
+
+import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.GpuMetric$;
 import com.nvidia.spark.rapids.NoopMetric$;
+import com.nvidia.spark.rapids.filecache.FileCache;
+import com.nvidia.spark.rapids.filecache.FileCache.FileCacheStartedToken;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import scala.Option;
 import scala.collection.immutable.Map;
@@ -28,10 +33,48 @@ import scala.collection.immutable.Map;
  * implementations.
  */
 public final class RapidsInputFiles {
+    private static final CachedRapidsInputFile.RangeCache FILE_CACHE_BACKEND =
+            new CachedRapidsInputFile.RangeCache() {
+                @Override
+                public SeekableByteChannel getRange(
+                        RapidsInputFile file,
+                        long offset,
+                        long length) {
+                    Option<SeekableByteChannel> ch =
+                            FileCache.get().getDataRangeChannel(file, offset, length);
+                    return ch.isDefined() ? ch.get() : null;
+                }
+
+                @Override
+                public WriteHandle startCache(
+                        RapidsInputFile file,
+                        long offset,
+                        long length) {
+                    Option<FileCacheStartedToken> tokenOpt =
+                            FileCache.get().startDataRangeCache(file, offset, length);
+                    if (!tokenOpt.isDefined()) {
+                        return null;
+                    }
+                    FileCacheStartedToken token = tokenOpt.get();
+                    return new WriteHandle() {
+                        @Override
+                        public void complete(HostMemoryBuffer data) {
+                            token.complete(data);
+                        }
+
+                        @Override
+                        public void cancel() {
+                            token.cancel();
+                        }
+                    };
+                }
+            };
+
     private RapidsInputFiles() {}
 
     /**
-     * Wrap {@code inputFile} in {@code CachedRapidsInputFile} wired to FileCache SQL metrics.
+     * Wrap {@code inputFile} in {@code CachedRapidsInputFile} backed by {@code FileCache}
+     * and wired to FileCache SQL metrics.
      */
     public static RapidsInputFile cached(
             RapidsInputFile inputFile,
@@ -44,20 +87,23 @@ public final class RapidsInputFiles {
         GpuMetric misses = metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_DATA_RANGE_MISSES());
         GpuMetric missesSize =
                 metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_DATA_RANGE_MISSES_SIZE());
-        return CachedRapidsInputFile.wrap(inputFile, new CachedRapidsInputFile.CacheMetrics() {
-            @Override
-            public void onHit(long bytes, long readTimeNs) {
-                hits.add(1L);
-                hitsSize.add(bytes);
-                readTime.add(readTimeNs);
-            }
+        return CachedRapidsInputFile.wrap(
+                inputFile,
+                FILE_CACHE_BACKEND,
+                new CachedRapidsInputFile.CacheMetrics() {
+                    @Override
+                    public void onHit(long bytes, long readTimeNs) {
+                        hits.add(1L);
+                        hitsSize.add(bytes);
+                        readTime.add(readTimeNs);
+                    }
 
-            @Override
-            public void onMiss(long bytes) {
-                misses.add(1L);
-                missesSize.add(bytes);
-            }
-        });
+                    @Override
+                    public void onMiss(long bytes) {
+                        misses.add(1L);
+                        missesSize.add(bytes);
+                    }
+                });
     }
 
     private static GpuMetric metricOrNoop(Map<String, GpuMetric> metrics, String name) {
