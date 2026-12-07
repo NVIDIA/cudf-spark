@@ -303,12 +303,18 @@ class GpuDeletionVectorWriterSuite extends SparkQueryCompareTestSuite {
     (bitmap.serializeAsByteArray(RoaringBitmapArrayFormat.Portable), bitmap.cardinality)
   }
 
+  // Delta names DV files <prefix>deletion_vector_<id>.bin, with a non-empty prefix in Spark
+  // testing mode.
+  private val dvFileName = "(?!_).*deletion_vector_[^.]+\\.bin".r
+
+  private def isDvFile(f: File): Boolean = dvFileName.pattern.matcher(f.getName).matches()
+
   private def dvFiles(table: File): Seq[File] =
-    table.listFiles().filter(_.getName.startsWith("deletion_vector_")).toSeq
+    table.listFiles().filter(isDvFile).toSeq
 
   private def allDvFiles(table: File): Seq[File] =
     org.apache.commons.io.FileUtils.listFiles(table, null, true).asScala.toSeq
-      .filter(_.getName.startsWith("deletion_vector_"))
+      .filter(isDvFile)
 
   test("the DV mapper persists packed files that Delta can read back") {
     val table = Files.createTempDirectory("gpu-dv-writer").toFile

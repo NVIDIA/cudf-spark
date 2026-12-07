@@ -23,6 +23,7 @@ from delta_lake_utils import *
 from marks import *
 import os
 import glob
+import re
 import pyarrow.parquet as pq
 from spark_session import is_before_spark_320, is_databricks_runtime, supports_delta_lake_deletion_vectors, \
     with_cpu_session, with_gpu_session, is_before_spark_353, is_spark_353_or_later, \
@@ -554,6 +555,13 @@ def test_delta_deletion_vector_read(spark_tmp_path, reader_type, condition):
               # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
               "spark.sql.adaptive.enabled": "false"})
 
+# Delta names DV files `<prefix>deletion_vector_<id>.bin`, as in its own
+# DeletionVectorDescriptor. The prefix is empty unless Spark testing mode is on, as in the
+# nightly (SPARK_TESTING_ENABLED=1), where it is "test%dv%prefix-". Names starting with "_" are
+# not DV files: DvWriterThreadRecordingFileSystem's markers embed a DV file name after "_dv_writer_".
+# Keep in sync with DvWriterThreadRecordingFileSystem.DV_FILE_NAME.
+DV_FILE_NAME = re.compile(r"(?!_).*deletion_vector_[^.]+\.bin")
+
 @allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
 @delta_lake
 @ignore_order
@@ -640,7 +648,7 @@ def test_delta_dml_many_packed_dv_files(spark_tmp_path, command, random_prefixes
             return found
         return with_cpu_session(names, conf=conf)
     def dv_file_count(path):
-        return len([n for n in dv_file_names(path) if n.startswith("deletion_vector_")])
+        return len([n for n in dv_file_names(path) if DV_FILE_NAME.fullmatch(n)])
     def read_table(path):
         return with_cpu_session(lambda spark: spark.sql(
             "SELECT * FROM delta.`{}`".format(path)).sort("a").collect(), conf=conf)
