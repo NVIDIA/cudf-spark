@@ -76,17 +76,11 @@ case class GpuScopedTieredProject(exprTiers: Seq[Seq[Expression]])
  */
 object GpuScopedTieredProject {
   private[rapids] def externalReferences(
-      tiers: Seq[Seq[_ <: Expression]]): AttributeSet = {
-    val intermediateExpressions = tiers.dropRight(1).flatMap { tier =>
-      tier.map(expr => expr: Expression)
-    }
-    val allExpressions = tiers.flatMap { tier =>
-      tier.map(expr => expr: Expression)
-    }
-    val internalExprIds = intermediateExpressions.collect {
+      tiers: Seq[Seq[Expression]]): AttributeSet = {
+    val internalExprIds = tiers.dropRight(1).flatten.collect {
       case alias: GpuAlias => alias.exprId
     }.toSet
-    AttributeSet(allExpressions.flatMap(_.references)
+    AttributeSet(tiers.flatten.flatMap(_.references)
         .filterNot(attr => internalExprIds.contains(attr.exprId)))
   }
 
