@@ -21,6 +21,7 @@ import com.nvidia.spark.rapids.RapidsConf;
 import com.nvidia.spark.rapids.ShimLoader;
 import com.nvidia.spark.rapids.iceberg.parquet.ColumnAction;
 import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetFileReader;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuRowGroupFilter;
 import com.nvidia.spark.rapids.iceberg.parquet.converter.ParquetUnshader;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 
@@ -50,7 +51,7 @@ import org.apache.spark.sql.connector.write.DeltaBatchWrite;
 
 import java.io.IOException;
 import java.util.Map;
-import java.util.function.IntPredicate;
+import java.util.function.BiConsumer;
 
 /**
  * Dispatches to the correct version-specific Iceberg shim utilities based on the
@@ -106,13 +107,14 @@ public class ShimUtils {
         return IMPL.pruneColumns(fileSchema, requiredSchema, useFallbackIds);
     }
 
-    public static IntPredicate rowGroupFilter(
+    public static GpuRowGroupFilter rowGroupFilter(
             GpuParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
-            Expression filter, boolean caseSensitive, GpuMetric dictFilterTime,
-            GpuMetric dictLoadTime, GpuMetric bloomFilterTime, GpuMetric bloomLoadTime) {
+            Expression filter, boolean caseSensitive,
+            scala.collection.immutable.Map<String, GpuMetric> metrics,
+            BiConsumer<String, Long> recordTimeMetric) {
         return IMPL.rowGroupFilter(
-                reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime,
-                dictLoadTime, bloomFilterTime, bloomLoadTime);
+                reader, requiredSchema, fileSchema, filter, caseSensitive, metrics,
+                recordTimeMetric);
     }
 
     public static int bloomFilterLength(ColumnChunkMetaData column) {

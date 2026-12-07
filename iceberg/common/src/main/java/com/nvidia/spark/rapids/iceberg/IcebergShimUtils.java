@@ -21,6 +21,7 @@ import com.nvidia.spark.rapids.RapidsConf;
 import com.nvidia.spark.rapids.iceberg.parquet.BaseActionBuildingVisitor;
 import com.nvidia.spark.rapids.iceberg.parquet.ColumnAction;
 import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetFileReader;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuRowGroupFilter;
 import com.nvidia.spark.rapids.iceberg.parquet.ParquetReadUtils;
 import com.nvidia.spark.rapids.iceberg.parquet.converter.ParquetUnshader;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
@@ -51,7 +52,7 @@ import org.apache.spark.sql.connector.write.DeltaBatchWrite;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.Map;
-import java.util.function.IntPredicate;
+import java.util.function.BiConsumer;
 
 /**
  * Version-specific Iceberg API adapter.
@@ -103,18 +104,19 @@ public interface IcebergShimUtils {
     }
 
     /**
-     * Creates a filter over row-group indexes, borrowing the reader for the predicate's lifetime.
+     * Creates a row-group filter borrowing the reader for the filter's lifetime.
      *
      * <p>Runtimes before Iceberg 1.12 need to retain groups when a filter references a missing
      * field with an initial default. Later shims can use their default-aware native filters.
      */
-    default IntPredicate rowGroupFilter(
+    default GpuRowGroupFilter rowGroupFilter(
             GpuParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
-            Expression filter, boolean caseSensitive, GpuMetric dictFilterTime,
-            GpuMetric dictLoadTime, GpuMetric bloomFilterTime, GpuMetric bloomLoadTime) {
+            Expression filter, boolean caseSensitive,
+            scala.collection.immutable.Map<String, GpuMetric> metrics,
+            BiConsumer<String, Long> recordTimeMetric) {
         return ParquetReadUtils.rowGroupFilter(
-                reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime,
-                dictLoadTime, bloomFilterTime, bloomLoadTime);
+                reader, requiredSchema, fileSchema, filter, caseSensitive, metrics,
+                recordTimeMetric);
     }
 
     /** Iceberg 1.6 does not expose bloom lengths; read the header to find the body size. */
