@@ -1655,7 +1655,7 @@ class DiskHandle private(
   def materializeToHostMemoryBuffer(mb: HostMemoryBuffer): Unit = {
     withInputWrappedStream { in =>
       withResource(new HostMemoryOutputStream(mb)) { out =>
-        val len = IOUtils.copy(in, out)
+        val len = IOUtils.copyLarge(in, out)
         if (len != mb.getLength) {
           throw new IllegalStateException(
             s"Expected to read ${mb.getLength} bytes, but got $len bytes from disk")

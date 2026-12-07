@@ -16,7 +16,8 @@
 
 package com.nvidia.spark.rapids.spill
 
-import java.io.File
+import java.io.{File, OutputStream}
+import java.nio.ByteBuffer
 import java.nio.channels.InterruptibleChannel
 
 import scala.collection.mutable.ArrayBuffer
@@ -24,6 +25,7 @@ import scala.collection.mutable.ArrayBuffer
 import ai.rapids.cudf._
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import org.apache.commons.io.IOUtils
 import org.scalatest.BeforeAndAfterAll
 
 import org.apache.spark.SparkConf
@@ -371,6 +373,62 @@ class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
         assertResult(memoryBuffer.getLength)(hmb.getLength)
       }
     }
+  }
+
+  test("host originated: get a host memory buffer over 2 GiB after spill to disk") {
+    // Past Integer.MAX_VALUE bytes, a copy count that is an Int no longer fits
+    val len = (1L << 31) + 1
+    val spillableBuffer = closeOnExcept(HostMemoryBuffer.allocate(len)) { hmb =>
+      writePattern(hmb)
+      SpillableHostBuffer(hmb, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    }
+    withResource(spillableBuffer) { _ =>
+      assertResult(len)(SpillFramework.stores.hostStore.spill(len))
+      assertResult(1)(SpillFramework.stores.diskStore.numHandles)
+      withResource(spillableBuffer.getHostBuffer()) { memoryBuffer =>
+        assertResult(len)(memoryBuffer.getLength)
+        assertPattern(memoryBuffer)
+      }
+    }
+  }
+
+  private val patternChunkSize = 1 << 20
+  // Byte i of a pattern buffer is i % 251, so a chunk at any offset is a slice of this array
+  private lazy val pattern = Array.tabulate[Byte](patternChunkSize + 251)(i => (i % 251).toByte)
+
+  /** Checks that the bytes written are the pattern `writePattern` writes, and counts them. */
+  private class PatternCheckingStream extends OutputStream {
+    var count = 0L
+
+    override def write(b: Int): Unit = write(Array(b.toByte), 0, 1)
+
+    override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+      var done = 0
+      while (done < len) {
+        val n = math.min(len - done, patternChunkSize)
+        val expected = ByteBuffer.wrap(pattern, ((count + done) % 251).toInt, n)
+        assert(ByteBuffer.wrap(b, off + done, n) == expected,
+          s"the $n bytes written at offset ${count + done} differ")
+        done += n
+      }
+      count += len
+    }
+  }
+
+  private def writePattern(hmb: HostMemoryBuffer): Unit = {
+    var offset = 0L
+    while (offset < hmb.getLength) {
+      val len = math.min(patternChunkSize.toLong, hmb.getLength - offset)
+      hmb.setBytes(offset, pattern, offset % 251, len)
+      offset += len
+    }
+  }
+
+  private def assertPattern(hmb: HostMemoryBuffer): Unit = {
+    val checked = new PatternCheckingStream
+    IOUtils.copyLarge(new HostMemoryInputStream(hmb, hmb.getLength), checked,
+      new Array[Byte](patternChunkSize))
+    assertResult(hmb.getLength)(checked.count)
   }
 
   test("host originated: materializeInto copies into a caller buffer at an offset") {
