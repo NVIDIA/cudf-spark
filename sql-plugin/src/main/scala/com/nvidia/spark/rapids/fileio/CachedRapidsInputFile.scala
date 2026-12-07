@@ -32,8 +32,8 @@ import com.nvidia.spark.rapids.jni.fileio.{RapidsInputFile, SeekableInputStream}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 
 /**
- * A {@link RapidsInputFile} wrapper that transparently caches {@link #readVectored} byte ranges
- * through {@link FileCache}. Callers such as Parquet dictionary and bloom filter readers benefit
+ * A `RapidsInputFile` wrapper that transparently caches `readVectored` byte ranges
+ * through `FileCache`. Callers such as Parquet dictionary and bloom filter readers benefit
  * from range caching without embedding cache lookup or population logic.
  */
 final class CachedRapidsInputFile(
