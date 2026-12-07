@@ -134,6 +134,9 @@ def _single_name_read(node):
         key = node.left
     elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
         key = node.slice
+        # Python 3.8 wraps the key in ast.Index; later versions have no such node.
+        if isinstance(key, getattr(ast, 'Index', ())):
+            key = key.value
     else:
         return None
     name = _leading_literal(key)
@@ -141,6 +144,21 @@ def _single_name_read(node):
             name not in _harness_set_names:
         return name
     return None
+
+
+@pytest.mark.parametrize('source, expected', [
+    ("conf.get('spark.rapids.a.b')", 'spark.rapids.a.b'),
+    ("'spark.rapids.a.b' in conf", 'spark.rapids.a.b'),
+    ("conf['spark.rapids.a.b']", 'spark.rapids.a.b'),
+    ("conf.get('spark.cudf.a.' + name)", 'spark.cudf.a.'),
+    ("conf['spark.rapids.a.b'] = 'x'", None),
+    ("spark.conf.get('spark.rapids.sql.enabled')", None),
+    ("spark.conf.get('spark.cudf.sql.enabled')", 'spark.cudf.sql.enabled')],
+    ids=['get', 'in', 'subscript', 'concatenation', 'write', 'harness_set_name',
+         'its_canonical_name'])
+def test_single_name_read_check_sees_each_form(source, expected):
+    reads = [name for name in map(_single_name_read, ast.walk(ast.parse(source))) if name]
+    assert reads == ([expected] if expected else [])
 
 
 def test_tests_read_plugin_settings_through_get_plugin_conf():
