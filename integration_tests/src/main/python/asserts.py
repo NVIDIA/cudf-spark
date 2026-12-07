@@ -20,7 +20,7 @@ import math
 from pyspark.sql import Row
 
 import pytest
-from spark_session import _get_plugin_conf, with_cpu_session, with_gpu_session
+from spark_session import _force_plugin_conf, _get_plugin_conf, with_cpu_session, with_gpu_session
 import time
 import types as pytypes
 import data_gen
@@ -273,7 +273,7 @@ def _sort_locally(*results):
 def _prep_incompat_conf(conf):
     if is_incompat():
         conf = dict(conf) # Make a copy before we change anything
-        conf['spark.rapids.sql.incompatibleOps.enabled'] = 'true'
+        _force_plugin_conf(conf, 'spark.rapids.sql.incompatibleOps.enabled', 'true')
     elif _has_incompat_conf(conf):
         raise AssertionError("incompat must be enabled by the incompat fixture")
     return conf
