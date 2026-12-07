@@ -33,6 +33,12 @@ object SpillPriorities {
   val OUTPUT_FOR_SHUFFLE_INITIAL_TASK_PRIORITY: Long = Long.MinValue
 
   /**
+   * Priority for an executor's host copy of a broadcast. It spills after the two priorities
+   * above and before any task's data, whichever thread read the broadcast.
+   */
+  val BROADCAST_HOST_COPY_PRIORITY: Long = Long.MinValue + 1
+
+  /**
    * Priorities for buffers received from shuffle.
    * Shuffle input buffers are about to be read by a task, so spill
    * them if there's no other choice, but leave some space at the end of the priority range

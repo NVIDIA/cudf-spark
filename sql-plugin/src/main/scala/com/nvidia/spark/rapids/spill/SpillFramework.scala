@@ -30,8 +30,9 @@ import scala.collection.mutable
 import ai.rapids.cudf._
 import com.nvidia.spark.rapids.{GpuColumnVector, GpuColumnVectorFromBuffer,
   GpuCompressedColumnVector, GpuDeviceManager, GpuSemaphore, HashedPriorityQueue, HostAlloc,
-  HostMemoryOutputStream, MemoryBufferToHostByteBufferIterator, NvtxId, NvtxRegistry,
-  RapidsConf, RapidsExecutorPlugin, RapidsHostColumnVector, SpillPriorities, TaskRegistryTracker}
+  HostMemoryInputStream, HostMemoryOutputStream, MemoryBufferToHostByteBufferIterator, NvtxId,
+  NvtxRegistry, RapidsConf, RapidsExecutorPlugin, RapidsHostColumnVector, SpillPriorities,
+  TaskRegistryTracker}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableSeq
 import com.nvidia.spark.rapids.format.TableMeta
@@ -717,8 +718,12 @@ trait HostSpillableHandle[T <: AutoCloseable] extends SpillableHandle {
 }
 
 object SpillableHostBufferHandle extends Logging {
-  def apply(hmb: HostMemoryBuffer): SpillableHostBufferHandle = {
+  def apply(
+      hmb: HostMemoryBuffer,
+      overrideTaskPriority: Option[Long] = None): SpillableHostBufferHandle = {
     val handle = new SpillableHostBufferHandle(hmb.getLength, host = Some(hmb))
+    // Must be set before adding into the hostStore
+    overrideTaskPriority.foreach(priority => handle.taskPriority = priority)
     SpillFramework.stores.hostStore.trackNoSpill(handle)
     handle
   }
@@ -774,41 +779,44 @@ class SpillableHostBufferHandle private (
     }
   }
 
-  def materialize(): HostMemoryBuffer = {
-    var materialized: HostMemoryBuffer = null
-    var diskHandle: DiskHandle = null
+  /**
+   * The host buffer, with a reference the caller must close, or else the disk handle, chosen
+   * under this handle's lock. `action` names what the caller does, for a closed handle's error.
+   */
+  private def hostBufferOrDisk(action: String): Either[HostMemoryBuffer, DiskHandle] =
     synchronized {
       if (closed) {
-        throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+        throw new IllegalStateException(s"attempting to $action a closed handle")
       // after spilling, the host can get removed asynchronously, so let's
       // use disk if it's defined even if host is still present
       } else if (disk.isDefined) {
-        diskHandle = disk.get
+        Right(disk.get)
       } else if (host.isDefined) {
-        materialized = host.get
-        materialized.incRefCount()
+        val hostBuf = host.get
+        hostBuf.incRefCount()
+        Left(hostBuf)
       } else {
         throw new IllegalStateException(
           "open handle has no underlying buffer")
       }
     }
-    if (materialized == null) {
+
+  def materialize(): HostMemoryBuffer = hostBufferOrDisk("materialize") match {
+    case Left(hostBuf) => hostBuf
+    case Right(diskHandle) =>
       // Note that we are using a try finally here. This is to reduce the amount
       // of garbage collection that needs to happen. We could use a lot of
       // syntactic sugar to make the code look cleaner, but I don't want to
       // add more overhead for only a handful of places in the code.
       com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
       try {
-        materialized = closeOnExcept(HostMemoryBuffer.allocate(sizeInBytes)) { hmb =>
+        closeOnExcept(HostMemoryBuffer.allocate(sizeInBytes)) { hmb =>
           diskHandle.materializeToHostMemoryBuffer(hmb)
           hmb
         }
       } finally {
         com.nvidia.spark.rapids.jni.RmmSpark.spillRangeDone()
       }
-    }
-    materialized
   }
 
   /**
@@ -820,38 +828,39 @@ class SpillableHostBufferHandle private (
    * host allocation rather than one per handle, which matters because the
    * pinned pool serializes every allocation on one lock.
    */
-  def materializeInto(dst: HostMemoryBuffer, dstOffset: Long): Unit = {
-    var hostBuf: HostMemoryBuffer = null
-    var diskHandle: DiskHandle = null
-    synchronized {
-      if (closed) {
-        throw new IllegalStateException(
-          "attempting to materialize a closed handle")
-      // after spilling, the host can get removed asynchronously, so let's
-      // use disk if it's defined even if host is still present
-      } else if (disk.isDefined) {
-        diskHandle = disk.get
-      } else if (host.isDefined) {
-        hostBuf = host.get
-        hostBuf.incRefCount()
-      } else {
-        throw new IllegalStateException(
-          "open handle has no underlying buffer")
-      }
-    }
-    if (hostBuf != null) {
-      withResource(hostBuf) { hb =>
-        dst.copyFromHostBuffer(dstOffset, hb, 0, sizeInBytes)
-      }
-    } else {
-      com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
-      try {
-        withResource(dst.slice(dstOffset, sizeInBytes)) { slice =>
-          diskHandle.materializeToHostMemoryBuffer(slice)
+  def materializeInto(dst: HostMemoryBuffer, dstOffset: Long): Unit =
+    hostBufferOrDisk("materialize") match {
+      case Left(hostBuf) =>
+        withResource(hostBuf) { hb =>
+          dst.copyFromHostBuffer(dstOffset, hb, 0, sizeInBytes)
         }
-      } finally {
-        com.nvidia.spark.rapids.jni.RmmSpark.spillRangeDone()
-      }
+      case Right(diskHandle) =>
+        com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
+        try {
+          withResource(dst.slice(dstOffset, sizeInBytes)) { slice =>
+            diskHandle.materializeToHostMemoryBuffer(slice)
+          }
+        } finally {
+          com.nvidia.spark.rapids.jni.RmmSpark.spillRangeDone()
+        }
+    }
+
+  /**
+   * Copy this handle's bytes to `out`, from host memory or from disk, without allocating a
+   * host buffer. The caller keeps the handle open until this returns.
+   */
+  def writeTo(out: OutputStream): Unit = {
+    val written = hostBufferOrDisk("write") match {
+      case Left(hostBuf) =>
+        withResource(hostBuf) { hb =>
+          IOUtils.copyLarge(new HostMemoryInputStream(hb, sizeInBytes), out)
+        }
+      case Right(diskHandle) =>
+        diskHandle.withInputWrappedStream(in => IOUtils.copyLarge(in, out))
+    }
+    if (written != sizeInBytes) {
+      throw new IllegalStateException(
+        s"Expected to write $sizeInBytes bytes, but wrote $written bytes")
     }
   }
 
@@ -2509,6 +2518,9 @@ object SpillFramework extends Logging {
     }
     storesInternal
   }
+
+  /** Whether `initialize` ran in this JVM, and `shutdown` has not run since. */
+  def isInitialized: Boolean = storesInternal != null
 
   private var hostSpillBounceBufferPool: BounceBufferPool[HostMemoryBuffer] = _
 

@@ -16,29 +16,39 @@
 
 package org.apache.spark.sql.rapids.execution
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, ObjectInputStream,
-  ObjectOutputStream, OutputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, EOFException, ObjectInputStream,
+  ObjectOutputStream}
+import java.math.RoundingMode
+import java.util.Arrays
 import java.util.concurrent.{Callable, CountDownLatch, ExecutionException, Executors,
   ExecutorService, Future, TimeoutException, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
-import ai.rapids.cudf.{ColumnVector => CudfColumnVector, Rmm, RmmAllocationMode, Scalar, Table}
-import com.nvidia.spark.rapids.{GpuColumnVector, GpuDeviceManager, GpuSemaphore, NoopMetric,
-  SpillableColumnarBatch, TestUtils}
-import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.RapidsPluginImplicits._
-import com.nvidia.spark.rapids.spill.{SpillFramework, SpillUnitTestBase}
+import ai.rapids.cudf.{ColumnVector => CudfColumnVector, DType, HostColumnVector,
+  HostMemoryAllocator, HostMemoryBuffer, JCudfSerialization, Rmm, RmmAllocationMode, Scalar,
+  Table}
+import ai.rapids.cudf.HostColumnVector.{BasicType, ListType, StructData}
+import ai.rapids.cudf.JCudfSerialization.HostConcatResult
+import com.nvidia.spark.rapids.{GpuColumnVector, GpuDeviceManager, GpuKryoRegistrator,
+  GpuSemaphore, NoopMetric, SpillableColumnarBatch, SpillableHostBuffer, SpillPriorities,
+  TestUtils}
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.CudfTestHelper.{withHostAllocator, withRecordedHostAllocations}
+import com.nvidia.spark.rapids.jni.GpuRetryOOM
+import com.nvidia.spark.rapids.spill.{DiskHandle, SpillFramework, SpillUnitTestBase}
 import org.apache.commons.lang3.SerializationUtils
 import org.scalatest.concurrent.Eventually
 import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.SparkEnv
+import org.apache.spark.{SparkConf, SparkEnv}
+import org.apache.spark.serializer.KryoSerializer
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
-import org.apache.spark.sql.types.{DoubleType, IntegerType, StringType}
-import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, IntegerType,
+  StringType, StructField, StructType}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
  * Spark's `MemoryStore` serializes an evicted broadcast block while it holds the memory manager
@@ -314,9 +324,7 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
           actual =>
             // hostBatch leaves the GPU batch on disk
             assert(residency == ((0, 0, 1)))
-            withResource(new ColumnarBatch(
-              GpuColumnVector.extractColumns(expected).safeMap(_.copyToHost(): ColumnVector),
-              expected.numRows())) { expectedHost =>
+            withResource(TestUtils.toHostBatch(expected)) { expectedHost =>
               TestUtils.compareBatches(expectedHost, actual)
             }
         }
@@ -387,42 +395,13 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
     withResource(buildLargeBatch()) { expected =>
       withBroadcast(makeBroadcastBatch(expected)) { broadcast =>
         broadcast.batch
-        val writing = new CountDownLatch(1)
-        val mayWrite = new CountDownLatch(1)
-        val pauseNextWrite = new AtomicBoolean(false)
-        val written = new ByteArrayOutputStream()
-        val hostBuffer = broadcast.data.getHostBuffer
-        // Pauses the eviction at its first write after the `ObjectOutputStream` header, with most
-        // of the host data still to be copied
-        val pausing = new OutputStream {
-          override def write(b: Int): Unit = write(Array(b.toByte), 0, 1)
-          override def write(b: Array[Byte], off: Int, len: Int): Unit = {
-            if (pauseNextWrite.compareAndSet(true, false)) {
-              writing.countDown()
-              assert(mayWrite.await(30, TimeUnit.SECONDS))
-            }
-            written.write(b, off, len)
-          }
-        }
-        val pool = Executors.newSingleThreadExecutor()
-        try {
-          val writer = pool.submit(new Callable[Unit] {
-            override def call(): Unit = withResource(new ObjectOutputStream(pausing)) { oos =>
-              pauseNextWrite.set(true)
-              broadcast.doWriteObject(oos)
-            }
-          })
-          assert(writing.await(30, TimeUnit.SECONDS))
-          broadcast.closeInternal()
-          assert(hostBuffer.getRefCount == 1, "the eviction does not hold the host buffer")
-          mayWrite.countDown()
-          awaitOrFail(writer, "the eviction did not finish writing")
-          assert(hostBuffer.getRefCount == 0, "the eviction did not release the host buffer")
-          withBroadcast(read(written.toByteArray))(assertSameData(expected, _))
-        } finally {
-          // On failure, interrupt the paused writer rather than let it write a closed buffer
-          stop(pool)
-        }
+        val hostBuffer = driverHostData(broadcast).getHostBuffer
+        val written = closeDuringEviction(broadcast)(
+          whileWriting =
+            assert(hostBuffer.getRefCount == 1, "the eviction does not hold the host buffer"),
+          afterWrite =
+            assert(hostBuffer.getRefCount == 0, "the eviction did not release the host buffer"))
+        withBroadcast(read(written))(assertSameData(expected, _))
       }
     }
   }
@@ -472,4 +451,443 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
       }
     }
   }
+
+  /** Ints, strings and decimals with nulls, and a list and a struct column, in 6 rows. */
+  private def buildNestedBatch(): ColumnarBatch = {
+    val listType = new ListType(true, new BasicType(true, DType.INT32))
+    val structType = new HostColumnVector.StructType(true,
+      new BasicType(true, DType.INT32), new BasicType(true, DType.STRING))
+    withResource(new Table.TestBuilder()
+        .column(5, null.asInstanceOf[java.lang.Integer], 3, 1, 1, 7)
+        .column("five", "two", null, null, "one", "seven")
+        .decimal64Column(-5, RoundingMode.UNNECESSARY, 0, null, -1.4, 10.123, 3.0, 2.5)
+        .column(listType, Arrays.asList[Integer](1, 2), null, Arrays.asList[Integer](),
+          Arrays.asList[Integer](3, null), Arrays.asList[Integer](4),
+          Arrays.asList[Integer](5, 6, 7))
+        .column(structType, new StructData(Int.box(1), "a"), null, new StructData(null, "c"),
+          new StructData(Int.box(4), null), new StructData(Int.box(5), "e"),
+          new StructData(Int.box(6), "f"))
+        .build()) { table =>
+      GpuColumnVector.from(table, Array[DataType](IntegerType, StringType, DecimalType(10, 5),
+        ArrayType(IntegerType),
+        StructType(Seq(StructField("i", IntegerType), StructField("s", StringType)))))
+    }
+  }
+
+  private def isSpillable(broadcast: SerializeConcatHostBuffersDeserializeBatch): Boolean =
+    broadcast.hostData.isInstanceOf[SpillableHostData]
+
+  /** Spill the host copy that an executor's `broadcast` read to disk. */
+  private def spillHostCopy(broadcast: SerializeConcatHostBuffersDeserializeBatch): Unit = {
+    assert(isSpillable(broadcast))
+    val (device, host, disk) = residency
+    assert(SpillFramework.stores.hostStore.spill(broadcast.dataSize) > 0)
+    assert(residency == ((device, host - 1, disk + 1)))
+  }
+
+  /** Run `body` as a JVM whose executor plugin did not initialize the spill framework would. */
+  private def withoutSpillFramework[T](body: => T): T = {
+    val stores = SpillFramework.storesInternal
+    SpillFramework.storesInternal = null
+    try body finally SpillFramework.storesInternal = stores
+  }
+
+  /** The host data of a broadcast built on the driver. */
+  private def driverHostData(
+      broadcast: SerializeConcatHostBuffersDeserializeBatch): HostConcatResult =
+    broadcast.hostData match {
+      case PlainHostData(result) => result
+      case other => fail(s"expected the driver's host data, got $other")
+    }
+
+  /**
+   * Start writing `broadcast` on `pool`, as an eviction does, and wait until the write pauses at
+   * its first write after the `ObjectOutputStream` header, with most of the host data still to
+   * copy.
+   */
+  private def startPausedEviction(
+      pool: ExecutorService,
+      broadcast: SerializeConcatHostBuffersDeserializeBatch,
+      pausing: PausingStream): Future[Unit] = {
+    val writer = pool.submit(new Callable[Unit] {
+      override def call(): Unit = withResource(new ObjectOutputStream(pausing)) { oos =>
+        pausing.pauseNextWrite.set(true)
+        broadcast.doWriteObject(oos)
+      }
+    })
+    assert(pausing.writing.await(30, TimeUnit.SECONDS))
+    writer
+  }
+
+  /**
+   * Close `broadcast` while an eviction pauses in its write, run `whileWriting`, let the eviction
+   * finish, and run `afterWrite`. Returns the bytes the eviction wrote.
+   */
+  private def closeDuringEviction(broadcast: SerializeConcatHostBuffersDeserializeBatch)(
+      whileWriting: => Unit, afterWrite: => Unit): Array[Byte] = {
+    val written = new ByteArrayOutputStream()
+    val pausing = new PausingStream(written)
+    val pool = Executors.newSingleThreadExecutor()
+    try {
+      val writer = startPausedEviction(pool, broadcast, pausing)
+      broadcast.closeInternal()
+      whileWriting
+      pausing.mayWrite.countDown()
+      awaitOrFail(writer, "the eviction did not finish writing")
+      afterWrite
+      written.toByteArray
+    } finally {
+      // On failure, interrupt the paused writer rather than let it write closed host data
+      stop(pool)
+    }
+  }
+
+  /** Pauses an allocation of `size` bytes until `mayAllocate` is released. */
+  private class PausingAllocator(delegate: HostMemoryAllocator, size: Long)
+      extends HostMemoryAllocator {
+    val allocating = new CountDownLatch(1)
+    val mayAllocate = new CountDownLatch(1)
+
+    private def pause(amount: Long): Unit = {
+      if (amount == size) {
+        allocating.countDown()
+        assert(mayAllocate.await(30, TimeUnit.SECONDS))
+      }
+    }
+
+    override def allocate(amount: Long, preferPinned: Boolean): HostMemoryBuffer = {
+      pause(amount)
+      delegate.allocate(amount, preferPinned)
+    }
+
+    override def allocate(amount: Long): HostMemoryBuffer = {
+      pause(amount)
+      delegate.allocate(amount)
+    }
+  }
+
+  Seq[(String, () => ColumnarBatch)](
+    ("ints, strings, decimals, lists and structs", () => buildNestedBatch()),
+    ("zero rows", () => GpuColumnVector.emptyBatchFromTypes(Array(IntegerType, StringType))),
+    ("rows only", () => new ColumnarBatch(Array.empty, 1234))).foreach { case (kind, build) =>
+    test(s"an executor's copy of a broadcast of $kind writes the bytes it read") {
+      withResource(build()) { expected =>
+        val bytes = withBroadcast(makeBroadcastBatch(expected))(write)
+        for (built <- Seq(false, true); onDisk <- Seq(false, true)) {
+          withClue(s"GPU batch built: $built, copy on disk: $onDisk") {
+            withRecordedHostAllocations { recorder =>
+              withBroadcast(read(bytes)) { copy =>
+                assert(isSpillable(copy) == (expected.numCols() > 0 && expected.numRows() > 0))
+                if (built) {
+                  assertSameData(expected, copy)
+                }
+                if (onDisk && isSpillable(copy)) {
+                  spillHostCopy(copy)
+                }
+                assert(write(copy).sameElements(bytes))
+                assertSameData(expected, copy)
+              }
+              // Including the buffer that a build from disk reads the copy into
+              assert(recorder.allClosed, "a host buffer is still open")
+            }
+          }
+        }
+        // With no spill framework, the copy is a plain host buffer, written concatenated
+        val rewritten = withBroadcast(withoutSpillFramework(read(bytes))) { copy =>
+          assert(copy.hostData == null || copy.hostData.isInstanceOf[PlainHostData])
+          val rewritten = withoutSpillFramework(write(copy))
+          assertSameData(expected, copy)
+          rewritten
+        }
+        withBroadcast(read(rewritten))(assertSameData(expected, _))
+      }
+    }
+  }
+
+  test("an executor records a table header's bytes as it reads them") {
+    withResource(buildBatch()) { expected =>
+      withBroadcast(makeBroadcastBatch(expected)) { broadcast =>
+        val result = driverHostData(broadcast)
+        val stream = new ByteArrayOutputStream()
+        JCudfSerialization.writeConcatedStream(
+          Array(result.getTableHeader), Array(result.getHostBuffer), stream)
+        val serialized = stream.toByteArray
+        val in = new ByteArrayInputStream(serialized)
+        val (header, headerBytes) = SerializedHostTableUtils.readTableHeaderAndBytes(in)
+        assertResult(header.getSerializedHeaderSizeInBytes)(headerBytes.length)
+        assert(headerBytes.sameElements(serialized.take(headerBytes.length)))
+        // The stream is left at the table's data
+        assertResult(header.getDataLen)(in.available())
+        // A header cut short fails instead of returning part of a header
+        intercept[EOFException] {
+          SerializedHostTableUtils.readTableHeaderAndBytes(
+            new ByteArrayInputStream(serialized.take(headerBytes.length - 1)))
+        }
+      }
+    }
+  }
+
+  test("an executor's copy is one host handle, which spills before task data") {
+    // A handle of `priority` and its buffer, whose ref count falls to 0 when the handle spills
+    def handle(priority: Long): (SpillableHostBuffer, HostMemoryBuffer) =
+      closeOnExcept(HostMemoryBuffer.allocate(64)) { buffer =>
+        (SpillableHostBuffer.withSpillPriority(buffer, priority), buffer)
+      }
+    withResource(buildBatch()) { expected =>
+      val bytes = withBroadcast(makeBroadcastBatch(expected))(write)
+      Seq(false, true).foreach { inTask =>
+        withClue(s"read in a task: $inTask") {
+          // Two handles that spill just before the copy and just after it
+          val (firstHandle, first) = handle(SpillPriorities.BROADCAST_HOST_COPY_PRIORITY - 1)
+          val (lastHandle, last) = closeOnExcept(firstHandle) { _ =>
+            handle(SpillPriorities.BROADCAST_HOST_COPY_PRIORITY + 1)
+          }
+          withResource(Seq(firstHandle, lastHandle)) { _ =>
+            val (device, host, disk) = residency
+            val copy = if (inTask) {
+              TestUtils.withTaskContext(new MockTaskContext(taskAttemptId = 4, partitionId = 3)) {
+                read(bytes)
+              }
+            } else {
+              read(bytes)
+            }
+            withBroadcast(copy) { _ =>
+              assert(residency == ((device, host + 1, disk)))
+              // Each spill takes one handle, in priority order
+              assert(SpillFramework.stores.hostStore.spill(1) > 0)
+              assert(first.getRefCount == 0, "the first handle did not spill first")
+              assert(SpillFramework.stores.hostStore.spill(1) > 0)
+              assert(last.getRefCount == 1, "a handle of a later priority spilled before the copy")
+              assert(residency == ((device, host - 1, disk + 2)))
+              assertSameData(expected, copy)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("an executor allocates its copy pageable first, and as before with no spill framework") {
+    withResource(buildBatch()) { expected =>
+      val bytes = withBroadcast(makeBroadcastBatch(expected))(write)
+      // The preference `HostMemoryBuffer.allocate` passes when its caller names none
+      val defaultPreferPinned = withRecordedHostAllocations { recorder =>
+        withResource(HostMemoryBuffer.allocate(1))(_ => recorder.requests.head._2)
+      }
+      withRecordedHostAllocations { recorder =>
+        withBroadcast(read(bytes)) { copy =>
+          assertResult(Seq((copy.dataSize, Some(false))))(recorder.requests)
+        }
+      }
+      withRecordedHostAllocations { recorder =>
+        withBroadcast(withoutSpillFramework(read(bytes))) { copy =>
+          assertResult(Seq((copy.dataSize, defaultPreferPinned)))(recorder.requests)
+        }
+      }
+    }
+  }
+
+  test("evicting an executor's copy from disk allocates nothing and does not wait for a build") {
+    withResource(buildBatch()) { expected =>
+      val bytes = withBroadcast(makeBroadcastBatch(expected))(write)
+      val paused = new PausedBuild(bytes)
+      withBroadcast(paused.broadcast) { broadcast =>
+        spillHostCopy(broadcast)
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+          val builder = pool.submit(new Callable[SpillableColumnarBatch] {
+            override def call(): SpillableColumnarBatch = broadcast.batch
+          })
+          // The paused build holds `materializeLock`, and another task the only GPU permit
+          assert(paused.building.await(30, TimeUnit.SECONDS))
+          val evicted = withRecordedHostAllocations { recorder =>
+            whileGpuIsBusy(evict(
+              "deadlock: eviction of a copy on disk waits for a task building its GPU batch",
+              () => paused.mayBuild.countDown()) {
+              val evicted = write(broadcast)
+              // Checked before `evict` lets the build go on
+              assertResult(Seq.empty, "eviction allocated host memory")(recorder.requests)
+              evicted
+            })
+          }
+          assert(evicted.sameElements(bytes))
+          paused.mayBuild.countDown()
+          awaitOrFail(builder, "the task did not build the GPU batch from disk")
+          assertSameData(expected, broadcast)
+        } finally {
+          paused.mayBuild.countDown()
+          stop(pool)
+        }
+      }
+    }
+  }
+
+  test("a build from disk waits for an eviction reading the same file, and both finish") {
+    withResource(buildLargeBatch()) { expected =>
+      val bytes = withBroadcast(makeBroadcastBatch(expected))(write)
+      withBroadcast(read(bytes)) { broadcast =>
+        spillHostCopy(broadcast)
+        val written = new ByteArrayOutputStream()
+        val pausing = new PausingStream(written)
+        val builderThread = new AtomicReference[Thread]()
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+          // Pauses the eviction while it reads the copy's file
+          val writer = startPausedEviction(pool, broadcast, pausing)
+          val builder = submitRecorded(pool, builderThread)(broadcast.batch)
+          awaitThread(builderThread, Thread.State.BLOCKED,
+            "the build did not wait for the eviction's read")(
+            _.getClassName == classOf[DiskHandle].getName)
+          pausing.mayWrite.countDown()
+          awaitOrFail(writer, "the eviction did not finish")
+          awaitOrFail(builder, "the task did not build the GPU batch from disk")
+          assert(written.toByteArray.sameElements(bytes))
+          assertSameData(expected, broadcast)
+        } finally {
+          pausing.mayWrite.countDown()
+          stop(pool)
+        }
+      }
+    }
+  }
+
+  Seq(("in host memory", false), ("on disk", true)).foreach { case (location, onDisk) =>
+    test(s"closing a broadcast while eviction writes its copy $location keeps the copy until " +
+        "the write ends") {
+      withResource(buildLargeBatch()) { expected =>
+        val bytes = withBroadcast(makeBroadcastBatch(expected))(write)
+        withBroadcast(read(bytes)) { broadcast =>
+          if (onDisk) {
+            spillHostCopy(broadcast)
+          }
+          val held = residency
+          val written = closeDuringEviction(broadcast)(
+            whileWriting = assert(residency == held, "the eviction does not hold the copy"),
+            afterWrite = assert(residency == ((0, 0, 0)), "the eviction did not release the copy"))
+          assert(written.sameElements(bytes))
+        }
+      }
+    }
+  }
+
+  test("hostBatch reads an executor's copy from disk outside a task and the broadcast's monitor") {
+    withResource(buildBatch()) { expected =>
+      val bytes = withBroadcast(makeBroadcastBatch(expected))(write)
+      withRecordedHostAllocations { recorder =>
+        withBroadcast(read(bytes)) { broadcast =>
+          spillHostCopy(broadcast)
+          withHostAllocator(new PausingAllocator(_, broadcast.dataSize)) { allocator =>
+            val pool = Executors.newSingleThreadExecutor()
+            try {
+              // A thread with no task reads the copy, and pauses at its host allocation
+              val reader = pool.submit(new Callable[ColumnarBatch] {
+                override def call(): ColumnarBatch = broadcast.hostBatch
+              })
+              assert(allocator.allocating.await(30, TimeUnit.SECONDS))
+              // Eviction takes the broadcast's monitor, and reads the same file
+              val evicted = evict(
+                "deadlock: hostBatch holds the broadcast's monitor while it reads",
+                () => allocator.mayAllocate.countDown())(write(broadcast))
+              assert(evicted.sameElements(bytes))
+              allocator.mayAllocate.countDown()
+              withResource(awaitOrFail(reader, "hostBatch did not finish")) { actual =>
+                withResource(TestUtils.toHostBatch(expected)) { expectedHost =>
+                  TestUtils.compareBatches(expectedHost, actual)
+                }
+              }
+            } finally {
+              allocator.mayAllocate.countDown()
+              stop(pool)
+            }
+          }
+        }
+        // Including the buffer that hostBatch reads the copy into
+        assert(recorder.allClosed, "a host buffer is still open")
+      }
+    }
+  }
+
+  test("closing an executor's copy after the spill framework shut down frees nothing twice") {
+    withResource(buildBatch()) { expected =>
+      val bytes = withBroadcast(makeBroadcastBatch(expected))(write)
+      val copy = read(bytes)
+      assertSameData(expected, copy)
+      // Executor shutdown closes every handle before a finalizer can close the broadcast
+      SpillFramework.shutdown()
+      copy.closeInternal()
+    }
+  }
+
+  test("a broadcast built on the driver keeps a plain host buffer, and writes it as before") {
+    withResource(buildBatch()) { expected =>
+      withBroadcast(makeBroadcastBatch(expected)) { broadcast =>
+        val result = driverHostData(broadcast)
+        assert(residency == ((0, 0, 0)))
+        val stream = new ByteArrayOutputStream()
+        withResource(new ObjectOutputStream(stream)) { oos =>
+          JCudfSerialization.writeConcatedStream(
+            Array(result.getTableHeader), Array(result.getHostBuffer), oos)
+          oos.writeObject(GpuColumnVector.extractTypes(expected))
+        }
+        assert(write(broadcast).sameElements(stream.toByteArray))
+      }
+    }
+  }
+
+  test("an executor's copy round-trips through the serializer that Kryo registers") {
+    withResource(buildBatch()) { expected =>
+      val conf = new SparkConf().set("spark.kryo.registrator", classOf[GpuKryoRegistrator].getName)
+      val kryo = new KryoSerializer(conf).newInstance()
+      withBroadcast(makeBroadcastBatch(expected)) { broadcast =>
+        val copy = kryo.deserialize[SerializeConcatHostBuffersDeserializeBatch](
+          kryo.serialize(broadcast))
+        withBroadcast(copy) { _ =>
+          spillHostCopy(copy)
+          withBroadcast(kryo.deserialize[SerializeConcatHostBuffersDeserializeBatch](
+            kryo.serialize(copy)))(assertSameData(expected, _))
+          assertSameData(expected, copy)
+        }
+      }
+    }
+  }
+
+  test("asRDD builds each task's own spillable copy under retry, and closes it at task end") {
+    withResource(buildBatch()) { expected =>
+      val bytes = withBroadcast(makeBroadcastBatch(expected))(write)
+      withBroadcast(read(bytes, new RetryOnceBroadcast)) { broadcast =>
+        val sc = SparkSession.active.sparkContext
+        val broadcastVar = sc.broadcast[Any](broadcast)
+        try {
+          val handles = SpillFramework.stores.hostStore.numHandles
+          RetryOnceBroadcast.builds.set(0)
+          val seen = GpuBroadcastHelper.asRDD(sc, broadcastVar).mapPartitions { batches =>
+            // The task deserialized its copy before it computes the partition
+            val taskHandles = SpillFramework.stores.hostStore.numHandles
+            batches.map(batch => withResource(batch)(b => (b.numRows(), taskHandles)))
+          }.collect()
+          assertResult(Seq((expected.numRows(), handles + 1)))(seen.toSeq)
+          assertResult(2, "the build was not retried")(RetryOnceBroadcast.builds.get)
+          assertResult(handles, "the task's copy outlived the task")(
+            SpillFramework.stores.hostStore.numHandles)
+        } finally {
+          broadcastVar.destroy()
+        }
+      }
+    }
+  }
+}
+
+/** A broadcast whose first GPU build in this JVM fails with a retry OOM. */
+class RetryOnceBroadcast
+    extends SerializeConcatHostBuffersDeserializeBatch(null, Seq.empty, 0, 0L) {
+  override protected def buildGpuBatch(): SpillableColumnarBatch = {
+    if (RetryOnceBroadcast.builds.incrementAndGet() == 1) {
+      throw new GpuRetryOOM("injected by the test")
+    }
+    super.buildGpuBatch()
+  }
+}
+
+object RetryOnceBroadcast {
+  val builds = new AtomicInteger(0)
 }

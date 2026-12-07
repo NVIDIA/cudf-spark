@@ -20,6 +20,7 @@ import java.io.File
 
 import ai.rapids.cudf.{ColumnVector, DType, HostColumnVectorCore, Table}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.shims.SparkShimImpl
 import org.scalatest.Assertions
 
@@ -30,7 +31,7 @@ import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.{MockTaskContext, MockTaskContextBase}
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColumnVector}
 
 /** A collection of utility methods useful in tests. */
 object TestUtils extends Assertions {
@@ -85,6 +86,16 @@ object TestUtils extends Assertions {
     (0 until expected.getNumberOfColumns).foreach { i =>
       compareColumns(expected.getColumn(i), actual.getColumn(i))
     }
+  }
+
+  /**
+   * Helper to create a host-backed ColumnarBatch from a gpu-backed ColumnarBatch
+   */
+  def toHostBatch(gpuBatch: ColumnarBatch): ColumnarBatch = {
+    val hostColumns = GpuColumnVector
+        .extractColumns(gpuBatch)
+        .safeMap(_.copyToHost().asInstanceOf[SparkColumnVector])
+    new ColumnarBatch(hostColumns, gpuBatch.numRows())
   }
 
   /** Compare the equality of two [[ColumnarBatch]] instances */

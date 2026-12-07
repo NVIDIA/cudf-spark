@@ -16,8 +16,10 @@
 
 package com.nvidia.spark.rapids.spill
 
-import java.io.File
+import java.io.{File, OutputStream}
 import java.math.RoundingMode
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import ai.rapids.cudf._
 import com.nvidia.spark.rapids._
@@ -223,46 +225,73 @@ trait SpillUnitTestBase extends FunSuiteWithTempDir {
     }
   }
 
-  protected final def readWriteTestWithBatches(conf: SparkConf, numBatches: Int): Unit = {
+  /** Run `body` with the disk store replaced by one built from `conf`, under the temp dir. */
+  protected final def withDiskStore[T](conf: SparkConf)(body: DiskHandleStore => T): T = {
     val originalDiskStore = SpillFramework.stores.diskStore
     val diskConf = conf.clone().set("spark.local.dir", TEST_FILES_ROOT.getAbsolutePath)
-    val dataTypes = Array[DataType](LongType, DecimalType(DType.DECIMAL64_MAX_PRECISION, 3))
-    var paths = Seq.empty[File]
     try {
       withResource(new DiskHandleStore(diskConf)) { diskStore =>
         SpillFramework.stores.diskStore = diskStore
-        withResource((0 until numBatches).safeMap { i =>
-          SpillableColumnarBatchFromBufferHandle(buildContiguousTable(i * 100, 8), dataTypes)
-        }) { handles =>
-          assert(SpillFramework.stores.deviceStore.numHandles == numBatches)
-          assert(SpillFramework.stores.deviceStore.spill(Long.MaxValue) > 0)
-          assert(SpillFramework.stores.hostStore.spill(Long.MaxValue) > 0)
-          assert(SpillFramework.stores.deviceStore.numHandles == 0)
-          assert(SpillFramework.stores.hostStore.numHandles == 0)
-          assert(diskStore.numHandles == numBatches)
-          val diskHandles = handles.map(_.host.flatMap(_.disk).get)
-          assert(diskHandles.forall(_.blockId.name.startsWith("temp_local_")))
-          assert(diskHandles.forall(_.offset == 0))
-          paths = diskHandles.map(h => diskStore.getFile(h.blockId))
-          assert(paths.distinct.size == numBatches)
-          assert(paths.forall(_.exists()))
-          handles.zipWithIndex.foreach { case (handle, i) =>
-            withResource(buildContiguousTable(i * 100, 8)) { expected =>
-              withResource(expected.getTable) { table =>
-                withResource(GpuColumnVector.from(table, dataTypes)) { expectedBatch =>
-                  withResource(handle.materialize(dataTypes)) { actualBatch =>
-                    TestUtils.compareBatches(expectedBatch, actualBatch)
-                  }
+        body(diskStore)
+      }
+    } finally {
+      SpillFramework.stores.diskStore = originalDiskStore
+    }
+  }
+
+  protected final def readWriteTestWithBatches(conf: SparkConf, numBatches: Int): Unit = {
+    val dataTypes = Array[DataType](LongType, DecimalType(DType.DECIMAL64_MAX_PRECISION, 3))
+    var paths = Seq.empty[File]
+    withDiskStore(conf) { diskStore =>
+      withResource((0 until numBatches).safeMap { i =>
+        SpillableColumnarBatchFromBufferHandle(buildContiguousTable(i * 100, 8), dataTypes)
+      }) { handles =>
+        assert(SpillFramework.stores.deviceStore.numHandles == numBatches)
+        assert(SpillFramework.stores.deviceStore.spill(Long.MaxValue) > 0)
+        assert(SpillFramework.stores.hostStore.spill(Long.MaxValue) > 0)
+        assert(SpillFramework.stores.deviceStore.numHandles == 0)
+        assert(SpillFramework.stores.hostStore.numHandles == 0)
+        assert(diskStore.numHandles == numBatches)
+        val diskHandles = handles.map(_.host.flatMap(_.disk).get)
+        assert(diskHandles.forall(_.blockId.name.startsWith("temp_local_")))
+        assert(diskHandles.forall(_.offset == 0))
+        paths = diskHandles.map(h => diskStore.getFile(h.blockId))
+        assert(paths.distinct.size == numBatches)
+        assert(paths.forall(_.exists()))
+        handles.zipWithIndex.foreach { case (handle, i) =>
+          withResource(buildContiguousTable(i * 100, 8)) { expected =>
+            withResource(expected.getTable) { table =>
+              withResource(GpuColumnVector.from(table, dataTypes)) { expectedBatch =>
+                withResource(handle.materialize(dataTypes)) { actualBatch =>
+                  TestUtils.compareBatches(expectedBatch, actualBatch)
                 }
               }
             }
           }
         }
-        assert(diskStore.numHandles == 0)
-        assert(paths.forall(!_.exists()))
       }
-    } finally {
-      SpillFramework.stores.diskStore = originalDiskStore
+      assert(diskStore.numHandles == 0)
+      assert(paths.forall(!_.exists()))
+    }
+  }
+
+  /**
+   * Writes to `written`, pausing the first write after `pauseNextWrite` is set until `mayWrite`
+   * is released.
+   */
+  protected class PausingStream(written: OutputStream) extends OutputStream {
+    val pauseNextWrite = new AtomicBoolean(false)
+    val writing = new CountDownLatch(1)
+    val mayWrite = new CountDownLatch(1)
+
+    override def write(b: Int): Unit = write(Array(b.toByte), 0, 1)
+
+    override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+      if (pauseNextWrite.compareAndSet(true, false)) {
+        writing.countDown()
+        assert(mayWrite.await(30, TimeUnit.SECONDS))
+      }
+      written.write(b, off, len)
     }
   }
 

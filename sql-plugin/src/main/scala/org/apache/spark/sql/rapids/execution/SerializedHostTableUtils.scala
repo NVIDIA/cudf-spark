@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,12 +16,13 @@
 
 package org.apache.spark.sql.rapids.execution
 
-import java.io.{DataInputStream, InputStream}
+import java.io.{ByteArrayOutputStream, DataInputStream, InputStream}
 
 import ai.rapids.cudf.{HostMemoryBuffer, JCudfSerialization}
 import com.nvidia.spark.rapids.Arm.closeOnExcept
 import com.nvidia.spark.rapids.RapidsHostColumnVector
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import org.apache.commons.io.input.TeeInputStream
 
 import org.apache.spark.sql.types.DataType
 
@@ -32,17 +33,49 @@ object SerializedHostTableUtils {
   def readTableHeaderAndBuffer(
       in: InputStream): (JCudfSerialization.SerializedTableHeader, HostMemoryBuffer) = {
     val din = new DataInputStream(in)
+    val header = readTableHeader(din)
+    (header, readTableData(din, header, HostMemoryBuffer.allocate(header.getDataLen)))
+  }
+
+  /**
+   * Read a cuDF serialized table header from an input stream, with the bytes it was read from.
+   * `DataInputStream` reads no further than it needs, so `in` is left at the table's data.
+   */
+  def readTableHeaderAndBytes(
+      in: InputStream): (JCudfSerialization.SerializedTableHeader, Array[Byte]) = {
+    val recorded = new ByteArrayOutputStream()
+    val header = readTableHeader(new DataInputStream(new TeeInputStream(in, recorded)))
+    val bytes = recorded.toByteArray
+    if (bytes.length != header.getSerializedHeaderSizeInBytes) {
+      throw new IllegalStateException(s"Read ${bytes.length} bytes for a serialized table " +
+        s"header of ${header.getSerializedHeaderSizeInBytes} bytes")
+    }
+    (header, bytes)
+  }
+
+  /**
+   * Read the data of a cuDF serialized table, whose `header` was just read from `in`, into
+   * `buffer`. Closes `buffer` if the read fails.
+   */
+  def readTableData(
+      in: InputStream,
+      header: JCudfSerialization.SerializedTableHeader,
+      buffer: HostMemoryBuffer): HostMemoryBuffer = {
+    closeOnExcept(buffer) { _ =>
+      JCudfSerialization.readTableIntoBuffer(in, header, buffer)
+      if (!header.wasDataRead()) {
+        throw new IllegalStateException("Could not read serialized table data")
+      }
+      buffer
+    }
+  }
+
+  private def readTableHeader(din: DataInputStream): JCudfSerialization.SerializedTableHeader = {
     val header = new JCudfSerialization.SerializedTableHeader(din)
     if (!header.wasInitialized()) {
       throw new IllegalStateException("Could not read serialized table header")
     }
-    closeOnExcept(HostMemoryBuffer.allocate(header.getDataLen)) { buffer =>
-      JCudfSerialization.readTableIntoBuffer(din, header, buffer)
-      if (!header.wasDataRead()) {
-        throw new IllegalStateException("Could not read serialized table data")
-      }
-      (header, buffer)
-    }
+    header
   }
 
   /**

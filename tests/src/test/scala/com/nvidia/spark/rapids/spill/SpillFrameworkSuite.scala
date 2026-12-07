@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids.spill
 import java.io.{File, OutputStream}
 import java.nio.ByteBuffer
 import java.nio.channels.InterruptibleChannel
+import java.util.concurrent.{Callable, Executors, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
 
@@ -375,7 +376,7 @@ class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
     }
   }
 
-  test("host originated: get a host memory buffer over 2 GiB after spill to disk") {
+  test("host originated: get and write a host memory buffer over 2 GiB after spill to disk") {
     // Past Integer.MAX_VALUE bytes, a copy count that is an Int no longer fits
     val len = (1L << 31) + 1
     val spillableBuffer = closeOnExcept(HostMemoryBuffer.allocate(len)) { hmb =>
@@ -383,11 +384,79 @@ class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
       SpillableHostBuffer(hmb, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
     }
     withResource(spillableBuffer) { _ =>
+      val fromHost = new PatternCheckingStream
+      spillableBuffer.writeTo(fromHost)
+      assertResult(len)(fromHost.count)
       assertResult(len)(SpillFramework.stores.hostStore.spill(len))
       assertResult(1)(SpillFramework.stores.diskStore.numHandles)
       withResource(spillableBuffer.getHostBuffer()) { memoryBuffer =>
         assertResult(len)(memoryBuffer.getLength)
         assertPattern(memoryBuffer)
+      }
+      val fromDisk = new PatternCheckingStream
+      spillableBuffer.writeTo(fromDisk)
+      assertResult(len)(fromDisk.count)
+    }
+  }
+
+  private def spillConf(compressionEnabled: Boolean, encryptionEnabled: Boolean): SparkConf =
+    new SparkConf(false)
+      .set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled.toString)
+      .set("spark.io.compression.codec", "zstd")
+      .set("spark.shuffle.spill.compress", compressionEnabled.toString)
+
+  for {
+    compressionEnabled <- Seq(false, true)
+    encryptionEnabled <- Seq(false, true)
+  } {
+    test("host originated: writeTo copies from host memory and from disk with " +
+        s"compression=$compressionEnabled encryption=$encryptionEnabled") {
+      withDiskStore(spillConf(compressionEnabled, encryptionEnabled)) { diskStore =>
+        val len = 3L << 20
+        val spillableBuffer = closeOnExcept(HostMemoryBuffer.allocate(len)) { hmb =>
+          writePattern(hmb)
+          SpillableHostBuffer(hmb, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+        }
+        withResource(spillableBuffer) { _ =>
+          val fromHost = new PatternCheckingStream
+          spillableBuffer.writeTo(fromHost)
+          assertResult(len)(fromHost.count)
+          assertResult(len)(SpillFramework.stores.hostStore.spill(len))
+          assertResult(1)(diskStore.numHandles)
+          val fromDisk = new PatternCheckingStream
+          spillableBuffer.writeTo(fromDisk)
+          assertResult(len)(fromDisk.count)
+        }
+      }
+    }
+  }
+
+  test("host originated: a buffer does not spill while writeTo copies it") {
+    val len = 3L << 20
+    val spillableBuffer = closeOnExcept(HostMemoryBuffer.allocate(len)) { hmb =>
+      writePattern(hmb)
+      SpillableHostBuffer(hmb, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    }
+    withResource(spillableBuffer) { _ =>
+      val written = new PatternCheckingStream
+      // Pauses at its first write, with the whole buffer still to copy
+      val pausing = new PausingStream(written)
+      pausing.pauseNextWrite.set(true)
+      val pool = Executors.newSingleThreadExecutor()
+      try {
+        val writer = pool.submit(new Callable[Unit] {
+          override def call(): Unit = spillableBuffer.writeTo(pausing)
+        })
+        assert(pausing.writing.await(30, TimeUnit.SECONDS))
+        assertResult(0)(SpillFramework.stores.hostStore.spill(len))
+        pausing.mayWrite.countDown()
+        writer.get(30, TimeUnit.SECONDS)
+        assertResult(len)(written.count)
+        assertResult(len)(SpillFramework.stores.hostStore.spill(len))
+      } finally {
+        pausing.mayWrite.countDown()
+        pool.shutdownNow()
+        assert(pool.awaitTermination(30, TimeUnit.SECONDS))
       }
     }
   }
