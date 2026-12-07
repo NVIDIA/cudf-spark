@@ -1988,10 +1988,42 @@ def test_iceberg_metadata_only_with_partition_spec_evolution(
 def test_iceberg_small_file_combine_with_add_files_identity_partition(
         format_version, spark_tmp_table_factory, reader_type):
     table = _create_iceberg_add_files_identity_partition_table(format_version, spark_tmp_table_factory)
-    # Imported partitioned Parquet files materialize `a` from the path, not the file payload.
-    assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: spark.sql(f"SELECT a, b FROM {table}"),
-        conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
+    _set_iceberg_open_file_cost_to_zero(table)
+    for projection in ('a, b', 'b, a'):
+        gpu_frames = []
+
+        def read_table(spark):
+            df = spark.sql(f"SELECT {projection} FROM {table}")
+            assert df.rdd.getNumPartitions() == 1
+            if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+                gpu_frames.append(df)
+            return df
+
+        # Imported partitioned Parquet files materialize `a` from the path, not the file payload.
+        assert_gpu_and_cpu_are_equal_collect(
+            read_table,
+            conf={
+                **iceberg_read_enabled_conf,
+                'spark.rapids.sql.format.parquet.reader.type': reader_type,
+                'spark.rapids.sql.reader.multithreaded.combine.sizeBytes': '64m',
+                'spark.rapids.sql.reader.multithreaded.combine.waitTime': '5000'})
+        if reader_type in ('COALESCING', 'MULTITHREADED'):
+            nodes = [gpu_frames[0]._jdf.queryExecution().executedPlan()]
+            while nodes:
+                node = nodes.pop()
+                if node.getClass().getSimpleName() == 'GpuBatchScanExec':
+                    batches = node.metrics().get('numOutputBatches').get().value()
+                    if reader_type == 'COALESCING':
+                        assert batches == 1, \
+                            f"Expected 12 imported files across 3 partitions to combine into 1 batch, got {batches}"
+                    else:
+                        assert 0 < batches < 12, \
+                            f"Expected MULTITHREADED reader to combine 12 imported files across 3 partitions, got {batches}"
+                    break
+                children = node.children()
+                nodes.extend(children.apply(i) for i in range(children.size()))
+            else:
+                raise AssertionError('GpuBatchScanExec was not executed')
 
 
 @iceberg

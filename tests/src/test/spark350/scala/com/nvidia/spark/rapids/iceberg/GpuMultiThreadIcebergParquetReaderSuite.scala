@@ -24,8 +24,8 @@ import java.nio.file.Files
 import java.util.{HashMap => JHashMap}
 import java.util.concurrent.CompletableFuture
 
-import com.nvidia.spark.rapids.{CombineConf, GpuColumnVector, PerfIO, PerfIOConf,
-  RmmSparkRetrySuiteBase, ThreadPoolConfBuilder}
+import com.nvidia.spark.rapids.{CombineConf, GpuColumnVector, GpuMetric, NoopMetric, PerfIO,
+  PerfIOConf, RmmSparkRetrySuiteBase, ThreadPoolConfBuilder}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
 import com.nvidia.spark.rapids.iceberg.parquet._
@@ -80,8 +80,8 @@ class GpuMultiThreadIcebergParquetReaderSuite
   private val defaultColumnBytes = 1L << 20
   for ((sameConstants, metadataColumns) <- Seq(
       (false, false), (true, false), (false, true), (true, true))) {
-    test(s"actual Iceberg reader combines metadata-only files only when constants match: " +
-        s"sameConstants=$sameConstants, metadataColumns=$metadataColumns") {
+    test(s"actual Iceberg reader combines identity-partition files and splits differing " +
+        s"metadata constants: sameConstants=$sameConstants, metadataColumns=$metadataColumns") {
       val dir = Files.createTempDirectory("iceberg-metadata-combine")
       val taskContext = new MockTaskContext(1, 0)
       TrampolineUtil.setTaskContext(taskContext)
@@ -151,7 +151,7 @@ class GpuMultiThreadIcebergParquetReaderSuite
             val reader = icebergReader.reader
             def readFile(index: Int) = {
               val runner = reader.getBatchRunner(taskContext,
-                files(index).sparkPartitionedFile, hadoopConf, Array.empty)
+                icebergReader.sparkPartitionedFiles(index), hadoopConf, Array.empty)
               // Finish each real worker before combining, independent of scheduling or wait time.
               CompletableFuture.supplyAsync(() => {
                 try {
@@ -170,16 +170,19 @@ class GpuMultiThreadIcebergParquetReaderSuite
                     assert(secondMeta.isInstanceOf[HostMemoryEmptyMetaData])
                     assert(firstMeta.memBuffersAndSizes.map(_.numRows).sum == firstRows)
                     assert(secondMeta.memBuffersAndSizes.map(_.numRows).sum == secondRows)
+                    val shouldCombine = sameConstants || !metadataColumns
                     withResource(reader.combineHMBs(Array(firstMeta, secondMeta))) { combined =>
-                      val expectedRows = if (sameConstants) firstRows + secondRows else firstRows
+                      val expectedRows =
+                        if (shouldCombine) firstRows + secondRows else firstRows
                       assert(combined.memBuffersAndSizes.map(_.numRows).sum == expectedRows)
-                      if (!sameConstants) {
+                      if (!shouldCombine) {
                         assert(combined eq firstMeta)
                       }
                       // The retry-suite fixture owns the GPU; the mock task has no SparkEnv.
                       TrampolineUtil.unsetTaskContext()
-                      // With different constants, secondMeta was excluded from the first result.
-                      val results = if (sameConstants) Seq(combined) else Seq(combined, secondMeta)
+                      // Incompatible metadata constants leave secondMeta out of combined.
+                      val results =
+                        if (shouldCombine) Seq(combined) else Seq(combined, secondMeta)
                       val batchSizes = scala.collection.mutable.ArrayBuffer[Int]()
                       val actual = results.flatMap { metadata =>
                         reader.readBatches(metadata).flatMap { batch =>
@@ -217,7 +220,7 @@ class GpuMultiThreadIcebergParquetReaderSuite
                           Vector.fill(secondRows)(("", secondConstant))
                       }
                       assert(actual == expected)
-                      val expectedBatchSizes = if (sameConstants) {
+                      val expectedBatchSizes = if (shouldCombine) {
                         Seq(firstRows + secondRows)
                       } else {
                         Seq(firstRows, secondRows)
@@ -226,6 +229,170 @@ class GpuMultiThreadIcebergParquetReaderSuite
                     }
                   }
                 }
+              }
+            }
+          }
+        }
+      } finally {
+        try {
+          taskContext.markTaskComplete()
+        } finally {
+          TrampolineUtil.unsetTaskContext()
+          FileUtil.fullyDelete(dir.toFile)
+        }
+      }
+    }
+  }
+
+  for ((useCoalescing, partFirst) <- Seq(
+      (true, false), (true, true), (false, false), (false, true))) {
+    test(s"combines physical + synthesized identity-partition files with type promotion " +
+        s"and prunes unprojected partition fields: coalescing=$useCoalescing, " +
+        s"partFirst=$partFirst") {
+      val dir = Files.createTempDirectory("iceberg-partition-combine")
+      val taskContext = new MockTaskContext(1, 0)
+      TrampolineUtil.setTaskContext(taskContext)
+      try {
+        val hadoopConf = new Configuration()
+        val rowCounts = Seq(2, 3, 4)
+        // Int partition values promoted to LongType in expectedSchema, plus an unprojected
+        // partition field (id=99) that must NOT be materialized in partitionSchema.
+        val intPartValues = Seq(Int.box(2451545), null, Int.box(2451547))
+        val paths = rowCounts.indices.map(i => new Path(dir.resolve(s"f$i.parquet").toUri))
+        paths.zip(rowCounts).foreach { case (p, n) => writeFile(p, n, hadoopConf) }
+
+        withResource(new HadoopFileIO(hadoopConf)) { fileIO =>
+          val rapidsFileIO = new IcebergFileIO(fileIO)
+          val files = paths.map(p => IcebergPartitionedFile(rapidsFileIO.newInputFile(p.toString)))
+          val partValuesByFile = files.zip(intPartValues).toMap
+          val partField = Types.NestedField.optional(partitionFieldId, "a", Types.LongType.get())
+          val dataField = Types.NestedField.optional(payloadFieldId, "b", Types.LongType.get())
+          val expectedSchema = if (partFirst) {
+            new Schema(partField, dataField)
+          } else {
+            new Schema(dataField, partField)
+          }
+          val poolBuilder = new ThreadPoolConfBuilder(2, true, 1L << 20, 10000L, false)
+          val threadConf: ThreadConf = if (useCoalescing) {
+            MultiFile(poolBuilder, hasFilePathMetadata = false, hasRowPositionMetadata = false)
+          } else {
+            MultiThread(
+              poolBuilder,
+              maxNumFilesProcessed = files.size,
+              CombineConf(1L << 20, 5000),
+              disableCombining = false,
+              hasFilePathMetadata = false,
+              hasRowPositionMetadata = false)
+          }
+          val conf = GpuIcebergParquetReaderConf(
+            caseSensitive = true,
+            hadoopConf,
+            maxBatchSizeRows = 1000,
+            maxBatchSizeBytes = 1L << 20,
+            targetBatchSizeBytes = 1L << 20,
+            maxGpuColumnSizeBytes = defaultColumnBytes,
+            useChunkedReader = false,
+            maxChunkedReaderMemoryUsageSizeBytes = 0,
+            skipReadEstimate = true,
+            parquetDebugDumpPrefix = None,
+            parquetDebugDumpAlways = false,
+            metrics = Map.empty[String, GpuMetric].withDefaultValue(NoopMetric),
+            threadConf = threadConf,
+            expectedSchema = expectedSchema,
+            nameMapping = None,
+            validateDeletionVectorCrc = false)
+
+          val constantsProvider: IcebergPartitionedFile => java.util.Map[Integer, _] = file => {
+            val map = new JHashMap[Integer, Any]()
+            map.put(partitionFieldId, partValuesByFile(file))
+            map.put(99, UTF8String.fromString("unprojected-partition-col"))
+            map
+          }
+
+          if (useCoalescing) {
+            withResource(new GpuCoalescingIcebergParquetReader(
+                rapidsFileIO, files, constantsProvider, conf)) { coalescingReader =>
+              val batches =
+                scala.collection.mutable.ArrayBuffer[(Int, Vector[(Option[Long], Long)])]()
+              while (coalescingReader.hasNext) {
+                withResource(coalescingReader.next()) { batch =>
+                  val partIdx = if (partFirst) 0 else 1
+                  val dataIdx = if (partFirst) 1 else 0
+                  withResource(batch.column(partIdx).asInstanceOf[GpuColumnVector].copyToHost()) {
+                    partCol =>
+                      withResource(
+                        batch.column(dataIdx).asInstanceOf[GpuColumnVector].copyToHost()) {
+                        dataCol =>
+                          val rows = (0 until batch.numRows()).map { r =>
+                            val p = if (partCol.isNullAt(r)) None else Some(partCol.getLong(r))
+                            (p, dataCol.getLong(r))
+                          }.toVector
+                          batches += ((batch.numRows(), rows))
+                      }
+                  }
+                }
+              }
+              assert(batches.map(_._1).toSeq == Seq(rowCounts.sum))
+              val expectedRows = rowCounts.zip(intPartValues).flatMap { case (n, partVal) =>
+                val pOpt = Option(partVal).map(_.longValue())
+                (0 until n).map(i => (pOpt, i.toLong))
+              }.toVector
+              assert(batches.flatMap(_._2).toVector == expectedRows)
+            }
+          } else {
+            withResource(new GpuMultiThreadIcebergParquetReader(
+                rapidsFileIO, files, constantsProvider, _ => None, _ => None, conf)) { mtReader =>
+              assert(mtReader.sparkPartitionedFiles.forall(_.partitionValues.numFields == 1))
+              val reader = mtReader.reader
+              val runnerResults = files.indices.map { idx =>
+                val runner = reader.getBatchRunner(taskContext,
+                  mtReader.sparkPartitionedFiles(idx), hadoopConf, Array.empty)
+                CompletableFuture.supplyAsync(() => {
+                  try {
+                    runner.call()
+                  } finally {
+                    TrampolineUtil.unsetTaskContext()
+                  }
+                }).get()
+              }
+              try {
+                val metas = runnerResults.map(_.data).toArray
+                try {
+                  withResource(reader.combineHMBs(metas)) { combined =>
+                    assert(combined.memBuffersAndSizes.map(_.numRows).sum == rowCounts.sum)
+                    TrampolineUtil.unsetTaskContext()
+                    val batches = reader.readBatches(combined).map { batch =>
+                      withResource(batch) { _ =>
+                        val partIdx = if (partFirst) 0 else 1
+                        val dataIdx = if (partFirst) 1 else 0
+                        withResource(
+                          batch.column(partIdx).asInstanceOf[GpuColumnVector].copyToHost()) {
+                          partCol =>
+                            withResource(
+                              batch.column(dataIdx).asInstanceOf[GpuColumnVector].copyToHost()) {
+                              dataCol =>
+                                val rows = (0 until batch.numRows()).map { r =>
+                                  val p =
+                                    if (partCol.isNullAt(r)) None else Some(partCol.getLong(r))
+                                  (p, dataCol.getLong(r))
+                                }.toVector
+                                (batch.numRows(), rows)
+                            }
+                        }
+                      }
+                    }.toVector
+                    assert(batches.map(_._1) == Vector(rowCounts.sum))
+                    val expectedRows = rowCounts.zip(intPartValues).flatMap { case (n, partVal) =>
+                      val pOpt = Option(partVal).map(_.longValue())
+                      (0 until n).map(i => (pOpt, i.toLong))
+                    }.toVector
+                    assert(batches.flatMap(_._2) == expectedRows)
+                  }
+                } finally {
+                  metas.foreach(_.close())
+                }
+              } finally {
+                runnerResults.foreach(_.close())
               }
             }
           }

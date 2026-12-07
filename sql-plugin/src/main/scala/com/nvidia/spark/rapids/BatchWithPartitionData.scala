@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,7 +25,7 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetry
 import com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.types.{StringType, StructType}
+import org.apache.spark.sql.types.{BinaryType, StringType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
@@ -272,7 +272,9 @@ object BatchWithPartitionDataUtils {
       // Splitting occurs if for any column, maximum rows we can fit is less than rows in partition.
       splitOccurred = maxRows < rowsInPartition
       if (splitOccurred) {
-        currentBatch.append(PartitionRowData(valuesInPartition, maxRows))
+        if (maxRows > 0) {
+          currentBatch.append(PartitionRowData(valuesInPartition, maxRows))
+        }
         resultBatches.append(currentBatch.toArray)
         currentBatch.clear()
         java.util.Arrays.fill(sizeOfBatch, 0)
@@ -308,7 +310,11 @@ object BatchWithPartitionDataUtils {
         && !values.isNullAt(colIndex) =>
         // Assumption: Columns of other data type would not have fit already. Do nothing.
         val sizeOfSingleValue = values.getUTF8String(colIndex).numBytes
-        rowNum * sizeOfSingleValue
+        rowNum.toLong * sizeOfSingleValue
+      case (field, colIndex) if field.dataType == BinaryType
+        && !values.isNullAt(colIndex) =>
+        val sizeOfSingleValue = values.getBinary(colIndex).length
+        rowNum.toLong * sizeOfSingleValue
       case _ => 0L
     }
   }
@@ -319,19 +325,27 @@ object BatchWithPartitionDataUtils {
    */
   private def calculateMaxRows(rowNum: Int, values: InternalRow, partSchema: StructType,
       sizeOfBatch: Array[Long], maxGpuColumnSizeBytes: Long): Int = {
+    def maxRowsForValueSize(sizeOfSingleValue: Int, colIndex: Int): Int = {
+      if (sizeOfSingleValue == 0 || rowNum == 0) {
+        rowNum
+      } else {
+        require(sizeOfSingleValue <= maxGpuColumnSizeBytes,
+          s"Partition value of $sizeOfSingleValue bytes exceeds max GPU column size " +
+            s"$maxGpuColumnSizeBytes bytes")
+        val availableSpace = maxGpuColumnSizeBytes - sizeOfBatch(colIndex)
+        val maxRows = math.min(Int.MaxValue.toLong, availableSpace / sizeOfSingleValue).toInt
+        // Cap it at rowNum to ensure it doesn't exceed the available rows in the partition
+        Math.min(maxRows, rowNum)
+      }
+    }
+
     partSchema.zipWithIndex.map {
       case (field, colIndex) if field.dataType == StringType
         && !values.isNullAt(colIndex) =>
-        val sizeOfSingleValue = values.getUTF8String(colIndex).numBytes
-        if (sizeOfSingleValue == 0) {
-          // All rows can fit
-          rowNum
-        } else {
-          val availableSpace = maxGpuColumnSizeBytes - sizeOfBatch(colIndex)
-          val maxRows = (availableSpace / sizeOfSingleValue).toInt
-          // Cap it at rowNum to ensure it doesn't exceed the available rows in the partition
-          Math.min(maxRows, rowNum)
-        }
+        maxRowsForValueSize(values.getUTF8String(colIndex).numBytes, colIndex)
+      case (field, colIndex) if field.dataType == BinaryType
+        && !values.isNullAt(colIndex) =>
+        maxRowsForValueSize(values.getBinary(colIndex).length, colIndex)
       case _ => rowNum
     }.min
   }

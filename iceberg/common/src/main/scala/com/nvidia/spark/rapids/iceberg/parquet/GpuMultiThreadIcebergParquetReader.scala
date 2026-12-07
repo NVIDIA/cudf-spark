@@ -32,8 +32,9 @@ import com.nvidia.spark.rapids.parquet.{CpuCompressionConfig, HostMemoryBuffersW
   HostMemoryEmptyMetaData, MultiFileCloudParquetPartitionReader, ParquetDataBlock}
 
 import org.apache.spark.TaskContext
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.datasources.PartitionedFile
-import org.apache.spark.sql.types.{LongType, StructType}
+import org.apache.spark.sql.types.LongType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuMultiThreadIcebergParquetReader(
@@ -53,6 +54,19 @@ class GpuMultiThreadIcebergParquetReader(
   private val pendingTimers = new ConcurrentHashMap[String, AtomicLong]()
 
   private var inited = false
+  private val multiThreadConf = conf.threadConf.asInstanceOf[MultiThread]
+  private lazy val fileConstants: Map[IcebergPartitionedFile, JMap[Integer, _]] =
+    files.map(f => f -> constantsProvider(f)).toMap
+  private lazy val partProjection: IcebergPartitionProjection =
+    IcebergPartitionProjection.create(
+      conf.expectedSchema,
+      files,
+      fileConstants,
+      enabled = !multiThreadConf.disableCombining)
+  // Visible for testing
+  private[iceberg] lazy val sparkPartitionedFiles: Array[PartitionedFile] = files.map { file =>
+    file.sparkPartitionedFile(partProjection.partitionValues(fileConstants(file)))
+  }.toArray
   // Visible for testing
   private[iceberg] lazy val reader = createParquetReader()
 
@@ -101,9 +115,6 @@ class GpuMultiThreadIcebergParquetReader(
   }
 
   private def createParquetReader() = {
-    val sparkPartitionedFiles = files.map(_.sparkPartitionedFile).toArray
-    val multiThreadConf = conf.threadConf.asInstanceOf[MultiThread]
-
     inited = true
     new MultiFileCloudParquetPartitionReader(
       rapidsFileIO,
@@ -122,7 +133,7 @@ class GpuMultiThreadIcebergParquetReader(
       conf.skipReadEstimate,
       CpuCompressionConfig.disabled(),
       conf.metrics,
-      new StructType(), // iceberg handles partition value by itself
+      partProjection.partitionSchema,
       multiThreadConf.poolConfBuilder.build(),
       multiThreadConf.maxNumFilesProcessed,
       false, // ignoreMissingFiles
@@ -217,16 +228,39 @@ class GpuMultiThreadIcebergParquetReader(
     val deletionVector = deletionVectorProvider(icebergFile)
     closeOnExcept(deletionVector) { _ =>
       val requiredSchema = deleteFilter.map(_.requiredSchema).getOrElse(conf.expectedSchema)
+      val constants = fileConstants(icebergFile)
+      val usePartProjection = !partProjection.isEmpty && deletionVector.isEmpty
+      val partValues = if (usePartProjection) {
+        partProjection.partitionValues(constants)
+      } else {
+        InternalRow.empty
+      }
+      val parquetReqSchema = if (usePartProjection) {
+        partProjection.parquetRequiredSchema(requiredSchema, constants)
+      } else {
+        requiredSchema
+      }
+      val appendedFields = if (usePartProjection) {
+        partProjection.appendedFieldsForPostProcessor(constants)
+      } else {
+        Seq.empty
+      }
 
       val (filteredParquet, shadedFileReadSchema) =
-        super.filterParquetBlocks(icebergFile, requiredSchema, deletionVector.isDefined)
+        super.filterParquetBlocks(
+          icebergFile,
+          requiredSchema,
+          deletionVector.isDefined,
+          Some(parquetReqSchema),
+          partValues)
 
       val postProcessor = new GpuParquetReaderPostProcessor(
         filteredParquet,
-        constantsProvider(icebergFile),
+        constants,
         requiredSchema,
         shadedFileReadSchema,
-        conf.metrics)
+        conf.metrics,
+        appendedFields)
 
       deletionVector.foreach { dv =>
         val oldVector = deletionVectors.put(icebergFile, dv)

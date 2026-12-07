@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -49,6 +49,20 @@ class BatchWithPartitionDataSuite extends RmmSparkRetrySuiteBase {
     val resultRowCounts = resultPartitions.flatMap(_.map(_.rowNum)).sum
     val expectedRowCounts = partitionRowData.map(_.rowNum).sum
     assert(resultRowCounts == expectedRowCounts)
+  }
+
+  test("binary partition values respect column size limit and reject oversized single values") {
+    val schema = StructType(Array(StructField("bin_part", BinaryType)))
+    val row8 = new GenericInternalRow(Array[Any](Array.fill[Byte](8)(1.toByte)))
+    val groups = BatchWithPartitionDataUtils.splitPartitionDataIntoGroups(
+      Array(PartitionRowData(row8, 0), PartitionRowData(row8, 5)), schema, 16L)
+    assert(groups.map(_.map(_.rowNum).sum).toSeq == Seq(2, 2, 1))
+
+    val oversized = new GenericInternalRow(Array[Any](Array.fill[Byte](20)(2.toByte)))
+    assertThrows[IllegalArgumentException] {
+      BatchWithPartitionDataUtils.splitPartitionDataIntoGroups(
+        Array(PartitionRowData(oversized, 1)), schema, 16L)
+    }
   }
 
   test("test adding partition values to batch with OOM split and retry - unhandled") {
