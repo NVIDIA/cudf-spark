@@ -25,22 +25,26 @@ import java.nio.ByteBuffer
 import ai.rapids.cudf.{HostColumnVector, HostMemoryBuffer}
 import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuColumnVector, GpuMetric,
   LocalGpuMetric, NoopMetric, RapidsConf, RapidsHostColumnVector, SlicedSerializedColumnVector,
-  SparkSessionHolder}
+  SparkSessionHolder, TestUtils}
 import com.nvidia.spark.rapids.Arm.withResource
 import org.mockito.ArgumentMatchers.{eq => meq}
 import org.mockito.Mockito.{mock, when}
 import org.scalatest.BeforeAndAfterAll
+import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark._
 import org.apache.spark.internal.config
 import org.apache.spark.network.buffer.{ManagedBuffer, NioManagedBuffer}
 import org.apache.spark.serializer.SerializerManager
+import org.apache.spark.sql.{Dataset, SparkSession}
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase
 import org.apache.spark.sql.rapids.shims.RapidsShuffleThreadedReader
 import org.apache.spark.sql.types.IntegerType
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.storage.{BlockManager, BlockManagerId, ShuffleBlockId}
 
 class InjectedShuffleErrorInTests extends Exception {
@@ -89,7 +93,7 @@ class RecordingManagedBuffer(
 }
 
 class RapidsShuffleThreadedReaderSuite
-    extends AnyFunSuite with BeforeAndAfterAll {
+    extends AnyFunSuite with BeforeAndAfterAll with TimeLimits {
 
   override def afterAll(): Unit = {
     RapidsShuffleInternalManagerBase.stopThreadPool()
@@ -99,7 +103,8 @@ class RapidsShuffleThreadedReaderSuite
       numReaderThreads: Int,
       injectError: Boolean = false,
       maxBytesInFlight: Long = 1024 * 1024,
-      useNonEmptyBatches: Boolean = false): Unit = {
+      useNonEmptyBatches: Boolean = false,
+      emptyFrameMapIds: Set[Int] = Set.empty): Unit = {
     val testConf = new SparkConf(false)
     // this sets the session and the SparkEnv
     SparkSessionHolder.withSparkSession(testConf, _ => {
@@ -111,8 +116,21 @@ class RapidsShuffleThreadedReaderSuite
       val shuffleId = 22
       val numMaps = 6
       val keyValuePairsPerMap = 10
+      // Empty frames model a GPU kudo shuffle, so its serializer reads them.
+      val writesEmptyFrames = emptyFrameMapIds.nonEmpty
+      val kudoMode = if (writesEmptyFrames) RapidsConf.ShuffleKudoMode.GPU
+        else RapidsConf.ShuffleKudoMode.CPU
       val serializer = new GpuColumnarBatchSerializer(Map.empty.withDefaultValue(NoopMetric),
-        Array.empty, RapidsConf.ShuffleKudoMode.CPU, false, false)
+        Array.empty, kudoMode, writesEmptyFrames, false)
+
+      // Compression is on for empty frames, since a codec writes its frame even for no data.
+      val serializerManager = new SerializerManager(
+        serializer,
+        new SparkConf()
+          .set(config.SHUFFLE_COMPRESS, writesEmptyFrames)
+          .set(config.SHUFFLE_SPILL_COMPRESS, false))
+      def serializeStream(out: ByteArrayOutputStream) = serializer.newInstance()
+        .serializeStream(serializerManager.wrapStream(ShuffleBlockId(shuffleId, 0, reduceId), out))
 
       // Make a mock BlockManager that will return RecordingManagedByteBuffers of data, so that we
       // can ensure retain() and release() are properly called.
@@ -121,12 +139,18 @@ class RapidsShuffleThreadedReaderSuite
       // Create a buffer with some randomly generated key-value pairs to use as the shuffle data
       // from each mappers (all mappers return the same shuffle data).
       val byteOutputStream = new ByteArrayOutputStream()
-      val serializationStream = serializer.newInstance().serializeStream(byteOutputStream)
+      val serializationStream = serializeStream(byteOutputStream)
       (0 until keyValuePairsPerMap).foreach { i =>
         if (useNonEmptyBatches) {
           val hostColumn = new RapidsHostColumnVector(
             IntegerType, HostColumnVector.fromInts(i))
           withResource(new ColumnarBatch(Array(hostColumn), 1)) { batch =>
+            serializationStream.writeKey(i)
+            serializationStream.writeValue(batch)
+          }
+        } else if (writesEmptyFrames) {
+          // GPU kudo writes a batch with no columns as its row count, which cannot be 0.
+          withResource(new ColumnarBatch(Array.empty[ColumnVector], 1)) { batch =>
             serializationStream.writeKey(i)
             serializationStream.writeValue(batch)
           }
@@ -138,13 +162,21 @@ class RapidsShuffleThreadedReaderSuite
         }
       }
       serializationStream.close()
+      // What a GPU kudo map task wrote for a batch it dropped: the codec's frame and nothing else.
+      val emptyFrame = new ByteArrayOutputStream()
+      serializeStream(emptyFrame).close()
+      def blockData(mapId: Int): Array[Byte] = if (emptyFrameMapIds.contains(mapId)) {
+        emptyFrame.toByteArray
+      } else {
+        byteOutputStream.toByteArray
+      }
 
       // Setup the mocked BlockManager to return RecordingManagedBuffers.
       val localBlockManagerId = BlockManagerId("test-client", "test-client", 1)
       when(blockManager.blockManagerId).thenReturn(localBlockManagerId)
       val buffers = (0 until numMaps).map { mapId =>
         // Create a ManagedBuffer with the shuffle data.
-        val nioBuffer = new NioManagedBuffer(ByteBuffer.wrap(byteOutputStream.toByteArray))
+        val nioBuffer = new NioManagedBuffer(ByteBuffer.wrap(blockData(mapId)))
         val managedBuffer = new RecordingManagedBuffer(nioBuffer, injectError)
 
         // Setup the blockManager mock so the buffer gets returned when the shuffle code tries to
@@ -163,7 +195,7 @@ class RapidsShuffleThreadedReaderSuite
         // for the code to read data over the network.
         val shuffleBlockIdsAndSizes = (0 until numMaps).map { mapId =>
           val shuffleBlockId = ShuffleBlockId(shuffleId, mapId, reduceId)
-          (shuffleBlockId, byteOutputStream.size().toLong, mapId)
+          (shuffleBlockId, blockData(mapId).length.toLong, mapId)
         }
         Seq((localBlockManagerId, shuffleBlockIdsAndSizes)).iterator
       }
@@ -181,12 +213,6 @@ class RapidsShuffleThreadedReaderSuite
             limiterAcquireFailCount),
           dependency)
       }
-
-      val serializerManager = new SerializerManager(
-        serializer,
-        new SparkConf()
-          .set(config.SHUFFLE_COMPRESS, false)
-          .set(config.SHUFFLE_SPILL_COMPRESS, false))
 
       val taskContext = TaskContext.empty()
       val metrics = taskContext.taskMetrics.createTempShuffleReadMetrics()
@@ -216,6 +242,20 @@ class RapidsShuffleThreadedReaderSuite
           }
         }
         taskContext.markTaskCompleted(Some(e))
+      } else if (writesEmptyFrames) {
+        implicit val signaler: Signaler = ThreadSignaler
+        // Fail, rather than hang, if the reader waits for a batch that no block holds.
+        val e = failAfter(Span(60, Seconds)) {
+          intercept[IllegalStateException](shuffleReader.read().length)
+        }
+        // The reader sees no batch only after the block's deserializer reached the end of its
+        // stream and closed it, which releases the buffer. Count before the task completes, since
+        // with one reader thread completion closes the block too.
+        val failedBlockReleases = emptyFrameMapIds.toSeq
+          .filter(id => e.getMessage.contains(ShuffleBlockId(shuffleId, id, reduceId).name))
+          .map(buffers(_).callsToRelease)
+        taskContext.markTaskCompleted(Some(e))
+        assert(failedBlockReleases === Seq(1), e.getMessage)
       } else {
         val results = shuffleReader.read().toArray
         try {
@@ -260,6 +300,18 @@ class RapidsShuffleThreadedReaderSuite
     test(s"read() releases resources on error - numThreads=$numReaderThreads") {
       runShuffleRead(numReaderThreads, injectError = true)
     }
+
+    test(s"read() fails on blocks that hold no batch - numThreads=$numReaderThreads") {
+      runShuffleRead(numReaderThreads, emptyFrameMapIds = (0 until 6).toSet)
+    }
+
+    test(s"read() fails on one block that holds no batch among blocks with batches - " +
+        s"numThreads=$numReaderThreads") {
+      // First, so the read fails before it queues a task for another block. This harness sets no
+      // TaskContext on the thread, so nothing would close that block if the reader cancelled
+      // its task.
+      runShuffleRead(numReaderThreads, emptyFrameMapIds = Set(0))
+    }
   }
 
   test("kudo gpu ser writes data size metric") {
@@ -282,5 +334,49 @@ class RapidsShuffleThreadedReaderSuite
     }
 
     assert(metrics("dataSize").value == 128)
+  }
+
+  // With 0 writer threads, Spark's writer writes the shuffle. Above 200 partitions it merges a
+  // map task's spills partition by partition, and under IO encryption each empty partition then
+  // becomes a 16-byte block that holds no batch. Only Spark's reader reads such a block as empty.
+  Seq[(String, Seq[(String, String)], SparkSession => Dataset[_])](
+    ("beside blocks with batches",
+      Seq(config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD.key -> "50",
+        RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "400000"),
+      spark => {
+        val df = spark.range(0, 400000, 1, 2).filter(col("id") < 200100).repartition(400)
+        val ids = df.collect().map(_.longValue)
+        assertResult(200100)(ids.length)
+        assertResult(200100L * 200099L / 2)(ids.sum)
+        df
+      }),
+    ("in every block of a reducer",
+      Seq(config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD.key -> "1"),
+      spark => {
+        val df = spark.range(0, 200000, 1, 4).repartition(400, col("id") % 3)
+        assertResult(200000L)(df.count())
+        df
+      })
+  ).foreach { case (blocks, settings, query) =>
+    test(s"a shuffle that Spark's writer wrote reads empty partitions $blocks") {
+      val conf = new SparkConf()
+        .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
+        .set(RapidsConf.SHUFFLE_MANAGER_MODE.key,
+          RapidsConf.RapidsShuffleManagerMode.MULTITHREADED.toString)
+        .set(RapidsConf.SHUFFLE_MULTITHREADED_WRITER_THREADS.key, "0")
+        .set(RapidsConf.SHUFFLE_MULTITHREADED_READER_THREADS.key, "2")
+        .set(config.IO_ENCRYPTION_ENABLED.key, "true")
+        .set("spark.sql.adaptive.enabled", "false")
+        .setAll(settings)
+      TestUtils.withGpuSparkSession(conf) { spark =>
+        assert(GpuShuffleEnv.isRapidsShuffleAvailable(new RapidsConf(spark.sparkContext.getConf)))
+        implicit val signaler: Signaler = ThreadSignaler
+        failAfter(Span(120, Seconds)) {
+          // Spark's reader reads a CPU shuffle too, so only the plan shows this one was the GPU's.
+          val plan = query(spark).queryExecution.executedPlan
+          assert(plan.find(_.isInstanceOf[GpuShuffleExchangeExecBase]).isDefined, plan)
+        }
+      }
+    }
   }
 }
