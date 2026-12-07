@@ -39,7 +39,7 @@ delta_delete_enabled_conf = copy_and_update(delta_writes_enabled_conf,
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="DELETE record-count validation was added in OSS Delta 4.3")
 def test_delta_delete_num_records_validation_without_dv(spark_tmp_path):
     def do_delete(spark):
@@ -63,7 +63,7 @@ def test_delta_delete_num_records_validation_without_dv(spark_tmp_path):
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="DELETE record-count validation was added in OSS Delta 4.3")
 def test_delta_delete_num_records_validation(spark_tmp_path):
     conf = copy_and_update(delta_delete_enabled_conf, {
@@ -217,8 +217,6 @@ def test_delta_delete_disabled_fallback(spark_tmp_path, disable_conf, enable_del
     ids=idfn)
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors(), \
     reason="Deletion vectors new in Delta Lake 2.4 / Apache Spark 3.4")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks173_or_later(),
-                    reason="Persistent-DV command acceleration requires DBR 17.3+")
 def test_delta_delete_with_deletion_vectors(
         spark_tmp_path, use_cdf, use_metadata_row_index):
     expect_cpu_fallback = is_oss_delta_lake_24()
@@ -556,6 +554,184 @@ def test_delta_deletion_vector_read(spark_tmp_path, reader_type, condition):
               # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
               "spark.sql.adaptive.enabled": "false"})
 
+@allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not supports_delta_lake_deletion_vectors() or is_before_spark_353(),
+    reason="Persistent-DV command acceleration requires Delta Lake DV support and Spark 3.5.3+")
+@pytest.mark.skipif(is_databricks_runtime(),
+                    reason="Databricks runs its own DV writer, not the one this test covers, and "
+                           "fails on partition values with spaces: "
+                           "https://github.com/NVIDIA/cudf-spark/issues/17194")
+@pytest.mark.parametrize("command", ["DELETE", "UPDATE", "MERGE_DELETE", "MERGE_UPSERT"])
+@pytest.mark.parametrize("random_prefixes", [False, True], ids=["plain", "random_prefixes"])
+def test_delta_dml_many_packed_dv_files(spark_tmp_path, command, random_prefixes):
+    """One reduce task persists many packed DV files. A packing target of one byte puts every
+    deletion vector in its own file and a single shuffle partition puts all of them in one task.
+    The table is partitioned by values that need path escaping. The first statement touches only
+    a few files, so the second finds files both with and without a DV, and the third merges
+    existing DVs. This checks the wiring from the command to the DV writer and the results. That
+    the writer overlaps its files is covered by GpuDeletionVectorWriterSuite. On a local table the
+    GPU statements also run with a file system that records the thread writing each DV file, to
+    check that the command uses the concurrent writer. Databricks runs its own writer, so the
+    test is skipped there."""
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    num_files = 40
+    num_rows = num_files * 10
+    conf = copy_and_update(delta_delete_enabled_conf, {
+        "spark.rapids.sql.command.UpdateCommand": "true",
+        "spark.rapids.sql.command.UpdateCommandEdge": "true",
+        "spark.rapids.sql.command.MergeIntoCommand": "true",
+        "spark.rapids.sql.command.MergeIntoCommandEdge": "true",
+        "spark.rapids.sql.delta.lowShuffleMerge.enabled": "false",
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.update.deletionVectors.persistent": "true",
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.databricks.delta.deletionVectors.packing.targetSize": "1",
+        # One reduce task builds and persists all the deletion vectors.
+        "spark.sql.shuffle.partitions": "1",
+        # AQE is on: with it off the plan fails on Delta's own file lookup join, with or without
+        # the concurrent DV writer. See https://github.com/NVIDIA/cudf-spark/issues/17147.
+        "spark.sql.adaptive.enabled": "true"})
+    partition_expr = "IF(id % 2 = 0, 'x y', 'p%q')"
+    def setup(spark):
+        for path in [data_path + "/CPU", data_path + "/GPU"]:
+            spark.range(num_rows).selectExpr("id AS a", "id % 7 AS b", partition_expr + " AS p") \
+                .repartition(num_files, "a").write.format("delta").partitionBy("p") \
+                .option("delta.enableDeletionVectors", "true") \
+                .option("delta.randomizeFilePrefixes", str(random_prefixes).lower()).save(path)
+    with_cpu_session(setup, conf=conf)
+
+    def source(condition):
+        # Rows 0..num_rows-1 exist in the table, the extra ones only matter for the upsert.
+        extra = 20 if command == "MERGE_UPSERT" else 0
+        return ("(SELECT * FROM (SELECT id AS a, id % 7 AS b, {} AS p FROM range({})) "
+                "WHERE {})").format(partition_expr, num_rows + extra, condition)
+    def statement(path, condition):
+        if command == "DELETE":
+            return "DELETE FROM delta.`{}` WHERE {}".format(path, condition)
+        if command == "UPDATE":
+            return "UPDATE delta.`{}` SET b = -1 WHERE {}".format(path, condition)
+        merge = "MERGE INTO delta.`{}` t USING {} s ON t.a = s.a ".format(path, source(condition))
+        if command == "MERGE_DELETE":
+            return merge + "WHEN MATCHED THEN DELETE"
+        return merge + ("WHEN MATCHED THEN UPDATE SET t.b = -1 "
+                        "WHEN NOT MATCHED THEN INSERT (a, b, p) VALUES (s.a, s.b, s.p)")
+    expected_command = "GpuMergeIntoCommand" if command.startswith("MERGE") \
+        else "Gpu{}Command".format(command.capitalize())
+    # The recording file system replaces the local one, so it only sees local tables. Session
+    # configs reach the Hadoop configuration that Delta passes to the DV writer.
+    is_local = "://" not in data_path or data_path.startswith("file:")
+    recorder = "com.nvidia.spark.rapids.tests.delta.DvWriterThreadRecordingFileSystem"
+    gpu_conf = copy_and_update(conf, {"fs.file.impl": recorder,
+                                      "fs.file.impl.disable.cache": "true"}) \
+        if is_local else conf
+    def dv_file_names(path):
+        # spark_tmp_path may be a Hadoop path that the Python process cannot list directly.
+        # Random prefixes put the files in subdirectories.
+        def names(spark):
+            jpath = spark._jvm.org.apache.hadoop.fs.Path(path)
+            fs = jpath.getFileSystem(spark._jsc.hadoopConfiguration())
+            it = fs.listFiles(jpath, True)
+            found = []
+            while it.hasNext():
+                found.append(it.next().getPath().getName())
+            return found
+        return with_cpu_session(names, conf=conf)
+    def dv_file_count(path):
+        return len([n for n in dv_file_names(path) if n.startswith("deletion_vector_")])
+    def read_table(path):
+        return with_cpu_session(lambda spark: spark.sql(
+            "SELECT * FROM delta.`{}`".format(path)).sort("a").collect(), conf=conf)
+
+    # A few files, then all files (some with a DV, most without), then all files again (all with).
+    for step, condition in enumerate(["a < 5", "b = 3", "b = 5"]):
+        with_cpu_session(lambda spark: spark.sql(
+            statement(data_path + "/CPU", condition)).collect(), conf=conf)
+        markers_before = set(dv_file_names(data_path + "/GPU")) if is_local else set()
+        assert_rapids_delta_write(
+            lambda spark: spark.sql(statement(data_path + "/GPU", condition)).collect(),
+            conf=gpu_conf, expected_command=expected_command)
+        cpu_dvs = dv_file_count(data_path + "/CPU")
+        assert cpu_dvs >= 1
+        if step > 0:
+            assert cpu_dvs > 5, "Expected the CPU statement to persist many DV files"
+        assert dv_file_count(data_path + "/GPU") == cpu_dvs
+        if is_local and step > 0:
+            # Many files in one task are written by the concurrent writer's threads. Only the
+            # markers this statement added count, as earlier statements leave theirs behind.
+            writers = [n for n in set(dv_file_names(data_path + "/GPU")) - markers_before
+                       if n.startswith("_dv_writer_gpu-delta-dv-writer")]
+            assert writers, "No DV file was written by the concurrent DV writer"
+        assert_equal(read_table(data_path + "/CPU"), read_table(data_path + "/GPU"))
+
+@allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not supports_delta_lake_deletion_vectors() or is_before_spark_353(),
+    reason="Persistent-DV command acceleration requires Delta Lake DV support and Spark 3.5.3+")
+@pytest.mark.skipif(is_databricks_runtime(),
+                    reason="Databricks runs its own DV bitmap generator, not the one this test "
+                           "covers")
+@pytest.mark.parametrize("command", ["DELETE", "UPDATE", "MERGE_DELETE"])
+@pytest.mark.parametrize("column_name", ["dvFilePath", "path", "DVFILEPATH"])
+def test_delta_dml_with_dv_lookup_column_name(spark_tmp_path, command, column_name):
+    """The lookup that attaches existing deletion vectors to the matched rows has a path column
+    named `path` in Delta 3.3 to 4.2 and `dvFilePath` in Delta 4.3. A column of the table with
+    either name, in any case, must not break a DML statement on a table that already has DVs."""
+    # Delta's own CPU lookup has the same name problem with its own column name, so there is
+    # nothing to compare the GPU with in that case.
+    if column_name.lower() == ("dvfilepath" if is_supported_oss_delta_lake_43() else "path"):
+        pytest.skip("Delta's own DML fails on a table column named " + column_name)
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(delta_delete_enabled_conf, {
+        "spark.rapids.sql.command.UpdateCommand": "true",
+        "spark.rapids.sql.command.UpdateCommandEdge": "true",
+        "spark.rapids.sql.command.MergeIntoCommand": "true",
+        "spark.rapids.sql.command.MergeIntoCommandEdge": "true",
+        "spark.rapids.sql.delta.lowShuffleMerge.enabled": "false",
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.update.deletionVectors.persistent": "true",
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        # AQE is on: see https://github.com/NVIDIA/cudf-spark/issues/17147.
+        "spark.sql.adaptive.enabled": "true"})
+    def setup(spark):
+        for path in [data_path + "/CPU", data_path + "/GPU"]:
+            spark.range(100).selectExpr("id AS a", "id % 7 AS b", "CAST(id AS STRING) AS `{}`"
+                                        .format(column_name)) \
+                .repartition(4, "a").write.format("delta") \
+                .option("delta.enableDeletionVectors", "true").save(path)
+    with_cpu_session(setup, conf=conf)
+
+    def statement(path, condition, source_condition):
+        if command == "DELETE":
+            return "DELETE FROM delta.`{}` WHERE {}".format(path, condition)
+        if command == "UPDATE":
+            return "UPDATE delta.`{}` SET b = -1 WHERE {}".format(path, condition)
+        # The source carries the column too: every source column goes through the lookup join.
+        return ("MERGE INTO delta.`{}` t USING (SELECT id AS a, CAST(id AS STRING) AS `{}` "
+                "FROM range(100) WHERE {}) s ON t.a = s.a WHEN MATCHED THEN DELETE").format(
+                    path, column_name, source_condition)
+    def dv_count(path):
+        return with_cpu_session(lambda spark: spark.read.json(path + "/_delta_log/*.json")
+                                .where("add.deletionVector IS NOT NULL").count(), conf=conf)
+    # The first statement creates DVs, the second finds them and must merge them.
+    for condition, source_condition in [("a < 30", "id < 30"), ("b = 3", "id % 7 = 3")]:
+        with_cpu_session(lambda spark: spark.sql(
+            statement(data_path + "/CPU", condition, source_condition)).collect(), conf=conf)
+        gpu_sql = statement(data_path + "/GPU", condition, source_condition)
+        assert_rapids_delta_write(
+            lambda spark: spark.sql(gpu_sql).collect(),
+            conf=conf, expected_command="GpuMergeIntoCommand" if command.startswith("MERGE")
+            else "Gpu{}Command".format(command.capitalize()))
+        assert dv_count(data_path + "/GPU") > 0
+    def read_table(path):
+        return with_cpu_session(lambda spark: spark.sql(
+            "SELECT * FROM delta.`{}`".format(path)).sort("a").collect(), conf=conf)
+    assert_equal(read_table(data_path + "/CPU"), read_table(data_path + "/GPU"))
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
@@ -607,8 +783,7 @@ def test_delta_delete_partitions(spark_tmp_path, use_cdf, partition_columns, ena
 @pytest.mark.parametrize("partition_columns", [None, ["a"]], ids=idfn)
 @pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
 @datagen_overrides(seed=0, permanent=True, reason='https://github.com/NVIDIA/spark-rapids/issues/9884')
-@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values_with_xfail_reasons(
-                                        enabled_xfail_reason="https://github.com/NVIDIA/spark-rapids/issues/12041"), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values, ids=idfn)
 def test_delta_delete_rows(spark_tmp_path, use_cdf, partition_columns, enable_deletion_vectors):
     # Databricks changes the number of files being written, so we cannot compare logs unless there's only one slice
     num_slices_to_test = 1 if is_databricks_runtime() else 10
@@ -734,7 +909,7 @@ def two_part_int_data(spark):
 @allow_non_gpu("ExecutedCommandExec", "EmptyRelationExec", *delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="Delta 4.3 DELETE zero-metric history regression coverage")
 @pytest.mark.parametrize("predicate, metrics_from_metadata, expected_metrics, expected_num_rows", [
     # No commit is made when nothing matches, so there is no history entry; the row count is 0.
@@ -762,7 +937,7 @@ def test_delta_delete_43_reports_zero_row_count_metrics(
 @allow_non_gpu("ExecutedCommandExec", "EmptyRelationExec", *delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="Delta 4.3 DELETE zero-metric history regression coverage")
 @pytest.mark.parametrize("predicate, expected_deleted, expected_copied", [
     ("id = 3", 1, 9),
@@ -791,7 +966,7 @@ def test_delta_delete_43_rewrite_row_count_metrics(
 
 
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="Delta 4.3 DELETE zero-metric runtime shim coverage")
 @pytest.mark.parametrize("always_report, expected", [
     (False, None),
@@ -823,7 +998,7 @@ def test_delta_delete_43_zero_metric_runtime_shim(always_report, expected):
 @allow_non_gpu("ExecutedCommandExec", "EmptyRelationExec", *delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="Delta 4.3 DELETE zero-metric history regression coverage")
 @pytest.mark.parametrize("partition_columns", [None, ["part"]], ids=["unpartitioned", "partitioned"])
 @pytest.mark.parametrize("predicate, expected_deleted", [
@@ -858,14 +1033,174 @@ def test_delta_delete_preserves_row_tracking(spark_tmp_path):
     assert_delta_row_tracking_dml(
         spark_tmp_path, "DELETE FROM delta.`{path}` WHERE a IN (2, 3)", conf)
 
+
+def _tracked_persistent_dv_delete_conf():
+    return copy_and_update(delta_delete_enabled_conf, delta_row_tracking_dml_conf, {
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.dmlMetricsFromMetadata.enabled": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true"})
+
+
+def _setup_tracked_persistent_dv_delete_table(
+        spark, path, column_mapping, partitioned=False, row_tracking=True):
+    partition_column = ", p INT" if partitioned else ""
+    partitioning = "PARTITIONED BY (p)" if partitioned else ""
+    spark.sql(
+        f"CREATE TABLE delta.`{path}` (id BIGINT{partition_column}) USING DELTA {partitioning} "
+        f"TBLPROPERTIES ('delta.enableRowTracking'='{str(row_tracking).lower()}', "
+        "'delta.enableDeletionVectors'='true', "
+        f"'delta.columnMapping.mode'='{column_mapping}')")
+    data = spark.range(5, numPartitions=1)
+    if partitioned:
+        data = data.selectExpr("id", "CAST(id % 2 AS INT) AS p")
+    data.write.format("delta").mode("append").save(path)
+
+
+def _tracked_delete_rows(spark, table):
+    return spark.sql(
+        f"SELECT id, _metadata.row_id, _metadata.row_commit_version FROM {table} "
+        "ORDER BY id").collect()
+
+
+def _tracked_delete_latest_version(spark, table):
+    return spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first().version
+
+
+@allow_non_gpu("ColumnarToRowExec", "ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV command acceleration requires DBR 17.3+")
+@pytest.mark.parametrize("column_mapping", ["none", "name"])
+@pytest.mark.parametrize("delete_case",
+                         ["row", "existing_dv", "mixed_predicate", "enable_row_tracking"])
+def test_delta_delete_persistent_dv_row_tracking_fallback(
+        spark_tmp_path, column_mapping, delete_case):
+    conf = _tracked_persistent_dv_delete_conf()
+    path = spark_tmp_path + "/tracked"
+    table = f"delta.`{path}`"
+    partitioned = delete_case == "mixed_predicate"
+    predicate = "p = 1 AND id = 1" if partitioned else "id = 1"
+
+    def setup(spark):
+        enable_after_insert = delete_case == "enable_row_tracking"
+        _setup_tracked_persistent_dv_delete_table(
+            spark, path, column_mapping, partitioned=partitioned,
+            row_tracking=not enable_after_insert)
+        if enable_after_insert:
+            spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('delta.enableRowTracking'='true')")
+        if delete_case == "existing_dv":
+            assert_equal(spark.sql(f"DELETE FROM {table} WHERE id = 0").collect(), [Row(1)])
+            version = _tracked_delete_latest_version(spark, table)
+            logs = read_delta_logs(spark, f"{path}/_delta_log/{version:020d}.json")
+            assert any(action.get("add", {}).get("deletionVector")
+                       for actions in logs.values() for action in actions)
+        return _tracked_delete_rows(spark, table), _tracked_delete_latest_version(spark, table)
+
+    before, version = with_cpu_session(setup, conf=conf)
+    plans = []
+    affected = assert_rapids_delta_write(
+        lambda spark: spark.sql(f"DELETE FROM {table} WHERE {predicate}").collect(),
+        conf=conf, required_gpu_classes=[], captured_plans_out=plans, require_non_empty=True)
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    assert any(callback.didFallBack(plan, "ExecutedCommandExec") for plan in plans)
+    assert not any(callback.contains(plan, "GpuDeleteCommand") for plan in plans)
+    assert_equal(affected, [Row(1)])
+
+    def check_commit(spark):
+        assert_equal(_tracked_delete_rows(spark, table), [row for row in before if row.id != 1])
+        assert _tracked_delete_latest_version(spark, table) == version + 1
+        logs = read_delta_logs(spark, f"{path}/_delta_log/{version + 1:020d}.json")
+        cardinalities = [action["add"]["deletionVector"]["cardinality"]
+                         for actions in logs.values() for action in actions
+                         if action.get("add", {}).get("deletionVector")]
+        assert cardinalities == ([2] if delete_case == "existing_dv" else [1])
+
+    with_cpu_session(check_commit, conf=conf)
+
+
+@allow_non_gpu("ColumnarToRowExec", *delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV command acceleration requires DBR 17.3+")
+@pytest.mark.parametrize("column_mapping", ["none", "name"])
+def test_delta_delete_persistent_dv_row_tracking_disabled(spark_tmp_path, column_mapping):
+    conf = copy_and_update(_tracked_persistent_dv_delete_conf(), {
+        "spark.databricks.delta.delete.deletionVectors.persistent": "false"})
+    # Name mapping generates a random directory for each newly written file.
+    _assert_tracked_delete_log_parity(
+        spark_tmp_path, column_mapping, conf, " WHERE id = 1", [1],
+        ignore_random_add_file_prefix=column_mapping == "name")
+
+
+@allow_non_gpu("ColumnarToRowExec", *delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV command acceleration requires DBR 17.3+")
+@pytest.mark.parametrize("column_mapping", ["none", "name"])
+@pytest.mark.parametrize("partition_column", ["p", "P", None],
+                         ids=["partition", "partition_case_insensitive", "whole_table"])
+def test_delta_delete_persistent_dv_row_tracking_metadata_only(
+        spark_tmp_path, column_mapping, partition_column):
+    conf = copy_and_update(_tracked_persistent_dv_delete_conf(), {
+        "spark.sql.caseSensitive": "false"})
+    predicate = f" WHERE {partition_column} = 0" if partition_column else ""
+    deleted_ids = [0, 2, 4] if partition_column else [0, 1, 2, 3, 4]
+    _assert_tracked_delete_log_parity(
+        spark_tmp_path, column_mapping, conf, predicate, deleted_ids,
+        partitioned=partition_column is not None)
+
+
+def _assert_tracked_delete_log_parity(
+        spark_tmp_path, column_mapping, conf, predicate, deleted_ids, partitioned=False,
+        ignore_random_add_file_prefix=False):
+    data_path = spark_tmp_path + "/tracked"
+
+    def delete(spark, table):
+        return spark.sql(f"DELETE FROM {table}{predicate}").collect()
+
+    def setup(spark):
+        cpu_path = f"{data_path}/CPU"
+        _setup_tracked_persistent_dv_delete_table(spark, cpu_path, column_mapping, partitioned)
+        # Both commits must remove files from the same snapshot, including physical column names.
+        sc = spark.sparkContext
+        hadoop_fs = sc._jvm.org.apache.hadoop.fs
+        config = sc._jsc.hadoopConfiguration()
+        source = hadoop_fs.Path(cpu_path)
+        dest = hadoop_fs.Path(f"{data_path}/GPU")
+        fs = source.getFileSystem(config)
+        assert hadoop_fs.FileUtil.copy(fs, source, fs, dest, False, config)
+        table = f"delta.`{cpu_path}`"
+        return _tracked_delete_rows(spark, table), _tracked_delete_latest_version(spark, table)
+
+    before, version = with_cpu_session(setup, conf=conf)
+    for mode in ("CPU", "GPU"):
+        table = f"delta.`{data_path}/{mode}`"
+        if mode == "CPU":
+            affected = with_cpu_session(lambda spark: delete(spark, table), conf=conf)
+        else:
+            affected = assert_rapids_delta_write(
+                lambda spark: delete(spark, table), conf=conf, required_gpu_classes=[],
+                expected_command="GpuDeleteCommand")
+        assert_equal(affected, [Row(len(deleted_ids))])
+        after, new_version = with_cpu_session(
+            lambda spark: (_tracked_delete_rows(spark, table),
+                           _tracked_delete_latest_version(spark, table)), conf=conf)
+        assert_equal(after, [row for row in before if row.id not in deleted_ids])
+        assert new_version == version + 1
+
+    with_cpu_session(
+        lambda spark: assert_gpu_and_cpu_latest_delta_log_equivalent(
+            spark, data_path, ignore_random_add_file_prefix=ignore_random_add_file_prefix),
+        conf=conf)
+
+
 @allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
 @delta_lake
 @inject_oom
 @pytest.mark.parametrize("use_chunked_reader", [True, False], ids=idfn)
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors() or is_before_spark_353(),
     reason="Deletion vectors new in Delta Lake 2.4 / Apache Spark 3.4")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks173_or_later(),
-                    reason="Persistent-DV command acceleration requires DBR 17.3+")
 def test_delta_delete_twice_with_dv(spark_tmp_path, use_chunked_reader):
     """Regression test for https://github.com/NVIDIA/spark-rapids/issues/14442.
     The second DELETE on a DV-enabled table accesses _metadata.file_path and _metadata.row_index
@@ -921,8 +1256,7 @@ def test_delta_delete_twice_with_dv(spark_tmp_path, use_chunked_reader):
 @pytest.mark.parametrize("partition_columns", [None, ["a"]], ids=idfn)
 @pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
 @datagen_overrides(seed=0, permanent=True, reason='https://github.com/NVIDIA/spark-rapids/issues/9884')
-@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values_with_xfail_reasons(
-                                        enabled_xfail_reason="https://github.com/NVIDIA/spark-rapids/issues/12041"), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values, ids=idfn)
 def test_delta_delete_dataframe_api(spark_tmp_path, use_cdf, partition_columns, enable_deletion_vectors):
     from delta.tables import DeltaTable
     data_path = spark_tmp_path + "/DELTA_DATA"
@@ -1080,7 +1414,7 @@ def stable_event_fields(event):
 @allow_non_gpu("ExecutedCommandExec", "EmptyRelationExec", *delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="Delta 4.3 DELETE zero-metric stats event coverage")
 @pytest.mark.parametrize("always_report", [False, True], ids=["flag_off", "flag_on"])
 @pytest.mark.parametrize("predicate, partition_columns, deletion_vectors, metrics_from_metadata,"

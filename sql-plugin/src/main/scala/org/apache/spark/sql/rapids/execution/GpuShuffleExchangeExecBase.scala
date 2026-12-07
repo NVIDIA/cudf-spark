@@ -129,9 +129,7 @@ abstract class GpuShuffleMetaBase(
         SparkShimImpl.columnarAdaptivePlan(adaptive, goal)
       case _ => childPlans.head.convertIfNeeded()
     }
-    val gpuShuffle = convertShuffleToGpu(newChild)
-    GpuTransitionOverrides.copyAqeQueryStageExchangeTag(shuffle, gpuShuffle)
-    gpuShuffle
+    convertShuffleToGpu(newChild)
   }
 
   protected def convertShuffleToGpu(newChild: SparkPlan): GpuExec = {
@@ -595,7 +593,7 @@ object GpuShuffleExchangeExecBase {
             throw new SparkException("Cannot retry a GPU round-robin shuffle with indeterminate " +
               "output after a reader was submitted because batch boundaries can change between " +
               "attempts. Rerun with a new DataFrame, unpersisting a cached one first, or set " +
-              "spark.rapids.sql.partitioning.RoundRobinPartitioning=false to repartition " +
+              "spark.cudf.sql.partitioning.RoundRobinPartitioning=false to repartition " +
               "on the CPU.")
           }
           super.compute(split, context)
