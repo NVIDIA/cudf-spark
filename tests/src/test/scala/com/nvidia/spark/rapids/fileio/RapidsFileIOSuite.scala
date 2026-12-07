@@ -119,7 +119,8 @@ class NoFileStatusTestHdfs extends LocalTestHdfs {
 }
 
 class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
-  private val prefix = "spark.rapids.sql.fileio."
+  private val prefix = "spark.cudf.sql.fileio."
+  private val legacyPrefix = "spark.rapids.sql.fileio."
   private val recording = classOf[RecordingFileIO].getName
 
   private def shipWithKryo[T: ClassTag](value: T): T = {
@@ -142,6 +143,27 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       val options = shipped.load(new Configuration()).asInstanceOf[RecordingFileIO].options
       assert(options.asScala.toMap == Map("Mixed.Key" -> "  01 TRUE  ", "empty" -> ""))
       intercept[UnsupportedOperationException] { options.put("new", "value") }
+    }
+  }
+
+  test("legacy spark.rapids.sql.fileio.* options work and canonical spark.cudf.* wins") {
+    val legacyOnly = new SQLConf()
+    legacyOnly.setConfString(legacyPrefix + "impl", recording)
+    legacyOnly.setConfString(legacyPrefix + "key1", "legacy1")
+    for (cfg <- Seq(new RapidsConf(legacyOnly).fileIOConfig, RapidsConf.fileIOConfig(legacyOnly))) {
+      val opts = cfg.load(new Configuration()).asInstanceOf[RecordingFileIO].options.asScala.toMap
+      assert(opts == Map("key1" -> "legacy1"))
+    }
+
+    val both = new SQLConf()
+    both.setConfString(legacyPrefix + "impl", "missing.LegacyClass")
+    both.setConfString(prefix + "impl", recording)
+    both.setConfString(legacyPrefix + "key1", "legacy1")
+    both.setConfString(prefix + "key1", "canonical1")
+    both.setConfString(legacyPrefix + "key2", "legacy2")
+    for (cfg <- Seq(new RapidsConf(both).fileIOConfig, RapidsConf.fileIOConfig(both))) {
+      val opts = cfg.load(new Configuration()).asInstanceOf[RecordingFileIO].options.asScala.toMap
+      assert(opts == Map("key1" -> "canonical1", "key2" -> "legacy2"))
     }
   }
 

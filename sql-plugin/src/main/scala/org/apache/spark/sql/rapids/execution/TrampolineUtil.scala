@@ -196,15 +196,16 @@ object TrampolineUtil {
     spark.sessionState.conf
   }
 
-  def getPrefixedSqlConfs(conf: SQLConf, prefix: String): Seq[(String, String)] = {
+  def getPrefixedSqlConfs(conf: SQLConf, prefixes: String*): Seq[(String, String)] = {
     val settings = conf.settings
     settings.synchronized {
       val matched = ArrayBuffer.empty[(String, String)]
       val iter = settings.entrySet().iterator()
       while (iter.hasNext) {
         val entry = iter.next()
-        if (entry.getKey.startsWith(prefix)) {
-          matched += ((entry.getKey, entry.getValue))
+        val key = entry.getKey
+        if (prefixes.exists(key.startsWith)) {
+          matched += ((key, entry.getValue))
         }
       }
       matched.toSeq

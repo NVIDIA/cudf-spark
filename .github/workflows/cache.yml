@@ -47,6 +47,7 @@ jobs:
   test:
     name: Test cache preparation
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: NVIDIA/spark-rapids-common/checkout@main
         with:
@@ -63,6 +64,8 @@ jobs:
       github.repository == 'NVIDIA/cudf-spark' && !github.event.deleted &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-latest
+    # A cold standalone Spark archive can take two hour-long transfers.
+    timeout-minutes: 210
     strategy:
       fail-fast: false
       matrix:

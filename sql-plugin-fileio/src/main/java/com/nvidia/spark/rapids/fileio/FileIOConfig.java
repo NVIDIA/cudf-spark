@@ -17,6 +17,7 @@
 package com.nvidia.spark.rapids.fileio;
 
 import com.nvidia.spark.rapids.ShimReflectionUtils;
+import com.nvidia.spark.rapids.internal.config.CudfConfKeys;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.spark.sql.rapids.execution.UnshimmedTrampolineUtil;
@@ -34,7 +35,7 @@ import java.util.Objects;
 
 /** Serializable snapshot of a session's FileIO settings. */
 public final class FileIOConfig implements Serializable {
-    public static final String PREFIX = "spark.rapids.sql.fileio.";
+    public static final String PREFIX = "spark.cudf.sql.fileio.";
     public static final String IMPL_KEY = PREFIX + "impl";
     // HadoopFileIO lives in the SQL plugin with its optimized readers and task metrics.
     static final String HADOOP_IMPL = "com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO";
@@ -80,13 +81,17 @@ public final class FileIOConfig implements Serializable {
     }
 
     private static Map<String, String> options(Iterator<Tuple2<String, String>> settings) {
-        Map<String, String> options = new HashMap<>();
+        Map<String, String> canonicalValues = new HashMap<>();
         settings.forEachRemaining(entry -> {
             String key = entry._1();
-            if (key.startsWith(PREFIX) && !key.equals(IMPL_KEY)) {
-                options.put(key.substring(PREFIX.length()), entry._2());
+            String canonical = CudfConfKeys.canonicalKey(key);
+            if (canonical.startsWith(PREFIX) && !canonical.equals(IMPL_KEY)) {
+                CudfConfKeys.putCanonical(canonicalValues, key, entry._2());
             }
         });
+        Map<String, String> options = new HashMap<>();
+        canonicalValues.forEach((key, value) ->
+                options.put(key.substring(PREFIX.length()), value));
         return options;
     }
 

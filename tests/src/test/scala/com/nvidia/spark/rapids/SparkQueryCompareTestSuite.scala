@@ -23,6 +23,7 @@ import java.util.{Locale, TimeZone, UUID}
 import scala.reflect.ClassTag
 import scala.util.{Failure, Try}
 
+import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 import org.apache.hadoop.fs.FileUtil
 import org.scalatest.{Assertion, BeforeAndAfterAll}
 import org.scalatest.funsuite.AnyFunSuite
@@ -141,9 +142,27 @@ object SparkSessionHolder extends Logging {
     logDebug(s"RESET CONF TO: ${spark.conf.getAll}")
   }
 
+  /**
+   * A plugin setting passed under one name replaces a session value under its alias, such as
+   * one from `SPARK_CONF`, unless the caller passes both names.
+   */
+  private def unsetSessionAliases(confs: Array[(String, String)]): Unit = {
+    val keys = confs.map(_._1).toSet
+    keys.iterator
+      .filter(k => CudfConfKeys.isCanonical(k) || CudfConfKeys.isLegacy(k))
+      .map { k =>
+        if (CudfConfKeys.isCanonical(k)) CudfConfKeys.legacyKey(k)
+        else CudfConfKeys.canonicalKey(k)
+      }
+      .filterNot(keys.contains)
+      .filter(spark.conf.getOption(_).isDefined)
+      .foreach(spark.conf.unset)
+  }
+
   def withSparkSession[U](conf: SparkConf, f: SparkSession => U): U = {
     resetSparkSessionConf
     logDebug(s"SETTING  CONF: ${conf.getAll.toMap}")
+    unsetSessionAliases(conf.getAll)
     setAllConfs(conf.getAll)
     logDebug(s"RUN WITH CONF: ${spark.conf.getAll}\n")
     f(spark)
@@ -200,17 +219,27 @@ trait SparkQueryCompareTestSuite extends AnyFunSuite with BeforeAndAfterAll {
   val DOUBLE_NEGATIVE_NAN_LOWER_RANGE = java.lang.Double.longBitsToDouble(0xfff0000000000001L)
   val DOUBLE_NEGATIVE_NAN_UPPER_RANGE = java.lang.Double.longBitsToDouble(0xffffffffffffffffL)
 
-  def withGpuSparkSession[U](f: SparkSession => U, conf: SparkConf = new SparkConf()): U = {
+  /**
+   * Force a harness-owned setting under its legacy name, dropping a canonical alias the caller
+   * passed. In-test overrides then take effect under either name: a legacy write replaces this
+   * value and a canonical write takes precedence over it.
+   */
+  private def forceHarnessConf(conf: SparkConf, entry: ConfEntry[_], value: String): SparkConf =
+    conf.remove(entry.key).set(entry.legacyKey, value)
+
+  private def gpuHarnessConf(conf: SparkConf): SparkConf = {
     val c = conf.clone()
-      .set(RapidsConf.SQL_ENABLED.key, "true")
-      .set(RapidsConf.TEST_CONF.key, "true")
-      .set(RapidsConf.EXPLAIN.key, "ALL")
-    withSparkSession(c, f)
+    forceHarnessConf(c, RapidsConf.SQL_ENABLED, "true")
+    forceHarnessConf(c, RapidsConf.TEST_CONF, "true")
+    forceHarnessConf(c, RapidsConf.EXPLAIN, "ALL")
+  }
+
+  def withGpuSparkSession[U](f: SparkSession => U, conf: SparkConf = new SparkConf()): U = {
+    withSparkSession(gpuHarnessConf(conf), f)
   }
 
   def withCpuSparkSession[U](f: SparkSession => U, conf: SparkConf = new SparkConf()): U = {
-    val c = conf.clone()
-      .set(RapidsConf.SQL_ENABLED.key, "false") // Just to be sure
+    val c = forceHarnessConf(conf.clone(), RapidsConf.SQL_ENABLED, "false") // Just to be sure
     withSparkSession(c, f)
   }
 
@@ -219,10 +248,7 @@ trait SparkQueryCompareTestSuite extends AnyFunSuite with BeforeAndAfterAll {
     TrampolineUtil.cleanupAnyExistingSession()
     val spark = getBuilder()
       .master("local[1]")
-      .config(conf)
-      .config(RapidsConf.SQL_ENABLED.key, "true")
-      .config(RapidsConf.TEST_CONF.key, "true")
-      .config(RapidsConf.EXPLAIN.key, "ALL")
+      .config(gpuHarnessConf(conf))
       .config("spark.plugins", "com.nvidia.spark.SQLPlugin")
       .config("spark.sql.catalogImplementation", "hive")
       .config("spark.sql.hive.convertMetastoreParquet", "false")

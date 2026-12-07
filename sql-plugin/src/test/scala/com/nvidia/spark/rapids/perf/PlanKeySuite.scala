@@ -45,7 +45,7 @@ class PlanKeySuite extends AnyFunSuite {
     StructField("l_extendedprice", DecimalType(11, 2)),
     StructField("l_shipdate", DateType)))
 
-  private val roots = Seq(new Path("hdfs://sparkb-09.nvidia.com:8020/data/ndsh/lineitem"))
+  private val roots = Seq(new Path("hdfs://namenode:8020/data/ndsh/lineitem"))
 
   /** Fresh attributes every time, as Spark creates them in every run and session. */
   private def shipdate = AttributeReference("l_shipdate", DateType)()
@@ -64,7 +64,7 @@ class PlanKeySuite extends AnyFunSuite {
 
   test("the lineitem key is pinned, and another day changes only the literals") {
     val key = lineitemKey("1996-12-31")
-    assert(key.planHex == "d2cc295d9a40798d" && key.literalsHex == "06effab8c21a4570", key)
+    assert(key.planHex == "d469eff3f9545d67" && key.literalsHex == "06effab8c21a4570", key)
     assert(key.source == "lineitem" && key.literalsText == "1996-12-31")
     assert(key == lineitemKey("1996-12-31"), "deterministic, with fresh attributes each time")
     val other = lineitemKey("1996-06-30")
