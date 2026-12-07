@@ -1384,12 +1384,14 @@ def test_iceberg_parquet_bloom_filter_read(spark_tmp_table_factory, reader_type)
             'write.parquet.dict-size-bytes': '1',
             'write.parquet.bloom-filter-enabled.column.c0': 'true',
             'write.parquet.bloom-filter-enabled.column.c1': 'true',
+            'write.parquet.bloom-filter-fpp.column.c0': '0.001',
+            'write.parquet.bloom-filter-max-bytes': '16384',
         })
         props_sql = ', '.join(f"'{key}' = '{value}'" for key, value in props.items())
         spark.sql(
             f'CREATE TABLE {table_name} USING ICEBERG TBLPROPERTIES ({props_sql}) AS '
             'SELECT CAST(id * 2 AS INT) AS c0, CAST(id * 2 + 20 AS STRING) AS c1 '
-            'FROM range(0, 1000, 1, 2)')
+            'FROM range(0, 5000, 1, 2)')
 
     with_cpu_session(setup)
 

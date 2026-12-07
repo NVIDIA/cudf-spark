@@ -86,8 +86,11 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
       BloomFilterHeader header = Util.readBloomFilterHeader(in);
       int numBytes = header.getNumBytes();
       if (numBytes <= 0 || numBytes > BlockSplitBloomFilter.UPPER_BOUND_BYTES ||
-          numBytes % 32 != 0 || !header.getHash().isSetXXHASH() ||
-          !header.getAlgorithm().isSetBLOCK() || !header.getCompression().isSetUNCOMPRESSED()) {
+          numBytes % 32 != 0 || !header.isSetHash() || !header.getHash().isSetXXHASH() ||
+          !header.isSetAlgorithm() || !header.getAlgorithm().isSetBLOCK() ||
+          !header.isSetCompression() || !header.getCompression().isSetUNCOMPRESSED()) {
+        LOG.warn("Ignoring unsupported or invalid Parquet bloom filter header at {}: {}",
+            offset, header);
         return null;
       }
       int headerSize = (int) in.getPos();
@@ -118,7 +121,7 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
 
   private HostMemoryBuffer readRange(long size, long offset, int length) throws IOException {
     rangeEnd(size, offset, length);
-    HostMemoryBuffer output = HostMemoryBuffer.allocate(length);
+    HostMemoryBuffer output = HostMemoryBuffer.allocate(length, false);
     try {
       inputFile.readVectored(output, Collections.singletonList(new CopyRange(offset, length, 0)));
       return output;
