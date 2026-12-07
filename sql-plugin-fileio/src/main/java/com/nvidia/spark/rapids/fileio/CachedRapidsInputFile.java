@@ -33,8 +33,8 @@ import com.nvidia.spark.rapids.jni.fileio.SeekableInputStream;
 import scala.Option;
 
 /**
- * A {@link RapidsInputFile} wrapper that transparently caches {@link #readVectored} byte ranges
- * through {@link FileCache}.
+ * A {@code RapidsInputFile} wrapper that transparently caches {@code readVectored} byte ranges
+ * through {@code FileCache}.
  */
 public final class CachedRapidsInputFile implements RapidsInputFile {
 

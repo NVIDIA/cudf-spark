@@ -31,7 +31,7 @@ public final class RapidsInputFiles {
     private RapidsInputFiles() {}
 
     /**
-     * Wrap {@code inputFile} in {@link CachedRapidsInputFile} wired to FileCache SQL metrics.
+     * Wrap {@code inputFile} in {@code CachedRapidsInputFile} wired to FileCache SQL metrics.
      */
     public static RapidsInputFile cached(
             RapidsInputFile inputFile,
