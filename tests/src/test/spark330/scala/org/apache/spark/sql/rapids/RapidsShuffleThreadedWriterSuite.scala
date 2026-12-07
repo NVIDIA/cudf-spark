@@ -15,33 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "330"}
-{"spark": "331"}
-{"spark": "332"}
-{"spark": "333"}
-{"spark": "334"}
-{"spark": "340"}
-{"spark": "341"}
-{"spark": "342"}
-{"spark": "343"}
-{"spark": "344"}
-{"spark": "350"}
-{"spark": "350db143"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "358"}
-{"spark": "359"}
-{"spark": "400"}
-{"spark": "401"}
-{"spark": "402"}
-{"spark": "403"}
-{"spark": "404"}
-{"spark": "411"}
+{"spark":["330","350","400","420"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.rapids
@@ -51,7 +25,7 @@ import java.nio.ByteBuffer
 import java.util.Optional
 import java.util.UUID
 import java.util.concurrent.{CancellationException, CountDownLatch, Future, FutureTask, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
@@ -59,8 +33,9 @@ import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{RapidsConf, SlicedSerializedColumnVector}
-import com.nvidia.spark.rapids.spill.SpillFramework
+import com.nvidia.spark.rapids.{MapOutputSegments, MultithreadedShuffleBufferCatalog, RapidsConf,
+  SlicedSerializedColumnVector}
+import com.nvidia.spark.rapids.spill.{SpillablePartialFileHandle, SpillFramework}
 import org.mockito.{Mock, MockitoAnnotations}
 import org.mockito.Answers.RETURNS_SMART_NULLS
 import org.mockito.ArgumentMatchers.{any, anyInt, anyLong}
@@ -69,16 +44,17 @@ import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar
 
-import org.apache.spark.{HashPartitioner, SparkConf, TaskContext}
+import org.apache.spark.{HashPartitioner, SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.executor.{ShuffleWriteMetrics, TaskMetrics}
 import org.apache.spark.internal.Logging
+import org.apache.spark.network.buffer.ManagedBuffer
 import org.apache.spark.serializer._
 import org.apache.spark.shuffle.IndexShuffleBlockResolver
 import org.apache.spark.shuffle.api.{ShuffleExecutorComponents, ShuffleMapOutputWriter,
   ShufflePartitionWriter, WritableByteChannelWrapper}
 import org.apache.spark.shuffle.sort.io.{RapidsLocalDiskShuffleExecutorComponents,
   RapidsLocalDiskShuffleMapOutputWriter}
-import org.apache.spark.sql.rapids.shims.RapidsShuffleThreadedWriter
+import org.apache.spark.sql.rapids.shims.{GpuShuffleBlockResolver, RapidsShuffleThreadedWriter}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.storage._
 import org.apache.spark.util.Utils
@@ -103,11 +79,13 @@ class FailingTestColumnarBatchSerializer extends TestColumnarBatchSerializer {
 }
 
 class InterruptingTestColumnarBatchSerializer extends TestColumnarBatchSerializer {
+  val injected = new InterruptedException("injected interruption during serialization")
+
   override def newInstance(): SerializerInstance = new TestColumnarBatchSerializerInstance() {
     override def serializeStream(s: OutputStream): SerializationStream =
       new TestColumnarBatchSerializationStream(s) {
         override def writeValue[T: ClassTag](value: T): SerializationStream =
-          throw new InterruptedException("injected interruption during serialization")
+          throw injected
       }
   }
 }
@@ -560,6 +538,112 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
     writer.write(createTestRecords(Iterator(0, 1, 2, 3, 4, 5, 6)))
     writer.stop(true)
     verifyWrite(writer, expectedRecords = 7, partitionsWithData = Set(0, 1, 2, 3, 4, 5, 6))
+  }
+
+  // ==================== Skip-merge catalog ====================
+
+  // Runs body with the skip-merge catalog enabled through GpuShuffleEnv's own gating.
+  private def withSkipMergeCatalog(body: MultithreadedShuffleBufferCatalog => Unit): Unit = {
+    val sparkConf = new SparkConf(loadDefaults = false)
+      .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
+      .set("spark.rapids.shuffle.mode", "MULTITHREADED")
+      .set("spark.rapids.shuffle.multithreaded.skipMerge", "true")
+      .set("spark.rapids.memory.host.offHeapLimit.enabled", "true")
+    val sparkEnv = mock[SparkEnv]
+    when(sparkEnv.conf).thenReturn(sparkConf)
+    when(sparkEnv.blockManager).thenReturn(blockManager)
+    SparkEnv.set(sparkEnv)
+    try {
+      GpuShuffleEnv.init(new RapidsConf(sparkConf))
+      body(GpuShuffleEnv.getMultithreadedCatalog.getOrElse(fail("skip-merge catalog not enabled")))
+    } finally {
+      GpuShuffleEnv.shutdown()
+      SparkEnv.set(null)
+    }
+  }
+
+  // Records the lengths the writer builds its MapStatus from, because Databricks shims return
+  // MapStatusWithStats, which has no getSizeForBlock. The override's result type is left to
+  // inference so it compiles against either shim; do not declare it.
+  private class MapStatusLengthsWriter extends RapidsShuffleThreadedWriter[Int, ColumnarBatch](
+      blockManager, shuffleHandle, 0L, conf,
+      new ThreadSafeShuffleWriteMetricsReporter(taskContext.taskMetrics().shuffleWriteMetrics),
+      1024 * 1024, shuffleExecutorComponents, numWriterThreads) {
+    var mapStatusLengths: Option[Seq[Long]] = None
+
+    override def getMapStatus(
+        loc: BlockManagerId,
+        uncompressedSizes: Array[Long],
+        mapTaskId: Long) = {
+      mapStatusLengths = Some(uncompressedSizes.toList)
+      super.getMapStatus(loc, uncompressedSizes, mapTaskId)
+    }
+  }
+
+  test("skip-merge: an empty attempt reports the lengths of the output kept for its map id") {
+    withSkipMergeCatalog { catalog =>
+      catalog.registerShuffle(0)
+      val lengths = Array(0L, 5L, 0L, 0L, 0L, 0L, 3L)
+      val earlier = new MapOutputSegments.Builder()
+        .addPartialFile(mock[SpillablePartialFileHandle], lengths).build()
+      assert(catalog.publishMapOutput(0, 0L, earlier).isDefined)
+
+      val writer = new MapStatusLengthsWriter
+      writer.write(Iterator.empty)
+      // Reducers fetch exactly the blocks the MapStatus reports as non-empty.
+      assert(writer.stop(true).isDefined)
+      assertResult(Some(lengths.toSeq))(writer.mapStatusLengths)
+      catalog.unregisterShuffle(0)
+    }
+  }
+
+  test("skip-merge: an attempt with data keeps the empty output published first") {
+    withSkipMergeCatalog { catalog =>
+      catalog.registerShuffle(0)
+      val emptyAttempt = createWriter()
+      emptyAttempt.write(Iterator.empty)
+      emptyAttempt.stop(true)
+
+      val writer = new MapStatusLengthsWriter
+      writer.write(createTestRecords(Iterator(0, 1, 2)))
+      assert(writer.stop(true).isDefined)
+      assertResult(Some(Seq.fill(7)(0L)))(writer.mapStatusLengths)
+      assert((0 until 7).forall(r => !catalog.hasData(ShuffleBlockId(0, 0L, r))))
+      catalog.unregisterShuffle(0)
+    }
+  }
+
+  test("skip-merge: a writer whose shuffle was cleaned up fails instead of reporting lengths") {
+    withSkipMergeCatalog { _ =>
+      // Nothing registered, as when cleanup ran on this executor after the task's getWriter.
+      val emptyAttempt = createWriter()
+      intercept[IllegalStateException](emptyAttempt.write(Iterator.empty))
+      emptyAttempt.stop(false)
+
+      val writer = createWriter()
+      intercept[IllegalStateException](writer.write(createTestRecords(Iterator(0, 1, 2))))
+      writer.stop(false)
+    }
+  }
+
+  test("skip-merge: the resolver serves a catalog block and falls back to disk otherwise") {
+    withSkipMergeCatalog { catalog =>
+      catalog.registerShuffle(0)
+      val output = new MapOutputSegments.Builder()
+        .addPartialFile(mock[SpillablePartialFileHandle], Array(0L, 5L, 0L)).build()
+      assert(catalog.publishMapOutput(0, 0L, output).isDefined)
+      val disk = mock[IndexShuffleBlockResolver]
+      val diskBuffer = mock[ManagedBuffer]
+      when(disk.getBlockData(any[BlockId](), any[Option[Array[String]]]())).thenReturn(diskBuffer)
+      val resolver = new GpuShuffleBlockResolver(disk, null)
+
+      assertResult(5L)(resolver.getBlockData(ShuffleBlockId(0, 0L, 1), None).size())
+      verify(disk, never()).getBlockData(any[BlockId](), any[Option[Array[String]]]())
+      // An empty reduce id of a published map, and a map this executor never wrote, go to disk.
+      assert(resolver.getBlockData(ShuffleBlockId(0, 0L, 2), None) eq diskBuffer)
+      assert(resolver.getBlockData(ShuffleBlockId(0, 1L, 1), None) eq diskBuffer)
+      catalog.unregisterShuffle(0)
+    }
   }
 
   // ==================== Multi-batch: Basic Scenarios ====================
@@ -1048,13 +1132,30 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
     }
   }
 
+  // Number of getCause hops from `t` to `target` (compared by reference), or -1 if `target` is
+  // not within 16 levels. The depth depends on whether the producer or the merger observes
+  // the compression failure first, so the chain is searched instead of checking a fixed depth.
+  private def causeDepth(t: Throwable, target: Throwable): Int = {
+    var cur = t
+    var depth = 0
+    while (cur != null && depth < 16) {
+      if (cur eq target) {
+        return depth
+      }
+      cur = cur.getCause
+      depth += 1
+    }
+    -1
+  }
+
   test("InterruptedException in compression releases bytes-in-flight quota") {
     // Same deadlock scenario as the IOException test: record 0 acquires 64 bytes,
     // record 1 (65 bytes) blocks because 64+65=129 > maxBytesInFlight=100.
     // The compression task throws InterruptedException. The quota for record 0
-    // must be released to unblock the producer, and the IOException must wrap
-    // the original InterruptedException.
-    when(dependency.serializer).thenReturn(new InterruptingTestColumnarBatchSerializer())
+    // must be released to unblock the producer, and the IOException's cause chain
+    // must contain the original InterruptedException.
+    val interruptingSerializer = new InterruptingTestColumnarBatchSerializer()
+    when(dependency.serializer).thenReturn(interruptingSerializer)
     val writer = new RapidsShuffleThreadedWriter[Int, ColumnarBatch](
       blockManager, shuffleHandle, 0L, conf,
       new ThreadSafeShuffleWriteMetricsReporter(taskContext.taskMetrics().shuffleWriteMetrics),
@@ -1079,8 +1180,11 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
         "expected write() to throw after injected InterruptedException")
       assert(writeFailure.isInstanceOf[IOException],
         s"expected IOException but got ${writeFailure.getClass.getName}")
-      assert(writeFailure.getCause.isInstanceOf[InterruptedException],
-        "expected IOException to wrap the original InterruptedException")
+      val depth = causeDepth(writeFailure, interruptingSerializer.injected)
+      // depth 1: producer saw the compression failure directly; depth 2: producer woke in
+      // acquireOrBlock after the merger called signalFailure.
+      assert(depth >= 0,
+        s"expected the injected InterruptedException in the cause chain of $writeFailure")
       assert(writer.getBytesInFlight == 0,
         s"bytes in flight leaked after InterruptedException: ${writer.getBytesInFlight}")
     } finally {
@@ -1226,5 +1330,640 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
     writeThread.join(3000)
     assert(!writeThread.isAlive,
       "Write thread should exit after stop(), merger thread may be stuck")
+    assert(writer.getBytesInFlight == 0L,
+      "Bytes in flight should be released after stop(false)")
+  }
+
+  private def cleanupThreadedWriter(
+      writer: RapidsShuffleThreadedWriter[_, _],
+      workers: Thread*): Unit = {
+    workers.foreach { t =>
+      if (t != null) {
+        t.join(5000)
+      }
+    }
+    val stopper = new Thread(() => {
+      try {
+        writer.stop(false)
+      } catch {
+        case _: Exception =>
+      }
+    }, "threaded-writer-bounded-stopper")
+    stopper.setDaemon(true)
+    stopper.start()
+    stopper.join(5000)
+    workers.foreach { t =>
+      if (t != null && t.isAlive) {
+        t.interrupt()
+        t.join(5000)
+      }
+    }
+  }
+
+  test("stop(false) waits for active multi-batch mergers before aborting map output writers") {
+    // Deterministic regression test for #17081: hold two concurrent BatchMerger threads inside
+    // OutputStream.write() via latches, call stop(false), and verify abort() does not run until
+    // both in-flight writes finish.
+    val nextWriterNumber = new AtomicInteger(0)
+    val mergersInWrite = new CountDownLatch(2)
+    val cancelInterruptObserved = new CountDownLatch(1)
+    val releaseMergers = new CountDownLatch(1)
+    val abortedWhileWriting = new AtomicBoolean(false)
+    val abortCount = new AtomicInteger(0)
+    val mergerWriteError = new AtomicReference[Throwable](null)
+    val stopError = new AtomicReference[Throwable](null)
+
+    shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
+      conf, blockManager, blockResolver) {
+      override def createMapOutputWriter(
+          shuffleId: Int,
+          mapTaskId: Long,
+          numPartitions: Int): ShuffleMapOutputWriter = {
+        val writerNumber = nextWriterNumber.getAndIncrement()
+        val inWrite = new AtomicBoolean(false)
+        val firstWriteBlocked = new AtomicBoolean(false)
+        new RapidsLocalDiskShuffleMapOutputWriter(
+          shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
+          override def getPartitionWriter(reducePartitionId: Int): ShufflePartitionWriter = {
+            val delegate = super.getPartitionWriter(reducePartitionId)
+            new ShufflePartitionWriter {
+              override def openStream(): OutputStream = {
+                new FilterOutputStream(delegate.openStream()) {
+                  override def write(bytes: Array[Byte], offset: Int, length: Int): Unit = {
+                    if (writerNumber < 2 && firstWriteBlocked.compareAndSet(false, true)) {
+                      inWrite.set(true)
+                      var interrupted = false
+                      try {
+                        mergersInWrite.countDown()
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                        while (releaseMergers.getCount > 0 && System.nanoTime() < deadline) {
+                          try {
+                            releaseMergers.await(
+                              math.max(1L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
+                          } catch {
+                            case _: InterruptedException =>
+                              interrupted = true
+                              cancelInterruptObserved.countDown()
+                          }
+                        }
+                        super.write(bytes, offset, length)
+                      } catch {
+                        case t: Throwable =>
+                          mergerWriteError.compareAndSet(null, t)
+                          throw t
+                      } finally {
+                        inWrite.set(false)
+                        if (interrupted) {
+                          Thread.currentThread().interrupt()
+                        }
+                      }
+                    } else {
+                      super.write(bytes, offset, length)
+                    }
+                  }
+                }
+              }
+
+              override def openChannelWrapper(): Optional[WritableByteChannelWrapper] =
+                delegate.openChannelWrapper()
+
+              override def getNumBytesWritten(): Long = delegate.getNumBytesWritten()
+            }
+          }
+
+          override def abort(error: Throwable): Unit = {
+            if (inWrite.get()) {
+              abortedWhileWriting.set(true)
+            }
+            abortCount.incrementAndGet()
+            super.abort(error)
+          }
+        }
+      }
+    }
+
+    val writer = createWriter()
+    // Two full 7-partition batches so both merger pool threads write concurrently.
+    val records = createTestRecords((0 until 14).map(_ % 7).iterator)
+    val writeError = new AtomicReference[Throwable](null)
+    val writeFatal = new AtomicReference[Throwable](null)
+    val writeThread = new Thread(() => {
+      try {
+        writer.write(records)
+      } catch {
+        case NonFatal(e) => writeError.set(e)
+        case t: Throwable =>
+          writeFatal.set(t)
+          throw t
+      }
+    }, "deterministic-abort-writer")
+    writeThread.setDaemon(true)
+    val stopThread = new Thread(() => {
+      try {
+        writer.stop(false)
+      } catch {
+        case t: Throwable => stopError.set(t)
+      }
+    }, "deterministic-abort-stopper")
+    stopThread.setDaemon(true)
+
+    try {
+      writeThread.start()
+      assert(mergersInWrite.await(5, TimeUnit.SECONDS),
+        "Both batch mergers should enter write() concurrently")
+
+      stopThread.start()
+      assert(cancelInterruptObserved.await(5, TimeUnit.SECONDS),
+        "stop(false) should cancel active mergers")
+      assert(!abortedWhileWriting.get(),
+        "mapOutputWriter.abort() must not run while a BatchMerger is inside write()")
+      assert(abortCount.get() == 0,
+        "mapOutputWriter.abort() must wait for active BatchMerger steps to finish")
+    } finally {
+      releaseMergers.countDown()
+      cleanupThreadedWriter(writer, stopThread, writeThread)
+    }
+
+    assert(!stopThread.isAlive, "stop(false) thread did not finish")
+    assert(!writeThread.isAlive, "write thread did not finish after stop(false)")
+    assert(stopError.get() == null, s"stop(false) threw: ${stopError.get()}")
+    assert(writeFatal.get() == null, s"write thread hit fatal error: ${writeFatal.get()}")
+    assert(writeError.get() != null, "write thread should exit via abort exception")
+    assert(
+      writeError.get().isInstanceOf[CancellationException] ||
+        writeError.get().isInstanceOf[IOException],
+      s"expected CancellationException or IOException on abort, got ${writeError.get()}")
+    assert(mergerWriteError.get() == null,
+      s"in-flight merger write failed before abort: ${mergerWriteError.get()}")
+    assert(!abortedWhileWriting.get(),
+      "mapOutputWriter.abort() ran concurrently with an in-flight BatchMerger write")
+    assert(abortCount.get() == 2,
+      s"expected both batch writers to be aborted, got ${abortCount.get()}")
+    assert(writer.getBytesInFlight == 0L,
+      "Bytes in flight should be released after stop(false)")
+  }
+
+  test("write() after stop(false) aborts newly created map output writer and throws IOException") {
+    val abortCount = new AtomicInteger(0)
+    shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
+      conf, blockManager, blockResolver) {
+      override def createMapOutputWriter(
+          shuffleId: Int,
+          mapTaskId: Long,
+          numPartitions: Int): ShuffleMapOutputWriter = {
+        new RapidsLocalDiskShuffleMapOutputWriter(
+          shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
+          override def abort(error: Throwable): Unit = {
+            abortCount.incrementAndGet()
+            super.abort(error)
+          }
+        }
+      }
+    }
+
+    val writer = createWriter()
+    assert(writer.stop(false).isEmpty)
+    val error = intercept[IOException] {
+      writer.write(createTestRecords(Iterator(0)))
+    }
+    assert(error.getMessage.contains("already been stopped"))
+    assert(abortCount.get() == 1,
+      s"expected newly created map output writer to be aborted once, got ${abortCount.get()}")
+    assert(writer.getBytesInFlight == 0L)
+  }
+
+  private def readManagedBufferBytes(buf: ManagedBuffer): Array[Byte] = {
+    val in = buf.createInputStream()
+    try {
+      val out = new ByteArrayOutputStream()
+      val tmp = new Array[Byte](4096)
+      var n = in.read(tmp)
+      while (n != -1) {
+        out.write(tmp, 0, n)
+        n = in.read(tmp)
+      }
+      out.toByteArray
+    } finally {
+      in.close()
+      buf.release()
+    }
+  }
+
+  test("skip-merge: stop(false) before catalog publish aborts handles without stale entries") {
+    useUncompressedShuffleOutput()
+    withSkipMergeCatalog { catalog =>
+      catalog.registerShuffle(0)
+      try {
+        val reachedBeforePublish = new CountDownLatch(1)
+        val releaseBeforePublish = new CountDownLatch(1)
+        val writeError = new AtomicReference[Throwable](null)
+        val writeFatal = new AtomicReference[Throwable](null)
+
+        val writer = new RapidsShuffleThreadedWriter[Int, ColumnarBatch](
+          blockManager, shuffleHandle, 0L, conf,
+          new ThreadSafeShuffleWriteMetricsReporter(taskContext.taskMetrics().shuffleWriteMetrics),
+          1024 * 1024, shuffleExecutorComponents, numWriterThreads) {
+          override private[rapids] def beforeCatalogPublish(): Unit = {
+            reachedBeforePublish.countDown()
+            assert(releaseBeforePublish.await(5, TimeUnit.SECONDS))
+          }
+        }
+
+        val writeThread = new Thread(() => {
+          try {
+            writer.write(createTestRecords(Iterator(0, 1, 2)))
+          } catch {
+            case NonFatal(e) => writeError.set(e)
+            case t: Throwable =>
+              writeFatal.set(t)
+              throw t
+          }
+        }, "catalog-abort-before-publish-writer")
+        writeThread.setDaemon(true)
+
+        try {
+          writeThread.start()
+          assert(reachedBeforePublish.await(5, TimeUnit.SECONDS),
+            "writer did not reach beforeCatalogPublish hook")
+          assert(writer.stop(false).isEmpty)
+        } finally {
+          releaseBeforePublish.countDown()
+          cleanupThreadedWriter(writer, writeThread)
+        }
+
+        assert(!writeThread.isAlive, "write thread did not exit")
+        assert(writeFatal.get() == null, s"unexpected fatal error: ${writeFatal.get()}")
+        assert(writeError.get().isInstanceOf[IOException],
+          s"expected IOException when stop(false) won before publish, got ${writeError.get()}")
+        assert((0 until 7).forall(r => !catalog.hasData(ShuffleBlockId(0, 0L, r))),
+          "aborted attempt must not leave stale entries in catalog")
+
+        // A retry for the same mapId publishes cleanly and serves intact bytes to reducers.
+        val retryWriter = createWriter()
+        retryWriter.write(createTestRecords(Iterator(0, 1, 2)))
+        assert(retryWriter.stop(true).isDefined)
+        Seq(0, 1, 2).foreach { r =>
+          val data = readManagedBufferBytes(
+            catalog.getMergedBuffer(ShuffleBlockId(0, 0L, r)))
+          assert(data.nonEmpty, s"partition $r data should be readable after retry")
+        }
+      } finally {
+        catalog.unregisterShuffle(0)
+      }
+    }
+  }
+
+  test("skip-merge: stop(false) after catalog publish leaves published handles readable") {
+    useUncompressedShuffleOutput()
+    withSkipMergeCatalog { catalog =>
+      // Capture expected bytes from a baseline un-stopped write on shuffle 0, mapId 0.
+      catalog.registerShuffle(0)
+      val expectedByPartition = try {
+        val baselineWriter = createWriter()
+        baselineWriter.write(createTestRecords(Iterator(0, 1, 2)))
+        assert(baselineWriter.stop(true).isDefined)
+        Seq(0, 1, 2).map { r =>
+          r -> readManagedBufferBytes(catalog.getMergedBuffer(ShuffleBlockId(0, 0L, r)))
+        }.toMap
+      } finally {
+        catalog.unregisterShuffle(0)
+      }
+
+      catalog.registerShuffle(0)
+      try {
+        val reachedAfterPublish = new CountDownLatch(1)
+        val releaseAfterPublish = new CountDownLatch(1)
+        val writeError = new AtomicReference[Throwable](null)
+        val stopError = new AtomicReference[Throwable](null)
+
+        val writer = new RapidsShuffleThreadedWriter[Int, ColumnarBatch](
+          blockManager, shuffleHandle, 0L, conf,
+          new ThreadSafeShuffleWriteMetricsReporter(taskContext.taskMetrics().shuffleWriteMetrics),
+          1024 * 1024, shuffleExecutorComponents, numWriterThreads) {
+          override private[rapids] def afterCatalogPublish(): Unit = {
+            reachedAfterPublish.countDown()
+            assert(releaseAfterPublish.await(5, TimeUnit.SECONDS))
+          }
+        }
+
+        val writeThread = new Thread(() => {
+          try {
+            writer.write(createTestRecords(Iterator(0, 1, 2)))
+          } catch {
+            case t: Throwable => writeError.set(t)
+          }
+        }, "catalog-publish-before-abort-writer")
+        writeThread.setDaemon(true)
+        val stopThread = new Thread(() => {
+          try {
+            writer.stop(false)
+          } catch {
+            case t: Throwable => stopError.set(t)
+          }
+        }, "catalog-publish-before-abort-stopper")
+        stopThread.setDaemon(true)
+
+        try {
+          writeThread.start()
+          assert(reachedAfterPublish.await(5, TimeUnit.SECONDS),
+            "writer did not reach afterCatalogPublish hook")
+
+          stopThread.start()
+          val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+          while (stopThread.getState != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.`yield`()
+          }
+          assert(stopThread.getState == Thread.State.BLOCKED,
+            s"stop(false) should wait for ownership handoff, state=${stopThread.getState}")
+        } finally {
+          releaseAfterPublish.countDown()
+          cleanupThreadedWriter(writer, stopThread, writeThread)
+        }
+
+        assert(!writeThread.isAlive, "write thread did not exit")
+        assert(!stopThread.isAlive, "stop thread did not exit")
+        assert(writeError.get() == null, s"write failed: ${writeError.get()}")
+        assert(stopError.get() == null, s"stop(false) failed: ${stopError.get()}")
+
+        expectedByPartition.foreach { case (r, expectedBytes) =>
+          val actualBytes = readManagedBufferBytes(
+            catalog.getMergedBuffer(ShuffleBlockId(0, 0L, r)))
+          assert(java.util.Arrays.equals(actualBytes, expectedBytes),
+            s"partition $r bytes corrupted or closed after concurrent stop(false)")
+        }
+      } finally {
+        catalog.unregisterShuffle(0)
+      }
+    }
+  }
+
+  test("non-catalog: stop(false) before disk commit fails write without publishing index") {
+    val reachedCommit = new CountDownLatch(1)
+    val releaseCommit = new CountDownLatch(1)
+    val writeError = new AtomicReference[Throwable](null)
+    val writeFatal = new AtomicReference[Throwable](null)
+
+    shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
+      conf, blockManager, blockResolver) {
+      override def createMapOutputWriter(
+          shuffleId: Int,
+          mapTaskId: Long,
+          numPartitions: Int): ShuffleMapOutputWriter = {
+        new RapidsLocalDiskShuffleMapOutputWriter(
+          shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
+          override def commitAllPartitions(checksums: Array[Long]) = {
+            reachedCommit.countDown()
+            assert(releaseCommit.await(5, TimeUnit.SECONDS))
+            super.commitAllPartitions(checksums)
+          }
+        }
+      }
+    }
+
+    val writer = createWriter()
+    val writeThread = new Thread(() => {
+      try {
+        writer.write(createTestRecords(Iterator(0, 1, 2)))
+      } catch {
+        case NonFatal(e) => writeError.set(e)
+        case t: Throwable =>
+          writeFatal.set(t)
+          throw t
+      }
+    }, "disk-commit-abort-writer")
+    writeThread.setDaemon(true)
+
+    try {
+      writeThread.start()
+      assert(reachedCommit.await(5, TimeUnit.SECONDS),
+        "writer did not reach commitAllPartitions")
+      assert(writer.stop(false).isEmpty)
+    } finally {
+      releaseCommit.countDown()
+      cleanupThreadedWriter(writer, writeThread)
+    }
+
+    assert(!writeThread.isAlive, "write thread did not exit")
+    assert(writeFatal.get() == null, s"unexpected fatal error: ${writeFatal.get()}")
+    assert(writeError.get().isInstanceOf[IllegalStateException],
+      s"expected IllegalStateException when stop(false) won before commit, got ${writeError.get()}")
+    verify(blockResolver, never()).writeMetadataFileAndCommit(
+      anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]())
+  }
+
+  test("stop(false) after second writer registration and before batch registration aborts") {
+    val reachedSecondBatch = new CountDownLatch(1)
+    val releaseSecondBatch = new CountDownLatch(1)
+    val abortCount = new AtomicInteger(0)
+    val writeError = new AtomicReference[Throwable](null)
+    val writeFatal = new AtomicReference[Throwable](null)
+
+    shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
+      conf, blockManager, blockResolver) {
+      override def createMapOutputWriter(
+          shuffleId: Int,
+          mapTaskId: Long,
+          numPartitions: Int): ShuffleMapOutputWriter = {
+        new RapidsLocalDiskShuffleMapOutputWriter(
+          shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
+          override def abort(error: Throwable): Unit = {
+            abortCount.incrementAndGet()
+            super.abort(error)
+          }
+        }
+      }
+    }
+
+    val writer = new RapidsShuffleThreadedWriter[Int, ColumnarBatch](
+      blockManager, shuffleHandle, 0L, conf,
+      new ThreadSafeShuffleWriteMetricsReporter(taskContext.taskMetrics().shuffleWriteMetrics),
+      1024 * 1024, shuffleExecutorComponents, numWriterThreads) {
+      override private[rapids] def beforeRegisterActiveBatch(batchId: Int): Unit = {
+        if (batchId == 1) {
+          reachedSecondBatch.countDown()
+          assert(releaseSecondBatch.await(5, TimeUnit.SECONDS))
+        }
+      }
+    }
+
+    // Partition 5 -> batch 0; partition 0 (< 5) -> registers second writer, then creates batch 1.
+    val writeThread = new Thread(() => {
+      try {
+        writer.write(createTestRecords(Iterator(5, 0)))
+      } catch {
+        case NonFatal(e) => writeError.set(e)
+        case t: Throwable =>
+          writeFatal.set(t)
+          throw t
+      }
+    }, "second-batch-already-aborted-writer")
+    writeThread.setDaemon(true)
+
+    try {
+      writeThread.start()
+      assert(reachedSecondBatch.await(5, TimeUnit.SECONDS),
+        "writer did not reach beforeRegisterActiveBatch for batch 1")
+      assert(writer.stop(false).isEmpty)
+    } finally {
+      releaseSecondBatch.countDown()
+      cleanupThreadedWriter(writer, writeThread)
+    }
+
+    assert(!writeThread.isAlive, "write thread did not exit")
+    assert(writeFatal.get() == null, s"unexpected fatal error: ${writeFatal.get()}")
+    assert(writeError.get().isInstanceOf[IOException],
+      s"expected IOException from alreadyAborted branch, got ${writeError.get()}")
+    assert(writeError.get().getMessage.contains("Shuffle write aborted"))
+    assert(abortCount.get() == 2,
+      s"expected both registered writers to be aborted, got ${abortCount.get()}")
+    assert(writer.getBytesInFlight == 0L)
+  }
+
+  test("stop(false) waits while write cleanup is already draining an active merger") {
+    val mergerInWrite = new CountDownLatch(1)
+    val cleanupCancelObserved = new CountDownLatch(1)
+    val releaseMerger = new CountDownLatch(1)
+    val inWrite = new AtomicBoolean(false)
+    val abortedWhileWriting = new AtomicBoolean(false)
+    val abortCount = new AtomicInteger(0)
+    val writeError = new AtomicReference[Throwable](null)
+    val writeFatal = new AtomicReference[Throwable](null)
+    val stopError = new AtomicReference[Throwable](null)
+
+    shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
+      conf, blockManager, blockResolver) {
+      override def createMapOutputWriter(
+          shuffleId: Int,
+          mapTaskId: Long,
+          numPartitions: Int): ShuffleMapOutputWriter = {
+        val firstWriteBlocked = new AtomicBoolean(false)
+        new RapidsLocalDiskShuffleMapOutputWriter(
+          shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
+          override def getPartitionWriter(reducePartitionId: Int): ShufflePartitionWriter = {
+            val delegate = super.getPartitionWriter(reducePartitionId)
+            new ShufflePartitionWriter {
+              override def openStream(): OutputStream = {
+                new FilterOutputStream(delegate.openStream()) {
+                  override def write(bytes: Array[Byte], offset: Int, length: Int): Unit = {
+                    if (firstWriteBlocked.compareAndSet(false, true)) {
+                      inWrite.set(true)
+                      var interrupted = false
+                      try {
+                        mergerInWrite.countDown()
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                        while (releaseMerger.getCount > 0 && System.nanoTime() < deadline) {
+                          try {
+                            releaseMerger.await(
+                              math.max(1L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
+                          } catch {
+                            case _: InterruptedException =>
+                              interrupted = true
+                              cleanupCancelObserved.countDown()
+                          }
+                        }
+                        super.write(bytes, offset, length)
+                      } finally {
+                        inWrite.set(false)
+                        if (interrupted) {
+                          Thread.currentThread().interrupt()
+                        }
+                      }
+                    } else {
+                      super.write(bytes, offset, length)
+                    }
+                  }
+                }
+              }
+
+              override def openChannelWrapper(): Optional[WritableByteChannelWrapper] =
+                delegate.openChannelWrapper()
+
+              override def getNumBytesWritten(): Long = delegate.getNumBytesWritten()
+            }
+          }
+
+          override def abort(error: Throwable): Unit = {
+            if (inWrite.get()) {
+              abortedWhileWriting.set(true)
+            }
+            abortCount.incrementAndGet()
+            super.abort(error)
+          }
+        }
+      }
+    }
+
+    val writer = createWriter()
+    val failingIterator = new Iterator[(Int, ColumnarBatch)] {
+      private var idx = 0
+      override def hasNext: Boolean = idx < 2
+      override def next(): (Int, ColumnarBatch) = {
+        val current = idx
+        idx += 1
+        if (current == 0) {
+          (0, createTestBatch(1))
+        } else {
+          assert(mergerInWrite.await(5, TimeUnit.SECONDS),
+            "merger did not enter write() before upstream failure")
+          throw new IOException("injected upstream failure")
+        }
+      }
+    }
+
+    val writeThread = new Thread(() => {
+      try {
+        writer.write(failingIterator)
+      } catch {
+        case NonFatal(e) => writeError.set(e)
+        case t: Throwable =>
+          writeFatal.set(t)
+          throw t
+      }
+    }, "cleanup-race-writer")
+    writeThread.setDaemon(true)
+    val stopThread = new Thread(() => {
+      try {
+        writer.stop(false)
+      } catch {
+        case t: Throwable => stopError.set(t)
+      }
+    }, "cleanup-race-stopper")
+    stopThread.setDaemon(true)
+
+    try {
+      writeThread.start()
+      // Wait until writeThread enters finally -> cleanupBatch -> batch.cancelMerger(), which
+      // interrupts the merger thread and blocks waiting for BatchMerger's monitor.
+      assert(cleanupCancelObserved.await(5, TimeUnit.SECONDS),
+        "cleanupBatch did not enter cancelMerger() while merger was writing")
+
+      stopThread.start()
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+      while (stopThread.getState != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+        Thread.`yield`()
+      }
+      assert(stopThread.getState == Thread.State.BLOCKED,
+        s"stop(false) should block in cancelMerger() while cleanup drains, " +
+          s"state=${stopThread.getState}")
+      assert(!abortedWhileWriting.get(),
+        "abort() must not run while merger is still writing during cleanupBatch")
+      assert(abortCount.get() == 0,
+        s"abort() must wait for active merger drain, got abortCount=${abortCount.get()}")
+    } finally {
+      releaseMerger.countDown()
+      cleanupThreadedWriter(writer, stopThread, writeThread)
+    }
+
+    assert(!stopThread.isAlive, "stop(false) thread did not finish")
+    assert(!writeThread.isAlive, "write thread did not finish")
+    assert(stopError.get() == null, s"stop(false) threw: ${stopError.get()}")
+    assert(writeFatal.get() == null, s"write thread hit fatal error: ${writeFatal.get()}")
+    assert(writeError.get().isInstanceOf[IOException],
+      s"expected upstream IOException, got ${writeError.get()}")
+    assert(writeError.get().getMessage == "injected upstream failure")
+    assert(!abortedWhileWriting.get(),
+      "abort() ran concurrently with an in-flight merger write")
+    assert(abortCount.get() == 1, s"expected writer to be aborted once, got ${abortCount.get()}")
+    assert(writer.getBytesInFlight == 0L)
   }
 }

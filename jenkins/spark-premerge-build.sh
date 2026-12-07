@@ -15,52 +15,86 @@
 # limitations under the License.
 #
 
-set -ex
+contains_shim() {
+    local requested=$1 shim
+    shift
+    for shim in "$@"; do
+        if [[ "$shim" == "$requested" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
 
-BUILD_TYPE=all
-
-if [[ $# -eq 1 ]]; then
-    BUILD_TYPE=$1
-
-elif [[ $# -gt 1 ]]; then
-    >&2 echo "ERROR: too many parameters are provided"
-    exit 1
-fi
-
-CUDA_CLASSIFIER=${CUDA_CLASSIFIER:-'cuda12'}
-CLASSIFIER=${CLASSIFIER:-"$CUDA_CLASSIFIER"} # default as CUDA_CLASSIFIER for compatibility
-MVN_SETTINGS=${MVN_SETTINGS:-"jenkins/settings.xml"}
-MVN=${MVN:-"mvn -s $MVN_SETTINGS -Dmaven.wagon.http.retryHandler.count=3"}
-if [[ -z "${PARALLEL_UT:-}" ]]; then
-    echo "NOTE: premerge CI runs unit tests in parallel; this run is serial. Set PARALLEL_UT=true to match CI."
-fi
-PARALLEL_UT=${PARALLEL_UT:-false}
-PARALLEL_UT_FORK_COUNT=${PARALLEL_UT_FORK_COUNT:-}
-
-if [[ "$PARALLEL_UT" != "true" && "$PARALLEL_UT" != "false" ]]; then
-    >&2 echo "ERROR: PARALLEL_UT must be true or false"
-    exit 1
-fi
-
-if [[ -n "$PARALLEL_UT_FORK_COUNT" &&
-      ! "$PARALLEL_UT_FORK_COUNT" =~ ^([2-9]|[1-9][0-9]+)$ ]]; then
-    >&2 echo "ERROR: PARALLEL_UT_FORK_COUNT must be an integer greater than 1"
-    exit 1
-fi
-
-MVN_PARALLEL_UT_ARGS=""
-if [[ "$PARALLEL_UT" == "true" ]]; then
-    MVN_PARALLEL_UT_ARGS="-Drapids.parallelUnitTests=true"
-    if [[ -n "$PARALLEL_UT_FORK_COUNT" ]]; then
-        MVN_PARALLEL_UT_ARGS+=" -DparallelForkCount=$PARALLEL_UT_FORK_COUNT"
+run_unit_shim() {
+    local mode=$1 shim=$2 project=${3:-.}
+    local pom_args=()
+    if [[ "$project" != "." ]]; then
+        pom_args=(-f "$project/")
     fi
-fi
+    case $mode in
+        package)
+            env -u SPARK_HOME $MVN "${pom_args[@]}" -U -B $MVN_URM_MIRROR -Dbuildver="$shim" \
+                clean package $MVN_BUILD_ARGS -Dpytest.TEST_TAGS=''
+            return
+            ;;
+        filecache) ;;
+        *) echo "ERROR: unknown unit-test mode: $mode" >&2; return 1 ;;
+    esac
+    env -u SPARK_HOME $MVN "${pom_args[@]}" -U -B $MVN_URM_MIRROR -Dbuildver="$shim" \
+        clean install $MVN_BUILD_ARGS -Dpytest.TEST_TAGS=''
 
-MVN_BUILD_ARGS="-Drat.skip=true -Dmaven.scaladoc.skip -Dmaven.scalastyle.skip=true \
-  -Dcuda.version=$CLASSIFIER $MVN_PARALLEL_UT_ARGS"
+    if [[ "$BUILD_TYPE" == ci_unit ]]; then
+        # Both passes use the same XML filenames. Keep their evidence separate on the GPU worker.
+        local target="$project/tests/target/spark$shim"
+        mv "$target/surefire-reports" "$target/unit-reports"
+    fi
+    env -u SPARK_HOME SPARK_CONF=spark.rapids.filecache.enabled=true \
+        $MVN "${pom_args[@]}" -B $MVN_URM_MIRROR -Dbuildver="$shim" test -rf tests $MVN_BUILD_ARGS \
+        -Dpytest.TEST_TAGS='' -DwildcardSuites=org.apache.spark.sql.rapids.filecache.FileCacheIntegrationSuite
+}
 
-echo "Parallel unit tests: enabled=$PARALLEL_UT, \
-forks=${PARALLEL_UT_FORK_COUNT:-Maven default}"
+run_delta43_shim_tests() {
+    local shim=$1 delta=$2
+    local suites=org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite
+    if [[ "$shim" == 411 ]]; then
+        suites+=,org.apache.spark.sql.delta.rapids.GpuDeletionVectorWriterSuite
+        # Build against Delta 4.3.0 before testing the plugin with Delta 4.3.1.
+        env -u SPARK_HOME \
+            $MVN -f scala2.13/ -B $MVN_URM_MIRROR -pl tests -am -Dbuildver="$shim" -Pdelta43-tests \
+            -DskipTests install $MVN_BUILD_ARGS -Dpytest.TEST_TAGS=''
+    fi
+    env -u SPARK_HOME \
+        $MVN -f scala2.13/ -B $MVN_URM_MIRROR -pl tests -Dbuildver="$shim" -Pdelta43-tests \
+        -Ddelta.test.version="$delta" test $MVN_BUILD_ARGS -Dpytest.TEST_TAGS='' \
+        -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
+        -DwildcardSuites="$suites"
+}
+
+ci_unit() {
+    local shim=${SPARK_SHIM:?Set SPARK_SHIM to one premerge unit-test shim}
+    local project supported
+    local shims=()
+    case $SCALA_BINARY_VER in
+        2.12) project=. ;;
+        2.13) project=scala2.13 ;;
+        *) echo "ERROR: unsupported Scala binary version: $SCALA_BINARY_VER" >&2; return 1 ;;
+    esac
+    # The GPU workflow selects the group; only verify that its shim exists for this Scala build.
+    supported=$(python build/get_buildvers.py snap_and_no_snap "$project/pom.xml")
+    IFS=', ' read -r -a shims <<< "$supported"
+    if ! contains_shim "$shim" "${shims[@]}"; then
+        echo "ERROR: Spark shim $shim is not supported by $project/pom.xml" >&2
+        return 1
+    fi
+    run_unit_shim "${UNIT_TEST_MODE:?Set UNIT_TEST_MODE to package or filecache}" "$shim" "$project"
+    if [[ "$project" == scala2.13 && "$shim" == 401 && "$UNIT_TEST_MODE" == filecache ]]; then
+        # This lane owns both Delta checks. The 401 Delta and FileCache runs share a report directory.
+        mv "$project/tests/target/spark401/surefire-reports" "$project/tests/target/spark401/filecache-reports"
+        run_delta43_shim_tests 401 4.3.0
+        run_delta43_shim_tests 411 4.3.1
+    fi
+}
 
 mvn_verify() {
     echo "Run mvn verify..."
@@ -84,35 +118,20 @@ mvn_verify() {
         echo "Spark version: $version"
         # build and run unit tests on one specific version for each sub-version (e.g. 330) except base version
         # separate the versions to two ci stages (mvn_verify, ci_2) for balancing the duration
-        match=1
-        for element in "${SPARK_SHIM_VERSIONS_PREMERGE_UT_1[@]}"; do
-            if [[ "$element" == "$version" ]]; then
-                match=0
-                break
-            fi
-        done
-        if [[ $match == 0 ]]; then
-            env -u SPARK_HOME \
-              $MVN -U -B $MVN_URM_MIRROR -Dbuildver=$version clean install $MVN_BUILD_ARGS -Dpytest.TEST_TAGS=''
-            # Run filecache tests
-            env -u SPARK_HOME SPARK_CONF=spark.rapids.filecache.enabled=true \
-              $MVN -B $MVN_URM_MIRROR -Dbuildver=$version test -rf tests $MVN_BUILD_ARGS -Dpytest.TEST_TAGS='' \
-              -DwildcardSuites=org.apache.spark.sql.rapids.filecache.FileCacheIntegrationSuite
-        # build only for other versions
-        # elif [[ "${SPARK_SHIM_VERSIONS_NOSNAPSHOTS_TAIL[@]}" =~ "$version" ]]; then
-        #     $MVN_INSTALL_CMD -DskipTests -Dbuildver=$version
+        if contains_shim "$version" "${SPARK_SHIM_VERSIONS_PREMERGE_UT_1[@]}"; then
+            run_unit_shim filecache "$version"
         fi
     done
     # build base shim version for following test step with PREMERGE_PROFILES
     $MVN_INSTALL_CMD -DskipTests -Dbuildver=$SPARK_BASE_SHIM_VERSION
 
-    # enable UTF-8 for regular expression tests
+    # enable UTF-8 for regular expression tests and for tests that use multi-byte file names
     for version in "${SPARK_SHIM_VERSIONS_PREMERGE_UTF8[@]}"
     do
         echo "Spark version (regex): $version"
         env -u SPARK_HOME LC_ALL="en_US.UTF-8" $MVN $MVN_URM_MIRROR -Dbuildver=$version package $MVN_BUILD_ARGS \
           -Dpytest.TEST_TAGS='' \
-          -DwildcardSuites=com.nvidia.spark.rapids.ConditionalsSuite,com.nvidia.spark.rapids.RegularExpressionSuite,com.nvidia.spark.rapids.RegularExpressionTranspilerSuite
+          -DwildcardSuites=com.nvidia.spark.rapids.ConditionalsSuite,com.nvidia.spark.rapids.RegularExpressionSuite,com.nvidia.spark.rapids.RegularExpressionTranspilerSuite,com.nvidia.spark.rapids.InputFileNameLongPathSuite
     done
 
     # Here run Python integration tests tagged with 'premerge_ci_1' only, that would help balance test duration and memory
@@ -126,8 +145,8 @@ mvn_verify() {
     # things we care about
     SPK_VER=${JACOCO_SPARK_VER:-"330"}
     mkdir -p target/jacoco_classes/
-    FILE=$(ls dist/target/rapids-4-spark_2.12-*.jar | grep -v test | xargs readlink -f)
-    UDF_JAR=$(ls ./udf-compiler/target/spark${SPK_VER}/rapids-4-spark-udf_2.12-*-spark${SPK_VER}.jar | grep -v test | xargs readlink -f)
+    FILE=$(ls dist/target/cudf-spark_2.12-*.jar | grep -v test | xargs readlink -f)
+    UDF_JAR=$(ls ./udf-compiler/target/spark${SPK_VER}/cudf-spark-udf_2.12-*-spark${SPK_VER}.jar | grep -v test | xargs readlink -f)
     pushd target/jacoco_classes/
     jar xf $FILE com org rapids spark-shared "spark${JACOCO_SPARK_VER:-330}/"
     # extract the .class files in udf jar and replace the existing ones in spark3xx-ommon and spark$SPK_VER
@@ -181,36 +200,17 @@ run_iceberg_version_detect_tests() {
     local scala_ver=${2:?'scala_ver is required'}
     echo "Running Iceberg version detection tests for Spark $spark_ver (Scala $scala_ver)..."
 
-    local iceberg_spark_ver
-    iceberg_spark_ver=$(echo "$spark_ver" | cut -d. -f1,2)
-    local spark_patch_ver
-    spark_patch_ver=$(echo "$spark_ver" | cut -d. -f3)
-
-    if [[ "$iceberg_spark_ver" != "3.5" && "$iceberg_spark_ver" != "4.0" \
-          && "$iceberg_spark_ver" != "4.1" ]]; then
-        echo "!!!! Skipping Iceberg version detection. Not supported on Spark $iceberg_spark_ver"
+    local iceberg_versions
+    iceberg_versions=$(python scripts/get_iceberg_versions.py list \
+        --spark-version "$spark_ver") || return 1
+    if [[ -z "$iceberg_versions" ]]; then
+        # Profiles without a packaged Iceberg runtime have an empty selection.
+        echo "!!!! Skipping Iceberg version detection. No matrix-selected version for Spark $spark_ver"
         return 0
     fi
 
-    # Supported Iceberg versions per Spark version. The 3.5.x / 4.0.x rows mirror
-    # run_iceberg_tests() in spark-tests.sh. The Spark 4.1 -> 1.11.0 row is kept here
-    # for callers that explicitly test Spark 4.1, while the regular pre-merge job
-    # below runs on Spark 4.0.1. Spark 4.1 is covered by nightly run_iceberg_tests().
-    local iceberg_versions
-    if [[ "$iceberg_spark_ver" == "4.1" ]]; then
-        iceberg_versions="1.11.0"
-    elif [[ "$iceberg_spark_ver" == "4.0" ]]; then
-        if [[ "$spark_patch_ver" -ge 2 ]]; then
-            iceberg_versions="1.10.1 1.11.0"
-        else
-            iceberg_versions="1.10.1"
-        fi
-    elif [[ "$spark_patch_ver" -le 3 ]]; then
-        iceberg_versions="1.6.1"
-    else
-        iceberg_versions="1.9.2 1.10.1"
-    fi
-
+    local iceberg_spark_ver
+    iceberg_spark_ver=$(echo "$spark_ver" | cut -d. -f1,2)
     for ICEBERG_VERSION in $iceberg_versions; do
         echo "!!! Running iceberg version detection test for Iceberg $ICEBERG_VERSION"
         EXPECTED_ICEBERG_VERSION=${ICEBERG_VERSION} \
@@ -219,7 +219,7 @@ run_iceberg_version_detect_tests() {
             PYSP_TEST_spark_sql_catalog_spark__catalog="org.apache.iceberg.spark.SparkSessionCatalog" \
             PYSP_TEST_spark_sql_catalog_spark__catalog_type="hadoop" \
             PYSP_TEST_spark_sql_catalog_spark__catalog_warehouse="/tmp/spark-warehouse-$RANDOM" \
-            ./integration_tests/run_pyspark_from_build.sh -m iceberg --iceberg -k test_iceberg_version_detection
+            TEST_TAGS=iceberg ./integration_tests/run_pyspark_from_build.sh --iceberg -k test_iceberg_version_detection
     done
 }
 
@@ -230,12 +230,17 @@ run_iceberg_extra_classpath_tests() {
     local iceberg_spark_ver
     iceberg_spark_ver=$(echo "$spark_ver" | cut -d. -f1,2)
     local iceberg_runtime_artifact="iceberg-spark-runtime-${iceberg_spark_ver}_${scala_ver}"
-    local iceberg_extra_classpath_dir="$ARTF_ROOT/iceberg-extra-classpath"
-    local iceberg_runtime_jar="${iceberg_extra_classpath_dir}/${iceberg_runtime_artifact}-${iceberg_version}.jar"
-
-    mkdir -p "$iceberg_extra_classpath_dir"
-    wget -q -O "$iceberg_runtime_jar" \
-        "$SPARK_REPO/org/apache/iceberg/${iceberg_runtime_artifact}/${iceberg_version}/${iceberg_runtime_artifact}-${iceberg_version}.jar"
+    local iceberg_runtime_jar=${4:-}
+    if [[ -z "$iceberg_runtime_jar" ]]; then
+        local iceberg_extra_classpath_dir="$ARTF_ROOT/iceberg-extra-classpath"
+        iceberg_runtime_jar="${iceberg_extra_classpath_dir}/${iceberg_runtime_artifact}-${iceberg_version}.jar"
+        mkdir -p "$iceberg_extra_classpath_dir"
+        wget -q -O "$iceberg_runtime_jar" \
+            "$SPARK_REPO/org/apache/iceberg/${iceberg_runtime_artifact}/${iceberg_version}/${iceberg_runtime_artifact}-${iceberg_version}.jar"
+    elif [[ ! -f "$iceberg_runtime_jar" || ! -s "$iceberg_runtime_jar" ]]; then
+        echo "ERROR: missing or empty Iceberg runtime JAR: $iceberg_runtime_jar" >&2
+        return 1
+    fi
 
     # Loading Iceberg from extraClassPath creates the app/shim classloader split.
     echo "!!! Running targeted Iceberg extraClassPath tests for Iceberg $iceberg_version"
@@ -276,8 +281,7 @@ ci_2() {
     echo "Run mvn package..."
     for version in "${SPARK_SHIM_VERSIONS_PREMERGE_UT_2[@]}"
     do
-        env -u SPARK_HOME $MVN -U -B $MVN_URM_MIRROR -Dbuildver=$version clean package $MVN_BUILD_ARGS \
-          -Dpytest.TEST_TAGS=''
+        run_unit_shim package "$version"
     done
 }
 
@@ -291,13 +295,13 @@ ci_scala213() {
     for version in "${SPARK_SHIM_VERSIONS_PREMERGE_SCALA213[@]}"
     do
         echo "Spark version (Scala 2.13): $version"
-        env -u SPARK_HOME \
-            $MVN -f scala2.13/ -U -B $MVN_URM_MIRROR -Dbuildver=$version clean install $MVN_BUILD_ARGS -Dpytest.TEST_TAGS=''
-        # Run filecache tests
-        env -u SPARK_HOME SPARK_CONF=spark.rapids.filecache.enabled=true \
-            $MVN -f scala2.13/ -B $MVN_URM_MIRROR -Dbuildver=$version test -rf tests $MVN_BUILD_ARGS -Dpytest.TEST_TAGS='' \
-            -DwildcardSuites=org.apache.spark.sql.rapids.filecache.FileCacheIntegrationSuite
+        run_unit_shim filecache "$version" scala2.13
+        if [[ "$version" == "401" ]]; then
+            run_delta43_shim_tests 401 4.3.0
+        fi
     done
+
+    run_delta43_shim_tests 411 4.3.1
 
     # Download a Scala 2.13 version of Spark (use Spark 4.0.1 for Spark 4 shuffle testing)
     # don't leak the new version here, it's only for use within this function
@@ -320,6 +324,22 @@ ci_scala213() {
     SPARK_HOME=$SPARK_HOME PYTHONPATH=$PYTHONPATH \
         LC_ALL="en_US.UTF-8" TEST="regexp_test.py" ./integration_tests/run_pyspark_from_build.sh
 
+    run_premerge_unity_catalog_tests "$SPARK_VER"
+
+    # Trigger the RapidsShuffleManager tests for scala 2.13
+    rapids_shuffle_smoke_test $SPARK_VER
+
+    # Iceberg version detection (requires JDK 17, available in this stage).
+    # Moved out of spark-tests.sh DEFAULT mode where JDK 8 causes
+    # UnsupportedClassVersionError for Iceberg 1.9+ runtime JARs.
+    run_iceberg_version_detect_tests $SPARK_VER 2.13
+    if [[ "$SPARK_VER" == 4.0.* ]]; then
+        run_iceberg_extra_classpath_tests $SPARK_VER 2.13 1.10.1
+    fi
+}
+
+run_premerge_unity_catalog_tests() {
+    local SPARK_VER=${1:?'spark_ver is required'}
     # Exercise one catalog-managed Delta 4.2 operation in the actual Blossom premerge entrypoint.
     # TEST_MODE=DELTA_LAKE_UC_ONLY exposes the full operation/failure matrix for external jobs
     # that must be scheduled separately for Spark 4.0.1 and 4.1.1.
@@ -332,16 +352,17 @@ ci_scala213() {
           ./integration_tests/run_pyspark_from_build.sh \
             -m unity_catalog --delta_lake --unity_catalog
 
-    # Trigger the RapidsShuffleManager tests for scala 2.13
-    rapids_shuffle_smoke_test $SPARK_VER
-
-    # Iceberg version detection (requires JDK 17, available in this stage).
-    # Moved out of spark-tests.sh DEFAULT mode where JDK 8 causes
-    # UnsupportedClassVersionError for Iceberg 1.9+ runtime JARs.
-    run_iceberg_version_detect_tests $SPARK_VER 2.13
-    if [[ "$SPARK_VER" == 4.0.* ]]; then
-        run_iceberg_extra_classpath_tests $SPARK_VER 2.13 1.10.1
-    fi
+    # Delta 4.3 defaults the Unity Catalog Delta REST API on. Exercise the complete routing,
+    # metadata-intent, validation, and abort-safety matrix.
+    MVN="$MVN" SPARK_VER="$SPARK_VER" SCALA_BINARY_VER=2.13 \
+        SPARK_HOME=$SPARK_HOME PYTHONPATH=$PYTHONPATH \
+        TEST_PARALLEL=1 \
+        TESTS=delta_lake_catalog_rest_test.py \
+        TEST='' \
+        ./integration_tests/run_unity_catalog_server.sh \
+          --delta-version 4.3.0 --run-dir "${WORKSPACE:-${TMPDIR:-/tmp}}" -- \
+          ./integration_tests/run_pyspark_from_build.sh \
+            -m unity_catalog --delta_lake --unity_catalog
 
 }
 
@@ -360,11 +381,68 @@ prepare_spark() {
     tar zxf $SPARK_HOME.tgz -C $ARTF_ROOT && rm -f $SPARK_HOME.tgz
     # copy python path libs to container /tmp instead of workspace to avoid ephemeral PVC issue
     TMP_PYTHON=/tmp/$(date +"%Y%m%d")
-    rm -rf $TMP_PYTHON && cp -r $SPARK_HOME/python $TMP_PYTHON
+    rm -rf $TMP_PYTHON && cp -R $SPARK_HOME/python $TMP_PYTHON
     export PYTHONPATH=$TMP_PYTHON/python:$TMP_PYTHON/python/pyspark/:$(echo -n $TMP_PYTHON/python/lib/py4j-*-src.zip)
 }
 
+# The GHA integration worker sources the test functions with its own image and dependencies.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+    return 0
+fi
+
+set -ex
+
+BUILD_TYPE=all
+
+if [[ $# -eq 1 ]]; then
+    BUILD_TYPE=$1
+
+elif [[ $# -gt 1 ]]; then
+    >&2 echo "ERROR: too many parameters are provided"
+    exit 1
+fi
+
+CUDA_CLASSIFIER=${CUDA_CLASSIFIER:-'cuda12'}
+CLASSIFIER=${CLASSIFIER:-"$CUDA_CLASSIFIER"} # default as CUDA_CLASSIFIER for compatibility
+MVN_SETTINGS=${MVN_SETTINGS:-"jenkins/settings.xml"}
+MVN=${MVN:-"mvn -s $MVN_SETTINGS -Dmaven.wagon.http.retryHandler.count=3"}
+if [[ -z "${PARALLEL_UT:-}" ]]; then
+    echo "NOTE: premerge CI runs unit tests in parallel; this run is serial. Set PARALLEL_UT=true to match CI."
+fi
+PARALLEL_UT=${PARALLEL_UT:-false}
+PARALLEL_UT_FORK_COUNT=${PARALLEL_UT_FORK_COUNT:-}
+
+if [[ "$PARALLEL_UT" != "true" && "$PARALLEL_UT" != "false" ]]; then
+    >&2 echo "ERROR: PARALLEL_UT must be true or false"
+    exit 1
+fi
+
+if [[ -n "$PARALLEL_UT_FORK_COUNT" &&
+      ! "$PARALLEL_UT_FORK_COUNT" =~ ^([2-9]|[1-9][0-9]+)$ ]]; then
+    >&2 echo "ERROR: PARALLEL_UT_FORK_COUNT must be an integer greater than 1"
+    exit 1
+fi
+
+MVN_PARALLEL_UT_ARGS=""
+if [[ "$PARALLEL_UT" == "true" ]]; then
+    MVN_PARALLEL_UT_ARGS="-Drapids.parallelUnitTests=true"
+    if [[ -n "$PARALLEL_UT_FORK_COUNT" ]]; then
+        MVN_PARALLEL_UT_ARGS+=" -DparallelForkCount=$PARALLEL_UT_FORK_COUNT"
+    fi
+fi
+
+MVN_BUILD_ARGS="-Drat.skip=true -Dmaven.scaladoc.skip -Dmaven.scalastyle.skip=true \
+  -Dcuda.version=$CLASSIFIER $MVN_PARALLEL_UT_ARGS"
+
+echo "Parallel unit tests: enabled=$PARALLEL_UT, \
+forks=${PARALLEL_UT_FORK_COUNT:-Maven default}"
+
 nvidia-smi
+
+if [[ "$BUILD_TYPE" == ci_unit ]]; then
+    ci_unit
+    exit
+fi
 
 . jenkins/version-def.sh
 . jenkins/shuffle-common.sh

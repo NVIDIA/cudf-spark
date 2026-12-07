@@ -16,15 +16,18 @@
 
 package com.nvidia.spark.rapids.delta
 
-import java.lang.reflect.Field
+import java.lang.reflect.{Field, InvocationTargetException}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.util.Try
+import scala.util.control.NonFatal
 
 import com.nvidia.spark.rapids._
 import org.apache.hadoop.fs.Path
 
+import org.apache.spark.SPARK_VERSION
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -48,6 +51,9 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  * Implements the DeltaProvider interface for open source delta.io Delta Lake.
  */
 abstract class DeltaIOProvider extends DeltaProviderImplBase {
+
+  // Native Delta inserts use this internal option to fill omitted nullable columns.
+  private val USE_NULL_AS_DEFAULT_OPTION = "__use_null_as_default"
 
   override def isSupportedFormat(format: Class[_ <: FileFormat]): Boolean = {
     // We need to check if the DeltaParquetFileFormat class is loadable
@@ -111,7 +117,7 @@ abstract class DeltaIOProvider extends DeltaProviderImplBase {
   private case class DeltaWriteV1Config(
       deltaLog: DeltaLog,
       forceOverwrite: Boolean,
-      options: mutable.HashMap[String, String],
+      options: Map[String, String],
       catalogTable: Option[CatalogTable],
       recachePlan: LogicalPlan,
       refreshTableName: Option[String])
@@ -181,13 +187,23 @@ abstract class DeltaIOProvider extends DeltaProviderImplBase {
           "org$apache$spark$sql$delta$catalog$WriteIntoDeltaBuilder$$options").map { f =>
           f.get(outerObj).asInstanceOf[mutable.HashMap[String, String]]
         }
+        // Older Delta builders do not expose this flag.
+        val nullAsDefault = getField(outerClass,
+          "org$apache$spark$sql$delta$catalog$WriteIntoDeltaBuilder$$nullAsDefault")
+          .exists(_.getBoolean(outerObj))
         val writeBuilderCatalogTable = getField(outerClass,
           "org$apache$spark$sql$delta$catalog$WriteIntoDeltaBuilder$$table")
           .map(_.get(outerObj).asInstanceOf[DeltaTableV2])
           .flatMap(getCatalogTableForV1Write)
         if (forceOverwrite.isDefined && options.isDefined) {
+          val writeOptions = options.get.toMap
+          val effectiveOptions = if (nullAsDefault) {
+            writeOptions + (USE_NULL_AS_DEFAULT_OPTION -> "true")
+          } else {
+            writeOptions
+          }
           Some(DeltaWriteV1Config(
-            deltaLog, forceOverwrite.get, options.get,
+            deltaLog, forceOverwrite.get, effectiveOptions,
             writeBuilderCatalogTable.orElse(catalogTable), recachePlan, refreshTableName))
         } else {
           meta.willNotWorkOnGpu(s"write class has unsupported outer class $outerClass")
@@ -212,11 +228,11 @@ abstract class DeltaIOProvider extends DeltaProviderImplBase {
     }
     val deltaTable = cpuExec.table.asInstanceOf[DeltaTableV2]
     val deltaLog = getDeltaLogForV1Write(cpuExec.session, deltaTable)
-    RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
-      deltaTable.options, cpuExec.session)
     extractWriteV1Config(meta, deltaLog, getCatalogTableForV1Write(deltaTable),
       getRecachePlanForV1Write(deltaLog, deltaTable),
       getRefreshTableNameForV1Write(deltaTable), cpuExec.write).foreach { writeConfig =>
+      RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
+        writeConfig.options, cpuExec.session)
       meta.setCustomTaggingData(writeConfig)
     }
   }
@@ -241,11 +257,11 @@ abstract class DeltaIOProvider extends DeltaProviderImplBase {
     }
     val deltaTable = cpuExec.table.asInstanceOf[DeltaTableV2]
     val deltaLog = getDeltaLogForV1Write(cpuExec.session, deltaTable)
-    RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
-      deltaTable.options, cpuExec.session)
     extractWriteV1Config(meta, deltaLog, getCatalogTableForV1Write(deltaTable),
       getRecachePlanForV1Write(deltaLog, deltaTable),
       getRefreshTableNameForV1Write(deltaTable), cpuExec.write).foreach { writeConfig =>
+      RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
+        writeConfig.options, cpuExec.session)
       meta.setCustomTaggingData(writeConfig)
     }
   }
@@ -284,7 +300,7 @@ abstract class DeltaIOProvider extends DeltaProviderImplBase {
           val cpuWrite = createWriteIntoDelta(
             deltaLog,
             if (writeConfig.forceOverwrite) SaveMode.Overwrite else SaveMode.Append,
-            new DeltaOptions(writeConfig.options.toMap, session.sessionState.conf),
+            new DeltaOptions(writeConfig.options, session.sessionState.conf),
             DeltaRuntimeShim.unsafeVolatileSnapshotFromLog(deltaLog).metadata.configuration,
             data,
             writeConfig.catalogTable)
@@ -316,9 +332,64 @@ class DeltaProbeImpl extends DeltaProbe {
     val hasDeltaJar = UnshimmedTrampolineUtil.classIsLoadable(cpuClassName) &&
         Try(ShimReflectionUtils.loadClass(cpuClassName)).isSuccess
     if (hasDeltaJar) {
-      DeltaRuntimeShim.getDeltaProvider
+      DeltaProbeImpl.providerOrNoDelta(DeltaRuntimeShim.getDeltaProvider)
     } else {
       NoDeltaProvider
     }
+  }
+}
+
+object DeltaProbeImpl extends Logging {
+  /**
+   * The provider is resolved while planning every query, so a Delta Lake runtime without a
+   * usable shim must only disable Delta acceleration instead of failing queries that do not
+   * touch Delta. LinkageError is included because an incompatible Delta jar surfaces as
+   * NoClassDefFoundError when the shim is linked.
+   */
+  private[delta] def providerOrNoDelta(
+      provider: => Option[DeltaProvider],
+      deltaVersion: => String = _root_.io.delta.VERSION): DeltaProvider = {
+    try {
+      provider match {
+        case Some(p) =>
+          validateForPlanning(p)
+          p
+        case None =>
+          logWarning(s"Disabling GPU acceleration for Delta Lake $deltaVersion on Spark " +
+            s"$SPARK_VERSION because no runtime shim supports this combination")
+          NoDeltaProvider
+      }
+    } catch {
+      case e: Throwable if isRecoverable(e) =>
+        // A Delta jar that cannot link the shim may not load io.delta.VERSION either, and
+        // Try would rethrow that LinkageError.
+        val version = try deltaVersion catch { case v: Throwable if isRecoverable(v) => "unknown" }
+        logWarning(s"Disabling GPU acceleration for Delta Lake $version on Spark $SPARK_VERSION", e)
+        NoDeltaProvider
+    }
+  }
+
+  // Non-Delta queries touch these shared registration and probe hooks during planning, so link
+  // them up front while failures can still fall back to NoDeltaProvider.
+  private def validateForPlanning(provider: DeltaProvider): Unit = {
+    provider.getScans
+    provider.getCreatableRelationRules
+    provider.getExecRules
+    provider.getRunnableCommandRules
+    provider.getDataWritingCommandRules
+    provider.getStrategyRules
+    provider.getExprs
+    provider.isSupportedFormat(classOf[FileFormat])
+    provider.isSupportedWrite(classOf[SupportsWrite])
+    provider.isSupportedCatalog(classOf[StagingTableCatalog])
+    provider.isPushDVPredicateDownEnabled(new RapidsConf(Map.empty[String, String]))
+  }
+
+  // The shim is created reflectively, which wraps anything its constructor throws, including
+  // fatal errors, in a non-fatal InvocationTargetException.
+  private def isRecoverable(e: Throwable): Boolean = e match {
+    case ite: InvocationTargetException if ite.getCause != null => isRecoverable(ite.getCause)
+    case _: LinkageError => true
+    case _ => NonFatal(e)
   }
 }

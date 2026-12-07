@@ -15,29 +15,13 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "350"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "358"}
-{"spark": "359"}
-{"spark": "400"}
-{"spark": "401"}
-{"spark": "402"}
-{"spark": "403"}
-{"spark": "404"}
-{"spark": "411"}
-{"spark": "412"}
-{"spark": "413"}
+{"spark":["350"],"carryForward":"all"}
+{"spark":["400","411"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
 package org.apache.iceberg.aws.s3
 
 import java.io.IOException
-import java.util.Collections
+import java.util.{Collections, OptionalLong}
 
 import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.IcebergS3RangeCopier
@@ -59,6 +43,7 @@ class IcebergS3InputFileSuite extends AnyFunSuite with Matchers {
   private def newInputFile(readBytes: Counter): IcebergS3InputFile = {
     val constructor = classOf[IcebergS3InputFile].getDeclaredConstructor(
       classOf[InputFile],
+      classOf[OptionalLong],
       classOf[String],
       classOf[String],
       classOf[IcebergS3Client],
@@ -66,6 +51,7 @@ class IcebergS3InputFileSuite extends AnyFunSuite with Matchers {
     constructor.setAccessible(true)
     constructor.newInstance(
       mock(classOf[InputFile]),
+      OptionalLong.empty(),
       "bucket",
       "key",
       mock(classOf[IcebergS3Client]),

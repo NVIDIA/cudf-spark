@@ -36,7 +36,7 @@ import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.DeltaColumnMapping.{dropColumnMappingMetadata, filterColumnMappingProperties}
 import org.apache.spark.sql.delta.actions.{Action, DomainMetadata, Metadata, Protocol}
-import org.apache.spark.sql.delta.commands.{CloneTableCommand, TableCreationModes, WriteIntoDelta, WriteIntoDeltaLike}
+import org.apache.spark.sql.delta.commands.{CloneTableCommand, TableCreationModes, WriteIntoDeltaLike}
 import org.apache.spark.sql.delta.commands.DMLUtils.TaggedCommitData
 import org.apache.spark.sql.delta.coordinatedcommits.CoordinatedCommitsUtils
 import org.apache.spark.sql.delta.hooks.{HudiConverterHook, IcebergConverterHook, UpdateCatalog, UpdateCatalogFactory}
@@ -127,7 +127,9 @@ abstract class GpuCreateDeltaTableCommandBase(
    *
    * @param sparkSession the session used to read the default catalog-managed-table setting
    */
-  protected def validateCatalogManagedTable(sparkSession: SparkSession): Unit = {}
+  protected def validateCatalogManagedTable(sparkSession: SparkSession): Unit = {
+    // Default no-op for Delta versions without catalog-managed tables.
+  }
 
   /**
    * Validates catalog-managed table properties supplied by a create or replace operation against
@@ -146,7 +148,9 @@ abstract class GpuCreateDeltaTableCommandBase(
   protected def validateCatalogManagedTableProperties(
       sparkSession: SparkSession,
       gpuDeltaLog: GpuDeltaLog,
-      tableWithLocation: CatalogTable): Unit = {}
+      tableWithLocation: CatalogTable): Unit = {
+    // Default no-op for Delta versions without catalog-managed tables.
+  }
 
   /**
    * Adjusts the metadata that will replace an existing table's metadata.
@@ -270,7 +274,7 @@ abstract class GpuCreateDeltaTableCommandBase(
       sparkSession, gpuDeltaLog.deltaLog.tableExists, query, tableWithLocation.properties)
     validateCatalogManagedTableProperties(sparkSession, gpuDeltaLog, tableWithLocation)
 
-    recordDeltaOperation(gpuDeltaLog.deltaLog, "delta.ddl.createTable") {
+    DeltaRuntimeShim33x.runDeltaOperation(gpuDeltaLog.deltaLog, "delta.ddl.createTable") {
       val result = handleCommit(sparkSession, gpuDeltaLog, tableWithLocation)
       sendDriverMetrics(sparkSession, metrics)
       result
@@ -329,14 +333,15 @@ abstract class GpuCreateDeltaTableCommandBase(
           val data = createDataFrameFromQuery(sparkSession, query)
           val options = new DeltaOptions(table.storage.properties, sparkSession.sessionState.conf)
           val deltaWriter = {
-            val cpuWriter = WriteIntoDelta(
+            val cpuWriter = DeltaRuntimeShim33x.createCpuWrite(
               deltaLog = gpuDeltaLog.deltaLog,
               mode = mode,
               options,
               partitionColumns = table.partitionColumnNames,
               configuration = tableWithLocation.properties + ("comment" -> table.comment.orNull),
               data = data,
-              Some(tableWithLocation))
+              catalogTableOpt = Some(tableWithLocation),
+              schemaInCatalog = None)
             DeltaRuntimeShim.createGpuWrite(gpuDeltaLog, cpuWriter)
           }
           handleCreateTableAsSelect(sparkSession, txn, gpuDeltaLog,
@@ -751,6 +756,9 @@ abstract class GpuCreateDeltaTableCommandBase(
     }
   }
 
+  protected def isInsertAtomicReplaceOp(options: DeltaOptions): Boolean =
+    options.replaceWhere.isDefined
+
   /**
    * Based on the table creation operation, and parameters, we can resolve to different operations.
    * A lot of this is needed for legacy reasons in Databricks Runtime.
@@ -784,7 +792,7 @@ abstract class GpuCreateDeltaTableCommandBase(
         isV1SaveAsTableOverwrite)
 
     // Legacy saveAsTable with Overwrite mode
-    case TableCreationModes.CreateOrReplace if options.exists(_.replaceWhere.isDefined) =>
+    case TableCreationModes.CreateOrReplace if options.exists(isInsertAtomicReplaceOp) =>
       DeltaRuntimeShim.buildWriteOperation(mode, table.partitionColumnNames, options.get)
 
     // New DataSourceV2 saveAsTable with overwrite mode behavior
@@ -875,6 +883,10 @@ abstract class GpuCreateDeltaTableCommandBase(
    * metadata of the table should be replaced. If overwriteSchema=false is provided with these
    * methods, then we will verify that the metadata match exactly.
    */
+  protected def validateOptionsForMetadataReplacement(options: DeltaOptions): Unit = {
+    // Default no-op; overridden in versions with extra replacement checks.
+  }
+
   private def replaceMetadataIfNecessary(
      txn: GpuOptimisticTransactionBase,
      tableDesc: CatalogTable,
@@ -887,6 +899,7 @@ abstract class GpuCreateDeltaTableCommandBase(
     if (isReplace && dontOverwriteSchema) {
       throw DeltaErrors.illegalUsageException(DeltaOptions.OVERWRITE_SCHEMA_OPTION, "replacing")
     }
+    validateOptionsForMetadataReplacement(options)
     if (txn.readVersion > -1L && isReplace && !dontOverwriteSchema) {
       // When a table already exists, and we're using the DataFrameWriterV2 API to replace
       // or createOrReplace a table, we blindly overwrite the metadata.

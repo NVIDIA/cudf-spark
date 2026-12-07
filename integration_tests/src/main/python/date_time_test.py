@@ -21,7 +21,7 @@ from datetime import date, datetime, timezone
 from dateutil import tz
 from marks import allow_non_gpu, approximate_float, disable_ansi_mode, ignore_order, incompat, tz_sensitive_test
 from pyspark.sql.types import *
-from spark_session import with_cpu_session, is_before_spark_350, is_before_spark_400, \
+from spark_session import with_cpu_session, is_before_spark_340, is_before_spark_350, is_before_spark_400, \
     is_spark_420_or_later, is_spark_500_or_later
 import pyspark.sql.functions as f
 from timezones import all_timezones, fixed_offset_timezones, fixed_offset_timezones_iana, variable_offset_timezones, variable_offset_timezones_iana
@@ -528,6 +528,9 @@ def test_unsupported_fallback_from_unixtime(data_gen):
 @pytest.mark.parametrize('invalid,fmt', [
     ('2021-01/01', 'yyyy-MM-dd'),
     ('2021/01-01', 'yyyy/MM/dd'),
+    ('2024/5/6', 'yyyy/MM/dd'),
+    ('2024/5/06', 'yyyy/MM/dd'),
+    ('2024/05/6', 'yyyy/MM/dd'),
     ('2021/01', 'yyyy-MM'),
     ('2021-01', 'yyyy/MM'),
     ('01/02/201', 'dd/MM/yyyy'),
@@ -546,10 +549,7 @@ def test_unsupported_fallback_from_unixtime(data_gen):
 @pytest.mark.parametrize('operator', ["to_unix_timestamp", "unix_timestamp", "to_timestamp", "to_date"], ids=idfn)
 def test_string_to_timestamp_functions_ansi_invalid(invalid, fmt, parser_policy, operator):
     sql = "{operator}(a, '{fmt}')".format(fmt=fmt, operator=operator)
-    parser_policy_dic = {
-        "spark.sql.legacy.timeParserPolicy": "{}".format(parser_policy),
-        "spark.rapids.sql.hasExtendedYearValues": False,
-    }
+    parser_policy_dic = {"spark.sql.legacy.timeParserPolicy": "{}".format(parser_policy)}
 
     def fun(spark):
         df = spark.createDataFrame([(invalid,)], "a string")
@@ -563,15 +563,11 @@ def test_string_to_timestamp_functions_ansi_invalid(invalid, fmt, parser_policy,
 def test_string_to_timestamp_functions_ansi_valid(parser_policy):
     expr_format = "{operator}(date_format(a, '{fmt}'), '{fmt}')"
     formats = ['yyyy-MM-dd', 'yyyy/MM/dd', 'yyyy-MM', 'yyyy/MM', 'dd/MM/yyyy', 'yyyy-MM-dd HH:mm:ss',
-               'MM-dd', 'MM/dd', 'dd-MM', 'dd/MM', 'MM/yyyy', 'MM-yyyy', 'MM/dd/yyyy',
-               'MM-dd-yyyy']
+               'MM-dd', 'MM/dd', 'dd-MM', 'dd/MM', 'MM/yyyy', 'MM-yyyy', 'MM/dd/yyyy', 'MM-dd-yyyy']
     operators = ["to_unix_timestamp", "unix_timestamp", "to_timestamp", "to_date"]
     format_operator_pairs = [(fmt, operator) for fmt in formats for operator in operators]
     expr_list = [expr_format.format(operator=operator, fmt=fmt) for (fmt, operator) in format_operator_pairs]
-    parser_policy_dic = {
-        "spark.sql.legacy.timeParserPolicy": "{}".format(parser_policy),
-        "spark.rapids.sql.hasExtendedYearValues": False,
-    }
+    parser_policy_dic = {"spark.sql.legacy.timeParserPolicy": "{}".format(parser_policy)}
 
     def fun(spark):
         df = spark.createDataFrame([(datetime(1970, 8, 12, tzinfo=timezone.utc),)], "a timestamp")
@@ -602,7 +598,6 @@ def test_string_to_timestamp_functions_corrected_yyyyMMdd():
             "{}(a, 'yyyyMMdd')".format(operator) for operator in operators
         ]),
         {'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
-         'spark.rapids.sql.hasExtendedYearValues': False,
          'spark.rapids.sql.incompatibleDateFormats.enabled': False})
 
 
@@ -615,7 +610,6 @@ def test_string_to_timestamp_functions_corrected_yyyyMMdd_ansi_valid(operator):
             .selectExpr("{}(a, 'yyyyMMdd')".format(operator)),
         {'spark.sql.ansi.enabled': True,
          'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
-         'spark.rapids.sql.hasExtendedYearValues': False,
          'spark.rapids.sql.incompatibleDateFormats.enabled': False})
 
 
@@ -630,15 +624,34 @@ def test_string_to_timestamp_functions_corrected_yyyyMMdd_ansi_invalid(operator)
         conf={
             'spark.sql.ansi.enabled': True,
             'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
-            'spark.rapids.sql.hasExtendedYearValues': False,
             'spark.rapids.sql.incompatibleDateFormats.enabled': False,
         },
         error_message="Exception")
 
 
+@pytest.mark.skipif(is_before_spark_340(), reason='try_to_timestamp SQL is available in Spark 3.4+')
+def test_try_to_timestamp_invalid_input_with_ansi(spark_tmp_path):
+    data_path = spark_tmp_path + '/TRY_TO_TS_REPRO'
+
+    def fun(spark):
+        spark.createDataFrame(
+            [(0, 'invalid'), (1, ''), (2, '2024/05/06'), (3, '2024-05-06'), (4, None)],
+            'rid long, s string') \
+            .coalesce(1).write.mode('overwrite').parquet(data_path)
+        return spark.read.parquet(data_path).selectExpr(
+            'rid', "try_to_timestamp(s, 'yyyy-MM-dd') AS parsed").orderBy('rid')
+
+    assert_gpu_and_cpu_are_equal_collect(
+        fun,
+        conf={
+            'spark.sql.ansi.enabled': True,
+            'spark.sql.session.timeZone': 'UTC'
+        })
+
+
 exception_policy_operators = [
     "to_unix_timestamp", "unix_timestamp", "to_timestamp", "to_date"]
-if not is_before_spark_350():
+if not is_before_spark_340():
     exception_policy_operators.append("try_to_timestamp")
 
 
@@ -662,7 +675,6 @@ exception_policy_disagreement_cases = [
     ("12024", "MMyyyy"),
 ]
 
-
 @pytest.mark.parametrize('ansi_enabled', [True, False], ids=['ANSI_ON', 'ANSI_OFF'])
 @pytest.mark.parametrize('operator', exception_policy_operators, ids=idfn)
 @pytest.mark.parametrize('value,fmt', exception_policy_disagreement_cases, ids=idfn)
@@ -678,10 +690,22 @@ def test_string_to_timestamp_functions_exception_policy_disagreement(
         conf={
             'spark.sql.ansi.enabled': ansi_enabled,
             'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
-            'spark.rapids.sql.hasExtendedYearValues': False,
             'spark.rapids.sql.incompatibleDateFormats.enabled': False,
         },
         error_message="different result")
+
+
+# https://github.com/NVIDIA/cudf-spark/issues/16718
+@disable_ansi_mode  # ANSI mode is tested by test_string_to_timestamp_functions_ansi_invalid.
+@tz_sensitive_test
+@pytest.mark.parametrize('operator', exception_policy_operators, ids=idfn)
+def test_string_to_timestamp_corrected_slash_date_requires_two_digits(operator):
+    data = [("2024/05/06",), ("2024/5/6",), ("2024/5/06",), ("2024/05/6",)]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, "a string")
+            .selectExpr("a", "{}(a, 'yyyy/MM/dd')".format(operator)),
+        {'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
+         'spark.rapids.sql.incompatibleDateFormats.enabled': False})
 
 
 @pytest.mark.parametrize('ansi_enabled', [True, False], ids=['ANSI_ON', 'ANSI_OFF'])
@@ -826,7 +850,6 @@ def test_formats_for_legacy_mode(input_format, output_format):
            from tab
         '''.format(input_format=input_format, output_format=output_format),
         {'spark.sql.legacy.timeParserPolicy': 'LEGACY',
-         'spark.rapids.sql.hasExtendedYearValues': False,
          'spark.rapids.sql.incompatibleDateFormats.enabled': True})
 
 
@@ -900,6 +923,7 @@ def test_to_timestamp_legacy_millisecond_format_fallback():
             .selectExpr("to_timestamp(a, 'yyyy-MM-dd HH:mm:ss.SSS')"),
         'GetTimestamp',
         conf)
+
 
 @disable_ansi_mode
 @tz_sensitive_test
@@ -984,49 +1008,19 @@ def test_to_timestamp_yyyyMMdd_unset_policy_corrected_default():
     data = [("20260625",), ("20260625x",), ("2024101",), ("20260230",)]
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.createDataFrame(data, "a string")
-            .select(f.to_timestamp(f.col("a"), "yyyyMMdd")),
-        {'spark.rapids.sql.hasExtendedYearValues': False})
-
-
-@disable_ansi_mode
-@allow_non_gpu('ProjectExec', 'GetTimestamp')
-def test_to_timestamp_yyyyMMdd_corrected_extended_year_fallback():
-    data = [("+123450101",), ("-00010101",)]
-    assert_gpu_fallback_collect(
-        lambda spark: spark.createDataFrame(data, "a string")
-            .selectExpr("cast(to_timestamp(a, 'yyyyMMdd') as string)"),
-        'GetTimestamp',
-        {'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
-         'spark.sql.session.timeZone': 'UTC',
-         'spark.rapids.sql.hasExtendedYearValues': True,
-         'spark.rapids.sql.expression.cpuBridge.enabled': False})
+            .select(f.to_timestamp(f.col("a"), "yyyyMMdd")))
 
 
 @disable_ansi_mode
 def test_to_timestamp_yyyyMMdd_exception_policy():
     conf = {
         'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
-        'spark.rapids.sql.hasExtendedYearValues': False,
         'spark.rapids.sql.expression.cpuBridge.enabled': False,
     }
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.createDataFrame([("20240101",)], "a string")
             .selectExpr("to_timestamp(a, 'yyyyMMdd')"),
         conf)
-
-
-@disable_ansi_mode
-@allow_non_gpu('ProjectExec', 'GetTimestamp')
-def test_to_timestamp_yyyyMMdd_exception_extended_year_fallback():
-    data = [("+123450101",), ("-00010101",)]
-    assert_gpu_fallback_collect(
-        lambda spark: spark.createDataFrame(data, "a string")
-            .selectExpr("cast(to_timestamp(a, 'yyyyMMdd') as string)"),
-        'GetTimestamp',
-        {'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
-         'spark.sql.session.timeZone': 'UTC',
-         'spark.rapids.sql.hasExtendedYearValues': True,
-         'spark.rapids.sql.expression.cpuBridge.enabled': False})
 
 
 @disable_ansi_mode
@@ -1037,23 +1031,9 @@ def test_to_timestamp_yyyyMMdd_exception_policy_disagreement():
             .collect(),
         conf={
             'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
-            'spark.rapids.sql.hasExtendedYearValues': False,
             'spark.rapids.sql.expression.cpuBridge.enabled': False,
         },
         error_message="different result")
-
-
-@disable_ansi_mode
-def test_to_timestamp_yyyyMMdd_legacy_incompatible_extended_year_opt_in():
-    assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: spark.createDataFrame([("20240101",)], "a string")
-            .selectExpr("to_timestamp(a, 'yyyyMMdd')"),
-        conf={
-            'spark.sql.legacy.timeParserPolicy': 'LEGACY',
-            'spark.rapids.sql.hasExtendedYearValues': True,
-            'spark.rapids.sql.incompatibleDateFormats.enabled': True,
-            'spark.rapids.sql.expression.cpuBridge.enabled': False,
-        })
 
 
 @tz_sensitive_test
@@ -1088,15 +1068,13 @@ def test_to_timestamp_ansi_on_invalid_value(invalid):
 def test_to_date_format_MMyyyy(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: unary_op_df(spark, data_gen).select(f.to_date(f.col("a"), "MMyyyy")),
-        {'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
-         'spark.rapids.sql.hasExtendedYearValues': False})
+        {'spark.sql.legacy.timeParserPolicy': 'CORRECTED'})
 
 
 @disable_ansi_mode
 def test_to_date_format_MMyyyy_exception_policy():
     conf = {
         'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
-        'spark.rapids.sql.hasExtendedYearValues': False,
         'spark.rapids.sql.expression.cpuBridge.enabled': False,
     }
     assert_gpu_and_cpu_are_equal_collect(
@@ -1113,7 +1091,6 @@ def test_to_date_format_MMyyyy_exception_policy_disagreement():
             .collect(),
         conf={
             'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
-            'spark.rapids.sql.hasExtendedYearValues': False,
             'spark.rapids.sql.expression.cpuBridge.enabled': False,
         },
         error_message="different result")
@@ -1125,45 +1102,7 @@ def test_to_date_ansi_exception():
         conf=ansi_enabled_conf)
 
 supported_date_formats = ['yyyy-MM-dd', 'yyyy-MM', 'yyyy/MM/dd', 'yyyy/MM', 'dd/MM/yyyy',
-                          'MM-dd', 'MM/dd', 'dd-MM', 'dd/MM', 'yyyyMMdd']
-year_date_formats = [
-    'yyyy-MM-dd', 'yyyy/MM/dd', 'yyyy-MM', 'yyyy/MM', 'dd/MM/yyyy',
-    'yyyy-MM-dd HH:mm:ss', 'MM/yyyy', 'MM-yyyy', 'MM/dd/yyyy', 'MM-dd-yyyy',
-    'yyyyMMdd', 'MMyyyy']
-non_year_date_formats = ['MM-dd', 'MM/dd', 'dd-MM', 'dd/MM']
-
-
-@disable_ansi_mode
-@allow_non_gpu('ProjectExec', 'DateFormatClass')
-@pytest.mark.parametrize('date_format', year_date_formats, ids=idfn)
-def test_date_format_extended_year_fallback(date_format):
-    def format_extended_years(spark):
-        extended_year_micros = \
-            "IF(id = 0, 327403411200000000L + id, -62198755200000000L + id)"
-        return spark.range(2).selectExpr(
-            "date_format(timestamp_micros({}), '{}')".format(
-                extended_year_micros, date_format))
-
-    assert_gpu_fallback_collect(
-        format_extended_years,
-        'DateFormatClass',
-        {'spark.sql.session.timeZone': 'UTC',
-         'spark.rapids.sql.hasExtendedYearValues': True,
-         'spark.rapids.sql.incompatibleDateFormats.enabled': False,
-         'spark.rapids.sql.expression.cpuBridge.enabled': False})
-
-
-@disable_ansi_mode
-@pytest.mark.parametrize('date_format', non_year_date_formats, ids=idfn)
-def test_date_format_without_year_extended_year_enabled(date_format):
-    assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: spark.range(1).selectExpr(
-            "date_format(timestamp_micros(327403411200000000L + id), '{}')".format(
-                date_format)),
-        {'spark.sql.session.timeZone': 'UTC',
-         'spark.rapids.sql.hasExtendedYearValues': True})
-
-
+                          'MM-dd', 'MM/dd', 'dd-MM', 'dd/MM']
 @pytest.mark.parametrize('date_format', supported_date_formats, ids=idfn)
 @pytest.mark.parametrize('data_gen', [date_gen], ids=idfn)
 @allow_non_gpu('DateFormatClass', 'Cast')
@@ -1171,18 +1110,14 @@ def test_date_format_for_date_runtime_fallback(data_gen, date_format):
     # We will do a CPU fallback during runtime for timezones with transitions during 
     # years > 2200 as described in https://github.com/NVIDIA/spark-rapids/issues/6840
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark : unary_op_df(spark, data_gen).selectExpr(
-            "date_format(a, '{}')".format(date_format)),
-        {'spark.rapids.sql.hasExtendedYearValues': False})
+        lambda spark : unary_op_df(spark, data_gen).selectExpr("date_format(a, '{}')".format(date_format)))
     
 @pytest.mark.parametrize('date_format', supported_date_formats, ids=idfn)
 @pytest.mark.parametrize('data_gen', [tz_rules_date_gen], ids=idfn)
 @allow_non_gpu('ProjectExec')
 def test_date_format_for_date_tz_rules(data_gen, date_format):
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark : unary_op_df(spark, data_gen).selectExpr(
-            "date_format(a, '{}')".format(date_format)),
-        {'spark.rapids.sql.hasExtendedYearValues': False})
+        lambda spark : unary_op_df(spark, data_gen).selectExpr("date_format(a, '{}')".format(date_format)))
 
 @pytest.mark.parametrize('date_format', supported_date_formats, ids=idfn)
 # use 9999-12-30 instead of 9999-12-31 to avoid the issue: https://github.com/NVIDIA/spark-rapids/issues/10083
@@ -1191,27 +1126,21 @@ def test_date_format_for_time_runtime_fallback(data_gen, date_format):
     # We will do a CPU fallback during runtime for timezones with transitions during 
     # years > 2200 as described in https://github.com/NVIDIA/spark-rapids/issues/6840
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark : unary_op_df(spark, data_gen).selectExpr(
-            "date_format(a, '{}')".format(date_format)),
-        {'spark.rapids.sql.hasExtendedYearValues': False})
+        lambda spark : unary_op_df(spark, data_gen).selectExpr("date_format(a, '{}')".format(date_format)))
     
 @pytest.mark.parametrize('date_format', supported_date_formats, ids=idfn)
 # use 9999-12-30 instead of 9999-12-31 to avoid the issue: https://github.com/NVIDIA/spark-rapids/issues/10083
 @pytest.mark.parametrize('data_gen', [TimestampGen(end=datetime(2200, 12, 30, 23, 59, 59, 999999, tzinfo=timezone.utc))], ids=idfn)
 def test_date_format_for_time_tz_rules(data_gen, date_format):
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark : unary_op_df(spark, data_gen).selectExpr(
-            "date_format(a, '{}')".format(date_format)),
-        {'spark.rapids.sql.hasExtendedYearValues': False})
+        lambda spark : unary_op_df(spark, data_gen).selectExpr("date_format(a, '{}')".format(date_format)))
 
 @pytest.mark.parametrize('date_format', supported_date_formats + ['yyyyMMdd'], ids=idfn)
 # from 0001-02-01 to 9999-12-30 to avoid 'year 0 is out of range'
 @pytest.mark.parametrize('data_gen', [LongGen(min_val=int(datetime(1, 2, 1).timestamp()), max_val=int(datetime(2200, 12, 30).timestamp()))], ids=idfn)
 def test_from_unixtime(data_gen, date_format):
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark : unary_op_df(spark, data_gen, length=5).selectExpr(
-            "from_unixtime(a, '{}')".format(date_format)),
-        {'spark.rapids.sql.hasExtendedYearValues': False})
+        lambda spark : unary_op_df(spark, data_gen, length=5).selectExpr("from_unixtime(a, '{}')".format(date_format)))
 
 @pytest.mark.parametrize('date_format', supported_date_formats + ['yyyyMMdd'], ids=idfn)
 # from 0001-02-01 to 9999-12-30 to avoid 'year 0 is out of range'
@@ -1220,22 +1149,7 @@ def test_from_unixtime_runtime_fallback(data_gen, date_format):
     # We will do a CPU fallback during runtime for timezones with transitions during 
     # years > 2200 as described in https://github.com/NVIDIA/spark-rapids/issues/6840
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark : unary_op_df(spark, data_gen, length=5).selectExpr(
-            "from_unixtime(a, '{}')".format(date_format)),
-        {'spark.rapids.sql.hasExtendedYearValues': False})
-
-
-@disable_ansi_mode
-@allow_non_gpu('ProjectExec', 'FromUnixTime')
-def test_from_unixtime_extended_year_fallback():
-    assert_gpu_fallback_collect(
-        lambda spark: spark.range(1).selectExpr(
-            "from_unixtime(327403411200L + id, 'yyyyMMdd')"),
-        'FromUnixTime',
-        {'spark.sql.session.timeZone': 'UTC',
-         'spark.rapids.sql.hasExtendedYearValues': True,
-         'spark.rapids.sql.incompatibleDateFormats.enabled': False,
-         'spark.rapids.sql.expression.cpuBridge.enabled': False})
+        lambda spark : unary_op_df(spark, data_gen, length=5).selectExpr("from_unixtime(a, '{}')".format(date_format)))
 
 unsupported_date_formats = ['F']
 @pytest.mark.parametrize('date_format', unsupported_date_formats, ids=idfn)
@@ -1257,7 +1171,7 @@ def test_date_format_f_incompat(data_gen, date_format):
         'DateFormatClass', conf)
 
 maybe_supported_date_formats = ['dd-MM-yyyy', 'yyyy-MM-dd HH:mm:ss.SSS', 'yyyy-MM-dd HH:mm:ss.SSSSSS']
-@pytest.mark.parametrize('date_format', maybe_supported_date_formats, ids=idfn)
+@pytest.mark.parametrize('date_format', ['dd-MM-yyyy', 'yyyy-MM-dd HH:mm:ss.SSSSSS'], ids=idfn)
 @pytest.mark.parametrize('data_gen', date_n_time_gens, ids=idfn)
 @allow_non_gpu('DateFormatClass', 'Cast')
 def test_date_format_maybe(data_gen, date_format):

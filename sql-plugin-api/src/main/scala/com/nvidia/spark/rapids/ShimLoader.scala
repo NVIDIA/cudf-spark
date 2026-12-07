@@ -22,6 +22,7 @@ import scala.collection.JavaConverters.enumerationAsScalaIteratorConverter
 import scala.util.Try
 
 import com.nvidia.spark.GpuCachedBatchSerializer
+import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 import org.apache.commons.lang3.reflect.MethodUtils
 
 import org.apache.spark.{SPARK_BRANCH, SPARK_BUILD_DATE, SPARK_BUILD_USER, SPARK_REPO_URL, SPARK_REVISION, SPARK_VERSION, SparkConf, SparkEnv}
@@ -48,11 +49,11 @@ import org.apache.spark.util.MutableURLClassLoader
     Each shim can see a consistent parallel world without conflicts by referencing
     only one conflicting directory.
     E.g., Spark 3.2.0 Shim will use
-    jar:file:/home/spark/rapids-4-spark_2.12-26.10.0.jar!/spark-shared/
-    jar:file:/home/spark/rapids-4-spark_2.12-26.10.0.jar!/spark320/
+    jar:file:/home/spark/cudf-spark_2.12-27.02.0.jar!/spark-shared/
+    jar:file:/home/spark/cudf-spark_2.12-27.02.0.jar!/spark320/
     Spark 3.3.1 will use
-    jar:file:/home/spark/rapids-4-spark_2.12-26.10.0.jar!/spark-shared/
-    jar:file:/home/spark/rapids-4-spark_2.12-26.10.0.jar!/spark331/
+    jar:file:/home/spark/cudf-spark_2.12-27.02.0.jar!/spark-shared/
+    jar:file:/home/spark/cudf-spark_2.12-27.02.0.jar!/spark331/
     Using these Jar URL's allows referencing different bytecode produced from identical sources
     by incompatible Scala / Spark dependencies.
  */
@@ -223,8 +224,9 @@ object ShimLoader {
 
     // IMPORTANT don't use RapidsConf as it transitively references classes that must remain
     // in parallel worlds
+    val shimProviderOverrideKey = "spark.cudf.shims-provider-override"
     val shimServiceProviderOverrideClassName = Option(SparkEnv.get) // Spark-less RapidsConf.help
-      .flatMap(_.conf.getOption("spark.rapids.shims-provider-override"))
+      .flatMap(env => Option(CudfConfKeys.get(env.conf, shimProviderOverrideKey)))
     shimServiceProviderOverrideClassName.foreach { shimProviderClass =>
       log.warn(s"Overriding Spark shims provider to $shimProviderClass. " +
         "This may be an untested configuration!")

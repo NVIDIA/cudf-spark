@@ -24,7 +24,6 @@ import com.nvidia.spark.Retryable
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuOverrides.wrapExpr
-import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.shims.{GpuWindowUtil, ShimExpression}
 import scala.util.{Left, Right}
 
@@ -36,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.rapids.{AddOverflowChecks, GpuAdd, GpuAnsi, GpuCreateNamedStruct,
   GpuDivide, GpuGreatest, GpuIntegralDivide, GpuLessThanOrEqual, GpuMultiply, GpuRemainder,
   GpuSubtract}
-import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuAggregateFunction, GpuCount}
+import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuAggregateFunction, GpuBasicSum, GpuCount}
 import org.apache.spark.sql.rapids.shims.RapidsErrorUtils
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
@@ -235,8 +234,22 @@ case class GpuWindowExpression(windowFunction: Expression, windowSpec: GpuWindow
       throw new IllegalStateException(s"${other.getClass} is not a supported window function")
   }
 
+  /**
+   * True when an ANSI integral running RANGE SUM must evaluate row-wise prefix sums so that
+   * intermediate overflows within a peer group are detected before projecting the peer-group total.
+   */
+  lazy val isAnsiRunningRangeSum: Boolean = {
+    normalizedFrameSpec.frameType == RangeFrame &&
+      GpuWindowExec.isRunningWindow(windowSpec) &&
+      windowSpec.orderSpec.nonEmpty &&
+      (wrappedWindowFunc match {
+        case sum: GpuBasicSum => sum.needsLongOverflowCheck
+        case _ => false
+      })
+  }
+
   private[this] lazy val optimizedRunningWindow: Option[GpuRunningWindowFunction] = {
-    if (normalizedFrameSpec.frameType == RowFrame &&
+    if ((normalizedFrameSpec.frameType == RowFrame || isAnsiRunningRangeSum) &&
         GpuWindowExec.isRunningWindow(windowSpec) &&
         wrappedWindowFunc.isInstanceOf[GpuRunningWindowFunction]) {
       val runningWin = wrappedWindowFunc.asInstanceOf[GpuRunningWindowFunction]
@@ -726,10 +739,13 @@ trait GpuAggregateWindowFunction extends GpuWindowFunction {
 
   /**
    * Do a final pass over the window aggregation output. This lets us cast the result to a desired
-   * type or check for overflow. This is not used for GpuRunningWindowFunction. There you can use
-   * `scanCombine`.
+   * type or check for overflow. Optimized ROWS running windows use `scanCombine` instead.
    */
   def windowOutput(result: ColumnVector): ColumnVector = result.incRefCount()
+
+  /** A running fixer may need the intermediate type until the previous batch is included. */
+  def windowOutput(result: ColumnVector, isRunningBatched: Boolean): ColumnVector =
+    windowOutput(result)
 }
 
 /**
@@ -876,7 +892,67 @@ trait BatchedRunningWindowFixer extends AutoCloseable with Retryable {
 
   def needsOrderMask: Boolean = false
 
+  def clearCheckpoint(): Unit = ()
+
   protected def incRef(col: cudf.ColumnView): cudf.ColumnVector = col.copyToColumnVector()
+}
+
+/**
+ * Holds a running-window Scalar state with safe checkpoint/restore semantics across OOM retries.
+ * A checkpointed Scalar remains open until restored or explicitly cleared after batch completion.
+ */
+private[window] final class RetryableScalar extends AutoCloseable {
+  private var current: Option[Scalar] = None
+  private var checkpointed: Option[Scalar] = None
+  private var hasCheckpoint: Boolean = false
+
+  def get: Option[Scalar] = current
+
+  def update(next: Option[Scalar]): Unit = {
+    current.foreach { prev =>
+      if (!hasCheckpoint || !checkpointed.contains(prev)) {
+        prev.close()
+      }
+    }
+    current = next
+  }
+
+  def checkpoint(): Unit = {
+    clearCheckpoint()
+    checkpointed = current
+    hasCheckpoint = true
+  }
+
+  def restore(): Unit = {
+    if (hasCheckpoint) {
+      current.foreach { cur =>
+        if (!checkpointed.contains(cur)) {
+          cur.close()
+        }
+      }
+      current = checkpointed
+      checkpointed = None
+      hasCheckpoint = false
+    }
+  }
+
+  def clearCheckpoint(): Unit = {
+    if (hasCheckpoint) {
+      checkpointed.foreach { ckpt =>
+        if (!current.contains(ckpt)) {
+          ckpt.close()
+        }
+      }
+      checkpointed = None
+      hasCheckpoint = false
+    }
+  }
+
+  override def close(): Unit = {
+    clearCheckpoint()
+    current.foreach(_.close())
+    current = None
+  }
 }
 
 /**
@@ -986,7 +1062,7 @@ trait GpuUnboundToUnboundWindowWithFixer {
  * This is used to tag a GpuAggregateFunction that it has been tested to work properly
  * with `GpuUnboundedToUnboundedAggWindowExec`.
  *
- * Implementations may opt out when their hash-agg [[GpuAggregateFunction.inputProjection]]
+ * Implementations may opt out when their hash-agg `GpuAggregateFunction.inputProjection`
  * is incompatible with the unbounded-agg shortcut (which only accepts BoundReference/Literal).
  */
 trait GpuUnboundedToUnboundedWindowAgg extends GpuAggregateFunction {
@@ -1098,43 +1174,28 @@ class BatchedUnboundedToUnboundedBinaryFixer(val binOp: BinaryOp, val dataType: 
  */
 class BatchedRunningWindowBinaryFixer(val binOp: BinaryOp, val name: String)
     extends BatchedRunningWindowFixer with Logging {
-  private var previousResult: Option[Scalar] = None
+  private val previousResultState = new RetryableScalar
 
-  // checkpoint
-  private var checkpointPreviousResult: Option[Scalar] = None
+  override def checkpoint(): Unit = previousResultState.checkpoint()
 
-  override def checkpoint(): Unit = {
-    checkpointPreviousResult = previousResult
-  }
+  override def restore(): Unit = previousResultState.restore()
 
-  override def restore(): Unit = {
-    if (checkpointPreviousResult.isDefined) {
-      // close previous result
-      previousResult match {
-        case Some(r) if r != checkpointPreviousResult.get =>
-          r.close()
-        case _ =>
-      }
-      previousResult = checkpointPreviousResult
-      checkpointPreviousResult = None
-    }
-  }
+  override def clearCheckpoint(): Unit = previousResultState.clearCheckpoint()
 
-  def getPreviousResult: Option[Scalar] = previousResult
+  def getPreviousResult: Option[Scalar] = previousResultState.get
 
   def updateState(finalOutputColumn: cudf.ColumnVector): Unit = {
-    logDebug(s"$name: updateState from $previousResult to...")
-    previousResult.foreach(_.close)
-    previousResult =
-      Some(finalOutputColumn.getScalarElement(finalOutputColumn.getRowCount.toInt - 1))
-    logDebug(s"$name: ... $previousResult")
+    logDebug(s"$name: updateState from ${previousResultState.get} to...")
+    previousResultState.update(
+      Some(finalOutputColumn.getScalarElement(finalOutputColumn.getRowCount.toInt - 1)))
+    logDebug(s"$name: ... ${previousResultState.get}")
   }
 
   override def fixUp(samePartitionMask: Either[cudf.ColumnVector, Boolean],
       sameOrderMask: Option[Either[cudf.ColumnVector, Boolean]],
       windowedColumnOutput: cudf.ColumnView): cudf.ColumnVector = {
-    logDebug(s"$name: fix up $previousResult $samePartitionMask")
-    val ret = (previousResult, samePartitionMask) match {
+    logDebug(s"$name: fix up ${previousResultState.get} $samePartitionMask")
+    val ret = (previousResultState.get, samePartitionMask) match {
       case (None, _) => incRef(windowedColumnOutput)
       case (Some(prev), scala.util.Right(mask)) =>
         if (mask) {
@@ -1153,8 +1214,7 @@ class BatchedRunningWindowBinaryFixer(val binOp: BinaryOp, val name: String)
   }
 
   override def close(): Unit = {
-    previousResult.foreach(_.close())
-    previousResult = None
+    previousResultState.close()
   }
 }
 
@@ -1168,15 +1228,12 @@ class BatchedRunningWindowBinaryFixer(val binOp: BinaryOp, val name: String)
 abstract class FirstLastRunningWindowFixerBase(val name: String, val ignoreNulls: Boolean = false)
   extends BatchedRunningWindowFixer with Logging {
 
+  private val previousResultState = new RetryableScalar
+
   /**
    * Saved "carry-over" result that might be applied to the next batch.
    */
-  protected[this] var previousResult: Option[Scalar] = None
-
-  /**
-   * Checkpoint result, in case it needs to be rolled back.
-   */
-  protected[this] var chkptPreviousResult: Option[Scalar] = None
+  protected[this] def previousResult: Option[Scalar] = previousResultState.get
 
   /**
    * Saves the last row from the `finalOutputColumn`, to carry over to the next
@@ -1187,8 +1244,7 @@ abstract class FirstLastRunningWindowFixerBase(val name: String, val ignoreNulls
     if (numRows > 0) {
       val lastIndex = numRows - 1
       logDebug(s"$name: updateState from $previousResult to...")
-      previousResult.foreach(_.close)
-      previousResult = Some(finalOutputColumn.getScalarElement(lastIndex))
+      previousResultState.update(Some(finalOutputColumn.getScalarElement(lastIndex)))
       logDebug(s"$name: ... $previousResult")
     }
   }
@@ -1197,28 +1253,18 @@ abstract class FirstLastRunningWindowFixerBase(val name: String, val ignoreNulls
    * Save the state, so it can be restored in the case of a retry.
    * (This is called inside a Spark task context on executors.)
    */
-  override def checkpoint(): Unit = chkptPreviousResult = previousResult
+  override def checkpoint(): Unit = previousResultState.checkpoint()
 
   /**
    * Restore the state that was saved by calling to "checkpoint".
    * (This is called inside a Spark task context on executors.)
    */
-  override def restore(): Unit = {
-    // If there is a previous checkpoint result, restore it to previousResult.
-    if (chkptPreviousResult.isDefined) {
-      // Close erstwhile previousResult.
-      previousResult match {
-        case Some(r) if r != chkptPreviousResult.get => r.close()
-        case _ => // Nothing to close if result is None, or matches the checkpoint.
-      }
-    }
-    previousResult = chkptPreviousResult
-    chkptPreviousResult = None
-  }
+  override def restore(): Unit = previousResultState.restore()
+
+  override def clearCheckpoint(): Unit = previousResultState.clearCheckpoint()
 
   override def close(): Unit = {
-    previousResult.foreach(_.close)
-    previousResult = None
+    previousResultState.close()
   }
 }
 
@@ -1372,56 +1418,47 @@ class LastRunningWindowFixer(ignoreNulls: Boolean = false)
  * This class fixes up batched running windows for sum. Sum is a lot like other binary op
  * fixers, but it has to special case nulls and that is not super generic.  In the future we
  * might be able to make this more generic but we need to see what the use case really is.
+ *
+ * @param inputType type of the batch-local sums and carry; ANSI integral sums use Decimal128
+ *                  until the carry has been added and the full prefixes can be checked
  */
-class SumBinaryFixer(toType: DataType, isAnsi: Boolean)
+class SumBinaryFixer(toType: DataType, isAnsi: Boolean, inputType: DataType)
     extends BatchedRunningWindowFixer with Logging {
+  require(!isAnsi || !GpuAnsi.needBasicOpOverflowCheck(inputType),
+    s"ANSI running sum fixer requires a non-integral input type, got $inputType")
+
   private val name = "sum"
-  private var previousResult: Option[Scalar] = None
-  private var previousOverflow: Option[Scalar] = None
+  private val previousResultState = new RetryableScalar
+  private val previousOverflowState = new RetryableScalar
 
-  // checkpoint
-  private var checkpointResult: Option[Scalar] = None
-  private var checkpointOverflow: Option[Scalar] = None
-
-  private val needsBasicOverflowCheck = isAnsi &&
-    GpuAnsi.needBasicOpOverflowCheck(toType)
+  private def previousResult: Option[Scalar] = previousResultState.get
+  private def previousOverflow: Option[Scalar] = previousOverflowState.get
 
   override def checkpoint(): Unit = {
-    checkpointOverflow = previousOverflow
-    checkpointResult = previousResult
+    previousOverflowState.checkpoint()
+    previousResultState.checkpoint()
   }
 
   override def restore(): Unit = {
-    if (checkpointOverflow.isDefined) {
-      // close previous result
-      previousOverflow match {
-        case Some(r) if r != checkpointOverflow.get =>
-          r.close()
-        case _ =>
-      }
-      previousOverflow = checkpointOverflow
-      checkpointOverflow = None
-    }
-    if (checkpointResult.isDefined) {
-      // close previous result
-      previousResult match {
-        case Some(r) if r != checkpointResult.get =>
-          r.close()
-        case _ =>
-      }
-      previousResult = checkpointResult
-      checkpointResult = None
-    }
+    previousOverflowState.restore()
+    previousResultState.restore()
+  }
+
+  override def clearCheckpoint(): Unit = {
+    previousOverflowState.clearCheckpoint()
+    previousResultState.clearCheckpoint()
   }
 
   def updateState(finalOutputColumn: cudf.ColumnVector,
       wasOverflow: Option[cudf.ColumnVector]): Unit = {
     val lastIndex = finalOutputColumn.getRowCount.toInt - 1
     logDebug(s"$name: updateState from $previousResult to...")
-    previousResult.foreach(_.close)
-    previousResult = Some(finalOutputColumn.getScalarElement(lastIndex))
-    previousOverflow.foreach(_.close())
-    previousOverflow = wasOverflow.map(_.getScalarElement(lastIndex))
+    val nextResult = finalOutputColumn.getScalarElement(lastIndex)
+    val nextOverflow = closeOnExcept(nextResult) { _ =>
+      wasOverflow.map(_.getScalarElement(lastIndex))
+    }
+    previousResultState.update(Some(nextResult))
+    previousOverflowState.update(nextOverflow)
     logDebug(s"$name: ... $previousResult")
   }
 
@@ -1459,15 +1496,8 @@ class SumBinaryFixer(toType: DataType, isAnsi: Boolean)
                 nulls.ifElse(zero, windowedColumnOutput)
               }
             }
-            withResource(nullsReplaced) { nullsReplaced =>
-              if (needsBasicOverflowCheck) {
-                closeOnExcept(nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)) { ret =>
-                  AddOverflowChecks.basicOpOverflowCheck(nullsReplaced, prev, ret)
-                  ret
-                }
-              } else {
-                nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)
-              }
+            withResource(nullsReplaced) { _ =>
+              nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)
             }
           } else {
             // prev is NULL but NULL + something == NULL which we don't want
@@ -1486,18 +1516,9 @@ class SumBinaryFixer(toType: DataType, isAnsi: Boolean)
               }
             }
           }
-          withResource(nullsReplaced) { nullsReplaced =>
-            if (needsBasicOverflowCheck) {
-              withResource(nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)) { updated =>
-                closeOnExcept(mask.ifElse(updated, windowedColumnOutput)) { ret =>
-                  AddOverflowChecks.basicOpOverflowCheck(updated, prev, ret, mask = Some(mask))
-                  ret
-                }
-              }
-            } else {
-              withResource(nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)) { updated =>
-                mask.ifElse(updated, windowedColumnOutput)
-              }
+          withResource(nullsReplaced) { _ =>
+            withResource(nullsReplaced.binaryOp(BinaryOp.ADD, prev, prev.getType)) { updated =>
+              mask.ifElse(updated, windowedColumnOutput)
             }
           }
         } else {
@@ -1505,9 +1526,17 @@ class SumBinaryFixer(toType: DataType, isAnsi: Boolean)
           incRef(windowedColumnOutput)
         }
     }
-    closeOnExcept(ret) { ret =>
-      updateState(ret, None)
-      ret
+    withResource(ret) { _ =>
+      val result = if (inputType != toType) {
+        GpuCast.doCast(ret, inputType, toType, CastOptions.getArithmeticCastOptions(isAnsi))
+      } else {
+        ret.incRefCount()
+      }
+      closeOnExcept(result) { _ =>
+        // Keep the carry in the same wide type as the next batch's local prefixes.
+        updateState(ret, None)
+        result
+      }
     }
   }
 
@@ -1632,10 +1661,8 @@ class SumBinaryFixer(toType: DataType, isAnsi: Boolean)
   }
 
   override def close(): Unit = {
-    previousResult.foreach(_.close())
-    previousResult = None
-    previousOverflow.foreach(_.close())
-    previousOverflow = None
+    previousResultState.close()
+    previousOverflowState.close()
   }
 }
 
@@ -1660,28 +1687,21 @@ class RankFixer extends BatchedRunningWindowFixer with Logging {
   // convenience method to get access to the previous row number.
   private[this] def previousRow: Option[Scalar] = rowNumFixer.getPreviousResult
   // The previous rank value
-  private[this] var previousRank: Option[Scalar] = None
-
-  // checkpoint
-  private[this] var checkpointRank: Option[Scalar] = None
+  private[this] val previousRankState = new RetryableScalar
 
   override def checkpoint(): Unit = {
     rowNumFixer.checkpoint()
-    checkpointRank = previousRank
+    previousRankState.checkpoint()
   }
 
   override def restore(): Unit = {
     rowNumFixer.restore()
-    if (checkpointRank.isDefined) {
-      // close previous result
-      previousRank match {
-        case Some(r) if r != checkpointRank.get =>
-          r.close()
-        case _ =>
-      }
-      previousRank = checkpointRank
-      checkpointRank = None
-    }
+    previousRankState.restore()
+  }
+
+  override def clearCheckpoint(): Unit = {
+    rowNumFixer.clearCheckpoint()
+    previousRankState.clearCheckpoint()
   }
 
   override def needsOrderMask: Boolean = true
@@ -1694,7 +1714,7 @@ class RankFixer extends BatchedRunningWindowFixer with Logging {
     assert(windowedColumnOutput.getNumChildren == 2)
     val initialRank = windowedColumnOutput.getChildColumnView(0)
     val initialRowNum = windowedColumnOutput.getChildColumnView(1)
-    val ret = (previousRank, samePartitionMask) match {
+    val ret = (previousRankState.get, samePartitionMask) match {
       case (None, _) => incRef(initialRank)
       case (Some(prevRank), scala.util.Right(partMask)) =>
         if (partMask) {
@@ -1736,18 +1756,18 @@ class RankFixer extends BatchedRunningWindowFixer with Logging {
         }
     }
 
-    // We just want to update the state for row num
-    rowNumFixer.fixUp(samePartitionMask, sameOrderMask, initialRowNum).close()
-    logDebug(s"rank: updateState from $previousRank to...")
-    previousRank.foreach(_.close)
-    previousRank = Some(ret.getScalarElement(ret.getRowCount.toInt - 1))
-    logDebug(s"rank/row: ... $previousRank $previousRow")
-    ret
+    closeOnExcept(ret) { _ =>
+      // We just want to update the state for row num
+      withResource(rowNumFixer.fixUp(samePartitionMask, sameOrderMask, initialRowNum)) { _ => () }
+      logDebug(s"rank: updateState from ${previousRankState.get} to...")
+      previousRankState.update(Some(ret.getScalarElement(ret.getRowCount.toInt - 1)))
+      logDebug(s"rank/row: ... ${previousRankState.get} $previousRow")
+      ret
+    }
   }
 
   override def close(): Unit = {
-    previousRank.foreach(_.safeClose())
-    previousRank = None
+    previousRankState.close()
     rowNumFixer.close()
   }
 }
@@ -1781,27 +1801,13 @@ object RankFixer {
 class DenseRankFixer extends BatchedRunningWindowFixer with Logging {
   import DenseRankFixer._
 
-  private var previousRank: Option[Scalar] = None
+  private val previousRankState = new RetryableScalar
 
-  // checkpoint
-  private var checkpointRank: Option[Scalar] = None
+  override def checkpoint(): Unit = previousRankState.checkpoint()
 
-  override def checkpoint(): Unit = {
-    checkpointRank = previousRank
-  }
+  override def restore(): Unit = previousRankState.restore()
 
-  override def restore(): Unit = {
-    if (checkpointRank.isDefined) {
-      // close previous result
-      previousRank match {
-        case Some(r) if r != checkpointRank.get =>
-          r.close()
-        case _ =>
-      }
-      previousRank = checkpointRank
-      checkpointRank = None
-    }
-  }
+  override def clearCheckpoint(): Unit = previousRankState.clearCheckpoint()
 
   override def needsOrderMask: Boolean = true
 
@@ -1809,7 +1815,7 @@ class DenseRankFixer extends BatchedRunningWindowFixer with Logging {
       samePartitionMask: Either[cudf.ColumnVector, Boolean],
       sameOrderMask: Option[Either[cudf.ColumnVector, Boolean]],
       windowedColumnOutput: cudf.ColumnView): cudf.ColumnVector = {
-    val ret = (previousRank, samePartitionMask) match {
+    val ret = (previousRankState.get, samePartitionMask) match {
       case (None, _) => incRef(windowedColumnOutput)
       case (Some(prevRank), scala.util.Right(partMask)) =>
         if (partMask) {
@@ -1855,17 +1861,16 @@ class DenseRankFixer extends BatchedRunningWindowFixer with Logging {
         }
     }
 
-    logDebug(s"dense rank: updateState from $previousRank to...")
-    previousRank.foreach(_.close)
-    previousRank = Some(ret.getScalarElement(ret.getRowCount.toInt - 1))
-    logDebug(s"dense rank: ... $previousRank")
-
-    ret
+    closeOnExcept(ret) { _ =>
+      logDebug(s"dense rank: updateState from ${previousRankState.get} to...")
+      previousRankState.update(Some(ret.getScalarElement(ret.getRowCount.toInt - 1)))
+      logDebug(s"dense rank: ... ${previousRankState.get}")
+      ret
+    }
   }
 
   override def close(): Unit = {
-    previousRank.foreach(_.close())
-    previousRank = None
+    previousRankState.close()
   }
 }
 

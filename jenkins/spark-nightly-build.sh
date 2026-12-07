@@ -23,9 +23,17 @@ export MVN="mvn -s $MVN_SETTINGS -Dmaven.wagon.http.retryHandler.count=3 -Dretry
 
 . jenkins/version-def.sh
 
-# Set JDK 17 as the default for nightly builds across both:
-# scala2.12 and scala2.13 (with maven.compiler.source as 1.8)
-export JAVA_HOME=$(echo /usr/lib/jvm/java-1.17.0-*)
+# TODO: This JDK 21 branch is a pilot for pre-validating Spark 5.0+ only;
+# Spark 5.0+ is not currently planned for inclusion in distribution JARs.
+# Revisit JDK selection across shims if Spark 5.0+ is added to combined
+# distribution builds.
+if [[ " ${SPARK_SHIM_VERSIONS[*]} " =~ \ [5-9][0-9][0-9] ]]; then
+    export JAVA_HOME=$(echo /usr/lib/jvm/java-1.21.0-*)
+else
+    # Set JDK 17 as the default for nightly builds across both:
+    # scala2.12 and scala2.13 (with maven.compiler.source as 1.8)
+    export JAVA_HOME=$(echo /usr/lib/jvm/java-1.17.0-*)
+fi
 update-java-alternatives --set $JAVA_HOME
 $MVN -version
 
@@ -65,6 +73,8 @@ DIST_PROFILE_OPT=-Dincluded_buildvers=$(IFS=,; echo "${SPARK_SHIM_VERSIONS[*]}")
 DIST_INCLUDES_DATABRICKS=${DIST_INCLUDES_DATABRICKS:-"true"}
 if [[ "$DIST_INCLUDES_DATABRICKS" == "true" ]] && [[ -n ${SPARK_SHIM_VERSIONS_DATABRICKS[*]} ]]; then
     DIST_PROFILE_OPT="$DIST_PROFILE_OPT,"$(IFS=,; echo "${SPARK_SHIM_VERSIONS_DATABRICKS[*]}")
+    # The Databricks BOM and runtime jars exist only on a Databricks build cluster.
+    DIST_PROFILE_OPT="$DIST_PROFILE_OPT -Drapids.spark.audit.skip.buildvers="$(IFS=,; echo "${SPARK_SHIM_VERSIONS_DATABRICKS[*]}")
 fi
 
 # Make sure that the local m2 repo on the build machine has the same pom
@@ -105,7 +115,7 @@ function build_shim() {
   local CODE_PATH="${SHIM_WORKSPACE}/workspace"
   if [ ! -d "${CODE_PATH}" ]; then
     mkdir -p "${SHIM_WORKSPACE}"
-    cp -r "${WORKSPACE}/" "${CODE_PATH}"
+    cp -R "${WORKSPACE}/" "${CODE_PATH}"
   fi
 
   # update SHIM_M2DIR for dev CI job
@@ -148,7 +158,7 @@ function build_shim() {
 
     echo "Copying ${copy_modules[*]} to .m2 repo..."
     for module in "${copy_modules[@]}"; do
-      mod="rapids-4-spark-${module}_${SCALA_BINARY_VER}"
+      mod="cudf-spark-${module}_${SCALA_BINARY_VER}"
       SRC_DIR="${SHIM_M2DIR}/com/nvidia/${mod}/${ART_VER}"
       DEST_DIR="${M2DIR}/com/nvidia/${mod}/${ART_VER}"
 

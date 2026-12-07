@@ -24,7 +24,7 @@ import org.apache.spark.sql.rapids.BasicColumnarWriteJobStatsTracker.TASK_COMMIT
 import org.apache.spark.util.SerializableConfiguration
 
 /**
- * [[ColumnarWriteTaskStatsTracker]] implementation that produces `WriteTaskStats`
+ * `ColumnarWriteTaskStatsTracker` implementation that produces `WriteTaskStats`
  * and tracks writing times per task.
  */
 class GpuWriteTaskStatsTracker(
@@ -69,7 +69,7 @@ class GpuWriteTaskStatsTracker(
 }
 
 /**
- * Simple [[ColumnarWriteJobStatsTracker]] implementation that's serializable, capable of
+ * Simple `ColumnarWriteJobStatsTracker` implementation that's serializable, capable of
  * instantiating [[GpuWriteTaskStatsTracker]] on executors and processing the
  * `WriteTaskStats` they produce by aggregating the metrics and posting them
  * as DriverMetricUpdates.
@@ -111,8 +111,9 @@ object GpuWriteJobStatsTracker {
 
   def taskMetrics: Map[String, GpuMetric] = {
     val sparkContext = SparkContext.getActive.get
-    val metricsConf = MetricsLevel(sparkContext.conf.get(RapidsConf.METRICS_LEVEL.key,
-      RapidsConf.METRICS_LEVEL.defaultValue))
+    val metricsConf = MetricsLevel(RapidsConf.getOption(
+      sparkContext.conf, RapidsConf.METRICS_LEVEL.key)
+      .getOrElse(RapidsConf.METRICS_LEVEL.defaultValue))
     val metricFactory = new GpuMetricFactory(metricsConf, sparkContext)
     Map(
       GPU_TIME_KEY -> metricFactory.createNanoTiming(GpuMetric.ESSENTIAL_LEVEL,

@@ -22,13 +22,14 @@ from marks import *
 from pyspark.sql.types import *
 from spark_session import (is_before_spark_320, is_databricks_runtime, spark_version,
                            supports_delta_lake_deletion_vectors, is_before_spark_353,
-                           is_spark_400_or_later, is_databricks143,
+                           is_spark_400_or_later,
                            is_databricks173_or_later, is_spark_41x,
-                           supports_delta_lake_row_tracking)
+                           supports_delta_lake_row_tracking, with_cpu_session, with_gpu_session)
 
 delta_merge_enabled_conf = copy_and_update(delta_writes_enabled_conf,
                                            {"spark.rapids.sql.command.MergeIntoCommand": "true",
-                                            "spark.rapids.sql.command.MergeIntoCommandEdge": "true"})
+                                            "spark.rapids.sql.command.MergeIntoCommandEdge": "true",
+                                            "spark.rapids.sql.delta.lowShuffleMerge.enabled": "false"})
 
 if is_spark_400_or_later():
     # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
@@ -36,6 +37,17 @@ if is_spark_400_or_later():
 
 delta_merge_no_cpu_bridge_conf = copy_and_update(
     delta_merge_enabled_conf, {"spark.rapids.sql.expression.cpuBridge.enabled": "false"})
+
+
+def merge_deletion_vector_values():
+    values = dml_deletion_vector_values
+    if is_oss_delta_lake_40_to_43():
+        # Delta's DV processing joins table-state metadata to touched file paths on the CPU.
+        # Permit those nodes only for the DV-enabled case, while asserting the GPU MERGE ran.
+        return [values[0], pytest.param(
+            True, marks=allow_non_gpu_conditional(
+                True, "BroadcastHashJoinExec", "BroadcastExchangeExec"))]
+    return values
 
 fallback_test_params = [{"spark.rapids.sql.format.delta.write.enabled": "false"},
                         {"spark.rapids.sql.format.parquet.enabled": "false"},
@@ -69,6 +81,19 @@ def _assert_gpu_merge_processor(do_merge, data_path, conf, expect_write=True):
     class_name = "GpuRapidsProcessDeltaMergeJoinExec"
     assert any(callback.contains(plan, class_name) for plan in captured_plans), \
         f"{class_name} was not found in the captured MERGE plans"
+
+
+def _assert_cdf_rows_equal(data_path, columns=("a", "b", "c")):
+    # The change feed holds the update pre and post images, which the data comparison misses.
+    cdf_rows = {}
+    for run in ["CPU", "GPU"]:
+        cdf_rows[run] = with_cpu_session(
+            lambda spark: sorted((tuple(row) for row in
+                                  read_delta_path_with_cdf(spark, data_path + "/" + run)
+                                  .select(*columns, "_change_type", "_commit_version")
+                                  .collect()), key=str),
+            conf=delta_merge_enabled_conf)
+    assert_equal(cdf_rows["CPU"], cdf_rows["GPU"])
 
 
 @allow_non_gpu(*delta_meta_allow)
@@ -146,13 +171,229 @@ def test_delta_merge_check_overflow_in_table_write_error(
             re.DOTALL))
 
 
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="MERGE record-count validation was added in OSS Delta 4.3")
+def test_delta_merge_num_records_validation(spark_tmp_path, spark_tmp_table_factory):
+    updates_view = spark_tmp_table_factory.get()
+
+    def do_merge(spark):
+        gpu_enabled = str(spark.conf.get("spark.rapids.sql.enabled", "false")).lower() == "true"
+        target_path = spark_tmp_path + ("/GPU" if gpu_enabled else "/CPU")
+        spark.createDataFrame([(1, "old")], "id INT, value STRING") \
+            .coalesce(1) \
+            .write.format("delta") \
+            .option("delta.enableDeletionVectors", "false") \
+            .mode("overwrite") \
+            .save(target_path)
+        set_delta_num_records(spark, target_path, 0)
+        spark.createDataFrame([(1, "new")], "id INT, value STRING") \
+            .createOrReplaceTempView(updates_view)
+        return spark.sql(f"""
+            MERGE INTO delta.`{target_path}` AS target
+            USING {updates_view} AS source
+            ON target.id = source.id
+            WHEN MATCHED THEN UPDATE SET value = source.value
+        """).collect()
+
+    conf = copy_and_update(delta_merge_no_cpu_bridge_conf, {
+        "spark.databricks.delta.numRecordsValidation.enabled": "true"
+    })
+    assert_gpu_and_cpu_error(
+        do_merge,
+        conf=conf,
+        error_message="DELTA_NUM_RECORDS_MISMATCH")
+
+
+def _normalize_table_path(spark, path):
+    """Normalizes `path` the way Spark qualifies a table location (through a Hadoop Path).
+
+    Delta rejects a table whose location doesn't end with the path in its identifier
+    (DELTA_AMBIGUOUS_PATHS_IN_CREATE_TABLE), so the identifier must already be in this form."""
+    return spark._jvm.org.apache.hadoop.fs.Path(path).toString()
+
+
+def _target_path(spark, spark_tmp_path):
+    """Separate target table per run so the CPU and GPU runs of one test don't share state."""
+    gpu_enabled = str(spark.conf.get("spark.rapids.sql.enabled", "false")).lower() == "true"
+    return _normalize_table_path(spark, spark_tmp_path + ("/GPU" if gpu_enabled else "/CPU"))
+
+
+def _create_empty_schema_target(spark, path):
+    from delta.tables import DeltaTable
+    DeltaTable.create(spark).location(path).execute()
+
+
+def _create_plain_target(spark, path):
+    """Creates (id, value) with a single row, id = 0."""
+    spark.createDataFrame([(0, "old")], "id BIGINT, value STRING") \
+        .write.format("delta").save(path)
+
+
+def _create_generated_column_target(spark, path, column_kind):
+    """Creates (id, value, gen) where `gen` is a "generated" or an "identity" column."""
+    from delta.tables import DeltaTable, IdentityGenerator
+    generated_always_as = IdentityGenerator() if column_kind == "identity" else "id + 1"
+    DeltaTable.create(spark).location(path) \
+        .addColumn("id", LongType()) \
+        .addColumn("value", StringType()) \
+        .addColumn("gen", LongType(), generatedAlwaysAs=generated_always_as) \
+        .execute()
+
+
+def _generated_column_target_creator(column_kind):
+    return lambda spark, path: _create_generated_column_target(spark, path, column_kind)
+
+
+_GPU_MERGE_COMMANDS = ("GpuMergeIntoCommand43x", "GpuMergeIntoCommand")
+
+
+def _merge_runner(spark_tmp_path, spark_tmp_table_factory, create_target, merge_sql):
+    """Returns `run(spark)`: creates the target, runs the MERGE and returns the final table."""
+    source_view = spark_tmp_table_factory.get()
+
+    def run(spark):
+        target_path = _target_path(spark, spark_tmp_path)
+        create_target(spark, target_path)
+        spark.createDataFrame([(1, "new")], "id INT, value STRING") \
+            .createOrReplaceTempView(source_view)
+        spark.sql(merge_sql.format(path=target_path, source=source_view)).collect()
+        result = spark.read.format("delta").load(target_path)
+        return result.schema.simpleString(), result.collect()
+
+    return run
+
+
+def _assert_merge_error_before_gpu_command(
+        spark_tmp_path, spark_tmp_table_factory, create_target, merge_sql, error_message, conf):
+    """Asserts CPU and GPU fail with the same error for a MERGE the Delta analyzer rejects, and
+    that no MERGE command was planned for execution (the error is analyzer-owned)."""
+    run = _merge_runner(spark_tmp_path, spark_tmp_table_factory, create_target, merge_sql)
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    callback.startCapture()
+    try:
+        assert_gpu_and_cpu_error(run, conf=conf, error_message=error_message)
+        captured_plans = callback.getResultsWithTimeout(10000)
+    finally:
+        callback.endCapture()
+    # The target's creation is planned before the failing MERGE, so an empty capture means the
+    # listener never saw anything and the checks below would pass vacuously.
+    assert len(captured_plans) > 0, "No plans were captured, so the MERGE check proves nothing"
+    for plan in captured_plans:
+        for command in _GPU_MERGE_COMMANDS + ("MergeIntoCommand",):
+            assert not callback.contains(plan, command), \
+                f"{command} was planned although the analyzer should have rejected the MERGE"
+
+
+def _assert_merge_succeeds_on_gpu_like_cpu(
+        spark_tmp_path, spark_tmp_table_factory, create_target, merge_sql, conf):
+    """Asserts the GPU MERGE command ran and produced the same schema and rows as the CPU."""
+    run = _merge_runner(spark_tmp_path, spark_tmp_table_factory, create_target, merge_sql)
+    cpu_schema, cpu_rows = with_cpu_session(run, conf=conf)
+    gpu_schema, gpu_rows = assert_rapids_gpu_merge_ran(
+        run, conf, expected_command=_GPU_MERGE_COMMANDS[0])
+    assert cpu_schema == gpu_schema
+    assert_equal_with_local_sort(cpu_rows, gpu_rows)
+
+
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 MERGE test helper coverage")
+@pytest.mark.parametrize("path, expected", [
+    ("/tmp//warehouse//GPU", "/tmp/warehouse/GPU"),
+    ("file:///tmp//warehouse//GPU", "file:/tmp/warehouse/GPU"),
+    ("hdfs:///warehouse//GPU", "hdfs:/warehouse/GPU"),
+    ("hdfs://host:9000//warehouse//GPU", "hdfs://host:9000/warehouse/GPU"),
+    ("s3a://bucket//warehouse//GPU", "s3a://bucket/warehouse/GPU"),
+], ids=["local", "file_no_authority", "hdfs_no_authority", "hdfs_host_port", "s3a"])
+def test_delta_merge_target_path_normalization(path, expected):
+    """The target path helper keeps the scheme and authority and collapses repeated slashes, so
+    the table identifier and the location Spark qualifies for it stay identical."""
+    assert with_cpu_session(lambda spark: _normalize_table_path(spark, path)) == expected
+
+
+empty_schema_error_merge_sqls = [
+    "MERGE INTO delta.`{path}` AS target USING {source} AS source ON target.id = source.id "
+    "WHEN NOT MATCHED THEN INSERT *",
+    "MERGE INTO delta.`{path}` AS target USING {source} AS source ON target.id = source.id "
+    "WHEN NOT MATCHED THEN INSERT (id, value) VALUES (source.id, source.value)",
+    "MERGE INTO delta.`{path}` AS target USING {source} AS source ON target.id = source.id "
+    "WHEN MATCHED THEN UPDATE SET *",
+    "MERGE INTO delta.`{path}` AS target USING {source} AS source ON target.id = source.id "
+    "WHEN MATCHED THEN DELETE",
+]
+
+duplicate_insert_columns_merge_sql = (
+    "MERGE INTO delta.`{path}` AS target USING {source} AS source ON target.id = source.id "
+    "WHEN NOT MATCHED THEN INSERT (id, ID, value) "
+    "VALUES (source.id, source.id, source.value)")
+
+
+@allow_non_gpu("CreateTableExec", *delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="MERGE into an empty-schema target error was added in OSS Delta 4.3")
+@pytest.mark.parametrize("merge_sql", empty_schema_error_merge_sqls,
+                         ids=["not_matched_insert_star", "not_matched_insert_columns",
+                              "matched_update_star", "matched_delete"])
+def test_delta_merge_empty_schema_target_error(
+        spark_tmp_path, spark_tmp_table_factory, merge_sql):
+    # Without schema evolution, MERGE into a target with no columns must fail with a user error.
+    _assert_merge_error_before_gpu_command(
+        spark_tmp_path, spark_tmp_table_factory, _create_empty_schema_target, merge_sql,
+        "DELTA_MERGE_INTO_EMPTY_SCHEMA_TARGET",
+        copy_and_update(delta_merge_no_cpu_bridge_conf, {
+            "spark.databricks.delta.schema.autoMerge.enabled": "false"}))
+
+
+@allow_non_gpu("CreateTableExec", *delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="Case-variant duplicate MERGE column check was added in OSS Delta 4.3")
+@pytest.mark.parametrize("auto_merge", [False, True], ids=["no_schema_evolution", "schema_evolution"])
+@pytest.mark.parametrize("column_kind", ["generated", "identity"])
+def test_delta_merge_case_variant_duplicate_insert_columns_error(
+        spark_tmp_path, spark_tmp_table_factory, column_kind, auto_merge):
+    _assert_merge_error_before_gpu_command(
+        spark_tmp_path, spark_tmp_table_factory, _generated_column_target_creator(column_kind),
+        duplicate_insert_columns_merge_sql, "DELTA_DUPLICATE_COLUMNS_ON_INSERT",
+        copy_and_update(delta_merge_no_cpu_bridge_conf, {
+            "spark.databricks.delta.schema.autoMerge.enabled": str(auto_merge).lower()}))
+
+
+@allow_non_gpu("CreateTableExec", *delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="MERGE into an empty-schema target was changed in OSS Delta 4.3")
+def test_delta_merge_empty_schema_target_with_schema_evolution(
+        spark_tmp_path, spark_tmp_table_factory):
+    # With schema evolution enabled the source schema is adopted instead of raising an error.
+    _assert_merge_succeeds_on_gpu_like_cpu(
+        spark_tmp_path, spark_tmp_table_factory, _create_empty_schema_target,
+        "MERGE INTO delta.`{path}` AS target USING {source} AS source ON 1 = 0 "
+        "WHEN NOT MATCHED THEN INSERT *",
+        copy_and_update(delta_merge_no_cpu_bridge_conf, {
+            "spark.databricks.delta.schema.autoMerge.enabled": "true"}))
+
+
+@allow_non_gpu("CreateTableExec", *delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="Case-variant duplicate MERGE column check was added in OSS Delta 4.3")
+def test_delta_merge_case_variant_duplicate_insert_columns_plain_table(
+        spark_tmp_path, spark_tmp_table_factory):
+    # Tables without generated or identity columns keep tolerating case-variant duplicates.
+    _assert_merge_succeeds_on_gpu_like_cpu(
+        spark_tmp_path, spark_tmp_table_factory, _create_plain_target,
+        duplicate_insert_columns_merge_sql, delta_merge_no_cpu_bridge_conf)
+
+
 @allow_non_gpu(delta_write_fallback_allow, *delta_meta_allow)
 @delta_lake
 @ignore_order
 @pytest.mark.parametrize("disable_conf", fallback_test_params, ids=idfn)
 @pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
-@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values, ids=idfn)
 def test_delta_merge_disabled_fallback(spark_tmp_path, spark_tmp_table_factory, disable_conf, enable_deletion_vectors):
     def checker(data_path, do_merge):
         assert_gpu_fallback_write(do_merge, read_delta_path, data_path,
@@ -190,12 +431,11 @@ def test_delta_merge_fallback_with_deletion_vectors(spark_tmp_path, spark_tmp_ta
 @ignore_order
 @pytest.mark.skipif(is_databricks_runtime() and spark_version() < "3.3.2", reason="NOT MATCHED BY SOURCE added in DBR 12.2")
 @pytest.mark.skipif((not is_databricks_runtime()) and is_before_spark_340(), reason="NOT MATCHED BY SOURCE added in Delta Lake 2.4")
-@pytest.mark.skipif(is_oss_delta_lake_41_or_42(),
+@pytest.mark.skipif(is_oss_delta_lake_41_to_43(),
                     reason="NOT MATCHED BY SOURCE is supported on the GPU with OSS Delta 4.1+")
 @pytest.mark.skipif(is_databricks173_or_later(),
                     reason="NOT MATCHED BY SOURCE is supported on the GPU with Databricks 17.3+")
-@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values, ids=idfn)
 def test_delta_merge_not_matched_by_source_fallback(spark_tmp_path, spark_tmp_table_factory, enable_deletion_vectors):
     def checker(data_path, do_merge):
         assert_gpu_fallback_write(do_merge, read_delta_path, data_path, "ExecutedCommandExec", conf = delta_merge_enabled_conf)
@@ -219,7 +459,7 @@ def test_delta_merge_not_matched_by_source_fallback(spark_tmp_path, spark_tmp_ta
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not (is_oss_delta_lake_41_or_42() or is_databricks173_or_later()),
+@pytest.mark.skipif(not (is_oss_delta_lake_41_to_43() or is_databricks173_or_later()),
                     reason="NOT MATCHED BY SOURCE is supported on the GPU with OSS Delta 4.1+ "
                     "and Databricks 17.3+")
 @pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
@@ -297,86 +537,6 @@ def test_delta_merge_not_matched_by_source_null_safe_keys(spark_tmp_path, spark_
             conf=delta_merge_enabled_conf)
         assert_equal(expected, actual)
 
-@allow_non_gpu("BroadcastHashJoinExec,ColumnarToRowExec,BroadcastExchangeExec,"
-               "UnionExec,UnionWithLocalDataExec,RangeExec",
-               delta_write_fallback_allow, *delta_meta_allow)
-@delta_lake
-@ignore_order
-@pytest.mark.skipif(not is_databricks143(),
-                    reason="The shimmed UnionWithLocalDataExec fallback is DBR 14.3-specific")
-def test_delta_merge_not_matched_by_source_union_source_fallback(
-        spark_tmp_path, spark_tmp_table_factory):
-    materialize_conf = copy_and_update(delta_merge_enabled_conf, {
-        "spark.databricks.delta.merge.materializeSource": "all"})
-
-    def checker(data_path, do_merge):
-        assert_gpu_fallback_write(do_merge, read_delta_path, data_path,
-                                  ["ExecutedCommandExec", "UnionExec"],
-                                  conf=materialize_conf)
-
-    def create_test_data(spark, num=120):
-        from datetime import datetime, timedelta, timezone
-        import pandas as pd
-
-        start = datetime(2022, 1, 1, tzinfo=timezone.utc)
-        categories = ["electronics", "books", "home_garden", "toys"]
-        rows = {
-            "product_id": [],
-            "sale_datetime": [],
-            "sale_date": [],
-            "product_category": [],
-            "sales_amount": [],
-            "quantity": []
-        }
-        for i in range(num):
-            if i % 10 == 0:
-                rows["sale_datetime"].append(None)
-                rows["sale_date"].append(None)
-            else:
-                dt = start + timedelta(days=i * 3)
-                rows["sale_datetime"].append(dt)
-                rows["sale_date"].append(dt.date())
-            rows["product_id"].append(i)
-            rows["product_category"].append(categories[i % len(categories)])
-            rows["sales_amount"].append(float(100 + i))
-            rows["quantity"].append((i % 10) + 1)
-
-        df = spark.createDataFrame(pd.DataFrame(rows))
-        return df.withColumn("year", f.year("sale_datetime"))
-
-    def extra_source_df(spark, start, end):
-        return spark.range(start, end).select(
-            f.col("id").alias("product_id"),
-            f.lit(None).cast(TimestampType()).alias("sale_datetime"),
-            f.lit(None).cast(DateType()).alias("sale_date"),
-            f.lit("books").alias("product_category"),
-            (f.col("id").cast(DoubleType()) * 10.0).alias("sales_amount"),
-            f.lit(1).cast(LongType()).alias("quantity"),
-            f.lit(2025).cast(IntegerType()).alias("year"))
-
-    def source_df(spark):
-        target_df = create_test_data(spark, num=120)
-        matched = target_df.filter(f.col("product_id") < 60)
-        inserted = extra_source_df(spark, 200, 260)
-        return matched.unionByName(inserted)
-
-    merge_sql = "MERGE INTO {dest_table} " \
-                "USING {src_table} " \
-                "ON {src_table}.product_id == {dest_table}.product_id " \
-                "WHEN MATCHED THEN " \
-                "  UPDATE SET {dest_table}.sales_amount = {src_table}.sales_amount " \
-                "WHEN NOT MATCHED THEN " \
-                "  INSERT * " \
-                "WHEN NOT MATCHED BY SOURCE THEN " \
-                "  DELETE"
-    delta_sql_merge_test(spark_tmp_path, spark_tmp_table_factory,
-                         use_cdf=False,
-                         enable_deletion_vectors=False,
-                         src_table_func=source_df,
-                         dest_table_func=lambda spark: create_test_data(spark, num=120),
-                         merge_sql=merge_sql,
-                         check_func=checker)
-
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
@@ -387,8 +547,7 @@ def test_delta_merge_not_matched_by_source_union_source_fallback(
 @pytest.mark.parametrize("disable_conf", [
     "spark.rapids.sql.exec.RapidsProcessDeltaMergeJoinExec",
     "spark.rapids.sql.expression.Add"], ids=idfn)
-@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vectors", merge_deletion_vector_values(), ids=idfn)
 def test_delta_merge_partial_fallback_via_conf(spark_tmp_path, spark_tmp_table_factory,
                                                use_cdf, partition_columns, num_slices, disable_conf, enable_deletion_vectors):
     src_range, dest_range = range(20), range(10, 30)
@@ -416,8 +575,7 @@ def test_delta_merge_partial_fallback_via_conf(spark_tmp_path, spark_tmp_table_f
 @pytest.mark.parametrize("use_cdf", [True, False], ids=idfn)
 @pytest.mark.parametrize("partition_columns", [None, ["a"], ["b"], ["a", "b"]], ids=idfn)
 @pytest.mark.parametrize("num_slices", num_slices_to_test, ids=idfn)
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", merge_deletion_vector_values(), ids=idfn)
 def test_delta_merge_not_match_insert_only(spark_tmp_path, spark_tmp_table_factory, table_ranges,
                                            use_cdf, partition_columns, num_slices, enable_deletion_vector):
     do_test_delta_merge_not_match_insert_only(spark_tmp_path, spark_tmp_table_factory,
@@ -478,8 +636,7 @@ def test_delta_materialize_merge(spark_tmp_path, spark_tmp_table_factory):
 @pytest.mark.parametrize("use_cdf", [True, False], ids=idfn)
 @pytest.mark.parametrize("partition_columns", [None, ["a"], ["b"], ["a", "b"]], ids=idfn)
 @pytest.mark.parametrize("num_slices", num_slices_to_test, ids=idfn)
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", merge_deletion_vector_values(), ids=idfn)
 def test_delta_merge_match_delete_only(spark_tmp_path, spark_tmp_table_factory, table_ranges_expect_write,
                                        use_cdf, partition_columns, num_slices, enable_deletion_vector):
     table_ranges, expect_write = table_ranges_expect_write
@@ -497,8 +654,7 @@ def test_delta_merge_match_delete_only(spark_tmp_path, spark_tmp_table_factory, 
 @pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
 @pytest.mark.parametrize("use_cdf", [True, False], ids=idfn)
 @pytest.mark.parametrize("num_slices", num_slices_to_test, ids=idfn)
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", merge_deletion_vector_values(), ids=idfn)
 def test_delta_merge_standard_upsert(spark_tmp_path, spark_tmp_table_factory, use_cdf, num_slices, enable_deletion_vector):
     do_test_delta_merge_standard_upsert(spark_tmp_path, spark_tmp_table_factory, use_cdf, enable_deletion_vector,
                                         num_slices, num_slices == 1, delta_merge_enabled_conf)
@@ -1222,7 +1378,7 @@ def test_delta_merge_nullable_matched_conditions(spark_tmp_path, spark_tmp_table
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not (is_oss_delta_lake_41_or_42() or is_databricks173_or_later()),
+@pytest.mark.skipif(not (is_oss_delta_lake_41_to_43() or is_databricks173_or_later()),
                     reason="NOT MATCHED BY SOURCE is supported on the GPU with OSS Delta 4.1+ "
                     "and Databricks 17.3+")
 @pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
@@ -1245,34 +1401,462 @@ def test_delta_merge_nullable_not_matched_by_source_condition(
     _assert_nullable_condition_result(spark_tmp_path, with_not_matched_by_source=True)
 
 
-@allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
+@allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
 @pytest.mark.skipif(not is_databricks173_or_later(),
-                    reason="Issue-specific deletion vector fallback coverage for Databricks 17.3+")
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors(),
                     reason="Delta Lake deletion vector support is required")
-def test_delta_merge_deletion_vector_db173_fallback(spark_tmp_path, spark_tmp_table_factory):
+def test_delta_merge_deletion_vector_db173(spark_tmp_path, spark_tmp_table_factory):
     conf = copy_and_update(
         delta_merge_enabled_conf,
-        {"spark.databricks.delta.merge.deletionVectors.persistent": "true"})
-
-    def checker(data_path, do_merge):
-        assert_gpu_fallback_write(do_merge, read_delta_path, data_path, "ExecutedCommandExec",
-                                  conf=conf)
+        {"spark.databricks.delta.merge.deletionVectors.persistent": "true",
+         "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+         "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true"})
 
     merge_sql = "MERGE INTO {dest_table} " \
                 "USING {src_table} " \
                 "ON {src_table}.a == {dest_table}.a " \
                 "WHEN MATCHED THEN DELETE"
-    delta_sql_merge_test(spark_tmp_path, spark_tmp_table_factory,
-                         use_cdf=False, enable_deletion_vectors=True,
-                         src_table_func=lambda spark: unary_op_df(
-                             spark, SetValuesGen(IntegerType(), range(10))),
-                         dest_table_func=lambda spark: unary_op_df(
-                             spark, SetValuesGen(IntegerType(), range(20))),
-                         merge_sql=merge_sql,
-                         check_func=checker)
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=False, enable_deletion_vectors=True,
+        src_table_func=lambda spark: unary_op_df(
+            spark, SetValuesGen(IntegerType(), range(10))),
+        dest_table_func=lambda spark: unary_op_df(
+            spark, SetValuesGen(IntegerType(), range(20))),
+        merge_sql=merge_sql, compare_logs=False, conf=conf)
+
+
+# DBR can scan Delta table-state AddFiles through this CPU metadata operator.
+@allow_non_gpu("ColumnarToRowExec", "ExternalRDDScanExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="DBR 17.3 native DV metadata processing")
+@pytest.mark.parametrize("command", ["DELETE", "UPDATE", "MERGE"])
+@pytest.mark.parametrize("column_mapping", ["none", "name"])
+def test_delta_dml_dv_metadata_cpu_scope(spark_tmp_path, command, column_mapping):
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.rapids.sql.command.DeleteCommand": "true",
+        "spark.rapids.sql.command.DeleteCommandEdge": "true",
+        "spark.rapids.sql.command.UpdateCommand": "true",
+        "spark.rapids.sql.command.UpdateCommandEdge": "true",
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.update.deletionVectors.persistent": "true",
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+    })
+    if column_mapping == "name":
+        conf = copy_and_update(conf, {
+            "spark.databricks.delta.properties.defaults.columnMapping.mode": "name",
+            "spark.databricks.delta.properties.defaults.minReaderVersion": "2",
+            "spark.databricks.delta.properties.defaults.minWriterVersion": "5",
+            "spark.sql.parquet.fieldId.read.enabled": "true"})
+    paths = {engine: spark_tmp_path + "/" + engine for engine in ("CPU", "GPU")}
+
+    def setup(spark):
+        for path in paths.values():
+            spark.range(1024, numPartitions=2).withColumn("v", f.col("id") * 7) \
+                .write.format("delta") \
+                .option("delta.enableDeletionVectors", "true") \
+                .option("delta.enableRowTracking", "false") \
+                .option("delta.autoOptimize.autoCompact", "false") \
+                .option("delta.autoOptimize.optimizeWrite", "false").save(path)
+            if column_mapping == "name":
+                properties = spark.sql(f"DESCRIBE DETAIL delta.`{path}`").first()["properties"]
+                assert properties["delta.columnMapping.mode"] == "name"
+            # Keep DV density below the runtime's 20% compaction threshold across all operations.
+            spark.sql(f"DELETE FROM delta.`{path}` WHERE pmod(id, 64) = 63").collect()
+
+    with_cpu_session(setup, conf=conf)
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    gpu_command = "Gpu" + ("MergeInto" if command == "MERGE" else command.title()) + "Command"
+
+    def run(spark, path, remainder):
+        # The CPU-scoped metadata pass toggles the canonical name; check both aliases.
+        enabled_names = ("spark.rapids.sql.enabled", "spark.cudf.sql.enabled")
+        enabled_before = {name: spark.conf.get(name, None) for name in enabled_names}
+        predicate = f"pmod(id, 16) = {remainder}"
+        if command == "DELETE":
+            sql = f"DELETE FROM delta.`{path}` WHERE {predicate}"
+        elif command == "UPDATE":
+            sql = f"UPDATE delta.`{path}` SET v = v + 10 WHERE {predicate}"
+        else:
+            sql = (f"MERGE INTO delta.`{path}` AS t "
+                   f"USING (SELECT id FROM range(1024) WHERE {predicate}) AS s "
+                   "ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = t.v + 10")
+        result = spark.sql(sql).collect()
+        assert {name: spark.conf.get(name, None) for name in enabled_names} == enabled_before
+        return result
+
+    # Two operations on existing DVs verify that the metadata scope does not disable later DML.
+    for remainder in (0, 1):
+        cpu_result = with_cpu_session(
+            lambda spark: run(spark, paths["CPU"], remainder), conf=conf)
+        callback.startCapture()
+        try:
+            gpu_result = with_gpu_session(
+                lambda spark: run(spark, paths["GPU"], remainder), conf=conf)
+            plans = list(callback.getResultsWithTimeout(10000))
+        finally:
+            callback.endCapture()
+        assert_equal(cpu_result, gpu_result)
+        assert any(callback.contains(plan, gpu_command) for plan in plans)
+        assert any(callback.contains(plan, "GpuFileSourceScanExec") for plan in plans)
+        if command != "DELETE":
+            assert any(callback.contains(plan, "RapidsDeltaWrite") for plan in plans)
+
+        metadata_joins = []
+        for plan in plans:
+            output = plan.output().iterator()
+            names = set()
+            while output.hasNext():
+                names.add(output.next().name())
+            # File-statistics results, not a user-table join or the file-to-DV lookup.
+            if {"path", "stats"}.issubset(names) and (
+                    callback.contains(plan, "BroadcastHashJoinExec") or
+                    callback.contains(plan, "GpuBroadcastHashJoinExec")):
+                metadata_joins.append(plan)
+        assert metadata_joins, "No native DV statistics join captured"
+        for plan in metadata_joins:
+            assert not callback.contains(plan, "GpuBroadcastHashJoinExec"), str(plan)
+
+    for path in paths.values():
+        def check_dvs(spark):
+            history = spark.sql(f"DESCRIBE HISTORY delta.`{path}`") \
+                .where(f.col("operation") == command).orderBy(f.desc("version")).first()
+            assert history is not None, f"No {command} history entry for {path}"
+            prefix = "numTargetDeletionVectors" if command == "MERGE" else "numDeletionVectors"
+            metrics = history["operationMetrics"]
+            assert int(metrics.get(prefix + "Updated", 0)) > 0, \
+                f"{command} at {path} has no updated DVs: {metrics}"
+        with_cpu_session(check_dvs, conf=conf)
+    cpu_rows, gpu_rows = [with_cpu_session(
+        lambda spark: spark.read.format("delta").load(path).orderBy("id").collect(), conf=conf)
+        for path in paths.values()]
+    assert_equal(cpu_rows, gpu_rows)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV command acceleration requires DBR 17.3+")
+@pytest.mark.parametrize(
+    "target_rows, expected_removed_partitions",
+    [pytest.param([(1, 10, 0), (2, 20, 0), (3, 30, 1)], 0, id="partial-file"),
+     pytest.param([(1, 10, 0), (2, 20, 1), (3, 30, 2)], 1, id="full-file")])
+def test_delta_merge_deletion_vector_removed_file_metrics(
+        spark_tmp_path, spark_tmp_table_factory, target_rows, expected_removed_partitions):
+    captured_plans = []
+
+    def assert_with_capture(do_merge, data_path, conf, expect_write=True):
+        cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+        gpu_result = assert_rapids_delta_write(
+            lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+            expected_command="GpuMergeIntoCommand", captured_plans_out=captured_plans)
+        assert_equal(cpu_result, gpu_result)
+
+    conf = copy_and_update(
+        delta_merge_enabled_conf,
+        {"spark.databricks.delta.merge.deletionVectors.persistent": "true",
+         "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+         "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true",
+         "spark.databricks.delta.autoCompact.enabled": "false",
+         "spark.databricks.delta.optimizeWrite.enabled": "false"})
+    merge_sql = "MERGE INTO {dest_table} AS target USING {src_table} AS source " \
+                "ON target.id = source.id " \
+                "WHEN MATCHED THEN UPDATE SET target.v = source.v"
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=False, enable_deletion_vectors=True,
+        src_table_func=lambda spark: spark.createDataFrame([(1, 100)], "id INT, v INT"),
+        dest_table_func=lambda spark: spark.createDataFrame(
+            target_rows, "id INT, v INT, p INT").coalesce(1),
+        merge_sql=merge_sql, compare_logs=False, partition_columns=["p"], conf=conf,
+        assert_func=assert_with_capture)
+
+    command_plans = [node for plan in captured_plans for node in collect_plan_nodes(plan)
+                     if node.nodeName().startswith("GpuExecute GpuMergeIntoCommand")]
+    assert command_plans, "GPU MERGE command was not captured"
+    gpu_metrics = {key: plan_metric(command_plans[-1], key)
+                   for key in ["numTargetBytesRemoved", "numTargetPartitionsRemovedFrom"]}
+    assert all(value is not None for value in gpu_metrics.values()), gpu_metrics
+    # CPU may rewrite a file where GPU uses a DV; check both full and partial target files.
+    if expected_removed_partitions:
+        assert gpu_metrics["numTargetBytesRemoved"] > 0
+    else:
+        assert gpu_metrics["numTargetBytesRemoved"] == 0
+    assert gpu_metrics["numTargetPartitionsRemovedFrom"] == expected_removed_partitions
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires DBR 17.3+")
+def test_delta_merge_insert_only_after_unmodified_match_metrics(
+        spark_tmp_path, spark_tmp_table_factory):
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.databricks.delta.autoCompact.enabled": "false"})
+    captured_plans = []
+
+    def assert_with_capture(do_merge, data_path, conf, expect_write=True):
+        cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+        gpu_result = assert_rapids_delta_write(
+            lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+            expected_command="GpuMergeIntoCommand", captured_plans_out=captured_plans)
+        assert_equal(cpu_result, gpu_result)
+
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=False, enable_deletion_vectors=True,
+        src_table_func=lambda spark: spark.createDataFrame(
+            [(1, 100), (4, 400)], "id INT, v INT"),
+        dest_table_func=lambda spark: spark.createDataFrame(
+            [(1, 10), (2, 20), (3, 30)], "id INT, v INT").coalesce(1),
+        merge_sql="MERGE INTO {dest_table} AS target USING {src_table} AS source "
+                  "ON target.id = source.id "
+                  "WHEN MATCHED AND source.v < 0 THEN UPDATE SET target.v = source.v "
+                  "WHEN NOT MATCHED THEN INSERT (id, v) VALUES (source.id, source.v)",
+        compare_logs=False, conf=conf, assert_func=assert_with_capture)
+
+    command_plans = [node for plan in captured_plans for node in collect_plan_nodes(plan)
+                     if node.nodeName().startswith("GpuExecute GpuMergeIntoCommand")]
+    assert command_plans, "GPU MERGE command was not captured"
+    for key in ("numTargetFilesRemoved", "numTargetBytesRemoved",
+                "numTargetPartitionsRemovedFrom"):
+        assert plan_metric(command_plans[-1], key) == 0, key
+
+
+@allow_non_gpu("ExternalRDDScanExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Adaptive persistent-DV DELETE scans require DBR 17.3+")
+def test_delta_delete_dv_gpu_bitmap_scan_with_aqe(spark_tmp_path):
+    path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(delta_writes_enabled_conf, {
+        "spark.rapids.sql.command.DeleteCommand": "true",
+        "spark.rapids.sql.command.DeleteCommandEdge": "true",
+        "spark.sql.adaptive.enabled": "true",
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true"})
+
+    def setup(spark):
+        for engine in ("CPU", "GPU"):
+            spark.createDataFrame([(1, 10), (2, 20), (3, 30)], "id INT, v INT") \
+                .coalesce(1).write.format("delta") \
+                .option("delta.enableDeletionVectors", "true") \
+                .save(path + "/" + engine)
+
+    def delete(spark, engine):
+        result = spark.sql(f"DELETE FROM delta.`{path}/{engine}` WHERE id = 2").collect()
+        assert spark.conf.get("spark.sql.adaptive.enabled") == "true"
+        return result
+
+    with_cpu_session(setup, conf=conf)
+    cpu_result = with_cpu_session(lambda spark: delete(spark, "CPU"), conf=conf)
+    gpu_result = assert_rapids_delta_write(
+        lambda spark: delete(spark, "GPU"), conf=conf, required_gpu_classes=[],
+        expected_command="GpuDeleteCommand",
+        expected_classes=["GpuFileSourceScanExec", "GpuBroadcastHashJoinExec"],
+        require_non_empty=True)
+    assert_equal(cpu_result, gpu_result)
+    cpu_rows, gpu_rows = [with_cpu_session(
+        lambda spark, engine=engine: spark.read.format("delta").load(path + "/" + engine)
+            .orderBy("id").collect(), conf=conf) for engine in ("CPU", "GPU")]
+    assert_equal(cpu_rows, gpu_rows)
+    assert [(row.id, row.v) for row in gpu_rows] == [(1, 10), (3, 30)]
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Index-only persistent-DV scans require DBR 17.3+")
+@pytest.mark.parametrize("reader_type", ["MULTITHREADED", "PERFILE"])
+def test_delta_merge_dv_index_only_target_scan(spark_tmp_path, reader_type):
+    path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.rapids.sql.format.parquet.reader.type": reader_type,
+        "spark.rapids.sql.reader.batchSizeRows": "1"})
+
+    def setup(spark):
+        setup_delta_dest_tables(
+            spark, path,
+            lambda session: session.createDataFrame(
+                [(1, 10, 0), (2, 20, 0), (3, 30, 0), (4, 40, 1)],
+                "id INT, v INT, p INT").coalesce(1),
+            use_cdf=False, enable_deletion_vectors=True, partition_columns=["p"])
+        for run in ("CPU", "GPU"):
+            spark.sql(f"DELETE FROM delta.`{path}/{run}` WHERE id = 2").collect()
+
+    def merge(spark, run):
+        spark.createDataFrame([(0,)], "p INT").createOrReplaceTempView("dv_index_source")
+        return spark.sql(
+            f"MERGE INTO delta.`{path}/{run}` AS target USING dv_index_source AS source "
+            "ON target.p = source.p WHEN MATCHED THEN UPDATE SET target.v = 100").collect()
+
+    with_cpu_session(setup, conf=conf)
+    cpu_result = with_cpu_session(lambda spark: merge(spark, "CPU"), conf=conf)
+    captured_plans = []
+    gpu_result = assert_rapids_delta_write(
+        lambda spark: merge(spark, "GPU"), conf=conf,
+        expected_command="GpuMergeIntoCommand", captured_plans_out=captured_plans)
+    assert_equal(cpu_result, gpu_result)
+    index_only_scans = [node for plan in captured_plans for node in collect_plan_nodes(plan)
+                        if node.getClass().getSimpleName() == "GpuFileSourceScanExec"
+                        and len(node.requiredSchema().fields()) == 1
+                        and node.requiredSchema().fields()[0].metadata().contains(
+                            "rapids.delta.internalRowIndex")
+                        and node.requiredSchema().fields()[0].metadata().getBoolean(
+                            "rapids.delta.internalRowIndex")]
+    assert index_only_scans, "No index-only GPU target scan was captured"
+    cpu_rows, gpu_rows = [with_cpu_session(
+        lambda spark, run=run: spark.read.format("delta").load(path + "/" + run)
+            .orderBy("id").collect(), conf=conf) for run in ("CPU", "GPU")]
+    assert [(row.id, row.v, row.p) for row in cpu_rows] == [
+        (1, 100, 0), (3, 100, 0), (4, 40, 1)]
+    assert_equal(cpu_rows, gpu_rows)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Index-only persistent-DV scans require DBR 17.3+")
+@pytest.mark.parametrize("reader_type", ["MULTITHREADED", "PERFILE"])
+def test_delta_merge_dv_index_only_target_scan_fragmented(spark_tmp_path, reader_type):
+    """Alternating deleted rows make every surviving row its own range, across several batches."""
+    path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.rapids.sql.format.parquet.reader.type": reader_type,
+        "spark.rapids.sql.reader.batchSizeRows": "1000"})
+    num_rows = 20000
+
+    def setup(spark):
+        setup_delta_dest_tables(
+            spark, path,
+            lambda session: session.range(num_rows).selectExpr("id", "id * 10 AS v", "0 AS p")
+                .coalesce(1),
+            use_cdf=False, enable_deletion_vectors=True, partition_columns=["p"])
+        for run in ("CPU", "GPU"):
+            spark.sql(f"DELETE FROM delta.`{path}/{run}` WHERE id % 2 = 0").collect()
+
+    def merge(spark, run):
+        spark.createDataFrame([(0,)], "p INT").createOrReplaceTempView("dv_fragmented_source")
+        return spark.sql(
+            f"MERGE INTO delta.`{path}/{run}` AS target USING dv_fragmented_source AS source "
+            "ON target.p = source.p WHEN MATCHED THEN UPDATE SET target.v = 100").collect()
+
+    with_cpu_session(setup, conf=conf)
+    cpu_result = with_cpu_session(lambda spark: merge(spark, "CPU"), conf=conf)
+    captured_plans = []
+    gpu_result = assert_rapids_delta_write(
+        lambda spark: merge(spark, "GPU"), conf=conf, expected_command="GpuMergeIntoCommand",
+        captured_plans_out=captured_plans)
+    assert_equal(cpu_result, gpu_result)
+    index_only_scans = [node for plan in captured_plans for node in collect_plan_nodes(plan)
+                        if node.getClass().getSimpleName() == "GpuFileSourceScanExec"
+                        and len(node.requiredSchema().fields()) == 1
+                        and node.requiredSchema().fields()[0].metadata().contains(
+                            "rapids.delta.internalRowIndex")]
+    assert index_only_scans, "No index-only GPU target scan was captured"
+    cpu_rows, gpu_rows = [with_cpu_session(
+        lambda spark, run=run: spark.read.format("delta").load(path + "/" + run)
+            .orderBy("id").collect(), conf=conf) for run in ("CPU", "GPU")]
+    assert [row.id for row in cpu_rows] == list(range(1, num_rows, 2))
+    assert all(row.v == 100 for row in cpu_rows)
+    assert_equal(cpu_rows, gpu_rows)
+
+
+@allow_non_gpu("ExecutedCommandExec,BroadcastHashJoinExec,ColumnarToRowExec,"
+               "BroadcastExchangeExec,DataWritingCommandExec",
+               delta_write_fallback_allow, *delta_meta_allow)
+@delta_lake
+@ignore_order
+@allow_non_gpu_delta_write_if(
+    True, reason="the command runs on the CPU by design; its jobs are planned by the plugin")
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Databricks persistent-DV eligibility fallback coverage")
+@pytest.mark.parametrize("command", ["DELETE", "UPDATE", "MERGE"])
+@pytest.mark.parametrize(
+    "unsupported_conf",
+    [
+        pytest.param(
+            {"spark.databricks.delta.deletionVectors.useMetadataRowIndex": "false"},
+            id="no_metadata_row_index"),
+        pytest.param(
+            {"spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "false"},
+            id="no_native_dv_pushdown"),
+        # The target scan must run on the GPU to produce physical row indexes.
+        pytest.param({"spark.rapids.sql.format.parquet.enabled": "false"},
+                     id="parquet_disabled"),
+        pytest.param({"spark.rapids.sql.format.parquet.read.enabled": "false"},
+                     id="parquet_read_disabled"),
+        pytest.param({"spark.rapids.sql.exec.FileSourceScanExec": "false"},
+                     id="file_scan_disabled"),
+        pytest.param({"spark.sql.legacy.parquet.nanosAsLong": "true"},
+                     id="legacy_nanos_as_long")])
+def test_delta_dml_deletion_vector_databricks_fallback(
+        spark_tmp_path, spark_tmp_table_factory, command, unsupported_conf):
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    source_table = spark_tmp_table_factory.get()
+    persistent_dv_confs = {
+        "DELETE": "spark.databricks.delta.delete.deletionVectors.persistent",
+        "UPDATE": "spark.databricks.delta.update.deletionVectors.persistent",
+        "MERGE": "spark.databricks.delta.merge.deletionVectors.persistent"
+    }
+    conf = copy_and_update(delta_writes_enabled_conf, {
+        "spark.rapids.sql.command.DeleteCommand": "true",
+        "spark.rapids.sql.command.DeleteCommandEdge": "true",
+        "spark.rapids.sql.command.UpdateCommand": "true",
+        "spark.rapids.sql.command.UpdateCommandEdge": "true",
+        "spark.rapids.sql.command.MergeIntoCommand": "true",
+        "spark.rapids.sql.command.MergeIntoCommandEdge": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true",
+        persistent_dv_confs[command]: "true",
+        **unsupported_conf})
+
+    def setup_tables(spark):
+        setup_delta_dest_tables(
+            spark, data_path,
+            lambda session: unary_op_df(
+                session, SetValuesGen(IntegerType(), range(20))),
+            use_cdf=False, enable_deletion_vectors=True)
+
+    def write_func(spark, path):
+        if command == "DELETE":
+            return spark.sql("DELETE FROM delta.`{}` WHERE a < 10".format(path)).collect()
+        if command == "UPDATE":
+            return spark.sql(
+                "UPDATE delta.`{}` SET a = a + 100 WHERE a < 10".format(path)).collect()
+        spark.createDataFrame([(value,) for value in range(10)], "a INT") \
+            .createOrReplaceTempView(source_table)
+        return spark.sql(
+            "MERGE INTO delta.`{}` AS t USING {} AS s ON t.a = s.a "
+            "WHEN MATCHED THEN DELETE".format(path, source_table)).collect()
+
+    with_cpu_session(setup_tables)
+    assert_gpu_fallback_write(
+        write_func, read_delta_path, data_path, "ExecutedCommandExec", conf=conf)
 
 
 @allow_non_gpu("ExecutedCommandExec,BroadcastHashJoinExec,ColumnarToRowExec,BroadcastExchangeExec,DataWritingCommandExec", delta_write_fallback_allow, *delta_meta_allow)
@@ -1344,6 +1928,232 @@ def test_delta_merge_cpu_command_increment_metric_db173(spark_tmp_path, spark_tm
                          merge_sql=merge_sql, check_func=checker)
 
 
+@allow_non_gpu("ExecutedCommandExec,BroadcastHashJoinExec,ColumnarToRowExec,BroadcastExchangeExec,DataWritingCommandExec", delta_write_fallback_allow, *delta_meta_allow)
+@delta_lake
+@ignore_order
+@inject_oom
+@allow_non_gpu_delta_write_if(True, reason="the command runs on the CPU by design; its jobs are planned by the plugin")
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="GPU ChecksumExpression coverage for Databricks 17.3+")
+def test_delta_merge_cpu_command_checksum_expression_db173(spark_tmp_path, spark_tmp_table_factory):
+    # A Parquet source is materialized by the Databricks merge command, which filters it with
+    # ChecksumExpression. The expression is always true and adds a checksum of the source rows to
+    # a metric, so the plugin must keep that Filter on the GPU and leave the merge result alone.
+    # ASSERT mode makes the merge fail if the checksums of the source computed by its jobs differ.
+    # Every checksum Filter is on the GPU here, so this compares GPU jobs with each other; the
+    # comparison with the CPU expression is in test_checksum_expression_metric_matches_cpu_db173.
+    # The workspace enables the feature on DBR, but the defaults are OFF and Photon only.
+    conf = copy_and_update(delta_merge_enabled_conf, _checksum_source_conf)
+    merge_sql = "MERGE INTO {dest_table} " \
+                "USING {src_table} " \
+                "ON {src_table}.a == {dest_table}.a " \
+                "WHEN MATCHED THEN " \
+                "  UPDATE SET {dest_table}.b = {src_table}.b"
+    src_path = spark_tmp_path + "/PARQUET_SRC"
+
+    def src_table_func(spark):
+        spark.createDataFrame([(i, i * 10) for i in range(2000)], "a INT, b INT") \
+            .write.mode("overwrite").parquet(src_path)
+        return spark.read.parquet(src_path)
+
+    def dest_table_func(spark):
+        return spark.createDataFrame([(i, -i) for i in range(1000, 3000)], "a INT, b INT").coalesce(1)
+
+    def checker(data_path, do_merge):
+        callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        callback.startCapture()
+        try:
+            assert_gpu_and_cpu_writes_are_equal_collect(
+                lambda spark, path: do_merge(spark, path), read_delta_path, data_path, conf=conf)
+            captured_plans = callback.getResultsWithTimeout(10000)
+        finally:
+            callback.endCapture()
+        _assert_checksum_filters_on_gpu([plan.toString() for plan in captured_plans])
+
+    delta_sql_merge_test(spark_tmp_path, spark_tmp_table_factory,
+                         use_cdf=False, enable_deletion_vectors=False,
+                         src_table_func=src_table_func, dest_table_func=dest_table_func,
+                         merge_sql=merge_sql, check_func=checker)
+
+
+_checksum_source_conf = {"spark.rapids.sql.command.MergeIntoCommand": "false",
+                         "spark.rapids.sql.command.MergeIntoCommandEdge": "false",
+                         "spark.databricks.delta.merge.checksumSource": "ASSERT",
+                         "spark.databricks.delta.merge.checksumSource.photonOnly": "false"}
+
+_checksum_source_gens = [
+    ('b', IntegerGen()), ('c', LongGen()), ('d', StringGen()), ('e', DecimalGen(12, 2)),
+    ('f', DoubleGen()), ('g', DateGen()), ('h', TimestampGen()), ('i', BooleanGen()),
+    ('j', ShortGen()), ('k', ByteGen()), ('l', FloatGen())]
+
+
+# A CPU Filter (not a GpuFilter) whose condition holds the CPU ChecksumExpression. Depending on the
+# Databricks version it renders as checksum( or checksum_expression(, and a GPU one is prefixed gpu_.
+_CPU_CHECKSUM_FILTER = re.compile(r"(?<![A-Za-z])Filter\b.*(?<![A-Za-z_])checksum(_expression)?\(")
+
+
+def _cpu_checksum_filter_lines(plan_strings):
+    # The captured plans also include the CPU run of the comparison, which has no GPU operator, so
+    # only the plans of the GPU run are searched.
+    return [line for s in plan_strings if "Gpu" in s for line in s.split("\n")
+            if _CPU_CHECKSUM_FILTER.search(line)]
+
+
+def _assert_checksum_filters_on_gpu(plan_strings):
+    # The merge filters its source with ChecksumExpression in more than one step, and every one
+    # of those filters must be on the GPU, or the row/columnar transitions around it come back.
+    gpu_plans = [s for s in plan_strings if "Gpu" in s]
+    all_plans = "\n".join(gpu_plans)
+    assert any("GpuFilter" in line and "gpu_checksum_expression" in line
+               for s in gpu_plans for line in s.split("\n")), \
+        "no GpuFilter with a GPU ChecksumExpression in the captured MERGE plans:\n" + all_plans
+    assert not _cpu_checksum_filter_lines(plan_strings), \
+        "a CPU Filter with ChecksumExpression is left in a GPU MERGE plan:\n" + all_plans
+
+
+@allow_non_gpu("ExecutedCommandExec,BroadcastHashJoinExec,ColumnarToRowExec,BroadcastExchangeExec,DataWritingCommandExec", delta_write_fallback_allow, *delta_meta_allow)
+@delta_lake
+@ignore_order
+@inject_oom
+@allow_non_gpu_delta_write_if(True, reason="the command runs on the CPU by design; its jobs are planned by the plugin")
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="GPU ChecksumExpression coverage for Databricks 17.3+")
+@pytest.mark.parametrize("batch_size_bytes", ["1g", "20000"], ids=["one_batch", "many_batches"])
+def test_delta_merge_cpu_command_checksum_expression_types_db173(
+        spark_tmp_path, spark_tmp_table_factory, batch_size_bytes):
+    # Nullable columns of many types are hashed by the checksum, and with tiny batches the metric
+    # is accumulated over many batches and restored after injected OOM retries. ASSERT mode makes
+    # the merge fail if the checksum of the source differs between the jobs that compute it.
+    conf = copy_and_update(delta_merge_enabled_conf, _checksum_source_conf,
+                           {"spark.rapids.sql.batchSizeBytes": batch_size_bytes})
+    merge_sql = "MERGE INTO {dest_table} " \
+                "USING {src_table} " \
+                "ON {src_table}.a == {dest_table}.a " \
+                "WHEN MATCHED THEN UPDATE SET * " \
+                "WHEN NOT MATCHED THEN INSERT *"
+    src_path = spark_tmp_path + "/PARQUET_SRC"
+
+    def with_key(spark, seed, first_key):
+        return gen_df(spark, _checksum_source_gens, length=3000, seed=seed, num_slices=1) \
+            .withColumn("a", f.monotonically_increasing_id().cast("int") + first_key) \
+            .select("a", *[name for name, _ in _checksum_source_gens])
+
+    def src_table_func(spark):
+        with_key(spark, 1, 0).write.mode("overwrite").parquet(src_path)
+        return spark.read.parquet(src_path)
+
+    def dest_table_func(spark):
+        return with_key(spark, 2, 1500).coalesce(1)
+
+    def checker(data_path, do_merge):
+        callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        callback.startCapture()
+        try:
+            assert_gpu_and_cpu_writes_are_equal_collect(
+                lambda spark, path: do_merge(spark, path), read_delta_path, data_path, conf=conf)
+            captured_plans = callback.getResultsWithTimeout(10000)
+        finally:
+            callback.endCapture()
+        _assert_checksum_filters_on_gpu([plan.toString() for plan in captured_plans])
+
+    delta_sql_merge_test(spark_tmp_path, spark_tmp_table_factory,
+                         use_cdf=False, enable_deletion_vectors=False,
+                         src_table_func=src_table_func, dest_table_func=dest_table_func,
+                         merge_sql=merge_sql, check_func=checker)
+
+
+@delta_lake
+@inject_oom
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="GPU ChecksumExpression coverage for Databricks 17.3+")
+@pytest.mark.parametrize("batch_size_bytes", ["1g", "20000"], ids=["one_batch", "many_batches"])
+@pytest.mark.parametrize("num_children", [1, 2, None],
+                         ids=["one_child", "two_children", "all_children"])
+def test_checksum_expression_metric_matches_cpu_db173(spark_tmp_path, batch_size_bytes,
+                                                      num_children):
+    # Evaluates one ChecksumExpression (same seed, same input) on the CPU and on the GPU and
+    # compares the value of the multiplication metric it accumulates, without going through a
+    # MERGE. With tiny batches the GPU multiplies the checksums of many batches into the metric.
+    # A single child has nothing to fold, so it is covered separately from several children.
+    data_path = spark_tmp_path + "/PARQUET_DATA"
+    with_cpu_session(lambda spark: gen_df(spark, _checksum_source_gens, length=3000, seed=3,
+                                          num_slices=1).write.parquet(data_path))
+
+    def checksum_metric(spark):
+        jvm = spark._jvm
+        df = spark.read.parquet(data_path)
+        attrs = df._jdf.queryExecution().analyzed().output()
+        children = jvm.scala.jdk.javaapi.CollectionConverters.asScala(
+            jvm.java.util.ArrayList([attrs.apply(i) for i in range(num_children or attrs.size())])).toSeq()
+        metric = jvm.org.apache.spark.sql.execution.metric.SQLLastAttemptMetrics \
+            .createMultiplicationMetric(spark.sparkContext._jsc.sc(), "checksum", False)
+        initial = metric.value()
+        expr = jvm.com.databricks.sql.transaction.tahoe.commands.merge.checksum \
+            .ChecksumExpression(children, metric, 20260101, False)
+        filtered = df._jdf.filter(jvm.org.apache.spark.sql.classic.ExpressionUtils.column(expr))
+        plan = filtered.queryExecution().executedPlan().toString()
+        # The expression is always true, so every row passes the filter.
+        assert filtered.count() == 3000
+        assert metric.value() != initial, "the checksum metric was not updated"
+        return metric.value(), plan
+
+    conf = {"spark.rapids.sql.batchSizeBytes": batch_size_bytes}
+    cpu_value, cpu_plan = with_cpu_session(checksum_metric, conf=conf)
+    gpu_value, gpu_plan = with_gpu_session(checksum_metric, conf=conf)
+    assert "gpu_checksum_expression" not in cpu_plan
+    assert "GpuFilter" in gpu_plan and "gpu_checksum_expression" in gpu_plan, gpu_plan
+    assert gpu_value == cpu_value
+
+
+@allow_non_gpu("ExecutedCommandExec,BroadcastHashJoinExec,ColumnarToRowExec,BroadcastExchangeExec,DataWritingCommandExec,RowToColumnarExec,ChecksumExpression", delta_write_fallback_allow, *delta_meta_allow)
+@delta_lake
+@ignore_order
+@allow_non_gpu_delta_write_if(True, reason="the command runs on the CPU by design; its jobs are planned by the plugin")
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="GPU ChecksumExpression coverage for Databricks 17.3+")
+def test_delta_merge_cpu_command_checksum_expression_disabled_db173(
+        spark_tmp_path, spark_tmp_table_factory):
+    # With the expression rule disabled the checksum filter stays on the CPU, and the merge, which
+    # verifies the checksums in ASSERT mode, must still succeed and match the CPU result.
+    conf = copy_and_update(delta_merge_enabled_conf, _checksum_source_conf,
+                           {"spark.rapids.sql.expression.ChecksumExpression": "false"})
+    merge_sql = "MERGE INTO {dest_table} " \
+                "USING {src_table} " \
+                "ON {src_table}.a == {dest_table}.a " \
+                "WHEN MATCHED THEN UPDATE SET {dest_table}.b = {src_table}.b"
+    src_path = spark_tmp_path + "/PARQUET_SRC"
+
+    def src_table_func(spark):
+        spark.createDataFrame([(i, i * 10) for i in range(2000)], "a INT, b INT") \
+            .write.mode("overwrite").parquet(src_path)
+        return spark.read.parquet(src_path)
+
+    def dest_table_func(spark):
+        return spark.createDataFrame([(i, -i) for i in range(1000, 3000)], "a INT, b INT").coalesce(1)
+
+    def checker(data_path, do_merge):
+        callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        callback.startCapture()
+        try:
+            assert_gpu_and_cpu_writes_are_equal_collect(
+                lambda spark, path: do_merge(spark, path), read_delta_path, data_path, conf=conf)
+            captured_plans = callback.getResultsWithTimeout(10000)
+        finally:
+            callback.endCapture()
+        plan_strings = [plan.toString() for plan in captured_plans]
+        assert not any("gpu_checksum_expression" in s for s in plan_strings), \
+            "the GPU ChecksumExpression ran although its rule is disabled"
+        # The negative check of the GPU tests looks for this CPU Filter, so it must be found
+        # here, or that check would pass on any plan.
+        assert _cpu_checksum_filter_lines(plan_strings), \
+            "no CPU Filter with ChecksumExpression in the GPU plans:\n" + "\n".join(plan_strings)
+
+    delta_sql_merge_test(spark_tmp_path, spark_tmp_table_factory,
+                         use_cdf=False, enable_deletion_vectors=False,
+                         src_table_func=src_table_func, dest_table_func=dest_table_func,
+                         merge_sql=merge_sql, check_func=checker)
+
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
@@ -1397,7 +2207,8 @@ def test_delta_merge_schema_evolution_db173_smoke(spark_tmp_path, spark_tmp_tabl
 @ignore_order
 @pytest.mark.skipif(not is_databricks173_or_later(),
                     reason="NOT MATCHED BY SOURCE is supported on the GPU with Databricks 17.3+")
-def test_delta_merge_not_matched_by_source_schema_evolution_db173(spark_tmp_path, spark_tmp_table_factory):
+@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+def test_delta_merge_not_matched_by_source_schema_evolution_db173(spark_tmp_path, spark_tmp_table_factory, use_cdf):
     # Schema evolution adds a source column to the target. Target-only rows go through the
     # NOT MATCHED BY SOURCE clause and get NULL in the new column, like the copied rows do.
     data_path = spark_tmp_path + "/DELTA_DATA"
@@ -1412,7 +2223,7 @@ def test_delta_merge_not_matched_by_source_schema_evolution_db173(spark_tmp_path
 
     def setup_tables(spark):
         setup_delta_dest_tables(spark, data_path, dest_table_func,
-                                use_cdf=False, enable_deletion_vectors=False)
+                                use_cdf=use_cdf, enable_deletion_vectors=False)
         src_table_func(spark).createOrReplaceTempView(src_table)
 
     def do_merge(spark, path):
@@ -1436,6 +2247,159 @@ def test_delta_merge_not_matched_by_source_schema_evolution_db173(spark_tmp_path
                                  .select("a", "b", "c").collect()),
             conf=delta_merge_enabled_conf)
         assert expected == actual, f"{run}: expected {expected}, got {actual}"
+    if use_cdf:
+        _assert_cdf_rows_equal(data_path)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Schema evolution MERGE processor typing is checked on Databricks 17.3+")
+@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+def test_delta_merge_partial_update_schema_evolution_db173(spark_tmp_path, spark_tmp_table_factory,
+                                                           use_cdf):
+    # The INSERT clause adds a source column to the target. The UPDATE clauses set only an
+    # existing column, so the new column in their output has to be typed like the one in the
+    # insert output for the GPU processor to concatenate them.
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    src_table = spark_tmp_table_factory.get()
+
+    def src_table_func(spark):
+        return spark.createDataFrame([(1, "updated", "new-col"), (3, "inserted", "brand-new")],
+                                     "a INT, b STRING, c STRING")
+
+    def dest_table_func(spark):
+        return spark.createDataFrame([(1, "old"), (2, "keep"), (4, "stale")], "a INT, b STRING")
+
+    def setup_tables(spark):
+        setup_delta_dest_tables(spark, data_path, dest_table_func,
+                                use_cdf=use_cdf, enable_deletion_vectors=False)
+        src_table_func(spark).createOrReplaceTempView(src_table)
+
+    def do_merge(spark, path):
+        src_table_func(spark).createOrReplaceTempView(src_table)
+        return spark.sql(
+            "MERGE WITH SCHEMA EVOLUTION INTO delta.`{path}` AS dest USING {src_table} AS src "
+            "ON dest.a = src.a "
+            "WHEN MATCHED THEN UPDATE SET dest.b = concat(src.b, '-matched') "
+            "WHEN NOT MATCHED THEN INSERT * "
+            .format(path=path, src_table=src_table)).collect()
+
+    with_cpu_session(setup_tables)
+    _assert_gpu_merge_processor(do_merge, data_path, delta_merge_no_cpu_bridge_conf)
+    expected = [(1, "updated-matched", None), (2, "keep", None), (3, "inserted", "brand-new"),
+                (4, "stale", None)]
+    for run in ["CPU", "GPU"]:
+        actual = with_cpu_session(
+            lambda spark: sorted(tuple(row) for row in
+                                 read_delta_path(spark, data_path + "/" + run)
+                                 .select("a", "b", "c").collect()),
+            conf=delta_merge_enabled_conf)
+        assert expected == actual, f"{run}: expected {expected}, got {actual}"
+    if use_cdf:
+        _assert_cdf_rows_equal(data_path)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Schema evolution MERGE processor typing is checked on Databricks 17.3+")
+@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+def test_delta_merge_partial_struct_update_schema_evolution_db173(spark_tmp_path,
+                                                                  spark_tmp_table_factory,
+                                                                  use_cdf):
+    # The INSERT clause adds the nested field s.y to the target. The UPDATE clause sets only
+    # s.x, so the new nested field in its output has to be typed like the one in the insert
+    # output for the GPU processor to concatenate them.
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    src_table = spark_tmp_table_factory.get()
+
+    def src_table_func(spark):
+        return spark.createDataFrame([(1, (10, "y1")), (3, (30, "y3"))],
+                                     "a INT, s STRUCT<x: INT, y: STRING>")
+
+    def dest_table_func(spark):
+        return spark.createDataFrame([(1, (1,)), (2, (2,)), (4, (4,))], "a INT, s STRUCT<x: INT>")
+
+    def setup_tables(spark):
+        setup_delta_dest_tables(spark, data_path, dest_table_func,
+                                use_cdf=use_cdf, enable_deletion_vectors=False)
+        src_table_func(spark).createOrReplaceTempView(src_table)
+
+    def do_merge(spark, path):
+        src_table_func(spark).createOrReplaceTempView(src_table)
+        return spark.sql(
+            "MERGE WITH SCHEMA EVOLUTION INTO delta.`{path}` AS dest USING {src_table} AS src "
+            "ON dest.a = src.a "
+            "WHEN MATCHED THEN UPDATE SET dest.s.x = src.s.x "
+            "WHEN NOT MATCHED THEN INSERT * "
+            .format(path=path, src_table=src_table)).collect()
+
+    with_cpu_session(setup_tables)
+    _assert_gpu_merge_processor(do_merge, data_path, delta_merge_no_cpu_bridge_conf)
+    expected = [(1, 10, None), (2, 2, None), (3, 30, "y3"), (4, 4, None)]
+    for run in ["CPU", "GPU"]:
+        actual = with_cpu_session(
+            lambda spark: sorted(tuple(row) for row in
+                                 read_delta_path(spark, data_path + "/" + run)
+                                 .select("a", "s.x", "s.y").collect()),
+            conf=delta_merge_enabled_conf)
+        assert expected == actual, f"{run}: expected {expected}, got {actual}"
+    if use_cdf:
+        _assert_cdf_rows_equal(data_path, columns=("a", "s.x", "s.y"))
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Schema evolution MERGE processor typing is checked on Databricks 17.3+")
+@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+def test_delta_merge_nondeterministic_struct_update_schema_evolution_db173(spark_tmp_path,
+                                                                           spark_tmp_table_factory,
+                                                                           use_cdf):
+    # Same shape as the partial struct update, but the updated nested value is non-deterministic.
+    # That value is evaluated in a projection ahead of the clause output, so the new nested
+    # field s.y has to be typed before that evaluation. rand(7) < 2 is always true, which keeps
+    # the expected values deterministic.
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    src_table = spark_tmp_table_factory.get()
+
+    def src_table_func(spark):
+        return spark.createDataFrame([(1, (10, "y1")), (3, (30, "y3"))],
+                                     "a INT, s STRUCT<x: INT, y: STRING>")
+
+    def dest_table_func(spark):
+        return spark.createDataFrame([(1, (1,)), (2, (2,)), (4, (4,))], "a INT, s STRUCT<x: INT>")
+
+    def setup_tables(spark):
+        setup_delta_dest_tables(spark, data_path, dest_table_func,
+                                use_cdf=use_cdf, enable_deletion_vectors=False)
+        src_table_func(spark).createOrReplaceTempView(src_table)
+
+    def do_merge(spark, path):
+        src_table_func(spark).createOrReplaceTempView(src_table)
+        return spark.sql(
+            "MERGE WITH SCHEMA EVOLUTION INTO delta.`{path}` AS dest USING {src_table} AS src "
+            "ON dest.a = src.a "
+            "WHEN MATCHED THEN UPDATE SET dest.s.x = src.s.x + CAST(rand(7) < 2 AS INT) "
+            "WHEN NOT MATCHED THEN INSERT * "
+            .format(path=path, src_table=src_table)).collect()
+
+    with_cpu_session(setup_tables)
+    _assert_gpu_merge_processor(do_merge, data_path, delta_merge_no_cpu_bridge_conf)
+    expected = [(1, 11, None), (2, 2, None), (3, 30, "y3"), (4, 4, None)]
+    for run in ["CPU", "GPU"]:
+        actual = with_cpu_session(
+            lambda spark: sorted(tuple(row) for row in
+                                 read_delta_path(spark, data_path + "/" + run)
+                                 .select("a", "s.x", "s.y").collect()),
+            conf=delta_merge_enabled_conf)
+        assert expected == actual, f"{run}: expected {expected}, got {actual}"
+    if use_cdf:
+        _assert_cdf_rows_equal(data_path, columns=("a", "s.x", "s.y"))
 
 
 @allow_non_gpu("ColumnarToRowExec", *delta_meta_allow)
@@ -1493,6 +2457,33 @@ def test_delta_merge_preserves_row_tracking_db173(spark_tmp_path):
     assert data["CPU"] == data["GPU"], "CPU {} vs GPU {}".format(data["CPU"], data["GPU"])
 
 
+@allow_non_gpu("ColumnarToRowExec", delta_write_fallback_allow, *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV command acceleration requires DBR 17.3+")
+def test_delta_merge_persistent_dv_row_tracking_fallback(spark_tmp_path):
+    """MERGE with persistent DVs on a row-tracked table is not accelerated, like UPDATE."""
+    conf = copy_and_update(delta_merge_enabled_conf, delta_row_tracking_dml_conf, {
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true"})
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    with_cpu_session(lambda spark: setup_delta_row_tracking_dest_tables(
+        spark, data_path, row_tracking_dml_test_df, enable_deletion_vectors=True), conf=conf)
+
+    def merge(spark, path):
+        spark.sql(
+            f"MERGE INTO delta.`{path}` t "
+            "USING (SELECT * FROM VALUES (2, 'B', 'y'), (9, 'I', 'y') AS s(a, b, c)) s "
+            "ON t.a = s.a "
+            "WHEN MATCHED THEN UPDATE SET t.c = s.c "
+            "WHEN NOT MATCHED THEN INSERT *").collect()
+
+    assert_gpu_fallback_write(
+        merge, read_delta_path, data_path, delta_write_fallback_check, conf)
+
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
@@ -1510,8 +2501,7 @@ def test_delta_merge_preserves_row_tracking_db173(spark_tmp_path):
     " WHEN NOT MATCHED AND s.b > 'b' AND s.b < 'f' THEN INSERT *" \
     " WHEN NOT MATCHED AND s.b > 'f' AND s.b < 'z' THEN INSERT (b) VALUES ('not here')" ], ids=idfn)
 @pytest.mark.parametrize("num_slices", num_slices_to_test, ids=idfn)
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", merge_deletion_vector_values(), ids=idfn)
 def test_delta_merge_upsert_with_condition(spark_tmp_path, spark_tmp_table_factory, use_cdf, merge_sql, num_slices,
                                            enable_deletion_vector):
     do_test_delta_merge_upsert_with_condition(spark_tmp_path, spark_tmp_table_factory, use_cdf, enable_deletion_vector,
@@ -1524,8 +2514,7 @@ def test_delta_merge_upsert_with_condition(spark_tmp_path, spark_tmp_table_facto
 @pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
 @pytest.mark.parametrize("use_cdf", [True, False], ids=idfn)
 @pytest.mark.parametrize("num_slices", num_slices_to_test, ids=idfn)
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", merge_deletion_vector_values(), ids=idfn)
 def test_delta_merge_upsert_with_unmatchable_match_condition(spark_tmp_path, spark_tmp_table_factory, use_cdf,
                                                              num_slices, enable_deletion_vector):
     do_test_delta_merge_upsert_with_unmatchable_match_condition(spark_tmp_path,
@@ -1539,8 +2528,7 @@ def test_delta_merge_upsert_with_unmatchable_match_condition(spark_tmp_path, spa
 @ignore_order
 @pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
 @pytest.mark.parametrize("use_cdf", [True, False], ids=idfn)
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", merge_deletion_vector_values(), ids=idfn)
 def test_delta_merge_update_with_aggregation(spark_tmp_path, spark_tmp_table_factory, use_cdf, enable_deletion_vector):
     do_test_delta_merge_update_with_aggregation(spark_tmp_path, spark_tmp_table_factory, use_cdf, enable_deletion_vector,
                                                 delta_merge_enabled_conf)
@@ -1552,8 +2540,7 @@ def test_delta_merge_update_with_aggregation(spark_tmp_path, spark_tmp_table_fac
 @pytest.mark.xfail(not is_databricks_runtime() and is_before_spark_353(), reason="https://github.com/NVIDIA/spark-rapids/issues/7573")
 @pytest.mark.parametrize("use_cdf", [True, False], ids=idfn)
 @pytest.mark.parametrize("num_slices", num_slices_to_test, ids=idfn)
-@pytest.mark.parametrize("enable_deletion_vector", dml_deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vector", merge_deletion_vector_values(), ids=idfn)
 def test_delta_merge_dataframe_api(spark_tmp_path, use_cdf, num_slices, enable_deletion_vector):
     from delta.tables import DeltaTable
     data_path = spark_tmp_path + "/DELTA_DATA"
@@ -1568,10 +2555,42 @@ def test_delta_merge_dataframe_api(spark_tmp_path, use_cdf, num_slices, enable_d
             .whenNotMatchedInsertAll() \
             .execute()
     read_func = read_delta_path_with_cdf if use_cdf else read_delta_path
-    assert_gpu_and_cpu_writes_are_equal_collect(do_merge, read_func, data_path, conf=delta_merge_enabled_conf)
+    expected_command = ("GpuMergeIntoCommand"
+                        if is_oss_delta_lake_40_to_43() and enable_deletion_vector else None)
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_merge, read_func, data_path, conf=delta_merge_enabled_conf,
+        expected_command=expected_command)
     # Non-deterministic input for each task means we can only reliably compare record counts when using only one task
     if num_slices == 1:
         with_cpu_session(lambda spark: assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path))
+
+
+# MERGE adds input_file_name() itself. The internal conf lowers the string cap so the scan has to
+# slice the one big file batch, which would otherwise need over 2 GiB of string data.
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(is_before_spark_320(), reason="Delta Lake writes are not supported before Spark 3.2.x")
+@pytest.mark.skipif(not is_databricks_runtime() and is_before_spark_353(),
+                    reason="MERGE does not run on the GPU for OSS Delta before Spark 3.5.3, "
+                           "https://github.com/NVIDIA/spark-rapids/issues/7573")
+def test_delta_merge_input_file_name_sliced_large_batch(spark_tmp_path):
+    from delta.tables import DeltaTable
+    num_rows = 200000
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    dest_table_func = lambda spark: spark.range(num_rows).selectExpr(
+        "cast(id as int) as a", "cast(id as string) as b").coalesce(1)
+    with_cpu_session(lambda spark: setup_delta_dest_tables(spark, data_path, dest_table_func, False, False))
+    def do_merge(spark, path):
+        src_df = spark.range(0, num_rows + 100, 1000).selectExpr(
+            "cast(id as int) as a", "'merged' as b")
+        DeltaTable.forPath(spark, path).alias("dest").merge(src_df.alias("src"), "dest.a == src.a") \
+            .whenMatchedUpdateAll() \
+            .whenNotMatchedInsertAll() \
+            .execute()
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.rapids.sql.test.inputFileName.maxStringBytes": str((1 << 20) + 6000000)})
+    assert_gpu_and_cpu_writes_are_equal_collect(do_merge, read_delta_path, data_path, conf=conf)
 
 
 @allow_non_gpu(*delta_meta_allow)
@@ -1630,11 +2649,17 @@ def test_delta_merge_dv_internal_file_path_name_collisions(
         merge_sql=merge_sql, compare_logs=True, conf=delta_merge_enabled_conf)
 
 
-@allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
+@allow_non_gpu("ExecutedCommandExec,BroadcastHashJoinExec,ColumnarToRowExec,"
+               "BroadcastExchangeExec,DataWritingCommandExec",
+               delta_write_fallback_allow, *delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(is_databricks_runtime() or is_before_spark_353(),
-                    reason="OSS persistent-DV DML requires Delta 3.3+")
+@allow_non_gpu_delta_write_if(
+    True, reason="the persistent-DV name collision falls back by design")
+@pytest.mark.skipif(
+    not (is_databricks173_or_later() or
+         (not is_databricks_runtime() and not is_before_spark_353())),
+    reason="Persistent-DV DML requires DBR 17.3+ or OSS Delta 3.3+")
 @pytest.mark.parametrize("command", ["DELETE", "UPDATE", "MERGE"])
 @pytest.mark.parametrize("use_persistent_dv", [True, False], ids=idfn)
 def test_delta_dml_dv_internal_row_index_column_handling(
@@ -1653,6 +2678,8 @@ def test_delta_dml_dv_internal_row_index_column_handling(
         "spark.rapids.sql.command.UpdateCommandEdge": "true",
         "spark.rapids.sql.command.MergeIntoCommand": "true",
         "spark.rapids.sql.command.MergeIntoCommandEdge": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true",
         persistent_dv_confs[command]: str(use_persistent_dv).lower()})
 
     def dest_table_func(spark):
@@ -1697,7 +2724,7 @@ def test_delta_dml_dv_internal_row_index_column_handling(
             lambda spark: read_delta_path(spark, data_path + "/CPU").collect(), conf=conf)
         gpu_data = with_cpu_session(
             lambda spark: read_delta_path(spark, data_path + "/GPU").collect(), conf=conf)
-        assert_equal(cpu_data, gpu_data)
+        assert_equal_with_local_sort(cpu_data, gpu_data)
 
 
 @allow_non_gpu(*delta_meta_allow)
@@ -1751,8 +2778,54 @@ def test_delta_dv_read_user_internal_row_index_column(
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(is_databricks_runtime() or is_before_spark_353(),
-                    reason="OSS persistent-DV MERGE requires Delta 3.3+")
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="The native row-index name is specific to DBR 17.3+")
+def test_delta_dv_read_user_native_row_index_name(spark_tmp_path):
+    path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(delta_writes_enabled_conf, {
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true"})
+
+    def setup(spark):
+        spark.createDataFrame(
+            [(101, 1), (202, 2), (303, 3)],
+            "`_tmp_metadata_row_index` LONG, k INT").coalesce(1) \
+            .write.format("delta").option("delta.enableDeletionVectors", "true").save(path)
+        spark.sql(f"DELETE FROM delta.`{path}` WHERE k = 2").collect()
+        assert spark.read.json(path + "/_delta_log/*.json") \
+            .where("add.deletionVector IS NOT NULL").count() > 0
+
+    with_cpu_session(setup, conf=conf)
+
+    def read_table(spark):
+        return spark.read.format("delta").load(path).select("_tmp_metadata_row_index", "k")
+
+    # DBR's CPU Delta scan uses this name for its synthetic row index, so compare the
+    # GPU scan with the known surviving rows from the fixture instead.
+    expected = [(101, 1), (303, 3)]
+
+    def read_gpu(spark):
+        df = read_table(spark).orderBy("k")
+        rows = df.collect()
+        spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback.assertContains(
+            df._jdf, "GpuFileSourceScanExec")
+        return rows
+
+    actual = with_gpu_session(read_gpu, conf=conf)
+    assert [(row[0], row[1]) for row in actual] == expected
+
+
+@allow_non_gpu_conditional(
+    is_oss_delta_lake_40_to_43(),
+    "BroadcastHashJoinExec", "BroadcastExchangeExec")
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(
+    not (is_databricks173_or_later() or
+         (not is_databricks_runtime() and not is_before_spark_353())),
+    reason="Persistent-DV MERGE requires DBR 17.3+ or OSS Delta 3.3+")
 def test_delta_merge_dv_many_touched_files(spark_tmp_path, spark_tmp_table_factory):
     def src_table_func(spark):
         return spark.range(0, 640, 10).selectExpr("CAST(id AS INT) AS k", "CAST(-1 AS INT) AS v")
@@ -1767,14 +2840,20 @@ def test_delta_merge_dv_many_touched_files(spark_tmp_path, spark_tmp_table_facto
         spark_tmp_path, spark_tmp_table_factory,
         use_cdf=False, enable_deletion_vectors=True,
         src_table_func=src_table_func, dest_table_func=dest_table_func,
-        merge_sql=merge_sql, compare_logs=False, conf=delta_merge_enabled_conf)
+        merge_sql=merge_sql, compare_logs=False,
+        conf=copy_and_update(delta_merge_enabled_conf, {
+            "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+            "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+            "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true"}))
 
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(is_databricks_runtime() or not is_oss_delta_lake_41_or_42(),
-                    reason="OSS NOT MATCHED BY SOURCE requires Delta 4.1+")
+@pytest.mark.skipif(
+    not (is_databricks173_or_later() or
+         (not is_databricks_runtime() and is_oss_delta_lake_41_to_43())),
+    reason="NOT MATCHED BY SOURCE with persistent DVs requires DBR 17.3+ or OSS Delta 4.1+")
 def test_delta_merge_not_matched_by_source_with_dv(spark_tmp_path, spark_tmp_table_factory):
     def src_table_func(spark):
         return spark.createDataFrame([(1, 100)], "k INT, v INT")
@@ -1790,4 +2869,429 @@ def test_delta_merge_not_matched_by_source_with_dv(spark_tmp_path, spark_tmp_tab
         spark_tmp_path, spark_tmp_table_factory,
         use_cdf=False, enable_deletion_vectors=True,
         src_table_func=src_table_func, dest_table_func=dest_table_func,
-        merge_sql=merge_sql, compare_logs=True, conf=delta_merge_enabled_conf)
+        merge_sql=merge_sql, compare_logs=not is_databricks_runtime(),
+        conf=copy_and_update(delta_merge_enabled_conf, {
+            "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+            "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+            "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true"}))
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires DBR 17.3+")
+def test_delta_merge_dv_null_safe_unmatched_target(spark_tmp_path, spark_tmp_table_factory):
+    merge_sql = "MERGE INTO {dest_table} AS target USING {src_table} AS source " \
+                "ON target.k <=> source.k " \
+                "WHEN MATCHED THEN UPDATE SET target.v = source.v " \
+                "WHEN NOT MATCHED BY SOURCE AND target.k = 2 THEN DELETE"
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=False, enable_deletion_vectors=True,
+        src_table_func=lambda spark: spark.createDataFrame([(1, 100)], "k INT, v INT"),
+        dest_table_func=lambda spark: spark.createDataFrame(
+            [(None, 10), (1, 20), (2, 30)], "k INT, v INT").coalesce(1),
+        merge_sql=merge_sql, compare_logs=False,
+        conf=copy_and_update(delta_merge_enabled_conf, {
+            "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+            "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+            "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true"}))
+
+    def gpu_dv_count(spark):
+        path = spark_tmp_path + "/DELTA_DATA/GPU"
+        row = spark.sql(f"DESCRIBE HISTORY delta.`{path}`") \
+            .where("operation = 'MERGE'").orderBy("version", ascending=False).first()
+        return int(row["operationMetrics"].get("numTargetDeletionVectorsAdded", 0))
+
+    assert with_cpu_session(gpu_dv_count, conf=delta_merge_enabled_conf) > 0
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires DBR 17.3+")
+def test_delta_merge_dv_null_safe_unmatched_source_ansi(
+        spark_tmp_path, spark_tmp_table_factory):
+    # The source-only NULL key must take the INSERT branch. Rechecking the null-safe ON condition
+    # against its null-filled target would otherwise evaluate the matched clause's 1 / 0.
+    merge_sql = "MERGE INTO {dest_table} AS target USING {src_table} AS source " \
+                "ON target.k <=> source.k " \
+                "WHEN MATCHED AND 1 / source.v > 0 THEN UPDATE SET target.v = source.v " \
+                "WHEN NOT MATCHED THEN INSERT (k, v) VALUES (source.k, source.v) " \
+                "WHEN NOT MATCHED BY SOURCE AND target.k = 99 THEN DELETE"
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.sql.ansi.enabled": "true",
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true"})
+    path = spark_tmp_path + "/DELTA_DATA/GPU"
+    with_cpu_session(lambda spark: setup_delta_dest_table(
+        spark, path,
+        lambda session: session.createDataFrame(
+            [(1, 10), (2, 20)], "k INT, v INT").coalesce(1),
+        use_cdf=False, enable_deletion_vectors=True), conf=conf)
+
+    def merge(spark):
+        source_table = spark_tmp_table_factory.get()
+        spark.createDataFrame([(1, 1), (None, 0)], "k INT, v INT") \
+            .createOrReplaceTempView(source_table)
+        return spark.sql(merge_sql.format(
+            dest_table=f"delta.`{path}`", src_table=source_table)).collect()
+
+    assert_rapids_delta_write(merge, conf=conf, expected_command="GpuMergeIntoCommand")
+
+    def gpu_result(spark):
+        rows = [(row["k"], row["v"]) for row in read_delta_path(spark, path).collect()]
+        history = spark.sql(f"DESCRIBE HISTORY delta.`{path}`") \
+            .where("operation = 'MERGE'").orderBy("version", ascending=False).first()
+        return rows, int(history["operationMetrics"].get(
+            "numTargetDeletionVectorsAdded", 0))
+
+    rows, dv_count = with_cpu_session(gpu_result, conf=conf)
+    assert sorted(rows, key=lambda row: (row[0] is None, row[0] or 0)) == [
+        (1, 1), (2, 20), (None, 0)]
+    assert dv_count > 0
+
+
+@allow_non_gpu("BroadcastHashJoinExec", "BroadcastExchangeExec",
+               *delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(is_databricks_runtime() or not is_oss_delta_lake_42_or_43(),
+                    reason="Exercise the shared DV implementation with Delta 4.2 and 4.3")
+@pytest.mark.parametrize("command", ["DELETE", "UPDATE", "MERGE"])
+@pytest.mark.parametrize("use_metadata_row_index", [True, False], ids=idfn)
+@pytest.mark.parametrize("existing_dv", [True, False], ids=idfn)
+def test_delta_dv_dml_operation_logging(
+        spark_tmp_path, command, use_metadata_row_index, existing_dv):
+    """Check DML logging and physical row positions with fresh or existing DVs.
+
+    command selects DELETE, UPDATE, or MERGE. use_metadata_row_index exercises both
+    Delta row-index settings; the GPU helper supplies explicit physical indexes in either
+    case. existing_dv seeds a CPU DELETE so subsequent DML must preserve an existing DV.
+    """
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.rapids.sql.command.DeleteCommand": "true",
+        "spark.rapids.sql.command.UpdateCommand": "true",
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.update.deletionVectors.persistent": "true",
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex":
+            str(use_metadata_row_index).lower()})
+
+    def setup_tables(spark):
+        for mode in ["CPU", "GPU"]:
+            path = spark_tmp_path + "/" + mode
+            spark.range(1000).selectExpr("id", "CAST(id AS STRING) AS payload") \
+                .repartition(2).write.format("delta") \
+                .option("delta.enableDeletionVectors", "true").save(path)
+            if existing_dv:
+                spark.sql(f"DELETE FROM delta.`{path}` WHERE id % 10 = 1").collect()
+                metrics = spark.sql(f"DESCRIBE HISTORY delta.`{path}` LIMIT 1").first() \
+                    .operationMetrics
+                assert int(metrics["numDeletionVectorsAdded"]) > 0
+
+    with_cpu_session(setup_tables, conf=conf)
+
+    def run_command(spark, path):
+        statements = {
+            "DELETE": f"DELETE FROM delta.`{path}` WHERE id % 10 = 0",
+            "UPDATE": f"UPDATE delta.`{path}` SET payload = 'updated' WHERE id % 10 = 0",
+            "MERGE": f"MERGE INTO delta.`{path}` AS t "
+                "USING (SELECT id FROM range(1000) WHERE id % 10 = 0) AS s "
+                "ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.payload = 'updated'"}
+        return spark.sql(statements[command]).collect()
+
+    expected_command = {"DELETE": "GpuDeleteCommand", "UPDATE": "GpuUpdateCommand",
+                        "MERGE": "GpuMergeIntoCommand43x" if is_supported_oss_delta_lake_43()
+                            else "GpuMergeIntoCommand42x"}[command]
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        run_command, lambda spark, path: read_delta_path(spark, path).orderBy("id"),
+        spark_tmp_path, conf=conf, expected_command=expected_command,
+        required_gpu_classes=["GpuFileSourceScanExec"])
+
+    expected = [(i, "updated" if command != "DELETE" and i % 10 == 0 else str(i))
+                for i in range(1000)
+                if not (existing_dv and i % 10 == 1) and not (command == "DELETE" and i % 10 == 0)]
+
+    def check_tables(spark):
+        for mode in ["CPU", "GPU"]:
+            path = spark_tmp_path + "/" + mode
+            actual = spark.read.format("delta").load(path).orderBy("id").collect()
+            assert [(row.id, row.payload) for row in actual] == expected
+            metrics = spark.sql(f"DESCRIBE HISTORY delta.`{path}` LIMIT 1").first() \
+                .operationMetrics
+            prefix = "numTargetDeletionVectors" if command == "MERGE" else "numDeletionVectors"
+            assert sum(int(metrics.get(prefix + suffix, 0)) for suffix in ["Added", "Updated"]) > 0
+
+    with_cpu_session(check_tables, conf=conf)
+
+
+@allow_non_gpu("BroadcastHashJoinExec", "BroadcastExchangeExec",
+               *delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(
+    not (is_databricks173_or_later() or (not is_databricks_runtime() and is_oss_delta_lake_42_or_43())),
+    reason="Exercise Delta 4.2 and 4.3 and DBR 17.3 DV MERGE compatibility")
+@pytest.mark.parametrize("use_cdf", [True, False], ids=idfn)
+@pytest.mark.parametrize("persistent_dv", [True, False], ids=idfn)
+@pytest.mark.parametrize("merge_case", [
+    "mixed", "not_matched_by_source", "duplicate_delete", "no_match", "full_delete"])
+def test_delta_merge_dv_clauses(spark_tmp_path, use_cdf, persistent_dv, merge_case):
+    """Compare MERGE clause behavior on a target that already contains DVs.
+
+    use_cdf enables change data feed and checks the emitted change rows. persistent_dv
+    selects DV writes versus rewriting files while still reading the target's existing DVs.
+    merge_case covers mixed DELETE/UPDATE/INSERT clauses, NOT MATCHED BY SOURCE deletes,
+    duplicate source rows for an unconditional DELETE, a no-op, or removal of every row.
+    """
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent_dv).lower(),
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true"})
+
+    def setup_tables(spark):
+        for mode in ["CPU", "GPU"]:
+            path = spark_tmp_path + "/" + mode
+            spark.range(20).selectExpr("id", "CAST(id AS STRING) AS payload") \
+                .repartition(2).write.format("delta") \
+                .option("delta.enableDeletionVectors", "true") \
+                .option("delta.enableChangeDataFeed", str(use_cdf).lower()).save(path)
+            spark.sql(f"DELETE FROM delta.`{path}` WHERE id = 19").collect()
+            metrics = spark.sql(f"DESCRIBE HISTORY delta.`{path}` LIMIT 1").first().operationMetrics
+            assert int(metrics["numDeletionVectorsAdded"]) > 0
+
+    with_cpu_session(setup_tables, conf=conf)
+    source_and_clauses = {
+        "mixed": ("SELECT * FROM VALUES (0L), (1L), (20L) AS source(id)",
+            "WHEN MATCHED AND t.id = 0 THEN DELETE "
+            "WHEN MATCHED THEN UPDATE SET t.payload = 'updated' "
+            "WHEN NOT MATCHED THEN INSERT (id, payload) VALUES (s.id, 'inserted')"),
+        "not_matched_by_source": ("SELECT * FROM VALUES (0L), (1L) AS source(id)",
+            "WHEN MATCHED THEN UPDATE SET t.payload = 'updated' "
+            "WHEN NOT MATCHED BY SOURCE AND t.id >= 10 THEN DELETE"),
+        "duplicate_delete": ("SELECT * FROM VALUES (0L), (0L) AS source(id)",
+            "WHEN MATCHED THEN DELETE"),
+        "no_match": ("SELECT 30L AS id", "WHEN MATCHED THEN UPDATE SET t.payload = 'updated'"),
+        "full_delete": ("SELECT id FROM range(20)", "WHEN MATCHED THEN DELETE")}
+    source_sql, clauses = source_and_clauses[merge_case]
+
+    affected = {"mixed": 3, "not_matched_by_source": 11, "duplicate_delete": 1,
+                "no_match": 0, "full_delete": 19}
+
+    def do_merge(spark, path):
+        result = spark.sql(f"MERGE INTO delta.`{path}` AS t USING ({source_sql}) AS s "
+                           f"ON t.id = s.id {clauses}").collect()
+        assert result[0][0] == affected[merge_case]
+        return result
+
+    if is_databricks_runtime():
+        expected_command = "GpuMergeIntoCommand"
+    else:
+        expected_command = "GpuMergeIntoCommand43x" if is_supported_oss_delta_lake_43() \
+            else "GpuMergeIntoCommand42x"
+    # Mixed clauses always write data, so also exercise the helper's default write check.
+    # Other cases include no-ops and full-file deletion without replacement Parquet data.
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_merge, lambda spark, path: read_delta_path(spark, path).orderBy("id"),
+        spark_tmp_path, conf=conf, expected_command=expected_command,
+        required_gpu_classes=None if merge_case == "mixed" else [])
+
+    expected = {i: str(i) for i in range(19)}
+    if merge_case == "mixed":
+        del expected[0]
+        expected.update({1: "updated", 20: "inserted"})
+    elif merge_case == "not_matched_by_source":
+        expected = {i: "updated" if i < 2 else str(i) for i in range(10)}
+    elif merge_case == "duplicate_delete":
+        del expected[0]
+    elif merge_case == "full_delete":
+        expected.clear()
+    def check_tables(spark):
+        cdf_results = []
+        dv_counts = {}
+        for mode in ["CPU", "GPU"]:
+            path = spark_tmp_path + "/" + mode
+            actual = spark.read.format("delta").load(path).orderBy("id").collect()
+            assert [(row.id, row.payload) for row in actual] == sorted(expected.items())
+            if merge_case != "no_match":
+                metrics = spark.sql(f"DESCRIBE HISTORY delta.`{path}` LIMIT 1").first() \
+                    .operationMetrics
+                dv_counts[mode] = sum(int(metrics.get(key, 0)) for key in
+                                      ["numTargetDeletionVectorsAdded",
+                                       "numTargetDeletionVectorsUpdated"])
+                # DBR picks DVs versus file rewrites on its own, so its metrics only bound the GPU.
+                if not is_databricks_runtime() or mode == "GPU":
+                    assert (dv_counts[mode] > 0) == (persistent_dv and merge_case != "full_delete")
+                if merge_case == "full_delete":
+                    assert int(metrics["numTargetFilesRemoved"]) > 0
+            if use_cdf:
+                changes = read_delta_path_with_cdf(spark, path)
+                cdf_results.append(changes.sort(changes.columns).collect())
+        if use_cdf:
+            assert_equal(cdf_results[0], cdf_results[1])
+
+    with_cpu_session(check_tables, conf=conf)
+
+
+@allow_non_gpu(delta_write_fallback_allow, *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="GPU MERGE into an identity column table needs DBR 17.3+")
+@pytest.mark.parametrize("start,step,column_mapping",
+                         [(1, 1, False), (10, 5, False), (100, -3, False),
+                          (1, 1, True), (100, -3, True)], ids=idfn)
+@pytest.mark.parametrize("num_slices", [1, 7], ids=idfn)
+@pytest.mark.parametrize("low_shuffle_merge", [False, True], ids=idfn)
+def test_delta_merge_identity_column(spark_tmp_path, spark_tmp_table_factory, start, step,
+                                     column_mapping, num_slices, low_shuffle_merge):
+    """
+    The identity value is planned inside the MERGE output projection. It must be generated on
+    the GPU, with the CPU's values, so the projection stays columnar. The second MERGE runs
+    with the high water mark written by the first. With column mapping the data is written
+    under physical column names, which the high water mark tracking must use.
+    """
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.rapids.sql.delta.lowShuffleMerge.enabled": str(low_shuffle_merge).lower()})
+    mapping_mode = "name" if column_mapping else "none"
+
+    def create_table(spark, table, path):
+        spark.sql(
+            f"CREATE TABLE {table} (skey BIGINT GENERATED BY DEFAULT AS IDENTITY "
+            f"(START WITH {start} INCREMENT BY {step}), id BIGINT, v STRING) USING DELTA "
+            f"LOCATION '{path}' TBLPROPERTIES ('delta.enableDeletionVectors' = 'false', "
+            f"'delta.columnMapping.mode' = '{mapping_mode}')")
+        spark.range(0, 30, 1, num_slices).selectExpr("id", "'t' || id as v") \
+            .createOrReplaceTempView("identity_seed")
+        spark.sql(f"INSERT INTO {table} (id, v) SELECT id, v FROM identity_seed")
+
+    def do_merge(spark, table, path):
+        for lo, hi in [(10, 50), (40, 90)]:
+            spark.range(lo, hi, 1, num_slices).selectExpr("id", "'s' || id as v") \
+                .createOrReplaceTempView("identity_src")
+            # The identity column is left out of the insert list so it is generated.
+            spark.sql(
+                f"MERGE INTO {table} t USING identity_src s ON t.id = s.id "
+                "WHEN MATCHED AND s.id % 5 = 0 THEN DELETE "
+                "WHEN MATCHED THEN UPDATE SET v = s.v "
+                "WHEN NOT MATCHED AND s.id % 2 = 0 THEN INSERT (id, v) VALUES (s.id, s.v) "
+                "WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)").collect()
+        return spark.read.format("delta").load(path).collect()
+
+    cpu_table, gpu_table = spark_tmp_table_factory.get(), spark_tmp_table_factory.get()
+    cpu_path, gpu_path = spark_tmp_path + "/CPU", spark_tmp_path + "/GPU"
+    with_cpu_session(lambda spark: create_table(spark, cpu_table, cpu_path), conf=conf)
+    with_cpu_session(lambda spark: create_table(spark, gpu_table, gpu_path), conf=conf)
+    cpu_result = with_cpu_session(lambda spark: do_merge(spark, cpu_table, cpu_path), conf=conf)
+    gpu_result = assert_rapids_delta_write(lambda spark: do_merge(spark, gpu_table, gpu_path),
+                                           conf=conf,
+                                           expected_command=(
+                                               "GpuLowShuffleMergeCommand" if low_shuffle_merge
+                                               else "GpuMergeIntoCommand"),
+                                           forbidden_cpu_fallback_classes=[
+                                               "GenerateIdentityValues"])
+    # Which partition a new row lands in after the MERGE join is not deterministic, so the
+    # generated values need not match the CPU's row for row. Compare everything else, and
+    # check the values are valid: unique, on the START/STEP progression and past the old
+    # high water mark.
+    seed_rows = 30
+    def old_rows(rows):
+        return sorted((r.skey, r.id, r.v) for r in rows if r.id < seed_rows)
+    assert_equal([(r.id, r.v) for r in sorted(cpu_result, key=lambda r: r.id)],
+                 [(r.id, r.v) for r in sorted(gpu_result, key=lambda r: r.id)])
+    assert_equal(old_rows(cpu_result), old_rows(gpu_result))
+    new_skeys = [r.skey for r in gpu_result if r.id >= seed_rows]
+    assert len(new_skeys) > 0
+    assert all((k - start) % step == 0 for k in new_skeys)
+    assert len({r.skey for r in gpu_result}) == len(gpu_result)
+    assert len({r.skey for r in cpu_result}) == len(cpu_result)
+    # New keys come after the high water mark of the seeded rows (before for a negative step).
+    old_skeys = [k for k, _, _ in old_rows(gpu_result)]
+    if step > 0:
+        assert min(new_skeys) > max(old_skeys)
+    else:
+        assert max(new_skeys) < min(old_skeys)
+
+
+@allow_non_gpu(delta_write_fallback_allow, *delta_meta_allow, "ProjectExec",
+               "GenerateIdentityValues")
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="GPU MERGE into an identity column table needs DBR 17.3+")
+@pytest.mark.parametrize("start,step,on_gpu", [
+    (2**63 - 1 - 3000, 1, False),        # near the Long maximum
+    # The guard looks at the high water mark left by the 1500 seeded rows: start + 1499 * step.
+    (2**62 - 1 - 1499, 1, True),         # high water mark exactly Long.MaxValue / 2
+    (2**62 - 1498, 1, False),            # one past Long.MaxValue / 2
+    (-2**63 + 3000, -1, False),          # near the Long minimum
+    (-2**62 + 1499, -1, True),           # high water mark exactly Long.MinValue / 2
+    (-2**62 + 1498, -1, False),          # one past Long.MinValue / 2
+    (1, 10**12, False),                  # step too large to evaluate every row safely
+    (1, -10**12, False),
+    (1, 2**20, True),                    # the largest step accelerated
+], ids=idfn)
+def test_delta_merge_identity_column_overflow_guard(
+        spark_tmp_path, spark_tmp_table_factory, start, step, on_gpu):
+    """
+    The GPU generates an identity value for every row of a batch, so for sequences that start
+    near the Long limits, or have a large step, it could overflow where the CPU does not. Those
+    stay on the CPU: the MERGE must succeed and match the CPU, with the matched rows not
+    consuming values. The accepted cases must stay on the GPU.
+    """
+    conf = delta_merge_enabled_conf
+    seed_rows = 1500
+
+    def create_table(spark, table, path):
+        spark.sql(
+            f"CREATE TABLE {table} (skey BIGINT GENERATED BY DEFAULT AS IDENTITY "
+            f"(START WITH {start} INCREMENT BY {step}), id BIGINT, v STRING) USING DELTA "
+            f"LOCATION '{path}' TBLPROPERTIES ('delta.enableDeletionVectors' = 'false')")
+        spark.range(0, seed_rows, 1, 1).selectExpr("id", "'t' || id as v") \
+            .createOrReplaceTempView("identity_seed")
+        spark.sql(f"INSERT INTO {table} (id, v) SELECT id, v FROM identity_seed")
+
+    def do_merge(spark, table, path):
+        spark.range(0, seed_rows + 3, 1, 1).selectExpr("id", "'s' || id as v") \
+            .createOrReplaceTempView("identity_src")
+        spark.sql(
+            f"MERGE INTO {table} t USING identity_src s ON t.id = s.id "
+            "WHEN MATCHED THEN UPDATE SET v = s.v "
+            "WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)").collect()
+        return spark.read.format("delta").load(path).collect()
+
+    cpu_table, gpu_table = spark_tmp_table_factory.get(), spark_tmp_table_factory.get()
+    cpu_path, gpu_path = spark_tmp_path + "/CPU", spark_tmp_path + "/GPU"
+    with_cpu_session(lambda spark: create_table(spark, cpu_table, cpu_path), conf=conf)
+    with_cpu_session(lambda spark: create_table(spark, gpu_table, gpu_path), conf=conf)
+    cpu_result = with_cpu_session(lambda spark: do_merge(spark, cpu_table, cpu_path), conf=conf)
+    plans = []
+    gpu_result = assert_rapids_delta_write(
+        lambda spark: do_merge(spark, gpu_table, gpu_path), conf=conf,
+        expected_command="GpuMergeIntoCommand",
+        forbidden_cpu_fallback_classes=["GenerateIdentityValues"] if on_gpu else None,
+        captured_plans_out=plans)
+    # The GPU expression prints as gpu_generateidentityvalues.
+    gpu_expr_used = any("gpu_generateidentityvalues" in str(p).lower() for p in plans)
+    assert gpu_expr_used == on_gpu, \
+        f"expected identity values on {'GPU' if on_gpu else 'CPU'}, plans: {plans}"
+    assert len(gpu_result) == seed_rows + 3
+    # Which partition a new row lands in after the join is not deterministic, so the new
+    # values need not equal the CPU's. Compare everything else and check the new values are
+    # valid: unique, past the old high water mark and still within the Long range.
+    assert_equal(sorted((r.id, r.v) for r in cpu_result),
+                 sorted((r.id, r.v) for r in gpu_result))
+    def old_rows(rows):
+        return sorted(tuple(r) for r in rows if r.id < seed_rows)
+    assert_equal(old_rows(cpu_result), old_rows(gpu_result))
+    new_skeys = [r.skey for r in gpu_result if r.id >= seed_rows]
+    assert len(set(new_skeys)) == 3
+    assert all(-2**63 <= k <= 2**63 - 1 for k in new_skeys)
+    old_skeys = [r.skey for r in gpu_result if r.id < seed_rows]
+    if step > 0:
+        assert min(new_skeys) > max(old_skeys)
+    else:
+        assert max(new_skeys) < min(old_skeys)

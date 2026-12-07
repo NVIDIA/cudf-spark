@@ -30,7 +30,7 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.{Arithmetic, CastException, CastStrings, DateTimeUtils,
   GpuTimeZoneDB}
 import com.nvidia.spark.rapids.shims.{NullIntolerantShim, ShimBinaryExpression, ShimExpression,
-  TruncTimestampShims, YearParseUtil}
+  TruncTimestampShims}
 
 import org.apache.spark.sql.catalyst.expressions.{BinaryExpression, ExpectsInputTypes, Expression, FromUnixTime, FromUTCTimestamp, ImplicitCastInputTypes, MonthsBetween, TimeZoneAwareExpression, ToUTCTimestamp, TruncDate, TruncTimestamp}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants
@@ -406,7 +406,6 @@ abstract class UnixTimeExprMeta[A <: BinaryExpression with TimeZoneAwareExpressi
   var strfFormat: String = _
 
   protected def allowLegacyFormattingOnlyFormats: Boolean = false
-  protected def formatDirection: DateUtils.FormatDirection = DateUtils.Parsing
 
   override def tagExprForGpu(): Unit = {
     // Date and Timestamp work too
@@ -417,13 +416,7 @@ abstract class UnixTimeExprMeta[A <: BinaryExpression with TimeZoneAwareExpressi
           strfFormat = DateUtils.tagAndGetCudfFormat(this,
             sparkFormat,
             expr.left.dataType == DataTypes.StringType,
-            formatDirection,
             allowLegacyFormattingOnlyFormats = allowLegacyFormattingOnlyFormats)
-          // The fused parser only accepts an unsigned four-digit year for this packed format.
-          if (expr.left.dataType == DataTypes.StringType && sparkFormat == "yyyyMMdd" &&
-              GpuOverrides.getTimeParserPolicy != LegacyTimeParserPolicy) {
-            YearParseUtil.tagParseStringAsDate(conf, this)
-          }
         case None =>
           willNotWorkOnGpu("format has to be a string literal")
       }
@@ -460,6 +453,14 @@ trait GpuNumberToTimestampUnaryExpression extends GpuUnaryExpression {
 }
 
 case class GpuSecondsToTimestamp(child: Expression) extends GpuNumberToTimestampUnaryExpression {
+
+  // Overflow and decimal rounding checks can throw even when ANSI mode is disabled.
+  override def hasSideEffects: Boolean = super.hasSideEffects || (child.dataType match {
+    case LongType => true
+    // Up to 12 integer digits fit in Long microseconds; scales above 6 may need rounding.
+    case dt: DecimalType => dt.scale > 6 || dt.precision - dt.scale > 12
+    case _ => false
+  })
 
   override def nullable: Boolean = child.dataType match {
     case _: FloatType | _: DoubleType => true
@@ -563,6 +564,9 @@ case class GpuSecondsToTimestamp(child: Expression) extends GpuNumberToTimestamp
 }
 
 case class GpuMillisToTimestamp(child: Expression) extends GpuNumberToTimestampUnaryExpression {
+  override def hasSideEffects: Boolean =
+    super.hasSideEffects || child.dataType == LongType
+
   protected lazy val convertTo: GpuColumnVector => ColumnVector = child.dataType match {
     case LongType =>
       (input: GpuColumnVector) => {
@@ -572,7 +576,6 @@ case class GpuMillisToTimestamp(child: Expression) extends GpuNumberToTimestampU
     case IntegerType | ShortType | ByteType =>
       (input: GpuColumnVector) => {
         withResource(input.getBase.castTo(DType.INT64)) { longs =>
-          checkLongMultiplicationOverflow(longs, DateTimeConstants.MICROS_PER_MILLIS)
           longs.asTimestampMilliseconds()
         }
       }
@@ -649,9 +652,18 @@ object GpuToTimestamp {
     "MMyyyy"
   )
 
-  // Formatting compatibility is independent of parser-policy compatibility. Keep this explicit
-  // so certifying a parsing format cannot accidentally certify the reverse direction.
-  val FORMATTING_COMPATIBLE_FORMATS = Set(
+  // These patterns use the JNI parser's fractional-second and offset tokens. Their
+  // SimpleDateFormat equivalents have different semantics, so only CORRECTED is supported.
+  val CORRECTED_TIMESTAMP_FORMATS: Set[String] = (for {
+    separator <- Set(" ", "'T'")
+    fraction <- Set("", ".SSS")
+    offset <- Set("", "X", "XX", "XXX")
+  } yield s"yyyy-MM-dd${separator}HH:mm:ss$fraction$offset") -- CORRECTED_COMPATIBLE_FORMATS
+
+  // Formatting fractions does not depend on timeParserPolicy. Offsets need a separate
+  // formatter: cuDF's %z would describe UTC even after shifting to the session timezone.
+  // Keep the base formats explicit so certifying a parsing format cannot certify formatting.
+  val CORRECTED_FORMATTING_FORMATS: Set[String] = Set(
     "yyyy-MM-dd",
     "yyyy/MM/dd",
     "yyyy-MM",
@@ -666,9 +678,8 @@ object GpuToTimestamp {
     "MM-yyyy",
     "MM/dd/yyyy",
     "MM-dd-yyyy",
-    "yyyyMMdd",
     "MMyyyy"
-  )
+  ) ++ CORRECTED_TIMESTAMP_FORMATS.filterNot(_.endsWith("X"))
 
   // We are compatible with Spark for these formats when the timeParserPolicy is LEGACY. It
   // is possible that other formats may be supported but these are the only ones that we have
@@ -722,7 +733,32 @@ object GpuToTimestamp {
     timeParserPolicy match {
       case LegacyTimeParserPolicy => LEGACY_COMPATIBLE_FORMATS.contains(sparkFormat)
       case ExceptionTimeParserPolicy => EXCEPTION_COMPATIBLE_FORMATS.contains(sparkFormat)
-      case CorrectedTimeParserPolicy => CORRECTED_COMPATIBLE_FORMATS.contains(sparkFormat)
+      case CorrectedTimeParserPolicy =>
+        CORRECTED_COMPATIBLE_FORMATS.contains(sparkFormat) ||
+          CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)
+    }
+  }
+
+  // Parses a format certified for the fused JNI parser under CORRECTED or EXCEPTION.
+  private def parseWithFusedParser(
+      input: ColumnVector,
+      sparkFormat: String,
+      failOnError: Boolean,
+      exceptionPolicy: Boolean): ColumnVector = {
+    val parserPolicy = if (exceptionPolicy) {
+      CastStrings.TIME_PARSER_POLICY_EXCEPTION
+    } else {
+      CastStrings.TIME_PARSER_POLICY_CORRECTED
+    }
+    try {
+      CastStrings.parseTimestampWithFormat(input, sparkFormat, parserPolicy, failOnError)
+    } catch {
+      case e: CastException if e.isTimeParserPolicyDisagreement =>
+        throw QueryExecutionErrors.failToParseDateTimeInNewParserError(e.getStringWithError, e)
+      case e: CastException =>
+        // CPU may throw DateTimeParseException, DateTimeException or ParseException.
+        throw new IllegalArgumentException(
+          "Exception occurred when parsing timestamp in ANSI mode", e)
     }
   }
 
@@ -733,11 +769,8 @@ object GpuToTimestamp {
     // as interchangeable, but Spark's DateTimeFormatter requires an exact match.
     // We also use cuDF isTimestamp to reject truly unparseable strings.
     //
-    // NOTE: Formats like "yyyy-MM-dd HH:mm:ss.SSS" cannot be added to
-    // CORRECTED_COMPATIBLE_FORMATS because cuDF's %3f requires exactly 3
-    // fractional digits, while Java's DateTimeFormatter accepts 1-3 digits
-    // (e.g. "11:59:59.9" is valid on CPU but rejected by cuDF). The
-    // incompatible path here is the correct fallback for such formats.
+    // Compatible fractional formats use JNI for Spark's fraction-width and separator
+    // validation rather than the permissive cuDF parsing path.
     if (strfFormat.startsWith("%Y-%m-%d %H") || strfFormat.startsWith("%Y/%m/%d %H")) {
       // The 4 element-wise GPU kernels below (matchesRe, not, isTimestamp, and) add
       // negligible overhead compared to the downstream parseStringAsTimestamp which
@@ -765,34 +798,31 @@ object GpuToTimestamp {
       strfFormat: String,
       dtype: DType,
       failOnError: Boolean,
-      exceptionPolicy: Boolean): ColumnVector = {
+      exceptionPolicy: Boolean,
+      zoneId: ZoneId): ColumnVector = {
 
-    // `tsVector` will be closed in replaceSpecialDates
     val timeParserPolicy = if (exceptionPolicy) {
       ExceptionTimeParserPolicy
     } else {
       CorrectedTimeParserPolicy
     }
-    val tsVector = if (isSimpleSparkFormat(sparkFormat, timeParserPolicy)) {
-      // Fused kernel skips the regex+length+cuDF-asTimestamp chain.
-      val parsed = try {
-        val parserPolicy = if (exceptionPolicy) {
-          CastStrings.TIME_PARSER_POLICY_EXCEPTION
-        } else {
-          CastStrings.TIME_PARSER_POLICY_CORRECTED
-        }
-        CastStrings.parseTimestampWithFormat(
-          lhs.getBase, sparkFormat, parserPolicy, failOnError)
-      } catch {
-        case e: CastException if e.isTimeParserPolicyDisagreement =>
-          throw QueryExecutionErrors.failToParseDateTimeInNewParserError(
-            e.getStringWithError, e)
-        case e: CastException =>
-          // CPU may throw DateTimeParseException, DateTimeException or ParseException.
+    // `tsVector` will be closed in replaceSpecialDates
+    val tsVector = if (!exceptionPolicy && CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)) {
+      // Resolve local seconds in the session zone before checked microsecond arithmetic.
+      // Numeric offsets in the input override that zone, matching Spark's formatter.
+      closeOnExcept(CastStrings.parseTimestampWithFormatChecked(lhs.getBase, sparkFormat,
+          zoneId)) { parsed =>
+        if (failOnError && parsed.getNullCount > lhs.getBase.getNullCount) {
+          // ANSI mode + a row that was non-null in input but failed to parse.
+          // CPU may throw DateTimeParseException, DateTimeException or ParseException
           throw new IllegalArgumentException(
-            "Exception occurred when parsing timestamp in ANSI mode", e)
+            "Exception occurred when parsing timestamp in ANSI mode")
+        }
+        parsed
       }
-      parsed
+    } else if (isSimpleSparkFormat(sparkFormat, timeParserPolicy)) {
+      // Fused kernel skips the regex+length+cuDF-asTimestamp chain.
+      parseWithFusedParser(lhs.getBase, sparkFormat, failOnError, exceptionPolicy)
     } else {
       // Fallback for incompatibleDateFormats: keep the legacy regex+cuDF chain.
       withResource(isTimestamp(lhs.getBase, strfFormat)) { isTs =>
@@ -863,6 +893,13 @@ abstract class GpuToTimestamp
 
   val failOnError: Boolean = SQLConf.get.ansiEnabled
 
+  private def usesCheckedParser: Boolean = timeParserPolicy == CorrectedTimeParserPolicy &&
+    CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)
+
+  // Spark propagates arithmetic overflow even when ANSI is disabled or for try_to_timestamp.
+  override def hasSideEffects: Boolean = super.hasSideEffects || failOnError ||
+    (left.dataType == StringType && usesCheckedParser)
+
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuScalar): ColumnVector = {
     val tmp = lhs.dataType match {
       case StringType =>
@@ -876,9 +913,10 @@ abstract class GpuToTimestamp
             strfFormat,
             DType.TIMESTAMP_MICROSECONDS,
             failOnError,
-            timeParserPolicy == ExceptionTimeParserPolicy)
+            timeParserPolicy == ExceptionTimeParserPolicy,
+            zoneId)
         }
-        if (GpuOverrides.isUTCTimezone(zoneId)) {
+        if (GpuOverrides.isUTCTimezone(zoneId) || usesCheckedParser) {
           res
         } else {
           withResource(res) { _ =>
@@ -961,7 +999,8 @@ case class GpuGetTimestamp(
     format: Expression,
     sparkFormat: String,
     strf: String,
-    timeZoneId: Option[String] = None) extends GpuToTimestamp {
+    timeZoneId: Option[String] = None,
+    override val failOnError: Boolean = SQLConf.get.ansiEnabled) extends GpuToTimestamp {
 
   override def strfFormat = strf
   override val downScaleFactor = 1
@@ -1018,7 +1057,6 @@ class FromUnixTimeMeta(a: FromUnixTime,
         }
         strfFormat = DateUtils.tagAndGetCudfFormat(this, sparkFormat,
           a.left.dataType == DataTypes.StringType,
-          DateUtils.Formatting,
           inputFormat,
           allowLegacyFormattingOnlyFormats = allowLegacyFormattingOnlyFormats)
       case None =>

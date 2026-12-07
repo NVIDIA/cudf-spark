@@ -355,7 +355,7 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
 
   // Hook for subclasses to run expression-level optimizations at the appropriate layer.
   // Default no-op so non-plan metas do not run bridge optimization.
-  protected def runChildExprBridgeOptimization(): Unit = {}
+  protected def runChildExprBridgeOptimization(): Unit = { /* Default no-op */ }
 
   /**
    * Do any extra checks and tag yourself if you are compatible or not.  Be aware that this may
@@ -517,7 +517,7 @@ abstract class PartMeta[INPUT <: Partitioning](part: INPUT,
     tagPartForGpu()
   }
 
-  def tagPartForGpu(): Unit = {}
+  def tagPartForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
 
   override protected def runChildExprBridgeOptimization(): Unit = {
     GpuCpuBridgeOptimizer.checkAndOptimizeExpressionMetas(childExprs)
@@ -556,7 +556,7 @@ abstract class ScanMeta[INPUT <: Scan](scan: INPUT,
   override val childParts: Seq[PartMeta[_]] = Seq.empty
   override val childDataWriteCmds: Seq[DataWritingCommandMeta[_]] = Seq.empty
 
-  override def tagSelfForGpu(): Unit = {}
+  override def tagSelfForGpu(): Unit = { /* Default no-op for scans without extra checks */ }
 
   def supportsRuntimeFilters: Boolean = false
 }
@@ -604,7 +604,7 @@ abstract class DataWritingCommandMeta[INPUT <: DataWritingCommand](
     tagSelfForGpuInternal()
   }
 
-  protected def tagSelfForGpuInternal(): Unit = {}
+  protected def tagSelfForGpuInternal(): Unit = { /* Default no-op */ }
 
   // Check whether data type of intput/output contains timestamp type, which
   // is related to time zone.
@@ -870,11 +870,20 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
    * one of its children please take special care to update the comment inside
    * `tagSelfForGpu` so we don't end up with something that could be cyclical.
    */
-  def tagPlanForGpu(): Unit = {}
+  def tagPlanForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
+
+  /**
+   * Add or update tags on the converted GPU plan after Spark tags have been copied from `wrapped`.
+   * Set custom tags here rather than in `convertToGpu`: Spark's `copyTagsFrom` skips a destination
+   * that already has tags. Conversion can return an existing node, whose tags are preserved by
+   * that copy; implementations should take care when updating such a node.
+   */
+  protected def tagConvertedPlan(converted: GpuExec): Unit = {}
 
   /**
    * If this is enabled to be converted to a GPU version convert it and return the result, else
    * do what is needed to possibly convert the rest of the plan.
+   * Plan conversion callers should use this entry point so replacement nodes preserve Spark tags.
    */
   final def convertIfNeeded(): SparkPlan = {
     if (shouldThisBeRemoved) {
@@ -886,7 +895,12 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
       childPlans.head.convertIfNeeded()
     } else {
       if (canThisBeReplaced) {
-        convertToGpu()
+        val converted = convertToGpu()
+        // Match Spark's tree rewrites: carry tags to a fresh replacement, while preserving
+        // the tags of an existing node when conversion returns one (for example, a child).
+        converted.copyTagsFrom(wrapped)
+        tagConvertedPlan(converted)
+        converted
       } else {
         convertToCpu()
       }
@@ -1270,7 +1284,7 @@ abstract class BaseExprMeta[INPUT <: Expression](
    * Called to verify that this expression will work on the GPU. For most expressions without
    * extra checks all of the checks should have already been done.
    */
-  def tagExprForGpu(): Unit = {}
+  def tagExprForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
 
   final def willNotWorkInAst(because: String): Unit = cannotBeAstReasons.add(because)
 
@@ -1321,6 +1335,9 @@ abstract class BaseExprMeta[INPUT <: Expression](
   private var taggedForAst = false
   private final def tagForAst(): Unit = {
     if (!taggedForAst) {
+      if (conf.isTestEnabled && conf.testingForceNonAst.contains(wrapped.getClass.getSimpleName)) {
+        willNotWorkInAst("AST disabled by test configuration")
+      }
       if (wrapped.foldable && !GpuOverrides.isLit(wrapped)) {
         willNotWorkInAst(s"Cannot convert to AST. Is ConstantFolding excluded? Expression " +
             s"$wrapped is foldable and operates on non literals")
@@ -1418,7 +1435,11 @@ abstract class BaseExprMeta[INPUT <: Expression](
       // Propagate the origin from the CPU expression so that GPU expressions
       // inherit the SQL query context for error messages (e.g. ANSI overflow).
       CurrentOrigin.withOrigin(wrapped.origin) {
-        convertToGpuImpl()
+        val converted = convertToGpuImpl()
+        if (conf.isProjectAstEnabled) {
+          GpuProjectAstPlanner.tagConvertedLegacySupport(wrapped, converted, canSelfBeAst)
+        }
+        converted
       }
     }
   }
@@ -1747,14 +1768,6 @@ abstract class RuntimeReplaceableUnaryExprMeta[INPUT <: RuntimeReplaceable](
     rule: DataFromReplacementRule)
   extends UnaryExprMetaBase[INPUT](expr, conf, parent, rule)
 
-/** Base metadata class for RuntimeReplaceable expressions that support conversion to AST as well */
-abstract class RuntimeReplaceableUnaryAstExprMeta[INPUT <: RuntimeReplaceable](
-    expr: INPUT,
-    conf: RapidsConf,
-    parent: Option[RapidsMeta[_, _, _]],
-    rule: DataFromReplacementRule)
-  extends RuntimeReplaceableUnaryExprMeta[INPUT](expr, conf, parent, rule)
-
 /**
  * Base class for metadata around `UnaryExpression`.
  */
@@ -1814,7 +1827,7 @@ abstract class AggExprMeta[INPUT <: AggregateFunction](
   }
 
   // not all aggs overwrite this
-  def tagAggForGpu(): Unit = {}
+  def tagAggForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
 
   override final def convertToGpuImpl(): GpuExpression =
     convertToGpu(childExprs.map(_.convertToGpu()))

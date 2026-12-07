@@ -36,9 +36,9 @@ import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, SupportsTruncate, V1Write, WriteBuilder}
 import org.apache.spark.sql.delta.{ColumnWithDefaultExprUtils, DeltaConfigs, DeltaErrors, DeltaLog, DeltaOptions, DeltaTableUtils}
 import org.apache.spark.sql.delta.catalog.DeltaCatalog
-import org.apache.spark.sql.delta.commands.{TableCreationModes, WriteIntoDelta}
+import org.apache.spark.sql.delta.commands.TableCreationModes
 import org.apache.spark.sql.delta.metering.DeltaLogging
-import org.apache.spark.sql.delta.rapids.{DeltaRuntimeShim, DeltaTrampoline, GpuDeltaLog,
+import org.apache.spark.sql.delta.rapids.{DeltaRuntimeShim, DeltaRuntimeShim33x, DeltaTrampoline, DeltaWriteOrigin, GpuDeltaLog,
   GpuWriteIntoDeltaLike}
 import org.apache.spark.sql.delta.sources.{DeltaSourceUtils, DeltaSQLConf}
 import org.apache.spark.sql.delta.stats.StatisticsCollection
@@ -111,10 +111,10 @@ abstract class GpuDeltaCatalogBase(
    * Constructs the Delta log used by CTAS and RTAS writes.
    *
    * Delta versions that carry catalog credentials or commit-coordinator state in the
-   * [[CatalogTable]] can override this hook and consume `existingTableOpt` and
+   * `CatalogTable` can override this hook and consume `existingTableOpt` and
    * `fileSystemOptions`. The default ignores both because the CPU catalogs of the older Delta
    * versions sharing this class build the write log from the table path alone; consuming them
-   * here would change which cached [[DeltaLog]] those versions resolve.
+   * here would change which cached `DeltaLog` those versions resolve.
    */
   protected def getDeltaLogForWrite(
       existingTableOpt: Option[CatalogTable],
@@ -227,6 +227,8 @@ abstract class GpuDeltaCatalogBase(
       case TableCatalog.PROP_COMMENT => false
       case TableCatalog.PROP_OWNER => false
       case TableCatalog.PROP_EXTERNAL => false
+      case TableCatalog.PROP_IS_MANAGED_LOCATION =>
+        !DeltaRuntimeShim.filterIsManagedLocationProperty
       case "path" => false
       case "option.path" => false
       case _ => true
@@ -310,7 +312,7 @@ abstract class GpuDeltaCatalogBase(
         DeltaTableUtils.validDeltaTableHadoopPrefixes.exists(k.startsWith)
       }
       val deltaLog = getDeltaLogForWrite(existingTableOpt, new Path(loc), fileSystemOptions)
-      val cpuWriter = WriteIntoDelta(
+      val cpuWriter = DeltaRuntimeShim33x.createCpuWrite(
         deltaLog,
         operation.mode,
         new DeltaOptions(withDb.storage.properties, spark.sessionState.conf),
@@ -320,7 +322,11 @@ abstract class GpuDeltaCatalogBase(
         Some(tableDesc),
         schemaInCatalog = if (newSchema != schema) Some(newSchema) else None)
       val gpuDeltaLog = new GpuDeltaLog(deltaLog, rapidsConf)
-      DeltaRuntimeShim.createGpuWrite(gpuDeltaLog, cpuWriter)
+      if (DeltaRuntimeShim.isV1WriterSaveAsTableOverwrite(cpuWriter.options, operation.mode)) {
+        DeltaRuntimeShim.createGpuWrite(gpuDeltaLog, cpuWriter, DeltaWriteOrigin.V1SaveAsTable)
+      } else {
+        DeltaRuntimeShim.createGpuWrite(gpuDeltaLog, cpuWriter)
+      }
     }
 
 
@@ -480,7 +486,9 @@ abstract class GpuDeltaCatalogBase(
   }
 
   /** Applies version-specific normalization before staged properties are committed. */
-  protected def normalizeStagedTableProperties(props: util.Map[String, String]): Unit = {}
+  protected def normalizeStagedTableProperties(props: util.Map[String, String]): Unit = {
+    // Default no-op; overridden where normalization is needed.
+  }
 
   override def tableExists(ident: Identifier): Boolean = cpuCatalog.tableExists(ident)
 
@@ -533,7 +541,9 @@ abstract class GpuDeltaCatalogBase(
 
     override def name(): String = ident.name()
 
-    override def abortStagedChanges(): Unit = {}
+    override def abortStagedChanges(): Unit = {
+      // Staged changes are only materialized in commitStagedChanges.
+    }
 
     override def capabilities(): util.Set[TableCapability] = {
       Set(V1_BATCH_WRITE, TRUNCATE).asJava

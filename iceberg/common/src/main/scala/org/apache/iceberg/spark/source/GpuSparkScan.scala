@@ -20,14 +20,16 @@ import scala.collection.JavaConverters._
 import scala.util.{Failure, Success, Try}
 
 import com.nvidia.spark.rapids._
-import com.nvidia.spark.rapids.iceberg.{IcebergFormatVersionSupport, ShimUtils}
-import org.apache.iceberg.ScanTaskGroup
+import com.nvidia.spark.rapids.iceberg.{IcebergEncryptionSupport, IcebergFormatVersionSupport, ShimUtils}
+import com.nvidia.spark.rapids.parquet.GpuParquetScan
+import org.apache.iceberg.{MetadataColumns, ScanTaskGroup}
 import org.apache.iceberg.spark.GpuSparkReadConf
 import org.apache.iceberg.types.Types
 
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Batch, Scan, Statistics, SupportsReportStatistics}
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 
 
@@ -41,6 +43,27 @@ abstract class GpuSparkScan(val cpuScan: Scan,
   def readTimestampWithoutZone: Boolean = readConf.handleTimestampWithoutZone()
 
   override def readSchema(): StructType = cpuScan.readSchema()
+
+  // Spark input-file expressions use the current split's path and offsets for the whole batch.
+  override lazy val coalesceAfter: Boolean = !queryUsesInputFile && projectsMetadataOrIdentityColumn
+
+  private def projectsMetadataOrIdentityColumn: Boolean = {
+    val schema = GpuSparkScanAccess.expectedSchema(cpuScan)
+    val columns = schema.columns().asScala
+    if (columns.isEmpty) {
+      false
+    } else if (columns.exists(field => MetadataColumns.isMetadataColumn(field.fieldId()))) {
+      true
+    } else {
+      // Older files can still supply an identity value after the table's partition spec changes.
+      val specs = GpuSparkScanAccess.table(cpuScan).specs().values().asScala
+      specs.exists { spec =>
+        spec.fields().asScala.exists { field =>
+          field.transform().isIdentity() && schema.findField(field.sourceId()) != null
+        }
+      }
+    }
+  }
 
   override def estimateStatistics(): Statistics = GpuSparkScanAccess.estimateStatistics(cpuScan)
 
@@ -103,14 +126,16 @@ object GpuSparkScan {
     }
 
     Try {
-      IcebergFormatVersionSupport.tagForFormatVersion(
+      IcebergFormatVersionSupport.tagForScan(
         GpuSparkScanAccess.table(meta.wrapped), meta)
     } match {
       case Failure(e) => meta.willNotWorkOnGpu(s"error examining Iceberg table version: $e")
       case _ =>
     }
 
-    FileFormatChecks.tag(meta, meta.wrapped.readSchema(), IcebergFormatType, ReadFileOp)
+    val readSchema = meta.wrapped.readSchema()
+    GpuParquetScan.tagVariantSupport(readSchema, meta, SQLConf.get)
+    FileFormatChecks.tag(meta, readSchema, IcebergFormatType, ReadFileOp)
 
     Try {
       GpuSparkScan.isMetadataScan(meta.wrapped)
@@ -122,7 +147,7 @@ object GpuSparkScan {
 
     gpuScan match {
       case Success(_) =>
-        // Nested types (map, list, struct) are now supported
+        IcebergEncryptionSupport.tagForScan(meta.wrapped, meta)
       case Failure(e) => meta.willNotWorkOnGpu(s"conversion to GPU scan failed: ${e.getMessage}")
     }
   }

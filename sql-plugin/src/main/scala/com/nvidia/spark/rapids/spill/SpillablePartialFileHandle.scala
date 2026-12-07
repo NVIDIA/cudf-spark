@@ -30,13 +30,6 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
-/**
- * Storage mode for SpillablePartialFileHandle.
- */
-object PartialFileStorageMode extends Enumeration {
-  val FILE_ONLY, MEMORY_WITH_SPILL = Value
-}
-
 /** Marks only the expected acquire-after-close race; other lease failures must stay visible. */
 private[rapids] final class ClosedPartialFileHandleException
     extends IllegalStateException("Cannot acquire a read lease on a closed partial file handle")
@@ -69,8 +62,8 @@ private[rapids] final class ClosedPartialFileHandleException
  * @param capacityHintProvider Optional function that provides capacity hints based on
  *                             current bytes written and required capacity. When provided,
  *                             buffer expansion will use this hint instead of simple doubling.
- *                             The function signature is: (currentBytesWritten, requiredCapacity)
- *                             => suggestedCapacity
+ *                             The function signature is:
+ *                             `(currentBytesWritten, requiredCapacity) => suggestedCapacity`
  */
 class SpillablePartialFileHandle private (
     storageMode: PartialFileStorageMode.Value,
@@ -108,6 +101,9 @@ class SpillablePartialFileHandle private (
   // Guarded by this handle's monitor; `closed` (from StoreHandle) marks the physical close.
   private var readRefCount: Int = 0
   private var closeRequested: Boolean = false
+  // Guarded by this handle's monitor. Set during write() so doClose() waits before freeing `host`
+  // without holding this monitor across expandBuffer()/HostAlloc (which can trigger spill scans).
+  private var writeInProgress: Boolean = false
 
   // Write state
   private var writePosition: Long = 0L
@@ -226,30 +222,39 @@ class SpillablePartialFileHandle private (
           return false
         }
 
-        try {
-          // Allocate new larger buffer
-          val newBuffer = ai.rapids.cudf.HostMemoryBuffer.allocate(newCapacity, false)
-          closeOnExcept(newBuffer) { _ =>
+        // Only fall back to spilling currentBuffer for failures before newBuffer takes ownership.
+        val newBufferOpt = try {
+          // Allocate new larger buffer outside this handle's monitor so spill selection
+          // triggered by HostAlloc cannot cycle with another handle's monitor.
+          val allocated = ai.rapids.cudf.HostMemoryBuffer.allocate(newCapacity, false)
+          closeOnExcept(allocated) { _ =>
             // Copy existing data
-            newBuffer.copyFromHostBuffer(0, currentBuffer, 0, writePosition)
-
-            // Remove old buffer tracking and track new one
-            SpillFramework.removeFromHostStore(this)
-            currentBuffer.close()
-            host = Some(newBuffer)
-            currentBufferCapacity = newCapacity
-            SpillFramework.stores.hostStore.trackNoSpill(this)
-
-            expansionCount += 1
-            logDebug(s"Expanded buffer from $oldCapacity to $newCapacity bytes " +
-              s"(required $requiredCapacity bytes)")
+            allocated.copyFromHostBuffer(0, currentBuffer, 0, writePosition)
           }
-          true
+          Some(allocated)
         } catch {
           case e: Exception =>
             logDebug(s"Failed to allocate buffer of $newCapacity bytes, " +
               s"spilling to disk", e)
             spillBufferToFileAndSwitch(currentBuffer)
+            None
+        }
+        newBufferOpt match {
+          case Some(newBuffer) =>
+            // Remove old buffer tracking and swap host reference before closing old buffer
+            SpillFramework.removeFromHostStore(this)
+            synchronized {
+              host = Some(newBuffer)
+              currentBufferCapacity = newCapacity
+            }
+            currentBuffer.close()
+            SpillFramework.stores.hostStore.trackNoSpill(this)
+
+            expansionCount += 1
+            logDebug(s"Expanded buffer from $oldCapacity to $newCapacity bytes " +
+              s"(required $requiredCapacity bytes)")
+            true
+          case None =>
             false
         }
       case None =>
@@ -284,24 +289,45 @@ class SpillablePartialFileHandle private (
 
     // Release buffer and switch to file mode
     SpillFramework.removeFromHostStore(this)
+    synchronized {
+      host = None
+      spilledToDisk = true
+    }
     buffer.close()
-    host = None
-    spilledToDisk = true
     spillCount += 1
 
     logDebug(s"Spilled buffer to ${file.getAbsolutePath} during write " +
       s"($writePosition bytes), continuing write to file")
   }
 
+  private def withActiveWrite(body: => Unit): Unit = {
+    synchronized {
+      if (closed || closeRequested) {
+        throw new IllegalStateException("Partial file handle is closed")
+      }
+      if (writeFinished) {
+        throw new IllegalStateException("Write phase already finished")
+      }
+      writeInProgress = true
+    }
+    try {
+      body
+    } finally {
+      synchronized {
+        writeInProgress = false
+        notifyAll()
+      }
+    }
+  }
+
   /**
    * Write a single byte to the partial file.
-   * No synchronization needed: write phase is protected from spilling.
+   * Coordinates with close()/doClose() via `writeInProgress` so the backing HostMemoryBuffer
+   * cannot be freed mid-write without holding the handle monitor across HostAlloc calls.
    */
-  def write(b: Int): Unit = {
-    if (writeFinished) {
-      throw new IllegalStateException("Write phase already finished")
-    }
+  def write(b: Int): Unit = withActiveWrite(writeByteInternal(b))
 
+  private def writeByteInternal(b: Int): Unit = {
     if (shouldUseFile) {
       // FILE_ONLY mode or spilled: write to file
       ensureFileOutputStreamOpen()
@@ -315,10 +341,9 @@ class SpillablePartialFileHandle private (
           val requiredCapacity = writePosition + 1
           if (requiredCapacity > currentBufferCapacity) {
             val expanded = expandBuffer(requiredCapacity)
-            // After expansion, may have spilled to file, recursively call write
+            // After expansion, may have spilled to file, retry in file branch
             if (!expanded) {
-              // Spilled to file, retry write (will go to file branch)
-              write(b)
+              writeByteInternal(b)
               return
             }
           }
@@ -333,13 +358,13 @@ class SpillablePartialFileHandle private (
 
   /**
    * Write bytes to the partial file.
-   * No synchronization needed: write phase is protected from spilling.
+   * Coordinates with close()/doClose() via `writeInProgress` so the backing HostMemoryBuffer
+   * cannot be freed mid-write without holding the handle monitor across HostAlloc calls.
    */
-  def write(bytes: Array[Byte], offset: Int, length: Int): Unit = {
-    if (writeFinished) {
-      throw new IllegalStateException("Write phase already finished")
-    }
+  def write(bytes: Array[Byte], offset: Int, length: Int): Unit =
+    withActiveWrite(writeBytesInternal(bytes, offset, length))
 
+  private def writeBytesInternal(bytes: Array[Byte], offset: Int, length: Int): Unit = {
     if (shouldUseFile) {
       // FILE_ONLY mode or spilled: write to file
       ensureFileOutputStreamOpen()
@@ -355,10 +380,9 @@ class SpillablePartialFileHandle private (
             logDebug(s"Buffer expansion needed: writePos=$writePosition, length=$length, " +
               s"required=$requiredCapacity, current=$currentBufferCapacity")
             val expanded = expandBuffer(requiredCapacity)
-            // After expansion, may have spilled to file, recursively call write
+            // After expansion, may have spilled to file, retry in file branch
             if (!expanded) {
-              // Spilled to file, retry write (will go to file branch)
-              write(bytes, offset, length)
+              writeBytesInternal(bytes, offset, length)
               return
             }
             logDebug(s"After expansion: currentCapacity=$currentBufferCapacity, " +
@@ -380,6 +404,9 @@ class SpillablePartialFileHandle private (
   def finishWrite(): Unit = {
     // Extract streams under lock, close them outside
     val (bos, fos) = synchronized {
+      while (writeInProgress) {
+        wait()
+      }
       if (writeFinished) {
         return
       }
@@ -584,7 +611,7 @@ class SpillablePartialFileHandle private (
    * No lock needed: protectedFromSpill is volatile.
    */
   override private[spill] def spillable: Boolean = {
-    super.spillable && !protectedFromSpill && !spilledToDisk && host.nonEmpty
+    !protectedFromSpill && !spilledToDisk && super.spillable && host.nonEmpty
   }
 
   // Flag to prevent concurrent spill attempts (only accessed within synchronized blocks)
@@ -843,10 +870,10 @@ class SpillablePartialFileHandle private (
     try {
       // Collect resources to close under lock, then close them outside lock
       val (bos, fos, bis, fis, fc, raf) = synchronized {
-        // Wait for any in-progress spill to complete before closing buffer.
+        // Wait for any in-progress spill or write to complete before closing buffer.
         // close() has already committed this handle's closed state, so cleanup must finish even
         // if this thread is interrupted while waiting. Restore the interrupt flag after cleanup.
-        while (spillInProgress) {
+        while (spillInProgress || writeInProgress) {
           try {
             wait()
           } catch {

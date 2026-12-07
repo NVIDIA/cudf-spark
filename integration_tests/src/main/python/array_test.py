@@ -14,7 +14,11 @@
 
 import pytest
 
-from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_are_equal_sql, assert_gpu_and_cpu_error, assert_gpu_and_cpu_same_data_or_error, assert_gpu_fallback_collect, assert_cpu_and_gpu_are_equal_collect_with_capture
+from asserts import (assert_cpu_and_gpu_are_equal_collect_with_capture,
+                     assert_equal_with_signed_zero, assert_gpu_and_cpu_are_equal_collect,
+                     assert_gpu_and_cpu_are_equal_sql, assert_gpu_and_cpu_error,
+                     assert_gpu_and_cpu_same_data_or_error, assert_gpu_fallback_collect,
+                     run_with_cpu_and_gpu)
 from data_gen import *
 from conftest import is_databricks_runtime
 from marks import incompat, allow_non_gpu, disable_ansi_mode, validate_execs_in_gpu_plan
@@ -468,6 +472,102 @@ def test_array_slice_with_negative_length_fails_when_cpu_fails(data_gen, valid_s
                 .collect(),
         conf={},
         error_message=maybe_error)
+
+
+@pytest.mark.parametrize('data_gen', [ArrayGen(int_gen)], ids=idfn)
+def test_array_slice_invalid_args_on_rows_a_conditional_skips(data_gen):
+    # b is in [0, 10], so `b - 11` is always negative and `b` is zero for some rows, but the
+    # branch holding the slice is never taken. Spark on the CPU never evaluates slice for those
+    # rows, so the GPU must not fail the query either.
+    small_gen = IntegerGen(nullable=False, min_val=0, max_val=10, special_cases=[])
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: two_col_df(spark, data_gen, small_gen).selectExpr(
+            'CASE WHEN b > 1000 THEN slice(a, b, b - 11) END',
+            'CASE WHEN b > 1000 THEN slice(a, b, -5) END',
+            'CASE WHEN b > 1000 THEN slice(a, 0, b) END',
+            'if(b > 1000, slice(a, b, b - 11), NULL)',
+            'if(b > 1000, slice(a, 0, 5), NULL)'))
+
+
+@pytest.mark.parametrize('data_gen', [ArrayGen(int_gen)], ids=idfn)
+def test_array_slice_mixed_selected_and_skipped_rows(data_gen):
+    # b is in [0, 10], so every batch mixes rows the predicate selects, whose arguments are
+    # valid, with rows it skips, whose length is negative (b < 5) or whose start is zero
+    # (b = 0). The GPU must evaluate slice only on the selected rows and put each result back
+    # on its own row, with slice in both the THEN and the ELSE position.
+    small_gen = IntegerGen(nullable=False, min_val=0, max_val=10, special_cases=[])
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: two_col_df(spark, data_gen, small_gen).selectExpr(
+            'b',
+            'CASE WHEN b >= 5 THEN slice(a, 1, b - 5) END',
+            'CASE WHEN b >= 1 THEN slice(a, b, 2) END',
+            'CASE WHEN b < 5 THEN NULL ELSE slice(a, 1, b - 5) END',
+            'if(b >= 5, slice(a, 1, b - 5), NULL)',
+            'if(b >= 1, slice(a, b, 2), NULL)',
+            'if(b < 1, NULL, slice(a, b, 2))'))
+
+
+def test_array_slice_zero_start_only_on_null_list_rows():
+    # The list is null exactly on the rows where start is zero, and slice is null intolerant,
+    # so Spark never validates the start on those rows.
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.range(0, 512, 1, 2).selectExpr(
+            'if(id % 2 = 0, NULL, array(1, 2, 3)) AS a',
+            'cast(id % 2 AS int) AS b',
+            'cast(id % 2 AS int) AS c').selectExpr(
+                'slice(a, b, 2)',
+                'slice(a, b, c)'))
+
+
+def test_array_slice_complementary_nulls():
+    # The list is null on the even rows, and the start and length columns are null exactly on
+    # the odd rows where the list is not null. No row has a non-null list together with a
+    # non-null start and length, so the CPU returns all nulls without validating either
+    # argument, even though the start is zero and the length is negative wherever they are set.
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.range(0, 512, 1, 2).selectExpr(
+            'if(id % 2 = 0, NULL, array(1, 2, 3)) AS a',
+            'if(id % 2 = 0, 0, cast(NULL AS int)) AS b',
+            'if(id % 2 = 0, -5, cast(NULL AS int)) AS c',
+            # non-null list whose length is null on the same row
+            'if(id % 4 = 1, array(1, 2, 3), NULL) AS d',
+            'if(id % 4 = 1, 0, 1) AS e',
+            'if(id % 4 = 1, cast(NULL AS int), 2) AS f').selectExpr(
+                # list and length complementary, so mergeNulls(length, list) is all null
+                'slice(a, 0, c)',
+                # list and start complementary, so mergeNulls(start, list) is all null
+                'slice(a, b, -5)',
+                # both columns complementary at once
+                'slice(a, b, c)',
+                # non-null list with a null length must stay null, not throw
+                'slice(d, e, f)',
+                'slice(d, 1, f)'))
+
+
+@pytest.mark.parametrize('data_gen', [ArrayGen(int_gen)], ids=idfn)
+def test_array_slice_invalid_args_on_rows_a_conditional_selects(data_gen):
+    # Here the predicate selects part of the batch but every selected row has invalid
+    # arguments, so Spark on the CPU does evaluate slice and throws. Filtering the batch
+    # down to the selected rows must not hide those invalid arguments.
+    small_gen = IntegerGen(nullable=False, min_val=0, max_val=10, special_cases=[])
+    length_error = "The value of parameter(s) `length` in `slice` is invalid: Expects `length` greater than or equal to 0"\
+        if is_databricks_runtime() or is_spark_400_or_later()\
+        else 'Unexpected value for length in function slice: length must be greater than or equal to 0.'
+    # b >= 5 selects only part of the batch, so GpuCaseWhen takes the filterEvaluateWhenThen
+    # path instead of the isAllTrue short circuit.
+    assert_gpu_and_cpu_error(
+        lambda spark: two_col_df(spark, data_gen, small_gen).selectExpr(
+            'CASE WHEN b >= 5 THEN slice(a, 1, b - 11) END').collect(),
+        conf={},
+        error_message=length_error)
+    start_error = "The value of parameter(s) `start` in `slice` is invalid: Expects a positive or a negative value for `start`, but got"\
+        if is_databricks_runtime() or is_spark_400_or_later()\
+        else "Unexpected value for start in function slice: SQL array indices start at 1."
+    assert_gpu_and_cpu_error(
+        lambda spark: two_col_df(spark, data_gen, small_gen).selectExpr(
+            'if(b >= 5, slice(a, b - b, 5), NULL)').collect(),
+        conf={},
+        error_message=start_error)
 
 
 @pytest.mark.parametrize('data_gen', array_item_test_gens, ids=idfn)
@@ -997,6 +1097,77 @@ def test_arrays_overlap_before_spark313(data_gen):
             'arrays_overlap(array(3, 4), array(1, 2))',
             'arrays_overlap(array(), array(1, 2))')
     )
+
+def _spark_has_array_set_ops_float_normalization():
+    version = spark_version_tuple()
+    return ((is_spark_40x() and version >= (4, 0, 5))
+            or (is_spark_41x() and version >= (4, 1, 4))
+            or version >= (4, 2, 0))
+
+
+@pytest.mark.skipif(not _spark_has_array_set_ops_float_normalization(),
+                    reason="This Spark version does not normalize array set operations")
+@pytest.mark.parametrize('element_type', ['float', 'double'])
+@validate_execs_in_gpu_plan('GpuProjectExec')
+def test_array_set_ops_float_normalization(element_type):
+    data = [
+        ([0.0, -0.0, float('nan'), float('nan')],
+         [-0.0, float('nan'), 1.0]),
+        ([float('nan'), -0.0], [0.0, float('nan')])
+    ]
+
+    cpu, gpu = run_with_cpu_and_gpu(
+        lambda spark: spark.createDataFrame(
+            data, f'a array<{element_type}>, b array<{element_type}>').selectExpr(
+                'sort_array(array_distinct(a))',
+                'sort_array(array_intersect(a, b))',
+                'sort_array(array_union(a, b))',
+                'sort_array(array_except(a, b))',
+                'arrays_overlap(a, b)'),
+        'COLLECT')
+    assert_equal_with_signed_zero(cpu, gpu)
+
+@pytest.mark.skipif(not _spark_has_array_set_ops_float_normalization(),
+                    reason="This Spark version does not normalize array set operations")
+@pytest.mark.parametrize('element_type', ['float', 'double'])
+@validate_execs_in_gpu_plan('GpuProjectExec')
+def test_array_distinct_nested_float_normalization(element_type):
+    data = [([[-0.0], [0.0], [float('nan')], [float('nan')]],)]
+
+    cpu, gpu = run_with_cpu_and_gpu(
+        lambda spark: spark.createDataFrame(
+            data, f'a array<array<{element_type}>>').selectExpr('array_distinct(a)'),
+        'COLLECT')
+    assert_equal_with_signed_zero(cpu, gpu)
+
+@pytest.mark.skipif(not _spark_has_array_set_ops_float_normalization(),
+                    reason="This Spark version does not normalize array set operations")
+@pytest.mark.parametrize('element_type', ['float', 'double'])
+@validate_execs_in_gpu_plan('GpuProjectExec')
+def test_array_distinct_struct_float_normalization(element_type):
+    data = [([
+        (-0.0, 1), (0.0, 2), (float('nan'), 3),
+        (float('nan'), 3), (None, 4), None
+    ],)]
+
+    cpu, gpu = run_with_cpu_and_gpu(
+        lambda spark: spark.createDataFrame(
+            data, f'a array<struct<x:{element_type},tag:int>>').selectExpr(
+                'array_distinct(a)'),
+        'COLLECT')
+    assert_equal_with_signed_zero(cpu, gpu)
+
+@pytest.mark.skipif(not _spark_has_array_set_ops_float_normalization(),
+                    reason="This Spark version does not normalize array set operations")
+@allow_non_gpu('ArrayUnion')
+def test_array_union_nested_float_fallback():
+    data = [([[-0.0]], [[0.0]])]
+
+    assert_gpu_fallback_collect(
+        lambda spark: spark.createDataFrame(
+            data, 'a array<array<double>>, b array<array<double>>').selectExpr(
+                'array_union(a, b)'),
+        'ArrayUnion')
 
 @pytest.mark.parametrize('data_gen', [ByteGen(special_cases=[-10, 0, 10]), ShortGen(special_cases=[-10, 0, 10]), 
                                       IntegerGen(special_cases=[-10, 0, 10]), LongGen(special_cases=[-10, 0, 10])], ids=idfn)
