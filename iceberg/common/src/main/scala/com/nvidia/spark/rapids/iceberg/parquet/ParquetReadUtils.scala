@@ -55,6 +55,7 @@ object ParquetReadUtils {
       filter: Expression,
       caseSensitive: Boolean,
       dictFilterTime: GpuMetric,
+      dictLoadTime: GpuMetric,
       bloomFilterTime: GpuMetric,
       bloomLoadTime: GpuMetric): IntPredicate = {
     // Older filters treat absent columns as null, ignoring initial defaults. Spark must
@@ -65,7 +66,7 @@ object ParquetReadUtils {
       val stats = new ParquetMetricsRowGroupFilter(requiredSchema, filter, caseSensitive)
       val dictionary = new ParquetDictionaryRowGroupFilter(requiredSchema, filter, caseSensitive)
       val bloom = new ParquetBloomRowGroupFilter(requiredSchema, filter, caseSensitive)
-      val dictionaries = GpuParquetDictionaryPageReadStore.factory(inputFile, options)
+      val dictionaries = GpuParquetDictionaryPageReadStore.factory(inputFile, options, dictLoadTime)
       val blooms = GpuParquetBloomFilterReader.factory(inputFile, bloomLoadTime)
       val blocks = reader.getRowGroups
       val shouldRead: IntPredicate = (index: Int) => {

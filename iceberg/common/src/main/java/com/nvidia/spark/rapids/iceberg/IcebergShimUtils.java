@@ -117,11 +117,11 @@ public interface IcebergShimUtils {
     default IntPredicate rowGroupFilter(
             ParquetFileReader reader, IcebergInputFile inputFile, ParquetReadOptions options,
             Schema requiredSchema, MessageType fileSchema, Expression filter,
-            boolean caseSensitive, GpuMetric dictFilterTime, GpuMetric bloomFilterTime,
-            GpuMetric bloomLoadTime) {
+            boolean caseSensitive, GpuMetric dictFilterTime, GpuMetric dictLoadTime,
+            GpuMetric bloomFilterTime, GpuMetric bloomLoadTime) {
         return ParquetReadUtils.rowGroupFilter(
                 reader, inputFile, options, requiredSchema, fileSchema, filter, caseSensitive,
-                dictFilterTime, bloomFilterTime, bloomLoadTime);
+                dictFilterTime, dictLoadTime, bloomFilterTime, bloomLoadTime);
     }
 
     /** Iceberg 1.6 does not expose bloom lengths; read the header to find the body size. */

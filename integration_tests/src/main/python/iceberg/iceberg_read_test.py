@@ -1438,6 +1438,7 @@ def test_iceberg_parquet_dictionary_filter_read(spark_tmp_table_factory, reader_
     with_cpu_session(setup)
 
     conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.rapids.sql.metrics.level': 'DEBUG',
             'spark.sql.adaptive.enabled': 'false'}
 
     for predicate, expect_rows in (
@@ -1453,6 +1454,7 @@ def test_iceberg_parquet_dictionary_filter_read(spark_tmp_table_factory, reader_
             return df
 
         assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+        assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictLoadTime') > 0
         assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictFilterTime') > 0
         scan_rows = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputRows')
         scan_batches = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputBatches')

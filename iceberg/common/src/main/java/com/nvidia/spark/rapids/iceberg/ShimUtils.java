@@ -112,11 +112,11 @@ public class ShimUtils {
     public static IntPredicate rowGroupFilter(
             ParquetFileReader reader, IcebergInputFile inputFile, ParquetReadOptions options,
             Schema requiredSchema, MessageType fileSchema, Expression filter,
-            boolean caseSensitive, GpuMetric dictFilterTime, GpuMetric bloomFilterTime,
-            GpuMetric bloomLoadTime) {
+            boolean caseSensitive, GpuMetric dictFilterTime, GpuMetric dictLoadTime,
+            GpuMetric bloomFilterTime, GpuMetric bloomLoadTime) {
         return IMPL.rowGroupFilter(
                 reader, inputFile, options, requiredSchema, fileSchema, filter, caseSensitive,
-                dictFilterTime, bloomFilterTime, bloomLoadTime);
+                dictFilterTime, dictLoadTime, bloomFilterTime, bloomLoadTime);
     }
 
     public static int bloomFilterLength(ColumnChunkMetaData column) {
