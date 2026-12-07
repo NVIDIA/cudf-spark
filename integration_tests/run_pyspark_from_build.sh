@@ -194,12 +194,87 @@ is_databricks_runtime_arg() {
 
 select_utf8_locale() {
     local candidate charmap
-    for candidate in en_US.UTF-8 C.UTF-8 C.utf8; do
+    for candidate in "$@"; do
         if charmap=$(LC_ALL="$candidate" locale charmap 2>/dev/null) && [[ "$charmap" == "UTF-8" ]]; then
             printf '%s' "$candidate"
             return 0
         fi
     done
+    return 1
+}
+
+has_spark_conf_file_executor_locale() {
+    local conf_file=$1
+    [[ -f "$conf_file" ]] || return 1
+    grep -Eq '^[[:space:]]*spark\.executorEnv\.LC_ALL([[:space:]]+|=)' "$conf_file"
+}
+
+has_explicit_executor_locale_conf() {
+    if [[ -n "${PYSP_TEST_spark_executorEnv_LC_ALL:-}" ]]; then
+        return 0
+    fi
+
+    local flags="${SPARK_SUBMIT_FLAGS:-} ${PYSPARK_SUBMIT_ARGS:-}"
+    local -a words=()
+    local idx=0 token="" next="" props_file="" has_props_file=false
+    IFS=$' \t\n' read -r -a words <<< "$flags"
+    while (( idx < ${#words[@]} )); do
+        token="${words[$idx]}"
+        case "$token" in
+            --conf|-c)
+                if (( idx + 1 < ${#words[@]} )); then
+                    next="${words[$((idx + 1))]}"
+                    next="${next#\"}"
+                    next="${next#\'}"
+                    if [[ "$next" == spark.executorEnv.LC_ALL=* ]]; then
+                        return 0
+                    fi
+                    idx=$((idx + 1))
+                fi
+                ;;
+            --conf=*|-c=*)
+                next="${token#*=}"
+                next="${next#\"}"
+                next="${next#\'}"
+                if [[ "$next" == spark.executorEnv.LC_ALL=* ]]; then
+                    return 0
+                fi
+                ;;
+            --properties-file)
+                if (( idx + 1 < ${#words[@]} )); then
+                    props_file="${words[$((idx + 1))]}"
+                    props_file="${props_file#\"}"
+                    props_file="${props_file%\"}"
+                    props_file="${props_file#\'}"
+                    props_file="${props_file%\'}"
+                    has_props_file=true
+                    if has_spark_conf_file_executor_locale "$props_file"; then
+                        return 0
+                    fi
+                    idx=$((idx + 1))
+                fi
+                ;;
+            --properties-file=*)
+                props_file="${token#--properties-file=}"
+                props_file="${props_file#\"}"
+                props_file="${props_file%\"}"
+                props_file="${props_file#\'}"
+                props_file="${props_file%\'}"
+                has_props_file=true
+                if has_spark_conf_file_executor_locale "$props_file"; then
+                    return 0
+                fi
+                ;;
+        esac
+        idx=$((idx + 1))
+    done
+
+    if [[ "$has_props_file" == false ]]; then
+        local default_conf="${SPARK_CONF_DIR:-${SPARK_HOME}/conf}/spark-defaults.conf"
+        if has_spark_conf_file_executor_locale "$default_conf"; then
+            return 0
+        fi
+    fi
     return 1
 }
 
@@ -219,23 +294,26 @@ then
 else
     echo "WILL RUN TESTS WITH SPARK_HOME: ${SPARK_HOME}"
     # Default PySpark integration tests to a UTF-8 locale so driver and executor JVMs
-    # share UTF-8 charset and filename encoding. Preserve an explicit LC_ALL so callers
-    # can still run non-UTF-8 fallback tests such as regexp_no_unicode_test.py.
-    if [[ -z "${LC_ALL:-}" && "$(locale charmap 2>/dev/null || true)" != "UTF-8" ]]; then
-        if utf8_locale=$(select_utf8_locale); then
+    # share UTF-8 charset and filename encoding. Preserve explicit LC_ALL and Spark
+    # executorEnv.LC_ALL overrides, and derive automatic executor defaults from a
+    # common worker UTF-8 locale rather than forwarding an arbitrary driver LANG.
+    caller_lc_all="${LC_ALL:-}"
+    if [[ -z "$caller_lc_all" && "$(locale charmap 2>/dev/null || true)" != "UTF-8" ]]; then
+        if utf8_locale=$(select_utf8_locale en_US.UTF-8 C.UTF-8 C.utf8); then
             export LC_ALL="$utf8_locale"
         else
             echo "Set LC_ALL to an installed UTF-8 locale before running integration tests." >&2
             exit 1
         fi
     fi
-    if [[ -z "${PYSP_TEST_spark_executorEnv_LC_ALL:-}" ]]; then
-        effective_locale="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
-        if [[ -z "$effective_locale" ]]; then
-            effective_locale=$(select_utf8_locale || true)
-        fi
-        if [[ -n "$effective_locale" ]]; then
-            export PYSP_TEST_spark_executorEnv_LC_ALL="$effective_locale"
+    if ! has_explicit_executor_locale_conf; then
+        if [[ -n "$caller_lc_all" ]]; then
+            export PYSP_TEST_spark_executorEnv_LC_ALL="$caller_lc_all"
+        else
+            executor_locale=$(select_utf8_locale C.UTF-8 C.utf8 en_US.UTF-8 || true)
+            if [[ -n "$executor_locale" ]]; then
+                export PYSP_TEST_spark_executorEnv_LC_ALL="$executor_locale"
+            fi
         fi
     fi
 
