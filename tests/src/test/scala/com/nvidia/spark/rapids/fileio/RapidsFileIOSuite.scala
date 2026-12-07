@@ -554,6 +554,28 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       }
     }
 
+    test(s"a $format write closes FileIO before commitTask so close failure aborts cleanly") {
+      withTempPath { root =>
+        Files.createDirectories(root.toPath)
+        val data = new File(root, "data")
+        val conf = new SparkConf()
+          .set(prefix + "impl", classOf[FailingCloseWriteFileIO].getName)
+          .set(prefix + "recordDir", root.getPath)
+          .set("spark.hadoop.mapreduce.fileoutputcommitter.algorithm.version", "2")
+        intercept[Exception] {
+          withGpuSparkSession(spark =>
+            spark.range(0, 12, 1, 1).write.format(format).save(data.getPath), conf)
+        }
+        val closed = root.listFiles().filter(_.getName.startsWith("closed-"))
+        assert(closed.length == 1)
+        val committed = Option(data.listFiles()).getOrElse(Array.empty)
+          .filter(_.getName.endsWith("." + format))
+        assert(committed.isEmpty,
+          s"Expected aborted job to leave no committed .$format files, found: " +
+            committed.map(_.getName).mkString(", "))
+      }
+    }
+
     test(s"GPU $format writes and both reader factories use the configured FileIO") {
       withTempPath { root =>
         Files.createDirectories(root.toPath)
@@ -617,5 +639,12 @@ class BlockingCloseableFileIO(options: JMap[String, String])
 
   override def close(): Unit = {
     BlockingCloseableFileIO.closedCount.incrementAndGet()
+  }
+}
+
+class FailingCloseWriteFileIO(options: JMap[String, String]) extends RecordingFileIO(options) {
+  override def close(): Unit = {
+    super.close()
+    throw new java.io.IOException("Simulated FileIO close failure")
   }
 }
