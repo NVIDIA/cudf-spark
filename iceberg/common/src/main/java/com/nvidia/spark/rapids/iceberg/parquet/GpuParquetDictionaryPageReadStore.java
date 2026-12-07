@@ -17,7 +17,6 @@
 package com.nvidia.spark.rapids.iceberg.parquet;
 
 import java.io.Closeable;
-import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -49,8 +48,8 @@ import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
 
 /** Owns decoded dictionary pages loaded directly through PerfIO for one row group. */
 public final class GpuParquetDictionaryPageReadStore implements DictionaryPageReadStore, Closeable {
-  private static final int INITIAL_HEADER_READ_SIZE = 4096;
-  private static final int MAX_HEADER_READ_SIZE = 8 * 1024 * 1024;
+  private static final int HEADER_READ_SIZE = 4096;
+  private static final int MAX_INITIAL_READ_SIZE = 8 * 1024 * 1024;
   private final RapidsInputFile inputFile;
   private final ParquetReadOptions options;
   private final ParquetMetadataConverter converter;
@@ -99,74 +98,29 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
     byte[] compressedBody;
     int uncompressedSize;
     DictionaryPageHeader dictHeader;
-    try (HeaderRead headerRead = readPageHeader(fileSize, start, limit, initialSize)) {
-      PageHeader pageHeader = headerRead.pageHeader;
+    try (HostMemoryBuffer initial = readRange(fileSize, start, initialSize);
+         HostMemoryInputStream in = new HostMemoryInputStream(initial, initial.getLength())) {
+      PageHeader pageHeader = Util.readPageHeader(in);
       if (!pageHeader.isSetDictionary_page_header()) {
         return null;
       }
+      int headerSize = (int) in.getPos();
       int compressedSize = pageHeader.getCompressed_page_size();
       uncompressedSize = pageHeader.getUncompressed_page_size();
       dictHeader = pageHeader.getDictionary_page_header();
-      validatePageSizes(start, limit, headerRead.headerSize, compressedSize, uncompressedSize,
-          dictHeader);
-      compressedBody = readCompressedBody(headerRead, fileSize, start, compressedSize);
+      validatePageSizes(start, limit, headerSize, compressedSize, uncompressedSize, dictHeader);
+      compressedBody = readCompressedBody(initial, fileSize, start, headerSize, compressedSize);
     }
     return decodeDictionaryPage(column, compressedBody, uncompressedSize, dictHeader);
   }
 
   private static int initialReadSize(ColumnChunkMetaData column, long start, long limit) {
-    // When firstDataPageOffset follows start, that span usually holds the entire dictionary page.
+    // When firstDataPageOffset follows start, that span holds the full dictionary page.
     long span = column.getFirstDataPageOffset() - start;
-    if (span > 0 && span <= limit - start && span <= MAX_HEADER_READ_SIZE) {
+    if (span > 0 && span <= limit - start && span <= MAX_INITIAL_READ_SIZE) {
       return (int) span;
     }
-    return (int) Math.min(INITIAL_HEADER_READ_SIZE, limit - start);
-  }
-
-  private HeaderRead readPageHeader(long fileSize, long start, long limit, int initialSize)
-      throws IOException {
-    HostMemoryBuffer buf = readRange(fileSize, start, initialSize);
-    try {
-      while (true) {
-        HostMemoryInputStream in = new HostMemoryInputStream(buf, buf.getLength());
-        try {
-          PageHeader pageHeader = Util.readPageHeader(in);
-          return new HeaderRead(buf, pageHeader, (int) in.getPos());
-        } catch (IOException failure) {
-          if (in.available() != 0) {
-            throw failure;
-          }
-          // Header did not fit in the initial buffer; double the read window up to the column cap.
-          int currentLen = (int) buf.getLength();
-          long maxHeader = Math.min(limit - start, MAX_HEADER_READ_SIZE);
-          int next = (int) Math.min(maxHeader, (long) currentLen * 2);
-          if (next <= currentLen) {
-            throw new EOFException("Truncated Parquet dictionary header at " + start);
-          }
-          HostMemoryBuffer grown = growHeaderBuffer(buf, fileSize, start, currentLen, next);
-          buf.close();
-          buf = grown;
-        }
-      }
-    } catch (Throwable failure) {
-      buf.close();
-      throw failure;
-    }
-  }
-
-  private HostMemoryBuffer growHeaderBuffer(HostMemoryBuffer buf, long fileSize, long start,
-      int currentLen, int nextLen) throws IOException {
-    try (HostMemoryBuffer extra = readRange(fileSize, start + currentLen, nextLen - currentLen)) {
-      HostMemoryBuffer combined = HostMemoryBuffer.allocate(nextLen, false);
-      try {
-        combined.copyFromHostBuffer(0, buf, 0, currentLen);
-        combined.copyFromHostBuffer(currentLen, extra, 0, nextLen - currentLen);
-        return combined;
-      } catch (Throwable failure) {
-        combined.close();
-        throw failure;
-      }
-    }
+    return (int) Math.min(HEADER_READ_SIZE, limit - start);
   }
 
   private static void validatePageSizes(long start, long limit, int headerSize, int compressedSize,
@@ -179,14 +133,14 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
     }
   }
 
-  private byte[] readCompressedBody(HeaderRead headerRead, long fileSize, long start,
-      int compressedSize) throws IOException {
+  private byte[] readCompressedBody(HostMemoryBuffer initial, long fileSize, long start,
+      int headerSize, int compressedSize) throws IOException {
     byte[] body = new byte[compressedSize];
-    int currentLen = (int) headerRead.buf.getLength();
-    int have = Math.min(compressedSize, currentLen - headerRead.headerSize);
-    headerRead.buf.getBytes(body, 0, headerRead.headerSize, have);
+    int initialLen = (int) initial.getLength();
+    int have = Math.min(compressedSize, initialLen - headerSize);
+    initial.getBytes(body, 0, headerSize, have);
     if (have < compressedSize) {
-      try (HostMemoryBuffer rest = readRange(fileSize, start + currentLen, compressedSize - have)) {
+      try (HostMemoryBuffer rest = readRange(fileSize, start + initialLen, compressedSize - have)) {
         rest.getBytes(body, have, 0, compressedSize - have);
       }
     }
@@ -251,23 +205,6 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
     buffers.clear();
     if (firstFailure != null) {
       throw firstFailure;
-    }
-  }
-
-  private static final class HeaderRead implements Closeable {
-    final HostMemoryBuffer buf;
-    final PageHeader pageHeader;
-    final int headerSize;
-
-    HeaderRead(HostMemoryBuffer buf, PageHeader pageHeader, int headerSize) {
-      this.buf = buf;
-      this.pageHeader = pageHeader;
-      this.headerSize = headerSize;
-    }
-
-    @Override
-    public void close() {
-      buf.close();
     }
   }
 

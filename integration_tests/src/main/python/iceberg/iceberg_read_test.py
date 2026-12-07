@@ -1425,8 +1425,14 @@ def test_iceberg_parquet_bloom_filter_read(spark_tmp_table_factory, reader_type)
 
 @iceberg
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
+@pytest.mark.parametrize('predicate,expect_rows', [
+    ("c1 = '2'", True),
+    ("c1 = '1.5'", False),
+    ("c0 = 1 AND c1 = '1.5'", False),
+])
 @ignore_order(local=True)
-def test_iceberg_parquet_dictionary_filter_read(spark_tmp_table_factory, reader_type):
+def test_iceberg_parquet_dictionary_filter_read(
+        spark_tmp_table_factory, reader_type, predicate, expect_rows):
     table_name = get_full_table_name(spark_tmp_table_factory)
 
     def setup(spark):
@@ -1443,28 +1449,24 @@ def test_iceberg_parquet_dictionary_filter_read(spark_tmp_table_factory, reader_
             'spark.rapids.sql.metrics.level': 'DEBUG',
             'spark.sql.adaptive.enabled': 'false'}
 
-    for predicate, expect_rows in (
-            ("c1 = '2'", True),
-            ("c1 = '1.5'", False),
-            ("c0 = 1 AND c1 = '1.5'", False)):
-        gpu_frames = []
+    gpu_frames = []
 
-        def read(spark, pred=predicate):
-            df = spark.sql(f'SELECT c0, c1 FROM {table_name} WHERE {pred}')
-            if spark.conf.get('spark.rapids.sql.enabled') == 'true':
-                gpu_frames.append(df)
-            return df
+    def read(spark):
+        df = spark.sql(f'SELECT c0, c1 FROM {table_name} WHERE {predicate}')
+        if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+            gpu_frames.append(df)
+        return df
 
-        assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
-        assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictLoadTime') > 0
-        assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictFilterTime') > 0
-        scan_rows = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputRows')
-        scan_batches = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputBatches')
-        if expect_rows:
-            assert scan_rows > 0
-        else:
-            assert scan_rows == 0
-            assert scan_batches == 0
+    assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+    assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictLoadTime') > 0
+    assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictFilterTime') > 0
+    scan_rows = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputRows')
+    scan_batches = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputBatches')
+    if expect_rows:
+        assert scan_rows > 0
+    else:
+        assert scan_rows == 0
+        assert scan_batches == 0
 
 
 @iceberg
