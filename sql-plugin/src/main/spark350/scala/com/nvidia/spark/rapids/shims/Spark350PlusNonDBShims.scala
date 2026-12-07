@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,17 +15,9 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "350"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "400"}
-{"spark": "401"}
+{"spark":["350","400","420"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
+
 package com.nvidia.spark.rapids.shims
 
 import com.nvidia.spark.rapids._
@@ -39,7 +31,7 @@ import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Discard, Keep, Spl
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.TableCacheQueryStageExec
 import org.apache.spark.sql.execution.datasources.{FileFormat, FilePartition, FileScanRDD, PartitionedFile}
-import org.apache.spark.sql.execution.datasources.v2.{AppendDataExec, MergeRowsExec, OverwriteByExpressionExec, OverwritePartitionsDynamicExec, ReplaceDataExec, WriteDeltaExec}
+import org.apache.spark.sql.execution.datasources.v2.{MergeRowsExec, OverwritePartitionsDynamicExec, ReplaceDataExec, WriteDeltaExec}
 import org.apache.spark.sql.execution.window.WindowGroupLimitExec
 import org.apache.spark.sql.rapids.execution.python.GpuPythonUDAF
 import org.apache.spark.sql.types.{StringType, StructType}
@@ -182,13 +174,6 @@ trait Spark350PlusNonDBShims extends Spark340PlusNonDBShims {
             TypeSig.STRUCT + TypeSig.ARRAY + TypeSig.MAP).nested(),
           TypeSig.all),
         (limit, conf, p, r) => new GpuWindowGroupLimitExecMeta(limit, conf, p, r)),
-      exec[AppendDataExec](
-        "Append data into a datasource V2 table",
-        ExecChecks((TypeSig.commonCudfTypes + TypeSig.DECIMAL_128 +
-          TypeSig.STRUCT + TypeSig.MAP + TypeSig.ARRAY + TypeSig.BINARY +
-          GpuTypeShims.additionalCommonOperatorSupportedTypes).nested(),
-          TypeSig.all),
-        (p, conf, parent, r) => new AppendDataExecMeta(p, conf, parent, r)),
       exec[OverwritePartitionsDynamicExec](
         "Overwrite partitions dynamically in a datasource V2 table",
         ExecChecks((TypeSig.commonCudfTypes + TypeSig.DECIMAL_128 +
@@ -196,13 +181,6 @@ trait Spark350PlusNonDBShims extends Spark340PlusNonDBShims {
           GpuTypeShims.additionalCommonOperatorSupportedTypes).nested(),
           TypeSig.all),
         (p, conf, parent, r) => new OverwritePartitionsDynamicExecMeta(p, conf, parent, r)),
-      exec[OverwriteByExpressionExec](
-        "Overwrite data in a datasource V2 table",
-        ExecChecks((TypeSig.commonCudfTypes + TypeSig.DECIMAL_128 +
-          TypeSig.STRUCT + TypeSig.MAP + TypeSig.ARRAY + TypeSig.BINARY +
-          GpuTypeShims.additionalCommonOperatorSupportedTypes).nested(),
-          TypeSig.all),
-        (p, conf, parent, r) => new OverwriteByExpressionExecMeta(p, conf, parent, r)),
       exec[ReplaceDataExec](
         "Replace data in a datasource V2 table (for copy-on-write DELETE operations)",
         ExecChecks((TypeSig.commonCudfTypes + TypeSig.DECIMAL_128 +

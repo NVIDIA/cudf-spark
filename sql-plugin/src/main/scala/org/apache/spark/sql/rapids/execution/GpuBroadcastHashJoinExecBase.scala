@@ -20,15 +20,17 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.shims.{GpuBroadcastJoinMeta, ShimBinaryExecNode}
 
+import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.{JoinType, LeftAnti}
-import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, UnspecifiedDistribution}
+import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, Partitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelationBroadcastMode}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 abstract class GpuBroadcastHashJoinMetaBase(
@@ -46,32 +48,25 @@ abstract class GpuBroadcastHashJoinMetaBase(
     join.condition.map(GpuOverrides.wrapExpr(_, conf, Some(this)))
   val buildSide: GpuBuildSide = GpuJoinUtils.getGpuBuildSide(join.buildSide)
 
-  /**
-   * Compute column indices for gather optimization. This analyzes the parent node to determine
-   * which columns are actually needed from the join output.
-   *
-   * @param postJoinFilterCondition optional post-join filter condition whose referenced
-   *                                columns must be preserved
-   * @return tuple of (leftColumnIndices, rightColumnIndices), each None if all columns needed
-   */
-  protected def computeGatherColumnIndices(
-      postJoinFilterCondition: Option[Expression]
-  ): (Option[Array[Int]], Option[Array[Int]]) = {
-    if (!conf.joinOptimizeColumnGather) {
-      return (None, None)
-    }
-    // Compute full join output to analyze what parent needs
-    val fullOutput = GpuHashJoin.output(join.joinType, join.left.output, join.right.output)
-    val requiredExprIds = JoinOutputAnalysis.getRequiredOutputColumns(
-      this, fullOutput, postJoinFilterCondition)
-    JoinOutputAnalysis.computeGatherIndices(
-      requiredExprIds, join.left.output, join.right.output)
-  }
-
   override val namedChildExprs: Map[String, Seq[BaseExprMeta[_]]] =
     JoinTypeChecks.equiJoinMeta(leftKeys, rightKeys, conditionMeta)
 
   override val childExprs: Seq[BaseExprMeta[_]] = leftKeys ++ rightKeys ++ conditionMeta
+
+  override protected def runChildExprBridgeOptimization(): Unit = {
+    GpuCpuBridgeOptimizer.checkAndOptimizeExpressionMetas(leftKeys ++ rightKeys)
+    conditionMeta.foreach { cond =>
+      val leftExprIds = join.left.output.map(_.exprId)
+      val rightExprIds = join.right.output.map(_.exprId)
+      if (AstUtil.canExtractNonAstConditionIfNeed(cond, leftExprIds, rightExprIds)) {
+        GpuCpuBridgeOptimizer.checkAndOptimizeNonAstSubtrees(cond)
+      } else {
+        // Inner joins can consume a bridged post-filter. Joins that require an AST condition
+        // will call requireAstForGpuOn later and reject GPU execution if the bridge remains.
+        GpuCpuBridgeOptimizer.checkAndOptimizeExpressionMetas(Seq(cond))
+      }
+    }
+  }
 
   override def tagPlanForGpu(): Unit = {
     GpuHashJoin.tagJoin(this, join.joinType, buildSide, join.leftKeys, join.rightKeys,
@@ -116,6 +111,21 @@ abstract class GpuBroadcastHashJoinMetaBase(
   def convertToGpu(): GpuExec
 }
 
+object GpuBroadcastHashJoinExecBase {
+  /**
+   * Binds a build-side projection that the executor's hash-build cache keeps for rebuilds, which
+   * can run in a later task. It has no metrics, since it can outlive the task that creates it.
+   * It also leaves both Project AST backends disabled, which drops the wrappers in the Project
+   * list, because Project AST evaluators release their native state when the task that compiled
+   * them completes, even if another task is still evaluating.
+   */
+  private[execution] def bindCachedBuildSideProjection(
+      projectList: Seq[NamedExpression],
+      input: Seq[Attribute],
+      conf: SQLConf): GpuTieredProject =
+    GpuBindReferences.bindGpuReferencesTieredNoMetrics(projectList, input, conf)
+}
+
 abstract class GpuBroadcastHashJoinExecBase(
     leftKeys: Seq[Expression],
     rightKeys: Seq[Expression],
@@ -124,11 +134,15 @@ abstract class GpuBroadcastHashJoinExecBase(
     override val condition: Option[Expression],
     left: SparkPlan,
     right: SparkPlan,
-    isNullAwareAntiJoin: Boolean,
-    override val leftGatherColumnIndices: Option[Array[Int]] = None,
-    override val rightGatherColumnIndices: Option[Array[Int]] = None)
-    extends ShimBinaryExecNode with GpuHashJoin {
+    isNullAwareAntiJoin: Boolean) extends ShimBinaryExecNode with GpuHashJoin {
   import GpuMetric._
+
+  // Mirror Spark BroadcastHashJoinExec: show skew status in plan strings after AQE
+  // OptimizeSkewedJoin (Spark 4.2+). Subclasses override isSkewJoin when propagating
+  // the CPU flag; older Spark versions keep the GpuHashJoin default of false.
+  override def nodeName: String = {
+    if (isSkewJoin) super.nodeName + "(skew=true)" else super.nodeName
+  }
 
   // Same checks as Spark
   if (isNullAwareAntiJoin) {
@@ -141,17 +155,19 @@ abstract class GpuBroadcastHashJoinExecBase(
 
   override val outputRowsLevel: MetricsLevel = ESSENTIAL_LEVEL
   override val outputBatchesLevel: MetricsLevel = MODERATE_LEVEL
-  override lazy val additionalMetrics: Map[String, GpuMetric] = Map(
+  override lazy val additionalMetrics: Map[String, GpuMetric] = broadcastJoinMetrics
+
+  protected def broadcastJoinMetrics: Map[String, GpuMetric] = Map(
     OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
     STREAM_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_STREAM_TIME),
     JOIN_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_TIME),
-    NUM_DISTINCT_JOINS -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_DISTINCT_JOINS),
-    NUM_HASH_JOINS -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_HASH_JOINS),
-    NUM_SORT_MERGE_JOINS -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_SORT_MERGE_JOINS),
-    JOIN_DISTINCT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_DISTINCT_TIME),
-    JOIN_HASH_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_HASH_TIME),
-    JOIN_SORT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_SORT_TIME),
-    JOIN_KEY_REMAP_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_KEY_REMAP_TIME))
+    HASH_TABLE_BUILDS -> createMetric(DEBUG_LEVEL, DESCRIPTION_HASH_TABLE_BUILDS),
+    HASH_TABLE_REBUILDS -> createMetric(DEBUG_LEVEL, DESCRIPTION_HASH_TABLE_REBUILDS),
+    HASH_TABLE_REUSES -> createMetric(DEBUG_LEVEL, DESCRIPTION_HASH_TABLE_REUSES),
+    CPU_BRIDGE_PROCESSING_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
+      DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),
+    CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
+      DESCRIPTION_CPU_BRIDGE_WAIT_TIME))
 
   override def requiredChildDistribution: Seq[Distribution] = {
     val mode = HashedRelationBroadcastMode(buildKeys)
@@ -163,13 +179,69 @@ abstract class GpuBroadcastHashJoinExecBase(
     }
   }
 
-  def broadcastExchange: GpuBroadcastExchangeExec = buildPlan match {
+  override protected def fullOutputPartitioning: Partitioning = streamedPlan.outputPartitioning
+
+  private def splitBroadcastPlan(plan: SparkPlan): (SparkPlan, List[GpuProjectExec]) = plan match {
+    case project: GpuProjectExec =>
+      val (broadcastPlan, projects) = splitBroadcastPlan(project.child)
+      (broadcastPlan, project :: projects)
+    case _ =>
+      (plan, List.empty)
+  }
+
+  protected def getBroadcastPlan(plan: SparkPlan): SparkPlan = splitBroadcastPlan(plan)._1
+
+  def broadcastExchange: GpuBroadcastExchangeExec = getBroadcastPlan(buildPlan) match {
     case bqse: BroadcastQueryStageExec if bqse.plan.isInstanceOf[GpuBroadcastExchangeExec] =>
       bqse.plan.asInstanceOf[GpuBroadcastExchangeExec]
     case bqse: BroadcastQueryStageExec if bqse.plan.isInstanceOf[ReusedExchangeExec] =>
       bqse.plan.asInstanceOf[ReusedExchangeExec].child.asInstanceOf[GpuBroadcastExchangeExec]
     case gpu: GpuBroadcastExchangeExec => gpu
     case reused: ReusedExchangeExec => reused.child.asInstanceOf[GpuBroadcastExchangeExec]
+  }
+
+  @transient private lazy val buildSidePostProjects = splitBroadcastPlan(buildPlan)._2.reverse
+
+  private def makeBuildSidePostProjection(
+      bindProject: GpuProjectExec => GpuTieredProject):
+      Option[ColumnarBatch => ColumnarBatch] = {
+    if (buildSidePostProjects.nonEmpty) {
+      val boundProjects = buildSidePostProjects.map(bindProject)
+      Some((batch: ColumnarBatch) => boundProjects.foldLeft(batch) {
+        case (currentBatch, boundProject) =>
+          boundProject.projectAndCloseWithRetrySingleBatch(
+            SpillableColumnarBatch(currentBatch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+      })
+    } else {
+      None
+    }
+  }
+
+  protected def buildSidePostProjection: Option[ColumnarBatch => ColumnarBatch] = {
+    // Spark prepares the build subtree before the join executes. The extracted projects are
+    // evaluated manually, so wait here before binding them and any subsequent cached projection.
+    buildSidePostProjects.foreach(SparkPlanSubqueries.waitForSubqueries)
+    makeBuildSidePostProjection { project =>
+      // Match GpuProjectExec's tiered binding so build-side extraction has the same
+      // splitting, retry, and metric behavior as a normal project.
+      GpuBindReferences.bindGpuReferencesTiered(
+        project.projectList, project.child.output, conf, allMetrics,
+        enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf),
+        enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf))
+    }
+  }
+
+  private def cachedBuildSidePostProjection: Option[ColumnarBatch => ColumnarBatch] = {
+    makeBuildSidePostProjection { project =>
+      GpuBroadcastHashJoinExecBase.bindCachedBuildSideProjection(
+        project.projectList, project.child.output, conf)
+    }
+  }
+
+  protected def buildSidePostProjectionKey: Seq[Seq[Expression]] = {
+    buildSidePostProjects.map { project =>
+      project.projectList.map(_.canonicalized)
+    }
   }
 
   override def doExecute(): RDD[InternalRow] =
@@ -179,22 +251,67 @@ abstract class GpuBroadcastHashJoinExecBase(
   protected def doColumnarBroadcastJoin(): RDD[ColumnarBatch] = {
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val opTime = gpuLongMetric(OP_TIME_LEGACY)
     val streamTime = gpuLongMetric(STREAM_TIME)
+    val joinTime = gpuLongMetric(JOIN_TIME)
+    val hashTableBuilds = gpuLongMetric(HASH_TABLE_BUILDS)
+    val hashTableRebuilds = gpuLongMetric(HASH_TABLE_REBUILDS)
+    val hashTableReuses = gpuLongMetric(HASH_TABLE_REUSES)
 
     val targetSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
     val joinOptions = RapidsConf.getJoinOptions(conf, targetSize)
+      .copy(outputColumns = gatherOutputColumns)
+    val enableHashTableReuse = RapidsConf.HASH_TABLE_REUSE.get(conf)
 
     val broadcastRelation = broadcastExchange.executeColumnarBroadcast[Any]()
 
     val rdd = streamedPlan.executeColumnar()
-    val buildSchema = buildPlan.schema
+    val buildSchema = getBroadcastPlan(buildPlan).schema
+    val postProjectionAndClose = buildSidePostProjection
+    // The cache needs the build and post projection keys to identify a cached build side, and uses
+    // the post projection function during construction and rebuilds. We bind these without metrics,
+    // since they can outlive the task that creates the cached artifact.
+    val (cachedPostProjectionAndClose, cachedPostProjectionKey, cachedBoundBuildKeys) =
+      if (enableHashTableReuse) {
+        (
+          cachedBuildSidePostProjection,
+          buildSidePostProjectionKey,
+          GpuBindReferences.bindGpuReferencesNoMetrics(buildKeys, buildPlan.output))
+      } else {
+        (None, Seq.empty[Seq[Expression]], Seq.empty[GpuExpression])
+      }
     val localIsNullAwareAntiJoin = isNullAwareAntiJoin
+    val localJoinId = id
     rdd.mapPartitions { it =>
-      val (builtBatch, streamIter) =
+      val (broadcastBuiltBatch, streamIter) =
         GpuBroadcastHelper.getBroadcastBuiltBatchAndStreamIter(
           broadcastRelation,
           buildSchema,
           new CollectTimeIterator(NvtxRegistry.BROADCAST_JOIN_STREAM, it, streamTime))
+      val hashBackendProvider = closeOnExcept(broadcastBuiltBatch) { _ =>
+        // Check that the broadcast batch is not an empty relation before we pass it to the join.
+        val broadcastBatch = broadcastRelation.value match {
+          case batch: SerializeConcatHostBuffersDeserializeBatch => Some(batch)
+          case _ => None
+        }
+        if (enableHashTableReuse) {
+          broadcastBatch.map { batch =>
+            val taskContext = TaskContext.get()
+            val demandId = HashBuildDemandId(localJoinId, taskContext.stageId(),
+              taskContext.stageAttemptNumber())
+            val filterOutNulls = GpuHashJoin.buildSideNeedsNullFilter(
+              joinType, compareNullsEqual, buildSide, buildKeys)
+            batch.createCachedHashBackendProvider(buildSide, demandId, cachedPostProjectionKey,
+              cachedBoundBuildKeys, compareNullsEqual, filterOutNulls,
+              cachedPostProjectionAndClose,
+              HashBuildMetrics(hashTableBuilds, hashTableRebuilds, hashTableReuses))
+          }.getOrElse(OnDemandHashBackendProvider)
+        } else {
+          OnDemandHashBackendProvider
+        }
+      }
+      val builtBatch = postProjectionAndClose.map(_(broadcastBuiltBatch))
+          .getOrElse(broadcastBuiltBatch)
       if (localIsNullAwareAntiJoin) {
         // This is to support the null-aware anti join for the LeftAnti join with
         // BuildRight. See the config "spark.sql.optimizeNullAwareAntiJoin".
@@ -215,12 +332,12 @@ abstract class GpuBroadcastHashJoinExecBase(
               boundStreamKeys)
           }
           doJoin(builtBatch, nullFilteredStreamIter, joinOptions, numOutputRows,
-            numOutputBatches, JoinMetrics(gpuLongMetric))
+            numOutputBatches, opTime, joinTime, hashBackendProvider)
         }
       } else {
         // builtBatch will be closed in doJoin
-        doJoin(builtBatch, streamIter, joinOptions, numOutputRows, numOutputBatches,
-          JoinMetrics(gpuLongMetric))
+        doJoin(builtBatch, streamIter, joinOptions, numOutputRows, numOutputBatches, opTime,
+          joinTime, hashBackendProvider)
       }
     }
   }

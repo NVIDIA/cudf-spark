@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,24 +22,17 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf
-import ai.rapids.cudf.{AggregationOverWindow, DType, GroupByOptions, GroupByScanAggregation, NullPolicy, ReplacePolicy, ReplacePolicyWithColumn, Scalar, ScanAggregation, ScanType, Table, WindowOptions}
+import ai.rapids.cudf.{AggregationOverWindow, DType, GroupByOptions, GroupByScanAggregation, NullPolicy, ReplacePolicyWithColumn, RollingAggregation, Scalar, ScanAggregation, ScanType, Table, WindowOptions}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.shims.GpuWindowUtil
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, FrameType, RangeFrame, RowFrame, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{CurrentRow, Expression, FrameType, NullsFirst,
+  RangeFrame, RowFrame, SortOrder}
 import org.apache.spark.sql.types.{ByteType, CalendarIntervalType, DataType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType}
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.unsafe.types.CalendarInterval
 
-
-/**
- * For Scan and GroupBy Scan aggregations nulls are not always treated the same way as they are
- * in window operations. Often we have to run a post processing step and replace them. This
- * groups those two together so we can have a complete picture of how to perform these types of
- * aggregations.
- */
-case class AggAndReplace[T](agg: T, nullReplacePolicy: Option[ReplacePolicy])
 
 /**
  * The class represents a window function and the locations of its deduped inputs after an initial
@@ -93,55 +86,13 @@ case class BoundGpuWindowFunction(
     aggFunc.windowAggregation(inputs).overWindow(windowOpts)
   }
 
-  def windowOutput(cv: cudf.ColumnVector): cudf.ColumnVector = {
+  def windowOutput(cv: cudf.ColumnVector, isRunningBatched: Boolean): cudf.ColumnVector = {
     val aggFunc = windowFunc.asInstanceOf[GpuAggregateWindowFunction]
-    aggFunc.windowOutput(cv)
+    aggFunc.windowOutput(cv, isRunningBatched)
   }
 
   val dataType: DataType = windowFunc.dataType
 }
-
-/**
- * Abstraction for possible range-boundary specifications.
- *
- * This provides type disjunction for Long, BigInt and Double,
- * the three types that might represent a range boundary.
- */
-abstract class RangeBoundaryValue {
-  def long: Long = RangeBoundaryValue.long(this)
-  def bigInt: BigInt = RangeBoundaryValue.bigInt(this)
-  def double: Double = RangeBoundaryValue.double(this)
-}
-
-case class LongRangeBoundaryValue(value: Long) extends RangeBoundaryValue
-case class BigIntRangeBoundaryValue(value: BigInt) extends RangeBoundaryValue
-case class DoubleRangeBoundaryValue(value: Double) extends RangeBoundaryValue
-
-object RangeBoundaryValue {
-
-  def long(boundary: RangeBoundaryValue): Long = boundary match {
-    case LongRangeBoundaryValue(l) => l
-    case other => throw new NoSuchElementException(s"Cannot get `long` from $other")
-  }
-
-  def bigInt(boundary: RangeBoundaryValue): BigInt = boundary match {
-    case BigIntRangeBoundaryValue(b) => b
-    case other => throw new NoSuchElementException(s"Cannot get `bigInt` from $other")
-  }
-
-  def double(boundary: RangeBoundaryValue): Double = boundary match {
-    case DoubleRangeBoundaryValue(d) => d
-    case other => throw new NoSuchElementException(s"Cannot get `double` from $other")
-  }
-
-  def long(value: Long): LongRangeBoundaryValue = LongRangeBoundaryValue(value)
-
-  def bigInt(value: BigInt): BigIntRangeBoundaryValue = BigIntRangeBoundaryValue(value)
-
-  def double(value: Double): DoubleRangeBoundaryValue = DoubleRangeBoundaryValue(value)
-}
-
-case class ParsedBoundary(isUnbounded: Boolean, value: RangeBoundaryValue)
 
 object GroupedAggregations {
   /**
@@ -169,54 +120,92 @@ object GroupedAggregations {
       case RangeFrame =>
         // This gets to be a little more complicated
 
-        // We only support a single column to order by right now, so just verify that.
-        require(orderSpec.length == 1)
+        require(orderSpec.nonEmpty)
         require(orderPositions.length == orderSpec.length)
-        val orderExpr = orderSpec.head
 
-        // We only support basic types for now too
-        val orderType = GpuColumnVector.getNonNestedRapidsType(orderExpr.dataType)
+        if (orderSpec.length == 1) {
+          val orderExpr = orderSpec.head
 
-        val orderByIndex = orderPositions.head
-        val lower = getRangeBoundaryValue(frame.lower, orderType)
-        val upper = getRangeBoundaryValue(frame.upper, orderType)
+          // We only support basic types for now too
+          val orderType = GpuColumnVector.getNonNestedRapidsType(orderExpr.dataType)
 
-        withResource(asScalarRangeBoundary(orderType, lower)) { preceding =>
-          withResource(asScalarRangeBoundary(orderType, upper)) { following =>
-            val windowOptionBuilder = WindowOptions.builder()
-                .minPeriods(1) // Does not currently support custom minPeriods.
-                .orderByColumnIndex(orderByIndex)
+          val orderByIndex = orderPositions.head
+          val lower = getRangeBoundaryValue(frame.lower, orderType)
+          val upper = getRangeBoundaryValue(frame.upper, orderType)
 
-            if (preceding.isEmpty) {
-              windowOptionBuilder.unboundedPreceding()
-            } else {
-              if (orderType == DType.STRING) { // Bounded STRING bounds can only mean "CURRENT ROW".
-                windowOptionBuilder.currentRowPreceding()
+          withResource(asScalarRangeBoundary(orderType, lower)) { preceding =>
+            withResource(asScalarRangeBoundary(orderType, upper)) { following =>
+              val windowOptionBuilder = WindowOptions.builder()
+                  .minPeriods(1) // Does not currently support custom minPeriods.
+                  .orderByColumnIndex(orderByIndex)
+
+              if (preceding.isEmpty) {
+                windowOptionBuilder.unboundedPreceding()
               } else {
-                windowOptionBuilder.preceding(preceding.get)
+                // Bounded STRING bounds can only mean "CURRENT ROW".
+                if (orderType == DType.STRING) {
+                  windowOptionBuilder.currentRowPreceding()
+                } else {
+                  windowOptionBuilder.preceding(preceding.get)
+                }
               }
-            }
 
-            if (following.isEmpty) {
-              windowOptionBuilder.unboundedFollowing()
-            } else {
-              if (orderType == DType.STRING) { // Bounded STRING bounds can only mean "CURRENT ROW".
-                windowOptionBuilder.currentRowFollowing()
+              if (following.isEmpty) {
+                windowOptionBuilder.unboundedFollowing()
               } else {
-                windowOptionBuilder.following(following.get)
+                // Bounded STRING bounds can only mean "CURRENT ROW".
+                if (orderType == DType.STRING) {
+                  windowOptionBuilder.currentRowFollowing()
+                } else {
+                  windowOptionBuilder.following(following.get)
+                }
               }
-            }
 
-            if (orderExpr.isAscending) {
-              windowOptionBuilder.orderByAscending()
-            } else {
-              windowOptionBuilder.orderByDescending()
-            }
+              if (orderExpr.isAscending) {
+                windowOptionBuilder.orderByAscending()
+              } else {
+                windowOptionBuilder.orderByDescending()
+              }
 
-            windowOptionBuilder.build()
+              windowOptionBuilder.build()
+            }
           }
+        } else {
+          val ascending = orderSpec.map(_.isAscending).toArray
+          val nullsFirst = orderSpec.map(_.nullOrdering == NullsFirst).toArray
+          val windowOptionBuilder = WindowOptions.builder()
+              .minPeriods(1) // Does not currently support custom minPeriods.
+              .orderByColumns(
+                orderPositions.toArray,
+                ascending,
+                nullsFirst)
+
+          if (isUnbounded(frame.lower)) {
+            windowOptionBuilder.unboundedPreceding()
+          } else if (isCurrentRow(frame.lower)) {
+            windowOptionBuilder.currentRowPreceding()
+          } else {
+            throw new UnsupportedOperationException(
+              s"Unsupported multi-column RANGE lower-bound ${frame.lower}")
+          }
+
+          if (isUnbounded(frame.upper)) {
+            windowOptionBuilder.unboundedFollowing()
+          } else if (isCurrentRow(frame.upper)) {
+            windowOptionBuilder.currentRowFollowing()
+          } else {
+            throw new UnsupportedOperationException(
+              s"Unsupported multi-column RANGE upper-bound ${frame.upper}")
+          }
+
+          windowOptionBuilder.build()
         }
     }
+  }
+
+  private def isCurrentRow(boundary: Expression): Boolean = boundary match {
+    case special: GpuSpecialFrameBoundary => special.boundary == CurrentRow
+    case _ => false
   }
 
   private def isUnbounded(boundary: Expression): Boolean = boundary match {
@@ -365,6 +354,13 @@ class GroupedAggregations {
   private val runningWindowOptimizedData =
     mutable.HashMap[BoundGpuWindowFunction, ArrayBuffer[Int]]()
 
+  // ANSI integral running RANGE SUMs run through row-wise prefix scans first so every
+  // intra-peer addition is overflow-checked before projecting each peer group's final sum.
+  private val ansiRunningRangeSpecs =
+    mutable.LinkedHashMap[GpuSpecifiedWindowFrame, ArrayBuffer[Int]]()
+
+  def hasAnsiRunningRangeSums: Boolean = ansiRunningRangeSpecs.nonEmpty
+
   /**
    * Add an aggregation.
    * @param win the window this aggregation is over.
@@ -373,6 +369,10 @@ class GroupedAggregations {
    */
   def addAggregation(win: GpuWindowExpression, inputLocs: Array[Int], outputIndex: Int): Unit = {
     val forSpec = if (win.isOptimizedRunningWindow) {
+      if (win.isAnsiRunningRangeSum) {
+        ansiRunningRangeSpecs.getOrElseUpdate(
+          win.normalizedFrameSpec, ArrayBuffer.empty) += outputIndex
+      }
       runningWindowOptimizedData
     } else {
       data.getOrElseUpdate(win.normalizedFrameSpec, mutable.HashMap.empty)
@@ -384,6 +384,7 @@ class GroupedAggregations {
 
   private def doAggInternal(
       frameType: FrameType,
+      isRunningBatched: Boolean,
       boundOrderSpec: Seq[SortOrder],
       orderByPositions: Array[Int],
       partByPositions: Array[Int],
@@ -417,7 +418,7 @@ class GroupedAggregations {
                 outputIndexes.foreach { outIndex =>
                   require(outputColumns(outIndex) == null,
                     "Attempted to overwrite a window output column!!")
-                  outputColumns(outIndex) = func.windowOutput(aggColumn)
+                  outputColumns(outIndex) = func.windowOutput(aggColumn, isRunningBatched)
                 }
             }
           }
@@ -425,23 +426,27 @@ class GroupedAggregations {
     }
   }
 
-  private def doRowAggs(boundOrderSpec: Seq[SortOrder],
+  private def doRowAggs(isRunningBatched: Boolean,
+      boundOrderSpec: Seq[SortOrder],
       orderByPositions: Array[Int],
       partByPositions: Array[Int],
       inputCb: ColumnarBatch,
       outputColumns: Array[cudf.ColumnVector]): Unit = {
     doAggInternal(
-      RowFrame, boundOrderSpec, orderByPositions, partByPositions, inputCb, outputColumns,
+      RowFrame, isRunningBatched, boundOrderSpec, orderByPositions, partByPositions,
+      inputCb, outputColumns,
       (groupBy, aggs) => groupBy.aggregateWindows(aggs: _*))
   }
 
-  private def doRangeAggs(boundOrderSpec: Seq[SortOrder],
+  private def doRangeAggs(isRunningBatched: Boolean,
+      boundOrderSpec: Seq[SortOrder],
       orderByPositions: Array[Int],
       partByPositions: Array[Int],
       inputCb: ColumnarBatch,
       outputColumns: Array[cudf.ColumnVector]): Unit = {
     doAggInternal(
-      RangeFrame, boundOrderSpec, orderByPositions, partByPositions, inputCb, outputColumns,
+      RangeFrame, isRunningBatched, boundOrderSpec, orderByPositions, partByPositions,
+      inputCb, outputColumns,
       (groupBy, aggs) => groupBy.aggregateWindowsOverRanges(aggs: _*))
   }
 
@@ -656,6 +661,48 @@ class GroupedAggregations {
   }
 
   /**
+   * Project checked row-wise running prefix sums onto their RANGE peer groups by selecting the
+   * last prefix value in each (partition, order) peer group.
+   */
+  def projectAnsiRunningRangeSums(
+      boundOrderSpec: Seq[SortOrder],
+      partCols: Array[cudf.ColumnVector],
+      orderCols: Array[cudf.ColumnVector],
+      outputColumns: Array[cudf.ColumnVector]): Unit = {
+    if (ansiRunningRangeSpecs.nonEmpty && orderCols.nonEmpty && orderCols.head.getRowCount > 0) {
+      val partIndices = partCols.indices.toArray
+      val orderIndices = (partCols.length until (partCols.length + orderCols.length)).toArray
+      val valueStartIndex = partCols.length + orderCols.length
+      ansiRunningRangeSpecs.foreach { case (frameSpec, outputIndexes) =>
+        val tableCols = new Array[cudf.ColumnVector](valueStartIndex + outputIndexes.length)
+        System.arraycopy(partCols, 0, tableCols, 0, partCols.length)
+        System.arraycopy(orderCols, 0, tableCols, partCols.length, orderCols.length)
+        outputIndexes.indices.foreach { idx =>
+          tableCols(valueStartIndex + idx) = outputColumns(outputIndexes(idx))
+        }
+        val projected = withResource(GroupedAggregations.getWindowOptions(
+            boundOrderSpec, orderIndices, frameSpec, minPeriods = 1)) { windowOpts =>
+          val aggs = outputIndexes.indices.map { idx =>
+            RollingAggregation.nth(-1, NullPolicy.INCLUDE)
+              .onColumn(valueStartIndex + idx)
+              .overWindow(windowOpts)
+          }
+          withResource(new Table(tableCols: _*)) { table =>
+            table.groupBy(partIndices: _*).aggregateWindowsOverRanges(aggs: _*)
+          }
+        }
+        withResource(projected) { _ =>
+          outputIndexes.zipWithIndex.foreach { case (outIndex, resultIndex) =>
+            withResource(outputColumns(outIndex)) { _ =>
+              outputColumns(outIndex) = projected.getColumn(resultIndex).incRefCount()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Do all of the aggregations and put them in the output columns. There may be extra processing
    * after this before you get to a final result.
    */
@@ -666,8 +713,15 @@ class GroupedAggregations {
       inputCb: ColumnarBatch,
       outputColumns: Array[cudf.ColumnVector]): Unit = {
     doRunningWindowOptimizedAggs(isRunningBatched, partByPositions, inputCb, outputColumns)
-    doRowAggs(boundOrderSpec, orderByPositions, partByPositions, inputCb, outputColumns)
-    doRangeAggs(boundOrderSpec, orderByPositions, partByPositions, inputCb, outputColumns)
+    if (!isRunningBatched && hasAnsiRunningRangeSums) {
+      val partCols = partByPositions.map(inputCb.column(_).asInstanceOf[GpuColumnVector].getBase)
+      val orderCols = orderByPositions.map(inputCb.column(_).asInstanceOf[GpuColumnVector].getBase)
+      projectAnsiRunningRangeSums(boundOrderSpec, partCols, orderCols, outputColumns)
+    }
+    doRowAggs(isRunningBatched, boundOrderSpec, orderByPositions, partByPositions,
+      inputCb, outputColumns)
+    doRangeAggs(isRunningBatched, boundOrderSpec, orderByPositions, partByPositions,
+      inputCb, outputColumns)
   }
 
   /**
@@ -785,6 +839,15 @@ trait BasicWindowCalc {
 
       outputColumns
     }
+  }
+
+  def hasAnsiRunningRangeSums: Boolean = aggregations.hasAnsiRunningRangeSums
+
+  def projectAnsiRunningRangeSums(
+      partCols: Array[cudf.ColumnVector],
+      orderCols: Array[cudf.ColumnVector],
+      outputColumns: Array[cudf.ColumnVector]): Unit = {
+    aggregations.projectAnsiRunningRangeSums(boundOrderSpec, partCols, orderCols, outputColumns)
   }
 
   def convertToBatch(dataTypes: Array[DataType],

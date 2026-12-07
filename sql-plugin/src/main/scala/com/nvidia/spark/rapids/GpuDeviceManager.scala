@@ -19,11 +19,14 @@ package com.nvidia.spark.rapids
 import java.util.concurrent.ThreadFactory
 
 import scala.collection.mutable.ArrayBuffer
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import ai.rapids.cudf._
 import com.nvidia.spark.rapids.jni.DeviceAttr
+import com.nvidia.spark.rapids.jni.NativeFileSource
 import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.parquet.HybridScanPipeline
 import com.nvidia.spark.rapids.spill.SpillFramework
 
 import org.apache.spark.{SparkConf, SparkEnv, TaskContext}
@@ -190,6 +193,9 @@ object GpuDeviceManager extends Logging {
       // If Spark didn't provide the address we just use the default GPU.
       val addr = initializeGpu(resources, conf)
       initializeMemory(addr)
+      if (conf.isParquetHybridScanEnabled) {
+        HybridScanPipeline.init(numCores)
+      }
     }
   }
 
@@ -201,20 +207,23 @@ object GpuDeviceManager extends Logging {
     chunkedPackMemoryResource = None
     poolSizeLimit = 0L
 
-    SpillFramework.shutdown()
+    GpuShuffleEnv.closeBroadcastCacheAndThen {
+      SpillFramework.shutdown()
 
-    // If we close RMM resources in the shutdown hook in `MemoryCleaner`, will
-    // get segment fault, so close them here before shutdown hook starts.
-    // We assume all RMM resources should be closed at this point, or leaks occurs,
-    // because all Spark tasks/jobs are done at this point.
-    MemoryCleaner.cleanAllRmmBlockers()
+      // If we close RMM resources in the shutdown hook in `MemoryCleaner`, will
+      // get segment fault, so close them here before shutdown hook starts.
+      // We assume all RMM resources should be closed at this point, or leaks occurs,
+      // because all Spark tasks/jobs are done at this point.
+      MemoryCleaner.cleanAllRmmBlockers()
 
-    RmmSpark.clearEventHandler()
-    Rmm.clearEventHandler()
-    GpuShuffleEnv.shutdown()
+      RmmSpark.clearEventHandler()
+      Rmm.clearEventHandler()
+      GpuShuffleEnv.shutdown()
 
-    Rmm.shutdown()
-    singletonMemoryInitialized = Uninitialized
+      PageableMemoryPool.shutdown()
+      Rmm.shutdown()
+      singletonMemoryInitialized = Uninitialized
+    }
   }
 
   def getResourcesFromTaskContext: Map[String, ResourceInformation] = {
@@ -245,10 +254,28 @@ object GpuDeviceManager extends Logging {
   private def toMiB(x: Long): Double = x / 1024 / 1024.0
 
   /**
-   * Compute RMM pool size based on configuration and GPU memory info.
+   * Whether the UCX transport allocates its device bounce buffers with `cudaMalloc`, outside
+   * RMM, because GPUDirect RDMA cannot use memory from the CUDA async allocator.
+   */
+  def ucxDeviceBounceBuffersOutsideRmm(conf: RapidsConf): Boolean =
+    conf.rmmPool.equalsIgnoreCase("ASYNC")
+
+  /**
+   * Whether this process can start the UCX shuffle transport, and so allocate its bounce
+   * buffers: an executor with the RAPIDS shuffle manager configured, which may start it as late
+   * as its first shuffle. The driver, which also runs the executor in local mode, never does.
+   */
+  def ucxTransportCanStart(executorId: String, sparkConf: SparkConf): Boolean =
+    executorId != "driver" && GpuShuffleEnv.isRapidsShuffleConfigured(sparkConf)
+
+  /**
+   * Compute RMM pool size based on configuration and GPU memory info. Without a SparkEnv to
+   * tell, a UCX transport is assumed to be able to start.
    * Visible for testing.
    */
-  def computeRmmPoolSize(conf: RapidsConf, info: CudaMemInfo): Long = {
+  def computeRmmPoolSize(conf: RapidsConf, info: CudaMemInfo,
+      ucxTransportPossible: Boolean = Option(SparkEnv.get).forall(env =>
+        ucxTransportCanStart(env.executorId, env.conf))): Long = {
     def truncateToAlignment(x: Long): Long = x & ~511L
 
     // For integrated GPUs, we treat memory as shared between CPU and GPU
@@ -267,28 +294,35 @@ object GpuDeviceManager extends Logging {
     conf.rmmExactAlloc.map(truncateToAlignment).getOrElse {
       val minAllocation = truncateToAlignment((conf.rmmAllocMinFraction * availableGpuTotal).toLong)
       val maxAllocation = truncateToAlignment((conf.rmmAllocMaxFraction * availableGpuTotal).toLong)
-      val reserveAmount =
-        if (conf.isUCXShuffleManagerMode && conf.rmmPool.equalsIgnoreCase("ASYNC")) {
-          // When using the async allocator, UCX calls `cudaMalloc` directly to allocate the
-          // bounce buffers.
-          conf.rmmAllocReserve + conf.shuffleUcxBounceBuffersSize * 2
+      val ucxBounceBuffersReserve =
+        if (conf.isUCXShuffleManagerMode && ucxTransportPossible &&
+            ucxDeviceBounceBuffersOutsideRmm(conf)) {
+          // UCXShuffleTransport.initBounceBufferPools allocates two device bounce buffer pools
+          // outside RMM, send and receive, each of shuffleUcxDeviceBounceBuffersCount buffers.
+          2 * conf.shuffleUcxBounceBuffersSize * conf.shuffleUcxDeviceBounceBuffersCount
         } else {
-          conf.rmmAllocReserve
+          0L
         }
+      val reserveAmount = conf.rmmAllocReserve + ucxBounceBuffersReserve
+      val reserveDetails = s"${RapidsConf.RMM_ALLOC_RESERVE}: ${toMiB(conf.rmmAllocReserve)} MiB" +
+        (if (ucxBounceBuffersReserve > 0) {
+          s" plus ${toMiB(ucxBounceBuffersReserve)} MiB of UCX bounce buffers"
+        } else {
+          ""
+        })
       val availableFree = Math.min(info.free, availableGpuTotal)
       logInfo(s"availableGpuFree: ${toMiB(availableFree)} MiB")
       var poolAllocation = truncateToAlignment(
         (conf.rmmAllocFraction * (availableFree - reserveAmount)).toLong)
       val errorPhrase = "The pool allocation of " +
-        s"${toMiB(poolAllocation)} MiB (gpu.free: ${toMiB(availableFree)}," +
-        s"${RapidsConf.RMM_ALLOC_FRACTION}: (=${conf.rmmAllocFraction}," +
-        s"${RapidsConf.RMM_ALLOC_RESERVE}: ${reserveAmount} => " +
-        s"(gpu.free - reserve) * allocFraction = ${toMiB(poolAllocation)}) was "
+        s"${toMiB(poolAllocation)} MiB (gpu.free: ${toMiB(availableFree)} MiB, " +
+        s"${RapidsConf.RMM_ALLOC_FRACTION}: ${conf.rmmAllocFraction}, $reserveDetails => " +
+        s"(gpu.free - reserve) * allocFraction = ${toMiB(poolAllocation)} MiB) was "
       if (poolAllocation < minAllocation) {
         throw new IllegalArgumentException(errorPhrase +
             s"less than allocation of ${toMiB(minAllocation)} MiB (gpu.total: " +
             s"${toMiB(availableGpuTotal)} MiB, ${RapidsConf.RMM_ALLOC_MIN_FRACTION}: " +
-            s"${conf.rmmAllocMinFraction} => gpu.total *" +
+            s"${conf.rmmAllocMinFraction} => gpu.total * " +
             s"minAllocFraction = ${toMiB(minAllocation)} MiB). Please ensure that the GPU has " +
             s"enough free memory, or adjust configuration accordingly.")
       }
@@ -296,15 +330,15 @@ object GpuDeviceManager extends Logging {
         throw new IllegalArgumentException(errorPhrase +
             s"more than allocation of ${toMiB(maxAllocation)} MiB (gpu.total: " +
             s"${toMiB(availableGpuTotal)} MiB, ${RapidsConf.RMM_ALLOC_MAX_FRACTION}: " +
-            s"${conf.rmmAllocMaxFraction} => gpu.total *" +
+            s"${conf.rmmAllocMaxFraction} => gpu.total * " +
             s"maxAllocFraction = ${toMiB(maxAllocation)} MiB). Please ensure that pool " +
             s"allocation does not exceed maximum allocation and adjust configuration accordingly.")
       }
       if (reserveAmount >= maxAllocation) {
         throw new IllegalArgumentException(s"RMM reserve memory (${toMiB(reserveAmount)} MB) " +
             s"larger than maximum pool size (${toMiB(maxAllocation)} MB). Check the settings for " +
-            s"${RapidsConf.RMM_ALLOC_MAX_FRACTION} (=${conf.rmmAllocFraction}) and " +
-            s"${RapidsConf.RMM_ALLOC_RESERVE} (=$reserveAmount)")
+            s"${RapidsConf.RMM_ALLOC_MAX_FRACTION} (=${conf.rmmAllocMaxFraction}) and the " +
+            s"reserve ($reserveDetails)")
       }
       val adjustedMaxAllocation = truncateToAlignment(maxAllocation - reserveAmount)
       if (poolAllocation > adjustedMaxAllocation) {
@@ -352,13 +386,6 @@ object GpuDeviceManager extends Logging {
   def rmmModeFromConf(
       conf: RapidsConf,
       features: Option[ArrayBuffer[String]] = None): Int = {
-    // Old config warning
-    val oldPoolConfKey = "spark.rapids.memory.gpu.pooling.enabled"
-    if (conf.rapidsConfMap.containsKey(oldPoolConfKey)) {
-      logWarning(s"Found '$oldPoolConfKey' is being used, but it will be ignored " +
-        s"since it is completely dropped now.")
-    }
-
     var init = conf.rmmPool match {
       case c if "default".equalsIgnoreCase(c) =>
         if (Cuda.isPtdsEnabled) {
@@ -467,7 +494,7 @@ object GpuDeviceManager extends Logging {
 
   private def initializePinnedPoolAndOffHeapLimits(gpuId: Int, conf: RapidsConf,
                                                    sparkConf: SparkConf): Unit = {
-    val (pinnedSize, nonPinnedLimit) = getPinnedPoolAndOffHeapLimits(
+    val (pinnedSize, pageableSize, nonPinnedLimit) = getHostPoolAndOffHeapLimits(
       conf, sparkConf, Cuda.getDeviceCount)
     // disable the cuDF provided default pinned pool for now
     if (!PinnedMemoryPool.configureDefaultCudfPinnedPoolSize(0L)) {
@@ -476,28 +503,58 @@ object GpuDeviceManager extends Logging {
       logWarning("The default cuDF host pool was already configured")
     }
     if (!PinnedMemoryPool.isInitialized && pinnedSize > 0) {
-      logInfo(s"Initializing pinned memory pool (${pinnedSize / 1024 / 1024.0} MiB)")
-      PinnedMemoryPool.initialize(pinnedSize, gpuId, conf.pinnedPoolCuioDefault)
+      val requestedInitThreads = if (conf.pinnedPoolParallelInitThreads == "all") numCores
+        else conf.pinnedPoolParallelInitThreads.toInt
+      val initThreads = math.min(requestedInitThreads, numCores)
+      val logDetails =
+        if (initThreads > 1) s" using ${initThreads} parallel pre-touch threads" else ""
+      logInfo(s"Initializing pinned memory pool (${pinnedSize / 1024 / 1024.0} MiB)${logDetails}")
+      PinnedMemoryPool.initialize(pinnedSize, gpuId, conf.pinnedPoolCuioDefault, initThreads)
+    }
+    if (!PageableMemoryPool.isInitialized && pageableSize > 0) {
+      logInfo(s"Initializing pre-touched pageable memory pool " +
+        s"(${pageableSize / 1024 / 1024.0} MiB, ${conf.pageablePoolPretouchThreads} threads)")
+      PageableMemoryPool.initialize(pageableSize, conf.pageablePoolPretouchThreads)
     }
     // Host memory limits must be set after the pinned memory pool is initialized
     HostAlloc.initialize(nonPinnedLimit)
-    // Fill the MULTITHREAD_READ_MEMORY_LIMIT_SIZE with the 90% of the total OFF_HEAP memory
-    // if it is not set already.
+    // Fill the MULTITHREAD_READ_MEMORY_LIMIT_SIZE with 90% of the total off-heap memory
+    // if it is not set already. When off-heap limit tracking is disabled (nonPinnedLimit == -1),
+    // falls back to a hardware-derived estimate via computeEffectiveOffHeapLimit.
     if (conf.multiThreadReadMemoryLimit == 0) {
       sparkConf.set(RapidsConf.MULTITHREAD_READ_MEMORY_LIMIT_SIZE.key,
-        (0.9 * (pinnedSize + nonPinnedLimit)).toLong.toString)
+        computeMtReadLimit(pinnedSize + pageableSize, nonPinnedLimit, conf, sparkConf,
+          Cuda.getDeviceCount).toString)
     }
   }
 
   // visible for testing
-  def getPinnedPoolAndOffHeapLimits(conf: RapidsConf, sparkConf: SparkConf, deviceCount: Int,
-      memCheck: MemoryChecker =
-      MemoryCheckerImpl): (Long, Long) = {
-    val perTaskOverhead = conf.perTaskOverhead
-    val totalOverhead = perTaskOverhead * GpuDeviceManager.numCores
-    val confPinnedSize = conf.pinnedPoolSize
+  def computeMtReadLimit(pinnedSize: Long, nonPinnedLimit: Long,
+      conf: RapidsConf, sparkConf: SparkConf, deviceCount: Int,
+      memCheck: MemoryChecker = MemoryCheckerImpl): Long = {
+    val totalOffHeap = if (nonPinnedLimit >= 0) {
+      pinnedSize + nonPinnedLimit
+    } else {
+      // nonPinnedLimit == -1 means off-heap limit tracking is disabled (unlimited).
+      // Derive a concrete total from hardware so the MT read limit is still meaningful.
+      // Note: this feature is off by default
+      // (spark.cudf.sql.multiThreadedRead.memoryLimit.enabled defaults to false), so the risk
+      // of this approximation affecting users is low. The
+      // underlying hardware-derived calculation has known limitations — in particular, it may not
+      // account correctly for spark.memory.offHeap.size in all environments (see
+      // https://github.com/NVIDIA/spark-rapids/issues/13628). For now we reuse the same
+      // best-effort estimate rather than special-casing this path.
+      computeEffectiveOffHeapLimit(conf, sparkConf, deviceCount, memCheck)
+    }
+    val limit = (0.9 * totalOffHeap).toLong
+    logInfo(s"Setting MT read memory limit to ${limit / 1024 / 1024.0} MiB " +
+      s"(90% of ${totalOffHeap / 1024 / 1024.0} MiB total off-heap)")
+    limit
+  }
+
+  private def computeEffectiveOffHeapLimit(conf: RapidsConf, sparkConf: SparkConf,
+      deviceCount: Int, memCheck: MemoryChecker): Long = {
     val confLimit = conf.offHeapLimit
-    val confLimitEnabled = conf.offHeapLimitEnabled
     // This min limit of 4GB is somewhat arbitrary, but based on some testing which showed
     // that the previous minimum of 15 MB * num cores was too little for certain benchmark
     // queries to complete, whereas this limit was sufficient.
@@ -521,68 +578,87 @@ object GpuDeviceManager extends Logging {
       0L
     }
 
-    if (confLimitEnabled) {
-      val memoryLimit = if (confLimit.isDefined) {
-        if (executorOverhead.isEmpty) {
-          logWarning(s"$executorOverheadKey is not set")
-        }
-        logInfo(s"using configured ${RapidsConf.OFF_HEAP_LIMIT_SIZE} of ${confLimit.get}")
-        confLimit.get
+    if (confLimit.isDefined) {
+      if (executorOverhead.isEmpty) {
+        logWarning(s"$executorOverheadKey is not set")
+      }
+      logInfo(s"using configured ${RapidsConf.OFF_HEAP_LIMIT_SIZE} of ${confLimit.get}")
+      confLimit.get
+    } else {
+      // in case we cannot query the host for available memory due to environmental
+      // constraints, getAvailableMemoryBytes returns None and we fall back to 0, which causes
+      // basedOnHostMemory to go negative and trip the minMemoryLimit floor below.
+      lazy val availableHostMemory = if (isIntegratedGpu) {
+        (memCheck.getAvailableMemoryBytes(conf).getOrElse(0L) * (1.0 -
+        conf.integratedGpuMemoryFraction)).toLong
       } else {
-        // in case we cannot query the host for available memory due to environmental
-        // constraints, we can fall back to minMemoryLimit via saying there's no available
-        lazy val availableHostMemory = if (isIntegratedGpu) {
-          (memCheck.getAvailableMemoryBytes(conf).getOrElse(0L) * (1.0 -
-          conf.integratedGpuMemoryFraction)).toLong
+        memCheck.getAvailableMemoryBytes(conf).getOrElse(0L)
+      }
+      val hostMemUsageFraction = .8
+      // Spark calculates the total mem to allocate to the job as
+      // val totalMemMiB =
+      //      executorMemoryMiB + memoryOverheadMiB + memoryOffHeapMiB + pysparkMemToUseMiB
+      // and RAPIDS uses memory from the overhead portion here. Therefore, if the overhead is
+      // set we can just use that, otherwise we can infer it from the above as
+      // val memoryOverheadMiB =
+      //      totalMemMiB - executorMemoryMiB - memoryOffHeapMiB - pysparkMemToUseMiB
+      // where totalMemMiB is instead derived from the actual mem limits we can observe
+      // directly from the system.
+      // Note: subtracting sparkOffHeapSize here is an approximation. In some environments
+      // (e.g. Databricks) spark.memory.offHeap.size is set to a large value and RAPIDS is
+      // expected to operate within that allocation rather than outside it, so subtracting it
+      // double-counts the memory and under-estimates the available limit. Fixing this properly
+      // may require hooking into Spark's MemoryManager. See
+      // https://github.com/NVIDIA/spark-rapids/issues/13628
+      lazy val basedOnHostMemory = (hostMemUsageFraction * ((1.0 * availableHostMemory /
+        deviceCount) - heapSize - pysparkOverhead - sparkOffHeapSize)).toLong
+      if (executorOverhead.isDefined) {
+        val basedOnConfiguredOverhead = executorOverhead.get
+        logWarning(s"${RapidsConf.OFF_HEAP_LIMIT_SIZE} is not set; we derived " +
+          s"a memory limit from ($executorOverheadKey = ${executorOverhead.get}")
+        if (basedOnConfiguredOverhead < minMemoryLimit) {
+          logWarning(s"memory limit $basedOnConfiguredOverhead is less than the minimum of " +
+            s"$minMemoryLimit; using the latter")
+          if (minMemoryLimit > basedOnHostMemory) {
+            logWarning(s"the amount of available memory detected on the host is " +
+              s"$availableHostMemory, based off of which we computed a limit of " +
+              s"$basedOnHostMemory, which is less than the minimum $minMemoryLimit, " +
+              s"so we are using the minimum $minMemoryLimit")
+          }
+          minMemoryLimit
         } else {
-          memCheck.getAvailableMemoryBytes(conf).getOrElse(0L)
+          basedOnConfiguredOverhead
         }
-        val hostMemUsageFraction = .8
-        // Spark calculates the total mem to allocate to the job as
-        // val totalMemMiB =
-        //      executorMemoryMiB + memoryOverheadMiB + memoryOffHeapMiB + pysparkMemToUseMiB
-        // and RAPIDS uses memory from the overhead portion here. Therefore, if the overhead is
-        // set we can just use that, otherwise we can infer it from the above as
-        // val memoryOverheadMiB =
-        //      totalMemMiB - executorMemoryMiB - memoryOffHeapMiB - pysparkMemToUseMiB
-        // where totalMemMiB is instead derived from the actual mem limits we can observe
-        // directly from the system
-        lazy val basedOnHostMemory = (hostMemUsageFraction * ((1.0 * availableHostMemory /
-          deviceCount) - heapSize - pysparkOverhead - sparkOffHeapSize)).toLong
-        if (executorOverhead.isDefined) {
-          val basedOnConfiguredOverhead = executorOverhead.get
-          logWarning(s"${RapidsConf.OFF_HEAP_LIMIT_SIZE} is not set; we derived " +
-            s"a memory limit from ($executorOverheadKey = ${executorOverhead.get}")
-          if (basedOnConfiguredOverhead < minMemoryLimit) {
-            logWarning(s"memory limit $basedOnConfiguredOverhead is less than the minimum of " +
-              s"$minMemoryLimit; using the latter")
-            if (minMemoryLimit > basedOnHostMemory) {
-              logWarning(s"the amount of available memory detected on the host is " +
-                s"$availableHostMemory, based off of which we computed a limit of " +
-                s"$basedOnHostMemory, which is less than the minimum $minMemoryLimit, " +
-                s"so we are using the minimum $minMemoryLimit")
-            }
-            minMemoryLimit
-          } else {
-            basedOnConfiguredOverhead
-          }
+      } else {
+        logWarning(s"${RapidsConf.OFF_HEAP_LIMIT_SIZE} is not set; we used " +
+          s"memory limit derived from ($hostMemUsageFraction * (estimated available " +
+          s"host memory / device count) - $heapSizeKey - $pysparkOverheadKey - " +
+          s"$sparkOffHeapSizeKey) = ($hostMemUsageFraction * ($availableHostMemory / " +
+          s"$deviceCount) - $heapSize - $pysparkOverhead - $sparkOffHeapSize) = " +
+          s"$basedOnHostMemory")
+        if (basedOnHostMemory < minMemoryLimit) {
+          logWarning(s"the memory limit, $basedOnHostMemory, based on the available " +
+            s"host memory of $availableHostMemory, is less than the minimum of " +
+            s"$minMemoryLimit; using the latter $minMemoryLimit")
+          minMemoryLimit
         } else {
-          logWarning(s"${RapidsConf.OFF_HEAP_LIMIT_SIZE} is not set; we used " +
-            s"memory limit derived from ($hostMemUsageFraction * (estimated available " +
-            s"host memory / device count) - $heapSizeKey - $pysparkOverheadKey - " +
-            s"$sparkOffHeapSizeKey) = ($hostMemUsageFraction * ($availableHostMemory / " +
-            s"$deviceCount) - $heapSize - $pysparkOverhead - $sparkOffHeapSize) = " +
-            s"$basedOnHostMemory")
-          if (basedOnHostMemory < minMemoryLimit) {
-            logWarning(s"the memory limit, $basedOnHostMemory, based on the available " +
-              s"host memory of $availableHostMemory, is less than the minimum of " +
-              s"$minMemoryLimit; using the latter $minMemoryLimit")
-            minMemoryLimit
-          } else {
-            basedOnHostMemory
-          }
+          basedOnHostMemory
         }
       }
+    }
+  }
+
+  // visible for testing
+  def getPinnedPoolAndOffHeapLimits(conf: RapidsConf, sparkConf: SparkConf, deviceCount: Int,
+      memCheck: MemoryChecker =
+      MemoryCheckerImpl): (Long, Long) = {
+    val perTaskOverhead = conf.perTaskOverhead
+    val totalOverhead = perTaskOverhead * GpuDeviceManager.numCores
+    val confPinnedSize = conf.pinnedPoolSize
+    val confLimitEnabled = conf.offHeapLimitEnabled
+
+    if (confLimitEnabled) {
+      val memoryLimit = computeEffectiveOffHeapLimit(conf, sparkConf, deviceCount, memCheck)
 
       // Now we need to know the pinned vs non-pinned limits
       val pinnedLimit = if (confPinnedSize + totalOverhead <= memoryLimit) {
@@ -604,6 +680,33 @@ object GpuDeviceManager extends Logging {
 
     } else {
       (confPinnedSize, -1L)
+    }
+  }
+
+  // visible for testing
+  def getHostPoolAndOffHeapLimits(conf: RapidsConf, sparkConf: SparkConf, deviceCount: Int,
+      memCheck: MemoryChecker = MemoryCheckerImpl): (Long, Long, Long) = {
+    val (pinnedSize, nonPinnedBeforePageable) =
+      getPinnedPoolAndOffHeapLimits(conf, sparkConf, deviceCount, memCheck)
+    val configuredPageableSize = conf.pageablePoolSize
+
+    if (nonPinnedBeforePageable < 0) {
+      // Off-heap tracking is disabled, so neither pool is deducted from an allocation limit.
+      (pinnedSize, configuredPageableSize, nonPinnedBeforePageable)
+    } else {
+      val pageableSize = math.min(configuredPageableSize, nonPinnedBeforePageable)
+      if (pageableSize < configuredPageableSize) {
+        logWarning(s"The configured pageable memory " +
+          s"${configuredPageableSize / 1024 / 1024.0} MiB is larger than the remaining " +
+          s"off-heap limit ${nonPinnedBeforePageable / 1024 / 1024.0} MiB; dropping pageable " +
+          s"memory to ${pageableSize / 1024 / 1024.0} MiB")
+      }
+      val nonPinnedLimit = nonPinnedBeforePageable - pageableSize
+      logWarning(s"Off Heap Host Memory after pageable reservation: " +
+        s"${pinnedSize / 1024 / 1024.0} MiB pinned, " +
+        s"${pageableSize / 1024 / 1024.0} MiB pageable, and " +
+        s"${nonPinnedLimit / 1024 / 1024.0} MiB dynamically allocated non-pinned memory.")
+      (pinnedSize, pageableSize, nonPinnedLimit)
     }
   }
 
@@ -629,6 +732,9 @@ object GpuDeviceManager extends Logging {
           val conf = rapidsConf.getOrElse(new RapidsConf(sparkConf))
           initializePinnedPoolAndOffHeapLimits(gpu, conf, sparkConf)
           initializeRmmGpuPool(gpu, conf)
+          if (conf.isParquetHybridScanEnabled) {
+            initializeKvikio(conf)
+          }
           // we want to initialize this last because we want to take advantage
           // of pinned memory if it is configured
           initializeSpillAndMemoryEvents(conf)
@@ -636,6 +742,54 @@ object GpuDeviceManager extends Logging {
           singletonMemoryInitialized = Initialized
         }
       }
+    }
+  }
+
+  @volatile private var kvikioInitialized = false
+
+  /**
+   * Set KvikIO's compatibility mode and thread count, which libcudf takes only once per process,
+   * so this must run before the first libcudf file read: at startup if hybrid scan is enabled,
+   * else before the first native read of a session that enables it. Compatibility mode ON reads
+   * with POSIX rather than cuFile.
+   */
+  private[rapids] def isKvikioInitialized: Boolean = kvikioInitialized
+
+  private[rapids] def initializeKvikio(conf: RapidsConf): Unit = {
+    if (!kvikioInitialized) {
+      synchronized {
+        if (!kvikioInitialized) {
+          val numThreads = kvikioNumThreads(conf)
+          val compatMode = NativeFileSource.CompatMode.ON
+          logInfo(s"KvikIO reads with compatibility mode $compatMode and $numThreads threads")
+          // TODO: this has no effect if another libcudf file read set KvikIO up first, and
+          // nothing detects that. The plugin's other readers and writers use host buffers, not
+          // libcudf file sources, so it is unlikely; a cuDF change reporting whether KvikIO was
+          // already set up would let this warn.
+          NativeFileSource.setUpKvikio(compatMode, numThreads)
+          kvikioInitialized = true
+        }
+      }
+    }
+  }
+
+  /**
+   * KvikIO's thread count: the config if set, else KvikIO's own environment variable, which the
+   * explicit count passed to libcudf would otherwise override, else the multithreaded reader's
+   * thread count, since each native read blocks its calling thread.
+   */
+  private def kvikioNumThreads(conf: RapidsConf): Int = {
+    // KvikIO fails its setup if these aliases are both set and disagree, so either one will do.
+    val envName = Seq("KVIKIO_NTHREADS", "KVIKIO_NUM_THREADS").find(sys.env.contains)
+    val fromEnv = envName.flatMap(name => Try(sys.env(name).trim.toInt).toOption.filter(_ > 0))
+    conf.readerKvikioNumThreads match {
+      case Some(threads) =>
+        envName.filterNot(_ => fromEnv.contains(threads)).foreach { name =>
+          logWarning(s"KvikIO uses ${RapidsConf.READER_KVIKIO_NUM_THREADS.key}=$threads " +
+            s"threads rather than $name=${sys.env(name)}")
+        }
+        threads
+      case None => fromEnv.getOrElse(conf.multiThreadReadNumThreads)
     }
   }
 

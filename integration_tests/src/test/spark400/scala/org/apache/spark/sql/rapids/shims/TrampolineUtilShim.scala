@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,11 +14,12 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark": "400"}
-{"spark": "401"}
-spark-rapids-shim-json-lines ***/
 
+/*** spark-rapids-shim-json-lines
+{"spark":["400","411"],"carryForward":"sameMinor"}
+{"spark":["400db173","410db183"],"carryForward":"none"}
+{"spark":["420"],"carryForward":"all"}
+spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.shims
 
 import org.apache.spark.sql.classic.SparkSession

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -41,3 +41,125 @@ trait RapidsShuffleHeartbeatHandler {
   /** Called when a new peer is seen via heartbeats */
   def addPeer(peer: BlockManagerId): Unit
 }
+
+// ============================================================================
+// Shuffle Cleanup RPC Messages
+// ============================================================================
+
+/**
+ * Statistics for a single shuffle cleanup operation.
+ *
+ * @param shuffleId the shuffle ID that was cleaned up
+ * @param bytesFromMemory bytes that were read from memory (never spilled to disk)
+ * @param bytesFromDisk bytes that were read from disk (spilled at some point)
+ * @param numExpansions number of buffer expansions that occurred
+ * @param numSpills number of buffers that were spilled to disk
+ * @param numForcedFileOnly number of buffers that used forced file-only mode
+ */
+case class ShuffleCleanupStats(
+    shuffleId: Int,
+    bytesFromMemory: Long,
+    bytesFromDisk: Long,
+    numExpansions: Int = 0,
+    numSpills: Int = 0,
+    numForcedFileOnly: Int = 0) extends Serializable
+
+/**
+ * Executor polls driver for shuffles that need to be cleaned up.
+ *
+ * @param executorId identifier for the executor
+ */
+case class RapidsShuffleCleanupPollMsg(executorId: String)
+
+/**
+ * Driver response with shuffle IDs that need cleanup.
+ *
+ * @param shuffleIds list of shuffle IDs to clean up
+ */
+case class RapidsShuffleCleanupResponseMsg(shuffleIds: Array[Int])
+
+/**
+ * Executor reports cleanup statistics to driver.
+ *
+ * @param executorId identifier for the executor
+ * @param stats cleanup statistics for each shuffle
+ */
+case class RapidsShuffleCleanupStatsMsg(executorId: String, stats: Array[ShuffleCleanupStats])
+
+// ============================================================================
+// UCX Shuffle Reclaim RPC Messages
+// ============================================================================
+
+/** Which of four kinds of outcome one reclaim of a shuffle had on an executor. */
+sealed trait ShuffleReclaimOutcome extends Serializable
+
+object ShuffleReclaimOutcome {
+  /** The reclaim removed at least one buffer from the catalog. */
+  case object REMOVED extends ShuffleReclaimOutcome
+
+  /** A writer above the watermark registered the shuffle, so the reclaim freed nothing. */
+  case object DEFERRED extends ShuffleReclaimOutcome
+
+  /** The executor held nothing of the shuffle at or below the watermark. */
+  case object ABSENT extends ShuffleReclaimOutcome
+
+  /** The reclaim threw, and the result's error names the exception. */
+  case object FAILED extends ShuffleReclaimOutcome
+}
+
+/**
+ * What one reclaim of a shuffle did on an executor.
+ *
+ * @param shuffleId the shuffle reclaimed
+ * @param watermark the watermark of the request this answers
+ * @param outcome what the reclaim did
+ * @param buffers how many buffers the reclaim removed from the catalog, degenerate ones included,
+ *                whether it closed them or a stop left them to the spill framework's shutdown
+ * @param bytes the size of the buffers the reclaim removed
+ * @param elapsedNanos how long the reclaim took
+ * @param error the exception's class and message, when the reclaim failed
+ */
+case class ShuffleReclaimResult(
+    shuffleId: Int,
+    watermark: Long,
+    outcome: ShuffleReclaimOutcome,
+    buffers: Int,
+    bytes: Long,
+    elapsedNanos: Long,
+    error: Option[String])
+
+object ShuffleReclaimResult {
+  /** A reclaim that found nothing of the shuffle to free. */
+  def absent(shuffleId: Int, watermark: Long): ShuffleReclaimResult =
+    ShuffleReclaimResult(shuffleId, watermark, ShuffleReclaimOutcome.ABSENT, 0, 0L, 0L, None)
+}
+
+/**
+ * One shuffle the driver asks an executor to reclaim.
+ *
+ * @param shuffleId the shuffle to reclaim
+ * @param watermark the largest task attempt id whose output the reclaim may free
+ */
+case class ShuffleReclaimRequest(shuffleId: Int, watermark: Long)
+
+/**
+ * Executor polls driver for shuffles to reclaim.
+ *
+ * @param executorId identifier for the executor
+ */
+case class RapidsShuffleReclaimPollMsg(executorId: String)
+
+/**
+ * Driver response with the shuffles the polling executor has not reclaimed yet.
+ *
+ * @param requests the shuffles to reclaim, each with its watermark
+ */
+case class RapidsShuffleReclaimResponseMsg(requests: Array[ShuffleReclaimRequest])
+
+/**
+ * Executor reports the results of its reclaims.
+ *
+ * @param executorId identifier for the executor
+ * @param results the result of each reclaim
+ */
+case class RapidsShuffleReclaimResultMsg(executorId: String, results: Array[ShuffleReclaimResult])

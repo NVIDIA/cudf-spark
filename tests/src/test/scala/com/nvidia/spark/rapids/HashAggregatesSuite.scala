@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,21 +18,299 @@ package com.nvidia.spark.rapids
 
 import java.sql.Timestamp
 
+import ai.rapids.cudf.{ColumnVector => CudfColumnVector, DType, HostColumnVector, Rmm}
 import org.apache.spark
 
 import org.apache.spark.SparkConf
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.execution.{SparkPlan, WholeStageCodegenExec}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference,
+  BindReferences, Expression, ExprId, Literal}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Complete, Final, Partial, PartialMerge, Sum}
+import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec, QueryStageExec, ShuffleQueryStageExec}
-import org.apache.spark.sql.execution.aggregate.SortAggregateExec
+import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfMergeM2, GpuAggregateExpression,
+  GpuAggregateFunction, GpuCheckOverflowAfterSum}
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
-import org.apache.spark.sql.types.{DataType, DataTypes}
+import org.apache.spark.sql.types.{BooleanType, DataType, DataTypes, Decimal, DecimalType, IntegerType}
 
 class HashAggregatesSuite extends SparkQueryCompareTestSuite {
+  test("merge M2 reduction result") {
+    import Arm.withResource
+
+    val structType = new HostColumnVector.StructType(false,
+      new HostColumnVector.BasicType(false, DType.FLOAT64),
+      new HostColumnVector.BasicType(false, DType.FLOAT64),
+      new HostColumnVector.BasicType(false, DType.FLOAT64))
+    def partial(n: Double, mean: Double, m2: Double): HostColumnVector.StructData =
+      new HostColumnVector.StructData(Double.box(n), Double.box(mean), Double.box(m2))
+
+    val merged = withResource(CudfColumnVector.fromStructs(structType,
+      partial(2.0, 3.0, 2.0), partial(2.0, 5.0, 2.0))) { input =>
+      new CudfMergeM2().reductionAggregate(input)
+    }
+    withResource(merged) { _ =>
+      withResource(CudfColumnVector.fromScalar(merged, 1)) { result =>
+        withResource(result.copyToHost()) { host =>
+          for ((expected, index) <- Seq(4.0, 4.0, 8.0).zipWithIndex) {
+            withResource(host.getChildColumnView(index)) { child =>
+              assert(child.getDouble(0) == expected)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("decimal sum overflow check keeps empty, null, and ANSI behavior") {
+    import Arm.withResource
+
+    // A previous suite in a persistent worker may have shut down RMM's tracking adaptor.
+    withGpuSparkSession(_ => ())
+    val inputType = DecimalType(16, 0)
+    val decimalType = DecimalType(15, 0)
+    val maxValue = 999999999999999L
+    val overflowValue = 1234567890123456L
+    val data = GpuBoundReference(0, inputType, nullable = true)(ExprId(0), "sum")
+    val isEmpty = GpuBoundReference(1, BooleanType, nullable = false)(ExprId(1), "isEmpty")
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+    val cachedNullsBefore = GpuExpressionsUtils.cachedNullVectors.get.size()
+
+    def cpuValue(value: java.lang.Long, empty: Boolean, nullOnOverflow: Boolean): Any = {
+      val decimal = Option(value).map(v => Decimal(v.longValue())).orNull
+      val conf = new SQLConf
+      conf.setConf(SQLConf.ANSI_ENABLED, !nullOnOverflow)
+      SQLConf.withExistingConf(conf) {
+        // Let Spark supply its version-specific overflow expression and query context.
+        val sum = Sum(Literal.create(null, DecimalType(5, 0)))
+        assert(sum.dataType == decimalType)
+        BindReferences.bindReference(sum.evaluateExpression, sum.aggBufferAttributes)
+          .eval(InternalRow(decimal, empty))
+      }
+    }
+
+    def withBatch(values: Seq[java.lang.Long], empty: Seq[Boolean])(
+        f: org.apache.spark.sql.vectorized.ColumnarBatch => Unit): Unit = {
+      val sumValues = withResource(CudfColumnVector.fromBoxedLongs(values: _*)) { unscaled =>
+        unscaled.castTo(DType.create(DType.DTypeEnum.DECIMAL64, 0))
+      }
+      withResource(sumValues) { _ =>
+        withResource(CudfColumnVector.fromBooleans(empty: _*)) { emptyColumn =>
+          withResource(new org.apache.spark.sql.vectorized.ColumnarBatch(Array(
+              GpuColumnVector.from(sumValues.incRefCount(), inputType),
+              GpuColumnVector.from(emptyColumn.incRefCount(), BooleanType)),
+              values.size)) { batch =>
+            f(batch)
+          }
+        }
+      }
+    }
+
+    def checkRows(values: Seq[java.lang.Long], empty: Seq[Boolean],
+        nullOnOverflow: Boolean, expected: Seq[Option[Long]]): Unit = {
+      // Evaluate Spark's original post-SUM expression before the GPU equivalent.
+      val cpu = values.zip(empty).map { case (value, isEmptyRow) =>
+        Option(cpuValue(value, isEmptyRow, nullOnOverflow))
+          .map(_.asInstanceOf[Decimal].toUnscaledLong)
+      }
+      assert(cpu == expected)
+      withBatch(values, empty) { batch =>
+        withResource(GpuCheckOverflowAfterSum(data, isEmpty, decimalType, nullOnOverflow)
+            .columnarEval(batch)) { result =>
+          withResource(result.copyToHost()) { host =>
+            val gpu = values.indices.map { index =>
+              if (host.isNullAt(index)) None else Some(host.getLong(index))
+            }
+            assert(gpu == cpu)
+          }
+        }
+      }
+    }
+
+    checkRows(Seq[java.lang.Long](maxValue, overflowValue, null, 42L, null),
+      Seq(false, false, false, true, true), nullOnOverflow = true,
+      Seq(Some(maxValue), None, None, None, None))
+    checkRows(Seq[java.lang.Long](maxValue, 42L, null),
+      Seq(false, true, true), nullOnOverflow = false, Seq(Some(maxValue), None, None))
+
+    val cpuOverflow = intercept[ArithmeticException] {
+      cpuValue(overflowValue, empty = false, nullOnOverflow = false)
+    }
+    withBatch(Seq[java.lang.Long](maxValue, overflowValue, null),
+        Seq(false, false, true)) { batch =>
+      val gpuOverflow = intercept[ArithmeticException] {
+        withResource(GpuCheckOverflowAfterSum(data, isEmpty, decimalType, nullOnOverflow = false)
+            .columnarEval(batch)) { _ => () }
+      }
+      for (error <- Seq(cpuOverflow, gpuOverflow)) {
+        assert(error.getMessage.contains(overflowValue.toString))
+        assert(error.getMessage.toLowerCase.replace(" ", "").contains("decimal(15,0)"))
+      }
+    }
+
+    val cpuNullOverflow = intercept[ArithmeticException] {
+      cpuValue(null, empty = false, nullOnOverflow = false)
+    }
+    withBatch(Seq[java.lang.Long](maxValue, null), Seq(false, false)) { batch =>
+      val gpuNullOverflow = intercept[ArithmeticException] {
+        withResource(GpuCheckOverflowAfterSum(data, isEmpty, decimalType, nullOnOverflow = false)
+            .columnarEval(batch)) { _ => () }
+      }
+      for (error <- Seq(cpuNullOverflow, gpuNullOverflow)) {
+        assert(error.getMessage.toLowerCase.contains("overflow in sum of decimals"))
+      }
+    }
+    assert(GpuExpressionsUtils.cachedNullVectors.get.size() == cachedNullsBefore)
+    assert(Rmm.getTotalBytesAllocated == allocatedBefore)
+  }
+
   private def floatAggConf: SparkConf = enableCsvConf()
       .set(RapidsConf.ENABLE_FLOAT_AGG.key, "true")
+
+  test("incomplete positional typed aggregate result mapping fails closed") {
+    withCpuSparkSession({ spark =>
+      val plan = spark.range(10)
+        .groupBy((col("id") % 2).alias("key"))
+        .agg(collect_set(col("id")).alias("values"))
+        .queryExecution.sparkPlan
+
+      val partialAgg = plan.collectFirst {
+        case agg: ObjectHashAggregateExec
+            if agg.aggregateExpressions.exists(_.mode == Partial) => agg
+      }.getOrElse(fail(s"Expected a partial ObjectHashAggregateExec in:\n$plan"))
+
+      // Simulate the inconsistent positional layout from #15808: the typed aggregate still
+      // needs its shuffle-facing result type remapped, but that result expression is absent.
+      val malformedAgg = partialAgg.copy(
+        resultExpressions = partialAgg.resultExpressions.dropRight(1))
+      val meta = GpuOverrides.wrapPlan(
+        malformedAgg, new RapidsConf(Map.empty[String, String]), None)
+      meta.tagForGpu()
+
+      assert(!meta.canThisBeReplaced,
+        "An unresolved positional typed aggregate result must prevent GPU conversion")
+    }, new SparkConf().set("spark.sql.adaptive.enabled", "false"))
+  }
+
+  test("#16925: only aggregates whose output is merged again may emit a key twice") {
+    val keys = Some(Seq[Expression](AttributeReference("k", IntegerType)()))
+    // (description, aggregate modes, required child distribution, expected eligibility)
+    val cases = Seq(
+      ("map-side partial", Set[AggregateMode](Partial), None, true),
+      ("single-distinct mixed stage before Final",
+        Set[AggregateMode](PartialMerge, Partial), None, true),
+      ("single-distinct dedup stage", Set[AggregateMode](PartialMerge), keys, false),
+      ("pure PartialMerge without a distribution", Set[AggregateMode](PartialMerge), None, false),
+      ("post-shuffle partial dedup (#3178)", Set[AggregateMode](Partial), keys, false),
+      ("mixed modes after a shuffle", Set[AggregateMode](PartialMerge, Partial), keys, false),
+      ("no aggregate functions before a shuffle", Set.empty[AggregateMode], None, false),
+      ("no aggregate functions after a shuffle", Set.empty[AggregateMode], keys, false),
+      ("final", Set[AggregateMode](Final), keys, false),
+      ("complete", Set[AggregateMode](Complete), None, false),
+      ("partial with complete", Set[AggregateMode](Partial, Complete), None, false))
+
+    cases.foreach { case (description, modes, distribution, expected) =>
+      assert(
+        GpuBaseAggregateMeta.allowNonFullyAggregatedOutput(modes, distribution) == expected,
+        s"$description: modes=$modes, requiredChildDistribution=$distribution")
+    }
+  }
+
+  test("#16925: GPU aggregate shortcuts require no child distribution") {
+    withCpuSparkSession({ spark =>
+      val plan = spark.range(10)
+        .groupBy((col("id") % 2).alias("key"))
+        .agg(sum(col("id")).alias("total"))
+        .queryExecution.sparkPlan
+
+      val partialAgg = plan.collectFirst {
+        case agg: HashAggregateExec
+            if agg.aggregateExpressions.nonEmpty &&
+              agg.aggregateExpressions.forall(_.mode == Partial) => agg
+      }.getOrElse(fail(s"Expected a partial HashAggregateExec in:\n$plan"))
+      assert(partialAgg.requiredChildDistributionExpressions.isEmpty,
+        s"Expected a map-side partial aggregate in:\n$plan")
+
+      // Force single-pass partial sort so allowSinglePassAgg reports canUsePartialSortAgg
+      // instead of the size heuristic.
+      val rapidsConf = new RapidsConf(Map(
+        RapidsConf.FORCE_SINGLE_PASS_PARTIAL_SORT_AGG.key -> "true"))
+
+      def convert(agg: HashAggregateExec): GpuHashAggregateExec = {
+        val meta = GpuOverrides.wrapPlan(agg, rapidsConf, None)
+        meta.tagForGpu()
+        assert(meta.canThisBeReplaced, meta.explain(all = true))
+        meta.convertToGpu() match {
+          case gpuAgg: GpuHashAggregateExec => gpuAgg
+          case other => fail(s"Expected a GpuHashAggregateExec, got:\n$other")
+        }
+      }
+
+      val mapSide = convert(partialAgg)
+      assert(mapSide.allowNonFullyAggregatedOutput)
+      assert(mapSide.allowSinglePassAgg)
+
+      // The same Partial aggregate planned after a shuffle on its keys, as in the fused
+      // post-shuffle dedup stage of #3178, must emit each key once.
+      val groupingAttributes = partialAgg.groupingExpressions.map(_.toAttribute)
+      val postShuffle = convert(partialAgg.copy(
+        requiredChildDistributionExpressions = Some(groupingAttributes)))
+      assert(!postShuffle.allowNonFullyAggregatedOutput)
+      assert(postShuffle.forceSinglePassAgg)
+      assert(!postShuffle.allowSinglePassAgg)
+    }, new SparkConf().set("spark.sql.adaptive.enabled", "false"))
+  }
+
+  test("SPARK-55979: GPU aggregate references retain renamed input buffer attributes") {
+    val scanAggBufferAttr = AttributeReference("buf", IntegerType, nullable = true)()
+    // withName preserves exprId while changing the display name, matching the Spark regression.
+    val inputAggBufferAttr = scanAggBufferAttr.withName("renamed_buf")
+
+    // LocalTableScanExec has version-specific constructors; this keeps the test common-shim safe.
+    case class TestLeafExec(override val output: Seq[Attribute]) extends LeafExecNode {
+      override protected def doExecute(): RDD[InternalRow] =
+        throw new UnsupportedOperationException("TestLeafExec does not execute")
+    }
+
+    case class MyGpuAggregate() extends GpuAggregateFunction {
+      override def children: Seq[Expression] = Nil
+      override def nullable: Boolean = true
+      override def dataType: DataType = IntegerType
+      override def prettyName: String = "test_gpu_agg"
+      override val initialValues: Seq[Expression] = Seq(Literal(0))
+      override val inputProjection: Seq[Expression] = Nil
+      override val updateAggregates: Seq[CudfAggregate] = Nil
+      override val mergeAggregates: Seq[CudfAggregate] = Nil
+      override val evaluateExpression: Expression = inputAggBufferAttr
+      override def aggBufferAttributes: Seq[AttributeReference] = Seq(inputAggBufferAttr)
+      override def withNewChildrenInternal(
+          newChildren: IndexedSeq[Expression]): Expression = copy()
+    }
+
+    val aggregateExpression = GpuAggregateExpression(
+      MyGpuAggregate(), Final, isDistinct = false, filter = None, resultId = ExprId(1))
+    val aggregateResult = AttributeReference("result", IntegerType, nullable = true)()
+    val aggregate = GpuHashAggregateExec(
+      requiredChildDistributionExpressions = None,
+      groupingExpressions = Nil,
+      aggregateExpressions = Seq(aggregateExpression),
+      aggregateAttributes = Seq(aggregateResult),
+      resultExpressions = Seq(Alias(aggregateExpression, "result")()),
+      child = TestLeafExec(Seq(scanAggBufferAttr)),
+      configuredTargetBatchSize = 1L,
+      estimatedPreProcessGrowth = 1.0,
+      forceSinglePassAgg = false,
+      allowSinglePassAgg = true,
+      allowNonFullyAggregatedOutput = false,
+      skipAggPassReductionRatio = Double.MaxValue)()
+
+    assert(aggregate.references.contains(inputAggBufferAttr))
+  }
 
   def replaceHashAggMode(mode: String, conf: SparkConf = new SparkConf()): SparkConf = {
     // configures whether Plugin will replace certain aggregate exec nodes
@@ -41,7 +319,7 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
 
   private def checkExecPlan(plan: SparkPlan): Unit = {
     val executedPlan = ExecutionPlanCaptureCallback.extractExecutedPlan(plan)
-    if (executedPlan.conf.getAllConfs(RapidsConf.SQL_ENABLED.key).toBoolean) {
+    if (RapidsConf.SQL_ENABLED.get(executedPlan.conf)) {
       val gpuAgg = executedPlan.find(_.isInstanceOf[GpuHashAggregateExec]) match {
         case Some(agg) => Some(agg)
         case _ => executedPlan.find(_.isInstanceOf[QueryStageExec]) match {
@@ -323,7 +601,9 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
             if (df.sparkSession.conf.get(RapidsConf.ENABLE_FOLD_LOCAL_AGGREGATE.key) == "true") {
               assert(plan.children.head.isInstanceOf[GpuSortExec])
             } else {
-              assert(plan.children.head.isInstanceOf[GpuHashAggregateExec])
+              val child = plan.children.head
+              assert(child.isInstanceOf[GpuHashAggregateExec] ||
+                (cmpSparkVersion(5, 0, 0) >= 0 && child.isInstanceOf[GpuSortExec]))
             }
             assert(gpuPlan.find(_.isInstanceOf[SortAggregateExec]).isEmpty)
             assert(gpuPlan.children.forall(exec => exec.isInstanceOf[GpuExec]))
@@ -446,6 +726,100 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
       count("*"),
       avg("longs"),
       avg(col("more_longs") + lit("10")))
+  }
+
+  /*
+   * REDUCTION PATH TESTS (no groupBy)
+   *
+   * GPU aggregate functions have separate code paths for reduction vs groupBy.
+   * These tests ensure the reduction path (df.agg(...) without groupBy) is correct.
+   * Motivated by https://github.com/NVIDIA/spark-rapids/issues/14168 where first()
+   * reduction returned null due to a valueSet flag bug.
+   * Tracked by https://github.com/NVIDIA/spark-rapids/issues/14560
+   */
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "last reduction ignoreNulls=false",
+      reductionNonNullDf,
+      skipCanonicalizationCheck = true) {
+    frame => frame.agg(last("b", ignoreNulls = false))
+  }
+
+  // Direct regression test for #14168: first(ignoreNulls=false) on all-non-null data.
+  // A "valueSet flag" bug would cause GPU to return null here even though no nulls exist.
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "first reduction ignoreNulls=false non-null",
+      reductionNonNullDf,
+      skipCanonicalizationCheck = true) {
+    frame => frame.agg(first("b", ignoreNulls = false))
+  }
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "first reduction ignoreNulls=true",
+      reductionMixedNullDf,
+      skipCanonicalizationCheck = true) {
+    frame => frame.agg(first("b", ignoreNulls = true))
+  }
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "last reduction ignoreNulls=true",
+      reductionMixedNullDf,
+      skipCanonicalizationCheck = true) {
+    frame => frame.agg(last("b", ignoreNulls = true))
+  }
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "first/last reduction mixed nulls",
+      reductionMixedNullDf,
+      skipCanonicalizationCheck = true) {
+    frame => frame.agg(
+      first("b", ignoreNulls = false),
+      last("b", ignoreNulls = false),
+      first("b", ignoreNulls = true),
+      last("b", ignoreNulls = true))
+  }
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "min/max reduction non-null",
+      reductionNonNullDf) {
+    frame => frame.agg(min("a"), max("a"), min("c"), max("c"))
+  }
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "min/max reduction mixed nulls",
+      reductionMixedNullDf) {
+    frame => frame.agg(min("a"), max("a"), min("c"), max("c"))
+  }
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "sum/avg/count reduction non-null",
+      reductionNonNullDf,
+      conf = floatAggConf) {
+    frame => frame.agg(sum("a"), avg("a"), count("a"), sum("c"), avg("c"), count("*"))
+  }
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "sum/avg/count reduction mixed nulls",
+      reductionMixedNullDf,
+      conf = floatAggConf) {
+    frame => frame.agg(sum("a"), avg("a"), count("a"), sum("c"), avg("c"), count("*"))
+  }
+
+  // Note: variance/stddev reduction is NOT supported on GPU (falls back to CPU).
+  // GroupBy variance/stddev is GPU-accelerated and tested elsewhere.
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "collect_list/collect_set reduction non-null",
+      reductionNonNullDf,
+      skipCanonicalizationCheck = true) {
+    frame => frame.agg(sort_array(collect_list("b")), sort_array(collect_set("b")))
+  }
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "collect_list/collect_set reduction mixed nulls",
+      reductionMixedNullDf,
+      skipCanonicalizationCheck = true) {
+    frame => frame.agg(sort_array(collect_list("b")), sort_array(collect_set("b")))
   }
 
   IGNORE_ORDER_testMatrixSparkResultsAreEqual("distinct", datesCsvDf, conf = enableCsvConf()) {
@@ -957,9 +1331,36 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
     frame => frame.groupBy(col("more_ints")).agg(first("ints", false))
   }
 
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "first reduction ignoreNulls=false",
+      firstReductionDf,
+      skipCanonicalizationCheck = true) {
+    // skip canonicalization check because Spark uses SortAggregate for this reduction case, while
+    // we replace it with HashAggregate on the GPU.
+    frame => frame.agg(first("b", ignoreNulls = false))
+  }
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "first reduction ignoreNulls=false null-leading",
+      firstReductionNullDf,
+      skipCanonicalizationCheck = true) {
+    // skip canonicalization check because Spark uses SortAggregate for this reduction case, while
+    // we replace it with HashAggregate on the GPU.
+    frame => frame.agg(first("b", ignoreNulls = false))
+  }
+
   IGNORE_ORDER_testMatrixSparkResultsAreEqual("last ignoreNulls=false", intCsvDf,
     conf = enableCsvConf()) {
     frame => frame.groupBy(col("more_ints")).agg(last("ints", false))
+  }
+
+  IGNORE_ORDER_testMatrixSparkResultsAreEqual(
+      "last reduction ignoreNulls=false null-trailing",
+      lastReductionDf,
+      skipCanonicalizationCheck = true) {
+    // skip canonicalization check because Spark uses SortAggregate for this reduction case, while
+    // we replace it with HashAggregate on the GPU.
+    frame => frame.agg(last("b", ignoreNulls = false))
   }
 
   IGNORE_ORDER_testMatrixSparkResultsAreEqual("first/last ints column", intCsvDf,
@@ -1053,10 +1454,65 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
     ).toDF("c0", "c1")
   }
 
+  private def firstReductionDf(spark: SparkSession): DataFrame = {
+    import spark.implicits._
+    Seq(
+      (2, "z", 1000.0),
+      (5, "x", 1500.0),
+      (3, "y", 1200.0)
+    ).toDF("a", "b", "c")
+  }
+
+  private def firstReductionNullDf(spark: SparkSession): DataFrame = {
+    import spark.implicits._
+    Seq[(Int, String, Double)](
+      (1, null, 900.0),
+      (2, "z", 1000.0),
+      (5, "x", 1500.0),
+      (3, "y", 1200.0)
+    ).toDF("a", "b", "c")
+  }
+
+  private def lastReductionDf(spark: SparkSession): DataFrame = {
+    import spark.implicits._
+    Seq[(Int, String, Double)](
+      (2, "z", 1000.0),
+      (5, "x", 1500.0),
+      (3, "y", 1200.0),
+      (6, null, 1800.0)
+    ).toDF("a", "b", "c")
+  }
+
   private def randomDF(dataType: DataType)(spark: SparkSession) : DataFrame = {
     val schema = FuzzerUtils.createSchema(Seq(DataTypes.StringType, dataType))
     FuzzerUtils.generateDataFrame(spark, schema, rowCount = 1000,
       options = FuzzerOptions(maxStringLen = 2))
+  }
+
+  // Test data for reduction path tests (no groupBy).
+  // All non-null: catches bugs where null results mask incorrect behavior (e.g. first() #14168).
+  private def reductionNonNullDf(spark: SparkSession): DataFrame = {
+    import spark.implicits._
+    Seq(
+      (2, "z", 1000.0),
+      (5, "x", 1500.0),
+      (3, "y", 1200.0),
+      (1, "w", 800.0),
+      (4, "v", 2000.0)
+    ).toDF("a", "b", "c")
+  }
+
+  // Mixed nulls: null at first row, middle, and last row.
+  private def reductionMixedNullDf(spark: SparkSession): DataFrame = {
+    import spark.implicits._
+    Seq[(java.lang.Integer, java.lang.String, java.lang.Double)](
+      (null, null, null),
+      (5, "x", 1500.0),
+      (null, "y", null),
+      (1, null, 800.0),
+      (4, "v", 2000.0),
+      (null, null, null)
+    ).toDF("a", "b", "c")
   }
 
   FLOAT_TEST_testMatrixSparkResultsAreEqual("empty df: reduction count", floatCsvDf,

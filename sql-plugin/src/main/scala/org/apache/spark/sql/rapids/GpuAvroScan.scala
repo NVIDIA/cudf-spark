@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -27,11 +27,12 @@ import scala.language.implicitConversions
 import ai.rapids.cudf.{AvroOptions => CudfAvroOptions,HostMemoryBuffer, Table}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.GpuMetric.{BUFFER_TIME, FILTER_TIME, GPU_DECODE_TIME, NUM_OUTPUT_BATCHES, READ_FS_TIME, SCAN_TIME, WRITE_BUFFER_TIME}
+import com.nvidia.spark.rapids.GpuMetric.{BUFFER_TIME, FILTER_TIME, GPU_DECODE_TIME, GPU_OUTPUT_BATCH_BYTES, NUM_OUTPUT_BATCHES, READ_FS_TIME, SCAN_TIME, WRITE_BUFFER_TIME}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.io.async.{AsyncRunner, UnboundedAsyncRunner}
 import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 import com.nvidia.spark.rapids.shims.ShimFilePartitionReaderFactory
 import org.apache.avro.Schema
 import org.apache.avro.file.DataFileConstants.SYNC_SIZE
@@ -106,10 +107,10 @@ case class GpuAvroScan(
     rapidsConf: RapidsConf,
     partitionFilters: Seq[Expression] = Seq.empty,
     dataFilters: Seq[Expression] = Seq.empty,
-    queryUsesInputFile: Boolean = false) extends FileScan with GpuScan {
+    queryUsesInputFile: Boolean = false) extends FileScan with GpuScan with HistorySizedFileScan {
   override def isSplitable(path: Path): Boolean = true
 
-  override def createReaderFactory(): PartitionReaderFactory = {
+  override def createReaderFactory(): PartitionReaderFactory = observed {
     val caseSensitiveMap = options.asCaseSensitiveMap.asScala.toMap
     // Hadoop Configurations are case sensitive.
     val hadoopConf = sparkSession.sessionState.newHadoopConfWithOptions(caseSensitiveMap)
@@ -137,7 +138,7 @@ case class GpuAvroScan(
   override def equals(obj: Any): Boolean = obj match {
     case a: GpuAvroScan =>
       super.equals(a) && dataSchema == a.dataSchema && options == a.options &&
-          equivalentFilters(pushedFilters, a.pushedFilters) && rapidsConf == a.rapidsConf &&
+          equivalentFilters(pushedFilters, a.pushedFilters) &&
           queryUsesInputFile == a.queryUsesInputFile
     case _ => false
   }
@@ -169,6 +170,7 @@ case class GpuAvroPartitionReaderFactory(
   private val maxReadBatchSizeRows = rapidsConf.maxReadBatchSizeRows
   private val maxReadBatchSizeBytes = rapidsConf.maxReadBatchSizeBytes
   private val maxGpuColumnSizeBytes = rapidsConf.maxGpuColumnSizeBytes
+  private val skipReadEstimate = rapidsConf.skipReadEstimate(chunkedReaderEnabled = false)
 
   override def supportColumnarReads(partition: InputPartition): Boolean = true
 
@@ -183,9 +185,9 @@ case class GpuAvroPartitionReaderFactory(
     metrics.get(FILTER_TIME).foreach {
       _ += (System.nanoTime() - startTime)
     }
-    val reader = new PartitionReaderWithBytesRead(new GpuAvroPartitionReader(conf, partFile,
+    val reader = new GpuAvroPartitionReader(conf, partFile,
       blockMeta, readDataSchema, debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows,
-      maxReadBatchSizeBytes, metrics))
+      maxReadBatchSizeBytes, skipReadEstimate, metrics)
     ColumnarPartitionReaderWithPartitionValues.newReader(partFile, reader, partitionSchema,
       maxGpuColumnSizeBytes)
   }
@@ -214,6 +216,7 @@ case class GpuAvroMultiFilePartitionReaderFactory(
   private val ignoreCorruptFiles = sqlConf.ignoreCorruptFiles
 
   private val maxNumFileProcessed = rapidsConf.maxNumAvroFilesParallel
+  private val skipReadEstimate = rapidsConf.skipReadEstimate(chunkedReaderEnabled = false)
 
   // we can't use the coalescing files reader when InputFileName, InputFileBlockStart,
   // or InputFileBlockLength because we are combining all the files into a single buffer
@@ -281,7 +284,8 @@ case class GpuAvroMultiFilePartitionReaderFactory(
               logWarning(s"Skipped missing file: ${file.filePath}", e)
               AvroBlockMeta(null, 0L, Seq.empty)
             // Throw FileNotFoundException even if `ignoreCorruptFiles` is true
-            case e: FileNotFoundException if !ignoreMissingFiles => throw e
+            case e: FileNotFoundException if !ignoreMissingFiles =>
+              throw GpuFileNotFoundException(file.filePath.toString, e)
             case e@(_: RuntimeException | _: IOException) if ignoreCorruptFiles =>
               logWarning(
                 s"Skipped the rest of the content in the corrupted file: ${file.filePath}", e)
@@ -305,8 +309,9 @@ case class GpuAvroMultiFilePartitionReaderFactory(
     }
     val poolConf = poolConfBuilder.build()
     new GpuMultiFileAvroPartitionReader(conf, files, clippedBlocks.toSeq, readDataSchema,
-      partitionSchema, maxReadBatchSizeRows, maxReadBatchSizeBytes, maxGpuColumnSizeBytes,
-      poolConf, debugDumpPrefix, debugDumpAlways, metrics, mapPathHeader.toMap)
+      partitionSchema, maxReadBatchSizeRows, maxReadBatchSizeBytes, targetBatchSizeBytes,
+      maxGpuColumnSizeBytes, skipReadEstimate, poolConf, debugDumpPrefix, debugDumpAlways,
+      metrics, mapPathHeader.toMap)
   }
 
 }
@@ -384,7 +389,8 @@ trait GpuAvroReaderBase extends Logging { self: FilePartitionReaderBase =>
       val dataBuf = withRetryNoSplit(hostBuf)(_.getDataHostBuffer())
       val t = withResource(dataBuf)(sendToGpuUnchecked(_, bufSize, splits))
       withResource(t) { _ =>
-        val batchSizeBytes = GpuColumnVector.getTotalDeviceMemoryUsed(t)
+        val batchSizeBytes =
+          GpuMetric.recordOutputBatchBytes(t, metrics.get(GPU_OUTPUT_BATCH_BYTES))
         logDebug(s"GPU batch size: $batchSizeBytes bytes")
         metrics(NUM_OUTPUT_BATCHES) += 1
         // convert to batch
@@ -401,12 +407,14 @@ trait GpuAvroReaderBase extends Logging { self: FilePartitionReaderBase =>
    *                             reads per batch
    * @param maxReadBatchSizeBytes soft limit on the maximum number of bytes the reader
    *                              reads per batch
+   * @param skipReadEstimate whether to ignore the schema based GPU memory estimate for a batch
    * @return
    */
   protected final def populateCurrentBlockChunk(
       blockIter: BufferedIterator[BlockInfo],
       maxReadBatchSizeRows: Int,
-      maxReadBatchSizeBytes: Long): Seq[BlockInfo] = {
+      maxReadBatchSizeBytes: Long,
+      skipReadEstimate: Boolean): Seq[BlockInfo] = {
 
     val currentChunk = new ArrayBuffer[BlockInfo]
     var numRows, numBytes, numAvroBytes: Long = 0
@@ -419,7 +427,11 @@ trait GpuAvroReaderBase extends Logging { self: FilePartitionReaderBase =>
           throw new UnsupportedOperationException("Too many rows in split")
         }
         if (numRows == 0 || numRows + peekedRowGroup.count <= maxReadBatchSizeRows) {
-          val estBytes = GpuBatchUtils.estimateGpuMemory(readDataSchema, peekedRowGroup.count)
+          val estBytes = if (skipReadEstimate) {
+            0L
+          } else {
+            GpuBatchUtils.estimateGpuMemory(readDataSchema, peekedRowGroup.count)
+          }
           if (numBytes == 0 || numBytes + estBytes <= maxReadBatchSizeBytes) {
             currentChunk += blockIter.next()
             numRows += currentChunk.last.count
@@ -561,6 +573,7 @@ class GpuAvroPartitionReader(
     override val debugDumpAlways: Boolean,
     maxReadBatchSizeRows: Integer,
     maxReadBatchSizeBytes: Long,
+    skipReadEstimate: Boolean,
     execMetrics: Map[String, GpuMetric])
   extends FilePartitionReaderBase(conf, execMetrics) with GpuAvroReaderBase {
 
@@ -595,7 +608,7 @@ class GpuAvroPartitionReader(
   private def readBatch(): Option[ColumnarBatch] = {
     NvtxRegistry.AVRO_READ_BATCH {
       val currentChunkedBlocks = populateCurrentBlockChunk(blockIterator,
-        maxReadBatchSizeRows, maxReadBatchSizeBytes)
+        maxReadBatchSizeRows, maxReadBatchSizeBytes, skipReadEstimate)
       if (readDataSchema.isEmpty) {
         // not reading any data, so return a degenerate ColumnarBatch with the row count
         val numRows = currentChunkedBlocks.map(_.count).sum.toInt
@@ -909,15 +922,17 @@ class GpuMultiFileAvroPartitionReader(
     partitionSchema: StructType,
     maxReadBatchSizeRows: Integer,
     maxReadBatchSizeBytes: Long,
+    targetBatchSizeBytes: Long,
     maxGpuColumnSizeBytes: Long,
+    skipReadEstimate: Boolean,
     poolConf: ThreadPoolConf,
     override val debugDumpPrefix: Option[String],
     override val debugDumpAlways: Boolean,
     execMetrics: Map[String, GpuMetric],
     mapPathHeader: Map[Path, Header])
   extends MultiFileCoalescingPartitionReaderBase(conf, clippedBlocks,
-    partitionSchema, maxReadBatchSizeRows, maxReadBatchSizeBytes, maxGpuColumnSizeBytes,
-    poolConf, execMetrics) with GpuAvroReaderBase {
+    partitionSchema, maxReadBatchSizeRows, maxReadBatchSizeBytes, targetBatchSizeBytes,
+    maxGpuColumnSizeBytes, skipReadEstimate, poolConf, execMetrics) with GpuAvroReaderBase {
 
   override def checkIfNeedToSplitDataBlock(
       currentBlockInfo: SingleDataBlockInfo,
@@ -985,6 +1000,7 @@ class GpuMultiFileAvroPartitionReader(
             s"but read ${table.getNumberOfColumns}")
       }
       metrics(NUM_OUTPUT_BATCHES) += 1
+      GpuMetric.recordOutputBatchBytes(table, metrics.get(GPU_OUTPUT_BATCH_BYTES))
       table
     }
   }
@@ -1094,29 +1110,6 @@ case class AvroBlockMeta(header: Header, headerSize: Long, blocks: Seq[BlockInfo
  * @param length how many bytes to copy
  */
 private case class CopyRange(offset: Long, length: Long)
-
-/** Extra information */
-case class AvroExtraInfo() extends ExtraInfo
-
-/** avro schema wrapper */
-case class AvroSchemaWrapper(schema: Schema) extends SchemaBase {
-  override def isEmpty: Boolean = schema.getFields.isEmpty
-}
-
-/** avro BlockInfo wrapper */
-case class AvroDataBlock(blockInfo: BlockInfo) extends DataBlockBase {
-  override def getRowCount: Long = blockInfo.count
-  override def getReadDataSize: Long = blockInfo.dataSize
-  override def getBlockSize: Long = blockInfo.blockSize
-}
-
-case class AvroSingleDataBlockInfo(
-  filePath: Path,
-  dataBlock: AvroDataBlock,
-  partitionValues: InternalRow,
-  schema: AvroSchemaWrapper,
-  readSchema: StructType,
-  extraInfo: AvroExtraInfo) extends SingleDataBlockInfo
 
 case class AvroBatchContext(
   override val origChunkedBlocks: LinkedHashMap[Path, ArrayBuffer[DataBlockBase]],

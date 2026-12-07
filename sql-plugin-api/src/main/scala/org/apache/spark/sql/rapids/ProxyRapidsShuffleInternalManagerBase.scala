@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -32,9 +32,30 @@ trait RapidsShuffleManagerLike {
 }
 
 /**
+ * Delegation trait for getReader. This trait has a version-independent
+ * signature that works across all Spark versions.
+ */
+trait ProxyShuffleReaderDelegate {
+  def getReaderImpl[K, C](
+      handle: ShuffleHandle,
+      startMapIndex: Int,
+      endMapIndex: Int,
+      startPartition: Int,
+      endPartition: Int,
+      context: TaskContext,
+      metrics: ShuffleReadMetricsReporter): ShuffleReader[K, C]
+
+  def shuffleBlockResolver: ShuffleBlockResolver
+}
+
+/**
  * A simple proxy wrapper allowing to delay loading of the
  * real implementation to a later point when ShimLoader
  * has already updated Spark classloaders.
+ *
+ * The bytecode will differ across Spark versions where ShuffleManager's
+ * abstract methods change (e.g., DB 17.3 adds prismMapStatusEnabled to getReader).
+ * The binary-dedupe check exempts this class.
  *
  * @param conf
  * @param isDriver
@@ -46,13 +67,14 @@ class ProxyRapidsShuffleInternalManagerBase(
 
   // touched in the plugin code after the shim initialization
   // is complete
-  private lazy val realImpl = ShimLoader.newInternalShuffleManager(conf, isDriver)
+  protected lazy val realImpl = ShimLoader.newInternalShuffleManager(conf, isDriver)
     .asInstanceOf[ShuffleManager]
 
-  // This function touches the lazy val `self` so we actually instantiate
+  // This function touches the lazy val `realImpl` so we actually instantiate
   // the manager. This is called from both the driver and executor.
-  // In the driver, it's mostly to display information on how to enable/disable the manager,
-  // in the executor, the UCXShuffleTransport starts and allocates memory at this time.
+  // In the driver, it's mostly to display information on how to enable/disable the manager.
+  // In the executor it does not start the UCXShuffleTransport: the transport and its bounce
+  // buffers are created on first use, after the RMM pool is sized.
   override def initialize: Unit = realImpl
 
   /**
@@ -69,6 +91,8 @@ class ProxyRapidsShuffleInternalManagerBase(
     realImpl.getWriter(handle, mapId, context, metrics)
   }
 
+  // 7-parameter getReader (Spark 3.x / 4.x OSS).
+  // Implements ShuffleManager.getReader for non-DB-17.3 versions.
   def getReader[K, C](
       handle: ShuffleHandle,
       startMapIndex: Int,
@@ -77,9 +101,25 @@ class ProxyRapidsShuffleInternalManagerBase(
       endPartition: Int,
       context: TaskContext,
       metrics: ShuffleReadMetricsReporter): ShuffleReader[K, C] = {
-    realImpl.getReader(handle,
-      startMapIndex, endMapIndex, startPartition, endPartition,
-      context, metrics)
+    realImpl.asInstanceOf[ProxyShuffleReaderDelegate]
+      .getReaderImpl(handle, startMapIndex, endMapIndex,
+        startPartition, endPartition, context, metrics)
+  }
+
+  // 8-parameter getReader (Databricks 17.3 with prismMapStatusEnabled).
+  // Implements ShuffleManager.getReader for DB 17.3.
+  def getReader[K, C](
+      handle: ShuffleHandle,
+      startMapIndex: Int,
+      endMapIndex: Int,
+      startPartition: Int,
+      endPartition: Int,
+      context: TaskContext,
+      metrics: ShuffleReadMetricsReporter,
+      prismMapStatusEnabled: Boolean): ShuffleReader[K, C] = {
+    realImpl.asInstanceOf[ProxyShuffleReaderDelegate]
+      .getReaderImpl(handle, startMapIndex, endMapIndex,
+        startPartition, endPartition, context, metrics)
   }
 
   def registerShuffle[K, V, C](
@@ -91,8 +131,10 @@ class ProxyRapidsShuffleInternalManagerBase(
 
   def unregisterShuffle(shuffleId: Int): Boolean = realImpl.unregisterShuffle(shuffleId)
 
-  def shuffleBlockResolver: ShuffleBlockResolver = realImpl.shuffleBlockResolver
+  private lazy val realShuffleBlockResolver: ShuffleBlockResolver =
+    realImpl.asInstanceOf[ProxyShuffleReaderDelegate].shuffleBlockResolver
+
+  def shuffleBlockResolver: ShuffleBlockResolver = realShuffleBlockResolver
 
   def stop(): Unit = realImpl.stop()
 }
-

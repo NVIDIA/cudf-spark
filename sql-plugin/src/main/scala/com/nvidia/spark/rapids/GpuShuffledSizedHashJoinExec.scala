@@ -34,7 +34,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans._
-import org.apache.spark.sql.catalyst.plans.physical.Distribution
+import org.apache.spark.sql.catalyst.plans.physical.{Distribution, Partitioning, PartitioningCollection, UnknownPartitioning}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
@@ -340,9 +340,8 @@ object GpuShuffledSizedHashJoinExec {
       lazyStream: Iterator[LazySpillableColumnarBatch],
       joinOptions: JoinOptions,
       conditionForLogging: Option[Expression],
-      metrics: JoinMetrics,
-      leftColumnIndices: Option[Array[Int]] = None,
-      rightColumnIndices: Option[Array[Int]] = None): Iterator[ColumnarBatch] = {
+      opTime: GpuMetric,
+      joinTime: GpuMetric): Iterator[ColumnarBatch] = {
     info.joinType match {
       case FullOuter =>
         // Create a LazyCompiledCondition for this iterator (it takes ownership)
@@ -350,41 +349,37 @@ object GpuShuffledSizedHashJoinExec {
         new HashOuterJoinIterator(FullOuter, spillableBuiltBatch, info.exprs.boundBuildKeys,
           info.buildStats, None, lazyStream, info.exprs.boundStreamKeys, info.exprs.streamOutput,
           lazyCond, joinOptions, info.buildSide,
-          info.exprs.compareNullsEqual, conditionForLogging, metrics,
-          leftColumnIndices, rightColumnIndices)
+          info.exprs.compareNullsEqual, conditionForLogging, opTime, joinTime)
       case LeftOuter if info.buildSide == GpuBuildLeft =>
         val lazyCond = info.exprs.createLazyCompiledCondition()
         new HashOuterJoinIterator(LeftOuter, spillableBuiltBatch, info.exprs.boundBuildKeys,
           info.buildStats, None, lazyStream, info.exprs.boundStreamKeys, info.exprs.streamOutput,
           lazyCond, joinOptions, info.buildSide,
-          info.exprs.compareNullsEqual, conditionForLogging, metrics,
-          leftColumnIndices, rightColumnIndices)
+          info.exprs.compareNullsEqual, conditionForLogging, opTime, joinTime)
       case RightOuter if info.buildSide == GpuBuildRight =>
         val lazyCond = info.exprs.createLazyCompiledCondition()
         new HashOuterJoinIterator(RightOuter, spillableBuiltBatch, info.exprs.boundBuildKeys,
           info.buildStats, None, lazyStream, info.exprs.boundStreamKeys, info.exprs.streamOutput,
           lazyCond, joinOptions, info.buildSide,
-          info.exprs.compareNullsEqual, conditionForLogging, metrics,
-          leftColumnIndices, rightColumnIndices)
+          info.exprs.compareNullsEqual, conditionForLogging, opTime, joinTime)
       case _ if info.exprs.boundCondition.isDefined =>
-        // HashJoinIterator will close the LazyCompiledCondition
-        val lazyCond = info.exprs.createLazyCompiledCondition()
-        new HashJoinIterator(spillableBuiltBatch, info.exprs.boundBuildKeys,
+        // ConditionalHashJoinIterator will close the LazyCompiledCondition
+        val lazyCond = info.exprs.createLazyCompiledCondition().get
+        new ConditionalHashJoinIterator(spillableBuiltBatch, info.exprs.boundBuildKeys,
           info.buildStats, lazyStream, info.exprs.boundStreamKeys, info.exprs.streamOutput,
           lazyCond, joinOptions, info.joinType,
-          info.buildSide, info.exprs.compareNullsEqual, conditionForLogging, metrics,
-          leftColumnIndices, rightColumnIndices)
+          info.buildSide, info.exprs.compareNullsEqual, conditionForLogging, opTime, joinTime)
       case _ =>
         new HashJoinIterator(spillableBuiltBatch, info.exprs.boundBuildKeys, info.buildStats,
-          lazyStream, info.exprs.boundStreamKeys, info.exprs.streamOutput, None,
+          lazyStream, info.exprs.boundStreamKeys, info.exprs.streamOutput,
           joinOptions, info.joinType, info.buildSide,
-          info.exprs.compareNullsEqual, conditionForLogging, metrics,
-          leftColumnIndices, rightColumnIndices)
+          info.exprs.compareNullsEqual, conditionForLogging, opTime, joinTime)
     }
   }
 }
 
-abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] extends GpuJoinExec {
+abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable]
+    extends GpuHashJoinOutput {
   import GpuShuffledSizedHashJoinExec._
 
   def left: SparkPlan
@@ -396,18 +391,6 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
   def cpuLeftKeys: Seq[Expression]
   def cpuRightKeys: Seq[Expression]
   def readOption: CoalesceReadOption
-
-  /**
-   * Optional column indices to gather from the left side of the join.
-   * None means gather all columns, Some(Array.empty) means no columns needed.
-   */
-  override def leftGatherColumnIndices: Option[Array[Int]] = None
-
-  /**
-   * Optional column indices to gather from the right side of the join.
-   * None means gather all columns, Some(Array.empty) means no columns needed.
-   */
-  override def rightGatherColumnIndices: Option[Array[Int]] = None
 
   protected def createHostHostSizer(
       readOption: CoalesceReadOption): JoinSizer[HOST_BATCH_TYPE]
@@ -426,41 +409,14 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
     SMALL_JOIN_COUNT -> createMetric(DEBUG_LEVEL, DESCRIPTION_SMALL_JOIN_COUNT),
     BIG_JOIN_COUNT -> createMetric(DEBUG_LEVEL, DESCRIPTION_BIG_JOIN_COUNT),
     JOIN_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_TIME),
-    NUM_DISTINCT_JOINS -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_DISTINCT_JOINS),
-    NUM_HASH_JOINS -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_HASH_JOINS),
-    NUM_SORT_MERGE_JOINS -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_SORT_MERGE_JOINS),
-    JOIN_DISTINCT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_DISTINCT_TIME),
-    JOIN_HASH_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_HASH_TIME),
-    JOIN_SORT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_SORT_TIME),
-    JOIN_KEY_REMAP_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_KEY_REMAP_TIME))
+    CPU_BRIDGE_PROCESSING_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
+      DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),
+    CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
+      DESCRIPTION_CPU_BRIDGE_WAIT_TIME))
 
   override def requiredChildDistribution: Seq[Distribution] =
     Seq(GpuHashPartitioning.getDistribution(cpuLeftKeys),
       GpuHashPartitioning.getDistribution(cpuRightKeys))
-
-  override def output: Seq[Attribute] = {
-    // If column indices are provided, filter the output accordingly
-    val leftFiltered: Seq[Attribute] = leftGatherColumnIndices match {
-      case Some(indices) => indices.map(left.output(_)).toSeq
-      case None => left.output
-    }
-    val rightFiltered: Seq[Attribute] = rightGatherColumnIndices match {
-      case Some(indices) => indices.map(right.output(_)).toSeq
-      case None => right.output
-    }
-
-    joinType match {
-      case _: InnerLike => leftFiltered ++ rightFiltered
-      case LeftOuter =>
-        leftFiltered ++ rightFiltered.map(_.withNullability(true))
-      case RightOuter =>
-        leftFiltered.map(_.withNullability(true)) ++ rightFiltered
-      case FullOuter =>
-        leftFiltered.map(_.withNullability(true)) ++ rightFiltered.map(_.withNullability(true))
-      case x =>
-        throw new IllegalArgumentException(s"unsupported join type: $x")
-    }
-  }
 
   override def doExecute(): RDD[InternalRow] = {
     throw new IllegalStateException(s"${this.getClass} does not support row-based execution")
@@ -477,6 +433,7 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
     val localCondition = condition
     val localGpuBatchSizeBytes = gpuBatchSizeBytes
     val localJoinOptions = RapidsConf.getJoinOptions(conf, localGpuBatchSizeBytes)
+      .copy(outputColumns = gatherOutputColumns)
     val localMetrics = allMetrics.withDefaultValue(NoopMetric)
     val localReadOption = readOption
     left.executeColumnar().zipPartitions(right.executeColumnar()) { case (leftIter, rightIter) =>
@@ -564,7 +521,7 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
       LazySpillableColumnarBatch(batch, "built")
     }
     createJoinIterator(info, spillableBuiltBatch, lazyStream, joinOptions,
-      condition, JoinMetrics(metricsMap), leftGatherColumnIndices, rightGatherColumnIndices)
+      condition, opTime, metricsMap(JOIN_TIME))
   }
 
   /**
@@ -582,7 +539,7 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
       partitionNumAmplification: Double,
       metricsMap: Map[String, GpuMetric]): Iterator[ColumnarBatch] = {
     new BigSizedJoinIterator(info, joinOptions, condition,
-      partitionNumAmplification, metricsMap, leftGatherColumnIndices, rightGatherColumnIndices)
+      partitionNumAmplification, metricsMap)
   }
 
   /**
@@ -839,8 +796,7 @@ case class GpuShuffledSymmetricHashJoinExec(
                                              override val partitionNumAmplification: Double,
                                              override val readOption: CoalesceReadOption,
                                              override val isSkewJoin: Boolean,
-    override val leftGatherColumnIndices: Option[Array[Int]] = None,
-    override val rightGatherColumnIndices: Option[Array[Int]] = None)(
+    override val gatherOutputColumns: JoinOutputColumns = JoinOutputColumns())(
     override val cpuLeftKeys: Seq[Expression],
     override val cpuRightKeys: Seq[Expression])
     extends GpuShuffledSizedHashJoinExec[SpillableHostConcatResult] {
@@ -857,6 +813,16 @@ case class GpuShuffledSymmetricHashJoinExec(
   override protected def createSpillableColumnarBatchSizer(
       startWithLeftSide: Boolean): JoinSizer[SpillableColumnarBatch] = {
     new SpillableColumnarBatchSymmetricJoinSizer(startWithLeftSide)
+  }
+
+  override protected def fullOutputPartitioning: Partitioning = joinType match {
+    case _: InnerLike =>
+      PartitioningCollection(Seq(left.outputPartitioning, right.outputPartitioning))
+    case FullOuter =>
+      UnknownPartitioning(left.outputPartitioning.numPartitions)
+    case x =>
+      throw new IllegalArgumentException(
+        s"GpuShuffledSymmetricHashJoinExec should not take $x as the JoinType")
   }
 }
 
@@ -1163,11 +1129,10 @@ case class GpuShuffledAsymmetricHashJoinExec(
                                               override val partitionNumAmplification: Double,
                                               override val readOption: CoalesceReadOption,
                                               override val isSkewJoin: Boolean,
-    override val leftGatherColumnIndices: Option[Array[Int]] = None,
-    override val rightGatherColumnIndices: Option[Array[Int]] = None)(
+    override val gatherOutputColumns: JoinOutputColumns = JoinOutputColumns())(
     override val cpuLeftKeys: Seq[Expression],
     override val cpuRightKeys: Seq[Expression],
-    magnificationThreshold: Integer) extends GpuShuffledSizedHashJoinExec[ColumnarBatch] {
+    val magnificationThreshold: Integer) extends GpuShuffledSizedHashJoinExec[ColumnarBatch] {
   import GpuShuffledAsymmetricHashJoinExec._
   import GpuShuffledSizedHashJoinExec.JoinSizer
 
@@ -1181,6 +1146,14 @@ case class GpuShuffledAsymmetricHashJoinExec(
   override protected def createSpillableColumnarBatchSizer(
       startWithLeftSide: Boolean): JoinSizer[SpillableColumnarBatch] = {
     new SpillableColumnarBatchAsymmetricJoinSizer(magnificationThreshold)
+  }
+
+  override protected def fullOutputPartitioning: Partitioning = joinType match {
+    case LeftOuter => left.outputPartitioning
+    case RightOuter => right.outputPartitioning
+    case x =>
+      throw new IllegalArgumentException(
+        s"GpuShuffledAsymmetricHashJoinExec should not take $x as the JoinType")
   }
 }
 
@@ -1665,17 +1638,13 @@ class StreamSidePartitioner(
  * @param joinOptions options for the join operation including target size and strategy
  * @param partitionNumAmplification boost number of partitions for build size by this times
  * @param metrics metrics to update
- * @param leftColumnIndices optional column indices to gather from left (None = all)
- * @param rightColumnIndices optional column indices to gather from right (None = all)
  */
 class BigSizedJoinIterator(
     info: JoinInfo,
     joinOptions: JoinOptions,
     conditionForLogging: Option[Expression],
     partitionNumAmplification: Double,
-    metrics: Map[String, GpuMetric],
-    leftColumnIndices: Option[Array[Int]] = None,
-    rightColumnIndices: Option[Array[Int]] = None)
+    metrics: Map[String, GpuMetric])
   extends Iterator[ColumnarBatch] with TaskAutoCloseableResource {
 
   private val buildPartitioner = {
@@ -1714,7 +1683,8 @@ class BigSizedJoinIterator(
   }
 
   private var isExhausted = joinGroups.isEmpty
-  private val joinMetrics = JoinMetrics(metrics)
+  private val opTime = metrics(OP_TIME_LEGACY)
+  private val joinTime = metrics(JOIN_TIME)
 
   private lazy val lazyCompiledCondition = info.exprs.createLazyCompiledCondition().map { cond =>
     use(cond)
@@ -1787,7 +1757,7 @@ class BigSizedJoinIterator(
               buildPartitioner.getBuildBatch(currentJoinGroupIndex), info.exprs.boundBuildKeys,
               info.buildStats, tracker, Iterator.empty, info.exprs.boundStreamKeys,
               info.exprs.streamOutput, None, joinOptions,
-              info.buildSide, info.exprs.compareNullsEqual, conditionForLogging, joinMetrics))
+              info.buildSide, info.exprs.compareNullsEqual, conditionForLogging, opTime, joinTime))
           }
         } else {
           isExhausted = true
@@ -1833,11 +1803,10 @@ class BigSizedJoinIterator(
         builtBatch, info.exprs.boundBuildKeys, info.buildStats, buildRowTracker,
         lazyStream, info.exprs.boundStreamKeys, info.exprs.streamOutput, lazyCompiledCondition,
         joinOptions, info.buildSide,
-        info.exprs.compareNullsEqual, conditionForLogging, joinMetrics,
-        leftColumnIndices, rightColumnIndices)
+        info.exprs.compareNullsEqual, conditionForLogging, opTime, joinTime)
     } else {
       GpuShuffledSizedHashJoinExec.createJoinIterator(info, builtBatch, lazyStream,
-        joinOptions, conditionForLogging, joinMetrics, leftColumnIndices, rightColumnIndices)
+        joinOptions, conditionForLogging, opTime, joinTime)
     }
   }
 }

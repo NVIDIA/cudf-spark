@@ -21,7 +21,6 @@ import java.math.RoundingMode
 import ai.rapids.cudf.{ColumnVector, Cuda, DType, Table}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
-import com.nvidia.spark.rapids.jni.kudo.DumpOption
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -53,7 +52,7 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
    * them if needed so the results need to be closed.
    */
   private def extractColumnVectors(batch: ColumnarBatch): Array[ColumnVector] = {
-    if (GpuPackedTableColumn.isBatchPacked(batch)) {
+    if (TestUtils.isBatchPacked(batch)) {
       val packedColumn = batch.column(0).asInstanceOf[GpuPackedTableColumn]
       val table = packedColumn.getContiguousTable.getTable
       // The contiguous table is still responsible for closing these columns.
@@ -169,8 +168,6 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
     CoalesceReadOption(
       kudoEnabled = true,
       kudoMode = RapidsConf.ShuffleKudoMode.GPU,
-      kudoDebugMode = DumpOption.Never,
-      kudoDebugDumpPrefix = None,
       useAsync = false
     )
   }
@@ -261,13 +258,12 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
   }
 
   test("GPU kudo partitioning with deserialization and split retry") {
-    // Use a larger target size to allow coalescing multiple partitions.
-    // This ensures we have enough data to trigger a split when OOM is forced.
-    // Use a very small minSplitSize to allow the split retry to work with
-    // the target size of 100000.
+    // minSplitSize=1 so the split is not blocked by the minSize floor for small test data.
+    // In production minSplitSize defaults to 10MB; the split throws if dataSize/2 < minSize.
     runKudoShuffleTest(
       targetBatchSize = 100000,
-      minSplitSize = Some(1024L), // 1 KB - small enough to allow splitting
+      minSplitSize = Some(1L),
       forceSplitRetry = true)
   }
+
 }

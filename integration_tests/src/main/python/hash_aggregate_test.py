@@ -1,4 +1,4 @@
-# Copyright (c) 2020-2025, NVIDIA CORPORATION.
+# Copyright (c) 2020-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -21,11 +21,13 @@ from conftest import is_databricks_runtime, spark_jvm
 from conftest import is_not_utc
 from data_gen import *
 from functools import reduce
+from pyspark.sql import Row
 from pyspark.sql.dataframe import DataFrame
 from pyspark.sql.types import *
 from marks import *
 import pyspark.sql.functions as f
-from spark_session import is_databricks104_or_later, with_cpu_session, is_before_spark_330, is_spark_340_or_later
+from spark_session import is_databricks104_or_later, with_cpu_session, is_spark_340_or_later, \
+    is_spark_420_or_later, is_spark_500_or_later, is_before_spark_352
 
 pytestmark = pytest.mark.nightly_resource_consuming_test
 
@@ -194,6 +196,25 @@ _decimals_with_no_nulls = [
 _init_list_with_decimals = _init_list + [
     _decimals_with_nulls, _decimals_with_no_nulls]
 
+_std_variance_common_fp_gens = [
+    [('a', RepeatSeqGen(IntegerGen(), length=20)),
+        ('b', DoubleGen(min_exp=-200, max_exp=200, no_nans=True)),
+        ('c', DoubleGen(min_exp=-200, max_exp=200, no_nans=True))],
+    [('a', RepeatSeqGen(IntegerGen(), length=20)),
+        ('b', FloatGen(no_nans=True)),
+        ('c', FloatGen(no_nans=True))]]
+
+_init_list_with_decimals_and_common_floats = (
+    _init_list_with_decimals + _std_variance_common_fp_gens)
+
+_std_variance_extreme_fp_gens = [
+    [('a', RepeatSeqGen(IntegerGen(), length=20)),
+        ('b', DoubleGen(no_nans=True)),
+        ('c', DoubleGen(no_nans=True))],
+    [('a', RepeatSeqGen(IntegerGen(), length=20)),
+        ('b', FloatGen(no_nans=True)),
+        ('c', FloatGen(no_nans=True))]]
+
 # Used to test ANSI-mode fallback
 _no_overflow_ansi_gens = [
     ByteGen(min_val = 1, max_val = 10, special_cases=[]),
@@ -204,8 +225,6 @@ _no_overflow_ansi_gens = [
 _decimal_gen_36_5 = DecimalGen(precision=36, scale=5)
 _decimal_gen_36_neg5 = DecimalGen(precision=36, scale=-5)
 _decimal_gen_38_10 = DecimalGen(precision=38, scale=10)
-
-kudo_enabled_conf_key = "spark.rapids.shuffle.kudo.serializer.enabled"
 
 
 def get_params(init_list, marked_params=[]):
@@ -309,9 +328,8 @@ _init_list_with_decimalbig = _init_list + [
 # or results in using too much memory on the GPU
 @nightly_gpu_mem_consuming_case
 @pytest.mark.parametrize('precision', [38, 37, 36, 35, 34, 33, 32, 31], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=["KUDO", "NOT_KUDO"])
 @pytest.mark.parametrize("ansi", [True, False], ids=["ANSI", "NOT_ANSI"])
-def test_hash_reduction_decimal_near_overflow_sum(precision, kudo_enabled, ansi):
+def test_hash_reduction_decimal_near_overflow_sum(precision, ansi):
     constant = '9' * precision
     count = pow(10, 38 - precision)
     assert_gpu_and_cpu_are_equal_collect(
@@ -323,7 +341,6 @@ def test_hash_reduction_decimal_near_overflow_sum(precision, kudo_enabled, ansi)
         # we really are just doing a really bad job at multiplying to get this result so
         # some optimizations are conspiring against us.
         conf = {'spark.rapids.sql.batchSizeBytes': '128m',
-                kudo_enabled_conf_key: kudo_enabled,
                 'spark.sql.ansi.enabled': ansi})
 
 #Any smaller precision takes way too long to process on the CPU
@@ -358,8 +375,7 @@ def test_hash_reduction_decimal_near_overflow_avg(precision, ansi):
 # or results in using too much memory on the GPU
 @nightly_gpu_mem_consuming_case
 @pytest.mark.parametrize('precision', [38, 37, 36, 35, 34, 33, 32, 31], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=["KUDO", "NOT_KUDO"])
-def test_hash_reduction_decimal_overflow_sum_no_ansi(precision, kudo_enabled):
+def test_hash_reduction_decimal_overflow_sum_no_ansi(precision):
     constant = '9' * precision
     count = pow(10, 38 - precision) + 1
     assert_gpu_and_cpu_are_equal_collect(
@@ -371,7 +387,6 @@ def test_hash_reduction_decimal_overflow_sum_no_ansi(precision, kudo_enabled):
         # we really are just doing a really bad job at multiplying to get this result so
         # some optimizations are conspiring against us.
         conf = {'spark.rapids.sql.batchSizeBytes': '128m',
-                kudo_enabled_conf_key: kudo_enabled,
                 'spark.sql.ansi.enabled': False})
 
 #Any smaller precision takes way too long to process on the CPU
@@ -404,8 +419,7 @@ def test_hash_reduction_decimal_overflow_avg_no_ansi(precision):
 # or results in using too much memory on the GPU
 @nightly_gpu_mem_consuming_case
 @pytest.mark.parametrize('precision', [38, 37, 36, 35, 34, 33, 32, 31], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=["KUDO", "NOT_KUDO"])
-def test_hash_reduction_decimal_overflow_sum_ansi(precision, kudo_enabled):
+def test_hash_reduction_decimal_overflow_sum_ansi(precision):
     constant = '9' * precision
     count = pow(10, 38 - precision) + 1
     assert_gpu_and_cpu_error(
@@ -417,7 +431,6 @@ def test_hash_reduction_decimal_overflow_sum_ansi(precision, kudo_enabled):
         # we really are just doing a really bad job at multiplying to get this result so
         # some optimizations are conspiring against us.
         conf = {'spark.rapids.sql.batchSizeBytes': '128m',
-                kudo_enabled_conf_key: kudo_enabled,
                 'spark.sql.ansi.enabled': True},
         error_message=re.compile(r'(overflow)|(NUMERIC_VALUE_OUT_OF_RANGE)|(ArithmeticException)', re.IGNORECASE))
 
@@ -490,13 +503,11 @@ def test_hash_reduction_decimal_avg_too_large(precision):
 @pytest.mark.parametrize('data_gen', [_longs_with_nulls], ids=idfn)
 @pytest.mark.parametrize('override_split_until_size', [None, 1], ids=idfn)
 @pytest.mark.parametrize('override_batch_size_bytes', [None, 1], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 def test_hash_grpby_sum_count_action(data_gen, override_split_until_size,
-                                     override_batch_size_bytes, kudo_enabled):
+                                     override_batch_size_bytes):
     # disable ANSI mode to avoid overflow errors on longs_with_nulls
     conf = {
         'spark.rapids.sql.test.overrides.splitUntilSize': override_split_until_size,
-        kudo_enabled_conf_key: kudo_enabled,
         'spark.sql.ansi.enabled': False
     }
     if override_batch_size_bytes is not None:
@@ -510,31 +521,288 @@ def test_hash_grpby_sum_count_action(data_gen, override_split_until_size,
 @allow_non_gpu("SortAggregateExec", "SortExec", "ShuffleExchangeExec")
 @ignore_order
 @pytest.mark.parametrize('data_gen', _grpkey_nested_structs_with_array_basic_child + _grpkey_list_with_non_nested_children, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_grpby_list_min_max(data_gen, kudo_enabled):
+def test_hash_grpby_list_min_max(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100).coalesce(1).groupby('a').agg(f.min(
-            'b'), f.max('b')),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+            'b'), f.max('b')))
 
 @pytest.mark.parametrize('data_gen', [_longs_with_nulls], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
-def test_hash_reduction_sum_count_action(data_gen, kudo_enabled):
+def test_hash_reduction_sum_count_action(data_gen):
     # disable ANSI mode to avoid overflow errors on longs_with_nulls
     assert_gpu_and_cpu_row_counts_equal(
         lambda spark: gen_df(spark, data_gen, length=100).agg(f.sum('b')),
-        conf = {kudo_enabled_conf_key: kudo_enabled,
-            'spark.sql.ansi.enabled': False}
+        conf = {'spark.sql.ansi.enabled': False}
     )
+
+def _zero_column_reduction_aggs(plan):
+    """GpuHashAggregate(keys=[], functions=[], output=[]) nodes -- the shape that produces
+    zero-column batches."""
+    return [node for node in collect_plan_nodes(plan)
+            if node.getClass().getSimpleName() == "GpuHashAggregateExec"
+            and node.groupingExpressions().isEmpty()
+            and node.output().isEmpty()]
+
+def _child_batch_counts(plan):
+    """For each zero-column reduction aggregate, how many batches its child handed it."""
+    counts = []
+    for agg in _zero_column_reduction_aggs(plan):
+        child = agg.children().apply(0)
+        batches = plan_metric(child, "numOutputBatches")
+        assert batches is not None, \
+            "Expected a numOutputBatches metric on {}; is the metrics level high enough?:\n{}".format(
+                child.getClass().getSimpleName(), plan)
+        counts.append((child.getClass().getSimpleName(), batches))
+    return counts
+
+def _aggs_with_no_agg_functions(plan):
+    """GpuHashAggregate nodes that have grouping keys but an empty aggregateExpressions.
+
+    A GROUP BY with no aggregate functions is a distinct on the keys. aggModes is derived
+    from aggregateExpressions, so it is empty here. GpuBaseAggregateMeta
+    .allowNonFullyAggregatedOutput requires a Partial function, so this shape is never allowed
+    to emit a key more than once: the modes alone cannot tell a pre-shuffle dedup from the
+    terminal one, and the terminal dedup has no later aggregate to merge duplicates.
+    """
+    return [node for node in collect_plan_nodes(plan)
+            if node.getClass().getSimpleName() == "GpuHashAggregateExec"
+            and not node.groupingExpressions().isEmpty()
+            and node.aggregateExpressions().isEmpty()]
+
+def _assert_no_agg_functions_not_single_pass(expect_forced=False):
+    """Plan assertion: the query still builds an aggregate with no aggregate functions, and
+    that aggregate was kept off the single pass partial sort path.
+
+    allowSinglePassAgg is the plan-level output of canUsePartialSortAgg, so this pins the
+    eligibility decision directly. If the empty-modes case were allowed, allowSinglePassAgg
+    would flip to True and the query would return duplicate rows.
+    """
+    def do_assert(cpu_plan, plan):
+        aggs = _aggs_with_no_agg_functions(plan)
+        assert aggs, \
+            "Expected an aggregate with grouping keys and no aggregate functions in:\n{}".format(plan)
+        for agg in aggs:
+            assert not agg.allowSinglePassAgg(), \
+                "Expected allowSinglePassAgg=False on the aggregate with no aggregate " \
+                "functions:\n{}".format(plan)
+            if expect_forced:
+                # the force conf is set, so this also pins that the guard beats the conf
+                assert agg.forceSinglePassAgg(), \
+                    "Expected forceSinglePassAgg=True from the test conf:\n{}".format(plan)
+    return do_assert
+
+def _assert_zero_column_agg_batches(run_it, expect_multiple):
+    """Run `run_it` under plan capture, then check that a zero-column reduction aggregate ran
+    and, when `expect_multiple`, that it consumed 2+ batches.
+
+    A single-batch query takes the `size == 1` early return in concatenateBatchesWithRetry.
+    """
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    callback.startCapture()
+    try:
+        run_it()
+        plans = callback.getResultsWithTimeout(10000)
+    finally:
+        callback.endCapture()
+    counts = []
+    for plan in plans:
+        counts.extend(_child_batch_counts(callback.extractExecutedPlan(plan)))
+    assert counts, "Expected a zero-column reduction aggregate in the captured plans:\n{}".format(
+        "\n".join([str(plan) for plan in plans]))
+    if expect_multiple:
+        assert any(n >= 2 for (_, n) in counts), \
+            "Expected a zero-column aggregate to consume 2+ batches, got {}".format(counts)
+
+# numOutputBatches on a non-aggregate exec is a DEBUG-level metric (GpuExec's
+# outputBatchesLevel), and collect_plan_nodes does not descend into AdaptiveSparkPlanExec,
+# so both settings are needed for the plan assertions above to see the whole tree.
+_plan_metric_conf = {'spark.rapids.sql.metrics.level': 'DEBUG',
+                     'spark.sql.adaptive.enabled': False}
+
+@pytest.mark.skipif(is_databricks_runtime(),
+                    reason="Databricks plans this query without the aggregate under test")
+@pytest.mark.parametrize('data_gen', [_longs_with_nulls], ids=idfn)
+@pytest.mark.parametrize('override_batch_size_bytes', [None, 1], ids=idfn)
+def test_hash_reduction_sum_count_action_batch_size(data_gen, override_batch_size_bytes):
+    # Regression test: count() prunes sum('b') away, leaving a keyless aggregate with zero
+    # columns. Its cross-batch merge must not crash on 2+ zero-column batches. See
+    # GpuAggregateIterator.concatenateBatchesWithRetry / GpuColumnVector.from.
+    #
+    # override_batch_size_bytes=1 puts roughly one row in each batch, so these 100 rows reach
+    # the partial aggregate as ~100 batches. At the default 1 GiB it is a single batch.
+    #
+    # Skipped on Databricks. A keyless aggregate always produces exactly one row, and
+    # Databricks uses that to answer count() without running it: both the CPU and GPU plans
+    # come back as
+    #   HashAggregate(keys=[], functions=[count(1)]) +- Scan OneRowRelation
+    # so the aggregate under test is not in the plan at all. Apache Spark 3.3, 3.5 and 4.0
+    # keep the aggregate. Adding an always-true filter above it does not help: Databricks
+    # simplifies the predicate away and then applies the same rewrite.
+    # disable ANSI mode to avoid overflow errors on longs_with_nulls
+    conf = {'spark.sql.ansi.enabled': False}
+    conf.update(_plan_metric_conf)
+    if override_batch_size_bytes is not None:
+        conf["spark.rapids.sql.batchSizeBytes"] = override_batch_size_bytes
+    _assert_zero_column_agg_batches(
+        lambda: assert_gpu_and_cpu_row_counts_equal(
+            lambda spark: gen_df(spark, data_gen, length=100).agg(f.sum('b')),
+            conf = conf),
+        override_batch_size_bytes is not None)
+
+@pytest.mark.skipif(is_databricks_runtime(),
+                    reason="Databricks plans this query without the aggregate under test")
+@pytest.mark.parametrize('override_batch_size_bytes', [None, 1024], ids=idfn)
+def test_hash_reduction_count_action_after_join(override_batch_size_bytes):
+    # Regression test for the TPC-DS q97 shape: count() prunes the sums away, leaving
+    # GpuHashAggregate(keys=[], functions=[], output=[]) directly above a join, with no
+    # shuffle in between to coalesce its zero-column batches.
+    #
+    # batchSizeBytes is 1024 rather than 1: a 1-byte target also puts one row in every batch
+    # of the join, which makes the test take minutes.
+    #
+    # AQE is off because collect_plan_nodes does not descend into QueryStageExec.
+    # numOutputBatches is DEBUG-level on non-aggregate execs (GpuExec's outputBatchesLevel).
+    #
+    # Skipped on Databricks. A keyless aggregate always produces exactly one row, and
+    # Databricks uses that to answer count() without running it: both the CPU and GPU plans
+    # come back as
+    #   HashAggregate(keys=[], functions=[count(1)]) +- Scan OneRowRelation
+    # so the aggregate under test is not in the plan at all. Apache Spark 3.3, 3.5 and 4.0
+    # keep the aggregate. Adding an always-true filter above it does not help: Databricks
+    # simplifies the predicate away and then applies the same rewrite.
+    conf = {'spark.sql.ansi.enabled': False,
+            'spark.sql.autoBroadcastJoinThreshold': '-1',
+            'spark.sql.adaptive.enabled': False,
+            'spark.rapids.sql.metrics.level': 'DEBUG'}
+    if override_batch_size_bytes is not None:
+        conf["spark.rapids.sql.batchSizeBytes"] = override_batch_size_bytes
+
+    def do_it(spark):
+        a = spark.range(0, 2000, 1, 4).selectExpr("id as k", "id as v1")
+        b = spark.range(0, 2000, 2, 4).selectExpr("id as k", "id as v2")
+        return a.join(b, "k", "fullouter").agg(f.sum("v1"), f.sum("v2"))
+
+    _assert_zero_column_agg_batches(
+        lambda: assert_gpu_and_cpu_row_counts_equal(do_it, conf = conf),
+        override_batch_size_bytes is not None)
+
+@pytest.mark.parametrize('override_batch_size_bytes', [None, 1], ids=idfn)
+def test_distinct_zero_columns(override_batch_size_bytes):
+    # Regression test for excluding empty aggregate modes from canUsePartialSortAgg
+    # (GpuBaseAggregateMeta.allowNonFullyAggregatedOutput in GpuAggregateExec.scala).
+    # Catalyst plans this as
+    #   HashAggregate(keys=[0#x], functions=[], output=[])
+    # -- a zero-column distinct() gets a literal 0 as its grouping key, so
+    # groupingExpressions is non-empty while aggregateExpressions is empty, making aggModes
+    # empty. Single pass partial sort agg deliberately emits non-fully-aggregated output and
+    # relies on a downstream aggregate to merge it, which this terminal dedup does not have.
+    # If the empty-modes case were allowed, the aggregate would take that path and the GPU
+    # would return 1000 rows where the CPU returns 1.
+    #
+    # This checks wrong results, not the zero-column crash.
+    conf = dict(_plan_metric_conf)
+    if override_batch_size_bytes is not None:
+        conf["spark.rapids.sql.batchSizeBytes"] = override_batch_size_bytes
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.range(0, 1000, 1, 1).select().distinct(),
+        conf = conf,
+        gpu_plan_assertion = _assert_no_agg_functions_not_single_pass()
+    )
+
+@pytest.mark.parametrize('data_gen', [_longs_with_nulls], ids=idfn)
+@pytest.mark.parametrize('override_batch_size_bytes', [None, 1], ids=idfn)
+def test_hash_grpby_literal_sum_count_action(data_gen, override_batch_size_bytes):
+    # Coverage for a groupBy on a literal key. Catalyst does not fold the key away: the plan
+    # keeps groupingExpressions=[1] and, once count() prunes sum('b'), aggregateExpressions=[]
+    # -- the same shape as test_distinct_zero_columns, not a keyless reduction.
+    #
+    # This reproduces neither aggregate bug on its own: it does not set the force conf, and at
+    # this size firstBatchHeuristic does not pick the single pass path.
+    # disable ANSI mode to avoid overflow errors on longs_with_nulls
+    conf = {'spark.sql.ansi.enabled': False}
+    conf.update(_plan_metric_conf)
+    if override_batch_size_bytes is not None:
+        conf["spark.rapids.sql.batchSizeBytes"] = override_batch_size_bytes
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: gen_df(spark, data_gen, length=100).groupby(f.lit(1)).agg(
+            f.sum('b')).groupBy().count(),
+        conf = conf,
+        gpu_plan_assertion = _assert_no_agg_functions_not_single_pass()
+    )
+
+
+@pytest.mark.parametrize('override_batch_size_bytes', [None, 1024], ids=idfn)
+def test_hash_grpby_skewed_single_key_batch_size(override_batch_size_bytes):
+    # Regression test for excluding empty aggregate modes from canUsePartialSortAgg, reached
+    # through a grouped aggregate rather than a distinct(). count() prunes sum('id') away and
+    # leaves
+    #   HashAggregate(keys=[key], functions=[], output=[key])
+    # so aggModes is empty. If the empty-modes case were allowed, the GPU would return 5 rows
+    # where the CPU returns 1.
+    #
+    # DynamicGpuPartialAggregateIterator.singlePassSortedAgg sorts on the grouping key and
+    # aggregates per batch with no cross-batch merge, assuming a group never spans two output
+    # batches. GpuOutOfCoreSortIterator.mergeSortEnoughToOutput (GpuSortExec.scala) finalizes
+    # rows into separate output batches as soon as global ordering is safe, regardless of
+    # whether more rows with the same key are pending, so once one key's rows exceed the
+    # target batch size each fragment is aggregated separately.
+    #
+    # firstBatchHeuristic normally avoids that path for real skewed data, so the test-only
+    # spark.rapids.sql.agg.forceSinglePassPartialSort conf forces it directly.
+    conf = {'spark.rapids.sql.agg.forceSinglePassPartialSort': True}
+    conf.update(_plan_metric_conf)
+    if override_batch_size_bytes is not None:
+        conf["spark.rapids.sql.batchSizeBytes"] = override_batch_size_bytes
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.range(0, 200000).withColumn('key', f.lit(1)).groupby('key').agg(
+            f.sum('id')).groupBy().count(),
+        conf = conf,
+        gpu_plan_assertion = _assert_no_agg_functions_not_single_pass(expect_forced=True)
+    )
+
+@ignore_order(local=True)
+@validate_execs_in_gpu_plan('GpuHashAggregateExec')
+@pytest.mark.parametrize('grouping', [[], ['g']], ids=['global', 'grouped'])
+@pytest.mark.parametrize('shortcut_conf', [
+    {'spark.rapids.sql.agg.skipAggPassReductionRatio': '0',
+     'spark.rapids.sql.agg.singlePassPartialSortEnabled': 'false',
+     'spark.rapids.sql.agg.forceSinglePassPartialSort': 'false'},
+    {'spark.rapids.sql.agg.skipAggPassReductionRatio': '1',
+     'spark.rapids.sql.agg.forceSinglePassPartialSort': 'true'}
+], ids=['skip-pass', 'single-pass-sort'])
+def test_count_distinct_with_sum_across_batches(grouping, shortcut_conf):
+    # Regression test for #16925. On Apache Spark, a single COUNT(DISTINCT v) with a
+    # non-distinct SUM is planned in four stages (AggUtils.planAggregateWithOneDistinct):
+    #   1. keys=[g, v]  partial_sum                      {Partial}
+    #   -- shuffle on (g, v) --
+    #   2. keys=[g, v]  merge_sum                        {PartialMerge}
+    #   3. keys=[g]     merge_sum, partial_count(v)      {PartialMerge, Partial}
+    #   -- shuffle on g --
+    #   4. keys=[g]     sum, count(distinct v)           {Final}
+    # Stage 2 deduplicates (g, v) and stage 3 counts every row it receives, so stage 2 must
+    # emit each (g, v) once. Skip-pass and single-pass partial sort both return per-batch
+    # results without merging batches together, so if stage 2 used either one, a value seen in
+    # two batches would be counted twice (cnt=6 instead of 3 here). Both cases set
+    # batchSizeBytes=1 so stage 2 receives several batches; each case enables one shortcut and
+    # disables the other, so either shortcut alone would fail the test.
+    # Stages 1 and 3 may still use the shortcuts: stage 2 and stage 4 merge their output on
+    # the same keys.
+    def query(spark):
+        # Both input partitions contain v = 0, 1, 2, so with one shuffle partition each
+        # (g, v) key reaches stage 2 from two map outputs.
+        df = spark.range(0, 6, 1, 2).selectExpr('id', 'id % 3 AS v')
+        return df.withColumn('g', f.col('v') % 2).groupBy(*grouping).agg(
+            f.countDistinct('v'), f.sum('id'))
+
+    conf = {'spark.sql.shuffle.partitions': '1', 'spark.rapids.sql.batchSizeBytes': '1',
+            'spark.sql.adaptive.enabled': 'false'}
+    assert_gpu_and_cpu_are_equal_collect(query, conf=copy_and_update(conf, shortcut_conf))
 
 # Make sure that we can do computation in the group by columns
 @ignore_order
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
 @pytest.mark.parametrize("ansi", [True, False], ids=["ANSI", "NO_ANSI"])
-def test_computation_in_grpby_columns(kudo_enabled, ansi):
+def test_computation_in_grpby_columns(ansi):
     #We do not generate enough rows for the sum of a short to ever overflow
     conf = {'spark.rapids.sql.batchSizeBytes' : '250',
-            kudo_enabled_conf_key: kudo_enabled,
             'spark.sql.ansi.enabled': ansi}
     data_gen = [
             ('a', RepeatSeqGen(StringGen('a{1,20}'), length=50)),
@@ -549,11 +817,9 @@ def test_computation_in_grpby_columns(kudo_enabled, ansi):
 @incompat
 @pytest.mark.parametrize('data_gen', _init_list_with_decimalbig, ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
-def test_hash_grpby_sum(data_gen, conf, kudo_enabled):
+def test_hash_grpby_sum(data_gen, conf):
     # disable ANSI mode to avoid possible overflow issues in some of the data gens
-    new_conf = copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled,
-        'spark.sql.ansi.enabled': False})
+    new_conf = copy_and_update(conf, {'spark.sql.ansi.enabled': False})
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100).groupby('a').agg(f.sum('b')),
         conf = new_conf)
@@ -564,11 +830,9 @@ def test_hash_grpby_sum(data_gen, conf, kudo_enabled):
 @incompat
 @pytest.mark.parametrize('data_gen', [_grpkey_short_sum_full_decimals, _grpkey_short_sum_full_neg_scale_decimals], ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
-def test_hash_grpby_sum_full_decimal(data_gen, conf, kudo_enabled):
+def test_hash_grpby_sum_full_decimal(data_gen, conf):
     # disable ANSI mode to avoid possible overflow issues in some of the data gens
-    new_conf = copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled,
-        'spark.sql.ansi.enabled': False})
+    new_conf = copy_and_update(conf, {'spark.sql.ansi.enabled': False})
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100).groupby('a').agg(f.sum('b')),
         conf = new_conf)
@@ -579,11 +843,9 @@ def test_hash_grpby_sum_full_decimal(data_gen, conf, kudo_enabled):
 @incompat
 @pytest.mark.parametrize('data_gen', numeric_gens + decimal_gens + [DecimalGen(precision=36, scale=5)], ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
-def test_hash_reduction_sum(data_gen, conf, kudo_enabled):
+def test_hash_reduction_sum(data_gen, conf):
     # disable ANSI mode to avoid possible overflow issues in some of the data gens
-    new_conf = copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled,
-        'spark.sql.ansi.enabled': False})
+    new_conf = copy_and_update(conf, {'spark.sql.ansi.enabled': False})
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: unary_op_df(spark, data_gen, length=100).selectExpr("SUM(a)"),
         conf = new_conf)
@@ -594,12 +856,10 @@ def test_hash_reduction_sum(data_gen, conf, kudo_enabled):
 @pytest.mark.parametrize('data_gen', numeric_gens + decimal_gens + [
     DecimalGen(precision=38, scale=0), DecimalGen(precision=38, scale=-10)], ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
 @datagen_overrides(seed=0, permanent=True, reason='https://github.com/NVIDIA/spark-rapids/issues/9779')
-def test_hash_reduction_sum_full_decimal(data_gen, conf, kudo_enabled):
+def test_hash_reduction_sum_full_decimal(data_gen, conf):
     # disable ANSI mode to avoid possible overflow issues in some of the data gens
-    new_conf = copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled,
-        'spark.sql.ansi.enabled': False})
+    new_conf = copy_and_update(conf, {'spark.sql.ansi.enabled': False})
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: unary_op_df(spark, data_gen, length=100).selectExpr("SUM(a)"),
         conf = new_conf)
@@ -610,10 +870,8 @@ def test_hash_reduction_sum_full_decimal(data_gen, conf, kudo_enabled):
 @pytest.mark.parametrize('data_gen', _init_list + [_grpkey_short_mid_decimals,
     _grpkey_short_big_decimals, _grpkey_short_very_big_decimals, _grpkey_short_sum_full_decimals], ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO","NO_KUDO"])
-def test_hash_grpby_avg(data_gen, conf, kudo_enabled):
-    new_conf = copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled,
-        # Many of these tests can overflow
+def test_hash_grpby_avg(data_gen, conf):
+    new_conf = copy_and_update(conf, {# Many of these tests can overflow
         'spark.sql.ansi.enabled': False})
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=200).groupby('a').agg(f.avg('b')),
@@ -631,10 +889,9 @@ def test_hash_grpby_avg(data_gen, conf, kudo_enabled):
 @pytest.mark.parametrize('data_gen', [
     StructGen(children=[('a', int_gen), ('b', int_gen)],nullable=False,
         special_cases=[((None, None), 400.0), ((None, -1542301795), 100.0)])], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @pytest.mark.xfail(condition=is_databricks104_or_later(), reason='https://github.com/NVIDIA/spark-rapids/issues/4963')
-def test_hash_avg_nulls_partial_only(data_gen, kudo_enabled):
-    conf = copy_and_update(_float_conf_partial, {kudo_enabled_conf_key: kudo_enabled})
+def test_hash_avg_nulls_partial_only(data_gen):
+    conf = copy_and_update(_float_conf_partial, {})
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=2).agg(f.avg('b')),
         conf=conf)
@@ -643,26 +900,78 @@ def test_hash_avg_nulls_partial_only(data_gen, kudo_enabled):
 @ignore_order
 @incompat
 @pytest.mark.parametrize('data_gen', _init_list_with_decimalbig, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_intersect_all(data_gen, kudo_enabled):
+def test_intersect_all(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark : gen_df(spark, data_gen, length=100).intersectAll(gen_df(spark, data_gen,
-                                                                               length=100)),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+                                                                               length=100)))
 
 @approximate_float
 @ignore_order
 @incompat
 @pytest.mark.parametrize('data_gen', _init_list_with_decimalbig, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_exceptAll(data_gen, kudo_enabled):
+def test_exceptAll(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark : (gen_df(spark, data_gen, length=100)
                         .exceptAll(gen_df(spark, data_gen, length=100)
                         .filter('a != b'))),
-        conf = {kudo_enabled_conf_key: kudo_enabled,
-            # disable ansi because a != b can insert a cast that can fail in ANSI mode
-            'spark.sql.ansi.enabled': False})
+        conf = {# disable ansi because a != b can insert a cast that can fail in ANSI mode
+            'spark.sql.ansi.enabled': False,
+                # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
+                'spark.sql.adaptive.enabled': False})
+
+@approximate_float
+@ignore_order
+@incompat
+@pytest.mark.skipif(not is_spark_420_or_later(),
+                    reason='SPARK-51262: fails in the Spark optimizer before 4.2.0')
+# AQE may fold an empty set-operation result (e.g., _grpkey_nulls) to EmptyRelationExec.
+@allow_non_gpu('EmptyRelationExec')
+@pytest.mark.parametrize('op', ['exceptAll', 'intersectAll', 'subtract', 'intersect'])
+@pytest.mark.parametrize('data_gen', _init_list_with_decimalbig, ids=idfn)
+def test_set_op_after_drop_duplicates_subset(data_gen, op):
+    def do_it(spark):
+        # dropDuplicates(subset) rewrites to Aggregate(First(...)); use num_slices=1 for
+        # deterministic first-row selection between CPU and GPU.
+        left = gen_df(spark, data_gen, length=100, num_slices=1).dropDuplicates(['a'])
+        zero = f.lit(0).cast(left.schema['b'].dataType)
+        right = gen_df(spark, data_gen, length=100, num_slices=1).filter(f.col('b') > zero)
+        return getattr(left, op)(right)
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it,
+        # Disable radix sort so CPU SortAggregate uses a stable sort before First.
+        conf={'spark.sql.sort.enableRadixSort': False})
+
+@ignore_order
+@pytest.mark.skipif(not is_spark_420_or_later(),
+                    reason='SPARK-51262: fails in the Spark optimizer before 4.2.0')
+@pytest.mark.parametrize('case', [
+    'same_relation_subtract',
+    'rhs_drop_duplicates_exceptAll',
+    'rhs_drop_duplicates_intersectAll',
+    'both_sides_multi_col_exceptAll',
+    'both_sides_multi_col_intersectAll',
+])
+def test_set_op_after_drop_duplicates_subset_variants(case):
+    data_gen = _grpkey_longs_with_nulls
+    def do_it(spark):
+        base = gen_df(spark, data_gen, length=100, num_slices=1)
+        if case == 'same_relation_subtract':
+            # Same deduped relation on both sides exercises ReplaceExceptWithFilter.
+            dedup = base.dropDuplicates(['a'])
+            return dedup.subtract(dedup.filter('b > 0'))
+        elif case == 'rhs_drop_duplicates_exceptAll':
+            return base.unionAll(base).exceptAll(base.filter('b > 0').dropDuplicates(['a']))
+        elif case == 'rhs_drop_duplicates_intersectAll':
+            return base.unionAll(base).intersectAll(base.filter('b > 0').dropDuplicates(['a']))
+        elif case == 'both_sides_multi_col_exceptAll':
+            return base.dropDuplicates(['a', 'b']).exceptAll(
+                base.filter('b > 0').dropDuplicates(['a', 'b']))
+        else:
+            return base.dropDuplicates(['a', 'b']).intersectAll(
+                base.filter('b > 0').dropDuplicates(['a', 'b']))
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it,
+        conf={'spark.sql.sort.enableRadixSort': False})
 
 # Spark fails to sort some decimal values due to overflow when calculating the sorting prefix.
 # See https://issues.apache.org/jira/browse/SPARK-40129
@@ -688,44 +997,72 @@ _pivot_gens_with_decimals = _init_list + [
 @incompat
 @pytest.mark.parametrize('data_gen', _pivot_gens_with_decimals, ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
-def test_hash_grpby_pivot(data_gen, conf, kudo_enabled):
+def test_hash_grpby_pivot(data_gen, conf):
     # disable ANSI mode to avoid overflow in some cases of SUM
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
             .groupby('a')
             .pivot('b')
             .agg(f.sum('c')),
-        conf = copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled,
-            'spark.sql.ansi.enabled': False}))
+        conf = copy_and_update(conf, {'spark.sql.ansi.enabled': False}))
+
+
+@pytest.mark.skipif(not is_spark_420_or_later(),
+                    reason='collation-aware PivotFirst is fixed in Spark 4.2')
+@pytest.mark.parametrize('collation', ['UNICODE', 'UTF8_LCASE', 'UNICODE_CI'])
+@allow_non_gpu('ProjectExec', 'Collate', 'ResolvedCollation', 'HashAggregateExec',
+               'SortAggregateExec', 'SortExec', 'PivotFirst', 'AggregateExpression',
+               'Alias', 'GetArrayItem', 'Literal', 'ShuffleExchangeExec', 'HashPartitioning')
+def test_hash_grpby_pivot_collation_fallback(collation):
+    def do_pivot(spark):
+        spark.createDataFrame(
+            [(1, 'SALES', 100), (1, 'sales', 50), (1, None, 20)],
+            ['emp_id', 'dept', 'amount']).createOrReplaceTempView('collation_pivot_input')
+        df = spark.sql(
+            f"""
+            SELECT * FROM (
+              SELECT emp_id, COLLATE(dept, '{collation}') AS dept, amount
+              FROM collation_pivot_input
+            )
+            PIVOT (SUM(amount) FOR dept IN ('sales' AS sales))
+            """)
+        explain = spark.sparkContext._jvm.com.nvidia.spark.rapids.ExplainPlan \
+            .explainPotentialGpuPlan(df._jdf, 'ALL')
+        assert ('PivotFirst does not support non-UTF8_BINARY string collations on the GPU'
+                in explain)
+        return df
+
+    assert_gpu_fallback_collect(
+        do_pivot,
+        'PivotFirst',
+        conf={'spark.sql.adaptive.enabled': False})
+
 
 @approximate_float
 @ignore_order(local=True)
 @incompat
 @pytest.mark.parametrize('data_gen', _init_list, ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_multiple_grpby_pivot(data_gen, conf, kudo_enabled):
+def test_hash_multiple_grpby_pivot(data_gen, conf):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
             .groupby('a','b')
             .pivot('b')
             .agg(f.min('c'), f.max('c')),
-        conf=copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled}))
+        conf=copy_and_update(conf, {}))
 
 @approximate_float
 @ignore_order(local=True)
 @incompat
 @pytest.mark.parametrize('data_gen', _init_list, ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_reduction_pivot(data_gen, conf, kudo_enabled):
+def test_hash_reduction_pivot(data_gen, conf):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
             .groupby()
             .pivot('b')
             .agg(f.max('c')),
-        conf = copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled}))
+        conf = copy_and_update(conf, {}))
 
 @approximate_float
 @ignore_order(local=True)
@@ -733,8 +1070,7 @@ def test_hash_reduction_pivot(data_gen, conf, kudo_enabled):
         'Literal', 'ShuffleExchangeExec', 'HashPartitioning', 'NormalizeNaNAndZero')
 @incompat
 @pytest.mark.parametrize('data_gen', [_grpkey_floats_with_nulls_and_nans], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_pivot_groupby_duplicates_fallback(data_gen, kudo_enabled):
+def test_hash_pivot_groupby_duplicates_fallback(data_gen):
     # PivotFirst will not work on the GPU when pivot_values has duplicates
     assert_gpu_fallback_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
@@ -742,9 +1078,12 @@ def test_hash_pivot_groupby_duplicates_fallback(data_gen, kudo_enabled):
             .pivot('b', ['10.0', '10.0'])
             .agg(f.min('c')),
         "PivotFirst",
-        conf=copy_and_update(_float_conf, {kudo_enabled_conf_key: kudo_enabled,
-            # The CPU fails in ANSI mode for this test with an array index access
-            'spark.sql.ansi.enabled': False}) )
+        conf=copy_and_update(
+            _float_conf,
+            {# The CPU fails in ANSI mode for this test with an array index access
+             'spark.sql.ansi.enabled': False,
+             # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
+             'spark.sql.adaptive.enabled': False}) )
 
 _repeat_agg_column_for_collect_op = [
     RepeatSeqGen(BooleanGen(), length=15),
@@ -814,56 +1153,46 @@ _all_basic_gens_with_all_nans_cases = all_basic_gens + [SetValuesGen(t, [math.na
 # to future proof them
 @pytest.mark.parametrize("ansi", [True, False], ids=["ANSI", "NO_ANSI"])
 @pytest.mark.parametrize('data_gen', [decimal_gen_128bit], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO","NO_KUDO"])
-def test_decimal128_count_reduction(data_gen, kudo_enabled, ansi):
+def test_decimal128_count_reduction(data_gen, ansi):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: unary_op_df(spark, data_gen).selectExpr('count(a)'),
-        conf = {kudo_enabled_conf_key: kudo_enabled,
-            'spark.sql.ansi.enabled': ansi})
+        conf = {'spark.sql.ansi.enabled': ansi})
 
 @ignore_order(local=True)
 # COUNT does not care about ANSI more or not, but include a few tests
 # to future proof them
 @pytest.mark.parametrize("ansi", [True, False], ids=["ANSI", "NO_ANSI"])
 @pytest.mark.parametrize('data_gen', [decimal_gen_128bit], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO","NO_KUDO"])
-def test_decimal128_count_group_by(data_gen, kudo_enabled, ansi):
+def test_decimal128_count_group_by(data_gen, ansi):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: two_col_df(spark, byte_gen, data_gen)
             .groupby('a')
             .agg(f.count('b')),
-        conf = {kudo_enabled_conf_key: kudo_enabled,
-            'spark.sql.ansi.enabled': ansi})
+        conf = {'spark.sql.ansi.enabled': ansi})
 
 # very simple test for just a min/max on decimals 128 values until we can support more with them
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', [decimal_gen_128bit], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_decimal128_min_max_reduction(data_gen, kudo_enabled):
+def test_decimal128_min_max_reduction(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: unary_op_df(spark, data_gen).selectExpr('min(a)', 'max(a)'),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+        lambda spark: unary_op_df(spark, data_gen).selectExpr('min(a)', 'max(a)'))
 
 # very simple test for just a min/max on decimals 128 values until we can support more with them
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', [decimal_gen_128bit], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_decimal128_min_max_group_by(data_gen, kudo_enabled):
+def test_decimal128_min_max_group_by(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: two_col_df(spark, byte_gen, data_gen)
             .groupby('a')
-            .agg(f.min('b'), f.max('b')),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+            .agg(f.min('b'), f.max('b')))
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', _all_basic_gens_with_all_nans_cases, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_min_max_group_by(data_gen, kudo_enabled):
+def test_min_max_group_by(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: two_col_df(spark, byte_gen, data_gen)
             .groupby('a')
-            .agg(f.min('b'), f.max('b')),
-    conf = {kudo_enabled_conf_key: kudo_enabled})
+            .agg(f.min('b'), f.max('b')))
 
 # To avoid ordering issues with collect_list, sorting the arrays that are returned.
 # NOTE: sorting the arrays locally, because sort_array() does not yet
@@ -874,21 +1203,72 @@ def test_min_max_group_by(data_gen, kudo_enabled):
 @ignore_order(local=True, arrays=["blist"])
 @pytest.mark.parametrize('data_gen', _gen_data_for_collect_list_op, ids=idfn)
 @pytest.mark.parametrize('use_obj_hash_agg', [True, False], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_collect_list(data_gen, use_obj_hash_agg, kudo_enabled):
+def test_hash_groupby_collect_list(data_gen, use_obj_hash_agg):
     def doit(spark):
         return gen_df(spark, data_gen, length=100)\
             .groupby('a')\
             .agg(f.collect_list('b').alias("blist"))
     assert_gpu_and_cpu_are_equal_collect(
         doit,
-        conf={'spark.sql.execution.useObjectHashAggregateExec': str(use_obj_hash_agg).lower(),
-              kudo_enabled_conf_key: kudo_enabled})
+        conf={'spark.sql.execution.useObjectHashAggregateExec': str(use_obj_hash_agg).lower()})
+
+
+@pytest.mark.skipif(not is_spark_420_or_later(),
+                    reason='collect_list/array_agg RESPECT NULLS is introduced in Spark 4.2')
+@allow_non_gpu("ProjectExec")
+@ignore_order(local=True)
+@pytest.mark.parametrize('use_obj_hash_agg', [True, False], ids=idfn)
+def test_hash_groupby_collect_list_respect_nulls(use_obj_hash_agg):
+    def doit(spark):
+        return spark.sql("""
+            SELECT a,
+                   sort_array(collect_list(b) RESPECT NULLS) AS respect_list,
+                   sort_array(array_agg(b) RESPECT NULLS) AS respect_array
+            FROM VALUES
+                (1, 1),
+                (1, NULL),
+                (1, 3),
+                (2, NULL),
+                (2, 5)
+            AS tab(a, b)
+            GROUP BY a
+        """)
+
+    assert_gpu_and_cpu_are_equal_collect(
+        doit,
+        conf={'spark.sql.execution.useObjectHashAggregateExec': str(use_obj_hash_agg).lower()})
+
+
+@pytest.mark.skipif(not is_spark_420_or_later(),
+                    reason='collect_set RESPECT NULLS is introduced in Spark 4.2')
+@allow_non_gpu("ProjectExec")
+@ignore_order(local=True)
+@pytest.mark.parametrize('use_obj_hash_agg', [True, False], ids=idfn)
+def test_hash_groupby_collect_set_respect_nulls(use_obj_hash_agg):
+    def doit(spark):
+        return spark.sql("""
+            SELECT a,
+                   sort_array(collect_set(b) IGNORE NULLS) AS ignore_set,
+                   sort_array(collect_set(b) RESPECT NULLS) AS respect_set
+            FROM VALUES
+                (1, 1),
+                (1, NULL),
+                (1, 1),
+                (1, NULL),
+                (2, NULL),
+                (2, 5)
+            AS tab(a, b)
+            GROUP BY a
+        """)
+
+    assert_gpu_and_cpu_are_equal_collect(
+        doit,
+        conf={'spark.sql.execution.useObjectHashAggregateExec': str(use_obj_hash_agg).lower()})
+
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('use_obj_hash_agg', [True, False], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_collect_list_of_maps(use_obj_hash_agg, kudo_enabled):
+def test_hash_groupby_collect_list_of_maps(use_obj_hash_agg):
     gens = [("a", RepeatSeqGen(LongGen(), length=20)), ("b", simple_string_to_string_map_gen)]
     def doit(spark):
         df = gen_df(spark, gens, length=100) \
@@ -900,31 +1280,47 @@ def test_hash_groupby_collect_list_of_maps(use_obj_hash_agg, kudo_enabled):
         return spark.createDataFrame(df.rdd, schema=df.schema).select("a", f.explode("blist"))
     assert_gpu_and_cpu_are_equal_collect(
         doit,
-        conf={'spark.sql.execution.useObjectHashAggregateExec': str(use_obj_hash_agg).lower(),
-              kudo_enabled_conf_key: kudo_enabled})
+        conf={'spark.sql.execution.useObjectHashAggregateExec': str(use_obj_hash_agg).lower()})
 
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', _full_gen_data_for_collect_op, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_hash_groupby_collect_set(data_gen, kudo_enabled):
+def test_hash_groupby_collect_set(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
             .groupby('a')
-            .agg(f.sort_array(f.collect_set('b')), f.count('b')),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+            .agg(f.sort_array(f.collect_set('b')), f.count('b')))
+
+
+@ignore_order(local=True)
+def test_object_hash_groupby_collect_set_and_max_long_many_groups():
+    """Regression for a list aggregation buffer adjacent to a long scalar buffer."""
+    def do_it(spark):
+        aggregated = spark.range(2_000_000, numPartitions=64) \
+            .selectExpr("id AS key", "IF((id & 1) = 0, 1L, 3L) AS season") \
+            .groupby("key") \
+            .agg(f.collect_set("season").alias("seasons"),
+                 f.max("season").alias("max_season"))
+
+        return aggregated.selectExpr(
+            "sum(max_season) AS max_sum", "sum(size(seasons)) AS size_sum")
+
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it,
+        conf={
+            'spark.sql.adaptive.enabled': 'true',
+            'spark.sql.execution.useObjectHashAggregateExec': 'true'
+        })
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', _gen_data_for_collect_set_op, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_hash_groupby_collect_set_on_nested_type(data_gen, kudo_enabled):
+def test_hash_groupby_collect_set_on_nested_type(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
             .groupby('a')
-            .agg(f.sort_array(f.collect_set('b'))),
-        conf= {kudo_enabled_conf_key: kudo_enabled})
+            .agg(f.sort_array(f.collect_set('b'))))
 
 
 # NOTE: sorting the arrays locally, because sort_array() does not yet
@@ -934,11 +1330,9 @@ def test_hash_groupby_collect_set_on_nested_type(data_gen, kudo_enabled):
 @ignore_order(local=True, arrays=["collect_set"])
 @allow_non_gpu("ProjectExec", *non_utc_allow)
 @pytest.mark.parametrize('data_gen', _gen_data_for_collect_set_op_nested, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_collect_set_on_nested_array_type(data_gen, kudo_enabled):
+def test_hash_groupby_collect_set_on_nested_array_type(data_gen):
     conf = copy_and_update(_float_conf, {
         "spark.rapids.sql.castFloatToString.enabled": "true",
-        kudo_enabled_conf_key: kudo_enabled
     })
 
     def do_it(spark):
@@ -951,23 +1345,46 @@ def test_hash_groupby_collect_set_on_nested_array_type(data_gen, kudo_enabled):
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', _full_gen_data_for_collect_op, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_hash_reduction_collect_set(data_gen, kudo_enabled):
+def test_hash_reduction_collect_set(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
-            .agg(f.sort_array(f.collect_set('b')), f.count('b')),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+            .agg(f.sort_array(f.collect_set('b')), f.count('b')))
+
+
+@pytest.mark.skipif(not is_spark_420_or_later(),
+                    reason='collect_set RESPECT NULLS is introduced in Spark 4.2')
+@allow_non_gpu("ProjectExec")
+@ignore_order(local=True)
+def test_hash_reduction_collect_set_respect_nulls():
+    def doit(spark):
+        return spark.sql("""
+            SELECT
+                sort_array(collect_set(i) IGNORE NULLS) AS ignore_int,
+                sort_array(collect_set(i) RESPECT NULLS) AS respect_int,
+                sort_array(collect_set(d) IGNORE NULLS) AS ignore_double,
+                sort_array(collect_set(d) RESPECT NULLS) AS respect_double,
+                sort_array(collect_set(CAST(NULL AS INT)) IGNORE NULLS) AS ignore_all_null,
+                sort_array(collect_set(CAST(NULL AS INT)) RESPECT NULLS) AS respect_all_null
+            FROM VALUES
+                (CAST(1 AS INT), CAST(1.0 AS DOUBLE)),
+                (CAST(NULL AS INT), CAST(NULL AS DOUBLE)),
+                (CAST(1 AS INT), CAST('NaN' AS DOUBLE)),
+                (CAST(NULL AS INT), CAST('NaN' AS DOUBLE)),
+                (CAST(2 AS INT), CAST(2.0 AS DOUBLE))
+            AS tab(i, d)
+        """)
+
+    assert_gpu_and_cpu_are_equal_collect(doit)
+
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', _gen_data_for_collect_set_op, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_hash_reduction_collect_set_on_nested_type(data_gen, kudo_enabled):
+def test_hash_reduction_collect_set_on_nested_type(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
-            .agg(f.sort_array(f.collect_set('b'))),
-        conf= {kudo_enabled_conf_key: kudo_enabled})
+            .agg(f.sort_array(f.collect_set('b'))))
 
 
 # NOTE: sorting the arrays locally, because sort_array() does not yet
@@ -977,11 +1394,9 @@ def test_hash_reduction_collect_set_on_nested_type(data_gen, kudo_enabled):
 @ignore_order(local=True, arrays=["collect_set"])
 @allow_non_gpu("ProjectExec", *non_utc_allow)
 @pytest.mark.parametrize('data_gen', _gen_data_for_collect_set_op_nested, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_reduction_collect_set_on_nested_array_type(data_gen, kudo_enabled):
+def test_hash_reduction_collect_set_on_nested_array_type(data_gen):
     conf = copy_and_update(_float_conf, {
         "spark.rapids.sql.castFloatToString.enabled": "true",
-        kudo_enabled_conf_key: kudo_enabled
     })
 
     def do_it(spark):
@@ -993,9 +1408,8 @@ def test_hash_reduction_collect_set_on_nested_array_type(data_gen, kudo_enabled)
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', _full_gen_data_for_collect_op, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_hash_groupby_collect_with_single_distinct(data_gen, kudo_enabled):
+def test_hash_groupby_collect_with_single_distinct(data_gen):
     # test collect_ops with other distinct aggregations
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
@@ -1003,8 +1417,7 @@ def test_hash_groupby_collect_with_single_distinct(data_gen, kudo_enabled):
             .agg(f.sort_array(f.collect_list('b')),
                  f.sort_array(f.collect_set('b')),
                  f.countDistinct('c'),
-                 f.count('c')),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+                 f.count('c')))
 
 
 def hash_groupby_single_distinct_collect_impl(data_gen, conf):
@@ -1031,45 +1444,41 @@ def hash_groupby_single_distinct_collect_impl(data_gen, conf):
 # work if they do need ANSI
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', _gen_data_for_collect_op, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_hash_groupby_single_distinct_collect(data_gen, kudo_enabled):
+def test_hash_groupby_single_distinct_collect(data_gen):
     """
     Tests distinct collect, with ANSI disabled.
     The corresponding ANSI-enabled condition is tested in
     test_hash_groupby_single_distinct_collect_ansi_enabled
     """
-    ansi_disabled_conf = {'spark.sql.ansi.enabled': False,
-                          kudo_enabled_conf_key: kudo_enabled}
+    ansi_disabled_conf = {'spark.sql.ansi.enabled': False}
     hash_groupby_single_distinct_collect_impl(data_gen=data_gen, conf=ansi_disabled_conf)
 
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', [_gen_data_for_collect_op[0]], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
 @allow_non_gpu('ObjectHashAggregateExec', 'ShuffleExchangeExec')
-def test_hash_groupby_single_distinct_collect_ansi_enabled(data_gen, kudo_enabled):
+def test_hash_groupby_single_distinct_collect_ansi_enabled(data_gen):
     """
     Tests distinct collect, with ANSI enabled.
     Enabling ANSI mode causes the plan to include ObjectHashAggregateExec, which runs on CPU.
     """
     hash_groupby_single_distinct_collect_impl(data_gen=data_gen,
-                                              conf=copy_and_update(ansi_enabled_conf, {kudo_enabled_conf_key: kudo_enabled}))
+                                              conf=copy_and_update(ansi_enabled_conf, {}))
 
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', _gen_data_for_collect_op, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_hash_groupby_collect_with_multi_distinct(data_gen, kudo_enabled):
+def test_hash_groupby_collect_with_multi_distinct(data_gen):
     def spark_fn(spark_session):
         return gen_df(spark_session, data_gen, length=100).groupby('a').agg(
             f.sort_array(f.collect_list('b')),
             f.sort_array(f.collect_set('b')),
             f.countDistinct('b'),
             f.countDistinct('c'))
-    assert_gpu_and_cpu_are_equal_collect(spark_fn, conf = {kudo_enabled_conf_key: kudo_enabled})
+    assert_gpu_and_cpu_are_equal_collect(spark_fn)
 
 _replace_modes_non_distinct = [
     # Spark: GPU(Final) -> CPU(Partial)
@@ -1088,16 +1497,13 @@ _replace_modes_non_distinct = [
 @pytest.mark.parametrize('replace_mode', _replace_modes_non_distinct, ids=idfn)
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
 @pytest.mark.parametrize('use_obj_hash_agg', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 def test_hash_groupby_collect_partial_replace_fallback(data_gen,
                                                        replace_mode,
                                                        aqe_enabled,
-                                                       use_obj_hash_agg,
-                                                       kudo_enabled):
+                                                       use_obj_hash_agg):
     conf = {'spark.rapids.sql.hashAgg.replaceMode': replace_mode,
             'spark.sql.adaptive.enabled': aqe_enabled,
-            'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg,
-            kudo_enabled_conf_key: kudo_enabled}
+            'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg}
 
     cpu_clz, gpu_clz = ['CollectList', 'CollectSet'], ['GpuCollectList', 'GpuCollectSet']
     exist_clz, non_exist_clz = [], []
@@ -1119,6 +1525,123 @@ def test_hash_groupby_collect_partial_replace_fallback(data_gen,
         exist_classes=','.join(exist_clz),
         non_exist_classes=','.join(non_exist_clz),
         conf=conf)
+
+
+@pytest.mark.skipif(not is_spark_420_or_later(),
+                    reason='collect_set float/double bit-key buffers and RESPECT NULLS need Spark 4.2+')
+@ignore_order(local=True)
+@allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec',
+               'ShuffleExchangeExec', 'HashPartitioning', 'SortExec',
+               'SortArray', 'Alias', 'Literal', 'CollectSet',
+               'AggregateExpression', 'ProjectExec', 'Cast', *non_utc_allow)
+@pytest.mark.parametrize('replace_mode', _replace_modes_non_distinct, ids=idfn)
+@pytest.mark.parametrize('fp_type', ['FLOAT', 'DOUBLE'], ids=idfn)
+def test_hash_groupby_collect_partial_replace_respect_nulls_float_double(replace_mode, fp_type):
+    """Mixed CPU/GPU CollectSet for Float/Double with IGNORE/RESPECT NULLS on Spark 4.2+."""
+    conf = {'spark.rapids.sql.hashAgg.replaceMode': replace_mode,
+            'spark.sql.adaptive.enabled': 'false',
+            'spark.sql.execution.useObjectHashAggregateExec': 'false'}
+
+    cpu_clz, gpu_clz = ['CollectSet'], ['GpuCollectSet']
+    if is_databricks_runtime():
+        if replace_mode == 'partial':
+            exist_clz, non_exist_clz = cpu_clz, gpu_clz
+        else:
+            exist_clz, non_exist_clz = gpu_clz, cpu_clz
+    else:
+        exist_clz = cpu_clz + gpu_clz
+        non_exist_clz = []
+
+    # Mixed-null and all-null groups exercise containsNull on the Spark 4.2 bit-key buffer.
+    sql = f"""
+        SELECT a,
+               sort_array(collect_set(b) IGNORE NULLS) AS ignore_set,
+               sort_array(collect_set(b) RESPECT NULLS) AS respect_set
+        FROM VALUES
+            (1, CAST(1.0 AS {fp_type})),
+            (1, CAST(NULL AS {fp_type})),
+            (1, CAST(1.0 AS {fp_type})),
+            (1, CAST(NULL AS {fp_type})),
+            (2, CAST(NULL AS {fp_type})),
+            (2, CAST(NULL AS {fp_type})),
+            (3, CAST(5.0 AS {fp_type})),
+            (3, CAST(NULL AS {fp_type}))
+        AS tab(a, b)
+        GROUP BY a
+    """
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.sql(sql),
+        exist_classes=','.join(exist_clz),
+        non_exist_classes=','.join(non_exist_clz),
+        conf=conf)
+
+
+@pytest.mark.skipif(not is_spark_420_or_later(),
+                    reason='collect_set float/double normalized bit-key buffers need Spark 4.2+')
+@ignore_order(local=True)
+@allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec',
+               'ShuffleExchangeExec', 'HashPartitioning', 'SortExec',
+               'SortArray', 'Alias', 'Literal', 'CollectSet',
+               'AggregateExpression', 'ProjectExec', 'Cast', *non_utc_allow)
+@pytest.mark.parametrize('replace_mode', _replace_modes_non_distinct, ids=idfn)
+@pytest.mark.parametrize('fp_type', ['FLOAT', 'DOUBLE'], ids=idfn)
+def test_hash_groupby_collect_partial_replace_float_double_edge_cases(replace_mode, fp_type):
+    """Deterministic +0/-0/NaN/inf/null CollectSet round-trip across mixed CPU/GPU stages."""
+    conf = {'spark.rapids.sql.hashAgg.replaceMode': replace_mode,
+            'spark.sql.adaptive.enabled': 'false',
+            'spark.sql.execution.useObjectHashAggregateExec': 'false'}
+
+    cpu_clz, gpu_clz = ['CollectSet'], ['GpuCollectSet']
+    if is_databricks_runtime():
+        if replace_mode == 'partial':
+            exist_clz, non_exist_clz = cpu_clz, gpu_clz
+        else:
+            exist_clz, non_exist_clz = gpu_clz, cpu_clz
+    else:
+        exist_clz = cpu_clz + gpu_clz
+        non_exist_clz = []
+
+    # Put +0, -0, multiple NaN payloads, +/-inf and null in the same group so
+    # normalization/dedup is forced rather than relying on RepeatSeqGen sampling.
+    sql = f"""
+        SELECT a, sort_array(collect_set(b)) AS s
+        FROM VALUES
+            (1, CAST(0.0 AS {fp_type})),
+            (1, CAST(-0.0 AS {fp_type})),
+            (1, CAST('NaN' AS {fp_type})),
+            (1, CAST('NaN' AS {fp_type})),
+            (1, CAST('Infinity' AS {fp_type})),
+            (1, CAST('-Infinity' AS {fp_type})),
+            (1, CAST(NULL AS {fp_type})),
+            (1, CAST(1.5 AS {fp_type})),
+            (2, CAST(NULL AS {fp_type})),
+            (2, CAST(NULL AS {fp_type}))
+        AS tab(a, b)
+        GROUP BY a
+    """
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.sql(sql),
+        exist_classes=','.join(exist_clz),
+        non_exist_classes=','.join(non_exist_clz),
+        conf=conf)
+
+
+@pytest.mark.skipif(not is_spark_420_or_later(),
+                    reason='collect_set float/double normalized bit-key buffers need Spark 4.2+')
+@ignore_order(local=True)
+@allow_non_gpu('ProjectExec', 'Cast', *non_utc_allow)
+@pytest.mark.parametrize('fp_type', ['FLOAT', 'DOUBLE'], ids=idfn)
+def test_hash_reduction_collect_set_float_double_empty(fp_type):
+    """Empty typed Float/Double collect_set must return an empty array, not null."""
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.sql(f"""
+            SELECT sort_array(collect_set(b)) AS s
+            FROM VALUES (CAST(1.0 AS {fp_type})) AS tab(b)
+            WHERE 1 = 0
+        """))
+
 
 # The special case is to test when the physical plan is being re-written due to the re-optimize
 # of AQE taking effect, which is rare in real world scenarios. So far, this kind of problem only
@@ -1157,7 +1680,9 @@ def test_hash_groupby_collect_partial_fallback_aqe_plan_changed(spark_tmp_table_
     # --- Run test case ---
     conf = {
         'spark.sql.adaptive.enabled': True,
-        'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg
+        'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg,
+        # we disable the bridge so that the test can cover what it was intended to cover
+        'spark.rapids.sql.expression.cpuBridge.enabled': False
     }
     # Assume forall is not supported on GPU yet, so the AggregateExec including it
     # will be half on CPU and half on GPU.
@@ -1205,17 +1730,14 @@ _replace_modes_single_distinct = [
 @pytest.mark.parametrize('replace_mode', _replace_modes_single_distinct, ids=idfn)
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
 @pytest.mark.parametrize('use_obj_hash_agg', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @pytest.mark.xfail(condition=is_databricks104_or_later(), reason='https://github.com/NVIDIA/spark-rapids/issues/4963')
 def test_hash_groupby_collect_partial_replace_with_distinct_fallback(data_gen,
                                                                      replace_mode,
                                                                      aqe_enabled,
-                                                                     use_obj_hash_agg,
-                                                                     kudo_enabled):
+                                                                     use_obj_hash_agg):
     conf = {'spark.rapids.sql.hashAgg.replaceMode': replace_mode,
             'spark.sql.adaptive.enabled': aqe_enabled,
-            'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg,
-            kudo_enabled_conf_key: kudo_enabled}
+            'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg}
     # test with single Distinct
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         lambda spark: gen_df(spark, data_gen, length=100)
@@ -1241,17 +1763,31 @@ def test_hash_groupby_collect_partial_replace_with_distinct_fallback(data_gen,
         conf=conf)
 
 
-exact_percentile_data_gen = [ByteGen(), ShortGen(), IntegerGen(), LongGen(), FloatGen(), DoubleGen(),
-                             RepeatSeqGen(ByteGen(), length=100),
-                             RepeatSeqGen(ShortGen(), length=100),
-                             RepeatSeqGen(IntegerGen(), length=100),
-                             RepeatSeqGen(LongGen(), length=100),
-                             RepeatSeqGen(FloatGen(), length=100),
-                             RepeatSeqGen(DoubleGen(), length=100),
-                             FloatGen().with_special_case(math.nan, 500.0)
-                             .with_special_case(math.inf, 500.0),
-                             DoubleGen().with_special_case(math.nan, 500.0)
-                             .with_special_case(math.inf, 500.0)]
+# Spark before 3.5.2 can lose percentile counts when +0.0 and -0.0 are mixed.
+# See https://issues.apache.org/jira/browse/SPARK-45599 and issue #12886.
+def _normalize_negative_zero(value):
+    return 0.0 if value == 0.0 else value
+
+
+def _exact_percentile_fp_gen(gen_class):
+    if is_before_spark_352():
+        return ConvertGen(gen_class(nullable=False), _normalize_negative_zero)
+    return gen_class()
+
+exact_percentile_data_gen = [
+    ByteGen(), ShortGen(), IntegerGen(), LongGen(),
+    _exact_percentile_fp_gen(FloatGen),
+    _exact_percentile_fp_gen(DoubleGen),
+    RepeatSeqGen(ByteGen(), length=100),
+    RepeatSeqGen(ShortGen(), length=100),
+    RepeatSeqGen(IntegerGen(), length=100),
+    RepeatSeqGen(LongGen(), length=100),
+    RepeatSeqGen(_exact_percentile_fp_gen(FloatGen), length=100),
+    RepeatSeqGen(_exact_percentile_fp_gen(DoubleGen), length=100),
+    _exact_percentile_fp_gen(FloatGen).with_special_case(math.nan, 500.0)
+    .with_special_case(math.inf, 500.0),
+    _exact_percentile_fp_gen(DoubleGen).with_special_case(math.nan, 500.0)
+    .with_special_case(math.inf, 500.0)]
 
 exact_percentile_reduction_data_gen = [
     [('val', data_gen),
@@ -1280,30 +1816,119 @@ def exact_percentile_reduction(df):
         'percentile(val, array(0, 0.0001, 0.5, 0.9999, 1), abs(freq))'
     )
 
-@datagen_overrides(seed=0, reason="https://github.com/NVIDIA/spark-rapids/issues/10233")
+_exact_percentile_issue = 'https://github.com/NVIDIA/cudf-spark/issues/15516'
+_exact_percentile_strict_skip_reason = \
+    f'{_exact_percentile_issue}: Spark 5 exact percentile coverage uses the Spark 500 variant'
+_exact_percentile_tolerance_reason = \
+    f'{_exact_percentile_issue}: Spark 5 exact percentile result tolerance'
+
+@pytest.mark.skipif(is_spark_500_or_later(),
+                    reason=_exact_percentile_strict_skip_reason)
 @pytest.mark.parametrize('data_gen', exact_percentile_reduction_data_gen, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_exact_percentile_reduction(data_gen, kudo_enabled):
+def test_exact_percentile_reduction(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: exact_percentile_reduction(gen_df(spark, data_gen)),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+        lambda spark: exact_percentile_reduction(gen_df(spark, data_gen)))
+
+@pytest.mark.skipif(not is_spark_500_or_later(),
+                    reason=_exact_percentile_tolerance_reason)
+@approximate_float
+@pytest.mark.parametrize('data_gen', exact_percentile_reduction_data_gen, ids=idfn)
+def test_exact_percentile_reduction_spark500(data_gen):
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: exact_percentile_reduction(gen_df(spark, data_gen)))
+
+@pytest.mark.skipif(not is_spark_500_or_later(),
+                    reason=_exact_percentile_tolerance_reason)
+def test_exact_percentile_endpoint_delta_reduction_spark500():
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(
+            [(-math.inf,), (10.0,)], 'val double')
+        .selectExpr('percentile(val, 0.2)'))
+
+def test_exact_percentile_descending():
+    data = [(0.0,), (100.0,), (None,)]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, 'val double')
+        .selectExpr(
+            'percentile_cont(0.0) WITHIN GROUP (ORDER BY val DESC)',
+            'percentile_cont(0.1) WITHIN GROUP (ORDER BY val DESC)',
+            'percentile_cont(1.0) WITHIN GROUP (ORDER BY val DESC)'))
+
+@ignore_order(local=True)
+def test_exact_percentile_descending_groupby():
+    data = [
+        (0, -math.inf), (0, 10.0), (0, None),
+        (1, 10.0), (1, math.inf), (1, None),
+        (2, 1.0), (2, math.nan), (2, None),
+        (3, 0.0), (3, 100.0), (3, 100.0)]
+    schema = StructType([
+        StructField('key', IntegerType(), nullable=False),
+        StructField('val', DoubleType(), nullable=True)])
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, schema)
+        .groupby('key')
+        .agg(
+            f.expr('percentile_cont(0.0) WITHIN GROUP (ORDER BY val DESC)'),
+            f.expr('percentile_cont(0.2) WITHIN GROUP (ORDER BY val DESC)'),
+            f.expr('percentile_cont(1.0) WITHIN GROUP (ORDER BY val DESC)')))
+
+def test_exact_percentile_null_frequency():
+    data = [(10.0, 1), (20.0, None), (None, -1), (30.0, 0)]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, 'val double, freq long')
+        .selectExpr(
+            'percentile(val, 0.5, freq)',
+            'percentile(val, array(0.0, 0.5, 1.0), freq)'))
+
+@ignore_order(local=True)
+def test_exact_percentile_null_frequency_groupby():
+    data = [
+        (0, 10.0, 1), (0, 20.0, None), (0, None, -1), (0, 30.0, 0),
+        (1, 40.0, None), (1, None, -1),
+        (2, 50.0, 2), (2, 70.0, 1), (2, None, 1)]
+    schema = StructType([
+        StructField('key', IntegerType(), nullable=False),
+        StructField('val', DoubleType(), nullable=True),
+        StructField('freq', LongType(), nullable=True)])
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, schema)
+        .groupby('key')
+        .agg(
+            f.expr('percentile(val, 0.5, freq)'),
+            f.expr('percentile(val, array(0.0, 0.5, 1.0), freq)')))
+
+def test_exact_percentile_negative_nullable_frequency():
+    schema = StructType([
+        StructField('val', DoubleType(), nullable=False),
+        StructField('freq', LongType(), nullable=True)])
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame([(10.0, -1), (20.0, None)], schema)
+        .selectExpr('percentile(val, 0.5, freq)')
+        .collect(),
+        conf={},
+        error_message=re.compile('negative', re.IGNORECASE))
+
+def test_exact_percentile_negative_nullable_frequency_groupby():
+    schema = StructType([
+        StructField('key', IntegerType(), nullable=False),
+        StructField('val', DoubleType(), nullable=False),
+        StructField('freq', LongType(), nullable=True)])
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame([(0, 10.0, -1), (0, 20.0, None)], schema)
+        .groupby('key')
+        .agg(f.expr('percentile(val, 0.5, freq)'))
+        .collect(),
+        conf={},
+        error_message=re.compile('negative', re.IGNORECASE))
 
 exact_percentile_reduction_cpu_fallback_data_gen = [
     [('val', data_gen),
      ('freq', LongGen(min_val=0, max_val=1000000, nullable=False)
       .with_special_case(0, weight=100))]
-    for data_gen in [IntegerGen(), DoubleGen()]]
+    for data_gen in [IntegerGen(), _exact_percentile_fp_gen(DoubleGen)]]
 
-@allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
-               'AggregateExpression', 'Alias', 'Cast', 'Literal', 'ProjectExec',
-               'Percentile')
-@pytest.mark.parametrize('data_gen', exact_percentile_reduction_cpu_fallback_data_gen, ids=idfn)
-@pytest.mark.parametrize('replace_mode', ['partial', 'final|complete'], ids=idfn)
-@pytest.mark.parametrize('use_obj_hash_agg', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-@pytest.mark.xfail(condition=is_databricks104_or_later(), reason='https://github.com/NVIDIA/spark-rapids/issues/9494')
-def test_exact_percentile_reduction_partial_fallback_to_cpu(data_gen,  replace_mode,
-                                                            use_obj_hash_agg, kudo_enabled):
+def _assert_exact_percentile_reduction_partial_fallback_to_cpu(
+        data_gen, replace_mode, use_obj_hash_agg):
     cpu_clz, gpu_clz = ['Percentile'], ['GpuPercentileDefault']
     exist_clz, non_exist_clz = [], []
     # For aggregations without distinct, Databricks runtime removes the partial Aggregate stage (
@@ -1326,16 +1951,47 @@ def test_exact_percentile_reduction_partial_fallback_to_cpu(data_gen,  replace_m
         exist_classes=','.join(exist_clz),
         non_exist_classes=','.join(non_exist_clz),
         conf={'spark.rapids.sql.hashAgg.replaceMode': replace_mode,
-              'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg,
-              kudo_enabled_conf_key: kudo_enabled}
+              'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg}
     )
 
+@pytest.mark.skipif(is_spark_500_or_later(),
+                    reason=_exact_percentile_strict_skip_reason)
+@allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
+               'AggregateExpression', 'Alias', 'Cast', 'Literal', 'ProjectExec',
+               'Percentile')
+@pytest.mark.parametrize('data_gen', exact_percentile_reduction_cpu_fallback_data_gen, ids=idfn)
+@pytest.mark.parametrize('replace_mode', ['partial', 'final|complete'], ids=idfn)
+@pytest.mark.parametrize('use_obj_hash_agg', ['false', 'true'], ids=idfn)
+@pytest.mark.xfail(condition=is_databricks104_or_later(), reason='https://github.com/NVIDIA/spark-rapids/issues/9494')
+def test_exact_percentile_reduction_partial_fallback_to_cpu(data_gen,  replace_mode,
+                                                            use_obj_hash_agg):
+    _assert_exact_percentile_reduction_partial_fallback_to_cpu(
+        data_gen, replace_mode, use_obj_hash_agg)
+
+@pytest.mark.skipif(not is_spark_500_or_later(),
+                    reason=_exact_percentile_tolerance_reason)
+@approximate_float
+@allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
+               'AggregateExpression', 'Alias', 'Cast', 'Literal', 'ProjectExec',
+               'Percentile')
+@pytest.mark.parametrize('data_gen', exact_percentile_reduction_cpu_fallback_data_gen, ids=idfn)
+@pytest.mark.parametrize('replace_mode', ['partial', 'final|complete'], ids=idfn)
+@pytest.mark.parametrize('use_obj_hash_agg', ['false', 'true'], ids=idfn)
+@pytest.mark.xfail(condition=is_databricks104_or_later(), reason='https://github.com/NVIDIA/spark-rapids/issues/9494')
+def test_exact_percentile_reduction_partial_fallback_to_cpu_spark500(
+        data_gen, replace_mode, use_obj_hash_agg):
+    _assert_exact_percentile_reduction_partial_fallback_to_cpu(
+        data_gen, replace_mode, use_obj_hash_agg)
+
+
+def _exact_percentile_groupby_gen(data_gen):
+    return [('key', RepeatSeqGen(IntegerGen(), length=100)),
+            ('val', data_gen),
+            ('freq', LongGen(min_val=0, max_val=1000000, nullable=False)
+                     .with_special_case(0, weight=100))]
 
 exact_percentile_groupby_data_gen = [
-    [('key', RepeatSeqGen(IntegerGen(), length=100)),
-     ('val', data_gen),
-     ('freq', LongGen(min_val=0, max_val=1000000, nullable=False)
-                     .with_special_case(0, weight=100))]
+    _exact_percentile_groupby_gen(data_gen)
     for data_gen in exact_percentile_data_gen]
 
 def exact_percentile_groupby(df):
@@ -1360,31 +2016,63 @@ def exact_percentile_groupby(df):
     )
 
 @ignore_order
+@pytest.mark.skipif(is_spark_500_or_later(),
+                    reason=_exact_percentile_strict_skip_reason)
 @pytest.mark.parametrize('data_gen', exact_percentile_groupby_data_gen, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_exact_percentile_groupby(data_gen, kudo_enabled):
+def test_exact_percentile_groupby(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: exact_percentile_groupby(gen_df(spark, data_gen)),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
-
-exact_percentile_groupby_cpu_fallback_data_gen = [
-    [('key', RepeatSeqGen(IntegerGen(), length=100)),
-     ('val', data_gen),
-     ('freq', LongGen(min_val=0, max_val=1000000, nullable=False)
-      .with_special_case(0, weight=100))]
-    for data_gen in [IntegerGen(), DoubleGen()]]
+        lambda spark: exact_percentile_groupby(gen_df(spark, data_gen)))
 
 @ignore_order
+@pytest.mark.skipif(not is_spark_500_or_later(),
+                    reason=_exact_percentile_tolerance_reason)
+@approximate_float
+@pytest.mark.parametrize('data_gen', exact_percentile_groupby_data_gen, ids=idfn)
+def test_exact_percentile_groupby_spark500(data_gen):
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: exact_percentile_groupby(gen_df(spark, data_gen)))
+
+@ignore_order(local=True)
+@pytest.mark.skipif(not is_spark_500_or_later(),
+                    reason=_exact_percentile_tolerance_reason)
+def test_exact_percentile_endpoint_delta_groupby_frequency_spark500():
+    # The first group distinguishes endpoint-delta from weighted-endpoints across -Inf. The second
+    # pins Spark's non-FMA rounding, while the frequency column and nulls exercise the grouped
+    # frequency path and null value handling.
+    data = [
+        (0, -math.inf, 1), (0, 10.0, 1), (0, None, 1),
+        (1, -100.0, 1), (1, -99.3, 1), (1, None, 1)]
+    schema = StructType([
+        StructField('key', IntegerType(), nullable=False),
+        StructField('val', DoubleType(), nullable=True),
+        StructField('freq', LongType(), nullable=False)])
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, schema)
+        .groupby('key')
+        .agg(f.expr('percentile(val, 0.1, freq)')))
+
+def _exact_percentile_groupby_cpu_fallback_gen(data_gen):
+    return [('key', RepeatSeqGen(IntegerGen(), length=100)),
+            ('val', data_gen),
+            ('freq', LongGen(min_val=0, max_val=1000000, nullable=False)
+             .with_special_case(0, weight=100))]
+
+exact_percentile_groupby_cpu_fallback_data_gen = [
+    _exact_percentile_groupby_cpu_fallback_gen(data_gen)
+    for data_gen in [IntegerGen(), _exact_percentile_fp_gen(DoubleGen)]]
+
+@ignore_order
+@pytest.mark.skipif(is_spark_500_or_later(),
+                    reason=_exact_percentile_strict_skip_reason)
 @allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
                'AggregateExpression', 'Alias', 'Cast', 'Literal', 'ProjectExec',
                'Percentile')
 @pytest.mark.parametrize('data_gen', exact_percentile_groupby_cpu_fallback_data_gen, ids=idfn)
 @pytest.mark.parametrize('replace_mode', ['partial', 'final|complete'], ids=idfn)
 @pytest.mark.parametrize('use_obj_hash_agg', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @pytest.mark.xfail(condition=is_databricks104_or_later(), reason='https://github.com/NVIDIA/spark-rapids/issues/9494')
 def test_exact_percentile_groupby_partial_fallback_to_cpu(data_gen, replace_mode,
-                                                          use_obj_hash_agg, kudo_enabled):
+                                                          use_obj_hash_agg):
     cpu_clz, gpu_clz = ['Percentile'], ['GpuPercentileDefault']
     exist_clz, non_exist_clz = [], []
     # For aggregations without distinct, Databricks runtime removes the partial Aggregate stage (
@@ -1407,17 +2095,49 @@ def test_exact_percentile_groupby_partial_fallback_to_cpu(data_gen, replace_mode
         exist_classes=','.join(exist_clz),
         non_exist_classes=','.join(non_exist_clz),
         conf={'spark.rapids.sql.hashAgg.replaceMode': replace_mode,
-              'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg,
-                kudo_enabled_conf_key: kudo_enabled})
+              'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg})
+
+@ignore_order
+@pytest.mark.skipif(not is_spark_500_or_later(),
+                    reason=_exact_percentile_tolerance_reason)
+@approximate_float
+@allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
+               'AggregateExpression', 'Alias', 'Cast', 'Literal', 'ProjectExec',
+               'Percentile')
+@pytest.mark.parametrize('data_gen', exact_percentile_groupby_cpu_fallback_data_gen, ids=idfn)
+@pytest.mark.parametrize('replace_mode', ['partial', 'final|complete'], ids=idfn)
+@pytest.mark.parametrize('use_obj_hash_agg', ['false', 'true'], ids=idfn)
+@pytest.mark.xfail(condition=is_databricks104_or_later(),
+                   reason='https://github.com/NVIDIA/spark-rapids/issues/9494')
+def test_exact_percentile_groupby_partial_fallback_to_cpu_spark500(
+        data_gen, replace_mode, use_obj_hash_agg):
+    cpu_clz, gpu_clz = ['Percentile'], ['GpuPercentileDefault']
+    exist_clz, non_exist_clz = [], []
+    if is_databricks_runtime():
+        if replace_mode == 'partial':
+            exist_clz, non_exist_clz = cpu_clz, gpu_clz
+        else:
+            exist_clz, non_exist_clz = gpu_clz, cpu_clz
+    else:
+        exist_clz = cpu_clz + gpu_clz
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: gen_df(spark, data_gen).groupby('key').agg(
+            f.expr('percentile(val, 0.1)'),
+            f.expr('percentile(val, array(0, 0.0001, 0.5, 0.9999, 1))'),
+            f.expr('percentile(val, 0.1, abs(freq))'),
+            f.expr('percentile(val, array(0, 0.0001, 0.5, 0.9999, 1), abs(freq))')),
+        exist_classes=','.join(exist_clz),
+        non_exist_classes=','.join(non_exist_clz),
+        conf={'spark.rapids.sql.hashAgg.replaceMode': replace_mode,
+              'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg})
 
 
 @ignore_order(local=True)
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu('ObjectHashAggregateExec', 'ShuffleExchangeExec',
                'HashAggregateExec', 'HashPartitioning',
                'ApproximatePercentile', 'Alias', 'Literal', 'AggregateExpression')
-def test_hash_groupby_typed_imperative_agg_without_gpu_implementation_fallback(kudo_enabled):
+def test_hash_groupby_typed_imperative_agg_without_gpu_implementation_fallback():
     assert_cpu_and_gpu_are_equal_sql_with_capture(
         lambda spark: gen_df(spark, [('k', RepeatSeqGen(LongGen(), length=20)),
                                      ('v', UniqueLongGen())], length=100),
@@ -1425,16 +2145,14 @@ def test_hash_groupby_typed_imperative_agg_without_gpu_implementation_fallback(k
         non_exist_classes='GpuApproximatePercentile,GpuObjectHashAggregateExec',
         table_name='table',
         sql="""select k,
-        approx_percentile(v, array(0.25, 0.5, 0.75)) from table group by k""",
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+        approx_percentile(v, array(0.25, 0.5, 0.75)) from table group by k""")
 
 @approximate_float
 @ignore_order
 @incompat
 @pytest.mark.parametrize('data_gen', _init_list, ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
-def test_hash_multiple_mode_query(data_gen, conf, kudo_enabled):
+def test_hash_multiple_mode_query(data_gen, conf):
     print_params(data_gen)
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
@@ -1448,8 +2166,7 @@ def test_hash_multiple_mode_query(data_gen, conf, kudo_enabled):
                  f.max('a'),
                  f.sumDistinct('b'),
                  f.countDistinct('c')
-                ), conf=copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled,
-                    # The SUM can overflow in some cases in ANSI mode
+                ), conf=copy_and_update(conf, {# The SUM can overflow in some cases in ANSI mode
                     'spark.sql.ansi.enabled': False}))
 
 
@@ -1460,12 +2177,11 @@ def test_hash_multiple_mode_query(data_gen, conf, kudo_enabled):
 @pytest.mark.parametrize('data_gen', _init_list, ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs),
     ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
-def test_hash_multiple_mode_query_avg_distincts(data_gen, conf, kudo_enabled):
+def test_hash_multiple_mode_query_avg_distincts(data_gen, conf):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
             .selectExpr('avg(distinct a)', 'avg(distinct b)','avg(distinct c)'),
-        conf=copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled}))
+        conf=copy_and_update(conf, {}))
 
 
 @approximate_float
@@ -1474,13 +2190,11 @@ def test_hash_multiple_mode_query_avg_distincts(data_gen, conf, kudo_enabled):
 @datagen_overrides(seed=0, reason="https://github.com/NVIDIA/spark-rapids/issues/10388")
 @pytest.mark.parametrize('data_gen', _init_list, ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
-def test_hash_query_multiple_distincts_with_non_distinct(data_gen, conf, kudo_enabled):
+def test_hash_query_multiple_distincts_with_non_distinct(data_gen, conf):
     local_conf = copy_and_update(conf,
                                  {'spark.sql.legacy.allowParameterlessCount': 'true',
                                  # The SUM can overflow in some cases in ANSI mode
-                                 'spark.sql.ansi.enabled': False,
-                                 kudo_enabled_conf_key: kudo_enabled})
+                                 'spark.sql.ansi.enabled': False})
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark : gen_df(spark, data_gen, length=100),
         "hash_agg_table",
@@ -1502,10 +2216,8 @@ def test_hash_query_multiple_distincts_with_non_distinct(data_gen, conf, kudo_en
 @incompat
 @pytest.mark.parametrize('data_gen', _init_list, ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_query_max_with_multiple_distincts(data_gen, conf, kudo_enabled):
+def test_hash_query_max_with_multiple_distincts(data_gen, conf):
     local_conf = copy_and_update(conf, {'spark.sql.legacy.allowParameterlessCount': 'true',
-                                        kudo_enabled_conf_key: kudo_enabled,
                                         'spark.sql.ansi.enabled': False})
     # Disable ANSI mode to avoid overflow on SUM. We test SUM elsewhere and none of the
     # others care about ANSI or not.
@@ -1522,13 +2234,11 @@ def test_hash_query_max_with_multiple_distincts(data_gen, conf, kudo_enabled):
 @pytest.mark.parametrize("ansi", [True, False], ids=["ANSI", "NO_ANSI"])
 @pytest.mark.parametrize('data_gen', _init_list, ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO","NO_KUDO"])
-def test_hash_count_with_filter(data_gen, conf, kudo_enabled, ansi):
+def test_hash_count_with_filter(data_gen, conf, ansi):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
             .selectExpr('count(a) filter (where c > 50)'),
-        conf=copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled,
-            'spark.sql.ansi.enabled': ansi}))
+        conf=copy_and_update(conf, {'spark.sql.ansi.enabled': ansi}))
 
 
 @approximate_float
@@ -1536,8 +2246,7 @@ def test_hash_count_with_filter(data_gen, conf, kudo_enabled, ansi):
 @incompat
 @pytest.mark.parametrize('data_gen', _init_list + [_grpkey_short_mid_decimals, _grpkey_short_big_decimals], ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO","NO_KUDO"])
-def test_hash_multiple_filters(data_gen, conf, kudo_enabled):
+def test_hash_multiple_filters(data_gen, conf):
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark : gen_df(spark, data_gen, length=100),
         "hash_agg_table",
@@ -1545,8 +2254,7 @@ def test_hash_multiple_filters(data_gen, conf, kudo_enabled):
         'count(b) filter (where c > 100),' +
         'avg(b) filter (where b > 20),' +
         'min(a), max(b) filter (where c > 250) from hash_agg_table group by a',
-        conf = copy_and_update(conf, {kudo_enabled_conf_key: kudo_enabled,
-            # ANSI on can result in a divide by 0 error
+        conf = copy_and_update(conf, {# ANSI on can result in a divide by 0 error
             'spark.sql.ansi.enabled': False}))
 
 @approximate_float
@@ -1575,10 +2283,8 @@ def test_hash_agg_with_nan_keys(data_gen, ansi):
 @ignore_order
 @pytest.mark.parametrize('data_gen',  [_grpkey_structs_with_non_nested_children,
                                        _grpkey_nested_structs], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_agg_with_struct_keys(data_gen, kudo_enabled):
+def test_hash_agg_with_struct_keys(data_gen):
     local_conf = copy_and_update(_float_conf, {'spark.sql.legacy.allowParameterlessCount': 'true',
-                                               kudo_enabled_conf_key: kudo_enabled,
                                                # SUM can overflow
                                                'spark.sql.ansi.enabled': False})
     assert_gpu_and_cpu_are_equal_sql(
@@ -1601,10 +2307,8 @@ def test_hash_agg_with_struct_keys(data_gen, kudo_enabled):
                'Cast', 'Literal', 'Alias', 'AggregateExpression',
                'ShuffleExchangeExec', 'HashPartitioning')
 @pytest.mark.parametrize('data_gen',  [_grpkey_nested_structs_with_array_child], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_agg_with_struct_of_array_fallback(data_gen, kudo_enabled):
-    local_conf = copy_and_update(_float_conf, {'spark.sql.legacy.allowParameterlessCount': 'true',
-                                               kudo_enabled_conf_key: kudo_enabled})
+def test_hash_agg_with_struct_of_array_fallback(data_gen):
+    local_conf = copy_and_update(_float_conf, {'spark.sql.legacy.allowParameterlessCount': 'true'})
     assert_cpu_and_gpu_are_equal_sql_with_capture(
         lambda spark : gen_df(spark, data_gen, length=100),
         'select a, '
@@ -1625,13 +2329,12 @@ def test_hash_agg_with_struct_of_array_fallback(data_gen, kudo_enabled):
 @approximate_float
 @ignore_order
 @pytest.mark.parametrize('data_gen', [ _grpkey_floats_with_nulls_and_nans ], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO","NO_KUDO"])
-def test_count_distinct_with_nan_floats(data_gen, kudo_enabled):
+def test_count_distinct_with_nan_floats(data_gen):
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark : gen_df(spark, data_gen, length=1024),
         "hash_agg_table",
         'select a, count(distinct b) as count_distinct_bees from hash_agg_table group by a',
-        copy_and_update(_float_conf, {kudo_enabled_conf_key: kudo_enabled}))
+        copy_and_update(_float_conf, {}))
 
 # TODO: Literal tests
 
@@ -1640,32 +2343,26 @@ def test_count_distinct_with_nan_floats(data_gen, kudo_enabled):
 _nested_gens = array_gens_sample + struct_gens_sample + map_gens_sample + [binary_gen]
 
 @pytest.mark.parametrize('data_gen', decimal_gens, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_first_last_reductions_decimal_types(data_gen, kudo_enabled):
+def test_first_last_reductions_decimal_types(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         # Coalesce and sort are to make sure that first and last, which are non-deterministic
         # become deterministic
         lambda spark: unary_op_df(spark, data_gen).coalesce(1).selectExpr(
-            'first(a)', 'last(a)', 'first(a, true)', 'last(a, true)'),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+            'first(a)', 'last(a)', 'first(a, true)', 'last(a, true)'))
 
 @pytest.mark.parametrize('data_gen', _nested_gens, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_first_last_reductions_nested_types(data_gen, kudo_enabled):
+def test_first_last_reductions_nested_types(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         # Coalesce and sort are to make sure that first and last, which are non-deterministic
         # become deterministic
         lambda spark: unary_op_df(spark, data_gen).coalesce(1).selectExpr(
-            'first(a)', 'last(a)', 'first(a, true)', 'last(a, true)'),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+            'first(a)', 'last(a)', 'first(a, true)', 'last(a, true)'))
 
 @pytest.mark.parametrize('data_gen', _all_basic_gens_with_all_nans_cases, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_generic_reductions(data_gen, kudo_enabled):
-    local_conf = copy_and_update(_float_conf, {'spark.sql.legacy.allowParameterlessCount': 'true',
-                                               kudo_enabled_conf_key: kudo_enabled})
+def test_generic_reductions(data_gen):
+    local_conf = copy_and_update(_float_conf, {'spark.sql.legacy.allowParameterlessCount': 'true'})
     assert_gpu_and_cpu_are_equal_collect(
         # Coalesce and sort are to make sure that first and last, which are non-deterministic
         # become deterministic
@@ -1683,99 +2380,120 @@ def test_generic_reductions(data_gen, kudo_enabled):
 # min_by and max_by are supported for pyspark since 3.3.0 so tested with sql
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', all_basic_gens + nested_gens_sample, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_min_max_by_unique(data_gen, kudo_enabled):
+def test_hash_groupby_min_max_by_unique(data_gen):
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark: three_col_df(spark, byte_gen, data_gen, UniqueLongGen()),
         "tbl",
-        "SELECT a, min_by(b, c), max_by(b, c) FROM tbl GROUP BY a",
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+        "SELECT a, min_by(b, c), max_by(b, c) FROM tbl GROUP BY a")
 
 # When the ordering column is not unique this gpu will always return the minimal/maximal value
 # while spark's result is non-deterministic. So we need to set the column b and c to be
 # the same to make the result comparable.
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', basic_gen_no_floats + struct_gens_sample_with_decimal128 + array_gens_sample, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_min_max_by_same(data_gen, kudo_enabled):
+def test_hash_groupby_min_max_by_same(data_gen):
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark: two_col_df(spark, byte_gen, data_gen),
         "tbl",
-        "SELECT a, min_by(b, b), max_by(b, b) FROM tbl GROUP BY a",
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+        "SELECT a, min_by(b, b), max_by(b, b) FROM tbl GROUP BY a")
 
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_reduction_with_min_max_by_unique(kudo_enabled):
+def test_reduction_with_min_max_by_unique():
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: two_col_df(spark, int_gen, UniqueLongGen()).selectExpr(
-            "min_by(a, b)", "max_by(a, b)"),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+            "min_by(a, b)", "max_by(a, b)"))
 
 
 # When the ordering column is not unique this gpu will always return the minimal/maximal value
 # while spark's result is non-deterministic. So we need to set the column b and c to be
 # the same to make the result comparable.
 @pytest.mark.parametrize('data_gen', basic_gen_no_floats + struct_gens_sample_with_decimal128 + array_gens_sample, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_reduction_with_max_by_same(data_gen, kudo_enabled):
+def test_reduction_with_max_by_same(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: unary_op_df(spark, data_gen).selectExpr(
-            "min_by(a, a)", "max_by(a, a)"),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+            "min_by(a, a)", "max_by(a, a)"))
 
-@pytest.mark.parametrize('data_gen', all_gen + _nested_gens, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO","NO_KUDO"])
+@pytest.mark.parametrize(
+    'data_gen', all_gen + [
+        DayTimeIntervalGen()
+    ] + _nested_gens, ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_count(data_gen, kudo_enabled):
-    assert_gpu_and_cpu_are_equal_collect(
-        lambda spark : unary_op_df(spark, data_gen) \
-            .selectExpr(
+def test_count(data_gen):
+    conf = {'spark.sql.legacy.allowParameterlessCount': 'true'}
+
+    def do_count(spark):
+        return unary_op_df(spark, data_gen).selectExpr(
             'count(a)',
             'count()',
             'count()',
-            'count(1)'),
-        conf = {'spark.sql.legacy.allowParameterlessCount': 'true',
-                kudo_enabled_conf_key: kudo_enabled})
+            'count(1)')
+
+    if isinstance(data_gen, DayTimeIntervalGen):
+        assert_cpu_and_gpu_are_equal_collect_with_capture(
+            do_count,
+            exist_classes='GpuHashAggregateExec',
+            conf=conf)
+    else:
+        assert_gpu_and_cpu_are_equal_collect(do_count, conf=conf)
+
+@allow_non_gpu('CaseWhen', 'EqualTo', 'Remainder')
+def test_count_year_month_interval():
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.range(4).selectExpr(
+            "INTERVAL '0-1' YEAR TO MONTH * "
+            "CASE WHEN id % 2 = 0 THEN 1 END AS a")
+        .selectExpr("count(a)"),
+        exist_classes='GpuHashAggregateExec')
+
+@allow_non_gpu('HashAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning')
+def test_distinct_count_day_time_interval_fallback():
+    assert_gpu_fallback_collect(
+        lambda spark: unary_op_df(spark, DayTimeIntervalGen())
+            .selectExpr("count(DISTINCT a)"),
+        'HashAggregateExec')
+
+@allow_non_gpu(
+    'HashAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
+    'CaseWhen', 'EqualTo', 'Remainder')
+def test_distinct_count_year_month_interval_fallback():
+    assert_gpu_fallback_collect(
+        lambda spark: spark.range(4).selectExpr(
+            "INTERVAL '0-1' YEAR TO MONTH * "
+            "CASE WHEN id % 2 = 0 THEN 1 END AS a")
+        .selectExpr("count(DISTINCT a)"),
+        'HashAggregateExec')
 
 @pytest.mark.parametrize('data_gen', all_basic_gens, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO","NO_KUDO"])
 @allow_non_gpu(*non_utc_allow)
-def test_distinct_count_reductions(data_gen, kudo_enabled):
+def test_distinct_count_reductions(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
             lambda spark : binary_op_df(spark, data_gen).selectExpr(
-                'count(DISTINCT a)'),
-        conf= {kudo_enabled_conf_key: kudo_enabled})
+                'count(DISTINCT a)'))
 
 @pytest.mark.parametrize('data_gen', [float_gen, double_gen], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO","NO_KUDO"])
-def test_distinct_float_count_reductions(data_gen, kudo_enabled):
+def test_distinct_float_count_reductions(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
             lambda spark : binary_op_df(spark, data_gen).selectExpr(
-                'count(DISTINCT a)'),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+                'count(DISTINCT a)'))
 
 @approximate_float
 @pytest.mark.parametrize('data_gen', numeric_gens + [decimal_gen_64bit, decimal_gen_128bit], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_arithmetic_reductions(data_gen, kudo_enabled):
+def test_arithmetic_reductions(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
             lambda spark : unary_op_df(spark, data_gen).selectExpr(
                 'sum(a)',
                 'avg(a)'),
-            conf = copy_and_update(_float_conf, {kudo_enabled_conf_key: kudo_enabled,
-                #SUM cna overflow
+            conf = copy_and_update(_float_conf, {#SUM cna overflow
                 'spark.sql.ansi.enabled': False}))
 
 @pytest.mark.parametrize('data_gen',
                          all_basic_gens + decimal_gens + _nested_gens,
                          ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_collect_list_reductions(data_gen, kudo_enabled):
+def test_collect_list_reductions(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         # coalescing because collect_list is not deterministic
         lambda spark: unary_op_df(spark, data_gen).coalesce(1).selectExpr('collect_list(a)'),
-        conf= copy_and_update(_float_conf, {kudo_enabled_conf_key: kudo_enabled}) )
+        conf= copy_and_update(_float_conf, {}) )
 
 _no_neg_zero_all_basic_gens = [byte_gen, short_gen, int_gen, long_gen,
         # -0.0 cannot work because of -0.0 == 0.0 in cudf for distinct and
@@ -1789,12 +2507,11 @@ _struct_only_nested_gens = [all_basic_struct_gen,
 @pytest.mark.parametrize('data_gen',
                          _no_neg_zero_all_basic_gens + decimal_gens + _struct_only_nested_gens,
                          ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_collect_set_reductions(data_gen, kudo_enabled):
+def test_collect_set_reductions(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: unary_op_df(spark, data_gen).selectExpr('sort_array(collect_set(a))'),
-        conf=copy_and_update(_float_conf, {kudo_enabled_conf_key: kudo_enabled}))
+        conf=copy_and_update(_float_conf, {}))
 
 def test_collect_empty():
     assert_gpu_and_cpu_are_equal_collect(
@@ -1804,9 +2521,8 @@ def test_collect_empty():
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', all_gen + _nested_gens, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_groupby_first_last(data_gen, kudo_enabled):
+def test_groupby_first_last(data_gen):
     gen_fn = [('a', RepeatSeqGen(LongGen(), length=20)), ('b', data_gen)]
     agg_fn = lambda df: df.groupBy('a').agg(
         f.first('b'), f.last('b'), f.first('b', True), f.last('b', True))
@@ -1815,38 +2531,35 @@ def test_groupby_first_last(data_gen, kudo_enabled):
         # We set parallelism 1 to prevent nondeterministic results because of distributed setup.
         lambda spark: agg_fn(gen_df(spark, gen_fn, num_slices=1)),
         # Disable RADIX sort as the CPU sort is not stable if it is
-        conf={'spark.sql.sort.enableRadixSort': False,
-              kudo_enabled_conf_key: kudo_enabled})
+        conf={'spark.sql.sort.enableRadixSort': False})
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', all_gen + _struct_only_nested_gens, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_sorted_groupby_first_last(data_gen, kudo_enabled):
+def test_sorted_groupby_first_last(data_gen):
     gen_fn = [('a', RepeatSeqGen(LongGen(), length=20)), ('b', data_gen)]
     # sort by more than the group by columns to be sure that first/last don't remove the ordering
     agg_fn = lambda df: df.orderBy('a', 'b').groupBy('a').agg(
         f.first('b'), f.last('b'), f.first('b', True), f.last('b', True))
+    # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
     assert_gpu_and_cpu_are_equal_collect(
         # First and last are not deterministic when they are run in a real distributed setup.
         # We set parallelism and partitions to 1 to prevent nondeterministic results because
         # of distributed setups.
         lambda spark: agg_fn(gen_df(spark, gen_fn, num_slices=1)),
         conf = {'spark.sql.shuffle.partitions': '1',
-                kudo_enabled_conf_key: kudo_enabled})
+                'spark.sql.adaptive.enabled': 'false'})
 
 # Spark has a sorting bug with decimals, see https://issues.apache.org/jira/browse/SPARK-40129.
 # Have pytest do the sorting rather than Spark as a workaround.
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', all_gen, ids=idfn)
 @pytest.mark.parametrize('count_func', [f.count, f.countDistinct], ids=["COUNT", "COUNT_DISTINCT"])
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO","NO_KUDO"])
 @allow_non_gpu(*non_utc_allow)
-def test_agg_count(data_gen, count_func, kudo_enabled):
+def test_agg_count(data_gen, count_func):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark : gen_df(spark, [('a', data_gen), ('b', data_gen)],
-                              length=1024).groupBy('a').agg(count_func("b")),
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+                              length=1024).groupBy('a').agg(count_func("b")))
 
 # Spark has a sorting bug with decimals, see https://issues.apache.org/jira/browse/SPARK-40129.
 # Have pytest do the sorting rather than Spark as a workaround.
@@ -1857,13 +2570,13 @@ def test_agg_count(data_gen, count_func, kudo_enabled):
                          [ArrayGen(StructGen([['child0', byte_gen], ['child1', string_gen], ['child2', float_gen]]))],
                          ids=idfn)
 @pytest.mark.parametrize('count_func', [f.count, f.countDistinct])
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_groupby_list_types_fallback(data_gen, count_func, kudo_enabled):
+def test_groupby_list_types_fallback(data_gen, count_func):
     assert_gpu_fallback_collect(
         lambda spark : gen_df(spark, [('a', data_gen), ('b', data_gen)],
                               length=1024).groupBy('a').agg(count_func("b")),
         "HashAggregateExec",
-    conf = {kudo_enabled_conf_key: kudo_enabled})
+    conf = {# Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
+            'spark.sql.adaptive.enabled': 'false'})
 
 def subquery_create_temp_views(spark, expr):
     t1 = "select * from values (1,2) as t1(a,b)"
@@ -1886,12 +2599,10 @@ def subquery_create_temp_views(spark, expr):
   "select sum(distinct(if(c > (select sum(distinct(a)) from t1), d, 0))) as csum " +
     "from t2 group by c"
 ])
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_subquery_in_agg(adaptive, expr, kudo_enabled):
+def test_subquery_in_agg(adaptive, expr):
     assert_gpu_and_cpu_are_equal_collect(
       lambda spark: subquery_create_temp_views(spark, expr),
-        conf = {"spark.sql.adaptive.enabled" : adaptive,
-                kudo_enabled_conf_key: kudo_enabled})
+        conf = {"spark.sql.adaptive.enabled" : adaptive})
 
 
 # TODO support multi-level structs https://github.com/NVIDIA/spark-rapids/issues/2438
@@ -1921,13 +2632,12 @@ def workaround_dedupe_by_value(df, num_cols):
     ], nullable=False),
 ], ids=idfn)
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_struct_groupby_count(key_data_gen, kudo_enabled):
+def test_struct_groupby_count(key_data_gen):
     def group_by_count(spark):
         df = two_col_df(spark, key_data_gen, IntegerGen())
         assert_single_level_struct(df)
         return workaround_dedupe_by_value(df.groupBy(df.a).count(), 3)
-    assert_gpu_and_cpu_are_equal_collect(group_by_count, conf = {kudo_enabled_conf_key: kudo_enabled})
+    assert_gpu_and_cpu_are_equal_collect(group_by_count)
 
 
 @pytest.mark.parametrize('cast_struct_tostring', ['LEGACY', 'SPARK311+'])
@@ -1941,15 +2651,13 @@ def test_struct_groupby_count(key_data_gen, kudo_enabled):
     ], nullable=False)
 ], ids=idfn)
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO","NO_KUDO"])
-def test_struct_cast_groupby_count(cast_struct_tostring, key_data_gen, kudo_enabled):
+def test_struct_cast_groupby_count(cast_struct_tostring, key_data_gen):
     def _group_by_struct_or_cast(spark):
         df = two_col_df(spark, key_data_gen, IntegerGen())
         assert_single_level_struct(df)
         return df.groupBy(df.a.cast(StringType())).count()
     assert_gpu_and_cpu_are_equal_collect(_group_by_struct_or_cast, {
         'spark.sql.legacy.castComplexTypesToString.enabled': cast_struct_tostring == 'LEGACY',
-        kudo_enabled_conf_key: kudo_enabled
     })
 
 
@@ -1966,13 +2674,12 @@ def test_struct_cast_groupby_count(cast_struct_tostring, key_data_gen, kudo_enab
         ]))], nullable=False),
 ], ids=idfn)
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_struct_count_distinct(key_data_gen, kudo_enabled):
+def test_struct_count_distinct(key_data_gen):
     def _count_distinct_by_struct(spark):
         df = gen_df(spark, key_data_gen)
         assert_single_level_struct(df)
         return df.agg(f.countDistinct(df.a))
-    assert_gpu_and_cpu_are_equal_collect(_count_distinct_by_struct, conf = {kudo_enabled_conf_key: kudo_enabled})
+    assert_gpu_and_cpu_are_equal_collect(_count_distinct_by_struct)
 
 
 @pytest.mark.parametrize('cast_struct_tostring', ['LEGACY', 'SPARK311+'])
@@ -1988,88 +2695,74 @@ def test_struct_count_distinct(key_data_gen, kudo_enabled):
         ]))], nullable=False),
 ], ids=idfn)
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_struct_count_distinct_cast(cast_struct_tostring, key_data_gen, kudo_enabled):
+def test_struct_count_distinct_cast(cast_struct_tostring, key_data_gen):
     def _count_distinct_by_struct(spark):
         df = gen_df(spark, key_data_gen)
         assert_single_level_struct(df)
         return df.agg(f.countDistinct(df.a.cast(StringType())))
     assert_gpu_and_cpu_are_equal_collect(_count_distinct_by_struct, {
         'spark.sql.legacy.castComplexTypesToString.enabled': cast_struct_tostring == 'LEGACY',
-        kudo_enabled_conf_key: kudo_enabled
     })
 
 
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
 @pytest.mark.parametrize("ansi", [True, False], ids=["ANSI", "NO_ANSI"])
-def test_reduction_nested_struct(kudo_enabled, ansi):
+def test_reduction_nested_struct(ansi):
     # we do not generate enough rows for the values 0 to 4 to overflow in a sum
     def do_it(spark):
         df = unary_op_df(spark, StructGen([('aa', StructGen([('aaa', IntegerGen(min_val=0, max_val=4))]))]))
         return df.agg(f.sum(df.a.aa.aaa))
     assert_gpu_and_cpu_are_equal_collect(do_it,
-            conf = {kudo_enabled_conf_key: kudo_enabled,
-                'spark.sql.ansi.enabled': ansi})
+            conf = {'spark.sql.ansi.enabled': ansi})
 
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
 @pytest.mark.parametrize("ansi", [True, False], ids=["ANSI", "NO_ANSI"])
-def test_reduction_nested_array(kudo_enabled, ansi):
+def test_reduction_nested_array(ansi):
     # we do not generate enough rows for the values 0 to 4 to overflow in a sum
     def do_it(spark):
         # Set the min array length to 2 to avoid array index out of bounds errors in ANSI mode
         df = unary_op_df(spark, ArrayGen(StructGen([('aa', IntegerGen(min_val=0, max_val=4))]), min_length=2))
         return df.agg(f.sum(df.a[1].aa))
     assert_gpu_and_cpu_are_equal_collect(do_it,
-            conf = {kudo_enabled_conf_key: kudo_enabled,
-                'spark.sql.ansi.enabled': ansi})
+            conf = {'spark.sql.ansi.enabled': ansi})
 
 # The map here is a child not a top level, because we only support GetMapValue on String to String maps.
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_reduction_nested_map(kudo_enabled):
+def test_reduction_nested_map():
     def do_it(spark):
         df = unary_op_df(spark, ArrayGen(MapGen(StringGen('a{1,5}', nullable=False), StringGen('[ab]{1,5}'))))
         return df.agg(f.min(df.a[1]["a"]))
-    assert_gpu_and_cpu_are_equal_collect(do_it, conf = {kudo_enabled_conf_key: kudo_enabled,
-        # Disable ANSI to avoid array index out of bounds errors
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf = {# Disable ANSI to avoid array index out of bounds errors
         'spark.sql.ansi.enabled': False})
 
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
 @pytest.mark.parametrize("ansi", [True, False], ids=["ANSI", "NO_ANSI"])
-def test_agg_nested_struct(kudo_enabled, ansi):
+def test_agg_nested_struct(ansi):
     # we do not generate enough rows for the values 0 to 4 to overflow in a sum
     def do_it(spark):
         df = two_col_df(spark, StringGen('k{1,5}'), StructGen([('aa', StructGen([('aaa', IntegerGen(min_val=0, max_val=4))]))]))
         return df.groupBy('a').agg(f.sum(df.b.aa.aaa))
     assert_gpu_and_cpu_are_equal_collect(do_it, 
-            conf = {kudo_enabled_conf_key: kudo_enabled,
-                'spark.sql.ansi.enabled': ansi})
+            conf = {'spark.sql.ansi.enabled': ansi})
 
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_agg_nested_array(kudo_enabled):
+def test_agg_nested_array():
     # Ths SUM in ANSI mode is okay because we cannot overflow with values 0 to 4 with a small number of rows
     def do_it(spark):
         # have a min length of 2 to avoid ANSI issues when getting a value from an array
         df = two_col_df(spark, StringGen('k{1,5}'), ArrayGen(StructGen([('aa', IntegerGen(min_val=0, max_val=4))]), min_length=2))
         return df.groupBy('a').agg(f.sum(df.b[1].aa))
-    assert_gpu_and_cpu_are_equal_collect(do_it, conf = {kudo_enabled_conf_key: kudo_enabled})
+    assert_gpu_and_cpu_are_equal_collect(do_it)
 
 # The map here is a child not a top level, because we only support GetMapValue on String to String maps.
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_agg_nested_map(kudo_enabled):
+def test_agg_nested_map():
     def do_it(spark):
         df = two_col_df(spark, StringGen('k{1,5}'), ArrayGen(MapGen(StringGen('a{1,5}', nullable=False), StringGen('[ab]{1,5}'))))
         return df.groupBy('a').agg(f.min(df.b[1]["a"]))
-    assert_gpu_and_cpu_are_equal_collect(do_it, conf = {kudo_enabled_conf_key: kudo_enabled,
-        # Disable ANSI mode to avoid issues with array indexes and map keys not being present
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf = {# Disable ANSI mode to avoid issues with array indexes and map keys not being present
         'spark.sql.ansi.enabled': False})
 
-@pytest.mark.skipif(is_before_spark_330(), reason="try_sum is not supported before Spark 3.3.0")
 @allow_non_gpu('HashAggregateExec', 'ShuffleExchangeExec')
 @pytest.mark.parametrize('data_gen', integral_gens, ids=idfn)
 def test_try_sum_fallback_to_cpu(data_gen):
@@ -2077,9 +2770,10 @@ def test_try_sum_fallback_to_cpu(data_gen):
         # Use single partition (num_slices=1) to avoid non-deterministic
         # results from order-dependent overflow detection.
         lambda spark: gen_df(spark, [('a', data_gen), ('b', data_gen)], length=100, num_slices=1)
-                     .selectExpr("try_sum(b) as result"),'HashAggregateExec')
+                     .selectExpr("try_sum(b) as result"),'HashAggregateExec',
+        # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
+        conf={'spark.sql.adaptive.enabled': 'false'})
 
-@pytest.mark.skipif(is_before_spark_330(), reason="try_sum is not supported before Spark 3.3.0")
 @ignore_order(local=True)
 @allow_non_gpu('HashAggregateExec', 'ShuffleExchangeExec')
 @pytest.mark.parametrize('data_gen', integral_gens, ids=idfn)
@@ -2089,9 +2783,10 @@ def test_try_sum_groupby_fallback_to_cpu(data_gen):
         # results from order-dependent overflow detection.
         lambda spark: gen_df(spark, [('a', data_gen), ('b', data_gen)], length=100, num_slices=1)
                      .groupBy('a').agg(f.expr("try_sum(b)").alias("result")),
-        'HashAggregateExec')
+        'HashAggregateExec',
+        # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
+        conf={'spark.sql.adaptive.enabled': 'false'})
 
-@pytest.mark.skipif(is_before_spark_330(), reason="try_avg is not supported before Spark 3.3.0")
 @approximate_float
 @ignore_order(local=True)
 @allow_non_gpu('HashAggregateExec', 'ShuffleExchangeExec')
@@ -2102,98 +2797,78 @@ def test_try_avg_fallback_to_cpu(data_gen):
         # results from order-dependent overflow detection.
         lambda spark: gen_df(spark, [('a', data_gen), ('b', data_gen)], length=100, num_slices=1)
                      .groupBy('a').agg(f.expr("try_avg(b)").alias("result")),
-        'HashAggregateExec')
+        'HashAggregateExec',
+        # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
+        conf={'spark.sql.adaptive.enabled': 'false'})
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_reduction(aqe_enabled, kudo_enabled):
-    conf = {'spark.sql.adaptive.enabled': aqe_enabled,
-            kudo_enabled_conf_key: kudo_enabled}
+def test_hash_groupby_approx_percentile_reduction(aqe_enabled):
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled}
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('v', DoubleGen())], length=100),
         [0.05, 0.25, 0.5, 0.75, 0.95], conf, reduction = True)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_reduction_single_row(aqe_enabled, kudo_enabled):
-    conf = {'spark.sql.adaptive.enabled': aqe_enabled,
-            kudo_enabled_conf_key: kudo_enabled}
+def test_hash_groupby_approx_percentile_reduction_single_row(aqe_enabled):
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled}
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('v', DoubleGen())], length=1),
         [0.05, 0.25, 0.5, 0.75, 0.95], conf, reduction = True)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_reduction_no_rows(aqe_enabled, kudo_enabled):
-    conf = {'spark.sql.adaptive.enabled': aqe_enabled,
-            kudo_enabled_conf_key: kudo_enabled}
+def test_hash_groupby_approx_percentile_reduction_no_rows(aqe_enabled):
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled}
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('v', DoubleGen())], length=0),
         [0.05, 0.25, 0.5, 0.75, 0.95], conf, reduction = True)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
+@pytest.mark.parametrize(
+    'data_gen', [ByteGen(), ShortGen(), FloatGen()], ids=idfn)
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_byte(aqe_enabled, kudo_enabled):
-    conf = {'spark.sql.adaptive.enabled': aqe_enabled,
-            kudo_enabled_conf_key: kudo_enabled}
+def test_hash_groupby_approx_percentile_small_numeric(data_gen, aqe_enabled):
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled}
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', StringGen(nullable=False)),
-                                     ('v', ByteGen())], length=100),
+                                     ('v', data_gen)], length=100),
         [0.05, 0.25, 0.5, 0.75, 0.95], conf)
 
 @incompat
 @disable_ansi_mode  # https://github.com/NVIDIA/spark-rapids/issues/11198
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_byte_scalar(aqe_enabled, kudo_enabled):
-    conf = {'spark.sql.adaptive.enabled': aqe_enabled,
-            kudo_enabled_conf_key: kudo_enabled}
+def test_hash_groupby_approx_percentile_byte_scalar(aqe_enabled):
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled}
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', StringGen(nullable=False)),
                                      ('v', ByteGen())], length=100),
         0.5, conf)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_long_repeated_keys(aqe_enabled, kudo_enabled):
-    conf = {'spark.sql.adaptive.enabled': aqe_enabled,
-            kudo_enabled_conf_key: kudo_enabled}
+def test_hash_groupby_approx_percentile_long_repeated_keys(aqe_enabled):
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled}
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', RepeatSeqGen(LongGen(), length=20)),
                                      ('v', UniqueLongGen())], length=100),
         [0.05, 0.25, 0.5, 0.75, 0.95], conf)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_long(aqe_enabled, kudo_enabled):
-    conf = {'spark.sql.adaptive.enabled': aqe_enabled,
-            kudo_enabled_conf_key: kudo_enabled}
+def test_hash_groupby_approx_percentile_long(aqe_enabled):
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled}
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', StringGen(nullable=False)),
                                      ('v', UniqueLongGen())], length=100),
         [0.05, 0.25, 0.5, 0.75, 0.95], conf)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @disable_ansi_mode  # ANSI mode is tested in test_hash_groupby_approx_percentile_long_single_ansi
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_long_single(aqe_enabled, kudo_enabled):
-    conf = {'spark.sql.adaptive.enabled': aqe_enabled,
-            kudo_enabled_conf_key: kudo_enabled}
+def test_hash_groupby_approx_percentile_long_single(aqe_enabled):
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled}
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', StringGen(nullable=False)),
                                      ('v', UniqueLongGen())], length=100),
@@ -2201,18 +2876,15 @@ def test_hash_groupby_approx_percentile_long_single(aqe_enabled, kudo_enabled):
 
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
 @allow_non_gpu('ObjectHashAggregateExec', 'ShuffleExchangeExec')
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_long_single_ansi(aqe_enabled, kudo_enabled):
+def test_hash_groupby_approx_percentile_long_single_ansi(aqe_enabled):
     """
     Tests approx_percentile with ANSI mode enabled.
     Note: In ANSI mode, the test query exercises ObjectHashAggregateExec and ShuffleExchangeExec,
           which fall back to CPU.
     """
-    conf = {'spark.sql.adaptive.enabled': aqe_enabled,
-            kudo_enabled_conf_key: kudo_enabled}
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled}
     conf.update(ansi_enabled_conf)
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', StringGen(nullable=False)),
@@ -2221,41 +2893,32 @@ def test_hash_groupby_approx_percentile_long_single_ansi(aqe_enabled, kudo_enabl
 
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_double(aqe_enabled, kudo_enabled):
-    conf = {'spark.sql.adaptive.enabled': aqe_enabled,
-            kudo_enabled_conf_key: kudo_enabled}
+def test_hash_groupby_approx_percentile_double(aqe_enabled):
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled}
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', StringGen(nullable=False)),
                                      ('v', DoubleGen())], length=100),
         [0.05, 0.25, 0.5, 0.75, 0.95], conf)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_double_single(aqe_enabled, kudo_enabled):
-    conf = {'spark.sql.adaptive.enabled': aqe_enabled,
-            kudo_enabled_conf_key: kudo_enabled}
+def test_hash_groupby_approx_percentile_double_single(aqe_enabled):
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled}
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', StringGen(nullable=False)),
                                      ('v', DoubleGen())], length=100),
         0.05, conf)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @ignore_order(local=True)
 @allow_non_gpu('TakeOrderedAndProjectExec', 'Alias', 'Cast', 'ObjectHashAggregateExec', 'AggregateExpression',
     'ApproximatePercentile', 'Literal', 'ShuffleExchangeExec', 'HashPartitioning', 'CollectLimitExec')
-def test_hash_groupby_approx_percentile_partial_fallback_to_cpu(aqe_enabled, kudo_enabled):
+def test_hash_groupby_approx_percentile_partial_fallback_to_cpu(aqe_enabled):
     conf = {
         'spark.rapids.sql.hashAgg.replaceMode': 'partial',
         'spark.sql.adaptive.enabled': aqe_enabled,
-        kudo_enabled_conf_key: kudo_enabled
     }
 
     def approx_percentile_query(spark):
@@ -2267,88 +2930,68 @@ def test_hash_groupby_approx_percentile_partial_fallback_to_cpu(aqe_enabled, kud
     assert_gpu_fallback_collect(lambda spark: approx_percentile_query(spark), 'ApproximatePercentile', conf)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_decimal32(kudo_enabled):
+def test_hash_groupby_approx_percentile_decimal32():
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', RepeatSeqGen(ByteGen(nullable=False), length=2)),
                                      ('v', DecimalGen(6, 2))]),
-        [0.05, 0.25, 0.5, 0.75, 0.95],
-    conf = {kudo_enabled_conf_key: kudo_enabled})
+        [0.05, 0.25, 0.5, 0.75, 0.95])
 
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @ignore_order(local=True)
 @disable_ansi_mode  # ANSI mode is tested with test_hash_groupby_approx_percentile_decimal_single_ansi.
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_decimal32_single(kudo_enabled):
+def test_hash_groupby_approx_percentile_decimal32_single():
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', RepeatSeqGen(ByteGen(nullable=False), length=2)),
                                      ('v', DecimalGen(6, 2))]),
-        0.05,
-    conf = {kudo_enabled_conf_key: kudo_enabled})
+        0.05)
 
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @ignore_order(local=True)
 @allow_non_gpu('ObjectHashAggregateExec', 'ShuffleExchangeExec')
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_decimal_single_ansi(kudo_enabled):
+def test_hash_groupby_approx_percentile_decimal_single_ansi():
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', RepeatSeqGen(ByteGen(nullable=False), length=2)),
                                      ('v', DecimalGen(6, 2))]),
         0.05,
-        conf=copy_and_update(ansi_enabled_conf, {kudo_enabled_conf_key: kudo_enabled}))
+        conf=copy_and_update(ansi_enabled_conf, {}))
 
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_decimal64(kudo_enabled):
+def test_hash_groupby_approx_percentile_decimal64():
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', RepeatSeqGen(ByteGen(nullable=False), length=2)),
                                      ('v', DecimalGen(10, 9))]),
-        [0.05, 0.25, 0.5, 0.75, 0.95],
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+        [0.05, 0.25, 0.5, 0.75, 0.95])
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @disable_ansi_mode  # ANSI mode is tested with test_hash_groupby_approx_percentile_decimal_single_ansi.
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_decimal64_single(kudo_enabled):
+def test_hash_groupby_approx_percentile_decimal64_single():
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', RepeatSeqGen(ByteGen(nullable=False), length=2)),
                                      ('v', DecimalGen(10, 9))]),
-        0.05,
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+        0.05)
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_decimal128(kudo_enabled):
+def test_hash_groupby_approx_percentile_decimal128():
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', RepeatSeqGen(ByteGen(nullable=False), length=2)),
                                      ('v', DecimalGen(19, 18))]),
-        [0.05, 0.25, 0.5, 0.75, 0.95],
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+        [0.05, 0.25, 0.5, 0.75, 0.95])
 
 @incompat
-@pytest.mark.skip(reason="https://github.com/NVIDIA/spark-rapids/issues/13049")
 @disable_ansi_mode  # ANSI mode is tested with test_hash_groupby_approx_percentile_decimal_single_ansi.
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_groupby_approx_percentile_decimal128_single(kudo_enabled):
+def test_hash_groupby_approx_percentile_decimal128_single():
     compare_percentile_approx(
         lambda spark: gen_df(spark, [('k', RepeatSeqGen(ByteGen(nullable=False), length=2)),
                                      ('v', DecimalGen(19, 18))]),
-        0.05,
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+        0.05)
 
 # The percentile approx tests differ from other tests because we do not expect the CPU and GPU to produce the same
 # results due to the different algorithms being used. Instead we compute an exact percentile on the CPU and then
@@ -2442,21 +3085,17 @@ def create_percentile_sql(func_name, percentiles, reduction):
 @ignore_order
 @pytest.mark.parametrize('data_gen', [_grpkey_strings_with_extra_nulls], ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_grpby_avg_nulls(data_gen, conf, kudo_enabled):
+def test_hash_grpby_avg_nulls(data_gen, conf):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100).groupby('a')
           .agg(f.avg('c')),
-        conf=copy_and_update(conf, {'spark.sql.ansi.enabled': 'false',
-            kudo_enabled_conf_key: kudo_enabled}))
+        conf=copy_and_update(conf, {'spark.sql.ansi.enabled': 'false'}))
 
 @ignore_order
 @pytest.mark.parametrize('data_gen', [_grpkey_strings_with_extra_nulls], ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_grpby_avg_nulls_ansi(data_gen, conf, kudo_enabled):
-    local_conf = copy_and_update(conf, {'spark.sql.ansi.enabled': 'true',
-                                        kudo_enabled_conf_key: kudo_enabled})
+def test_hash_grpby_avg_nulls_ansi(data_gen, conf):
+    local_conf = copy_and_update(conf, {'spark.sql.ansi.enabled': 'true'})
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100).groupby('a')
           .agg(f.avg('c')),
@@ -2465,21 +3104,17 @@ def test_hash_grpby_avg_nulls_ansi(data_gen, conf, kudo_enabled):
 @ignore_order
 @pytest.mark.parametrize('data_gen', [_grpkey_strings_with_extra_nulls], ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_reduction_avg_nulls(data_gen, conf, kudo_enabled):
+def test_hash_reduction_avg_nulls(data_gen, conf):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
           .agg(f.avg('c')),
-        conf=copy_and_update(conf, {'spark.sql.ansi.enabled': 'false',
-            kudo_enabled_conf_key: kudo_enabled}))
+        conf=copy_and_update(conf, {'spark.sql.ansi.enabled': 'false'}))
 
 @ignore_order
 @pytest.mark.parametrize('data_gen', [_grpkey_strings_with_extra_nulls], ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_reduction_avg_nulls_ansi(data_gen, conf, kudo_enabled):
-    local_conf = copy_and_update(conf, {'spark.sql.ansi.enabled': 'true',
-                                        kudo_enabled_conf_key: kudo_enabled})
+def test_hash_reduction_avg_nulls_ansi(data_gen, conf):
+    local_conf = copy_and_update(conf, {'spark.sql.ansi.enabled': 'true'})
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, data_gen, length=100)
           .agg(f.avg('c')),
@@ -2487,30 +3122,27 @@ def test_hash_reduction_avg_nulls_ansi(data_gen, conf, kudo_enabled):
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', _no_overflow_ansi_gens, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_sum_ansi_enabled(data_gen, kudo_enabled):
+def test_sum_ansi_enabled(data_gen):
     def do_it(spark):
         df = gen_df(spark, [('a', data_gen), ('b', data_gen)], length=100)
         return df.groupBy('a').agg(f.sum("b"))
 
     assert_gpu_and_cpu_are_equal_collect(do_it,
-        conf={'spark.sql.ansi.enabled': 'true', kudo_enabled_conf_key: kudo_enabled})
+        conf={'spark.sql.ansi.enabled': 'true'})
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', _no_overflow_ansi_gens, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_count_when_ansi_enabled(data_gen, kudo_enabled):
+def test_count_when_ansi_enabled(data_gen):
     def do_it(spark):
         df = gen_df(spark, [('a', data_gen), ('b', data_gen)], length=100)
         return df.groupBy('a').agg(f.count("b"), f.count("*"))
 
     assert_gpu_and_cpu_are_equal_collect(do_it,
-        conf={'spark.sql.ansi.enabled': 'true', kudo_enabled_conf_key: kudo_enabled})
+        conf={'spark.sql.ansi.enabled': 'true'})
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen', _no_overflow_ansi_gens, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_no_fallback_when_ansi_enabled(data_gen, kudo_enabled):
+def test_no_fallback_when_ansi_enabled(data_gen):
     def do_it(spark):
         df = gen_df(spark, [('a', data_gen), ('b', data_gen)], length=100)
         # coalescing because first/last are not deterministic
@@ -2518,19 +3150,41 @@ def test_no_fallback_when_ansi_enabled(data_gen, kudo_enabled):
         return df.groupBy('a').agg(f.first("b"), f.last("b"), f.min("b"), f.max("b"))
 
     assert_gpu_and_cpu_are_equal_collect(do_it,
-        conf={'spark.sql.ansi.enabled': 'true', kudo_enabled_conf_key: kudo_enabled})
+        conf={'spark.sql.ansi.enabled': 'true'})
 
-# Tests for standard deviation and variance aggregations.
-@ignore_order(local=True)
-@approximate_float
-@incompat
-@pytest.mark.parametrize('data_gen', _init_list_with_decimals, ids=idfn)
-@pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_std_variance(data_gen, conf, kudo_enabled):
+_STD_VARIANCE_OVERFLOW_SENTINEL = '__STD_VARIANCE_OVERFLOW__'
+_STD_VARIANCE_FIELDS = {
+    'stddev(b)', 'stddev_pop(b)', 'stddev_samp(b)',
+    'variance(b)', 'var_pop(b)', 'var_samp(b)'
+}
+
+def _canonicalize_std_variance_overflow_value(value):
+    # Only NaN and +Infinity are accepted overflow sentinels for std/variance
+    # over finite inputs: they can be explained by overflow plus partial merge
+    # order. -Infinity would indicate a different issue (e.g. negative M2 /
+    # sign bug) and must not be canonicalized away.
+    if isinstance(value, float) and (math.isnan(value) or value == math.inf):
+        return _STD_VARIANCE_OVERFLOW_SENTINEL
+    return value
+
+def _canonicalize_std_variance_overflow_rows(rows):
+    return [
+        Row(**{
+            field: _canonicalize_std_variance_overflow_value(row[field])
+            if field in _STD_VARIANCE_FIELDS else row[field]
+            for field in row.__fields__
+        }) if isinstance(row, Row) and hasattr(row, "__fields__") else row
+        for row in rows
+    ]
+
+def _canonicalize_std_variance_overflow_results(cpu, gpu):
+    return (
+        _canonicalize_std_variance_overflow_rows(cpu),
+        _canonicalize_std_variance_overflow_rows(gpu))
+
+def _assert_std_variance(data_gen, conf, result_canonicalize_func_before_compare=None):
     local_conf = copy_and_update(conf, {
-        'spark.rapids.sql.castDecimalToFloat.enabled': 'true',
-        kudo_enabled_conf_key: kudo_enabled})
+        'spark.rapids.sql.castDecimalToFloat.enabled': 'true'})
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark : gen_df(spark, data_gen, length=1000),
         "data_table",
@@ -2542,7 +3196,8 @@ def test_std_variance(data_gen, conf, kudo_enabled):
         'var_pop(b),' +
         'var_samp(b)' +
         ' from data_table group by a',
-        conf=local_conf)
+        conf=local_conf,
+        result_canonicalize_func_before_compare=result_canonicalize_func_before_compare)
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark : gen_df(spark, data_gen, length=1000),
         "data_table",
@@ -2550,7 +3205,36 @@ def test_std_variance(data_gen, conf, kudo_enabled):
         'stddev(b),' +
         'stddev_samp(b)'
         ' from data_table',
-        conf=local_conf)
+        conf=local_conf,
+        result_canonicalize_func_before_compare=result_canonicalize_func_before_compare)
+
+
+# Tests for standard deviation and variance aggregations on common finite values.
+@ignore_order(local=True)
+@approximate_float
+@incompat
+@pytest.mark.parametrize('data_gen', _init_list_with_decimals_and_common_floats, ids=idfn)
+@pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
+def test_std_variance(data_gen, conf):
+    _assert_std_variance(data_gen, conf)
+
+
+# Extremely large FP inputs can make the true variance overflow double precision.
+# Spark CPU and GPU may surface that overflow as NaN or +Infinity depending only on
+# accumulation order. Keep this corner coverage, but compare those overflow
+# sentinels loosely. -Infinity is not an accepted overflow sentinel because
+# stddev/variance over finite inputs cannot reach it via overflow alone.
+# See https://github.com/NVIDIA/spark-rapids/issues/14681.
+@ignore_order(local=True)
+@approximate_float
+@incompat
+@pytest.mark.parametrize('data_gen', _std_variance_extreme_fp_gens, ids=idfn)
+@pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
+def test_std_variance_extreme_floating_point(data_gen, conf):
+    _assert_std_variance(
+        data_gen,
+        conf,
+        result_canonicalize_func_before_compare=_canonicalize_std_variance_overflow_results)
 
 
 @ignore_order(local=True)
@@ -2559,10 +3243,8 @@ def test_std_variance(data_gen, conf, kudo_enabled):
 @pytest.mark.parametrize('data_gen', [_grpkey_strings_with_extra_nulls], ids=idfn)
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
 @pytest.mark.parametrize('ansi_enabled', ['true', 'false'])
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_std_variance_nulls(data_gen, conf, ansi_enabled, kudo_enabled):
-    local_conf = copy_and_update(conf, {'spark.sql.ansi.enabled': ansi_enabled,
-                                        kudo_enabled_conf_key: kudo_enabled})
+def test_std_variance_nulls(data_gen, conf, ansi_enabled):
+    local_conf = copy_and_update(conf, {'spark.sql.ansi.enabled': ansi_enabled})
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark : gen_df(spark, data_gen, length=1000),
         "data_table",
@@ -2598,16 +3280,13 @@ def test_std_variance_nulls(data_gen, conf, ansi_enabled, kudo_enabled):
 @pytest.mark.parametrize('conf', get_params(_confs, params_markers_for_confs), ids=idfn)
 @pytest.mark.parametrize('replace_mode', _replace_modes_non_distinct, ids=idfn)
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @pytest.mark.xfail(condition=is_databricks104_or_later(), reason='https://github.com/NVIDIA/spark-rapids/issues/4963')
 def test_std_variance_partial_replace_fallback(data_gen,
                                                conf,
                                                replace_mode,
-                                               aqe_enabled,
-                                               kudo_enabled):
+                                               aqe_enabled):
     local_conf = copy_and_update(conf, {'spark.rapids.sql.hashAgg.replaceMode': replace_mode,
-                                        'spark.sql.adaptive.enabled': aqe_enabled,
-                                        kudo_enabled_conf_key: kudo_enabled})
+                                        'spark.sql.adaptive.enabled': aqe_enabled})
 
     exist_clz = ['StddevPop', 'StddevSamp', 'VariancePop', 'VarianceSamp',
                  'GpuStddevPop', 'GpuStddevSamp', 'GpuVariancePop', 'GpuVarianceSamp']
@@ -2649,12 +3328,14 @@ gens_for_max_min = [byte_gen, short_gen, int_gen, long_gen,
     date_gen, timestamp_gen,
     DecimalGen(precision=12, scale=2),
     DecimalGen(precision=36, scale=5),
-    null_gen] + array_gens_sample + struct_gens_sample
+    null_gen, binary_gen,
+    StructGen([('b', binary_gen)]),
+    ArrayGen(binary_gen),
+    StructGen([('a', ArrayGen(binary_gen))])] + array_gens_sample + struct_gens_sample
 @ignore_order(local=True)
 @pytest.mark.parametrize('data_gen',  gens_for_max_min, ids=idfn)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
-def test_min_max_in_groupby_and_reduction(data_gen, kudo_enabled):
+def test_min_max_in_groupby_and_reduction(data_gen):
     df_gen = [('a', data_gen), ('b', RepeatSeqGen(IntegerGen(), length=20))]
 
     # test max
@@ -2662,42 +3343,65 @@ def test_min_max_in_groupby_and_reduction(data_gen, kudo_enabled):
         lambda spark : gen_df(spark, df_gen),
         "hash_agg_table",
         'select b, max(a) from hash_agg_table group by b',
-        copy_and_update(_float_conf, {kudo_enabled_conf_key: kudo_enabled}))
+        copy_and_update(_float_conf, {}))
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark : gen_df(spark, df_gen),
         "hash_agg_table",
         'select max(a) from hash_agg_table',
-        copy_and_update(_float_conf, {kudo_enabled_conf_key: kudo_enabled}))
+        copy_and_update(_float_conf, {}))
 
     # test min
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark : gen_df(spark, df_gen, length=1024),
         "hash_agg_table",
         'select b, min(a) from hash_agg_table group by b',
-        copy_and_update(_float_conf, {kudo_enabled_conf_key: kudo_enabled}))
+        copy_and_update(_float_conf, {}))
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark : gen_df(spark, df_gen, length=1024),
         "hash_agg_table",
         'select min(a) from hash_agg_table',
-        copy_and_update(_float_conf, {kudo_enabled_conf_key: kudo_enabled}))
+        copy_and_update(_float_conf, {}))
+
+@ignore_order(local=True)
+@pytest.mark.parametrize('values', [
+    [b'\x00', b'\x7f', b'\x80', b'\xff', None],
+    [b'\x80', b'\x80\x00', b'\x80\x00\xff', b'\x80\x01', None],
+    [b'', b'\x00', b'\xff', None],
+    [None],
+    # AQE may replace an empty grouped result with Spark's EmptyRelationExec.
+    pytest.param([], marks=allow_non_gpu('EmptyRelationExec'))],
+    ids=['unsigned', 'prefix', 'empty_binary', 'all_null', 'empty_input'])
+@pytest.mark.parametrize('grouped', [False, True], ids=['reduction', 'groupby'])
+@pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['no_aqe', 'aqe'])
+@pytest.mark.parametrize('batch_size', ['250', '1g'], ids=['small_batches', 'single_batch'])
+def test_min_max_binary(values, grouped, aqe_enabled, batch_size):
+    def do_it(spark):
+        # Exercise both single-buffer and multi-buffer partial aggregation across partitions.
+        rows = [(key, value) for _ in range(128) for key in range(3) for value in values]
+        schema = StructType([StructField('key', IntegerType(), False),
+                             StructField('value', BinaryType(), True)])
+        df = spark.createDataFrame(spark.sparkContext.parallelize(rows, 4), schema)
+        agg = df.groupBy('key') if grouped else df
+        return agg.agg(f.min('value'), f.max('value'))
+
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf={
+        'spark.rapids.sql.batchSizeBytes': batch_size,
+        'spark.sql.adaptive.enabled': aqe_enabled})
 
 # Some Spark implementations will optimize this aggregation as a
 # complete aggregation (i.e.: only one aggregation node in the plan)
 @ignore_order(local=True)
-@pytest.mark.parametrize("kudo_enabled", ["true", "false"], ids=idfn)
-def test_hash_aggregate_complete_with_grouping_expressions(kudo_enabled):
+def test_hash_aggregate_complete_with_grouping_expressions():
     assert_gpu_and_cpu_are_equal_sql(
         lambda spark : spark.range(10).withColumn("id2", f.col("id")),
         "hash_agg_complete_table",
-        "select id, avg(id) from hash_agg_complete_table group by id, id2 + 1",
-        conf = {kudo_enabled_conf_key: kudo_enabled})
+        "select id, avg(id) from hash_agg_complete_table group by id, id2 + 1")
 
 @ignore_order(local=True)
 @pytest.mark.parametrize('cast_key_to', ["byte", "short", "int",
     "long", "string", "DECIMAL(38,5)"], ids=idfn)
 @pytest.mark.parametrize("ansi", [True, False], ids=["ANSI", "NO_ANSI"])
-@pytest.mark.parametrize("kudo_enabled", [True, False], ids=["KUDO", "NO_KUDO"])
-def test_hash_agg_force_pre_sort(cast_key_to, kudo_enabled, ansi):
+def test_hash_agg_force_pre_sort(cast_key_to, ansi):
     def do_it(spark):
         # limit long value to avoid overflow in ANSI mode
         # limit key value range to avoid ANSI cast overflow to BYTE
@@ -2707,7 +3411,6 @@ def test_hash_agg_force_pre_sort(cast_key_to, kudo_enabled, ansi):
     assert_gpu_and_cpu_are_equal_collect(do_it,
         conf={'spark.rapids.sql.agg.forceSinglePassPartialSort': True,
             'spark.rapids.sql.agg.singlePassPartialSortEnabled': True,
-            kudo_enabled_conf_key: kudo_enabled,
             'spark.sql.ansi.enabled': ansi})
 
 @ignore_order(local=True)
@@ -2896,4 +3599,55 @@ def test_avg_divide_by_zero(data_type, ansi):
         f.col("id").cast(dt).alias("v")).groupBy("k").agg(f.avg(f.when(f.col("k") > 0, f.col("v")).otherwise(None))),
             conf=conf)
 
+@ignore_order
+def test_hash_agg_with_aliased_grouping_key_in_result_expr():
+    """
+    Test that GpuHashAggregateExec correctly handles GpuAlias in resultExpressions.
+    """
+    def do_it(spark):
+        spark.conf.set("spark.sql.shuffle.partitions", "4")
 
+        # Create two datasets
+        df1 = spark.range(100).selectExpr(
+            "id % 5 as warehouse_id",
+            "id % 3 as year_col",
+            "cast(id * 10 as long) as sales"
+        )
+
+        df2 = spark.range(100).selectExpr(
+            "id % 5 as warehouse_id",
+            "id % 3 as year_col",
+            "cast(id * 20 as long) as sales"
+        )
+
+        # Use year_col in groupBy but alias it in the aggregate result
+        agg1 = df1.groupBy("warehouse_id", "year_col") \
+            .agg(f.sum("sales").alias("total")) \
+            .select(
+                f.col("warehouse_id"),
+                f.col("year_col").alias("year"),
+                f.col("total").alias("sales_1")
+            )
+
+        agg2 = df2.groupBy("warehouse_id", "year_col") \
+            .agg(f.sum("sales").alias("total")) \
+            .select(
+                f.col("warehouse_id"),
+                f.col("year_col").alias("year"),
+                f.col("total").alias("sales_2")
+            )
+
+        union_result = agg1.union(agg2)
+
+        # Aggregate over union - groups by different keys than union children
+        final = union_result.groupBy("warehouse_id", "year") \
+            .agg(f.sum("sales_1").alias("combined_sales"))
+
+        return final
+
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it,
+        conf={
+            "spark.sql.adaptive.enabled": "true"
+        }
+    )

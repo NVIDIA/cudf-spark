@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 /*** spark-rapids-shim-json-lines
-{"spark": "400"}
-{"spark": "401"}
+{"spark":["400","420"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
+
 package org.apache.spark.sql.rapids.execution
 
 import com.nvidia.spark.rapids.{DataFromReplacementRule, GpuExec, RapidsConf, RapidsMeta}

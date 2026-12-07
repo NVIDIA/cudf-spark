@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,10 +19,12 @@ package com.nvidia.spark.rapids.fileio.iceberg;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
+import org.apache.iceberg.aws.s3.IcebergS3InputFile;
 import org.apache.iceberg.io.FileIO;
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.OptionalLong;
 
 /**
  * Implementation of {@link RapidsFileIO} using the Iceberg {@link FileIO}.
@@ -36,8 +38,9 @@ public class IcebergFileIO implements RapidsFileIO {
   /**
    * Constructs an IcebergFileIO with the given Iceberg FileIO delegate.
    *
-   * @param delegate the Iceberg FileIO to delegate to. It's the caller's responsibility to ensure
-   *                 that the delegate is closed when no longer used, e.g., iceberg table/catalog close.
+   * @param delegate the Iceberg FileIO to delegate to. It's the caller's responsibility to
+   *                 ensure that the delegate is closed when no longer used, e.g.,
+   *                 iceberg table/catalog close.
    */
   public IcebergFileIO(FileIO delegate) {
     Objects.requireNonNull(delegate, "delegate can't be null");
@@ -47,7 +50,22 @@ public class IcebergFileIO implements RapidsFileIO {
 
   @Override
   public IcebergInputFile newInputFile(String path) throws IOException {
-    return new IcebergInputFile(delegate.newInputFile(path));
+    return IcebergS3InputFile.maybeCreate(delegate.newInputFile(path), delegate);
+  }
+
+  /**
+   * Creates an input file with an exact, positive length.
+   * Use {@link #newInputFile(String)} when the length is unknown.
+   *
+   * @throws IllegalArgumentException if length is zero or negative, before accessing the delegate
+   */
+  @Override
+  public IcebergInputFile newInputFile(String path, long length) throws IOException {
+    if (length <= 0) {
+      throw new IllegalArgumentException("length must be positive");
+    }
+    return IcebergS3InputFile.maybeCreate(
+        delegate.newInputFile(path, length), delegate, OptionalLong.of(length));
   }
 
   @Override

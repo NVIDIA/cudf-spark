@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,7 +20,7 @@ import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 import scala.util.hashing.{MurmurHash3 => ScalaMurmur3Hash}
 
-import ai.rapids.cudf.{OrderByArg, Table}
+import ai.rapids.cudf.{ColumnVector => CudfColumnVector, OrderByArg, Scalar, Table}
 import com.nvidia.spark.TimingUtils
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -28,9 +28,10 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.shims.GpuFileFormatDataWriterShim
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
 import org.apache.hadoop.mapreduce.TaskAttemptContext
 
+import org.apache.spark.TaskOutputFileAlreadyExistException
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.sql.catalyst.InternalRow
@@ -39,8 +40,10 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSet, Cast, Concat, Expression, HiveHash, Literal, Murmur3Hash, NullsFirst, ScalaUDF, UnsafeProjection}
 import org.apache.spark.sql.connector.write.DataWriter
 import org.apache.spark.sql.execution.datasources.{BucketingUtils, PartitioningUtils, WriteTaskResult}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuFileFormatDataWriter._
 import org.apache.spark.sql.rapids.GpuFileFormatWriter.GpuConcurrentOutputWriterSpec
+import org.apache.spark.sql.rapids.shims.FileCommitProtocolShims
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.SerializableConfiguration
@@ -176,10 +179,13 @@ abstract class GpuFileFormatDataWriter(
   }
 
   /** Write an iterator of column batch. */
-  def writeWithIterator(iterator: Iterator[ColumnarBatch]): Unit = {
+  def writeWithIterator(iterator: Iterator[ColumnarBatch]): Unit = try {
     while (iterator.hasNext) {
       write(iterator.next())
     }
+  } catch {
+    case f: FileAlreadyExistsException if SQLConf.get.fastFailFileFormatOutput =>
+      throw new TaskOutputFileAlreadyExistException(f)
   }
 
   /** Writes a columnar batch of records */
@@ -232,7 +238,7 @@ abstract class GpuFileFormatDataWriter(
     }
   }
 
-  override def close(): Unit = {}
+  override def close(): Unit = { /* Writers are closed in releaseResources */ }
 }
 
 /** GPU data writer for empty partitions */
@@ -256,16 +262,14 @@ class GpuSingleDirectoryDataWriter(
   // Initialize currentWriter and statsTrackers
   newOutputWriter()
 
-  @scala.annotation.nowarn(
-    "msg=method newTaskTempFile in class FileCommitProtocol is deprecated"
-  )
   private def newOutputWriter(): Unit = {
     currentWriterStatus.recordsInFile = 0
     val fileCounter = currentWriterStatus.fileCounter
     releaseResources()
 
     val ext = description.outputWriterFactory.getFileExtension(taskAttemptContext)
-    val currentPath = committer.newTaskTempFile(
+    val currentPath = FileCommitProtocolShims.newTaskTempFile(
+      committer,
       taskAttemptContext,
       None,
       f"-c$fileCounter%03d" + ext)
@@ -369,6 +373,14 @@ class GpuDynamicPartitionDataSingleWriter(
   /** Flag saying whether or not the data to be written out is partitioned. */
   protected val isPartitioned: Boolean = description.partitionColumns.nonEmpty
 
+  private val hasFloatingPartition = description.partitionColumns.exists { col =>
+    col.dataType == FloatType || col.dataType == DoubleType
+  }
+
+  // Equal numeric zeros can alternate in the input sort order. When a partition is revisited,
+  // its next file must have a new counter to avoid overwriting an earlier file from this task.
+  private val nextFileCounters = mutable.HashMap.empty[(Option[InternalRow], Option[Int]), Int]
+
   /** Flag saying whether or not the data to be written out is bucketed. */
   protected val isBucketed: Boolean = description.bucketSpec.isDefined
 
@@ -461,6 +473,9 @@ class GpuDynamicPartitionDataSingleWriter(
     }
   }
 
+  private lazy val partitionValuesProjection =
+    UnsafeProjection.create(description.partitionColumns.map(_.dataType).toArray)
+
   protected def genGetPartValuesFunc(keyHostCb: ColumnarBatch): Int => Option[InternalRow] = {
     if (isPartitioned) {
       // Use the existing code to convert each row into a path. It would be nice to do this
@@ -469,7 +484,7 @@ class GpuDynamicPartitionDataSingleWriter(
       import scala.collection.JavaConverters._
       val partCols = description.partitionColumns.indices.map(keyHostCb.column)
       val iter = new ColumnarBatch(partCols.toArray, keyHostCb.numRows()).rowIterator()
-        .asScala.map(_.copy())
+        .asScala.map(row => partitionValuesProjection(row).copy())
       _ => Some(iter.next)
     } else {
       _ => None
@@ -506,6 +521,14 @@ class GpuDynamicPartitionDataSingleWriter(
    * paths and bucket ids to use to write each partition and(or) bucket file.
    */
   private def splitBatchByKeyAndClose(batch: ColumnarBatch): Array[SplitPack] = {
+    if (hasFloatingPartition) {
+      val input = closeOnExcept(batch) { _ =>
+        SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+      }
+      return withRetryNoSplit(input) { scb =>
+        splitFloatingPartitionBatchAndClose(scb.getColumnarBatch())
+      }
+    }
     val (keysCb, dataCb) = withResource(batch) { _ =>
       closeOnExcept(getDataColumnsAsBatch(batch)) { data =>
         (getKeysBatch(batch), data)
@@ -557,6 +580,115 @@ class GpuDynamicPartitionDataSingleWriter(
     }
   }
 
+  private def splitFloatingPartitionBatchAndClose(batch: ColumnarBatch): Array[SplitPack] = {
+    if (batch.numRows() == 0) {
+      return withResource(batch)(_ => Array.empty[SplitPack])
+    }
+    val dataTypes = description.dataColumns.map(_.dataType).toArray
+    val keyTypes = description.partitionColumns.map(_.dataType).toArray ++
+      (if (isBucketed) Array[DataType](IntegerType) else Array.empty[DataType])
+    val combined = withResource(batch) { _ =>
+      withResource(getKeysBatch(batch)) { keys =>
+        withResource(GpuFloatingPointKeyUtils.encode(keys, orderPreserving = true)) { encoded =>
+          withResource(getDataColumnsAsBatch(batch)) { data =>
+            GpuColumnVector.combineColumns(encoded, data)
+          }
+        }
+      }
+    }
+    val ordered = withResource(combined) { _ =>
+      withResource(GpuColumnVector.from(combined)) { table =>
+        orderFloatingPartitionTable(table, keyTypes)
+      }
+    }
+    withResource(ordered) { sorted =>
+      buildFloatingSplitPacks(sorted, keyTypes, dataTypes)
+    }
+  }
+
+  private def orderFloatingPartitionTable(table: Table, keyTypes: Array[DataType]): Table = {
+    // Spark considers signed zeros equal, including before secondary partition/bucket keys.
+    // Only batches containing negative zero need their input ordering refined.
+    val needsSort = keyTypes.indices.exists { i =>
+      keyTypes(i) match {
+        case FloatType => withResource(Scalar.fromInt(-1))(table.getColumn(i).contains)
+        case DoubleType => withResource(Scalar.fromLong(-1L))(table.getColumn(i).contains)
+        case _ => false
+      }
+    }
+    if (needsSort) {
+      // Preserve upstream ordering within each partition/bucket, including bucket sort keys.
+      val columns = (0 until table.getNumberOfColumns).map(table.getColumn)
+      val ordering = keyTypes.indices.map(OrderByArg.asc(_, nullsSmallest)) :+
+        OrderByArg.asc(columns.size)
+      withResource(Scalar.fromInt(0)) { zero =>
+        withResource(CudfColumnVector.sequence(zero, table.getRowCount.toInt)) { rowIds =>
+          withResource(new Table((columns :+ rowIds): _*)) { indexed =>
+            withResource(indexed.orderBy(ordering: _*)) { sorted =>
+              new Table(columns.indices.map(sorted.getColumn): _*)
+            }
+          }
+        }
+      }
+    } else {
+      new Table((0 until table.getNumberOfColumns).map(table.getColumn): _*)
+    }
+  }
+
+  private def buildFloatingSplitPacks(
+      sorted: Table,
+      keyTypes: Array[DataType],
+      dataTypes: Array[DataType]): Array[SplitPack] = {
+    val (splitIds, hostBatch) =
+      withResource(new Table(keyTypes.indices.map(sorted.getColumn): _*)) { keys =>
+        withResource(distinctAndSort(keys)) { distinct =>
+          val ids = splitIndexes(keys, distinct)
+          val host = withResource(
+              GpuFloatingPointKeyUtils.decode(distinct, keyTypes, orderPreserving = true)) {
+            decoded =>
+              withResource(GpuColumnVector.from(decoded)) { decodedTable =>
+                copyToHostAsBatch(decodedTable, keyTypes)
+              }
+          }
+          (ids, host)
+        }
+      }
+    withResource(hostBatch) { host =>
+      val getPart = genGetPartValuesFunc(host)
+      val getBucket = genGetBucketIdFunc(host)
+      if (dataTypes.isEmpty) {
+        (0 until host.numRows()).safeMap { i =>
+          val part = getPart(i)
+          val bucket = getBucket(i)
+          val rows = splitIds(i) - (if (i == 0) 0 else splitIds(i - 1))
+          val data = new ColumnarBatch(
+            Array.empty[org.apache.spark.sql.vectorized.ColumnVector], rows)
+          closeOnExcept(data) { _ =>
+            SplitPack(SpillableColumnarBatch(data,
+              SpillPriorities.ACTIVE_BATCHING_PRIORITY), part, bucket)
+          }
+        }.toArray
+      } else {
+        val dataColumns = (keyTypes.length until sorted.getNumberOfColumns)
+          .map(sorted.getColumn)
+        withResource(new Table(dataColumns: _*)) { data =>
+          withResource(data.contiguousSplit(splitIds: _*)) { splits =>
+            (0 until host.numRows()).safeMap { i =>
+              val split = splits(i)
+              splits(i) = null
+              closeOnExcept(split) { _ =>
+                val part = getPart(i)
+                val bucket = getBucket(i)
+                SplitPack(SpillableColumnarBatch(split, dataTypes,
+                  SpillPriorities.ACTIVE_BATCHING_PRIORITY), part, bucket)
+              }
+            }.toArray
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Create a new writer according to the given writer id, and update the given
    * writer status. It also closes the old writer in the writer status by default.
@@ -591,9 +723,6 @@ class GpuDynamicPartitionDataSingleWriter(
    *                    currently does not support `bucketId`, it's always None
    * @param fileCounter integer indicating the number of files to be written to `partDir`
    */
-  @scala.annotation.nowarn(
-    "msg=method newTaskTempFile.* in class FileCommitProtocol is deprecated"
-  )
   def newWriter(partValues: Option[InternalRow], bucketId: Option[Int],
       fileCounter: Int): ColumnarOutputWriter = {
     val partDir = partValues.map(getPartitionPath(_))
@@ -610,9 +739,10 @@ class GpuDynamicPartitionDataSingleWriter(
     }
 
     val currentPath = if (customPath.isDefined) {
-      committer.newTaskTempFileAbsPath(taskAttemptContext, customPath.get, ext)
+      FileCommitProtocolShims.newTaskTempFileAbsPath(
+        committer, taskAttemptContext, customPath.get, ext)
     } else {
-      committer.newTaskTempFile(taskAttemptContext, partDir, ext)
+      FileCommitProtocolShims.newTaskTempFile(committer, taskAttemptContext, partDir, ext)
     }
 
     val debugOutputPath = debugOutputBasePath.map { base =>
@@ -670,7 +800,9 @@ class GpuDynamicPartitionDataSingleWriter(
    *
    * @param curWriterId the current writer index
    */
-  protected def preUpdateCurrentWriterStatus(curWriterId: WriterIndex): Unit ={}
+  protected def preUpdateCurrentWriterStatus(curWriterId: WriterIndex): Unit = {
+    // Default no-op; overridden by writers that flush before switching status.
+  }
 
   override def write(batch: ColumnarBatch): Unit = {
     // The input batch that is entirely sorted, so split it up by partitions and (or)
@@ -680,6 +812,10 @@ class GpuDynamicPartitionDataSingleWriter(
         val hasDiffPart = partVals != currentWriterId.partitionValues
         val hasDiffBucket = bucketId != currentWriterId.bucketId
         if (hasDiffPart || hasDiffBucket) {
+          if (hasFloatingPartition && currentWriterStatus.writer != null) {
+            nextFileCounters((currentWriterId.partitionValues, currentWriterId.bucketId)) =
+              currentWriterStatus.fileCounter + 1
+          }
           preUpdateCurrentWriterStatus(currentWriterId)
           if (hasDiffPart) {
             currentWriterId.partitionValues = partVals
@@ -688,7 +824,11 @@ class GpuDynamicPartitionDataSingleWriter(
           if (hasDiffBucket) {
             currentWriterId.bucketId = bucketId
           }
-          currentWriterStatus.fileCounter = 0
+          currentWriterStatus.fileCounter = if (hasFloatingPartition) {
+            nextFileCounters.getOrElse((partVals, bucketId), 0)
+          } else {
+            0
+          }
           setupCurrentWriter(currentWriterId, currentWriterStatus)
         }
         splitPacks(i) = null
@@ -842,8 +982,9 @@ class GpuDynamicPartitionDataConcurrentWriter(
     // Write the cached batches
     val writeFunc: (WriterIndex, WriterStatusWithBatches) => Unit =
       if (pendingBatches.nonEmpty) {
-        // Flush all the caches before going into sorted sequential write
-        writeOneCacheAndClose
+        // Flush all non-empty caches before going into sorted sequential write. Some writers may
+        // have been flushed previously, but are kept open for possible reuse during fallback.
+        writeOneCacheIfNeededAndClose
       } else {
         // Still the concurrent write, so write out only partitions that size > threshold.
         (wi, ws) =>
@@ -853,6 +994,13 @@ class GpuDynamicPartitionDataConcurrentWriter(
       }
     concurrentWriters.foreach { case (writerIdx, writerStatus) =>
       writeFunc(writerIdx, writerStatus)
+    }
+  }
+
+  private def writeOneCacheIfNeededAndClose(writerId: WriterIndex,
+      status: WriterStatusWithBatches): Unit = {
+    if (status.tableCaches.nonEmpty) {
+      writeOneCacheAndClose(writerId, status)
     }
   }
 
@@ -867,36 +1015,51 @@ class GpuDynamicPartitionDataConcurrentWriter(
   }
 
   private def splitBatchToCacheAndClose(batch: ColumnarBatch): Unit = {
-    // Split batch to groups by sort columns, [partition and(or) bucket id column].
-    val (keysAndGroups, keyTypes) = withResource(batch) { _ =>
-      val (opBatch, keyTypes) = withResource(getKeysBatch(batch)) { keysBatch =>
-        val combinedCb = GpuColumnVector.combineColumns(keysBatch, batch)
-        (combinedCb, GpuColumnVector.extractTypes(keysBatch))
-      }
-      withResource(opBatch) { _ =>
-        withResource(GpuColumnVector.from(opBatch)) { opTable =>
-          (opTable.groupBy(keyTypes.indices: _*).contiguousSplitGroupsAndGenUniqKeys(),
-            keyTypes)
-        }
-      }
+    val input = closeOnExcept(batch) { _ =>
+      SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
     }
-    // Copy keys table to host and make group batches spillable
-    val (keyHostCb, groups) = withResource(keysAndGroups) { _ =>
-      // groups number should equal to uniq keys number
-      assert(keysAndGroups.getGroups.length == keysAndGroups.getUniqKeyTable.getRowCount)
-      closeOnExcept(copyToHostAsBatch(keysAndGroups.getUniqKeyTable, keyTypes)) { keyHostCb =>
-        keysAndGroups.closeUniqKeyTable()
-        val allTypes = description.allColumns.map(_.dataType).toArray
-        val allColsIds = allTypes.indices.map(_ + keyTypes.length)
-        val gps = keysAndGroups.getGroups.safeMap { gp =>
-          withResource(gp.getTable) { gpTable =>
-            withResource(new Table(allColsIds.map(gpTable.getColumn): _*)) { allTable =>
-              SpillableColumnarBatch(GpuColumnVector.from(allTable, allTypes),
-                SpillPriorities.ACTIVE_BATCHING_PRIORITY)
-            }
+    // Finish retryable GPU work before opening writers or updating their caches.
+    val (keyHostCb, groups) = withRetryNoSplit(input) { scb =>
+      // Split batch to groups by sort columns, [partition and(or) bucket id column].
+      val (keysAndGroups, keyTypes) = withResource(scb.getColumnarBatch()) { batch =>
+        val (opBatch, keyTypes) = withResource(getKeysBatch(batch)) { keysBatch =>
+          val combinedCb = withResource(GpuFloatingPointKeyUtils.encode(keysBatch)) { encoded =>
+            GpuColumnVector.combineColumns(encoded, batch)
+          }
+          (combinedCb, GpuColumnVector.extractTypes(keysBatch))
+        }
+        withResource(opBatch) { _ =>
+          withResource(GpuColumnVector.from(opBatch)) { opTable =>
+            (opTable.groupBy(keyTypes.indices: _*).contiguousSplitGroupsAndGenUniqKeys(),
+              keyTypes)
           }
         }
-        (keyHostCb, gps)
+      }
+      // Copy keys table to host and make group batches spillable
+      withResource(keysAndGroups) { _ =>
+        // groups number should equal to uniq keys number
+        assert(keysAndGroups.getGroups.length == keysAndGroups.getUniqKeyTable.getRowCount)
+        val keyHost = withResource(GpuFloatingPointKeyUtils.decode(
+            keysAndGroups.getUniqKeyTable, keyTypes)) { decoded =>
+          withResource(GpuColumnVector.from(decoded)) { table =>
+            copyToHostAsBatch(table, keyTypes)
+          }
+        }
+        closeOnExcept(keyHost) { keyHostCb =>
+          keysAndGroups.closeUniqKeyTable()
+          val allTypes = description.allColumns.map(_.dataType).toArray
+          val allColsIds = allTypes.indices.map(_ + keyTypes.length)
+          val gps = keysAndGroups.getGroups.safeMap { gp =>
+            withResource(gp.getTable) { gpTable =>
+              withResource(new Table(allColsIds.map(gpTable.getColumn): _*)) { allTable =>
+                closeOnExcept(GpuColumnVector.from(allTable, allTypes)) { batch =>
+                  SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+                }
+              }
+            }
+          }
+          (keyHostCb, gps)
+        }
       }
     }
     // Cache the result to either the map or the pending queue.

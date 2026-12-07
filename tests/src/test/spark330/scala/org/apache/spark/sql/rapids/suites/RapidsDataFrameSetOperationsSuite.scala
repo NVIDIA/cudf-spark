@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "330"}
+{"spark":["330"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
@@ -34,7 +34,7 @@ class RapidsDataFrameSetOperationsSuite
   import testImplicits._
 
   testRapids(
-      "SPARK-37371: GPU UnionExec should support columnar if all children support columnar") {
+      "SPARK-37371: UnionExec should support columnar if all children support columnar") {
     def checkGpuPlanExists(
         plan: SparkPlan,
         targetPlan: (SparkPlan) => Boolean): Unit = {

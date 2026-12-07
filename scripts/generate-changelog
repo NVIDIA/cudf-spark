@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 
-# Copyright (c) 2020-2025, NVIDIA CORPORATION.
+# Copyright (c) 2020-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -22,8 +22,8 @@ and issues that include the labels `bug`, `feature request`, `SQL`, `performance
 minus any issues with the labels `wontfix`, `invalid` or `duplicate`.
 
 For each project there should be an issue subsection for,
-Features: all issues with label `feature request` + `SQL`
-Performance: all issues with label `performance` + `shuffle`
+Features: all issues with label `feature request` + `SQL` + `shuffle`
+Performance: all issues with label `performance`
 Bugs fixed: all issues with label `bug`
 
 To deduplicate section, the priority should be `Bugs fixed > Performance > Features`
@@ -58,6 +58,7 @@ import sys
 import subprocess
 from argparse import ArgumentParser
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from dateutil.relativedelta import relativedelta
 
@@ -76,8 +77,8 @@ PRS = 'PRs'
 # Labels
 LABEL_WONTFIX, LABEL_INVALID, LABEL_DUPLICATE = 'wontfix', 'invalid', 'duplicate'
 LABEL_BUG = 'bug'
-LABEL_PERFORMANCE, LABEL_SHUFFLE = 'performance', 'shuffle'
-LABEL_FEATURE, LABEL_SQL = 'feature request', 'SQL'
+LABEL_PERFORMANCE = 'performance'
+LABEL_FEATURE, LABEL_SQL, LABEL_SHUFFLE = 'feature request', 'SQL', 'shuffle'
 # The release version from which the release branch changes (e.g., branch-YY.MM --> release/YY.MM)
 FROM_RELEASE = '25.12'
 # Queries
@@ -156,6 +157,7 @@ query ($sha: String!) {
   repository(name: "spark-rapids", owner: "NVIDIA") {
     commit: object(expression: $sha) {
       ... on Commit {
+        abbreviatedOid
         associatedPullRequests(first: 10) {
           edges {
             node {
@@ -223,11 +225,10 @@ def get_commits(releases: set):
         else:
             from_branch = f"origin/release/{from_rel}"
 
-        # Get all the commit hashes, excluding those commits whose title contains '[bot]'
+        # Get all commit hashes. Automated PRs are filtered using the actual PR title later.
         git_log_args = [
             "git", "--no-pager", "log",
-            f"{from_branch}..{to_branch}", "--pretty=format:%h",
-            "--grep=[bot]", "-F", "--invert-grep"
+            f"{from_branch}..{to_branch}", "--pretty=format:%h"
         ]
 
         # Use check=True to raise exception if git fails, making errors explicit
@@ -244,16 +245,21 @@ def get_commits(releases: set):
 def get_pr_via_commits(ver_commits: set, token: str):
     pr_list = []
     for version, commits in ver_commits.items():
-        for sha in commits:
-            res = post(query=query_pr_by_commit, token=token, variable={'sha': sha})
+        # Fetch the PRs for each commit in parallel, yields results in the input order
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            pr_iterators = ex.map(lambda sha: post(query=query_pr_by_commit, token=token, variable={'sha': sha}), commits)
+        for res in pr_iterators:
+            commit = ''
             try:
-                pr_item = res.json()['data']['repository']['commit']['associatedPullRequests']['edges'][0]['node']
+                data = res.json()
+                commit = data['data']['repository']['commit']['abbreviatedOid']
+                pr_item = data['data']['repository']['commit']['associatedPullRequests']['edges'][0]['node']
                 pr_item['ver'] = version
                 # Handle the case of multiple commits being associated with the same PR
                 if pr_item not in pr_list and pr_item['mergedAt'] is not None:
                     pr_list.append(pr_item)
             except Exception as e:
-                print(f"Exception: {e}, commit sha '{sha}' does not have the associated Pull Request")
+                print(f"Exception: {e}, commit sha '{commit}' does not have the associated Pull Request")
                 continue
     return pr_list
 
@@ -390,9 +396,9 @@ def rules(labels: set):
         return INVALID
     if LABEL_BUG in labels:
         return BUGS_FIXED
-    if LABEL_PERFORMANCE in labels or LABEL_SHUFFLE in labels:
+    if LABEL_PERFORMANCE in labels:
         return PERFORMANCE
-    if LABEL_FEATURE in labels or LABEL_SQL in labels:
+    if LABEL_FEATURE in labels or LABEL_SQL in labels or LABEL_SHUFFLE in labels:
         return FEATURES
     return INVALID
 

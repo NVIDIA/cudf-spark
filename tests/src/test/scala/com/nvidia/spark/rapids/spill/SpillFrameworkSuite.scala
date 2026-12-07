@@ -17,168 +17,19 @@
 package com.nvidia.spark.rapids.spill
 
 import java.io.File
-import java.math.RoundingMode
+import java.nio.channels.InterruptibleChannel
 
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf._
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.format.CodecType
-import org.mockito.Mockito.when
 import org.scalatest.BeforeAndAfterAll
-import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.rapids.RapidsDiskBlockManager
-import org.apache.spark.sql.types._
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.types.DataType
 
-class SpillFrameworkSuite
-  extends FunSuiteWithTempDir
-    with MockitoSugar
-    with BeforeAndAfterAll {
-
-  override def beforeEach(): Unit = {
-    super.beforeEach()
-    val sc = new SparkConf
-    sc.set(RapidsConf.HOST_SPILL_STORAGE_SIZE.key, "1024")
-    sc.set(RapidsConf.OFF_HEAP_LIMIT_ENABLED.key, "false")
-    SpillFramework.initialize(new RapidsConf(sc))
-  }
-
-  override def afterEach(): Unit = {
-    super.afterEach()
-    SpillFramework.shutdown()
-  }
-
-  private def buildContiguousTable(): (ContiguousTable, Array[DataType]) = {
-    val (tbl, dataTypes) = buildTable()
-    withResource(tbl) { _ =>
-      (tbl.contiguousSplit()(0), dataTypes)
-    }
-  }
-
-  private def buildTableOfLongs(numRows: Int): (ContiguousTable, Array[DataType])= {
-    val vals = (0 until numRows).map(_.toLong)
-    withResource(HostColumnVector.fromLongs(vals: _*)) { hcv =>
-      withResource(hcv.copyToDevice()) { cv =>
-        withResource(new Table(cv)) { table =>
-          (table.contiguousSplit()(0), Array[DataType](LongType))
-        }
-      }
-    }
-  }
-
-  private def buildNonContiguousTableOfLongs(
-      numRows: Int): (Table, Array[DataType])= {
-    val vals = (0 until numRows).map(_.toLong)
-    withResource(HostColumnVector.fromLongs(vals: _*)) { hcv =>
-      withResource(hcv.copyToDevice()) { cv =>
-        (new Table(cv), Array[DataType](LongType))
-      }
-    }
-  }
-
-  private def buildTable(): (Table, Array[DataType]) = {
-    val tbl = new Table.TestBuilder()
-      .column(5, null.asInstanceOf[java.lang.Integer], 3, 1)
-      .column("five", "two", null, null)
-      .column(5.0, 2.0, 3.0, 1.0)
-      .decimal64Column(-5, RoundingMode.UNNECESSARY, 0, null, -1.4, 10.123)
-      .build()
-    val types: Array[DataType] =
-      Seq(IntegerType, StringType, DoubleType, DecimalType(10, 5)).toArray
-    (tbl, types)
-  }
-
-  private def buildTableWithDuplicate(): (Table, Array[DataType]) = {
-    withResource(ColumnVector.fromInts(5, null.asInstanceOf[java.lang.Integer], 3, 1)) { intCol =>
-      withResource(ColumnVector.fromStrings("five", "two", null, null)) { stringCol =>
-        withResource(ColumnVector.fromDoubles(5.0, 2.0, 3.0, 1.0)) { doubleCol =>
-          // add intCol twice
-          (new Table(intCol, intCol, stringCol, doubleCol),
-            Array(IntegerType, IntegerType, StringType, DoubleType))
-        }
-      }
-    }
-  }
-
-  private def buildEmptyTable(): (Table, Array[DataType]) = {
-    val (tbl, types) = buildTable()
-    val emptyTbl = withResource(tbl) { _ =>
-      withResource(ColumnVector.fromBooleans(false, false, false, false)) { mask =>
-        tbl.filter(mask) // filter all out
-      }
-    }
-    (emptyTbl, types)
-  }
-
-  private def testBufferFileDeletion(canShareDiskPaths: Boolean): Unit = {
-    val (_, handle, _) = addContiguousTableToFramework()
-    var path: File = null
-    withResource(handle) { _ =>
-      SpillFramework.stores.deviceStore.spill(handle.approxSizeInBytes)
-      SpillFramework.stores.hostStore.spill(handle.approxSizeInBytes)
-      assert(handle.host.isDefined)
-      assert(handle.host.map(_.disk.isDefined).get)
-      path = SpillFramework.stores.diskStore.getFile(handle.host.flatMap(_.disk).get.blockId)
-      assert(path.exists)
-    }
-    assert(!path.exists)
-  }
-
-  private def addContiguousTableToFramework(): (
-    Long, SpillableColumnarBatchFromBufferHandle, Array[DataType]) = {
-    val (ct, dataTypes) = buildContiguousTable()
-    val bufferSize = ct.getBuffer.getLength
-    val handle = SpillableColumnarBatchFromBufferHandle(ct, dataTypes)
-    (bufferSize, handle, dataTypes)
-  }
-
-  private def addTableToFramework(): (SpillableColumnarBatchHandle, Array[DataType]) = {
-    // store takes ownership of the table
-    val (tbl, dataTypes) = buildTable()
-    val cb = withResource(tbl) { _ => GpuColumnVector.from(tbl, dataTypes) }
-    val handle = SpillableColumnarBatchHandle(cb)
-    (handle, dataTypes)
-  }
-
-  private def addZeroRowsTableToFramework(): (SpillableColumnarBatchHandle, Array[DataType]) = {
-    val (table, dataTypes) = buildEmptyTable()
-    val cb = withResource(table) { _ => GpuColumnVector.from(table, dataTypes) }
-    val handle = SpillableColumnarBatchHandle(cb)
-    (handle, dataTypes)
-  }
-
-  private def buildHostBatch(): (ColumnarBatch, Array[DataType]) = {
-    val (ct, dataTypes) = buildContiguousTable()
-    val hostCols = withResource(ct) { _ =>
-      withResource(ct.getTable) { tbl =>
-        (0 until tbl.getNumberOfColumns)
-          .map(c => tbl.getColumn(c).copyToHost())
-      }
-    }.toArray
-    (new ColumnarBatch(
-      hostCols.zip(dataTypes).map { case (hostCol, dataType) =>
-        new RapidsHostColumnVector(dataType, hostCol)
-      }, hostCols.head.getRowCount.toInt), dataTypes)
-  }
-
-  private def buildHostBatchWithDuplicate(): (ColumnarBatch, Array[DataType]) = {
-    val (ct, dataTypes) = buildContiguousTable()
-    val hostCols = withResource(ct) { _ =>
-      withResource(ct.getTable) { tbl =>
-        (0 until tbl.getNumberOfColumns)
-          .map(c => tbl.getColumn(c).copyToHost())
-      }
-    }.toArray
-    hostCols.foreach(_.incRefCount())
-    (new ColumnarBatch(
-      (hostCols ++ hostCols).zip(dataTypes ++ dataTypes).map { case (hostCol, dataType) =>
-        new RapidsHostColumnVector(dataType, hostCol)
-      }, hostCols.head.getRowCount.toInt), dataTypes)
-  }
+class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
 
   test("add table registers with device store") {
     val (ct, dataTypes) = buildContiguousTable()
@@ -295,52 +146,6 @@ class SpillFrameworkSuite
     }
   }
 
-  private def buildContiguousTable(start: Int, numRows: Int): ContiguousTable = {
-    val vals = (0 until numRows).map(_.toLong + start)
-    withResource(HostColumnVector.fromLongs(vals: _*)) { hcv =>
-      withResource(hcv.copyToDevice()) { cv =>
-        withResource(HostColumnVector.decimalFromLongs(-3, vals: _*)) { decHcv =>
-          withResource(decHcv.copyToDevice()) { decCv =>
-            withResource(new Table(cv, decCv)) { table =>
-              table.contiguousSplit()(0)
-            }
-          }
-        }
-      }
-    }
-  }
-
-  private def buildCompressedBatch(start: Int, numRows: Int): ColumnarBatch = {
-    val codec = TableCompressionCodec.getCodec(
-      CodecType.NVCOMP_LZ4, TableCompressionCodec.makeCodecConfig(new RapidsConf(new SparkConf)))
-    withResource(codec.createBatchCompressor(0, Cuda.DEFAULT_STREAM)) { compressor =>
-      compressor.addTableToCompress(buildContiguousTable(start, numRows))
-      withResource(compressor.finish()) { compressed =>
-        GpuCompressedColumnVector.from(compressed.head)
-      }
-    }
-  }
-
-  private def decompressBatch(cb: ColumnarBatch): ColumnarBatch = {
-    val schema = new StructType().add("i", LongType)
-      .add("j", DecimalType(ai.rapids.cudf.DType.DECIMAL64_MAX_PRECISION, 3))
-    val sparkTypes = GpuColumnVector.extractTypes(schema)
-    val codec = TableCompressionCodec.getCodec(
-      CodecType.NVCOMP_LZ4, TableCompressionCodec.makeCodecConfig(new RapidsConf(new SparkConf)))
-    withResource(codec.createBatchDecompressor(0, Cuda.DEFAULT_STREAM)) { decompressor =>
-      val gcv = cb.column(0).asInstanceOf[GpuCompressedColumnVector]
-      // we need to incRefCount since the decompressor closes its inputs
-      gcv.getTableBuffer.incRefCount()
-      decompressor.addBufferToDecompress(gcv.getTableBuffer, gcv.getTableMeta.bufferMeta())
-      withResource(decompressor.finishAsync()) { decompressed =>
-        MetaUtils.getBatchFromMeta(
-          decompressed.head,
-          MetaUtils.dropCodecs(gcv.getTableMeta),
-          sparkTypes)
-      }
-    }
-  }
-
   test("a compressed batch can be added and recovered") {
     val ct = buildCompressedBatch(0, 1000)
     withResource(SpillableCompressedColumnarBatchHandle(ct)) { handle =>
@@ -393,6 +198,32 @@ class SpillFrameworkSuite
         }
       }
     }
+  }
+
+  test("a materialized compressed SpillableColumnarBatch closes once per reference") {
+    // GpuCompressionAwareCoalesceIterator.concatBatches materializes a compressed input and
+    // closes it
+    val batch = buildCompressedBatch(0, 1000)
+    val buffer = batch.column(0).asInstanceOf[GpuCompressedColumnVector].getTableBuffer
+    val spillable = SpillableColumnarBatch(batch, -1)
+    val materialized = spillable.getColumnarBatch()
+    val afterMaterialize = buffer.getRefCount
+    materialized.close()
+    val afterConsumerClose = buffer.getRefCount
+    spillable.close()
+    assertResult((2, 1, 0), "(references after materialize, after the consumer's close, after " +
+      "the spillable's close)")((afterMaterialize, afterConsumerClose, buffer.getRefCount))
+  }
+
+  test("spilling a compressed batch handle releases its device buffer") {
+    val batch = buildCompressedBatch(0, 1000)
+    val buffer = batch.column(0).asInstanceOf[GpuCompressedColumnVector].getTableBuffer
+    val (spilled, afterSpill) =
+      withResource(SpillableCompressedColumnarBatchHandle(batch)) { handle =>
+        (SpillFramework.stores.deviceStore.spill(handle.approxSizeInBytes), buffer.getRefCount)
+      }
+    assert(spilled > 0)
+    assertResult(0)(afterSpill)
   }
 
 
@@ -538,6 +369,85 @@ class SpillFrameworkSuite
       assertResult(0)(hmb.getRefCount)
       withResource(spillableBuffer.getHostBuffer()) { memoryBuffer =>
         assertResult(memoryBuffer.getLength)(hmb.getLength)
+      }
+    }
+  }
+
+  test("host originated: materializeInto copies into a caller buffer at an offset") {
+    val len = 1L * 1024
+    val hmb = HostMemoryBuffer.allocate(len)
+    (0L until len).foreach(i => hmb.setByte(i, (i % 127).toByte))
+    val spillableBuffer = SpillableHostBuffer(hmb, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    withResource(spillableBuffer) { _ =>
+      val offset = 64L
+      withResource(HostMemoryBuffer.allocate(offset + len)) { dst =>
+        // poison the whole destination so a short or misplaced copy is visible
+        (0L until dst.getLength).foreach(i => dst.setByte(i, 0xFF.toByte))
+        spillableBuffer.materializeInto(dst, offset)
+        // bytes before the offset are untouched
+        (0L until offset).foreach { i =>
+          assertResult(0xFF.toByte)(dst.getByte(i))
+        }
+        // and the payload landed starting exactly at the offset
+        (0L until len).foreach { i =>
+          assertResult((i % 127).toByte)(dst.getByte(offset + i))
+        }
+      }
+    }
+    assertResult(0)(hmb.getRefCount)
+  }
+
+  test("host originated: materializeInto copies after spill to disk") {
+    val len = 1L * 1024
+    val hmb = HostMemoryBuffer.allocate(len)
+    (0L until len).foreach(i => hmb.setByte(i, (i % 127).toByte))
+    val spillableBuffer = SpillableHostBuffer(hmb, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    // force the handle onto disk, so materializeInto takes the slice/read path
+    SpillFramework.stores.hostStore.spill(len)
+    withResource(spillableBuffer) { _ =>
+      assertResult(0)(hmb.getRefCount)
+      val offset = 32L
+      withResource(HostMemoryBuffer.allocate(offset + len)) { dst =>
+        (0L until dst.getLength).foreach(i => dst.setByte(i, 0xFF.toByte))
+        spillableBuffer.materializeInto(dst, offset)
+        (0L until offset).foreach { i =>
+          assertResult(0xFF.toByte)(dst.getByte(i))
+        }
+        (0L until len).foreach { i =>
+          assertResult((i % 127).toByte)(dst.getByte(offset + i))
+        }
+      }
+    }
+  }
+
+  test("host originated: materializeInto packs several handles back to back") {
+    // this is the shape KudoGpuTableOperator.concat relies on: one destination
+    // buffer, each handle written at a running offset, no per-handle allocation
+    val len = 256L
+    val handles = (0 until 3).map { h =>
+      val hmb = HostMemoryBuffer.allocate(len)
+      (0L until len).foreach(i => hmb.setByte(i, (h * 10 + (i % 7)).toByte))
+      SpillableHostBuffer(hmb, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    }
+    // spill the middle one so the run mixes host-resident and disk-backed handles
+    SpillFramework.stores.hostStore.spill(len)
+    withResource(handles.head) { _ =>
+      withResource(handles(1)) { _ =>
+        withResource(handles(2)) { _ =>
+          withResource(HostMemoryBuffer.allocate(len * handles.length)) { dst =>
+            var offset = 0L
+            handles.foreach { h =>
+              h.materializeInto(dst, offset)
+              offset += len
+            }
+            assertResult(len * handles.length)(offset)
+            handles.indices.foreach { h =>
+              (0L until len).foreach { i =>
+                assertResult((h * 10 + (i % 7)).toByte)(dst.getByte(h * len + i))
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -752,10 +662,6 @@ class SpillFrameworkSuite
     }
   }
 
-  // -1 disables the host store limit
-  val hostSpillStorageSizes = Seq("-1", "1MB", "16MB")
-  val spillToDiskBounceBuffers = Seq("128KB", "2MB", "128MB")
-  val chunkedPackBounceBuffers = Seq("1MB", "8MB", "128MB")
   hostSpillStorageSizes.foreach { hostSpillStorageSize =>
     spillToDiskBounceBuffers.foreach { spillToDiskBounceBufferSize =>
       chunkedPackBounceBuffers.foreach { chunkedPackBounceBufferSize =>
@@ -842,126 +748,38 @@ class SpillFrameworkSuite
     }
   }
 
-  test("Compression on with or without encryption for spill block using single batch") {
-    Seq("true", "false").foreach { encryptionEnabled =>
-      val conf = new SparkConf()
-      conf.set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled)
-      conf.set("spark.io.compression.codec", "zstd")
-      conf.set("spark.shuffle.spill.compress", "true")
-      conf.set("spark.shuffle.compress", "true")
-      readWriteTestWithBatches(conf, false)
+  for {
+    compressionEnabled <- Seq(false, true)
+    encryptionEnabled <- Seq(false, true)
+    numBatches <- Seq(1, 2)
+  } {
+    test(s"disk spill with compression=$compressionEnabled encryption=$encryptionEnabled " +
+        s"batches=$numBatches") {
+      val conf = new SparkConf(false)
+        .set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled.toString)
+        .set("spark.io.compression.codec", "zstd")
+        .set("spark.shuffle.spill.compress", compressionEnabled.toString)
+      readWriteTestWithBatches(conf, numBatches)
     }
   }
 
-  test("Compression off with or without encryption for spill block using single batch") {
-    Seq("true", "false").foreach { encryptionEnabled =>
-      val conf = new SparkConf()
-      conf.set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled)
-      conf.set("spark.shuffle.spill.compress", "false")
-      conf.set("spark.shuffle.compress", "false")
-      readWriteTestWithBatches(conf, false)
+  test("disk spill uses the configured compression codec") {
+    val conf = new SparkConf(false)
+      .set("spark.shuffle.spill.compress", "true")
+      .set("spark.io.compression.codec", "nonexistent.spill.CompressionCodec")
+    val error = intercept[IllegalArgumentException] {
+      readWriteTestWithBatches(conf, 1)
     }
+    assert(error.getMessage.contains("nonexistent.spill.CompressionCodec"))
   }
 
-  test("Compression on with or without encryption for spill block using multiple batches") {
-    Seq("true", "false").foreach { encryptionEnabled =>
-      val conf = new SparkConf()
-      conf.set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled)
-      conf.set("spark.io.compression.codec", "zstd")
-      conf.set("spark.shuffle.spill.compress", "true")
-      conf.set("spark.shuffle.compress", "true")
-      readWriteTestWithBatches(conf, false)
+  test("disk spill uses the configured encryption setting") {
+    val conf = new SparkConf(false)
+      .set(RapidsConf.TEST_IO_ENCRYPTION.key, "invalid")
+    val error = intercept[IllegalArgumentException] {
+      readWriteTestWithBatches(conf, 1)
     }
-  }
-
-  test("Compression off with or without encryption for spill block using multiple batches") {
-    Seq("true", "false").foreach { encryptionEnabled =>
-      val conf = new SparkConf()
-      conf.set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled)
-      conf.set("spark.shuffle.spill.compress", "false")
-      conf.set("spark.shuffle.compress", "false")
-      readWriteTestWithBatches(conf, false)
-    }
-  }
-
-  // ===== Tests for shuffle block =====
-
-  test("Compression on with or without encryption for shuffle block using single batch") {
-    Seq("true", "false").foreach { encryptionEnabled =>
-      val conf = new SparkConf()
-      conf.set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled)
-      conf.set("spark.io.compression.codec", "zstd")
-      conf.set("spark.shuffle.spill.compress", "true")
-      conf.set("spark.shuffle.compress", "true")
-      readWriteTestWithBatches(conf, true)
-    }
-  }
-
-  test("Compression off with or without encryption for shuffle block using single batch") {
-    Seq("true", "false").foreach { encryptionEnabled =>
-      val conf = new SparkConf()
-      conf.set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled)
-      conf.set("spark.shuffle.spill.compress", "false")
-      conf.set("spark.shuffle.compress", "false")
-      readWriteTestWithBatches(conf, true)
-    }
-  }
-
-  test("Compression on with or without encryption for shuffle block using multiple batches") {
-    Seq("true", "false").foreach { encryptionEnabled =>
-      val conf = new SparkConf()
-      conf.set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled)
-      conf.set("spark.io.compression.codec", "zstd")
-      conf.set("spark.shuffle.spill.compress", "true")
-      conf.set("spark.shuffle.compress", "true")
-      readWriteTestWithBatches(conf, true, true)
-    }
-  }
-
-  test("Compression off with or without encryption for shuffle block using multiple batches") {
-    Seq("true", "false").foreach { encryptionEnabled =>
-      val conf = new SparkConf()
-      conf.set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled)
-      conf.set("spark.shuffle.spill.compress", "false")
-      conf.set("spark.shuffle.compress", "false")
-      readWriteTestWithBatches(conf, true, true)
-    }
-  }
-
-  test("No encryption and compression for shuffle block using multiple batches") {
-    readWriteTestWithBatches(new SparkConf(), true, true)
-  }
-
-  private def readWriteTestWithBatches(conf: SparkConf, shareDiskPaths: Boolean*) = {
-    assert(shareDiskPaths.nonEmpty)
-    val mockDiskBlockManager = mock[RapidsDiskBlockManager]
-    when(mockDiskBlockManager.getSerializerManager())
-      .thenReturn(new RapidsSerializerManager(conf))
-
-    shareDiskPaths.foreach { _ =>
-      val (_, handle, dataTypes) = addContiguousTableToFramework()
-      withResource(handle) { _ =>
-        val expectedCt = withResource(handle.materialize(dataTypes)) { devbatch =>
-          withResource(GpuColumnVector.from(devbatch)) { tmpTbl =>
-            tmpTbl.contiguousSplit()(0)
-          }
-        }
-        withResource(expectedCt) { _ =>
-          val expectedBatch = withResource(expectedCt.getTable) { expectedTbl =>
-            GpuColumnVector.from(expectedTbl, dataTypes)
-          }
-          withResource(expectedBatch) { _ =>
-            assertResult(true)(
-              SpillFramework.stores.deviceStore.spill(handle.approxSizeInBytes) > 0)
-            assertResult(true)(
-              SpillFramework.stores.hostStore.spill(handle.approxSizeInBytes) > 0)
-            withResource(handle.materialize(dataTypes)) { actualBatch =>
-              TestUtils.compareBatches(expectedBatch, actualBatch)
-            }
-          }
-        }
-      }
-    }
+    assert(error.getMessage.contains("invalid"))
   }
 
   test("skip host: spill device memory buffer to disk") {
@@ -1100,40 +918,48 @@ class SpillFrameworkSuite
   }
 
   test("exclusive spill files are deleted when buffer deleted") {
-    testBufferFileDeletion(canShareDiskPaths = false)
+    testBufferFileDeletion()
   }
 
-  test("shared spill files are not deleted when a buffer is deleted") {
-    testBufferFileDeletion(canShareDiskPaths = true)
+  test("closing a spill file leaves another spilled batch readable") {
+    val (_, survivor, dataTypes) = addContiguousTableToFramework()
+    var survivorPath: File = null
+    withResource(survivor) { _ =>
+      val (_, first, _) = addContiguousTableToFramework()
+      var firstPath: File = null
+      withResource(first) { _ =>
+        SpillFramework.stores.deviceStore.spill(Long.MaxValue)
+        SpillFramework.stores.hostStore.spill(Long.MaxValue)
+        val diskStore = SpillFramework.stores.diskStore
+        firstPath = diskStore.getFile(first.host.flatMap(_.disk).get.blockId)
+        survivorPath = diskStore.getFile(survivor.host.flatMap(_.disk).get.blockId)
+        assert(firstPath != survivorPath)
+        assert(firstPath.exists() && survivorPath.exists())
+      }
+      assert(!firstPath.exists())
+      assert(survivorPath.exists())
+      val (table, _) = buildTable()
+      withResource(table) { _ =>
+        withResource(GpuColumnVector.from(table, dataTypes)) { expected =>
+          withResource(survivor.materialize(dataTypes)) { actual =>
+            TestUtils.compareBatches(expected, actual)
+          }
+        }
+      }
+    }
+    assert(!survivorPath.exists())
   }
 
-  def testCloseWhileSpilling[T <: SpillableHandle](handle: T, store: SpillableStore[T],
-                                                   sleepBeforeCloseNanos: Long): Unit = {
-    assert(handle.spillable)
-    assertResult(1)(store.numHandles)
-    val t1 = new Thread (() => {
-      // cannot assert how much is spills because it depends on whether the handle
-      // is already closed or not and we're trying to force both conditions
-      // in this test to show that it handles potential races correctly
-      store.spill(handle.approxSizeInBytes)
-    })
-    t1.start()
-
-    // we observed that the race will typically trigger if sleeping between 0.1 and 1 millis
-    Thread.sleep(sleepBeforeCloseNanos / 1000000L, (sleepBeforeCloseNanos % 1000000L).toInt)
-    handle.close()
-    t1.join()
-    assertResult(0)(store.numHandles)
-  }
-
-  // This is a small monte carlo simulation where we test overlaying
-  // closing buffers and spilling at difference delay points to tease out possible
-  // race conditions. There's only one param/variable in the simulation, but it could
-  // be extended to N params if needed
-  def monteCarlo(oneIteration: Long => Unit): Unit = {
-    for (i <- 1L to 10L) {
-      val nanos: Long = i * 100 * 1000
-      oneIteration(nanos)
+  test("disk spill builder keeps the codec outside an interruptible channel") {
+    val builder = DiskHandleStore.makeBuilder
+    try {
+      withResource(builder) { writer =>
+        val channel = writer.getChannel
+        assert(channel.isInstanceOf[SpillOutputChannel])
+        assert(!channel.isInstanceOf[InterruptibleChannel])
+      }
+    } finally {
+      SpillFramework.stores.diskStore.deleteFile(builder.blockId)
     }
   }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -223,8 +223,6 @@ class CastOpSuite extends GpuExpressionTestSuite {
       .set(RapidsConf.EXPLAIN.key, "ALL")
       .set(RapidsConf.INCOMPATIBLE_DATE_FORMATS.key, "true")
       .set(RapidsConf.ENABLE_CAST_STRING_TO_FLOAT.key, "true")
-      // Tests that this is not true for are skipped in 3.2.0+
-      .set(RapidsConf.HAS_EXTENDED_YEAR_VALUES.key, "false")
 
     val tryGpu = Try(withGpuSparkSession(castDf, gpuConf)
       .sortBy(_.getInt(INDEX_ID)))
@@ -269,7 +267,6 @@ class CastOpSuite extends GpuExpressionTestSuite {
         .set(RapidsConf.ENABLE_CAST_FLOAT_TO_STRING.key, "true")
         .set(RapidsConf.ENABLE_CAST_STRING_TO_FLOAT.key, "true")
         .set("spark.sql.ansi.enabled", String.valueOf(ansiEnabled))
-        .set(RapidsConf.HAS_EXTENDED_YEAR_VALUES.key, "false")
 
       val checks = getCastChecks(ansiEnabled)
       typeMatrix.foreach {
@@ -467,7 +464,7 @@ class CastOpSuite extends GpuExpressionTestSuite {
     val schema = FuzzerUtils.createSchema(Seq(dataType))
     val childExpr: GpuBoundReference =
       GpuBoundReference(0, dataType, nullable = false)(NamedExpression.newExprId, "arg")
-    checkEvaluateGpuUnaryExpression(GpuCast(childExpr, DataTypes.StringType),
+    checkEvaluateGpuUnaryExpression(GpuCast(childExpr, DataTypes.StringType)(),
       dataType,
       DataTypes.StringType,
       expectedFun = castToStringExpectedFun[T],

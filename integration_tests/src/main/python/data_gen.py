@@ -1,4 +1,4 @@
-# Copyright (c) 2020-2025, NVIDIA CORPORATION.
+# Copyright (c) 2020-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -842,20 +842,42 @@ class DayTimeIntervalGen(DataGen):
         self._start(rand, lambda: self._gen_random(rand))
 
 class BinaryGen(DataGen):
-    """Generate BinaryType values"""
-    def __init__(self, min_length=0, max_length=20, nullable=True):
+    """Generate BinaryType values.
+
+    Default mode: random bytes from min_val to max_val.
+    With encoding: generates random Unicode codepoints in [min_val, max_val],
+    encodes them with the given encoding. Useful for generating valid encoded text.
+    E.g. BinaryGen(min_val=0x4E00, max_val=0x9FFF, encoding='gbk') generates
+    random CJK text encoded as GBK.
+    """
+    def __init__(self, min_length=0, max_length=20, nullable=True,
+                 min_val=0, max_val=255, encoding=None):
         super().__init__(BinaryType(), nullable=nullable)
         self._min_length = min_length
         self._max_length = max_length
+        self._min_val = min_val
+        self._max_val = max_val
+        self._encoding = encoding
 
     def _cache_repr(self):
-        return super()._cache_repr() + '(' + str(self._min_length) + ',' + str(self._max_length) + ')'
+        return super()._cache_repr() + '(' + str(self._min_length) + ',' + \
+            str(self._max_length) + ',' + str(self._min_val) + ',' + \
+            str(self._max_val) + ',' + str(self._encoding) + ')'
 
     def start(self, rand):
-        def gen_bytes():
-            length = rand.randint(self._min_length, self._max_length)
-            return bytes([ rand.randint(0, 255) for _ in range(length) ])
-        self._start(rand, gen_bytes)
+        if self._encoding is not None:
+            def gen_encoded():
+                length = rand.randint(self._min_length, self._max_length)
+                chars = [chr(rand.randint(self._min_val, self._max_val))
+                         for _ in range(length)]
+                return ''.join(chars).encode(self._encoding)
+            self._start(rand, gen_encoded)
+        else:
+            def gen_bytes():
+                length = rand.randint(self._min_length, self._max_length)
+                return bytes([rand.randint(self._min_val, self._max_val)
+                              for _ in range(length)])
+            self._start(rand, gen_bytes)
 
 # Note: Current(2023/06/06) maxmium IT data size is 7282688 bytes, so LRU cache with maxsize 128
 # will lead to 7282688 * 128 = 932 MB additional memory usage in edge case, which is acceptable.
@@ -866,7 +888,10 @@ def gen_df_help(data_gen, length, seed_value):
     data = [data_gen.gen() for index in range(0, length)]
     return data
 
-def gen_df(spark, data_gen, length=2048, seed=None, num_slices=None):
+DEFAULT_DATA_GEN_LENGTH = 2048
+
+
+def gen_df(spark, data_gen, length=DEFAULT_DATA_GEN_LENGTH, seed=None, num_slices=None):
     """Generate a spark dataframe from the given data generators."""
     if seed is None:
         seed_value = get_datagen_seed()
@@ -888,6 +913,37 @@ def gen_df(spark, data_gen, length=2048, seed=None, num_slices=None):
         SparkContext.getOrCreate().parallelize(data, numSlices=num_slices),
         src.data_type)
 
+def _date_to_iso_string(data):
+    # Due to https://bugs.python.org/issue13305 we need to zero pad for years prior to 1000,
+    # but this works for all of them.
+    return data.strftime("%Y-%m-%d").zfill(10)
+
+
+def _normalize_pyspark_scalar(data, data_type):
+    if data is None:
+        return None
+
+    if isinstance(data_type, ArrayType):
+        assert isinstance(data, (list, tuple))
+        return type(data)(_normalize_pyspark_scalar(x, data_type.elementType) for x in data)
+    elif isinstance(data_type, StructType):
+        assert isinstance(data, tuple) and len(data) == len(data_type.fields)
+        return tuple(
+            _normalize_pyspark_scalar(x, field.dataType)
+            for x, field in zip(data, data_type.fields))
+    elif isinstance(data_type, DateType):
+        return _date_to_iso_string(data)
+    elif isinstance(data_type, MapType):
+        assert isinstance(data, dict)
+        return {
+            _normalize_pyspark_scalar(key, data_type.keyType):
+                _normalize_pyspark_scalar(value, data_type.valueType)
+            for key, value in data.items()
+        }
+    else:
+        return data
+
+
 def _mark_as_lit(data, data_type):
     # To support nested types, 'data_type' is required.
     assert data_type is not None
@@ -905,9 +961,7 @@ def _mark_as_lit(data, data_type):
         children = zip(data, data_type.fields)
         return f.struct([_mark_as_lit(x, fd.dataType).alias(fd.name) for x, fd in children])
     elif isinstance(data_type, DateType):
-        # Due to https://bugs.python.org/issue13305 we need to zero pad for years prior to 1000,
-        # but this works for all of them
-        dateString = data.strftime("%Y-%m-%d").zfill(10)
+        dateString = _date_to_iso_string(data)
         return f.lit(dateString).cast(data_type)
     elif isinstance(data_type, MapType):
         assert isinstance(data, dict)
@@ -950,12 +1004,18 @@ def gen_scalar(data_gen, seed=None, force_no_nulls=False):
     return v[0]
 
 def gen_scalar_values(data_gen, count, seed=None, force_no_nulls=False):
-    """Generate scalar values."""
+    """Generate scalar values suitable for PySpark function arguments."""
     src = _gen_scalars_common(data_gen, count, seed=seed)
-    return (src.gen(force_no_nulls=force_no_nulls) for i in range(0, count))
+    data_type = src.data_type
+
+    def gen_value():
+        value = src.gen(force_no_nulls=force_no_nulls)
+        return _normalize_pyspark_scalar(value, data_type)
+
+    return (gen_value() for i in range(0, count))
 
 def gen_scalar_value(data_gen, seed=None, force_no_nulls=False):
-    """Generate a single scalar value."""
+    """Generate a single scalar value suitable for a PySpark function argument."""
     v = list(gen_scalar_values(data_gen, 1, seed=seed, force_no_nulls=force_no_nulls))
     return v[0]
 
@@ -1304,11 +1364,13 @@ def get_25_partitions_df(spark):
 # This will be deprecated and replaced case specified non GPU allow list
 non_utc_allow = ['ProjectExec', 'FilterExec', 'FileSourceScanExec', 'BatchScanExec', 'CollectLimitExec',
                  'DeserializeToObjectExec', 'DataWritingCommandExec', 'WriteFilesExec', 'ShuffleExchangeExec',
-                 'ExecutedCommandExec'] if is_not_utc() else []
+                 'ExecutedCommandExec', 'Cast', 'Sequence', 
+                 'Length', 'TimeAdd', 'DateAddInterval', 'ScalarSubquery', 'JsonToStructs'] if is_not_utc() else []
 
 non_supported_tz_allow = ['ProjectExec', 'FilterExec', 'FileSourceScanExec', 'BatchScanExec', 'CollectLimitExec',
                  'DeserializeToObjectExec', 'DataWritingCommandExec', 'WriteFilesExec', 'ShuffleExchangeExec',
-                 'ExecutedCommandExec'] if not is_supported_time_zone() else []
+                 'ExecutedCommandExec', 'Cast', 'Sequence',
+                 'Length', 'TimeAdd', 'DateAddInterval', 'ScalarSubquery', 'JsonToStructs'] if not is_supported_time_zone() else []
 
 
 # date related regexps for generating date strings within python's range limits

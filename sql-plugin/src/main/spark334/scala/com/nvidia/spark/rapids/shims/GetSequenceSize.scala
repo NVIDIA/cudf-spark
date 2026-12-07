@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,20 +15,12 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "334"}
-{"spark": "342"}
-{"spark": "343"}
-{"spark": "344"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "400"}
-{"spark": "401"}
+{"spark":["334","342"],"carryForward":"sameMinor"}
+{"spark":["351","352","353","354","355","356","357"],"carryForward":"none"}
+{"spark":["358","400","420"],"carryForward":"all"}
+{"spark":["400db173","410db183"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
+
 package com.nvidia.spark.rapids.shims
 
 import ai.rapids.cudf._
@@ -74,32 +66,34 @@ object GetSequenceSize {
         }
       }
     }
-    withResource(Scalar.fromLong(Long.MinValue)) { longMin =>
-      withResource(delta.equalTo(longMin)) { hasLongMin =>
+    val quotient = withResource(delta) { _ =>
+      val hasLongMin = withResource(Scalar.fromLong(Long.MinValue)) { longMin =>
+        delta.equalTo(longMin)
+      }
+      val hasLongMinAndStepMinusOne = withResource(hasLongMin) { _ =>
         withResource(Scalar.fromInt(-1)) { minusOne =>
           withResource(step.equalTo(minusOne)) { stepEqualsMinusOne =>
-            withResource(hasLongMin.and(stepEqualsMinusOne)) { hasLongMinAndStepMinusOne =>
-              withResource(hasLongMinAndStepMinusOne.any()) { result =>
-                if (result.isValid && result.getBoolean) {
-                  // Overflow, throw an exception
-                  throw new ArithmeticException("Unsuccessful try to create array with " +
-                    s"elements exceeding the array size limit $MAX_ROUNDED_ARRAY_LENGTH")
-                }
-              }
-            }
+            hasLongMin.and(stepEqualsMinusOne)
           }
         }
       }
-    }
-    val quotient = withResource(delta) { _ =>
+      withResource(hasLongMinAndStepMinusOne) { _ =>
+        withResource(hasLongMinAndStepMinusOne.any()) { result =>
+          if (result.isValid && result.getBoolean) {
+            // Overflow, throw an exception
+            throw new ArithmeticException("Unsuccessful try to create array with " +
+              s"elements exceeding the array size limit $MAX_ROUNDED_ARRAY_LENGTH")
+          }
+        }
+      }
       withResource(step.castTo(DType.INT64)) { stepAsLong =>
         delta.div(stepAsLong)
       }
     }
     // delta = (stop.toLong - start.toLong) / estimatedStep.toLong
     // actualSize = 1L + delta
-    val actualSize = withResource(Scalar.fromLong(1L)) { one =>
-      withResource(quotient) { quotient =>
+    val actualSize = withResource(quotient) { _ =>
+      withResource(Scalar.fromLong(1L)) { one =>
         closeOnExcept(quotient.add(one, DType.INT64)) { ret =>
           AddOverflowChecks.basicOpOverflowCheck(quotient, one, ret)
           ret

@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2025, NVIDIA CORPORATION.
+# Copyright (c) 2023-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,13 +16,13 @@ import pytest
 from asserts import assert_gpu_and_cpu_writes_are_equal_collect, with_gpu_session
 from data_gen import copy_and_update, idfn
 from delta_lake_utils import *
-from marks import allow_non_gpu, delta_lake
+from marks import allow_non_gpu, delta_lake, ignore_order
 from pyspark.sql.functions import *
-from spark_session import is_spark_353_or_later, is_databricks_runtime, is_databricks104_or_later, supports_delta_lake_deletion_vectors
+from spark_session import is_spark_353_or_later, is_databricks_runtime, \
+    is_databricks173_or_later, supports_delta_lake_deletion_vectors
 
 _conf = {'spark.rapids.sql.explain': 'ALL',
          'spark.databricks.delta.autoCompact.minNumFiles': 3}  # Num files before compaction.
-
 
 def write_to_delta(enable_deletion_vectors, num_rows=30, is_partitioned=False, num_writes=3):
     """
@@ -35,7 +35,7 @@ def write_to_delta(enable_deletion_vectors, num_rows=30, is_partitioned=False, n
             else input_data.repartition(1)
         writer = input_data.write.format("delta").mode("append")
         if supports_delta_lake_deletion_vectors():
-           writer.option("delta.enableDeletionVectors", str(enable_deletion_vectors).lower())
+            writer.option("delta.enableDeletionVectors", str(enable_deletion_vectors).lower())
         for _ in range(num_writes):
             writer.save(table_path)
 
@@ -59,14 +59,60 @@ def assert_optimized(spark, table_path):
         "Expected at least one OPTIMIZE operation in the table history."
 
 
+def assert_inline_auto_compaction_used_gpu(captured_plans):
+    """
+    The triggering append is expected to produce one RapidsDeltaWrite plan. Inline
+    auto compaction should produce a second one; otherwise the hook likely fell back.
+    """
+    plan_callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    for class_name in delta_write:
+        num_delta_write_plans = len([
+            plan for plan in captured_plans if plan_callback.contains(plan, class_name)])
+        if num_delta_write_plans >= 2:
+            continue
+        plan_descriptions = "\n".join(str(plan) for plan in captured_plans)
+        assert False, (
+            f"Expected at least two {class_name} plans, one for the triggering append "
+            f"and one for inline auto compaction, but captured {num_delta_write_plans}:\n"
+            f"{plan_descriptions}")
+
+
+@delta_lake
+@allow_non_gpu(*delta_meta_allow)
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="DBR 17.3 has the GPU inline auto-compaction hook under test")
+def test_auto_compact_dbr173_inline_uses_gpu(spark_tmp_path):
+    data_path = spark_tmp_path + "/AUTO_COMPACT_DBR173_GPU_INLINE"
+    conf_enable_auto_compact = copy_and_update(
+        _conf, {'spark.databricks.delta.autoCompact.enabled': 'true'})
+
+    # Write below the threshold first so the captured write below has exactly one
+    # user append and, if inline auto compaction runs on GPU, one compaction write.
+    writer = write_to_delta(False, num_writes=2)
+    with_gpu_session(func=lambda spark: writer(spark, data_path),
+                     conf=conf_enable_auto_compact)
+
+    plan_callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    plan_callback.startCapture()
+    try:
+        with_gpu_session(
+            func=lambda spark: write_to_delta(False, num_writes=1)(spark, data_path),
+            conf=conf_enable_auto_compact)
+        captured_plans = plan_callback.getResultsWithTimeout(10000)
+        assert_inline_auto_compaction_used_gpu(captured_plans)
+    finally:
+        plan_callback.endCapture()
+
+    with_cpu_session(lambda spark: assert_optimized(spark, data_path), {})
+
+
+# Auto-configured RapidsShuffleManager may change row ordering.
+@ignore_order(local=True)
 @delta_lake
 @allow_non_gpu(*delta_meta_allow)
 @pytest.mark.skipif(not is_databricks_runtime() and not is_spark_353_or_later(),
                     reason="Auto compaction of Delta Lake tables is only supported "
                            "on Apache Spark 3.5.3+")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks104_or_later(),
-                    reason="Auto compaction of Delta Lake tables is only supported "
-                           "on Databricks 10.4+")
 @pytest.mark.parametrize("auto_compact_conf",
                          ["spark.databricks.delta.autoCompact.enabled",
                           "spark.databricks.delta.properties.defaults.autoOptimize.autoCompact"])
@@ -113,12 +159,103 @@ def test_auto_compact_basic(spark_tmp_path, auto_compact_conf, enable_deletion_v
 
 @delta_lake
 @allow_non_gpu(*delta_meta_allow)
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="Normalized timestamp partition grouping was added in Delta Lake 4.3")
+@pytest.mark.parametrize("normalize_partition_values_on_read", [False, True], ids=idfn)
+@pytest.mark.parametrize("session_time_zone", ["UTC", "America/Los_Angeles"], ids=idfn)
+@pytest.mark.parametrize("modified_partitions_only", [True, False], ids=idfn)
+def test_auto_compact_mixed_timestamp_partition_forms(
+        spark_tmp_path, normalize_partition_values_on_read, session_time_zone,
+        modified_partitions_only):
+    """
+    Logically equal timestamp partition values written in different textual forms are
+    compacted into one bin only when `spark.databricks.delta.normalizePartitionValuesOnRead`
+    is true. With `modified_partitions_only` (Delta's default) the hook scans only the
+    triggering insert's partition, so a logically different value (13:00) is just left
+    untouched. Without it, the predicate is empty and 13:00 is a compaction candidate, so
+    the grouping itself must keep it in its own bin. Auto compaction is
+    enabled only for the last insert, which the test captures, so in both settings exactly one
+    compaction runs inside the capture window and its GPU execution is asserted. Compares CPU
+    and GPU file counts, data and OPTIMIZE metrics. The local form is written in the session
+    time zone, which is the main semantic risk of normalization.
+    """
+    data_path = spark_tmp_path + "/AUTO_COMPACT_TS_PARTITIONS"
+    cpu_path, gpu_path = data_path + "/CPU", data_path + "/GPU"
+    auto_compact_key = "spark.databricks.delta.autoCompact.enabled"
+    scope_conf = {} if modified_partitions_only else {
+        "spark.databricks.delta.autoCompact.modifiedPartitionsOnly.enabled": "false",
+        "spark.databricks.delta.autoCompact.earlySkipPartitionTable.enabled": "false"}
+    conf = copy_and_update(_conf, scope_conf, {
+        auto_compact_key: "true",
+        "spark.sql.session.timeZone": session_time_zone,
+        "spark.databricks.delta.normalizePartitionValuesOnRead":
+            str(normalize_partition_values_on_read).lower()})
+    setup_conf = copy_and_update(conf, {auto_compact_key: "false"})
+    # 12:00 UTC written as a local string and as a UTC string, then a different instant (13:00
+    # UTC) that must not be merged into the 12:00 bin, then the local 12:00 form again.
+    local_12, local_13 = ("2000-01-01 12:00:00", "2000-01-01 13:00:00") \
+        if session_time_zone == "UTC" else ("2000-01-01 04:00:00", "2000-01-01 05:00:00")
+    inserts = [(False, local_12), (True, "2000-01-01T12:00:00.000Z"), (False, local_13),
+               (False, local_12)]
+
+    def insert(spark, path, start, end):
+        for i in range(start, end):
+            insert_timestamp_partition_row(spark, path, i, *inserts[i])
+
+    for path in [cpu_path, gpu_path]:
+        with_cpu_session(lambda spark: create_timestamp_partitioned_table(spark, path), conf)
+    # Only the captured insert may auto compact: the first insert into each raw partition key is
+    # compaction-eligible regardless of minNumFiles, so compaction during setup would run
+    # outside the capture window and depend on the insert order.
+    last = len(inserts) - 1
+    with_cpu_session(lambda spark: insert(spark, cpu_path, 0, last), setup_conf)
+    with_gpu_session(lambda spark: insert(spark, gpu_path, 0, last), setup_conf)
+    with_cpu_session(lambda spark: insert(spark, cpu_path, last, last + 1), conf)
+    captured_plans = []
+    assert_rapids_delta_write(lambda spark: insert(spark, gpu_path, last, last + 1), conf,
+                              require_non_empty=True, captured_plans_out=captured_plans)
+
+    def summarize(spark, path):
+        raw_partitions = get_raw_timestamp_partition_values(spark, path)
+        history = spark.sql(f"DESCRIBE HISTORY delta.`{path}`")
+        optimize = history.where("operation = 'OPTIMIZE'").selectExpr(
+            "operationMetrics['numAddedFiles']", "operationMetrics['numRemovedFiles']").collect()
+        table = spark.read.format("delta").load(path)
+        files_per_ts = [r[1] for r in table.select("ts", input_file_name().alias("f"))
+                        .groupBy("ts").agg(count_distinct("f")).orderBy("ts").collect()]
+        return (len(table.inputFiles()), len(raw_partitions), files_per_ts,
+                sorted(tuple(r) for r in optimize),
+                sorted((r[0], r[1]) for r in table.selectExpr(
+                    "id", "CAST(ts AS LONG)").collect()))
+
+    cpu = with_cpu_session(lambda spark: summarize(spark, cpu_path), conf)
+    gpu = with_cpu_session(lambda spark: summarize(spark, gpu_path), conf)
+    assert cpu == gpu, f"CPU and GPU differ: {cpu} vs {gpu}"
+    num_files, num_raw_partitions, files_per_ts, optimize_ops, rows = cpu
+    # Epoch seconds of 2000-01-01 12:00:00 UTC for ids 0, 1 and 3, and 13:00:00 UTC for id 2.
+    utc_12, utc_13 = 946728000, 946731600
+    assert rows == [(0, utc_12), (1, utc_12), (2, utc_13), (3, utc_12)], \
+        f"Unexpected (id, ts) rows: {rows}"
+    assert num_raw_partitions == 3, \
+        "Inputs must use three distinct raw partition strings across the log history"
+    # The 12:00 forms are one file only when normalized; 13:00 always keeps its own file,
+    # including when it is a compaction candidate (modified_partitions_only is false).
+    # Exactly one OPTIMIZE ran, in the captured insert, in both settings.
+    if normalize_partition_values_on_read:
+        expected = ([("1", "3")], [1, 1], 2)
+    else:
+        expected = ([("1", "2")], [2, 1], 3)
+    assert (optimize_ops, files_per_ts, num_files) == expected, \
+        f"Expected (OPTIMIZE metrics, files per partition, files) {expected}, " \
+        f"got {(optimize_ops, files_per_ts, num_files)}"
+    assert_inline_auto_compaction_used_gpu(captured_plans)
+
+
+@delta_lake
+@allow_non_gpu(*delta_meta_allow)
 @pytest.mark.skipif(not is_databricks_runtime() and not is_spark_353_or_later(),
                     reason="Auto compaction of Delta Lake tables is only supported "
                            "on Apache Spark 3.5.3+")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks104_or_later(),
-                    reason="Auto compaction of Delta Lake tables is only supported "
-                           "on Databricks 10.4+")
 @pytest.mark.parametrize("auto_compact_conf",
                          ["spark.databricks.delta.autoCompact.enabled",
                           "spark.databricks.delta.properties.defaults.autoOptimize.autoCompact"])
@@ -147,10 +284,8 @@ def test_auto_compact_partitioned(spark_tmp_path, auto_compact_conf, enable_dele
 
     def read_metadata(spark, table_path):
         assert_optimized(spark, table_path)
-        """
-        The snapshots might not look alike, in the partitioned case.
-        Ensure that auto compaction has occurred, even if it's not identical.
-        """
+        # The snapshots might not look alike, in the partitioned case.
+        # Ensure that auto compaction has occurred, even if it's not identical.
         input_table = DeltaTable.forPath(spark, table_path)
         table_history = input_table.history()
         return table_history.select(
@@ -173,9 +308,6 @@ def test_auto_compact_partitioned(spark_tmp_path, auto_compact_conf, enable_dele
 @pytest.mark.skipif(not is_databricks_runtime() and not is_spark_353_or_later(),
                     reason="Auto compaction of Delta Lake tables is only supported "
                            "on Apache Spark 3.5.3+")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks104_or_later(),
-                    reason="Auto compaction of Delta Lake tables is only supported "
-                           "on Databricks 10.4+")
 @pytest.mark.parametrize("auto_compact_conf",
                          ["spark.databricks.delta.autoCompact.enabled",
                           "spark.databricks.delta.properties.defaults.autoOptimize.autoCompact"])
@@ -215,11 +347,7 @@ def test_auto_compact_disabled(spark_tmp_path, auto_compact_conf, enable_deletio
 @pytest.mark.skipif(not is_databricks_runtime() and not is_spark_353_or_later(),
                     reason="Auto compaction of Delta Lake tables is only supported "
                            "on Apache Spark 3.5.3+")
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks104_or_later(),
-                    reason="Auto compaction of Delta Lake tables is only supported "
-                           "on Databricks 10.4+")
-@pytest.mark.parametrize("enable_deletion_vectors", deletion_vector_values_with_350DB143_xfail_reasons(
-                            enabled_xfail_reason="https://github.com/NVIDIA/spark-rapids/issues/12042"), ids=idfn)
+@pytest.mark.parametrize("enable_deletion_vectors", deletion_vector_values, ids=idfn)
 def test_auto_compact_min_num_files(spark_tmp_path, enable_deletion_vectors):
     """
     This test verifies that auto-compaction honours the minNumFiles setting.

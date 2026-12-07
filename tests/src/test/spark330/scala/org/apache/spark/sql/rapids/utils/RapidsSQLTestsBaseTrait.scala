@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,12 +15,13 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "330"}
+{"spark":["330","420"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
 import java.util.{Locale, TimeZone}
 
+import com.nvidia.spark.rapids.TestUtils
 import org.apache.hadoop.fs.FileUtil
 import org.scalactic.source.Position
 import org.scalatest.Tag
@@ -38,10 +39,17 @@ import org.apache.spark.sql.test.SharedSparkSession
 
 /** Basic trait for Rapids SQL test cases. */
 trait RapidsSQLTestsBaseTrait extends SharedSparkSession with RapidsTestsBaseTrait {
-  protected override def afterAll(): Unit = {
+  protected override def beforeAll(): Unit = {
+    TestUtils.clearCachedBatchSerializer()
+    super.beforeAll()
+  }
+
+  protected override def afterAll(): Unit = try {
     // SparkFunSuite will set this to true, and forget to reset to false
     System.clearProperty(IS_TESTING.key)
     super.afterAll()
+  } finally {
+    TestUtils.clearCachedBatchSerializer()
   }
 
   override protected def testFile(fileName: String): String = {
@@ -164,10 +172,19 @@ object RapidsSQLTestsBaseTrait extends Logging {
       .set("spark.sql.warehouse.dir", warehouse)
       .set("spark.sql.cache.serializer", "com.nvidia.spark.ParquetCachedBatchSerializer")
       .set("spark.rapids.sql.explain", "ALL")
-      // uncomment below config to run `strict mode`, where fallback to CPU is treated as fail
-      // .set("spark.rapids.sql.test.enabled", "true")
-      // .set("spark.rapids.sql.test.allowedNonGpu",
-      // "SerializeFromObjectExec,DeserializeToObjectExec,ExternalRDDScanExec")
+      // Apply the target registry's validation policy to inherited tests and direct actions.
+      .set("spark.rapids.sql.test.enabled",
+        BackendTestSettings.instance.strictGpuValidation.toString)
+      .set("spark.rapids.sql.test.allowedNonGpu", Seq(
+        // Dataset input/output serialization is a CPU boundary.
+        "SerializeFromObjectExec", "DeserializeToObjectExec", "ExternalRDDScanExec",
+        // Catalog/session commands run on the driver. Queries they start are checked separately.
+        "AlterTableExec", "CreateNamespaceExec", "DropNamespaceExec",
+        "CreateVariableExec", "SetVariableExec", "DropVariableExec",
+        "SetCatalogAndNamespaceExec", "ShowCreateTableExec", "ShowTablePropertiesExec",
+        "CacheTableAsSelectExec", "UncacheTableExec",
+        // AQE may replace the result with an empty relation after GPU stages have run.
+        "EmptyRelationExec").mkString(","))
       .set("spark.rapids.sql.csv.read.decimal.enabled", "true")
       .set("spark.rapids.sql.format.avro.enabled", "true")
       .set("spark.rapids.sql.format.avro.read.enabled", "true")
@@ -189,9 +206,13 @@ object RapidsSQLTestsBaseTrait extends Logging {
       .set("spark.rapids.sql.exec.CollectLimitExec", "true")
       .set("spark.rapids.sql.exec.FlatMapCoGroupsInPandasExec", "true")
       .set("spark.rapids.sql.exec.WindowInPandasExec", "true")
-      .set("spark.rapids.sql.hasExtendedYearValues", "false")
       .setAppName("rapids spark plugin running Vanilla Spark UT")
 
-    conf
+    Seq("allocFraction", "maxAllocFraction", "minAllocFraction").foreach { key =>
+      sys.props.get(s"rapids.test.gpu.$key").foreach { value =>
+        conf.setIfMissing(s"spark.rapids.memory.gpu.$key", value)
+      }
+    }
+    RapidsTestConf(conf)
   }
 }

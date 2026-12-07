@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2023, NVIDIA CORPORATION.
+ * Copyright (c) 2021-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,6 +19,43 @@ package com.nvidia.spark.rapids
 import org.scalatest.funsuite.AnyFunSuite
 
 class RapidsExecutorPluginSuite extends AnyFunSuite {
+  test("fatal CUDA exit runs after an interrupted GPU core dump wait") {
+    var exited = false
+    try {
+      RapidsExecutorPlugin.waitForGpuCoreDumpThenExit(
+        throw new InterruptedException("injected wait interruption"),
+        { exited = true })
+      assert(exited)
+      assert(Thread.currentThread().isInterrupted)
+    } finally {
+      Thread.interrupted()
+    }
+  }
+
+  test("fatal CUDA exit waits for GPU core dump despite a pending interrupt") {
+    var waitInterrupted = true
+    var exitInterrupted = true
+    try {
+      Thread.currentThread().interrupt()
+      RapidsExecutorPlugin.waitForGpuCoreDumpThenExit(
+        { waitInterrupted = Thread.currentThread().isInterrupted },
+        { exitInterrupted = Thread.currentThread().isInterrupted })
+      assert(!waitInterrupted)
+      assert(!exitInterrupted)
+      assert(Thread.currentThread().isInterrupted)
+    } finally {
+      Thread.interrupted()
+    }
+  }
+
+  test("fatal CUDA exit runs after a failed GPU core dump wait") {
+    var exited = false
+    RapidsExecutorPlugin.waitForGpuCoreDumpThenExit(
+      throw new IllegalStateException("injected wait failure"),
+      { exited = true })
+    assert(exited)
+  }
+
   test("cudf version check") {
     assert(RapidsExecutorPlugin.cudfVersionSatisfied("7", "7"))
     assert(!RapidsExecutorPlugin.cudfVersionSatisfied("7", "8"))
@@ -48,5 +85,37 @@ class RapidsExecutorPluginSuite extends AnyFunSuite {
     assert(RapidsExecutorPlugin.cudfVersionSatisfied("7.0.2.2.2", "7.0.2.2.2"))
     assert(RapidsExecutorPlugin.cudfVersionSatisfied("7.0.1-20220101.001122-12", "7.0.1-SNAPSHOT"))
     assert(!RapidsExecutorPlugin.cudfVersionSatisfied("7.0.1-SNAPSHOT", "7.0.1-20220101.001122-12"))
+  }
+
+  test("safeShutdown runs all steps when none fail") {
+    var count = 0
+    RapidsPluginUtils.safeShutdown(Seq(
+      () => count += 1,
+      () => count += 1))
+    assert(count === 2)
+  }
+
+  test("safeShutdown runs remaining steps after a failure") {
+    var count = 0
+    val ex = intercept[RuntimeException] {
+      RapidsPluginUtils.safeShutdown(Seq(
+        () => count += 1,
+        () => throw new RuntimeException("first"),
+        () => count += 1,
+        () => throw new IllegalStateException("second")))
+    }
+    assert(count === 2)
+    assert(ex.getMessage === "first")
+    assert(ex.getSuppressed.length === 1)
+    assert(ex.getSuppressed()(0).isInstanceOf[IllegalStateException])
+    assert(ex.getSuppressed()(0).getMessage === "second")
+  }
+
+  test("safeShutdown rethrows the only failure") {
+    val ex = intercept[RuntimeException] {
+      RapidsPluginUtils.safeShutdown(Seq(() => throw new RuntimeException("only")))
+    }
+    assert(ex.getMessage === "only")
+    assert(ex.getSuppressed.isEmpty)
   }
 }

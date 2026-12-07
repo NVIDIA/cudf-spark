@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2025, NVIDIA CORPORATION.
+# Copyright (c) 2022-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -27,53 +27,51 @@ env:
   COMMON_MVN_FLAGS: >-
     -Ddist.jar.compress=false
     -DskipTests
-    -Dmaven.scaladoc.skip
     -Dmaven.artifact.threads=10
     --batch-mode
+    --update-snapshots
     -Dmaven.wagon.http.retryHandler.count=3
     -Dmaven.wagon.httpconnectionManager.ttlSeconds=30
     -Daether.connector.http.connectionMaxTtl=30
-    -Drapids.secondaryCacheDir=$HOME/.m2/repository/.sbt/1.0/zinc/org.scala-sbt
+    -DsecondaryCacheDir=${MAVEN_REPOSITORY:-$HOME/.m2/repository}/.sbt/1.0/zinc/org.scala-sbt
+
+permissions:
+  contents: read
 
 jobs:
+  shim-source-graph-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: NVIDIA/spark-rapids-common/checkout@main
+      - name: Validate shim source inheritance
+        run: python3 -m unittest discover -s build/tests -p 'test_*.py' -v
+
   cache-dependencies:
     runs-on: ubuntu-latest
     outputs:
-      dailyCacheKey: ${{ steps.generateCacheKey.outputs.dailyCacheKey }}
+      dailyCacheKey: ${{ steps.maven-cache.outputs.key }}
       defaultSparkVersion: ${{ steps.all212ShimVersionsStep.outputs.defaultSparkVersion }}
       sparkTailVersions: ${{ steps.all212ShimVersionsStep.outputs.tailVersions }}
       sparkJDKVersions: ${{ steps.all212ShimVersionsStep.outputs.jdkVersions }}
     steps:
-      - uses: actions/checkout@v4 # refs/pull/:prNumber/merge
+      - uses: NVIDIA/spark-rapids-common/checkout@main # refs/pull/:prNumber/merge
       - uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
-          java-version: 8
-      - name: Generate daily cache key
-        id: generateCacheKey
-        run: |
-          set -x
-          depsSHA1=$(. .github/workflows/mvn-verify-check/get-deps-sha1.sh 2.12)
-          hashfile=$(echo ${{ hashFiles('**/pom.xml') }})
-          md5sum=$(echo -n "$depsSHA1-$hashfile" | md5sum | awk '{print $1}')
-          cacheKey="${{ runner.os }}-maven-${{ github.event.pull_request.base.ref }}-${md5sum}"
-          echo "dailyCacheKey=$cacheKey" | tee $GITHUB_ENV $GITHUB_OUTPUT
-      - name: Cache local Maven repository
-        id: cache
+          java-version: 17
+      - name: Configure Maven Central mirror
+        run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
+      - name: Prepare Maven dependency cache
+        id: maven-cache
+        uses: ./.github/actions/maven-cache
         continue-on-error: true
-        uses: actions/cache@v4
         with:
-          path: ~/.m2
-          key: ${{ env.dailyCacheKey }}
-          restore-keys: ${{ runner.os }}-maven-
-      - name: populate-daily-cache
-        timeout-minutes: 30
-        continue-on-error: true
-        if: steps.cache.outputs.cache-hit != 'true'
-        env:
-          SCALA_VER: '2.12'
-        run: |
-          . .github/workflows/mvn-verify-check/populate-daily-cache.sh
+          scala: '2.12'
+          key-only: 'true'
+      - &cold-after-prepare
+        name: Ignore failed Maven cache preparation
+        if: ${{ !cancelled() && steps.maven-cache.outcome == 'failure' }}
+        run: bash .github/actions/maven-cache/recover-restore.sh verify
       - name: all shim versions
         id: all212ShimVersionsStep
         run: |
@@ -83,7 +81,7 @@ jobs:
           svArrBodyNoSnapshot=${svArrBodyNoSnapshot:1}
 
           # get private artifact version
-          privateVer=$(mvn help:evaluate -q -pl dist -Dexpression=spark-rapids-private.version -DforceStdout)
+          privateVer=$(mvn help:evaluate -q -pl dist -Dexpression=cudf-spark-private.version -DforceStdout)
           # do not add empty snapshot versions or when private version is released one (does not include snapshot shims)
           if [[ ${#SPARK_SHIM_VERSIONS_SNAPSHOTS_ONLY[@]} -gt 0 && $privateVer == *"-SNAPSHOT" ]]; then
             svArrBodySnapshot=$(printf ",{\"spark-version\":\"%s\",\"isSnapshot\":true}" "${SPARK_SHIM_VERSIONS_SNAPSHOTS_ONLY[@]}")
@@ -96,11 +94,10 @@ jobs:
           echo "tailVersions=$svJsonStr" >> $GITHUB_OUTPUT
           # default version
           echo "defaultSparkVersion=${SPARK_BASE_SHIM_VERSION}" >> $GITHUB_OUTPUT
-          jdkHeadVersionArrBody=$(printf ",{\"spark-version\":\"%s\",\"java-version\":8}" "${SPARK_BASE_SHIM_VERSION}")
-          # jdk11
-          jdk11VersionArrBody=$(printf ",{\"spark-version\":\"%s\",\"java-version\":11}" "${SPARK_SHIM_VERSIONS_JDK11[@]}")
+          # jdk17
+          jdk17VersionArrBody=$(printf ",{\"spark-version\":\"%s\",\"java-version\":17}" "${SPARK_SHIM_VERSIONS_JDK17[@]}")
           # jdk
-          jdkVersionArrBody=$jdkHeadVersionArrBody$jdk11VersionArrBody
+          jdkVersionArrBody=$jdk17VersionArrBody
           jdkVersionArrBody=${jdkVersionArrBody:1}
           jdkVersionJsonStr=$(printf {\"include\":[%s]} $jdkVersionArrBody)
           echo "jdkVersions=$jdkVersionJsonStr" >> $GITHUB_OUTPUT
@@ -114,20 +111,30 @@ jobs:
       fail-fast: false
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4 # refs/pull/:prNumber/merge
+      - uses: NVIDIA/spark-rapids-common/checkout@main # refs/pull/:prNumber/merge
 
       - name: Setup Java and Maven Env
         uses: actions/setup-java@v5
         with:
-          distribution: adopt
-          java-version: 8
+          distribution: temurin
+          java-version: 17
+      - name: Configure Maven Central mirror
+        run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
 
-      - name: Cache local Maven repository
+      - name: Restore Maven dependencies
+        id: restore-maven
+        if: needs.cache-dependencies.outputs.dailyCacheKey != ''
         continue-on-error: true
-        uses: actions/cache@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2
+          path: ~/.m2/repository
           key: ${{ needs.cache-dependencies.outputs.dailyCacheKey }}
+      - &cold-maven
+        name: Ignore incomplete Maven restore
+        if: >-
+          !cancelled() && steps.restore-maven.outcome != 'skipped' &&
+          (steps.restore-maven.outcome != 'success' || steps.restore-maven.outputs.cache-hit != 'true')
+        run: bash .github/actions/maven-cache/recover-restore.sh verify
 
       - name: check runtime before tests
         run: |
@@ -138,7 +145,7 @@ jobs:
         run: |
           # https://github.com/NVIDIA/spark-rapids/issues/8847
           # specify expected versions
-          export JAVA_HOME=${JAVA_HOME_8_X64}
+          export JAVA_HOME=${JAVA_HOME_17_X64}
           export PATH=${JAVA_HOME}/bin:${PATH}
           java -version && mvn --version && echo "ENV JAVA_HOME: $JAVA_HOME, PATH: $PATH"
           # test command, will retry for 3 times if failed.
@@ -159,40 +166,25 @@ jobs:
   cache-dependencies-scala213:
     runs-on: ubuntu-latest
     outputs:
-      scala213dailyCacheKey: ${{ steps.generateCacheKey.outputs.scala213dailyCacheKey }}
+      scala213dailyCacheKey: ${{ steps.maven-cache.outputs.key }}
       scala213Versions: ${{ steps.all213ShimVersionsStep.outputs.scala213Versions }}
       sparkJDK17Versions: ${{ steps.all213ShimVersionsStep.outputs.jdkVersions }}
     steps:
-      - uses: actions/checkout@v4 # refs/pull/:prNumber/merge
+      - uses: NVIDIA/spark-rapids-common/checkout@main # refs/pull/:prNumber/merge
       - uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: 17
-      - name: Generate daily cache key
-        id: generateCacheKey
-        run: |
-          set -x
-          depsSHA1=$(. .github/workflows/mvn-verify-check/get-deps-sha1.sh 2.13)
-          hashfile=$(echo ${{ hashFiles('**/pom.xml') }})
-          md5sum=$(echo -n "$depsSHA1-$hashfile" | md5sum | awk '{print $1}')
-          cacheKey="${{ runner.os }}-maven-${{ github.event.pull_request.base.ref }}-${md5sum}"
-          echo "scala213dailyCacheKey=$cacheKey" | tee $GITHUB_ENV $GITHUB_OUTPUT
-      - name: Cache local Maven repository
-        id: cache
+      - name: Configure Maven Central mirror
+        run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
+      - name: Prepare Maven dependency cache
+        id: maven-cache
+        uses: ./.github/actions/maven-cache
         continue-on-error: true
-        uses: actions/cache@v4
         with:
-          path: ~/.m2
-          key: ${{ env.scala213dailyCacheKey }}
-          restore-keys: ${{ runner.os }}-maven-
-      - name: populate-daily-cache
-        timeout-minutes: 30
-        continue-on-error: true
-        if: steps.cache.outputs.cache-hit != 'true'
-        env:
-          SCALA_VER: '2.13'
-        run: |
-          . .github/workflows/mvn-verify-check/populate-daily-cache.sh
+          scala: '2.13'
+          key-only: 'true'
+      - *cold-after-prepare
       - name: all 213 shim verions
         id: all213ShimVersionsStep
         run: |
@@ -202,7 +194,7 @@ jobs:
           svArrBodyNoSnapshot=$(printf ",{\"spark-version\":\"%s\",\"isSnapshot\":false}" "${SPARK_SHIM_VERSIONS_NOSNAPSHOTS[@]}")
           svArrBodyNoSnapshot=${svArrBodyNoSnapshot:1}
           # get private artifact version
-          privateVer=$(mvn help:evaluate -q -pl dist -Dexpression=spark-rapids-private.version -DforceStdout)
+          privateVer=$(mvn help:evaluate -q -pl dist -Dexpression=cudf-spark-private.version -DforceStdout)
           svJsonStr=$(printf {\"include\":[%s]} $svArrBodyNoSnapshot)
 
           echo "scala213Versions=$svJsonStr" >> $GITHUB_OUTPUT
@@ -225,20 +217,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
 
-      - uses: actions/checkout@v4 # refs/pull/:prNumber/merge
+      - uses: NVIDIA/spark-rapids-common/checkout@main # refs/pull/:prNumber/merge
 
       - name: Setup Java and Maven Env
         uses: actions/setup-java@v5
         with:
-          distribution: adopt
+          distribution: temurin
           java-version: 17
+      - name: Configure Maven Central mirror
+        run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
 
-      - name: Cache local Maven repository
+      - name: Restore Maven dependencies
+        id: restore-maven
+        if: needs.cache-dependencies-scala213.outputs.scala213dailyCacheKey != ''
         continue-on-error: true
-        uses: actions/cache@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2
+          path: ~/.m2/repository
           key: ${{ needs.cache-dependencies-scala213.outputs.scala213dailyCacheKey }}
+      - *cold-maven
 
       - name: check runtime before tests
         run: |
@@ -281,20 +278,25 @@ jobs:
     strategy:
       matrix: ${{ fromJSON(needs.cache-dependencies-scala213.outputs.sparkJDK17Versions) }}
     steps:
-      - uses: actions/checkout@v4 # refs/pull/:prNumber/merge
+      - uses: NVIDIA/spark-rapids-common/checkout@main # refs/pull/:prNumber/merge
 
       - name: Setup Java and Maven Env
         uses: actions/setup-java@v5
         with:
-          distribution: adopt
+          distribution: temurin
           java-version: 17
+      - name: Configure Maven Central mirror
+        run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
 
-      - name: Cache local Maven repository
+      - name: Restore Maven dependencies
+        id: restore-maven
+        if: needs.cache-dependencies-scala213.outputs.scala213dailyCacheKey != ''
         continue-on-error: true
-        uses: actions/cache@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2
+          path: ~/.m2/repository
           key: ${{ needs.cache-dependencies-scala213.outputs.scala213dailyCacheKey }}
+      - *cold-maven
 
       - name: check runtime before tests
         run: |
@@ -336,20 +338,25 @@ jobs:
     strategy:
       matrix: ${{ fromJSON(needs.cache-dependencies.outputs.sparkJDKVersions) }}
     steps:
-      - uses: actions/checkout@v4 # refs/pull/:prNumber/merge
+      - uses: NVIDIA/spark-rapids-common/checkout@main # refs/pull/:prNumber/merge
 
       - name: Setup Java and Maven Env
         uses: actions/setup-java@v5
         with:
-          distribution: adopt
+          distribution: temurin
           java-version: ${{ matrix.java-version }}
+      - name: Configure Maven Central mirror
+        run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
 
-      - name: Cache local Maven repository
+      - name: Restore Maven dependencies
+        id: restore-maven
+        if: needs.cache-dependencies.outputs.dailyCacheKey != ''
         continue-on-error: true
-        uses: actions/cache@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2
+          path: ~/.m2/repository
           key: ${{ needs.cache-dependencies.outputs.dailyCacheKey }}
+      - *cold-maven
 
       - name: check runtime before tests
         run: |
@@ -379,25 +386,33 @@ jobs:
 
   install-modules:
     needs: cache-dependencies
+    env:
+      # The wrapper downloads Maven before it can read settings.xml.
+      MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        maven-version: [3.6.3, 3.8.8, 3.9.3]
+        maven-version: [3.8.1, 3.8.8, 3.9.3]
     steps:
-      - uses: actions/checkout@v4 # refs/pull/:prNumber/merge
+      - uses: NVIDIA/spark-rapids-common/checkout@main # refs/pull/:prNumber/merge
 
       - name: Setup Java
         uses: actions/setup-java@v5
         with:
-          distribution: adopt
+          distribution: temurin
           java-version: 11
+      - name: Configure Maven Central mirror
+        run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
 
-      - name: Cache local Maven repository
+      - name: Restore Maven dependencies
+        id: restore-maven
+        if: needs.cache-dependencies.outputs.dailyCacheKey != ''
         continue-on-error: true
-        uses: actions/cache@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2
+          path: ~/.m2/repository
           key: ${{ needs.cache-dependencies.outputs.dailyCacheKey }}
+      - *cold-maven
 
       - name: Setup Maven Wrapper
         run: mvn wrapper:wrapper -Dmaven=${{ matrix.maven-version }}
@@ -411,7 +426,7 @@ jobs:
         run: |
           # https://github.com/NVIDIA/spark-rapids/issues/8847
           # specify expected versions
-          export JAVA_HOME=${JAVA_HOME_11_X64}
+          export JAVA_HOME=${JAVA_HOME_17_X64}
           export PATH=${JAVA_HOME}/bin:${PATH}
           java -version && mvn --version && echo "ENV JAVA_HOME: $JAVA_HOME, PATH: $PATH"
           # test command, will retry for 3 times if failed.
@@ -428,3 +443,56 @@ jobs:
             fi
           }
           done
+
+  validate-iceberg-matrix:
+    name: Validate Iceberg matrix
+    needs: cache-dependencies-scala213
+    runs-on: ubuntu-latest
+    steps:
+      - uses: NVIDIA/spark-rapids-common/checkout@main
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Configure Maven Central mirror
+        run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
+      - name: Restore Maven dependencies
+        id: restore-maven
+        if: needs.cache-dependencies-scala213.outputs.scala213dailyCacheKey != ''
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ needs.cache-dependencies-scala213.outputs.scala213dailyCacheKey }}
+      - *cold-maven
+      - name: Check JSON against canonical Scala 2.13 packaging
+        run: python3 -B scripts/get_iceberg_versions.py validate
+
+  with-resource-nesting-audit:
+    name: withResource nesting audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: NVIDIA/spark-rapids-common/checkout@main
+
+      - name: Configure Maven Central mirror
+        run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
+
+      - name: Report withResource nesting violations
+        run: |
+          audit_status=0
+          mvn --batch-mode -N antrun:run@with-resource-nesting-audit \
+            -DwithResource.audit.rawReport="$RUNNER_TEMP/with-resource-nesting-audit.json" \
+            -DwithResource.audit.summary="$GITHUB_STEP_SUMMARY" \
+            -DwithResource.audit.annotations="$RUNNER_TEMP/with-resource-nesting-annotations.txt" || audit_status=$?
+          if [[ -f "$RUNNER_TEMP/with-resource-nesting-annotations.txt" ]]; then
+            cat "$RUNNER_TEMP/with-resource-nesting-annotations.txt"
+          fi
+          exit "$audit_status"
+
+      - name: Upload withResource nesting report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: with-resource-nesting-audit
+          path: ${{ runner.temp }}/with-resource-nesting-audit.json
+          if-no-files-found: ignore

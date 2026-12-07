@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,7 +20,7 @@ import java.util
 import java.util.Properties
 
 import scala.collection.JavaConverters._
-import scala.collection.mutable.ListBuffer
+import scala.collection.mutable.{ArrayBuffer, ListBuffer}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.executor.TaskMetrics
@@ -30,11 +30,14 @@ import org.apache.spark.scheduler.TaskLocality
 import org.apache.spark.shuffle.FetchFailedException
 import org.apache.spark.util.{AccumulatorV2, TaskCompletionListener, TaskFailureListener}
 
-class MockTaskContext(taskAttemptId: Long, partitionId: Int) extends TaskContext {
+abstract class MockTaskContextBase(taskAttemptId: Long, partitionId: Int) extends TaskContext {
 
   val listeners = new ListBuffer[TaskCompletionListener]
+  private val preCompletionListeners = new ArrayBuffer[TaskCompletionListener]
+  private val metrics = new TaskMetrics
+  @volatile private var completed: Boolean = false
 
-  override def isCompleted(): Boolean = false
+  override def isCompleted(): Boolean = completed
 
   override def isInterrupted(): Boolean = false
 
@@ -61,7 +64,7 @@ class MockTaskContext(taskAttemptId: Long, partitionId: Int) extends TaskContext
 
   override def resourcesJMap(): util.Map[String, ResourceInformation] = resources().asJava
 
-  override def taskMetrics(): TaskMetrics = new TaskMetrics
+  override def taskMetrics(): TaskMetrics = metrics
 
   override def getMetricsSources(sourceName: String): Seq[Source] = Seq.empty
 
@@ -85,7 +88,7 @@ class MockTaskContext(taskAttemptId: Long, partitionId: Int) extends TaskContext
 
   override private[spark] def getLocalProperties = new Properties()
 
-  def cpus(): Int = 2
+  override def cpus(): Int = 2
 
   def numPartitions(): Int = 2
 
@@ -95,7 +98,49 @@ class MockTaskContext(taskAttemptId: Long, partitionId: Int) extends TaskContext
    * This is exposed to invoke the listeners onTaskCompletion
    */
   def markTaskComplete(): Unit = {
-    listeners.foreach(_.onTaskCompletion(this))
+    val listenerFailures = new ArrayBuffer[Throwable]()
+
+    var draining = true
+    while (draining) {
+      val listenerOpt = synchronized {
+        if (preCompletionListeners.nonEmpty) {
+          Some(preCompletionListeners.remove(preCompletionListeners.length - 1))
+        } else {
+          completed = true
+          None
+        }
+      }
+
+      listenerOpt match {
+        case Some(listener) =>
+          try {
+            listener.onTaskCompletion(this)
+          } catch {
+            case e: Throwable =>
+              listenerFailures += e
+          }
+        case None =>
+          draining = false
+          listeners.foreach { listener =>
+            try {
+              listener.onTaskCompletion(this)
+            } catch {
+              case e: Throwable =>
+                listenerFailures += e
+            }
+          }
+      }
+    }
+
+    if (listenerFailures.nonEmpty) {
+      val firstException = listenerFailures.head
+      listenerFailures.tail.foreach { e =>
+        if (e ne firstException) {
+          firstException.addSuppressed(e)
+        }
+      }
+      throw firstException
+    }
   }
 
   /**
@@ -115,4 +160,25 @@ class MockTaskContext(taskAttemptId: Long, partitionId: Int) extends TaskContext
 
   private[spark] def createResourceUninterruptibly[T <: Closeable](
       resourceBuilder: => T): T = resourceBuilder
+
+  /**
+   * Introduced in Spark 5.0 (SPARK-60113). Defined without the override keyword so
+   * MockTaskContextBase compiles across all Spark versions.
+   */
+  private[spark] def addTaskPreCompletionListener(
+      listener: TaskCompletionListener): TaskContext = {
+    val delegateToCompletion = synchronized {
+      if (completed) {
+        true
+      } else {
+        preCompletionListeners += listener
+        false
+      }
+    }
+    if (delegateToCompletion) {
+      addTaskCompletionListener(listener)
+    }
+    this
+  }
+
 }

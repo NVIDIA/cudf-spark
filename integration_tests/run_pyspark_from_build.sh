@@ -29,12 +29,17 @@
 #   - SPARK_HOME: Path to your Apache Spark installation.
 #   - SKIP_TESTS: If set to true, skips running the Python integration tests.
 #   - INCLUDE_SPARK_AVRO_JAR: If set to true, includes Avro tests.
+#   - INCLUDE_SPARK_PROTOBUF_JAR: Controls external spark-protobuf jar injection; setting it to
+#                                false also disables protobuf tests on Apache Spark.
 #   - TEST: Specifies a specific test to run.
 #   - TEST_TAGS: Allows filtering tests based on tags.
 #   - TEST_TYPE: Specifies the type of tests to run.
 #   - LOCAL_JAR_PATH: Path to local jars if not building from source.
 #   - PLUGIN_JAR: Path to a built spark-rapids plugin jar, the default points to the target directory
 #   - INTEGRATION_TEST_VERSION_OVERRIDE: Overrides the auto-detected shim version.
+#   - EXTRA_MAVEN_CLASSPATH: Colon- or comma-separated local jars to use with
+#     spark.driver.extraClassPath and spark.executor.extraClassPath instead of --jars/--packages.
+#     ICEBERG_EXTRA_CLASSPATH is accepted as a deprecated alias.
 #
 # Script Flow:
 #   1. Setup and Checks: Validates environment and detects Spark/Scala versions.
@@ -45,6 +50,9 @@
 # Example Usage:
 #   To run all tests, including Avro tests:
 #     INCLUDE_SPARK_AVRO_JAR=true ./run_pyspark_from_build.sh
+#
+#   To run without injecting an external spark-protobuf jar:
+#     INCLUDE_SPARK_PROTOBUF_JAR=false ./run_pyspark_from_build.sh
 #
 #   To run a specific test:
 #     TEST=my_test ./run_pyspark_from_build.sh
@@ -57,6 +65,132 @@
 # ============================================================================
 
 set -ex
+
+find_rapids_jars() {
+    local jar_dir=$1
+    local jar_suffix=$2
+    local error_message=$3
+    local allow_missing=${4:-0}
+    local jars
+
+    # Follow symlinks, ignore directories, and prefer renamed artifacts.
+    jars=$(find -L "$jar_dir" -maxdepth 1 -type f -name "cudf-spark$jar_suffix" \
+        2>/dev/null | sort || true)
+    if [[ -z "$jars" ]]; then
+        jars=$(find -L "$jar_dir" -maxdepth 1 -type f -name "rapids-4-spark$jar_suffix" \
+            2>/dev/null | sort || true)
+    fi
+
+    if [[ -z "$jars" && "$allow_missing" == "0" ]]; then
+        printf 'ERROR: %s; searched %s and %s\n' "$error_message" \
+            "$jar_dir/cudf-spark$jar_suffix" "$jar_dir/rapids-4-spark$jar_suffix" >&2
+        return 1
+    fi
+    printf '%s' "$jars"
+}
+
+print_spark_failure_diagnostics() {
+    local started=$1
+    shift
+    # Run on the test host before cluster cleanup; no dependency on bundle uploads.
+    if ! timeout --kill-after=5s 45s bash -s -- \
+        "$started" "${SPARK_WORKER_DIR:-$SPARK_HOME/work}" "$@" <<'SPARK_DIAGNOSTICS'
+set +x
+started=$1
+worker_dir=$2
+shift 2
+log_files=()
+crash_dirs=("$PWD")
+found_executor_logs=false
+for log in "$@"; do
+    [[ -f "$log" ]] || continue
+    if (( ${#log_files[@]} >= 16 )); then
+        echo "Additional worker logs omitted from console diagnostics"
+        break
+    fi
+    log_files+=("$log")
+    # Shutdown thread dumps can push the initiating error out of the tail.
+    printf '\n----- First Spark failure records: %s (bounded context) -----\n' "$log"
+    timeout --kill-after=1s 3s grep -m 3 -E -A 35 \
+        '\[ERROR\]|(^|[[:space:]])ERROR[[:space:]]|Exception in the executor plugin|cudaError' \
+        "$log" | head -c 65536 || true
+    printf '\n----- Spark driver/pytest log: %s (last 200 lines, at most 64 KiB) -----\n' "$log"
+    timeout --kill-after=1s 3s tail -c 65536 "$log" | tail -n 200 || true
+    # Include both default Spark and pytest file-log formats.
+    printf '\n----- Spark process identity and master/worker lifecycle -----\n'
+    timeout --kill-after=1s 3s grep -E -C 3 \
+        'Spark process identity:|[ .](Master|Worker|ExecutorRunner|StandaloneAppClient|StandaloneSchedulerBackend|TaskSchedulerImpl)[: ]' \
+        "$log" | tail -c 65536 | tail -n 200 || true
+done
+if (( ${#log_files[@]} > 0 )) &&
+    grep -qE '15002|Could not start Spark Connect GRPC service' "${log_files[@]}"; then
+    printf '\n----- Spark Connect port 15002 listener ownership -----\n'
+    timeout --kill-after=1s 3s ss -ltnp 'sport = :15002' || true
+fi
+if (( ${#log_files[@]} > 0 )); then
+    # Restrict executor logs to application IDs in this run's logs.
+    while IFS= read -r app_id; do
+        for executor_dir in "$worker_dir/$app_id"/*; do
+            [[ -d "$executor_dir" ]] || continue
+            crash_dirs+=("$executor_dir")
+            for stream in stdout stderr; do
+                [[ -f "$executor_dir/$stream" ]] || continue
+                found_executor_logs=true
+                printf '\n----- Spark executor %s (last 200 lines, at most 64 KiB) -----\n' "$executor_dir/$stream"
+                timeout --kill-after=1s 3s tail -c 65536 "$executor_dir/$stream" | tail -n 200 || true
+            done
+        done
+    done < <(grep -hoE 'app-[0-9]+-[0-9]+' "${log_files[@]}" | sort -u)
+fi
+if [[ "$found_executor_logs" == false ]]; then
+    echo "No local executor stdout/stderr found for application IDs in this run's logs"
+fi
+# Fatal-error headers only, scoped to this run; not full JVM dumps or environments.
+for directory in "${crash_dirs[@]}"; do
+    while IFS= read -r -d '' crash_log; do
+        printf '\n----- JVM fatal-error header: %s -----\n' "$crash_log"
+        timeout --kill-after=1s 3s grep -m 25 '^#' "$crash_log" || true
+    done < <(find "$directory" -maxdepth 1 -type f -name 'hs_err_pid*.log' \
+        -newermt "@$started" -print0)
+done
+SPARK_DIAGNOSTICS
+    then
+        echo "Spark failure diagnostics incomplete"
+    fi
+}
+
+run_integration_tests() {
+    local started status=0
+    started=$(date +%s)
+    "$@" || status=$?
+    if (( status != 0 )); then
+        echo "FAILED integration tests (exit=$status, run_dir=$RUN_DIR)"
+        print_spark_failure_diagnostics "$started" "$RUN_DIR"/*_worker_logs.log || true
+    fi
+    return "$status"
+}
+
+is_databricks_runtime_arg() {
+    local expect_runtime_env_value=false
+    local runtime_env=""
+    local arg
+    for arg in "$@"; do
+        if [[ "$expect_runtime_env_value" == "true" ]]; then
+            runtime_env="$arg"
+            expect_runtime_env_value=false
+            continue
+        fi
+        case "$arg" in
+            --runtime_env)
+                expect_runtime_env_value=true
+                ;;
+            --runtime_env=*)
+                runtime_env="${arg#*=}"
+                ;;
+        esac
+    done
+    [[ "${runtime_env,,}" == "databricks" ]]
+}
 
 SCRIPTPATH="$( cd "$(dirname "$0")" >/dev/null 2>&1 ; pwd -P )"
 cd "$SCRIPTPATH"
@@ -79,7 +213,7 @@ else
     # PySpark uses ".dev0" for "-SNAPSHOT" and either ".dev" for "preview" or ".devN" for "previewN"
     # https://github.com/apache/spark/blob/66f25e314032d562567620806057fcecc8b71f08/dev/create-release/release-build.sh#L267
     VERSION_STRING=$(PYTHONPATH=${SPARK_HOME}/python:${PY4J_FILE} python -c \
-        "import pyspark, re; print(re.sub('\.dev[012]?$', '', pyspark.__version__))"
+        "import pyspark, re; print(re.sub(r'\.dev[012]?$', '', pyspark.__version__))"
     )
     SCALA_VERSION=`$SPARK_HOME/bin/pyspark --version 2>&1| grep Scala | awk '{split($4,v,"."); printf "%s.%s", v[1], v[2]}'`
 
@@ -100,7 +234,9 @@ else
     # support alternate local jars NOT building from the source code
     if [ -d "$LOCAL_JAR_PATH" ]; then
         AVRO_JARS=$(echo "$LOCAL_JAR_PATH"/spark-avro*.jar)
-        PLUGIN_JAR=$(echo "$LOCAL_JAR_PATH"/rapids-4-spark_*.jar)
+        PROTOBUF_JARS=$(echo "$LOCAL_JAR_PATH"/spark-protobuf*.jar)
+        # Prefer renamed artifacts while accepting legacy JARs supplied by existing jobs.
+        PLUGIN_JAR=$(find_rapids_jars "$LOCAL_JAR_PATH" '_*.jar' 'No plugin JAR found')
         if [ -f $(echo $LOCAL_JAR_PATH/parquet-hadoop*.jar) ]; then
             export INCLUDE_PARQUET_HADOOP_TEST_JAR=true
             PARQUET_HADOOP_TESTS=$(echo $LOCAL_JAR_PATH/parquet-hadoop*.jar)
@@ -112,10 +248,15 @@ else
             PARQUET_HADOOP_TESTS=
         fi
         # the integration-test-spark3xx.jar, should not include the integration-test-spark3xxtest.jar
-        TEST_JARS=$(echo "$LOCAL_JAR_PATH"/rapids-4-spark-integration-tests*-$INTEGRATION_TEST_VERSION.jar)
+        # Integration-test helper JARs are optional for spark-shell smoke tests.
+        TEST_JARS=$(find_rapids_jars "$LOCAL_JAR_PATH" \
+            "-integration-tests*-$INTEGRATION_TEST_VERSION.jar" \
+            "No integration-tests JAR found for $INTEGRATION_TEST_VERSION" \
+            "${SPARK_SHELL_SMOKE_TEST:-0}")
     else
         [[ "$SCALA_VERSION" != "2.12"  ]] && TARGET_DIR=${TARGET_DIR/integration_tests/scala$SCALA_VERSION\/integration_tests}
         AVRO_JARS=$(echo "$TARGET_DIR"/dependency/spark-avro*.jar)
+        PROTOBUF_JARS=$(echo "$TARGET_DIR"/dependency/spark-protobuf*.jar)
         PARQUET_HADOOP_TESTS=$(echo "$TARGET_DIR"/dependency/parquet-hadoop*.jar)
         # remove the log4j.properties file so it doesn't conflict with ours, ignore errors
         # if it isn't present or already removed
@@ -124,9 +265,14 @@ else
         # Make sure we have Parquet version >= 1.12 in the dependency
         LOWEST_PARQUET_JAR=$(echo -e "$MIN_PARQUET_JAR\n$PARQUET_HADOOP_TESTS" | sort -V | head -1)
         export INCLUDE_PARQUET_HADOOP_TEST_JAR=$([[ "$LOWEST_PARQUET_JAR" == "$MIN_PARQUET_JAR" ]] && echo true || echo false)
-        PLUGIN_JAR=${PLUGIN_JAR:-$(echo "$TARGET_DIR"/../../dist/target/rapids-4-spark_*.jar)}
+        PLUGIN_JAR=${PLUGIN_JAR:-$(find_rapids_jars "$TARGET_DIR/../../dist/target" \
+            '_*.jar' 'No plugin JAR found')}
         # the integration-test-spark3xx.jar, should not include the integration-test-spark3xxtest.jar
-        TEST_JARS=$(echo "$TARGET_DIR"/rapids-4-spark-integration-tests*-$INTEGRATION_TEST_VERSION.jar)
+        # Integration-test helper JARs are optional for spark-shell smoke tests.
+        TEST_JARS=$(find_rapids_jars "$TARGET_DIR" \
+            "-integration-tests*-$INTEGRATION_TEST_VERSION.jar" \
+            "No integration-tests JAR found for $INTEGRATION_TEST_VERSION" \
+            "${SPARK_SHELL_SMOKE_TEST:-0}")
     fi
 
     # `./run_pyspark_from_build.sh` runs all the tests excluding the avro tests in 'avro_test.py'.
@@ -141,9 +287,30 @@ else
         AVRO_JARS=""
     fi
 
-    # ALL_JARS includes dist.jar integration-test.jar avro.jar parquet.jar if they exist
+    INCLUDE_SPARK_PROTOBUF_JAR_REQUESTED=$(echo "${INCLUDE_SPARK_PROTOBUF_JAR}" | tr '[:upper:]' '[:lower:]')
+    PROTOBUF_JAR_COUNT=$(readlink -e $PROTOBUF_JARS 2>/dev/null | wc -l)
+    if is_databricks_runtime_arg "$@"; then
+        export INCLUDE_SPARK_PROTOBUF_JAR=false
+        PROTOBUF_JARS=""
+    elif [[ "$INCLUDE_SPARK_PROTOBUF_JAR_REQUESTED" != "false" \
+          && "$PROTOBUF_JAR_COUNT" -eq 1 ]];
+    then
+        export INCLUDE_SPARK_PROTOBUF_JAR=true
+    else
+        if [[ "$INCLUDE_SPARK_PROTOBUF_JAR_REQUESTED" != "false" \
+              && "$PROTOBUF_JAR_COUNT" -gt 1 ]]; then
+            >&2 echo "WARNING: Multiple spark-protobuf jars were found (matched: $PROTOBUF_JARS); not injecting spark-protobuf."
+        elif [[ "$INCLUDE_SPARK_PROTOBUF_JAR_REQUESTED" != "false" ]] \
+             && printf '%s\n' "3.4.0" "$VERSION_STRING" | sort -V | head -1 | grep -qx "3.4.0"; then
+            >&2 echo "WARNING: a spark-protobuf jar was not found (searched: $PROTOBUF_JARS); protobuf tests will be skipped."
+        fi
+        export INCLUDE_SPARK_PROTOBUF_JAR=false
+        PROTOBUF_JARS=""
+    fi
+
+    # ALL_JARS includes dist.jar integration-test.jar avro.jar parquet.jar protobuf.jar if they exist
     # Remove non-existing paths and canonicalize the paths including get rid of links and `..`
-    ALL_JARS=$(readlink -e $PLUGIN_JAR $TEST_JARS $AVRO_JARS $PARQUET_HADOOP_TESTS || true)
+    ALL_JARS=$(readlink -e $PLUGIN_JAR $TEST_JARS $AVRO_JARS $PARQUET_HADOOP_TESTS $PROTOBUF_JARS || true)
     # `:` separated jars
     ALL_JARS="${ALL_JARS//$'\n'/:}"
 
@@ -228,9 +395,9 @@ else
         # 0 is more efficient
         TEST_PARALLEL_OPTS=()
     elif [[ ${TEST_PARALLEL} -gt ${MAX_PARALLEL} ]]; then
-        TEST_PARALLEL_OPTS=("-n" "$MAX_PARALLEL")
+        TEST_PARALLEL_OPTS=("-n" "$MAX_PARALLEL" "--dist" "worksteal")
     else
-        TEST_PARALLEL_OPTS=("-n" "$TEST_PARALLEL")
+        TEST_PARALLEL_OPTS=("-n" "$TEST_PARALLEL" "--dist" "worksteal")
     fi
 
     mkdir -p "$TARGET_DIR"
@@ -258,6 +425,7 @@ else
 
     RUN_TESTS_COMMAND=(
         "$SCRIPTPATH"/runtests.py
+        -c "$LOCAL_ROOTDIR/pytest.ini"
         --rootdir "$LOCAL_ROOTDIR"
     )
     if [[ "${TESTS}" == "" ]]; then
@@ -288,11 +456,41 @@ else
 
     SPARK_TASK_MAXFAILURES=${SPARK_TASK_MAXFAILURES:-1}
 
-    if [[ "${PYSP_TEST_spark_shuffle_manager}" =~ "RapidsShuffleManager" ]]; then
-        # If specified shuffle manager, set `extraClassPath` due to issue https://github.com/NVIDIA/spark-rapids/issues/5796
-        # Remove this line if the issue is fixed
-        export PYSP_TEST_spark_driver_extraClassPath="${ALL_JARS}"
-        export PYSP_TEST_spark_executor_extraClassPath="${ALL_JARS}"
+    # ICEBERG_EXTRA_CLASSPATH is the original name of this variable, kept working for callers
+    # that have not moved to the format-neutral name yet.
+    EXTRA_MAVEN_CLASSPATH="${EXTRA_MAVEN_CLASSPATH:-${ICEBERG_EXTRA_CLASSPATH}}"
+    EXTRA_MAVEN_CLASSPATH_COMMA="${EXTRA_MAVEN_CLASSPATH//:/,}"
+    if [[ -n "${EXTRA_MAVEN_CLASSPATH_COMMA}" ]]; then
+        if [[ -n "${PYSP_TEST_spark_jars_packages}" ]]; then
+            >&2 echo "EXTRA_MAVEN_CLASSPATH cannot be used with PYSP_TEST_spark_jars_packages."
+            >&2 echo "Use local jar paths in EXTRA_MAVEN_CLASSPATH instead of Maven coordinates."
+            exit 1
+        fi
+        if [[ -n "${PYSP_TEST_spark_jars}" ]]; then
+            PYSP_TEST_spark_jars="${PYSP_TEST_spark_jars},${EXTRA_MAVEN_CLASSPATH_COMMA}"
+        else
+            PYSP_TEST_spark_jars="${EXTRA_MAVEN_CLASSPATH_COMMA}"
+        fi
+    fi
+
+    if [[ "${PYSP_TEST_spark_shuffle_manager}" =~ "RapidsShuffleManager" ||
+          -n "${EXTRA_MAVEN_CLASSPATH_COMMA}" ]]; then
+        # The RAPIDS shuffle manager and Iceberg package-private access tests need the plugin
+        # and dependency jars on extraClassPath instead of spark.jars/spark.jars.packages.
+        EXTRA_CLASSPATH="${ALL_JARS}"
+        if [[ -n "${PYSP_TEST_spark_jars}" ]]; then
+            EXTRA_CLASSPATH="${EXTRA_CLASSPATH}:${PYSP_TEST_spark_jars//,/:}"
+        fi
+        if [[ -n "${PYSP_TEST_spark_driver_extraClassPath}" ]]; then
+            EXTRA_CLASSPATH="${PYSP_TEST_spark_driver_extraClassPath}:${EXTRA_CLASSPATH}"
+        fi
+        EXECUTOR_EXTRA_CLASSPATH="${EXTRA_CLASSPATH}"
+        if [[ -n "${PYSP_TEST_spark_executor_extraClassPath}" ]]; then
+            EXECUTOR_EXTRA_CLASSPATH="${PYSP_TEST_spark_executor_extraClassPath}:${EXECUTOR_EXTRA_CLASSPATH}"
+        fi
+        export PYSP_TEST_spark_driver_extraClassPath="${EXTRA_CLASSPATH}"
+        export PYSP_TEST_spark_executor_extraClassPath="${EXECUTOR_EXTRA_CLASSPATH}"
+        unset PYSP_TEST_spark_jars
     else
         export PYSP_TEST_spark_jars="${ALL_JARS//:/,}"
     fi
@@ -311,7 +509,16 @@ else
     # we enable the java property in the driver and executor, in case the tests are running in 
     # local mode or in standalone mode.
     ENABLE_TEST_FEATURES="-Dcom.nvidia.spark.rapids.runningTests=true"
-    DRIVER_EXTRA_JAVA_OPTIONS="-ea -Duser.timezone=$TZ -Ddelta.log.cacheSize=$deltaCacheSize"
+    # Opt-in Spark testing mode (driver only). With -Dspark.testing=true Spark's Utils.isTesting
+    # turns on internal-contract guards that are silent in production, e.g. the DSv2
+    # computeStats-before-pushdown check. See NVIDIA/spark-rapids#14950 and #14927. Driver-only is
+    # enough for the planning/optimizer guards and keeps the blast radius off the executors.
+    SPARK_TESTING_OPTS=""
+    if [[ "${SPARK_TESTING_ENABLED:-0}" == "1" ]]; then
+        SPARK_TESTING_OPTS="-Dspark.testing=true"
+        [[ -n "${SPARK_HOME:-}" ]] && SPARK_TESTING_OPTS="$SPARK_TESTING_OPTS -Dspark.test.home=$SPARK_HOME"
+    fi
+    DRIVER_EXTRA_JAVA_OPTIONS="-ea -Duser.timezone=$TZ -Ddelta.log.cacheSize=$deltaCacheSize $SPARK_TESTING_OPTS"
     export PYSP_TEST_spark_driver_extraJavaOptions="$DRIVER_EXTRA_JAVA_OPTIONS $COVERAGE_SUBMIT_FLAGS $ENABLE_TEST_FEATURES"
     export PYSP_TEST_spark_executor_extraJavaOptions="-ea -Duser.timezone=$TZ $ENABLE_TEST_FEATURES"
 
@@ -331,7 +538,6 @@ else
     # Not the default 2G but should be large enough for a single batch for all data (we found
     # 200 MiB being allocated by a single test at most, and we typically have 4 tasks.
     export PYSP_TEST_spark_rapids_sql_batchSizeBytes='100m'
-    export PYSP_TEST_spark_rapids_sql_regexp_maxStateMemoryBytes='300m'
 
     export PYSP_TEST_spark_hadoop_hive_exec_scratchdir="$RUN_DIR/hive"
 
@@ -397,20 +603,6 @@ else
         export PYSP_TEST_spark_executorEnv_SPARK_RAPIDS_RETRY_COVERAGE_TRACKING="${SPARK_RAPIDS_RETRY_COVERAGE_TRACKING}"
     fi
 
-    # Turns on $LOAD_HYBRID_BACKEND and setup the filepath of hybrid backend jars, to activate the
-    # hybrid backend while running subsequent integration tests.
-    if [[ "$LOAD_HYBRID_BACKEND" -eq 1 ]]; then
-      if [ -z "${HYBRID_BACKEND_JARS}" ]; then
-        echo "Error: Environment HYBRID_BACKEND_JARS is not set."
-        exit 1
-      fi
-      export PYSP_TEST_spark_jars="${PYSP_TEST_spark_jars},${HYBRID_BACKEND_JARS//:/,}"
-      export PYSP_TEST_spark_rapids_sql_hybrid_loadBackend=true
-      export PYSP_TEST_spark_memory_offHeap_enabled=true
-      export PYSP_TEST_spark_memory_offHeap_size=512M
-      export PYSP_TEST_spark_gluten_loadLibFromJar=true
-    fi
-
     SPARK_SHELL_SMOKE_TEST="${SPARK_SHELL_SMOKE_TEST:-0}"
     EXPLAIN_ONLY_CPU_SMOKE_TEST="${EXPLAIN_ONLY_CPU_SMOKE_TEST:-0}"
     SPARK_CONNECT_SMOKE_TEST="${SPARK_CONNECT_SMOKE_TEST:-0}"
@@ -424,8 +616,12 @@ else
         if [[ "${PYSP_TEST_spark_shuffle_manager}" != "" ]]; then
             SPARK_SHELL_ARGS_ARR+=(
                 --conf spark.shuffle.manager="${PYSP_TEST_spark_shuffle_manager}"
+            )
+        fi
+        if [[ -n "$PYSP_TEST_spark_driver_extraClassPath" ]]; then
+            SPARK_SHELL_ARGS_ARR+=(
                 --driver-class-path "${PYSP_TEST_spark_driver_extraClassPath}"
-                --conf spark.executor.extraClassPath="${PYSP_TEST_spark_driver_extraClassPath}"
+                --conf spark.executor.extraClassPath="${PYSP_TEST_spark_executor_extraClassPath:-$PYSP_TEST_spark_driver_extraClassPath}"
             )
         elif [[ -n "$PYSP_TEST_spark_jars_packages" ]]; then
             SPARK_SHELL_ARGS_ARR+=(--packages "${PYSP_TEST_spark_jars_packages}")
@@ -436,25 +632,57 @@ else
         if [[ -n "$PYSP_TEST_spark_jars_repositories" ]]; then
             SPARK_SHELL_ARGS_ARR+=(--repositories "${PYSP_TEST_spark_jars_repositories}")
         fi
+
+        if [[ -n "$PYSP_TEST_spark_jars_ivySettings" ]]; then
+            SPARK_SHELL_ARGS_ARR+=(--conf "spark.jars.ivySettings=${PYSP_TEST_spark_jars_ivySettings}")
+        fi
+
         # NOTE grep is used not only for checking the output but also
         # to workaround the fact that spark-shell catches all failures.
         # In this test it exits not because of the failure but because it encounters
         # an EOF on stdin and injects a ":quit" command. Without a grep check
         # the exit code would be success 0 regardless of the exceptions.
         #
-        <<< 'spark.range(100).agg(Map("id" -> "sum")).collect()' \
-            "${SPARK_HOME}"/bin/spark-shell "${SPARK_SHELL_ARGS_ARR[@]}" 2>/dev/null \
-            | grep -F 'res0: Array[org.apache.spark.sql.Row] = Array([4950])'
-        echo "SUCCESS spark-shell smoke test"
+        # Capture combined stdout/stderr to a log so we can dump diagnostics
+        # on failure. Previously stderr was discarded, which made CI failures
+        # in this step opaque (the only signal was a non-zero grep exit).
+        smoke_log=$(mktemp -t spark-shell-smoke.XXXXXX.log)
+        smoke_started=$(date +%s)
+        # Worker reports executor termination and exit status at INFO, even when
+        # the executor itself leaves no useful stderr. Keep this local to the smoke test.
+        if <<< 'sc.setLogLevel("INFO"); spark.range(100).agg(Map("id" -> "sum")).collect()' \
+                "${SPARK_HOME}"/bin/spark-shell "${SPARK_SHELL_ARGS_ARR[@]}" 2>&1 \
+                | tee "$smoke_log" \
+                | grep -F 'res0: Array[org.apache.spark.sql.Row] = Array([4950])'; then
+            smoke_statuses=("${PIPESTATUS[@]}")
+        else
+            smoke_statuses=("${PIPESTATUS[@]}")
+        fi
+        if (( smoke_statuses[0] == 0 && smoke_statuses[1] == 0 && smoke_statuses[2] == 0 )); then
+            rm -f "$smoke_log"
+            echo "SUCCESS spark-shell smoke test"
+        else
+            echo "FAILED spark-shell smoke test (spark-shell exit=${smoke_statuses[0]}, tee exit=${smoke_statuses[1]}, grep exit=${smoke_statuses[2]})"
+            print_spark_failure_diagnostics "$smoke_started" "$smoke_log" || true
+            rm -f "$smoke_log"
+            exit 1
+        fi
     elif [[ "${EXPLAIN_ONLY_CPU_SMOKE_TEST}" != "0" ]]; then
         echo "Running explainOnly mode on CPU smoke test..."
         SPARK_SHELL_ARGS_ARR=(
             --master local[2]
-            --jars "${PYSP_TEST_spark_jars}"
             --conf spark.plugins=com.nvidia.spark.SQLPlugin
             --conf spark.deploy.maxExecutorRetries=0
             --conf spark.rapids.sql.mode=explainOnly
         )
+        if [[ -n "$PYSP_TEST_spark_driver_extraClassPath" ]]; then
+            SPARK_SHELL_ARGS_ARR+=(
+                --driver-class-path "${PYSP_TEST_spark_driver_extraClassPath}"
+                --conf spark.executor.extraClassPath="${PYSP_TEST_spark_executor_extraClassPath:-$PYSP_TEST_spark_driver_extraClassPath}"
+            )
+        else
+            SPARK_SHELL_ARGS_ARR+=(--jars "${PYSP_TEST_spark_jars}")
+        fi
         output=$(<<< 'spark.range(100).agg(Map("id" -> "sum")).collect()' \
             CUDA_VISIBLE_DEVICES="" "${SPARK_HOME}"/bin/spark-shell "${SPARK_SHELL_ARGS_ARR[@]}" 2>&1)
         grep 'WARN RapidsPluginUtils: RAPIDS Accelerator is in explain only mode' <<< "$output"
@@ -477,6 +705,16 @@ else
             SERVER_JARS="$PYSP_TEST_spark_jars"
         elif [[ -n "$ALL_JARS" ]]; then
             SERVER_JARS="${ALL_JARS//:/,}"
+        fi
+
+        SPARK_SHELL_ARGS_ARR=(
+            --master local-cluster[1,2,1024]
+            --conf spark.plugins=com.nvidia.spark.SQLPlugin
+            --packages "$CONNECT_PACKAGES"
+            ${SERVER_JARS:+--jars "$SERVER_JARS"}
+        )
+        if [[ -n "$PYSP_TEST_spark_jars_ivySettings" ]]; then
+            SPARK_SHELL_ARGS_ARR+=(--conf "spark.jars.ivySettings=${PYSP_TEST_spark_jars_ivySettings}")
         fi
 
         # Helper: check if port is listening
@@ -511,6 +749,16 @@ else
         CONNECT_SERVER_URL="sc://${CONNECT_HOST}:${CONNECT_PORT}"
 
         cleanup_connect_server() {
+            # dump connect server logs for troubleshooting
+            local connect_server_logs=("$SPARK_HOME"/logs/*SparkConnectServer*.out)
+            if [[ -f "${connect_server_logs[0]}" ]]; then
+                for f in "${connect_server_logs[@]}"; do
+                    echo "=== $f ==="
+                    cat "$f" || true
+                done
+            else
+                echo "No Spark Connect server .out log found in $SPARK_HOME/logs"
+            fi
             if [[ -f "${SPARK_HOME}/sbin/stop-connect-server.sh" ]]; then
                 timeout 20 "${SPARK_HOME}/sbin/stop-connect-server.sh" || true
             fi
@@ -520,10 +768,7 @@ else
         trap cleanup_connect_server EXIT
 
         if ! start_output=$("${SPARK_HOME}/sbin/start-connect-server.sh" \
-            --master local-cluster[1,2,1024] \
-            --conf spark.plugins=com.nvidia.spark.SQLPlugin \
-            --packages "$CONNECT_PACKAGES" \
-            ${SERVER_JARS:+--jars "$SERVER_JARS"} 2>&1); then
+            "${SPARK_SHELL_ARGS_ARR[@]}" 2>&1); then
           echo "ERROR: Spark Connect server failed to launch"
           printf "%s\n" "$start_output" | tail -n 200
           exit 1
@@ -536,7 +781,7 @@ else
                 service_ready=1
                 break
             fi
-            sleep 1
+            sleep 10
         done
         if (( service_ready != 1 )); then
             echo "ERROR: Connect server failed to start on ${CONNECT_HOST}:${CONNECT_PORT}"
@@ -556,12 +801,13 @@ else
         esac
 
         CONNECT_CLIENT_VENV="${RUN_DIR}/connect_client_venv"
-        python -m venv "$CONNECT_CLIENT_VENV"
-        "$CONNECT_CLIENT_VENV/bin/python" -m pip install --upgrade pip >/dev/null
-        "$CONNECT_CLIENT_VENV/bin/python" -m pip install --no-cache-dir "$CONNECT_PIP_PACKAGE==${VERSION_STRING}" > /dev/null
+        # The server's PYTHONPATH can shadow the venv's PySpark and gRPC during both install and import.
+        PYTHONPATH='' python -m venv "$CONNECT_CLIENT_VENV"
+        PYTHONPATH='' "$CONNECT_CLIENT_VENV/bin/python" -m pip install --upgrade pip >/dev/null
+        PYTHONPATH='' "$CONNECT_CLIENT_VENV/bin/python" -m pip install --no-cache-dir "$CONNECT_PIP_PACKAGE==${VERSION_STRING}" > /dev/null
 
         # Run a simple query using the Connect client and assert expected result and GPU operator in the plan
-        output=$(CONNECT_URL="$CONNECT_SERVER_URL" \
+        output=$(PYTHONPATH='' CONNECT_URL="$CONNECT_SERVER_URL" \
             timeout 120s "$CONNECT_CLIENT_VENV/bin/python" - <<'PY'
 import os
 from pyspark.sql import SparkSession
@@ -591,14 +837,15 @@ PY
         echo "SUCCESS Spark Connect smoke test"
     elif ((${#TEST_PARALLEL_OPTS[@]} > 0));
     then
-        exec python "${RUN_TESTS_COMMAND[@]}" "${TEST_PARALLEL_OPTS[@]}" "${TEST_COMMON_OPTS[@]}"
+        run_integration_tests python "${RUN_TESTS_COMMAND[@]}" "${TEST_PARALLEL_OPTS[@]}" "${TEST_COMMON_OPTS[@]}"
     else
         if [[ "$USE_WORKER_LOGS" == "1" ]]; then
           # Setting the extraJavaOptions again to set the log4j confs that will be needed for writing logs in the expected location
           # We have to export it again because we want to be able to let the user override these confs by setting them on the
           # command-line using the COVERAGE_SUBMIT_FLAGS which won't be possible if we were to just say
           # export $PYSP_TEST_spark_driver_extraJavaOptions = "$PYSP_TEST_spark_driver_extraJavaOptions $LOG4J_CONF"
-          LOG4J_CONF="-Dlog4j.configuration=file://$STD_INPUT_PATH/pytest_log4j.properties -Dlogfile=$RUN_DIR/gw0_worker_logs.log"
+          local_rootdir_abs=$(cd "$LOCAL_ROOTDIR" && pwd -P)
+          LOG4J_CONF="-Dlog4j.configuration=file://$local_rootdir_abs/src/test/resources/pytest_log4j.properties -Dlogfile=$RUN_DIR/gw0_worker_logs.log"
           export PYSP_TEST_spark_driver_extraJavaOptions="$DRIVER_EXTRA_JAVA_OPTIONS $LOG4J_CONF $COVERAGE_SUBMIT_FLAGS $ENABLE_TEST_FEATURES"
         fi
 
@@ -639,7 +886,7 @@ PY
         # Don't forget to set TEST_PARALLEL=1 to ensure local mode spark 
         # export SPARK_SUBMIT_OPTS="-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=5005"
 
-        exec "$SPARK_HOME"/bin/spark-submit "${jarOpts[@]}" \
+        run_integration_tests "$SPARK_HOME"/bin/spark-submit "${jarOpts[@]}" \
             --driver-java-options "$driverJavaOpts" \
             $SPARK_SUBMIT_FLAGS \
             --conf 'spark.rapids.memory.gpu.allocSize='"$gpuAllocSize" \

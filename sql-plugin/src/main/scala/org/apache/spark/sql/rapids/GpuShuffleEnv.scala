@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,20 +18,98 @@ package org.apache.spark.sql.rapids
 
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
+import ai.rapids.cudf.Cuda
 import com.nvidia.spark.rapids._
+import com.nvidia.spark.rapids.RowBasedShuffleChecksumConf
 import com.nvidia.spark.rapids.shims.ShuffleManagerShimUtils
 
 import org.apache.spark.{SparkConf, SparkEnv}
-import org.apache.spark.internal.Logging
+import org.apache.spark.internal.{config, Logging}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.execution.ExecutorBroadcastCache
+import org.apache.spark.util.Utils
 
 class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
+  private var initializedBroadcastCache:
+      Option[ExecutorBroadcastCache[SpillableColumnarBatch]] = None
+  private var broadcastCacheClosed = false
+
+  protected def createBroadcastCache(): ExecutorBroadcastCache[SpillableColumnarBatch] =
+    new ExecutorBroadcastCache[SpillableColumnarBatch](owned => {
+      // Unregister can run on an RPC thread that has not selected this executor's device.
+      GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
+      Arm.withResource(owned)(_ => ())
+    })
+
+  private[rapids] def broadcastCache:
+      ExecutorBroadcastCache[SpillableColumnarBatch] = synchronized {
+    require(!broadcastCacheClosed, "Executor broadcast cache is closed")
+    initializedBroadcastCache.getOrElse {
+      val cache = createBroadcastCache()
+      initializedBroadcastCache = Some(cache)
+      cache
+    }
+  }
+
+  private[rapids] def isBroadcastCacheInitialized: Boolean = synchronized {
+    initializedBroadcastCache.nonEmpty
+  }
+
+  private[rapids] def invalidateBroadcastAndThen(id: Int)(cleanup: => Unit): Unit = {
+    // Cleanup must not initialize an unused feature, or consult task-local SQL configuration.
+    val cache = synchronized { initializedBroadcastCache }
+    Utils.tryWithSafeFinally {
+      cache.foreach(_.invalidate(id))
+    } {
+      cleanup
+    }
+  }
+
+  private[rapids] def reclaimBroadcastAndThen(id: Int, isStopped: () => Boolean)(
+      catalogReclaim: => ShuffleReclaimResult): (ShuffleReclaimResult, Int, Long) = {
+    val cache = synchronized { initializedBroadcastCache }
+    var detached = (0, 0L)
+    var result: ShuffleReclaimResult = null
+    Utils.tryWithSafeFinally {
+      try {
+        cache.foreach { c => detached = c.reclaim(id, isStopped, _.sizeInBytes) }
+      } catch {
+        // Thrown on, it would report the reclaim FAILED for a catalog that freed its buffers.
+        case NonFatal(e) =>
+          logWarning(s"Failed to dispose a cached broadcast build of shuffle $id while " +
+            "reclaiming it", e)
+      }
+    } {
+      result = catalogReclaim
+    }
+    (result, detached._1, detached._2)
+  }
+
+  private[rapids] def closeBroadcastCacheAndThen(cleanup: => Unit): Unit = {
+    val cache = synchronized {
+      broadcastCacheClosed = true
+      val initialized = initializedBroadcastCache
+      initializedBroadcastCache = None
+      initialized
+    }
+    Utils.tryWithSafeFinally {
+      cache.foreach(_.close())
+    } {
+      cleanup
+    }
+  }
+
   private var shuffleCatalog: ShuffleBufferCatalog = _
   private var shuffleReceivedBufferCatalog: ShuffleReceivedBufferCatalog = _
+  private var multithreadedCatalog: MultithreadedShuffleBufferCatalog = _
 
-  private lazy val conf = SparkEnv.get.conf
-
-  private lazy val isRapidsShuffleConfigured: Boolean =
-    GpuShuffleEnv.isRapidsShuffleConfigured(conf)
+  private lazy val isRapidsShuffleConfigured: Boolean = {
+    val conf = SparkEnv.get.conf
+    conf.contains("spark.shuffle.manager") &&
+      conf.get("spark.shuffle.manager") == GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS
+  }
 
   lazy val rapidsShuffleCodec: Option[TableCompressionCodec] = {
     val codecName = rapidsConf.shuffleCompressionCodec.toLowerCase(Locale.ROOT)
@@ -45,10 +123,32 @@ class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
 
   def init(): Unit = {
     if (isRapidsShuffleConfigured) {
-      shuffleCatalog =
-          new ShuffleBufferCatalog()
+      shuffleCatalog = new ShuffleBufferCatalog(
+        mapIdsCanRepeat = SparkEnv.get.conf.get(config.SHUFFLE_USE_OLD_FETCH_PROTOCOL))
       shuffleReceivedBufferCatalog =
           new ShuffleReceivedBufferCatalog()
+      // Initialize MultithreadedShuffleBufferCatalog for MULTITHREADED mode when:
+      // 1. skipMerge is enabled
+      // 2. External Shuffle Service is disabled (ESS cannot access in-memory catalog)
+      // 3. Off-heap memory limits are enabled (prevents OOM from unbounded buffer growth)
+      if (rapidsConf.isMultiThreadedShuffleManagerMode) {
+        if (!rapidsConf.isMultithreadedShuffleSkipMergeEnabled) {
+          logInfo("MultithreadedShuffleBufferCatalog disabled - " +
+            "spark.cudf.shuffle.multithreaded.skipMerge is false")
+        } else if (GpuShuffleEnv.isExternalShuffleEnabled) {
+          logWarning("MultithreadedShuffleBufferCatalog disabled - " +
+            "External Shuffle Service (ESS) is enabled. ESS cannot access in-memory catalog. " +
+            "Disable ESS (spark.shuffle.service.enabled=false) to use skipMerge feature.")
+        } else if (!rapidsConf.offHeapLimitEnabled) {
+          logWarning("MultithreadedShuffleBufferCatalog disabled - " +
+            "spark.cudf.memory.host.offHeapLimit.enabled is false. " +
+            "Without off-heap memory limits, shuffle buffers could grow unbounded and cause OOM. " +
+            "Set spark.cudf.memory.host.offHeapLimit.enabled=true to use skipMerge feature.")
+        } else {
+          multithreadedCatalog = new MultithreadedShuffleBufferCatalog()
+          logInfo("MultithreadedShuffleBufferCatalog enabled (ESS disabled, off-heap limits on)")
+        }
+      }
     }
   }
 
@@ -56,11 +156,16 @@ class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
 
   def getReceivedCatalog: ShuffleReceivedBufferCatalog = shuffleReceivedBufferCatalog
 
+  def getMultithreadedCatalog: Option[MultithreadedShuffleBufferCatalog] = {
+    Option(multithreadedCatalog)
+  }
+
   def getShuffleFetchTimeoutSeconds: Long = {
-    conf.getTimeAsSeconds("spark.network.timeout", "120s")
+    SparkEnv.get.conf.getTimeAsSeconds("spark.network.timeout", "120s")
   }
 }
 
+@scala.annotation.nowarn("cat=deprecation&origin=org.apache.spark.SparkEnv.shuffleManager")
 object GpuShuffleEnv extends Logging {
   def isUCXShuffleAndEarlyStart(conf: RapidsConf): Boolean = {
     conf.isUCXShuffleManagerMode &&
@@ -106,6 +211,17 @@ object GpuShuffleEnv extends Logging {
   def isSparkAuthenticateEnabled: Boolean = {
     val conf = SparkEnv.get.conf
     conf.getBoolean("spark.authenticate", false)
+  }
+
+  // Returns true if the order-independent (row-based) checksum feature is enabled.
+  // This Spark 4.1+ feature (SPARK-51756, SPARK-53575) computes row-based checksums
+  // in shuffle writers to detect non-deterministic output across task retries.
+  // Not yet supported by the RAPIDS Shuffle Manager (would require GPU-side checksum).
+  // Note: this is different from the older spark.shuffle.checksum.enabled (since Spark 3.2)
+  // which is for IO-level corruption diagnosis and IS supported by RAPIDS shuffle.
+  def isRowBasedChecksumEnabled: Boolean = {
+    val conf = SparkEnv.get.conf
+    RowBasedShuffleChecksumConf.isEnabled(SQLConf.get, conf)
   }
 
   //
@@ -174,6 +290,44 @@ object GpuShuffleEnv extends Logging {
     null
   } else {
     env.getCatalog
+  }
+
+  private[rapids] def getBroadcastCache: ExecutorBroadcastCache[SpillableColumnarBatch] = {
+    require(env != null, "GPU shuffle environment has not been initialized")
+    env.broadcastCache
+  }
+
+  def invalidateBroadcastAndThen(shuffleId: Int)(cleanup: => Unit): Unit = {
+    Option(env) match {
+      case Some(current) => current.invalidateBroadcastAndThen(shuffleId)(cleanup)
+      case None => cleanup
+    }
+  }
+
+  /**
+   * Detaches the cached builds of `shuffleId`, then runs `catalogReclaim`, whatever the detach
+   * did. A disposal failure is logged, and a fatal one is thrown once `catalogReclaim` has run.
+   *
+   * @return what `catalogReclaim` returned, how many builds were detached, and their bytes
+   */
+  def reclaimBroadcastAndThen(shuffleId: Int, isStopped: () => Boolean)(
+      catalogReclaim: => ShuffleReclaimResult): (ShuffleReclaimResult, Int, Long) = {
+    Option(env) match {
+      case Some(current) => current.reclaimBroadcastAndThen(shuffleId, isStopped)(catalogReclaim)
+      case None => (catalogReclaim, 0, 0L)
+    }
+  }
+
+  /** Retire cached builds before teardown, preserving errors while still running cleanup. */
+  def closeBroadcastCacheAndThen(cleanup: => Unit): Unit = {
+    Option(env) match {
+      case Some(current) => current.closeBroadcastCacheAndThen(cleanup)
+      case None => cleanup
+    }
+  }
+
+  def getMultithreadedCatalog: Option[MultithreadedShuffleBufferCatalog] = {
+    Option(env).flatMap(_.getMultithreadedCatalog)
   }
 
   private def validateRapidsShuffleManager(shuffManagerClassName: String): Unit = {

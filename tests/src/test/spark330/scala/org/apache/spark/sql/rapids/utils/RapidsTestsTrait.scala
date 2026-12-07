@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "330"}
+{"spark":["330","420"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
@@ -29,13 +29,17 @@ import org.scalactic.TripleEqualsSupport.Spread
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
+import org.apache.spark.SparkConf
+import org.apache.spark.sql.{Column, Row}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.ResolveTimeZone
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, ConvertToLocalRelation}
 import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData, MapData, TypeUtils}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.nvidia.DFUDFShims
+import org.apache.spark.sql.rapids.shims.TrampolineConnectShims
+import org.apache.spark.sql.rapids.shims.TrampolineConnectShims.{DataFrame, SparkSession}
 import org.apache.spark.sql.rapids.utils.RapidsQueryTestUtil.isNaNOrInf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
@@ -76,8 +80,8 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
           }
         }
       } finally {
-        SparkSession.clearActiveSession()
-        SparkSession.clearDefaultSession()
+        org.apache.spark.sql.SparkSession.clearActiveSession()
+        org.apache.spark.sql.SparkSession.clearDefaultSession()
       }
     }
     logInfo(
@@ -90,8 +94,7 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
 
   protected def initializeSession(): Unit = {
     if (_spark == null) {
-      val sparkBuilder = SparkSession
-        .builder()
+      val sparkBuilder = TrampolineConnectShims.getBuilder()
         .master(s"local[2]")
         // Avoid static evaluation for literal input by spark catalyst.
         .config(
@@ -130,11 +133,11 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
         .config("spark.rapids.sql.exec.CollectLimitExec", "true")
         .config("spark.rapids.sql.exec.FlatMapCoGroupsInPandasExec", "true")
         .config("spark.rapids.sql.exec.WindowInPandasExec", "true")
-        .config("spark.rapids.sql.hasExtendedYearValues", "false")
         .appName("rapids spark plugin running Vanilla Spark UT")
 
       _spark = sparkBuilder
         .config("spark.unsafe.exceptionOnMemoryLeak", "true")
+        .config(RapidsTestConf(new SparkConf(false)))
         .getOrCreate()
     }
   }
@@ -312,23 +315,22 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
 
     if(!isQualifiedForVectorizedParams(origExpr)) {
       logInfo(s"$origExpr is being evaluated with Scalar Parameter")
-      println(s"$origExpr is being evaluated with Scalar Parameter")
       expression = origExpr.transformUp {
         case BoundReference(ordinal, dataType, _) =>
           Literal(inputRow.asInstanceOf[GenericInternalRow].get(ordinal, dataType), dataType)
       }
-      resultDF = _spark.range(0, 1).select(Column(expression))
+      resultDF = _spark.range(0, 1).select(DFUDFShims.exprToColumn(expression))
       try {
         result = resultDF.collect()
       } catch {
-        case e : Exception =>
-          logWarning(s"Exception during resultDF.collect() for $expression: ${e.getMessage}", e)
+        case e: Exception if hasArithmeticCause(e) =>
+          logWarning(
+            s"Exception during resultDF.collect() for $expression: ${e.getMessage}", e)
           isComparedByString = true
           result = resultDF.select(Column(resultDF.columns(0)).cast("string")).collect()
       }
     } else {
       logInfo(s"$expression is being evaluated with Vectorized Parameter")
-      println(s"$expression is being evaluated with Vectorized Parameter")
       val typeHintForOrdinal : Map[Int, DataType] = expression.collect {
         // In spark UT testing expressions, they typically use `val s = 's.string.at(0)`
         // to define a bound reference with type string.
@@ -342,8 +344,16 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
         val empData = Seq(Row(1))
         _spark.createDataFrame(_spark.sparkContext.parallelize(empData), schema)
       }
-      resultDF = df.select(Column(expression))
-      result = resultDF.collect()
+      resultDF = df.select(DFUDFShims.exprToColumn(expression))
+      try {
+        result = resultDF.collect()
+      } catch {
+        case e: Exception if hasArithmeticCause(e) =>
+          logWarning(
+            s"Exception during resultDF.collect() for $expression: ${e.getMessage}", e)
+          isComparedByString = true
+          result = resultDF.select(Column(resultDF.columns(0)).cast("string")).collect()
+      }
     }
 
     TestStats.testUnitNumber = TestStats.testUnitNumber + 1
@@ -366,11 +376,30 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
       shouldNotFallback()
     }
     if (isComparedByString) {
-      if (!(checkResult(result.head.get(0), expected.toString, StringType, expression.nullable))) {
+      val actualStr = result.head.get(0)
+      val rawStr = if (expected == null) null else expected.toString
+      val catalystStr = try {
+        if (expected == null) {
+          null
+        } else {
+          val tz = Option(SQLConf.get.sessionLocalTimeZone)
+          val castExpr = Cast(
+            Literal.create(expected, expression.dataType), StringType, tz)
+          val evaluated = castExpr.eval(InternalRow.empty)
+          if (evaluated == null) null else evaluated.toString
+        }
+      } catch {
+        case _: Exception => null
+      }
+      val matched =
+        checkResult(actualStr, rawStr, StringType, expression.nullable) ||
+        checkResult(actualStr, catalystStr, StringType, expression.nullable)
+      if (!matched) {
         fail(
           s"Incorrect evaluation: $expression, " +
-            s"actual: ${result.head.get(0)}, " +
-            s"expected: $expected")
+            s"actual: $actualStr, " +
+            s"catalystExpected: $catalystStr, " +
+            s"rawExpected: $rawStr")
       }
     } else if (
       !(checkResult(result.head.get(0), expected, expression.dataType, expression.nullable)
@@ -389,6 +418,15 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
           s"actual: ${result.head.get(0)}, " +
           s"expected: $expected$input")
     }
+  }
+
+  private def hasArithmeticCause(e: Throwable): Boolean = {
+    var cur: Throwable = e
+    while (cur != null) {
+      if (cur.isInstanceOf[ArithmeticException]) return true
+      cur = cur.getCause
+    }
+    false
   }
 
   def shouldNotFallback(): Unit = {
@@ -458,7 +496,7 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
       }
     }
     }
-    val fields = structFileSeq.toSeq
+    val fields = structFileSeq.toArray
     _spark.internalCreateDataFrame(
       _spark.sparkContext.parallelize(Seq(inputRow)),
       StructType(fields))

@@ -17,7 +17,7 @@
 package com.nvidia.spark.rapids
 
 import ai.rapids.cudf.OutOfBoundsPolicy
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitTargetSizeInHalfGpu, withRestoreOnRetry, withRetry}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
@@ -26,7 +26,7 @@ import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.{InnerLike, JoinType, LeftOuter, RightOuter}
-import org.apache.spark.sql.rapids.execution.GatherMapsResult
+import org.apache.spark.sql.rapids.execution.{GatherMapsResult, JoinOutputColumns}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 trait TaskAutoCloseableResource extends AutoCloseable {
@@ -140,7 +140,6 @@ abstract class AbstractGpuJoinIterator(
   private def nextCbFromGatherer(): Option[ColumnarBatch] = {
     NvtxIdWithMetrics(gatherNvtxId, joinTime) {
       val minTargetSize = Math.min(targetSize, 64L * 1024 * 1024)
-      val targetSizeWrapper = AutoCloseableTargetSize(targetSize, minTargetSize)
       val ret = gathererStore.map { gather =>
         // This withRetry block will always return an iterator with one ColumnarBatch.
         // The gatherer tracks how many rows we have used already.  The withRestoreOnRetry
@@ -148,6 +147,9 @@ abstract class AbstractGpuJoinIterator(
         // GpuSplitAndRetryOOM, we retry with a smaller (halved) targetSize, so we are taking
         // less from the gatherer, but because the gatherer tracks how much is used, the
         // next call to this function will start in the right place.
+        val estimatedDataSize = (gather.numRowsLeft * gather.realCheapPerRowSizeEstimate).toLong
+        val targetSizeWrapper = AutoCloseableTargetSize(targetSize, minTargetSize,
+          estimatedDataSize)
         gather.checkpoint()
         withRetry(targetSizeWrapper, splitTargetSizeInHalfGpu) { attempt =>
           withRestoreOnRetry(gather) {
@@ -172,8 +174,27 @@ abstract class AbstractGpuJoinIterator(
   }
 }
 
+object SplittableJoinIterator {
+  /**
+   * Holds join state for a single stream-side batch, used for output sizing and join execution.
+   * At the minimum it holds an estimated or exact output row count.
+   */
+  trait PreparedJoinBatch extends AutoCloseable {
+    def numJoinRows: Long
+    override def close(): Unit = { /* Nothing to close by default */ }
+  }
+
+  object PreparedJoinBatch {
+    /** Create a prepared state that just holds a sizing row count. */
+    def apply(rows: Long): PreparedJoinBatch = new PreparedJoinBatch {
+      override val numJoinRows: Long = rows
+    }
+  }
+}
+
 /**
  * Base class for join iterators that split and spill batches to avoid GPU OOM errors.
+ * @tparam P state prepared for one stream-side batch
  * @param gatherNvtxId NvtxId to use for the NVTX range when producing the join gather maps
  * @param stream iterator to produce the batches for the streaming side input of the join
  * @param streamAttributes attributes corresponding to the streaming side input
@@ -183,7 +204,7 @@ abstract class AbstractGpuJoinIterator(
  * @param opTime metric to record time spent for this operation
  * @param joinTime metric to record GPU time spent in join
  */
-abstract class SplittableJoinIterator(
+abstract class SplittableJoinIterator[P <: SplittableJoinIterator.PreparedJoinBatch](
     gatherNvtxId: NvtxId,
     stream: Iterator[LazySpillableColumnarBatch],
     streamAttributes: Seq[Attribute],
@@ -203,22 +224,18 @@ abstract class SplittableJoinIterator(
   // If the join explodes this holds batches from the stream side split into smaller pieces.
   private val pendingSplits = scala.collection.mutable.Queue[LazySpillableColumnarBatch]()
 
-  // Optional column indices to gather from each side. None means gather all columns.
-  // Subclasses can set these to enable column filtering optimization.
-  protected var leftGatherColumnIndices: Option[Array[Int]] = None
-  protected var rightGatherColumnIndices: Option[Array[Int]] = None
-
-  protected def computeNumJoinRows(cb: LazySpillableColumnarBatch): Long
+  /** Prepare the state for this stream side batch. */
+  protected def prepareJoinBatch(cb: LazySpillableColumnarBatch): P
 
   /**
    * Create a join gatherer.
    * @param cb next column batch from the streaming side of the join
-   * @param numJoinRows if present, the number of join output rows computed for this batch
+   * @param prepared if present, the state prepared for this stream batch
    * @return some gatherer to use next or None if there is no next gatherer or the loop should try
    *         to build the gatherer again (e.g.: to skip a degenerate join result batch)
    */
   protected def createGatherer(cb: LazySpillableColumnarBatch,
-      numJoinRows: Option[Long]): Option[JoinGatherer]
+      prepared: Option[P]): Option[JoinGatherer]
 
   override def hasNextStreamBatch: Boolean = {
     isInitialJoin || pendingSplits.nonEmpty || stream.hasNext
@@ -235,24 +252,26 @@ abstract class SplittableJoinIterator(
       }
       opTime.ns {
         withResource(scb) { scb =>
-          val numJoinRows = computeNumJoinRows(scb)
+          withResource(prepareJoinBatch(scb)) { prepared =>
+            val numJoinRows = prepared.numJoinRows
 
-          // We want the gather maps size to be around the target size. There are two gather maps
-          // that are made up of ints, so compute how many rows on the stream side will produce the
-          // desired gather maps size.
-          val maxJoinRows = Math.max(1, targetSize / (2 * Integer.BYTES))
-          if (numJoinRows > maxJoinRows && scb.numRows > 1) {
-            // Need to split the batch to reduce the gather maps size. This takes a simplistic
-            // approach of assuming the data is uniformly distributed in the stream table.
-            val numSplits = Math.min(scb.numRows,
-              Math.ceil(numJoinRows.toDouble / maxJoinRows).toInt)
-            splitAndSave(scb.getBatch, numSplits)
+            // We want the gather maps size to be around the target size. There are two gather maps
+            // that are made up of ints, so compute how many rows on the stream side will produce
+            // the desired gather maps size.
+            val maxJoinRows = Math.max(1, targetSize / (2 * Integer.BYTES))
+            if (numJoinRows > maxJoinRows && scb.numRows > 1) {
+              // Need to split the batch to reduce the gather maps size. This takes a simplistic
+              // approach of assuming the data is uniformly distributed in the stream table.
+              val numSplits = Math.min(scb.numRows,
+                Math.ceil(numJoinRows.toDouble / maxJoinRows).toInt)
+              splitAndSave(scb.getBatch, numSplits)
 
-            // Return no gatherer so the outer loop will try again
-            return None
+              // Return no gatherer so the outer loop will try again
+              return None
+            }
+
+            createGatherer(scb, Some(prepared))
           }
-
-          createGatherer(scb, Some(numJoinRows))
         }
       }
     } else {
@@ -331,11 +350,6 @@ abstract class SplittableJoinIterator(
    * @param maps gather maps produced from a cudf join
    * @param leftData batch corresponding to the left table in the join
    * @param rightData batch corresponding to the right table in the join
-   * @param joinType the type of join being performed
-   * @param leftColumnIndices optional column indices to gather from left (None = all).
-   *                          If not provided, uses the instance field leftGatherColumnIndices.
-   * @param rightColumnIndices optional column indices to gather from right (None = all).
-   *                           If not provided, uses the instance field rightGatherColumnIndices.
    * @return some gatherer or None if there are no rows to gather in this join batch
    */
   protected def makeGatherer(
@@ -343,52 +357,57 @@ abstract class SplittableJoinIterator(
       leftData: LazySpillableColumnarBatch,
       rightData: LazySpillableColumnarBatch,
       joinType: JoinType,
-      leftColumnIndices: Option[Array[Int]] = None,
-      rightColumnIndices: Option[Array[Int]] = None): Option[JoinGatherer] = {
-    // Use provided indices or fall back to instance fields
-    val effectiveLeftIndices = leftColumnIndices.orElse(leftGatherColumnIndices)
-    val effectiveRightIndices = rightColumnIndices.orElse(rightGatherColumnIndices)
+      outputColumns: JoinOutputColumns = JoinOutputColumns()): Option[JoinGatherer] = {
     withResource(maps) { _ =>
-      val lazyLeftMap = LazySpillableGatherMap(maps.left, "left_map")
-      // Inner joins -- manifest the intersection of both left and right sides. The gather maps
-      //   contain the number of rows that must be manifested, and every index
-      //   must be within bounds, so we can skip the bounds checking.
-      //
-      // Left outer  -- Left outer manifests all rows for the left table. The left gather map
-      //   must contain valid indices, so we skip the check for the left side.
-      val leftOutOfBoundsPolicy = joinType match {
-        case _: InnerLike | LeftOuter => OutOfBoundsPolicy.DONT_CHECK
-        case _ => OutOfBoundsPolicy.NULLIFY
-      }
-
-      // Check if we have a right map. For LeftSemi/LeftAnti joins, there is no right map.
-      // Also skip if rightData has no columns (e.g., count aggregations).
-      val rightMap = if (rightData.numCols == 0 || !maps.hasRight) {
-        None
-      } else {
-        Some(maps.right)
-      }
-      val gatherer = rightMap match {
-        case None =>
-          // When there isn't a `rightMap` we are in either LeftSemi or LeftAnti joins.
-          // In these cases, the map and the table are both the left side, and everything in the map
-          // is a match on the left table, so we don't want to check for bounds.
-          rightData.close()
-          JoinGatherer(lazyLeftMap, leftData, leftOutOfBoundsPolicy, effectiveLeftIndices)
-        case Some(right) =>
+      val leftGatherer = joinType match {
+        case LeftOuter if !maps.hasLeft =>
+          // Distinct left outer joins only produce a single gather map since left table rows
+          // are not rearranged by the join.
+          JoinGatherer.sameTable(leftData, outputColumns.left)
+        case _ =>
+          val lazyLeftMap = LazySpillableGatherMap(maps.left, "left_map")
           // Inner joins -- manifest the intersection of both left and right sides. The gather maps
           //   contain the number of rows that must be manifested, and every index
           //   must be within bounds, so we can skip the bounds checking.
           //
-          // Right outer -- Is the opposite from left outer (skip right bounds check, keep left)
-          val rightOutOfBoundsPolicy = joinType match {
-            case _: InnerLike | RightOuter => OutOfBoundsPolicy.DONT_CHECK
+          // Left outer  -- Left outer manifests all rows for the left table. The left gather map
+          //   must contain valid indices, so we skip the check for the left side.
+          val leftOutOfBoundsPolicy = joinType match {
+            case _: InnerLike | LeftOuter => OutOfBoundsPolicy.DONT_CHECK
             case _ => OutOfBoundsPolicy.NULLIFY
           }
-          val lazyRightMap = LazySpillableGatherMap(right, "right_map")
-          JoinGatherer(lazyLeftMap, leftData, lazyRightMap, rightData,
-            leftOutOfBoundsPolicy, rightOutOfBoundsPolicy,
-            effectiveLeftIndices, effectiveRightIndices)
+          JoinGatherer(lazyLeftMap, leftData, leftOutOfBoundsPolicy, outputColumns.left)
+      }
+      val gatherer = closeOnExcept(leftGatherer) { _ =>
+        val rightMap = if (rightData.numCols == 0 || !maps.hasRight) {
+          None
+        } else {
+          Some(maps.right)
+        }
+        rightMap match {
+          case None if joinType == RightOuter && rightData.numCols > 0 =>
+            // Distinct right outer joins only produce a single gather map since right table rows
+            // are not rearranged by the join.
+            MultiJoinGather(leftGatherer, JoinGatherer.sameTable(rightData, outputColumns.right))
+          case None =>
+            // Left semi and anti joins only produce a map for the left table.
+            rightData.close()
+            leftGatherer
+          case Some(right) =>
+            // The right side contains only valid indices for inner and right outer joins.
+            val rightOutOfBoundsPolicy = joinType match {
+              case _: InnerLike | RightOuter => OutOfBoundsPolicy.DONT_CHECK
+              case _ => OutOfBoundsPolicy.NULLIFY
+            }
+            val lazyRightMap = LazySpillableGatherMap(right, "right_map")
+            closeOnExcept(lazyRightMap) { _ =>
+              val rightGatherer = JoinGatherer(
+                lazyRightMap, rightData, rightOutOfBoundsPolicy, outputColumns.right)
+              closeOnExcept(rightGatherer) { _ =>
+                MultiJoinGather(leftGatherer, rightGatherer)
+              }
+            }
+        }
       }
       if (gatherer.isDone) {
         // Nothing matched...

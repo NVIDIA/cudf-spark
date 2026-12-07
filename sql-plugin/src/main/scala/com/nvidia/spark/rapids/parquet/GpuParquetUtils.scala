@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,11 +16,9 @@
 
 package com.nvidia.spark.rapids.parquet
 
-
-import java.util.Locale
-
 import scala.collection.JavaConverters._
 
+import com.nvidia.spark.rapids.shims.parquet.GpuParquetUtilsShims
 import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData, ColumnPath}
 import org.apache.parquet.schema.MessageType
 
@@ -32,9 +30,8 @@ object GpuParquetUtils extends Logging {
    * The column chunks that are returned are preserved verbatim
    * (i.e.: file offsets remain unchanged).
    *
-   * @param readSchema the schema to preserve
+   * @param readSchema the clipped schema with physical column names
    * @param blocks the block metadata from the original Parquet file
-   * @param isCaseSensitive indicate if it is case sensitive
    * @return the updated block metadata with undesired column chunks removed
    */
   @scala.annotation.nowarn(
@@ -42,46 +39,28 @@ object GpuParquetUtils extends Logging {
   )
   def clipBlocksToSchema(
       readSchema: MessageType,
-      blocks: java.util.List[BlockMetaData],
-      isCaseSensitive: Boolean): Seq[BlockMetaData] = {
-    val columnPaths = readSchema.getPaths.asScala.map(x => ColumnPath.get(x: _*))
-    val pathSet = if (isCaseSensitive) {
-      columnPaths.map(cp => cp.toDotString).toSet
-    } else {
-      columnPaths.map(cp => cp.toDotString.toLowerCase(Locale.ROOT)).toSet
-    }
+      blocks: java.util.List[BlockMetaData]): Seq[BlockMetaData] = {
+    // Schema clipping has already resolved names and IDs, preserving physical names.
+    // Match exact components: case-folding can retain excluded fields, and joining with
+    // dots would conflate a flat "a.b" with the struct field a.b.
+    val pathSet = readSchema.getPaths.asScala.map(path => ColumnPath.get(path: _*)).toSet
     blocks.asScala.toSeq.map { oldBlock =>
       //noinspection ScalaDeprecation
-      val newColumns = if (isCaseSensitive) {
-        oldBlock.getColumns.asScala.filter(c => pathSet.contains(c.getPath.toDotString))
-      } else {
-        oldBlock.getColumns.asScala.filter(c =>
-          pathSet.contains(c.getPath.toDotString.toLowerCase(Locale.ROOT)))
-      }
-      newBlockMeta(oldBlock.getRowCount, newColumns.toSeq)
+      val newColumns = oldBlock.getColumns.asScala.filter(c => pathSet.contains(c.getPath))
+      newBlockMeta(oldBlock, newColumns.toSeq)
     }
   }
 
   /**
-   * Build a new BlockMetaData
+   * Build a new BlockMetaData from an existing one, but with a new set of column chunks metadata.
    *
-   * @param rowCount the number of rows in this block
+   * @param existingMetadata the existing BlockMetaData to copy row count and row index offset from
    * @param columns the new column chunks to reference in the new BlockMetaData
    * @return the new BlockMetaData
    */
   def newBlockMeta(
-      rowCount: Long,
+      existingMetadata: BlockMetaData,
       columns: Seq[ColumnChunkMetaData]): BlockMetaData = {
-    val block = new BlockMetaData
-    block.setRowCount(rowCount)
-
-    var totalSize: Long = 0
-    columns.foreach { column =>
-      block.addColumn(column)
-      totalSize += column.getTotalUncompressedSize
-    }
-    block.setTotalByteSize(totalSize)
-
-    block
+    GpuParquetUtilsShims.newBlockMeta(existingMetadata, columns)
   }
 }

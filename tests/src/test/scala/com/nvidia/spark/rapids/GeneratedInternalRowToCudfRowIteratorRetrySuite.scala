@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,9 +16,11 @@
 
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.Table
-import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
+import scala.collection.mutable.ArrayBuffer
+
+import ai.rapids.cudf.{HostMemoryBuffer, Table}
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.spill.{SpillableColumnarBatchHandle, SpillableDeviceStore, SpillFramework}
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{doAnswer, spy}
@@ -26,7 +28,10 @@ import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 import org.scalatestplus.mockito.MockitoSugar
 
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{DataType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -151,7 +156,52 @@ class GeneratedInternalRowToCudfRowIteratorRetrySuite
     }
   }
 
-  test("a split and retry when copying to device is not handled, and we throw") {
+  /** Drains the iterator, which must have split, and compares its batches with buildBatch. */
+  private def assertSplitOutput(iter: Iterator[ColumnarBatch]): Unit = {
+    val batches = closeOnExcept(ArrayBuffer[ColumnarBatch]()) { batches =>
+      while (iter.hasNext) {
+        batches += iter.next()
+      }
+      batches
+    }
+    assertMatchesBuildBatch(batches)
+  }
+
+  /**
+   * Inject a GPU split into the first conversion of rows to a table. The first device-store
+   * track is the input batch that ColumnarToRowIterator makes spillable, and the second is the
+   * rows reaching the GPU, so the next GPU allocation is in the conversion. Returns whether the
+   * injection happened.
+   */
+  private def splitOnConversion(): () => Boolean = {
+    var tracks = 0
+    doAnswer(new Answer[Boolean]() {
+      override def answer(invocation: InvocationOnMock): Boolean = {
+        invocation.callRealMethod()
+        tracks += 1
+        if (tracks == 2) {
+          RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+            RmmSpark.OomInjectionType.GPU.ordinal, 0)
+        }
+        true
+      }
+    }).when(SpillFramework.stores.deviceStore)
+      .track(any())
+    () => tracks >= 2
+  }
+
+  /** Checks that the batches, at least two after a split, together match buildBatch. */
+  private def assertMatchesBuildBatch(batches: ArrayBuffer[ColumnarBatch]): Unit = {
+    assert(batches.length >= 2, s"Expected at least 2 batches after a split, got ${batches.length}")
+    withResource(ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(batches.toArray,
+        Array[DataType](LongType))) { combined =>
+      withResource(buildBatch()) { expected =>
+        TestUtils.compareBatches(expected, combined)
+      }
+    }
+  }
+
+  test("a split and retry when copying to device is handled") {
     val batch = buildBatch()
     val batchIter = Seq(batch).iterator
 
@@ -159,15 +209,78 @@ class GeneratedInternalRowToCudfRowIteratorRetrySuite
       NoopMetric)) { ctriter =>
       val schema = Array(AttributeReference("longcol", LongType)().toAttribute)
       val myIter = GeneratedInternalRowToCudfRowIterator(
-        ctriter, schema, TargetSize(1),
+        ctriter, schema, TargetSize(Int.MaxValue),
         NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric)
       RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
         RmmSpark.OomInjectionType.GPU.ordinal, 0)
-      assertThrows[GpuSplitAndRetryOOM] {
-        myIter.next()
-      }
+      assertSplitOutput(myIter)
       assertResult(0)(SpillFramework.stores.deviceStore.spill(1))
     }
+  }
+
+  test("a split piece left for a later next() reacquires the GPU semaphore") {
+    val spark = SparkSession.builder()
+        .master("local[1]")
+        .appName("GeneratedInternalRowToCudfRowIteratorRetrySuite")
+        .getOrCreate()
+    val context = new MockTaskContext(taskAttemptId = 1, partitionId = 0)
+    TrampolineUtil.setTaskContext(context)
+    try {
+      val batchIter = Seq(buildBatch()).iterator
+      withResource(new ColumnarToRowIterator(batchIter, NoopMetric, NoopMetric, NoopMetric,
+        NoopMetric)) { ctriter =>
+        val schema = Array(AttributeReference("longcol", LongType)().toAttribute)
+        val myIter = GeneratedInternalRowToCudfRowIterator(
+          ctriter, schema, TargetSize(Int.MaxValue),
+          NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric)
+        RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+          RmmSpark.OomInjectionType.GPU.ordinal, 0)
+        val batches = closeOnExcept(ArrayBuffer[ColumnarBatch]()) { batches =>
+          batches += myIter.next()
+          GpuSemaphore.releaseIfNecessary(context)
+          val (_, releasedAt) = GpuSemaphore.getLastSemAcqAndRelTime(context)
+          assert(releasedAt > 0)
+          batches += myIter.next()
+          val (reacquiredAt, _) = GpuSemaphore.getLastSemAcqAndRelTime(context)
+          assert(reacquiredAt > releasedAt)
+          assert(!myIter.hasNext)
+          batches
+        }
+        assertMatchesBuildBatch(batches)
+      }
+    } finally {
+      GpuSemaphore.releaseIfNecessary(context)
+      TrampolineUtil.unsetTaskContext()
+      ScalableTaskCompletion.reset()
+      spark.stop()
+    }
+  }
+
+  test("a split and retry when converting to a table is handled") {
+    val batch = buildBatch()
+    val batchIter = Seq(batch).iterator
+    val injected = splitOnConversion()
+
+    withResource(new ColumnarToRowIterator(batchIter, NoopMetric, NoopMetric, NoopMetric,
+      NoopMetric)) { ctriter =>
+      val schema = Array(AttributeReference("longcol", LongType)().toAttribute)
+      val myIter = GeneratedInternalRowToCudfRowIterator(
+        ctriter, schema, TargetSize(Int.MaxValue),
+        NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric)
+      assertSplitOutput(myIter)
+      assert(injected())
+      assertResult(0)(SpillFramework.stores.deviceStore.spill(1))
+    }
+  }
+
+  test("the generated iterator rejects a single batch goal, which goes to RowToColumnarIterator") {
+    val schema = Array(AttributeReference("longcol", LongType)().toAttribute)
+    assertThrows[IllegalArgumentException] {
+      GeneratedInternalRowToCudfRowIterator(Iterator.empty, schema, RequireSingleBatch,
+        NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric)
+    }
+    assert(GpuRowToColumnarExec.usesGeneratedIterator(schema, TargetSize(Int.MaxValue)))
+    assert(!GpuRowToColumnarExec.usesGeneratedIterator(schema, RequireSingleBatch))
   }
 
   test("a retry when allocating host buffer for data and offsets is handled") {
@@ -217,6 +330,69 @@ class GeneratedInternalRowToCudfRowIteratorRetrySuite
         }
       }
       assert(!GpuColumnVector.extractBases(batch).exists(_.getRefCount > 0))
+      assert(!myIter.hasNext)
+      assertResult(0)(SpillFramework.stores.deviceStore.spill(1))
+    }
+  }
+
+  test("fillBatch writes the terminal offset of the packed rows list column") {
+    val batch = buildBatch()
+    val batchIter = Seq(batch).iterator
+    withResource(new ColumnarToRowIterator(batchIter, NoopMetric, NoopMetric, NoopMetric,
+      NoopMetric)) { ctriter =>
+      val schema = Array(AttributeReference("longcol", LongType)().toAttribute)
+      val myIter = GeneratedInternalRowToCudfRowIterator(
+        ctriter, schema, TargetSize(Int.MaxValue),
+        NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric)
+      val numRows = 4
+      withResource(HostMemoryBuffer.allocate(1024)) { dataBuffer =>
+        withResource(HostMemoryBuffer.allocate((numRows + 1) * 4L)) { offsetsBuffer =>
+          // Poison the offsets buffer to mimic recycled host memory: fillBatch must
+          // overwrite every slot it is responsible for, including the terminal one.
+          (0 to numRows).foreach(i => offsetsBuffer.setInt(i * 4L, 0xDEADBEEF))
+          val used = myIter.fillBatch(dataBuffer, offsetsBuffer, 1024L, numRows)
+          val dataOffset = used(0)
+          val rowsCopied = used(1)
+          assertResult(numRows)(rowsCopied)
+          assertResult(0)(offsetsBuffer.getInt(0))
+          // A cudf list requires the terminal offset to equal the child size in bytes,
+          // otherwise offsets-reading consumers like chunked_pack (spill) compute a
+          // corrupt child size.
+          assertResult(dataOffset)(offsetsBuffer.getInt(rowsCopied * 4L))
+        }
+      }
+    }
+  }
+
+  test("converting from rows works after the device batch actually spills") {
+    val batch = buildBatch()
+    val batchIter = Seq(batch).iterator
+    var bytesSpilled = 0L
+    doAnswer(new Answer[Boolean]() {
+      override def answer(invocation: InvocationOnMock): Boolean = {
+        val handle = invocation.getArgument(0).asInstanceOf[SpillableColumnarBatchHandle]
+        invocation.callRealMethod()
+        // Really spill the device column of rows: materializing it afterwards rebuilds
+        // the batch from the chunked-pack metadata, which derives the list child size
+        // from the terminal offset written by fillBatch.
+        bytesSpilled += SpillFramework.stores.deviceStore.spill(handle.approxSizeInBytes)
+        true
+      }
+    }).when(SpillFramework.stores.deviceStore)
+      .track(any())
+
+    withResource(new ColumnarToRowIterator(batchIter, NoopMetric, NoopMetric, NoopMetric,
+      NoopMetric)) { ctriter =>
+      val schema = Array(AttributeReference("longcol", LongType)().toAttribute)
+      val myIter = GeneratedInternalRowToCudfRowIterator(
+        ctriter, schema, TargetSize(Int.MaxValue),
+        NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric)
+      withResource(myIter.next()) { devBatch =>
+        withResource(buildBatch()) { expected =>
+          TestUtils.compareBatches(expected, devBatch)
+        }
+      }
+      assert(bytesSpilled > 0)
       assert(!myIter.hasNext)
       assertResult(0)(SpillFramework.stores.deviceStore.spill(1))
     }

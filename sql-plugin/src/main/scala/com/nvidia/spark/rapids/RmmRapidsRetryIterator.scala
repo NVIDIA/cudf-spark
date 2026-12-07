@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.annotation.tailrec
 import scala.collection.mutable
 
-import ai.rapids.cudf.CudfColumnSizeOverflowException
+import ai.rapids.cudf.{ContiguousTable, CudfColumnSizeOverflowException}
 import com.nvidia.spark.Retryable
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
@@ -32,6 +32,7 @@ import com.nvidia.spark.rapids.spill.SpillFramework
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
+import org.apache.spark.sql.types.DataType
 
 object RmmRapidsRetryIterator extends Logging {
 
@@ -50,6 +51,7 @@ object RmmRapidsRetryIterator extends Logging {
    * This function will close the elements of `input` as `fn` is successfully
    * invoked. Elements of `input` not manifested are the responsibility of the caller to
    * close!
+   * Close the returned iterator when abandoning pending attempts.
    *
    * `fn` must be idempotent: this is a requirement because we may call `fn` multiple times
    * while handling retries.
@@ -65,7 +67,7 @@ object RmmRapidsRetryIterator extends Logging {
   def withRetry[T <: AutoCloseable, K](
       input: Iterator[T],
       splitPolicy: T => Seq[T])
-      (fn: T => K): Iterator[K] = {
+      (fn: T => K): Iterator[K] with AutoCloseable = {
     val attemptIter = new AutoCloseableAttemptSpliterator(input, fn, splitPolicy)
     new RmmRapidsRetryAutoCloseableIterator(attemptIter)
   }
@@ -83,6 +85,7 @@ object RmmRapidsRetryIterator extends Logging {
    *
    * This function will close the elements of `input` as `fn` is successfully
    * invoked. In the event of an unhandled exception `input` is also closed.
+   * Close the returned iterator when abandoning pending attempts.
    *
    * `fn` must be idempotent: this is a requirement because we may call `fn` multiple times
    * while handling retries.
@@ -98,7 +101,7 @@ object RmmRapidsRetryIterator extends Logging {
   def withRetry[T <: AutoCloseable, K](
       input: T,
       splitPolicy: T => Seq[T])
-      (fn: T => K): Iterator[K] = {
+      (fn: T => K): Iterator[K] with AutoCloseable = {
     val attemptIter = new AutoCloseableAttemptSpliterator(
       SingleItemAutoCloseableIteratorInternal(input), fn, splitPolicy)
     new RmmRapidsRetryAutoCloseableIterator(attemptIter)
@@ -186,6 +189,44 @@ object RmmRapidsRetryIterator extends Logging {
     val attemptIter = new NoInputSpliterator(fn)
     drainSingleWithVerification(
       new RmmRapidsRetryAutoCloseableIterator(attemptIter))
+  }
+
+  /**
+   * Execute `fn` inside a retry block where host/GPU allocations throw retryable
+   * OOM exceptions instead of fatal errors. Unlike `withRetryNoSplit`, this does
+   * NOT automatically retry — the caller manages its own retry logic within `fn`.
+   *
+   * Use this for incremental operations (e.g. row-by-row accumulation) where
+   * partial progress is valuable and the standard atomic-retry model doesn't fit.
+   *
+   * @param fn the work to perform inside the retry block
+   * @tparam T result type
+   * @return the result of `fn`
+   */
+  def withRetryBlock[T](fn: => T): T = {
+    RmmSpark.currentThreadStartRetryBlock()
+    try {
+      fn
+    } finally {
+      RmmSpark.currentThreadEndRetryBlock()
+    }
+  }
+
+  /**
+   * Block the current thread until memory is freed, following the standard
+   * protocol of exiting and re-entering the retry block around the blocking call.
+   *
+   * Must be called from within an active retry block (i.e. inside `withRetryBlock`).
+   * After this call returns, the retry block is re-entered and the caller can retry
+   * the failed operation.
+   */
+  def blockUntilMemoryFreed(): Unit = {
+    RmmSpark.currentThreadEndRetryBlock()
+    try {
+      RmmSpark.blockThreadUntilReady()
+    } finally {
+      RmmSpark.currentThreadStartRetryBlock()
+    }
   }
 
   /**
@@ -351,6 +392,7 @@ object RmmRapidsRetryIterator extends Logging {
 
     override def close(): Unit = {
       if (!wasCalledSuccessfully) {
+        wasCalledSuccessfully = true
         ts.close()
       }
     }
@@ -420,7 +462,7 @@ object RmmRapidsRetryIterator extends Logging {
       res
     }
 
-    override def close(): Unit = {}
+    override def close(): Unit = { /* Caller owns the input resources */ }
   }
 
   /**
@@ -456,10 +498,16 @@ object RmmRapidsRetryIterator extends Logging {
     private def closeInternal(): Unit = {
       attemptStack.safeClose()
       attemptStack.clear()
+      // Only the single-item wrapper owns input that has not been pulled.
+      input match {
+        case single: SingleItemAutoCloseableIteratorInternal[_] => single.close()
+        case _ =>
+      }
     }
 
     // Don't install the callback if in a unit test
-    private val onClose = Option(TaskContext.get()).map { tc =>
+    private val taskContext = Option(TaskContext.get())
+    private val onClose = taskContext.map { tc =>
       onTaskCompletion(tc) {
         closeInternal()
       }
@@ -487,8 +535,6 @@ object RmmRapidsRetryIterator extends Logging {
         }
       }
       val curAttempt = attemptStack.pop()
-      // Get the info before running the split, since the attempt may be closed after splitting.
-      val attemptAsString = closeOnExcept(curAttempt)(_.toString)
       val splitted = try {
         // splitPolicy must take ownership of the argument
         splitPolicy(curAttempt)
@@ -497,25 +543,33 @@ object RmmRapidsRetryIterator extends Logging {
           // same type to provide more context for the OOM.
           // This looks a little odd, because we can not change the type of root exception.
           // Otherwise, some unit tests will fail due to the wrong exception type returned.
+          //
+          // Stringify the attempt lazily (only on failure) to avoid O(n) cost on the
+          // hot path when splits succeed. The attempt has not been closed yet at this
+          // point because splitPolicy threw before taking ownership.
         case go: GpuRetryOOM =>
+          val attemptAsString = curAttempt.toString
           throw new GpuRetryOOM(
             s"GPU OutOfMemory: " +
               s"Current threadCountBlockedUntilReady: ${threadCountBlockedUntilReady}. " +
               s"Could not split the current attempt: {$attemptAsString}"
           ).initCause(go)
         case go: GpuSplitAndRetryOOM =>
+          val attemptAsString = curAttempt.toString
           throw new GpuSplitAndRetryOOM(
             s"GPU OutOfMemory: " +
               s"Current threadCountBlockedUntilReady: ${threadCountBlockedUntilReady}. " +
               s"Could not split the current attempt: {$attemptAsString}"
           ).initCause(go)
         case co: CpuRetryOOM =>
+          val attemptAsString = curAttempt.toString
           throw new CpuRetryOOM(
             s"CPU OutOfMemory: " +
               s"Current threadCountBlockedUntilReady: ${threadCountBlockedUntilReady}. " +
               s"Could not split the current attempt: {$attemptAsString}"
           ).initCause(co)
         case co: CpuSplitAndRetryOOM =>
+          val attemptAsString = curAttempt.toString
           throw new CpuSplitAndRetryOOM(
             s"CPU OutOfMemory: " +
               s"Current threadCountBlockedUntilReady: ${threadCountBlockedUntilReady}. " +
@@ -547,7 +601,12 @@ object RmmRapidsRetryIterator extends Logging {
     }
 
     override def close(): Unit = {
-      onClose.map(_.removeAndCall()).getOrElse(closeInternal())
+      // A reader can close us from another task-completion callback, where removal is forbidden.
+      if (taskContext.exists(_.isCompleted())) {
+        closeInternal()
+      } else {
+        onClose.map(_.removeAndCall()).getOrElse(closeInternal())
+      }
     }
   }
 
@@ -587,7 +646,7 @@ object RmmRapidsRetryIterator extends Logging {
         case t: Throwable =>
           // exception occurred while trying to handle this retry
           // we close our attempts (which includes the item we last attempted)
-          attemptIter.close()
+          close()
           throw t
       } finally {
         RetryStateTracker.exitRetryBlock()
@@ -604,7 +663,8 @@ object RmmRapidsRetryIterator extends Logging {
    * @param attemptIter an iterator of T
    */
   class RmmRapidsRetryIterator[T, K](attemptIter: Spliterator[K])
-      extends Iterator[K] {
+      extends Iterator[K] with AutoCloseable {
+    private var closed = false
     // We want to be sure that retry will work in all cases
     TaskRegistryTracker.registerThreadForRetry()
 
@@ -613,7 +673,14 @@ object RmmRapidsRetryIterator extends Logging {
     // this is true if the OOM was cleared after it was injected (only for tests)
     private var injectedOOMCleared = false
 
-    override def hasNext: Boolean = attemptIter.hasNext
+    override def hasNext: Boolean = !closed && attemptIter.hasNext
+
+    override def close(): Unit = {
+      if (!closed) {
+        closed = true
+        attemptIter.close()
+      }
+    }
 
     private def clearInjectedOOMIfNeeded(): Unit = {
       if (injectedOOM && !injectedOOMCleared) {
@@ -663,22 +730,12 @@ object RmmRapidsRetryIterator extends Logging {
           RapidsConf.testRetryOOMInjectionMode() match {
             case mode if !injectedOOM && mode.numOoms > 0 =>
               injectedOOM = true
-              // ensure we have associated our thread with the running task, as
-              // `forceRetryOOM` requires a prior association.
-              var threadAssociated = true
-              if (!RmmSpark.isThreadWorkingOnTaskAsPoolThread) {
-                // If RmmSpark isn't aware of this thread, we are going to
-                // try to find the TaskContext and use it to register it for a taskID.
-                // However, TaskContext is not going to work for a pool thread that isn't
-                // managed by Spark, so we are going to skip registration, and skip the OOM.
-                // This is a temporary workaround, see:
-                // https://github.com/NVIDIA/spark-rapids/issues/13098
-                threadAssociated = false
-                Option(TaskContext.get()).foreach { tc =>
-                  threadAssociated = true
-                  RmmSpark.currentThreadIsDedicatedToTask(tc.taskAttemptId())
-                }
-              }
+              // forceRetryOOM requires a prior association. A TaskContext alone is insufficient
+              // because a helper thread can carry one before its pool association is installed.
+              // See https://github.com/NVIDIA/spark-rapids/issues/13098.
+              val threadAssociated =
+                RmmSpark.isThreadWorkingOnTaskAsPoolThread ||
+                  TaskRegistryTracker.isCurrentThreadRegisteredAsDedicatedTaskThread
               if (threadAssociated) {
                 if (mode.withSplit) {
                   RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId,
@@ -692,7 +749,7 @@ object RmmRapidsRetryIterator extends Logging {
                     mode.skipCount)
                 }
               } else {
-                log.warn("pool thread not registered with RmmSpark, cannot inject OOM. See " +
+                log.warn("thread not registered with RmmSpark, cannot inject OOM. See " +
                   "https://github.com/NVIDIA/spark-rapids/issues/13098")
               }
             case _ => ()
@@ -780,35 +837,59 @@ object RmmRapidsRetryIterator extends Logging {
    */
   def splitSpillableInHalfByRows: SpillableColumnarBatch => Seq[SpillableColumnarBatch] = {
     (spillable: SpillableColumnarBatch) => {
-      withResource(spillable) { _ =>
-        val toSplitRows = spillable.numRows()
-        if (toSplitRows <= 1) {
-          throw new GpuSplitAndRetryOOM(
-            s"GPU OutOfMemory: a batch of $toSplitRows cannot be split!")
-        }
-        val (firstHalf, secondHalf) = withResource(spillable.getColumnarBatch()) { src =>
-          withResource(GpuColumnVector.from(src)) { tbl =>
-            val splitIx = (tbl.getRowCount / 2).toInt
-            withResource(tbl.contiguousSplit(splitIx)) { cts =>
-              val tables = cts.map(_.getTable)
-              withResource(tables.safeMap(GpuColumnVector.from(_, spillable.dataTypes))) {
-                batches =>
-                  val spillables = batches.safeMap { b =>
-                    SpillableColumnarBatch(
-                      GpuColumnVector.incRefCounts(b),
-                      SpillPriorities.ACTIVE_BATCHING_PRIORITY)
-                  }
-                  closeOnExcept(spillables) { _ =>
-                    require(spillables.length == 2,
-                      s"Contiguous split returned ${spillables.length} tables but two were " +
-                          s"expected!")
-                  }
-                  (spillables.head, spillables.last)
+      // A contiguous split owns its buffers independently of the input. Keep it protected if
+      // closing the source or the consumed spillable fails before ownership reaches the outputs.
+      var cts: Array[ContiguousTable] = null
+      val split: Either[Seq[SpillableColumnarBatch], Array[DataType]] = try {
+        withResource(spillable) { _ =>
+          val toSplitRows = spillable.numRows()
+          if (toSplitRows <= 1) {
+            throw new GpuSplitAndRetryOOM(
+              s"GPU OutOfMemory: a batch of $toSplitRows cannot be split!")
+          }
+          withResource(spillable.getColumnarBatch()) { src =>
+            if (src.numCols() == 0) {
+              // A rows-only batch carries nothing but its row count, and a cudf table needs at
+              // least one column to hold it, so cut the count instead. The cut matches the
+              // contiguousSplit below so both paths halve a batch the same way.
+              val splitIx = toSplitRows / 2
+              Left(Seq(new JustRowsColumnarBatch(splitIx),
+                new JustRowsColumnarBatch(toSplitRows - splitIx)))
+            } else {
+              withResource(GpuColumnVector.from(src)) { tbl =>
+                val splitIx = (tbl.getRowCount / 2).toInt
+                cts = tbl.contiguousSplit(splitIx)
               }
+              Right(spillable.dataTypes)
             }
           }
         }
-        Seq(firstHalf, secondHalf)
+      } catch {
+        case t: Throwable =>
+          if (cts != null) {
+            cts.safeClose(t)
+          }
+          throw t
+      }
+      split match {
+        case Left(halves) => halves
+        case Right(dataTypes) =>
+          withResource(cts) { _ =>
+            val tables = cts.map(_.getTable)
+            withResource(tables.safeMap(GpuColumnVector.from(_, dataTypes))) { batches =>
+              val spillables = batches.safeMap { b =>
+                SpillableColumnarBatch(
+                  GpuColumnVector.incRefCounts(b),
+                  SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+              }
+              closeOnExcept(spillables) { _ =>
+                require(spillables.length == 2,
+                  s"Contiguous split returned ${spillables.length} tables but two were " +
+                      s"expected!")
+              }
+              Seq(spillables.head, spillables.last)
+            }
+          }
       }
     }
   }
@@ -816,7 +897,14 @@ object RmmRapidsRetryIterator extends Logging {
   private def splitTargetSizeInHalfInternal(
       target: AutoCloseableTargetSize, isGpu: Boolean): Seq[AutoCloseableTargetSize] = {
     withResource(target) { _ =>
-      val newTarget = target.targetSize / 2
+      // If dataSize is known and smaller than targetSize/2, halving targetSize would still
+      // exceed the data, making the retry a no-op. Use dataSize/2 instead to force
+      // processing roughly half the data per attempt.
+      val newTarget = if (target.dataSize > 0 && target.dataSize <= target.targetSize / 2) {
+        target.dataSize / 2
+      } else {
+        target.targetSize / 2
+      }
       if (newTarget < target.minSize) {
         if (isGpu) {
           throw new GpuSplitAndRetryOOM(
@@ -828,7 +916,7 @@ object RmmRapidsRetryIterator extends Logging {
                 s" minimum: ${target.minSize}")
         }
       }
-      Seq(AutoCloseableTargetSize(newTarget, target.minSize))
+      Seq(AutoCloseableTargetSize(newTarget, target.minSize, target.dataSize))
     }
   }
 
@@ -836,7 +924,7 @@ object RmmRapidsRetryIterator extends Logging {
    * A common split function for an AutoCloseableTargetSize, which just divides the target size
    * in half, and creates a seq with just one element representing the new target size.
    * @return a Seq[AutoCloseableTargetSize] with 1 element.
-   * @throws GpuSplitAndRetryOOM if it reaches the split limit.
+   * @note the returned function throws `GpuSplitAndRetryOOM` if it reaches the split limit.
    */
   def splitTargetSizeInHalfGpu: AutoCloseableTargetSize => Seq[AutoCloseableTargetSize] =
     (target: AutoCloseableTargetSize) => {
@@ -848,7 +936,7 @@ object RmmRapidsRetryIterator extends Logging {
    * in half, and creates a seq with just one element representing the new target size.
    *
    * @return a Seq[AutoCloseableTargetSize] with 1 element.
-   * @throws CpuSplitAndRetryOOM if it reaches the split limit.
+   * @note the returned function throws `CpuSplitAndRetryOOM` if it reaches the split limit.
    */
   def splitTargetSizeInHalfCpu: AutoCloseableTargetSize => Seq[AutoCloseableTargetSize] =
     (target: AutoCloseableTargetSize) => {
@@ -919,17 +1007,6 @@ object RmmRapidsRetryIterator extends Logging {
 }
 
 /**
- * This is a wrapper that turns a target size into an autocloseable to allow it to be used
- * in withRetry blocks.  It is intended to be used to help with cases where the split calculation
- * happens inside the retry block, and depends on the target size.  On a `GpuSplitAndRetryOOM` or
- * `CpuSplitAndRetryOOM`, a split policy like `splitTargetSizeInHalfGpu` or
- * `splitTargetSizeInHalfCpu` can be used to retry the block with a smaller target size.
- */
-case class AutoCloseableTargetSize(targetSize: Long, minSize: Long) extends AutoCloseable {
-  override def close(): Unit = ()
-}
-
-/**
  * This leverages a ThreadLocal of boolean to track if a task thread is currently
  * executing a retry. And the boolean state will be used by all the
  * `GpuExpressionRetryable`s to determine if the context is safe to retry the evaluation.
@@ -990,9 +1067,4 @@ object RetryStateTracker {
       }
     }
   }
-}
-
-object SplitReason extends Enumeration {
-  type SplitReason = Value
-  val GPU_OOM, CPU_OOM, CUDF_OVERFLOW, NONE = Value
 }

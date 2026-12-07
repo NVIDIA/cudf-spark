@@ -28,6 +28,7 @@ import com.nvidia.spark.rapids.shims.{DecimalMultiply128, GpuTypeShims, NullInto
 
 import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, TypeCoercion}
 import org.apache.spark.sql.catalyst.expressions.{ComplexTypeMergingExpression, ExpectsInputTypes, Expression}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.shims.RapidsErrorUtils
@@ -39,6 +40,7 @@ object AddOverflowChecks {
       lhs: BinaryOperable,
       rhs: BinaryOperable,
       ret: ColumnVector,
+      origin: Origin = CurrentOrigin.get,
       mask: Option[ColumnVector] = None): Unit = {
     // Check overflow. It is true if the arguments have different signs and
     // the sign of the result is different from the sign of x.
@@ -64,8 +66,8 @@ object AddOverflowChecks {
         withResource(signDiff.any()) { any =>
           if (any.isValid && any.getBoolean) {
             throw RapidsErrorUtils.arithmeticOverflowError(
-              "One or more rows overflow for Add operation."
-            )
+              "One or more rows overflow for Add operation.",
+              origin)
           }
         }
       }
@@ -102,12 +104,14 @@ object AddOverflowChecks {
       lhs: BinaryOperable,
       rhs: BinaryOperable,
       ret: ColumnVector,
-      failOnError: Boolean): ColumnVector = {
+      failOnError: Boolean,
+      origin: Origin = CurrentOrigin.get): ColumnVector = {
     withResource(didDecimalOverflow(lhs, rhs, ret)) { overflow =>
       if (failOnError) {
         withResource(overflow.any()) { any =>
           if (any.isValid && any.getBoolean) {
-            throw new ArithmeticException("One or more rows overflow for Add operation.")
+            throw RapidsErrorUtils.arithmeticOverflowError(
+              "One or more rows overflow for Add operation.", origin)
           }
         }
         ret.incRefCount()
@@ -124,7 +128,8 @@ object SubtractOverflowChecks {
   def basicOpOverflowCheck(
       lhs: BinaryOperable,
       rhs: BinaryOperable,
-      ret: ColumnVector): Unit = {
+      ret: ColumnVector,
+      origin: Origin = CurrentOrigin.get): Unit = {
     // Check overflow. It is true if the arguments have different signs and
     // the sign of the result is different from the sign of x.
     // Which is equal to "((x ^ y) & (x ^ r)) < 0" in the form of arithmetic.
@@ -141,8 +146,8 @@ object SubtractOverflowChecks {
     withResource(signDiffCV) { signDiff =>
       withResource(signDiff.any()) { any =>
         if (any.isValid && any.getBoolean) {
-          throw RapidsErrorUtils.
-            arithmeticOverflowError("One or more rows overflow for Subtract operation.")
+          throw RapidsErrorUtils.arithmeticOverflowError(
+            "One or more rows overflow for Subtract operation.", origin)
         }
       }
     }
@@ -162,17 +167,26 @@ object GpuAnsi {
       throw new IllegalArgumentException(s"$other does not need an ANSI check for this operator")
   }
 
-  def assertMinValueOverflow(cv: GpuColumnVector, op: String): Unit = {
+  def assertMinValueOverflow(cv: GpuColumnVector, op: String, origin: Origin): Unit = {
     withResource(minValueScalar(cv.dataType())) { minVal =>
-      assertMinValueOverflow(minVal, cv, op)
+      assertMinValueOverflow(minVal, cv, op, origin)
     }
   }
 
+  def assertMinValueOverflow(cv: GpuColumnVector, op: String): Unit = {
+    assertMinValueOverflow(cv, op, CurrentOrigin.get)
+  }
+
   def assertMinValueOverflow(minVal: Scalar, cv: GpuColumnVector, op: String): Unit = {
+    assertMinValueOverflow(minVal, cv, op, CurrentOrigin.get)
+  }
+
+  def assertMinValueOverflow(minVal: Scalar,
+      cv: GpuColumnVector, op: String, origin: Origin): Unit = {
     withResource(cv.getBase.equalToNullAware(minVal)) { isMinVal =>
       if (BoolUtils.isAnyValidTrue(isMinVal)) {
         throw RapidsErrorUtils.arithmeticOverflowError(
-          s"One or more rows overflow for $op operation")
+          s"One or more rows overflow for $op operation", origin)
       }
     }
   }
@@ -188,13 +202,17 @@ case class GpuUnaryMinus(child: Expression, failOnError: Boolean) extends GpuUna
 
   override def sql: String = s"(- ${child.sql})"
 
+  override def selfSupportsAstJit: Boolean = !failOnError && dataType.isInstanceOf[IntegralType]
+
+  override def selfIsAstJitOperator: Boolean = selfSupportsAstJit
+
   override def hasSideEffects: Boolean = super.hasSideEffects ||
     (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType))
 
   override def doColumnar(input: GpuColumnVector) : ColumnVector = {
     if (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) {
       // Because of 2s compliment we need to only worry about the min value for integer types.
-      GpuAnsi.assertMinValueOverflow(input, "minus")
+      GpuAnsi.assertMinValueOverflow(input, "minus", origin)
     }
 
     def commonMinus(input: GpuColumnVector): ColumnVector = {
@@ -213,14 +231,14 @@ case class GpuUnaryMinus(child: Expression, failOnError: Boolean) extends GpuUna
         // For day-time interval, Spark throws an exception when overflow,
         // regardless of whether `SQLConf.get.ansiEnabled` is true or false
         withResource(Scalar.fromLong(Long.MinValue)) { minVal =>
-          GpuAnsi.assertMinValueOverflow(minVal, input, "minus")
+          GpuAnsi.assertMinValueOverflow(minVal, input, "minus", origin)
         }
         commonMinus(input)
       case t if GpuTypeShims.isSupportedYearMonthType(t) =>
         // For year-month interval, Spark throws an exception when overflow,
         // regardless of whether `SQLConf.get.ansiEnabled` is true or false
         withResource(Scalar.fromInt(Int.MinValue)) { minVal =>
-          GpuAnsi.assertMinValueOverflow(minVal, input, "minus")
+          GpuAnsi.assertMinValueOverflow(minVal, input, "minus", origin)
         }
         commonMinus(input)
       case _ =>
@@ -228,8 +246,16 @@ case class GpuUnaryMinus(child: Expression, failOnError: Boolean) extends GpuUna
     }
   }
 
+  // AST cannot raise the ANSI overflow error.
+  override def selfConvertsToAst: Boolean = (dataType match {
+    case ByteType | ShortType | LongType | FloatType | DoubleType | IntegerType => true
+    case _ => false
+  }) && !(failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType))
+
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
     val literalZero = dataType match {
+      case ByteType => ast.Literal.ofByte(0.toByte)
+      case ShortType => ast.Literal.ofShort(0.toShort)
       case LongType => ast.Literal.ofLong(0)
       case FloatType => ast.Literal.ofFloat(0)
       case DoubleType => ast.Literal.ofDouble(0)
@@ -252,6 +278,10 @@ case class GpuUnaryPositive(child: Expression) extends GpuUnaryExpression
 
   override def doColumnar(input: GpuColumnVector) : ColumnVector = input.getBase.incRefCount()
 
+  override def selfConvertsToAst: Boolean = true
+
+  override def selfSupportsAstJit: Boolean = GpuAstJitExpression.isSupportedDataType(dataType)
+
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
     child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns)
   }
@@ -265,26 +295,35 @@ case class GpuAbs(child: Expression, failOnError: Boolean) extends CudfUnaryExpr
 
   override def unaryOp: UnaryOp = UnaryOp.ABS
 
+  // AST cannot check overflow, which ANSI integral and interval results need.
+  override def selfConvertsToAst: Boolean = super.selfConvertsToAst &&
+    !(failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) &&
+    !GpuTypeShims.isSupportedDayTimeType(dataType) &&
+    !GpuTypeShims.isSupportedYearMonthType(dataType)
+
+  override protected def astJitCompatible: Boolean =
+    !failOnError && dataType.isInstanceOf[IntegralType]
+
   override def hasSideEffects: Boolean = super.hasSideEffects ||
     (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType))
 
   override def doColumnar(input: GpuColumnVector) : ColumnVector = {
     if (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) {
       // Because of 2s compliment we need to only worry about the min value for integer types.
-      GpuAnsi.assertMinValueOverflow(input, "abs")
+      GpuAnsi.assertMinValueOverflow(input, "abs", origin)
     }
 
     if (GpuTypeShims.isSupportedDayTimeType(dataType)) {
       // For day-time interval, Spark throws an exception when overflow,
       // regardless of whether `SQLConf.get.ansiEnabled` is true or false
       withResource(Scalar.fromLong(Long.MinValue)) { minVal =>
-        GpuAnsi.assertMinValueOverflow(minVal, input, "abs")
+        GpuAnsi.assertMinValueOverflow(minVal, input, "abs", origin)
       }
     } else if (GpuTypeShims.isSupportedYearMonthType(dataType)) {
       // For year-month interval, Spark throws an exception when overflow,
       // regardless of whether `SQLConf.get.ansiEnabled` is true or false
       withResource(Scalar.fromInt(Int.MinValue)) { minVal =>
-        GpuAnsi.assertMinValueOverflow(minVal, input, "abs")
+        GpuAnsi.assertMinValueOverflow(minVal, input, "abs", origin)
       }
     }
 
@@ -300,6 +339,15 @@ abstract class GpuAddBase extends CudfBinaryArithmetic with Serializable {
   override def binaryOp: BinaryOp = BinaryOp.ADD
   override def astOperator: Option[BinaryOperator] = Some(ast.BinaryOperator.ADD)
 
+  // AST cannot check overflow, which ANSI integral, interval, and decimal results need.
+  override def selfConvertsToAst: Boolean = super.selfConvertsToAst &&
+    !(failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) &&
+    !GpuTypeShims.isSupportedDayTimeType(dataType) &&
+    !GpuTypeShims.isSupportedYearMonthType(dataType) && !dataType.isInstanceOf[DecimalType]
+
+  override protected def astJitCompatible: Boolean =
+    !failOnError && dataType.isInstanceOf[IntegralType]
+
   override def hasSideEffects: Boolean =
     (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) || super.hasSideEffects
 
@@ -312,11 +360,11 @@ abstract class GpuAddBase extends CudfBinaryArithmetic with Serializable {
           GpuTypeShims.isSupportedYearMonthType(dataType)) {
         // For day time interval, Spark throws an exception when overflow,
         // regardless of whether `SQLConf.get.ansiEnabled` is true or false
-        AddOverflowChecks.basicOpOverflowCheck(lhs, rhs, ret)
+        AddOverflowChecks.basicOpOverflowCheck(lhs, rhs, ret, origin)
       }
 
       if (dataType.isInstanceOf[DecimalType]) {
-        AddOverflowChecks.decimalOpOverflowCheck(lhs, rhs, ret, failOnError)
+        AddOverflowChecks.decimalOpOverflowCheck(lhs, rhs, ret, failOnError, origin)
       } else {
         ret.incRefCount()
       }
@@ -331,6 +379,15 @@ abstract class GpuSubtractBase extends CudfBinaryArithmetic with Serializable {
 
   override def binaryOp: BinaryOp = BinaryOp.SUB
   override def astOperator: Option[BinaryOperator] = Some(ast.BinaryOperator.SUB)
+
+  // AST cannot check overflow, which ANSI integral, interval, and decimal results need.
+  override def selfConvertsToAst: Boolean = super.selfConvertsToAst &&
+    !(failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) &&
+    !GpuTypeShims.isSupportedDayTimeType(dataType) &&
+    !GpuTypeShims.isSupportedYearMonthType(dataType) && !dataType.isInstanceOf[DecimalType]
+
+  override protected def astJitCompatible: Boolean =
+    !failOnError && dataType.isInstanceOf[IntegralType]
 
   private[this] def decimalOpOverflowCheck(
       lhs: BinaryOperable,
@@ -351,8 +408,8 @@ abstract class GpuSubtractBase extends CudfBinaryArithmetic with Serializable {
           withResource(DecimalUtils.lessThan(ret, zero)) { resultLz =>
             rhsLz.equalTo(resultLz)
           }
-        withResource(resultAndSubtrahendSameSign) { resultAndSubtrahendSameSign =>
-          resultAndSubtrahendSameSign.and(argsSignDifferent)
+        withResource(resultAndSubtrahendSameSign) { ss =>
+          ss.and(argsSignDifferent)
         }
       }
     }
@@ -360,7 +417,8 @@ abstract class GpuSubtractBase extends CudfBinaryArithmetic with Serializable {
       if (failOnError) {
         withResource(overflow.any()) { any =>
           if (any.isValid && any.getBoolean) {
-            throw new ArithmeticException("One or more rows overflow for Subtract operation.")
+            throw RapidsErrorUtils.arithmeticOverflowError(
+              "One or more rows overflow for Subtract operation.", origin)
           }
         }
         ret.incRefCount()
@@ -381,7 +439,7 @@ abstract class GpuSubtractBase extends CudfBinaryArithmetic with Serializable {
           GpuTypeShims.isSupportedYearMonthType(dataType)) {
         // For day time interval, Spark throws an exception when overflow,
         // regardless of whether `SQLConf.get.ansiEnabled` is true or false
-        SubtractOverflowChecks.basicOpOverflowCheck(lhs, rhs, ret)
+        SubtractOverflowChecks.basicOpOverflowCheck(lhs, rhs, ret, origin)
       }
 
       if (dataType.isInstanceOf[DecimalType]) {
@@ -400,6 +458,8 @@ trait GpuDecimalMultiplyBase extends GpuExpression {
   def left: Expression
   def right: Expression
   def useLongMultiply: Boolean
+
+  override def hasSideEffects: Boolean = super.hasSideEffects || failOnError
 
   override def toString: String = s"($left * $right)"
 
@@ -426,28 +486,8 @@ trait GpuDecimalMultiplyBase extends GpuExpression {
           CastOptions.getArithmeticCastOptions(failOnError))
       }
       withResource(castRhs) { castRhs =>
-        withResource(castLhs.mul(castRhs,
-          GpuColumnVector.getNonNestedRapidsType(intermediateResultType))) { mult =>
-          if (useLongMultiply) {
-            withResource(DecimalMultiplyChecks
-                .checkForOverflow(castLhs, castRhs)) { wouldOverflow =>
-              if (failOnError) {
-                withResource(wouldOverflow.any()) { anyOverflow =>
-                  if (anyOverflow.isValid && anyOverflow.getBoolean) {
-                    throw new IllegalStateException(GpuCast.INVALID_INPUT_MESSAGE)
-                  }
-                }
-                mult.incRefCount()
-              } else {
-                withResource(GpuScalar.from(null, intermediateResultType)) { nullVal =>
-                  wouldOverflow.ifElse(nullVal, mult)
-                }
-              }
-            }
-          } else {
-            mult.incRefCount()
-          }
-        }
+        castLhs.mul(castRhs,
+          GpuColumnVector.getNonNestedRapidsType(intermediateResultType))
       }
     }
     withResource(ret) { ret =>
@@ -581,45 +621,6 @@ object DecimalMultiplyChecks {
     DecimalType(precision,
       math.min(outputType.scale + 1, DType.DECIMAL128_MAX_PRECISION))
   }
-
-  private[this] lazy val max128Int = new BigInteger(Array(2.toByte)).pow(127)
-      .subtract(BigInteger.ONE)
-  private[this] lazy val min128Int = new BigInteger(Array(2.toByte)).pow(127)
-      .negate()
-
-  def checkForOverflow(a: ColumnView, b: ColumnView): ColumnVector = {
-    assert(a.getType.isDecimalType)
-    assert(b.getType.isDecimalType)
-    // a > MAX_INT / b || a < MIN_INT / b
-    // So to do this we need the unscaled value, but we have to get it in terms of a
-    // DECIMAL_128 with a scale of 0
-    withResource(a.bitCastTo(DType.create(DType.DTypeEnum.DECIMAL128, 0))) { castA =>
-      withResource(b.bitCastTo(DType.create(DType.DTypeEnum.DECIMAL128, 0))) { castB =>
-        val isNotZero = withResource(Scalar.fromDecimal(0, BigInteger.ZERO)) { zero =>
-          castB.notEqualTo(zero)
-        }
-        withResource(isNotZero) { isNotZero =>
-          val gt = withResource(Scalar.fromDecimal(0, max128Int)) { maxDecimal =>
-            withResource(maxDecimal.div(castB)) { divided =>
-              castA.greaterThan(divided)
-            }
-          }
-          withResource(gt) { gt =>
-            val lt = withResource(Scalar.fromDecimal(0, min128Int)) { minDecimal =>
-              withResource(minDecimal.div(castB)) { divided =>
-                castA.lessThan(divided)
-              }
-            }
-            withResource(lt) { lt =>
-              withResource(lt.or(gt)) { ored =>
-                ored.and(isNotZero)
-              }
-            }
-          }
-        }
-      }
-    }
-  }
 }
 
 object GpuDivModLike {
@@ -738,7 +739,11 @@ object GpuDivModLike {
 case class GpuMultiply(
     left: Expression,
     right: Expression,
-    failOnError: Boolean = SQLConf.get.ansiEnabled) extends CudfBinaryArithmetic {
+    failOnError: Boolean = SQLConf.get.ansiEnabled)(
+    override val origin: Origin = CurrentOrigin.get)
+    extends CudfBinaryArithmetic {
+  override def otherCopyArgs: Seq[AnyRef] = origin :: Nil
+
   assert(!left.dataType.isInstanceOf[DecimalType],
     "DecimalType multiplies need to be handled by GpuDecimalMultiply")
 
@@ -749,6 +754,17 @@ case class GpuMultiply(
   override def binaryOp: BinaryOp = BinaryOp.MUL
   override def astOperator: Option[BinaryOperator] = Some(ast.BinaryOperator.MUL)
 
+  // AST cannot raise the ANSI overflow error.
+  override def selfConvertsToAst: Boolean = super.selfConvertsToAst &&
+    !(failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType))
+
+  override protected def astJitCompatible: Boolean =
+    !failOnError && dataType.isInstanceOf[IntegralType]
+
+  private def multiplyOverflowError(msg: String): ArithmeticException = {
+    RapidsErrorUtils.arithmeticOverflowError(msg, origin)
+  }
+
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuColumnVector): ColumnVector = {
     try {
       Arithmetic.multiply(lhs.getBase, rhs.getBase, /* ansi */ failOnError, /* try_mode */ false)
@@ -757,7 +773,7 @@ case class GpuMultiply(
         val errorRowIndex = rowException.getRowIndex
         val leftValue = ColumnViewUtils.getElementStringFromColumnView(lhs.getBase, errorRowIndex)
         val rightValue = ColumnViewUtils.getElementStringFromColumnView(rhs.getBase, errorRowIndex)
-        throw new ArithmeticException(
+        throw multiplyOverflowError(
           s"Multiplication failed in ANSI mode: $leftValue * $rightValue")
     }
   }
@@ -768,10 +784,9 @@ case class GpuMultiply(
     } catch {
       case rowException: ExceptionWithRowIndex =>
         val errorRowIndex = rowException.getRowIndex
-        val leftValue = lhs.getBase.toString
         val rightValue = ColumnViewUtils.getElementStringFromColumnView(rhs.getBase, errorRowIndex)
-        throw new ArithmeticException(
-          s"Multiplication failed in ANSI mode: $leftValue * $rightValue")
+        throw multiplyOverflowError(
+          s"Multiplication failed in ANSI mode: ${lhs.getBase} * $rightValue")
     }
   }
 
@@ -782,9 +797,8 @@ case class GpuMultiply(
       case rowException: ExceptionWithRowIndex =>
         val errorRowIndex = rowException.getRowIndex
         val leftValue = ColumnViewUtils.getElementStringFromColumnView(lhs.getBase, errorRowIndex)
-        val rightValue = rhs.getBase.toString
-        throw new ArithmeticException(
-          s"Multiplication failed in ANSI mode: $leftValue * $rightValue")
+        throw multiplyOverflowError(
+          s"Multiplication failed in ANSI mode: $leftValue * ${rhs.getBase}")
     }
   }
 
@@ -886,6 +900,9 @@ trait GpuDecimalDivideBase extends GpuExpression {
   def failOnError: Boolean
   def failOnDivideByZero: Boolean
   def integerDivide: Boolean
+
+  override def hasSideEffects: Boolean =
+    super.hasSideEffects || failOnError || failOnDivideByZero
 
   // For all decimal128 output we will use the long division version.
   protected lazy val useLongDivision: Boolean = decimalType.precision > Decimal.MAX_LONG_DIGITS
@@ -1100,7 +1117,11 @@ object DecimalDivideChecks {
 }
 
 case class GpuDivide(left: Expression, right: Expression,
-    failOnError: Boolean = SQLConf.get.ansiEnabled) extends GpuDivModLike {
+    failOnError: Boolean = SQLConf.get.ansiEnabled)(
+    override val origin: Origin = CurrentOrigin.get)
+    extends GpuDivModLike {
+  override def otherCopyArgs: Seq[AnyRef] = origin :: Nil
+
   assert(!left.dataType.isInstanceOf[DecimalType],
     "DecimalType divides need to be handled by GpuDecimalDivide")
 

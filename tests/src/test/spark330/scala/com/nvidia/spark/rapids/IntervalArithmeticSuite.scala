@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,16 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "330"}
-{"spark": "331"}
-{"spark": "332"}
-{"spark": "333"}
-{"spark": "334"}
-{"spark": "340"}
-{"spark": "341"}
-{"spark": "342"}
-{"spark": "343"}
-{"spark": "344"}
+{"spark":["330","350"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids
 
@@ -188,15 +179,15 @@ class IntervalArithmeticSuite extends SparkQueryCompareTestSuite {
   }
 
   testSparkResultsAreEqual(
-    "test year month interval arithmetic: Positive, AST",
+    "test year month interval arithmetic: Positive, AST config",
     spark => {
       val data = Seq(Row(Period.ofYears(100)))
       val schema = StructType(Seq(StructField("c_year_month1", YearMonthIntervalType())))
       spark.createDataFrame(spark.sparkContext.parallelize(data), schema)
     },
     new SparkConf().set(RapidsConf.ENABLE_PROJECT_AST.key, "true"),
-    existClasses = "GpuProjectAstExec",
-    nonExistClasses = "GpuProjectExec"
+    existClasses = "GpuProjectExec",
+    nonExistClasses = "GpuProjectAstExpression"
   ) {
     df => {
       df.selectExpr("+c_year_month1")

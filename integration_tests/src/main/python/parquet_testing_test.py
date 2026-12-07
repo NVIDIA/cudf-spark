@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2025, NVIDIA CORPORATION.
+# Copyright (c) 2023-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -22,7 +22,7 @@ from data_gen import copy_and_update, non_utc_allow
 from marks import allow_non_gpu
 from pathlib import Path
 import pytest
-from spark_session import is_before_spark_330, is_spark_350_or_later
+from spark_session import is_before_spark_340, is_spark_350_or_later, is_spark_411_or_later
 import warnings
 
 _rebase_confs = {
@@ -53,25 +53,25 @@ _xfail_files = {
     "byte_array_decimal.parquet": "https://github.com/NVIDIA/spark-rapids/issues/8629",
     "fixed_length_byte_array.parquet": "https://github.com/rapidsai/cudf/issues/14104",
     "datapage_v2.snappy.parquet": "datapage v2 not supported by cudf",
-    "delta_binary_packed.parquet": "https://github.com/rapidsai/cudf/issues/13501",
-    "delta_byte_array.parquet": "https://github.com/rapidsai/cudf/issues/13501",
-    "delta_encoding_optional_column.parquet": "https://github.com/rapidsai/cudf/issues/13501",
-    "delta_encoding_required_column.parquet": "https://github.com/rapidsai/cudf/issues/13501",
-    "delta_length_byte_array.parquet": "https://github.com/rapidsai/cudf/issues/13501",
-    "hadoop_lz4_compressed.parquet": "cudf does not support Hadoop LZ4 format",
-    "hadoop_lz4_compressed_larger.parquet": "cudf does not support Hadoop LZ4 format",
     "nested_structs.rust.parquet": "PySpark cannot handle year 52951",
 }
-if is_before_spark_330():
-    _xfail_files["rle_boolean_encoding.parquet"] = "Spark CPU cannot decode V2 style RLE before 3.3.x"
 
-# Spark 3.5.0 adds support for lz4_raw compression codec, but we do not support that on GPU yet
-if is_spark_350_or_later():
-    _xfail_files["lz4_raw_compressed.parquet"] = "https://github.com/NVIDIA/spark-rapids/issues/9156"
-    _xfail_files["lz4_raw_compressed_larger.parquet"] = "https://github.com/NVIDIA/spark-rapids/issues/9156"
-else:
+# Spark's CPU vectorized reader gained standalone DELTA_LENGTH_BYTE_ARRAY support in Spark 3.4.
+if is_before_spark_340():
+    _xfail_files["delta_length_byte_array.parquet"] = (
+        "https://issues.apache.org/jira/browse/SPARK-40128")
+
+# LZ4_RAW requires Spark 3.5+.
+# Both GPU footer readers also decode the footer through ParquetFileReader.
+if not is_spark_350_or_later():
     _error_files["lz4_raw_compressed.parquet"] = "Exception"
     _error_files["lz4_raw_compressed_larger.parquet"] = "Exception"
+
+if is_spark_411_or_later():
+    # XFAIL null_list.parquet for Spark 4.1.0+ due to https://github.com/NVIDIA/spark-rapids/issues/14242
+    # Before Spark 4.1.0, infers array<int>  type for the null_list.parquet,
+    # After Spark 4.1.0+, infers array<void> type for the null_list.parquet
+    _xfail_files["null_list.parquet"] = "https://github.com/NVIDIA/spark-rapids/issues/14242"
 
 def hdfs_glob(path_str, pattern):
     """

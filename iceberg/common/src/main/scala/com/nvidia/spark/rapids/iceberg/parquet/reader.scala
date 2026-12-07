@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,31 +21,41 @@ import java.net.URI
 import java.util.Objects
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable
 
-import com.nvidia.spark.rapids.{DateTimeRebaseCorrected, GpuMetric, ThreadPoolConfBuilder}
+import com.nvidia.spark.rapids.{CombineConf, DateTimeRebaseCorrected, GpuColumnVector, GpuMetric,
+  LocalGpuMetric, NoopMetric, ThreadPoolConfBuilder}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.GpuMetric.ICEBERG_DICT_FILTER_TIME
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
-import com.nvidia.spark.rapids.iceberg.parquet.converter.FromIcebergShaded._
-import com.nvidia.spark.rapids.parquet.{GpuParquetUtils, ParquetFileInfoWithBlockMeta}
+import com.nvidia.spark.rapids.iceberg.ShimUtils
+import com.nvidia.spark.rapids.parquet.{GpuParquetUtils, ParquetFileInfoWithBlockMeta,
+  ParquetSchemaUtils}
 import com.nvidia.spark.rapids.shims.PartitionedFileUtilsShim
+import com.nvidia.spark.rapids.shims.parquet.GpuParquetUtilsShims
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
-import org.apache.iceberg.Schema
+import org.apache.iceberg.{MetadataColumns, Schema}
 import org.apache.iceberg.expressions.Expression
-import org.apache.iceberg.hadoop.HadoopInputFile
-import org.apache.iceberg.io.InputFile
 import org.apache.iceberg.mapping.NameMapping
 import org.apache.iceberg.parquet._
-import org.apache.iceberg.shaded.org.apache.parquet.{HadoopReadOptions, ParquetReadOptions}
+import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.{BlockMetaData => ShadedBlockMetaData}
-import org.apache.iceberg.shaded.org.apache.parquet.schema.{MessageType => ShadedMessageType}
+import org.apache.iceberg.shaded.org.apache.parquet.schema.{GroupType => ShadedGroupType,
+  MessageType => ShadedMessageType, PrimitiveType => ShadedPrimitiveType, Type => ShadedType,
+  Types => ShadedTypes}
+import org.apache.iceberg.shaded.org.apache.parquet.schema.LogicalTypeAnnotation.{ListLogicalTypeAnnotation, MapKeyValueTypeAnnotation, MapLogicalTypeAnnotation}
+import org.apache.iceberg.spark.SparkSchemaUtil
+import org.apache.iceberg.types.Type
 import org.apache.parquet.hadoop.metadata.BlockMetaData
+import org.apache.parquet.schema.MessageType
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.datasources.PartitionedFile
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.execution.datasources.parquet.ParquetToSparkSchemaConverter
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 case class IcebergPartitionedFile(
@@ -57,12 +67,12 @@ case class IcebergPartitionedFile(
   lazy val path: Path = new Path(new URI(urlEncodedPath))
 
   def parquetReadOptions: ParquetReadOptions = {
-    GpuIcebergParquetReader.buildReaderOptions(file.getDelegate, split)
+    GpuIcebergParquetReaderUtils.buildReaderOptions(file.getDelegate, split)
   }
 
-  def newReader: ParquetFileReader = {
+  def newReader(metrics: Map[String, GpuMetric] = Map.empty): ParquetFileReader = {
     try {
-      ParquetFileReader.open(GpuParquetIO.file(file.getDelegate), parquetReadOptions)
+      GpuParquetIO.openReader(file, path, parquetReadOptions, metrics)
     } catch {
       case e: IOException =>
         throw new UncheckedIOException(s"Failed to newInputFile Parquet file: " +
@@ -109,15 +119,18 @@ case class IcebergPartitionedFile(
   }
 }
 
-sealed trait ThreadConf
-
-case object SingleFile extends ThreadConf
-
 case class MultiThread(
     poolConfBuilder: ThreadPoolConfBuilder,
-    maxNumFilesProcessed: Int) extends ThreadConf
+    maxNumFilesProcessed: Int,
+    combineConf: CombineConf,
+    disableCombining: Boolean,
+    hasFilePathMetadata: Boolean,
+    hasRowPositionMetadata: Boolean) extends ThreadConf
 
-case class MultiFile(poolConfBuilder: ThreadPoolConfBuilder) extends ThreadConf
+case class MultiFile(
+    poolConfBuilder: ThreadPoolConfBuilder,
+    hasFilePathMetadata: Boolean,
+    hasRowPositionMetadata: Boolean) extends ThreadConf
 
 
 case class GpuIcebergParquetReaderConf(
@@ -129,28 +142,161 @@ case class GpuIcebergParquetReaderConf(
     maxGpuColumnSizeBytes: Long,
     useChunkedReader: Boolean,
     maxChunkedReaderMemoryUsageSizeBytes: Long,
+    skipReadEstimate: Boolean,
     parquetDebugDumpPrefix: Option[String],
     parquetDebugDumpAlways: Boolean,
     metrics: Map[String, GpuMetric],
     threadConf: ThreadConf,
     expectedSchema: Schema,
     nameMapping: Option[NameMapping],
+    validateDeletionVectorCrc: Boolean,
 )
+
+object GpuIcebergParquetReader {
+  /**
+   * Prepare the file read schema for Spark's Parquet schema converter. Projection may retain
+   * unrequested helper fields to preserve the validity and cardinality of requested containers,
+   * including fields needed by deletion-vector reads. Only the helpers' definition and repetition
+   * levels are used; their values are not part of the requested output. Decode them by physical
+   * type so unsupported logical annotations do not prevent reading an otherwise supported query.
+   * Fields in the original required schema retain their logical types.
+   */
+  private[iceberg] def physicalHelperSchema(
+      readSchema: ShadedMessageType,
+      requiredSchema: Schema): ShadedMessageType = {
+    val visitor = new PhysicalHelperVisitor(readSchema, requiredSchema)
+    new ShadedMessageType(readSchema.getName,
+      PhysicalParquetSchemaVisitor.visitFields(readSchema, visitor).asJava)
+  }
+
+  /**
+   * Rewrites unrequested physical fields while preserving requested fields and the Parquet
+   * LIST/MAP wrappers needed to interpret their structure. Removes unsupported logical annotations
+   * from helper leaves and opaque helper groups, and assigns unused IDs to unmapped helper fields
+   * so they cannot be mistaken for requested Iceberg fields during schema conversion.
+   */
+  private class PhysicalHelperVisitor(readSchema: ShadedMessageType, requiredSchema: Schema)
+      extends PhysicalParquetSchemaVisitor[ShadedType] {
+    private val usedIds = mutable.HashSet.empty[Int]
+    usedIds ++= requiredSchema.idToName().keySet().asScala.map(_.toInt)
+    usedIds ++= PhysicalParquetSchemaVisitor.fieldIds(readSchema)
+    private var nextHelperId = 1
+
+    override def primitive(primitive: ShadedPrimitiveType): ShadedType = {
+      if (primitive.getId != null &&
+          requiredSchema.findField(primitive.getId.intValue()) != null) {
+        primitive
+      } else {
+        // An unprojected UUID, TIME or nanosecond timestamp can carry a parent's validity,
+        // although Spark's Parquet schema converter cannot decode its logical type.
+        val builder = ShadedTypes.primitive(primitive.getPrimitiveTypeName, primitive.getRepetition)
+          .length(primitive.getTypeLength)
+        Option(primitive.getId).foreach(id => builder.id(id.intValue()))
+        builder.named(primitive.getName)
+      }
+    }
+
+    override def group(group: ShadedGroupType, children: Seq[ShadedType]): ShadedType = {
+      val annotation = group.getLogicalTypeAnnotation
+      val isCollection = annotation.isInstanceOf[ListLogicalTypeAnnotation] ||
+        annotation.isInstanceOf[MapLogicalTypeAnnotation] ||
+        annotation.isInstanceOf[MapKeyValueTypeAnnotation]
+      if (annotation != null && !isCollection &&
+          (group.getId == null || requiredSchema.findField(group.getId.intValue()) == null)) {
+        // Opaque logical groups such as VARIANT are only needed for their validity here.
+        // Decode their retained children as an ordinary struct. Collection annotations must
+        // remain intact to preserve the physical LIST/MAP structure.
+        val builder = ShadedTypes.buildGroup(group.getRepetition)
+        children.foreach(child => builder.addField(child))
+        Option(group.getId).foreach(id => builder.id(id.intValue()))
+        builder.named(group.getName)
+      } else {
+        group.withNewFields(children.asJava)
+      }
+    }
+
+    override def field(
+        field: ShadedType, parent: ShadedGroupType, physical: ShadedType): ShadedType = {
+      val annotation = parent.getLogicalTypeAnnotation
+      val isWrapper = annotation.isInstanceOf[MapLogicalTypeAnnotation] ||
+        (annotation.isInstanceOf[ListLogicalTypeAnnotation] &&
+          !(ParquetSchemaUtil.determineListElementType(parent) eq parent.getType(0)))
+      if (physical.getId == null && !isWrapper) {
+        // convert() invents IDs starting at 1000 for unmapped fields. Such an ID can bind a
+        // helper to a real projected field, replacing its initial default with unrelated data.
+        while (usedIds.contains(nextHelperId)) {
+          nextHelperId += 1
+        }
+        val helperId = nextHelperId
+        usedIds += helperId
+        physical.withId(helperId)
+      } else {
+        physical
+      }
+    }
+  }
+
+  /**
+   * Validate Variant leaves with the Raw Parquet predicate and normalize their child order.
+   * Field IDs, including those from name mapping, have already been assigned. Run before
+   * Iceberg pruning so even a primitive stored in a Variant field gets an actionable error.
+   * This transforms only in-memory schema objects and performs no additional file I/O.
+   */
+  private def normalizeVariantLayout(physical: ShadedType, expected: Type): ShadedType = {
+    if (expected.isStructType && !physical.isPrimitive) {
+      val fields = physical.asGroupType().getFields.asScala.map { field =>
+        Option(field.getId).flatMap { id =>
+          Option(expected.asStructType().field(id.intValue()))
+        }.map { required => normalizeVariantLayout(field, required.`type`()) }.getOrElse(field)
+      }
+      physical.asGroupType().withNewFields(fields.asJava)
+    } else if (expected.isListType && !physical.isPrimitive) {
+      val group = physical.asGroupType()
+      val repeated = group.getType(0)
+      val element = ParquetSchemaUtil.determineListElementType(group)
+      val normalized = normalizeVariantLayout(element, expected.asListType().elementType())
+      // Preserve both legacy LIST encodings and the standard three-level wrapper.
+      val child = if (repeated eq element) {
+        normalized
+      } else {
+        repeated.asGroupType().withNewFields(normalized)
+      }
+      group.withNewFields(child)
+    } else if (expected.isMapType && !physical.isPrimitive) {
+      val group = physical.asGroupType()
+      val keyValue = group.getType(0).asGroupType()
+      group.withNewFields(keyValue.withNewFields(
+        normalizeVariantLayout(keyValue.getType(0), expected.asMapType().keyType()),
+        normalizeVariantLayout(keyValue.getType(1), expected.asMapType().valueType())))
+    } else if (!expected.isNestedType &&
+        GpuColumnVector.isVariantType(SparkSchemaUtil.convert(expected))) {
+      val unshaded = ShimUtils.getParquetUnshader().unshade(physical)
+      if (!ParquetSchemaUtils.isVariantPhysicalType(unshaded)) {
+        throw new UnsupportedOperationException(
+          s"GPU Iceberg reader does not support shredded or incompatible Variant input " +
+            s"(column: ${physical.getName}). Expected exactly two REQUIRED BINARY fields " +
+            "named value and metadata. Set spark.cudf.sql.format.iceberg.read.enabled=false " +
+            "and rerun the query to read Variant with the CPU reader.")
+      }
+      val group = physical.asGroupType()
+      group.withNewFields(group.getType("value"), group.getType("metadata"))
+    } else {
+      physical
+    }
+  }
+}
 
 trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable with Logging {
   def conf: GpuIcebergParquetReaderConf
 
   def projectSchema(fileSchema: ShadedMessageType, requiredSchema: Schema):
   (ShadedMessageType, ShadedMessageType) = {
-    val (typeWithIds, fileReadSchema) = if (ParquetSchemaUtil.hasIds(fileSchema)) {
-      (fileSchema, ParquetSchemaUtil.pruneColumns(fileSchema, requiredSchema))
-    } else if (conf.nameMapping.isDefined) {
-      val typeWithIds = ParquetSchemaUtil.applyNameMapping(fileSchema, conf.nameMapping.get)
-      (typeWithIds, ParquetSchemaUtil.pruneColumns(typeWithIds, requiredSchema))
-    } else {
-      val typeWithIds = ParquetSchemaUtil.addFallbackIds(fileSchema)
-      (typeWithIds, ParquetSchemaUtil.pruneColumnsFallback(typeWithIds, requiredSchema))
-    }
+    val (typeWithIds, fileReadSchema) =
+      GpuParquetIO.projectAndPruneSchema(fileSchema, requiredSchema, conf.nameMapping, schema => {
+        val normalized = GpuIcebergParquetReader.normalizeVariantLayout(
+            schema, requiredSchema.asStruct()).asGroupType()
+        new ShadedMessageType(schema.getName, normalized.getFields)
+      })
 
     logDebug(s"Doing project schema, parquet file schema:\n$fileSchema " +
       s"\niceberg required schema:\n$requiredSchema " +
@@ -167,89 +313,145 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
       .zipWithIndex
 
     filter.map { f =>
-      val statsFilter = new ParquetMetricsRowGroupFilter(requiredSchema,
-        f,
-        conf.caseSensitive)
-      val dictFilter = new ParquetDictionaryRowGroupFilter(requiredSchema,
-        f,
-        conf.caseSensitive)
-      val bloomFilter = new ParquetBloomRowGroupFilter(requiredSchema,
-        f,
-        conf.caseSensitive)
-
-      blocks.filter { case (rowGroup, _) =>
-          statsFilter.shouldRead(typeWithIds, rowGroup) &&
-            dictFilter.shouldRead(typeWithIds, rowGroup, reader.getDictionaryReader(rowGroup)) &&
-            bloomFilter.shouldRead(typeWithIds, rowGroup, reader.getBloomFilterDataReader(rowGroup))
+      val needRecordDictFilterTimer =
+        conf.metrics.get(ICEBERG_DICT_FILTER_TIME).exists(GpuMetric.isTimeMetric)
+      // GpuMetric.ns has mutable timer state, so each file needs its own timer.
+      val localDictFilterTime = if (needRecordDictFilterTimer) new LocalGpuMetric else NoopMetric
+      try {
+        val shouldRead = ShimUtils.rowGroupFilter(
+          reader, requiredSchema, typeWithIds, f, conf.caseSensitive, localDictFilterTime)
+        blocks.filter { case (_, index) => shouldRead.test(index) }
+      } finally {
+        if (needRecordDictFilterTimer) {
+          addTimeByMetric(ICEBERG_DICT_FILTER_TIME, localDictFilterTime.value)
+        }
       }
     }.getOrElse(blocks)
       .toSeq
   }
 
-  def clipBlocksToSchema(fileReadSchema: ShadedMessageType,
+  protected def addTimeByMetric(metricName: String, value: Long): Unit = {
+    conf.metrics.getOrElse(metricName, NoopMetric) += value
+  }
+
+  def clipBlocksToSchema(fileReadSchema: MessageType,
       blocks: Seq[ShadedBlockMetaData]): Seq[BlockMetaData] = {
-    GpuParquetUtils.clipBlocksToSchema(unshade(fileReadSchema),
-      blocks.map(unshade).asJava,
-      conf.caseSensitive)
+    val unshader = ShimUtils.getParquetUnshader()
+    GpuParquetUtils.clipBlocksToSchema(fileReadSchema,
+      blocks.map(unshader.unshade).asJava)
   }
 
   def filterParquetBlocks(file: IcebergPartitionedFile,
-      requiredSchema: Schema): ParquetFileInfoWithBlockMeta = {
-    withResource(file.newReader) { reader =>
+      requiredSchema: Schema,
+      hasDeletionVector: Boolean = false): (ParquetFileInfoWithBlockMeta, ShadedMessageType) = {
+    withResource(file.newReader(conf.metrics)) { reader =>
       val fileSchema = reader.getFileMetaData.getSchema
-
-      val rowGroupFirstRowIndices = new Array[Long](reader.getRowGroups.size())
-      var accumulatedRowCount = 0L
-      for (i <- 0 until reader.getRowGroups.size()) {
-        rowGroupFirstRowIndices(i) = accumulatedRowCount
-        accumulatedRowCount += reader.getRowGroups.get(i).getRowCount
+      val needsRowPosition = {
+        requiredSchema.findField(MetadataColumns.ROW_POSITION.fieldId()) != null ||
+          requiredSchema.findField(ShimUtils.rowIdFieldId()) != null
       }
-      val (typeWithIds, fileReadSchema) = projectSchema(fileSchema, requiredSchema)
+      val initialProjection = projectSchema(fileSchema, requiredSchema)
+      val (typeWithIds, projectedSchema) =
+        // cuDF's deletion-vector Parquet path needs at least one physical data column. Force one
+        // into metadata-only and count projections so native row-index filtering can determine
+        // the surviving row count; the post-processor drops it from the requested output.
+        if (hasDeletionVector && initialProjection._2.getFieldCount == 0 &&
+            fileSchema.getFieldCount > 0) {
+          // The carrier is not a requested Iceberg value. Project its physical leaves directly
+          // so an unrequested shredded Variant does not require validation or reconstruction.
+          (initialProjection._1, GpuParquetIO.projectRowCountSchema(initialProjection._1))
+        } else {
+          initialProjection
+        }
+      // Use the original required schema so deletion-vector helpers are also decoded physically.
+      val fileReadSchema =
+        GpuIcebergParquetReader.physicalHelperSchema(projectedSchema, requiredSchema)
       val filteredBlocks = filterRowGroups(reader, requiredSchema, typeWithIds, file.filter)
-      val blockFirstRowIndices = filteredBlocks.map(b => rowGroupFirstRowIndices(b._2))
-      val blocks = clipBlocksToSchema(fileReadSchema, filteredBlocks.map(_._1))
+      val blockFirstRowIndices: Seq[Long] = if (needsRowPosition || hasDeletionVector) {
+        // `_pos` and inherited `_row_id` are file-global. When file.split is set the reader is
+        // opened with
+        // ParquetReadOptions.withRange, which makes the footer expose only the row groups
+        // that intersect the range, so the ranged reader's own footer is not usable for
+        // file-global accounting. Open a second reader without the range to enumerate every
+        // row group and map its absolute byte offset to its file-global first-row index.
+        // getStartingPos is stable across filtering, so it remains a valid key when looking
+        // up the ranged reader's filtered blocks.
+        val firstRowIndexByStartingPos =
+          scala.collection.mutable.HashMap.empty[Long, Long]
+        def populateFromAllBlocks(allBlocks: java.util.List[ShadedBlockMetaData]): Unit = {
+          var accumulatedRowCount = 0L
+          var i = 0
+          while (i < allBlocks.size()) {
+            val b = allBlocks.get(i)
+            firstRowIndexByStartingPos(b.getStartingPos) = accumulatedRowCount
+            accumulatedRowCount += b.getRowCount
+            i += 1
+          }
+        }
+        if (file.split.isDefined) {
+          withResource(file.copy(split = None).newReader(conf.metrics)) { fullReader =>
+            populateFromAllBlocks(fullReader.getFooter.getBlocks)
+          }
+        } else {
+          populateFromAllBlocks(reader.getFooter.getBlocks)
+        }
+        filteredBlocks.map { case (block, _) =>
+          firstRowIndexByStartingPos.getOrElse(block.getStartingPos,
+            throw new IllegalStateException(
+              s"Row group at offset ${block.getStartingPos} in ${file.path} was not found " +
+                s"in the full Parquet footer; the footer or reader state may be inconsistent."))
+        }
+      } else {
+        // No row-position-dependent projection or positional deletes — the values are not used,
+        // so skip the extra full-file reader open and emit per-task running counts.
+        var acc = 0L
+        filteredBlocks.map { case (block, _) =>
+          val start = acc
+          acc += block.getRowCount
+          start
+        }
+      }
+      val sqlConf = SQLConf.get
+      val unshadedFileReadSchema = ShimUtils.getParquetUnshader().unshade(fileReadSchema)
+      val partReaderSparkSchema = new ParquetToSparkSchemaConverter(
+        sqlConf.isParquetBinaryAsString,
+        sqlConf.isParquetINT96AsTimestamp,
+        conf.caseSensitive,
+        sqlConf.parquetInferTimestampNTZEnabled,
+        sqlConf.legacyParquetNanosAsLong
+      ).convert(unshadedFileReadSchema)
+      // Iceberg's Variant schema follows the Parquet spec's metadata/value child order. Spark's
+      // physical Variant column uses value/metadata, so apply the same normalization as the
+      // standard GPU Parquet reader after Iceberg has finished field-ID projection.
+      // These Spark names came from this physical schema; session name resolution must not
+      // conflate distinct physical names that Iceberg has already resolved by field ID.
+      val gpuFileReadSchema = ParquetSchemaUtils.clipParquetSchema(
+        unshadedFileReadSchema,
+        partReaderSparkSchema,
+        caseSensitive = true,
+        useFieldId = false)
+      val blocks = clipBlocksToSchema(gpuFileReadSchema, filteredBlocks.map(_._1))
+      blocks.zip(blockFirstRowIndices).foreach { case (block, firstRowIndex) =>
+        GpuParquetUtilsShims.setRowIndexOffset(block, firstRowIndex)
+      }
 
-      val partReaderSparkSchema = TypeWithSchemaVisitor.visit(requiredSchema.asStruct(),
-          fileReadSchema, new SparkSchemaConverter)
-        .asInstanceOf[StructType]
-
-      ParquetFileInfoWithBlockMeta(file.path,
+      val parquetFileInfo = ParquetFileInfoWithBlockMeta(file.path,
         blocks,
         InternalRow.empty, // Iceberg handles partition values but itself
-        unshade(fileReadSchema),
+        gpuFileReadSchema,
         partReaderSparkSchema,
         DateTimeRebaseCorrected,
         DateTimeRebaseCorrected,
         hasInt96Timestamps = true,
         blockFirstRowIndices,
       )
-    }
-  }
-}
 
-object GpuIcebergParquetReader {
-  private val READ_PROPERTIES_TO_REMOVE = Set(
-    "parquet.read.filter",
-    "parquet.private.read.filter.predicate",
-    "parquet.read.support.class")
-
-  def buildReaderOptions(file: InputFile, split: Option[(Long, Long)])
-  : ParquetReadOptions = {
-    var optionsBuilder: ParquetReadOptions.Builder = null
-    file match {
-      case hadoop: HadoopInputFile =>
-        // remove read properties already set that may conflict with this read
-        val conf = new Configuration(hadoop.getConf)
-        for (property <- READ_PROPERTIES_TO_REMOVE) {
-          conf.unset(property)
-        }
-        optionsBuilder = HadoopReadOptions.builder(conf)
-      case _ =>
-        optionsBuilder = ParquetReadOptions.builder()
+      val postProcessorReadSchema = if (hasDeletionVector) {
+        GpuIcebergParquetReaderUtils.withNativeRowIndex(fileReadSchema)
+      } else {
+        fileReadSchema
+      }
+      (parquetFileInfo, postProcessorReadSchema)
     }
-    split.foreach { case (start, length) =>
-      optionsBuilder = optionsBuilder.withRange(start, start + length)
-    }
-    optionsBuilder.build
   }
 }

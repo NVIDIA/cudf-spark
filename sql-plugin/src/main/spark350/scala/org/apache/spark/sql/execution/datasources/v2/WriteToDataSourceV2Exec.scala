@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,37 +16,38 @@
 
 
 /*** spark-rapids-shim-json-lines
-{"spark": "350"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "400"}
-{"spark": "401"}
+{"spark":["350","400","420"],"carryForward":"all"}
+{"spark":["410db183"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
+
 package org.apache.spark.sql.execution.datasources.v2
 
-import ai.rapids.cudf.{ColumnVector => CudfColumnVector, Scalar => CudfScalar}
-import com.nvidia.spark.rapids.{GpuColumnarToRowExec, GpuColumnVector, GpuDeltaWrite, GpuExec, GpuMetric, GpuWrite}
+import scala.util.control.NonFatal
+
+import ai.rapids.cudf.{ColumnVector => CudfColumnVector, Scalar => CudfScalar, Table => CudfTable}
+import com.nvidia.spark.rapids.{GpuColumnarToRowExec, GpuColumnVector, GpuDeltaWrite,
+  GpuDeltaWriter, GpuExec, GpuMetric, GpuWrite}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
+import com.nvidia.spark.rapids.shims.DeltaInsertFilter
 
 import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.{GpuProjectingColumnarBatch, InternalRow}
 import org.apache.spark.sql.catalyst.expressions.Attribute
-import org.apache.spark.sql.catalyst.util.RowDeltaUtils.{DELETE_OPERATION, INSERT_OPERATION, UPDATE_OPERATION}
+import org.apache.spark.sql.catalyst.util.RowDeltaUtils.{DELETE_OPERATION, UPDATE_OPERATION}
 import org.apache.spark.sql.catalyst.util.WriteDeltaProjections
-import org.apache.spark.sql.connector.write.{BatchWrite, DataWriter, DataWriterFactory, DeltaWriter, PhysicalWriteInfoImpl, Write, WriterCommitMessage}
+import org.apache.spark.sql.connector.write.{BatchWrite, DataWriter, DataWriterFactory,
+  PhysicalWriteInfoImpl, Write, WriterCommitMessage}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
+import org.apache.spark.sql.execution.{ExplainMode, QueryExecution, SparkPlan, SparkPlanInfo}
+import org.apache.spark.sql.execution.{SQLExecution, UnaryExecNode}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
-import org.apache.spark.sql.execution.datasources.v2.GpuDelteWritingSparkTask.filterByOperation
+import org.apache.spark.sql.execution.datasources.v2.GpuDelteWritingSparkTask.{filterByOperation, writeInserts}
 import org.apache.spark.sql.execution.metric.{CustomMetrics, SQLMetric, SQLMetrics}
+import org.apache.spark.sql.execution.ui.SparkListenerSQLAdaptiveExecutionUpdate
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.{LongAccumulator, Utils}
 
@@ -85,10 +86,73 @@ trait GpuV2TableWriteExec extends V2CommandExec with UnaryExecNode with GpuExec 
   override def child: SparkPlan = query
   override def output: Seq[Attribute] = Seq.empty
 
-  private lazy val finalQuery: SparkPlan = query match {
-      case aqe: AdaptiveSparkPlanExec => aqe.copy(supportsColumnar = true)
-      case GpuColumnarToRowExec(inner, _) => inner
-      case p => p
+  // V2 writes consume columnar batches even though the write command itself is a row-based command
+  // node. Execute a columnar AQE copy, but keep that copy's SQL UI updates tied to the copied
+  // columnar plan rather than the original row-wrapper plan.
+  private def columnarWriteQuery(plan: SparkPlan): SparkPlan = plan match {
+    case aqe: AdaptiveSparkPlanExec =>
+      // Keep context.qe non-null because some Spark shims dereference it during AQE UI updates.
+      lazy val copiedAqe: AdaptiveSparkPlanExec = aqe.copy(
+        context = aqe.context.copy(qe = uiQueryExecution),
+        supportsColumnar = true)
+      lazy val uiQueryExecution: QueryExecution = new QueryExecution(
+        aqe.context.session,
+        aqe.context.qe.logical,
+        aqe.context.qe.tracker,
+        aqe.context.qe.mode) {
+        override lazy val executedPlan: SparkPlan = copiedAqe
+        override def explainString(mode: ExplainMode): String =
+          Utils.redact(aqe.conf.stringRedactionPattern, copiedAqe.toString)
+      }
+      copiedAqe
+    case GpuColumnarToRowExec(inner, _) => columnarWriteQuery(inner)
+    case p => p
+  }
+
+  private lazy val finalQuery: SparkPlan = columnarWriteQuery(query)
+
+  /**
+   * Re-post the final, post-AQE plan to the SQL UI so the GPU nodes show up.
+   *
+   * An Iceberg (V2) write can wrap its query in an `AdaptiveSparkPlanExec`. The columnar copy
+   * executed by this node posts metric-only AQE updates before each stage starts, so the SQL UI
+   * can track task accumulator updates for the actual GPU plan. Once the write has executed (the
+   * AQE `executedPlan` is settled) we re-post a `SparkListenerSQLAdaptiveExecutionUpdate` for this
+   * execution with every `AdaptiveSparkPlanExec` replaced by its `executedPlan`, ensuring the final
+   * graph under the write node is visible for the SQL UI / History Server.
+   *
+   * Uses `transformDown` (not a shallow match on the root) so nested
+   * `AdaptiveSparkPlanExec` - e.g. wrapped under a `ProjectExec` - are also unwrapped,
+   * keeping the unwrap symmetric with the deep AQE that produced the plan.
+   */
+  protected def postFinalPlanUpdateToSqlUi(): Unit = {
+    val executionIdStr = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
+    if (executionIdStr != null) {
+      // This is a purely observational UI refresh and is called inside the write's
+      // try/catch that aborts the write on any Throwable. A failure here (e.g. building
+      // SparkPlanInfo for an unusual plan node, or posting while the SparkContext is
+      // stopping) must never abort a write whose tasks have already committed, so log
+      // and swallow non-fatal errors instead of letting them propagate.
+      try {
+        val finalChildPlan = finalQuery.transformDown {
+          case aqe: AdaptiveSparkPlanExec => aqe.executedPlan
+        }
+        val planForUi = this.withNewChildren(Seq(finalChildPlan))
+        // Redact the plan description with the configured pattern, mirroring Spark's
+        // explain / AQE update path, so sensitive strings (e.g. credentials in options)
+        // are not written to the SQL UI / History Server event log.
+        val planDescription = Utils.redact(conf.stringRedactionPattern, planForUi.toString)
+        TrampolineUtil.postEvent(sparkContext,
+          SparkListenerSQLAdaptiveExecutionUpdate(
+            executionIdStr.toLong,
+            planDescription,
+            SparkPlanInfo.fromSparkPlan(planForUi)))
+      } catch {
+        case NonFatal(e) =>
+          logWarning("Failed to post the final GPU plan to the SQL UI for this V2 " +
+            "write; the write itself is unaffected.", e)
+      }
+    }
   }
 
   protected def writeWithV2(batchWrite: BatchWrite): Seq[InternalRow] = {
@@ -130,8 +194,14 @@ trait GpuV2TableWriteExec extends V2CommandExec with UnaryExecNode with GpuExec 
         }
       )
 
+      // The write has executed and the AQE plan is settled; refresh the SQL UI so the
+      // GPU plan is visible for this V2 write. Done before commit so the UI reflects the
+      // executed plan even if the commit later fails.
+      postFinalPlanUpdateToSqlUi()
+
       logInfo(s"Data source write support $batchWrite is committing.")
-      batchWrite.commit(messages)
+      // Spark 4.1+ forwards a WriteSummary (e.g. MergeSummary from GpuMergeRowsExec).
+      GpuV2WriteCommitShims.commit(batchWrite, messages, finalQuery)
       logInfo(s"Data source write support $batchWrite committed.")
       commitProgress = Some(StreamWriterCommitProgress(totalNumRowsAccumulator.value))
     } catch {
@@ -230,31 +300,6 @@ case class GpuOverwriteByExpressionExec(
 }
 
 /**
- * Physical plan node for replacing data in a v2 table.
- *
- * Used by copy-on-write operations like DELETE to replace rows in the table.
- * Rows are read, filtered, and rewritten.
- */
-case class GpuReplaceDataExec(
-                               inner: SparkPlan,
-                               refreshCache: () => Unit,
-                               write: GpuWrite) extends GpuV2ExistingTableWriteExec {
-
-  override def supportsColumnar: Boolean = false
-
-  override def query: SparkPlan = inner
-
-  override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
-    throw new IllegalStateException(
-      "GpuReplaceDataExec does not support columnar execution")
-  }
-
-  override protected def withNewChildInternal(newChild: SparkPlan): GpuReplaceDataExec = {
-    copy(inner = newChild)
-  }
-}
-
-/**
  * Physical plan node for writing delta (position deletes) in a v2 table.
  *
  * Used by merge-on-read operations like DELETE to write position delete files.
@@ -297,6 +342,13 @@ trait GpuWritingSparkTask[W <: DataWriter[ColumnarBatch]] extends Logging with S
 
   protected def write(writer: W, row: ColumnarBatch): Unit
 
+  protected def createWriter(
+      writerFactory: DataWriterFactory,
+      partitionId: Int,
+      taskId: Long): W = {
+    writerFactory.createWriter(partitionId, taskId).asInstanceOf[W]
+  }
+
   def run(
     writerFactory: DataWriterFactory,
     context: TaskContext,
@@ -308,7 +360,7 @@ trait GpuWritingSparkTask[W <: DataWriter[ColumnarBatch]] extends Logging with S
     val partId = context.partitionId()
     val taskId = context.taskAttemptId()
     val attemptId = context.attemptNumber()
-    val dataWriter = writerFactory.createWriter(partId, taskId).asInstanceOf[W]
+    val dataWriter = createWriter(writerFactory, partId, taskId)
 
     var count = 0L
     // write the data and commit this writer.
@@ -372,7 +424,8 @@ object GpuDataWritingSparkTask extends GpuWritingSparkTask[DataWriter[ColumnarBa
  * Applies projections to extract row data and metadata before writing.
  */
 case class GpuDeltaWritingSparkTask(
-    projs: WriteDeltaProjections) extends GpuWritingSparkTask[DeltaWriter[ColumnarBatch]] {
+    projs: WriteDeltaProjections)
+    extends GpuWritingSparkTask[GpuDeltaWriter] {
 
   private lazy val rowProjection = projs.rowProjection
     .map(GpuProjectingColumnarBatch(_))
@@ -384,7 +437,9 @@ case class GpuDeltaWritingSparkTask(
   private lazy val rowIdProjection = GpuProjectingColumnarBatch(projs.rowIdProjection)
   private lazy val rowIdDataTypes = rowIdProjection.schema.fields.map(_.dataType)
 
-  override protected def write(writer: DeltaWriter[ColumnarBatch], batch: ColumnarBatch): Unit = {
+  override protected def write(
+      writer: GpuDeltaWriter,
+      batch: ColumnarBatch): Unit = {
     withRetryNoSplit(batch) { _ =>
       val deleteFilter = filterByOperation(batch, DELETE_OPERATION)
       withResource(deleteFilter) { _ =>
@@ -418,17 +473,7 @@ case class GpuDeltaWritingSparkTask(
           }
         }
 
-        val insertFilter = filterByOperation(batch, INSERT_OPERATION)
-        withResource(insertFilter) { _ =>
-          withResource(rowProjection.project(batch)) { rows =>
-            val filteredRows = GpuColumnVector.filter(rows, rowDataTypes, insertFilter)
-            if (filteredRows.numRows() > 0) {
-              writer.insert(filteredRows)
-            } else {
-              filteredRows.close()
-            }
-          }
-        }
+        writeInserts(writer, batch, rowProjection, None)
       }
     }
   }
@@ -439,7 +484,8 @@ case class GpuDeltaWritingSparkTask(
  * Applies both row and metadata projections before writing.
  */
 case class GpuDeltaWithMetadataWritingSparkTask(
-    projs: WriteDeltaProjections) extends GpuWritingSparkTask[DeltaWriter[ColumnarBatch]] {
+    projs: WriteDeltaProjections)
+    extends GpuWritingSparkTask[GpuDeltaWriter] {
 
   private lazy val rowProjection = projs.rowProjection
     .map(GpuProjectingColumnarBatch(_))
@@ -458,7 +504,9 @@ case class GpuDeltaWithMetadataWritingSparkTask(
     .map(_.schema.fields.map(f => f.dataType))
     .orNull
 
-  override protected def write(writer: DeltaWriter[ColumnarBatch], batch: ColumnarBatch): Unit = {
+  override protected def write(
+      writer: GpuDeltaWriter,
+      batch: ColumnarBatch): Unit = {
     withRetryNoSplit(batch) { _ =>
       if (metadataProjection != null) {
         val deleteFilter = filterByOperation(batch, DELETE_OPERATION)
@@ -509,23 +557,101 @@ case class GpuDeltaWithMetadataWritingSparkTask(
       }
 
       if (rowProjection != null) {
-        val insertFilter = filterByOperation(batch, INSERT_OPERATION)
-        withResource(insertFilter) { _ =>
-          withResource(rowProjection.project(batch)) { rows =>
-            val filterRows = GpuColumnVector.filter(rows, rowDataTypes, insertFilter)
-            if (filterRows.numRows() > 0) {
-              writer.insert(filterRows)
-            } else {
-              filterRows.close()
-            }
-          }
-        }
+        writeInserts(writer, batch, rowProjection, Option(metadataProjection))
       }
     }
   }
 }
 
 object GpuDelteWritingSparkTask {
+  /**
+   * Writes INSERT and REINSERT rows from a mixed-operation batch in their original order.
+   * The operation is in the first column. A combined INSERT-or-REINSERT filter selects both the
+   * projected data rows and optional metadata; applying that same filter to the REINSERT flags
+   * produces a reinsertMask aligned with the selected rows. The writer receives all three inputs
+   * in one insertAndReinsert call. Metadata values are preserved here for the writer to interpret.
+   *
+   * For example, on Spark 4, with other columns omitted:
+   * {{{
+   * batch:
+   *   operation  partition  id  metadata._row_id
+   *   DELETE     A          9   109
+   *   REINSERT   A          1   101
+   *   INSERT     A          2   999
+   *   REINSERT   B          3   103
+   *   INSERT     B          4   888
+   *
+   * insertFilter   = [false, false, true,  false, true]
+   * reinsertFilter = [false, true,  false, true,  false]
+   * dataFilter     = [false, true,  true,  true,  true]
+   *
+   * rows:
+   *   partition  id
+   *   A          1
+   *   A          2
+   *   B          3
+   *   B          4
+   *
+   * metadata._row_id = [101, 999, 103, 888]
+   * reinsertMask     = [true, false, true, false]
+   * writer.insertAndReinsert(metadata, rows, reinsertMask)
+   * }}}
+   * Partition order remains A, A, B, B. Writing all REINSERTs before all INSERTs would instead
+   * produce A, B, A, B, causing clustered writers to revisit a closed partition. For Iceberg, the
+   * downstream appendLineage uses the mask to produce row IDs [101, null, 103, null]; this method
+   * does not clear the INSERT metadata itself.
+   *
+   * Spark 3 has no REINSERT operation; only INSERT rows are selected and passed to writer.insert.
+   * No writer call is made when no rows are selected. This method borrows batch and transfers
+   * ownership of the selected rows, metadata and reinsertMask to the writer.
+   */
+  private[v2] def writeInserts(
+      writer: GpuDeltaWriter,
+      batch: ColumnarBatch,
+      rowProjection: GpuProjectingColumnarBatch,
+      metadataProjection: Option[GpuProjectingColumnarBatch]): Unit = {
+    val reinsertFilter = DeltaInsertFilter.reinsertOperation
+      .map(filterByOperation(batch, _)).orNull
+    withResource(reinsertFilter) { _ =>
+      val dataFilter = withResource(DeltaInsertFilter.filterInsertRows(batch)) { insertFilter =>
+        if (reinsertFilter == null) {
+          insertFilter.incRefCount()
+        } else {
+          insertFilter.or(reinsertFilter)
+        }
+      }
+      withResource(dataFilter) { _ =>
+        val rows = withResource(rowProjection.project(batch)) { projected =>
+          GpuColumnVector.filter(projected, rowProjection.schema.map(_.dataType).toArray,
+            dataFilter)
+        }
+        if (rows.numRows() == 0) {
+          withResource(rows) { _ => () }
+        } else if (reinsertFilter == null) {
+          writer.insert(rows)
+        } else {
+          // Keep INSERT and REINSERT rows together so partition ordering is not disturbed.
+          val metadata = closeOnExcept(rows) { _ =>
+            metadataProjection.map { projection =>
+              withResource(projection.project(batch)) { projected =>
+                GpuColumnVector.filter(projected, projection.schema.map(_.dataType).toArray,
+                  dataFilter)
+              }
+            }.orNull
+          }
+          val reinsertMask = closeOnExcept(Seq(metadata, rows)) { _ =>
+            withResource(new CudfTable(reinsertFilter)) { masks =>
+              withResource(masks.filter(dataFilter)) { filtered =>
+                filtered.getColumn(0).incRefCount()
+              }
+            }
+          }
+          writer.insertAndReinsert(metadata, rows, reinsertMask)
+        }
+      }
+    }
+  }
+
   private[v2] def filterByOperation(batch: ColumnarBatch, op: Int): CudfColumnVector = {
     withResource(CudfScalar.fromInt(op)) { cudfOp =>
       batch.column(0).asInstanceOf[GpuColumnVector].getBase.equalTo(cudfOp)

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,10 +22,12 @@ import scala.collection.mutable.HashMap
 
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.filecache.FileCacheLocalityManager
+import com.nvidia.spark.rapids.perf.{PlanKey, ScanSplitHeuristic, SplitObservingReaderFactory,
+  SplitTotals}
 import com.nvidia.spark.rapids.shims.{GpuDataSourceRDD, PartitionedFileUtilsShim, SparkShimImpl, StaticPartitionShims}
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{InputFileBlockHolder, RDD}
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.expressions.{And, Ascending, Attribute, AttributeReference, BoundReference, DynamicPruningExpression, Expression, Literal, PlanExpression, Predicate, SortOrder}
@@ -63,6 +65,8 @@ import org.apache.spark.util.collection.BitSet
  *                               off in GpuTransitionOverrides if InputFileName,
  *                               InputFileBlockStart, or InputFileBlockLength are used
  * @param disableBucketedScan Disable bucketed scan based on physical query plan.
+ * @param queryUsesInputFileName True when InputFileName specifically is used, which needs
+ *                               row * path bytes of string data and so may need batch slicing.
  */
 case class GpuFileSourceScanExec(
     @transient relation: HadoopFsRelation,
@@ -75,7 +79,10 @@ case class GpuFileSourceScanExec(
     tableIdentifier: Option[TableIdentifier],
     disableBucketedScan: Boolean = false,
     queryUsesInputFile: Boolean = false,
-    requiredPartitionSchema: Option[StructType] = None)(@transient val rapidsConf: RapidsConf)
+    requiredPartitionSchema: Option[StructType] = None,
+    queryUsesInputFileName: Boolean = false)(
+    @transient val rapidsConf: RapidsConf,
+    @transient val partitionPlanningScan: Option[FileSourceScanExec] = None)
     extends GpuDataSourceScanExec with GpuExec {
 
   import GpuMetric._
@@ -98,7 +105,7 @@ case class GpuFileSourceScanExec(
 
   private val isPerFileReadEnabled = gpuFormat.isPerFileReadEnabled(rapidsConf)
 
-  override def otherCopyArgs: Seq[AnyRef] = Seq(rapidsConf)
+  override def otherCopyArgs: Seq[AnyRef] = Seq(rapidsConf, partitionPlanningScan)
 
   // All expressions are filter expressions used on the CPU.
   override def gpuExpressions: Seq[Expression] = Nil
@@ -108,6 +115,14 @@ case class GpuFileSourceScanExec(
   }
 
   private lazy val driverMetrics: HashMap[String, Long] = HashMap.empty
+
+  private[sql] def updateDriverMetrics(values: Map[String, Long]): Unit = {
+    values.foreach { case (name, value) =>
+      if (metrics.contains(name)) {
+        driverMetrics(name) = value
+      }
+    }
+  }
 
   private var prefetchEagerly = false
 
@@ -143,7 +158,10 @@ case class GpuFileSourceScanExec(
   // We can only determine the actual partitions at runtime when a dynamic partition filter is
   // present. This is because such a filter relies on information that is only available at run
   // time (for instance the keys used in the other side of a join).
-  @transient private lazy val dynamicallySelectedPartitions: Array[PartitionDirectory] = {
+  // Visible to org.apache.spark.sql.rapids.* so tests can assert on runtime partition pruning,
+  // mirroring CPU's FileSourceScanExec.dynamicallySelectedPartitions (which is package-private
+  // to org.apache.spark.sql.execution).
+  @transient private[rapids] lazy val dynamicallySelectedPartitions: Array[PartitionDirectory] = {
     val dynamicPartitionFilters = partitionFilters.filter(isDynamicPruningFilter)
 
     if (dynamicPartitionFilters.nonEmpty) {
@@ -396,6 +414,7 @@ case class GpuFileSourceScanExec(
     "metadataTime" -> createTimingMetric(ESSENTIAL_LEVEL, "metadata time"),
     "filesSize" -> createSizeMetric(ESSENTIAL_LEVEL, "size of files read"),
     GPU_DECODE_TIME -> createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_GPU_DECODE_TIME),
+    GPU_OUTPUT_BATCH_BYTES -> createSizeMetric(MODERATE_LEVEL, DESCRIPTION_GPU_OUTPUT_BATCH_BYTES),
     BUFFER_TIME -> createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_BUFFER_TIME),
     FILTER_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_FILTER_TIME),
     SCHEDULE_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_SCHEDULE_TIME),
@@ -420,6 +439,8 @@ case class GpuFileSourceScanExec(
           // Track the actual data size read from the file system, excluding data being pruned
           // by meta-level pruning.
           bf += "readBufferSize" -> createSizeMetric(DEBUG_LEVEL, "size of read buffer")
+          bf ++= createParquetRowGroupMetrics()
+          bf ++= createHybridScanGdsMetrics()
         }
         if (ExternalSource.isSupportedFormat(relation.fileFormat.getClass)) {
           // This metric is used to post the time spent in generating the `skip_row` column
@@ -467,7 +488,22 @@ case class GpuFileSourceScanExec(
   override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val scanTime = gpuLongMetric(SCAN_TIME)
-    inputRDD.asInstanceOf[RDD[ColumnarBatch]].mapPartitionsInternal { batches =>
+    val sliceForInputFileName = queryUsesInputFileName
+    val maxStringBytes = rapidsConf.inputFileNameMaxStringBytes
+    // `inputRDD` sets `plannedSplits`, so it is built before the registration reads it.
+    val rdd = inputRDD.asInstanceOf[RDD[ColumnarBatch]]
+    // Per execution: a re-run plan reuses `inputRDD`.
+    ScanSplitHeuristic.registerFileScan(historyKey, plannedSplits, plannedListedBytes,
+      splitBytes, sparkContext)
+    rdd.mapPartitionsInternal { rawBatches =>
+      // input_file_name() builds numRows * pathBytes of string data, which cudf caps at 2 GiB,
+      // so oversized batches are sliced before the projection sees them.
+      val batches = if (sliceForInputFileName) {
+        new InputFileNameSlicingIterator(rawBatches,
+          () => InputFileBlockHolder.getInputFilePath.numBytes(), maxStringBytes)
+      } else {
+        rawBatches
+      }
       new Iterator[ColumnarBatch] {
 
         override def hasNext: Boolean = {
@@ -554,20 +590,41 @@ case class GpuFileSourceScanExec(
   private def createNonBucketedReadRDD(
       readFile: Option[(PartitionedFile) => Iterator[InternalRow]],
       fsRelation: HadoopFsRelation): RDD[InternalRow] = {
-    val partitions = StaticPartitionShims.getStaticPartitions(fsRelation).getOrElse {
+    val partitions = StaticPartitionShims.getPartitions(this).getOrElse {
       val openCostInBytes = fsRelation.sparkSession.sessionState.conf.filesOpenCostInBytes
-      val maxSplitBytes =
-        FilePartition.maxSplitBytes(fsRelation.sparkSession, dynamicallySelectedPartitions)
+      val maxSplitBytes = ScanSplitHeuristic.learnedFileSplit(historyKey, fsRelation.sparkSession,
+        dynamicallySelectedPartitions.map(_.files.map(_.getLen).sum).sum,
+        FilePartition.maxSplitBytes(fsRelation.sparkSession, dynamicallySelectedPartitions))
       logInfo(s"Planning scan with bin packing, max size: $maxSplitBytes bytes, " +
         s"open cost is considered as scanning $openCostInBytes bytes.")
 
-      val splitFiles = FilePartitionShims.splitFiles(dynamicallySelectedPartitions, relation,
+      val splitFiles = FilePartitionShims.splitFiles(dynamicallySelectedPartitions, fsRelation,
         maxSplitBytes)
 
-      FilePartition.getFilePartitions(relation.sparkSession, splitFiles, maxSplitBytes)
+      FilePartitionShims.getFilePartitions(fsRelation, splitFiles, maxSplitBytes)
     }
     getFinalRDD(readFile, partitions)
   }
+
+  /**
+   * History key: what this scan reads, from its plan; None while history is off or unusable.
+   * First used when the splits are planned, after dynamic pruning filters have their results.
+   */
+  @transient private lazy val historyKey: Option[PlanKey] =
+    ScanSplitHeuristic.historyKey(PlanKey.forFileScan(tableIdentifier.map(_.unquotedString),
+      relation.location.rootPaths, requiredSchema,
+      PlanKey.fileIndexFilters(relation.location, partitionFilters, dataFilters),
+      if (gpuFormat.usesPushedFilters) pushedDownFilters else Nil))
+
+  /** Decoded bytes and partitions read; keyed scans only. */
+  @transient private lazy val splitBytes: Option[SplitTotals] =
+    historyKey.map(_ => SplitTotals.create(sparkContext))
+
+  /** Reads planned, files or partitions by how the scan reads; 0 while history is off. */
+  @transient private var plannedSplits: Int = 0
+
+  /** On-disk bytes of the planned reads, the size of the recorded key; 0 while history is off. */
+  @transient private var plannedListedBytes: Long = 0L
 
   private def getFinalRDD(
       readFile: Option[(PartitionedFile) => Iterator[InternalRow]],
@@ -577,19 +634,19 @@ case class GpuFileSourceScanExec(
     val prunedPartitions = requiredPartitionSchema.map { partSchema =>
       val idsAndTypes = partSchema.map(f => (relation.partitionSchema.indexOf(f), f.dataType))
       partitions.map { p =>
-        val partFiles = p.files.map { pf =>
+        val partFiles = FilePartitionShims.getFiles(p).map { pf =>
           val prunedPartValues = idsAndTypes.map { case (id, dType) =>
             pf.partitionValues.get(id, dType)
           }
           pf.copy(partitionValues = InternalRow.fromSeq(prunedPartValues))
         }
-        p.copy(files = partFiles)
+        FilePartitionShims.copyWithFiles(p, partFiles)
       }
     }.getOrElse(partitions)
 
     // Update the preferred locations based on the file cache locality
     val locatedPartitions = prunedPartitions.map { partition =>
-      val newFiles = partition.files.map { partFile =>
+      val newFiles = FilePartitionShims.getFiles(partition).map { partFile =>
         val cacheLocations = FileCacheLocalityManager.get.getLocations(partFile.filePath.toString)
         if (cacheLocations.nonEmpty) {
           val newLocations = cacheLocations ++ partFile.locations
@@ -598,18 +655,36 @@ case class GpuFileSourceScanExec(
           partFile
         }
       }
-      partition.copy(files = newFiles)
+      FilePartitionShims.copyWithFiles(partition, newFiles)
     }
 
+    splitBytes.foreach { _ =>
+      plannedListedBytes =
+        locatedPartitions.map(p => FilePartitionShims.getFiles(p).map(_.length).sum).sum
+    }
     if (isPerFileReadEnabled) {
       logInfo("Using the original per file reader")
-      SparkShimImpl.getFileScanRDD(relation.sparkSession, readFile.get, locatedPartitions,
-        requiredSchema, fileFormat = Some(relation.fileFormat))
+      // A read is a file here, and a partition below.
+      splitBytes.foreach { _ =>
+        plannedSplits = locatedPartitions.map(p => FilePartitionShims.getFiles(p).length).sum
+      }
+      SparkShimImpl.getFileScanRDD(relation.sparkSession,
+        ScanSplitHeuristic.observeFileRead(readFile.get, splitBytes,
+          gpuLongMetric(GPU_OUTPUT_BATCH_BYTES)),
+        locatedPartitions, requiredSchema, fileFormat = Some(relation.fileFormat))
     } else {
       logDebug(s"Using Datasource RDD, files are: " +
-        s"${prunedPartitions.flatMap(_.files).mkString(",")}")
+        s"${prunedPartitions.flatMap(FilePartitionShims.getFiles).mkString(",")}")
+      splitBytes.foreach(_ => plannedSplits = locatedPartitions.length)
       // note we use the v2 DataSourceRDD instead of FileScanRDD so we don't have to copy more code
-      GpuDataSourceRDD(relation.sparkSession.sparkContext, locatedPartitions, readerFactory)
+      GpuDataSourceRDD(
+        relation.sparkSession.sparkContext,
+        locatedPartitions,
+        splitBytes.fold(readerFactory) { totals =>
+          new SplitObservingReaderFactory(
+            readerFactory, gpuLongMetric(GPU_OUTPUT_BATCH_BYTES), totals)
+        },
+        includeRefreshHint = true)
     }
   }
 
@@ -654,34 +729,34 @@ case class GpuFileSourceScanExec(
 object GpuFileSourceScanExec {
   def tagSupport(meta: SparkPlanMeta[FileSourceScanExec]): Unit = {
     val cls = meta.wrapped.relation.fileFormat.getClass
-    if (cls == classOf[CSVFileFormat]) {
+    if (ExternalSource.isSupportedFormat(cls)) {
+      ExternalSource.tagSupportForGpuFileSourceScan(meta)
+    } else if (classOf[CSVFileFormat].isAssignableFrom(cls)) {
       GpuReadCSVFileFormat.tagSupport(meta)
     } else if (GpuOrcFileFormat.isSparkOrcFormat(cls)) {
       GpuReadOrcFileFormat.tagSupport(meta)
-    } else if (cls == classOf[ParquetFileFormat]) {
+    } else if (classOf[ParquetFileFormat].isAssignableFrom(cls)) {
       GpuReadParquetFileFormat.tagSupport(meta)
-    } else if (cls == classOf[JsonFileFormat]) {
+    } else if (classOf[JsonFileFormat].isAssignableFrom(cls)) {
       GpuReadJsonFileFormat.tagSupport(meta)
-    } else if (ExternalSource.isSupportedFormat(cls)) {
-      ExternalSource.tagSupportForGpuFileSourceScan(meta)
     } else {
       meta.willNotWorkOnGpu(s"unsupported file format: ${cls.getCanonicalName}")
     }
   }
 
-  def convertFileFormat(relation: HadoopFsRelation): FileFormat = {
+  def convertFileFormat(relation: HadoopFsRelation, rapidsConf: RapidsConf): FileFormat = {
     val format = relation.fileFormat
     val cls = format.getClass
-    if (cls == classOf[CSVFileFormat]) {
+    if (ExternalSource.isSupportedFormat(cls)) {
+      ExternalSource.getReadFileFormat(relation, rapidsConf)
+    } else if (classOf[CSVFileFormat].isAssignableFrom(cls)) {
       new GpuReadCSVFileFormat
     } else if (GpuOrcFileFormat.isSparkOrcFormat(cls)) {
       new GpuReadOrcFileFormat
-    } else if (cls == classOf[ParquetFileFormat]) {
+    } else if (classOf[ParquetFileFormat].isAssignableFrom(cls)) {
       new GpuReadParquetFileFormat
-    } else if (cls == classOf[JsonFileFormat]) {
+    } else if (classOf[JsonFileFormat].isAssignableFrom(cls)) {
       new GpuReadJsonFileFormat
-    } else if (ExternalSource.isSupportedFormat(cls)) {
-      ExternalSource.getReadFileFormat(relation)
     } else {
       throw new IllegalArgumentException(s"${cls.getCanonicalName} is not supported")
     }

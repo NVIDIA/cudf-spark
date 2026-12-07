@@ -16,8 +16,11 @@
 
 package com.nvidia.spark.rapids
 
+import java.util.Arrays
+
 import scala.collection.immutable.TreeMap
 
+import ai.rapids.cudf.Table
 import com.nvidia.spark.rapids.metrics.GpuBubbleTimerManager
 
 import org.apache.spark.{SparkContext, TaskContext}
@@ -73,6 +76,9 @@ class GpuMetricFactory(metricsConf: MetricsLevel, context: SparkContext) {
   def create(level: MetricsLevel, name: String): GpuMetric =
     createInternal(level, SQLMetrics.createMetric(context, name))
 
+  def create(level: MetricsLevel, metric: => SQLMetric): GpuMetric =
+    createInternal(level, metric)
+
   def createNanoTiming(level: MetricsLevel, name: String): GpuMetric =
     createInternal(level, SQLMetrics.createNanoTimingMetric(context, name))
 
@@ -88,6 +94,12 @@ class GpuMetricFactory(metricsConf: MetricsLevel, context: SparkContext) {
 
 object GpuMetric extends Logging {
   // Metric names.
+  val AST_JIT_PROGRAM_BUILD_ATTEMPTS = "astJitProgramBuildAttempts"
+  val AST_JIT_PROGRAM_CACHE_HITS = "astJitProgramCacheHits"
+  val AST_JIT_PROGRAM_BUILD_TIME = "astJitProgramBuildTime"
+  val AST_JIT_EVAL_ATTEMPTS = "astJitEvalAttempts"
+  val AST_JIT_EVAL_ROWS = "astJitEvalRows"
+  val AST_JIT_EVAL_TIME = "astJitEvalTime"
   val BUFFER_TIME = "bufferTime"
   val BUFFER_TIME_BUBBLE = "bufferTimeBubble"
   val SCAN_TIME = "scanTime"
@@ -109,13 +121,6 @@ object GpuMetric extends Logging {
   val REPARTITION_TIME = "repartitionTime"
   val AGG_TIME = "computeAggTime"
   val JOIN_TIME = "joinTime"
-  val NUM_DISTINCT_JOINS = "numDistinctJoins"
-  val NUM_HASH_JOINS = "numHashJoins"
-  val NUM_SORT_MERGE_JOINS = "numSortMergeJoins"
-  val JOIN_DISTINCT_TIME = "joinDistinctTime"
-  val JOIN_HASH_TIME = "joinHashTime"
-  val JOIN_SORT_TIME = "joinSortTime"
-  val JOIN_KEY_REMAP_TIME = "joinKeyRemapTime"
   val FILTER_TIME = "filterTime"
   val FILTER_TIME_BUBBLE = "filterTimeBubble"
   val SCHEDULE_TIME = "scheduleTime"
@@ -123,6 +128,9 @@ object GpuMetric extends Logging {
   val BUILD_DATA_SIZE = "buildDataSize"
   val BUILD_TIME = "buildTime"
   val STREAM_TIME = "streamTime"
+  val HASH_TABLE_BUILDS = "hashTableBuilds"
+  val HASH_TABLE_REBUILDS = "hashTableRebuilds"
+  val HASH_TABLE_REUSES = "hashTableReuses"
   val NUM_TASKS_FALL_BACKED = "numTasksFallBacked"
   val NUM_TASKS_REPARTITIONED = "numTasksRepartitioned"
   val NUM_TASKS_SKIPPED_AGG = "numTasksSkippedAgg"
@@ -138,6 +146,17 @@ object GpuMetric extends Logging {
   val FILECACHE_DATA_RANGE_MISSES_SIZE = "filecacheDataRangeMissesSize"
   val FILECACHE_FOOTER_READ_TIME = "filecacheFooterReadTime"
   val FILECACHE_DATA_RANGE_READ_TIME = "filecacheDataRangeReadTime"
+  val HYBRID_SCAN_SPLITS = "hybridScanSplits"
+  val ROW_GROUPS_IN_INPUT = "rowGroupsInInput"
+  val ROW_GROUPS_PRUNED_BY_STATS = "rowGroupsPrunedByStats"
+  val ROW_GROUPS_PRUNED_BY_DICT = "rowGroupsPrunedByDict"
+  val ROW_GROUPS_FETCHED = "rowGroupsFetched"
+  val HYBRID_SCAN_FOOTER_PARSE_TIME = "hybridScanFooterParseTime"
+  val HYBRID_SCAN_OUTPUT_FILTER_TIME = "hybridScanOutputFilterTime"
+  val HYBRID_SCAN_GPU_BUSY_HOST_BYTES_READ = "hybridScanGpuBusyHostBytesRead"
+  val HYBRID_SCAN_BYTES_REQUESTED = "hybridScanBytesRequested"
+  val HYBRID_SCAN_DEVICE_BYTES_READ = "hybridScanDeviceBytesRead"
+  val HYBRID_SCAN_NATIVE_HOST_BYTES_READ = "hybridScanNativeHostBytesRead"
   val DELETION_VECTOR_SCATTER_TIME = "deletionVectorScatterTime"
   val DELETION_VECTOR_SIZE = "deletionVectorSize"
   val CPU_BRIDGE_PROCESSING_TIME = "cpuBridgeProcessingTime"
@@ -148,6 +167,13 @@ object GpuMetric extends Logging {
   val BIG_JOIN_COUNT = "sizedBigJoin"
   val SYNC_READ_TIME = "shuffleSyncReadTime"
   val ASYNC_READ_TIME = "shuffleAsyncReadTime"
+  val ICEBERG_BUILD_ACTION_TIME = "icebergBuildActionTime"
+  val ICEBERG_POST_PROCESS_TIME = "icebergPostProcessTime"
+  val GPU_OUTPUT_BATCH_BYTES = "gpuOutputBatchBytes"
+  val ICEBERG_DICT_FILTER_TIME = "icebergDictFilterTime"
+  val ICEBERG_DV_BYTES = "icebergDvBytes"
+  val ICEBERG_DV_POSITIONS = "icebergDvPositions"
+  val ICEBERG_DV_LOAD_TIME = "icebergDvLoadTime"
 
   // Metric Descriptions.
   val DESCRIPTION_BUFFER_TIME = "buffer time"
@@ -170,13 +196,6 @@ object GpuMetric extends Logging {
   val DESCRIPTION_REPARTITION_TIME = "repartition time"
   val DESCRIPTION_AGG_TIME = "aggregation time"
   val DESCRIPTION_JOIN_TIME = "join time"
-  val DESCRIPTION_NUM_DISTINCT_JOINS = "distinct joins"
-  val DESCRIPTION_NUM_HASH_JOINS = "hash joins"
-  val DESCRIPTION_NUM_SORT_MERGE_JOINS = "sort merge joins"
-  val DESCRIPTION_JOIN_DISTINCT_TIME = "distinct join time"
-  val DESCRIPTION_JOIN_HASH_TIME = "hash join time"
-  val DESCRIPTION_JOIN_SORT_TIME = "sort merge join time"
-  val DESCRIPTION_JOIN_KEY_REMAP_TIME = "join key remapping time"
   val DESCRIPTION_FILTER_TIME = "filter time"
   val DESCRIPTION_FILTER_TIME_BUBBLE = "filter time (GPU underloaded)"
   val DESCRIPTION_SCHEDULE_TIME = "I/O schedule time"
@@ -185,6 +204,9 @@ object GpuMetric extends Logging {
   val DESCRIPTION_BUILD_DATA_SIZE = "build side size"
   val DESCRIPTION_BUILD_TIME = "build time"
   val DESCRIPTION_STREAM_TIME = "stream time"
+  val DESCRIPTION_HASH_TABLE_BUILDS = "hash table builds"
+  val DESCRIPTION_HASH_TABLE_REBUILDS = "hash table rebuilds after eviction"
+  val DESCRIPTION_HASH_TABLE_REUSES = "hash table reuses"
   val DESCRIPTION_NUM_TASKS_FALL_BACKED = "number of sort fallback tasks"
   val DESCRIPTION_NUM_TASKS_REPARTITIONED = "number of tasks repartitioned for agg"
   val DESCRIPTION_NUM_TASKS_SKIPPED_AGG = "number of tasks skipped aggregation"
@@ -200,10 +222,26 @@ object GpuMetric extends Logging {
   val DESCRIPTION_FILECACHE_DATA_RANGE_MISSES_SIZE = "cached data misses size"
   val DESCRIPTION_FILECACHE_FOOTER_READ_TIME = "cached footer read time"
   val DESCRIPTION_FILECACHE_DATA_RANGE_READ_TIME = "cached data read time"
+  val DESCRIPTION_HYBRID_SCAN_SPLITS = "hybrid scan splits read"
+  val DESCRIPTION_ROW_GROUPS_IN_INPUT = "hybrid scan row groups in input"
+  val DESCRIPTION_ROW_GROUPS_PRUNED_BY_STATS = "hybrid scan row groups pruned by statistics"
+  val DESCRIPTION_ROW_GROUPS_PRUNED_BY_DICT = "hybrid scan row groups pruned by dictionary"
+  val DESCRIPTION_ROW_GROUPS_FETCHED = "row groups fetched (Delta V2 and Iceberg not supported)"
+  val DESCRIPTION_HYBRID_SCAN_FOOTER_PARSE_TIME = "hybrid scan total footer (re-)parse time"
+  val DESCRIPTION_HYBRID_SCAN_OUTPUT_FILTER_TIME =
+    "hybrid scan output filter time (pushed filters only)"
+  val DESCRIPTION_HYBRID_SCAN_GPU_BUSY_HOST_BYTES_READ =
+    "hybrid scan bytes read to host instead of with GDS while the GPU was busy"
+  val DESCRIPTION_HYBRID_SCAN_BYTES_REQUESTED = "hybrid scan data bytes requested, counting a " +
+    "dictionary page fetched for pruning again with its column chunk"
+  val DESCRIPTION_HYBRID_SCAN_DEVICE_BYTES_READ =
+    "hybrid scan bytes read to device with GDS, including alignment padding"
+  val DESCRIPTION_HYBRID_SCAN_NATIVE_HOST_BYTES_READ = "hybrid scan bytes read to host with KvikIO"
   val DESCRIPTION_DELETION_VECTOR_SCATTER_TIME = "deletion vector scatter time"
   val DESCRIPTION_DELETION_VECTOR_SIZE = "deletion vector size"
+  val DESCRIPTION_GPU_OUTPUT_BATCH_BYTES = "decoded batch bytes"
   val DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME = "CPU bridge processing time"
-  val DESCRIPTION_CPU_BRIDGE_WAIT_TIME = "CPU bridge wait time"
+  val DESCRIPTION_CPU_BRIDGE_WAIT_TIME = "CPU bridge elapsed time"
   val DESCRIPTION_COPY_TO_HOST_TIME = "deviceToHost memory copy time"
   val DESCRIPTION_READ_THROTTLING_TIME = "read throttling time"
 
@@ -211,6 +249,12 @@ object GpuMetric extends Logging {
   val DESCRIPTION_BIG_JOIN_COUNT = "big joins"
   val DESCRIPTION_SYNC_READ_TIME = "sync read time"
   val DESCRIPTION_ASYNC_READ_TIME = "async read time"
+  val DESCRIPTION_ICEBERG_BUILD_ACTION_TIME = "iceberg build action tree time"
+  val DESCRIPTION_ICEBERG_POST_PROCESS_TIME = "iceberg post process time"
+  val DESCRIPTION_ICEBERG_DICT_FILTER_TIME = "Iceberg dictionary filter time"
+  val DESCRIPTION_ICEBERG_DV_BYTES = "Iceberg deletion vector bytes loaded"
+  val DESCRIPTION_ICEBERG_DV_POSITIONS = "Iceberg deletion vector positions loaded"
+  val DESCRIPTION_ICEBERG_DV_LOAD_TIME = "Iceberg deletion vector load time"
 
   /**
    * Determine if a GpuMetric wraps a TimingMetric or NanoTimingMetric.
@@ -244,26 +288,41 @@ object GpuMetric extends Logging {
     TreeMap.apply((ret ++ companions).toSeq: _*)
   }
 
+  /** Records decoded table bytes on the SQL metric and the task accumulator. */
+  def recordOutputBatchBytes(table: Table, metric: Option[GpuMetric]): Long = {
+    val bytes = GpuColumnVector.getTotalDeviceMemoryUsed(table)
+    metric.foreach(_ += bytes)
+    GpuTaskMetrics.get.recordOutputBatchBytes(bytes)
+    bytes
+  }
+
   def wrap(input: SQLMetric): GpuMetric = WrappedGpuMetric(input)
 
   def wrap(input: Map[String, SQLMetric]): Map[String, GpuMetric] = input.map {
     case (k, v) => (k, wrap(v))
   }
 
+  def ns[T](metric: GpuMetric)(f: => T): T = metric.ns(f)
+
   def ns[T](metrics: GpuMetric*)(f: => T): T = {
     ns(metrics, Seq.empty)(f)
   }
 
   def ns[T](metrics: Seq[GpuMetric], excludeMetrics: Seq[GpuMetric])(f: => T): T = {
-    val initedMetrics = metrics.map(m => (m, m.tryActivateTimer(excludeMetrics)))
-    val start = System.nanoTime()
-    try {
-      f
-    } finally {
-      val taken = System.nanoTime() - start
-      initedMetrics.foreach { case (m, isTrack) =>
-        if (isTrack) m.deactivateTimer(taken, excludeMetrics)
-      }
+    metrics.lengthCompare(2) match {
+      case n if n < 0 =>
+        if (metrics.isEmpty) f else metrics.head.ns(excludeMetrics)(f)
+      case 0 if metrics.head eq NoopMetric =>
+        metrics(1).ns(excludeMetrics)(f)
+      case 0 if metrics(1) eq NoopMetric =>
+        metrics.head.ns(excludeMetrics)(f)
+      case _ =>
+        val range = new MetricRange(metrics, excludeMetrics)
+        try {
+          f
+        } finally {
+          range.close()
+        }
     }
   }
 
@@ -423,16 +482,64 @@ sealed abstract class GpuMetric extends Serializable {
   private var isTimerActive = false
 
   // For timing GpuMetrics, we additionally create a companion GpuMetric to track elapsed time
-  // excluding semaphore wait time
+  // excluding semaphore wait time. Configure it before timer activation and keep it unchanged
+  // until deactivation (range close). Companions of excluded metrics must also remain unchanged
+  // during that interval: semaphore-wait and child-companion baselines are captured at activation.
   var companionGpuMetric: Option[GpuMetric] = None
   private var semWaitTimeWhenActivated = 0L
-  private var excludeMetricsWhenActivated: Seq[Long] = Seq.empty
+  private var excludeMetricsWhenActivated = Array.emptyLongArray
+  private var excludeMetricCount = 0
+  // Snapshot of each excludeMetric's companion value at activation. Needed so
+  // the companion `.add` at deactivation can subtract descendants' COMPANION
+  // deltas (their `op time (excl. SemWait)`) rather than their RAW deltas
+  // (their `op time`, which still embed their own SemWait). Without this,
+  // any SemWait that fired inside a descendant's wrap would be subtracted
+  // twice from this wrap's companion -- once via this wrap's `semWaitDelta`
+  // and again embedded in the descendant's raw delta -- making the companion
+  // go negative on nested wraps.
+  private var excludeCompanionMetricsWhenActivated = Array.emptyLongArray
+  private var excludeCompanionMetricCount = 0
 
+  private def growSnapshotArray(snapshot: Array[Long]): Array[Long] = {
+    // Start with room for four descendants, then double without overflowing the capacity.
+    val capacity = math.max(4L, math.min(Int.MaxValue.toLong, snapshot.length.toLong * 2)).toInt
+    Arrays.copyOf(snapshot, capacity)
+  }
+
+  /**
+   * After successful activation, keep the size of `excludeMetrics` and the metric instance at
+   * each position unchanged until deactivation. Snapshots are matched by position.
+   */
   def tryActivateTimer(excludeMetrics: Seq[GpuMetric]): Boolean = {
     if (!isTimerActive) {
       isTimerActive = true
-      semWaitTimeWhenActivated = GpuTaskMetrics.get.getSemWaitTime()
-      excludeMetricsWhenActivated = excludeMetrics.map(_.value)
+      val withCompanion = companionGpuMetric.isDefined
+      if (withCompanion) {
+        semWaitTimeWhenActivated = GpuTaskMetrics.getCurrentSemWaitTime
+      }
+      // Reuse primitive snapshots owned by this task's metric. Never retain descendant references.
+      var index = 0
+      val descendants = excludeMetrics.iterator
+      while (descendants.hasNext) {
+        val metric = descendants.next()
+        if (index == excludeMetricsWhenActivated.length) {
+          excludeMetricsWhenActivated = growSnapshotArray(excludeMetricsWhenActivated)
+        }
+        excludeMetricsWhenActivated(index) = metric.value
+        if (withCompanion) {
+          if (index == excludeCompanionMetricsWhenActivated.length) {
+            excludeCompanionMetricsWhenActivated =
+              growSnapshotArray(excludeCompanionMetricsWhenActivated)
+          }
+          excludeCompanionMetricsWhenActivated(index) = metric.companionGpuMetric match {
+            case Some(companion) => companion.value
+            case None => 0L
+          }
+        }
+        index += 1
+      }
+      excludeMetricCount = index
+      excludeCompanionMetricCount = if (withCompanion) index else 0
       true
     } else {
       false
@@ -443,30 +550,55 @@ sealed abstract class GpuMetric extends Serializable {
     if (isTimerActive) {
       isTimerActive = false
 
-      val totalExcludeTime = if (excludeMetrics.length == excludeMetricsWhenActivated.length) {
-        excludeMetrics.zip(excludeMetricsWhenActivated)
-          .map { case (metric, startValue) => metric.value - startValue }
-          .sum
-      } else {
-        throw new IllegalStateException(
-          s"the excludeMetrics size ${excludeMetrics.length} does not match " +
-            s"excludeMetricsWhenActivated size ${excludeMetricsWhenActivated.length}")
+      var totalExcludeTime = 0L
+      var totalCompanionExcludeTime = 0L
+      val withCompanion = companionGpuMetric.isDefined
+      var index = 0
+      val descendants = excludeMetrics.iterator
+      while (descendants.hasNext) {
+        val metric = descendants.next()
+        if (index < excludeMetricCount) {
+          totalExcludeTime += metric.value - excludeMetricsWhenActivated(index)
+        }
+        if (withCompanion && index < excludeCompanionMetricCount) {
+          metric.companionGpuMetric match {
+            case Some(companion) =>
+              totalCompanionExcludeTime +=
+                companion.value - excludeCompanionMetricsWhenActivated(index)
+            case None =>
+          }
+        }
+        index += 1
       }
-
-      companionGpuMetric.foreach(c =>
-        c.add(duration
-          - (GpuTaskMetrics.get.getSemWaitTime() - semWaitTimeWhenActivated)
-          - totalExcludeTime
-        ))
+      if (index != excludeMetricCount) {
+        throw new IllegalStateException(
+          s"the excludeMetrics size $index does not match " +
+            s"excludeMetricsWhenActivated size $excludeMetricCount")
+      }
+      companionGpuMetric.foreach { companion =>
+        // Use companion deltas so descendant semaphore wait is not subtracted twice.
+        val semWaitDelta = GpuTaskMetrics.getCurrentSemWaitTime - semWaitTimeWhenActivated
+        companion.add(duration - semWaitDelta - totalCompanionExcludeTime)
+      }
       semWaitTimeWhenActivated = 0L
-      excludeMetricsWhenActivated = Seq.empty
+      excludeMetricCount = 0
+      excludeCompanionMetricCount = 0
 
       add(duration - totalExcludeTime)
     }
   }
 
   final def ns[T](f: => T): T = {
-    ns(Seq.empty)(f)
+    if (tryActivateTimer(Seq.empty)) {
+      val start = System.nanoTime()
+      try {
+        f
+      } finally {
+        deactivateTimer(System.nanoTime() - start, Seq.empty)
+      }
+    } else {
+      f
+    }
   }
 
   final def ns[T](excludeMetrics: Seq[GpuMetric])(f: => T): T = {

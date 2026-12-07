@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2021-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids
 
-import java.io.{File, IOException}
+import java.io.{File, FileNotFoundException, IOException}
 import java.net.{URI, URISyntaxException}
 import java.util.concurrent.{CompletionService, ConcurrentLinkedQueue, ExecutorCompletionService, Future, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -33,6 +33,7 @@ import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.io.async._
+import com.nvidia.spark.rapids.shims.SparkShimImpl
 import org.apache.commons.io.IOUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path}
@@ -49,12 +50,23 @@ import org.apache.spark.sql.rapids.{GpuTaskMetrics, InputFileUtils}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
-import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkVector}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.SerializableConfiguration
 
 /**
  * This contains a single HostMemoryBuffer along with other metadata needed
  * for combining the buffers before sending to GPU.
+ *
+ * This class is shared across file and table formats, and contains only format-agnostic
+ * metadata about the given host memory buffers. For example, `numRows` is strictly the
+ * total row count in the buffers — not an adjusted figure accounting for format-specific
+ * concepts like deleted rows in Delta Lake or Iceberg.
+ *
+ * @param hmbs buffers read from a file
+ * @param bytes total bytes in the buffers
+ * @param numRows total number of rows in the buffers
+ * @param blockMeta the metadata of the data blocks read.
+ *                  It can be empty after multiple [[SingleHMBAndMeta]]s are combined
  */
 case class SingleHMBAndMeta(hmbs: Array[SpillableHostBuffer], bytes: Long, numRows: Long,
     blockMeta: Seq[DataBlockBase]) extends AutoCloseable {
@@ -93,9 +105,18 @@ trait HostMemoryBuffersWithMetaDataBase extends AutoCloseable {
   private var _bufferTime: Long = 0L
   // Time spent on waiting for (virtual) resource
   private var _scheduleTime: Long = 0L
+  // Parquet row groups fetched, added to the metric on the task thread
+  private var _rowGroupsFetched: Int = 0
 
-  // The partition values which are needed if combining host memory buffers
-  // after read by the multithreaded reader but before sending to GPU.
+  /**
+   * When it is present, it indicates the partition values stored as an array of
+   * pairs of (number of rows _alive_ in partition, partition value). Note that
+   * the first value of the pair is not necessarily the total number of rows in
+   * the partition, but the number of rows that are not deleted but alive.
+   *
+   * These partition values are needed if combining host memory buffers after
+   * read by the multithreaded reader but before sending to GPU.
+   */
   def allPartValues: Option[Array[(Long, InternalRow)]] = None
 
   // Called by parquet/orc/avro scanners to set the amount of time (in nanoseconds)
@@ -106,6 +127,16 @@ trait HostMemoryBuffersWithMetaDataBase extends AutoCloseable {
   }
 
   def setScheduleTime(time: Long): Unit = _scheduleTime = time
+
+  def setRowGroupsFetched(count: Int): Unit = _rowGroupsFetched = count
+  def getRowGroupsFetched: Int = _rowGroupsFetched
+
+  /**
+   * Add what the runner counted to the scan's metrics. Called on the task thread, since pool
+   * threads reading the task's other files would race on the same metrics.
+   */
+  def addRunnerMetrics(metrics: Map[String, GpuMetric]): Unit =
+    metrics.get(ROW_GROUPS_FETCHED).foreach(_ += _rowGroupsFetched)
 
   def getBufferTime: Long = _bufferTime
   def getFilterTime: Long = _filterTime
@@ -263,6 +294,14 @@ object MultiFileReaderUtils {
       files: Array[String],
       cloudSchemes: Set[String]): Boolean =
     !coalescingEnabled || (multiThreadEnabled && hasPathInCloud(files, cloudSchemes))
+
+  private[rapids] def attachFilePathToMissingFile[T](runner: AsyncRunner[T], file: Path): Unit = {
+    runner.addFailureTransformer {
+      case error: FileNotFoundException =>
+        GpuFileNotFoundException(file.toUri.toString, error)
+      case error => error
+    }
+  }
 }
 
 /**
@@ -341,7 +380,7 @@ abstract class MultiFilePartitionReaderFactoryBase(
   override def createColumnarReader(partition: InputPartition): PartitionReader[ColumnarBatch] = {
     assert(partition.isInstanceOf[FilePartition])
     val filePartition = partition.asInstanceOf[FilePartition]
-    val files = filePartition.files
+    val files = SparkShimImpl.getPartitionFiles(filePartition).toArray
     val filePaths = files.map(_.filePath.toString())
     val conf = broadcastedConf.value.value
 
@@ -386,35 +425,6 @@ abstract class FilePartitionReaderBase(conf: Configuration, execMetrics: Map[Str
   }
 }
 
-case class CombineConf(
-    combineThresholdSize: Long, // The size to combine to when combining small files
-    combineWaitTime: Int) // The amount of time to wait for other files ready for combination.
-
-// TODO: Refactor thread pool components into a common utility, since it is not specific to
-//  multi-file reading.
-trait ThreadPoolConf {
-  /**
-   * The maximum number of threads used by the thread pool, not necessarily the final number
-   */
-  def maxThreadNumber: Int
-
-  /**
-   * Whether to create pools for each Spark stage, only for testing for now
-   */
-  def stageLevelPool: Boolean
-}
-
-case class DefaultThreadPoolConf(
-    maxThreadNumber: Int,
-    stageLevelPool: Boolean) extends ThreadPoolConf
-
-case class MemoryBoundedPoolConf(
-    maxThreadNumber: Int,
-    stageLevelPool: Boolean,
-    memoryCapacity: Long, // The maximum host memory being used in bytes, must be > 0
-    waitMemTimeoutMs: Long // The timeout for acquiring host memory in milliseconds
-) extends ThreadPoolConf
-
 class ThreadPoolConfBuilder(
     private val maxThreadNumber: Int,
     private val isMemoryBounded: Boolean,
@@ -438,7 +448,8 @@ class ThreadPoolConfBuilder(
       val memCap: Long = if (memoryCapacityFromDriver > 0) {
         memoryCapacityFromDriver
       } else {
-        SparkEnv.get.conf.getOption(RapidsConf.MULTITHREAD_READ_MEMORY_LIMIT_SIZE.key) match {
+        RapidsConf.getOption(
+          SparkEnv.get.conf, RapidsConf.MULTITHREAD_READ_MEMORY_LIMIT_SIZE.key) match {
           case Some(v) if v.toLong > 0 =>
             v.toLong
           case _ =>
@@ -562,6 +573,11 @@ abstract class MultiFileCloudPartitionReaderBase(
     // An AsyncRunner wrapper used to update related metrics
     val newTaskRunner = (file: PartitionedFile) => {
       val runner = getBatchRunner(tc, file, conf, filters)
+      runner.addFailureTransformer {
+        case error: FileNotFoundException =>
+          GpuFileNotFoundException(file.filePath.toString, error)
+        case error => error
+      }
       val metrics = GpuTaskMetrics.get
       val taskId = tc.taskAttemptId()
       runner.addPreHook(() => {
@@ -660,15 +676,18 @@ abstract class MultiFileCloudPartitionReaderBase(
         fileHostBuffers.close()
       }
       if (addTaskIfNeeded) addNextTaskIfNeeded()
-      next()
     } else {
       val file = fileHostBuffers.partitionedFile.filePath
       batchIter = try {
         readBatches(fileHostBuffers)
       } catch {
         case e@(_: RuntimeException | _: IOException) if ignoreCorruptFiles =>
-          logWarning(s"Skipped the corrupted file: $file", e)
-          EmptyGpuColumnarBatchIterator
+          // Skip the rest of this file and clear pending buffers before releasing them.
+          currentFileHostBuffers = None
+          withResource(fileHostBuffers) { _ =>
+            logWarning(s"Skipped the corrupted file: $file", e)
+            EmptyGpuColumnarBatchIterator
+          }
       }
       // the data is copied to GPU so submit another task if we were limited
       if (addTaskIfNeeded) addNextTaskIfNeeded()
@@ -694,6 +713,8 @@ abstract class MultiFileCloudPartitionReaderBase(
       }
     }
     taskRet.data.setScheduleTime(taskRet.metrics.scheduleTimeMs)
+    // A result that is only freed still counts, since its IO was done.
+    taskRet.data.addRunnerMetrics(metrics)
     taskRet.data
   }
 
@@ -758,27 +779,29 @@ abstract class MultiFileCloudPartitionReaderBase(
   private def getNextBuffersAndMetaAndCombine(): HostMemoryBuffersWithMetaDataBase = {
     var sizeRead = 0L
     var numRowsRead = 0L
-    val results = ArrayBuffer[HostMemoryBuffersWithMetaDataBase]()
-    readReadyFiles(0, 0, results)
-    if (results.isEmpty) {
-      // none were ready yet so wait as long as need for first one
-      val hostBuffersWithMeta = if (keepReadsInOrder) {
-        convertAsyncResult(tasks.poll().get())
-      } else {
-        val bufMetaFut = fcs.take()
-        tasks.remove(bufMetaFut)
-        convertAsyncResult(bufMetaFut.get())
-      }
-      sizeRead += hostBuffersWithMeta.memBuffersAndSizes.map(_.bytes).sum
-      numRowsRead += hostBuffersWithMeta.memBuffersAndSizes.map(_.numRows).sum
+    closeOnExcept(ArrayBuffer[HostMemoryBuffersWithMetaDataBase]()) { results =>
+      readReadyFiles(0, 0, results)
+      if (results.isEmpty) {
+        // none were ready yet so wait as long as need for first one
+        val hostBuffersWithMeta = if (keepReadsInOrder) {
+          convertAsyncResult(tasks.poll().get())
+        } else {
+          val bufMetaFut = fcs.take()
+          tasks.remove(bufMetaFut)
+          convertAsyncResult(bufMetaFut.get())
+        }
+        // Own the result before inspecting its metadata, which may itself throw.
+        results.append(hostBuffersWithMeta)
+        sizeRead += hostBuffersWithMeta.memBuffersAndSizes.map(_.bytes).sum
+        numRowsRead += hostBuffersWithMeta.memBuffersAndSizes.map(_.numRows).sum
 
-      filesToRead -= 1
-      results.append(hostBuffersWithMeta)
-      // since we had to wait for one to be ready,
-      // check if more are ready as well
-      readReadyFiles(sizeRead, numRowsRead, results)
+        filesToRead -= 1
+        // since we had to wait for one to be ready,
+        // check if more are ready as well
+        readReadyFiles(sizeRead, numRowsRead, results)
+      }
+      combineHMBs(results.toArray)
     }
-    combineHMBs(results.toArray)
   }
 
   private def getNextBuffersAndMetaSingleFile(): HostMemoryBuffersWithMetaDataBase = {
@@ -809,12 +832,14 @@ abstract class MultiFileCloudPartitionReaderBase(
     val leftOvers = combineLeftOverFiles.get
     // unset leftOverFiles because it will get reset in combineHMBs again if needed
     combineLeftOverFiles = None
-    val results = ArrayBuffer[HostMemoryBuffersWithMetaDataBase]()
-    val curSize = leftOvers.map(_.memBuffersAndSizes.map(_.bytes).sum).sum
-    val curNumRows = leftOvers.map(_.memBuffersAndSizes.map(_.numRows).sum).sum
-    readReadyFiles(curSize, curNumRows, results)
-    val allReady = leftOvers ++ results
-    val fileBufsAndMeta = combineHMBs(allReady)
+    val fileBufsAndMeta = closeOnExcept(leftOvers) { _ =>
+      closeOnExcept(ArrayBuffer[HostMemoryBuffersWithMetaDataBase]()) { results =>
+        val curSize = leftOvers.map(_.memBuffersAndSizes.map(_.bytes).sum).sum
+        val curNumRows = leftOvers.map(_.memBuffersAndSizes.map(_.numRows).sum).sum
+        readReadyFiles(curSize, curNumRows, results)
+        combineHMBs(leftOvers ++ results)
+      }
+    }
 
     TrampolineUtil.incBytesRead(inputMetrics, fileBufsAndMeta.bytesRead)
     // this is combine mode so input file shouldn't be used at all but update to
@@ -832,86 +857,90 @@ abstract class MultiFileCloudPartitionReaderBase(
       // submit async tasks if it is not done
       initAndStartReaders()
 
-      if (batchIter.hasNext) {
-        // leave early we have something more to be read
-        return true
-      }
+      // Execute the loop at least one time.
+      var continue = true
+      while (continue) {
+        if (batchIter.hasNext) {
+          // leave early we have something more to be read
+          return true
+        }
 
-      // Temporary until we get more to read
-      batchIter = EmptyGpuColumnarBatchIterator
-      // if we have batch left from the last file read return it
-      if (currentFileHostBuffers.isDefined) {
-        readBuffersToBatch(currentFileHostBuffers.get, false)
-      } else if (combineLeftOverFiles.isDefined) {
-        // this means we already grabbed some while combining but something between
-        // files was incompatible and couldn't be combined.
-        val fileBufsAndMeta = handleLeftOverCombineFiles()
-        readBuffersToBatch(fileBufsAndMeta, true)
-      } else {
-        if (filesToRead > 0 && !isDone) {
-          // Filter time here includes the buffer time as well since those
-          // happen in the same background threads. This is as close to wall
-          // clock as we can get right now without further work.
-          val bufTime = metrics.getOrElse(BUFFER_TIME, NoopMetric)
-          val filterTime = metrics.getOrElse(FILTER_TIME, NoopMetric)
-          val scheduleTime = metrics.getOrElse(SCHEDULE_TIME, NoopMetric)
-          val bufGpuIdleTime = metrics.getOrElse(BUFFER_TIME_BUBBLE, NoopMetric)
-          val filterGpuIdleTime = metrics.getOrElse(FILTER_TIME_BUBBLE, NoopMetric)
-          val scheduleGpuIdleTime = metrics.getOrElse(SCHEDULE_TIME_BUBBLE, NoopMetric)
+        // Temporary until we get more to read
+        batchIter = EmptyGpuColumnarBatchIterator
+        // if we have batch left from the last file read return it
+        if (currentFileHostBuffers.isDefined) {
+          readBuffersToBatch(currentFileHostBuffers.get, false)
+        } else if (combineLeftOverFiles.isDefined) {
+          // this means we already grabbed some while combining but something between
+          // files was incompatible and couldn't be combined.
+          val fileBufsAndMeta = handleLeftOverCombineFiles()
+          readBuffersToBatch(fileBufsAndMeta, true)
+        } else {
+          if (filesToRead > 0 && !isDone) {
+            // Filter time here includes the buffer time as well since those
+            // happen in the same background threads. This is as close to wall
+            // clock as we can get right now without further work.
+            val bufTime = metrics.getOrElse(BUFFER_TIME, NoopMetric)
+            val filterTime = metrics.getOrElse(FILTER_TIME, NoopMetric)
+            val scheduleTime = metrics.getOrElse(SCHEDULE_TIME, NoopMetric)
+            val bufGpuIdleTime = metrics.getOrElse(BUFFER_TIME_BUBBLE, NoopMetric)
+            val filterGpuIdleTime = metrics.getOrElse(FILTER_TIME_BUBBLE, NoopMetric)
+            val scheduleGpuIdleTime = metrics.getOrElse(SCHEDULE_TIME_BUBBLE, NoopMetric)
 
-          val fileBufsAndMeta = {
-            if (GpuMetric.isTimeMetric(bufTime) &&
+            val fileBufsAndMeta = {
+              if (GpuMetric.isTimeMetric(bufTime) &&
                 GpuMetric.isTimeMetric(filterTime) &&
                 GpuMetric.isTimeMetric(bufGpuIdleTime) &&
                 GpuMetric.isTimeMetric(filterGpuIdleTime)) {
-              // Collect wall clock time and semaphore time
-              val taskContext = TaskContext.get()
-              require(taskContext != null, "TaskContext should not be null")
+                // Collect wall clock time and semaphore time
+                val taskContext = TaskContext.get()
+                require(taskContext != null, "TaskContext should not be null")
 
-              val wallClockInc = new LocalGpuMetric()
-              val gpuIdleTimeInc = new LocalGpuMetric()
-              val ret = GpuMetric.gpuBubbleTime(gpuIdleTimeInc, Some(wallClockInc)) {
-                getNextBuffersAndMeta()
+                val wallClockInc = new LocalGpuMetric()
+                val gpuIdleTimeInc = new LocalGpuMetric()
+                val ret = GpuMetric.gpuBubbleTime(gpuIdleTimeInc, Some(wallClockInc)) {
+                  getNextBuffersAndMeta()
+                }
+                val filterPct = ret.getFilterTimePct
+                val bufferPct = ret.getBufferTimePct
+                val schedulePct = ret.getScheduleTimePct
+                filterTime += (wallClockInc.value * filterPct).toLong
+                bufTime += (wallClockInc.value * bufferPct).toLong
+                scheduleTime += (wallClockInc.value * schedulePct).toLong
+                filterGpuIdleTime += (gpuIdleTimeInc.value * filterPct).toLong
+                bufGpuIdleTime += (gpuIdleTimeInc.value * bufferPct).toLong
+                scheduleGpuIdleTime += (gpuIdleTimeInc.value * schedulePct).toLong
+                ret
+              } else {
+                // Collect wall clock time only
+                val startTime = System.nanoTime()
+                val ret = getNextBuffersAndMeta()
+                val blockedTime = System.nanoTime() - startTime
+                filterTime += (blockedTime * ret.getFilterTimePct).toLong
+                bufTime += (blockedTime * ret.getBufferTimePct).toLong
+                scheduleTime += (blockedTime * ret.getScheduleTimePct).toLong
+                ret
               }
-              val filterPct = ret.getFilterTimePct
-              val bufferPct = ret.getBufferTimePct
-              val schedulePct = ret.getScheduleTimePct
-              filterTime += (wallClockInc.value * filterPct).toLong
-              bufTime += (wallClockInc.value * bufferPct).toLong
-              scheduleTime += (wallClockInc.value * schedulePct).toLong
-              filterGpuIdleTime += (gpuIdleTimeInc.value * filterPct).toLong
-              bufGpuIdleTime += (gpuIdleTimeInc.value * bufferPct).toLong
-              scheduleGpuIdleTime += (gpuIdleTimeInc.value * schedulePct).toLong
-              ret
-            } else {
-              // Collect wall clock time only
-              val startTime = System.nanoTime()
-              val ret = getNextBuffersAndMeta()
-              val blockedTime = System.nanoTime() - startTime
-              filterTime += (blockedTime * ret.getFilterTimePct).toLong
-              bufTime += (blockedTime * ret.getBufferTimePct).toLong
-              scheduleTime += (blockedTime * ret.getScheduleTimePct).toLong
-              ret
             }
-          }
 
-          TrampolineUtil.incBytesRead(inputMetrics, fileBufsAndMeta.bytesRead)
-          val inputFileToSet = fileBufsAndMeta.partitionedFile
-          InputFileUtils.setInputFileBlock(
-            inputFileToSet.filePath.toString(),
-            inputFileToSet.start,
-            inputFileToSet.length)
-          readBuffersToBatch(fileBufsAndMeta, true)
-        } else {
-          isDone = true
+            TrampolineUtil.incBytesRead(inputMetrics, fileBufsAndMeta.bytesRead)
+            val inputFileToSet = fileBufsAndMeta.partitionedFile
+            InputFileUtils.setInputFileBlock(
+              inputFileToSet.filePath.toString(),
+              inputFileToSet.start,
+              inputFileToSet.length)
+            readBuffersToBatch(fileBufsAndMeta, true)
+          } else {
+            isDone = true
+          }
+        }
+
+        val noPendingFiles = filesToRead == 0 && currentFileHostBuffers.isEmpty &&
+          combineLeftOverFiles.isEmpty
+        if (batchIter.hasNext || noPendingFiles || isDone) {
+          continue = false
         }
       }
-    }
-
-    // this shouldn't happen but if somehow the batch is None and we still
-    // have work left skip to the next file
-    if (batchIter.isEmpty && filesToRead > 0 && !isDone) {
-      next()
     }
 
     // NOTE: At this point, the task may not have yet acquired the semaphore if `batchReader` is
@@ -951,72 +980,45 @@ abstract class MultiFileCloudPartitionReaderBase(
     // this is more complicated because threads might still be processing files
     // in cases close got called early for like limit() calls
     isDone = true
-    closeCurrentFileHostBuffers()
     batchIter = EmptyGpuColumnarBatchIterator
 
     // clean up Async Readers being left over
     val needToClose = mutable.ArrayBuffer[BufferInfo]()
-    tasks.asScala.foreach {
-      case task if task.isCancelled => // Do nothing if already cancelled
-      case task if task.isDone => // Close all produced hmbs
-        needToClose += convertAsyncResult(task.get())
-      case task => // Task is still running
-        // Note we are not interrupting thread here so it
-        // will finish reading and then just discard. If we
-        // interrupt HDFS logs warnings about being interrupted.
-        task.cancel(false)
+    currentFileHostBuffers.foreach(needToClose += _)
+    currentFileHostBuffers = None
+    combineLeftOverFiles.foreach(needToClose ++= _)
+    combineLeftOverFiles = None
+    closeOnExcept(needToClose) { _ =>
+      var firstError: Throwable = null
+      var task = tasks.poll()
+      while (task != null) {
+        try {
+          task match {
+            case t if t.isCancelled => // Do nothing if already cancelled
+            case t if t.isDone => // Close all produced hmbs
+              needToClose += convertAsyncResult(t.get())
+            case t =>
+              // Let running reads observe isDone without interrupting file system operations.
+              // If completion wins the cancellation race, we still own the result.
+              if (!t.cancel(false) && !t.isCancelled) {
+                needToClose += convertAsyncResult(t.get())
+              }
+          }
+        } catch {
+          case t: Throwable =>
+            if (firstError == null) {
+              firstError = t
+            } else if (firstError ne t) {
+              firstError.addSuppressed(t)
+            }
+        }
+        task = tasks.poll()
+      }
+      if (firstError != null) throw firstError
     }
     needToClose.safeClose()
   }
 }
-
-// A trait to describe a data block info
-trait DataBlockBase {
-  // get the row number of this data block
-  def getRowCount: Long
-  // the data read size
-  def getReadDataSize: Long
-  // the block size to be used to slice the whole HostMemoryBuffer
-  def getBlockSize: Long
-}
-
-/**
- * A common trait for different schema in the MultiFileCoalescingPartitionReaderBase.
- *
- * The sub-class should wrap the real schema for the specific file format
- */
-trait SchemaBase {
-  def isEmpty: Boolean
-}
-
-/**
- * A common trait for the extra information for different file format
- */
-trait ExtraInfo
-
-/**
- * A single block info of a file,
- * Eg, A parquet file has 3 RowGroup, then it will produce 3 SingleBlockInfoWithMeta
- */
-trait SingleDataBlockInfo {
-  def filePath: Path // file path info
-  def partitionValues: InternalRow // partition value
-  def dataBlock: DataBlockBase // a single block info of a single file
-  def schema: SchemaBase // schema information
-  def readSchema: StructType // read schema information
-  def extraInfo: ExtraInfo // extra information
-}
-
-/**
- * A context lives during the whole process of reading partitioned files
- * to a batch buffer (aka HostMemoryBuffer) to build a memory file.
- * Children can extend this to add more necessary fields.
- * @param origChunkedBlocks mapping of file path to data blocks
- * @param schema schema info
- */
-class BatchContext(
-  val origChunkedBlocks: mutable.LinkedHashMap[Path, ArrayBuffer[DataBlockBase]],
-  val schema: SchemaBase) {}
 
 /**
  * The abstracted multi-file coalescing reading class, which tries to coalesce small
@@ -1046,6 +1048,8 @@ class BatchContext(
  * @param maxReadBatchSizeRows  soft limit on the maximum number of rows the reader reads per batch
  * @param maxReadBatchSizeBytes soft limit on the maximum number of bytes the reader reads per batch
  * @param maxGpuColumnSizeBytes maximum number of bytes for a GPU column
+ * @param targetBatchSizeBytes  the target size of a batch
+ * @param skipReadEstimate      whether to ignore the schema based GPU memory estimate for a batch
  * @param poolConf              the thread pool configuration
  * @param execMetrics           metrics
  */
@@ -1055,7 +1059,9 @@ abstract class MultiFileCoalescingPartitionReaderBase(
     partitionSchema: StructType,
     maxReadBatchSizeRows: Integer,
     maxReadBatchSizeBytes: Long,
+    targetBatchSizeBytes: Long,
     maxGpuColumnSizeBytes: Long,
+    skipReadEstimate: Boolean,
     poolConf: ThreadPoolConf,
     execMetrics: Map[String, GpuMetric]) extends FilePartitionReaderBase(conf, execMetrics)
     with MultiFileReaderFunctions {
@@ -1064,14 +1070,70 @@ abstract class MultiFileCoalescingPartitionReaderBase(
     clippedBlocks.iterator.buffered
   private[this] val inputMetrics = TaskContext.get.taskMetrics().inputMetrics
 
-  private case class CurrentChunkMeta(
+  /**
+   * A group of blocks in one coalesced read that have the same file path.
+   * This may be a subset of all blocks in that file.
+   */
+  protected final class FileBlockGroup(
+      val filePath: Path,
+      val blocks: Seq[SingleDataBlockInfo]) {
+    val numRows: Long = blocks.foldLeft(0L)(_ + _.dataBlock.getRowCount)
+  }
+
+  /**
+   * A file block group and the partition value for that group.
+   */
+  protected final class FileBlockGroupWithPartition(
+      val fileBlockGroup: FileBlockGroup,
+      val partitionValue: InternalRow)
+
+  /**
+   * Blocks for one coalesced read, grouped by file path.
+   * rowsPerPartition and allPartValues are derived from groupsByFile values.
+   */
+  protected final class FileMajorBlockChunk private(
+      val groupsByFile: LinkedHashMap[Path, FileBlockGroupWithPartition]) {
+    val rowsPerPartition: Array[Long] =
+      groupsByFile.values.map(_.fileBlockGroup.numRows).toArray
+    val allPartValues: Array[InternalRow] =
+      groupsByFile.values.map(_.partitionValue).toArray
+    def isEmpty: Boolean = groupsByFile.isEmpty
+  }
+
+  protected object FileMajorBlockChunk {
+    /**
+     * Builds a chunk by grouping the given blocks by file path.
+     * rowsPerPartition and allPartValues are computed from the groups.
+     */
+    def fromBlocks(blocks: Seq[SingleDataBlockInfo]): FileMajorBlockChunk = {
+      val blocksByFile = LinkedHashMap[Path, ArrayBuffer[SingleDataBlockInfo]]()
+      blocks.foreach { block =>
+        blocksByFile.getOrElseUpdate(block.filePath, new ArrayBuffer[SingleDataBlockInfo]) += block
+      }
+
+      val groupsByFile = LinkedHashMap[Path, FileBlockGroupWithPartition]()
+
+      blocksByFile.foreach { case (filePath, fileBlocks) =>
+        val groupedBlocks = fileBlocks.toSeq
+        val partitionValue = groupedBlocks.head.partitionValues
+        require(groupedBlocks.forall(_.partitionValues == partitionValue),
+          s"Blocks from the same file must share partition values: $filePath")
+        val group = new FileBlockGroup(filePath, groupedBlocks)
+        groupsByFile += filePath -> new FileBlockGroupWithPartition(group, partitionValue)
+      }
+
+      new FileMajorBlockChunk(groupsByFile)
+    }
+  }
+
+  protected case class CurrentChunkMeta(
     clippedSchema: SchemaBase,
     readSchema: StructType,
-    currentChunk: Seq[(Path, DataBlockBase)],
-    numTotalRows: Long,
-    rowsPerPartition: Array[Long],
-    allPartValues: Array[InternalRow],
-    extraInfo: ExtraInfo)
+    currentChunk: FileMajorBlockChunk,
+    extraInfo: ExtraInfo) {
+    def rowsPerPartition: Array[Long] = currentChunk.rowsPerPartition
+    def allPartValues: Array[InternalRow] = currentChunk.allPartValues
+  }
 
   /**
    * To check if the next block will be split into another ColumnarBatch
@@ -1230,7 +1292,8 @@ abstract class MultiFileCoalescingPartitionReaderBase(
       return true
     }
     batchIter = EmptyGpuColumnarBatchIterator
-    if (!isDone) {
+    // Row-level deletes can empty a batch while later row groups still contain live rows.
+    while (!batchIter.hasNext && !isDone) {
       if (!blockIterator.hasNext) {
         isDone = true
       } else {
@@ -1253,49 +1316,93 @@ abstract class MultiFileCoalescingPartitionReaderBase(
    */
   def startNewBufferRetry: Unit = ()
 
+  /**
+   * Hook called after the copy phase (readPartFiles) completes, before GPU decode.
+   * Subclasses override to perform additional per-batch preparation using the copied buffer
+   * The returned [[CurrentChunkMeta]] replaces the input for all subsequent decode operations.
+   * Default implementation returns the meta unchanged.
+   */
+  protected def prepareForDecode(meta: CurrentChunkMeta): CurrentChunkMeta = meta
+
+  /**
+   * Hook called when constructing the partition-values iterator to determine the number of
+   * alive rows per partition after any row-level filtering (e.g. filtering deleted rows).
+   * Subclasses override to adjust the given raw row counts.
+   * Default implementation returns rawRowsPerPartition unchanged.
+   *
+   * [[prepareForDecode]] must be called before this method so that any subclass hooks populated
+   * necessary metadata in [[CurrentChunkMeta]].
+   *
+   * @param rawRowsPerPartition raw row counts per partition from batch assembly
+   * @param allPartValues partition values per partition entry
+   * @param extraInfo extra info for the current batch (may be cast to a subtype)
+   */
+  protected def getRowsPerPartition(
+      rawRowsPerPartition: Array[Long],
+      allPartValues: Array[InternalRow],
+      extraInfo: ExtraInfo): Array[Long] = rawRowsPerPartition
+
   private def readBatch(): Iterator[ColumnarBatch] = {
     NvtxRegistry.FILE_FORMAT_READ_BATCH {
       val currentChunkMeta = populateCurrentBlockChunk()
-      val batchIter = if (currentChunkMeta.clippedSchema.isEmpty) {
-        // not reading any data, so return a degenerate ColumnarBatch with the row count
-        if (currentChunkMeta.numTotalRows == 0) {
-          EmptyGpuColumnarBatchIterator
-        } else {
-          val rows = currentChunkMeta.numTotalRows.toInt
-          // Someone is going to process this data, even if it is just a row count
-          GpuSemaphore.acquireIfNecessary(TaskContext.get())
-          val nullColumns = currentChunkMeta.readSchema.safeMap(f =>
-            GpuColumnVector.fromNull(rows, f.dataType).asInstanceOf[SparkVector])
-          val emptyBatch = new ColumnarBatch(nullColumns.toArray, rows)
-          new SingleGpuColumnarBatchIterator(emptyBatch)
-        }
-      } else {
-        val colTypes = currentChunkMeta.readSchema.fields.map(f => f.dataType)
-        if (currentChunkMeta.currentChunk.isEmpty) {
-          CachedGpuBatchIterator(EmptyTableReader, colTypes)
-        } else {
-          val dataBuffer = readPartFiles(currentChunkMeta.currentChunk,
-            currentChunkMeta.clippedSchema)
-          if (dataBuffer.length == 0) {
-            dataBuffer.close()
-            CachedGpuBatchIterator(EmptyTableReader, colTypes)
-          } else {
-            startNewBufferRetry
-            RmmRapidsRetryIterator.withRetryNoSplit(dataBuffer) { _ =>
-              val dataBuf = dataBuffer.getDataHostBuffer()
-              val tableReader = readBufferToTablesAndClose(dataBuf, dataBuf.getLength,
-                currentChunkMeta.clippedSchema, currentChunkMeta.readSchema,
-                currentChunkMeta.extraInfo)
-              CachedGpuBatchIterator(tableReader, colTypes)
-            }
-          }
+      val (batchIter, effectiveMeta, effectiveRows) = readBatchData(currentChunkMeta)
+      new GpuColumnarBatchWithPartitionValuesIterator(batchIter, effectiveMeta.allPartValues,
+        effectiveRows,
+        partitionSchema, maxGpuColumnSizeBytes).map { withParts =>
+        withResource(withParts) { _ =>
+          finalizeOutputBatch(withParts, effectiveMeta.extraInfo)
         }
       }
-      new GpuColumnarBatchWithPartitionValuesIterator(batchIter, currentChunkMeta.allPartValues,
-        currentChunkMeta.rowsPerPartition, partitionSchema,
-        maxGpuColumnSizeBytes).map { withParts =>
-        withResource(withParts) { _ =>
-          finalizeOutputBatch(withParts, currentChunkMeta.extraInfo)
+    }
+  }
+
+  /**
+   * Reads the data for the current batch and returns a triple of (batch iterator,
+   * effective [[CurrentChunkMeta]], effective rows-per-partition). The effective meta
+   * reflects any changes made by [[prepareForDecode]], and the rows-per-partition array
+   * is the result of [[getRowsPerPartition]] so callers do not need to invoke it again.
+   */
+  private def readBatchData(
+      meta: CurrentChunkMeta): (Iterator[ColumnarBatch], CurrentChunkMeta, Array[Long]) = {
+    if (meta.clippedSchema.isEmpty) {
+      // not reading any data, so return a degenerate ColumnarBatch with the row count.
+      // Still call prepareForDecode so subclass hooks are available to getRowsPerPartition.
+      val decodeMeta = prepareForDecode(meta)
+      // Compute effective row count.
+      val effectiveRowsPerPartition = getRowsPerPartition(
+        decodeMeta.rowsPerPartition, decodeMeta.allPartValues, decodeMeta.extraInfo)
+      val iter = try {
+        // Cap each batch like a decoded one. Partition columns are added to every batch later.
+        val outputSchema = StructType(decodeMeta.readSchema.fields ++ partitionSchema.fields)
+        GpuNullBatchIterator(decodeMeta.readSchema, effectiveRowsPerPartition.sum,
+          GpuNullBatchIterator.maxRows(outputSchema, maxReadBatchSizeRows, targetBatchSizeBytes))
+      } finally {
+        // No decode phase in the empty-schema path, so close extraInfo resources directly.
+        decodeMeta.extraInfo.close()
+      }
+      (iter, decodeMeta, effectiveRowsPerPartition)
+    } else {
+      val colTypes = meta.readSchema.fields.map(f => f.dataType)
+      if (meta.currentChunk.isEmpty) {
+        (CachedGpuBatchIterator(EmptyTableReader, colTypes), meta, meta.rowsPerPartition)
+      } else {
+        val dataBuffer = readPartFiles(meta.currentChunk, meta.clippedSchema)
+        if (dataBuffer.length == 0) {
+          dataBuffer.close()
+          (CachedGpuBatchIterator(EmptyTableReader, colTypes), meta, meta.rowsPerPartition)
+        } else {
+          val decodeMeta = closeOnExcept(dataBuffer) { _ => prepareForDecode(meta) }
+          val effectiveRows = getRowsPerPartition(
+            decodeMeta.rowsPerPartition, decodeMeta.allPartValues, decodeMeta.extraInfo)
+          startNewBufferRetry
+          val iter = RmmRapidsRetryIterator.withRetryNoSplit(
+              Seq[AutoCloseable](dataBuffer, decodeMeta.extraInfo)) { _ =>
+            val dataBuf = dataBuffer.getDataHostBuffer()
+            val tableReader = readBufferToTablesAndClose(dataBuf, dataBuf.getLength,
+              decodeMeta.clippedSchema, decodeMeta.readSchema, decodeMeta.extraInfo)
+            CachedGpuBatchIterator(tableReader, colTypes)
+          }
+          (iter, decodeMeta, effectiveRows)
         }
       }
     }
@@ -1303,19 +1410,23 @@ abstract class MultiFileCoalescingPartitionReaderBase(
 
   /**
    * Read all data blocks into HostMemoryBuffer
-   * @param blocks a sequence of data blocks to be read
+   * @param chunk the file-major data blocks to be read
    * @param clippedSchema the clipped schema is used to calculate the estimated output size
    * @return the HostMemoryBuffer
    */
   private def readPartFiles(
-      blocks: Seq[(Path, DataBlockBase)],
+      chunk: FileMajorBlockChunk,
       clippedSchema: SchemaBase): SpillableHostBuffer = {
 
     NvtxIdWithMetrics(NvtxRegistry.BUFFER_FILE_SPLIT, metrics("bufferTime")) {
-      // ugly but we want to keep the order
       val filesAndBlocks = LinkedHashMap[Path, ArrayBuffer[DataBlockBase]]()
-      blocks.foreach { case (path, block) =>
-        filesAndBlocks.getOrElseUpdate(path, new ArrayBuffer[DataBlockBase]) += block
+      chunk.groupsByFile.foreach { case (file, groupWithPartition) =>
+        val group = groupWithPartition.fileBlockGroup
+        val dataBlocks = new ArrayBuffer[DataBlockBase](group.blocks.size)
+        group.blocks.foreach { block =>
+          dataBlocks += block.dataBlock
+        }
+        filesAndBlocks += file -> dataBlocks
       }
       val tasks = new java.util.ArrayList[Future[AsyncResult[(Seq[DataBlockBase], Long)]]]()
 
@@ -1339,8 +1450,9 @@ abstract class MultiFileCoalescingPartitionReaderBase(
             // use a single buffer and slice it up for different files if we need
             val outLocal = hmb.slice(offset, fileBlockSize)
             // Third, copy the blocks for each file in parallel using background threads
-            tasks.add(threadPool.submit(
-              getBatchRunner(tc, file, outLocal, blocks, offset, batchContext)))
+            val runner = getBatchRunner(tc, file, outLocal, blocks, offset, batchContext)
+            MultiFileReaderUtils.attachFilePathToMissingFile(runner, file)
+            tasks.add(threadPool.submit(runner))
             offset += fileBlockSize
           }
 
@@ -1417,18 +1529,14 @@ abstract class MultiFileCoalescingPartitionReaderBase(
    *
    * @return [[CurrentChunkMeta]]
    */
-  private def populateCurrentBlockChunk(): CurrentChunkMeta = {
-    val currentChunk = new ArrayBuffer[(Path, DataBlockBase)]
+  protected def populateCurrentBlockChunk(): CurrentChunkMeta = {
+    val currentChunk = new ArrayBuffer[SingleDataBlockInfo]
     var numRows: Long = 0
     var numBytes: Long = 0
     var numChunkBytes: Long = 0
     var currentFile: Path = null
-    var currentPartitionValues: InternalRow = null
     var currentClippedSchema: SchemaBase = null
     var currentReadSchema: StructType = null
-    val rowsPerPartition = new ArrayBuffer[Long]()
-    var lastPartRows: Long = 0
-    val allPartValues = new ArrayBuffer[InternalRow]()
     var currentDataBlock: SingleDataBlockInfo = null
     var extraInfo: ExtraInfo = null
 
@@ -1439,8 +1547,6 @@ abstract class MultiFileCoalescingPartitionReaderBase(
           // first time of readNextBatch
           currentDataBlock = blockIterator.head
           currentFile = blockIterator.head.filePath
-          currentPartitionValues = blockIterator.head.partitionValues
-          allPartValues += currentPartitionValues
           currentClippedSchema = blockIterator.head.schema
           currentReadSchema = blockIterator.head.readSchema
           extraInfo = blockIterator.head.extraInfo
@@ -1452,7 +1558,11 @@ abstract class MultiFileCoalescingPartitionReaderBase(
         }
 
         if (numRows == 0 || numRows + peekedRowCount <= maxReadBatchSizeRows) {
-          val estimatedBytes = GpuBatchUtils.estimateGpuMemory(currentReadSchema, peekedRowCount)
+          val estimatedBytes = if (skipReadEstimate) {
+            0L
+          } else {
+            GpuBatchUtils.estimateGpuMemory(currentReadSchema, peekedRowCount)
+          }
           if (numBytes == 0 || numBytes + estimatedBytes <= maxReadBatchSizeBytes) {
             // only care to check if we are actually adding in the next chunk
             if (currentFile != blockIterator.head.filePath) {
@@ -1461,29 +1571,16 @@ abstract class MultiFileCoalescingPartitionReaderBase(
                 logInfo(s"splitting ${blockIterator.head.filePath} into another batch!")
                 return
               }
-              // If the partition values are different we have to track the number of rows that get
-              // each partition value and the partition values themselves so that we can build
-              // the full columns with different partition values later.
-              if (blockIterator.head.partitionValues != currentPartitionValues) {
-                rowsPerPartition += (numRows - lastPartRows)
-                lastPartRows = numRows
-                // we add the actual partition values here but then
-                // the number of rows in that partition at the end or
-                // when the partition changes
-                allPartValues += blockIterator.head.partitionValues
-              }
               currentFile = blockIterator.head.filePath
-              currentPartitionValues = blockIterator.head.partitionValues
               currentClippedSchema = blockIterator.head.schema
               currentReadSchema = blockIterator.head.readSchema
               currentDataBlock = blockIterator.head
             }
 
             val nextBlock = blockIterator.next()
-            val nextTuple = (nextBlock.filePath, nextBlock.dataBlock)
-            currentChunk += nextTuple
-            numRows += currentChunk.last._2.getRowCount
-            numChunkBytes += currentChunk.last._2.getReadDataSize
+            currentChunk += nextBlock
+            numRows += currentChunk.last.dataBlock.getRowCount
+            numChunkBytes += currentChunk.last.dataBlock.getReadDataSize
             numBytes += estimatedBytes
             readNextBatch()
           }
@@ -1491,11 +1588,10 @@ abstract class MultiFileCoalescingPartitionReaderBase(
       }
     }
     readNextBatch()
-    rowsPerPartition += (numRows - lastPartRows)
+    val fileMajorChunk = FileMajorBlockChunk.fromBlocks(currentChunk.toSeq)
     logDebug(s"Loaded $numRows rows from ${getFileFormatShortName}. " +
       s"${getFileFormatShortName} bytes read: $numChunkBytes. Estimated GPU bytes: $numBytes. " +
-      s"Number of different partitions: ${allPartValues.size}")
-    CurrentChunkMeta(currentClippedSchema, currentReadSchema, currentChunk.toSeq,
-      numRows, rowsPerPartition.toArray, allPartValues.toArray, extraInfo)
+      s"Number of partition entries: ${fileMajorChunk.allPartValues.length}")
+    CurrentChunkMeta(currentClippedSchema, currentReadSchema, fileMajorChunk, extraInfo)
   }
 }

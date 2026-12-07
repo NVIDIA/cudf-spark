@@ -22,12 +22,12 @@ import scala.collection.mutable
 
 import com.nvidia.spark.rapids.GpuTypedImperativeSupportedAggregateExecMeta.{preRowToColProjection, readBufferConverter}
 import com.nvidia.spark.rapids.RapidsMeta.noNeedToReplaceReason
-import com.nvidia.spark.rapids.shims.{DistributionUtil, SparkShimImpl}
+import com.nvidia.spark.rapids.shims.{AggregateInPandasExecShims, DistributionUtil, SparkShimImpl}
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, BinaryExpression, BoundReference, Cast, ComplexTypeMergingExpression, Expression, Literal, QuaternaryExpression, RuntimeReplaceable, String2TrimExpression, TernaryExpression, TimeZoneAwareExpression, UnaryExpression, UTCTimestamp, WindowExpression, WindowFunction}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, BinaryExpression, BoundReference, Cast, ComplexTypeMergingExpression, Expression, LambdaFunction, Literal, NamedLambdaVariable, QuaternaryExpression, RuntimeReplaceable, String2TrimExpression, TernaryExpression, TimeZoneAwareExpression, UnaryExpression, UTCTimestamp, WindowExpression, WindowFunction}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, ImperativeAggregate, TypedImperativeAggregate}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
-import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, UnaryLike}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreeNodeTag, UnaryLike}
 import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.{ScalarSubquery, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
@@ -35,7 +35,6 @@ import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.command.{DataWritingCommand, RunnableCommand}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
-import org.apache.spark.sql.execution.python.AggregateInPandasExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.TimeZoneDB
 import org.apache.spark.sql.rapids.aggregate.{CpuToGpuAggregateBufferConverter, GpuToCpuAggregateBufferConverter}
@@ -356,7 +355,7 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
 
   // Hook for subclasses to run expression-level optimizations at the appropriate layer.
   // Default no-op so non-plan metas do not run bridge optimization.
-  protected def runChildExprBridgeOptimization(): Unit = {}
+  protected def runChildExprBridgeOptimization(): Unit = { /* Default no-op */ }
 
   /**
    * Do any extra checks and tag yourself if you are compatible or not.  Be aware that this may
@@ -418,8 +417,6 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
         "^"  // Special indicator for CPU bridge expressions
       } else if (cannotRunOnGpuBecauseOfSparkPlan) {
         "@"
-      } else if (cannotRunOnGpuBecauseOfCost) {
-        "$"
       } else {
         "*"
       }
@@ -520,7 +517,7 @@ abstract class PartMeta[INPUT <: Partitioning](part: INPUT,
     tagPartForGpu()
   }
 
-  def tagPartForGpu(): Unit = {}
+  def tagPartForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
 
   override protected def runChildExprBridgeOptimization(): Unit = {
     GpuCpuBridgeOptimizer.checkAndOptimizeExpressionMetas(childExprs)
@@ -559,7 +556,7 @@ abstract class ScanMeta[INPUT <: Scan](scan: INPUT,
   override val childParts: Seq[PartMeta[_]] = Seq.empty
   override val childDataWriteCmds: Seq[DataWritingCommandMeta[_]] = Seq.empty
 
-  override def tagSelfForGpu(): Unit = {}
+  override def tagSelfForGpu(): Unit = { /* Default no-op for scans without extra checks */ }
 
   def supportsRuntimeFilters: Boolean = false
 }
@@ -607,7 +604,7 @@ abstract class DataWritingCommandMeta[INPUT <: DataWritingCommand](
     tagSelfForGpuInternal()
   }
 
-  protected def tagSelfForGpuInternal(): Unit = {}
+  protected def tagSelfForGpuInternal(): Unit = { /* Default no-op */ }
 
   // Check whether data type of intput/output contains timestamp type, which
   // is related to time zone.
@@ -873,11 +870,20 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
    * one of its children please take special care to update the comment inside
    * `tagSelfForGpu` so we don't end up with something that could be cyclical.
    */
-  def tagPlanForGpu(): Unit = {}
+  def tagPlanForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
+
+  /**
+   * Add or update tags on the converted GPU plan after Spark tags have been copied from `wrapped`.
+   * Set custom tags here rather than in `convertToGpu`: Spark's `copyTagsFrom` skips a destination
+   * that already has tags. Conversion can return an existing node, whose tags are preserved by
+   * that copy; implementations should take care when updating such a node.
+   */
+  protected def tagConvertedPlan(converted: GpuExec): Unit = {}
 
   /**
    * If this is enabled to be converted to a GPU version convert it and return the result, else
    * do what is needed to possibly convert the rest of the plan.
+   * Plan conversion callers should use this entry point so replacement nodes preserve Spark tags.
    */
   final def convertIfNeeded(): SparkPlan = {
     if (shouldThisBeRemoved) {
@@ -889,7 +895,12 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
       childPlans.head.convertIfNeeded()
     } else {
       if (canThisBeReplaced) {
-        convertToGpu()
+        val converted = convertToGpu()
+        // Match Spark's tree rewrites: carry tags to a fresh replacement, while preserving
+        // the tags of an existing node when conversion returns one (for example, a child).
+        converted.copyTagsFrom(wrapped)
+        tagConvertedPlan(converted)
+        converted
       } else {
         convertToCpu()
       }
@@ -1036,8 +1047,9 @@ object ExpressionContext {
     parent.get.wrapped match {
       case agg: SparkPlan if SparkShimImpl.isWindowFunctionExec(agg) =>
         WindowAggExprContext
-      case agg: AggregateInPandasExec =>
-        if (agg.groupingExpressions.isEmpty) {
+      // AggregateInPandasExec renamed to ArrowAggregatePythonExec in Spark 4.1.0
+      case agg: SparkPlan if AggregateInPandasExecShims.isAggregateInPandasExec(agg) =>
+        if (AggregateInPandasExecShims.getGroupingExpressions(agg).isEmpty) {
           ReductionAggExprContext
         } else {
           GroupByAggExprContext
@@ -1272,7 +1284,7 @@ abstract class BaseExprMeta[INPUT <: Expression](
    * Called to verify that this expression will work on the GPU. For most expressions without
    * extra checks all of the checks should have already been done.
    */
-  def tagExprForGpu(): Unit = {}
+  def tagExprForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
 
   final def willNotWorkInAst(because: String): Unit = cannotBeAstReasons.add(because)
 
@@ -1291,23 +1303,19 @@ abstract class BaseExprMeta[INPUT <: Expression](
    */
   final def mustBeAstExpression: Boolean = mustBeAst
 
-  final def canThisBeAst: Boolean = {
-    tagForAst()
-    // An expression cannot be AST if it cannot be replaced (disabled), uses CPU bridge,
-    // or has AST-specific issues
-    canThisBeReplaced && !willUseGpuCpuBridge &&
-      childExprs.forall(_.canThisBeAst) && cannotBeAstReasons.isEmpty
-  }
+  final def canThisBeAst: Boolean = canSelfBeAst && childExprs.forall(_.canThisBeAst)
 
   /**
    * Check whether this node itself can be converted to AST. It will not recursively check its
    * children. It's used to check join condition AST-ability in top-down fashion.
    */
-  lazy val canSelfBeAst = {
+  // A def, not a memoized val: willUseGpuCpuBridge can be flipped by requireAstForGpu()/
+  // undoBridgeOptimization() after a first read, so caching would return a stale answer.
+  final def canSelfBeAst: Boolean = {
     tagForAst()
-    // An expression cannot be AST if it cannot be replaced (disabled) or if it has
-    // AST-specific issues
-    canThisBeReplaced && cannotBeAstReasons.isEmpty
+    // An expression cannot be AST if it cannot be replaced (disabled), uses CPU bridge
+    // (a GpuCpuBridgeExpression has no AST form), or has AST-specific issues.
+    canThisBeReplaced && !willUseGpuCpuBridge && cannotBeAstReasons.isEmpty
   }
 
   final def requireAstForGpu(): Unit = {
@@ -1327,6 +1335,9 @@ abstract class BaseExprMeta[INPUT <: Expression](
   private var taggedForAst = false
   private final def tagForAst(): Unit = {
     if (!taggedForAst) {
+      if (conf.isTestEnabled && conf.testingForceNonAst.contains(wrapped.getClass.getSimpleName)) {
+        willNotWorkInAst("AST disabled by test configuration")
+      }
       if (wrapped.foldable && !GpuOverrides.isLit(wrapped)) {
         willNotWorkInAst(s"Cannot convert to AST. Is ConstantFolding excluded? Expression " +
             s"$wrapped is foldable and operates on non literals")
@@ -1348,10 +1359,19 @@ abstract class BaseExprMeta[INPUT <: Expression](
   }
 
   protected def willWorkInAstInfo: String = {
-    if (cannotBeAstReasons.isEmpty) {
-      "will run in AST"
+    if (canSelfBeAst) {
+      "is AST-compatible"
     } else {
-      s"cannot be converted to GPU AST because ${cannotBeAstReasons.mkString(";")}"
+      // These reasons must enumerate exactly the conditions checked by canSelfBeAst.
+      val reason = if (!canThisBeReplaced) {
+        "it cannot run on GPU"
+      } else if (willUseGpuCpuBridge) {
+        "it uses the CPU bridge"
+      } else {
+        assert(cannotBeAstReasons.nonEmpty)
+        cannotBeAstReasons.mkString(";")
+      }
+      s"cannot be converted to GPU AST because $reason"
     }
   }
 
@@ -1362,7 +1382,7 @@ abstract class BaseExprMeta[INPUT <: Expression](
    * @param all should all the data be printed or just what does not work in the AST?
    */
   protected def printAst(strBuilder: StringBuilder, depth: Int, all: Boolean): Unit = {
-    if (all || !canThisBeAst) {
+    if (all || !canSelfBeAst) {
       indent(strBuilder, depth)
       strBuilder.append(operationName)
           .append(" <")
@@ -1412,7 +1432,15 @@ abstract class BaseExprMeta[INPUT <: Expression](
     if (willUseGpuCpuBridge) {
       convertForGpuCpuBridge()
     } else {
-      convertToGpuImpl()
+      // Propagate the origin from the CPU expression so that GPU expressions
+      // inherit the SQL query context for error messages (e.g. ANSI overflow).
+      CurrentOrigin.withOrigin(wrapped.origin) {
+        val converted = convertToGpuImpl()
+        if (conf.isProjectAstEnabled) {
+          GpuProjectAstPlanner.tagConvertedLegacySupport(wrapped, converted, canSelfBeAst)
+        }
+        converted
+      }
     }
   }
 
@@ -1423,13 +1451,13 @@ abstract class BaseExprMeta[INPUT <: Expression](
    */
   private def deduplicateGpuInputs(
       gpuInputsWithIndex: Seq[(Expression, Int)]): (Seq[Expression], Map[Int, Int]) = {
-    
+
     import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionEquals
-    
+
     val deduplicatedInputs = scala.collection.mutable.ListBuffer[Expression]()
     val seenExpressions = scala.collection.mutable.Map[GpuExpressionEquals, Int]()
     val inputMapping = scala.collection.mutable.Map[Int, Int]()
-    
+
     gpuInputsWithIndex.foreach { case (gpuExpr, originalIndex) =>
       val exprWrapper = GpuExpressionEquals(gpuExpr)
       seenExpressions.get(exprWrapper) match {
@@ -1444,7 +1472,7 @@ abstract class BaseExprMeta[INPUT <: Expression](
           inputMapping(originalIndex) = newIndex
       }
     }
-    
+
     (deduplicatedInputs.toSeq, inputMapping.toMap)
   }
 
@@ -1452,34 +1480,87 @@ abstract class BaseExprMeta[INPUT <: Expression](
    * Checks if this expression is compatible with CPU bridge execution.
    * This determines whether THIS specific expression can be wrapped in a bridge.
    * Can be overridden in specific expression metas to provide custom compatibility rules.
-   * 
+   *
    * @return true if this expression can be executed via CPU bridge, false otherwise
    */
   def isBridgeCompatible: Boolean = {
     import org.apache.spark.sql.catalyst.expressions.{Generator, NamedLambdaVariable, TryEval, Unevaluable, WindowFunction}
     import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
-    
-    if (!conf.isCpuBridgeEnabled) return false
-    
+    import org.apache.spark.sql.catalyst.expressions.objects.LambdaVariable
+
     val exprClass = expr.getClass
-    
-    // Check config-level disallow list
-    if (conf.bridgeDisallowList.contains(exprClass.getName)) return false
-    
-    // Filter out expression types that cannot be directly executed on CPU
-    if (classOf[Unevaluable].isAssignableFrom(exprClass) ||
-        classOf[AggregateFunction].isAssignableFrom(exprClass) ||
-        classOf[WindowFunction].isAssignableFrom(exprClass) ||
-        classOf[NamedLambdaVariable].isAssignableFrom(exprClass) ||
-        classOf[Generator].isAssignableFrom(exprClass) ||
-        classOf[TryEval].isAssignableFrom(exprClass)) {
-      return false
+
+    // TryEval implements try_* by evaluating the child expression on CPU, catching CPU
+    // exceptions, and converting them to null. To preserve that contract, the entire child
+    // tree would need to stay on CPU; bridging TryEval with GPU children would bypass the
+    // CPU exception path. Let the enclosing plan node fall back instead.
+    def isTryEval: Boolean = classOf[TryEval].isAssignableFrom(exprClass)
+
+    // LambdaVariable is a scoped placeholder owned by Spark object expressions such as
+    // MapObjects, CatalystToExternalMap, and ExternalMapToCatalyst. Those expressions require
+    // LambdaVariable children in fixed positions and cast them back during tree rewrites.
+    // Bridging LambdaVariable independently can replace the placeholder with a BoundReference
+    // and corrupt the parent expression tree.
+    def isLambdaVariable: Boolean = classOf[LambdaVariable].isAssignableFrom(exprClass)
+
+    // convertForGpuCpuBridge rebuilds the CPU expression by positionally replacing the
+    // GPU-convertible children with BoundReferences and calling expr.withNewChildren. That is
+    // only valid when this meta's childExprs correspond one-to-one, in order, with
+    // expr.children. Some metas intentionally override childExprs to drop or reorder children
+    // (e.g. InvokeExprMeta hides the evaluator-literal child of the Invoke that Spark 4.0 uses
+    // for parse_url/to_json). Bridging those would fail with "Incorrect number of children" or
+    // silently rebuild the wrong tree, so let the enclosing node fall back instead.
+    def childrenMatch: Boolean = {
+      val wrappedChildren = childExprs.map(_.wrapped.asInstanceOf[AnyRef])
+      val exprChildren = expr.children
+      wrappedChildren.length == exprChildren.length &&
+        !wrappedChildren.zip(exprChildren).exists {
+          case (wrappedChild, exprChild) => !wrappedChild.eq(exprChild.asInstanceOf[AnyRef])
+        }
     }
-    
-    // Exclude nondeterministic expressions for correctness
-    if (!expr.deterministic) return false
-    
-    true
+
+    // Filter out expression types that cannot be directly executed on CPU.
+    def canExecuteOnCpu: Boolean = !classOf[Unevaluable].isAssignableFrom(exprClass) &&
+      !classOf[AggregateFunction].isAssignableFrom(exprClass) &&
+      !classOf[WindowFunction].isAssignableFrom(exprClass) &&
+      !classOf[NamedLambdaVariable].isAssignableFrom(exprClass) &&
+      !classOf[Generator].isAssignableFrom(exprClass)
+
+    // The bridge must materialize its CPU result as a GPU column for the parent expression.
+    def canMaterializeOutput: Boolean = GpuRowToColumnConverter.supportsType(expr.dataType)
+
+    // Some expressions carry task/partition-local state whose values cannot be preserved if the
+    // bridge splits a batch across worker threads. The shim predicate filters out those correctness
+    // blockers while allowing expressions whose mutable state is only cloned worker-local scratch.
+    def isStateful: Boolean = SparkShimImpl.isExpressionStateful(expr)
+
+    conf.isCpuBridgeEnabled &&
+      !conf.bridgeDisallowList.contains(exprClass.getName) &&
+      !isTryEval &&
+      !isLambdaVariable &&
+      childrenMatch &&
+      canExecuteOnCpu &&
+      !isStateful &&
+      canMaterializeOutput &&
+      expr.deterministic
+  }
+
+  /**
+   * Checks if the presence of this expression in a tree should prevent ALL bridge
+   * optimization for the entire plan node.
+   *
+   * @return true if this expression prevents all bridge optimization in the tree
+   */
+  def preventsTreeBridgeOptimization: Boolean = false
+
+  /**
+   * Checks if this expression tree contains any expression that prevents bridge optimization.
+   * Used by the optimizer to determine if bridge optimization should be skipped entirely.
+   *
+   * @return true if this expression or any child prevents bridge optimization
+   */
+  final def containsExpressionThatPreventsBridge: Boolean = {
+    preventsTreeBridgeOptimization || childExprs.exists(_.containsExpressionThatPreventsBridge)
   }
 
   /**
@@ -1524,13 +1605,19 @@ abstract class BaseExprMeta[INPUT <: Expression](
 
   /**
    * Determines if a child expression should be converted to a GPU input for the bridge.
-   * Returns true if the child can be replaced AND is not a Literal or ScalarSubquery.
-   * Literals and ScalarSubqueries are kept on the CPU side to avoid unnecessary data movement.
+   * Returns true if the child can be replaced AND is not a Literal, ScalarSubquery,
+   * or LambdaFunction.
+   * Literals, ScalarSubqueries, and LambdaFunctions are kept on the CPU side:
+   * - Literals and ScalarSubqueries to avoid unnecessary data movement
+   * - LambdaFunctions because they contain unevaluable placeholders (NamedLambdaVariables)
+   *   that cannot be evaluated in columnar fashion on the GPU
    */
   private def shouldConvertChildToGpuInput(childMeta: BaseExprMeta[_]): Boolean = {
+    import org.apache.spark.sql.catalyst.expressions.LambdaFunction
     childMeta.canThisBeReplaced &&
       !childMeta.wrapped.isInstanceOf[Literal] &&
-      !childMeta.wrapped.isInstanceOf[ScalarSubquery]
+      !childMeta.wrapped.isInstanceOf[ScalarSubquery] &&
+      !childMeta.wrapped.isInstanceOf[LambdaFunction]
   }
 
   def convertForGpuCpuBridge(): GpuExpression = {
@@ -1577,11 +1664,84 @@ abstract class BaseExprMeta[INPUT <: Expression](
     }
     val boundCpuExpression = expr.withNewChildren(boundChildren)
 
-    GpuCpuBridgeExpression(
-      gpuInputs = deduplicatedGpuInputs,
-      cpuExpression = boundCpuExpression,
+    // CPU-resident subtrees can contain captured attributes and GPU-ancestor lambda variables.
+    import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionEquals
+    val allGpuInputs = mutable.ListBuffer[Expression]() ++= deduplicatedGpuInputs
+    val gpuInputIndices = mutable.Map[GpuExpressionEquals, Int]()
+    allGpuInputs.zipWithIndex.foreach { case (gpuInput, index) =>
+      gpuInputIndices(GpuExpressionEquals(gpuInput)) = index
+    }
+    // Only register expressions in the form consumed by the GPU input list. AttributeReference
+    // is unchanged by GPU conversion, and ancestor lambda variables are converted to
+    // GpuNamedLambdaVariable before registration. Do not register original CPU expressions whose
+    // GPU conversion changes their expression type.
+    def registerGpuInput(input: Expression): Int = {
+      val inputIndex = gpuInputIndices.getOrElseUpdate(GpuExpressionEquals(input), {
+        val newIndex = allGpuInputs.length
+        allGpuInputs += input
+        newIndex
+      })
+      input match {
+        case attr: AttributeReference if attr.nullable && !allGpuInputs(inputIndex).nullable =>
+          // Semantic equality ignores nullability. Conservatively widen bridge inputs for
+          // defensive correctness; valid Spark plans should not disagree for one expression ID.
+          allGpuInputs(inputIndex) match {
+            case existing: AttributeReference =>
+              allGpuInputs(inputIndex) = existing.withNullability(true)
+            case existing: GpuBoundReference =>
+              allGpuInputs(inputIndex) =
+                existing.copy(nullable = true)(existing.exprId, existing.name)
+            case _ =>
+          }
+        case _ =>
+      }
+      inputIndex
+    }
+
+    def bindCapturedAttribute(attribute: AttributeReference): BoundReference = {
+      val inputIndex = registerGpuInput(attribute)
+      BoundReference(inputIndex, attribute.dataType, allGpuInputs(inputIndex).nullable)
+    }
+
+    def bindGpuAncestorLambdaVariables(
+        cpuExpression: Expression,
+        lambdaScope: Set[org.apache.spark.sql.catalyst.expressions.ExprId]): Expression = {
+      cpuExpression match {
+        case lambda: LambdaFunction =>
+          lambda.copy(function = bindGpuAncestorLambdaVariables(
+            lambda.function, lambdaScope ++ lambda.arguments.map(_.exprId)))
+        case variable: NamedLambdaVariable if !lambdaScope.contains(variable.exprId) =>
+          // The enclosing GPU higher-order function provides this lambda's element column.
+          val gpuVariable = GpuNamedLambdaVariable(
+            variable.name, variable.dataType, variable.nullable, variable.exprId)
+          val inputIndex = registerGpuInput(gpuVariable)
+          BoundReference(inputIndex, variable.dataType, allGpuInputs(inputIndex).nullable)
+        case attribute: AttributeReference =>
+          bindCapturedAttribute(attribute)
+        case _ =>
+          cpuExpression.mapChildren(bindGpuAncestorLambdaVariables(_, lambdaScope))
+      }
+    }
+
+    val capturedAttributesBound = boundCpuExpression.transformDown {
+      case attribute: AttributeReference => bindCapturedAttribute(attribute)
+    }
+    val fullyBoundCpuExpression = bindGpuAncestorLambdaVariables(capturedAttributesBound, Set.empty)
+      .transformDown {
+        // Direct children were bound before captured inputs could widen a deduplicated input.
+        case bound: BoundReference =>
+          BoundReference(bound.ordinal, bound.dataType,
+            bound.nullable || allGpuInputs(bound.ordinal).nullable)
+      }
+
+    val bridgeExpression = GpuCpuBridgeExpression(
+      gpuInputs = allGpuInputs.toSeq,
+      cpuExpression = fullyBoundCpuExpression,
       outputDataType = expr.dataType,
       outputNullable = expr.nullable)
+
+    // Apply bridge optimization to merge adjacent bridge expressions
+    GpuCpuBridgeOptimizer.optimizeByMergingBridgeExpressions(bridgeExpression)
   }
 }
 
@@ -1607,14 +1767,6 @@ abstract class RuntimeReplaceableUnaryExprMeta[INPUT <: RuntimeReplaceable](
     parent: Option[RapidsMeta[_, _, _]],
     rule: DataFromReplacementRule)
   extends UnaryExprMetaBase[INPUT](expr, conf, parent, rule)
-
-/** Base metadata class for RuntimeReplaceable expressions that support conversion to AST as well */
-abstract class RuntimeReplaceableUnaryAstExprMeta[INPUT <: RuntimeReplaceable](
-    expr: INPUT,
-    conf: RapidsConf,
-    parent: Option[RapidsMeta[_, _, _]],
-    rule: DataFromReplacementRule)
-  extends RuntimeReplaceableUnaryExprMeta[INPUT](expr, conf, parent, rule)
 
 /**
  * Base class for metadata around `UnaryExpression`.
@@ -1675,7 +1827,7 @@ abstract class AggExprMeta[INPUT <: AggregateFunction](
   }
 
   // not all aggs overwrite this
-  def tagAggForGpu(): Unit = {}
+  def tagAggForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
 
   override final def convertToGpuImpl(): GpuExpression =
     convertToGpu(childExprs.map(_.convertToGpu()))
@@ -1894,39 +2046,4 @@ final class RuleNotFoundRunnableCommandMeta[INPUT <: RunnableCommand](
 
   override def convertToGpu(): RunnableCommand =
     throw new IllegalStateException("Cannot be converted to GPU")
-}
-
-/**
- * Simple optimizer for CPU-GPU bridge expressions.
- * This applies a straightforward rule: if an expression can't run on GPU
- * but is compatible with the bridge, move it to the bridge.
- */
-object GpuCpuBridgeOptimizer {
-
-  /**
-   * Check and optimize expression metas by moving expressions to CPU bridge when possible.
-   * This is a simple non-cost-based approach that just enables the bridge for any expression
-   * that can't run on GPU but is bridge-compatible.
-   * 
-   * @param exprs The expression metas to check and potentially optimize
-   */
-  def checkAndOptimizeExpressionMetas(exprs: Seq[BaseExprMeta[_]]): Unit = {
-    if (exprs.nonEmpty && exprs.head.conf.isCpuBridgeEnabled) {
-      exprs.foreach(applySimpleBridgeRule)
-    }
-  }
-
-  /**
-   * Recursively apply the simple bridge rule to an expression and its children.
-   * If an expression can't run on GPU but can use the bridge, move it to the bridge.
-   */
-  private def applySimpleBridgeRule(expr: BaseExprMeta[_]): Unit = {
-    // First recurse to children
-    expr.childExprs.foreach(applySimpleBridgeRule)
-    
-    // Then apply to this expression if it qualifies
-    if (!expr.canThisBeReplaced && expr.canMoveToCpuBridge && !expr.willUseGpuCpuBridge) {
-      expr.moveToCpuBridge()
-    }
-  }
 }

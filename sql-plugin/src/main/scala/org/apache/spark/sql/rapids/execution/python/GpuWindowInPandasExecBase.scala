@@ -34,19 +34,19 @@ import org.apache.spark.api.python.{ChainedPythonFunctions, PythonEvalType}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, Partitioning}
-import org.apache.spark.sql.execution.python._
 import org.apache.spark.sql.rapids.aggregate.GpuAggregateExpression
-import org.apache.spark.sql.rapids.execution.python.shims.{GpuArrowPythonRunner, PythonArgumentUtils}
+import org.apache.spark.sql.rapids.execution.python.shims.{GpuWindowPythonRunnerFactory, PythonArgumentUtils, WindowBoundTypeConfShims}
+import org.apache.spark.sql.rapids.execution.python.shims.WindowInPandasExecTypeShim.WindowInPandasExecType
 import org.apache.spark.sql.rapids.shims.{ArrowUtilsShim, DataTypeUtilsShim}
 import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 abstract class GpuWindowInPandasExecMetaBase(
-    winPandas: WindowInPandasExec,
+    winPandas: WindowInPandasExecType,
     conf: RapidsConf,
     parent: Option[RapidsMeta[_, _, _]],
     rule: DataFromReplacementRule)
-  extends SparkPlanMeta[WindowInPandasExec](winPandas, conf, parent, rule) {
+  extends SparkPlanMeta[WindowInPandasExecType](winPandas, conf, parent, rule) {
 
   override def replaceMessage: String = "partially run on GPU"
   override def noReplacementPossibleMessage(reasons: String): String =
@@ -233,7 +233,7 @@ trait GpuWindowInPandasExecBase extends ShimUnaryExecNode with GpuPythonExecBase
   protected object UnboundedWindow extends WindowBoundType("unbounded")
   protected object BoundedWindow extends WindowBoundType("bounded")
 
-  protected val windowBoundTypeConf = "pandas_window_bound_types"
+  protected val windowBoundTypeConf = WindowBoundTypeConfShims.windowBoundTypeConf
 
   protected def collectFunctions(
       udf: GpuPythonFunction): ((ChainedPythonFunctions, Long), Seq[Expression]) = {
@@ -402,6 +402,10 @@ trait GpuWindowInPandasExecBase extends ShimUnaryExecNode with GpuPythonExecBase
   override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     val (numInputRows, numInputBatches, numOutputRows, numOutputBatches) = commonGpuMetrics()
     val sessionLocalTimeZone = conf.sessionLocalTimeZone
+    val pythonUdfLogMaxEntries =
+      conf.getConfString("spark.sql.pyspark.udf.logging.maxEntries", "0").toInt
+    val pythonUdfLogLevel =
+      conf.getConfString("spark.sql.pyspark.udf.logging.logLevel", "WARNING")
 
     // 1) Unwrap the expressions and build some info data:
     //    - Map from expression index to frame index
@@ -521,7 +525,7 @@ trait GpuWindowInPandasExecBase extends ShimUnaryExecNode with GpuPythonExecBase
       }
 
       if (pyInputIterator.hasNext) {
-        val pyRunner = new GpuArrowPythonRunner(
+        val pyRunner = GpuWindowPythonRunnerFactory.createRunner(
           pyFuncs,
           PythonEvalType.SQL_WINDOW_AGG_PANDAS_UDF,
           udfArgs.argOffsets,
@@ -531,7 +535,9 @@ trait GpuWindowInPandasExecBase extends ShimUnaryExecNode with GpuPythonExecBase
           /* The whole group data should be written in a single call, so here is unlimited */
           Int.MaxValue,
           pythonOutputSchema,
-          udfArgs.argNames)
+          udfArgs.argNames,
+          pythonUdfLogMaxEntries,
+          pythonUdfLogLevel)
 
         val outputIterator = pyRunner.compute(pyInputIterator, context.partitionId(), context)
         new CombiningIterator(batchProducer.getBatchQueue, outputIterator, pyRunner,

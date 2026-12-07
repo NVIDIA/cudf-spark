@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,20 +14,15 @@
  * limitations under the License.
  */
 
+
 /*** spark-rapids-shim-json-lines
-{"spark": "350"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "400"}
-{"spark": "401"}
+{"spark":["350","400","420"],"carryForward":"all"}
+{"spark":["410db183"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids
+
+import com.nvidia.spark.rapids.shims.GpuMergeRowsKeepShims
 
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Discard, Instruction, Keep, Split}
@@ -69,7 +64,7 @@ class GpuKeepInstructionMeta(
   override def convertToGpuImpl(): GpuExpression = {
     val gpuCondition = childExprs.head.convertToGpu()
     val gpuOutputs = childExprs.tail.map(_.convertToGpu())
-    GpuKeep(gpuCondition, gpuOutputs)
+    GpuKeep(gpuCondition, gpuOutputs, GpuMergeRowsKeepShims.actionOf(keep))
   }
 }
 
@@ -169,4 +164,3 @@ class GpuMergeRowsExecMeta(
       gpuChild)
   }
 }
-

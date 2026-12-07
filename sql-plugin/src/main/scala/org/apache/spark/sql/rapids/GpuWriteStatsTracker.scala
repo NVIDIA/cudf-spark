@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,7 +16,7 @@
 
 package org.apache.spark.sql.rapids
 
-import com.nvidia.spark.rapids.{GpuDataWritingCommand, GpuMetric, GpuMetricFactory, MetricsLevel, RapidsConf}
+import com.nvidia.spark.rapids.{GpuDataWritingCommand, GpuMetric, GpuMetricFactory, MetricsLevel, NoopMetric, RapidsConf}
 import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.SparkContext
@@ -24,7 +24,7 @@ import org.apache.spark.sql.rapids.BasicColumnarWriteJobStatsTracker.TASK_COMMIT
 import org.apache.spark.util.SerializableConfiguration
 
 /**
- * [[ColumnarWriteTaskStatsTracker]] implementation that produces `WriteTaskStats`
+ * `ColumnarWriteTaskStatsTracker` implementation that produces `WriteTaskStats`
  * and tracks writing times per task.
  */
 class GpuWriteTaskStatsTracker(
@@ -69,7 +69,7 @@ class GpuWriteTaskStatsTracker(
 }
 
 /**
- * Simple [[ColumnarWriteJobStatsTracker]] implementation that's serializable, capable of
+ * Simple `ColumnarWriteJobStatsTracker` implementation that's serializable, capable of
  * instantiating [[GpuWriteTaskStatsTracker]] on executors and processing the
  * `WriteTaskStats` they produce by aggregating the metrics and posting them
  * as DriverMetricUpdates.
@@ -82,6 +82,17 @@ class GpuWriteJobStatsTracker(
   override def newTaskInstance(): ColumnarWriteTaskStatsTracker = {
     new GpuWriteTaskStatsTracker(serializableHadoopConf.value, taskMetrics)
   }
+
+  /**
+   * Exposes the Insert command's op_time metric on the job-level stats
+   * tracker. Needed by `GpuFileFormatWriter.executeTask` so it can activate
+   * its `.ns(excludeMetrics)` wrap before constructing the dataWriter --
+   * the dataWriter constructor (or its caller's empty-partition check)
+   * would otherwise consume the iterator outside the wrap and leak
+   * descendant op_time updates.
+   */
+  def opTimeNewMetric: GpuMetric =
+    taskMetrics.getOrElse(GpuWriteJobStatsTracker.OP_TIME_NEW_KEY, NoopMetric)
 }
 
 object GpuWriteJobStatsTracker {
@@ -100,8 +111,9 @@ object GpuWriteJobStatsTracker {
 
   def taskMetrics: Map[String, GpuMetric] = {
     val sparkContext = SparkContext.getActive.get
-    val metricsConf = MetricsLevel(sparkContext.conf.get(RapidsConf.METRICS_LEVEL.key,
-      RapidsConf.METRICS_LEVEL.defaultValue))
+    val metricsConf = MetricsLevel(RapidsConf.getOption(
+      sparkContext.conf, RapidsConf.METRICS_LEVEL.key)
+      .getOrElse(RapidsConf.METRICS_LEVEL.defaultValue))
     val metricFactory = new GpuMetricFactory(metricsConf, sparkContext)
     Map(
       GPU_TIME_KEY -> metricFactory.createNanoTiming(GpuMetric.ESSENTIAL_LEVEL,

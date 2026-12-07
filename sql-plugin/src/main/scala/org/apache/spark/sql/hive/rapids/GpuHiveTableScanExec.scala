@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,11 +23,12 @@ import scala.collection.immutable.HashSet
 import scala.collection.mutable
 
 import ai.rapids.cudf.{CaptureGroups, ColumnVector, DType, RegexProgram, Scalar, Schema, Table}
-import com.nvidia.spark.rapids.{ColumnarPartitionReaderWithPartitionValues, CSVPartitionReaderBase, DateUtils, GpuColumnVector, GpuExec, GpuMetric, HostStringColBufferer, HostStringColBuffererFactory, NvtxIdWithMetrics, NvtxRegistry, PartitionReaderIterator, PartitionReaderWithBytesRead, RapidsConf}
+import com.nvidia.spark.rapids.{ColumnarPartitionReaderWithPartitionValues, CSVPartitionReaderBase, DateUtils, GpuColumnVector, GpuExec, GpuMetric, HostStringColBufferer, HostStringColBuffererFactory, NvtxIdWithMetrics, NvtxRegistry, PartitionReaderIterator, RapidsConf}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
 import com.nvidia.spark.rapids.jni.CastStrings
+import com.nvidia.spark.rapids.perf.{PlanKey, ScanSplitHeuristic, SplitTotals}
 import com.nvidia.spark.rapids.shims.{ShimFilePartitionReaderFactory, ShimSparkPlan, SparkShimImpl}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, Path}
@@ -50,12 +51,12 @@ import org.apache.spark.sql.execution.rapids.shims.FilePartitionShims
 import org.apache.spark.sql.hive.client.HiveClientImpl
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims.SparkSession
-import org.apache.spark.sql.types.{BooleanType, DataType, DecimalType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, DecimalType, StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.SerializableConfiguration
 
 /**
- * RAPIDS replacement for the [[org.apache.spark.sql.hive.execution.HiveTableScanExec]],
+ * RAPIDS replacement for the `org.apache.spark.sql.hive.execution.HiveTableScanExec`,
  * for supporting reading Hive delimited text format.
  *
  * While the HiveTableScanExec supports all the data formats that Hive does,
@@ -158,10 +159,17 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
         val normalizedFilters = partitionPruningPredicate.map(_.transform {
           case a: AttributeReference => originalAttributes(a)
         })
-        sparkSession.sessionState.catalog
-          .listPartitionsByFilter(hiveTableRelation.tableMeta.identifier, normalizedFilters)
+        SparkShimImpl.listPartitionsByFilter(
+          sparkSession,
+          hiveTableRelation.tableMeta.identifier,
+          normalizedFilters,
+          Some(hiveTableRelation.tableMeta))
       } else {
-        sparkSession.sessionState.catalog.listPartitions(hiveTableRelation.tableMeta.identifier)
+        SparkShimImpl.listPartitions(
+          sparkSession,
+          hiveTableRelation.tableMeta.identifier,
+          None,
+          Some(hiveTableRelation.tableMeta))
       }
     prunedPartitions.map(HiveClientImpl.toHivePartition(_, hiveQlTable))
   }
@@ -174,6 +182,7 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
     "metadataTime" -> createTimingMetric(ESSENTIAL_LEVEL, "metadata time"),
     "filesSize" -> createSizeMetric(ESSENTIAL_LEVEL, "size of files read"),
     GPU_DECODE_TIME -> createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_GPU_DECODE_TIME),
+    GPU_OUTPUT_BATCH_BYTES -> createSizeMetric(MODERATE_LEVEL, DESCRIPTION_GPU_OUTPUT_BATCH_BYTES),
     BUFFER_TIME -> createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_BUFFER_TIME),
     FILTER_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_FILTER_TIME),
     BUFFER_TIME_BUBBLE -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_BUFFER_TIME_BUBBLE),
@@ -264,17 +273,27 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
         PartitionDirectory(partValues, dirContents)
     }.toArray
 
-    val maxSplitBytes      = FilePartition.maxSplitBytes(sparkSession, selectedPartitions)
+    val maxSplitBytes      = ScanSplitHeuristic.learnedFileSplit(historyKey, sparkSession,
+      selectedPartitions.map(_.files.map(_.getLen).sum).sum,
+      FilePartition.maxSplitBytes(sparkSession, selectedPartitions))
 
     val splitFiles = FilePartitionShims.splitFiles(sparkSession, hadoopConf,
       selectedPartitions, maxSplitBytes)
 
     val filePartitions = FilePartition.getFilePartitions(sparkSession, splitFiles, maxSplitBytes)
+    splitBytes.foreach { _ =>
+      plannedSplits = filePartitions.map(p => FilePartitionShims.getFiles(p).length).sum
+      plannedListedBytes =
+        filePartitions.map(p => FilePartitionShims.getFiles(p).map(_.length).sum).sum
+    }
 
     // TODO [future]: Handle small-file optimization.
     //                (https://github.com/NVIDIA/spark-rapids/issues/7017)
     //                Currently assuming per-file reading.
-    SparkShimImpl.getFileScanRDD(sparkSession, readFile, filePartitions, readSchema)
+    SparkShimImpl.getFileScanRDD(sparkSession,
+                                 ScanSplitHeuristic.observeFileRead(readFile, splitBytes,
+                                   gpuLongMetric(GPU_OUTPUT_BATCH_BYTES)),
+                                 filePartitions, readSchema)
                  .asInstanceOf[RDD[ColumnarBatch]]
   }
 
@@ -325,6 +344,22 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
       dirsWithPartValues, readSchema, sparkSession, hadoopConf)
   }
 
+  @transient private lazy val historyKey: Option[PlanKey] =
+    ScanSplitHeuristic.historyKey(PlanKey.forFileScan(
+      Some(hiveTableRelation.tableMeta.identifier.unquotedString), Nil,
+      StructType(requestedAttributes.map(a => StructField(a.name, a.dataType, a.nullable))),
+      partitionPruningPredicate, Seq.empty))
+
+  /** Decoded bytes and partitions read. */
+  @transient private lazy val splitBytes: Option[SplitTotals] =
+    historyKey.map(_ => SplitTotals.create(sparkContext))
+
+  /** Files planned to be read; 0 while history is off. */
+  @transient private var plannedSplits: Int = 0
+
+  /** On-disk bytes of the planned reads, the size of the recorded key; 0 while history is off. */
+  @transient private var plannedListedBytes: Long = 0L
+
   lazy val inputRDD: RDD[ColumnarBatch] = {
     // Assume Delimited text.
     val options                   = hiveTableRelation.tableMeta.properties ++
@@ -361,7 +396,12 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
   override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val scanTime = gpuLongMetric(SCAN_TIME)
-    inputRDD.mapPartitionsInternal { batches =>
+    // `inputRDD` sets `plannedSplits`, so it is built before the registration reads it.
+    val rdd = inputRDD
+    // Per execution: a re-run plan reuses `inputRDD`.
+    ScanSplitHeuristic.registerFileScan(historyKey, plannedSplits, plannedListedBytes,
+      splitBytes, sparkContext)
+    rdd.mapPartitionsInternal { batches =>
       new Iterator[ColumnarBatch] {
 
         override def hasNext: Boolean = {
@@ -463,11 +503,10 @@ case class GpuHiveTextPartitionReaderFactory(sqlConf: SQLConf,
 
   override def buildColumnarReader(partFile: PartitionedFile): PartitionReader[ColumnarBatch] = {
     val conf = broadcastConf.value.value
-    val reader = new PartitionReaderWithBytesRead(
-                   new GpuHiveDelimitedTextPartitionReader(
-                     conf, csvOptions, params, partFile, inputFileSchema,
-                     requestedOutputDataSchema, maxReaderBatchSizeRows,
-                     maxReaderBatchSizeBytes, metrics))
+    val reader = new GpuHiveDelimitedTextPartitionReader(
+      conf, csvOptions, params, partFile, inputFileSchema,
+      requestedOutputDataSchema, maxReaderBatchSizeRows,
+      maxReaderBatchSizeBytes, metrics)
     new AlphabeticallyReorderingColumnPartitionReader(reader,
                                                       partFile.partitionValues,
                                                       partitionSchema,
@@ -576,9 +615,13 @@ class GpuHiveDelimitedTextPartitionReader(conf: Configuration,
   override def castStringToDecimal(input: ColumnVector, dt: DecimalType): ColumnVector =
     CastStrings.toDecimal(input, false, false, dt.precision, -dt.scale)
 
+  // Hive DATE conversion must keep LazySimpleSerDe semantics instead of CSV date parsing.
+  override def castStringToDate(input: ColumnVector, dt: DType,
+      field: StructField): ColumnVector = castStringToDate(input, dt)
+
   /**
-   * Override of [[com.nvidia.spark.rapids.GpuTextBasedPartitionReader.castStringToDate()]],
-   * to convert parsed string columns to Dates.
+   * Override of the two-argument `castStringToDate` in
+   * [[com.nvidia.spark.rapids.GpuTextBasedPartitionReader]] to convert string columns to Dates.
    * Two key differences from the base implementation, to comply with Hive LazySimpleSerDe
    * semantics:
    *   1. The input strings are not trimmed of whitespace.

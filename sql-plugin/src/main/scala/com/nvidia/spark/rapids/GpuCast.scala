@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,7 +21,7 @@ import java.util.Optional
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{BinaryOp, CaptureGroups, ColumnVector, ColumnView, DType, RegexProgram, Scalar}
+import ai.rapids.cudf.{ast, BinaryOp, CaptureGroups, ColumnVector, ColumnView, DType, RegexProgram, Scalar}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.{Arithmetic, CastException, CastStrings, DecimalUtils, GpuTimeZoneDB, RoundMode}
@@ -30,12 +30,12 @@ import org.apache.commons.text.StringEscapeUtils
 
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, TimeZoneAwareExpression}
-import org.apache.spark.sql.catalyst.trees.UnaryLike
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, UnaryLike}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_SECOND
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RoundingErrorUtil
-import org.apache.spark.sql.rapids.shims.{GpuCastToNumberErrorShim, RapidsErrorUtils}
+import org.apache.spark.sql.rapids.shims.{GpuCastToNumberErrorShim, OriginContextShim, RapidsErrorUtils}
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -71,7 +71,7 @@ final class CastExprMeta[INPUT <: UnaryLike[Expression] with TimeZoneAwareExpres
 
   override def convertToGpu(child: Expression): GpuExpression =
     GpuCast(child, toType, evalMode == GpuEvalMode.ANSI, cast.timeZoneId,
-      legacyCastComplexTypesToString, stringToAnsiDate)
+      legacyCastComplexTypesToString, stringToAnsiDate)(cast.origin)
 
 }
 
@@ -86,6 +86,81 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
 
   val fromType: DataType = cast.child.dataType
   val toType: DataType = cast.dataType
+
+  private def isGpuDecimalScaleSupported(decimalType: DecimalType): Boolean = {
+    val cudfScale = -decimalType.scale.toLong
+    val wholeNumberPrecision = decimalType.precision.toLong - decimalType.scale.toLong
+    cudfScale.isValidInt && wholeNumberPrecision.isValidInt
+  }
+
+  private def isGpuDecimalScaleChangeSupported(
+      fromType: DecimalType,
+      toType: DecimalType): Boolean = {
+    val scaleChange = math.abs(fromType.scale.toLong - toType.scale.toLong)
+    scaleChange <= DecimalType.MAX_PRECISION
+  }
+
+  private def areGpuDecimalScalesSupported(dataType: DataType): Boolean = dataType match {
+    case decimalType: DecimalType => isGpuDecimalScaleSupported(decimalType)
+    case ArrayType(elementType, _) => areGpuDecimalScalesSupported(elementType)
+    case MapType(keyType, valueType, _) =>
+      areGpuDecimalScalesSupported(keyType) && areGpuDecimalScalesSupported(valueType)
+    case structType: StructType =>
+      structType.forall(field => areGpuDecimalScalesSupported(field.dataType))
+    case _ => true
+  }
+
+  private def areGpuDecimalScaleChangesSupported(
+      fromType: DataType,
+      toType: DataType): Boolean = (fromType, toType) match {
+    case (from: DecimalType, to: DecimalType) =>
+      isGpuDecimalScaleChangeSupported(from, to)
+    case (ArrayType(from, _), ArrayType(to, _)) =>
+      areGpuDecimalScaleChangesSupported(from, to)
+    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+      areGpuDecimalScaleChangesSupported(fromKey, toKey) &&
+          areGpuDecimalScaleChangesSupported(fromValue, toValue)
+    case (from: StructType, to: StructType) =>
+      from.zip(to).forall { case (fromField, toField) =>
+        areGpuDecimalScaleChangesSupported(fromField.dataType, toField.dataType)
+      }
+    case _ => true
+  }
+
+  private def areGpuStringToDecimalScalesSupported(
+      fromType: DataType,
+      toType: DataType): Boolean = (fromType, toType) match {
+    case (StringType, to: DecimalType) =>
+      // CastStrings performs Int arithmetic between the parsed exponent and the cuDF scale.
+      // Limit the scale to Spark's decimal precision range so extreme, but otherwise valid,
+      // DecimalTypes cannot overflow that arithmetic.
+      math.abs(to.scale.toLong) <= DecimalType.MAX_PRECISION
+    case (ArrayType(from, _), ArrayType(to, _)) =>
+      areGpuStringToDecimalScalesSupported(from, to)
+    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+      areGpuStringToDecimalScalesSupported(fromKey, toKey) &&
+          areGpuStringToDecimalScalesSupported(fromValue, toValue)
+    case (from: StructType, to: StructType) =>
+      from.zip(to).forall { case (fromField, toField) =>
+        areGpuStringToDecimalScalesSupported(fromField.dataType, toField.dataType)
+      }
+    case _ => true
+  }
+
+  private def isGpuDecimalCastSupported(
+      fromType: DataType,
+      toType: DataType): Boolean = {
+    areGpuDecimalScalesSupported(fromType) &&
+        areGpuDecimalScalesSupported(toType) &&
+        areGpuDecimalScaleChangesSupported(fromType, toType) &&
+        areGpuStringToDecimalScalesSupported(fromType, toType)
+  }
+
+  override def isBridgeCompatible: Boolean = {
+    super.isBridgeCompatible &&
+        areGpuDecimalScalesSupported(fromType) &&
+        areGpuDecimalScalesSupported(toType)
+  }
 
   override def isTimeZoneSupported: Boolean = {
     (fromType, toType) match {
@@ -108,6 +183,10 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
     if (depth > 0 &&
         !checks.gpuCanCast(fromDataType, toDataType)) {
       willNotWorkOnGpu(s"Casting child type $fromDataType to $toDataType is not supported")
+    }
+    if (depth == 0 && !isGpuDecimalCastSupported(fromDataType, toDataType)) {
+      willNotWorkOnGpu(s"Casting $fromDataType to $toDataType requires decimal scale arithmetic " +
+          "that is not supported on the GPU")
     }
 
     (fromDataType, toDataType) match {
@@ -493,26 +572,25 @@ object GpuCast {
           AnsiUtil.castFloatToTimestampAnsi(input, toDataType)
         } else {
           // non-Ansi mode, convert nan/inf to null
-          withResource(Scalar.fromInt(1000000)) { microsPerSec =>
+          val inputWithoutNanAndInfinity =
             withResource(input.nansToNulls()) { inputWithNansToNull =>
-              withResource(FloatUtils.infinityToNulls(inputWithNansToNull)) {
-                inputWithoutNanAndInfinity =>
-                  if (fromDataType == FloatType &&
-                      SparkShimImpl.hasCastFloatTimestampUpcast) {
-                    withResource(inputWithoutNanAndInfinity.castTo(DType.FLOAT64)) { doubles =>
-                      withResource(doubles.mul(microsPerSec, DType.INT64)) {
-                        inputTimesMicrosCv =>
-                          inputTimesMicrosCv.castTo(DType.TIMESTAMP_MICROSECONDS)
-                      }
-                    }
-                  } else {
-                    withResource(inputWithoutNanAndInfinity.mul(microsPerSec, DType.INT64)) {
-                      inputTimesMicrosCv =>
-                        inputTimesMicrosCv.castTo(DType.TIMESTAMP_MICROSECONDS)
-                    }
-                  }
-              }
+              FloatUtils.infinityToNulls(inputWithNansToNull)
             }
+          val operand = if (fromDataType == FloatType &&
+              SparkShimImpl.hasCastFloatTimestampUpcast) {
+            withResource(inputWithoutNanAndInfinity) { _ =>
+              inputWithoutNanAndInfinity.castTo(DType.FLOAT64)
+            }
+          } else {
+            inputWithoutNanAndInfinity
+          }
+          val inputTimesMicrosCv = withResource(operand) { _ =>
+            withResource(Scalar.fromInt(1000000)) { microsPerSec =>
+              operand.mul(microsPerSec, DType.INT64)
+            }
+          }
+          withResource(inputTimesMicrosCv) { _ =>
+            inputTimesMicrosCv.castTo(DType.TIMESTAMP_MICROSECONDS)
           }
         }
       case (FloatType | DoubleType, dt: DecimalType) =>
@@ -554,8 +632,10 @@ object GpuCast {
             GpuColumnVector.getNonNestedRapidsType(toDataType))
         }
       case (StringType, FloatType | DoubleType) =>
-        CastStrings.toFloat(input, ansiMode,
-          GpuColumnVector.getNonNestedRapidsType(toDataType))
+        fixupStrToNumException(input, toDataType) { strings =>
+          CastStrings.toFloat(strings, ansiMode,
+            GpuColumnVector.getNonNestedRapidsType(toDataType))
+        }
       case (StringType, BooleanType) =>
         withResource(input.strip()) { trimmed => castStringToBool(trimmed, ansiMode) }
       case (StringType, TimestampType) =>
@@ -650,7 +730,22 @@ object GpuCast {
         val s = withResource(input.getScalarElement(c.getRowWithError)) { errScalar =>
           errScalar.getJavaString
         }
-        throw RapidsErrorUtils.cannotChangeDecimalPrecisionError(Decimal(s), to)
+        val ctx = OriginContextShim.queryContext(CurrentOrigin.get)
+        // CPU parity: unparseable strings raise CAST_INVALID_INPUT, but
+        // parseable values that don't fit the target precision raise
+        // NUMERIC_VALUE_OUT_OF_RANGE via cannotChangeDecimalPrecisionError.
+        // Spark trims strings before decimal parsing. Preserve the original
+        // value for malformed-input error reporting below.
+        val parsed = try Some(Decimal(s.trim)) catch {
+          case _: NumberFormatException | _: ArithmeticException => None
+        }
+        parsed match {
+          case Some(d) =>
+            throw RapidsErrorUtils.cannotChangeDecimalPrecisionError(d, to, ctx)
+          case None =>
+            throw GpuCastToNumberErrorShim.invalidInputInCastToNumberError(
+              to, UTF8String.fromString(s), ctx)
+        }
     }
   }
 
@@ -662,7 +757,8 @@ object GpuCast {
         val s = withResource(input.getScalarElement(c.getRowWithError)) { errScalar =>
           UTF8String.fromString(errScalar.getJavaString)
         }
-        throw GpuCastToNumberErrorShim.invalidInputInCastToNumberError(to, s)
+        throw GpuCastToNumberErrorShim.invalidInputInCastToNumberError(
+          to, s, OriginContextShim.queryContext(CurrentOrigin.get))
     }
   }
 
@@ -689,7 +785,8 @@ object GpuCast {
       withResource(values.isNan()) { valuesIsNan =>
         withResource(valuesIsNan.any()) { anyNan =>
           if (anyNan.isValid && anyNan.getBoolean) {
-            throw RapidsErrorUtils.arithmeticOverflowError(errorMsg)
+            throw RapidsErrorUtils.arithmeticOverflowError(
+              errorMsg, "", OriginContextShim.queryContext(CurrentOrigin.get))
           }
         }
       }
@@ -700,7 +797,8 @@ object GpuCast {
           !inclusiveMin && ord.compare(minInput, minValue) <= 0 ||
           inclusiveMax && ord.compare(maxInput, maxValue) > 0 ||
           !inclusiveMax && ord.compare(maxInput, maxValue) >= 0) {
-        throw RapidsErrorUtils.arithmeticOverflowError(errorMsg)
+        throw RapidsErrorUtils.arithmeticOverflowError(
+          errorMsg, "", OriginContextShim.queryContext(CurrentOrigin.get))
       }
     }
 
@@ -735,7 +833,7 @@ object GpuCast {
     case DateType => input.asStrings("%Y-%m-%d")
     case TimestampType if options.castToJsonString => castTimestampToJson(input)
     case TimestampType => castTimestampToString(input)
-    case FloatType | DoubleType => CastStrings.fromFloat(input)
+    case FloatType | DoubleType => CastStrings.fromFloat(input, options.castToJsonString)
     case BinaryType => castBinToString(input, options)
     case _: DecimalType => GpuCastShims.CastDecimalToString(input, options.useDecimalPlainString)
     case StructType(fields) => castStructToString(input, fields, options)
@@ -835,19 +933,15 @@ object GpuCast {
           _.replaceNulls(nullRep)
         }
       } else {
-        // add a space string to each non-null element
-        val (strChild, childNotNull, numElements) =
-          withResource(input.getChildColumnView(0)) { childCol =>
-            closeOnExcept(childCol.replaceNulls(nullRep)) {
-              (_, childCol.isNotNull(), childCol.getRowCount.toInt)
-            }
+        // Prepend a space to each non-null element, letting the concat propagate nulls
+        // from the child column, then fill those nulls with nullRep.
+        withResource(input.getChildColumnView(0)) { childCol =>
+          val numElements = childCol.getRowCount.toInt
+          val withSpaces = withResource(ColumnVector.fromScalar(space, numElements)) { spaceCol =>
+            ColumnVector.stringConcatenate(Array(spaceCol, childCol))
           }
-        withResource(Seq(strChild, childNotNull)) { _ =>
-          val hasSpaces = withResource(ColumnVector.fromScalar(space, numElements)) { spaceCol =>
-            ColumnVector.stringConcatenate(Array(spaceCol, strChild))
-          }
-          withResource(hasSpaces) {
-            childNotNull.ifElse(_, strChild)
+          withResource(withSpaces) { _ =>
+            withSpaces.replaceNulls(nullRep)
           }
         }
       }
@@ -889,10 +983,8 @@ object GpuCast {
       Seq(leftStr, rightStr, emptyStr, options.nullString).safeMap(Scalar.fromString)
     ){ case Seq(left, right, empty, nullRep) =>
       val strChildContainsNull = withResource(input.getChildColumnView(0)) {child =>
-        doCast(
-          child, elementType, StringType, options)
+        doCast(child, elementType, StringType, options)
       }
-
       val concatenated = withResource(strChildContainsNull) { _ =>
         withResource(input.replaceListChild(strChildContainsNull)) {
           concatenateStringArrayElements(_, options, castingBinaryData)
@@ -933,6 +1025,8 @@ object GpuCast {
           withResource(kvStructColumn.getChildColumnView(1)) { valueColumn =>
             withResource(castToString(valueColumn, from.valueType, options)) { valueStr =>
               withResource(Scalar.fromString("null")) { nullScalar =>
+                // Outer views borrow input data; strKey must survive for the returned pair.
+                // with-resource-lint: allow-deep-nesting -- #15997 other owners feed ifElse.
                 withResource(valueColumn.isNull) { isNull =>
                   isNull.ifElse(nullScalar, valueStr)
                 }
@@ -1107,15 +1201,10 @@ object GpuCast {
                   attrColumns += attrValue.incRefCount()
             }
             // now concatenate
-            val jsonAttr = withResource(Scalar.fromString("")) { emptyString =>
-              ColumnVector.stringConcatenate(emptyString, emptyString, attrColumns.toArray)
-            }
             // add an empty string or the attribute
-            withResource(jsonAttr) { _ =>
-              withResource(cv.isNull) { isNull =>
-                withResource(Scalar.fromNull(DType.STRING)) { nullScalar =>
-                  isNull.ifElse(nullScalar, jsonAttr)
-                }
+            withResource(Scalar.fromString("")) { emptyString =>
+              withResource(Scalar.fromNull(DType.STRING)) { nullScalar =>
+                ColumnVector.stringConcatenate(emptyString, nullScalar, attrColumns.toArray)
               }
             }
           } else {
@@ -1123,6 +1212,8 @@ object GpuCast {
             attrColumns += withResource(castToString(cv,
               inputSchema(fieldIndex).dataType, options)) { jsonAttr =>
               withResource(cv.isNull) { isNull =>
+                // The outer view borrows input data; attrColumns are retained for concatenation.
+                // with-resource-lint: allow-deep-nesting -- #15997 other owners feed ifElse.
                 withResource(Scalar.fromString("null")) { nullScalar =>
                   isNull.ifElse(nullScalar, jsonAttr)
                 }
@@ -1158,17 +1249,18 @@ object GpuCast {
             }
           }
           // now wrap the string with `{` and `}`
-          withResource(jsonAttrs) { _ =>
+          val wrapped = withResource(jsonAttrs) { _ =>
             withResource(ArrayBuffer.empty[ColumnVector]) { columns =>
               columns += leftBrace.incRefCount()
               columns += jsonAttrs.incRefCount()
               columns += rightBrace.incRefCount()
-              withResource(ColumnVector.stringConcatenate(emptyScalar,
-                emptyScalar, columns.toArray, false))(
-                _.mergeAndSetValidity(BinaryOp.BITWISE_AND, input) // original whole row is null
-              )
+              ColumnVector.stringConcatenate(emptyScalar,
+                emptyScalar, columns.toArray, false)
             }
           }
+          withResource(wrapped)(
+            _.mergeAndSetValidity(BinaryOp.BITWISE_AND, input) // original whole row is null
+          )
       }
     }
   }
@@ -1188,6 +1280,9 @@ object GpuCast {
             columns += quoteScalar.incRefCount()
 
             withResource(ColumnVector.fromStrings(chars: _*)) { search =>
+              // The quote column is retained in columns, so closing its wrapper earlier
+              // would not release its storage. Keep the replacement operands together.
+              // with-resource-lint: allow-deep-nesting -- #15997 columns retain quote storage.
               withResource(ColumnVector.fromStrings(escaped: _*)) { replace =>
                 columns += cv.stringReplace(search, replace)
               }
@@ -1198,27 +1293,6 @@ object GpuCast {
       withResource(Scalar.fromString("")) { emptyScalar =>
         withResource(Scalar.fromNull(DType.STRING)) { nullScalar =>
           ColumnVector.stringConcatenate(emptyScalar, nullScalar, columns.toArray)
-        }
-      }
-    }
-  }
-
-  private[rapids] def castFloatingTypeToString(input: ColumnView): ColumnVector = {
-    withResource(input.castTo(DType.STRING)) { cudfCast =>
-
-      // replace "e+" with "E"
-      val replaceExponent = withResource(Scalar.fromString("e+")) { cudfExponent =>
-        withResource(Scalar.fromString("E")) { sparkExponent =>
-          cudfCast.stringReplace(cudfExponent, sparkExponent)
-        }
-      }
-
-      // replace "Inf" with "Infinity"
-      withResource(replaceExponent) { replaceExponent =>
-        withResource(Scalar.fromString("Inf")) { cudfInf =>
-          withResource(Scalar.fromString("Infinity")) { sparkInfinity =>
-            replaceExponent.stringReplace(cudfInf, sparkInfinity)
-          }
         }
       }
     }
@@ -1240,7 +1314,8 @@ object GpuCast {
             withResource(validBools.all()) { isAllBool =>
               if (isAllBool.isValid && !isAllBool.getBoolean) {
                 throw RapidsErrorUtils.invalidInputSyntaxForBooleanError(
-                  UTF8String.fromString("in the input column has atleast one invalid value"))
+                  UTF8String.fromString("in the input column has atleast one invalid value"),
+                  OriginContextShim.queryContext(CurrentOrigin.get))
               }
             }
           }
@@ -1277,7 +1352,9 @@ object GpuCast {
       if (failOnInvalid) {
         withResource(isValidDate.all()) { all =>
           if (all.isValid && !all.getBoolean) {
-            throw new DateTimeException("One or more values is not a valid date")
+            throw new DateTimeException(
+              "One or more values is not a valid date" +
+                OriginContextShim.contextSummary(CurrentOrigin.get))
           }
         }
       }
@@ -1328,7 +1405,8 @@ object GpuCast {
     val result = CastStrings.toDate(input, ansiMode)
     if (ansiMode && result == null) {
       // All the errors of Spark 32x, 33x, 34x, 35x contains "DateTimeException"
-      throw new DateTimeException("DateTimeException")
+      throw new DateTimeException(
+        "DateTimeException" + OriginContextShim.contextSummary(CurrentOrigin.get))
     } else {
       result
     }
@@ -1366,7 +1444,9 @@ object GpuCast {
     // The kernel will handle the different behaviors between Spark versions/platforms.
     closeOnExcept(CastStrings.toTimestamp(input, normalizedTZ, ansiMode, versionForJni)) { result =>
       if (ansiMode && result == null) {
-        throw new DateTimeException("One or more values is not a valid timestamp")
+        throw new DateTimeException(
+          "One or more values is not a valid timestamp" +
+            OriginContextShim.contextSummary(CurrentOrigin.get))
       } else {
         result
       }
@@ -1392,6 +1472,7 @@ object GpuCast {
           withResource(ColumnView.makeStructView(castKey, castValue)) { castKvStructColumn =>
             // We don't have to worry about null in the key/value struct because they are not
             // allowed for maps in Spark
+            // with-resource-lint: allow-deep-nesting -- #15997 outer view owns no data.
             withResource(input.replaceListChild(castKvStructColumn)) { replacedView =>
               replacedView.copyToColumnVector()
             }
@@ -1417,11 +1498,7 @@ object GpuCast {
         if (input.getNullCount == 0) {
           casted.copyToColumnVector()
         } else {
-          withResource(input.isNull) { isNull =>
-            withResource(GpuScalar.from(null, to)) { nullVal =>
-              isNull.ifElse(nullVal, casted)
-            }
-          }
+          casted.mergeAndSetValidity(BinaryOp.BITWISE_AND, input)
         }
       }
     }
@@ -1480,18 +1557,21 @@ object GpuCast {
           case _ => throw new IllegalArgumentException(s"unsupported type $fromType")
         }
       }
-      throw RapidsErrorUtils.cannotChangeDecimalPrecisionError(Decimal(failedVal), dt)
+      throw RapidsErrorUtils.cannotChangeDecimalPrecisionError(
+        Decimal(failedVal), dt, OriginContextShim.queryContext(CurrentOrigin.get))
     }
     converted.result
   }
 
   def fixDecimalBounds(input: ColumnView,
       outOfBounds: ColumnView,
+      targetType: DecimalType,
       ansiMode: Boolean): ColumnVector = {
     if (ansiMode) {
       withResource(outOfBounds.any()) { isAny =>
         if (isAny.isValid && isAny.getBoolean) {
-          throw RapidsErrorUtils.arithmeticOverflowError(OVERFLOW_MESSAGE)
+          throw RoundingErrorUtil.cannotChangeDecimalPrecisionError(
+            input, outOfBounds, targetType)
         }
       }
       input.copyToColumnVector()
@@ -1508,13 +1588,12 @@ object GpuCast {
       ansiMode: Boolean): ColumnVector = {
     assert(input.getType.isDecimalType)
     withResource(DecimalUtil.outOfBounds(input, to)) { outOfBounds =>
-      fixDecimalBounds(input, outOfBounds, ansiMode)
+      fixDecimalBounds(input, outOfBounds, to, ansiMode)
     }
   }
 
   private def checkNFixDecimalBounds(
       input: ColumnView,
-      fromType: DecimalType,
       toType: DecimalType,
       ansiMode: Boolean,
       originCol: ColumnView): ColumnVector = {
@@ -1524,7 +1603,7 @@ object GpuCast {
         withResource(outOfBounds.any()) { isAny =>
           if (isAny.isValid && isAny.getBoolean) {
             throw RoundingErrorUtil.cannotChangeDecimalPrecisionError(originCol, outOfBounds,
-              fromType, toType)
+              toType)
           }
         }
         input.copyToColumnVector()
@@ -1577,7 +1656,7 @@ object GpuCast {
           // We need to check for out of bound values.
           // The wholeNumberUpcast is obvious why we have to check, but we also have to check it
           // when we rounded, because rounding can add a digit to the effective precision.
-          checkNFixDecimalBounds(rounded, from, to, ansiMode, input)
+          checkNFixDecimalBounds(rounded, to, ansiMode, input)
         } else {
           rounded.incRefCount()
         }
@@ -1636,8 +1715,11 @@ case class GpuCast(
     ansiMode: Boolean = false,
     timeZoneId: Option[String] = None,
     legacyCastComplexTypesToString: Boolean = false,
-    stringToDateAnsiModeEnabled: Boolean = false)
+    stringToDateAnsiModeEnabled: Boolean = false)(
+    override val origin: Origin = CurrentOrigin.get)
   extends GpuUnaryExpression with TimeZoneAwareExpression with NullIntolerantShim {
+
+  override def otherCopyArgs: Seq[AnyRef] = origin :: Nil
 
   import GpuCast._
 
@@ -1692,7 +1774,7 @@ case class GpuCast(
   override def nullable: Boolean = Cast.forceNullable(child.dataType, dataType) || child.nullable
 
   override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression =
-    copy(timeZoneId = Option(timeZoneId))
+    copy(timeZoneId = Option(timeZoneId))(origin)
 
   // When this cast involves TimeZone, it's only resolved if the timeZoneId is set;
   // Otherwise behave like Expression.resolved.
@@ -1709,6 +1791,35 @@ case class GpuCast(
     case _ => s"CAST(${child.sql} AS ${dataType.sql})"
   }
 
-  override def doColumnar(input: GpuColumnVector): ColumnVector =
-    doCast(input.getBase, input.dataType(), dataType, options)
+  // Integral widening is exact and cannot fail, so AST JIT can keep it inside a consumer's kernel
+  // instead of materializing the widened column.
+  private def astJitCastOperator: Option[ast.JitOperator] = (child.dataType, dataType) match {
+    case (ByteType, ShortType) => Some(ast.JitOperator.CAST_TO_INT16)
+    case (ByteType | ShortType, IntegerType) => Some(ast.JitOperator.CAST_TO_INT32)
+    case (ByteType | ShortType | IntegerType, LongType) => Some(ast.JitOperator.CAST_TO_INT64)
+    case _ => None
+  }
+
+  override def selfSupportsAstJit: Boolean = astJitCastOperator.isDefined
+
+  override def selfIsAstJitOperator: Boolean = selfSupportsAstJit
+
+  // A cast alone is not worth compiling.
+  override def selfTriggersAstJit: Boolean = false
+
+  override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
+    val jitOp = astJitCastOperator.getOrElse(
+      throw new IllegalStateException(s"$this is not supported by AST"))
+    new ast.JitOperation(jitOp,
+      child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
+  }
+
+  override def doColumnar(input: GpuColumnVector): ColumnVector = {
+    // Wrap the cast in the CPU expression's origin so any ANSI error thrown by
+    // the static `doCast` helpers picks up the SQL query context via
+    // `OriginContextShim.queryContext(CurrentOrigin.get)` (see error-site helpers in this file).
+    CurrentOrigin.withOrigin(origin) {
+      doCast(input.getBase, input.dataType(), dataType, options)
+    }
+  }
 }

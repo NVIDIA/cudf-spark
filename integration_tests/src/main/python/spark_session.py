@@ -1,4 +1,4 @@
-# Copyright (c) 2020-2025, NVIDIA CORPORATION.
+# Copyright (c) 2020-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -36,10 +36,62 @@ _spark = get_spark_i_know_what_i_am_doing()
 _orig_conf = _from_scala_map(_spark.conf._jconf.getAll())
 _orig_conf_keys = _orig_conf.keys()
 
+_canonical_plugin_conf_prefix = 'spark.cudf.'
+_legacy_plugin_conf_prefix = 'spark.rapids.'
+
+
+def _canonical_plugin_conf_key(key):
+    if key.startswith(_legacy_plugin_conf_prefix):
+        return _canonical_plugin_conf_prefix + key[len(_legacy_plugin_conf_prefix):]
+    return key
+
+
+def _legacy_plugin_conf_key(key):
+    canonical = _canonical_plugin_conf_key(key)
+    if canonical.startswith(_canonical_plugin_conf_prefix):
+        return _legacy_plugin_conf_prefix + canonical[len(_canonical_plugin_conf_prefix):]
+    return canonical
+
+
+def _is_plugin_conf_key(key):
+    return (key.startswith(_canonical_plugin_conf_prefix) or
+            key.startswith(_legacy_plugin_conf_prefix))
+
+
+def _plugin_conf_alias(key):
+    canonical = _canonical_plugin_conf_key(key)
+    return _legacy_plugin_conf_key(canonical) if key == canonical else canonical
+
+
+def _merge_plugin_confs(base, overrides):
+    """Merge overrides into base so each plugin setting keeps only the name a test chose.
+
+    An override replaces both aliases of its setting in base. When overrides itself names both
+    aliases, both are kept so the plugin resolves the conflict. Keys are never rewritten, so a
+    later spark.conf.set of the same name inside a test still takes effect.
+    """
+    merged = dict(base)
+    for key in overrides:
+        if _is_plugin_conf_key(key) and _plugin_conf_alias(key) not in overrides:
+            merged.pop(_plugin_conf_alias(key), None)
+    merged.update(overrides)
+    return merged
+
+
+def _force_plugin_conf(conf, key, value):
+    """Set a harness-owned plugin setting under key, dropping any alias a test supplied."""
+    conf.pop(_plugin_conf_alias(key), None)
+    conf[key] = value
+
+
+def _get_plugin_conf(conf, key, default=None):
+    canonical = _canonical_plugin_conf_key(key)
+    return conf.get(canonical, conf.get(_legacy_plugin_conf_key(canonical), default))
+
 # Default settings that should apply to CPU and GPU sessions.
 # These settings can be overridden by specific tests if necessary.
-# Many of these are redundant with default settings for the configs but are set here explicitly
-# to ensure any cluster settings do not interfere with tests that assume the defaults.
+# Some of these are redundant with default settings for the configs but are set here explicitly
+# to ensure any cluster settings do not interfere with the tests.
 _default_conf = {
     'spark.rapids.sql.test.retryContextCheck.enabled': 'true',
     'spark.rapids.sql.castDecimalToFloat.enabled': 'false',
@@ -48,7 +100,6 @@ _default_conf = {
     'spark.rapids.sql.castFloatToString.enabled': 'false',
     'spark.rapids.sql.castStringToFloat.enabled': 'false',
     'spark.rapids.sql.fast.sample': 'false',
-    'spark.rapids.sql.hasExtendedYearValues': 'true',
     'spark.rapids.sql.hashOptimizeSort.enabled': 'false',
     'spark.rapids.sql.improvedFloatOps.enabled': 'false',
     'spark.rapids.sql.incompatibleDateFormats.enabled': 'false',
@@ -64,10 +115,15 @@ def _set_all_confs(conf):
     if inject_oom:
         _spark.conf.set("spark.rapids.sql.test.injectRetryOOM",
                          inject_oom.args[0] if len(inject_oom.args) > 0 else True)
-    newconf.update(conf)
+    newconf = _merge_plugin_confs(newconf, conf)
     for key, value in newconf.items():
         if _spark.conf.get(key, None) != value:
             _spark.conf.set(key, value)
+    # Remove a stale alias left in the session so it cannot shadow the name set above.
+    for key in newconf:
+        alias = _plugin_conf_alias(key) if _is_plugin_conf_key(key) else None
+        if alias and alias not in newconf and _spark.conf.get(alias, None) is not None:
+            _spark.conf.unset(alias)
 
 def reset_spark_session_conf():
     """Reset all of the configs for a given spark session."""
@@ -136,7 +192,7 @@ def with_spark_session(func, conf={}):
 
 
 def _add_job_description(conf):
-    is_gpu_job = conf.get('spark.rapids.sql.enabled', False)
+    is_gpu_job = _get_plugin_conf(conf, 'spark.cudf.sql.enabled', False)
     job_type = 'GPU' if str(is_gpu_job).lower() == str(True).lower() else 'CPU'
     job_desc = '{}[{}]'.format(os.environ.get('PYTEST_CURRENT_TEST'), job_type)
     _spark.sparkContext.setJobDescription(job_desc)
@@ -145,7 +201,7 @@ def _add_job_description(conf):
 def with_cpu_session(func, conf={}):
     """Run func that takes a spark session as input with the given configs set on the CPU."""
     copy = dict(conf)
-    copy['spark.rapids.sql.enabled'] = 'false'
+    _force_plugin_conf(copy, 'spark.rapids.sql.enabled', 'false')
     return with_spark_session(func, conf=copy)
 
 def with_gpu_session(func, conf={}):
@@ -155,114 +211,180 @@ def with_gpu_session(func, conf={}):
     simplest for right now.
     """
     copy = dict(conf)
-    copy['spark.rapids.sql.enabled'] = 'true'
+    # Harness-owned settings use the names that in-test spark.conf.set calls use.
+    _force_plugin_conf(copy, 'spark.rapids.sql.enabled', 'true')
     if is_allowing_any_non_gpu():
-        copy['spark.rapids.sql.test.enabled'] = 'false'
+        _force_plugin_conf(copy, 'spark.rapids.sql.test.enabled', 'false')
     else:
-        copy['spark.rapids.sql.test.enabled'] = 'true'
-        copy['spark.rapids.sql.test.allowedNonGpu'] = ','.join(get_non_gpu_allowed())
+        _force_plugin_conf(copy, 'spark.rapids.sql.test.enabled', 'true')
+        _force_plugin_conf(
+            copy, 'spark.rapids.sql.test.allowedNonGpu', ','.join(get_non_gpu_allowed()))
 
-    copy['spark.rapids.sql.test.validateExecsInGpuPlan'] = ','.join(get_validate_execs_in_gpu_plan())
+    _force_plugin_conf(copy, 'spark.rapids.sql.test.validateExecsInGpuPlan',
+                       ','.join(get_validate_execs_in_gpu_plan()))
     return with_spark_session(func, conf=copy)
 
+# Compare numeric parts so multi-digit patches sort correctly ("3.5.10" < "3.5.3" as strings).
+# Qualifiers such as -SNAPSHOT, -amzn-0 or -preview2 are ignored.
+def spark_version_tuple(ver=None):
+    v = spark_version() if ver is None else ver
+    raw = v.split("-", 1)[0].split("+", 1)[0]
+    parts = []
+    for part in raw.split("."):
+        try:
+            parts.append(int(part))
+        except ValueError:
+            break
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
 def is_before_spark_312():
-    return spark_version() < "3.1.2"
+    return spark_version_tuple() < (3, 1, 2)
 
 def is_before_spark_313():
-    return spark_version() < "3.1.3"
+    return spark_version_tuple() < (3, 1, 3)
 
 def is_before_spark_314():
-    return spark_version() < "3.1.4"
+    return spark_version_tuple() < (3, 1, 4)
 
 def is_before_spark_320():
-    return spark_version() < "3.2.0"
+    return spark_version_tuple() < (3, 2, 0)
 
 def is_before_spark_321():
-    return spark_version() < "3.2.1"
+    return spark_version_tuple() < (3, 2, 1)
 
 def is_before_spark_322():
-    return spark_version() < "3.2.2"
+    return spark_version_tuple() < (3, 2, 2)
 
 def is_before_spark_323():
-    return spark_version() < "3.2.3"
-
-def is_before_spark_330():
-    return spark_version() < "3.3.0"
+    return spark_version_tuple() < (3, 2, 3)
 
 def is_before_spark_331():
-    return spark_version() < "3.3.1"
+    return spark_version_tuple() < (3, 3, 1)
+
+def is_before_spark_332():
+    return spark_version_tuple() < (3, 3, 2)
 
 def is_before_spark_334():
-    return spark_version() < "3.3.4"
+    return spark_version_tuple() < (3, 3, 4)
 
 def is_before_spark_340():
-    return spark_version() < "3.4.0"
+    return spark_version_tuple() < (3, 4, 0)
 
 def is_before_spark_341():
-    return spark_version() < "3.4.1"
+    return spark_version_tuple() < (3, 4, 1)
 
 def is_before_spark_342():
-    return spark_version() < "3.4.2"
+    return spark_version_tuple() < (3, 4, 2)
 
 def is_before_spark_350():
-    return spark_version() < "3.5.0"
+    return spark_version_tuple() < (3, 5, 0)
 
 def is_before_spark_351():
-    return spark_version() < "3.5.1"
+    return spark_version_tuple() < (3, 5, 1)
+
+def is_before_spark_352():
+    return spark_version_tuple() < (3, 5, 2)
 
 def is_before_spark_353():
-    return spark_version() < "3.5.3"
+    return spark_version_tuple() < (3, 5, 3)
 
 def is_spark_350_or_351():
-    return spark_version() >= "3.5.0" and spark_version() <= "3.5.1"
+    return (3, 5, 0) <= spark_version_tuple() <= (3, 5, 1)
 
 def is_before_spark_400():
-    return spark_version() < "4.0.0"
+    return spark_version_tuple() < (4, 0, 0)
 
 def is_spark_320_or_later():
-    return spark_version() >= "3.2.0"
+    return spark_version_tuple() >= (3, 2, 0)
 
 def is_spark_330_or_later():
-    return spark_version() >= "3.3.0"
+    return spark_version_tuple() >= (3, 3, 0)
 
 def is_spark_340_or_later():
-    return spark_version() >= "3.4.0"
+    return spark_version_tuple() >= (3, 4, 0)
 
 def is_spark_341():
-    return spark_version() == "3.4.1"
+    return spark_version_tuple() == (3, 4, 1)
 
 def is_spark_341_or_later():
-    return spark_version() >= "3.4.1"
+    return spark_version_tuple() >= (3, 4, 1)
 
 def is_spark_350_or_later():
-    return spark_version() >= "3.5.0"
+    return spark_version_tuple() >= (3, 5, 0)
 
 def is_spark_353_or_later():
-    return spark_version() >= "3.5.3"
+    return spark_version_tuple() >= (3, 5, 3)
 
 def is_spark_351_or_later():
-    return spark_version() >= "3.5.1"
+    return spark_version_tuple() >= (3, 5, 1)
 
 def is_spark_356_or_later():
-    return spark_version() >= "3.5.6"
+    return spark_version_tuple() >= (3, 5, 6)
+
+def is_spark_359():
+    return spark_version_tuple() == (3, 5, 9)
 
 def is_spark_35x():
-    return "3.5.0" <= spark_version() < "3.6.0"
+    return (3, 5, 0) <= spark_version_tuple() < (3, 6, 0)
+
+def is_spark_40x():
+    return (4, 0, 0) <= spark_version_tuple() < (4, 1, 0)
+
+def is_spark_41x():
+    return (4, 1, 0) <= spark_version_tuple() < (4, 2, 0)
+
+def is_spark_42x():
+    return (4, 2, 0) <= spark_version_tuple() < (4, 3, 0)
+
+def is_spark_420_or_later():
+    return spark_version_tuple() >= (4, 2, 0)
+
+def is_spark_421_or_later():
+    return spark_version_tuple() >= (4, 2, 1)
+
+def is_spark_500_or_later():
+    return spark_version_tuple() >= (5, 0, 0)
+
+def is_iceberg_supported_spark():
+    return is_spark_35x() or is_spark_40x() or is_spark_41x()
 
 def is_spark_400_or_later():
-    return spark_version() >= "4.0.0"
+    return spark_version_tuple() >= (4, 0, 0)
 
 def is_spark_401_or_later():
-    return spark_version() >= "4.0.1"
+    return spark_version_tuple() >= (4, 0, 1)
+
+def is_spark_403():
+    return spark_version_tuple() == (4, 0, 3)
+
+def is_spark_404():
+    return spark_version_tuple() == (4, 0, 4)
+
+def is_spark_405():
+    return spark_version_tuple() == (4, 0, 5)
+
+def is_spark_403_through_405():
+    return is_spark_403() or is_spark_404() or is_spark_405()
+
+def is_spark_410_or_later():
+    return spark_version_tuple() >= (4, 1, 0)
+
+def is_spark_411_or_later():
+    return spark_version_tuple() >= (4, 1, 1)
+
+def is_spark_412_or_later():
+    return spark_version_tuple() >= (4, 1, 2)
 
 def is_spark_330():
-    return spark_version() == "3.3.0"
+    return spark_version_tuple() == (3, 3, 0)
 
 def is_spark_350():
-    return spark_version() == "3.5.0"
+    return spark_version_tuple() == (3, 5, 0)
 
 def is_spark_33X():
-    return "3.3.0" <= spark_version() < "3.4.0"
+    return (3, 3, 0) <= spark_version_tuple() < (3, 4, 0)
 
 def is_spark_321cdh():
     return "3.2.1.3.2.717" in spark_version()
@@ -301,24 +423,53 @@ def is_databricks113_or_later():
 def is_databricks122_or_later():
     return is_databricks_version_or_later(12, 2)
 
-def is_databricks133_or_later():
-    return is_databricks_version_or_later(13, 3)
+def is_databricks173_or_later():
+    return is_databricks_version_or_later(17, 3)
 
-def is_databricks133():
-    return is_databricks_version(13, 3)
+def is_spark_protobuf_available():
+    if is_databricks_runtime():
+        return is_databricks122_or_later()
+    return (is_spark_340_or_later() and
+            os.environ.get('INCLUDE_SPARK_PROTOBUF_JAR', 'false').lower() != 'false')
 
-def is_databricks143_or_later():
-    return is_databricks_version_or_later(14, 3)
 
 def supports_delta_lake_deletion_vectors():
+    """Whether the current Delta Lake runtime provides the deletion-vector feature."""
     if is_databricks_runtime():
         return is_databricks122_or_later()
     else:
         return is_spark_340_or_later()
 
+def gpu_supports_delta_dv_scan():
+    """Whether RAPIDS supports scanning Delta deletion vectors on the GPU."""
+    if is_databricks_runtime():
+        return is_databricks173_or_later()
+    else:
+        return is_spark_353_or_later()
+
+def supports_delta_lake_row_tracking():
+    """Whether the current Delta Lake runtime provides row tracking (delta.enableRowTracking and
+    the _metadata.row_id / row_commit_version fields). OSS: Delta Lake 3.3, which the plugin pairs
+    with Spark 3.5.x and later."""
+    if is_databricks_runtime():
+        return is_databricks173_or_later()
+    else:
+        return is_spark_350_or_later()
+
 def is_support_default_values_in_schema():
     # Spark 340 + and Databricks 330 + support
     return is_spark_340_or_later() or is_databricks113_or_later()
+
+def is_spark_testing_enabled():
+    # True when Spark testing mode is on (-Dspark.testing or the SPARK_TESTING env var), mirroring
+    # org.apache.spark.util.Utils.isTesting. NVIDIA/spark-rapids#15022 enables it for the nightly,
+    # which disables WholeStageCodegenExec's fallback from a codegen CompileException to interpreted
+    # execution, so latent Spark codegen bugs become hard failures instead of being swallowed.
+    return (_spark.sparkContext._jvm.System.getProperty("spark.testing") is not None
+            or _spark.sparkContext._jvm.System.getenv("SPARK_TESTING") is not None)
+
+def is_spark_local_mode():
+    return _spark.sparkContext._jsc.sc().isLocal()
 
 def get_java_major_version():
     ver = _spark.sparkContext._jvm.System.getProperty("java.version")
@@ -363,6 +514,3 @@ def is_hive_available():
     if is_at_least_precommit_run():
         return True
     return _spark.conf.get("spark.sql.catalogImplementation") == "hive"
-
-def is_hybrid_backend_loaded():
-    return _spark.conf.get("spark.rapids.sql.hybrid.loadBackend", "false") == "true"

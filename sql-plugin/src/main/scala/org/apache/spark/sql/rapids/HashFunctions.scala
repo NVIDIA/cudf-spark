@@ -158,8 +158,8 @@ object GpuSha2 {
     }
   }
 
-  class Meta(e: Sha2,
-              conf: RapidsConf,
+  case class Meta(e: Sha2,
+              override val conf: RapidsConf,
               p: Option[RapidsMeta[_, _, _]],
               r: DataFromReplacementRule)
     extends BinaryExprMeta[Sha2](e, conf, p, r) {
@@ -197,13 +197,28 @@ object GpuMurmur3Hash {
   def compute(batch: ColumnarBatch,
       boundExpr: Seq[Expression],
       seed: Int = 42): ColumnVector = {
+    computeWithHash(batch, boundExpr, columns => Hash.murmurHash32(seed, columns))
+  }
+
+  /** Returns partition IDs in a caller-owned ColumnVector that the caller must close. */
+  def computePartitionIds(batch: ColumnarBatch,
+      boundExpr: Seq[Expression],
+      seed: Int,
+      numPartitions: Int): ColumnVector = {
+    computeWithHash(batch, boundExpr,
+      columns => Hash.murmurHash32Pmod(seed, numPartitions, columns))
+  }
+
+  private def computeWithHash(batch: ColumnarBatch,
+      boundExpr: Seq[Expression],
+      hash: Array[ColumnView] => ColumnVector): ColumnVector = {
     withResource(GpuProjectExec.project(batch, boundExpr)) { args =>
       val bases = GpuColumnVector.extractBases(args)
       val normalized = bases.safeMap { cv =>
         HashUtils.normalizeInput(cv).asInstanceOf[ColumnView]
       }
       withResource(normalized) { _ =>
-        Hash.murmurHash32(seed, normalized)
+        hash(normalized)
       }
     }
   }
@@ -232,6 +247,11 @@ case class GpuXxHash64(children: Seq[Expression], seed: Long) extends GpuHashExp
 }
 
 object XxHash64Utils {
+  // Mirrors Hash.MAX_STACK_DEPTH from spark-rapids-jni (hash.hpp).
+  // Duplicated here to avoid triggering JNI native library loading during
+  // Driver-side plan conversion (see github.com/NVIDIA/spark-rapids/issues/14184).
+  val MAX_STACK_DEPTH: Int = 8
+
   /**
    * Compute the max stack size that `inputType` will use,
    * refer to the function `check_nested_depth` in src/main/cpp/src/xxhash64.cu

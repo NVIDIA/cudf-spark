@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,22 +16,27 @@
 
 package com.nvidia.spark.rapids.delta
 
-import java.lang.reflect.Field
+import java.lang.reflect.{Field, InvocationTargetException}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 import scala.util.Try
+import scala.util.control.NonFatal
 
 import com.nvidia.spark.rapids._
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.sql.{DataFrame, SaveMode}
+import org.apache.spark.SPARK_VERSION
+import org.apache.spark.internal.Logging
+import org.apache.spark.sql.{DataFrame, SaveMode, SparkSession}
+import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connector.catalog.{StagingTableCatalog, SupportsWrite}
 import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions, DeltaParquetFileFormat}
 import org.apache.spark.sql.delta.catalog.{DeltaCatalog, DeltaTableV2}
 import org.apache.spark.sql.delta.commands.WriteIntoDelta
-import org.apache.spark.sql.delta.rapids.{DeltaRuntimeShim, GpuDeltaLog, GpuWriteIntoDelta}
+import org.apache.spark.sql.delta.rapids.{DeltaRuntimeShim, GpuDeltaLog}
 import org.apache.spark.sql.delta.sources.{DeltaDataSource, DeltaSourceUtils}
 import org.apache.spark.sql.execution.datasources.{FileFormat, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.{AppendDataExecV1, AtomicCreateTableAsSelectExec, AtomicReplaceTableAsSelectExec, OverwriteByExpressionExecV1}
@@ -46,6 +51,9 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  * Implements the DeltaProvider interface for open source delta.io Delta Lake.
  */
 abstract class DeltaIOProvider extends DeltaProviderImplBase {
+
+  // Native Delta inserts use this internal option to fill omitted nullable columns.
+  private val USE_NULL_AS_DEFAULT_OPTION = "__use_null_as_default"
 
   override def isSupportedFormat(format: Class[_ <: FileFormat]): Boolean = {
     // We need to check if the DeltaParquetFileFormat class is loadable
@@ -109,11 +117,49 @@ abstract class DeltaIOProvider extends DeltaProviderImplBase {
   private case class DeltaWriteV1Config(
       deltaLog: DeltaLog,
       forceOverwrite: Boolean,
-      options: mutable.HashMap[String, String])
+      options: Map[String, String],
+      catalogTable: Option[CatalogTable],
+      recachePlan: LogicalPlan,
+      refreshTableName: Option[String])
+
+  protected def getDeltaLogForV1Write(
+      spark: SparkSession,
+      deltaTable: DeltaTableV2): DeltaLog = {
+    val tablePath = if (deltaTable.catalogTable.isDefined) {
+      new Path(deltaTable.catalogTable.get.location)
+    } else {
+      DeltaDataSource.parsePathIdentifier(spark, deltaTable.path.toString,
+        deltaTable.options)._1
+    }
+    DeltaLog.forTable(spark, tablePath, deltaTable.options)
+  }
+
+  protected def getCatalogTableForV1Write(
+      deltaTable: DeltaTableV2): Option[CatalogTable] = None
+
+  protected def getRecachePlanForV1Write(
+      deltaLog: DeltaLog,
+      deltaTable: DeltaTableV2): LogicalPlan = LogicalRelation(deltaLog.createRelation())
+
+  protected def getRefreshTableNameForV1Write(
+      deltaTable: DeltaTableV2): Option[String] = None
+
+  protected def createWriteIntoDelta(
+      deltaLog: DeltaLog,
+      mode: SaveMode,
+      options: DeltaOptions,
+      configuration: Map[String, String],
+      data: DataFrame,
+      catalogTable: Option[CatalogTable]): WriteIntoDelta = {
+    WriteIntoDelta(deltaLog, mode, options, Nil, configuration, data)
+  }
 
   private def extractWriteV1Config(
       meta: RapidsMeta[_, _, _],
       deltaLog: DeltaLog,
+      catalogTable: Option[CatalogTable],
+      recachePlan: LogicalPlan,
+      refreshTableName: Option[String],
       write: V1Write): Option[DeltaWriteV1Config] = {
     // The V1Write instance on the CPU is an anonymous class that contains a private
     // WriteIntoDeltaBuilder class, the latter of which contains details on the type of write
@@ -141,8 +187,24 @@ abstract class DeltaIOProvider extends DeltaProviderImplBase {
           "org$apache$spark$sql$delta$catalog$WriteIntoDeltaBuilder$$options").map { f =>
           f.get(outerObj).asInstanceOf[mutable.HashMap[String, String]]
         }
+        // Older Delta builders do not expose this flag.
+        val nullAsDefault = getField(outerClass,
+          "org$apache$spark$sql$delta$catalog$WriteIntoDeltaBuilder$$nullAsDefault")
+          .exists(_.getBoolean(outerObj))
+        val writeBuilderCatalogTable = getField(outerClass,
+          "org$apache$spark$sql$delta$catalog$WriteIntoDeltaBuilder$$table")
+          .map(_.get(outerObj).asInstanceOf[DeltaTableV2])
+          .flatMap(getCatalogTableForV1Write)
         if (forceOverwrite.isDefined && options.isDefined) {
-          Some(DeltaWriteV1Config(deltaLog, forceOverwrite.get, options.get))
+          val writeOptions = options.get.toMap
+          val effectiveOptions = if (nullAsDefault) {
+            writeOptions + (USE_NULL_AS_DEFAULT_OPTION -> "true")
+          } else {
+            writeOptions
+          }
+          Some(DeltaWriteV1Config(
+            deltaLog, forceOverwrite.get, effectiveOptions,
+            writeBuilderCatalogTable.orElse(catalogTable), recachePlan, refreshTableName))
         } else {
           meta.willNotWorkOnGpu(s"write class has unsupported outer class $outerClass")
           None
@@ -165,16 +227,12 @@ abstract class DeltaIOProvider extends DeltaProviderImplBase {
         s"${RapidsConf.ENABLE_DELTA_WRITE} to true")
     }
     val deltaTable = cpuExec.table.asInstanceOf[DeltaTableV2]
-    val tablePath = if (deltaTable.catalogTable.isDefined) {
-      new Path(deltaTable.catalogTable.get.location)
-    } else {
-      DeltaDataSource.parsePathIdentifier(cpuExec.session, deltaTable.path.toString,
-        deltaTable.options)._1
-    }
-    val deltaLog = DeltaLog.forTable(cpuExec.session, tablePath, deltaTable.options)
-    RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
-      deltaTable.options, cpuExec.session)
-    extractWriteV1Config(meta, deltaLog, cpuExec.write).foreach { writeConfig =>
+    val deltaLog = getDeltaLogForV1Write(cpuExec.session, deltaTable)
+    extractWriteV1Config(meta, deltaLog, getCatalogTableForV1Write(deltaTable),
+      getRecachePlanForV1Write(deltaLog, deltaTable),
+      getRefreshTableNameForV1Write(deltaTable), cpuExec.write).foreach { writeConfig =>
+      RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
+        writeConfig.options, cpuExec.session)
       meta.setCustomTaggingData(writeConfig)
     }
   }
@@ -198,16 +256,12 @@ abstract class DeltaIOProvider extends DeltaProviderImplBase {
         s"${RapidsConf.ENABLE_DELTA_WRITE} to true")
     }
     val deltaTable = cpuExec.table.asInstanceOf[DeltaTableV2]
-    val tablePath = if (deltaTable.catalogTable.isDefined) {
-      new Path(deltaTable.catalogTable.get.location)
-    } else {
-      DeltaDataSource.parsePathIdentifier(cpuExec.session, deltaTable.path.toString,
-        deltaTable.options)._1
-    }
-    val deltaLog = DeltaLog.forTable(cpuExec.session, tablePath, deltaTable.options)
-    RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
-      deltaTable.options, cpuExec.session)
-    extractWriteV1Config(meta, deltaLog, cpuExec.write).foreach { writeConfig =>
+    val deltaLog = getDeltaLogForV1Write(cpuExec.session, deltaTable)
+    extractWriteV1Config(meta, deltaLog, getCatalogTableForV1Write(deltaTable),
+      getRecachePlanForV1Write(deltaLog, deltaTable),
+      getRefreshTableNameForV1Write(deltaTable), cpuExec.write).foreach { writeConfig =>
+      RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
+        writeConfig.options, cpuExec.session)
       meta.setCustomTaggingData(writeConfig)
     }
   }
@@ -243,21 +297,23 @@ abstract class DeltaIOProvider extends DeltaProviderImplBase {
           val deltaLog = writeConfig.deltaLog
 
           // TODO: Get the config from WriteIntoDelta's txn.
-          val cpuWrite = WriteIntoDelta(
+          val cpuWrite = createWriteIntoDelta(
             deltaLog,
             if (writeConfig.forceOverwrite) SaveMode.Overwrite else SaveMode.Append,
-            new DeltaOptions(writeConfig.options.toMap, session.sessionState.conf),
-            Nil,
+            new DeltaOptions(writeConfig.options, session.sessionState.conf),
             DeltaRuntimeShim.unsafeVolatileSnapshotFromLog(deltaLog).metadata.configuration,
-            data)
-          val gpuWrite = GpuWriteIntoDelta(new GpuDeltaLog(deltaLog, rapidsConf), cpuWrite)
+            data,
+            writeConfig.catalogTable)
+          val gpuWrite = DeltaRuntimeShim.createGpuWrite(
+            new GpuDeltaLog(deltaLog, rapidsConf), cpuWrite)
           gpuWrite.run(session)
 
           // TODO: Push this to Apache Spark
           // Re-cache all cached plans(including this relation itself, if it's cached) that refer
           // to this data source relation. This is the behavior for InsertInto
           session.sharedState.cacheManager.recacheByPlan(
-            session, LogicalRelation(deltaLog.createRelation()))
+            session, writeConfig.recachePlan)
+          writeConfig.refreshTableName.foreach(session.catalog.refreshTable)
         }
       }
     }
@@ -276,9 +332,64 @@ class DeltaProbeImpl extends DeltaProbe {
     val hasDeltaJar = UnshimmedTrampolineUtil.classIsLoadable(cpuClassName) &&
         Try(ShimReflectionUtils.loadClass(cpuClassName)).isSuccess
     if (hasDeltaJar) {
-      DeltaRuntimeShim.getDeltaProvider
+      DeltaProbeImpl.providerOrNoDelta(DeltaRuntimeShim.getDeltaProvider)
     } else {
       NoDeltaProvider
     }
+  }
+}
+
+object DeltaProbeImpl extends Logging {
+  /**
+   * The provider is resolved while planning every query, so a Delta Lake runtime without a
+   * usable shim must only disable Delta acceleration instead of failing queries that do not
+   * touch Delta. LinkageError is included because an incompatible Delta jar surfaces as
+   * NoClassDefFoundError when the shim is linked.
+   */
+  private[delta] def providerOrNoDelta(
+      provider: => Option[DeltaProvider],
+      deltaVersion: => String = _root_.io.delta.VERSION): DeltaProvider = {
+    try {
+      provider match {
+        case Some(p) =>
+          validateForPlanning(p)
+          p
+        case None =>
+          logWarning(s"Disabling GPU acceleration for Delta Lake $deltaVersion on Spark " +
+            s"$SPARK_VERSION because no runtime shim supports this combination")
+          NoDeltaProvider
+      }
+    } catch {
+      case e: Throwable if isRecoverable(e) =>
+        // A Delta jar that cannot link the shim may not load io.delta.VERSION either, and
+        // Try would rethrow that LinkageError.
+        val version = try deltaVersion catch { case v: Throwable if isRecoverable(v) => "unknown" }
+        logWarning(s"Disabling GPU acceleration for Delta Lake $version on Spark $SPARK_VERSION", e)
+        NoDeltaProvider
+    }
+  }
+
+  // Non-Delta queries touch these shared registration and probe hooks during planning, so link
+  // them up front while failures can still fall back to NoDeltaProvider.
+  private def validateForPlanning(provider: DeltaProvider): Unit = {
+    provider.getScans
+    provider.getCreatableRelationRules
+    provider.getExecRules
+    provider.getRunnableCommandRules
+    provider.getDataWritingCommandRules
+    provider.getStrategyRules
+    provider.getExprs
+    provider.isSupportedFormat(classOf[FileFormat])
+    provider.isSupportedWrite(classOf[SupportsWrite])
+    provider.isSupportedCatalog(classOf[StagingTableCatalog])
+    provider.isPushDVPredicateDownEnabled(new RapidsConf(Map.empty[String, String]))
+  }
+
+  // The shim is created reflectively, which wraps anything its constructor throws, including
+  // fatal errors, in a non-fatal InvocationTargetException.
+  private def isRecoverable(e: Throwable): Boolean = e match {
+    case ite: InvocationTargetException if ite.getCause != null => isRecoverable(ite.getCause)
+    case _: LinkageError => true
+    case _ => NonFatal(e)
   }
 }

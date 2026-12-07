@@ -16,18 +16,28 @@
 
 package com.nvidia.spark.rapids.spill
 
-import java.io.File
+import java.io.{BufferedOutputStream, File, FileOutputStream}
 import java.util.Arrays
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, CyclicBarrier, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
+import ai.rapids.cudf.{HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
+import com.nvidia.spark.rapids.{HostAlloc, RapidsConf}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.RapidsConf
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatestplus.mockito.MockitoSugar
 
-class SpillablePartialFileHandleSuite extends AnyFunSuite with BeforeAndAfterEach {
+class SpillablePartialFileHandleSuite
+    extends AnyFunSuite with BeforeAndAfterEach with MockitoSugar {
 
   // Use 1GB max buffer size for tests to avoid memory issues on test machines
   private val testMaxBufferSize = 1L * 1024 * 1024 * 1024
+  private val spillInProgressField = {
+    val field = classOf[SpillablePartialFileHandle].getDeclaredField("spillInProgress")
+    field.setAccessible(true)
+    field
+  }
 
   override def beforeEach(): Unit = {
     super.beforeEach()
@@ -40,6 +50,38 @@ class SpillablePartialFileHandleSuite extends AnyFunSuite with BeforeAndAfterEac
   override def afterEach(): Unit = {
     SpillFramework.shutdown()
     super.afterEach()
+  }
+
+  private def setSpillInProgress(handle: SpillablePartialFileHandle, value: Boolean): Unit = {
+    spillInProgressField.setBoolean(handle, value)
+  }
+
+  private def waitUntil(condition: => Boolean, clue: String): Unit = {
+    val deadline = System.currentTimeMillis() + 5000
+    while (!condition && System.currentTimeMillis() < deadline) {
+      Thread.sleep(10)
+    }
+    assert(condition, clue)
+  }
+
+  /**
+   * Runs `body` against a finished FILE_ONLY handle backed by a fresh temp file, then closes the
+   * handle and deletes the file. The temp file is exposed so tests can assert on its deletion.
+   */
+  private def withFinishedFileOnlyHandle(data: Array[Byte] = "lease".getBytes("UTF-8"))(
+      body: (SpillablePartialFileHandle, File) => Unit): Unit = {
+    val tempFile = File.createTempFile("test-lease-", ".tmp")
+    val handle = SpillablePartialFileHandle.createFileOnly(tempFile)
+    try {
+      handle.write(data, 0, data.length)
+      handle.finishWrite()
+      body(handle, tempFile)
+    } finally {
+      handle.close()
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    }
   }
 
   test("FILE_ONLY mode: write and read") {
@@ -222,6 +264,68 @@ class SpillablePartialFileHandleSuite extends AnyFunSuite with BeforeAndAfterEac
     }
   }
 
+  test("MEMORY_WITH_SPILL mode: interrupted close still completes cleanup") {
+    val tempFile = File.createTempFile("test-interrupted-close-", ".tmp")
+    val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 1024,
+      maxBufferSize = testMaxBufferSize,
+      memoryThreshold = 0.5,
+      spillFile = tempFile)
+    var closeThread: Thread = null
+
+    try {
+      val testData = "data retained until close".getBytes("UTF-8")
+      handle.write(testData, 0, testData.length)
+      handle.finishWrite()
+      assert(handle.host.nonEmpty)
+      assert(tempFile.exists())
+
+      handle.synchronized {
+        setSpillInProgress(handle, true)
+      }
+
+      val closeReturnedWithInterrupt = new AtomicBoolean(false)
+      val closeError = new AtomicReference[Throwable]()
+      closeThread = new Thread("test-interrupted-partial-file-close") {
+        override def run(): Unit = {
+          try {
+            handle.close()
+            closeReturnedWithInterrupt.set(Thread.currentThread().isInterrupted)
+          } catch {
+            case t: Throwable => closeError.set(t)
+          }
+        }
+      }
+
+      closeThread.start()
+      waitUntil(closeThread.getState == Thread.State.WAITING,
+        "close thread did not wait for spillInProgress")
+      closeThread.interrupt()
+
+      handle.synchronized {
+        setSpillInProgress(handle, false)
+        handle.notifyAll()
+      }
+      closeThread.join(5000)
+
+      assert(!closeThread.isAlive)
+      assert(closeError.get() == null)
+      assert(closeReturnedWithInterrupt.get())
+      assert(handle.host.isEmpty)
+      assert(!tempFile.exists())
+    } finally {
+      handle.synchronized {
+        setSpillInProgress(handle, false)
+        handle.notifyAll()
+      }
+      if (closeThread != null && closeThread.isAlive) {
+        closeThread.join(5000)
+      }
+      handle.close()
+      tempFile.delete()
+    }
+  }
+
   test("MEMORY_WITH_SPILL mode: sequential write with single bytes") {
     val tempFile = File.createTempFile("test-single-bytes-", ".tmp")
 
@@ -283,6 +387,37 @@ class SpillablePartialFileHandleSuite extends AnyFunSuite with BeforeAndAfterEac
       
       // EOF
       assert(handle.read(read0, 0, 10) == -1)
+    }
+  }
+
+  test("FILE_ONLY mode: read with logical size larger than Int.MaxValue") {
+    val testData = "dummy shuffle bytes".getBytes("UTF-8")
+    val tempFile = createTempFileWithData("test-file-only-large-logical-", testData)
+
+    withLargeLogicalFileOnlyHandle(tempFile) { handle =>
+      val readBuffer = new Array[Byte](testData.length)
+      assert(handle.read(readBuffer, 0, readBuffer.length) == readBuffer.length)
+      assert(readBuffer.sameElements(testData))
+    }
+  }
+
+  test("FILE_ONLY mode: readAt with logical size larger than Int.MaxValue") {
+    val testData = "dummy shuffle bytes".getBytes("UTF-8")
+    val tempFile = createTempFileWithData("test-file-only-large-logical-random-", testData)
+
+    withLargeLogicalFileOnlyHandle(tempFile) { handle =>
+      val readBuffer = new Array[Byte](testData.length)
+      assert(handle.readAt(0, readBuffer, 0, readBuffer.length) == readBuffer.length)
+      assert(readBuffer.sameElements(testData))
+    }
+  }
+
+  test("boundedReadLength requires non-negative inputs") {
+    assertThrows[IllegalArgumentException] {
+      SpillablePartialFileHandle.boundedReadLengthAsInt(-1, 1L)
+    }
+    assertThrows[IllegalArgumentException] {
+      SpillablePartialFileHandle.boundedReadLengthAsInt(1, -1L)
     }
   }
 
@@ -572,5 +707,492 @@ class SpillablePartialFileHandleSuite extends AnyFunSuite with BeforeAndAfterEac
       assert(handle.isSpilled)
     }
   }
-}
 
+  private def withLargeLogicalFileOnlyHandle(tempFile: File)(
+      testBody: SpillablePartialFileHandle => Unit): Unit = {
+    val outputStream = mock[BufferedOutputStream]
+    withResource(SpillablePartialFileHandle.createFileOnly(
+      file = tempFile,
+      syncWrites = false,
+      bufferedOutputStreamFactory = _ => outputStream)) { handle =>
+      val ignored = new Array[Byte](1)
+      val expectedLogicalSize = Int.MaxValue.toLong + 4096L
+      handle.write(ignored, 0, Int.MaxValue)
+      handle.write(ignored, 0, 4096)
+      handle.finishWrite()
+      assert(handle.getTotalBytesWritten == expectedLogicalSize)
+      testBody(handle)
+    }
+  }
+
+  private def createTempFileWithData(prefix: String, data: Array[Byte]): File = {
+    val tempFile = File.createTempFile(prefix, ".tmp")
+    val out = new FileOutputStream(tempFile)
+    try {
+      out.write(data)
+    } finally {
+      out.close()
+    }
+    tempFile
+  }
+
+  // ----- Shuffle read-lease lifecycle: acquireRead / releaseRead / deferred close --------------
+
+  test("read lease: close defers until the last lease is released") {
+    withFinishedFileOnlyHandle() { (handle, tempFile) =>
+      handle.acquireRead()
+      handle.acquireRead()
+
+      // Close requested while two leases are held: must defer.
+      handle.close()
+      assert(!handle.isPhysicallyClosed, "handle must stay open while leases are held")
+      assert(tempFile.exists(), "backing file must not be deleted while leases are held")
+
+      handle.releaseRead()
+      assert(!handle.isPhysicallyClosed, "handle must stay open while one lease remains")
+
+      handle.releaseRead()
+      assert(handle.isPhysicallyClosed, "handle must close once the last lease is released")
+      assert(!tempFile.exists(), "FILE_ONLY close must delete the backing file")
+    }
+  }
+
+  test("read lease: repeated close() while a lease is held stays deferred") {
+    withFinishedFileOnlyHandle() { (handle, tempFile) =>
+      handle.acquireRead()
+
+      // Multiple owners can request close while a reader is active: the catalog's
+      // unregisterShuffle and the spill store's shutdown both call handle.close(). close() is a
+      // close-request, not a refcount decrement, so repeated calls stay idempotent and must not
+      // free the handle while the lease is outstanding.
+      handle.close()
+      handle.close()
+      assert(!handle.isPhysicallyClosed,
+        "repeated close() must not free the handle while a lease is held")
+      assert(tempFile.exists(), "backing file must survive repeated close() while a lease is held")
+
+      handle.releaseRead()
+      assert(handle.isPhysicallyClosed, "handle closes once the lease is released")
+      assert(!tempFile.exists(), "FILE_ONLY close must delete the backing file")
+    }
+  }
+
+  test("read lease: close with no active leases closes immediately") {
+    withFinishedFileOnlyHandle() { (handle, tempFile) =>
+      handle.close()
+      assert(handle.isPhysicallyClosed, "close with no leases must close immediately")
+      assert(!tempFile.exists())
+    }
+  }
+
+  test("read lease: acquireRead after close throws") {
+    withFinishedFileOnlyHandle() { (handle, _) =>
+      handle.close()
+      assert(handle.isPhysicallyClosed)
+      assertThrows[IllegalStateException] {
+        handle.acquireRead()
+      }
+    }
+  }
+
+  test("read lease: releaseRead without acquireRead throws") {
+    withFinishedFileOnlyHandle() { (handle, _) =>
+      assertThrows[IllegalStateException] {
+        handle.releaseRead()
+      }
+    }
+  }
+
+  private def closeHandleBounded(handle: SpillablePartialFileHandle, timeoutMs: Long): Boolean = {
+    val closeError = new AtomicReference[Throwable](null)
+    val closer = new Thread(() => {
+      try {
+        handle.close()
+      } catch {
+        case t: Throwable => closeError.set(t)
+      }
+    }, "partial-file-bounded-closer")
+    closer.setDaemon(true)
+    closer.start()
+    closer.join(timeoutMs)
+    !closer.isAlive && closeError.get() == null
+  }
+
+  private def cleanupHandleAfterWorkers(
+      handle: SpillablePartialFileHandle,
+      tempFile: File,
+      workers: Thread*): Unit = {
+    workers.foreach { t =>
+      if (t != null) {
+        t.interrupt()
+        t.join(5000)
+      }
+    }
+    val allStopped = workers.forall(t => t == null || !t.isAlive)
+    if (allStopped && closeHandleBounded(handle, 5000)) {
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    } else {
+      // Unregister from hostStore without acquiring handle's monitor so afterEach()
+      // SpillFramework.shutdown() -> hostStore.close() cannot hang on a stuck worker.
+      try {
+        SpillFramework.removeFromHostStore(handle)
+      } catch {
+        case _: Exception =>
+      }
+    }
+  }
+
+  test("close() waits for an in-flight write() before freeing the HostMemoryBuffer") {
+    val tempFile = File.createTempFile("test-deterministic-write-close-", ".tmp")
+    val insideWrite = new CountDownLatch(1)
+    val releaseWrite = new CountDownLatch(1)
+    val writeError = new AtomicReference[Throwable](null)
+    val closeError = new AtomicReference[Throwable](null)
+
+    val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 16,
+      maxBufferSize = 1024,
+      memoryThreshold = 0.99,
+      spillFile = tempFile,
+      capacityHintProvider = Some((_, required) => {
+        insideWrite.countDown()
+        assert(releaseWrite.await(5, TimeUnit.SECONDS))
+        required
+      }))
+
+    val chunk = new Array[Byte](64)
+    Arrays.fill(chunk, 0x5a.toByte)
+
+    val writerThread = new Thread(() => {
+      try {
+        handle.write(chunk, 0, chunk.length)
+      } catch {
+        case t: Throwable => writeError.set(t)
+      }
+    }, "partial-file-deterministic-writer")
+    writerThread.setDaemon(true)
+
+    val closeFinished = new AtomicBoolean(false)
+    val closeThread = new Thread(() => {
+      try {
+        handle.close()
+      } catch {
+        case t: Throwable => closeError.set(t)
+      } finally {
+        closeFinished.set(true)
+      }
+    }, "partial-file-deterministic-closer")
+    closeThread.setDaemon(true)
+
+    try {
+      writerThread.start()
+      assert(insideWrite.await(5, TimeUnit.SECONDS),
+        "writer thread did not enter write() expansion")
+
+      closeThread.start()
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+      while (closeThread.getState != Thread.State.WAITING && System.nanoTime() < deadline) {
+        Thread.`yield`()
+      }
+      assert(closeThread.getState == Thread.State.WAITING,
+        s"close() should wait while writeInProgress is set, state=${closeThread.getState}")
+      assert(!closeFinished.get(),
+        "close() must not complete while write() is still using HostMemoryBuffer")
+
+      releaseWrite.countDown()
+      writerThread.join(5000)
+      closeThread.join(5000)
+      assert(!writerThread.isAlive, "writer thread did not finish")
+      assert(!closeThread.isAlive, "close thread did not finish")
+      assert(writeError.get() == null, s"in-flight write failed: ${writeError.get()}")
+      assert(closeError.get() == null, s"close failed: ${closeError.get()}")
+      assert(handle.isPhysicallyClosed)
+      assert(!tempFile.exists(), "temp file should be cleaned up on close")
+      assertThrows[IllegalStateException] {
+        handle.write(chunk, 0, 16)
+      }
+      assertThrows[IllegalStateException] {
+        handle.write(1)
+      }
+    } finally {
+      releaseWrite.countDown()
+      cleanupHandleAfterWorkers(handle, tempFile, writerThread, closeThread)
+    }
+  }
+
+  test("finishWrite() waits for an in-flight write() before finalizing totalBytesWritten") {
+    val tempFile = File.createTempFile("test-deterministic-write-finish-", ".tmp")
+    val insideWrite = new CountDownLatch(1)
+    val releaseWrite = new CountDownLatch(1)
+    val writeError = new AtomicReference[Throwable](null)
+    val finishError = new AtomicReference[Throwable](null)
+    val finishCompleted = new AtomicBoolean(false)
+
+    val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 16,
+      maxBufferSize = 1024,
+      memoryThreshold = 0.99,
+      spillFile = tempFile,
+      capacityHintProvider = Some((_, required) => {
+        insideWrite.countDown()
+        assert(releaseWrite.await(5, TimeUnit.SECONDS))
+        required
+      }))
+
+    val chunk = new Array[Byte](64)
+    Arrays.fill(chunk, 0x42.toByte)
+
+    val writerThread = new Thread(() => {
+      try {
+        handle.write(chunk, 0, chunk.length)
+      } catch {
+        case t: Throwable => writeError.set(t)
+      }
+    }, "partial-file-finish-writer")
+    writerThread.setDaemon(true)
+
+    val finishThread = new Thread(() => {
+      try {
+        handle.finishWrite()
+      } catch {
+        case t: Throwable => finishError.set(t)
+      } finally {
+        finishCompleted.set(true)
+      }
+    }, "partial-file-finish-caller")
+    finishThread.setDaemon(true)
+
+    try {
+      writerThread.start()
+      assert(insideWrite.await(5, TimeUnit.SECONDS),
+        "writer thread did not enter write() expansion")
+
+      finishThread.start()
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+      while (finishThread.getState != Thread.State.WAITING && System.nanoTime() < deadline) {
+        Thread.`yield`()
+      }
+      assert(finishThread.getState == Thread.State.WAITING,
+        s"finishWrite() should wait while writeInProgress is set, state=${finishThread.getState}")
+      assert(!finishCompleted.get(),
+        "finishWrite() must not complete while write() is still active")
+
+      releaseWrite.countDown()
+      writerThread.join(5000)
+      finishThread.join(5000)
+      assert(!writerThread.isAlive, "writer thread did not finish")
+      assert(!finishThread.isAlive, "finishWrite thread did not finish")
+      assert(writeError.get() == null, s"in-flight write failed: ${writeError.get()}")
+      assert(finishError.get() == null, s"finishWrite failed: ${finishError.get()}")
+      assert(handle.getTotalBytesWritten == chunk.length)
+
+      val readBack = new Array[Byte](chunk.length)
+      assert(handle.read(readBack, 0, readBack.length) == chunk.length)
+      assert(Arrays.equals(readBack, chunk))
+    } finally {
+      releaseWrite.countDown()
+      cleanupHandleAfterWorkers(handle, tempFile, writerThread, finishThread)
+    }
+  }
+
+  test("concurrent buffer expansions under finite host-memory budget do not deadlock") {
+    // Ensure native pools cannot satisfy 256 KiB allocations behind HostAlloc's nonpinned limit.
+    assert(PinnedMemoryPool.getTotalPoolSizeBytes == 0L,
+      "test requires PinnedMemoryPool to be uninitialized so allocations enter host spill")
+    assert(PageableMemoryPool.getTotalPoolSizeBytes == 0L,
+      "test requires PageableMemoryPool to be uninitialized so allocations enter host spill")
+
+    // Two 64 KiB handles (128 KiB total, 44% < 99% threshold) concurrently request 256 KiB each
+    // under a 288 KiB budget. Even if one handle spills and frees its 64 KiB first, the other
+    // still holds its own 64 KiB during allocate(256 KiB) (320 KiB > 288 KiB), so both expansions
+    // deterministically enter SpillFramework host-spill selection regardless of scheduling order.
+    val budgetBytes = 288L * 1024L
+    HostAlloc.initialize(budgetBytes)
+    try {
+      val tempFileA = File.createTempFile("test-concurrent-expand-a-", ".tmp")
+      val tempFileB = File.createTempFile("test-concurrent-expand-b-", ".tmp")
+      var handleA: SpillablePartialFileHandle = null
+      var handleB: SpillablePartialFileHandle = null
+      var threadA: Thread = null
+      var threadB: Thread = null
+      val spillSelectionThreads = ConcurrentHashMap.newKeySet[Long]()
+      val probeHandle = new HostSpillableHandle[HostMemoryBuffer] {
+        override private[spill] var host: Option[HostMemoryBuffer] = None
+        override val approxSizeInBytes: Long = 1L
+        override private[spill] def spillable: Boolean = {
+          spillSelectionThreads.add(Thread.currentThread().getId)
+          false
+        }
+        override def spill(): Long = 0L
+        override private[spill] def doClose(): Unit = ()
+      }
+
+      try {
+        SpillFramework.stores.hostStore.trackNoSpill(probeHandle)
+        val bothInExpand = new CyclicBarrier(2)
+        val errorA = new AtomicReference[Throwable](null)
+        val errorB = new AtomicReference[Throwable](null)
+        val chunk = new Array[Byte](256 * 1024)
+        Arrays.fill(chunk, 0x3c.toByte)
+
+        handleA = SpillablePartialFileHandle.createMemoryWithSpill(
+          initialCapacity = 64 * 1024,
+          maxBufferSize = 384 * 1024,
+          memoryThreshold = 0.99,
+          spillFile = tempFileA,
+          capacityHintProvider = Some((_, required) => {
+            bothInExpand.await(5, TimeUnit.SECONDS)
+            required
+          }))
+        handleB = SpillablePartialFileHandle.createMemoryWithSpill(
+          initialCapacity = 64 * 1024,
+          maxBufferSize = 384 * 1024,
+          memoryThreshold = 0.99,
+          spillFile = tempFileB,
+          capacityHintProvider = Some((_, required) => {
+            bothInExpand.await(5, TimeUnit.SECONDS)
+            required
+          }))
+
+        threadA = new Thread(() => {
+          try {
+            handleA.write(chunk, 0, chunk.length)
+          } catch {
+            case t: Throwable => errorA.set(t)
+          }
+        }, "partial-file-concurrent-expand-a")
+        threadB = new Thread(() => {
+          try {
+            handleB.write(chunk, 0, chunk.length)
+          } catch {
+            case t: Throwable => errorB.set(t)
+          }
+        }, "partial-file-concurrent-expand-b")
+
+        threadA.setDaemon(true)
+        threadB.setDaemon(true)
+        threadA.start()
+        threadB.start()
+        threadA.join(10000)
+        threadB.join(10000)
+        assert(!threadA.isAlive, "threadA hung during concurrent expansion under tight host budget")
+        assert(!threadB.isAlive, "threadB hung during concurrent expansion under tight host budget")
+        assert(errorA.get() == null, s"threadA failed: ${errorA.get()}")
+        assert(errorB.get() == null, s"threadB failed: ${errorB.get()}")
+
+        assert(handleA.isSpilled && handleB.isSpilled,
+          s"both handles must spill when 64 KiB + 256 KiB > 288 KiB budget " +
+            s"(spilledA=${handleA.isSpilled}, spilledB=${handleB.isSpilled})")
+        assert(
+          spillSelectionThreads.contains(threadA.getId) &&
+            spillSelectionThreads.contains(threadB.getId),
+          s"expected both expansion threads to invoke host-spill selection, " +
+            s"observed threads=$spillSelectionThreads")
+
+        handleA.finishWrite()
+        handleB.finishWrite()
+        assert(handleA.getTotalBytesWritten == chunk.length)
+        assert(handleB.getTotalBytesWritten == chunk.length)
+      } finally {
+        Option(threadA).foreach { t =>
+          t.interrupt()
+          t.join(5000)
+        }
+        Option(threadB).foreach { t =>
+          t.interrupt()
+          t.join(5000)
+        }
+        try {
+          SpillFramework.removeFromHostStore(probeHandle)
+        } catch {
+          case _: Exception =>
+        }
+        val workersStopped = !Option(threadA).exists(_.isAlive) &&
+          !Option(threadB).exists(_.isAlive)
+        if (workersStopped) {
+          Option(handleA).foreach { h =>
+            try { h.close() } catch { case _: Exception => }
+          }
+          Option(handleB).foreach { h =>
+            try { h.close() } catch { case _: Exception => }
+          }
+          if (tempFileA.exists()) {
+            tempFileA.delete()
+          }
+          if (tempFileB.exists()) {
+            tempFileB.delete()
+          }
+        } else {
+          // Unregister handles from hostStore without acquiring their monitors so afterEach()
+          // SpillFramework.shutdown() -> hostStore.close() cannot hang on a deadlocked worker.
+          Option(handleA).foreach { h =>
+            try { SpillFramework.removeFromHostStore(h) } catch { case _: Exception => }
+          }
+          Option(handleB).foreach { h =>
+            try { SpillFramework.removeFromHostStore(h) } catch { case _: Exception => }
+          }
+        }
+      }
+    } finally {
+      HostAlloc.initialize(-1)
+    }
+  }
+
+  test("concurrent write and close on MEMORY_WITH_SPILL handle fails safely without crashing") {
+    val chunk = new Array[Byte](16 * 1024)
+    Arrays.fill(chunk, 0x5a.toByte)
+
+    (0 until 40).foreach { iter =>
+      val tempFile = File.createTempFile(s"test-concurrent-close-$iter-", ".tmp")
+      val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+        initialCapacity = 32 * 1024,
+        maxBufferSize = 1024 * 1024,
+        memoryThreshold = 0.99,
+        spillFile = tempFile)
+      val writingStarted = new CountDownLatch(1)
+      val unexpectedError = new AtomicReference[Throwable](null)
+
+      val writerThread = new Thread(() => {
+        try {
+          writingStarted.countDown()
+          var i = 0
+          while (i < 512) {
+            handle.write(chunk, 0, chunk.length)
+            i += 1
+          }
+        } catch {
+          case e: IllegalStateException
+              if Option(e.getMessage).contains("Partial file handle is closed") =>
+            // expected once close() wins
+          case t: Throwable => unexpectedError.set(t)
+        }
+      }, s"partial-file-writer-$iter")
+      writerThread.setDaemon(true)
+
+      try {
+        writerThread.start()
+        assert(writingStarted.await(5, TimeUnit.SECONDS))
+        if (iter % 2 == 0) {
+          Thread.`yield`()
+        }
+        assert(closeHandleBounded(handle, 5000), s"handle.close() hung on iteration $iter")
+        writerThread.join(5000)
+        assert(!writerThread.isAlive, s"writer thread stuck on iteration $iter")
+        assert(unexpectedError.get() == null,
+          s"unexpected error on iteration $iter: ${unexpectedError.get()}")
+        assert(handle.isPhysicallyClosed)
+        assert(!tempFile.exists(), s"temp file leaked on iteration $iter")
+        assertThrows[IllegalStateException] {
+          handle.write(chunk, 0, 16)
+        }
+        assertThrows[IllegalStateException] {
+          handle.write(1)
+        }
+      } finally {
+        cleanupHandleAfterWorkers(handle, tempFile, writerThread)
+      }
+    }
+  }
+}

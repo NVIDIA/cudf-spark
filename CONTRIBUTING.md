@@ -1,15 +1,15 @@
-# Contributing to RAPIDS Accelerator for Apache Spark
+# Contributing to the NVIDIA cuDF plugin for Apache Spark
 
-Contributions to RAPIDS Accelerator for Apache Spark fall into the following three categories.
+Contributions to the NVIDIA cuDF plugin for Apache Spark fall into the following three categories.
 
 1. To report a bug, request a new feature, or report a problem with
-    documentation, please file an [issue](https://github.com/NVIDIA/spark-rapids/issues/new/choose)
+    documentation, please file an [issue](https://github.com/NVIDIA/cudf-spark/issues/new/choose)
     describing in detail the problem or new feature. The project team evaluates
     and triages issues, and schedules them for a release. If you believe the
     issue needs priority attention, please comment on the issue to notify the
     team.
 2. To propose and implement a new Feature, please file a new feature request
-    [issue](https://github.com/NVIDIA/spark-rapids/issues/new/choose). Describe the
+    [issue](https://github.com/NVIDIA/cudf-spark/issues/new/choose). Describe the
     intended feature and discuss the design and implementation with the team and
     community. Once the team agrees that the plan looks good, go ahead and
     implement it using the [code contributions](#code-contributions) guide below.
@@ -48,7 +48,7 @@ building at least running to the `verify` phase, e.g.:
 mvn verify
 ```
 
-After a successful build, the RAPIDS Accelerator jar will be in the `dist/target/` directory.
+After a successful build, the cuDF plugin jar will be in the `dist/target/` directory.
 This will build the plugin for a single version of Spark.  By default, this is Apache Spark
 3.3.0. To build against other versions of Spark you use the `-Dbuildver=XXX` command line option
 to Maven. For instance to build Spark 3.3.0 you would use:
@@ -83,7 +83,7 @@ build versions. See the next section for more details.
 
 You might see a warning during scala-maven-plugin compile goal invocation.
 ```
-[INFO] Compiling 94 Scala sources and 1 Java source to /home/user/gits/NVIDIA/spark-rapids/tests/target/spark3XY/test-classes ...
+[INFO] Compiling 94 Scala sources and 1 Java source to /home/user/gits/NVIDIA/cudf-spark/tests/target/spark3XY/test-classes ...
 OpenJDK 64-Bit Server VM warning: CodeCache is full. Compiler has been disabled.
 OpenJDK 64-Bit Server VM warning: Try increasing the code cache size using -XX:ReservedCodeCacheSize=
 CodeCache: size=245760Kb used=236139Kb max_used=243799Kb free=9620Kb
@@ -107,7 +107,7 @@ If you want to create a jar with multiple versions we have the following options
 
 1. Build for all Apache Spark versions and CDH with no SNAPSHOT versions of Spark, only released. Use `-PnoSnapshots`.
 2. Build for all Apache Spark versions and CDH including SNAPSHOT versions of Spark we have supported for. Use `-Psnapshots`.
-3. Build for all Apache Spark versions, CDH and Databricks with no SNAPSHOT versions of Spark, only released. Use `-PnoSnaphsotsWithDatabricks`.
+3. Build for all Apache Spark versions, CDH and Databricks with no SNAPSHOT versions of Spark, only released. Use `-PnoSnapshotsWithDatabricks`.
 4. Build for all Apache Spark versions, CDH and Databricks including SNAPSHOT versions of Spark we have supported for. Use `-PsnapshotsWithDatabricks`
 5. Build for an arbitrary combination of comma-separated build versions using `-Dincluded_buildvers=<CSV list of build versions>`.
    E.g., `-Dincluded_buildvers=330,331`
@@ -118,24 +118,24 @@ You can also install some manually and build a combined jar. For instance to bui
 
 ```shell script
 mvn clean
-mvn -Dbuildver=320 install -Drat.skip=true -DskipTests
-mvn -Dbuildver=321 install -Drat.skip=true -DskipTests
-mvn -Dbuildver=321cdh install -Drat.skip=true -DskipTests
+mvn -Dbuildver=330 install -Drat.skip=true -DskipTests
+mvn -Dbuildver=331 install -Drat.skip=true -DskipTests
+mvn -Dbuildver=332 install -Drat.skip=true -DskipTests
 mvn -pl dist -PnoSnapshots package -DskipTests
 ```
 
 Verify that shim-specific classes are hidden from a conventional classloader.
 
 ```bash
-$ javap -cp dist/target/rapids-4-spark_2.12-26.02.0-SNAPSHOT-cuda12.jar com.nvidia.spark.rapids.shims.SparkShimImpl
+$ javap -cp dist/target/cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar com.nvidia.spark.rapids.shims.SparkShimImpl
 Error: class not found: com.nvidia.spark.rapids.shims.SparkShimImpl
 ```
 
 However, its bytecode can be loaded if prefixed with `spark3XY` not contained in the package name
 
 ```bash
-$ javap -cp dist/target/rapids-4-spark_2.12-26.02.0-SNAPSHOT-cuda12.jar spark330.com.nvidia.spark.rapids.shims.SparkShimImpl | head -2
-Warning: File dist/target/rapids-4-spark_2.12-26.02.0-SNAPSHOT-cuda12.jar(/spark330/com/nvidia/spark/rapids/shims/SparkShimImpl.class) does not contain class spark330.com.nvidia.spark.rapids.shims.SparkShimImpl
+$ javap -cp dist/target/cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar spark330.com.nvidia.spark.rapids.shims.SparkShimImpl | head -2
+Warning: File dist/target/cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar(/spark330/com/nvidia/spark/rapids/shims/SparkShimImpl.class) does not contain class spark330.com.nvidia.spark.rapids.shims.SparkShimImpl
 Compiled from "SparkShims.scala"
 public final class com.nvidia.spark.rapids.shims.SparkShimImpl {
 ```
@@ -167,7 +167,7 @@ In many situations the user knows that the Plugin jar will be deployed for a sin
 release. It is most commonly the case when a container image for a cloud or local deployment includes
 Spark binaries as well. In such a case it is advantageous to create a jar with
 a conventional class directory structure avoiding complications such as
-[#3704](https://github.com/NVIDIA/spark-rapids/issues/3704). To this end add
+[#3704](https://github.com/NVIDIA/cudf-spark/issues/3704). To this end add
 `-DallowConventionalDistJar=true` when invoking Maven.
 
 ```bash
@@ -177,16 +177,16 @@ mvn package -pl dist -am -Dbuildver=340 -DallowConventionalDistJar=true
 Verify `com.nvidia.spark.rapids.shims.SparkShimImpl` is conventionally loadable:
 
 ```bash
-$ javap -cp dist/target/rapids-4-spark_2.12-26.02.0-SNAPSHOT-cuda12.jar com.nvidia.spark.rapids.shims.SparkShimImpl | head -2
+$ javap -cp dist/target/cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar com.nvidia.spark.rapids.shims.SparkShimImpl | head -2
 Compiled from "SparkShims.scala"
 public final class com.nvidia.spark.rapids.shims.SparkShimImpl {
 ```
 
-### Building and Testing with JDK9+
+### Building and Testing
 
-We support JDK8 as our main JDK version, and test JDK8, JDK11 and JDK17. It is possible to build and run
+We support JDK17 as our main JDK version, and test JDK8, JDK11 and JDK17. It is possible to build and run
 with more modern JDK versions, however these are untested. The first step is to set `JAVA_HOME` in
-the environment to your JDK root directory. NOTE: for JDK17, we only support build against spark 3.3.0+
+the environment to your JDK root directory.
 If you need to build with a JDK version that we do not test internally add
 `-Denforcer.skipRules=requireJavaVersion` to the Maven invocation.
 
@@ -197,24 +197,24 @@ NOTE: Build process does not require an ARM machine, so if you want to build the
 on X86 machine, please also add `-DskipTests` in commands.
 
 ```bash
-mvn clean verify -Dbuildver=320 -Parm64
+mvn clean verify -Dbuildver=330 -Parm64
 ```
 
 ### Iterative development during local testing
 
 When iterating on changes impacting the `dist` module artifact directly or via
 dependencies you might find the jar creation step unacceptably slow. Due to the
-current size of the artifact `rapids-4-spark_2.12` Maven Jar Plugin spends the
+current size of the artifact `cudf-spark_2.12` Maven Jar Plugin spends the
 bulk of the time compressing the artifact content.
 Since the JAR file specification focuses on the file entry layout in a ZIP
 archive without requiring file entries to be compressed it is possible to skip
-compression, and increase the speed of creating `rapids-4-spark_2.12` jar ~3x
+compression, and increase the speed of creating `cudf-spark_2.12` jar ~3x
 for a single Spark version Shim alone.
 
 To this end in a pre-production build you can set the Boolean property
 `dist.jar.compress` to `false`, its default value is `true`.
 
-Furthermore, after the first build execution on the clean repository the spark-rapids-jni
+Furthermore, after the first build execution on the clean repository the cudf-spark-jni
 SNAPSHOT dependency typically does not change until the next nightly CI build, or the next install
 to the local Maven repo if you are working on a change to the native code. So you can save
 significant time spent on repeated unpacking these dependencies by adding `-Drapids.jni.unpack.skip`
@@ -222,9 +222,9 @@ to the `dist` build command.
 
 The time saved is more significant if you are merely changing
 the `aggregator` module, or the `dist` module, or just incorporating changes from
-[spark-rapids-jni](https://github.com/NVIDIA/spark-rapids-jni/blob/branch-23.04/CONTRIBUTING.md#local-testing-of-cross-repo-contributions-cudf-spark-rapids-jni-and-spark-rapids)
+[cudf-spark-jni](https://github.com/NVIDIA/cudf-spark-jni/blob/branch-23.04/CONTRIBUTING.md#local-testing-of-cross-repo-contributions-cudf-spark-rapids-jni-and-spark-rapids)
 
-For example, to quickly repackage `rapids-4-spark` after the
+For example, to quickly repackage `cudf-spark` after the
 initial `./build/buildall` you can iterate by invoking
 ```Bash
 mvn package -pl dist -PnoSnapshots -Ddist.jar.compress=false -Drapids.jni.unpack.skip
@@ -252,17 +252,17 @@ The following acronyms may appear in directory names:
 
 |Acronym|Definition  |Example|Example Explanation                           |
 |-------|------------|-------|----------------------------------------------|
-|db     |Databricks  |332db  |Databricks Spark based on Spark 3.3.2         |
-|cdh    |Cloudera CDH|321cdh |Cloudera CDH Spark based on Apache Spark 3.2.1|
+|db     |Databricks  |400db173|Databricks Runtime 17.3 based on Spark 4.0.0 |
+|cdh    |Cloudera CDH|(removed)|Cloudera CDH shims have been removed         |
 
 The version-specific directory names have one of the following forms / use cases:
 
-* `src/main/spark${buildver}`, example: `src/main/spark332db`
+* `src/main/spark${buildver}`, example: `src/main/spark400db173`
 * `src/test/spark${buildver}`, example: `src/test/spark340`
 
-with a special shim descriptor as a Scala/Java comment. See [shimplify.md][1]
+with a shim source selector in a Scala/Java comment. See [shims.md][1].
 
-[1]: ./docs/dev/shimplify.md
+[1]: ./docs/dev/shims.md#source-inheritance-metadata
 
 ### Setting up an Integrated Development Environment
 
@@ -280,7 +280,7 @@ Last tested with IntelliJ IDEA 2023.1.2 (Community Edition)
 
 ##### Manual Maven Install for a target Spark build
 
-Before proceeding with importing spark-rapids into IDEA or switching to a different Spark release
+Before proceeding with importing cudf-spark into IDEA or switching to a different Spark release
 profile, execute the install phase with the corresponding `buildver`, e.g. for Spark 3.4.0:
 
 ```bash
@@ -289,8 +289,7 @@ profile, execute the install phase with the corresponding `buildver`, e.g. for S
 
 ##### Importing the project
 
-Our build relies on [symlink generation](./docs/dev/shimplify.md#symlinks--ide) for Spark
-release-specific sources. It is recommended to install
+Our build generates symlinks for the [selected Spark-version sources][1]. It is recommended to install
 the IDEA Resolve Symlinks plugin via `Marketplace` tab.
 
 To start working with the project in IDEA is as easy as
@@ -334,9 +333,9 @@ folders such as `tests/src/test/spark3*` manually as `Test Sources Root`
 * There is a known issue where, even after selecting a different Maven profile in the Maven submenu,
 the source folders from a previously selected profile may remain active. As a workaround,
 when switching to a different profile, go to
-`File | Project Structure ... | Modules`, select the `rapids-4-spark-sql_2.12` module,
+`File | Project Structure ... | Modules`, select the `cudf-spark-sql_2.12` module,
 click `Sources`, and delete all the shim source roots from the `Source Folders` list. Make sure
-the right test source folders are in `rapids-4-spark-sql_2.12` and `rapids-4-spark-tests_2.12`.
+the right test source folders are in `cudf-spark-sql_2.12` and `cudf-spark-tests_2.12`.
 Re-execute the steps above: reload, and `Generate Sources ...`.
 
 If you see Scala symbols unresolved (highlighted red) in IDEA please try the following steps to resolve it:
@@ -378,15 +377,10 @@ rm -vf .bloop
 ln -s .bloop-spark330 .bloop
 ```
 
-You can now open the spark-rapids as a
+You can now open the cudf-spark as a
 [BSP project in IDEA](https://www.jetbrains.com/help/idea/bsp-support.html)
 
 Read on for VS Code Scala Metals instructions.
-
-##### JDK 11 Requirement
-
-It is known that Bloop's SemanticDB generation with JDK 8 is broken for spark-rapids. Please use JDK
-11 or later for Bloop builds.
 
 #### Bloop, Scala Metals, and Visual Studio Code
 
@@ -410,7 +404,7 @@ Install [Scala Metals extension](https://scalameta.org/metals/docs/editors/vscod
 either locally or into a Remote-SSH extension destination depending on your target environment.
 When your project folder is open in VS Code, it may prompt you to import Maven project.
 IMPORTANT: always decline with "Don't ask again", otherwise it will overwrite the Bloop projects
-generated with the default `320` profile. If you need to use a different profile, always rerun the
+generated with the default `330` profile. If you need to use a different profile, always rerun the
 command above manually. When regenerating projects it's recommended to proceed to Metals
 "Build commands" View, and click:
 1. "Restart build server"
@@ -437,7 +431,7 @@ jps -l
 Metals background compilation process status appears to be resetting to 0% after reaching 99%
 and you see a peculiar error message [`java.lang.RuntimeException: boom`][1]. This is a known issue
 when running Metals/Bloop on Java 8. To work around it, ensure Metals and Bloop are both running on
-Java 11+.
+Java 17 (minimum Java version for our project):
 
 1. The `-DbloopInstall` profile will enforce Java 11+ compliance.
 
@@ -451,15 +445,15 @@ We welcome pull requests with tips on how to setup your favorite IDE!
 
 ### Your first issue
 
-1. Read the [Developer Overview](docs/dev/README.md) to understand how the RAPIDS Accelerator
+1. Read the [Developer Overview](docs/dev/README.md) to understand how the cuDF
     plugin works.
 2. Find an issue to work on. The best way is to look for the
-    [good first issue](https://github.com/NVIDIA/spark-rapids/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
-    or [help wanted](https://github.com/NVIDIA/spark-rapids/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
+    [good first issue](https://github.com/NVIDIA/cudf-spark/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+    or [help wanted](https://github.com/NVIDIA/cudf-spark/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
     labels.
 3. Comment on the issue stating that you are going to work on it.
 4. Code! Make sure to update unit tests and integration tests if needed! [refer to test section](#testing-your-code)
-5. When done, [create your pull request](https://github.com/NVIDIA/spark-rapids/compare).
+5. When done, [create your pull request](https://github.com/NVIDIA/cudf-spark/compare).
 6. Verify that CI passes all [status checks](https://help.github.com/articles/about-status-checks/).
     Fix if needed.
 7. Wait for other developers to review your code and update code as needed.
@@ -469,7 +463,7 @@ Remember, if you are unsure about anything, don't hesitate to comment on issues
 and ask for clarifications!
 
 ### Code Formatting
-RAPIDS Accelerator for Apache Spark follows the same coding style guidelines as the Apache Spark
+The NVIDIA cuDF plugin for Apache Spark follows the same coding style guidelines as the Apache Spark
 project.  For IntelliJ IDEA users, an
 [example code style settings file](docs/dev/idea-code-style-settings.xml) is available in the
 `docs/dev/` directory.
@@ -479,6 +473,13 @@ project.  For IntelliJ IDEA users, an
 This project follows the official
 [Scala style guide](https://docs.scala-lang.org/style/) and the
 [Databricks Scala guide](https://github.com/databricks/scala-style-guide), preferring the latter.
+
+Direct `println` calls should not be used in normal implementation or test code. Use project
+logging for optional diagnostics, ScalaTest `info` for meaningful test metadata, and `withClue`
+for context that should appear only when an assertion fails. `ConsoleOutput` is reserved for
+tools, CLI entry points, report generators, benchmarks, and process protocols where stdout or
+stderr is an intentional interface. If that helper is not available to a module, scope
+`scalastyle:off/on println` tightly around the intentional output block rather than an entire file.
 
 #### Java
 
@@ -603,22 +604,39 @@ export PATH="/usr/local/opt/gnu-sed/libexec/gnubin:$PATH"
 
 Here are some guidelines to follow when creating a pull request:
 
-1. If your pull request is not ready for review but you want to make use of the
-   continuous integration testing facilities, please make it as a draft and label it with `[WIP]`.
+1. Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md): Fill it in rather than replacing it
+   with another format.
 
-2. If your pull request is ready to be reviewed without requiring additional
-   work on top of it, then convert it to a regular pull request and remove the `[WIP]` label
-   (if applicable).
+2. Label your PR. Labels are what make the queue filterable. Changes that touch only tests get the
+   `test` label so reviewers know no production logic changed.
 
-3. Once the review has taken place, please do not add features or make changes
-   out of the scope of those even if the reviewer requests them. Instead, please
-   consider filing new issues for those changes.
+3. If your pull request is not ready for review but you want to make use of the
+   continuous integration testing facilities, please make it as a draft and prefix the title with
+   `[WIP]`. Please do not use other title prefixes that mean the same thing as `[WIP]` such as
+   `[DO NOT REVIEW]` and `[DRAFT]`.
 
-4. Please avoid rebasing your branch during the review process, as this causes the context
-   of any comments made by reviewers to be lost. If conflicts occur during
-   review, then they should be resolved by merging into the branch used for
-   making the pull request.
+   - When the PR is ready to be reviewed without requiring additional work on top of it,
+     then convert it to a regular pull request and remove the `[WIP]` prefix from the title.
 
+   - **Bound draft lifetime**. A draft is for CI runs and early feedback, not for parking work
+     indefinitely: state in the description what makes it a draft (a TODO checklist is preferred,
+     since it also shows how far along the work is), and if it stops progressing,
+     close it and open a new PR when the work resumes.
+
+4. Once the review has taken place:
+
+   - Please do not add features or make changes out of the scope of those even if the reviewer
+     requests them. Instead, please consider filing new issues for those changes.
+
+   - Please avoid rebasing your branch during the review process, as this causes the context
+     of any comments made by reviewers to be lost. If conflicts occur during
+     review, then they should be resolved by merging into the branch used for
+     making the pull request.
+
+5. **Closing a PR**. When closing an unmerged PR, leave a comment saying why, covering which case
+   applies: `superseded` (link the replacement), `abandoned` (say what ruled out the approach),
+   or `deferred` (link the tracking issue). A closed PR with no explanation is a dead end for
+   anyone who reaches it from a design doc or issue link months later.
 
 ### Pull request status checks
 A pull request should pass all status checks before being merged.
@@ -638,8 +656,18 @@ If it fails, you can click the `Details` link of this check, and go to `Upload l
 find the uploaded log.
 
 Options:
-1. Skip tests run by adding `[skip ci]` to title, this should only be used for doc-only change
-2. Run build and tests in databricks runtimes by adding `[databricks]` to title, this would add around 30-40 minutes
+1. Skip tests run by adding `[skip ci]` to the title. This should only be used for doc-only changes.
+2. Run build and tests in Databricks runtimes by adding `[databricks]` to the title. This adds around 30-40 minutes.
+3. Run Scala unit tests serially by adding `[serial ut]` or `[serial-ut]` to the title. Parallel execution is the default.
+4. Reduce pre-commit integration-test parameter combinations by adding `[reduced-it]` to the title. This is appropriate for documentation, CI, build, script, and other low-risk localized changes, but should not be used when correctness may depend on parameter combinations such as types, formats, time zones, ANSI mode, code generation, or shims. Nightly runs still exercise the full parameter product.
+
+CI title tags (`[skip ci]`, `[databricks]`, `[serial ut]`/`[serial-ut]`, and `[reduced-it]`) should be placed at the end of the pull request title, separated from the subject and from each other by a single space. Category prefixes such as `[DOC]` remain at the beginning of the title.
+
+
+### Code Review Guidelines
+
+We have [code review guidelines](CODE_REVIEW_GUIDELINES.md) that outline how we collaborate during code review. Please read them before opening or reviewing a pull request.
+
 
 ## Attribution
 Portions adopted from https://github.com/rapidsai/cudf/blob/main/CONTRIBUTING.md, https://github.com/NVIDIA/nvidia-docker/blob/master/CONTRIBUTING.md, and https://github.com/NVIDIA/DALI/blob/main/CONTRIBUTING.md

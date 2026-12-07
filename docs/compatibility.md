@@ -4,15 +4,15 @@ title: Compatibility
 nav_order: 5
 ---
 
-# RAPIDS Accelerator for Apache Spark Compatibility with Apache Spark
+# NVIDIA cuDF plugin for Apache Spark Compatibility with Apache Spark
 
 The SQL plugin tries to produce results that are bit for bit identical with Apache Spark.  There are
-a number of cases where there are some differences. In most cases operators that produce different
+a number of cases where there are some differences. In some cases operators that produce different
 results are off by default, and you can look at the [configs](configs.md) for more information on
-how to enable them.  In some cases we felt that enabling the incompatibility by default was worth
+how to enable them.  In many cases we felt that enabling the incompatibility by default was worth
 the performance gain. All of those operators can be disabled through configs if it becomes a
 problem. Please also look at the current list of
-[bugs](https://github.com/NVIDIA/spark-rapids/issues?q=is%3Aopen+is%3Aissue+label%3Abug) which are
+[bugs](https://github.com/NVIDIA/cudf-spark/issues?q=is%3Aopen+is%3Aissue+label%3Abug) which are
 typically incompatibilities that we have not yet addressed.
 
 ## Ordering of Output
@@ -31,14 +31,42 @@ Spark's sorting is typically a [stable](https://en.wikipedia.org/wiki/Sorting_al
 sort. Sort stability cannot be guaranteed in distributed work loads because the order in which
 upstream data arrives to a task is not guaranteed. Sort stability is only
 guaranteed in one situation which is reading and sorting data from a file using a single
-task/partition. The RAPIDS Accelerator does an unstable
+task/partition. The cuDF plugin does an unstable
 [out of core](https://en.wikipedia.org/wiki/External_memory_algorithm) sort by default. This
 simply means that the sort algorithm allows for spilling parts of the data if it is larger than
 can fit in the GPU's memory, but it does not guarantee ordering of rows when the ordering of the
 keys is ambiguous. If you do rely on a stable sort in your processing you can request this by
-setting [spark.rapids.sql.stableSort.enabled](additional-functionality/advanced_configs.md#sql.stableSort.enabled) to `true` and
-RAPIDS will try to sort all the data for a given task/partition at once on the GPU. This may change
+setting [spark.cudf.sql.stableSort.enabled](additional-functionality/advanced_configs.md#sql.stableSort.enabled) to `true` and
+cuDF will try to sort all the data for a given task/partition at once on the GPU. This may change
 in the future to allow for a spillable stable sort.
+
+## Round-robin Shuffle Recovery
+
+A GPU round-robin exchange with more than one output partition, as used by `repartition(n)` and by
+Delta Lake optimized writes to unpartitioned tables, assigns rows by their position in a GPU batch.
+A rerun can cut batches differently, so Spark treats the exchange and stages that read it as
+indeterminate. This also affects a hash exchange downstream of the round-robin exchange.
+
+The map stage can retry a failure in its own input before any reader stage has been submitted.
+Once a stage that reads the shuffle has started, rerunning that part of the query plan could mix rows
+from different attempts. This remains true after an individual job ends: `take` and
+`toLocalIterator` can retain partial results across jobs, including results from cached intermediate
+output. The query plan therefore keeps its reader history until it is discarded. Even a later,
+independent action fails if it must recompute that shuffle after its output is lost. Intact
+shuffle output can still be reused. The query fails rather than return missing or duplicated rows,
+including when a result from the old attempt arrives late. The error contains one of these messages:
+
+- `Cannot retry a GPU round-robin shuffle`, from the plugin.
+- `A shuffle map stage with indeterminate output was failed and retried`, from Spark.
+- `Task with indeterminate results from old attempt succeeded`, from Spark 4.2.
+
+Rerun with a new DataFrame, unpersisting a cached one first. Checkpointing before the repartition
+does not avoid the failure, and neither does
+`spark.sql.execution.sortBeforeRepartition`. To avoid GPU round-robin recovery restrictions, set
+[`spark.cudf.sql.partitioning.RoundRobinPartitioning`](additional-functionality/advanced_configs.md#sql.partitioning.RoundRobinPartitioning)
+to `false` to run the exchange on the CPU. A query that calls `repartition(n)` can instead
+repartition by columns with `repartition(n, cols)`. Splitting and retrying a batch within the
+original map attempt remains supported.
 
 ## Floating Point
 
@@ -49,16 +77,25 @@ floating-point calculations. The ordering of operations to calculate the value m
 underlying JVM implementation used by the CPU and the C++ standard library implementation used by
 the GPU.
 
-In the case of `round` and `bround` the results can be off by more because they can enlarge the
-difference. This happens in cases where a binary floating-point representation cannot exactly
+For `FLOAT` and `DOUBLE` inputs, `round` and `bround` with a literal scale of zero (including an
+omitted scale) are compatible with Spark and run on the GPU even when
+[`spark.cudf.sql.incompatibleOps.enabled`](additional-functionality/advanced_configs.md#sql.incompatibleOps.enabled)
+is `false`. `round` uses `HALF_UP` rounding and `bround` uses `HALF_EVEN` rounding; both normalize
+negative zero to positive zero.
+
+At nonzero scales, GPU execution of floating-point `round` and `bround` requires
+`spark.cudf.sql.incompatibleOps.enabled=true`. Their results can be off by more because they can
+enlarge the difference. This happens in cases where a binary floating-point representation cannot exactly
 capture a decimal value. For example `1.025` cannot exactly be represented and ends up being closer
 to `1.02499`. The Spark implementation of `round` converts it first to a decimal value with complex
 logic to make it `1.025` and then does the rounding.  This results in `round(1.025, 2)` under pure
-Spark getting a value of `1.03` but under the RAPIDS accelerator it produces `1.02`. As a side note
+Spark getting a value of `1.03` but under the cuDF plugin it produces `1.02`. As a side note
 Python will produce `1.02`, Java does not have the ability to do a round like this built in, but if
 you do the simple operation of `Math.round(1.025 * 100.0)/100.0` you also get `1.02`.
 
-For the `degrees` functions, Spark's implementation relies on Java JDK's built-in functions `Math.toDegrees`. It is `angrad * 180.0 / PI` in Java 8 while `angrad * (180d / PI)` in Java 9+. So their results will differ depending on the JDK runtime versions when considering overflow. The RAPIDS Accelerator follows the behavior of Java 9+. Therefore, with JDK 8 or below, the `degrees` on GPU will not overflow on some very large numbers while the CPU version does.
+For the `degrees` functions, Spark's implementation relies on Java JDK's built-in functions
+`Math.toDegrees`. It is `angrad * 180.0 / PI` in Java 8 while `angrad * (180d / PI)` in Java 9+. So
+their results will differ depending on the JDK runtime versions when considering overflow. The cuDF plugin follows the behavior of Java 9+. Therefore, with JDK 8 or below, the `degrees` on GPU will not overflow on some very large numbers while the CPU version does.
 
 For aggregations the underlying implementation is doing the aggregations in parallel and due to race
 conditions within the computation itself the result may not be the same each time the query is
@@ -66,7 +103,19 @@ run. This is inherent in how the plugin speeds up the calculations and cannot be
 joins on a floating point value, which is not wise to do anyways, and the value is the result of a
 floating point aggregation then the join may fail to work properly with the plugin but would have
 worked with plain Spark. This is behavior is enabled by default but can be disabled with the config
-[`spark.rapids.sql.variableFloatAgg.enabled`](additional-functionality/advanced_configs.md#sql.variableFloatAgg.enabled).
+[`spark.cudf.sql.variableFloatAgg.enabled`](additional-functionality/advanced_configs.md#sql.variableFloatAgg.enabled).
+This applies to scalar aggregations (`sum`, `avg`, etc.) and to array-level aggregations
+(the `aggregate` / `reduce` higher-order function with SUM or PRODUCT) — both delegate to cuDF
+parallel reductions and are governed by the same config.
+
+For standard deviation and variance aggregations (`stddev`, `stddev_pop`, `stddev_samp`,
+`variance`, `var_pop`, and `var_samp`) on very large finite floating-point values, the exact
+mathematical result can exceed the range of a double. In these overflow cases Spark CPU and the cuDF plugin
+may report different IEEE floating-point sentinels, such as `NaN` versus
+`+Infinity`, because partial aggregate state can be merged in a different order. `-Infinity` is
+not an expected outcome for stddev/variance over finite inputs and is not treated as an accepted
+overflow sentinel. This is limited to overflow behavior for extreme inputs; ordinary finite
+inputs should still match within normal floating-point tolerance.
 
 ### `0.0` vs `-0.0`
 
@@ -76,8 +125,21 @@ does this in some cases but not all as is documented
 [here](https://issues.apache.org/jira/browse/SPARK-32110). The underlying implementation of this
 plugin treats them as the same for essentially all processing. This can result in some differences
 with Spark for operations, prior to Spark 3.1.0, like sorting, and distinct count.  There are still
-differences with [joins, and comparisons](https://github.com/NVIDIA/spark-rapids/issues/294) even
+differences with [joins, and comparisons](https://github.com/NVIDIA/cudf-spark/issues/294) even
 after Spark 3.1.0.
+
+Partition keys for GPU writes distinguish `0.0` from `-0.0`. Iceberg equality-delete keys also
+distinguish the two zeros while treating all NaN values as equal. These key-specific semantics do
+not change the plugin's behavior for general floating-point comparisons or sorting.
+
+GPU partitioned writes can revisit a signed-zero partition across batches and create an
+additional file for that partition. GPU Iceberg appends tolerate these revisits with one
+partition writer open at a time, even for inputs rejected by CPU Spark or Iceberg's clustered
+writer. Ordered Iceberg merge-on-read UPDATE/MERGE still use clustered data and position-delete
+writers: interleaved signed zeros spanning batches can fail with
+`Incoming records violate the writer assumption`. The append workaround does not apply to
+these operations. Independently, arbitrary group ordering in large Iceberg batches can affect
+other partition types; see [#17034](https://github.com/NVIDIA/cudf-spark/issues/17034).
 
 We do not disable operations that produce different results due to `-0.0` in the data because it is
 considered to be a rare occurrence.
@@ -87,10 +149,10 @@ considered to be a rare occurrence.
 Apache Spark does not have a consistent way to handle `NaN` comparison. Sometimes, all `NaN` are
 considered as one unique value while other times they can be treated as different. The outcome of
 `NaN` comparison can differ in various operations and also changed between Spark versions.
-The RAPIDS Accelerator tries to match its output with Apache Spark except for a few operation(s) listed below:
+The cuDF plugin tries to match its output with Apache Spark except for a few operation(s) listed below:
  - `IN` SQL expression: `NaN` can be treated as different values in Spark 3.1.2 and
  prior versions, see [SPARK-36792](https://issues.apache.org/jira/browse/SPARK-36792) for more details.
-The RAPIDS Accelerator compares `NaN` values as equal for this operation which matches
+The cuDF plugin compares `NaN` values as equal for this operation which matches
 the behavior of Apache Spark 3.1.3 and later versions.
 
 
@@ -101,7 +163,7 @@ When processing the data, in most cases, it is temporarily converted to Java's `
 which allows for effectively unlimited precision. Overflows will be detected whenever the
 `BigDecimal` value is converted back into the Spark decimal type.
 
-The RAPIDS Accelerator does not implement a GPU equivalent of `BigDecimal`, but it does implement
+The cuDF plugin does not implement a GPU equivalent of `BigDecimal`, but it does implement
 computation on 256-bit values to allow the detection of overflows. The points at which overflows
 are detected may differ between the CPU and GPU. Spark gives no guarantees that overflows are
 detected if an intermediate value could overflow the original decimal type during computation
@@ -119,7 +181,8 @@ will produce a different result compared to the plugin.
 ## CSV Reading
 
 Spark allows for stripping leading and trailing white space using various options that are off by
-default. The plugin will strip leading and trailing space for all values except strings.
+default. For supported `CORRECTED` date formats, whitespace handling follows Spark as described
+below. The plugin strips leading and trailing space for other non-string values.
 
 There are also discrepancies/issues with specific types that are detailed below.
 
@@ -130,15 +193,42 @@ line deliminators similar to `multiLine` mode.  But there are still a number of 
 it and they should be avoided.
 
 Escaped quote characters `'\"'` are not supported well as described by this
-[issue](https://github.com/NVIDIA/spark-rapids/issues/129).
+[issue](https://github.com/NVIDIA/cudf-spark/issues/129).
 
 The GPU accelerated CSV parser does not replace invalid UTF-8 characters with the Unicode
 replacement character �.  Instead it just passes them through as described in this
-[issue](https://github.com/NVIDIA/spark-rapids/issues/9560).
+[issue](https://github.com/NVIDIA/cudf-spark/issues/9560).
 
 ### CSV Dates
 
-Only a limited set of formats are supported when parsing dates.
+With `spark.sql.legacy.timeParserPolicy=CORRECTED` (the default since Spark 4.0), CSV dates are
+parsed on the GPU with the same results as Spark, in any session time zone, when `dateFormat` is
+absent or is one of the following:
+
+- `yyyy-MM-dd`
+- `yyyy/MM/dd`
+- `yyyy-MM`
+- `yyyy/MM`
+- `dd/MM/yyyy`
+- `yyyy-MM-dd HH:mm:ss`
+- `MM-dd`
+- `MM/dd`
+- `dd-MM`
+- `dd/MM`
+- `MM/yyyy`
+- `MM-yyyy`
+- `MM/dd/yyyy`
+- `MM-dd-yyyy`
+- `MMyyyy`
+
+The scan falls back to the CPU for these dates when:
+
+- `ignoreLeadingWhiteSpace` or `ignoreTrailingWhiteSpace` is `true`. Spark trims only unquoted
+  fields, and the GPU parser cannot preserve that distinction.
+- On Databricks, the format detected for a date column is not in the list above.
+
+With `EXCEPTION` (the default before Spark 4.0), date parsing supports only the following formats.
+`LEGACY` falls back to the CPU.
 
 * `"yyyy-MM-dd"`
 * `"yyyy/MM/dd"`
@@ -170,12 +260,11 @@ portion followed by one of the following formats:
 * `HH:mm:ss.SSS`
 * `HH:mm:ss[.SSS]`
 
-Just like with dates all timestamp formats are actually supported at the same time.  The plugin will
-disable itself if it sees a format it cannot support.
+The plugin disables GPU timestamp parsing if the configured format is unsupported.
 
 Invalid timestamps in Spark, ones that have the correct format, but the numbers produce invalid
 dates or times, can result in an exception by default and how they are parsed can be controlled
-through a config. The RAPIDS Accelerator does not support any of this and will produce an incorrect
+through a config. The cuDF plugin does not support any of this and will produce an incorrect
 date. Typically, one that overflowed.
 
 ### CSV Floating Point
@@ -189,9 +278,9 @@ then results in a number being returned when the CPU would have returned null.
 ### CSV ANSI day time interval
 This type was added in as a part of Spark 3.3.0, and it's not supported on Spark versions before 3.3.0.
 Apache Spark can [overflow](https://issues.apache.org/jira/browse/SPARK-38520) when reading ANSI day time interval values.
-The RAPIDS Accelerator does not overflow and as such is not bug for bug compatible with Spark in this case.
+The cuDF plugin does not overflow and as such is not bug for bug compatible with Spark in this case.
 
-Interval string in csv|Spark reads to|The RAPIDS Accelerator reads to|Comments|
+Interval string in csv|Spark reads to|cuDF plugin reads to|Comments|
 -----|-------------------------|-----------------|-----------|
 interval '106751992' day| INTERVAL '-106751990' DAY | NULL| Spark issue|
 interval '2562047789' hour| INTERVAL '-2562047787' HOUR | NULL| Spark issue|
@@ -211,7 +300,7 @@ INTERVAL MINUTE | INTERVAL '30' MINUTE                      | 30|
 INTERVAL MINUTE TO SECOND | INTERVAL '30:40.999999' MINUTE TO SECOND  | 30:40.999999|
 INTERVAL SECOND | INTERVAL '40.999999' SECOND               | 40.999999|
 
-Currently, the RAPIDS Accelerator only supports the ANSI style.
+Currently, the cuDF plugin only supports ANSI style.
 
 ## Hive Text File
 
@@ -232,17 +321,38 @@ to parse decimal values do not have the same limitations. This means that there 
 when the CPU version would return a null for an input value, but the GPU version will
 return a value. This typically happens for numbers with large negative exponents where
 the GPU will return `0` and Hive will return `null`.
-See https://github.com/NVIDIA/spark-rapids/issues/7246
+See https://github.com/NVIDIA/cudf-spark/issues/7246
 
 ## ORC
 
 The ORC format has fairly complete support for both reads and writes. There are only a few known
-issues. The first is for reading timestamps and dates around the transition between Julian and
-Gregorian calendars as described [here](https://github.com/NVIDIA/spark-rapids/issues/131). A
-similar issue exists for writing dates as described
-[here](https://github.com/NVIDIA/spark-rapids/issues/139). Writing timestamps, however only appears
-to work for dates after the epoch as described
-[here](https://github.com/NVIDIA/spark-rapids/issues/140).
+issues. The reader supports rebasing legacy-calendar ORC timestamps, including Spark 2.4 files,
+to Spark's proleptic Gregorian calendar. Rebasing follows the reader JVM's default timezone
+after applying the file's writer timezone; `spark.sql.session.timeZone` does not select the
+rebase timezone. This also applies to timestamps nested in arrays and structs. Values before
+the Common Era and timezones absent from Spark's rebase map use Spark's CPU implementation
+within the GPU reader.
+
+This addresses the legacy timestamp case in [#15471](https://github.com/NVIDIA/cudf-spark/issues/15471).
+The broader set of historical date/timestamp reading limitations remains tracked in
+[#131](https://github.com/NVIDIA/cudf-spark/issues/131). In particular, proleptic Gregorian ORC
+timestamps near the October 1582 cutover can still differ from CPU when the writer and reader
+use different timezones. A similar issue exists for writing dates as described
+[here](https://github.com/NVIDIA/cudf-spark/issues/139). GPU timestamp writes in UTC are supported
+from 1590 onward. Timestamps in the last 999 milliseconds before the Unix epoch are read one second
+later, matching the Apache ORC format behavior documented in
+[NVIDIA/cudf#23391](https://github.com/NVIDIA/cudf/pull/23391). In non-UTC timezones, timestamp
+writes fall back to CPU as tracked in
+[#15385](https://github.com/NVIDIA/cudf-spark/issues/15385).
+
+ORC writes containing `DATE` columns, including nested `DATE` columns, use the CPU writer by
+default. The cuDF ORC writer does not record calendar metadata in the file footer, so readers
+can interpret dates before October 15, 1582 incorrectly. Applications that guarantee **every**
+written `DATE` value is on or after October 15, 1582 can set
+`spark.cudf.sql.format.orc.write.dateType.enabled=true` to allow the GPU writer. The plugin
+does not inspect values to enforce this guarantee. Keep the default CPU writer if the data may
+include older dates; the opt-in does not add calendar metadata to ORC files. The metadata fix is
+tracked in [cuDF #23794](https://github.com/NVIDIA/cudf/issues/23794).
 
 The plugin supports reading `uncompressed`, `snappy`, `zlib` and `zstd` ORC files and writing
  `uncompressed`, `snappy` and `zstd` ORC files.  At this point, the plugin does not have the 
@@ -280,6 +390,12 @@ file-statistics are missing (see [SPARK-34960 discussion](https://issues.apache.
 
 *Writing ORC Files*
 
+Timestamp writes use the JVM default timezone, independently of `spark.sql.session.timeZone`,
+to match the Apache ORC writer. Named timezones such as `Asia/Shanghai` and `America/New_York`
+support GPU writes. Named fixed-offset zones such as `Etc/GMT+5` and `EST` also support GPU
+writes when the system timezone database can resolve them. IDs without a resolvable timezone
+file, such as `GMT+05:30` and `SystemV/EST5`, fall back to CPU.
+
 There are issues writing ORC files with dates or timestamps that fall within the lost days during
 the switch from the Julian to Gregorian calendar, i.e.: between October 3rd, 1582 and October 15th,
 1582. Dates or timestamps that fall within the range of lost days will not always be written
@@ -295,24 +411,156 @@ ORC file, they will be read properly by both the CPU and the GPU.
 To take advantage of the aggregate query optimization, where only the ORC metadata is read to
 satisfy the query, the ORC read falls back to the CPU as it is a metadata-only query.
 
+## Variant Reads
+
+GPU Variant reads support unshredded physical layouts only, including Variant values
+nested in structs, arrays and maps. Raw Parquet scans fall back to CPU when
+`spark.sql.variant.allowReadingShredded=true` or Variant extraction is pushed into the
+scan. Delta retains its protocol-based checks: shredding or unknown reader features
+keep Variant reads on CPU.
+
+Iceberg Variant reads use `spark.sql.variant.allowReadingShredded` as a RAPIDS GPU
+eligibility guard. This Spark setting does not restrict Iceberg's CPU reader. When a
+shredded Variant column is projected and the setting is `false`, the readers behave
+as follows:
+
+| Reader | Result |
+| --- | --- |
+| Spark Raw Parquet CPU | Fails with `INVALID_VARIANT_FROM_PARQUET.WRONG_NUM_FIELDS`. |
+| Iceberg CPU | Reads valid shredded Variant data. |
+| RAPIDS Iceberg GPU | Fails during execution with `UnsupportedOperationException`. |
+
+Set `spark.sql.variant.allowReadingShredded=false` for Iceberg v3 only
+when the requested Variant columns are stored in unshredded files. The GPU execution
+reader validates every projected Variant leaf against the physical-layout predicate
+used by the Raw Parquet reader. Exactly two children named `value` and `metadata`,
+both `REQUIRED BINARY`, are required. Query planning does not open data files to
+check layouts. Execution reuses the already-loaded schema, without additional file
+opens, including for nested and imported files resolved by field ID.
+
+If an Iceberg file contains a requested shredded or incompatible Variant layout, the
+reader throws `java.lang.UnsupportedOperationException`:
+
+```text
+GPU Iceberg reader does not support shredded or incompatible Variant input (column: <column>). Expected exactly two REQUIRED BINARY fields named value and metadata. Set spark.cudf.sql.format.iceberg.read.enabled=false and rerun the query to read Variant with the CPU reader.
+```
+
+Spark may wrap this exception in a task/stage failure or `SparkException`. The query
+fails without an automatic CPU retry. Rerun with
+`spark.sql.variant.allowReadingShredded=true` to keep projected Iceberg Variant scans
+on CPU, or set `spark.cudf.sql.format.iceberg.read.enabled=false` to use the CPU
+reader for all Iceberg scans. Iceberg's CPU reader can read valid shredded Variant
+data with either value of `spark.sql.variant.allowReadingShredded`. Supported
+downstream operators may still execute on GPU. Queries that prune all Variant columns
+remain eligible for GPU scans even when the files contain shredded Variant data. GPU
+Variant writes remain unsupported.
+
+### Variant field extraction
+
+GPU `try_variant_get` supports the registered scalar targets, including decimal targets
+with precision up to 38 and nonnegative scale, when incompatible operations and the CPU
+expression bridge are enabled. Strict `variant_get` and negative-scale decimal targets
+remain on the CPU.
+
+For decimal targets, decimal payloads use Spark's HALF_UP rounding and return SQL null for
+final target overflow. Other source representations, including integer, string, boolean, and
+floating-point values, are converted by Spark through the CPU bridge.
+
+SQL-null parents stay on the GPU for every target, and missing paths and encoded Variant
+nulls do for every target except decimal. For decimal targets, a missing path or encoded
+Variant null uses the bridge, so that malformed object field ids raise Spark's error.
+Malformed bytes that extraction reports, rows that Spark's Variant constructor rejects, and
+path steps that meet a primitive type ID Spark does not recognize use the bridge so that Spark
+raises its error. Any row requiring the bridge sends the entire input batch through CPU
+evaluation, even when the surrounding plan contains `GpuVariantGet`. Temporary extraction and
+decoding columns are released before CPU conversion.
+
+Native decimal decoding truncates during rescaling, so GPU conversion uses a decimal128
+intermediate with precision 38 and scale `min(targetScale + 1, 38)` to preserve rounding.
+Values outside that intermediate range fall back even if the final target could hold them;
+for example, a decimal value of 5 × 10³⁷ into `decimal(38,0)` needs CPU conversion.
+Width-specific decimal payload precision and scale are checked, but these checks do not
+validate the entire Variant path. For targets other than decimal, object field ids that are
+unsorted or outside the metadata dictionary, which the Variant spec forbids, can return SQL
+null where Spark returns a value or raises an error. Malformed or noncanonical object and
+metadata encodings may also differ from Spark for any target; incompatible-operation gating
+remains in place.
+
 ## Parquet
 
 The Parquet format has more configs because there are multiple versions with some compatibility
-issues between them. Dates and timestamps are where the known issues exist.  For reads when
-`spark.sql.legacy.parquet.datetimeRebaseModeInWrite` is set to `CORRECTED`
-[timestamps](https://github.com/NVIDIA/spark-rapids/issues/132) before the transition between the
-Julian and Gregorian calendars are wrong, but dates are fine. When
+issues between them. Dates and timestamps are where the known issues exist. For files written
+by the CPU on supported Spark versions with both
+`spark.sql.parquet.datetimeRebaseModeInWrite` and `spark.sql.parquet.int96RebaseModeInWrite`
+set to `CORRECTED`, GPU reads support timestamps before the transition between the Julian
+and Gregorian calendars. This does not change LEGACY rebasing or INT96 timestamp-conversion
+limitations. When
 `spark.sql.legacy.parquet.datetimeRebaseModeInWrite` is set to `LEGACY`, the read may fail for
 values occurring before the transition between the Julian and Gregorian calendars, i.e.: date <= 1582-10-04.
 
 When writing `spark.sql.legacy.parquet.datetimeRebaseModeInWrite` is currently ignored as described
-[here](https://github.com/NVIDIA/spark-rapids/issues/144).
+[here](https://github.com/NVIDIA/cudf-spark/issues/144).
 
-The plugin supports reading `uncompressed`, `snappy`, `gzip` and `zstd` Parquet files and writing
-`uncompressed`, `snappy` and `zstd` Parquet files.  At this point, the plugin does not have the 
-ability to
-fall back to the CPU when reading an unsupported compression format, and will error out in that
-case.
+The plugin supports reading and writing `uncompressed`, `snappy`, `gzip` and `zstd` Parquet files.
+At this point, the plugin cannot fall back to the CPU when reading an unsupported compression
+format, and will error out in that case.
+
+## Delta Lake Parquet format version
+
+OSS Delta Lake 4.3 lets a table choose the Parquet data page version of the files Delta writes
+through the `delta.parquet.format.version` table property, or the `parquet.writer.version`
+Spark configuration when the property is unset. The plugin's GPU Parquet writer only writes
+`DataPageV1` pages: libcudf can write version 2 page headers, but the cuDF Java API does not
+expose that option yet. A write whose requested version resolves to `1.0.0`, or that does not
+request one, stays on the GPU. A write that resolves to a newer version, which would produce
+`DataPageV2` pages, falls back to the CPU for append, overwrite, CTAS, RTAS, UPDATE, DELETE,
+MERGE, OPTIMIZE, REORG, `replaceWhere` and dynamic partition overwrite. Delta 4.3
+knows the versions `1.0.0` and `2.12.0` and picks the highest known one that is at or below the
+requested value, so `2.0.0` through `2.11.x` resolve to `1.0.0` and stay on the GPU. An
+invalid value falls back so that the CPU raises Delta's own error. A table can hold files of both
+page versions, and the GPU reads both.
+
+## Delta Lake selective replacement
+
+Delta Lake 4.3 `replaceOn` and `replaceUsing` writes support GPU acceleration,
+including targets with persistent deletion vectors. See
+[Delta Lake selective replacement](additional-functionality/delta-lake-selective-replacement.md)
+for supported versions, configuration, examples, and limitations.
+
+## Delta Lake low shuffle merge on Databricks Runtime 17.3
+
+Low shuffle merge is disabled by default because Delta Lake 2.4 does not support it
+with change data feed enabled. To enable it on Databricks Runtime 17.3, set
+`spark.cudf.sql.delta.lowShuffleMerge.enabled=true`. The Parquet reader can use `PERFILE`
+or `MULTITHREADED`. With `COALESCING` or `AUTO`, touched-file discovery uses the
+multithreaded reader to preserve file-relative row indices. OSS Delta Lake 2.4 still
+requires `PERFILE`.
+
+Low shuffle merge also requires both
+`spark.cudf.sql.delta.deletionVectors.predicatePushdown.enabled=true` and
+`spark.databricks.delta.deletionVectors.useMetadataRowIndex=true`. If either is `false`,
+MERGE falls back to classic GPU merge. In particular, remove the `useMetadataRowIndex=false`
+setting recommended for older runtimes when enabling low shuffle merge on Databricks Runtime 17.3.
+
+Tables with columns whose logical or physical name matches a deletion-vector skip-row marker
+use classic GPU merge to avoid corrupting those values during discovery and temporary-DV rewrites; see
+[the native reader column-collision issue](https://github.com/NVIDIA/cudf-spark/issues/16381).
+
+On Databricks Runtime 17.3, tables with existing deletion vectors fall back to classic
+GPU merge before low shuffle merge builds temporary deletion vectors. The existing
+CPU fallback for MERGE operations configured to write persistent deletion vectors
+is unchanged.
+
+Tables with row tracking enabled fall back to classic GPU merge, even when
+[`spark.cudf.sql.delta.lowShuffleMerge.enabled`](additional-functionality/advanced_configs.md#sql.delta.lowShuffleMerge.enabled)
+is `true`. Databricks Runtime 17.3 exposes nullable row-tracking metadata fields that
+the GPU scans required by low shuffle merge cannot currently replace. The classic
+merge path preserves row IDs and row commit versions; enabling low shuffle merge
+does not provide the low-shuffle optimization for these tables.
+
+The row-tracking regression currently verifies this fallback, not native low-shuffle
+row-tracking execution. Supporting that execution path and adding a regression that
+forbids fallback remain follow-up work under [#11079](https://github.com/NVIDIA/cudf-spark/issues/11079).
 
 ## JSON
 
@@ -321,9 +569,9 @@ some invalid JSON to be parsed. We have tried to provide JSON parsing that is co
 what Apache Spark does support. Note that Spark itself has changed through different releases, and we will
 try to call out which releases we offer different results for. JSON parsing is enabled by default
 except for date and timestamp types where we still have work to complete. If you wish to disable
-JSON Scan you can set `spark.rapids.sql.format.json.enabled` or
-`spark.rapids.sql.format.json.read.enabled` to false. To disable `from_json` you can set 
-`spark.rapids.sql.expression.JsonToStructs` to false.
+JSON Scan you can set `spark.cudf.sql.format.json.enabled` or
+`spark.cudf.sql.format.json.read.enabled` to false. To disable `from_json` you can set 
+`spark.cudf.sql.expression.JsonToStructs` to false.
 
 ### Limits
 
@@ -362,19 +610,19 @@ in a quoted string. If it is in a quoted string the local of the JVM is used to 
 If the local is not for the `US`, which is the default we will fall back to the CPU because we do not currently
 parse those numbers correctly. The `US` format removes all commas ',' from the quoted string.
 As a part of this, though, non-arabic numbers are also supported. We do not support parsing these numbers
-see (issue 10532)[https://github.com/NVIDIA/spark-rapids/issues/10532].
+see [issue 10532](https://github.com/NVIDIA/cudf-spark/issues/10532).
 
 ### JSON Date/Timestamp Types 
 
 Dates and timestamps are not supported by default in JSON parser, since the GPU implementation is not 100%
 compatible with Apache Spark.
-If needed, they can be turned on through the config `spark.rapids.sql.json.read.datetime.enabled`.
+If needed, they can be turned on through the config `spark.cudf.sql.json.read.datetime.enabled`.
 This config works for both JSON scan and `from_json`. Once enabled, the JSON parser still does
 not support the `TimestampNTZ` type and will fall back to CPU if `spark.sql.timestampType` is set
 to `TIMESTAMP_NTZ` or if an explicit schema is provided that contains the `TimestampNTZ` type.
 
 There is currently no support for reading numeric values as timestamps and null values are returned instead
-([#4940](https://github.com/NVIDIA/spark-rapids/issues/4940)). A workaround would be to read as longs and then cast to timestamp.
+([#4940](https://github.com/NVIDIA/cudf-spark/issues/4940)). A workaround would be to read as longs and then cast to timestamp.
 
 ### JSON Arrays and Structs with Overflowing Numbers
 
@@ -409,7 +657,25 @@ a few differences with it.
 
 The main difference is that `from_json` supports parsing Maps and Arrays directly from a JSON column, whereas
 JSON Scan only supports parsing top level structs. The GPU implementation of `from_json` has support for parsing
-a `MAP<STRING,STRING>` as a top level schema, but does not currently support arrays at the top level.
+a `MAP<STRING,STRING>` or `MAP<STRING,ARRAY<STRING>>` as a top level schema, but does not currently support
+arrays at the top level.
+
+For map schemas the values (and, for `MAP<STRING,ARRAY<STRING>>`, the array elements) are extracted as raw JSON
+text. Three cases can therefore differ from Spark: (1) escape sequences are not normalized or unescaped (see the
+JSON Normalization section above); (2) array elements that are JSON objects or nested arrays are returned as their
+raw JSON substring rather than Spark's re-serialized form; and (3) numeric elements keep their raw JSON token,
+whereas Spark re-renders numbers, so non-canonical spellings differ (`007` -> `"7"` with `allowNumericLeadingZeros`,
+`1.00000` -> `"1.0"`, `1e2` -> `"100.0"`) and non-numeric numbers stay bare while Spark quotes them (`NaN` ->
+`"NaN"`, `Infinity` -> `"Infinity"` with `allowNonNumericNumbers`); tokens already matching Spark's rendering
+(`1`, `1.5`, `true`) are unaffected. All three cases differ from Spark on ALL versions, including 4.0.0+, because
+`from_json` on a string column parses via a Reader (Spark's `CreateJacksonParser.utf8String`): Spark 4.0.0's
+`spark.sql.json.enableExactStringParsing` (default `true`) preserves raw source text only for `Array[Byte]` / file
+sources (e.g. `spark.read.json`), never a Reader, so its raw path is unreachable here and the CPU always
+re-serializes non-string tokens (cases 2 and 3). Case (1) likewise differs on all versions because JSON string
+tokens are always unescaped by Spark. For `MAP<STRING,ARRAY<STRING>>` a map value that is
+neither a JSON array nor the JSON `null` literal (i.e. a scalar or object) makes the entire row null, matching
+Spark's PERMISSIVE bad-record handling. Duplicate keys are kept in document order, which matches Spark 3.5.x
+`from_json`; later Spark versions may de-duplicate per `spark.sql.mapKeyDedupPolicy`.
 
 ### `to_json` Function
 
@@ -422,13 +688,13 @@ Known issues are:
 ### `get_json_object` Function
 
 Known issue:
-- [Floating-point number normalization error](https://github.com/NVIDIA/spark-rapids-jni/issues/1922). `get_json_object` floating-point number normalization on the GPU could sometimes return incorrect results if the string contains high-precision values, see the String to Float and Float to String section for more details.
+- [Floating-point number normalization error](https://github.com/NVIDIA/cudf-spark-jni/issues/1922). `get_json_object` floating-point number normalization on the GPU could sometimes return incorrect results if the string contains high-precision values, see the String to Float and Float to String section for more details.
 
 ## Avro
 
 The Avro format read is a very experimental feature which is expected to have some issues, so we disable
-it by default. If you would like to test it, you need to enable `spark.rapids.sql.format.avro.enabled` and
-`spark.rapids.sql.format.avro.read.enabled`.
+it by default. If you would like to test it, you need to enable `spark.cudf.sql.format.avro.enabled` and
+`spark.cudf.sql.format.avro.read.enabled`.
 
 Currently, the GPU accelerated Avro reader doesn't support reading the Avro version 1.2 files.
 
@@ -453,13 +719,13 @@ Regular expression evaluation on the GPU is enabled by default when the UTF-8 ch
 by the current locale. Execution will fall back to the CPU for regular expressions that are not yet
 supported on the GPU, and in environments where the locale does not use UTF-8. However, there are
 some edge cases that will still execute on the GPU and produce different results to the CPU. To
-disable regular expressions on the GPU, set `spark.rapids.sql.regexp.enabled=false`.
+disable regular expressions on the GPU, set `spark.cudf.sql.regexp.enabled=false`.
 
 These are the known edge cases where running on the GPU will produce different results to the CPU:
 
 - Regular expressions that contain an end of line anchor '$' or end of string anchor '\Z' immediately
  next to a newline or a repetition that produces zero or more results
- ([#5610](https://github.com/NVIDIA/spark-rapids/pull/5610))`
+ ([#5610](https://github.com/NVIDIA/cudf-spark/pull/5610))`
 - Word and non-word boundaries, `\b` and `\B`
 
 The following regular expression patterns are not yet supported on the GPU and will fall back to the CPU.
@@ -475,9 +741,17 @@ The following regular expression patterns are not yet supported on the GPU and w
 - Line and string anchors are not supported by `string_split` and `str_to_map`
 - Lazy quantifiers within a choice block such as `(2|\u2029??)+` 
 - Possessive quantifiers, such as `a*+`
+- Repetition counts greater than 999, such as `a{1000}`
 - Character classes that use union, intersection, or subtraction semantics, such as `[a-d[m-p]]`, `[a-z&&[def]]`,
   or `[a-z&&[^bc]]`
+- Lookahead/lookbehind groups: `(?=a)`, `(?!a)`, `(?<=a)`, `(?<!a)`
+- Independent groups: `(?>a)`
+- Named capture groups: `(?<n>a)`
 - Empty groups: `()`
+- Inline flags other than case-insensitive matching, such as `(?m)`, `(?s)`, or `(?x)`
+- Case-insensitive matching (`(?i)`) that applies to a letter-valued escape, such as `(?i)\x61`
+- Case-insensitive matching of `\p{Lower}` and `\p{Upper}` (and their `\P` counterparts) on Spark versions
+  below 4.0, to preserve pre-[JDK-8214245](https://bugs.openjdk.org/browse/JDK-8214245) behavior
 - Empty pattern: `""`
 
 Work is ongoing to increase the range of regular expressions that can run on the GPU.
@@ -554,13 +828,13 @@ GPU: WrappedArray([0], [19], [19], [19], [19], [19], [19], [19], [19], [19], [19
 ```
 
 To enable byte-range windowing on the GPU, set
-[`spark.rapids.sql.window.range.byte.enabled`](additional-functionality/advanced_configs.md#sql.window.range.byte.enabled) to true.
+[`spark.cudf.sql.window.range.byte.enabled`](additional-functionality/advanced_configs.md#sql.window.range.byte.enabled) to true.
 
 We also provide configurations for other integral range types:
 
-- [`spark.rapids.sql.window.range.short.enabled`](additional-functionality/advanced_configs.md#sql.window.range.short.enabled)
-- [`spark.rapids.sql.window.range.int.enabled`](additional-functionality/advanced_configs.md#sql.window.range.int.enabled)
-- [`spark.rapids.sql.window.range.long.enabled`](additional-functionality/advanced_configs.md#sql.window.range.long.enabled)
+- [`spark.cudf.sql.window.range.short.enabled`](additional-functionality/advanced_configs.md#sql.window.range.short.enabled)
+- [`spark.cudf.sql.window.range.int.enabled`](additional-functionality/advanced_configs.md#sql.window.range.int.enabled)
+- [`spark.cudf.sql.window.range.long.enabled`](additional-functionality/advanced_configs.md#sql.window.range.long.enabled)
 
 The reason why we default the configurations to false for byte/short and to true for int/long is that
 we think the most real-world queries are based on int or long.
@@ -597,6 +871,24 @@ on the GPU without requiring any additional settings.
 - `MM-dd-yyyy`
 - `MMyyyy`
 
+With `CORRECTED`, timestamp parsing also supports `yyyy-MM-dd` followed by a space or
+the quoted literal `'T'`, then `HH:mm:ss`, optionally followed by `.SSS` and an offset
+pattern `X`, `XX`, or `XXX`. For example, `yyyy-MM-dd HH:mm:ss.SSS` and
+`yyyy-MM-dd'T'HH:mm:ss.SSSXXX` run on the GPU without enabling incompatible formats.
+`SSS` accepts one to three fractional digits. `X` accepts `+08` or `+0830`, `XX`
+requires `+0830`, and `XXX` requires `+08:30`; all three also accept `Z` for UTC.
+`T` and `Z` are case-insensitive when parsing. On JDK 8, `XX` and `XXX` also accept
+optional offset seconds and an empty fractional part before an offset, matching Spark
+on that JDK.
+An explicit offset takes precedence over the session timezone. These additional
+parsing formats fall back to CPU under `LEGACY` and `EXCEPTION`, including when
+incompatible formats are enabled.
+
+Under `CORRECTED` and `EXCEPTION`, `date_format` and `from_unixtime` also support
+`yyyy-MM-dd HH:mm:ss.SSS`, `yyyy-MM-dd'T'HH:mm:ss`, and
+`yyyy-MM-dd'T'HH:mm:ss.SSS` without enabling incompatible formats. Formatting
+with `X`, `XX`, or `XXX` still falls back to CPU.
+
 Valid Spark date/time formats that do not appear in the list above may also be supported but have not been
 extensively tested and may produce different results compared to the CPU. Known issues include:
 
@@ -604,10 +896,11 @@ extensively tested and may produce different results compared to the CPU. Known 
   values on GPU where Spark would treat the data as invalid and return null
 
 To attempt to use other formats on the GPU, set
-[`spark.rapids.sql.incompatibleDateFormats.enabled`](additional-functionality/advanced_configs.md#sql.incompatibleDateFormats.enabled)
+[`spark.cudf.sql.incompatibleDateFormats.enabled`](additional-functionality/advanced_configs.md#sql.incompatibleDateFormats.enabled)
 to `true`.
 
-Formats that contain any of the following characters are unsupported and will fall back to CPU:
+Except for the additional `CORRECTED` timestamp patterns above, formats containing any
+of the following characters are unsupported and will fall back to CPU:
 
 ```
 'k', 'K','z', 'V', 'c', 'F', 'W', 'Q', 'q', 'G', 'A', 'n', 'N',
@@ -620,13 +913,13 @@ Formats that contain any of the following words are unsupported and will fall ba
 "u", "uu", "uuu", "uuuu", "uuuuu", "uuuuuu", "uuuuuuu", "uuuuuuuu", "uuuuuuuuu", "uuuuuuuuuu",
 "y", "yy", yyy", "yyyyy", "yyyyyy", "yyyyyyy", "yyyyyyyy", "yyyyyyyyy", "yyyyyyyyyy",
 "D", "DD", "DDD", "s", "m", "H", "h", "M", "MMM", "MMMM", "MMMMM", "L", "LLL", "LLLL", "LLLLL",
-"d", "S", "SS", "SSS", "SSSS", "SSSSS", "SSSSSSSSS", "SSSSSSS", "SSSSSSSS"
+"d", "S", "SS", "SSSS", "SSSSS", "SSSSSSSSS", "SSSSSSS", "SSSSSSSS"
 ```
 
 ### LEGACY timeParserPolicy
 
 With timeParserPolicy set to `LEGACY` and
-[`spark.rapids.sql.incompatibleDateFormats.enabled`](additional-functionality/advanced_configs.md#sql.incompatibleDateFormats.enabled)
+[`spark.cudf.sql.incompatibleDateFormats.enabled`](additional-functionality/advanced_configs.md#sql.incompatibleDateFormats.enabled)
 set to `true`, and `spark.sql.ansi.enabled` set to `false`, the following formats are supported but not
 guaranteed to produce the same results as the CPU:
 
@@ -656,6 +949,11 @@ LEGACY timeParserPolicy support has the following limitations when running on th
 
 When formatting dates and timestamps as strings using functions such as `from_unixtime`, only a
 subset of valid format strings are supported on the GPU.
+
+With timeParserPolicy set to `LEGACY`, `date_format` and `from_unixtime` additionally support
+`yyyy-MM-dd HH:mm:ss.SSS` when
+[`spark.cudf.sql.incompatibleDateFormats.enabled`](additional-functionality/advanced_configs.md#sql.incompatibleDateFormats.enabled)
+is set to `true`. Parsing strings with this format remains unsupported in `LEGACY` mode.
 
 Formats that contain any of the following characters are unsupported and will fall back to CPU:
 
@@ -691,7 +989,7 @@ leads to restrictions:
 * The results produced by GPU slightly differ from the default results of Spark.
 
 This configuration is enabled by default. To disable this operation on the GPU set
-[`spark.rapids.sql.castFloatToDecimal.enabled`](additional-functionality/advanced_configs.md#sql.castFloatToDecimal.enabled) to `false`
+[`spark.cudf.sql.castFloatToDecimal.enabled`](additional-functionality/advanced_configs.md#sql.castFloatToDecimal.enabled) to `false`
 
 ### Float to Integral Types
 
@@ -702,19 +1000,19 @@ starting with 3.1.0 these are now integral types such as `Int.MaxValue` so this 
 affected the valid range of values and now differs slightly from the behavior on GPU in some cases.
 
 This configuration is enabled by default. To disable this operation on the GPU set
-[`spark.rapids.sql.castFloatToIntegralTypes.enabled`](additional-functionality/advanced_configs.md#sql.castFloatToIntegralTypes.enabled)
+[`spark.cudf.sql.castFloatToIntegralTypes.enabled`](additional-functionality/advanced_configs.md#sql.castFloatToIntegralTypes.enabled)
 to `false`.
 
 ### Float to String
 
-The Rapids Accelerator for Apache Spark uses uses a method based on [ryu](https://github.com/ulfjack/ryu) when converting floating point data type to string. As a result the computed string can differ from the output of Spark in some cases: sometimes the output is shorter (which is arguably more accurate) and sometimes the output may differ in the precise digits output.
+The cuDF plugin uses a method based on [ryu](https://github.com/ulfjack/ryu) when converting floating point data type to string. As a result the computed string can differ from the output of Spark in some cases: sometimes the output is shorter (which is arguably more accurate) and sometimes the output may differ in the precise digits output.
 
 This configuration is enabled by default. To disable this operation on the GPU set
-[`spark.rapids.sql.castFloatToString.enabled`](additional-functionality/advanced_configs.md#sql.castFloatToString.enabled) to `false`.
+[`spark.cudf.sql.castFloatToString.enabled`](additional-functionality/advanced_configs.md#sql.castFloatToString.enabled) to `false`.
 
 The `format_number` function also uses [ryu](https://github.com/ulfjack/ryu) as the solution when formatting floating-point data types to 
 strings, so results may differ from Spark in the same way. To disable this on the GPU, set 
-[`spark.rapids.sql.formatNumberFloat.enabled`](additional-functionality/advanced_configs.md#sql.formatNumberFloat.enabled) to `false`.
+[`spark.cudf.sql.formatNumberFloat.enabled`](additional-functionality/advanced_configs.md#sql.formatNumberFloat.enabled) to `false`.
 
 ### String to Float
 
@@ -732,7 +1030,21 @@ truncates the values directly.
 Also, the GPU does not support casting from strings containing hex values to floating-point types.
 
 This configuration is enabled by default. To disable this operation on the GPU set
-[`spark.rapids.sql.castStringToFloat.enabled`](additional-functionality/advanced_configs.md#sql.castStringToFloat.enabled) to `false`.
+[`spark.cudf.sql.castStringToFloat.enabled`](additional-functionality/advanced_configs.md#sql.castStringToFloat.enabled) to `false`.
+
+### Hexadecimal to Binary
+
+The GPU supports `unhex` for string input. It returns binary data, treats an odd number of hex
+digits as if a leading zero were present, and returns null for invalid input. The permissive
+hexadecimal form of `to_binary` in Spark 3.3 is also supported. Error-raising hexadecimal
+`to_binary` in Spark 3.4 and later falls back to the CPU.
+`try_to_binary(..., 'hex')` also falls back to the CPU on Spark 3.4 and later.
+
+Spark 3.3.0 and 3.3.1 decode an odd number of hex digits incorrectly on the CPU
+([SPARK-40924](https://issues.apache.org/jira/browse/SPARK-40924)). This also affects Databricks
+Runtime 17.3. For example, `unhex('ABC')` returns `0xBC00` instead of
+`0x0ABC`. The GPU returns the corrected result for every Spark version, so results for
+odd-length input differ from the CPU on those runtimes.
 
 ### String to Date
 
@@ -755,24 +1067,24 @@ The following formats/patterns are supported on the GPU. Timezone of UTC is assu
 
 ### Constant Folding
 
-ConstantFolding is an operator optimization rule in Catalyst that replaces expressions that can
-be statically evaluated with their equivalent literal values. The RAPIDS Accelerator relies
-on constant folding and parts of the query will not be accelerated if
+ConstantFolding is an operator optimization rule in Catalyst that replaces expressions that can be
+statically evaluated with their equivalent literal values. The cuDF plugin relies on constant folding
+and parts of the query will not be accelerated if
 `org.apache.spark.sql.catalyst.optimizer.ConstantFolding` is excluded as a rule.
 
 ### long/double to Timestamp
 Spark 330+ has an issue when casting a big enough long/double as timestamp, refer to https://issues.apache.org/jira/browse/SPARK-39209.
-Spark 330+ throws errors while the RAPIDS Accelerator can handle correctly when casting a big enough long/double as timestamp.
+Spark 330+ throws errors while the cuDF plugin can handle correctly when casting a big enough long/double as timestamp.
 
 ## JSON string handling
 The 0.5 release introduces the `get_json_object` operation.  The JSON specification only allows
 double quotes around strings in JSON data, whereas Spark allows single quotes around strings in JSON
-data.  The RAPIDS Spark `get_json_object` operation on the GPU will return `None` in PySpark or
+data.  The cuDF plugin `get_json_object` operation on the GPU will return `None` in PySpark or
 `Null` in Scala when trying to match a string surrounded by single quotes.  This behavior will be
 updated in a future release to more closely match Spark.
 
 If the JSON has a single quote `'` in the path, the GPU query may fail with `ai.rapids.cudf.CudfException`.
-More examples are in [issue-12483](https://github.com/rapidsai/cudf/issues/12483).
+More examples are in [issue-12483](https://github.com/NVIDIA/cudf/issues/12483).
 
 ## Approximate Percentile
 
@@ -780,7 +1092,7 @@ The GPU implementation of `approximate_percentile` uses
 [t-Digests](https://arxiv.org/abs/1902.04023) which have high accuracy, particularly near the tails of a
 distribution. The results are not bit-for-bit identical with the Apache Spark implementation of
 `approximate_percentile`. This feature is enabled by default and can be disabled by setting
-`spark.rapids.sql.expression.ApproximatePercentile=false`.
+`spark.cudf.sql.expression.ApproximatePercentile=false`.
 
 ## Conditionals and operations with side effects (ANSI mode)
 
@@ -793,9 +1105,9 @@ throw exceptions, like for the `Add` expression if an overflow happens. This is 
 UDFs, because by their nature they are user defined and can have side effects like throwing
 exceptions.
 
-Currently, the RAPIDS Accelerator
-[assumes that there are no side effects](https://github.com/NVIDIA/spark-rapids/issues/3849).
-This can result it situations, specifically in ANSI mode, where the RAPIDS Accelerator will
+Currently, the cuDF plugin
+[assumes that there are no side effects](https://github.com/NVIDIA/cudf-spark/issues/3849).
+This can result it situations, specifically in ANSI mode, where the cuDF plugin will
 always throw an exception, but Spark on the CPU will not.  For example:
 
 ```scala
@@ -818,7 +1130,7 @@ If the above example is run on the CPU you will get a result like.
 ```
 
 But if it is run on the GPU an overflow exception is thrown. As was explained before this
-is because the RAPIDS Accelerator will evaluate both `val + 1` and `null` regardless of
+is because the cuDF plugin will evaluate both `val + 1` and `null` regardless of
 the result of the condition. In some cases you can work around this. The above example
 could be re-written so the `if` happens before the `Add` operation.
 

@@ -1,4 +1,4 @@
-# Copyright (c) 2020-2024, NVIDIA CORPORATION.
+# Copyright (c) 2020-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -82,7 +82,7 @@ class ClusterUtils(object):
             print(clusterid + " state:" + current_state, file=printLoc)
             if current_state in ['RUNNING']:
                 break
-            if current_state in ['INTERNAL_ERROR', 'SKIPPED', 'TERMINATED'] or p >= 60:
+            if current_state in ['INTERNAL_ERROR', 'SKIPPED', 'TERMINATED'] or p >= 150:
                 if p >= retries:
                    print("Waited %d times already, stopping" % p)
                 # Output the cluster ID to stdout so a calling script can get it easily
@@ -105,7 +105,7 @@ class ClusterUtils(object):
     @staticmethod
     def terminate_cluster(workspace, clusterid, token, printLoc=sys.stdout):
         jsonout = ClusterUtils.cluster_state(workspace, clusterid, token, printLoc=printLoc)
-        if not ClusterUtils.is_cluster_unning(jsonout):
+        if not ClusterUtils.is_cluster_running(jsonout):
             print("Cluster is not running", file=printLoc)
             sys.exit(1)
 
@@ -143,9 +143,18 @@ class ClusterUtils(object):
     def get_master_addr_from_json(jsonout):
         master_addr = None
         if ClusterUtils.is_cluster_running(jsonout):
-            driver = jsonout['driver']
-            master_addr = driver["public_dns"]
+            driver = jsonout.get('driver') or {}
+            master_addr = driver.get("public_dns") or driver.get("private_ip")
         return master_addr
+
+
+    @staticmethod
+    def get_ssh_options(private_key_file):
+        options = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                   "-i", private_key_file]
+        config = os.environ.get("DATABRICKS_SSH_CONFIG")
+        # A per-attempt config supplies the target port and optional jump host.
+        return options + (["-F", config] if config else ["-p", "2200"])
 
 
     @staticmethod

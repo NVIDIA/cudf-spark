@@ -26,16 +26,13 @@ import ai.rapids.cudf.{DeviceMemoryBuffer, HostMemoryBuffer, JCudfSerialization,
   MemoryBuffer, NvtxColor, NvtxRange}
 import ai.rapids.cudf.JCudfSerialization.HostConcatResult
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.FileUtils.createTempFile
 import com.nvidia.spark.rapids.GpuMetric.{ASYNC_READ_TIME, SYNC_READ_TIME}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitTargetSizeInHalfGpu, withRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.io.async.{ThrottlingExecutor, TrafficController}
-import com.nvidia.spark.rapids.jni.kudo.{DumpOption, KudoGpuSerializer,
-  KudoHostMergeResultWrapper, KudoSerializer, MergeOptions}
+import com.nvidia.spark.rapids.jni.kudo.{KudoGpuSerializer, KudoHostMergeResultWrapper, KudoSerializer}
 import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
-import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
@@ -110,8 +107,7 @@ case class GpuShuffleCoalesceExec(child: SparkPlan, targetBatchByteSize: Long)
 
 /** A case class to pack some options. */
 case class CoalesceReadOption private(
-    kudoEnabled: Boolean, kudoMode: RapidsConf.ShuffleKudoMode.Value, kudoDebugMode: DumpOption,
-    kudoDebugDumpPrefix: Option[String], useAsync: Boolean)
+    kudoEnabled: Boolean, kudoMode: RapidsConf.ShuffleKudoMode.Value, useAsync: Boolean)
 
 object CoalesceReadOption extends Logging {
 
@@ -127,35 +123,28 @@ object CoalesceReadOption extends Logging {
   }
 
   def apply(conf: SQLConf): CoalesceReadOption = {
-    val dumpOption = RapidsConf.SHUFFLE_KUDO_SERIALIZER_DEBUG_MODE.get(conf) match {
-      case "NEVER" => DumpOption.Never
-      case "ALWAYS" => DumpOption.Always
-      case "ONFAILURE" => DumpOption.OnFailure
-    }
     val kudoEnabled = RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.get(conf)
     val kudoMode = RapidsConf.ShuffleKudoMode.withName(RapidsConf.SHUFFLE_KUDO_READ_MODE.get(conf))
     val useAsync = RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.get(conf)
 
     val finalUseAsync = resolveUseAsync(kudoMode, useAsync)
 
-    CoalesceReadOption(kudoEnabled, kudoMode, dumpOption,
-      RapidsConf.SHUFFLE_KUDO_SERIALIZER_DEBUG_DUMP_PREFIX.get(conf), finalUseAsync)
+    CoalesceReadOption(kudoEnabled, kudoMode, finalUseAsync)
   }
 
   def apply(conf: RapidsConf): CoalesceReadOption = {
     val finalUseAsync = resolveUseAsync(conf.shuffleKudoReadMode, conf.shuffleAsyncReadEnabled)
-    CoalesceReadOption(conf.shuffleKudoSerializerEnabled, conf.shuffleKudoReadMode,
-      conf.shuffleKudoSerializerDebugMode, conf.shuffleKudoSerializerDebugDumpPrefix, finalUseAsync)
+    CoalesceReadOption(conf.shuffleKudoSerializerEnabled, conf.shuffleKudoReadMode, finalUseAsync)
   }
 }
 
 object GpuShuffleCoalesceUtils {
   /**
    * Creates a split policy that divides a sequence of tables based on target byte size.
-   * Uses splitTargetSizeInHalfGpu to split the target size, then splits the tables
-   * sequence to match the new target size based on byte size. If it is unable to find
-   * a split, e.g. if the targetSize is larger than the full data size, it instead splits
-   * the sequence in half by number of elements.
+   * splitTargetSizeInHalfGpu uses dataSize/2 when dataSize is known and smaller than
+   * targetSize/2, ensuring the byte-size loop always finds a valid split point for 2+
+   * tables. Throws GpuSplitAndRetryOOM if the sequence cannot be split further (single
+   * table, or newTarget < minSize).
    */
   def createSplitPolicyByTargetSize[T <: AutoCloseable](
       tableOperator: SerializedTableOperator[T, _],
@@ -163,56 +152,37 @@ object GpuShuffleCoalesceUtils {
       Seq[CloseableTableSeqWithTargetSize[T]] = {
     (wrapper: CloseableTableSeqWithTargetSize[T]) => {
       val tables = wrapper
-      if (tables.isEmpty) {
+      if (tables.length <= 1) {
         throw new com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM(
-          s"GPU OutOfMemory: empty table sequence cannot be split!")
+          s"GPU OutOfMemory: a sequence of ${tables.length} tables cannot be split!")
       }
 
-      // Don't close the wrapper here - withRetry will handle closing it.
-      // The split sequences need to reference the same table objects.
-      // First split the target size
-      val splitTargetSizes = splitTargetSizeInHalfGpu(wrapper.targetSize)
-      if (splitTargetSizes.isEmpty) {
-        throw new com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM(
-          s"GPU OutOfMemory: target size ${wrapper.targetSize.targetSize} " +
-              s"cannot be split further!")
-      }
-      val newTargetSize = splitTargetSizes.head
+      val newTargetSize = splitTargetSizeInHalfGpu(wrapper.targetSize).head
       val targetByteSize = newTargetSize.targetSize
 
-      // Split tables based on byte size to match the new target
       var currentSize = 0L
       var splitIndex = 0
-      var foundSplit = false
-
-      for (i <- tables.indices if !foundSplit) {
+      var firstHalfSize = 0L
+      for (i <- tables.indices) {
         val tableSize = tableOperator.getDataLen(tables(i))
         if (currentSize + tableSize > targetByteSize && i > 0) {
           splitIndex = i
-          foundSplit = true
+          firstHalfSize = currentSize
+          currentSize = Long.MaxValue  // stop iterating
         } else {
           currentSize += tableSize
         }
       }
 
-      if (!foundSplit) {
-        // If we can't split, check if we have at least 2 tables to split by count
-        if (tables.length <= 1) {
-          throw new com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM(
-            s"GPU OutOfMemory: a sequence of ${tables.length} tables cannot be split!")
-        }
-        splitIndex = tables.length / 2
-      }
-
       val firstHalfTables = tables.take(splitIndex)
       val secondHalfTables = tables.drop(splitIndex)
+      val secondHalfSize = newTargetSize.dataSize - firstHalfSize
 
-      // Don't close the wrapper here - treat this as a logical split only.
-      // withRetry will handle closing the wrapper and the split sequences
-      // appropriately when each split sequence is processed.
       Seq(
-        CloseableTableSeqWithTargetSize(firstHalfTables, newTargetSize),
-        CloseableTableSeqWithTargetSize(secondHalfTables, newTargetSize)
+        CloseableTableSeqWithTargetSize(firstHalfTables,
+          AutoCloseableTargetSize(targetByteSize, newTargetSize.minSize, firstHalfSize)),
+        CloseableTableSeqWithTargetSize(secondHalfTables,
+          AutoCloseableTargetSize(targetByteSize, newTargetSize.minSize, secondHalfSize))
       )
     }
   }
@@ -365,11 +335,10 @@ case class RowCountOnlyMergeResult(rowCount: Int) extends CoalescedHostResult {
 
   override def getDataSize: Long = 0
 
-  override def close(): Unit = {}
+  override def close(): Unit = { /* Holds only a row count; no buffers to close */ }
 }
 
-class KudoTableOperator(kudo: Option[KudoSerializer], readOption: CoalesceReadOption,
-    taskIdentifier: String)
+class KudoTableOperator(kudo: Option[KudoSerializer])
   extends SerializedTableOperator[KudoSerializedTableColumn, CoalescedHostResult] {
   require(kudo != null, "kudo serializer should not be null")
 
@@ -381,18 +350,6 @@ class KudoTableOperator(kudo: Option[KudoSerializer], readOption: CoalesceReadOp
     column.spillableKudoTable.header
     .getNumRows
 
-  private def buildMergeOptions(): MergeOptions = {
-    val dumpOption = readOption.kudoDebugMode
-    val dumpPrefix = readOption.kudoDebugDumpPrefix
-    if (dumpOption != DumpOption.Never && dumpPrefix.isDefined) {
-      val updatedPrefix = s"${dumpPrefix.get}_${taskIdentifier}"
-      lazy val (out, path) = createTempFile(new Configuration(), updatedPrefix, ".bin")
-      new MergeOptions(dumpOption, () => out, path.toString)
-    } else {
-      new MergeOptions(dumpOption, null, null)
-    }
-  }
-
   override def concat(columns: Array[KudoSerializedTableColumn]): CoalescedHostResult = {
     require(columns.nonEmpty, "no tables to be concatenated")
     val numCols = columns.head.spillableKudoTable.header.getNumColumns
@@ -402,7 +359,7 @@ class KudoTableOperator(kudo: Option[KudoSerializer], readOption: CoalesceReadOp
     } else {
       // "lock" all input tables in memory before merge
       withResource(columns.safeMap(_.spillableKudoTable.makeKudoTable)) { kudoTables =>
-        val result = kudo.get.mergeOnHost(kudoTables, buildMergeOptions())
+        val result = kudo.get.mergeOnHost(kudoTables)
         KudoHostMergeResultWrapper(result)
       }
     }
@@ -428,35 +385,41 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
       val totalRowsNum = columns.map(getNumRows).sum
       new ColumnarBatch(Array.empty, totalRowsNum)
     } else {
-      withResource(columns.safeMap(_.spillableKudoTable.makeKudoTable)) { kudoTables =>
-        val dataBufSize = kudoTables.map { table =>
-          table.getHeader.getTotalDataLen + table.getHeader.getSerializedSize
-        }.sum
-        val offsetsBufSize = 8 * (kudoTables.length + 1)
-        withResource(KudoBuffers(HostMemoryBuffer.allocate(dataBufSize),
-          HostMemoryBuffer.allocate(offsetsBufSize))) { case KudoBuffers(dataHost, offsetsHost) =>
-          var currentOffset = 0
-          kudoTables.zipWithIndex.foreach { case (table, i) =>
-            offsetsHost.setLong(i * 8L, currentOffset)
-            table.getHeader.writeTo(dataHost, currentOffset)
-            currentOffset += table.getHeader.getSerializedSize
-            dataHost.copyFromHostBuffer(currentOffset, table.getBuffer, 0,
-              table.getBuffer.getLength)
+      // Each spilled table is copied straight into the staging buffer rather
+      // than being materialized into a host buffer of its own first. That is
+      // one host allocation per batch instead of one per table, and every
+      // pinned allocation serializes on a single lock.
+      val spillables = columns.map(_.spillableKudoTable)
+      val dataBufSize = spillables.foldLeft(0L) { (acc, skt) =>
+        acc + skt.header.getTotalDataLen + skt.header.getSerializedSize
+      }
+      val offsetsBufSize = 8L * (spillables.length + 1)
+      val dataHostBuf = HostMemoryBuffer.allocate(dataBufSize)
+      val hostBuffers = closeOnExcept(dataHostBuf) { _ =>
+        KudoBuffers(dataHostBuf, HostMemoryBuffer.allocate(offsetsBufSize))
+      }
+      withResource(hostBuffers) { case KudoBuffers(dataHost, offsetsHost) =>
+        var currentOffset = 0L
+        spillables.zipWithIndex.foreach { case (skt, i) =>
+          offsetsHost.setLong(i * 8L, currentOffset)
+          skt.header.writeTo(dataHost, currentOffset)
+          currentOffset += skt.header.getSerializedSize
+          skt.materializeInto(dataHost, currentOffset)
+          currentOffset += skt.header.getTotalDataLen
+        }
+        offsetsHost.setLong(spillables.length * 8L, currentOffset)
+        val dataDevBuf = DeviceMemoryBuffer.allocate(dataHost.getLength)
+        val devBuffers = closeOnExcept(dataDevBuf) { _ =>
+          KudoBuffers(dataDevBuf, DeviceMemoryBuffer.allocate(offsetsHost.getLength))
+        }
+        withResource(devBuffers) { case KudoBuffers(dataDev, offsetsDev) =>
+          dataDev.copyFromHostBuffer(dataHost)
+          offsetsDev.copyFromHostBuffer(offsetsHost)
 
-            currentOffset += table.getHeader.getTotalDataLen
-          }
-          offsetsHost.setLong(kudoTables.length * 8L, currentOffset)
-          withResource(KudoBuffers(DeviceMemoryBuffer.allocate(dataHost.getLength),
-            DeviceMemoryBuffer.allocate(offsetsHost.getLength))) {
-              case KudoBuffers(dataDev, offsetsDev) =>
-            dataDev.copyFromHostBuffer(dataHost)
-            offsetsDev.copyFromHostBuffer(offsetsHost)
-
-            val schema = GpuColumnVector.from(dataTypes)
-            withResource(KudoGpuSerializer.assembleFromDeviceRaw(
-                schema, dataDev, offsetsDev)) { table =>
-              GpuColumnVector.from(table, dataTypes)
-            }
+          val schema = GpuColumnVector.from(dataTypes)
+          withResource(KudoGpuSerializer.assembleFromDeviceRaw(
+              schema, dataDev, offsetsDev)) { table =>
+            GpuColumnVector.from(table, dataTypes)
           }
         }
       }
@@ -481,6 +444,12 @@ case class CloseableTableSeqWithTargetSize[T <: AutoCloseable](
   override def length: Int = tables.length
   override def iterator: Iterator[T] = tables.iterator
   override def apply(idx: Int): T = tables.apply(idx)
+
+  // Keep retry-OOM reporting bounded. SeqLike.toString would stringify every table.
+  override def toString: String = {
+    s"CloseableTableSeqWithTargetSize(numTables=$length, " +
+      s"targetSize=${targetSize.targetSize}, minSize=${targetSize.minSize})"
+  }
 }
 
 
@@ -555,8 +524,9 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
       val tablesSeq = tables.toSeq
       splitPolicy match {
         case Some(policy) =>
-          // Create AutoCloseableTargetSize with targetBatchByteSize and minSplitSize
-          val targetSizeWrapper = AutoCloseableTargetSize(targetBatchByteSize, minSplitSizeForRetry)
+          val dataSize = tablesSeq.map(tableOperator.getDataLen).sum
+          val targetSizeWrapper = AutoCloseableTargetSize(targetBatchByteSize,
+            minSplitSizeForRetry, dataSize)
           val wrapper = CloseableTableSeqWithTargetSize(tablesSeq, targetSizeWrapper)
           val wrapperIter = Iterator(wrapper)
           inputIter = Some(wrapperIter)
@@ -832,19 +802,13 @@ class KudoHostShuffleCoalesceIterator(
     targetBatchSize, concatTimeMetric, inputBatchesMetric, inputRowsMetric,
     readThrottlingMetric, readOption.useAsync, minSplitSize) {
 
-  // Capture TaskContext info during RDD execution when it's available
-  private val taskIdentifier = Option(TaskContext.get()) match {
-    case Some(tc) => s"stage_${tc.stageId()}_task_${tc.taskAttemptId()}"
-    case None => java.util.UUID.randomUUID().toString
-  }
-
   override protected val tableOperator = {
     val kudoSer = if (dataTypes.nonEmpty) {
       Some(new KudoSerializer(GpuColumnVector.from(dataTypes)))
     } else {
       None
     }
-    new KudoTableOperator(kudoSer, readOption, taskIdentifier)
+    new KudoTableOperator(kudoSer)
   }
 
   // Create the byte-size-based split policy after tableOperator is initialized
@@ -905,7 +869,7 @@ abstract class GpuMetricIteratorBase[T](
     val inputBatch = GpuMetric.ns(readTimeMetric, opTimeMetric) {
       iter.next()
     }
-    GpuMetric.ns(opTimeMetric) {
+    opTimeMetric.ns {
       NvtxRegistry.SHUFFLE_CONCAT_LOAD_BATCH {
         val batch = convertToOutputBatch(inputBatch)
         outputBatchesMetric += 1

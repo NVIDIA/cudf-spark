@@ -19,11 +19,14 @@ package com.nvidia.spark.rapids.iceberg.data
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
+import ai.rapids.cudf.{ColumnVector => CudfColumnVector}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric.{JOIN_TIME, OP_TIME_LEGACY}
+import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.fileio.iceberg.{IcebergFileIO, IcebergInputFile}
-import com.nvidia.spark.rapids.iceberg.data.GpuDeleteFilter2._
+import com.nvidia.spark.rapids.iceberg.ShimUtils
+import com.nvidia.spark.rapids.iceberg.data.GpuDeleteFileInfo._
 import com.nvidia.spark.rapids.iceberg.fieldIndex
 import com.nvidia.spark.rapids.iceberg.parquet.GpuIcebergParquetReaderConf
 import org.apache.iceberg.{DeleteFile, FileContent, MetadataColumns, Schema}
@@ -33,10 +36,108 @@ import org.apache.iceberg.types.Types.NestedField
 import org.apache.iceberg.types.TypeUtil.getProjectedIds
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.expressions.ExprId
-import org.apache.spark.sql.rapids.execution.{HashedExistenceJoinIterator, JoinMetrics}
-import org.apache.spark.sql.types.{BooleanType, DataType}
+import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId}
+import org.apache.spark.sql.rapids.execution.HashedExistenceJoinIterator
+import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, FloatType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+
+/** Delete files split by the phase that applies them. */
+case class GpuDeleteFileInfo(
+    deletionVector: Option[DeleteFile],
+    postReadDeletes: Seq[DeleteFile])
+
+object GpuDeleteFileInfo {
+  /**
+   * Iceberg scan planning produces one of two valid combinations for a data file:
+   *  - no deletion vector, with optional position and equality deletes; or
+   *  - one deletion vector, no position deletes, and optional equality deletes.
+   *
+   * The precedence below also avoids applying legacy position deletes twice if a task ever
+   * contains both representations.
+   */
+  def apply(deletes: Seq[DeleteFile]): GpuDeleteFileInfo = {
+    val equalityDeletes = new ArrayBuffer[DeleteFile]
+    val positionDeletes = new ArrayBuffer[DeleteFile]
+    var deletionVector: Option[DeleteFile] = None
+
+    deletes.foreach { delete =>
+      delete.content() match {
+        case FileContent.EQUALITY_DELETES => equalityDeletes += delete
+        case FileContent.POSITION_DELETES if ShimUtils.isDeletionVector(delete) =>
+          deletionVector = Some(delete)
+        case FileContent.POSITION_DELETES => positionDeletes += delete
+        case content =>
+          throw new UnsupportedOperationException(s"Unsupported delete content: $content")
+      }
+    }
+
+    val effectivePositionDeletes = if (deletionVector.isDefined) Seq.empty else positionDeletes
+    new GpuDeleteFileInfo(deletionVector, equalityDeletes.toSeq ++ effectivePositionDeletes)
+  }
+
+  private[iceberg] val DELETE_EXTRA_METADATA_COLUMNS: Seq[NestedField] = Seq(
+    MetadataColumns.FILE_PATH,
+    MetadataColumns.ROW_POSITION)
+
+  private[iceberg] val DELETE_EXTRA_METADATA_COLUMN_IDS: Set[Int] =
+    DELETE_EXTRA_METADATA_COLUMNS
+      .map(_.fieldId())
+      .toSet
+
+  private[iceberg] val POS_DELETE_SCHEMA: Schema = new Schema(
+    MetadataColumns.DELETE_FILE_PATH,
+    MetadataColumns.DELETE_FILE_POS)
+
+
+  private[iceberg] def mergeColumn(
+      batch: ColumnarBatch, srcColIdx: Int, destColIdx: Int)
+    (mergeOp: (GpuColumnVector, GpuColumnVector) => GpuColumnVector): ColumnarBatch = {
+    require(srcColIdx >= 0 && srcColIdx < batch.numCols(),
+      s"Invalid src column index: $srcColIdx, numCols: ${batch.numCols()}")
+    require(destColIdx >= 0 && destColIdx < batch.numCols(),
+      s"Invalid dest column index: $destColIdx, numCols: ${batch.numCols()}")
+    require(srcColIdx != destColIdx, "srcColIdx and destColIdx should be different")
+
+    val srcVec = batch.column(srcColIdx).asInstanceOf[GpuColumnVector]
+    val destVec = batch.column(destColIdx).asInstanceOf[GpuColumnVector]
+
+    withResource(batch) { _ =>
+      closeOnExcept(mergeOp(srcVec, destVec)) { mergeVec =>
+        val newColumns = new Array[ColumnVector](batch.numCols() - 1)
+        for (i <- 0 until batch.numCols() - 1) {
+          if (i == destColIdx) {
+            newColumns(i) = mergeVec
+          } else {
+            newColumns(i) = batch.column(i).asInstanceOf[GpuColumnVector].incRefCount()
+          }
+        }
+        new ColumnarBatch(newColumns, batch.numRows())
+      }
+    }
+  }
+
+  private[iceberg] def filterAndDrop(batch: ColumnarBatch,
+      isDeletedColIdx: Int,
+      outputDataType: Array[DataType],
+      dropMask: Array[Boolean] = Array.empty): ColumnarBatch = {
+    val filtered = withResource(batch) { _ =>
+      withResource(GpuColumnVector.from(batch)) { table =>
+        withResource(table.getColumn(isDeletedColIdx).not()) { maskCv =>
+          table.filter(maskCv)
+        }
+      }
+    }
+    withResource(filtered) { _ =>
+      if (dropMask.nonEmpty) {
+        withResource(GpuColumnVector.from(filtered, outputDataType)) { newBatch =>
+          GpuColumnVector.dropColumns(newBatch, dropMask)
+        }
+      } else {
+        GpuColumnVector.from(filtered, outputDataType)
+      }
+    }
+  }
+}
 
 class GpuDeleteFilter(
     private val rapidsFileIO: IcebergFileIO,
@@ -286,30 +387,50 @@ class GpuDeleteFilter(
     val schema = eqDeleteSchema(eqIds)
     val sparkType = toSparkType(schema)
     val sparkTypes = sparkType.fields.map(_.dataType)
-    val buildSide = deleteLoader.loadDeletes(eqDeletes, schema, sparkTypes)
-    val buildKeys = eqIds
-      .indices
-      .map(idx => {
-        val field = sparkType.fields(idx)
-        GpuBoundReference(idx, field.dataType, field.nullable)(ExprId(eqIds(idx)), field.name)
-      })
-
-    val probeKeys = eqIds.zipWithIndex
-      .map {
-        case (id, index) =>
-          val field = sparkType.fields(index)
-          val inputIdx = requiredSchema.columns()
-            .asScala
-            .indexWhere(_.fieldId() == id)
-          GpuBoundReference(inputIdx, field.dataType, field.nullable)(ExprId(id), field.name)
+    val loaded = deleteLoader.loadDeletes(eqDeletes, schema, sparkTypes)
+    val buildSide = if (sparkTypes.exists(t => t == FloatType || t == DoubleType)) {
+      val spillable = withResource(loaded) { _ =>
+        closeOnExcept(loaded.releaseBatch()) { batch =>
+          SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+        }
       }
+      withRetryNoSplit(spillable) { attempt =>
+        withResource(attempt.getColumnarBatch()) { batch =>
+          withResource(GpuFloatingPointKeyUtils.encode(batch)) { encoded =>
+            LazySpillableColumnarBatch(encoded, "Encoded eq deletes")
+          }
+        }
+      }
+    } else {
+      loaded
+    }
+    closeOnExcept(buildSide) { _ =>
+      val buildKeys = eqIds
+        .indices
+        .map(idx => {
+          val field = sparkType.fields(idx)
+          GpuBoundReference(idx, buildSide.dataTypes(idx), field.nullable)(
+            ExprId(eqIds(idx)), field.name)
+        })
+
+      val probeKeys = eqIds.zipWithIndex
+        .map {
+          case (id, index) =>
+            val field = sparkType.fields(index)
+            val inputIdx = requiredSchema.columns()
+              .asScala
+              .indexWhere(_.fieldId() == id)
+            GpuIcebergEqualityKey(
+              GpuBoundReference(inputIdx, field.dataType, field.nullable)(ExprId(id), field.name))
+        }
 
 
-    DeleteFilterContext(buildSide,
-      buildKeys,
-      probeKeys,
-      parquetConf.metrics(OP_TIME_LEGACY),
-      parquetConf.metrics(JOIN_TIME))
+      DeleteFilterContext(buildSide,
+        buildKeys,
+        probeKeys,
+        parquetConf.metrics(OP_TIME_LEGACY),
+        parquetConf.metrics(JOIN_TIME))
+    }
   }
 
   private def eqDeleteSchema(eqIds: Seq[Int]): Schema = {
@@ -322,71 +443,26 @@ class GpuDeleteFilter(
   }
 
   override def close(): Unit = {
+    // Per-task build batches are owned and closed by HashedExistenceJoinIterator.
   }
 }
 
-object GpuDeleteFilter2 {
-  private[iceberg] val DELETE_EXTRA_METADATA_COLUMNS: Seq[NestedField] = Seq(
-    MetadataColumns.FILE_PATH,
-    MetadataColumns.ROW_POSITION)
+private object GpuIcebergEqualityKey {
+  def apply(child: GpuExpression): GpuExpression = child.dataType match {
+    case FloatType | DoubleType => GpuIcebergFloatEqualityKey(child)
+    case _ => child
+  }
+}
 
-  private[iceberg] val DELETE_EXTRA_METADATA_COLUMN_IDS: Set[Int] =
-    DELETE_EXTRA_METADATA_COLUMNS
-      .map(_.fieldId())
-      .toSet
-
-  private[iceberg] val POS_DELETE_SCHEMA: Schema = new Schema(
-    MetadataColumns.DELETE_FILE_PATH,
-    MetadataColumns.DELETE_FILE_POS)
-
-
-  private[iceberg] def mergeColumn(
-      batch: ColumnarBatch, srcColIdx: Int, destColIdx: Int)
-    (mergeOp: (GpuColumnVector, GpuColumnVector) => GpuColumnVector): ColumnarBatch = {
-    require(srcColIdx >= 0 && srcColIdx < batch.numCols(),
-      s"Invalid src column index: $srcColIdx, numCols: ${batch.numCols()}")
-    require(destColIdx >= 0 && destColIdx < batch.numCols(),
-      s"Invalid dest column index: $destColIdx, numCols: ${batch.numCols()}")
-    require(srcColIdx != destColIdx, "srcColIdx and destColIdx should be different")
-
-    val srcVec = batch.column(srcColIdx).asInstanceOf[GpuColumnVector]
-    val destVec = batch.column(destColIdx).asInstanceOf[GpuColumnVector]
-
-    withResource(batch) { _ =>
-      closeOnExcept(mergeOp(srcVec, destVec)) { mergeVec =>
-        val newColumns = new Array[ColumnVector](batch.numCols() - 1)
-        for (i <- 0 until batch.numCols() - 1) {
-          if (i == destColIdx) {
-            newColumns(i) = mergeVec
-          } else {
-            newColumns(i) = batch.column(i).asInstanceOf[GpuColumnVector].incRefCount()
-          }
-        }
-        new ColumnarBatch(newColumns, batch.numRows())
-      }
-    }
+/** Iceberg distinguishes signed zeros but treats all NaN representations as equal. */
+private case class GpuIcebergFloatEqualityKey(child: Expression) extends GpuUnaryExpression {
+  override def dataType: DataType = child.dataType match {
+    case FloatType => IntegerType
+    case DoubleType => LongType
   }
 
-  private[iceberg] def filterAndDrop(batch: ColumnarBatch,
-      isDeletedColIdx: Int,
-      outputDataType: Array[DataType],
-      dropMask: Array[Boolean] = Array.empty): ColumnarBatch = {
-    withResource(batch) { _ =>
-      withResource(GpuColumnVector.from(batch)) { table =>
-        withResource(table.getColumn(isDeletedColIdx).not()) { maskCv =>
-          withResource(table.filter(maskCv)) { newTable =>
-            if (dropMask.nonEmpty) {
-              withResource(GpuColumnVector.from(newTable, outputDataType)) { newBatch =>
-                GpuColumnVector.dropColumns(newBatch, dropMask)
-              }
-            } else {
-              GpuColumnVector.from(newTable, outputDataType)
-            }
-          }
-        }
-      }
-    }
-  }
+  override protected def doColumnar(input: GpuColumnVector): CudfColumnVector =
+    GpuFloatingPointKeyUtils.encodeFloat(input)
 }
 
 private case class DeleteFilterContext(
@@ -396,34 +472,22 @@ private case class DeleteFilterContext(
     opTime: GpuMetric,
     joinTime: GpuMetric) {
   def filter(input: Iterator[ColumnarBatch]): Iterator[ColumnarBatch] = {
-    val probeIter = input.map { cb =>
+    val probeSide = input.map { cb =>
       withResource(cb) {
         LazySpillableColumnarBatch(_, "Deletes probe")
       }
     }
 
-    // Create JoinMetrics with the available metrics, using NoopMetric for the rest
-    val metrics = JoinMetrics(
-      opTime = opTime,
-      joinTime = joinTime,
-      numDistinctJoins = NoopMetric,
-      numHashJoins = NoopMetric,
-      numSortMergeJoins = NoopMetric,
-      joinDistinctTime = NoopMetric,
-      joinHashTime = NoopMetric,
-      joinSortTime = NoopMetric,
-      joinKeyRemapTime = NoopMetric)
-
     // No condition, so buildSide doesn't affect anything, but GpuBuildRight matches
     // the join convention used in HashedExistenceJoinIterator (leftSemiHashJoinBuildRight)
     new HashedExistenceJoinIterator(buildBatch,
       buildKeys,
-      probeIter,
+      probeSide,
       probeKeys,
       None,
       GpuBuildRight,
       true,
-      metrics)
+      opTime,
+      joinTime)
   }
 }
-

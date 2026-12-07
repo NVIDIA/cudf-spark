@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -92,20 +92,31 @@ object GpuScalar extends Logging {
    * 'validateLiteralValue' in Spark.
    */
 
-  /** Converts a decimal, `dec` should not be null. */
-  private def convertDecimalTo(dec: Decimal, dt: DecimalType): Any = {
+  /** Normalizes a non-null `dec` to `dt`'s precision and scale without mutating `dec`. */
+  private[rapids] def normalizeDecimal(dec: Decimal, dt: DecimalType): Decimal = {
     if (dec.scale > dt.scale) {
       throw new IllegalArgumentException(s"Unexpected decimals rounding.")
     }
-    if (!dec.changePrecision(dt.precision, dt.scale)) {
-      throw new IllegalArgumentException(s"Cannot change precision to $dt for decimal: $dec")
-    }
-    if (DecimalType.is32BitDecimalType(dt)) {
-      dec.toUnscaledLong.toInt
-    } else if (DecimalType.is64BitDecimalType(dt)) {
-      dec.toUnscaledLong
+    if (dec.precision == dt.precision && dec.scale == dt.scale) {
+      dec
     } else {
-      dec.toBigDecimal.bigDecimal.unscaledValue()
+      val copy = dec.clone()
+      if (!copy.changePrecision(dt.precision, dt.scale)) {
+        throw new IllegalArgumentException(s"Cannot change precision to $dt for decimal: $dec")
+      }
+      copy
+    }
+  }
+
+  /** Converts a decimal, `dec` should not be null. */
+  private def convertDecimalTo(dec: Decimal, dt: DecimalType): Any = {
+    val normalized = normalizeDecimal(dec, dt)
+    if (DecimalType.is32BitDecimalType(dt)) {
+      normalized.toUnscaledLong.toInt
+    } else if (DecimalType.is64BitDecimalType(dt)) {
+      normalized.toUnscaledLong
+    } else {
+      normalized.toBigDecimal.bigDecimal.unscaledValue()
     }
   }
 
@@ -236,6 +247,10 @@ object GpuScalar extends Logging {
    */
   def from(v: Any, t: DataType): Scalar = t match {
     case nullType if v == null => nullType match {
+      // Typed nulls are required for null-column materialization. Non-null Variant literals are
+      // not registered for GPU execution and require Spark-4-specific VariantVal conversion.
+      case variantType if GpuColumnVector.isVariantType(variantType) =>
+        Scalar.structFromNull(GpuColumnVector.variantHostChildren(): _*)
       case ArrayType(elementType, _) =>
         Scalar.listFromNull(resolveElementType(elementType))
       case StructType(fields) =>
@@ -645,6 +660,8 @@ object GpuLiteral {
  */
 case class GpuLiteral (value: Any, dataType: DataType) extends GpuLeafExpression {
 
+  override def selfSupportsAstJit: Boolean = GpuAstJitExpression.isSupportedDataType(dataType)
+
   // Assume this came from Spark Literal and no need to call Literal.validateLiteralValue here.
 
   override def foldable: Boolean = true
@@ -735,6 +752,13 @@ case class GpuLiteral (value: Any, dataType: DataType) extends GpuLeafExpression
     GpuExpressionsUtils.resolveColumnVector(columnarEvalAny(batch), batch.numRows())
   }
 
+  override def selfConvertsToAst: Boolean = dataType match {
+    case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType |
+         StringType | TimestampType | DateType => true
+    case dt: DecimalType => dt.precision <= Decimal.MAX_LONG_DIGITS
+    case _ => false
+  }
+
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
     dataType match {
       case BooleanType => ast.Literal.ofBoolean(value.asInstanceOf[java.lang.Boolean])
@@ -744,7 +768,20 @@ case class GpuLiteral (value: Any, dataType: DataType) extends GpuLeafExpression
       case LongType => ast.Literal.ofLong(value.asInstanceOf[java.lang.Long])
       case FloatType => ast.Literal.ofFloat(value.asInstanceOf[java.lang.Float])
       case DoubleType => ast.Literal.ofDouble(value.asInstanceOf[java.lang.Double])
-      case StringType => ast.Literal.ofString(value.asInstanceOf[UTF8String].toString)
+      case StringType =>
+        if (value == null) {
+          ast.Literal.ofNull(DType.STRING)
+        } else {
+          ast.Literal.ofString(value.asInstanceOf[UTF8String].toString)
+        }
+      case dt: DecimalType =>
+        val cudfType = DecimalUtil.createCudfDecimal(dt)
+        if (value == null) {
+          ast.Literal.ofNull(cudfType)
+        } else {
+          val normalized = GpuScalar.normalizeDecimal(value.asInstanceOf[Decimal], dt)
+          ast.Literal.ofDecimal(cudfType, normalized.toJavaBigDecimal.unscaledValue)
+        }
       case TimestampType =>
         ast.Literal.ofTimestampFromLong(DType.TIMESTAMP_MICROSECONDS,
           value.asInstanceOf[java.lang.Long])

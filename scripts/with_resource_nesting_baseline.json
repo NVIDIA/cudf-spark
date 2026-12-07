@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "maxDepth": 4,
+  "trackingIssue": "https://github.com/NVIDIA/cudf-spark/issues/11713",
+  "entries": []
+}

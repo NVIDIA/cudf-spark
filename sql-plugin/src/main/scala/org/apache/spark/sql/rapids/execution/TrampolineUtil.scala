@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,12 +16,13 @@
 
 package org.apache.spark.sql.rapids.execution
 
-import java.util.concurrent.{ScheduledExecutorService, ThreadPoolExecutor}
+import java.util.concurrent.{ExecutorService, ScheduledExecutorService, ThreadPoolExecutor}
 
 import org.apache.hadoop.conf.Configuration
 import org.json4s.JsonAST
 
-import org.apache.spark.{SparkConf, SparkContext, SparkEnv, SparkMasterRegex, SparkUpgradeException, TaskContext}
+import org.apache.spark.{MapOutputTrackerMaster, SparkConf, SparkContext, SparkEnv, SparkException,
+  SparkMasterRegex, SparkUpgradeException, TaskContext}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.executor.InputMetrics
@@ -46,6 +47,9 @@ import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.util.{ShutdownHookManager, ThreadUtils, Utils}
 
 object TrampolineUtil {
+  /** `text` redacted by `spark.sql.redaction.string.regex`. */
+  def redact(text: String): String = Utils.redact(SQLConf.get.stringRedactionPattern, text)
+
   def doExecuteBroadcast[T](child: SparkPlan): Broadcast[T] = child.doExecuteBroadcast()
 
   def isSupportedRelation(mode: BroadcastMode): Boolean =
@@ -240,6 +244,10 @@ object TrampolineUtil {
     ThreadUtils.newDaemonCachedThreadPool(prefix, maxThreadNumber, keepAliveSeconds)
   }
 
+  def newDaemonSingleThreadExecutor(threadName: String): ExecutorService = {
+    ThreadUtils.newDaemonSingleThreadExecutor(threadName)
+  }
+
   def newDaemonSingleThreadScheduledExecutor(threadName: String): ScheduledExecutorService = {
     ThreadUtils.newDaemonSingleThreadScheduledExecutor(threadName)
   }
@@ -248,11 +256,40 @@ object TrampolineUtil {
     sc.listenerBus.post(sparkEvent)
   }
 
+  def waitForListenerEvents(sc: SparkContext, timeoutMillis: Long): Unit = {
+    sc.listenerBus.waitUntilEmpty(timeoutMillis)
+  }
+
+  /**
+   * Clears every map and merge output that the driver holds for a shuffle, and keeps the
+   * shuffle's status, so a later job reruns the map stage before it reads. Call it on the
+   * driver, whose map output tracker is the master.
+   *
+   * @return true when the driver held the shuffle's status
+   */
+  def clearMapOutputs(shuffleId: Int): Boolean = {
+    val tracker = SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+    if (tracker.containsShuffle(shuffleId)) {
+      try {
+        tracker.unregisterAllMapAndMergeOutput(shuffleId)
+        true
+      } catch {
+        // Spark's cleanup removed the status after the check
+        case _: SparkException => false
+      }
+    } else {
+      false
+    }
+  }
+
   def getSparkHadoopUtilConf: Configuration = SparkHadoopUtil.get.conf
 
   def markTaskFailed(ctx: TaskContext, error: Throwable): Unit = {
     ctx.markTaskFailed(error)
   }
+
+  /** Get the key for spark.shuffle.service.enabled config (which is private[spark]) */
+  def shuffleServiceEnabledKey: String = config.SHUFFLE_SERVICE_ENABLED.key
 }
 
 /**

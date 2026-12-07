@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2024, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,7 +26,7 @@ import com.nvidia.spark.rapids.shims.DateTimeUtilsShims
 
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.localDateToDays
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuToTimestamp, LegacyTimeParserPolicy}
+import org.apache.spark.sql.rapids.{CorrectedTimeParserPolicy, GpuToTimestamp, LegacyTimeParserPolicy}
 
 /**
  * Class for helper functions for Date
@@ -47,7 +47,8 @@ object DateUtils {
   val unsupportedWordParseFromString = unsupportedWord ++ Set("yy")
 
   val conversionMap = Map(
-    "MM" -> "%m", "LL" -> "%m", "dd" -> "%d", "mm" -> "%M", "ss" -> "%S", "HH" -> "%H",
+    "MM" -> "%m", "LL" -> "%m", "dd" -> "%d", "mm" -> "%M", "ss" -> "%S",
+    "HH" -> "%H", "a" -> "%p",
     "yy" -> "%y", "yyyy" -> "%Y", "SSS" -> "%3f", "SSSSSS" -> "%6f")
 
   val ONE_SECOND_MICROSECONDS = 1000000
@@ -136,12 +137,13 @@ object DateUtils {
    * %S Second of the minute: 00-59
    * %f 6-digit microsecond: 000000-999999
    *
-   * reported bugs
-   * https://github.com/rapidsai/cudf/issues/4160 after the bug is fixed this method
-   * should also support
-   * "hh" -> "%I" (12 hour clock)
-   * "a" -> "%p" ('AM', 'PM')
-   * "DDD" -> "%j" (Day of the year)
+   * cuDF issue https://github.com/rapidsai/cudf/issues/4160 (closed 2020-02)
+   * previously blocked the following; "a" -> "%p" is now supported.
+   * Not yet mapped to cuDF specifiers:
+   * "hh" -> "%I" (12-hour clock) — NOTE: "hh" is not in
+   *   unsupportedWord, so it silently passes through as a literal
+   *   instead of being rejected. This is a pre-existing gap.
+   * "DDD" -> "%j" (day of year) — blocked by unsupportedWord
    *
    * @param format Java time format string
    * @param parseString True if we're parsing a string
@@ -218,16 +220,30 @@ object DateUtils {
       meta: RapidsMeta[_, _, _],
       sparkFormat: String,
       parseString: Boolean,
-      inputFormat: Option[String] = None): String = {
+      inputFormat: Option[String] = None,
+      allowLegacyFormattingOnlyFormats: Boolean = false): String = {
     val formatToConvert = inputFormat.getOrElse(sparkFormat)
+    val legacyCompatibleFormats = if (allowLegacyFormattingOnlyFormats) {
+      GpuToTimestamp.LEGACY_FORMATTING_COMPATIBLE_FORMATS
+    } else {
+      GpuToTimestamp.LEGACY_COMPATIBLE_FORMATS
+    }
     var strfFormat: String = null
-    if (GpuOverrides.getTimeParserPolicy == LegacyTimeParserPolicy) {
+    if (parseString && GpuToTimestamp.CORRECTED_TIMESTAMP_FORMATS.contains(formatToConvert)) {
+      // JNI consumes the Spark pattern directly; there is no equivalent cuDF format for
+      // variable-width fractions and strict X/XX/XXX offsets. Do not use the incompatible
+      // cuDF path for these formats, even when incompatibleDateFormats is enabled.
+      if (GpuOverrides.getTimeParserPolicy != CorrectedTimeParserPolicy) {
+        meta.willNotWorkOnGpu(s"Parsing format '$sparkFormat' requires CORRECTED " +
+          "timeParserPolicy on the GPU.")
+      }
+    } else if (GpuOverrides.getTimeParserPolicy == LegacyTimeParserPolicy) {
       try {
         // try and convert the format to cuDF format - this will throw an exception if
         // the format contains unsupported characters or words
         strfFormat = toStrf(formatToConvert, parseString)
         // format parsed ok but we have no 100% compatible formats in LEGACY mode
-        if (GpuToTimestamp.LEGACY_COMPATIBLE_FORMATS.contains(formatToConvert)) {
+        if (legacyCompatibleFormats.contains(formatToConvert)) {
           // LEGACY support has a number of issues that mean we cannot guarantee
           // compatibility with CPU
           // - we can only support 4 digit years but Spark supports a wider range
@@ -251,10 +267,20 @@ object DateUtils {
       try {
         // try and convert the format to cuDF format - this will throw an exception if
         // the format contains unsupported characters or words
-        strfFormat = toStrf(formatToConvert, parseString)
+        val formattingPattern = if (!parseString &&
+            GpuToTimestamp.CORRECTED_FORMATTING_FORMATS.contains(formatToConvert)) {
+          formatToConvert.replace("'T'", "T")
+        } else {
+          formatToConvert
+        }
+        strfFormat = toStrf(formattingPattern, parseString)
         // format parsed ok, so it is either compatible (tested/certified) or incompatible
-        if (!GpuToTimestamp.CORRECTED_COMPATIBLE_FORMATS.contains(formatToConvert) &&
-          !meta.conf.incompatDateFormats) {
+        val compatibleFormats = if (parseString) {
+          GpuToTimestamp.CORRECTED_COMPATIBLE_FORMATS
+        } else {
+          GpuToTimestamp.CORRECTED_FORMATTING_FORMATS
+        }
+        if (!compatibleFormats.contains(formatToConvert) && !meta.conf.incompatDateFormats) {
           meta.willNotWorkOnGpu(s"CORRECTED format '$sparkFormat' on the GPU is not guaranteed " +
             s"to produce the same results as Spark on CPU. Set " +
             s"${RapidsConf.INCOMPATIBLE_DATE_FORMATS.key}=true to force onto GPU.")

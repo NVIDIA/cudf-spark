@@ -28,12 +28,12 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
-import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, Inner, InnerLike, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter}
-import org.apache.spark.sql.catalyst.plans.physical.Distribution
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, Inner, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSemi, RightOuter}
+import org.apache.spark.sql.catalyst.plans.physical.{Distribution, Partitioning, PartitioningCollection, UnknownPartitioning}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.joins.ShuffledHashJoinExec
 import org.apache.spark.sql.rapids.GpuOr
-import org.apache.spark.sql.rapids.execution.{GpuHashJoin, GpuSubPartitionHashJoin, JoinMetrics, JoinTypeChecks}
+import org.apache.spark.sql.rapids.execution.{GpuHashJoin, GpuSubPartitionHashJoin, JoinOutputColumns, JoinTypeChecks}
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -55,6 +55,21 @@ class GpuShuffledHashJoinMeta(
 
   override val namedChildExprs: Map[String, Seq[BaseExprMeta[_]]] =
     JoinTypeChecks.equiJoinMeta(leftKeys, rightKeys, conditionMeta)
+
+  override protected def runChildExprBridgeOptimization(): Unit = {
+    GpuCpuBridgeOptimizer.checkAndOptimizeExpressionMetas(leftKeys ++ rightKeys)
+    conditionMeta.foreach { cond =>
+      val leftExprIds = join.left.output.map(_.exprId)
+      val rightExprIds = join.right.output.map(_.exprId)
+      if (AstUtil.canExtractNonAstConditionIfNeed(cond, leftExprIds, rightExprIds)) {
+        GpuCpuBridgeOptimizer.checkAndOptimizeNonAstSubtrees(cond)
+      } else {
+        // Inner joins can consume a bridged post-filter. Joins that require an AST condition
+        // will call requireAstForGpuOn later and reject GPU execution if the bridge remains.
+        GpuCpuBridgeOptimizer.checkAndOptimizeExpressionMetas(Seq(cond))
+      }
+    }
+  }
 
   // This is used by shuffled hash join
   def tagBuildSide(meta: SparkPlanMeta[_], joinType: JoinType, buildSide: GpuBuildSide): Unit = {
@@ -88,55 +103,27 @@ class GpuShuffledHashJoinMeta(
     tagBuildSide(this, join.joinType, buildSide)
   }
 
-  /**
-   * Compute column indices for gather optimization. This analyzes the parent node to determine
-   * which columns are actually needed from the join output.
-   */
-  protected def computeGatherColumnIndices(
-      postJoinFilterCondition: Option[Expression]
-  ): (Option[Array[Int]], Option[Array[Int]]) = {
-    if (!conf.joinOptimizeColumnGather) {
-      return (None, None)
-    }
-    import org.apache.spark.sql.rapids.execution.GpuHashJoin
-    val fullOutput = GpuHashJoin.output(join.joinType, join.left.output, join.right.output)
-    val requiredExprIds = JoinOutputAnalysis.getRequiredOutputColumns(
-      this, fullOutput, postJoinFilterCondition)
-    JoinOutputAnalysis.computeGatherIndices(
-      requiredExprIds, join.left.output, join.right.output)
-  }
-
   override def convertToGpu(): GpuExec = {
-    val condition = conditionMeta.map(_.convertToGpu())
-    val (joinCondition, filterCondition) = if (conditionMeta.forall(_.canThisBeAst)) {
-      (condition, None)
-    } else {
-      (None, condition)
-    }
     val Seq(left, right) = childPlans.map(_.convertIfNeeded())
+    val extractedCondition = GpuHashJoin.extractJoinConditionIfNeeded(
+      conditionMeta, join.joinType, left, right)
     val useSizedJoin = GpuShuffledSizedHashJoinExec.useSizedJoin(conf, join.joinType,
       join.leftKeys, join.rightKeys)
     val readOpt = CoalesceReadOption(conf)
-
-    // Compute column indices for gather optimization
-    val (leftColIndices, rightColIndices) = computeGatherColumnIndices(filterCondition)
-
     val joinExec = join.joinType match {
       case LeftOuter | RightOuter if useSizedJoin =>
         GpuShuffledAsymmetricHashJoinExec(
           join.joinType,
           leftKeys.map(_.convertToGpu()),
           rightKeys.map(_.convertToGpu()),
-          joinCondition,
-          left,
-          right,
+          extractedCondition.joinCondition,
+          extractedCondition.left,
+          extractedCondition.right,
           conf.isGPUShuffle,
           conf.gpuTargetBatchSizeBytes,
           conf.sizedJoinPartitionAmplification,
           readOpt,
-          isSkewJoin = false,
-          leftColIndices,
-          rightColIndices)(
+          isSkewJoin = false)(
           join.leftKeys,
           join.rightKeys,
           conf.joinOuterMagnificationThreshold)
@@ -145,16 +132,14 @@ class GpuShuffledHashJoinMeta(
           join.joinType,
           leftKeys.map(_.convertToGpu()),
           rightKeys.map(_.convertToGpu()),
-          joinCondition,
-          left,
-          right,
+          extractedCondition.joinCondition,
+          extractedCondition.left,
+          extractedCondition.right,
           conf.isGPUShuffle,
           conf.gpuTargetBatchSizeBytes,
           conf.sizedJoinPartitionAmplification,
           readOpt,
-          isSkewJoin = false,
-          leftColIndices,
-          rightColIndices)(
+          isSkewJoin = false)(
           join.leftKeys,
           join.rightKeys)
       case _ =>
@@ -163,20 +148,19 @@ class GpuShuffledHashJoinMeta(
           rightKeys.map(_.convertToGpu()),
           join.joinType,
           buildSide,
-          joinCondition,
-          left,
-          right,
+          extractedCondition.joinCondition,
+          extractedCondition.left,
+          extractedCondition.right,
           readOpt,
-          isSkewJoin = false,
-          leftColIndices,
-          rightColIndices)(
+          isSkewJoin = false)(
           join.leftKeys,
           join.rightKeys)
     }
     // For inner joins we can apply a post-join condition for any conditions that cannot be
     // evaluated directly in a mixed join that leverages a cudf AST expression
-    filterCondition.map(c => GpuFilterExec(c,
+    val filteredJoinExec = extractedCondition.filterCondition.map(c => GpuFilterExec(c,
       joinExec)()).getOrElse(joinExec)
+    extractedCondition.projectIfNeeded(filteredJoinExec)
   }
 }
 
@@ -190,13 +174,24 @@ case class GpuShuffledHashJoinExec(
     right: SparkPlan,
     readOption: CoalesceReadOption,
     override val isSkewJoin: Boolean,
-    override val leftGatherColumnIndices: Option[Array[Int]] = None,
-    override val rightGatherColumnIndices: Option[Array[Int]] = None)(
-    cpuLeftKeys: Seq[Expression],
-    cpuRightKeys: Seq[Expression]) extends ShimBinaryExecNode with GpuHashJoin
+    override val gatherOutputColumns: JoinOutputColumns = JoinOutputColumns())(
+    val cpuLeftKeys: Seq[Expression],
+    val cpuRightKeys: Seq[Expression]) extends ShimBinaryExecNode with GpuHashJoin
   with GpuSubPartitionHashJoin {
 
   override def otherCopyArgs: Seq[AnyRef] = cpuLeftKeys :: cpuRightKeys :: Nil
+
+  override protected def fullOutputPartitioning: Partitioning = joinType match {
+    case _: InnerLike =>
+      PartitioningCollection(Seq(left.outputPartitioning, right.outputPartitioning))
+    case LeftOuter => left.outputPartitioning
+    case RightOuter => right.outputPartitioning
+    case FullOuter => UnknownPartitioning(left.outputPartitioning.numPartitions)
+    case LeftExistence(_) => left.outputPartitioning
+    case x =>
+      throw new IllegalArgumentException(
+        s"GpuShuffledHashJoinExec should not take $x as the JoinType")
+  }
 
   import GpuMetric._
 
@@ -209,17 +204,15 @@ case class GpuShuffledHashJoinExec(
     BUILD_TIME -> createNanoTimingMetric(ESSENTIAL_LEVEL, DESCRIPTION_BUILD_TIME),
     STREAM_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_STREAM_TIME),
     JOIN_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_TIME),
-    NUM_DISTINCT_JOINS -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_DISTINCT_JOINS),
-    NUM_HASH_JOINS -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_HASH_JOINS),
-    NUM_SORT_MERGE_JOINS -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_SORT_MERGE_JOINS),
-    JOIN_DISTINCT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_DISTINCT_TIME),
-    JOIN_HASH_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_HASH_TIME),
-    JOIN_SORT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_SORT_TIME),
-    JOIN_KEY_REMAP_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_JOIN_KEY_REMAP_TIME))
+    CPU_BRIDGE_PROCESSING_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
+      DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),
+    CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
+      DESCRIPTION_CPU_BRIDGE_WAIT_TIME))
 
   override def requiredChildDistribution: Seq[Distribution] =
     Seq(GpuHashPartitioning.getDistribution(cpuLeftKeys),
       GpuHashPartitioning.getDistribution(cpuRightKeys))
+
 
   override protected def doExecute(): RDD[InternalRow] = {
     throw new UnsupportedOperationException(
@@ -274,6 +267,7 @@ case class GpuShuffledHashJoinExec(
 
     val realTarget = realTargetBatchSize()
     val joinOptions = RapidsConf.getJoinOptions(conf, realTarget)
+      .copy(outputColumns = gatherOutputColumns)
 
     streamedPlan.executeColumnar().zipPartitions(buildPlan.executeColumnar()) {
       (streamIter, buildIter) => {
@@ -289,8 +283,7 @@ case class GpuShuffledHashJoinExec(
             }
             // doJoin will close singleBatch
             doJoin(singleBatch, maybeBufferedStreamIter, joinOptions,
-              numOutputRows, numOutputBatches, 
-              JoinMetrics(gpuLongMetric))
+              numOutputRows, numOutputBatches, opTime, joinTime)
           case Right(builtBatchIter) =>
             // For big joins, when the build data can not fit into a single batch.
             val sizeBuildIter = builtBatchIter.map { cb =>
@@ -568,4 +561,3 @@ object GpuShuffledHashJoinExec extends Logging {
     retIter
   }
 }
-

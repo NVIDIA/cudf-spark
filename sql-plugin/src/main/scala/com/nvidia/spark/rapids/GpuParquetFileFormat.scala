@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,6 +17,9 @@
 package com.nvidia.spark.rapids
 
 import java.time.ZoneId
+import java.util.{HashMap, Locale, Map => JMap}
+
+import scala.util.Try
 
 import ai.rapids.cudf._
 import com.nvidia.spark.rapids.Arm.withResource
@@ -25,8 +28,9 @@ import com.nvidia.spark.rapids.jni.DateTimeRebase
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import com.nvidia.spark.rapids.shims._
 import com.nvidia.spark.rapids.shims.parquet._
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.mapreduce.{Job, OutputCommitter, TaskAttemptContext}
-import org.apache.parquet.hadoop.{ParquetOutputCommitter, ParquetOutputFormat}
+import org.apache.parquet.hadoop.{ParquetOutputCommitter, ParquetOutputFormat, ParquetWriter}
 import org.apache.parquet.hadoop.ParquetOutputFormat.JobSummaryLevel
 import org.apache.parquet.hadoop.codec.CodecConfig
 import org.apache.parquet.hadoop.util.ContextUtil
@@ -43,22 +47,102 @@ import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 object GpuParquetFileFormat {
+  private val DefaultParquetBlockSize = ParquetWriter.DEFAULT_BLOCK_SIZE.toLong
+  private val SparkLegacyDateTimeMetadataKey = "org.apache.spark.legacyDateTime"
+  private val SparkLegacyInt96MetadataKey = "org.apache.spark.legacyINT96"
+  private val SparkTimeZoneMetadataKey = "org.apache.spark.timeZone"
+
+  private def setLegacyMetadata(
+      metadata: JMap[String, String],
+      key: String,
+      enabled: Boolean): Unit = {
+    if (enabled) {
+      metadata.put(key, "")
+    } else {
+      metadata.remove(key)
+    }
+  }
+
+  private[rapids] def rebaseMetadata(
+      metadata: JMap[String, String],
+      outputTimestampType: String,
+      dateTimeRebaseMode: DateTimeRebaseMode,
+      timestampRebaseMode: DateTimeRebaseMode): JMap[String, String] = {
+    // ParquetWriteSupport derives these keys from ambient SQLConf, which can differ from
+    // the effective modes when a caller explicitly overrides timestamp write settings.
+    val updated = new HashMap[String, String](metadata)
+    val legacyDateTime = dateTimeRebaseMode == DateTimeRebaseLegacy
+    val legacyInt96 = outputTimestampType == ParquetOutputTimestampType.INT96.toString &&
+      timestampRebaseMode == DateTimeRebaseLegacy
+
+    setLegacyMetadata(updated, SparkLegacyDateTimeMetadataKey, legacyDateTime)
+    setLegacyMetadata(updated, SparkLegacyInt96MetadataKey, legacyInt96)
+    if (legacyDateTime || legacyInt96) {
+      updated.put(SparkTimeZoneMetadataKey, SQLConf.get.sessionLocalTimeZone)
+    } else {
+      updated.remove(SparkTimeZoneMetadataKey)
+    }
+    updated
+  }
+
+  private def isDefaultParquetBlockSize(value: String): Boolean =
+    Try(value.trim.toLong).toOption.contains(DefaultParquetBlockSize)
+
+  def parquetBlockSizeWarning(
+      conf: Configuration,
+      options: Map[String, String]): Option[String] = {
+    options.get(ParquetOutputFormat.BLOCK_SIZE)
+      .orElse(Option(conf.get(ParquetOutputFormat.BLOCK_SIZE)))
+      .filterNot(isDefaultParquetBlockSize)
+      .map { value =>
+        s"${ParquetOutputFormat.BLOCK_SIZE} is set to $value, but the RAPIDS GPU Parquet " +
+          "writer does not apply Spark CPU writer row group sizing semantics for this setting. " +
+          s"Set ${RapidsConf.ENABLE_PARQUET_WRITE.key}=false to use Spark CPU Parquet " +
+          "writer behavior. To tune RAPIDS GPU writer row group sizing, use internal " +
+          s"configs ${RapidsConf.PARQUET_WRITER_ROW_GROUP_SIZE_ROWS.key} and " +
+          s"${RapidsConf.PARQUET_WRITER_ROW_GROUP_SIZE_BYTES.key}; these are cuDF-specific " +
+          s"and are not equivalent to ${ParquetOutputFormat.BLOCK_SIZE}."
+      }
+  }
+
   def tagGpuSupport(
       meta: RapidsMeta[_, _, _],
       spark: SparkSession,
       options: Map[String, String],
       schema: StructType): Option[GpuParquetFileFormat] = {
+    tagGpuSupport(meta, spark, options, spark.sessionState.newHadoopConf(), schema)
+  }
+
+  def tagGpuSupport(
+      meta: RapidsMeta[_, _, _],
+      spark: SparkSession,
+      options: Map[String, String],
+      hadoopConf: Configuration,
+      schema: StructType): Option[GpuParquetFileFormat] = {
 
     val sqlConf = spark.sessionState.conf
 
     val parquetOptions = new ParquetOptions(options, sqlConf)
+    // Spark 4.2+ lets per-write options override SQLConf defaults. The version shim preserves
+    // the legacy SQLConf-only behavior on older Spark releases so tagging matches runtime.
+    val writeLegacyParquetFormat = FileWriteOptionsShims.getEffectiveOption(
+      options,
+      hadoopConf,
+      SQLConf.PARQUET_WRITE_LEGACY_FORMAT.key,
+      sqlConf.writeLegacyParquetFormat.toString).toBoolean
+    val outputTimestampType = ParquetOutputTimestampType.withName(
+      FileWriteOptionsShims.getEffectiveOption(
+        options,
+        hadoopConf,
+        SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key,
+        sqlConf.parquetOutputTimestampType.toString).toUpperCase(Locale.ROOT))
 
     // lookup encryption keys in the options, then Hadoop conf, then Spark runtime conf
     def lookupEncryptionConfig(key: String): String = {
       options.getOrElse(key, {
-        val hadoopConf = spark.sparkContext.hadoopConfiguration.get(key, "")
-        if (hadoopConf.nonEmpty) {
-          hadoopConf
+        val hadoopValue = hadoopConf.get(key, "")
+        if (hadoopValue.nonEmpty) {
+          hadoopValue
         } else {
           spark.conf.get(key, "")
         }
@@ -102,11 +186,11 @@ object GpuParquetFileFormat {
       .getOrElse(meta.willNotWorkOnGpu(
         s"compression codec ${parquetOptions.compressionCodecClassName} is not supported"))
 
-    if (sqlConf.writeLegacyParquetFormat) {
+    if (writeLegacyParquetFormat) {
       meta.willNotWorkOnGpu("Spark legacy format is not supported")
     }
 
-    if (!meta.conf.isParquetInt96WriteEnabled && sqlConf.parquetOutputTimestampType ==
+    if (!meta.conf.isParquetInt96WriteEnabled && outputTimestampType ==
       ParquetOutputTimestampType.INT96) {
       meta.willNotWorkOnGpu(s"Writing INT96 is disabled, if you want to enable it turn it on by " +
         s"setting the ${RapidsConf.ENABLE_PARQUET_INT96_WRITE} to true. NOTE: check " +
@@ -117,9 +201,9 @@ object GpuParquetFileFormat {
       TrampolineUtil.dataTypeExistsRecursively(field.dataType, _.isInstanceOf[TimestampType])
     }
     if (schemaHasTimestamps &&
-      !isOutputTimestampTypeSupported(sqlConf.parquetOutputTimestampType)) {
+      !isOutputTimestampTypeSupported(outputTimestampType)) {
       meta.willNotWorkOnGpu(s"Output timestamp type " +
-        s"${sqlConf.parquetOutputTimestampType} is not supported")
+        s"$outputTimestampType is not supported")
     }
 
     val schemaHasDates = schema.exists { field =>
@@ -151,6 +235,7 @@ object GpuParquetFileFormat {
     compressionType match {
       case "NONE" | "UNCOMPRESSED" => Some(CompressionType.NONE)
       case "SNAPPY" => Some(CompressionType.SNAPPY)
+      case "GZIP" => Some(CompressionType.GZIP)
       case "ZSTD" => Some(CompressionType.ZSTD)
       case _ => None
     }
@@ -174,27 +259,82 @@ class GpuParquetFileFormat extends ColumnarFileFormat with Logging {
    * here by setting the output committer class in the conf of
    * spark.sql.sources.outputCommitterClass.
    */
-  @scala.annotation.nowarn(
-    "msg=value ENABLE_JOB_SUMMARY in class ParquetOutputFormat is deprecated"
-  )
   override def prepareWrite(
       sparkSession: SparkSession,
       job: Job,
       options: Map[String, String],
       dataSchema: StructType): ColumnarOutputWriterFactory = {
+    prepareWriteInternal(sparkSession, job, options, dataSchema, None, None)
+  }
+
+  /**
+   * Prepares a write using the specified physical Parquet timestamp type and date/time rebase
+   * mode, independent of Spark's session configuration and per-write options.
+   */
+  def prepareWriteWithTimestampOverrides(
+      sparkSession: SparkSession,
+      job: Job,
+      options: Map[String, String],
+      dataSchema: StructType,
+      outputTimestampType: ParquetOutputTimestampType.Value,
+      dateTimeRebaseMode: DateTimeRebaseMode): ColumnarOutputWriterFactory = {
+    prepareWriteInternal(sparkSession, job, options, dataSchema,
+      Some(outputTimestampType), Some(dateTimeRebaseMode))
+  }
+
+  @scala.annotation.nowarn(
+    "msg=value ENABLE_JOB_SUMMARY in class ParquetOutputFormat is deprecated"
+  )
+  private def prepareWriteInternal(
+      sparkSession: SparkSession,
+      job: Job,
+      options: Map[String, String],
+      dataSchema: StructType,
+      outputTimestampTypeOverride: Option[ParquetOutputTimestampType.Value],
+      dateTimeRebaseModeOverride: Option[DateTimeRebaseMode])
+      : ColumnarOutputWriterFactory = {
     val sqlConf = sparkSession.sessionState.conf
     val parquetOptions = new ParquetOptions(options, sqlConf)
 
     val conf = ContextUtil.getConfiguration(job)
+    // GpuFileFormatWriter merges per-write options into the job configuration on Spark 4.2+.
+    // Treat SQLConf values as defaults there; older shims keep the previous unconditional sets.
+    FileWriteOptionsShims.setConfWithWriteOptionPrecedence(
+      conf,
+      SQLConf.PARQUET_WRITE_LEGACY_FORMAT.key,
+      sqlConf.writeLegacyParquetFormat.toString)
+    FileWriteOptionsShims.setConfWithWriteOptionPrecedence(
+      conf,
+      SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key,
+      outputTimestampTypeOverride.getOrElse(sqlConf.parquetOutputTimestampType).toString)
+    outputTimestampTypeOverride.foreach { timestampType =>
+      conf.set(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key, timestampType.toString)
+    }
+    FileWriteOptionsShims.setupLegacyParquetNanosAsLong(conf, sqlConf)
 
-    val outputTimestampType = sqlConf.parquetOutputTimestampType
-    val dateTimeRebaseMode = DateTimeRebaseMode.fromName(
-      sparkSession.sqlContext.getConf(SparkShimImpl.parquetRebaseWriteKey))
-    val timestampRebaseMode = if (outputTimestampType.equals(ParquetOutputTimestampType.INT96)) {
+    GpuParquetFileFormat.parquetBlockSizeWarning(conf, options).foreach { warning =>
+      logWarning(warning)
+    }
+
+    val writeLegacyParquetFormat =
+      conf.getBoolean(
+        SQLConf.PARQUET_WRITE_LEGACY_FORMAT.key,
+        sqlConf.writeLegacyParquetFormat)
+    val outputTimestampType = ParquetOutputTimestampType.withName(
+      conf.get(
+        SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key,
+        sqlConf.parquetOutputTimestampType.toString).toUpperCase(Locale.ROOT))
+    val dateTimeRebaseMode = dateTimeRebaseModeOverride.getOrElse {
       DateTimeRebaseMode.fromName(
-        sparkSession.sqlContext.getConf(SparkShimImpl.int96ParquetRebaseWriteKey))
-    } else {
-      dateTimeRebaseMode
+        sparkSession.sqlContext.getConf(SparkShimImpl.parquetRebaseWriteKey))
+    }
+    val timestampRebaseMode = dateTimeRebaseModeOverride.getOrElse {
+      if (outputTimestampType.equals(ParquetOutputTimestampType.INT96)) {
+        DateTimeRebaseMode.fromName(
+          sparkSession.sqlContext.getConf(SparkShimImpl.int96ParquetRebaseWriteKey))
+      } else {
+        dateTimeRebaseMode
+      }
     }
 
     val committerClass =
@@ -226,14 +366,9 @@ class GpuParquetFileFormat extends ColumnarFileFormat with Logging {
     // This metadata is useful for keeping UDTs like Vector/Matrix.
     ParquetWriteSupport.setSchema(dataSchema, conf)
 
-    if (sqlConf.writeLegacyParquetFormat) {
+    if (writeLegacyParquetFormat) {
       throw new UnsupportedOperationException("Spark legacy output format not supported")
     }
-    // Sets flags for `ParquetWriteSupport`, which converts Catalyst schema to Parquet
-    // schema and writes actual rows to Parquet files.
-    conf.set(
-      SQLConf.PARQUET_WRITE_LEGACY_FORMAT.key,
-      sqlConf.writeLegacyParquetFormat.toString)
 
     if(!GpuParquetFileFormat.isOutputTimestampTypeSupported(outputTimestampType)) {
       val hasTimestamps = dataSchema.exists { field =>
@@ -244,12 +379,13 @@ class GpuParquetFileFormat extends ColumnarFileFormat with Logging {
           s"Unsupported output timestamp type: $outputTimestampType")
       }
     }
-    conf.set(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key, outputTimestampType.toString)
 
     ParquetFieldIdShims.setupParquetFieldIdWriteConfig(conf, sqlConf)
     val parquetFieldIdWriteEnabled = ParquetFieldIdShims.getParquetIdWriteEnabled(conf, sqlConf)
 
     ParquetTimestampNTZShims.setupTimestampNTZConfig(conf, sqlConf)
+
+    ParquetVariantShims.setupParquetVariantConfig(conf, sqlConf)
 
     // Sets compression scheme
     conf.set(ParquetOutputFormat.COMPRESSION, parquetOptions.compressionCodecClassName)
@@ -278,6 +414,15 @@ class GpuParquetFileFormat extends ColumnarFileFormat with Logging {
     // holdGpuBetweenBatches is on by default if asyncOutputWriteEnabled is on
     val holdGpuBetweenBatches = RapidsConf.ASYNC_QUERY_OUTPUT_WRITE_HOLD_GPU_IN_TASK.get(sqlConf)
       .getOrElse(asyncOutputWriteEnabled)
+    val parquetWriterRowGroupSizeRows =
+      RapidsConf.PARQUET_WRITER_ROW_GROUP_SIZE_ROWS.get(sqlConf)
+    val parquetWriterRowGroupSizeBytes =
+      RapidsConf.PARQUET_WRITER_ROW_GROUP_SIZE_BYTES.get(sqlConf)
+    val parquetWriterMaxDictionarySize =
+      RapidsConf.PARQUET_WRITER_MAX_DICTIONARY_SIZE.get(sqlConf)
+    val parquetWriterDictionaryPolicy =
+      RapidsConf.PARQUET_WRITER_DICTIONARY_POLICY.get(sqlConf)
+        .map(ParquetWriterOptions.DictionaryPolicy.valueOf)
 
     new ColumnarOutputWriterFactory {
         override def newInstance(
@@ -289,7 +434,9 @@ class GpuParquetFileFormat extends ColumnarFileFormat with Logging {
           fileIO: RapidsFileIO): ColumnarOutputWriter = {
         new GpuParquetWriter(path, dataSchema, compressionType, outputTimestampType.toString,
           dateTimeRebaseMode, timestampRebaseMode, context, parquetFieldIdWriteEnabled,
-          statsTrackers, debugOutputPath, holdGpuBetweenBatches, asyncOutputWriteEnabled, fileIO)
+          parquetWriterRowGroupSizeRows, parquetWriterRowGroupSizeBytes,
+          parquetWriterMaxDictionarySize, parquetWriterDictionaryPolicy, statsTrackers,
+          debugOutputPath, holdGpuBetweenBatches, asyncOutputWriteEnabled, fileIO)
       }
 
       override def getFileExtension(context: TaskAttemptContext): String = {
@@ -297,8 +444,9 @@ class GpuParquetFileFormat extends ColumnarFileFormat with Logging {
       }
 
       override def partitionFlushSize(context: TaskAttemptContext): Long =
-        context.getConfiguration.getLong("write.parquet.row-group-size-bytes",
-          128L * 1024L * 1024L) // 128M
+        parquetWriterRowGroupSizeBytes.getOrElse(
+          context.getConfiguration.getLong("write.parquet.row-group-size-bytes",
+            128L * 1024L * 1024L)) // 128M
     }
   }
 }
@@ -312,6 +460,10 @@ class GpuParquetWriter(
     timestampRebaseMode: DateTimeRebaseMode,
     context: TaskAttemptContext,
     parquetFieldIdEnabled: Boolean,
+    parquetWriterRowGroupSizeRows: Option[Integer],
+    parquetWriterRowGroupSizeBytes: Option[Long],
+    parquetWriterMaxDictionarySize: Option[Long],
+    parquetWriterDictionaryPolicy: Option[ParquetWriterOptions.DictionaryPolicy],
     statsTrackers: Seq[ColumnarWriteTaskStatsTracker],
     debugDumpPath: Option[String],
     holdGpuBetweenBatches: Boolean,
@@ -319,6 +471,11 @@ class GpuParquetWriter(
     fileIO: RapidsFileIO)
   extends ColumnarOutputWriter(context, dataSchema, NvtxRegistry.FILE_FORMAT_WRITE, true,
     statsTrackers, debugDumpPath, holdGpuBetweenBatches, useAsyncWrite, fileIO) {
+  // cuDF encodes into temporary data before updating Parquet writer state or writing to the
+  // sink. With the JNI sink, GPU allocation failures can occur only during that first phase;
+  // host allocation failures can also occur after the writer state has advanced.
+  override protected def canRetryGpuOomFromNativeWrite: Boolean = true
+
   override def throwIfRebaseNeededInExceptionMode(batch: ColumnarBatch): Unit = {
     val cols = GpuColumnVector.extractBases(batch)
     cols.foreach { col =>
@@ -396,15 +553,35 @@ class GpuParquetWriter(
     }
   }
 
-  override val tableWriter: TableWriter = {
+  override val tableWriter: ParquetTableWriter = {
     val writeContext = new ParquetWriteSupport().init(conf)
+    val metadata = GpuParquetFileFormat.rebaseMetadata(
+      writeContext.getExtraMetaData, outputTimestampType, dateRebaseMode, timestampRebaseMode)
+    // Use the value resolved in prepareWrite. Reading SQLConf here would discard
+    // a per-write option.
     val builder = SchemaUtils
       .writerOptionsFromSchema(ParquetWriterOptions.builder(), dataSchema,
         nullable = false,
-        ParquetOutputTimestampType.INT96 == SQLConf.get.parquetOutputTimestampType,
+        ParquetOutputTimestampType.INT96.toString == outputTimestampType,
         parquetFieldIdEnabled)
-      .withMetadata(writeContext.getExtraMetaData)
+      .withMetadata(metadata)
       .withCompressionType(compressionType)
+    parquetWriterRowGroupSizeRows.foreach { rowGroupSizeRows =>
+      builder.withRowGroupSizeRows(rowGroupSizeRows)
+    }
+    parquetWriterRowGroupSizeBytes.foreach { rowGroupSizeBytes =>
+      builder.withRowGroupSizeBytes(rowGroupSizeBytes)
+    }
+    parquetWriterMaxDictionarySize.foreach { maxDictionarySize =>
+      builder.withMaxDictionarySize(maxDictionarySize)
+    }
+    parquetWriterDictionaryPolicy.foreach { dictionaryPolicy =>
+      builder.withDictionaryPolicy(dictionaryPolicy)
+    }
     Table.writeParquetChunked(builder.build(), this)
+  }
+
+  private[rapids] def closeAndGetFooter(): HostMemoryBuffer = {
+    closeAndReturn(tableWriter.closeAndGetFooter())
   }
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,17 +18,22 @@ package com.nvidia.spark.rapids.iceberg.parquet
 
 import java.util.{Map => JMap}
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentMap}
+import java.util.concurrent.atomic.AtomicLong
 
-import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.CombineConf
+import scala.collection.JavaConverters._
+
+import com.nvidia.spark.rapids._
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
+import com.nvidia.spark.rapids.iceberg.IcebergDeletionVector
 import com.nvidia.spark.rapids.iceberg.data.GpuDeleteFilter
-import com.nvidia.spark.rapids.parquet.{CpuCompressionConfig, MultiFileCloudParquetPartitionReader}
+import com.nvidia.spark.rapids.parquet.{CpuCompressionConfig, HostMemoryBuffersWithMetaData,
+  HostMemoryEmptyMetaData, MultiFileCloudParquetPartitionReader, ParquetDataBlock}
 
-import org.apache.spark.sql.connector.read.PartitionReader
+import org.apache.spark.TaskContext
 import org.apache.spark.sql.execution.datasources.PartitionedFile
-import org.apache.spark.sql.rapids.InputFileUtils
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{LongType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuMultiThreadIcebergParquetReader(
@@ -36,57 +41,68 @@ class GpuMultiThreadIcebergParquetReader(
     val files: Seq[IcebergPartitionedFile],
     val constantsProvider: IcebergPartitionedFile => JMap[Integer, _],
     val deleteFilterProvider: IcebergPartitionedFile => Option[GpuDeleteFilter],
+    val deletionVectorProvider: IcebergPartitionedFile => Option[IcebergDeletionVector],
     override val conf: GpuIcebergParquetReaderConf) extends GpuIcebergParquetReader {
   private val pathToFile = files.groupBy(_.urlEncodedPath).mapValues(_.toSeq)
   private val postProcessors: ConcurrentMap[IcebergPartitionedFile, GpuParquetReaderPostProcessor]
   = new ConcurrentHashMap[IcebergPartitionedFile, GpuParquetReaderPostProcessor](files.size)
-
+  private val deletionVectors: ConcurrentMap[IcebergPartitionedFile, IcebergDeletionVector] =
+    new ConcurrentHashMap[IcebergPartitionedFile, IcebergDeletionVector](files.size)
+  // Shared SQL metrics are not thread-safe. Reader threads accumulate elapsed times atomically
+  // here so that only the task thread updates the published metrics.
+  private val pendingTimers = new ConcurrentHashMap[String, AtomicLong]()
 
   private var inited = false
-  private lazy val reader = createParquetReader()
-  private val fileIterator = files.iterator
-  private val lastBatchHolder: Array[Option[ColumnarBatch]] = Array.fill(1)(None)
-  private var curDataIterator: Iterator[ColumnarBatch] = _
+  // Visible for testing
+  private[iceberg] lazy val reader = createParquetReader()
 
   override def close(): Unit = {
-    if (inited) {
-      withResource(reader) { _ =>
-        withResource(lastBatchHolder(0)) { _ =>
-        }
+    try {
+      if (inited) {
+        withResource(reader) { _ => }
       }
+    } finally {
+      flushTimeMetrics()
+      deletionVectors.values().asScala.toSeq.safeClose()
     }
   }
 
   override def hasNext: Boolean = {
-    ensureDataIterator()
-    if (curDataIterator == null) {
-      false
-    } else {
-      curDataIterator.hasNext
+    try {
+      reader.next()
+    } finally {
+      flushTimeMetrics()
     }
   }
 
-  override def next(): ColumnarBatch = {
-    curDataIterator.next()
+  override def next(): ColumnarBatch = reader.get()
+
+  override protected def addTimeByMetric(metricName: String, value: Long): Unit = {
+    pendingTimers.computeIfAbsent(metricName, _ => new AtomicLong()).addAndGet(value)
   }
 
-  private def ensureDataIterator(): Unit = {
-    if (curDataIterator == null || !curDataIterator.hasNext) {
-      curDataIterator = null
-      if (fileIterator.hasNext) {
-        val file = fileIterator.next()
-        val gpuDeleteFilter = deleteFilterProvider(file)
-        val fileDataIterator = new SingleFileColumnarBatchIterator(file,
-          lastBatchHolder, reader, postProcessors)
-        curDataIterator = gpuDeleteFilter
-          .map(_.filterAndDelete(fileDataIterator))
-          .getOrElse(fileDataIterator)
+  // Publish completed file timings on the task thread, including files with no surviving rows.
+  private def flushTimeMetrics(): Unit = {
+    pendingTimers.asScala.foreach { case (metricName, time) =>
+      // Atomically take the current total; later additions remain for the next flush.
+      val value = time.getAndSet(0L)
+      if (value != 0L) {
+        super.addTimeByMetric(metricName, value)
       }
     }
   }
 
+  private def findIcebergFile(f: PartitionedFile): IcebergPartitionedFile = {
+    val path = f.filePath.toString()
+    val icebergFiles = pathToFile(path).filter(p => p.isSame(f))
+    require(icebergFiles.length == 1, s"Expected 1 iceberg partition file, but found " +
+      s"${icebergFiles.length} for $f")
+    icebergFiles.head
+  }
+
   private def createParquetReader() = {
     val sparkPartitionedFiles = files.map(_.sparkPartitionedFile).toArray
+    val multiThreadConf = conf.threadConf.asInstanceOf[MultiThread]
 
     inited = true
     new MultiFileCloudParquetPartitionReader(
@@ -94,7 +110,7 @@ class GpuMultiThreadIcebergParquetReader(
       conf.conf,
       sparkPartitionedFiles,
       this.filterBlock,
-      conf.caseSensitive,
+      true, // Iceberg has already resolved the physical schema by field ID.
       conf.parquetDebugDumpPrefix,
       conf.parquetDebugDumpAlways,
       conf.maxBatchSizeRows,
@@ -103,75 +119,126 @@ class GpuMultiThreadIcebergParquetReader(
       conf.maxGpuColumnSizeBytes,
       conf.useChunkedReader,
       conf.maxChunkedReaderMemoryUsageSizeBytes,
+      conf.skipReadEstimate,
       CpuCompressionConfig.disabled(),
       conf.metrics,
       new StructType(), // iceberg handles partition value by itself
-      conf.threadConf.asInstanceOf[MultiThread].poolConfBuilder.build(),
-      conf.threadConf.asInstanceOf[MultiThread].maxNumFilesProcessed,
+      multiThreadConf.poolConfBuilder.build(),
+      multiThreadConf.maxNumFilesProcessed,
       false, // ignoreMissingFiles
       false, // ignoreCorruptFiles
       false, // useFieldId
-      // We always set this to true to disable combining small files into a larger one
-      // as iceberg's parquet file may have different schema due to schema evolution.
-      true, // queryUsesInputFile
-      true, // keepReadsInOrder, this is required for iceberg
-      CombineConf(-1, -1)) // Disable combine
+      multiThreadConf.disableCombining,
+      multiThreadConf.disableCombining,
+      multiThreadConf.combineConf) {
+
+      override def checkIfNeedToSplit(current: HostMemoryBuffersWithMetaData,
+          next: HostMemoryBuffersWithMetaData): Boolean = {
+        if (current.partitionedFile.filePath == next.partitionedFile.filePath) return false
+        if (super.checkIfNeedToSplit(current, next)) return true
+        checkIfNeedToSplitIcebergFiles(current.partitionedFile, next.partitionedFile)
+      }
+
+      override protected def checkIfNeedToSplitEmpty(current: HostMemoryEmptyMetaData,
+          next: HostMemoryEmptyMetaData): Boolean = {
+        checkIfNeedToSplitIcebergFiles(current.partitionedFile, next.partitionedFile)
+      }
+
+      private def checkIfNeedToSplitIcebergFiles(current: PartitionedFile,
+          next: PartitionedFile): Boolean = {
+        val curFile = findIcebergFile(current)
+        val nextFile = findIcebergFile(next)
+        val curProcessor = postProcessors.get(curFile)
+        val nextProcessor = postProcessors.get(nextFile)
+        if (curProcessor == null || nextProcessor == null) return true
+        if (deletionVectors.containsKey(curFile) || deletionVectors.containsKey(nextFile)) {
+          return true
+        }
+        !curProcessor.compatibleForCombining(nextProcessor)
+      }
+
+      override protected def readBufferToBatches(
+          buffer: HostMemoryBuffersWithMetaData): Iterator[ColumnarBatch] = {
+        val icebergFile = findIcebergFile(buffer.partitionedFile)
+        Option(deletionVectors.get(icebergFile)).map { deletionVector =>
+          val hmbAndInfo = buffer.memBuffersAndSizes.head
+          val hostBuffers = hmbAndInfo.hmbs
+          val blocks = hmbAndInfo.blockMeta.map(_.asInstanceOf[ParquetDataBlock].dataBlock)
+          val parseOptions = closeOnExcept(hostBuffers) { _ =>
+            getParquetOptions(buffer.readSchema, buffer.clippedSchema, useFieldId = false)
+          }
+          val columnTypes = LongType +: buffer.readSchema.fields.map(_.dataType)
+
+          RmmRapidsRetryIterator.withRetryNoSplit(hostBuffers.toSeq) { spillableBuffers =>
+            val hostBufs = spillableBuffers.safeMap(_.getDataHostBuffer()).toArray
+            closeOnExcept(hostBufs) { _ =>
+              GpuSemaphore.acquireIfNecessary(TaskContext.get())
+            }
+            val producer = GpuIcebergDeletionVector.makeProducer(
+              GpuMultiThreadIcebergParquetReader.this.conf.useChunkedReader,
+              GpuMultiThreadIcebergParquetReader.this.conf.maxChunkedReaderMemoryUsageSizeBytes,
+              GpuMultiThreadIcebergParquetReader.this.conf.conf,
+              GpuMultiThreadIcebergParquetReader.this.conf.targetBatchSizeBytes,
+              parseOptions, hostBufs, GpuMultiThreadIcebergParquetReader.this.conf.metrics,
+              buffer.dateRebaseMode, buffer.timestampRebaseMode,
+              true, // The deletion-vector producer also evolves the physical schema.
+              useFieldId = false, buffer.readSchema, buffer.clippedSchema,
+              Array(buffer.partitionedFile),
+              GpuMultiThreadIcebergParquetReader.this.conf.parquetDebugDumpPrefix,
+              GpuMultiThreadIcebergParquetReader.this.conf.parquetDebugDumpAlways,
+              deletionVector, blocks)
+            CachedGpuBatchIterator(producer, columnTypes)
+          }
+        }.getOrElse(super.readBufferToBatches(buffer))
+      }
+
+      override def readBatches(
+          fileBufsAndMeta: HostMemoryBuffersWithMetaDataBase): Iterator[ColumnarBatch] = {
+        val icebergFile = findIcebergFile(fileBufsAndMeta.partitionedFile)
+        val postProcessor = postProcessors.get(icebergFile)
+        require(postProcessor != null,
+          s"Iceberg parquet partition file post processor does not exist for $icebergFile")
+
+        val postProcessed = super.readBatches(fileBufsAndMeta).map { batch =>
+          // Empty row-count batches are materialized with the Parquet read schema, so they still
+          // need Iceberg post-processing to match the expected output schema.
+          postProcessor.process(batch)
+        }
+        deleteFilterProvider(icebergFile)
+          .map(_.filterAndDelete(postProcessed))
+          .getOrElse(postProcessed)
+      }
+    }
   }
 
   private def filterBlock(f: PartitionedFile) = {
-    val path = f.filePath.toString()
-    val icebergFiles = pathToFile(path).filter(p => p.isSame(f))
-    require(icebergFiles.length == 1, s"Expected 1 iceberg partition file, but found " +
-      s"${icebergFiles.length} for $f")
-    val icebergFile = icebergFiles.head
+    val icebergFile = findIcebergFile(f)
     val deleteFilter = deleteFilterProvider(icebergFile)
+    val deletionVector = deletionVectorProvider(icebergFile)
+    closeOnExcept(deletionVector) { _ =>
+      val requiredSchema = deleteFilter.map(_.requiredSchema).getOrElse(conf.expectedSchema)
 
-    val requiredSchema = deleteFilter.map(_.requiredSchema).getOrElse(conf.expectedSchema)
+      val (filteredParquet, shadedFileReadSchema) =
+        super.filterParquetBlocks(icebergFile, requiredSchema, deletionVector.isDefined)
 
-    val filteredParquet = super.filterParquetBlocks(icebergFile, requiredSchema)
+      val postProcessor = new GpuParquetReaderPostProcessor(
+        filteredParquet,
+        constantsProvider(icebergFile),
+        requiredSchema,
+        shadedFileReadSchema,
+        conf.metrics)
 
-    val postProcessor = new GpuParquetReaderPostProcessor(
-      filteredParquet,
-      constantsProvider(icebergFile),
-      requiredSchema)
-
-    val old = postProcessors.put(icebergFile, postProcessor)
-    require(old == null, "Iceberg parquet partition file post processor already exists!")
-    filteredParquet
-  }
-}
-
-private class SingleFileColumnarBatchIterator(val file: IcebergPartitionedFile,
-    lastBatchHolder: Array[Option[ColumnarBatch]],
-    inner: PartitionReader[ColumnarBatch],
-    postProcessors: ConcurrentMap[IcebergPartitionedFile, GpuParquetReaderPostProcessor])
-    extends Iterator[ColumnarBatch]  {
-
-  private def lastBatch: Option[ColumnarBatch] = lastBatchHolder(0)
-
-  override def hasNext: Boolean = if (lastBatch.isEmpty) {
-    if (inner.next()) {
-      lastBatchHolder(0) = Some(inner.get())
-
-      // Current file partition
-      InputFileUtils.getCurInputFilePath() == file.urlEncodedPath &&
-        InputFileUtils.getCurInputFileStartOffset == file.start &&
-        InputFileUtils.getCurInputFileLength == file.length
-    } else {
-      false
-    }
-  } else {
-    true
-  }
-
-  override def next(): ColumnarBatch = {
-    if (!hasNext) {
-      throw new NoSuchElementException("No more elements")
-    }
-    try {
-      postProcessors.get(file).process(lastBatch.get)
-    } finally {
-      lastBatchHolder(0) = None
+      deletionVector.foreach { dv =>
+        val oldVector = deletionVectors.put(icebergFile, dv)
+        require(oldVector == null,
+          "Iceberg parquet partition file deletion vector already exists!")
+      }
+      // Publish the post-processor last. Its presence tells the combiner that the DV state for
+      // this file is final and can be checked without racing filterBlock initialization.
+      val oldProcessor = postProcessors.put(icebergFile, postProcessor)
+      require(oldProcessor == null,
+        "Iceberg parquet partition file post processor already exists!")
+      filteredParquet
     }
   }
 }

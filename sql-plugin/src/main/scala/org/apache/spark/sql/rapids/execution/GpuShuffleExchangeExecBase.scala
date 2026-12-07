@@ -16,6 +16,8 @@
 
 package org.apache.spark.sql.rapids.execution
 
+import java.io.{ObjectInputStream, ObjectOutputStream}
+
 import scala.collection.AbstractIterator
 import scala.concurrent.Future
 
@@ -26,23 +28,23 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRow
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
 import com.nvidia.spark.rapids.shims.{GpuHashPartitioning, GpuRangePartitioning, ShimUnaryExecNode, ShuffleOriginUtil, SparkShimImpl}
 
-import org.apache.spark.{MapOutputStatistics, ShuffleDependency}
+import org.apache.spark.{MapOutputStatistics, Partition, ShuffleDependency, SparkContext, SparkEnv, SparkException, TaskContext}
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{DeterministicLevel, MapPartitionsRDD, RDD, RDDCheckpointData}
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{ExecSubqueryExpression, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.exchange.{Exchange, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.metric._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.GpuShuffleDependency
+import org.apache.spark.sql.rapids.{GpuRoundRobinShuffleRetry, GpuShuffleDependency}
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase.createAdditionalExchangeMetrics
 import org.apache.spark.sql.rapids.shims.SparkSessionUtils
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.MutablePair
 
@@ -180,6 +182,8 @@ abstract class GpuShuffleExchangeExecBase(
   private lazy val kudoBufferCopyMeasurementEnabled = RapidsConf
     .SHUFFLE_KUDO_SERIALIZER_MEASURE_BUFFER_COPY_ENABLED
     .get(child.conf)
+  private lazy val rangeInputBatchingEnabled = RapidsConf
+    .RANGE_SHUFFLE_INPUT_BATCHING_ENABLED.get(child.conf)
 
   private lazy val useGPUShuffle = {
     gpuOutputPartitioning match {
@@ -241,6 +245,35 @@ abstract class GpuShuffleExchangeExecBase(
 
   @transient lazy val inputBatchRDD: RDD[ColumnarBatch] = child.executeColumnar()
 
+  @transient private lazy val rangeBoundaryPlan: Option[GpuRangeBoundaryExec] =
+    gpuOutputPartitioning match {
+      case range: GpuRangePartitioning
+          if RapidsConf.RANGE_PARTITIONING_SAMPLE_KEYS_ONLY.get(child.conf) =>
+        GpuRangeBoundaryPlan.build(child, range.gpuOrdering)
+      case _ =>
+        None
+    }
+
+  private def expressionSubqueries(expression: Expression): Seq[SparkPlan] = {
+    val nested = expression.children.flatMap(expressionSubqueries)
+    expression match {
+      case subquery: ExecSubqueryExpression => nested :+ subquery.plan
+      case _ => nested
+    }
+  }
+
+  // Boundary collection is an auxiliary query of the exchange. Exposing it through Spark's
+  // subquery mechanism makes its physical operators and native metrics part of the SQL plan.
+  @transient override lazy val subqueries: Seq[SparkPlan] =
+    expressions.flatMap(expressionSubqueries) ++ rangeBoundaryPlan.toSeq
+
+  /**
+   * Returns the GPU partitioning used to build the shuffle dependency. Distributions whose
+   * physical partition count depends on the input RDD can override this hook.
+   */
+  protected def gpuOutputPartitioningForShuffle(inputNumPartitions: Int): GpuPartitioning =
+    gpuOutputPartitioning
+
   /**
    * A `ShuffleDependency` that will partition columnar batches of its child based on
    * the partitioning scheme defined in `newPartitioning`. Those partitions of
@@ -250,21 +283,27 @@ abstract class GpuShuffleExchangeExecBase(
   lazy val shuffleDependencyColumnar : ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val descendantOpTimeMetrics = getDescendantOpTimeMetrics
     val opTimeNewShuffleWrite = allMetrics.get(OP_TIME_NEW_SHUFFLE_WRITE)
+    val shuffleOutputPartitioning =
+      gpuOutputPartitioningForShuffle(inputBatchRDD.getNumPartitions)
     
-    GpuShuffleExchangeExecBase.prepareBatchShuffleDependency(
+    val dependency = GpuShuffleExchangeExecBase.prepareBatchShuffleDependency(
       inputBatchRDD,
       child.output,
-      gpuOutputPartitioning,
+      shuffleOutputPartitioning,
       sparkTypes,
       serializer,
       useGPUShuffle,
       useMultiThreadedShuffle,
+      rangeInputBatchingEnabled,
       allMetrics,
       writeMetrics,
       additionalMetrics,
       opTimeNewShuffleWrite,
       descendantOpTimeMetrics,
-      enableOpTimeTrackingRdd)
+      enableOpTimeTrackingRdd,
+      rangeBoundaryPlan)
+    UcxShuffleReclaimAdmission.admit(this, dependency)
+    dependency
   }
 
   /**
@@ -274,6 +313,17 @@ abstract class GpuShuffleExchangeExecBase(
 
   protected override def doExecute(): RDD[InternalRow] =
     throw new IllegalStateException(s"Row-based execution should not occur for $this")
+
+  private[execution] def executeDriverlessBroadcastBuild(
+      schema: StructType,
+      output: Seq[Attribute],
+      joinMetrics: Map[String, GpuMetric],
+      conf: RapidsConf): RDD[ColumnarBatch] = executeQuery {
+    SparkShimImpl.attachTreeIfSupported(this, "execute") {
+      executeColumnarRDD(new DriverlessBroadcastBuildRDD(shuffleDependencyColumnar,
+        metrics ++ readMetrics, schema, output, joinMetrics, conf))
+    }
+  }
 
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = SparkShimImpl
     .attachTreeIfSupported(this, "execute") {
@@ -313,6 +363,29 @@ object GpuShuffleExchangeExecBase {
     "rapidsThreadedWriterSerializationWaitTime"
   val METRIC_DESC_THREADED_WRITER_SERIALIZATION_WAIT_TIME =
     "threaded writer serialization wait time"
+  val METRIC_THREADED_WRITER_INPUT_FETCH_TIME = "rapidsThreadedWriterInputFetchTime"
+  val METRIC_DESC_THREADED_WRITER_INPUT_FETCH_TIME =
+    "threaded writer input fetch time (records.hasNext/next)"
+
+  // New metrics for shuffle read wall time breakdown
+  val METRIC_THREADED_READER_IO_WAIT_TIME = "rapidsThreadedReaderIoWaitTime"
+  val METRIC_DESC_THREADED_READER_IO_WAIT_TIME =
+    "threaded reader time waiting for IO (fetcherIterator.next)"
+  val METRIC_THREADED_READER_DESER_WAIT_TIME = "rapidsThreadedReaderDeserWaitTime"
+  val METRIC_DESC_THREADED_READER_DESER_WAIT_TIME =
+    "threaded reader time waiting for background deserialization (future.get + queued.take)"
+  val METRIC_THREADED_READER_LIMITER_ACQUIRE_COUNT =
+    "rapidsThreadedReaderLimiterAcquireCount"
+  val METRIC_DESC_THREADED_READER_LIMITER_ACQUIRE_COUNT =
+    "threaded reader total number of limiter.acquire() calls"
+  val METRIC_THREADED_READER_LIMITER_ACQUIRE_FAIL_COUNT =
+    "rapidsThreadedReaderLimiterAcquireFailCount"
+  val METRIC_DESC_THREADED_READER_LIMITER_ACQUIRE_FAIL_COUNT =
+    "threaded reader number of times limiter.acquire() returned false"
+  val METRIC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT =
+    "rapidsThreadedReaderLimiterPendingBlockCount"
+  val METRIC_DESC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT =
+    "threaded reader number of blocks deferred due to limiter being full"
 
   def createAdditionalExchangeMetrics(gpu: GpuExec): Map[String, GpuMetric] = Map(
     // dataSize and dataReadSize are uncompressed, one is on write and the other on read
@@ -337,7 +410,25 @@ object GpuShuffleExchangeExecBase {
           METRIC_DESC_THREADED_WRITER_LIMITER_WAIT_TIME),
     METRIC_THREADED_WRITER_SERIALIZATION_WAIT_TIME ->
         gpu.createNanoTimingMetric(DEBUG_LEVEL,
-          METRIC_DESC_THREADED_WRITER_SERIALIZATION_WAIT_TIME)
+          METRIC_DESC_THREADED_WRITER_SERIALIZATION_WAIT_TIME),
+    METRIC_THREADED_WRITER_INPUT_FETCH_TIME ->
+        gpu.createNanoTimingMetric(DEBUG_LEVEL,
+          METRIC_DESC_THREADED_WRITER_INPUT_FETCH_TIME),
+    METRIC_THREADED_READER_IO_WAIT_TIME ->
+        gpu.createNanoTimingMetric(DEBUG_LEVEL,
+          METRIC_DESC_THREADED_READER_IO_WAIT_TIME),
+    METRIC_THREADED_READER_DESER_WAIT_TIME ->
+        gpu.createNanoTimingMetric(DEBUG_LEVEL,
+          METRIC_DESC_THREADED_READER_DESER_WAIT_TIME),
+    METRIC_THREADED_READER_LIMITER_ACQUIRE_COUNT ->
+        gpu.createMetric(DEBUG_LEVEL,
+          METRIC_DESC_THREADED_READER_LIMITER_ACQUIRE_COUNT),
+    METRIC_THREADED_READER_LIMITER_ACQUIRE_FAIL_COUNT ->
+        gpu.createMetric(DEBUG_LEVEL,
+          METRIC_DESC_THREADED_READER_LIMITER_ACQUIRE_FAIL_COUNT),
+    METRIC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT ->
+        gpu.createMetric(DEBUG_LEVEL,
+          METRIC_DESC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT)
   )
 
   def prepareBatchShuffleDependency(
@@ -348,12 +439,14 @@ object GpuShuffleExchangeExecBase {
       serializer: Serializer,
       useGPUShuffle: Boolean,
       useMultiThreadedShuffle: Boolean,
+      rangeInputBatchingEnabled: Boolean,
       metrics: Map[String, GpuMetric],
       writeMetrics: Map[String, SQLMetric],
       additionalMetrics: Map[String, GpuMetric],
       opTimeNewShuffleWrite: Option[GpuMetric] = None,
       descendantOpTimeMetrics: Seq[GpuMetric] = Seq.empty,
-      enableOpTimeTrackingRdd: Boolean = true)
+      enableOpTimeTrackingRdd: Boolean = true,
+      rangeBoundaryPlan: Option[GpuRangeBoundaryExec] = None)
   : ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val isRoundRobin = newPartitioning match {
       case _: GpuRoundRobinPartitioning => true
@@ -365,8 +458,9 @@ object GpuShuffleExchangeExecBase {
      * here sorts on the GPU over all columns of the table in ascending order and nulls as smallest.
      * This essentially means the results are not one to one w.r.t. the row hashcode based sort.
      * As long as we don't mix and match repartition() between CPU and GPU this should not be a
-     * concern. Latest spark behavior does not even require this sort as it fails the upstream
-     * task when indeterminate tasks re-run.
+     * concern. Sorting within each batch does not make round-robin partition assignments
+     * repeatable when batch boundaries change, including during split-and-retry. The map RDD
+     * below must therefore mark multi-partition round-robin output as indeterminate.
      */
     val newRdd = if (isRoundRobin && SQLConf.get.sortBeforeRepartition) {
       val boundReferences = outputAttributes.zipWithIndex.map { case (attr, index) =>
@@ -382,7 +476,9 @@ object GpuShuffleExchangeExecBase {
       rdd
     }
     val partitioner: GpuExpression = getPartitioner(newRdd, outputAttributes,
-      newPartitioning, metrics)
+      newPartitioning, metrics, rangeBoundaryPlan)
+    val useRangeInputBatching = rangeInputBatchingEnabled &&
+      newPartitioning.isInstanceOf[GpuRangePartitioning]
     // Inject debugging subMetrics, such as D2HTime before SliceOnCpu
     // The injected metrics will be serialized as the members of GpuPartitioning
     partitioner match {
@@ -395,8 +491,10 @@ object GpuShuffleExchangeExecBase {
         partitioner.columnarEvalAny(batch)
       }
     }
-    val rddWithPartitionIds: RDD[Product2[Int, ColumnarBatch]] = {
-      newRdd.mapPartitions { iter =>
+    val isIndeterminate = isRoundRobin && newPartitioning.numPartitions > 1
+    val roundRobinRetryGuard = if (isIndeterminate) Some(new GpuRoundRobinShuffleRetry) else None
+    val rddWithPartitionIds: RDD[Product2[Int, ColumnarBatch]] = newRdd.withScope {
+      val partitionBatches = newRdd.sparkContext.clean { (iter: Iterator[ColumnarBatch]) =>
         val getParts = getPartitioned
         new AbstractIterator[Product2[Int, ColumnarBatch]] {
           private var partitionedIter: Iterator[Array[(ColumnarBatch, Int)]] =
@@ -404,6 +502,8 @@ object GpuShuffleExchangeExecBase {
           private var partitioned: Array[(ColumnarBatch, Int)] = _
           private var at = 0
           private val mutablePair = new MutablePair[Int, ColumnarBatch]()
+          private def rangeInput[T](body: => T): T =
+            RangeInputBatching.withRangeInput(useRangeInputBatching)(body)
           private def partNextBatch(): Unit = {
             if (partitioned != null) {
               partitioned.map(_._1).safeClose()
@@ -411,11 +511,11 @@ object GpuShuffleExchangeExecBase {
               at = 0
             }
             // Try to fill partitionedIter from iter if it's empty
-            if (!partitionedIter.hasNext && iter.hasNext) {
-              var batch = iter.next()
-              while (batch.numRows == 0 && iter.hasNext) {
+            if (!partitionedIter.hasNext && rangeInput(iter.hasNext)) {
+              var batch = rangeInput(iter.next())
+              while (batch.numRows == 0 && rangeInput(iter.hasNext)) {
                 batch.close()
-                batch = iter.next()
+                batch = rangeInput(iter.next())
               }
               // Get a non-empty batch or the last batch. So still need to
               // check if it is empty for the later case.
@@ -464,6 +564,49 @@ object GpuShuffleExchangeExecBase {
           }
         }
       }
+      new MapPartitionsRDD[Product2[Int, ColumnarBatch], ColumnarBatch](
+        newRdd, (_, _, iter) => partitionBatches(iter)) {
+        // Fail closed outside Spark's task-binary serialization path. Each new map-stage
+        // attempt takes a fresh driver snapshot of this dependency's reader history.
+        @transient private var rejectMapRetry = true
+
+        private def writeObject(out: ObjectOutputStream): Unit = {
+          // DAGScheduler serializes each attempt under this lock on its event thread.
+          // ClosureCleaner pre-serialization does not hold it and must keep a rejecting snapshot.
+          val rejectRetry = !isIndeterminate || !Thread.holdsLock(RDDCheckpointData) ||
+            SparkEnv.get.executorId != SparkContext.DRIVER_IDENTIFIER ||
+            roundRobinRetryGuard.forall(_.hasSubmittedReader)
+          out.defaultWriteObject()
+          out.writeBoolean(rejectRetry)
+        }
+
+        private def readObject(in: ObjectInputStream): Unit = {
+          in.defaultReadObject()
+          rejectMapRetry = in.readBoolean()
+        }
+
+        override def compute(
+            split: Partition,
+            context: TaskContext): Iterator[Product2[Int, ColumnarBatch]] = {
+          // A reader submitted before the rerun may still return a result from the old output.
+          if (isIndeterminate && rejectMapRetry) {
+            throw new SparkException("Cannot retry a GPU round-robin shuffle with indeterminate " +
+              "output after a reader was submitted because batch boundaries can change between " +
+              "attempts. Rerun with a new DataFrame, unpersisting a cached one first, or set " +
+              "spark.cudf.sql.partitioning.RoundRobinPartitioning=false to repartition " +
+              "on the CPU.")
+          }
+          super.compute(split, context)
+        }
+
+        override protected def getOutputDeterministicLevel: DeterministicLevel.Value = {
+          if (isIndeterminate) {
+            DeterministicLevel.INDETERMINATE
+          } else {
+            super.getOutputDeterministicLevel
+          }
+        }
+      }
     }
 
     // Apply OP_TIME_NEW tracking to rddWithPartitionIds if opTimeNewMetric is provided
@@ -490,6 +633,7 @@ object GpuShuffleExchangeExecBase {
       useMultiThreadedShuffle = useMultiThreadedShuffle,
       metrics = GpuMetric.unwrap(additionalMetrics))
 
+    dependency.roundRobinRetryGuard = roundRobinRetryGuard
     dependency
   }
 
@@ -497,16 +641,32 @@ object GpuShuffleExchangeExecBase {
     rdd: RDD[ColumnarBatch],
     outputAttributes: Seq[Attribute],
     newPartitioning: GpuPartitioning,
-    metrics: Map[String, GpuMetric]): GpuExpression with GpuPartitioning = {
+    metrics: Map[String, GpuMetric],
+    rangeBoundaryPlan: Option[GpuRangeBoundaryExec]): GpuExpression with GpuPartitioning = {
     newPartitioning match {
       case h: GpuHashPartitioning =>
         GpuBindReferences.bindReference(h, outputAttributes, metrics)
       case r: GpuRangePartitioning =>
         val sorter = new GpuSorter(r.gpuOrdering, outputAttributes, metrics)
-        val bounds = GpuRangePartitioner.createRangeBounds(r.numPartitions, sorter,
-          rdd, SQLConf.get.rangeExchangeSampleSizePerPartition)
+        val (boundaryRdd, boundarySorter, boundaryProjection) = rangeBoundaryPlan match {
+          case Some(plan) =>
+            val projectList = plan.output.map { boundaryAttr =>
+              val ordinal = outputAttributes.indexWhere(_.exprId == boundaryAttr.exprId)
+              require(ordinal >= 0,
+                s"Range boundary attribute $boundaryAttr is missing from the shuffle input")
+              GpuBoundReference(ordinal, boundaryAttr.dataType, boundaryAttr.nullable)(
+                boundaryAttr.exprId, boundaryAttr.name)
+            }
+            (plan.executeColumnar(),
+              new GpuSorter(r.gpuOrdering, plan.output, metrics), Some(projectList))
+          case None =>
+            (rdd, sorter, None)
+        }
+        val bounds = GpuRangePartitioner.createRangeBounds(r.numPartitions, boundarySorter,
+          boundaryRdd, SQLConf.get.rangeExchangeSampleSizePerPartition)
         // No need to bind arguments for the GpuRangePartitioner. The Sorter has already done it
-        new GpuRangePartitioner(bounds, sorter)
+        new GpuRangePartitioner(bounds, sorter,
+          boundaryProjection.map(_ => boundarySorter), boundaryProjection)
       case GpuSinglePartitioning =>
         GpuSinglePartitioning
       case rrp: GpuRoundRobinPartitioning =>

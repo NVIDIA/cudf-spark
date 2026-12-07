@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,23 +17,27 @@
 package com.nvidia.spark.rapids.delta
 
 import com.nvidia.spark.rapids.{
-  AppendDataExecV1Meta, 
-  AtomicCreateTableAsSelectExecMeta, 
-  AtomicReplaceTableAsSelectExecMeta, 
-  CreatableRelationProviderRule, 
-  ExecRule, 
-  ExprRule, 
-  GpuExec, 
-  OverwriteByExpressionExecV1Meta, 
-  RunnableCommandRule, 
-  ShimLoaderTemp, 
+  AppendDataExecV1Meta,
+  AtomicCreateTableAsSelectExecMeta,
+  AtomicReplaceTableAsSelectExecMeta,
+  CreatableRelationProviderRule,
+  DataWritingCommandRule,
+  ExecRule,
+  ExprRule,
+  GpuExec,
+  OverwriteByExpressionExecV1Meta,
+  RapidsConf,
+  RunnableCommandRule,
+  ScanRule,
+  ShimLoaderTemp,
   SparkPlanMeta
 }
 
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.connector.catalog.{StagingTableCatalog, SupportsWrite}
+import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan, SparkStrategy}
-import org.apache.spark.sql.execution.command.RunnableCommand
+import org.apache.spark.sql.execution.command.{DataWritingCommand, RunnableCommand}
 import org.apache.spark.sql.execution.datasources.{FileFormat, HadoopFsRelation}
 import org.apache.spark.sql.execution.datasources.v2.{AppendDataExecV1, AtomicCreateTableAsSelectExec, AtomicReplaceTableAsSelectExec, OverwriteByExpressionExecV1}
 import org.apache.spark.sql.sources.CreatableRelationProvider
@@ -45,6 +49,8 @@ trait DeltaProbe {
 
 /** Interfaces to avoid accessing the optional Delta Lake jars directly in common code. */
 trait DeltaProvider {
+  def getScans: Map[Class[_ <: Scan], ScanRule[_ <: Scan]] = Map.empty
+
   def getCreatableRelationRules: Map[Class[_ <: CreatableRelationProvider],
       CreatableRelationProviderRule[_ <: CreatableRelationProvider]]
 
@@ -52,6 +58,9 @@ trait DeltaProvider {
 
   def getRunnableCommandRules: Map[Class[_ <: RunnableCommand],
       RunnableCommandRule[_ <: RunnableCommand]]
+
+  def getDataWritingCommandRules: Map[Class[_ <: DataWritingCommand],
+      DataWritingCommandRule[_ <: DataWritingCommand]] = Map.empty
 
   def getStrategyRules: Seq[SparkStrategy]
 
@@ -63,7 +72,7 @@ trait DeltaProvider {
 
   def tagSupportForGpuFileSourceScan(meta: SparkPlanMeta[FileSourceScanExec]): Unit
 
-  def getReadFileFormat(relation: HadoopFsRelation): FileFormat
+  def getReadFileFormat(relation: HadoopFsRelation, rapidsConf: RapidsConf): FileFormat
 
   def isSupportedCatalog(catalogClass: Class[_ <: StagingTableCatalog]): Boolean
 
@@ -92,6 +101,16 @@ trait DeltaProvider {
   def convertToGpu(
       cpuExec: OverwriteByExpressionExecV1,
       meta: OverwriteByExpressionExecV1Meta): GpuExec
+
+  /**
+   * Returns true if deletion vector predicate pushdown is enabled via configuration.
+   */
+  def isPushDVPredicateDownEnabled(conf: RapidsConf): Boolean = false
+
+  /**
+   * Tries to push down deletion vector predicates to the scan.
+   */
+  def tryPushDVPredicateDownToScan(plan: SparkPlan): SparkPlan = plan
 
   def pruneFileMetadata(plan: SparkPlan): SparkPlan = plan
 
@@ -124,7 +143,7 @@ object NoDeltaProvider extends DeltaProvider {
   override def tagSupportForGpuFileSourceScan(meta: SparkPlanMeta[FileSourceScanExec]): Unit =
     throw new IllegalStateException("unsupported format")
 
-  override def getReadFileFormat(relation: HadoopFsRelation): FileFormat =
+  override def getReadFileFormat(relation: HadoopFsRelation, rapidsConf: RapidsConf): FileFormat =
     throw new IllegalStateException("unsupported format")
 
   override def isSupportedCatalog(catalogClass: Class[_ <: StagingTableCatalog]): Boolean = false

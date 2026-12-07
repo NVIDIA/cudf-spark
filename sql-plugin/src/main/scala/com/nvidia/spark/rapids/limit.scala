@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -193,13 +193,42 @@ class GpuCollectLimitMeta(
   override val childParts: scala.Seq[PartMeta[_]] =
     Seq(GpuOverrides.wrapPart(collectLimit.outputPartitioning, conf, Some(this)))
 
-  override def convertToGpu(): GpuExec =
+  override def tagPlanForGpu(): Unit = {
+    // Use full class name to avoid compile errors on Spark versions
+    // where CommandResultExec (added in 3.2) does not exist.
+    val childClass = collectLimit.child.getClass.getName
+    if (childClass.endsWith(
+          ".execution.CommandResultExec") ||
+        childClass.endsWith(
+          ".execution.command.ExecutedCommandExec")) {
+      willNotWorkOnGpu(
+        s"child ${collectLimit.child.getClass.getSimpleName}" +
+        " already provides pre-computed results; replacing" +
+        " CollectLimit would trigger an unnecessary Spark job")
+    }
+    // When the child cannot run on GPU, fall back the entire
+    // CollectLimit to CPU. CPU CollectLimitExec.doExecute() applies
+    // per-partition .take(limit) that stops upstream iterators early,
+    // which is strictly better than row-to-columnar conversion
+    // followed by GPU limiting.
+    if (!childPlans.head.canThisBeReplaced) {
+      willNotWorkOnGpu(
+        "child cannot run on GPU; falling back entire" +
+        " CollectLimit to CPU to preserve per-partition" +
+        " row-level .take(limit) optimization")
+    }
+  }
+
+  protected def buildCollectLimitGpu(offset: Int): GpuExec = {
     GpuGlobalLimitExec(collectLimit.limit,
       GpuShuffleExchangeExec(
         GpuSinglePartitioning,
         GpuLocalLimitExec(collectLimit.limit, childPlans.head.convertIfNeeded()),
         ENSURE_REQUIREMENTS
-      )(SinglePartition), 0)
+      )(SinglePartition), offset)
+  }
+
+  override def convertToGpu(): GpuExec = buildCollectLimitGpu(0)
 }
 
 object GpuTopN {
@@ -207,19 +236,24 @@ object GpuTopN {
       b: ColumnarBatch,
       concatTime: GpuMetric): ColumnarBatch = {
     NvtxIdWithMetrics(NvtxRegistry.READ_N_CONCAT, concatTime) {
-      val dataTypes = GpuColumnVector.extractTypes(b)
-      val aTable = withResource(a) { a =>
-        GpuColumnVector.from(a)
-      }
-      val ret = withResource(aTable) { aTable =>
-        withResource(b) { b =>
-          withResource(GpuColumnVector.from(b)) { bTable =>
-            Table.concatenate(aTable, bTable)
+      if (a.numCols() == 0) {
+        // Rows-only batches concatenate by row count.
+        ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(Array(a, b), Array.empty)
+      } else {
+        val dataTypes = GpuColumnVector.extractTypes(b)
+        val aTable = withResource(a) { a =>
+          GpuColumnVector.from(a)
+        }
+        val ret = withResource(aTable) { aTable =>
+          withResource(b) { b =>
+            withResource(GpuColumnVector.from(b)) { bTable =>
+              Table.concatenate(aTable, bTable)
+            }
           }
         }
-      }
-      withResource(ret) { ret =>
-        GpuColumnVector.from(ret, dataTypes)
+        withResource(ret) { ret =>
+          GpuColumnVector.from(ret, dataTypes)
+        }
       }
     }
   }
@@ -298,7 +332,10 @@ object GpuTopN {
                 sortAndTakeNClose(limit, sorter, inputCb, sortTime)
               } else { // pending is not empty
                 val totalSize = attempt.sizeInBytes + pending.get.sizeInBytes
-                val tmpCb = if (totalSize > Int.MaxValue) {
+                val tmpCb = if (inputCb.numCols() == 0) {
+                  // A rows-only batch has no size to check, so take only the rows still needed.
+                  sortAndTakeNClose(limit - pending.get.numRows(), sorter, inputCb, sortTime)
+                } else if (totalSize > Int.MaxValue) {
                   // The intermediate size is likely big enough we don't want to risk an overflow,
                   // so sort/slice before we concat and sort/slice again.
                   sortAndTakeNClose(limit, sorter, inputCb, sortTime)
@@ -372,7 +409,11 @@ case class GpuTopN(
     NUM_INPUT_BATCHES -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_INPUT_BATCHES),
     OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
     SORT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_SORT_TIME),
-    CONCAT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_CONCAT_TIME)
+    CONCAT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_CONCAT_TIME),
+    CPU_BRIDGE_PROCESSING_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
+      DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),
+    CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
+      DESCRIPTION_CPU_BRIDGE_WAIT_TIME)
   )
 
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {

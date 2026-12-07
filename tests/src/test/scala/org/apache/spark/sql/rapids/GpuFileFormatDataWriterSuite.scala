@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,14 +15,28 @@
  */
 package org.apache.spark.sql.rapids
 
-import ai.rapids.cudf.{Rmm, RmmAllocationMode, TableWriter}
-import com.nvidia.spark.rapids.{ColumnarOutputWriter, ColumnarOutputWriterFactory, GpuColumnVector, GpuLiteral, NvtxId, NvtxRegistry, RapidsConf, ScalableTaskCompletion}
+import java.io.{IOException, OutputStream}
+import java.net.URI
+import java.util.concurrent.{ExecutorService, TimeUnit}
+
+import scala.collection.mutable.ArrayBuffer
+
+import ai.rapids.cudf.{CudaFatalException, HostMemoryBuffer, Rmm, RmmAllocationMode, Table,
+  TableWriter}
+import com.nvidia.spark.rapids.{ColumnarOutputWriter, ColumnarOutputWriterFactory, GpuBoundReference, GpuColumnVector, GpuLiteral, NvtxId, NvtxRegistry, RapidsConf, ScalableTaskCompletion, SpillableColumnarBatch}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.jni.{GpuRetryOOM, GpuSplitAndRetryOOM}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
+import com.nvidia.spark.rapids.io.async.{AsyncOutputStream, HostMemoryThrottle, ThrottlingExecutor, TrafficController}
+import com.nvidia.spark.rapids.jni.{CpuRetryOOM, GpuRetryOOM, GpuSplitAndRetryOOM}
 import com.nvidia.spark.rapids.spill.SpillFramework
+import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.FSDataOutputStream
+import org.apache.hadoop.fs.{FileStatus, FileSystem, FSDataInputStream, FSDataOutputStream, Path}
+import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.mapred.TaskAttemptContext
+import org.apache.hadoop.util.Progressable
+import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito._
 import org.scalatest.BeforeAndAfterEach
@@ -31,11 +45,14 @@ import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.SparkConf
 import org.apache.spark.internal.io.FileCommitProtocol
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, ExprId, SortOrder}
 import org.apache.spark.sql.execution.datasources.WriteTaskStats
 import org.apache.spark.sql.rapids.GpuFileFormatWriter.GpuConcurrentOutputWriterSpec
-import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
+import org.apache.spark.sql.types.{DataType, DoubleType, FloatType, IntegerType, StringType, StructField, StructType}
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 
 class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
@@ -71,7 +88,10 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     // check for leaks
     override def transformAndClose(cb: ColumnarBatch): ColumnarBatch = cb
     override val tableWriter: TableWriter = mock[TableWriter]
+    var nativeGpuOomRetryEnabled: Boolean = true
+    override protected def canRetryGpuOomFromNativeWrite: Boolean = nativeGpuOomRetryEnabled
     override def getOutputStream: FSDataOutputStream = mock[FSDataOutputStream]
+    def outputStreamMock: FSDataOutputStream = outputStream.asInstanceOf[FSDataOutputStream]
     override def path(): String = null
     private var throwOnce: Option[Throwable] = None
     override def bufferBatchAndClose(batch: ColumnarBatch): Long = {
@@ -90,6 +110,137 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
       throwOnce = Some(exception)
     }
 
+  }
+
+  /** Records what reaches it and the thread that closed it; can fail its writes or its close. */
+  class RecordingOutputStream(
+      writeFailure: IOException = null,
+      closeFailure: Throwable = null) extends OutputStream {
+    @volatile var bytesWritten: Int = 0
+    @volatile var closeCount: Int = 0
+    @volatile var closeThread: Thread = _
+    @volatile var interruptedAtClose: Boolean = false
+
+    override def write(b: Int): Unit = write(Array(b.toByte), 0, 1)
+
+    override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+      if (writeFailure != null) {
+        throw writeFailure
+      }
+      bytesWritten += len
+    }
+
+    override def close(): Unit = {
+      closeCount += 1
+      closeThread = Thread.currentThread()
+      interruptedAtClose = Thread.currentThread().isInterrupted
+      if (closeFailure != null) {
+        throw closeFailure
+      }
+    }
+  }
+
+  // ColumnarOutputWriter opens its stream in its constructor, before a subclass's own fields
+  // are set, so StreamOutputWriter takes the stream from here.
+  private var nextWriterStream: OutputStream = _
+
+  /** A writer over a given stream that encodes nothing, so closing it needs no GPU work. */
+  class StreamOutputWriter(debugPath: Option[String] = None) extends ColumnarOutputWriter(
+      mockTaskAttemptContext,
+      StructType(Seq.empty),
+      NvtxRegistry.FILE_FORMAT_WRITE,
+      false,
+      Seq.empty,
+      debugPath,
+      rapidsFileIO = mockJobDescription.fileIO) {
+    override val tableWriter: TableWriter = mock[TableWriter]
+    override def getOutputStream: OutputStream = nextWriterStream
+    override def path(): String = null
+    override def bufferBatchAndClose(batch: ColumnarBatch): Long = {
+      batch.close()
+      0L
+    }
+
+    /** Buffers `len` bytes, which close() writes to the stream before closing it. */
+    def bufferBytes(len: Int): Unit = handleBuffer(HostMemoryBuffer.allocate(len), len)
+
+    /** Closes the way a writer that returns its footer does. */
+    def closeReturning(footer: AutoCloseable): AutoCloseable = closeAndReturn(footer)
+
+    /** Encodes `batch` as a real writer does, which also writes it to the debug stream. */
+    def encode(batch: ColumnarBatch): Long = super.bufferBatchAndClose(batch)
+  }
+
+  /** A writer over `stream`, with `debugStream` as its debug dump when that is set. */
+  def streamOutputWriter(
+      stream: OutputStream,
+      debugStream: OutputStream = null): StreamOutputWriter = {
+    resetMocks()
+    nextWriterStream = stream
+    if (debugStream == null) {
+      new StreamOutputWriter
+    } else {
+      // The writer opens its debug dump through the task's Hadoop configuration.
+      val conf = new Configuration(false)
+      conf.setClass("fs.probe.impl", classOf[DebugStreamFileSystem], classOf[FileSystem])
+      conf.setBoolean("fs.probe.impl.disable.cache", true)
+      when(mockTaskAttemptContext.getConfiguration).thenReturn(conf)
+      DebugStreamFileSystem.nextStream = debugStream
+      new StreamOutputWriter(Some("probe:/debug"))
+    }
+  }
+
+  private val asyncWriterThreadName = "GpuFileFormatDataWriterSuite async output"
+
+  /** The pools asyncOutputStream made in this test, stopped afterwards in case no close did. */
+  private var asyncPools: List[ExecutorService] = Nil
+
+  /** An async stream over `delegate`, with the pool that runs its writes and its close. */
+  def asyncOutputStream(delegate: OutputStream): (AsyncOutputStream, ExecutorService) = {
+    val pool = TrampolineUtil.newDaemonSingleThreadExecutor(asyncWriterThreadName)
+    asyncPools ::= pool
+    val throttle = new TrafficController(new HostMemoryThrottle(Long.MaxValue)) {}
+    (new AsyncOutputStream(() => delegate, new ThrottlingExecutor(pool, throttle, _ => ())), pool)
+  }
+
+  def assertClosedOnWriterThread(delegate: RecordingOutputStream, pool: ExecutorService): Unit = {
+    assert(delegate.closeCount == 1)
+    assert(delegate.closeThread.getName == asyncWriterThreadName)
+    assert(pool.isTerminated)
+  }
+
+  /**
+   * Runs `body` on a new thread, interrupted first if `interruptFirst`, so the test runner's own
+   * interrupt status is never touched. Returns what `body` threw, and whether the thread was
+   * interrupted when `body` finished.
+   */
+  def runOnNewThread(interruptFirst: Boolean)(body: => Unit): (Option[Throwable], Boolean) = {
+    var thrown: Option[Throwable] = None
+    var interruptedAfter = false
+    val thread = new Thread(() => {
+      if (interruptFirst) {
+        Thread.currentThread().interrupt()
+      }
+      try {
+        body
+      } catch {
+        case t: Throwable => thrown = Some(t)
+      }
+      interruptedAfter = Thread.currentThread().isInterrupted
+    })
+    thread.setDaemon(true)
+    thread.start()
+    try {
+      thread.join(TimeUnit.MINUTES.toMillis(1))
+      assert(!thread.isAlive, "the closing thread did not finish")
+    } finally {
+      if (thread.isAlive) {
+        // Do not leave the thread blocked behind a failed test.
+        thread.interrupt()
+        thread.join(TimeUnit.SECONDS.toMillis(1))
+      }
+    }
+    (thrown, interruptedAfter)
   }
 
   def mockOutputWriter(types: StructType, includeRetry: Boolean): Unit = {
@@ -186,8 +337,15 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
   }
 
   override def afterEach(): Unit = {
-    SpillFramework.shutdown()
-    Rmm.shutdown()
+    try {
+      // A test that failed before its writer closed would otherwise leave its pool running.
+      asyncPools.foreach(_.shutdownNow())
+      asyncPools.foreach(_.awaitTermination(10, TimeUnit.SECONDS))
+    } finally {
+      asyncPools = Nil
+      SpillFramework.shutdown()
+      Rmm.shutdown()
+    }
   }
 
   def buildEmptyBatch: ColumnarBatch =
@@ -322,6 +480,170 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
+  test("CPU OOM during a native file write must fail the task") {
+    resetMocks()
+    includeRetry = true
+    val cb = buildBatchWithPartitionedCol(1, 2, 3)
+    withColumnarBatchesVerifyClosed(Seq(cb)) {
+      val nativeWriter = mockOutputWriter.tableWriter
+      doThrow(new CpuRetryOOM("native write failed"))
+        .when(nativeWriter).write(any[Table]())
+      val spillable = SpillableColumnarBatch(cb, ACTIVE_ON_DECK_PRIORITY)
+      val failure = intercept[IllegalStateException] {
+        mockOutputWriter.writeSpillableAndClose(spillable)
+      }
+      assert(failure.getSuppressed.exists(_.isInstanceOf[CpuRetryOOM]))
+      verify(nativeWriter, times(1)).write(any[Table]())
+    }
+  }
+
+  test("a native write error that withRetry would not retry is rethrown unchanged") {
+    resetMocks()
+    includeRetry = true
+    val cb = buildBatchWithPartitionedCol(1, 2, 3)
+    withColumnarBatchesVerifyClosed(Seq(cb)) {
+      val nativeWriter = mockOutputWriter.tableWriter
+      val writeError = new RuntimeException("native write failed")
+      doThrow(writeError).when(nativeWriter).write(any[Table]())
+      val spillable = SpillableColumnarBatch(cb, ACTIVE_ON_DECK_PRIORITY)
+      val failure = intercept[RuntimeException] {
+        mockOutputWriter.writeSpillableAndClose(spillable)
+      }
+      assert(failure eq writeError)
+      verify(nativeWriter, times(1)).write(any[Table]())
+    }
+  }
+
+  test("fatal CUDA errors in native write causes remain visible") {
+    resetMocks()
+    includeRetry = true
+    val cb = buildBatchWithPartitionedCol(1, 2, 3)
+    withColumnarBatchesVerifyClosed(Seq(cb)) {
+      val nativeWriter = mockOutputWriter.tableWriter
+      val fatalError = mock[CudaFatalException]
+      val writeError = new RuntimeException("native write failed", fatalError)
+      doThrow(writeError).when(nativeWriter).write(any[Table]())
+      val spillable = SpillableColumnarBatch(cb, ACTIVE_ON_DECK_PRIORITY)
+      val failure = intercept[RuntimeException] {
+        mockOutputWriter.writeSpillableAndClose(spillable)
+      }
+      assert(failure eq writeError)
+      assert(ExceptionUtils.getThrowableList(failure).contains(fatalError))
+      verify(nativeWriter, times(1)).write(any[Table]())
+    }
+  }
+
+  test("a wrapped native CPU OOM must fail the task") {
+    resetMocks()
+    includeRetry = true
+    val cb = buildBatchWithPartitionedCol(1, 2, 3)
+    withColumnarBatchesVerifyClosed(Seq(cb)) {
+      val nativeWriter = mockOutputWriter.tableWriter
+      val writeError = new RuntimeException("native write failed",
+        new CpuRetryOOM("host allocation failed"))
+      doThrow(writeError).when(nativeWriter).write(any[Table]())
+      val spillable = SpillableColumnarBatch(cb, ACTIVE_ON_DECK_PRIORITY)
+      val failure = intercept[IllegalStateException] {
+        mockOutputWriter.writeSpillableAndClose(spillable)
+      }
+      assert(failure.getSuppressed.exists(_ eq writeError))
+      verify(nativeWriter, times(1)).write(any[Table]())
+    }
+  }
+
+  test("Parquet native writer retries a GPU OOM") {
+    resetMocks()
+    includeRetry = true
+    val cb = buildBatchWithPartitionedCol(1, 2, 3)
+    withColumnarBatchesVerifyClosed(Seq(cb)) {
+      val nativeWriter = mockOutputWriter.tableWriter
+      doThrow(new GpuRetryOOM("native encoding failed"))
+        .doNothing()
+        .when(nativeWriter).write(any[Table]())
+      val spillable = SpillableColumnarBatch(cb, ACTIVE_ON_DECK_PRIORITY)
+      mockOutputWriter.writeSpillableAndClose(spillable)
+      verify(nativeWriter, times(2)).write(any[Table]())
+    }
+  }
+
+  test("native GPU OOM without retry opt-in must fail the task") {
+    resetMocks()
+    includeRetry = true
+    val cb = buildBatchWithPartitionedCol(1, 2, 3)
+    withColumnarBatchesVerifyClosed(Seq(cb)) {
+      mockOutputWriter.nativeGpuOomRetryEnabled = false
+      val nativeWriter = mockOutputWriter.tableWriter
+      doThrow(new GpuRetryOOM("native encoding failed"))
+        .when(nativeWriter).write(any[Table]())
+      val spillable = SpillableColumnarBatch(cb, ACTIVE_ON_DECK_PRIORITY)
+      val failure = intercept[IllegalStateException] {
+        mockOutputWriter.writeSpillableAndClose(spillable)
+      }
+      assert(failure.getSuppressed.exists(_.isInstanceOf[GpuRetryOOM]))
+      verify(nativeWriter, times(1)).write(any[Table]())
+    }
+  }
+
+  test("GPU OOM after native output must fail the task") {
+    Seq[Throwable](new GpuRetryOOM("retry after output"),
+      new GpuSplitAndRetryOOM("split after output")).foreach { oom =>
+      resetMocks()
+      includeRetry = true
+      val cb = buildBatchWithPartitionedCol(1, 2, 3)
+      withColumnarBatchesVerifyClosed(Seq(cb)) {
+        val nativeWriter = mockOutputWriter.tableWriter
+        closeOnExcept(HostMemoryBuffer.allocate(4)) { buffer =>
+          doAnswer { _ =>
+            mockOutputWriter.handleBuffer(buffer, 4)
+            throw oom
+          }.when(nativeWriter).write(any[Table]())
+
+          val spillable = SpillableColumnarBatch(cb, ACTIVE_ON_DECK_PRIORITY)
+          val failure = intercept[IllegalStateException] {
+            mockOutputWriter.writeSpillableAndClose(spillable)
+          }
+          assert(failure.getSuppressed.exists(_ eq oom))
+          verify(nativeWriter, times(1)).write(any[Table]())
+        }
+      }
+    }
+  }
+
+  test("GPU OOM on a later split preserves earlier split output") {
+    resetMocks()
+    includeRetry = true
+    val cb = buildBatchWithPartitionedCol(1, 2, 3, 4)
+    withColumnarBatchesVerifyClosed(Seq(cb)) {
+      val nativeWriter = mockOutputWriter.tableWriter
+      val payload = Array[Byte](1, 2, 3, 4)
+      closeOnExcept(HostMemoryBuffer.allocate(payload.length)) { buffer =>
+        buffer.setBytes(0, payload, 0, payload.length)
+        var attempts = 0
+        doAnswer { _ =>
+          attempts += 1
+          attempts match {
+            case 1 => throw new GpuSplitAndRetryOOM("split the input")
+            case 2 => mockOutputWriter.handleBuffer(buffer, payload.length)
+            case 3 => throw new GpuRetryOOM("retry the second split")
+            case _ => ()
+          }
+          null
+        }.when(nativeWriter).write(any[Table]())
+
+        val spillable = SpillableColumnarBatch(cb, ACTIVE_ON_DECK_PRIORITY)
+        mockOutputWriter.writeSpillableAndClose(spillable)
+
+        verify(nativeWriter, times(4)).write(any[Table]())
+        val written = ArgumentCaptor.forClass(classOf[Array[Byte]])
+        verify(mockOutputWriter.outputStreamMock).write(
+          written.capture(), org.mockito.ArgumentMatchers.eq(0),
+          org.mockito.ArgumentMatchers.eq(payload.length))
+        assert(written.getValue.take(payload.length).sameElements(payload))
+        assert(mockOutputWriter.getFileLength == payload.length)
+      }
+    }
+  }
+
   test("single directory data writer with splits") {
     resetMocksWithAndWithoutRetry {
       val cb = buildBatchWithPartitionedCol(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
@@ -340,6 +662,234 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
           .writeSpillableAndClose(any())
         // three because we wrote 3 files (15 rows, limit was 5 rows per file)
         verify(mockOutputWriter, times(3)).close()
+      }
+    }
+  }
+
+  private case class FloatingWrite(
+      partitionBits: Long, bucket: Option[Int], counter: Int, rows: Seq[Int])
+
+  private def recordFloatingWrites(
+      writer: GpuDynamicPartitionDataSingleWriter,
+      dataType: DataType): ArrayBuffer[FloatingWrite] = {
+    val writes = ArrayBuffer.empty[FloatingWrite]
+    doAnswer { invocation =>
+      val part = invocation.getArgument[Option[InternalRow]](0).get
+      val value = if (dataType == FloatType) part.getFloat(0).toDouble else part.getDouble(0)
+      val bits = java.lang.Double.doubleToRawLongBits(value)
+      val bucket = invocation.getArgument[Option[Int]](1)
+      val counter = invocation.getArgument[Int](2)
+      val output = mock[ColumnarOutputWriter]
+      doAnswer { write =>
+        val input = write.getArgument[SpillableColumnarBatch](0)
+        val rowCount = input.numRows()
+        withResource(input) { _ =>
+          withResource(input.getColumnarBatch()) { cb =>
+            withResource(GpuColumnVector.extractBases(cb).head.copyToHost()) { host =>
+              writes += FloatingWrite(bits, bucket, counter,
+                (0 until cb.numRows()).map(i => host.getInt(i)))
+            }
+          }
+        }
+        Long.box(rowCount)
+      }.when(output).writeSpillableAndClose(any())
+      output
+    }.when(writer).newWriter(any(), any(), any())
+    writes
+  }
+
+  private def floatingBatch(dataType: DataType, values: Seq[Double],
+      rows: Seq[Int], buckets: Option[Seq[Int]] = None): ColumnarBatch = {
+    withResource(ai.rapids.cudf.ColumnVector.fromDoubles(values: _*)) { doubles =>
+      closeOnExcept(GpuColumnVector.from(
+          doubles.castTo(GpuColumnVector.getNonNestedRapidsType(dataType)), dataType)) { parts =>
+        closeOnExcept(GpuColumnVector.from(
+            ai.rapids.cudf.ColumnVector.fromInts(rows: _*), IntegerType)) { data =>
+          val bucketColumns: Seq[ColumnVector] = buckets.toSeq.map { ids =>
+            GpuColumnVector.from(ai.rapids.cudf.ColumnVector.fromInts(ids: _*), IntegerType)
+          }
+          val columns = Array[ColumnVector](parts, data) ++ bucketColumns
+          new ColumnarBatch(columns, rows.size)
+        }
+      }
+    }
+  }
+
+  Seq(FloatType, DoubleType).foreach { dataType =>
+    test(s"dynamic partition data writer retries a $dataType partition split") {
+      resetMocks()
+      val batch = withResource(ai.rapids.cudf.ColumnVector.fromDoubles(
+          -0.0d, -0.0d, 0.0d, 0.0d)) { doubles =>
+        val dtype = GpuColumnVector.getNonNestedRapidsType(dataType)
+        closeOnExcept(GpuColumnVector.from(doubles.castTo(dtype), dataType)) { parts =>
+          val data = GpuColumnVector.from(
+            ai.rapids.cudf.ColumnVector.fromInts(10, 11, 20, 21), IntegerType)
+          new ColumnarBatch(Array[ColumnVector](parts, data), 4)
+        }
+      }
+      withColumnarBatchesVerifyClosed(Seq(batch)) {
+        when(mockJobDescription.customPartitionLocations)
+          .thenReturn(Map.empty[TablePartitionSpec, String])
+        var attempts = 0
+        val writer = spy(new GpuDynamicPartitionDataSingleWriter(
+            mockJobDescription, mockTaskAttemptContext, mockCommitter, None) {
+          override protected def copyToHostAsBatch(
+              input: Table, colTypes: Array[DataType]): ColumnarBatch = {
+            attempts += 1
+            if (attempts == 1) {
+              throw new GpuRetryOOM("retry after floating partition grouping")
+            }
+            super.copyToHostAsBatch(input, colTypes)
+          }
+        })
+        val writes = recordFloatingWrites(writer, dataType)
+        try {
+          writer.writeWithIterator(Iterator(batch))
+          writer.commit()
+          assert(attempts == 2)
+          assert(writes.flatMap(_.rows).sorted == Seq(10, 11, 20, 21))
+          writes.foreach { write =>
+            val expected = if (write.partitionBits == Long.MinValue) Seq(10, 11) else Seq(20, 21)
+            assert(write.partitionBits == Long.MinValue || write.partitionBits == 0L)
+            assert(write.rows.sorted == expected)
+            assert(write.bucket.isEmpty)
+            assert(write.counter == 0)
+          }
+          verify(writer, times(2)).newWriter(any(), any(), any())
+        } finally {
+          writer.releaseResources()
+        }
+      }
+    }
+
+    test(s"concurrent data writer retries a $dataType partition split") {
+      resetMocks()
+      val batch = withResource(ai.rapids.cudf.ColumnVector.fromDoubles(
+          -0.0d, -0.0d, 0.0d, 0.0d)) { doubles =>
+        val dtype = GpuColumnVector.getNonNestedRapidsType(dataType)
+        closeOnExcept(GpuColumnVector.from(doubles.castTo(dtype), dataType)) { parts =>
+          val data = GpuColumnVector.from(
+            ai.rapids.cudf.ColumnVector.fromInts(10, 11, 20, 21), IntegerType)
+          new ColumnarBatch(Array[ColumnVector](parts, data), 4)
+        }
+      }
+      withColumnarBatchesVerifyClosed(Seq(batch)) {
+        when(mockTaskAttemptContext.getConfiguration).thenReturn(new Configuration())
+        when(mockJobDescription.customPartitionLocations)
+          .thenReturn(Map.empty[TablePartitionSpec, String])
+        val sortOrder = partSpec.map(SortOrder(_, Ascending))
+        val concurrentSpec = GpuConcurrentOutputWriterSpec(9, allCols, 1, sortOrder)
+        var attempts = 0
+        val writer = spy(new GpuDynamicPartitionDataConcurrentWriter(
+            mockJobDescription, mockTaskAttemptContext, mockCommitter, concurrentSpec, None) {
+          override protected def copyToHostAsBatch(
+              input: Table, colTypes: Array[DataType]): ColumnarBatch = {
+            attempts += 1
+            // No writer may be created by either attempt before grouping succeeds.
+            verify(mockOutputWriterFactory, never())
+              .newInstance(any(), any(), any(), any(), any(), any())
+            if (attempts == 1) {
+              throw new GpuRetryOOM("retry after concurrent floating partition grouping")
+            }
+            super.copyToHostAsBatch(input, colTypes)
+          }
+        })
+        val writes = recordFloatingWrites(writer, dataType)
+        try {
+          writer.writeWithIterator(Iterator(batch))
+          writer.commit()
+          assert(attempts == 2)
+          assert(writes.flatMap(_.rows).sorted == Seq(10, 11, 20, 21))
+          writes.foreach { write =>
+            val expected = if (write.partitionBits == Long.MinValue) Seq(10, 11) else Seq(20, 21)
+            assert(write.partitionBits == Long.MinValue || write.partitionBits == 0L)
+            assert(write.rows.sorted == expected)
+            assert(write.bucket.isEmpty)
+            assert(write.counter == 0)
+          }
+          verify(writer, times(2)).newWriter(any(), any(), any())
+        } finally {
+          writer.releaseResources()
+        }
+      }
+    }
+
+    Seq(false, true).foreach { bucketed =>
+      test(s"$dataType partition rows and counters survive revisits, bucketed=$bucketed") {
+        resetMocks()
+        val values = Seq(-0.0d, 0.0d, -0.0d, 0.0d)
+        val buckets = if (bucketed) Some(Seq(0, 0, 1, 1)) else None
+        val batches = Seq(
+          floatingBatch(dataType, values, Seq(10, 20, 11, 21), buckets),
+          floatingBatch(dataType, values, Seq(12, 22, 13, 23), buckets))
+        withColumnarBatchesVerifyClosed(batches) {
+          if (bucketed) {
+            when(mockJobDescription.bucketSpec).thenReturn(Some(GpuWriterBucketSpec(
+              GpuBoundReference(2, IntegerType, nullable = false)(
+                allCols(2).exprId, allCols(2).name), _ => "")))
+          }
+          val writer = prepareDynamicPartitionSingleWriter()
+          val writes = recordFloatingWrites(writer, dataType)
+          try {
+            writer.writeWithIterator(batches.iterator)
+            writer.commit()
+            val expected = for {
+              batch <- Seq(0, 1)
+              negative <- Seq(true, false)
+              bucket <- (if (bucketed) Seq(Some(0), Some(1)) else Seq(None))
+            } yield {
+              val start = (if (negative) 10 else 20) + 2 * batch
+              val rows = bucket.map(id => Seq(start + id)).getOrElse(Seq(start, start + 1))
+              FloatingWrite(if (negative) Long.MinValue else 0L, bucket, batch, rows)
+            }
+            assert(writes.toSeq == expected)
+          } finally {
+            writer.releaseResources()
+          }
+        }
+      }
+    }
+
+    test(s"large sorted nonzero $dataType partitions retain their boundary writer") {
+      resetMocks()
+      // More than 2^21 rows exercises cuDF's arbitrary hash-group ordering.
+      val count = (1 << 21) + 16
+      val first = floatingBatch(dataType,
+        Seq(-5.0d, -1.0d, 1.0d, 5.0d).flatMap(v => Seq.fill(count / 4)(v)),
+        0 until count)
+      val second = floatingBatch(dataType, Seq(5.0d, 6.0d), Seq(count, count + 1))
+      val batches = Seq(first, second)
+      withColumnarBatchesVerifyClosed(batches) {
+        val writer = prepareDynamicPartitionSingleWriter()
+        val writes = recordFloatingWrites(writer, dataType)
+        try {
+          writer.writeWithIterator(batches.iterator)
+          writer.commit()
+          assert(writes.map(_.partitionBits).toSeq == Seq(-5.0d, -1.0d, 1.0d, 5.0d, 5.0d, 6.0d)
+            .map(java.lang.Double.doubleToRawLongBits))
+          assert(writes.forall(_.counter == 0))
+          assert(writes.flatMap(_.rows).toSeq == (0 until count + 2))
+          verify(writer, times(5)).newWriter(any(), any(), any())
+        } finally {
+          writer.releaseResources()
+        }
+      }
+    }
+
+    test(s"dynamic partition data writer with an empty $dataType batch") {
+      resetMocks()
+      val schema = StructType(Seq(StructField("part", dataType),
+        StructField("data", IntegerType)))
+      val batches = Seq(GpuColumnVector.emptyBatch(schema))
+      withColumnarBatchesVerifyClosed(batches) {
+        val writer = prepareDynamicPartitionSingleWriter()
+        try {
+          writer.writeWithIterator(batches.iterator)
+          verify(writer, never()).newWriter(any(), any(), any())
+          verify(mockOutputWriter, never()).writeSpillableAndClose(any())
+        } finally {
+          writer.releaseResources()
+        }
       }
     }
   }
@@ -525,6 +1075,27 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
+  test("dynamic partition concurrent data writer fallback after cache flush") {
+    resetMocksWithAndWithoutRetry {
+      val cb = buildBatchWithPartitionedCol(1, 2)
+      val cb2 = buildBatchWithPartitionedCol(1, 2, 3)
+      val cbs = Seq(spy(cb), spy(cb2))
+      withColumnarBatchesVerifyClosed(cbs) {
+        // Force the first batch to flush the two open writer caches. The second batch then hits
+        // the writer limit and falls back, so previously flushed empty caches must be skipped.
+        when(mockJobDescription.concurrentWriterPartitionFlushSize).thenReturn(1)
+        when(mockJobDescription.maxRecordsPerFile).thenReturn(0)
+        val dynamicConcurrentWriter =
+          prepareDynamicPartitionConcurrentWriter(maxWriters = 2, batchSize = 1)
+        dynamicConcurrentWriter.writeWithIterator(cbs.iterator)
+        dynamicConcurrentWriter.commit()
+
+        verify(mockOutputWriter, times(5))
+            .writeSpillableAndClose(any())
+      }
+    }
+  }
+
   test("dynamic partition concurrent data writer fallback with splits") {
     resetMocksWithAndWithoutRetry {
       val cb = buildBatchWithPartitionedCol(1, 1, 1, 2, 2, 3, 3, 4, 4)
@@ -662,4 +1233,232 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
       }
     }
   }
+
+  test("close closes the output stream when writing the buffered data fails") {
+    val writeFailure = new IOException("write failed")
+    val stream = new RecordingOutputStream(writeFailure = writeFailure)
+    val writer = streamOutputWriter(stream)
+    writer.bufferBytes(16)
+    val thrown = intercept[IOException](writer.close())
+    assert(thrown eq writeFailure)
+    assert(stream.closeCount == 1)
+  }
+
+  test("close keeps the write failure when closing the output stream also fails") {
+    val writeFailure = new IOException("write failed")
+    val closeFailure = new IOException("close failed")
+    val stream = new RecordingOutputStream(writeFailure, closeFailure)
+    val writer = streamOutputWriter(stream)
+    writer.bufferBytes(16)
+    val thrown = intercept[IOException](writer.close())
+    assert(thrown eq writeFailure)
+    assert(thrown.getSuppressed.toSeq == Seq(closeFailure))
+    assert(stream.closeCount == 1)
+  }
+
+  test("an interrupt set before close stops the buffered write, not the async close") {
+    val delegate = new RecordingOutputStream()
+    val (stream, pool) = asyncOutputStream(delegate)
+    val writer = streamOutputWriter(stream)
+    writer.bufferBytes(16)
+    val (thrown, interrupted) = runOnNewThread(interruptFirst = true)(writer.close())
+    assert(thrown.exists(_.isInstanceOf[InterruptedException]))
+    // The wait that threw consumed the interrupt, and the exception carries it to the caller.
+    assert(!interrupted)
+    assert(delegate.bytesWritten == 0)
+    assertClosedOnWriterThread(delegate, pool)
+  }
+
+  test("an interrupt set before close does not stop the async close with nothing to write") {
+    val delegate = new RecordingOutputStream()
+    val (stream, pool) = asyncOutputStream(delegate)
+    val writer = streamOutputWriter(stream)
+    val (thrown, interrupted) = runOnNewThread(interruptFirst = true)(writer.close())
+    assert(thrown.isEmpty)
+    assert(interrupted)
+    assertClosedOnWriterThread(delegate, pool)
+  }
+
+  test("close throws the output stream's close failure after a clean write") {
+    // The same type self-suppression throws, which the writer must not hide either.
+    val closeFailure = new IllegalArgumentException("close failed")
+    val stream = new RecordingOutputStream(closeFailure = closeFailure)
+    val writer = streamOutputWriter(stream)
+    writer.bufferBytes(16)
+    val thrown = intercept[IllegalArgumentException](writer.close())
+    assert(thrown eq closeFailure)
+    assert(stream.bytesWritten == 16)
+    assert(stream.closeCount == 1)
+  }
+
+  test("close suppresses an interrupted close behind a write failure and restores it") {
+    val writeFailure = new IOException("write failed")
+    val interruptedClose = new InterruptedException("interrupted close")
+    val stream = new RecordingOutputStream(writeFailure, interruptedClose)
+    val writer = streamOutputWriter(stream)
+    writer.bufferBytes(16)
+    val (thrown, interrupted) = runOnNewThread(interruptFirst = false)(writer.close())
+    assert(thrown.exists(_ eq writeFailure))
+    assert(writeFailure.getSuppressed.toSeq == Seq(interruptedClose))
+    assert(interrupted)
+    assert(stream.closeCount == 1)
+  }
+
+  test("an interrupt from the output stream's close waits until the debug stream closes") {
+    val writeFailure = new IOException("write failed")
+    val interruptedClose = new InterruptedException("interrupted close")
+    val stream = new RecordingOutputStream(writeFailure, interruptedClose)
+    val debugStream = new RecordingOutputStream()
+    val writer = streamOutputWriter(stream, debugStream)
+    // The writer opens its debug stream at the first batch it encodes, which needs a task.
+    TrampolineUtil.setTaskContext(new MockTaskContext(taskAttemptId = 1, partitionId = 0))
+    try {
+      writer.encode(buildBatchWithPartitionedCol(1))
+    } finally {
+      TrampolineUtil.unsetTaskContext()
+    }
+    assert(debugStream.bytesWritten > 0)
+    writer.bufferBytes(16)
+    val (thrown, interrupted) = runOnNewThread(interruptFirst = false)(writer.close())
+    assert(thrown.exists(_ eq writeFailure))
+    assert(writeFailure.getSuppressed.toSeq == Seq(interruptedClose))
+    assert(interrupted)
+    assert(stream.closeCount == 1)
+    assert(debugStream.closeCount == 1)
+    assert(!debugStream.interruptedAtClose)
+  }
+
+  test("close keeps the write failure when the output stream rethrows it from close") {
+    val writeFailure = new IOException("write failed")
+    val stream = new RecordingOutputStream(writeFailure, writeFailure)
+    val writer = streamOutputWriter(stream)
+    writer.bufferBytes(16)
+    val (thrown, interrupted) = runOnNewThread(interruptFirst = false)(writer.close())
+    assert(thrown.exists(_ eq writeFailure))
+    assert(writeFailure.getSuppressed.isEmpty)
+    assert(!interrupted)
+    assert(stream.closeCount == 1)
+  }
+
+  Seq(false, true).foreach { closeFails =>
+    test(s"close keeps a cached async write failure, closeFails=$closeFails") {
+      val writeFailure = new IOException("write failed")
+      val closeFailure = new IOException("close failed")
+      val delegate =
+        new RecordingOutputStream(writeFailure, if (closeFails) closeFailure else null)
+      val (stream, pool) = asyncOutputStream(delegate)
+      val writer = streamOutputWriter(stream)
+      // The async stream caches a failed write, then rethrows that object from later writes,
+      // from flush and from close.
+      stream.write(1)
+      assert(intercept[IOException](stream.flush()) eq writeFailure)
+      writer.bufferBytes(16)
+      val (thrown, interrupted) = runOnNewThread(interruptFirst = false)(writer.close())
+      assert(thrown.exists(_ eq writeFailure))
+      assert(writeFailure.getSuppressed.toSeq ==
+        (if (closeFails) Seq(closeFailure) else Seq.empty))
+      assert(!interrupted)
+      // The cached failure refused the writer's own buffered write too.
+      assert(delegate.bytesWritten == 0)
+      assertClosedOnWriterThread(delegate, pool)
+    }
+  }
+
+  test("closeAndReturn keeps a cached async write failure and closes the footer once") {
+    val writeFailure = new IOException("write failed")
+    val delegate = new RecordingOutputStream(writeFailure)
+    val (stream, pool) = asyncOutputStream(delegate)
+    val writer = streamOutputWriter(stream)
+    stream.write(1)
+    assert(intercept[IOException](stream.flush()) eq writeFailure)
+    writer.bufferBytes(16)
+    var footerCloses = 0
+    val footer: AutoCloseable = () => footerCloses += 1
+    val (thrown, interrupted) = runOnNewThread(interruptFirst = false) {
+      writer.closeReturning(footer)
+      ()
+    }
+    assert(thrown.exists(_ eq writeFailure))
+    assert(writeFailure.getSuppressed.isEmpty)
+    assert(!interrupted)
+    assert(footerCloses == 1)
+    assertClosedOnWriterThread(delegate, pool)
+  }
+
+  test("close keeps a cached async write failure that the delegate rethrows from close") {
+    val writeFailure = new IOException("write failed")
+    val delegate = new RecordingOutputStream(writeFailure, writeFailure)
+    val (stream, pool) = asyncOutputStream(delegate)
+    val writer = streamOutputWriter(stream)
+    stream.write(1)
+    assert(intercept[IOException](stream.flush()) eq writeFailure)
+    writer.bufferBytes(16)
+    val (thrown, interrupted) = runOnNewThread(interruptFirst = false)(writer.close())
+    assert(thrown.exists(_ eq writeFailure))
+    assert(writeFailure.getSuppressed.isEmpty)
+    assert(!interrupted)
+    assertClosedOnWriterThread(delegate, pool)
+  }
+
+  test("a writer closed after a nested safeClose restored an interrupt closes its output") {
+    val delegate = new RecordingOutputStream()
+    val (stream, pool) = asyncOutputStream(delegate)
+    val writer = streamOutputWriter(stream)
+    writer.bufferBytes(16)
+    val earlierFailure = new IOException("earlier close failed")
+    val resources = Seq[AutoCloseable](
+      // Its own safeClose suppresses the interrupt and so restores it before the writer closes.
+      () => Seq[AutoCloseable](
+        () => throw earlierFailure,
+        () => throw new InterruptedException("interrupted close")).safeClose(),
+      () => writer.close())
+    val (thrown, interrupted) = runOnNewThread(interruptFirst = false)(resources.safeClose())
+    assert(thrown.contains(earlierFailure))
+    // One from the nested safeClose, one from the writer's buffered write that saw it restored.
+    assert(earlierFailure.getSuppressed.count(_.isInstanceOf[InterruptedException]) == 2)
+    assert(interrupted)
+    assert(delegate.bytesWritten == 0)
+    assertClosedOnWriterThread(delegate, pool)
+  }
+}
+
+/** A file system whose files are all the stream a test set, to see how a writer closes it. */
+class DebugStreamFileSystem extends FileSystem {
+  private def unsupported: Nothing = throw new UnsupportedOperationException()
+
+  override def getUri: URI = URI.create("probe:///")
+
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream =
+    new FSDataOutputStream(DebugStreamFileSystem.nextStream, null)
+
+  override def open(f: Path, bufferSize: Int): FSDataInputStream = unsupported
+
+  override def append(f: Path, bufferSize: Int, progress: Progressable): FSDataOutputStream =
+    unsupported
+
+  override def rename(src: Path, dst: Path): Boolean = unsupported
+
+  override def delete(f: Path, recursive: Boolean): Boolean = unsupported
+
+  override def listStatus(f: Path): Array[FileStatus] = unsupported
+
+  override def setWorkingDirectory(dir: Path): Unit = unsupported
+
+  override def getWorkingDirectory: Path = new Path("probe:///")
+
+  override def mkdirs(f: Path, permission: FsPermission): Boolean = unsupported
+
+  override def getFileStatus(f: Path): FileStatus = unsupported
+}
+
+object DebugStreamFileSystem {
+  /** The stream that every file this file system creates writes to. */
+  @volatile var nextStream: OutputStream = _
 }

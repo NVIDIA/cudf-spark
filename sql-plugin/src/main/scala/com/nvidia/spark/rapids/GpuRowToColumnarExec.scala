@@ -16,10 +16,9 @@
 
 package com.nvidia.spark.rapids
 
-import com.nvidia.spark.Retryable
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuColumnVector.GpuColumnarBatchBuilder
-import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRestoreOnRetry, withRetryNoSplit}
+import com.nvidia.spark.rapids.jni.{CpuRetryOOM, CpuSplitAndRetryOOM, GpuRetryOOM, GpuSplitAndRetryOOM}
 import com.nvidia.spark.rapids.shims.{CudfUnsafeRow, GpuTypeShims, ShimUnaryExecNode}
 
 import org.apache.spark.TaskContext
@@ -81,6 +80,17 @@ object GpuRowToColumnConverter {
   private def getConverterFor(field: StructField): TypeConverter =
     getConverterForType(field.dataType, field.nullable)
 
+  /** Whether this converter can materialize the type, including all nested child types. */
+  def supportsType(dataType: DataType): Boolean = dataType match {
+    case BooleanType | ByteType | ShortType | IntegerType | FloatType | LongType |
+         DoubleType | DateType | TimestampType | StringType | BinaryType | NullType => true
+    case _: DecimalType => true
+    case ArrayType(elementType, _) => supportsType(elementType)
+    case StructType(fields) => fields.forall(field => supportsType(field.dataType))
+    case MapType(keyType, valueType, _) => supportsType(keyType) && supportsType(valueType)
+    case otherType => GpuTypeShims.hasConverterForType(otherType)
+  }
+
   def getConverterForType(dataType: DataType, nullable: Boolean): TypeConverter = {
     (dataType, nullable) match {
       case (BooleanType, true) => BooleanConverter
@@ -125,7 +135,10 @@ object GpuRowToColumnConverter {
       case (MapType(k, v, vcn), false) =>
         NotNullMapConverter(getConverterForType(k, nullable = false),
           getConverterForType(v, vcn))
-      case (NullType, true) =>
+      case (NullType, _) =>
+        // nullable=false appears only as a synthetic child of empty nested
+        // containers (e.g. MapType(NullType, NullType) from an empty map),
+        // where no row is ever appended, so NullConverter is safe either way.
         NullConverter
       // check special Shims types, such as DayTimeIntervalType
       case (otherType, nullable) if GpuTypeShims.hasConverterForType(otherType) =>
@@ -578,6 +591,7 @@ class RowToColumnarIterator(
     localGoal: CoalesceSizeGoal,
     batchSizeBytes: Long,
     converters: GpuRowToColumnConverter,
+    enableRetry: Boolean = true,
     numInputRows: GpuMetric = NoopMetric,
     numOutputRows: GpuMetric = NoopMetric,
     numOutputBatches: GpuMetric = NoopMetric,
@@ -591,54 +605,207 @@ class RowToColumnarIterator(
   private var totalOutputRows: Long = 0
   private lazy val rowCopyProjection: UnsafeProjection = UnsafeProjection.create(localSchema)
 
-  override def hasNext: Boolean = rowIter.hasNext
+  // Carries a row across a batch boundary when an OOM or a column's size limit interrupted
+  // its conversion.
+  private var pendingRow: InternalRow = _
+
+  // Data types needed to split the host-to-GPU transfer with HostColumnarBatchWithRowRange.
+  private val dataTypes: Array[DataType] = localSchema.fields.map(_.dataType)
+  // Holds the remaining splits of a host-to-GPU transfer that was split on OOM.
+  private var pendingBatchIter: Iterator[ColumnarBatch] = Iterator.empty
+
+  override def hasNext: Boolean = {
+    if (pendingBatchIter.hasNext) {
+      true
+    } else if (pendingRow != null) {
+      true
+    } else {
+      val start = System.nanoTime()
+      val result = rowIter.hasNext
+      streamTime += System.nanoTime() - start
+      result
+    }
+  }
 
   override def next(): ColumnarBatch = {
-    if (!rowIter.hasNext) {
+    if (pendingBatchIter.hasNext) {
+      Option(TaskContext.get())
+          .foreach(ctx => GpuSemaphore.acquireIfNecessary(ctx))
+      recordOutput(NvtxIdWithMetrics(NvtxRegistry.ROW_TO_COLUMNAR, opTime) {
+        pendingBatchIter.next()
+      })
+    } else if (!hasNext) {
       throw new NoSuchElementException
+    } else {
+      recordOutput(buildBatch())
     }
-    buildBatch()
+  }
+
+  private def recordOutput(batch: ColumnarBatch): ColumnarBatch = {
+    numOutputRows += batch.numRows()
+    numOutputBatches += 1
+    // Refine targetRows estimate based on actual output batches (including split outputs).
+    totalOutputBytes += GpuColumnVector.getTotalDeviceMemoryUsed(batch)
+    totalOutputRows += batch.numRows()
+    if (totalOutputRows > 0 && totalOutputBytes > 0) {
+      targetRows =
+        GpuBatchUtils.estimateRowCount(targetSizeBytes, totalOutputBytes, totalOutputRows)
+    }
+    batch
+  }
+
+  private def copyRow(row: InternalRow): InternalRow = row match {
+    case unsafe: UnsafeRow => unsafe.copy()
+    case other => rowCopyProjection.apply(other).copy()
+  }
+
+  /** Consume the pending row if available, otherwise advance the iterator. */
+  private def nextRow(): InternalRow = {
+    if (pendingRow != null) {
+      val r = pendingRow
+      pendingRow = null
+      r
+    } else {
+      rowIter.next()
+    }
+  }
+
+  /**
+   * Core conversion loop. When retry is enabled, runs inside a single RMM retry block
+   * so host allocations throw retryable OOMs instead of fatal OutOfMemoryError.
+   *
+   * OOM strategy (retry enabled):
+   *  - Has rows to emit (and not RequireSingleBatch) → emit partial batch, save failed row
+   *  - No rows yet + RetryOOM → block until memory freed, then while loop retries
+   *  - No rows yet + SplitAndRetryOOM → propagate (can't split a single row)
+   *
+   * In both modes a row that would take a column past its size limit ends the batch before
+   * it, unless the batch is empty or the goal requires a single batch (see splitAtColumnLimit).
+   */
+  private def convertRows(builders: GpuColumnarBatchBuilder): (Int, Double) = {
+    var rowCount = 0
+    var byteCount: Double = 0
+
+    // One snapshot for the batch, refilled before each row.
+    var snapshots: Array[RapidsHostColumnBuilder.BuilderSnapshot] = null
+    def captureState(): Unit = {
+      if (snapshots == null) {
+        snapshots = builders.captureState()
+      } else {
+        builders.captureState(snapshots)
+      }
+    }
+
+    if (enableRetry) {
+      var batchDone = false
+      RmmRapidsRetryIterator.withRetryBlock {
+        while (!batchDone && hasNext &&
+            (rowCount == 0 || rowCount < targetRows && byteCount < targetSizeBytes)) {
+          captureState()
+          var row: InternalRow = null
+          try {
+            row = nextRow()
+            byteCount += converters.convert(row, builders)
+            rowCount += 1
+          } catch {
+            // A row that was never taken failed in the input iterator, not at a column limit.
+            case limit: ColumnLimitExceededException if row != null =>
+              builders.restoreState(snapshots)
+              splitAtColumnLimit(limit, row, rowCount)
+              batchDone = true
+            case oom @ (_: CpuRetryOOM | _: CpuSplitAndRetryOOM |
+                        _: GpuRetryOOM | _: GpuSplitAndRetryOOM) =>
+              builders.restoreState(snapshots)
+              if (rowCount > 0 && !localGoal.isInstanceOf[RequireSingleBatchLike]) {
+                // Emit partial batch. This also handles SplitAndRetryOOM: emitting
+                // a smaller batch IS the right response to memory pressure, and
+                // the host-to-GPU transfer has its own split retry to handle GPU OOM.
+                if (row != null) {
+                  pendingRow = copyRow(row)
+                }
+                batchDone = true
+              } else {
+                // No rows to emit — must retry or fail.
+                oom match {
+                  case _: CpuSplitAndRetryOOM | _: GpuSplitAndRetryOOM => throw oom
+                  case _ =>
+                    if (row != null) {
+                      pendingRow = copyRow(row)
+                    }
+                    RmmRapidsRetryIterator.blockUntilMemoryFreed()
+                }
+              }
+          }
+        }
+      }
+    } else {
+      var batchDone = false
+      while (!batchDone && hasNext &&
+          (rowCount == 0 || rowCount < targetRows && byteCount < targetSizeBytes)) {
+        val row = nextRow()
+        captureState()
+        try {
+          byteCount += converters.convert(row, builders)
+          rowCount += 1
+        } catch {
+          case limit: ColumnLimitExceededException =>
+            builders.restoreState(snapshots)
+            splitAtColumnLimit(limit, row, rowCount)
+            batchDone = true
+        }
+      }
+    }
+    (rowCount, byteCount)
+  }
+
+  /**
+   * Handles a row that would take a column past its size limit, after its partial conversion
+   * was rolled back: carries it to the next batch, or throws when no batch can take it.
+   */
+  private def splitAtColumnLimit(
+      limit: ColumnLimitExceededException,
+      row: InternalRow,
+      rowCount: Int): Unit = {
+    if (rowCount == 0) {
+      // Smaller batches or more partitions cannot help a row that fails in empty builders.
+      throw new ColumnLimitExceededException(
+        "A single row cannot fit in a batch on its own: " + limit.getLimitDetail,
+        "reduce the size of that row's values", limit)
+    } else if (localGoal.isInstanceOf[RequireSingleBatchLike]) {
+      throw limit
+    } else {
+      pendingRow = copyRow(row)
+    }
+  }
+
+  private def estimateInitialTargetRows(): Unit = {
+    // estimate the size of the first batch based on the schema
+    if (targetRows == 0) {
+      if (localSchema.fields.isEmpty) {
+        // if there are no columns then we just default to a small number
+        // of rows for the first batch
+        targetRows = 1024
+        initialRows = targetRows
+      } else {
+        val sampleRows = GpuBatchUtils.VALIDITY_BUFFER_BOUNDARY_ROWS
+        val sampleBytes = GpuBatchUtils.estimateGpuMemory(localSchema, sampleRows)
+        targetRows = GpuBatchUtils.estimateRowCount(targetSizeBytes, sampleBytes, sampleRows)
+        initialRows = RowToColumnarIterator.initialRows(batchSizeBytes, sampleBytes, sampleRows)
+      }
+    }
   }
 
   private def buildBatch(): ColumnarBatch = {
     NvtxRegistry.ROW_TO_COLUMNAR {
       val streamStart = System.nanoTime()
-      // estimate the size of the first batch based on the schema
-      if (targetRows == 0) {
-        if (localSchema.fields.isEmpty) {
-          // if there are no columns then we just default to a small number
-          // of rows for the first batch
-          // TODO do we even need to allocate anything here?
-          targetRows = 1024
-          initialRows = targetRows
-        } else {
-          val sampleRows = GpuBatchUtils.VALIDITY_BUFFER_BOUNDARY_ROWS
-          val sampleBytes = GpuBatchUtils.estimateGpuMemory(localSchema, sampleRows)
-          targetRows = GpuBatchUtils.estimateRowCount(targetSizeBytes, sampleBytes, sampleRows)
-          initialRows = GpuBatchUtils.estimateRowCount(batchSizeBytes, sampleBytes, sampleRows)
-        }
-      }
+      estimateInitialTargetRows()
 
       withResource(new GpuColumnarBatchBuilder(localSchema, initialRows)) { builders =>
-        var rowCount = 0
-        // Double because validity can be < 1 byte, and this is just an estimate anyways
-        var byteCount: Double = 0
-        val converter = new RetryableRowConverter(builders, rowCopyProjection)
-        // read at least one row
-        while (rowIter.hasNext &&
-            (rowCount == 0 || rowCount < targetRows && byteCount < targetSizeBytes)) {
-          converter.attempt(rowIter.next())
-          val bytesWritten = withRetryNoSplit {
-            withRestoreOnRetry(converter) {
-              converters.convert(converter.currentRow, builders)
-            }
-          }
-          byteCount += bytesWritten
-          rowCount += 1
-        }
+        val (rowCount, _) = convertRows(builders)
 
         // enforce RequireSingleBatch limit
-        if (rowIter.hasNext && localGoal.isInstanceOf[RequireSingleBatchLike]) {
+        if ((pendingRow != null || rowIter.hasNext) &&
+            localGoal.isInstanceOf[RequireSingleBatchLike]) {
           throw new IllegalStateException("A single batch is required for this operation." +
               " Please try increasing your partition count.")
         }
@@ -652,106 +819,81 @@ class RowToColumnarIterator(
             .foreach(ctx => GpuSemaphore.acquireIfNecessary(ctx))
 
         val ret = NvtxIdWithMetrics(NvtxRegistry.ROW_TO_COLUMNAR, opTime) {
-          RmmRapidsRetryIterator.withRetryNoSplit[ColumnarBatch] {
-            builders.tryBuild(rowCount)
+          // Build host columns and wrap in HostColumnarBatchWithRowRange for split retry.
+          // A split can also be requested for host memory pressure. Splitting lets the task go
+          // on instead of failing, but frees no host memory: the host batch stays until its
+          // last piece is on the GPU.
+          val hostColumns = RmmRapidsRetryIterator.withRetryNoSplit {
+            builders.buildHostColumns()
+          }
+          val hostBatch = withResource(hostColumns) { _ =>
+            HostColumnarBatchWithRowRange(hostColumns, rowCount, dataTypes)
+          }
+
+          localGoal match {
+            case _: RequireSingleBatchLike =>
+              // Cannot split when a single batch is required
+              RmmRapidsRetryIterator.withRetryNoSplit(hostBatch) { batch =>
+                batch.copyToGpu()
+              }
+            case _ =>
+              val it = RmmRapidsRetryIterator.withRetry(
+                hostBatch,
+                splitHostBatchInHalf
+              ) { batch =>
+                batch.copyToGpu()
+              }
+              // Return the first batch now and keep the iterator for subsequent output batches.
+              // This ensures we only transfer one split at a time.
+              closeOnExcept(it.next()) { first =>
+                pendingBatchIter = it
+                first
+              }
           }
         }
         numInputRows += rowCount
-        numOutputRows += rowCount
-        numOutputBatches += 1
-
-        // refine the targetRows estimate based on the average of all batches processed so far
-        totalOutputBytes += GpuColumnVector.getTotalDeviceMemoryUsed(ret)
-        totalOutputRows += rowCount
-        if (totalOutputRows > 0 && totalOutputBytes > 0) {
-          targetRows =
-            GpuBatchUtils.estimateRowCount(targetSizeBytes, totalOutputBytes, totalOutputRows)
-        }
-
-        // The returned batch will be closed by the consumer of it
+        // Output metrics and targetRows refinement are handled in recordOutput().
         ret
       }
     }
   }
 
+  /**
+   * Split policy for HostColumnarBatchWithRowRange.
+   * When the host-to-GPU transfer is asked to split, split the batch in half by rows.
+   */
+  private val splitHostBatchInHalf
+      : HostColumnarBatchWithRowRange => Seq[HostColumnarBatchWithRowRange] = {
+    (batch: HostColumnarBatchWithRowRange) => HostColumnarBatchWithRowRange.splitInHalf(batch)
+  }
 }
 
-/**
- * A retryable row converter that integrates with the retry framework via `withRestoreOnRetry`.
- *
- * The design defers expensive operations to when OOM actually occurs:
- * - Builder state is captured lazily on first `currentRow` access (before convert runs)
- * - Row copying is deferred to `restore()` - only happens if OOM occurs
- * - `checkpoint()` is a no-op since we capture state lazily
- *
- * This class is designed to be reused across multiple rows to minimize object allocation
- * overhead. Call `attempt()` with a new row before each conversion attempt.
- *
- * This minimizes overhead in the common case (no OOM) while still enabling proper
- * rollback when OOM does occur.
- */
-private class RetryableRowConverter(
-    builders: GpuColumnarBatchBuilder,
-    projection: UnsafeProjection)
-  extends Retryable {
-
-  // The current row being converted - set via attempt()
-  private var initialRow: InternalRow = _
-
-  // Builder state - captured once on first call to ensureSnapshotCaptured()
-  private var builderSnapshots: Array[RapidsHostColumnBuilder.BuilderSnapshot] = _
-  private var snapshotCaptured: Boolean = false
-
-  // Row snapshot - only created when restore() is called (i.e., OOM happened)
-  private var rowSnapshot: Option[UnsafeRow] = None
+object RowToColumnarIterator {
+  // The builders reserve host memory for a batch's rows on its first row, and nothing can
+  // reclaim it until the batch ends, so each batch starts with room for a batch of at most this
+  // much, as estimated from the schema, and grows by doubling beyond it.
+  private val MAX_INITIAL_BATCH_BYTES = 128L * 1024 * 1024
 
   /**
-   * Attempt the conversion for a new row. This must be called before each row conversion.
+   * The rows the builders reserve when a batch starts. They are a full batch's rows divided
+   * by a power of two and rounded up, rather than estimated for the bound, so that doubling
+   * reaches a full batch instead of doubling once more for its last few rows. Only a single
+   * row estimated above the bound is reserved above it.
    */
-  def attempt(row: InternalRow): Unit = {
-    initialRow = row
-    snapshotCaptured = false
-    rowSnapshot = None
-  }
-
-  /**
-   * Ensures builder state is captured exactly once, before conversion starts.
-   * This must be called before convert() to enable rollback on OOM.
-   */
-  private def ensureSnapshotCaptured(): Unit = {
-    if (!snapshotCaptured) {
-      builderSnapshots = builders.captureState()
-      snapshotCaptured = true
+  private[rapids] def initialRows(
+      batchSizeBytes: Long,
+      sampleBytes: Long,
+      sampleRows: Long): Int = {
+    val batchRows = GpuBatchUtils.estimateRowCount(batchSizeBytes, sampleBytes, sampleRows)
+    // estimateRowCount keeps all the sampled rows when they are larger than a batch, so those
+    // rows, not batchSizeBytes, are what the reservation divides.
+    val batchBytes = if (sampleBytes > batchSizeBytes) sampleBytes else batchSizeBytes
+    var fraction = 1L
+    while (batchBytes.toDouble / fraction > MAX_INITIAL_BATCH_BYTES) {
+      fraction *= 2
     }
+    ((batchRows + fraction - 1) / fraction).toInt
   }
-
-  /**
-   * The row to convert. Captures builder state on first access.
-   * After restore(), returns the copied row for retry.
-   */
-  def currentRow: InternalRow = {
-    ensureSnapshotCaptured()
-    rowSnapshot.getOrElse(initialRow)
-  }
-
-  override def checkpoint(): Unit = ()
-
-  /**
-   * Called by withRestoreOnRetry when an OOM occurs.
-   * Copies the row (for retry) and rolls back the builders to pre-conversion state.
-   */
-  override def restore(): Unit = {
-    // Snapshot the row for the retry attempt (only on first restore)
-    if (rowSnapshot.isEmpty) {
-      rowSnapshot = Some(initialRow match {
-        case unsafe: UnsafeRow => unsafe.copy()
-        case other => projection.apply(other).copy()
-      })
-    }
-    // Roll back builders to state before this row's conversion started
-    builders.restoreState(builderSnapshots)
-  }
-
 }
 
 object GeneratedInternalRowToCudfRowIterator extends Logging {
@@ -903,6 +1045,10 @@ object GeneratedInternalRowToCudfRowIterator extends Logging {
          |            input.hasNext());
          |      }
          |    }
+         |    // A cudf LIST column requires a terminal offset equal to the child data size, else
+         |    // offsets-reading consumers (e.g. chunked_pack when the batch spills) see a corrupt
+         |    // child extent. On the pending-row exit the slot already holds dataOffset (no-op).
+         |    offsetsBuffer.setInt((long) currentRow * 4, dataOffset);
          |    return new int[] {dataOffset, currentRow};
          |  }
          |
@@ -935,6 +1081,19 @@ object GeneratedInternalRowToCudfRowIterator extends Logging {
 /**
  * GPU version of row to columnar transition.
  */
+object GpuRowToColumnarExec {
+  /**
+   * Whether the generated iterator converts rows of this schema for this goal. Its row buffers
+   * have a fixed size and do not grow, so a goal that requires a single batch, which can hold a
+   * whole partition, goes to RowToColumnarIterator, whose builders grow as rows arrive.
+   */
+  private[rapids] def usesGeneratedIterator(output: Seq[Attribute],
+      goal: CoalesceSizeGoal): Boolean =
+    (1 until 100000000).contains(output.length) &&
+      CudfRowTransitions.areAllR2CSupported(output) &&
+      !goal.isInstanceOf[RequireSingleBatchLike]
+}
+
 case class GpuRowToColumnarExec(child: SparkPlan, goal: CoalesceSizeGoal)
   extends ShimUnaryExecNode with GpuExec {
   import GpuMetric._
@@ -980,8 +1139,7 @@ case class GpuRowToColumnarExec(child: SparkPlan, goal: CoalesceSizeGoal)
     // We are being conservative by only allowing 100M columns until we feel the need to
     // increase this number. Spark by default limits codegen to 100 fields
     // "spark.sql.codegen.maxFields".
-    if ((1 until 100000000).contains(output.length) &&
-        CudfRowTransitions.areAllSupported(output)) {
+    if (GpuRowToColumnarExec.usesGeneratedIterator(output, localGoal)) {
       val localOutput = output
       rowBased.mapPartitions(rowIter => GeneratedInternalRowToCudfRowIterator(
         rowIter, localOutput.toArray, localGoal, streamTime, opTime,
@@ -990,8 +1148,9 @@ case class GpuRowToColumnarExec(child: SparkPlan, goal: CoalesceSizeGoal)
       val converters = new GpuRowToColumnConverter(localSchema)
       val conf = new RapidsConf(child.conf)
       val batchSizeBytes = conf.gpuTargetBatchSizeBytes
+      val enableR2cRetry = conf.isR2cRetryEnabled
       rowBased.mapPartitions(rowIter => new RowToColumnarIterator(rowIter,
-        localSchema, localGoal, batchSizeBytes, converters,
+        localSchema, localGoal, batchSizeBytes, converters, enableR2cRetry,
         numInputRows, numOutputRows, numOutputBatches, streamTime, opTime))
     }
   }

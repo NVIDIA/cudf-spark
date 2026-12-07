@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,13 +16,17 @@
 
 package com.nvidia.spark.rapids
 
+import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
 import org.apache.hadoop.fs.FileStatus
 import org.apache.parquet.schema.MessageType
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{SparkSession => SqlSparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression}
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTablePartition}
+import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CreateMap, Expression,
+  MapConcat, MapFromArrays, MapFromEntries, ScalaUDF, StringToMap}
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastMode, Partitioning}
 import org.apache.spark.sql.catalyst.trees.TreeNode
 import org.apache.spark.sql.catalyst.util.DateFormatter
@@ -49,6 +53,22 @@ trait SparkShims {
   def int96ParquetRebaseReadKey: String
   def int96ParquetRebaseWriteKey: String
   def isCastingStringToNegDecimalScaleSupported: Boolean = true
+
+  // These expressions are stateful only because they reuse mutable scratch buffers. Bridge
+  // projection cloning gives every worker its own expression tree and therefore its own buffers.
+  protected def isBridgeCloneSafeStatefulExpression(expr: Expression): Boolean = expr match {
+    case _: ScalaUDF | _: CreateMap | _: MapFromArrays | _: MapConcat |
+        _: MapFromEntries | _: StringToMap => true
+    case _ => false
+  }
+
+  def canonicalizeArraySortComparator(expr: Expression): Expression = expr.canonicalized
+
+  // Spark releases before SPARK-57982 interpolate by weighting both endpoints.
+  def exactPercentileInterpolation: PercentileInterpolation =
+    PercentileInterpolation.WEIGHTED_ENDPOINTS
+
+  def isExpressionStateful(expr: Expression): Boolean = false
 
   def getParquetFilters(
     schema: MessageType,
@@ -81,6 +101,24 @@ trait SparkShims {
       readDataSchema: StructType,
       metadataColumns: Seq[AttributeReference] = Seq.empty,
       fileFormat: Option[FileFormat] = None): RDD[InternalRow]
+
+  /**
+   * Get files from FilePartition. In Spark 4.0+, the files method was deprecated
+   * in favor of filesWithAbsolutePaths or innerFiles.
+   */
+  def getPartitionFiles(partition: FilePartition): Seq[PartitionedFile]
+
+  def listPartitionsByFilter(
+      sparkSession: SqlSparkSession,
+      tableName: TableIdentifier,
+      predicates: Seq[Expression],
+      resolvedCatalogTable: Option[CatalogTable]): Seq[CatalogTablePartition]
+
+  def listPartitions(
+      sparkSession: SqlSparkSession,
+      tableName: TableIdentifier,
+      partialSpec: Option[TablePartitionSpec],
+      resolvedCatalogTable: Option[CatalogTable]): Seq[CatalogTablePartition]
 
   def shouldFailDivOverflow: Boolean
 

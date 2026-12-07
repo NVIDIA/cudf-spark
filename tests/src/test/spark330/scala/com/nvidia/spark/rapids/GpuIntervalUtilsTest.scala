@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,17 +14,9 @@
  * limitations under the License.
  */
 /*** spark-rapids-shim-json-lines
-{"spark": "330"}
-{"spark": "331"}
-{"spark": "332"}
-{"spark": "333"}
-{"spark": "334"}
-{"spark": "340"}
-{"spark": "341"}
-{"spark": "342"}
-{"spark": "343"}
-{"spark": "344"}
+{"spark":["330","350","400","420"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
+
 package com.nvidia.spark.rapids
 
 import ai.rapids.cudf.ColumnVector
@@ -41,6 +33,24 @@ import org.apache.spark.sql.types.{DayTimeIntervalType => DT}
  *
  */
 class GpuIntervalUtilsTest extends AnyFunSuite {
+
+  test("day-time interval strings preserve nulls for every field range") {
+    val values = Array[java.lang.Long](null, 0L, -1L, Long.MinValue, Long.MaxValue)
+    withResource(ColumnVector.fromBoxedLongs(values: _*)) { micros =>
+      for (from <- DT.DAY to DT.SECOND; to <- from to DT.SECOND) {
+        val expected = values.map { value =>
+          if (value == null) null else IntervalUtils.toDayTimeIntervalString(
+            value, IntervalStringStyles.ANSI_STYLE, from.toByte, to.toByte)
+        }
+        withResource(ColumnVector.fromStrings(expected: _*)) { cpu =>
+          withResource(GpuIntervalUtils.toDayTimeIntervalString(
+              micros, from.toByte, to.toByte)) { actual =>
+            CudfTestHelper.assertColumnsAreEqual(cpu, actual)
+          }
+        }
+      }
+    }
+  }
 
   def testDayTimeToString(fromField: Byte, endField: Byte,
       testData: Array[(Long, String)]): Unit = {

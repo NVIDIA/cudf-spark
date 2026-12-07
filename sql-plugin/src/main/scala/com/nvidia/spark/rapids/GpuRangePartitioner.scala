@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -170,10 +170,18 @@ object GpuRangePartitioner {
 
 case class GpuRangePartitioner(
     rangeBounds: Array[InternalRow],
-    sorter: GpuSorter) extends GpuExpression with ShimExpression with GpuPartitioning {
+    sorter: GpuSorter,
+    boundarySorter: Option[GpuSorter] = None,
+    boundaryInputProjection: Option[Seq[Expression]] = None)
+  extends GpuExpression with ShimExpression with GpuPartitioning {
+
+  require(boundarySorter.isDefined == boundaryInputProjection.isDefined,
+    "boundary sorter and input projection must be specified together")
+
+  private lazy val rangeBoundsSorter = boundarySorter.getOrElse(sorter)
 
   private lazy val converters = new GpuRowToColumnConverter(
-    TrampolineUtil.fromAttributes(sorter.projectedBatchSchema))
+    TrampolineUtil.fromAttributes(rangeBoundsSorter.projectedBatchSchema))
 
   override def nullable: Boolean = false
   override def dataType: DataType = IntegerType
@@ -189,9 +197,19 @@ case class GpuRangePartitioner(
     // Don't make this retry-block avoiding nested try-blocks
     // from computeBoundsAndCloseWithRetry
     withResource(converters.convertBatch(rangeBounds,
-      TrampolineUtil.fromAttributes(sorter.projectedBatchSchema))) { ranges =>
-      withResource(sorter.appendProjectedColumns(cb)) { withExtraColumns =>
-        sorter.lowerBound(ranges, withExtraColumns)
+      TrampolineUtil.fromAttributes(rangeBoundsSorter.projectedBatchSchema))) { ranges =>
+      boundaryInputProjection match {
+        case Some(projectList) =>
+          withResource(GpuProjectExec.project(cb, projectList)) { boundaryInput =>
+            withResource(rangeBoundsSorter.appendProjectedColumns(boundaryInput)) {
+              withExtraColumns =>
+                rangeBoundsSorter.lowerBound(ranges, withExtraColumns)
+            }
+          }
+        case None =>
+          withResource(sorter.appendProjectedColumns(cb)) { withExtraColumns =>
+            sorter.lowerBound(ranges, withExtraColumns)
+          }
       }
     }
   }
@@ -210,7 +228,9 @@ case class GpuRangePartitioner(
     }
 
     withResource(partedTable) { partedTable =>
-      val parts = partedTable.getPartitions
+      // Table.partition() returns numPartitions + 1 elements (last is total row count),
+      // but downstream code expects numPartitions elements, so drop the last one
+      val parts = partedTable.getPartitions.dropRight(1)
       val tp = partedTable.getTable
       val columns = (0 until partedTable.getNumberOfColumns.toInt).zip(types).map {
         case (index, sparkType) =>
