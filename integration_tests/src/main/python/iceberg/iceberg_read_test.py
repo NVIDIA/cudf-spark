@@ -1397,7 +1397,10 @@ def test_iceberg_parquet_bloom_filter_read(spark_tmp_table_factory, reader_type)
             'spark.rapids.sql.metrics.level': 'DEBUG',
             'spark.sql.adaptive.enabled': 'false'}
 
-    for predicate in ("c0 = 500 AND c1 = '520'", "c0 = 501", "c0 IN (100, 501) AND c1 = '120'"):
+    for predicate, expect_rows in (
+            ("c0 = 500 AND c1 = '520'", True),
+            ("c0 = 501", False),
+            ("c0 IN (100, 501) AND c1 = '120'", True)):
         gpu_frames = []
 
         def read(spark, pred=predicate):
@@ -1409,6 +1412,13 @@ def test_iceberg_parquet_bloom_filter_read(spark_tmp_table_factory, reader_type)
         assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
         assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergBloomLoadTime') > 0
         assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergBloomFilterTime') > 0
+        scan_rows = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputRows')
+        scan_batches = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputBatches')
+        if expect_rows:
+            assert scan_rows > 0
+        else:
+            assert scan_rows == 0
+            assert scan_batches == 0
 
 
 @iceberg
@@ -1430,7 +1440,10 @@ def test_iceberg_parquet_dictionary_filter_read(spark_tmp_table_factory, reader_
     conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
             'spark.sql.adaptive.enabled': 'false'}
 
-    for predicate in ("c1 = '2'", "c1 = '1.5'", "c0 = 1 AND c1 = '1.5'"):
+    for predicate, expect_rows in (
+            ("c1 = '2'", True),
+            ("c1 = '1.5'", False),
+            ("c0 = 1 AND c1 = '1.5'", False)):
         gpu_frames = []
 
         def read(spark, pred=predicate):
@@ -1441,6 +1454,13 @@ def test_iceberg_parquet_dictionary_filter_read(spark_tmp_table_factory, reader_
 
         assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
         assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictFilterTime') > 0
+        scan_rows = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputRows')
+        scan_batches = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputBatches')
+        if expect_rows:
+            assert scan_rows > 0
+        else:
+            assert scan_rows == 0
+            assert scan_batches == 0
 
 
 @iceberg
