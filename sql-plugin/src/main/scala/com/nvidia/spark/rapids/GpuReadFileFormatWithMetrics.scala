@@ -68,6 +68,9 @@ trait GpuReadFileFormatWithMetrics extends FileFormat {
 
   def isPerFileReadEnabled(conf: RapidsConf): Boolean
 
+  /** Whether the reader uses the pushed filters; a reader that ignores them says so. */
+  def usesPushedFilters: Boolean = true
+
   def createMultiFileReaderFactory(
       broadcastedConf: Broadcast[SerializableConfiguration],
       pushedFilters: Array[Filter],

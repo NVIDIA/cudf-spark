@@ -72,6 +72,8 @@ class GpuReadCSVFileFormat extends CSVFileFormat with GpuReadFileFormatWithMetri
 
   override def isPerFileReadEnabled(conf: RapidsConf): Boolean = true
 
+  override def usesPushedFilters: Boolean = false
+
   override def createMultiFileReaderFactory(
       broadcastedConf: Broadcast[SerializableConfiguration],
       pushedFilters: Array[Filter],

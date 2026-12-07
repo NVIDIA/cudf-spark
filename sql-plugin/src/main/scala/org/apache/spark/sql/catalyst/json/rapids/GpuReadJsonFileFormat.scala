@@ -73,6 +73,8 @@ class GpuReadJsonFileFormat extends JsonFileFormat with GpuReadFileFormatWithMet
 
   override def isPerFileReadEnabled(conf: RapidsConf): Boolean = true
 
+  override def usesPushedFilters: Boolean = false
+
   override def createMultiFileReaderFactory(
       broadcastedConf: Broadcast[SerializableConfiguration],
       pushedFilters: Array[Filter],

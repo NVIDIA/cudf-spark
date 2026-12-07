@@ -22,6 +22,7 @@ import scala.collection.mutable
 import scala.util.Try
 import scala.util.control.NonFatal
 
+import com.nvidia.spark.rapids.shims.AnsiCastShim
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.internal.Logging
@@ -142,8 +143,7 @@ object PlanKey extends PredicateHelper with Logging {
   private final class NoKey(reason: String) extends Exception(reason, null, false, false)
 
   /**
-   * Spark's own file indexes, by exact class. They ignore data filters, except ones on `_metadata`
-   * columns, which a GPU scan never has: it falls back to the CPU.
+   * Spark's own file indexes, by exact class: they pick files by partition filters alone.
    */
   private val SparkFileIndexes: Set[Class[_]] =
     Set(classOf[InMemoryFileIndex], classOf[CatalogFileIndex])
@@ -251,16 +251,16 @@ object PlanKey extends PredicateHelper with Logging {
 
   /**
    * The allowlist of file index filters: columns, literals, the `IndexOperators`, `IN` lists of
-   * literals and sets, casts (by type and time zone), and dynamic pruning and scalar subqueries
+   * literals and sets, casts (by type, time zone and mode), and dynamic pruning and scalar subqueries
    * by their resolved values.
    */
   private def fromIndex(e: Expression): KeyFilter = e match {
     case a: AttributeReference => Column(a.name, Some(a.dataType))
     case l: Literal => Value(l.value, l)
     case c: Cast =>
-      // Not the evaluation mode: a cast that fails under ANSI fails the query, and otherwise
-      // selects the same partitions.
-      op(s"Cast[${c.dataType.catalogString},${c.timeZoneId.getOrElse("")}]", fromIndex(c.child))
+      // The mode too: a legacy cast wraps a value that overflows, a TRY cast makes it null.
+      op(s"Cast[${c.dataType.catalogString},${c.timeZoneId.getOrElse("")}," +
+        s"${AnsiCastShim.getEvalMode(c)}]", fromIndex(c.child))
     case i: In if i.list.forall(_.isInstanceOf[Literal]) =>
       op("In", fromIndex(i.value), ValueSet(i.list.map(_.asInstanceOf[Literal].value), i.list))
     case i: InSet => op("In", fromIndex(i.child), ValueSet(i.hset, i.hset))

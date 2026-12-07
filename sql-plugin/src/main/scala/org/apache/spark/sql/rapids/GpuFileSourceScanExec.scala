@@ -614,7 +614,7 @@ case class GpuFileSourceScanExec(
     ScanSplitHeuristic.historyKey(PlanKey.forFileScan(tableIdentifier.map(_.unquotedString),
       relation.location.rootPaths, requiredSchema,
       PlanKey.fileIndexFilters(relation.location, partitionFilters, dataFilters),
-      pushedDownFilters))
+      if (gpuFormat.usesPushedFilters) pushedDownFilters else Nil))
 
   /** Decoded bytes and partitions read; keyed scans only. */
   @transient private lazy val splitBytes: Option[SplitTotals] =

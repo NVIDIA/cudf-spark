@@ -29,9 +29,10 @@ import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, AttributeRefer
   Contains, DynamicPruningExpression, EndsWith, EqualTo, Expression, ExprId, GreaterThan, In, InSet,
   IsNotNull, Literal, Not, ScalaUDF, StartsWith, Upper}
 import org.apache.spark.sql.execution.{InSubqueryExec, LeafExecNode, SubqueryExec}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{BooleanType, DateType, DecimalType, IntegerType, LongType,
-  StringType, StructField, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DecimalType, IntegerType,
+  LongType, StringType, StructField, StructType}
 
 /** A leaf node with the given output, built the same way on every Spark version. */
 private case class Leaf(output: Seq[Attribute]) extends LeafExecNode {
@@ -54,6 +55,13 @@ class PlanKeySuite extends AnyFunSuite {
   private def shipdate = AttributeReference("l_shipdate", DateType)()
   private def orderkey = AttributeReference("l_orderkey", LongType)()
   private def part = AttributeReference("p", IntegerType)()
+
+  /** A cast of `part`, built in legacy or ANSI mode: Spark 4 makes ANSI the default. */
+  private def castOf(to: DataType, zone: Option[String], ansi: Boolean = false): Expression = {
+    val conf = new SQLConf
+    conf.setConf(SQLConf.ANSI_ENABLED, ansi)
+    SQLConf.withExistingConf(conf)(Cast(part, to, zone))
+  }
 
   private def maybeKey(
       pushed: Seq[sources.Filter],
@@ -121,13 +129,13 @@ class PlanKeySuite extends AnyFunSuite {
         sources.Not(sources.IsNotNull("name"))))),
       "decimal" -> keyOf(Seq(sources.EqualTo("l_discount", new java.math.BigDecimal("0.05")))),
       "cast partition" -> keyOf(Nil,
-        Seq(EqualTo(Cast(part, StringType, Some("UTC")), Literal("7")))))
+        Seq(EqualTo(castOf(StringType, Some("UTC")), Literal("7")))))
     val got = pins.map { case (kind, key) => kind -> s"${key.planHex}/${key.literalsHex}" }
     assert(got == Seq(
       "in list" -> "be8c7144e132d3cc/b7e90583f805395b",
       "string" -> "a266f57fc2171f77/dce427a57a6d3756",
       "decimal" -> "7cec6373eb773366/3ade9d91705153c9",
-      "cast partition" -> "f5edd5c6f2e29fe4/cbcd29253d8cf3bb"), got)
+      "cast partition" -> "8af90b0f9e0d14bd/7ff8753a0f8324c1"), got)
   }
 
   test("a value is keyed in Spark's internal form, without its Java class or type") {
@@ -183,11 +191,13 @@ class PlanKeySuite extends AnyFunSuite {
     assert(int1.plan != partKey(EqualTo(AttributeReference("p", LongType)(), Literal(1))).plan,
       "the column type")
 
-    def cast(to: org.apache.spark.sql.types.DataType, zone: Option[String]): PlanKey =
-      partKey(EqualTo(Cast(part, to, zone), Literal("7")))
+    def cast(to: DataType, zone: Option[String], ansi: Boolean = false): PlanKey =
+      partKey(EqualTo(castOf(to, zone, ansi), Literal("7")))
     assert(cast(StringType, Some("UTC")) == cast(StringType, Some("UTC")))
     assert(cast(StringType, Some("UTC")).plan != cast(StringType, Some("Asia/Tokyo")).plan)
     assert(cast(StringType, Some("UTC")).plan != cast(LongType, Some("UTC")).plan)
+    assert(cast(StringType, Some("UTC")).plan != cast(StringType, Some("UTC"), ansi = true).plan,
+      "the mode")
 
     assert(partKey(In(part, Seq(Literal(3), Literal(1)))) ==
       partKey(In(part, Seq(Literal(1), Literal(3)))))

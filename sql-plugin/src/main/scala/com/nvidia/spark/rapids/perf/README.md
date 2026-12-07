@@ -40,7 +40,7 @@ the history metrics API (`MetricStores.current()`) only; the driver plugin's
   - Pushed filters: comparisons, `In`, null checks, `And`, `Or`, `Not`, the string matches and
     constants.
   - File index filters: columns, literals, comparisons, `In` of literals, `InSet`, `And`, `Or`,
-    `Not`, null checks, `StartsWith`, `EndsWith`, `Contains`, `Cast` (by type and time zone), and
+    `Not`, null checks, `StartsWith`, `EndsWith`, `Contains`, `Cast` (by type, time zone and mode), and
     dynamic pruning and scalar subqueries by their resolved values.
   - Values: numbers, strings, binary, decimals, booleans and intervals, in Spark's internal form
     without their type, so `1` and `1L`, or a `Date` and its day number, are the same.
