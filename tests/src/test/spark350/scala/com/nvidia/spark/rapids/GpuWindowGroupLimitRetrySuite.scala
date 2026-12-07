@@ -22,38 +22,42 @@ spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids
 
 import scala.collection.mutable.ArrayBuffer
-import scala.util.{Success, Try}
 
 import ai.rapids.cudf.Table
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
-import com.nvidia.spark.rapids.shims.{GpuWindowGroupLimitingIterator, RankFunction, RankFunctionType, RowNumberFunction}
+import com.nvidia.spark.rapids.shims.{DenseRankFunction, GpuWindowGroupLimitingIterator, RankFunction, RankFunctionType, RowNumberFunction}
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Ascending, ExprId, SortOrder}
-import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
  * Split-and-retry tests for GpuWindowGroupLimitingIterator. A SplitAndRetryOOM must not drop
- * rows: all rows kept by the rank limit are produced exactly once.
+ * rows: all rows kept by the rank limit are produced exactly once, and every produced batch is
+ * counted in the output metrics.
  * The limit is large (100) so that every row survives the filter regardless of how the retry
  * framework splits the batch, so the expected output is simply all input rows.
  */
 class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
-  // The iterators register an onTaskCompletion callback, so they need a TaskContext.
+  private val taskId = 1L
+
   override def beforeEach(): Unit = {
     super.beforeEach()
     // GpuSemaphore.acquireIfNecessary (reached from the iterators) needs a SparkEnv.
     SparkSession.builder.appName("retryRepro").master("local[1]").getOrCreate()
-    TrampolineUtil.setTaskContext(new MockTaskContext(1L, partitionId = 0))
+    resetRetryCounters()
   }
 
   override def afterEach(): Unit = {
-    TrampolineUtil.unsetTaskContext()
+    resetRetryCounters()
     super.afterEach()
+  }
+
+  private def resetRetryCounters(): Unit = {
+    RmmSpark.getAndResetNumRetryThrow(taskId)
+    RmmSpark.getAndResetNumSplitRetryThrow(taskId)
   }
 
   private val partRef = GpuBoundReference(0, IntegerType, nullable = false)(ExprId(0), "p")
@@ -68,62 +72,130 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
     }
   }
 
-  private def newIter(batches: Iterator[ColumnarBatch],
-      fn: RankFunctionType): GpuWindowGroupLimitingIterator =
-    new GpuWindowGroupLimitingIterator(batches, Seq(partRef),
-      Seq(SortOrder(ordRef, Ascending)), fn, 100, NoopMetric, NoopMetric)
+  /**
+   * Runs body in a mock task that is completed at the end, so the task completion callbacks of
+   * the retry framework close any pending split pieces. All input batches are built before body
+   * runs, because the iterator reads its input outside of the retry block and a GPU allocation
+   * there would consume the injected OOM. The batches that the iterator did not take are closed
+   * at the end.
+   */
+  private def withInput[T](batches: (Seq[Int], Seq[Long])*)(
+      body: Iterator[ColumnarBatch] => T): T = {
+    TestUtils.withMockTaskContext(completesTask = true) {
+      val built = ArrayBuffer[ColumnarBatch]()
+      var taken = 0
+      try {
+        batches.foreach { case (p, o) => built += buildBatch(p, o) }
+        body(new Iterator[ColumnarBatch] {
+          override def hasNext: Boolean = taken < built.length
+          override def next(): ColumnarBatch = {
+            if (!hasNext) {
+              throw new NoSuchElementException()
+            }
+            taken += 1
+            built(taken - 1)
+          }
+        })
+      } finally {
+        built.drop(taken).foreach(_.close())
+      }
+    }
+  }
+
+  private class Harness(input: Iterator[ColumnarBatch], fn: RankFunctionType,
+      partitioned: Boolean) {
+    val numOutputBatches = new LocalGpuMetric
+    val numOutputRows = new LocalGpuMetric
+    val it = new GpuWindowGroupLimitingIterator(input,
+      if (partitioned) Seq(partRef) else Seq.empty,
+      Seq(SortOrder(ordRef, Ascending)), fn, 100, numOutputBatches, numOutputRows)
+    val out = ArrayBuffer[Long]()
+    var batchesSeen = 0
+
+    def drainOne(): Unit = {
+      withResource(it.next()) { b =>
+        batchesSeen += 1
+        withResource(b.column(1).asInstanceOf[GpuColumnVector].copyToHost()) { h =>
+          (0 until h.getRowCount.toInt).foreach(i => out += h.getLong(i))
+        }
+      }
+    }
+
+    def drain(): Seq[Long] = {
+      while (it.hasNext) {
+        drainOne()
+      }
+      out.toSeq
+    }
+
+    def assertMetrics(): Unit = {
+      assertResult(batchesSeen)(numOutputBatches.value)
+      assertResult(out.length)(numOutputRows.value)
+    }
+  }
 
   private def inject(skip: Int): Unit = {
     RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
       RmmSpark.OomInjectionType.GPU.ordinal, skip)
   }
 
-  private def drainOne(it: GpuWindowGroupLimitingIterator, out: ArrayBuffer[Long]): Unit = {
-    withResource(it.next()) { b =>
-      withResource(b.column(1).asInstanceOf[GpuColumnVector].copyToHost()) { h =>
-        (0 until h.getRowCount.toInt).foreach(i => out += h.getLong(i))
-      }
-    }
-  }
-
-  private def drain(it: GpuWindowGroupLimitingIterator): Seq[Long] = {
-    val out = ArrayBuffer[Long]()
-    while (it.hasNext) drainOne(it, out)
-    out.toSeq
+  private def assertSplit(): Unit = {
+    assert(RmmSpark.getAndResetNumSplitRetryThrow(taskId) >= 1, "the batch was not split")
   }
 
   private val b1 = (Seq(1, 1, 1, 2), Seq(1L, 2L, 3L, 1L))
   private val b2 = (Seq(2, 2, 3, 3), Seq(2L, 3L, 1L, 2L))
+  // Without PARTITION BY the whole input is one group, sorted by the order column.
+  private val u1 = (Seq(1, 1, 1, 1), Seq(1L, 2L, 3L, 4L))
+  private val u2 = (Seq(1, 1, 1, 1), Seq(5L, 6L, 7L, 8L))
 
-  for ((fnName, fn) <- Seq[(String, RankFunctionType)](
-      ("row_number", RowNumberFunction), ("rank", RankFunction))) {
+  for {
+    (fnName, fn) <- Seq[(String, RankFunctionType)](
+      ("row_number", RowNumberFunction), ("rank", RankFunction),
+      ("dense_rank", DenseRankFunction))
+    (layout, partitioned, d1, d2) <- Seq(
+      ("partitioned", true, b1, b2), ("unpartitioned", false, u1, u2))
+  } {
+    val name = s"$fnName $layout"
 
-    test(s"baseline: $fnName no injection, 1 batch") {
-      val it = newIter(Iterator(buildBatch(b1._1, b1._2)), fn)
-      assertResult(b1._2)(drain(it))
+    test(s"baseline: $name no injection, 1 batch") {
+      withInput(d1) { input =>
+        val h = new Harness(input, fn, partitioned)
+        assertResult(d1._2)(h.drain())
+        h.assertMetrics()
+      }
     }
 
-    test(s"$fnName split of the only (= last) input batch must not drop rows") {
-      val it = newIter(Iterator(buildBatch(b1._1, b1._2)), fn)
-      inject(0)
-      val r = Try(drain(it))
-      assertResult(Success(b1._2))(r)
+    test(s"$name split of the only (= last) input batch must not drop rows") {
+      withInput(d1) { input =>
+        val h = new Harness(input, fn, partitioned)
+        inject(0)
+        assertResult(d1._2)(h.drain())
+        assertSplit()
+        assert(h.batchesSeen >= 2, "split pieces were not returned as separate batches")
+        h.assertMetrics()
+      }
     }
 
-    test(s"$fnName split of the last of 2 input batches must not drop rows") {
-      val it = newIter(Iterator(buildBatch(b1._1, b1._2), buildBatch(b2._1, b2._2)), fn)
-      val out = ArrayBuffer[Long]()
-      drainOne(it, out) // first batch, whole, no injection
-      inject(0)
-      val r = Try { while (it.hasNext) drainOne(it, out); out.toSeq }
-      assertResult(Success(b1._2 ++ b2._2))(r)
+    test(s"$name split of the last of 2 input batches must not drop rows") {
+      withInput(d1, d2) { input =>
+        val h = new Harness(input, fn, partitioned)
+        h.drainOne() // first batch, whole, no injection
+        inject(0)
+        assertResult(d1._2 ++ d2._2)(h.drain())
+        assertSplit()
+        h.assertMetrics()
+      }
     }
 
-    test(s"control: $fnName split of the FIRST of 2 input batches is recovered") {
-      val it = newIter(Iterator(buildBatch(b1._1, b1._2), buildBatch(b2._1, b2._2)), fn)
-      inject(0)
-      val r = Try(drain(it))
-      assertResult(Success(b1._2 ++ b2._2))(r)
+    test(s"control: $name split of the FIRST of 2 input batches is recovered") {
+      withInput(d1, d2) { input =>
+        val h = new Harness(input, fn, partitioned)
+        inject(0)
+        assertResult(d1._2 ++ d2._2)(h.drain())
+        assertSplit()
+        h.assertMetrics()
+      }
     }
   }
 }

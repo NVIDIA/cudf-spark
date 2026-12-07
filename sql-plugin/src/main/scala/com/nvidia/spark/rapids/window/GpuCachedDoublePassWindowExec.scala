@@ -83,8 +83,10 @@ class GpuCachedDoublePassWindowIterator(
   // firstPassIter returns tuples where the first element is the result of calling
   // computeBasicWindow on a batch, and the second element is a projection of boundPartitionSpec
   // against the batch
-  private var firstPassIter: Option[Iterator[(Array[cudf.ColumnVector], ColumnarBatch)]] = None
-  private var postProcessedIter: Option[Iterator[ColumnarBatch]] = None
+  // Both are closed on close() so that pending split pieces are released on early termination.
+  private var firstPassIter
+      : Option[Iterator[(Array[cudf.ColumnVector], ColumnarBatch)] with AutoCloseable] = None
+  private var postProcessedIter: Option[Iterator[ColumnarBatch] with AutoCloseable] = None
   private var readyForPostProcessing = mutable.Queue[SpillableColumnarBatch]()
   private var firstPassProcessed = mutable.Queue[SpillableColumnarBatch]()
   // This should only ever be cached in between calls to `hasNext` and `next`.
@@ -121,7 +123,9 @@ class GpuCachedDoublePassWindowIterator(
       waitingForFirstPass.foreach(_.close())
       waitingForFirstPass = None
 
+      firstPassIter.foreach(_.close())
       firstPassIter = None
+      postProcessedIter.foreach(_.close())
       postProcessedIter = None
     }
   }
@@ -214,12 +218,18 @@ class GpuCachedDoublePassWindowIterator(
   // consumed one piece at a time by firstPassProcessNext() because every piece has to
   // update the fixer state, and possibly swap the queues, in order.
   // This method takes ownership of cb
-  def firstPassStart(cb: ColumnarBatch): Unit = {
+  private[rapids] def firstPassStart(cb: ColumnarBatch): Unit = {
+    closeOnExcept(cb) { _ =>
+      // Starting a new batch while pieces of the previous one are pending would drop them
+      assert(!firstPassHasPending, "first pass started with pending pieces of a previous batch")
+    }
     val sp = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
-    firstPassIter = Some(withRetry(sp, splitSpillableInHalfByRows) { sp =>
-      withResource(sp.getColumnarBatch()) { batch =>
-        closeOnExcept(computeBasicWindow(batch)) { basic =>
-          (basic, GpuProjectExec.project(batch, boundPartitionSpec))
+    firstPassIter = Some(closeOnExcept(sp) { _ =>
+      withRetry(sp, splitSpillableInHalfByRows) { sp =>
+        withResource(sp.getColumnarBatch()) { batch =>
+          closeOnExcept(computeBasicWindow(batch)) { basic =>
+            (basic, GpuProjectExec.project(batch, boundPartitionSpec))
+          }
         }
       }
     })
@@ -229,7 +239,7 @@ class GpuCachedDoublePassWindowIterator(
 
   // Compute the window operation for the next piece of the current batch and cache/update
   // caches as needed.
-  def firstPassProcessNext(): Unit = {
+  private[rapids] def firstPassProcessNext(): Unit = {
     val fixers = fixerIndexMap
     val (basic, parts) = firstPassIter.get.next()
     // The piece can be smaller than the batch that was passed to firstPassStart if it was split

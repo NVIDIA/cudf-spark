@@ -17,7 +17,6 @@
 package com.nvidia.spark.rapids
 
 import scala.collection.mutable.ArrayBuffer
-import scala.util.{Success, Try}
 
 import ai.rapids.cudf.Table
 import com.nvidia.spark.rapids.Arm.withResource
@@ -27,8 +26,6 @@ import com.nvidia.spark.rapids.window._
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId, RowFrame, UnboundedFollowing, UnboundedPreceding}
 import org.apache.spark.sql.rapids.aggregate.{GpuCount, GpuMax}
-import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -38,17 +35,23 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * to be produced exactly once with the same value as without an injected OOM.
  */
 class GpuCachedDoublePassWindowRetrySuite extends RmmSparkRetrySuiteBase {
-  // The iterators register an onTaskCompletion callback, so they need a TaskContext.
+  private val taskId = 1L
+
   override def beforeEach(): Unit = {
     super.beforeEach()
     // GpuSemaphore.acquireIfNecessary (reached from the iterators) needs a SparkEnv.
     SparkSession.builder.appName("retryRepro").master("local[1]").getOrCreate()
-    TrampolineUtil.setTaskContext(new MockTaskContext(1L, partitionId = 0))
+    resetRetryCounters()
   }
 
   override def afterEach(): Unit = {
-    TrampolineUtil.unsetTaskContext()
+    resetRetryCounters()
     super.afterEach()
+  }
+
+  private def resetRetryCounters(): Unit = {
+    RmmSpark.getAndResetNumRetryThrow(taskId)
+    RmmSpark.getAndResetNumSplitRetryThrow(taskId)
   }
 
   private val partRef = GpuBoundReference(0, IntegerType, nullable = false)(ExprId(0), "p")
@@ -63,19 +66,51 @@ class GpuCachedDoublePassWindowRetrySuite extends RmmSparkRetrySuiteBase {
     }
   }
 
+  /**
+   * Runs body in a mock task that is completed at the end, so the task completion callbacks of
+   * the iterator and of the retry framework run. All input batches are built before body runs,
+   * so no GPU allocation outside the iterator can consume an injected OOM, and the batches
+   * that the iterator did not take are closed at the end.
+   */
+  private def withInput[T](batches: (Seq[Int], Seq[Long])*)(
+      body: Iterator[ColumnarBatch] => T): T = {
+    TestUtils.withMockTaskContext(completesTask = true) {
+      val built = ArrayBuffer[ColumnarBatch]()
+      var taken = 0
+      try {
+        batches.foreach { case (p, v) => built += buildBatch(p, v) }
+        body(new Iterator[ColumnarBatch] {
+          override def hasNext: Boolean = taken < built.length
+          override def next(): ColumnarBatch = {
+            if (!hasNext) {
+              throw new NoSuchElementException()
+            }
+            taken += 1
+            built(taken - 1)
+          }
+        })
+      } finally {
+        built.drop(taken).foreach(_.close())
+      }
+    }
+  }
+
   private def newIter(
       batches: Iterator[ColumnarBatch],
-      windowFunc: Expression = GpuMax(valRef)): GpuCachedDoublePassWindowIterator = {
+      windowFunc: Expression = GpuMax(valRef),
+      partitioned: Boolean = true,
+      numOutputRows: GpuMetric = NoopMetric): GpuCachedDoublePassWindowIterator = {
+    val partSpec = if (partitioned) Seq(partRef) else Seq.empty
     val frame = GpuSpecifiedWindowFrame(RowFrame,
       GpuSpecialFrameBoundary(UnboundedPreceding), GpuSpecialFrameBoundary(UnboundedFollowing))
-    val spec = GpuWindowSpecDefinition(Seq(partRef), Seq.empty, frame)
+    val spec = GpuWindowSpecDefinition(partSpec, Seq.empty, frame)
     val windowExpr = GpuWindowExpression(windowFunc, spec)
     // Like the real exec, windowOps = pass-through input columns ++ window functions, because
     // postProcess() re-evaluates boundPartitionSpec against the OUTPUT batch (ordinal 0 = p).
     new GpuCachedDoublePassWindowIterator(batches,
-      Seq(partRef, valRef, GpuAlias(windowExpr, "w")()), Seq(partRef),
+      Seq(partRef, valRef, GpuAlias(windowExpr, "w")()), partSpec,
       Seq.empty, Array[DataType](IntegerType, LongType, LongType),
-      NoopMetric, NoopMetric, NoopMetric)
+      NoopMetric, numOutputRows, NoopMetric)
   }
 
   // Two input batches (partition 2 spans both); data is sorted by partition key.
@@ -102,57 +137,69 @@ class GpuCachedDoublePassWindowRetrySuite extends RmmSparkRetrySuiteBase {
       RmmSpark.OomInjectionType.GPU.ordinal, skip)
   }
 
+  private def assertSplit(): Unit = {
+    assert(RmmSpark.getAndResetNumSplitRetryThrow(taskId) >= 1, "the batch was not split")
+  }
+
   test("baseline: no injection, 2 input batches") {
-    val it = newIter(Seq(buildBatch(b1._1, b1._2), buildBatch(b2._1, b2._2)).iterator)
-    try {
-      assertResult(expected2Batches)(drain(it))
-    } finally {
-      it.close()
+    withInput(b1, b2) { input =>
+      val it = newIter(input)
+      try {
+        assertResult(expected2Batches)(drain(it))
+      } finally {
+        it.close()
+      }
     }
   }
 
   // The last post-processing batch is split by SplitAndRetryOOM. We drive the first pass
-  // through the iterator's own public methods (firstPassStart + firstPassProcessNext +
-  // lastBatch), which is exactly the state getReadyForPostProcessing() leaves behind for the
-  // final batch of a single-batch input, and then inject the split into the post-processing
-  // withRetry.
-  private def runPostProcessLast(withInjection: Boolean): Try[Seq[Long]] = {
-    val it = newIter(Iterator.empty)
-    try {
-      Try {
-        it.firstPassStart(buildBatch(b1._1, b1._2))
+  // through the iterator's own methods (firstPassStart + firstPassProcessNext + lastBatch),
+  // which is exactly the state getReadyForPostProcessing() leaves behind for the final batch of
+  // a single-batch input, and then inject the split into the post-processing withRetry.
+  private def runPostProcessLast(withInjection: Boolean): Unit = {
+    withInput(b1) { input =>
+      val numOutputRows = new LocalGpuMetric
+      val it = newIter(Iterator.empty, numOutputRows = numOutputRows)
+      try {
+        it.firstPassStart(input.next())
         it.firstPassProcessNext()
         it.lastBatch()
         assert(it.hasNext)
-        if (withInjection) inject(0)
-        drain(it)
+        if (withInjection) {
+          inject(0)
+        }
+        assertResult(expected1Batch)(drain(it))
+        if (withInjection) {
+          assertSplit()
+        }
+        assertResult(expected1Batch.length)(numOutputRows.value)
+      } finally {
+        it.close()
       }
-    } finally {
-      it.close()
     }
   }
 
   test("baseline: post-processing of last batch, no injection (harness check)") {
-    val r = runPostProcessLast(withInjection = false)
-    assertResult(Success(expected1Batch))(r)
+    runPostProcessLast(withInjection = false)
   }
 
   test("split of the last post-processing batch must not drop rows") {
-    val r = runPostProcessLast(withInjection = true)
-    assertResult(Success(expected1Batch))(r)
+    runPostProcessLast(withInjection = true)
   }
 
   // Split of a non-last first-pass batch. hasNext() is called first so the input batch is
   // loaded; the first GPU allocation afterwards is inside the first-pass withRetry.
   test("split during first pass of a non-last batch must not corrupt or lose rows") {
-    val it = newIter(Seq(buildBatch(b1._1, b1._2), buildBatch(b2._1, b2._2)).iterator)
-    try {
-      assert(it.hasNext)
-      inject(0)
-      val r = Try(drain(it))
-      assertResult(Success(expected2Batches))(r)
-    } finally {
-      it.close()
+    withInput(b1, b2) { input =>
+      val it = newIter(input)
+      try {
+        assert(it.hasNext)
+        inject(0)
+        assertResult(expected2Batches)(drain(it))
+        assertSplit()
+      } finally {
+        it.close()
+      }
     }
   }
 
@@ -164,29 +211,38 @@ class GpuCachedDoublePassWindowRetrySuite extends RmmSparkRetrySuiteBase {
   private val c2 = (Seq(2, 3, 3, 3), Seq(5L, 6L, 7L, 8L))
   // count(v) over the whole partition, for every input row, in input order
   private val expectedCount: Seq[Long] = Seq(1L, 4L, 4L, 4L, 4L, 3L, 3L, 3L)
+  // count(v) without PARTITION BY: every row sees all 8 rows
+  private val expectedCountUnpartitioned: Seq[Long] = Seq.fill(8)(8L)
 
-  test("baseline: count, no injection, 2 input batches") {
-    val it = newIter(Seq(buildBatch(c1._1, c1._2), buildBatch(c2._1, c2._2)).iterator,
-      GpuCount(Seq(valRef)))
-    try {
-      assertResult(expectedCount)(drain(it))
-    } finally {
-      it.close()
+  for ((name, partitioned, expected) <- Seq(
+      ("partitioned", true, expectedCount),
+      ("unpartitioned", false, expectedCountUnpartitioned))) {
+
+    test(s"baseline: $name count, no injection, 2 input batches") {
+      withInput(c1, c2) { input =>
+        val it = newIter(input, GpuCount(Seq(valRef)), partitioned)
+        try {
+          assertResult(expected)(drain(it))
+        } finally {
+          it.close()
+        }
+      }
     }
-  }
 
-  test("split during first pass must update a count spanning the split once per piece") {
-    val it = newIter(Seq(buildBatch(c1._1, c1._2), buildBatch(c2._1, c2._2)).iterator,
-      GpuCount(Seq(valRef)))
-    try {
-      assert(it.hasNext)
-      RmmSpark.getAndResetNumSplitRetryThrow(1)
-      inject(0)
-      val r = Try(drain(it))
-      assert(RmmSpark.getAndResetNumSplitRetryThrow(1) >= 1, "the batch was not split")
-      assertResult(Success(expectedCount))(r)
-    } finally {
-      it.close()
+    test(s"split during first pass must update a $name count once per piece") {
+      withInput(c1, c2) { input =>
+        val numOutputRows = new LocalGpuMetric
+        val it = newIter(input, GpuCount(Seq(valRef)), partitioned, numOutputRows)
+        try {
+          assert(it.hasNext)
+          inject(0)
+          assertResult(expected)(drain(it))
+          assertSplit()
+          assertResult(expected.length)(numOutputRows.value)
+        } finally {
+          it.close()
+        }
+      }
     }
   }
 }

@@ -283,10 +283,10 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
       throw new NoSuchElementException()
     }
 
-    if (subIterator.exists(_.hasNext)) {
-      subIterator.map(_.next).get
-    }
-    else {
+    val result = if (subIterator.exists(_.hasNext)) {
+      // A split retry left more pieces of the previous input batch
+      subIterator.get.next()
+    } else {
       val iter = withRetry(readInputBatch, splitSpillableInHalfByRows) { spillableInputCB =>
         withResource(spillableInputCB.getColumnarBatch()) { inputCB =>
           val filterMap = withResource(calculateRank(rankFunction, inputCB)) { ranks =>
@@ -305,12 +305,14 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
           }
         }
       }
-      val result = iter.next()
+      val firstPiece = iter.next()
       subIterator = Some(iter)
-      numOutputBatches += 1
-      numOutputRows += result.numRows()
-      result
+      firstPiece
     }
+    // Count every piece, including the later pieces of a split batch
+    numOutputBatches += 1
+    numOutputRows += result.numRows()
+    result
   }
 
   private def hasGroupingColumns: Boolean = partByPositions.nonEmpty
