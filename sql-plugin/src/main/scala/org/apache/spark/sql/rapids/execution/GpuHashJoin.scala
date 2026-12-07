@@ -2437,10 +2437,11 @@ class HashJoinStreamSideIterator(
       }
     }
     val previousTracker = builtSideTracker
-    builtSideTracker = withResource(updatedTrackingTable) { _ =>
-      Some(SpillableColumnarBatch(
-        GpuColumnVector.from(updatedTrackingTable, Array[DataType](DataTypes.BooleanType)),
-        SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+    builtSideTracker = withResource(updatedTrackingTable) { trackingTable =>
+      closeOnExcept(GpuColumnVector.from(
+        trackingTable, Array[DataType](DataTypes.BooleanType))) { trackingBatch =>
+        Some(SpillableColumnarBatch(trackingBatch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+      }
     }
     // If we throw above, we should not close the existing tracker
     previousTracker.foreach(_.close())
