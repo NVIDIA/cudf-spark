@@ -20,7 +20,7 @@ import math
 from pyspark.sql import Row
 
 import pytest
-from spark_session import with_cpu_session, with_gpu_session
+from spark_session import _get_plugin_conf, with_cpu_session, with_gpu_session
 import time
 import types as pytypes
 import data_gen
@@ -150,8 +150,8 @@ def assert_contains_ansi_cast(df):
         .assertContainsAnsiCast(df._jdf)
 
 def _has_incompat_conf(conf):
-    return ('spark.rapids.sql.incompatibleOps.enabled' in conf and
-            conf['spark.rapids.sql.incompatibleOps.enabled'].lower() == 'true')
+    enabled = _get_plugin_conf(conf, 'spark.cudf.sql.incompatibleOps.enabled')
+    return enabled is not None and enabled.lower() == 'true'
 
 class _RowCmp(object):
     """Allows for sorting Rows in a consistent way"""

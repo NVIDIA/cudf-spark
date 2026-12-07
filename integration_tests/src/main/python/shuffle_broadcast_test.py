@@ -24,7 +24,7 @@ from asserts import (assert_cpu_and_gpu_are_equal_collect_with_capture, assert_m
                      collect_plan_nodes, plan_metric)
 from marks import allow_non_gpu, ignore_order, shuffle_test
 from spark_init_internal import get_spark_i_know_what_i_am_doing
-from spark_session import (is_databricks_runtime, is_spark_400_or_later,
+from spark_session import (_get_plugin_conf, is_databricks_runtime, is_spark_400_or_later,
                            with_cpu_session, with_gpu_session)
 
 
@@ -36,7 +36,7 @@ def _require_ucx():
         pytest.skip('Driverless broadcast is unsupported on Databricks')
     startup = get_spark_i_know_what_i_am_doing().sparkContext.getConf()
     if not startup.get('spark.shuffle.manager', '').endswith('RapidsShuffleManager') or \
-            startup.get('spark.rapids.shuffle.mode', 'MULTITHREADED').upper() != 'UCX':
+            _get_plugin_conf(startup, 'spark.cudf.shuffle.mode', 'MULTITHREADED').upper() != 'UCX':
         pytest.skip('Requires a UCX shuffle manager')
 
 
@@ -780,8 +780,8 @@ def test_driverless_broadcast_missing_build_output_is_recomputed():
 def test_driverless_broadcast_can_be_enabled_after_application_startup():
     _require_ucx()
     spark = get_spark_i_know_what_i_am_doing()
-    assert spark.sparkContext.getConf().get(
-        'spark.rapids.sql.driverlessBroadcast.enabled', 'false').lower() == 'false', \
+    assert _get_plugin_conf(spark.sparkContext.getConf(),
+        'spark.cudf.sql.driverlessBroadcast.enabled', 'false').lower() == 'false', \
         'Run shuffle CI with the default startup setting to test first-use initialization'
     expected = with_cpu_session(lambda session: _rows(_lifecycle_query(session)))
     for enabled in ['false', 'true', 'false', 'true']:

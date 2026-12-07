@@ -12,11 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from spark_session import with_cpu_session, with_gpu_session, with_spark_session
+import pytest
+from pyspark import SparkConf
+
+from spark_session import (_get_plugin_conf, with_cpu_session, with_gpu_session,
+                           with_spark_session)
 
 
 _canonical_sql_enabled = 'spark.cudf.sql.enabled'
 _legacy_sql_enabled = 'spark.rapids.sql.enabled'
+# The plugin reads no setting by these names, so a test can set them freely.
+_canonical_probe = 'spark.cudf.test.confReadProbe'
+_legacy_probe = 'spark.rapids.test.confReadProbe'
 
 
 def _executed_plan(spark):
@@ -70,3 +77,28 @@ def test_in_test_legacy_write_reaches_the_plugin():
         spark.conf.set(_legacy_sql_enabled, 'true')
         assert 'Gpu' in _executed_plan(spark)
     with_gpu_session(check)
+
+
+def _read_dict(settings):
+    return _get_plugin_conf(dict(settings), _canonical_probe)
+
+
+def _read_spark_conf(settings):
+    return _get_plugin_conf(SparkConf(loadDefaults=False).setAll(settings.items()),
+                            _canonical_probe)
+
+
+def _read_runtime_conf(settings):
+    return with_spark_session(lambda spark: _get_plugin_conf(spark.conf, _canonical_probe),
+                              dict(settings))
+
+
+@pytest.mark.parametrize('read', [_read_dict, _read_spark_conf, _read_runtime_conf],
+                         ids=['dict', 'SparkConf', 'RuntimeConfig'])
+@pytest.mark.parametrize('settings, expected', [
+    ({_canonical_probe: 'canonical'}, 'canonical'),
+    ({_legacy_probe: 'legacy'}, 'legacy'),
+    ({_canonical_probe: 'canonical', _legacy_probe: 'legacy'}, 'canonical'),
+    ({}, None)], ids=['canonical', 'legacy', 'both', 'neither'])
+def test_get_plugin_conf_takes_either_name_and_canonical_wins(read, settings, expected):
+    assert read(settings) == expected
