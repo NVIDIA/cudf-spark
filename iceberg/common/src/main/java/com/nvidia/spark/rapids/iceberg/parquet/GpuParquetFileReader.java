@@ -23,7 +23,7 @@ import java.util.function.Function;
 
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
-import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile;
+import com.nvidia.spark.rapids.fileio.RapidsInputFiles;
 import com.nvidia.spark.rapids.iceberg.parquet.converter.ToIcebergShaded;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.parquet.HMBInputFile;
@@ -63,7 +63,7 @@ public final class GpuParquetFileReader implements Closeable {
   public GpuParquetFileReader(RapidsInputFile inputFile, Path filePath,
       ParquetReadOptions options, scala.collection.immutable.Map<String, GpuMetric> metrics) {
     this.inputFile = inputFile;
-    this.cachedInputFile = CachedRapidsInputFile.wrap(inputFile, metrics);
+    this.cachedInputFile = RapidsInputFiles.cached(inputFile, metrics);
     this.filePath = filePath;
     this.options = options;
     this.metrics = metrics;
