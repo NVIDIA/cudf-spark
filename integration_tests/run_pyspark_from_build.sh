@@ -192,6 +192,17 @@ is_databricks_runtime_arg() {
     [[ "${runtime_env,,}" == "databricks" ]]
 }
 
+select_utf8_locale() {
+    local candidate charmap
+    for candidate in C.UTF-8 C.utf8 en_US.UTF-8; do
+        if charmap=$(LC_ALL="$candidate" locale charmap 2>/dev/null) && [[ "$charmap" == "UTF-8" ]]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 SCRIPTPATH="$( cd "$(dirname "$0")" >/dev/null 2>&1 ; pwd -P )"
 cd "$SCRIPTPATH"
 
@@ -207,15 +218,26 @@ then
     >&2 echo "SPARK_HOME IS NOT SET CANNOT RUN PYTHON INTEGRATION TESTS..."
 else
     echo "WILL RUN TESTS WITH SPARK_HOME: ${SPARK_HOME}"
-    # Spark's driver and executor JVMs need a UTF-8 locale to open Unicode filenames.
-    if [[ $(locale charmap) != UTF-8 ]]; then
-        export LC_ALL=C.UTF-8
-        if [[ $(locale charmap) != UTF-8 ]]; then
+    # Default PySpark integration tests to a UTF-8 locale so driver and executor JVMs
+    # share UTF-8 charset and filename encoding. Preserve an explicit LC_ALL so callers
+    # can still run non-UTF-8 fallback tests such as regexp_no_unicode_test.py.
+    if [[ -z "${LC_ALL:-}" && "$(locale charmap 2>/dev/null || true)" != "UTF-8" ]]; then
+        if utf8_locale=$(select_utf8_locale); then
+            export LC_ALL="$utf8_locale"
+        else
             echo "Set LC_ALL to an installed UTF-8 locale before running integration tests." >&2
             exit 1
         fi
     fi
-    export PYSP_TEST_spark_executorEnv_LC_ALL=${PYSP_TEST_spark_executorEnv_LC_ALL:-${LC_ALL:-${LC_CTYPE:-$LANG}}}
+    if [[ -z "${PYSP_TEST_spark_executorEnv_LC_ALL:-}" ]]; then
+        effective_locale="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+        if [[ -z "$effective_locale" ]]; then
+            effective_locale=$(select_utf8_locale || true)
+        fi
+        if [[ -n "$effective_locale" ]]; then
+            export PYSP_TEST_spark_executorEnv_LC_ALL="$effective_locale"
+        fi
+    fi
 
     [[ ! -x "$(command -v zip)" ]] && { echo "fail to find zip command in $PATH"; exit 1; }
     PY4J_TMP=("${SPARK_HOME}"/python/lib/py4j-*-src.zip)
