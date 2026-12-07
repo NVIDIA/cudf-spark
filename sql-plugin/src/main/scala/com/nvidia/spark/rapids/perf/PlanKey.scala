@@ -251,8 +251,8 @@ object PlanKey extends PredicateHelper with Logging {
 
   /**
    * The allowlist of file index filters: columns, literals, the `IndexOperators`, `IN` lists of
-   * literals and sets, casts (by type, time zone and mode), and dynamic pruning and scalar subqueries
-   * by their resolved values.
+   * literals and sets, casts (by type, time zone and mode), and dynamic pruning and scalar
+   * subqueries by their resolved values.
    */
   private def fromIndex(e: Expression): KeyFilter = e match {
     case a: AttributeReference => Column(a.name, Some(a.dataType))
