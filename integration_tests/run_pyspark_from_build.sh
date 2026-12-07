@@ -194,7 +194,7 @@ is_databricks_runtime_arg() {
 
 select_utf8_locale() {
     local candidate charmap
-    for candidate in C.UTF-8 C.utf8 en_US.UTF-8; do
+    for candidate in en_US.UTF-8 C.UTF-8 C.utf8; do
         if charmap=$(LC_ALL="$candidate" locale charmap 2>/dev/null) && [[ "$charmap" == "UTF-8" ]]; then
             printf '%s' "$candidate"
             return 0

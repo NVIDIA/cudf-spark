@@ -26,6 +26,22 @@ contains_shim() {
     return 1
 }
 
+ensure_utf8_locale() {
+    # Default premerge unit and integration tests to a UTF-8 locale unless the caller
+    # explicitly pinned LC_ALL (e.g., LC_ALL=C for non-UTF-8 fallback tests).
+    if [[ -z "${LC_ALL:-}" && "$(locale charmap 2>/dev/null || true)" != "UTF-8" ]]; then
+        local candidate charmap
+        for candidate in en_US.UTF-8 C.UTF-8 C.utf8; do
+            if charmap=$(LC_ALL="$candidate" locale charmap 2>/dev/null) && [[ "$charmap" == "UTF-8" ]]; then
+                export LC_ALL="$candidate"
+                return 0
+            fi
+        done
+        echo "ERROR: Set LC_ALL to an installed UTF-8 locale before running premerge tests." >&2
+        return 1
+    fi
+}
+
 run_unit_shim() {
     local mode=$1 shim=$2 project=${3:-.}
     local pom_args=()
@@ -178,6 +194,8 @@ rapids_shuffle_smoke_test() {
 
     # basic ucx check
     ucx_info -d
+
+    ensure_utf8_locale
 
     # run in standalone mode
     export SPARK_MASTER_HOST=localhost
@@ -438,6 +456,8 @@ echo "Parallel unit tests: enabled=$PARALLEL_UT, \
 forks=${PARALLEL_UT_FORK_COUNT:-Maven default}"
 
 nvidia-smi
+
+ensure_utf8_locale
 
 if [[ "$BUILD_TYPE" == ci_unit ]]; then
     ci_unit
