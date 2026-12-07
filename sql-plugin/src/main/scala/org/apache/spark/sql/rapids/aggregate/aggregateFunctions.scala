@@ -863,15 +863,42 @@ case class GpuExtractSumOverflow(
     }
   }
 
-  private def checkAnsiDecimalBounds(sumToCheck: ColumnView): Unit = {
+  private def throwAnsiWrapOverflow(): Nothing = {
+    val msg = if (isForDecimal) "Overflow in sum of decimals." else "overflow in sum"
+    throw RapidsErrorUtils.arithmeticOverflowError(msg, capturedOrigin)
+  }
+
+  private def checkAnsiOverflowAndBounds(
+      sumToCheck: ColumnView,
+      hasOverflowView: ColumnView): Unit = {
     if (checkDecimalBounds) {
       val decType = dataType.asInstanceOf[DecimalType]
       withResource(DecimalUtil.outOfBounds(sumToCheck, decType)) { outOfBounds =>
-        withResource(outOfBounds.any()) { isAny =>
-          if (isAny.isValid && isAny.getBoolean) {
-            throw RoundingErrorUtil.cannotChangeDecimalPrecisionError(
-              sumToCheck, outOfBounds, decType)
+        // Fuse 128-bit wrap overflow and decimal precision bounds into one host-syncing any()
+        // on the common no-overflow path. NULL_LOGICAL_OR keeps (true OR NULL) == true even when
+        // sumToCheck contains NULL empty groups.
+        val anyProblem = withResource(
+            hasOverflowView.binaryOp(BinaryOp.NULL_LOGICAL_OR, outOfBounds, DType.BOOL8)) {
+          combined =>
+            withResource(combined.any()) { anyScalar =>
+              anyScalar.isValid && anyScalar.getBoolean
+            }
+        }
+        if (anyProblem) {
+          // Cold error path: preserve wrap-overflow precedence over decimal-precision error.
+          withResource(hasOverflowView.any()) { wrapAny =>
+            if (wrapAny.isValid && wrapAny.getBoolean) {
+              throwAnsiWrapOverflow()
+            }
           }
+          throw RoundingErrorUtil.cannotChangeDecimalPrecisionError(
+            sumToCheck, outOfBounds, decType)
+        }
+      }
+    } else {
+      withResource(hasOverflowView.any()) { anyProblem =>
+        if (anyProblem.isValid && anyProblem.getBoolean) {
+          throwAnsiWrapOverflow()
         }
       }
     }
@@ -881,21 +908,14 @@ case class GpuExtractSumOverflow(
       sumView: ColumnView,
       structIsNullOpt: Option[ColumnVector],
       hasOverflowView: ColumnView): GpuColumnVector = {
-    // ANSI mode: throw immediately if any group overflowed.
-    withResource(hasOverflowView.any()) { anyProblem =>
-      if (anyProblem.isValid && anyProblem.getBoolean) {
-        val msg = if (isForDecimal) "Overflow in sum of decimals." else "overflow in sum"
-        throw RapidsErrorUtils.arithmeticOverflowError(msg, capturedOrigin)
-      }
-    }
     buildNormalizedSum(sumView, structIsNullOpt) match {
       case Some(col) =>
         closeOnExcept(col) { _ =>
-          checkAnsiDecimalBounds(col)
+          checkAnsiOverflowAndBounds(col, hasOverflowView)
           GpuColumnVector.from(col, dataType)
         }
       case None =>
-        checkAnsiDecimalBounds(sumView)
+        checkAnsiOverflowAndBounds(sumView, hasOverflowView)
         GpuColumnVector.from(sumView.copyToColumnVector(), dataType)
     }
   }
@@ -1103,6 +1123,21 @@ object GpuDecimalSumOverflow {
    * batch.
    */
   val updateCutoffPrecision: Int = 28
+
+  /**
+   * Whether a single-batch update SUM into `resultType` can exceed `10^resultType.precision - 1`
+   * without wrapping 128-bit signed arithmetic. When `childType` is a `DecimalType` with the same
+   * scale and at least `sumPrecisionIncrease` (10) fewer digits than `resultType`, summing at most
+   * `Int.MaxValue` (~2.15e9) valid values in one cuDF batch is mathematically bounded by
+   * `2.15e9 * (10^p - 1) < 10^(p + 10) - 1 <= 10^resultType.precision - 1`.
+   */
+  def needsUpdateDecimalBoundsCheck(childType: DataType, resultType: DecimalType): Boolean =
+    childType match {
+      case cd: DecimalType =>
+        cd.scale != resultType.scale ||
+          resultType.precision - cd.precision < sumPrecisionIncrease
+      case _ => true
+    }
 }
 
 /**
@@ -1515,8 +1550,9 @@ case class GpuBasicDecimalSum(
  * Uses libcudf's native `SUM_OVERFLOW` aggregation (`CudfSumOverflow`), which performs a single
  * 128-bit sum with exact signed two's-complement wrap detection (`{sum: DECIMAL128, overflow:
  * BOOL8}`) in hash groupby, sort groupby, and ungrouped reductions. Decimal precision bounds
- * (`10^p - 1`) are validated in the same `GpuExtractSumOverflow` pass (`checkDecimalBounds = true`)
- * so partial/merge buffers never leak out-of-range precision-39 values (e.g., to CPU final merges).
+ * (`10^p - 1`) are validated in `GpuExtractSumOverflow` on merge and whenever a single update
+ * batch can exceed `10^p - 1` (`GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck`) so
+ * partial/merge buffers never leak out-of-range values (e.g., to CPU final merges).
  */
 case class GpuDecimal128Sum(
     child: Expression,
@@ -1556,10 +1592,11 @@ case class GpuDecimal128Sum(
   override lazy val updateAggregates: Seq[CudfAggregate] = Seq(updateSumOverflow)
 
   override lazy val postUpdate: Seq[Expression] = CurrentOrigin.withOrigin(capturedOrigin) {
+    val checkBounds = GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(child.dataType, dt)
     Seq(
       GpuExtractSumOverflow(updateSumOverflow.attr, dt,
         nullOnOverflow = !failOnErrorOverride, extOverflow = None, zeroOnEmpty = true,
-        checkDecimalBounds = true),
+        checkDecimalBounds = checkBounds),
       GpuIsSumOverflowEmpty(updateSumOverflow.attr))
   }
 
@@ -1920,8 +1957,9 @@ case class GpuBasicDecimalAverage(child: Expression, dt: DecimalType, failOnErro
  * Average aggregations for DECIMAL128.
  *
  * Uses libcudf's native `SUM_OVERFLOW` aggregation (`CudfSumOverflow`) for the intermediate
- * 128-bit sum with exact wrap detection, with decimal precision bounds validated in the same
- * `GpuExtractSumOverflow` pass (`checkDecimalBounds = true`). See `GpuDecimal128Sum` for details.
+ * 128-bit sum with exact wrap detection, with decimal precision bounds validated in
+ * `GpuExtractSumOverflow` on merge and whenever a single update batch can exceed `10^p - 1`.
+ * See `GpuDecimal128Sum` for details.
  */
 case class GpuDecimal128Average(
     child: Expression,
@@ -1945,9 +1983,10 @@ case class GpuDecimal128Average(
 
   override lazy val postUpdate: Seq[Expression] = CurrentOrigin.withOrigin(capturedOrigin) {
     // Normalize all-null groups to zero so preMerge's GpuIsNull(sum) only flags overflows.
+    val checkBounds = GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(child.dataType, dt)
     val sumExpr = GpuExtractSumOverflow(updateSumOverflow.attr, dt,
       nullOnOverflow = !failOnError, extOverflow = None, zeroOnEmpty = true,
-      checkDecimalBounds = true)
+      checkDecimalBounds = checkBounds)
     Seq(sumExpr, updateCount.attr)
   }
 

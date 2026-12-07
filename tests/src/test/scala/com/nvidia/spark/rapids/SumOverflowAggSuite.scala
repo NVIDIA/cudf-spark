@@ -29,7 +29,7 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.aggregate.{CudfSumOverflow, GpuExtractSumOverflow, GpuIsSumOverflowEmpty}
+import org.apache.spark.sql.rapids.aggregate.{CudfSumOverflow, GpuDecimalSumOverflow, GpuExtractSumOverflow, GpuIsSumOverflowEmpty}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -131,6 +131,23 @@ class SumOverflowAggSuite extends SparkQueryCompareTestSuite {
           }
         }
     }
+  }
+
+  test("GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck boundary conditions") {
+    assert(!GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
+      DecimalType(11, 2), DecimalType(21, 2)))
+    assert(!GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
+      DecimalType(28, 4), DecimalType(38, 4)))
+    assert(GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
+      DecimalType(29, 4), DecimalType(38, 4)))
+    assert(GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
+      DecimalType(38, 0), DecimalType(38, 0)))
+    assert(GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
+      DecimalType(20, 2), DecimalType(30, 3)))
+    assert(GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
+      DecimalType(20, 2), DecimalType(29, 2)))
+    assert(GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
+      LongType, DecimalType(20, 0)))
   }
 
   test("GpuExtractSumOverflow is Java-serializable across Spark task dispatch") {
@@ -293,6 +310,52 @@ class SumOverflowAggSuite extends SparkQueryCompareTestSuite {
                 extOverflow = None, zeroOnEmpty = true, checkDecimalBounds = true)
               intercept[ArithmeticException] {
                 withResource(ansi.columnarEval(batch)) { _ => () }
+              }
+            }
+          }
+        }
+      }
+
+      // 4b. Fused ANSI path preserves wrap-overflow precedence over bounds error and does not
+      //     swallow extOverflow=true when sum is NULL (zeroOnEmpty=false, NULL_LOGICAL_OR).
+      withResource(CudfColumnVector.decimalFromBigInt(
+          0, overDec38, BigInteger.valueOf(7L))) { sumCol =>
+        withResource(CudfColumnVector.fromBooleans(true, false)) { ovfCol =>
+          withResource(buildStructColumn(sumCol, ovfCol, None)) { structCol =>
+            val batch = new ColumnarBatch(Array(
+              GpuColumnVector.from(structCol.incRefCount(), decStructDtype)), 2)
+            withResource(batch) { _ =>
+              val structRef = GpuBoundReference(0, decStructDtype, nullable = true)(ExprId(8), "s")
+              val ansiBoth = GpuExtractSumOverflow(structRef, dec38, nullOnOverflow = false,
+                extOverflow = None, zeroOnEmpty = true, checkDecimalBounds = true)
+              val ex = intercept[ArithmeticException] {
+                withResource(ansiBoth.columnarEval(batch)) { _ => () }
+              }
+              assert(ex.getMessage.contains("Overflow in sum of decimals"),
+                s"Wrap overflow must take precedence over bounds error, got: ${ex.getMessage}")
+            }
+          }
+        }
+      }
+      withResource(CudfColumnVector.decimalFromBigInt(
+          0, null, BigInteger.valueOf(7L))) { sumCol =>
+        withResource(CudfColumnVector.fromBooleans(false, false)) { ovfCol =>
+          withResource(buildStructColumn(sumCol, ovfCol, None)) { structCol =>
+            withResource(CudfColumnVector.fromBooleans(true, false)) { extCol =>
+              val batch = new ColumnarBatch(Array(
+                GpuColumnVector.from(structCol.incRefCount(), decStructDtype),
+                GpuColumnVector.from(extCol.incRefCount(), BooleanType)), 2)
+              withResource(batch) { _ =>
+                val structRef =
+                  GpuBoundReference(0, decStructDtype, nullable = true)(ExprId(9), "s")
+                val extRef = GpuBoundReference(1, BooleanType, nullable = true)(ExprId(10), "e")
+                val ansiNullSum = GpuExtractSumOverflow(structRef, dec38, nullOnOverflow = false,
+                  extOverflow = Some(extRef), zeroOnEmpty = false, checkDecimalBounds = true)
+                val ex = intercept[ArithmeticException] {
+                  withResource(ansiNullSum.columnarEval(batch)) { _ => () }
+                }
+                assert(ex.getMessage.contains("Overflow in sum of decimals"),
+                  s"extOverflow=true with NULL sum must still throw, got: ${ex.getMessage}")
               }
             }
           }
