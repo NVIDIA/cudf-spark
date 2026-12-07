@@ -203,81 +203,6 @@ select_utf8_locale() {
     return 1
 }
 
-has_spark_conf_file_executor_locale() {
-    local conf_file=$1
-    [[ -f "$conf_file" ]] || return 1
-    grep -Eq '^[[:space:]]*spark\.executorEnv\.LC_ALL([[:space:]]+|=)' "$conf_file"
-}
-
-has_explicit_executor_locale_conf() {
-    if [[ -n "${PYSP_TEST_spark_executorEnv_LC_ALL:-}" ]]; then
-        return 0
-    fi
-
-    local flags="${SPARK_SUBMIT_FLAGS:-} ${PYSPARK_SUBMIT_ARGS:-}"
-    local -a words=()
-    local idx=0 token="" next="" props_file="" has_props_file=false
-    IFS=$' \t\n' read -r -a words <<< "$flags"
-    while (( idx < ${#words[@]} )); do
-        token="${words[$idx]}"
-        case "$token" in
-            --conf|-c)
-                if (( idx + 1 < ${#words[@]} )); then
-                    next="${words[$((idx + 1))]}"
-                    next="${next#\"}"
-                    next="${next#\'}"
-                    if [[ "$next" == spark.executorEnv.LC_ALL=* ]]; then
-                        return 0
-                    fi
-                    idx=$((idx + 1))
-                fi
-                ;;
-            --conf=*|-c=*)
-                next="${token#*=}"
-                next="${next#\"}"
-                next="${next#\'}"
-                if [[ "$next" == spark.executorEnv.LC_ALL=* ]]; then
-                    return 0
-                fi
-                ;;
-            --properties-file)
-                if (( idx + 1 < ${#words[@]} )); then
-                    props_file="${words[$((idx + 1))]}"
-                    props_file="${props_file#\"}"
-                    props_file="${props_file%\"}"
-                    props_file="${props_file#\'}"
-                    props_file="${props_file%\'}"
-                    has_props_file=true
-                    if has_spark_conf_file_executor_locale "$props_file"; then
-                        return 0
-                    fi
-                    idx=$((idx + 1))
-                fi
-                ;;
-            --properties-file=*)
-                props_file="${token#--properties-file=}"
-                props_file="${props_file#\"}"
-                props_file="${props_file%\"}"
-                props_file="${props_file#\'}"
-                props_file="${props_file%\'}"
-                has_props_file=true
-                if has_spark_conf_file_executor_locale "$props_file"; then
-                    return 0
-                fi
-                ;;
-        esac
-        idx=$((idx + 1))
-    done
-
-    if [[ "$has_props_file" == false ]]; then
-        local default_conf="${SPARK_CONF_DIR:-${SPARK_HOME}/conf}/spark-defaults.conf"
-        if has_spark_conf_file_executor_locale "$default_conf"; then
-            return 0
-        fi
-    fi
-    return 1
-}
-
 SCRIPTPATH="$( cd "$(dirname "$0")" >/dev/null 2>&1 ; pwd -P )"
 cd "$SCRIPTPATH"
 
@@ -306,13 +231,14 @@ else
             exit 1
         fi
     fi
-    if ! has_explicit_executor_locale_conf; then
+    unset _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL
+    if [[ -z "${PYSP_TEST_spark_executorEnv_LC_ALL+x}" ]]; then
         if [[ -n "$caller_lc_all" ]]; then
-            export PYSP_TEST_spark_executorEnv_LC_ALL="$caller_lc_all"
+            export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL="$caller_lc_all"
         else
             executor_locale=$(select_utf8_locale C.UTF-8 C.utf8 en_US.UTF-8 || true)
             if [[ -n "$executor_locale" ]]; then
-                export PYSP_TEST_spark_executorEnv_LC_ALL="$executor_locale"
+                export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL="$executor_locale"
             fi
         fi
     fi

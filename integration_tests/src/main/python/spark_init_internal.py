@@ -32,6 +32,8 @@ logging.basicConfig(
 
 _CONF_ENV_PREFIX = 'PYSP_TEST_'
 _EXECUTOR_ENV_PREFIX = 'spark_executorEnv_'
+_DEFAULT_EXECUTOR_LC_ALL_ENV = '_SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL'
+_EXECUTOR_LC_ALL_CONF = 'spark.executorEnv.LC_ALL'
 
 def env_for_conf(spark_conf_name):
     # escape underscores
@@ -217,8 +219,10 @@ def pytest_sessionstart(session):
         _handle_event_log_dir(_sb, 'gw0')
 
     # enableHiveSupport() is needed for parquet bucket tests
-    _s = _sb.enableHiveSupport() \
-            .appName('rapids spark plugin integration tests (python)').getOrCreate()
+    _sb = _sb.enableHiveSupport() \
+            .appName('rapids spark plugin integration tests (python)')
+    _apply_default_executor_locale(_sb)
+    _s = _sb.getOrCreate()
     #TODO catch the ClassNotFound error that happens if the classpath is not set up properly and
     # make it a better error message
     _s.sparkContext.setLogLevel("WARN")
@@ -247,6 +251,26 @@ def pytest_sessionstart(session):
         logger.info("Spark process identity: %s", _spark_process_details)
     except Exception:
         logging.warning("Spark process identity unavailable", exc_info=True)
+
+
+def _apply_default_executor_locale(sb):
+    default_locale = os.environ.get(_DEFAULT_EXECUTOR_LC_ALL_ENV)
+    if not default_locale:
+        return
+
+    import pyspark
+
+    options = getattr(sb, '_options', {})
+    if _EXECUTOR_LC_ALL_CONF in options:
+        return
+
+    boot_conf = pyspark.SparkConf(loadDefaults=False)
+    for key, value in options.items():
+        boot_conf.set(key, value)
+    pyspark.SparkContext._ensure_initialized(conf=boot_conf)
+    jvm_conf = pyspark.SparkConf(loadDefaults=True, _jvm=pyspark.SparkContext._jvm)
+    if not jvm_conf.contains(_EXECUTOR_LC_ALL_CONF):
+        sb.config(_EXECUTOR_LC_ALL_CONF, default_locale)
 
 
 def _handle_derby_dir(sb, driver_opts, wid):
