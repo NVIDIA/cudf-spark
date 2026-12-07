@@ -34,7 +34,8 @@ object SpillPriorities {
 
   /**
    * Priority for an executor's host copy of a broadcast. It spills after the two priorities
-   * above and before any task's data, whichever thread read the broadcast.
+   * above and before any task's data, whichever thread read the broadcast. The task metrics
+   * identify a broadcast copy by this value, so no other handle may take it.
    */
   val BROADCAST_HOST_COPY_PRIORITY: Long = Long.MinValue + 1
 

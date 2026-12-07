@@ -45,6 +45,7 @@ import org.apache.spark.serializer.KryoSerializer
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, IntegerType,
   StringType, StructField, StructType}
@@ -871,6 +872,37 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
             SpillFramework.stores.hostStore.numHandles)
         } finally {
           broadcastVar.destroy()
+        }
+      }
+    }
+  }
+
+  test("a broadcast copy's spill and its build from disk count in the broadcast task metrics") {
+    withResource(buildBatch()) { expected =>
+      val bytes = withBroadcast(makeBroadcastBatch(expected))(write)
+      // Uncompressed, so that a spill writes as many bytes as the copy holds
+      withDiskStore(new SparkConf(false).set("spark.shuffle.spill.compress", "false")) { _ =>
+        TestUtils.withTaskContext(new MockTaskContext(taskAttemptId = 5, partitionId = 4),
+            completesTask = true) {
+          val metrics = new GpuTaskMetrics
+          GpuTaskMetrics.registerOnTask(metrics)
+          // Another host buffer, which spills before the copy
+          val other = closeOnExcept(HostMemoryBuffer.allocate(64)) { buffer =>
+            SpillableHostBuffer.withSpillPriority(
+              buffer, SpillPriorities.BROADCAST_HOST_COPY_PRIORITY - 1)
+          }
+          withResource(other) { _ =>
+            withBroadcast(read(bytes)) { copy =>
+              assert(SpillFramework.stores.hostStore.spill(1) > 0)
+              withResource(other.getHostBuffer())(_ => ())
+              assertResult(0L)(metrics.getBroadcastSpillToDiskBytes)
+              assertResult(0L)(metrics.getBroadcastBuildReadTime)
+              spillHostCopy(copy)
+              assertResult(copy.dataSize)(metrics.getBroadcastSpillToDiskBytes)
+              assertSameData(expected, copy)
+              assert(metrics.getBroadcastBuildReadTime > 0L)
+            }
+          }
         }
       }
     }
