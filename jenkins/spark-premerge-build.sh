@@ -106,13 +106,13 @@ mvn_verify() {
     # build base shim version for following test step with PREMERGE_PROFILES
     $MVN_INSTALL_CMD -DskipTests -Dbuildver=$SPARK_BASE_SHIM_VERSION
 
-    # enable UTF-8 for regular expression tests
+    # enable UTF-8 for regular expression tests and for tests that use multi-byte file names
     for version in "${SPARK_SHIM_VERSIONS_PREMERGE_UTF8[@]}"
     do
         echo "Spark version (regex): $version"
         env -u SPARK_HOME LC_ALL="en_US.UTF-8" $MVN $MVN_URM_MIRROR -Dbuildver=$version package $MVN_BUILD_ARGS \
           -Dpytest.TEST_TAGS='' \
-          -DwildcardSuites=com.nvidia.spark.rapids.ConditionalsSuite,com.nvidia.spark.rapids.RegularExpressionSuite,com.nvidia.spark.rapids.RegularExpressionTranspilerSuite
+          -DwildcardSuites=com.nvidia.spark.rapids.ConditionalsSuite,com.nvidia.spark.rapids.RegularExpressionSuite,com.nvidia.spark.rapids.RegularExpressionTranspilerSuite,com.nvidia.spark.rapids.InputFileNameLongPathSuite
     done
 
     # Here run Python integration tests tagged with 'premerge_ci_1' only, that would help balance test duration and memory
@@ -278,7 +278,26 @@ ci_scala213() {
         env -u SPARK_HOME SPARK_CONF=spark.rapids.filecache.enabled=true \
             $MVN -f scala2.13/ -B $MVN_URM_MIRROR -Dbuildver=$version test -rf tests $MVN_BUILD_ARGS -Dpytest.TEST_TAGS='' \
             -DwildcardSuites=org.apache.spark.sql.rapids.filecache.FileCacheIntegrationSuite
+        if [[ "$version" == "401" ]]; then
+            # Run Delta 4.3.0 shim tests on Spark 4.0.1 (preserves is_managed_location)
+            env -u SPARK_HOME \
+                $MVN -f scala2.13/ -B $MVN_URM_MIRROR -pl tests -Dbuildver=401 -Pdelta43-tests \
+                -Ddelta.test.version=4.3.0 test $MVN_BUILD_ARGS -Dpytest.TEST_TAGS='' \
+                -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
+                -DwildcardSuites=org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite
+        fi
     done
+
+    # Build Spark 4.1.1 test dependencies against Delta 4.3.0 and run Delta 4.3.1 shim tests
+    # (verifies Delta 4.3.1+ is_managed_location filtering against the 4.3.0-built plugin)
+    env -u SPARK_HOME \
+        $MVN -f scala2.13/ -B $MVN_URM_MIRROR -pl tests -am -Dbuildver=411 -Pdelta43-tests \
+        -DskipTests install $MVN_BUILD_ARGS -Dpytest.TEST_TAGS=''
+    env -u SPARK_HOME \
+        $MVN -f scala2.13/ -B $MVN_URM_MIRROR -pl tests -Dbuildver=411 -Pdelta43-tests \
+        -Ddelta.test.version=4.3.1 test $MVN_BUILD_ARGS -Dpytest.TEST_TAGS='' \
+        -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
+        -DwildcardSuites=org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite,org.apache.spark.sql.delta.rapids.GpuDeletionVectorWriterSuite
 
     # Download a Scala 2.13 version of Spark (use Spark 4.0.1 for Spark 4 shuffle testing)
     # don't leak the new version here, it's only for use within this function

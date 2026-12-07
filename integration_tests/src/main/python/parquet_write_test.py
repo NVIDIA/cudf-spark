@@ -98,7 +98,7 @@ def _spark_has_save_as_table_overwrite_fix():
     version = spark_version_tuple()
     return ((is_spark_40x() and version >= (4, 0, 5))
             or (is_spark_41x() and version >= (4, 1, 4))
-            or ((4, 2, 1) <= version < (4, 3, 0)))
+            or version >= (4, 2, 1))
 
 
 @pytest.mark.skipif(not _spark_has_save_as_table_overwrite_fix(),
@@ -688,7 +688,7 @@ def test_non_empty_ctas(spark_tmp_path, spark_tmp_table_factory, allow_non_empty
             spark.sql("CREATE TABLE {} LOCATION '{}/ctas' AS SELECT * FROM {}".format(
                 ctas_with_existing_name, data_path, src_name))
         except pyspark.sql.utils.AnalysisException as e:
-            description = e._desc if (is_spark_400_or_later() or is_databricks_version_or_later(14, 3)) else e.desc
+            description = e._desc if (is_spark_400_or_later() or is_databricks173_or_later()) else e.desc
             if allow_non_empty or description.find('non-empty directory') == -1:
                 raise e
     with_gpu_session(test_it, conf)
@@ -796,6 +796,38 @@ def test_concurrent_writer(spark_tmp_path):
             {"spark.sql.maxConcurrentOutputFileWriters": 26,
              'spark.sql.adaptive.enabled': 'false'}
         ))
+
+
+@pytest.mark.parametrize('float_type', ['FLOAT', 'DOUBLE'])
+@pytest.mark.parametrize('max_writers', [0, 1, 8])
+@validate_execs_in_gpu_plan('GpuDataWritingCommandExec')
+def test_partition_write_signed_zero(spark_tmp_path, float_type, max_writers):
+    path = spark_tmp_path + '/signed-zero-partitions'
+
+    def write(spark):
+        schema = StructType([StructField('id', LongType()), StructField('p', IntegerType()),
+                             StructField('f', FloatType() if float_type == 'FLOAT' else DoubleType())])
+        values = [0.0, -0.0, float('nan'), None]
+        (spark.createDataFrame([(i, i % 3, values[i % 4])
+                                for i in range(400)], schema).coalesce(1)
+         .write.mode('overwrite').partitionBy('f', 'p').parquet(path))
+
+    try:
+        with_gpu_session(write, conf={
+            'spark.sql.maxConcurrentOutputFileWriters': max_writers,
+            'spark.rapids.sql.batchSizeBytes': 1024,
+            'spark.sql.files.maxRecordsPerFile': 20,
+            'spark.sql.adaptive.enabled': 'false'})
+    finally:
+        reset_spark_session_conf()
+
+    def check(spark):
+        for partition, offset in [('0.0', 0), ('-0.0', 1), ('NaN', 2),
+                                  ('__HIVE_DEFAULT_PARTITION__', 3)]:
+            rows = spark.read.parquet(f'{path}/f={partition}/*').select('id').collect()
+            assert sorted(r.id for r in rows) == list(range(offset, 400, 4))
+
+    with_cpu_session(check)
 
 
 @ignore_order
