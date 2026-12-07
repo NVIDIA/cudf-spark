@@ -27,20 +27,21 @@ changing the plugin.
 
 ## Proposed design
 
-Let a Spark SQL session select a `RapidsFileIO` with `spark.rapids.sql.fileio.impl` (under the
-plugin's standard `spark.rapids.sql.` prefix). It can choose one class for these reads and writes
-or select `ResolvingRapidsFileIO` to route each file by URI scheme. Custom implementations receive
-their own options as a map of strings. `HadoopFileIO` is the default and handles unconfigured
-schemes in the resolver.
+Let a Spark SQL session select a `RapidsFileIO` with `spark.cudf.sql.fileio.impl` (under the
+plugin's canonical `spark.cudf.sql.` prefix; `spark.rapids.sql.fileio.*` remains accepted as the
+legacy compatibility alias, with `spark.cudf.*` taking precedence when both are set). It can choose
+one class for these reads and writes or select `ResolvingRapidsFileIO` to route each file by URI
+scheme. Custom implementations receive their own options as a map of strings. `HadoopFileIO` is the
+default and handles unconfigured schemes in the resolver.
 
 ## How it works
 
 ### Configuring one implementation
 
 ```properties
-spark.rapids.sql.fileio.impl=com.example.StorageFileIO
-spark.rapids.sql.fileio.key1=value1
-spark.rapids.sql.fileio.key2=value2
+spark.cudf.sql.fileio.impl=com.example.StorageFileIO
+spark.cudf.sql.fileio.key1=value1
+spark.cudf.sql.fileio.key2=value2
 ```
 
 Supply the implementation JAR to the driver and executors, for example with `spark-submit --jars`.
@@ -52,7 +53,8 @@ signature in Java or its JVM equivalent.
 public StorageFileIO(java.util.Map<String, String> options)
 ```
 
-RAPIDS strips `spark.rapids.sql.fileio.` and consumes the exact key `impl` to select the class.
+RAPIDS strips `spark.cudf.sql.fileio.` (or its legacy alias `spark.rapids.sql.fileio.`) and
+consumes the exact key `impl` to select the class.
 Here the read-only map contains exactly `key1=value1` and `key2=value2`. Key spelling, dots in
 option names, empty strings, and original string values are preserved. The implementation owns
 option parsing and can load additional settings itself. Both `HadoopFileIO` and
@@ -66,10 +68,10 @@ use key names matched by `spark.redaction.regex`.
 ### Configuring multiple stores
 
 ```properties
-spark.rapids.sql.fileio.impl=ResolvingRapidsFileIO
-spark.rapids.sql.fileio.s3.impl=com.example.S3FileIO
-spark.rapids.sql.fileio.s3.key1=value1
-spark.rapids.sql.fileio.s3.key2=value2
+spark.cudf.sql.fileio.impl=ResolvingRapidsFileIO
+spark.cudf.sql.fileio.s3.impl=com.example.S3FileIO
+spark.cudf.sql.fileio.s3.key1=value1
+spark.cudf.sql.fileio.s3.key2=value2
 ```
 
 The resolver receives `s3.impl`, `s3.key1`, and `s3.key2`. A single scan can span stores, so
@@ -116,7 +118,8 @@ scheme.
 
 ## Breaking changes, compatibility, and limitations
 
-- **Existing jobs and files.** With `spark.rapids.sql.fileio.impl` unset, jobs use
+- **Existing jobs and files.** With `spark.cudf.sql.fileio.impl` (and its legacy alias
+  `spark.rapids.sql.fileio.impl`) unset, jobs use
   `HadoopFileIO` with their existing Hadoop settings and credentials. They can upgrade without
   changing configuration or rewriting data. Jobs that already set this previously unused key
   will now load the named class.
@@ -137,7 +140,7 @@ scheme.
   to `newOutputFile` so it is visible to the job's Hadoop `FileSystem` when the committer commits
   the task. Committers that intercept `FileSystem.create` to stage pending uploads (such as the S3A
   magic committer) are not supported with custom FileIOs.
-- **Relation to `HadoopFileIO` providers (#17009, #17200).** `spark.rapids.sql.fileio.impl`
+- **Relation to `HadoopFileIO` providers (#17009, #17200).** `spark.cudf.sql.fileio.impl`
   selects the `RapidsFileIO` implementation at the session or URI-scheme boundary. When a scheme
   routes to a custom `RapidsFileIO`, that implementation handles the scheme directly and bypasses
   `HadoopFileIO` (and any `HadoopFileIO`-internal input-file providers such as #17009). Unconfigured
