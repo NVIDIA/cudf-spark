@@ -26,7 +26,7 @@ import com.nvidia.spark.rapids.{CombineConf, DateTimeRebaseCorrected, GpuColumnV
   LocalGpuMetric, NoopMetric, ThreadPoolConfBuilder}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric.{ICEBERG_BLOOM_FILTER_TIME, ICEBERG_BLOOM_LOAD_TIME,
-  ICEBERG_DICT_FILTER_TIME}
+  ICEBERG_DICT_FILTER_TIME, ICEBERG_DICT_LOAD_TIME}
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import com.nvidia.spark.rapids.parquet.{GpuParquetUtils, ParquetFileInfoWithBlockMeta,
@@ -309,22 +309,28 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
     filter.map { f =>
       val needRecordDictFilterTimer =
         conf.metrics.get(ICEBERG_DICT_FILTER_TIME).exists(GpuMetric.isTimeMetric)
+      val needRecordDictLoadTimer =
+        conf.metrics.get(ICEBERG_DICT_LOAD_TIME).exists(GpuMetric.isTimeMetric)
       val needRecordBloomFilterTimer =
         conf.metrics.get(ICEBERG_BLOOM_FILTER_TIME).exists(GpuMetric.isTimeMetric)
       val needRecordBloomLoadTimer =
         conf.metrics.get(ICEBERG_BLOOM_LOAD_TIME).exists(GpuMetric.isTimeMetric)
       // GpuMetric.ns has mutable timer state, so each file needs its own timer.
       val localDictFilterTime = if (needRecordDictFilterTimer) new LocalGpuMetric else NoopMetric
+      val localDictLoadTime = if (needRecordDictLoadTimer) new LocalGpuMetric else NoopMetric
       val localBloomFilterTime = if (needRecordBloomFilterTimer) new LocalGpuMetric else NoopMetric
       val localBloomLoadTime = if (needRecordBloomLoadTimer) new LocalGpuMetric else NoopMetric
       try {
         val shouldRead = ShimUtils.rowGroupFilter(
-          reader, requiredSchema, typeWithIds, f,
-          conf.caseSensitive, localDictFilterTime, localBloomFilterTime, localBloomLoadTime)
+          reader, requiredSchema, typeWithIds, f, conf.caseSensitive,
+          localDictFilterTime, localDictLoadTime, localBloomFilterTime, localBloomLoadTime)
         blocks.filter { case (_, index) => shouldRead.test(index) }
       } finally {
         if (needRecordDictFilterTimer) {
           addTimeByMetric(ICEBERG_DICT_FILTER_TIME, localDictFilterTime.value)
+        }
+        if (needRecordDictLoadTimer) {
+          addTimeByMetric(ICEBERG_DICT_LOAD_TIME, localDictLoadTime.value)
         }
         if (needRecordBloomFilterTimer) {
           addTimeByMetric(ICEBERG_BLOOM_FILTER_TIME, localBloomFilterTime.value)

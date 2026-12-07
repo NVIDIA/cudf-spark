@@ -109,10 +109,10 @@ public class ShimUtils {
     public static IntPredicate rowGroupFilter(
             GpuParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
             Expression filter, boolean caseSensitive, GpuMetric dictFilterTime,
-            GpuMetric bloomFilterTime, GpuMetric bloomLoadTime) {
+            GpuMetric dictLoadTime, GpuMetric bloomFilterTime, GpuMetric bloomLoadTime) {
         return IMPL.rowGroupFilter(
                 reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime,
-                bloomFilterTime, bloomLoadTime);
+                dictLoadTime, bloomFilterTime, bloomLoadTime);
     }
 
     public static int bloomFilterLength(ColumnChunkMetaData column) {

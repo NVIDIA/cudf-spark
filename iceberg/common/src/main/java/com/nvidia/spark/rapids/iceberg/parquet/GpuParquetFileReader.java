@@ -98,6 +98,11 @@ public final class GpuParquetFileReader implements Closeable {
     return GpuParquetDictionaryPageReadStore.factory(inputFile, options);
   }
 
+  public Function<BlockMetaData, GpuParquetDictionaryPageReadStore> getDictionaryReaders(
+      GpuMetric localDictLoadTime) {
+    return GpuParquetDictionaryPageReadStore.factory(inputFile, options, localDictLoadTime);
+  }
+
   public Function<BlockMetaData, BloomFilterReader> getBloomFilterReaders() {
     return GpuParquetBloomFilterReader.factory(inputFile);
   }
