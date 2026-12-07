@@ -157,7 +157,7 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
   private HostMemoryBuffer growHeaderBuffer(HostMemoryBuffer buf, long fileSize, long start,
       int currentLen, int nextLen) throws IOException {
     try (HostMemoryBuffer extra = readRange(fileSize, start + currentLen, nextLen - currentLen)) {
-      HostMemoryBuffer combined = HostMemoryBuffer.allocate(nextLen);
+      HostMemoryBuffer combined = HostMemoryBuffer.allocate(nextLen, false);
       try {
         combined.copyFromHostBuffer(0, buf, 0, currentLen);
         combined.copyFromHostBuffer(currentLen, extra, 0, nextLen - currentLen);
@@ -224,7 +224,7 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
 
   private HostMemoryBuffer readRange(long size, long offset, int length) throws IOException {
     rangeEnd(size, offset, length);
-    HostMemoryBuffer output = HostMemoryBuffer.allocate(length);
+    HostMemoryBuffer output = HostMemoryBuffer.allocate(length, false);
     try {
       inputFile.readVectored(output, Collections.singletonList(new CopyRange(offset, length, 0)));
       return output;
