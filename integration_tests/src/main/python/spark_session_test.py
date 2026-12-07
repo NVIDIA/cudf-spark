@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
+import os
+
 import pytest
 from pyspark import SparkConf
 
@@ -24,6 +27,13 @@ _legacy_sql_enabled = 'spark.rapids.sql.enabled'
 # The plugin reads no setting by these names, so a test can set them freely.
 _canonical_probe = 'spark.cudf.test.confReadProbe'
 _legacy_probe = 'spark.rapids.test.confReadProbe'
+# with_cpu_session and with_gpu_session set these names and drop their spark.cudf.* aliases,
+# so a test may read them by this name alone.
+_harness_set_names = frozenset([
+    'spark.rapids.sql.enabled',
+    'spark.rapids.sql.test.enabled',
+    'spark.rapids.sql.test.allowedNonGpu',
+    'spark.rapids.sql.test.validateExecsInGpuPlan'])
 
 
 def _executed_plan(spark):
@@ -102,3 +112,51 @@ def _read_runtime_conf(settings):
     ({}, None)], ids=['canonical', 'legacy', 'both', 'neither'])
 def test_get_plugin_conf_takes_either_name_and_canonical_wins(read, settings, expected):
     assert read(settings) == expected
+
+
+def _leading_literal(node):
+    """The string an expression starts with, such as 'spark.rapids.a.' in 'spark.rapids.a.' + x."""
+    while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        node = node.left
+    if isinstance(node, ast.JoinedStr) and node.values:
+        node = node.values[0]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _single_name_read(node):
+    """The plugin key that node reads by one literal name, through .get, in or a subscript."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and \
+            node.func.attr == 'get' and node.args:
+        key = node.args[0]
+    elif isinstance(node, ast.Compare) and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+        key = node.left
+    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+        key = node.slice
+    else:
+        return None
+    name = _leading_literal(key)
+    if name and name.startswith(('spark.cudf.', 'spark.rapids.')) and \
+            name not in _harness_set_names:
+        return name
+    return None
+
+
+def test_tests_read_plugin_settings_through_get_plugin_conf():
+    root = os.path.dirname(os.path.abspath(__file__))
+    reads = []
+    for directory, _, files in os.walk(root):
+        for file in sorted(f for f in files if f.endswith('.py')):
+            if file in ('spark_session.py', 'spark_session_test.py'):
+                continue
+            path = os.path.join(directory, file)
+            with open(path, encoding='utf-8') as source:
+                tree = ast.parse(source.read(), path)
+            for node in ast.walk(tree):
+                name = _single_name_read(node)
+                if name:
+                    reads.append((os.path.relpath(path, root), node.lineno, name))
+    assert not reads, ('Read these plugin settings with _get_plugin_conf, which takes the '
+                       'spark.cudf.* name first and falls back to spark.rapids.*:\n' +
+                       '\n'.join('{}:{}: {}'.format(*read) for read in sorted(reads)))
