@@ -20,15 +20,22 @@ import java.net.URI
 
 import scala.collection.mutable
 import scala.util.Try
+import scala.util.control.NonFatal
 
+import com.nvidia.spark.rapids.shims.AnsiCastShim
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, In, InSet,
-  Literal, PredicateHelper, XXH64}
-import org.apache.spark.sql.execution.{ExecSubqueryExpression, InSubqueryExec}
+import org.apache.spark.internal.Logging
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, Cast, Contains,
+  DynamicPruningExpression, EndsWith, EqualNullSafe, EqualTo, Expression, GreaterThan,
+  GreaterThanOrEqual, In, InSet, IsNotNull, IsNull, LessThan, LessThanOrEqual, Literal, Not, Or,
+  PredicateHelper, StartsWith, XXH64}
+import org.apache.spark.sql.execution.{InSubqueryExec, ScalarSubquery}
+import org.apache.spark.sql.execution.datasources.{CatalogFileIndex, FileIndex, InMemoryFileIndex}
+import org.apache.spark.sql.sources
 import org.apache.spark.sql.types.{DataType, Decimal, StructType}
 import org.apache.spark.unsafe.Platform
-import org.apache.spark.unsafe.types.UTF8String
+import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
 
 /**
  * What a plan node reads, as two 64-bit hashes that identify it in history.
@@ -74,17 +81,15 @@ final class PlanKey(
 /**
  * Derives the `PlanKey` of a file scan.
  *
- * The history store compares keys as exact values, so one query must give the same key in every
- * run and every session. The plan is walked once, mixing what it reads into a running 64-bit hash
- * (Spark's `XXH64` over every character, number and node), without building a string.
- * Nothing that Spark assigns per run reaches it (expression ids, generated names) and nothing
- * depends on an iteration order: columns, conjuncts and the members of a set are combined with a
- * sum of their own well-mixed hashes.
+ * One query gives the same key in every run: what the scan reads is hashed with Spark's `XXH64`,
+ * without per-run ids, and columns, filters and set members in any order. `plan` stays the same
+ * when only a value changes, so a query on a new date finds the scans of earlier days.
  *
- * `plan` stays the same when only a literal changes, which is how a query that filters on a new
- * date each day finds the scans of the earlier days.
+ * Fails closed: the key holds the filters that change what the scan reads, pushed
+ * (`fromPushed`) and file index (`fromIndex`) ones. A filter or value off those allowlists, or
+ * `hashOfValue`'s, gives the scan no key.
  */
-object PlanKey extends PredicateHelper {
+object PlanKey extends PredicateHelper with Logging {
 
   def apply(plan: Long, literals: Long): PlanKey = new PlanKey(plan, literals)
 
@@ -101,31 +106,58 @@ object PlanKey extends PredicateHelper {
    * @param table the catalog name; the scan is identified by its root paths if there is none
    * @param roots root paths of the scan
    * @param readSchema the data columns read; partition columns are not in it
-   * @param partitionFilters filters on partition columns, including dynamic pruning filters
-   * @param dataFilters filters on data columns
+   * @param indexFilters the filters the file index uses to pick files (`fileIndexFilters`)
+   * @param pushedFilters the filters the reader gets
+   * @return None if there are neither a name nor roots, or a filter is not handled
    */
   def forFileScan(
       table: Option[String],
       roots: => Seq[Path],
       readSchema: StructType,
-      partitionFilters: Seq[Expression],
-      dataFilters: Seq[Expression]): Option[PlanKey] = {
+      indexFilters: Seq[Expression],
+      pushedFilters: Seq[sources.Filter]): Option[PlanKey] = try {
+    val index = indexFilters.flatMap(splitConjunctivePredicates).map(fromIndex)
+    val pushed = pushedFilters.map(fromPushed)
     sourceHash(table, roots).map { case (id, source) =>
       val columns = hashIgnoringOrder(
         readSchema.fields.iterator.map(f => columnHash(f.name, f.dataType)))
-      val partition = hashFilters(partitionFilters)
-      val data = hashFilters(dataFilters)
-      val literals = if (partition.hasLiterals || data.hasLiterals) {
-        addToHash(partition.literals, data.literals)
+      val indexHash = hashFilters(index)
+      val pushedHash = hashFilters(pushed)
+      val literals = if (indexHash.hasLiterals || pushedHash.hasLiterals) {
+        addToHash(indexHash.literals, pushedHash.literals)
       } else {
         NONE
       }
-      val plan = addToHash(addToHash(addToHash(id, columns), partition.shapes), data.shapes)
+      val plan = addToHash(addToHash(addToHash(id, columns), indexHash.shapes), pushedHash.shapes)
       new PlanKey(plan, literals, source,
         readableText(source, readSchema.fields.map(f => s"${f.name}:${f.dataType.catalogString}")
-          .distinct.sorted, partitionFilters ++ dataFilters))
+          .distinct.sorted, index ++ pushed))
     }
+  } catch {
+    case n: NoKey =>
+      logInfo(s"no plan key: ${n.getMessage}")
+      None
   }
+
+  /** Thrown, without a stack trace, by a filter or value that the key does not handle. */
+  private final class NoKey(reason: String) extends Exception(reason, null, false, false)
+
+  /**
+   * Spark's own file indexes, by exact class: they pick files by partition filters alone.
+   */
+  private val SparkFileIndexes: Set[Class[_]] =
+    Set(classOf[InMemoryFileIndex], classOf[CatalogFileIndex])
+
+  /**
+   * The filters `index` may use to pick files: partition filters, with dynamic pruning, and data
+   * filters unless `index` is Spark's own (Delta's uses them).
+   */
+  def fileIndexFilters(
+      index: FileIndex,
+      partitionFilters: Seq[Expression],
+      dataFilters: Seq[Expression]): Seq[Expression] =
+    if (SparkFileIndexes.contains(index.getClass)) partitionFilters
+    else partitionFilters ++ dataFilters
 
   /**
    * The hash of the catalog name, else of "path:" and the distinct roots, and the source for the
@@ -154,22 +186,116 @@ object PlanKey extends PredicateHelper {
     clean.toString.stripSuffix("/")
   }
 
-  /** The hashes of some filters, each over its distinct conjuncts. */
+  /**
+   * A filter as the key sees it. Both kinds of filter a scan holds are translated to it, so one
+   * hash and one text cover them.
+   */
+  private sealed trait KeyFilter
+
+  /** An operator: its name, which carries anything besides its operands, goes into the shape. */
+  private final case class Op(name: String, operands: Seq[KeyFilter]) extends KeyFilter
+
+  /** A column: its name, and its type when the filter has one, go into the shape. */
+  private final case class Column(name: String, dataType: Option[DataType]) extends KeyFilter
+
+  /**
+   * A value, or a set of values in any order, in Spark's internal form: a `?` in the shape, the
+   * value in the literals. `shown` is what the logs print.
+   */
+  private final case class Value(value: Any, shown: Any) extends KeyFilter
+
+  private final case class ValueSet(values: Iterable[Any], shown: Iterable[Any]) extends KeyFilter
+
+  /** A value not known yet: a dynamic pruning set or a scalar subquery that has not run. */
+  private case object NotYetKnown
+
+  private def op(name: String, operands: KeyFilter*): KeyFilter = Op(name, operands)
+
+  /**
+   * The allowlist of pushed filters: comparisons, string matches, `IN`, null checks, `AND`, `OR`,
+   * `NOT` and constants. Their columns have no type here; the read schema holds it.
+   */
+  private def fromPushed(f: sources.Filter): KeyFilter = {
+    def compare(name: String, column: String, v: Any): KeyFilter =
+      op(name, Column(column, None), Value(internalValue(v), v))
+    f match {
+      case sources.EqualTo(c, v) => compare("EqualTo", c, v)
+      case sources.EqualNullSafe(c, v) => compare("EqualNullSafe", c, v)
+      case sources.GreaterThan(c, v) => compare("GreaterThan", c, v)
+      case sources.GreaterThanOrEqual(c, v) => compare("GreaterThanOrEqual", c, v)
+      case sources.LessThan(c, v) => compare("LessThan", c, v)
+      case sources.LessThanOrEqual(c, v) => compare("LessThanOrEqual", c, v)
+      case sources.StringStartsWith(c, v) => compare("StringStartsWith", c, v)
+      case sources.StringEndsWith(c, v) => compare("StringEndsWith", c, v)
+      case sources.StringContains(c, v) => compare("StringContains", c, v)
+      case sources.In(c, vs) => op("In", Column(c, None), ValueSet(vs.map(internalValue), vs))
+      case sources.IsNull(c) => op("IsNull", Column(c, None))
+      case sources.IsNotNull(c) => op("IsNotNull", Column(c, None))
+      case sources.And(l, r) => op("And", fromPushed(l), fromPushed(r))
+      case sources.Or(l, r) => op("Or", fromPushed(l), fromPushed(r))
+      case sources.Not(c) => op("Not", fromPushed(c))
+      case _: sources.AlwaysTrue => op("AlwaysTrue")
+      case _: sources.AlwaysFalse => op("AlwaysFalse")
+      case other => throw new NoKey(s"pushed filter ${other.getClass.getName}")
+    }
+  }
+
+  /**
+   * Catalyst operators keyed by their class and operands alone, by exact class: none holds
+   * anything else. String matches are here because Spark rewrites `LIKE 'x%'` to `StartsWith`.
+   */
+  private val IndexOperators: Set[Class[_]] = Set(classOf[EqualTo], classOf[EqualNullSafe],
+    classOf[GreaterThan], classOf[GreaterThanOrEqual], classOf[LessThan],
+    classOf[LessThanOrEqual], classOf[And], classOf[Or], classOf[Not], classOf[IsNull],
+    classOf[IsNotNull], classOf[StartsWith], classOf[EndsWith], classOf[Contains])
+
+  /**
+   * The allowlist of file index filters: columns, literals, the `IndexOperators`, `IN` lists of
+   * literals and sets, casts (by type, time zone and mode), and dynamic pruning and scalar
+   * subqueries by their resolved values.
+   */
+  private def fromIndex(e: Expression): KeyFilter = e match {
+    case a: AttributeReference => Column(a.name, Some(a.dataType))
+    case l: Literal => Value(l.value, l)
+    case c: Cast =>
+      // The mode too: a legacy cast wraps a value that overflows, a TRY cast makes it null.
+      op(s"Cast[${c.dataType.catalogString},${c.timeZoneId.getOrElse("")}," +
+        s"${AnsiCastShim.getEvalMode(c)}]", fromIndex(c.child))
+    case i: In if i.list.forall(_.isInstanceOf[Literal]) =>
+      op("In", fromIndex(i.value), ValueSet(i.list.map(_.asInstanceOf[Literal].value), i.list))
+    case i: InSet => op("In", fromIndex(i.child), ValueSet(i.hset, i.hset))
+    case s: InSubqueryExec =>
+      // The key set the broadcast produced; known once the subquery has run.
+      op("In", fromIndex(s.child),
+        s.values().fold[KeyFilter](Value(NotYetKnown, "unresolved"))(vs => ValueSet(vs, vs)))
+    case d: DynamicPruningExpression => op("DynamicPruning", fromIndex(d.child))
+    case s: ScalarSubquery =>
+      Try(s.eval(null)).toOption.fold(Value(NotYetKnown, "unresolved"))(v => Value(v, v))
+    case _ if IndexOperators.contains(e.getClass) =>
+      Op(e.getClass.getSimpleName, e.children.map(fromIndex))
+    case _ => throw new NoKey(s"file index filter ${e.getClass.getName}")
+  }
+
+  /** A pushed value in Spark's internal form, as `Literal` builds it; one it rejects: no key. */
+  private def internalValue(v: Any): Any = try Literal(v).value catch {
+    case NonFatal(_) => throw new NoKey(s"pushed value of ${v.getClass.getName}")
+  }
+
+  /** The hashes of some filters, over the distinct ones. */
   private final case class FilterHashes(shapes: Long, literals: Long, hasLiterals: Boolean)
 
   /**
-   * One conjunct at a time, so `a = 1 AND b = 2` and `b = 2 AND a = 1` agree. A literal stays with
-   * its own conjunct: the literals hash sums the hash of each conjunct's shape and literals
-   * together.
+   * One filter at a time, so their order does not matter. A value stays with its own filter: the
+   * literals hash sums the hash of each filter's shape and values together.
    */
-  private def hashFilters(expressions: Seq[Expression]): FilterHashes = {
+  private def hashFilters(filters: Seq[KeyFilter]): FilterHashes = {
     val seen = new mutable.HashSet[Long]
     var shapes = 0L
     var literals = 0L
     var hasLiterals = false
-    expressions.flatMap(splitConjunctivePredicates).foreach { e =>
-      val hasher = new FilterHasher
-      hasher.add(e)
+    filters.foreach { f =>
+      val hasher = new Hasher
+      hasher.add(f)
       val both = addToHash(hasher.shape, hasher.literals)
       if (seen.add(both)) {
         shapes += hasher.shape
@@ -185,63 +311,34 @@ object PlanKey extends PredicateHelper {
   private def columnHash(name: String, dataType: DataType): Long =
     addTypeToHash(addStringToHash(EmptyHash, name), dataType)
 
-  /** One expression: its shape, and its literals in the order of the tree. */
-  private final class FilterHasher {
+  /** One filter: its shape, and its values in the order of the tree. */
+  private final class Hasher {
     var shape: Long = EmptyHash
     var literals: Long = EmptyHash
     var hasLiterals = false
 
-    private def addLiteral(hash: Long): Unit = {
+    private def addValue(hash: Long): Unit = {
+      shape = addToHash(shape, ValueTag)
       literals = addToHash(literals, hash)
       hasLiterals = true
     }
 
-    /** An IN list, a set and a pruning filter are alike in shape, their values are literals. */
-    private def addInList(value: Expression): Unit = {
-      shape = addToHash(shape, InTag)
-      add(value)
-    }
-
-    def add(e: Expression): Unit = e match {
-      case l: Literal =>
-        shape = addToHash(shape, LiteralTag)
-        addLiteral(hashOfValue(l.value))
-      case s: InSubqueryExec =>
-        // The key set the broadcast produced; known once the subquery has run.
-        addInList(s.child)
-        addLiteral(s.values().fold(Unresolved)(v => hashIgnoringOrder(v.iterator.map(hashOfValue))))
-      case s: ExecSubqueryExpression =>
-        shape = addToHash(shape, SubqueryTag)
-        addLiteral(Try(hashOfValue(s.eval(null))).getOrElse(Unresolved))
-      case i: In if i.list.forall(_.isInstanceOf[Literal]) =>
-        addInList(i.value)
-        addLiteral(hashIgnoringOrder(
-          i.list.iterator.map(l => hashOfValue(l.asInstanceOf[Literal].value))))
-      case i: InSet =>
-        addInList(i.child)
-        addLiteral(hashIgnoringOrder(i.hset.iterator.map(hashOfValue)))
-      case a: AttributeReference =>
-        shape = addStringToHash(addToHash(shape, AttributeTag), a.name)
-      case _ =>
-        shape = addStringToHash(addToHash(shape, e.children.length), e.getClass.getName)
-        e.productIterator.foreach { // what the node holds besides its children
-          case t: DataType => shape = addTypeToHash(shape, t)
-          case s: String => shape = addStringToHash(shape, s)
-          case v @ (_: Boolean | _: Char | _: Byte | _: Short | _: Int | _: Long) =>
-            shape = addToHash(shape, hashOfValue(v))
-          case Some(s: String) => shape = addStringToHash(shape, s) // e.g. a time zone id
-          // Other fields, such as an ANSI evaluation mode, are not part of the key yet.
-          case _ =>
-        }
-        e.children.foreach(add)
+    def add(f: KeyFilter): Unit = f match {
+      case Op(name, operands) =>
+        shape = addToHash(addStringToHash(addToHash(shape, OpTag), name), operands.length)
+        operands.foreach(add)
+      case Column(name, dataType) =>
+        shape = addStringToHash(addToHash(shape, ColumnTag), name)
+        dataType.foreach(t => shape = addTypeToHash(shape, t))
+      case Value(v, _) => addValue(hashOfValue(v))
+      case ValueSet(vs, _) => addValue(hashIgnoringOrder(vs.iterator.map(hashOfValue)))
     }
   }
 
-  // Node kinds, and what stands for a set that has not been resolved.
-  private val LiteralTag = 1L
-  private val InTag = 2L
-  private val SubqueryTag = 3L
-  private val AttributeTag = 4L
+  // The kind of each part of a filter's shape, what stands for a value not known yet, and null.
+  private val OpTag = 1L
+  private val ColumnTag = 2L
+  private val ValueTag = 3L
   private val Unresolved = 5L
   private val NullValue = 6L
 
@@ -266,11 +363,14 @@ object PlanKey extends PredicateHelper {
   private def addTypeToHash(h: Long, t: DataType): Long = addStringToHash(h, t.catalogString)
 
   /**
-   * A value on its own. Numbers, strings, small decimals and bytes are hashed directly; any other
-   * value by its exact text. All integral types of the same number are alike.
+   * The allowlist of values, in Spark's internal form and without their type (the column's type
+   * is in the plan): numbers, strings, small decimals and bytes hashed directly; booleans,
+   * characters, other decimals and intervals by their exact text. Any other value, such as an
+   * array, a struct or an object, means no key.
    */
   private def hashOfValue(v: Any): Long = v match {
     case null => NullValue
+    case NotYetKnown => Unresolved
     case s: UTF8String => XXH64.hashUTF8String(s, EmptyHash)
     case n @ (_: Byte | _: Short | _: Int | _: Long) =>
       addToHash(EmptyHash, n.asInstanceOf[Number].longValue)
@@ -280,7 +380,9 @@ object PlanKey extends PredicateHelper {
       addToHash(addToHash(EmptyHash, d.scale), d.toUnscaledLong)
     case bytes: Array[Byte] =>
       XXH64.hashUnsafeBytes(bytes, Platform.BYTE_ARRAY_OFFSET, bytes.length, EmptyHash)
-    case other => addStringToHash(EmptyHash, String.valueOf(other))
+    case other @ (_: Boolean | _: Char | _: Decimal | _: CalendarInterval) =>
+      addStringToHash(EmptyHash, String.valueOf(other))
+    case other => throw new NoKey(s"value of ${other.getClass.getName}")
   }
 
   /** Distinct hashes in any order: their sum. */
@@ -290,13 +392,12 @@ object PlanKey extends PredicateHelper {
   private def readableText(
       source: String,
       columns: => Seq[String],
-      filters: Seq[Expression]): Boolean => String = all => {
-    val conjuncts = filters.flatMap(splitConjunctivePredicates)
-    val literals = joinCapped(conjuncts.iterator.flatMap(literalStrings),
+      filters: Seq[KeyFilter]): Boolean => String = all => {
+    val literals = joinCapped(filters.iterator.flatMap(valuesText),
       if (all) MaxPartChars else MaxLiteralChars)
     if (all) {
       s"$source columns=[${joinCapped(columns.iterator, MaxPartChars)}] " +
-        s"filters=[${joinCapped(conjuncts.iterator.map(filterShapeText), MaxPartChars)}] " +
+        s"filters=[${joinCapped(filters.iterator.map(shapeText), MaxPartChars)}] " +
         s"literals=[$literals]"
     } else {
       literals
@@ -319,23 +420,18 @@ object PlanKey extends PredicateHelper {
     if (sb.isEmpty) "-" else sb.toString
   }
 
-  private def literalStrings(e: Expression): Iterator[String] = e match {
-    case l: Literal => Iterator.single(l.toString)
-    case s: InSubqueryExec =>
-      s.values().fold(Iterator.single("unresolved"))(_.iterator.map(String.valueOf))
-    case s: ExecSubqueryExpression =>
-      Iterator.single(Try(String.valueOf(s.eval(null))).getOrElse("unresolved"))
-    case i: InSet => i.hset.iterator.map(String.valueOf)
-    case _ => e.children.iterator.flatMap(literalStrings)
+  /** A filter as text with `?` for each value and each set, for example `GreaterThan(d,?)`. */
+  private def shapeText(f: KeyFilter): String = f match {
+    case Op(name, operands) => s"$name(${operands.map(shapeText).mkString(",")})"
+    case Column(name, _) => name
+    case _: Value | _: ValueSet => "?"
   }
 
-  /** The `#123` or `#123L` that Spark prints after an attribute's name, which differs per run. */
-  private val ExprIds = "#\\d+L?".r
-
-  /** `e` as text without its literals: each value, and each set of values, is a `?`. */
-  private def filterShapeText(e: Expression): String = ExprIds.replaceAllIn(e.transformDown {
-    case _: Literal | _: ExecSubqueryExpression => Literal("?")
-    case i: In if i.list.forall(_.isInstanceOf[Literal]) => In(i.value, Nil)
-    case i: InSet => In(i.child, Nil)
-  }.toString, "")
+  /** The values of a filter as text, in the order of the tree. */
+  private def valuesText(f: KeyFilter): Iterator[String] = f match {
+    case Op(_, operands) => operands.iterator.flatMap(valuesText)
+    case _: Column => Iterator.empty
+    case Value(_, shown) => Iterator.single(String.valueOf(shown))
+    case ValueSet(_, shown) => shown.iterator.map(String.valueOf)
+  }
 }
