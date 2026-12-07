@@ -545,26 +545,31 @@ class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
     }
   }
 
-  test("GpuAnd and GpuOr plan long right-associated chains") {
+  test("GpuAnd and GpuOr plan long right-associated chains without reassociation") {
     val input = AttributeReference("input", IntegerType)()
     val logicalOperators: Seq[(String, (Expression, Expression) => Expression)] = Seq(
       "GpuAnd" -> ((left, right) => GpuAnd(left, right)),
       "GpuOr" -> ((left, right) => GpuOr(left, right)))
 
     logicalOperators.foreach { case (name, operator) =>
-      val predicates: Seq[Expression] = (1 to 64).map { value =>
+      def makePredicates(failOnError: Boolean): Seq[Expression] = (1 to 64).map { value =>
         GpuGreaterThan(
-          GpuAdd(input, GpuLiteral(value), failOnError = false)(),
+          GpuAdd(input, GpuLiteral(value), failOnError)(),
           GpuLiteral(value))
       }
-      val expression = predicates.reduceRight(operator)
 
-      withClue(s"$name right-associated long chain: ") {
-        val tiers = GpuEquivalentExpressions.getExprTiers(Seq(expression))
-        assertResult(1)(tiers.size)
-        assertResult(predicates.size)(tiers.last.head.collect {
-          case _: GpuGreaterThan => true
-        }.size)
+      Seq(false, true).foreach { failOnError =>
+        val predicates = makePredicates(failOnError)
+        val expression = predicates.reduceRight(operator)
+
+        withClue(s"$name right-associated long chain, failOnError=$failOnError: ") {
+          val tiers = GpuEquivalentExpressions.getExprTiers(Seq(expression))
+          assertResult(1)(tiers.size)
+          assertResult(expression)(tiers.last.head)
+          assertResult(predicates.size)(tiers.last.head.collect {
+            case _: GpuGreaterThan => true
+          }.size)
+        }
       }
     }
   }

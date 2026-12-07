@@ -566,7 +566,7 @@ object GpuEquivalentExpressions {
       !expr.isInstanceOf[CodegenFallback] &&
       !(expr.isInstanceOf[GpuExpression] &&
         expr.asInstanceOf[GpuExpression].disableTieredProjectCombine) &&
-      !(expr.find(_.isInstanceOf[PlanExpression[_]]).isDefined && TaskContext.get != null)
+      !(TaskContext.get != null && expr.find(_.isInstanceOf[PlanExpression[_]]).isDefined)
   }
 
   private def scopedTiers(expr: Expression): Option[Seq[Seq[Expression]]] = {
@@ -703,51 +703,77 @@ object GpuEquivalentExpressions {
    * intervals partition each homogeneous chain into scoped regions without changing operand order.
    */
   private def addScopedTieredProjects(expr: Expression): Expression = {
+    def rebuildLogical(
+        original: Expression,
+        split: Expression => Option[(Expression, Expression)],
+        operands: Iterator[Expression],
+        makeExpression: (Expression, Expression) => Expression): Expression = {
+      split(original) match {
+        case Some((left, right)) =>
+          makeExpression(
+            rebuildLogical(left, split, operands, makeExpression),
+            rebuildLogical(right, split, operands, makeExpression))
+        case None =>
+          operands.next()
+      }
+    }
+
     def scopeLogical(
+        original: Expression,
         operands: Seq[Expression],
+        split: Expression => Option[(Expression, Expression)],
         makeExpression: (Expression, Expression) => Expression): Expression = {
       val regions = findScopedRegions(operands.toIndexedSeq)
-      val regionByStart = regions.map(region => region._1 -> region).toMap
-      val pieces = mutable.ArrayBuffer.empty[Expression]
-      var index = 0
+      if (regions.isEmpty) {
+        val updatedOperands = operands.iterator.map(addScopedTieredProjects)
+        rebuildLogical(original, split, updatedOperands, makeExpression)
+      } else {
+        val regionByStart = regions.map(region => region._1 -> region).toMap
+        val pieces = mutable.ArrayBuffer.empty[Expression]
+        var index = 0
 
-      while (index < operands.length) {
-        regionByStart.get(index) match {
-          case Some((_, end)) =>
-            val regionOperands = operands.slice(index, end)
-            val regionExpression = regionOperands.reduceLeft(makeExpression)
-            scopedTiers(regionExpression) match {
-              case Some(tiers) =>
-                pieces += GpuScopedTieredProject(tiers)
-              case None =>
-                pieces ++= regionOperands.map(addScopedTieredProjects)
-            }
-            index = end
-          case None =>
-            pieces += addScopedTieredProjects(operands(index))
-            index += 1
+        while (index < operands.length) {
+          regionByStart.get(index) match {
+            case Some((_, end)) =>
+              val regionOperands = operands.slice(index, end)
+              val regionExpression = regionOperands.reduceLeft(makeExpression)
+              scopedTiers(regionExpression) match {
+                case Some(tiers) =>
+                  pieces += GpuScopedTieredProject(tiers)
+                case None =>
+                  pieces ++= regionOperands.map(addScopedTieredProjects)
+              }
+              index = end
+            case None =>
+              pieces += addScopedTieredProjects(operands(index))
+              index += 1
+          }
         }
+        pieces.reduceLeft(makeExpression)
       }
-      pieces.reduceLeft(makeExpression)
     }
 
     expr match {
       case bridge: GpuCpuBridgeExpression =>
         bridge.copy(gpuInputs = bridge.gpuInputs.map(addScopedTieredProjects))
+      case other if !hasSideEffects(other) =>
+        other
       case other if !canTraverseForScopedCse(other) =>
         other
       case and: GpuAnd =>
-        val operands = flattenLogical(and, {
+        val split: Expression => Option[(Expression, Expression)] = {
           case GpuAnd(left, right) => Some(left -> right)
           case _ => None
-        })
-        scopeLogical(operands, GpuAnd)
+        }
+        val operands = flattenLogical(and, split)
+        scopeLogical(and, operands, split, GpuAnd)
       case or: GpuOr =>
-        val operands = flattenLogical(or, {
+        val split: Expression => Option[(Expression, Expression)] = {
           case GpuOr(left, right) => Some(left -> right)
           case _ => None
-        })
-        scopeLogical(operands, GpuOr)
+        }
+        val operands = flattenLogical(or, split)
+        scopeLogical(or, operands, split, GpuOr)
       case other =>
         other.mapChildren(addScopedTieredProjects)
     }
