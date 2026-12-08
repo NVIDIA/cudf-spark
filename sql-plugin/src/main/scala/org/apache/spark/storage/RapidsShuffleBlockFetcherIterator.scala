@@ -1348,7 +1348,7 @@ private class RapidsBufferReleasingInputStream(
       block
     } catch {
       case e: RapidsCodecOpenException if retryCodecOpen.isDefined =>
-        // BlockState construction closes this stream before the task processes this signal.
+        // BlockState's first-header error handling closes this stream before the task retries.
         throw new RapidsDeferredCodecRetry(e, retryCodecOpen.get)
       case error: IOException if detectCorruption || error.isInstanceOf[RapidsCodecOpenException] =>
         val e = error match {

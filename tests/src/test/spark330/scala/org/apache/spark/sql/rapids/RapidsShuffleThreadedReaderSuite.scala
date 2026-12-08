@@ -30,8 +30,8 @@ import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuColumnVector, Gpu
   LocalGpuMetric, NoopMetric, RapidsConf, RapidsHostColumnVector, SlicedSerializedColumnVector,
   SparkSessionHolder}
 import com.nvidia.spark.rapids.Arm.withResource
-import org.mockito.ArgumentMatchers.{eq => meq}
-import org.mockito.Mockito.{mock, when}
+import org.mockito.ArgumentMatchers.{any, eq => meq}
+import org.mockito.Mockito.{doAnswer, mock, spy, when}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.concurrent.{ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
@@ -40,7 +40,7 @@ import org.scalatest.time.{Seconds, Span}
 import org.apache.spark._
 import org.apache.spark.internal.config
 import org.apache.spark.network.buffer.{ManagedBuffer, NioManagedBuffer}
-import org.apache.spark.serializer.SerializerManager
+import org.apache.spark.serializer.{SerializerInstance, SerializerManager}
 import org.apache.spark.shuffle.FetchFailedException
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase
@@ -109,7 +109,8 @@ class RapidsShuffleThreadedReaderSuite
       useNonEmptyBatches: Boolean = false,
       forceInitialAdmissionFailure: Boolean = false,
       corruptFirstHeader: Boolean = false,
-      verifySubmissionLimit: Boolean = false,
+      verifyUnboundedSubmission: Boolean = false,
+      verifyUnopenedBlocks: Boolean = false,
       cleanupReadFailure: Boolean = false,
       corruptResumedBlock: Boolean = false,
       noBatchFrame: Boolean = false,
@@ -122,7 +123,7 @@ class RapidsShuffleThreadedReaderSuite
       val conf = SparkEnv.get.conf
       val settings = Map(
         "spark.shuffle.compress" ->
-          (corruptFirstHeader || cleanupReadFailure ||
+          (verifyUnopenedBlocks || corruptFirstHeader || cleanupReadFailure ||
             corruptResumedBlock || noBatchFrame).toString,
         "spark.shuffle.detectCorrupt" -> detectCorrupt.toString,
         "spark.shuffle.detectCorrupt.useExtraMemory" -> "false",
@@ -136,10 +137,28 @@ class RapidsShuffleThreadedReaderSuite
 
         val reduceId = 15
         val shuffleId = 22
-        val numMaps = if (forceInitialAdmissionFailure || cleanupReadFailure) 2 else 6
+        val numMaps = if (verifyUnopenedBlocks) 8
+          else if (forceInitialAdmissionFailure || cleanupReadFailure) 2 else 6
         val keyValuePairsPerMap = if (forceInitialAdmissionFailure) 1 else 10
+        val streamsScheduled = new CountDownLatch(
+          if (verifyUnboundedSubmission || verifyUnopenedBlocks) numMaps else 0)
         val serializer = new GpuColumnarBatchSerializer(Map.empty.withDefaultValue(NoopMetric),
-          Array.empty, RapidsConf.ShuffleKudoMode.CPU, false, false)
+          Array.empty, RapidsConf.ShuffleKudoMode.CPU, false, false) {
+          override def newInstance(): SerializerInstance = {
+            val instance = super.newInstance()
+            if (verifyUnboundedSubmission || verifyUnopenedBlocks) {
+              val observed = spy(instance)
+              doAnswer(new org.mockito.stubbing.Answer[AnyRef] {
+                override def answer(inv: org.mockito.invocation.InvocationOnMock): AnyRef = {
+                  val stream = inv.callRealMethod()
+                  streamsScheduled.countDown()
+                  stream
+                }
+              }).when(observed).deserializeStream(any(classOf[InputStream]))
+              observed
+            } else instance
+          }
+        }
 
         // Make a mock BlockManager that will return RecordingManagedByteBuffers of data, so that we
         // can ensure retain() and release() are properly called.
@@ -197,6 +216,10 @@ class RapidsShuffleThreadedReaderSuite
         // Hold the admitted worker at its first payload read until another worker has
         // returned a paused block. This forces the scheduling path without sleeps.
         val initialAdmissionFailed = new CountDownLatch(1)
+        val codecsOpened = new AtomicInteger()
+        val deferredWorkersFinished = new CountDownLatch(
+          if (verifyUnopenedBlocks) numReaderThreads - 1 else 0)
+        val releaseBarriers = new CountDownLatch(1)
         val firstPayloadRead = new CountDownLatch(1)
         val headerSize = if (forceInitialAdmissionFailure) {
           val bytes = byteOutputStream.toByteArray
@@ -232,11 +255,20 @@ class RapidsShuffleThreadedReaderSuite
               fetchedStreams.incrementAndGet()
               val raw = super.createInputStream()
               if (!forceInitialAdmissionFailure) {
-                raw
+                if (verifyUnboundedSubmission) {
+                  new FilterInputStream(raw) {
+                    override def read(b: Array[Byte], off: Int, len: Int): Int = {
+                      assert(streamsScheduled.await(30, TimeUnit.SECONDS),
+                        "Busy workers must not cap submissions at the reader-thread count")
+                      super.read(b, off, len)
+                    }
+                  }
+                } else raw
               } else {
                 new InputStream {
                   private var position = 0
                   private def awaitAdmissionFailure(): Unit = {
+                    assert(streamsScheduled.await(30, TimeUnit.SECONDS))
                     if (corruptResumedBlock && mapId == 1 && position == 0) {
                       assert(firstPayloadRead.await(30, TimeUnit.SECONDS))
                     }
@@ -244,6 +276,16 @@ class RapidsShuffleThreadedReaderSuite
                       if (corruptResumedBlock && mapId == 0) firstPayloadRead.countDown()
                       assert(initialAdmissionFailed.await(30, TimeUnit.SECONDS),
                         "Another worker did not fail initial byte admission")
+                      if (verifyUnopenedBlocks && releaseBarriers.getCount > 0) {
+                        try {
+                          assert(deferredWorkersFinished.await(30, TimeUnit.SECONDS),
+                            "Already-submitted workers did not defer their unopened blocks")
+                          assert(codecsOpened.get() == 2,
+                            "Admission failure must prevent the remaining codecs from opening")
+                        } finally {
+                          releaseBarriers.countDown()
+                        }
+                      }
                       if (corruptResumedBlock && mapId == 1) {
                         throw new IOException("corrupt resumed payload")
                       }
@@ -308,6 +350,16 @@ class RapidsShuffleThreadedReaderSuite
         val pendingBlockCount = new SQLMetric("sum", 0) {
           override def +=(value: Long): Unit = {
             super.+=(value)
+            if (verifyUnopenedBlocks && initialAdmissionFailed.getCount > 0) {
+              // All streams were submitted before the first header could be read. Barriers
+              // behind those tasks prove every other worker has passed the deferred work.
+              (1 until numReaderThreads).foreach { _ =>
+                RapidsShuffleInternalManagerBase.queueReadTask(() => {
+                  deferredWorkersFinished.countDown()
+                  assert(releaseBarriers.await(30, TimeUnit.SECONDS))
+                })
+              }
+            }
             initialAdmissionFailed.countDown()
           }
         }
@@ -331,10 +383,14 @@ class RapidsShuffleThreadedReaderSuite
           serializer,
           new SparkConf()
             .set(config.SHUFFLE_COMPRESS,
-              corruptFirstHeader || cleanupReadFailure || corruptResumedBlock || noBatchFrame)
+              verifyUnopenedBlocks || corruptFirstHeader || cleanupReadFailure ||
+                corruptResumedBlock || noBatchFrame)
             .set(config.SHUFFLE_SPILL_COMPRESS, false)) {
           override def wrapForCompression(blockId: BlockId, stream: InputStream): InputStream = {
-            if (noBatchFrame) {
+            if (verifyUnopenedBlocks) {
+              codecsOpened.incrementAndGet()
+              new FilterInputStream(stream) {}
+            } else if (noBatchFrame) {
               new com.github.luben.zstd.ZstdInputStream(stream)
             } else if (cleanupReadFailure) {
               if (blockId == ShuffleBlockId(shuffleId, 1, reduceId)) {
@@ -388,6 +444,18 @@ class RapidsShuffleThreadedReaderSuite
           }
         }
 
+        // Initially leave only two workers free: one admits a batch and the other fails
+        // admission. The remaining workers then pick up already-submitted unopened blocks.
+        val blockersEntered = new CountDownLatch(if (verifyUnopenedBlocks) 2 else 0)
+        val blockers = if (verifyUnopenedBlocks) {
+          (0 until 2).map { _ =>
+            RapidsShuffleInternalManagerBase.queueReadTask(() => {
+              blockersEntered.countDown()
+              assert(initialAdmissionFailed.await(30, TimeUnit.SECONDS))
+            })
+          }
+        } else Seq.empty
+        assert(blockersEntered.await(30, TimeUnit.SECONDS))
         val taskContext = TaskContext.empty()
         val metrics = taskContext.taskMetrics.createTempShuffleReadMetrics()
         val shuffleReader = new RapidsShuffleThreadedReader[Int, Int](
@@ -463,7 +531,9 @@ class RapidsShuffleThreadedReaderSuite
           var e: Throwable = null
           val failure = intercept[Exception] {
             try {
-              shuffleReader.read().length
+              shuffleReader.read().foreach { entry =>
+                entry.asInstanceOf[Product2[Any, Any]]._2.asInstanceOf[ColumnarBatch].close()
+              }
             } catch {
               case t: Throwable =>
                 e = t
@@ -498,13 +568,9 @@ class RapidsShuffleThreadedReaderSuite
           val results = (Iterator(first, second) ++ iter).toArray
           try {
             assert(results.length === keyValuePairsPerMap * numMaps)
-            if (verifySubmissionLimit) {
-              // Each next() reaps one future and can refill that one slot.
-              // After two calls, at most the pool size plus two blocks are fetched.
-              // Multiple batches per block ensure
-              // the first completed worker has queued output without needing more work.
-              assert(fetchedAfterSecond <= numReaderThreads + 2,
-                s"Fetched $fetchedAfterSecond blocks with $numReaderThreads reader threads")
+            if (verifyUnboundedSubmission) {
+              assert(fetchedAfterSecond == numMaps)
+              assert(numMaps > numReaderThreads)
             }
           } finally {
             results.foreach { result =>
@@ -515,6 +581,11 @@ class RapidsShuffleThreadedReaderSuite
             }
           }
           taskContext.markTaskCompleted(None)
+          blockers.foreach(_.get(30, TimeUnit.SECONDS))
+          if (verifyUnopenedBlocks) {
+            assert(codecsOpened.get() == numMaps,
+              "All deferred blocks must eventually resume and open exactly once")
+          }
         }
 
         if (codecOpenFailure) {
@@ -578,8 +649,21 @@ class RapidsShuffleThreadedReaderSuite
     }(ThreadSignaler)
   }
 
-  test("multi-batch blocks respect the reader submission limit") {
-    runShuffleRead(numReaderThreads = 2, verifySubmissionLimit = true)
+  test("busy reader threads do not cap block submissions") {
+    runShuffleRead(numReaderThreads = 2, verifyUnboundedSubmission = true)
+  }
+
+  test("queued workers keep codecs unopened after byte admission fails and later resume") {
+    RapidsShuffleInternalManagerBase.stopThreadPool()
+    try {
+      failAfter(Span(60, Seconds)) {
+        runShuffleRead(numReaderThreads = 4, maxBytesInFlight = 1,
+          useNonEmptyBatches = true, forceInitialAdmissionFailure = true,
+          verifyUnopenedBlocks = true)
+      }(ThreadSignaler)
+    } finally {
+      RapidsShuffleInternalManagerBase.stopThreadPool()
+    }
   }
 
   test("deferred codec-opening corruption fails after one refetch") {
