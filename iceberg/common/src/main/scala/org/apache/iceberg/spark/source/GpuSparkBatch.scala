@@ -54,7 +54,7 @@ class GpuSparkBatch(
       new SerializableConfiguration(sparkContext.hadoopConfiguration))
 
     // The same key and size are used to decide and to record; no key, nothing recorded. Delete
-    // files are checked at each planning, since runtime filtering can drop the tasks that have them.
+    // files are checked at each planning, since runtime filtering can drop tasks that have them.
     val key = parentScan.historyKey()
       .filter(_ => GpuSparkBatch.withoutDeletes(parentScan.cpuScan))
     lazy val listedBytes =
