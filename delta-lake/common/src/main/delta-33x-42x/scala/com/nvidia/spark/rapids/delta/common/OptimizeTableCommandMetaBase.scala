@@ -20,11 +20,11 @@ import com.nvidia.spark.rapids.{DataFromReplacementRule, RapidsConf, RapidsMeta,
 import com.nvidia.spark.rapids.delta.RapidsDeltaUtils
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.commands.{DeletionVectorUtils, OptimizeTableCommand}
 
 /**
- * Shared base for OptimizeTableCommandMeta across Delta 3.3.x and 4.0.x.
+ * Shared base for OptimizeTableCommandMeta across OSS Delta 3.3.x through 4.3.x.
  */
 abstract class OptimizeTableCommandMetaBase(
     cmd: OptimizeTableCommand,
@@ -36,6 +36,9 @@ abstract class OptimizeTableCommandMetaBase(
   /** Implement to fetch the DeltaLog for the table being optimized. */
   protected def getDeltaLogForOptimize(): DeltaLog
 
+  /** Hook for version-specific snapshot checks during GPU tagging. */
+  protected def tagSnapshotForGpu(snapshot: Snapshot): Unit = ()
+
   override def tagSelfForGpu(): Unit = {
     if (!conf.isDeltaWriteEnabled) {
       willNotWorkOnGpu("Delta Lake output acceleration has been disabled. To enable set " +
@@ -43,20 +46,23 @@ abstract class OptimizeTableCommandMetaBase(
     }
 
     val deltaLog = getDeltaLogForOptimize()
+    val snapshot = deltaLog.unsafeVolatileSnapshot
 
     // DV write unsupported on GPU. Z-ORDER reads the live rows through the deletion vectors and
     // rewrites them into files without DVs, so only compaction needs the fallback.
     if (cmd.zOrderBy.isEmpty &&
-        DeletionVectorUtils.deletionVectorsWritable(deltaLog.unsafeVolatileSnapshot)) {
+        DeletionVectorUtils.deletionVectorsWritable(snapshot)) {
       willNotWorkOnGpu("Deletion vectors are not supported on GPU")
     }
 
     // Ensure write path generally OK
     RapidsDeltaUtils.tagForDeltaWrite(
       this,
-      deltaLog.unsafeVolatileSnapshot.schema,
+      snapshot.schema,
       Some(deltaLog),
       Map.empty,
       SparkSession.active)
+
+    tagSnapshotForGpu(snapshot)
   }
 }

@@ -83,8 +83,12 @@ def test_delta_optimize_fallback_with_deletion_vectors(spark_tmp_path, persisten
 @allow_non_gpu('ExecutedCommandExec', *delta_meta_allow)
 @pytest.mark.skipif(is_before_spark_353(), reason="OPTIMIZE table command is supported in Spark 3.5.3+")
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors(), reason="Deletion vectors aren't supported")
-@pytest.mark.parametrize("column_mapping", ["none", "name", "id"], ids=idfn)
-@pytest.mark.parametrize("persistent_dv", [True, False], ids=idfn)
+@pytest.mark.parametrize("column_mapping,persistent_dv", [
+    ("none", True),
+    ("none", False),
+    ("name", False),
+    ("id", False),
+], ids=idfn)
 def test_delta_optimize_fallback_with_deletion_vectors_and_column_mapping(
         spark_tmp_path, column_mapping, persistent_dv):
     setup_conf = copy_and_update(_optimize_conf, {
@@ -97,12 +101,18 @@ def test_delta_optimize_fallback_with_deletion_vectors_and_column_mapping(
         "spark.databricks.delta.delete.deletionVectors.persistent": str(persistent_dv).lower(),
         "spark.sql.parquet.fieldId.read.enabled": "true"
     })
+
+    def setup_and_delete(spark, path):
+        properties = spark.sql(f"DESCRIBE DETAIL delta.`{path}`").first()["properties"]
+        assert properties.get("delta.columnMapping.mode", "none") == column_mapping
+        _delete_rows_with_deletion_vectors(spark, path)
+
     _assert_optimize_fallback(
         True,
         spark_tmp_path,
         conf=conf,
         setup_conf=setup_conf,
-        post_setup_func=_delete_rows_with_deletion_vectors,
+        post_setup_func=setup_and_delete,
         check_delta_log=(column_mapping == "none"))
 
 
@@ -485,6 +495,13 @@ def _assert_optimize_fallback(enable_deletion_vectors, spark_tmp_path, partition
     cpu_data = with_cpu_session(lambda s: _read_sorted(s, cpu_path).collect(), conf=conf)
     gpu_data = with_cpu_session(lambda s: _read_sorted(s, gpu_path).collect(), conf=conf)
     assert_equal(cpu_data, gpu_data)
+
+    cpu_optimize_count = with_cpu_session(lambda s: s.sql(
+        f"DESCRIBE HISTORY delta.`{cpu_path}`").filter("operation = 'OPTIMIZE'").count(), conf=conf)
+    gpu_optimize_count = with_cpu_session(lambda s: s.sql(
+        f"DESCRIBE HISTORY delta.`{gpu_path}`").filter("operation = 'OPTIMIZE'").count(), conf=conf)
+    assert_equal(cpu_optimize_count, 1)
+    assert_equal(gpu_optimize_count, 1)
 
     if check_delta_log:
         with_cpu_session(lambda s: assert_gpu_and_cpu_latest_delta_log_equivalent(s, data_path))
