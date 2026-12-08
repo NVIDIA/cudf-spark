@@ -111,10 +111,11 @@ public class ShimUtils {
             GpuParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
             Expression filter, boolean caseSensitive,
             scala.collection.immutable.Map<String, GpuMetric> metrics,
-            BiConsumer<String, Long> recordTimeMetric) {
+            BiConsumer<String, Long> recordTimeMetric,
+            int dictHeaderReadBytes, int dictMaxInitialReadBytes) {
         return IMPL.rowGroupFilter(
                 reader, requiredSchema, fileSchema, filter, caseSensitive, metrics,
-                recordTimeMetric);
+                recordTimeMetric, dictHeaderReadBytes, dictMaxInitialReadBytes);
     }
 
     public static int bloomFilterLength(ColumnChunkMetaData column) {

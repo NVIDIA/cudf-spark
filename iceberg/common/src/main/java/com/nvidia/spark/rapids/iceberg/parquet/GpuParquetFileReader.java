@@ -94,13 +94,10 @@ public final class GpuParquetFileReader implements Closeable {
   }
 
   /** Each returned store owns its decoded pages and must be closed after that row group's filtering. */
-  public Function<BlockMetaData, GpuParquetDictionaryPageReadStore> getDictionaryReaders() {
-    return GpuParquetDictionaryPageReadStore.factory(inputFile, options);
-  }
-
   public Function<BlockMetaData, GpuParquetDictionaryPageReadStore> getDictionaryReaders(
-      GpuMetric localDictLoadTime) {
-    return GpuParquetDictionaryPageReadStore.factory(inputFile, options, localDictLoadTime);
+      GpuMetric localDictLoadTime, int headerReadBytes, int maxInitialReadBytes) {
+    return GpuParquetDictionaryPageReadStore.factory(
+        inputFile, options, localDictLoadTime, headerReadBytes, maxInitialReadBytes);
   }
 
   public Function<BlockMetaData, BloomFilterReader> getBloomFilterReaders() {

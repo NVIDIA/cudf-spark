@@ -1033,6 +1033,29 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(true)
 
+  val ICEBERG_READ_DICTIONARY_HEADER_READ_BYTES =
+    conf("spark.cudf.sql.format.iceberg.read.dictionary.headerReadBytes")
+      .doc("Number of bytes read from the start of an Iceberg Parquet dictionary page to " +
+        "decode its page header when the page size is not bounded by the column chunk " +
+        "metadata. Body bytes that do not fit in this read are fetched with a second read.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v >= 1024L && v <= Integer.MAX_VALUE.toLong,
+        s"The Iceberg dictionary header read size must be in [1024, ${Integer.MAX_VALUE}] " +
+          "so the dictionary page header fits in a single read.")
+      .createWithDefault(4L * 1024)
+
+  val ICEBERG_READ_DICTIONARY_MAX_INITIAL_READ_BYTES =
+    conf("spark.cudf.sql.format.iceberg.read.dictionary.maxInitialReadBytes")
+      .doc("Largest span from the start of an Iceberg Parquet column chunk to its first data " +
+        "page that is fetched in a single read to load the dictionary page. Larger spans read " +
+        "the page header first. Set to 0 to always read the header first.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v >= 0L && v <= Integer.MAX_VALUE.toLong,
+        s"The Iceberg dictionary initial read size must be in [0, ${Integer.MAX_VALUE}].")
+      .createWithDefault(8L * 1024 * 1024)
+
   val ENABLE_ICEBERG_WRITE = conf("spark.cudf.sql.format.iceberg.write.enabled")
     .doc("When set to false disables Iceberg write acceleration")
     .booleanConf

@@ -29,7 +29,6 @@ import java.util.function.Function;
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.HostMemoryInputStream;
-import com.nvidia.spark.rapids.NoopMetric$;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
@@ -48,21 +47,26 @@ import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
 
 /** Owns decoded dictionary pages loaded directly through PerfIO for one row group. */
 public final class GpuParquetDictionaryPageReadStore implements DictionaryPageReadStore, Closeable {
-  private static final int HEADER_READ_SIZE = 4096;
-  private static final int MAX_INITIAL_READ_SIZE = 8 * 1024 * 1024;
   private final RapidsInputFile inputFile;
   private final ParquetReadOptions options;
   private final ParquetMetadataConverter converter;
   private final GpuMetric localDictLoadTime;
+  private final int headerReadBytes;
+  private final int maxInitialReadBytes;
+  // Decompressed dictionary pages allocated from the options' allocator. Returned DictionaryPages
+  // reference these buffers, so the store keeps them until close() releases them.
   private final List<ByteBuffer> buffers = new ArrayList<>();
   private final Map<ColumnPath, ColumnChunkMetaData> columns = new HashMap<>();
 
   private GpuParquetDictionaryPageReadStore(RapidsInputFile inputFile,
-      ParquetReadOptions options, BlockMetaData block, GpuMetric localDictLoadTime) {
+      ParquetReadOptions options, BlockMetaData block, GpuMetric localDictLoadTime,
+      int headerReadBytes, int maxInitialReadBytes) {
     this.inputFile = inputFile;
     this.options = options;
     this.converter = new ParquetMetadataConverter(options);
     this.localDictLoadTime = localDictLoadTime;
+    this.headerReadBytes = headerReadBytes;
+    this.maxInitialReadBytes = maxInitialReadBytes;
     for (ColumnChunkMetaData column : block.getColumns()) {
       columns.put(column.getPath(), column);
     }
@@ -114,13 +118,13 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
     return decodeDictionaryPage(column, compressedBody, uncompressedSize, dictHeader);
   }
 
-  private static int initialReadSize(ColumnChunkMetaData column, long start, long limit) {
+  private int initialReadSize(ColumnChunkMetaData column, long start, long limit) {
     // When firstDataPageOffset follows start, that span holds the full dictionary page.
     long span = column.getFirstDataPageOffset() - start;
-    if (span > 0 && span <= limit - start && span <= MAX_INITIAL_READ_SIZE) {
+    if (span > 0 && span <= limit - start && span <= maxInitialReadBytes) {
       return (int) span;
     }
-    return (int) Math.min(HEADER_READ_SIZE, limit - start);
+    return (int) Math.min(headerReadBytes, limit - start);
   }
 
   private static void validatePageSizes(long start, long limit, int headerSize, int compressedSize,
@@ -208,16 +212,14 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
     }
   }
 
-  /** Borrows the file reader's codec factory; each returned store owns its page buffers. */
+  /**
+   * Borrows the file reader's codec factory; each returned store owns its page buffers.
+   * Uses a per-file LocalGpuMetric so multithreaded scan workers do not share timer state.
+   */
   public static Function<BlockMetaData, GpuParquetDictionaryPageReadStore> factory(
-      RapidsInputFile inputFile, ParquetReadOptions options) {
-    return factory(inputFile, options, NoopMetric$.MODULE$);
-  }
-
-  /** Uses a per-file LocalGpuMetric so multithreaded scan workers do not share timer state. */
-  public static Function<BlockMetaData, GpuParquetDictionaryPageReadStore> factory(
-      RapidsInputFile inputFile, ParquetReadOptions options, GpuMetric localDictLoadTime) {
+      RapidsInputFile inputFile, ParquetReadOptions options, GpuMetric localDictLoadTime,
+      int headerReadBytes, int maxInitialReadBytes) {
     return block -> new GpuParquetDictionaryPageReadStore(
-        inputFile, options, block, localDictLoadTime);
+        inputFile, options, block, localDictLoadTime, headerReadBytes, maxInitialReadBytes);
   }
 }

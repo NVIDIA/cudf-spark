@@ -49,7 +49,9 @@ public final class GpuDictionaryRowGroupFilter implements GpuRowGroupFilter {
       Expression filter,
       boolean caseSensitive,
       Map<String, GpuMetric> metrics,
-      BiConsumer<String, Long> recordTimeMetric) {
+      BiConsumer<String, Long> recordTimeMetric,
+      int dictHeaderReadBytes,
+      int dictMaxInitialReadBytes) {
     this.fileSchema = fileSchema;
     this.recordFilterTimer = isTimeMetric(metrics, GpuMetric$.MODULE$.ICEBERG_DICT_FILTER_TIME());
     this.recordLoadTimer = isTimeMetric(metrics, GpuMetric$.MODULE$.ICEBERG_DICT_LOAD_TIME());
@@ -58,7 +60,8 @@ public final class GpuDictionaryRowGroupFilter implements GpuRowGroupFilter {
     this.localLoadTime = recordLoadTimer ? new LocalGpuMetric() : NoopMetric$.MODULE$;
     this.recordTimeMetric = recordTimeMetric;
     this.dictionary = new ParquetDictionaryRowGroupFilter(requiredSchema, filter, caseSensitive);
-    this.dictionaries = reader.getDictionaryReaders(localLoadTime);
+    this.dictionaries = reader.getDictionaryReaders(
+        localLoadTime, dictHeaderReadBytes, dictMaxInitialReadBytes);
   }
 
   private static boolean isTimeMetric(Map<String, GpuMetric> metrics, String name) {

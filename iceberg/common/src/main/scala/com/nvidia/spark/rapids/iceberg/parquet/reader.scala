@@ -142,6 +142,8 @@ case class GpuIcebergParquetReaderConf(
     expectedSchema: Schema,
     nameMapping: Option[NameMapping],
     validateDeletionVectorCrc: Boolean,
+    dictionaryHeaderReadBytes: Int,
+    dictionaryMaxInitialReadBytes: Int,
 )
 
 object GpuIcebergParquetReader {
@@ -307,7 +309,8 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
     filter.map { f =>
       withResource(ShimUtils.rowGroupFilter(
         reader, requiredSchema, typeWithIds, f, conf.caseSensitive, conf.metrics,
-        (name: String, value: java.lang.Long) => addTimeByMetric(name, value))) { rgFilter =>
+        (name: String, value: java.lang.Long) => addTimeByMetric(name, value),
+        conf.dictionaryHeaderReadBytes, conf.dictionaryMaxInitialReadBytes)) { rgFilter =>
         blocks.filter { case (block, _) => rgFilter.shouldRead(block) }
       }
     }.getOrElse(blocks)

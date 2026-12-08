@@ -49,7 +49,9 @@ object ParquetReadUtils {
       filter: Expression,
       caseSensitive: Boolean,
       metrics: Map[String, GpuMetric],
-      recordTimeMetric: BiConsumer[String, java.lang.Long]): GpuRowGroupFilter = {
+      recordTimeMetric: BiConsumer[String, java.lang.Long],
+      dictHeaderReadBytes: Int,
+      dictMaxInitialReadBytes: Int): GpuRowGroupFilter = {
     // Older filters treat absent columns as null, ignoring initial defaults. Spark must
     // evaluate these residuals after defaults are materialized, so retain every row group.
     if (hasMissingDefaultFilter(fileSchema, requiredSchema, filter, caseSensitive)) {
@@ -58,7 +60,8 @@ object ParquetReadUtils {
       new GpuCompositeRowGroupFilter(Arrays.asList(
         new GpuStatsRowGroupFilter(fileSchema, requiredSchema, filter, caseSensitive),
         new GpuDictionaryRowGroupFilter(
-          reader, fileSchema, requiredSchema, filter, caseSensitive, metrics, recordTimeMetric),
+          reader, fileSchema, requiredSchema, filter, caseSensitive, metrics, recordTimeMetric,
+          dictHeaderReadBytes, dictMaxInitialReadBytes),
         new GpuBloomRowGroupFilter(
           reader, fileSchema, requiredSchema, filter, caseSensitive, metrics, recordTimeMetric)))
     }
