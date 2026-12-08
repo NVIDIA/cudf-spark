@@ -86,28 +86,25 @@ class HistoryMetricSuite extends AnyFunSuite {
     (store, history)
   }
 
-  /** The value and the `columns` label of each reading of a one-query lookup. */
-  private def found(
-      results: Option[IndexedSeq[IndexedSeq[Reading]]]): Option[Seq[(Double, Option[Long])]] =
-    results.map(_.head.map(r => r.value() -> Option(r.dims().get("columns")).map(_.longValue())))
+  /** The value of each reading of a one-query lookup. */
+  private def found(results: Option[IndexedSeq[IndexedSeq[Reading]]]): Option[Seq[Double]] =
+    results.map(_.head.map(_.value()))
 
-  test("one lookup returns the newest matching readings, labelled with their listed dimensions") {
+  test("one lookup returns the newest matching readings") {
     val now = System.currentTimeMillis()
     val (store, history) = withTwoReadings(now)
     val listed = Map("table" -> is(DimValue.of("t")), "columns" -> oneOf(3L, 4L, 5L))
-    // Both readings, newest first, each with the columns it was recorded with.
-    assert(found(history.lookup(Seq(listed), 10, now, policy))
-      .contains(Seq(2.0 -> Some(5L), 4.0 -> Some(3L))))
+    // Both readings, newest first.
+    assert(found(history.lookup(Seq(listed), 10, now, policy)).contains(Seq(2.0, 4.0)))
     assert(store.lookupCalls.size == 1, "one request")
     assert(store.lookupCalls.head._1.limit() == 10)
-    // A dimension matched with one value is not a label; the limit keeps the newest.
+    // The limit keeps the newest.
     val exact = Map("table" -> is(DimValue.of("t")), "columns" -> is(DimValue.of(3L)))
-    assert(found(history.lookup(Seq(exact), 10, now, policy)).contains(Seq(4.0 -> None)))
-    assert(found(history.lookup(Seq(listed), 1, now, policy)).contains(Seq(2.0 -> Some(5L))))
-    // A dimension left out is a label too.
+    assert(found(history.lookup(Seq(exact), 10, now, policy)).contains(Seq(4.0)))
+    assert(found(history.lookup(Seq(listed), 1, now, policy)).contains(Seq(2.0)))
+    // A dimension left out matches any value.
     val byTable = Map("table" -> is(DimValue.of("t")))
-    assert(found(history.lookup(Seq(byTable), 10, now, policy))
-      .contains(Seq(2.0 -> Some(5L), 4.0 -> Some(3L))))
+    assert(found(history.lookup(Seq(byTable), 10, now, policy)).contains(Seq(2.0, 4.0)))
     // No reading is an answer, not a failure.
     assert(history.lookup(Seq(Map("table" -> is(DimValue.of("u")))), 10, now, policy)
       .contains(Vector(Vector())))
@@ -122,9 +119,8 @@ class HistoryMetricSuite extends AnyFunSuite {
   test("a reading that is not a usable ratio is dropped") {
     val now = System.currentTimeMillis()
     val (store, history) = withTwoReadings(now)
-    val none = java.util.Collections.emptyMap[String, DimValue]()
     store.lookupRaw = Some(java.util.Collections.singletonList(Result.ok(java.util.Arrays.asList(
-      Reading.of(-1.0, now, none), Reading.of(0.0, now, none), Reading.of(3.0, now - 1, none)))))
+      Reading.of(-1.0, now), Reading.of(0.0, now), Reading.of(3.0, now - 1)))))
     assert(history.lookup(Seq(Map("table" -> is(DimValue.of("t")))), 10, now, policy)
       .map(_.head.map(_.value())).contains(Vector(3.0)))
   }
