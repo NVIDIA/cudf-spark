@@ -275,6 +275,11 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     assert(hadoopIO.newInputFile(path, 1234L).getLength == 1234L)
     val resolver = new ResolvingRapidsFileIO(Map.empty[String, String].asJava, hadoop)
     assert(resolver.newInputFile(path, 5678L).getLength == 5678L)
+    val customResolver = new ResolvingRapidsFileIO(Map("hdfs.impl" -> recording).asJava, hadoop)
+    for (io <- Seq[RapidsFileIO](hadoopIO, resolver, customResolver)) {
+      val err = intercept[IllegalArgumentException] { io.newInputFile(path, -1L) }
+      assert(err.getMessage.contains("File length must be non-negative: -1"))
+    }
   }
 
   test("each resolver retains its own Hadoop fallback configuration after shipping") {
@@ -345,6 +350,14 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
         assert(error.getMessage.contains(prefix + selector + "=" + name))
       }
     }
+
+    for (selector <- Seq(".impl", "..a.impl", "a..impl")) {
+      val badConf = new SQLConf()
+      badConf.setConfString(prefix + "impl", classOf[ResolvingRapidsFileIO].getName)
+      badConf.setConfString(prefix + selector, recording)
+      val error = intercept[IllegalArgumentException] { new RapidsConf(badConf).fileIOConfig }
+      assert(error.getMessage.contains("Invalid scheme in " + prefix + selector))
+    }
   }
 
   test("the resolver normalizes scheme keys to lowercase and rejects case conflicts") {
@@ -393,6 +406,30 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
         ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, path)
       }
       assert(err.getMessage.contains("corrupted file"))
+    }
+  }
+
+  test("Parquet footer larger than the prefetch size reads the missing prefix separately") {
+    withTempPath { root =>
+      val data = new File(root, "data")
+      withCpuSparkSession(spark =>
+        spark.range(0, 100, 1, 1).selectExpr("id", "cast(id as string) as s")
+          .write.parquet(data.getPath))
+      val file = data.listFiles().filter(_.getName.endsWith(".parquet")).head
+      val path = new Path(file.toURI)
+      val bytes = Files.readAllBytes(file.toPath)
+      val footerLen = ByteBuffer.wrap(bytes, bytes.length - 8, 4)
+        .order(ByteOrder.LITTLE_ENDIAN).getInt
+      val expected = MAGIC ++ bytes.takeRight(footerLen + 8)
+      val fileIO = new HadoopFileIO(new Configuration())
+      for (prefetch <- Seq(0L, 8L, footerLen.toLong, bytes.length.toLong)) {
+        withResource(ParquetFooterUtils.readFooterBufferFromInputFile(
+            fileIO.newInputFile(path), path, prefetch)) { buf =>
+          val actual = new Array[Byte](buf.getLength.toInt)
+          buf.getBytes(actual, 0, 0, actual.length)
+          assert(actual.sameElements(expected), s"prefetch=$prefetch")
+        }
+      }
     }
   }
 

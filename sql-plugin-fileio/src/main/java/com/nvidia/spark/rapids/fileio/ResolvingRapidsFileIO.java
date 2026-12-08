@@ -68,7 +68,7 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
     static Map<String, FileIOConfig> parseRoutes(Map<String, String> options) {
         List<String> implKeys = new ArrayList<>();
         for (String key : options.keySet()) {
-            if (key.endsWith(IMPL_SUFFIX) && key.length() > IMPL_SUFFIX.length()) {
+            if (key.endsWith(IMPL_SUFFIX)) {
                 implKeys.add(key);
             }
         }
@@ -80,7 +80,8 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
         Map<String, String> routeOriginalSchemes = new HashMap<>();
         for (String key : implKeys) {
             String rawScheme = key.substring(0, key.length() - IMPL_SUFFIX.length());
-            if (rawScheme.startsWith(".") || rawScheme.endsWith(".") || rawScheme.contains("..")) {
+            if (rawScheme.isEmpty() || rawScheme.startsWith(".") || rawScheme.endsWith(".")
+                    || rawScheme.contains("..")) {
                 throw new IllegalArgumentException("Invalid scheme in "
                         + FileIOConfig.PREFIX + key);
             }
@@ -239,6 +240,9 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
 
     @Override
     public RapidsInputFile newInputFile(Path path, long length) throws IOException {
+        if (length < 0) {
+            throw new IllegalArgumentException("File length must be non-negative: " + length);
+        }
         Path qualified = qualify(path);
         RapidsFileIO delegate = delegateFor(path);
         try {
@@ -276,22 +280,26 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
         if (map != null) {
             List<FileIOConfig> keys = new ArrayList<>(map.keySet());
             for (FileIOConfig key : keys) {
-                RapidsFileIO io = map.remove(key);
-                if (io instanceof AutoCloseable) {
-                    try {
-                        ((AutoCloseable) io).close();
-                    } catch (Exception e) {
-                        if (firstError == null) {
-                            firstError = e;
-                        } else {
-                            firstError.addSuppressed(e);
-                        }
-                    }
-                }
+                firstError = closeCollectingErrors(map.remove(key), firstError);
             }
         }
+        firstError = closeCollectingErrors(defaultFileIO, firstError);
         if (firstError != null) {
             throw firstError;
         }
+    }
+
+    private static Exception closeCollectingErrors(RapidsFileIO io, Exception firstError) {
+        if (io instanceof AutoCloseable) {
+            try {
+                ((AutoCloseable) io).close();
+            } catch (Exception e) {
+                if (firstError == null) {
+                    return e;
+                }
+                firstError.addSuppressed(e);
+            }
+        }
+        return firstError;
     }
 }

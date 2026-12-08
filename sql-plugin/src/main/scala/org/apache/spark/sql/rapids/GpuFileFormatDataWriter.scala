@@ -1195,8 +1195,10 @@ class GpuWriteJobDescription(
     if (cachedFileIO == null) {
       cachedFileIO = broadcastedFileIOConfig.value.load(serializableHadoopConf.value)
       // Fallback cleanup if writer construction fails before commit()/abort()/close() runs.
-      Option(TaskContext.get()).foreach { tc =>
-        tc.addTaskCompletionListener[Unit](_ => closeFileIO())
+      if (cachedFileIO.isInstanceOf[AutoCloseable]) {
+        Option(TaskContext.get()).foreach { tc =>
+          tc.addTaskCompletionListener[Unit](_ => closeFileIO())
+        }
       }
     }
     cachedFileIO

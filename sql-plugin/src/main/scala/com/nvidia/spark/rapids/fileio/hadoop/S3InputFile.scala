@@ -67,6 +67,7 @@ class S3InputFile private (
         hadoopConf, output, fileUri, ranges,
         taskMetrics.perfioS3RequestLimiterMetricsRecorder).isDefined,
       "expected to use PerfIO to read")
+    taskMetrics.recordPerfioS3BackendOnce()
   }
 
   /**
@@ -88,6 +89,7 @@ class S3InputFile private (
         hadoopConf, output, fileUri, ranges,
         taskMetrics.perfioS3RequestLimiterMetricsRecorder).isDefined,
       "expected to use PerfIO to read")
+    taskMetrics.recordPerfioS3BackendOnce()
   }
 }
 

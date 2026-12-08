@@ -21,6 +21,7 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
+import org.apache.spark.TaskContext;
 import org.apache.spark.sql.rapids.GpuTaskMetrics;
 import org.apache.spark.util.SerializableConfiguration;
 
@@ -65,11 +66,13 @@ public class HadoopFileIO implements RapidsFileIO {
     private RapidsInputFile createInputFile(Path path, long length) throws IOException {
         String scheme = path.toUri().getScheme();
         if (scheme != null && scheme.startsWith("s3")) {
-            GpuTaskMetrics.get().recordPerfioS3BackendOnce();
             if (RapidsInputFiles.isS3PerfEnabled()) {
                 return length >= 0
                         ? S3InputFile.create(path, hadoopConf.value(), length)
                         : S3InputFile.create(path, hadoopConf.value());
+            }
+            if (TaskContext.get() != null) {
+                GpuTaskMetrics.get().recordPerfioS3BackendOnce();
             }
         }
         if (scheme != null && (scheme.equals("gs") || scheme.equals("gcs")) &&

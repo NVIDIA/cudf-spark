@@ -27,6 +27,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.metrics.Counter;
 import org.apache.spark.TaskContext;
+import org.apache.spark.sql.rapids.GpuTaskMetrics;
 import org.apache.spark.sql.rapids.GpuTaskMetrics$;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,6 +50,7 @@ public final class IcebergS3InputFile extends IcebergInputFile {
   private final String s3Key;
   private final IcebergS3Client icebergS3Client;
   private final Counter readBytes;
+  private final GpuTaskMetrics taskMetrics;
 
   private IcebergS3InputFile(
       InputFile delegate,
@@ -56,12 +58,14 @@ public final class IcebergS3InputFile extends IcebergInputFile {
       String s3Bucket,
       String s3Key,
       IcebergS3Client icebergS3Client,
-      Counter readBytes) {
+      Counter readBytes,
+      GpuTaskMetrics taskMetrics) {
     super(delegate, length);
     this.s3Bucket = s3Bucket;
     this.s3Key = s3Key;
     this.icebergS3Client = icebergS3Client;
     this.readBytes = readBytes;
+    this.taskMetrics = taskMetrics;
   }
 
   public static IcebergInputFile maybeCreate(InputFile inputFile, FileIO fileIO) {
@@ -96,12 +100,17 @@ public final class IcebergS3InputFile extends IcebergInputFile {
       return delegate;
     }
     LOG.debug("IcebergS3RangeCopier path active for {}", inputFile.location());
-    if (TaskContext.get() != null) {
-      GpuTaskMetrics$.MODULE$.get().recordPerfioS3BackendOnce();
-    }
     Counter readBytes = IcebergS3InputFileAccess.readBytesCounter(inputFile);
+    GpuTaskMetrics taskMetrics =
+        TaskContext.get() != null ? GpuTaskMetrics$.MODULE$.get() : null;
     return new IcebergS3InputFile(
-        inputFile, length, s3Bucket, s3Key, icebergS3Client, readBytes);
+        inputFile, length, s3Bucket, s3Key, icebergS3Client, readBytes, taskMetrics);
+  }
+
+  private void recordPerfioS3Backend() {
+    if (taskMetrics != null) {
+      taskMetrics.recordPerfioS3BackendOnce();
+    }
   }
 
   @Override
@@ -110,6 +119,7 @@ public final class IcebergS3InputFile extends IcebergInputFile {
     long bytesRead = IcebergS3RangeCopier.copyToHMB(
         icebergS3Client, output, s3Bucket, s3Key, copyRanges);
     readBytes.increment(bytesRead);
+    recordPerfioS3Backend();
   }
 
   /**
@@ -128,6 +138,7 @@ public final class IcebergS3InputFile extends IcebergInputFile {
     long bytesRead = IcebergS3RangeCopier.copyTailToHMB(
         icebergS3Client, output, s3Bucket, s3Key, length, /*dstOffset*/ 0L);
     readBytes.increment(bytesRead);
+    recordPerfioS3Backend();
     LOG.debug(
         "PerfIO S3 Iceberg readTail suffix-range GET completed: uri=s3://{}/{}, "
             + "range=bytes=-{}",
