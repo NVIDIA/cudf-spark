@@ -137,6 +137,9 @@ done
                     plugins = calls[0]
                     self.assertIn("-N", plugins)
                     self.assertIn("help:evaluate", plugins)
+                    for plugin in ("clean-plugin:2.5", "resources-plugin:2.6", "dependency-plugin:2.8"):
+                        goal = f"org.apache.maven.plugins:maven-{plugin}:help"
+                        self.assertEqual([args for args in calls if goal in args], [plugins] if premerge else [])
                     pom = ROOT / ("pom.xml" if scala == "2.12" else "scala2.13/pom.xml")
                     has_zstd = ET.parse(pom).find("{*}properties/{*}zstd-jni.version") is not None
                     self.assert_pinned_plugin(plugins, "maven-dependency-plugin",
@@ -156,10 +159,10 @@ done
 
     def assert_pinned_plugin(self, goals, artifact, consumer, consumer_goal, warm_goal="help"):
         prefix = f"org.apache.maven.plugins:{artifact}:"
-        matches = [goal for goal in goals if goal.startswith(prefix) and goal.endswith(":" + warm_goal)]
+        source = (ROOT / consumer).read_text()
+        matches = [goal for goal in goals if goal.startswith(prefix) and goal.endswith(":" + warm_goal)
+                   and f"{goal.rsplit(':', 1)[0]}:{consumer_goal}" in source]
         self.assertEqual(len(matches), 1, matches)
-        coordinate = matches[0].rsplit(":", 1)[0]
-        self.assertIn(f"{coordinate}:{consumer_goal}", (ROOT / consumer).read_text())
 
     def test_older_pom_without_zstd_does_not_fetch_it(self):
         pom = self.workspace / "pom.xml"
@@ -171,10 +174,12 @@ done
         pom.unlink()  # Replace only the fixture symlink, not the repository POM.
         ET.register_namespace("", "http://maven.apache.org/POM/4.0.0")
         model.write(pom)
-        _, calls = self.warm("2.12", "wrapper:wrapper", premerge=False)
-        self.assert_pinned_plugin(calls[0], "maven-dependency-plugin",
-                                  "dist/build/package-parallel-worlds.py", "get")
-        self.assertFalse(any("zstd-jni" in arg for arg in calls[0]))
+        for premerge in (False, True):
+            with self.subTest(premerge=premerge):
+                _, calls = self.warm("2.12", "wrapper:wrapper", premerge=premerge)
+                self.assert_pinned_plugin(calls[0], "maven-dependency-plugin",
+                                          "dist/build/package-parallel-worlds.py", "get")
+                self.assertFalse(any("zstd-jni" in arg for arg in calls[0]))
 
     def test_failed_resolve_or_copy_does_not_report_a_complete_cache(self):
         versions = self.build_versions("pom.xml")

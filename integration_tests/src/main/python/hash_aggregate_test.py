@@ -558,9 +558,10 @@ def _aggs_with_no_agg_functions(plan):
     """GpuHashAggregate nodes that have grouping keys but an empty aggregateExpressions.
 
     A GROUP BY with no aggregate functions is a distinct on the keys. aggModes is derived
-    from aggregateExpressions, so it is empty here, and `forall` on an empty set is
-    vacuously true -- this is the shape canUsePartialSortAgg's `aggModes.nonEmpty` guard
-    exists to reject.
+    from aggregateExpressions, so it is empty here. GpuBaseAggregateMeta
+    .allowNonFullyAggregatedOutput requires a Partial function, so this shape is never allowed
+    to emit a key more than once: the modes alone cannot tell a pre-shuffle dedup from the
+    terminal one, and the terminal dedup has no later aggregate to merge duplicates.
     """
     return [node for node in collect_plan_nodes(plan)
             if node.getClass().getSimpleName() == "GpuHashAggregateExec"
@@ -572,8 +573,8 @@ def _assert_no_agg_functions_not_single_pass(expect_forced=False):
     that aggregate was kept off the single pass partial sort path.
 
     allowSinglePassAgg is the plan-level output of canUsePartialSortAgg, so this pins the
-    guard directly. Removing the `aggModes.nonEmpty` check flips it to True and the query
-    returns duplicate rows.
+    eligibility decision directly. If the empty-modes case were allowed, allowSinglePassAgg
+    would flip to True and the query would return duplicate rows.
     """
     def do_assert(cpu_plan, plan):
         aggs = _aggs_with_no_agg_functions(plan)
@@ -686,14 +687,16 @@ def test_hash_reduction_count_action_after_join(override_batch_size_bytes):
 
 @pytest.mark.parametrize('override_batch_size_bytes', [None, 1], ids=idfn)
 def test_distinct_zero_columns(override_batch_size_bytes):
-    # Regression test for the `aggModes.nonEmpty` guard on canUsePartialSortAgg
-    # (GpuAggregateExec.scala). Catalyst plans this as
+    # Regression test for excluding empty aggregate modes from canUsePartialSortAgg
+    # (GpuBaseAggregateMeta.allowNonFullyAggregatedOutput in GpuAggregateExec.scala).
+    # Catalyst plans this as
     #   HashAggregate(keys=[0#x], functions=[], output=[])
     # -- a zero-column distinct() gets a literal 0 as its grouping key, so
     # groupingExpressions is non-empty while aggregateExpressions is empty, making aggModes
-    # empty and `forall` on it vacuously true. Without the guard the aggregate takes the
-    # single pass partial sort path and emits non-fully-aggregated output with no final agg
-    # to merge it: the GPU returns 1000 rows where the CPU returns 1.
+    # empty. Single pass partial sort agg deliberately emits non-fully-aggregated output and
+    # relies on a downstream aggregate to merge it, which this terminal dedup does not have.
+    # If the empty-modes case were allowed, the aggregate would take that path and the GPU
+    # would return 1000 rows where the CPU returns 1.
     #
     # This checks wrong results, not the zero-column crash.
     conf = dict(_plan_metric_conf)
@@ -729,11 +732,12 @@ def test_hash_grpby_literal_sum_count_action(data_gen, override_batch_size_bytes
 
 @pytest.mark.parametrize('override_batch_size_bytes', [None, 1024], ids=idfn)
 def test_hash_grpby_skewed_single_key_batch_size(override_batch_size_bytes):
-    # Regression test for the `aggModes.nonEmpty` guard on canUsePartialSortAgg, reached
+    # Regression test for excluding empty aggregate modes from canUsePartialSortAgg, reached
     # through a grouped aggregate rather than a distinct(). count() prunes sum('id') away and
     # leaves
     #   HashAggregate(keys=[key], functions=[], output=[key])
-    # so aggModes is empty. Without the guard the GPU returns 5 rows where the CPU returns 1.
+    # so aggModes is empty. If the empty-modes case were allowed, the GPU would return 5 rows
+    # where the CPU returns 1.
     #
     # DynamicGpuPartialAggregateIterator.singlePassSortedAgg sorts on the grouping key and
     # aggregates per batch with no cross-batch merge, assuming a group never spans two output
@@ -754,6 +758,44 @@ def test_hash_grpby_skewed_single_key_batch_size(override_batch_size_bytes):
         conf = conf,
         gpu_plan_assertion = _assert_no_agg_functions_not_single_pass(expect_forced=True)
     )
+
+@ignore_order(local=True)
+@validate_execs_in_gpu_plan('GpuHashAggregateExec')
+@pytest.mark.parametrize('grouping', [[], ['g']], ids=['global', 'grouped'])
+@pytest.mark.parametrize('shortcut_conf', [
+    {'spark.rapids.sql.agg.skipAggPassReductionRatio': '0',
+     'spark.rapids.sql.agg.singlePassPartialSortEnabled': 'false',
+     'spark.rapids.sql.agg.forceSinglePassPartialSort': 'false'},
+    {'spark.rapids.sql.agg.skipAggPassReductionRatio': '1',
+     'spark.rapids.sql.agg.forceSinglePassPartialSort': 'true'}
+], ids=['skip-pass', 'single-pass-sort'])
+def test_count_distinct_with_sum_across_batches(grouping, shortcut_conf):
+    # Regression test for #16925. On Apache Spark, a single COUNT(DISTINCT v) with a
+    # non-distinct SUM is planned in four stages (AggUtils.planAggregateWithOneDistinct):
+    #   1. keys=[g, v]  partial_sum                      {Partial}
+    #   -- shuffle on (g, v) --
+    #   2. keys=[g, v]  merge_sum                        {PartialMerge}
+    #   3. keys=[g]     merge_sum, partial_count(v)      {PartialMerge, Partial}
+    #   -- shuffle on g --
+    #   4. keys=[g]     sum, count(distinct v)           {Final}
+    # Stage 2 deduplicates (g, v) and stage 3 counts every row it receives, so stage 2 must
+    # emit each (g, v) once. Skip-pass and single-pass partial sort both return per-batch
+    # results without merging batches together, so if stage 2 used either one, a value seen in
+    # two batches would be counted twice (cnt=6 instead of 3 here). Both cases set
+    # batchSizeBytes=1 so stage 2 receives several batches; each case enables one shortcut and
+    # disables the other, so either shortcut alone would fail the test.
+    # Stages 1 and 3 may still use the shortcuts: stage 2 and stage 4 merge their output on
+    # the same keys.
+    def query(spark):
+        # Both input partitions contain v = 0, 1, 2, so with one shuffle partition each
+        # (g, v) key reaches stage 2 from two map outputs.
+        df = spark.range(0, 6, 1, 2).selectExpr('id', 'id % 3 AS v')
+        return df.withColumn('g', f.col('v') % 2).groupBy(*grouping).agg(
+            f.countDistinct('v'), f.sum('id'))
+
+    conf = {'spark.sql.shuffle.partitions': '1', 'spark.rapids.sql.batchSizeBytes': '1',
+            'spark.sql.adaptive.enabled': 'false'}
+    assert_gpu_and_cpu_are_equal_collect(query, conf=copy_and_update(conf, shortcut_conf))
 
 # Make sure that we can do computation in the group by columns
 @ignore_order

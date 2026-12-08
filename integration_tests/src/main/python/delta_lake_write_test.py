@@ -86,8 +86,7 @@ delta_part_write_gens = [
 ]
 
 _delta_confs = copy_and_update(writer_confs, delta_writes_enabled_conf,
-                               {"spark.rapids.sql.hasExtendedYearValues": "false",
-                                "spark.sql.legacy.parquet.datetimeRebaseModeInRead": "CORRECTED",
+                               {"spark.sql.legacy.parquet.datetimeRebaseModeInRead": "CORRECTED",
                                 "spark.sql.legacy.parquet.int96RebaseModeInRead": "CORRECTED"})
 
 

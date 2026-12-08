@@ -20,18 +20,21 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
-import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
+import org.apache.spark.sql.catalyst.plans.physical.{IdentityBroadcastMode, SinglePartition}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan}
-import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS,
+  Exchange, REPARTITION_BY_NUM, ShuffleExchangeExec}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Unit tests for `GpuOverrideUtil.tryOverride` and the top-level rule entry points
  * (`GpuQueryStagePrepOverrides.apply` and `GpuOverrides.apply`) to verify that `SparkPlan.clone()`
- * is skipped when `failOnError` is true and runs at most once when failure suppression is enabled.
+ * is skipped when `failOnError` is true and runs at most once when failure suppression is enabled,
+ * and that a suppressed AQE query-stage prep failure keeps the query-stage tags.
  */
 class GpuOverrideUtilSuite extends AnyFunSuite {
 
@@ -72,14 +75,38 @@ class GpuOverrideUtilSuite extends AnyFunSuite {
     sqlConf
   }
 
+  // `SparkPlan.conf` prefers the session that was active when the plan was constructed over
+  // `SQLConf.withExistingConf`. Clear any active session, which an earlier suite on the same
+  // thread may have left behind (even a stopped one), so the exchanges built here use `sqlConf`.
+  private def withTestConf[T](sqlConf: SQLConf)(body: => T): T = {
+    val previousSession = SparkSession.getActiveSession
+    SparkSession.clearActiveSession()
+    try {
+      SQLConf.withExistingConf(sqlConf)(body)
+    } finally {
+      previousSession.foreach(SparkSession.setActiveSession)
+    }
+  }
+
+  private val ensureRequirementsShuffle: SparkPlan => Exchange =
+    child => ShuffleExchangeExec(SinglePartition, child, ENSURE_REQUIREMENTS)
+
+  // Exchanges that AQE can turn into query stages. Only an ENSURE_REQUIREMENTS shuffle may be
+  // exposed as a query-stage root without the `aqeQueryStageExchange` tag.
+  private val stageRootExchanges: Seq[(String, SparkPlan => Exchange)] = Seq(
+    "ENSURE_REQUIREMENTS shuffle" -> ensureRequirementsShuffle,
+    "REPARTITION_BY_NUM shuffle" ->
+        (child => ShuffleExchangeExec(SinglePartition, child, REPARTITION_BY_NUM)),
+    "broadcast" -> (child => BroadcastExchangeExec(IdentityBroadcastMode, child)))
+
   private def newExchange(
       clones: AtomicInteger,
       sqlConf: SQLConf,
-      failOnOutput: Boolean = false): ShuffleExchangeExec = {
-    ShuffleExchangeExec(
-        SinglePartition,
-        CloneCountingLeaf(clones, sqlConf, failOnOutput),
-        ENSURE_REQUIREMENTS)
+      failOnOutput: Boolean = false,
+      exchangeOf: SparkPlan => Exchange = ensureRequirementsShuffle): Exchange = {
+    val exchange = exchangeOf(CloneCountingLeaf(clones, sqlConf, failOnOutput))
+    assert(exchange.conf eq sqlConf, "the exchange must read the test conf")
+    exchange
   }
 
   // Purpose: Verify the default hot path (`TEST_CONF=false`, `SUPPRESS_PLANNING_FAILURE=false`).
@@ -156,7 +183,7 @@ class GpuOverrideUtilSuite extends AnyFunSuite {
   //    (exactly 1 clone, not 2), proving `applyWithContext` has no nested `tryOverride`.
   test("GpuQueryStagePrepOverrides skips clone by default and clones once when suppressing") {
     val defaultConf = newConf(testConf = false, suppressFailure = false)
-    SQLConf.withExistingConf(defaultConf) {
+    withTestConf(defaultConf) {
       val clones = new AtomicInteger(0)
       val exchange = newExchange(clones, defaultConf)
       val res = GpuQueryStagePrepOverrides(null).apply(exchange)
@@ -166,7 +193,7 @@ class GpuOverrideUtilSuite extends AnyFunSuite {
     }
 
     val suppressConf = newConf(testConf = false, suppressFailure = true)
-    SQLConf.withExistingConf(suppressConf) {
+    withTestConf(suppressConf) {
       val clones = new AtomicInteger(0)
       val exchange = newExchange(clones, suppressConf)
       val res = GpuQueryStagePrepOverrides(null).apply(exchange)
@@ -176,35 +203,43 @@ class GpuOverrideUtilSuite extends AnyFunSuite {
     }
   }
 
-  // Purpose: Verify end-to-end failure recovery in `GpuQueryStagePrepOverrides.apply` when
-  // `GpuOverrides.applyWithContext` throws after `tagAqeQueryStageExchanges` has already tagged
-  // the input plan:
+  // Purpose: Verify failure recovery in `GpuQueryStagePrepOverrides.apply` when
+  // `GpuOverrides.applyWithContext` throws, for every exchange kind AQE turns into a query stage:
   // 1) First run with `SUPPRESS_PLANNING_FAILURE=false` to prove the injected exception
   //    genuinely fires inside `GpuOverrides` (with 0 clones).
   // 2) Then run with `SUPPRESS_PLANNING_FAILURE=true` to prove the inner failure propagates to the
-  //    outer `tryOverride` (not swallowed by a nested guard), producing exactly 1 clone and
-  //    returning the clean untagged fallback plan rather than the tagged `exchange`.
-  test("GpuQueryStagePrepOverrides falls back to untagged clone on inner override failure") {
-    val failFastConf = newConf(testConf = false, suppressFailure = false)
-    SQLConf.withExistingConf(failFastConf) {
-      val clones = new AtomicInteger(0)
-      val exchange = newExchange(clones, failFastConf, failOnOutput = true)
-      val err = intercept[IllegalStateException] {
-        GpuQueryStagePrepOverrides(null).apply(exchange)
+  //    outer `tryOverride` (not swallowed by a nested guard), producing exactly 1 clone. The
+  //    fallback clone must keep the `aqeQueryStageExchange` tag, which marks query-stage roots
+  //    rather than GPU decisions. Without it, a later GPU conversion of a broadcast or
+  //    repartition stage cannot expose its exchange, and AQE rejects the stage.
+  test("GpuQueryStagePrepOverrides fallback keeps query-stage tags on inner override failure") {
+    stageRootExchanges.foreach { case (name, exchangeOf) =>
+      val failFastConf = newConf(testConf = false, suppressFailure = false)
+      withTestConf(failFastConf) {
+        val clones = new AtomicInteger(0)
+        val exchange = newExchange(clones, failFastConf, failOnOutput = true,
+            exchangeOf = exchangeOf)
+        val err = intercept[IllegalStateException] {
+          GpuQueryStagePrepOverrides(null).apply(exchange)
+        }
+        assert(err.getMessage == "simulated planning failure", name)
+        assert(clones.get() == 0, name)
       }
-      assert(err.getMessage == "simulated planning failure")
-      assert(clones.get() == 0)
-    }
 
-    val suppressConf = newConf(testConf = false, suppressFailure = true)
-    SQLConf.withExistingConf(suppressConf) {
-      val clones = new AtomicInteger(0)
-      val exchange = newExchange(clones, suppressConf, failOnOutput = true)
-      val recovered = GpuQueryStagePrepOverrides(null).apply(exchange)
-      assert(clones.get() == 1)
-      assert(recovered ne exchange)
-      assert(exchange.getTagValue(GpuTransitionOverrides.aqeQueryStageExchange).contains(true))
-      assert(recovered.getTagValue(GpuTransitionOverrides.aqeQueryStageExchange).isEmpty)
+      val suppressConf = newConf(testConf = false, suppressFailure = true)
+      withTestConf(suppressConf) {
+        val clones = new AtomicInteger(0)
+        val exchange = newExchange(clones, suppressConf, failOnOutput = true,
+            exchangeOf = exchangeOf)
+        val recovered = GpuQueryStagePrepOverrides(null).apply(exchange)
+        assert(clones.get() == 1, name)
+        assert(recovered ne exchange, name)
+        assert(exchange.getTagValue(GpuTransitionOverrides.aqeQueryStageExchange).contains(true),
+          name)
+        assert(recovered.getTagValue(GpuTransitionOverrides.aqeQueryStageExchange).contains(true),
+          name)
+        assert(GpuTransitionOverrides.canExposeExchangeForAqeStage(recovered, None), name)
+      }
     }
   }
 
@@ -217,7 +252,7 @@ class GpuOverrideUtilSuite extends AnyFunSuite {
   //    plan.
   test("GpuOverrides skips clone by default and recovers cleanly when suppressing failures") {
     val defaultConf = newConf(testConf = false, suppressFailure = false)
-    SQLConf.withExistingConf(defaultConf) {
+    withTestConf(defaultConf) {
       val clones = new AtomicInteger(0)
       val exchange = newExchange(clones, defaultConf)
       GpuOverrides().apply(exchange)
@@ -226,7 +261,7 @@ class GpuOverrideUtilSuite extends AnyFunSuite {
     }
 
     val suppressConf = newConf(testConf = false, suppressFailure = true)
-    SQLConf.withExistingConf(suppressConf) {
+    withTestConf(suppressConf) {
       val clones = new AtomicInteger(0)
       val exchange = newExchange(clones, suppressConf, failOnOutput = true)
       val recovered = GpuOverrides().apply(exchange)

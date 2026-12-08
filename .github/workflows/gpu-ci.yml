@@ -1,0 +1,94 @@
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: GPU CI
+on:
+  push:
+    branches: ['pull-request/[0-9]+']
+
+permissions: {}
+
+jobs:
+  select:
+    if: github.repository == 'NVIDIA/cudf-spark' && github.actor == 'copy-pr-bot[bot]' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {contents: read, pull-requests: read, actions: read}
+    outputs:
+      base: ${{ steps.revision.outputs.base }}
+      head: ${{ steps.revision.outputs.head }}
+      merge: ${{ steps.revision.outputs.merge }}
+      branch: ${{ steps.revision.outputs.branch }}
+      number: ${{ steps.revision.outputs.number }}
+      policy: ${{ steps.revision.outputs.policy }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      registered: ${{ steps.plan.outputs.registered }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: &checkout actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: {path: control, persist-credentials: false}
+      - id: revision
+        run: python3 -I control/.github/workflows/gpu-ci/copied.py revision
+        env: {GH_TOKEN: '${{ github.token }}'}
+      - uses: *checkout
+        if: steps.revision.outputs.checkout == 'true'
+        with:
+          ref: ${{ steps.revision.outputs.merge }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: *checkout
+        if: steps.revision.outputs.checkout == 'true'
+        continue-on-error: true
+        with:
+          repository: NVIDIA/spark-rapids-common
+          path: common
+          ref: main
+          sparse-checkout: workflow-suite-selector
+          persist-credentials: false
+      - id: plan
+        name: Selected ${{ steps.revision.outputs.merge }} policy ${{ steps.revision.outputs.policy }} target ${{ steps.revision.outputs.branch }}
+        run: python3 -I control/.github/workflows/gpu-ci/copied.py select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ toJSON(steps.revision.outputs) }}
+
+  lane:
+    name: Lane ${{ matrix.group }}
+    needs: select
+    if: needs.select.outputs.matrix != '' && needs.select.outputs.matrix != '{"include":[]}'
+    concurrency:
+      group: gpu-standalone-${{ github.ref }}-${{ matrix.group }}-${{ github.run_attempt > 1 && github.run_id || 'auto' }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    permissions: {contents: read, pull-requests: read, actions: write}
+    uses: ./.github/workflows/gpu-ci-lane.yml
+    with:
+      row: ${{ toJSON(matrix) }}
+      base-branch: ${{ needs.select.outputs.branch }}
+      base-sha: ${{ needs.select.outputs.base }}
+      head-sha: ${{ needs.select.outputs.head }}
+      merge-sha: ${{ needs.select.outputs.merge }}
+      pull-number: ${{ needs.select.outputs.number }}
+      approval-run-id: ${{ format('{0}', github.run_id) }}
+      approval-run-attempt: ${{ format('{0}', github.run_attempt) }}
+      title-policy: ${{ needs.select.outputs.policy }}
+      worker-registered: ${{ needs.select.outputs.registered == 'true' }}
+
+  gate:
+    name: GPU CI gate
+    if: always() && github.repository == 'NVIDIA/cudf-spark' && github.actor == 'copy-pr-bot[bot]' && !github.event.deleted
+    needs: [select, lane]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {actions: read, contents: read, pull-requests: read}
+    steps:
+      - uses: *checkout
+        with: {persist-credentials: false}
+      - run: python3 -I .github/workflows/gpu-ci/copied.py result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ toJSON(needs.select) }}
+          LANE_RESULT: ${{ needs.lane.result }}

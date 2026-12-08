@@ -15,7 +15,6 @@
 import pytest
 
 from asserts import assert_cpu_and_gpu_are_equal_collect_with_capture, assert_gpu_and_cpu_are_equal_collect
-from conftest import is_dataproc_serverless_runtime
 from data_gen import *
 from marks import approximate_float, datagen_overrides, ignore_order, disable_ansi_mode
 from spark_session import with_cpu_session, is_databricks_version, is_spark_359, \
@@ -75,15 +74,6 @@ _project_ast_jit_and_legacy_enabled_conf = {
     "spark.rapids.sql.projectAstEnabled": "true",
     "spark.rapids.sql.projectAstJitEnabled": "true"
 }
-# Dataproc Serverless 2.2 ships an R550 driver, which rejects the occupancy query that librtcx
-# runs for every AST JIT kernel (https://github.com/rapidsai/librtcx/issues/23).
-_xfail_ast_jit_on_dataproc_serverless = pytest.mark.xfail(
-    condition=is_dataproc_serverless_runtime(),
-    reason='https://github.com/NVIDIA/cudf-spark/issues/16778')
-_ast_backends_with_jit_xfail = [
-    'legacy',
-    pytest.param('jit', marks=_xfail_ast_jit_on_dataproc_serverless),
-    pytest.param('both', marks=_xfail_ast_jit_on_dataproc_serverless)]
 
 
 def assert_gpu_ast(is_supported, func, conf={}):
@@ -406,7 +396,6 @@ def test_multiplication(data_descr):
             f.lit(-12).cast(data_type) * f.col('b'),
             f.col('a') * f.col('b')))
 
-@_xfail_ast_jit_on_dataproc_serverless
 @pytest.mark.parametrize('data_gen', [int_gen, long_gen], ids=idfn)
 @disable_ansi_mode
 def test_jit_add_multiply(data_gen):
@@ -418,7 +407,6 @@ def test_jit_add_multiply(data_gen):
         non_exist_classes="GpuProjectAst",
         conf=_project_ast_jit_enabled_conf)
 
-@_xfail_ast_jit_on_dataproc_serverless
 @pytest.mark.parametrize('data_gen', [int_gen, long_gen], ids=idfn)
 @disable_ansi_mode
 def test_jit_partial_project_with_unique_unsupported_expression(data_gen):
@@ -430,7 +418,7 @@ def test_jit_partial_project_with_unique_unsupported_expression(data_gen):
         conf=_project_ast_jit_enabled_conf)
 
 @pytest.mark.parametrize('data_gen', [int_gen, long_gen], ids=idfn)
-@pytest.mark.parametrize('backend', _ast_backends_with_jit_xfail)
+@pytest.mark.parametrize('backend', ['legacy', 'jit', 'both'])
 @disable_ansi_mode
 def test_ast_shared_subtree(data_gen, backend):
     def project_shared_expression(spark):
@@ -457,7 +445,6 @@ def test_ast_shared_subtree(data_gen, backend):
         non_exist_classes=non_exist_classes,
         conf=conf)
 
-@_xfail_ast_jit_on_dataproc_serverless
 @pytest.mark.parametrize('data_gen', [int_gen, long_gen], ids=idfn)
 @disable_ansi_mode
 def test_jit_regular_jit_waves(data_gen):
@@ -476,7 +463,6 @@ def test_jit_regular_jit_waves(data_gen):
         non_exist_classes="GpuProjectAst",
         conf=_project_ast_jit_enabled_conf)
 
-@_xfail_ast_jit_on_dataproc_serverless
 @pytest.mark.parametrize('data_gen', [int_gen, long_gen], ids=idfn)
 @disable_ansi_mode
 def test_jit_cse_shared_subexpression(data_gen):
@@ -494,7 +480,6 @@ def test_jit_cse_shared_subexpression(data_gen):
         non_exist_classes="GpuProjectAst",
         conf=_project_ast_jit_enabled_conf)
 
-@_xfail_ast_jit_on_dataproc_serverless
 @pytest.mark.parametrize('data_gen', [int_gen, long_gen], ids=idfn)
 @pytest.mark.parametrize(
     'tiered_project_enabled', ['true', 'false'], ids=['tiered', 'single_tier'])
@@ -511,7 +496,6 @@ def test_jit_mixed_project_expressions(data_gen, tiered_project_enabled):
             'spark.rapids.sql.tiered.project.enabled': tiered_project_enabled
         }))
 
-@_xfail_ast_jit_on_dataproc_serverless
 @pytest.mark.parametrize('data_gen', [int_gen, long_gen], ids=idfn)
 @disable_ansi_mode
 def test_jit_and_legacy_ast_mixed_project_expressions(data_gen):
@@ -548,7 +532,6 @@ def test_project_ast_keeps_skipped_side_effects(expr, backend):
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         project, exist_classes='GpuProjectExec', conf=conf)
 
-@_xfail_ast_jit_on_dataproc_serverless
 @pytest.mark.parametrize('data_gen', [int_gen, long_gen], ids=idfn)
 # Both legacy roots share a + b with the JIT output; the second also has a JIT-capable sibling.
 @pytest.mark.parametrize('legacy_expr', ['(a + b) ^ a', '(a + b) ^ (a * b)'], ids=idfn)
@@ -561,7 +544,6 @@ def test_cross_backend_shared_subtree(data_gen, legacy_expr):
         conf=_project_ast_jit_and_legacy_enabled_conf)
 
 
-@_xfail_ast_jit_on_dataproc_serverless
 @pytest.mark.parametrize('data_gen', [byte_gen, short_gen, int_gen, long_gen], ids=idfn)
 @disable_ansi_mode
 def test_jit_wrapping_integral_arithmetic(data_gen):
@@ -575,7 +557,6 @@ def test_jit_wrapping_integral_arithmetic(data_gen):
         non_exist_classes='GpuProjectAst',
         conf=_project_ast_jit_enabled_conf)
 
-@_xfail_ast_jit_on_dataproc_serverless
 @pytest.mark.parametrize('narrow_gen, wide_gen', [
     (byte_gen, short_gen), (byte_gen, int_gen), (short_gen, int_gen),
     (byte_gen, long_gen), (short_gen, long_gen), (int_gen, long_gen)], ids=idfn)
