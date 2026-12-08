@@ -137,15 +137,18 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     }
   }
 
-  test("history neither sizes nor records metadata, partition-key-grouped or delete-file scans") {
-    assert(GpuSparkBatch.sizable(scanOf(spark.table("local.db.t"))))
+  test("history neither sizes nor records partition-key-grouped or delete-file scans") {
+    assert(GpuSparkScan.sizable(scanOf(spark.table("local.db.t"))))
     // A split-size read option keeps Iceberg's groups, but the scan is still recorded.
-    assert(GpuSparkBatch.sizable(
+    assert(GpuSparkScan.sizable(
       scanOf(spark.read.option("split-size", (64 * kb).toString).table("local.db.t"))))
-    assert(!GpuSparkBatch.sizable(scanOf(spark.table("local.db.mor"))))
-    assert(!GpuSparkBatch.sizable(scanOf(spark.table("local.db.t.files"))))
+    assert(GpuSparkBatch.withoutDeletes(scanOf(spark.table("local.db.t"))))
+    assert(!GpuSparkBatch.withoutDeletes(scanOf(spark.table("local.db.mor"))))
     withSqlConf("spark.sql.iceberg.planning.preserve-data-grouping" -> "true") {
-      assert(!GpuSparkBatch.sizable(scanOf(spark.table("local.db.t"))))
+      val scan = scanOf(spark.table("local.db.t"))
+      assert(!GpuSparkScanAccess.groupingKeyType(scan).fields().isEmpty,
+        "fixture does not group by partition key")
+      assert(!GpuSparkScan.sizable(scan))
     }
   }
 
@@ -158,21 +161,7 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
         regroup(table, (_, _) => throw new IllegalStateException("history store down"))),
       "an explicit split-size read option, in any case" -> (() => regroup(
         scanOf(spark.read.option("SPLIT-SIZE", (64 * kb).toString).table("local.db.t")),
-        notAsked)),
-      "a metadata table" -> (() => regroup(scanOf(spark.table("local.db.t.files")), notAsked)),
-      "delete files" -> (() => {
-        val scan = scanOf(spark.table("local.db.mor"))
-        assert(GpuSparkScanAccess.hasDeletes(GpuSparkScanAccess.tasks(scan)),
-          "fixture has no delete files")
-        regroup(scan, notAsked)
-      }),
-      "a scan grouped by partition key" -> (() =>
-        withSqlConf("spark.sql.iceberg.planning.preserve-data-grouping" -> "true") {
-          val scan = table
-          assert(!GpuSparkScanAccess.groupingKeyType(scan).fields().isEmpty,
-            "fixture does not group by partition key")
-          regroup(scan, notAsked)
-        }))
+        notAsked)))
     for ((name, run) <- cases) {
       assert(run().isEmpty, name)
     }

@@ -36,8 +36,9 @@ import org.apache.spark.unsafe.Platform
  */
 object IcebergPlanKey {
 
+  /** `name` is the table's name for the logs only; the key identifies the table by `tableUuid`. */
   def of(
-      table: String,
+      name: String,
       tableUuid: String,
       readSchema: StructType,
       filters: Seq[Expression],
@@ -58,14 +59,14 @@ object IcebergPlanKey {
     def describe(all: Boolean): String = {
       val literalsText = capped((pushed ++ runtime).flatMap(values).mkString(", "), MaxLiteralChars)
       if (all) {
-        s"$table columns=${capped(readSchema.fieldNames.mkString(","), MaxPartChars)} " +
+        s"$name columns=${capped(readSchema.fieldNames.mkString(","), MaxPartChars)} " +
           s"filters=${capped((pushed ++ runtime).map(shape).mkString(", "), MaxPartChars)} " +
           s"literals=$literalsText"
       } else {
         literalsText
       }
     }
-    Some(new PlanKey(plan, literals, table, describe))
+    Some(new PlanKey(plan, literals, name, describe))
   }
 
   /** Longest part of the readable key, as for file scan keys. */

@@ -39,7 +39,8 @@ class GpuSparkBatch(
       parentScan.metrics,
       parentScan.rapidsConf,
       parentScan.queryUsesInputFile,
-      parentScan.splitTotals.filter(_ => GpuSparkBatch.sizable(parentScan.cpuScan)))
+      // The GPU batch scan exec creates the reader factory after the scan's final planning.
+      parentScan.splitTotals.filter(_ => parentScan.plannedForRecording))
   }
 
   override def planInputPartitions(): Array[InputPartition] = {
@@ -52,8 +53,10 @@ class GpuSparkBatch(
     val hadoopConf = sparkContext.broadcast(
       new SerializableConfiguration(sparkContext.hadoopConfiguration))
 
-    // The same key and size are used to decide and to record; no key, nothing recorded.
-    val key = parentScan.historyKey().filter(_ => GpuSparkBatch.sizable(parentScan.cpuScan))
+    // The same key and size are used to decide and to record; no key, nothing recorded. Delete
+    // files are checked at each planning, since runtime filtering can drop the tasks that have them.
+    val key = parentScan.historyKey()
+      .filter(_ => GpuSparkBatch.withoutDeletes(parentScan.cpuScan))
     lazy val listedBytes =
       GpuSparkScanAccess.dataBytes(GpuSparkScanAccess.tasks(parentScan.cpuScan))
     val cpuPartitions = key.flatMap { k =>
@@ -94,17 +97,13 @@ object GpuSparkBatch extends Logging {
   private val warnedNotRegrouped = new AtomicBoolean(false)
 
   /**
-   * Whether history sizes and records this scan. Not metadata tables, scans grouped by partition
-   * key, or scans with delete files (merge-on-read, deletion vectors): their delete files' bytes
-   * and columns are not the data files' ratio, and the GPU reader disables coalescing for them.
-   * A `split-size` read option keeps Iceberg's groups (see `regroup`) but is still recorded.
+   * Whether the scan's tasks have no delete files (merge-on-read, deletion vectors). History
+   * neither sizes nor records a scan with delete files: their bytes and columns are not the data
+   * files' ratio, and the GPU reader disables coalescing for them.
    */
-  def sizable(cpuScan: Scan): Boolean =
+  def withoutDeletes(cpuScan: Scan): Boolean =
     try {
-      GpuSparkScanAccess.isBatchQueryScan(cpuScan) &&
-        !GpuSparkScanAccess.isMetadataScan(cpuScan) &&
-        GpuSparkScanAccess.groupingKeyType(cpuScan).fields().isEmpty &&
-        !GpuSparkScanAccess.hasDeletes(GpuSparkScanAccess.tasks(cpuScan))
+      !GpuSparkScanAccess.hasDeletes(GpuSparkScanAccess.tasks(cpuScan))
     } catch {
       case NonFatal(e) =>
         logDebug(s"Iceberg scan not sized by history: $e")
@@ -112,8 +111,9 @@ object GpuSparkBatch extends Logging {
     }
 
   /**
-   * The scan's tasks regrouped by `decide(listedBytes, icebergSplit)`, or None to keep Iceberg's
-   * groups: for a scan that is not `sizable`, or has a `split-size` read option.
+   * The tasks of a sizable scan without delete files (see `GpuSparkScan.sizable` and
+   * `withoutDeletes`) regrouped by `decide(listedBytes, icebergSplit)`, or None to keep Iceberg's
+   * groups: for a `split-size` read option, which is still recorded.
    */
   def regroup(
       cpuScan: Scan,
@@ -121,7 +121,7 @@ object GpuSparkBatch extends Logging {
       listedBytes: => Long,
       decide: (Long, Long) => Long): Option[Array[InputPartition]] = {
     try {
-      if (!sizable(cpuScan) || GpuSparkScanAccess.hasExplicitSplitSize(cpuScan)) {
+      if (GpuSparkScanAccess.hasExplicitSplitSize(cpuScan)) {
         None
       } else {
         val icebergSplit = GpuSparkScanAccess.splitSize(cpuScan)
