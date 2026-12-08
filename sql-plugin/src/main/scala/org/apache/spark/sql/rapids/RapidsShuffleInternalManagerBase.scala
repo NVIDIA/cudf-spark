@@ -1325,13 +1325,15 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       fetcherIterator: RapidsShuffleBlockFetcherIterator,
       serializer: GpuColumnarBatchSerializer)
     extends Iterator[(Any, Any)] {
-    private val queued = new LinkedBlockingQueue[(Any, Any)]
+    private val queued = new LinkedBlockingQueue[(Int, ColumnarBatch)]
     private val outputQueueClosed = new AtomicBoolean(false)
     private val futures = new mutable.Queue[Future[Option[BlockState]]]()
     private val serializerInstance = serializer.newInstance()
     private val limiter = new BytesInFlightLimiter(maxBytesInFlight)
-    // Include admission failures still held by futures, not just those collected by the task.
-    // Already-submitted workers must stop opening codecs as soon as one block cannot fit.
+    // Count initialized blocks waiting for byte quota, including those still held by futures.
+    // While any are waiting, stop submitting new blocks and defer codec initialization in
+    // queued workers. This keeps byte pressure from accumulating more open codecs without
+    // imposing a reader-thread-count limit on submissions.
     private val pendingAdmissionFailures = new AtomicInteger()
 
     // Only the threaded writer's blocks reach this reader, as getReaderImpl makes sure.
@@ -1343,9 +1345,6 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       }
     }
 
-    private def closeBatch(batch: (Any, Any)): Unit = batch match {
-      case (_, cb: ColumnarBatch) => cb.close()
-    }
     private val fallbackIter: Iterator[(Any, Any)] with AutoCloseable =
       if (numReaderThreads == 1) {
         // this is the non-optimized case, where we add metrics to capture the blocked
@@ -1423,7 +1422,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
 
       var batch = queued.poll()
       while (batch != null) {
-        closeBatch(batch)
+        batch._2.close()
         batch = queued.poll()
       }
 
@@ -1464,7 +1463,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         blockId: BlockId,
         batchIter: BaseSerializedTableIterator,
         origStream: AutoCloseable)
-      extends Iterator[(Any, Any)] with AutoCloseable {
+      extends Iterator[(Int, ColumnarBatch)] with AutoCloseable {
 
       private val closed = new AtomicBoolean(false)
       private var nextBatchSize: Option[Long] = None
@@ -1498,7 +1497,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
 
       override def hasNext: Boolean = batchIter.hasNext
 
-      override def next(): (Any, Any) = {
+      override def next(): (Int, ColumnarBatch) = {
         val nextBatch = batchIter.next()
         var success = false
         try {
@@ -1508,9 +1507,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         } finally {
           if (!success) {
             // the call to get a next header threw. We need to close `nextBatch`.
-            nextBatch match {
-              case (_, cb: ColumnarBatch) => cb.close()
-            }
+            nextBatch._2.close()
           }
         }
       }
@@ -1593,11 +1590,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           try {
             val queueWaitThisCall = System.nanoTime() - waitTimeStart
             // limiter is now released immediately after deserialization in deserializeTask
-            res match {
-              case (_, _: ColumnarBatch) =>
-                popFetchedIfAvailable()
-              case _ => // do nothing
-            }
+            popFetchedIfAvailable()
             waitTime += queueWaitThisCall
             deserWaitTimeNs.foreach(_ += queueWaitThisCall)
             deserializationTimeNs.foreach(_ += waitTime)
@@ -1606,10 +1599,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             res
           } finally {
             if (!success) {
-              res match {
-                case (_, cb: ColumnarBatch) => cb.close()
-                case _ => // do nothing
-              }
+              res._2.close()
             }
           }
         }
@@ -1649,7 +1639,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           blockState.close()
           None
         } else if (pendingAdmissionFailures.get() > 0) {
-          // Keep the codec unopened; initialized blocks have first claim on available quota.
+          // Work may have been queued before another worker failed admission. Check here,
+          // before reading the first header opens the codec, not only on the submitting thread.
+          // Workers already past this check may still initialize; this is not a codec-count cap.
           Some(blockState)
         } else {
           val nextBatchSize = blockState.getNextBatchSize
@@ -1657,6 +1649,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           if (limiter.acquire(nextBatchSize)) {
             deserializeBlock(blockState, nextBatchSize)
           } else {
+            // The header has opened this block's codec, but its batch cannot fit. Publish
+            // the pressure before returning the paused state so queued workers stop opening
+            // more codecs even before the task thread collects this future into pendingIts.
             pendingAdmissionFailures.incrementAndGet()
             limiterAcquireFailCount.foreach(_ += 1)
             limiterPendingBlockCount.foreach(_ += 1)
@@ -1679,7 +1674,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           queued.offer(batch)
           // poll/remove transfer ownership atomically: exactly one side closes a late batch.
           if (outputQueueClosed.get() && queued.remove(batch)) {
-            closeBatch(batch)
+            batch._2.close()
           }
           // peek at the next batch
           currentBatchSize = blockState.getNextBatchSize
@@ -1689,6 +1684,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             // Successfully acquired, add to sizeToRelease for later release
             sizeToRelease += currentBatchSize
           } else {
+            // A later batch can also exhaust quota. Keep this initialized block pending and
+            // apply the same pressure signal until the task thread can readmit it.
             pendingAdmissionFailures.incrementAndGet()
             limiterAcquireFailCount.foreach(_ += 1)
           }
@@ -1724,6 +1721,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           if (limiter.acquire(nextBatchSize)) {
             // kick off deserialization task
             pendingIts.dequeue()
+            // Clear this block's pressure signal only after reserving its next batch.
+            // New codec initialization can resume once all waiting blocks are readmitted.
             pendingAdmissionFailures.decrementAndGet()
             deserializeTask(blockState, nextBatchSize)
           } else {
