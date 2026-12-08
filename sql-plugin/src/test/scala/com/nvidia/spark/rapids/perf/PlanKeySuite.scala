@@ -18,24 +18,28 @@ package com.nvidia.spark.rapids.perf
 
 import java.lang.management.ManagementFactory
 
+import scala.util.Try
+
 import org.apache.hadoop.fs.Path
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference,
-  DynamicPruningExpression, EqualTo, Expression, ExprId, GreaterThan, Hour, In, InSet, IsNotNull,
-  Literal}
+import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, AttributeReference, Cast,
+  Contains, DynamicPruningExpression, EndsWith, EqualTo, Expression, ExprId, GreaterThan, In, InSet,
+  IsNotNull, Literal, Not, ScalaUDF, StartsWith, Upper}
 import org.apache.spark.sql.execution.{InSubqueryExec, LeafExecNode, SubqueryExec}
-import org.apache.spark.sql.types.{DateType, DecimalType, LongType, StructField, StructType,
-  TimestampType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.sources
+import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DecimalType, IntegerType,
+  LongType, StringType, StructField, StructType}
 
 /** A leaf node with the given output, built the same way on every Spark version. */
 private case class Leaf(output: Seq[Attribute]) extends LeafExecNode {
   override protected def doExecute(): RDD[InternalRow] = throw new UnsupportedOperationException
 }
 
-/** The plan key of a file scan and of any other plan node. */
+/** The plan key of a file scan. */
 class PlanKeySuite extends AnyFunSuite {
 
   /** The lineitem scan of the NDS-H runs: read columns, one date filter and not-null checks. */
@@ -45,52 +49,204 @@ class PlanKeySuite extends AnyFunSuite {
     StructField("l_extendedprice", DecimalType(11, 2)),
     StructField("l_shipdate", DateType)))
 
-  private val roots = Seq(new Path("hdfs://sparkb-09.nvidia.com:8020/data/ndsh/lineitem"))
+  private val roots = Seq(new Path("hdfs://namenode:8020/data/ndsh/lineitem"))
 
   /** Fresh attributes every time, as Spark creates them in every run and session. */
   private def shipdate = AttributeReference("l_shipdate", DateType)()
   private def orderkey = AttributeReference("l_orderkey", LongType)()
+  private def part = AttributeReference("p", IntegerType)()
+
+  /** A cast of `part`, built in legacy or ANSI mode: Spark 4 makes ANSI the default. */
+  private def castOf(to: DataType, zone: Option[String], ansi: Boolean = false): Expression = {
+    val conf = new SQLConf
+    conf.setConf(SQLConf.ANSI_ENABLED, ansi)
+    SQLConf.withExistingConf(conf)(Cast(part, to, zone))
+  }
+
+  private def maybeKey(
+      pushed: Seq[sources.Filter],
+      indexFilters: Seq[Expression] = Nil,
+      schema: StructType = lineitem): Option[PlanKey] =
+    PlanKey.forFileScan(None, roots, schema, indexFilters, pushed)
 
   private def keyOf(
-      dataFilters: Seq[Expression],
-      partitionFilters: Seq[Expression] = Nil,
+      pushed: Seq[sources.Filter],
+      indexFilters: Seq[Expression] = Nil,
       schema: StructType = lineitem): PlanKey =
-    PlanKey.forFileScan(None, roots, schema, partitionFilters, dataFilters).get
+    maybeKey(pushed, indexFilters, schema).get
 
-  private def lineitemKey(day: String): PlanKey = keyOf(Seq(
-    GreaterThan(shipdate, Literal(java.sql.Date.valueOf(day))),
-    IsNotNull(orderkey),
-    IsNotNull(shipdate)))
+  /** The filters Spark pushes for `l_shipdate > day`, as java.sql.Date or LocalDate values. */
+  private def lineitemKey(day: Any): PlanKey = keyOf(Seq(
+    sources.GreaterThan("l_shipdate", day),
+    sources.IsNotNull("l_orderkey"),
+    sources.IsNotNull("l_shipdate")))
 
   test("the lineitem key is pinned, and another day changes only the literals") {
-    val key = lineitemKey("1996-12-31")
-    assert(key.planHex == "d2cc295d9a40798d" && key.literalsHex == "06effab8c21a4570", key)
+    val key = lineitemKey(java.sql.Date.valueOf("1996-12-31"))
+    assert(key.planHex == "9cab8e34b57feda3" && key.literalsHex == "16b4457ff7afacbf", key)
     assert(key.source == "lineitem" && key.literalsText == "1996-12-31")
-    assert(key == lineitemKey("1996-12-31"), "deterministic, with fresh attributes each time")
-    val other = lineitemKey("1996-06-30")
+    assert(key == lineitemKey(java.sql.Date.valueOf("1996-12-31")), "deterministic")
+    val other = lineitemKey(java.sql.Date.valueOf("1996-06-30"))
     assert(other.plan == key.plan && other.literals != key.literals)
     assert(other.literalsText == "1996-06-30")
   }
 
-  test("conjunct order does not change the key, the values stay with their columns") {
-    val x = AttributeReference("x", LongType)()
-    val y = AttributeReference("y", LongType)()
-    val xy = keyOf(Seq(And(EqualTo(x, Literal(1L)), EqualTo(y, Literal(2L)))))
-    assert(xy == keyOf(Seq(And(EqualTo(y, Literal(2L)), EqualTo(x, Literal(1L))))))
-    val xAgain = EqualTo(x, Literal(1L))
-    assert(xy == keyOf(Seq(EqualTo(y, Literal(2L)), xAgain, xAgain)), "and a repeated conjunct")
-    val swapped = keyOf(Seq(EqualTo(x, Literal(2L)), EqualTo(y, Literal(1L))))
+  test("every data source filter class is keyed, each with its own plan") {
+    val all = Seq[sources.Filter](
+      sources.EqualTo("a", 1),
+      sources.EqualNullSafe("a", 1),
+      sources.GreaterThan("a", 1),
+      sources.GreaterThanOrEqual("a", 1),
+      sources.LessThan("a", 1),
+      sources.LessThanOrEqual("a", 1),
+      sources.In("a", Array[Any](1, 2)),
+      sources.IsNull("a"),
+      sources.IsNotNull("a"),
+      sources.And(sources.IsNull("a"), sources.IsNull("b")),
+      sources.Or(sources.IsNull("a"), sources.IsNull("b")),
+      sources.Not(sources.IsNull("a")),
+      sources.StringStartsWith("a", "x"),
+      sources.StringEndsWith("a", "x"),
+      sources.StringContains("a", "x"),
+      sources.AlwaysTrue,
+      sources.AlwaysFalse)
+    val keys = all.map(f => keyOf(Seq(f)))
+    assert(keys.map(_.plan).distinct.size == all.size)
+    assert(keyOf(Seq(sources.EqualTo("a", 1))).plan != keyOf(Seq(sources.EqualTo("b", 1))).plan,
+      "the column")
+    assert(keyOf(Seq(sources.And(sources.IsNull("a"), sources.IsNull("b")))).plan !=
+      keyOf(Seq(sources.Or(sources.IsNull("a"), sources.IsNull("b")))).plan)
+    assert(keyOf(Seq(sources.StringStartsWith("a", "x"))).literals !=
+      keyOf(Seq(sources.StringStartsWith("a", "y"))).literals)
+    assert(keys.filter(_.literals == PlanKey.NONE).size == 7, "no values: null checks, and/or/not")
+  }
+
+  test("pinned keys of more filter kinds") {
+    // A changed pin means the history recorded under the old key no longer matches.
+    val pins = Seq(
+      "in list" -> keyOf(Seq(sources.In("l_orderkey", Array[Any](1L, 2L)))),
+      "string" -> keyOf(Seq(sources.Or(sources.StringStartsWith("name", "a"),
+        sources.Not(sources.IsNotNull("name"))))),
+      "decimal" -> keyOf(Seq(sources.EqualTo("l_discount", new java.math.BigDecimal("0.05")))),
+      "cast partition" -> keyOf(Nil,
+        Seq(EqualTo(castOf(StringType, Some("UTC")), Literal("7")))))
+    val got = pins.map { case (kind, key) => kind -> s"${key.planHex}/${key.literalsHex}" }
+    assert(got == Seq(
+      "in list" -> "be8c7144e132d3cc/b7e90583f805395b",
+      "string" -> "a266f57fc2171f77/dce427a57a6d3756",
+      "decimal" -> "7cec6373eb773366/3ade9d91705153c9",
+      "cast partition" -> "8af90b0f9e0d14bd/7ff8753a0f8324c1"), got)
+  }
+
+  test("a value is keyed in Spark's internal form, without its Java class or type") {
+    def literals(v: Any): Long = keyOf(Seq(sources.EqualTo("a", v))).literals
+    assert(Seq[Any](1, 1L, 1.toShort, 1.toByte).map(literals).distinct.size == 1,
+      "the column's type is in the plan")
+    assert(literals(1) != literals("1") && literals(1) != literals(true) &&
+      literals(1) != literals(1.0))
+    assert(literals(null) != literals(0))
+    assert(literals(new java.math.BigDecimal("1.0")) !=
+      literals(new java.math.BigDecimal("1.00")), "scale")
+    assert(literals(java.sql.Date.valueOf("2026-01-01")) ==
+      literals(java.time.LocalDate.parse("2026-01-01")), "java8API on or off")
+    assert(literals(java.sql.Date.valueOf("2026-01-01")) !=
+      literals(java.sql.Date.valueOf("2026-01-02")))
+    val instant = java.time.Instant.parse("2026-01-01T10:00:00.123456Z")
+    assert(literals(java.sql.Timestamp.from(instant)) == literals(instant), "java8API on or off")
+    assert(lineitemKey(java.sql.Date.valueOf("1996-12-31")) ==
+      lineitemKey(java.time.LocalDate.parse("1996-12-31")))
+  }
+
+  test("a value the key does not handle means no key") {
+    assert(maybeKey(Seq(sources.IsNotNull("a"), sources.EqualTo("a", Seq(1)))).isEmpty)
+    assert(maybeKey(Seq(sources.In("a", Array[Any](1, new Object)))).isEmpty)
+  }
+
+  test("filter order and IN value order do not change the key; values stay with columns") {
+    val x1 = sources.EqualTo("x", 1L)
+    val y2 = sources.EqualTo("y", 2L)
+    val xy = keyOf(Seq(x1, y2))
+    assert(xy == keyOf(Seq(y2, x1)))
+    assert(xy == keyOf(Seq(y2, x1, x1)), "a repeated filter")
+    val swapped = keyOf(Seq(sources.EqualTo("x", 2L), sources.EqualTo("y", 1L)))
     assert(swapped.plan == xy.plan && swapped.literals != xy.literals)
+
+    def in(values: Any*): PlanKey = keyOf(Seq(sources.In("a", values.toArray)))
+    assert(in(3L, 1L, 2L) == in(1L, 2L, 3L))
+    assert(in(3L, 1L, 2L) == in(1L, 2L, 3L, 3L), "a repeated value")
+    assert(in(1L, 2L).plan == in(1L, 2L, 3L).plan && in(1L, 2L) != in(1L, 2L, 3L))
+
     val columns = lineitem.fields
     assert(keyOf(Nil, schema = StructType(columns.reverse)) == keyOf(Nil), "column order")
     assert(keyOf(Nil, schema = StructType(columns.drop(1))).plan != keyOf(Nil).plan)
   }
 
-  test("a time-zone-aware filter is keyed by its time zone") {
-    val ts = AttributeReference("ts", TimestampType)()
-    def hourIs1(zone: String): PlanKey = keyOf(Seq(EqualTo(Hour(ts, Some(zone)), Literal(1))))
-    assert(hourIs1("UTC") == hourIs1("UTC"))
-    assert(hourIs1("UTC").plan != hourIs1("America/Los_Angeles").plan)
+  test("an index filter literal is keyed by value, a column by type, a cast by type and zone") {
+    def partKey(filter: Expression): PlanKey = keyOf(Nil, Seq(filter))
+    val int1 = partKey(EqualTo(part, Literal(1)))
+    assert(int1.plan == partKey(EqualTo(part, Literal(2))).plan)
+    assert(int1.literals != partKey(EqualTo(part, Literal(2))).literals)
+    assert(int1.literals == partKey(EqualTo(part, Literal(1L))).literals, "no type: 1 is 1L")
+    assert(int1.literals != partKey(EqualTo(part, Literal("1"))).literals, "1 vs \"1\"")
+    assert(int1.plan != partKey(EqualTo(AttributeReference("p", LongType)(), Literal(1))).plan,
+      "the column type")
+
+    def cast(to: DataType, zone: Option[String], ansi: Boolean = false): PlanKey =
+      partKey(EqualTo(castOf(to, zone, ansi), Literal("7")))
+    assert(cast(StringType, Some("UTC")) == cast(StringType, Some("UTC")))
+    assert(cast(StringType, Some("UTC")).plan != cast(StringType, Some("Asia/Tokyo")).plan)
+    assert(cast(StringType, Some("UTC")).plan != cast(LongType, Some("UTC")).plan)
+    assert(cast(StringType, Some("UTC")).plan != cast(StringType, Some("UTC"), ansi = true).plan,
+      "the mode")
+
+    assert(partKey(In(part, Seq(Literal(3), Literal(1)))) ==
+      partKey(In(part, Seq(Literal(1), Literal(3)))))
+    assert(partKey(InSet(part, Set[Any](3, 1))) == partKey(In(part, Seq(Literal(1), Literal(3)))),
+      "a set is a list")
+    assert(partKey(InSet(part, Set[Any](3, 1))) != partKey(InSet(part, Set[Any](3, 2))))
+  }
+
+  test("a string match on a partition column is keyed, as Spark rewrites LIKE 'x%' to it") {
+    val dt = AttributeReference("dt", StringType)()
+    val june = keyOf(Nil, Seq(StartsWith(dt, Literal("2024-06"))))
+    val july = keyOf(Nil, Seq(StartsWith(dt, Literal("2024-07"))))
+    assert(june.plan == july.plan && june.literals != july.literals)
+    assert(june.plan != keyOf(Nil, Seq(EndsWith(dt, Literal("2024-06")))).plan)
+    assert(june.plan != keyOf(Nil, Seq(Contains(dt, Literal("2024-06")))).plan)
+  }
+
+  test("every kind of value Spark pushes is keyed") {
+    val values = Seq[Any](true, 1.toByte, 1.toShort, 1, 1L, 1.5f, 1.5, "s",
+      Array[Byte](1, 2), new java.math.BigDecimal("12345678901234567890.5"),
+      java.sql.Date.valueOf("2026-01-01"), java.time.LocalDate.parse("2026-01-01"),
+      java.sql.Timestamp.valueOf("2026-01-01 10:00:00"), java.time.Instant.EPOCH,
+      java.time.Duration.ofSeconds(5), java.time.Period.ofMonths(2))
+    for (v <- values) {
+      assert(maybeKey(Seq(sources.EqualTo("a", v))).isDefined, v.getClass)
+      assert(maybeKey(Seq(sources.In("a", Array[Any](v, null)))).isDefined, v.getClass)
+    }
+    // TIMESTAMP_NTZ: Spark 3.3's Literal takes it only in Spark's own tests (Utils.isTesting).
+    val ntz = java.time.LocalDateTime.parse("2026-01-01T10:00:00")
+    assert(maybeKey(Seq(sources.EqualTo("a", ntz))).isDefined == Try(Literal(ntz)).isSuccess)
+  }
+
+  test("an index filter the key does not handle means no key") {
+    val udf = ScalaUDF((x: Int) => x > 1, BooleanType, Seq(part), udfName = Some("gt1"))
+    val name = AttributeReference("name", StringType)()
+    for (f <- Seq(udf, Not(udf), GreaterThan(Add(part, Literal(1)), Literal(5)),
+        In(part, Seq(Literal(1), part)),
+        EqualTo(Upper(name), Literal("X")))) {
+      assert(maybeKey(Seq(sources.IsNotNull("a")), Seq(IsNotNull(part), f)).isEmpty, f)
+    }
+  }
+
+  test("data filters the file index uses are keyed with the same allowlist") {
+    // What a caller passes for an index that may use data filters, Delta's for one.
+    val withData = keyOf(Nil, Seq(GreaterThan(orderkey, Literal(5L))))
+    assert(withData != keyOf(Nil))
+    assert(withData.plan == keyOf(Nil, Seq(GreaterThan(orderkey, Literal(6L)))).plan)
+    assert(maybeKey(Nil, Seq(EqualTo(Upper(AttributeReference("s", StringType)()),
+      Literal("X")))).isEmpty, "a data filter off the list")
   }
 
   /** A dynamic pruning filter; `keys` is what its broadcast produced, if it has run. */
@@ -99,25 +255,22 @@ class PlanKeySuite extends AnyFunSuite {
       plan = SubqueryExec("dynamicpruning", Leaf(Nil)), exprId = ExprId(id),
       result = keys.orNull))
 
-  test("an IN list or a dynamic pruning key set goes into the literals, in any order") {
-    def in(values: Long*): Expression = In(orderkey, values.map(Literal(_)))
-    val three = keyOf(Seq(in(3, 1, 2)))
-    assert(keyOf(Seq(in(2, 1))).plan == three.plan && keyOf(Seq(in(2, 1))) != three)
-    assert(keyOf(Seq(in(1, 2, 3))) == three, "order of the list")
-    assert(keyOf(Seq(InSet(orderkey, Set(3L, 1L, 2L)))) == three, "a set is a list")
-
+  test("a dynamic pruning key set goes into the literals, in any order") {
     val first = keyOf(Nil, Seq(pruning(Some(Array[Any](3, 1, 2)), 7L)))
     assert(first == keyOf(Nil, Seq(pruning(Some(Array[Any](2, 3, 1)), 99L))),
       "neither the order of the keys nor the subquery id matters")
+    assert(first != keyOf(Nil, Seq(pruning(Some(Array[Any](1, 2)), 7L))))
     val unresolved = keyOf(Nil, Seq(pruning(None, 1L)))
     assert(unresolved.plan == first.plan && unresolved.literals != first.literals)
     assert(unresolved.literalsText == "unresolved" && first.literalsText == "3,1,2")
+    assert(keyOf(Nil, Seq(DynamicPruningExpression(Literal.TrueLiteral))).plan != first.plan,
+      "a pruning filter Spark dropped")
   }
 
   test("no literals gives NONE, and a scan with neither a name nor roots has no key") {
-    assert(keyOf(Seq(IsNotNull(orderkey))).literals == PlanKey.NONE)
+    assert(keyOf(Seq(sources.IsNotNull("l_orderkey"))).literals == PlanKey.NONE)
     assert(PlanKey.forFileScan(None, Nil, lineitem, Nil, Nil).isEmpty)
-    assert(keyOf(Seq(IsNotNull(orderkey))).literalsText == "-")
+    assert(keyOf(Seq(sources.IsNotNull("l_orderkey"))).literalsText == "-")
   }
 
   test("a table name or the set of normalized roots identifies the scan") {
@@ -132,10 +285,12 @@ class PlanKeySuite extends AnyFunSuite {
   }
 
   test("the text is readable, capped and only built when asked for") {
-    val many = keyOf(Seq(In(orderkey, (1 to 5000).map(i => Literal(i.toLong))),
-      GreaterThan(shipdate, Literal(java.sql.Date.valueOf("1996-12-31")))))
+    val many = keyOf(Seq(sources.In("l_orderkey", (1 to 5000).map(i => i.toLong: Any).toArray),
+      sources.GreaterThan("l_shipdate", java.sql.Date.valueOf("1996-12-31"))),
+      Seq(pruning(Some(Array[Any](1)), 1L)))
     assert(many.literalsText.length <= 103 && many.literalsText.endsWith("..."))
     assert(many.text.length < 1200 && many.text.startsWith("lineitem columns=["), many.text)
+    assert(many.text.contains("GreaterThan(l_shipdate,?)"), many.text)
     assert(!many.text.contains("#"), many.text)
     var built = false
     new PlanKey(1L, 2L, "s", _ => { built = true; "" })
@@ -143,14 +298,12 @@ class PlanKeySuite extends AnyFunSuite {
   }
 
   test("distinct keys do not collide over a few thousand generated ones") {
-    val keys = (0 until 4000).map { i =>
-      keyOf(Seq(EqualTo(AttributeReference(s"c$i", LongType)(), Literal(i * 7L))))
-    }
+    val keys = (0 until 4000).map(i => keyOf(Seq(sources.EqualTo(s"c$i", i * 7L))))
     assert(keys.map(_.plan).distinct.size == keys.size)
     assert(keys.map(_.literals).distinct.size == keys.size)
   }
 
-  test("timing: a scan of 2,000 conjuncts and an IN list of 5,000 values") {
+  test("timing: a scan of 2,000 filters and an IN list of 5,000 values") {
     val bean = ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
     def measured(name: String)(body: => Any): Unit = {
       val bytes = bean.getThreadAllocatedBytes(Thread.currentThread.getId)
@@ -160,10 +313,9 @@ class PlanKeySuite extends AnyFunSuite {
       val kib = (bean.getThreadAllocatedBytes(Thread.currentThread.getId) - bytes) / 1024
       info(f"$name: $ms%.2f ms, $kib KiB allocated")
     }
-    val conjuncts = (0 until 2000).map(i =>
-      EqualTo(AttributeReference(s"c$i", LongType)(), Literal(i.toLong)): Expression) :+
-      In(orderkey, (0 until 5000).map(i => Literal(i.toLong)))
-    measured("scan key, first call")(keyOf(conjuncts))
-    measured("scan key, second call")(keyOf(conjuncts))
+    val filters = (0 until 2000).map(i => sources.EqualTo(s"c$i", i.toLong): sources.Filter) :+
+      sources.In("l_orderkey", (0 until 5000).map(i => i.toLong: Any).toArray)
+    measured("scan key, first call")(keyOf(filters))
+    measured("scan key, second call")(keyOf(filters))
   }
 }

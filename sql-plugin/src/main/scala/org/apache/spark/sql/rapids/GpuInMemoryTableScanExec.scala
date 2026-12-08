@@ -90,6 +90,11 @@ case class GpuInMemoryTableScanExec(
 
   override def innerChildren: Seq[QueryPlan[_]] = Seq(relation) ++ super.innerChildren
 
+  // Spark attaches predicates for cache pruning and keeps a separate FilterExec for row
+  // filtering. This GPU scan's filteredCachedBatches returns the buffers without pruning.
+  // The plan validator still checks the separate filter's GPU execution.
+  override def gpuExpressions: Seq[Expression] = Nil
+
   override def doCanonicalize(): SparkPlan =
     copy(attributes = attributes.map(QueryPlan.normalizeExpressions(_, relation.output)),
       predicates = predicates.map(QueryPlan.normalizeExpressions(_, relation.output)),

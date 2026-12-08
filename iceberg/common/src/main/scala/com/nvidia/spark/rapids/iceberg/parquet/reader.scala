@@ -28,7 +28,8 @@ import scala.collection.mutable
 import com.nvidia.spark.rapids.{CombineConf, DateTimeRebaseCorrected, GpuColumnVector, GpuMetric,
   GpuScalar, LocalGpuMetric, NoopMetric, ThreadPoolConfBuilder}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.GpuMetric.ICEBERG_DICT_FILTER_TIME
+import com.nvidia.spark.rapids.GpuMetric.{ICEBERG_BLOOM_FILTER_TIME, ICEBERG_BLOOM_LOAD_TIME,
+  ICEBERG_DICT_FILTER_TIME}
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import com.nvidia.spark.rapids.parquet.{GpuParquetUtils, ParquetFileInfoWithBlockMeta,
@@ -445,7 +446,7 @@ object GpuIcebergParquetReader {
         throw new UnsupportedOperationException(
           s"GPU Iceberg reader does not support shredded or incompatible Variant input " +
             s"(column: ${physical.getName}). Expected exactly two REQUIRED BINARY fields " +
-            "named value and metadata. Set spark.rapids.sql.format.iceberg.read.enabled=false " +
+            "named value and metadata. Set spark.cudf.sql.format.iceberg.read.enabled=false " +
             "and rerun the query to read Variant with the CPU reader.")
       }
       val group = physical.asGroupType()
@@ -475,6 +476,7 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
   }
 
   def filterRowGroups(reader: ParquetFileReader,
+      inputFile: IcebergInputFile,
       requiredSchema: Schema,
       typeWithIds: ShadedMessageType,
       filter: Option[Expression])
@@ -485,15 +487,28 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
     filter.map { f =>
       val needRecordDictFilterTimer =
         conf.metrics.get(ICEBERG_DICT_FILTER_TIME).exists(GpuMetric.isTimeMetric)
+      val needRecordBloomFilterTimer =
+        conf.metrics.get(ICEBERG_BLOOM_FILTER_TIME).exists(GpuMetric.isTimeMetric)
+      val needRecordBloomLoadTimer =
+        conf.metrics.get(ICEBERG_BLOOM_LOAD_TIME).exists(GpuMetric.isTimeMetric)
       // GpuMetric.ns has mutable timer state, so each file needs its own timer.
       val localDictFilterTime = if (needRecordDictFilterTimer) new LocalGpuMetric else NoopMetric
+      val localBloomFilterTime = if (needRecordBloomFilterTimer) new LocalGpuMetric else NoopMetric
+      val localBloomLoadTime = if (needRecordBloomLoadTimer) new LocalGpuMetric else NoopMetric
       try {
         val shouldRead = ShimUtils.rowGroupFilter(
-          reader, requiredSchema, typeWithIds, f, conf.caseSensitive, localDictFilterTime)
+          reader, inputFile, requiredSchema, typeWithIds, f,
+          conf.caseSensitive, localDictFilterTime, localBloomFilterTime, localBloomLoadTime)
         blocks.filter { case (_, index) => shouldRead.test(index) }
       } finally {
         if (needRecordDictFilterTimer) {
           addTimeByMetric(ICEBERG_DICT_FILTER_TIME, localDictFilterTime.value)
+        }
+        if (needRecordBloomFilterTimer) {
+          addTimeByMetric(ICEBERG_BLOOM_FILTER_TIME, localBloomFilterTime.value)
+        }
+        if (needRecordBloomLoadTimer) {
+          addTimeByMetric(ICEBERG_BLOOM_LOAD_TIME, localBloomLoadTime.value)
         }
       }
     }.getOrElse(blocks)
@@ -540,7 +555,8 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
       // Use the Parquet required schema so deletion-vector helpers are also decoded physically.
       val fileReadSchema =
         GpuIcebergParquetReader.physicalHelperSchema(projectedSchema, parquetRequiredSchema)
-      val filteredBlocks = filterRowGroups(reader, requiredSchema, typeWithIds, file.filter)
+      val filteredBlocks = filterRowGroups(
+        reader, file.file, requiredSchema, typeWithIds, file.filter)
       val blockFirstRowIndices: Seq[Long] = if (needsRowPosition || hasDeletionVector) {
         // `_pos` and inherited `_row_id` are file-global. When file.split is set the reader is
         // opened with
