@@ -1310,8 +1310,11 @@ private class RapidsBufferReleasingInputStream(
     // so only one caller releases the fetched buffer.
     if (closed.compareAndSet(false, true)) {
       try {
-        delegate.close()
-        currentResult.buf.release()
+        try {
+          delegate.close()
+        } finally {
+          currentResult.buf.release()
+        }
       } finally {
         // Unset the flag when a remote request finished and free memory is fairly enough.
         if (isNetworkReqDone) {

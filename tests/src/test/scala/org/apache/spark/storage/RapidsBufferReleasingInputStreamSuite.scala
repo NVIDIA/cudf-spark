@@ -15,7 +15,7 @@
  */
 package org.apache.spark.storage
 
-import java.io.ByteArrayInputStream
+import java.io.{ByteArrayInputStream, IOException}
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -25,6 +25,30 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.network.buffer.ManagedBuffer
 
 class RapidsBufferReleasingInputStreamSuite extends AnyFunSuite {
+  test("a delegate close failure still releases the buffer exactly once") {
+    val failure = new IOException("injected close failure")
+    val closes = new AtomicInteger()
+    val delegate = new ByteArrayInputStream(Array.emptyByteArray) {
+      override def close(): Unit = {
+        closes.incrementAndGet()
+        throw failure
+      }
+    }
+    val buffer = mock(classOf[ManagedBuffer])
+    val blockId = ShuffleBlockId(1, 2, 3)
+    val address = BlockManagerId("test", "localhost", 1)
+    val result = RapidsShuffleBlockFetcherIterator.SuccessFetchResult(
+      blockId, 0, address, 1, buffer, false)
+    val stream = new RapidsBufferReleasingInputStream(delegate, null, result,
+      blockId, 0, address, false, false, None, None)
+
+    assert(intercept[IOException](stream.close()) eq failure)
+    verify(buffer, times(1)).release()
+    stream.close()
+    assert(closes.get() == 1)
+    verify(buffer, times(1)).release()
+  }
+
   test("concurrent worker and task cleanup release the buffer only once") {
     val entered = new CountDownLatch(1)
     val unblock = new CountDownLatch(1)
