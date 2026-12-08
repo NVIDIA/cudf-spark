@@ -1111,8 +1111,7 @@ def test_to_pretty_string_for_date_and_test_cast_between_date_string():
 
     with_gpu_session(
         lambda spark: _query(spark),
-        {'spark.rapids.sql.hasExtendedYearValues': False,
-         'spark.sql.session.timeZone': 'America/Los_Angeles'})
+        {'spark.sql.session.timeZone': 'America/Los_Angeles'})
 
 
 def test_cast_string_to_timestamp_valid():

@@ -16,17 +16,20 @@
 package com.nvidia.spark.rapids
 
 import java.io.{File, FileOutputStream}
+import java.lang.ref.WeakReference
 import java.util
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
 
 import ai.rapids.cudf.Cuda
+import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 import com.nvidia.spark.rapids.jni.RmmSpark.OomInjectionType
 import com.nvidia.spark.rapids.lore.{LoreId, OutputLoreId}
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkContext}
 import org.apache.spark.internal.Logging
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPrivateUtil
 import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy}
@@ -54,12 +57,102 @@ object RapidsConf extends Logging with RapidsConfEntries {
 
   private lazy val registeredConfs = new ListBuffer[ConfEntry[_]]()
 
+  /** Settings that no longer have any effect. Setting one under either name logs a warning. */
+  private[rapids] val retiredConfKeys: Set[String] = Set(
+    "spark.cudf.memory.gpu.pooling.enabled",
+    "spark.cudf.memory.gpu.unspill.enabled",
+    "spark.cudf.sql.decimalOverflowGuarantees",
+    "spark.cudf.sql.hasExtendedYearValues")
+  private val retiredConfNames = retiredConfKeys.flatMap(k => Seq(k, CudfConfKeys.legacyKey(k)))
+
+  /**
+   * Configuration warnings the application already logged: the deprecated namespace once, and
+   * each shadowed or retired name once. One SparkContext is active per JVM.
+   */
+  private case class LoggedConfWarnings(
+      sparkContext: WeakReference[SparkContext],
+      legacyNamespace: Boolean,
+      names: Set[String])
+
+  @volatile private var loggedConfWarnings =
+    LoggedConfWarnings(new WeakReference[SparkContext](null), legacyNamespace = false,
+      Set.empty)
+
   private def register(entry: ConfEntry[_]): Unit = {
     registeredConfs += entry
   }
 
+  /** Every documented configuration, including the private module's. */
+  private[rapids] def documentedConfs: Seq[ConfEntry[_]] =
+    registeredConfs.toList ++ RapidsPrivateUtil.getPrivateConfigs()
+
   def conf(key: String): ConfBuilder = {
     new ConfBuilder(key, register)
+  }
+
+  def getOption(conf: SparkConf, key: String): Option[String] =
+    Option(CudfConfKeys.get(conf, key))
+
+  def contains(conf: SparkConf, key: String): Boolean = getOption(conf, key).isDefined
+
+  def getOption(conf: SQLConf, key: String): Option[String] = {
+    val canonicalKey = CudfConfKeys.canonicalKey(key)
+    Option(conf.getConfString(canonicalKey, null))
+      .orElse(Option(conf.getConfString(CudfConfKeys.legacyKey(canonicalKey), null)))
+  }
+
+  def contains(conf: SQLConf, key: String): Boolean = getOption(conf, key).isDefined
+
+  private[rapids] def warnAboutConfs(
+      sparkContext: SparkContext,
+      keys: Iterable[String]): Unit = {
+    val retiredKeys = keys.filter(retiredConfNames.contains)
+    val legacyKeys = keys.filter(key => CudfConfKeys.isLegacy(key) && !retiredConfNames(key))
+    if (legacyKeys.nonEmpty || retiredKeys.nonEmpty) {
+      val keySet = keys.toSet
+      val shadowedKeys = legacyKeys.filter(key => keySet(CudfConfKeys.canonicalKey(key)))
+      val names = (shadowedKeys ++ retiredKeys).toSet
+      def isLogged(logged: LoggedConfWarnings): Boolean =
+        (logged.sparkContext.get() eq sparkContext) &&
+          (logged.legacyNamespace || legacyKeys.isEmpty) &&
+          names.subsetOf(logged.names)
+      if (!isLogged(loggedConfWarnings)) {
+        synchronized {
+          val logged = loggedConfWarnings
+          if (!isLogged(logged)) {
+            val sameApp = logged.sparkContext.get() eq sparkContext
+            val legacyNamespaceLogged = sameApp && logged.legacyNamespace
+            val loggedNames = if (sameApp) logged.names else Set.empty[String]
+            if (!legacyNamespaceLogged && legacyKeys.nonEmpty) {
+              val replacements = legacyKeys.toSeq.sorted
+                .map(key => s"$key -> ${CudfConfKeys.canonicalKey(key)}")
+                .mkString(", ")
+              logWarning("The spark.rapids.* configuration namespace is deprecated. " +
+                "Use the corresponding spark.cudf.* names instead. " +
+                s"Detected: $replacements")
+            }
+            val newShadowedKeys = shadowedKeys.filterNot(loggedNames).toSeq.sorted
+            if (newShadowedKeys.nonEmpty) {
+              logWarning("These spark.rapids.* settings are ignored because their spark.cudf.* " +
+                s"names are also set: ${newShadowedKeys.mkString(", ")}")
+            }
+            val newRetiredKeys = retiredKeys.filterNot(loggedNames).toSeq.sorted
+            if (newRetiredKeys.nonEmpty) {
+              logWarning("These settings no longer have any effect and are ignored: " +
+                newRetiredKeys.mkString(", "))
+            }
+            loggedConfWarnings = LoggedConfWarnings(new WeakReference(sparkContext),
+              legacyNamespaceLogged || legacyKeys.nonEmpty, loggedNames ++ names)
+          }
+        }
+      }
+    }
+  }
+
+  private[rapids] def warnAboutConfs(keys: Iterable[String]): Unit = {
+    SparkSession.getActiveSession.foreach { session =>
+      warnAboutConfs(session.sparkContext, keys)
+    }
   }
 
   private[rapids] def shouldExplain(explain: String): Boolean =
@@ -182,13 +275,13 @@ object RapidsConf extends Logging with RapidsConfEntries {
         |```
         |${SPARK_HOME}/bin/spark-shell --jars cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar \
         |--conf spark.plugins=com.nvidia.spark.SQLPlugin \
-        |--conf spark.rapids.sql.concurrentGpuTasks=2
+        |--conf spark.cudf.sql.concurrentGpuTasks=2
         |```
         |
         |At runtime use: `spark.conf.set("[conf key]", [conf value])`. For example:
         |
         |```
-        |scala> spark.conf.set("spark.rapids.sql.concurrentGpuTasks", 2)
+        |scala> spark.conf.set("spark.cudf.sql.concurrentGpuTasks", 2)
         |```
         |
         | All configs can be set on startup, but some configs, especially for shuffle, will not
@@ -199,6 +292,14 @@ object RapidsConf extends Logging with RapidsConfEntries {
         |The "Since Version" column shows the first cuDF plugin release known to support
         |the config. "Unreleased" means the config exists on this branch but is not in a tagged
         |release yet. "Unknown" means the metadata has not been recorded yet.
+        |
+        |## Configuration Namespace
+        |
+        |`spark.cudf.*` is the canonical namespace for cuDF plugin configuration. The corresponding
+        |`spark.rapids.*` names are deprecated compatibility aliases. When both names of the same
+        |configuration are set, the `spark.cudf.*` value takes precedence. Spark's generic
+        |`spark.conf.get` and `spark.conf.unset` APIs continue to operate on the literal name that
+        |was set; alias resolution occurs when the cuDF plugin reads the configuration.
         |""".stripMargin)
       // scalastyle:on line.size.limit
       ConsoleOutput.writeLine("\n## General Configuration\n")
@@ -269,11 +370,11 @@ object RapidsConf extends Logging with RapidsConfEntries {
         |expression is configured as disabled, the accelerator plugin will not attempt replacement,
         |and it will run on the CPU.
         |
-        |Please leverage the [`spark.rapids.sql.explain`](#sql.explain) setting to get
+        |Please leverage the [`spark.cudf.sql.explain`](#sql.explain) setting to get
         |feedback from the plugin as to why parts of a query may not be executing on the GPU.
         |
         |**NOTE:** Setting
-        |[`spark.rapids.sql.incompatibleOps.enabled=true`](#sql.incompatibleOps.enabled)
+        |[`spark.cudf.sql.incompatibleOps.enabled=true`](#sql.incompatibleOps.enabled)
         |will enable all the settings in the table below which are not enabled by default due to
         |incompatibilities.""".stripMargin)
       // scalastyle:on line.size.limit
@@ -341,10 +442,20 @@ object RapidsConf extends Logging with RapidsConfEntries {
   }
 }
 
-class RapidsConf(conf: Map[String, String]) extends Logging {
+class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   import ConfHelper._
   import RapidsConf._
+
+  warnAboutConfs(rawConf.keys)
+
+  private val conf = rawConf
+
+  /** Resolve a plugin key by its canonical name first, then its legacy alias. */
+  private def lookup(key: String): Option[String] = {
+    val canonical = CudfConfKeys.canonicalKey(key)
+    conf.get(canonical).orElse(conf.get(CudfConfKeys.legacyKey(canonical)))
+  }
 
   def this(sqlConf: SQLConf) = {
     this(sqlConf.getAllConfs)
@@ -358,10 +469,13 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
     entry.get(conf)
   }
 
-  def getStr(key: String): Option[String] = conf.get(key)
+  def getStr(key: String): Option[String] = lookup(key)
 
-  lazy val rapidsConfMap: util.Map[String, String] = conf.filterKeys(
-    _.startsWith("spark.rapids.")).toMap.asJava
+  lazy val rapidsConfMap: util.Map[String, String] = {
+    val pluginConfs = conf.filterKeys(key =>
+      CudfConfKeys.isCanonical(key) || CudfConfKeys.isLegacy(key)).toMap
+    CudfConfKeys.withAliases(pluginConfs.asJava)
+  }
 
   lazy val metricsLevel: String = get(METRICS_LEVEL)
 
@@ -565,10 +679,6 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val partialFileBufferMemoryThreshold: Double = get(PARTIAL_FILE_BUFFER_MEMORY_THRESHOLD)
 
-  lazy val isUnspillEnabled: Boolean = get(UNSPILL)
-
-  lazy val needDecimalGuarantees: Boolean = get(NEED_DECIMAL_OVERFLOW_GUARANTEES)
-
   lazy val gpuTargetBatchSizeBytes: Long = get(GPU_BATCH_SIZE_BYTES)
 
   lazy val historyMetricsProvider: String = get(HISTORY_METRICS_PROVIDER)
@@ -689,8 +799,6 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
   lazy val isFloatFormatNumberEnabled: Boolean = get(ENABLE_FLOAT_FORMAT_NUMBER)
 
   lazy val isCastStringToTimestampEnabled: Boolean = get(ENABLE_CAST_STRING_TO_TIMESTAMP)
-
-  lazy val hasExtendedYearValues: Boolean = get(HAS_EXTENDED_YEAR_VALUES)
 
   lazy val isCastStringToFloatEnabled: Boolean = get(ENABLE_CAST_STRING_TO_FLOAT)
 
@@ -935,11 +1043,7 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val shuffleMaxClientThreads: Int = get(SHUFFLE_MAX_CLIENT_THREADS)
 
-  lazy val shuffleMaxClientTasks: Int = get(SHUFFLE_MAX_CLIENT_TASKS)
-
   lazy val shuffleClientThreadKeepAliveTime: Int = get(SHUFFLE_CLIENT_THREAD_KEEPALIVE)
-
-  lazy val shuffleMaxServerTasks: Int = get(SHUFFLE_MAX_SERVER_TASKS)
 
   lazy val shuffleMaxMetadataSize: Long = get(SHUFFLE_MAX_METADATA_SIZE)
 
@@ -1155,25 +1259,25 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
     // GpuProject cost is zero (in our cost model) and we don't want to encourage moving to
     // the GPU just to do a trivial projection, so we pretend the overhead of a
     // CPU projection (beyond evaluating the expressions) is also zero
-    "spark.rapids.sql.optimizer.cpu.exec.ProjectExec" -> "0",
+    "spark.cudf.sql.optimizer.cpu.exec.ProjectExec" -> "0",
     // The cost of a GPU projection is mostly the cost of evaluating the expressions
     // to produce the projected columns
-    "spark.rapids.sql.optimizer.gpu.exec.ProjectExec" -> "0",
+    "spark.cudf.sql.optimizer.gpu.exec.ProjectExec" -> "0",
     // union does not further process data produced by its children
-    "spark.rapids.sql.optimizer.cpu.exec.UnionExec" -> "0",
-    "spark.rapids.sql.optimizer.gpu.exec.UnionExec" -> "0"
+    "spark.cudf.sql.optimizer.cpu.exec.UnionExec" -> "0",
+    "spark.cudf.sql.optimizer.gpu.exec.UnionExec" -> "0"
   )
 
   def isOperatorEnabled(key: String, incompat: Boolean, isDisabledByDefault: Boolean): Boolean = {
     val default = !(isDisabledByDefault || incompat) || (incompat && isIncompatEnabled)
-    conf.get(key).map(toBoolean(_, key)).getOrElse(default)
+    lookup(key).map(toBoolean(_, key)).getOrElse(default)
   }
 
   /**
    * Get the GPU cost of an expression, for use in the cost-based optimizer.
    */
   def getGpuExpressionCost(operatorName: String): Option[Double] = {
-    val key = s"spark.rapids.sql.optimizer.gpu.expr.$operatorName"
+    val key = s"spark.cudf.sql.optimizer.gpu.expr.$operatorName"
     getOptionalCost(key)
   }
 
@@ -1181,7 +1285,7 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
    * Get the GPU cost of an operator, for use in the cost-based optimizer.
    */
   def getGpuOperatorCost(operatorName: String): Option[Double] = {
-    val key = s"spark.rapids.sql.optimizer.gpu.exec.$operatorName"
+    val key = s"spark.cudf.sql.optimizer.gpu.exec.$operatorName"
     getOptionalCost(key)
   }
 
@@ -1189,7 +1293,7 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
    * Get the CPU cost of an expression, for use in the cost-based optimizer.
    */
   def getCpuExpressionCost(operatorName: String): Option[Double] = {
-    val key = s"spark.rapids.sql.optimizer.cpu.expr.$operatorName"
+    val key = s"spark.cudf.sql.optimizer.cpu.expr.$operatorName"
     getOptionalCost(key)
   }
 
@@ -1197,20 +1301,20 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
    * Get the CPU cost of an operator, for use in the cost-based optimizer.
    */
   def getCpuOperatorCost(operatorName: String): Option[Double] = {
-    val key = s"spark.rapids.sql.optimizer.cpu.exec.$operatorName"
+    val key = s"spark.cudf.sql.optimizer.cpu.exec.$operatorName"
     getOptionalCost(key)
   }
 
   private def getOptionalCost(key: String) = {
     // user-provided value takes precedence, then look in defaults map
-    conf.get(key).orElse(optimizerDefaults.get(key)).map(toDouble(_, key))
+    lookup(key).orElse(optimizerDefaults.get(key)).map(toDouble(_, key))
   }
 
   /**
    * To judge whether "key" is explicitly set by the users.
    */
   def isConfExplicitlySet(key: String): Boolean = {
-    conf.contains(key)
+    lookup(key).isDefined
   }
 
   // CPU-GPU Bridge Configuration accessors

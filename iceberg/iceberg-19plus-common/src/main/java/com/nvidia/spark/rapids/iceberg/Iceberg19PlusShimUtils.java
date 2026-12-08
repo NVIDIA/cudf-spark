@@ -28,6 +28,7 @@ import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.io.PartitioningDVWriter;
 import org.apache.iceberg.io.PartitioningWriter;
 import org.apache.iceberg.io.WriteResult;
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.spark.SparkUtil;
 import org.apache.iceberg.spark.source.GpuSparkPositionDeltaWriteAccess;
 import org.apache.iceberg.types.Types;
@@ -45,6 +46,11 @@ import java.util.function.Function;
 
 /** Shared default-value and deletion-vector shim implementations for Iceberg 1.9 and later. */
 public abstract class Iceberg19PlusShimUtils implements IcebergShimUtils {
+    @Override
+    public int bloomFilterLength(ColumnChunkMetaData column) {
+        return column.getBloomFilterLength();
+    }
+
     @Override
     public boolean hasInitialDefault(Types.NestedField field) {
         return field.initialDefaultLiteral() != null;

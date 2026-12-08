@@ -227,7 +227,7 @@ class ScanSplitHeuristicSuite extends AnyFunSuite {
   test("a closer query whose readings are all unusable falls through to the next with one") {
     val store = storeWith(4.0 -> (now - 1000))
     def readings(values: Double*): Result[JList[Reading]] = Result.ok(
-      values.map(v => Reading.of(v, now, Collections.emptyMap[String, DimValue]())).asJava)
+      values.map(v => Reading.of(v, now)).asJava)
     store.lookupRaw = Some(java.util.Arrays.asList(readings(-1.0, 0.0), readings(), readings(2.0)))
     assert(decide(heuristic(store)) == 512 * MiB)
   }
