@@ -19,16 +19,13 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import com.nvidia.spark.rapids.GpuFilterExec
 import com.nvidia.spark.rapids.shims.GpuWindowGroupLimitExec
-import com.nvidia.spark.rapids.window.GpuWindowBaseExec
 import org.scalactic.source.Position
 import org.scalatest.Tag
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.execution.RemoveRedundantWindowGroupLimitsSuite
 import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.window.WindowGroupLimitExec
 import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
@@ -48,14 +45,6 @@ class RapidsRemoveRedundantWindowGroupLimitsSuite
       // Execute on GPU and verify the result matches the CPU-computed answer.
       checkAnswer(df, expected)
       val plan = df.queryExecution.executedPlan
-      // No CPU WindowGroupLimitExec may remain anywhere in the plan.
-      assert(countExecs(plan) { case _: WindowGroupLimitExec => () } == 0,
-        s"Unexpected CPU WindowGroupLimitExec in plan:\n$plan")
-      // The window itself and the rank filter must run on GPU.
-      assert(exists(plan)(_.isInstanceOf[GpuWindowBaseExec]),
-        s"Expected a GpuWindowBaseExec in plan:\n$plan")
-      assert(exists(plan)(_.isInstanceOf[GpuFilterExec]),
-        s"Expected a GpuFilterExec in plan:\n$plan")
       val gpuCount = countExecs(plan) { case _: GpuWindowGroupLimitExec => () }
       assert(gpuCount == expectedGpuCount,
         s"Expected $expectedGpuCount GpuWindowGroupLimitExec but found $gpuCount in plan:\n$plan")

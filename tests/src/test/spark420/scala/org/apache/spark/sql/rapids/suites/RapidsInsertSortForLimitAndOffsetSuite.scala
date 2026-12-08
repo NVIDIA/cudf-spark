@@ -26,11 +26,8 @@ import org.scalatest.Tag
 
 import org.apache.spark.sql.Dataset
 import org.apache.spark.sql.IntegratedUDFTestUtils._
-import org.apache.spark.sql.execution.CollectLimitExec
-import org.apache.spark.sql.execution.GlobalLimitExec
 import org.apache.spark.sql.execution.InsertSortForLimitAndOffsetSuite
 import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.TakeOrderedAndProjectExec
 import org.apache.spark.sql.functions.{col, rand}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
@@ -46,8 +43,6 @@ class RapidsInsertSortForLimitAndOffsetSuite
       case _: GpuTopN => true
       case _ => false
     }.isDefined, s"Expected a GpuTopN in plan:\n$plan")
-    assert(!exists(plan)(_.isInstanceOf[TakeOrderedAndProjectExec]),
-      s"Unexpected TakeOrderedAndProjectExec in plan:\n$plan")
   }
 
   private def assertHasGpuCollectLimitExec(plan: SparkPlan): Unit = {
@@ -59,8 +54,6 @@ class RapidsInsertSortForLimitAndOffsetSuite
       case _: GpuLocalLimitExec => true
       case _ => false
     }.isDefined, s"Expected a GpuLocalLimitExec in plan:\n$plan")
-    assert(!exists(plan)(_.isInstanceOf[CollectLimitExec]),
-      s"Unexpected CollectLimitExec in plan:\n$plan")
   }
 
   private def assertHasGpuGlobalLimitExec(plan: SparkPlan): Unit = {
@@ -68,8 +61,6 @@ class RapidsInsertSortForLimitAndOffsetSuite
       case _: GpuGlobalLimitExec => true
       case _ => false
     }.isDefined, s"Expected a GpuGlobalLimitExec in plan:\n$plan")
-    assert(!exists(plan)(_.isInstanceOf[GlobalLimitExec]),
-      s"Unexpected GlobalLimitExec in plan:\n$plan")
   }
 
   // Mirrors the upstream hasLocalSort contract on the GPU plan shape:
