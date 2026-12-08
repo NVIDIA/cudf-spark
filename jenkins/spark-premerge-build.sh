@@ -47,7 +47,14 @@ run_non_utf8_regexp_tests() {
     local target_dir run_dir
     mkdir -p "$project/integration_tests/target"
     target_dir="$(cd "$project/integration_tests/target" && pwd -P)"
-    run_dir="$(mktemp -p "$target_dir" -d "run_dir-regexp-no-unicode-$(date +%Y%m%d%H%M%S)-XXXX")"
+    while true; do
+        run_dir="$(mktemp -p "$target_dir" -d "run_dir-regexp-no-unicode-$(date +%Y%m%d%H%M%S)-XXXX")"
+        # Reject generated names that can trigger SPARK-44242.
+        if [[ ! "${run_dir##*/}" =~ [xX][mM][xXsS] ]]; then
+            break
+        fi
+        rmdir "$run_dir"
+    done
     SPARK_HOME="${SPARK_HOME:?}" PYTHONPATH="${PYTHONPATH:-}" \
         LC_ALL=C RUN_DIR="$run_dir" TEST='' TESTS="regexp_no_unicode_test.py" RANDOM_SELECT='' \
         ./integration_tests/run_pyspark_from_build.sh
