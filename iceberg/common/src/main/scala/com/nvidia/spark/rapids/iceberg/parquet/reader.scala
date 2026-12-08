@@ -152,6 +152,8 @@ case class GpuIcebergParquetReaderConf(
     expectedSchema: Schema,
     nameMapping: Option[NameMapping],
     validateDeletionVectorCrc: Boolean,
+    dictionaryHeaderReadBytes: Int,
+    dictionaryMaxInitialReadBytes: Int,
 )
 
 object GpuIcebergParquetReader {
@@ -334,7 +336,8 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
         val shouldRead = ShimUtils.rowGroupFilter(
           reader, inputFile, options, requiredSchema, typeWithIds, f,
           conf.caseSensitive, localDictFilterTime, localDictLoadTime,
-          localBloomFilterTime, localBloomLoadTime)
+          localBloomFilterTime, localBloomLoadTime,
+          conf.dictionaryHeaderReadBytes, conf.dictionaryMaxInitialReadBytes)
         blocks.filter { case (_, index) => shouldRead.test(index) }
       } finally {
         if (needRecordDictFilterTimer) {

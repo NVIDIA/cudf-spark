@@ -1469,3 +1469,50 @@ def test_iceberg_parquet_dictionary_filter_read(
         assert scan_batches == 0
 
 
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@pytest.mark.parametrize('predicate,expect_rows', [
+    ("c1 = 'value-0000000042'", True),
+    ("c1 = 'value-0000000042.5'", False),
+])
+@ignore_order(local=True)
+def test_iceberg_parquet_dictionary_filter_header_first_read(
+        spark_tmp_table_factory, reader_type, predicate, expect_rows):
+    # An uncompressed dictionary larger than the minimum header read forces the header-first
+    # path and the continuation read for the remaining dictionary body.
+    table_name = get_full_table_name(spark_tmp_table_factory)
+
+    def setup(spark):
+        props = _build_tblprops({'write.parquet.compression-codec': 'uncompressed'})
+        props_sql = ', '.join(f"'{key}' = '{value}'" for key, value in props.items())
+        spark.sql(
+            f'CREATE TABLE {table_name} USING ICEBERG TBLPROPERTIES ({props_sql}) AS '
+            "SELECT CAST(id AS INT) AS c0, "
+            "CONCAT('value-', LPAD(CAST(id % 500 AS STRING), 10, '0')) AS c1 "
+            'FROM range(0, 2000, 1, 2)')
+
+    with_cpu_session(setup)
+
+    conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.rapids.sql.metrics.level': 'DEBUG',
+            'spark.sql.adaptive.enabled': 'false',
+            'spark.cudf.sql.format.iceberg.read.dictionary.headerReadBytes': '1024',
+            'spark.cudf.sql.format.iceberg.read.dictionary.maxInitialReadBytes': '0'}
+
+    gpu_frames = []
+
+    def read(spark):
+        df = spark.sql(f'SELECT c0, c1 FROM {table_name} WHERE {predicate}')
+        if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+            gpu_frames.append(df)
+        return df
+
+    assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+    assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictLoadTime') > 0
+    scan_rows = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputRows')
+    scan_batches = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputBatches')
+    if expect_rows:
+        assert scan_rows > 0
+    else:
+        assert scan_rows == 0
+        assert scan_batches == 0
