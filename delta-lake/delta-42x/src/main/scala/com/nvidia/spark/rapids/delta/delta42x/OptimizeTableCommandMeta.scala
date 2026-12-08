@@ -25,7 +25,6 @@ import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.commands.{DeletionVectorUtils, DeltaCommand,
   OptimizeTableCommand}
 import org.apache.spark.sql.delta.rapids.GpuOptimizeTableCommand
-import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.execution.command.RunnableCommand
 
 class OptimizeTableCommandMeta(
@@ -52,8 +51,7 @@ class OptimizeTableCommandMeta(
 
     // Z-ORDER reads the live rows through the deletion vectors and rewrites them into files
     // without DVs, so only compaction needs the DV fallback.
-    if (cmd.zOrderBy.isEmpty && DeletionVectorUtils.deletionVectorsWritable(snapshot) &&
-        cmd.conf.getConf(DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS)) {
+    if (cmd.zOrderBy.isEmpty && DeletionVectorUtils.deletionVectorsWritable(snapshot)) {
       willNotWorkOnGpu("Deletion vectors are not supported on GPU")
     }
 
