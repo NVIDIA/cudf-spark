@@ -231,15 +231,14 @@ else
             exit 1
         fi
     fi
-    unset _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL
+    unset _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL_MISSING
     if [[ -z "${PYSP_TEST_spark_executorEnv_LC_ALL+x}" ]]; then
         if [[ -n "$caller_lc_all" ]]; then
             export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL="$caller_lc_all"
+        elif executor_locale=$(select_utf8_locale C.UTF-8 C.utf8 en_US.UTF-8); then
+            export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL="$executor_locale"
         else
-            executor_locale=$(select_utf8_locale C.UTF-8 C.utf8 en_US.UTF-8 || true)
-            if [[ -n "$executor_locale" ]]; then
-                export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL="$executor_locale"
-            fi
+            export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL_MISSING=1
         fi
     fi
 

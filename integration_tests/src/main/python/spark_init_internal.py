@@ -33,6 +33,7 @@ logging.basicConfig(
 _CONF_ENV_PREFIX = 'PYSP_TEST_'
 _EXECUTOR_ENV_PREFIX = 'spark_executorEnv_'
 _DEFAULT_EXECUTOR_LC_ALL_ENV = '_SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL'
+_DEFAULT_EXECUTOR_LC_ALL_MISSING_ENV = '_SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL_MISSING'
 _EXECUTOR_LC_ALL_CONF = 'spark.executorEnv.LC_ALL'
 
 def env_for_conf(spark_conf_name):
@@ -255,7 +256,8 @@ def pytest_sessionstart(session):
 
 def _apply_default_executor_locale(sb):
     default_locale = os.environ.get(_DEFAULT_EXECUTOR_LC_ALL_ENV)
-    if not default_locale:
+    missing_default = bool(os.environ.get(_DEFAULT_EXECUTOR_LC_ALL_MISSING_ENV))
+    if not default_locale and not missing_default:
         return
 
     import pyspark
@@ -269,8 +271,17 @@ def _apply_default_executor_locale(sb):
         boot_conf.set(key, value)
     pyspark.SparkContext._ensure_initialized(conf=boot_conf)
     jvm_conf = pyspark.SparkConf(loadDefaults=True, _jvm=pyspark.SparkContext._jvm)
-    if not jvm_conf.contains(_EXECUTOR_LC_ALL_CONF):
+    if jvm_conf.contains(_EXECUTOR_LC_ALL_CONF):
+        return
+
+    if default_locale:
         sb.config(_EXECUTOR_LC_ALL_CONF, default_locale)
+    else:
+        raise RuntimeError(
+            'No default UTF-8 executor locale (C.UTF-8, C.utf8, or en_US.UTF-8) is installed '
+            'and spark.executorEnv.LC_ALL is not configured. Set LC_ALL, '
+            'PYSP_TEST_spark_executorEnv_LC_ALL, or spark.executorEnv.LC_ALL explicitly.'
+        )
 
 
 def _handle_derby_dir(sb, driver_opts, wid):
