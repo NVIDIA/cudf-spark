@@ -48,7 +48,9 @@ class GpuJsonToStructsMaxNumLenSuite extends AnyFunSuite {
       assume(VersionUtils.cmpSparkVersion(3, 5, 0) >= 0,
         "maxNumLen fallback requires Spark 3.5.0+; older Spark ignores the option")
     }
-    val expr = JsonToStructs(schema, options, Literal("{}"))
+    // A timezone is required: the meta's timezone check runs before the maxNumLen tag, and
+    // Spark's JsonToStructs defaults timeZoneId to None, whose `zoneId` read throws.
+    val expr = JsonToStructs(schema, options, Literal("{}"), Some("UTC"))
     val meta = GpuOverrides.wrapExpr(expr, new RapidsConf(Map.empty[String, String]), None)
     meta.tagForGpu()
     val reasons = meta.explain(all = true)
@@ -56,8 +58,19 @@ class GpuJsonToStructsMaxNumLenSuite extends AnyFunSuite {
       s"expected fallback=$expectFallback but meta says canThisBeReplaced=${meta
           .canThisBeReplaced}; reasons: $reasons")
     if (expectFallback) {
-      assert(reasons.contains("maxNumLen"),
-        s"fallback reason should mention maxNumLen but was: $reasons")
+      // Match the meta's specific fallback sentence: the explain output prints the wrapped
+      // expression (whose options contain the key) before the meta's reasons, so matching on
+      // the key itself false-matches both ways.
+      assert(reasons.contains("only enforces the Spark default maxNumLen of 1000"),
+        s"fallback reason should state the maxNumLen cap mismatch but was: $reasons")
+    }
+  }
+
+  private def checkTagThrows(schema: MapType, options: Map[String, String]): Unit = {
+    val expr = JsonToStructs(schema, options, Literal("{}"), Some("UTC"))
+    val meta = GpuOverrides.wrapExpr(expr, new RapidsConf(Map.empty[String, String]), None)
+    intercept[Exception] {
+      meta.tagForGpu()
     }
   }
 
@@ -88,18 +101,26 @@ class GpuJsonToStructsMaxNumLenSuite extends AnyFunSuite {
     checkFallback(mapStringSchema, Map.empty[String, String], expectFallback = false)
   }
 
-  test("whitespace-padded maxNumLen value is trimmed before comparison") {
-    checkFallback(mapStringSchema, Map("maxNumLen" -> " 1000 "), expectFallback = false)
-    checkFallback(mapStringSchema, Map("maxNumLen" -> " 2 "), expectFallback = true)
+  test("invalid maxNumLen option values throw during tag on Spark 3.5+") {
+    // Spark parses `maxNumLen` with an eager .toInt, so any non-integer value (including
+    // whitespace-padded ones) throws inside the meta's tag instead of yielding a tag decision;
+    // assert that validation, never normalize the invalid input away.
+    assume(VersionUtils.cmpSparkVersion(3, 5, 0) >= 0,
+      "maxNumLen validation requires Spark 3.5.0+; older Spark ignores the option")
+    checkTagThrows(mapStringSchema, Map("maxNumLen" -> " 1000 "))
+    checkTagThrows(mapStringSchema, Map("maxNumLen" -> " 2 "))
   }
 
   test("maxNumLen does not gate the struct schema") {
     // The struct path reads cuDF JSON rows without the map renderer's digit cap, so the option
-    // must not decide GPU eligibility there.
-    val expr = JsonToStructs(structSchema, Map("maxNumLen" -> "2"), Literal("{}"))
+    // must not decide GPU eligibility there. Assert on the specific fallback sentence, not the
+    // option spelling: the explain output prints the wrapped expression (which carries the
+    // option) before the meta's reasons, so text matching on the key false-matches either way.
+    val expr = JsonToStructs(structSchema, Map("maxNumLen" -> "2"), Literal("{}"), Some("UTC"))
     val meta = GpuOverrides.wrapExpr(expr, new RapidsConf(Map.empty[String, String]), None)
     meta.tagForGpu()
-    assert(!meta.explain(all = true).contains("maxNumLen"),
+    assert(!meta.explain(all = true).contains(
+      "only enforces the Spark default maxNumLen of 1000"),
       s"struct path must not be tagged for maxNumLen: ${meta.explain(all = true)}")
   }
 }

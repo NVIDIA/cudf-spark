@@ -70,19 +70,6 @@ import org.apache.spark.sql.types._
  * explicit `maxNumLen` option other than the Spark default 1000 also runs on the CPU because the
  * GPU renderer enforces only the fixed default cap.
  */
-object GpuJsonToStructs {
-  // The GPU map renderer enforces the Spark 3.5+ default number-length cap (1000), but it has
-  // no knob to follow a nondefault `maxNumLen` from_json option, so any explicit nondefault
-  // value must run on the CPU where Jackson honors the option. Option keys are matched
-  // case-insensitively the same way Spark's `JSONOptions` resolves them.
-  private val MAX_NUM_LEN_DEFAULT = 1000
-
-  private def isNonDefaultMaxNumLen(options: Map[String, String]): Boolean =
-    options.exists { case (k, v) =>
-      k.equalsIgnoreCase("maxNumLen") && v.trim != MAX_NUM_LEN_DEFAULT.toString
-    }
-}
-
 case class GpuJsonToStructs(
     schema: DataType,
     options: Map[String, String],
@@ -151,6 +138,17 @@ case class GpuJsonToStructsMeta(
     rule: DataFromReplacementRule)
     extends UnaryExprMeta[JsonToStructs](jsonToStructs, conf, parentMeta, rule) {
 
+  // The GPU map renderer enforces the Spark 3.5+ default number-length cap (1000), but it has
+  // no knob to follow a nondefault `maxNumLen` from_json option, so any explicit nondefault
+  // value must run on the CPU where Jackson honors the option. Option keys are matched
+  // case-insensitively the same way Spark's `JSONOptions` resolves them.
+  private val MAX_NUM_LEN_DEFAULT = 1000
+
+  private def isNonDefaultMaxNumLen(options: Map[String, String]): Boolean =
+    options.exists { case (k, v) =>
+      k.equalsIgnoreCase("maxNumLen") && v.trim != MAX_NUM_LEN_DEFAULT.toString
+    }
+
   private def hasDuplicateFieldNames(dataType: DataType): Boolean =
     TrampolineUtil.dataTypeExistsRecursively(dataType, {
       case struct: StructType =>
@@ -186,7 +184,7 @@ case class GpuJsonToStructsMeta(
     // CPU that ignores the option and no fallback is needed.
     if (jsonToStructs.schema.isInstanceOf[MapType] &&
         VersionUtils.cmpSparkVersion(3, 5, 0) >= 0 &&
-        GpuJsonToStructs.isNonDefaultMaxNumLen(jsonToStructs.options)) {
+        isNonDefaultMaxNumLen(jsonToStructs.options)) {
       willNotWorkOnGpu("from_json on GPU only enforces the Spark default maxNumLen of 1000 " +
         "for map schemas; an explicit nondefault maxNumLen runs on the CPU")
     }

@@ -849,6 +849,8 @@ def test_from_json_map_with_options(allow_single_quotes,
     #  - Numbers with leading zeros
     #  - Non-numeric numbers
     #  - Unquoted control characters in quoted strings
+    # The map is projected through map_entries because the plain-map compare in asserts.py does
+    # not check map contents (same reason as test_from_json_map_numeric).
     json_string_gen = StringGen(r'{"a": "[0-9]{0,5}"}') \
         .with_special_pattern(r"""{'a': "[0-9]{0,5}"}""", weight=50) \
         .with_special_pattern(r'{"a": 0[0-9]{0,5}}', weight=50) \
@@ -863,7 +865,7 @@ def test_from_json_map_with_options(allow_single_quotes,
                "allowUnquotedControlChars": allow_unquoted_chars}
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark : unary_op_df(spark, json_string_gen, length=20) \
-            .select(f.from_json(f.col('a'), 'MAP<STRING,STRING>', options)),
+            .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>', options))),
         conf=_enable_all_types_conf)
 
 @allow_non_gpu(*non_utc_allow)
@@ -950,7 +952,7 @@ def test_from_json_map_default_max_num_len_gpu():
     # asserted against the CPU in a separate fallback-free check below instead. maxNumLen=1000
     # exactly equals the GPU's fixed cap, so the row stays comparable.
     schema = StructType([StructField("a", StringType())])
-    data = ['{"a": "x", "b": 1}']
+    data = [['{"a": "x", "b": 1}']]
     for key in ('maxNumLen', 'MAXNUMLEN'):
         options = {key: '1000'}
         assert_gpu_and_cpu_are_equal_collect(
@@ -959,20 +961,34 @@ def test_from_json_map_default_max_num_len_gpu():
             conf=_enable_all_types_conf)
 
 @pytest.mark.skipif(is_before_spark_350(), reason="maxNumLen is a Spark 3.5.0+ option")
+@allow_non_gpu('ProjectExec', 'JsonToStructs')
 def test_from_json_map_1001_boundary_fallback():
     # A number token of 1001 counted digits is accepted by the CPU at maxNumLen=1001 but would
-    # be rejected by the GPU's fixed 1000 cap, so the query must run on the CPU. '0e' followed
-    # by 1000 zeros is a 1001-digit token (Jackson's Reader path counts the exponent digits).
-    # assert_gpu_fallback_collect compares CPU and GPU results, and the fallback assertion
-    # verifies the routing.
+    # be rejected by the GPU's fixed 1000 cap, so the query must run on the CPU. The number is
+    # UNQUOTED: '0e' followed by 1000 zeros is a 1001-digit token (Jackson's Reader path counts
+    # the exponent digits); a quoted variant would be a string token, not a number. The fallback
+    # allowlist (as in test_from_json_map_max_num_len_fallback) expects the CPU expression, the
+    # fallback assertion verifies the routing, and the collect comparison still runs. The CPU
+    # result must keep the entry non-null with value 0.0.
     schema = StructType([StructField("a", StringType())])
-    data = ['{"a": "0e' + '0' * 1000 + '"}']
+    data = [['{"a": 0e' + '0' * 1000 + '}']]
     assert_gpu_fallback_collect(
         lambda spark : spark.createDataFrame(data, schema=schema) \
             .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>',
                                               {'maxNumLen': '1001'}))),
         'JsonToStructs',
         conf=_enable_all_types_conf)
+    cpu_entries = with_cpu_session(
+        lambda spark : spark.createDataFrame(data, schema=schema) \
+            .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>',
+                                              {'maxNumLen': '1001'}))) \
+            .collect(),
+        conf=_enable_all_types_conf)
+    assert len(cpu_entries) == 1 and cpu_entries[0][0] is not None and \
+        len(cpu_entries[0][0]) == 1, \
+        "CPU must accept the 1001-digit number at maxNumLen=1001: {}".format(cpu_entries)
+    assert float(cpu_entries[0][0][0][1]) == 0.0, \
+        "CPU should return the number 0.0, got: {}".format(cpu_entries[0][0])
 
 
 @allow_non_gpu('ProjectExec', 'JsonToStructs')
