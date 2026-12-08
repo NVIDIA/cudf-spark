@@ -851,7 +851,7 @@ def test_iceberg_v3_defaults_combining_and_type_evolution(spark_tmp_table_factor
         update = table.updateSchema().addColumn('added', types.IntegerType.get(), literals.of(11))
         for name, precision, value in zip(('d32', 'd64', 'd128'), (9, 18, 38), defaults):
             dtype = types.DecimalType.of(precision, 2)
-            update.addColumn(name, dtype, literals.of(jvm.java.math.BigDecimal(str(value))))
+            update.addColumn(name, dtype, literals.of(f'{value:.{dtype.scale()}f}').to(dtype))
         update.commit()
         spark.sql(f'REFRESH TABLE {table_name}')
         schema = 'id BIGINT, added INT, d32 DECIMAL(9,2), d64 DECIMAL(18,2), d128 DECIMAL(38,2)'
