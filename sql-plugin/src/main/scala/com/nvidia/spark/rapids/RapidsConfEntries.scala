@@ -217,12 +217,14 @@ private[rapids] trait RapidsConfEntries extends RapidsConfSqlEntries {
     .doc("RAPIDS Shuffle Manager mode. " +
       "\"MULTITHREADED\": shuffle file writes and reads are parallelized using a thread pool. " +
       "\"UCX\": (requires UCX installation) uses accelerated transports for " +
-      "transferring shuffle blocks. " +
-      "\"CACHE_ONLY\": use when running a single executor, for short-circuit cached " +
-      "shuffle (for testing purposes).")
+      "transferring shuffle blocks. On a local[N] master, UCX mode starts no transport and " +
+      "needs no UCX installation.")
     .startupOnly()
     .stringConf
-    .checkValues(Set("UCX", "CACHE_ONLY", "MULTITHREADED"))
+    .checkValue(_ != "CACHE_ONLY", "The CACHE_ONLY value of spark.cudf.shuffle.mode was " +
+      "removed. On a local[N] master, use UCX instead: it keeps shuffle data in GPU memory as " +
+      "CACHE_ONLY did, and needs no UCX installation there.")
+    .checkValues(Set("UCX", "MULTITHREADED"))
     .createWithDefault("MULTITHREADED")
 
   val MULTITHREADED_SHUFFLE_SKIP_MERGE = conf("spark.cudf.shuffle.multithreaded.skipMerge")
@@ -323,7 +325,7 @@ private[rapids] trait RapidsConfEntries extends RapidsConfSqlEntries {
       "and the driver clears its map outputs and keeps the shuffle registered. It takes " +
       "effect only when spark.cudf.shuffle.mode is UCX, the RAPIDS Shuffle Manager is " +
       "configured and spark.cudf.sql.mode is executeOnGPU, and never on Databricks. Any " +
-      "other setup, CACHE_ONLY mode included, logs one warning and reclaims nothing. Enable " +
+      "other setup logs one warning and reclaims nothing. Enable " +
       "it only when queries run one at a time, share no DataFrame and return no results " +
       "through toLocalIterator, as in a power test that runs independent queries one after " +
       "another. A shuffle waits for Spark's own cleanup, as it does when this is false, when " +

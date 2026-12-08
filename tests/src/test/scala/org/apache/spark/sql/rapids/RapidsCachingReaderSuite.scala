@@ -214,6 +214,20 @@ class RapidsCachingReaderSuite extends RmmSparkRetrySuiteBase with MockitoSugar 
     }
   }
 
+  test("a remote block whose location names no RAPIDS shuffle server fails as unexpected") {
+    // UCX is the one mode whose shuffles this reader reads
+    val ucx = new RapidsConf(Map(RapidsConf.SHUFFLE_MANAGER_MODE.key -> "UCX"))
+    val remote = BlockManagerId("2", "host-2", 1234)
+    val blocks: collection.Seq[(BlockId, Long, Int)] = Seq((block, 100L, mapIndex))
+    val e = intercept[IllegalArgumentException] {
+      new RapidsCachingReader[Int, ColumnarBatch](ucx, localId, Iterator((remote, blocks)),
+        TaskContext.empty(), mock[ShuffleReadMetricsReporter], None, new ShuffleBufferCatalog(),
+        sparkTypes).read()
+    }
+    assert(e.getMessage.contains(s"non-rapids enabled blocks from $remote"), e.getMessage)
+    assert(e.getMessage.endsWith("This is unexpected behavior!"), e.getMessage)
+  }
+
   test("a NoSuchElementException from the catalog's iterator surfaces unchanged") {
     val error = new NoSuchElementException("not a lookup of removed output")
     // the call that opens the block, then the iterator it returns

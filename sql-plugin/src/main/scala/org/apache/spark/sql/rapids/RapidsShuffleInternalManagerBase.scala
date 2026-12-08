@@ -86,7 +86,7 @@ abstract class GpuShuffleBlockResolverBase(
           case None =>
         }
 
-        // Check UCX/CACHE_ONLY catalog
+        // Check UCX catalog
         if (catalog != null && catalog.hasActiveShuffle(sbid.shuffleId)) {
           throw new IllegalStateException(s"The block $blockId is being managed by the catalog")
         }
@@ -102,7 +102,7 @@ abstract class GpuShuffleBlockResolverBase(
           case _ =>
         }
 
-        // Check UCX/CACHE_ONLY catalog
+        // Check UCX catalog
         if (catalog != null && catalog.hasActiveShuffle(sbbid.shuffleId)) {
           throw new IllegalStateException(s"The block $blockId is being managed by the catalog")
         }
@@ -1893,20 +1893,24 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
 
   private[this] val transportEnabledMessage =
     if (!rapidsConf.isUCXShuffleManagerMode) {
-      if (rapidsConf.isCacheOnlyShuffleManagerMode) {
-        "Transport disabled (local cached blocks only)"
-      } else {
-        val numWriteThreads = rapidsConf.shuffleMultiThreadedWriterThreads
-        val numReadThreads = rapidsConf.shuffleMultiThreadedReaderThreads
-        s"Multi-threaded shuffle mode " +
-          s"(write threads=$numWriteThreads, read threads=$numReadThreads)"
-      }
+      val numWriteThreads = rapidsConf.shuffleMultiThreadedWriterThreads
+      val numReadThreads = rapidsConf.shuffleMultiThreadedReaderThreads
+      s"Multi-threaded shuffle mode " +
+        s"(write threads=$numWriteThreads, read threads=$numReadThreads)"
+    } else if (isDriver && Utils.isLocalMaster(conf)) {
+      // a local master's tasks run in the driver, which builds no transport
+      "Transport not started (a local master reads every block locally)"
     } else {
-      s"Transport enabled (remote fetches will use ${rapidsConf.shuffleTransportClassName}"
+      s"Transport enabled (remote fetches will use ${rapidsConf.shuffleTransportClassName})"
     }
 
-  logWarning(s"Rapids Shuffle Plugin enabled. ${transportEnabledMessage}. To disable the " +
-    s"RAPIDS Shuffle Manager set `${RapidsConf.SHUFFLE_MANAGER_ENABLED}` to false")
+  if (rapidsConf.shuffleManagerEnabled) {
+    logWarning(s"Rapids Shuffle Plugin enabled. ${transportEnabledMessage}. To disable the " +
+      s"RAPIDS Shuffle Manager set `${RapidsConf.SHUFFLE_MANAGER_ENABLED}` to false")
+  } else {
+    logWarning(s"Rapids Shuffle Plugin disabled: `${RapidsConf.SHUFFLE_MANAGER_ENABLED}` is " +
+      "false, so shuffles use Spark's sort shuffle unless a session sets it to true")
+  }
 
   //Many of these values like blockManager are not initialized when the constructor is called,
   // so they all need to be lazy values that are executed when things are first called
@@ -2009,7 +2013,7 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
   }
 
   private[this] lazy val server: Option[RapidsShuffleServer] = {
-    if (rapidsConf.isGPUShuffle && !isDriver) {
+    if (rapidsConf.isUCXShuffleManagerMode && !isDriver) {
       val catalog = getCatalogOrThrow
       val requestHandler = new CatalogShuffleRequestHandler(catalog)
       val server = transport.get.makeServer(requestHandler)
