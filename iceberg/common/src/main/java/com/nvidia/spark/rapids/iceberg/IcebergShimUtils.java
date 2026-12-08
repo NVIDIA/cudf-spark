@@ -113,10 +113,11 @@ public interface IcebergShimUtils {
             GpuParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
             Expression filter, boolean caseSensitive,
             scala.collection.immutable.Map<String, GpuMetric> metrics,
-            BiConsumer<String, Long> recordTimeMetric) {
+            BiConsumer<String, Long> recordTimeMetric,
+            int dictHeaderReadBytes, int dictMaxInitialReadBytes) {
         return ParquetReadUtils.rowGroupFilter(
                 reader, requiredSchema, fileSchema, filter, caseSensitive, metrics,
-                recordTimeMetric);
+                recordTimeMetric, dictHeaderReadBytes, dictMaxInitialReadBytes);
     }
 
     /** Iceberg 1.6 does not expose bloom lengths; read the header to find the body size. */
