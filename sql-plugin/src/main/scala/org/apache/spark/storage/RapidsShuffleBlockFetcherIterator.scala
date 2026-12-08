@@ -1661,7 +1661,7 @@ object RapidsShuffleBlockFetcherIterator {
       serializerManager: SerializerManager,
       readMetrics: ShuffleReadMetricsReporter,
       fetchContinuousBlocksInBatch: Boolean,
-      deferCodec: Boolean = true): RapidsShuffleBlockFetcherIterator = {
+      deferCodec: Boolean): RapidsShuffleBlockFetcherIterator = {
     new RapidsShuffleBlockFetcherIterator(
       context,
       blockManager.blockStoreClient,

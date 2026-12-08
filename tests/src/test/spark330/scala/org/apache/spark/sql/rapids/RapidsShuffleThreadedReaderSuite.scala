@@ -22,13 +22,13 @@ package org.apache.spark.sql.rapids
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, FilterInputStream, InputStream, IOException}
 import java.nio.ByteBuffer
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import ai.rapids.cudf.{HostColumnVector, HostMemoryBuffer}
 import ai.rapids.cudf.JCudfSerialization.SerializedTableHeader
-import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuColumnVector, GpuMetric,
+import com.nvidia.spark.rapids.{BaseSerializedTableIterator, GpuColumnarBatchSerializer, GpuColumnVector, GpuMetric,
   LocalGpuMetric, NoopMetric, RapidsConf, RapidsHostColumnVector, SlicedSerializedColumnVector,
-  SparkSessionHolder}
+  SparkSessionHolder, TestUtils}
 import com.nvidia.spark.rapids.Arm.withResource
 import org.mockito.ArgumentMatchers.{any, eq => meq}
 import org.mockito.Mockito.{doAnswer, mock, spy, when}
@@ -40,9 +40,11 @@ import org.scalatest.time.{Seconds, Span}
 import org.apache.spark._
 import org.apache.spark.internal.config
 import org.apache.spark.network.buffer.{ManagedBuffer, NioManagedBuffer}
-import org.apache.spark.serializer.{SerializerInstance, SerializerManager}
+import org.apache.spark.serializer.{DeserializationStream, SerializerInstance, SerializerManager}
 import org.apache.spark.shuffle.FetchFailedException
+import org.apache.spark.sql.{Dataset, SparkSession}
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase
 import org.apache.spark.sql.rapids.shims.RapidsShuffleThreadedReader
 import org.apache.spark.sql.types.IntegerType
@@ -113,11 +115,13 @@ class RapidsShuffleThreadedReaderSuite
       verifyUnopenedBlocks: Boolean = false,
       cleanupReadFailure: Boolean = false,
       corruptResumedBlock: Boolean = false,
-      noBatchFrame: Boolean = false,
+      emptyFrameMapIds: Set[Int] = Set.empty,
+      verifyLatePublication: Boolean = false,
       codecOpenFailure: Boolean = false,
       codecOpenRecovers: Boolean = false,
       detectCorrupt: Boolean = true,
       checksumEnabled: Boolean = false): Unit = {
+    val noBatchFrame = emptyFrameMapIds.nonEmpty
     // SparkSessionHolder applies SQL settings, while the fetcher reads SparkEnv.conf.
     SparkSessionHolder.withSparkSession(new SparkConf(false), _ => {
       val conf = SparkEnv.get.conf
@@ -142,17 +146,59 @@ class RapidsShuffleThreadedReaderSuite
         val keyValuePairsPerMap = if (forceInitialAdmissionFailure) 1 else 10
         val streamsScheduled = new CountDownLatch(
           if (verifyUnboundedSubmission || verifyUnopenedBlocks) numMaps else 0)
+        val batchDecoded = new CountDownLatch(1)
+        val allowPublication = new CountDownLatch(1)
+        val heldBatch = new AtomicBoolean(false)
+        val lateBatchCloses = new AtomicInteger()
         val serializer = new GpuColumnarBatchSerializer(Map.empty.withDefaultValue(NoopMetric),
           Array.empty, RapidsConf.ShuffleKudoMode.CPU, false, false) {
           override def newInstance(): SerializerInstance = {
             val instance = super.newInstance()
-            if (verifyUnboundedSubmission || verifyUnopenedBlocks) {
+            if (verifyUnboundedSubmission || verifyUnopenedBlocks || verifyLatePublication) {
               val observed = spy(instance)
               doAnswer(new org.mockito.stubbing.Answer[AnyRef] {
                 override def answer(inv: org.mockito.invocation.InvocationOnMock): AnyRef = {
-                  val stream = inv.callRealMethod()
+                  val stream = inv.callRealMethod().asInstanceOf[DeserializationStream]
                   streamsScheduled.countDown()
-                  stream
+                  if (verifyLatePublication) {
+                    val batches = spy(stream.asKeyValueIterator
+                      .asInstanceOf[BaseSerializedTableIterator])
+                    doAnswer(new org.mockito.stubbing.Answer[AnyRef] {
+                      override def answer(next: org.mockito.invocation.InvocationOnMock): AnyRef = {
+                        val batch = next.callRealMethod().asInstanceOf[(Int, ColumnarBatch)]
+                        if (heldBatch.compareAndSet(false, true)) {
+                          // Cache the next header before cancellation closes the input stream.
+                          batches.peekNextBatchSize()
+                          val observedBatch = spy(batch._2)
+                          doAnswer(new org.mockito.stubbing.Answer[AnyRef] {
+                            override def answer(close: org.mockito.invocation.InvocationOnMock)
+                                : AnyRef = {
+                              lateBatchCloses.incrementAndGet()
+                              close.callRealMethod()
+                            }
+                          }).when(observedBatch).close()
+                          batchDecoded.countDown()
+                          // Model a decode that finishes despite Future.cancel(true).
+                          var released = false
+                          while (!released) {
+                            try {
+                              assert(allowPublication.await(30, TimeUnit.SECONDS))
+                              released = true
+                            } catch {
+                              case _: InterruptedException =>
+                            }
+                          }
+                          (batch._1, observedBatch)
+                        } else batch
+                      }
+                    }).when(batches).next()
+                    val observedStream = spy(stream)
+                    doAnswer(new org.mockito.stubbing.Answer[AnyRef] {
+                      override def answer(inv: org.mockito.invocation.InvocationOnMock)
+                          : AnyRef = batches
+                    }).when(observedStream).asKeyValueIterator
+                    observedStream
+                  } else stream
                 }
               }).when(observed).deserializeStream(any(classOf[InputStream]))
               observed
@@ -237,7 +283,7 @@ class RapidsShuffleThreadedReaderSuite
         val fetchedStreams = new AtomicInteger()
         val buffers = (0 until numMaps).map { mapId =>
           // Create a ManagedBuffer with the shuffle data.
-          val bytes = if (noBatchFrame) {
+          val bytes = if (emptyFrameMapIds.contains(mapId)) {
             // Closing an unwritten ZstdOutputStream emits no frame in older zstd-jni versions.
             val compressed = com.github.luben.zstd.Zstd.compress(Array.empty[Byte])
             assert(compressed.nonEmpty, "Fetcher must receive a nonempty block")
@@ -246,6 +292,8 @@ class RapidsShuffleThreadedReaderSuite
               assert(in.read() == -1, "Frame must decompress to zero bytes")
             }
             compressed
+          } else if (noBatchFrame) {
+            com.github.luben.zstd.Zstd.compress(byteOutputStream.toByteArray)
           } else {
             byteOutputStream.toByteArray
           }
@@ -391,6 +439,9 @@ class RapidsShuffleThreadedReaderSuite
               codecsOpened.incrementAndGet()
               new FilterInputStream(stream) {}
             } else if (noBatchFrame) {
+              if (verifyLatePublication && blockId == ShuffleBlockId(shuffleId, 0, reduceId)) {
+                assert(batchDecoded.await(30, TimeUnit.SECONDS))
+              }
               new com.github.luben.zstd.ZstdInputStream(stream)
             } else if (cleanupReadFailure) {
               if (blockId == ShuffleBlockId(shuffleId, 1, reduceId)) {
@@ -476,9 +527,11 @@ class RapidsShuffleThreadedReaderSuite
           try {
             failAfter(Span(10, Seconds)) {
               val error = intercept[IllegalStateException] {
-                shuffleReader.read().next()
+                shuffleReader.read().foreach { entry =>
+                  entry.asInstanceOf[Product2[Any, Any]]._2.asInstanceOf[ColumnarBatch].close()
+                }
               }
-              assert(error.getMessage.contains("contains no batch"))
+              assert(error.getMessage.contains("is not empty but holds no batch"))
               assert(error.getMessage.contains(s"shuffle_${shuffleId}_"))
             }(ThreadSignaler)
           } finally {
@@ -486,7 +539,26 @@ class RapidsShuffleThreadedReaderSuite
               taskContext.markTaskCompleted(None)
             } catch {
               case completion: TaskCompletionListenerException =>
-                assert(completion.getMessage.contains("contains no batch"))
+                assert(completion.getMessage.contains("is not empty but holds no batch"))
+            } finally {
+              allowPublication.countDown()
+            }
+          }
+          if (verifyLatePublication) {
+            val entered = new CountDownLatch(numReaderThreads)
+            val release = new CountDownLatch(1)
+            val barriers = (0 until numReaderThreads).map { _ =>
+              RapidsShuffleInternalManagerBase.queueReadTask(() => {
+                entered.countDown()
+                assert(release.await(30, TimeUnit.SECONDS))
+              })
+            }
+            try {
+              assert(entered.await(30, TimeUnit.SECONDS))
+              assert(lateBatchCloses.get() == 1, "Late batch must be closed exactly once")
+            } finally {
+              release.countDown()
+              barriers.foreach(_.get(30, TimeUnit.SECONDS))
             }
           }
         } else if (cleanupReadFailure) {
@@ -631,10 +703,6 @@ class RapidsShuffleThreadedReaderSuite
     })
   }
 
-  test("nonempty compressed block without a batch fails instead of hanging") {
-    runShuffleRead(numReaderThreads = 2, noBatchFrame = true)
-  }
-
   test("resumed block corruption registers the task fetch failure") {
     failAfter(Span(60, Seconds)) {
       runShuffleRead(numReaderThreads = 2, maxBytesInFlight = 1,
@@ -727,6 +795,57 @@ class RapidsShuffleThreadedReaderSuite
 
     test(s"read() releases resources on error - numThreads=$numReaderThreads") {
       runShuffleRead(numReaderThreads, injectError = true)
+    }
+
+    test(s"read() fails on blocks that hold no batch - numThreads=$numReaderThreads") {
+      runShuffleRead(numReaderThreads, emptyFrameMapIds = (0 until 6).toSet)
+    }
+
+    test(s"read() fails on one block that holds no batch among blocks with batches - " +
+        s"numThreads=$numReaderThreads") {
+      runShuffleRead(numReaderThreads, emptyFrameMapIds = Set(0),
+        verifyLatePublication = numReaderThreads > 1)
+    }
+  }
+
+  // Spark's writer can leave an encrypted empty partition as a 16-byte block. Keep
+  // these shuffles on Spark's reader, rather than rejecting a legitimate empty partition.
+  Seq[(String, Seq[(String, String)], SparkSession => Dataset[_])](
+    ("beside blocks with batches",
+      Seq(config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD.key -> "50",
+        RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "400000"),
+      spark => {
+        val df = spark.range(0, 400000, 1, 2).filter(col("id") < 200100).repartition(400)
+        val ids = df.collect().map(_.longValue)
+        assertResult(200100)(ids.length)
+        assertResult(200100L * 200099L / 2)(ids.sum)
+        df
+      }),
+    ("in every block of a reducer",
+      Seq(config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD.key -> "1"),
+      spark => {
+        val df = spark.range(0, 200000, 1, 4).repartition(400, col("id") % 3)
+        assertResult(200000L)(df.count())
+        df
+      })
+  ).foreach { case (blocks, settings, query) =>
+    test(s"a shuffle that Spark's writer wrote reads empty partitions $blocks") {
+      val conf = new SparkConf()
+        .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
+        .set(RapidsConf.SHUFFLE_MANAGER_MODE.key,
+          RapidsConf.RapidsShuffleManagerMode.MULTITHREADED.toString)
+        .set(RapidsConf.SHUFFLE_MULTITHREADED_WRITER_THREADS.key, "0")
+        .set(RapidsConf.SHUFFLE_MULTITHREADED_READER_THREADS.key, "2")
+        .set(config.IO_ENCRYPTION_ENABLED.key, "true")
+        .set("spark.sql.adaptive.enabled", "false")
+        .setAll(settings)
+      TestUtils.withGpuSparkSession(conf) { spark =>
+        assert(GpuShuffleEnv.isRapidsShuffleAvailable(new RapidsConf(spark.sparkContext.getConf)))
+        failAfter(Span(120, Seconds)) {
+          val plan = query(spark).queryExecution.executedPlan
+          assert(plan.find(_.isInstanceOf[GpuShuffleExchangeExecBase]).isDefined, plan)
+        }(ThreadSignaler)
+      }
     }
   }
 

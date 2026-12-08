@@ -1326,12 +1326,26 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       serializer: GpuColumnarBatchSerializer)
     extends Iterator[(Any, Any)] {
     private val queued = new LinkedBlockingQueue[(Any, Any)]
+    private val outputQueueClosed = new AtomicBoolean(false)
     private val futures = new mutable.Queue[Future[Option[BlockState]]]()
     private val serializerInstance = serializer.newInstance()
     private val limiter = new BytesInFlightLimiter(maxBytesInFlight)
     // Include admission failures still held by futures, not just those collected by the task.
     // Already-submitted workers must stop opening codecs as soon as one block cannot fit.
     private val pendingAdmissionFailures = new AtomicInteger()
+
+    // Only the threaded writer's blocks reach this reader, as getReaderImpl makes sure.
+    // A codec frame without a batch means the writer silently dropped that batch's rows.
+    private def requireBatch(blockId: BlockId, batches: Iterator[_]): Unit = {
+      if (!batches.hasNext) {
+        throw new IllegalStateException(s"Shuffle block $blockId is not empty but holds no " +
+          "batch. Its map task wrote nothing for a batch, so that batch's rows are lost")
+      }
+    }
+
+    private def closeBatch(batch: (Any, Any)): Unit = batch match {
+      case (_, cb: ColumnarBatch) => cb.close()
+    }
     private val fallbackIter: Iterator[(Any, Any)] with AutoCloseable =
       if (numReaderThreads == 1) {
         // this is the non-optimized case, where we add metrics to capture the blocked
@@ -1354,11 +1368,12 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             var readBlockedTime = 0L
             if (currentIter == null || !currentIter.hasNext) {
               val readBlockedStart = System.nanoTime()
-              val (_, stream) = fetcherIterator.next()
+              val (blockId, stream) = fetcherIterator.next()
               readBlockedTime = System.nanoTime() - readBlockedStart
               // this is stored only to call close on it
               currentStream = stream
               currentIter = serializerInstance.deserializeStream(stream).asKeyValueIterator
+              requireBatch(blockId, currentIter)
             }
             val res = currentIter.next()
             val fetchTime = System.nanoTime() - fetchTimeStart
@@ -1374,8 +1389,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     // Register a completion handler to close any queued cbs,
     // pending iterators, or futures
     onTaskCompletion(context) {
-      // Cancel/join futures first so that no deserializeTask thread can call
-      // queued.offer() after we drain the queue below.
+      // Cancellation can mark a future done before its worker exits. A worker publishing
+      // after this point must remove and close its own batch if cleanup has not taken it.
+      outputQueueClosed.set(true)
       val futuresAndCancellations = futures.map { f =>
         val didCancel = try { f.cancel(true) } catch { case _: Exception => false }
         (f, didCancel)
@@ -1405,12 +1421,11 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         }
       futures.clear()
 
-      // All futures are now done or cancelled — no more queued.offer() calls can arrive.
-      // Safe to drain queued and pendingIts without a race.
-      queued.forEach {
-        case (_, cb:ColumnarBatch) => cb.close()
+      var batch = queued.poll()
+      while (batch != null) {
+        closeBatch(batch)
+        batch = queued.poll()
       }
-      queued.clear()
 
       // close any materialized BlockState objects that are holding onto netty buffers or
       // file descriptors
@@ -1460,11 +1475,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       private def readNextBatchSize(): Long = {
         var success = false
         try {
-          // Spark fetches only nonempty blocks, each of which must contain a batch.
-          // An absent first header is invalid; a present zero-size batch is valid.
-          val res = batchIter.peekNextBatchSize().getOrElse {
-            throw new IllegalStateException(s"Shuffle block $blockId contains no batch")
-          }
+          requireBatch(blockId, batchIter)
+          val res = batchIter.peekNextBatchSize().get
           success = true
           res
         } finally {
@@ -1633,7 +1645,10 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
 
     private def initializeTask(blockState: BlockState): Unit = {
       futures += RapidsShuffleInternalManagerBase.queueReadTask(() => {
-        if (pendingAdmissionFailures.get() > 0) {
+        if (outputQueueClosed.get()) {
+          blockState.close()
+          None
+        } else if (pendingAdmissionFailures.get() > 0) {
           // Keep the codec unopened; initialized blocks have first claim on available quota.
           Some(blockState)
         } else {
@@ -1659,9 +1674,13 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       try {
         var currentBatchSize = blockState.getNextBatchSize
         var didFit = true
-        while (blockState.hasNext && didFit) {
+        while (!outputQueueClosed.get() && blockState.hasNext && didFit) {
           val batch = blockState.next()
           queued.offer(batch)
+          // poll/remove transfer ownership atomically: exactly one side closes a late batch.
+          if (outputQueueClosed.get() && queued.remove(batch)) {
+            closeBatch(batch)
+          }
           // peek at the next batch
           currentBatchSize = blockState.getNextBatchSize
           limiterAcquireCount.foreach(_ += 1)
@@ -1686,7 +1705,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         // Close blockState (Netty buffer) immediately if:
         // - failed (success = false), or
         // - all batches processed (success = true and returned None)
-        if (!success || !blockState.hasNext) {
+        if (!success || outputQueueClosed.get() || !blockState.hasNext) {
           blockState.close()
         }
       }
@@ -2260,8 +2279,11 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
         //   would need to be made to deal with missing metrics, for example, for a regular
         //   Exchange node.
         baseHandle.dependency match {
+          // Spark's writer can leave encrypted empty partitions as nonempty blocks without
+          // a batch. Spark's reader accepts those; the threaded writer must always emit a batch.
           case gpuDep: GpuShuffleDependency[K, C, C]
-              if gpuDep.useMultiThreadedShuffle && !gpuDep.checksumFallback =>
+              if gpuDep.useMultiThreadedShuffle && !gpuDep.checksumFallback &&
+                rapidsConf.shuffleMultiThreadedWriterThreads > 0 =>
             // We want to use batch fetch in the non-push shuffle case. Spark
             // checks for a config to see if batch fetch is enabled (this check), and
             // it also checks when getting (potentially merged) map status from
