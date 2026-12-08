@@ -790,6 +790,18 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .booleanConf
     .createWithDefault(false)
 
+  val PROTOBUF_REPAIR_INVALID_UTF8 = conf("spark.cudf.sql.protobuf.repairInvalidUtf8")
+    .doc("When set to true, GPU from_protobuf replaces invalid UTF-8 byte sequences in " +
+      "protobuf string fields with the Unicode replacement character (U+FFFD), matching " +
+      "Java Protobuf / Spark CPU semantics. When set to false, raw bytes in protobuf string " +
+      "fields are preserved verbatim without UTF-8 validation or repair, which is useful for " +
+      "legacy proto2 string fields containing non-UTF-8 encodings (such as GBK) that are " +
+      "decoded downstream. Note that setting this to false intentionally diverges from Spark " +
+      "CPU from_protobuf behavior on invalid UTF-8 inputs.")
+    .sinceVersion(ConfVersionInfo.UNRELEASED_VERSION)
+    .booleanConf
+    .createWithDefault(true)
+
   val TEST_ORC_STRIPE_SIZE_ROWS = conf("spark.cudf.sql.test.orc.write.stripeSizeRows")
     .doc("Only to be used in tests. When set to a valid value(no less than 512, as specified " +
       "in cudf), the ORC writer will use this value as the maximum number of rows per stripe. " +
