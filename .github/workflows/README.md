@@ -30,5 +30,6 @@ applies, the GPU run does not request a Databricks batch.
 ## Shared dependency caches
 
 [Cache preparation](cache.yml) warms Maven dependencies and standalone IT Spark
-archives on relevant pushes to `main` and release branches. A daily check on
+archives on relevant pushes to `main` and release branches. Release warm-ups
+publish from `main` so copied GPU CI branches can restore them. A daily check on
 `main` also picks up upstream SNAPSHOTs. Databricks builds and tests use the workspace cache.
