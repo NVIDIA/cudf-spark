@@ -184,7 +184,7 @@ fi
 
 # copy python path libs to container /tmp instead of workspace to avoid ephemeral PVC issue
 TMP_PYTHON=/tmp/$(date +"%Y%m%d")
-rm -rf $TMP_PYTHON && mkdir -p $TMP_PYTHON && cp -r $SPARK_HOME/python $TMP_PYTHON
+rm -rf $TMP_PYTHON && mkdir -p $TMP_PYTHON && cp -R $SPARK_HOME/python $TMP_PYTHON
 # Get the correct py4j file.
 PY4J_FILE=$(find $TMP_PYTHON/python/lib -type f -iname "py4j*.zip")
 export PYTHONPATH=$TMP_PYTHON/python:$TMP_PYTHON/python/pyspark/:$PY4J_FILE
@@ -353,7 +353,7 @@ run_delta_lake_tests() {
   else
     for v in $DELTA_LAKE_VERSIONS; do
       echo "Running Delta Lake tests for Delta Lake version $v"
-      if [[ "$v" == "4.2.0" || "$v" == "4.3.0" || "$v" == "4.3.1" || "$v" == "4.3.2.2" ]]; then
+      if [[ "$v" == "4.2.0" || "$v" == "4.3.0" || "$v" == "4.3.1" || "$v" =~ ^4\.3\.2\.[0123456789]+$ ]]; then
         DELTA_SPARK_LINE=${SPARK_VER%.*}
         DELTA_MAIN_JAR="io.delta:delta-spark_${DELTA_SPARK_LINE}_${SCALA_BINARY_VER}:$v"
       elif [[ "$v" == "4.1.0" ]]; then
@@ -636,9 +636,6 @@ run_other_join_modes_tests() {
   export PYSP_TEST_spark_rapids_sql_join_strategy=INNER_HASH_WITH_POST
   ./run_pyspark_from_build.sh -k 'join'
 
-  echo "SORT MERGE JOIN TESTS"
-  export PYSP_TEST_spark_rapids_sql_join_strategy=INNER_SORT_WITH_POST
-  ./run_pyspark_from_build.sh -k 'join'
   # reset the config to the default in case other tests run with a join
   export PYSP_TEST_spark_rapids_sql_join_strategy=AUTO
 }

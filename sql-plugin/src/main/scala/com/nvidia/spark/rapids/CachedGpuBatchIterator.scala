@@ -85,12 +85,13 @@ object CachedGpuBatchIterator {
             firstTable.close()
             ret
           } else {
-            val pending = mutable.Queue.empty[SpillableColumnarBatch]
-            pending += makeSpillableAndClose(firstTable, dataTypes)
-            producer.foreach { t =>
-              pending += makeSpillableAndClose(t, dataTypes)
+            closeOnExcept(mutable.Queue.empty[SpillableColumnarBatch]) { pending =>
+              pending += makeSpillableAndClose(firstTable, dataTypes)
+              producer.foreach { t =>
+                pending += makeSpillableAndClose(t, dataTypes)
+              }
+              new CachedGpuBatchIterator(pending)
             }
-            new CachedGpuBatchIterator(pending)
           }
         }
       } else {

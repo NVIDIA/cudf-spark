@@ -410,10 +410,10 @@ private[rapids] object GpuCollectionExpressionOverrides {
           "cast(acc as narrower_int) + x when x matches the accumulator type. Fallbacks to CPU: " +
           "SUM/PRODUCT on decimal (all modes), integer types in ANSI mode, and try_* operations " +
           "(cuDF segmented reductions wrap on overflow); SUM/PRODUCT on float/double when " +
-          "spark.rapids.sql.variableFloatAgg.enabled is false (parallel reduction order differs " +
+          "spark.cudf.sql.variableFloatAgg.enabled is false (parallel reduction order differs " +
           "from Spark); MAX/MIN on float/double (cuDF absorbs NaN instead of propagating it); " +
           "ALL/ANY with nullable elements or nullable g(x) (3VL short-circuiting differs); and " +
-          "other shapes or non-identity finish lambdas (see spark.rapids.sql.explain).",
+          "other shapes or non-identity finish lambdas (see spark.cudf.sql.explain).",
       ExprChecks.projectOnly(
         TypeSig.commonCudfTypes + TypeSig.DECIMAL_128,
         TypeSig.all,

@@ -40,6 +40,7 @@ import org.apache.spark.sql.execution.datasources.v2.FileScan
 import org.apache.spark.sql.execution.rapids.shims.FilePartitionShims
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.LongAccumulator
 
@@ -551,9 +552,12 @@ object ScanSplitHeuristic extends Logging {
 /** Learned split sizing and per-split observation for a GPU DSv2 file scan. */
 trait HistorySizedFileScan extends FileScan with ScanWithMetrics {
 
+  /** The filters this scan's reader gets; empty for a reader that takes none. */
+  def pushedFilters: Array[Filter]
+
   @transient private lazy val historyKey: Option[PlanKey] = ScanSplitHeuristic.historyKey(
-    PlanKey.forFileScan(None, fileIndex.rootPaths, readDataSchema, partitionFilters,
-      dataFilters))
+    PlanKey.forFileScan(None, fileIndex.rootPaths, readDataSchema,
+      PlanKey.fileIndexFilters(fileIndex, partitionFilters, dataFilters), pushedFilters))
 
   /** Decoded bytes and splits read; None while history is off. */
   @transient private lazy val splitReads: Option[SplitTotals] =
