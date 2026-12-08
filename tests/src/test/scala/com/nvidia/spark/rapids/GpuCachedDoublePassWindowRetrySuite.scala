@@ -244,5 +244,22 @@ class GpuCachedDoublePassWindowRetrySuite extends RmmSparkRetrySuiteBase {
         }
       }
     }
+
+    // The only (= last) first-pass batch is split, so its pending pieces must be drained before
+    // the end of the input is handled.
+    test(s"split of the only first-pass batch must keep every $name row") {
+      withInput(c1) { input =>
+        val it = newIter(input, GpuCount(Seq(valRef)), partitioned)
+        try {
+          assert(it.hasNext)
+          inject(0)
+          val expectedOne = if (partitioned) Seq(1L, 3L, 3L, 3L) else Seq.fill(4)(4L)
+          assertResult(expectedOne)(drain(it))
+          assertSplit()
+        } finally {
+          it.close()
+        }
+      }
+    }
   }
 }

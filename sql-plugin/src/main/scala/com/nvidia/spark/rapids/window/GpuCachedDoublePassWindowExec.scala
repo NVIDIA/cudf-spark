@@ -83,7 +83,8 @@ class GpuCachedDoublePassWindowIterator(
   // firstPassIter returns tuples where the first element is the result of calling
   // computeBasicWindow on a batch, and the second element is a projection of boundPartitionSpec
   // against the batch
-  // Both are closed on close() so that pending split pieces are released on early termination.
+  // close() closes both, as withRetry asks when pending attempts are abandoned. close() only
+  // runs at task completion, when each retry iterator also frees its own pending pieces.
   private var firstPassIter
       : Option[Iterator[(Array[cudf.ColumnVector], ColumnarBatch)] with AutoCloseable] = None
   private var postProcessedIter: Option[Iterator[ColumnarBatch] with AutoCloseable] = None
