@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import glob
 import json
+import os
+import re
+
+import pyarrow.parquet as pq
 import pytest
 
 from asserts import assert_gpu_and_cpu_writes_are_equal_collect, assert_gpu_fallback_write, \
@@ -21,10 +26,6 @@ from asserts import assert_gpu_and_cpu_writes_are_equal_collect, assert_gpu_fall
 from data_gen import *
 from delta_lake_utils import *
 from marks import *
-import os
-import glob
-import re
-import pyarrow.parquet as pq
 from spark_session import is_before_spark_320, is_databricks_runtime, supports_delta_lake_deletion_vectors, \
     with_cpu_session, with_gpu_session, is_before_spark_353, is_spark_353_or_later, \
     is_databricks173_or_later, supports_delta_lake_row_tracking
@@ -556,11 +557,12 @@ def test_delta_deletion_vector_read(spark_tmp_path, reader_type, condition):
               "spark.sql.adaptive.enabled": "false"})
 
 # Delta names DV files `<prefix>deletion_vector_<id>.bin`, as in its own
-# DeletionVectorDescriptor. The prefix is empty unless Spark testing mode is on, as in the
-# nightly (SPARK_TESTING_ENABLED=1), where it is "test%dv%prefix-". Names starting with "_" are
-# not DV files: DvWriterThreadRecordingFileSystem's markers embed a DV file name after "_dv_writer_".
-# Keep in sync with DvWriterThreadRecordingFileSystem.DV_FILE_NAME.
-DV_FILE_NAME = re.compile(r"(?!_).*deletion_vector_[^.]+\.bin")
+# DeletionVectorDescriptor. The prefix is Delta's testOnly.dvFileNamePrefix conf, whose default is
+# "test%dv%prefix-" under Spark testing mode on Delta 3.3.x (as in the nightly,
+# SPARK_TESTING_ENABLED=1) and under the DELTA_TESTING env var on Delta 4.0+, and empty otherwise.
+# The recorder's markers, DvWriterThreadRecordingFileSystem.MARKER_PREFIX plus a DV file name, are
+# not DV files. Keep in sync with DvWriterThreadRecordingFileSystem.DV_FILE_NAME.
+DV_FILE_NAME = re.compile(r"(?!_dv_writer_).*deletion_vector_[^.]+\.bin")
 
 @allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
 @delta_lake

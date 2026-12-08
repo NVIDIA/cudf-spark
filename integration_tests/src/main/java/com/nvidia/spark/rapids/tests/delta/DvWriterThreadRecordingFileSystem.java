@@ -33,11 +33,13 @@ import org.apache.hadoop.util.Progressable;
  */
 public class DvWriterThreadRecordingFileSystem extends RawLocalFileSystem {
   public static final String MARKER_PREFIX = "_dv_writer_";
-  // Delta names DV files <prefix>deletion_vector_<id>.bin, where the prefix is empty
-  // unless Spark testing mode is on (spark.testing=true makes it "test%dv%prefix-"). The prefix
-  // cannot start with "_", which is how the markers, whose names contain a DV file name, are
-  // kept from matching.
-  public static final Pattern DV_FILE_NAME = Pattern.compile("(?!_).*deletion_vector_[^.]+\\.bin");
+  // Delta names DV files <prefix>deletion_vector_<id>.bin. The prefix is Delta's
+  // testOnly.dvFileNamePrefix conf, whose default is "test%dv%prefix-" under Spark testing mode on
+  // Delta 3.3.x and under the DELTA_TESTING env var on Delta 4.0+, and empty otherwise. The
+  // markers, whose names contain a DV file name, must not match, so any prefix but MARKER_PREFIX
+  // is accepted.
+  public static final Pattern DV_FILE_NAME = Pattern.compile(
+      "(?!" + Pattern.quote(MARKER_PREFIX) + ").*deletion_vector_[^.]+\\.bin");
 
   private void recordWriter(Path file) throws IOException {
     if (DV_FILE_NAME.matcher(file.getName()).matches()) {

@@ -303,9 +303,10 @@ class GpuDeletionVectorWriterSuite extends SparkQueryCompareTestSuite {
     (bitmap.serializeAsByteArray(RoaringBitmapArrayFormat.Portable), bitmap.cardinality)
   }
 
-  // Delta names DV files <prefix>deletion_vector_<id>.bin, with a non-empty prefix in Spark
-  // testing mode.
-  private val dvFileName = "(?!_).*deletion_vector_[^.]+\\.bin".r
+  // Delta names DV files <prefix>deletion_vector_<id>.bin. The prefix is Delta's
+  // testOnly.dvFileNamePrefix conf, whose default is "test%dv%prefix-" under the DELTA_TESTING env
+  // var on Delta 4.0+, and empty otherwise.
+  private val dvFileName = "(?!_dv_writer_).*deletion_vector_[^.]+\\.bin".r
 
   private def isDvFile(f: File): Boolean = dvFileName.pattern.matcher(f.getName).matches()
 
