@@ -1300,13 +1300,15 @@ private class RapidsBufferReleasingInputStream(
     private val checkedInOpt: Option[CheckedInputStream],
     private val retryCodecOpen: Option[() => Unit])
   extends InputStream {
-  private[this] var closed = false
+  private[this] val closed = new AtomicBoolean(false)
 
   override def read(): Int =
     tryOrFetchFailedException(delegate.read())
 
   override def close(): Unit = {
-    if (!closed) {
+    // Worker completion and task cleanup can race. Claim ownership before closing the delegate
+    // so only one caller releases the fetched buffer.
+    if (closed.compareAndSet(false, true)) {
       try {
         delegate.close()
         currentResult.buf.release()
@@ -1316,7 +1318,6 @@ private class RapidsBufferReleasingInputStream(
           RapidsShuffleBlockFetcherIterator.
               resetNettyOOMFlagIfPossible(iterator.maxReqSizeShuffleToMem)
         }
-        closed = true
       }
     }
   }
