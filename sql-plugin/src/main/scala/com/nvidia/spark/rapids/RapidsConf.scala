@@ -1076,6 +1076,30 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   lazy val shuffleKudoReadMode: ShuffleKudoMode.Value =
     ShuffleKudoMode.withName(get(SHUFFLE_KUDO_READ_MODE))
 
+  lazy val shuffleKudoCompressionCodec: String = get(SHUFFLE_KUDO_COMPRESSION_CODEC)
+
+  lazy val shuffleKudoColPackMinRows: Long = get(SHUFFLE_KUDO_COLPACK_MIN_ROWS)
+
+  lazy val shuffleKudoColPackMinBytes: Long = get(SHUFFLE_KUDO_COLPACK_MIN_BYTES)
+
+  lazy val shuffleKudoColPackEnabled: Boolean = {
+    if (shuffleKudoSerializerEnabled && shuffleKudoCompressionCodec == "colpack") {
+      if (shuffleKudoReadMode == ShuffleKudoMode.GPU) {
+        true
+      } else {
+        logWarning(s"${SHUFFLE_KUDO_COMPRESSION_CODEC.key}=colpack requires " +
+          s"${SHUFFLE_KUDO_READ_MODE.key}=GPU (currently $shuffleKudoReadMode); disabling ColPack.")
+        false
+      }
+    } else {
+      false
+    }
+  }
+
+  def effectiveShuffleKudoWriteMode: ShuffleKudoMode.Value = {
+    if (shuffleKudoColPackEnabled) ShuffleKudoMode.GPU else shuffleKudoWriteMode
+  }
+
   lazy val shuffleKudoMeasureBufferCopyEnabled: Boolean =
     get(SHUFFLE_KUDO_SERIALIZER_MEASURE_BUFFER_COPY_ENABLED)
 
@@ -1098,7 +1122,7 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   def isGPUShuffle: Boolean = isUCXShuffleManagerMode || isCacheOnlyShuffleManagerMode
 
   def shuffleKudoGpuSerializerEnabled: Boolean = shuffleKudoSerializerEnabled &&
-    shuffleKudoWriteMode == ShuffleKudoMode.GPU
+    effectiveShuffleKudoWriteMode == ShuffleKudoMode.GPU
 
   def shuffleKudoGpuSerializerReadEnabled: Boolean = shuffleKudoSerializerEnabled &&
     shuffleKudoReadMode == ShuffleKudoMode.GPU

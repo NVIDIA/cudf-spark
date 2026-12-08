@@ -369,7 +369,7 @@ private[rapids] trait RapidsConfEntries extends RapidsConfSqlEntries {
 
   val SHUFFLE_COMPRESSION_CODEC = conf("spark.cudf.shuffle.compression.codec")
     .doc("The GPU codec used to compress shuffle data when using RAPIDS shuffle. " +
-      "Supported codecs: zstd, lz4, copy, none")
+      "Supported codecs: zstd, lz4, colpack, copy, none")
     .internal()
     .startupOnly()
     .stringConf
@@ -474,6 +474,36 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
     .startupOnly()
     .stringConf
     .createWithDefault("GPU")
+
+  val SHUFFLE_KUDO_COMPRESSION_CODEC = conf("spark.rapids.shuffle.kudo.compression.codec")
+    .doc("Columnar GPU compression codec used with Kudo GPU shuffle serialization. " +
+      "Supported codecs: none, colpack. Requires " +
+      "spark.rapids.shuffle.kudo.serializer.enabled=true and " +
+      "spark.rapids.shuffle.kudo.serializer.read.mode=GPU; when set to colpack, GPU write " +
+      "mode is enabled automatically.")
+    .internal()
+    .startupOnly()
+    .stringConf
+    .transform(_.toLowerCase(java.util.Locale.ROOT))
+    .checkValues(Set("none", "colpack"))
+    .createWithDefault("none")
+
+  val SHUFFLE_KUDO_COLPACK_MIN_ROWS = conf("spark.rapids.shuffle.kudo.colpack.minRows")
+    .doc("Minimum number of rows in a shuffle batch required to apply ColPack GPU compression " +
+      "in Kudo shuffle mode. Smaller batches fall back to uncompressed Kudo GPU serialization.")
+    .internal()
+    .longConf
+    .checkValue(_ >= 0, "The minimum ColPack row count must be non-negative.")
+    .createWithDefault(4096L)
+
+  val SHUFFLE_KUDO_COLPACK_MIN_BYTES = conf("spark.rapids.shuffle.kudo.colpack.minBytes")
+    .doc("Minimum input device bytes in a shuffle batch required to apply ColPack GPU " +
+      "compression in Kudo shuffle mode. Smaller batches fall back to uncompressed Kudo GPU " +
+      "serialization.")
+    .internal()
+    .bytesConf(ByteUnit.BYTE)
+    .checkValue(_ >= 0, "The minimum ColPack byte size must be non-negative.")
+    .createWithDefault(131072L)
 
   val SHUFFLE_KUDO_SERIALIZER_MEASURE_BUFFER_COPY_ENABLED =
     conf("spark.cudf.shuffle.kudo.serializer.measure.buffer.copy.enabled")

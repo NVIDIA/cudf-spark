@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2023, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -61,6 +61,15 @@ case object GpuSinglePartitioning extends GpuExpression with ShimExpression
 
   override def usesKudoGPUSlicing: Boolean =
     new RapidsConf(SQLConf.get).shuffleKudoGpuSerializerEnabled
+
+  override def usesKudoColPack: Boolean =
+    new RapidsConf(SQLConf.get).shuffleKudoColPackEnabled
+
+  override def kudoColPackMinRows: Long =
+    new RapidsConf(SQLConf.get).shuffleKudoColPackMinRows
+
+  override def kudoColPackMinBytes: Long =
+    new RapidsConf(SQLConf.get).shuffleKudoColPackMinBytes
 
   override def nullable: Boolean = false
 
