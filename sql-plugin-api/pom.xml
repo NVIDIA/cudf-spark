@@ -55,7 +55,7 @@
                 <configuration>
                     <release conf.combine="override">8</release>
                     <target combine.self="override"/>
-                    <addJavacArgs conf.combine="override">-Xlint:all,-serial,-path,-try,-processing|-Werror</addJavacArgs>
+                    <addJavacArgs conf.combine="override">-Xlint:all,-serial,-path,-try,-processing,-options|-Werror</addJavacArgs>
                 </configuration>
             </plugin>
             <plugin>

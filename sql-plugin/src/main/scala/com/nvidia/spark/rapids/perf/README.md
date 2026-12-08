@@ -30,8 +30,22 @@ the history metrics API (`MetricStores.current()`) only; the driver plugin's
 - **Key**: three dimensions: `plan` and `literals`, the two parts of a `PlanKey` (the table name,
   else `path:` + the sorted root paths; the columns read; the shape of the filters with literals
   replaced by `?`; and the literals and resolved dynamic pruning keys), each stored as a 64-bit
-  hash computed in place (no string is built), and `size`, `floor(log2(listedBytes))`. Known
-  limitations:
+  hash computed in place (no string is built), and `size`, `floor(log2(listedBytes))`.
+
+  The key fails closed. It holds the filters that can change what the scan reads: those pushed
+  to the reader, and those the file index uses to pick files (partition filters, dynamic pruning,
+  and data filters unless the index is Spark's own, which ignores them; Delta's uses them). A
+  scan gets no key, and no history, if one of them is not on an allowlist; a filter is never
+  dropped while the rest is keyed. Other data filters run above the scan and are not keyed.
+  - Pushed filters: comparisons, `In`, null checks, `And`, `Or`, `Not`, the string matches and
+    constants.
+  - File index filters: columns, literals, comparisons, `In` of literals, `InSet`, `And`, `Or`,
+    `Not`, null checks, `StartsWith`, `EndsWith`, `Contains`, `Cast` (by type, time zone and mode), and
+    dynamic pruning and scalar subqueries by their resolved values.
+  - Values: numbers, strings, binary, decimals, booleans and intervals, in Spark's internal form
+    without their type, so `1` and `1L`, or a `Date` and its day number, are the same.
+
+  Known limitations:
   - A path read is keyed by its roots as written, so another spelling of the same data (a
     different partition directory, an expanded glob, a new file list) starts with no history.
   - DSv2 file scans are always keyed by path, so one table read through v1 and through DSv2 has

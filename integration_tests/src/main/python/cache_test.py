@@ -24,7 +24,8 @@ from data_gen import *
 from pyspark import StorageLevel
 import pyspark.sql.functions as f
 from spark_session import (with_cpu_session, with_gpu_session, with_spark_session, is_spark_35x,
-    is_spark_local_mode, is_before_spark_340, is_spark_350_or_351, is_databricks173_or_later)
+    is_spark_local_mode, is_before_spark_340, is_spark_350_or_351, is_databricks173_or_later,
+    _get_plugin_conf)
 from join_test import create_df
 from marks import (incompat, allow_non_gpu, ignore_order, disable_ansi_mode, inject_oom,
     large_data_test)
@@ -1006,7 +1007,7 @@ def test_cache_partition_with_column_over_2gib(data_type, route):
         'aqe_gpu': (_over_2gib_from_gpu_aggregate, 'AdaptiveSparkPlan')}[route]
 
     def check(spark):
-        pool = spark.conf.get('spark.rapids.memory.gpu.allocSize', None)
+        pool = _get_plugin_conf(spark.conf, 'spark.cudf.memory.gpu.allocSize')
         # The cached batch alone is about 2 GiB on the GPU, and slicing it copies it.
         if pool is not None and \
                 spark._jvm.org.apache.spark.network.util.JavaUtils.byteStringAsBytes(pool) < 4 << 30:

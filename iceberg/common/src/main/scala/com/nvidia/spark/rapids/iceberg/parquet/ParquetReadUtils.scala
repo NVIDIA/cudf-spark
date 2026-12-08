@@ -22,6 +22,7 @@ import java.util.function.IntPredicate
 import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.GpuMetric
+import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.iceberg.Schema
 import org.apache.iceberg.expressions.{Binder, Expression}
@@ -45,11 +46,14 @@ object ParquetReadUtils {
 
   def rowGroupFilter(
       reader: ParquetFileReader,
+      inputFile: IcebergInputFile,
       requiredSchema: Schema,
       fileSchema: MessageType,
       filter: Expression,
       caseSensitive: Boolean,
-      dictFilterTime: GpuMetric): IntPredicate = {
+      dictFilterTime: GpuMetric,
+      bloomFilterTime: GpuMetric,
+      bloomLoadTime: GpuMetric): IntPredicate = {
     // Older filters treat absent columns as null, ignoring initial defaults. Spark must
     // evaluate these residuals after defaults are materialized, so retain every row group.
     if (hasMissingDefaultFilter(fileSchema, requiredSchema, filter, caseSensitive)) {
@@ -58,6 +62,7 @@ object ParquetReadUtils {
       val stats = new ParquetMetricsRowGroupFilter(requiredSchema, filter, caseSensitive)
       val dictionary = new ParquetDictionaryRowGroupFilter(requiredSchema, filter, caseSensitive)
       val bloom = new ParquetBloomRowGroupFilter(requiredSchema, filter, caseSensitive)
+      val blooms = GpuParquetBloomFilterReader.factory(inputFile, bloomLoadTime)
       val blocks = reader.getRowGroups
       val shouldRead: IntPredicate = (index: Int) => {
         val block = blocks.get(index)
@@ -65,7 +70,9 @@ object ParquetReadUtils {
           dictFilterTime.ns {
             dictionary.shouldRead(fileSchema, block, reader.getDictionaryReader(block))
           } &&
-          bloom.shouldRead(fileSchema, block, reader.getBloomFilterDataReader(block))
+          bloomFilterTime.ns {
+            bloom.shouldRead(fileSchema, block, blooms.apply(block))
+          }
       }
       shouldRead
     }
