@@ -307,13 +307,14 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
     assertResult(Seq.empty)(sliceRowsOnly(partitioning(2), 0, Array(0, 0)))
   }
 
-  private def cacheOnlyShuffleConf(): SparkConf = new SparkConf()
+  // the sessions run on a local master, which starts no UCX transport
+  private def ucxShuffleConf(): SparkConf = new SparkConf()
       .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
-      .set("spark.rapids.shuffle.mode", RapidsConf.RapidsShuffleManagerMode.CACHE_ONLY.toString)
+      .set("spark.rapids.shuffle.mode", RapidsConf.RapidsShuffleManagerMode.UCX.toString)
 
   test("GPU shuffle slices a rows-only batch by row count") {
     TrampolineUtil.cleanupAnyExistingSession()
-    val conf = cacheOnlyShuffleConf()
+    val conf = ucxShuffleConf()
     TestUtils.withGpuSparkSession(conf) { _ =>
       GpuShuffleEnv.init(new RapidsConf(conf))
       val gp = partitioning(1)
@@ -335,7 +336,7 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   test("rows-only range partitioning round-trips through the GPU shuffle") {
     TrampolineUtil.cleanupAnyExistingSession()
-    val conf = cacheOnlyShuffleConf().set("spark.sql.adaptive.enabled", "false")
+    val conf = ucxShuffleConf().set("spark.sql.adaptive.enabled", "false")
     TestUtils.withGpuSparkSession(conf) { spark =>
       // The literal key folds into the partitioning, so the exchange's child has no columns.
       val df = spark.range(0, 1000, 1, 4).select(lit(1L).as("k"))
@@ -398,7 +399,7 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   test("hash partitioning sends every row of a rows-only batch to the CPU's partition") {
     val kudoGpuWriteConf = new SparkConf().set(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key, "GPU")
-    Seq(new SparkConf(), cacheOnlyShuffleConf(), kudoGpuWriteConf).foreach { conf =>
+    Seq(new SparkConf(), ucxShuffleConf(), kudoGpuWriteConf).foreach { conf =>
       TrampolineUtil.cleanupAnyExistingSession()
       TestUtils.withGpuSparkSession(conf) { _ =>
         GpuShuffleEnv.init(new RapidsConf(conf))
@@ -490,7 +491,7 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   test("rows-only hash partitioning round-trips through the GPU shuffle") {
     TrampolineUtil.cleanupAnyExistingSession()
-    val conf = cacheOnlyShuffleConf().set("spark.sql.adaptive.enabled", "false")
+    val conf = ucxShuffleConf().set("spark.sql.adaptive.enabled", "false")
     TestUtils.withGpuSparkSession(conf) { spark =>
       // The literal key folds into the partitioning, so the exchange's child has no columns.
       val df = spark.range(0, 1000, 1, 4).select(lit(1L).as("k"))
