@@ -2461,6 +2461,28 @@ column_mappings = ["name"]
 if is_spark_340_or_later() or is_databricks_runtime():
     column_mappings.append("id")
 
+
+@delta_lake
+def test_delta_optimized_write_partition_key_case_insensitive():
+    def assert_partitioning(spark):
+        jvm = spark.sparkContext._jvm
+        output = spark.range(1).selectExpr("id AS lower_partition_key") \
+            ._jdf.queryExecution().executedPlan().output()
+        requested = jvm.org.apache.spark.api.python.PythonUtils \
+            .toSeq(["LOWER_PARTITION_KEY"])
+        partitioning = jvm.org.apache.spark.sql.rapids.delta.DeltaShufflePartitionsUtil \
+            .partitioningForRebalance(output, requested, 4)
+
+        assert partitioning.getClass().getSimpleName() == "HashPartitioning"
+        assert partitioning.numPartitions() == 4
+        keys = partitioning.expressions()
+        assert keys.size() == 1
+        assert keys.apply(0).exprId() == output.apply(0).exprId(), \
+            "Case-insensitive lookup did not select the output partition attribute"
+
+    with_gpu_session(assert_partitioning)
+
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
