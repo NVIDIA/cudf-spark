@@ -134,7 +134,8 @@ class GpuMultiThreadIcebergParquetReaderSuite
             nameMapping = None,
             validateDeletionVectorCrc = false,
             dictionaryHeaderReadBytes = 4096,
-            dictionaryMaxInitialReadBytes = 8 << 20)
+            dictionaryMaxInitialReadBytes = 8 << 20,
+            dictionaryMaxPageBytes = 16 << 20)
 
           withResource(new GpuMultiThreadIcebergParquetReader(
               rapidsFileIO, files, file => {

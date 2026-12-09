@@ -46,6 +46,7 @@ class GpuSparkInputPartition(val cpuPartition: InputPartition,
   val validateDeletionVectorCrc: Boolean = rapidsConf.validateIcebergDeletionVectorCrc
   val dictionaryHeaderReadBytes: Int = rapidsConf.icebergDictionaryHeaderReadBytes
   val dictionaryMaxInitialReadBytes: Int = rapidsConf.icebergDictionaryMaxInitialReadBytes
+  val dictionaryMaxPageBytes: Int = rapidsConf.icebergDictionaryMaxPageBytes
   val parquetDebugDumpPrefix: Option[String] = rapidsConf.parquetDebugDumpPrefix
   val parquetDebugDumpAlways: Boolean = rapidsConf.parquetDebugDumpAlways
 

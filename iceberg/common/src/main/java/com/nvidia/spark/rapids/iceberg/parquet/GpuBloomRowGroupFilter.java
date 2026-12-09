@@ -54,9 +54,11 @@ public final class GpuBloomRowGroupFilter implements GpuRowGroupFilter {
     this.fileSchema = fileSchema;
     this.recordFilterTimer = isTimeMetric(metrics, GpuMetric$.MODULE$.ICEBERG_BLOOM_FILTER_TIME());
     this.recordLoadTimer = isTimeMetric(metrics, GpuMetric$.MODULE$.ICEBERG_BLOOM_LOAD_TIME());
-    // GpuMetric timers hold mutable state, so each file needs its own LocalGpuMetric.
+    // GpuMetric timers hold mutable state, so each file needs its own LocalGpuMetric. Filter
+    // time excludes load time, so a load timer is kept whenever filter time is recorded.
     this.localFilterTime = recordFilterTimer ? new LocalGpuMetric() : NoopMetric$.MODULE$;
-    this.localLoadTime = recordLoadTimer ? new LocalGpuMetric() : NoopMetric$.MODULE$;
+    this.localLoadTime =
+        recordFilterTimer || recordLoadTimer ? new LocalGpuMetric() : NoopMetric$.MODULE$;
     this.recordTimeMetric = recordTimeMetric;
     this.bloom = new ParquetBloomRowGroupFilter(requiredSchema, filter, caseSensitive);
     this.blooms = reader.getBloomFilterReaders(localLoadTime);
@@ -70,11 +72,12 @@ public final class GpuBloomRowGroupFilter implements GpuRowGroupFilter {
   @Override
   public boolean shouldRead(BlockMetaData block) {
     long startNs = recordFilterTimer ? System.nanoTime() : 0L;
+    long loadNs = localLoadTime.value();
     try {
       return bloom.shouldRead(fileSchema, block, blooms.apply(block));
     } finally {
       if (recordFilterTimer) {
-        localFilterTime.add(System.nanoTime() - startNs);
+        localFilterTime.add(System.nanoTime() - startNs - (localLoadTime.value() - loadNs));
       }
     }
   }

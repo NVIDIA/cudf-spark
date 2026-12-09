@@ -1056,6 +1056,17 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
         s"The Iceberg dictionary initial read size must be in [0, ${Integer.MAX_VALUE}].")
       .createWithDefault(8L * 1024 * 1024)
 
+  val ICEBERG_READ_DICTIONARY_MAX_PAGE_BYTES =
+    conf("spark.cudf.sql.format.iceberg.read.dictionary.maxPageBytes")
+      .doc("Largest compressed or uncompressed size, as declared by the page header, of an " +
+        "Iceberg Parquet dictionary page that is loaded for row-group pruning. Row groups " +
+        "with a larger dictionary page are kept without dictionary pruning.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v > 0L && v <= Integer.MAX_VALUE.toLong,
+        s"The Iceberg dictionary page size limit must be in [1, ${Integer.MAX_VALUE}].")
+      .createWithDefault(16L * 1024 * 1024)
+
   val ENABLE_ICEBERG_WRITE = conf("spark.cudf.sql.format.iceberg.write.enabled")
     .doc("When set to false disables Iceberg write acceleration")
     .booleanConf
