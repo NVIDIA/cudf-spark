@@ -1,5 +1,530 @@
 # Change log
-Generated on 2026-12-01
+Generated on 2026-12-09
+
+## Release 26.12
+
+### Features
+|||
+|:---|:---|
+|[#17367](https://github.com/NVIDIA/cudf-spark/issues/17367)|[FEA] allow IPC handoff of a GPU buffer to an external process|
+|[#16016](https://github.com/NVIDIA/cudf-spark/issues/16016)|[FEA] Alias spark.rapids.* configurations under spark.cudf.*|
+|[#16114](https://github.com/NVIDIA/cudf-spark/issues/16114)|[FEA] Add support for Spark 4.2.1|
+|[#15437](https://github.com/NVIDIA/cudf-spark/issues/15437)|[FEA] Iceberg v3: support initial-default and write-default semantics|
+|[#16684](https://github.com/NVIDIA/cudf-spark/issues/16684)|[FEA] Retire support for Databricks 14.3 ML LTS|
+|[#16865](https://github.com/NVIDIA/cudf-spark/issues/16865)|[FEA] Support GenerateIdentityValues so a MERGE into a Delta identity table stays on the GPU (Databricks 17.3)|
+|[#16621](https://github.com/NVIDIA/cudf-spark/issues/16621)|[FEA] Add Delta Lake support for Spark 4.2.1|
+|[#16101](https://github.com/NVIDIA/cudf-spark/issues/16101)|[FEA] Add support for Spark 4.1.4|
+|[#16115](https://github.com/NVIDIA/cudf-spark/issues/16115)|[FEA] Add support for Spark 4.0.5|
+|[#16623](https://github.com/NVIDIA/cudf-spark/issues/16623)|[FEA] Add Delta Lake support for Spark 4.1.4|
+|[#16625](https://github.com/NVIDIA/cudf-spark/issues/16625)|[FEA] Add Delta Lake support for Spark 4.0.5|
+|[#16622](https://github.com/NVIDIA/cudf-spark/issues/16622)|[FEA] Add Apache Iceberg support for Spark 4.2.1|
+|[#16849](https://github.com/NVIDIA/cudf-spark/issues/16849)|[EPIC] Track Spark maintenance-release behavior parity across 4.0.5, 4.1.4, and 4.2.1|
+|[#16624](https://github.com/NVIDIA/cudf-spark/issues/16624)|[FEA] Add Apache Iceberg support for Spark 4.1.4|
+|[#16626](https://github.com/NVIDIA/cudf-spark/issues/16626)|[FEA] Add Apache Iceberg support for Spark 4.0.5|
+|[#16743](https://github.com/NVIDIA/cudf-spark/issues/16743)|[FEA] Stopgap for #13918: slice scan batches so input_file_name() cannot overflow the 2 GiB string limit|
+|[#16077](https://github.com/NVIDIA/cudf-spark/issues/16077)|Reclaim RAPIDS GPU shuffle state at the SQL-execution boundary|
+|[#15385](https://github.com/NVIDIA/cudf-spark/issues/15385)|[FEA] ORC write supports non-UTC timezone|
+|[#16561](https://github.com/NVIDIA/cudf-spark/issues/16561)|[Unified reader] F2: Implement the UnifiedReader execution and cleanup loop|
+|[#16560](https://github.com/NVIDIA/cudf-spark/issues/16560)|[Unified reader] F5: Add Java interoperability and resource-ownership adapters|
+|[#16489](https://github.com/NVIDIA/cudf-spark/issues/16489)|[FEA] Support Databricks Delta MERGE `ChecksumExpression` on the GPU|
+|[#16559](https://github.com/NVIDIA/cudf-spark/issues/16559)|[Unified reader] F1: Define reader contracts and owned handoffs|
+|[#15993](https://github.com/NVIDIA/cudf-spark/issues/15993)|[FEA] [DV] Accelerate DML writes to DV-enabled tables on Databricks 17.3|
+|[#16505](https://github.com/NVIDIA/cudf-spark/issues/16505)|[FEA] Support (?i) inline flags whose scope crosses a choice ('|') alternative in regex patterns|
+|[#12579](https://github.com/NVIDIA/cudf-spark/issues/12579)|[FEA] Support `org.apache.spark.sql.catalyst.expressions.Unhex`|
+|[#16349](https://github.com/NVIDIA/cudf-spark/issues/16349)|[FEA] Support GPU Parquet execution for Delta server-side planned scans|
+|[#16389](https://github.com/NVIDIA/cudf-spark/issues/16389)|[FEA] Support Delta DataSource V2 batch scans|
+|[#12820](https://github.com/NVIDIA/cudf-spark/issues/12820)|[FEA] Build against $SPARK_HOME jars instead of Maven|
+|[#15443](https://github.com/NVIDIA/cudf-spark/issues/15443)|[FEA] Iceberg v3: support table encryption and native Parquet encryption|
+|[#16308](https://github.com/NVIDIA/cudf-spark/issues/16308)|[TASK] A failed UCX shuffle transfer surfaces as a timeout|
+|[#16233](https://github.com/NVIDIA/cudf-spark/issues/16233)|[FEA] Follow up CSV split retry with general BOM handling and JSON split recovery|
+|[#16413](https://github.com/NVIDIA/cudf-spark/issues/16413)|[FEA] Cover nested list type promotion in Iceberg reads|
+|[#9718](https://github.com/NVIDIA/cudf-spark/issues/9718)|[FEA] GZIP parquet writing support|
+|[#8643](https://github.com/NVIDIA/cudf-spark/issues/8643)|[FEA] Support binary type in `min`/`max` aggregations|
+|[#16311](https://github.com/NVIDIA/cudf-spark/issues/16311)|[FEA] Add support for Delta 4.2 forced statistics collection|
+|[#16304](https://github.com/NVIDIA/cudf-spark/issues/16304)|[FEA] INSERT ... BY NAME schema evolution support|
+|[#16007](https://github.com/NVIDIA/cudf-spark/issues/16007)|[FEA] Enable cached broadcast hash joins for semi/anti joins|
+|[#15441](https://github.com/NVIDIA/cudf-spark/issues/15441)|[FEA] Iceberg v3: preserve row lineage in GPU writes|
+
+### Performance
+|||
+|:---|:---|
+|[#16095](https://github.com/NVIDIA/cudf-spark/issues/16095)|Fuse paired correlated existence checks into counted grouped state|
+|[#16092](https://github.com/NVIDIA/cudf-spark/issues/16092)|Broadcast filtered dimensions only with safe size admission|
+|[#16091](https://github.com/NVIDIA/cudf-spark/issues/16091)|Prefilter aggregate fact inputs with an existing selective dimension|
+|[#16090](https://github.com/NVIDIA/cudf-spark/issues/16090)|Reorder selective dimension joins before large fact-chain shuffles|
+|[#16086](https://github.com/NVIDIA/cudf-spark/issues/16086)|Add a fail-closed driver-free GPU-resident broadcast path|
+|[#16290](https://github.com/NVIDIA/cudf-spark/issues/16290)|[FEA][DBR 18.3] Benchmark RAPIDS performance on Databricks Runtime 18.3|
+|[#16519](https://github.com/NVIDIA/cudf-spark/issues/16519)|[FEA] Improve file partitioning for Delta server side planned GPU scans|
+|[#16675](https://github.com/NVIDIA/cudf-spark/issues/16675)|[FEA] Enable compatible floating-point ROUND/BROUND at scale zero on GPU|
+|[#16629](https://github.com/NVIDIA/cudf-spark/issues/16629)|[FEA] Copy Arrow batches into host columns in bulk in HostColumnarToGpu, including binary columns|
+|[#15445](https://github.com/NVIDIA/cudf-spark/issues/15445)|Slow Delta write with liquid clustering|
+|[#16134](https://github.com/NVIDIA/cudf-spark/issues/16134)|[FEA] gpu kudo deserialization uses 2x host memory when buffers have spilled|
+
+### Bugs Fixed
+|||
+|:---|:---|
+|[#16872](https://github.com/NVIDIA/cudf-spark/issues/16872)|[BUG] Driverless broadcast metric assertion fails on Spark 3.4.0 and 3.5.0|
+|[#17289](https://github.com/NVIDIA/cudf-spark/issues/17289)|[BUG] test_delta_dml_many_packed_dv_files counts zero DV files when Spark testing mode is on|
+|[#17002](https://github.com/NVIDIA/cudf-spark/issues/17002)|[BUG] RDD actions over a single-partition GPU shuffle hang with GPU kudo writes|
+|[#17266](https://github.com/NVIDIA/cudf-spark/issues/17266)|[BUG] Delta MERGE fails to plan on GPU when the source has an aliased sort order|
+|[#16890](https://github.com/NVIDIA/cudf-spark/issues/16890)|[BUG] Cast float/double to decimal returns wrong values instead of null on overflow|
+|[#17120](https://github.com/NVIDIA/cudf-spark/issues/17120)|[BUG] Iceberg Parquet writer throws ClassCastException while writing nested UUID test data|
+|[#17288](https://github.com/NVIDIA/cudf-spark/issues/17288)|[BUG] Iceberg v3 read test fails during schema setup with a zero decimal default|
+|[#16805](https://github.com/NVIDIA/cudf-spark/issues/16805)|[BUG] GpuMultiContains fails with "num_blocks must be > 0" on a zero-row batch (Delta deletion vector covering a whole row group)|
+|[#16085](https://github.com/NVIDIA/cudf-spark/issues/16085)|Install late optimizer rules deterministically before the first query|
+|[#17070](https://github.com/NVIDIA/cudf-spark/issues/17070)|[BUG] Running SUM raises overflow for valid BIGINT prefixes|
+|[#17132](https://github.com/NVIDIA/cudf-spark/issues/17132)|[BUG] Delta INSERT into a liquid clustered table runs its query twice on Databricks 17.3, ClassCastException GpuColumnarToRowExec to AdaptiveSparkPlanExec|
+|[#16778](https://github.com/NVIDIA/cudf-spark/issues/16778)|[BUG] AST JIT tests fail on Dataproc Serverless 2.2: RTCX OccupancyMaxPotentialBlockSize invalid resource handle|
+|[#16925](https://github.com/NVIDIA/cudf-spark/issues/16925)|[BUG] count(DISTINCT) with another aggregate over-counts when input spans multiple batches|
+|[#16895](https://github.com/NVIDIA/cudf-spark/issues/16895)|[BUG] Decimal add/subtract returns wrong results on Blackwell for batches over 256 rows|
+|[#17075](https://github.com/NVIDIA/cudf-spark/issues/17075)|[BUG] GPU LIKE misses wildcards after escaped escape characters|
+|[#16542](https://github.com/NVIDIA/cudf-spark/issues/16542)|[BUG] GPU partitioned writes merge 0.0 and -0.0 partitions; Iceberg merge-on-read DELETE leaves deleted rows visible|
+|[#16543](https://github.com/NVIDIA/cudf-spark/issues/16543)|[BUG] Iceberg equality deletes on FLOAT/DOUBLE columns delete both 0.0 and -0.0 on GPU|
+|[#17152](https://github.com/NVIDIA/cudf-spark/issues/17152)|[BUG] ARM64 Spark Connect smoke test fails to import gRPC with missing GLIBCXX_3.4.32|
+|[#17046](https://github.com/NVIDIA/cudf-spark/issues/17046)|[BUG] GPU Delta DELETE fails with row tracking and deletion vectors on Databricks 17.3|
+|[#17092](https://github.com/NVIDIA/cudf-spark/issues/17092)|[BUG] GpuUnionExec misses AttributeMap semantics on Spark 4.1/4.2|
+|[#16918](https://github.com/NVIDIA/cudf-spark/issues/16918)|[BUG] aggregate drops a narrowing cast on the accumulator and returns wrong results|
+|[#16714](https://github.com/NVIDIA/cudf-spark/issues/16714)|[BUG] RowToColumnarIterator over-reserves host memory from batchSizeBytes|
+|[#16606](https://github.com/NVIDIA/cudf-spark/issues/16606)|[BUG] Broadcast join build-side projection evaluates unfinished scalar subquery|
+|[#16807](https://github.com/NVIDIA/cudf-spark/issues/16807)|[BUG] ORC multi-file reads return corrupt strings when combined files have different compression block sizes|
+|[#16636](https://github.com/NVIDIA/cudf-spark/issues/16636)|[BUG] Parquet read of a column named a.b returns wrong values or fails when a struct a has a field b|
+|[#16320](https://github.com/NVIDIA/cudf-spark/issues/16320)|[BUG] Iceberg S3Tables test_iceberg_read_metadata_columns_with_partition_evolution[MULTITHREADED] exceeds 3600s Spark job timeout, cascading to stopped SparkContext failures|
+|[#16373](https://github.com/NVIDIA/cudf-spark/issues/16373)|[BUG] PCBS cannot cache a UDT column after a shuffle on Spark 4.x|
+|[#17011](https://github.com/NVIDIA/cudf-spark/issues/17011)|[BUG] nightly build fails extracting libcudf native chunks|
+|[#16690](https://github.com/NVIDIA/cudf-spark/issues/16690)|[BUG] Legacy Project AST fails with "Cannot convert GpuContains to AST" for instr(s, x) > 0|
+|[#16691](https://github.com/NVIDIA/cudf-spark/issues/16691)|[BUG] Legacy Project AST logs a WARN for most Projects under the default NOT_ON_GPU explain|
+|[#16796](https://github.com/NVIDIA/cudf-spark/issues/16796)|[BUG] Delta optimized write fails with `None.get` on a partitioned table that uses column mapping|
+|[#16634](https://github.com/NVIDIA/cudf-spark/issues/16634)|[BUG] Parquet read of a decimal at a lower precision returns values outside the read type's range|
+|[#16300](https://github.com/NVIDIA/cudf-spark/issues/16300)|[BUG] UCX nightly (Spark 3.3.0 standalone): 14 integration tests fail - 'thread not a dedicated task thread', 'ColumnVectors can't be null or empty', kudo dump path missing|
+|[#16869](https://github.com/NVIDIA/cudf-spark/issues/16869)|[BUG] test_rtas_encryption_fallback fails on Spark 3.5.4 / Iceberg 1.10.1 with S3 Tables: `AppendDataExec` not in allow_non_gpu|
+|[#16804](https://github.com/NVIDIA/cudf-spark/issues/16804)|[BUG] GPU ORC scan ignores filterPushdown=false and drops matching rows|
+|[#16770](https://github.com/NVIDIA/cudf-spark/issues/16770)|[BUG] The LZ4 shuffle decompressor leaks a reference on its inputs when an output allocation fails|
+|[#16734](https://github.com/NVIDIA/cudf-spark/issues/16734)|[BUG] Widespread native SIGSEGV during ORC and Parquet reads|
+|[#16840](https://github.com/NVIDIA/cudf-spark/issues/16840)|[BUG] Nightly builds blocked by ExecutorBroadcastFaultSupportSuite Arm import|
+|[#16784](https://github.com/NVIDIA/cudf-spark/issues/16784)|[BUG] Spark master test compilation fails on unsupported enableSortedMerge parameter|
+|[#16800](https://github.com/NVIDIA/cudf-spark/issues/16800)|[BUG] shim-source-graph-tests fails on stale Databricks Parquet provider baseline|
+|[#16180](https://github.com/NVIDIA/cudf-spark/issues/16180)|[BUG] ParquetCachedBatchSerializer CPU columnar read fails|
+|[#16640](https://github.com/NVIDIA/cudf-spark/issues/16640)|[BUG] Parquet cache columnar read fails across classloaders|
+|[#16028](https://github.com/NVIDIA/cudf-spark/issues/16028)|[BUG] Rows-only batches crash ConditionalNestedLoopJoinIterator|
+|[#16522](https://github.com/NVIDIA/cudf-spark/issues/16522)|[BUG] Existence join building left returns wrong rows or fails on the GPU|
+|[#16771](https://github.com/NVIDIA/cudf-spark/issues/16771)|[BUG] Hybrid-scan Parquet tests fail on Databricks 14.3 with "columns are matched by Parquet field ID"|
+|[#16380](https://github.com/NVIDIA/cudf-spark/issues/16380)|[BUG] RapidsShuffleThreadedWriterSuite intermittently fails due to fixed exception-wrapper depth|
+|[#16144](https://github.com/NVIDIA/cudf-spark/issues/16144)|[BUG] With a shuffle compression codec, UCX and CACHE_ONLY shuffle free cached buffers that ShuffleBufferCatalog still holds|
+|[#16750](https://github.com/NVIDIA/cudf-spark/issues/16750)|[BUG] Combined-JAR smoke test fails loading OptimizerConf|
+|[#16137](https://github.com/NVIDIA/cudf-spark/issues/16137)|[BUG] Missing caching-shuffle output surfaces as MatchError or a 120 s timeout, not a fetch failure|
+|[#16486](https://github.com/NVIDIA/cudf-spark/issues/16486)|[BUG] Unanswered UCX metadata requests leak past task end|
+|[#16747](https://github.com/NVIDIA/cudf-spark/issues/16747)|[BUG] Maven Central HTTP 429 blocks CI dependency resolution (observed across Databricks runtimes)|
+|[#16689](https://github.com/NVIDIA/cudf-spark/issues/16689)|[BUG] Spark master (spark500) build fails: GpuJsonScan CreateJacksonParser.text overload not applicable|
+|[#16657](https://github.com/NVIDIA/cudf-spark/issues/16657)|[BUG] Persistent test workers retain plan capture across suites|
+|[#16722](https://github.com/NVIDIA/cudf-spark/issues/16722)|[BUG] Dataproc Serverless 2.2 test collection fails importing protobuf descriptor_pb2|
+|[#16458](https://github.com/NVIDIA/cudf-spark/issues/16458)|[BUG] A GPU round-robin repartition can duplicate or drop rows when Spark reruns part of its map stage|
+|[#16628](https://github.com/NVIDIA/cudf-spark/issues/16628)|[BUG] HostColumnarToGpu produces corrupt columns or fails for some Arrow inputs|
+|[#16485](https://github.com/NVIDIA/cudf-spark/issues/16485)|[BUG] UCX server sends no reply to a metadata request it cannot serve|
+|[#15671](https://github.com/NVIDIA/cudf-spark/issues/15671)|[BUG] DLRM dictionary generation repeatedly hits GPU OOM during CSV read and aggregation|
+|[#16650](https://github.com/NVIDIA/cudf-spark/issues/16650)|[BUG] optime metric is wrong in AQE when nodes are wrapped in TableCacheQueryStageExec|
+|[#16358](https://github.com/NVIDIA/cudf-spark/issues/16358)|[BUG] DBR 17.3 managed saveAsTable leaves the V1 append wrapper on CPU|
+|[#13106](https://github.com/NVIDIA/cudf-spark/issues/13106)|[BUG] `delta_lake_write_test::test_delta_write_round_trip_managed` fails due to mismatched output on Databricks 14.3|
+|[#16664](https://github.com/NVIDIA/cudf-spark/issues/16664)|[BUG] remove/update zstd link|
+|[#16314](https://github.com/NVIDIA/cudf-spark/issues/16314)|[BUG][DBR 18.3] Delta MERGE schema evolution fails with a cuDF concatenate type mismatch|
+|[#16652](https://github.com/NVIDIA/cudf-spark/issues/16652)|[BUG] to_binary/try_to_binary hex integration tests fail on Spark 3.4.0: codegen 'Unknown variable or type "BASE64"'|
+|[#16484](https://github.com/NVIDIA/cudf-spark/issues/16484)|[BUG] Local read of removed caching-shuffle output raises no fetch failure|
+|[#16157](https://github.com/NVIDIA/cudf-spark/issues/16157)|[BUG] Unsupported quantified \| in regexp_extract|
+|[#16613](https://github.com/NVIDIA/cudf-spark/issues/16613)|[BUG] Key only range sampling falls back to full width scans for liquid clustering random keys|
+|[#16616](https://github.com/NVIDIA/cudf-spark/issues/16616)|[BUG][DBR 18.3] CSV BOM-only first data record returns #x00 instead of null|
+|[#16615](https://github.com/NVIDIA/cudf-spark/issues/16615)|[BUG][DBR 18.3] CSV corrected-date parsing returns different values from CPU|
+|[#16312](https://github.com/NVIDIA/cudf-spark/issues/16312)|[BUG][DBR 18.3] Delta writes fail GPU overrides on non-columnar plan nodes|
+|[#16333](https://github.com/NVIDIA/cudf-spark/issues/16333)|[BUG] Closing a handle during a failed spill can leak its resource and poison future spill plans|
+|[#16464](https://github.com/NVIDIA/cudf-spark/issues/16464)|[BUG][DBR 18.3] ORC null-column large-data tests reject AQE EmptyRelationExec|
+|[#10898](https://github.com/NVIDIA/cudf-spark/issues/10898)|[BUG] test_from_json_struct_decimal integration test failed with DATAGEN_SEED=1716745329|
+|[#16547](https://github.com/NVIDIA/cudf-spark/issues/16547)|[BUG] Resolve duplicate RapidsErrorUtils shim selection for 400db173|
+|[#16332](https://github.com/NVIDIA/cudf-spark/issues/16332)|[BUG] Match Spark CORRECTED CSV DateType parsing on GPU|
+|[#16466](https://github.com/NVIDIA/cudf-spark/issues/16466)|[BUG][DBR 18.3] JSON reader returns null for extreme-exponent numbers where CPU returns a float|
+|[#16286](https://github.com/NVIDIA/cudf-spark/issues/16286)|[BUG][DBR 18.3] Variant tests fail GPU plan overrides and fallback transitions|
+|[#16462](https://github.com/NVIDIA/cudf-spark/issues/16462)|[BUG][DBR 18.3] Avro corrupt-file tests fail in the CPU baseline despite ignoreCorruptFiles|
+|[#16480](https://github.com/NVIDIA/cudf-spark/issues/16480)|[BUG] timestamp_seconds overflows on unselected conditional rows|
+|[#16120](https://github.com/NVIDIA/cudf-spark/issues/16120)|[BUG] Native Parquet footer reader fails on Float and Double columns that carry the IEEE 754 total column order|
+|[#16465](https://github.com/NVIDIA/cudf-spark/issues/16465)|[BUG][DBR 18.3] Skewed BHJ rule is applied to executor-broadcast joins that should be skipped|
+|[#16463](https://github.com/NVIDIA/cudf-spark/issues/16463)|[BUG][DBR 18.3] Protobuf descriptor compatibility returns empty syntax for proto2|
+|[#16289](https://github.com/NVIDIA/cudf-spark/issues/16289)|[BUG][DBR 18.3] regexp_replace test mismatch with CPU at a Unicode word boundary|
+|[#16428](https://github.com/NVIDIA/cudf-spark/issues/16428)|[BUG] [BUG] test_delta_write_gzip_compression fails with FileNotFoundException on URL-encoded parquet path (Spark 3.5.9)|
+|[#16471](https://github.com/NVIDIA/cudf-spark/issues/16471)|[BUG] UCX shuffle reconstructs received compressed buffers as uncompressed batches|
+|[#12323](https://github.com/NVIDIA/cudf-spark/issues/12323)|[BUG] 18 Scaladoc link warnings in building|
+|[#16307](https://github.com/NVIDIA/cudf-spark/issues/16307)|[BUG] PCBS throws NPE on null elements in nested types|
+|[#16442](https://github.com/NVIDIA/cudf-spark/issues/16442)|[BUG] OOM injection misclassifies async helper threads as dedicated task threads|
+|[#16401](https://github.com/NVIDIA/cudf-spark/issues/16401)|[BUG] Spark master (5.0.0-SNAPSHOT) shim build fails: cannotChangeDecimalPrecisionError is not a member of QueryExecutionErrors|
+|[#16198](https://github.com/NVIDIA/cudf-spark/issues/16198)|[BUG] Close during device spill can release handle references before CUDA synchronization|
+|[#16201](https://github.com/NVIDIA/cudf-spark/issues/16201)|[BUG] Closing a compressed batch during spill can orphan its staged host or disk handle|
+|[#16283](https://github.com/NVIDIA/cudf-spark/issues/16283)|[BUG][DBR 18.3] acosh/asinh return infinity for finite CPU results|
+|[#16285](https://github.com/NVIDIA/cudf-spark/issues/16285)|[BUG][DBR 18.3] ORC negative-path tests observe different exception|
+|[#16287](https://github.com/NVIDIA/cudf-spark/issues/16287)|[BUG][DBR 18.3] Pandas UDF integration failures|
+|[#16284](https://github.com/NVIDIA/cudf-spark/issues/16284)|[BUG][DBR 18.3] Illegal-sequence tests expect different error wording|
+|[#16398](https://github.com/NVIDIA/cudf-spark/issues/16398)|[BUG] LZ4 test dependency introduced by #16375 breaks Spark 4.2|
+|[#16404](https://github.com/NVIDIA/cudf-spark/issues/16404)|[BUG] DBR 18.3 premerge blocked by missing ParquetMissingStructShims after #16037|
+|[#8788](https://github.com/NVIDIA/cudf-spark/issues/8788)|[BUG] Error reading a Parquet file with missing fields using schema evolution|
+|[#16185](https://github.com/NVIDIA/cudf-spark/issues/16185)|[BUG] PCBS cannot cache a nested UDT|
+|[#16177](https://github.com/NVIDIA/cudf-spark/issues/16177)|[BUG] ParquetCachedBatchSerializer CPU path stores the next row's strings at each cached-batch boundary|
+|[#16334](https://github.com/NVIDIA/cudf-spark/issues/16334)|[BUG] SpillFramework disk-spill tests ignore compression, encryption, and path parameters|
+|[#16374](https://github.com/NVIDIA/cudf-spark/issues/16374)|[BUG] Databricks premerge build fails compiling SpillOutputChannelSuite due to missing LZ4 dependency|
+|[#16189](https://github.com/NVIDIA/cudf-spark/issues/16189)|[BUG] Broadcast hash join can deadlock rebuilding a reused hash table|
+|[#16027](https://github.com/NVIDIA/cudf-spark/issues/16027)|[BUG] Rows-only batches crash GpuHashPartitioningBase.hashPartitionAndClose and GpuTopN.concatAndClose|
+|[#16240](https://github.com/NVIDIA/cudf-spark/issues/16240)|[FEA] Support descending exact percentile and nullable frequencies on GPU|
+|[#16351](https://github.com/NVIDIA/cudf-spark/issues/16351)|[BUG] Iceberg v3 row lineage write tests fail on REST catalog: 'Part of the plan is not columnar' (gzip codec fallback)|
+|[#16325](https://github.com/NVIDIA/cudf-spark/issues/16325)|[BUG] Task interruption can deadlock an executor during compressed disk spill|
+|[#16329](https://github.com/NVIDIA/cudf-spark/issues/16329)|[BUG] CSV DateType falls back to CPU in non-UTC sessions under CORRECTED policy|
+|[#16197](https://github.com/NVIDIA/cudf-spark/issues/16197)|[BUG] Shuffle channel writes produce zero partition lengths and lost records with RAPIDS ShuffleDataIO|
+|[#16121](https://github.com/NVIDIA/cudf-spark/issues/16121)|[BUG] Spark master IT: three failures from #15973 still fail after it was closed|
+|[#16147](https://github.com/NVIDIA/cudf-spark/issues/16147)|[BUG] With spark.shuffle.useOldFetchProtocol=true, UCX and CACHE_ONLY shuffle can read a map partition twice|
+|[#16141](https://github.com/NVIDIA/cudf-spark/issues/16141)|[BUG] safeClose drops the thread interrupt status when it suppresses an InterruptedException|
+|[#16172](https://github.com/NVIDIA/cudf-spark/issues/16172)|[BUG] Retrying a failed GPU Parquet writer can commit unreadable files|
+|[#16156](https://github.com/NVIDIA/cudf-spark/issues/16156)|[BUG] OrcTimezoneSuite fails with the 2026-10-02 cudf-spark-jni snapshot: ORC timestamps near the epoch read one second off|
+|[#15973](https://github.com/NVIDIA/cudf-spark/issues/15973)|[BUG] Spark master IT: 172 failures across fallback planning, array_sort, Variant Parquet, and percentile|
+|[#15937](https://github.com/NVIDIA/cudf-spark/issues/15937)|[BUG] Detect mixed cudf-spark and rapids-4-spark JARs during artifact rename|
+|[#15990](https://github.com/NVIDIA/cudf-spark/issues/15990)|[BUG] Range-partition sampling returns the complement of the requested sample|
+|[#15063](https://github.com/NVIDIA/cudf-spark/issues/15063)|[BUG] SkipMerge: unregisterShuffle can close a handle during buffer hand-off|
+
+### PRs
+|||
+|:---|:---|
+|[#17341](https://github.com/NVIDIA/cudf-spark/pull/17341)|Fix DV file name matching in Delta many-packed-DV test under Spark testing mode|
+|[#17335](https://github.com/NVIDIA/cudf-spark/pull/17335)|Fix nested UUID test fixture for Iceberg < 1.8 [reduced-it]|
+|[#17334](https://github.com/NVIDIA/cudf-spark/pull/17334)|Format decimal default scale in Iceberg v3 read test [reduced-it]|
+|[#16939](https://github.com/NVIDIA/cudf-spark/pull/16939)|Support aggregate formatting in driverless broadcast metric assertion [reduced-it]|
+|[#17337](https://github.com/NVIDIA/cudf-spark/pull/17337)|[BUG] Preserve logical plan tags through GPU conversion for AQE on Spark 4|
+|[#17226](https://github.com/NVIDIA/cudf-spark/pull/17226)|Fix RDD actions over a single-partition GPU shuffle|
+|[#17267](https://github.com/NVIDIA/cudf-spark/pull/17267)|Fix GPU planning failure for SortOrder with equivalent expressions|
+|[#17195](https://github.com/NVIDIA/cudf-spark/pull/17195)|Fix decimal cast overflow handling|
+|[#17306](https://github.com/NVIDIA/cudf-spark/pull/17306)|Use the schema read estimate by default for chunked readers|
+|[#17310](https://github.com/NVIDIA/cudf-spark/pull/17310)|Close drained batches when CachedGpuBatchIterator fails mid-drain|
+|[#17196](https://github.com/NVIDIA/cudf-spark/pull/17196)|Run DBR 17.3 eager clustered Delta writes once|
+|[#17050](https://github.com/NVIDIA/cudf-spark/pull/17050)|Write Delta deletion vector files concurrently per task|
+|[#17062](https://github.com/NVIDIA/cudf-spark/pull/17062)|Add auto-compact coverage for normalized timestamp partition grouping|
+|[#17169](https://github.com/NVIDIA/cudf-spark/pull/17169)|Do not let slice throw on rows a conditional never selects|
+|[#17201](https://github.com/NVIDIA/cudf-spark/pull/17201)|Allow Delta Lake 4.3.2.x patch releases in the Delta 4.3 runtime shim|
+|[#17170](https://github.com/NVIDIA/cudf-spark/pull/17170)|Fix GPU COUNT(DISTINCT) overcounts across batches|
+|[#17113](https://github.com/NVIDIA/cudf-spark/pull/17113)|Guard AST JIT leaf types, fix null string/decimal literals, and allow string outputs|
+|[#17231](https://github.com/NVIDIA/cudf-spark/pull/17231)|Fix CachedBatchWriterSuite failures with cuDF (#17228)|
+|[#17183](https://github.com/NVIDIA/cudf-spark/pull/17183)|[DOC] Record the first release of 11 configs that say Unreleased [reduced-it]|
+|[#17160](https://github.com/NVIDIA/cudf-spark/pull/17160)|Prevent use-after-free when aborting multithreaded shuffle writes|
+|[#17121](https://github.com/NVIDIA/cudf-spark/pull/17121)|Add large-scale-diff decimal arithmetic integration tests|
+|[#17202](https://github.com/NVIDIA/cudf-spark/pull/17202)|Update release doc and changelog for 26.10.1 release [skip ci]|
+|[#17168](https://github.com/NVIDIA/cudf-spark/pull/17168)|Enable GPU acceleration for Iceberg v3 tables by default|
+|[#17182](https://github.com/NVIDIA/cudf-spark/pull/17182)|Fix Databricks cluster shutdown and require a cluster ID|
+|[#17127](https://github.com/NVIDIA/cudf-spark/pull/17127)|[SkipRecovery] Remove remaining Databricks 14.3 test guards|
+|[#17137](https://github.com/NVIDIA/cudf-spark/pull/17137)|[BUG] Correct Delta support on Spark 4.0.5 and 4.1.2-4.1.4  [reduced-it]|
+|[#16839](https://github.com/NVIDIA/cudf-spark/pull/16839)|[SkipRecovery] Restore integration coverage across Spark runtimes|
+|[#17175](https://github.com/NVIDIA/cudf-spark/pull/17175)|Select the Netty S3 backend for Iceberg S3 Tables CI [reduced-it]|
+|[#16749](https://github.com/NVIDIA/cudf-spark/pull/16749)|Fix signed zero partition writes and Iceberg equality deletes [reduced-it]|
+|[#17174](https://github.com/NVIDIA/cudf-spark/pull/17174)|Keep staged Maven dependency checks off public Central [skip ci]|
+|[#17156](https://github.com/NVIDIA/cudf-spark/pull/17156)|Preserve known Iceberg data and delete file sizes|
+|[#17138](https://github.com/NVIDIA/cudf-spark/pull/17138)|Decode empty protobuf message fields as hidden fields in GPU from_protobuf|
+|[#17166](https://github.com/NVIDIA/cudf-spark/pull/17166)|Allow Delta Lake 4.3.1 and 4.3.2.2 in the Delta 4.3 runtime shim|
+|[#17139](https://github.com/NVIDIA/cudf-spark/pull/17139)|Stop reusing broadcast exchanges from another plan|
+|[#17100](https://github.com/NVIDIA/cudf-spark/pull/17100)|Support Iceberg v3 write defaults in GPU writes [reduced-it]|
+|[#17106](https://github.com/NVIDIA/cudf-spark/pull/17106)|Run Delta integration tests with prebuilt Databricks jars|
+|[#17161](https://github.com/NVIDIA/cudf-spark/pull/17161)|[AutoSparkUT] RapidsApproximatePercentileQuerySuite: recover 1 ignored test|
+|[#17155](https://github.com/NVIDIA/cudf-spark/pull/17155)|Fall back to the CPU instead of failing or misreading Delta tables on unsupported Delta runtimes|
+|[#17026](https://github.com/NVIDIA/cudf-spark/pull/17026)|Reduce metric timing overhead|
+|[#17128](https://github.com/NVIDIA/cudf-spark/pull/17128)|[SkipRecovery] Re-enable approximate percentile integration tests|
+|[#16943](https://github.com/NVIDIA/cudf-spark/pull/16943)|[FEA] Coalesce small GPU batches after Iceberg scans|
+|[#17148](https://github.com/NVIDIA/cudf-spark/pull/17148)|Make spark.rapids.shuffle.ucx.cleanupOnQueryEnd.enabled an internal config [reduced-it]|
+|[#17122](https://github.com/NVIDIA/cudf-spark/pull/17122)|Retire Databricks Runtime 14.3 support|
+|[#17153](https://github.com/NVIDIA/cudf-spark/pull/17153)|Isolate the Spark Connect smoke-test client from the server Python path [skip ci]|
+|[#16780](https://github.com/NVIDIA/cudf-spark/pull/16780)|Adopt Variant operation statuses and share extraction handling|
+|[#16996](https://github.com/NVIDIA/cudf-spark/pull/16996)|Fall back to CPU for Delta 4.3 delta.parquet.format.version DataPageV2 writes|
+|[#17051](https://github.com/NVIDIA/cudf-spark/pull/17051)|Fall back for row-tracked Delta DELETE with persistent deletion vectors|
+|[#16697](https://github.com/NVIDIA/cudf-spark/pull/16697)|from_protobuf: Return fields the query does not read as nulls on the GPU|
+|[#17143](https://github.com/NVIDIA/cudf-spark/pull/17143)|Use maven 3.8.2 in CI images as a workaround for snapshot resolution failures [skip ci]|
+|[#17129](https://github.com/NVIDIA/cudf-spark/pull/17129)|Fix AQE cache scan expectations on Spark 3.5.0 and 3.5.1|
+|[#17140](https://github.com/NVIDIA/cudf-spark/pull/17140)|Share build and scripts code ownership with the feature team [skip ci]|
+|[#17093](https://github.com/NVIDIA/cudf-spark/pull/17093)|Fix GpuUnionExec partitioning decision drift  [reduced-it]|
+|[#17082](https://github.com/NVIDIA/cudf-spark/pull/17082)|Fix default cache batch retention in HostColumnarToGpu [reduced-it]|
+|[#17136](https://github.com/NVIDIA/cudf-spark/pull/17136)|Allow an hour for cold Spark archive downloads in CI [skip ci]|
+|[#17097](https://github.com/NVIDIA/cudf-spark/pull/17097)|Skip binary and fixed initial defaults in REST catalog tests [reduced-it]|
+|[#17110](https://github.com/NVIDIA/cudf-spark/pull/17110)|Warm Maven and Spark caches for CI and support selective image rebuilds [skip ci]|
+|[#17116](https://github.com/NVIDIA/cudf-spark/pull/17116)|Retire Databricks 14.3 from build and CI defaults|
+|[#17012](https://github.com/NVIDIA/cudf-spark/pull/17012)|Preserve accumulator cast semantics in array aggregate|
+|[#16711](https://github.com/NVIDIA/cudf-spark/pull/16711)|Stop boundary sampling from rerunning Python functions|
+|[#17118](https://github.com/NVIDIA/cudf-spark/pull/17118)|Use mirrored GHCR images in Blossom premerge|
+|[#17084](https://github.com/NVIDIA/cudf-spark/pull/17084)|Skip external Parquet Iceberg tests for remote catalogs|
+|[#16974](https://github.com/NVIDIA/cudf-spark/pull/16974)|[AutoSparkUT] Enable Spark 4.2 inherited suites in premerge [reduced-it]|
+|[#17109](https://github.com/NVIDIA/cudf-spark/pull/17109)|Add integration tests for set operations after dropDuplicates(subset)|
+|[#16938](https://github.com/NVIDIA/cudf-spark/pull/16938)|Implement TaskContext.addTaskPreCompletionListener in MockTaskContext [reduced-it]|
+|[#17105](https://github.com/NVIDIA/cudf-spark/pull/17105)|Make the Parquet decimal scale boundary test write two files deterministically|
+|[#17101](https://github.com/NVIDIA/cudf-spark/pull/17101)|Temporarily skip Unicode path tests in nightly runs|
+|[#17071](https://github.com/NVIDIA/cudf-spark/pull/17071)|Add CPU CI for Dockerfiles and publish Spark CI toolchains to GHCR [skip ci]|
+|[#17103](https://github.com/NVIDIA/cudf-spark/pull/17103)|Accelerate Delta GenerateIdentityValues on Databricks 17.3/18.3|
+|[#17023](https://github.com/NVIDIA/cudf-spark/pull/17023)|Parquet hybrid scan kvikio native host reads|
+|[#17007](https://github.com/NVIDIA/cudf-spark/pull/17007)|Fix GPU MERGE summary row counts after stage retries|
+|[#16975](https://github.com/NVIDIA/cudf-spark/pull/16975)|[AutoSparkUT] Migrate Spark 3.3 suites with test adaptations and exclusions [reduced-it]|
+|[#16677](https://github.com/NVIDIA/cudf-spark/pull/16677)|Support more non-ANSI integral arithmetic in Project AST JIT|
+|[#16774](https://github.com/NVIDIA/cudf-spark/pull/16774)|Bound the R2C builders' initial host reservation|
+|[#16855](https://github.com/NVIDIA/cudf-spark/pull/16855)|Fix scalar subquery preparation in broadcast build projections|
+|[#17058](https://github.com/NVIDIA/cudf-spark/pull/17058)|Fail GPU ORC reads with available encryption keys [reduced-it]|
+|[#17024](https://github.com/NVIDIA/cudf-spark/pull/17024)|Parquet hybrid scan: Add GDS mode config and device read path|
+|[#16539](https://github.com/NVIDIA/cudf-spark/pull/16539)|Promote runtime control and shuffle protocol values to root-safe API|
+|[#16637](https://github.com/NVIDIA/cudf-spark/pull/16637)|Add Delta 4.3 DELETE zero metrics and MERGE error equivalence tests|
+|[#17043](https://github.com/NVIDIA/cudf-spark/pull/17043)|[FEA] Record scan listed bytes where the task opens the file, not from a per-partition table|
+|[#16972](https://github.com/NVIDIA/cudf-spark/pull/16972)|[AutoSparkUT] Enable the Spark 3.3 XPath suite with CPU bridge coverage [reduced-it]|
+|[#17039](https://github.com/NVIDIA/cudf-spark/pull/17039)|[SkipRecovery] Remove obsolete CDH and pre-3.2 test guards|
+|[#17040](https://github.com/NVIDIA/cudf-spark/pull/17040)|Document intentional empty Scala methods across plugin modules [reduced-it]|
+|[#17014](https://github.com/NVIDIA/cudf-spark/pull/17014)|Make broadcast cancellation tests independent of worker readiness|
+|[#17037](https://github.com/NVIDIA/cudf-spark/pull/17037)|Fix ORC corruption when compression block sizes differ[reduced-it]|
+|[#17031](https://github.com/NVIDIA/cudf-spark/pull/17031)|Fix CPU expectation in error parity helper|
+|[#16997](https://github.com/NVIDIA/cudf-spark/pull/16997)|Fix Parquet and ORC reads with literal dotted column names|
+|[#17030](https://github.com/NVIDIA/cudf-spark/pull/17030)|[FEA] Support Delta Lake on Spark 4.0.5 and 4.1.4|
+|[#17008](https://github.com/NVIDIA/cudf-spark/pull/17008)|[SkipRecovery] Remove obsolete Databricks guards|
+|[#15624](https://github.com/NVIDIA/cudf-spark/pull/15624)|Support Iceberg v3 initial defaults in GPU reads [reduced-it]|
+|[#17017](https://github.com/NVIDIA/cudf-spark/pull/17017)|Verify every native chunk manifest in the distribution JAR|
+|[#16836](https://github.com/NVIDIA/cudf-spark/pull/16836)|Wake HostMemoryPool waiters when the last runner completes|
+|[#17016](https://github.com/NVIDIA/cudf-spark/pull/17016)|Drop cached driverless broadcast builds when the UCX query-end reclaim frees their shuffle|
+|[#16726](https://github.com/NVIDIA/cudf-spark/pull/16726)|Size file scan splits from learned decode-expansion  history|
+|[#16999](https://github.com/NVIDIA/cudf-spark/pull/16999)|Collect optional JaCoCo data in Databricks test runs|
+|[#17006](https://github.com/NVIDIA/cudf-spark/pull/17006)|Remove the internal Kudo shuffle debug dump|
+|[#16435](https://github.com/NVIDIA/cudf-spark/pull/16435)|Add deterministic file and table path-character coverage|
+|[#16475](https://github.com/NVIDIA/cudf-spark/pull/16475)|Avoid unsupported row-to-columnar cache transitions|
+|[#16645](https://github.com/NVIDIA/cudf-spark/pull/16645)|[AutoSparkUT] Restore ORC nested-column COUNT pushdown test  [reduced-it]|
+|[#16968](https://github.com/NVIDIA/cudf-spark/pull/16968)|Add ORC and Parquet maintenance regression tests|
+|[#16969](https://github.com/NVIDIA/cudf-spark/pull/16969)|[FEA] Support Iceberg on Spark 4.0.5 and 4.1.4|
+|[#16759](https://github.com/NVIDIA/cudf-spark/pull/16759)|Accelerate Delta OPTIMIZE ... ZORDER BY on the GPU for OSS Delta 3.3–4.3|
+|[#16882](https://github.com/NVIDIA/cudf-spark/pull/16882)|Plumbing for native file read (KvikIO/GDS) support|
+|[#16831](https://github.com/NVIDIA/cudf-spark/pull/16831)|Support DECIMAL targets in try_variant_get|
+|[#16619](https://github.com/NVIDIA/cudf-spark/pull/16619)|Accelerate Delta Lake 4.3 selective replacement with replaceOn and replaceUsing|
+|[#16828](https://github.com/NVIDIA/cudf-spark/pull/16828)|Hybrid scan: Add metrics and harden fallback and error handling|
+|[#16611](https://github.com/NVIDIA/cudf-spark/pull/16611)|Test Delta 4.3 dynamic partition overwrite partition value normalization on GPU|
+|[#16687](https://github.com/NVIDIA/cudf-spark/pull/16687)|Preserve zstd native chunks in Spark distribution JAR|
+|[#16694](https://github.com/NVIDIA/cudf-spark/pull/16694)|Fix legacy Project AST eligibility for rewritten expressions and quiet its explain output|
+|[#17000](https://github.com/NVIDIA/cudf-spark/pull/17000)|Fix Iceberg matrix validation in CI [skip ci]|
+|[#16884](https://github.com/NVIDIA/cudf-spark/pull/16884)|Fix low shuffle merge second source scan counting|
+|[#17001](https://github.com/NVIDIA/cudf-spark/pull/17001)|Close NVTX ranges when metric cleanup throws|
+|[#16649](https://github.com/NVIDIA/cudf-spark/pull/16649)|Pack and split Delta server side planned GPU scan files into partitions|
+|[#16861](https://github.com/NVIDIA/cudf-spark/pull/16861)|Use the frozen sorted-merge ordering for GPU GroupPartitionsExec [reduced-it]|
+|[#16827](https://github.com/NVIDIA/cudf-spark/pull/16827)|Fix Delta optimized write on a partitioned table with column mapping enabled|
+|[#16867](https://github.com/NVIDIA/cudf-spark/pull/16867)|Batch async host -> device copies for parquet hybrid reader|
+|[#16948](https://github.com/NVIDIA/cudf-spark/pull/16948)|Fix decimal precision narrowing in Parquet and ORC|
+|[#16947](https://github.com/NVIDIA/cudf-spark/pull/16947)|Register the Spark 3.x Python writer thread with RmmSpark while it writes and skip kudo-tests|
+|[#16987](https://github.com/NVIDIA/cudf-spark/pull/16987)|Skip Delta MERGE input_file_name slicing test before Spark 3.5.3|
+|[#16983](https://github.com/NVIDIA/cudf-spark/pull/16983)|Reset retry task state between test suites [reduced-it]|
+|[#16964](https://github.com/NVIDIA/cudf-spark/pull/16964)|Isolate WithRetrySuite retry state[reduced-it]|
+|[#16940](https://github.com/NVIDIA/cudf-spark/pull/16940)|Enable Iceberg catalog wrapper tests for Spark 4|
+|[#16887](https://github.com/NVIDIA/cudf-spark/pull/16887)|Base Spark master shim inheritance on Spark 4.2.1|
+|[#16841](https://github.com/NVIDIA/cudf-spark/pull/16841)|Fallback extreme decimal scale casts to CPU|
+|[#16942](https://github.com/NVIDIA/cudf-spark/pull/16942)|Document Iceberg Variant reader compatibility [skip ci]|
+|[#16945](https://github.com/NVIDIA/cudf-spark/pull/16945)|Package the history provider runtime at the jar root|
+|[#16826](https://github.com/NVIDIA/cudf-spark/pull/16826)|Support hybrid parquet reader in multithreaded mode|
+|[#16878](https://github.com/NVIDIA/cudf-spark/pull/16878)|Open history metrics providers with a catalog [reduced-it]|
+|[#16794](https://github.com/NVIDIA/cudf-spark/pull/16794)|Slice v1 scan batches for input_file_name()|
+|[#16789](https://github.com/NVIDIA/cudf-spark/pull/16789)|Fuse Murmur3 hashing and pmod for shuffle partition IDs|
+|[#16873](https://github.com/NVIDIA/cudf-spark/pull/16873)|Fix Iceberg RTAS encryption fallback and fast test coverage [reduced-it]|
+|[#16850](https://github.com/NVIDIA/cudf-spark/pull/16850)|Honor ORC filter pushdown configuration in GPU scans|
+|[#16886](https://github.com/NVIDIA/cudf-spark/pull/16886)|Fix Spark 4.1.4 generated support docs [skip ci]|
+|[#16837](https://github.com/NVIDIA/cudf-spark/pull/16837)|Add Spark 4.1.4 shim support|
+|[#16740](https://github.com/NVIDIA/cudf-spark/pull/16740)|Add opt-in pageable host memory pool fallback|
+|[#16737](https://github.com/NVIDIA/cudf-spark/pull/16737)|Cap GPU Parquet metadata-only batches by batch size limits|
+|[#16445](https://github.com/NVIDIA/cudf-spark/pull/16445)|[FEA] Support Iceberg Variant reads and collection access|
+|[#16875](https://github.com/NVIDIA/cudf-spark/pull/16875)|Route Jenkins snapshot plugin dependencies through Artifactory [reduced-it]|
+|[#16806](https://github.com/NVIDIA/cudf-spark/pull/16806)|Add an opt-in reclaim of UCX GPU shuffles at the end of their SQL execution  [reduced-it]|
+|[#16871](https://github.com/NVIDIA/cudf-spark/pull/16871)|Release the nvcomp shuffle decompressors' buffers when a decompress fails [reduced-it]|
+|[#16825](https://github.com/NVIDIA/cudf-spark/pull/16825)|Reduce GPU ChecksumExpression memory and tighten checksum tests|
+|[#16799](https://github.com/NVIDIA/cudf-spark/pull/16799)|Reclaim a UCX shuffle's executor buffers up to a task-id watermark [reduced-it]|
+|[#16735](https://github.com/NVIDIA/cudf-spark/pull/16735)|Add Spark 4.2.1 shim support|
+|[#16792](https://github.com/NVIDIA/cudf-spark/pull/16792)|[FEA] Add Iceberg dictionary filter timing metric [reduced-it]|
+|[#16733](https://github.com/NVIDIA/cudf-spark/pull/16733)|Add tests for unpadded CORRECTED yyyy/MM/dd dates|
+|[#16053](https://github.com/NVIDIA/cudf-spark/pull/16053)|Rename Maven artifacts for the cuDF Spark project|
+|[#16083](https://github.com/NVIDIA/cudf-spark/pull/16083)|[SKILLS] Update artifact references for cuDF Spark|
+|[#16842](https://github.com/NVIDIA/cudf-spark/pull/16842)|Fix standalone integration-test compilation of cancellation probe [reduced-it]|
+|[#16845](https://github.com/NVIDIA/cudf-spark/pull/16845)|Do not use broadcast producer locality to place driverless join tasks  [reduced-it]|
+|[#16835](https://github.com/NVIDIA/cudf-spark/pull/16835)|Fix databricks state write context [reduced-it]|
+|[#14073](https://github.com/NVIDIA/cudf-spark/pull/14073)|Split the R2C host-to-GPU transfer and conversion when a retry asks for a split|
+|[#16719](https://github.com/NVIDIA/cudf-spark/pull/16719)|Optionally release the GPU semaphore while HostColumnarToGpu pulls host batches|
+|[#16773](https://github.com/NVIDIA/cudf-spark/pull/16773)|Add Spark 4.0.5 shim support|
+|[#16797](https://github.com/NVIDIA/cudf-spark/pull/16797)|Fix shuffle buffer catalog adds and commits that a shuffle removal overtakes [reduced-it]|
+|[#16758](https://github.com/NVIDIA/cudf-spark/pull/16758)|Refactor hybrid reader parquet classes|
+|[#15769](https://github.com/NVIDIA/cudf-spark/pull/15769)|Add history metrics store MVP|
+|[#16669](https://github.com/NVIDIA/cudf-spark/pull/16669)|Support corrected timestamp fractions and offsets on GPU|
+|[#16039](https://github.com/NVIDIA/cudf-spark/pull/16039)|Enable non-UTC ORC timestamp GPU writes|
+|[#16720](https://github.com/NVIDIA/cudf-spark/pull/16720)|Add opt-in driverless GPU broadcast joins|
+|[#16724](https://github.com/NVIDIA/cudf-spark/pull/16724)|[SkipRecovery] Restore CSV missing-field null tests|
+|[#16681](https://github.com/NVIDIA/cudf-spark/pull/16681)|[DOC] Clarify agent testing and premerge requests [skip ci]|
+|[#16786](https://github.com/NVIDIA/cudf-spark/pull/16786)|Fix Spark master GroupPartitionsExec test shim[reduced-it]|
+|[#16801](https://github.com/NVIDIA/cudf-spark/pull/16801)|Fix stale Databricks Parquet provider baseline [skip ci]|
+|[#16732](https://github.com/NVIDIA/cudf-spark/pull/16732)|Harden shim source generation and restore test coverage|
+|[#16602](https://github.com/NVIDIA/cudf-spark/pull/16602)|Audit Spark package-private access and root-load Parquet cache readers|
+|[#16518](https://github.com/NVIDIA/cudf-spark/pull/16518)|Handle rows-only sides and count-only joins in nested loop joins|
+|[#16670](https://github.com/NVIDIA/cudf-spark/pull/16670)|Enable compatible floating-point ROUND/BROUND at scale zero|
+|[#16745](https://github.com/NVIDIA/cudf-spark/pull/16745)|Shorten cast and array temporary lifetimes|
+|[#16597](https://github.com/NVIDIA/cudf-spark/pull/16597)|Add unified reader loop and shared Java utilities [reduced-it]|
+|[#16785](https://github.com/NVIDIA/cudf-spark/pull/16785)|Xfail AST JIT tests on Dataproc Serverless|
+|[#16781](https://github.com/NVIDIA/cudf-spark/pull/16781)|Fix fixed-depth cause assertion in RapidsShuffleThreadedWriterSuite InterruptedException test|
+|[#16772](https://github.com/NVIDIA/cudf-spark/pull/16772)|Stop the shuffle buffer catalog from closing batches it does not own|
+|[#16777](https://github.com/NVIDIA/cudf-spark/pull/16777)|Turn off field ID reads in the hybrid Parquet tests  [reduced-it]|
+|[#16608](https://github.com/NVIDIA/cudf-spark/pull/16608)|Shorten unbounded aggregate window resource lifetimes|
+|[#16717](https://github.com/NVIDIA/cudf-spark/pull/16717)|Copy accelerated ColumnarToRow rows to the host inside the retry attempt|
+|[#16727](https://github.com/NVIDIA/cudf-spark/pull/16727)|Add GPU support for Databricks Delta MERGE ChecksumExpression|
+|[#16534](https://github.com/NVIDIA/cudf-spark/pull/16534)|Integrate cuDF hybrid parquet reader for PERFILE mode|
+|[#16728](https://github.com/NVIDIA/cudf-spark/pull/16728)|Withdraw an unanswered UCX metadata request when its task ends [reduced-it]|
+|[#16748](https://github.com/NVIDIA/cudf-spark/pull/16748)|Add Google mirror to mitigate 429 from Maven Central [skip ci]|
+|[#16688](https://github.com/NVIDIA/cudf-spark/pull/16688)|Fix version checks in tests and CI for multi-digit patch releases [reduced-it]|
+|[#16744](https://github.com/NVIDIA/cudf-spark/pull/16744)|Fix JSON parser creation for Spark 5|
+|[#16679](https://github.com/NVIDIA/cudf-spark/pull/16679)|Simplify map resource scopes and avoid a regex list copy|
+|[#16536](https://github.com/NVIDIA/cudf-spark/pull/16536)|Expose data transfer metric during GPU partitioning|
+|[#16595](https://github.com/NVIDIA/cudf-spark/pull/16595)|Use shared shim source inheritance in public builds|
+|[#16549](https://github.com/NVIDIA/cudf-spark/pull/16549)|Pin shared Spark installation dependency generator|
+|[#16658](https://github.com/NVIDIA/cudf-spark/pull/16658)|Clear query-plan capture between test suites|
+|[#16723](https://github.com/NVIDIA/cudf-spark/pull/16723)|Catch ImportError for the optional protobuf import in protobuf_test|
+|[#16530](https://github.com/NVIDIA/cudf-spark/pull/16530)|Prevent unsafe GPU round-robin shuffle retries|
+|[#16709](https://github.com/NVIDIA/cudf-spark/pull/16709)|[ci]: allow overriding the download command and spark distribution url [skip ci]|
+|[#16632](https://github.com/NVIDIA/cudf-spark/pull/16632)|Copy each Arrow batch into host columns when HostColumnarToGpu receives it|
+|[#16663](https://github.com/NVIDIA/cudf-spark/pull/16663)|Return an error when a UCX metadata request fails [reduced-it]|
+|[#16596](https://github.com/NVIDIA/cudf-spark/pull/16596)|Add unified reader ownership contracts in Java [reduced-it]|
+|[#16667](https://github.com/NVIDIA/cudf-spark/pull/16667)|Enable Delta integration tests in DBR 18.3 premerge CI|
+|[#16682](https://github.com/NVIDIA/cudf-spark/pull/16682)|Exclude cached scan op time from consumers under TableCacheQueryStageExec|
+|[#16183](https://github.com/NVIDIA/cudf-spark/pull/16183)|Accelerate DML writes to DV-enabled tables on Databricks 17.3/18.3|
+|[#16444](https://github.com/NVIDIA/cudf-spark/pull/16444)|[FEA] Support Iceberg Variant post-processing [reduced-it]|
+|[#16301](https://github.com/NVIDIA/cudf-spark/pull/16301)|[SkipRecovery] Fix managed Delta writes on Databricks|
+|[#16665](https://github.com/NVIDIA/cudf-spark/pull/16665)|[DOC] Update Zstandard homepage link [skip ci]|
+|[#16659](https://github.com/NVIDIA/cudf-spark/pull/16659)|Remove obsolete Databricks shim sources and references|
+|[#16642](https://github.com/NVIDIA/cudf-spark/pull/16642)|Fix DBR 18.3 GPU MERGE type mismatch with schema evolution|
+|[#16654](https://github.com/NVIDIA/cudf-spark/pull/16654)|Fix Unhex tests on Spark 3.4.0|
+|[#15876](https://github.com/NVIDIA/cudf-spark/pull/15876)|[FEA] Add Iceberg fast test matrix|
+|[#16546](https://github.com/NVIDIA/cudf-spark/pull/16546)|Promote shuffle and coalescing contracts to root-safe API|
+|[#16620](https://github.com/NVIDIA/cudf-spark/pull/16620)|Fix incorrect GPU partitioning and ordering metadata|
+|[#16516](https://github.com/NVIDIA/cudf-spark/pull/16516)|Turn a local read of removed caching-shuffle output into a fetch failure|
+|[#16498](https://github.com/NVIDIA/cudf-spark/pull/16498)|Promote selector contracts to root-safe API module|
+|[#16641](https://github.com/NVIDIA/cudf-spark/pull/16641)|[BUG] Allow quantifying escaped regex metacharacters|
+|[#16639](https://github.com/NVIDIA/cudf-spark/pull/16639)|Enable non-Delta integration tests in DBR 18.3 premerge CI|
+|[#15312](https://github.com/NVIDIA/cudf-spark/pull/15312)|Add experimental Project AST JIT for integral add and multiply|
+|[#16507](https://github.com/NVIDIA/cudf-spark/pull/16507)|Support regex inline flags whose scope crosses a choice alternative|
+|[#16348](https://github.com/NVIDIA/cudf-spark/pull/16348)|Accelerate Spark unhex with GPU decoding|
+|[#16252](https://github.com/NVIDIA/cudf-spark/pull/16252)|Enable key-only range sampling for seeded random clustering keys|
+|[#16443](https://github.com/NVIDIA/cudf-spark/pull/16443)|[FEA] Support Iceberg Variant schema conversion [reduced-it]|
+|[#16618](https://github.com/NVIDIA/cudf-spark/pull/16618)|Fix CSV shim selection on DBR 18.3|
+|[#16350](https://github.com/NVIDIA/cudf-spark/pull/16350)|Add GPU Parquet support for Delta server-side planned scans|
+|[#16532](https://github.com/NVIDIA/cudf-spark/pull/16532)|from_protobuf: Decode nested and repeated proto2 message fields on the GPU|
+|[#16612](https://github.com/NVIDIA/cudf-spark/pull/16612)|Enable Delta Lake builds for DBR 18.3|
+|[#16476](https://github.com/NVIDIA/cudf-spark/pull/16476)|Complete a close deferred by a failed spill|
+|[#16360](https://github.com/NVIDIA/cudf-spark/pull/16360)|Shorten final hash join resource lifetimes|
+|[#16524](https://github.com/NVIDIA/cudf-spark/pull/16524)|Allow EmptyRelationExec in ORC null column rows test|
+|[#16604](https://github.com/NVIDIA/cudf-spark/pull/16604)|[DOC] Fix wording for default-on float and incompat configs [skip ci]|
+|[#16548](https://github.com/NVIDIA/cudf-spark/pull/16548)|Fix duplicate RapidsErrorUtils shim selection for DBR 17.3|
+|[#16558](https://github.com/NVIDIA/cudf-spark/pull/16558)|Fix DBR 18.3 Delta dependency documentation [skip ci]|
+|[#16357](https://github.com/NVIDIA/cudf-spark/pull/16357)|Match Spark CORRECTED CSV date parsing|
+|[#16500](https://github.com/NVIDIA/cudf-spark/pull/16500)|Add JSON extreme exponent regression coverage [reduced-it]|
+|[#16527](https://github.com/NVIDIA/cudf-spark/pull/16527)|Fix variant integration tests on DBR 18.3 by disabling shredded Variant reads|
+|[#16529](https://github.com/NVIDIA/cudf-spark/pull/16529)|Fix Avro corrupt-file test for DBR 18.3|
+|[#16496](https://github.com/NVIDIA/cudf-spark/pull/16496)|Respect conditional timestamp evaluation|
+|[#16525](https://github.com/NVIDIA/cudf-spark/pull/16525)|Add DBR 18.3 Delta write and MERGE implementation|
+|[#16425](https://github.com/NVIDIA/cudf-spark/pull/16425)|Add non-authoritative shim source inspector and shadow resolver|
+|[#16390](https://github.com/NVIDIA/cudf-spark/pull/16390)|Support Delta DataSource V2 batch scans on GPU|
+|[#16370](https://github.com/NVIDIA/cudf-spark/pull/16370)|Promote join decision contracts to root-safe columnar module|
+|[#16459](https://github.com/NVIDIA/cudf-spark/pull/16459)|Add spark-filter to cudf-ast conversion for hybrid parquet reader|
+|[#16420](https://github.com/NVIDIA/cudf-spark/pull/16420)|Build Databricks directly against /databricks/jars|
+|[#16440](https://github.com/NVIDIA/cudf-spark/pull/16440)|Shorten interval and sequence resource lifetimes|
+|[#16472](https://github.com/NVIDIA/cudf-spark/pull/16472)|Fall back to CPU for encrypted Iceberg tables|
+|[#16452](https://github.com/NVIDIA/cudf-spark/pull/16452)|from_protobuf: Add GPU decode for top-level proto2 fields|
+|[#16506](https://github.com/NVIDIA/cudf-spark/pull/16506)|Add premerge databricks aws2 fallback support|
+|[#16441](https://github.com/NVIDIA/cudf-spark/pull/16441)|Add automated shim compatibility checks for PR review|
+|[#16517](https://github.com/NVIDIA/cudf-spark/pull/16517)|Fix skewed BHJ executor broadcast skip test on DBR 18.3|
+|[#16520](https://github.com/NVIDIA/cudf-spark/pull/16520)|Migrate Markdown link checks to Lychee [skip ci]|
+|[#16504](https://github.com/NVIDIA/cudf-spark/pull/16504)|Fix DBR 18.3 protobuf descriptor compatibility shim|
+|[#16099](https://github.com/NVIDIA/cudf-spark/pull/16099)|[FEA] Add standalone distribution JAR inspection CLI|
+|[#16515](https://github.com/NVIDIA/cudf-spark/pull/16515)|Point Pandas UDF doc links at a tag-pinned Spark source [skip ci]|
+|[#16488](https://github.com/NVIDIA/cudf-spark/pull/16488)|Regexp replace word boundary|
+|[#16274](https://github.com/NVIDIA/cudf-spark/pull/16274)|Shorten aggregate resource lifetimes|
+|[#16438](https://github.com/NVIDIA/cudf-spark/pull/16438)|Decode input_file_name URIs in Parquet codec test helpers|
+|[#16479](https://github.com/NVIDIA/cudf-spark/pull/16479)|Fix compressed shuffle buffer reconstruction|
+|[#16468](https://github.com/NVIDIA/cudf-spark/pull/16468)|Add DBR 18.3 Delta reader layer and share DBR 17.3 reader code|
+|[#16293](https://github.com/NVIDIA/cudf-spark/pull/16293)|Remove unused cast, cache, and JSON-path helpers|
+|[#16474](https://github.com/NVIDIA/cudf-spark/pull/16474)|Remove duplicated POM boilerplate|
+|[#16422](https://github.com/NVIDIA/cudf-spark/pull/16422)|Answer a failed UCX shuffle transfer request with an error reply [reduced-it]|
+|[#16482](https://github.com/NVIDIA/cudf-spark/pull/16482)|[DOC] merge release/26.10 into main|
+|[#16407](https://github.com/NVIDIA/cudf-spark/pull/16407)|Promote aggregate buffer bridges to the JAR root|
+|[#16449](https://github.com/NVIDIA/cudf-spark/pull/16449)|Fail the build on Scaladoc warnings|
+|[#16354](https://github.com/NVIDIA/cudf-spark/pull/16354)|Fix PCBS null handling for nested array elements|
+|[#16448](https://github.com/NVIDIA/cudf-spark/pull/16448)|Fix OOM injection thread classification for async helpers|
+|[#16451](https://github.com/NVIDIA/cudf-spark/pull/16451)|Fix Spark 5 decimal precision error shim|
+|[#16221](https://github.com/NVIDIA/cudf-spark/pull/16221)|Prevent device release before post-spill synchronization|
+|[#16263](https://github.com/NVIDIA/cudf-spark/pull/16263)|Preserve CSV BOM data and add JSON split retry|
+|[#16059](https://github.com/NVIDIA/cudf-spark/pull/16059)|Move regex and metric helpers to root-safe API|
+|[#16391](https://github.com/NVIDIA/cudf-spark/pull/16391)|Refactor shared Delta sources for DBR 14.3, 17.3 and 18.3|
+|[#16418](https://github.com/NVIDIA/cudf-spark/pull/16418)|Add shim source inheritance graph validation|
+|[#16453](https://github.com/NVIDIA/cudf-spark/pull/16453)|Include GPU details in Databricks failure summaries  [reduced-it]|
+|[#16403](https://github.com/NVIDIA/cudf-spark/pull/16403)|Fix acosh and asinh on DBR 18.3  [reduced-it]|
+|[#16430](https://github.com/NVIDIA/cudf-spark/pull/16430)|Fix DBR 18.3 ORC error assertions|
+|[#16338](https://github.com/NVIDIA/cudf-spark/pull/16338)|Promote configuration descriptors to root-safe API|
+|[#16399](https://github.com/NVIDIA/cudf-spark/pull/16399)|Improve Databricks shutdown, diagnostics and startup recovery  [reduced-it]|
+|[#16409](https://github.com/NVIDIA/cudf-spark/pull/16409)|Shorten GPU sampling resource lifetimes|
+|[#16335](https://github.com/NVIDIA/cudf-spark/pull/16335)|from_protobuf: Add top-level proto2 schema extraction and validation  [reduced-it]|
+|[#16415](https://github.com/NVIDIA/cudf-spark/pull/16415)|Accept DBR 18.3 sequence boundary error wording|
+|[#16400](https://github.com/NVIDIA/cudf-spark/pull/16400)|Fix LZ4 test classpath conflict with Spark 4.2|
+|[#16414](https://github.com/NVIDIA/cudf-spark/pull/16414)|Cover Iceberg nested list type promotion|
+|[#16412](https://github.com/NVIDIA/cudf-spark/pull/16412)|Fix DBR 18.3 Parquet missing-struct shim selection|
+|[#16405](https://github.com/NVIDIA/cudf-spark/pull/16405)|Fix auto merge conflict 16392 [skip ci]|
+|[#16037](https://github.com/NVIDIA/cudf-spark/pull/16037)|[SkipRecovery] Fix Parquet schema evolution for missing nested fields|
+|[#16327](https://github.com/NVIDIA/cudf-spark/pull/16327)|Shorten retry split resource lifetimes|
+|[#16361](https://github.com/NVIDIA/cudf-spark/pull/16361)|Fix PCBS caching for nested UDTs|
+|[#16344](https://github.com/NVIDIA/cudf-spark/pull/16344)|Enable GZIP compression for GPU Parquet writes|
+|[#16309](https://github.com/NVIDIA/cudf-spark/pull/16309)|Copy the row the PCBS CPU writer carries into the next batch  [reduced-it]|
+|[#16291](https://github.com/NVIDIA/cudf-spark/pull/16291)|Add Databricks Runtime 18.3 core support|
+|[#16379](https://github.com/NVIDIA/cudf-spark/pull/16379)|Restore spill disk test configuration coverage|
+|[#16377](https://github.com/NVIDIA/cudf-spark/pull/16377)|Improve Spark and pytest failure diagnostics|
+|[#16382](https://github.com/NVIDIA/cudf-spark/pull/16382)|Merge release/26.10 into main|
+|[#16275](https://github.com/NVIDIA/cudf-spark/pull/16275)|[SkipRecovery] Reject out-of-range time fields in GPU text timestamps|
+|[#16356](https://github.com/NVIDIA/cudf-spark/pull/16356)|Test INSERT BY NAME schema rejection with auto-merge disabled|
+|[#16303](https://github.com/NVIDIA/cudf-spark/pull/16303)|Support binary type in min/max aggregations|
+|[#16330](https://github.com/NVIDIA/cudf-spark/pull/16330)|[shuffle test]: disable unsupported shuffle checksums for UCX and MULTITHREADED on Spark 4.2+ [skip ci]|
+|[#16336](https://github.com/NVIDIA/cudf-spark/pull/16336)|Promote multi-format reader contracts to root-safe API|
+|[#16375](https://github.com/NVIDIA/cudf-spark/pull/16375)|Fix missing LZ4 test dependency in Databricks builds|
+|[#16190](https://github.com/NVIDIA/cudf-spark/pull/16190)|Acquire the GPU semaphore before claiming a shared hash build|
+|[#16288](https://github.com/NVIDIA/cudf-spark/pull/16288)|Handle rows-only batches in hash partitioning and GpuTopN|
+|[#16279](https://github.com/NVIDIA/cudf-spark/pull/16279)|Keep the UCX shuffle send loop alive when cached shuffle output is removed [reduced-it]|
+|[#16297](https://github.com/NVIDIA/cudf-spark/pull/16297)|Support descending exact percentiles [reduced-it]|
+|[#16353](https://github.com/NVIDIA/cudf-spark/pull/16353)|Fix REST catalog codecs in Iceberg row-lineage tests [skip ci]|
+|[#16326](https://github.com/NVIDIA/cudf-spark/pull/16326)|Fix task interruption deadlock during disk spill|
+|[#16160](https://github.com/NVIDIA/cudf-spark/pull/16160)|Promote expression, window, and metadata models to root-safe API|
+|[#16328](https://github.com/NVIDIA/cudf-spark/pull/16328)|Enable corrected CSV dates in non-UTC time zones [reduced-it]|
+|[#15988](https://github.com/NVIDIA/cudf-spark/pull/15988)|[SkipRecovery] Test Float/Double to_json semantic parity|
+|[#16296](https://github.com/NVIDIA/cudf-spark/pull/16296)|Fix shuffle channel partition byte accounting|
+|[#16342](https://github.com/NVIDIA/cudf-spark/pull/16342)|Test CDF enabled non data changing writes with Delta 4.2+|
+|[#16316](https://github.com/NVIDIA/cudf-spark/pull/16316)|Test Delta 4.2 forced statistics collection with GPU scans|
+|[#16337](https://github.com/NVIDIA/cudf-spark/pull/16337)|[DOC] Point rapidsai/cudf issue links at NVIDIA/cudf [skip ci]|
+|[#16023](https://github.com/NVIDIA/cudf-spark/pull/16023)|from_protobuf: Add a Spark protobuf descriptor compatibility layer  [reduced-it]|
+|[#16322](https://github.com/NVIDIA/cudf-spark/pull/16322)|Add Databricks readiness host diagnostics  [reduced-it]|
+|[#15446](https://github.com/NVIDIA/cudf-spark/pull/15446)|[SkipRecovery] Recover repeated-key json_tuple test|
+|[#16319](https://github.com/NVIDIA/cudf-spark/pull/16319)|Fix auto merge conflict 16302 [skip ci]|
+|[#16306](https://github.com/NVIDIA/cudf-spark/pull/16306)|Test Delta INSERT BY NAME schema evolution on GPU|
+|[#16056](https://github.com/NVIDIA/cudf-spark/pull/16056)|Promote tree and Hive helpers to root-safe API|
+|[#16191](https://github.com/NVIDIA/cudf-spark/pull/16191)|Promote async producer contracts to root-safe API|
+|[#16277](https://github.com/NVIDIA/cudf-spark/pull/16277)|Support nullable exact percentile frequencies[reduced-it]|
+|[#16273](https://github.com/NVIDIA/cudf-spark/pull/16273)|Add infrastructure-only Databricks premerge fallback [reduced-it]|
+|[#16264](https://github.com/NVIDIA/cudf-spark/pull/16264)|Remove dead decimal overflow scopes and shorten ANSI timestamp temporaries|
+|[#16276](https://github.com/NVIDIA/cudf-spark/pull/16276)|Shorten fused CASE WHEN scalar lifetimes|
+|[#16071](https://github.com/NVIDIA/cudf-spark/pull/16071)|Support cached broadcast semi/anti joins via reusable FilteredJoin|
+|[#16036](https://github.com/NVIDIA/cudf-spark/pull/16036)|Support Iceberg v3 row lineage writes on GPU [reduced-it]|
+|[#16192](https://github.com/NVIDIA/cudf-spark/pull/16192)|[ci]: Run ucx shuffle tests with two executors [reduced-it]|
+|[#16265](https://github.com/NVIDIA/cudf-spark/pull/16265)|[SkipRecovery] Re-enable historical ORC reader cases|
+|[#16261](https://github.com/NVIDIA/cudf-spark/pull/16261)|[SkipRecovery] Restore JSON date parity coverage by Spark version|
+|[#16033](https://github.com/NVIDIA/cudf-spark/pull/16033)|[AutoSparkUT] Stabilize cached-table accumulator cleanup test [reduced-it]|
+|[#16238](https://github.com/NVIDIA/cudf-spark/pull/16238)|Shorten acosh temporary lifetimes in Spark 3.5.9 shim|
+|[#16245](https://github.com/NVIDIA/cudf-spark/pull/16245)|Extend pre-epoch ORC writer coverage|
+|[#16262](https://github.com/NVIDIA/cudf-spark/pull/16262)|Fix Markdown link for libcudf partitioning documentation link [skip ci]|
+|[#15972](https://github.com/NVIDIA/cudf-spark/pull/15972)|[SkipRecovery] Restore randomized regex and decimal window coverage [reduced-it]|
+|[#16241](https://github.com/NVIDIA/cudf-spark/pull/16241)|Fix remaining Spark 5 collation and Parquet nanos tests [reduced-it]|
+|[#16227](https://github.com/NVIDIA/cudf-spark/pull/16227)|Read one attempt per map under spark.shuffle.useOldFetchProtocol [reduced-it]|
+|[#16231](https://github.com/NVIDIA/cudf-spark/pull/16231)|Restore the interrupt status in safeClose and close writer output after a failed write [reduced-it]|
+|[#16217](https://github.com/NVIDIA/cudf-spark/pull/16217)|Support Spark 5 exact percentile interpolation [reduced-it]|
+|[#16246](https://github.com/NVIDIA/cudf-spark/pull/16246)|Fix ORC negative-nanos borrow test input [reduced-it]|
+|[#16239](https://github.com/NVIDIA/cudf-spark/pull/16239)|Update ORC timestamp borrow documentation [skip ci]|
+|[#16211](https://github.com/NVIDIA/cudf-spark/pull/16211)|Fix stale GpuGroupPartitionsExec grouping on Spark 5[reduced-it]|
+|[#16186](https://github.com/NVIDIA/cudf-spark/pull/16186)|Handle rows-only batches in GPU shuffle slicing and batch concatenation [reduced-it]|
+|[#16212](https://github.com/NVIDIA/cudf-spark/pull/16212)|Fix Spark 5 Python output metrics protocol[reduced-it]|
+|[#16209](https://github.com/NVIDIA/cudf-spark/pull/16209)|Stop the markdown link check failing and stalling on HTTP 429 [skip ci]|
+|[#16187](https://github.com/NVIDIA/cudf-spark/pull/16187)|Remove the UCX 1.10 ucx.activeMessages.forceRndv config [reduced-it]|
+|[#16155](https://github.com/NVIDIA/cudf-spark/pull/16155)|Reserve both UCX device bounce buffer pools under the ASYNC pool [reduced-it]|
+|[#16181](https://github.com/NVIDIA/cudf-spark/pull/16181)|Fix dropDuplicates comparisons and Maven 3.10 builds [reduced-it]|
+|[#16136](https://github.com/NVIDIA/cudf-spark/pull/16136)|Scope failed caching-writer cleanup to the writer's own shuffle buffers|
+|[#16150](https://github.com/NVIDIA/cudf-spark/pull/16150)|Remove the unused UCX managementServerHost and managementConnectionTimeout configs [reduced-it]|
+|[#16135](https://github.com/NVIDIA/cudf-spark/pull/16135)|Half gpu kudo read host mem|
+|[#16127](https://github.com/NVIDIA/cudf-spark/pull/16127)|Bump up version to 26.12 [reduced-it]|
 
 ## Release 26.10
 
@@ -179,6 +704,7 @@ Generated on 2026-12-01
 ### PRs
 |||
 |:---|:---|
+|[#17198](https://github.com/NVIDIA/cudf-spark/pull/17198)|Refresh the v26.10.1 release changelog for Delta Lake 4.3.2.x [skip ci]|
 |[#17176](https://github.com/NVIDIA/cudf-spark/pull/17176)|Allow Delta Lake 4.3.2.x patch releases in the Delta 4.3 runtime shim|
 |[#17165](https://github.com/NVIDIA/cudf-spark/pull/17165)|Update CHANGELOG for the v26.10.1 release [skip ci]|
 |[#17164](https://github.com/NVIDIA/cudf-spark/pull/17164)|[DOC] Update download links for v26.10.1 [skip ci]|
@@ -243,6 +769,7 @@ Generated on 2026-12-01
 |[#16055](https://github.com/NVIDIA/cudf-spark/pull/16055)|Move stable scalar helpers to root-safe modules|
 |[#15992](https://github.com/NVIDIA/cudf-spark/pull/15992)|Add Delta 4.3 provider and runtime with basic features|
 |[#16103](https://github.com/NVIDIA/cudf-spark/pull/16103)|Make build info event root-safe across runtimes|
+|[#15080](https://github.com/NVIDIA/cudf-spark/pull/15080)|Fix byte position accounting in cached batch output [reduced-it]|
 |[#15717](https://github.com/NVIDIA/cudf-spark/pull/15717)|Support Iceberg v3 deletion vector writes on GPU [reduced-it]|
 |[#16057](https://github.com/NVIDIA/cudf-spark/pull/16057)|Document RapidsConf entry placement for agents [skip ci]|
 |[#16060](https://github.com/NVIDIA/cudf-spark/pull/16060)|Shorten Variant integer-cast resource lifetimes|
@@ -523,289 +1050,6 @@ Generated on 2026-12-01
 |[#15399](https://github.com/NVIDIA/cudf-spark/pull/15399)|Update dependency version JNI, private, hybrid to 26.10.0-SNAPSHOT|
 |[#15371](https://github.com/NVIDIA/cudf-spark/pull/15371)|Reduce premerge integration test combinations [reduced-it]|
 |[#15387](https://github.com/NVIDIA/cudf-spark/pull/15387)|Bump up version to 26.10|
-
-## Release 26.08
-
-### Features
-|||
-|:---|:---|
-|[#15263](https://github.com/NVIDIA/cudf-spark/issues/15263)|[FEA] Delta Lake DB-17.3: Enable GPU data-file writes for managed CTAS/RTAS|
-|[#10159](https://github.com/NVIDIA/cudf-spark/issues/10159)|[FEA] provide configuration to automatically set spark.shuffle.manager|
-|[#15272](https://github.com/NVIDIA/cudf-spark/issues/15272)|[FEA] Add support for Apache Spark 3.5.9|
-|[#15168](https://github.com/NVIDIA/cudf-spark/issues/15168)|[FEA] Remove shim for Databricks 13.3|
-|[#15270](https://github.com/NVIDIA/cudf-spark/issues/15270)|[FEA] Add support for Apache Spark 4.0.4|
-|[#15271](https://github.com/NVIDIA/cudf-spark/issues/15271)|[FEA] Add support for Apache Spark 4.1.3|
-|[#14599](https://github.com/NVIDIA/cudf-spark/issues/14599)|[FEA] Delta Lake DB-17.3: Enable GPU OPTIMIZE + auto-compaction|
-|[#14624](https://github.com/NVIDIA/cudf-spark/issues/14624)|[FEA] Add support for Apache Spark 4.2.0|
-|[#14960](https://github.com/NVIDIA/cudf-spark/issues/14960)|[FEA] Support multiple order-by columns for RANGE window functions|
-|[#14853](https://github.com/NVIDIA/cudf-spark/issues/14853)|[FEA] Add support for Apache Iceberg 1.11|
-|[#13649](https://github.com/NVIDIA/cudf-spark/issues/13649)|[FEA] BinaryType support for HostColumnarToGpu|
-|[#15065](https://github.com/NVIDIA/cudf-spark/issues/15065)|[FEA] Add support for Apache Spark 4.0.3|
-|[#14832](https://github.com/NVIDIA/cudf-spark/issues/14832)|[FEA] Add support for Spark 4.1.2|
-
-### Performance
-|||
-|:---|:---|
-|[#14868](https://github.com/NVIDIA/cudf-spark/issues/14868)|[FEA][Follow-up] Emit multiple batches from GpuProjectExec split-retry instead of concatenating|
-
-### Bugs Fixed
-|||
-|:---|:---|
-|[#15449](https://github.com/NVIDIA/cudf-spark/issues/15449)|[BUG] ORC timestamp reads produce incorrect results in non-UTC DST timezones|
-|[#15499](https://github.com/NVIDIA/cudf-spark/issues/15499)|[BUG] RapidsShuffleThreadedWriterSuite leaks host buffers in Spark 340 focused run|
-|[#14731](https://github.com/NVIDIA/cudf-spark/issues/14731)|[AUDIT 4.2] [SPARK-54830][CORE] Enable checksum based indeterminate shuffle retry by default|
-|[#15394](https://github.com/NVIDIA/cudf-spark/issues/15394)|[BUG] Spark 4 Delta RTAS fails on GPU because staged table lacks TRUNCATE support|
-|[#14741](https://github.com/NVIDIA/cudf-spark/issues/14741)|[BUG] regexp_replace does not validate replacement backref ranges; out-of-range `$N` silently substitutes empty where Spark CPU throws|
-|[#15390](https://github.com/NVIDIA/cudf-spark/issues/15390)|[BUG] Spark 3.5.9 package build cannot resolve CreateNamedStructShims|
-|[#15234](https://github.com/NVIDIA/cudf-spark/issues/15234)|[BUG] Delta merge into write falls back from GPU due to unsupported CheckOverflowInTableWrite on Databricks 17.3|
-|[#15317](https://github.com/NVIDIA/cudf-spark/issues/15317)|[AI-AUDIT] Harden GPU ORC Reader close under interrupt like SPARK-57958|
-|[#15318](https://github.com/NVIDIA/cudf-spark/issues/15318)|[AI-AUDIT] Mirror SPARK-56045 Parquet UNKNOWN annotation config in GPU schema clipping|
-|[#15293](https://github.com/NVIDIA/cudf-spark/issues/15293)|[BUG] string split anchor fuzz test fails with cuDF Glushkov fast path|
-|[#14744](https://github.com/NVIDIA/cudf-spark/issues/14744)|[BUG] Transpiler truncates supplementary codepoints (`\\x{1F600}` becomes U+F600); silent wrong matches for non-BMP characters|
-|[#15004](https://github.com/NVIDIA/cudf-spark/issues/15004)|[BUG] GPU Parquet writing has a different statistics of the row group when a column has NaN value|
-|[#15316](https://github.com/NVIDIA/cudf-spark/issues/15316)|[AI-AUDIT] Mirror SPARK-57736 null-safe field names in GpuCreateNamedStruct.dataType|
-|[#14484](https://github.com/NVIDIA/cudf-spark/issues/14484)|[AI-AUDIT] Update GPU Python runners for runnerConf protocol change (SPARK-54615)|
-|[#15325](https://github.com/NVIDIA/cudf-spark/issues/15325)|[BUG] Multithreaded shuffle merge fails with IndexOutOfBounds for partial files >2g|
-|[#15226](https://github.com/NVIDIA/cudf-spark/issues/15226)|[BUG] Spark 4 AQE planning can construct GPU scans with a null SparkSession|
-|[#15256](https://github.com/NVIDIA/cudf-spark/issues/15256)|[BUG] test_parquet_interleaved_file_splits_partition_value_alignment fails with OSError: HDFS connection failed (CLASSPATH not set)|
-|[#15274](https://github.com/NVIDIA/cudf-spark/issues/15274)|[BUG] Iceberg REST catalog IT (Spark 3.5.0): 38 write tests fail because Parquet codec 'gzip' is not supported by GPU writer|
-|[#15287](https://github.com/NVIDIA/cudf-spark/issues/15287)|[BUG] test_regexp_replace_trailing_backslash_throws tests failing on premerge-CI on Databricks|
-|[#15122](https://github.com/NVIDIA/cudf-spark/issues/15122)|[non-BMP regex patterns] - GPU Execution Issue|
-|[#15275](https://github.com/NVIDIA/cudf-spark/issues/15275)|[BUG] CsvScanForIntervalSuite: castStringToDTInterval tests fail (sign inversion & null mismatch) across all Spark shims|
-|[#13723](https://github.com/NVIDIA/cudf-spark/issues/13723)|[BUG] cuda illegal memory access error while reading parquet files|
-|[#15266](https://github.com/NVIDIA/cudf-spark/issues/15266)|[Bug] `GpuRowToColumnarExec` omits terminal LIST offset, causing spill to corrupt batch|
-|[#15244](https://github.com/NVIDIA/cudf-spark/issues/15244)|[BUG] Changelog generator excludes PRs when commit messages contain bot co-author trailers|
-|[#14742](https://github.com/NVIDIA/cudf-spark/issues/14742)|[BUG] Replacement-string parser diverges from Java spec in five places: `\\N` as backref, trailing `\\`, bare `$X`, and malformed `${...}`|
-|[#14747](https://github.com/NVIDIA/cudf-spark/issues/14747)|[BUG] GpuRegExpUtils.getChoicesFromRegex flattens mixed sequences; `foo(cat|dog)` is treated as the character set `{f,o,cat,dog}` and replaced character-wise|
-|[#15203](https://github.com/NVIDIA/cudf-spark/issues/15203)|[BUG] test_delta_dv_cpu_bridge_filter_after_native_scan fails: 'Part of the plan is not columnar class FilterExec'|
-|[#14737](https://github.com/NVIDIA/cudf-spark/issues/14737)|[BUG] updateGroupsForExtract misses arms for RegexChoice and non-capturing RegexGroup; regexp_extract on `(a)|(b)` returns the wrong group|
-|[#15231](https://github.com/NVIDIA/cudf-spark/issues/15231)|[BUG] 3 test_from_json_allow_unquoted_control_chars* integration tests failed in pre merge|
-|[#15144](https://github.com/NVIDIA/cudf-spark/issues/15144)|[regex] RegexParser.countCaptureGroups omits RegexChoice — capture-group undercount|
-|[#14735](https://github.com/NVIDIA/cudf-spark/issues/14735)|[BUG] CudfRegexTranspiler.countCaptureGroups misses arms for `RegexChoice` and `RegexRepetition`; replacement-string semantics wrong for very common patterns|
-|[#14745](https://github.com/NVIDIA/cudf-spark/issues/14745)|[BUG] CudfRegexTranspiler.rewrite does not recurse into RegexCharacterRange endpoints; non-BMP / non-ASCII range endpoints get the wrong match|
-|[#15205](https://github.com/NVIDIA/cudf-spark/issues/15205)|[BUG] Nightly Scala 2.13 IT: test_collate_expr_fallback failed on Spark 4.x (ProjectExec not columnar)|
-|[#14739](https://github.com/NVIDIA/cudf-spark/issues/14739)|[BUG] RegexParser.parseHexDigit greedily consumes more than 2 hex digits for non-braced `\\xNN`; valid patterns rejected|
-|[#10350](https://github.com/NVIDIA/cudf-spark/issues/10350)|[BUG] Plugin shutdown should catch exceptions from subcomponent shutdown|
-|[#14748](https://github.com/NVIDIA/cudf-spark/issues/14748)|[BUG] transpileToSplittableString treats top-level `\\b` as literal backspace U+0008 instead of word boundary; `regexp_replace(..., '\\b', ...)` and `split(..., '\\b')` produce wrong results|
-|[#15006](https://github.com/NVIDIA/cudf-spark/issues/15006)|Drop the (\r\n)?$ regex line-anchor workaround in RegexParser once cuDF #22763 (CRLF EOL) lands|
-|[#15118](https://github.com/NVIDIA/cudf-spark/issues/15118)|[BUG] to_json on GPU emits unquoted NaN for float/double values|
-|[#15093](https://github.com/NVIDIA/cudf-spark/issues/15093)|[BUG] Delta Lake integration tests fail with NoClassDefFoundError: Could not initialize class DelegatingLogStore$ (Spark 3.3.0 / Ubuntu 24.04)|
-|[#15098](https://github.com/NVIDIA/cudf-spark/issues/15098)|[BUG] Iceberg REST catalog integration tests fail: java.lang.IllegalArgumentException: 'Part of the plan is not columnar' for V2 write execs|
-|[#15005](https://github.com/NVIDIA/cudf-spark/issues/15005)|[BUG] NDS hang: all task slots on some executors blocked until SparkContext timeout|
-|[#14967](https://github.com/NVIDIA/cudf-spark/issues/14967)|[BUG] Int truncation: GpuPartitioning serialized buffer position/length .toInt (#14471)|
-|[#14926](https://github.com/NVIDIA/cudf-spark/issues/14926)|[BUG] regexp_replace: user $N backrefs not remapped after the synthetic $ line-anchor group ((a$|b)(c), T$|(E) produce wrong output)|
-|[#15020](https://github.com/NVIDIA/cudf-spark/issues/15020)|[BUG] The script build/make-scala-version-build-files.sh fails while regenerating scala2.13/*.pom.xml files|
-|[#15062](https://github.com/NVIDIA/cudf-spark/issues/15062)|[BUG] Main branch build fails: GpuJsonToStructs.scala compile error - JSONUtils.FromJSONResult vs ColumnVector type mismatch|
-|[#14996](https://github.com/NVIDIA/cudf-spark/issues/14996)|RTCX failure loading nvJitLink/nvrtc in AST CompiledExpression tests across multiple Spark shims|
-|[#14574](https://github.com/NVIDIA/cudf-spark/issues/14574)|[BUG] PERFILE reader skips deletion vector filtering for zero-column scans|
-|[#14972](https://github.com/NVIDIA/cudf-spark/issues/14972)|[BUG] Spark SQL UI / History Server shows pre-AQE CPU plan for GPU plans (AQE final plan not reflected); GPU V2 write child operators missing|
-|[#14905](https://github.com/NVIDIA/cudf-spark/issues/14905)|[Iceberg][BUG] GPU Iceberg Parquet writer uses spark.sql.parquet.compression.codec; CPU Iceberg does not|
-|[#14582](https://github.com/NVIDIA/cudf-spark/issues/14582)|[BUG] Databricks nightly CI: test_buckets OOM failure (CPU) on DB 17.3|
-|[#14743](https://github.com/NVIDIA/cudf-spark/issues/14743)|[BUG] GpuRegExpUtils.backrefConversion consumes too many digits; `regexp_replace` mishandles `$N` followed by literal digits|
-
-### PRs
-|||
-|:---|:---|
-|[#15752](https://github.com/NVIDIA/cudf-spark/pull/15752)|Fix class-initialization deadlock between GpuOverrides and SparkShimImpl (26.08)|
-|[#15754](https://github.com/NVIDIA/cudf-spark/pull/15754)|[DOC] Update download links for v26.08.1 [skip ci]|
-|[#15678](https://github.com/NVIDIA/cudf-spark/pull/15678)|Exclude AWS Netty jars from Spark 4.1 S3Tables classpath|
-|[#15673](https://github.com/NVIDIA/cudf-spark/pull/15673)|Update changelog for the v26.08 release [skip ci]|
-|[#15672](https://github.com/NVIDIA/cudf-spark/pull/15672)|Update dependency version private to 26.08.1 [skip ci]|
-|[#15667](https://github.com/NVIDIA/cudf-spark/pull/15667)|Clarify Databricks shuffle config and fix install link [skip ci]|
-|[#15654](https://github.com/NVIDIA/cudf-spark/pull/15654)|Fix Iceberg support for Spark 4.1.2 and 4.1.3 [fast-ut]|
-|[#15548](https://github.com/NVIDIA/cudf-spark/pull/15548)|Update changelog for the v26.08 release [skip ci]|
-|[#15595](https://github.com/NVIDIA/cudf-spark/pull/15595)|Stabilize AQE SMJ-to-BHJ local-shuffle-reader unit test [fast-ut] [reduced-ci]|
-|[#15547](https://github.com/NVIDIA/cudf-spark/pull/15547)|Update dependency version JNI, private, hybrid to 26.08.0|
-|[#15599](https://github.com/NVIDIA/cudf-spark/pull/15599)|Fix mergeIdenticalProjects dropping alias-producing GpuProjects in DV predicate pushdown|
-|[#15597](https://github.com/NVIDIA/cudf-spark/pull/15597)|Preserve AQE coalesced hash partition boundaries|
-|[#15577](https://github.com/NVIDIA/cudf-spark/pull/15577)|[BUG] Fix Iceberg 1.9 constant conversion IllegalAccessError|
-|[#15450](https://github.com/NVIDIA/cudf-spark/pull/15450)|Fix non-UTC ORC timestamp read correctness  [fast-ut] [reduced-it]|
-|[#15555](https://github.com/NVIDIA/cudf-spark/pull/15555)|[BUG] Preserve GroupPartitionsExec CPU fallback partitioning|
-|[#15544](https://github.com/NVIDIA/cudf-spark/pull/15544)|Fall back to CPU for to_json sortKeys|
-|[#15509](https://github.com/NVIDIA/cudf-spark/pull/15509)|[DOC] update download page for 26.08 release [skip ci]|
-|[#15435](https://github.com/NVIDIA/cudf-spark/pull/15435)|Fix Iceberg S3 PerfIO access with split classloaders|
-|[#15518](https://github.com/NVIDIA/cudf-spark/pull/15518)|Avoid shell command injection in databricks CI scripts [fast-ut][reduced-it]|
-|[#15501](https://github.com/NVIDIA/cudf-spark/pull/15501)|[BUG] Fix SpillablePartialFileHandle host memory leak seen in tests only|
-|[#15397](https://github.com/NVIDIA/cudf-spark/pull/15397)|Preserve partial clustering across Spark versions|
-|[#15429](https://github.com/NVIDIA/cudf-spark/pull/15429)|Pass DSv2 WriteSummary from GPU MERGE commits|
-|[#15476](https://github.com/NVIDIA/cudf-spark/pull/15476)|Fix Scala 2.12 eta-expansion for verifyParquetMagic|
-|[#15378](https://github.com/NVIDIA/cudf-spark/pull/15378)|Checksum enable fallback fixes for Spark 4.2|
-|[#15462](https://github.com/NVIDIA/cudf-spark/pull/15462)|DV read tests with cdf should run with spark 353+|
-|[#15384](https://github.com/NVIDIA/cudf-spark/pull/15384)|Enable optimized S3 tail reads for Iceberg Parquet footers|
-|[#15428](https://github.com/NVIDIA/cudf-spark/pull/15428)|Fix Parquet UNKNOWN annotation IT writes on Dataproc|
-|[#15455](https://github.com/NVIDIA/cudf-spark/pull/15455)|Fix Spark 4.2 collect_set float buffer conversion for mixed aggs|
-|[#15420](https://github.com/NVIDIA/cudf-spark/pull/15420)|Skip Dataproc shuffle manager auto-configuration|
-|[#15416](https://github.com/NVIDIA/cudf-spark/pull/15416)|Match Spark 4.2 date_trunc overflow at Long.MinValue|
-|[#15411](https://github.com/NVIDIA/cudf-spark/pull/15411)|Fix OSS Delta RTAS on Spark 4.x+|
-|[#15368](https://github.com/NVIDIA/cudf-spark/pull/15368)|Support IF_NOT_CONTAINED filter type and loading inline deletion vectors for OSS delta|
-|[#15422](https://github.com/NVIDIA/cudf-spark/pull/15422)|  [skip ci] Fix Iceberg REST S3 path regression coverage|
-|[#15413](https://github.com/NVIDIA/cudf-spark/pull/15413)|Preserve BroadcastHashJoin isSkewJoin in GPU plan display|
-|[#15415](https://github.com/NVIDIA/cudf-spark/pull/15415)|Allow WriteFilesExec fallback for non-UTC ORC writes|
-|[#15366](https://github.com/NVIDIA/cudf-spark/pull/15366)|CheckOverflowInTableWrite Support|
-|[#15114](https://github.com/NVIDIA/cudf-spark/pull/15114)|Documentation updates for RAPIDS for Apache Spark -> NVIDIA cuDF plugin for Apache Spark rename|
-|[#15396](https://github.com/NVIDIA/cudf-spark/pull/15396)|Harden GPU ORC reader close under interrupt|
-|[#15408](https://github.com/NVIDIA/cudf-spark/pull/15408)|Add the missing DeletionVectorInfo constructor parameter|
-|[#15376](https://github.com/NVIDIA/cudf-spark/pull/15376)|Mirror SPARK-56045 Parquet UNKNOWN annotation in GPU schema clipping|
-|[#15360](https://github.com/NVIDIA/cudf-spark/pull/15360)|Fix double escaping of Iceberg S3 input-file URIs|
-|[#15320](https://github.com/NVIDIA/cudf-spark/pull/15320)|Add DBR 17.3 Delta CTAS/RTAS support and fix optimized writes|
-|[#15388](https://github.com/NVIDIA/cudf-spark/pull/15388)|Add Spark 3.5.9 support for CreateNamedStruct shims|
-|[#14544](https://github.com/NVIDIA/cudf-spark/pull/14544)|Support DST timezones conversion for ORC|
-|[#15372](https://github.com/NVIDIA/cudf-spark/pull/15372)|Support collect_set RESPECT NULLS|
-|[#15285](https://github.com/NVIDIA/cudf-spark/pull/15285)|Auto-configure the RAPIDS shuffle manager|
-|[#15286](https://github.com/NVIDIA/cudf-spark/pull/15286)|Add support for Apache Spark 3.5.9|
-|[#15381](https://github.com/NVIDIA/cudf-spark/pull/15381)|Re-enable string split anchor fuzz test|
-|[#14869](https://github.com/NVIDIA/cudf-spark/pull/14869)|[BUG] Fix regex parser truncating supplementary codepoints in \\x{...} escapes|
-|[#15375](https://github.com/NVIDIA/cudf-spark/pull/15375)|Enable unwrap cast max literal test|
-|[#15358](https://github.com/NVIDIA/cudf-spark/pull/15358)|Fix named struct dataType null field names|
-|[#15276](https://github.com/NVIDIA/cudf-spark/pull/15276)|Remove Databricks 13.3 shim support|
-|[#15331](https://github.com/NVIDIA/cudf-spark/pull/15331)|Refactor regex group parsing and explicitly reject unsupported group types|
-|[#15355](https://github.com/NVIDIA/cudf-spark/pull/15355)|Support quantified \D and \W in regex patterns|
-|[#15327](https://github.com/NVIDIA/cudf-spark/pull/15327)|Fix SpillablePartialFileHandle read overflow when written more than 2GB|
-|[#15322](https://github.com/NVIDIA/cudf-spark/pull/15322)|Handle collect_set signed zeros by Scala version|
-|[#15313](https://github.com/NVIDIA/cudf-spark/pull/15313)|Add Spark 4.0.4 shim support|
-|[#15208](https://github.com/NVIDIA/cudf-spark/pull/15208)|Prevent multithreaded shuffle merger deadlock|
-|[#15310](https://github.com/NVIDIA/cudf-spark/pull/15310)|Add Spark 4.1.3 shim support|
-|[#15303](https://github.com/NVIDIA/cudf-spark/pull/15303)|[BUG] Parse Java lookahead groups as (?=) and (?!)|
-|[#15252](https://github.com/NVIDIA/cudf-spark/pull/15252)|[BUG] Trigger liquid clustering in Delta Lake integration tests|
-|[#15278](https://github.com/NVIDIA/cudf-spark/pull/15278)|Add DBR 17.3 Delta liquid clustering support|
-|[#15302](https://github.com/NVIDIA/cudf-spark/pull/15302)|Align opportunistic PerfIO S3 enablement|
-|[#15277](https://github.com/NVIDIA/cudf-spark/pull/15277)|[BUG] Run GPU AQE planning with registered SparkSession|
-|[#15279](https://github.com/NVIDIA/cudf-spark/pull/15279)|Add Spark 4.2 shim support|
-|[#15301](https://github.com/NVIDIA/cudf-spark/pull/15301)|Normalize blossom-ci allowlist [skip ci]|
-|[#15289](https://github.com/NVIDIA/cudf-spark/pull/15289)|Fix test_parquet_interleaved_file_splits_partition_value_alignment on GCS again|
-|[#15153](https://github.com/NVIDIA/cudf-spark/pull/15153)|Add skipped-path coverage for skewed BHJ private optimizer|
-|[#15295](https://github.com/NVIDIA/cudf-spark/pull/15295)|Fix Iceberg REST compression defaults|
-|[#15290](https://github.com/NVIDIA/cudf-spark/pull/15290)|Fix regexp_replace no-op when '+' is the only metacharacter|
-|[#15296](https://github.com/NVIDIA/cudf-spark/pull/15296)|Append new authorized user to blossom-ci allowlist [skip ci]|
-|[#15258](https://github.com/NVIDIA/cudf-spark/pull/15258)|[SkipRecovery] Re-enable Spark 3.5 Hive simple UDF test|
-|[#15297](https://github.com/NVIDIA/cudf-spark/pull/15297)|[DOC] update download page for 26.06.1 release [skip ci]|
-|[#15291](https://github.com/NVIDIA/cudf-spark/pull/15291)|Fix regexp_replace error assertions on Databricks|
-|[#14961](https://github.com/NVIDIA/cudf-spark/pull/14961)|Support for multi orderby columns for RANGE window functions|
-|[#15210](https://github.com/NVIDIA/cudf-spark/pull/15210)|[AutoSparkUT] Fix ORC reads with missing nested fields|
-|[#15280](https://github.com/NVIDIA/cudf-spark/pull/15280)|[BUG] Handle null regex captures in interval and regexp_extract_all|
-|[#15267](https://github.com/NVIDIA/cudf-spark/pull/15267)|Fix missing terminal list offset in `GpuRowToColumnarExec#fillBatch`|
-|[#15260](https://github.com/NVIDIA/cudf-spark/pull/15260)|[AutoSparkUT] Re-enable Iceberg delete fallback test|
-|[#15261](https://github.com/NVIDIA/cudf-spark/pull/15261)|Fix changelog filtering for bot co-author trailers [skip ci]|
-|[#15259](https://github.com/NVIDIA/cudf-spark/pull/15259)|[AutoSparkUT] Re-enable escaped json_tuple test|
-|[#14862](https://github.com/NVIDIA/cudf-spark/pull/14862)|[BUG] Fix regex replacement-string parser Java spec gaps|
-|[#15262](https://github.com/NVIDIA/cudf-spark/pull/15262)|[cudf-udf]: fix conda dependency resolution and CUDA header discovery [skip test]|
-|[#15236](https://github.com/NVIDIA/cudf-spark/pull/15236)|Fix allow_non_gpu_conditional to gate allowances on its condition|
-|[#15196](https://github.com/NVIDIA/cudf-spark/pull/15196)|NVSkills Request CI Workflow [skip ci]|
-|[#15134](https://github.com/NVIDIA/cudf-spark/pull/15134)|Add support for output `MapType[StringType, ArrayType[StringType]]` in `from_json` SQL function|
-|[#15227](https://github.com/NVIDIA/cudf-spark/pull/15227)|Limit collate ProjectExec fallback to Spark 4.0.x|
-|[#15242](https://github.com/NVIDIA/cudf-spark/pull/15242)|Use configured copy buffer for Hadoop vectored reads|
-|[#15246](https://github.com/NVIDIA/cudf-spark/pull/15246)|[AutoSparkUT] Recover JSON timestamp fallback tests|
-|[#15191](https://github.com/NVIDIA/cudf-spark/pull/15191)|[BUG] Validate repeated regex choices|
-|[#15241](https://github.com/NVIDIA/cudf-spark/pull/15241)|Add Skills premerge pipeline|
-|[#14939](https://github.com/NVIDIA/cudf-spark/pull/14939)|[AutoSparkUT] Un-skip approx_percentile tests (#13049 follow-up; isolate #14634)|
-|[#15190](https://github.com/NVIDIA/cudf-spark/pull/15190)|[BUG] Preserve regex sequence semantics in multi-replace|
-|[#15255](https://github.com/NVIDIA/cudf-spark/pull/15255)|Revert "[AutoSparkUT] Fix Parquet reads with empty nested schemas (#15209)"|
-|[#15225](https://github.com/NVIDIA/cudf-spark/pull/15225)|Add FilterExec to the allow_non_gpu list for test_delta_dv_cpu_bridge_filter_after_native_scan|
-|[#15250](https://github.com/NVIDIA/cudf-spark/pull/15250)|[BUG] Enable YearMonthInterval arithmetic on Databricks|
-|[#15209](https://github.com/NVIDIA/cudf-spark/pull/15209)|[AutoSparkUT] Fix Parquet reads with empty nested schemas|
-|[#15229](https://github.com/NVIDIA/cudf-spark/pull/15229)|[AutoSparkUT] Recover repeated JSON array cases|
-|[#15192](https://github.com/NVIDIA/cudf-spark/pull/15192)|[BUG] Preserve regex extract capture-group indexing|
-|[#15249](https://github.com/NVIDIA/cudf-spark/pull/15249)|Revert "[Coverage] Add YearMonthInterval multiply/divide IT parallel to DayTime" [skip ci]|
-|[#15243](https://github.com/NVIDIA/cudf-spark/pull/15243)|Revert "Add protobuf integration-test dependency infrastructure (plugin-0)" [skip ci]|
-|[#15215](https://github.com/NVIDIA/cudf-spark/pull/15215)|Fix test_bloom_filter_join_cpu_probe failures on Dataproc|
-|[#15193](https://github.com/NVIDIA/cudf-spark/pull/15193)|[BUG] Treat anchors in regex character classes as literals|
-|[#14938](https://github.com/NVIDIA/cudf-spark/pull/14938)|[Coverage] Add YearMonthInterval multiply/divide IT parallel to DayTime|
-|[#14940](https://github.com/NVIDIA/cudf-spark/pull/14940)|[Coverage] Exercise uncovered CPU bridge paths|
-|[#14877](https://github.com/NVIDIA/cudf-spark/pull/14877)|Emit multiple batches from GpuProjectExec split-retry instead of concatenating|
-|[#14958](https://github.com/NVIDIA/cudf-spark/pull/14958)|[Coverage] Cover CudfUnsafeRowBase primitive-type getter arms|
-|[#14885](https://github.com/NVIDIA/cudf-spark/pull/14885)|Add protobuf integration-test dependency infrastructure (plugin-0)|
-|[#15158](https://github.com/NVIDIA/cudf-spark/pull/15158)|Remove obsolete is_before_spark_330 integration test guards|
-|[#15214](https://github.com/NVIDIA/cudf-spark/pull/15214)|Allow collate bridge fallback in Spark 4.x tests|
-|[#15207](https://github.com/NVIDIA/cudf-spark/pull/15207)|Fix Spark 4.x JSON ProjectExec test allowlist|
-|[#15140](https://github.com/NVIDIA/cudf-spark/pull/15140)|Add pre-merge CI and Docker image for skill integration tests [skip ci]|
-|[#15188](https://github.com/NVIDIA/cudf-spark/pull/15188)|[AutoSparkUT]Add RAPIDS SQL core migrated suites|
-|[#14860](https://github.com/NVIDIA/cudf-spark/pull/14860)|[BUG] Fix RegexParser.parseHexDigit greedy consumption of non-braced \xNN|
-|[#15198](https://github.com/NVIDIA/cudf-spark/pull/15198)|Fix structs_to_json fallback tests for Spark 4.x|
-|[#15174](https://github.com/NVIDIA/cudf-spark/pull/15174)|Support Iceberg 1.11 on Spark 4.0.2 and 4.0.3|
-|[#15200](https://github.com/NVIDIA/cudf-spark/pull/15200)|Suppress JSON map parsing deprecation warning [skip ci]|
-|[#15061](https://github.com/NVIDIA/cudf-spark/pull/15061)|Fuse array higher-order functions in Project|
-|[#15185](https://github.com/NVIDIA/cudf-spark/pull/15185)|Fix DBR 17.3 build after SessionCatalog partition API change|
-|[#15131](https://github.com/NVIDIA/cudf-spark/pull/15131)|Add integration tests for skill templates [skip ci]|
-|[#15162](https://github.com/NVIDIA/cudf-spark/pull/15162)|[AutoSparkUT] Fix V2 GPU scan sameResult equality|
-|[#15159](https://github.com/NVIDIA/cudf-spark/pull/15159)|Harden plugin shutdown to run all steps on failure|
-|[#15170](https://github.com/NVIDIA/cudf-spark/pull/15170)|Fix legacy timestamp fallback test with CPU bridge|
-|[#15165](https://github.com/NVIDIA/cudf-spark/pull/15165)|[BUG] Fix regex transpiler corner case: split word boundaries (#14748)|
-|[#15175](https://github.com/NVIDIA/cudf-spark/pull/15175)|Update license check for skill source files [skip ci]|
-|[#14883](https://github.com/NVIDIA/cudf-spark/pull/14883)|Iceberg 1.11 support for Spark 411, part (3/3): accelerate SparkIncrementalAppendScan on GPU|
-|[#14132](https://github.com/NVIDIA/cudf-spark/pull/14132)|Add Full GPU CPU Bridge Support|
-|[#15143](https://github.com/NVIDIA/cudf-spark/pull/15143)|Support LEGACY millisecond timestamp formatting|
-|[#15023](https://github.com/NVIDIA/cudf-spark/pull/15023)|Drop the regex line-anchor CRLF workaround now that cuDF #22763 landed|
-|[#15003](https://github.com/NVIDIA/cudf-spark/pull/15003)|[Coverage] Scala UT for RapidsHostColumnBuilder nested-append, restoreState, and GpuExplode elementSchema|
-|[#14993](https://github.com/NVIDIA/cudf-spark/pull/14993)|[Coverage] Scala UT for CoalescedBatchPartitioner, HostByteBufferIterator, GpuSerializableBatch|
-|[#14992](https://github.com/NVIDIA/cudf-spark/pull/14992)|[Coverage] Cover copy shuffle-compression codec in GpuPartitioningSuite|
-|[#15103](https://github.com/NVIDIA/cudf-spark/pull/15103)|[AutoSparkUT] Fix ORC coalescing ignoreMissingFiles|
-|[#15157](https://github.com/NVIDIA/cudf-spark/pull/15157)|Balance Databricks CI test split|
-|[#15151](https://github.com/NVIDIA/cudf-spark/pull/15151)|Add Spark 4.0.3 shim support|
-|[#15160](https://github.com/NVIDIA/cudf-spark/pull/15160)|Fix Iceberg class packaging across shims|
-|[#15149](https://github.com/NVIDIA/cudf-spark/pull/15149)|Support array and map argument in array_aggregate|
-|[#15115](https://github.com/NVIDIA/cudf-spark/pull/15115)|Fix map type alignment and add deep comparison in assertDataFrameEquals [skip ci]|
-|[#15071](https://github.com/NVIDIA/cudf-spark/pull/15071)|Add Spark 4.1.2 shim support|
-|[#15138](https://github.com/NVIDIA/cudf-spark/pull/15138)|Fix PyArrow timestamp inference for Spark 3.3.4|
-|[#15146](https://github.com/NVIDIA/cudf-spark/pull/15146)|Skip skewed BHJ marker test on all Databricks runtimes|
-|[#15148](https://github.com/NVIDIA/cudf-spark/pull/15148)|Enable license header check for Skills [skip ci]|
-|[#15124](https://github.com/NVIDIA/cudf-spark/pull/15124)|Quote non-finite floating point values in to_json|
-|[#15116](https://github.com/NVIDIA/cudf-spark/pull/15116)|Misc cleanups for error handling, naming/signatures, and partitioning in skill templates [skip ci]|
-|[#15121](https://github.com/NVIDIA/cudf-spark/pull/15121)|Allow foldable non-literal `Coalesce` to run on GPU|
-|[#15113](https://github.com/NVIDIA/cudf-spark/pull/15113)|Use supported sort_array expr instead of array_sort in UDF example [skip ci]|
-|[#14882](https://github.com/NVIDIA/cudf-spark/pull/14882)|Iceberg 1.11 support for Spark 411, part (2/3): add iceberg-1-11-x module|
-|[#15126](https://github.com/NVIDIA/cudf-spark/pull/15126)|Fix GPU V2 write AQE metrics|
-|[#15133](https://github.com/NVIDIA/cudf-spark/pull/15133)|Add explicit Delta storage dependency to tests|
-|[#15139](https://github.com/NVIDIA/cudf-spark/pull/15139)|Set Iceberg REST write compression defaults|
-|[#15137](https://github.com/NVIDIA/cudf-spark/pull/15137)|[BUG] Skip skewed BHJ marker test on DB 17.x|
-|[#14907](https://github.com/NVIDIA/cudf-spark/pull/14907)|[Coverage] Widen shim json-lines on 15 existing test suites to cover Spark 3.5+|
-|[#15132](https://github.com/NVIDIA/cudf-spark/pull/15132)|[DOC] update Iceberg scan options wording [skip ci]|
-|[#15104](https://github.com/NVIDIA/cudf-spark/pull/15104)|Fix deadlock of RMM pool waits for task threads|
-|[#15108](https://github.com/NVIDIA/cudf-spark/pull/15108)|Add GPU support for `array_sort` with the default comparator|
-|[#14974](https://github.com/NVIDIA/cudf-spark/pull/14974)|[BUG] Fail fast on >2GB GPU-serialized shuffle batch instead of truncating slice offsets (#14967)|
-|[#15074](https://github.com/NVIDIA/cudf-spark/pull/15074)|Make shared-scan optimizer test use a structural marker|
-|[#15076](https://github.com/NVIDIA/cudf-spark/pull/15076)|Add Greptile rule to flag missing databricks CI tag on test changes|
-|[#15106](https://github.com/NVIDIA/cudf-spark/pull/15106)|Add some RAPIDS migrated SQL core test suites|
-|[#15111](https://github.com/NVIDIA/cudf-spark/pull/15111)|Deduplicate Java/Scala template projects in skills [skip ci]|
-|[#15039](https://github.com/NVIDIA/cudf-spark/pull/15039)|GCS Range Copier|
-|[#15102](https://github.com/NVIDIA/cudf-spark/pull/15102)|Update NVIDIA Pages links [skip ci]|
-|[#15099](https://github.com/NVIDIA/cudf-spark/pull/15099)|Skip test_bit_count[Boolean] under Spark testing mode before Spark 4.0.0 (SPARK-48128)|
-|[#15096](https://github.com/NVIDIA/cudf-spark/pull/15096)|Append my id to blossom-ci list [skip ci]|
-|[#14878](https://github.com/NVIDIA/cudf-spark/pull/14878)|Expose cuDF Parquet writer dictionary configs|
-|[#15058](https://github.com/NVIDIA/cudf-spark/pull/15058)|Publish UDF agent skills [skip ci]|
-|[#15089](https://github.com/NVIDIA/cudf-spark/pull/15089)|Render GPU operator metrics for V2 table writes in the SQL UI|
-|[#15087](https://github.com/NVIDIA/cudf-spark/pull/15087)|Update link check config for cudf-spark rename [skip ci]|
-|[#15070](https://github.com/NVIDIA/cudf-spark/pull/15070)|Add more suites from Spark UT|
-|[#15022](https://github.com/NVIDIA/cudf-spark/pull/15022)|Run nightly integration tests with Spark testing mode enabled|
-|[#15085](https://github.com/NVIDIA/cudf-spark/pull/15085)|Fix auto merge conflict 15081 [skip ci]|
-|[#15021](https://github.com/NVIDIA/cudf-spark/pull/15021)|Avoid Maven when generating Scala 2.13 POMs|
-|[#15012](https://github.com/NVIDIA/cudf-spark/pull/15012)|Fix parquet partition verification on GCS paths|
-|[#15019](https://github.com/NVIDIA/cudf-spark/pull/15019)|Fix flaky iceberg test_v2_write_sql_ui_shows_gpu_child_operators by scoping to its own write execution [skip ci]|
-|[#15067](https://github.com/NVIDIA/cudf-spark/pull/15067)|Fix auto merge conflict 15009 [skip ci]|
-|[#14781](https://github.com/NVIDIA/cudf-spark/pull/14781)|[AutoSparkUT] Add DynamicPartitionPruningSuite coverage|
-|[#15057](https://github.com/NVIDIA/cudf-spark/pull/15057)|Add RapidsUnwrapCastInComparisonEndToEndSuite|
-|[#15001](https://github.com/NVIDIA/cudf-spark/pull/15001)|Allow CPU CreateTableExec in iceberg SQL UI write test [skip ci]|
-|[#15002](https://github.com/NVIDIA/cudf-spark/pull/15002)|Support configurable parent POM deployment [skip ci]|
-|[#14838](https://github.com/NVIDIA/cudf-spark/pull/14838)|[AutoSparkUT] Recover SPARK-10136 nested-list parquet reads (#11589, #11592)|
-|[#14902](https://github.com/NVIDIA/cudf-spark/pull/14902)|[Coverage] Add IT coverage for private optimizer rules|
-|[#14975](https://github.com/NVIDIA/cudf-spark/pull/14975)|Show GPU plan for V2 table writes in the SQL UI / History Server|
-|[#14923](https://github.com/NVIDIA/cudf-spark/pull/14923)|Honor Iceberg-resolved Parquet codec in GPU writer|
-|[#14881](https://github.com/NVIDIA/cudf-spark/pull/14881)|Iceberg 1.11 support for Spark 411, part (1/3): extract version-divergent scan APIs behind a shim|
-|[#14918](https://github.com/NVIDIA/cudf-spark/pull/14918)|Fix AQE transition cleanup for late ensure-requirements shuffles|
-|[#14936](https://github.com/NVIDIA/cudf-spark/pull/14936)|Exclude shuffle-read op time from consumers across AQE query stages|
-|[#14821](https://github.com/NVIDIA/cudf-spark/pull/14821)|[AutoSparkUT] Recover RapidsParquetProtobufCompatibilitySuite single-field repeated group cases|
-|[#14863](https://github.com/NVIDIA/cudf-spark/pull/14863)|[BUG] Fix GpuRegExpUtils.backrefConversion greedy digit consumption (#14743)|
-|[#14872](https://github.com/NVIDIA/cudf-spark/pull/14872)|[AutoSparkUT] Propagate SQL query context for decimal-overflow exceptions (SPARK-39190)|
-|[#14901](https://github.com/NVIDIA/cudf-spark/pull/14901)|Fix op_time / op_time-excl-SemWait accounting on file writes and nested wraps|
-|[#14913](https://github.com/NVIDIA/cudf-spark/pull/14913)|Fall back from /dev/tty to /dev/stdout in buildall single-shim builds|
-|[#14802](https://github.com/NVIDIA/cudf-spark/pull/14802)|[AutoSparkUT] Recover 5 RapidsJsonSuite tests after spark-rapids-jni#4560|
-|[#14888](https://github.com/NVIDIA/cudf-spark/pull/14888)|Remove the regex complexity estimator and GPU-memory gate|
-|[#14932](https://github.com/NVIDIA/cudf-spark/pull/14932)|Use debug bundle upload in premerge CI [skip ci]|
-|[#14837](https://github.com/NVIDIA/cudf-spark/pull/14837)|[BUG] Dedup GpuBroadcastExchange across DPP subqueries in non-AQE mode|
-|[#14891](https://github.com/NVIDIA/cudf-spark/pull/14891)|[AutoSparkUT] regexp_test: raise maxStateMemoryBytes to 3 GiB (#14867)|
-|[#14651](https://github.com/NVIDIA/cudf-spark/pull/14651)|Re-enable accelerated columnar-to-row path after fix in spark-rapids-jni|
-|[#14884](https://github.com/NVIDIA/cudf-spark/pull/14884)|bump up iceberg scala 2.13 [skip ci]|
-|[#14875](https://github.com/NVIDIA/cudf-spark/pull/14875)|Update dependency version JNI, private, hybrid to 26.08.0-SNAPSHOT|
-|[#14871](https://github.com/NVIDIA/cudf-spark/pull/14871)|Bump up version to 26.08 [skip ci]|
 
 ## Older Releases
 Changelog of older releases can be found at [docs/archives](/docs/archives)
