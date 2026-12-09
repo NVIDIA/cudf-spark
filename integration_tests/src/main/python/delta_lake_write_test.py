@@ -2768,6 +2768,50 @@ def test_delta_target_alias_fallback(spark_tmp_path):
         overwrite, read_delta_path, data_path, delta_write_fallback_check, conf=_delta_confs)
 
 
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.parametrize("by_path", [True, False], ids=["path", "table_name"])
+@pytest.mark.parametrize("create_with_sql", [True, False], ids=["sql_create", "df_create"])
+def test_delta_save_as_table_dynamic_partition_overwrite_option(
+        spark_tmp_path, spark_tmp_table_factory, by_path, create_with_sql):
+    # The writer option alone, without the session conf, must make a V1 saveAsTable overwrite replace
+    # only the partitions in the new data.
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    table_names = {"CPU": spark_tmp_table_factory.get(), "GPU": spark_tmp_table_factory.get()}
+
+    def setup_tables(spark):
+        source = spark.createDataFrame([(1, 1), (2, 2), (3, 3), (4, None)], "id LONG, p INT")
+        for name, table in table_names.items():
+            ident = "delta.`{}/{}`".format(data_path, name) if by_path else table
+            if create_with_sql:
+                spark.sql("CREATE TABLE {} (id LONG, p INT) USING delta PARTITIONED BY (p)"
+                          .format(ident))
+                source.write.format("delta").mode("append").saveAsTable(ident)
+            else:
+                source.write.format("delta").partitionBy("p").saveAsTable(ident)
+
+    def overwrite(spark, path):
+        name = path.rsplit("/", 1)[1]
+        ident = "delta.`{}`".format(path) if by_path else table_names[name]
+        replacement = spark.createDataFrame([(10, 1), (11, 4), (12, None)], "id LONG, p INT")
+        (replacement.write.format("delta").mode("overwrite").partitionBy("p")
+         .option("partitionOverwriteMode", "dynamic").saveAsTable(ident))
+
+    def read_table(spark, path):
+        name = path.rsplit("/", 1)[1]
+        ident = "delta.`{}`".format(path) if by_path else table_names[name]
+        return spark.read.table(ident)
+
+    with_cpu_session(setup_tables, conf=_delta_confs)
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        overwrite, read_table, data_path, conf=_delta_confs)
+    # Partitions 2 and 3 are untouched, so the table keeps them besides the three new rows.
+    rows = with_cpu_session(lambda spark: read_table(spark, data_path + "/GPU").count(),
+                            conf=_delta_confs)
+    assert rows == 5
+
+
 @allow_non_gpu(*delta_meta_allow, delta_write_fallback_allow)
 @delta_lake
 @ignore_order
@@ -3129,9 +3173,10 @@ def test_delta_dpo_partition_value_normalization(spark_tmp_path, case_name, spel
                     reason="DPO partition value normalization is available in Delta 4.3")
 @pytest.mark.parametrize("entry_point", ["session_conf", "insert_into", "save_as_table"])
 def test_delta_dpo_partition_value_normalization_entry_points(spark_tmp_path, entry_point):
-    confs = copy_and_update(_delta_confs, {
-        "spark.sql.session.timeZone": "America/Los_Angeles",
-        "spark.sql.sources.partitionOverwriteMode": "DYNAMIC"})
+    confs = copy_and_update(_delta_confs, {"spark.sql.session.timeZone": "America/Los_Angeles"})
+    # save_as_table passes the writer option itself, so the session conf must not hide it.
+    if entry_point != "save_as_table":
+        confs = copy_and_update(confs, {"spark.sql.sources.partitionOverwriteMode": "DYNAMIC"})
     _dpo_normalization_test(spark_tmp_path, "timestamp", {"timestamp": "mixed"}, confs,
                             _dpo_cases["timestamp"][4], entry_point=entry_point)
 
