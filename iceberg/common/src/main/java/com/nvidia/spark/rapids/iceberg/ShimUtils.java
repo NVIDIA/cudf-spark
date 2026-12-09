@@ -112,10 +112,11 @@ public class ShimUtils {
             Expression filter, boolean caseSensitive,
             scala.collection.immutable.Map<String, GpuMetric> metrics,
             BiConsumer<String, Long> recordTimeMetric,
-            int dictHeaderReadBytes, int dictMaxInitialReadBytes) {
+            int dictHeaderReadBytes, int dictMaxInitialReadBytes, int dictMaxPageBytes) {
         return IMPL.rowGroupFilter(
                 reader, requiredSchema, fileSchema, filter, caseSensitive, metrics,
-                recordTimeMetric, dictHeaderReadBytes, dictMaxInitialReadBytes);
+                recordTimeMetric, dictHeaderReadBytes, dictMaxInitialReadBytes,
+                dictMaxPageBytes);
     }
 
     public static int bloomFilterLength(ColumnChunkMetaData column) {

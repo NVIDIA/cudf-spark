@@ -51,17 +51,20 @@ public final class GpuDictionaryRowGroupFilter implements GpuRowGroupFilter {
       Map<String, GpuMetric> metrics,
       BiConsumer<String, Long> recordTimeMetric,
       int dictHeaderReadBytes,
-      int dictMaxInitialReadBytes) {
+      int dictMaxInitialReadBytes,
+      int dictMaxPageBytes) {
     this.fileSchema = fileSchema;
     this.recordFilterTimer = isTimeMetric(metrics, GpuMetric$.MODULE$.ICEBERG_DICT_FILTER_TIME());
     this.recordLoadTimer = isTimeMetric(metrics, GpuMetric$.MODULE$.ICEBERG_DICT_LOAD_TIME());
-    // GpuMetric timers hold mutable state, so each file needs its own LocalGpuMetric.
+    // GpuMetric timers hold mutable state, so each file needs its own LocalGpuMetric. Filter
+    // time excludes load time, so a load timer is kept whenever filter time is recorded.
     this.localFilterTime = recordFilterTimer ? new LocalGpuMetric() : NoopMetric$.MODULE$;
-    this.localLoadTime = recordLoadTimer ? new LocalGpuMetric() : NoopMetric$.MODULE$;
+    this.localLoadTime =
+        recordFilterTimer || recordLoadTimer ? new LocalGpuMetric() : NoopMetric$.MODULE$;
     this.recordTimeMetric = recordTimeMetric;
     this.dictionary = new ParquetDictionaryRowGroupFilter(requiredSchema, filter, caseSensitive);
     this.dictionaries = reader.getDictionaryReaders(
-        localLoadTime, dictHeaderReadBytes, dictMaxInitialReadBytes);
+        localLoadTime, dictHeaderReadBytes, dictMaxInitialReadBytes, dictMaxPageBytes);
   }
 
   private static boolean isTimeMetric(Map<String, GpuMetric> metrics, String name) {
@@ -72,11 +75,15 @@ public final class GpuDictionaryRowGroupFilter implements GpuRowGroupFilter {
   @Override
   public boolean shouldRead(BlockMetaData block) {
     long startNs = recordFilterTimer ? System.nanoTime() : 0L;
+    long loadNs = localLoadTime.value();
     try (GpuParquetDictionaryPageReadStore store = dictionaries.apply(block)) {
       return dictionary.shouldRead(fileSchema, block, store);
+    } catch (GpuParquetDictionaryPageReadStore.OversizedDictionaryException oversized) {
+      // Keep the row group rather than loading an oversized dictionary page.
+      return true;
     } finally {
       if (recordFilterTimer) {
-        localFilterTime.add(System.nanoTime() - startNs);
+        localFilterTime.add(System.nanoTime() - startNs - (localLoadTime.value() - loadNs));
       }
     }
   }

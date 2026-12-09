@@ -49,6 +49,7 @@ import org.scalatest.funsuite.AnyFunSuite
 class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
   private val defaultHeaderReadBytes = 4096
   private val defaultMaxInitialReadBytes = 8 << 20
+  private val defaultMaxPageBytes = 16 << 20
   private val prefixBytes = 16
   // Fills bytes around dictionary pages so reads at a wrong offset fail to decode.
   private val filler: Byte = 0x55
@@ -195,10 +196,11 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
       block: BlockMetaData,
       headerReadBytes: Int = defaultHeaderReadBytes,
       maxInitialReadBytes: Int = defaultMaxInitialReadBytes,
-      loadTime: GpuMetric = NoopMetric): GpuParquetDictionaryPageReadStore = {
+      loadTime: GpuMetric = NoopMetric,
+      maxPageBytes: Int = defaultMaxPageBytes): GpuParquetDictionaryPageReadStore = {
     val options = ParquetReadOptions.builder().withAllocator(allocator).build()
-    GpuParquetDictionaryPageReadStore.factory(
-      file, options, loadTime, headerReadBytes, maxInitialReadBytes).apply(block)
+    GpuParquetDictionaryPageReadStore.factory(file, options, loadTime, headerReadBytes,
+      maxInitialReadBytes, maxPageBytes).apply(block)
   }
 
   private def decode(page: DictionaryPage, name: String = "c0"): Seq[Int] = {
@@ -300,19 +302,85 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
     assert(file.reads == Seq((prefixBytes.toLong, page.bytes.length.toLong)))
   }
 
+  test("reads a dictionary span equal to maxInitialReadBytes in one read") {
+    val values = randomInts(300, seed = 19)
+    val page = dictionaryPage(values)
+    val span = page.bytes.length
+    assert(span > 1024)
+    val col = dictionaryColumn(page, trailingBytes = 64)
+
+    val atLimit = new RecordingInputFile(fileWith(page, trailingBytes = 64))
+    withResource(newStore(atLimit, new CountingAllocator(), blockOf(col), headerReadBytes = 1024,
+        maxInitialReadBytes = span)) { store =>
+      assert(decode(store.readDictionaryPage(descriptor("c0"))) == values)
+    }
+    assert(atLimit.reads == Seq((prefixBytes.toLong, span.toLong)))
+
+    val belowLimit = new RecordingInputFile(fileWith(page, trailingBytes = 64))
+    withResource(newStore(belowLimit, new CountingAllocator(), blockOf(col),
+        headerReadBytes = 1024, maxInitialReadBytes = span - 1)) { store =>
+      assert(decode(store.readDictionaryPage(descriptor("c0"))) == values)
+    }
+    assert(belowLimit.reads == Seq(
+      (prefixBytes.toLong, 1024L),
+      (prefixBytes + 1024L, span - 1024L)))
+  }
+
+  test("rejects dictionary pages above maxPageBytes before allocating") {
+    // A small GZIP page that declares an uncompressed size near the i32 maximum.
+    val gzipValues = randomInts(64, seed = 53)
+    val huge = dictionaryPage(gzipValues, CompressionCodecName.GZIP,
+      uncompressedSize = Some(Int.MaxValue - 8))
+    val hugeFile = new RecordingInputFile(fileWith(huge, 16))
+    val hugeAllocator = new CountingAllocator()
+    val hugeFailure = assertFailsCleanly(hugeFile, hugeAllocator,
+      blockOf(dictionaryColumn(huge, 16, CompressionCodecName.GZIP)))
+    assert(hugeFailure.isInstanceOf[GpuParquetDictionaryPageReadStore.OversizedDictionaryException])
+    assert(hugeFile.reads == Seq((prefixBytes.toLong, huge.bytes.length.toLong)))
+    assert(hugeAllocator.allocated == 0)
+
+    // A compressed body above the limit is not fetched after the header-first read.
+    val values = (0 until 100).map(_ * 3)
+    val page = dictionaryPage(values)
+    val bodyBytes = page.bytes.length - page.headerSize
+    val bodyFile = new RecordingInputFile(fileWith(page, 16))
+    val bodyAllocator = new CountingAllocator()
+    val bodyFailure = assertFailsCleanly(bodyFile, bodyAllocator,
+      blockOf(dictionaryColumn(page, 16)), headerReadBytes = 64, maxInitialReadBytes = 0,
+      maxPageBytes = bodyBytes - 1)
+    assert(bodyFailure.isInstanceOf[GpuParquetDictionaryPageReadStore.OversizedDictionaryException])
+    assert(bodyFile.reads == Seq((prefixBytes.toLong, 64L)))
+    assert(bodyAllocator.allocated == 0)
+
+    // Pages exactly at the limit still load.
+    val atLimit = new RecordingInputFile(fileWith(page, 16))
+    withResource(newStore(atLimit, new CountingAllocator(), blockOf(dictionaryColumn(page, 16)),
+        maxPageBytes = bodyBytes)) { store =>
+      assert(decode(store.readDictionaryPage(descriptor("c0"))) == values)
+    }
+  }
+
   private def assertFailsCleanly(
       file: RecordingInputFile,
       allocator: CountingAllocator,
       block: BlockMetaData,
       headerReadBytes: Int = defaultHeaderReadBytes,
       maxInitialReadBytes: Int = defaultMaxInitialReadBytes,
-      name: String = "c0"): RuntimeException = {
+      name: String = "c0",
+      maxPageBytes: Int = defaultMaxPageBytes): RuntimeException = {
+    val loadTime = new LocalGpuMetric
     val failure = withResource(newStore(file, allocator, block, headerReadBytes,
-        maxInitialReadBytes)) { store =>
+        maxInitialReadBytes, loadTime, maxPageBytes)) { store =>
       intercept[RuntimeException](store.readDictionaryPage(descriptor(name)))
     }
     assert(file.allOutputsClosed)
     assert(allocator.outstanding == 0)
+    // Load time is recorded on failure too, except for unknown columns that are never loaded.
+    if (name == "c0") {
+      assert(loadTime.value > 0L)
+    } else {
+      assert(loadTime.value == 0L)
+    }
     failure
   }
 
@@ -453,21 +521,27 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
   test("factory rejects invalid read sizes") {
     val file = new RecordingInputFile(new Array[Byte](64))
     val options = ParquetReadOptions.builder().build()
-    Seq((0, 0), (-1, 0), (1024, -1)).foreach { case (header, maxInitial) =>
-      intercept[IllegalArgumentException] {
-        GpuParquetDictionaryPageReadStore.factory(file, options, NoopMetric, header, maxInitial)
-      }
+    Seq((0, 0, 1), (-1, 0, 1), (1024, -1, 1), (1024, 0, 0), (1024, 0, -1)).foreach {
+      case (header, maxInitial, maxPage) =>
+        intercept[IllegalArgumentException] {
+          GpuParquetDictionaryPageReadStore.factory(file, options, NoopMetric, header, maxInitial,
+            maxPage)
+        }
     }
-    assert(GpuParquetDictionaryPageReadStore.factory(file, options, NoopMetric, 1, 0) != null)
+    assert(GpuParquetDictionaryPageReadStore.factory(file, options, NoopMetric, 1, 0, 1) != null)
   }
 
   test("dictionary read size configs enforce their bounds") {
     val headerKey = RapidsConf.ICEBERG_READ_DICTIONARY_HEADER_READ_BYTES.key
     val maxInitialKey = RapidsConf.ICEBERG_READ_DICTIONARY_MAX_INITIAL_READ_BYTES.key
+    val maxPageKey = RapidsConf.ICEBERG_READ_DICTIONARY_MAX_PAGE_BYTES.key
     def conf(entries: (String, String)*): RapidsConf = new RapidsConf(entries.toMap)
 
     assert(conf().icebergDictionaryHeaderReadBytes == defaultHeaderReadBytes)
     assert(conf().icebergDictionaryMaxInitialReadBytes == defaultMaxInitialReadBytes)
+    assert(conf().icebergDictionaryMaxPageBytes == defaultMaxPageBytes)
+    assert(conf(maxPageKey -> "1").icebergDictionaryMaxPageBytes == 1)
+    assert(conf(maxPageKey -> "64m").icebergDictionaryMaxPageBytes == (64 << 20))
     assert(conf(headerKey -> "1024").icebergDictionaryHeaderReadBytes == 1024)
     assert(conf(headerKey -> "2k").icebergDictionaryHeaderReadBytes == 2048)
     assert(conf(maxInitialKey -> "0").icebergDictionaryMaxInitialReadBytes == 0)
@@ -479,6 +553,9 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
       intercept[IllegalArgumentException] {
         conf(maxInitialKey -> value).icebergDictionaryMaxInitialReadBytes
       }
+    }
+    Seq("0", "2147483648").foreach { value =>
+      intercept[IllegalArgumentException](conf(maxPageKey -> value).icebergDictionaryMaxPageBytes)
     }
   }
 }
