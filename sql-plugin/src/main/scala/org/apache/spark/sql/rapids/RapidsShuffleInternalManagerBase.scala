@@ -1451,12 +1451,15 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     }
 
     override def hasNext: Boolean = {
-      if (fallbackIter != null) {
+      val available = if (fallbackIter != null) {
         fallbackIter.hasNext
       } else {
-        pendingIts.nonEmpty || unopenedIts.nonEmpty || futures.nonEmpty || queued.size() > 0 ||
-          fetcherIterator.hasNext
+        awaitNextBatch()
       }
+      if (!available) {
+        closeShuffleReadRange()
+      }
+      available
     }
 
     case class BlockState(
@@ -1522,79 +1525,74 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     private val pendingIts = new mutable.Queue[BlockState]()
     private val unopenedIts = new mutable.Queue[BlockState]()
 
+    // A future may finish without producing output, or its output may already have been
+    // consumed. Settle worker results before promising another batch, including paused blocks
+    // and codec-opening retries. An empty queue with no remaining work means exhaustion.
+    private def awaitNextBatch(): Boolean = {
+      while (queued.isEmpty && (futures.nonEmpty || pendingIts.nonEmpty ||
+          unopenedIts.nonEmpty || fetcherIterator.hasNext)) {
+        popFetchedIfAvailable()
+        if (futures.nonEmpty) {
+          var refetchScheduled = false
+          NvtxRegistry.BATCH_WAIT {
+            val waitTimeStart = System.nanoTime()
+            val pending = try {
+              futures.dequeue().get // wait for one future
+            } catch {
+              // Preserve the original header-read error now that it runs on a worker.
+              case e: ExecutionException if e.getCause != null =>
+                e.getCause match {
+                  case retry: RapidsDeferredCodecRetry =>
+                    retry.retry()
+                    refetchScheduled = true
+                    None
+                  case failure: FetchFailedException =>
+                    // Register only failures propagated to the task, not worker read errors
+                    // caused by stream closure during task cleanup.
+                    context.setFetchFailed(failure)
+                    throw failure
+                  case cause => throw cause
+                }
+            }
+            val futureWaitThisCall = System.nanoTime() - waitTimeStart
+            deserWaitTimeNs.foreach(_ += futureWaitThisCall)
+            deserializationTimeNs.foreach(_ += futureWaitThisCall)
+            shuffleReadTimeNs.foreach(_ += futureWaitThisCall)
+            // if the future returned a block state, we have more work to do
+            pending match {
+              case Some(leftOver@BlockState(_, _, _)) =>
+                if (leftOver.isInitialized) {
+                  pendingIts.enqueue(leftOver)
+                } else {
+                  unopenedIts.enqueue(leftOver)
+                }
+              case _ => // done
+            }
+          }
+          if (pendingIts.nonEmpty || unopenedIts.nonEmpty || refetchScheduled) {
+            // A codec-opening retry needs a replacement reader even when no batch was queued.
+            popFetchedIfAvailable()
+          }
+        }
+      }
+      !queued.isEmpty
+    }
+
     override def next(): (Any, Any) = {
-      require(hasNext, "called next on an empty iterator")
-      val res = NvtxRegistry.PARALLEL_DESERIALIZER_ITERATOR_NEXT {
+      if (!hasNext) {
+        throw new NoSuchElementException("called next on an empty iterator")
+      }
+      NvtxRegistry.PARALLEL_DESERIALIZER_ITERATOR_NEXT {
         val result = if (fallbackIter != null) {
           fallbackIter.next()
         } else {
-          var waitTime: Long = 0L
-          var waitTimeStart: Long = 0L
-          popFetchedIfAvailable()
-          waitTime = 0L
-          // Workers now read the first header and check byte admission. A worker can
-          // finish with a paused block without queuing a batch. Reap worker results
-          // and retry admission until output is available; calling queued.take()
-          // immediately could otherwise block indefinitely.
-          var awaitOutput = futures.nonEmpty
-          while (awaitOutput) {
-            var refetchScheduled = false
-            NvtxRegistry.BATCH_WAIT {
-              waitTimeStart = System.nanoTime()
-              val pending = try {
-                futures.dequeue().get // wait for one future
-              } catch {
-                // Preserve the original header-read error now that it runs on a worker.
-                case e: ExecutionException if e.getCause != null =>
-                  e.getCause match {
-                    case retry: RapidsDeferredCodecRetry =>
-                      retry.retry()
-                      refetchScheduled = true
-                      None
-                    case failure: FetchFailedException =>
-                      // Register only failures propagated to the task, not worker read errors
-                      // caused by stream closure during task cleanup.
-                      context.setFetchFailed(failure)
-                      throw failure
-                    case cause => throw cause
-                  }
-              }
-              val futureWaitThisCall = System.nanoTime() - waitTimeStart
-              waitTime += futureWaitThisCall
-              deserWaitTimeNs.foreach(_ += futureWaitThisCall)
-              // if the future returned a block state, we have more work to do
-              pending match {
-                case Some(leftOver@BlockState(_, _, _)) =>
-                  if (leftOver.isInitialized) {
-                    pendingIts.enqueue(leftOver)
-                  } else {
-                    unopenedIts.enqueue(leftOver)
-                  }
-                case _ => // done
-              }
-            }
-            if (pendingIts.nonEmpty || unopenedIts.nonEmpty || refetchScheduled) {
-              // A codec-opening retry needs a replacement reader even when no batch was queued.
-              popFetchedIfAvailable()
-            }
-            awaitOutput = futures.nonEmpty && queued.isEmpty
-          }
-
-          // We either have added futures and so will have items queued
-          // or we already exhausted the fetchIterator and are just waiting
-          // for our futures to finish. Either way, it's safe to block
-          // here while we wait.
-          waitTimeStart = System.nanoTime()
-          val res = queued.take()
+          // hasNext established that output is available. Never block on an empty queue
+          // after collecting a completed worker's final, output-free result.
+          val res = queued.remove()
           var success = false
           try {
-            val queueWaitThisCall = System.nanoTime() - waitTimeStart
             // limiter is now released immediately after deserialization in deserializeTask
             popFetchedIfAvailable()
-            waitTime += queueWaitThisCall
-            deserWaitTimeNs.foreach(_ += queueWaitThisCall)
-            deserializationTimeNs.foreach(_ += waitTime)
-            shuffleReadTimeNs.foreach(_ += waitTime)
             success = true
             res
           } finally {
@@ -1612,13 +1610,6 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         dataReadSize.foreach(_ += uncompressedSize)
         result
       }
-
-      // if this is the last call, close our range
-      if (!hasNext) {
-        closeShuffleReadRange()
-      }
-
-      res
     }
 
     private def deserializeTask(blockState: BlockState, acquiredSize: Long): Unit = {

@@ -21,7 +21,7 @@ package org.apache.spark.sql.rapids
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, FilterInputStream, InputStream, IOException}
 import java.nio.ByteBuffer
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{Callable, CountDownLatch, ExecutorService, Future, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import ai.rapids.cudf.{HostColumnVector, HostMemoryBuffer}
@@ -120,7 +120,8 @@ class RapidsShuffleThreadedReaderSuite
       codecOpenFailure: Boolean = false,
       codecOpenRecovers: Boolean = false,
       detectCorrupt: Boolean = true,
-      checksumEnabled: Boolean = false): Unit = {
+      checksumEnabled: Boolean = false,
+      verifyFinalExhaustion: Boolean = false): Unit = {
     val noBatchFrame = emptyFrameMapIds.nonEmpty
     // SparkSessionHolder applies SQL settings, while the fetcher reads SparkEnv.conf.
     SparkSessionHolder.withSparkSession(new SparkConf(false), _ => {
@@ -632,6 +633,27 @@ class RapidsShuffleThreadedReaderSuite
               assert(completion.getMessage.contains(failure.getClass.getName) ||
                 (codecOpenFailure && completion.getMessage.contains("corrupt codec opening")))
           }
+        } else if (verifyFinalExhaustion) {
+          val iter = shuffleReader.read()
+          var count = 0
+          try {
+            while (iter.hasNext) {
+              assert(iter.hasNext, "Repeated hasNext must not consume the queued batch")
+              val batch = iter.next().asInstanceOf[Product2[Any, Any]]._2
+                .asInstanceOf[ColumnarBatch]
+              withResource(batch) { _ =>
+                count += 1
+              }
+            }
+            assert(count == numMaps)
+            // hasNext settles worker results internally, but exhaustion must remain stable
+            // across repeated calls without blocking or scheduling more work.
+            assert(!iter.hasNext)
+            assert(!iter.hasNext)
+            intercept[NoSuchElementException](iter.next())
+          } finally {
+            taskContext.markTaskCompleted(None)
+          }
         } else {
           val iter = shuffleReader.read()
           val first = iter.next()
@@ -778,6 +800,38 @@ class RapidsShuffleThreadedReaderSuite
       runShuffleRead(numReaderThreads = 2, maxBytesInFlight = 1,
         useNonEmptyBatches = true, forceInitialAdmissionFailure = true)
     }(ThreadSignaler)
+  }
+
+  test("reader exhausts after a resumed worker publishes before its future is collected") {
+    RapidsShuffleInternalManagerBase.startThreadPoolIfNeeded(0, 2)
+    val poolField = RapidsShuffleInternalManagerBase.getClass.getDeclaredField("readerPool")
+    poolField.setAccessible(true)
+    val pool = poolField.get(RapidsShuffleInternalManagerBase).asInstanceOf[ExecutorService]
+    val observedPool = spy(pool)
+    val submissions = new AtomicInteger()
+    doAnswer(new org.mockito.stubbing.Answer[AnyRef] {
+      override def answer(inv: org.mockito.invocation.InvocationOnMock): AnyRef = {
+        val submission = submissions.incrementAndGet()
+        val future = inv.callRealMethod().asInstanceOf[Future[AnyRef]]
+        if (submission > 2) {
+          // The initial workers force one admission failure. Finish the resumed worker before
+          // submit returns, so its batch is queued while its future still needs to be collected.
+          future.get(10, TimeUnit.SECONDS)
+        }
+        future
+      }
+    }).when(observedPool).submit(any(classOf[Callable[AnyRef]]))
+    poolField.set(RapidsShuffleInternalManagerBase, observedPool)
+    try {
+      failAfter(Span(10, Seconds)) {
+        runShuffleRead(numReaderThreads = 2, maxBytesInFlight = 1,
+          useNonEmptyBatches = true, forceInitialAdmissionFailure = true,
+          verifyFinalExhaustion = true)
+      }(ThreadSignaler)
+      assert(submissions.get() > 2, "The paused block must have been resubmitted")
+    } finally {
+      poolField.set(RapidsShuffleInternalManagerBase, pool)
+    }
   }
 
   test("reader pool safely resumes a BlockState after a limiter pause") {
