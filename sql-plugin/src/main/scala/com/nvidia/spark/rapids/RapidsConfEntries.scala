@@ -419,7 +419,7 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
       .doc("The number of threads to use for writing shuffle blocks per executor in the " +
           "RAPIDS shuffle manager configured in \"MULTITHREADED\" mode. " +
           "There are two special values: " +
-          "0 = feature is disabled, falls back to Spark built-in shuffle writer; " +
+          "0 = feature is disabled, falls back to Spark built-in shuffle writer and reader; " +
           "1 = our implementation of Spark's built-in shuffle writer with extra metrics.")
       .startupOnly()
       .integerConf
