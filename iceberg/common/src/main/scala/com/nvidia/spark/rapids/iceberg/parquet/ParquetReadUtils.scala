@@ -59,7 +59,8 @@ object ParquetReadUtils {
       bloomFilterTime: GpuMetric,
       bloomLoadTime: GpuMetric,
       dictHeaderReadBytes: Int,
-      dictMaxInitialReadBytes: Int): IntPredicate = {
+      dictMaxInitialReadBytes: Int,
+      dictMaxPageBytes: Int): IntPredicate = {
     // Older filters treat absent columns as null, ignoring initial defaults. Spark must
     // evaluate these residuals after defaults are materialized, so retain every row group.
     if (hasMissingDefaultFilter(fileSchema, requiredSchema, filter, caseSensitive)) {
@@ -68,19 +69,24 @@ object ParquetReadUtils {
       val stats = new ParquetMetricsRowGroupFilter(requiredSchema, filter, caseSensitive)
       val dictionary = new ParquetDictionaryRowGroupFilter(requiredSchema, filter, caseSensitive)
       val bloom = new ParquetBloomRowGroupFilter(requiredSchema, filter, caseSensitive)
-      val dictionaries = GpuParquetDictionaryPageReadStore.factory(
-        inputFile, options, dictLoadTime, dictHeaderReadBytes, dictMaxInitialReadBytes)
+      val dictionaries = GpuParquetDictionaryPageReadStore.factory(inputFile, options,
+        dictLoadTime, dictHeaderReadBytes, dictMaxInitialReadBytes, dictMaxPageBytes)
       val blooms = GpuParquetBloomFilterReader.factory(inputFile, bloomLoadTime)
       val blocks = reader.getRowGroups
       val shouldRead: IntPredicate = (index: Int) => {
         val block = blocks.get(index)
         stats.shouldRead(fileSchema, block) &&
-          dictFilterTime.ns {
+          dictFilterTime.ns(Seq(dictLoadTime)) {
             withResource(dictionaries.apply(block)) { store =>
-              dictionary.shouldRead(fileSchema, block, store)
+              try {
+                dictionary.shouldRead(fileSchema, block, store)
+              } catch {
+                // Keep the row group rather than loading an oversized dictionary page.
+                case _: GpuParquetDictionaryPageReadStore.OversizedDictionaryException => true
+              }
             }
           } &&
-          bloomFilterTime.ns {
+          bloomFilterTime.ns(Seq(bloomLoadTime)) {
             bloom.shouldRead(fileSchema, block, blooms.apply(block))
           }
       }

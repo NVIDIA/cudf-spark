@@ -154,7 +154,8 @@ class GpuIcebergPartitionReader(
       nameMapping,
       task.validateDeletionVectorCrc,
       task.dictionaryHeaderReadBytes,
-      task.dictionaryMaxInitialReadBytes)
+      task.dictionaryMaxInitialReadBytes,
+      task.dictionaryMaxPageBytes)
   }
 
   private def constantsMap(icebergFile: IcebergPartitionedFile): java.util.Map[Integer, _] = {

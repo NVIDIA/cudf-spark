@@ -47,12 +47,20 @@ import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
 
 /** Owns decoded dictionary pages loaded directly through PerfIO for one row group. */
 public final class GpuParquetDictionaryPageReadStore implements DictionaryPageReadStore, Closeable {
+  /** Thrown before any page allocation when a dictionary page header exceeds maxPageBytes. */
+  public static final class OversizedDictionaryException extends RuntimeException {
+    OversizedDictionaryException(String message) {
+      super(message);
+    }
+  }
+
   private final IcebergInputFile inputFile;
   private final ParquetReadOptions options;
   private final ParquetMetadataConverter converter;
   private final GpuMetric localDictLoadTime;
   private final int headerReadBytes;
   private final int maxInitialReadBytes;
+  private final int maxPageBytes;
   // Decompressed dictionary pages allocated from the options' allocator. Returned DictionaryPages
   // reference these buffers, so the store keeps them until close() releases them.
   private final List<ByteBuffer> buffers = new ArrayList<>();
@@ -60,13 +68,14 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
 
   private GpuParquetDictionaryPageReadStore(IcebergInputFile inputFile,
       ParquetReadOptions options, BlockMetaData block, GpuMetric localDictLoadTime,
-      int headerReadBytes, int maxInitialReadBytes) {
+      int headerReadBytes, int maxInitialReadBytes, int maxPageBytes) {
     this.inputFile = inputFile;
     this.options = options;
     this.converter = new ParquetMetadataConverter(options);
     this.localDictLoadTime = localDictLoadTime;
     this.headerReadBytes = headerReadBytes;
     this.maxInitialReadBytes = maxInitialReadBytes;
+    this.maxPageBytes = maxPageBytes;
     for (ColumnChunkMetaData column : block.getColumns()) {
       columns.put(column.getPath(), column);
     }
@@ -113,6 +122,11 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
       uncompressedSize = pageHeader.getUncompressed_page_size();
       dictHeader = pageHeader.getDictionary_page_header();
       validatePageSizes(start, limit, headerSize, compressedSize, uncompressedSize, dictHeader);
+      if (compressedSize > maxPageBytes || uncompressedSize > maxPageBytes) {
+        throw new OversizedDictionaryException("Parquet dictionary page for " + column.getPath() +
+            " declares " + compressedSize + " compressed and " + uncompressedSize +
+            " uncompressed bytes, above the " + maxPageBytes + " byte limit");
+      }
       compressedBody = readCompressedBody(initial, fileSize, start, headerSize, compressedSize);
     }
     return decodeDictionaryPage(column, compressedBody, uncompressedSize, dictHeader);
@@ -222,7 +236,7 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
    */
   public static Function<BlockMetaData, GpuParquetDictionaryPageReadStore> factory(
       IcebergInputFile inputFile, ParquetReadOptions options, GpuMetric localDictLoadTime,
-      int headerReadBytes, int maxInitialReadBytes) {
+      int headerReadBytes, int maxInitialReadBytes, int maxPageBytes) {
     if (headerReadBytes <= 0) {
       throw new IllegalArgumentException(
           "Dictionary header read size must be positive: " + headerReadBytes);
@@ -231,7 +245,11 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
       throw new IllegalArgumentException(
           "Dictionary initial read size must not be negative: " + maxInitialReadBytes);
     }
-    return block -> new GpuParquetDictionaryPageReadStore(
-        inputFile, options, block, localDictLoadTime, headerReadBytes, maxInitialReadBytes);
+    if (maxPageBytes <= 0) {
+      throw new IllegalArgumentException(
+          "Dictionary page size limit must be positive: " + maxPageBytes);
+    }
+    return block -> new GpuParquetDictionaryPageReadStore(inputFile, options, block,
+        localDictLoadTime, headerReadBytes, maxInitialReadBytes, maxPageBytes);
   }
 }

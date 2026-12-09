@@ -154,6 +154,7 @@ case class GpuIcebergParquetReaderConf(
     validateDeletionVectorCrc: Boolean,
     dictionaryHeaderReadBytes: Int,
     dictionaryMaxInitialReadBytes: Int,
+    dictionaryMaxPageBytes: Int,
 )
 
 object GpuIcebergParquetReader {
@@ -327,17 +328,25 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
         conf.metrics.get(ICEBERG_BLOOM_FILTER_TIME).exists(GpuMetric.isTimeMetric)
       val needRecordBloomLoadTimer =
         conf.metrics.get(ICEBERG_BLOOM_LOAD_TIME).exists(GpuMetric.isTimeMetric)
-      // GpuMetric.ns has mutable timer state, so each file needs its own timer.
+      // GpuMetric.ns has mutable timer state, so each file needs its own timer. Filter timers
+      // exclude load time, so a load timer is kept whenever its filter timer is recorded.
       val localDictFilterTime = if (needRecordDictFilterTimer) new LocalGpuMetric else NoopMetric
-      val localDictLoadTime = if (needRecordDictLoadTimer) new LocalGpuMetric else NoopMetric
+      val localDictLoadTime =
+        if (needRecordDictFilterTimer || needRecordDictLoadTimer) new LocalGpuMetric else NoopMetric
       val localBloomFilterTime = if (needRecordBloomFilterTimer) new LocalGpuMetric else NoopMetric
-      val localBloomLoadTime = if (needRecordBloomLoadTimer) new LocalGpuMetric else NoopMetric
+      val localBloomLoadTime =
+        if (needRecordBloomFilterTimer || needRecordBloomLoadTimer) {
+          new LocalGpuMetric
+        } else {
+          NoopMetric
+        }
       try {
         val shouldRead = ShimUtils.rowGroupFilter(
           reader, inputFile, options, requiredSchema, typeWithIds, f,
           conf.caseSensitive, localDictFilterTime, localDictLoadTime,
           localBloomFilterTime, localBloomLoadTime,
-          conf.dictionaryHeaderReadBytes, conf.dictionaryMaxInitialReadBytes)
+          conf.dictionaryHeaderReadBytes, conf.dictionaryMaxInitialReadBytes,
+          conf.dictionaryMaxPageBytes)
         blocks.filter { case (_, index) => shouldRead.test(index) }
       } finally {
         if (needRecordDictFilterTimer) {
