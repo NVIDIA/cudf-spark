@@ -851,7 +851,7 @@ def test_iceberg_v3_defaults_combining_and_type_evolution(spark_tmp_table_factor
         update = table.updateSchema().addColumn('added', types.IntegerType.get(), literals.of(11))
         for name, precision, value in zip(('d32', 'd64', 'd128'), (9, 18, 38), defaults):
             dtype = types.DecimalType.of(precision, 2)
-            update.addColumn(name, dtype, literals.of(jvm.java.math.BigDecimal(str(value))))
+            update.addColumn(name, dtype, literals.of(f'{value:.{dtype.scale()}f}').to(dtype))
         update.commit()
         spark.sql(f'REFRESH TABLE {table_name}')
         schema = 'id BIGINT, added INT, d32 DECIMAL(9,2), d64 DECIMAL(18,2), d128 DECIMAL(38,2)'
@@ -1008,10 +1008,6 @@ def test_iceberg_v3_default_with_unprojected_timestamp_ntz(spark_tmp_table_facto
 
 
 @iceberg
-@pytest.mark.skipif(
-    runtime_iceberg_version is not None and
-    tuple(int(part) for part in runtime_iceberg_version.split('.')[:2]) < (1, 8),
-    reason='Iceberg GenericParquetWriter UUID support requires Iceberg 1.8.0 or later')
 @pytest.mark.parametrize('format_version', ['2', pytest.param('3', marks=pytest.mark.skipif(
     not supports_iceberg_v3, reason=ICEBERG_V3_UNSUPPORTED_REASON))])
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1060,10 +1056,14 @@ def test_iceberg_missing_nested_field_with_unprojected_uuid(
             old_struct = old_struct.asMapType().valueType()
         null_leaf = records.create(old_struct.asStructType())
         uuid_leaf = records.create(old_struct.asStructType())
-        uuid_leaf.setField('legacy', jvm.java.util.UUID.fromString(
+        uuid_value = jvm.java.util.UUID.fromString(
             gen_scalar_value(StringGen(
                 pattern='[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}',
-                nullable=False))))
+                nullable=False)))
+        if (runtime_iceberg_version is not None and
+                tuple(int(part) for part in runtime_iceberg_version.split('.')[:2]) < (1, 8)):
+            uuid_value = jvm.org.apache.iceberg.util.UUIDUtil.convert(uuid_value)
+        uuid_leaf.setField('legacy', uuid_value)
         if shape == 'list':
             empty, null_element, elements = [jvm.java.util.ArrayList() for _ in range(3)]
             null_element.add(None)

@@ -634,6 +634,14 @@ case class ApproximatePercentileRuleMeta(
     r: DataFromReplacementRule)
   extends TypedImperativeAggExprMeta[ApproximatePercentile](c, conf, p, r) {
   override def tagAggForGpu(): Unit = {
+    // The t-digest returns doubles, which are cast back to the input type for each percentile.
+    c.children.head.dataType match {
+      case dt: DecimalType if !GpuCast.isNativeDecimalTargetSupported(dt) =>
+        willNotWorkOnGpu(
+          s"approx_percentile cannot convert its result to ${dt.catalogString} on the GPU")
+      case _ =>
+    }
+
     // check if the percentile expression can be supported on GPU
     childExprs(1).wrapped match {
       case lit: Literal => lit.value match {
