@@ -22,6 +22,7 @@ import scala.collection.JavaConverters._
 
 import ai.rapids.cudf.{HostColumnVector, Rmm}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.jni.{GpuRetryOOM, RmmSpark}
 
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq, Expression, ExprId}
 import org.apache.spark.sql.rapids.GpuAdd
@@ -142,6 +143,40 @@ class GpuMapZipWithResourceSuite extends RmmSparkRetrySuiteBase {
     }
   }
 
+  /**
+   * Sweeps OOM injection across every GPU allocation performed by
+   * `bound.columnarEval(batch)` and asserts RMM returns to its baseline after each
+   * attempt, proving no resource allocated before the failure leaks.
+   */
+  private def assertNoLeaksOnAllocationFailure(
+      bound: GpuExpression,
+      batch: ColumnarBatch): Unit = {
+    val before = Rmm.getTotalBytesAllocated
+    val maxSkips = 1000
+    var skip = 0
+    var injected = 0
+    var completed = false
+    while (!completed && skip < maxSkips) {
+      RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+        RmmSpark.OomInjectionType.GPU.ordinal, skip)
+      try {
+        withResource(bound.columnarEval(batch)) { _ =>
+          completed = true
+        }
+      } catch {
+        case _: GpuRetryOOM =>
+          injected += 1
+      } finally {
+        RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 0)
+      }
+      assert(Rmm.getTotalBytesAllocated == before,
+        s"leaked at skip=$skip: before=$before after=${Rmm.getTotalBytesAllocated}")
+      skip += 1
+    }
+    assert(completed, s"columnarEval did not complete within $maxSkips OOM-injection steps")
+    assert(injected > 0, "expected at least one GPU allocation failure to be injected")
+  }
+
   test("map_zip_with evaluates each argument once and releases all resources") {
     val leftCounter  = new AtomicInteger()
     val rightCounter = new AtomicInteger()
@@ -236,5 +271,41 @@ class GpuMapZipWithResourceSuite extends RmmSparkRetrySuiteBase {
     }
     assert(Rmm.getTotalBytesAllocated == before,
       s"device allocations leaked: before=$before after=${Rmm.getTotalBytesAllocated}")
+  }
+
+  test("map_zip_with releases all resources on allocation failure inside makeElementProjectBatch") {
+    val attr1 = mapAttr("m1", 1)
+    val attr2 = mapAttr("m2", 2)
+
+    // No outer column: boundIntermediate is empty and the pass-through lambda only
+    // increments refcounts, so injected failures cover makeElementProjectBatch,
+    // extractExplodedColumns, and the final copyToColumnVector materialization.
+    val noOuter = GpuMapZipWith(attr1, attr2, leftValueLambda())
+      .bind(AttributeSeq(Seq(attr1, attr2)))
+
+    // Outer column: boundIntermediate is non-empty and the lambda allocates on GPU
+    // inside function.columnarEval (GpuAdd over the exploded outer column).
+    val outerAttr = AttributeReference("c", IntegerType, nullable = true, Metadata.empty)(
+      ExprId(3), Seq.empty)
+    val kVar  = GpuNamedLambdaVariable("k", IntegerType, nullable = true, ExprId(101))
+    val v1Var = GpuNamedLambdaVariable("v1", IntegerType, nullable = true, ExprId(102))
+    val v2Var = GpuNamedLambdaVariable("v2", IntegerType, nullable = true, ExprId(103))
+    val withOuter = GpuMapZipWith(
+      attr1, attr2,
+      GpuLambdaFunction(GpuAdd(v1Var, outerAttr, failOnError = false)(),
+        Seq(kVar, v1Var, v2Var)))
+      .bind(AttributeSeq(Seq(attr1, attr2, outerAttr)))
+
+    withResource(new ColumnarBatch(Array[ColumnVector](
+      gpuMapColumn(unevenRows1),
+      gpuMapColumn(unevenRows2)), unevenRows1.size)) { batch =>
+      assertNoLeaksOnAllocationFailure(noOuter, batch)
+    }
+    withResource(new ColumnarBatch(Array[ColumnVector](
+      gpuMapColumn(unevenRows1),
+      gpuMapColumn(unevenRows2),
+      gpuIntColumn(1, 2, 3, 4)), unevenRows1.size)) { batch =>
+      assertNoLeaksOnAllocationFailure(withOuter, batch)
+    }
   }
 }

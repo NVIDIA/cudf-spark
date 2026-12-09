@@ -126,13 +126,15 @@ class GpuMapZipWithSuite extends SparkQueryCompareTestSuite {
         StructField("m2", arrKey, nullable = true)))
       val rows = Seq(
         Row(Map(Seq(1, 2) -> 10, Seq(3) -> 30),
-          Map(Seq(3) -> 300, Seq(1, 2) -> 100)),
+          Map(Seq(3) -> 300, Seq(1, 2) -> 100, Seq(7) -> 700)),
         Row(Map(Seq(4, 5, 6) -> 40),
           Map.empty[Seq[Int], Int]))
       spark.createDataFrame(rows.asJava, schema)
     },
     skipCanonicalizationCheck = true) { df =>
-    df.selectExpr("map_zip_with(m1, m2, (k, v1, v2) -> v1) as z")
+    df.selectExpr(
+      "map_zip_with(m1, m2, (k, v1, v2) -> v1) as zl",
+      "map_zip_with(m1, m2, (k, v1, v2) -> v2) as zr")
   }
 
   testSparkResultsAreEqual("map_zip_with struct keys",
@@ -151,7 +153,9 @@ class GpuMapZipWithSuite extends SparkQueryCompareTestSuite {
       spark.createDataFrame(rows.asJava, schema)
     },
     skipCanonicalizationCheck = true) { df =>
-    df.selectExpr("map_zip_with(m1, m2, (k, v1, v2) -> v2) as z")
+    df.selectExpr(
+      "map_zip_with(m1, m2, (k, v1, v2) -> v1) as zl",
+      "map_zip_with(m1, m2, (k, v1, v2) -> v2) as zr")
   }
 
   testSparkResultsAreEqual("map_zip_with null and empty values",

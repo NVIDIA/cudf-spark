@@ -1076,13 +1076,14 @@ case class GpuMapZipWith(
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
     val (lambdaBatch, zippedMap) = makeElementProjectBatch(batch)
-    withResource(lambdaBatch) { _ =>
-      withResource(zippedMap) { _ =>
-        withResource(function.columnarEval(lambdaBatch)) { newValueCol =>
-          withResource(GpuMapUtils.replaceExplodedValueAsView(zippedMap,
-            newValueCol.getBase)) { updatedMapView =>
-            GpuColumnVector.from(updatedMapView.copyToColumnVector(), dataType)
-          }
+    withResource(zippedMap) { _ =>
+      val newValueCol = withResource(lambdaBatch) { _ =>
+        function.columnarEval(lambdaBatch)
+      }
+      withResource(newValueCol) { _ =>
+        withResource(GpuMapUtils.replaceExplodedValueAsView(zippedMap,
+          newValueCol.getBase)) { updatedMapView =>
+          GpuColumnVector.from(updatedMapView.copyToColumnVector(), dataType)
         }
       }
     }
