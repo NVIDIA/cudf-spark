@@ -119,12 +119,16 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
   }
 
   private int initialReadSize(ColumnChunkMetaData column, long start, long limit) {
-    // When firstDataPageOffset follows start, that span holds the full dictionary page.
+    long available = limit - start;
     long span = column.getFirstDataPageOffset() - start;
-    if (span > 0 && span <= limit - start && span <= maxInitialReadBytes) {
-      return (int) span;
+    if (span > 0 && span <= available) {
+      // [start, firstDataPageOffset) holds the full dictionary page, so never read past it.
+      available = span;
+      if (span <= maxInitialReadBytes) {
+        return (int) span;
+      }
     }
-    return (int) Math.min(headerReadBytes, limit - start);
+    return (int) Math.min(headerReadBytes, available);
   }
 
   private static void validatePageSizes(long start, long limit, int headerSize, int compressedSize,
@@ -219,6 +223,14 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
   public static Function<BlockMetaData, GpuParquetDictionaryPageReadStore> factory(
       IcebergInputFile inputFile, ParquetReadOptions options, GpuMetric localDictLoadTime,
       int headerReadBytes, int maxInitialReadBytes) {
+    if (headerReadBytes <= 0) {
+      throw new IllegalArgumentException(
+          "Dictionary header read size must be positive: " + headerReadBytes);
+    }
+    if (maxInitialReadBytes < 0) {
+      throw new IllegalArgumentException(
+          "Dictionary initial read size must not be negative: " + maxInitialReadBytes);
+    }
     return block -> new GpuParquetDictionaryPageReadStore(
         inputFile, options, block, localDictLoadTime, headerReadBytes, maxInitialReadBytes);
   }
