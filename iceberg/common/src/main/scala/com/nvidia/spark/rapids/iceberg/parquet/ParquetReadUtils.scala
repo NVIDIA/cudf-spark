@@ -30,6 +30,7 @@ import org.apache.iceberg.expressions.{Binder, Expression}
 import org.apache.iceberg.parquet.{ParquetBloomRowGroupFilter, ParquetDictionaryRowGroupFilter, ParquetMetricsRowGroupFilter, ParquetSchemaUtil}
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType
 
 /** Compatibility implementations used by Iceberg shims before 1.12. */
@@ -81,8 +82,9 @@ object ParquetReadUtils {
               try {
                 dictionary.shouldRead(fileSchema, block, store)
               } catch {
-                // Keep the row group rather than loading an oversized dictionary page.
-                case _: GpuParquetDictionaryPageReadStore.OversizedDictionaryException => true
+                // Keep the row group when a dictionary page cannot be loaded, including pages
+                // above maxPageBytes; corrupt data pages still fail when they are read.
+                case _: ParquetDecodingException => true
               }
             }
           } &&
