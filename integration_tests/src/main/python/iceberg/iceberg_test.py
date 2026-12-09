@@ -1929,6 +1929,47 @@ def _create_iceberg_add_files_identity_partition_table(format_version, spark_tmp
     return target_table
 
 
+def _create_iceberg_identity_partition_evolution_table(format_version, spark_tmp_table_factory):
+    table = get_full_table_name(spark_tmp_table_factory)
+    create_iceberg_table(
+        table,
+        df_gen=lambda spark: spark.createDataFrame([], 'a long, b string'),
+        format_version=format_version)
+
+    def append(spark, rows, schema):
+        spark.createDataFrame(rows, schema).coalesce(1).writeTo(table).append()
+
+    def setup_iceberg_table(spark):
+        # Written before `c` exists, so these files read `c` as null.
+        for batch_id in range(2):
+            append(spark, [(batch_id * 10 + i, f"pre-{batch_id}-{i}") for i in range(4)],
+                   'a long, b string')
+        spark.sql(f"ALTER TABLE {table} ADD COLUMN c STRING")
+        spark.sql(f"ALTER TABLE {table} ADD PARTITION FIELD c")
+        # Identity-partitioned files supply `c`, including a null value, from partition values.
+        for batch_id in range(2):
+            append(spark,
+                   [(100 + batch_id * 10 + i, f"part-{batch_id}-{i}", [None, 'x', 'y'][i % 3])
+                    for i in range(6)],
+                   'a long, b string, c string')
+        spark.sql(f"ALTER TABLE {table} DROP PARTITION FIELD c")
+        # Later files store `c` physically and have no partition value for it.
+        for batch_id in range(2):
+            append(spark,
+                   [(200 + batch_id * 10 + i, f"post-{batch_id}-{i}", f"c-{i % 2}")
+                    for i in range(4)],
+                   'a long, b string, c string')
+        spark.sql(
+            f"ALTER TABLE {table} SET TBLPROPERTIES ("
+            "'read.split.target-size' = '268435456', "
+            "'read.split.planning-lookback' = '100')")
+        spark.sql(f"REFRESH TABLE {table}")
+
+    with_cpu_session(setup_iceberg_table)
+
+    return table
+
+
 def _set_iceberg_open_file_cost_to_zero(table):
     def configure_scan(spark):
         spark.sql(
@@ -1980,26 +2021,51 @@ def test_iceberg_metadata_only_with_partition_spec_evolution(
     _assert_iceberg_metadata_only_small_file_combine(table, '_spec_id, _partition', reader_type)
 
 
+# scenario -> (table factory, projections, whether COALESCING must produce a single batch)
+_iceberg_partition_value_combine_scenarios = {
+    # Imported Hive partitions are identity partitions absent from the Parquet files.
+    'add_files_identity': (
+        _create_iceberg_add_files_identity_partition_table,
+        ['a, b', 'b, a', 'b, _spec_id, a, _partition'],
+        True),
+    # Bucket partitions with spec evolution reach the output only through metadata columns.
+    'transform_spec_evolution': (
+        _create_iceberg_partition_spec_evolution_table,
+        ['a, b, c, _spec_id, _partition', '_partition, c, _spec_id'],
+        True),
+    # `c` is missing, then an identity partition value, then physical as the spec evolves.
+    'identity_spec_evolution': (
+        _create_iceberg_identity_partition_evolution_table,
+        ['a, b, c', 'c, _spec_id, a, _partition'],
+        False),
+}
+
+
 @iceberg
 @ignore_order(local=True)
+@pytest.mark.parametrize('scenario', list(_iceberg_partition_value_combine_scenarios))
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
-@pytest.mark.skipif(is_iceberg_remote_catalog(), reason = "S3tables catalog is managed")
+@pytest.mark.skipif(is_iceberg_remote_catalog(),
+                   reason="Requires control of Iceberg scan split planning")
 @pytest.mark.parametrize("format_version", iceberg_read_format_versions)
-def test_iceberg_small_file_combine_with_add_files_identity_partition(
-        format_version, spark_tmp_table_factory, reader_type):
-    table = _create_iceberg_add_files_identity_partition_table(format_version, spark_tmp_table_factory)
+def test_iceberg_small_file_combine_across_partition_values(
+        format_version, spark_tmp_table_factory, reader_type, scenario):
+    create_table, projections, single_coalesced_batch = \
+        _iceberg_partition_value_combine_scenarios[scenario]
+    table = create_table(format_version, spark_tmp_table_factory)
     _set_iceberg_open_file_cost_to_zero(table)
-    for projection in ('a, b', 'b, a'):
+    num_files = with_cpu_session(lambda spark: spark.table(f"{table}.files").count())
+    for projection in projections:
         gpu_frames = []
 
         def read_table(spark):
             df = spark.sql(f"SELECT {projection} FROM {table}")
+            # Files with different partition values must share a scan task to combine.
             assert df.rdd.getNumPartitions() == 1
             if spark.conf.get('spark.rapids.sql.enabled') == 'true':
                 gpu_frames.append(df)
             return df
 
-        # Imported partitioned Parquet files materialize `a` from the path, not the file payload.
         assert_gpu_and_cpu_are_equal_collect(
             read_table,
             conf={
@@ -2007,23 +2073,25 @@ def test_iceberg_small_file_combine_with_add_files_identity_partition(
                 'spark.rapids.sql.format.parquet.reader.type': reader_type,
                 'spark.rapids.sql.reader.multithreaded.combine.sizeBytes': '64m',
                 'spark.rapids.sql.reader.multithreaded.combine.waitTime': '5000'})
-        if reader_type in ('COALESCING', 'MULTITHREADED'):
-            nodes = [gpu_frames[0]._jdf.queryExecution().executedPlan()]
-            while nodes:
-                node = nodes.pop()
-                if node.getClass().getSimpleName() == 'GpuBatchScanExec':
-                    batches = node.metrics().get('numOutputBatches').get().value()
-                    if reader_type == 'COALESCING':
-                        assert batches == 1, \
-                            f"Expected 12 imported files across 3 partitions to combine into 1 batch, got {batches}"
-                    else:
-                        assert 0 < batches < 12, \
-                            f"Expected MULTITHREADED reader to combine 12 imported files across 3 partitions, got {batches}"
-                    break
-                children = node.children()
-                nodes.extend(children.apply(i) for i in range(children.size()))
-            else:
-                raise AssertionError('GpuBatchScanExec was not executed')
+        if reader_type == 'PERFILE':
+            continue
+        nodes = [gpu_frames[0]._jdf.queryExecution().executedPlan()]
+        while nodes:
+            node = nodes.pop()
+            if node.getClass().getSimpleName() == 'GpuBatchScanExec':
+                batches = node.metrics().get('numOutputBatches').get().value()
+                break
+            children = node.children()
+            nodes.extend(children.apply(i) for i in range(children.size()))
+        else:
+            raise AssertionError('GpuBatchScanExec was not executed')
+        if reader_type == 'COALESCING' and single_coalesced_batch:
+            assert batches == 1, \
+                f"Expected {num_files} files to combine into 1 batch for '{projection}', " \
+                f"got {batches}"
+        else:
+            assert 0 < batches < num_files, \
+                f"Expected {num_files} files to combine for '{projection}', got {batches} batches"
 
 
 @iceberg

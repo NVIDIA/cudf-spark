@@ -80,8 +80,8 @@ class GpuMultiThreadIcebergParquetReaderSuite
   private val defaultColumnBytes = 1L << 20
   for ((sameConstants, metadataColumns) <- Seq(
       (false, false), (true, false), (false, true), (true, true))) {
-    test(s"actual Iceberg reader combines identity-partition files and splits differing " +
-        s"metadata constants: sameConstants=$sameConstants, metadataColumns=$metadataColumns") {
+    test(s"actual Iceberg reader combines files with differing partition and metadata " +
+        s"constants: sameConstants=$sameConstants, metadataColumns=$metadataColumns") {
       val dir = Files.createTempDirectory("iceberg-metadata-combine")
       val taskContext = new MockTaskContext(1, 0)
       TrampolineUtil.setTaskContext(taskContext)
@@ -170,21 +170,15 @@ class GpuMultiThreadIcebergParquetReaderSuite
                     assert(secondMeta.isInstanceOf[HostMemoryEmptyMetaData])
                     assert(firstMeta.memBuffersAndSizes.map(_.numRows).sum == firstRows)
                     assert(secondMeta.memBuffersAndSizes.map(_.numRows).sum == secondRows)
-                    val shouldCombine = sameConstants || !metadataColumns
+                    // `_spec_id` and `_partition` are partition values, so differing
+                    // constants no longer split the files.
                     withResource(reader.combineHMBs(Array(firstMeta, secondMeta))) { combined =>
-                      val expectedRows =
-                        if (shouldCombine) firstRows + secondRows else firstRows
-                      assert(combined.memBuffersAndSizes.map(_.numRows).sum == expectedRows)
-                      if (!shouldCombine) {
-                        assert(combined eq firstMeta)
-                      }
+                      assert(combined.memBuffersAndSizes.map(_.numRows).sum ==
+                        firstRows + secondRows)
                       // The retry-suite fixture owns the GPU; the mock task has no SparkEnv.
                       TrampolineUtil.unsetTaskContext()
-                      // Incompatible metadata constants leave secondMeta out of combined.
-                      val results =
-                        if (shouldCombine) Seq(combined) else Seq(combined, secondMeta)
                       val batchSizes = scala.collection.mutable.ArrayBuffer[Int]()
-                      val actual = results.flatMap { metadata =>
+                      val actual = Seq(combined).flatMap { metadata =>
                         reader.readBatches(metadata).flatMap { batch =>
                           withResource(batch) { _ =>
                             batchSizes += batch.numRows()
@@ -220,12 +214,7 @@ class GpuMultiThreadIcebergParquetReaderSuite
                           Vector.fill(secondRows)(("", secondConstant))
                       }
                       assert(actual == expected)
-                      val expectedBatchSizes = if (shouldCombine) {
-                        Seq(firstRows + secondRows)
-                      } else {
-                        Seq(firstRows, secondRows)
-                      }
-                      assert(batchSizes.toSeq == expectedBatchSizes)
+                      assert(batchSizes.toSeq == Seq(firstRows + secondRows))
                     }
                   }
                 }

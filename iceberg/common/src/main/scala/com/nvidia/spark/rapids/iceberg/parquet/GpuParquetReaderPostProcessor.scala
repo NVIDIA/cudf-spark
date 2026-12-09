@@ -657,17 +657,8 @@ class GpuParquetReaderPostProcessor(
     private[iceberg] val idToConstant: JMap[Integer, _],
     private[iceberg] val expectedSchema: Schema,
     shadedFileReadSchema: ShadedMessageType,
-    metrics: Map[String, com.nvidia.spark.rapids.GpuMetric],
-    appendedPartitionFields: Seq[Option[Types.NestedField]] = Seq.empty
+    metrics: Map[String, com.nvidia.spark.rapids.GpuMetric]
 ) {
-  def this(
-      parquetInfo: ParquetFileInfoWithBlockMeta,
-      idToConstant: JMap[Integer, _],
-      expectedSchema: Schema,
-      shadedFileReadSchema: ShadedMessageType,
-      metrics: Map[String, com.nvidia.spark.rapids.GpuMetric]) = {
-    this(parquetInfo, idToConstant, expectedSchema, shadedFileReadSchema, metrics, Seq.empty)
-  }
   private val icebergBuildActionTimeMetricName = "icebergBuildActionTime"
   private val icebergPostProcessTimeMetricName = "icebergPostProcessTime"
 
@@ -764,32 +755,8 @@ class GpuParquetReaderPostProcessor(
     }
   }
 
-  // Convert shaded parquet schema to Iceberg schema and append any identity-partition columns
-  // already materialized at the end of the batch by the base Parquet reader.
-  private lazy val parquetIcebergSchema: Schema = ParquetSchemaUtil.convert(shadedFileReadSchema)
-  private lazy val numParquetColumns: Int = parquetIcebergSchema.asStruct().fields().size()
-  private lazy val fileIcebergSchema: Schema = if (appendedPartitionFields.isEmpty) {
-    parquetIcebergSchema
-  } else {
-    val baseFields = parquetIcebergSchema.asStruct().fields().asScala
-    val usedIds = (expectedSchema.idToName().keySet().asScala ++
-      parquetIcebergSchema.idToName().keySet().asScala ++
-      appendedPartitionFields.flatten.map(f => Integer.valueOf(f.fieldId())))
-      .map(_.intValue()).toSet
-    var nextUnusedId = 1
-    val extraFields = appendedPartitionFields.zipWithIndex.map {
-      case (Some(field), _) => field
-      case (None, idx) =>
-        while (usedIds.contains(nextUnusedId)) {
-          nextUnusedId += 1
-        }
-        val dummyId = nextUnusedId
-        nextUnusedId += 1
-        Types.NestedField.optional(
-          dummyId, s"__rapids_unused_part_$idx", Types.IntegerType.get())
-    }
-    new Schema((baseFields ++ extraFields).asJava)
-  }
+  // Convert shaded parquet schema to Iceberg schema for comparison
+  private lazy val fileIcebergSchema: Schema = ParquetSchemaUtil.convert(shadedFileReadSchema)
 
   // The deletion-vector reader prepends the file-global row index to every batch and mirrors it
   // in shadedFileReadSchema. Reuse that column for inherited `_row_id`; deleted rows make locally
@@ -845,12 +812,15 @@ class GpuParquetReaderPostProcessor(
 
   private[iceberg] def compatibleForCombining(other: GpuParquetReaderPostProcessor): Boolean = {
     // Iceberg's constants map can include entries for projected fields that are still read
-    // directly from parquet or materialized via partitionSchema. Those entries should not block
-    // combining because the post-processor never materializes them from idToConstant.
+    // directly from parquet, such as identity partition source columns. Those entries should not
+    // block combining because the post-processor never materializes them from constants.
     //
-    // Combined batches are finalized with one representative post-processor, so both files must
-    // build the same action tree and agree on every constant that the tree actually reads.
-    this.rootAction == other.rootAction &&
+    // Only expected fields that are synthesized from constants for either file can affect the
+    // combined output, so compatibility checks are limited to that subset. A combined batch is
+    // finalized by one of the processors, so both files must also build the same action tree:
+    // with the same Parquet read schema, a column supplied as a partition value in one file can
+    // be missing (null or default) in another.
+    rootAction == other.rootAction &&
       (outputConstantFieldIdsForCombining ++ other.outputConstantFieldIdsForCombining)
         .forall(hasMatchingConstant(other, _))
   }
@@ -891,23 +861,13 @@ class GpuParquetReaderPostProcessor(
     // Fast path: if schemas match exactly, pass through without processing
     if (canPassThroughBatch) {
       currentNumRows = originalBatch.numRows()
-      if (appendedPartitionFields.nonEmpty) {
-        val partBytes = (numParquetColumns until originalBatch.numCols()).map { i =>
-          originalBatch.column(i).asInstanceOf[GpuColumnVector].getBase.getDeviceMemorySize
-        }.sum
-        if (partBytes > 0L) {
-          outputBatchBytesMetric += partBytes
-          GpuTaskMetrics.get.recordOutputBatchBytes(partBytes)
-        }
-      }
       return originalBatch
     }
 
-    // Only columns in [0, numParquetColumns) were recorded by the Parquet reader; DV-injected
-    // columns dropped below are excluded, while partitionSchema columns are counted as fabricated.
+    // The DV path injects unprojected columns that get dropped below; charging them goes negative.
     val decodedBytes = rootAction match {
       case ProcessStruct(_, indices) =>
-        indices.flatten.distinct.filter(_ < numParquetColumns).map { i =>
+        indices.flatten.distinct.map { i =>
           originalBatch.column(i).asInstanceOf[GpuColumnVector].getBase.getDeviceMemorySize
         }.sum
       case _ => GpuColumnVector.getTotalDeviceMemoryUsed(originalBatch)

@@ -56,31 +56,28 @@ class GpuCoalescingIcebergParquetReader(
   private def createParquetReader() = {
     val multiFileConf = conf.threadConf.asInstanceOf[MultiFile]
     val hasFilePathMetadata = multiFileConf.hasFilePathMetadata
-    val fileConstants = files.map(f => f -> constantsProvider(f)).toMap
-    val partProjection = IcebergPartitionProjection.create(
-      conf.expectedSchema,
-      files,
-      fileConstants,
-      enabled = !hasFilePathMetadata && !multiFileConf.hasRowPositionMetadata)
-    val sparkPartitionedFiles = files.map { file =>
-      file.sparkPartitionedFile(partProjection.partitionValues(fileConstants(file)))
+    val fileConstants = files.map(constantsProvider)
+    val partProjection = if (hasFilePathMetadata) {
+      IcebergPartitionProjection.empty
+    } else {
+      IcebergPartitionProjection.create(conf.expectedSchema, fileConstants)
+    }
+    val sparkPartitionedFiles = files.zip(fileConstants).map { case (file, constants) =>
+      file.sparkPartitionedFile(partProjection.partitionValues(constants))
     }.toArray
-    val clippedBlocks = files.flatMap { file =>
-      val constants = fileConstants(file)
+    val clippedBlocks = files.zip(fileConstants).flatMap { case (file, constants) =>
       val partValues = partProjection.partitionValues(constants)
-      val parquetReqSchema = partProjection.parquetRequiredSchema(conf.expectedSchema, constants)
       val (info, shadedFileReadSchema) = super.filterParquetBlocks(
         file,
         conf.expectedSchema,
-        parquetRequiredSchemaOpt = Some(parquetReqSchema),
-        partitionValues = partValues)
+        parquetRequiredSchemaOpt =
+          Some(partProjection.parquetRequiredSchema(conf.expectedSchema, constants)))
       val postProcessor = new GpuParquetReaderPostProcessor(
         info,
-        constants,
+        partProjection.postProcessorConstants(constants),
         conf.expectedSchema,
-        shadedFileReadSchema,
-        conf.metrics,
-        partProjection.appendedFieldsForPostProcessor(constants))
+        partProjection.postProcessorFileSchema(shadedFileReadSchema, constants),
+        conf.metrics)
 
       info.blocks.map { block =>
         ParquetSingleDataBlockMeta(

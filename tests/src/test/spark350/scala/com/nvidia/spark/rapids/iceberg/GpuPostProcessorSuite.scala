@@ -1900,78 +1900,91 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(metric.value == 0)
   }
 
-  test("Appended partitionSchema fields combine across partitions and track output bytes") {
-    import com.nvidia.spark.rapids.{FuzzerUtils, LocalGpuMetric}
-    import com.nvidia.spark.rapids.GpuMetric.GPU_OUTPUT_BATCH_BYTES
+  test("Partition values bind as appended file columns and gate combining") {
+    import com.nvidia.spark.rapids.FuzzerUtils
     import org.apache.spark.sql.types.{IntegerType, StructField}
 
-    val dataField = Types.NestedField.optional(1, "data_col", Types.LongType.get())
     val partField = Types.NestedField.optional(2, "part_col", Types.IntegerType.get())
-    val parquetSchema = new ShadedMessageType("test", Seq[ShadedType](
-      ShadedTypes.primitive(ShadedPrimitiveTypeName.INT64, ShadedRepetition.OPTIONAL)
-        .id(1).named("data_col")).asJava)
-    val (info, shaded) = createParquetInfo(parquetSchema)
+    val expected = new Schema(
+      Types.NestedField.optional(1, "data_col", Types.LongType.get()),
+      partField,
+      MetadataColumns.SPEC_ID)
+    val specId = MetadataColumns.SPEC_ID.fieldId()
+    def constants(entries: (Int, Any)*): JHashMap[Integer, Any] = {
+      val map = new JHashMap[Integer, Any]()
+      entries.foreach { case (id, value) => map.put(id, value) }
+      map
+    }
+    val day1 = constants(2 -> 2451545, specId -> 0)
+    val day2 = constants(2 -> 2451546, specId -> 1)
+    // After partition spec evolution, part_col has no partition value in this file.
+    val unpartitioned = constants(specId -> 1)
+    val projection = IcebergPartitionProjection.create(expected, Seq(day1, day2, unpartitioned))
+    assert(projection.partitionSchema.fieldNames.toSeq == Seq("part_col", "_spec_id"))
+    def requiredNames(consts: JHashMap[Integer, Any]): Seq[String] =
+      projection.parquetRequiredSchema(expected, consts).columns().asScala.map(_.name()).toSeq
+    assert(requiredNames(day1) == Seq("data_col"))
+    assert(requiredNames(unpartitioned) == Seq("data_col", "part_col"))
 
-    def buildProcessor(expected: Schema, partConst: Option[Int],
-        appended: Seq[Option[Types.NestedField]], metric: LocalGpuMetric)
-        : GpuParquetReaderPostProcessor = {
-      val constants = new JHashMap[Integer, Any]()
-      partConst.foreach(v => constants.put(2, v))
-      new GpuParquetReaderPostProcessor(
-        info, constants, expected, shaded, Map(GPU_OUTPUT_BATCH_BYTES -> metric), appended)
+    def parquetSchema(withPart: Boolean): ShadedMessageType = {
+      val dataCol: ShadedType = ShadedTypes.primitive(
+        ShadedPrimitiveTypeName.INT64, ShadedRepetition.OPTIONAL).id(1).named("data_col")
+      val partCol: ShadedType = ShadedTypes.primitive(
+        ShadedPrimitiveTypeName.INT32, ShadedRepetition.OPTIONAL).id(2).named("part_col")
+      new ShadedMessageType("test", (if (withPart) Seq(dataCol, partCol) else Seq(dataCol)).asJava)
+    }
+    def processor(fileSchema: ShadedMessageType,
+        consts: JHashMap[Integer, Any]): GpuParquetReaderPostProcessor = {
+      val (info, shaded) = createParquetInfo(fileSchema)
+      new GpuParquetReaderPostProcessor(info, projection.postProcessorConstants(consts), expected,
+        projection.postProcessorFileSchema(shaded, consts), Map.empty)
     }
 
-    // 1. Trailing partition column collapses to PassThrough and combines across distinct values
-    val trailingSchema = new Schema(dataField, partField)
-    val metricPassThrough = new LocalGpuMetric
-    val procDay1 = buildProcessor(
-      trailingSchema, Some(2451545), Seq(Some(partField)), metricPassThrough)
-    val procDay2 = buildProcessor(
-      trailingSchema, Some(2451546), Seq(Some(partField)), new LocalGpuMetric)
-    assert(procDay1.displayActionPlan() == "PassThrough")
-    assert(procDay1.compatibleForCombining(procDay2))
-    assert(procDay2.compatibleForCombining(procDay1))
+    val p1 = processor(parquetSchema(withPart = false), day1)
+    val p2 = processor(parquetSchema(withPart = false), day2)
+    assert(p1.displayActionPlan() == "PassThrough")
+    assert(p1.compatibleForCombining(p2) && p2.compatibleForCombining(p1))
 
-    val batchSchema = StructType(Array(
-      StructField("data_col", LongType, true),
-      StructField("part_col", IntegerType, true)))
-    val inputBatch = FuzzerUtils.createColumnarBatch(batchSchema, rowCount = 10, seed = 7)
-    val expectedPartBytes =
-      inputBatch.column(1).asInstanceOf[GpuColumnVector].getBase.getDeviceMemorySize
-    withResource(procDay1.process(inputBatch)) { out =>
-      assert(out.numCols() == 2)
-      assert(out.numRows() == 10)
-    }
-    assert(metricPassThrough.value == expectedPartBytes)
-
-    // 2. Leading partition column + unused spec-evolution placeholder reorders & drops placeholder
-    val leadingSchema = new Schema(partField, dataField)
-    val metricReordered = new LocalGpuMetric
-    val procReordered = buildProcessor(
-      leadingSchema, Some(2451545), Seq(Some(partField), None), metricReordered)
-    assert(procReordered.displayActionPlan() ==
+    // Same Parquet read schema as p1, but part_col is missing instead of a partition value.
+    val missing = processor(parquetSchema(withPart = false), unpartitioned)
+    assert(missing.displayActionPlan() ==
       """ProcessStruct
+        |  data_col (input[0]):
+        |    PassThrough
+        |  part_col (generated):
+        |    FillNull(int)
+        |  _spec_id (input[2]):
+        |    PassThrough""".stripMargin)
+    assert(!p1.compatibleForCombining(missing) && !missing.compatibleForCombining(p1))
+
+    // A physical part_col is decoded from Parquet and the null partition slot is dropped.
+    val physical = processor(parquetSchema(withPart = true), unpartitioned)
+    assert(physical.displayActionPlan() ==
+      """ProcessStruct
+        |  data_col (input[0]):
+        |    PassThrough
         |  part_col (input[1]):
         |    PassThrough
-        |  data_col (input[0]):
+        |  _spec_id (input[3]):
         |    PassThrough""".stripMargin)
-    val batchWithPlaceholder = FuzzerUtils.createColumnarBatch(
-      StructType(batchSchema.fields :+ StructField("unused", IntegerType, true)),
-      rowCount = 10, seed = 11)
-    val reorderedPartBytes =
-      batchWithPlaceholder.column(1).asInstanceOf[GpuColumnVector].getBase.getDeviceMemorySize
-    withResource(procReordered.process(batchWithPlaceholder)) { out =>
-      assert(out.numCols() == 2)
-      assert(out.column(0).dataType() == IntegerType)
-      assert(out.column(1).dataType() == LongType)
+    val batchSchema = StructType(Array(
+      StructField("data_col", LongType, true),
+      StructField("part_col", IntegerType, true),
+      StructField("part_col_slot", IntegerType, true),
+      StructField("_spec_id", IntegerType, true)))
+    val input = FuzzerUtils.createColumnarBatch(batchSchema, rowCount = 10, seed = 3)
+    def hostInts(batch: ColumnarBatch, col: Int): Seq[Option[Int]] =
+      withResource(batch.column(col).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+        (0 until batch.numRows()).map(i => if (host.isNullAt(i)) None else Some(host.getInt(i)))
+      }
+    val (expectedPart, expectedSpec) = closeOnExcept(input) { _ =>
+      (hostInts(input, 1), hostInts(input, 3))
     }
-    assert(metricReordered.value == reorderedPartBytes)
-
-    // 3. Unpartitioned file filling missing column via FillNull does not combine with PassThrough
-    val procUnpartitioned = buildProcessor(
-      trailingSchema, None, Seq(None), new LocalGpuMetric)
-    assert(!procDay1.compatibleForCombining(procUnpartitioned))
-    assert(!procUnpartitioned.compatibleForCombining(procDay1))
+    withResource(physical.process(input)) { out =>
+      assert(out.numCols() == 3)
+      assert(hostInts(out, 1) == expectedPart)
+      assert(hostInts(out, 2) == expectedSpec)
+    }
   }
 
 }

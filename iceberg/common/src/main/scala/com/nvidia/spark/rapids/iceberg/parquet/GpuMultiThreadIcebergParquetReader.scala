@@ -32,7 +32,6 @@ import com.nvidia.spark.rapids.parquet.{CpuCompressionConfig, HostMemoryBuffersW
   HostMemoryEmptyMetaData, MultiFileCloudParquetPartitionReader, ParquetDataBlock}
 
 import org.apache.spark.TaskContext
-import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.datasources.PartitionedFile
 import org.apache.spark.sql.types.LongType
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -56,13 +55,13 @@ class GpuMultiThreadIcebergParquetReader(
   private var inited = false
   private val multiThreadConf = conf.threadConf.asInstanceOf[MultiThread]
   private lazy val fileConstants: Map[IcebergPartitionedFile, JMap[Integer, _]] =
-    files.map(f => f -> constantsProvider(f)).toMap
+    files.map(f => f -> constantsProvider(f)).toMap[IcebergPartitionedFile, JMap[Integer, _]]
   private lazy val partProjection: IcebergPartitionProjection =
-    IcebergPartitionProjection.create(
-      conf.expectedSchema,
-      files,
-      fileConstants,
-      enabled = !multiThreadConf.disableCombining)
+    if (multiThreadConf.disableCombining) {
+      IcebergPartitionProjection.empty
+    } else {
+      IcebergPartitionProjection.create(conf.expectedSchema, fileConstants.values)
+    }
   // Visible for testing
   private[iceberg] lazy val sparkPartitionedFiles: Array[PartitionedFile] = files.map { file =>
     file.sparkPartitionedFile(partProjection.partitionValues(fileConstants(file)))
@@ -229,38 +228,23 @@ class GpuMultiThreadIcebergParquetReader(
     closeOnExcept(deletionVector) { _ =>
       val requiredSchema = deleteFilter.map(_.requiredSchema).getOrElse(conf.expectedSchema)
       val constants = fileConstants(icebergFile)
-      val usePartProjection = !partProjection.isEmpty && deletionVector.isEmpty
-      val partValues = if (usePartProjection) {
-        partProjection.partitionValues(constants)
-      } else {
-        InternalRow.empty
-      }
-      val parquetReqSchema = if (usePartProjection) {
-        partProjection.parquetRequiredSchema(requiredSchema, constants)
-      } else {
-        requiredSchema
-      }
-      val appendedFields = if (usePartProjection) {
-        partProjection.appendedFieldsForPostProcessor(constants)
-      } else {
-        Seq.empty
-      }
+      // Deletion-vector batches are decoded without the base reader's partition columns.
+      val projection =
+        if (deletionVector.isEmpty) partProjection else IcebergPartitionProjection.empty
 
       val (filteredParquet, shadedFileReadSchema) =
         super.filterParquetBlocks(
           icebergFile,
           requiredSchema,
           deletionVector.isDefined,
-          Some(parquetReqSchema),
-          partValues)
+          Some(projection.parquetRequiredSchema(requiredSchema, constants)))
 
       val postProcessor = new GpuParquetReaderPostProcessor(
         filteredParquet,
-        constants,
+        projection.postProcessorConstants(constants),
         requiredSchema,
-        shadedFileReadSchema,
-        conf.metrics,
-        appendedFields)
+        projection.postProcessorFileSchema(shadedFileReadSchema, constants),
+        conf.metrics)
 
       deletionVector.foreach { dv =>
         val oldVector = deletionVectors.put(icebergFile, dv)

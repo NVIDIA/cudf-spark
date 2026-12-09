@@ -25,8 +25,9 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetry
 import com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.types.{BinaryType, StringType, StructType}
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Wrapper class that specifies how many rows to replicate
@@ -301,22 +302,39 @@ object BatchWithPartitionDataUtils {
   }
 
   /**
+   * Bytes a single partition value adds to its largest variable-width cuDF column. Struct
+   * children are separate cuDF columns, so a struct value is sized by its largest child.
+   */
+  private def variableWidthSize(value: Any, dataType: DataType): Long = (value, dataType) match {
+    case (s: UTF8String, _) => s.numBytes
+    case (b: Array[Byte], _) => b.length
+    case (row: InternalRow, st: StructType) =>
+      st.fields.indices.foldLeft(0L) { (maxSize, i) =>
+        if (row.isNullAt(i)) {
+          maxSize
+        } else {
+          math.max(maxSize, variableWidthSize(row.get(i, st(i).dataType), st(i).dataType))
+        }
+      }
+    case _ => 0L
+  }
+
+  private def valueSizes(values: InternalRow, partSchema: StructType): Seq[Long] =
+    partSchema.zipWithIndex.map { case (field, colIndex) =>
+      if (values.isNullAt(colIndex)) {
+        0L
+      } else {
+        variableWidthSize(values.get(colIndex, field.dataType), field.dataType)
+      }
+    }
+
+  /**
    * Calculates the partition size for each column as 'size of single value * number of rows'
    */
   private def calculatePartitionSizes(rowNum: Int, values: InternalRow,
       partSchema: StructType): Seq[Long] = {
-    partSchema.zipWithIndex.map {
-      case (field, colIndex) if field.dataType == StringType
-        && !values.isNullAt(colIndex) =>
-        // Assumption: Columns of other data type would not have fit already. Do nothing.
-        val sizeOfSingleValue = values.getUTF8String(colIndex).numBytes
-        rowNum.toLong * sizeOfSingleValue
-      case (field, colIndex) if field.dataType == BinaryType
-        && !values.isNullAt(colIndex) =>
-        val sizeOfSingleValue = values.getBinary(colIndex).length
-        rowNum.toLong * sizeOfSingleValue
-      case _ => 0L
-    }
+    // Assumption: Columns of fixed-width data types would have fit already.
+    valueSizes(values, partSchema).map(rowNum.toLong * _)
   }
 
   /**
@@ -325,7 +343,7 @@ object BatchWithPartitionDataUtils {
    */
   private def calculateMaxRows(rowNum: Int, values: InternalRow, partSchema: StructType,
       sizeOfBatch: Array[Long], maxGpuColumnSizeBytes: Long): Int = {
-    def maxRowsForValueSize(sizeOfSingleValue: Int, colIndex: Int): Int = {
+    valueSizes(values, partSchema).zipWithIndex.map { case (sizeOfSingleValue, colIndex) =>
       if (sizeOfSingleValue == 0 || rowNum == 0) {
         rowNum
       } else {
@@ -337,16 +355,6 @@ object BatchWithPartitionDataUtils {
         // Cap it at rowNum to ensure it doesn't exceed the available rows in the partition
         Math.min(maxRows, rowNum)
       }
-    }
-
-    partSchema.zipWithIndex.map {
-      case (field, colIndex) if field.dataType == StringType
-        && !values.isNullAt(colIndex) =>
-        maxRowsForValueSize(values.getUTF8String(colIndex).numBytes, colIndex)
-      case (field, colIndex) if field.dataType == BinaryType
-        && !values.isNullAt(colIndex) =>
-        maxRowsForValueSize(values.getBinary(colIndex).length, colIndex)
-      case _ => rowNum
     }.min
   }
 

@@ -18,15 +18,13 @@ package com.nvidia.spark.rapids.iceberg.parquet
 
 import java.io.{IOException, UncheckedIOException}
 import java.net.URI
-import java.nio.ByteBuffer
-import java.time.{Instant, LocalDate, OffsetDateTime}
 import java.util.{Map => JMap, Objects}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 import com.nvidia.spark.rapids.{CombineConf, DateTimeRebaseCorrected, GpuColumnVector, GpuMetric,
-  GpuScalar, LocalGpuMetric, NoopMetric, ThreadPoolConfBuilder}
+  LocalGpuMetric, NoopMetric, ThreadPoolConfBuilder}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric.{ICEBERG_BLOOM_FILTER_TIME, ICEBERG_BLOOM_LOAD_TIME,
   ICEBERG_DICT_FILTER_TIME}
@@ -60,9 +58,8 @@ import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
 import org.apache.spark.sql.execution.datasources.PartitionedFile
 import org.apache.spark.sql.execution.datasources.parquet.ParquetToSparkSchemaConverter
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, DataType, DateType, Decimal, DecimalType, DoubleType, IntegerType, LongType, ShortType, StringType, StructField, StructType, TimestampType}
+import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
-import org.apache.spark.unsafe.types.UTF8String
 
 case class IcebergPartitionedFile(
     file: IcebergInputFile,
@@ -161,164 +158,118 @@ case class GpuIcebergParquetReaderConf(
 )
 
 /**
- * Projects required top-level identity-partition spec columns into the base Parquet reader's
- * `partitionSchema` so files from different partitions can combine into a single GPU decode.
- * Metadata columns (such as `_spec_id` and `_partition`), lineage columns, and nested struct
- * fields remain in `GpuParquetReaderPostProcessor`.
+ * Pushes required top-level fields whose values come from Iceberg's per-file constants map into
+ * the base Parquet reader's `partitionSchema`, the same way Spark's Parquet scan handles partition
+ * columns. This covers identity-partition source columns and metadata columns such as `_spec_id`
+ * and `_partition`, so files with different values can combine into a single GPU decode.
+ * Row-lineage fields are inherited per row rather than constant, so they stay in
+ * [[GpuParquetReaderPostProcessor]].
+ *
+ * A pushed field can be absent from a file's constants after partition spec evolution. That file
+ * gets a null placeholder in the partition slot, and the field is resolved from the Parquet file
+ * by the post-processor as before.
  */
 private[iceberg] final class IcebergPartitionProjection private (
-    val fields: Seq[Types.NestedField],
+    fields: Seq[Types.NestedField],
     val partitionSchema: StructType) {
 
   def isEmpty: Boolean = fields.isEmpty
 
-  def partitionValues(constants: JMap[Integer, _]): InternalRow = {
-    if (fields.isEmpty) {
-      InternalRow.empty
-    } else {
-      val values = new Array[Any](fields.length)
-      var i = 0
-      while (i < fields.length) {
-        val fieldId = fields(i).fieldId()
-        values(i) = if (constants.containsKey(fieldId)) {
-          IcebergPartitionProjection.coerceValue(
-            constants.get(fieldId), partitionSchema(i).dataType)
-        } else {
-          null
-        }
-        i += 1
-      }
-      new GenericInternalRow(values)
-    }
+  private lazy val partitionParquetFields: Seq[ShadedType] =
+    ParquetSchemaUtil.convert(new Schema(fields.asJava), "partition").getFields.asScala.toSeq
+
+  private def activeFieldIds(constants: JMap[Integer, _]): Set[Int] =
+    fields.iterator.map(_.fieldId()).filter(constants.containsKey(_)).toSet
+
+  /** Values are already in Spark's internal form; `GpuScalar.from` handles type promotion. */
+  def partitionValues(constants: JMap[Integer, _]): InternalRow = if (isEmpty) {
+    InternalRow.empty
+  } else {
+    new GenericInternalRow(fields.map(f => constants.get(f.fieldId()): Any).toArray)
   }
 
+  /** Drops fields supplied as partition values so Parquet does not decode them. */
   def parquetRequiredSchema(requiredSchema: Schema, constants: JMap[Integer, _]): Schema = {
-    if (fields.isEmpty) {
+    val active = activeFieldIds(constants)
+    if (active.isEmpty) {
       requiredSchema
     } else {
-      val activeIds = fields.iterator.map(_.fieldId()).filter(constants.containsKey(_)).toSet
-      if (activeIds.isEmpty) {
-        requiredSchema
-      } else {
-        new Schema(requiredSchema.asStruct().fields().asScala
-          .filterNot(f => activeIds.contains(f.fieldId()))
-          .asJava)
-      }
+      new Schema(requiredSchema.columns().asScala.filterNot(f => active(f.fieldId())).asJava)
     }
   }
 
-  def appendedFieldsForPostProcessor(constants: JMap[Integer, _]): Seq[Option[Types.NestedField]] =
-    fields.map { field =>
-      if (constants.containsKey(field.fieldId())) Some(field) else None
+  /**
+   * Appends the partition columns that the base reader adds after the decoded Parquet columns,
+   * so the post-processor binds them as file columns. Inactive slots get unused field IDs.
+   */
+  def postProcessorFileSchema(fileReadSchema: ShadedMessageType,
+      constants: JMap[Integer, _]): ShadedMessageType = if (isEmpty) {
+    fileReadSchema
+  } else {
+    val usedIds = mutable.Set[Int](fields.map(_.fieldId()): _*)
+    def collectIds(t: ShadedType): Unit = {
+      Option(t.getId).foreach(id => usedIds += id.intValue())
+      if (!t.isPrimitive) {
+        t.asGroupType().getFields.asScala.foreach(collectIds)
+      }
     }
+    fileReadSchema.getFields.asScala.foreach(collectIds)
+    partitionParquetFields.foreach(collectIds)
+    var nextId = 1
+    val appended = fields.zip(partitionParquetFields).zipWithIndex.map {
+      case ((field, parquetField), _) if constants.containsKey(field.fieldId()) => parquetField
+      case (_, idx) =>
+        while (usedIds.contains(nextId)) {
+          nextId += 1
+        }
+        usedIds += nextId
+        ShadedTypes.optional(ShadedPrimitiveType.PrimitiveTypeName.INT32)
+          .id(nextId)
+          .named(s"_rapids_unused_partition_$idx")
+    }
+    new ShadedMessageType(fileReadSchema.getName,
+      (fileReadSchema.getFields.asScala ++ appended).asJava)
+  }
+
+  /** Removes constants supplied as partition values so the post-processor reads the columns. */
+  def postProcessorConstants(constants: JMap[Integer, _]): JMap[Integer, _] = {
+    val active = activeFieldIds(constants)
+    if (active.isEmpty) {
+      constants
+    } else {
+      val remaining = new java.util.HashMap[Integer, Any](constants)
+      active.foreach(id => remaining.remove(id))
+      remaining
+    }
+  }
 }
 
 private[iceberg] object IcebergPartitionProjection {
   val empty: IcebergPartitionProjection =
     new IcebergPartitionProjection(Seq.empty, new StructType())
 
-  private def isIdentityPartitionCandidate(field: Types.NestedField): Boolean = {
+  private def canPush(field: Types.NestedField): Boolean = {
     val id = field.fieldId()
-    field.`type`().isPrimitiveType &&
-      !MetadataColumns.isMetadataColumn(id) &&
-      id != ShimUtils.rowIdFieldId() &&
-      id != ShimUtils.lastUpdatedSequenceNumberFieldId()
+    // Parquet cannot represent an empty group, e.g. `_partition` of an unpartitioned table.
+    val isEmptyStruct =
+      field.`type`().isStructType && field.`type`().asStructType().fields().isEmpty
+    id != ShimUtils.rowIdFieldId() && id != ShimUtils.lastUpdatedSequenceNumberFieldId() &&
+      !isEmptyStruct
   }
 
   def create(
       expectedSchema: Schema,
-      files: Seq[IcebergPartitionedFile],
-      fileConstants: Map[IcebergPartitionedFile, JMap[Integer, _]],
-      enabled: Boolean): IcebergPartitionProjection = {
-    if (!enabled || files.isEmpty) {
+      fileConstants: Iterable[JMap[Integer, _]]): IcebergPartitionProjection = {
+    val fields = expectedSchema.columns().asScala.filter { field =>
+      canPush(field) && fileConstants.exists(_.containsKey(field.fieldId()))
+    }.toSeq
+    if (fields.isEmpty) {
       empty
     } else {
-      val projectedFields = expectedSchema.asStruct().fields().asScala.filter { field =>
-        isIdentityPartitionCandidate(field) &&
-          files.exists(f => fileConstants(f).containsKey(field.fieldId()))
-      }.toSeq
-      if (projectedFields.isEmpty) {
-        empty
-      } else {
-        val sparkFields = projectedFields.map { field =>
+      new IcebergPartitionProjection(fields,
+        StructType(fields.map { field =>
           StructField(field.name(), SparkSchemaUtil.convert(field.`type`()), nullable = true)
-        }
-        new IcebergPartitionProjection(projectedFields, StructType(sparkFields))
-      }
-    }
-  }
-
-  private def coerceValue(value: Any, sparkType: DataType): Any = {
-    if (value == null) {
-      null
-    } else {
-      sparkType match {
-        case LongType => value match {
-          case l: java.lang.Long => l
-          case i: java.lang.Integer => Long.box(i.longValue())
-          case s: java.lang.Short => Long.box(s.longValue())
-          case b: java.lang.Byte => Long.box(b.longValue())
-          case other => other
-        }
-        case IntegerType => value match {
-          case i: java.lang.Integer => i
-          case s: java.lang.Short => Int.box(s.intValue())
-          case b: java.lang.Byte => Int.box(b.intValue())
-          case other => other
-        }
-        case ShortType => value match {
-          case s: java.lang.Short => s
-          case b: java.lang.Byte => Short.box(b.shortValue())
-          case other => other
-        }
-        case DoubleType => value match {
-          case d: java.lang.Double => d
-          case f: java.lang.Float => Double.box(f.doubleValue())
-          case other => other
-        }
-        case DateType => value match {
-          case i: java.lang.Integer => i
-          case ld: LocalDate => Int.box(ld.toEpochDay.toInt)
-          case other => other
-        }
-        case TimestampType => value match {
-          case l: java.lang.Long => l
-          case odt: OffsetDateTime =>
-            val inst = odt.toInstant
-            Long.box(Math.addExact(Math.multiplyExact(inst.getEpochSecond, 1000000L),
-              inst.getNano / 1000L))
-          case inst: Instant =>
-            Long.box(Math.addExact(Math.multiplyExact(inst.getEpochSecond, 1000000L),
-              inst.getNano / 1000L))
-          case other => other
-        }
-        case StringType => value match {
-          case u: UTF8String => u
-          case s: CharSequence => UTF8String.fromString(s.toString)
-          case other => other
-        }
-        case dt: DecimalType =>
-          val dec = value match {
-            case d: Decimal => d
-            case jbd: java.math.BigDecimal => Decimal(jbd)
-            case bd: BigDecimal => Decimal(bd)
-            case i: java.lang.Integer => Decimal(i.intValue())
-            case l: java.lang.Long => Decimal(l.longValue())
-            case other =>
-              throw new IllegalArgumentException(
-                s"Unsupported decimal partition value: ${other.getClass.getName}")
-          }
-          GpuScalar.normalizeDecimal(dec, dt)
-        case BinaryType => value match {
-          case bytes: Array[Byte] => bytes
-          case buf: ByteBuffer =>
-            val copy = new Array[Byte](buf.remaining())
-            buf.duplicate().get(copy)
-            copy
-          case other => other
-        }
-        case _ => value
-      }
+        }))
     }
   }
 }
@@ -529,8 +480,7 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
   def filterParquetBlocks(file: IcebergPartitionedFile,
       requiredSchema: Schema,
       hasDeletionVector: Boolean = false,
-      parquetRequiredSchemaOpt: Option[Schema] = None,
-      partitionValues: InternalRow = InternalRow.empty)
+      parquetRequiredSchemaOpt: Option[Schema] = None)
   : (ParquetFileInfoWithBlockMeta, ShadedMessageType) = {
     withResource(file.newReader(conf.metrics)) { reader =>
       val fileSchema = reader.getFileMetaData.getSchema
@@ -627,7 +577,7 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
 
       val parquetFileInfo = ParquetFileInfoWithBlockMeta(file.path,
         blocks,
-        partitionValues,
+        InternalRow.empty, // Iceberg handles partition values but itself
         gpuFileReadSchema,
         partReaderSparkSchema,
         DateTimeRebaseCorrected,

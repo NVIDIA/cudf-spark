@@ -65,6 +65,18 @@ class BatchWithPartitionDataSuite extends RmmSparkRetrySuiteBase {
     }
   }
 
+  test("struct partition values are sized by their largest variable-width child") {
+    val schema = StructType(Array(StructField("_partition", StructType(Array(
+      StructField("id", IntegerType),
+      StructField("name", StringType),
+      StructField("raw", BinaryType))))))
+    val row = new GenericInternalRow(Array[Any](new GenericInternalRow(
+      Array[Any](1, UTF8String.fromString("abcdefgh"), Array.fill[Byte](4)(1.toByte)))))
+    val groups = BatchWithPartitionDataUtils.splitPartitionDataIntoGroups(
+      Array(PartitionRowData(row, 5)), schema, 16L)
+    assert(groups.map(_.map(_.rowNum).sum).toSeq == Seq(2, 2, 1))
+  }
+
   test("test adding partition values to batch with OOM split and retry - unhandled") {
     // This test uses single-row partition values that should throw a GpuSplitAndRetryOOM exception
     // when a retry is forced.
