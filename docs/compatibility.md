@@ -1094,13 +1094,6 @@ distribution. The results are not bit-for-bit identical with the Apache Spark im
 `approximate_percentile`. This feature is enabled by default and can be disabled by setting
 `spark.rapids.sql.expression.ApproximatePercentile=false`.
 
-## `map_zip_with` Function
-
-`map_zip_with` is disabled by default because the GPU implementation can return values that are
-attached to the wrong keys, which is a wrong-results bug.
-See [#17281](https://github.com/NVIDIA/cudf-spark/issues/17281). To try it anyway, set
-`spark.rapids.sql.expression.MapZipWith=true`.
-
 ## Conditionals and operations with side effects (ANSI mode)
 
 In Apache Spark condition operations like `if`, `coalesce`, and `case/when` lazily evaluate

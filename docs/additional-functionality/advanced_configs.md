@@ -346,7 +346,7 @@ Name | SQL Function(s) | Description | Default Value | Notes | Since Version
 <a name="sql.expression.MapFromEntries"></a>spark.rapids.sql.expression.MapFromEntries|`map_from_entries`|Creates a map from an array of entries (structs of key-value pairs)|true|None|25.12.0
 <a name="sql.expression.MapKeys"></a>spark.rapids.sql.expression.MapKeys|`map_keys`|Returns an unordered array containing the keys of the map|true|None|21.10.0
 <a name="sql.expression.MapValues"></a>spark.rapids.sql.expression.MapValues|`map_values`|Returns an unordered array containing the values of the map|true|None|21.10.0
-<a name="sql.expression.MapZipWith"></a>spark.rapids.sql.expression.MapZipWith|`map_zip_with`|Filters entries in a map using the function|false|This is disabled by default because the GPU implementation can return values attached to the wrong keys, see https://github.com/NVIDIA/cudf-spark/issues/17281. Please consult the [compatibility documentation](../compatibility.md#map_zip_with-function)|25.10.0
+<a name="sql.expression.MapZipWith"></a>spark.rapids.sql.expression.MapZipWith|`map_zip_with`|Filters entries in a map using the function|true|None|25.10.0
 <a name="sql.expression.Md5"></a>spark.rapids.sql.expression.Md5|`md5`|MD5 hash operator|true|None|21.06.0
 <a name="sql.expression.MicrosToTimestamp"></a>spark.rapids.sql.expression.MicrosToTimestamp|`timestamp_micros`|Converts the number of microseconds from unix epoch to a timestamp|true|None|23.08.1
 <a name="sql.expression.MillisToTimestamp"></a>spark.rapids.sql.expression.MillisToTimestamp|`timestamp_millis`|Converts the number of milliseconds from unix epoch to a timestamp|true|None|23.08.1

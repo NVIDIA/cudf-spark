@@ -294,8 +294,11 @@ _FROM_JSON_MAP_RAW_STRING_REASON = (
     "normalizes it; exposed once assert_equal compared dicts, "
     "https://github.com/NVIDIA/cudf-spark/issues/15240")
 
+# All users read fixed input files, so under UTC they fail on every run and are strict, which makes
+# them show up as XPASS(strict) as soon as #15240 is fixed. Outside UTC JsonToStructs falls back to
+# the CPU (see non_utc_allow), both sides use Spark's parser and match, so they are not strict there.
 _FROM_JSON_MAP_RAW_STRING_XFAIL = pytest.mark.xfail(
-    reason=_FROM_JSON_MAP_RAW_STRING_REASON, strict=False)
+    reason=_FROM_JSON_MAP_RAW_STRING_REASON, strict=not is_not_utc())
 
 
 @allow_non_gpu(TEXT_INPUT_EXEC, *non_utc_allow) # https://github.com/NVIDIA/spark-rapids/issues/10453
@@ -761,12 +764,9 @@ _FROM_JSON_MAP_STRING_STRING_FILES = [
     "timestamp_formatted_strings.json",
     "timestamp_tz_formatted_strings.json"]
 
-# Outside UTC JsonToStructs falls back to the CPU (see non_utc_allow), so both sides use Spark's
-# parser and match; the strict xfail would then fail as XPASS(strict).
 @pytest.mark.parametrize('input_file', [
     f if f in _FROM_JSON_MAP_STRING_STRING_PASSING
-    else pytest.param(f, marks=pytest.mark.xfail(
-        reason=_FROM_JSON_MAP_RAW_STRING_REASON, strict=not is_not_utc()))
+    else pytest.param(f, marks=_FROM_JSON_MAP_RAW_STRING_XFAIL)
     for f in _FROM_JSON_MAP_STRING_STRING_FILES])
 @allow_non_gpu(TEXT_INPUT_EXEC, *non_utc_allow) # https://github.com/NVIDIA/spark-rapids/issues/10453
 def test_from_json_map_string_string(std_input_path, input_file):
