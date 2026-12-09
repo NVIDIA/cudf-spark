@@ -192,6 +192,17 @@ is_databricks_runtime_arg() {
     [[ "${runtime_env,,}" == "databricks" ]]
 }
 
+select_utf8_locale() {
+    local candidate charmap
+    for candidate in "$@"; do
+        if charmap=$(LC_ALL="$candidate" locale charmap 2>/dev/null) && [[ "$charmap" == "UTF-8" ]]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 SCRIPTPATH="$( cd "$(dirname "$0")" >/dev/null 2>&1 ; pwd -P )"
 cd "$SCRIPTPATH"
 
@@ -207,6 +218,30 @@ then
     >&2 echo "SPARK_HOME IS NOT SET CANNOT RUN PYTHON INTEGRATION TESTS..."
 else
     echo "WILL RUN TESTS WITH SPARK_HOME: ${SPARK_HOME}"
+    # Default PySpark integration tests to a UTF-8 locale so driver and executor JVMs
+    # share UTF-8 charset and filename encoding. Preserve explicit LC_ALL and Spark
+    # executorEnv.LC_ALL overrides, and derive automatic executor defaults from a
+    # common worker UTF-8 locale rather than forwarding an arbitrary driver LANG.
+    caller_lc_all="${LC_ALL:-}"
+    if [[ -z "$caller_lc_all" && "$(locale charmap 2>/dev/null || true)" != "UTF-8" ]]; then
+        if utf8_locale=$(select_utf8_locale en_US.UTF-8 C.UTF-8 C.utf8); then
+            export LC_ALL="$utf8_locale"
+        else
+            echo "Set LC_ALL to an installed UTF-8 locale before running integration tests." >&2
+            exit 1
+        fi
+    fi
+    unset _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL_MISSING
+    if [[ -z "${PYSP_TEST_spark_executorEnv_LC_ALL+x}" ]]; then
+        if [[ -n "$caller_lc_all" ]]; then
+            export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL="$caller_lc_all"
+        elif executor_locale=$(select_utf8_locale C.UTF-8 C.utf8 en_US.UTF-8); then
+            export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL="$executor_locale"
+        else
+            export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL_MISSING=1
+        fi
+    fi
+
     [[ ! -x "$(command -v zip)" ]] && { echo "fail to find zip command in $PATH"; exit 1; }
     PY4J_TMP=("${SPARK_HOME}"/python/lib/py4j-*-src.zip)
     PY4J_FILE=${PY4J_TMP[0]}
