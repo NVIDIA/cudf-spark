@@ -58,7 +58,7 @@ import com.nvidia.spark.rapids.RapidsConf.DELTA_LOW_SHUFFLE_MERGE_DEL_VECTOR_BRO
 import com.nvidia.spark.rapids.delta._
 import com.nvidia.spark.rapids.delta.GpuDeltaParquetFileFormatUtils.{METADATA_ROW_IDX_COL,
   METADATA_ROW_IDX_FIELD}
-import com.nvidia.spark.rapids.delta.shims.UpdateCommandShims
+import com.nvidia.spark.rapids.delta.shims.{PersistentDeletionVectorMetaShim, UpdateCommandShims}
 import com.nvidia.spark.rapids.shims.FileSourceScanExecMeta
 import org.apache.hadoop.conf.Configuration
 import org.roaringbitmap.longlong.Roaring64Bitmap
@@ -725,6 +725,18 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
         context.deltaTxn.metadata.schema)) {
       logWarning("Physical deletion-vector skip-row column is not supported by low shuffle " +
         "merge, fallback to classic GPU merge (NVIDIA/cudf-spark#16381).")
+      return true
+    }
+
+    // Command selection already routes MERGEs that write persistent DVs to classic merge, which
+    // keeps unmodified rows in place. Recheck the transaction snapshot in case the table changed
+    // after planning, because low shuffle merge would rewrite the touched files instead.
+    if (PersistentDeletionVectorMetaShim.writesPersistentDeletionVectors(
+        context.cmd.conf,
+        context.deltaTxn.snapshot,
+        DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS)) {
+      logWarning("Persistent deletion vector writes are not supported by low shuffle merge, " +
+        "fallback to classic GPU merge.")
       return true
     }
 

@@ -1188,6 +1188,84 @@ def test_delta_low_shuffle_merge_existing_deletion_vectors_fall_back(
         assert [tuple(row) for row in rows] == expected
 
 
+# A MERGE that writes persistent DVs must use classic GPU MERGE, which leaves unmodified rows in
+# place, instead of low shuffle MERGE, which rewrites every touched file. A fresh DV-enabled table
+# has no DVs yet, so the existing-DV fallback above does not cover it.
+@allow_non_gpu("LocalLimitExec", "HashAggregateExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
+                    reason="DBR 17.3/18.3 persistent-DV MERGE command selection")
+@pytest.mark.parametrize("persistent_dvs", [True, False], ids=idfn)
+def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
+        spark_tmp_path, persistent_dvs):
+    conf = copy_and_update(_delta_merge_conf("MULTITHREADED"), {
+        "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent_dvs).lower(),
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.optimizeWrite.enabled": "false"})
+    data_path = spark_tmp_path + "/DELTA_DATA"
+
+    def setup(spark):
+        for run in ["CPU", "GPU"]:
+            spark.range(1000, numPartitions=4).withColumn("value", f.lit(0)) \
+                .write.format("delta") \
+                .option("delta.enableDeletionVectors", "true") \
+                .option("delta.autoOptimize.autoCompact", "false") \
+                .option("delta.autoOptimize.optimizeWrite", "false") \
+                .save(data_path + "/" + run)
+
+    with_cpu_session(setup, conf=conf)
+
+    def do_merge(spark, path):
+        # Update every tenth row, touching every file, and insert ten new keys.
+        return spark.sql(f"MERGE INTO delta.`{path}` t "
+                         "USING (SELECT id, CAST(id + 100 AS INT) AS value "
+                         "FROM range(0, 1100, 10)) s "
+                         "ON t.id = s.id WHEN MATCHED THEN UPDATE SET * "
+                         "WHEN NOT MATCHED THEN INSERT *").collect()
+
+    captured_plans = []
+    cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+    gpu_result = assert_rapids_delta_write(
+        lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+        expected_command=(
+            "GpuMergeIntoCommand" if persistent_dvs else "GpuLowShuffleMergeCommand"),
+        require_non_empty=True, captured_plans_out=captured_plans)
+    assert_equal(cpu_result, gpu_result)
+    if persistent_dvs:
+        callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        assert not any(callback.contains(plan, "GpuLowShuffleMergeCommand")
+                       for plan in captured_plans), "Low shuffle MERGE was selected"
+
+    cpu_counters, gpu_counters = [
+        with_cpu_session(lambda spark, run=run: _merge_counters(spark, data_path + "/" + run),
+                         conf=conf)
+        for run in ["CPU", "GPU"]]
+    assert cpu_counters == gpu_counters, f"CPU {cpu_counters} vs GPU {gpu_counters}"
+
+    def gpu_write_counters(spark):
+        metrics = spark.sql(f"DESCRIBE HISTORY delta.`{data_path}/GPU`") \
+            .where("operation = 'MERGE'").orderBy("version", ascending=False) \
+            .first()["operationMetrics"]
+        return {key: int(metrics[key])
+                for key in ["numTargetDeletionVectorsAdded", "numTargetRowsCopied"]}
+
+    counters = with_cpu_session(gpu_write_counters, conf=conf)
+    if persistent_dvs:
+        assert counters["numTargetDeletionVectorsAdded"] > 0, counters
+        assert counters["numTargetRowsCopied"] == 0, counters
+    else:
+        # Low shuffle MERGE copies the 900 unmodified rows from the touched files.
+        assert counters == {"numTargetDeletionVectorsAdded": 0, "numTargetRowsCopied": 900}, \
+            counters
+
+    cpu_rows, gpu_rows = [
+        with_cpu_session(lambda spark, run=run: read_delta_path(spark, data_path + "/" + run)
+                         .orderBy("id").collect(), conf=conf)
+        for run in ["CPU", "GPU"]]
+    assert_equal(cpu_rows, gpu_rows)
+
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order

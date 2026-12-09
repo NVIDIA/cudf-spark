@@ -547,9 +547,12 @@ use classic GPU merge to avoid corrupting those values during discovery and temp
 [the native reader column-collision issue](https://github.com/NVIDIA/cudf-spark/issues/16381).
 
 On Databricks Runtime 17.3, tables with existing deletion vectors fall back to classic
-GPU merge before low shuffle merge builds temporary deletion vectors. The existing
-CPU fallback for MERGE operations configured to write persistent deletion vectors
-is unchanged.
+GPU merge before low shuffle merge builds temporary deletion vectors. MERGE operations
+that write persistent deletion vectors also use classic GPU merge. A MERGE writes them
+when the table has deletion vectors enabled and
+`spark.databricks.delta.merge.deletionVectors.persistent` is `true`. Classic GPU merge
+leaves unmodified rows in place and marks the replaced rows with deletion vectors, while
+low shuffle merge rewrites every touched file.
 
 Tables with row tracking enabled fall back to classic GPU merge, even when
 [`spark.cudf.sql.delta.lowShuffleMerge.enabled`](additional-functionality/advanced_configs.md#sql.delta.lowShuffleMerge.enabled)
