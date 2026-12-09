@@ -1191,14 +1191,20 @@ def test_delta_low_shuffle_merge_existing_deletion_vectors_fall_back(
 # A MERGE that writes persistent DVs must use classic GPU MERGE, which leaves unmodified rows in
 # place, instead of low shuffle MERGE, which rewrites every touched file. A fresh DV-enabled table
 # has no DVs yet, so the existing-DV fallback above does not cover it.
-@allow_non_gpu("LocalLimitExec", "HashAggregateExec", *delta_meta_allow)
 @delta_lake
 @ignore_order
 @pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
                     reason="DBR 17.3/18.3 persistent-DV MERGE command selection")
-@pytest.mark.parametrize("persistent_dvs", [True, False], ids=idfn)
+@pytest.mark.parametrize("persistent_dvs,expected_command", [
+    pytest.param(True, "GpuMergeIntoCommand", marks=allow_non_gpu(*delta_meta_allow),
+                 id="persistent_dvs"),
+    # Low shuffle MERGE checks for existing DVs with Delta's isTableDVFree. On a DV-enabled table
+    # that probe runs limit(1).count() over the snapshot's file list on CPU.
+    pytest.param(False, "GpuLowShuffleMergeCommand",
+                 marks=allow_non_gpu("LocalLimitExec", "HashAggregateExec", *delta_meta_allow),
+                 id="no_persistent_dvs")])
 def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
-        spark_tmp_path, persistent_dvs):
+        spark_tmp_path, persistent_dvs, expected_command):
     conf = copy_and_update(_delta_merge_conf("MULTITHREADED"), {
         "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent_dvs).lower(),
         "spark.databricks.delta.autoCompact.enabled": "false",
@@ -1228,9 +1234,8 @@ def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
     cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
     gpu_result = assert_rapids_delta_write(
         lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
-        expected_command=(
-            "GpuMergeIntoCommand" if persistent_dvs else "GpuLowShuffleMergeCommand"),
-        require_non_empty=True, captured_plans_out=captured_plans)
+        expected_command=expected_command, require_non_empty=True,
+        captured_plans_out=captured_plans)
     assert_equal(cpu_result, gpu_result)
     if persistent_dvs:
         callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
