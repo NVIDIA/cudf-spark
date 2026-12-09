@@ -155,6 +155,34 @@ def _find_batch_scan(plan):
     return None
 
 
+@ignore_order
+def test_delta_v2_output_partitioning(spark_tmp_path):
+    with_cpu_session(lambda spark: _write_table(
+        spark, spark_tmp_path, partitioned=True), conf=_conf)
+
+    def check(spark):
+        df = _read_v2(spark, spark_tmp_path).select('id', 'part')
+        if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+            plan = df._jdf.queryExecution().executedPlan()
+            batch = _find_batch_scan(plan)
+            assert batch is not None, str(plan)
+            gpu_scan = batch.scan()
+            reported = gpu_scan.outputPartitioning()
+            if is_supported_oss_delta_lake_43():
+                # Delta 4.3 removed SupportsReportPartitioning from SparkScan.
+                assert reported.getClass().getSimpleName() == 'UnknownPartitioning'
+                assert reported.numPartitions() == 0
+            else:
+                # Delta 4.2 still reports key-grouped partitioning; preserve its result.
+                cpu_reported = gpu_scan.cpu().outputPartitioning()
+                assert reported.getClass().getSimpleName() == 'KeyGroupedPartitioning'
+                assert reported.getClass().equals(cpu_reported.getClass())
+                assert reported.numPartitions() == cpu_reported.numPartitions()
+        return df
+
+    assert_gpu_and_cpu_are_equal_collect(check, conf=_conf)
+
+
 @pytest.mark.parametrize('partition_value', [2, 99])
 def test_delta_v2_runtime_filter_preserves_partitions(spark_tmp_path, partition_value):
     from spark_session import with_gpu_session
