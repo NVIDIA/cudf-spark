@@ -98,8 +98,13 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
     // Match Parquet's starting-position workaround for old writers' dictionary offsets.
     long fileSize = inputFile.getLength();
     long start = column.getStartingPos();
-    long limit = rangeEnd(fileSize, start, column.getTotalSize());
-    int initialSize = initialReadSize(column, start, limit);
+    if (start < 0 || start >= fileSize) {
+      throw new IOException("Invalid Parquet dictionary offset " + start + " in " + fileSize +
+          " bytes");
+    }
+    // Like ParquetFileReader.readDictionary, the page header's declared sizes bound the page and
+    // the chunk's totalSize is not used: some old writers under-reported it (PARQUET-246).
+    int initialSize = initialReadSize(column, start, fileSize);
 
     byte[] compressedBody;
     int uncompressedSize;
@@ -114,7 +119,7 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
       int compressedSize = pageHeader.getCompressed_page_size();
       uncompressedSize = pageHeader.getUncompressed_page_size();
       dictHeader = pageHeader.getDictionary_page_header();
-      validatePageSizes(start, limit, headerSize, compressedSize, uncompressedSize, dictHeader);
+      validatePageSizes(compressedSize, uncompressedSize, dictHeader);
       if (compressedSize > maxPageBytes || uncompressedSize > maxPageBytes) {
         throw new IOException("Parquet dictionary page for " + column.getPath() +
             " declares " + compressedSize + " compressed and " + uncompressedSize +
@@ -125,11 +130,12 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
     return decodeDictionaryPage(column, compressedBody, uncompressedSize, dictHeader);
   }
 
-  private int initialReadSize(ColumnChunkMetaData column, long start, long limit) {
-    long available = limit - start;
+  private int initialReadSize(ColumnChunkMetaData column, long start, long fileSize) {
+    long available = fileSize - start;
     long span = column.getFirstDataPageOffset() - start;
     if (span > 0 && span <= available) {
-      // [start, firstDataPageOffset) holds the full dictionary page, so never read past it.
+      // [start, firstDataPageOffset) should hold the dictionary page, so the first read stops
+      // there; any bytes the header declares beyond it are fetched by the continuation read.
       available = span;
       if (span <= maxInitialReadBytes) {
         return (int) span;
@@ -138,13 +144,10 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
     return (int) Math.min(headerReadBytes, available);
   }
 
-  private static void validatePageSizes(long start, long limit, int headerSize, int compressedSize,
-      int uncompressedSize, DictionaryPageHeader dictionary) throws IOException {
+  private static void validatePageSizes(int compressedSize, int uncompressedSize,
+      DictionaryPageHeader dictionary) throws IOException {
     if (compressedSize < 0 || uncompressedSize < 0 || dictionary.getNum_values() < 0) {
       throw new IOException("Negative Parquet dictionary size");
-    }
-    if ((long) headerSize + compressedSize > limit - start) {
-      throw new IOException("Parquet dictionary page exceeds column chunk at " + start);
     }
   }
 

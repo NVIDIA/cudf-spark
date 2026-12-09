@@ -423,22 +423,25 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
       }
     }
 
-    // The column chunk ends before the dictionary page does.
-    val shortChunk = column("c0", firstDataPageOffset = prefixBytes + page.bytes.length,
-      dictionaryPageOffset = prefixBytes, totalSize = page.bytes.length - 8L)
-    val exceeds = assertFailsCleanly(new RecordingInputFile(fileWith(page, 16)),
-      new CountingAllocator(), blockOf(shortChunk))
-    assert(exceeds.isInstanceOf[ParquetDecodingException])
-    assert(causeMessage(exceeds).contains("exceeds column chunk"))
-
-    // The column chunk extends past the end of the file; nothing is read.
-    val pastEof = new RecordingInputFile(fileWith(page, 16))
-    val beyondFile = column("c0", firstDataPageOffset = prefixBytes + page.bytes.length,
-      dictionaryPageOffset = prefixBytes, totalSize = page.bytes.length + 17L)
-    val invalidRange = assertFailsCleanly(pastEof, new CountingAllocator(), blockOf(beyondFile))
+    // The page declares more compressed bytes than remain in the file.
+    val truncatedBody = dictionaryPage(values, compressedSize = Some(values.size * 4 + 64))
+    val pastEof = new RecordingInputFile(fileWith(truncatedBody, 16))
+    val invalidRange = assertFailsCleanly(pastEof, new CountingAllocator(),
+      blockOf(dictionaryColumn(truncatedBody, 16)))
     assert(invalidRange.isInstanceOf[ParquetDecodingException])
     assert(causeMessage(invalidRange).contains("Invalid Parquet metadata range"))
-    assert(pastEof.reads.isEmpty)
+    assert(pastEof.reads == Seq((prefixBytes.toLong, truncatedBody.bytes.length.toLong)))
+
+    // The dictionary starts past the end of the file; nothing is read.
+    val startPastEof = new RecordingInputFile(fileWith(page, 16))
+    val fileLength = prefixBytes + page.bytes.length + 16L
+    val beyondFile = column("c0", firstDataPageOffset = fileLength + 64,
+      dictionaryPageOffset = fileLength + 8, totalSize = page.bytes.length.toLong)
+    val invalidStart = assertFailsCleanly(startPastEof, new CountingAllocator(),
+      blockOf(beyondFile))
+    assert(invalidStart.isInstanceOf[ParquetDecodingException])
+    assert(causeMessage(invalidStart).contains("Invalid Parquet dictionary offset"))
+    assert(startPastEof.reads.isEmpty)
 
     // A GZIP page that declares more bytes than it inflates to fails after allocation.
     val gzipValues = randomInts(256, seed = 37)
@@ -456,6 +459,52 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
     assert(unknownColumn.isInstanceOf[ParquetDecodingException])
     assert(unknownColumn.getMessage.contains("unknown column"))
     assert(unknown.reads.isEmpty)
+  }
+
+  test("bounds dictionaries by their page header like Parquet, not by the chunk size") {
+    val values = randomInts(300, seed = 59)
+    val page = dictionaryPage(values)
+    assert(page.bytes.length > 1024)
+
+    // Old writers under-reported totalSize by the dictionary page header (PARQUET-246).
+    val shortFile = new RecordingInputFile(fileWith(page, 16))
+    val shortChunk = column("c0", firstDataPageOffset = prefixBytes + page.bytes.length,
+      dictionaryPageOffset = prefixBytes, totalSize = page.bytes.length - 8L)
+    withResource(newStore(shortFile, new CountingAllocator(), blockOf(shortChunk))) { store =>
+      assert(decode(store.readDictionaryPage(descriptor("c0"))) == values)
+    }
+    assert(shortFile.reads == Seq((prefixBytes.toLong, page.bytes.length.toLong)))
+
+    // The same short totalSize without a usable firstDataPageOffset reads the header first.
+    val headerFirst = new RecordingInputFile(fileWith(page, 16))
+    val noSpan = column("c0", firstDataPageOffset = prefixBytes, dictionaryPageOffset = 0L,
+      totalSize = page.bytes.length - 8L)
+    withResource(newStore(headerFirst, new CountingAllocator(), blockOf(noSpan),
+        headerReadBytes = 1024)) { store =>
+      assert(decode(store.readDictionaryPage(descriptor("c0"))) == values)
+    }
+    assert(headerFirst.reads == Seq(
+      (prefixBytes.toLong, 1024L),
+      (prefixBytes + 1024L, page.bytes.length - 1024L)))
+
+    // A totalSize past the end of the file is ignored when the page itself fits.
+    val longFile = new RecordingInputFile(fileWith(page, 16))
+    val longChunk = column("c0", firstDataPageOffset = prefixBytes + page.bytes.length,
+      dictionaryPageOffset = prefixBytes, totalSize = page.bytes.length + 1024L)
+    withResource(newStore(longFile, new CountingAllocator(), blockOf(longChunk))) { store =>
+      assert(decode(store.readDictionaryPage(descriptor("c0"))) == values)
+    }
+
+    // A page that extends past firstDataPageOffset is completed by the continuation read.
+    val overrun = new RecordingInputFile(fileWith(page, 16))
+    val shortSpan = column("c0", firstDataPageOffset = prefixBytes + page.bytes.length - 8,
+      dictionaryPageOffset = prefixBytes, totalSize = page.bytes.length + 16L)
+    withResource(newStore(overrun, new CountingAllocator(), blockOf(shortSpan))) { store =>
+      assert(decode(store.readDictionaryPage(descriptor("c0"))) == values)
+    }
+    assert(overrun.reads == Seq(
+      (prefixBytes.toLong, page.bytes.length - 8L),
+      (prefixBytes + page.bytes.length - 8L, 8L)))
   }
 
   test("returns null for columns or pages without a dictionary") {
