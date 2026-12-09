@@ -37,38 +37,35 @@ import org.apache.spark.sql.types._
 /**
  * GPU implementation of Spark's `from_json` (`JsonToStructs`).
  *
- * For a `MAP<STRING, STRING>` or `MAP<STRING, ARRAY<STRING>>` schema the map's keys, values and
- * array elements are rendered to match Spark CPU's Jackson output (see docs/compatibility.md):
- * string tokens are de-quoted and JSON-unescaped; numbers are re-rendered canonically (integer
- * leading zeros and `-0` stripped, floats in Java `Double.toString` form); the `NaN`/`Infinity`
- * spellings accepted with `allowNonNumericNumbers` render as their quoted canonical forms; nested
- * object/array values and elements are re-serialized compactly in document order. A map value that
- * is the JSON `null` literal keeps its pair and yields a SQL NULL value (for `ARRAY<STRING>`, a
- * null inner list), while for `ARRAY<STRING>` a value that is non-null but not a JSON array (a
- * scalar or object) nulls the whole row (PERMISSIVE bad-record). A number the JSON parser refuses
- * nulls the whole row the same way: the parser caps a number's digit count (signs, `.`, `e`/`E`,
- * and leading zeros excluded) and applies that cap to integers and floats alike, so a number past
- * it makes the record a Spark bad record whether it is a value, an array element, or buried inside
- * a nested value. Duplicate keys are kept in document order on every supported Spark version:
- * `JacksonParser.convertMap` builds `ArrayBasedMapData` directly, so `spark.sql.mapKeyDedupPolicy`
- * never applies to `from_json`.
+ * For `MAP<STRING, STRING>` and `MAP<STRING, ARRAY<STRING>>` schemas, keys, values, and array
+ * elements are rendered to match Spark CPU's Jackson output (see `docs/compatibility.md`):
+ *  - string keys, values, and elements are de-quoted and JSON-unescaped;
+ *  - integers strip leading zeros and `-0`, floats re-render via Java `Double.toString` semantics,
+ *    and `NaN`/`Infinity` spellings accepted by `allowNonNumericNumbers` render quoted;
+ *  - nested object/array values and elements are re-serialized compactly in document order (inner
+ *    keys/strings re-escaped, inner numbers re-rendered).
  *
- * The rendering is the same on every Spark version, including 4.0.0+: `from_json` on a string
- * column parses via a Reader (Spark's `CreateJacksonParser.utf8String`), so Spark 4.0.0's
- * `spark.sql.json.enableExactStringParsing` (default `true`) does not apply. Its raw-source-byte
- * path (`JacksonParser`) fires only for `Array[Byte]` / file sources (e.g. `spark.read.json`),
- * never a Reader, so the CPU always re-serializes non-string tokens (via `copyCurrentStructure`)
- * and always unescapes string tokens (via `getText`) -- the same rendering produced here. Known
- * caveats (docs/compatibility.md): invalid UTF-8 is out of scope (Spark's `InputStreamReader`
- * replaces invalid byte sequences with U+FFFD while the GPU copies raw bytes through unchanged),
- * float parity is approximate in both parsing (mantissas beyond 2^53 are not correctly rounded,
- * so an adversarial double can differ by 1 ULP) and formatting (the GPU's shortest-repr renderer
- * does not reproduce Java `Double.toString` for every double, e.g. `5e-324`), and the shared
- * `json_parser.cuh` nested-string handling diverges from Spark CPU -- nested keys and values can
- * re-emit a decoded quote/backslash/control character unescaped (which can produce syntactically
- * invalid JSON) and carry literal astral UTF-8 where Spark writes a surrogate escape pair. An
- * explicit `maxNumLen` option other than the Spark default 1000 also runs on the CPU because the
- * GPU renderer enforces only the fixed default cap.
+ * Null and bad-record semantics: a JSON `null` map value keeps its pair with a SQL NULL value (a
+ * null inner list for `ARRAY<STRING>`); a non-null, non-array value for `ARRAY<STRING>` nulls the
+ * whole row (PERMISSIVE bad-record); a number exceeding the fixed 1,000-digit cap (excluding
+ * signs, `.`, `e`/`E`, and leading zeros; including exponent digits) nulls the whole row at any
+ * depth (direct value, array element, or nested value). Duplicate keys are kept in document order
+ * on every supported Spark version because `JacksonParser.convertMap` builds `ArrayBasedMapData`
+ * directly, bypassing `spark.sql.mapKeyDedupPolicy`.
+ *
+ * Rendering is identical across Spark versions, including 4.0.0+: `from_json` on a string column
+ * parses via a `Reader` (`CreateJacksonParser.utf8String`), so Spark 4.0's
+ * `spark.sql.json.enableExactStringParsing` (default `true`, byte-array/file sources only) never
+ * applies; CPU always re-serializes non-string tokens via `copyCurrentStructure` and unescapes
+ * string tokens via `getText`.
+ *
+ * Known caveats (see `docs/compatibility.md`):
+ *  - invalid UTF-8 bytes are copied through unchanged instead of replaced with U+FFFD;
+ *  - float parsing is correctly rounded, but formatting uses Ryu (`ftos_converter`) for plain
+ *    short decimals (<= 15 significant digits, scale in `[-22, 22]`) and OpenJDK 11 legacy `dtoa`
+ *    outside that zone (which can differ from JDK 19+ Schubfach on rare boundary bit patterns);
+ *  - on Spark 3.5.0+, an explicit `maxNumLen` other than the default 1000 falls back to CPU
+ *    because the GPU map renderer enforces only the fixed default cap.
  */
 case class GpuJsonToStructs(
     schema: DataType,
@@ -138,12 +135,14 @@ case class GpuJsonToStructsMeta(
     rule: DataFromReplacementRule)
     extends UnaryExprMeta[JsonToStructs](jsonToStructs, conf, parentMeta, rule) {
 
-  // The GPU map renderer enforces the Spark 3.5+ default number-length cap (1000), but it has
-  // no knob to follow a nondefault `maxNumLen` from_json option, so any explicit nondefault
-  // value must run on the CPU where Jackson honors the option. Option keys are matched
-  // case-insensitively the same way Spark's `JSONOptions` resolves them.
+  // Spark 3.5+'s default `maxNumLen` cap, matching the fixed digit limit enforced by the GPU map
+  // renderer.
   private val MAX_NUM_LEN_DEFAULT = 1000
 
+  // Returns true if `options` sets `maxNumLen` (case-insensitively, as in Spark's `JSONOptions`)
+  // to a value other than `MAX_NUM_LEN_DEFAULT`, requiring CPU fallback because the GPU renderer
+  // has no knob to override its fixed cap. Malformed/non-integer values are still validated when
+  // `GpuJsonScan.tagSupport` constructs `JSONOptionsInRead`.
   private def isNonDefaultMaxNumLen(options: Map[String, String]): Boolean =
     options.exists { case (k, v) =>
       k.equalsIgnoreCase("maxNumLen") && v.trim != MAX_NUM_LEN_DEFAULT.toString
@@ -163,8 +162,7 @@ case class GpuJsonToStructsMeta(
 
   override def tagExprForGpu(): Unit = {
     jsonToStructs.schema match {
-      // Both map schemas render to match Spark's Jackson output, so nothing to flag here.
-      // See `GpuJsonToStructs` and docs/compatibility.md for the contract and its caveats.
+      // Supported map schemas render to match Spark's Jackson output; see `GpuJsonToStructs`.
       case MapType(StringType, StringType, _) => ()
       case MapType(StringType, ArrayType(StringType, _), _) => ()
       case struct: StructType =>
@@ -180,8 +178,8 @@ case class GpuJsonToStructsMeta(
         willNotWorkOnGpu("from_json on GPU only supports MapType<StringType, StringType>, " +
           "MapType<StringType, ArrayType[StringType]>, or StructType schema")
     }
-    // Spark releases before 3.5.0 do not honor maxNumLen at all, so the GPU there matches the
-    // CPU that ignores the option and no fallback is needed.
+    // Spark releases before 3.5.0 ignore `maxNumLen`, so setting it does not change CPU behavior
+    // and no option-driven fallback is needed there.
     if (jsonToStructs.schema.isInstanceOf[MapType] &&
         VersionUtils.cmpSparkVersion(3, 5, 0) >= 0 &&
         isNonDefaultMaxNumLen(jsonToStructs.options)) {
@@ -193,8 +191,8 @@ case class GpuJsonToStructsMeta(
   }
 
   override def convertToGpu(child: Expression): GpuExpression =
-    // Map schemas keep duplicate keys in document order, matching Spark's `JacksonParser`; the
-    // struct path falls back on duplicate field names instead (see `tagExprForGpu`).
+    // Map schemas keep duplicate keys in document order (matching `JacksonParser`); struct schemas
+    // fall back on duplicate field names in `tagExprForGpu`.
     GpuJsonToStructs(
       jsonToStructs.schema, jsonToStructs.options, child, jsonToStructs.timeZoneId)
 }
