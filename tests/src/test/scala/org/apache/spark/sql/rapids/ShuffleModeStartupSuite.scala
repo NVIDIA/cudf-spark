@@ -16,12 +16,10 @@
 
 package org.apache.spark.sql.rapids
 
-import com.nvidia.spark.rapids.{LogCaptureUtils, RapidsConf}
+import com.nvidia.spark.rapids.{LogCaptureUtils, RapidsConf, TestUtils}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
 /** What an application logs, or fails with, at startup for its RAPIDS shuffle mode. */
 class ShuffleModeStartupSuite extends AnyFunSuite {
@@ -65,19 +63,11 @@ class ShuffleModeStartupSuite extends AnyFunSuite {
 
   Seq(modeKey, RapidsConf.SHUFFLE_MANAGER_MODE.legacyKey).foreach { key =>
     test(s"$key=CACHE_ONLY stops an application that does not use the RAPIDS shuffle manager") {
-      TrampolineUtil.cleanupAnyExistingSession()
-      val builder = SparkSession.builder()
-        .master("local[1]")
-        .appName(classOf[ShuffleModeStartupSuite].getSimpleName)
-        .config("spark.plugins", "com.nvidia.spark.SQLPlugin")
+      val conf = new SparkConf(loadDefaults = false)
         // Spark's own shuffle, which Spark 4 would otherwise replace with the RAPIDS one
-        .config("spark.shuffle.manager", "sort")
-        .config(key, "CACHE_ONLY")
-      val e = try {
-        intercept[IllegalArgumentException](builder.getOrCreate())
-      } finally {
-        TrampolineUtil.cleanupAnyExistingSession()
-      }
+        .set("spark.shuffle.manager", "sort")
+        .set(key, "CACHE_ONLY")
+      val e = intercept[IllegalArgumentException](TestUtils.withGpuSparkSession(conf)(_ => ()))
       // the current key, whichever name the application set
       assert(e.getMessage.startsWith(s"The CACHE_ONLY value of $modeKey was removed."),
         e.getMessage)

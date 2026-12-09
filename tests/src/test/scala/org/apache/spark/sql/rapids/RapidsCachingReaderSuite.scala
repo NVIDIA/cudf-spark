@@ -63,10 +63,12 @@ class RapidsCachingReaderSuite extends RmmSparkRetrySuiteBase with MockitoSugar 
   private def read(
       catalog: ShuffleBufferCatalog,
       context: TaskContext = TaskContext.empty(),
-      blockId: BlockId = block): Iterator[Product2[Int, ColumnarBatch]] = {
+      blockId: BlockId = block,
+      conf: RapidsConf = new RapidsConf(new SparkConf),
+      location: BlockManagerId = mapLocation): Iterator[Product2[Int, ColumnarBatch]] = {
     val blocks: collection.Seq[(BlockId, Long, Int)] = Seq((blockId, 100L, mapIndex))
-    new RapidsCachingReader[Int, ColumnarBatch](new RapidsConf(new SparkConf), localId,
-      Iterator((mapLocation, blocks)), context, mock[ShuffleReadMetricsReporter],
+    new RapidsCachingReader[Int, ColumnarBatch](conf, localId,
+      Iterator((location, blocks)), context, mock[ShuffleReadMetricsReporter],
       None, catalog, sparkTypes).read()
   }
 
@@ -218,11 +220,8 @@ class RapidsCachingReaderSuite extends RmmSparkRetrySuiteBase with MockitoSugar 
     // UCX is the one mode whose shuffles this reader reads
     val ucx = new RapidsConf(Map(RapidsConf.SHUFFLE_MANAGER_MODE.key -> "UCX"))
     val remote = BlockManagerId("2", "host-2", 1234)
-    val blocks: collection.Seq[(BlockId, Long, Int)] = Seq((block, 100L, mapIndex))
     val e = intercept[IllegalArgumentException] {
-      new RapidsCachingReader[Int, ColumnarBatch](ucx, localId, Iterator((remote, blocks)),
-        TaskContext.empty(), mock[ShuffleReadMetricsReporter], None, new ShuffleBufferCatalog(),
-        sparkTypes).read()
+      read(new ShuffleBufferCatalog(), conf = ucx, location = remote)
     }
     assert(e.getMessage.contains(s"non-rapids enabled blocks from $remote"), e.getMessage)
     assert(e.getMessage.endsWith("This is unexpected behavior!"), e.getMessage)
