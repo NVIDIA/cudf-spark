@@ -29,7 +29,7 @@ Generated on 2026-12-09
 |[#16489](https://github.com/NVIDIA/cudf-spark/issues/16489)|[FEA] Support Databricks Delta MERGE `ChecksumExpression` on the GPU|
 |[#16559](https://github.com/NVIDIA/cudf-spark/issues/16559)|[Unified reader] F1: Define reader contracts and owned handoffs|
 |[#15993](https://github.com/NVIDIA/cudf-spark/issues/15993)|[FEA] [DV] Accelerate DML writes to DV-enabled tables on Databricks 17.3|
-|[#16505](https://github.com/NVIDIA/cudf-spark/issues/16505)|[FEA] Support (?i) inline flags whose scope crosses a choice ('|') alternative in regex patterns|
+|[#16505](https://github.com/NVIDIA/cudf-spark/issues/16505)|[FEA] Support (?i) inline flags whose scope crosses a choice ('\|') alternative in regex patterns|
 |[#12579](https://github.com/NVIDIA/cudf-spark/issues/12579)|[FEA] Support `org.apache.spark.sql.catalyst.expressions.Unhex`|
 |[#16349](https://github.com/NVIDIA/cudf-spark/issues/16349)|[FEA] Support GPU Parquet execution for Delta server-side planned scans|
 |[#16389](https://github.com/NVIDIA/cudf-spark/issues/16389)|[FEA] Support Delta DataSource V2 batch scans|
