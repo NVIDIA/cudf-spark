@@ -242,8 +242,15 @@ def test_auto_compact_dv_files_with_dv_writes_disabled(spark_tmp_path, partition
         create_dv_table(spark, table_path, partitioned)
         for i in range(3):
             append_small_file(spark, table_path, i * 10, partitioned)
+        spark.conf.set("spark.databricks.delta.delete.deletionVectors.persistent", "true")
         run_without_gpu(spark, lambda: spark.sql(
             f"DELETE FROM delta.`{table_path}` WHERE id % 3 = 0"))
+        # The DELETE must have written deletion vectors rather than rewriting the files.
+        dv_added = spark.sql(f"DESCRIBE HISTORY delta.`{table_path}`") \
+            .where("operation = 'DELETE'") \
+            .selectExpr("operationMetrics['numDeletionVectorsAdded'] as dvs").collect()
+        assert len(dv_added) == 1 and int(dv_added[0].dvs) > 0, \
+            f"DELETE did not create deletion vectors: {dv_added}"
         run_without_gpu(spark, lambda: spark.sql(
             f"ALTER TABLE delta.`{table_path}` "
             "SET TBLPROPERTIES (delta.enableDeletionVectors = false)"))
