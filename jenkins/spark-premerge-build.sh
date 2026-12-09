@@ -181,9 +181,9 @@ rapids_shuffle_smoke_test() {
 
     # run in standalone mode
     export SPARK_MASTER_HOST=localhost
-    export SPARK_MASTER=spark://$SPARK_MASTER_HOST:7077
-    $SPARK_HOME/sbin/start-master.sh -h $SPARK_MASTER_HOST
-    $SPARK_HOME/sbin/spark-daemon.sh start org.apache.spark.deploy.worker.Worker 1 $SPARK_MASTER
+    local -x PYSP_TEST_spark_master="spark://${SPARK_MASTER_HOST}:7077"
+    "$SPARK_HOME/sbin/start-master.sh" -h "$SPARK_MASTER_HOST"
+    "$SPARK_HOME/sbin/spark-daemon.sh" start org.apache.spark.deploy.worker.Worker 1 "$PYSP_TEST_spark_master"
 
     # using UCX shuffle
     invoke_shuffle_integration_test UCX ./integration_tests/run_pyspark_from_build.sh premerge $SPARK_VER

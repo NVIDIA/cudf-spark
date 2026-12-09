@@ -20,13 +20,52 @@ import source
 with patch.object(sys, "path", [str(source.HERE.parent / "gpu-ci"), *sys.path]):
     from groups import gpu_matrix
     import select_impact
+    import standalone
 
 
 BASE, HEAD, MERGE, OTHER = (c * 40 for c in "abcd")
 
 
-def rerun_job(row):
-    return dict(row, run_attempt=2, started_at="2026-12-02T02:00:01Z", completed_at="2026-12-02T02:00:15Z")
+def workflow_config(filename):
+    """Read the actual workflow, including its YAML aliases, without extra test dependencies."""
+    return json.loads(subprocess.check_output([
+        "ruby", "-rjson", "-ryaml", "-e",
+        "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: true))", str(source.HERE.parent / filename)]))
+
+
+class ControllerWorkflowTest(unittest.TestCase):
+    def test_databricks_runs_only_as_one_native_reusable_cell(self):
+        parsed = workflow_config("databricks-ci.yml")
+        events = parsed.get("on", parsed.get("true"))
+        self.assertEqual(set(events), {"workflow_call"})
+        aliases = ("aws2", "aws", "azure3")
+        self.assertEqual(events["workflow_call"]["secrets"], {a: {"required": True} for a in aliases})
+        self.assertEqual(set(events["workflow_call"]["inputs"]),
+                         {"row", "base-branch", "base-sha", "head-sha", "merge-sha", "title-policy"})
+        cell = parsed["jobs"]["cell"]
+        self.assertEqual(cell["environment"], {"name": "databricks-ci", "deployment": False})
+        self.assertIn("github.ref_protected", cell["if"])
+        self.assertIn(f"github.workflow_ref == format('{source.REPO}/{source.NATIVE_WORKFLOW}@{{0}}', github.ref)", cell["if"])
+        steps = cell["steps"]
+        verify = next(i for i, step in enumerate(steps) if step.get("name") == "Verify the selected revision")
+        self.assertTrue(steps[verify]["run"].strip().endswith("source.py --candidate candidate"))
+        for i, step in enumerate(steps):
+            if "DATABRICKS_PROFILES_JSON" in step.get("env", {}):
+                self.assertGreater(i, verify)
+        for step_id in ("attempts", "teardown"):
+            bindings = next(step["env"] for step in steps if step.get("id") == step_id)
+            self.assertEqual([bindings[a] for a in aliases], ["${{ secrets." + a + " }}" for a in aliases])
+            self.assertEqual(bindings.get("GH_TOKEN"), "${{ github.token }}" if step_id == "attempts" else None)
+
+    def test_protected_databricks_jobs_use_github_hosted_runners(self):
+        for filename, job in (("databricks-ci.yml", "cell"), ("databricks-cleanup.yml", "reconcile")):
+            with self.subTest(job=job):
+                settings = workflow_config(filename)["jobs"][job]
+                self.assertEqual(settings["runs-on"], "ubuntu-latest")
+                environment = settings["environment"]
+                name = environment.get("name") if isinstance(environment, dict) else environment
+                self.assertEqual(name, "databricks-ci")
+                self.assertNotIn("vars.DATABRICKS_CI_ENABLED", settings["if"])
 
 
 class GithubReadTest(unittest.TestCase):
@@ -144,6 +183,8 @@ def test_impact_zero():
 
         def groups(base, merge):
             rev = dict(branch="release/90.12", base=base, merge=merge, policy="0000")
+            if not source.eligible_target(self.root, base, rev["branch"], rev["policy"]):
+                return set()
             return {r["group"] for r in source.standalone_rows(self.root, rev)}
 
         with patch.object(source, "GPU_POLICY", self.root / catalog), patch.dict(os.environ, GITHUB_WORKSPACE=str(self.root)):
@@ -256,13 +297,9 @@ class SourceTest(unittest.TestCase):
         self.gpu_policy = root / "gpu-ci-suites.json"
         self.gpu_policy.write_text(json.dumps({"minimum_release": self.minimum_release}))
         self.patch(patch.object(source, "GPU_POLICY", self.gpu_policy))
-        self.event, self.output = root / "event.json", root / "output"
-        self.run = dict(id=88, run_attempt=1, workflow_id=7, path=".github/workflows/gpu-ci.yml",
-                        event="push", head_branch="pull-request/12", head_sha=HEAD,
-                        actor={"login": "copy-pr-bot[bot]"}, head_repository={"full_name": source.REPO},
-                        status="completed", conclusion="success")
-        original = dict(self.run, status="in_progress", conclusion=None)
-        self.event.write_text(json.dumps({"action": "in_progress", "workflow_run": original}))
+        self.run = dict(id=88, run_attempt=1, workflow_id=7, path=source.NATIVE_WORKFLOW, event="push",
+                        head_branch="pull-request/12", head_sha=HEAD, actor={"login": "copy-pr-bot[bot]"},
+                        head_repository={"full_name": source.REPO}, status="in_progress", conclusion=None)
         self.pr = dict(number=12, state="open", title="Documentation", mergeable=True, merge_commit_sha=MERGE,
                        head={"sha": HEAD, "ref": "topic", "repo": {"full_name": "contributor/fork"}},
                        base={"sha": BASE, "ref": "main", "repo": {"full_name": source.REPO}})
@@ -270,98 +307,39 @@ class SourceTest(unittest.TestCase):
         self.target_ref = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}}
         self.db = [dict(kind="databricks", runtime=v, mode=f"CI_PART{i}", group=f"db-{v}-part{i}")
                    for v in ("17.3", "18.3") for i in (1, 2)]
-        self.matrix = json.dumps({"include": self.db})
-        self.cells = [dict(run_id=99, run_attempt=1, name=f"Lane {row['group']} / Databricks / Cell",
-                           status="completed", conclusion="success",
-                           steps=[dict(name=name, status="completed", conclusion="success") for name in
-                                  ("Build and test on Databricks", "Confirm cluster cleanup")])
-                      for row in self.db]
-        self.db_history = {1: {"total_count": 4, "jobs": self.cells}}
         self.copy, self.latest = HEAD, 88
-        self.run_id, self.pr_number = 88, 12
-        self.patch(patch.dict(os.environ, {"GITHUB_REPOSITORY": source.REPO, "GITHUB_REF": "refs/heads/main",
-                   "GITHUB_EVENT_NAME": "workflow_run",
-                   "GITHUB_RUN_ID": "99", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_PATH": str(self.event),
-                   "GITHUB_OUTPUT": str(self.output),
-                   "PATH": os.defpath, "PLAN_RESULT": "success", "MATRIX": '{"include":[]}',
-                   "LANE_RESULT": "skipped", "SELECTION_ATTEMPT": "1", "EXPECTED_BASE": BASE, "EXPECTED_HEAD": HEAD,
-                   "EXPECTED_MERGE": MERGE, "EXPECTED_TARGET": "main", "EXPECTED_POLICY": "0000"}, clear=True))
+        ref = "refs/heads/pull-request/12"
+        self.patch(patch.dict(os.environ, {"GITHUB_REPOSITORY": source.REPO, "GITHUB_REF": ref,
+                   "GITHUB_EVENT_NAME": "push", "GITHUB_ACTOR": "copy-pr-bot[bot]", "GITHUB_REF_PROTECTED": "true",
+                   "GITHUB_WORKFLOW_REF": f"{source.REPO}/{source.NATIVE_WORKFLOW}@{ref}", "GITHUB_SHA": HEAD,
+                   "GITHUB_RUN_ID": "88", "GITHUB_RUN_ATTEMPT": "1", "EXPECTED_HEAD": HEAD, "EXPECTED_BASE": BASE,
+                   "EXPECTED_MERGE": MERGE, "EXPECTED_TARGET": "main", "EXPECTED_POLICY": "0000",
+                   "DB_MODE": "CI_PART1", "DB_RUNTIME": "17.3", "PATH": os.defpath}, clear=True))
         self.patch(patch.object(source, "api", side_effect=self.api))
+        self.patch(patch.object(standalone, "api", side_effect=self.api))
         self.patch(patch.object(source.time, "sleep"))
         self.posts = self.patch(patch.object(source.subprocess, "run"))
-        self.posts.return_value.stdout = "67\n"
 
     def patch(self, p):
         self.addCleanup(p.stop)
         return p.start()
 
     def api(self, path, *, timeout=45):
-        branch = f"pull-request/{self.pr_number}"
-        views = {f"actions/runs/{self.run_id}": self.run, "actions/workflows/gpu-ci.yml": {"id": 7},
-                 f"git/ref/heads/{branch}": {"object": {"sha": self.copy}},
+        branch = "pull-request/12"
+        marker = f"Selected {MERGE} policy {source.title_policy(self.pr['title'])} target {self.pr['base']['ref']}"
+        selector = dict(name="select", head_sha=HEAD, run_id=88, run_attempt=1, status="completed", conclusion="success",
+                        steps=[dict(name=marker, status="completed", conclusion="success")])
+        views = {"actions/runs/88": self.run, "actions/runs/88/attempts/1/jobs?per_page=100":
+                 {"total_count": 1, "jobs": [selector]}, f"git/ref/heads/{branch}": {"object": {"sha": self.copy}},
                  f"git/ref/heads/{self.pr['base']['ref']}": self.target_ref,
                  f"actions/workflows/7/runs?branch={branch}&event=push&head_sha={HEAD}&per_page=1":
                      {"workflow_runs": [{"id": self.latest}]},
-                 f"pulls/{self.pr_number}": self.pr,
+                 "pulls/12": self.pr,
                  f'git/commits/{self.pr["merge_commit_sha"]}': {"sha": self.pr["merge_commit_sha"], "parents": self.parents}}
-        views["actions/runs/99/attempts/2"] = dict(id=99, run_attempt=2, run_started_at="2026-12-02T02:00:00Z")
-        views.update({f"actions/runs/99/attempts/{n}/jobs?per_page=100": page for n, page in self.db_history.items()})
         return deepcopy(views[path])
 
-    def invoke(self, *args):
-        with patch.object(sys, "argv", ["source.py", *args]):
-            source.main()
-
-    def test_db_controller_never_dispatches_standalone(self):
-        with patch.object(source.subprocess, "check_output", return_value=b'{"run":false,"reduced_it":false}') as plan:
-            self.invoke("--candidate", ".")
-        cmd = plan.call_args.args[0]
-        self.assertEqual(Path(cmd[2]).resolve(), source.HERE / "select-impact.py")
-        self.assertEqual(cmd[-6:], ["--base", BASE, "--head", HEAD, "--merge", MERGE])
-        self.assertEqual(plan.call_count, 1)
-        self.assertIn('matrix={"include":[]}', self.output.read_text().splitlines())
-        self.posts.assert_not_called()
-
-    def test_only_initial_db_lookup_is_unpinned(self):
-        pin = dict(base=BASE, head=HEAD, merge=MERGE, target="main", policy="0000")
-        rev = {k: v for k, v in pin.items() if k != "target"}
-        with (patch.object(source, "verify", return_value=(self.pr, rev)) as verify,
-              patch.object(source, "db_rows", return_value=self.db), patch.dict(os.environ, DB_RUNTIME="17.3", DB_MODE="CI_PART1")):
-            self.invoke()
-            verify.assert_called_once_with(self.run, "12", selected=None)
-            for args in (("--candidate", "."), ("--candidate", ".", "--cell"), ("--receipt",)):
-                with self.subTest(args=args):
-                    verify.reset_mock()
-                    self.invoke(*args)
-                    verify.assert_called_once_with(self.run, "12", selected=(BASE, MERGE))
-                    with patch.dict(os.environ, EXPECTED_TARGET=""), self.assertRaisesRegex(ValueError, "Missing trusted"):
-                        self.invoke(*args)
-                    self.assertEqual(verify.call_count, 1)
-
-    def test_failed_selection_retains_verified_job_identity(self):
-        self.invoke()
-        verified = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
-        self.output.unlink()  # Each Actions step has its own output file.
-        with (patch.object(source.subprocess, "check_output", side_effect=[b'{"run":true,"reduced_it":false}', b'{}']),
-              self.assertRaisesRegex(ValueError, "No supported Databricks runtime")):
-            self.invoke("--candidate", ".")
-        self.assertFalse(self.output.exists())
-
-        workflow = (source.HERE.parent / "databricks-ci.yml").read_text()
-        select = workflow.split("\n  select:\n", 1)[1].split("\n    steps:\n", 1)[0]
-        bindings = re.findall(r"^\s+([\w-]+): \$\{\{ steps\.(\w+)\.outputs\.(\w+) \}\}$", select, re.M)
-        steps = {"source": verified, "plan": {}}
-        outputs = {name: steps[step].get(key, "") for name, step, key in bindings}
-        self.assertEqual(outputs, {"base": BASE, "head": HEAD, "merge": MERGE, "base-branch": "main",
-                                   "pull-number": "12", "policy": "0000", "matrix": "", "profile-keys": "",
-                                   "selection-attempt": ""})
-        name = workflow.split("\n  result:\n    name: ", 1)[1].splitlines()[0]
-        marker = re.sub(r"\$\{\{ needs\.select\.outputs\.([\w-]+) \}\}", lambda m: outputs[m[1]], name)
-        self.assertEqual(marker, f"Databricks result {MERGE} policy 0000 target main")
-        with (patch.dict(os.environ, PLAN_RESULT="failure", MATRIX=outputs["matrix"],
-                         SELECTION_ATTEMPT=outputs["selection-attempt"]),
-              self.assertRaisesRegex(ValueError, "Databricks selection did not pass")):
-            self.invoke("--receipt")
+    def cell(self):
+        source.verify_cell(Path("."))
 
     def test_cluster_impact_is_independent_of_cpu_helper_tests(self):
         impact = runpy.run_path(str(source.HERE / "select-impact.py"))["cluster_impact"]
@@ -432,14 +410,11 @@ class SourceTest(unittest.TestCase):
                     patch.object(select_impact, "affected_cases", return_value={1: case}),
                 ):
                     standalone = gpu_matrix(root, ["unit", "integration"], BASE, MERGE)["include"]
-                self.output.unlink(missing_ok=True)
                 with (
                     patch.object(source, "standalone_rows", side_effect=AssertionError("DB must not dispatch UT/IT")),
                     patch.object(subprocess, "check_output", side_effect=[json.dumps(db_plan), versions]),
                 ):
-                    self.invoke("--candidate", str(root))
-                outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
-                rows = json.loads(outputs["matrix"])["include"]
+                    rows = source.db_rows(root, dict(base=BASE, head=HEAD, merge=MERGE, policy="0000"), self.pr["title"])
                 self.assertEqual({r["group"]: r.get("targets") for r in standalone}, ut | it)
                 self.assertEqual(rows, self.db if needs_db else [])
 
@@ -466,146 +441,92 @@ class SourceTest(unittest.TestCase):
             ):
                 self.assertEqual(gpu_matrix(root, kinds, BASE, MERGE), full)
 
-    def test_db_selection_preserves_reduced_policy_and_checks_selected_cells(self):
+    def test_db_selection_preserves_reduced_policy_and_confirms_cell(self):
         self.pr["title"] = "[Databricks] [REDUCED-IT]"
-        impact = b'{"run":true,"reduced_it":true}'
-        versions = b'{"17.3":"4.0.0","18.3":"4.1.0"}'
-        with (patch.dict(os.environ, EXPECTED_POLICY="0110", DB_MODE="CI_PART1"),
-              patch.object(source.subprocess, "check_output", side_effect=[impact, versions] * 3)):
-            self.invoke("--candidate", ".")
-            outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
-            self.assertEqual(json.loads(outputs["matrix"])["include"], self.db)
-            self.assertEqual(json.loads(outputs["profile_keys"]),
-                             {p: f"DATABRICKS_{p.upper()}_TOKEN" for p in ("aws2", "aws", "azure3")})
-            self.assertEqual((outputs["policy"], outputs["selection_attempt"]), ("0110", "1"))
-            with patch.dict(os.environ, DB_RUNTIME="17.3"):
-                self.invoke("--cell", "--candidate", ".")
+        with (patch.dict(os.environ, EXPECTED_POLICY="0110"),
+              patch.object(source.subprocess, "check_output", side_effect=[
+                  MERGE, b'{"run":true,"reduced_it":true}', b'{"17.3":"4.0.0","18.3":"4.1.0"}'] * 2)):
+            self.cell()
             with patch.dict(os.environ, DB_RUNTIME="99.1"), self.assertRaisesRegex(ValueError, "not selected"):
-                self.invoke("--cell", "--candidate", ".")
+                self.cell()
         self.posts.assert_not_called()
 
-    def test_protected_databricks_jobs_use_github_hosted_runners(self):
-        jobs = (("databricks-ci-cell.yml", "cell"), ("databricks-cleanup.yml", "reconcile"))
-        for filename, job in jobs:
-            with self.subTest(job=job):
-                workflow = (source.HERE.parent / filename).read_text()
-                settings = workflow.split(f"\n  {job}:\n", 1)[1].split("\n    steps:", 1)[0]
-                self.assertIn("    runs-on: ubuntu-latest", settings.splitlines())
-                self.assertIn("    environment: databricks-ci", settings.splitlines())
-                self.assertNotIn("vars.DATABRICKS_CI_ENABLED", settings)
+    def test_only_protected_copy_can_enter_databricks(self):
+        legacy = f"{source.REPO}/.github/workflows/gpu-ci.yml@{os.environ['GITHUB_REF']}"
+        for change in (dict(GITHUB_REF="refs/heads/main"), dict(GITHUB_REF_PROTECTED="false"),
+                       dict(GITHUB_ACTOR="someone"), dict(GITHUB_REPOSITORY="fork/project"),
+                       dict(GITHUB_WORKFLOW_REF=legacy), dict(GITHUB_WORKFLOW_REF="other"),
+                       dict(GITHUB_EVENT_NAME="workflow_dispatch"),
+                       dict(GITHUB_REF="refs/heads/pull-request/12-other")):
+            with self.subTest(change=change), patch.dict(os.environ, change), self.assertRaises(ValueError):
+                self.cell()
+        standalone.api.assert_not_called()
+        source.api.assert_not_called()
 
-    def test_only_first_native_start_can_schedule_db(self):
-        with patch.dict(os.environ, GITHUB_EVENT_NAME="push"), self.assertRaisesRegex(ValueError, "original native"):
-            self.invoke()
-        for action, attempt in (("completed", 1), ("in_progress", 2)):
-            self.event.write_text(json.dumps({"action": action, "workflow_run": dict(self.run, run_attempt=attempt)}))
-            with self.assertRaisesRegex(ValueError, "original native"):
-                self.invoke()
+    def test_allocation_rechecks_mutable_approval_after_selection(self):
+        with (patch.object(source.subprocess, "check_output", return_value=MERGE),
+              patch.object(source, "db_rows", return_value=self.db) as plan):
+            self.cell()
+            for copied, latest, attempt, status, conclusion, error in (
+                (OTHER, 88, 1, "in_progress", None, "branch has advanced"),
+                (HEAD, 89, 1, "in_progress", None, "latest copy run ID"),
+                (HEAD, 88, 2, "in_progress", None, "run_attempt"),
+                (HEAD, 88, 1, "completed", "cancelled", "cancelled"),
+            ):
+                with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                    self.copy, self.latest = copied, latest
+                    self.run.update(run_attempt=attempt, status=status, conclusion=conclusion)
+                    standalone.active_run("12", HEAD, "88", "1")
+            plan.assert_called_once()
 
-    def test_db_plans_runs_and_confirms_cells_after_native_failure_or_rerun(self):
-        for attempt, status, conclusion in ((1, "completed", "failure"), (2, "queued", None),
-                                            (2, "completed", "cancelled")):
-            with (self.subTest(attempt=attempt, status=status),
-                  patch.dict(self.run, run_attempt=attempt, status=status, conclusion=conclusion),
-                  patch.object(source, "db_rows", return_value=self.db),
-                  patch.dict(os.environ, DB_RUNTIME="17.3", DB_MODE="CI_PART1",
-                             MATRIX=self.matrix, LANE_RESULT="success")):
-                source.api.reset_mock()
-                self.invoke()
-                self.invoke("--candidate", ".")
-                self.invoke("--candidate", ".", "--cell")
-                self.invoke("--receipt")
-                self.assertIn("actions/runs/99/attempts/1/jobs?per_page=100",
-                              [call.args[0] for call in source.api.call_args_list])
-        self.posts.assert_not_called()
+    def test_new_head_during_latest_run_lookup_cannot_allocate(self):
+        def advance(path, **kwargs):
+            if path.startswith("actions/workflows/"):
+                self.copy = OTHER
+            return self.api(path, **kwargs)
 
-    def test_changed_title_cannot_reuse_previous_green(self):
-        for title in ("[Databricks]", "[REDUCED-IT]", "[serial ut]", "[skip ci]"):
-            with self.subTest(title=title), patch.dict(self.pr, {"title": title}):
-                with self.assertRaises(ValueError):
-                    self.invoke("--receipt")
-                self.posts.assert_not_called()
+        with patch.object(standalone, "api", side_effect=advance), self.assertRaisesRegex(ValueError, "branch has advanced"):
+            standalone.active_run("12", HEAD, "88", "1")
 
-    def test_selected_requires_success_and_skip_requires_no_cells(self):
-        for selected, result, ok in ((self.matrix, "success", True), (self.matrix, "skipped", False),
-                                     ('{"include":[]}', "success", False), ("", "skipped", False)):
-            with self.subTest(selected=selected, result=result), patch.dict(os.environ,
-                    {"MATRIX": selected, "LANE_RESULT": result}):
-                self.posts.reset_mock()
-                if ok:
-                    self.invoke("--receipt")
-                else:
-                    with self.assertRaises(ValueError):
-                        self.invoke("--receipt")
-                self.posts.assert_not_called()
+    def test_stale_selector_or_wrong_checkout_cannot_authorize_cell(self):
+        with patch.object(source, "db_rows") as plan:
+            with patch.object(source.subprocess, "check_output", return_value=OTHER), self.assertRaisesRegex(ValueError, "checkout"):
+                self.cell()
+            self.latest = 89
+            with self.assertRaisesRegex(ValueError, "latest copy run"):
+                self.cell()
+            plan.assert_not_called()
 
-    def test_failed_or_cancelled_work_never_reports_success(self):
-        for field, result in (("plan", "failure"),
-                              ("plan", "cancelled"), ("db", "failure"), ("db", "cancelled")):
-            with self.subTest(field=field, result=result):
-                self.posts.reset_mock()
-                with patch.dict(
-                        os.environ, {"PLAN_RESULT": result} if field == "plan" else
-                        {"LANE_RESULT": result} if field == "db" else {}):
-                    with self.assertRaises((ValueError, SystemExit)):
-                        self.invoke("--receipt")
-                self.posts.assert_not_called()
+    def test_native_failed_only_cell_uses_carried_selector_and_pinned_merge(self):
+        self.run["run_attempt"] = 2
+        path = "actions/runs/88/attempts/"
+        def read(route, **kw):
+            if route == path + "2/jobs?per_page=100":
+                page = self.api(path + "1/jobs?per_page=100")
+                page["jobs"][0].update(run_attempt=2, started_at="2001-01-01T00:00:00Z", completed_at="2001-01-01T00:01:00Z")
+                return page
+            if route == path + "2":
+                return dict(id=88, run_attempt=2, run_started_at="2001-01-01T01:00:00Z")
+            return self.api(route, **kw)
+        with (patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"), patch.object(standalone, "api", side_effect=read) as calls,
+              patch.object(source.subprocess, "check_output", return_value=MERGE),
+              patch.object(source, "db_rows", return_value=self.db) as plan):
+            self.cell()
+        self.assertIn(path + "1/jobs?per_page=100", [c.args[0] for c in calls.call_args_list])
+        self.assertEqual(plan.call_args.args[1]["merge"], MERGE)
 
-    def test_failed_only_replay_keeps_verified_siblings_from_same_controller(self):
-        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", MATRIX=self.matrix, LANE_RESULT="success"):
-            rerun = rerun_job(self.cells[-1])
-            self.cells[-1]["conclusion"] = "failure"
-            self.db_history[2] = {"total_count": 1, "jobs": [rerun]}
-            self.invoke("--receipt")
-            self.posts.assert_not_called()
-            self.posts.reset_mock()
-            new_plan = rerun_job(dict(name="select", run_id=99, status="completed", conclusion="success"))
-            self.db_history[2] = {"total_count": 2, "jobs": [rerun, new_plan]}
-            with self.assertRaisesRegex(ValueError, "Missing passing jobs"):
-                self.invoke("--receipt")
-            self.posts.assert_not_called()
-
-    def test_bad_current_cell_cannot_fall_back_to_its_older_success(self):
-        cell = rerun_job(self.cells[-1])
-        cases = ([dict(cell, conclusion="cancelled")], [dict(cell, conclusion="skipped")],
-                 [dict(cell, status="queued", conclusion=None)], [cell, cell],
-                 [dict(cell, steps=[dict(step, conclusion="skipped") for step in cell["steps"]])],
-                 [dict(cell, steps=cell["steps"][:1])], [dict(cell, steps=cell["steps"] * 2)],
-                 [dict(cell, run_id=88)], [dict(cell, run_attempt=1)], [dict(cell, name="Lane db-99-part1 / Databricks / Cell")])
-        for rows in cases:
-            with self.subTest(rows=rows), patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", MATRIX=self.matrix,
-                                                     LANE_RESULT="success"):
-                self.posts.reset_mock()
-                self.db_history[2] = {"total_count": len(rows), "jobs": rows}
-                with self.assertRaises(ValueError):
-                    self.invoke("--receipt")
-                self.posts.assert_not_called()
-
-    def test_missing_unseen_truncated_job_history_or_api_failure_sets_failure(self):
-        for page in ({"total_count": 4, "jobs": self.cells[:-1]},
-                     {"total_count": 3, "jobs": self.cells[:-1]}, {"jobs": []}, None):
-            with self.subTest(page=page), patch.dict(os.environ, MATRIX=self.matrix, LANE_RESULT="success"):
-                self.posts.reset_mock()
-                self.db_history = {1: page} if page is not None else {}
-                with self.assertRaises((ValueError, KeyError)):
-                    self.invoke("--receipt")
-                self.posts.assert_not_called()
-
-    def test_result_only_rerun_requires_four_actual_previous_successes(self):
-        self.db_history[2] = {"total_count": 1, "jobs": [{"name": "result", "run_id": 99, "run_attempt": 2}]}
-        with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", MATRIX=self.matrix, LANE_RESULT="success"):
-            self.invoke("--receipt")
-            self.posts.assert_not_called()
-            for conclusion in ("failure", "cancelled", "skipped"):
-                self.posts.reset_mock()
-                with patch.dict(self.cells[-1], conclusion=conclusion), self.assertRaisesRegex(ValueError, "attempt 1"):
-                    self.invoke("--receipt")
-                self.posts.assert_not_called()
-            self.posts.reset_mock()
-            with patch("job_receipts.time") as clock, self.assertRaisesRegex(ValueError, "Timed out"):
-                clock.monotonic.side_effect = [0, 1, 91]
-                self.invoke("--receipt")
-            self.posts.assert_not_called()
+    def test_retarget_title_and_original_selector_mismatch_refuse_work(self):
+        for change in (dict(EXPECTED_TARGET=self.first_release_branch), dict(EXPECTED_POLICY="0100"),
+                       dict(EXPECTED_HEAD=OTHER)):
+            with self.subTest(change=change), patch.dict(os.environ, change), self.assertRaises(ValueError):
+                self.cell()
+        def read(route, **kw):
+            value = self.api(route, **kw)
+            if route.endswith("/jobs?per_page=100"):
+                value["jobs"][0]["steps"][0]["name"] = f"Selected {OTHER} policy 0000 target main"
+            return value
+        with patch.object(standalone, "api", side_effect=read), self.assertRaisesRegex(ValueError, "parent GPU selection"):
+            self.cell()
 
     def test_pending_and_stale_parents_share_readiness_budget(self):
         pending = dict(self.pr, mergeable=None, merge_commit_sha=None)
@@ -677,7 +598,7 @@ class SourceTest(unittest.TestCase):
             with self.subTest(parents=parents):
                 self.parents = [{"sha": sha} for sha in parents]
                 with patch.object(source.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, "parents"):
-                    self.invoke("--receipt")
+                    source.verify(self.run, "12", selected=(BASE, MERGE))
                 sleep.assert_not_called()
                 self.posts.assert_not_called()
 
@@ -690,11 +611,10 @@ class SourceTest(unittest.TestCase):
                 return {"sha": MERGE, "parents": [{"sha": BASE}, {"sha": HEAD}]}
             self.assertNotEqual(path, f"git/commits/{self.pr['merge_commit_sha']}")
             return self.api(path)
-        with patch.object(source, "api", side_effect=read), patch.object(source, "db_rows", return_value=self.db) as rows:
-            with patch.dict(os.environ, DB_RUNTIME="17.3", DB_MODE="CI_PART1"):
-                self.invoke("--candidate", ".", "--cell")
+        with (patch.object(source, "api", side_effect=read), patch.object(source, "db_rows", return_value=self.db) as rows,
+              patch.object(source.subprocess, "check_output", return_value=MERGE)):
+            self.cell()
             self.assertEqual(rows.call_args.args[1]["merge"], MERGE)
-            self.invoke("--receipt")
         self.posts.assert_not_called()
 
     def test_stale_pr_base_accepts_only_verified_target_parent(self):
@@ -735,54 +655,39 @@ class SourceTest(unittest.TestCase):
                 source.time.sleep.assert_not_called()
                 self.posts.assert_not_called()
 
-    def test_wrong_actor_repository_or_attempt_cannot_publish(self):
-        for change in ({"actor": {"login": "someone"}}, {"head_repository": {"full_name": "fork/repo"}},
-                       {"run_attempt": 0}, {"workflow_id": 8}, {"event": "workflow_dispatch"}):
-            with self.subTest(change=change), patch.dict(self.run, change):
-                with self.assertRaisesRegex(ValueError, "copy-pr-bot"):
-                    self.invoke("--receipt")
-                self.posts.assert_not_called()
-
-    def test_approval_superseded_or_copy_moved(self):
-        for self.latest, self.copy in ((90, HEAD), (88, OTHER)):
-            with (patch.dict(self.run, run_attempt=2, status="completed", conclusion="failure"),
-                  self.assertRaises(ValueError)):
-                self.invoke("--receipt")
-            self.posts.assert_not_called()
-
-    def test_skip_or_unsupported_branch_does_not_call_selectors(self):
-        for branch, title, policy in (("main", "[skip ci]", "1000"),
-                                      (self.previous_release_branch, "[databricks]", "0100")):
-            with self.subTest(branch=branch), patch.dict(self.pr["base"], ref=branch), patch.dict(self.pr, title=title):
-                with patch.dict(os.environ, EXPECTED_POLICY=policy, EXPECTED_TARGET=branch), patch.object(source.subprocess, "check_output") as cmd:
-                    self.invoke("--candidate", ".")
-                    cmd.assert_not_called()
-                    self.assertIn('matrix={"include":[]}', self.output.read_text().splitlines())
+    def test_skip_or_unsupported_branch_cannot_allocate(self):
+        with patch.dict(os.environ, EXPECTED_POLICY="1000"), self.assertRaisesRegex(ValueError, "Invalid or skipped"):
+            self.cell()
+        standalone.api.assert_not_called()
+        with (patch.dict(self.pr["base"], ref=self.first_release_branch),
+              patch.dict(os.environ, EXPECTED_TARGET=self.first_release_branch),
+              patch.object(source.subprocess, "check_output", side_effect=[
+                  MERGE, b"100644 blob ...", b'{"minimum_release":"91.01"}']) as git,
+              patch.object(source, "db_rows") as rows,
+              self.assertRaisesRegex(ValueError, "ineligible under the selected base policy")):
+            self.cell()
+        self.assertEqual(git.call_args.args[0], ["git", "show", f"{BASE}:.github/gpu-ci-suites.json"])
+        rows.assert_not_called()
 
     def test_release_eligibility_uses_configured_floor(self):
         for branch, eligible in ((self.previous_release_branch, False), (self.first_release_branch, True),
                                  (self.next_release_branch, True), ("main", True), ("topic", False),
                                  ("release/99.00", False), ("release/99.13", False)):
-            with (self.subTest(branch=branch), patch.dict(self.pr["base"], ref=branch),
-                  patch.dict(os.environ, EXPECTED_TARGET=branch)):
-                self.output.unlink(missing_ok=True)
-                self.invoke()
-                self.assertIn(f"eligible={str(eligible).lower()}", self.output.read_text().splitlines())
+            with self.subTest(branch=branch):
+                self.assertEqual(source.eligible_branch(branch, "0000"), eligible)
 
     def test_invalid_rollout_policy_cannot_select_or_skip_work(self):
         for contents in ("{", "[]", "{}", '{"minimum_release": 1}', '{"minimum_release": "90.13"}'):
             with self.subTest(contents=contents):
                 self.gpu_policy.write_text(contents)
                 with self.assertRaises(ValueError):
-                    self.invoke()
-                self.assertFalse(self.output.exists())
+                    source.eligible_branch("main", "0000")
         self.gpu_policy.unlink()
         with self.assertRaises(FileNotFoundError):
-            self.invoke()
-        self.assertFalse(self.output.exists())
+            source.eligible_branch("main", "0000")
 
-    def test_db_lane_limit_keeps_receipts_on_one_page(self):
-        rows = [{"group": str(i)} for i in range(source.MAX_LANES + 1)]
-        with patch.object(source, "db_rows", return_value=rows), self.assertRaisesRegex(ValueError, "at most"):
-            self.invoke("--candidate", ".")
-        self.assertFalse(self.output.exists())
+    def test_third_runtime_cannot_allocate_above_four_cell_budget(self):
+        with (patch.object(source.subprocess, "check_output", side_effect=[
+                MERGE, b'{"run":true,"reduced_it":false}', b'{"1.0":{}, "2.0":{}, "3.0":{}}']),
+              self.assertRaisesRegex(ValueError, "6 Databricks cells; this workflow allows at most 4")):
+            self.cell()
