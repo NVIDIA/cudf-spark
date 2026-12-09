@@ -124,7 +124,8 @@ def test_delta_optimize_fallback_with_deletion_vectors_and_column_mapping(
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors(), reason="Deletion vectors aren't supported")
 def test_delta_optimize_fallback_with_existing_deletion_vectors(spark_tmp_path):
     conf = copy_and_update(_optimize_conf, {
-        "spark.databricks.delta.delete.deletionVectors.persistent": "true"
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.delete.enableForceBackgroundAutoCompact": "false"
     })
     _assert_optimize_fallback(
         True,
@@ -141,6 +142,7 @@ def test_delta_optimize_fallback_with_existing_deletion_vectors(spark_tmp_path):
 def test_delta_optimize_fallback_partitioned_table_with_existing_deletion_vectors(spark_tmp_path):
     conf = copy_and_update(_optimize_conf, {
         "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.delete.enableForceBackgroundAutoCompact": "false",
         "spark.sql.adaptive.enabled": "false"
     })
     _assert_optimize_fallback(
