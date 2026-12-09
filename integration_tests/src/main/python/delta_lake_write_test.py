@@ -2778,6 +2778,8 @@ def test_delta_save_as_table_partition_overwrite_mode_option(
         spark_tmp_path, spark_tmp_table_factory, by_path, create_with_sql, mode):
     # The writer option alone, without the session conf, decides what a V1 saveAsTable overwrite
     # replaces: only the partitions in the new data ("dynamic") or the whole table ("static").
+    # The command is GpuAtomicReplaceTableAsSelectExec whether or not the bug is present, so that
+    # check only confirms the GPU route; the row-set assertion is what catches the bug.
     data_path = spark_tmp_path + "/DELTA_DATA"
     table_names = {"CPU": spark_tmp_table_factory.get(), "GPU": spark_tmp_table_factory.get()}
 
@@ -2806,7 +2808,7 @@ def test_delta_save_as_table_partition_overwrite_mode_option(
     with_cpu_session(setup_tables, conf=_delta_confs)
     assert_gpu_and_cpu_writes_are_equal_collect(
         overwrite, read_table, data_path, conf=_delta_confs,
-        expected_command="GpuAtomicReplaceTableAsSelect")
+        expected_command="GpuAtomicReplaceTableAsSelectExec")
     # CPU/GPU parity is asserted above; also pin the rows. Dynamic keeps the untouched partitions
     # 2 and 3, static replaces the whole table.
     replaced = {(10, 1), (11, 4), (12, None)}
