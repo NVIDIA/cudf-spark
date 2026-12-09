@@ -2771,12 +2771,13 @@ def test_delta_target_alias_fallback(spark_tmp_path):
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
+@pytest.mark.parametrize("mode", ["dynamic", "static"])
 @pytest.mark.parametrize("by_path", [True, False], ids=["path", "table_name"])
 @pytest.mark.parametrize("create_with_sql", [True, False], ids=["sql_create", "df_create"])
-def test_delta_save_as_table_dynamic_partition_overwrite_option(
-        spark_tmp_path, spark_tmp_table_factory, by_path, create_with_sql):
-    # The writer option alone, without the session conf, must make a V1 saveAsTable overwrite replace
-    # only the partitions in the new data.
+def test_delta_save_as_table_partition_overwrite_mode_option(
+        spark_tmp_path, spark_tmp_table_factory, by_path, create_with_sql, mode):
+    # The writer option alone, without the session conf, decides what a V1 saveAsTable overwrite
+    # replaces: only the partitions in the new data ("dynamic") or the whole table ("static").
     data_path = spark_tmp_path + "/DELTA_DATA"
     table_names = {"CPU": spark_tmp_table_factory.get(), "GPU": spark_tmp_table_factory.get()}
 
@@ -2791,25 +2792,29 @@ def test_delta_save_as_table_dynamic_partition_overwrite_option(
             else:
                 source.write.format("delta").partitionBy("p").saveAsTable(ident)
 
+    def table_ident(path):
+        return "delta.`{}`".format(path) if by_path else table_names[path.rsplit("/", 1)[1]]
+
     def overwrite(spark, path):
-        name = path.rsplit("/", 1)[1]
-        ident = "delta.`{}`".format(path) if by_path else table_names[name]
         replacement = spark.createDataFrame([(10, 1), (11, 4), (12, None)], "id LONG, p INT")
         (replacement.write.format("delta").mode("overwrite").partitionBy("p")
-         .option("partitionOverwriteMode", "dynamic").saveAsTable(ident))
+         .option("partitionOverwriteMode", mode).saveAsTable(table_ident(path)))
 
     def read_table(spark, path):
-        name = path.rsplit("/", 1)[1]
-        ident = "delta.`{}`".format(path) if by_path else table_names[name]
-        return spark.read.table(ident)
+        return spark.read.table(table_ident(path))
 
     with_cpu_session(setup_tables, conf=_delta_confs)
     assert_gpu_and_cpu_writes_are_equal_collect(
-        overwrite, read_table, data_path, conf=_delta_confs)
-    # Partitions 2 and 3 are untouched, so the table keeps them besides the three new rows.
-    rows = with_cpu_session(lambda spark: read_table(spark, data_path + "/GPU").count(),
-                            conf=_delta_confs)
-    assert rows == 5
+        overwrite, read_table, data_path, conf=_delta_confs,
+        expected_command="GpuAtomicReplaceTableAsSelect")
+    # CPU/GPU parity is asserted above; also pin the rows. Dynamic keeps the untouched partitions
+    # 2 and 3, static replaces the whole table.
+    replaced = {(10, 1), (11, 4), (12, None)}
+    expected = replaced | {(2, 2), (3, 3)} if mode == "dynamic" else replaced
+    rows = with_cpu_session(
+        lambda spark: {tuple(r) for r in read_table(spark, data_path + "/GPU").collect()},
+        conf=_delta_confs)
+    assert rows == expected
 
 
 @allow_non_gpu(*delta_meta_allow, delta_write_fallback_allow)
