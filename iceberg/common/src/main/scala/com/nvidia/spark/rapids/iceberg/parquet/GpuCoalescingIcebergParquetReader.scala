@@ -22,8 +22,6 @@ import com.nvidia.spark.rapids.{DateTimeRebaseMode, ExtraInfo, GpuColumnVector, 
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
 import com.nvidia.spark.rapids.parquet._
 
-import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuCoalescingIcebergParquetReader(
@@ -58,36 +56,49 @@ class GpuCoalescingIcebergParquetReader(
   private def createParquetReader() = {
     val multiFileConf = conf.threadConf.asInstanceOf[MultiFile]
     val hasFilePathMetadata = multiFileConf.hasFilePathMetadata
-    val clippedBlocks = files.map(f => (f, super.filterParquetBlocks(f, conf.expectedSchema)))
-      .flatMap {
-        case (file, (info, shadedFileReadSchema)) =>
-          val postProcessor = new GpuParquetReaderPostProcessor(
-            info,
-            constantsProvider(file),
-            conf.expectedSchema,
-            shadedFileReadSchema,
-            conf.metrics)
+    val fileConstants = files.map(constantsProvider)
+    val partProjection = if (hasFilePathMetadata) {
+      IcebergPartitionProjection.empty
+    } else {
+      IcebergPartitionProjection.create(conf.expectedSchema, fileConstants)
+    }
+    val sparkPartitionedFiles = files.zip(fileConstants).map { case (file, constants) =>
+      file.sparkPartitionedFile(partProjection.partitionValues(constants))
+    }.toArray
+    val clippedBlocks = files.zip(fileConstants).flatMap { case (file, constants) =>
+      val partValues = partProjection.partitionValues(constants)
+      val (info, shadedFileReadSchema) = super.filterParquetBlocks(
+        file,
+        conf.expectedSchema,
+        parquetRequiredSchemaOpt =
+          Some(partProjection.parquetRequiredSchema(conf.expectedSchema, constants)))
+      val postProcessor = new GpuParquetReaderPostProcessor(
+        info,
+        partProjection.postProcessorConstants(constants),
+        conf.expectedSchema,
+        partProjection.postProcessorFileSchema(shadedFileReadSchema, constants),
+        conf.metrics)
 
-          info.blocks.map { block =>
-            ParquetSingleDataBlockMeta(
-              info.filePath,
-              ParquetDataBlock(block, CpuCompressionConfig.disabled()),
-              InternalRow.empty,
-              ParquetSchemaWrapper(info.schema),
-              info.readSchema,
-              IcebergParquetExtraInfo(
-                info.dateRebaseMode,
-                info.timestampRebaseMode,
-                info.hasInt96Timestamps,
-                postProcessor))
-          }
+      info.blocks.map { block =>
+        ParquetSingleDataBlockMeta(
+          info.filePath,
+          ParquetDataBlock(block, CpuCompressionConfig.disabled()),
+          partValues,
+          ParquetSchemaWrapper(info.schema),
+          info.readSchema,
+          IcebergParquetExtraInfo(
+            info.dateRebaseMode,
+            info.timestampRebaseMode,
+            info.hasInt96Timestamps,
+            postProcessor))
       }
+    }
 
     inited = true
     new MultiFileParquetPartitionReader(
       rapidsFileIO,
       conf.conf,
-      files.map(_.sparkPartitionedFile).toArray,
+      sparkPartitionedFiles,
       clippedBlocks,
       true, // Iceberg has already resolved the physical schema by field ID.
       conf.parquetDebugDumpPrefix,
@@ -101,7 +112,7 @@ class GpuCoalescingIcebergParquetReader(
       conf.skipReadEstimate,
       CpuCompressionConfig.disabled(),
       conf.metrics,
-      new StructType(), // partitionSchema
+      partProjection.partitionSchema,
       multiFileConf.poolConfBuilder.build(),
       false, // ignoreMissingFiles
       false, // ignoreCorruptFiles

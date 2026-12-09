@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,8 +25,9 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetry
 import com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.types.{StringType, StructType}
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Wrapper class that specifies how many rows to replicate
@@ -272,7 +273,9 @@ object BatchWithPartitionDataUtils {
       // Splitting occurs if for any column, maximum rows we can fit is less than rows in partition.
       splitOccurred = maxRows < rowsInPartition
       if (splitOccurred) {
-        currentBatch.append(PartitionRowData(valuesInPartition, maxRows))
+        if (maxRows > 0) {
+          currentBatch.append(PartitionRowData(valuesInPartition, maxRows))
+        }
         resultBatches.append(currentBatch.toArray)
         currentBatch.clear()
         java.util.Arrays.fill(sizeOfBatch, 0)
@@ -299,18 +302,39 @@ object BatchWithPartitionDataUtils {
   }
 
   /**
+   * Bytes a single partition value adds to its largest variable-width cuDF column. Struct
+   * children are separate cuDF columns, so a struct value is sized by its largest child.
+   */
+  private def variableWidthSize(value: Any, dataType: DataType): Long = (value, dataType) match {
+    case (s: UTF8String, _) => s.numBytes
+    case (b: Array[Byte], _) => b.length
+    case (row: InternalRow, st: StructType) =>
+      st.fields.indices.foldLeft(0L) { (maxSize, i) =>
+        if (row.isNullAt(i)) {
+          maxSize
+        } else {
+          math.max(maxSize, variableWidthSize(row.get(i, st(i).dataType), st(i).dataType))
+        }
+      }
+    case _ => 0L
+  }
+
+  private def valueSizes(values: InternalRow, partSchema: StructType): Seq[Long] =
+    partSchema.zipWithIndex.map { case (field, colIndex) =>
+      if (values.isNullAt(colIndex)) {
+        0L
+      } else {
+        variableWidthSize(values.get(colIndex, field.dataType), field.dataType)
+      }
+    }
+
+  /**
    * Calculates the partition size for each column as 'size of single value * number of rows'
    */
   private def calculatePartitionSizes(rowNum: Int, values: InternalRow,
       partSchema: StructType): Seq[Long] = {
-    partSchema.zipWithIndex.map {
-      case (field, colIndex) if field.dataType == StringType
-        && !values.isNullAt(colIndex) =>
-        // Assumption: Columns of other data type would not have fit already. Do nothing.
-        val sizeOfSingleValue = values.getUTF8String(colIndex).numBytes
-        rowNum * sizeOfSingleValue
-      case _ => 0L
-    }
+    // Assumption: Columns of fixed-width data types would have fit already.
+    valueSizes(values, partSchema).map(rowNum.toLong * _)
   }
 
   /**
@@ -319,20 +343,18 @@ object BatchWithPartitionDataUtils {
    */
   private def calculateMaxRows(rowNum: Int, values: InternalRow, partSchema: StructType,
       sizeOfBatch: Array[Long], maxGpuColumnSizeBytes: Long): Int = {
-    partSchema.zipWithIndex.map {
-      case (field, colIndex) if field.dataType == StringType
-        && !values.isNullAt(colIndex) =>
-        val sizeOfSingleValue = values.getUTF8String(colIndex).numBytes
-        if (sizeOfSingleValue == 0) {
-          // All rows can fit
-          rowNum
-        } else {
-          val availableSpace = maxGpuColumnSizeBytes - sizeOfBatch(colIndex)
-          val maxRows = (availableSpace / sizeOfSingleValue).toInt
-          // Cap it at rowNum to ensure it doesn't exceed the available rows in the partition
-          Math.min(maxRows, rowNum)
-        }
-      case _ => rowNum
+    valueSizes(values, partSchema).zipWithIndex.map { case (sizeOfSingleValue, colIndex) =>
+      if (sizeOfSingleValue == 0 || rowNum == 0) {
+        rowNum
+      } else {
+        require(sizeOfSingleValue <= maxGpuColumnSizeBytes,
+          s"Partition value of $sizeOfSingleValue bytes exceeds max GPU column size " +
+            s"$maxGpuColumnSizeBytes bytes")
+        val availableSpace = maxGpuColumnSizeBytes - sizeOfBatch(colIndex)
+        val maxRows = math.min(Int.MaxValue.toLong, availableSpace / sizeOfSingleValue).toInt
+        // Cap it at rowNum to ensure it doesn't exceed the available rows in the partition
+        Math.min(maxRows, rowNum)
+      }
     }.min
   }
 

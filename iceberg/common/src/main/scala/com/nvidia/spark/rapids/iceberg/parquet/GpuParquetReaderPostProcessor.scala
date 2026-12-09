@@ -816,9 +816,13 @@ class GpuParquetReaderPostProcessor(
     // block combining because the post-processor never materializes them from constants.
     //
     // Only expected fields that are synthesized from constants for either file can affect the
-    // combined output, so compatibility checks are limited to that subset.
-    (outputConstantFieldIdsForCombining ++ other.outputConstantFieldIdsForCombining)
-      .forall(hasMatchingConstant(other, _))
+    // combined output, so compatibility checks are limited to that subset. A combined batch is
+    // finalized by one of the processors, so both files must also build the same action tree:
+    // with the same Parquet read schema, a column supplied as a partition value in one file can
+    // be missing (null or default) in another.
+    rootAction == other.rootAction &&
+      (outputConstantFieldIdsForCombining ++ other.outputConstantFieldIdsForCombining)
+        .forall(hasMatchingConstant(other, _))
   }
 
   // Expose for testing - displays the action tree

@@ -1900,4 +1900,91 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(metric.value == 0)
   }
 
+  test("Partition values bind as appended file columns and gate combining") {
+    import com.nvidia.spark.rapids.FuzzerUtils
+    import org.apache.spark.sql.types.{IntegerType, StructField}
+
+    val partField = Types.NestedField.optional(2, "part_col", Types.IntegerType.get())
+    val expected = new Schema(
+      Types.NestedField.optional(1, "data_col", Types.LongType.get()),
+      partField,
+      MetadataColumns.SPEC_ID)
+    val specId = MetadataColumns.SPEC_ID.fieldId()
+    def constants(entries: (Int, Any)*): JHashMap[Integer, Any] = {
+      val map = new JHashMap[Integer, Any]()
+      entries.foreach { case (id, value) => map.put(id, value) }
+      map
+    }
+    val day1 = constants(2 -> 2451545, specId -> 0)
+    val day2 = constants(2 -> 2451546, specId -> 1)
+    // After partition spec evolution, part_col has no partition value in this file.
+    val unpartitioned = constants(specId -> 1)
+    val projection = IcebergPartitionProjection.create(expected, Seq(day1, day2, unpartitioned))
+    assert(projection.partitionSchema.fieldNames.toSeq == Seq("part_col", "_spec_id"))
+    def requiredNames(consts: JHashMap[Integer, Any]): Seq[String] =
+      projection.parquetRequiredSchema(expected, consts).columns().asScala.map(_.name()).toSeq
+    assert(requiredNames(day1) == Seq("data_col"))
+    assert(requiredNames(unpartitioned) == Seq("data_col", "part_col"))
+
+    def parquetSchema(withPart: Boolean): ShadedMessageType = {
+      val dataCol: ShadedType = ShadedTypes.primitive(
+        ShadedPrimitiveTypeName.INT64, ShadedRepetition.OPTIONAL).id(1).named("data_col")
+      val partCol: ShadedType = ShadedTypes.primitive(
+        ShadedPrimitiveTypeName.INT32, ShadedRepetition.OPTIONAL).id(2).named("part_col")
+      new ShadedMessageType("test", (if (withPart) Seq(dataCol, partCol) else Seq(dataCol)).asJava)
+    }
+    def processor(fileSchema: ShadedMessageType,
+        consts: JHashMap[Integer, Any]): GpuParquetReaderPostProcessor = {
+      val (info, shaded) = createParquetInfo(fileSchema)
+      new GpuParquetReaderPostProcessor(info, projection.postProcessorConstants(consts), expected,
+        projection.postProcessorFileSchema(shaded, consts), Map.empty)
+    }
+
+    val p1 = processor(parquetSchema(withPart = false), day1)
+    val p2 = processor(parquetSchema(withPart = false), day2)
+    assert(p1.displayActionPlan() == "PassThrough")
+    assert(p1.compatibleForCombining(p2) && p2.compatibleForCombining(p1))
+
+    // Same Parquet read schema as p1, but part_col is missing instead of a partition value.
+    val missing = processor(parquetSchema(withPart = false), unpartitioned)
+    assert(missing.displayActionPlan() ==
+      """ProcessStruct
+        |  data_col (input[0]):
+        |    PassThrough
+        |  part_col (generated):
+        |    FillNull(int)
+        |  _spec_id (input[2]):
+        |    PassThrough""".stripMargin)
+    assert(!p1.compatibleForCombining(missing) && !missing.compatibleForCombining(p1))
+
+    // A physical part_col is decoded from Parquet and the null partition slot is dropped.
+    val physical = processor(parquetSchema(withPart = true), unpartitioned)
+    assert(physical.displayActionPlan() ==
+      """ProcessStruct
+        |  data_col (input[0]):
+        |    PassThrough
+        |  part_col (input[1]):
+        |    PassThrough
+        |  _spec_id (input[3]):
+        |    PassThrough""".stripMargin)
+    val batchSchema = StructType(Array(
+      StructField("data_col", LongType, true),
+      StructField("part_col", IntegerType, true),
+      StructField("part_col_slot", IntegerType, true),
+      StructField("_spec_id", IntegerType, true)))
+    val input = FuzzerUtils.createColumnarBatch(batchSchema, rowCount = 10, seed = 3)
+    def hostInts(batch: ColumnarBatch, col: Int): Seq[Option[Int]] =
+      withResource(batch.column(col).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+        (0 until batch.numRows()).map(i => if (host.isNullAt(i)) None else Some(host.getInt(i)))
+      }
+    val (expectedPart, expectedSpec) = closeOnExcept(input) { _ =>
+      (hostInts(input, 1), hostInts(input, 3))
+    }
+    withResource(physical.process(input)) { out =>
+      assert(out.numCols() == 3)
+      assert(hostInts(out, 1) == expectedPart)
+      assert(hostInts(out, 2) == expectedSpec)
+    }
+  }
+
 }
