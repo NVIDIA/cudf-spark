@@ -42,6 +42,10 @@ run_integration_tests() {
 }
 
 main() {
+    if [[ "${VALIDATE_BLOSSOM_LOG_UPLOAD:-1}" == "1" ]]; then
+        echo "Intentional early failure to validate Blossom log upload credential" >&2
+        return 1
+    fi
     setup_python
     run_unit_tests
     run_integration_tests
