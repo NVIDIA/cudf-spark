@@ -35,4 +35,6 @@ object SparkSessionUtils {
   def withActiveSession[T](ss: SparkSession)(body: => T): T = {
     ss.withActive(body)
   }
+
+  def cloneSession(ss: SparkSession): SparkSession = ss.cloneSession()
 }

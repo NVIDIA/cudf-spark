@@ -21,12 +21,14 @@
 
 package org.apache.spark.sql.delta.hooks
 
+import com.nvidia.spark.rapids.RapidsConf
+
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.delta._
 import org.apache.spark.sql.delta.actions._
-import org.apache.spark.sql.delta.commands.DeltaOptimizeContext
+import org.apache.spark.sql.delta.commands.{DeletionVectorUtils, DeltaOptimizeContext}
 import org.apache.spark.sql.delta.commands.optimize._
 import org.apache.spark.sql.delta.logging.DeltaLogKeys
 import org.apache.spark.sql.delta.rapids.{DeltaRuntimeShim33x, GpuOptimisticTransactionBase}
@@ -34,6 +36,7 @@ import org.apache.spark.sql.delta.rapids.DeltaMdcShims.mdc
 import org.apache.spark.sql.delta.rapids.commands.GpuOptimizeExecutor
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.AutoCompactPartitionStats
+import org.apache.spark.sql.rapids.shims.SparkSessionUtils
 
 trait GpuAutoCompactBase extends AutoCompactBase {
   protected def getTableId(deltaLog: DeltaLog): String
@@ -105,6 +108,35 @@ trait GpuAutoCompactBase extends AutoCompactBase {
       partitionPredicates: Seq[Expression] = Nil,
       opType: String = OP_TYPE,
       maxDeletedRowsRatio: Option[Double] = None)
+  : Seq[OptimizeMetrics] = {
+    // Take one snapshot for both the check and the GPU executor so they cannot disagree.
+    val snapshot = deltaLog.update(catalogTableOpt = catalogTable)
+    if (DeletionVectorUtils.deletionVectorsWritable(snapshot)) {
+      // GpuOptimizeExecutor cannot compact tables that have deletion vectors, so run Delta's own
+      // CPU auto-compaction. Use a cloned session so that the plugin is only disabled for this
+      // compaction and the caller's session, which may be shared with other threads, is untouched.
+      logInfo(s"Auto Compaction of ${deltaLog.dataPath} is falling back to the CPU because " +
+        "the table has deletion vectors")
+      val cpuSpark = SparkSessionUtils.cloneSession(spark)
+      cpuSpark.conf.set(RapidsConf.SQL_ENABLED.key, "false")
+      SparkSessionUtils.withActiveSession(cpuSpark) {
+        super.compact(cpuSpark, deltaLog, catalogTable, partitionPredicates, opType,
+          maxDeletedRowsRatio)
+      }
+    } else {
+      gpuCompact(spark, deltaLog, snapshot, catalogTable, partitionPredicates, opType,
+        maxDeletedRowsRatio)
+    }
+  }
+
+  private def gpuCompact(
+      spark: SparkSession,
+      deltaLog: DeltaLog,
+      snapshot: Snapshot,
+      catalogTable: Option[CatalogTable],
+      partitionPredicates: Seq[Expression],
+      opType: String,
+      maxDeletedRowsRatio: Option[Double])
   : Seq[OptimizeMetrics] = DeltaRuntimeShim33x.runDeltaOperation(deltaLog, opType) {
     val maxFileSize = spark.conf.get(DeltaSQLConf.DELTA_AUTO_COMPACT_MAX_FILE_SIZE)
     val minFileSizeOpt = Some(spark.conf.get(DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_FILE_SIZE)
@@ -119,7 +151,7 @@ trait GpuAutoCompactBase extends AutoCompactBase {
       )
       val rows = new GpuOptimizeExecutor(
         spark,
-        deltaLog.update(catalogTableOpt = catalogTable),
+        snapshot,
         catalogTable,
         partitionPredicates,
         zOrderByColumns = Seq(),

@@ -36,4 +36,8 @@ object SparkSessionUtils {
   def withActiveSession[T](ss: org.apache.spark.sql.SparkSession)(body: => T): T = {
     ss.asInstanceOf[SparkSession].withActive(body)
   }
+
+  def cloneSession(ss: org.apache.spark.sql.SparkSession): org.apache.spark.sql.SparkSession = {
+    ss.asInstanceOf[SparkSession].cloneSession()
+  }
 }
