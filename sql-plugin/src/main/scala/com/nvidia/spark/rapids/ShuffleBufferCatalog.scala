@@ -254,7 +254,7 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
    * Frees what this executor holds of a shuffle when every writer that registered it is at or
    * below `watermark`, by removing the registration whole. While a writer above the watermark is
    * registered, it frees nothing, since that writer's output shares the registration. Only a UCX
-   * shuffle cleanup endpoint reclaims, so a CACHE_ONLY catalog never does.
+   * shuffle cleanup endpoint reclaims.
    *
    * @param shuffleId the shuffle to reclaim
    * @param watermark the largest task attempt id whose output may be freed
