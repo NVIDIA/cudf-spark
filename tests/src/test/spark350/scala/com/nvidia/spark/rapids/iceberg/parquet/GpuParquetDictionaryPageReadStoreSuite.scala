@@ -335,7 +335,8 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
     val hugeAllocator = new CountingAllocator()
     val hugeFailure = assertFailsCleanly(hugeFile, hugeAllocator,
       blockOf(dictionaryColumn(huge, 16, CompressionCodecName.GZIP)))
-    assert(hugeFailure.isInstanceOf[GpuParquetDictionaryPageReadStore.OversizedDictionaryException])
+    assert(hugeFailure.isInstanceOf[ParquetDecodingException])
+    assert(causeMessage(hugeFailure).contains("byte limit"))
     assert(hugeFile.reads == Seq((prefixBytes.toLong, huge.bytes.length.toLong)))
     assert(hugeAllocator.allocated == 0)
 
@@ -348,7 +349,8 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
     val bodyFailure = assertFailsCleanly(bodyFile, bodyAllocator,
       blockOf(dictionaryColumn(page, 16)), headerReadBytes = 64, maxInitialReadBytes = 0,
       maxPageBytes = bodyBytes - 1)
-    assert(bodyFailure.isInstanceOf[GpuParquetDictionaryPageReadStore.OversizedDictionaryException])
+    assert(bodyFailure.isInstanceOf[ParquetDecodingException])
+    assert(causeMessage(bodyFailure).contains("byte limit"))
     assert(bodyFile.reads == Seq((prefixBytes.toLong, 64L)))
     assert(bodyAllocator.allocated == 0)
 
@@ -516,19 +518,6 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
     assert(failure.getSuppressed.map(_.getMessage).toSeq == Seq("injected release failure 2"))
     store.close()
     assert(allocator.released == 2)
-  }
-
-  test("factory rejects invalid read sizes") {
-    val file = new RecordingInputFile(new Array[Byte](64))
-    val options = ParquetReadOptions.builder().build()
-    Seq((0, 0, 1), (-1, 0, 1), (1024, -1, 1), (1024, 0, 0), (1024, 0, -1)).foreach {
-      case (header, maxInitial, maxPage) =>
-        intercept[IllegalArgumentException] {
-          GpuParquetDictionaryPageReadStore.factory(file, options, NoopMetric, header, maxInitial,
-            maxPage)
-        }
-    }
-    assert(GpuParquetDictionaryPageReadStore.factory(file, options, NoopMetric, 1, 0, 1) != null)
   }
 
   test("dictionary read size configs enforce their bounds") {

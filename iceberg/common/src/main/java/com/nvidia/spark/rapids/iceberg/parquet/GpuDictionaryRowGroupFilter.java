@@ -27,6 +27,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.parquet.ParquetDictionaryRowGroupFilter;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType;
 import scala.Option;
 import scala.collection.immutable.Map;
@@ -78,8 +79,9 @@ public final class GpuDictionaryRowGroupFilter implements GpuRowGroupFilter {
     long loadNs = localLoadTime.value();
     try (GpuParquetDictionaryPageReadStore store = dictionaries.apply(block)) {
       return dictionary.shouldRead(fileSchema, block, store);
-    } catch (GpuParquetDictionaryPageReadStore.OversizedDictionaryException oversized) {
-      // Keep the row group rather than loading an oversized dictionary page.
+    } catch (ParquetDecodingException failure) {
+      // Keep the row group when a dictionary page cannot be loaded, including pages above
+      // maxPageBytes; corrupt data pages still fail when they are read.
       return true;
     } finally {
       if (recordFilterTimer) {
