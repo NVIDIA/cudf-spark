@@ -32,7 +32,6 @@ import com.nvidia.spark.rapids.shims.GpuHashPartitioning
 import org.apache.spark.{MapOutputStatistics, ShuffleDependency}
 import org.apache.spark.network.util.ByteUnit
 import org.apache.spark.rdd.RDD
-import org.apache.spark.serializer.Serializer
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, UnknownPartitioning}
 import org.apache.spark.sql.delta.DeltaLog
@@ -92,7 +91,7 @@ case class GpuOptimizeWriteExchangeExec(
     ) ++ additionalMetrics
   }
 
-  private lazy val serializer: Serializer =
+  private lazy val serializer: GpuColumnarBatchSerializer =
     new GpuColumnarBatchSerializer(allMetrics,
       child.output.map(_.dataType).toArray,
       RapidsConf.ShuffleKudoMode.withName(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.get(child.conf)),
