@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -419,6 +419,12 @@ case class GpuSortOrderMeta(
    parentOpt: Option[RapidsMeta[_, _, _]],
    rule: DataFromReplacementRule
 ) extends BaseExprMeta[SortOrder](sortOrder, conf, parentOpt, rule) {
+  // SortOrder.children also includes sameOrderExpressions, which are planner-only hints for
+  // equivalent orderings, such as aliases of the sort key. Spark stores them in orderings it
+  // derives, for example the outputOrdering of an RDDScanExec. Only the sort key is an input.
+  override val childExprs: Seq[BaseExprMeta[_]] =
+    Seq(GpuOverrides.wrapExpr(sortOrder.child, conf, Some(this)))
+
   override def tagExprForGpu(): Unit = {
     if (isStructType(sortOrder.dataType)) {
       val nullOrdering = sortOrder.nullOrdering
@@ -437,7 +443,7 @@ case class GpuSortOrderMeta(
 
   // One of the few expressions that are not replaced with a GPU version
   override def convertToGpuImpl(): Expression =
-    sortOrder.withNewChildren(childExprs.map(_.convertToGpu()))
+    sortOrder.copy(child = childExprs.head.convertToGpu(), sameOrderExpressions = Seq.empty)
 
   private[this] def isStructType(dataType: DataType) = dataType match {
     case StructType(_) => true

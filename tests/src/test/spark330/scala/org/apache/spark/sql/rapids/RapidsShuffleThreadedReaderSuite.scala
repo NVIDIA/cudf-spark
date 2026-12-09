@@ -33,7 +33,7 @@ import com.nvidia.spark.rapids.Arm.withResource
 import org.mockito.ArgumentMatchers.{any, eq => meq}
 import org.mockito.Mockito.{doAnswer, mock, spy, when}
 import org.scalatest.BeforeAndAfterAll
-import org.scalatest.concurrent.{ThreadSignaler, TimeLimits}
+import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Seconds, Span}
 
@@ -48,7 +48,7 @@ import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase
 import org.apache.spark.sql.rapids.shims.RapidsShuffleThreadedReader
 import org.apache.spark.sql.types.IntegerType
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.storage.{BlockId, BlockManager, BlockManagerId, ShuffleBlockId}
 import org.apache.spark.util.TaskCompletionListenerException
 
@@ -151,8 +151,11 @@ class RapidsShuffleThreadedReaderSuite
         val allowPublication = new CountDownLatch(1)
         val heldBatch = new AtomicBoolean(false)
         val lateBatchCloses = new AtomicInteger()
+        // Empty frames model a GPU kudo shuffle, so its serializer reads them.
+        val kudoMode = if (noBatchFrame) RapidsConf.ShuffleKudoMode.GPU
+          else RapidsConf.ShuffleKudoMode.CPU
         val serializer = new GpuColumnarBatchSerializer(Map.empty.withDefaultValue(NoopMetric),
-          Array.empty, RapidsConf.ShuffleKudoMode.CPU, false, false) {
+          Array.empty, kudoMode, noBatchFrame, false) {
           override def newInstance(): SerializerInstance = {
             val instance = super.newInstance()
             if (verifyUnboundedSubmission || verifyUnopenedBlocks || verifyLatePublication) {
@@ -247,6 +250,12 @@ class RapidsShuffleThreadedReaderSuite
             val hostColumn = new RapidsHostColumnVector(
               IntegerType, HostColumnVector.fromInts(i))
             withResource(new ColumnarBatch(Array(hostColumn), 1)) { batch =>
+              serializationStream.writeKey(i)
+              serializationStream.writeValue(batch)
+            }
+          } else if (noBatchFrame) {
+            // GPU kudo writes a batch with no columns as its row count, which cannot be 0.
+            withResource(new ColumnarBatch(Array.empty[ColumnVector], 1)) { batch =>
               serializationStream.writeKey(i)
               serializationStream.writeValue(batch)
             }
@@ -534,6 +543,12 @@ class RapidsShuffleThreadedReaderSuite
               }
               assert(error.getMessage.contains("is not empty but holds no batch"))
               assert(error.getMessage.contains(s"shuffle_${shuffleId}_"))
+              // The failed block must release its buffer before task-completion cleanup.
+              val failedBlockReleases = emptyFrameMapIds.toSeq
+                .filter(id => error.getMessage.contains(
+                  ShuffleBlockId(shuffleId, id, reduceId).name))
+                .map(buffers(_).callsToRelease)
+              assert(failedBlockReleases === Seq(1), error.getMessage)
             }(ThreadSignaler)
           } finally {
             try {
@@ -862,8 +877,31 @@ class RapidsShuffleThreadedReaderSuite
     }
   }
 
-  // Spark's writer can leave an encrypted empty partition as a 16-byte block. Keep
-  // these shuffles on Spark's reader, rather than rejecting a legitimate empty partition.
+  test("kudo gpu ser writes data size metric") {
+    val metrics: Map[String, GpuMetric] = Map(
+      "dataSize" -> new LocalGpuMetric()
+    ).withDefaultValue(new LocalGpuMetric)
+
+    val serializer = new GpuColumnarBatchSerializer(metrics,
+      Array.empty, RapidsConf.ShuffleKudoMode.GPU, true, false)
+    val byteOutputStream = new ByteArrayOutputStream()
+    val serializationStream = serializer.newInstance().serializeStream(byteOutputStream)
+
+    withResource(HostMemoryBuffer.allocate(128)) { hmb =>
+      withResource(new SlicedSerializedColumnVector(hmb, 0, 128)) { cv =>
+        withResource(new ColumnarBatch(Array(cv))) { batch =>
+          serializationStream.writeKey(0)
+          serializationStream.writeValue(SlicedSerializedColumnVector.incRefCount(batch))
+        }
+      }
+    }
+
+    assert(metrics("dataSize").value == 128)
+  }
+
+  // With 0 writer threads, Spark's writer writes the shuffle. Above 200 partitions it merges a
+  // map task's spills partition by partition, and under IO encryption each empty partition then
+  // becomes a 16-byte block that holds no batch. Only Spark's reader reads such a block as empty.
   Seq[(String, Seq[(String, String)], SparkSession => Dataset[_])](
     ("beside blocks with batches",
       Seq(config.SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD.key -> "50",
@@ -895,33 +933,13 @@ class RapidsShuffleThreadedReaderSuite
         .setAll(settings)
       TestUtils.withGpuSparkSession(conf) { spark =>
         assert(GpuShuffleEnv.isRapidsShuffleAvailable(new RapidsConf(spark.sparkContext.getConf)))
+        implicit val signaler: Signaler = ThreadSignaler
         failAfter(Span(120, Seconds)) {
+          // Spark's reader reads a CPU shuffle too, so only the plan shows this one was the GPU's.
           val plan = query(spark).queryExecution.executedPlan
           assert(plan.find(_.isInstanceOf[GpuShuffleExchangeExecBase]).isDefined, plan)
-        }(ThreadSignaler)
-      }
-    }
-  }
-
-  test("kudo gpu ser writes data size metric") {
-    val metrics: Map[String, GpuMetric] = Map(
-      "dataSize" -> new LocalGpuMetric()
-    ).withDefaultValue(new LocalGpuMetric)
-
-    val serializer = new GpuColumnarBatchSerializer(metrics,
-      Array.empty, RapidsConf.ShuffleKudoMode.GPU, true, false)
-    val byteOutputStream = new ByteArrayOutputStream()
-    val serializationStream = serializer.newInstance().serializeStream(byteOutputStream)
-
-    withResource(HostMemoryBuffer.allocate(128)) { hmb =>
-      withResource(new SlicedSerializedColumnVector(hmb, 0, 128)) { cv =>
-        withResource(new ColumnarBatch(Array(cv))) { batch =>
-          serializationStream.writeKey(0)
-          serializationStream.writeValue(SlicedSerializedColumnVector.incRefCount(batch))
         }
       }
     }
-
-    assert(metrics("dataSize").value == 128)
   }
 }

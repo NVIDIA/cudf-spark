@@ -1337,7 +1337,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     private val pendingAdmissionFailures = new AtomicInteger()
 
     // Only the threaded writer's blocks reach this reader, as getReaderImpl makes sure.
-    // A codec frame without a batch means the writer silently dropped that batch's rows.
+    // Every serializer writes a header for each batch or throws. One that wrote nothing would
+    // still leave the codec's frame when shuffle compression is on, so its map task would succeed
+    // with a non-empty block that holds no batch. Reading on would hang or drop that batch's rows.
     private def requireBatch(blockId: BlockId, batches: Iterator[_]): Unit = {
       if (!batches.hasNext) {
         throw new IllegalStateException(s"Shuffle block $blockId is not empty but holds no " +
@@ -2269,8 +2271,9 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
         //   would need to be made to deal with missing metrics, for example, for a regular
         //   Exchange node.
         baseHandle.dependency match {
-          // Spark's writer can leave encrypted empty partitions as nonempty blocks without
-          // a batch. Spark's reader accepts those; the threaded writer must always emit a batch.
+          // Read only what the threaded writer wrote. With 0 writer threads Spark's writer wrote
+          // the shuffle, and it can leave an empty partition as a non-empty block that holds no
+          // batch, which only Spark's reader reads as empty.
           case gpuDep: GpuShuffleDependency[K, C, C]
               if gpuDep.useMultiThreadedShuffle && !gpuDep.checksumFallback &&
                 rapidsConf.shuffleMultiThreadedWriterThreads > 0 =>
