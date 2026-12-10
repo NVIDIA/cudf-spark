@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, NVIDIA CORPORATION.
+ * Copyright (c) 2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,17 +14,13 @@
  * limitations under the License.
  */
 
-package org.apache.spark.sql.execution.datasources.rapids
+/*** spark-rapids-shim-json-lines
+{"spark":["420"],"carryForward":"none"}
+spark-rapids-shim-json-lines ***/
+package org.apache.spark.sql.rapids.suites
 
-import org.apache.hadoop.hive.ql.io.sarg.SearchArgument
+import org.apache.spark.sql.StringLiteralCoalescingSuite
+import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
 
-import org.apache.spark.sql.execution.datasources.orc.OrcFilters
-import org.apache.spark.sql.sources.Filter
-import org.apache.spark.sql.types.StructType
-
-// Wrapper for Spark OrcFilters which is in private package
-object OrcFiltersWrapper {
-  def createFilter(schema: StructType, filters: Seq[Filter]): Option[SearchArgument] = {
-    OrcFilters.createFilter(schema, filters)
-  }
-}
+class RapidsStringLiteralCoalescingSuite
+  extends StringLiteralCoalescingSuite with RapidsSQLTestsTrait

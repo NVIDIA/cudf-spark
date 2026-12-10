@@ -1,0 +1,31 @@
+# Maintaining Databricks CI
+
+- [paths.json](paths.json) separates CPU helper-test triggers from cluster
+  selection. Both GPU selectors ignore the same [non-workload paths](../gpu-ci/impact-rules.json).
+  Reserve `cluster.exclusive_files` for DB-only scripts: editing one
+  selects Databricks without requiring standalone tests. Keep workspace tokens
+  on the runner, out of build and test commands sent to the cluster.
+- [runtimes.py](runtimes.py) reads the Scala 2.13 release profiles and the
+  corresponding `DatabricksShimVersion` declarations. Use that result for
+  scheduling and reporting. For a new shim, also verify the driver
+  [build script](../../../jenkins/databricks/build.sh) selects its Maven profile;
+  discovery does not add product support.
+- [attempts.py](attempts.py) permits provider fallback only before the cell's single
+  create request per attempt. A retry requires a proven unstarted workload, explicit
+  evidence that no cluster was requested, or a failed or interrupted workload
+  with verified removal. Empty cleanup alone never authorizes a retry. After passing tests,
+  the separate cleanup step reports teardown problems without failing the workload.
+  If job names or ownership tags change, update [prior-cleanup.py](prior-cleanup.py)
+  and [cleanup-orphans.py](cleanup-orphans.py) together. Never delete an
+  unverified cluster or start a replacement after uncertain teardown.
+- Keep reusable HTTPS transport under [jenkins/databricks](../../../jenkins/databricks/);
+  GitHub selection, attempt reporting and orphan cleanup belong here.
+  Both test parts use pre-commit mode. Compare JUnit by runtime and pytest invocation;
+  a passing report must not hide an empty or all-skipped one.
+  The existing build and test scripts select and cache the Maven and Spark
+  distributions in `/dbfs/cached_jars`. Do not duplicate their version list.
+- Run `python3 -m unittest discover -s .github/workflows/databricks-ci` and
+  `python3 -m unittest discover -s jenkins/databricks/tests -p '*test*.py'` from the repo root.
+- [CPU CI](../cpu-ci.sh) runs these helper tests for changes matching `helper_tests`
+  in [paths.json](paths.json). Cover selection, failed-only retries and cleanup
+  without allocating clusters.

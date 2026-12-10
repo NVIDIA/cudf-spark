@@ -821,6 +821,25 @@ def test_delta_merge_standard_upsert_db173_smoke(spark_tmp_path, spark_tmp_table
 @delta_lake
 @ignore_order
 @pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Databricks 17.3+ materializes this MERGE source into an RDD scan")
+def test_delta_merge_aliased_ordered_source_db173(spark_tmp_path, spark_tmp_table_factory):
+    # Range is ordered by id, so aliasing id gives the source an output ordering whose SortOrder
+    # also lists v as an equivalent expression. MERGE materializes the source into an RDD scan
+    # that keeps that ordering, and GPU planning must accept it.
+    src_table_func = lambda spark: spark.range(10, 30).selectExpr("id", "id AS v")
+    dest_table_func = lambda spark: spark.range(20).selectExpr("id", "id * 10 AS v")
+    merge_sql = "MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id" \
+                " WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+    assert_delta_sql_merge_collect(spark_tmp_path, spark_tmp_table_factory, use_cdf=False,
+                                   enable_deletion_vectors=False, src_table_func=src_table_func,
+                                   dest_table_func=dest_table_func, merge_sql=merge_sql,
+                                   compare_logs=False, conf=delta_merge_enabled_conf)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
                     reason="NOT MATCHED BY SOURCE is supported on the GPU with Databricks 17.3+")
 @pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
 def test_delta_merge_not_matched_by_source_db173(spark_tmp_path, spark_tmp_table_factory, use_cdf):
@@ -1478,7 +1497,9 @@ def test_delta_dml_dv_metadata_cpu_scope(spark_tmp_path, command, column_mapping
     gpu_command = "Gpu" + ("MergeInto" if command == "MERGE" else command.title()) + "Command"
 
     def run(spark, path, remainder):
-        enabled_before = spark.conf.get("spark.rapids.sql.enabled")
+        # The CPU-scoped metadata pass toggles the canonical name; check both aliases.
+        enabled_names = ("spark.rapids.sql.enabled", "spark.cudf.sql.enabled")
+        enabled_before = {name: spark.conf.get(name, None) for name in enabled_names}
         predicate = f"pmod(id, 16) = {remainder}"
         if command == "DELETE":
             sql = f"DELETE FROM delta.`{path}` WHERE {predicate}"
@@ -1489,7 +1510,7 @@ def test_delta_dml_dv_metadata_cpu_scope(spark_tmp_path, command, column_mapping
                    f"USING (SELECT id FROM range(1024) WHERE {predicate}) AS s "
                    "ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = t.v + 10")
         result = spark.sql(sql).collect()
-        assert spark.conf.get("spark.rapids.sql.enabled") == enabled_before
+        assert {name: spark.conf.get(name, None) for name in enabled_names} == enabled_before
         return result
 
     # Two operations on existing DVs verify that the metadata scope does not disable later DML.

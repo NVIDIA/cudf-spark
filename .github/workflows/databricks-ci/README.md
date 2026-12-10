@@ -1,0 +1,66 @@
+# Databricks in GPU CI
+
+GitHub-hosted `ubuntu-latest` runners coordinate the jobs over HTTPS. The
+Databricks GPU clusters run the builds and tests alongside standalone UT and IT.
+A `[databricks]` title or a Databricks path match
+selects both test parts for each supported DBR. `[reduced-it]` changes the tests, not
+selection; `[skip ci]` wins. A verified no-impact change needs no cluster.
+For a documentation-only PR, use `[databricks] [reduced-it]` in the title
+before requesting `/ok to test` to run reduced Databricks tests without
+standalone UT or IT. Each runtime/part job in **GPU CI** runs its own workload and
+shows its build and test logs. Failed or missing results block the **GPU CI gate**.
+
+[paths.json](paths.json) separates the CPU helper-test paths from the cluster
+selection rules.
+
+On the driver, the [build script](../../../jenkins/databricks/build.sh) caches the
+maven distribution and the [test script](../../../jenkins/databricks/test.sh)
+caches the spark distribution in `/dbfs/cached_jars`. Maven resolves project
+dependencies on the driver.
+
+The [part 2 module list](../../../jenkins/databricks/premerge-part2-modules.txt)
+moves whole test files out of part 1 for supervised source premerge runs. Compare
+test-phase durations within each runtime when adjusting it. SSH and manual jobs keep their
+previous split; upstream smoke and the specialized Databricks passes do not move.
+
+Each admitted runtime/part cell can request **one cluster per attempt**. If the
+read-only workspace check fails transiently, the cell can try **aws2**, **aws**,
+then **azure3**.
+A wrong principal stops the cell. Just before requesting a cluster, the runner
+checks that this attempt still owns the current copied revision. Once a create request is sent, a timeout,
+capacity error or workload failure does not permit a replacement, even after
+confirmed cleanup. Reconcile uncertain creation or teardown by the CI build
+tag. An always-run cleanup step reports a warning if it cannot confirm teardown; that warning does
+not turn passing tests red. An independent [hourly cleanup](../databricks-cleanup.yml)
+rechecks the cluster's CI creator, ownership tags, name, profile and completed
+GitHub attempt before deleting it. It leaves active and unrelated clusters alone.
+If a run is force-cancelled before a cleanup change lands, a maintainer can
+dispatch the same cleanup workflow on the vetted copied ref. Normal PR approvals
+do not trigger that sweep.
+
+Use **Re-run failed jobs** on the GPU run. A rescheduled cell can allocate if
+GitHub shows it never ran, the attempt recorded that it never requested a
+cluster, or a failed or cancelled workload confirmed removal. Passing cells are not repeated. If GitHub omits a
+selected cancelled cell, its missing result still blocks the gate.
+
+## Configuration
+
+- The `databricks-ci` environment allows branches `main`, `release/*` and
+  `pull-request/*`, not tags. Reserve creation, updates and deletion of copied
+  branches for the copy-pr-bot GitHub App. A vetter's `/ok to test <SHA>`
+  authorizes that revision, including its workflows, to use this environment.
+  Never put workspace tokens in repository or organization secrets.
+- Store one secret per workspace as `DATABRICKS_<PROFILE>_TOKEN` (uppercase).
+  The environment variable `DATABRICKS_PROFILES_JSON` maps each profile to its HTTPS `host`,
+  `driver`, `worker` and dedicated CI `creator_user_name`.
+- Use isolated CI Databricks workspaces and compute identities: PR code runs
+  on the driver. Do not expose shared production storage, credentials or
+  instance permissions there. PR compute must not be able to modify binaries
+  shared with trusted workloads. Provide a read-only preseeded cache or an
+  isolated CI cache. The runner uses the workspace HTTPS API; no SSH or
+  bastion credentials are needed.
+
+While a phase runs, the Actions console names it: `Databricks build still running`
+or `Databricks test still running`. After each phase it shows stdout and stderr tails. Failed
+phases also show bounded diagnostic excerpts. No cloud credentials are passed
+to the source under test.

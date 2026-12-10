@@ -15,17 +15,26 @@
 """Exercise Databricks CI test selection without installing or starting Spark."""
 
 from contextlib import ExitStack
+from importlib.util import find_spec
+from io import BytesIO
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
 
 class ReadinessSelectionTest(unittest.TestCase):
+    @staticmethod
+    def split_modules():
+        """Read module entries, leaving license comments and blank lines out of the fixture."""
+        path = Path(__file__).resolve().parents[1] / "premerge-part2-modules.txt"
+        return [line for line in path.read_text().splitlines() if line and not line.startswith("#")]
+
     def stub_spark(self, root, jar_dir, env):
         spark = root / "spark"
         (spark / "bin").mkdir(parents=True)
@@ -59,7 +68,8 @@ class ReadinessSelectionTest(unittest.TestCase):
     def run_script(self, version="18.3.", mode="CI_PART1", hook=True,
                    override=None, extra_envs="", upstream="1", hook_exit=0, delta_exit=0,
                    jar_path="", delta_report="<testcase name='test_delta_scan_read'/>",
-                   unsafe_delta_directory=False, integration_runner=None):
+                   unsafe_delta_directory=False, integration_runner=None, test_type="nightly", layout=None,
+                   archive_env=None, home_dir=None):
         script = Path(__file__).resolve().parents[1] / "test.sh"
         with ExitStack() as workspaces:
             for _ in range(10):
@@ -82,8 +92,17 @@ class ReadinessSelectionTest(unittest.TestCase):
                 'fi\n')
             integration_dir = run_root / "integration_tests"
             integration_dir.mkdir()
+            modules = script.with_name("premerge-part2-modules.txt")
+            shutil.copyfile(modules, db_dir / modules.name)
+            sources = integration_dir / "src/main/python"
+            sources.mkdir(parents=True)
+            for module in self.split_modules():
+                (sources / module).touch()
             (integration_dir / "run_pyspark_from_build.sh").write_text(
                 'echo "PRODUCT_TEST $*"\necho "TEST_FILES ${TESTS:-}"\n'
+                'if [[ -n "$SELECTION_RECORD" && ! -e "$SELECTION_RECORD" ]]; then\n'
+                '    printf "%s\\0" "${TESTS:-}" "$@" > "$SELECTION_RECORD"\n'
+                'fi\n'
                 'if [[ " $* " == *" --delta_lake "* ]]; then\n'
                 f'  if [[ {delta_exit} != 0 ]]; then exit {delta_exit}; fi\n'
                 '  if [[ -n "$LOCAL_JAR_PATH" ]]; then\n'
@@ -107,14 +126,20 @@ class ReadinessSelectionTest(unittest.TestCase):
             # Keep the actual control flow, with external setup/Spark calls stubbed.
             (root / "test.sh").write_text(script.read_text().replace(
                 'SOURCE_PATH="/home/ubuntu/spark-rapids"', f'SOURCE_PATH="{root}"'))
-            (root / "spark-3.3.0-bin-hadoop3").mkdir()
+            home = Path(home_dir) if home_dir is not None else root
             env = {key: value for key, value in os.environ.items()
                    if key in {"PATH", "LANG"}}
-            env.update(HOME=str(root), LOCAL_JAR_PATH=jar_path, DELTA_REPORT=delta_report,
+            if archive_env is None:
+                (home / "spark-3.3.0-bin-hadoop3").mkdir(exist_ok=True)
+            else:
+                env.update(archive_env)
+            env.update(HOME=str(home), LOCAL_JAR_PATH=jar_path, DELTA_REPORT=delta_report,
                        BASE_SPARK_VERSION="3.3.0", TEST_MODE=mode,
                        EXTRA_ENVS=extra_envs, WITH_DEFAULT_UPSTREAM_SHIM=upstream,
-                       TEST_TYPE="nightly", PYSPARK_PYTHON=sys.executable,
+                       TEST_TYPE=test_type, PYSPARK_PYTHON=sys.executable,
                        PYSP_TEST_spark_databricks_clusterUsageTags_sparkVersion=version)
+            if layout is not None:
+                env["DB_TEST_LAYOUT"] = layout
             if integration_runner is not None:
                 shutil.copyfile(integration_runner, integration_dir / "run_pyspark_from_build.sh")
                 self.stub_spark(root, run_root, env)
@@ -147,6 +172,155 @@ class ReadinessSelectionTest(unittest.TestCase):
                 self.assertEqual(reports[0].read_text(),
                                  f"<testsuite>{delta_report}</testsuite>\n")
             return result
+
+    def test_distribution_cache_recovery(self):
+        """Exercise both driver installers on fresh homes without rsync or network."""
+        def make_archive(path, entries):
+            with tarfile.open(path, "w:gz") as archive:
+                for name, kind, mode, payload in entries:
+                    member = tarfile.TarInfo(name)
+                    member.type = kind
+                    member.mode = mode
+                    member.size = len(payload)
+                    archive.addfile(member, BytesIO(payload) if payload else None)
+
+        for product, distribution, executable in (("MAVEN", "apache-maven-3.8.1", "mvn"),
+                                                  ("SPARK", "spark-3.3.0-bin-hadoop3", "spark-submit")):
+            with self.subTest(product=product), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                upstream = root / "upstream.tgz"
+                good_entry = (f"{distribution}/bin/{executable}", tarfile.REGTYPE, 0o755, b"tool")
+                make_archive(upstream, [good_entry])
+                good = upstream.read_bytes()
+                cache_dir = root / "cache"
+                cache_dir.mkdir()
+                cache = cache_dir / "cached.tgz"
+                downloads = root / "downloads"
+                stubs = root / "bin"
+                stubs.mkdir()
+                # Explicitly block rsync to prove neither installer depends on it.
+                for name, command in {
+                    "sudo": "exit 0",
+                    "mvn": "exit 23",
+                    "rsync": "exit 127",
+                    "wget": (
+                        'out=""; url=""\n'
+                        'while [ "$#" -gt 0 ]; do\n'
+                        '  case "$1" in\n'
+                        '    -O) out="$2"; shift 2 ;;\n'
+                        '    --*) shift ;;\n'
+                        '    *) url="$1"; shift ;;\n'
+                        '  esac\n'
+                        'done\n'
+                        'echo fetch >> "$DOWNLOADS"\n'
+                        'if [ "${WGET_FAIL:-0}" = "1" ]; then exit 4; fi\n'
+                        'cp -- "$url" "$out"\n'
+                    ),
+                }.items():
+                    stub = stubs / name
+                    stub.write_text(f"#!/bin/sh\n{command}\n")
+                    stub.chmod(0o755)
+                base_env = {
+                    f"{product}_URL": str(upstream),
+                    f"{product}_CACHE_FILE": str(cache),
+                    "DBFS_CACHE_DIR": str(root / "unused-default-dir"),
+                    "DOWNLOADS": str(downloads),
+                    "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
+                }
+
+                def run_installer(expect_success, extra=None, existing_home=None):
+                    """Stop the Maven build at its first mvn invocation; run the stubbed Spark tests normally."""
+                    run_env = {**base_env, **(extra or {})}
+                    with ExitStack() as stack:
+                        home = existing_home or Path(stack.enter_context(tempfile.TemporaryDirectory(dir=tmp)))
+                        if product == "SPARK":
+                            result = self.run_script(archive_env=run_env, home_dir=home)
+                            self.assertEqual(result.returncode == 0, expect_success, result.stderr)
+                            self.assertEqual("PRODUCT_TEST" in result.stdout, expect_success, result.stdout)
+                        else:
+                            result = subprocess.run(
+                                ["bash", Path(__file__).resolve().parents[1] / "build.sh"],
+                                env={**run_env, "HOME": str(home)}, cwd=home, text=True,
+                                capture_output=True, timeout=30,
+                            )
+                            self.assertEqual(result.returncode == 23, expect_success, result.stderr)
+                        self.assertEqual((home / distribution / "bin" / executable).is_file(),
+                                         expect_success or existing_home is not None)
+                        self.assertEqual(list(home.glob(".*-install.*")), [])
+                        return result
+
+                # 1. Truncated cache recovers via download and repairs cache without leaving temp files.
+                cache.write_bytes(good[:len(good) // 2])
+                run_installer(True)
+                self.assertEqual(cache.read_bytes(), good)
+                self.assertEqual(list(cache_dir.glob(".*")), [])
+
+                # 2. Valid cache hit reuses cached archive without invoking wget.
+                upstream.unlink()
+                self.assertIn("Using cached", run_installer(True).stdout)
+                self.assertEqual(downloads.read_text().splitlines(), ["fetch"])
+
+                # 3. Existing installed distribution skips both cache and download.
+                with tempfile.TemporaryDirectory(dir=tmp) as preinstalled:
+                    pre = Path(preinstalled)
+                    (pre / distribution / "bin").mkdir(parents=True)
+                    exe = pre / distribution / "bin" / executable
+                    exe.write_bytes(b"tool")
+                    exe.chmod(0o755)
+                    cache.unlink()
+                    run_installer(True, existing_home=pre)
+                    self.assertEqual(downloads.read_text().splitlines(), ["fetch"])
+
+                # 4. Wrong-layout archives in cache (missing exe, non-exec, dir at bin/exe) recover via download.
+                upstream.write_bytes(good)
+                wrong_layouts = (
+                    ("missing-bin", [(f"{distribution}/README", tarfile.REGTYPE, 0o644, b"hi")]),
+                    ("non-exec", [(f"{distribution}/bin/{executable}", tarfile.REGTYPE, 0o644, b"tool")]),
+                    ("dir-at-bin", [(f"{distribution}/bin/{executable}", tarfile.DIRTYPE, 0o755, b"")]),
+                )
+                for label, entries in wrong_layouts:
+                    with self.subTest(wrong_cache=label):
+                        make_archive(cache, entries)
+                        run_installer(True)
+                        self.assertEqual(cache.read_bytes(), good)
+
+                # 5. Invalid download (corrupt bytes, wrong layout, wget transport failure) fails without caching.
+                for label, setup_fn, extra in (
+                    ("corrupt", lambda: upstream.write_bytes(b"not an archive"), None),
+                    ("wrong-layout", lambda: make_archive(upstream, wrong_layouts[2][1]), None),
+                    ("transport", lambda: upstream.write_bytes(good), {"WGET_FAIL": "1"}),
+                ):
+                    with self.subTest(bad_download=label):
+                        if cache.exists():
+                            cache.unlink()
+                        setup_fn()
+                        run_installer(False, extra=extra)
+                        self.assertFalse(cache.exists())
+                        self.assertEqual(list(cache_dir.glob(".*")), [])
+
+                # 6. Unwritable cache directory or directory-at-cache-path warns and still installs.
+                upstream.write_bytes(good)
+                ro_dir = root / "readonly-cache"
+                ro_dir.mkdir()
+                ro_dir.chmod(0o555)
+                try:
+                    if os.geteuid() != 0:
+                        res = run_installer(True, extra={f"{product}_CACHE_FILE": str(ro_dir / "cached.tgz")})
+                        self.assertIn("Could not cache", res.stderr)
+                        self.assertFalse((ro_dir / "cached.tgz").exists())
+                finally:
+                    ro_dir.chmod(0o755)
+
+                dir_target = root / "cache-is-a-dir"
+                dir_target.mkdir()
+                res = run_installer(True, extra={f"{product}_CACHE_FILE": str(dir_target)})
+                self.assertIn("Could not cache", res.stderr)
+                self.assertEqual(list(dir_target.iterdir()), [])
+
+                file_parent = root / "cache-parent-is-a-file"
+                file_parent.write_bytes(b"x")
+                res = run_installer(True, extra={f"{product}_CACHE_FILE": str(file_parent / "cached.tgz")})
+                self.assertIn("Could not cache", res.stderr)
 
     def test_ci_runs_integration_tests_for_dbr_183(self):
         for mode in ("DEFAULT", "CI_PART1", "CI_PART2"):
@@ -253,6 +427,67 @@ class ReadinessSelectionTest(unittest.TestCase):
                              "-m shuffle_test", "-m pyarrow_test --pyarrow_test"):
                     self.assertEqual(args in result.stdout, mode != "CI_PART1")
                 self.assertEqual("TEST_FILES json_test.py" in result.stdout, mode == "CI_PART2")
+
+    def test_source_premerge_moves_only_named_modules_between_normal_passes(self):
+        modules = self.split_modules()
+        self.assertTrue(modules)
+        self.assertEqual(len(modules), len(set(modules)))
+        for mode in ("CI_PART1", "CI_PART2"):
+            legacy = self.run_script(mode=mode, test_type="pre-commit", upstream="0")
+            self.assertEqual(legacy.returncode, 0, legacy.stderr)
+            for reduced in ("true", "false"):
+                result = self.run_script(mode=mode, test_type="pre-commit", upstream="0", layout="timed",
+                                         extra_envs=f"REDUCED_IT={reduced}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                normalized = re.sub(r"--ignore=/\S+/src/main/python/", "--ignore=", result.stdout)
+                expected = " ".join(f"--ignore={name}" if mode == "CI_PART1" else name for name in modules)
+                self.assertEqual(normalized.count(expected), 1)
+                self.assertEqual(normalized.replace(" " + expected, ""), legacy.stdout)
+        for args in (dict(test_type="nightly"), dict(test_type="pre-commit", jar_path="./prebuilt"),
+                     dict(test_type="pre-commit", extra_envs="TESTS=csv_test.py")):
+            result = self.run_script(mode="CI_PART1", upstream="0", layout="timed", **args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("--ignore=", result.stdout)
+
+    @unittest.skipUnless(find_spec("pytest"), "Real collection requires pytest; launcher argument checks still run")
+    def test_pytest_collects_moved_modules_only_in_part2_from_run_directory(self):
+        moved = self.split_modules()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "integration_tests"
+            sources = root / "src/main/python"
+            sources.mkdir(parents=True)
+            run_dir = root / "target/run_dir-collection"
+            run_dir.mkdir(parents=True)
+
+            def selection(mode, layout, reduced):
+                record = run_dir / f"{mode}-{layout}-{reduced}.args"
+                extra_envs = f"LOCAL_ROOTDIR={root},SELECTION_RECORD={record},REDUCED_IT={reduced}"
+                result = self.run_script(mode=mode, layout=layout, test_type="pre-commit", upstream="0",
+                                         extra_envs=extra_envs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                files, *args = record.read_text().removesuffix("\0").split("\0")
+                # Bare pytest needs only the file and keyword selectors, without Spark's plugin options.
+                return files.split(), [arg for arg in args if not arg.startswith(("--runtime_env=", "--test_type="))]
+
+            previous, _ = selection("CI_PART2", "legacy", "false")
+            control = "unrelated_test.py"
+            for module in [*previous, *moved, control]:
+                (sources / module).write_text("def test_example(): pass\n")
+
+            for reduced in ("false", "true"):
+                for mode, expected in (("CI_PART1", [control]), ("CI_PART2", previous + moved)):
+                    with self.subTest(mode=mode, reduced=reduced):
+                        files, args = selection(mode, "timed", reduced)
+                        paths = [sources / name for name in files] if files else [sources]
+                        result = subprocess.run(
+                            [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+                             "--rootdir", root, *paths, *args], cwd=run_dir, text=True, capture_output=True,
+                            env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+                            timeout=30)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        collected = [Path(line.split("::")[0]).name for line in result.stdout.splitlines()
+                                     if line.endswith("::test_example")]
+                        self.assertCountEqual(collected, expected)
 
     def test_prebuilt_specialized_modes_launch_only_the_requested_suite(self):
         for mode, args in (("DELTA_LAKE_ONLY", "-m delta_lake --delta_lake"),

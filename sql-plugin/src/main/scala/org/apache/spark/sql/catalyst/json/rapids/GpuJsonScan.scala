@@ -49,6 +49,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuJsonReadCommon
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.shims.GpuJsonToStructsShim
+import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.{DataType, DateType, DecimalType, DoubleType, FloatType, StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -180,7 +181,7 @@ object GpuJsonScan {
       if (!meta.conf.isJsonDateTimeReadEnabled) {
         meta.willNotWorkOnGpu("JsonScan on GPU does not support DateType or TimestampType" +
           " by default due to compatibility. " +
-          "Set `spark.rapids.sql.json.read.datetime.enabled` to `true` to enable them.")
+          "Set `spark.cudf.sql.json.read.datetime.enabled` to `true` to enable them.")
       }
 
       if (!GpuOverrides.isUTCTimezone(parsedOptions.zoneId)) {
@@ -254,6 +255,9 @@ case class GpuJsonScan(
     maxReaderBatchSizeBytes: Long,
     maxGpuColumnSizeBytes: Long)
   extends TextBasedFileScan(sparkSession, options) with GpuScan with HistorySizedFileScan {
+
+  /** The GPU JSON reader takes no data source filters. */
+  override def pushedFilters: Array[Filter] = Array.empty
 
   private lazy val parsedOptions: JSONOptions = new JSONOptions(
     options.asScala.toMap,

@@ -20,14 +20,18 @@ import java.nio.file.Files
 import java.time.Duration
 import java.util.Collections
 
-import com.nvidia.spark.history.{DimValue, MetricStores, Observation}
-import com.nvidia.spark.rapids.perf.{FakeMetricStore, HistoryPolicy, HistorySizedFileScan,
-  ScanExpansionRatio, ScanSplitHeuristic}
+import scala.collection.JavaConverters._
+
+import com.nvidia.spark.history.{MetricStores, Observation}
+import com.nvidia.spark.rapids.perf.{FakeMetricStore, HistoryPolicy, PlanKey, ScanExpansionRatio,
+  ScanHistoryKey, ScanSplitHeuristic, TestHistoryFileScan}
 import org.apache.hadoop.fs.Path
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Literal}
 import org.apache.spark.sql.execution.datasources.{FilePartition, InMemoryFileIndex}
+import org.apache.spark.sql.execution.datasources.v2.FileScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
 import org.apache.spark.sql.execution.rapids.shims.FilePartitionShims
 import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
@@ -39,16 +43,8 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  */
 class ScanSplitResizeSuite extends AnyFunSuite {
 
-  /** A Spark Parquet scan whose partitions come from our override. */
-  private class HistoryParquetScan(
-      spark: SparkSession, index: InMemoryFileIndex, schema: StructType,
-      readPartitions: StructType = StructType(Nil))
-    extends ParquetScan(spark, spark.sessionState.newHadoopConf(), index, schema, schema,
-      readPartitions, Array.empty, CaseInsensitiveStringMap.empty())
-      with HistorySizedFileScan
-
   /** Each partition's index and files as (path, start, length, partition values). */
-  private def plan(scan: ParquetScan, partitionColumns: StructType = StructType(Nil))
+  private def plan(scan: FileScan, partitionColumns: StructType = StructType(Nil))
     : Seq[(Int, Seq[(String, Long, Long, Seq[Any])])] =
     scan.planInputPartitions().toSeq.map { p =>
       val fp = p.asInstanceOf[FilePartition]
@@ -91,7 +87,7 @@ class ScanSplitResizeSuite extends AnyFunSuite {
         HistoryPolicy(Duration.ofMillis(100), Duration.ofSeconds(5)))
       try {
         val sparkPlan = plan(newSparkScan(spark, out, schema))
-        val ours = plan(new HistoryParquetScan(spark, newIndex(spark, out), schema))
+        val ours = plan(new TestHistoryFileScan(spark, newIndex(spark, out), schema))
         assert(sparkPlan.size > 3, "files must be cut into several partitions")
         assert(ours == sparkPlan)
       } finally {
@@ -104,7 +100,7 @@ class ScanSplitResizeSuite extends AnyFunSuite {
   test("with history off the partitions are Spark's own") {
     withScans() { (spark, out, schema) =>
       assert(!ScanSplitHeuristic.instance.isEnabled)
-      assert(plan(new HistoryParquetScan(spark, newIndex(spark, out), schema)) ==
+      assert(plan(new TestHistoryFileScan(spark, newIndex(spark, out), schema)) ==
         plan(newSparkScan(spark, out, schema)))
     }
   }
@@ -124,7 +120,7 @@ class ScanSplitResizeSuite extends AnyFunSuite {
       try {
         // One column, and two in the opposite order to the table's own.
         Seq(StructType(Seq(a)), StructType(Seq(b, a))).foreach { read =>
-          val ours = plan(new HistoryParquetScan(spark, newIndex(spark, table), data, read), read)
+          val ours = plan(new TestHistoryFileScan(spark, newIndex(spark, table), data, read), read)
           val sparkPlan = plan(newSparkScan(spark, table, data, read), read)
           assert(sparkPlan.flatMap(_._2).map(_._4).toSet.size > 1, "values must differ by file")
           assert(ours == sparkPlan, s"read columns ${read.fieldNames.mkString(",")}")
@@ -141,17 +137,19 @@ class ScanSplitResizeSuite extends AnyFunSuite {
       val store = new FakeMetricStore
       store.declare(Collections.singletonList(ScanExpansionRatio.schema), Duration.ofSeconds(1))
       val index = newIndex(spark, out)
-      val key = ScanSplitHeuristic.scanKey(None, index.rootPaths).toOption.get
+      // What the scan itself derives: its plan, no literals, and the bucket of its listed bytes.
+      val key = PlanKey.forFileScan(None, index.rootPaths, schema, Seq.empty, Seq.empty).get
+      val listed = index.listFiles(Nil, Nil).flatMap(_.files.map(_.getLen)).sum
       // 1 GiB target batch / 1e7 = 107 bytes, above the configured 100 byte floor.
       store.record(new Observation(ScanExpansionRatio.metric,
-        Collections.singletonMap(ScanExpansionRatio.dimension, DimValue.of(key)), 1e7,
+        ScanHistoryKey.of(key, listed).get.dimensions.asJava, 1e7,
         System.currentTimeMillis() - 1000))
       val registration = MetricStores.install(store)
       ScanSplitHeuristic.instance.enable(
         HistoryPolicy(Duration.ofMillis(100), Duration.ofSeconds(5)))
       try {
         val sparkPlan = plan(newSparkScan(spark, out, schema))
-        val ours = plan(new HistoryParquetScan(spark, index, schema))
+        val ours = plan(new TestHistoryFileScan(spark, index, schema))
         val chunks = ours.flatMap(_._2)
         assert(chunks.nonEmpty && chunks.forall(_._3 <= 107L), "chunks are at most the split")
         assert(chunks.map(_._3).sum == sparkPlan.flatMap(_._2).map(_._3).sum, "all bytes planned")
@@ -161,6 +159,20 @@ class ScanSplitResizeSuite extends AnyFunSuite {
         ScanSplitHeuristic.instance.disable()
         registration.close()
       }
+    }
+  }
+
+  test("Spark's own file index ignores data filters on data columns, so they are not keyed") {
+    withScans() { (spark, out, _) =>
+      val index = newIndex(spark, out)
+      val noRow = EqualTo(AttributeReference("id", LongType)(), Literal(-1L))
+      assert(index.listFiles(Nil, Seq(noRow)).flatMap(_.files).size ==
+        index.listFiles(Nil, Nil).flatMap(_.files).size, "listFiles used a data filter")
+      val partition = Seq(EqualTo(AttributeReference("p", IntegerType)(), Literal(1)))
+      assert(PlanKey.fileIndexFilters(index, partition, Seq(noRow)) == partition)
+      val subclass = new InMemoryFileIndex(spark, Seq(out), Map.empty, None) {}
+      assert(PlanKey.fileIndexFilters(subclass, partition, Seq(noRow)) == partition :+ noRow,
+        "only Spark's own classes")
     }
   }
 

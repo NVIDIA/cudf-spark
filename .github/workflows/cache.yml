@@ -1,13 +1,14 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Test cache preparation on pull requests and seed Maven and Spark dependencies on target branches.
+# Check PRs without warming; publish trusted branch baselines in main's cache scope.
 name: Cache preparation
 
 on:
   pull_request:
     paths:
       - '.github/workflows/cache.yml'
+      - '.github/workflows/cache-source.py'
       - '.github/workflows/mvn-verify-check.yml'
       - '.github/actions/maven-cache/**'
       - '.github/actions/spark-archive-cache/**'
@@ -29,27 +30,72 @@ on:
       - '.github/actions/maven-cache/action.yml'
       - '.github/workflows/mvn-verify-check.yml'
       - '.github/workflows/cache.yml'
+      - '.github/workflows/cache-source.py'
       - '.github/actions/maven-cache/settings.xml'
       - '.github/actions/spark-archive-cache/**'
   schedule:
     # JNI and private SNAPSHOTs can advance without a change in this repository.
     - cron: '43 4 * * *'
   workflow_dispatch:
+    inputs:
+      source-branch:
+        description: 'Optional protected release/YY.MM source when running on main'
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: cache-preparation-${{ github.ref }}
+  group: cache-preparation-${{ github.ref }}-${{ inputs.source-branch || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
+  forward:
+    name: Forward release warm-up to main
+    if: >-
+      github.repository == 'NVIDIA/cudf-spark' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      startsWith(github.ref, 'refs/heads/release/') && github.ref_protected && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {actions: write}
+    steps:
+      - name: Request one main-scoped warm-up for this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_BRANCH: ${{ inputs.source-branch }}
+        run: |
+          if [[ ! $GITHUB_REF_NAME =~ ^release/[0-9]{2}\.(0[1-9]|1[0-2])$ ||
+                ( -n $SOURCE_BRANCH && $SOURCE_BRANCH != "$GITHUB_REF_NAME" ) ]]; then
+            echo "::error::Release dispatch must use the current release/YY.MM branch"
+            exit 1
+          fi
+          gh workflow run cache.yml --repo "$GITHUB_REPOSITORY" --ref main -f "source-branch=$GITHUB_REF_NAME"
+
   test:
     name: Test cache preparation
+    if: github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && !github.event.deleted)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      source-sha: ${{ steps.source.outputs.sha }}
+      source-branch: ${{ steps.source.outputs.branch }}
     steps:
       - uses: NVIDIA/spark-rapids-common/checkout@main
         with:
+          persist-credentials: false
+      - name: Pin the cache source
+        id: source
+        if: github.repository == 'NVIDIA/cudf-spark' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_BRANCH: ${{ inputs.source-branch }}
+        run: python3 -I .github/workflows/cache-source.py >> "$GITHUB_OUTPUT"
+      - name: Check out the release to test its cache helpers
+        if: startsWith(steps.source.outputs.branch, 'release/')
+        uses: NVIDIA/spark-rapids-common/checkout@main
+        with:
+          ref: ${{ steps.source.outputs.sha }}
           persist-credentials: false
       - run: |
           python3 -B -m unittest discover -s .github/actions/maven-cache
@@ -61,23 +107,19 @@ jobs:
     if: >-
       github.event_name != 'pull_request' &&
       github.repository == 'NVIDIA/cudf-spark' && !github.event.deleted &&
-      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
+      github.ref == 'refs/heads/main' && needs.test.outputs.source-sha != ''
     runs-on: ubuntu-latest
+    # A cold standalone Spark archive can take two hour-long transfers.
+    timeout-minutes: 210
     strategy:
       fail-fast: false
       matrix:
         scala: ['2.12', '2.13']
     steps:
-      - name: Check manual refresh target
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          if [[ ! $GITHUB_REF_NAME =~ ^(main|release/[0-9]{2}\.[0-9]{2})$ ]]; then
-            echo "::error::Select main or a release/YY.MM branch for cache warming."
-            exit 1
-          fi
       - uses: NVIDIA/spark-rapids-common/checkout@main
         id: checkout
         with:
+          ref: ${{ needs.test.outputs.source-sha }}
           persist-credentials: false
       - uses: actions/setup-java@v5
         with:
@@ -87,6 +129,7 @@ jobs:
         run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
       - uses: ./.github/actions/maven-cache
         with:
+          base-branch: ${{ needs.test.outputs.source-branch }}
           scala: ${{ matrix.scala }}
           premerge: 'true'
       - name: Warm Apache Spark distribution
