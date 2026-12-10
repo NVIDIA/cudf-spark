@@ -289,10 +289,12 @@ def test_auto_compact_deletion_vector_table_with_active_dvs(spark_tmp_path, part
 @_dv_auto_compact_skip
 @pytest.mark.parametrize("partitioned", [False, True], ids=idfn)
 def test_auto_compact_dv_files_with_dv_writes_disabled(spark_tmp_path, partitioned):
-    data_path = spark_tmp_path + "/AUTO_COMPACT_DV_FILES"
-    conf = copy_and_update(_conf, {_auto_compact_enabled_key: "false"})
+    cpu_path = spark_tmp_path + "/AUTO_COMPACT_DV_FILES_CPU"
+    gpu_path = spark_tmp_path + "/AUTO_COMPACT_DV_FILES_GPU"
+    conf = copy_and_update(_conf, {_auto_compact_enabled_key: "true"})
+    setup_conf = copy_and_update(_conf, {_auto_compact_enabled_key: "false"})
 
-    def write(spark, table_path):
+    def setup(spark, table_path):
         create_dv_table(spark, table_path, partitioned)
         for i in range(3):
             append_small_file(spark, table_path, i * 10, partitioned)
@@ -300,36 +302,31 @@ def test_auto_compact_dv_files_with_dv_writes_disabled(spark_tmp_path, partition
         run_without_gpu(spark, lambda: spark.sql(
             f"ALTER TABLE delta.`{table_path}` "
             "SET TBLPROPERTIES (delta.enableDeletionVectors = false)"))
+
+    def trigger(spark, table_path):
         # Auto compaction on this write sees DV files that remain in the table.
-        spark.conf.set(_auto_compact_enabled_key, "true")
+        append_small_file(spark, table_path, 100, partitioned)
+
+    with_cpu_session(lambda spark: setup(spark, cpu_path), setup_conf)
+    with_gpu_session(lambda spark: setup(spark, gpu_path), setup_conf)
+    with_cpu_session(lambda spark: trigger(spark, cpu_path), conf)
+    captured_plans = []
+    assert_rapids_delta_write(lambda spark: trigger(spark, gpu_path), conf,
+                              require_non_empty=True, captured_plans_out=captured_plans)
+    if not is_databricks_runtime():
         # Databricks falls back to the CPU for tables that still have DV files.
-        check_gpu = not is_databricks_runtime() and \
-            spark.conf.get("spark.rapids.sql.enabled").lower() == "true"
-        plan_callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
-        if check_gpu:
-            plan_callback.startCapture()
-        try:
-            append_small_file(spark, table_path, 100, partitioned)
-            if check_gpu:
-                assert_inline_auto_compaction_used_gpu(plan_callback.getResultsWithTimeout(10000))
-        finally:
-            if check_gpu:
-                plan_callback.endCapture()
+        assert_inline_auto_compaction_used_gpu(captured_plans)
 
-    def read_data(spark, table_path):
+    def summarize(spark, table_path):
         assert_deleted_rows_stay_deleted(spark, table_path)
-        return spark.read.format("delta").load(table_path)
-
-    assert_gpu_and_cpu_writes_are_equal_collect(
-        write_func=write, read_func=read_data, base_path=data_path, conf=conf)
-
-    def read_history(spark, table_path):
         assert_optimized(spark, table_path)
-        return spark.sql(f"DESCRIBE DETAIL delta.`{table_path}`").select("numFiles")
+        rows = sorted(r.id for r in spark.read.format("delta").load(table_path).collect())
+        num_files = spark.sql(f"DESCRIBE DETAIL delta.`{table_path}`").collect()[0].numFiles
+        return rows, num_files
 
-    assert_gpu_and_cpu_writes_are_equal_collect(
-        write_func=lambda spark, table_path: None,  # Already written.
-        read_func=read_history, base_path=data_path, conf=conf)
+    cpu = with_cpu_session(lambda spark: summarize(spark, cpu_path), conf)
+    gpu = with_cpu_session(lambda spark: summarize(spark, gpu_path), conf)
+    assert cpu == gpu, f"CPU and GPU differ: {cpu} vs {gpu}"
 
 
 # Compaction of a deletion vector table runs on the CPU while the user's writes stay on the GPU.
