@@ -443,7 +443,8 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
     assert(causeMessage(invalidStart).contains("Invalid Parquet dictionary offset"))
     assert(startPastEof.reads.isEmpty)
 
-    // A GZIP page that declares more bytes than it inflates to fails after allocation.
+    // A GZIP page that declares more bytes than it inflates to fails after allocation: GZIP
+    // decompresses lazily, so the page buffer is allocated before inflating runs out of input.
     val gzipValues = randomInts(256, seed = 37)
     val oversized = dictionaryPage(gzipValues, CompressionCodecName.GZIP,
       uncompressedSize = Some(gzipValues.size * 4 + 64))
@@ -451,7 +452,7 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
     val inflateFailure = assertFailsCleanly(new RecordingInputFile(fileWith(oversized, 16)),
       oversizedAllocator, blockOf(dictionaryColumn(oversized, 16, CompressionCodecName.GZIP)))
     assert(inflateFailure.isInstanceOf[ParquetDecodingException])
-    assert(oversizedAllocator.allocated == oversizedAllocator.released)
+    assert(oversizedAllocator.allocated == 1 && oversizedAllocator.released == 1)
 
     val unknown = new RecordingInputFile(fileWith(page, 16))
     val unknownColumn = assertFailsCleanly(unknown, new CountingAllocator(),
