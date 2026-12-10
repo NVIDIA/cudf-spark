@@ -1146,9 +1146,8 @@ case class GpuRowToColumnarExec(child: SparkPlan, goal: CoalesceSizeGoal)
         numInputRows, numOutputRows, numOutputBatches))
     } else {
       val converters = new GpuRowToColumnConverter(localSchema)
-      val conf = new RapidsConf(child.conf)
-      val batchSizeBytes = conf.gpuTargetBatchSizeBytes
-      val enableR2cRetry = conf.isR2cRetryEnabled
+      val batchSizeBytes = RapidsConf.GPU_BATCH_SIZE_BYTES.get(child.conf)
+      val enableR2cRetry = RapidsConf.ENABLE_R2C_RETRY.get(child.conf)
       rowBased.mapPartitions(rowIter => new RowToColumnarIterator(rowIter,
         localSchema, localGoal, batchSizeBytes, converters, enableR2cRetry,
         numInputRows, numOutputRows, numOutputBatches, streamTime, opTime))

@@ -73,13 +73,13 @@ case object GpuSinglePartitioning extends GpuSinglePartitioningBase {
   // these next overrides are required since `GpuSinglePartitioning` is used as a static class
   // and the RAPIDS Shuffle Manager can be enabled and disabled dynamically
   override def usesGPUShuffle: Boolean =
-    GpuShuffleEnv.useGPUShuffle(new RapidsConf(SQLConf.get))
+    GpuShuffleEnv.useGPUShuffle(SQLConf.get)
 
   override def usesMultiThreadedShuffle: Boolean =
-    GpuShuffleEnv.useMultiThreadedShuffle(new RapidsConf(SQLConf.get))
+    GpuShuffleEnv.useMultiThreadedShuffle(SQLConf.get)
 
   override def usesKudoGPUSlicing: Boolean =
-    new RapidsConf(SQLConf.get).shuffleKudoGpuSerializerEnabled
+    RapidsConf.isShuffleKudoGpuSerializerEnabled(SQLConf.get)
 }
 
 /**

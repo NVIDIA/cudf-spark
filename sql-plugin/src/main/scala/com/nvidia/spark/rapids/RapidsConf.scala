@@ -93,6 +93,12 @@ object RapidsConf extends Logging with RapidsConfEntries {
   def getOption(conf: SparkConf, key: String): Option[String] =
     Option(CudfConfKeys.get(conf, key))
 
+  def get[T](conf: SparkConf, entry: ConfEntryWithDefault[T]): T =
+    getOption(conf, entry.key).map(entry.converter).getOrElse(entry.defaultValue)
+
+  def get[T](conf: SparkConf, entry: OptionalConfEntry[T]): Option[T] =
+    getOption(conf, entry.key).map(entry.rawConverter)
+
   def contains(conf: SparkConf, key: String): Boolean = getOption(conf, key).isDefined
 
   def getOption(conf: SQLConf, key: String): Option[String] = {
@@ -102,6 +108,21 @@ object RapidsConf extends Logging with RapidsConfEntries {
   }
 
   def contains(conf: SQLConf, key: String): Boolean = getOption(conf, key).isDefined
+
+  def isSqlExecuteOnGPU(conf: SQLConf): Boolean =
+    SQL_MODE.get(conf).equals("executeongpu")
+
+  def isUCXShuffleManagerMode(conf: SQLConf): Boolean =
+    RapidsShuffleManagerMode.withName(SHUFFLE_MANAGER_MODE.get(conf)) ==
+      RapidsShuffleManagerMode.UCX
+
+  def isMultiThreadedShuffleManagerMode(conf: SQLConf): Boolean =
+    RapidsShuffleManagerMode.withName(SHUFFLE_MANAGER_MODE.get(conf)) ==
+      RapidsShuffleManagerMode.MULTITHREADED
+
+  def isShuffleKudoGpuSerializerEnabled(conf: SQLConf): Boolean =
+    SHUFFLE_KUDO_SERIALIZER_ENABLED.get(conf) &&
+      ShuffleKudoMode.withName(SHUFFLE_KUDO_WRITE_MODE.get(conf)) == ShuffleKudoMode.GPU
 
   private[rapids] def warnAboutConfs(
       sparkContext: SparkContext,

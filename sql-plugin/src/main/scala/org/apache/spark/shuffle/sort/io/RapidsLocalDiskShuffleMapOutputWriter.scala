@@ -52,10 +52,12 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   private var outputTempFile: File = null
 
   // RAPIDS configuration
-  private val rapidsConf = new RapidsConf(sparkConf)
-  private val initialBufferSize = rapidsConf.partialFileBufferInitialSize
-  private val maxBufferSize = rapidsConf.partialFileBufferMaxSize
-  private val memoryThreshold = rapidsConf.partialFileBufferMemoryThreshold
+  private val initialBufferSize =
+    RapidsConf.get(sparkConf, RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE)
+  private val maxBufferSize =
+    RapidsConf.get(sparkConf, RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE)
+  private val memoryThreshold =
+    RapidsConf.get(sparkConf, RapidsConf.PARTIAL_FILE_BUFFER_MEMORY_THRESHOLD)
 
   // Read Spark's shuffle sync configuration to maintain compatibility
   private val syncWrites = sparkConf.get("spark.shuffle.sync", "false").toBoolean

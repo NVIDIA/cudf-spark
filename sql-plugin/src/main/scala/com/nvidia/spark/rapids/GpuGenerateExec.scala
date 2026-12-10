@@ -861,7 +861,7 @@ case class GpuGenerateExec(
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
     val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val cbTargetSize = new RapidsConf(conf).gpuTargetBatchSizeBytes
+    val cbTargetSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
 
     generator.fixedLenLazyExpressions match {
       // If lazy expressions can be extracted from generator,

@@ -20,6 +20,7 @@ import java.io.ByteArrayOutputStream
 
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.internal.SQLConf
 
 class RapidsConfSuite extends AnyFunSuite {
@@ -80,5 +81,74 @@ class RapidsConfSuite extends AnyFunSuite {
       .createWithDefault(false)
 
     assertResult(ConfVersionInfo.UNKNOWN_VERSION)(entry.versionInfo.sinceVersion)
+  }
+
+  test("RapidsConf.get on SparkConf resolves defaults, legacy aliases, and canonical precedence") {
+    val sparkConf = new SparkConf(false)
+    assertResult(RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE.defaultValue) {
+      RapidsConf.get(sparkConf, RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE)
+    }
+    assertResult(None) {
+      RapidsConf.get(sparkConf, RapidsConf.TEST_IO_ENCRYPTION)
+    }
+
+    sparkConf.set(RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE.legacyKey, "2m")
+    sparkConf.set(RapidsConf.TEST_IO_ENCRYPTION.legacyKey, "true")
+    assertResult(2L * 1024 * 1024) {
+      RapidsConf.get(sparkConf, RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE)
+    }
+    assertResult(Some(true)) {
+      RapidsConf.get(sparkConf, RapidsConf.TEST_IO_ENCRYPTION)
+    }
+
+    sparkConf.set(RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE.key, "4m")
+    sparkConf.set(RapidsConf.TEST_IO_ENCRYPTION.key, "false")
+    assertResult(4L * 1024 * 1024) {
+      RapidsConf.get(sparkConf, RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE)
+    }
+    assertResult(Some(false)) {
+      RapidsConf.get(sparkConf, RapidsConf.TEST_IO_ENCRYPTION)
+    }
+  }
+
+  test("SQLConf direct helpers match RapidsConf across legacy and canonical keys") {
+    val sqlConf = new SQLConf()
+    def assertParity(): Unit = {
+      val rc = new RapidsConf(sqlConf)
+      assertResult(TableCompressionCodec.makeCodecConfig(rc)) {
+        TableCompressionCodec.makeCodecConfig(sqlConf)
+      }
+      assertResult(rc.isSqlExecuteOnGPU)(RapidsConf.isSqlExecuteOnGPU(sqlConf))
+      assertResult(rc.isUCXShuffleManagerMode)(RapidsConf.isUCXShuffleManagerMode(sqlConf))
+      assertResult(rc.isMultiThreadedShuffleManagerMode) {
+        RapidsConf.isMultiThreadedShuffleManagerMode(sqlConf)
+      }
+      assertResult(rc.shuffleKudoGpuSerializerEnabled) {
+        RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf)
+      }
+    }
+
+    assertParity()
+
+    sqlConf.setConfString(RapidsConf.SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE.legacyKey, "128k")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_COMPRESSION_ZSTD_CHUNK_SIZE.key, "256k")
+    sqlConf.setConfString(RapidsConf.SQL_MODE.legacyKey, "explainonly")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_MODE.legacyKey, "UCX")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.legacyKey, "true")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.legacyKey, "GPU")
+    assertParity()
+    assert(!RapidsConf.isSqlExecuteOnGPU(sqlConf))
+    assert(RapidsConf.isUCXShuffleManagerMode(sqlConf))
+    assert(!RapidsConf.isMultiThreadedShuffleManagerMode(sqlConf))
+    assert(RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf))
+
+    sqlConf.setConfString(RapidsConf.SQL_MODE.key, "executeongpu")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_MODE.key, "MULTITHREADED")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key, "CPU")
+    assertParity()
+    assert(RapidsConf.isSqlExecuteOnGPU(sqlConf))
+    assert(!RapidsConf.isUCXShuffleManagerMode(sqlConf))
+    assert(RapidsConf.isMultiThreadedShuffleManagerMode(sqlConf))
+    assert(!RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf))
   }
 }
