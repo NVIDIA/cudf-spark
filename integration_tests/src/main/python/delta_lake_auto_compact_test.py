@@ -320,7 +320,8 @@ def test_auto_compact_dv_files_with_dv_writes_disabled(spark_tmp_path, partition
     def summarize(spark, table_path):
         assert_deleted_rows_stay_deleted(spark, table_path)
         assert_optimized(spark, table_path)
-        rows = sorted(r.id for r in spark.read.format("delta").load(table_path).collect())
+        rows = sorted((r.id, r.part)
+                      for r in spark.read.format("delta").load(table_path).collect())
         num_files = spark.sql(f"DESCRIBE DETAIL delta.`{table_path}`").collect()[0].numFiles
         return rows, num_files
 
