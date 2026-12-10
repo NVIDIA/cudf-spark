@@ -110,6 +110,10 @@ def scan_module_sources(module_root, valid_targets, allowed_external_targets=())
                                 selector.kind != 'exact' for selector in selectors):
                             raise ValueError('%s: versioned source paths require '
                                              'carryForward none' % physical)
+                        if scope != 'test' and any(
+                                selector.kind == 'range' for selector in selectors):
+                            raise ValueError('%s: range shim selectors are only allowed under '
+                                             'src/test/' % physical)
                         anchors = [_selector_sort_key(selector) for selector in selectors]
                         if anchors != sorted(set(anchors)):
                             raise ValueError('%s: shim selectors must be unique and sorted' % physical)

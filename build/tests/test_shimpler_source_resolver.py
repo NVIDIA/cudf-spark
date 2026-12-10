@@ -547,6 +547,12 @@ class SourceResolverTest(unittest.TestCase):
                 resolve_sources(dropped, variants, target)[logical].physical_path,
                 shared)
 
+    def test_range_selector_rejected_in_main_scope(self):
+        self.source('330', 'MainRange.scala',
+                    [self.range_line('330', oss_only=True)])
+        with self.assertRaisesRegex(ValueError, 'only allowed under src/test/'):
+            self.scan()
+
     def test_failed_generation_cannot_leave_a_valid_cache_marker(self):
         def local_tag(node):
             return node.tag.rsplit('}', 1)[-1]
