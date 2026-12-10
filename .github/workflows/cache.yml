@@ -138,3 +138,29 @@ jobs:
         with:
           scala: ${{ matrix.scala }}
           save: 'true'
+      - name: Read additional Apache Spark distributions
+        id: additional-spark
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          SCALA: ${{ matrix.scala }}
+        run: |
+          versions=()
+          if jq -e --arg scala "$SCALA" '(.[$scala].additional // []) | length > 0' \
+              .github/actions/spark-archive-cache/releases.json >/dev/null; then
+            output=$(python3 -I .github/actions/spark-archive-cache/archive.py additional "$SCALA")
+            if [[ -n "$output" ]]; then
+              mapfile -t versions <<< "$output"
+            fi
+          fi
+          if (( ${#versions[@]} > 1 )); then
+            echo "::error::cache.yml supports at most one additional Spark archive per Scala lane; found ${#versions[@]} for Scala $SCALA"
+            exit 1
+          fi
+          printf 'version=%s\n' "${versions[0]:-}" >> "$GITHUB_OUTPUT"
+      - name: Warm additional Apache Spark distribution
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.additional-spark.outputs.version != '' }}
+        uses: ./.github/actions/spark-archive-cache
+        with:
+          scala: ${{ matrix.scala }}
+          version: ${{ steps.additional-spark.outputs.version }}
+          save: 'true'

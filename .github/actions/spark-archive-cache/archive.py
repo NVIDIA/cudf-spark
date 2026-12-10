@@ -13,13 +13,52 @@ import sys
 import tempfile
 
 
-def archive(scala):
-    release = json.loads(Path(__file__).with_name("releases.json").read_text())[scala]
-    version, digest = release["version"], release["sha512"]
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not re.fullmatch(r"[0-9a-f]{128}", digest):
+def _validate_entry(entry, scala):
+    if not isinstance(entry, dict):
+        raise ValueError(f"Invalid Spark release entry for Scala {scala}")
+    version, digest = entry.get("version"), entry.get("sha512")
+    if (not isinstance(version, str) or not isinstance(digest, str)
+            or not re.fullmatch(r"\d+\.\d+\.\d+", version)
+            or not re.fullmatch(r"[0-9a-f]{128}", digest)):
         raise ValueError(f"Invalid Spark release or SHA-512 for Scala {scala}")
-    name = f"spark-{version}-bin-hadoop3.tgz"
-    return name, f"https://archive.apache.org/dist/spark/spark-{version}/{name}", digest
+    return version, digest
+
+
+def _load_releases(scala):
+    release = json.loads(Path(__file__).with_name("releases.json").read_text())[scala]
+    primary = _validate_entry(release, scala)
+    seen = {primary[0]}
+    extras = []
+    raw_additional = release.get("additional", [])
+    if not isinstance(raw_additional, list):
+        raise ValueError(f"Invalid additional Spark releases for Scala {scala}")
+    for item in raw_additional:
+        entry = _validate_entry(item, scala)
+        if entry[0] in seen:
+            raise ValueError(f"Duplicate Spark release {entry[0]} for Scala {scala}")
+        seen.add(entry[0])
+        extras.append(entry)
+    return primary, extras
+
+
+def additional_versions(scala):
+    _, extras = _load_releases(scala)
+    return [version for version, _ in extras]
+
+
+def archive(scala, version=None):
+    primary, extras = _load_releases(scala)
+    if version is None or version == "":
+        selected_version, digest = primary
+    else:
+        if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise ValueError(f"Invalid Spark release {version!r} for Scala {scala}")
+        matches = [entry for entry in (primary, *extras) if entry[0] == version]
+        if not matches:
+            raise ValueError(f"Unknown Spark release {version} for Scala {scala}")
+        selected_version, digest = matches[0]
+    name = f"spark-{selected_version}-bin-hadoop3.tgz"
+    return name, f"https://archive.apache.org/dist/spark/spark-{selected_version}/{name}", digest
 
 
 def sha512(path):
@@ -74,10 +113,17 @@ def ensure(path, url, expected, fetch=download):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("metadata", "ensure"))
+    parser.add_argument("operation", choices=("metadata", "ensure", "additional"))
     parser.add_argument("scala", choices=("2.12", "2.13"))
+    parser.add_argument("--version", default="")
     args = parser.parse_args()
-    name, url, digest = archive(args.scala)
+    if args.operation == "additional":
+        if args.version:
+            parser.error("--version is not supported with additional")
+        for version in additional_versions(args.scala):
+            print(version)
+        return
+    name, url, digest = archive(args.scala, args.version or None)
     path = Path.home().resolve() / ".cache/cudf-spark/spark" / name
     if args.operation == "metadata":
         check_path(path)
