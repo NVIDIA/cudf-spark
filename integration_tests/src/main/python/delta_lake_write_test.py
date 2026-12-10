@@ -2769,9 +2769,13 @@ def test_delta_target_alias_fallback(spark_tmp_path):
 
 
 @allow_non_gpu(*delta_meta_allow)
+# Databricks runs these writes as a CPU WriteIntoDeltaCommand (#11169): let the test run far enough
+# to report a real failure instead of failing on the non-GPU plan.
+@allow_non_gpu_conditional(is_databricks_runtime(), 'DataWritingCommandExec', 'WriteFilesExec')
 @delta_lake
 @ignore_order
 @delta_rtas_truncate_skip
+@pytest.mark.xfail(is_databricks_runtime(), reason="https://github.com/NVIDIA/spark-rapids/issues/11169")
 @pytest.mark.parametrize("mode", ["dynamic", "static"])
 @pytest.mark.parametrize("by_path", [True, False], ids=["path", "table_name"])
 @pytest.mark.parametrize("create_with_sql", [True, False], ids=["sql_create", "df_create"])
@@ -2827,9 +2831,13 @@ def test_delta_save_as_table_partition_overwrite_mode_option(
 
 
 @allow_non_gpu(*delta_meta_allow)
+# Databricks runs these writes as a CPU WriteIntoDeltaCommand (#11169): let the test run far enough
+# to report a real failure instead of failing on the non-GPU plan.
+@allow_non_gpu_conditional(is_databricks_runtime(), 'DataWritingCommandExec', 'WriteFilesExec')
 @delta_lake
 @ignore_order
 @delta_rtas_truncate_skip
+@pytest.mark.xfail(is_databricks_runtime(), reason="https://github.com/NVIDIA/spark-rapids/issues/11169")
 @pytest.mark.parametrize("replace_kind", [
     "write_to_create_or_replace", "write_to_replace", "replace_table_as_select",
     "create_or_replace_table_as_select"])
