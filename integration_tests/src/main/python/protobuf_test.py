@@ -896,6 +896,65 @@ def test_from_protobuf_wire_encoding_variants(local_tmp_path, from_protobuf_fn, 
     assert_gpu_and_cpu_are_equal_collect(run_on_spark)
 
 
+def _build_non_utf8_string_descriptor_set_bytes(spark):
+    return _build_proto2_descriptor(spark, "non_utf8_string.proto", [
+        _msg("Nested", [
+            _field("s", 1, "STRING"),
+            _field("rs", 2, "STRING", label="repeated"),
+        ]),
+        _msg("NonUtf8Root", [
+            _field("s", 1, "STRING", default="fallback"),
+            _field("rs", 2, "STRING", label="repeated"),
+            _field("nested", 3, "MESSAGE", type_name=".test.Nested"),
+        ]),
+    ])
+
+
+def test_from_protobuf_disable_utf8_repair(local_tmp_path, from_protobuf_fn):
+    """When spark.cudf.sql.protobuf.repairInvalidUtf8=false, raw non-UTF-8 bytes in
+    proto2 string fields are preserved verbatim across scalar, repeated, and nested paths."""
+    desc = _setup_protobuf_desc(
+        local_tmp_path, "non_utf8_string.desc", _build_non_utf8_string_descriptor_set_bytes)
+    gbk1 = "中文".encode("gbk")
+    gbk2 = "测试".encode("gbk")
+    nested_bytes = (
+        _encode_length_delimited_field(1, gbk1) +
+        _encode_length_delimited_field(2, gbk1) +
+        _encode_length_delimited_field(2, gbk2))
+    row0 = (
+        _encode_length_delimited_field(1, gbk1) +
+        _encode_length_delimited_field(2, gbk1) +
+        _encode_length_delimited_field(2, gbk2) +
+        _encode_length_delimited_field(3, nested_bytes))
+    rows = [(0, row0), (1, b"")]
+
+    def run_on_spark(spark):
+        df = spark.createDataFrame(rows, schema="idx int, bin binary")
+        decoded = _decode(from_protobuf_fn, desc, "NonUtf8Root")
+        return df.select(
+            "idx",
+            decoded.getField("s").cast("binary").alias("s_bytes"),
+            f.transform(decoded.getField("rs"), lambda x: x.cast("binary")).alias("rs_bytes"),
+            decoded.getField("nested").getField("s").cast("binary").alias("ns_bytes"),
+            f.transform(decoded.getField("nested").getField("rs"),
+                        lambda x: x.cast("binary")).alias("nrs_bytes"),
+        ).orderBy("idx")
+
+    # Default (repairInvalidUtf8=true) matches CPU by replacing invalid UTF-8 with U+FFFD.
+    assert_gpu_and_cpu_are_equal_collect(run_on_spark)
+
+    # Disabling repair preserves exact raw GBK bytes across all string decode paths.
+    gpu_rows = with_gpu_session(
+        lambda spark: run_on_spark(spark).collect(),
+        conf={"spark.cudf.sql.protobuf.repairInvalidUtf8": "false"})
+    assert bytes(gpu_rows[0]["s_bytes"]) == gbk1
+    assert bytes(gpu_rows[0]["s_bytes"]).decode("gbk") == "中文"
+    assert [bytes(b) for b in gpu_rows[0]["rs_bytes"]] == [gbk1, gbk2]
+    assert bytes(gpu_rows[0]["ns_bytes"]) == gbk1
+    assert [bytes(b) for b in gpu_rows[0]["nrs_bytes"]] == [gbk1, gbk2]
+    assert bytes(gpu_rows[1]["s_bytes"]) == b"fallback"
+
+
 def _build_many_repeated_fields_descriptor_set_bytes(spark, field_count):
     return _build_proto2_descriptor(spark, "many_repeated.proto", [
         _msg("ManyRepeated", [

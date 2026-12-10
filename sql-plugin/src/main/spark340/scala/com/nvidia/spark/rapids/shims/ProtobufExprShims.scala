@@ -258,7 +258,7 @@ object ProtobufExprShims extends org.apache.spark.internal.Logging {
 
         override def convertToGpu(child: Expression): GpuExpression =
           GpuFromProtobuf(e.dataType.asInstanceOf[StructType], flatSchema, failOnErrors,
-            malformedRowsAsNullFields, child)
+            malformedRowsAsNullFields, conf.protobufRepairInvalidUtf8, child)
       }
     )
   }

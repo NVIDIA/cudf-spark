@@ -567,6 +567,8 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val incompatDateFormats: Boolean = get(INCOMPATIBLE_DATE_FORMATS)
 
+  lazy val protobufRepairInvalidUtf8: Boolean = get(PROTOBUF_REPAIR_INVALID_UTF8)
+
   lazy val includeImprovedFloat: Boolean = get(IMPROVED_FLOAT_OPS)
 
   lazy val pinnedPoolSize: Long = get(PINNED_POOL_SIZE)
