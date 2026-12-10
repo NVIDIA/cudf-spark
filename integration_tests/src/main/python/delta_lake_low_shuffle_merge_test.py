@@ -72,10 +72,15 @@ def supports_delta_low_shuffle_merge():
 _INSERT_KEY_OFFSET = 1 << 40
 
 
-def _merge_counters(spark, path):
+def _latest_merge_metrics(spark, path):
     history = spark.sql(f"DESCRIBE HISTORY delta.`{path}`") \
         .where("operation = 'MERGE'").orderBy("version", ascending=False).first()
     assert history is not None, f"No MERGE counters recorded for {path}"
+    return history["operationMetrics"]
+
+
+def _merge_counters(spark, path):
+    metrics = _latest_merge_metrics(spark, path)
     # Compare only logical row counts; copied/output rows depend on which files are rewritten.
     row_counters = ["numSourceRows", "numTargetRowsInserted", "numTargetRowsUpdated",
                     "numTargetRowsDeleted"]
@@ -84,17 +89,30 @@ def _merge_counters(spark, path):
                          "numTargetRowsNotMatchedBySourceUpdated",
                          "numTargetRowsNotMatchedBySourceDeleted"]
 
-    return {key: int(history["operationMetrics"][key]) for key in row_counters}
+    return {key: int(metrics[key]) for key in row_counters}
+
+
+def _merge_write_metrics(dvs_added=0, rows_copied=None):
+    """Expected GPU MERGE write metrics; rows_copied is checked only when given."""
+    expected = {"numTargetDeletionVectorsAdded": dvs_added,
+                "numTargetDeletionVectorsRemoved": 0,
+                "numTargetDeletionVectorsUpdated": 0}
+    if rows_copied is not None:
+        expected["numTargetRowsCopied"] = rows_copied
+    return expected
 
 
 def _assert_collect_with_counters(do_merge, data_path, conf, expect_write=True,
-                                  expected_gpu_classes=None):
+                                  expected_gpu_classes=None,
+                                  expected_command="GpuLowShuffleMergeCommand",
+                                  expected_write_metrics=None, captured_plans_out=None):
     cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
     if expect_write:
         gpu_result = assert_rapids_delta_write(
             lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
-            expected_command="GpuLowShuffleMergeCommand",
-            expected_classes=expected_gpu_classes, require_non_empty=True)
+            expected_command=expected_command,
+            expected_classes=expected_gpu_classes, require_non_empty=True,
+            captured_plans_out=captured_plans_out)
     else:
         gpu_result = with_gpu_session(lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf)
     assert_equal(cpu_result, gpu_result)
@@ -104,14 +122,11 @@ def _assert_collect_with_counters(do_merge, data_path, conf, expect_write=True,
         for run in ["CPU", "GPU"]]
     assert cpu_metrics == gpu_metrics, f"CPU {cpu_metrics} vs GPU {gpu_metrics}"
     if is_databricks173_or_later() and expect_write:
-        def check_dv_metrics(spark):
-            row = spark.sql(f"DESCRIBE HISTORY delta.`{data_path}/GPU`") \
-                .where("operation = 'MERGE'").orderBy("version", ascending=False).first()
-            for key in ["numTargetDeletionVectorsAdded", "numTargetDeletionVectorsRemoved",
-                        "numTargetDeletionVectorsUpdated"]:
-                assert int(row["operationMetrics"][key]) == 0
-
-        with_cpu_session(check_dv_metrics, conf=conf)
+        expected = expected_write_metrics or _merge_write_metrics()
+        metrics = with_cpu_session(
+            lambda spark: _latest_merge_metrics(spark, data_path + "/GPU"), conf=conf)
+        actual = {key: int(metrics[key]) for key in expected}
+        assert actual == expected, f"GPU MERGE write metrics {actual}, expected {expected}"
 
 
 @allow_non_gpu("ColumnarToRowExec", *delta_meta_allow)
@@ -1195,16 +1210,18 @@ def test_delta_low_shuffle_merge_existing_deletion_vectors_fall_back(
 @ignore_order
 @pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
                     reason="DBR 17.3/18.3 persistent-DV MERGE command selection")
-@pytest.mark.parametrize("persistent_dvs,expected_command", [
-    pytest.param(True, "GpuMergeIntoCommand", marks=allow_non_gpu(*delta_meta_allow),
-                 id="persistent_dvs"),
+@pytest.mark.parametrize("persistent_dvs,expected_command,expected_write_metrics", [
+    # One DV per target file, and no unmodified rows copied.
+    pytest.param(True, "GpuMergeIntoCommand", _merge_write_metrics(dvs_added=4, rows_copied=0),
+                 marks=allow_non_gpu(*delta_meta_allow), id="persistent_dvs"),
     # Low shuffle MERGE checks for existing DVs with Delta's isTableDVFree. On a DV-enabled table
-    # that probe runs limit(1).count() over the snapshot's file list on CPU.
-    pytest.param(False, "GpuLowShuffleMergeCommand",
+    # that probe runs limit(1).count() over the snapshot's file list on CPU. It copies the 900
+    # unmodified rows of the touched files.
+    pytest.param(False, "GpuLowShuffleMergeCommand", _merge_write_metrics(rows_copied=900),
                  marks=allow_non_gpu("LocalLimitExec", "HashAggregateExec", *delta_meta_allow),
                  id="no_persistent_dvs")])
 def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
-        spark_tmp_path, persistent_dvs, expected_command):
+        spark_tmp_path, persistent_dvs, expected_command, expected_write_metrics):
     conf = copy_and_update(_delta_merge_conf("MULTITHREADED"), {
         "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent_dvs).lower(),
         "spark.databricks.delta.autoCompact.enabled": "false",
@@ -1213,6 +1230,7 @@ def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
 
     def setup(spark):
         for run in ["CPU", "GPU"]:
+            # 1000 rows in 4 files.
             spark.range(1000, numPartitions=4).withColumn("value", f.lit(0)) \
                 .write.format("delta") \
                 .option("delta.enableDeletionVectors", "true") \
@@ -1231,38 +1249,13 @@ def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
                          "WHEN NOT MATCHED THEN INSERT *").collect()
 
     captured_plans = []
-    cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
-    gpu_result = assert_rapids_delta_write(
-        lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
-        expected_command=expected_command, require_non_empty=True,
-        captured_plans_out=captured_plans)
-    assert_equal(cpu_result, gpu_result)
+    _assert_collect_with_counters(
+        do_merge, data_path, conf, expected_command=expected_command,
+        expected_write_metrics=expected_write_metrics, captured_plans_out=captured_plans)
     if persistent_dvs:
         callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
         assert not any(callback.contains(plan, "GpuLowShuffleMergeCommand")
                        for plan in captured_plans), "Low shuffle MERGE was selected"
-
-    cpu_counters, gpu_counters = [
-        with_cpu_session(lambda spark, run=run: _merge_counters(spark, data_path + "/" + run),
-                         conf=conf)
-        for run in ["CPU", "GPU"]]
-    assert cpu_counters == gpu_counters, f"CPU {cpu_counters} vs GPU {gpu_counters}"
-
-    def gpu_write_counters(spark):
-        metrics = spark.sql(f"DESCRIBE HISTORY delta.`{data_path}/GPU`") \
-            .where("operation = 'MERGE'").orderBy("version", ascending=False) \
-            .first()["operationMetrics"]
-        return {key: int(metrics[key])
-                for key in ["numTargetDeletionVectorsAdded", "numTargetRowsCopied"]}
-
-    counters = with_cpu_session(gpu_write_counters, conf=conf)
-    if persistent_dvs:
-        assert counters["numTargetDeletionVectorsAdded"] > 0, counters
-        assert counters["numTargetRowsCopied"] == 0, counters
-    else:
-        # Low shuffle MERGE copies the 900 unmodified rows from the touched files.
-        assert counters == {"numTargetDeletionVectorsAdded": 0, "numTargetRowsCopied": 900}, \
-            counters
 
     cpu_rows, gpu_rows = [
         with_cpu_session(lambda spark, run=run: read_delta_path(spark, data_path + "/" + run)

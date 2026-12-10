@@ -548,11 +548,15 @@ use classic GPU merge to avoid corrupting those values during discovery and temp
 
 On Databricks Runtime 17.3, tables with existing deletion vectors fall back to classic
 GPU merge before low shuffle merge builds temporary deletion vectors. MERGE operations
-that write persistent deletion vectors also use classic GPU merge. A MERGE writes them
-when the table has deletion vectors enabled and
-`spark.databricks.delta.merge.deletionVectors.persistent` is `true`. Classic GPU merge
-leaves unmodified rows in place and marks the replaced rows with deletion vectors, while
-low shuffle merge rewrites every touched file.
+that write persistent deletion vectors also use classic merge, on the GPU when it can
+write them and on the CPU otherwise (see
+[Delta Lake GPU support on Databricks](download.md#delta-lake-gpu-support-on-databricks)).
+A MERGE writes them when the table has deletion vectors enabled and
+`spark.databricks.delta.merge.deletionVectors.persistent` is `true`, which is the Delta
+Lake default. On tables with deletion vectors enabled, low shuffle merge therefore runs
+only when that setting is `false`. Classic GPU merge leaves unmodified rows in place and
+marks the replaced rows with deletion vectors, while low shuffle merge rewrites every
+touched file.
 
 Tables with row tracking enabled fall back to classic GPU merge, even when
 [`spark.cudf.sql.delta.lowShuffleMerge.enabled`](additional-functionality/advanced_configs.md#sql.delta.lowShuffleMerge.enabled)

@@ -878,7 +878,9 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
       "3. The deletion vector size must be smaller than " +
       s"${DELTA_LOW_SHUFFLE_MERGE_DEL_VECTOR_BROADCAST_THRESHOLD.key}. " +
       "4. On Databricks Runtime 17.3, a MERGE that writes persistent deletion vectors uses " +
-      "the classic GPU merge.")
+      "classic merge instead. That is every MERGE into a table with deletion vectors " +
+      "enabled, unless spark.databricks.delta.merge.deletionVectors.persistent, which " +
+      "Delta Lake enables by default, is set to false.")
     .booleanConf
     .createWithDefault(false)
 
