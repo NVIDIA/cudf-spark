@@ -1218,7 +1218,8 @@ def test_delta_low_shuffle_merge_existing_deletion_vectors_fall_back(
     # that probe runs limit(1).count() over the snapshot's file list on CPU. It copies the 900
     # unmodified rows of the touched files.
     pytest.param(False, "GpuLowShuffleMergeCommand", _merge_write_metrics(rows_copied=900),
-                 marks=allow_non_gpu("LocalLimitExec", "HashAggregateExec", *delta_meta_allow),
+                 marks=allow_non_gpu("LocalLimitExec", "GlobalLimitExec", "HashAggregateExec",
+                                     *delta_meta_allow),
                  id="no_persistent_dvs")])
 def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
         spark_tmp_path, persistent_dvs, expected_command, expected_write_metrics):
