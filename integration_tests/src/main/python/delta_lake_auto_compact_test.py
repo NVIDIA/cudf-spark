@@ -190,6 +190,24 @@ def create_dv_table(spark, table_path, partitioned):
         "TBLPROPERTIES (delta.enableDeletionVectors = true)"))
 
 
+def delete_rows_with_dvs(spark, table_path):
+    """Deletes rows with `id % 3 = 0` and asserts that this wrote deletion vectors."""
+    spark.conf.set("spark.databricks.delta.delete.deletionVectors.persistent", "true")
+    run_without_gpu(spark, lambda: spark.sql(
+        f"DELETE FROM delta.`{table_path}` WHERE id % 3 = 0"))
+    dv_added = spark.sql(f"DESCRIBE HISTORY delta.`{table_path}`") \
+        .where("operation = 'DELETE'") \
+        .selectExpr("operationMetrics['numDeletionVectorsAdded'] as dvs").collect()
+    assert len(dv_added) == 1 and int(dv_added[0].dvs) > 0, \
+        f"DELETE did not create deletion vectors: {dv_added}"
+
+
+def assert_deleted_rows_stay_deleted(spark, table_path):
+    reappeared_rows = spark.read.format("delta").load(table_path) \
+        .where("id % 3 = 0 and id < 30").count()
+    assert reappeared_rows == 0, "Deleted rows reappeared"
+
+
 @ignore_order(local=True)
 @delta_lake
 @allow_non_gpu(*delta_meta_allow)
@@ -226,6 +244,42 @@ def test_auto_compact_deletion_vector_table(spark_tmp_path, partitioned):
         read_func=read_table_state, base_path=data_path, conf=conf)
 
 
+# The table has active deletion vectors and DV writes stay enabled, so the compaction falls back
+# to the CPU and must keep the rows hidden by those deletion vectors deleted.
+@ignore_order(local=True)
+@delta_lake
+@allow_non_gpu(*delta_meta_allow)
+@_dv_auto_compact_skip
+@pytest.mark.parametrize("partitioned", [False, True], ids=idfn)
+def test_auto_compact_deletion_vector_table_with_active_dvs(spark_tmp_path, partitioned):
+    data_path = spark_tmp_path + "/AUTO_COMPACT_DV_ACTIVE"
+    conf = copy_and_update(_conf, {_auto_compact_enabled_key: "false"})
+
+    def write(spark, table_path):
+        create_dv_table(spark, table_path, partitioned)
+        for i in range(3):
+            append_small_file(spark, table_path, i * 10, partitioned)
+        delete_rows_with_dvs(spark, table_path)
+        # DV writes remain enabled, so the compaction triggered by this append is a CPU fallback.
+        spark.conf.set(_auto_compact_enabled_key, "true")
+        append_small_file(spark, table_path, 100, partitioned)
+
+    def read_data(spark, table_path):
+        assert_deleted_rows_stay_deleted(spark, table_path)
+        return spark.read.format("delta").load(table_path)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        write_func=write, read_func=read_data, base_path=data_path, conf=conf)
+
+    def read_history(spark, table_path):
+        assert_optimized(spark, table_path)
+        return spark.sql(f"DESCRIBE DETAIL delta.`{table_path}`").select("numFiles")
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        write_func=lambda spark, table_path: None,  # Already written.
+        read_func=read_history, base_path=data_path, conf=conf)
+
+
 # The table still has deletion vector files although new ones can no longer be written. On OSS
 # Delta such a table is compacted on the GPU (Databricks falls back to the CPU for it), and in
 # both cases deleted rows must not reappear.
@@ -242,26 +296,28 @@ def test_auto_compact_dv_files_with_dv_writes_disabled(spark_tmp_path, partition
         create_dv_table(spark, table_path, partitioned)
         for i in range(3):
             append_small_file(spark, table_path, i * 10, partitioned)
-        spark.conf.set("spark.databricks.delta.delete.deletionVectors.persistent", "true")
-        run_without_gpu(spark, lambda: spark.sql(
-            f"DELETE FROM delta.`{table_path}` WHERE id % 3 = 0"))
-        # The DELETE must have written deletion vectors rather than rewriting the files.
-        dv_added = spark.sql(f"DESCRIBE HISTORY delta.`{table_path}`") \
-            .where("operation = 'DELETE'") \
-            .selectExpr("operationMetrics['numDeletionVectorsAdded'] as dvs").collect()
-        assert len(dv_added) == 1 and int(dv_added[0].dvs) > 0, \
-            f"DELETE did not create deletion vectors: {dv_added}"
+        delete_rows_with_dvs(spark, table_path)
         run_without_gpu(spark, lambda: spark.sql(
             f"ALTER TABLE delta.`{table_path}` "
             "SET TBLPROPERTIES (delta.enableDeletionVectors = false)"))
         # Auto compaction on this write sees DV files that remain in the table.
         spark.conf.set(_auto_compact_enabled_key, "true")
-        append_small_file(spark, table_path, 100, partitioned)
+        # Databricks falls back to the CPU for tables that still have DV files.
+        check_gpu = not is_databricks_runtime() and \
+            spark.conf.get("spark.rapids.sql.enabled").lower() == "true"
+        plan_callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        if check_gpu:
+            plan_callback.startCapture()
+        try:
+            append_small_file(spark, table_path, 100, partitioned)
+            if check_gpu:
+                assert_inline_auto_compaction_used_gpu(plan_callback.getResultsWithTimeout(10000))
+        finally:
+            if check_gpu:
+                plan_callback.endCapture()
 
     def read_data(spark, table_path):
-        reappeared_rows = spark.read.format("delta").load(table_path) \
-            .where("id % 3 = 0 and id < 30").count()
-        assert reappeared_rows == 0, "Deleted rows reappeared"
+        assert_deleted_rows_stay_deleted(spark, table_path)
         return spark.read.format("delta").load(table_path)
 
     assert_gpu_and_cpu_writes_are_equal_collect(

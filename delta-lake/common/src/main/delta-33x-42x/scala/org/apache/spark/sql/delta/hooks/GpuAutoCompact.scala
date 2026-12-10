@@ -115,8 +115,8 @@ trait GpuAutoCompactBase extends AutoCompactBase {
       // GpuOptimizeExecutor cannot compact tables that have deletion vectors, so run Delta's own
       // CPU auto-compaction. Use a cloned session so that the plugin is only disabled for this
       // compaction and the caller's session, which may be shared with other threads, is untouched.
-      logInfo(s"Auto Compaction of ${deltaLog.dataPath} is falling back to the CPU because " +
-        "the table has deletion vectors")
+      logInfo("Auto Compaction is falling back to the CPU because deletion vector writes " +
+        "are enabled")
       val cpuSpark = SparkSessionUtils.cloneSession(spark)
       cpuSpark.conf.set(RapidsConf.SQL_ENABLED.key, "false")
       SparkSessionUtils.withActiveSession(cpuSpark) {
