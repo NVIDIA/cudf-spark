@@ -409,7 +409,7 @@ def _is_exclusively_db_shim(root, base, merge, path):
             if not all_targets or any("db" not in target for target in all_targets):
                 return False
         return found
-    except (ImportError, OSError, UnicodeDecodeError, ValueError, KeyError, ET.ParseError, subprocess.CalledProcessError):
+    except Exception:
         return False
 
 
@@ -553,8 +553,8 @@ def select_impact(root, base, merge, *, runtime):
         if integration_scalas is not None:
             plan["integration_scalas"] = integration_scalas
         return plan
-    except (ImportError, OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.CalledProcessError) as exc:
-        print(f"Cannot determine standalone test impact; running full coverage: {exc}", file=sys.stderr)
+    except Exception as exc:
+        print(f"::warning::Cannot determine standalone test impact; running full coverage: {exc}", file=sys.stderr)
     return full
 
 

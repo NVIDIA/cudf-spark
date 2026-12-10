@@ -236,8 +236,12 @@ def _is_pure_delta(git, base, merge, path, delta_only):
 
 def _select_modes(git, base, merge, non_ignored, delta_only):
     """Narrow to DELTA_LAKE_ONLY only when every non-ignored changed file is pure Delta-only."""
-    if delta_only and non_ignored and all(_is_pure_delta(git, base, merge, path, delta_only) for path in non_ignored):
-        return list(DELTA_MODES)
+    try:
+        if delta_only and non_ignored and all(
+                _is_pure_delta(git, base, merge, path, delta_only) for path in non_ignored):
+            return list(DELTA_MODES)
+    except Exception as exc:
+        print(f"::warning::Databricks mode narrowing failed; using default modes: {exc}", file=sys.stderr)
     return list(DEFAULT_MODES)
 
 
@@ -382,7 +386,8 @@ def _select_runtimes(git, base, merge, non_ignored, single_runtime):
         if not affected or affected >= set(merge_shims.values()):
             return None
         return sorted(affected)
-    except (ImportError, OSError, UnicodeDecodeError, ValueError, KeyError, ET.ParseError, subprocess.SubprocessError):
+    except Exception as exc:
+        print(f"::warning::Databricks runtime narrowing failed; using all active runtimes: {exc}", file=sys.stderr)
         return None
 
 
@@ -419,15 +424,22 @@ def select(repo, base, head, merge, title):
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             run, reason = True, "changed-paths-unavailable"
         else:
-            paths = diff.rstrip(b"\0").split(b"\0") if diff else []
-            patterns, exclusive, ignored, delta_only, single_runtime = _load_cluster_rules(git, base)
-            non_ignored = _non_ignored_paths(paths, ignored)
-            match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
-            run = any(path in exclusive or match.search(path) for path in non_ignored)
-            reason = "databricks-path" if run else "no-databricks-impact"
-            if run:
-                modes = _select_modes(git, base, merge, non_ignored, delta_only)
-                runtimes = _select_runtimes(git, base, merge, non_ignored, single_runtime)
+            try:
+                paths = diff.rstrip(b"\0").split(b"\0") if diff else []
+                patterns, exclusive, ignored, delta_only, single_runtime = _load_cluster_rules(git, base)
+                non_ignored = _non_ignored_paths(paths, ignored)
+                match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
+                run = any(path in exclusive or match.search(path) for path in non_ignored)
+                reason = "databricks-path" if run else "no-databricks-impact"
+                if run:
+                    modes = _select_modes(git, base, merge, non_ignored, delta_only)
+                    runtimes = _select_runtimes(git, base, merge, non_ignored, single_runtime)
+            except Exception as exc:
+                print(
+                    f"::warning::Databricks impact selection failed; running full default CI_PART1/CI_PART2 across all runtimes: {exc}",
+                    file=sys.stderr,
+                )
+                run, reason, modes, runtimes = True, "impact-fallback", list(DEFAULT_MODES), None
 
     return {
         "run": run,

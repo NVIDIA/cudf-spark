@@ -832,6 +832,30 @@ def test_impact_zero():
         plan = db_select(self.root, old_db_base, delta_head, delta_merge, "Fix Delta")
         self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["CI_PART1", "CI_PART2"], None))
 
+    def test_impact_config_or_detector_failure_downgrades_to_defaults(self):
+        # Corrupt impact-rules.json on base -> standalone downgrades to full UT + full IT (never fails CI).
+        corrupt_base = self.commit_from(self.base, {select_impact.RULES_PATH: "{not valid json"})
+        corrupt_edit = self.commit_from(corrupt_base, {self.python: self.cases + "\n# edit\n"})
+        self.assertEqual(self.plan(corrupt_base, corrupt_edit), self.full)
+
+        # Unexpected detector crash inside select_impact -> groups.py downgrades to full default 8 lanes.
+        repo = source.HERE.parents[2]
+        full_groups = gpu_matrix(repo, ["unit", "integration"])["include"]
+        with patch.object(select_impact, "select_impact", side_effect=RuntimeError("boom")):
+            downgraded = gpu_matrix(repo, ["unit", "integration"], self.base, corrupt_edit)["include"]
+        self.assertEqual(downgraded, full_groups)
+
+        # Corrupt base paths.json -> Databricks select downgrades to full default CI_PART1 + CI_PART2 on all runtimes.
+        db_select = runpy.run_path(str(source.HERE / "select-impact.py"))["select"]
+        bad_db_base = self.commit_from(self.base, {select_impact.DB_RULES_PATH: "{broken json"})
+        doc_head = self.commit_from(bad_db_base, {"README.md": "doc\n"})
+        doc_merge = self.make_merge(bad_db_base, doc_head)
+        plan = db_select(self.root, bad_db_base, doc_head, doc_merge, "Doc edit")
+        self.assertEqual(
+            (plan["run"], plan["reason"], plan["modes"], plan["runtimes"]),
+            (True, "impact-fallback", ["CI_PART1", "CI_PART2"], None),
+        )
+
 
 class SourceTest(unittest.TestCase):
     minimum_release = "90.12"

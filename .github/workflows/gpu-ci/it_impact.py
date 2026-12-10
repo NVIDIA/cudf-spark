@@ -940,7 +940,7 @@ def affected_cases(root, base, merge, paths, decorators, *, special_phases=None)
                 return {}
             _record_result(selected, payload if kind == "shard" else file_shard,
                            None if kind == "shard" else payload)
-    except (OSError, subprocess.CalledProcessError, SyntaxError, UnicodeError, ValueError, RecursionError):
+    except Exception:
         return {}
 
     if selected.get(1) is None and 1 in selected and selected.get(2) is None and 2 in selected:

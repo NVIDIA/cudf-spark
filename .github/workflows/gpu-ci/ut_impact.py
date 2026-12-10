@@ -333,7 +333,7 @@ def affected_suites(root, base, merge, paths, bases, *, ut_rules=None):
             if refs.returncode != 1:  # A reference or a failed lookup keeps full coverage.
                 return []
             suites.append(f"{package}.{name}")
-    except (OSError, UnicodeError, ValueError, TypeError, subprocess.CalledProcessError):
+    except Exception:
         return []
     return sorted(set(suites))
 
@@ -485,5 +485,5 @@ def affected_ut_shims(root, base, merge, paths, configured_shims, *, ut_rules=No
             selected.update(matched)
 
         return sorted(selected) if selected else None
-    except (ImportError, OSError, UnicodeError, ValueError, KeyError, TypeError, ET.ParseError, subprocess.CalledProcessError):
+    except Exception:
         return None
