@@ -1331,6 +1331,8 @@ def maps_without_neg_zero_keys_before_spark_400(map_gens, nan_too_before_spark_4
 
     def fixup(gen):
         key_gen = gen._key_gen
+        if type(key_gen) not in (FloatGen, DoubleGen):
+            return gen
         cases = [c for c in key_gen.list_of_special_cases if keep(c)]
         if type(key_gen) is FloatGen:
             key_gen = FloatGen(nullable=False, no_nans=key_gen._no_nans or drop_nan,
@@ -1338,8 +1340,6 @@ def maps_without_neg_zero_keys_before_spark_400(map_gens, nan_too_before_spark_4
         elif type(key_gen) is DoubleGen:
             key_gen = DoubleGen(key_gen._min_exp, key_gen._max_exp, key_gen._no_nans or drop_nan,
                                 False, cases)
-        else:
-            return gen
         return MapGen(key_gen, gen._value_gen, gen._min_length, gen._max_length, gen.nullable,
                       gen.list_of_special_cases)
     return [fixup(gen) for gen in map_gens] if drop_neg_zero or drop_nan else list(map_gens)

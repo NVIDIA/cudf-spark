@@ -294,15 +294,15 @@ _FROM_JSON_MAP_RAW_STRING_REASON = (
     "normalizes it; exposed once assert_equal compared dicts, "
     "https://github.com/NVIDIA/cudf-spark/issues/15240")
 
-# All users read fixed input files, so under UTC they fail on every run and are strict, which makes
-# them show up as XPASS(strict) as soon as #15240 is fixed. Outside UTC JsonToStructs falls back to
-# the CPU (see non_utc_allow), both sides use Spark's parser and match, so they are not strict there.
+# The remaining users are nested object/array values that the cudf-spark-jni snapshot used by CI does
+# not handle yet (fixed by NVIDIA/cudf-spark-jni#4950). Not strict, so that CI does not break with
+# XPASS(strict) when a snapshot containing that fix is published; the markers can be removed after
+# that (#15532).
 _FROM_JSON_MAP_RAW_STRING_XFAIL = pytest.mark.xfail(
-    reason=_FROM_JSON_MAP_RAW_STRING_REASON, strict=not is_not_utc())
+    reason=_FROM_JSON_MAP_RAW_STRING_REASON, strict=False)
 
 
 @allow_non_gpu(TEXT_INPUT_EXEC, *non_utc_allow) # https://github.com/NVIDIA/spark-rapids/issues/10453
-@_FROM_JSON_MAP_RAW_STRING_XFAIL
 def test_from_json_allow_numeric_leading_zeros_on_map(std_input_path):
     schema = WITH_NUMERIC_LEAD_ZEROS_MAP_SCHEMA
     assert_gpu_and_cpu_are_equal_collect(
@@ -403,7 +403,6 @@ def test_from_json_allow_nonnumeric_numbers_on(std_input_path):
         conf =_enable_json_to_structs_conf)
 
 @allow_non_gpu(TEXT_INPUT_EXEC, *non_utc_allow) # https://github.com/NVIDIA/spark-rapids/issues/10453
-@_FROM_JSON_MAP_RAW_STRING_XFAIL
 def test_from_json_allow_nonnumeric_numbers_on_map(std_input_path):
     schema = WITH_NONNUMERIC_NUMBERS_MAP_SCHEMA
     assert_gpu_and_cpu_are_equal_collect(
@@ -448,7 +447,6 @@ def test_from_json_allow_backslash_escape_any_off(std_input_path):
 
 # Off is the default for from_json so it really needs to work
 @allow_non_gpu(TEXT_INPUT_EXEC, *non_utc_allow) # https://github.com/NVIDIA/spark-rapids/issues/10453
-@_FROM_JSON_MAP_RAW_STRING_XFAIL
 def test_from_json_allow_backslash_escape_any_off_map(std_input_path):
     schema = WITH_BS_ESC_MAP_SCHEMA
     assert_gpu_and_cpu_are_equal_collect(
@@ -737,11 +735,14 @@ COMMON_SCAN_TEST_FILES = COMMON_TEST_FILES + [
 
 
 # These inputs are fixed files, so which ones match the CPU is deterministic. Only the inputs that
-# differ are expected to fail (strictly), so the passing ones stay guarded.
+# still differ are expected to fail, so the passing ones stay guarded.
 _FROM_JSON_MAP_STRING_STRING_PASSING = {
+    "int_formatted.json", "float_formatted.json", "sci_formatted.json",
     "int_formatted_strings.json", "float_formatted_strings.json", "sci_formatted_strings.json",
-    "decimal_locale_formatted_strings.json", "bad_whitespace.json",
-    "timestamp_formatted_strings.json", "timestamp_tz_formatted_strings.json"}
+    "decimal_locale_formatted_strings.json", "single_quoted_strings.json",
+    "boolean_formatted.json", "bad_whitespace.json", "escaped_strings.json",
+    "repeated_columns.json", "timestamp_formatted_strings.json",
+    "timestamp_tz_formatted_strings.json"}
 
 _FROM_JSON_MAP_STRING_STRING_FILES = [
     "int_formatted.json",
