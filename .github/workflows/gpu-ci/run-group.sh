@@ -152,7 +152,7 @@ jq -er '
     then [.shim, ."unit-group", (.locale // "")] | @tsv
     else error("Invalid shim entry") end' <<< "${SHIMS:?}" > "$scratch/shims"
 [[ -s "$scratch/shims" ]]
-while IFS=$'\t' read -r SPARK_SHIM unit_group unit_locale; do
+while IFS=$'\t' read -r -u 3 SPARK_SHIM unit_group unit_locale; do
   case "$unit_group" in
     ut2) UNIT_TEST_MODE=package ;;
     ut1|scala213) UNIT_TEST_MODE=filecache ;;
@@ -180,4 +180,4 @@ while IFS=$'\t' read -r SPARK_SHIM unit_group unit_locale; do
     if ((status)); then exit "$status"; fi
     exit "$evidence"
   fi
-done < "$scratch/shims"
+done 3< "$scratch/shims"

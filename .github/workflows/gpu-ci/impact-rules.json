@@ -34,8 +34,8 @@
     "integration_tests/src/test/scala/**": "unit",
     "integration_tests/src/test/spark*/**": "unit",
     "integration_tests/src/main/python/**": "integration",
-    "sql-plugin/src/main/spark*db*/**/*.scala": "databricks_only",
-    "sql-plugin/src/main/spark*db*/**/*.java": "databricks_only",
+    "sql-plugin/src/main/spark*db*/**/*.scala": "databricks_shim",
+    "sql-plugin/src/main/spark*db*/**/*.java": "databricks_shim",
     "delta-lake/delta-spark*db*/**": "databricks_only",
     "scala2.13/delta-lake/delta-spark*db*/**": "databricks_only",
     "delta-lake/common/src/main/databricks/**": "databricks_only",
@@ -55,10 +55,6 @@
       }
     }
   },
-  "databricks_shim_globs": [
-    "sql-plugin/src/main/spark*db*/**/*.scala",
-    "sql-plugin/src/main/spark*db*/**/*.java"
-  ],
   "ut_rules": {
     "full_only_suites": [
       "FileCacheIntegrationSuite",
@@ -71,6 +67,10 @@
     "versioned_path_prefixes": [
       "tests/src/test/",
       "integration_tests/src/test/"
+    ],
+    "scala_suite_mixins": [
+      "RapidsTestsTrait",
+      "RapidsSQLTestsTrait"
     ]
   },
   "it_special_phases": {
@@ -126,23 +126,10 @@
     "iceberg_fast_test",
     "ignore_order",
     "incompat",
-    "pytest.mark.allow_non_gpu",
-    "pytest.mark.allow_non_gpu_conditional",
-    "pytest.mark.allow_non_gpu_databricks",
-    "pytest.mark.allow_non_gpu_delta_write_if",
-    "pytest.mark.approximate_float",
-    "pytest.mark.datagen_overrides",
-    "pytest.mark.delta_lake",
-    "pytest.mark.disable_ansi_mode",
-    "pytest.mark.iceberg",
-    "pytest.mark.iceberg_fast_test",
-    "pytest.mark.ignore_order",
-    "pytest.mark.incompat",
-    "pytest.mark.parametrize",
-    "pytest.mark.premerge_ci_1",
-    "pytest.mark.skipif",
-    "pytest.mark.validate_execs_in_gpu_plan",
-    "pytest.mark.xfail",
-    "validate_execs_in_gpu_plan"
+    "parametrize",
+    "premerge_ci_1",
+    "skipif",
+    "validate_execs_in_gpu_plan",
+    "xfail"
   ]
 }

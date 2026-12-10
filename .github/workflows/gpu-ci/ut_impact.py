@@ -10,27 +10,48 @@ Examples (paths relative to tests/src/test/scala/com/nvidia/spark/rapids/):
   OrcScanSuite.scala and the root pom.xml -> [] (full workload, not a skip)
 """
 
-from functools import lru_cache
-import io
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
+
+from impact_common import (
+    load_pom_graph,
+    load_shimpler_modules,
+    parse_shim_selectors,
+    read_git_blob,
+    validate_ut_rules,
+)
 
 
 SUITE_PATH = re.compile(r"tests/src/test/scala/((?:[a-zA-Z_]\w*/)+)([A-Z]\w*Suite)\.scala", re.ASCII)
-SUITE_NAME = re.compile(r"[A-Za-z_]\w*", re.ASCII)
+VERSIONED_SUITE_PATH = re.compile(
+    r"tests/src/test/(?:scala|scala-(?:2\.12|2\.13)|spark[0-9]{3}[a-z0-9]*/scala(?:-(?:2\.12|2\.13))?)/"
+    r"((?:[a-zA-Z_]\w*/)+)([A-Z]\w*Suite)\.scala",
+    re.ASCII,
+)
+RAPIDS_TEST_SETTINGS_PATH = re.compile(
+    r"tests/src/test/spark[0-9]{3}[a-z0-9]*/scala/org/apache/spark/sql/rapids/utils/RapidsTestSettings\.scala",
+    re.ASCII,
+)
 SCALA_VERSION_SUFFIX = re.compile(r"scala-(2\.12|2\.13)/.+", re.ASCII)
 SHIM_SOURCE_SUFFIX = re.compile(
     r"(spark[0-9]{3}[a-z0-9]*)/(java|scala(?:-(2\.12|2\.13))?)/(.+\.(?:scala|java))",
     re.ASCII,
 )
-UT_RULE_KEYS = frozenset({"full_only_suites", "shim_dependencies", "versioned_path_prefixes"})
 POM_FOR_SCALA = {"2.12": "pom.xml", "2.13": "scala2.13/pom.xml"}
 LOCAL_RULES_PATH = Path(__file__).resolve().with_name("impact-rules.json")
-TRUSTED_BUILD_DIR = Path(__file__).resolve().parents[3] / "build"
+SUITES_CATALOG_PATH = ".github/gpu-ci-suites.json"
+RAPIDS_SUITES_PACKAGE = "org.apache.spark.sql.rapids.suites"
+RAPIDS_SETTINGS_EXCLUDE = ":(exclude)tests/src/test/*/scala/org/apache/spark/sql/rapids/utils/RapidsTestSettings.scala"
+
+_CODE_TOK = re.compile(r'//[^\n]*|/\*|"""|"|\'(?:\\.|[^\'\\\n])\'|`[^`\n]*`|`|[{}]')
+_COMMENT_TOK = re.compile(r"/\*|\*/|\n")
+_TRIPLE_TOK = re.compile(r'"""+|\$\$|\$\{|\n')
+_STR_TOK = re.compile(r'\\.|"|\$\$|\$\{|\n')
+_RAW_STR_TOK = re.compile(r'"|\$\$|\$\{|\n')
+_FORBIDDEN_SETTINGS_KW = re.compile(r"\b(?:val|var|def|class|object|trait|override|if|for|while|match)\b")
 
 
 def _resolve_ut_rules(ut_rules):
@@ -40,209 +61,105 @@ def _resolve_ut_rules(ut_rules):
         if not isinstance(data, dict) or "ut_rules" not in data:
             raise ValueError("Missing ut_rules in local impact-rules.json")
         ut_rules = data["ut_rules"]
-    if not isinstance(ut_rules, dict) or not ut_rules.keys() <= UT_RULE_KEYS:
-        raise ValueError("Invalid ut_rules structure")
-
-    raw_suites = ut_rules.get("full_only_suites", ())
-    if (not isinstance(raw_suites, (list, tuple, set, frozenset))
-            or not all(isinstance(s, str) and SUITE_NAME.fullmatch(s) for s in raw_suites)):
-        raise ValueError("full_only_suites must be a list of literal suite names")
-    full_only_suites = frozenset(raw_suites)
-
-    raw_deps = ut_rules.get("shim_dependencies", {})
-    if not isinstance(raw_deps, dict):
-        raise ValueError("shim_dependencies must be a mapping")
-    shim_dependencies = {}
-    for target, pairs in raw_deps.items():
-        if not isinstance(target, str) or not target or not isinstance(pairs, (list, tuple)):
-            raise ValueError(f"Invalid shim_dependencies entry for {target!r}")
-        normalized = []
-        for pair in pairs:
-            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
-                    or not all(isinstance(v, str) and v for v in pair)):
-                raise ValueError(f"Invalid shim_dependencies target pair for {target!r}")
-            normalized.append((pair[0], pair[1]))
-        shim_dependencies[target] = tuple(normalized)
-
-    raw_prefixes = ut_rules.get("versioned_path_prefixes", ())
-    if not isinstance(raw_prefixes, (list, tuple)):
-        raise ValueError("versioned_path_prefixes must be a list of path prefixes")
-    prefixes = []
-    for prefix in raw_prefixes:
-        if (not isinstance(prefix, str) or not prefix or not prefix.endswith("/")
-                or prefix.startswith("/") or ".." in prefix.split("/")
-                or not all(re.fullmatch(r"[A-Za-z0-9_.-]+", seg, re.ASCII) for seg in prefix.rstrip("/").split("/"))):
-            raise ValueError(f"Invalid versioned_path_prefixes entry: {prefix!r}")
-        prefixes.append(prefix)
-    versioned_path_prefixes = tuple(sorted(set(prefixes), key=len, reverse=True))
-    return full_only_suites, shim_dependencies, versioned_path_prefixes
-
-
-@lru_cache(maxsize=1)
-def _shimpler_modules():
-    """Import shim source graph/resolver helpers from this trusted checkout, never the candidate."""
-    build_dir = str(TRUSTED_BUILD_DIR)
-    if build_dir not in sys.path:
-        sys.path.insert(0, build_dir)
-    import shimpler_source_graph
-    import shimpler_source_resolver
-    import shimpler_source_selectors
-    import shimpler_source_targets
-    return (
-        shimpler_source_graph,
-        shimpler_source_resolver,
-        shimpler_source_selectors,
-        shimpler_source_targets,
-    )
+    validated = validate_ut_rules(ut_rules)
+    full_only_suites = frozenset(validated["full_only_suites"])
+    shim_dependencies = {
+        target: tuple((pair[0], pair[1]) for pair in pairs)
+        for target, pairs in validated["shim_dependencies"].items()
+    }
+    versioned_path_prefixes = tuple(sorted(set(validated["versioned_path_prefixes"]), key=len, reverse=True))
+    scala_suite_mixins = frozenset(validated.get("scala_suite_mixins", ()))
+    return full_only_suites, shim_dependencies, versioned_path_prefixes, scala_suite_mixins
 
 
 def _scan_scala_structure(source):
     """Strip Scala comments/strings and return (top_level_code, all_code), or None if malformed."""
     if r"\u" in source:
         return None
-    n = len(source)
-    i = 0
-    # Stack entries: ("code", depth) | ("interp", depth) | ("str", triple, interp, raw)
-    stack = [("code", 0)]
-    top_chars = []
-    all_chars = []
+    n, i, stack, top, all_c = len(source), 0, [("code", 0)], [], []
 
-    def emit(ch):
-        all_chars.append(ch)
-        if len(stack) == 1 and stack[0] == ("code", 0):
-            top_chars.append(ch)
-        elif ch == "\n":
-            top_chars.append("\n")
-
-    def prev_ident(pos):
-        j = pos
-        while j > 0 and (source[j - 1].isalnum() or source[j - 1] == "_"):
-            j -= 1
-        return source[j:pos]
+    def emit(text):
+        all_c.append(text)
+        if stack == [("code", 0)]:
+            top.append(text)
+        elif "\n" in text:
+            top.append("\n" * text.count("\n"))
 
     while i < n:
         kind = stack[-1][0]
         if kind in ("code", "interp"):
-            ch = source[i]
-            if ch == "/" and i + 1 < n and source[i + 1] == "/":
-                i += 2
-                while i < n and source[i] != "\n":
-                    i += 1
+            m = _CODE_TOK.search(source, i)
+            if not m:
+                emit(source[i:])
+                break
+            if m.start() > i:
+                emit(source[i:m.start()])
+            tok, i = m.group(0), m.end()
+            if tok.startswith("//") or tok.startswith("'"):
                 emit(" ")
-                continue
-            if ch == "/" and i + 1 < n and source[i + 1] == "*":
-                i += 2
+            elif tok == "/*":
                 cdepth = 1
-                while i < n and cdepth > 0:
-                    if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                while cdepth > 0:
+                    cm = _COMMENT_TOK.search(source, i)
+                    if not cm:
+                        return None
+                    i = cm.end()
+                    if cm.group(0) == "/*":
                         cdepth += 1
-                        i += 2
-                    elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    elif cm.group(0) == "*/":
                         cdepth -= 1
-                        i += 2
                     else:
-                        if source[i] == "\n":
-                            emit("\n")
-                        i += 1
-                if cdepth != 0:
-                    return None
+                        emit("\n")
                 emit(" ")
-                continue
-            if ch == '"':
-                ident = prev_ident(i)
+            elif tok in ('"""', '"'):
+                j = m.start()
+                while j > 0 and (source[j - 1].isalnum() or source[j - 1] == "_"):
+                    j -= 1
+                ident = source[j:m.start()]
                 interp = bool(ident) and (ident[0].isalpha() or ident[0] == "_")
-                is_raw = ident == "raw"
-                if source[i:i + 3] == '"""':
-                    stack.append(("str", True, interp, is_raw))
-                    i += 3
-                else:
-                    stack.append(("str", False, interp, is_raw))
-                    i += 1
+                stack.append(("str", tok == '"""', interp, ident == "raw"))
                 emit(" ")
-                continue
-            if ch == "'":
-                if i + 3 < n and source[i + 1] == "\\" and source[i + 3] == "'":
-                    i += 4
-                    emit(" ")
-                    continue
-                if i + 2 < n and source[i + 1] not in ("'", "\\", "\n") and source[i + 2] == "'":
-                    i += 3
-                    emit(" ")
-                    continue
-                emit(ch)
-                i += 1
-                continue
-            if ch == "`":
-                j = i + 1
-                while j < n and source[j] not in ("`", "\n"):
-                    j += 1
-                if j >= n or source[j] != "`":
-                    return None
-                for c in "__id__":
-                    emit(c)
-                i = j + 1
-                continue
-            if ch == "{":
+            elif tok == "`":
+                return None
+            elif tok.startswith("`"):
+                emit("__id__")
+            elif tok == "{":
                 emit("{")
                 stack[-1] = (kind, stack[-1][1] + 1)
-                i += 1
-                continue
-            if ch == "}":
+            elif tok == "}":
                 depth = stack[-1][1]
                 if kind == "interp" and depth == 0:
                     stack.pop()
                     emit(" ")
-                    i += 1
-                    continue
-                if depth == 0:
+                elif depth == 0:
                     return None
-                stack[-1] = (kind, depth - 1)
-                emit("}")
-                i += 1
-                continue
-            emit(ch)
-            i += 1
+                else:
+                    stack[-1] = (kind, depth - 1)
+                    emit("}")
         else:
             _, triple, interp, is_raw = stack[-1]
-            ch = source[i]
-            if interp and ch == "$":
-                if i + 1 < n and source[i + 1] == "$":
-                    i += 2
-                    continue
-                if i + 1 < n and source[i + 1] == "{":
-                    stack.append(("interp", 0))
-                    i += 2
-                    continue
-            if triple:
-                if source[i:i + 3] == '"""':
-                    i += 3
-                    while i < n and source[i] == '"':
-                        i += 1
-                    stack.pop()
-                    continue
-                if ch == "\n":
-                    emit("\n")
-                i += 1
-            else:
-                if ch == "\n":
+            pat = _TRIPLE_TOK if triple else (_RAW_STR_TOK if is_raw else _STR_TOK)
+            m = pat.search(source, i)
+            if not m:
+                return None
+            tok, i = m.group(0), m.end()
+            if tok == "\n":
+                if not triple:
                     return None
-                if not is_raw and ch == "\\":
-                    if i + 1 >= n:
-                        return None
-                    i += 2
-                    continue
-                if ch == '"':
-                    stack.pop()
-                    i += 1
-                    continue
-                i += 1
-    if stack != [("code", 0)]:
-        return None
-    return "".join(top_chars), "".join(all_chars)
+                emit("\n")
+            elif interp and tok == "$$":
+                continue
+            elif interp and tok == "${":
+                stack.append(("interp", 0))
+            elif triple and tok.startswith('"""'):
+                stack.pop()
+            elif not triple and tok == '"':
+                stack.pop()
+    return ("".join(top), "".join(all_c)) if stack == [("code", 0)] else None
 
 
-def suite_header(source, package, name, bases):
-    """Return the header of a single targetable ScalaTest suite, or None for an unrecognized file shape."""
+def _suite_header_info(source, package, name, bases, mixins=()):
+    """Return (normalized_header, matched_by_mixin) for a single targetable ScalaTest suite, or None."""
     scanned = _scan_scala_structure(source)
     if scanned is None:
         return None
@@ -259,21 +176,100 @@ def suite_header(source, package, name, bases):
         return None
     declaration = re.search(
         rf"^[ \t]*(?:final[ \t]+)?class[ \t]+{re.escape(name)}\s+extends\s+([A-Za-z_]\w*)"
-        r"(?:\s+with\s+[A-Za-z_]\w*)*\s*\{",
+        r"((?:\s+with\s+[A-Za-z_]\w*)*)\s*(\{)?",
         top_code,
         re.MULTILINE,
     )
-    if (not declaration
-            or declaration[1] not in bases
-            or not re.fullmatch(r"\s*\}\s*", top_code[declaration.end():])
-            or not re.search(r"^\s+test\w*\(", all_code, re.MULTILINE)):
+    if not declaration:
         return None
-    return f"package {package}\n" + " ".join(declaration.group(0).split())
+    with_traits = re.findall(r"\bwith\s+([A-Za-z_]\w*)", declaration[2])
+    by_base = declaration[1] in bases
+    by_mixin = bool(mixins and any(trait in mixins for trait in with_traits))
+    if not (by_base or by_mixin):
+        return None
+    has_brace = bool(declaration[3])
+    tail = top_code[declaration.end():]
+    if has_brace:
+        if not re.fullmatch(r"\s*\}\s*", tail):
+            return None
+    elif not by_mixin or not re.fullmatch(r"\s*", tail):
+        return None
+    if not by_mixin and not re.search(r"^\s+test\w*\(", all_code, re.MULTILINE):
+        return None
+    return f"package {package}\n" + " ".join(declaration.group(0).split()), by_mixin
+
+
+def suite_header(source, package, name, bases, *, mixins=()):
+    """Return the header of a single targetable ScalaTest suite, or None for an unrecognized file shape."""
+    info = _suite_header_info(source, package, name, bases, mixins=mixins)
+    return None if info is None else info[0]
+
+
+def _parse_rapids_test_settings(source):
+    """Split RapidsTestSettings into (outside_lines, {suite_name: block_lines}), or None if unrecognized."""
+    scanned = _scan_scala_structure(source)
+    if scanned is None:
+        return None
+    top_code, all_code = scanned
+    if (re.findall(r"\b(?:package|class|object|trait)\b", top_code) != ["package", "class"]
+            or not re.search(r"^[ \t]*package org\.apache\.spark\.sql\.rapids\.utils[ \t]*$", top_code, re.MULTILINE)
+            or not re.search(r"^[ \t]*import org\.apache\.spark\.sql\.rapids\.suites\._[ \t]*$", top_code, re.MULTILINE)
+            or len(re.findall(r"\._(?:\s|$)", top_code)) != 1
+            or "@" in top_code):
+        return None
+    decl = re.search(r"^[ \t]*class[ \t]+RapidsTestSettings\s+extends\s+BackendTestSettings\s*\{", top_code, re.MULTILINE)
+    if not decl or not re.fullmatch(r"\s*\}\s*", top_code[decl.end():]):
+        return None
+
+    raw_lines = source.split("\n")
+    code_lines = all_code.split("\n")
+    if len(raw_lines) != len(code_lines):
+        return None
+    open_idx = top_code[:decl.end()].count("\n")
+    close_idx = len(code_lines) - 1
+    while close_idx > open_idx and not code_lines[close_idx].strip():
+        close_idx -= 1
+    if close_idx <= open_idx or code_lines[close_idx].strip() != "}":
+        return None
+
+    outside = [line.strip() for line in code_lines[:open_idx + 1] if line.strip()]
+    entries = {}
+    current = None
+    paren_depth = 0
+    for raw_line, code_line in zip(raw_lines[open_idx + 1:close_idx], code_lines[open_idx + 1:close_idx]):
+        code_stripped = code_line.strip()
+        if not code_stripped:
+            continue
+        if current is not None:
+            if paren_depth > 0 or code_stripped.startswith("."):
+                if _FORBIDDEN_SETTINGS_KW.search(code_stripped):
+                    return None
+                entries[current].append(raw_line.strip())
+                paren_depth += code_stripped.count("(") - code_stripped.count(")")
+                if paren_depth < 0:
+                    return None
+                continue
+            current = None
+        enable = re.match(r"^enableSuite\[([A-Z]\w*Suite)\](.*)$", code_stripped)
+        if enable:
+            name, rest = enable[1], enable[2]
+            if name in entries or _FORBIDDEN_SETTINGS_KW.search(rest):
+                return None
+            entries[name] = [raw_line.strip()]
+            paren_depth = rest.count("(") - rest.count(")")
+            if paren_depth < 0:
+                return None
+            current = name
+        else:
+            outside.append(raw_line.strip())
+    if paren_depth != 0:
+        return None
+    return tuple(outside), {name: tuple(lines) for name, lines in entries.items()}
 
 
 def _ls_tree_entry(root, rev, path):
     """Return (mode, blob_oid) for a path at rev, or None if absent."""
-    raw = subprocess.check_output(["git", "ls-tree", "-z", rev, "--", path], cwd=root)
+    raw = subprocess.check_output(["git", "--no-replace-objects", "ls-tree", "-z", rev, "--", path], cwd=root)
     if not raw:
         return None
     entries = raw.rstrip(b"\0").split(b"\0")
@@ -288,67 +284,25 @@ def _ls_tree_entry(root, rev, path):
     return mode, oid
 
 
-def affected_suites(root, base, merge, paths, bases, *, ut_rules=None):
-    """Return sorted leaf suite FQCNs. An empty list means run the full plan, never skip."""
-    def git(*args):
-        """Read UTF-8 Git output for the suite comparison."""
-        return subprocess.check_output(["git", *args], cwd=root).decode("utf-8")
-
-    if not paths:
+def _default_configured_shims(root):
+    """Read configured standalone (scala, shim) pairs from root's suite catalog if available."""
+    catalog_path = Path(root) / SUITES_CATALOG_PATH
+    if not catalog_path.is_file():
         return []
-    suites = []
-    try:
-        full_only_suites, _, _ = _resolve_ut_rules(ut_rules)
-        for rev in (base, merge):
-            subprocess.check_output(
-                ["git", "rev-parse", "--verify", "-q", f"{rev}^{{commit}}"],
-                cwd=root,
-                stderr=subprocess.DEVNULL,
-            )
-        for path in paths:
-            match = SUITE_PATH.fullmatch(path)
-            if not match:
-                return []
-            package, name = match[1][:-1].replace("/", "."), match[2]
-            if name in full_only_suites:
-                return []
-            merge_entry = _ls_tree_entry(root, merge, path)
-            if merge_entry is None or merge_entry[0] != "100644":
-                return []  # Deletions or non-regular files keep full UT coverage.
-            new = suite_header(git("show", f"{merge}:{path}"), package, name, bases)
-            if new is None:
-                return []
-            base_entry = _ls_tree_entry(root, base, path)
-            if base_entry is not None:
-                if base_entry[0] != "100644":
-                    return []
-                old = suite_header(git("show", f"{base}:{path}"), package, name, bases)
-                if old is None or old != new:
-                    return []
-            # Include runtime scripts/config: e.g. filecache-enabled and locale-specific invocations.
-            # This module's examples and human-readable docs are not suite consumers.
-            refs = subprocess.run(["git", "grep", "-q", "-I", "-F", "-w", "-e", name, base, merge, "--",
-                                   f":(exclude){path}", ":(exclude).github/workflows/gpu-ci/ut_impact.py",
-                                   ":(exclude)*.md", ":(exclude)*.rst", ":(exclude)*.adoc"], cwd=root)
-            if refs.returncode != 1:  # A reference or a failed lookup keeps full coverage.
-                return []
-            suites.append(f"{package}.{name}")
-    except Exception:
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    unit = catalog.get("suites", {}).get("unit")
+    if not isinstance(unit, dict) or not isinstance(unit.get("groups"), list):
         return []
-    return sorted(set(suites))
+    return [(row["scala"], entry["shim"]) for row in unit["groups"] for entry in row.get("shims", [])]
 
 
-def _load_pom_graphs(root, rev, needed_scalas, graph_mod):
-    """Load shim source graphs from pom.xml / scala2.13/pom.xml at rev."""
+def _load_pom_graphs(root, rev, needed_scalas, graph_mod, pom_cache):
+    """Load shim source graphs from pom.xml / scala2.13/pom.xml at rev using blob-OID caching."""
     graphs = {}
     for scala, pom_rel in POM_FOR_SCALA.items():
-        entry = _ls_tree_entry(root, rev, pom_rel)
-        if entry is None:
-            if scala in needed_scalas:
-                raise ValueError(f"Missing {pom_rel} at {rev}")
-            continue
-        raw = subprocess.check_output(["git", "show", f"{rev}:{pom_rel}"], cwd=root)
-        graphs[scala] = graph_mod.load_source_graph(io.BytesIO(raw))
+        graph = load_pom_graph(root, rev, pom_rel, cache=pom_cache, optional=scala not in needed_scalas)
+        if graph is not None:
+            graphs[scala] = graph
     if len(graphs) > 1:
         g212, g213 = graphs["2.12"], graphs["2.13"]
         for target in set(g212).intersection(g213):
@@ -357,32 +311,32 @@ def _load_pom_graphs(root, rev, needed_scalas, graph_mod):
     return graphs
 
 
-def _parse_git_variant(root, rev, physical, logical, valid_targets, resolver_mod, selectors_mod, targets_mod):
-    """Parse one annotated shim variant directly from a Git blob."""
-    contents = subprocess.check_output(["git", "show", f"{rev}:{physical}"], cwd=root).decode("utf-8")
-    match = resolver_mod.SHIM_COMMENT.search(contents)
-    if match is None:
-        raise ValueError(f"Unannotated shim source: {physical}")
-    if contents.count("spark-rapids-shim-json-lines") != 2:
-        raise ValueError(f"Malformed shim selector block in {physical}")
-    lines = [line.strip() for line in match.group(1).splitlines() if line.strip()]
-    if not lines:
-        raise ValueError(f"Empty shim selector block in {physical}")
-    selectors = tuple(
-        selectors_mod.parse_selector_line(line, valid_targets, targets_mod.EXTERNAL_EXACT_TARGETS)
-        for line in lines
-    )
+def _parse_git_variant(root, rev, physical, blob_oid, logical, valid_targets,
+                       resolver_mod, selectors_mod, external_targets, variant_cache):
+    """Parse one annotated shim variant from a Git blob, caching by (blob_oid, logical)."""
+    cache_key = (blob_oid, logical, frozenset(valid_targets))
+    cached = variant_cache.get(cache_key)
+    if cached is not None:
+        return resolver_mod.SourceVariant(logical, physical, cached)
+    contents = read_git_blob(root, rev, physical).decode("utf-8")
+    selectors = parse_shim_selectors(contents, valid_targets, resolver_mod, selectors_mod, external_targets)
+    if selectors is None:
+        raise ValueError(f"Unannotated or invalid shim source: {physical}")
     if resolver_mod._has_versioned_path(logical) and any(s.kind != "exact" for s in selectors):
         raise ValueError(f"{physical}: versioned source paths require carryForward none")
     anchors = [min(selector.targets) for selector in selectors]
     if anchors != sorted(set(anchors)):
         raise ValueError(f"{physical}: shim selectors must be unique and sorted")
+    variant_cache[cache_key] = selectors
     return resolver_mod.SourceVariant(logical, physical, selectors)
 
 
 def _list_test_blobs(root, rev, prefix):
     """Return {repo_path: blob_oid} for regular files under a versioned test prefix at rev."""
-    raw = subprocess.check_output(["git", "ls-tree", "-r", "-z", rev, "--", prefix.rstrip("/")], cwd=root)
+    raw = subprocess.check_output(
+        ["git", "--no-replace-objects", "ls-tree", "-r", "-z", rev, "--", prefix.rstrip("/")],
+        cwd=root,
+    )
     blobs = {}
     if not raw:
         return blobs
@@ -394,96 +348,223 @@ def _list_test_blobs(root, rev, prefix):
     return blobs
 
 
+def _resolve_ut_shims_by_path(root, base, merge, paths, configured, shim_dependencies, versioned_path_prefixes):
+    """Return per-path (matched_shims, compiled_in_merge) pairs, or None if any path cannot be narrowed."""
+    if not versioned_path_prefixes:
+        return None
+    graph_mod, resolver_mod, selectors_mod, external_targets = load_shimpler_modules()
+    needed_scalas = {scala for scala, _ in configured}
+    pom_cache = {}
+    variant_cache = {}
+    graphs = {}
+    valid_targets = {}
+    for rev in (base, merge):
+        subprocess.check_output(
+            ["git", "--no-replace-objects", "rev-parse", "--verify", "-q", f"{rev}^{{commit}}"],
+            cwd=root,
+            stderr=subprocess.DEVNULL,
+        )
+        graphs[rev] = _load_pom_graphs(root, rev, needed_scalas, graph_mod, pom_cache)
+        valid_targets[rev] = set().union(*(g.keys() for g in graphs[rev].values()))
+
+    tree_cache = {}
+    per_path = []
+
+    for path in paths:
+        prefix = next((p for p in versioned_path_prefixes if path.startswith(p)), None)
+        if prefix is None:
+            return None
+        rest = path[len(prefix):]
+
+        scala_match = SCALA_VERSION_SUFFIX.fullmatch(rest)
+        if scala_match:
+            matched = {(s, v) for s, v in configured if s == scala_match[1]}
+            if not matched:
+                return None
+            compiled = set(matched) if _ls_tree_entry(root, merge, path) is not None else set()
+            per_path.append((matched, compiled))
+            continue
+
+        shim_match = SHIM_SOURCE_SUFFIX.fullmatch(rest)
+        if not shim_match:
+            return None
+
+        _owner, language, forced_scala, rel = shim_match.groups()
+        logical = f"src/test/{language}/{rel}"
+        sibling_re = re.compile(
+            rf"^{re.escape(prefix)}spark[0-9]{{3}}[a-z0-9]*/{re.escape(language)}/{re.escape(rel)}$",
+            re.ASCII,
+        )
+        variants = {}
+        blob_oids = {}
+        for rev in (base, merge):
+            key = (rev, prefix)
+            if key not in tree_cache:
+                tree_cache[key] = _list_test_blobs(root, rev, prefix)
+            prefix_blobs = tree_cache[key]
+            siblings = sorted(p for p in prefix_blobs if sibling_re.fullmatch(p))
+            blob_oids[rev] = {p: prefix_blobs[p] for p in siblings}
+            variants[rev] = [
+                _parse_git_variant(
+                    root, rev, phys, blob_oids[rev][phys], logical, valid_targets[rev],
+                    resolver_mod, selectors_mod, external_targets, variant_cache,
+                )
+                for phys in siblings
+            ]
+
+        scalas = (forced_scala,) if forced_scala else tuple(sorted(needed_scalas))
+        affected_targets = set()
+        compiled_in_merge = set()
+        for scala in scalas:
+            g_base = graphs[base].get(scala, {})
+            g_merge = graphs[merge].get(scala, {})
+            for target in set(g_base) | set(g_merge):
+                sel_base = (resolver_mod.resolve_sources(g_base, variants[base], target).get(logical)
+                            if target in g_base else None)
+                sel_merge = (resolver_mod.resolve_sources(g_merge, variants[merge], target).get(logical)
+                             if target in g_merge else None)
+                id_base = None if sel_base is None else (sel_base.physical_path, blob_oids[base][sel_base.physical_path])
+                id_merge = None if sel_merge is None else (sel_merge.physical_path, blob_oids[merge][sel_merge.physical_path])
+                if sel_merge is not None and sel_merge.physical_path == path:
+                    compiled_in_merge.add((scala, target))
+                if id_base != id_merge:
+                    affected_targets.add((scala, target))
+
+        matched = affected_targets & configured
+        if not matched:
+            return None  # Unrepresented shim or no-op fails safe to full UT.
+        for _scala, target in affected_targets:
+            for dep_pair in shim_dependencies.get(target, ()):
+                if dep_pair in configured:
+                    matched.add(dep_pair)
+        per_path.append((matched, compiled_in_merge & configured))
+
+    return per_path
+
+
+def affected_suites(root, base, merge, paths, bases, *, ut_rules=None, configured_shims=None):
+    """Return sorted leaf suite FQCNs. An empty list means run the full plan, never skip."""
+    if not paths:
+        return []
+    suites = []
+    try:
+        full_only_suites, shim_dependencies, versioned_path_prefixes, scala_suite_mixins = _resolve_ut_rules(ut_rules)
+        for rev in (base, merge):
+            subprocess.check_output(
+                ["git", "--no-replace-objects", "rev-parse", "--verify", "-q", f"{rev}^{{commit}}"],
+                cwd=root,
+                stderr=subprocess.DEVNULL,
+            )
+
+        has_versioned = any(not SUITE_PATH.fullmatch(path) for path in paths)
+        if has_versioned:
+            shims_input = configured_shims if configured_shims is not None else _default_configured_shims(root)
+            configured = {(str(s), str(v)) for s, v in shims_input}
+            if not configured:
+                return []
+            resolved = _resolve_ut_shims_by_path(
+                root, base, merge, paths, configured, shim_dependencies, versioned_path_prefixes,
+            )
+            if not resolved:
+                return []
+            # Uniform-shim guard: every path must target the exact same shim set and compile on every shim in it.
+            uniform_shims = resolved[0][0]
+            if any(matched != uniform_shims or not matched <= compiled for matched, compiled in resolved):
+                return []
+
+        for path in paths:
+            if RAPIDS_TEST_SETTINGS_PATH.fullmatch(path):
+                base_entry = _ls_tree_entry(root, base, path)
+                merge_entry = _ls_tree_entry(root, merge, path)
+                if (base_entry is None or base_entry[0] != "100644"
+                        or merge_entry is None or merge_entry[0] != "100644"):
+                    return []
+                old_settings = _parse_rapids_test_settings(read_git_blob(root, base, path).decode("utf-8"))
+                new_settings = _parse_rapids_test_settings(read_git_blob(root, merge, path).decode("utf-8"))
+                if (old_settings is None or new_settings is None
+                        or old_settings[0] != new_settings[0]
+                        or not old_settings[1].keys() <= new_settings[1].keys()):
+                    return []
+                changed_names = sorted(
+                    name for name, body in new_settings[1].items() if old_settings[1].get(name) != body
+                )
+                if not changed_names or any(name in full_only_suites for name in changed_names):
+                    return []
+                for name in changed_names:
+                    refs = subprocess.run(
+                        ["git", "grep", "-q", "-I", "-F", "-w", "-e", name, base, merge, "--",
+                         RAPIDS_SETTINGS_EXCLUDE,
+                         f":(exclude)tests/src/test/*/scala/org/apache/spark/sql/rapids/suites/{name}.scala",
+                         ":(exclude).github/workflows/gpu-ci/ut_impact.py",
+                         ":(exclude)*.md", ":(exclude)*.rst", ":(exclude)*.adoc"],
+                        cwd=root,
+                    )
+                    if refs.returncode != 1:
+                        return []
+                suites.extend(f"{RAPIDS_SUITES_PACKAGE}.{name}" for name in changed_names)
+                continue
+
+            match = VERSIONED_SUITE_PATH.fullmatch(path)
+            if not match:
+                return []
+            package, name = match[1][:-1].replace("/", "."), match[2]
+            if name in full_only_suites:
+                return []
+            merge_entry = _ls_tree_entry(root, merge, path)
+            if merge_entry is None or merge_entry[0] != "100644":
+                return []  # Deletions or non-regular files keep full UT coverage.
+            new_info = _suite_header_info(
+                read_git_blob(root, merge, path).decode("utf-8"),
+                package, name, bases, mixins=scala_suite_mixins,
+            )
+            if new_info is None:
+                return []
+            new_hdr, is_mixin = new_info
+            base_entry = _ls_tree_entry(root, base, path)
+            if base_entry is not None:
+                if base_entry[0] != "100644":
+                    return []
+                old_info = _suite_header_info(
+                    read_git_blob(root, base, path).decode("utf-8"),
+                    package, name, bases, mixins=scala_suite_mixins,
+                )
+                if old_info is None or old_info[0] != new_hdr:
+                    return []
+            # Include runtime scripts/config: e.g. filecache-enabled and locale-specific invocations.
+            # This module's examples and human-readable docs are not suite consumers.
+            excludes = [
+                f":(exclude){path}", ":(exclude).github/workflows/gpu-ci/ut_impact.py",
+                ":(exclude)*.md", ":(exclude)*.rst", ":(exclude)*.adoc",
+            ]
+            if is_mixin:
+                excludes.append(RAPIDS_SETTINGS_EXCLUDE)
+            refs = subprocess.run(
+                ["git", "grep", "-q", "-I", "-F", "-w", "-e", name, base, merge, "--", *excludes],
+                cwd=root,
+            )
+            if refs.returncode != 1:  # A reference or a failed lookup keeps full coverage.
+                return []
+            suites.append(f"{package}.{name}")
+    except Exception as exc:
+        print(f"::warning::ut_impact.affected_suites fallback to full UT: {exc}", file=sys.stderr)
+        return []
+    return sorted(set(suites))
+
+
 def affected_ut_shims(root, base, merge, paths, configured_shims, *, ut_rules=None):
     """Map versioned UT shim edits to exact (scala, shim) tuples from configured_shims, or None for full UT."""
     configured = {(str(scala), str(shim)) for scala, shim in configured_shims}
     if not paths or not configured:
         return None
     try:
-        _, shim_dependencies, versioned_path_prefixes = _resolve_ut_rules(ut_rules)
-        if not versioned_path_prefixes:
+        _, shim_dependencies, versioned_path_prefixes, _ = _resolve_ut_rules(ut_rules)
+        resolved = _resolve_ut_shims_by_path(
+            root, base, merge, paths, configured, shim_dependencies, versioned_path_prefixes,
+        )
+        if not resolved:
             return None
-        graph_mod, resolver_mod, selectors_mod, targets_mod = _shimpler_modules()
-        needed_scalas = {scala for scala, _ in configured}
-        graphs = {}
-        valid_targets = {}
-        for rev in (base, merge):
-            subprocess.check_output(
-                ["git", "rev-parse", "--verify", "-q", f"{rev}^{{commit}}"],
-                cwd=root,
-                stderr=subprocess.DEVNULL,
-            )
-            graphs[rev] = _load_pom_graphs(root, rev, needed_scalas, graph_mod)
-            valid_targets[rev] = set().union(*(g.keys() for g in graphs[rev].values()))
-
-        tree_cache = {}
-        selected = set()
-
-        for path in paths:
-            prefix = next((p for p in versioned_path_prefixes if path.startswith(p)), None)
-            if prefix is None:
-                return None
-            rest = path[len(prefix):]
-
-            scala_match = SCALA_VERSION_SUFFIX.fullmatch(rest)
-            if scala_match:
-                matched = {(s, v) for s, v in configured if s == scala_match[1]}
-                if not matched:
-                    return None
-                selected.update(matched)
-                continue
-
-            shim_match = SHIM_SOURCE_SUFFIX.fullmatch(rest)
-            if not shim_match:
-                return None
-
-            _owner, language, forced_scala, rel = shim_match.groups()
-            logical = f"src/test/{language}/{rel}"
-            sibling_re = re.compile(
-                rf"^{re.escape(prefix)}spark[0-9]{{3}}[a-z0-9]*/{re.escape(language)}/{re.escape(rel)}$",
-                re.ASCII,
-            )
-            variants = {}
-            blob_oids = {}
-            for rev in (base, merge):
-                key = (rev, prefix)
-                if key not in tree_cache:
-                    tree_cache[key] = _list_test_blobs(root, rev, prefix)
-                prefix_blobs = tree_cache[key]
-                siblings = sorted(p for p in prefix_blobs if sibling_re.fullmatch(p))
-                blob_oids[rev] = {p: prefix_blobs[p] for p in siblings}
-                variants[rev] = [
-                    _parse_git_variant(
-                        root, rev, phys, logical, valid_targets[rev],
-                        resolver_mod, selectors_mod, targets_mod,
-                    )
-                    for phys in siblings
-                ]
-
-            scalas = (forced_scala,) if forced_scala else tuple(sorted(needed_scalas))
-            affected_targets = set()
-            for scala in scalas:
-                g_base = graphs[base].get(scala, {})
-                g_merge = graphs[merge].get(scala, {})
-                for target in set(g_base) | set(g_merge):
-                    sel_base = (resolver_mod.resolve_sources(g_base, variants[base], target).get(logical)
-                                if target in g_base else None)
-                    sel_merge = (resolver_mod.resolve_sources(g_merge, variants[merge], target).get(logical)
-                                 if target in g_merge else None)
-                    id_base = None if sel_base is None else (sel_base.physical_path, blob_oids[base][sel_base.physical_path])
-                    id_merge = None if sel_merge is None else (sel_merge.physical_path, blob_oids[merge][sel_merge.physical_path])
-                    if id_base != id_merge:
-                        affected_targets.add((scala, target))
-
-            matched = affected_targets & configured
-            if not matched:
-                return None  # Unrepresented shim (e.g. 500/421/411-only/DB) or no-op fails safe to full UT.
-            for _scala, target in affected_targets:
-                for dep_pair in shim_dependencies.get(target, ()):
-                    if dep_pair in configured:
-                        matched.add(dep_pair)
-            selected.update(matched)
-
+        selected = set().union(*(matched for matched, _ in resolved))
         return sorted(selected) if selected else None
-    except Exception:
+    except Exception as exc:
+        print(f"::warning::ut_impact.affected_ut_shims fallback to full UT: {exc}", file=sys.stderr)
         return None

@@ -655,7 +655,7 @@ class ApprovedWorkerTest(unittest.TestCase):
                 "pom.xml",
                 "scala2.13/pom.xml",
                 *(".github/workflows/gpu-ci/" + f for f in (
-                    "groups.py", "impact-rules.json", "it.py", "it_impact.py",
+                    "groups.py", "impact-rules.json", "impact_common.py", "it.py", "it_impact.py",
                     "select_impact.py", "ut_impact.py", "verify-group.sh",
                 )),
                 *("build/" + f for f in (
@@ -705,17 +705,28 @@ class ApprovedWorkerTest(unittest.TestCase):
                                       cwd=root, env=env, capture_output=True, text=True)
                 return proc, out.read_text()
 
-            # 1. Valid narrowed unit shims (spark420 -> unit-213-2 with shim 420 only).
+            # 1a. Valid narrowed unit shims without targets (spark420 non-Suite helper -> unit-213-2 shim 420 only).
+            m420_helper = commit_change(
+                "tests/src/test/spark420/scala/example/S420Helper.scala",
+                '/*** spark-rapids-shim-json-lines\n{"spark":["420"],"carryForward":"sameMinor"}\n'
+                'spark-rapids-shim-json-lines ***/\npackage example\nobject S420Helper\n',
+            )
+            narrowed_row = {"kind": "unit", "group": "unit-213-2", "scala": "2.13",
+                            "shims": [{"shim": "420", "unit-group": "scala213"}]}
+            proc, out = run_verify(m420_helper, narrowed_row)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(out, "")
+
+            # 1b. Valid narrowed unit shims WITH targeted versioned suite (spark420 S420Suite -> targets=["example.S420Suite"]).
             m420 = commit_change(
                 "tests/src/test/spark420/scala/example/S420Suite.scala",
                 '/*** spark-rapids-shim-json-lines\n{"spark":["420"],"carryForward":"sameMinor"}\n'
                 'spark-rapids-shim-json-lines ***/\npackage example\nclass S420Suite extends AnyFunSuite {\n  test("a") { assert(true) }\n}\n',
             )
-            narrowed_row = {"kind": "unit", "group": "unit-213-2", "scala": "2.13",
-                            "shims": [{"shim": "420", "unit-group": "scala213"}]}
-            proc, out = run_verify(m420, narrowed_row)
+            narrowed_targeted_row = dict(narrowed_row, targets=["example.S420Suite"])
+            proc, out = run_verify(m420, narrowed_targeted_row)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(out, "")
+            self.assertEqual(out.strip(), 'targets=["example.S420Suite"]')
 
             # 2. Valid targeted suite emits targets to GITHUB_OUTPUT.
             m_suite = commit_change(suite_rel, suite_src.replace("1 == 1", "2 == 2"))
@@ -732,9 +743,10 @@ class ApprovedWorkerTest(unittest.TestCase):
             m_prod = commit_change("sql-plugin/src/main/scala/Product.scala", "object Product\n")
             for label, merge_sha, bad_row in (
                 ("narrowed shims on full-coverage diff", m_prod, narrowed_row),
-                ("empty shims", m420, dict(narrowed_row, shims=[])),
-                ("duplicate shims", m420, dict(narrowed_row, shims=[{"shim": "420", "unit-group": "scala213"}] * 2)),
-                ("foreign shim from another group", m420, dict(narrowed_row, shims=[{"shim": "330", "unit-group": "ut2"}])),
+                ("missing targets on versioned suite diff", m420, narrowed_row),
+                ("empty shims", m420_helper, dict(narrowed_row, shims=[])),
+                ("duplicate shims", m420_helper, dict(narrowed_row, shims=[{"shim": "420", "unit-group": "scala213"}] * 2)),
+                ("foreign shim from another group", m420_helper, dict(narrowed_row, shims=[{"shim": "330", "unit-group": "ut2"}])),
                 ("spoofed target on full-coverage diff", m_prod, targeted_row),
             ):
                 with self.subTest(label):

@@ -49,6 +49,10 @@
       "(^|/)delta_(?:lake[^/]*|variant_shredding|zorder)_test\\.py$",
       "databricks"
     ],
+    "exclude_regex": [
+      "^jenkins/databricks/tests/",
+      "^\\.github/workflows/databricks-ci/test_.*\\.py$"
+    ],
     "delta_only": {
       "dir_regex": [
         "^(?:scala2\\.13/)?delta-lake/"

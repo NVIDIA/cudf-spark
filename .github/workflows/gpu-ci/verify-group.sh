@@ -15,7 +15,7 @@ row=$(jq -ce '
   if .kind == "unit" then {kind, group, scala, shims}
   elif .kind == "integration" then {kind, group, scala, shim, shard}
   else error("Unknown GPU workload kind") end | .arch = env.GPU_ARCH' <<< "$WORKLOAD")
-catalog=$(python3 .github/workflows/gpu-ci/groups.py "$suites")
+catalog=$(python3 -I .github/workflows/gpu-ci/groups.py "$suites")
 exact_catalog=false
 if jq -e --argjson row "$row" 'any(.include[]; ({arch: "amd64"} + .) == $row)' <<< "$catalog" >/dev/null; then
   exact_catalog=true
@@ -44,7 +44,7 @@ if [[ $exact_catalog == false || $has_targets == true ]]; then
   if [[ $has_targets == true ]]; then
     expected=$(jq -cn --argjson row "$row" --argjson targets "$targets" '$row + {targets: $targets}')
   fi
-  if ! python3 .github/workflows/gpu-ci/groups.py "$suites" --base "$BASE_SHA" --merge "$MERGE_SHA" |
+  if ! python3 -I .github/workflows/gpu-ci/groups.py "$suites" --base "$BASE_SHA" --merge "$MERGE_SHA" |
     jq -e --argjson expected "$expected" 'any(.include[]; ({arch: "amd64"} + .) == $expected)' >/dev/null; then
     echo "::error::Could not verify narrowed group or targets for $GROUP against $BASE_SHA..$MERGE_SHA."
     exit 1

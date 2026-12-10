@@ -20,7 +20,9 @@ import source
 
 with patch.object(sys, "path", [str(source.HERE.parent / "gpu-ci"), *sys.path]):
     from groups import gpu_matrix
+    import impact_common
     import it as gpu_it
+    import it_impact
     import select_impact
     import standalone
 
@@ -267,7 +269,7 @@ def test_impact_zero():
             ("added case", self.cases + "\ndef test_impact_other():\n    assert twice(3) == 6\n",
              {"unit": [], "integration": {2: ["impact_fixture_test.py::test_impact_other"]}}),
             ("renamed case", self.cases.replace("test_impact_twice", "test_impact_double"),
-             {"unit": [], "integration": {2: ["impact_fixture_test.py::test_impact_double"]}}),
+             {"unit": [], "integration": {2: ["impact_fixture_test.py"]}}),
             ("invalid syntax", self.cases.replace("def test_impact_zero():", "def test_impact_zero(:"),
              {"unit": [], "integration": None}),
             ("unreadable blob", self.cases.encode() + b"\xff",
@@ -422,6 +424,22 @@ def test_impact_zero():
         self.assertEqual([r["group"] for r in matrix], ["unit-212-1", "unit-212-2", "unit-213-1", "unit-213-2", "it-213-2"])
         self.assertTrue(all("targets" not in r for r in matrix))
 
+        # databricks_shim base+merge defense: narrowing a shared shim on base to DB-only on merge keeps full standalone.
+        shared_path = "sql-plugin/src/main/spark400db173/scala/NarrowedShim.scala"
+        shared_base = self.commit_from(base, {
+            shared_path: (
+                '/*** spark-rapids-shim-json-lines\n{"spark":["400db173","420"],"carryForward":"none"}\n'
+                'spark-rapids-shim-json-lines ***/\nobject NarrowedShim\n'
+            ),
+        })
+        narrowed_merge = self.commit_from(shared_base, {
+            shared_path: (
+                '/*** spark-rapids-shim-json-lines\n{"spark":["400db173"],"carryForward":"none"}\n'
+                'spark-rapids-shim-json-lines ***/\nobject NarrowedShim\n'
+            ),
+        })
+        self.assertEqual(self.plan(shared_base, narrowed_merge), self.full)
+
     def test_ut_impact_affected_suites_inner_class_added_and_special_fallbacks(self):
         inner_path = "tests/src/test/scala/example/InnerHelperSuite.scala"
         inner_suite = (
@@ -459,31 +477,32 @@ def test_impact_zero():
                 f'class {name} extends AnyFunSuite {{\n  test("a") {{ assert(true) }}{extra}\n}}\n'
             )
 
-        # spark420 sameMinor -> only unit-213-2 with shim 420.
+        # spark420 sameMinor -> unit-213-2 with shim 420 and targeted suite example.S420Suite.
         m420 = self.commit_from(base, {"tests/src/test/spark420/scala/example/S420Suite.scala": shim_suite("420", "sameMinor", "S420Suite")})
-        self.assertEqual(self.plan(base, m420), {"unit": None, "integration": {}, "unit_shims": [["2.13", "420"]]})
+        self.assertEqual(self.plan(base, m420),
+                         {"unit": ["example.S420Suite"], "integration": {}, "unit_shims": [["2.13", "420"]]})
         gpu_it.shard_overrides.cache_clear()
         mat420 = gpu_matrix(self.root, ["unit", "integration"], base, m420)["include"]
         self.assertEqual(len(mat420), 1)
         self.assertEqual(mat420[0]["group"], "unit-213-2")
         self.assertEqual(mat420[0]["shims"], [{"shim": "420", "unit-group": "scala213"}])
-        self.assertNotIn("targets", mat420[0])
+        self.assertEqual(mat420[0]["targets"], ["example.S420Suite"])
 
         # spark330 carryForward:all follows pom.xml shim.source.inherits (330 -> 340, not 350/401/420).
         m330 = self.commit_from(base, {"tests/src/test/spark330/scala/example/S330Suite.scala": shim_suite("330", "all", "S330Suite")})
         self.assertEqual(self.plan(base, m330),
-                         {"unit": None, "integration": {}, "unit_shims": [["2.12", "330"], ["2.12", "340"]]})
+                         {"unit": ["example.S330Suite"], "integration": {}, "unit_shims": [["2.12", "330"], ["2.12", "340"]]})
         mat330 = gpu_matrix(self.root, ["unit", "integration"], base, m330)["include"]
-        self.assertEqual([(r["group"], [s["shim"] for s in r["shims"]]) for r in mat330],
-                         [("unit-212-1", ["340"]), ("unit-212-2", ["330"])])
+        self.assertEqual([(r["group"], [s["shim"] for s in r["shims"]], r.get("targets")) for r in mat330],
+                         [("unit-212-1", ["340"], ["example.S330Suite"]), ("unit-212-2", ["330"], ["example.S330Suite"])])
 
         # spark350 carryForward:sameMinor -> (2.12, 356) and (2.13, 350).
         m350 = self.commit_from(base, {"tests/src/test/spark350/scala/example/S350Suite.scala": shim_suite("350", "sameMinor", "S350Suite")})
         self.assertEqual(self.plan(base, m350),
-                         {"unit": None, "integration": {}, "unit_shims": [["2.12", "356"], ["2.13", "350"]]})
+                         {"unit": ["example.S350Suite"], "integration": {}, "unit_shims": [["2.12", "356"], ["2.13", "350"]]})
         mat350 = gpu_matrix(self.root, ["unit", "integration"], base, m350)["include"]
-        self.assertEqual([(r["group"], [s["shim"] for s in r["shims"]]) for r in mat350],
-                         [("unit-212-1", ["356"]), ("unit-213-2", ["350"])])
+        self.assertEqual([(r["group"], [s["shim"] for s in r["shims"]], r.get("targets")) for r in mat350],
+                         [("unit-212-1", ["356"], ["example.S350Suite"]), ("unit-213-2", ["350"], ["example.S350Suite"])])
 
         # A/D shadowing along real inheritance (330 -> 340): adding a spark340 override of a spark330
         # carryForward:all file changes only 2.12/340, and deleting it reverts only 2.12/340.
@@ -528,12 +547,33 @@ def test_impact_zero():
             avro_path: "def test_avro_read():\n    assert True\n",
             ice_path: "from marks import iceberg\n\n@iceberg\ndef test_iceberg_scan():\n    assert True\n",
         })
-        # Private helper propagation + additive import targets only the dependent test.
+        # Hybrid B2: editing an existing private constant widens to whole-file [rel] for unimported files.
         priv_edit = self.commit_from(base, {
             priv_path: "import math\n" + priv_src.replace("_FACTOR = 2", "_FACTOR = 3"),
         })
         self.assertEqual(self.plan(base, priv_edit),
-                         {"unit": [], "integration": {1: ["private_helper_test.py::test_uses_scale"]}})
+                         {"unit": [], "integration": {1: ["private_helper_test.py"]}})
+
+        # Hybrid B2: brand-new _private constant + helper absent from base stays node-level.
+        brand_new_priv = self.commit_from(base, {
+            priv_path: (
+                "import math\n" + priv_src + "\n_NEW_LIMIT = 42\n\n"
+                "def _new_helper(v):\n    return v + _NEW_LIMIT\n\n"
+                "def test_uses_new_priv():\n    assert _new_helper(1) == 43\n"
+            ),
+        })
+        self.assertEqual(self.plan(base, brand_new_priv),
+                         {"unit": [], "integration": {1: ["private_helper_test.py::test_uses_new_priv"]}})
+
+        # Hybrid B2: brand-new public helper (non-_ prefix) widens to whole-file [rel].
+        new_pub_helper = self.commit_from(base, {
+            priv_path: (
+                priv_src + "\ndef public_helper(v):\n    return v + 1\n\n"
+                "def test_uses_pub():\n    assert public_helper(1) == 2\n"
+            ),
+        })
+        self.assertEqual(self.plan(base, new_pub_helper),
+                         {"unit": [], "integration": {1: ["private_helper_test.py"]}})
 
         # Reverse-importer widening on module-level helper edit -> full IT (unit stays []).
         imp_base = self.commit_from(base, {
@@ -566,7 +606,7 @@ def test_impact_zero():
         })
         self.assertEqual(self.plan(base, unk_edit), {"unit": [], "integration": None})
 
-        # Comprehension / nested-scope shadowing must not hide outer reads of a modified private constant.
+        # Hybrid B2: editing an existing _FACTOR constant widens to whole-file [rel], covering outer reads safely.
         scope_path = "integration_tests/src/main/python/scope_shadow_test.py"
         scope_src = (
             "_FACTOR = 2\n\n"
@@ -590,11 +630,10 @@ def test_impact_zero():
         scope_edit = self.commit_from(scope_base, {scope_path: scope_src.replace("_FACTOR = 2", "_FACTOR = 5")})
         self.assertEqual(self.plan(scope_base, scope_edit), {
             "unit": [],
-            "integration": {1: ["scope_shadow_test.py::test_reads_and_comp",
-                                "scope_shadow_test.py::test_reads_and_nested"]},
+            "integration": {1: ["scope_shadow_test.py"]},
         })
 
-        # Deleting a test called by a surviving test must include the surviving caller alongside edited tests.
+        # Hybrid B2: deleting a test widens to whole-file [rel] (for unimported files), covering surviving callers.
         del_path = "integration_tests/src/main/python/deleted_caller_test.py"
         del_src = (
             "_BASE = 1\n\n"
@@ -606,7 +645,7 @@ def test_impact_zero():
             "    assert 1 == 1\n"
         )
         del_base = self.commit_from(scope_base, {del_path: del_src})
-        # Case 1: non-test code unchanged; delete test_a and edit test_c -> test_b MUST be selected.
+        # Case 1: non-test code unchanged; delete test_a and edit test_c -> whole-file [rel].
         del_edit = self.commit_from(del_base, {
             del_path: (
                 "_BASE = 1\n\n"
@@ -618,9 +657,9 @@ def test_impact_zero():
         })
         self.assertEqual(self.plan(del_base, del_edit), {
             "unit": [],
-            "integration": {1: ["deleted_caller_test.py::test_b", "deleted_caller_test.py::test_c"]},
+            "integration": {1: ["deleted_caller_test.py"]},
         })
-        # Case 2: private-helper edit + delete test_a + edit test_c -> test_b MUST still be selected.
+        # Case 2: private-helper edit + delete test_a + edit test_c -> whole-file [rel].
         del_priv_edit = self.commit_from(del_base, {
             del_path: (
                 "_BASE = 2\n\n"
@@ -632,7 +671,7 @@ def test_impact_zero():
         })
         self.assertEqual(self.plan(del_base, del_priv_edit), {
             "unit": [],
-            "integration": {1: ["deleted_caller_test.py::test_b", "deleted_caller_test.py::test_c"]},
+            "integration": {1: ["deleted_caller_test.py"]},
         })
 
     def test_it_py_target_validation_and_junit_per_target_verification(self):
@@ -855,6 +894,325 @@ def test_impact_zero():
             (plan["run"], plan["reason"], plan["modes"], plan["runtimes"]),
             (True, "impact-fallback", ["CI_PART1", "CI_PART2"], None),
         )
+
+    def test_impact_common_read_git_blob_and_pom_graph_oid_caching(self):
+        base = self.init_catalog_repo()
+        raw = impact_common.read_git_blob(self.root, base, "pom.xml")
+        self.assertIn(b"<project", raw)
+        self.assertIsNone(impact_common.read_git_blob(self.root, base, "does/not/exist.xml", optional=True))
+        with self.assertRaises(subprocess.CalledProcessError):
+            impact_common.read_git_blob(self.root, base, "does/not/exist.xml", optional=False)
+        with self.assertRaisesRegex(ValueError, "Git blob too large"):
+            impact_common.read_git_blob(self.root, base, "pom.xml", max_bytes=16)
+
+        # Identical pom.xml across two commits hits the blob-OID cache without re-reading or re-parsing.
+        unrelated = self.commit_from(base, {"README.md": "touched\n"})
+        pom_cache = {}
+        with patch.object(impact_common, "read_git_blob", wraps=impact_common.read_git_blob) as reader:
+            g1 = impact_common.load_pom_graph(self.root, base, "pom.xml", cache=pom_cache)
+            g2 = impact_common.load_pom_graph(self.root, unrelated, "pom.xml", cache=pom_cache)
+            self.assertIs(g1, g2)
+            self.assertEqual(reader.call_count, 1)
+            # Editing pom.xml produces a new blob OID and triggers a fresh parse.
+            edited_pom = self.commit_from(unrelated, {
+                "pom.xml": (self.root / "pom.xml").read_text(encoding="utf-8") + "\n<!-- cache-miss -->\n",
+            })
+            g3 = impact_common.load_pom_graph(self.root, edited_pom, "pom.xml", cache=pom_cache)
+            self.assertIsNot(g3, g1)
+            self.assertEqual(reader.call_count, 2)
+        self.assertIsNone(impact_common.load_pom_graph(self.root, base, "missing/pom.xml", cache=pom_cache, optional=True))
+        with self.assertRaisesRegex(ValueError, "Missing missing/pom.xml"):
+            impact_common.load_pom_graph(self.root, base, "missing/pom.xml", cache=pom_cache, optional=False)
+
+    def test_bare_pytest_decorators_auto_expand_to_pytest_mark(self):
+        expanded = it_impact._expand_decorators(["ignore_order", "parametrize", "pytest.mark.custom"])
+        self.assertEqual(expanded, {
+            "ignore_order", "pytest.mark.ignore_order",
+            "parametrize", "pytest.mark.parametrize",
+            "custom", "pytest.mark.custom",
+        })
+        dec_path = "integration_tests/src/main/python/dec_expand_test.py"
+        dec_src = (
+            "import pytest\n\n"
+            "@ignore_order\n"
+            "@pytest.mark.parametrize('x', [pytest.param(1, marks=pytest.mark.xfail), 2])\n"
+            "def test_bare_and_qualified(x):\n"
+            "    assert x > 0\n\n"
+            "@pytest.mark.ignore_order\n"
+            "def test_qualified_mark():\n"
+            "    assert 1 == 1\n"
+        )
+        base = self.commit_from(self.base, {
+            ".github/gpu-ci-suites.json": json.dumps({"suites": {"integration": {
+                "shard_overrides": {"dec_expand_test.py": 2}}}}),
+            dec_path: dec_src,
+        })
+        # Bare names in impact-rules.json accept both @ignore_order and @pytest.mark.ignore_order + nested xfail.
+        m1 = self.commit_from(base, {dec_path: dec_src.replace("x > 0", "x >= 1")})
+        self.assertEqual(self.plan(base, m1),
+                         {"unit": [], "integration": {2: ["dec_expand_test.py::test_bare_and_qualified"]}})
+        m2 = self.commit_from(base, {dec_path: dec_src.replace("1 == 1", "2 == 2")})
+        self.assertEqual(self.plan(base, m2),
+                         {"unit": [], "integration": {2: ["dec_expand_test.py::test_qualified_mark"]}})
+        # Backward-compat: old-style pytest.mark.ignore_order on base also expands to bare @ignore_order.
+        old_rules = json.loads((self.root / select_impact.RULES_PATH).read_text())
+        old_rules["pytest_decorators"] = ["pytest.mark.ignore_order", "pytest.mark.parametrize", "pytest.mark.xfail"]
+        old_base = self.commit_from(base, {select_impact.RULES_PATH: json.dumps(old_rules)})
+        m3 = self.commit_from(old_base, {dec_path: dec_src.replace("x > 0", "x >= 1")})
+        self.assertEqual(self.plan(old_base, m3),
+                         {"unit": [], "integration": {2: ["dec_expand_test.py::test_bare_and_qualified"]}})
+
+    def test_databricks_cluster_exclude_regex_and_base_defense_in_depth(self):
+        db_mod = runpy.run_path(str(source.HERE / "select-impact.py"))
+        db_select, cluster_impact = db_mod["select"], db_mod["cluster_impact"]
+        # Controller cluster.exclude_regex excludes Databricks test files while keeping real scripts triggering.
+        self.assertFalse(cluster_impact([b"jenkins/databricks/tests/readiness_selection_test.py"]))
+        self.assertFalse(cluster_impact([b".github/workflows/databricks-ci/test_source.py"]))
+        self.assertTrue(cluster_impact([b"jenkins/databricks/test.sh"]))
+        self.assertTrue(cluster_impact([b".github/workflows/databricks-ci/attempts.py"]))
+
+        for path in ("jenkins/databricks/tests/readiness_selection_test.py",
+                     ".github/workflows/databricks-ci/test_source.py"):
+            with self.subTest(excluded_path=path):
+                head = self.commit_from(self.base, {path: "# test edit\n"})
+                merge = self.make_merge(self.base, head)
+                plan = db_select(self.root, self.base, head, merge, "Update helper tests")
+                self.assertFalse(plan["run"])
+
+        # Base+control defense-in-depth: if base paths.json lacks exclude_regex, PR head cannot self-exclude.
+        repo = source.HERE.parents[2]
+        paths_no_excl = json.loads((repo / select_impact.DB_RULES_PATH).read_text())
+        paths_no_excl["cluster"].pop("exclude_regex", None)
+        no_excl_base = self.commit_from(self.base, {select_impact.DB_RULES_PATH: json.dumps(paths_no_excl)})
+        # Even if the PR head re-adds exclude_regex (or a broader regex), base lacks it -> still triggers DB.
+        head_self_excl = self.commit_from(no_excl_base, {
+            select_impact.DB_RULES_PATH: json.dumps({
+                **paths_no_excl,
+                "cluster": {**paths_no_excl["cluster"], "exclude_regex": ["^jenkins/databricks/tests/", "^jenkins/databricks/"]},
+            }),
+            "jenkins/databricks/tests/readiness_selection_test.py": "# test edit\n",
+        })
+        merge_self_excl = self.make_merge(no_excl_base, head_self_excl)
+        self.assertTrue(db_select(self.root, no_excl_base, head_self_excl, merge_self_excl, "Self exclude attempt")["run"])
+
+    def test_ut_versioned_uniform_shim_autosparkut_and_rapids_test_settings(self):
+        base = self.init_catalog_repo()
+
+        def shim_suite(ver, cf, name, pkg="example", decl=None, body='\n  test("a") { assert(true) }\n'):
+            header = decl or f"class {name} extends AnyFunSuite"
+            body_part = f" {{{body}}}" if body is not None else ""
+            targets = json.dumps(ver if isinstance(ver, list) else [ver])
+            return (
+                f'/*** spark-rapids-shim-json-lines\n{{"spark":{targets},"carryForward":"{cf}"}}\n'
+                f'spark-rapids-shim-json-lines ***/\npackage {pkg}\n{header}{body_part}\n'
+            )
+
+        settings_420 = "tests/src/test/spark420/scala/org/apache/spark/sql/rapids/utils/RapidsTestSettings.scala"
+        settings_411 = "tests/src/test/spark411/scala/org/apache/spark/sql/rapids/utils/RapidsTestSettings.scala"
+        foo_suite = "tests/src/test/spark420/scala/org/apache/spark/sql/rapids/suites/RapidsFooSuite.scala"
+        bar_suite = "tests/src/test/spark420/scala/org/apache/spark/sql/rapids/suites/RapidsBarSuite.scala"
+
+        def make_settings(ver, entries_body, extra="", cf="sameMinor"):
+            targets = json.dumps(ver if isinstance(ver, list) else [ver])
+            return (
+                f'/*** spark-rapids-shim-json-lines\n{{"spark":{targets},"carryForward":"{cf}"}}\n'
+                f'spark-rapids-shim-json-lines ***/\n'
+                "package org.apache.spark.sql.rapids.utils\n"
+                "import org.apache.spark.sql.rapids.suites._\n\n"
+                "class RapidsTestSettings extends BackendTestSettings {\n"
+                f"{extra}"
+                f"{entries_body}"
+                "}\n"
+            )
+
+        seed = self.commit_from(base, {
+            "tests/src/test/spark420/scala/example/S420ASuite.scala": shim_suite("420", "sameMinor", "S420ASuite"),
+            "tests/src/test/spark420/scala/example/S420BSuite.scala": shim_suite("420", "sameMinor", "S420BSuite"),
+            "tests/src/test/spark330/scala/example/S330OnlySuite.scala": shim_suite("330", "none", "S330OnlySuite"),
+            "tests/src/test/spark411/scala/example/S411Suite.scala": shim_suite(["411", "420"], "none", "S411Suite"),
+            "tests/src/test/spark411/scala/example/S411ExactSuite.scala": shim_suite("411", "none", "S411ExactSuite"),
+            foo_suite: shim_suite(
+                "420", "sameMinor", "RapidsFooSuite",
+                pkg="org.apache.spark.sql.rapids.suites",
+                decl="class RapidsFooSuite extends SparkFunSuite with RapidsSQLTestsTrait",
+                body="\n  // initial body\n",
+            ),
+            bar_suite: shim_suite(
+                "420", "sameMinor", "RapidsBarSuite",
+                pkg="org.apache.spark.sql.rapids.suites",
+                decl="class RapidsBarSuite extends SparkFunSuite with UnknownMixin",
+                body=None,
+            ),
+            settings_420: make_settings(
+                "420",
+                '  enableSuite[RapidsFooSuite]\n    .exclude("old case")\n',
+                extra="  override def strictGpuValidation: Boolean = true\n",
+            ),
+        })
+
+        # 1. Multiple versioned suites on the exact same shim set -> targeted list on that shim.
+        m_uniform = self.commit_from(seed, {
+            "tests/src/test/spark420/scala/example/S420ASuite.scala": shim_suite(
+                "420", "sameMinor", "S420ASuite", body='\n  test("a") { assert(1 == 1) }\n'),
+            "tests/src/test/spark420/scala/example/S420BSuite.scala": shim_suite(
+                "420", "sameMinor", "S420BSuite", body='\n  test("b") { assert(2 == 2) }\n'),
+        })
+        self.assertEqual(self.plan(seed, m_uniform), {
+            "unit": ["example.S420ASuite", "example.S420BSuite"],
+            "integration": {},
+            "unit_shims": [["2.13", "420"]],
+        })
+
+        # 2. Mixed shims across versioned suites -> uniform-shim guard widens unit to None (still narrowed shims).
+        m_mixed = self.commit_from(seed, {
+            "tests/src/test/spark420/scala/example/S420ASuite.scala": shim_suite(
+                "420", "sameMinor", "S420ASuite", body='\n  test("a") { assert(1 == 1) }\n'),
+            "tests/src/test/spark330/scala/example/S330OnlySuite.scala": shim_suite(
+                "330", "none", "S330OnlySuite", body='\n  test("a") { assert(1 == 1) }\n'),
+        })
+        self.assertEqual(self.plan(seed, m_mixed), {
+            "unit": None,
+            "integration": {},
+            "unit_shims": [["2.12", "330"], ["2.13", "420"]],
+        })
+
+        # 3. Versioned suite deletion -> widens unit to None on the affected shim.
+        m_del_suite = self.commit_from(seed, {"tests/src/test/spark420/scala/example/S420ASuite.scala": None})
+        self.assertEqual(self.plan(seed, m_del_suite), {
+            "unit": None, "integration": {}, "unit_shims": [["2.13", "420"]],
+        })
+
+        # 4. Indirect shim_dependencies (411 -> 2.13/401): multi-target [411, 420] compiles on 420 and pulls in 401
+        # where S411Suite is not compiled -> full shim UT on 401+420; exact unrepresented 411 fails safe to all shims.
+        m_411 = self.commit_from(seed, {
+            "tests/src/test/spark411/scala/example/S411Suite.scala": shim_suite(
+                ["411", "420"], "none", "S411Suite", body='\n  test("a") { assert(2 == 2) }\n'),
+        })
+        self.assertEqual(self.plan(seed, m_411), {
+            "unit": None, "integration": {}, "unit_shims": [["2.13", "401"], ["2.13", "420"]],
+        })
+        m_411_exact = self.commit_from(seed, {
+            "tests/src/test/spark411/scala/example/S411ExactSuite.scala": shim_suite(
+                "411", "none", "S411ExactSuite", body='\n  test("a") { assert(2 == 2) }\n'),
+        })
+        self.assertEqual(self.plan(seed, m_411_exact), {"unit": None, "integration": {}})
+
+        # 5. AutoSparkUT Rapids*Suite via ut_rules.scala_suite_mixins (both braced body edit and new brace-free suite,
+        # even when referenced in RapidsTestSettings).
+        m_mixin_ok = self.commit_from(seed, {
+            foo_suite: shim_suite(
+                "420", "sameMinor", "RapidsFooSuite",
+                pkg="org.apache.spark.sql.rapids.suites",
+                decl="class RapidsFooSuite extends SparkFunSuite with RapidsSQLTestsTrait",
+                body="\n  // body tweak\n",
+            ),
+        })
+        self.assertEqual(self.plan(seed, m_mixin_ok), {
+            "unit": ["org.apache.spark.sql.rapids.suites.RapidsFooSuite"],
+            "integration": {},
+            "unit_shims": [["2.13", "420"]],
+        })
+        added_mixin = "tests/src/test/spark420/scala/org/apache/spark/sql/rapids/suites/RapidsAddedSuite.scala"
+        m_mixin_added = self.commit_from(seed, {
+            added_mixin: shim_suite(
+                "420", "sameMinor", "RapidsAddedSuite",
+                pkg="org.apache.spark.sql.rapids.suites",
+                decl="class RapidsAddedSuite extends SparkFunSuite with RapidsTestsTrait",
+                body=None,
+            ),
+        })
+        self.assertEqual(self.plan(seed, m_mixin_added), {
+            "unit": ["org.apache.spark.sql.rapids.suites.RapidsAddedSuite"],
+            "integration": {},
+            "unit_shims": [["2.13", "420"]],
+        })
+        # Unconfigured mixin fails safe to full shim UT.
+        m_mixin_bad = self.commit_from(seed, {
+            bar_suite: shim_suite(
+                "420", "sameMinor", "RapidsBarSuite",
+                pkg="org.apache.spark.sql.rapids.suites",
+                decl="class RapidsBarSuite extends SparkFunSuite with UnknownMixin",
+                body="\n  // tweak\n",
+            ),
+        })
+        self.assertEqual(self.plan(seed, m_mixin_bad), {
+            "unit": None, "integration": {}, "unit_shims": [["2.13", "420"]],
+        })
+
+        # 6. RapidsTestSettings.scala pure enableSuite edit & addition -> targeted FQCNs on spark420.
+        m_settings_edit = self.commit_from(seed, {
+            settings_420: make_settings(
+                "420",
+                '  enableSuite[RapidsFooSuite]\n    .exclude("new case")\n  enableSuite[RapidsNewSuite]\n',
+                extra="  override def strictGpuValidation: Boolean = true\n",
+            ),
+        })
+        self.assertEqual(self.plan(seed, m_settings_edit), {
+            "unit": [
+                "org.apache.spark.sql.rapids.suites.RapidsFooSuite",
+                "org.apache.spark.sql.rapids.suites.RapidsNewSuite",
+            ],
+            "integration": {},
+            "unit_shims": [["2.13", "420"]],
+        })
+
+        # 7. RapidsTestSettings.scala strictGpuValidation edit -> full shim UT.
+        m_settings_strict = self.commit_from(seed, {
+            settings_420: make_settings(
+                "420",
+                '  enableSuite[RapidsFooSuite]\n    .exclude("old case")\n',
+                extra="  override def strictGpuValidation: Boolean = false\n",
+            ),
+        })
+        self.assertEqual(self.plan(seed, m_settings_strict), {
+            "unit": None, "integration": {}, "unit_shims": [["2.13", "420"]],
+        })
+
+        # 8. RapidsTestSettings.scala deleting an enableSuite entry -> full shim UT.
+        m_settings_del = self.commit_from(seed, {
+            settings_420: make_settings(
+                "420",
+                "",
+                extra="  override def strictGpuValidation: Boolean = true\n",
+            ),
+        })
+        self.assertEqual(self.plan(seed, m_settings_del), {
+            "unit": None, "integration": {}, "unit_shims": [["2.13", "420"]],
+        })
+
+        # 9. RapidsTestSettings.scala targeting [411, 420] (indirect shim_dependencies -> 401) -> full shim UT on 401+420.
+        seed_411 = self.commit_from(seed, {
+            settings_420: None,
+            settings_411: make_settings(
+                ["411", "420"],
+                '  enableSuite[RapidsFooSuite]\n    .exclude("old case")\n',
+                cf="none",
+            ),
+        })
+        m_settings_411 = self.commit_from(seed_411, {
+            settings_411: make_settings(
+                ["411", "420"],
+                '  enableSuite[RapidsFooSuite]\n    .exclude("updated")\n',
+                cf="none",
+            ),
+        })
+        self.assertEqual(self.plan(seed_411, m_settings_411), {
+            "unit": None, "integration": {}, "unit_shims": [["2.13", "401"], ["2.13", "420"]],
+        })
+
+        # 10. RapidsTestSettings.scala + suite on another shim -> mixed shims widen unit to None.
+        m_settings_mixed = self.commit_from(seed, {
+            settings_420: make_settings(
+                "420",
+                '  enableSuite[RapidsFooSuite]\n    .exclude("updated")\n',
+                extra="  override def strictGpuValidation: Boolean = true\n",
+            ),
+            "tests/src/test/spark330/scala/example/S330OnlySuite.scala": shim_suite(
+                "330", "none", "S330OnlySuite", body='\n  test("a") { assert(1 == 1) }\n'),
+        })
+        self.assertEqual(self.plan(seed, m_settings_mixed), {
+            "unit": None, "integration": {}, "unit_shims": [["2.12", "330"], ["2.13", "420"]],
+        })
 
 
 class SourceTest(unittest.TestCase):

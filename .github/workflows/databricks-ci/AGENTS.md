@@ -1,11 +1,15 @@
 # Maintaining Databricks CI
 
 - [paths.json](paths.json) separates CPU helper-test triggers from cluster
-  selection and narrowing rules (`cluster.include_regex`, `cluster.exclusive_files`,
-  `cluster.delta_only`, `cluster.single_runtime`). Edit [paths.json](paths.json)
-  rather than [select-impact.py](select-impact.py) to adjust narrowing paths,
-  exclusions, or markers. Both GPU selectors ignore the same
-  [non-workload paths](../gpu-ci/impact-rules.json). Reserve
+  selection and narrowing rules (`cluster.include_regex`, `cluster.exclude_regex`,
+  `cluster.exclusive_files`, `cluster.delta_only`, `cluster.single_runtime`). Edit
+  [paths.json](paths.json) rather than [select-impact.py](select-impact.py) to adjust
+  narrowing paths, exclusions, or markers. `cluster.exclude_regex` suppresses cluster runs
+  for offline helper tests (`jenkins/databricks/tests/`, `.github/workflows/databricks-ci/test_*.py`)
+  only when present on both controller and base (intersected like `ignore_paths`, never overriding
+  `exclusive_files`). Both GPU selectors ignore the same
+  [non-workload paths](../gpu-ci/impact-rules.json) and share Git/shimpler helpers in
+  [impact_common.py](../gpu-ci/impact_common.py). Reserve
   `cluster.exclusive_files` for DB-only scripts under `jenkins/databricks/`:
   editing one selects Databricks without requiring standalone tests.
   [select-impact.py](select-impact.py) reads `delta_only` and `single_runtime`

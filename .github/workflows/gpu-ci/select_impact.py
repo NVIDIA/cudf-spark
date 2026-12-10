@@ -11,22 +11,33 @@ See ut_impact.py and it_impact.py for inputs that select individual suites or ca
 """
 
 import argparse
-from fnmatch import fnmatchcase
-import inspect
-import io
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
-from xml.etree import ElementTree as ET
 
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from impact_common import (
+    IDENT_RE,
+    SCALA_VERSION_RE,
+    load_pom_graph,
+    load_shimpler_modules,
+    matches_ignore,
+    parse_shim_selectors,
+    read_git_blob,
+    valid_rel_pattern,
+    validate_it_special_phases,
+    validate_ut_rules,
+)
 from it_impact import affected_cases
 import ut_impact
 from ut_impact import affected_suites
 
 affected_ut_shims = getattr(ut_impact, "affected_ut_shims", None)
-MAX_SHIM_BLOB_BYTES = 1024 * 1024
 
 
 RULES_PATH = ".github/workflows/gpu-ci/impact-rules.json"
@@ -36,16 +47,10 @@ REQUIRED_RULE_KEYS = frozenset({"file_owners", "scala_suite_bases", "pytest_deco
 OPTIONAL_RULE_KEYS = frozenset({
     "path_owners",
     "module_routes",
-    "databricks_shim_globs",
     "ut_rules",
     "it_special_phases",
 })
-BUILTIN_PATH_OWNERS = frozenset({"unit", "integration", "databricks_only"})
-UT_RULE_KEYS = frozenset({"full_only_suites", "shim_dependencies", "versioned_path_prefixes"})
-IT_SPECIAL_PHASE_KEYS = frozenset({"files", "prefixes", "markers", "phase_only_markers", "excluded_shell_refs"})
-SCALA_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+", re.ASCII)
-SHIM_ID_RE = re.compile(r"[0-9]+[a-z0-9]*", re.ASCII)
-IDENT_RE = re.compile(r"[A-Za-z_]\w*", re.ASCII)
+BUILTIN_PATH_OWNERS = frozenset({"unit", "integration", "databricks_only", "databricks_shim"})
 RAW_EDIT = re.compile(
     r":(?:(?P<m_mode>100644|100755) (?P=m_mode) [0-9a-f]+ [0-9a-f]+ M"
     r"|000000 (?P<a_mode>100644|100755) 0+ [0-9a-f]+ A"
@@ -55,21 +60,14 @@ RAW_EDIT = re.compile(
 
 def base_json(root, base, path):
     """Read selection policy from the target commit, not the proposed branch."""
-    raw = subprocess.check_output(["git", "show", f"{base}:{path}"], cwd=root,
+    raw = subprocess.check_output(["git", "--no-replace-objects", "show", f"{base}:{path}"], cwd=root,
                                   stderr=subprocess.DEVNULL)
     return json.loads(raw)
 
 
-def _valid_rel_pattern(pattern, *, require_trailing_slash=False):
-    """Verify a non-empty relative path/glob string without leading '/' or '..' segments."""
-    if not isinstance(pattern, str) or not pattern or pattern.startswith("/") or ".." in pattern.split("/"):
-        return False
-    return not require_trailing_slash or pattern.endswith("/")
-
-
 def path_glob_regex(pattern):
     """Compile a path glob where '*' stays within one segment and '**' spans zero or more directories."""
-    if not _valid_rel_pattern(pattern):
+    if not valid_rel_pattern(pattern):
         raise ValueError(f"Invalid path glob pattern: {pattern!r}")
     segments = pattern.split("/")
     regex_parts = []
@@ -118,65 +116,6 @@ def _validate_module_routes(routes):
     return routes
 
 
-def _validate_ut_rules(ut_rules):
-    """Validate optional ut_rules section from base impact-rules.json."""
-    if ut_rules is None:
-        return None
-    if not isinstance(ut_rules, dict) or ut_rules.keys() != UT_RULE_KEYS:
-        raise ValueError("ut_rules must define full_only_suites, shim_dependencies, and versioned_path_prefixes")
-    suites = ut_rules["full_only_suites"]
-    if not isinstance(suites, list) or not all(isinstance(s, str) and IDENT_RE.fullmatch(s) for s in suites):
-        raise ValueError("ut_rules.full_only_suites must be a list of Scala class names")
-    deps = ut_rules["shim_dependencies"]
-    if not isinstance(deps, dict):
-        raise ValueError("ut_rules.shim_dependencies must be an object")
-    for shim, targets in deps.items():
-        if not isinstance(shim, str) or not SHIM_ID_RE.fullmatch(shim) or not isinstance(targets, list) or not targets:
-            raise ValueError(f"Invalid ut_rules.shim_dependencies entry for {shim!r}")
-        for pair in targets:
-            if (not isinstance(pair, list) or len(pair) != 2
-                    or not isinstance(pair[0], str) or not SCALA_VERSION_RE.fullmatch(pair[0])
-                    or not isinstance(pair[1], str) or not SHIM_ID_RE.fullmatch(pair[1])):
-                raise ValueError(f"Invalid ut_rules.shim_dependencies target {pair!r}")
-    prefixes = ut_rules["versioned_path_prefixes"]
-    if not isinstance(prefixes, list) or not all(_valid_rel_pattern(p, require_trailing_slash=True) for p in prefixes):
-        raise ValueError("ut_rules.versioned_path_prefixes must be a list of relative directory prefixes")
-    return ut_rules
-
-
-def _validate_it_special_phases(phases):
-    """Validate optional it_special_phases section from base impact-rules.json."""
-    if phases is None:
-        return None
-    if not isinstance(phases, dict) or phases.keys() != IT_SPECIAL_PHASE_KEYS:
-        raise ValueError("it_special_phases must define files, prefixes, markers, phase_only_markers, and excluded_shell_refs")
-
-    def valid_shard_or_full(val):
-        return val == "full" or (type(val) is int and val in (1, 2))
-
-    files = phases["files"]
-    if not isinstance(files, dict) or any(not _valid_rel_pattern(k) or not valid_shard_or_full(v) for k, v in files.items()):
-        raise ValueError("it_special_phases.files must map relative filenames to 1, 2, or 'full'")
-    prefixes = phases["prefixes"]
-    if (not isinstance(prefixes, dict)
-            or any(not _valid_rel_pattern(k, require_trailing_slash=True) or not valid_shard_or_full(v)
-                   for k, v in prefixes.items())):
-        raise ValueError("it_special_phases.prefixes must map directory prefixes to 1, 2, or 'full'")
-    markers = phases["markers"]
-    if (not isinstance(markers, dict)
-            or any(not isinstance(k, str) or not IDENT_RE.fullmatch(k) or type(v) is not int or v not in (1, 2)
-                   for k, v in markers.items())):
-        raise ValueError("it_special_phases.markers must map marker identifiers to shard 1 or 2")
-    phase_only = phases["phase_only_markers"]
-    if (not isinstance(phase_only, list)
-            or not all(isinstance(m, str) and m in markers for m in phase_only)):
-        raise ValueError("it_special_phases.phase_only_markers must list markers declared in markers")
-    excluded = phases["excluded_shell_refs"]
-    if not isinstance(excluded, list) or not all(_valid_rel_pattern(p) for p in excluded):
-        raise ValueError("it_special_phases.excluded_shell_refs must be a list of relative path globs")
-    return phases
-
-
 def load_rules(root, base):
     """Validate the configuration that permits narrowing a standalone run."""
     # A PR cannot opt itself into narrower testing by changing its own rules.
@@ -196,18 +135,12 @@ def load_rules(root, base):
     path_owners = rules.get("path_owners", {})
     if (not isinstance(path_owners, dict)
             or any(not isinstance(k, str) or not k or v not in valid_path_owners for k, v in path_owners.items())):
-        raise ValueError("path_owners must map path globs to unit, integration, databricks_only, or a module_routes key")
+        raise ValueError("path_owners must map path globs to a built-in owner or a module_routes key")
     for pattern in path_owners:
         path_glob_regex(pattern)
 
-    db_shim_globs = rules.get("databricks_shim_globs", [])
-    if not isinstance(db_shim_globs, list) or not all(_valid_rel_pattern(p) for p in db_shim_globs):
-        raise ValueError("databricks_shim_globs must be a list of relative path globs")
-    for pattern in db_shim_globs:
-        path_glob_regex(pattern)
-
-    ut_rules = _validate_ut_rules(rules.get("ut_rules"))
-    it_special_phases = _validate_it_special_phases(rules.get("it_special_phases"))
+    ut_rules = validate_ut_rules(rules["ut_rules"]) if "ut_rules" in rules else None
+    it_special_phases = validate_it_special_phases(rules["it_special_phases"]) if "it_special_phases" in rules else None
 
     for key in ("scala_suite_bases", "pytest_decorators"):
         names = rules[key]
@@ -220,7 +153,6 @@ def load_rules(root, base):
         rules,
         path_owners=path_owners,
         module_routes=module_routes,
-        databricks_shim_globs=db_shim_globs,
         ut_rules=ut_rules,
         it_special_phases=it_special_phases,
     )
@@ -266,14 +198,17 @@ def modified_files(root, base, merge, ignored):
     """Return non-doc A/M/D regular-file edits and modes; None means cannot safely narrow."""
     if not all(re.fullmatch(r"[0-9a-f]{40}", rev) for rev in (base, merge)):
         return None
-    raw = subprocess.check_output(["git", "diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
-                                   base, merge, "--"], cwd=root).decode("utf-8")
+    raw = subprocess.check_output(
+        ["git", "--no-replace-objects", "diff", "--raw", "-z", "--no-renames", "--no-ext-diff",
+         "--ignore-submodules=none", base, merge, "--"],
+        cwd=root,
+    ).decode("utf-8")
     fields = raw.rstrip("\0").split("\0") if raw else []
     if len(fields) % 2:
         return None
     edits = {}
     for meta, path in zip(fields[::2], fields[1::2]):
-        if any(fnmatchcase(path.lower() if glob.startswith("*.") else path, glob) for glob in ignored):
+        if matches_ignore(path, ignored):
             continue
         match = RAW_EDIT.fullmatch(meta)
         if not match:
@@ -294,14 +229,6 @@ def configured_unit_shims(root):
     return [(row["scala"], entry["shim"]) for row in unit["groups"] for entry in row.get("shims", [])]
 
 
-def _call_with_optional_kwarg(fn, *args, **kwargs):
-    """Pass keyword arguments supported by fn, allowing older/mocked callables without those kwargs."""
-    params = inspect.signature(fn).parameters
-    accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-    supported = kwargs if accepts_var_kw else {k: v for k, v in kwargs.items() if k in params}
-    return fn(*args, **supported)
-
-
 def _versioned_ut_regex(ut_rules):
     """Compile the versioned/scala-specific UT path regex from ut_rules.versioned_path_prefixes."""
     prefixes = ut_rules["versioned_path_prefixes"] if ut_rules else ()
@@ -311,19 +238,15 @@ def _versioned_ut_regex(ut_rules):
     return re.compile(rf"^(?:{escaped})(?:spark[^/]+|scala-2\.\d+)/")
 
 
-def _resolve_ut_shims(root, base, merge, ut_paths, ut_rules):
+def _resolve_ut_shims(root, base, merge, ut_paths, ut_rules, configured):
     """Return restricted sorted [[scala, shim], ...] pairs, or None when all configured shims apply."""
     resolver = affected_ut_shims if affected_ut_shims is not None else getattr(ut_impact, "affected_ut_shims", None)
     versioned_re = _versioned_ut_regex(ut_rules)
-    if resolver is None or versioned_re is None or not ut_paths or not all(versioned_re.match(p) for p in ut_paths):
-        return None
-    configured = configured_unit_shims(root)
-    if not configured:
+    if (resolver is None or versioned_re is None or not ut_paths or not configured
+            or not all(versioned_re.match(p) for p in ut_paths)):
         return None
     configured_set = set(configured)
-    shims = _call_with_optional_kwarg(resolver, root, base, merge, ut_paths, configured, ut_rules=ut_rules)
-    if shims is None:
-        return None
+    shims = resolver(root, base, merge, ut_paths, configured, ut_rules=ut_rules)
     if not isinstance(shims, list):
         return None
     normalized = set()
@@ -352,60 +275,31 @@ def _valid_it_cases(cases):
     return True
 
 
-def _is_exclusively_db_shim(root, base, merge, path):
-    """Verify via shimpler selectors on base and merge that a matched DB shim source has zero standalone targets."""
+def _is_exclusively_db_shim(root, base, merge, path, pom_cache):
+    """Verify via shimpler selectors on base and merge that a databricks_shim file has zero standalone targets."""
     try:
-        build_dir = str(Path(__file__).resolve().parents[3] / "build")
-        if build_dir not in sys.path:
-            sys.path.insert(0, build_dir)
-        from shimpler_source_graph import load_source_graph
-        from shimpler_source_resolver import SHIM_COMMENT
-        from shimpler_source_selectors import parse_selector_line, selector_membership
-        try:
-            from shimpler_source_targets import EXTERNAL_EXACT_TARGETS
-        except ImportError:
-            EXTERNAL_EXACT_TARGETS = ()
-
-        def git_blob(rev, rel, *, optional=False):
-            spec = f"{rev}:{rel}"
-            try:
-                size = int(subprocess.check_output(
-                    ["git", "cat-file", "-s", spec], cwd=root, stderr=subprocess.DEVNULL
-                ))
-            except subprocess.CalledProcessError:
-                if optional:
-                    return None
-                raise
-            if size > MAX_SHIM_BLOB_BYTES:
-                raise ValueError(f"Git blob too large: {spec}")
-            return subprocess.check_output(["git", "cat-file", "blob", spec], cwd=root)
-
+        _, resolver_mod, selectors_mod, external_targets = load_shimpler_modules()
         found = False
         for rev in (base, merge):
-            raw = git_blob(rev, path, optional=True)
+            raw = read_git_blob(root, rev, path, optional=True)
             if raw is None:
                 continue
             found = True
             contents = raw.decode("utf-8")
-            match = SHIM_COMMENT.search(contents)
-            if match is None or contents.count("spark-rapids-shim-json-lines") != 2:
-                return False
-            lines = [line.strip() for line in match.group(1).splitlines() if line.strip()]
-            if not lines:
-                return False
-            graphs = []
-            for pom in ("pom.xml", "scala2.13/pom.xml"):
-                pom_bytes = git_blob(rev, pom, optional=True)
-                if pom_bytes is not None:
-                    graphs.append(load_source_graph(io.BytesIO(pom_bytes)))
+            graphs = [
+                g for pom in ("pom.xml", "scala2.13/pom.xml")
+                if (g := load_pom_graph(root, rev, pom, cache=pom_cache, optional=True)) is not None
+            ]
             if not graphs:
                 return False
-            all_targets = set()
             valid_targets = set().union(*graphs)
-            for line in lines:
-                selector = parse_selector_line(line, valid_targets, EXTERNAL_EXACT_TARGETS)
+            selectors = parse_shim_selectors(contents, valid_targets, resolver_mod, selectors_mod, external_targets)
+            if not selectors:
+                return False
+            all_targets = set()
+            for selector in selectors:
                 for graph in graphs:
-                    all_targets |= selector_membership(graph, selector)
+                    all_targets |= selectors_mod.selector_membership(graph, selector)
             if not all_targets or any("db" not in target for target in all_targets):
                 return False
         return found
@@ -429,17 +323,16 @@ def select_impact(root, base, merge, *, runtime):
             return {"unit": [], "integration": {}}
 
         compiled_path_owners = [(path_glob_regex(pat), owner) for pat, owner in rules["path_owners"].items()]
-        compiled_db_shim_globs = [path_glob_regex(pat) for pat in rules["databricks_shim_globs"]]
         path_owner_map = {path: match_path_owner(path, compiled_path_owners) for path in paths}
         pattern_db_paths = set()
+        pom_cache = {}
         for path, owner in path_owner_map.items():
-            if owner != "databricks_only":
-                continue
-            if any(regex.fullmatch(path) for regex in compiled_db_shim_globs):
-                # Multi-version sources under databricks_shim_globs can also compile into standalone Spark.
-                if not _is_exclusively_db_shim(root, base, merge, path):
-                    continue
-            pattern_db_paths.add(path)
+            if owner == "databricks_only":
+                pattern_db_paths.add(path)
+            elif owner == "databricks_shim":
+                # Multi-version sources under spark*db* can also compile into standalone Spark.
+                if _is_exclusively_db_shim(root, base, merge, path, pom_cache):
+                    pattern_db_paths.add(path)
         exclusive = db_only_files(root, base, paths, pattern_db_paths=pattern_db_paths)
         if exclusive.intersection(rules["file_owners"]):
             raise ValueError("conflicting standalone and Databricks file owners")
@@ -467,7 +360,7 @@ def select_impact(root, base, merge, *, runtime):
             owner = path_owner_map[path]
             if owner == "unit":
                 ut_paths.append(path)
-                if path.endswith("Suite.scala"):
+                if path.endswith("Suite.scala") or path.endswith("/RapidsTestSettings.scala"):
                     scala_suites.append(path)
                 else:
                     unit_full = True
@@ -506,12 +399,14 @@ def select_impact(root, base, merge, *, runtime):
         if not unit_full and not ut_paths:
             unit = []
         else:
+            configured = configured_unit_shims(root)
             if unit_full:
                 unit = None
             else:
-                suites = _call_with_optional_kwarg(
-                    affected_suites, root, base, merge, scala_suites, rules["scala_suite_bases"],
+                suites = affected_suites(
+                    root, base, merge, scala_suites, rules["scala_suite_bases"],
                     ut_rules=rules["ut_rules"],
+                    configured_shims=configured or None,
                 )
                 if suites:
                     unit = suites
@@ -520,7 +415,7 @@ def select_impact(root, base, merge, *, runtime):
                 else:
                     unit = None
             if not unit_all_shims:
-                unit_shims = _resolve_ut_shims(root, base, merge, ut_paths, rules["ut_rules"])
+                unit_shims = _resolve_ut_shims(root, base, merge, ut_paths, rules["ut_rules"], configured)
 
         integration_scalas = None
         if not it_full and not python_tests and not route_it_shards:
@@ -528,8 +423,8 @@ def select_impact(root, base, merge, *, runtime):
         elif it_full:
             integration = None
         elif python_tests:
-            cases = _call_with_optional_kwarg(
-                affected_cases, root, base, merge, python_tests, rules["pytest_decorators"],
+            cases = affected_cases(
+                root, base, merge, python_tests, rules["pytest_decorators"],
                 special_phases=rules["it_special_phases"],
             )
             if _valid_it_cases(cases):

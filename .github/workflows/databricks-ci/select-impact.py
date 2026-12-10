@@ -11,8 +11,6 @@ README.md + [databricks] -> full run; [skip ci] + [databricks] -> skip.
 
 import argparse
 import ast
-from fnmatch import fnmatchcase
-import io
 import json
 import os
 from pathlib import Path
@@ -22,23 +20,22 @@ import sys
 from xml.etree import ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
-BUILD_DIR = HERE.parents[2] / "build"
-for _path in (str(HERE), str(BUILD_DIR)):
+GPU_CI_DIR = HERE.parent / "gpu-ci"
+for _path in (str(HERE), str(GPU_CI_DIR)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from impact_common import (
+    load_pom_graph,
+    load_shimpler_modules,
+    matches_ignore,
+    parse_shim_selectors,
+    read_git_blob,
+)
 from runtimes import PROVIDER
-from shimpler_source_graph import load_source_graph
-from shimpler_source_resolver import SHIM_COMMENT
-from shimpler_source_selectors import parse_selector_line, selector_membership
-try:
-    from shimpler_source_targets import EXTERNAL_EXACT_TARGETS
-except ImportError:
-    EXTERNAL_EXACT_TARGETS = ()
 
 DEFAULT_MODES = ["CI_PART1", "CI_PART2"]
 DELTA_MODES = ["DELTA_LAKE_ONLY"]
-MAX_BLOB_BYTES = 1024 * 1024
 MARKER_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", re.ASCII)
 
 
@@ -96,18 +93,20 @@ def _parse_single_runtime(raw, label):
     }
 
 
-def _load_cluster_rules(git=None, base=None):
+def _load_cluster_rules(repo=None, base=None):
     """Read cluster path and narrowing rules, enforcing target-branch policy when available."""
     rules = json.loads((HERE / "paths.json").read_text())["cluster"]
     patterns, exclusive = list(rules["include_regex"]), list(rules["exclusive_files"])
-    ignored = list(json.loads((HERE.parent / "gpu-ci/impact-rules.json").read_text())["ignore_paths"])
+    exclude_patterns = list(rules.get("exclude_regex", []))
+    ignored = list(json.loads((GPU_CI_DIR / "impact-rules.json").read_text())["ignore_paths"])
     if not (isinstance(patterns, list) and patterns and isinstance(exclusive, list) and isinstance(ignored, list)
             and all(isinstance(s, str) and s for s in patterns + exclusive + ignored)):
         raise ValueError("Invalid GPU ignore paths or Databricks cluster rules")
+    _compile_regex_list(exclude_patterns, "Databricks cluster.exclude_regex")
     delta_only = _parse_delta_only(rules.get("delta_only"), "Databricks cluster.delta_only")
     single_runtime = _parse_single_runtime(rules.get("single_runtime"), "Databricks cluster.single_runtime")
-    if git is not None and base is not None:
-        base_rules_raw = _read_blob(git, base, ".github/workflows/gpu-ci/impact-rules.json", optional=True)
+    if repo is not None and base is not None:
+        base_rules_raw = read_git_blob(repo, base, ".github/workflows/gpu-ci/impact-rules.json", optional=True)
         if base_rules_raw is not None:
             base_ignored = json.loads(base_rules_raw).get("ignore_paths")
             if not (isinstance(base_ignored, list) and all(isinstance(s, str) and s for s in base_ignored)):
@@ -115,7 +114,7 @@ def _load_cluster_rules(git=None, base=None):
             # A PR must not suppress Databricks selection by broadening ignore_paths on its own head.
             base_ignored_set = set(base_ignored)
             ignored = [glob for glob in ignored if glob in base_ignored_set]
-        base_paths_raw = _read_blob(git, base, ".github/workflows/databricks-ci/paths.json", optional=True)
+        base_paths_raw = read_git_blob(repo, base, ".github/workflows/databricks-ci/paths.json", optional=True)
         if base_paths_raw is not None:
             base_cluster = json.loads(base_paths_raw).get("cluster")
             if not isinstance(base_cluster, dict):
@@ -125,33 +124,40 @@ def _load_cluster_rules(git=None, base=None):
             if not (isinstance(base_patterns, list) and base_patterns and isinstance(base_exclusive, list)
                     and all(isinstance(s, str) and s for s in base_patterns + base_exclusive)):
                 raise ValueError("Invalid base Databricks cluster rules")
-            # Preserve every trigger rule present on base so a PR cannot remove coverage from itself.
+            base_exclude = base_cluster.get("exclude_regex", [])
+            _compile_regex_list(base_exclude, "base Databricks cluster.exclude_regex")
+            # Preserve every trigger rule on base, and intersect exclude_regex so a PR cannot exclude itself.
             patterns = list(dict.fromkeys([*base_patterns, *patterns]))
             exclusive = list(dict.fromkeys([*base_exclusive, *exclusive]))
+            base_exclude_set = set(base_exclude)
+            exclude_patterns = [pat for pat in exclude_patterns if pat in base_exclude_set]
             # Read narrowing rules strictly from base (old 2-key base fails closed to None).
             delta_only = _parse_delta_only(base_cluster.get("delta_only"), "base Databricks cluster.delta_only")
             single_runtime = _parse_single_runtime(
                 base_cluster.get("single_runtime"), "base Databricks cluster.single_runtime"
             )
-    return patterns, exclusive, ignored, delta_only, single_runtime
+    return patterns, exclusive, exclude_patterns, ignored, delta_only, single_runtime
 
 
-def _non_ignored_paths(paths, ignored):
-    """Filter out documentation and image paths matching the shared ignore globs."""
+def _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns):
+    """Filter out shared ignore_paths and non-exclusive cluster.exclude_regex paths."""
+    exclude_re = re.compile("|".join(f"(?:{p})" for p in exclude_patterns), re.DOTALL) if exclude_patterns else None
+    exclusive_set = set(exclusive)
     result = []
     for path in map(os.fsdecode, paths):
-        # Only filename extensions are case-insensitive; Git directory names are literal.
-        if any(fnmatchcase(path.lower() if glob.startswith("*.") else path, glob) for glob in ignored):
+        if matches_ignore(path, ignored):
+            continue
+        if path not in exclusive_set and exclude_re is not None and exclude_re.search(path):
             continue
         result.append(path)
     return result
 
 
-def cluster_impact(paths, *, git=None, base=None):
+def cluster_impact(paths, *, repo=None, base=None):
     """Decide whether the non-documentation paths need a Databricks cluster."""
-    patterns, exclusive, ignored, _, _ = _load_cluster_rules(git, base)
+    patterns, exclusive, exclude_patterns, ignored, _, _ = _load_cluster_rules(repo, base)
     match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
-    for path in _non_ignored_paths(paths, ignored):
+    for path in _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns):
         if path in exclusive or match.search(path):
             return True
     return False
@@ -190,11 +196,11 @@ def _pytestmark_has_delta_lake(tree, required_markers):
     return marked
 
 
-def _all_tests_marked_delta_lake(git, base, merge, path, required_markers):
+def _all_tests_marked_delta_lake(repo, base, merge, path, required_markers):
     """Verify via AST on both base and merge that every test in path executes under `-m delta_lake`."""
     found = False
     for rev in (base, merge):
-        raw = _read_blob(git, rev, path, optional=True)
+        raw = read_git_blob(repo, rev, path, optional=True)
         if raw is None:
             continue
         found = True
@@ -224,45 +230,31 @@ def _all_tests_marked_delta_lake(git, base, merge, path, required_markers):
     return found
 
 
-def _is_pure_delta(git, base, merge, path, delta_only):
+def _is_pure_delta(repo, base, merge, path, delta_only):
     """Return whether a path is exclusively Delta Lake code or a fully @delta_lake-marked test."""
     if any(pattern.match(path) for pattern in delta_only["dir_patterns"]):
         return True
     if (path not in delta_only["exclude_files"]
             and any(pattern.fullmatch(path) for pattern in delta_only["marked_test_patterns"])):
-        return _all_tests_marked_delta_lake(git, base, merge, path, delta_only["required_markers"])
+        return _all_tests_marked_delta_lake(repo, base, merge, path, delta_only["required_markers"])
     return False
 
 
-def _select_modes(git, base, merge, non_ignored, delta_only):
-    """Narrow to DELTA_LAKE_ONLY only when every non-ignored changed file is pure Delta-only."""
+def _select_modes(repo, base, merge, effective_paths, delta_only):
+    """Narrow to DELTA_LAKE_ONLY only when every effective changed file is pure Delta-only."""
     try:
-        if delta_only and non_ignored and all(
-                _is_pure_delta(git, base, merge, path, delta_only) for path in non_ignored):
+        if delta_only and effective_paths and all(
+                _is_pure_delta(repo, base, merge, path, delta_only) for path in effective_paths):
             return list(DELTA_MODES)
     except Exception as exc:
         print(f"::warning::Databricks mode narrowing failed; using default modes: {exc}", file=sys.stderr)
     return list(DEFAULT_MODES)
 
 
-def _read_blob(git, rev, path, *, optional=False):
-    """Read a bounded Git blob at rev:path, returning None when optional and absent."""
-    spec = f"{rev}:{path}"
-    try:
-        size = int(git("cat-file", "-s", spec, quiet=optional))
-    except subprocess.CalledProcessError:
-        if optional:
-            return None
-        raise
-    if size > MAX_BLOB_BYTES:
-        raise ValueError(f"Git blob too large: {spec}")
-    return git("cat-file", "blob", spec)
-
-
-def _db_profile_metadata(git, rev):
+def _db_profile_metadata(repo, rev, pom_cache):
     """Load the shimpler source graph and active non-SNAPSHOT DBR profiles at rev."""
-    pom_bytes = _read_blob(git, rev, "scala2.13/pom.xml")
-    graph = load_source_graph(io.BytesIO(pom_bytes))
+    graph = load_pom_graph(repo, rev, "scala2.13/pom.xml", cache=pom_cache)
+    pom_bytes = read_git_blob(repo, rev, "scala2.13/pom.xml")
     pom = ET.fromstring(pom_bytes)
     props = pom.find("{*}properties")
     if props is None:
@@ -286,7 +278,7 @@ def _db_profile_metadata(git, rev):
             raise ValueError(f"Unexpected Spark version source for {release}")
         provider = (f"sql-plugin/src/main/spark{shim}/scala/com/nvidia/spark/rapids/"
                     f"shims/spark{shim}/SparkShimServiceProvider.scala")
-        matches = PROVIDER.findall(_read_blob(git, rev, provider).decode("utf-8"))
+        matches = PROVIDER.findall(read_git_blob(repo, rev, provider).decode("utf-8"))
         if len(matches) != 1:
             raise ValueError(f"Expected one explicit DatabricksShimVersion in {provider}")
         major, minor, patch, runtime = matches[0]
@@ -312,41 +304,40 @@ def _first_match(patterns, path):
     return None
 
 
-def _select_runtimes(git, base, merge, non_ignored, single_runtime):
-    """Narrow to affected DBRs when every non-ignored file targets exact DBR shim/delta profiles."""
-    if not single_runtime or not non_ignored:
+def _select_runtimes(repo, base, merge, effective_paths, single_runtime):
+    """Narrow to affected DBRs when every effective file targets exact DBR shim/delta profiles."""
+    if not single_runtime or not effective_paths:
         return None
     shim_patterns = single_runtime["shim_patterns"]
     delta_module_patterns = single_runtime["delta_module_patterns"]
-    if not all(_first_match(shim_patterns, p) or _first_match(delta_module_patterns, p) for p in non_ignored):
+    if not all(_first_match(shim_patterns, p) or _first_match(delta_module_patterns, p) for p in effective_paths):
         return None
     try:
-        base_graph, base_shims, base_modules = _db_profile_metadata(git, base)
-        merge_graph, merge_shims, merge_modules = _db_profile_metadata(git, merge)
+        _, resolver_mod, selectors_mod, external_targets = load_shimpler_modules()
+        pom_cache = {}
+        base_graph, base_shims, base_modules = _db_profile_metadata(repo, base, pom_cache)
+        merge_graph, merge_shims, merge_modules = _db_profile_metadata(repo, merge, pom_cache)
         if not merge_shims or base_shims != merge_shims or len(merge_shims) < 2:
             return None
         active_shims = set(merge_shims)
         affected = set()
         delta_poms = {}
-        for path in non_ignored:
+        for path in effective_paths:
             if _first_match(shim_patterns, path):
                 file_shims = set()
                 found = False
                 for rev, graph in ((base, base_graph), (merge, merge_graph)):
-                    raw = _read_blob(git, rev, path, optional=True)
+                    raw = read_git_blob(repo, rev, path, optional=True)
                     if raw is None:
                         continue
                     found = True
-                    contents = raw.decode("utf-8")
-                    match = SHIM_COMMENT.search(contents)
-                    if match is None or contents.count("spark-rapids-shim-json-lines") != 2:
+                    selectors = parse_shim_selectors(
+                        raw.decode("utf-8"), graph, resolver_mod, selectors_mod, external_targets
+                    )
+                    if not selectors:
                         return None
-                    lines = [line.strip() for line in match.group(1).splitlines() if line.strip()]
-                    if not lines:
-                        return None
-                    for line in lines:
-                        selector = parse_selector_line(line, graph, EXTERNAL_EXACT_TARGETS)
-                        matched = selector_membership(graph, selector) & active_shims
+                    for selector in selectors:
+                        matched = selectors_mod.selector_membership(graph, selector) & active_shims
                         if matched:
                             if selector.kind != "exact" or any(graph[target] is not None for target in matched):
                                 return None
@@ -367,11 +358,11 @@ def _select_runtimes(git, base, merge, non_ignored, single_runtime):
                     for rev in (base, merge):
                         key = (rev, other)
                         if key not in delta_poms:
-                            pom_213 = _read_blob(
-                                git, rev, f"scala2.13/delta-lake/delta-spark{other}/pom.xml", optional=True
+                            pom_213 = read_git_blob(
+                                repo, rev, f"scala2.13/delta-lake/delta-spark{other}/pom.xml", optional=True
                             )
-                            pom_root = _read_blob(
-                                git, rev, f"delta-lake/delta-spark{other}/pom.xml", optional=True
+                            pom_root = read_git_blob(
+                                repo, rev, f"delta-lake/delta-spark{other}/pom.xml", optional=True
                             )
                             if pom_213 is None and pom_root is None:
                                 return None
@@ -398,12 +389,9 @@ def select(repo, base, head, merge, title):
     if not title.strip():
         raise ValueError("Missing authenticated PR title")
 
-    def git(*args, quiet=False):
+    def git(*args):
         """Read the requested objects without honoring local Git replacement refs."""
-        kwargs = {"timeout": 30}
-        if quiet:
-            kwargs["stderr"] = subprocess.DEVNULL
-        return subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), *args], **kwargs)
+        return subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), *args], timeout=30)
 
     # Even a skip must be for the currently authorized head merged into its exact base.
     lineage = git("rev-list", "--no-walk", "--parents", merge, "--").decode("ascii").split()
@@ -426,14 +414,16 @@ def select(repo, base, head, merge, title):
         else:
             try:
                 paths = diff.rstrip(b"\0").split(b"\0") if diff else []
-                patterns, exclusive, ignored, delta_only, single_runtime = _load_cluster_rules(git, base)
-                non_ignored = _non_ignored_paths(paths, ignored)
+                patterns, exclusive, exclude_patterns, ignored, delta_only, single_runtime = _load_cluster_rules(
+                    repo, base
+                )
+                effective = _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns)
                 match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
-                run = any(path in exclusive or match.search(path) for path in non_ignored)
+                run = any(path in exclusive or match.search(path) for path in effective)
                 reason = "databricks-path" if run else "no-databricks-impact"
                 if run:
-                    modes = _select_modes(git, base, merge, non_ignored, delta_only)
-                    runtimes = _select_runtimes(git, base, merge, non_ignored, single_runtime)
+                    modes = _select_modes(repo, base, merge, effective, delta_only)
+                    runtimes = _select_runtimes(repo, base, merge, effective, single_runtime)
             except Exception as exc:
                 print(
                     f"::warning::Databricks impact selection failed; running full default CI_PART1/CI_PART2 across all runtimes: {exc}",
