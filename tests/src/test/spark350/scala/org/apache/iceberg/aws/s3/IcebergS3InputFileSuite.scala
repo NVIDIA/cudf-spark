@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["350","351","352","353","354","355","356","357","358","359"],"carryForward":"none"}
+{"spark":["350"],"carryForward":"all"}
 {"spark":["400","411"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
 package org.apache.iceberg.aws.s3

@@ -15,8 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["350","351","352","353","354","355","356","357","358","359"],"carryForward":"none"}
-{"spark":["400"],"carryForward":"all"}
+{"spark":["350","400"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.iceberg.spark.source
 
