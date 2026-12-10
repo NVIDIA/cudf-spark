@@ -781,6 +781,57 @@ def test_impact_zero():
         self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["CI_PART1", "CI_PART2"], None))
         self.assertEqual([r["group"] for r in rows], ["db-17.3-part1", "db-17.3-part2", "db-18.3-part1", "db-18.3-part2"])
 
+    def test_config_driven_rules_work_without_script_edits(self):
+        repo = source.HERE.parents[2]
+        rules = json.loads((repo / select_impact.RULES_PATH).read_text())
+        # Add a custom module_route, ut_rules.full_only_suites entry, and it_special_phases file purely via JSON.
+        custom_rules = json.loads(json.dumps(rules))
+        custom_rules["path_owners"]["custom-mod/**"] = "custom_route"
+        custom_rules["module_routes"]["custom_route"] = {
+            "unit": "full",
+            "integration": {"shard": 1, "scalas": ["2.12"]},
+        }
+        custom_rules["ut_rules"]["full_only_suites"].append("ImpactFixtureSuite")
+        custom_rules["it_special_phases"]["files"][Path(self.python).name] = 2
+
+        custom_base = self.commit_from(self.base, {
+            select_impact.RULES_PATH: json.dumps(custom_rules),
+        })
+        # Custom module route activates purely from JSON.
+        self.assertEqual(
+            self.plan(custom_base, self.commit_from(custom_base, {"custom-mod/src/A.scala": "object A\n"})),
+            {"unit": None, "integration": {1: None}, "integration_scalas": ["2.12"]},
+        )
+        # Adding ImpactFixtureSuite to ut_rules.full_only_suites widens its edits to full UT (0 IT).
+        self.assertEqual(
+            self.plan(custom_base, self.commit_from(custom_base, {
+                self.scala: self.suite.replace("1 == 1", "2 == 2"),
+            })),
+            {"unit": None, "integration": {}},
+        )
+        # Adding self.python to it_special_phases.files routes edits to shard 2 full (0 UT).
+        self.assertEqual(
+            self.plan(custom_base, self.commit_from(custom_base, {
+                self.python: self.cases + "\ndef test_extra_special():\n    assert True\n",
+            })),
+            {"unit": [], "integration": {2: None}},
+        )
+
+        # Old 2-key base paths.json (without delta_only/single_runtime) fails closed to full CI_PART1/2 & all runtimes.
+        db_select = runpy.run_path(str(source.HERE / "select-impact.py"))["select"]
+        old_paths = json.loads((repo / select_impact.DB_RULES_PATH).read_text())
+        old_paths["cluster"] = {
+            "exclusive_files": old_paths["cluster"]["exclusive_files"],
+            "include_regex": old_paths["cluster"]["include_regex"],
+        }
+        old_db_base = self.commit_from(self.base, {
+            select_impact.DB_RULES_PATH: json.dumps(old_paths),
+        })
+        delta_head = self.commit_from(old_db_base, {"delta-lake/delta-spark410db183/src/main/scala/Tx.scala": "object Tx\n"})
+        delta_merge = self.make_merge(old_db_base, delta_head)
+        plan = db_select(self.root, old_db_base, delta_head, delta_merge, "Fix Delta")
+        self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["CI_PART1", "CI_PART2"], None))
+
 
 class SourceTest(unittest.TestCase):
     minimum_release = "90.12"

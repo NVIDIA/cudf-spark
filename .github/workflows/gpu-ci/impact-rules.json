@@ -35,7 +35,8 @@
     "integration_tests/src/test/spark*/**": "unit",
     "integration_tests/src/main/python/**": "integration",
     "integration_tests/src/test/resources/**": "integration",
-    "sql-plugin/src/main/spark*db*/**": "databricks_only",
+    "sql-plugin/src/main/spark*db*/**/*.scala": "databricks_only",
+    "sql-plugin/src/main/spark*db*/**/*.java": "databricks_only",
     "delta-lake/delta-spark*db*/**": "databricks_only",
     "scala2.13/delta-lake/delta-spark*db*/**": "databricks_only",
     "delta-lake/common/src/main/databricks/**": "databricks_only",
@@ -45,6 +46,64 @@
     "iceberg-common/**": "iceberg",
     "scala2.13/iceberg/**": "iceberg",
     "scala2.13/iceberg-common/**": "iceberg"
+  },
+  "module_routes": {
+    "iceberg": {
+      "unit": "full",
+      "integration": {
+        "shard": 2,
+        "scalas": ["2.13"]
+      }
+    }
+  },
+  "databricks_shim_globs": [
+    "sql-plugin/src/main/spark*db*/**/*.scala",
+    "sql-plugin/src/main/spark*db*/**/*.java"
+  ],
+  "ut_rules": {
+    "full_only_suites": [
+      "FileCacheIntegrationSuite",
+      "DeltaRuntimeShimSuite",
+      "GpuDeletionVectorWriterSuite"
+    ],
+    "shim_dependencies": {
+      "411": [["2.13", "401"]]
+    },
+    "versioned_path_prefixes": [
+      "tests/src/test/",
+      "integration_tests/src/test/"
+    ]
+  },
+  "it_special_phases": {
+    "files": {
+      "avro_test.py": 1,
+      "regexp_test.py": 1,
+      "regexp_no_unicode_test.py": 1,
+      "noop_write_test.py": 2,
+      "path_character_test.py": "full",
+      "delta_lake_catalog_managed_test.py": 1,
+      "delta_lake_catalog_rest_test.py": 1
+    },
+    "prefixes": {
+      "iceberg/": 2
+    },
+    "markers": {
+      "tz_sensitive_test": 1,
+      "unity_catalog": 1,
+      "regexp": 1,
+      "shuffle_test": 2,
+      "iceberg": 2,
+      "iceberg_fast_test": 2
+    },
+    "phase_only_markers": [
+      "unity_catalog",
+      "iceberg",
+      "iceberg_fast_test"
+    ],
+    "excluded_shell_refs": [
+      "jenkins/databricks/**",
+      "jenkins/spark-tests.sh"
+    ]
   },
   "scala_suite_bases": [
     "AnyFunSuite",

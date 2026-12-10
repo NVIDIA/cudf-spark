@@ -17,7 +17,11 @@ standalone UT or IT. Each runtime/part job in **GPU CI** runs its own workload a
 shows its build and test logs. Failed or missing results block the **GPU CI gate**.
 
 [paths.json](paths.json) separates the CPU helper-test paths from the cluster
-selection rules.
+selection and narrowing rules (`cluster.include_regex`, `cluster.exclusive_files`,
+`cluster.delta_only`, and `cluster.single_runtime`). Narrowing rules are read from
+the target base branch so a PR cannot weaken its own coverage; older target
+branches without `delta_only` or `single_runtime` default to full `CI_PART1`/`CI_PART2`
+across all supported DBRs.
 
 On the driver, the [build script](../../../jenkins/databricks/build.sh) caches the
 maven distribution and the [test script](../../../jenkins/databricks/test.sh)

@@ -12,6 +12,7 @@ Examples (paths relative to tests/src/test/scala/com/nvidia/spark/rapids/):
 
 from functools import lru_cache
 import io
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -20,22 +21,61 @@ import xml.etree.ElementTree as ET
 
 
 SUITE_PATH = re.compile(r"tests/src/test/scala/((?:[a-zA-Z_]\w*/)+)([A-Z]\w*Suite)\.scala", re.ASCII)
-SCALA_TEST_PATH = re.compile(
-    r"(?:tests|integration_tests|sql-plugin|udf-compiler)/src/test/scala-(2\.12|2\.13)/.+",
+SUITE_NAME = re.compile(r"[A-Za-z_]\w*", re.ASCII)
+SCALA_VERSION_SUFFIX = re.compile(r"scala-(2\.12|2\.13)/.+", re.ASCII)
+SHIM_SOURCE_SUFFIX = re.compile(
+    r"(spark[0-9]{3}[a-z0-9]*)/(java|scala(?:-(2\.12|2\.13))?)/(.+\.(?:scala|java))",
     re.ASCII,
 )
-SHIM_TEST_PATH = re.compile(
-    r"(tests|integration_tests|sql-plugin)/src/test/(spark[0-9]{3}[a-z0-9]*)/"
-    r"(java|scala(?:-(2\.12|2\.13))?)/(.+\.(?:scala|java))",
-    re.ASCII,
-)
-SPECIAL_SUITES = frozenset({
-    "FileCacheIntegrationSuite",
-    "DeltaRuntimeShimSuite",
-    "GpuDeletionVectorWriterSuite",
-})
+UT_RULE_KEYS = frozenset({"full_only_suites", "shim_dependencies", "versioned_path_prefixes"})
 POM_FOR_SCALA = {"2.12": "pom.xml", "2.13": "scala2.13/pom.xml"}
+LOCAL_RULES_PATH = Path(__file__).resolve().with_name("impact-rules.json")
 TRUSTED_BUILD_DIR = Path(__file__).resolve().parents[3] / "build"
+
+
+def _resolve_ut_rules(ut_rules):
+    """Validate explicit ut_rules or load ut_rules from the local impact-rules.json."""
+    if ut_rules is None:
+        data = json.loads(LOCAL_RULES_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or "ut_rules" not in data:
+            raise ValueError("Missing ut_rules in local impact-rules.json")
+        ut_rules = data["ut_rules"]
+    if not isinstance(ut_rules, dict) or not ut_rules.keys() <= UT_RULE_KEYS:
+        raise ValueError("Invalid ut_rules structure")
+
+    raw_suites = ut_rules.get("full_only_suites", ())
+    if (not isinstance(raw_suites, (list, tuple, set, frozenset))
+            or not all(isinstance(s, str) and SUITE_NAME.fullmatch(s) for s in raw_suites)):
+        raise ValueError("full_only_suites must be a list of literal suite names")
+    full_only_suites = frozenset(raw_suites)
+
+    raw_deps = ut_rules.get("shim_dependencies", {})
+    if not isinstance(raw_deps, dict):
+        raise ValueError("shim_dependencies must be a mapping")
+    shim_dependencies = {}
+    for target, pairs in raw_deps.items():
+        if not isinstance(target, str) or not target or not isinstance(pairs, (list, tuple)):
+            raise ValueError(f"Invalid shim_dependencies entry for {target!r}")
+        normalized = []
+        for pair in pairs:
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                    or not all(isinstance(v, str) and v for v in pair)):
+                raise ValueError(f"Invalid shim_dependencies target pair for {target!r}")
+            normalized.append((pair[0], pair[1]))
+        shim_dependencies[target] = tuple(normalized)
+
+    raw_prefixes = ut_rules.get("versioned_path_prefixes", ())
+    if not isinstance(raw_prefixes, (list, tuple)):
+        raise ValueError("versioned_path_prefixes must be a list of path prefixes")
+    prefixes = []
+    for prefix in raw_prefixes:
+        if (not isinstance(prefix, str) or not prefix or not prefix.endswith("/")
+                or prefix.startswith("/") or ".." in prefix.split("/")
+                or not all(re.fullmatch(r"[A-Za-z0-9_.-]+", seg, re.ASCII) for seg in prefix.rstrip("/").split("/"))):
+            raise ValueError(f"Invalid versioned_path_prefixes entry: {prefix!r}")
+        prefixes.append(prefix)
+    versioned_path_prefixes = tuple(sorted(set(prefixes), key=len, reverse=True))
+    return full_only_suites, shim_dependencies, versioned_path_prefixes
 
 
 @lru_cache(maxsize=1)
@@ -248,7 +288,7 @@ def _ls_tree_entry(root, rev, path):
     return mode, oid
 
 
-def affected_suites(root, base, merge, paths, bases):
+def affected_suites(root, base, merge, paths, bases, *, ut_rules=None):
     """Return sorted leaf suite FQCNs. An empty list means run the full plan, never skip."""
     def git(*args):
         """Read UTF-8 Git output for the suite comparison."""
@@ -258,6 +298,7 @@ def affected_suites(root, base, merge, paths, bases):
         return []
     suites = []
     try:
+        full_only_suites, _, _ = _resolve_ut_rules(ut_rules)
         for rev in (base, merge):
             subprocess.check_output(
                 ["git", "rev-parse", "--verify", "-q", f"{rev}^{{commit}}"],
@@ -269,7 +310,7 @@ def affected_suites(root, base, merge, paths, bases):
             if not match:
                 return []
             package, name = match[1][:-1].replace("/", "."), match[2]
-            if name in SPECIAL_SUITES:
+            if name in full_only_suites:
                 return []
             merge_entry = _ls_tree_entry(root, merge, path)
             if merge_entry is None or merge_entry[0] != "100644":
@@ -292,7 +333,7 @@ def affected_suites(root, base, merge, paths, bases):
             if refs.returncode != 1:  # A reference or a failed lookup keeps full coverage.
                 return []
             suites.append(f"{package}.{name}")
-    except (OSError, UnicodeError, subprocess.CalledProcessError):
+    except (OSError, UnicodeError, ValueError, TypeError, subprocess.CalledProcessError):
         return []
     return sorted(set(suites))
 
@@ -339,9 +380,9 @@ def _parse_git_variant(root, rev, physical, logical, valid_targets, resolver_mod
     return resolver_mod.SourceVariant(logical, physical, selectors)
 
 
-def _list_test_blobs(root, rev, module):
-    """Return {repo_path: blob_oid} for regular files under <module>/src/test at rev."""
-    raw = subprocess.check_output(["git", "ls-tree", "-r", "-z", rev, "--", f"{module}/src/test"], cwd=root)
+def _list_test_blobs(root, rev, prefix):
+    """Return {repo_path: blob_oid} for regular files under a versioned test prefix at rev."""
+    raw = subprocess.check_output(["git", "ls-tree", "-r", "-z", rev, "--", prefix.rstrip("/")], cwd=root)
     blobs = {}
     if not raw:
         return blobs
@@ -353,12 +394,15 @@ def _list_test_blobs(root, rev, module):
     return blobs
 
 
-def affected_ut_shims(root, base, merge, paths, configured_shims):
+def affected_ut_shims(root, base, merge, paths, configured_shims, *, ut_rules=None):
     """Map versioned UT shim edits to exact (scala, shim) tuples from configured_shims, or None for full UT."""
     configured = {(str(scala), str(shim)) for scala, shim in configured_shims}
     if not paths or not configured:
         return None
     try:
+        _, shim_dependencies, versioned_path_prefixes = _resolve_ut_rules(ut_rules)
+        if not versioned_path_prefixes:
+            return None
         graph_mod, resolver_mod, selectors_mod, targets_mod = _shimpler_modules()
         needed_scalas = {scala for scala, _ in configured}
         graphs = {}
@@ -376,7 +420,12 @@ def affected_ut_shims(root, base, merge, paths, configured_shims):
         selected = set()
 
         for path in paths:
-            scala_match = SCALA_TEST_PATH.fullmatch(path)
+            prefix = next((p for p in versioned_path_prefixes if path.startswith(p)), None)
+            if prefix is None:
+                return None
+            rest = path[len(prefix):]
+
+            scala_match = SCALA_VERSION_SUFFIX.fullmatch(rest)
             if scala_match:
                 matched = {(s, v) for s, v in configured if s == scala_match[1]}
                 if not matched:
@@ -384,25 +433,25 @@ def affected_ut_shims(root, base, merge, paths, configured_shims):
                 selected.update(matched)
                 continue
 
-            shim_match = SHIM_TEST_PATH.fullmatch(path)
+            shim_match = SHIM_SOURCE_SUFFIX.fullmatch(rest)
             if not shim_match:
                 return None
 
-            module, _owner, language, forced_scala, rel = shim_match.groups()
+            _owner, language, forced_scala, rel = shim_match.groups()
             logical = f"src/test/{language}/{rel}"
             sibling_re = re.compile(
-                rf"^{re.escape(module)}/src/test/spark[0-9]{{3}}[a-z0-9]*/{re.escape(language)}/{re.escape(rel)}$",
+                rf"^{re.escape(prefix)}spark[0-9]{{3}}[a-z0-9]*/{re.escape(language)}/{re.escape(rel)}$",
                 re.ASCII,
             )
             variants = {}
             blob_oids = {}
             for rev in (base, merge):
-                key = (rev, module)
+                key = (rev, prefix)
                 if key not in tree_cache:
-                    tree_cache[key] = _list_test_blobs(root, rev, module)
-                module_blobs = tree_cache[key]
-                siblings = sorted(p for p in module_blobs if sibling_re.fullmatch(p))
-                blob_oids[rev] = {p: module_blobs[p] for p in siblings}
+                    tree_cache[key] = _list_test_blobs(root, rev, prefix)
+                prefix_blobs = tree_cache[key]
+                siblings = sorted(p for p in prefix_blobs if sibling_re.fullmatch(p))
+                blob_oids[rev] = {p: prefix_blobs[p] for p in siblings}
                 variants[rev] = [
                     _parse_git_variant(
                         root, rev, phys, logical, valid_targets[rev],
@@ -429,9 +478,10 @@ def affected_ut_shims(root, base, merge, paths, configured_shims):
             matched = affected_targets & configured
             if not matched:
                 return None  # Unrepresented shim (e.g. 500/421/411-only/DB) or no-op fails safe to full UT.
-            # unit-213-1 (2.13/401) also runs Delta 4.3 tests on 411; keep it if 411 is affected alongside another shim.
-            if ("2.13", "411") in affected_targets and ("2.13", "401") in configured:
-                matched.add(("2.13", "401"))
+            for _scala, target in affected_targets:
+                for dep_pair in shim_dependencies.get(target, ()):
+                    if dep_pair in configured:
+                        matched.add(dep_pair)
             selected.update(matched)
 
         return sorted(selected) if selected else None

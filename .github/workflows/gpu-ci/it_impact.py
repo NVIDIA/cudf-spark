@@ -12,6 +12,7 @@
 #   parquet_test.py (imported by other tests): edit module-level helper -> {} (full IT)
 
 import ast
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -19,33 +20,67 @@ import warnings
 
 from it import TEST_ROOT, shard_for
 
-# Special standalone it.sh phases and the shard that runs them.
-SPECIAL_PHASE_FILES = {
-    "avro_test.py": 1,
-    "regexp_test.py": 1,
-    "regexp_no_unicode_test.py": 1,
-    "noop_write_test.py": 2,
-    "path_character_test.py": 2,
-}
-# Files driven by a dedicated phase on one shard whose tests skip in default baseline.
-UNITY_CATALOG_FILES = frozenset({
-    "delta_lake_catalog_managed_test.py",
-    "delta_lake_catalog_rest_test.py",
-})
-SPECIAL_PHASE_MARKERS = {
-    "tz_sensitive_test": 1,
-    "unity_catalog": 1,
-    "regexp": 1,
-    "shuffle_test": 2,
-    "iceberg": 2,
-    "iceberg_fast_test": 2,
-}
-# Markers skipped by default baseline runs unless their special phase passes its flag.
-PHASE_ONLY_MARKERS = frozenset({"unity_catalog", "iceberg", "iceberg_fast_test"})
+LOCAL_RULES_PATH = Path(__file__).resolve().parent / "impact-rules.json"
+SPECIAL_PHASE_KEYS = frozenset({"files", "prefixes", "markers", "phase_only_markers", "excluded_shell_refs"})
 FORBIDDEN_HOOKS = frozenset({"pytest_plugins", "pytest_collection_modifyitems", "pytest_generate_tests"})
 TEST_FILE_RE = re.compile(r"[a-z0-9_]+_test\.py")
-ICEBERG_FILE_RE = re.compile(r"iceberg/[a-z0-9_]+_test\.py")
+REL_TEST_FILE_RE = re.compile(r"(?:[a-z0-9_]+/)*[a-z0-9_]+_test\.py")
 TEST_FUNC_RE = re.compile(r"test_[a-zA-Z0-9_]+")
+MARKER_NAME_RE = re.compile(r"[A-Za-z_]\w*", re.ASCII)
+PREFIX_RE = re.compile(r"(?:[a-z0-9_]+/)+")
+
+
+def _valid_route(value, *, allow_full):
+    """Return True for a shard route (1 or 2), plus 'full' when permitted."""
+    if type(value) is int and value in (1, 2):
+        return True
+    return allow_full and value == "full"
+
+
+def _load_special_phases(special_phases):
+    """Validate and normalize special-phase config, loading from local impact-rules.json when None."""
+    if special_phases is None:
+        raw_rules = json.loads(LOCAL_RULES_PATH.read_text(encoding="utf-8"))
+        if not isinstance(raw_rules, dict) or "it_special_phases" not in raw_rules:
+            raise ValueError("Missing it_special_phases in local impact-rules.json")
+        special_phases = raw_rules["it_special_phases"]
+    if not isinstance(special_phases, dict) or set(special_phases) != SPECIAL_PHASE_KEYS:
+        raise ValueError("Invalid it_special_phases schema")
+
+    files = special_phases["files"]
+    if not isinstance(files, dict) or any(
+            not isinstance(k, str) or not REL_TEST_FILE_RE.fullmatch(k) or not _valid_route(v, allow_full=True)
+            for k, v in files.items()):
+        raise ValueError("Invalid it_special_phases.files")
+
+    prefixes = special_phases["prefixes"]
+    if not isinstance(prefixes, dict) or any(
+            not isinstance(k, str) or not PREFIX_RE.fullmatch(k) or not _valid_route(v, allow_full=True)
+            for k, v in prefixes.items()):
+        raise ValueError("Invalid it_special_phases.prefixes")
+
+    markers = special_phases["markers"]
+    if not isinstance(markers, dict) or any(
+            not isinstance(k, str) or not MARKER_NAME_RE.fullmatch(k) or not _valid_route(v, allow_full=False)
+            for k, v in markers.items()):
+        raise ValueError("Invalid it_special_phases.markers")
+
+    phase_only = special_phases["phase_only_markers"]
+    if not isinstance(phase_only, list) or any(not isinstance(m, str) or m not in markers for m in phase_only):
+        raise ValueError("Invalid it_special_phases.phase_only_markers")
+
+    excluded = special_phases["excluded_shell_refs"]
+    if not isinstance(excluded, list) or any(
+            not isinstance(p, str) or not p or p.startswith(("-", ":(")) for p in excluded):
+        raise ValueError("Invalid it_special_phases.excluded_shell_refs")
+
+    return {
+        "files": dict(files),
+        "prefixes": sorted(prefixes.items(), key=lambda item: len(item[0]), reverse=True),
+        "markers": dict(markers),
+        "phase_only_markers": frozenset(phase_only),
+        "excluded_shell_refs": tuple(excluded),
+    }
 
 
 def _git_show_optional(root, rev, path):
@@ -59,13 +94,13 @@ def _git_show_optional(root, rev, path):
     return subprocess.check_output(["git", "show", f"{rev}:{path}"], cwd=root).decode("utf-8")
 
 
-def _special_markers_in_node(node):
+def _special_markers_in_node(node, phase_markers):
     """Return any special-phase marker names referenced as identifiers or attributes in an AST node."""
     found = set()
     for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and sub.id in SPECIAL_PHASE_MARKERS:
+        if isinstance(sub, ast.Name) and sub.id in phase_markers:
             found.add(sub.id)
-        elif isinstance(sub, ast.Attribute) and sub.attr in SPECIAL_PHASE_MARKERS:
+        elif isinstance(sub, ast.Attribute) and sub.attr in phase_markers:
             found.add(sub.attr)
     return found
 
@@ -437,13 +472,13 @@ def _transitive_decorator_defs(nodes, defs_by_name):
     return result
 
 
-def _transitive_special_markers(nodes, defs_by_name):
+def _transitive_special_markers(nodes, defs_by_name, phase_markers):
     """Collect special-phase markers on nodes and on module definitions they reference."""
     found = set()
     for node in nodes:
-        found.update(_special_markers_in_node(node))
+        found.update(_special_markers_in_node(node, phase_markers))
     for defn in _transitive_decorator_defs(nodes, defs_by_name):
-        found.update(_special_markers_in_node(defn))
+        found.update(_special_markers_in_node(defn, phase_markers))
     return found
 
 
@@ -457,12 +492,17 @@ def _decorators_allowed(nodes, defs_by_name, decorators):
     return True
 
 
-def _python_importers(root, rev, path):
+def _exclude_pathspecs(excluded_refs, path):
+    """Build git grep pathspec exclusions from configured excluded refs plus the changed file."""
+    return [*(f":(exclude){ref}" for ref in excluded_refs), f":(exclude){path}"]
+
+
+def _python_importers(root, rev, path, excluded_refs):
     """Inspect other Python files at rev for imports or dynamic references to path's module stem."""
     stem = Path(path).stem
     found = subprocess.run(
         ["git", "grep", "-I", "-l", "-z", "-F", "-w", "-e", stem, rev, "--",
-         "*.py", ":(exclude)jenkins/databricks/**", f":(exclude){path}"],
+         "*.py", *_exclude_pathspecs(excluded_refs, path)],
         capture_output=True, cwd=root, encoding="utf-8")
     if found.returncode == 1:
         return False, False, set()
@@ -493,14 +533,13 @@ def _python_importers(root, rev, path):
     return is_imported, wildcard_or_module, imported_names
 
 
-def _shell_referenced(root, rev, path, names=()):
+def _shell_referenced(root, rev, path, excluded_refs, names=()):
     """Check whether standalone shell scripts at rev reference the module stem or test names."""
     words = [Path(path).stem, *names]
     patterns = [arg for word in words for arg in ("-e", word)]
     found = subprocess.run(
         ["git", "grep", "-I", "-l", "-z", "-F", "-w", *patterns, rev, "--",
-         "*.sh", ":(exclude)jenkins/databricks/**", ":(exclude)jenkins/spark-tests.sh",
-         f":(exclude){path}"],
+         "*.sh", *_exclude_pathspecs(excluded_refs, path)],
         capture_output=True, cwd=root, encoding="utf-8")
     if found.returncode == 1:
         return False
@@ -508,14 +547,14 @@ def _shell_referenced(root, rev, path, names=()):
     return True
 
 
-def _test_names_referenced_in_py(root, rev, path, names):
+def _test_names_referenced_in_py(root, rev, path, excluded_refs, names):
     """Check whether other Python files at rev reference any of the given test names."""
     if not names:
         return False
     patterns = [arg for word in names for arg in ("-e", word)]
     found = subprocess.run(
         ["git", "grep", "-I", "-l", "-z", "-F", "-w", *patterns, rev, "--",
-         "*.py", ":(exclude)jenkins/databricks/**", f":(exclude){path}"],
+         "*.py", *_exclude_pathspecs(excluded_refs, path)],
         capture_output=True, cwd=root, encoding="utf-8")
     if found.returncode == 1:
         return False
@@ -530,9 +569,9 @@ def _test_names_referenced_in_py(root, rev, path, names):
     return False
 
 
-def _route_special_shards(special_markers, all_phase_only, file_shard):
+def _route_special_shards(special_markers, all_phase_only, file_shard, phase_markers):
     """Resolve special-phase markers to a single full shard, or None when cross-shard full IT is needed."""
-    phase_shards = {SPECIAL_PHASE_MARKERS[m] for m in special_markers}
+    phase_shards = {phase_markers[m] for m in special_markers}
     needed = set(phase_shards)
     if not all_phase_only:
         needed.add(file_shard)
@@ -546,20 +585,22 @@ def _file_has_tests(mod):
     return bool(mod["tests"] or mod["class_tests"])
 
 
-def _known_decorators(decorators):
+def _known_decorators(decorators, phase_markers):
     """Return allowed target decorators plus known special-phase marker names."""
     known = set(decorators)
-    for marker in SPECIAL_PHASE_MARKERS:
+    for marker in phase_markers:
         known.add(marker)
         known.add(f"pytest.mark.{marker}")
     return known
 
 
-def _evaluate_whole_file(mod_list, rel, file_shard, decorators):
+def _evaluate_whole_file(mod_list, rel, file_shard, decorators, phases):
     """Decide file target, single full phase shard, or full IT ({}) for a whole-file scope."""
     if not _file_has_tests(mod_list[-1]):
         return "full", None
-    known = _known_decorators(decorators)
+    phase_markers = phases["markers"]
+    phase_only_markers = phases["phase_only_markers"]
+    known = _known_decorators(decorators, phase_markers)
     all_special = set()
     all_phase_only = True
     for mod in mod_list:
@@ -568,41 +609,43 @@ def _evaluate_whole_file(mod_list, rel, file_shard, decorators):
         defs = _module_defs_by_name(mod["non_tests"])
         if not _decorators_allowed(mod["pm_marks"], defs, known):
             return "full", None
-        pm_special = _transitive_special_markers(mod["pm_marks"], defs)
+        pm_special = _transitive_special_markers(mod["pm_marks"], defs, phase_markers)
         all_special.update(pm_special)
-        pm_is_phase_only = bool(pm_special & PHASE_ONLY_MARKERS)
+        pm_is_phase_only = bool(pm_special & phase_only_markers)
         for fn in mod["tests"].values():
             if not _decorators_allowed(fn.decorator_list, defs, known):
                 return "full", None
-            fn_special = _transitive_special_markers(fn.decorator_list, defs)
+            fn_special = _transitive_special_markers(fn.decorator_list, defs, phase_markers)
             all_special.update(fn_special)
-            if not (pm_is_phase_only or (fn_special & PHASE_ONLY_MARKERS)):
+            if not (pm_is_phase_only or (fn_special & phase_only_markers)):
                 all_phase_only = False
         for cls, methods in mod["class_tests"]:
             if not _decorators_allowed(cls.decorator_list, defs, known):
                 return "full", None
-            cls_special = _transitive_special_markers(cls.decorator_list, defs)
+            cls_special = _transitive_special_markers(cls.decorator_list, defs, phase_markers)
             all_special.update(cls_special)
-            cls_is_phase_only = pm_is_phase_only or bool(cls_special & PHASE_ONLY_MARKERS)
+            cls_is_phase_only = pm_is_phase_only or bool(cls_special & phase_only_markers)
             for m in methods:
                 if not _decorators_allowed(m.decorator_list, defs, known):
                     return "full", None
-                m_special = _transitive_special_markers(m.decorator_list, defs)
+                m_special = _transitive_special_markers(m.decorator_list, defs, phase_markers)
                 all_special.update(m_special)
-                if not (cls_is_phase_only or (m_special & PHASE_ONLY_MARKERS)):
+                if not (cls_is_phase_only or (m_special & phase_only_markers)):
                     all_phase_only = False
 
     if all_special:
-        shard = _route_special_shards(all_special, all_phase_only, file_shard)
+        shard = _route_special_shards(all_special, all_phase_only, file_shard, phase_markers)
         return ("shard", shard) if shard is not None else ("full", None)
     return "targets", [rel]
 
 
-def _evaluate_test_subset(old_mod, new_mod, names, rel, file_shard, decorators):
+def _evaluate_test_subset(old_mod, new_mod, names, rel, file_shard, decorators, phases):
     """Decide node targets, single full phase shard, or full IT ({}) for specific test functions."""
     if not names:
         return "full", None
-    known = _known_decorators(decorators)
+    phase_markers = phases["markers"]
+    phase_only_markers = phases["phase_only_markers"]
+    known = _known_decorators(decorators, phase_markers)
     mods = [m for m in (old_mod, new_mod) if m is not None]
     all_special = set()
     all_phase_only = True
@@ -612,22 +655,22 @@ def _evaluate_test_subset(old_mod, new_mod, names, rel, file_shard, decorators):
         defs = _module_defs_by_name(mod["non_tests"])
         if not _decorators_allowed(mod["pm_marks"], defs, known):
             return "full", None
-        pm_special = _transitive_special_markers(mod["pm_marks"], defs)
+        pm_special = _transitive_special_markers(mod["pm_marks"], defs, phase_markers)
         all_special.update(pm_special)
-        pm_is_phase_only = bool(pm_special & PHASE_ONLY_MARKERS)
+        pm_is_phase_only = bool(pm_special & phase_only_markers)
         for name in names:
             fn = mod["tests"].get(name)
             if fn is None:
                 continue
             if not _decorators_allowed(fn.decorator_list, defs, known):
                 return "full", None
-            fn_special = _transitive_special_markers(fn.decorator_list, defs)
+            fn_special = _transitive_special_markers(fn.decorator_list, defs, phase_markers)
             all_special.update(fn_special)
-            if not (pm_is_phase_only or (fn_special & PHASE_ONLY_MARKERS)):
+            if not (pm_is_phase_only or (fn_special & phase_only_markers)):
                 all_phase_only = False
 
     if all_special:
-        shard = _route_special_shards(all_special, all_phase_only, file_shard)
+        shard = _route_special_shards(all_special, all_phase_only, file_shard, phase_markers)
         return ("shard", shard) if shard is not None else ("full", None)
     return "targets", [f"{rel}::{name}" for name in sorted(names)]
 
@@ -728,19 +771,34 @@ def _record_result(selected, shard, items):
         selected.setdefault(shard, []).extend(items)
 
 
-def affected_cases(root, base, merge, paths, decorators):
+def _match_prefix_route(rel, prefixes):
+    """Return the configured shard/'full' route for the longest matching prefix, or None."""
+    for prefix, route in prefixes:
+        if rel.startswith(prefix) and REL_TEST_FILE_RE.fullmatch(rel[len(prefix):]):
+            return route
+    return None
+
+
+def affected_cases(root, base, merge, paths, decorators, *, special_phases=None):
     """Return shard -> targeted pytest node IDs/filenames (or None for full shard), or {} for full IT."""
     if not paths:
         return {}
     selected = {}
     try:
+        phases = _load_special_phases(special_phases)
+        phase_files = phases["files"]
+        phase_prefixes = phases["prefixes"]
+        phase_markers = phases["markers"]
+        excluded_refs = phases["excluded_shell_refs"]
+
         for path in paths:
             rel_path = Path(path)
             if not rel_path.is_relative_to(TEST_ROOT):
                 return {}
             rel = rel_path.relative_to(TEST_ROOT).as_posix()
-            is_iceberg = bool(ICEBERG_FILE_RE.fullmatch(rel))
-            if not is_iceberg and not TEST_FILE_RE.fullmatch(rel):
+            file_route = phase_files.get(rel)
+            prefix_route = _match_prefix_route(rel, phase_prefixes) if file_route is None else None
+            if file_route is None and prefix_route is None and not TEST_FILE_RE.fullmatch(rel):
                 return {}
 
             old = _git_show_optional(root, base, path)
@@ -755,48 +813,45 @@ def affected_cases(root, base, merge, paths, decorators):
 
             file_shard = shard_for(rel, root)
 
-            # Iceberg subdirectory tests run under shard 2's --iceberg phases.
-            if is_iceberg:
+            # Files explicitly configured for special it.sh phases never exit-0 via default targeted mode.
+            if file_route is not None:
+                if file_route == "full":
+                    return {}
                 revs = (base, merge) if old is not None else (merge,)
-                if any(_python_importers(root, rev, path)[0] for rev in revs):
+                if any(_python_importers(root, rev, path, excluded_refs)[0] for rev in revs):
                     return {}
                 mods = [m for m in (old_mod, new_mod) if m is not None]
-                kind, payload = _evaluate_whole_file(mods, rel, file_shard, decorators)
-                if kind == "full" or (kind == "shard" and payload != 2) or (kind != "shard" and file_shard != 2):
+                if any(phase_markers[m] != file_route
+                       for mod in mods for m in _special_markers_in_node(mod["tree"], phase_markers)):
                     return {}
-                _record_result(selected, 2, None)
+                if file_route != file_shard:
+                    kind, payload = _evaluate_whole_file(mods, rel, file_shard, decorators, phases)
+                    if kind != "shard" or payload != file_route:
+                        return {}
+                _record_result(selected, file_route, None)
                 continue
 
-            # Files explicitly driven by special it.sh phases never exit-0 via default targeted mode.
-            if rel in SPECIAL_PHASE_FILES:
-                revs = (base, merge) if old is not None else (merge,)
-                if any(_python_importers(root, rev, path)[0] for rev in revs):
+            # Configured subdirectory prefixes (e.g. iceberg/) route to their configured shard or full IT.
+            if prefix_route is not None:
+                if prefix_route == "full":
                     return {}
-                phase_shard = SPECIAL_PHASE_FILES[rel]
-                mods = [m for m in (old_mod, new_mod) if m is not None]
-                if phase_shard != file_shard or any(
-                        SPECIAL_PHASE_MARKERS[m] != phase_shard
-                        for mod in mods for m in _special_markers_in_node(mod["tree"])):
-                    return {}
-                _record_result(selected, phase_shard, None)
-                continue
-
-            if rel in UNITY_CATALOG_FILES:
                 revs = (base, merge) if old is not None else (merge,)
-                if any(_python_importers(root, rev, path)[0] for rev in revs):
+                if any(_python_importers(root, rev, path, excluded_refs)[0] for rev in revs):
                     return {}
                 mods = [m for m in (old_mod, new_mod) if m is not None]
-                kind, payload = _evaluate_whole_file(mods, rel, file_shard, decorators)
-                if kind == "full" or (kind == "shard" and payload != 1) or (kind != "shard" and file_shard != 1):
+                kind, payload = _evaluate_whole_file(mods, rel, file_shard, decorators, phases)
+                if kind == "full" or (kind == "shard" and payload != prefix_route) or (
+                        kind != "shard" and file_shard != prefix_route):
                     return {}
-                _record_result(selected, 1, None)
+                _record_result(selected, prefix_route, None)
                 continue
 
             # Newly added top-level *_test.py file.
             if old is None:
-                if _python_importers(root, merge, path)[0] or _shell_referenced(root, merge, path):
+                if _python_importers(root, merge, path, excluded_refs)[0] or _shell_referenced(
+                        root, merge, path, excluded_refs):
                     return {}
-                kind, payload = _evaluate_whole_file([new_mod], rel, file_shard, decorators)
+                kind, payload = _evaluate_whole_file([new_mod], rel, file_shard, decorators, phases)
                 if kind == "full":
                     return {}
                 _record_result(selected, payload if kind == "shard" else file_shard,
@@ -831,12 +886,14 @@ def affected_cases(root, base, merge, paths, decorators):
                 if not affected_surviving:
                     return {}
                 for rev in (base, merge):
-                    _, wildcard_or_mod, imported_names = _python_importers(root, rev, path)
+                    _, wildcard_or_mod, imported_names = _python_importers(root, rev, path, excluded_refs)
                     if (wildcard_or_mod or (imported_names & (affected | deleted_tests))
-                            or _test_names_referenced_in_py(root, rev, path, affected | deleted_tests)
-                            or _shell_referenced(root, rev, path, affected | deleted_tests)):
+                            or _test_names_referenced_in_py(root, rev, path, excluded_refs, affected | deleted_tests)
+                            or _shell_referenced(root, rev, path, excluded_refs, affected | deleted_tests)):
                         return {}
-                kind, payload = _evaluate_test_subset(old_mod, new_mod, affected_surviving, rel, file_shard, decorators)
+                kind, payload = _evaluate_test_subset(
+                    old_mod, new_mod, affected_surviving, rel, file_shard, decorators, phases
+                )
                 if kind == "full":
                     return {}
                 _record_result(selected, payload if kind == "shard" else file_shard,
@@ -844,7 +901,8 @@ def affected_cases(root, base, merge, paths, decorators):
                 continue
 
             # Non-test / module-level code changed: imported modules must widen to full IT.
-            if any(_python_importers(root, rev, path)[0] or _shell_referenced(root, rev, path)
+            if any(_python_importers(root, rev, path, excluded_refs)[0]
+                   or _shell_referenced(root, rev, path, excluded_refs)
                    for rev in (base, merge)):
                 return {}
 
@@ -868,7 +926,7 @@ def affected_cases(root, base, merge, paths, decorators):
                         closed_surviving = (closed & set(new_tests)) if closed is not None else set()
                         if closed_surviving:
                             kind, payload = _evaluate_test_subset(
-                                old_mod, new_mod, closed_surviving, rel, file_shard, decorators
+                                old_mod, new_mod, closed_surviving, rel, file_shard, decorators, phases
                             )
                             if kind == "full":
                                 return {}
@@ -877,7 +935,7 @@ def affected_cases(root, base, merge, paths, decorators):
                             continue
 
             # Unimported module-level edit that could not narrow to specific tests -> whole file or phase shard.
-            kind, payload = _evaluate_whole_file([old_mod, new_mod], rel, file_shard, decorators)
+            kind, payload = _evaluate_whole_file([old_mod, new_mod], rel, file_shard, decorators, phases)
             if kind == "full":
                 return {}
             _record_result(selected, payload if kind == "shard" else file_shard,

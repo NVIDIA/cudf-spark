@@ -12,6 +12,7 @@ See ut_impact.py and it_impact.py for inputs that select individual suites or ca
 
 import argparse
 from fnmatch import fnmatchcase
+import inspect
 import io
 import json
 from pathlib import Path
@@ -25,7 +26,6 @@ import ut_impact
 from ut_impact import affected_suites
 
 affected_ut_shims = getattr(ut_impact, "affected_ut_shims", None)
-DB_SHIM_SOURCE = re.compile(r"^sql-plugin/src/main/spark([0-9]+db[0-9]*)/.*\.(?:scala|java)$")
 MAX_SHIM_BLOB_BYTES = 1024 * 1024
 
 
@@ -33,14 +33,24 @@ RULES_PATH = ".github/workflows/gpu-ci/impact-rules.json"
 DB_RULES_PATH = ".github/workflows/databricks-ci/paths.json"
 SUITES_PATH = ".github/gpu-ci-suites.json"
 REQUIRED_RULE_KEYS = frozenset({"file_owners", "scala_suite_bases", "pytest_decorators", "ignore_paths"})
-OPTIONAL_RULE_KEYS = frozenset({"path_owners"})
-PATH_OWNER_VALUES = frozenset({"unit", "integration", "databricks_only", "iceberg"})
+OPTIONAL_RULE_KEYS = frozenset({
+    "path_owners",
+    "module_routes",
+    "databricks_shim_globs",
+    "ut_rules",
+    "it_special_phases",
+})
+BUILTIN_PATH_OWNERS = frozenset({"unit", "integration", "databricks_only"})
+UT_RULE_KEYS = frozenset({"full_only_suites", "shim_dependencies", "versioned_path_prefixes"})
+IT_SPECIAL_PHASE_KEYS = frozenset({"files", "prefixes", "markers", "phase_only_markers", "excluded_shell_refs"})
+SCALA_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+", re.ASCII)
+SHIM_ID_RE = re.compile(r"[0-9]+[a-z0-9]*", re.ASCII)
+IDENT_RE = re.compile(r"[A-Za-z_]\w*", re.ASCII)
 RAW_EDIT = re.compile(
     r":(?:(?P<m_mode>100644|100755) (?P=m_mode) [0-9a-f]+ [0-9a-f]+ M"
     r"|000000 (?P<a_mode>100644|100755) 0+ [0-9a-f]+ A"
     r"|(?P<d_mode>100644|100755) 000000 [0-9a-f]+ 0+ D)"
 )
-VERSIONED_UT_PATH = re.compile(r"^(?:tests|integration_tests)/src/test/(?:spark[^/]+|scala-2\.\d+)/")
 
 
 def base_json(root, base, path):
@@ -50,18 +60,27 @@ def base_json(root, base, path):
     return json.loads(raw)
 
 
-def path_glob_regex(pattern):
-    """Compile a path glob where '*' stays within one segment and '**' spans directories."""
+def _valid_rel_pattern(pattern, *, require_trailing_slash=False):
+    """Verify a non-empty relative path/glob string without leading '/' or '..' segments."""
     if not isinstance(pattern, str) or not pattern or pattern.startswith("/") or ".." in pattern.split("/"):
-        raise ValueError(f"Invalid path_owners pattern: {pattern!r}")
-    parts = []
+        return False
+    return not require_trailing_slash or pattern.endswith("/")
+
+
+def path_glob_regex(pattern):
+    """Compile a path glob where '*' stays within one segment and '**' spans zero or more directories."""
+    if not _valid_rel_pattern(pattern):
+        raise ValueError(f"Invalid path glob pattern: {pattern!r}")
     segments = pattern.split("/")
+    regex_parts = []
     for idx, seg in enumerate(segments):
+        is_last = idx == len(segments) - 1
         if seg == "**":
-            parts.append(".+" if idx == len(segments) - 1 else ".*")
+            regex_parts.append(".+" if is_last else "(?:.+/)?")
         else:
-            parts.append("[^/]*".join(re.escape(piece) for piece in seg.split("*")))
-    return re.compile("^" + "/".join(parts) + "$")
+            piece = "[^/]*".join(re.escape(part) for part in seg.split("*"))
+            regex_parts.append(piece if is_last else piece + "/")
+    return re.compile("^" + "".join(regex_parts) + "$")
 
 
 def match_path_owner(path, compiled_owners):
@@ -70,6 +89,92 @@ def match_path_owner(path, compiled_owners):
     if len(matched) > 1:
         raise ValueError(f"Conflicting path_owners for {path}: {sorted(matched)}")
     return next(iter(matched), None)
+
+
+def _validate_module_routes(routes):
+    """Validate declarative module_routes entries mapping route names to unit/integration policies."""
+    if not isinstance(routes, dict):
+        raise ValueError("module_routes must be an object")
+    for name, cfg in routes.items():
+        if not isinstance(name, str) or not IDENT_RE.fullmatch(name) or name in BUILTIN_PATH_OWNERS:
+            raise ValueError(f"Invalid module_routes name: {name!r}")
+        if not isinstance(cfg, dict) or set(cfg) != {"unit", "integration"}:
+            raise ValueError(f"module_routes.{name} must define unit and integration")
+        if cfg["unit"] not in ("full", "skip"):
+            raise ValueError(f"module_routes.{name}.unit must be 'full' or 'skip'")
+        it_cfg = cfg["integration"]
+        if it_cfg in ("full", "skip"):
+            continue
+        if not isinstance(it_cfg, dict) or not it_cfg.keys() <= {"shard", "scalas"} or "shard" not in it_cfg:
+            raise ValueError(f"Invalid module_routes.{name}.integration specification")
+        shard = it_cfg["shard"]
+        if type(shard) is not int or shard not in (1, 2):
+            raise ValueError(f"module_routes.{name}.integration.shard must be 1 or 2")
+        if "scalas" in it_cfg:
+            scalas = it_cfg["scalas"]
+            if (not isinstance(scalas, list) or not scalas
+                    or not all(isinstance(s, str) and SCALA_VERSION_RE.fullmatch(s) for s in scalas)):
+                raise ValueError(f"module_routes.{name}.integration.scalas must be a nonempty list of Scala versions")
+    return routes
+
+
+def _validate_ut_rules(ut_rules):
+    """Validate optional ut_rules section from base impact-rules.json."""
+    if ut_rules is None:
+        return None
+    if not isinstance(ut_rules, dict) or ut_rules.keys() != UT_RULE_KEYS:
+        raise ValueError("ut_rules must define full_only_suites, shim_dependencies, and versioned_path_prefixes")
+    suites = ut_rules["full_only_suites"]
+    if not isinstance(suites, list) or not all(isinstance(s, str) and IDENT_RE.fullmatch(s) for s in suites):
+        raise ValueError("ut_rules.full_only_suites must be a list of Scala class names")
+    deps = ut_rules["shim_dependencies"]
+    if not isinstance(deps, dict):
+        raise ValueError("ut_rules.shim_dependencies must be an object")
+    for shim, targets in deps.items():
+        if not isinstance(shim, str) or not SHIM_ID_RE.fullmatch(shim) or not isinstance(targets, list) or not targets:
+            raise ValueError(f"Invalid ut_rules.shim_dependencies entry for {shim!r}")
+        for pair in targets:
+            if (not isinstance(pair, list) or len(pair) != 2
+                    or not isinstance(pair[0], str) or not SCALA_VERSION_RE.fullmatch(pair[0])
+                    or not isinstance(pair[1], str) or not SHIM_ID_RE.fullmatch(pair[1])):
+                raise ValueError(f"Invalid ut_rules.shim_dependencies target {pair!r}")
+    prefixes = ut_rules["versioned_path_prefixes"]
+    if not isinstance(prefixes, list) or not all(_valid_rel_pattern(p, require_trailing_slash=True) for p in prefixes):
+        raise ValueError("ut_rules.versioned_path_prefixes must be a list of relative directory prefixes")
+    return ut_rules
+
+
+def _validate_it_special_phases(phases):
+    """Validate optional it_special_phases section from base impact-rules.json."""
+    if phases is None:
+        return None
+    if not isinstance(phases, dict) or phases.keys() != IT_SPECIAL_PHASE_KEYS:
+        raise ValueError("it_special_phases must define files, prefixes, markers, phase_only_markers, and excluded_shell_refs")
+
+    def valid_shard_or_full(val):
+        return val == "full" or (type(val) is int and val in (1, 2))
+
+    files = phases["files"]
+    if not isinstance(files, dict) or any(not _valid_rel_pattern(k) or not valid_shard_or_full(v) for k, v in files.items()):
+        raise ValueError("it_special_phases.files must map relative filenames to 1, 2, or 'full'")
+    prefixes = phases["prefixes"]
+    if (not isinstance(prefixes, dict)
+            or any(not _valid_rel_pattern(k, require_trailing_slash=True) or not valid_shard_or_full(v)
+                   for k, v in prefixes.items())):
+        raise ValueError("it_special_phases.prefixes must map directory prefixes to 1, 2, or 'full'")
+    markers = phases["markers"]
+    if (not isinstance(markers, dict)
+            or any(not isinstance(k, str) or not IDENT_RE.fullmatch(k) or type(v) is not int or v not in (1, 2)
+                   for k, v in markers.items())):
+        raise ValueError("it_special_phases.markers must map marker identifiers to shard 1 or 2")
+    phase_only = phases["phase_only_markers"]
+    if (not isinstance(phase_only, list)
+            or not all(isinstance(m, str) and m in markers for m in phase_only)):
+        raise ValueError("it_special_phases.phase_only_markers must list markers declared in markers")
+    excluded = phases["excluded_shell_refs"]
+    if not isinstance(excluded, list) or not all(_valid_rel_pattern(p) for p in excluded):
+        raise ValueError("it_special_phases.excluded_shell_refs must be a list of relative path globs")
+    return phases
 
 
 def load_rules(root, base):
@@ -85,20 +190,40 @@ def load_rules(root, base):
     if not isinstance(owners, dict) or any(not isinstance(k, str) or not k or v not in ("unit", "integration")
                                            for k, v in owners.items()):
         raise ValueError("file_owners must map exact paths to unit or integration")
+
+    module_routes = _validate_module_routes(rules.get("module_routes", {}))
+    valid_path_owners = BUILTIN_PATH_OWNERS | set(module_routes)
     path_owners = rules.get("path_owners", {})
     if (not isinstance(path_owners, dict)
-            or any(not isinstance(k, str) or not k or v not in PATH_OWNER_VALUES for k, v in path_owners.items())):
-        raise ValueError("path_owners must map path globs to unit, integration, databricks_only or iceberg")
+            or any(not isinstance(k, str) or not k or v not in valid_path_owners for k, v in path_owners.items())):
+        raise ValueError("path_owners must map path globs to unit, integration, databricks_only, or a module_routes key")
     for pattern in path_owners:
         path_glob_regex(pattern)
-    rules = dict(rules, path_owners=path_owners)
+
+    db_shim_globs = rules.get("databricks_shim_globs", [])
+    if not isinstance(db_shim_globs, list) or not all(_valid_rel_pattern(p) for p in db_shim_globs):
+        raise ValueError("databricks_shim_globs must be a list of relative path globs")
+    for pattern in db_shim_globs:
+        path_glob_regex(pattern)
+
+    ut_rules = _validate_ut_rules(rules.get("ut_rules"))
+    it_special_phases = _validate_it_special_phases(rules.get("it_special_phases"))
+
     for key in ("scala_suite_bases", "pytest_decorators"):
         names = rules[key]
         pattern = r"[A-Za-z_]\w*" if key == "scala_suite_bases" else r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
         if not isinstance(names, list) or not all(isinstance(n, str) and re.fullmatch(pattern, n, re.ASCII)
                                                   for n in names):
             raise ValueError(f"{key} must be a list of literal names")
-    return rules
+
+    return dict(
+        rules,
+        path_owners=path_owners,
+        module_routes=module_routes,
+        databricks_shim_globs=db_shim_globs,
+        ut_rules=ut_rules,
+        it_special_phases=it_special_phases,
+    )
 
 
 def _db_cluster_matcher(cluster):
@@ -169,16 +294,34 @@ def configured_unit_shims(root):
     return [(row["scala"], entry["shim"]) for row in unit["groups"] for entry in row.get("shims", [])]
 
 
-def _resolve_ut_shims(root, base, merge, ut_paths):
+def _call_with_optional_kwarg(fn, *args, **kwargs):
+    """Pass keyword arguments supported by fn, allowing older/mocked callables without those kwargs."""
+    params = inspect.signature(fn).parameters
+    accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    supported = kwargs if accepts_var_kw else {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **supported)
+
+
+def _versioned_ut_regex(ut_rules):
+    """Compile the versioned/scala-specific UT path regex from ut_rules.versioned_path_prefixes."""
+    prefixes = ut_rules["versioned_path_prefixes"] if ut_rules else ()
+    if not prefixes:
+        return None
+    escaped = "|".join(re.escape(p) for p in prefixes)
+    return re.compile(rf"^(?:{escaped})(?:spark[^/]+|scala-2\.\d+)/")
+
+
+def _resolve_ut_shims(root, base, merge, ut_paths, ut_rules):
     """Return restricted sorted [[scala, shim], ...] pairs, or None when all configured shims apply."""
     resolver = affected_ut_shims if affected_ut_shims is not None else getattr(ut_impact, "affected_ut_shims", None)
-    if resolver is None or not ut_paths or not all(VERSIONED_UT_PATH.match(p) for p in ut_paths):
+    versioned_re = _versioned_ut_regex(ut_rules)
+    if resolver is None or versioned_re is None or not ut_paths or not all(versioned_re.match(p) for p in ut_paths):
         return None
     configured = configured_unit_shims(root)
     if not configured:
         return None
     configured_set = set(configured)
-    shims = resolver(root, base, merge, ut_paths, configured)
+    shims = _call_with_optional_kwarg(resolver, root, base, merge, ut_paths, configured, ut_rules=ut_rules)
     if shims is None:
         return None
     if not isinstance(shims, list):
@@ -210,9 +353,7 @@ def _valid_it_cases(cases):
 
 
 def _is_exclusively_db_shim(root, base, merge, path):
-    """Verify via shimpler selectors on base and merge that a sql-plugin spark*db* file has zero standalone targets."""
-    if not DB_SHIM_SOURCE.fullmatch(path):
-        return False
+    """Verify via shimpler selectors on base and merge that a matched DB shim source has zero standalone targets."""
     try:
         build_dir = str(Path(__file__).resolve().parents[3] / "build")
         if build_dir not in sys.path:
@@ -288,13 +429,14 @@ def select_impact(root, base, merge, *, runtime):
             return {"unit": [], "integration": {}}
 
         compiled_path_owners = [(path_glob_regex(pat), owner) for pat, owner in rules["path_owners"].items()]
+        compiled_db_shim_globs = [path_glob_regex(pat) for pat in rules["databricks_shim_globs"]]
         path_owner_map = {path: match_path_owner(path, compiled_path_owners) for path in paths}
         pattern_db_paths = set()
         for path, owner in path_owner_map.items():
             if owner != "databricks_only":
                 continue
-            if path.startswith("sql-plugin/src/main/"):
-                # Multi-version sources stored under sql-plugin/src/main/spark*db*/ can also compile into standalone Spark.
+            if any(regex.fullmatch(path) for regex in compiled_db_shim_globs):
+                # Multi-version sources under databricks_shim_globs can also compile into standalone Spark.
                 if not _is_exclusively_db_shim(root, base, merge, path):
                     continue
             pattern_db_paths.add(path)
@@ -303,9 +445,10 @@ def select_impact(root, base, merge, *, runtime):
             raise ValueError("conflicting standalone and Databricks file owners")
 
         has_path_owners = bool(compiled_path_owners)
+        module_routes = rules["module_routes"]
         unit_full, unit_all_shims, ut_fallback_full = False, False, False
         it_full, it_all_scalas, it_fallback_full = False, False, False
-        iceberg_it = False
+        route_it_shards, route_it_scalas = set(), set()
         ut_paths, scala_suites = [], []
         python_tests = []
 
@@ -334,9 +477,19 @@ def select_impact(root, base, merge, *, runtime):
                     python_tests.append(path)
                 else:
                     it_full = True
-            elif owner == "iceberg":
-                unit_full = unit_all_shims = True
-                iceberg_it = True
+            elif owner in module_routes:
+                route = module_routes[owner]
+                if route["unit"] == "full":
+                    unit_full = unit_all_shims = True
+                it_cfg = route["integration"]
+                if it_cfg == "full":
+                    it_full = it_all_scalas = True
+                elif isinstance(it_cfg, dict):
+                    route_it_shards.add(it_cfg["shard"])
+                    if "scalas" in it_cfg:
+                        route_it_scalas.update(it_cfg["scalas"])
+                    else:
+                        it_all_scalas = True
             elif not has_path_owners and path.endswith("Suite.scala"):
                 ut_paths.append(path)
                 scala_suites.append(path)
@@ -356,7 +509,10 @@ def select_impact(root, base, merge, *, runtime):
             if unit_full:
                 unit = None
             else:
-                suites = affected_suites(root, base, merge, scala_suites, rules["scala_suite_bases"])
+                suites = _call_with_optional_kwarg(
+                    affected_suites, root, base, merge, scala_suites, rules["scala_suite_bases"],
+                    ut_rules=rules["ut_rules"],
+                )
                 if suites:
                     unit = suites
                 elif ut_fallback_full:
@@ -364,28 +520,32 @@ def select_impact(root, base, merge, *, runtime):
                 else:
                     unit = None
             if not unit_all_shims:
-                unit_shims = _resolve_ut_shims(root, base, merge, ut_paths)
+                unit_shims = _resolve_ut_shims(root, base, merge, ut_paths, rules["ut_rules"])
 
         integration_scalas = None
-        if not it_full and not python_tests and not iceberg_it:
+        if not it_full and not python_tests and not route_it_shards:
             integration = {}
         elif it_full:
             integration = None
         elif python_tests:
-            cases = affected_cases(root, base, merge, python_tests, rules["pytest_decorators"])
+            cases = _call_with_optional_kwarg(
+                affected_cases, root, base, merge, python_tests, rules["pytest_decorators"],
+                special_phases=rules["it_special_phases"],
+            )
             if _valid_it_cases(cases):
                 integration = dict(cases)
-                if iceberg_it:
-                    integration[2] = None
+                for shard in route_it_shards:
+                    integration[shard] = None
+                if integration.get(1) is None and 1 in integration and integration.get(2) is None and 2 in integration:
+                    integration = None
             elif it_fallback_full:
                 return full
             else:
                 integration = None
         else:
-            # OSS iceberg/-only changes run full shard 2 on Scala 2.13 (where Iceberg IT phases execute).
-            integration = {2: None}
-            if not it_all_scalas:
-                integration_scalas = ["2.13"]
+            integration = None if route_it_shards == {1, 2} else {shard: None for shard in sorted(route_it_shards)}
+            if not it_all_scalas and route_it_scalas:
+                integration_scalas = sorted(route_it_scalas)
 
         plan = {"unit": unit, "integration": integration}
         if unit_shims is not None:

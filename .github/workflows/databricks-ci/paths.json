@@ -48,6 +48,29 @@
       "(^|/)delta-lake/",
       "(^|/)delta_(?:lake[^/]*|variant_shredding|zorder)_test\\.py$",
       "databricks"
-    ]
+    ],
+    "delta_only": {
+      "dir_regex": [
+        "^(?:scala2\\.13/)?delta-lake/"
+      ],
+      "marked_test_regex": [
+        "^integration_tests/src/main/python/delta_(?:lake[^/]*|variant_shredding|zorder)_test\\.py$"
+      ],
+      "exclude_files": [
+        "integration_tests/src/main/python/delta_lake_utils_test.py"
+      ],
+      "required_markers": [
+        "delta_lake",
+        "pytest.mark.delta_lake"
+      ]
+    },
+    "single_runtime": {
+      "shim_regex": [
+        "^sql-plugin/src/main/spark([0-9]+db[0-9]*)/.*\\.(?:scala|java)$"
+      ],
+      "delta_module_regex": [
+        "^(?:scala2\\.13/)?delta-lake/delta-spark([0-9]+db[0-9]*)/"
+      ]
+    }
   }
 }

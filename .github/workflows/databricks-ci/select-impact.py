@@ -38,26 +38,74 @@ except ImportError:
 
 DEFAULT_MODES = ["CI_PART1", "CI_PART2"]
 DELTA_MODES = ["DELTA_LAKE_ONLY"]
-PURE_DELTA_DIR = re.compile(r"^(?:scala2\.13/)?delta-lake/")
-PURE_DELTA_TEST = re.compile(
-    r"^integration_tests/src/main/python/delta_(?:lake[^/]*|variant_shredding|zorder)_test\.py$"
-)
-# Unmarked utility tests do not run under `pytest -m delta_lake --delta_lake`.
-EXCLUDED_DELTA_TESTS = frozenset({"integration_tests/src/main/python/delta_lake_utils_test.py"})
-DB_SHIM_FILE = re.compile(r"^sql-plugin/src/main/spark([0-9]+db[0-9]*)/.*\.(?:scala|java)$")
-DB_DELTA_FILE = re.compile(r"^(?:scala2\.13/)?delta-lake/delta-spark([0-9]+db[0-9]*)/")
 MAX_BLOB_BYTES = 1024 * 1024
-DELTA_MARKERS = frozenset({"delta_lake", "pytest.mark.delta_lake"})
+MARKER_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", re.ASCII)
+
+
+def _compile_regex_list(raw, label, *, require_group=False):
+    """Validate and compile a list of non-empty regular expression strings."""
+    if not isinstance(raw, list) or not all(isinstance(s, str) and s for s in raw):
+        raise ValueError(f"Invalid {label}")
+    compiled = []
+    for pattern in raw:
+        try:
+            regex = re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex in {label}: {pattern}") from exc
+        if require_group and regex.groups < 1:
+            raise ValueError(f"{label} regex must capture a shim identifier: {pattern}")
+        compiled.append(regex)
+    return tuple(compiled)
+
+
+def _parse_delta_only(raw, label):
+    """Validate optional cluster.delta_only narrowing rules from paths.json."""
+    if raw is None:
+        return None
+    expected_keys = {"dir_regex", "marked_test_regex", "exclude_files", "required_markers"}
+    if not isinstance(raw, dict) or raw.keys() != expected_keys:
+        raise ValueError(f"Invalid {label}")
+    dir_patterns = _compile_regex_list(raw["dir_regex"], f"{label}.dir_regex")
+    test_patterns = _compile_regex_list(raw["marked_test_regex"], f"{label}.marked_test_regex")
+    exclude_files = raw["exclude_files"]
+    if not isinstance(exclude_files, list) or not all(isinstance(s, str) and s for s in exclude_files):
+        raise ValueError(f"Invalid {label}.exclude_files")
+    markers = raw["required_markers"]
+    if (not isinstance(markers, list) or not markers
+            or not all(isinstance(s, str) and MARKER_NAME.fullmatch(s) for s in markers)):
+        raise ValueError(f"Invalid {label}.required_markers")
+    return {
+        "dir_patterns": dir_patterns,
+        "marked_test_patterns": test_patterns,
+        "exclude_files": frozenset(exclude_files),
+        "required_markers": frozenset(markers),
+    }
+
+
+def _parse_single_runtime(raw, label):
+    """Validate optional cluster.single_runtime narrowing rules from paths.json."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or raw.keys() != {"shim_regex", "delta_module_regex"}:
+        raise ValueError(f"Invalid {label}")
+    return {
+        "shim_patterns": _compile_regex_list(raw["shim_regex"], f"{label}.shim_regex"),
+        "delta_module_patterns": _compile_regex_list(
+            raw["delta_module_regex"], f"{label}.delta_module_regex", require_group=True
+        ),
+    }
 
 
 def _load_cluster_rules(git=None, base=None):
-    """Read cluster path rules and shared GPU ignore globs, enforcing target-branch policy when available."""
+    """Read cluster path and narrowing rules, enforcing target-branch policy when available."""
     rules = json.loads((HERE / "paths.json").read_text())["cluster"]
     patterns, exclusive = list(rules["include_regex"]), list(rules["exclusive_files"])
     ignored = list(json.loads((HERE.parent / "gpu-ci/impact-rules.json").read_text())["ignore_paths"])
     if not (isinstance(patterns, list) and patterns and isinstance(exclusive, list) and isinstance(ignored, list)
             and all(isinstance(s, str) and s for s in patterns + exclusive + ignored)):
         raise ValueError("Invalid GPU ignore paths or Databricks cluster rules")
+    delta_only = _parse_delta_only(rules.get("delta_only"), "Databricks cluster.delta_only")
+    single_runtime = _parse_single_runtime(rules.get("single_runtime"), "Databricks cluster.single_runtime")
     if git is not None and base is not None:
         base_rules_raw = _read_blob(git, base, ".github/workflows/gpu-ci/impact-rules.json", optional=True)
         if base_rules_raw is not None:
@@ -69,7 +117,9 @@ def _load_cluster_rules(git=None, base=None):
             ignored = [glob for glob in ignored if glob in base_ignored_set]
         base_paths_raw = _read_blob(git, base, ".github/workflows/databricks-ci/paths.json", optional=True)
         if base_paths_raw is not None:
-            base_cluster = json.loads(base_paths_raw).get("cluster", {})
+            base_cluster = json.loads(base_paths_raw).get("cluster")
+            if not isinstance(base_cluster, dict):
+                raise ValueError("Invalid base Databricks cluster rules")
             base_patterns = base_cluster.get("include_regex")
             base_exclusive = base_cluster.get("exclusive_files")
             if not (isinstance(base_patterns, list) and base_patterns and isinstance(base_exclusive, list)
@@ -78,7 +128,12 @@ def _load_cluster_rules(git=None, base=None):
             # Preserve every trigger rule present on base so a PR cannot remove coverage from itself.
             patterns = list(dict.fromkeys([*base_patterns, *patterns]))
             exclusive = list(dict.fromkeys([*base_exclusive, *exclusive]))
-    return patterns, exclusive, ignored
+            # Read narrowing rules strictly from base (old 2-key base fails closed to None).
+            delta_only = _parse_delta_only(base_cluster.get("delta_only"), "base Databricks cluster.delta_only")
+            single_runtime = _parse_single_runtime(
+                base_cluster.get("single_runtime"), "base Databricks cluster.single_runtime"
+            )
+    return patterns, exclusive, ignored, delta_only, single_runtime
 
 
 def _non_ignored_paths(paths, ignored):
@@ -94,7 +149,7 @@ def _non_ignored_paths(paths, ignored):
 
 def cluster_impact(paths, *, git=None, base=None):
     """Decide whether the non-documentation paths need a Databricks cluster."""
-    patterns, exclusive, ignored = _load_cluster_rules(git, base)
+    patterns, exclusive, ignored, _, _ = _load_cluster_rules(git, base)
     match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
     for path in _non_ignored_paths(paths, ignored):
         if path in exclusive or match.search(path):
@@ -102,17 +157,17 @@ def cluster_impact(paths, *, git=None, base=None):
     return False
 
 
-def _expr_is_delta_marker(node):
-    """Check whether an AST decorator or pytestmark element denotes @delta_lake."""
+def _expr_is_delta_marker(node, required_markers):
+    """Check whether an AST decorator or pytestmark element denotes a required Delta marker."""
     target = node.func if isinstance(node, ast.Call) else node
     try:
-        return ast.unparse(target) in DELTA_MARKERS
+        return ast.unparse(target) in required_markers
     except Exception:
         return False
 
 
-def _pytestmark_has_delta_lake(tree):
-    """Return True if module-level pytestmark unambiguously applies delta_lake to all tests."""
+def _pytestmark_has_delta_lake(tree, required_markers):
+    """Return True if module-level pytestmark unambiguously applies a required Delta marker to all tests."""
     marked = False
     for stmt in tree.body:
         if isinstance(stmt, ast.Delete):
@@ -126,16 +181,16 @@ def _pytestmark_has_delta_lake(tree):
                 continue
             val = stmt.value
             elems = val.elts if isinstance(val, (ast.List, ast.Tuple)) else [val]
-            marked = any(_expr_is_delta_marker(el) for el in elems)
+            marked = any(_expr_is_delta_marker(el, required_markers) for el in elems)
         elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "pytestmark":
             val = stmt.value
             elems = val.elts if isinstance(val, (ast.List, ast.Tuple)) else [val]
-            if any(_expr_is_delta_marker(el) for el in elems):
+            if any(_expr_is_delta_marker(el, required_markers) for el in elems):
                 marked = True
     return marked
 
 
-def _all_tests_marked_delta_lake(git, base, merge, path):
+def _all_tests_marked_delta_lake(git, base, merge, path, required_markers):
     """Verify via AST on both base and merge that every test in path executes under `-m delta_lake`."""
     found = False
     for rev in (base, merge):
@@ -147,38 +202,41 @@ def _all_tests_marked_delta_lake(git, base, merge, path):
             tree = ast.parse(raw.decode("utf-8"))
         except (SyntaxError, UnicodeDecodeError, RecursionError):
             return False
-        if _pytestmark_has_delta_lake(tree):
+        if _pytestmark_has_delta_lake(tree, required_markers):
             continue
         saw_test = False
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
                 saw_test = True
-                if not any(_expr_is_delta_marker(d) for d in node.decorator_list):
+                if not any(_expr_is_delta_marker(d, required_markers) for d in node.decorator_list):
                     return False
             elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-                class_marked = any(_expr_is_delta_marker(d) for d in node.decorator_list)
+                class_marked = any(_expr_is_delta_marker(d, required_markers) for d in node.decorator_list)
                 for member in node.body:
                     if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name.startswith("test_"):
                         saw_test = True
-                        if not class_marked and not any(_expr_is_delta_marker(d) for d in member.decorator_list):
+                        if not class_marked and not any(
+                            _expr_is_delta_marker(d, required_markers) for d in member.decorator_list
+                        ):
                             return False
         if not saw_test:
             return False
     return found
 
 
-def _is_pure_delta(git, base, merge, path):
+def _is_pure_delta(git, base, merge, path, delta_only):
     """Return whether a path is exclusively Delta Lake code or a fully @delta_lake-marked test."""
-    if PURE_DELTA_DIR.match(path):
+    if any(pattern.match(path) for pattern in delta_only["dir_patterns"]):
         return True
-    if PURE_DELTA_TEST.fullmatch(path) and path not in EXCLUDED_DELTA_TESTS:
-        return _all_tests_marked_delta_lake(git, base, merge, path)
+    if (path not in delta_only["exclude_files"]
+            and any(pattern.fullmatch(path) for pattern in delta_only["marked_test_patterns"])):
+        return _all_tests_marked_delta_lake(git, base, merge, path, delta_only["required_markers"])
     return False
 
 
-def _select_modes(git, base, merge, non_ignored):
+def _select_modes(git, base, merge, non_ignored, delta_only):
     """Narrow to DELTA_LAKE_ONLY only when every non-ignored changed file is pure Delta-only."""
-    if non_ignored and all(_is_pure_delta(git, base, merge, path) for path in non_ignored):
+    if delta_only and non_ignored and all(_is_pure_delta(git, base, merge, path, delta_only) for path in non_ignored):
         return list(DELTA_MODES)
     return list(DEFAULT_MODES)
 
@@ -241,9 +299,22 @@ def _db_profile_metadata(git, rev):
     return graph, shim_to_runtime, shim_to_modules
 
 
-def _select_runtimes(git, base, merge, non_ignored):
+def _first_match(patterns, path):
+    """Return the first regex match for path, or None."""
+    for pattern in patterns:
+        match = pattern.match(path)
+        if match is not None:
+            return match
+    return None
+
+
+def _select_runtimes(git, base, merge, non_ignored, single_runtime):
     """Narrow to affected DBRs when every non-ignored file targets exact DBR shim/delta profiles."""
-    if not non_ignored or not all(DB_SHIM_FILE.match(p) or DB_DELTA_FILE.match(p) for p in non_ignored):
+    if not single_runtime or not non_ignored:
+        return None
+    shim_patterns = single_runtime["shim_patterns"]
+    delta_module_patterns = single_runtime["delta_module_patterns"]
+    if not all(_first_match(shim_patterns, p) or _first_match(delta_module_patterns, p) for p in non_ignored):
         return None
     try:
         base_graph, base_shims, base_modules = _db_profile_metadata(git, base)
@@ -254,7 +325,7 @@ def _select_runtimes(git, base, merge, non_ignored):
         affected = set()
         delta_poms = {}
         for path in non_ignored:
-            if DB_SHIM_FILE.match(path):
+            if _first_match(shim_patterns, path):
                 file_shims = set()
                 found = False
                 for rev, graph in ((base, base_graph), (merge, merge_graph)):
@@ -280,7 +351,7 @@ def _select_runtimes(git, base, merge, non_ignored):
                     return None
                 affected.update(merge_shims[shim] for shim in file_shims)
             else:
-                shim = DB_DELTA_FILE.match(path)[1]
+                shim = _first_match(delta_module_patterns, path)[1]
                 if shim not in active_shims:
                     return None
                 module = f"delta-lake/delta-spark{shim}"
@@ -349,13 +420,14 @@ def select(repo, base, head, merge, title):
             run, reason = True, "changed-paths-unavailable"
         else:
             paths = diff.rstrip(b"\0").split(b"\0") if diff else []
-            run = cluster_impact(paths, git=git, base=base)
+            patterns, exclusive, ignored, delta_only, single_runtime = _load_cluster_rules(git, base)
+            non_ignored = _non_ignored_paths(paths, ignored)
+            match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
+            run = any(path in exclusive or match.search(path) for path in non_ignored)
             reason = "databricks-path" if run else "no-databricks-impact"
             if run:
-                _, _, ignored = _load_cluster_rules(git, base)
-                non_ignored = _non_ignored_paths(paths, ignored)
-                modes = _select_modes(git, base, merge, non_ignored)
-                runtimes = _select_runtimes(git, base, merge, non_ignored)
+                modes = _select_modes(git, base, merge, non_ignored, delta_only)
+                runtimes = _select_runtimes(git, base, merge, non_ignored, single_runtime)
 
     return {
         "run": run,
