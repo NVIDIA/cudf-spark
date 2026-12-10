@@ -25,7 +25,9 @@ import re
 
 from shimpler_source_graph import source_lineage, validate_source_graph
 from shimpler_source_selectors import (SourceSelector, derive_introductions,
-                                      inherited_membership, parse_selector_line, spark_minor)
+                                      inherited_membership, parse_selector_line,
+                                      range_matches, spark_minor,
+                                      spark_numeric_version)
 
 
 SHIM_COMMENT = re.compile(r'/\*\*\* spark-rapids-shim-json-lines\s*\n(.*?)\n'
@@ -34,11 +36,25 @@ SourceVariant = namedtuple('SourceVariant', 'logical_path physical_path selector
 SourceSelection = namedtuple('SourceSelection',
                              'logical_path physical_path introduced_at selector_kind ancestry_path')
 VERSIONED_PATH = re.compile(r'^spark[0-9]{3}(?:[a-z][a-z0-9]*)?$')
+VERSION_AGNOSTIC_TEST_ROOTS = ('spark-ut',)
 SOURCE_LANGUAGE_PATH = re.compile(r'^(?:java|scala(?:-[0-9]+\.[0-9]+)?)$')
+RANGE_MATCH_BASE_DISTANCE = 1000
 
 
 def _has_versioned_path(logical_path):
     return any(VERSIONED_PATH.match(part) for part in logical_path.split('/'))
+
+
+def _is_shim_owner_dir(scope, name):
+    return (bool(VERSIONED_PATH.match(name)) or
+            (scope == 'test' and name in VERSION_AGNOSTIC_TEST_ROOTS))
+
+
+def _selector_sort_key(selector):
+    if selector.kind == 'range':
+        min_spark, max_spark, oss_only = selector.targets
+        return (1, min_spark or '', max_spark or '', oss_only)
+    return (0, min(selector.targets))
 
 
 def scan_module_sources(module_root, valid_targets, allowed_external_targets=()):
@@ -51,7 +67,7 @@ def scan_module_sources(module_root, valid_targets, allowed_external_targets=())
             continue
         for owner in sorted(os.listdir(scope_root)):
             owner_root = os.path.join(scope_root, owner)
-            if not VERSIONED_PATH.match(owner) or not os.path.isdir(owner_root):
+            if not _is_shim_owner_dir(scope, owner) or not os.path.isdir(owner_root):
                 continue
             languages = []
             for child in sorted(os.listdir(owner_root)):
@@ -94,7 +110,7 @@ def scan_module_sources(module_root, valid_targets, allowed_external_targets=())
                                 selector.kind != 'exact' for selector in selectors):
                             raise ValueError('%s: versioned source paths require '
                                              'carryForward none' % physical)
-                        anchors = [min(selector.targets) for selector in selectors]
+                        anchors = [_selector_sort_key(selector) for selector in selectors]
                         if anchors != sorted(set(anchors)):
                             raise ValueError('%s: shim selectors must be unique and sorted' % physical)
                         variants.append(SourceVariant(logical, physical, selectors))
@@ -113,7 +129,7 @@ def discover_shim_modules(repository_root):
                 scope_root = os.path.join(src_root, scope)
                 if not os.path.isdir(scope_root):
                     continue
-                if any(VERSIONED_PATH.match(child) and
+                if any(_is_shim_owner_dir(scope, child) and
                        os.path.isdir(os.path.join(scope_root, child))
                        for child in os.listdir(scope_root)):
                     modules.append(directory)
@@ -122,12 +138,35 @@ def discover_shim_modules(repository_root):
     return modules
 
 
+def _range_match_distance(selector, target):
+    """Rank a matching range selector above every lineage distance.
+
+    Exact and lineage selectors use small non-negative distances, so any
+    distance >= RANGE_MATCH_BASE_DISTANCE lets them win. Among range
+    selectors a newer (larger) minSpark produces a smaller distance.
+    """
+    min_spark = selector.targets[0]
+    version = spark_numeric_version(target)
+    target_int = version[0] * 100 + version[1] * 10 + version[2]
+    if min_spark is None:
+        min_int = 0
+    else:
+        minimum = spark_numeric_version(min_spark)
+        min_int = minimum[0] * 100 + minimum[1] * 10 + minimum[2]
+    return RANGE_MATCH_BASE_DISTANCE + (target_int - min_int)
+
+
 def _matching_selection(variant, lineage):
     matches = []
     for selector in variant.selectors:
         if selector.kind == 'exact':
             if lineage[0] in selector.targets:
                 matches.append((0, lineage[0], selector.kind))
+        elif selector.kind == 'range':
+            if range_matches(selector, lineage[0]):
+                min_spark = selector.targets[0]
+                matches.append((_range_match_distance(selector, lineage[0]),
+                                 min_spark or '000', selector.kind))
         else:
             for distance, ancestor in enumerate(lineage):
                 if (ancestor in selector.targets and
@@ -150,8 +189,10 @@ def resolve_sources_with_ties(graph, variants, target):
         distance, introduction, kind = match
         previous = selected.get(variant.logical_path)
         if previous is None or distance < previous[0]:
+            ancestry_path = ((lineage[0],) if kind == 'range'
+                             else tuple(lineage[:distance + 1]))
             selection = SourceSelection(variant.logical_path, variant.physical_path,
-                                        introduction, kind, tuple(lineage[:distance + 1]))
+                                        introduction, kind, ancestry_path)
             selected[variant.logical_path] = (distance, selection)
             ties.pop(variant.logical_path, None)
         elif distance == previous[0]:

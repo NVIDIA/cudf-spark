@@ -15,33 +15,20 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
+{"minSpark":"330","maxSpark":"359","ossOnly":true}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
-import org.apache.spark.sql.types._
+import org.apache.spark.sql.{AnalysisException, DataFrame}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.execution.SQLExecution
 
-object RapidsTestConstants {
+object RapidsTestShims {
+  def logicalPlan(df: DataFrame): LogicalPlan = df.logicalPlan
 
-  val RAPIDS_TEST: String = "Rapids - "
+  def analysisPlan(exception: AnalysisException): Option[LogicalPlan] = exception.plan
 
-  val IGNORE_ALL: String = "IGNORE_ALL"
-
-  val SUPPORTED_DATA_TYPE = TypeCollection(
-    BooleanType,
-    ByteType,
-    ShortType,
-    IntegerType,
-    LongType,
-    FloatType,
-    DoubleType,
-    DecimalType,
-    StringType,
-    BinaryType,
-    DateType,
-    TimestampType,
-    ArrayType,
-    StructType,
-    MapType
-  )
+  def withSQLConfPropagated[T](df: DataFrame)(body: => T): T = {
+    SQLExecution.withSQLConfPropagated(df.sparkSession)(body)
+  }
 }

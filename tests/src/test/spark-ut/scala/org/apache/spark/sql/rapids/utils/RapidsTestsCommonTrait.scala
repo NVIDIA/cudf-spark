@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
+{"minSpark":"330","ossOnly":true}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
@@ -60,6 +60,16 @@ trait RapidsTestsCommonTrait
       pos: Position): Unit = {
     test(RAPIDS_TEST + testName, testTag: _*)(testFun)
   }
+
+  protected def testRapids(
+      testName: String,
+      versions: SparkVersionCondition,
+      testTag: Tag*)(testFun: => Any)(implicit pos: Position): Unit = {
+    if (versions.matchesCurrent) {
+      test(RAPIDS_TEST + testName, testTag: _*)(testFun)
+    }
+  }
+
   override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit
       pos: Position): Unit = {
     if (shouldRun(testName)) {
