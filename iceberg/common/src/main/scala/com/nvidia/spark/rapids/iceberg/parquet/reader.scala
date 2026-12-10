@@ -308,11 +308,18 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
       .zipWithIndex
 
     filter.map { f =>
-      withResource(ShimUtils.rowGroupFilter(
-        reader, requiredSchema, typeWithIds, f, conf.caseSensitive, conf.metrics,
-        (name: String, value: java.lang.Long) => addTimeByMetric(name, value),
-        conf.dictionaryHeaderReadBytes, conf.dictionaryMaxInitialReadBytes,
-        conf.dictionaryMaxPageBytes)) { rgFilter =>
+      val rowGroupFilter = new GpuRowGroupFilterBuilder()
+        .reader(reader)
+        .requiredSchema(requiredSchema)
+        .fileSchema(typeWithIds)
+        .filter(f)
+        .caseSensitive(conf.caseSensitive)
+        .metrics(conf.metrics)
+        .recordTimeMetric((name: String, value: java.lang.Long) => addTimeByMetric(name, value))
+        .dictionaryReadSizes(conf.dictionaryHeaderReadBytes, conf.dictionaryMaxInitialReadBytes,
+          conf.dictionaryMaxPageBytes)
+        .build()
+      withResource(rowGroupFilter) { rgFilter =>
         blocks.filter { case (block, _) => rgFilter.shouldRead(block) }
       }
     }.getOrElse(blocks)

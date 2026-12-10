@@ -16,12 +16,11 @@
 
 package com.nvidia.spark.rapids.iceberg;
 
-import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.RapidsConf;
 import com.nvidia.spark.rapids.ShimLoader;
 import com.nvidia.spark.rapids.iceberg.parquet.ColumnAction;
-import com.nvidia.spark.rapids.iceberg.parquet.GpuParquetFileReader;
 import com.nvidia.spark.rapids.iceberg.parquet.GpuRowGroupFilter;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuRowGroupFilterBuilder;
 import com.nvidia.spark.rapids.iceberg.parquet.converter.ParquetUnshader;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 
@@ -32,7 +31,6 @@ import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.deletes.PositionDelete;
-import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.io.DataWriteResult;
 import org.apache.iceberg.io.DeleteWriteResult;
 import org.apache.iceberg.io.FileIO;
@@ -51,7 +49,6 @@ import org.apache.spark.sql.connector.write.DeltaBatchWrite;
 
 import java.io.IOException;
 import java.util.Map;
-import java.util.function.BiConsumer;
 
 /**
  * Dispatches to the correct version-specific Iceberg shim utilities based on the
@@ -107,16 +104,8 @@ public class ShimUtils {
         return IMPL.pruneColumns(fileSchema, requiredSchema, useFallbackIds);
     }
 
-    public static GpuRowGroupFilter rowGroupFilter(
-            GpuParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
-            Expression filter, boolean caseSensitive,
-            scala.collection.immutable.Map<String, GpuMetric> metrics,
-            BiConsumer<String, Long> recordTimeMetric,
-            int dictHeaderReadBytes, int dictMaxInitialReadBytes, int dictMaxPageBytes) {
-        return IMPL.rowGroupFilter(
-                reader, requiredSchema, fileSchema, filter, caseSensitive, metrics,
-                recordTimeMetric, dictHeaderReadBytes, dictMaxInitialReadBytes,
-                dictMaxPageBytes);
+    public static GpuRowGroupFilter rowGroupFilter(GpuRowGroupFilterBuilder builder) {
+        return IMPL.rowGroupFilter(builder);
     }
 
     public static int bloomFilterLength(ColumnChunkMetaData column) {
