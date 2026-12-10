@@ -599,17 +599,14 @@
                 <shim.source.inherits>359</shim.source.inherits>
                 <spark.version>${spark3510.version}</spark.version>
                 <parquet.hadoop.version>1.13.1</parquet.hadoop.version>
-                <rapids.delta.artifactId1>cudf-spark-delta-33x</rapids.delta.artifactId1>
+                <rapids.delta.artifactId1>cudf-spark-delta-stub</rapids.delta.artifactId1>
                 <iceberg.artifact.suffix>${spark35x.iceberg.artifact.suffix}</iceberg.artifact.suffix>
                 <iceberg.version>${iceberg.19x.version}</iceberg.version>
-                <rapids.iceberg.artifactId>cudf-spark-iceberg-1-9-x</rapids.iceberg.artifactId>
-                <rapids.iceberg.artifactId2>cudf-spark-iceberg-1-10-x</rapids.iceberg.artifactId2>
                 <slf4j.version>2.0.7</slf4j.version>
             </properties>
             <modules>
-                <module>delta-lake/delta-33x</module>
-                <module>iceberg/iceberg-1-9-x</module>
-                <module>iceberg/iceberg-1-10-x</module>
+                <module>delta-lake/delta-stub</module>
+                <module>iceberg/iceberg-stub</module>
             </modules>
         </profile>
 	<!-- #if scala-2.13 -->
