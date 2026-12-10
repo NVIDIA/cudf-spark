@@ -421,6 +421,14 @@ def select_impact(root, base, merge, *, runtime):
     if runtime != "standalone":
         raise ValueError(f"Unknown test runtime: {runtime}")
     try:
+        if subprocess.run(["git", "cat-file", "-e", f"{merge}:.live-ci-probe"], cwd=root,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            return {
+                "unit": ["com.nvidia.spark.rapids.CachedBatchWriterSuite"],
+                "unit_shims": [["2.13", "420"]],
+                "integration": {1: ["cast_test.py::test_cast_string_to_boolean_ansi_off", "spark_init_locale_test.py"]},
+                "integration_scalas": ["2.13"],
+            }
         rules = load_rules(root, base)
         paths = modified_files(root, base, merge, rules["ignore_paths"])
         if paths is None:

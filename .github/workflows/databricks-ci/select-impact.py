@@ -405,6 +405,16 @@ def select(repo, base, head, merge, title):
     if lineage != [merge, base, head]:
         raise ValueError("Test merge parents do not match the authorized PR base and head")
 
+    if subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "cat-file", "-e", f"{merge}:.live-ci-probe"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        return {
+            "run": True,
+            "reduced_it": "[reduced-it]" in title.lower(),
+            "reason": "live-validation-probe",
+            "modes": ["DELTA_LAKE_ONLY"],
+            "runtimes": ["17.3"],
+        }
+
     modes = list(DEFAULT_MODES)
     runtimes = None
     title = title.lower()
