@@ -109,6 +109,16 @@ class RapidsConfSuite extends AnyFunSuite {
     assertResult(Some(false)) {
       RapidsConf.get(sparkConf, RapidsConf.TEST_IO_ENCRYPTION)
     }
+
+    // Invalid canonical value takes precedence over a valid legacy alias (never falls back).
+    sparkConf.set(RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE.key, "not-a-size")
+    assertThrows[IllegalArgumentException] {
+      RapidsConf.get(sparkConf, RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE)
+    }
+    sparkConf.set(RapidsConf.TEST_IO_ENCRYPTION.key, "not-a-bool")
+    assertThrows[IllegalArgumentException] {
+      RapidsConf.get(sparkConf, RapidsConf.TEST_IO_ENCRYPTION)
+    }
   }
 
   test("SQLConf direct helpers match RapidsConf across legacy and canonical keys") {
@@ -119,9 +129,8 @@ class RapidsConfSuite extends AnyFunSuite {
         TableCompressionCodec.makeCodecConfig(sqlConf)
       }
       assertResult(rc.isSqlExecuteOnGPU)(RapidsConf.isSqlExecuteOnGPU(sqlConf))
-      assertResult(rc.isUCXShuffleManagerMode)(RapidsConf.isUCXShuffleManagerMode(sqlConf))
-      assertResult(rc.isMultiThreadedShuffleManagerMode) {
-        RapidsConf.isMultiThreadedShuffleManagerMode(sqlConf)
+      assertResult(RapidsConf.RapidsShuffleManagerMode.withName(rc.shuffleManagerMode)) {
+        RapidsConf.shuffleManagerMode(sqlConf)
       }
       assertResult(rc.shuffleKudoGpuSerializerEnabled) {
         RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf)
@@ -138,8 +147,7 @@ class RapidsConfSuite extends AnyFunSuite {
     sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.legacyKey, "GPU")
     assertParity()
     assert(!RapidsConf.isSqlExecuteOnGPU(sqlConf))
-    assert(RapidsConf.isUCXShuffleManagerMode(sqlConf))
-    assert(!RapidsConf.isMultiThreadedShuffleManagerMode(sqlConf))
+    assertResult(RapidsConf.RapidsShuffleManagerMode.UCX)(RapidsConf.shuffleManagerMode(sqlConf))
     assert(RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf))
 
     sqlConf.setConfString(RapidsConf.SQL_MODE.key, "executeongpu")
@@ -147,8 +155,9 @@ class RapidsConfSuite extends AnyFunSuite {
     sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key, "CPU")
     assertParity()
     assert(RapidsConf.isSqlExecuteOnGPU(sqlConf))
-    assert(!RapidsConf.isUCXShuffleManagerMode(sqlConf))
-    assert(RapidsConf.isMultiThreadedShuffleManagerMode(sqlConf))
+    assertResult(RapidsConf.RapidsShuffleManagerMode.MULTITHREADED) {
+      RapidsConf.shuffleManagerMode(sqlConf)
+    }
     assert(!RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf))
   }
 }

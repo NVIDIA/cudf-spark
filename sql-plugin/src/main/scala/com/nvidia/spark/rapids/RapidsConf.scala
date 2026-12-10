@@ -112,15 +112,10 @@ object RapidsConf extends Logging with RapidsConfEntries {
   def isSqlExecuteOnGPU(conf: SQLConf): Boolean =
     SQL_MODE.get(conf).equals("executeongpu")
 
-  def isUCXShuffleManagerMode(conf: SQLConf): Boolean =
-    RapidsShuffleManagerMode.withName(SHUFFLE_MANAGER_MODE.get(conf)) ==
-      RapidsShuffleManagerMode.UCX
+  def shuffleManagerMode(conf: SQLConf): RapidsShuffleManagerMode.Value =
+    RapidsShuffleManagerMode.withName(SHUFFLE_MANAGER_MODE.get(conf))
 
-  def isMultiThreadedShuffleManagerMode(conf: SQLConf): Boolean =
-    RapidsShuffleManagerMode.withName(SHUFFLE_MANAGER_MODE.get(conf)) ==
-      RapidsShuffleManagerMode.MULTITHREADED
-
-  def isShuffleKudoGpuSerializerEnabled(conf: SQLConf): Boolean =
+  private[rapids] def isShuffleKudoGpuSerializerEnabled(conf: SQLConf): Boolean =
     SHUFFLE_KUDO_SERIALIZER_ENABLED.get(conf) &&
       ShuffleKudoMode.withName(SHUFFLE_KUDO_WRITE_MODE.get(conf)) == ShuffleKudoMode.GPU
 
