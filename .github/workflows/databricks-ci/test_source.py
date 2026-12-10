@@ -373,9 +373,9 @@ def test_impact_zero():
                 "integration_tests/src/test/scala/example/S.scala": "object S\n",
                 "integration_tests/src/test/spark330/scala/T.scala": "object T\n",
             }, {"unit": None, "integration": {}}),
-            ("integration_tests/src/test/resources -> IT", {
+            ("integration_tests/src/test/resources -> full (shared with MortgageSparkSuite UT)", {
                 "integration_tests/src/test/resources/sample.csv": "a,b\n",
-            }, {"unit": [], "integration": None}),
+            }, self.full),
             ("integration_tests/src/main/scala -> full", {"integration_tests/src/main/scala/A.scala": "object A\n"}, self.full),
             ("integration_tests/src/main/java -> full", {"integration_tests/src/main/java/A.java": "class A {}\n"}, self.full),
             ("integration_tests/pom.xml -> full", {"integration_tests/pom.xml": "<project/>\n"}, self.full),

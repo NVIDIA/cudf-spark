@@ -34,7 +34,6 @@
     "integration_tests/src/test/scala/**": "unit",
     "integration_tests/src/test/spark*/**": "unit",
     "integration_tests/src/main/python/**": "integration",
-    "integration_tests/src/test/resources/**": "integration",
     "sql-plugin/src/main/spark*db*/**/*.scala": "databricks_only",
     "sql-plugin/src/main/spark*db*/**/*.java": "databricks_only",
     "delta-lake/delta-spark*db*/**": "databricks_only",
