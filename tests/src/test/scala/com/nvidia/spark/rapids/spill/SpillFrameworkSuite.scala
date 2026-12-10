@@ -722,6 +722,27 @@ class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
     }
   }
 
+  test("the off-heap limit warns that spillStorageSize is ignored only when it is set") {
+    val ignored = s"ignoring ${RapidsConf.HOST_SPILL_STORAGE_SIZE.key}"
+    def warningsOnInitialize(sc: SparkConf): Array[String] = {
+      SpillFramework.shutdown()
+      sc.set(RapidsConf.OFF_HEAP_LIMIT_ENABLED.key, "true")
+      LogCaptureUtils.captureLogsFrom(
+          Seq("com.nvidia.spark.rapids.spill.SpillFramework"), "WARN") {
+        SpillFramework.initialize(new RapidsConf(sc))
+      }
+    }
+    try {
+      val whenSet = warningsOnInitialize(
+        new SparkConf().set(RapidsConf.HOST_SPILL_STORAGE_SIZE.key, "16MB"))
+      assert(whenSet.exists(_.contains(ignored)), whenSet.mkString("\n"))
+      val whenUnset = warningsOnInitialize(new SparkConf())
+      assert(!whenUnset.exists(_.contains(ignored)), whenUnset.mkString("\n"))
+    } finally {
+      SpillFramework.shutdown()
+    }
+  }
+
   test("direct spill to disk: when buffer exceeds maximum size") {
     var (bigTable, sparkTypes) = buildTableOfLongs(2 * 1024 * 1024)
     closeOnExcept(bigTable) { _ =>
