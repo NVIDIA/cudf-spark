@@ -17,11 +17,9 @@
 package com.nvidia.spark.rapids.iceberg.parquet
 
 import java.util.{Arrays, Collections}
-import java.util.function.BiConsumer
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.rapids.GpuMetric
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.iceberg.Schema
 import org.apache.iceberg.expressions.{Binder, Expression}
@@ -42,17 +40,14 @@ object ParquetReadUtils {
     ParquetSchemaProjection.preserveStructValidity(fileSchema, projected, requiredSchema)
   }
 
-  def rowGroupFilter(
-      reader: GpuParquetFileReader,
-      requiredSchema: Schema,
-      fileSchema: MessageType,
-      filter: Expression,
-      caseSensitive: Boolean,
-      metrics: Map[String, GpuMetric],
-      recordTimeMetric: BiConsumer[String, java.lang.Long],
-      dictHeaderReadBytes: Int,
-      dictMaxInitialReadBytes: Int,
-      dictMaxPageBytes: Int): GpuRowGroupFilter = {
+  def rowGroupFilter(builder: GpuRowGroupFilterBuilder): GpuRowGroupFilter = {
+    val reader = builder.getReader
+    val requiredSchema = builder.getRequiredSchema
+    val fileSchema = builder.getFileSchema
+    val filter = builder.getFilter
+    val caseSensitive = builder.isCaseSensitive
+    val metrics = builder.getMetrics
+    val recordTimeMetric = builder.getRecordTimeMetric
     // Older filters treat absent columns as null, ignoring initial defaults. Spark must
     // evaluate these residuals after defaults are materialized, so retain every row group.
     if (hasMissingDefaultFilter(fileSchema, requiredSchema, filter, caseSensitive)) {
@@ -62,7 +57,8 @@ object ParquetReadUtils {
         new GpuStatsRowGroupFilter(fileSchema, requiredSchema, filter, caseSensitive),
         new GpuDictionaryRowGroupFilter(
           reader, fileSchema, requiredSchema, filter, caseSensitive, metrics, recordTimeMetric,
-          dictHeaderReadBytes, dictMaxInitialReadBytes, dictMaxPageBytes),
+          builder.getDictHeaderReadBytes, builder.getDictMaxInitialReadBytes,
+          builder.getDictMaxPageBytes),
         new GpuBloomRowGroupFilter(
           reader, fileSchema, requiredSchema, filter, caseSensitive, metrics, recordTimeMetric)))
     }
