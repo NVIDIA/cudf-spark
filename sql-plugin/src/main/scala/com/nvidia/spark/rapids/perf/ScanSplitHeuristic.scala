@@ -550,7 +550,7 @@ object ScanSplitHeuristic extends Logging {
 }
 
 /** Learned split sizing and per-split observation for a GPU DSv2 file scan. */
-trait HistorySizedFileScan extends FileScan with ScanWithMetrics {
+trait HistorySizedFileScan extends FileScan with ScanWithMetrics with RegistersForExecution {
 
   /** The filters this scan's reader gets; empty for a reader that takes none. */
   def pushedFilters: Array[Filter]
@@ -637,11 +637,17 @@ trait HistorySizedFileScan extends FileScan with ScanWithMetrics {
       splitReads, sc)
 }
 
+/** A scan that queues its planning for recording when its GPU batch scan exec runs. */
+trait RegistersForExecution {
+  /** Queues the scan's latest planning for recording when the current SQL execution ends. */
+  def registerForExecution(sc: SparkContext): Unit
+}
+
 object HistorySizedFileScan {
 
   /** Called by a GPU batch scan exec for its `scan`; does nothing for a scan without history. */
   def registerForExecution(scan: AnyRef, sc: SparkContext): Unit = scan match {
-    case history: HistorySizedFileScan => history.registerForExecution(sc)
+    case history: RegistersForExecution => history.registerForExecution(sc)
     case _ =>
   }
 }

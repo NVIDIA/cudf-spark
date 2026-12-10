@@ -687,6 +687,24 @@ def test_hash_reduction_count_action_after_join(override_batch_size_bytes):
         lambda: assert_gpu_and_cpu_row_counts_equal(do_it, conf = conf),
         override_batch_size_bytes is not None)
 
+@pytest.mark.parametrize('ansi', [False, True], ids=['NOT_ANSI', 'ANSI'])
+def test_hash_reduction_after_filter_empties_files(spark_tmp_path, ansi):
+    # input_file_name() keeps the plugin from coalescing the filter's output, so a file whose
+    # rows all fail the filter reaches the aggregate as an empty batch. The modulo keeps Spark
+    # from pushing the filter down to the Parquet reader, which would skip such a file by its
+    # statistics. A count of the file name would become count(1) and drop it from the plan,
+    # so this takes its max.
+    data_path = spark_tmp_path + '/PARQUET_DATA'
+    with_cpu_session(lambda spark: spark.range(0, 100, 1, 4)
+                     .selectExpr('id', 'CAST(id AS DECIMAL(12, 2)) AS d')
+                     .write.parquet(data_path))
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.read.parquet(data_path)
+            .where('id % 100 >= 50')
+            .selectExpr('d', 'input_file_name() AS f')
+            .selectExpr('count(1)', 'sum(d)', 'avg(d)', 'max(f) IS NOT NULL'),
+        conf={'spark.sql.ansi.enabled': ansi})
+
 @pytest.mark.parametrize('override_batch_size_bytes', [None, 1], ids=idfn)
 def test_distinct_zero_columns(override_batch_size_bytes):
     # Regression test for excluding empty aggregate modes from canUsePartialSortAgg

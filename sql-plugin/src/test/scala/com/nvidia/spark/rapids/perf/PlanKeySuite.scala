@@ -21,6 +21,7 @@ import java.lang.management.ManagementFactory
 import scala.util.Try
 
 import org.apache.hadoop.fs.Path
+import org.mockito.Mockito.{mock, when}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.rdd.RDD
@@ -29,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, AttributeRefer
   Contains, DynamicPruningExpression, EndsWith, EqualTo, Expression, ExprId, GreaterThan, In, InSet,
   IsNotNull, Literal, Not, ScalaUDF, StartsWith, Upper}
 import org.apache.spark.sql.execution.{BaseSubqueryExec, InSubqueryExec, LeafExecNode,
-  ScalarSubquery, SparkPlan, SubqueryExec}
+  ScalarSubquery, SubqueryExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DecimalType, IntegerType,
@@ -37,15 +38,6 @@ import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DecimalType,
 
 /** A leaf node with the given output, built the same way on every Spark version. */
 private case class Leaf(output: Seq[Attribute]) extends LeafExecNode {
-  override protected def doExecute(): RDD[InternalRow] = throw new UnsupportedOperationException
-}
-
-/** A scalar subquery's plan that returns `rows`, one int column each. */
-private case class Collected(rows: Seq[InternalRow]) extends BaseSubqueryExec with LeafExecNode {
-  override val output: Seq[Attribute] = Seq(AttributeReference("v", IntegerType)())
-  override def name: String = "scalar"
-  override def child: SparkPlan = Leaf(output)
-  override def executeCollect(): Array[InternalRow] = rows.toArray
   override protected def doExecute(): RDD[InternalRow] = throw new UnsupportedOperationException
 }
 
@@ -276,9 +268,15 @@ class PlanKeySuite extends AnyFunSuite {
       "a pruning filter Spark dropped")
   }
 
-  /** `part > (scalar subquery)`; `rows` is what the subquery returned, if it has run. */
+  /**
+   * `part > (scalar subquery)`; `rows` is what the subquery returned, if it has run. A mock, as
+   * some vendor builds add `private[sql]` members to `BaseSubqueryExec`.
+   */
   private def overScalar(rows: Option[Seq[InternalRow]]): Expression = {
-    val s = ScalarSubquery(Collected(rows.getOrElse(Nil)), ExprId(1))
+    val plan = mock(classOf[BaseSubqueryExec])
+    when(plan.schema).thenReturn(StructType(Seq(StructField("v", IntegerType))))
+    when(plan.executeCollect()).thenReturn(rows.getOrElse(Nil).toArray)
+    val s = ScalarSubquery(plan, ExprId(1))
     rows.foreach(_ => s.updateResult())
     GreaterThan(part, s)
   }

@@ -268,7 +268,7 @@ object GpuShuffleEnv extends Logging {
       val isConfiguredInEnv = Option(env).exists(_.isRapidsShuffleConfigured)
       (isConfiguredInEnv || isRapidsManager) &&
         (conf.isMultiThreadedShuffleManagerMode ||
-          (conf.isGPUShuffle && !isExternalShuffleEnabled &&
+          (conf.isUCXShuffleManagerMode && !isExternalShuffleEnabled &&
             !isSparkAuthenticateEnabled)) &&
         conf.isSqlExecuteOnGPU
     }
@@ -276,7 +276,7 @@ object GpuShuffleEnv extends Logging {
 
   def useGPUShuffle(conf: RapidsConf): Boolean = {
     conf.shuffleManagerEnabled &&
-      conf.isGPUShuffle &&
+      conf.isUCXShuffleManagerMode &&
         isRapidsShuffleAvailable(conf)
   }
 

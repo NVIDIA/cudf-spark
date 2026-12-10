@@ -80,6 +80,8 @@ if [[ $IT_SHARD == 1 ]]; then
     TEST_TAGS='not premerge_ci_1' "$launcher"
   run_phase regexp env TESTS=regexp_test.py LC_ALL=en_US.UTF-8 \
     TEST_TAGS='not premerge_ci_1' "$launcher"
+  run_phase regexp-no-unicode env TESTS=regexp_no_unicode_test.py LC_ALL=C \
+    TEST_TAGS='not premerge_ci_1' "$launcher"
 fi
 
 # The Scala 2.12 timezone and shuffle passes run outside pre-commit mode, even on reduced IT runs.
