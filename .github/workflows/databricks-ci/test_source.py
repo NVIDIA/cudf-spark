@@ -566,6 +566,75 @@ def test_impact_zero():
         })
         self.assertEqual(self.plan(base, unk_edit), {"unit": [], "integration": None})
 
+        # Comprehension / nested-scope shadowing must not hide outer reads of a modified private constant.
+        scope_path = "integration_tests/src/main/python/scope_shadow_test.py"
+        scope_src = (
+            "_FACTOR = 2\n\n"
+            "def test_reads_and_comp():\n"
+            "    outer = _FACTOR\n"
+            "    ys = [_FACTOR for _FACTOR in [1, 2]]\n"
+            "    assert outer and ys\n\n"
+            "def test_reads_and_nested():\n"
+            "    outer = _FACTOR\n"
+            "    def inner(_FACTOR):\n"
+            "        return _FACTOR\n"
+            "    assert inner(outer)\n\n"
+            "def test_unrelated():\n"
+            "    assert 1 == 1\n"
+        )
+        scope_base = self.commit_from(base, {
+            ".github/gpu-ci-suites.json": json.dumps({"suites": {"integration": {"shard_overrides": {
+                "scope_shadow_test.py": 1, "deleted_caller_test.py": 1}}}}),
+            scope_path: scope_src,
+        })
+        scope_edit = self.commit_from(scope_base, {scope_path: scope_src.replace("_FACTOR = 2", "_FACTOR = 5")})
+        self.assertEqual(self.plan(scope_base, scope_edit), {
+            "unit": [],
+            "integration": {1: ["scope_shadow_test.py::test_reads_and_comp",
+                                "scope_shadow_test.py::test_reads_and_nested"]},
+        })
+
+        # Deleting a test called by a surviving test must include the surviving caller alongside edited tests.
+        del_path = "integration_tests/src/main/python/deleted_caller_test.py"
+        del_src = (
+            "_BASE = 1\n\n"
+            "def test_a():\n"
+            "    return _BASE\n\n"
+            "def test_b():\n"
+            "    assert test_a() == 1\n\n"
+            "def test_c():\n"
+            "    assert 1 == 1\n"
+        )
+        del_base = self.commit_from(scope_base, {del_path: del_src})
+        # Case 1: non-test code unchanged; delete test_a and edit test_c -> test_b MUST be selected.
+        del_edit = self.commit_from(del_base, {
+            del_path: (
+                "_BASE = 1\n\n"
+                "def test_b():\n"
+                "    assert test_a() == 1\n\n"
+                "def test_c():\n"
+                "    assert 2 == 2\n"
+            ),
+        })
+        self.assertEqual(self.plan(del_base, del_edit), {
+            "unit": [],
+            "integration": {1: ["deleted_caller_test.py::test_b", "deleted_caller_test.py::test_c"]},
+        })
+        # Case 2: private-helper edit + delete test_a + edit test_c -> test_b MUST still be selected.
+        del_priv_edit = self.commit_from(del_base, {
+            del_path: (
+                "_BASE = 2\n\n"
+                "def test_b():\n"
+                "    assert test_a() == 1\n\n"
+                "def test_c():\n"
+                "    assert 2 == 2\n"
+            ),
+        })
+        self.assertEqual(self.plan(del_base, del_priv_edit), {
+            "unit": [],
+            "integration": {1: ["deleted_caller_test.py::test_b", "deleted_caller_test.py::test_c"]},
+        })
+
     def test_it_py_target_validation_and_junit_per_target_verification(self):
         with TemporaryDirectory() as tmp, chdir(tmp):
             root = Path(tmp)

@@ -137,54 +137,147 @@ def ordinary_decorator(node, decorators):
     return True
 
 
-def _free_loaded_names(node):
-    """Return identifier names loaded inside a function or statement without a local binding."""
-    enclosing_loaded = set()
-    loaded = set()
-    bound = set()
-    global_names = set()
+def _arg_names(args):
+    """Return parameter names bound by a function or lambda argument list."""
+    names = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    if args.vararg:
+        names.add(args.vararg.arg)
+    if args.kwarg:
+        names.add(args.kwarg.arg)
+    return names
+
+
+def _bind_target_names(target, bound):
+    """Add bare Name targets bound by an assignment or comprehension target."""
+    if isinstance(target, ast.Name):
+        bound.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _bind_target_names(elt, bound)
+    elif isinstance(target, ast.Starred):
+        _bind_target_names(target.value, bound)
+
+
+def _scope_locals(stmts):
+    """Return (local_bound, explicit_globals) directly within one function scope, excluding nested scopes."""
+    bound, explicit_globals, nonlocals = set(), set(), set()
+
+    def visit(n):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(n.name)
+            return
+        if isinstance(n, ast.Lambda):
+            return
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # Walrus targets (:=) inside comprehensions bind in the enclosing function scope.
+            for sub in ast.walk(n):
+                if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                    bound.add(sub.target.id)
+            return
+        if isinstance(n, ast.ExceptHandler):
+            # ExceptHandler.name is scoped only to its handler body and deleted on exit.
+            for child in n.body:
+                visit(child)
+            return
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            bound.add(n.id)
+        elif isinstance(n, ast.Global):
+            explicit_globals.update(n.names)
+        elif isinstance(n, ast.Nonlocal):
+            nonlocals.update(n.names)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            for alias in n.names:
+                if alias.name != "*":
+                    bound.add(alias.asname or alias.name.split(".", 1)[0])
+        for child in ast.iter_child_nodes(n):
+            visit(child)
+
+    for stmt in stmts:
+        visit(stmt)
+    return bound - explicit_globals - nonlocals, explicit_globals
+
+
+def _collect_free(node, bound, out):
+    """Recursively collect free ast.Name loads respecting Python function, comprehension and except scopes."""
+    if node is None:
+        return
+    if isinstance(node, ast.Name):
+        if isinstance(node.ctx, ast.Load) and node.id not in bound:
+            out.add(node.id)
+        return
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         args = node.args
-        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
-            bound.add(arg.arg)
-        if args.vararg:
-            bound.add(args.vararg.arg)
-        if args.kwarg:
-            bound.add(args.kwarg.arg)
-        # Decorator and default expressions evaluate in enclosing module scope.
-        for extra in (*node.decorator_list, *args.defaults, *(d for d in args.kw_defaults if d is not None)):
-            enclosing_loaded.update(_free_loaded_names(extra))
-        body_nodes = node.body
-    elif isinstance(node, ast.Assign):
-        body_nodes = [node.value]
+        for extra in (*node.decorator_list, *args.defaults, *(d for d in args.kw_defaults if d is not None),
+                      node.returns):
+            _collect_free(extra, bound, out)
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
+            if arg is not None and arg.annotation is not None:
+                _collect_free(arg.annotation, bound, out)
+        local_bound, explicit_globals = _scope_locals(node.body)
+        child_bound = (bound - explicit_globals) | _arg_names(args) | local_bound
+        for stmt in node.body:
+            _collect_free(stmt, child_bound, out)
+        return
+    if isinstance(node, ast.Lambda):
+        args = node.args
+        for extra in (*args.defaults, *(d for d in args.kw_defaults if d is not None)):
+            _collect_free(extra, bound, out)
+        _collect_free(node.body, bound | _arg_names(args), out)
+        return
+    if isinstance(node, ast.ClassDef):
+        for extra in (*node.decorator_list, *node.bases, *(kw.value for kw in node.keywords)):
+            _collect_free(extra, bound, out)
+        # Class scope is skipped by nested methods in Python; keeping enclosing bound is sound.
+        for stmt in node.body:
+            _collect_free(stmt, bound, out)
+        return
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        comp_bound = set(bound)
+        for idx, gen in enumerate(node.generators):
+            # Outermost comprehension iterator evaluates in enclosing scope; inner ones in comprehension scope.
+            _collect_free(gen.iter, bound if idx == 0 else comp_bound, out)
+            _collect_free(gen.target, comp_bound, out)
+            _bind_target_names(gen.target, comp_bound)
+            for cond in gen.ifs:
+                _collect_free(cond, comp_bound, out)
+        if isinstance(node, ast.DictComp):
+            _collect_free(node.key, comp_bound, out)
+            _collect_free(node.value, comp_bound, out)
+        else:
+            _collect_free(node.elt, comp_bound, out)
+        return
+    if isinstance(node, ast.ExceptHandler):
+        _collect_free(node.type, bound, out)
+        handler_bound = bound | ({node.name} if node.name else set())
+        for stmt in node.body:
+            _collect_free(stmt, handler_bound, out)
+        return
+    for child in ast.iter_child_nodes(node):
+        _collect_free(child, bound, out)
+
+
+def _free_loaded_names(node):
+    """Return identifier names loaded inside a function or statement without a local binding."""
+    out = set()
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        _collect_free(node, frozenset(), out)
+        return out
+    if isinstance(node, ast.Assign):
+        _collect_free(node.value, frozenset(), out)
         for target in node.targets:
             if not isinstance(target, ast.Name):
-                body_nodes.append(target)
-    elif isinstance(node, ast.AnnAssign):
-        body_nodes = [n for n in (node.annotation, node.value) if n is not None]
+                _collect_free(target, frozenset(), out)
+        return out
+    if isinstance(node, ast.AnnAssign):
+        if node.annotation is not None:
+            _collect_free(node.annotation, frozenset(), out)
+        if node.value is not None:
+            _collect_free(node.value, frozenset(), out)
         if not isinstance(node.target, ast.Name):
-            body_nodes.append(node.target)
-    else:
-        body_nodes = [node]
-
-    for root_node in body_nodes:
-        for sub in ast.walk(root_node):
-            if isinstance(sub, ast.Name):
-                if isinstance(sub.ctx, ast.Load):
-                    loaded.add(sub.id)
-                elif isinstance(sub.ctx, (ast.Store, ast.Del)):
-                    bound.add(sub.id)
-            elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                bound.add(sub.name)
-            elif isinstance(sub, ast.ExceptHandler) and sub.name:
-                bound.add(sub.name)
-            elif isinstance(sub, ast.Global):
-                global_names.update(sub.names)
-            elif isinstance(sub, (ast.Import, ast.ImportFrom)):
-                for alias in sub.names:
-                    if alias.name != "*":
-                        bound.add(alias.asname or alias.name.split(".", 1)[0])
-    return enclosing_loaded | (loaded - (bound - global_names))
+            _collect_free(node.target, frozenset(), out)
+        return out
+    _collect_free(node, frozenset(), out)
+    return out
 
 
 def _stmt_source(lines, node):
@@ -722,12 +815,20 @@ def affected_cases(root, base, merge, paths, decorators):
             non_tests_unchanged = old_non_dumps == new_non_dumps
 
             if non_tests_unchanged:
-                if not changed_or_added:
+                surviving_deleted_callers = set()
+                if deleted_tests:
+                    deleted_closure = _close_in_file_test_refs(old_mod, new_mod, deleted_tests)
+                    if deleted_closure is None:
+                        return {}
+                    surviving_deleted_callers = (deleted_closure - deleted_tests) & set(new_tests)
+                seed = changed_or_added | surviving_deleted_callers
+                if not seed:
                     return {}
-                if deleted_tests and _close_in_file_test_refs(old_mod, new_mod, deleted_tests) is None:
-                    return {}
-                affected = _close_in_file_test_refs(old_mod, new_mod, changed_or_added)
+                affected = _close_in_file_test_refs(old_mod, new_mod, seed)
                 if affected is None:
+                    return {}
+                affected_surviving = affected & set(new_tests)
+                if not affected_surviving:
                     return {}
                 for rev in (base, merge):
                     _, wildcard_or_mod, imported_names = _python_importers(root, rev, path)
@@ -735,7 +836,7 @@ def affected_cases(root, base, merge, paths, decorators):
                             or _test_names_referenced_in_py(root, rev, path, affected | deleted_tests)
                             or _shell_referenced(root, rev, path, affected | deleted_tests)):
                         return {}
-                kind, payload = _evaluate_test_subset(old_mod, new_mod, affected, rel, file_shard, decorators)
+                kind, payload = _evaluate_test_subset(old_mod, new_mod, affected_surviving, rel, file_shard, decorators)
                 if kind == "full":
                     return {}
                 _record_result(selected, payload if kind == "shard" else file_shard,
@@ -749,20 +850,31 @@ def affected_cases(root, base, merge, paths, decorators):
 
             private_only, dirty_names = _analyze_private_non_test_diff(old_mod, new_mod)
             if private_only:
+                deleted_ok = True
                 affected = set(changed_or_added)
-                for mod in (old_mod, new_mod):
-                    for name, fn in mod["tests"].items():
-                        if _free_loaded_names(fn) & dirty_names:
-                            affected.add(name)
-                if affected:
-                    closed = _close_in_file_test_refs(old_mod, new_mod, affected)
-                    if closed is not None:
-                        kind, payload = _evaluate_test_subset(old_mod, new_mod, closed, rel, file_shard, decorators)
-                        if kind == "full":
-                            return {}
-                        _record_result(selected, payload if kind == "shard" else file_shard,
-                                       None if kind == "shard" else payload)
-                        continue
+                if deleted_tests:
+                    deleted_closure = _close_in_file_test_refs(old_mod, new_mod, deleted_tests)
+                    if deleted_closure is None:
+                        deleted_ok = False
+                    else:
+                        affected.update((deleted_closure - deleted_tests) & set(new_tests))
+                if deleted_ok:
+                    for mod in (old_mod, new_mod):
+                        for name, fn in mod["tests"].items():
+                            if _free_loaded_names(fn) & dirty_names:
+                                affected.add(name)
+                    if affected:
+                        closed = _close_in_file_test_refs(old_mod, new_mod, affected)
+                        closed_surviving = (closed & set(new_tests)) if closed is not None else set()
+                        if closed_surviving:
+                            kind, payload = _evaluate_test_subset(
+                                old_mod, new_mod, closed_surviving, rel, file_shard, decorators
+                            )
+                            if kind == "full":
+                                return {}
+                            _record_result(selected, payload if kind == "shard" else file_shard,
+                                           None if kind == "shard" else payload)
+                            continue
 
             # Unimported module-level edit that could not narrow to specific tests -> whole file or phase shard.
             kind, payload = _evaluate_whole_file([old_mod, new_mod], rel, file_shard, decorators)
