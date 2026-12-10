@@ -144,9 +144,15 @@ run_selected_suites() {
     -Dmaven.wagon.http.retryHandler.count=3
 }
 
-jq -er '.[] | [.shim, ."unit-group", (.locale // "")] | @tsv' <<< "${SHIMS:?}" > "$scratch/shims"
+jq -er '
+  if type == "array" and length > 0 then .[] else error("Expected nonempty shim list") end
+  | if type == "object" and (.shim | type == "string" and length > 0)
+       and (."unit-group" | type == "string" and length > 0)
+       and ((.locale // "") | type == "string")
+    then [.shim, ."unit-group", (.locale // "")] | @tsv
+    else error("Invalid shim entry") end' <<< "${SHIMS:?}" > "$scratch/shims"
 [[ -s "$scratch/shims" ]]
-while read -r SPARK_SHIM unit_group unit_locale; do
+while IFS=$'\t' read -r SPARK_SHIM unit_group unit_locale; do
   case "$unit_group" in
     ut2) UNIT_TEST_MODE=package ;;
     ut1|scala213) UNIT_TEST_MODE=filecache ;;

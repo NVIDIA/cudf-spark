@@ -3,6 +3,7 @@
 
 """Exercise trusted revision selection and workload results using GitHub API snapshots."""
 
+from contextlib import chdir
 from copy import deepcopy
 import json
 import os
@@ -19,6 +20,7 @@ import source
 
 with patch.object(sys, "path", [str(source.HERE.parent / "gpu-ci"), *sys.path]):
     from groups import gpu_matrix
+    import it as gpu_it
     import select_impact
     import standalone
 
@@ -152,7 +154,7 @@ def test_impact_zero():
                                         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
                                        cwd=self.root, text=True).strip()
 
-    def commit(self, files):
+    def commit(self, files, *, modes=None):
         for name, contents in files.items():
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -162,12 +164,33 @@ def test_impact_zero():
                 path.write_bytes(contents)
             else:
                 path.write_text(contents, encoding="utf-8")
+            if modes and name in modes and contents is not None:
+                path.chmod(modes[name])
         self.git("add", "-A")
         self.git("commit", "-qm", "fixture")
         return self.git("rev-parse", "HEAD")
 
     def plan(self, base, merge):
+        gpu_it.shard_overrides.cache_clear()
         return select_impact.select_impact(self.root, base, merge, runtime="standalone")
+
+    def commit_from(self, parent, files, *, modes=None):
+        self.git("checkout", "-q", parent)
+        return self.commit(files, modes=modes)
+
+    def make_merge(self, base, head):
+        return self.git("commit-tree", f"{head}^{{tree}}", "-p", base, "-p", head, "-m", "test merge")
+
+    def init_catalog_repo(self):
+        repo = source.HERE.parents[2]
+        return self.commit_from(self.base, {
+            ".github/gpu-ci-suites.json": (repo / ".github/gpu-ci-suites.json").read_text(),
+            "pom.xml": (repo / "pom.xml").read_text(),
+            "scala2.13/pom.xml": (repo / "scala2.13/pom.xml").read_text(),
+            ".github/actions/spark-archive-cache/releases.json": (
+                repo / ".github/actions/spark-archive-cache/releases.json"
+            ).read_text(),
+        })
 
     def test_release_pr_cannot_change_its_own_gpu_cutoff(self):
         catalog = ".github/gpu-ci-suites.json"
@@ -235,23 +258,29 @@ def test_impact_zero():
         self.assertEqual(self.plan(scala, python), {"unit": [], "integration": nodes})
         self.assertEqual(self.plan(self.base, python), {"unit": suites, "integration": nodes})
 
-    def test_pytest_collection_or_unreadable_source_keeps_full_coverage(self):
-        for label, changed in [
-            ("decorator", self.cases.replace("[1, 2]", "[1, 2, 3]")),
-            ("shared helper", self.cases.replace("x + x", "2 * x")),
-            ("added case", self.cases + "\ndef test_impact_other():\n    assert twice(3) == 6\n"),
-            ("renamed case", self.cases.replace("test_impact_twice", "test_impact_double")),
-            ("invalid syntax", self.cases.replace("def test_impact_zero():", "def test_impact_zero(:")),
-            ("unreadable blob", self.cases.encode() + b"\xff"),
+    def test_pytest_edits_narrow_or_isolate_without_widening_unit(self):
+        for label, changed, expected in [
+            ("decorator", self.cases.replace("[1, 2]", "[1, 2, 3]"),
+             {"unit": [], "integration": {2: ["impact_fixture_test.py::test_impact_twice"]}}),
+            ("shared helper", self.cases.replace("x + x", "2 * x"),
+             {"unit": [], "integration": {2: ["impact_fixture_test.py"]}}),
+            ("added case", self.cases + "\ndef test_impact_other():\n    assert twice(3) == 6\n",
+             {"unit": [], "integration": {2: ["impact_fixture_test.py::test_impact_other"]}}),
+            ("renamed case", self.cases.replace("test_impact_twice", "test_impact_double"),
+             {"unit": [], "integration": {2: ["impact_fixture_test.py::test_impact_double"]}}),
+            ("invalid syntax", self.cases.replace("def test_impact_zero():", "def test_impact_zero(:"),
+             {"unit": [], "integration": None}),
+            ("unreadable blob", self.cases.encode() + b"\xff",
+             {"unit": [], "integration": None}),
         ]:
             with self.subTest(label):
-                self.assertEqual(self.plan(self.base, self.commit({self.python: changed})), self.full)
+                self.assertEqual(self.plan(self.base, self.commit_from(self.base, {self.python: changed})), expected)
 
     def test_images_and_docs_do_not_hide_or_broaden_real_edits(self):
         docs = self.commit({"jenkins/databricks/README.md": "Guide", "guide/graph.PNG": b"\x89PNG",
                             "skills/databricks/example.py": "# handled by Skills CI"})
         self.assertEqual(self.plan(self.base, docs), {"unit": [], "integration": {}})
-        merge = self.git("commit-tree", f"{docs}^{{tree}}", "-p", self.base, "-p", docs, "-m", "test merge")
+        merge = self.make_merge(self.base, docs)
         db = runpy.run_path(str(source.HERE / "select-impact.py"))["select"]
         for title, expected in (("Update guide", False), ("[Databricks] guide", True),
                                 ("[skip ci] [databricks] guide", False)):
@@ -260,28 +289,428 @@ def test_impact_zero():
         self.assertEqual(self.plan(self.base, changed),
                          {"unit": [], "integration": {2: ["impact_fixture_test.py::test_impact_twice"]}})
         renamed = self.commit({self.python: None, "guide/renamed.png": self.cases})
-        self.assertEqual(self.plan(self.base, renamed), self.full)
+        self.assertEqual(self.plan(self.base, renamed), {"unit": [], "integration": None})
         different_dir = self.commit({"DOCS/IMG/build.sh": "# new code"})
         self.assertEqual(self.plan(renamed, different_dir), self.full)
 
-    def test_shared_scala_suite_keeps_full_coverage(self):
+    def test_shared_scala_suite_keeps_full_unit_without_widening_integration(self):
         base = self.commit({"tests/src/test/scala/example/Consumer.scala":
                             "package example\nclass Consumer extends ImpactFixtureSuite\n"})
         merge = self.commit({self.scala: self.suite.replace("1 == 1", "2 == 2")})
-        self.assertEqual(self.plan(base, merge), self.full)
+        self.assertEqual(self.plan(base, merge), {"unit": None, "integration": {}})
 
-    def test_pytest_case_collected_from_another_module_keeps_full_coverage(self):
+    def test_pytest_case_collected_from_another_module_keeps_full_integration_without_widening_unit(self):
         base = self.commit({"integration_tests/src/main/python/second_fixture_test.py":
                             "from impact_fixture_test import test_impact_twice\n"})
         merge = self.commit({self.python: self.cases.replace("2 * value", "value * 2")})
-        self.assertEqual(self.plan(base, merge), self.full)
+        self.assertEqual(self.plan(base, merge), {"unit": [], "integration": None})
 
-    def test_adding_or_renaming_a_test_file_keeps_full_coverage(self):
+    def test_adding_test_file_narrows_and_deleting_keeps_full_integration_only(self):
         new_path = self.python.replace("impact_fixture_test", "other_fixture_test")
-        added = self.commit({new_path: self.cases})
-        renamed = self.commit({self.python: None})
-        self.assertEqual(self.plan(self.base, added), self.full)
-        self.assertEqual(self.plan(self.base, renamed), self.full)
+        added = self.commit_from(self.base, {new_path: self.cases})
+        deleted = self.commit_from(self.base, {self.python: None})
+        expected_shard = gpu_it.shard_for("other_fixture_test.py", self.root)
+        self.assertEqual(self.plan(self.base, added),
+                         {"unit": [], "integration": {expected_shard: ["other_fixture_test.py"]}})
+        self.assertEqual(self.plan(self.base, deleted), {"unit": [], "integration": None})
+
+    def test_old_four_key_base_rules_stay_backward_compatible(self):
+        current = json.loads((self.root / select_impact.RULES_PATH).read_text())
+        old_rules = {k: v for k, v in current.items() if k != "path_owners"}
+        old_base = self.commit_from(self.base, {select_impact.RULES_PATH: json.dumps(old_rules)})
+        body_edit = self.commit_from(old_base, {self.python: self.cases.replace("2 * value", "value * 2")})
+        self.assertEqual(self.plan(old_base, body_edit),
+                         {"unit": [], "integration": {2: ["impact_fixture_test.py::test_impact_twice"]}})
+        # Without path_owners on base, un-narrowed edits keep legacy full UT+IT fallback.
+        broken = self.commit_from(old_base, {self.python: self.cases.replace("def test_impact_zero():", "def test_impact_zero(:")})
+        self.assertEqual(self.plan(old_base, broken), self.full)
+        bad_rules = self.commit_from(self.base, {select_impact.RULES_PATH: json.dumps({**current, "unexpected": True})})
+        self.assertEqual(self.plan(bad_rules, self.commit_from(bad_rules, {self.python: self.cases.replace("2 * value", "value * 2")})),
+                         self.full)
+
+    def test_amd_regular_files_and_symlink_or_mode_change_rejection(self):
+        base = self.commit_from(
+            self.base,
+            {"integration_tests/run_pyspark_from_build.sh": "#!/bin/bash\nexit 0\n"},
+            modes={"integration_tests/run_pyspark_from_build.sh": 0o755},
+        )
+        # Known launcher (100755) routes cleanly to IT only.
+        launcher_edit = self.commit_from(
+            base,
+            {"integration_tests/run_pyspark_from_build.sh": "#!/bin/bash\nexit 0 # tweak\n"},
+            modes={"integration_tests/run_pyspark_from_build.sh": 0o755},
+        )
+        self.assertEqual(self.plan(base, launcher_edit), {"unit": [], "integration": None})
+        # Unknown 100755 executable inside tests/ fails closed to full.
+        exec_in_tests = self.commit_from(base, {"tests/tool.sh": "#!/bin/bash\n"}, modes={"tests/tool.sh": 0o755})
+        self.assertEqual(self.plan(base, exec_in_tests), self.full)
+        # Mode change 100644 -> 100755 fails closed to full.
+        chmod_edit = self.commit_from(base, {self.python: self.cases}, modes={self.python: 0o755})
+        self.assertEqual(self.plan(base, chmod_edit), self.full)
+        # Symlink fails closed to full.
+        self.git("checkout", "-q", base)
+        (self.root / "tests/link.scala").symlink_to("ImpactFixtureSuite.scala")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "symlink")
+        self.assertEqual(self.plan(base, self.git("rev-parse", "HEAD")), self.full)
+
+    def test_path_owners_family_isolation_and_iceberg_routing(self):
+        base = self.init_catalog_repo()
+        cases = [
+            ("non-workload ignores", {
+                ".github/CODEOWNERS": "* @team\n",
+                ".github/copy-pr-bot.yaml": "ok: true\n",
+                "jenkins/dependency-check.sh": "echo ok\n",
+                "jenkins/Dockerfile-blossom.integration.ubuntu": "FROM ubuntu\n",
+                "jenkins/Dockerfile-blossom.integration.rocky": "FROM rockylinux\n",
+            }, {"unit": [], "integration": {}}),
+            ("spark-build Dockerfile keeps full", {"jenkins/Dockerfile-blossom.ubuntu": "FROM ubuntu:22.04\n"}, self.full),
+            ("IT helper only", {"integration_tests/src/main/python/delta_lake_utils.py": "x = 1\n"},
+             {"unit": [], "integration": None}),
+            ("UT helper only", {"tests/src/test/scala/example/Helper.scala": "package example\nobject Helper\n"},
+             {"unit": None, "integration": {}}),
+            ("integration_tests/src/test/scala+spark* -> UT", {
+                "integration_tests/src/test/scala/example/S.scala": "object S\n",
+                "integration_tests/src/test/spark330/scala/T.scala": "object T\n",
+            }, {"unit": None, "integration": {}}),
+            ("integration_tests/src/test/resources -> IT", {
+                "integration_tests/src/test/resources/sample.csv": "a,b\n",
+            }, {"unit": [], "integration": None}),
+            ("integration_tests/src/main/scala -> full", {"integration_tests/src/main/scala/A.scala": "object A\n"}, self.full),
+            ("integration_tests/src/main/java -> full", {"integration_tests/src/main/java/A.java": "class A {}\n"}, self.full),
+            ("integration_tests/pom.xml -> full", {"integration_tests/pom.xml": "<project/>\n"}, self.full),
+            ("DB-only paths -> 0 standalone", {
+                "sql-plugin/src/main/spark400db173/scala/Compat.scala": (
+                    '/*** spark-rapids-shim-json-lines\n{"spark":["400db173"],"carryForward":"none"}\n'
+                    'spark-rapids-shim-json-lines ***/\nobject Compat\n'
+                ),
+                "delta-lake/delta-spark400db173/src/main/scala/Tx.scala": "object Tx\n",
+                "delta-lake/common/src/main/databricks/D.scala": "object D\n",
+                "delta-lake/common/src/main/db-400db173-410db183/B.scala": "object B\n",
+                "jenkins/databricks/shutdown.py": "print(1)\n",
+            }, {"unit": [], "integration": {}}),
+            ("shared sql-plugin spark*db* shim targeting standalone Spark keeps full coverage", {
+                "sql-plugin/src/main/spark400db173/scala/SharedShim.scala": (
+                    '/*** spark-rapids-shim-json-lines\n{"spark":["400db173","420"],"carryForward":"none"}\n'
+                    'spark-rapids-shim-json-lines ***/\nobject SharedShim\n'
+                ),
+            }, self.full),
+            ("unannotated sql-plugin spark*db* file keeps full coverage", {
+                "sql-plugin/src/main/spark400db173/scala/NoHeader.scala": "object NoHeader\n",
+            }, self.full),
+            ("non-DB spark400/scala/mydb does not match spark*db*", {
+                "sql-plugin/src/main/spark400/scala/mydb/Foo.scala": "object Foo\n",
+            }, self.full),
+            ("OSS iceberg/-only -> unit + 2.13 shard 2", {
+                "iceberg/common/src/main/java/IcebergFileIO.java": "class IcebergFileIO {}\n",
+                "iceberg-common/src/main/java/IcebergInputFile.java": "class IcebergInputFile {}\n",
+            }, {"unit": None, "integration": {2: None}, "integration_scalas": ["2.13"]}),
+            ("iceberg + IT helper removes 2.13 restriction", {
+                "iceberg/common/src/main/java/IcebergFileIO.java": "class IcebergFileIO {}\n",
+                "integration_tests/src/main/python/asserts.py": "x = 1\n",
+            }, {"unit": None, "integration": None}),
+        ]
+        for label, files, expected in cases:
+            with self.subTest(label):
+                merge = self.commit_from(base, files)
+                self.assertEqual(self.plan(base, merge), expected)
+
+        # Verify groups.py expands OSS iceberg/-only to 4 UT lanes + it-213-2 with no targets.
+        ice_merge = self.commit_from(base, {"iceberg/common/src/main/java/IcebergFileIO.java": "class IcebergFileIO {}\n"})
+        gpu_it.shard_overrides.cache_clear()
+        matrix = gpu_matrix(self.root, ["unit", "integration"], base, ice_merge)["include"]
+        self.assertEqual([r["group"] for r in matrix], ["unit-212-1", "unit-212-2", "unit-213-1", "unit-213-2", "it-213-2"])
+        self.assertTrue(all("targets" not in r for r in matrix))
+
+    def test_ut_impact_affected_suites_inner_class_added_and_special_fallbacks(self):
+        inner_path = "tests/src/test/scala/example/InnerHelperSuite.scala"
+        inner_suite = (
+            "package example\n"
+            "import org.scalatest.funsuite.AnyFunSuite\n\n"
+            "class InnerHelperSuite extends AnyFunSuite {\n"
+            "  class TestResources extends AutoCloseable { def close(): Unit = () }\n"
+            '  test("ok") { assert(1 == 1) }\n'
+            "}\n"
+        )
+        base = self.commit_from(self.base, {inner_path: inner_suite})
+        # Inner helper class inside suite body still narrows.
+        edited = self.commit_from(base, {inner_path: inner_suite.replace("1 == 1", "2 == 2")})
+        self.assertEqual(self.plan(base, edited), {"unit": ["example.InnerHelperSuite"], "integration": {}})
+        # Newly added leaf suite narrows to just the added suite.
+        new_path = "tests/src/test/scala/example/AddedLeafSuite.scala"
+        added = self.commit_from(base, {new_path: self.suite.replace("ImpactFixtureSuite", "AddedLeafSuite")})
+        self.assertEqual(self.plan(base, added), {"unit": ["example.AddedLeafSuite"], "integration": {}})
+        # Non-tests/ suite and special suites (FileCacheIntegrationSuite / DeltaRuntimeShimSuite) widen UT only.
+        for label, path, name in (
+            ("non-tests suite", "integration_tests/src/test/scala/example/ItScalaSuite.scala", "ItScalaSuite"),
+            ("FileCacheIntegrationSuite", "tests/src/test/scala/example/FileCacheIntegrationSuite.scala", "FileCacheIntegrationSuite"),
+            ("DeltaRuntimeShimSuite", "tests/src/test/scala/example/DeltaRuntimeShimSuite.scala", "DeltaRuntimeShimSuite"),
+        ):
+            with self.subTest(label):
+                m = self.commit_from(base, {path: self.suite.replace("ImpactFixtureSuite", name)})
+                self.assertEqual(self.plan(base, m), {"unit": None, "integration": {}})
+
+    def test_ut_impact_affected_ut_shims_and_group_filtering(self):
+        base = self.init_catalog_repo()
+        def shim_suite(ver, cf, name="ShimTestSuite", extra=""):
+            return (
+                f'/*** spark-rapids-shim-json-lines\n{{"spark":["{ver}"],"carryForward":"{cf}"}}\n'
+                f'spark-rapids-shim-json-lines ***/\npackage example\n'
+                f'class {name} extends AnyFunSuite {{\n  test("a") {{ assert(true) }}{extra}\n}}\n'
+            )
+
+        # spark420 sameMinor -> only unit-213-2 with shim 420.
+        m420 = self.commit_from(base, {"tests/src/test/spark420/scala/example/S420Suite.scala": shim_suite("420", "sameMinor", "S420Suite")})
+        self.assertEqual(self.plan(base, m420), {"unit": None, "integration": {}, "unit_shims": [["2.13", "420"]]})
+        gpu_it.shard_overrides.cache_clear()
+        mat420 = gpu_matrix(self.root, ["unit", "integration"], base, m420)["include"]
+        self.assertEqual(len(mat420), 1)
+        self.assertEqual(mat420[0]["group"], "unit-213-2")
+        self.assertEqual(mat420[0]["shims"], [{"shim": "420", "unit-group": "scala213"}])
+        self.assertNotIn("targets", mat420[0])
+
+        # spark330 carryForward:all follows pom.xml shim.source.inherits (330 -> 340, not 350/401/420).
+        m330 = self.commit_from(base, {"tests/src/test/spark330/scala/example/S330Suite.scala": shim_suite("330", "all", "S330Suite")})
+        self.assertEqual(self.plan(base, m330),
+                         {"unit": None, "integration": {}, "unit_shims": [["2.12", "330"], ["2.12", "340"]]})
+        mat330 = gpu_matrix(self.root, ["unit", "integration"], base, m330)["include"]
+        self.assertEqual([(r["group"], [s["shim"] for s in r["shims"]]) for r in mat330],
+                         [("unit-212-1", ["340"]), ("unit-212-2", ["330"])])
+
+        # spark350 carryForward:sameMinor -> (2.12, 356) and (2.13, 350).
+        m350 = self.commit_from(base, {"tests/src/test/spark350/scala/example/S350Suite.scala": shim_suite("350", "sameMinor", "S350Suite")})
+        self.assertEqual(self.plan(base, m350),
+                         {"unit": None, "integration": {}, "unit_shims": [["2.12", "356"], ["2.13", "350"]]})
+        mat350 = gpu_matrix(self.root, ["unit", "integration"], base, m350)["include"]
+        self.assertEqual([(r["group"], [s["shim"] for s in r["shims"]]) for r in mat350],
+                         [("unit-212-1", ["356"]), ("unit-213-2", ["350"])])
+
+        # A/D shadowing along real inheritance (330 -> 340): adding a spark340 override of a spark330
+        # carryForward:all file changes only 2.12/340, and deleting it reverts only 2.12/340.
+        shadow_base = self.commit_from(base, {
+            "tests/src/test/spark330/scala/example/Shadowed.scala": shim_suite("330", "all", "Shadowed"),
+        })
+        shadow_added = self.commit_from(shadow_base, {
+            "tests/src/test/spark340/scala/example/Shadowed.scala": shim_suite("340", "sameMinor", "Shadowed", " // 340"),
+        })
+        self.assertEqual(self.plan(shadow_base, shadow_added),
+                         {"unit": None, "integration": {}, "unit_shims": [["2.12", "340"]]})
+        shadow_deleted = self.commit_from(shadow_added, {
+            "tests/src/test/spark340/scala/example/Shadowed.scala": None,
+        })
+        self.assertEqual(self.plan(shadow_added, shadow_deleted),
+                         {"unit": None, "integration": {}, "unit_shims": [["2.12", "340"]]})
+
+        # Unrepresented shim (spark500 carryForward:none) fails safe to all UT shims (None).
+        m500 = self.commit_from(base, {"tests/src/test/spark500/scala/example/S500Suite.scala": shim_suite("500", "none", "S500Suite")})
+        self.assertEqual(self.plan(base, m500), {"unit": None, "integration": {}})
+
+    def test_it_impact_private_helper_importers_special_phases_and_unknown_decorators(self):
+        priv_path = "integration_tests/src/main/python/private_helper_test.py"
+        priv_src = (
+            "import pytest\n\n"
+            "_FACTOR = 2\n\n"
+            "def _scale(x):\n    return x * _FACTOR\n\n"
+            "def test_uses_scale():\n    assert _scale(3) == 6\n\n"
+            "def test_independent():\n    assert 1 == 1\n"
+        )
+        avro_path = "integration_tests/src/main/python/avro_test.py"
+        ice_path = "integration_tests/src/main/python/iceberg/iceberg_read_test.py"
+        base = self.commit_from(self.base, {
+            ".github/gpu-ci-suites.json": json.dumps({"suites": {"integration": {
+                "shard_overrides": {
+                    "impact_fixture_test.py": 2,
+                    "private_helper_test.py": 1,
+                    "avro_test.py": 1,
+                    "iceberg/iceberg_read_test.py": 2,
+                }}}}),
+            priv_path: priv_src,
+            avro_path: "def test_avro_read():\n    assert True\n",
+            ice_path: "from marks import iceberg\n\n@iceberg\ndef test_iceberg_scan():\n    assert True\n",
+        })
+        # Private helper propagation + additive import targets only the dependent test.
+        priv_edit = self.commit_from(base, {
+            priv_path: "import math\n" + priv_src.replace("_FACTOR = 2", "_FACTOR = 3"),
+        })
+        self.assertEqual(self.plan(base, priv_edit),
+                         {"unit": [], "integration": {1: ["private_helper_test.py::test_uses_scale"]}})
+
+        # Reverse-importer widening on module-level helper edit -> full IT (unit stays []).
+        imp_base = self.commit_from(base, {
+            "integration_tests/src/main/python/consumer_test.py": "from private_helper_test import _scale\n",
+        })
+        imp_edit = self.commit_from(imp_base, {priv_path: priv_src.replace("_FACTOR = 2", "_FACTOR = 4")})
+        self.assertEqual(self.plan(imp_base, imp_edit), {"unit": [], "integration": None})
+
+        # Special-phase shard routing: avro_test.py -> {1: None}; iceberg/*_test.py -> {2: None}.
+        self.assertEqual(self.plan(base, self.commit_from(base, {avro_path: "def test_avro_read():\n    assert 1 == 1\n"})),
+                         {"unit": [], "integration": {1: None}})
+        self.assertEqual(self.plan(base, self.commit_from(base, {ice_path: "from marks import iceberg\n\n@iceberg\ndef test_iceberg_scan():\n    assert 1 == 1\n"})),
+                         {"unit": [], "integration": {2: None}})
+
+        # Cross-shard special marker (@tz_sensitive_test is shard 1, file is shard 2) -> full IT.
+        tz_edit = self.commit_from(base, {
+            self.python: self.cases + "\n@tz_sensitive_test\ndef test_tz_case():\n    assert True\n",
+        })
+        self.assertEqual(self.plan(base, tz_edit), {"unit": [], "integration": None})
+
+        # Phase-only marker (@unity_catalog -> shard 1) on shard 2 file routes cleanly to shard 1 full.
+        uc_edit = self.commit_from(base, {
+            self.python: self.cases + "\n@unity_catalog\ndef test_uc_case():\n    assert True\n",
+        })
+        self.assertEqual(self.plan(base, uc_edit), {"unit": [], "integration": {1: None}})
+
+        # Unknown decorator fails closed to full IT (still without widening UT).
+        unk_edit = self.commit_from(base, {
+            self.python: self.cases + "\n@custom_unknown_mark\ndef test_custom():\n    assert True\n",
+        })
+        self.assertEqual(self.plan(base, unk_edit), {"unit": [], "integration": None})
+
+    def test_it_py_target_validation_and_junit_per_target_verification(self):
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            root = Path(tmp)
+            (root / ".github").mkdir()
+            (root / ".github/gpu-ci-suites.json").write_text(json.dumps({"suites": {"integration": {
+                "shard_overrides": {"alpha_test.py": 1, "sub/beta_test.py": 1, "other_test.py": 2}}}}))
+            test_root = root / gpu_it.TEST_ROOT
+            (test_root / "sub").mkdir(parents=True)
+            (test_root / "alpha_test.py").write_text("def test_one(): pass\n")
+            (test_root / "sub/beta_test.py").write_text("def test_two(): pass\n")
+            (test_root / "other_test.py").write_text("def test_three(): pass\n")
+            gpu_it.shard_overrides.cache_clear()
+
+            valid = ["alpha_test.py::test_one", "sub/beta_test.py"]
+            with patch.dict(os.environ, TARGETS_JSON=json.dumps(valid)):
+                self.assertEqual(gpu_it.targets(1), valid)
+            for bad in ("[]", '["../alpha_test.py"]', '["alpha_test.py", "alpha_test.py"]',
+                        '["missing_test.py"]', '["other_test.py"]'):
+                with self.subTest(bad=bad), patch.dict(os.environ, TARGETS_JSON=bad), self.assertRaises(ValueError):
+                    gpu_it.targets(1)
+
+            def run_collect(xml_body, targets_list):
+                target = root / "target"
+                out = root / "out"
+                run_dir = target / "run_dir-1"
+                if target.exists():
+                    for p in run_dir.glob("*"):
+                        p.unlink()
+                run_dir.mkdir(parents=True, exist_ok=True)
+                out.mkdir(parents=True, exist_ok=True)
+                before = root / "before.txt"
+                before.write_text("")
+                (run_dir / "TEST-pytest-1.xml").write_text(f"<testsuite>{xml_body}</testsuite>")
+                with patch.dict(os.environ, TARGETS_JSON=json.dumps(targets_list), IT_SHARD="1"):
+                    return gpu_it.collect(target, out, "targeted", before)
+
+            # Satisfied node + file target -> returns None.
+            ok_xml = (
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one[0]"/>'
+                '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
+            )
+            self.assertIsNone(run_collect(ok_xml, valid))
+            # Collected-but-skipped target -> returns exit 42 for full-shard fallback.
+            skip_xml = (
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
+                '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
+            )
+            self.assertEqual(run_collect(skip_xml, valid), 42)
+            # Missing target -> ValueError.
+            with self.assertRaisesRegex(ValueError, "missing targets"):
+                run_collect('<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"/>', valid)
+            # Failed testcase -> ValueError.
+            fail_xml = (
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><failure/></testcase>'
+                '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
+            )
+            with self.assertRaisesRegex(ValueError, "failed"):
+                run_collect(fail_xml, valid)
+
+    def test_databricks_delta_only_single_dbr_and_title_override(self):
+        repo = source.HERE.parents[2]
+        db_select = runpy.run_path(str(source.HERE / "select-impact.py"))["select"]
+        # Seed a realistic scala2.13/pom.xml + two DBR providers + delta-spark400db173/410db183 POMs from live repo.
+        seed_files = [
+            "scala2.13/pom.xml",
+            "sql-plugin/src/main/spark400db173/scala/com/nvidia/spark/rapids/shims/spark400db173/SparkShimServiceProvider.scala",
+            "sql-plugin/src/main/spark410db183/scala/com/nvidia/spark/rapids/shims/spark410db183/SparkShimServiceProvider.scala",
+            "delta-lake/delta-spark400db173/pom.xml",
+            "delta-lake/delta-spark410db183/pom.xml",
+            "scala2.13/delta-lake/delta-spark400db173/pom.xml",
+            "scala2.13/delta-lake/delta-spark410db183/pom.xml",
+        ]
+        base = self.commit_from(self.base, {p: (repo / p).read_text() for p in seed_files if (repo / p).is_file()})
+
+        def run_db(files, title="Fix Delta"):
+            head = self.commit_from(base, files)
+            merge = self.make_merge(base, head)
+            plan = db_select(self.root, base, head, merge, title)
+            versions = json.dumps({"17.3": "4.0.0", "18.3": "4.1.0"})
+            with patch.object(subprocess, "check_output", side_effect=[json.dumps(plan).encode(), versions.encode()]):
+                rows = source.db_rows(self.root, dict(base=base, head=head, merge=merge, policy=source.title_policy(title)), title)
+            return plan, rows
+
+        # Pure delta-lake/common edit -> DELTA_LAKE_ONLY across both DBRs (db-17.3-delta, db-18.3-delta).
+        plan, rows = run_db({"delta-lake/common/src/main/scala/DeltaOpt.scala": "object DeltaOpt\n"})
+        self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["DELTA_LAKE_ONLY"], None))
+        self.assertEqual([r["group"] for r in rows], ["db-17.3-delta", "db-18.3-delta"])
+
+        # Pure @delta_lake test file -> DELTA_LAKE_ONLY.
+        plan, _ = run_db({"integration_tests/src/main/python/delta_lake_test.py": "@delta_lake\ndef test_d(): pass\n"})
+        self.assertEqual((plan["run"], plan["modes"]), (True, ["DELTA_LAKE_ONLY"]))
+
+        # Mixed marked + unmarked tests (like delta_lake_write_test.py) stay CI_PART1/2, never DELTA_LAKE_ONLY.
+        plan, _ = run_db({
+            "integration_tests/src/main/python/delta_lake_write_test.py": (
+                "@delta_lake\ndef test_d(): pass\n\ndef test_is_spark_356_or_later(): pass\n"
+            ),
+        })
+        self.assertEqual((plan["run"], plan["modes"]), (True, ["CI_PART1", "CI_PART2"]))
+
+        # Base policy defense-in-depth: a PR cannot suppress Databricks via an ignore_paths glob absent on base.
+        narrow_base = self.commit_from(base, {
+            ".github/workflows/gpu-ci/impact-rules.json": json.dumps({
+                **json.loads((source.HERE.parent / "gpu-ci/impact-rules.json").read_text()),
+                "ignore_paths": ["*.md"],
+            }),
+        })
+        png_head = self.commit_from(narrow_base, {"docs/databricks.png": "png\n"})
+        png_merge = self.make_merge(narrow_base, png_head)
+        plan = db_select(self.root, narrow_base, png_head, png_merge, "Touch Databricks image")
+        self.assertEqual((plan["run"], plan["modes"]), (True, ["CI_PART1", "CI_PART2"]))
+
+        # delta_lake_utils.py alone does not trigger DB; combined with delta-lake/ widens to CI_PART1/2 (not DELTA_LAKE_ONLY).
+        plan, rows = run_db({"integration_tests/src/main/python/delta_lake_utils.py": "x = 1\n"})
+        self.assertFalse(plan["run"])
+        self.assertEqual(rows, [])
+        plan, _ = run_db({
+            "delta-lake/common/src/main/scala/DeltaOpt.scala": "object DeltaOpt\n",
+            "integration_tests/src/main/python/delta_lake_utils.py": "x = 1\n",
+        })
+        self.assertEqual((plan["run"], plan["modes"]), (True, ["CI_PART1", "CI_PART2"]))
+
+        # Unmarked delta_lake_utils_test.py triggers DB (via include_regex) but stays CI_PART1/2, never DELTA_LAKE_ONLY.
+        plan, _ = run_db({"integration_tests/src/main/python/delta_lake_utils_test.py": "def test_u(): pass\n"})
+        self.assertEqual((plan["run"], plan["modes"]), (True, ["CI_PART1", "CI_PART2"]))
+
+        # Single-DBR Delta module (delta-spark410db183) -> DELTA_LAKE_ONLY on 18.3 only (1 cell: db-18.3-delta).
+        plan, rows = run_db({"delta-lake/delta-spark410db183/src/main/scala/Tx183.scala": "object Tx183\n"})
+        self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["DELTA_LAKE_ONLY"], ["18.3"]))
+        self.assertEqual([r["group"] for r in rows], ["db-18.3-delta"])
+
+        # Single-DBR sql-plugin shim (410db183 exact) -> CI_PART1/2 on 18.3 only (2 cells).
+        shim_183 = (
+            '/*** spark-rapids-shim-json-lines\n{"spark":["410db183"],"carryForward":"none"}\n'
+            'spark-rapids-shim-json-lines ***/\npackage example\nobject Compat183\n'
+        )
+        plan, rows = run_db({"sql-plugin/src/main/spark410db183/scala/example/Compat183.scala": shim_183})
+        self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["CI_PART1", "CI_PART2"], ["18.3"]))
+        self.assertEqual([r["group"] for r in rows], ["db-18.3-part1", "db-18.3-part2"])
+
+        # [databricks] title override forces full CI_PART1/2 on all DBRs even for single-DBR Delta file.
+        plan, rows = run_db({"delta-lake/delta-spark410db183/src/main/scala/Tx183.scala": "object Tx183\n"},
+                            title="Fix Delta [databricks]")
+        self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["CI_PART1", "CI_PART2"], None))
+        self.assertEqual([r["group"] for r in rows], ["db-17.3-part1", "db-17.3-part2", "db-18.3-part1", "db-18.3-part2"])
 
 
 class SourceTest(unittest.TestCase):
@@ -397,7 +826,24 @@ class SourceTest(unittest.TestCase):
         for paths, ut, it, needs_db in combinations:
             with self.subTest(paths=paths):
                 diff = unavailable if paths is None else b"\0".join(os.fsencode(p) for p in paths)
-                with patch.object(subprocess, "check_output", side_effect=[f"{MERGE} {BASE} {HEAD}".encode(), diff]):
+                def fake_git(cmd, *args, **kwargs):
+                    if "rev-list" in cmd:
+                        return f"{MERGE} {BASE} {HEAD}".encode()
+                    if "diff" in cmd:
+                        if isinstance(diff, Exception):
+                            raise diff
+                        return diff
+                    if "cat-file" in cmd:
+                        spec = cmd[-1]
+                        rel = spec.split(":", 1)[1]
+                        target = root / rel
+                        if not target.is_file():
+                            raise subprocess.CalledProcessError(1, cmd)
+                        raw_bytes = target.read_bytes()
+                        return str(len(raw_bytes)).encode() if "-s" in cmd else raw_bytes
+                    raise AssertionError(f"Unexpected git command: {cmd}")
+
+                with patch.object(subprocess, "check_output", side_effect=fake_git):
                     db_plan = db_select(root, BASE, HEAD, MERGE, self.pr["title"])
                 self.assertEqual(db_plan["run"], needs_db)
 

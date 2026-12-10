@@ -14,7 +14,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "databricks-ci"))
 from job_receipts import require_jobs
 from profiles import secret_names
-from source import RELEASE_VERSION, api, check, db_rows, eligible_branch, eligible_target, standalone_rows, title_policy
+from source import (MODE_SLUGS, RELEASE_VERSION, api, check, db_rows, eligible_branch,
+                    eligible_target, standalone_rows, title_policy)
 from standalone import active_copy
 
 
@@ -79,9 +80,10 @@ def result():
           "Selected standalone GPU lanes did not all pass")
     steps = {}
     for row in db:
+        slug = MODE_SLUGS.get(row.get("mode"))
         check(row["kind"] == "databricks" and re.fullmatch(r"[0-9]+\.[0-9]+", row["runtime"])
-              and row["mode"] in ("CI_PART1", "CI_PART2")
-              and row["group"] == f"db-{row['runtime']}-part{row['mode'][-1]}", "Invalid Databricks group")
+              and slug is not None and row["group"] == f"db-{row['runtime']}-{slug}",
+              "Invalid Databricks group")
         steps[f"Databricks {row['runtime']} / {row['mode']} / Cell"] = (
             "Verify the selected revision", "Build and test on Databricks")
     for row in rows:

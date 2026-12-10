@@ -2,9 +2,15 @@
 
 GitHub-hosted `ubuntu-latest` runners coordinate the jobs over HTTPS. The
 Databricks GPU clusters run the builds and tests alongside standalone UT and IT.
-A `[databricks]` title or a Databricks path match
-selects both test parts for each supported DBR. `[reduced-it]` changes the tests, not
-selection; `[skip ci]` wins. A verified no-impact change needs no cluster.
+A `[databricks]` title selects both test parts (`CI_PART1`, `CI_PART2`) for every
+supported DBR. Otherwise, a Databricks path match selects only what the diff can
+affect: pure Delta Lake changes (`delta-lake/**` or `@delta_lake`-marked
+`delta_*_test.py`, excluding shared helpers such as `delta_lake_utils.py`) narrow
+to `DELTA_LAKE_ONLY` (`db-<runtime>-delta`), and changes confined to single-DBR
+shim files (verified via `shimpler` `carryForward=none` on both base and merge)
+or single-DBR `delta-lake/delta-spark<shim>/` modules narrow to that DBR.
+`[reduced-it]` changes the tests, not selection; `[skip ci]` wins. A verified
+no-impact change needs no cluster.
 For a documentation-only PR, use `[databricks] [reduced-it]` in the title
 before requesting `/ok to test` to run reduced Databricks tests without
 standalone UT or IT. Each runtime/part job in **GPU CI** runs its own workload and

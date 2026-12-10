@@ -1,7 +1,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -285,3 +287,48 @@ class PriorCleanupTest(unittest.TestCase):
         self.data["actions/runs/1/attempts/2"] = dict(self.prior, run_attempt=2, run_started_at=LATER, updated_at=LATER)
         with self.assertRaisesRegex(ValueError, "Inconsistent completion time"):
             self.verify(3)
+
+    def test_delta_lake_only_job_name_and_retry_ticket_guards(self):
+        delta_cell = "Databricks 17.3 / DELTA_LAKE_ONLY / Cell"
+        self.assertIsNone(guard.verify(lambda _: self.fail("unexpected GET"), 1, 1, "17.3", "DELTA_LAKE_ONLY", BRANCH, HEAD))
+        self.data[self.history] = listing(job(name=delta_cell, steps=self.steps))
+        self.assertEqual(guard.verify(self.data.__getitem__, 1, 2, "17.3", "DELTA_LAKE_ONLY", BRANCH, HEAD),
+                         "1:2:17.3:DELTA_LAKE_ONLY")
+        for runtime, mode in (("17.3", "CI_PART1"), ("17.3", "CI_PART2"), ("18.3", "DELTA_LAKE_ONLY")):
+            with self.subTest(runtime=runtime, mode=mode), self.assertRaisesRegex(ValueError, "Missing Actions record"):
+                guard.verify(self.data.__getitem__, 1, 2, runtime, mode, BRANCH, HEAD)
+        for bad_mode in ("DEFAULT", "CI_PART3", "PYARROW_ONLY"):
+            with self.subTest(bad_mode=bad_mode), self.assertRaisesRegex(ValueError, "Unknown Databricks test part"):
+                guard.verify(self.data.__getitem__, 1, 2, "17.3", bad_mode, BRANCH, HEAD)
+
+        # Preflight failure and unstarted cancelled sibling work for DELTA_LAKE_ONLY; missing removal is rejected.
+        self.data[self.history] = listing(job(name=delta_cell, steps=preflight_steps()))
+        self.assertEqual(guard.verify(self.data.__getitem__, 1, 2, "17.3", "DELTA_LAKE_ONLY", BRANCH, HEAD),
+                         "1:2:17.3:DELTA_LAKE_ONLY")
+        self.data[self.history] = listing(job(name=delta_cell, outcome="cancelled", steps=[step(guard.BUILD, "skipped")]))
+        self.assertEqual(guard.verify(self.data.__getitem__, 1, 2, "17.3", "DELTA_LAKE_ONLY", BRANCH, HEAD),
+                         "1:2:17.3:DELTA_LAKE_ONLY")
+        self.data[self.history] = listing(job(name=delta_cell, steps=[step(guard.BUILD, "failure")]))
+        with self.assertRaisesRegex(ValueError, "no new cluster"):
+            guard.verify(self.data.__getitem__, 1, 2, "17.3", "DELTA_LAKE_ONLY", BRANCH, HEAD)
+
+        # CLI accepts DELTA_LAKE_ONLY and exports DB_RETRY_SLOT, rejecting unknown modes.
+        delta_183 = "Databricks 18.3 / DELTA_LAKE_ONLY / Cell"
+        self.data[self.history] = listing(job(name=delta_183, steps=self.steps))
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "env"
+            env = dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="2", GITHUB_ENV=str(output), GITHUB_REPOSITORY=guard.REPO,
+                       GITHUB_EVENT_NAME="push", GITHUB_REF=f"refs/heads/{BRANCH}", GITHUB_REF_PROTECTED="true",
+                       GITHUB_SHA=HEAD, GITHUB_ACTOR="copy-pr-bot[bot]",
+                       GITHUB_WORKFLOW_REF=f"{guard.REPO}/{guard.NATIVE_WORKFLOW}@refs/heads/{BRANCH}")
+            def api(cmd, **kwargs):
+                return json.dumps(self.data[cmd[4].removeprefix(f"repos/{guard.REPO}/")])
+            with (patch.dict(os.environ, env, clear=True), patch.object(guard.subprocess, "check_output", api),
+                  patch.object(sys, "argv", ["prior-cleanup.py", "--runtime", "18.3", "--mode", "DELTA_LAKE_ONLY"])):
+                guard.main()
+                self.assertEqual(output.read_text(), "DB_RETRY_SLOT=1:2:18.3:DELTA_LAKE_ONLY\n")
+            with (patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()),
+                  patch.object(sys, "argv", ["prior-cleanup.py", "--runtime", "18.3", "--mode", "DEFAULT"]),
+                  self.assertRaises(SystemExit) as exited):
+                guard.main()
+            self.assertEqual(exited.exception.code, 2)

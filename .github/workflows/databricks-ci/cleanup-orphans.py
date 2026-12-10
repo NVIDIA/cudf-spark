@@ -20,7 +20,7 @@ from workload import creator_name, profile_config
 
 # A previously supported DBR can still own an orphan after its shim is retired.
 OWNER = re.compile(r"(?:gha|gpu-ci)-([1-9][0-9]{0,19})-([1-9][0-9]{0,3})-"
-                   rf"({RUNTIME})-CI_PART[12]-(aws2|aws|azure3)-[12]")
+                   rf"({RUNTIME})-(?:CI_PART[12]|DELTA_LAKE_ONLY)-(aws2|aws|azure3)-[12]")
 TERMINAL = {"success", "failure", "cancelled", "timed_out", "skipped", "neutral", "action_required",
             "stale", "startup_failure"}
 

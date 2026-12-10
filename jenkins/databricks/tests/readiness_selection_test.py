@@ -550,6 +550,57 @@ class ReadinessSelectionTest(unittest.TestCase):
         self.assertIn("Prebuilt jar directory does not exist: missing", result.stderr)
         self.assertNotIn("PRODUCT_TEST", result.stdout)
 
+    def test_delta_lake_only_precommit_runs_only_delta_with_databricks_readiness(self):
+        for version in ("17.3.", "18.3."):
+            for reduced in ("false", "true"):
+                with self.subTest(version=version, reduced=reduced):
+                    result = self.run_script(
+                        version=version, mode="DELTA_LAKE_ONLY", hook=True,
+                        test_type="pre-commit", extra_envs=f"REDUCED_IT={reduced}")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("READINESS databricks", result.stdout)
+                    self.assertNotIn("READINESS upstream", result.stdout)
+                    launches = [line for line in result.stdout.splitlines()
+                                if line.startswith("PRODUCT_TEST ")]
+                    self.assertEqual(len(launches), 1, result.stdout)
+                    self.assertIn("--runtime_env=databricks -m delta_lake --delta_lake --test_type=pre-commit",
+                                  launches[0])
+                    self.assertIn(f"REDUCED_IT={reduced}", result.stderr)
+                    self.assertIn("DRIVER_MEMORY=4g", result.stderr)
+                    for excluded in ("-k cache_test", "-m shuffle_test", "--pyarrow_test", "json_test.py"):
+                        self.assertNotIn(excluded, result.stdout)
+
+        failed_readiness = self.run_script(mode="DELTA_LAKE_ONLY", hook=True, hook_exit=9, test_type="pre-commit")
+        self.assertEqual(failed_readiness.returncode, 9, failed_readiness.stderr)
+        self.assertNotIn("PRODUCT_TEST", failed_readiness.stdout)
+
+        failed_delta = self.run_script(mode="DELTA_LAKE_ONLY", hook=True, delta_exit=7, test_type="pre-commit")
+        self.assertEqual(failed_delta.returncode, 7, failed_delta.stderr)
+        self.assertIn("READINESS databricks", failed_delta.stdout)
+
+    def test_blossom_legacy_part1_and_part2_modes_unchanged(self):
+        for test_type in ("pre-commit", "nightly"):
+            with self.subTest(mode="CI_PART1", test_type=test_type):
+                p1 = self.run_script(mode="CI_PART1", hook=True, test_type=test_type)
+                self.assertEqual(p1.returncode, 0, p1.stderr)
+                self.assertIn("READINESS databricks", p1.stdout)
+                self.assertIn("READINESS upstream", p1.stdout)
+                self.assertIn(f"--test_type={test_type}", p1.stdout)
+                self.assertNotIn("--delta_lake", p1.stdout)
+                self.assertNotIn("-k cache_test", p1.stdout)
+                self.assertNotIn("-m shuffle_test", p1.stdout)
+                self.assertNotIn("--pyarrow_test", p1.stdout)
+            with self.subTest(mode="CI_PART2", test_type=test_type):
+                p2 = self.run_script(mode="CI_PART2", hook=True, test_type=test_type)
+                self.assertEqual(p2.returncode, 0, p2.stderr)
+                self.assertIn("READINESS databricks", p2.stdout)
+                self.assertNotIn("READINESS upstream", p2.stdout)
+                self.assertIn("TEST_FILES json_test.py", p2.stdout)
+                self.assertIn("-k cache_test", p2.stdout)
+                self.assertIn(f"-m delta_lake --delta_lake --test_type={test_type}", p2.stdout)
+                self.assertIn("-m shuffle_test", p2.stdout)
+                self.assertIn("-m pyarrow_test --pyarrow_test", p2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -286,3 +286,37 @@ class CleanupOrphansTest(unittest.TestCase):
               patch.object(s, "transport") as transport, self.assertRaisesRegex(ValueError, "workspace URL")):
             s.main()
         transport.assert_not_called()
+
+    def test_delta_lake_only_ownership_matching_and_sweep(self):
+        gpu = {"path": s.WORKFLOW, "id": 91}
+        owner = run(path=s.WORKFLOW, workflow_id=91, event="push",
+                    head_branch="pull-request/123", actor={"login": "copy-pr-bot[bot]"})
+        for runtime, profile, slot in (("17.3", "aws2", 1), ("18.3", "azure3", 2)):
+            name = f"gpu-ci-42-1-{runtime}-DELTA_LAKE_ONLY-{profile}-{slot}"
+            info = cluster(profile=profile, runtime=runtime, prefix="gpu-ci", cluster_name=name,
+                           custom_tags=s.managed_tags(profile, name, s.WORKFLOW))
+            with self.subTest(name=name):
+                self.assertEqual(s.ownership(info, profile, "ci"), (name, 42, 1))
+                # Active attempt is never terminated.
+                db_active = Mock(return_value={"clusters": [info]})
+                api_active = Mock(side_effect=[gpu, dict(owner, status="in_progress", conclusion=None)])
+                self.assertEqual(s.sweep(db_active, api_active, profile, "ci"), (1, 0))
+                db_active.assert_called_once_with("GET", "list", {"page_size": 100})
+                # Terminal attempt is terminated and permanently deleted.
+                terminated = dict(info, state="TERMINATED")
+                db_term = Mock(side_effect=[{"clusters": [info]}, info, {}, terminated, {}, None])
+                api_term = Mock(side_effect=[gpu, dict(owner, status="completed", conclusion="failure")])
+                self.assertEqual(s.sweep(db_term, api_term, profile, "ci"), (1, 1))
+                self.assertEqual([(c.args[0], c.args[1]) for c in db_term.call_args_list[1:]],
+                                 [("GET", "get"), ("POST", "delete"), ("GET", "get"),
+                                  ("POST", "permanent-delete"), ("GET", "get")])
+        # Missing management tag on a DELTA_LAKE_ONLY-named cluster fails loudly; unknown modes are rejected.
+        untagged_name = "gpu-ci-42-1-17.3-DELTA_LAKE_ONLY-aws2-1"
+        untagged = cluster(cluster_name=untagged_name, custom_tags={})
+        with self.assertRaisesRegex(s.SweepError, "missing its management tag"):
+            s.ownership(untagged, "aws2", "ci")
+        for bad_mode in ("DELTA_ONLY", "CI_PART3", "DEFAULT"):
+            bad_name = f"gpu-ci-42-1-17.3-{bad_mode}-aws2-1"
+            bad = cluster(cluster_name=bad_name, custom_tags=s.managed_tags("aws2", bad_name, s.WORKFLOW))
+            with self.subTest(bad_mode=bad_mode), self.assertRaisesRegex(s.SweepError, "managed-cluster identity"):
+                s.ownership(bad, "aws2", "ci")
