@@ -239,12 +239,16 @@ def _parse_rapids_test_settings(source):
     for raw_line, code_line in zip(raw_lines[open_idx + 1:close_idx], code_lines[open_idx + 1:close_idx]):
         code_stripped = code_line.strip()
         if not code_stripped:
+            if current is not None and paren_depth > 0:
+                entries[current].append(raw_line)
+            elif raw_line.strip() and not raw_line.lstrip().startswith(("//", "/*", "*")):
+                outside.append(raw_line)
             continue
         if current is not None:
             if paren_depth > 0 or code_stripped.startswith("."):
                 if _FORBIDDEN_SETTINGS_KW.search(code_stripped):
                     return None
-                entries[current].append(raw_line.strip())
+                entries[current].append(raw_line if paren_depth > 0 else raw_line.strip())
                 paren_depth += code_stripped.count("(") - code_stripped.count(")")
                 if paren_depth < 0:
                     return None

@@ -1156,6 +1156,32 @@ def test_impact_zero():
             "unit_shims": [["2.13", "420"]],
         })
 
+        # 6b. Multiline triple-quoted string edit inside enableSuite must not be dropped when another suite also changes.
+        ml_seed = self.commit_from(seed, {
+            settings_420: make_settings(
+                "420",
+                '  enableSuite[RapidsFooSuite]\n    .excludeByPrefix("""\nfirst-prefix\n""")\n'
+                '  enableSuite[RapidsNewSuite]\n    .exclude("old")\n',
+                extra="  override def strictGpuValidation: Boolean = true\n",
+            ),
+        })
+        m_settings_ml = self.commit_from(ml_seed, {
+            settings_420: make_settings(
+                "420",
+                '  enableSuite[RapidsFooSuite]\n    .excludeByPrefix("""\nupdated-prefix\n""")\n'
+                '  enableSuite[RapidsNewSuite]\n    .exclude("new")\n',
+                extra="  override def strictGpuValidation: Boolean = true\n",
+            ),
+        })
+        self.assertEqual(self.plan(ml_seed, m_settings_ml), {
+            "unit": [
+                "org.apache.spark.sql.rapids.suites.RapidsFooSuite",
+                "org.apache.spark.sql.rapids.suites.RapidsNewSuite",
+            ],
+            "integration": {},
+            "unit_shims": [["2.13", "420"]],
+        })
+
         # 7. RapidsTestSettings.scala strictGpuValidation edit -> full shim UT.
         m_settings_strict = self.commit_from(seed, {
             settings_420: make_settings(
