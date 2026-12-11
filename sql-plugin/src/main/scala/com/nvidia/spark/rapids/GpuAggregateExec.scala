@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.{ExplainUtils, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, GpuAggregateExpression}
+import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfSum, CudfSumOverflow, GpuAggregateExpression}
 import org.apache.spark.sql.rapids.execution.{GpuBatchSubPartitioner, GpuShuffleMeta, TrampolineUtil}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -465,7 +465,6 @@ class AggHelper(
       metrics: GpuHashAggregateMetrics): SpillableColumnarBatch = {
     val inputBatch = SpillableColumnarBatch(toAggregateBatch,
       SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-
     val projectedCb = NvtxRegistry.AGG_PRE_PROCESS {
       preStepBound.projectAndCloseWithRetrySingleBatch(inputBatch)
     }
@@ -502,22 +501,197 @@ class AggHelper(
     }
   }
 
+  private def expandAggsForChunkedSplit(
+      baseNumCols: Int): (Seq[CudfAggregate], Seq[Int], Seq[DataType]) = {
+    val expandedAggs = new ArrayBuffer[CudfAggregate]()
+    val expandedOrdinals = new ArrayBuffer[Int]()
+    val expandedTypes = new ArrayBuffer[DataType]()
+    groupingOrdinals.indices.foreach(i => expandedTypes += postStepDataTypes(i))
+    var nextChunkOrd = baseNumCols
+    cudfAggregates.zipWithIndex.foreach { case (cudfAgg, ix) =>
+      cudfAgg match {
+        case so: CudfSumOverflow =>
+          (0 until so.numSplitChunks).foreach { _ =>
+            expandedAggs += new CudfSum(LongType)
+            expandedOrdinals += nextChunkOrd
+            expandedTypes += LongType
+            nextChunkOrd += 1
+          }
+        case other =>
+          require(other.supportsReAggregation,
+            s"Unsupported non-reaggregatable aggregate in split-and-retry: ${other.name}")
+          expandedAggs += other
+          expandedOrdinals += aggOrdinals(ix)
+          expandedTypes += other.dataType
+      }
+    }
+    (expandedAggs.toSeq, expandedOrdinals.toSeq, expandedTypes.toSeq)
+  }
+
+  private def performReductionWithAggs(
+      cols: Array[cudf.ColumnVector],
+      aggs: Seq[CudfAggregate],
+      ordinals: Seq[Int]): ColumnarBatch = {
+    NvtxRegistry.AGG_REDUCE {
+      closeOnExcept(new ArrayBuffer[GpuColumnVector](aggs.length)) { cvs =>
+        aggs.zip(ordinals).foreach { case (cudfAgg, ord) =>
+          withResource(cudfAgg.reductionAggregate(cols(ord))) { res =>
+            cvs += GpuColumnVector.from(
+              cudf.ColumnVector.fromScalar(res, 1), cudfAgg.dataType)
+          }
+        }
+        new ColumnarBatch(cvs.toArray, 1)
+      }
+    }
+  }
+
+  private def performGroupByWithAggs(
+      cols: Array[cudf.ColumnVector],
+      groupOrds: Array[Int],
+      aggs: Seq[CudfAggregate],
+      ordinals: Seq[Int],
+      expectedTypes: Seq[DataType]): ColumnarBatch = {
+    NvtxRegistry.AGG_GROUPBY {
+      withResource(new cudf.Table(cols: _*)) { preProcessedTbl =>
+        val groupOptions = cudf.GroupByOptions.builder()
+          .withIgnoreNullKeys(false)
+          .withKeysSorted(doSortAgg)
+          .build()
+
+        val cudfAggsOnColumn = aggs.zip(ordinals).map {
+          case (cudfAgg, ord) => cudfAgg.groupByAggregate.onColumn(ord)
+        }
+
+        withResource(preProcessedTbl
+          .groupBy(groupOptions, groupOrds: _*)
+          .aggregate(cudfAggsOnColumn: _*)) { aggTbl =>
+          val actualTypes = expectedTypes.zipWithIndex.map { case (dt, idx) =>
+            if (dt == LongType && aggTbl.getColumn(idx).getType == cudf.DType.UINT64) {
+              GpuUnsignedLongType
+            } else {
+              dt
+            }
+          }.toArray
+          GpuColumnVector.from(aggTbl, actualTypes)
+        }
+      }
+    }
+  }
+
+  private def aggregateChunkedSplitHalf(
+      preProcessed: ColumnarBatch,
+      numAggs: GpuMetric): ColumnarBatch = {
+    val baseCols = GpuColumnVector.extractBases(preProcessed)
+    val (expandedAggs, expandedOrdinals, expandedTypes) =
+      expandAggsForChunkedSplit(baseCols.length)
+    val extractedChunks = closeOnExcept(new ArrayBuffer[cudf.ColumnVector]()) { buf =>
+      cudfAggregates.zipWithIndex.foreach {
+        case (so: CudfSumOverflow, ix) =>
+          buf ++= so.extractSplitChunks(baseCols(aggOrdinals(ix)))
+        case _ =>
+      }
+      buf
+    }
+    withResource(extractedChunks) { _ =>
+      val allCols = baseCols ++ extractedChunks
+      val ret = if (groupingOrdinals.nonEmpty) {
+        performGroupByWithAggs(
+          allCols, groupingOrdinals, expandedAggs, expandedOrdinals, expandedTypes)
+      } else {
+        performReductionWithAggs(allCols, expandedAggs, expandedOrdinals)
+      }
+      numAggs += 1
+      ret
+    }
+  }
+
+  private def combineChunkedResult(chunkedBatch: ColumnarBatch): ColumnarBatch = {
+    val numGroupCols = groupingOrdinals.length
+    val numOutCols = numGroupCols + cudfAggregates.length
+    closeOnExcept(new ArrayBuffer[ColumnVector](numOutCols)) { outCols =>
+      (0 until numGroupCols).foreach { i =>
+        outCols += chunkedBatch.column(i).asInstanceOf[GpuColumnVector].incRefCount()
+      }
+      var inIdx = numGroupCols
+      cudfAggregates.foreach {
+        case so: CudfSumOverflow =>
+          val limbs = (0 until so.numSplitChunks).map { offset =>
+            chunkedBatch.column(inIdx + offset).asInstanceOf[GpuColumnVector].getBase
+          }
+          inIdx += so.numSplitChunks
+          outCols += GpuColumnVector.from(so.combineSplitChunks(limbs), so.dataType)
+        case _ =>
+          outCols += chunkedBatch.column(inIdx).asInstanceOf[GpuColumnVector].incRefCount()
+          inIdx += 1
+      }
+      new ColumnarBatch(outCols.toArray, chunkedBatch.numRows())
+    }
+  }
+
+  private def reAggregateChunkedAndCombine(
+      concatted: ColumnarBatch,
+      needsReAgg: Boolean,
+      numAggs: GpuMetric): ColumnarBatch = {
+    if (!needsReAgg) {
+      combineChunkedResult(concatted)
+    } else {
+      val numGroupCols = groupingOrdinals.length
+      val (expandedAggs, _, expandedTypes) = expandAggsForChunkedSplit(numGroupCols)
+      val mergeGroupOrds = (0 until numGroupCols).toArray
+      val mergeAggOrds = (numGroupCols until numGroupCols + expandedAggs.length).toSeq
+      val cols = GpuColumnVector.extractBases(concatted)
+      val reAgged = if (numGroupCols > 0) {
+        performGroupByWithAggs(
+          cols, mergeGroupOrds, expandedAggs, mergeAggOrds, expandedTypes)
+      } else {
+        performReductionWithAggs(cols, expandedAggs, mergeAggOrds)
+      }
+      numAggs += 1
+      withResource(reAgged) { _ =>
+        combineChunkedResult(reAgged)
+      }
+    }
+  }
+
   def aggregate(
       metrics: GpuHashAggregateMetrics,
       preProcessed: SpillableColumnarBatch): SpillableColumnarBatch = {
     val numAggs = metrics.numAggOps
+    val allSupportReAgg = cudfAggregates.forall(_.supportsReAggregation)
+    var didSplit = false
+    val splitPolicy: SpillableColumnarBatch => Seq[SpillableColumnarBatch] = { sb =>
+      didSplit = true
+      splitSpillableInHalfByRows(sb)
+    }
     val aggregatedSeq =
-      withRetry(preProcessed, splitSpillableInHalfByRows) { preProcessedAttempt =>
+      withRetry(preProcessed, splitPolicy) { preProcessedAttempt =>
         withResource(preProcessedAttempt.getColumnarBatch()) { cb =>
+          // On the rare split-and-retry path for non-endomorphic aggregates (CudfSumOverflow),
+          // accumulate exact 64-bit radix limbs across split halves and check overflow only once
+          // after recombination, preserving cross-half cancellation identical to unsplit execution.
+          val aggBatch = if (didSplit && !allSupportReAgg) {
+            aggregateChunkedSplitHalf(cb, numAggs)
+          } else {
+            aggregate(cb, numAggs)
+          }
           SpillableColumnarBatch(
-            aggregate(cb, numAggs),
+            aggBatch,
             SpillPriorities.ACTIVE_BATCHING_PRIORITY)
         }
       }.toSeq
 
     // We need to merge the aggregated batches into 1 before calling post process,
     // if the aggregate code had to split on a retry
-    if (aggregatedSeq.size > 1) {
+    if (didSplit && !allSupportReAgg) {
+      val concatted = concatenateBatchesWithRetry(metrics, aggregatedSeq)
+      withRetryNoSplit(concatted) { attempt =>
+        withResource(attempt.getColumnarBatch()) { cb =>
+          SpillableColumnarBatch(
+            reAggregateChunkedAndCombine(cb, aggregatedSeq.size > 1, numAggs),
+            SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+        }
+      }
+    } else if (aggregatedSeq.size > 1) {
       val concatted = concatenateBatchesWithRetry(metrics, aggregatedSeq)
       withRetryNoSplit(concatted) { attempt =>
         withResource(attempt.getColumnarBatch()) { cb =>

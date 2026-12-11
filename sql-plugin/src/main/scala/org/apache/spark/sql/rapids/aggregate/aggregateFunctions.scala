@@ -16,10 +16,12 @@
 
 package org.apache.spark.sql.rapids.aggregate
 
+import scala.collection.mutable.ArrayBuffer
+
 import ai.rapids.cudf
-import ai.rapids.cudf.{Aggregation128Utils, BinaryOp, ColumnVector, DType, GroupByAggregation, GroupByScanAggregation, NaNEquality, NullEquality, NullPolicy, ReductionAggregation, ReplacePolicy, RollingAggregation, RollingAggregationOnColumn, Scalar, ScanAggregation}
+import ai.rapids.cudf.{Aggregation128Utils, BinaryOp, ColumnVector, ColumnView, DType, GroupByAggregation, GroupByScanAggregation, NaNEquality, NullEquality, NullPolicy, ReductionAggregation, ReplacePolicy, RollingAggregation, RollingAggregationOnColumn, Scalar, ScanAggregation}
 import com.nvidia.spark.rapids._
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.Aggregation64Utils
 import com.nvidia.spark.rapids.shims.{GpuDeterministicFirstLastCollectShim, ShimExpression,
@@ -33,6 +35,7 @@ import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.util.{GenericArrayData, TypeUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids._
+import org.apache.spark.sql.rapids.shims.RapidsErrorUtils
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -54,6 +57,100 @@ class CudfSum(override val dataType: DataType) extends CudfAggregate {
     GroupByAggregation.sum()
 
   override val name: String = "CudfSum"
+}
+
+object CudfSumOverflow {
+  val SUM_CHILD_INDEX: Int = 0
+  val OVERFLOW_CHILD_INDEX: Int = 1
+  val NUM_STRUCT_CHILDREN: Int = 2
+
+  def structType(valueType: DataType): StructType = StructType(Seq(
+    StructField("sum", valueType, nullable = true),
+    StructField("overflow", BooleanType, nullable = true)))
+
+  def assertStructLayout(structCol: ColumnVector): Unit = {
+    assert(structCol.getType == DType.STRUCT && structCol.getNumChildren == NUM_STRUCT_CHILDREN,
+      s"Expected $NUM_STRUCT_CHILDREN-child STRUCT from CudfSumOverflow, " +
+        s"got ${structCol.getType} with ${structCol.getNumChildren} children")
+  }
+}
+
+/**
+ * Native libcudf SUM_OVERFLOW aggregation returning a struct `{sum: T, overflow: BOOL8}`.
+ * Supported by Hash GroupBy, Sort GroupBy, and Ungrouped Reduction for signed integers and
+ * decimals.
+ */
+class CudfSumOverflow(val valueType: DataType) extends CudfAggregate {
+  private val isForDecimal: Boolean = valueType match {
+    case dt: DecimalType if dt.precision > DType.DECIMAL64_MAX_PRECISION => true
+    case LongType => false
+    case other => throw new IllegalArgumentException(s"$other is not supported by CudfSumOverflow")
+  }
+
+  @transient
+  private lazy val cudfValueType: DType = valueType match {
+    case dt: DecimalType => DecimalUtil.createCudfDecimal(dt)
+    case LongType => DType.INT64
+    case other => throw new IllegalArgumentException(s"$other is not supported by CudfSumOverflow")
+  }
+
+  override val dataType: DataType = CudfSumOverflow.structType(valueType)
+
+  override val reductionAggregate: ColumnVector => Scalar =
+    (col: ColumnVector) => col.reduce(ReductionAggregation.sumOverflow(), DType.STRUCT)
+
+  override lazy val groupByAggregate: GroupByAggregation =
+    GroupByAggregation.sumOverflow()
+
+  override def supportsReAggregation: Boolean = false
+
+  /** Number of 32-bit radix chunks needed for lossless split-retry re-aggregation. */
+  val numSplitChunks: Int = if (isForDecimal) 4 else 2
+
+  /**
+   * Extracts 32-bit chunks from a pre-processed input column so split-and-retry OOM halves can
+   * accumulate exact 64-bit partial limb sums and preserve cross-half cancellation before overflow
+   * detection.
+   */
+  def extractSplitChunks(input: ColumnVector): Seq[ColumnVector] = {
+    closeOnExcept(new ArrayBuffer[ColumnVector](numSplitChunks)) { chunks =>
+      (0 until numSplitChunks).foreach { idx =>
+        val chunkType = if (idx < numSplitChunks - 1) DType.UINT32 else DType.INT32
+        val chunk = if (isForDecimal) {
+          Aggregation128Utils.extractInt32Chunk(input, chunkType, idx)
+        } else {
+          Aggregation64Utils.extractInt32Chunk(input, chunkType, idx)
+        }
+        chunks += chunk
+      }
+      chunks.toSeq
+    }
+  }
+
+  /**
+   * Reassembles summed 64-bit chunks into the `{sum: T, overflow: BOOL8}` struct layout produced
+   * by native `SUM_OVERFLOW`. All-null groups have NULL `sum` and `overflow` children, matching
+   * the null contract handled by `GpuExtractSumOverflow` and `GpuIsSumOverflowEmpty`.
+   */
+  def combineSplitChunks(summedChunks: Seq[ColumnVector]): ColumnVector = {
+    require(summedChunks.length == numSplitChunks,
+      s"Expected $numSplitChunks summed chunks, got ${summedChunks.length}")
+    withResource(new cudf.Table(summedChunks: _*)) { chunkTable =>
+      val combined = if (isForDecimal) {
+        Aggregation128Utils.combineInt64SumChunks(chunkTable, cudfValueType)
+      } else {
+        Aggregation64Utils.combineInt64SumChunks(chunkTable, cudfValueType)
+      }
+      withResource(combined) { _ =>
+        assert(combined.getNumberOfColumns == 2)
+        // combineInt64SumChunks returns (overflow: BOOL8, sum: T); CudfSumOverflow layout is
+        // STRUCT<sum: T, overflow: BOOL8>.
+        ColumnVector.makeStruct(combined.getColumn(1), combined.getColumn(0))
+      }
+    }
+  }
+
+  override val name: String = "CudfSumOverflow"
 }
 
 class CudfMax(override val dataType: DataType) extends CudfAggregate {
@@ -628,150 +725,341 @@ case class GpuFloatMax(child: Expression) extends GpuMax(child)
 }
 
 /**
- * Extracts a 32-bit chunk from a 128-bit or 64-bit value
- * @param data expression producing 128-bit values
- * @param chunkIdx index of chunk to extract (0-3)
- * @param replaceNullsWithZero whether to replace nulls with zero
+ * Extracts the sum value from a `CudfSumOverflow` struct column `{sum: T, overflow: BOOL8}` and
+ * applies overflow handling (throwing in ANSI mode or setting NULL in non-ANSI mode).
+ *
+ * Handles both libcudf GroupBy and Reduction null representations:
+ * - GroupBy all-null groups produce a NULL parent struct while leaving child columns non-null
+ *   (`sum = 0`, `overflow = false`).
+ * - Reduction empty/all-null inputs produce a valid parent struct with a NULL `sum` child and
+ *   `false` `overflow` child.
+ *
+ * @param sumOverflowExpr    expression producing the `CudfSumOverflow` struct column
+ * @param dataType           output data type (`LongType` or DECIMAL128 `DecimalType`)
+ * @param nullOnOverflow     whether to produce NULL on overflow (false = ANSI mode throws)
+ * @param extOverflow        optional external overflow boolean expression from a prior stage
+ * @param zeroOnEmpty        whether to replace non-overflow empty (all-null) groups with zero so
+ *                           downstream merge `GpuIsNull(sum)` only flags true overflows
+ * @param checkDecimalBounds whether to also validate decimal precision bounds (`10^p - 1`) in
+ *                           the same post-processing pass, avoiding a separate full-column copy
  */
-case class GpuExtractChunk32(
-    data: Expression,
-    chunkIdx: Int,
-    replaceNullsWithZero: Boolean) extends GpuExpression with ShimExpression {
-  override def nullable: Boolean = true
-
-  val isForDecimal: Boolean = data.dataType match {
-    case dt: DecimalType =>
-      if (dt.precision > DType.DECIMAL64_MAX_PRECISION) {
-        true
-      } else {
-        throw new IllegalArgumentException(
-          "The input must be a DECIMAL128 value if it is a decimal")
-      }
-    case LongType => false
-    case other =>
-      throw new IllegalArgumentException(s"The input type $other is not supported")
-  }
-
-  override def dataType: DataType =
-    if ((isForDecimal && chunkIdx < 3) || (!isForDecimal && chunkIdx < 1)) {
-      GpuUnsignedIntegerType
-    } else {
-      IntegerType
-    }
-
-  override def sql: String = data.sql
-
-  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-    withResource(data.columnarEval(batch)) { dataCol =>
-      val dtype = dataType match {
-        case GpuUnsignedIntegerType => DType.UINT32
-        case _ => DType.INT32
-      }
-      val chunkCol = if (isForDecimal) {
-        Aggregation128Utils.extractInt32Chunk(dataCol.getBase, dtype, chunkIdx)
-      } else {
-        Aggregation64Utils.extractInt32Chunk(dataCol.getBase, dtype, chunkIdx)
-      }
-      val replacedCol = if (replaceNullsWithZero) {
-        withResource(chunkCol) { chunkCol =>
-          val zero = dtype match {
-            case DType.INT32 => Scalar.fromInt(0)
-            case DType.UINT32 => Scalar.fromUnsignedInt(0)
-          }
-          withResource(zero) { zero =>
-            chunkCol.replaceNulls(zero)
-          }
-        }
-      } else {
-        chunkCol
-      }
-      GpuColumnVector.from(replacedCol, dataType)
-    }
-  }
-
-  override def children: Seq[Expression] = Seq(data)
-}
-
-/**
- * Reassembles a 128-bit value from four separate 64-bit sum results, or a 64-bit value from
- * two separate 64-bit sum results.
- * @param chunkAttrs attributes for the 64-bit sum chunks ordered from least significant to
- *                   most significant
- * @param dataType   output type of the reconstructed 128-bit or 64-bit value
- * @param nullOnOverflow whether to produce null on overflows
- */
-case class GpuAssembleSumChunks(
-    chunkAttrs: Seq[Expression],
+case class GpuExtractSumOverflow(
+    sumOverflowExpr: Expression,
     dataType: DataType,
     nullOnOverflow: Boolean,
-    extOverflow: Option[Expression]) extends GpuExpression with ShimExpression {
+    extOverflow: Option[Expression],
+    zeroOnEmpty: Boolean,
+    checkDecimalBounds: Boolean = false) extends GpuExpression with ShimExpression {
 
-  // DType is not serializable so to make this work we need to have
-  // the cudfType recomputed and not included in the serialization
-  @transient
-  private lazy val (cudfType, isForDecimal) = dataType match {
-    case dt: DecimalType if dt.precision > DType.DECIMAL64_MAX_PRECISION =>
-      (DecimalUtil.createCudfDecimal(dt), true)
-    case LongType => (DType.INT64, false)
+  private val isForDecimal: Boolean = dataType match {
+    case dt: DecimalType if dt.precision > DType.DECIMAL64_MAX_PRECISION => true
+    case LongType => false
     case other => throw new IllegalArgumentException(s"$other is not supported here")
   }
+
+  require(!checkDecimalBounds || isForDecimal,
+    s"checkDecimalBounds is only supported for DECIMAL128 types, got $dataType")
+
+  @transient
+  private lazy val cudfType: DType = dataType match {
+    case dt: DecimalType if dt.precision > DType.DECIMAL64_MAX_PRECISION =>
+      DecimalUtil.createCudfDecimal(dt)
+    case LongType => DType.INT64
+    case other => throw new IllegalArgumentException(s"$other is not supported here")
+  }
+
+  // SPARK-39190: snapshot Origin at construction so ANSI exceptions retain SQL query context.
+  val capturedOrigin: Origin = origin
+
+  override def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Expression =
+    CurrentOrigin.withOrigin(capturedOrigin) {
+      copy(
+        sumOverflowExpr = newChildren.head,
+        extOverflow = extOverflow.map(_ => newChildren(1)))
+    }
 
   override def hasSideEffects: Boolean = !nullOnOverflow || super.hasSideEffects
 
   override def nullable: Boolean = true
 
-  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-    val assembledTable = withResource(GpuProjectExec.project(batch, chunkAttrs)) { dataCol =>
-      withResource(GpuColumnVector.from(dataCol)) { chunkTable =>
-        if (isForDecimal) {
-          Aggregation128Utils.combineInt64SumChunks(chunkTable, cudfType)
-        } else {
-          Aggregation64Utils.combineInt64SumChunks(chunkTable, cudfType)
-        }
-      }
-    }
-    withResource(assembledTable) { assembledTable =>
-      assert(assembledTable.getNumberOfColumns == 2)
-      val hasOverflowed = {
-        extOverflow match {
-          case Some(attr) =>
-            withResource(attr.columnarEval(batch)) { extOverflowCol =>
-              // If either overflowed, then we overflowed...
-              extOverflowCol.getBase.or(assembledTable.getColumn(0))
-            }
-          case None =>
-            assembledTable.getColumn(0).incRefCount()
-        }
-      }
-      withResource(hasOverflowed) { _ =>
-        val data = assembledTable.getColumn(1)
-        if (isForDecimal) {
-          assert(data.getType.getTypeId == DType.DTypeEnum.DECIMAL128)
-        } else {
-          assert(data.getType.getTypeId == DType.DTypeEnum.INT64)
-        }
-        if (nullOnOverflow) {
-          withResource(Scalar.fromNull(cudfType)) { nullScalar =>
-            GpuColumnVector.from(hasOverflowed.ifElse(nullScalar, data), dataType)
-          }
-        } else {
-          // ANSI MODE
-          withResource(hasOverflowed.any) { anyProblem =>
-            if (anyProblem.isValid && anyProblem.getBoolean) {
-              if (isForDecimal) {
-                throw new ArithmeticException("Overflow in sum of decimals.")
-              } else {
-                throw new ArithmeticException("overflow in sum")
+  private def replaceParentOrChildNulls(
+      childView: ColumnView,
+      structIsNullOpt: Option[ColumnVector],
+      makeFallback: () => Scalar): Option[ColumnVector] = {
+    val childHasNulls = childView.getNullCount > 0
+    if (structIsNullOpt.isEmpty && !childHasNulls) {
+      None
+    } else {
+      withResource(makeFallback()) { fallbackScalar =>
+        (structIsNullOpt, childHasNulls) match {
+          case (Some(structIsNull), true) =>
+            withResource(childView.isNull()) { childIsNull =>
+              withResource(structIsNull.or(childIsNull)) { anyNull =>
+                Some(anyNull.ifElse(fallbackScalar, childView))
               }
             }
-          }
-          GpuColumnVector.from(data.incRefCount(), dataType)
+          case (Some(structIsNull), false) =>
+            Some(structIsNull.ifElse(fallbackScalar, childView))
+          case (None, true) =>
+            Some(childView.replaceNulls(fallbackScalar))
+          case (None, false) =>
+            None
         }
       }
     }
   }
 
-  override def children: Seq[Expression] = chunkAttrs ++ extOverflow
+  private def buildNormalizedSum(
+      sumView: ColumnView,
+      structIsNullOpt: Option[ColumnVector]): Option[ColumnVector] = {
+    if (zeroOnEmpty) {
+      // Empty groups (parent struct NULL from GroupBy or sum child NULL from Reduction) must
+      // become 0 so preMerge's GpuIsNull(sum) only signals real overflow, never an empty group.
+      replaceParentOrChildNulls(
+        sumView, structIsNullOpt, () => GpuDivModLike.makeZeroScalar(cudfType))
+    } else {
+      // Empty groups must be NULL. GroupBy leaves sum_child non-null (0) while marking
+      // the parent struct NULL, so superimpose parent nulls onto sumView here.
+      structIsNullOpt.map { structIsNull =>
+        withResource(Scalar.fromNull(cudfType)) { nullScalar =>
+          structIsNull.ifElse(nullScalar, sumView)
+        }
+      }
+    }
+  }
+
+  private def combineExtOverflow(
+      extExpr: Expression,
+      batch: ColumnarBatch,
+      localOverflowView: ColumnView): ColumnVector = {
+    withResource(extExpr.columnarEval(batch)) { extOverflowCol =>
+      val extBase = extOverflowCol.getBase
+      if (extBase.getNullCount > 0) {
+        val cleanExt = withResource(Scalar.fromBool(false)) { falseScalar =>
+          extBase.replaceNulls(falseScalar)
+        }
+        withResource(cleanExt) { _ =>
+          cleanExt.or(localOverflowView)
+        }
+      } else {
+        extBase.or(localOverflowView)
+      }
+    }
+  }
+
+  private def buildHasOverflow(
+      overflowView: ColumnView,
+      structIsNullOpt: Option[ColumnVector],
+      batch: ColumnarBatch): Option[ColumnVector] = {
+    val cleanLocalOpt = replaceParentOrChildNulls(
+      overflowView, structIsNullOpt, () => Scalar.fromBool(false))
+    extOverflow match {
+      case Some(extExpr) =>
+        withResource(cleanLocalOpt) { _ =>
+          Some(combineExtOverflow(extExpr, batch, cleanLocalOpt.getOrElse(overflowView)))
+        }
+      case None =>
+        cleanLocalOpt
+    }
+  }
+
+  private def throwAnsiWrapOverflow(): Nothing = {
+    val msg = if (isForDecimal) "Overflow in sum of decimals." else "overflow in sum"
+    throw RapidsErrorUtils.arithmeticOverflowError(msg, capturedOrigin)
+  }
+
+  private def checkAnsiOverflowAndBounds(
+      sumToCheck: ColumnView,
+      hasOverflowView: ColumnView): Unit = {
+    if (checkDecimalBounds) {
+      val decType = dataType.asInstanceOf[DecimalType]
+      withResource(DecimalUtil.outOfBounds(sumToCheck, decType)) { outOfBounds =>
+        // Fuse 128-bit wrap overflow and decimal precision bounds into one host-syncing any()
+        // on the common no-overflow path. NULL_LOGICAL_OR keeps (true OR NULL) == true even when
+        // sumToCheck contains NULL empty groups.
+        val anyProblem = withResource(
+            hasOverflowView.binaryOp(BinaryOp.NULL_LOGICAL_OR, outOfBounds, DType.BOOL8)) {
+          combined =>
+            withResource(combined.any()) { anyScalar =>
+              anyScalar.isValid && anyScalar.getBoolean
+            }
+        }
+        if (anyProblem) {
+          // Cold error path: preserve wrap-overflow precedence over decimal-precision error.
+          withResource(hasOverflowView.any()) { wrapAny =>
+            if (wrapAny.isValid && wrapAny.getBoolean) {
+              throwAnsiWrapOverflow()
+            }
+          }
+          throw RoundingErrorUtil.cannotChangeDecimalPrecisionError(
+            sumToCheck, outOfBounds, decType)
+        }
+      }
+    } else {
+      withResource(hasOverflowView.any()) { anyProblem =>
+        if (anyProblem.isValid && anyProblem.getBoolean) {
+          throwAnsiWrapOverflow()
+        }
+      }
+    }
+  }
+
+  private def applyAnsiOverflow(
+      sumView: ColumnView,
+      structIsNullOpt: Option[ColumnVector],
+      hasOverflowView: ColumnView): GpuColumnVector = {
+    buildNormalizedSum(sumView, structIsNullOpt) match {
+      case Some(col) =>
+        closeOnExcept(col) { _ =>
+          checkAnsiOverflowAndBounds(col, hasOverflowView)
+          GpuColumnVector.from(col, dataType)
+        }
+      case None =>
+        checkAnsiOverflowAndBounds(sumView, hasOverflowView)
+        GpuColumnVector.from(sumView.copyToColumnVector(), dataType)
+    }
+  }
+
+  private def maskNonAnsiOverflow(
+      sumToMask: ColumnView,
+      hasOverflowView: ColumnView): GpuColumnVector = {
+    val combinedMaskOpt = if (checkDecimalBounds) {
+      val decType = dataType.asInstanceOf[DecimalType]
+      Some(withResource(DecimalUtil.outOfBounds(sumToMask, decType)) { outOfBounds =>
+        hasOverflowView.or(outOfBounds)
+      })
+    } else {
+      None
+    }
+    withResource(combinedMaskOpt) { _ =>
+      val finalMask: ColumnView = combinedMaskOpt.getOrElse(hasOverflowView)
+      withResource(Scalar.fromNull(cudfType)) { nullScalar =>
+        GpuColumnVector.from(finalMask.ifElse(nullScalar, sumToMask), dataType)
+      }
+    }
+  }
+
+  private def applyNonAnsiZeroFalse(
+      sumView: ColumnView,
+      structIsNullOpt: Option[ColumnVector],
+      hasOverflowView: ColumnView): GpuColumnVector = {
+    // Both empty groups (structIsNull) and overflowed groups map to NULL, so fuse the 1-byte
+    // boolean masks before a single full-width ifElse pass.
+    val nullOrOverflowOpt = structIsNullOpt.map(_.or(hasOverflowView))
+    withResource(nullOrOverflowOpt) { _ =>
+      maskNonAnsiOverflow(sumView, nullOrOverflowOpt.getOrElse(hasOverflowView))
+    }
+  }
+
+  private def evaluateWithStruct(
+      structBase: ColumnVector,
+      sumView: ColumnView,
+      structIsNullOpt: Option[ColumnVector],
+      batch: ColumnarBatch): Either[GpuColumnVector, (ColumnVector, ColumnVector)] = {
+    withResource(structBase.getChildColumnView(CudfSumOverflow.OVERFLOW_CHILD_INDEX)) {
+      overflowView =>
+        if (nullOnOverflow && zeroOnEmpty) {
+          replaceParentOrChildNulls(
+            sumView, structIsNullOpt, () => GpuDivModLike.makeZeroScalar(cudfType)) match {
+            case Some(normalizedSum) =>
+              closeOnExcept(normalizedSum) { _ =>
+                val ownedOverflow = buildHasOverflow(overflowView, structIsNullOpt, batch)
+                  .getOrElse(overflowView.copyToColumnVector())
+                Right((normalizedSum, ownedOverflow))
+              }
+            case None =>
+              withResource(buildHasOverflow(overflowView, structIsNullOpt, batch)) {
+                hasOverflowOpt =>
+                  Left(maskNonAnsiOverflow(sumView, hasOverflowOpt.getOrElse(overflowView)))
+              }
+          }
+        } else {
+          withResource(buildHasOverflow(overflowView, structIsNullOpt, batch)) { hasOverflowOpt =>
+            val hasOverflowView: ColumnView = hasOverflowOpt.getOrElse(overflowView)
+            if (!nullOnOverflow) {
+              Left(applyAnsiOverflow(sumView, structIsNullOpt, hasOverflowView))
+            } else {
+              Left(applyNonAnsiZeroFalse(sumView, structIsNullOpt, hasOverflowView))
+            }
+          }
+        }
+    }
+  }
+
+  private def extractMaterialized(
+      batch: ColumnarBatch): Either[GpuColumnVector, (ColumnVector, ColumnVector)] = {
+    withResource(sumOverflowExpr.columnarEval(batch)) { structCol =>
+      val structBase = structCol.getBase
+      CudfSumOverflow.assertStructLayout(structBase)
+      withResource(structBase.getChildColumnView(CudfSumOverflow.SUM_CHILD_INDEX)) { sumView =>
+        assert(sumView.getType.getTypeId == cudfType.getTypeId,
+          s"Expected ${cudfType.getTypeId}, got ${sumView.getType}")
+        val structIsNullOpt = if (structBase.getNullCount > 0) {
+          Some(structBase.isNull())
+        } else {
+          None
+        }
+        withResource(structIsNullOpt) { _ =>
+          evaluateWithStruct(structBase, sumView, structIsNullOpt, batch)
+        }
+      }
+    }
+  }
+
+  override def columnarEval(batch: ColumnarBatch): GpuColumnVector =
+    CurrentOrigin.withOrigin(capturedOrigin) {
+      extractMaterialized(batch) match {
+        case Left(result) => result
+        case Right((normalizedSum, hasOverflow)) =>
+          // structCol, child views, and structIsNullOpt are already closed here, keeping peak
+          // VRAM at 2x column width during the final non-ANSI ifElse.
+          withResource(normalizedSum) { _ =>
+            withResource(hasOverflow) { _ =>
+              maskNonAnsiOverflow(normalizedSum, hasOverflow)
+            }
+          }
+      }
+    }
+
+  override def children: Seq[Expression] = sumOverflowExpr +: extOverflow.toSeq
+}
+
+/**
+ * Computes the `isEmpty` boolean buffer column from a `CudfSumOverflow` struct column.
+ * In libcudf GroupBy, all-null groups set the parent struct null mask while leaving child 0
+ * non-null; in Reduction, the parent struct is valid and child 0 (`sum`) is NULL. Therefore
+ * a group is empty iff either the parent struct OR child 0 is NULL.
+ */
+case class GpuIsSumOverflowEmpty(child: Expression) extends GpuUnaryExpression {
+
+  override def dataType: DataType = BooleanType
+
+  override def nullable: Boolean = false
+
+  override protected def doColumnar(input: GpuColumnVector): ColumnVector = {
+    val structBase = input.getBase
+    CudfSumOverflow.assertStructLayout(structBase)
+    withResource(structBase.getChildColumnView(CudfSumOverflow.SUM_CHILD_INDEX)) { sumView =>
+      val structHasNulls = structBase.getNullCount > 0
+      val sumHasNulls = sumView.getNullCount > 0
+      (structHasNulls, sumHasNulls) match {
+        case (false, false) =>
+          withResource(Scalar.fromBool(false)) { falseScalar =>
+            ColumnVector.fromScalar(falseScalar, structBase.getRowCount.toInt)
+          }
+        case (true, false) =>
+          structBase.isNull()
+        case (false, true) =>
+          sumView.isNull()
+        case (true, true) =>
+          withResource(structBase.isNull()) { sNull =>
+            withResource(sumView.isNull()) { cNull =>
+              sNull.or(cNull)
+            }
+          }
+      }
+    }
+  }
 }
 
 
@@ -835,6 +1123,21 @@ object GpuDecimalSumOverflow {
    * batch.
    */
   val updateCutoffPrecision: Int = 28
+
+  /**
+   * Whether a single-batch update SUM into `resultType` can exceed `10^resultType.precision - 1`
+   * without wrapping 128-bit signed arithmetic. When `childType` is a `DecimalType` with the same
+   * scale and at least `sumPrecisionIncrease` (10) fewer digits than `resultType`, summing at most
+   * `Int.MaxValue` (~2.15e9) valid values in one cuDF batch is mathematically bounded by
+   * `2.15e9 * (10^p - 1) < 10^(p + 10) - 1 <= 10^resultType.precision - 1`.
+   */
+  def needsUpdateDecimalBoundsCheck(childType: DataType, resultType: DecimalType): Boolean =
+    childType match {
+      case cd: DecimalType =>
+        cd.scale != resultType.scale ||
+          resultType.precision - cd.precision < sumPrecisionIncrease
+      case _ => true
+    }
 }
 
 /**
@@ -1093,8 +1396,13 @@ case class GpuBasicSum(
     failOnErrorOverride: Boolean)
     extends GpuSum(child, resultType, failOnErrorOverride) {
 
+  // SPARK-39190: snapshot Origin at construction so ANSI overflow errors retain SQL context.
+  val capturedOrigin: Origin = origin
+
   val needsLongOverflowCheck: Boolean =
     failOnErrorOverride && GpuAnsi.needBasicOpOverflowCheck(resultType)
+  require(!needsLongOverflowCheck || resultType == LongType,
+    s"GpuBasicSum overflow check expects LongType resultType, got $resultType")
 
   override val internalSumForWindowDataType: DataType = {
     if (needsLongOverflowCheck) {
@@ -1106,47 +1414,36 @@ case class GpuBasicSum(
     }
   }
 
-  override lazy val inputProjection: Seq[Expression] = if (needsLongOverflowCheck) {
-    (0 until 2).map {
-      GpuExtractChunk32(GpuCast(child, LongType)(), _, replaceNullsWithZero = false)
-    }
-  } else {
-    inputProjectionImpl
-  }
-
-  private lazy val updateSumChunks = Seq(new CudfSum(LongType), new CudfSum(LongType))
+  private lazy val updateSumOverflow = new CudfSumOverflow(LongType)
 
   override lazy val updateAggregates: Seq[CudfAggregate] = if (needsLongOverflowCheck) {
-    updateSumChunks
+    Seq(updateSumOverflow)
   } else {
     updateAggregatesImpl
   }
 
   override lazy val postUpdate: Seq[Expression] = if (needsLongOverflowCheck) {
-    Seq(
-      GpuAssembleSumChunks(updateSumChunks.map(_.attr), LongType, nullOnOverflow = false, None))
+    CurrentOrigin.withOrigin(capturedOrigin) {
+      Seq(GpuExtractSumOverflow(updateSumOverflow.attr, LongType, nullOnOverflow = false,
+        extOverflow = None, zeroOnEmpty = false))
+    }
   } else {
     postUpdateImpl
   }
 
-  override lazy val preMerge: Seq[Expression] = if (needsLongOverflowCheck) {
-    (0 until 2).map {
-      GpuExtractChunk32(sum, _, replaceNullsWithZero = false)
-    }
-  } else {
-    aggBufferAttributes
-  }
+  private lazy val mergeSumOverflow = new CudfSumOverflow(LongType)
 
-  private lazy val mergeSumChunks = Seq(new CudfSum(LongType), new CudfSum(LongType))
   override lazy val mergeAggregates: Seq[CudfAggregate] = if (needsLongOverflowCheck) {
-    mergeSumChunks
+    Seq(mergeSumOverflow)
   } else {
     mergeAggregatesImpl
   }
 
   override lazy val postMerge: Seq[Expression] = if (needsLongOverflowCheck) {
-    Seq(GpuAssembleSumChunks(mergeSumChunks.map(_.attr), LongType,
-      nullOnOverflow = false, None))
+    CurrentOrigin.withOrigin(capturedOrigin) {
+      Seq(GpuExtractSumOverflow(mergeSumOverflow.attr, LongType, nullOnOverflow = false,
+        extOverflow = None, zeroOnEmpty = false))
+    }
   } else {
     postMergeAttr
   }
@@ -1244,26 +1541,12 @@ case class GpuBasicDecimalSum(
 /**
  * Sum aggregations for DECIMAL128.
  *
- * The sum aggregation is performed by splitting the original 128-bit values into 32-bit "chunks"
- * and summing those. The chunking accomplishes two things. First, it helps avoid cudf resorting
- * to a much slower aggregation since currently DECIMAL128 sums are only implemented for
- * sort-based aggregations. Second, chunking allows detection of overflows.
- *
- * The chunked approach to sum aggregation works as follows. The 128-bit value is split into its
- * four 32-bit chunks, with the most significant chunk being an INT32 and the remaining three
- * chunks being UINT32. When these are sum aggregated, cudf will implicitly upscale the accumulated
- * result to a 64-bit value. Since cudf only allows up to 2**31 rows to be aggregated at a time,
- * the "extra" upper 32-bits of the upscaled 64-bit accumulation values will be enough to hold the
- * worst-case "carry" bits from summing each 32-bit chunk.
- *
- * After the cudf aggregation has completed, the four 64-bit chunks are reassembled into a 128-bit
- * value. The lowest 32-bits of the least significant 64-bit chunk are used directly as the lowest
- * 32-bits of the final value, and the remaining 32-bits are added to the next most significant
- * 64-bit chunk. The lowest 32-bits of that chunk then become the next 32-bits of the 128-bit value
- * and the remaining 32-bits are added to the next 64-bit chunk, and so on. Finally after the
- * 128-bit value is constructed, the remaining "carry" bits of the most significant chunk after
- * reconstruction are checked against the sign bit of the 128-bit result to see if there was an
- * overflow.
+ * Uses libcudf's native `SUM_OVERFLOW` aggregation (`CudfSumOverflow`), which performs a single
+ * 128-bit sum with exact signed two's-complement wrap detection (`{sum: DECIMAL128, overflow:
+ * BOOL8}`) in hash groupby, sort groupby, and ungrouped reductions. Decimal precision bounds
+ * (`10^p - 1`) are validated in `GpuExtractSumOverflow` on merge and whenever a single update
+ * batch can exceed `10^p - 1` (`GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck`) so
+ * partial/merge buffers never leak out-of-range values (e.g., to CPU final merges).
  */
 case class GpuDecimal128Sum(
     child: Expression,
@@ -1288,48 +1571,42 @@ case class GpuDecimal128Sum(
   }
 
   override lazy val inputProjection: Seq[Expression] = {
-    val chunks = (0 until 4).map {
-      GpuExtractChunk32(GpuCast(child, dt)(), _, replaceNullsWithZero = true)
+    // Pass nullable DECIMAL128 directly into CudfSumOverflow. An all-null group sets the parent
+    // struct null mask in GroupBy (or a NULL sum child in Reduction), so `isEmpty` is derived via
+    // `GpuIsSumOverflowEmpty` without materializing a separate `GpuIsNull(child)` column.
+    if (child.dataType != dt) {
+      Seq(GpuCast(child, dt)())
+    } else {
+      Seq(child)
     }
-    // Spark tracks null columns through a second column isEmpty for decimal. So null values
-    // are replaced with 0, and a separate boolean column for isNull is added
-    chunks :+ GpuIsNull(child)
   }
 
-  private lazy val updateSumChunks = (0 until 4).map(_ => new CudfSum(LongType))
+  private lazy val updateSumOverflow = new CudfSumOverflow(dt)
 
-  override lazy val updateAggregates: Seq[CudfAggregate] = updateSumChunks :+ updateIsEmpty
+  override lazy val updateAggregates: Seq[CudfAggregate] = Seq(updateSumOverflow)
 
-  override lazy val postUpdate: Seq[Expression] = {
+  override lazy val postUpdate: Seq[Expression] = CurrentOrigin.withOrigin(capturedOrigin) {
+    val checkBounds = GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(child.dataType, dt)
     Seq(
-      // No merge overflow check yet...
-      GpuAssembleSumChunks(updateSumChunks.map(_.attr), dt, !failOnErrorOverride, None),
-      updateIsEmpty.attr)
+      GpuExtractSumOverflow(updateSumOverflow.attr, dt,
+        nullOnOverflow = !failOnErrorOverride, extOverflow = None, zeroOnEmpty = true,
+        checkDecimalBounds = checkBounds),
+      GpuIsSumOverflowEmpty(updateSumOverflow.attr))
   }
 
-  override lazy val preMerge: Seq[Expression] = {
-    val chunks = (0 until 4).map {
-      GpuExtractChunk32(sum, _, replaceNullsWithZero = false)
-    }
-    // Spark tracks null columns through a second column isEmpty for decimal. So null values
-    // are replaced with 0, and a separate boolean column for isNull is added
-    chunks ++ Seq(isEmpty, GpuIsNull(sum))
-  }
-
-  private lazy val mergeSumChunks = (0 until 4).map(_ => new CudfSum(LongType))
+  private lazy val mergeSumOverflow = new CudfSumOverflow(dt)
 
   // To be able to do decimal overflow detection, we need a CudfSum that does **not** ignore nulls.
   // Cudf does not have such an aggregation, so for merge we have to work around that similar to
   // what happens with isEmpty
-  override lazy val mergeAggregates: Seq[CudfAggregate] = {
-    mergeSumChunks ++ Seq(mergeIsEmpty, mergeIsOverflow)
-  }
+  override lazy val mergeAggregates: Seq[CudfAggregate] =
+    Seq(mergeSumOverflow, mergeIsEmpty, mergeIsOverflow)
 
-  override lazy val postMerge: Seq[Expression] = {
-    val assembleExpr = GpuAssembleSumChunks(mergeSumChunks.map(_.attr), dt,
-      !failOnErrorOverride, Some(mergeIsOverflow.attr))
-
-    Seq(assembleExpr, mergeIsEmpty.attr)
+  override lazy val postMerge: Seq[Expression] = CurrentOrigin.withOrigin(capturedOrigin) {
+    val extractExpr = GpuExtractSumOverflow(mergeSumOverflow.attr, dt,
+      nullOnOverflow = !failOnErrorOverride, extOverflow = Some(mergeIsOverflow.attr),
+      zeroOnEmpty = true, checkDecimalBounds = true)
+    Seq(extractExpr, mergeIsEmpty.attr)
   }
 
   // Replacement Window Function
@@ -1673,54 +1950,50 @@ case class GpuBasicDecimalAverage(child: Expression, dt: DecimalType, failOnErro
 /**
  * Average aggregations for DECIMAL128.
  *
- * To avoid the significantly slower sort-based aggregations in cudf for DECIMAL128 columns,
- * the incoming DECIMAL128 values are split into four 32-bit chunks which are summed separately
- * into 64-bit intermediate results and then recombined into a 128-bit result with overflow
- * checking. See GpuDecimal128Sum for more details.
+ * Uses libcudf's native `SUM_OVERFLOW` aggregation (`CudfSumOverflow`) for the intermediate
+ * 128-bit sum with exact wrap detection, with decimal precision bounds validated in
+ * `GpuExtractSumOverflow` on merge and whenever a single update batch can exceed `10^p - 1`.
+ * See `GpuDecimal128Sum` for details.
  */
-case class GpuDecimal128Average(child: Expression, dt: DecimalType, failOnError: Boolean)
+case class GpuDecimal128Average(
+    child: Expression,
+    dt: DecimalType,
+    failOnError: Boolean)
     extends GpuDecimalAverage(child, dt, failOnError) {
 
   override lazy val inputProjection: Seq[Expression] = {
-    val chunks = (0 until 4).map {
-      GpuExtractChunk32(GpuCast(child, dt)(), _, replaceNullsWithZero = true)
+    val forSum = if (child.dataType != dt) {
+      GpuCast(child, dt)()
+    } else {
+      child
     }
     val forCount = GpuCast(GpuIsNotNull(child), LongType)()
-    chunks :+ forCount
+    Seq(forSum, forCount)
   }
 
-  private lazy val updateSumChunks = (0 until 4).map(_ => new CudfSum(LongType))
+  private lazy val updateSumOverflow = new CudfSumOverflow(dt)
 
-  override lazy val updateAggregates: Seq[CudfAggregate] = updateSumChunks :+ updateCount
+  override lazy val updateAggregates: Seq[CudfAggregate] = Seq(updateSumOverflow, updateCount)
 
   override lazy val postUpdate: Seq[Expression] = CurrentOrigin.withOrigin(capturedOrigin) {
-    val assembleExpr = GpuAssembleSumChunks(updateSumChunks.map(_.attr), dt,
-      nullOnOverflow = !failOnError, None)
-    Seq(GpuCheckOverflow(assembleExpr, dt, nullOnOverflow = !failOnError), updateCount.attr)
+    // Normalize all-null groups to zero so preMerge's GpuIsNull(sum) only flags overflows.
+    val checkBounds = GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(child.dataType, dt)
+    val sumExpr = GpuExtractSumOverflow(updateSumOverflow.attr, dt,
+      nullOnOverflow = !failOnError, extOverflow = None, zeroOnEmpty = true,
+      checkDecimalBounds = checkBounds)
+    Seq(sumExpr, updateCount.attr)
   }
 
-  // To be able to do decimal overflow detection, we need a CudfSum that does **not** ignore nulls.
-  // Cudf does not have such an aggregation, so for merge we have to work around that with an extra
-  // isOverflow column.  We only do this for Decimal because that is the only one that can have a
-  // null inserted as a part of overflow checks. Spark does this for all overflow columns.
-  override lazy val preMerge: Seq[Expression] = {
-    val chunks = (0 until 4).map {
-      GpuExtractChunk32(sum, _, replaceNullsWithZero = false)
-    }
-    chunks ++ Seq(count, GpuIsNull(sum))
-  }
-
-  private lazy val mergeSumChunks = (0 until 4).map(_ => new CudfSum(LongType))
+  private lazy val mergeSumOverflow = new CudfSumOverflow(dt)
 
   override lazy val mergeAggregates: Seq[CudfAggregate] =
-    mergeSumChunks ++ Seq(mergeCount, mergeIsOverflow)
+    Seq(mergeSumOverflow, mergeCount, mergeIsOverflow)
 
   override lazy val postMerge: Seq[Expression] = CurrentOrigin.withOrigin(capturedOrigin) {
-    val assembleExpr = GpuAssembleSumChunks(mergeSumChunks.map(_.attr), dt,
-      nullOnOverflow = !failOnError, Some(mergeIsOverflow.attr))
-    Seq(
-      GpuCheckOverflow(assembleExpr, dt, nullOnOverflow = !failOnError),
-      mergeCount.attr)
+    val sumExpr = GpuExtractSumOverflow(mergeSumOverflow.attr, dt,
+      nullOnOverflow = !failOnError, extOverflow = Some(mergeIsOverflow.attr),
+      zeroOnEmpty = true, checkDecimalBounds = true)
+    Seq(sumExpr, mergeCount.attr)
   }
 }
 
