@@ -1372,8 +1372,7 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
     if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
       GpuOverrides.logDuration(conf.shouldExplain,
         t => f"Plan conversion to the GPU took $t%.2f ms") {
-        var updatedPlan = updateForAdaptivePlan(plan, conf)
-        updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
+        var updatedPlan = preparePlanForOverrides(plan, conf)
         updatedPlan = applyOverrides(updatedPlan, conf)
         if (conf.logQueryTransformations) {
           val logPrefix = context.map(str => s"[$str]").getOrElse("")
@@ -1384,13 +1383,17 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
       }
     } else if (conf.isSqlEnabled && conf.isSqlExplainOnlyEnabled) {
       // this mode logs the explain output and returns the original CPU plan
-      var updatedPlan = updateForAdaptivePlan(plan, conf)
-      updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
+      val updatedPlan = preparePlanForOverrides(plan, conf)
       GpuOverrides.explainCatalystSQLPlan(updatedPlan, conf)
       plan
     } else {
       plan
     }
+  }
+
+  private def preparePlanForOverrides(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
+    val updatedPlan = updateForAdaptivePlan(plan, conf)
+    SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
   }
 
   private def updateForAdaptivePlan(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
@@ -1438,12 +1441,15 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
   private[rapids] def applyTagOnly(plan: SparkPlan): Unit = {
     val conf = new RapidsConf(plan.conf)
     if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
-      var updatedPlan = updateForAdaptivePlan(plan, conf)
-      updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
-      tagPlanForOverrides(updatedPlan, conf)
+      val updatedPlan = preparePlanForOverrides(plan, conf)
+      tagPlanForOverrides(updatedPlan, conf) match {
+        case GpuOverrides.PlanTagged(_, optimizations)
+            if conf.shouldExplain && conf.optimizerShouldExplainAll && optimizations.nonEmpty =>
+          logWarning(s"Cost-based optimizations applied:\n${optimizations.mkString("\n")}")
+        case _ =>
+      }
     } else if (conf.isSqlEnabled && conf.isSqlExplainOnlyEnabled) {
-      var updatedPlan = updateForAdaptivePlan(plan, conf)
-      updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
+      val updatedPlan = preparePlanForOverrides(plan, conf)
       GpuOverrides.explainCatalystSQLPlan(updatedPlan, conf)
     }
   }
