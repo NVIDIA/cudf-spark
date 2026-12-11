@@ -29,7 +29,7 @@ import java.util.function.Function;
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.HostMemoryInputStream;
-import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.bytes.BytesInput;
@@ -47,7 +47,7 @@ import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
 
 /** Owns decoded dictionary pages loaded directly through PerfIO for one row group. */
 public final class GpuParquetDictionaryPageReadStore implements DictionaryPageReadStore, Closeable {
-  private final IcebergInputFile inputFile;
+  private final RapidsInputFile inputFile;
   private final ParquetReadOptions options;
   private final ParquetMetadataConverter converter;
   private final GpuMetric localDictLoadTime;
@@ -59,7 +59,7 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
   private final List<ByteBuffer> buffers = new ArrayList<>();
   private final Map<ColumnPath, ColumnChunkMetaData> columns = new HashMap<>();
 
-  private GpuParquetDictionaryPageReadStore(IcebergInputFile inputFile,
+  private GpuParquetDictionaryPageReadStore(RapidsInputFile inputFile,
       ParquetReadOptions options, BlockMetaData block, GpuMetric localDictLoadTime,
       int headerReadBytes, int maxInitialReadBytes, int maxPageBytes) {
     this.inputFile = inputFile;
@@ -231,7 +231,7 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
    * Uses a per-file LocalGpuMetric so multithreaded scan workers do not share timer state.
    */
   public static Function<BlockMetaData, GpuParquetDictionaryPageReadStore> factory(
-      IcebergInputFile inputFile, ParquetReadOptions options, GpuMetric localDictLoadTime,
+      RapidsInputFile inputFile, ParquetReadOptions options, GpuMetric localDictLoadTime,
       int headerReadBytes, int maxInitialReadBytes, int maxPageBytes) {
     return block -> new GpuParquetDictionaryPageReadStore(inputFile, options, block,
         localDictLoadTime, headerReadBytes, maxInitialReadBytes, maxPageBytes);

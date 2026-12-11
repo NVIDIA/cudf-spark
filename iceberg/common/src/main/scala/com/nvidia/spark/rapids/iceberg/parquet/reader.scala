@@ -16,7 +16,6 @@
 
 package com.nvidia.spark.rapids.iceberg.parquet
 
-import java.io.{IOException, UncheckedIOException}
 import java.net.URI
 import java.util.Objects
 
@@ -24,10 +23,8 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 import com.nvidia.spark.rapids.{CombineConf, DateTimeRebaseCorrected, GpuColumnVector, GpuMetric,
-  LocalGpuMetric, NoopMetric, ThreadPoolConfBuilder}
+  NoopMetric, ThreadPoolConfBuilder}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.GpuMetric.{ICEBERG_BLOOM_FILTER_TIME, ICEBERG_BLOOM_LOAD_TIME,
-  ICEBERG_DICT_FILTER_TIME, ICEBERG_DICT_LOAD_TIME}
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import com.nvidia.spark.rapids.parquet.{GpuParquetUtils, ParquetFileInfoWithBlockMeta,
@@ -41,7 +38,6 @@ import org.apache.iceberg.expressions.Expression
 import org.apache.iceberg.mapping.NameMapping
 import org.apache.iceberg.parquet._
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.{BlockMetaData => ShadedBlockMetaData}
 import org.apache.iceberg.shaded.org.apache.parquet.schema.{GroupType => ShadedGroupType,
   MessageType => ShadedMessageType, PrimitiveType => ShadedPrimitiveType, Type => ShadedType,
@@ -72,14 +68,8 @@ case class IcebergPartitionedFile(
   }
 
   def newReader(metrics: Map[String, GpuMetric] = Map.empty,
-      options: ParquetReadOptions = parquetReadOptions): ParquetFileReader = {
-    try {
-      GpuParquetIO.openReader(file, path, options, metrics)
-    } catch {
-      case e: IOException =>
-        throw new UncheckedIOException(s"Failed to newInputFile Parquet file: " +
-          s"${file.getDelegate.location()}", e)
-    }
+      options: ParquetReadOptions = parquetReadOptions): GpuParquetFileReader = {
+    new GpuParquetFileReader(file, path, options, metrics)
   }
 
   def sparkPartitionedFile: PartitionedFile = {
@@ -309,9 +299,7 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
     (typeWithIds, fileReadSchema)
   }
 
-  def filterRowGroups(reader: ParquetFileReader,
-      inputFile: IcebergInputFile,
-      options: ParquetReadOptions,
+  def filterRowGroups(reader: GpuParquetFileReader,
       requiredSchema: Schema,
       typeWithIds: ShadedMessageType,
       filter: Option[Expression])
@@ -320,47 +308,19 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
       .zipWithIndex
 
     filter.map { f =>
-      val needRecordDictFilterTimer =
-        conf.metrics.get(ICEBERG_DICT_FILTER_TIME).exists(GpuMetric.isTimeMetric)
-      val needRecordDictLoadTimer =
-        conf.metrics.get(ICEBERG_DICT_LOAD_TIME).exists(GpuMetric.isTimeMetric)
-      val needRecordBloomFilterTimer =
-        conf.metrics.get(ICEBERG_BLOOM_FILTER_TIME).exists(GpuMetric.isTimeMetric)
-      val needRecordBloomLoadTimer =
-        conf.metrics.get(ICEBERG_BLOOM_LOAD_TIME).exists(GpuMetric.isTimeMetric)
-      // GpuMetric.ns has mutable timer state, so each file needs its own timer. Filter timers
-      // exclude load time, so a load timer is kept whenever its filter timer is recorded.
-      val localDictFilterTime = if (needRecordDictFilterTimer) new LocalGpuMetric else NoopMetric
-      val localDictLoadTime =
-        if (needRecordDictFilterTimer || needRecordDictLoadTimer) new LocalGpuMetric else NoopMetric
-      val localBloomFilterTime = if (needRecordBloomFilterTimer) new LocalGpuMetric else NoopMetric
-      val localBloomLoadTime =
-        if (needRecordBloomFilterTimer || needRecordBloomLoadTimer) {
-          new LocalGpuMetric
-        } else {
-          NoopMetric
-        }
-      try {
-        val shouldRead = ShimUtils.rowGroupFilter(
-          reader, inputFile, options, requiredSchema, typeWithIds, f,
-          conf.caseSensitive, localDictFilterTime, localDictLoadTime,
-          localBloomFilterTime, localBloomLoadTime,
-          conf.dictionaryHeaderReadBytes, conf.dictionaryMaxInitialReadBytes,
+      val rowGroupFilter = new GpuRowGroupFilterBuilder()
+        .reader(reader)
+        .requiredSchema(requiredSchema)
+        .fileSchema(typeWithIds)
+        .filter(f)
+        .caseSensitive(conf.caseSensitive)
+        .metrics(conf.metrics)
+        .recordTimeMetric((name: String, value: java.lang.Long) => addTimeByMetric(name, value))
+        .dictionaryReadSizes(conf.dictionaryHeaderReadBytes, conf.dictionaryMaxInitialReadBytes,
           conf.dictionaryMaxPageBytes)
-        blocks.filter { case (_, index) => shouldRead.test(index) }
-      } finally {
-        if (needRecordDictFilterTimer) {
-          addTimeByMetric(ICEBERG_DICT_FILTER_TIME, localDictFilterTime.value)
-        }
-        if (needRecordDictLoadTimer) {
-          addTimeByMetric(ICEBERG_DICT_LOAD_TIME, localDictLoadTime.value)
-        }
-        if (needRecordBloomFilterTimer) {
-          addTimeByMetric(ICEBERG_BLOOM_FILTER_TIME, localBloomFilterTime.value)
-        }
-        if (needRecordBloomLoadTimer) {
-          addTimeByMetric(ICEBERG_BLOOM_LOAD_TIME, localBloomLoadTime.value)
-        }
+        .build()
+      withResource(rowGroupFilter) { rgFilter =>
+        blocks.filter { case (block, _) => rgFilter.shouldRead(block) }
       }
     }.getOrElse(blocks)
       .toSeq
@@ -380,8 +340,7 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
   def filterParquetBlocks(file: IcebergPartitionedFile,
       requiredSchema: Schema,
       hasDeletionVector: Boolean = false): (ParquetFileInfoWithBlockMeta, ShadedMessageType) = {
-    val options = file.parquetReadOptions
-    withResource(file.newReader(conf.metrics, options)) { reader =>
+    withResource(file.newReader(conf.metrics)) { reader =>
       val fileSchema = reader.getFileMetaData.getSchema
       val needsRowPosition = {
         requiredSchema.findField(MetadataColumns.ROW_POSITION.fieldId()) != null ||
@@ -404,7 +363,7 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
       val fileReadSchema =
         GpuIcebergParquetReader.physicalHelperSchema(projectedSchema, requiredSchema)
       val filteredBlocks = filterRowGroups(
-        reader, file.file, options, requiredSchema, typeWithIds, file.filter)
+        reader, requiredSchema, typeWithIds, file.filter)
       val blockFirstRowIndices: Seq[Long] = if (needsRowPosition || hasDeletionVector) {
         // `_pos` and inherited `_row_id` are file-global. When file.split is set the reader is
         // opened with
