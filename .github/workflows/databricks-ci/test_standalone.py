@@ -616,12 +616,29 @@ class ApprovedWorkerTest(unittest.TestCase):
         self.selection_page.update(total_count=len(single_jobs), jobs=single_jobs)
         self.gate([], "skipped", db_result="success", db=[delta_rows[1]], selected_at=2)
 
-        # Mismatched group slug or unknown mode is rejected before querying receipts.
+        # TARGETED, DELTA_LAKE_ONLY+targets, and BUILD_ONLY cells pass copied.result() when group & targets are valid.
+        for mode, slug, targets in (
+            ("TARGETED", "targeted", ["cast_test.py::test_c"]),
+            ("DELTA_LAKE_ONLY", "delta", ["delta_lake_test.py::test_d"]),
+            ("BUILD_ONLY", "build", None),
+        ):
+            row = dict(kind="databricks", runtime="18.3", mode=mode, group=f"db-18.3-{slug}")
+            if targets is not None:
+                row["targets"] = targets
+            job = dict(self.selector, name=f"Databricks 18.3 / {mode} / Cell", steps=steps)
+            self.selection_page.update(total_count=3, jobs=[self.selector, placeholder, job])
+            with self.subTest(valid_mode=mode):
+                self.gate([], "skipped", db_result="success", db=[row], selected_at=2)
+
+        # Mismatched group slug, unknown mode, or invalid mode/targets pairing is rejected before querying receipts.
         for bad_row in (
             dict(kind="databricks", runtime="18.3", mode="DELTA_LAKE_ONLY", group="db-18.3-part1"),
             dict(kind="databricks", runtime="18.3", mode="UNKNOWN_MODE", group="db-18.3-delta"),
+            dict(kind="databricks", runtime="18.3", mode="TARGETED", group="db-18.3-targeted"),
+            dict(kind="databricks", runtime="18.3", mode="BUILD_ONLY", group="db-18.3-build", targets=["cast_test.py"]),
+            dict(kind="databricks", runtime="18.3", mode="TARGETED", group="db-18.3-build", targets=["cast_test.py"]),
         ):
-            with self.subTest(bad_row=bad_row), self.assertRaisesRegex(ValueError, "Invalid Databricks group"):
+            with self.subTest(bad_row=bad_row), self.assertRaises(ValueError):
                 self.gate([], "skipped", db_result="success", db=[bad_row], selected_at=2)
 
     def test_verify_group_sh_accepts_verified_narrowed_shims_and_rejects_spoofed_shims(self):

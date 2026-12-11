@@ -391,18 +391,52 @@ def test_impact_zero():
                 "delta-lake/common/src/main/db-400db173-410db183/B.scala": "object B\n",
                 "jenkins/databricks/shutdown.py": "print(1)\n",
             }, {"unit": [], "integration": {}}),
-            ("shared sql-plugin spark*db* shim targeting standalone Spark keeps full coverage", {
+            ("shared sql-plugin spark*db* shim targeting standalone Spark narrows to affected UT shim", {
                 "sql-plugin/src/main/spark400db173/scala/SharedShim.scala": (
                     '/*** spark-rapids-shim-json-lines\n{"spark":["400db173","420"],"carryForward":"none"}\n'
                     'spark-rapids-shim-json-lines ***/\nobject SharedShim\n'
                 ),
-            }, self.full),
+            }, {"unit": None, "integration": {}, "unit_shims": [["2.13", "420"]]}),
             ("unannotated sql-plugin spark*db* file keeps full coverage", {
                 "sql-plugin/src/main/spark400db173/scala/NoHeader.scala": "object NoHeader\n",
             }, self.full),
-            ("non-DB spark400/scala/mydb does not match spark*db*", {
+            ("non-DB spark400/scala/mydb without shim header keeps full coverage", {
                 "sql-plugin/src/main/spark400/scala/mydb/Foo.scala": "object Foo\n",
             }, self.full),
+            ("sql-plugin and udf-compiler test paths -> UT only", {
+                "sql-plugin/src/test/scala/com/nvidia/spark/rapids/PluginHelper.scala": "object PluginHelper\n",
+                "udf-compiler/src/test/scala/com/nvidia/spark/rapids/UdfTest.scala": "object UdfTest\n",
+            }, {"unit": None, "integration": {}}),
+            ("versioned sql-plugin/src/test/spark420 narrows to exact UT shim", {
+                "sql-plugin/src/test/spark420/scala/com/nvidia/spark/rapids/ShimHelper.scala": (
+                    '/*** spark-rapids-shim-json-lines\n{"spark":["420"],"carryForward":"sameMinor"}\n'
+                    'spark-rapids-shim-json-lines ***/\nobject ShimHelper\n'
+                ),
+            }, {"unit": None, "integration": {}, "unit_shims": [["2.13", "420"]]}),
+            ("product_shim spark420-only -> unit shim 2.13/420 only (0 IT, no -Dsuites)", {
+                "sql-plugin/src/main/spark420/scala/com/nvidia/spark/rapids/S420Prod.scala": (
+                    '/*** spark-rapids-shim-json-lines\n{"spark":["420"],"carryForward":"sameMinor"}\n'
+                    'spark-rapids-shim-json-lines ***/\nobject S420Prod\n'
+                ),
+            }, {"unit": None, "integration": {}, "unit_shims": [["2.13", "420"]]}),
+            ("product_shim spark401 -> 2.13/401 UT + 2.13 IT only", {
+                "sql-plugin/src/main/spark401/scala/com/nvidia/spark/rapids/S401Prod.scala": (
+                    '/*** spark-rapids-shim-json-lines\n{"spark":["401"],"carryForward":"none"}\n'
+                    'spark-rapids-shim-json-lines ***/\nobject S401Prod\n'
+                ),
+            }, {"unit": None, "integration": None, "unit_shims": [["2.13", "401"]], "integration_scalas": ["2.13"]}),
+            ("product_shim unrepresented spark500 -> full 8 lanes", {
+                "sql-plugin/src/main/spark500/scala/com/nvidia/spark/rapids/S500Prod.scala": (
+                    '/*** spark-rapids-shim-json-lines\n{"spark":["500"],"carryForward":"none"}\n'
+                    'spark-rapids-shim-json-lines ***/\nobject S500Prod\n'
+                ),
+            }, self.full),
+            ("delta_213 route -> Scala 2.13 UT + Scala 2.13 IT only", {
+                "delta-lake/delta-43x/src/main/scala/Delta43.scala": "object Delta43\n",
+                "scala2.13/delta-lake/delta-40x/src/main/scala/Delta40.scala": "object Delta40\n",
+            }, {"unit": None, "integration": None,
+                "unit_shims": [["2.13", "350"], ["2.13", "401"], ["2.13", "420"]],
+                "integration_scalas": ["2.13"]}),
             ("OSS iceberg/-only -> unit + 2.13 shard 2", {
                 "iceberg/common/src/main/java/IcebergFileIO.java": "class IcebergFileIO {}\n",
                 "iceberg-common/src/main/java/IcebergInputFile.java": "class IcebergInputFile {}\n",
@@ -417,14 +451,18 @@ def test_impact_zero():
                 merge = self.commit_from(base, files)
                 self.assertEqual(self.plan(base, merge), expected)
 
-        # Verify groups.py expands OSS iceberg/-only to 4 UT lanes + it-213-2 with no targets.
+        # Verify groups.py expands OSS iceberg/-only to 4 UT lanes + it-213-2 and delta_213 to 2.13-only lanes.
         ice_merge = self.commit_from(base, {"iceberg/common/src/main/java/IcebergFileIO.java": "class IcebergFileIO {}\n"})
         gpu_it.shard_overrides.cache_clear()
         matrix = gpu_matrix(self.root, ["unit", "integration"], base, ice_merge)["include"]
         self.assertEqual([r["group"] for r in matrix], ["unit-212-1", "unit-212-2", "unit-213-1", "unit-213-2", "it-213-2"])
         self.assertTrue(all("targets" not in r for r in matrix))
 
-        # databricks_shim base+merge defense: narrowing a shared shim on base to DB-only on merge keeps full standalone.
+        delta213_merge = self.commit_from(base, {"delta-lake/delta-43x/src/main/scala/Delta43.scala": "object Delta43\n"})
+        delta213_matrix = gpu_matrix(self.root, ["unit", "integration"], base, delta213_merge)["include"]
+        self.assertEqual([r["group"] for r in delta213_matrix], ["unit-213-1", "unit-213-2", "it-213-1", "it-213-2"])
+
+        # product_shim base+merge defense: narrowing a shared [400db173,420] shim on base to DB-only on merge still tests 2.13/420.
         shared_path = "sql-plugin/src/main/spark400db173/scala/NarrowedShim.scala"
         shared_base = self.commit_from(base, {
             shared_path: (
@@ -438,7 +476,51 @@ def test_impact_zero():
                 'spark-rapids-shim-json-lines ***/\nobject NarrowedShim\n'
             ),
         })
-        self.assertEqual(self.plan(shared_base, narrowed_merge), self.full)
+        self.assertEqual(self.plan(shared_base, narrowed_merge),
+                         {"unit": None, "integration": {}, "unit_shims": [["2.13", "420"]]})
+
+        # Legacy base using databricks_shim (before product_shim) still drops pure DB shims and keeps shared shims full.
+        legacy_rules = json.loads((self.root / select_impact.RULES_PATH).read_text())
+        legacy_rules["path_owners"].pop("sql-plugin/src/main/spark*/**/*.scala", None)
+        legacy_rules["path_owners"].pop("sql-plugin/src/main/spark*/**/*.java", None)
+        legacy_rules["path_owners"]["sql-plugin/src/main/spark*db*/**/*.scala"] = "databricks_shim"
+        legacy_base = self.commit_from(base, {select_impact.RULES_PATH: json.dumps(legacy_rules)})
+        self.assertEqual(
+            self.plan(legacy_base, self.commit_from(legacy_base, {
+                "sql-plugin/src/main/spark400db173/scala/LegacyDb.scala": (
+                    '/*** spark-rapids-shim-json-lines\n{"spark":["400db173"],"carryForward":"none"}\n'
+                    'spark-rapids-shim-json-lines ***/\nobject LegacyDb\n'
+                ),
+            })),
+            {"unit": [], "integration": {}},
+        )
+        self.assertEqual(
+            self.plan(legacy_base, self.commit_from(legacy_base, {
+                "sql-plugin/src/main/spark400db173/scala/LegacyShared.scala": (
+                    '/*** spark-rapids-shim-json-lines\n{"spark":["400db173","420"],"carryForward":"none"}\n'
+                    'spark-rapids-shim-json-lines ***/\nobject LegacyShared\n'
+                ),
+            })),
+            self.full,
+        )
+
+        # ignore_paths for selector rule configs: config-only edits trigger 0 GPU lanes, and config + cast_test.py narrows.
+        db_select = runpy.run_path(str(source.HERE / "select-impact.py"))["select"]
+        cast_path = "integration_tests/src/main/python/cast_test.py"
+        cast_src = "def test_cast_int():\n    assert 1 == 1\n\ndef test_cast_other():\n    assert 2 == 2\n"
+        cfg_base = self.commit_from(base, {cast_path: cast_src})
+        for cfg_path in (select_impact.RULES_PATH, select_impact.DB_RULES_PATH):
+            with self.subTest(config_only=cfg_path):
+                cfg_edit = self.commit_from(cfg_base, {cfg_path: (self.root / cfg_path).read_text() + "\n"})
+                self.assertEqual(self.plan(cfg_base, cfg_edit), {"unit": [], "integration": {}})
+                self.assertFalse(db_select(self.root, cfg_base, cfg_edit, self.make_merge(cfg_base, cfg_edit), "Tune rules")["run"])
+        rules_plus_cast = self.commit_from(cfg_base, {
+            select_impact.RULES_PATH: (self.root / select_impact.RULES_PATH).read_text() + "\n",
+            cast_path: cast_src.replace("1 == 1", "3 == 3"),
+        })
+        cast_shard = gpu_it.shard_for("cast_test.py", self.root)
+        self.assertEqual(self.plan(cfg_base, rules_plus_cast),
+                         {"unit": [], "integration": {cast_shard: ["cast_test.py::test_cast_int"]}})
 
     def test_ut_impact_affected_suites_inner_class_added_and_special_fallbacks(self):
         inner_path = "tests/src/test/scala/example/InnerHelperSuite.scala"
@@ -695,7 +777,7 @@ def test_impact_zero():
                 with self.subTest(bad=bad), patch.dict(os.environ, TARGETS_JSON=bad), self.assertRaises(ValueError):
                     gpu_it.targets(1)
 
-            def run_collect(xml_body, targets_list):
+            def run_collect(xml_body, targets_list, *, reduced="false", phase="targeted"):
                 target = root / "target"
                 out = root / "out"
                 run_dir = target / "run_dir-1"
@@ -707,8 +789,11 @@ def test_impact_zero():
                 before = root / "before.txt"
                 before.write_text("")
                 (run_dir / "TEST-pytest-1.xml").write_text(f"<testsuite>{xml_body}</testsuite>")
-                with patch.dict(os.environ, TARGETS_JSON=json.dumps(targets_list), IT_SHARD="1"):
-                    return gpu_it.collect(target, out, "targeted", before)
+                env = {"IT_SHARD": "1", "REDUCED_IT": reduced}
+                if targets_list is not None:
+                    env["TARGETS_JSON"] = json.dumps(targets_list)
+                with patch.dict(os.environ, env):
+                    return gpu_it.collect(target, out, phase, before)
 
             # Satisfied node + file target -> returns None.
             ok_xml = (
@@ -716,22 +801,34 @@ def test_impact_zero():
                 '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
             )
             self.assertIsNone(run_collect(ok_xml, valid))
-            # Collected-but-skipped target -> returns exit 42 for full-shard fallback.
+            # Collected-but-skipped target -> exit 42 when REDUCED_IT=false, exit 0 (no fallback) when REDUCED_IT=true.
             skip_xml = (
                 '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
                 '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
             )
-            self.assertEqual(run_collect(skip_xml, valid), 42)
-            # Missing target -> ValueError.
-            with self.assertRaisesRegex(ValueError, "missing targets"):
-                run_collect('<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"/>', valid)
-            # Failed testcase -> ValueError.
-            fail_xml = (
-                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><failure/></testcase>'
-                '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
-            )
-            with self.assertRaisesRegex(ValueError, "failed"):
-                run_collect(fail_xml, valid)
+            self.assertEqual(run_collect(skip_xml, valid, reduced="false"), 42)
+            self.assertEqual(run_collect(skip_xml, valid, reduced="true"), 0)
+            # Missing target, failure, error, and full-shard all-skipped still hard-fail even with REDUCED_IT=true.
+            for reduced in ("false", "true"):
+                with self.subTest(reduced=reduced):
+                    with self.assertRaisesRegex(ValueError, "missing targets"):
+                        run_collect('<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"/>',
+                                    valid, reduced=reduced)
+                    fail_xml = (
+                        '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><failure/></testcase>'
+                        '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
+                    )
+                    with self.assertRaisesRegex(ValueError, "failed"):
+                        run_collect(fail_xml, valid, reduced=reduced)
+                    err_xml = (
+                        '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><error/></testcase>'
+                        '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
+                    )
+                    with self.assertRaisesRegex(ValueError, "failed"):
+                        run_collect(err_xml, valid, reduced=reduced)
+                    all_skip = '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
+                    with self.assertRaisesRegex(ValueError, "no executed"):
+                        run_collect(all_skip, None, reduced=reduced, phase="full")
 
     def test_databricks_delta_only_single_dbr_and_title_override(self):
         repo = source.HERE.parents[2]
@@ -762,17 +859,63 @@ def test_impact_zero():
         self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["DELTA_LAKE_ONLY"], None))
         self.assertEqual([r["group"] for r in rows], ["db-17.3-delta", "db-18.3-delta"])
 
-        # Pure @delta_lake test file -> DELTA_LAKE_ONLY.
-        plan, _ = run_db({"integration_tests/src/main/python/delta_lake_test.py": "@delta_lake\ndef test_d(): pass\n"})
-        self.assertEqual((plan["run"], plan["modes"]), (True, ["DELTA_LAKE_ONLY"]))
+        # Pure @delta_lake test file -> DELTA_LAKE_ONLY + targeted file.
+        plan, rows = run_db({"integration_tests/src/main/python/delta_lake_test.py": "@delta_lake\ndef test_d(): pass\n"})
+        self.assertEqual((plan["run"], plan["modes"], plan["targets"]),
+                         (True, ["DELTA_LAKE_ONLY"], ["delta_lake_test.py"]))
+        self.assertEqual([r["targets"] for r in rows], [["delta_lake_test.py"], ["delta_lake_test.py"]])
 
-        # Mixed marked + unmarked tests (like delta_lake_write_test.py) stay CI_PART1/2, never DELTA_LAKE_ONLY.
+        # Mixed marked + unmarked file (like delta_lake_write_test.py):
+        # whole-file addition stays CI_PART1/2; editing only a @delta_lake function narrows to DELTA_LAKE_ONLY + target;
+        # editing only an unmarked function narrows to TARGETED + target; editing both stays CI_PART1/2.
+        mixed_base = self.commit_from(base, {
+            "integration_tests/src/main/python/delta_lake_write_test.py": (
+                "@delta_lake\ndef test_d():\n    assert 1 == 1\n\n"
+                "def test_is_spark_356_or_later():\n    assert True\n"
+            ),
+        })
         plan, _ = run_db({
             "integration_tests/src/main/python/delta_lake_write_test.py": (
                 "@delta_lake\ndef test_d(): pass\n\ndef test_is_spark_356_or_later(): pass\n"
             ),
         })
-        self.assertEqual((plan["run"], plan["modes"]), (True, ["CI_PART1", "CI_PART2"]))
+        self.assertEqual((plan["run"], plan["modes"], plan["targets"]), (True, ["CI_PART1", "CI_PART2"], None))
+
+        m_delta_fn = self.commit_from(mixed_base, {
+            "integration_tests/src/main/python/delta_lake_write_test.py": (
+                "@delta_lake\ndef test_d():\n    assert 2 == 2\n\n"
+                "def test_is_spark_356_or_later():\n    assert True\n"
+            ),
+        })
+        p_delta_fn = db_select(self.root, mixed_base, m_delta_fn, self.make_merge(mixed_base, m_delta_fn), "Edit delta fn [databricks]")
+        self.assertEqual((p_delta_fn["run"], p_delta_fn["modes"], p_delta_fn["targets"]),
+                         (True, ["DELTA_LAKE_ONLY"], ["delta_lake_write_test.py::test_d"]))
+
+        m_unmarked_fn = self.commit_from(mixed_base, {
+            "integration_tests/src/main/python/delta_lake_write_test.py": (
+                "@delta_lake\ndef test_d():\n    assert 1 == 1\n\n"
+                "def test_is_spark_356_or_later():\n    assert 1 == 1\n"
+            ),
+        })
+        p_unmarked_fn = db_select(self.root, mixed_base, m_unmarked_fn, self.make_merge(mixed_base, m_unmarked_fn), "Edit unmarked fn [databricks]")
+        self.assertEqual((p_unmarked_fn["run"], p_unmarked_fn["modes"], p_unmarked_fn["targets"]),
+                         (True, ["TARGETED"], ["delta_lake_write_test.py::test_is_spark_356_or_later"]))
+
+        m_both_fn = self.commit_from(mixed_base, {
+            "integration_tests/src/main/python/delta_lake_write_test.py": (
+                "@delta_lake\ndef test_d():\n    assert 3 == 3\n\n"
+                "def test_is_spark_356_or_later():\n    assert 3 == 3\n"
+            ),
+        })
+        p_both_fn = db_select(self.root, mixed_base, m_both_fn, self.make_merge(mixed_base, m_both_fn), "Edit both [databricks]")
+        self.assertEqual((p_both_fn["run"], p_both_fn["modes"], p_both_fn["targets"]),
+                         (True, ["CI_PART1", "CI_PART2"], None))
+
+        # source.validate_targets enforces MAX_TARGETS = 256 (matching workload_v2).
+        max_targets = [f"t_{i}_test.py" for i in range(256)]
+        self.assertEqual(len(source.validate_targets(max_targets, "TARGETED")), 256)
+        with self.assertRaises(ValueError):
+            source.validate_targets(max_targets + ["t_256_test.py"], "TARGETED")
 
         # Base policy defense-in-depth: a PR cannot suppress Databricks via an ignore_paths glob absent on base.
         narrow_base = self.commit_from(base, {
@@ -796,9 +939,11 @@ def test_impact_zero():
         })
         self.assertEqual((plan["run"], plan["modes"]), (True, ["CI_PART1", "CI_PART2"]))
 
-        # Unmarked delta_lake_utils_test.py triggers DB (via include_regex) but stays CI_PART1/2, never DELTA_LAKE_ONLY.
-        plan, _ = run_db({"integration_tests/src/main/python/delta_lake_utils_test.py": "def test_u(): pass\n"})
-        self.assertEqual((plan["run"], plan["modes"]), (True, ["CI_PART1", "CI_PART2"]))
+        # Unmarked delta_lake_utils_test.py triggers DB (via include_regex) and narrows to TARGETED (not DELTA_LAKE_ONLY).
+        plan, rows = run_db({"integration_tests/src/main/python/delta_lake_utils_test.py": "def test_u(): pass\n"})
+        self.assertEqual((plan["run"], plan["modes"], plan["targets"]),
+                         (True, ["TARGETED"], ["delta_lake_utils_test.py"]))
+        self.assertEqual([r["group"] for r in rows], ["db-17.3-targeted", "db-18.3-targeted"])
 
         # Single-DBR Delta module (delta-spark410db183) -> DELTA_LAKE_ONLY on 18.3 only (1 cell: db-18.3-delta).
         plan, rows = run_db({"delta-lake/delta-spark410db183/src/main/scala/Tx183.scala": "object Tx183\n"})
@@ -814,11 +959,84 @@ def test_impact_zero():
         self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["CI_PART1", "CI_PART2"], ["18.3"]))
         self.assertEqual([r["group"] for r in rows], ["db-18.3-part1", "db-18.3-part2"])
 
-        # [databricks] title override forces full CI_PART1/2 on all DBRs even for single-DBR Delta file.
+        # Smart [databricks] selection retains mode/runtime/target narrowing instead of forcing 4 full cells:
+        # 1) single-DBR Delta file + [databricks] still narrows to DELTA_LAKE_ONLY on 18.3.
         plan, rows = run_db({"delta-lake/delta-spark410db183/src/main/scala/Tx183.scala": "object Tx183\n"},
                             title="Fix Delta [databricks]")
-        self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["CI_PART1", "CI_PART2"], None))
-        self.assertEqual([r["group"] for r in rows], ["db-17.3-part1", "db-17.3-part2", "db-18.3-part1", "db-18.3-part2"])
+        self.assertEqual((plan["run"], plan["modes"], plan["runtimes"], plan["targets"]),
+                         (True, ["DELTA_LAKE_ONLY"], ["18.3"], None))
+        self.assertEqual([r["group"] for r in rows], ["db-18.3-delta"])
+
+        # 2) Pure Python IT file + [databricks] -> TARGETED (node-level) or DELTA_LAKE_ONLY+targets.
+        smart_base = self.commit_from(base, {
+            "integration_tests/src/main/python/cast_test.py": "def test_c():\n    assert 1 == 1\n\ndef test_other():\n    assert 2 == 2\n",
+            "integration_tests/src/main/python/delta_lake_test.py": "@delta_lake\ndef test_d():\n    assert 1 == 1\n\n@delta_lake\ndef test_d2():\n    assert 2 == 2\n",
+            "integration_tests/src/main/python/cache_test.py": "def test_cache():\n    assert 1 == 1\n",
+            "integration_tests/src/main/python/pyarrow_custom_test.py": "@pytest.mark.pyarrow_test\ndef test_pa():\n    assert 1 == 1\n",
+        })
+        def run_db_from(parent, files, title):
+            head = self.commit_from(parent, files)
+            merge = self.make_merge(parent, head)
+            plan = db_select(self.root, parent, head, merge, title)
+            versions = json.dumps({"17.3": "4.0.0", "18.3": "4.1.0"})
+            with patch.object(subprocess, "check_output", side_effect=[json.dumps(plan).encode(), versions.encode()]):
+                rows = source.db_rows(self.root, dict(base=parent, head=head, merge=merge, policy=source.title_policy(title)), title)
+            return plan, rows
+
+        plan, rows = run_db_from(smart_base, {
+            "integration_tests/src/main/python/delta_lake_test.py": "@delta_lake\ndef test_d():\n    assert 3 == 3\n\n@delta_lake\ndef test_d2():\n    assert 2 == 2\n",
+        }, "Tweak delta test [databricks]")
+        self.assertEqual((plan["run"], plan["modes"], plan["targets"]),
+                         (True, ["DELTA_LAKE_ONLY"], ["delta_lake_test.py::test_d"]))
+        self.assertEqual([(r["group"], r.get("targets")) for r in rows],
+                         [("db-17.3-delta", ["delta_lake_test.py::test_d"]), ("db-18.3-delta", ["delta_lake_test.py::test_d"])])
+
+        plan, rows = run_db_from(smart_base, {
+            "integration_tests/src/main/python/cast_test.py": "def test_c():\n    assert 3 == 3\n\ndef test_other():\n    assert 2 == 2\n",
+        }, "Tweak cast test [databricks]")
+        self.assertEqual((plan["run"], plan["modes"], plan["targets"]),
+                         (True, ["TARGETED"], ["cast_test.py::test_c"]))
+        self.assertEqual([(r["group"], r.get("targets")) for r in rows],
+                         [("db-17.3-targeted", ["cast_test.py::test_c"]), ("db-18.3-targeted", ["cast_test.py::test_c"])])
+
+        # 3) UT-only + [databricks] -> BUILD_ONLY (targets=None, group=db-*-build);
+        # docs-only/workflow-only + [databricks] (effective=[]) keeps full CI_PART1/2 so explicit [databricks] can still run tests.
+        plan, rows = run_db_from(
+            smart_base, {"tests/src/test/scala/example/OnlyUtSuite.scala": "object OnlyUtSuite\n"}, "UT-only [databricks]"
+        )
+        self.assertEqual((plan["run"], plan["modes"], plan["targets"]), (True, ["BUILD_ONLY"], None))
+        self.assertEqual([r["group"] for r in rows], ["db-17.3-build", "db-18.3-build"])
+        self.assertTrue(all("targets" not in r for r in rows))
+        plan_doc, _ = run_db_from(smart_base, {"README.md": "doc update\n"}, "docs-only [databricks]")
+        self.assertEqual((plan_doc["run"], plan_doc["modes"], plan_doc["targets"]), (True, ["CI_PART1", "CI_PART2"], None))
+
+        # 4) Product code, excluded files (cache_test.py), and excluded markers (@pyarrow_test) + [databricks] -> full CI_PART1/2.
+        for label, files in (
+            ("product code", {"sql-plugin/src/main/scala/com/nvidia/spark/rapids/Prod.scala": "object Prod\n"}),
+            ("excluded file", {"integration_tests/src/main/python/cache_test.py": "def test_cache():\n    assert 2 == 2\n"}),
+            ("excluded marker", {"integration_tests/src/main/python/pyarrow_custom_test.py": "@pytest.mark.pyarrow_test\ndef test_pa():\n    assert 2 == 2\n"}),
+        ):
+            with self.subTest(full_fallback=label):
+                plan, rows = run_db_from(smart_base, files, f"{label} [databricks]")
+                self.assertEqual((plan["run"], plan["modes"], plan["targets"]), (True, ["CI_PART1", "CI_PART2"], None))
+                self.assertEqual([r["group"] for r in rows], ["db-17.3-part1", "db-17.3-part2", "db-18.3-part1", "db-18.3-part2"])
+
+        # 5) Older base (like 4d9ae1bb11) lacking cluster.targeted / build_only_prefixes fails closed to no TARGETED / BUILD_ONLY.
+        pre_followup_paths = json.loads((repo / select_impact.DB_RULES_PATH).read_text())
+        pre_followup_paths["cluster"].pop("targeted", None)
+        pre_followup_paths["cluster"].pop("build_only_prefixes", None)
+        old_db_base = self.commit_from(smart_base, {select_impact.DB_RULES_PATH: json.dumps(pre_followup_paths)})
+        plan, _ = run_db_from(old_db_base, {
+            "integration_tests/src/main/python/cast_test.py": "def test_c():\n    assert 4 == 4\n\ndef test_other():\n    assert 2 == 2\n",
+        }, "Cast on old base [databricks]")
+        self.assertEqual((plan["run"], plan["modes"], plan["targets"]), (True, ["CI_PART1", "CI_PART2"], None))
+        plan, _ = run_db_from(old_db_base, {"tests/src/test/scala/example/OnlyUtSuite.scala": "object OnlyUtSuite\n"},
+                              "UT on old base [databricks]")
+        self.assertEqual((plan["run"], plan["modes"], plan["targets"]), (True, ["CI_PART1", "CI_PART2"], None))
+        plan, _ = run_db_from(old_db_base, {
+            "integration_tests/src/main/python/delta_lake_test.py": "@delta_lake\ndef test_d():\n    assert 4 == 4\n\n@delta_lake\ndef test_d2():\n    assert 2 == 2\n",
+        }, "Delta on old base")
+        self.assertEqual((plan["run"], plan["modes"], plan["targets"]), (True, ["DELTA_LAKE_ONLY"], None))
 
     def test_config_driven_rules_work_without_script_edits(self):
         repo = source.HERE.parents[2]
@@ -965,19 +1183,24 @@ def test_impact_zero():
     def test_databricks_cluster_exclude_regex_and_base_defense_in_depth(self):
         db_mod = runpy.run_path(str(source.HERE / "select-impact.py"))
         db_select, cluster_impact = db_mod["select"], db_mod["cluster_impact"]
-        # Controller cluster.exclude_regex excludes Databricks test files while keeping real scripts triggering.
+        # Controller cluster.exclude_regex excludes offline helper tests & .github/workflows/* while keeping runtime scripts triggering.
         self.assertFalse(cluster_impact([b"jenkins/databricks/tests/readiness_selection_test.py"]))
         self.assertFalse(cluster_impact([b".github/workflows/databricks-ci/test_source.py"]))
+        self.assertFalse(cluster_impact([b".github/workflows/databricks-ci/attempts.py"]))
+        self.assertFalse(cluster_impact([b".github/workflows/databricks-cleanup.yml"]))
         self.assertTrue(cluster_impact([b"jenkins/databricks/test.sh"]))
-        self.assertTrue(cluster_impact([b".github/workflows/databricks-ci/attempts.py"]))
 
         for path in ("jenkins/databricks/tests/readiness_selection_test.py",
-                     ".github/workflows/databricks-ci/test_source.py"):
+                     ".github/workflows/databricks-ci/test_source.py",
+                     ".github/workflows/databricks-ci/attempts.py",
+                     ".github/workflows/gpu-premerge.yml"):
             with self.subTest(excluded_path=path):
                 head = self.commit_from(self.base, {path: "# test edit\n"})
                 merge = self.make_merge(self.base, head)
-                plan = db_select(self.root, self.base, head, merge, "Update helper tests")
+                plan = db_select(self.root, self.base, head, merge, "Update workflow or helper tests")
                 self.assertFalse(plan["run"])
+                if path.startswith(".github/workflows/"):
+                    self.assertEqual(self.plan(self.base, merge), {"unit": [], "integration": {}})
 
         # Base+control defense-in-depth: if base paths.json lacks exclude_regex, PR head cannot self-exclude.
         repo = source.HERE.parents[2]
@@ -1316,7 +1539,8 @@ class SourceTest(unittest.TestCase):
             ([], False),
             ([".github/workflows/gpu-ci/job_receipts.py", "README.md"], False),
             ([".github/actions/spark-archive-cache/archive.py"], False),
-            ([".github/workflows/databricks-cleanup.yml"], True),
+            ([".github/workflows/databricks-cleanup.yml"], False),
+            (["jenkins/databricks/test.sh"], True),
             (["scala2.13/delta-lake/pom.xml"], True),
             (["sql-plugin/src/main/spark400db173/Compat.scala"], True),
             (["sql-plugin/src/main/spark400/Compat.scala"], False),
@@ -1352,8 +1576,9 @@ class SourceTest(unittest.TestCase):
             ([python, db], {}, it_target, True),
             ([scala, python], ut_target, it_target, False),
             ([scala, python, db], ut_target, it_target, True),
-            ([".github/workflows/gpu-ci/check-reports.py", python, db], ut_full, it_target, True),
-            ([scala, ".github/workflows/gpu-ci/it.sh"], ut_target, it_full, False),
+            ([".github/workflows/gpu-ci/check-reports.py", python, db], {}, it_target, True),
+            ([scala, "integration_tests/pytest.ini"], ut_target, it_full, False),
+            ([".github/workflows/gpu-premerge.yml", ".github/workflows/databricks-ci/paths.json"], {}, {}, False),
             ([db], {}, {}, True),
             (["pom.xml", scala, python], ut_full, it_full, False),
             (None, ut_full, it_full, True),  # Neither selector can read the diff.
@@ -1365,7 +1590,9 @@ class SourceTest(unittest.TestCase):
 
         for paths, ut, it, needs_db in combinations:
             with self.subTest(paths=paths):
-                diff = unavailable if paths is None else b"\0".join(os.fsencode(p) for p in paths)
+                modes = {p: "100755" if p.endswith(".sh") else "100644" for p in paths or []}
+                raw = b"".join(f":{mode} {mode} aabbcc ddeeff M\0{p}\0".encode() for p, mode in modes.items())
+                diff = unavailable if paths is None else raw
                 def fake_git(cmd, *args, **kwargs):
                     if "rev-list" in cmd:
                         return f"{MERGE} {BASE} {HEAD}".encode()
@@ -1387,8 +1614,6 @@ class SourceTest(unittest.TestCase):
                     db_plan = db_select(root, BASE, HEAD, MERGE, self.pr["title"])
                 self.assertEqual(db_plan["run"], needs_db)
 
-                modes = {p: "100755" if p.endswith(".sh") else "100644" for p in paths or []}
-                raw = b"".join(f":{mode} {mode} aabbcc ddeeff M\0{p}\0".encode() for p, mode in modes.items())
                 with (
                     patch.object(subprocess, "check_output", side_effect=[unavailable if paths is None else raw]),
                     patch.object(select_impact, "base_json", side_effect=base_json),
@@ -1652,8 +1877,43 @@ class SourceTest(unittest.TestCase):
               patch.object(source, "db_rows") as rows,
               self.assertRaisesRegex(ValueError, "ineligible under the selected base policy")):
             self.cell()
-        self.assertEqual(git.call_args.args[0], ["git", "show", f"{BASE}:.github/gpu-ci-suites.json"])
+        self.assertEqual(git.call_args.args[0], ["git", "--no-replace-objects", "show", f"{BASE}:.github/gpu-ci-suites.json"])
         rows.assert_not_called()
+
+    def test_verify_cell_and_validate_targets_for_targeted_delta_and_build_only(self):
+        versions = b'{"17.3":"4.0.0","18.3":"4.1.0"}'
+        # Valid TARGETED, DELTA_LAKE_ONLY+targets, and BUILD_ONLY cells pass verify_cell.
+        for mode, targets, env_targets in (
+            ("TARGETED", ["cast_test.py::test_c"], '["cast_test.py::test_c"]'),
+            ("DELTA_LAKE_ONLY", ["delta_lake_test.py::test_d"], '["delta_lake_test.py::test_d"]'),
+            ("BUILD_ONLY", None, ""),
+        ):
+            plan = json.dumps({"run": True, "reduced_it": False, "modes": [mode], "targets": targets}).encode()
+            with (self.subTest(mode=mode),
+                  patch.dict(os.environ, DB_MODE=mode, DB_TARGETS_JSON=env_targets),
+                  patch.object(source.subprocess, "check_output", side_effect=[MERGE, plan, versions])):
+                self.cell()
+
+        # Mismatched or missing DB_TARGETS_JSON fails verify_cell.
+        plan = json.dumps({"run": True, "reduced_it": False, "modes": ["TARGETED"], "targets": ["cast_test.py::test_c"]}).encode()
+        for bad_env in ("", '["other_test.py::test_x"]'):
+            with (self.subTest(bad_env=bad_env),
+                  patch.dict(os.environ, DB_MODE="TARGETED", DB_TARGETS_JSON=bad_env),
+                  patch.object(source.subprocess, "check_output", side_effect=[MERGE, plan, versions]),
+                  self.assertRaisesRegex(ValueError, "not selected")):
+                self.cell()
+
+        # validate_targets rejects invalid mode/target combinations and unsafe/duplicate syntax.
+        for bad_targets, mode in (
+            (None, "TARGETED"),
+            (["cast_test.py"], "BUILD_ONLY"),
+            (["cast_test.py"], "CI_PART1"),
+            ([], "TARGETED"),
+            (["cast_test.py", "cast_test.py"], "TARGETED"),
+            (["../cast_test.py"], "TARGETED"),
+        ):
+            with self.subTest(bad_targets=bad_targets, mode=mode), self.assertRaises(ValueError):
+                source.validate_targets(bad_targets, mode)
 
     def test_release_eligibility_uses_configured_floor(self):
         for branch, eligible in ((self.previous_release_branch, False), (self.first_release_branch, True),

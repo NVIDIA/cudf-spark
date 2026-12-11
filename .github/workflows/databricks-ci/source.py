@@ -20,8 +20,16 @@ GPU_POLICY = HERE.parents[1] / "gpu-ci-suites.json"
 RELEASE_VERSION = r"[0-9]{2}\.(?:0[1-9]|1[0-2])"
 # The native approval admits at most four DB cells; never silently drop a runtime.
 MAX_LANES = 4
-MODE_SLUGS = {"CI_PART1": "part1", "CI_PART2": "part2", "DELTA_LAKE_ONLY": "delta"}
+MODE_SLUGS = {
+    "CI_PART1": "part1",
+    "CI_PART2": "part2",
+    "DELTA_LAKE_ONLY": "delta",
+    "TARGETED": "targeted",
+    "BUILD_ONLY": "build",
+}
 VALID_MODES = tuple(MODE_SLUGS)
+TARGET_RE = re.compile(r"(?:[a-z0-9_]+/)*[a-z0-9_]+_test\.py(?:::test_[a-zA-Z0-9_]+)?")
+MAX_TARGETS = 256
 
 
 class GitHubReadUnavailable(ValueError):
@@ -135,6 +143,20 @@ def verify(run, number, *, selected=None):
     raise ValueError(f"PR #{number} after 3 readiness checks: {reason}")
 
 
+def validate_targets(targets, mode):
+    """Validate optional Databricks pytest targets against mode and safe target syntax."""
+    if targets is None:
+        check(mode != "TARGETED", "TARGETED mode requires pytest targets")
+        return None
+    check(mode in ("TARGETED", "DELTA_LAKE_ONLY"),
+          "Databricks pytest targets are only permitted for TARGETED or DELTA_LAKE_ONLY")
+    check(isinstance(targets, list) and bool(targets) and len(targets) <= MAX_TARGETS
+          and len(targets) == len(set(targets))
+          and all(isinstance(t, str) and TARGET_RE.fullmatch(t) for t in targets),
+          "Invalid Databricks pytest targets")
+    return list(targets)
+
+
 def db_rows(candidate, revisions, title):
     """Select Databricks runtime and test-part pairs for the verified merge."""
     plan = json.loads(subprocess.check_output([
@@ -146,8 +168,9 @@ def db_rows(candidate, revisions, title):
     modes = plan.get("modes")
     if modes is None:
         modes = ["CI_PART1", "CI_PART2"]
-    check(modes in (["CI_PART1", "CI_PART2"], ["DELTA_LAKE_ONLY"]),
+    check(modes in (["CI_PART1", "CI_PART2"], ["DELTA_LAKE_ONLY"], ["TARGETED"], ["BUILD_ONLY"]),
           "Invalid Databricks selection")
+    targets = validate_targets(plan.get("targets"), modes[0] if len(modes) == 1 else "")
     selected_runtimes = plan.get("runtimes")
     if selected_runtimes is not None:
         check(isinstance(selected_runtimes, list) and selected_runtimes
@@ -167,8 +190,13 @@ def db_rows(candidate, revisions, title):
         target_versions = sorted(selected_runtimes)
     else:
         target_versions = sorted(versions)
-    rows = [dict(kind="databricks", group=f"db-{version}-{MODE_SLUGS[mode]}", runtime=version, mode=mode)
-            for version in target_versions for mode in modes]
+    rows = []
+    for version in target_versions:
+        for mode in modes:
+            row = dict(kind="databricks", group=f"db-{version}-{MODE_SLUGS[mode]}", runtime=version, mode=mode)
+            if targets is not None:
+                row["targets"] = list(targets)
+            rows.append(row)
     check(len(rows) <= MAX_LANES, f"Selected {len(rows)} Databricks cells; this workflow allows at most {MAX_LANES}")
     return rows
 
@@ -188,8 +216,8 @@ def eligible_target(candidate, base, branch, policy):
     text = None
     if re.fullmatch(rf"release/{RELEASE_VERSION}", branch):
         path = ".github/gpu-ci-suites.json"
-        entry = subprocess.check_output(["git", "ls-tree", base, "--", path], cwd=candidate)
-        text = subprocess.check_output(["git", "show", f"{base}:{path}"], cwd=candidate) if entry else None
+        entry = subprocess.check_output(["git", "--no-replace-objects", "ls-tree", base, "--", path], cwd=candidate)
+        text = subprocess.check_output(["git", "--no-replace-objects", "show", f"{base}:{path}"], cwd=candidate) if entry else None
     return eligible_branch(branch, policy, catalog_text=text)
 
 
@@ -230,12 +258,15 @@ def verify_cell(candidate):
     pr, revisions = active_copy(number, head, run, attempt, worker=True, selected=(expected["base"], expected["merge"]))
     check(pr["base"]["ref"] == expected["target"] and all(revisions[k] == expected[k] for k in revisions),
           "Databricks source or policy changed after selection")
-    check(subprocess.check_output(["git", "-C", str(candidate), "rev-parse", "HEAD"], text=True).strip() == revisions["merge"],
+    check(subprocess.check_output(["git", "--no-replace-objects", "-C", str(candidate), "rev-parse", "HEAD"], text=True).strip() == revisions["merge"],
           "Candidate checkout is not the selected Databricks merge")
     check(eligible_target(candidate, revisions["base"], expected["target"], revisions["policy"]),
           "Databricks target is ineligible under the selected base policy")
     rows = db_rows(candidate, revisions, pr["title"])
-    check(any((r["runtime"], r["mode"]) == (os.environ["DB_RUNTIME"], os.environ["DB_MODE"]) for r in rows),
+    raw_targets = os.environ.get("DB_TARGETS_JSON", "")
+    expected_targets = json.loads(raw_targets) if raw_targets else None
+    matched = [r for r in rows if (r["runtime"], r["mode"]) == (os.environ["DB_RUNTIME"], os.environ["DB_MODE"])]
+    check(len(matched) == 1 and matched[0].get("targets") == expected_targets,
           "Databricks cell is not selected for this merge")
 
 

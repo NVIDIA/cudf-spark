@@ -332,3 +332,36 @@ class PriorCleanupTest(unittest.TestCase):
                   self.assertRaises(SystemExit) as exited):
                 guard.main()
             self.assertEqual(exited.exception.code, 2)
+
+    def test_targeted_and_build_only_job_names_and_retry_tickets(self):
+        for mode in ("TARGETED", "BUILD_ONLY"):
+            cell = f"Databricks 17.3 / {mode} / Cell"
+            other_mode = "BUILD_ONLY" if mode == "TARGETED" else "TARGETED"
+            with self.subTest(mode=mode):
+                self.assertIsNone(guard.verify(lambda _: self.fail("unexpected GET"), 1, 1, "17.3", mode, BRANCH, HEAD))
+                self.data[self.history] = listing(job(name=cell, steps=self.steps))
+                self.assertEqual(guard.verify(self.data.__getitem__, 1, 2, "17.3", mode, BRANCH, HEAD),
+                                 f"1:2:17.3:{mode}")
+                for runtime, wrong_mode in (("17.3", other_mode), ("17.3", "CI_PART1"), ("18.3", mode)):
+                    with self.assertRaisesRegex(ValueError, "Missing Actions record"):
+                        guard.verify(self.data.__getitem__, 1, 2, runtime, wrong_mode, BRANCH, HEAD)
+                self.data[self.history] = listing(job(name=cell, steps=preflight_steps()))
+                self.assertEqual(guard.verify(self.data.__getitem__, 1, 2, "17.3", mode, BRANCH, HEAD),
+                                 f"1:2:17.3:{mode}")
+                self.data[self.history] = listing(job(name=cell, steps=[step(guard.BUILD, "failure")]))
+                with self.assertRaisesRegex(ValueError, "no new cluster"):
+                    guard.verify(self.data.__getitem__, 1, 2, "17.3", mode, BRANCH, HEAD)
+                self.data[self.history] = listing(job(name=cell, steps=self.steps))
+                with TemporaryDirectory() as directory:
+                    output = Path(directory) / "env"
+                    env = dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="2", GITHUB_ENV=str(output),
+                               GITHUB_REPOSITORY=guard.REPO, GITHUB_EVENT_NAME="push",
+                               GITHUB_REF=f"refs/heads/{BRANCH}", GITHUB_REF_PROTECTED="true",
+                               GITHUB_SHA=HEAD, GITHUB_ACTOR="copy-pr-bot[bot]",
+                               GITHUB_WORKFLOW_REF=f"{guard.REPO}/{guard.NATIVE_WORKFLOW}@refs/heads/{BRANCH}")
+                    def api(cmd, **kwargs):
+                        return json.dumps(self.data[cmd[4].removeprefix(f"repos/{guard.REPO}/")])
+                    with (patch.dict(os.environ, env, clear=True), patch.object(guard.subprocess, "check_output", api),
+                          patch.object(sys, "argv", ["prior-cleanup.py", "--runtime", "17.3", "--mode", mode])):
+                        guard.main()
+                        self.assertEqual(output.read_text(), f"DB_RETRY_SLOT=1:2:17.3:{mode}\n")

@@ -39,17 +39,22 @@
 set -ex
 
 ## 'foo=abc,bar=123,...' to 'export foo=abc bar=123 ...'
+if [[ "${EXTRA_ENVS:-}" == *"DB_TARGET_TESTS="* ]]; then
+    echo "DB_TARGET_TESTS must be passed directly in the environment, not via EXTRA_ENVS" >&2
+    exit 1
+fi
 [[ -n "$EXTRA_ENVS" ]] && export ${EXTRA_ENVS//','/' '}
 # TEST_MODE
 # - DEFAULT: all tests except cudf_udf tests
 # - DELTA_LAKE_ONLY: delta_lake tests only
 # - MULTITHREADED_SHUFFLE: shuffle tests only
 # - PYARROW_ONLY: pyarrow tests only
+# - TARGETED: explicit DB_TARGET_TESTS targets only
 # - CI_PART1 or CI_PART2 : part1 or part2 of the tests run in parallel from CI.
 #   CI_PART2 includes nightly resource-consuming tests to keep the split runtimes closer.
 TEST_MODE=${TEST_MODE:-'DEFAULT'}
 case "$TEST_MODE" in
-    DEFAULT|CI_PART1|CI_PART2|DELTA_LAKE_ONLY|MULTITHREADED_SHUFFLE|PYARROW_ONLY) ;;
+    DEFAULT|CI_PART1|CI_PART2|DELTA_LAKE_ONLY|MULTITHREADED_SHUFFLE|PYARROW_ONLY|TARGETED) ;;
     *) echo "Unsupported TEST_MODE=$TEST_MODE" >&2; exit 1 ;;
 esac
 
@@ -90,6 +95,24 @@ if [[ "$SPARK_READINESS_ONLY" == "1" ]]; then
         DEFAULT|CI_PART1|CI_PART2) ;;
         *) echo "Readiness-only mode does not support TEST_MODE=$TEST_MODE" >&2; exit 1 ;;
     esac
+fi
+
+if [[ -n "${DB_TARGET_TESTS:-}" ]]; then
+    if [[ -n "${LOCAL_JAR_PATH:-}" ]]; then
+        echo "DB_TARGET_TESTS is not supported with LOCAL_JAR_PATH" >&2
+        exit 1
+    fi
+    if [[ "$SPARK_READINESS_ONLY" == "1" ]]; then
+        echo "DB_TARGET_TESTS is not supported with SPARK_READINESS_ONLY=1" >&2
+        exit 1
+    fi
+    case "$TEST_MODE" in
+        DELTA_LAKE_ONLY|TARGETED) ;;
+        *) echo "DB_TARGET_TESTS is only supported with TEST_MODE=DELTA_LAKE_ONLY or TARGETED (got $TEST_MODE)" >&2; exit 1 ;;
+    esac
+elif [[ "$TEST_MODE" == "TARGETED" ]]; then
+    echo "TEST_MODE=TARGETED requires non-empty DB_TARGET_TESTS" >&2
+    exit 1
 fi
 
 BASE_SPARK_VERSION=${BASE_SPARK_VERSION:-$(< /databricks/spark/VERSION)}
@@ -149,6 +172,9 @@ run_pyarrow_tests() {
 run_delta_tests() {
     local -a delta_env=(DRIVER_MEMORY=4g)
     local delta_run_dir
+    if [[ -n "${DB_TARGET_TESTS:-}" ]]; then
+        delta_env+=("TESTS=$DB_TARGET_TESTS" "TEST=" "TEST_TAGS=" "RANDOM_SELECT=")
+    fi
     if [[ -n "$LOCAL_JAR_PATH" ]]; then
         # Isolate this pass from other pytest reports and keep it discoverable by Jenkins.
         mkdir -p integration_tests/target
@@ -321,4 +347,10 @@ if [[ "$TEST_MODE" == "DEFAULT" || "$TEST_MODE" == "CI_PART2" || "$TEST_MODE" ==
 fi
 if [[ "$TEST_MODE" == "DEFAULT" || "$TEST_MODE" == "CI_PART2" || "$TEST_MODE" == "PYARROW_ONLY" ]]; then
     run_pyarrow_tests
+fi
+
+if [[ "$TEST_MODE" == "TARGETED" ]]; then
+    env "TESTS=$DB_TARGET_TESTS" "TEST=" "TEST_TAGS=" "RANDOM_SELECT=" \
+        bash integration_tests/run_pyspark_from_build.sh \
+        --runtime_env="databricks" --test_type="$TEST_TYPE"
 fi

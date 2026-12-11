@@ -41,6 +41,7 @@ SHIM_SOURCE_SUFFIX = re.compile(
     re.ASCII,
 )
 POM_FOR_SCALA = {"2.12": "pom.xml", "2.13": "scala2.13/pom.xml"}
+PRODUCT_SHIM_PREFIX = "sql-plugin/src/main/"
 LOCAL_RULES_PATH = Path(__file__).resolve().with_name("impact-rules.json")
 SUITES_CATALOG_PATH = ".github/gpu-ci-suites.json"
 RAPIDS_SUITES_PACKAGE = "org.apache.spark.sql.rapids.suites"
@@ -572,3 +573,122 @@ def affected_ut_shims(root, base, merge, paths, configured_shims, *, ut_rules=No
     except Exception as exc:
         print(f"::warning::ut_impact.affected_ut_shims fallback to full UT: {exc}", file=sys.stderr)
         return None
+
+
+def affected_product_shims(root, base, merge, paths, configured_ut_shims, configured_it_shims, *, ut_rules=None):
+    """Map versioned sql-plugin product shim edits to DB-only status, affected UT shims, and IT scalas."""
+    fail_safe = {"db_only": False, "db_only_paths": [], "ut_shims": None, "it_scalas": None}
+    if not paths:
+        return fail_safe
+    configured_ut = {(str(scala), str(shim)) for scala, shim in configured_ut_shims}
+    configured_it = {(str(scala), str(shim)) for scala, shim in configured_it_shims}
+    try:
+        _, shim_dependencies, _, _ = _resolve_ut_rules(ut_rules)
+        graph_mod, resolver_mod, selectors_mod, external_targets = load_shimpler_modules()
+        needed_scalas = {scala for scala, _ in configured_ut | configured_it}
+        pom_cache = {}
+        variant_cache = {}
+        graphs = {}
+        valid_targets = {}
+        for rev in (base, merge):
+            subprocess.check_output(
+                ["git", "--no-replace-objects", "rev-parse", "--verify", "-q", f"{rev}^{{commit}}"],
+                cwd=root,
+                stderr=subprocess.DEVNULL,
+            )
+            graphs[rev] = _load_pom_graphs(root, rev, needed_scalas, graph_mod, pom_cache)
+            if not graphs[rev]:
+                return fail_safe
+            valid_targets[rev] = set().union(*(g.keys() for g in graphs[rev].values()))
+
+        tree_cache = {}
+        all_db_only = True
+        db_only_paths = []
+        selected_ut = set()
+        selected_it_scalas = set()
+        ut_needs_all = False
+
+        for path in paths:
+            if not path.startswith(PRODUCT_SHIM_PREFIX):
+                return fail_safe
+            rest = path[len(PRODUCT_SHIM_PREFIX):]
+            shim_match = SHIM_SOURCE_SUFFIX.fullmatch(rest)
+            if not shim_match:
+                return fail_safe
+            _owner, language, forced_scala, rel = shim_match.groups()
+            logical = f"src/main/{language}/{rel}"
+            sibling_re = re.compile(
+                rf"^{re.escape(PRODUCT_SHIM_PREFIX)}spark[0-9]{{3}}[a-z0-9]*/{re.escape(language)}/{re.escape(rel)}$",
+                re.ASCII,
+            )
+            variants = {}
+            blob_oids = {}
+            for rev in (base, merge):
+                if rev not in tree_cache:
+                    tree_cache[rev] = _list_test_blobs(root, rev, PRODUCT_SHIM_PREFIX)
+                prefix_blobs = tree_cache[rev]
+                siblings = sorted(p for p in prefix_blobs if sibling_re.fullmatch(p))
+                blob_oids[rev] = {p: prefix_blobs[p] for p in siblings}
+                variants[rev] = [
+                    _parse_git_variant(
+                        root, rev, phys, blob_oids[rev][phys], logical, valid_targets[rev],
+                        resolver_mod, selectors_mod, external_targets, variant_cache,
+                    )
+                    for phys in siblings
+                ]
+
+            scalas = (forced_scala,) if forced_scala else tuple(sorted(set(graphs[base]) | set(graphs[merge])))
+            affected_targets = set()
+            for scala in scalas:
+                g_base = graphs[base].get(scala, {})
+                g_merge = graphs[merge].get(scala, {})
+                for target in set(g_base) | set(g_merge):
+                    sel_base = (resolver_mod.resolve_sources(g_base, variants[base], target).get(logical)
+                                if target in g_base else None)
+                    sel_merge = (resolver_mod.resolve_sources(g_merge, variants[merge], target).get(logical)
+                                 if target in g_merge else None)
+                    id_base = (None if sel_base is None
+                               else (sel_base.physical_path, blob_oids[base][sel_base.physical_path]))
+                    id_merge = (None if sel_merge is None
+                                else (sel_merge.physical_path, blob_oids[merge][sel_merge.physical_path]))
+                    if id_base != id_merge:
+                        affected_targets.add((scala, target))
+
+            if not affected_targets:
+                return fail_safe
+            if all("db" in target for _, target in affected_targets):
+                db_only_paths.append(path)
+                continue
+
+            all_db_only = False
+            non_db = {(scala, target) for scala, target in affected_targets if "db" not in target}
+            path_ut = set(non_db & configured_ut)
+            for _scala, target in non_db:
+                for dep_pair in shim_dependencies.get(target, ()):
+                    if dep_pair in configured_ut:
+                        path_ut.add(dep_pair)
+            path_it = non_db & configured_it
+            if not path_ut and not path_it:
+                return fail_safe
+            if configured_ut and not path_ut:
+                ut_needs_all = True
+            selected_ut |= path_ut
+            selected_it_scalas.update(scala for scala, _ in path_it)
+
+        if all_db_only:
+            return {"db_only": True, "db_only_paths": sorted(db_only_paths), "ut_shims": [], "it_scalas": []}
+
+        ut_result = None if (ut_needs_all or not selected_ut or selected_ut == configured_ut) else sorted(selected_ut)
+        all_it_scalas = {scala for scala, _ in configured_it}
+        if not configured_it:
+            it_result = None
+        elif not selected_it_scalas:
+            it_result = []
+        elif selected_it_scalas == all_it_scalas:
+            it_result = None
+        else:
+            it_result = sorted(selected_it_scalas)
+        return {"db_only": False, "db_only_paths": sorted(db_only_paths), "ut_shims": ut_result, "it_scalas": it_result}
+    except Exception as exc:
+        print(f"::warning::ut_impact.affected_product_shims fallback to full standalone: {exc}", file=sys.stderr)
+        return fail_safe

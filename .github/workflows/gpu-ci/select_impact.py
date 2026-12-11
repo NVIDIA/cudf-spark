@@ -24,11 +24,7 @@ if _HERE not in sys.path:
 from impact_common import (
     IDENT_RE,
     SCALA_VERSION_RE,
-    load_pom_graph,
-    load_shimpler_modules,
     matches_ignore,
-    parse_shim_selectors,
-    read_git_blob,
     valid_rel_pattern,
     validate_it_special_phases,
     validate_ut_rules,
@@ -38,6 +34,7 @@ import ut_impact
 from ut_impact import affected_suites
 
 affected_ut_shims = getattr(ut_impact, "affected_ut_shims", None)
+affected_product_shims = getattr(ut_impact, "affected_product_shims", None)
 
 
 RULES_PATH = ".github/workflows/gpu-ci/impact-rules.json"
@@ -50,7 +47,7 @@ OPTIONAL_RULE_KEYS = frozenset({
     "ut_rules",
     "it_special_phases",
 })
-BUILTIN_PATH_OWNERS = frozenset({"unit", "integration", "databricks_only", "databricks_shim"})
+BUILTIN_PATH_OWNERS = frozenset({"unit", "integration", "databricks_only", "databricks_shim", "product_shim"})
 RAW_EDIT = re.compile(
     r":(?:(?P<m_mode>100644|100755) (?P=m_mode) [0-9a-f]+ [0-9a-f]+ M"
     r"|000000 (?P<a_mode>100644|100755) 0+ [0-9a-f]+ A"
@@ -89,6 +86,13 @@ def match_path_owner(path, compiled_owners):
     return next(iter(matched), None)
 
 
+def _validate_scalas_list(scalas, label):
+    """Ensure a route scalas list is a non-empty list of valid Scala binary versions."""
+    if (not isinstance(scalas, list) or not scalas
+            or not all(isinstance(s, str) and SCALA_VERSION_RE.fullmatch(s) for s in scalas)):
+        raise ValueError(f"{label} must be a nonempty list of Scala versions")
+
+
 def _validate_module_routes(routes):
     """Validate declarative module_routes entries mapping route names to unit/integration policies."""
     if not isinstance(routes, dict):
@@ -98,21 +102,22 @@ def _validate_module_routes(routes):
             raise ValueError(f"Invalid module_routes name: {name!r}")
         if not isinstance(cfg, dict) or set(cfg) != {"unit", "integration"}:
             raise ValueError(f"module_routes.{name} must define unit and integration")
-        if cfg["unit"] not in ("full", "skip"):
-            raise ValueError(f"module_routes.{name}.unit must be 'full' or 'skip'")
+        unit_cfg = cfg["unit"]
+        if unit_cfg not in ("full", "skip"):
+            if not isinstance(unit_cfg, dict) or set(unit_cfg) != {"scalas"}:
+                raise ValueError(f"module_routes.{name}.unit must be 'full', 'skip', or {{'scalas': [...]}}")
+            _validate_scalas_list(unit_cfg["scalas"], f"module_routes.{name}.unit.scalas")
         it_cfg = cfg["integration"]
         if it_cfg in ("full", "skip"):
             continue
-        if not isinstance(it_cfg, dict) or not it_cfg.keys() <= {"shard", "scalas"} or "shard" not in it_cfg:
+        if not isinstance(it_cfg, dict) or not it_cfg or not it_cfg.keys() <= {"shard", "scalas"}:
             raise ValueError(f"Invalid module_routes.{name}.integration specification")
-        shard = it_cfg["shard"]
-        if type(shard) is not int or shard not in (1, 2):
-            raise ValueError(f"module_routes.{name}.integration.shard must be 1 or 2")
+        if "shard" in it_cfg:
+            shard = it_cfg["shard"]
+            if type(shard) is not int or shard not in (1, 2):
+                raise ValueError(f"module_routes.{name}.integration.shard must be 1 or 2")
         if "scalas" in it_cfg:
-            scalas = it_cfg["scalas"]
-            if (not isinstance(scalas, list) or not scalas
-                    or not all(isinstance(s, str) and SCALA_VERSION_RE.fullmatch(s) for s in scalas)):
-                raise ValueError(f"module_routes.{name}.integration.scalas must be a nonempty list of Scala versions")
+            _validate_scalas_list(it_cfg["scalas"], f"module_routes.{name}.integration.scalas")
     return routes
 
 
@@ -218,7 +223,7 @@ def modified_files(root, base, merge, ignored):
 
 
 def configured_unit_shims(root):
-    """Read configured standalone (scala, shim) pairs from the suite catalog, if present."""
+    """Read configured standalone UT (scala, shim) pairs from the suite catalog, if present."""
     catalog_path = Path(root) / SUITES_PATH
     if not catalog_path.is_file():
         return []
@@ -227,6 +232,19 @@ def configured_unit_shims(root):
     if not isinstance(unit, dict) or not isinstance(unit.get("groups"), list):
         return []
     return [(row["scala"], entry["shim"]) for row in unit["groups"] for entry in row.get("shims", [])]
+
+
+def configured_integration_shims(root):
+    """Read unique configured standalone IT (scala, shim) pairs from the suite catalog, if present."""
+    catalog_path = Path(root) / SUITES_PATH
+    if not catalog_path.is_file():
+        return []
+    catalog = json.loads(catalog_path.read_text())
+    integration = catalog.get("suites", {}).get("integration")
+    if not isinstance(integration, dict) or not isinstance(integration.get("groups"), list):
+        return []
+    pairs = {(row["scala"], row["shim"]) for row in integration["groups"] if "scala" in row and "shim" in row}
+    return sorted(pairs)
 
 
 def _versioned_ut_regex(ut_rules):
@@ -238,15 +256,8 @@ def _versioned_ut_regex(ut_rules):
     return re.compile(rf"^(?:{escaped})(?:spark[^/]+|scala-2\.\d+)/")
 
 
-def _resolve_ut_shims(root, base, merge, ut_paths, ut_rules, configured):
-    """Return restricted sorted [[scala, shim], ...] pairs, or None when all configured shims apply."""
-    resolver = affected_ut_shims if affected_ut_shims is not None else getattr(ut_impact, "affected_ut_shims", None)
-    versioned_re = _versioned_ut_regex(ut_rules)
-    if (resolver is None or versioned_re is None or not ut_paths or not configured
-            or not all(versioned_re.match(p) for p in ut_paths)):
-        return None
-    configured_set = set(configured)
-    shims = resolver(root, base, merge, ut_paths, configured, ut_rules=ut_rules)
+def _normalize_shim_pairs(shims, configured_set):
+    """Validate a list of (scala, shim) pairs against configured_set, returning a set or None."""
     if not isinstance(shims, list):
         return None
     normalized = set()
@@ -257,9 +268,36 @@ def _resolve_ut_shims(root, base, merge, ut_paths, ut_rules, configured):
         if pair not in configured_set:
             return None
         normalized.add(pair)
+    return normalized if normalized else None
+
+
+def _resolve_ut_shims(root, base, merge, ut_paths, ut_rules, configured):
+    """Return restricted set of (scala, shim) pairs for ut_paths, or None when all configured shims apply."""
+    resolver = affected_ut_shims if affected_ut_shims is not None else getattr(ut_impact, "affected_ut_shims", None)
+    versioned_re = _versioned_ut_regex(ut_rules)
+    if (resolver is None or versioned_re is None or not ut_paths or not configured
+            or not all(versioned_re.match(p) for p in ut_paths)):
+        return None
+    configured_set = set(configured)
+    shims = resolver(root, base, merge, ut_paths, configured, ut_rules=ut_rules)
+    normalized = _normalize_shim_pairs(shims, configured_set)
     if not normalized or normalized == configured_set:
         return None
-    return [[scala, shim] for scala, shim in sorted(normalized)]
+    return normalized
+
+
+def _resolve_product_shims(root, base, merge, product_paths, ut_rules, configured_ut, configured_it):
+    """Resolve versioned sql-plugin product shim edits via ut_impact.affected_product_shims."""
+    resolver = (affected_product_shims if affected_product_shims is not None
+                else getattr(ut_impact, "affected_product_shims", None))
+    if resolver is None or not product_paths:
+        return {"db_only": False, "db_only_paths": [], "ut_shims": None, "it_scalas": None}
+    result = resolver(root, base, merge, product_paths, configured_ut, configured_it, ut_rules=ut_rules)
+    if (not isinstance(result, dict)
+            or not {"db_only", "ut_shims", "it_scalas"}.issubset(result)
+            or not set(result).issubset({"db_only", "db_only_paths", "ut_shims", "it_scalas"})):
+        return {"db_only": False, "db_only_paths": [], "ut_shims": None, "it_scalas": None}
+    return result
 
 
 def _valid_it_cases(cases):
@@ -273,38 +311,6 @@ def _valid_it_cases(cases):
                                     or not all(isinstance(t, str) and t for t in targets)):
             return False
     return True
-
-
-def _is_exclusively_db_shim(root, base, merge, path, pom_cache):
-    """Verify via shimpler selectors on base and merge that a databricks_shim file has zero standalone targets."""
-    try:
-        _, resolver_mod, selectors_mod, external_targets = load_shimpler_modules()
-        found = False
-        for rev in (base, merge):
-            raw = read_git_blob(root, rev, path, optional=True)
-            if raw is None:
-                continue
-            found = True
-            contents = raw.decode("utf-8")
-            graphs = [
-                g for pom in ("pom.xml", "scala2.13/pom.xml")
-                if (g := load_pom_graph(root, rev, pom, cache=pom_cache, optional=True)) is not None
-            ]
-            if not graphs:
-                return False
-            valid_targets = set().union(*graphs)
-            selectors = parse_shim_selectors(contents, valid_targets, resolver_mod, selectors_mod, external_targets)
-            if not selectors:
-                return False
-            all_targets = set()
-            for selector in selectors:
-                for graph in graphs:
-                    all_targets |= selectors_mod.selector_membership(graph, selector)
-            if not all_targets or any("db" not in target for target in all_targets):
-                return False
-        return found
-    except Exception:
-        return False
 
 
 def select_impact(root, base, merge, *, runtime):
@@ -324,15 +330,42 @@ def select_impact(root, base, merge, *, runtime):
 
         compiled_path_owners = [(path_glob_regex(pat), owner) for pat, owner in rules["path_owners"].items()]
         path_owner_map = {path: match_path_owner(path, compiled_path_owners) for path in paths}
+        configured_ut = configured_unit_shims(root)
+        configured_it = configured_integration_shims(root)
+        configured_ut_set = set(configured_ut)
+        all_it_scalas = {scala for scala, _ in configured_it}
+
         pattern_db_paths = set()
-        pom_cache = {}
+        product_shim_paths = []
+        legacy_db_shim_paths = []
         for path, owner in path_owner_map.items():
             if owner == "databricks_only":
                 pattern_db_paths.add(path)
-            elif owner == "databricks_shim":
-                # Multi-version sources under spark*db* can also compile into standalone Spark.
-                if _is_exclusively_db_shim(root, base, merge, path, pom_cache):
+            elif owner == "databricks_shim" and paths[path] == "100644":
+                legacy_db_shim_paths.append(path)
+            elif owner == "product_shim" and paths[path] == "100644":
+                product_shim_paths.append(path)
+
+        # Legacy base rules (e.g. 4d9ae1bb11) use databricks_shim solely to detect DB-only shims.
+        if legacy_db_shim_paths:
+            for path in legacy_db_shim_paths:
+                res = _resolve_product_shims(
+                    root, base, merge, [path], rules["ut_rules"], configured_ut, configured_it,
+                )
+                if res.get("db_only") is True:
                     pattern_db_paths.add(path)
+
+        product_shim_plan = None
+        if product_shim_paths:
+            product_shim_plan = _resolve_product_shims(
+                root, base, merge, product_shim_paths, rules["ut_rules"], configured_ut, configured_it,
+            )
+            db_only_shim_paths = product_shim_plan.get("db_only_paths")
+            if db_only_shim_paths:
+                pattern_db_paths.update(db_only_shim_paths)
+            elif product_shim_plan.get("db_only") is True:
+                pattern_db_paths.update(product_shim_paths)
+
         exclusive = db_only_files(root, base, paths, pattern_db_paths=pattern_db_paths)
         if exclusive.intersection(rules["file_owners"]):
             raise ValueError("conflicting standalone and Databricks file owners")
@@ -341,9 +374,11 @@ def select_impact(root, base, merge, *, runtime):
         module_routes = rules["module_routes"]
         unit_full, unit_all_shims, ut_fallback_full = False, False, False
         it_full, it_all_scalas, it_fallback_full = False, False, False
-        route_it_shards, route_it_scalas = set(), set()
+        route_it_shards, scoped_it_scalas = set(), set()
+        scoped_ut_shims = set()
         ut_paths, scala_suites = [], []
         python_tests = []
+        handled_product_shims = False
 
         for path, mode in paths.items():
             if path in exclusive:
@@ -370,17 +405,54 @@ def select_impact(root, base, merge, *, runtime):
                     python_tests.append(path)
                 else:
                     it_full = True
+            elif owner == "product_shim":
+                # Product code never narrows to -Dsuites; resolve UT shims & IT scalas from shimpler.
+                unit_full = True
+                if not handled_product_shims:
+                    handled_product_shims = True
+                    p_ut = product_shim_plan["ut_shims"] if product_shim_plan else None
+                    p_it = product_shim_plan["it_scalas"] if product_shim_plan else None
+                    if p_ut is None:
+                        unit_all_shims = True
+                    else:
+                        norm = _normalize_shim_pairs(p_ut, configured_ut_set)
+                        if norm is None:
+                            unit_all_shims = True
+                        else:
+                            scoped_ut_shims.update(norm)
+                    if p_it is None:
+                        it_full = it_all_scalas = True
+                    elif isinstance(p_it, list):
+                        if p_it:
+                            if not all(isinstance(s, str) and s in all_it_scalas for s in p_it):
+                                it_full = it_all_scalas = True
+                            else:
+                                it_full = True
+                                scoped_it_scalas.update(p_it)
+                    else:
+                        it_full = it_all_scalas = True
             elif owner in module_routes:
                 route = module_routes[owner]
-                if route["unit"] == "full":
+                unit_cfg = route["unit"]
+                if unit_cfg == "full":
                     unit_full = unit_all_shims = True
+                elif isinstance(unit_cfg, dict):
+                    unit_full = True
+                    matched_route_ut = {(s, v) for s, v in configured_ut if s in unit_cfg["scalas"]}
+                    if not matched_route_ut:
+                        unit_all_shims = True
+                    else:
+                        scoped_ut_shims.update(matched_route_ut)
                 it_cfg = route["integration"]
                 if it_cfg == "full":
                     it_full = it_all_scalas = True
                 elif isinstance(it_cfg, dict):
-                    route_it_shards.add(it_cfg["shard"])
+                    if "shard" in it_cfg:
+                        route_it_shards.add(it_cfg["shard"])
+                    else:
+                        it_full = True
                     if "scalas" in it_cfg:
-                        route_it_scalas.update(it_cfg["scalas"])
+                        scoped_it_scalas.update(it_cfg["scalas"])
                     else:
                         it_all_scalas = True
             elif not has_path_owners and path.endswith("Suite.scala"):
@@ -399,14 +471,13 @@ def select_impact(root, base, merge, *, runtime):
         if not unit_full and not ut_paths:
             unit = []
         else:
-            configured = configured_unit_shims(root)
             if unit_full:
                 unit = None
             else:
                 suites = affected_suites(
                     root, base, merge, scala_suites, rules["scala_suite_bases"],
                     ut_rules=rules["ut_rules"],
-                    configured_shims=configured or None,
+                    configured_shims=configured_ut or None,
                 )
                 if suites:
                     unit = suites
@@ -415,13 +486,23 @@ def select_impact(root, base, merge, *, runtime):
                 else:
                     unit = None
             if not unit_all_shims:
-                unit_shims = _resolve_ut_shims(root, base, merge, ut_paths, rules["ut_rules"], configured)
+                combined_ut_shims = set(scoped_ut_shims)
+                if ut_paths:
+                    ut_path_shims = _resolve_ut_shims(root, base, merge, ut_paths, rules["ut_rules"], configured_ut)
+                    if ut_path_shims is None:
+                        combined_ut_shims = None
+                    else:
+                        combined_ut_shims.update(ut_path_shims)
+                if combined_ut_shims and combined_ut_shims != configured_ut_set:
+                    unit_shims = [[scala, shim] for scala, shim in sorted(combined_ut_shims)]
 
         integration_scalas = None
         if not it_full and not python_tests and not route_it_shards:
             integration = {}
         elif it_full:
             integration = None
+            if not it_all_scalas and scoped_it_scalas and (not all_it_scalas or scoped_it_scalas < all_it_scalas):
+                integration_scalas = sorted(scoped_it_scalas)
         elif python_tests:
             cases = affected_cases(
                 root, base, merge, python_tests, rules["pytest_decorators"],
@@ -439,8 +520,8 @@ def select_impact(root, base, merge, *, runtime):
                 integration = None
         else:
             integration = None if route_it_shards == {1, 2} else {shard: None for shard in sorted(route_it_shards)}
-            if not it_all_scalas and route_it_scalas:
-                integration_scalas = sorted(route_it_scalas)
+            if not it_all_scalas and scoped_it_scalas and (not all_it_scalas or scoped_it_scalas < all_it_scalas):
+                integration_scalas = sorted(scoped_it_scalas)
 
         plan = {"unit": unit, "integration": integration}
         if unit_shims is not None:
