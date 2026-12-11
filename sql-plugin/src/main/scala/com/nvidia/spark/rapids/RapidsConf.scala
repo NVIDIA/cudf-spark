@@ -109,6 +109,8 @@ object RapidsConf extends Logging with RapidsConfEntries {
 
   def contains(conf: SQLConf, key: String): Boolean = getOption(conf, key).isDefined
 
+  def isSqlEnabled(conf: SQLConf): Boolean = SQL_ENABLED.get(conf)
+
   def isSqlExecuteOnGPU(conf: SQLConf): Boolean =
     SQL_MODE.get(conf).equals("executeongpu")
 
@@ -124,6 +126,14 @@ object RapidsConf extends Logging with RapidsConfEntries {
 
   def isR2cRetryEnabled(conf: SQLConf): Boolean = ENABLE_R2C_RETRY.get(conf)
 
+  def isHashTableReuseEnabled(conf: SQLConf): Boolean = HASH_TABLE_REUSE.get(conf)
+
+  def isDriverlessBroadcastEnabled(conf: SQLConf): Boolean =
+    DRIVERLESS_BROADCAST_ENABLED.get(conf)
+
+  def getDriverlessBroadcastMaxExecutors(conf: SQLConf): Int =
+    DRIVERLESS_BROADCAST_MAX_EXECUTORS.get(conf)
+
   def isShuffleManagerEnabled(conf: SQLConf): Boolean = SHUFFLE_MANAGER_ENABLED.get(conf)
 
   def getShuffleManagerMode(conf: SQLConf): RapidsShuffleManagerMode.Value =
@@ -134,6 +144,15 @@ object RapidsConf extends Logging with RapidsConfEntries {
       ShuffleKudoMode.withName(SHUFFLE_KUDO_WRITE_MODE.get(conf)) == ShuffleKudoMode.GPU
 
   def getGpuTargetBatchSizeBytes(conf: SQLConf): Long = GPU_BATCH_SIZE_BYTES.get(conf)
+
+  def getMaxReadBatchSizeRows(conf: SQLConf): Int = MAX_READER_BATCH_SIZE_ROWS.get(conf)
+
+  def getMaxReadBatchSizeBytes(conf: SQLConf): Long = MAX_READER_BATCH_SIZE_BYTES.get(conf)
+
+  def getMaxGpuColumnSizeBytes(conf: SQLConf): Long = MAX_GPU_COLUMN_SIZE_BYTES.get(conf)
+
+  def getSplitUntilSizeOverride(conf: SQLConf): Option[Long] =
+    SPLIT_UNTIL_SIZE_OVERRIDE.get(conf)
 
   def getShuffleCompressionLz4ChunkSize(conf: SQLConf): Long =
     SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE.get(conf)
@@ -154,6 +173,9 @@ object RapidsConf extends Logging with RapidsConfEntries {
 
   def getDeltaDvWriteMaxFilesInFlightPerTask(conf: SQLConf): Int =
     DELTA_DV_WRITE_MAX_FILES_IN_FLIGHT_PER_TASK.get(conf)
+
+  def getCpuBridgeThreadPoolSize(conf: SparkConf): Option[Int] =
+    get(conf, CPU_BRIDGE_THREAD_POOL_SIZE).map(_.toInt)
 
   def getTestIoEncryption(conf: SparkConf): Option[Boolean] = get(conf, TEST_IO_ENCRYPTION)
 

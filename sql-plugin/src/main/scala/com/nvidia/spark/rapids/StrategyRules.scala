@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -36,8 +36,7 @@ class StrategyRules extends SparkStrategy {
   }
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
-    val rapidsConf = new RapidsConf(plan.conf)
-    if (rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU) {
+    if (RapidsConf.isSqlEnabled(plan.conf) && RapidsConf.isSqlExecuteOnGPU(plan.conf)) {
       // Using view since the strategies are first fit.
       strategies.view.map(_(plan)).find(_.nonEmpty).getOrElse(Nil)
     } else {

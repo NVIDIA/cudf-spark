@@ -260,12 +260,11 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
       storageLevel: StorageLevel,
       conf: SQLConf): RDD[CachedBatch] = {
 
-    val rapidsConf = new RapidsConf(conf)
     val useCompression = conf.useCompression
     val bytesAllowedPerBatch = getGpuBytesAllowedPerBatch(conf)
     val (schemaWithUnambiguousNames, _) = getSupportedSchemaFromUnsupported(schema)
     val structSchema = schemaWithUnambiguousNames.toStructType
-    if (rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU &&
+    if (RapidsConf.isSqlEnabled(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
         isSchemaSupportedByCudf(schema)) {
       def putOnGpuIfNeeded(batch: ColumnarBatch): ColumnarBatch = {
         if (!batch.column(0).isInstanceOf[GpuColumnVector]) {
@@ -544,10 +543,9 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
             s"Expected ParquetCachedBatch but got ${other.getClass}")
       }
     }
-    val rapidsConf = new RapidsConf(conf)
     val (cachedSchemaWithNames, selectedSchemaWithNames) =
       getSupportedSchemaFromUnsupported(cacheAttributes, selectedAttributes)
-    if (rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU &&
+    if (RapidsConf.isSqlEnabled(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
         isSchemaSupportedByCudf(cachedSchemaWithNames)) {
       val batches = convertCachedBatchToColumnarInternal(input, cachedSchemaWithNames,
         selectedSchemaWithNames, selectedAttributes)
@@ -1358,10 +1356,9 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
       storageLevel: StorageLevel,
       conf: SQLConf): RDD[CachedBatch] = {
 
-    val rapidsConf = new RapidsConf(conf)
     val useCompression = conf.useCompression
     val (schemaWithUnambiguousNames, _) = getSupportedSchemaFromUnsupported(schema)
-    if (rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU &&
+    if (RapidsConf.isSqlEnabled(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
         isSchemaSupportedByCudf(schema)) {
       val structSchema = schemaWithUnambiguousNames.toStructType
       if (structSchema.isEmpty) {
@@ -1371,8 +1368,8 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
         val converters = new GpuRowToColumnConverter(structSchema)
         // This only sizes each batch's builders. The goal sets no size target: a partition stays
         // one batch unless the iterator has to split it, as at a column's size limit.
-        val initialBuilderBytes = rapidsConf.gpuTargetBatchSizeBytes
-        val enableR2cRetry = rapidsConf.isR2cRetryEnabled
+        val initialBuilderBytes = RapidsConf.getGpuTargetBatchSizeBytes(conf)
+        val enableR2cRetry = RapidsConf.isR2cRetryEnabled(conf)
         val columnarBatchRdd = input.mapPartitions(iter => {
           new RowToColumnarIterator(iter, structSchema, TargetSize(Long.MaxValue),
             initialBuilderBytes, converters, enableR2cRetry)
