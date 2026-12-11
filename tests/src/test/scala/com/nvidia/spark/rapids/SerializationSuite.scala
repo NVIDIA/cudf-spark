@@ -20,7 +20,6 @@ import java.io.{ByteArrayInputStream, ByteArrayOutputStream, ObjectInputStream, 
 
 import ai.rapids.cudf.{Rmm, RmmAllocationMode, Table}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.spill.SpillFramework
 import org.apache.commons.lang3.SerializationUtils
 import org.scalatest.BeforeAndAfterAll
@@ -29,9 +28,9 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExecBase, SerializeBatchDeserializeHostBuffer, SerializeConcatHostBuffersDeserializeBatch}
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExecBase, SerializeConcatHostBuffersDeserializeBatch}
 import org.apache.spark.sql.types.{DoubleType, FloatType, IntegerType, StringType}
-import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class SerializationSuite extends AnyFunSuite
   with BeforeAndAfterAll {
@@ -89,14 +88,6 @@ class SerializationSuite extends AnyFunSuite
     new ColumnarBatch(Array.empty, 0)
   }
 
-  private def createDeserializedHostBuffer(
-      batch: ColumnarBatch): SerializeBatchDeserializeHostBuffer = {
-    withResource(new SerializeBatchDeserializeHostBuffer(batch)) { obj =>
-      // Return a deserialized form of the object as if it was read on the driver
-      SerializationUtils.clone(obj)
-    }
-  }
-
   private def makeBroadcastBatch(
       gpuBatch: ColumnarBatch): SerializeConcatHostBuffersDeserializeBatch = {
     val attrs = GpuColumnVector.extractTypes(gpuBatch).map(t => AttributeReference("", t)())
@@ -110,7 +101,7 @@ class SerializationSuite extends AnyFunSuite
         gpuBatch.numRows(),
         0L)
     } else {
-      val buffer = createDeserializedHostBuffer(gpuBatch)
+      val buffer = TestUtils.sentToDriver(gpuBatch)
       // makeBroadcastBatch consumes `buffer`
       GpuBroadcastExchangeExecBase.makeBroadcastBatch(
         Array(buffer), attrs, NoopMetric, NoopMetric, NoopMetric, SQLConf.get)
@@ -131,22 +122,14 @@ class SerializationSuite extends AnyFunSuite
     }
   }
 
-  /**
-   * Helper to create a host-backed ColumnarBatch from a gpu-backed ColumnarBatch
-   */
-  def toHostBatch(gpuBatch: ColumnarBatch): ColumnarBatch = {
-    val hostColumns = GpuColumnVector
-        .extractColumns(gpuBatch)
-        .safeMap(_.copyToHost().asInstanceOf[ColumnVector])
-    new ColumnarBatch(hostColumns, gpuBatch.numRows())
-  }
-
   test("broadcast driver serialize after deserialize") {
     val broadcast = withResource(buildBatch()){ makeBroadcastBatch }
     withBroadcast(broadcast) { _ =>
       // clone via serialization without manifesting the GPU batch
       withBroadcast(SerializationUtils.clone(broadcast)) { clonedObj =>
-        assert(clonedObj.data != null)
+        withResource(clonedObj.hostBatch) { hostBatch =>
+          assertResult(broadcast.numRows)(hostBatch.numRows())
+        }
         assertResult(broadcast.dataSize)(clonedObj.dataSize)
         assertResult(broadcast.numRows)(clonedObj.numRows)
         // try to clone it again from the cloned object
@@ -157,7 +140,7 @@ class SerializationSuite extends AnyFunSuite
 
   test("broadcast driver obtain hostBatch") {
     withResource(buildBatch()) { gpuBatch =>
-      withResource(toHostBatch(gpuBatch)) { expectedHostBatch =>
+      withResource(TestUtils.toHostBatch(gpuBatch)) { expectedHostBatch =>
         val broadcast = makeBroadcastBatch(gpuBatch)
         withBroadcast(broadcast) { _ =>
           withResource(broadcast.hostBatch) { hostBatch1 =>
@@ -175,7 +158,7 @@ class SerializationSuite extends AnyFunSuite
 
   test("broadcast executor obtain hostBatch") {
     withResource(buildBatch()) { gpuBatch =>
-      withResource(toHostBatch(gpuBatch)) { expectedHostBatch =>
+      withResource(TestUtils.toHostBatch(gpuBatch)) { expectedHostBatch =>
         val broadcast = makeBroadcastBatch(gpuBatch)
         withBroadcast(broadcast) { _ =>
           withResource(broadcast.batch.getColumnarBatch) { materialized =>

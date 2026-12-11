@@ -760,7 +760,7 @@ object SpillableHostBufferHandle extends Logging {
   }
 }
 
-class SpillableHostBufferHandle private (
+class SpillableHostBufferHandle private[spill] (
     val sizeInBytes: Long,
     private[spill] override var host: Option[HostMemoryBuffer] = None,
     private[spill] var disk: Option[DiskHandle] = None)
@@ -806,7 +806,7 @@ class SpillableHostBufferHandle private (
       com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
       try {
         materialized = closeOnExcept(HostMemoryBuffer.allocate(sizeInBytes)) { hmb =>
-          diskHandle.materializeToHostMemoryBuffer(hmb)
+          readFromDisk(diskHandle, hmb)
           hmb
         }
       } finally {
@@ -815,6 +815,10 @@ class SpillableHostBufferHandle private (
     }
     materialized
   }
+
+  /** Read this handle's spilled bytes into `hmb`, for `materialize`. */
+  protected def readFromDisk(diskHandle: DiskHandle, hmb: HostMemoryBuffer): Unit =
+    diskHandle.materializeToHostMemoryBuffer(hmb)
 
   /**
    * Copy this handle's bytes into `dst` starting at `dstOffset`, without
@@ -1660,7 +1664,7 @@ class DiskHandle private(
   def materializeToHostMemoryBuffer(mb: HostMemoryBuffer): Unit = {
     withInputWrappedStream { in =>
       withResource(new HostMemoryOutputStream(mb)) { out =>
-        val len = IOUtils.copy(in, out)
+        val len = IOUtils.copyLarge(in, out)
         if (len != mb.getLength) {
           throw new IllegalStateException(
             s"Expected to read ${mb.getLength} bytes, but got $len bytes from disk")
@@ -2543,6 +2547,9 @@ object SpillFramework extends Logging {
     storesInternal
   }
 
+  /** Whether `initialize` ran in this JVM, and `shutdown` has not run since. */
+  def isInitialized: Boolean = storesInternal != null
+
   private var hostSpillBounceBufferPool: BounceBufferPool[HostMemoryBuffer] = _
 
   private lazy val conf: SparkConf = {
@@ -2561,7 +2568,7 @@ object SpillFramework extends Logging {
 
     val hostSpillStorageSize = if (rapidsConf.offHeapLimitEnabled) {
       // Disable the limit because it is handled by the RapidsHostMemoryStore
-      if (rapidsConf.hostSpillStorageSize == -1) {
+      if (rapidsConf.hostSpillStorageSize != -1) {
         logWarning(s"both ${RapidsConf.OFF_HEAP_LIMIT_ENABLED} and " +
           s"${RapidsConf.HOST_SPILL_STORAGE_SIZE} are set; using " +
           s"${RapidsConf.OFF_HEAP_LIMIT_SIZE} and ignoring ${RapidsConf.HOST_SPILL_STORAGE_SIZE}")
