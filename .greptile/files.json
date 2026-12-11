@@ -52,23 +52,10 @@
     },
     {
       "path": ".agents/skills/check-shim-compatibility/SKILL.md",
-      "description": "Shared shim review workflow, report semantics, limitations and rerun rules",
+      "description": "Agent-guided shim, caller, profile and related-PR review with build evidence",
       "scope": [
         "**/src/main/**",
-        "pom.xml",
-        "scala2.13/pom.xml",
-        "build/**",
-        "shim-deps/**",
-        "scala2.13/shim-deps/**",
-        "jenkins/**",
-        ".github/workflows/**"
-      ]
-    },
-    {
-      "path": "build/check_shim_compatibility.py",
-      "description": "Read-only source-selection, base-comparison and related-PR checks",
-      "scope": [
-        "**/src/main/**",
+        "**/src/test/spark*/**",
         "pom.xml",
         "scala2.13/pom.xml",
         "build/**",
