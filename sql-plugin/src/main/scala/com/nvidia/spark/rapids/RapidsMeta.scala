@@ -819,11 +819,19 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
     }
   }
 
+  private def requiresCpuDecimalInputs(expr: BaseExprMeta[_]): Boolean = expr match {
+    case cast: CastExprMetaBase[_] if cast.requiresCpuDecimalInputs => true
+    case _ => expr.childExprs.exists(requiresCpuDecimalInputs)
+  }
+
   override final def tagSelfForGpu(): Unit = {
     rule.getChecks.foreach(_.tag(this))
 
     if (!canExprTreeBeReplaced) {
       willNotWorkOnGpu("not all expressions can be replaced")
+      if (childExprs.exists(requiresCpuDecimalInputs)) {
+        entirePlanWillNotWork("Casting decimals to nonpositive precision requires CPU inputs")
+      }
     }
 
     if (!canScansBeReplaced) {

@@ -116,7 +116,7 @@ class GpuRangeBoundaryPythonIslandSuite extends SparkQueryCompareTestSuite {
       AttributeReference(attr.name, attr.dataType, attr.nullable)(exprId = attr.exprId)
     }.toList
     GpuRowToColumnarExec(
-      BatchEvalPythonExec(Seq(udfExpr), Seq(resultAttr),
+      PythonExecTestShim.batchEvalPythonExec(Seq(udfExpr), Seq(resultAttr),
         GpuColumnarToRowExec(GpuProjectExec(islandProject, scan)(), exportColumnarRdd = false)),
       TargetSize(1073741824))
   }
@@ -140,7 +140,7 @@ class GpuRangeBoundaryPythonIslandSuite extends SparkQueryCompareTestSuite {
       AttributeReference(attr.name, attr.dataType, attr.nullable)(exprId = attr.exprId)
     }.toList
     GpuRowToColumnarExec(
-      ArrowEvalPythonExec(Seq(udfExpr), Seq(resultAttr),
+      PythonExecTestShim.arrowEvalPythonExec(Seq(udfExpr), Seq(resultAttr),
         GpuColumnarToRowExec(GpuProjectExec(islandProject, scan)(), exportColumnarRdd = false),
         PythonEvalType.SQL_ARROW_BATCHED_UDF),
       TargetSize(1073741824))
@@ -238,7 +238,8 @@ class GpuRangeBoundaryPythonIslandSuite extends SparkQueryCompareTestSuite {
       udf.udfDeterministic,
       udf.resultId)
     GpuRowToColumnarExec(
-      BatchEvalPythonExec(Seq(udfExpr), Seq(resultAttr), GpuColumnarToRowExec(stage)),
+      PythonExecTestShim.batchEvalPythonExec(
+        Seq(udfExpr), Seq(resultAttr), GpuColumnarToRowExec(stage)),
       TargetSize(1073741824))
   }
 

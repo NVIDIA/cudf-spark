@@ -188,6 +188,23 @@ PY
 # Include files whose names also match the CI_PART1 substring expression.
 CI_PART2_BALANCED_TESTS="json_test get_json_test orc_test parquet_test parquet_testing_test sort_test window_function_test"
 CI_PART2_BALANCED_TEST_EXPR="${CI_PART2_BALANCED_TESTS// / or }"
+part2_files="${CI_PART2_BALANCED_TESTS// /.py }.py"
+part1_ignores=()
+# Repartition only the normal source premerge pass. SSH, prebuilt and custom selections retain their old split.
+if [[ "$TEST_MODE" == CI_PART[12] && "$TEST_TYPE" == pre-commit && -z "${LOCAL_JAR_PATH:-}" &&
+      -z "${TESTS:-}" && "${DB_TEST_LAYOUT:-legacy}" == timed ]]; then
+    # pytest resolves --ignore from its per-invocation run directory, not from the checkout.
+    module_root=$(cd -- "${LOCAL_ROOTDIR:-integration_tests}/src/main/python" && pwd -P)
+    while IFS= read -r module || [[ -n "$module" ]]; do
+        [[ -z "$module" || "$module" == "#"* ]] && continue
+        if [[ ! "$module" =~ ^[a-z0-9_]+_test\.py$ || ! -f "$module_root/$module" ]]; then
+            echo "Invalid Databricks split module: $module" >&2
+            exit 1
+        fi
+        part1_ignores+=("--ignore=$module_root/$module")
+        part2_files+=" $module"
+    done < jenkins/databricks/premerge-part2-modules.txt
+fi
 
 ## Separate the integration tests into "CI_PART1" and "CI_PART2", run each part in parallel on separate Databricks clusters to speed up the testing process.
 if [[ $TEST_MODE == "DEFAULT" || $TEST_MODE == "CI_PART1" ]]; then
@@ -199,24 +216,44 @@ if [[ $TEST_MODE == "DEFAULT" || $TEST_MODE == "CI_PART1" ]]; then
             JAR_FILE_NAME=${JAR_FILE_NAME:-"spark-${UPSTREAM_SPARK_VERSION}-bin-hadoop3${UPSTREAM_SPARK_SCALA_SUFFIX}.tgz"}
             SPARK_CACHE_FILE=${SPARK_CACHE_FILE:-"$DBFS_CACHE_DIR/$JAR_FILE_NAME"}
             SPARK_URL=${SPARK_URL:-"https://archive.apache.org/dist/spark/spark-${UPSTREAM_SPARK_VERSION}/$JAR_FILE_NAME"}
-            # Create cache directory if it doesn't exist
-            mkdir -p "$DBFS_CACHE_DIR"
-            # Check if file exists in DBFS cache
-            if [[ -f "$SPARK_CACHE_FILE" ]]; then
-                echo "Found Spark in DBFS cache, copying to /tmp..."
-                cp "$SPARK_CACHE_FILE" "/tmp/$JAR_FILE_NAME"
-            else
-                echo "Spark not found in DBFS cache, downloading from archive.apache.org..."
-                if wget "$SPARK_URL" -P /tmp; then
-                    echo "Download successful, caching to DBFS..."
-                    cp "/tmp/$JAR_FILE_NAME" "$SPARK_CACHE_FILE" || true
+            (
+                stage=$(mktemp -d "$HOME/.spark-install.XXXXXXXX")
+                tmp_cache=""
+                trap 'rm -rf -- "$stage"; if [[ -n "$tmp_cache" ]]; then rm -f -- "$tmp_cache" || true; fi' EXIT
+                trap 'exit 130' INT
+                trap 'exit 143' TERM
+                distribution="spark-${UPSTREAM_SPARK_VERSION}-bin-hadoop3${UPSTREAM_SPARK_SCALA_SUFFIX}"
+                mkdir "$stage/cached"
+                if [[ -f "$SPARK_CACHE_FILE" ]] && tar -xzf "$SPARK_CACHE_FILE" -C "$stage/cached" &&
+                        [[ -f "$stage/cached/$distribution/bin/spark-submit" && -x "$stage/cached/$distribution/bin/spark-submit" ]]; then
+                    echo "Using cached Spark distribution"
+                    mv -- "$stage/cached/$distribution" "$HOME/"
                 else
-                    echo "Download failed"
-                    exit 1
+                    # A truncated cache may have extracted some files. Start the download in a clean directory.
+                    rm -rf -- "$stage/cached"
+                    mkdir "$stage/download"
+                    echo "Cached Spark distribution missing or unusable; downloading from $SPARK_URL..."
+                    wget --tries=3 --timeout=60 --waitretry=5 -O "$stage/archive" "$SPARK_URL"
+                    tar -xzf "$stage/archive" -C "$stage/download"
+                    [[ -f "$stage/download/$distribution/bin/spark-submit" && -x "$stage/download/$distribution/bin/spark-submit" ]]
+                    mv -- "$stage/download/$distribution" "$HOME/"
+                    cache_dir=$(dirname -- "$SPARK_CACHE_FILE")
+                    if [[ ! -d "$SPARK_CACHE_FILE" ]] && mkdir -p -- "$cache_dir" &&
+                            tmp_cache=$(mktemp "$cache_dir/.spark-cache.XXXXXXXX"); then
+                        if cp -- "$stage/archive" "$tmp_cache" &&
+                                { mv -f -- "$tmp_cache" "$SPARK_CACHE_FILE" ||
+                                  { rm -f -- "$SPARK_CACHE_FILE" && mv -- "$tmp_cache" "$SPARK_CACHE_FILE"; }; }; then
+                            tmp_cache=""
+                        else
+                            rm -f -- "$tmp_cache" || true
+                            tmp_cache=""
+                            echo "Could not cache Spark in DBFS; using the downloaded distribution" >&2
+                        fi
+                    else
+                        echo "Could not cache Spark in DBFS; using the downloaded distribution" >&2
+                    fi
                 fi
-            fi
-            tar xf "/tmp/$JAR_FILE_NAME" -C $HOME
-            rm -f "/tmp/$JAR_FILE_NAME"
+            )
         fi
         # Spark 3.5.0 bundles Scala 2.13.8, whose compiler is incompatible with JDK 21.
         # Keep JDK 17 scoped to upstream processes; native Databricks uses its own JDK.
@@ -256,7 +293,7 @@ if [[ $TEST_MODE == "DEFAULT" || $TEST_MODE == "CI_PART1" ]]; then
     fi
     if [[ "$TEST_MODE" == "CI_PART1" ]]; then
         bash integration_tests/run_pyspark_from_build.sh --runtime_env="databricks" \
-            --test_type=$TEST_TYPE -k "not ($CI_PART2_BALANCED_TEST_EXPR)"
+            --test_type=$TEST_TYPE -k "not ($CI_PART2_BALANCED_TEST_EXPR)" "${part1_ignores[@]}"
     else
         bash integration_tests/run_pyspark_from_build.sh --runtime_env="databricks" --test_type=$TEST_TYPE
     fi
@@ -264,7 +301,7 @@ fi
 
 if [[ "$TEST_MODE" == "CI_PART2" ]]; then
     ## Run the balanced integration tests moved out of CI_PART1
-    TESTS="${CI_PART2_BALANCED_TESTS// /.py }.py" \
+    TESTS="$part2_files" \
         bash integration_tests/run_pyspark_from_build.sh --runtime_env="databricks" \
             --test_type=$TEST_TYPE
 fi

@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "databricks-ci"))
 from job_receipts import NotVisible, attempt_jobs, passed
-from source import REPO, api, check, verify
+from source import NATIVE_WORKFLOW, REPO, api, check, verify
 
 
 def check_revision(inputs, pr, rev):
@@ -50,19 +50,14 @@ def dispatch_marker(parent, deadline):
     raise ValueError(f"No completed GPU selector visible for run {run} attempt {current}; re-run failed jobs")
 
 
-def active_copy(number, sha, run_id, attempt, *, worker=False, selected=None):
-    """Verify the latest copy and its active attempt; allow for startup delays, never for denied API reads."""
+def active_run(number, sha, run_id, attempt):
+    """Verify the current copy ref, latest push and active attempt within one startup budget."""
     branch = f"pull-request/{number}"
     check(os.environ["GITHUB_REPOSITORY"] == REPO and all(re.fullmatch(r"[1-9][0-9]*", s) for s in (number, run_id, attempt))
           and os.environ["GITHUB_REF"] == "refs/heads/" + branch
           and os.environ["GITHUB_SHA"] == sha and re.fullmatch(r"[0-9a-f]{40}", sha),
           "Invalid approved GPU source or run attempt")
     label = f"GPU CI run {run_id} attempt {attempt}"
-    # A native worker is already executing in this push even if the run API still reports queued.
-    native_worker = (worker and os.environ.get("GITHUB_EVENT_NAME") == "push"
-                     and os.environ.get("GITHUB_ACTOR") == "copy-pr-bot[bot]"
-                     and os.environ.get("GITHUB_RUN_ID") == run_id
-                     and os.environ.get("GITHUB_RUN_ATTEMPT") == attempt)
     deadline = time.monotonic() + 30
     reason = "not yet visible"
 
@@ -76,19 +71,8 @@ def active_copy(number, sha, run_id, attempt, *, worker=False, selected=None):
         if delay:
             check(remaining() > delay, f"{label}: startup check timed out ({reason})")
             time.sleep(delay)
-        ref = api(f"git/ref/heads/{branch}", timeout=remaining())["object"]["sha"]
-        check(ref == sha, f"Copied branch has advanced: expected {sha}, got {ref!r}")
-        # The list establishes which copy owns this SHA; read lifecycle state from the run itself.
-        runs = api(f"actions/workflows/gpu-ci.yml/runs?branch={branch}&event=push&head_sha={sha}&per_page=1",
-                   timeout=remaining())["workflow_runs"]
-        check(isinstance(runs, list) and len(runs) <= 1, f"{label}: invalid latest-run response")
-        if not runs:
-            reason = "no matching push visible in workflow run list"
-            continue
-        latest = runs[0].get("id")
-        check(type(latest) is int and latest == int(run_id), f"{label}: latest copy run ID is {latest!r}")
         copy = api(f"actions/runs/{run_id}", timeout=remaining())
-        expected = {"id": int(run_id), "run_attempt": int(attempt), "path": ".github/workflows/gpu-ci.yml",
+        expected = {"id": int(run_id), "run_attempt": int(attempt), "path": NATIVE_WORKFLOW,
                     "event": "push", "head_branch": branch, "head_sha": sha,
                     "actor_login": "copy-pr-bot[bot]", "head_repo": REPO}
         observed = dict(copy, actor_login=(copy.get("actor") or {}).get("login"),
@@ -97,20 +81,38 @@ def active_copy(number, sha, run_id, attempt, *, worker=False, selected=None):
             actual = observed.get(key)
             check(type(actual) is type(value) and actual == value,
                   f"{label}: expected {key}={value!r}, got {actual!r}")
+        # The first approved push can register this workflow before its file exists on main.
+        workflow = copy.get("workflow_id")
+        check(type(workflow) is int and workflow > 0, f"{label}: missing or invalid workflow registration")
+        runs = api(f"actions/workflows/{workflow}/runs?branch={branch}&event=push&head_sha={sha}&per_page=1",
+                   timeout=remaining())["workflow_runs"]
+        check(isinstance(runs, list) and len(runs) <= 1, f"{label}: invalid latest-run response")
+        # A new SHA will not appear in the head_sha-filtered run list.
+        ref = api(f"git/ref/heads/{branch}", timeout=remaining())["object"]["sha"]
+        check(ref == sha, f"Copied branch has advanced: expected {sha}, got {ref!r}")
+        if not runs:
+            reason = "no matching push visible in workflow run list"
+            continue
+        latest = runs[0].get("id")
+        check(type(latest) is int and latest == int(run_id), f"{label}: latest copy run ID is {latest!r}")
         check("conclusion" in copy, f"{label}: missing run conclusion")
         status, conclusion = copy.get("status"), copy["conclusion"]
-        if conclusion is None and (status == "in_progress" or (native_worker and status == "queued")):
-            # A dispatched worker must corroborate its inputs with the verified parent's selection.
-            dispatched = worker and not native_worker
-            marker = dispatch_marker(copy, deadline) if dispatched else None
-            pr, rev = verify(copy, number, selected=selected)
-            if dispatched:
-                check(marker == f"Selected {rev['merge']} policy {rev['policy']} target {pr['base']['ref']}",
-                      "PR revision or test policy changed from the parent GPU selection")
-            return pr, rev
+        if conclusion is None and status == "in_progress":
+            return copy, deadline
         reason = f"run status={status!r}, conclusion={conclusion!r}"
         check(status in ("queued", "requested", "pending", "waiting") and conclusion is None, f"{label}: {reason}")
     raise ValueError(f"{label}: not active after 3 startup checks ({reason})")
+
+
+def active_copy(number, sha, run_id, attempt, *, worker=False, selected=None):
+    """Verify the PR revision and, for a dispatched worker, its parent's selection."""
+    copy, deadline = active_run(number, sha, run_id, attempt)
+    marker = dispatch_marker(copy, deadline) if worker else None
+    pr, rev = verify(copy, number, selected=selected)
+    if worker:
+        check(marker == f"Selected {rev['merge']} policy {rev['policy']} target {pr['base']['ref']}",
+              "PR revision or test policy changed from the parent GPU selection")
+    return pr, rev
 
 
 def validate(inputs, run_id, attempt):

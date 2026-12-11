@@ -61,7 +61,7 @@ run_phase() {
 unset TEST TESTS TEST_TAGS RUN_DIR
 launcher=./integration_tests/run_pyspark_from_build.sh
 if [[ -n ${TARGETS_JSON+x} ]]; then
-  # Do not sample explicit node IDs. A runtime-specific skip falls back to this shard.
+  # Do not sample explicit targets. A runtime-specific skip falls back to this shard.
   needs_full_shard=false
   run_phase targeted env REDUCED_IT=false RANDOM_SELECT='' TESTS="$files" TEST_TAGS='' "$launcher"
   if [[ $needs_full_shard == false ]]; then exit 0; fi
@@ -79,6 +79,8 @@ if [[ $IT_SHARD == 1 ]]; then
   run_phase avro env TESTS=avro_test.py INCLUDE_SPARK_AVRO_JAR=true \
     TEST_TAGS='not premerge_ci_1' "$launcher"
   run_phase regexp env TESTS=regexp_test.py LC_ALL=en_US.UTF-8 \
+    TEST_TAGS='not premerge_ci_1' "$launcher"
+  run_phase regexp-no-unicode env TESTS=regexp_no_unicode_test.py LC_ALL=C \
     TEST_TAGS='not premerge_ci_1' "$launcher"
 fi
 

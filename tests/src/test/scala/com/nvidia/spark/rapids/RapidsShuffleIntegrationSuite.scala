@@ -78,8 +78,9 @@ class ShuffleDiskSavingsEventListener extends SparkListener {
  *
  * Uses SparkRapidsShuffleDiskSavingsEvent for verification instead of log messages.
  *
- * Also checks that CACHE_ONLY reads one attempt per map under spark.shuffle.useOldFetchProtocol,
- * and that a local read of a shuffle the executor no longer holds reruns its map stage.
+ * Also checks that UCX on a local master reads one attempt per map under
+ * spark.shuffle.useOldFetchProtocol, and that a local read of a shuffle the executor no longer
+ * holds reruns its map stage.
  *
  * For MULTITHREADED with skip-merge, checks that the end of a SQL execution removes its shuffles
  * from the multithreaded catalog, and that a shuffle written outside one stays there through
@@ -440,7 +441,7 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
       .set("spark.plugins", "com.nvidia.spark.SQLPlugin")
       .set("spark.rapids.sql.enabled", "true")
       .set("spark.shuffle.manager", shuffleManagerClass)
-      .set("spark.rapids.shuffle.mode", "CACHE_ONLY")
+      .set("spark.rapids.shuffle.mode", "UCX")
       .set("spark.shuffle.useOldFetchProtocol", "true")
     spark = SparkSession.builder().config(conf).getOrCreate()
     RapidsShuffleIntegrationSuite.failedTasks.clear()
