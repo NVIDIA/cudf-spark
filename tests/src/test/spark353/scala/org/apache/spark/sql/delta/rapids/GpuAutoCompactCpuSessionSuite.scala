@@ -57,7 +57,8 @@ class GpuAutoCompactCpuSessionSuite extends AnyFunSuite with BeforeAndAfterAll {
   test("body runs on a clone with the plugin disabled and the clone is released") {
     var released: Option[SparkSession] = None
     val before = spark.conf.getOption(RapidsConf.SQL_ENABLED.key)
-    val seen = GpuAutoCompactCpuSession.run(spark, releaseAndRecord(s => released = Some(s))) { cpu =>
+    val release = releaseAndRecord(s => released = Some(s))
+    val seen = GpuAutoCompactCpuSession.run(spark, release) { cpu =>
       assert(cpu ne spark)
       assert(SparkSession.getActiveSession.contains(cpu))
       cpu.conf.get(RapidsConf.SQL_ENABLED.key)
@@ -71,7 +72,9 @@ class GpuAutoCompactCpuSessionSuite extends AnyFunSuite with BeforeAndAfterAll {
     val bodyError = new IllegalStateException("compaction failed")
     val releaseError = new RuntimeException("release failed")
     val e = intercept[IllegalStateException] {
-      GpuAutoCompactCpuSession.run(spark, releaseThenThrow(releaseError)) { _ => throw bodyError }
+      GpuAutoCompactCpuSession.run(spark, releaseThenThrow(releaseError)) { _ =>
+        throw bodyError
+      }
     }
     assert(e eq bodyError)
     assert(e.getSuppressed.contains(releaseError))
