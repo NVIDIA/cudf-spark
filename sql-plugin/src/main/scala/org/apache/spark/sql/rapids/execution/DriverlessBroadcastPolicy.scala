@@ -21,6 +21,7 @@ import com.nvidia.spark.rapids.{DatabricksShimVersion, RapidsConf, ShimLoader, S
 
 import org.apache.spark.{SparkContext, SparkEnv, SparkException}
 import org.apache.spark.internal.Logging
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.storage.BlockManagerId
 
@@ -50,7 +51,7 @@ private[execution] object DriverlessBroadcastPolicy extends Logging {
     case _ => None
   }
 
-  def rejections(conf: RapidsConf): Seq[String] = Option(SparkEnv.get).map { env =>
+  private def rejections(maxExecutors: => Int): Seq[String] = Option(SparkEnv.get).map { env =>
     val startup = applicationConf(env)
     Seq(
       platformRejection(ShimLoader.getShimVersion),
@@ -65,9 +66,14 @@ private[execution] object DriverlessBroadcastPolicy extends Logging {
       if (env.conf.getBoolean("spark.dynamicAllocation.enabled", false)) {
         Some("dynamic allocation is unsupported by driverless broadcast")
       } else None,
-      executorRejection(executors(env), conf.driverlessBroadcastMaxExecutors)
+      executorRejection(executors(env), maxExecutors)
     ).flatten
   }.getOrElse(Seq("SparkEnv is not initialized"))
+
+  def rejections(conf: RapidsConf): Seq[String] = rejections(conf.driverlessBroadcastMaxExecutors)
+
+  def rejections(conf: SQLConf): Seq[String] =
+    rejections(RapidsConf.getDriverlessBroadcastMaxExecutors(conf))
 
   def checkExecutorLimit(limit: Int): Unit = {
     val env = SparkEnv.get

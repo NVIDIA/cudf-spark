@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{ExecSubqueryExpression, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec, QueryStageExec}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ReusedExchangeExec}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.rapids.shims.SparkSessionUtils
 
@@ -46,15 +47,28 @@ private[execution] object DriverlessBroadcastEligibility {
     DriverlessBroadcastPolicy.rejections(conf) ++
       (if (!GpuShuffleEnv.useGPUShuffle(conf)) Seq("GPU shuffle is unavailable") else Seq.empty)
 
-  private[execution] def planRejections(plan: SparkPlan, conf: RapidsConf): Seq[String] = {
-    gpuBuildReadRejections(conf) ++ Seq(
+  def gpuBuildReadRejections(conf: SQLConf): Seq[String] =
+    DriverlessBroadcastPolicy.rejections(conf) ++
+      (if (!GpuShuffleEnv.useGPUShuffle(conf)) Seq("GPU shuffle is unavailable") else Seq.empty)
+
+  private def planRejections(
+      plan: SparkPlan,
+      gpuBuildRejections: Seq[String],
+      hashTableReuse: Boolean): Seq[String] = {
+    gpuBuildRejections ++ Seq(
       // ContextCleaner unregisters build shuffles and invalidates cached replicas.
       if (SparkSessionUtils.sessionFromPlan(plan).sparkContext.cleaner.isEmpty) {
         Some("Spark context cleaner is disabled")
       } else None,
-      if (conf.get(RapidsConf.HASH_TABLE_REUSE)) Some("hash-table reuse is enabled") else None
+      if (hashTableReuse) Some("hash-table reuse is enabled") else None
     ).flatten
   }
+
+  private[execution] def planRejections(plan: SparkPlan, conf: RapidsConf): Seq[String] =
+    planRejections(plan, gpuBuildReadRejections(conf), conf.get(RapidsConf.HASH_TABLE_REUSE))
+
+  private[execution] def planRejections(plan: SparkPlan, conf: SQLConf): Seq[String] =
+    planRejections(plan, gpuBuildReadRejections(conf), RapidsConf.isHashTableReuseEnabled(conf))
 
   private[execution] def joinRejections(join: GpuBroadcastHashJoinExec): Seq[String] = Seq(
     // The custom RDD does not execute the base join's empty/all-null NAAJ handling.
@@ -139,5 +153,8 @@ private[execution] object DriverlessBroadcastEligibility {
   }
 
   def analyze(plan: SparkPlan, conf: RapidsConf): Analysis =
+    new Analysis(planRejections(plan, conf), sharedBuilds(plan))
+
+  def analyze(plan: SparkPlan, conf: SQLConf): Analysis =
     new Analysis(planRejections(plan, conf), sharedBuilds(plan))
 }

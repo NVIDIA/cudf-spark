@@ -93,6 +93,12 @@ object RapidsConf extends Logging with RapidsConfEntries {
   def getOption(conf: SparkConf, key: String): Option[String] =
     Option(CudfConfKeys.get(conf, key))
 
+  def get[T](conf: SparkConf, entry: ConfEntryWithDefault[T]): T =
+    getOption(conf, entry.key).map(entry.converter).getOrElse(entry.defaultValue)
+
+  def get[T](conf: SparkConf, entry: OptionalConfEntry[T]): Option[T] =
+    getOption(conf, entry.key).map(entry.rawConverter)
+
   def contains(conf: SparkConf, key: String): Boolean = getOption(conf, key).isDefined
 
   def getOption(conf: SQLConf, key: String): Option[String] = {
@@ -102,6 +108,85 @@ object RapidsConf extends Logging with RapidsConfEntries {
   }
 
   def contains(conf: SQLConf, key: String): Boolean = getOption(conf, key).isDefined
+
+  def isSqlEnabled(conf: SQLConf): Boolean = SQL_ENABLED.get(conf)
+
+  def isSqlExecuteOnGPU(conf: SQLConf): Boolean =
+    SQL_MODE.get(conf).equals("executeongpu")
+
+  def isTestEnabled(conf: SQLConf): Boolean = TEST_CONF.get(conf)
+
+  def isUdfCompilerEnabled(conf: SQLConf): Boolean = UDF_COMPILER_ENABLED.get(conf)
+
+  def isPythonGpuEnabled(conf: SQLConf): Boolean =
+    com.nvidia.spark.rapids.python.PythonConfEntries.PYTHON_GPU_ENABLED.get(conf)
+
+  def isAcceleratedColumnarToRowEnabled(conf: SQLConf): Boolean =
+    ACCELERATED_COLUMNAR_TO_ROW_ENABLED.get(conf)
+
+  def isR2cRetryEnabled(conf: SQLConf): Boolean = ENABLE_R2C_RETRY.get(conf)
+
+  def isHashTableReuseEnabled(conf: SQLConf): Boolean = HASH_TABLE_REUSE.get(conf)
+
+  def isDriverlessBroadcastEnabled(conf: SQLConf): Boolean =
+    DRIVERLESS_BROADCAST_ENABLED.get(conf)
+
+  def getDriverlessBroadcastMaxExecutors(conf: SQLConf): Int =
+    DRIVERLESS_BROADCAST_MAX_EXECUTORS.get(conf)
+
+  def isShuffleManagerEnabled(conf: SQLConf): Boolean = SHUFFLE_MANAGER_ENABLED.get(conf)
+
+  def getShuffleManagerMode(conf: SQLConf): RapidsShuffleManagerMode.Value =
+    RapidsShuffleManagerMode.withName(SHUFFLE_MANAGER_MODE.get(conf))
+
+  private[rapids] def isShuffleKudoGpuSerializerEnabled(conf: SQLConf): Boolean =
+    SHUFFLE_KUDO_SERIALIZER_ENABLED.get(conf) &&
+      ShuffleKudoMode.withName(SHUFFLE_KUDO_WRITE_MODE.get(conf)) == ShuffleKudoMode.GPU
+
+  def getGpuTargetBatchSizeBytes(conf: SQLConf): Long = GPU_BATCH_SIZE_BYTES.get(conf)
+
+  def getMaxReadBatchSizeRows(conf: SQLConf): Int = MAX_READER_BATCH_SIZE_ROWS.get(conf)
+
+  def getMaxReadBatchSizeBytes(conf: SQLConf): Long = MAX_READER_BATCH_SIZE_BYTES.get(conf)
+
+  def getMaxGpuColumnSizeBytes(conf: SQLConf): Long = MAX_GPU_COLUMN_SIZE_BYTES.get(conf)
+
+  def getSplitUntilSizeOverride(conf: SQLConf): Option[Long] =
+    SPLIT_UNTIL_SIZE_OVERRIDE.get(conf)
+
+  def getShuffleCompressionLz4ChunkSize(conf: SQLConf): Long =
+    SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE.get(conf)
+
+  def getShuffleCompressionZstdChunkSize(conf: SQLConf): Long =
+    SHUFFLE_COMPRESSION_ZSTD_CHUNK_SIZE.get(conf)
+
+  def getShuffleCompressionMaxBatchMemory(conf: SQLConf): Long =
+    SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY.get(conf)
+
+  def getShufflePartitioningMaxCpuBatchSize(conf: SQLConf): Long =
+    SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE.get(conf)
+
+  def getUseArrowCopyOptimization(conf: SQLConf): Boolean = USE_ARROW_OPT.get(conf)
+
+  def getHostColumnarToGpuReleaseSemaphore(conf: SQLConf): Boolean =
+    HOST_COLUMNAR_TO_GPU_RELEASE_SEMAPHORE.get(conf)
+
+  def getDeltaDvWriteMaxFilesInFlightPerTask(conf: SQLConf): Int =
+    DELTA_DV_WRITE_MAX_FILES_IN_FLIGHT_PER_TASK.get(conf)
+
+  def getCpuBridgeThreadPoolSize(conf: SparkConf): Option[Int] =
+    get(conf, CPU_BRIDGE_THREAD_POOL_SIZE).map(_.toInt)
+
+  def getTestIoEncryption(conf: SparkConf): Option[Boolean] = get(conf, TEST_IO_ENCRYPTION)
+
+  def getPartialFileBufferInitialSize(conf: SparkConf): Long =
+    get(conf, PARTIAL_FILE_BUFFER_INITIAL_SIZE)
+
+  def getPartialFileBufferMaxSize(conf: SparkConf): Long =
+    get(conf, PARTIAL_FILE_BUFFER_MAX_SIZE)
+
+  def getPartialFileBufferMemoryThreshold(conf: SparkConf): Double =
+    get(conf, PARTIAL_FILE_BUFFER_MEMORY_THRESHOLD)
 
   private[rapids] def warnAboutConfs(
       sparkContext: SparkContext,

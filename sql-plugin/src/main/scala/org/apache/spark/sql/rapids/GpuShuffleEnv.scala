@@ -252,7 +252,9 @@ object GpuShuffleEnv extends Logging {
     }
   }
 
-  def isRapidsShuffleAvailable(conf: RapidsConf): Boolean = {
+  private def isRapidsShuffleAvailable(
+      mode: => RapidsConf.RapidsShuffleManagerMode.Value,
+      isSqlExecuteOnGPU: => Boolean): Boolean = {
     // the driver has `mgr` defined when this is checked
     val sparkEnv = SparkEnv.get
     if (sparkEnv == null) {
@@ -266,13 +268,22 @@ object GpuShuffleEnv extends Logging {
       // executors have `env` defined when this is checked
       // in tests
       val isConfiguredInEnv = Option(env).exists(_.isRapidsShuffleConfigured)
-      (isConfiguredInEnv || isRapidsManager) &&
-        (conf.isMultiThreadedShuffleManagerMode ||
-          (conf.isUCXShuffleManagerMode && !isExternalShuffleEnabled &&
+      if (isConfiguredInEnv || isRapidsManager) {
+        val resolvedMode = mode
+        (resolvedMode == RapidsConf.RapidsShuffleManagerMode.MULTITHREADED ||
+          (resolvedMode == RapidsConf.RapidsShuffleManagerMode.UCX && !isExternalShuffleEnabled &&
             !isSparkAuthenticateEnabled)) &&
-        conf.isSqlExecuteOnGPU
+          isSqlExecuteOnGPU
+      } else {
+        false
+      }
     }
   }
+
+  def isRapidsShuffleAvailable(conf: RapidsConf): Boolean =
+    isRapidsShuffleAvailable(
+      RapidsConf.RapidsShuffleManagerMode.withName(conf.shuffleManagerMode),
+      conf.isSqlExecuteOnGPU)
 
   def useGPUShuffle(conf: RapidsConf): Boolean = {
     conf.shuffleManagerEnabled &&
@@ -280,10 +291,26 @@ object GpuShuffleEnv extends Logging {
         isRapidsShuffleAvailable(conf)
   }
 
+  def useGPUShuffle(conf: SQLConf): Boolean = {
+    RapidsConf.isShuffleManagerEnabled(conf) && {
+      val mode = RapidsConf.getShuffleManagerMode(conf)
+      mode == RapidsConf.RapidsShuffleManagerMode.UCX &&
+        isRapidsShuffleAvailable(mode, RapidsConf.isSqlExecuteOnGPU(conf))
+    }
+  }
+
   def useMultiThreadedShuffle(conf: RapidsConf): Boolean = {
     conf.shuffleManagerEnabled &&
       conf.isMultiThreadedShuffleManagerMode &&
       isRapidsShuffleAvailable(conf)
+  }
+
+  def useMultiThreadedShuffle(conf: SQLConf): Boolean = {
+    RapidsConf.isShuffleManagerEnabled(conf) && {
+      val mode = RapidsConf.getShuffleManagerMode(conf)
+      mode == RapidsConf.RapidsShuffleManagerMode.MULTITHREADED &&
+        isRapidsShuffleAvailable(mode, RapidsConf.isSqlExecuteOnGPU(conf))
+    }
   }
 
   def getCatalog: ShuffleBufferCatalog = if (env == null) {

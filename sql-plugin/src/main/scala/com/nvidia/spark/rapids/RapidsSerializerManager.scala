@@ -36,7 +36,7 @@ class RapidsSerializerManager (conf: SparkConf) {
   private lazy val compressSpill = TrampolineUtil.isCompressSpill(conf)
 
   private lazy val serializerManager = if (
-      new RapidsConf(conf).get(RapidsConf.TEST_IO_ENCRYPTION).getOrElse(false)) {
+      RapidsConf.getTestIoEncryption(conf).getOrElse(false)) {
     TrampolineUtil.createSerializerManager(conf)
   } else {
     TrampolineUtil.getSerializerManager
