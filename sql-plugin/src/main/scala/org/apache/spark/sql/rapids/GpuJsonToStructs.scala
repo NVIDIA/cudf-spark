@@ -18,6 +18,8 @@ package org.apache.spark.sql.rapids
 
 import java.util.Locale
 
+import scala.util.Try
+
 import ai.rapids.cudf
 import com.nvidia.spark.rapids.{DataFromReplacementRule, GpuColumnVector, GpuExpression,
   GpuUnaryExpression, NvtxRegistry, RapidsConf, RapidsMeta, UnaryExprMeta, VersionUtils}
@@ -30,6 +32,7 @@ import org.apache.spark.sql.catalyst.expressions.{ExpectsInputTypes, Expression,
 import org.apache.spark.sql.catalyst.json.JSONOptions
 import org.apache.spark.sql.catalyst.json.rapids.GpuJsonScan
 import org.apache.spark.sql.catalyst.json.rapids.GpuJsonScan.JsonToStructsReaderType
+import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types._
@@ -139,13 +142,14 @@ case class GpuJsonToStructsMeta(
   // renderer.
   private val MAX_NUM_LEN_DEFAULT = 1000
 
-  // Returns true if `options` sets `maxNumLen` (case-insensitively, as in Spark's `JSONOptions`)
-  // to a value other than `MAX_NUM_LEN_DEFAULT`, requiring CPU fallback because the GPU renderer
-  // has no knob to override its fixed cap. Malformed/non-integer values are still validated when
-  // `GpuJsonScan.tagSupport` constructs `JSONOptionsInRead`.
+  // Returns true if `options` sets `maxNumLen` (resolved via `CaseInsensitiveMap` and `.toInt` to
+  // match Spark's `JSONOptions`) to a value other than `MAX_NUM_LEN_DEFAULT`, requiring CPU
+  // fallback because the GPU renderer has no knob to override its fixed cap. `null` or malformed
+  // values return true here without throwing `NullPointerException`, falling through to
+  // `GpuJsonScan.tagSupport` -> `JSONOptionsInRead` (which throws `NumberFormatException`).
   private def isNonDefaultMaxNumLen(options: Map[String, String]): Boolean =
-    options.exists { case (k, v) =>
-      k.equalsIgnoreCase("maxNumLen") && v.trim != MAX_NUM_LEN_DEFAULT.toString
+    CaseInsensitiveMap(options).get("maxNumLen").exists { v =>
+      v == null || Try(v.toInt).toOption.forall(_ != MAX_NUM_LEN_DEFAULT)
     }
 
   private def hasDuplicateFieldNames(dataType: DataType): Boolean =

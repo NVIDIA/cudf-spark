@@ -849,8 +849,7 @@ def test_from_json_map_with_options(allow_single_quotes,
     #  - Numbers with leading zeros
     #  - Non-numeric numbers
     #  - Unquoted control characters in quoted strings
-    # Project through map_entries because asserts._assert_equal's dict branch calls
-    # list(...).sort() in place (returning None) and thus does not compare map contents.
+    # Project through map_entries to verify exact key/value pairs in JSON document entry order.
     json_string_gen = StringGen(r'{"a": "[0-9]{0,5}"}') \
         .with_special_pattern(r"""{'a': "[0-9]{0,5}"}""", weight=50) \
         .with_special_pattern(r'{"a": 0[0-9]{0,5}}', weight=50) \
@@ -872,7 +871,7 @@ def test_from_json_map_with_options(allow_single_quotes,
 def test_from_json_map_numeric():
     # With allowNumericLeadingZeros=true, GPU re-renders MAP<STRING,STRING> number tokens
     # canonically to match Spark CPU (mirrors test_from_json_map_with_arrays_numeric). Uses
-    # map_entries because asserts.py's plain-map compare does not check map contents.
+    # map_entries to verify exact key/value pairs in JSON document entry order.
     schema = StructType([StructField("a", StringType())])
     data = [
         ['{"a": 007, "b": -007}'],         # leading zeros: both render 7 / -7
@@ -939,28 +938,40 @@ def test_from_json_map_max_num_len_fallback(schema, max_num_len, max_num_len_key
         'JsonToStructs',
         conf=_enable_all_types_conf)
 
+@allow_non_gpu(*non_utc_allow)
 @pytest.mark.skipif(is_before_spark_350(), reason="maxNumLen is a Spark 3.5.0+ option")
-def test_from_json_map_default_max_num_len_gpu():
-    # Explicit maxNumLen=1000 matches the GPU map renderer's fixed default cap, so both cases
-    # stay on GPU without falling back.
+@pytest.mark.parametrize('map_schema,data', [
+    ('MAP<STRING,STRING>', [['{"a": "x", "b": 1}']]),
+    ('MAP<STRING,ARRAY<STRING>>', [['{"a": ["x"], "b": ["1"]}']]),
+])
+def test_from_json_map_default_max_num_len_gpu(map_schema, data):
+    # Explicit maxNumLen=1000 matches the GPU map renderer's fixed default cap, so both map
+    # schemas and key casings stay on GPU without falling back.
     schema = StructType([StructField("a", StringType())])
-    data = [['{"a": "x", "b": 1}']]
     for key in ('maxNumLen', 'MAXNUMLEN'):
         options = {key: '1000'}
         assert_gpu_and_cpu_are_equal_collect(
             lambda spark : spark.createDataFrame(data, schema=schema) \
-                .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>', options))),
+                .select(f.map_entries(f.from_json(f.col('a'), map_schema, options))),
             conf=_enable_all_types_conf)
 
 @pytest.mark.skipif(is_before_spark_350(), reason="maxNumLen is a Spark 3.5.0+ option")
 @allow_non_gpu('ProjectExec', 'JsonToStructs')
 def test_from_json_map_1001_boundary_fallback():
-    # A 1001-digit number is accepted by CPU at maxNumLen=1001 but rejected by the GPU's fixed
-    # 1000-digit cap, so this query must fall back to CPU. The token is unquoted: '0e' plus 1000
-    # zeros has 1001 counted digits (Jackson's Reader path counts exponent digits); quoting it
-    # would make it a string token instead.
+    # A 1001-digit integer is rejected by CPU at the default maxNumLen=1000 (matching the GPU's
+    # fixed 1000-digit cap) and accepted by CPU at maxNumLen=1001, so the maxNumLen=1001 query
+    # must fall back to CPU. The token is an unquoted 1001-digit integer (1 followed by 1000
+    # zeros); quoting it would make it a string token instead.
     schema = StructType([StructField("a", StringType())])
-    data = [['{"a": 0e' + '0' * 1000 + '}']]
+    expected_val = '1' + '0' * 1000
+    data = [['{"a": ' + expected_val + '}']]
+    cpu_default = with_cpu_session(
+        lambda spark : spark.createDataFrame(data, schema=schema) \
+            .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>', {}))) \
+            .collect(),
+        conf=_enable_all_types_conf)
+    assert len(cpu_default) == 1 and cpu_default[0][0] is None, \
+        "CPU must reject the 1001-digit number at default maxNumLen=1000: {}".format(cpu_default)
     assert_gpu_fallback_collect(
         lambda spark : spark.createDataFrame(data, schema=schema) \
             .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>',
@@ -976,8 +987,8 @@ def test_from_json_map_1001_boundary_fallback():
     assert len(cpu_entries) == 1 and cpu_entries[0][0] is not None and \
         len(cpu_entries[0][0]) == 1, \
         "CPU must accept the 1001-digit number at maxNumLen=1001: {}".format(cpu_entries)
-    assert float(cpu_entries[0][0][0][1]) == 0.0, \
-        "CPU should return the number 0.0, got: {}".format(cpu_entries[0][0])
+    assert cpu_entries[0][0][0][1] == expected_val, \
+        "CPU should return the 1001-digit integer, got: {}".format(cpu_entries[0][0])
 
 
 @allow_non_gpu('ProjectExec', 'JsonToStructs')
@@ -997,11 +1008,10 @@ def test_from_json_map_array_fallback(schema):
 def test_from_json_map_with_arrays_corner_cases():
     # Fixed literal inputs (not randomly generated) covering malformed and edge JSON for the
     # MAP<STRING,ARRAY<STRING>> path, asserting GPU == Spark CPU. The map is compared as
-    # map_entries(...) -- an array of <key,value> structs -- because the map-equality path in
-    # asserts.py only checks row-level null-ness, not the keys/values. Entry order is JSON document
-    # order on both engines (matching test_map_entries in map_test.py), so no sort is needed. Keys
-    # within a row are kept distinct; duplicate-key, escape, and non-string-element cases live in
-    # the dedicated tests below. All cases here are expected to match Spark CPU exactly.
+    # map_entries(...) -- an array of <key,value> structs -- to verify exact key/value pairs in
+    # JSON document entry order (matching test_map_entries in map_test.py), so no sort is needed.
+    # Keys within a row are kept distinct; duplicate-key, escape, and non-string-element cases live
+    # in the dedicated tests below. All cases here are expected to match Spark CPU exactly.
     schema = StructType([StructField("a", StringType())])
     many_keys = '{' + ', '.join('"k{}": ["v{}"]'.format(i, i) for i in range(10)) + '}'
     wide_inner = '{"a": [' + ', '.join('"e{}"'.format(i) for i in range(50)) + ']}'

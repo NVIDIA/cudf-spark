@@ -16,6 +16,8 @@
 
 package com.nvidia.spark.rapids
 
+import scala.collection.immutable.ListMap
+
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.expressions.{JsonToStructs, Literal}
@@ -69,7 +71,7 @@ class GpuJsonToStructsMaxNumLenSuite extends AnyFunSuite {
   private def checkTagThrows(schema: MapType, options: Map[String, String]): Unit = {
     val expr = JsonToStructs(schema, options, Literal("{}"), Some("UTC"))
     val meta = GpuOverrides.wrapExpr(expr, new RapidsConf(Map.empty[String, String]), None)
-    intercept[Exception] {
+    intercept[NumberFormatException] {
       meta.tagForGpu()
     }
   }
@@ -95,6 +97,15 @@ class GpuJsonToStructsMaxNumLenSuite extends AnyFunSuite {
 
   test("explicit default maxNumLen 1000 stays on GPU") {
     checkFallback(mapStringSchema, Map("maxNumLen" -> "1000"), expectFallback = false)
+    checkFallback(mapStringSchema, Map("maxNumLen" -> "+1000"), expectFallback = false)
+    checkFallback(mapStringSchema, Map("maxNumLen" -> "01000"), expectFallback = false)
+  }
+
+  test("duplicate case-variant maxNumLen keys use last value in iteration order") {
+    checkFallback(mapStringSchema, ListMap("maxNumLen" -> "2", "maxnumlen" -> "1000"),
+      expectFallback = false)
+    checkFallback(mapStringSchema, ListMap("maxNumLen" -> "1000", "maxnumlen" -> "2"),
+      expectFallback = true)
   }
 
   test("absent maxNumLen stays on GPU") {
@@ -102,12 +113,14 @@ class GpuJsonToStructsMaxNumLenSuite extends AnyFunSuite {
   }
 
   test("invalid maxNumLen option values throw during tag on Spark 3.5+") {
-    // Spark parses `maxNumLen` via eager `.toInt` inside `JSONOptionsInRead`, so non-integer or
-    // whitespace-padded values must throw during tagging rather than being silently normalized.
+    // Spark parses `maxNumLen` via eager `.toInt` inside `JSONOptionsInRead`, so non-integer,
+    // whitespace-padded, or `null` values throw `NumberFormatException` during tagging rather than
+    // being silently normalized or throwing `NullPointerException`.
     assume(VersionUtils.cmpSparkVersion(3, 5, 0) >= 0,
       "maxNumLen validation requires Spark 3.5.0+; older Spark ignores the option")
     checkTagThrows(mapStringSchema, Map("maxNumLen" -> " 1000 "))
     checkTagThrows(mapStringSchema, Map("maxNumLen" -> " 2 "))
+    checkTagThrows(mapStringSchema, Map("maxNumLen" -> null))
   }
 
   test("maxNumLen does not gate the struct schema") {
