@@ -45,7 +45,7 @@ class GpuSingleThreadIcebergParquetReader(
     override val conf: GpuIcebergParquetReaderConf) extends GpuIcebergParquetReader  {
 
   private val taskIterator = files.iterator
-  private var gpuDeleteFilter: Option[GpuDeleteFilter] = _
+  private var gpuDeleteFilter: Option[GpuDeleteFilter] = None
   private var parquetIterator: SingleFileReader = _
   private var dataIterator: Iterator[ColumnarBatch] = _
 
@@ -70,9 +70,17 @@ class GpuSingleThreadIcebergParquetReader(
       if (taskIterator.hasNext) {
         val file = taskIterator.next()
 
-        gpuDeleteFilter = gpuDeleteProvider(file)
-        parquetIterator = new SingleFileReader(rapidsFileIO, file, constantsProvider(file),
-          gpuDeleteFilter, deletionVectorProvider(file), conf)
+        val deleteFilter = gpuDeleteProvider(file)
+        val deletionVector = closeOnExcept(deleteFilter) { _ =>
+          deletionVectorProvider(file)
+        }
+        parquetIterator = closeOnExcept(deletionVector) { _ =>
+          closeOnExcept(deleteFilter) { _ =>
+            new SingleFileReader(rapidsFileIO, file, constantsProvider(file),
+              deleteFilter, deletionVector, conf)
+          }
+        }
+        gpuDeleteFilter = deleteFilter
         dataIterator = gpuDeleteFilter
           .map(_.filterAndDelete(parquetIterator))
           .getOrElse(parquetIterator)
@@ -80,7 +88,7 @@ class GpuSingleThreadIcebergParquetReader(
         InputFileUtils.setInputFileBlock(file.path.toString, file.start, file.length)
       }
     } else {
-      if (!parquetIterator.hasNext) {
+      if (!dataIterator.hasNext) {
         withResource(parquetIterator) { _ =>
           parquetIterator = null
           withResource(gpuDeleteFilter) { _ =>
@@ -93,12 +101,10 @@ class GpuSingleThreadIcebergParquetReader(
   }
 
   override def close(): Unit = {
-    if (parquetIterator != null) {
-      withResource(parquetIterator) { _ =>
-        parquetIterator = null
-        withResource(gpuDeleteFilter) { _ =>
-          gpuDeleteFilter = None
-        }
+    withResource(parquetIterator) { _ =>
+      parquetIterator = null
+      withResource(gpuDeleteFilter) { _ =>
+        gpuDeleteFilter = None
       }
     }
   }
