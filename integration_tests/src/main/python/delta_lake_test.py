@@ -193,6 +193,11 @@ def test_delta_deletion_vector_combine_files_missing_all_requested_cols(
         'spark.sql.files.maxPartitionBytes': '1G',
         'spark.sql.files.openCostInBytes': '1',
         'spark.sql.files.minPartitionNum': '1',
+        # Databricks background compaction after a DELETE can asynchronously rewrite the
+        # DV files and change the file count asserted below.
+        'spark.databricks.delta.autoCompact.enabled': 'false',
+        'spark.databricks.delta.properties.defaults.autoOptimize.autoCompact': 'false',
+        'spark.databricks.delta.delete.enableForceBackgroundAutoCompact': 'false',
     }
 
     def setup_tables(spark):
@@ -211,6 +216,7 @@ def test_delta_deletion_vector_combine_files_missing_all_requested_cols(
         spark.sql(f'DELETE FROM delta.`{data_path}` WHERE a >= 20 AND a % 5 = 0').collect()
         metrics = _latest_delta_history(spark, data_path)['operationMetrics']
         assert int(metrics.get('numDeletionVectorsAdded', '0')) == 1
+        _assert_no_delta_optimize(spark, data_path)
         assert len(spark.read.format('delta').load(data_path).inputFiles()) == 3
 
     with_cpu_session(setup_tables, conf=conf)
@@ -452,6 +458,13 @@ def _latest_delta_history(spark, data_path):
     return spark.sql(
         f"DESCRIBE HISTORY delta.`{data_path}` LIMIT 1"
     ).select("version", "operationMetrics").first()
+
+
+def _assert_no_delta_optimize(spark, data_path):
+    # Background compaction commits an OPTIMIZE that rewrites the files asserted on by callers.
+    operations = [r.operation for r in spark.sql(
+        f"DESCRIBE HISTORY delta.`{data_path}`").select("operation").collect()]
+    assert "OPTIMIZE" not in operations, f"Unexpected compaction in Delta history: {operations}"
 
 
 def _commit_delta_cdf_mixed_filter_delete(spark, data_path, delete_condition):
@@ -2131,6 +2144,11 @@ def test_delta_deletion_vector_count_star_after_empty_batch(
         "parquet.block.size": "4096",
         "parquet.page.size": "1024",
         "parquet.enable.dictionary": "false",
+        # Databricks background compaction after the DELETE can asynchronously rewrite the
+        # DV files and change the file count asserted below.
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.properties.defaults.autoOptimize.autoCompact": "false",
+        "spark.databricks.delta.delete.enableForceBackgroundAutoCompact": "false",
     })
 
     def setup_tables(spark):
@@ -2192,6 +2210,7 @@ def test_delta_deletion_vector_count_star_after_empty_batch(
         spark.range(num_rows, num_rows + appended_rows, 1, 2) \
             .selectExpr("id", "id AS payload1", "id AS payload2") \
             .write.format("delta").mode("append").save(data_path)
+        _assert_no_delta_optimize(spark, data_path)
         assert len(spark.read.format("delta").load(data_path).inputFiles()) == 6
         expected_ids = set(range(num_rows + appended_rows)) - deleted_ids
         actual_ids = {r.id for r in spark.read.format("delta").load(data_path).collect()}
