@@ -6,7 +6,8 @@ It contains the reader, transaction, catalog, and write implementations for this
 The provider base, write commands, low-shuffle MERGE command, and Parquet reader
 implementations are shared with DBR 17.3. Native staged append handling is also shared with
 DBR 17.3; native staged overwrite handling remains runtime specific.
-Both classic and Edge MERGE commands select low-shuffle MERGE when enabled. Discovery and
+Both classic and Edge MERGE commands select low-shuffle MERGE when enabled, except for a
+MERGE that writes persistent deletion vectors, which uses classic MERGE. Discovery and
 rewrite scans retain the established reader-mode mapping and classic GPU MERGE fallbacks
 for unsupported scan settings, row-tracking tables, and existing deletion vectors.
 

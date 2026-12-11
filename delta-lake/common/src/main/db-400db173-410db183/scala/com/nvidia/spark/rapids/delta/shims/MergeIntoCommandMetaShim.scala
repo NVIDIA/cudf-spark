@@ -52,8 +52,20 @@ object MergeIntoCommandMetaShim {
     }
   }
 
+  /**
+   * Low shuffle merge rewrites the touched files, while classic GPU merge can write persistent
+   * deletion vectors and leave unmodified rows in place. Choose classic GPU merge whenever the
+   * MERGE writes persistent deletion vectors.
+   */
+  private def useLowShuffleMerge(mergeCmd: MergeIntoCommandBase, conf: RapidsConf): Boolean =
+    conf.isDeltaLowShuffleMergeEnabled &&
+      !PersistentDeletionVectorMetaShim.writesPersistentDeletionVectors(
+        mergeCmd.conf,
+        mergeCmd.targetFileIndex.deltaLog.unsafeVolatileSnapshot,
+        DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS)
+
   def convertToGpu(mergeCmd: MergeIntoCommand, conf: RapidsConf): RunnableCommand = {
-    if (conf.isDeltaLowShuffleMergeEnabled) {
+    if (useLowShuffleMerge(mergeCmd, conf)) {
       GpuLowShuffleMergeCommand(
         mergeCmd.source,
         mergeCmd.target,
@@ -85,7 +97,7 @@ object MergeIntoCommandMetaShim {
   }
 
   def convertToGpu(mergeCmd: MergeIntoCommandEdge, conf: RapidsConf): RunnableCommand = {
-    if (conf.isDeltaLowShuffleMergeEnabled) {
+    if (useLowShuffleMerge(mergeCmd, conf)) {
       GpuLowShuffleMergeCommand(
         mergeCmd.source,
         mergeCmd.target,
