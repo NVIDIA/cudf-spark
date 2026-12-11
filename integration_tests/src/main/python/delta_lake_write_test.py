@@ -2769,13 +2769,13 @@ def test_delta_target_alias_fallback(spark_tmp_path):
 
 
 @allow_non_gpu(*delta_meta_allow)
-# Databricks runs these writes as a CPU WriteIntoDeltaCommand (#11169): let the test run far enough
-# to report a real failure instead of failing on the non-GPU plan.
+# Databricks keeps the partitioned data write on the CPU. As in
+# test_delta_replace_where_save_as_table_preserves_unmatched_rows, only the GPU atomic replace is
+# required there.
 @allow_non_gpu_conditional(is_databricks_runtime(), 'DataWritingCommandExec', 'WriteFilesExec')
 @delta_lake
 @ignore_order
 @delta_rtas_truncate_skip
-@pytest.mark.xfail(is_databricks_runtime(), reason="https://github.com/NVIDIA/spark-rapids/issues/11169")
 @pytest.mark.parametrize("mode", ["dynamic", "static"])
 @pytest.mark.parametrize("by_path", [True, False], ids=["path", "table_name"])
 @pytest.mark.parametrize("create_with_sql", [True, False], ids=["sql_create", "df_create"])
@@ -2819,7 +2819,8 @@ def test_delta_save_as_table_partition_overwrite_mode_option(
     with_cpu_session(setup_tables, conf=_delta_confs)
     assert_gpu_and_cpu_writes_are_equal_collect(
         overwrite, read_table, data_path, conf=write_confs,
-        expected_command="GpuAtomicReplaceTableAsSelectExec")
+        expected_command="GpuAtomicReplaceTableAsSelectExec",
+        required_gpu_classes=[] if is_databricks_runtime() else None)
     # CPU/GPU parity is asserted above; also pin the rows. Dynamic keeps the untouched partitions
     # 2 and 3, static replaces the whole table.
     replaced = {(10, 1), (11, 4), (12, None)}
@@ -2831,13 +2832,13 @@ def test_delta_save_as_table_partition_overwrite_mode_option(
 
 
 @allow_non_gpu(*delta_meta_allow)
-# Databricks runs these writes as a CPU WriteIntoDeltaCommand (#11169): let the test run far enough
-# to report a real failure instead of failing on the non-GPU plan.
+# Databricks keeps the partitioned data write on the CPU. As in
+# test_delta_replace_where_save_as_table_preserves_unmatched_rows, only the GPU atomic replace is
+# required there.
 @allow_non_gpu_conditional(is_databricks_runtime(), 'DataWritingCommandExec', 'WriteFilesExec')
 @delta_lake
 @ignore_order
 @delta_rtas_truncate_skip
-@pytest.mark.xfail(is_databricks_runtime(), reason="https://github.com/NVIDIA/spark-rapids/issues/11169")
 @pytest.mark.parametrize("replace_kind", [
     "write_to_create_or_replace", "write_to_replace", "replace_table_as_select",
     "create_or_replace_table_as_select"])
@@ -2873,7 +2874,10 @@ def test_delta_table_replace_ignores_dynamic_partition_overwrite(
         return spark.read.table(table_names[path.rsplit("/", 1)[1]])
 
     with_cpu_session(setup_tables, conf=_delta_confs)
-    assert_gpu_and_cpu_writes_are_equal_collect(replace, read_table, data_path, conf=confs)
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        replace, read_table, data_path, conf=confs,
+        expected_command="GpuAtomicReplaceTableAsSelectExec",
+        required_gpu_classes=[] if is_databricks_runtime() else None)
     rows = with_cpu_session(
         lambda spark: {tuple(r) for r in read_table(spark, data_path + "/GPU").collect()},
         conf=_delta_confs)
