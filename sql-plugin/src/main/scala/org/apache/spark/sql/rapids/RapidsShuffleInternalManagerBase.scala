@@ -1507,6 +1507,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       private var nextBatchSize: Option[Long] = None
       private val fetchedReservation = new AtomicLong()
 
+      // Lock ordering: acquire the BlockState monitor before the limiter monitor.
+      // Limiter methods must not call back into BlockState while holding their monitor.
       def reserveFetched(): Boolean = synchronized {
         if (closed.get()) {
           false
