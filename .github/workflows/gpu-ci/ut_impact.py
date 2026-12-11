@@ -246,7 +246,7 @@ def _parse_rapids_test_settings(source):
             continue
         if current is not None:
             if paren_depth > 0 or code_stripped.startswith("."):
-                if _FORBIDDEN_SETTINGS_KW.search(code_stripped):
+                if _FORBIDDEN_SETTINGS_KW.search(code_stripped) or ";" in code_stripped or "enableSuite" in code_stripped:
                     return None
                 entries[current].append(raw_line if paren_depth > 0 else raw_line.strip())
                 paren_depth += code_stripped.count("(") - code_stripped.count(")")
@@ -257,7 +257,7 @@ def _parse_rapids_test_settings(source):
         enable = re.match(r"^enableSuite\[([A-Z]\w*Suite)\](.*)$", code_stripped)
         if enable:
             name, rest = enable[1], enable[2]
-            if name in entries or _FORBIDDEN_SETTINGS_KW.search(rest):
+            if name in entries or _FORBIDDEN_SETTINGS_KW.search(rest) or ";" in rest or "enableSuite" in rest:
                 return None
             entries[name] = [raw_line.strip()]
             paren_depth = rest.count("(") - rest.count(")")
@@ -496,7 +496,7 @@ def affected_suites(root, base, merge, paths, bases, *, ut_rules=None, configure
                     return []
                 for name in changed_names:
                     refs = subprocess.run(
-                        ["git", "grep", "-q", "-I", "-F", "-w", "-e", name, base, merge, "--",
+                        ["git", "--no-replace-objects", "grep", "-q", "-I", "-F", "-w", "-e", name, base, merge, "--",
                          RAPIDS_SETTINGS_EXCLUDE,
                          f":(exclude)tests/src/test/*/scala/org/apache/spark/sql/rapids/suites/{name}.scala",
                          ":(exclude).github/workflows/gpu-ci/ut_impact.py",
@@ -543,7 +543,7 @@ def affected_suites(root, base, merge, paths, bases, *, ut_rules=None, configure
             if is_mixin:
                 excludes.append(RAPIDS_SETTINGS_EXCLUDE)
             refs = subprocess.run(
-                ["git", "grep", "-q", "-I", "-F", "-w", "-e", name, base, merge, "--", *excludes],
+                ["git", "--no-replace-objects", "grep", "-q", "-I", "-F", "-w", "-e", name, base, merge, "--", *excludes],
                 cwd=root,
             )
             if refs.returncode != 1:  # A reference or a failed lookup keeps full coverage.

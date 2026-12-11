@@ -145,8 +145,13 @@ jobs:
           SCALA: ${{ matrix.scala }}
         run: |
           versions=()
-          if jq -e --arg scala "$SCALA" '(.[$scala].additional // []) | length > 0' \
-              .github/actions/spark-archive-cache/releases.json >/dev/null; then
+          jq_status=0
+          jq -e --arg scala "$SCALA" '(.[$scala].additional // []) | length > 0' \
+              .github/actions/spark-archive-cache/releases.json >/dev/null || jq_status=$?
+          if (( jq_status > 1 )); then
+            exit "$jq_status"
+          fi
+          if (( jq_status == 0 )); then
             output=$(python3 -I .github/actions/spark-archive-cache/archive.py additional "$SCALA")
             if [[ -n "$output" ]]; then
               mapfile -t versions <<< "$output"

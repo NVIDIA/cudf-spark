@@ -1182,6 +1182,18 @@ def test_impact_zero():
             "unit_shims": [["2.13", "420"]],
         })
 
+        # 6c. Semicolon-chained enableSuite statements fail safe to full shim UT rather than dropping the second suite.
+        m_settings_semi = self.commit_from(seed, {
+            settings_420: make_settings(
+                "420",
+                '  enableSuite[RapidsFooSuite].exclude("a"); enableSuite[RapidsNewSuite]\n',
+                extra="  override def strictGpuValidation: Boolean = true\n",
+            ),
+        })
+        self.assertEqual(self.plan(seed, m_settings_semi), {
+            "unit": None, "integration": {}, "unit_shims": [["2.13", "420"]],
+        })
+
         # 7. RapidsTestSettings.scala strictGpuValidation edit -> full shim UT.
         m_settings_strict = self.commit_from(seed, {
             settings_420: make_settings(
