@@ -1,6 +1,6 @@
 ---
 name: check-shim-compatibility
-description: Review shim compatibility with a local agent by tracing source selection, callers, build profiles, and related PRs. Use when implementing or reviewing versioned shims, shared shim callers, Spark/Databricks profiles, or Shimpler source-selection changes.
+description: Review shim compatibility with a local agent by tracing source selection, callers, build profiles, merged target drift, and high-risk related PRs. Use when implementing or reviewing versioned shims, shared shim callers, Spark/Databricks profiles, or Shimpler source-selection changes.
 ---
 
 # Check shim compatibility
@@ -23,9 +23,10 @@ when reusing evidence from an older target.
 Review versioned implementations, shared callers, Spark/Databricks profiles,
 dependencies, and source-selection tools. For unrelated changes, follow the normal
 review workflow without a shim-specific acknowledgement. Reviewers without local
-git, CI, or build tools should review the visible diff and available sources,
-report concrete findings, and avoid routine tool-unavailability boilerplate. Do
-not infer a clean compatibility result or successful compilation from that review.
+git, CI, build tools, or GitHub API access should review the visible diff and
+available sources, report concrete findings, and avoid routine
+tool-unavailability boilerplate. Do not infer a clean compatibility result or
+successful compilation from that review.
 
 ## Trace source selection and callers
 
@@ -70,28 +71,72 @@ tools, inspect the affected existing profiles too. Check for missing providers,
 competing generated destinations, and API or dependency mismatches. Source
 selection alone does not establish API compatibility.
 
-## Inspect related PRs
+## Inspect target drift and high-risk open PRs
 
-Use the GitHub API or available read-only tools to inspect PRs targeting the
-same repository and branch:
+Separate merged target drift (mandatory, low-cost, local git) from concurrent
+open-PR scanning (best-effort early warning for high-risk changes only).
 
-- Open, non-Draft PRs from all authors, without an age cutoff; paginate the
-  results and exclude the current PR and any PR marked WIP in its title.
-- Merged changes between the target revision actually covered by applicable
-  successful validation and the current target. If that revision or profile
-  coverage is unknown, inspect from the PR/target common ancestor instead.
+### Merged target changes (required)
 
-Prioritize recent related merges without discarding older changes in that range.
-Read actual diffs to identify dependencies: a new caller may need another PR's
-provider, a new profile may need a shim variant, or two PRs may change the same
-API or selector. A shared Scala path alone is not a reason to flag every peer.
-Record relevant peer heads and explain each concrete interaction. An association
-alone is not a defect or a reason to delay the PR.
+Always check commits merged into the target branch between the target revision
+actually covered by applicable successful validation and the current fetched
+target SHA. If that revision or profile coverage is unknown, inspect from the
+PR/target common ancestor instead.
+
+List changed files first before reading patches (for example via
+`git diff --name-only <validated-base>..<target>`), and read diffs only for
+files intersecting the PR's shim surface: touched shim directories or families,
+modified shim APIs or callers, root `pom.xml`, `scala2.13/pom.xml`,
+`shim-deps/`, `scala2.13/shim-deps/`, `build/shimpler*`,
+`build/shim_source_task.py`, `build/get_buildvers.py`,
+`build/dyn_shim_detection.py`, or `src/main/` in affected modules when adding a
+profile or changing a shared shim API signature or selector. Prioritize recent
+related merges without discarding older changes in that range.
+
+### Concurrent open PRs (high-risk changes only, best-effort)
+
+Do not require routine reviewers to scan every open PR on the target branch.
+Open-PR screening is inherently best-effort early warning and cannot eliminate
+merge-time races between independently green PRs; authoritative protection
+against concurrent merge conflicts remains pre-merge CI against the current
+target (or Merge Queue).
+
+Run open-PR screening only when the PR makes a high-risk shim change — adding
+or modifying a Spark/Databricks build profile, editing POM shim inheritance or
+Shimpler source-selection rules, or changing/removing a shared shim API
+signature — primarily as an author/pre-merge check. When run, record the
+checked peer PR numbers and target SHA in the PR description or a comment so
+reviewers do not repeat the scan.
+
+When screening open PRs via the GitHub API or available read-only tools, triage
+in two stages so unrelated patches are never fetched:
+
+- **Stage 1 (metadata and changed-file paths only):** Paginate open, non-Draft
+  PRs from all authors targeting the same repository and branch (excluding the
+  current PR and WIP-titled PRs), fetching only PR number, title, head SHA, and
+  changed file paths — never patch bodies. Drop unrelated PRs (docs-only,
+  test-only, unrelated modules, operators, or file formats) and retain only
+  peers whose changed paths plausibly intersect the PR's shim surface defined
+  above.
+- **Stage 2 (overlapping diffs only):** Fetch diffs only for the small retained
+  set, focusing on overlapping files to check concrete dependencies (a new
+  profile needing a peer's shim variant, a new caller needing a peer's
+  provider, or two PRs modifying the same shim API or selector). A shared Scala
+  path alone is not a reason to flag every peer, and an association alone is
+  not a defect or a reason to delay the PR.
 
 For a suspected interaction, review both diffs against the current target to
-distinguish a new compatibility issue from defects already present in either PR.
-Leave merge-conflict checks to the existing CI pipeline. State which candidates
-remain uninspected if time or access limits the review.
+distinguish a new compatibility issue from defects already present in either
+PR. Leave merge-conflict checks to the existing CI pipeline.
+
+Agents with subagent support may delegate Stage 1 path filtering and Stage 2
+candidate screening to a lighter subagent while verifying concrete interactions
+in the main agent. During review, reviewers do not need to scan unrelated open
+PRs; for high-risk changes, they may rely on the author's recorded check or
+inspect only newly changed peers touching the overlapping surface. Reviewers
+without GitHub API access, including cloud reviewers, skip external PR queries
+and review the visible PR diff and repository sources. State which high-risk
+candidates remain uninspected if time or access limits the check.
 
 ## Validate and report
 
@@ -121,9 +166,10 @@ For selector or Shimpler tool changes, also run:
 python3 -m unittest discover -s build/tests -p 'test_shimpler*.py'
 ```
 
-Report the reviewed head/target and relevant peer SHAs, concrete findings with
-file/symbol/profile evidence, required dependency order, observed validation,
-and remaining gaps. Keep existing target defects separate from new regressions.
+Report the reviewed head/target SHAs and any relevant merged-target commits or
+peer PR SHAs inspected, concrete findings with file/symbol/profile evidence,
+required dependency order, observed validation, and remaining gaps. Keep
+existing target defects separate from new regressions.
 Report specific compatibility evidence gaps that affect the result; do not add
 generic tool-availability notices or claim unverified compilation. Refresh
 affected evidence when relevant revisions or the build matrix change before
