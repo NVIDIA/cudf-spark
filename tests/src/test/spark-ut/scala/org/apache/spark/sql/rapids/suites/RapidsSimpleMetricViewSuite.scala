@@ -15,15 +15,19 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["420"],"carryForward":"none"}
+{"minSpark":"420","ossOnly":true}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.SimpleMetricViewSuite
-import org.apache.spark.sql.rapids.utils.{RapidsQueryTestUtil, RapidsSQLTestsTrait}
+import org.apache.spark.sql.rapids.utils.{RapidsQueryTestUtil, RapidsSQLTestsTrait,
+  RapidsSuiteConfig}
 
 class RapidsSimpleMetricViewSuite extends SimpleMetricViewSuite with RapidsSQLTestsTrait {
+  override protected def suiteConfig: RapidsSuiteConfig =
+    RapidsSuiteConfig(strictGpuValidation = true)
+
   override protected def checkAnswer(df: => DataFrame, expectedAnswer: DataFrame): Unit = {
     val actual = df
     if (actual.columns.toSeq == Seq("region", "measure(total_revenue)")) {

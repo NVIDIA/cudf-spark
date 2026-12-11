@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
+{"minSpark":"330","ossOnly":true}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 

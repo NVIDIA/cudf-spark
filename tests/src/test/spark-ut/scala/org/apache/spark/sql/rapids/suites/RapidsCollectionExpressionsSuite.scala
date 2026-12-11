@@ -15,16 +15,15 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["330"],"carryForward":"none"}
+{"minSpark":"330","ossOnly":true}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import scala.util.Random
-
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{ArrayIntersect, CollectionExpressionsSuite,
-  Literal, MapFromEntries, Shuffle}
-import org.apache.spark.sql.rapids.utils.RapidsTestsTrait
+  Literal, MapFromEntries}
+import org.apache.spark.sql.rapids.utils.{RapidsSuiteConfig, RapidsTestsTrait,
+  SparkVersionRange}
 import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DoubleType,
   FloatType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
 
@@ -53,10 +52,39 @@ import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType,
  */
 class RapidsCollectionExpressionsSuite
   extends CollectionExpressionsSuite
-  with RapidsTestsTrait {
-  // All 48 tests from CollectionExpressionsSuite will be inherited and run on GPU
+  with RapidsTestsTrait
+  with RapidsCollectionExpressionsVersionCases {
+  // All tests from CollectionExpressionsSuite will be inherited and run on GPU
   // The checkEvaluation method is overridden in RapidsTestsTrait to execute on GPU
   // GPU-specific expression configuration is handled by RapidsTestsTrait
+
+  override protected def suiteConfig: RapidsSuiteConfig = RapidsSuiteConfig(
+    strictGpuValidation = false,
+    exclusions = Seq(
+      RapidsSuiteConfig.exclude("Array Intersect",
+        RapidsSuiteConfig.ADJUST_UT(
+          "Replaced by testRapids version that doesn't check the order of the elements in " +
+            "the result array. See https://github.com/NVIDIA/spark-rapids/issues/13696 " +
+            "for more details.")),
+      RapidsSuiteConfig.exclude("Shuffle",
+        RapidsSuiteConfig.ADJUST_UT(
+          "Replaced by testRapids version that adjusts the expected results to match the " +
+            "running by --master local[2].")),
+      RapidsSuiteConfig.exclude("elementAt",
+        RapidsSuiteConfig.KNOWN_ISSUE(
+          "https://github.com/NVIDIA/cudf-spark/issues/16903 - " +
+            "Spark 3.4+ ElementAt.defaultValueOutOfBound is ignored by GpuElementAt."),
+        versions = SparkVersionRange.since(3, 4, 0) && SparkVersionRange.before(4, 0, 0)),
+      RapidsSuiteConfig.excludeByPrefix("elementAt - ",
+        RapidsSuiteConfig.KNOWN_ISSUE(
+          "https://github.com/NVIDIA/cudf-spark/issues/17402 - " +
+            "GpuElementAt returns last value instead of first for maps with duplicate keys."),
+        versions = SparkVersionRange.since(4, 0, 0)),
+      RapidsSuiteConfig.exclude("defaultValueOutOfBound",
+        RapidsSuiteConfig.KNOWN_ISSUE(
+          "https://github.com/NVIDIA/cudf-spark/issues/16903 - " +
+            "Spark 4.x split-out defaultValueOutOfBound test hits the same GpuElementAt bug."),
+        versions = SparkVersionRange.since(4, 0, 0))))
 
   // GPU-specific test for "Array Intersect"
   // Original test: CollectionExpressionsSuite.scala lines 2168-2278
@@ -179,76 +207,6 @@ class RapidsCollectionExpressionsSuite
     assert(ArrayIntersect(a04, a05).dataType.asInstanceOf[ArrayType].containsNull)
     assert(ArrayIntersect(a20, a21).dataType.asInstanceOf[ArrayType].containsNull === false)
     assert(ArrayIntersect(a23, a24).dataType.asInstanceOf[ArrayType].containsNull)
-  }
-
-  // GPU-specific test for "Shuffle"
-  // Original test: CollectionExpressionsSuite.scala lines 1973-2038
-  // Adjust the expected results to match the running by --master local[2].
-  testRapids("Shuffle") {
-    // Primitive-type elements
-    val ai0 = Literal.create(Seq(1, 2, 3, 4, 5), ArrayType(IntegerType, containsNull = false))
-    val ai1 = Literal.create(Seq(1, 2, 3), ArrayType(IntegerType, containsNull = false))
-    val ai2 = Literal.create(Seq(null, 1, null, 3), ArrayType(IntegerType, containsNull = true))
-    val ai3 = Literal.create(Seq(2, null, 4, null), ArrayType(IntegerType, containsNull = true))
-    val ai4 = Literal.create(Seq(null, null, null), ArrayType(IntegerType, containsNull = true))
-    val ai5 = Literal.create(Seq(1), ArrayType(IntegerType, containsNull = false))
-    val ai6 = Literal.create(Seq.empty, ArrayType(IntegerType, containsNull = false))
-    val ai7 = Literal.create(null, ArrayType(IntegerType, containsNull = true))
-
-    checkEvaluation(Shuffle(ai0, Some(0)), Seq(2, 1, 5, 4, 3))
-    checkEvaluation(Shuffle(ai1, Some(0)), Seq(2, 1, 3))
-    checkEvaluation(Shuffle(ai2, Some(0)), Seq(1, null, null, 3))
-    checkEvaluation(Shuffle(ai3, Some(0)), Seq(null, 2, 4, null))
-    checkEvaluation(Shuffle(ai4, Some(0)), Seq(null, null, null))
-    checkEvaluation(Shuffle(ai5, Some(0)), Seq(1))
-    checkEvaluation(Shuffle(ai6, Some(0)), Seq.empty)
-    checkEvaluation(Shuffle(ai7, Some(0)), null)
-
-    // Non-primitive-type elements
-    val as0 = Literal.create(Seq("a", "b", "c", "d"), ArrayType(StringType, containsNull = false))
-    val as1 = Literal.create(Seq("a", "b", "c"), ArrayType(StringType, containsNull = false))
-    val as2 = Literal.create(Seq(null, "a", null, "c"), ArrayType(StringType, containsNull = true))
-    val as3 = Literal.create(Seq("b", null, "d", null), ArrayType(StringType, containsNull = true))
-    val as4 = Literal.create(Seq(null, null, null), ArrayType(StringType, containsNull = true))
-    val as5 = Literal.create(Seq("a"), ArrayType(StringType, containsNull = false))
-    val as6 = Literal.create(Seq.empty, ArrayType(StringType, containsNull = false))
-    val as7 = Literal.create(null, ArrayType(StringType, containsNull = true))
-    val aa = Literal.create(
-      Seq(Seq("a", "b"), Seq("c", "d"), Seq("e")),
-      ArrayType(ArrayType(StringType)))
-
-    checkEvaluation(Shuffle(as0, Some(0)), Seq("b", "a", "c", "d"))
-    checkEvaluation(Shuffle(as1, Some(0)), Seq("b", "a", "c"))
-    checkEvaluation(Shuffle(as2, Some(0)), Seq("a", null, null, "c"))
-    checkEvaluation(Shuffle(as3, Some(0)), Seq(null, "b", "d", null))
-    checkEvaluation(Shuffle(as4, Some(0)), Seq(null, null, null))
-    checkEvaluation(Shuffle(as5, Some(0)), Seq("a"))
-    checkEvaluation(Shuffle(as6, Some(0)), Seq.empty)
-    checkEvaluation(Shuffle(as7, Some(0)), null)
-    checkEvaluation(Shuffle(aa, Some(0)), Seq(Seq("c", "d"), Seq("a", "b"), Seq("e")))
-
-    val r = new Random(1234)
-    val seed1 = Some(r.nextLong())
-    assert(evaluateWithoutCodegen(Shuffle(ai0, seed1)) ===
-      evaluateWithoutCodegen(Shuffle(ai0, seed1)))
-    assert(evaluateWithMutableProjection(Shuffle(ai0, seed1)) ===
-      evaluateWithMutableProjection(Shuffle(ai0, seed1)))
-    assert(evaluateWithUnsafeProjection(Shuffle(ai0, seed1)) ===
-      evaluateWithUnsafeProjection(Shuffle(ai0, seed1)))
-
-    val seed2 = Some(r.nextLong())
-    assert(evaluateWithoutCodegen(Shuffle(ai0, seed1)) !==
-      evaluateWithoutCodegen(Shuffle(ai0, seed2)))
-    assert(evaluateWithMutableProjection(Shuffle(ai0, seed1)) !==
-      evaluateWithMutableProjection(Shuffle(ai0, seed2)))
-    assert(evaluateWithUnsafeProjection(Shuffle(ai0, seed1)) !==
-      evaluateWithUnsafeProjection(Shuffle(ai0, seed2)))
-
-    val shuffle = Shuffle(ai0, seed1)
-    assert(shuffle.fastEquals(shuffle))
-    assert(!shuffle.fastEquals(Shuffle(ai0, seed1)))
-    assert(!shuffle.fastEquals(shuffle.freshCopy()))
-    assert(!shuffle.fastEquals(Shuffle(ai0, seed2)))
   }
 
   // Verify GPU matches CPU for the mixed edge case:

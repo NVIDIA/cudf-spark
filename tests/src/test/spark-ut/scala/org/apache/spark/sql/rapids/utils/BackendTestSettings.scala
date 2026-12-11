@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
+{"minSpark":"330","ossOnly":true}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
@@ -114,7 +114,7 @@ abstract class BackendTestSettings {
       this
     }
 
-    def exclude(testNames: String, reason: ExcludeReason, condition: Boolean = true): 
+    def exclude(testNames: String, reason: ExcludeReason, condition: Boolean = true):
         SuiteSettings = {
       if (condition) {
         exclusion.add(Exclude(testNames))
@@ -256,16 +256,37 @@ abstract class BackendTestSettings {
 }
 
 object BackendTestSettings {
-  val instance: BackendTestSettings = {
-    Class
-      .forName("org.apache.spark.sql.rapids.utils.RapidsTestSettings")
-      .getDeclaredConstructor()
-      .newInstance()
-      .asInstanceOf[BackendTestSettings]
+  /**
+   * The version-specific `RapidsTestSettings` registry when it is compiled for
+   * this build target, or `None` on build targets that have no registry (for
+   * example Spark 3.4, where suites opt into `RapidsSuiteConfig` instead).
+   */
+  val instanceOption: Option[BackendTestSettings] = {
+    try {
+      Some(Class
+        .forName("org.apache.spark.sql.rapids.utils.RapidsTestSettings")
+        .getDeclaredConstructor()
+        .newInstance()
+        .asInstanceOf[BackendTestSettings])
+    } catch {
+      case _: ClassNotFoundException => None
+      case _: NoSuchMethodException => None
+      case _: InstantiationException => None
+      case _: IllegalAccessException => None
+    }
   }
 
+  lazy val instance: BackendTestSettings = instanceOption.getOrElse(
+    throw new IllegalStateException(
+      "No RapidsTestSettings registry is available for this Spark version"))
+
+  def strictGpuValidation: Boolean = instanceOption.exists(_.strictGpuValidation)
+
   def shouldRun(suiteName: String, testName: String): Boolean = {
-    val v = instance.shouldRun(suiteName, testName: String)
+    val v = instanceOption match {
+      case Some(settings) => settings.shouldRun(suiteName, testName)
+      case None => false
+    }
 
     if (!v) {
       TestStats.addIgnoreCaseName(testName)

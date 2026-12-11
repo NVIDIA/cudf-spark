@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["420"],"carryForward":"none"}
+{"minSpark":"330","ossOnly":true}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
@@ -25,9 +25,12 @@ import org.scalatest.Tag
 
 import org.apache.spark.sql.DataFrameTungstenSuite
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
-import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
+import org.apache.spark.sql.rapids.utils.{RapidsSQLTestsTrait, RapidsSuiteConfig}
 
 class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQLTestsTrait {
+  override protected def suiteConfig: RapidsSuiteConfig =
+    RapidsSuiteConfig(strictGpuValidation = true)
+
   override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit
       pos: Position): Unit = {
     super.test(testName, testTags: _*) {

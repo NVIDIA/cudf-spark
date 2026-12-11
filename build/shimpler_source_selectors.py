@@ -33,6 +33,11 @@ except NameError:
 
 SourceSelector = namedtuple('SourceSelector', 'kind targets')
 
+RANGE_SELECTOR_KEYS = frozenset(('minSpark', 'maxSpark', 'ossOnly'))
+RANGE_FORBIDDEN_KEYS = frozenset(('spark', 'carryForward', 'includeDescendantShims'))
+SPARK_BOUND_PATTERN = re.compile(r'^[0-9]{3}$')
+VENDOR_TARGET_PATTERN = re.compile(r'^[0-9]{3}(?:db|cdh|emr)')
+
 
 def spark_minor(target):
     """Return the major/minor encoded by the repository's Spark buildver."""
@@ -40,6 +45,59 @@ def spark_minor(target):
     if match is None:
         raise ValueError('sameMinor requires a three-digit Spark build target: %s' % target)
     return match.group(1), match.group(2)
+
+
+def spark_numeric_version(target):
+    """Return the (major, minor, patch) tuple encoded by a target's leading digits."""
+    match = re.match(r'^([0-9])([0-9])([0-9])', target)
+    if match is None:
+        raise ValueError('Spark target must start with three digits: %s' % target)
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def is_oss_target(target):
+    """Return True for Apache Spark targets, excluding Databricks/CDH/EMR builds."""
+    return not VENDOR_TARGET_PATTERN.match(target)
+
+
+def range_matches(selector, target):
+    """Return True when a range selector covers the given build target."""
+    min_spark, max_spark, oss_only = selector.targets
+    if oss_only and not is_oss_target(target):
+        return False
+    version = spark_numeric_version(target)
+    if min_spark is not None and version < spark_numeric_version(min_spark):
+        return False
+    if max_spark is not None and version > spark_numeric_version(max_spark):
+        return False
+    return True
+
+
+def _parse_range_selector(entry):
+    """Parse a minSpark/maxSpark/ossOnly selector object into a range selector."""
+    forbidden = sorted(RANGE_FORBIDDEN_KEYS.intersection(entry))
+    if forbidden:
+        raise ValueError('Range shim selector cannot combine with fields: %s' %
+                         ', '.join(forbidden))
+    unknown_keys = set(entry) - RANGE_SELECTOR_KEYS
+    if unknown_keys:
+        raise ValueError('Unknown shim selector fields: %s' %
+                         ', '.join(sorted(unknown_keys)))
+    min_spark = entry.get('minSpark')
+    max_spark = entry.get('maxSpark')
+    oss_only = entry.get('ossOnly', False)
+    for key, bound in (('minSpark', min_spark), ('maxSpark', max_spark)):
+        if key in entry and (not isinstance(bound, string_types) or
+                             not SPARK_BOUND_PATTERN.match(bound)):
+            raise ValueError('Range shim selector %s must be a three-digit '
+                             'Spark target: %s' % (key, bound))
+    if (min_spark is not None and max_spark is not None and
+            spark_numeric_version(min_spark) > spark_numeric_version(max_spark)):
+        raise ValueError('Range shim selector minSpark %s exceeds maxSpark %s' %
+                         (min_spark, max_spark))
+    if not isinstance(oss_only, bool):
+        raise ValueError('Range shim selector ossOnly must be a boolean')
+    return SourceSelector('range', (min_spark, max_spark, oss_only))
 
 
 def parse_selector_line(line, graph, allowed_external_targets=()):
@@ -50,7 +108,11 @@ def parse_selector_line(line, graph, allowed_external_targets=()):
     inheritance selectors must name a known graph target.
     """
     entry = json.loads(line)
-    if not isinstance(entry, dict) or 'spark' not in entry:
+    if not isinstance(entry, dict):
+        raise ValueError('Shim selector must contain a spark field')
+    if 'minSpark' in entry or 'maxSpark' in entry:
+        return _parse_range_selector(entry)
+    if 'spark' not in entry:
         raise ValueError('Shim selector must contain a spark field')
 
     spark = entry['spark']
@@ -111,6 +173,8 @@ def selector_membership(graph, selector):
     """Expand a selector to its active build targets."""
     if selector.kind == 'exact':
         return set(selector.targets)
+    if selector.kind == 'range':
+        return set(target for target in graph if range_matches(selector, target))
     descendants = inherited_membership(graph, selector.targets)
     if selector.kind == 'descendants':
         return descendants

@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
+{"minSpark":"330","ossOnly":true}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
@@ -431,6 +431,9 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
 
   def shouldNotFallback(): Unit = {
     TestStats.offloadRapids = false
+    if (effectiveStrictGpuValidation) {
+      fail(s"Expression evaluation fell back to CPU in ${getClass.getSimpleName}")
+    }
   }
 
   def canConvertToDataFrame(inputRow: InternalRow): Boolean = {

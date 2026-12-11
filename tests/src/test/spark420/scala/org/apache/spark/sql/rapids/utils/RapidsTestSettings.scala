@@ -24,8 +24,6 @@ import org.apache.spark.sql.rapids.suites._
 class RapidsTestSettings extends BackendTestSettings {
   override def strictGpuValidation: Boolean = true
 
-  enableSuite[RapidsConditionalExpressionSuite]
-  enableSuite[RapidsDataFrameTungstenSuite]
   enableSuite[RapidsDatasetUnpivotSuite]
   enableSuite[RapidsSubqueryHintPropagationSuite]
   enableSuite[RapidsOptimizeExpandQuerySuite]
@@ -34,6 +32,5 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsLateralColumnAliasSuite]
   enableSuite[RapidsParametersSuite]
   enableSuite[RapidsSQLFunctionSuite]
-  enableSuite[RapidsSimpleMetricViewSuite]
   enableSuite[RapidsStringLiteralCoalescingSuite]
 }

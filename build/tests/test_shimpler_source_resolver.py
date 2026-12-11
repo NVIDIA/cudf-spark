@@ -453,6 +453,106 @@ class SourceResolverTest(unittest.TestCase):
                      Path(logical).name in suite_names}
             self.assertEqual(found, suite_names, target)
 
+    def range_line(self, min_spark=None, max_spark=None, oss_only=False):
+        entry = {}
+        if min_spark is not None:
+            entry['minSpark'] = min_spark
+        if max_spark is not None:
+            entry['maxSpark'] = max_spark
+        entry['ossOnly'] = oss_only
+        return json.dumps(entry, separators=(',', ':'))
+
+    def test_spark_ut_owner_scans_test_scope_only(self):
+        shared = self.source('-ut', 'Shared.scala',
+                             [self.range_line('330', oss_only=True)], scope='test')
+        self.source('-ut', 'Ignored.scala',
+                    [self.range_line('330', oss_only=True)], scope='main')
+        variants, unannotated = self.scan()
+        self.assertEqual([variant.physical_path for variant in variants], [shared])
+        self.assertEqual(unannotated, [])
+        self.assertEqual(discover_shim_modules(self.temp.name), [str(self.module)])
+
+    def test_spark_ut_range_resolves_and_excludes_dbr_targets(self):
+        graph = {'330': None, '340': '330', '350': None, '420': None,
+                 '421': '420', '400db173': None, '410db183': '400db173'}
+        shared = self.source('-ut', 'Shared.scala',
+                             [self.range_line('330', oss_only=True)], scope='test')
+        variants, _ = scan_module_sources(str(self.module), graph)
+        logical = 'src/test/scala/pkg/Shared.scala'
+        for target in ('330', '340', '350', '420', '421'):
+            self.assertEqual(
+                resolve_sources(graph, variants, target)[logical].physical_path, shared)
+        for target in ('400db173', '410db183'):
+            self.assertNotIn(logical, resolve_sources(graph, variants, target))
+
+    def test_range_without_oss_only_includes_dbr_targets(self):
+        graph = {'420': None, '421': '420', '400db173': None}
+        shared = self.source('-ut', 'Shared.scala',
+                             [self.range_line('400', oss_only=False)], scope='test')
+        variants, _ = scan_module_sources(str(self.module), graph)
+        logical = 'src/test/scala/pkg/Shared.scala'
+        for target in ('420', '421', '400db173'):
+            self.assertEqual(
+                resolve_sources(graph, variants, target)[logical].physical_path, shared)
+
+    def test_range_bounds_respected(self):
+        graph = {'330': None, '340': '330', '350': '340', '360': '350'}
+        shared = self.source('-ut', 'Shared.scala',
+                             [self.range_line('340', '350', oss_only=True)],
+                             scope='test')
+        variants, _ = scan_module_sources(str(self.module), graph)
+        logical = 'src/test/scala/pkg/Shared.scala'
+        self.assertNotIn(logical, resolve_sources(graph, variants, '330'))
+        for target in ('340', '350'):
+            self.assertEqual(
+                resolve_sources(graph, variants, target)[logical].physical_path, shared)
+        self.assertNotIn(logical, resolve_sources(graph, variants, '360'))
+
+    def test_range_precedence_exact_then_newer_min_spark(self):
+        graph = {'330': None, '340': '330', '350': '340', '360': '350'}
+        wide = self.source('-ut', 'Example.scala',
+                           [self.range_line('330', oss_only=True)], scope='test')
+        narrow = self.source('340', 'Example.scala',
+                             [self.range_line('340', oss_only=True)], scope='test')
+        exact = self.source('350', 'Example.scala',
+                            [selector(False, '350')], scope='test')
+        variants, _ = scan_module_sources(str(self.module), graph)
+        logical = 'src/test/scala/pkg/Example.scala'
+        self.assertEqual(resolve_sources(graph, variants, '330')[logical].physical_path,
+                         wide)
+        for target in ('340', '350', '360'):
+            # A newer minSpark beats an older one; an exact selector beats both.
+            self.assertEqual(
+                resolve_sources(graph, variants, target)[logical].physical_path,
+                narrow if target != '350' else exact)
+
+    def test_equal_range_distance_is_ambiguous(self):
+        graph = {'330': None, '340': '330'}
+        self.source('330', 'Example.scala',
+                    [self.range_line('330', oss_only=True)], scope='test')
+        self.source('-ut', 'Example.scala',
+                    [self.range_line('330', oss_only=True)], scope='test')
+        variants, _ = scan_module_sources(str(self.module), graph)
+        with self.assertRaisesRegex(ValueError, 'Ambiguous shim sources'):
+            resolve_sources(graph, variants, '340')
+
+    def test_range_survives_dropped_graph_targets(self):
+        dropped = {'340': None, '350': '340', '420': None, '421': '420'}
+        shared = self.source('-ut', 'Shared.scala',
+                             [self.range_line('330', oss_only=True)], scope='test')
+        variants, _ = scan_module_sources(str(self.module), dropped)
+        logical = 'src/test/scala/pkg/Shared.scala'
+        for target in ('340', '350', '420', '421'):
+            self.assertEqual(
+                resolve_sources(dropped, variants, target)[logical].physical_path,
+                shared)
+
+    def test_range_selector_rejected_in_main_scope(self):
+        self.source('330', 'MainRange.scala',
+                    [self.range_line('330', oss_only=True)])
+        with self.assertRaisesRegex(ValueError, 'only allowed under src/test/'):
+            self.scan()
+
     def test_failed_generation_cannot_leave_a_valid_cache_marker(self):
         def local_tag(node):
             return node.tag.rsplit('}', 1)[-1]

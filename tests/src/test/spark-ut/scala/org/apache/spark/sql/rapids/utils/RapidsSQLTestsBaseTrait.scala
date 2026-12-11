@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
+{"minSpark":"330","ossOnly":true}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
@@ -64,6 +64,15 @@ trait RapidsSQLTestsBaseTrait extends SharedSparkSession with RapidsTestsBaseTra
     test(RAPIDS_TEST + testName, testTag: _*)(testFun)
   }
 
+  protected def testRapids(
+      testName: String,
+      versions: SparkVersionCondition,
+      testTag: Tag*)(testFun: => Any)(implicit pos: Position): Unit = {
+    if (versions.matchesCurrent) {
+      test(RAPIDS_TEST + testName, testTag: _*)(testFun)
+    }
+  }
+
   override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit
       pos: Position): Unit = {
     if (shouldRun(testName)) {
@@ -74,7 +83,8 @@ trait RapidsSQLTestsBaseTrait extends SharedSparkSession with RapidsTestsBaseTra
   }
 
   override def sparkConf: SparkConf = {
-    RapidsSQLTestsBaseTrait.nativeSparkConf(super.sparkConf, warehouse)
+    RapidsSQLTestsBaseTrait.nativeSparkConf(super.sparkConf, warehouse,
+      effectiveStrictGpuValidation)
   }
 
   /**
@@ -158,7 +168,10 @@ object RapidsSQLTestsBaseTrait extends Logging {
     }
   }
 
-  def nativeSparkConf(origin: SparkConf, warehouse: String): SparkConf = {
+  def nativeSparkConf(
+      origin: SparkConf,
+      warehouse: String,
+      strictGpuValidation: Boolean = BackendTestSettings.strictGpuValidation): SparkConf = {
     // Add Locale setting
     Locale.setDefault(Locale.US)
     // Spark use "America/Los_Angeles" as default timezone in tests
@@ -173,8 +186,7 @@ object RapidsSQLTestsBaseTrait extends Logging {
       .set("spark.sql.cache.serializer", "com.nvidia.spark.ParquetCachedBatchSerializer")
       .set("spark.rapids.sql.explain", "ALL")
       // Apply the target registry's validation policy to inherited tests and direct actions.
-      .set("spark.rapids.sql.test.enabled",
-        BackendTestSettings.instance.strictGpuValidation.toString)
+      .set("spark.rapids.sql.test.enabled", strictGpuValidation.toString)
       .set("spark.rapids.sql.test.allowedNonGpu", Seq(
         // Dataset input/output serialization is a CPU boundary.
         "SerializeFromObjectExec", "DeserializeToObjectExec", "ExternalRDDScanExec",
