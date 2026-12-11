@@ -768,10 +768,6 @@ class SpillableHostBufferHandle private (
 
   override val approxSizeInBytes: Long = sizeInBytes
 
-  // Only an executor's host copy of a broadcast takes this priority
-  private def isBroadcastCopy: Boolean =
-    taskPriority == SpillPriorities.BROADCAST_HOST_COPY_PRIORITY
-
   private[spill] override def spillable: Boolean = synchronized {
     if (super.spillable) {
       host.getOrElse {
@@ -815,13 +811,7 @@ class SpillableHostBufferHandle private (
       com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
       try {
         closeOnExcept(HostMemoryBuffer.allocate(sizeInBytes)) { hmb =>
-          if (isBroadcastCopy) {
-            // In a task, only a GPU build reads a broadcast copy back. hostBatch reads one on
-            // driver threads, where GpuTaskMetrics.get returns metrics that no task reports.
-            GpuTaskMetrics.get.broadcastBuildReadTime(diskHandle.materializeToHostMemoryBuffer(hmb))
-          } else {
-            diskHandle.materializeToHostMemoryBuffer(hmb)
-          }
+          diskHandle.materializeToHostMemoryBuffer(hmb)
           hmb
         }
       } finally {
@@ -922,9 +912,6 @@ class SpillableHostBufferHandle private (
               }
             }
             releaseHostResource()
-            if (isBroadcastCopy) {
-              GpuTaskMetrics.get.recordBroadcastSpillToDisk(actualBytes)
-            }
             actualBytes // return actual bytes spilled for metrics
           }
         }
