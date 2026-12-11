@@ -931,7 +931,7 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
   private[this] val (codecConfigs, maxDecompressBatchMemory) = {
     val sqlConf = child.conf
     (TableCompressionCodec.makeCodecConfig(sqlConf),
-     RapidsConf.SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY.get(sqlConf))
+     RapidsConf.getShuffleCompressionMaxBatchMemory(sqlConf))
   }
 
   protected override val outputBatchesLevel: MetricsLevel = MODERATE_LEVEL

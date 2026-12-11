@@ -40,8 +40,8 @@ trait GpuPartitioning extends Partitioning with Serializable {
     maxCpuBatchSize, maxCompressionBatchSize, _useGPUShuffle,
         _useKudoGPUSlicing, _useMultiThreadedShuffle) = {
     val sqlConf = SQLConf.get
-    (RapidsConf.SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE.get(sqlConf),
-      RapidsConf.SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY.get(sqlConf),
+    (RapidsConf.getShufflePartitioningMaxCpuBatchSize(sqlConf),
+      RapidsConf.getShuffleCompressionMaxBatchMemory(sqlConf),
       GpuShuffleEnv.useGPUShuffle(sqlConf),
       RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf),
       GpuShuffleEnv.useMultiThreadedShuffle(sqlConf))

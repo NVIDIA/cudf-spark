@@ -83,41 +83,43 @@ class RapidsConfSuite extends AnyFunSuite {
     assertResult(ConfVersionInfo.UNKNOWN_VERSION)(entry.versionInfo.sinceVersion)
   }
 
-  test("RapidsConf.get on SparkConf resolves defaults, legacy aliases, and canonical precedence") {
+  test("RapidsConf SparkConf getters resolve defaults, legacy aliases, and canonical precedence") {
     val sparkConf = new SparkConf(false)
     assertResult(RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE.defaultValue) {
-      RapidsConf.get(sparkConf, RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE)
+      RapidsConf.getPartialFileBufferInitialSize(sparkConf)
+    }
+    assertResult(RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE.defaultValue) {
+      RapidsConf.getPartialFileBufferMaxSize(sparkConf)
+    }
+    assertResult(RapidsConf.PARTIAL_FILE_BUFFER_MEMORY_THRESHOLD.defaultValue) {
+      RapidsConf.getPartialFileBufferMemoryThreshold(sparkConf)
     }
     assertResult(None) {
-      RapidsConf.get(sparkConf, RapidsConf.TEST_IO_ENCRYPTION)
+      RapidsConf.getTestIoEncryption(sparkConf)
     }
 
     sparkConf.set(RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE.legacyKey, "2m")
+    sparkConf.set(RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE.legacyKey, "16m")
+    sparkConf.set(RapidsConf.PARTIAL_FILE_BUFFER_MEMORY_THRESHOLD.legacyKey, "0.4")
     sparkConf.set(RapidsConf.TEST_IO_ENCRYPTION.legacyKey, "true")
-    assertResult(2L * 1024 * 1024) {
-      RapidsConf.get(sparkConf, RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE)
-    }
-    assertResult(Some(true)) {
-      RapidsConf.get(sparkConf, RapidsConf.TEST_IO_ENCRYPTION)
-    }
+    assertResult(2L * 1024 * 1024)(RapidsConf.getPartialFileBufferInitialSize(sparkConf))
+    assertResult(16L * 1024 * 1024)(RapidsConf.getPartialFileBufferMaxSize(sparkConf))
+    assertResult(0.4)(RapidsConf.getPartialFileBufferMemoryThreshold(sparkConf))
+    assertResult(Some(true))(RapidsConf.getTestIoEncryption(sparkConf))
 
     sparkConf.set(RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE.key, "4m")
     sparkConf.set(RapidsConf.TEST_IO_ENCRYPTION.key, "false")
-    assertResult(4L * 1024 * 1024) {
-      RapidsConf.get(sparkConf, RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE)
-    }
-    assertResult(Some(false)) {
-      RapidsConf.get(sparkConf, RapidsConf.TEST_IO_ENCRYPTION)
-    }
+    assertResult(4L * 1024 * 1024)(RapidsConf.getPartialFileBufferInitialSize(sparkConf))
+    assertResult(Some(false))(RapidsConf.getTestIoEncryption(sparkConf))
 
     // Invalid canonical value takes precedence over a valid legacy alias (never falls back).
     sparkConf.set(RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE.key, "not-a-size")
     assertThrows[IllegalArgumentException] {
-      RapidsConf.get(sparkConf, RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE)
+      RapidsConf.getPartialFileBufferInitialSize(sparkConf)
     }
     sparkConf.set(RapidsConf.TEST_IO_ENCRYPTION.key, "not-a-bool")
     assertThrows[IllegalArgumentException] {
-      RapidsConf.get(sparkConf, RapidsConf.TEST_IO_ENCRYPTION)
+      RapidsConf.getTestIoEncryption(sparkConf)
     }
   }
 
@@ -129,11 +131,32 @@ class RapidsConfSuite extends AnyFunSuite {
         TableCompressionCodec.makeCodecConfig(sqlConf)
       }
       assertResult(rc.isSqlExecuteOnGPU)(RapidsConf.isSqlExecuteOnGPU(sqlConf))
+      assertResult(rc.isTestEnabled)(RapidsConf.isTestEnabled(sqlConf))
+      assertResult(rc.isUdfCompilerEnabled)(RapidsConf.isUdfCompilerEnabled(sqlConf))
+      assertResult(rc.isAcceleratedColumnarToRowEnabled) {
+        RapidsConf.isAcceleratedColumnarToRowEnabled(sqlConf)
+      }
+      assertResult(rc.isR2cRetryEnabled)(RapidsConf.isR2cRetryEnabled(sqlConf))
+      assertResult(rc.shuffleManagerEnabled)(RapidsConf.isShuffleManagerEnabled(sqlConf))
       assertResult(RapidsConf.RapidsShuffleManagerMode.withName(rc.shuffleManagerMode)) {
-        RapidsConf.shuffleManagerMode(sqlConf)
+        RapidsConf.getShuffleManagerMode(sqlConf)
       }
       assertResult(rc.shuffleKudoGpuSerializerEnabled) {
         RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf)
+      }
+      assertResult(rc.gpuTargetBatchSizeBytes)(RapidsConf.getGpuTargetBatchSizeBytes(sqlConf))
+      assertResult(rc.shuffleCompressionMaxBatchMemory) {
+        RapidsConf.getShuffleCompressionMaxBatchMemory(sqlConf)
+      }
+      assertResult(rc.shuffleParitioningMaxCpuBatchSize) {
+        RapidsConf.getShufflePartitioningMaxCpuBatchSize(sqlConf)
+      }
+      assertResult(rc.useArrowCopyOptimization)(RapidsConf.getUseArrowCopyOptimization(sqlConf))
+      assertResult(rc.hostColumnarToGpuReleaseSemaphore) {
+        RapidsConf.getHostColumnarToGpuReleaseSemaphore(sqlConf)
+      }
+      assertResult(rc.deltaDvWriteMaxFilesInFlightPerTask) {
+        RapidsConf.getDeltaDvWriteMaxFilesInFlightPerTask(sqlConf)
       }
     }
 
@@ -141,23 +164,38 @@ class RapidsConfSuite extends AnyFunSuite {
 
     sqlConf.setConfString(RapidsConf.SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE.legacyKey, "128k")
     sqlConf.setConfString(RapidsConf.SHUFFLE_COMPRESSION_ZSTD_CHUNK_SIZE.key, "256k")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY.legacyKey, "8m")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE.legacyKey, "4m")
+    sqlConf.setConfString(RapidsConf.GPU_BATCH_SIZE_BYTES.legacyKey, "16m")
     sqlConf.setConfString(RapidsConf.SQL_MODE.legacyKey, "explainonly")
+    sqlConf.setConfString(RapidsConf.TEST_CONF.legacyKey, "true")
+    sqlConf.setConfString(RapidsConf.UDF_COMPILER_ENABLED.legacyKey, "true")
+    sqlConf.setConfString(RapidsConf.ACCELERATED_COLUMNAR_TO_ROW_ENABLED.legacyKey, "false")
+    sqlConf.setConfString(RapidsConf.ENABLE_R2C_RETRY.legacyKey, "false")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_ENABLED.legacyKey, "false")
     sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_MODE.legacyKey, "UCX")
     sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.legacyKey, "true")
     sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.legacyKey, "GPU")
+    sqlConf.setConfString(RapidsConf.USE_ARROW_OPT.legacyKey, "false")
+    sqlConf.setConfString(RapidsConf.HOST_COLUMNAR_TO_GPU_RELEASE_SEMAPHORE.legacyKey, "true")
+    sqlConf.setConfString(RapidsConf.DELTA_DV_WRITE_MAX_FILES_IN_FLIGHT_PER_TASK.legacyKey, "7")
     assertParity()
     assert(!RapidsConf.isSqlExecuteOnGPU(sqlConf))
-    assertResult(RapidsConf.RapidsShuffleManagerMode.UCX)(RapidsConf.shuffleManagerMode(sqlConf))
+    assertResult(RapidsConf.RapidsShuffleManagerMode.UCX)(RapidsConf.getShuffleManagerMode(sqlConf))
     assert(RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf))
+    assertResult(7)(RapidsConf.getDeltaDvWriteMaxFilesInFlightPerTask(sqlConf))
 
     sqlConf.setConfString(RapidsConf.SQL_MODE.key, "executeongpu")
+    sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_ENABLED.key, "true")
     sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_MODE.key, "MULTITHREADED")
     sqlConf.setConfString(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key, "CPU")
+    sqlConf.setConfString(RapidsConf.DELTA_DV_WRITE_MAX_FILES_IN_FLIGHT_PER_TASK.key, "12")
     assertParity()
     assert(RapidsConf.isSqlExecuteOnGPU(sqlConf))
     assertResult(RapidsConf.RapidsShuffleManagerMode.MULTITHREADED) {
-      RapidsConf.shuffleManagerMode(sqlConf)
+      RapidsConf.getShuffleManagerMode(sqlConf)
     }
     assert(!RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf))
+    assertResult(12)(RapidsConf.getDeltaDvWriteMaxFilesInFlightPerTask(sqlConf))
   }
 }

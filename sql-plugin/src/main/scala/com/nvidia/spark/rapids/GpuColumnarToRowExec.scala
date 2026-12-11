@@ -487,7 +487,7 @@ object GpuColumnarToRowExec {
     // GpuRangePartitioner sampling, ...) so every caller honors it without having to
     // thread the conf through their own signatures.
     val acceleratedTransposeEnabled =
-      RapidsConf.ACCELERATED_COLUMNAR_TO_ROW_ENABLED.get(SQLConf.get)
+      RapidsConf.isAcceleratedColumnarToRowEnabled(SQLConf.get)
     if (CudfRowTransitions.areAllC2RSupported(output) &&
         // For a small number of columns it is still best to do it the original way
         output.length > 4 &&

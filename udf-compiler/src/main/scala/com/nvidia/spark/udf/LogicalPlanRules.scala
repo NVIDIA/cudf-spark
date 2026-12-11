@@ -45,7 +45,7 @@ case class LogicalPlanRules() extends Rule[LogicalPlan] with Logging {
       // columnar execution that could run on GPU, then no need to translate it to Catalyst
       // expressions. If not, compile it.
       case f: ScalaUDF if getRapidsUDFInstance(f.function).isEmpty =>
-        GpuScalaUDFLogical(f).compile(RapidsConf.TEST_CONF.get(plan.conf))
+        GpuScalaUDFLogical(f).compile(RapidsConf.isTestEnabled(plan.conf))
       case _ =>
         if (exp == null) {
           exp
@@ -72,7 +72,7 @@ case class LogicalPlanRules() extends Rule[LogicalPlan] with Logging {
   }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (RapidsConf.UDF_COMPILER_ENABLED.get(plan.conf)) {
+    if (RapidsConf.isUdfCompilerEnabled(plan.conf)) {
       plan match {
         case project: Project =>
           Project(project.projectList.map(e => attemptToReplaceExpression(plan, e))

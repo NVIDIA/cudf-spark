@@ -87,8 +87,8 @@ object TableCompressionCodec extends Logging {
   /** Make a codec configuration object directly from SQLConf without constructing RapidsConf */
   def makeCodecConfig(sqlConf: SQLConf): TableCompressionCodecConfig =
     TableCompressionCodecConfig(
-      RapidsConf.SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE.get(sqlConf),
-      RapidsConf.SHUFFLE_COMPRESSION_ZSTD_CHUNK_SIZE.get(sqlConf))
+      RapidsConf.getShuffleCompressionLz4ChunkSize(sqlConf),
+      RapidsConf.getShuffleCompressionZstdChunkSize(sqlConf))
 
   /** Get a compression codec by short name or fully qualified class name */
   def getCodec(name: String, codecConfigs: TableCompressionCodecConfig): TableCompressionCodec = {
