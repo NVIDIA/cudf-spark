@@ -455,7 +455,7 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .createWithDefault(true)
 
   val PARQUET_CACHE_ROW_GROUP_SIZE_BYTES =
-    conf("spark.cudf.sql.cache.serializer.rowGroupSizeBytes")
+    conf("spark.rapids.sql.cache.serializer.rowGroupSizeBytes")
       .doc("Uncompressed byte target for Parquet cache records. The GPU writer may exceed " +
         "this target because it cannot split below its page fragment granularity. " +
         "The CPU writer uses it as a row-size budget and always admits at least one row.")
