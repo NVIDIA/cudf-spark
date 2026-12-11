@@ -17,11 +17,13 @@
 package org.apache.spark.sql.rapids
 
 import java.time.ZoneId
+import java.time.format.DateTimeParseException
 import java.util.concurrent.TimeUnit
 
 import scala.concurrent.duration.DAYS
+import scala.util.Try
 
-import ai.rapids.cudf.{BinaryOp, CaptureGroups, ColumnVector, ColumnView, DateTimeRoundingFrequency, DType, RegexProgram, Scalar}
+import ai.rapids.cudf.{BinaryOp, CaptureGroups, ColumnVector, ColumnView, DateTimeRoundingFrequency, DType, RegexProgram, Scalar, Table}
 import com.nvidia.spark.rapids.{BinaryExprMeta, BoolUtils, DataFromReplacementRule, DateUtils, GpuBinaryExpression, GpuBinaryExpressionArgsAnyScalar, GpuCast, GpuColumnVector, GpuExpression, GpuOverrides, GpuScalar, GpuUnaryExpression, RapidsConf, RapidsMeta}
 import com.nvidia.spark.rapids.Arm._
 import com.nvidia.spark.rapids.ExprMeta
@@ -33,7 +35,7 @@ import com.nvidia.spark.rapids.shims.{NullIntolerantShim, ShimBinaryExpression, 
   TruncTimestampShims}
 
 import org.apache.spark.sql.catalyst.expressions.{BinaryExpression, ExpectsInputTypes, Expression, FromUnixTime, FromUTCTimestamp, ImplicitCastInputTypes, MonthsBetween, TimeZoneAwareExpression, ToUTCTimestamp, TruncDate, TruncTimestamp}
-import org.apache.spark.sql.catalyst.util.DateTimeConstants
+import org.apache.spark.sql.catalyst.util.{DateTimeConstants, LegacyDateFormats, TimestampFormatter}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -609,9 +611,9 @@ object ExceptionTimeParserPolicy extends TimeParserPolicy
 object CorrectedTimeParserPolicy extends TimeParserPolicy
 
 object GpuToTimestamp {
-  // We are compatible with Spark for these formats when the timeParserPolicy is CORRECTED
-  // or EXCEPTION. It is possible that other formats may be supported but these are the only
-  // ones that we have tests for.
+  // We are compatible with Spark for these formats when the timeParserPolicy is CORRECTED.
+  // It is possible that other formats may be supported but these are the only ones that we
+  // have tests for.
   val CORRECTED_COMPATIBLE_FORMATS = Set(
     "yyyy-MM-dd",
     "yyyy/MM/dd",
@@ -627,6 +629,28 @@ object GpuToTimestamp {
     "MM-yyyy",
     "MM/dd/yyyy",
     "MM-dd-yyyy",
+    "yyyyMMdd",
+    "MMyyyy"
+  )
+
+  // EXCEPTION first tries CORRECTED parsing and then probes LEGACY parsing on failure. Formats
+  // in this set must therefore match Spark under both parsers, including success/failure behavior.
+  val EXCEPTION_COMPATIBLE_FORMATS = Set(
+    "yyyy-MM-dd",
+    "yyyy/MM/dd",
+    "yyyy-MM",
+    "yyyy/MM",
+    "dd/MM/yyyy",
+    "yyyy-MM-dd HH:mm:ss",
+    "MM-dd",
+    "MM/dd",
+    "dd-MM",
+    "dd/MM",
+    "MM/yyyy",
+    "MM-yyyy",
+    "MM/dd/yyyy",
+    "MM-dd-yyyy",
+    "yyyyMMdd",
     "MMyyyy"
   )
 
@@ -640,8 +664,24 @@ object GpuToTimestamp {
 
   // Formatting fractions does not depend on timeParserPolicy. Offsets need a separate
   // formatter: cuDF's %z would describe UTC even after shifting to the session timezone.
-  val CORRECTED_FORMATTING_FORMATS: Set[String] = CORRECTED_COMPATIBLE_FORMATS ++
-    CORRECTED_TIMESTAMP_FORMATS.filterNot(_.endsWith("X"))
+  // Keep the base formats explicit so certifying a parsing format cannot certify formatting.
+  val CORRECTED_FORMATTING_FORMATS: Set[String] = Set(
+    "yyyy-MM-dd",
+    "yyyy/MM/dd",
+    "yyyy-MM",
+    "yyyy/MM",
+    "dd/MM/yyyy",
+    "yyyy-MM-dd HH:mm:ss",
+    "MM-dd",
+    "MM/dd",
+    "dd-MM",
+    "dd/MM",
+    "MM/yyyy",
+    "MM-yyyy",
+    "MM/dd/yyyy",
+    "MM-dd-yyyy",
+    "MMyyyy"
+  ) ++ CORRECTED_TIMESTAMP_FORMATS.filterNot(_.endsWith("X"))
 
   // We are compatible with Spark for these formats when the timeParserPolicy is LEGACY. It
   // is possible that other formats may be supported but these are the only ones that we have
@@ -689,13 +729,122 @@ object GpuToTimestamp {
   }
 
   // True iff the fused JNI parser handles this (sparkFormat, policy) combination.
-  private def isSimpleSparkFormat(sparkFormat: String, isLegacy: Boolean): Boolean = {
-    if (isLegacy) {
-      LEGACY_COMPATIBLE_FORMATS.contains(sparkFormat)
-    } else {
-      CORRECTED_COMPATIBLE_FORMATS.contains(sparkFormat) ||
-        CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)
+  private def isSimpleSparkFormat(
+      sparkFormat: String,
+      timeParserPolicy: TimeParserPolicy): Boolean = {
+    timeParserPolicy match {
+      case LegacyTimeParserPolicy => LEGACY_COMPATIBLE_FORMATS.contains(sparkFormat)
+      case ExceptionTimeParserPolicy => EXCEPTION_COMPATIBLE_FORMATS.contains(sparkFormat)
+      case CorrectedTimeParserPolicy =>
+        CORRECTED_COMPATIBLE_FORMATS.contains(sparkFormat) ||
+          CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)
     }
+  }
+
+  private def isAscii(s: String): Boolean = s.forall(_ < 0x80)
+
+  /**
+   * Returns the first string before `rowLimit` that CORRECTED parsing rejected, that contains
+   * a non-ASCII character, and that `legacyParses` accepts.
+   */
+  private def firstNonAsciiLegacyParsable(
+      input: ColumnVector,
+      corrected: ColumnView,
+      rowLimit: Int,
+      legacyParses: String => Boolean): Option[String] = {
+    if (corrected.getNullCount == input.getNullCount) {
+      None
+    } else {
+      val candidates = withResource(input.getByteCount) { bytes =>
+        withResource(input.getCharLengths) { chars =>
+          withResource(bytes.notEqualTo(chars)) { nonAscii =>
+            withResource(corrected.isNull) { failed =>
+              nonAscii.and(failed)
+            }
+          }
+        }
+      }
+      withResource(candidates) { _ =>
+        if (!BoolUtils.isAnyValidTrue(candidates)) {
+          None
+        } else {
+          val filtered = withResource(Scalar.fromInt(0)) { zero =>
+            withResource(ColumnVector.sequence(zero, input.getRowCount.toInt)) { rows =>
+              withResource(new Table(input, rows)) { _.filter(candidates) }
+            }
+          }
+          withResource(filtered) { _ =>
+            withResource(filtered.getColumn(0).copyToHost()) { strings =>
+              withResource(filtered.getColumn(1).copyToHost()) { rowIndices =>
+                (0 until filtered.getRowCount.toInt).iterator
+                  .takeWhile(i => rowIndices.getInt(i) < rowLimit)
+                  .map(i => strings.getJavaString(i))
+                  .find(legacyParses)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Parses a format certified for the fused JNI parser under CORRECTED or EXCEPTION.
+   *
+   * Under EXCEPTION, Spark probes its LEGACY SimpleDateFormat parser after CORRECTED parsing
+   * fails and raises SparkUpgradeException if LEGACY succeeds. The JNI probe covers ASCII
+   * input, but SimpleDateFormat also accepts any Unicode decimal digit. Rows that CORRECTED
+   * parsing rejected and that contain non-ASCII characters are therefore rechecked on the host
+   * with Spark's own LEGACY formatter, in row order.
+   */
+  private def parseWithFusedParser(
+      input: ColumnVector,
+      sparkFormat: String,
+      failOnError: Boolean,
+      exceptionPolicy: Boolean,
+      zoneId: ZoneId): ColumnVector = {
+    lazy val legacyFormatter = TimestampFormatter.getLegacyFormatter(sparkFormat, zoneId,
+      TimestampFormatter.defaultLocale, LegacyDateFormats.SIMPLE_DATE_FORMAT)
+    def legacyParses(s: String): Boolean =
+      exceptionPolicy && !isAscii(s) && Try(legacyFormatter.parse(s)).isSuccess
+    def upgradeError(s: String, cause: Throwable): Throwable =
+      QueryExecutionErrors.failToParseDateTimeInNewParserError(s, cause)
+
+    val parserPolicy = if (exceptionPolicy) {
+      CastStrings.TIME_PARSER_POLICY_EXCEPTION
+    } else {
+      CastStrings.TIME_PARSER_POLICY_CORRECTED
+    }
+    val parsed = try {
+      CastStrings.parseTimestampWithFormat(input, sparkFormat, parserPolicy, failOnError)
+    } catch {
+      case e: CastException if failOnError =>
+        // The reported row is the first invalid row.
+        if (e.isTimeParserPolicyDisagreement || legacyParses(e.getStringWithError)) {
+          throw upgradeError(e.getStringWithError, e)
+        }
+        // CPU may throw DateTimeParseException, DateTimeException or ParseException.
+        throw new IllegalArgumentException(
+          "Exception occurred when parsing timestamp in ANSI mode", e)
+      case e: CastException =>
+        // Without ANSI, JNI reports the first ASCII disagreement. An earlier non-ASCII row
+        // may disagree first.
+        val earlier = withResource(CastStrings.parseTimestampWithFormat(input, sparkFormat,
+            CastStrings.TIME_PARSER_POLICY_CORRECTED, false)) { corrected =>
+          firstNonAsciiLegacyParsable(input, corrected, e.getRowWithError, legacyParses)
+        }
+        throw upgradeError(earlier.getOrElse(e.getStringWithError), e)
+    }
+    if (exceptionPolicy && !failOnError) {
+      closeOnExcept(parsed) { _ =>
+        firstNonAsciiLegacyParsable(input, parsed, parsed.getRowCount.toInt, legacyParses)
+          .foreach { s =>
+            throw upgradeError(s, new DateTimeParseException(s"Text '$s' could not be parsed",
+              s, 0))
+          }
+      }
+    }
+    parsed
   }
 
   def isTimestamp(col: ColumnVector, strfFormat: String) : ColumnVector = {
@@ -737,36 +886,28 @@ object GpuToTimestamp {
       exceptionPolicy: Boolean,
       zoneId: ZoneId): ColumnVector = {
 
+    val timeParserPolicy = if (exceptionPolicy) {
+      ExceptionTimeParserPolicy
+    } else {
+      CorrectedTimeParserPolicy
+    }
     // `tsVector` will be closed in replaceSpecialDates
-    val tsVector = if (isSimpleSparkFormat(sparkFormat, isLegacy = false)) {
-      // Fused kernel skips the regex+length+cuDF-asTimestamp chain.
-      val parsed = try {
-        val parserPolicy = if (exceptionPolicy) {
-          CastStrings.TIME_PARSER_POLICY_EXCEPTION
-        } else {
-          CastStrings.TIME_PARSER_POLICY_CORRECTED
-        }
-        if (!exceptionPolicy && CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)) {
-          // Resolve local seconds in the session zone before checked microsecond arithmetic.
-          // Numeric offsets in the input override that zone, matching Spark's formatter.
-          CastStrings.parseTimestampWithFormatChecked(lhs.getBase, sparkFormat, zoneId)
-        } else {
-          CastStrings.parseTimestampWithFormat(lhs.getBase, sparkFormat, parserPolicy)
-        }
-      } catch {
-        case e: CastException =>
-          throw QueryExecutionErrors.failToParseDateTimeInNewParserError(
-            e.getStringWithError, e)
-      }
-      closeOnExcept(parsed) { _ =>
+    val tsVector = if (!exceptionPolicy && CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)) {
+      // Resolve local seconds in the session zone before checked microsecond arithmetic.
+      // Numeric offsets in the input override that zone, matching Spark's formatter.
+      closeOnExcept(CastStrings.parseTimestampWithFormatChecked(lhs.getBase, sparkFormat,
+          zoneId)) { parsed =>
         if (failOnError && parsed.getNullCount > lhs.getBase.getNullCount) {
           // ANSI mode + a row that was non-null in input but failed to parse.
           // CPU may throw DateTimeParseException, DateTimeException or ParseException
           throw new IllegalArgumentException(
             "Exception occurred when parsing timestamp in ANSI mode")
         }
+        parsed
       }
-      parsed
+    } else if (isSimpleSparkFormat(sparkFormat, timeParserPolicy)) {
+      // Fused kernel skips the regex+length+cuDF-asTimestamp chain.
+      parseWithFusedParser(lhs.getBase, sparkFormat, failOnError, exceptionPolicy, zoneId)
     } else {
       // Fallback for incompatibleDateFormats: keep the legacy regex+cuDF chain.
       withResource(isTimestamp(lhs.getBase, strfFormat)) { isTs =>
@@ -803,7 +944,7 @@ object GpuToTimestamp {
   def parseStringAsTimestampWithLegacyParserPolicy(
       lhs: GpuColumnVector,
       sparkFormat: String): ColumnVector = {
-    if (!isSimpleSparkFormat(sparkFormat, isLegacy = true)) {
+    if (!isSimpleSparkFormat(sparkFormat, LegacyTimeParserPolicy)) {
       throw new IllegalStateException(s"Unsupported format $sparkFormat")
     }
     CastStrings.parseTimestampWithFormat(lhs.getBase, sparkFormat, true)

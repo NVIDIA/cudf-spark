@@ -576,6 +576,59 @@ def test_string_to_timestamp_functions_ansi_valid(parser_policy):
     assert_gpu_and_cpu_are_equal_collect(fun, conf=copy_and_update(parser_policy_dic, ansi_enabled_conf))
 
 
+@disable_ansi_mode
+def test_string_to_timestamp_functions_corrected_yyyyMMdd():
+    data = [
+        ("20260625",),  # valid
+        ("20240229",),  # valid leap day
+        ("99991231",),  # valid upper four-digit year boundary
+        ("20260625x",),  # trailing character
+        ("2024101",),  # too few digits
+        ("202606250",),  # too many digits
+        ("20260230",),  # invalid day
+        ("20261301",),  # invalid month
+        ("20260001",),  # zero month
+        ("2026a625",),  # non-digit
+        (" 20260625",),  # leading whitespace
+        ("20260625 ",),  # trailing whitespace
+    ]
+    operators = ["to_unix_timestamp", "unix_timestamp", "to_timestamp", "to_date"]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, "a string").selectExpr(*[
+            "{}(a, 'yyyyMMdd')".format(operator) for operator in operators
+        ]),
+        {'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
+         'spark.rapids.sql.incompatibleDateFormats.enabled': False})
+
+
+@pytest.mark.parametrize('operator',
+                         ["to_unix_timestamp", "unix_timestamp", "to_timestamp", "to_date"],
+                         ids=idfn)
+def test_string_to_timestamp_functions_corrected_yyyyMMdd_ansi_valid(operator):
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame([("20260625",)], "a string")
+            .selectExpr("{}(a, 'yyyyMMdd')".format(operator)),
+        {'spark.sql.ansi.enabled': True,
+         'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
+         'spark.rapids.sql.incompatibleDateFormats.enabled': False})
+
+
+@pytest.mark.parametrize('operator',
+                         ["to_unix_timestamp", "unix_timestamp", "to_timestamp", "to_date"],
+                         ids=idfn)
+def test_string_to_timestamp_functions_corrected_yyyyMMdd_ansi_invalid(operator):
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame([("20260230",)], "a string")
+            .selectExpr("{}(a, 'yyyyMMdd')".format(operator))
+            .collect(),
+        conf={
+            'spark.sql.ansi.enabled': True,
+            'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
+            'spark.rapids.sql.incompatibleDateFormats.enabled': False,
+        },
+        error_message="Exception")
+
+
 @pytest.mark.skipif(is_before_spark_340(), reason='try_to_timestamp SQL is available in Spark 3.4+')
 def test_try_to_timestamp_invalid_input_with_ansi(spark_tmp_path):
     data_path = spark_tmp_path + '/TRY_TO_TS_REPRO'
@@ -602,12 +655,59 @@ if not is_before_spark_340():
     exception_policy_operators.append("try_to_timestamp")
 
 
+exception_policy_disagreement_cases = [
+    ("2024-05-06xxx", "yyyy-MM-dd"),
+    ("2024-1-1", "yyyy-MM-dd"),
+    ("2024/1/1", "yyyy/MM/dd"),
+    ("2024-1", "yyyy-MM"),
+    ("2024/1", "yyyy/MM"),
+    ("1/1/2024", "dd/MM/yyyy"),
+    ("2024-1-1 1:2:3", "yyyy-MM-dd HH:mm:ss"),
+    ("1-1", "MM-dd"),
+    ("1/1", "MM/dd"),
+    ("1-1", "dd-MM"),
+    ("1/1", "dd/MM"),
+    ("1/2024", "MM/yyyy"),
+    ("1-2024", "MM-yyyy"),
+    ("1/1/2024", "MM/dd/yyyy"),
+    ("1-1-2024", "MM-dd-yyyy"),
+    ("2024101", "yyyyMMdd"),
+    ("12024", "MMyyyy"),
+]
+
+# Spark's LEGACY SimpleDateFormat accepts any Unicode decimal digit, while CORRECTED accepts
+# only ASCII digits, so EXCEPTION raises for these values. Each format uses a non-ASCII digit
+# script: Arabic-Indic, Extended Arabic-Indic, fullwidth, Devanagari, Bengali or Thai.
+unicode_digit_disagreement_cases = [
+    ("\u0662\u0660\u0662\u0664-05-06", "yyyy-MM-dd"),
+    ("2024/\u0660\u0665/06", "yyyy/MM/dd"),
+    ("2024-\u06f0\u06f5", "yyyy-MM"),
+    ("\uff12\uff10\uff12\uff14/05", "yyyy/MM"),
+    ("06/05/\u0968\u0966\u0968\u096a", "dd/MM/yyyy"),
+    ("2024-05-06 1\u0662:00:00", "yyyy-MM-dd HH:mm:ss"),
+    ("05-\u0966\u096c", "MM-dd"),
+    ("\u0660\u0665/06", "MM/dd"),
+    ("06-\uff10\uff15", "dd-MM"),
+    ("\u09e6\u09ec/05", "dd/MM"),
+    ("05/\u0e52\u0e50\u0e52\u0e54", "MM/yyyy"),
+    ("\u0660\u0665-2024", "MM-yyyy"),
+    ("05/06/2\u06f0\u06f2\u06f4", "MM/dd/yyyy"),
+    ("05-\u0966\u096c-2024", "MM-dd-yyyy"),
+    ("202405\u0660\u0666", "yyyyMMdd"),
+    ("\uff10\uff15\u0662\u0660\u0662\u0664", "MMyyyy"),
+]
+
+
 @pytest.mark.parametrize('ansi_enabled', [True, False], ids=['ANSI_ON', 'ANSI_OFF'])
 @pytest.mark.parametrize('operator', exception_policy_operators, ids=idfn)
-def test_string_to_timestamp_functions_exception_policy_disagreement(ansi_enabled, operator):
+@pytest.mark.parametrize('value,fmt',
+                         exception_policy_disagreement_cases + unicode_digit_disagreement_cases,
+                         ids=idfn)
+def test_string_to_timestamp_functions_exception_policy_disagreement(
+        ansi_enabled, operator, value, fmt):
     def fun(spark):
-        return spark.createDataFrame([("2024-05-06xxx",)], "a string") \
-            .selectExpr("{}(a, 'yyyy-MM-dd')".format(operator)) \
+        return spark.createDataFrame([(value,)], "a string") \
+            .selectExpr("{}(a, '{}')".format(operator, fmt)) \
             .collect()
 
     assert_gpu_and_cpu_error(
@@ -618,6 +718,55 @@ def test_string_to_timestamp_functions_exception_policy_disagreement(ansi_enable
             'spark.rapids.sql.incompatibleDateFormats.enabled': False,
         },
         error_message="different result")
+
+
+@disable_ansi_mode
+@pytest.mark.parametrize('fmt', ['yyyy-MM-dd', 'yyyyMMdd'], ids=idfn)
+def test_string_to_timestamp_exception_policy_non_ascii_without_disagreement(fmt):
+    # LEGACY also rejects these non-ASCII values, so EXCEPTION returns null without raising.
+    data = [
+        ("2024-05-06",),
+        ("20240506",),
+        ("2024-13-01",),
+        ("\u0662\u0660\u0662\u0664-\u0661\u0663-01",),
+        ("2024-05-\u0660",),
+        ("2024\u5e7405\u670806\u65e5",),
+        ("\u65e5\u4ed8",),
+        ("2024\u0661\u0663\u0660\u0661",),
+        ("\uff12\uff10\uff12\uff14",),
+        ("\u00e920240506",),
+        (None,),
+    ]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, "a string")
+            .selectExpr("a", "to_timestamp(a, '{}')".format(fmt)),
+        {'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
+         'spark.rapids.sql.incompatibleDateFormats.enabled': False})
+
+
+@disable_ansi_mode
+def test_string_to_timestamp_exception_policy_first_disagreement_is_non_ascii():
+    # The non-ASCII disagreement precedes an ASCII one, so Spark reports the non-ASCII value.
+    unicode_value = "2024-05-\u0660\u0666"
+    data = [("2024-05-06",), (unicode_value,), ("2024-1-1",)]
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame(data, "a string").coalesce(1)
+            .selectExpr("to_timestamp(a, 'yyyy-MM-dd')")
+            .collect(),
+        conf={'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
+              'spark.rapids.sql.incompatibleDateFormats.enabled': False},
+        error_message=unicode_value)
+
+
+@disable_ansi_mode
+def test_string_to_timestamp_corrected_policy_unicode_digits():
+    data = [(value,) for (value, _) in unicode_digit_disagreement_cases]
+    formats = [fmt for (_, fmt) in unicode_digit_disagreement_cases]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, "a string").selectExpr(
+            "a", *["to_timestamp(a, '{}')".format(fmt) for fmt in formats]),
+        {'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
+         'spark.rapids.sql.incompatibleDateFormats.enabled': False})
 
 
 # https://github.com/NVIDIA/cudf-spark/issues/16718
@@ -849,6 +998,25 @@ def test_to_timestamp_legacy_millisecond_format_fallback():
         'GetTimestamp',
         conf)
 
+
+# SimpleDateFormat uses the pattern width only for a field followed by another numeric field.
+# Other fields, including years, accept variable-width digits.
+@disable_ansi_mode
+@pytest.mark.parametrize('fmt,values', [
+    ('yyyyMMdd', ["20240506", "2024101", "202410001", "2024050", "202411", "202405061",
+                  " 20240506", "20240506 ", "00000101"]),
+    ('yyyy-MM-dd', ["2024-5-6", "02024-05-06", "12024-05-06", "0000-01-01", "2024-05-06x",
+                    " 2024-05-06", "2024- 5- 6"]),
+    ('yyyy-mm-dd', ["2024-5-6", "2024-05-06", "12024-5-6"]),
+], ids=idfn)
+def test_to_timestamp_legacy_variable_width_fields(fmt, values):
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame([(v,) for v in values], "a string")
+            .selectExpr("a", "unix_timestamp(a, '{}')".format(fmt)),
+        {'spark.sql.legacy.timeParserPolicy': 'LEGACY',
+         'spark.rapids.sql.incompatibleDateFormats.enabled': True})
+
+
 @disable_ansi_mode
 @tz_sensitive_test
 @pytest.mark.parametrize("input_str", [
@@ -923,6 +1091,43 @@ def test_to_timestamp_unset_policy_corrected_default():
         lambda spark: spark.createDataFrame(data, "a string")
             .select(f.to_timestamp(f.col("a"), "yyyy-MM-dd HH:mm:ss")))
 
+
+@disable_ansi_mode  # ANSI mode is tested separately.
+@tz_sensitive_test
+@pytest.mark.skipif(is_before_spark_400(),
+                    reason="Spark 4.0+ defaults timeParserPolicy to CORRECTED")
+def test_to_timestamp_yyyyMMdd_unset_policy_corrected_default():
+    data = [("20260625",), ("20260625x",), ("2024101",), ("20260230",)]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, "a string")
+            .select(f.to_timestamp(f.col("a"), "yyyyMMdd")))
+
+
+@disable_ansi_mode
+def test_to_timestamp_yyyyMMdd_exception_policy():
+    conf = {
+        'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
+        'spark.rapids.sql.expression.cpuBridge.enabled': False,
+    }
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame([("20240101",)], "a string")
+            .selectExpr("to_timestamp(a, 'yyyyMMdd')"),
+        conf)
+
+
+@disable_ansi_mode
+def test_to_timestamp_yyyyMMdd_exception_policy_disagreement():
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame([("2024101",)], "a string")
+            .selectExpr("to_timestamp(a, 'yyyyMMdd')")
+            .collect(),
+        conf={
+            'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
+            'spark.rapids.sql.expression.cpuBridge.enabled': False,
+        },
+        error_message="different result")
+
+
 @tz_sensitive_test
 @pytest.mark.parametrize("ansi_enabled", [True, False], ids=['ANSI_ON', 'ANSI_OFF'])
 def test_to_date(ansi_enabled):
@@ -954,7 +1159,33 @@ def test_to_timestamp_ansi_on_invalid_value(invalid):
 @pytest.mark.parametrize('data_gen', [StringGen('0[1-9][0-9]{4}')], ids=idfn)
 def test_to_date_format_MMyyyy(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: unary_op_df(spark, data_gen).select(f.to_date(f.col("a"), "MMyyyy")))
+        lambda spark: unary_op_df(spark, data_gen).select(f.to_date(f.col("a"), "MMyyyy")),
+        {'spark.sql.legacy.timeParserPolicy': 'CORRECTED'})
+
+
+@disable_ansi_mode
+def test_to_date_format_MMyyyy_exception_policy():
+    conf = {
+        'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
+        'spark.rapids.sql.expression.cpuBridge.enabled': False,
+    }
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame([("012024",)], "a string")
+            .select(f.to_date(f.col("a"), "MMyyyy")),
+        conf)
+
+
+@disable_ansi_mode
+def test_to_date_format_MMyyyy_exception_policy_disagreement():
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame([("12024",)], "a string")
+            .select(f.to_date(f.col("a"), "MMyyyy"))
+            .collect(),
+        conf={
+            'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
+            'spark.rapids.sql.expression.cpuBridge.enabled': False,
+        },
+        error_message="different result")
 
 def test_to_date_ansi_exception():
     assert_gpu_and_cpu_error(

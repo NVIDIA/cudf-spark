@@ -850,10 +850,10 @@ the specified format string will fall into one of three categories:
 
 The formats which are supported on GPU vary depending on the setting for `timeParserPolicy`.
 
-### CORRECTED and EXCEPTION timeParserPolicy
+### CORRECTED timeParserPolicy
 
-With timeParserPolicy set to `CORRECTED` or `EXCEPTION` (the default), the following formats are supported
-on the GPU without requiring any additional settings.
+With timeParserPolicy set to `CORRECTED` (the default in Spark 4.0 and later), the following formats
+are supported on the GPU without requiring any additional settings.
 
 - `yyyy-MM-dd`
 - `yyyy/MM/dd`
@@ -869,6 +869,7 @@ on the GPU without requiring any additional settings.
 - `MM-yyyy`
 - `MM/dd/yyyy`
 - `MM-dd-yyyy`
+- `yyyyMMdd`
 - `MMyyyy`
 
 With `CORRECTED`, timestamp parsing also supports `yyyy-MM-dd` followed by a space or
@@ -888,6 +889,38 @@ Under `CORRECTED` and `EXCEPTION`, `date_format` and `from_unixtime` also suppor
 `yyyy-MM-dd HH:mm:ss.SSS`, `yyyy-MM-dd'T'HH:mm:ss`, and
 `yyyy-MM-dd'T'HH:mm:ss.SSS` without enabling incompatible formats. Formatting
 with `X`, `XX`, or `XXX` still falls back to CPU.
+
+### EXCEPTION timeParserPolicy
+
+With timeParserPolicy set to `EXCEPTION` (the default before Spark 4.0), the following formats are
+supported on the GPU without requiring any additional settings.
+
+- `yyyy-MM-dd`
+- `yyyy/MM/dd`
+- `yyyy-MM`
+- `yyyy/MM`
+- `dd/MM/yyyy`
+- `yyyy-MM-dd HH:mm:ss`
+- `MM-dd`
+- `MM/dd`
+- `dd-MM`
+- `dd/MM`
+- `MM/yyyy`
+- `MM-yyyy`
+- `MM/dd/yyyy`
+- `MM-dd-yyyy`
+- `yyyyMMdd`
+- `MMyyyy`
+
+Spark first uses CORRECTED parsing under `EXCEPTION`, then probes LEGACY parsing after a failure and
+raises an error when the parsers disagree. The GPU preserves that behavior for the formats above.
+Spark's LEGACY parser also accepts non-ASCII Unicode decimal digits. The GPU rechecks values that
+fail CORRECTED parsing and contain non-ASCII characters with Spark's LEGACY parser on the CPU, so
+many such values can slow parsing.
+
+For the `CORRECTED` and `EXCEPTION` formats above that contain `yyyy`, the GPU parses unsigned
+four-digit years only. Spark also parses signed years, such as `+12345-01-01` with `yyyy-MM-dd`
+or `+123450101` with `yyyyMMdd`; the GPU returns null for these values.
 
 Valid Spark date/time formats that do not appear in the list above may also be supported but have not been
 extensively tested and may produce different results compared to the CPU. Known issues include:
@@ -936,19 +969,21 @@ guaranteed to produce the same results as the CPU:
 
 LEGACY timeParserPolicy support has the following limitations when running on the GPU:
 
-- Only 4 digit years are supported
+- Years after 294247, outside the timestamp range, are parsed as null, while Spark fails the query
+- Only ASCII digits are supported. Spark also accepts other Unicode decimal digits
 - The proleptic Gregorian calendar is used instead of the hybrid Julian+Gregorian calendar
   that Spark uses in legacy mode
-- When format is/contains `yyyyMMdd` or `yyyymmdd`, GPU only supports 8 digit strings for these formats.
-  Spark supports like 7 digit `2024101` string while GPU does not support. Only tested `UTC` and
-  `Asia/Shanghai` timezones.
-- When format is `yyyy-mm-dd`, only supports 2 digit `mm` and 2 digit `dd`. Only tested `UTC` and
-  `Asia/Shanghai` timezones.
+- `yyyyMMdd`, `yyyymmdd` and `yyyy-mm-dd` have only been tested with the `UTC` and
+  `Asia/Shanghai` timezones
 
 ## Formatting dates and timestamps as strings
 
 When formatting dates and timestamps as strings using functions such as `from_unixtime`, only a
 subset of valid format strings are supported on the GPU.
+
+`yyyyMMdd` is supported for parsing only. Formatting with `yyyyMMdd` falls back to the CPU unless
+[`spark.cudf.sql.incompatibleDateFormats.enabled`](additional-functionality/advanced_configs.md#sql.incompatibleDateFormats.enabled)
+is set to `true`.
 
 With timeParserPolicy set to `LEGACY`, `date_format` and `from_unixtime` additionally support
 `yyyy-MM-dd HH:mm:ss.SSS` when
