@@ -539,7 +539,10 @@ private object TestGpuDeleteLoader {
         SingleFile,
         tableSchema,
         None,
-        validateDeletionVectorCrc = false),
+        validateDeletionVectorCrc = false,
+        dictionaryHeaderReadBytes = 4096,
+        dictionaryMaxInitialReadBytes = 8 << 20,
+        dictionaryMaxPageBytes = 16 << 20),
       deleteFiles,
       deleteLoader)
   }

@@ -115,12 +115,15 @@ public interface IcebergShimUtils {
      * field with an initial default. Later shims can use their default-aware native filters.
      */
     default IntPredicate rowGroupFilter(
-            ParquetFileReader reader, IcebergInputFile inputFile, Schema requiredSchema,
-            MessageType fileSchema, Expression filter, boolean caseSensitive,
-            GpuMetric dictFilterTime, GpuMetric bloomFilterTime, GpuMetric bloomLoadTime) {
+            ParquetFileReader reader, IcebergInputFile inputFile, ParquetReadOptions options,
+            Schema requiredSchema, MessageType fileSchema, Expression filter,
+            boolean caseSensitive, GpuMetric dictFilterTime, GpuMetric dictLoadTime,
+            GpuMetric bloomFilterTime, GpuMetric bloomLoadTime,
+            int dictHeaderReadBytes, int dictMaxInitialReadBytes, int dictMaxPageBytes) {
         return ParquetReadUtils.rowGroupFilter(
-                reader, inputFile, requiredSchema, fileSchema, filter, caseSensitive,
-                dictFilterTime, bloomFilterTime, bloomLoadTime);
+                reader, inputFile, options, requiredSchema, fileSchema, filter, caseSensitive,
+                dictFilterTime, dictLoadTime, bloomFilterTime, bloomLoadTime,
+                dictHeaderReadBytes, dictMaxInitialReadBytes, dictMaxPageBytes);
     }
 
     /** Iceberg 1.6 does not expose bloom lengths; read the header to find the body size. */
