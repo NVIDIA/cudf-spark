@@ -478,6 +478,264 @@ sys.exit(int(sys.argv[1]))
                 driver.run_phase(dict(phase="test", source=source, runtime="17.3", spark="4.0.0",
                                       reduced=False, mode=bad_mode, test_type="pre-commit"), {}, self.tmp)
 
+    def test_build_only_workload_and_shaded_jar_verification(self):
+        source = {"revision": "a" * 40, "submodules": dict.fromkeys(workload.SUBMODULES, "b" * 40)}
+        profiles = {p: dict(host="https://sample.cloud.databricks.com", driver="gpu", worker="gpu",
+                            creator_user_name="owned") for p in workload.CLOUD}
+        secrets = {"DATABRICKS_PROFILES_JSON": json.dumps(profiles), "TEST_TYPE": "pre-commit",
+                   **{p: f"fixture-control-only-{p}" for p in profiles}}
+        empty = {"stdout": [], "stderr": [], "diagnostics": []}
+        with patch.dict(os.environ, secrets, clear=True):
+            env = workload.attempt_env("aws2", "17.3", "4.0.0", "BUILD_ONLY", False, self.tmp)
+            self.assertEqual(env["EXTRA_ENVS"], "TEST_MODE=BUILD_ONLY,REDUCED_IT=false")
+            self.assertNotIn("DB_TARGETS_JSON", env)
+            with self.assertRaises(ValueError):
+                workload.attempt_env("aws2", "17.3", "4.0.0", "BUILD_ONLY", False, self.tmp, targets=["csv_test.py"])
+            env["DATABRICKS_CLUSTER_ID"] = "owned"
+            with redirect_stdout(io.StringIO()), \
+                    patch.object(workload, "workspace_api"), patch.object(workload, "command_context"), \
+                    patch.object(workload, "driver_payload", wraps=workload.driver_payload) as render, \
+                    patch.object(workload, "run_driver", return_value=({"ok": True, "exit": 0, "stage": "complete"}, empty)):
+                self.assertEqual(workload.run_workload("build", env, "owned", self.tmp, source), 0)
+                self.assertEqual(render.call_args.args[0]["mode"], "BUILD_ONLY")
+                self.assertNotIn("targets", render.call_args.args[0])
+            with self.assertRaisesRegex(ValueError, "BUILD_ONLY only supports the build phase"):
+                workload.run_workload("test", env, "owned", self.tmp, source)
+
+        # workload_v2 rejects BUILD_ONLY test phase and checks for a non-empty shaded plugin JAR on build.
+        with self.assertRaisesRegex(ValueError, "Invalid phase inputs"):
+            driver.run_phase(dict(phase="test", source=source, runtime="17.3", spark="4.0.0",
+                                  reduced=False, mode="BUILD_ONLY", test_type="pre-commit"), {}, self.tmp)
+        cap = Path(capture_console.__file__).read_text()
+        for label, files_to_create, expected_rc in [
+            ("valid-shaded-jar", {"cudf-spark_2.13-27.02.0-SNAPSHOT-cuda12.jar": b"jar-bytes"}, 0),
+            ("missing-dir", None, 1),
+            ("empty-jar", {"cudf-spark_2.13-27.02.0-SNAPSHOT-cuda12.jar": b""}, 1),
+            ("sources-jar-only", {"cudf-spark_2.13-27.02.0-SNAPSHOT-sources.jar": b"src-bytes"}, 1),
+            ("javadoc-jar-only", {"cudf-spark_2.13-27.02.0-SNAPSHOT-javadoc.jar": b"doc-bytes"}, 1),
+            ("tests-jar-only", {"cudf-spark_2.13-27.02.0-SNAPSHOT-tests.jar": b"test-bytes"}, 1),
+            ("symlink-jar", {"cudf-spark_2.13-27.02.0-SNAPSHOT-cuda12.jar": "SYMLINK"}, 1),
+        ]:
+            with self.subTest(label=label), tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
+                home = Path(tmp).resolve()
+                tree, work, version = (home / n for n in ("spark-rapids", "work", "version"))
+                work.mkdir()
+                version.write_text("17.3")
+                if files_to_create is not None:
+                    dist_dir = tree / "scala2.13/dist/target"
+                    dist_dir.mkdir(parents=True)
+                    real_file = home / "real.jar"
+                    real_file.write_bytes(b"real-bytes")
+                    for fname, payload in files_to_create.items():
+                        dest = dist_dir / fname
+                        if payload == "SYMLINK":
+                            dest.symlink_to(real_file)
+                        else:
+                            dest.write_bytes(payload)
+                plan = dict(phase="build", mode="BUILD_ONLY", reduced=False, runtime="17.3", spark="4.0.0",
+                            source=dict(source, revision=commit_launchers(tree, {"build.sh": "echo built; exit 0"})))
+                with patch.multiple(driver, HOME=home, SOURCE=tree, DBR_VERSION=version), \
+                        patch.object(driver, "checkout"):
+                    result = driver.run_phase(plan, {"capture.py": cap}, work)
+                self.assertEqual(result["exit"], expected_rc)
+                self.assertEqual(result["ok"], expected_rc == 0)
+
+    def test_targeted_and_delta_targets_junit_reduced_and_inplace_fallback(self):
+        source = {"revision": "a" * 40, "submodules": dict.fromkeys(workload.SUBMODULES, "b" * 40)}
+        profiles = {p: dict(host="https://sample.cloud.databricks.com", driver="gpu", worker="gpu",
+                            creator_user_name="owned") for p in workload.CLOUD}
+        secrets = {"DATABRICKS_PROFILES_JSON": json.dumps(profiles), "TEST_TYPE": "pre-commit",
+                   **{p: f"fixture-control-only-{p}" for p in profiles}}
+        empty = {"stdout": [], "stderr": [], "diagnostics": []}
+
+        # Controller: attempt_env & run_workload & finish_phase for TARGETED and DELTA_LAKE_ONLY+targets.
+        with patch.dict(os.environ, secrets, clear=True):
+            for mode, tlist in (("TARGETED", ["csv_test.py::test_a"]),
+                                ("DELTA_LAKE_ONLY", ["delta_lake_test.py::test_delta_a"])):
+                for reduced in (False, True):
+                    with self.subTest(mode=mode, reduced=reduced):
+                        env = workload.attempt_env("aws2", "17.3", "4.0.0", mode, reduced, self.tmp, targets=tlist)
+                        self.assertEqual(env["EXTRA_ENVS"], f"TEST_MODE={mode},REDUCED_IT={str(reduced).lower()}")
+                        self.assertNotIn("DB_TARGET_TESTS", env["EXTRA_ENVS"])
+                        self.assertEqual(json.loads(env["DB_TARGETS_JSON"]), tlist)
+                        env["DATABRICKS_CLUSTER_ID"] = "owned"
+                        with redirect_stdout(io.StringIO()), \
+                                patch.object(workload, "workspace_api"), patch.object(workload, "command_context"), \
+                                patch.object(workload, "driver_payload", wraps=workload.driver_payload) as render, \
+                                patch.object(workload, "run_driver") as remote:
+                            cases = [
+                                ({"ok": True, "exit": 0, "stage": "complete", "junit": [2, 0, 0], "ready": ["databricks"]}, 0),
+                                ({"ok": True, "exit": 0, "stage": "complete", "junit": [2, 2, 0], "ready": ["databricks"],
+                                  "targeted_skipped_ok": True}, 0 if reduced else 1),
+                                ({"ok": True, "exit": 0, "stage": "complete", "junit": [2, 2, 0], "ready": ["databricks"]}, 1),
+                                ({"ok": True, "exit": 0, "stage": "complete", "junit": [0, 0, 0], "ready": ["databricks"],
+                                  "targeted_skipped_ok": True}, 1),
+                                ({"ok": True, "exit": 0, "stage": "complete", "junit": [2, 1, 1], "ready": ["databricks"],
+                                  "targeted_skipped_ok": True}, 1),
+                            ]
+                            for report, expected in cases:
+                                remote.return_value = report, empty
+                                self.assertEqual(workload.run_workload("test", env, "owned", self.tmp, source), expected)
+                                self.assertEqual(render.call_args.args[0]["targets"], tlist)
+            # Reject invalid target configurations in attempt_env and driver.run_phase.
+            for bad_mode, bad_targets in (
+                ("TARGETED", None), ("TARGETED", []), ("TARGETED", ["csv_test.py", "csv_test.py"]),
+                ("TARGETED", ["../escape_test.py"]), ("TARGETED", ["csv_test.py;rm -rf /"]),
+                ("CI_PART1", ["csv_test.py"]), ("CI_PART2", ["csv_test.py"]),
+            ):
+                with self.subTest(bad_mode=bad_mode, bad_targets=bad_targets):
+                    with self.assertRaises(ValueError):
+                        workload.attempt_env("aws2", "17.3", "4.0.0", bad_mode, False, self.tmp, targets=bad_targets)
+                    with self.assertRaisesRegex(ValueError, "Invalid phase inputs"):
+                        driver.run_phase(dict(phase="test", source=source, runtime="17.3", spark="4.0.0",
+                                              reduced=False, mode=bad_mode, test_type="pre-commit",
+                                              targets=bad_targets), {}, self.tmp)
+
+        # Driver (workload_v2): DB_TARGET_TESTS direct env, per-target JUnit, reduced skip pass, and warm fallback.
+        cap = Path(capture_console.__file__).read_text()
+
+        def run_driver_targeted(mode, targets, reduced, script, *, existing_files=None, split_modules=()):
+            with tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
+                home = Path(tmp).resolve()
+                tree, work, markers, version = (home / n for n in ("spark-rapids", "work", ".databricks-fallback", "version"))
+                work.mkdir()
+                version.write_text("17.3")
+                py_root = tree / "integration_tests/src/main/python"
+                py_root.mkdir(parents=True)
+                for fname in (existing_files if existing_files is not None else [t.split("::", 1)[0] for t in targets]):
+                    p = py_root / fname
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("def test_a(): pass\n")
+                reports = tree / "scala2.13/integration_tests/target"
+                reports.mkdir(parents=True)
+                invocations = home / "invocations.log"
+                hook = f"""printf '{{"phase":"READY","runtime":"%s"}}' "$1" > '{markers}'/spark-readiness-"$1".json"""
+                full_script = (
+                    f'printf "%s|%s|%s\\n" "$TEST_MODE" "${{DB_TARGET_TESTS:-}}" "$REDUCED_IT" >> "{invocations}"\n'
+                    'bash "$SPARK_STARTUP_CHECK" databricks || exit $?\n'
+                    'if [[ "$TEST_MODE" == "CI_PART1" ]]; then bash "$SPARK_STARTUP_CHECK" upstream || exit $?; fi\n'
+                    + script.replace("__REPORTS__", str(reports))
+                )
+                revision = commit_launchers(tree, {
+                    "test.sh": full_script, "spark_readiness.sh": hook,
+                    "run-test-command.sh": 'exec "$@"',
+                })
+                if split_modules:
+                    (tree / "jenkins/databricks/premerge-part2-modules.txt").write_text("\n".join(split_modules) + "\n")
+                plan = dict(phase="test", runtime="17.3", spark="4.0.0", mode=mode, reduced=reduced,
+                            test_type="pre-commit", targets=targets,
+                            source=dict(source, revision=revision))
+                with patch.multiple(driver, HOME=home, SOURCE=tree, MARKERS=markers, DBR_VERSION=version), \
+                        patch.object(driver, "verify_checkout"):
+                    result = driver.run_phase(plan, {"capture.py": cap}, work)
+                log_lines = invocations.read_text().splitlines() if invocations.exists() else []
+                return result, log_lines
+
+        # Missing target file on disk rejected before running test.sh.
+        res, calls = run_driver_targeted("TARGETED", ["missing_test.py::test_a"], False, "", existing_files=[])
+        self.assertEqual((res["ok"], res["exit"], res["stage"]), (False, 1, "test-inputs"))
+        self.assertEqual(calls, [])
+
+        # All targeted cases execute -> passes cleanly without fallback.
+        pass_script = (
+            'mkdir -p "__REPORTS__/run_dir-1"\n'
+            'echo \'<testsuite><testcase classname="csv_test" name="test_a"/></testsuite>\' '
+            '> "__REPORTS__/run_dir-1/TEST-pytest-1.xml"\n'
+        )
+        res, calls = run_driver_targeted("TARGETED", ["csv_test.py::test_a"], False, pass_script)
+        self.assertEqual((res["ok"], res["exit"], res["junit"], res["ready"]), (True, 0, [1, 0, 0], ["databricks"]))
+        self.assertNotIn("targeted_skipped_ok", res)
+        self.assertEqual(calls, ["TARGETED|csv_test.py::test_a|false"])
+
+        # Hard failures on failure XML, missing target, and empty XML even when reduced=True.
+        for label, xml_body in (
+            ("failure", '<testsuite><testcase classname="csv_test" name="test_a"><failure/></testcase></testsuite>'),
+            ("missing-target", '<testsuite><testcase classname="csv_test" name="test_other"/></testsuite>'),
+            ("empty-xml", '<testsuite/>'),
+        ):
+            with self.subTest(hard_fail=label):
+                bad_script = (
+                    'mkdir -p "__REPORTS__/run_dir-1"\n'
+                    f"echo '{xml_body}' > '__REPORTS__/run_dir-1/TEST-pytest-1.xml'\n"
+                )
+                res, _ = run_driver_targeted("TARGETED", ["csv_test.py::test_a"], True, bad_script)
+                self.assertEqual((res["ok"], res["exit"]), (False, 1))
+
+        # All collected & skipped: reduced=True -> passes with targeted_skipped_ok=True (no fallback).
+        skip_script = (
+            'mkdir -p "__REPORTS__/run_dir-1"\n'
+            'echo \'<testsuite><testcase classname="csv_test" name="test_a"><skipped/></testcase></testsuite>\' '
+            '> "__REPORTS__/run_dir-1/TEST-pytest-1.xml"\n'
+        )
+        res, calls = run_driver_targeted("TARGETED", ["csv_test.py::test_a"], True, skip_script)
+        self.assertEqual((res["ok"], res["exit"], res.get("targeted_skipped_ok")), (True, 0, True))
+        self.assertEqual(calls, ["TARGETED|csv_test.py::test_a|true"])
+
+        # All collected & skipped with reduced=False -> falls back in-place on warm cluster, excluding prior XMLs!
+        fallback_script = (
+            'if [[ -n "${DB_TARGET_TESTS:-}" ]]; then\n'
+            '  mkdir -p "__REPORTS__/run_dir-targeted"\n'
+            '  echo \'<testsuite>'
+            '<testcase classname="csv_test" name="test_a"><skipped/></testcase>'
+            '<testcase classname="parquet_test" name="test_p"><skipped/></testcase>'
+            '<testcase classname="delta_lake_test" name="test_d"><skipped/></testcase>'
+            '</testsuite>\' > "__REPORTS__/run_dir-targeted/TEST-pytest-targeted.xml"\n'
+            'else\n'
+            '  d="__REPORTS__/run_dir-fb-$TEST_MODE"\n'
+            '  mkdir -p "$d"\n'
+            '  echo \'<testsuite><testcase classname="fb" name="test_ok"/></testsuite>\' > "$d/TEST-pytest-fb.xml"\n'
+            'fi\n'
+        )
+        for label, mode, targets, expected_calls, expected_junit in (
+            ("delta-fallback", "DELTA_LAKE_ONLY", ["delta_lake_test.py::test_d"],
+             ["DELTA_LAKE_ONLY|delta_lake_test.py::test_d|false", "DELTA_LAKE_ONLY||false"], [1, 0, 0]),
+            ("part1-fallback", "TARGETED", ["csv_test.py::test_a"],
+             ["TARGETED|csv_test.py::test_a|false", "CI_PART1||false"], [1, 0, 0]),
+            ("part2-fallback", "TARGETED", ["parquet_test.py::test_p"],
+             ["TARGETED|parquet_test.py::test_p|false", "CI_PART2||false"], [1, 0, 0]),
+            ("both-parts-fallback", "TARGETED", ["csv_test.py::test_a", "parquet_test.py::test_p"],
+             ["TARGETED|csv_test.py::test_a parquet_test.py::test_p|false", "CI_PART2||false", "CI_PART1||false"], [2, 0, 0]),
+        ):
+            with self.subTest(fallback=label):
+                res, calls = run_driver_targeted(mode, targets, False, fallback_script, split_modules=("array_test.py",))
+                self.assertEqual((res["ok"], res["exit"], res["junit"], res["ready"]),
+                                 (True, 0, expected_junit, ["databricks"]))
+                self.assertNotIn("targeted_skipped_ok", res)
+                self.assertEqual(calls, expected_calls)
+
+        # _merge_consoles preserves bounded per-pass output from targeted + every fallback part.
+        with tempfile.TemporaryDirectory() as tmp_cons:
+            cons = Path(tmp_cons) / "console.json"
+            driver._merge_consoles(cons, [
+                ("targeted (TARGETED)", [b"targeted-out\n", b"", b"", b""]),
+                ("fallback (CI_PART2)", [b"part2-out\n", b"part2-err\n", b"", b""]),
+                ("fallback (CI_PART1)", [b"part1-out\n", b"", b"", b""]),
+            ])
+            merged = driver._read_console(cons)
+            self.assertIn(b"targeted-out", merged[0])
+            self.assertIn(b"part2-out", merged[0])
+            self.assertIn(b"part1-out", merged[0])
+            self.assertIn(b"part2-err", merged[1])
+
+        # fallback_modes_for mirrors all 4 test.sh DB_TEST_LAYOUT=timed guards.
+        with tempfile.TemporaryDirectory() as tmp_split:
+            src = Path(tmp_split)
+            (src / "jenkins" / "databricks").mkdir(parents=True)
+            (src / "jenkins" / "databricks" / "premerge-part2-modules.txt").write_text("array_test.py\n")
+            self.assertEqual(driver.fallback_modes_for("TARGETED", ["array_test.py::test_a"], src), ("CI_PART1",))
+            self.assertEqual(driver.fallback_modes_for(
+                "TARGETED", ["array_test.py::test_a"], src,
+                env={"TEST_TYPE": "pre-commit", "DB_TEST_LAYOUT": "legacy"}), ("CI_PART1",))
+            self.assertEqual(driver.fallback_modes_for(
+                "TARGETED", ["array_test.py::test_a"], src,
+                env={"TEST_TYPE": "pre-commit", "DB_TEST_LAYOUT": "timed"}), ("CI_PART2",))
+            self.assertEqual(driver.fallback_modes_for(
+                "TARGETED", ["array_test.py::test_a"], src,
+                env={"TEST_TYPE": "nightly", "DB_TEST_LAYOUT": "timed"}), ("CI_PART1",))
+            self.assertEqual(driver.fallback_modes_for(
+                "TARGETED", ["array_test.py::test_a"], src,
+                env={"TEST_TYPE": "pre-commit", "DB_TEST_LAYOUT": "timed", "LOCAL_JAR_PATH": "/tmp/jars"}), ("CI_PART1",))
+
 
 if __name__ == "__main__":
     unittest.main()

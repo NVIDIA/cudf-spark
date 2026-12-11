@@ -15,6 +15,7 @@ import sys
 from console_filter import public_lines
 from profiles import CLOUD, secret_names
 from runtimes import SPARK_VERSION, runtime_label
+from source import VALID_MODES, validate_targets
 
 
 HERE = Path(__file__).resolve().parent
@@ -22,6 +23,8 @@ DB = HERE.parents[2] / "jenkins/databricks"
 sys.path.insert(0, str(DB))  # Trusted checkout, also with python -I.
 from https_transport_v2 import WORKSPACE_URL, command_context, run_driver, workspace_api
 from workload_v2 import SUBMODULES, TEST_MODES, TEST_TYPES, gitlinks, validate_source
+
+ALLOWED_MODES = tuple(dict.fromkeys((*TEST_MODES, *VALID_MODES)))
 
 CLEAN_ENV = {"PATH": os.defpath, "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1",
              "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
@@ -79,25 +82,29 @@ def creator_name(profile):
     return creator
 
 
-def attempt_env(profile, runtime, spark, part, reduced, directory):
+def attempt_env(profile, runtime, spark, part, reduced, directory, targets=None):
     """Build the provider environment for the selected runtime and test part."""
     creator_name(profile)
     runtime_label(runtime)
     test_type = os.environ.get("TEST_TYPE")
     if test_type not in TEST_TYPES:
         raise ValueError("Missing or unsupported Databricks TEST_TYPE")
-    if (not re.fullmatch(SPARK_VERSION, spark) or part not in TEST_MODES
+    if (not re.fullmatch(SPARK_VERSION, spark) or part not in ALLOWED_MODES
             or type(reduced) is not bool):
         raise ValueError("Invalid Databricks test selection")
+    validated_targets = validate_targets(targets, part)
     cfg = profile_config(profile)
     for key in ("driver", "worker"):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", cfg[key]):
             raise ValueError("Invalid configured node type")
-    return {**cleanup_env(profile),
-            "DATABRICKS_CLOUD": CLOUD[profile], "DATABRICKS_DRIVER": cfg["driver"],
-            "DATABRICKS_WORKER": cfg["worker"], "NUM_WORKERS": "0",
-            "DATABRICKS_RUNTIME": runtime + ".x-gpu-ml-scala2.13", "BASE_SPARK_VERSION": spark, "TEST_TYPE": test_type,
-            "EXTRA_ENVS": f"TEST_MODE={part},REDUCED_IT={str(reduced).lower()}"}
+    env = {**cleanup_env(profile),
+           "DATABRICKS_CLOUD": CLOUD[profile], "DATABRICKS_DRIVER": cfg["driver"],
+           "DATABRICKS_WORKER": cfg["worker"], "NUM_WORKERS": "0",
+           "DATABRICKS_RUNTIME": runtime + ".x-gpu-ml-scala2.13", "BASE_SPARK_VERSION": spark, "TEST_TYPE": test_type,
+           "EXTRA_ENVS": f"TEST_MODE={part},REDUCED_IT={str(reduced).lower()}"}
+    if validated_targets is not None:
+        env["DB_TARGETS_JSON"] = json.dumps(validated_targets, separators=(",", ":"))
+    return env
 
 
 def report_console(snapshot, phase, rc):
@@ -135,15 +142,22 @@ def run_workload(phase, env, cluster_id, directory, source):
     validate_source(source)
     if cluster_id != env["DATABRICKS_CLUSTER_ID"] or phase not in ("build", "test"):
         raise ValueError("Unexpected workload cluster or phase")
-    options = re.fullmatch(r"TEST_MODE=(CI_PART[12]|DELTA_LAKE_ONLY),REDUCED_IT=(true|false)", env["EXTRA_ENVS"])
+    options = re.fullmatch(r"TEST_MODE=(CI_PART[12]|DELTA_LAKE_ONLY|TARGETED|BUILD_ONLY),REDUCED_IT=(true|false)",
+                           env["EXTRA_ENVS"])
     spark = env["BASE_SPARK_VERSION"]
     if not options or not re.fullmatch(SPARK_VERSION, spark):
         raise ValueError("Invalid remote workload selection")
     runtime = env["DATABRICKS_RUNTIME"].removesuffix(".x-gpu-ml-scala2.13")
     runtime_label(runtime)
     mode = options[1]
+    if mode == "BUILD_ONLY" and phase != "build":
+        raise ValueError("BUILD_ONLY only supports the build phase")
+    raw_targets = env.get("DB_TARGETS_JSON")
+    targets = validate_targets(json.loads(raw_targets) if raw_targets else None, mode)
     plan = dict(source=source, runtime=runtime, spark=spark, mode=mode, phase=phase,
                 reduced=options[2] == "true")
+    if targets is not None:
+        plan["targets"] = targets
     if phase == "test":
         plan["test_type"] = env["TEST_TYPE"]
     files = {"capture.py": (HERE / "capture_console.py").read_text()}
@@ -182,12 +196,21 @@ def finish_phase(plan, report, snapshot):
         suffix = f", {detail}" if safe else ""
         print(f"Databricks {phase}: {reason} failed (exit={rc}{suffix})", flush=True)
     if phase == "test":
+        if mode == "BUILD_ONLY":
+            raise RuntimeError("BUILD_ONLY does not support a test phase")
         counts = report.get("junit")
         if not isinstance(counts, list) or len(counts) != 3 or any(type(x) is not int or not 0 <= x <= 10**8 for x in counts):
             return rc or 1
         total, skipped, failed = counts
         print(f"Databricks pytest JUnit: {total} cases, {skipped} skipped, {failed} failed", flush=True)
         expected = ["databricks", "upstream"] if mode == "CI_PART1" else ["databricks"]
-        if total <= skipped or failed or report.get("ready") != expected:
+        targeted_skipped_ok = (
+            bool(plan.get("reduced"))
+            and bool(plan.get("targets"))
+            and mode in ("TARGETED", "DELTA_LAKE_ONLY")
+            and report.get("targeted_skipped_ok") is True
+            and total > 0
+        )
+        if (total <= skipped and not targeted_skipped_ok) or failed or report.get("ready") != expected:
             return rc or 1
     return rc if rc or stage == "complete" else 1

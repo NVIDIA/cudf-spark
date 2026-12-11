@@ -6,7 +6,8 @@
 Examples: README.md -> skip; delta-lake/common/Foo.scala -> DELTA_LAKE_ONLY on all DBRs;
 delta-lake/delta-spark410db183/Foo.scala -> DELTA_LAKE_ONLY on DBR 18.3;
 sql-plugin/src/main/spark410db183/Bar.scala (carryForward=none for 410db183) -> CI_PART1/2 on DBR 18.3;
-README.md + [databricks] -> full run; [skip ci] + [databricks] -> skip.
+cast_test.py (+1 case) + [databricks] -> TARGETED; delta_lake_test.py (+1 case) -> DELTA_LAKE_ONLY + targets;
+tests/.../FooSuite.scala + [databricks] -> BUILD_ONLY; [skip ci] + [databricks] -> skip.
 """
 
 import argparse
@@ -31,11 +32,16 @@ from impact_common import (
     matches_ignore,
     parse_shim_selectors,
     read_git_blob,
+    validate_it_special_phases,
 )
+from it import TARGET_RE, TEST_ROOT
+import it_impact
 from runtimes import PROVIDER
 
 DEFAULT_MODES = ["CI_PART1", "CI_PART2"]
 DELTA_MODES = ["DELTA_LAKE_ONLY"]
+TARGETED_MODES = ["TARGETED"]
+BUILD_ONLY_MODES = ["BUILD_ONLY"]
 MARKER_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", re.ASCII)
 
 
@@ -93,6 +99,38 @@ def _parse_single_runtime(raw, label):
     }
 
 
+def _parse_targeted(raw, label):
+    """Validate optional cluster.targeted narrowing rules from paths.json."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or raw.keys() != {"exclude_files", "exclude_markers", "max_targets"}:
+        raise ValueError(f"Invalid {label}")
+    exclude_files = raw["exclude_files"]
+    if not isinstance(exclude_files, list) or not all(isinstance(s, str) and s for s in exclude_files):
+        raise ValueError(f"Invalid {label}.exclude_files")
+    exclude_markers = raw["exclude_markers"]
+    if (not isinstance(exclude_markers, list)
+            or not all(isinstance(s, str) and MARKER_NAME.fullmatch(s) for s in exclude_markers)):
+        raise ValueError(f"Invalid {label}.exclude_markers")
+    max_targets = raw["max_targets"]
+    if type(max_targets) is not int or max_targets <= 0:
+        raise ValueError(f"Invalid {label}.max_targets")
+    return {
+        "exclude_files": frozenset(exclude_files),
+        "exclude_markers": frozenset(exclude_markers),
+        "max_targets": max_targets,
+    }
+
+
+def _parse_build_only_prefixes(raw, label):
+    """Validate optional cluster.build_only_prefixes narrowing rules from paths.json."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw or not all(isinstance(s, str) and s for s in raw):
+        raise ValueError(f"Invalid {label}")
+    return tuple(raw)
+
+
 def _load_cluster_rules(repo=None, base=None):
     """Read cluster path and narrowing rules, enforcing target-branch policy when available."""
     rules = json.loads((HERE / "paths.json").read_text())["cluster"]
@@ -105,6 +143,10 @@ def _load_cluster_rules(repo=None, base=None):
     _compile_regex_list(exclude_patterns, "Databricks cluster.exclude_regex")
     delta_only = _parse_delta_only(rules.get("delta_only"), "Databricks cluster.delta_only")
     single_runtime = _parse_single_runtime(rules.get("single_runtime"), "Databricks cluster.single_runtime")
+    targeted = _parse_targeted(rules.get("targeted"), "Databricks cluster.targeted")
+    build_only_prefixes = _parse_build_only_prefixes(
+        rules.get("build_only_prefixes"), "Databricks cluster.build_only_prefixes"
+    )
     if repo is not None and base is not None:
         base_rules_raw = read_git_blob(repo, base, ".github/workflows/gpu-ci/impact-rules.json", optional=True)
         if base_rules_raw is not None:
@@ -131,12 +173,16 @@ def _load_cluster_rules(repo=None, base=None):
             exclusive = list(dict.fromkeys([*base_exclusive, *exclusive]))
             base_exclude_set = set(base_exclude)
             exclude_patterns = [pat for pat in exclude_patterns if pat in base_exclude_set]
-            # Read narrowing rules strictly from base (old 2-key base fails closed to None).
+            # Read narrowing rules strictly from base (older bases without optional keys fail closed to None).
             delta_only = _parse_delta_only(base_cluster.get("delta_only"), "base Databricks cluster.delta_only")
             single_runtime = _parse_single_runtime(
                 base_cluster.get("single_runtime"), "base Databricks cluster.single_runtime"
             )
-    return patterns, exclusive, exclude_patterns, ignored, delta_only, single_runtime
+            targeted = _parse_targeted(base_cluster.get("targeted"), "base Databricks cluster.targeted")
+            build_only_prefixes = _parse_build_only_prefixes(
+                base_cluster.get("build_only_prefixes"), "base Databricks cluster.build_only_prefixes"
+            )
+    return patterns, exclusive, exclude_patterns, ignored, delta_only, single_runtime, targeted, build_only_prefixes
 
 
 def _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns):
@@ -155,7 +201,7 @@ def _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns):
 
 def cluster_impact(paths, *, repo=None, base=None):
     """Decide whether the non-documentation paths need a Databricks cluster."""
-    patterns, exclusive, exclude_patterns, ignored, _, _ = _load_cluster_rules(repo, base)
+    patterns, exclusive, exclude_patterns, ignored, _, _, _, _ = _load_cluster_rules(repo, base)
     match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
     for path in _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns):
         if path in exclusive or match.search(path):
@@ -240,15 +286,170 @@ def _is_pure_delta(repo, base, merge, path, delta_only):
     return False
 
 
-def _select_modes(repo, base, merge, effective_paths, delta_only):
-    """Narrow to DELTA_LAKE_ONLY only when every effective changed file is pure Delta-only."""
+def _is_all_pure_delta(repo, base, merge, effective_paths, delta_only):
+    """Return True when every effective changed path is verified pure Delta-only."""
     try:
-        if delta_only and effective_paths and all(
-                _is_pure_delta(repo, base, merge, path, delta_only) for path in effective_paths):
-            return list(DELTA_MODES)
+        return bool(delta_only and effective_paths and all(
+            _is_pure_delta(repo, base, merge, path, delta_only) for path in effective_paths
+        ))
     except Exception as exc:
-        print(f"::warning::Databricks mode narrowing failed; using default modes: {exc}", file=sys.stderr)
-    return list(DEFAULT_MODES)
+        print(f"::warning::Databricks Delta narrowing failed; skipping DELTA_LAKE_ONLY: {exc}", file=sys.stderr)
+        return False
+
+
+def _load_it_rules(repo, base):
+    """Load standalone pytest_decorators and it_special_phases strictly from base when available."""
+    raw = read_git_blob(repo, base, ".github/workflows/gpu-ci/impact-rules.json", optional=True)
+    if raw is not None:
+        rules = json.loads(raw)
+    else:
+        rules = json.loads((GPU_CI_DIR / "impact-rules.json").read_text())
+    if not isinstance(rules, dict):
+        raise ValueError("Invalid GPU impact rules")
+    decorators = rules.get("pytest_decorators")
+    if not isinstance(decorators, list) or not all(isinstance(s, str) and s for s in decorators):
+        raise ValueError("Invalid pytest_decorators in GPU impact rules")
+    special_phases = rules.get("it_special_phases")
+    if special_phases is not None:
+        special_phases = validate_it_special_phases(special_phases)
+    return tuple(decorators), special_phases
+
+
+def _target_has_excluded_marker_at(repo, rev, target, excluded_markers):
+    """Return True if a targeted pytest file or node references any excluded marker at rev."""
+    if not excluded_markers:
+        return False
+    rel, _, func_name = target.partition("::")
+    full_path = (TEST_ROOT / rel).as_posix()
+    raw = read_git_blob(repo, rev, full_path, optional=True)
+    if raw is None:
+        return False
+    mod = it_impact._parse_module(raw.decode("utf-8"))
+    if mod is None:
+        return True
+    if not func_name:
+        return bool(it_impact._special_markers_in_node(mod["tree"], excluded_markers))
+    if not mod["pm_simple"]:
+        return True
+    defs = it_impact._module_defs_by_name(mod["non_tests"])
+    fn = mod["tests"].get(func_name)
+    nodes = list(mod["pm_marks"]) + (list(fn.decorator_list) if fn is not None else [])
+    pending, visited = set(), set()
+    for node in nodes:
+        if it_impact._special_markers_in_node(node, excluded_markers):
+            return True
+        pending.update(s.id for s in ast.walk(node) if isinstance(s, ast.Name) and isinstance(s.ctx, ast.Load))
+    while pending:
+        name = pending.pop()
+        if name in visited or name not in defs:
+            continue
+        visited.add(name)
+        for defn in defs[name]:
+            if it_impact._special_markers_in_node(defn, excluded_markers):
+                return True
+            pending.update(s.id for s in ast.walk(defn) if isinstance(s, ast.Name) and isinstance(s.ctx, ast.Load))
+    return False
+
+
+def _target_has_excluded_marker(repo, base, merge, target, excluded_markers):
+    """Return True if a targeted pytest file or node references any excluded marker on base or merge."""
+    return any(_target_has_excluded_marker_at(repo, rev, target, excluded_markers) for rev in (base, merge))
+
+
+def _classify_target_delta(repo, base, merge, target, delta_only):
+    """Classify one selected pytest target on base+merge as 'delta', 'non_delta', or 'mixed'."""
+    required_markers = (
+        delta_only["required_markers"]
+        if delta_only is not None
+        else frozenset({"delta_lake", "pytest.mark.delta_lake"})
+    )
+    delta_names = frozenset(m.rsplit(".", 1)[-1] for m in required_markers)
+    rel, _, func_name = target.partition("::")
+    full_path = (TEST_ROOT / rel).as_posix()
+    if not func_name:
+        if delta_only is not None and _all_tests_marked_delta_lake(repo, base, merge, full_path, required_markers):
+            return "delta"
+        if not _target_has_excluded_marker(repo, base, merge, target, delta_names):
+            return "non_delta"
+        return "mixed"
+    states = set()
+    for rev in (base, merge):
+        raw = read_git_blob(repo, rev, full_path, optional=True)
+        if raw is None:
+            if rev == merge:
+                return "mixed"
+            continue
+        try:
+            source_text = raw.decode("utf-8")
+            mod = it_impact._parse_module(source_text)
+        except (SyntaxError, UnicodeDecodeError, RecursionError):
+            return "mixed"
+        if mod is None or not mod["pm_simple"]:
+            return "mixed"
+        fn = mod["tests"].get(func_name)
+        if fn is None:
+            if rev == merge:
+                return "mixed"
+            continue
+        is_marked = (
+            _pytestmark_has_delta_lake(mod["tree"], required_markers)
+            or any(_expr_is_delta_marker(d, required_markers) for d in fn.decorator_list)
+        )
+        if is_marked:
+            states.add("delta")
+        elif not _target_has_excluded_marker_at(repo, rev, target, delta_names):
+            states.add("non_delta")
+        else:
+            return "mixed"
+    if states == {"delta"}:
+        return "delta" if delta_only is not None else "mixed"
+    if states == {"non_delta"}:
+        return "non_delta"
+    return "mixed"
+
+
+def _select_targets(repo, base, merge, effective_paths, targeted, delta_only):
+    """Return (mode, targets) for pure Python IT diffs, or (None, None) when full mode is required."""
+    if not targeted or not effective_paths:
+        return None, None
+    exclude_files = targeted["exclude_files"]
+    for path in effective_paths:
+        rel_path = Path(path)
+        if not rel_path.is_relative_to(TEST_ROOT):
+            return None, None
+        if rel_path.relative_to(TEST_ROOT).as_posix() in exclude_files:
+            return None, None
+    try:
+        decorators, special_phases = _load_it_rules(repo, base)
+        by_shard = it_impact.affected_cases(
+            Path(repo), base, merge, effective_paths, decorators, special_phases=special_phases
+        )
+        if not by_shard or any(nodes is None or not nodes for nodes in by_shard.values()):
+            return None, None
+        targets = sorted({node for nodes in by_shard.values() for node in nodes})
+        if not targets or len(targets) > targeted["max_targets"]:
+            return None, None
+        excluded_markers = {m.rsplit(".", 1)[-1] for m in targeted["exclude_markers"]}
+        kinds = set()
+        for target in targets:
+            if not TARGET_RE.fullmatch(target):
+                return None, None
+            if target.split("::", 1)[0] in exclude_files:
+                return None, None
+            if _target_has_excluded_marker(repo, base, merge, target, excluded_markers):
+                return None, None
+            kind = _classify_target_delta(repo, base, merge, target, delta_only)
+            if kind == "mixed":
+                return None, None
+            kinds.add(kind)
+        if kinds == {"delta"}:
+            return DELTA_MODES[0], targets
+        if kinds == {"non_delta"}:
+            return TARGETED_MODES[0], targets
+        return None, None
+    except Exception as exc:
+        print(f"::warning::Databricks targeted selection failed; falling back to mode selection: {exc}", file=sys.stderr)
+        return None, None
 
 
 def _db_profile_metadata(repo, rev, pom_cache):
@@ -400,36 +601,67 @@ def select(repo, base, head, merge, title):
 
     modes = list(DEFAULT_MODES)
     runtimes = None
+    targets = None
     title = title.lower()
     if "[skip ci]" in title:
         run, reason = False, "skip-ci-title"
-    elif "[databricks]" in title:
-        run, reason = True, "databricks-title"
     else:
+        force_db = "[databricks]" in title
         try:
-            diff = git("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff",
+            diff = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff",
                        "--no-textconv", "--ignore-submodules=none", base, merge, "--")
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             run, reason = True, "changed-paths-unavailable"
         else:
             try:
-                paths = diff.rstrip(b"\0").split(b"\0") if diff else []
-                patterns, exclusive, exclude_patterns, ignored, delta_only, single_runtime = _load_cluster_rules(
-                    repo, base
-                )
+                raw_fields = diff.rstrip(b"\0").split(b"\0") if diff else []
+                if len(raw_fields) % 2:
+                    raise ValueError("Unexpected raw git diff output")
+                paths = []
+                unsafe_mode_paths = set()
+                for idx in range(0, len(raw_fields), 2):
+                    meta = raw_fields[idx].decode("ascii").lstrip(":").split()
+                    raw_path = raw_fields[idx + 1]
+                    if len(meta) != 5 or meta[4] not in ("A", "M", "D"):
+                        raise ValueError(f"Unsupported diff entry: {meta!r}")
+                    old_mode, new_mode, status = meta[0], meta[1], meta[4]
+                    paths.append(raw_path)
+                    allowed_regular = (
+                        (status == "A" and old_mode == "000000" and new_mode in ("100644", "100755"))
+                        or (status == "D" and old_mode in ("100644", "100755") and new_mode == "000000")
+                        or (status == "M" and old_mode == new_mode and new_mode in ("100644", "100755"))
+                    )
+                    if not allowed_regular:
+                        unsafe_mode_paths.add(raw_path.decode("utf-8", errors="surrogateescape"))
+                (patterns, exclusive, exclude_patterns, ignored, delta_only,
+                 single_runtime, targeted, build_only_prefixes) = _load_cluster_rules(repo, base)
                 effective = _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns)
                 match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
-                run = any(path in exclusive or match.search(path) for path in effective)
-                reason = "databricks-path" if run else "no-databricks-impact"
-                if run:
-                    modes = _select_modes(repo, base, merge, effective, delta_only)
+                path_run = any(path in exclusive or match.search(path) for path in effective)
+                run = path_run or force_db
+                reason = "databricks-path" if path_run else ("databricks-title" if force_db else "no-databricks-impact")
+                if run and not (unsafe_mode_paths & set(effective)):
+                    pure_delta = _is_all_pure_delta(repo, base, merge, effective, delta_only)
                     runtimes = _select_runtimes(repo, base, merge, effective, single_runtime)
+                    target_mode, selected_targets = _select_targets(
+                        repo, base, merge, effective, targeted, delta_only
+                    )
+                    if target_mode is not None and selected_targets is not None:
+                        modes = [target_mode]
+                        targets = selected_targets
+                    elif (force_db and not path_run and build_only_prefixes is not None
+                          and effective and all(p.startswith(build_only_prefixes) for p in effective)):
+                        modes = list(BUILD_ONLY_MODES)
+                    elif pure_delta:
+                        modes = list(DELTA_MODES)
+                    else:
+                        modes = list(DEFAULT_MODES)
             except Exception as exc:
                 print(
                     f"::warning::Databricks impact selection failed; running full default CI_PART1/CI_PART2 across all runtimes: {exc}",
                     file=sys.stderr,
                 )
-                run, reason, modes, runtimes = True, "impact-fallback", list(DEFAULT_MODES), None
+                run, reason, modes, runtimes, targets = True, "impact-fallback", list(DEFAULT_MODES), None, None
 
     return {
         "run": run,
@@ -437,6 +669,7 @@ def select(repo, base, head, merge, title):
         "reason": reason,
         "modes": modes,
         "runtimes": runtimes,
+        "targets": targets,
     }
 
 

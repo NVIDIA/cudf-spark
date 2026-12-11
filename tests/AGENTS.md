@@ -15,5 +15,9 @@
   prefix or change which Spark shims run in premerge, update
   `ut_rules.versioned_path_prefixes` in
   [impact-rules.json](../.github/workflows/gpu-ci/impact-rules.json) and
-  [gpu-ci-suites.json](../.github/gpu-ci-suites.json). See
+  [gpu-ci-suites.json](../.github/gpu-ci-suites.json). When migrating Scala 2.12
+  tests from Spark 3.3.0 to 3.4.0, also update the GHA GPU CI default shim in
+  [gpu-ci-suites.json](../.github/gpu-ci-suites.json) and
+  [releases.json](../.github/actions/spark-archive-cache/releases.json) (Spark
+  3.4.0 is already pre-warmed) before Blossom CI is deprecated. See
   [the standalone GPU CI guide](../.github/workflows/gpu-ci/AGENTS.md).

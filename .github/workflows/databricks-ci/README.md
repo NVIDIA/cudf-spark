@@ -2,26 +2,34 @@
 
 GitHub-hosted `ubuntu-latest` runners coordinate the jobs over HTTPS. The
 Databricks GPU clusters run the builds and tests alongside standalone UT and IT.
-A `[databricks]` title selects both test parts (`CI_PART1`, `CI_PART2`) for every
-supported DBR. Otherwise, a Databricks path match selects only what the diff can
-affect: pure Delta Lake changes (`delta-lake/**` or `@delta_lake`-marked
-`delta_*_test.py`, excluding shared helpers such as `delta_lake_utils.py`) narrow
-to `DELTA_LAKE_ONLY` (`db-<runtime>-delta`), and changes confined to single-DBR
-shim files (verified via `shimpler` `carryForward=none` on both base and merge)
-or single-DBR `delta-lake/delta-spark<shim>/` modules narrow to that DBR.
-`[reduced-it]` changes the tests, not selection; `[skip ci]` wins. A verified
-no-impact change needs no cluster.
-For a documentation-only PR, use `[databricks] [reduced-it]` in the title
-before requesting `/ok to test` to run reduced Databricks tests without
-standalone UT or IT. Each runtime/part job in **GPU CI** runs its own workload and
+A `[databricks]` title forces Databricks selection (`run=true`) while still
+applying path, mode, runtime, and target narrowing rules: pure Python integration
+test edits narrow via `gpu-ci/it_impact.affected_cases` (respecting
+`cluster.targeted` exclusions and `max_targets`) to `TARGETED`
+(`db-<runtime>-targeted`) or `DELTA_LAKE_ONLY` (`db-<runtime>-delta`) with
+explicit `targets`; `[databricks]` PRs without a Databricks path match whose
+non-empty effective paths are all confined to `cluster.build_only_prefixes` run
+`BUILD_ONLY` (`db-<runtime>-build`, build phase only — documentation-only and
+workflow-only PRs with `[databricks]` have no effective paths and still select
+both test parts); pure Delta Lake changes
+(`delta-lake/**` or `@delta_lake`-marked `delta_*_test.py`, excluding shared
+helpers such as `delta_lake_utils.py`) narrow to `DELTA_LAKE_ONLY`; single-DBR
+shim files (`carryForward=none` on both base and merge) or single-DBR
+`delta-lake/delta-spark<shim>/` modules narrow to that DBR; all other selected
+changes run both test parts (`CI_PART1`, `CI_PART2`).
+`[reduced-it]` changes the tests, not selection (under `[reduced-it]`, targeted
+runs accept collected-but-all-skipped targets via `targeted_skipped_ok`);
+`[skip ci]` wins. A verified no-impact change needs no cluster.
+Each runtime/part job in **GPU CI** runs its own workload and
 shows its build and test logs. Failed or missing results block the **GPU CI gate**.
 
 [paths.json](paths.json) separates the CPU helper-test paths from the cluster
-selection and narrowing rules (`cluster.include_regex`, `cluster.exclusive_files`,
-`cluster.delta_only`, and `cluster.single_runtime`). Narrowing rules are read from
-the target base branch so a PR cannot weaken its own coverage; older target
-branches without `delta_only` or `single_runtime` default to full `CI_PART1`/`CI_PART2`
-across all supported DBRs.
+selection and narrowing rules (`cluster.include_regex`, `cluster.exclude_regex`,
+`cluster.exclusive_files`, `cluster.delta_only`, `cluster.single_runtime`,
+`cluster.targeted`, and `cluster.build_only_prefixes`). Narrowing rules are read
+strictly from the target base branch so a PR cannot weaken its own coverage; older
+target branches without optional narrowing sections fail closed to full
+`CI_PART1`/`CI_PART2` across all supported DBRs.
 
 On the driver, the [build script](../../../jenkins/databricks/build.sh) caches the
 maven distribution and the [test script](../../../jenkins/databricks/test.sh)

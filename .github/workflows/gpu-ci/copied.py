@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE.parent / "databricks-ci"))
 from job_receipts import require_jobs
 from profiles import secret_names
 from source import (MODE_SLUGS, RELEASE_VERSION, api, check, db_rows, eligible_branch,
-                    eligible_target, standalone_rows, title_policy)
+                    eligible_target, standalone_rows, title_policy, validate_targets)
 from standalone import active_copy
 
 
@@ -84,6 +84,7 @@ def result():
         check(row["kind"] == "databricks" and re.fullmatch(r"[0-9]+\.[0-9]+", row["runtime"])
               and slug is not None and row["group"] == f"db-{row['runtime']}-{slug}",
               "Invalid Databricks group")
+        validate_targets(row.get("targets"), row["mode"])
         steps[f"Databricks {row['runtime']} / {row['mode']} / Cell"] = (
             "Verify the selected revision", "Build and test on Databricks")
     for row in rows:

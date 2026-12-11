@@ -13,13 +13,12 @@
     "*.svg",
     ".github/CODEOWNERS",
     ".github/copy-pr-bot.yaml",
+    ".github/workflows/*",
     "jenkins/dependency-check.sh",
     "jenkins/Dockerfile-blossom.integration.ubuntu",
     "jenkins/Dockerfile-blossom.integration.rocky"
   ],
   "file_owners": {
-    ".github/workflows/gpu-ci/check-reports.py": "unit",
-    ".github/workflows/gpu-ci/it.sh": "integration",
     "integration_tests/conftest.py": "integration",
     "integration_tests/pytest.ini": "integration",
     "integration_tests/run_path_character_tests.sh": "integration",
@@ -31,22 +30,42 @@
   "path_owners": {
     "tests/**": "unit",
     "scala2.13/tests/**": "unit",
+    "sql-plugin/src/test/**": "unit",
+    "scala2.13/sql-plugin/src/test/**": "unit",
+    "udf-compiler/src/test/**": "unit",
+    "scala2.13/udf-compiler/src/test/**": "unit",
     "integration_tests/src/test/scala/**": "unit",
     "integration_tests/src/test/spark*/**": "unit",
     "integration_tests/src/main/python/**": "integration",
-    "sql-plugin/src/main/spark*db*/**/*.scala": "databricks_shim",
-    "sql-plugin/src/main/spark*db*/**/*.java": "databricks_shim",
+    "sql-plugin/src/main/spark*/**/*.scala": "product_shim",
+    "sql-plugin/src/main/spark*/**/*.java": "product_shim",
     "delta-lake/delta-spark*db*/**": "databricks_only",
     "scala2.13/delta-lake/delta-spark*db*/**": "databricks_only",
     "delta-lake/common/src/main/databricks/**": "databricks_only",
     "delta-lake/common/src/main/db-*/**": "databricks_only",
     "jenkins/databricks/**": "databricks_only",
+    "delta-lake/delta-40x/**": "delta_213",
+    "delta-lake/delta-41x/**": "delta_213",
+    "delta-lake/delta-42x/**": "delta_213",
+    "delta-lake/delta-43x/**": "delta_213",
+    "scala2.13/delta-lake/delta-40x/**": "delta_213",
+    "scala2.13/delta-lake/delta-41x/**": "delta_213",
+    "scala2.13/delta-lake/delta-42x/**": "delta_213",
+    "scala2.13/delta-lake/delta-43x/**": "delta_213",
     "iceberg/**": "iceberg",
     "iceberg-common/**": "iceberg",
     "scala2.13/iceberg/**": "iceberg",
     "scala2.13/iceberg-common/**": "iceberg"
   },
   "module_routes": {
+    "delta_213": {
+      "unit": {
+        "scalas": ["2.13"]
+      },
+      "integration": {
+        "scalas": ["2.13"]
+      }
+    },
     "iceberg": {
       "unit": "full",
       "integration": {
@@ -66,6 +85,7 @@
     },
     "versioned_path_prefixes": [
       "tests/src/test/",
+      "sql-plugin/src/test/",
       "integration_tests/src/test/"
     ],
     "scala_suite_mixins": [
@@ -100,6 +120,7 @@
       "iceberg_fast_test"
     ],
     "excluded_shell_refs": [
+      ".github/workflows/**",
       "jenkins/databricks/**",
       "jenkins/spark-tests.sh"
     ]
