@@ -1341,8 +1341,13 @@ case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
     GpuOverrideUtil.tryOverride { plan =>
       // Note that we disregard the GPU plan returned here and instead rely on side effects of
       // tagging the underlying SparkPlan.
-      val converted = GpuOverrides().applyWithContext(plan, Some("AQE Query Stage Prep"))
-      DriverlessBroadcastStage.tagEligibleBuilds(plan, converted)
+      if (plan.conf.adaptiveExecutionEnabled &&
+          RapidsConf.DRIVERLESS_BROADCAST_ENABLED.get(plan.conf)) {
+        val converted = GpuOverrides().applyWithContext(plan, Some("AQE Query Stage Prep"))
+        DriverlessBroadcastStage.tagEligibleBuilds(plan, converted)
+      } else {
+        GpuOverrides().applyTagOnly(plan)
+      }
       // return the original plan which is now modified as a side-effect of invoking GpuOverrides
       plan
     }(sparkPlan)
@@ -1427,6 +1432,19 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
       val optimizations = GpuOverrides.getOptimizations(wrap, conf)
       wrap.runAfterTagRules()
       GpuOverrides.PlanTagged(wrap, optimizations)
+    }
+  }
+
+  private[rapids] def applyTagOnly(plan: SparkPlan): Unit = {
+    val conf = new RapidsConf(plan.conf)
+    if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
+      var updatedPlan = updateForAdaptivePlan(plan, conf)
+      updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
+      tagPlanForOverrides(updatedPlan, conf)
+    } else if (conf.isSqlEnabled && conf.isSqlExplainOnlyEnabled) {
+      var updatedPlan = updateForAdaptivePlan(plan, conf)
+      updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
+      GpuOverrides.explainCatalystSQLPlan(updatedPlan, conf)
     }
   }
 
