@@ -37,6 +37,23 @@ import org.apache.spark.sql.delta.rapids.commands.GpuOptimizeExecutor
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.AutoCompactPartitionStats
 import org.apache.spark.sql.rapids.shims.SparkSessionUtils
+import org.apache.spark.util.{Utils => SparkUtils}
+
+/** Runs a block on a cloned session with the plugin disabled, i.e. on the CPU. */
+private[delta] object GpuAutoCompactCpuSession {
+  def run[T](spark: SparkSession,
+      release: SparkSession => Unit = SparkSessionUtils.releaseClonedSession)
+      (body: SparkSession => T): T = {
+    val cpuSpark = SparkSessionUtils.cloneSession(spark)
+    // A failure to release the clone is attached to, and must not mask, the body's failure.
+    SparkUtils.tryWithSafeFinally {
+      cpuSpark.conf.set(RapidsConf.SQL_ENABLED.key, "false")
+      SparkSessionUtils.withActiveSession(cpuSpark)(body(cpuSpark))
+    } {
+      release(cpuSpark)
+    }
+  }
+}
 
 trait GpuAutoCompactBase extends AutoCompactBase {
   protected def getTableId(deltaLog: DeltaLog): String
@@ -117,15 +134,9 @@ trait GpuAutoCompactBase extends AutoCompactBase {
       // compaction and the caller's session, which may be shared with other threads, is untouched.
       logInfo("Auto Compaction is falling back to the CPU because deletion vector writes " +
         "are enabled")
-      val cpuSpark = SparkSessionUtils.cloneSession(spark)
-      try {
-        cpuSpark.conf.set(RapidsConf.SQL_ENABLED.key, "false")
-        SparkSessionUtils.withActiveSession(cpuSpark) {
-          super.compact(cpuSpark, deltaLog, catalogTable, partitionPredicates, opType,
-            maxDeletedRowsRatio)
-        }
-      } finally {
-        SparkSessionUtils.releaseClonedSession(cpuSpark)
+      GpuAutoCompactCpuSession.run(spark) { cpuSpark =>
+        super.compact(cpuSpark, deltaLog, catalogTable, partitionPredicates, opType,
+          maxDeletedRowsRatio)
       }
     } else {
       gpuCompact(spark, deltaLog, snapshot, catalogTable, partitionPredicates, opType,
