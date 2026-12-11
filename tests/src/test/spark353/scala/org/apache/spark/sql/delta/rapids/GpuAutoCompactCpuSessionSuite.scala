@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["353","359","401","402","411"],"carryForward":"none"}
+{"spark":["353","401"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.delta.rapids
 
