@@ -346,7 +346,7 @@ class TestArtifactSelection:
         "artifact_id,version",
         [
             ("rapids-4-spark_2.12", "26.06.0"),
-            ("cudf-spark_2.12", "26.12.0-SNAPSHOT"),
+            ("cudf-spark_2.12", "26.12.0"),
         ],
     )
     def test_maven_propagates_artifact_id(self, tmp_path, artifact_id, version):
@@ -395,7 +395,7 @@ class TestArtifactSelection:
 
     @pytest.mark.parametrize("artifact_id", ["rapids-4-spark_2.12", "cudf-spark_2.12"])
     def test_extracts_selected_artifact(self, tmp_path, artifact_id):
-        version = "26.12.0-SNAPSHOT"
+        version = "26.12.0"
         jar_dir = tmp_path / "rapids-jar"
         jar_dir.mkdir()
         for name in ["rapids-4-spark_2.12", "cudf-spark_2.12"]:
