@@ -27,7 +27,7 @@ def main():
   workspace = 'https://dbc-9ff9942e-a9c4.cloud.databricks.com'
   token = ''
   sshkey = ''
-  cluster_name = 'CI-GPU-databricks-26.12.0'
+  cluster_name = 'CI-GPU-databricks-26.12.0-SNAPSHOT'
   idletime = 240
   runtime = '17.3.x-gpu-ml-scala2.13'
   num_workers = 1
