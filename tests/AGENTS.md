@@ -1,0 +1,19 @@
+# Maintaining Scala Unit Tests
+
+- Ordinary leaf `*Suite.scala` files under `tests/src/test/scala/` or
+  `tests/src/test/spark*/scala/` need no CI registration.
+- **New suite base classes or AutoSparkUT mixins:** Update `scala_suite_bases` or
+  `ut_rules.scala_suite_mixins` in
+  [impact-rules.json](../.github/workflows/gpu-ci/impact-rules.json) so
+  standalone GPU CI can target suites extending them.
+- **Special / multi-pass suites or shim dependencies:** If a suite requires
+  special JVM/env passes (like `FileCacheIntegrationSuite` or Delta 4.3 shim
+  suites) or a shim edit must trigger another configured shim, update
+  `ut_rules.full_only_suites` or `ut_rules.shim_dependencies` in
+  [impact-rules.json](../.github/workflows/gpu-ci/impact-rules.json).
+- **Shim assignments & versioned roots:** If you add a new versioned test root
+  prefix or change which Spark shims run in premerge, update
+  `ut_rules.versioned_path_prefixes` in
+  [impact-rules.json](../.github/workflows/gpu-ci/impact-rules.json) and
+  [gpu-ci-suites.json](../.github/gpu-ci-suites.json). See
+  [the standalone GPU CI guide](../.github/workflows/gpu-ci/AGENTS.md).

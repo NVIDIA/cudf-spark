@@ -2,107 +2,105 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: Databricks CI
-run-name: ${{ github.event.workflow_run.run_attempt == 1 && format('Databricks for GPU {0}', github.event.workflow_run.id) || 'Databricks already scheduled' }}
 on:
-  workflow_run:
-    workflows: ['GPU CI']
-    types: [in_progress]
-    branches: ['pull-request/[0-9]+']
+  workflow_call:
+    inputs:
+      row: {required: true, type: string}
+      base-branch: {required: true, type: string}
+      base-sha: {required: true, type: string}
+      head-sha: {required: true, type: string}
+      merge-sha: {required: true, type: string}
+      title-policy: {required: true, type: string}
+    secrets:
+      aws2: {required: true}
+      aws: {required: true}
+      azure3: {required: true}
 
 permissions: {}
 
 jobs:
-  select:
+  cell:
+    name: Cell
     if: >-
-      github.repository == 'NVIDIA/cudf-spark' &&
-      github.event.action == 'in_progress' && github.event.workflow_run.run_attempt == 1 &&
-      github.event.workflow_run.actor.login == 'copy-pr-bot[bot]'
+      github.repository == 'NVIDIA/cudf-spark' && github.event_name == 'push' && !github.event.deleted &&
+      github.ref_protected && startsWith(github.ref, 'refs/heads/pull-request/') && github.actor == 'copy-pr-bot[bot]' &&
+      github.workflow_ref == format('NVIDIA/cudf-spark/.github/workflows/gpu-premerge.yml@{0}', github.ref)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Tests need protected credentials, not deployment records that pause the GPU queue.
+    environment: {name: databricks-ci, deployment: false}
+    concurrency:
+      group: db-cell-${{ github.ref_name }}-${{ fromJSON(inputs.row).runtime }}-${{ fromJSON(inputs.row).mode }}
+      cancel-in-progress: false
+    # Keep time for teardown within the hosted runner's six-hour limit.
+    timeout-minutes: 360
     permissions: {contents: read, actions: read, pull-requests: read}
-    outputs:
-      # Bind the result to the verified revision even if checkout or lane selection fails.
-      base: ${{ steps.source.outputs.base }}
-      head: ${{ steps.source.outputs.head }}
-      merge: ${{ steps.source.outputs.merge }}
-      base-branch: ${{ steps.source.outputs.base_branch }}
-      pull-number: ${{ steps.source.outputs.pull_number }}
-      policy: ${{ steps.source.outputs.policy }}
-      matrix: ${{ steps.plan.outputs.matrix }}
-      profile-keys: ${{ steps.plan.outputs.profile_keys }}
-      selection-attempt: ${{ steps.plan.outputs.selection_attempt }}
+    env:
+      DB_RUNTIME: ${{ fromJSON(inputs.row).runtime }}
+      DB_MODE: ${{ fromJSON(inputs.row).mode }}
+      TEST_TYPE: pre-commit
+      EXPECTED_TARGET: ${{ inputs.base-branch }}
+      EXPECTED_BASE: ${{ inputs.base-sha }}
+      EXPECTED_HEAD: ${{ inputs.head-sha }}
+      EXPECTED_MERGE: ${{ inputs.merge-sha }}
+      EXPECTED_POLICY: ${{ inputs.title-policy }}
     steps:
       - uses: &checkout actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        timeout-minutes: 5
         with: {ref: '${{ github.sha }}', path: control, persist-credentials: false}
-      - id: source
-        run: python3 -I control/.github/workflows/databricks-ci/source.py
+      - uses: *checkout
+        timeout-minutes: 5
+        with: {ref: '${{ inputs.merge-sha }}', path: candidate, fetch-depth: 2, persist-credentials: false}
+      - name: Verify the selected revision
+        timeout-minutes: 10
         env: {GH_TOKEN: '${{ github.token }}'}
-      - uses: *checkout
-        with:
-          ref: ${{ steps.source.outputs.merge }}
-          path: candidate
-          fetch-depth: 2
-          persist-credentials: false
-      - id: plan
-        name: Selected ${{ steps.source.outputs.merge }} policy ${{ steps.source.outputs.policy }} target ${{ steps.source.outputs.base_branch }}
-        run: python3 -I control/.github/workflows/databricks-ci/source.py --candidate candidate
+        run: |
+          python3 -I control/.github/workflows/databricks-ci/prior-cleanup.py --runtime "$DB_RUNTIME" --mode "$DB_MODE"
+          /usr/bin/python3 -I -c 'import requests'
+          bash control/.github/workflows/databricks-ci/submodules.sh candidate
+          python3 -I control/.github/workflows/databricks-ci/source.py --candidate candidate
+      - name: Build and test on Databricks
+        id: attempts
+        timeout-minutes: 320
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED_BASE: ${{ steps.source.outputs.base }}
-          EXPECTED_HEAD: ${{ steps.source.outputs.head }}
-          EXPECTED_MERGE: ${{ steps.source.outputs.merge }}
-          EXPECTED_POLICY: ${{ steps.source.outputs.policy }}
-          EXPECTED_TARGET: ${{ steps.source.outputs.base_branch }}
-
-  lane:
-    name: Lane ${{ matrix.group }} / Databricks
-    needs: select
-    if: needs.select.outputs.matrix != '' && needs.select.outputs.matrix != '{"include":[]}'
-    # Only validated registrations compete; a manual retry does not displace a newer automatic run.
-    concurrency:
-      group: gpu-validation-${{ needs.select.outputs.pull-number }}-${{ matrix.group }}-${{ (github.run_attempt > 1 || github.event.workflow_run.run_attempt > 1) && github.run_id || 'auto' }}
-      cancel-in-progress: true
-    strategy:
-      fail-fast: true
-      matrix: ${{ fromJSON(needs.select.outputs.matrix || '{"include":[]}') }}
-    uses: ./.github/workflows/databricks-ci-cell.yml
-    permissions: {contents: read, actions: read, pull-requests: read}
-    # Forward only the supported workspace profiles. The selector outputs names, never values.
-    secrets:
-      aws2: ${{ secrets[fromJSON(needs.select.outputs.profile-keys).aws2] }}
-      aws: ${{ secrets[fromJSON(needs.select.outputs.profile-keys).aws] }}
-      azure3: ${{ secrets[fromJSON(needs.select.outputs.profile-keys).azure3] }}
-    with:
-      row: ${{ toJSON(matrix) }}
-      base-branch: ${{ needs.select.outputs.base-branch }}
-      base-sha: ${{ needs.select.outputs.base }}
-      head-sha: ${{ needs.select.outputs.head }}
-      merge-sha: ${{ needs.select.outputs.merge }}
-      title-policy: ${{ needs.select.outputs.policy }}
-
-  result:
-    name: Databricks result ${{ needs.select.outputs.merge }} policy ${{ needs.select.outputs.policy }} target ${{ needs.select.outputs.base-branch }}
-    if: >-
-      always() && github.repository == 'NVIDIA/cudf-spark' &&
-      github.event.action == 'in_progress' && github.event.workflow_run.run_attempt == 1 &&
-      github.event.workflow_run.actor.login == 'copy-pr-bot[bot]'
-    needs: [select, lane]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions: {contents: read, actions: read, pull-requests: read}
-    steps:
-      - uses: *checkout
-        with: {ref: '${{ github.sha }}', persist-credentials: false}
-      - name: Confirm Databricks receipts
-        run: python3 -I .github/workflows/databricks-ci/source.py --receipt
+          DATABRICKS_PROFILES_JSON: ${{ vars.DATABRICKS_PROFILES_JSON }}
+          aws2: ${{ secrets.aws2 }}
+          aws: ${{ secrets.aws }}
+          azure3: ${{ secrets.azure3 }}
+        run: |
+          args=()
+          if [[ ${EXPECTED_POLICY:2:1} == 1 ]]; then args+=(--reduced); fi
+          /usr/bin/python3 -I control/.github/workflows/databricks-ci/attempts.py run \
+            --runtime "$DB_RUNTIME" --mode "$DB_MODE" --candidate candidate --merge-sha "$EXPECTED_MERGE" \
+            --state-dir "$RUNNER_TEMP/db-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DB_RUNTIME-$DB_MODE" "${args[@]}"
+      - name: Clean up the cluster
+        id: teardown
+        continue-on-error: true
+        if: always() && steps.attempts.outcome != 'skipped' && steps.attempts.outcome != ''
+        timeout-minutes: 15
         env:
-          GH_TOKEN: ${{ github.token }}
-          PLAN_RESULT: ${{ needs.select.result }}
-          EXPECTED_TARGET: ${{ needs.select.outputs.base-branch }}
-          LANE_RESULT: ${{ needs.lane.result }}
-          MATRIX: ${{ needs.select.outputs.matrix }}
-          SELECTION_ATTEMPT: ${{ needs.select.outputs.selection-attempt }}
-          EXPECTED_BASE: ${{ needs.select.outputs.base }}
-          EXPECTED_HEAD: ${{ needs.select.outputs.head }}
-          EXPECTED_MERGE: ${{ needs.select.outputs.merge }}
-          EXPECTED_POLICY: ${{ needs.select.outputs.policy }}
+          DATABRICKS_PROFILES_JSON: ${{ vars.DATABRICKS_PROFILES_JSON }}
+          aws2: ${{ secrets.aws2 }}
+          aws: ${{ secrets.aws }}
+          azure3: ${{ secrets.azure3 }}
+        run: |
+          /usr/bin/python3 -I control/.github/workflows/databricks-ci/attempts.py cleanup \
+            --runtime "$DB_RUNTIME" --mode "$DB_MODE" \
+            --state-dir "$RUNNER_TEMP/db-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DB_RUNTIME-$DB_MODE"
+      - name: Confirm cluster cleanup
+        if: always() && steps.teardown.outcome == 'success'
+        run: echo 'Cluster cleanup confirmed.'
+      - name: Confirm allocated cluster removal
+        if: always() && steps.teardown.outcome == 'success' && steps.teardown.outputs.allocated_cleaned == 'true'
+        run: echo 'Removal of the allocated cluster was verified.'
+      - name: Confirm no cluster creation was requested
+        if: >-
+          always() && steps.attempts.outcome == 'failure' && steps.attempts.outputs.no_create_requested == 'true' &&
+          steps.teardown.outcome == 'success' && steps.teardown.outputs.allocated_cleaned != 'true'
+        run: echo 'The attempt failed before it could request a cluster. This cell can be retried.'
+      - name: Report unconfirmed cluster cleanup
+        if: always() && (steps.teardown.outcome == 'failure' || steps.teardown.outcome == 'cancelled')
+        run: |
+          message="Cleanup is unconfirmed for $DB_RUNTIME / $DB_MODE. Check the hourly managed cleanup on main; this attempt cannot authorize another allocation."
+          echo "::warning::$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"

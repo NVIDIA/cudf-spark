@@ -1,16 +1,38 @@
 # Maintaining Databricks CI
 
 - [paths.json](paths.json) separates CPU helper-test triggers from cluster
-  selection. Both GPU selectors ignore the same [non-workload paths](../gpu-ci/impact-rules.json).
-  Reserve `cluster.exclusive_files` for DB-only scripts: editing one
-  selects Databricks without requiring standalone tests. Keep credentials in the trusted controller;
-  do not execute PR code on the coordinator.
+  selection and narrowing rules (`cluster.include_regex`, `cluster.exclude_regex`,
+  `cluster.exclusive_files`, `cluster.delta_only`, `cluster.single_runtime`). Edit
+  [paths.json](paths.json) rather than [select-impact.py](select-impact.py) to adjust
+  narrowing paths, exclusions, or markers. `cluster.exclude_regex` suppresses cluster runs
+  for offline helper tests (`jenkins/databricks/tests/`, `.github/workflows/databricks-ci/test_*.py`)
+  only when present on both controller and base (intersected like `ignore_paths`, never overriding
+  `exclusive_files`). Both GPU selectors ignore the same
+  [non-workload paths](../gpu-ci/impact-rules.json) and share Git/shimpler helpers in
+  [impact_common.py](../gpu-ci/impact_common.py). Reserve
+  `cluster.exclusive_files` for DB-only scripts under `jenkins/databricks/`:
+  editing one selects Databricks without requiring standalone tests.
+  [select-impact.py](select-impact.py) reads `delta_only` and `single_runtime`
+  from `base:paths.json` (failing closed to full `CI_PART1`/`CI_PART2` and all
+  DBRs when absent on an older target branch), narrows to `DELTA_LAKE_ONLY`
+  (`db-<runtime>-delta`) only when all non-ignored paths match `delta_only` and
+  every test function/method in matched test files is AST-verified on both base
+  and merge with a marker in `required_markers`, and narrows `runtimes` only
+  when every non-ignored path matches `single_runtime` and is verified
+  single-DBR on both base and merge via `shimpler` (`carryForward=none`) or an
+  exclusive `delta-spark<shim>` module. `[databricks]` forces full
+  `CI_PART1`/`CI_PART2` across all DBRs. Keep workspace tokens on the runner,
+  out of build and test commands sent to the cluster.
 - [runtimes.py](runtimes.py) reads the Scala 2.13 release profiles and the
   corresponding `DatabricksShimVersion` declarations. Use that result for
   scheduling and reporting. For a new shim, also verify the driver
   [build script](../../../jenkins/databricks/build.sh) selects its Maven profile;
   discovery does not add product support.
-- [attempts.py](attempts.py) owns retry decisions and immediate cleanup.
+- [attempts.py](attempts.py) permits provider fallback only before the cell's single
+  create request per attempt. A retry requires a proven unstarted workload, explicit
+  evidence that no cluster was requested, or a failed or interrupted workload
+  with verified removal. Empty cleanup alone never authorizes a retry. After passing tests,
+  the separate cleanup step reports teardown problems without failing the workload.
   If job names or ownership tags change, update [prior-cleanup.py](prior-cleanup.py)
   and [cleanup-orphans.py](cleanup-orphans.py) together. Never delete an
   unverified cluster or start a replacement after uncertain teardown.
@@ -22,3 +44,6 @@
   distributions in `/dbfs/cached_jars`. Do not duplicate their version list.
 - Run `python3 -m unittest discover -s .github/workflows/databricks-ci` and
   `python3 -m unittest discover -s jenkins/databricks/tests -p '*test*.py'` from the repo root.
+- [CPU CI](../cpu-ci.sh) runs these helper tests for changes matching `helper_tests`
+  in [paths.json](paths.json). Cover selection, failed-only retries and cleanup
+  without allocating clusters.

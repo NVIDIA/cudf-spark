@@ -60,20 +60,46 @@ def gpu_matrix(root, suites, base=None, merge=None):
     if any(set(shards) != {1, 2} for shards in it_shards.values()):
         raise ValueError("Each integration-test shim requires both case partitions")
     if base and merge:
-        from select_impact import select_impact
+        try:
+            from select_impact import select_impact
 
-        plan = select_impact(root, base, merge, runtime="standalone")
-        selected = []
-        for row in groups:
-            targets = plan.get(row["kind"])
-            if targets is None:
-                selected.append(row)
-                continue
-            if row["kind"] == "integration":
-                targets = targets.get(row["shard"], [])
-            if targets:
-                selected.append(dict(row, targets=targets))
-        groups = selected
+            plan = select_impact(root, base, merge, runtime="standalone")
+            unit_shims = None
+            if "unit_shims" in plan and plan["unit_shims"] is not None:
+                unit_shims = {(s, v) for s, v in plan["unit_shims"]}
+            it_scalas = None
+            if "integration_scalas" in plan and plan["integration_scalas"] is not None:
+                it_scalas = set(plan["integration_scalas"])
+            selected = []
+            for row in groups:
+                kind = row["kind"]
+                targets = plan.get(kind)
+                if kind == "unit":
+                    if targets == []:
+                        continue
+                    if unit_shims is not None:
+                        shims = [entry for entry in row["shims"] if (row["scala"], entry["shim"]) in unit_shims]
+                        if not shims:
+                            continue
+                        row = dict(row, shims=shims)
+                    selected.append(row if targets is None else dict(row, targets=targets))
+                    continue
+                if it_scalas is not None and row["scala"] not in it_scalas:
+                    continue
+                if targets is None:
+                    selected.append(row)
+                    continue
+                if row["shard"] not in targets:
+                    continue
+                shard_targets = targets[row["shard"]]
+                if shard_targets is None:
+                    selected.append(row)
+                elif shard_targets:
+                    selected.append(dict(row, targets=shard_targets))
+            groups = selected
+        except Exception as exc:
+            print(f"::warning::Standalone impact selection failed; running full default GPU suites: {exc}",
+                  file=sys.stderr)
     return {"include": groups}
 
 

@@ -4,7 +4,7 @@ Planning decisions that learn from earlier runs. A heuristic reads history when 
 and records what the query did when it ends. If history is off, missing, stale or unusable, the
 static decision is used unchanged; the two are never blended. The one heuristic today sizes scan
 splits for GPU file readers: v1 file sources (catalog tables and path reads, including Delta),
-Hive text tables, and DSv2 file scans (Parquet, ORC, CSV, JSON, Avro).
+Hive text tables, DSv2 file scans (Parquet, ORC, CSV, JSON, Avro), and Iceberg batch scans.
 
 ## Enabling
 
@@ -50,25 +50,52 @@ the history metrics API (`MetricStores.current()`) only; the driver plugin's
     different partition directory, an expanded glob, a new file list) starts with no history.
   - DSv2 file scans are always keyed by path, so one table read through v1 and through DSv2 has
     two histories.
+
+  An Iceberg scan's `plan` hash covers its table's UUID (the name is kept for the log), the
+  columns read and the shape of its Iceberg filters, pushed and runtime; `literals` covers their
+  values. Reads of a table's snapshots, branches and tags (time travel) share its history: only
+  the split size depends on it, and the `size` bucket keeps a much smaller or larger one from
+  steering the current read.
 - **Decide**: one call to the store with three queries, each for the newest reading at most
   `maxAgeDays` (default 7) old with the same plan, closest first: exact (the same literals and
   size), near (the same literals, a neighbouring size), related (any literals, the same or a
   neighbouring size). The first that finds a reading gives the ratio, which sets
   `split = targetBatchBytes / ratio`, clamped to `[minBytes, min(maxBytes, listedBytes / minPartitionNum)]`
   (defaults 64 MiB and 4 GiB). If `listedBytes / minPartitionNum` is below `minBytes`, the scan
-  keeps Spark's split.
+  keeps Spark's split (an Iceberg scan, Iceberg's).
 - **minPartitionNum**: resolved as Spark does for file scans: `spark.sql.files.minPartitionNum`,
   else `spark.sql.leafNodeDefaultParallelism`, else the SparkContext's default parallelism (the
-  cores registered when the query plans, if nothing is configured).
+  cores registered when the query plans, if nothing is configured), for Iceberg scans too. Like
+  an explicit split size (a `split-size` read option or, on Iceberg 1.12+,
+  `spark.sql.iceberg.read.split-size`), a learned split is not held to the parallelism Iceberg's
+  adaptive split size aims for (by
+  default at least `spark.sql.shuffle.partitions`).
 
 | Step | Where |
 |---|---|
 | decide / observe (v1) | `GpuFileSourceScanExec.createNonBucketedReadRDD` / `internalDoExecuteColumnar` |
 | decide / observe (Hive text) | `GpuHiveTableScanExec.createReadRDDForDirectories` / `internalDoExecuteColumnar` |
 | decide / observe (DSv2) | `HistorySizedFileScan.partitions` / `GpuBatchScanExec.internalDoExecuteColumnar` (`registerForExecution`) |
+| decide / observe (Iceberg) | `GpuSparkBatch.planInputPartitions` (regroups Iceberg's planned tasks) / `GpuReaderFactory` |
 
-All three register their scan every time the exec runs, so a plan that is executed again is
-recorded again.
+The v1, Hive, DSv2 and Iceberg scans register every time the exec runs, so each query that runs
+is recorded. A plan that is executed again is recorded again before Spark 4.0; from 4.0 Spark keeps
+an executed plan's RDD, so running the same Dataset again records it once. An Iceberg scan
+registers its newest planning, since runtime filtering re-plans it. Iceberg's own groups are kept, and nothing is recorded, for scans other
+than batch query scans (copy-on-write rewrites, changelog and staged scans), metadata tables,
+partition-key grouping, and scans with delete files (merge-on-read, deletion vectors). A
+`split-size` read option also keeps Iceberg's groups, but the scan is still recorded.
+
+Only a `split-size` option on the read itself keeps Iceberg's split. History replaces the split
+that comes from the session conf `spark.sql.iceberg.read.split-size` (Iceberg 1.12+), the table
+property `read.split.target-size`, or adaptive sizing turned off
+(`read.split.adaptive-size.enabled=false`,
+or `spark.sql.iceberg.read.adaptive-split-size.enabled=false` on Iceberg 1.11): these set a
+default for every read, and `spark.rapids.sql.history.scanSplit.enabled` turns history on or off.
+Unlike Iceberg, which only shrinks its configured split, history can grow it: a learned split
+can exceed `read.split.target-size`, up to `maxBytes`.
+With `RapidsSparkCatalog`, the `spark.rapids.iceberg.*-setting.read-split-target-size` confs reach
+Iceberg as that read option, so they keep Iceberg's split.
 
 Driver log lines, kept stable for tooling:
 

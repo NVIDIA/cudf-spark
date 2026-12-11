@@ -16,7 +16,12 @@ import pytest
 
 import asserts
 from asserts import assert_equal, collect_plan_nodes
-from spark_session import with_cpu_session, with_gpu_session
+from marks import incompat
+from spark_session import _get_plugin_conf, with_cpu_session, with_gpu_session
+
+
+_canonical_incompat = 'spark.cudf.sql.incompatibleOps.enabled'
+_legacy_incompat = 'spark.rapids.sql.incompatibleOps.enabled'
 
 
 def _patch_cpu_gpu_sessions(monkeypatch):
@@ -196,3 +201,18 @@ def test_collect_plan_nodes_handles_adaptive_stages_and_reuse(deduplicate):
     assert result.count(producer) == (1 if deduplicate else 2)
     assert result.count(reused) == (1 if deduplicate else 2)
     assert result.count(stage) == (1 if deduplicate else 2)
+
+
+@pytest.mark.parametrize('name', [_canonical_incompat, _legacy_incompat],
+                         ids=['canonical', 'legacy'])
+def test_incompat_conf_needs_the_marker_under_either_name(name):
+    with pytest.raises(AssertionError, match='incompat fixture'):
+        asserts._prep_incompat_conf({name: 'true'})
+
+
+@incompat
+@pytest.mark.parametrize('name', [_canonical_incompat, _legacy_incompat],
+                         ids=['canonical', 'legacy'])
+def test_incompat_marker_wins_over_either_name(name):
+    conf = asserts._prep_incompat_conf({name: 'false'})
+    assert _get_plugin_conf(conf, _canonical_incompat) == 'true'

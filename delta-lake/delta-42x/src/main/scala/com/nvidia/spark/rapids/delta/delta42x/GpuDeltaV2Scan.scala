@@ -207,10 +207,15 @@ private[delta42x] case class GpuDeltaV2Scan(
   override def readSchema(): StructType = cpu.readSchema()
   override def description(): String = cpu.description()
   override def estimateStatistics(): Statistics = cpu.estimateStatistics()
-  override def outputPartitioning(): Partitioning = cpu match {
-    case partitioned: SupportsReportPartitioning => partitioned.outputPartitioning()
-    // Delta 4.3 reports no partitioning. Its ordinary FilePartition objects remain unchanged.
-    case _ => new UnknownPartitioning(0)
+  override def outputPartitioning(): Partitioning = {
+    // Widen before matching so Scala emits a runtime interface check and invocation. Delta 4.3's
+    // SparkScan no longer implements SupportsReportPartitioning.
+    val scan: Scan = cpu
+    scan match {
+      case partitioned: SupportsReportPartitioning => partitioned.outputPartitioning()
+      // Delta 4.3 reports no partitioning. Its ordinary FilePartition objects remain unchanged.
+      case _ => new UnknownPartitioning(0)
+    }
   }
   override def filterAttributes(): Array[NamedReference] = cpu.filterAttributes()
   override def filter(predicates: Array[Predicate]): Unit = cpu.filter(predicates)

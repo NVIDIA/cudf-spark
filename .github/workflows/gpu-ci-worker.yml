@@ -5,12 +5,6 @@ name: GPU CI worker
 run-name: ${{ inputs.request-id }}
 
 on:
-  workflow_call:
-    inputs:
-      source-ref: {required: true, type: string}
-      source-sha: {required: true, type: string}
-      runner: {required: true, type: string}
-      workload: {required: true, type: string}
   workflow_dispatch:
     inputs:
       request-id: {required: true, type: string}
@@ -32,8 +26,7 @@ jobs:
     if: >-
       github.repository == 'NVIDIA/cudf-spark' &&
       startsWith(github.ref, 'refs/heads/pull-request/') && github.ref == inputs.source-ref && github.sha == inputs.source-sha &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' && github.actor == 'copy-pr-bot[bot]' && !github.event.deleted && github.event.after == github.sha))
+      github.event_name == 'workflow_dispatch'
     runs-on: ${{ fromJSON(inputs.runner) }}
     timeout-minutes: &worker-minutes 240
     env:
@@ -42,7 +35,6 @@ jobs:
       KIND: ${{ fromJSON(fromJSON(inputs.workload).row).kind }}
     steps:
       - name: Verify coordinator and source
-        if: github.event_name == 'workflow_dispatch'
         uses: NVIDIA/spark-rapids-common/runner-queue-fallback/guard@main
         with:
           request-id: ${{ inputs.request-id }}
@@ -52,7 +44,6 @@ jobs:
           source-sha: ${{ inputs.source-sha }}
 
       - name: Verify dispatch came from the approved copy
-        if: github.event_name == 'workflow_dispatch'
         timeout-minutes: 3
         uses: actions/github-script@v9
         env:
@@ -65,7 +56,7 @@ jobs:
             const {data: parent} = await api.rest.actions.getWorkflowRun({
               ...context.repo, run_id: Number(process.env.PARENT),
             });
-            if (parent.path !== '.github/workflows/gpu-ci.yml' || parent.event !== 'push' ||
+            if (parent.path !== '.github/workflows/gpu-premerge.yml' || parent.event !== 'push' ||
                 parent.actor?.login !== 'copy-pr-bot[bot]' || parent.head_repository?.full_name !== process.env.GITHUB_REPOSITORY ||
                 parent.head_sha !== context.sha || 'refs/heads/' + parent.head_branch !== context.ref)
               throw new Error('Dispatch has no matching approved copy');
@@ -83,8 +74,8 @@ jobs:
       - name: Check PR revision
         id: revision
         env:
-          APPROVAL_RUN_ID: ${{ inputs.parent-run-id || github.run_id }}
-          APPROVAL_RUN_ATTEMPT: ${{ inputs.parent-run-attempt || github.run_attempt }}
+          APPROVAL_RUN_ID: ${{ inputs.parent-run-id }}
+          APPROVAL_RUN_ATTEMPT: ${{ inputs.parent-run-attempt }}
           INPUTS: ${{ inputs.workload }}
           WORKER_MINUTES: *worker-minutes
           GH_TOKEN: ${{ github.token }}
