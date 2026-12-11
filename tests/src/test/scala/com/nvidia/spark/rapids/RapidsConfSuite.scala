@@ -133,6 +133,9 @@ class RapidsConfSuite extends AnyFunSuite {
       assertResult(rc.isSqlExecuteOnGPU)(RapidsConf.isSqlExecuteOnGPU(sqlConf))
       assertResult(rc.isTestEnabled)(RapidsConf.isTestEnabled(sqlConf))
       assertResult(rc.isUdfCompilerEnabled)(RapidsConf.isUdfCompilerEnabled(sqlConf))
+      assertResult(rc.get(com.nvidia.spark.rapids.python.PythonConfEntries.PYTHON_GPU_ENABLED)) {
+        RapidsConf.isPythonGpuEnabled(sqlConf)
+      }
       assertResult(rc.isAcceleratedColumnarToRowEnabled) {
         RapidsConf.isAcceleratedColumnarToRowEnabled(sqlConf)
       }
@@ -170,6 +173,8 @@ class RapidsConfSuite extends AnyFunSuite {
     sqlConf.setConfString(RapidsConf.SQL_MODE.legacyKey, "explainonly")
     sqlConf.setConfString(RapidsConf.TEST_CONF.legacyKey, "true")
     sqlConf.setConfString(RapidsConf.UDF_COMPILER_ENABLED.legacyKey, "true")
+    sqlConf.setConfString(
+      com.nvidia.spark.rapids.python.PythonConfEntries.PYTHON_GPU_ENABLED.legacyKey, "true")
     sqlConf.setConfString(RapidsConf.ACCELERATED_COLUMNAR_TO_ROW_ENABLED.legacyKey, "false")
     sqlConf.setConfString(RapidsConf.ENABLE_R2C_RETRY.legacyKey, "false")
     sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_ENABLED.legacyKey, "false")

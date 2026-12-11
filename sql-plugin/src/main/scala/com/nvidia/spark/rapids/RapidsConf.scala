@@ -116,6 +116,9 @@ object RapidsConf extends Logging with RapidsConfEntries {
 
   def isUdfCompilerEnabled(conf: SQLConf): Boolean = UDF_COMPILER_ENABLED.get(conf)
 
+  def isPythonGpuEnabled(conf: SQLConf): Boolean =
+    com.nvidia.spark.rapids.python.PythonConfEntries.PYTHON_GPU_ENABLED.get(conf)
+
   def isAcceleratedColumnarToRowEnabled(conf: SQLConf): Boolean =
     ACCELERATED_COLUMNAR_TO_ROW_ENABLED.get(conf)
 

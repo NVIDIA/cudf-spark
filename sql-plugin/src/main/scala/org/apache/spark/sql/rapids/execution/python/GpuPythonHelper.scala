@@ -93,7 +93,7 @@ object GpuPythonHelper extends Logging {
   }
 
   def isPythonOnGpuEnabled(sqlConf: SQLConf, name: String = "spark"): Boolean = {
-    val pythonEnabled = PYTHON_GPU_ENABLED.get(sqlConf)
+    val pythonEnabled = RapidsConf.isPythonGpuEnabled(sqlConf)
     if (pythonEnabled) {
       checkPythonConfigs(sparkConf, name)
     }
