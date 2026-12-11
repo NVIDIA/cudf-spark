@@ -23,6 +23,14 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
 
   // ENABLE/DISABLE PROCESSING
 
+  val JOIN_OPTIMIZE_COLUMN_GATHER =
+    conf("spark.cudf.sql.join.optimizeColumnGather")
+      .doc("Skip gathering GPU hash join output columns that are unused by a projection " +
+        "or aggregate above the join.")
+      .internal()
+      .booleanConf
+      .createWithDefault(true)
+
   val DRIVERLESS_BROADCAST_ENABLED = conf("spark.cudf.sql.driverlessBroadcast.enabled")
     .doc("Use executor-to-executor GPU shuffle reads for eligible broadcast hash joins. " +
       "Databricks retains its existing broadcast path even when this setting is true. " +

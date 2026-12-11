@@ -179,7 +179,7 @@ abstract class GpuBroadcastHashJoinExecBase(
     }
   }
 
-  override def outputPartitioning: Partitioning = streamedPlan.outputPartitioning
+  override protected def fullOutputPartitioning: Partitioning = streamedPlan.outputPartitioning
 
   private def splitBroadcastPlan(plan: SparkPlan): (SparkPlan, List[GpuProjectExec]) = plan match {
     case project: GpuProjectExec =>
@@ -260,6 +260,7 @@ abstract class GpuBroadcastHashJoinExecBase(
 
     val targetSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
     val joinOptions = RapidsConf.getJoinOptions(conf, targetSize)
+      .copy(outputColumns = gatherOutputColumns)
     val enableHashTableReuse = RapidsConf.HASH_TABLE_REUSE.get(conf)
 
     val broadcastRelation = broadcastExchange.executeColumnarBroadcast[Any]()

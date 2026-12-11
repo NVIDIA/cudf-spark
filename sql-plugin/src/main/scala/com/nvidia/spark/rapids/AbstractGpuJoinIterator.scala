@@ -17,7 +17,7 @@
 package com.nvidia.spark.rapids
 
 import ai.rapids.cudf.OutOfBoundsPolicy
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitTargetSizeInHalfGpu, withRestoreOnRetry, withRetry}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
@@ -26,7 +26,7 @@ import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.{InnerLike, JoinType, LeftOuter, RightOuter}
-import org.apache.spark.sql.rapids.execution.GatherMapsResult
+import org.apache.spark.sql.rapids.execution.{GatherMapsResult, JoinOutputColumns}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 trait TaskAutoCloseableResource extends AutoCloseable {
@@ -356,13 +356,14 @@ abstract class SplittableJoinIterator[P <: SplittableJoinIterator.PreparedJoinBa
       maps: GatherMapsResult,
       leftData: LazySpillableColumnarBatch,
       rightData: LazySpillableColumnarBatch,
-      joinType: JoinType): Option[JoinGatherer] = {
+      joinType: JoinType,
+      outputColumns: JoinOutputColumns = JoinOutputColumns()): Option[JoinGatherer] = {
     withResource(maps) { _ =>
       val leftGatherer = joinType match {
         case LeftOuter if !maps.hasLeft =>
           // Distinct left outer joins only produce a single gather map since left table rows
           // are not rearranged by the join.
-          new JoinGathererSameTable(leftData)
+          JoinGatherer.sameTable(leftData, outputColumns.left)
         case _ =>
           val lazyLeftMap = LazySpillableGatherMap(maps.left, "left_map")
           // Inner joins -- manifest the intersection of both left and right sides. The gather maps
@@ -375,37 +376,38 @@ abstract class SplittableJoinIterator[P <: SplittableJoinIterator.PreparedJoinBa
             case _: InnerLike | LeftOuter => OutOfBoundsPolicy.DONT_CHECK
             case _ => OutOfBoundsPolicy.NULLIFY
           }
-          JoinGatherer(lazyLeftMap, leftData, leftOutOfBoundsPolicy)
+          JoinGatherer(lazyLeftMap, leftData, leftOutOfBoundsPolicy, outputColumns.left)
       }
-      val rightMap = if (rightData.numCols == 0 || !maps.hasRight) {
-        None
-      } else {
-        Some(maps.right)
-      }
-      val gatherer = rightMap match {
-        case None if joinType == RightOuter && rightData.numCols > 0 =>
-          // Distinct right outer joins only produce a single gather map since right table rows
-          // are not rearranged by the join.
-          MultiJoinGather(leftGatherer, new JoinGathererSameTable(rightData))
-        case None =>
-          // When there isn't a `rightMap` we are in either LeftSemi or LeftAnti joins.
-          // In these cases, the map and the table are both the left side, and everything in the map
-          // is a match on the left table, so we don't want to check for bounds.
-          rightData.close()
-          leftGatherer
-        case Some(right) =>
-          // Inner joins -- manifest the intersection of both left and right sides. The gather maps
-          //   contain the number of rows that must be manifested, and every index
-          //   must be within bounds, so we can skip the bounds checking.
-          //
-          // Right outer -- Is the opposite from left outer (skip right bounds check, keep left)
-          val rightOutOfBoundsPolicy = joinType match {
-            case _: InnerLike | RightOuter => OutOfBoundsPolicy.DONT_CHECK
-            case _ => OutOfBoundsPolicy.NULLIFY
-          }
-          val lazyRightMap = LazySpillableGatherMap(right, "right_map")
-          val rightGatherer = JoinGatherer(lazyRightMap, rightData, rightOutOfBoundsPolicy)
-          MultiJoinGather(leftGatherer, rightGatherer)
+      val gatherer = closeOnExcept(leftGatherer) { _ =>
+        val rightMap = if (rightData.numCols == 0 || !maps.hasRight) {
+          None
+        } else {
+          Some(maps.right)
+        }
+        rightMap match {
+          case None if joinType == RightOuter && rightData.numCols > 0 =>
+            // Distinct right outer joins only produce a single gather map since right table rows
+            // are not rearranged by the join.
+            MultiJoinGather(leftGatherer, JoinGatherer.sameTable(rightData, outputColumns.right))
+          case None =>
+            // Left semi and anti joins only produce a map for the left table.
+            rightData.close()
+            leftGatherer
+          case Some(right) =>
+            // The right side contains only valid indices for inner and right outer joins.
+            val rightOutOfBoundsPolicy = joinType match {
+              case _: InnerLike | RightOuter => OutOfBoundsPolicy.DONT_CHECK
+              case _ => OutOfBoundsPolicy.NULLIFY
+            }
+            val lazyRightMap = LazySpillableGatherMap(right, "right_map")
+            closeOnExcept(lazyRightMap) { _ =>
+              val rightGatherer = JoinGatherer(
+                lazyRightMap, rightData, rightOutOfBoundsPolicy, outputColumns.right)
+              closeOnExcept(rightGatherer) { _ =>
+                MultiJoinGather(leftGatherer, rightGatherer)
+              }
+            }
+        }
       }
       if (gatherer.isDone) {
         // Nothing matched...

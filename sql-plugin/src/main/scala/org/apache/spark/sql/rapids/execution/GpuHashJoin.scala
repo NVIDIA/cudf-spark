@@ -27,6 +27,7 @@ import com.nvidia.spark.rapids.shims.ShimBinaryExecNode
 
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSemi, RightOuter}
+import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -1476,7 +1477,7 @@ class HashJoinIterator(
             throw new IllegalStateException("unexpected mixed plan for an unconditional join")
         }
 
-        makeGatherer(maps, leftData, rightData, joinType)
+        makeGatherer(maps, leftData, rightData, joinType, joinOptions.outputColumns)
       }
     }
   }
@@ -1593,7 +1594,7 @@ class ConditionalHashJoinIterator(
             case other =>
               throw new IllegalStateException(s"unexpected conditional join plan $other")
           }
-          makeGatherer(maps, leftData, rightData, joinType)
+          makeGatherer(maps, leftData, rightData, joinType, joinOptions.outputColumns)
         }
       }
     }
@@ -1989,21 +1990,21 @@ class HashJoinStreamSideIterator(
         val leftGatherer = closeOnExcept(lazyRightMap.toSeq) { _ =>
           lazyLeftMap.map { map =>
             closeOnExcept(map) { _ =>
-              JoinGatherer(map, leftData, leftOutOfBoundsPolicy)
+              JoinGatherer(map, leftData, leftOutOfBoundsPolicy, joinOptions.outputColumns.left)
             }
           }.getOrElse {
             require(subJoinType == LeftOuter, s"missing left gather map for $subJoinType join")
-            new JoinGathererSameTable(leftData)
+            JoinGatherer.sameTable(leftData, joinOptions.outputColumns.left)
           }
         }
         val rightGatherer = closeOnExcept(leftGatherer) { _ =>
           lazyRightMap.map { map =>
             closeOnExcept(map) { _ =>
-              JoinGatherer(map, rightData, rightOutOfBoundsPolicy)
+              JoinGatherer(map, rightData, rightOutOfBoundsPolicy, joinOptions.outputColumns.right)
             }
           }.getOrElse {
             require(subJoinType == RightOuter, s"missing right gather map for $subJoinType join")
-            new JoinGathererSameTable(rightData)
+            JoinGatherer.sameTable(rightData, joinOptions.outputColumns.right)
           }
         }
         val gatherer = closeOnExcept(Seq(leftGatherer, rightGatherer)) { _ =>
@@ -2188,7 +2189,14 @@ class HashOuterJoinIterator(
 
   private def getFinalBatch(): Option[ColumnarBatch] = {
     NvtxIdWithMetrics(NvtxRegistry.GET_FINAL_BATCH, joinTime) {
-      val builtTypes = built.dataTypes
+      val (buildColumns, streamAttrs) = buildSide match {
+        case GpuBuildLeft =>
+          (joinOptions.outputColumns.left, joinOptions.outputColumns.selectRight(streamAttributes))
+        case GpuBuildRight =>
+          (joinOptions.outputColumns.right, joinOptions.outputColumns.selectLeft(streamAttributes))
+      }
+      val builtTypes = buildColumns.map(_.iterator.map(built.dataTypes(_)).toArray)
+        .getOrElse(built.dataTypes)
       // filter returns an owning table. Release the stream iterator, tracker, and input table
       // wrappers before retaining the filtered columns in the output batch.
       val filteredTable = closeOnExcept(streamJoinIter) { _ =>
@@ -2201,8 +2209,14 @@ class HashOuterJoinIterator(
               withRestoreOnRetry(built) {
                 withResource(trackerAttempt.getColumnarBatch()) { trackerBatch =>
                   withResource(GpuColumnVector.from(trackerBatch)) { trackerTable =>
-                    withResource(GpuColumnVector.from(built.getBatch)) { builtTable =>
-                      builtTable.filter(trackerTable.getColumn(0))
+                    val mask = trackerTable.getColumn(0)
+                    if (builtTypes.isEmpty) {
+                      // cuDF cannot represent a zero-column table. Use the mask for the row count.
+                      trackerTable.filter(mask)
+                    } else {
+                      withResource(JoinGatherer.selectedTable(built.getBatch, buildColumns)) {
+                        _.filter(mask)
+                      }
                     }
                   }
                 }
@@ -2220,7 +2234,11 @@ class HashOuterJoinIterator(
       filteredTable.flatMap { filtered =>
         val filteredBatch = withResource(filtered) { _ =>
           if (filtered.getRowCount > 0) {
-            Some(GpuColumnVector.from(filtered, builtTypes))
+            if (builtTypes.isEmpty) {
+              Some(new ColumnarBatch(Array.empty, filtered.getRowCount.toInt))
+            } else {
+              Some(GpuColumnVector.from(filtered, builtTypes))
+            }
           } else {
             None
           }
@@ -2233,7 +2251,7 @@ class HashOuterJoinIterator(
           // Combine build-side columns with null columns for stream side
           withRetryNoSplit(spillableFiltered) { filteredAttempt =>
             withResource(filteredAttempt.getColumnarBatch()) { builtBatch =>
-              val streamColumns = streamAttributes.safeMap { attr =>
+              val streamColumns = streamAttrs.safeMap { attr =>
                 GpuColumnVector.fromNull(numFilterRows, attr.dataType)
               }
               withResource(new ColumnarBatch(streamColumns.toArray, numFilterRows)) {
@@ -2343,7 +2361,26 @@ trait GpuJoinExec extends ShimBinaryExecNode with GpuExec {
   def isSkewJoin: Boolean = false
 }
 
-trait GpuHashJoin extends GpuJoinExec {
+/** Common output schema and physical properties for equi-hash joins. */
+trait GpuHashJoinOutput extends GpuJoinExec {
+  def gatherOutputColumns: JoinOutputColumns = JoinOutputColumns()
+
+  override def output: Seq[Attribute] = GpuHashJoin.output(joinType,
+    gatherOutputColumns.selectLeft(left.output), gatherOutputColumns.selectRight(right.output))
+
+  protected def fullOutputPartitioning: Partitioning
+
+  override def outputPartitioning: Partitioning = {
+    val full = fullOutputPartitioning
+    if (gatherOutputColumns.left.isDefined || gatherOutputColumns.right.isDefined) {
+      JoinOutputAnalysis.restrictPartitioning(full, outputSet)
+    } else {
+      full
+    }
+  }
+}
+
+trait GpuHashJoin extends GpuHashJoinOutput {
   /**
    * The build side determines which side of the join is materialized/buffered/broadcast.
    * This is a data movement decision made at query planning time.
@@ -2374,8 +2411,6 @@ trait GpuHashJoin extends GpuJoinExec {
       case GpuBuildRight => (rightKeys, leftKeys)
     }
   }
-
-  override def output: Seq[Attribute] = GpuHashJoin.output(joinType, left.output, right.output)
 
   // If we have a single batch streamed in then we will produce a single batch of output
   // otherwise it can get smaller or bigger, we just don't know.  When we support out of

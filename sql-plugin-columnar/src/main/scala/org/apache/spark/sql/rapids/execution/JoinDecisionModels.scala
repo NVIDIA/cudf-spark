@@ -291,7 +291,15 @@ case class JoinOptions(
     buildSideSelection: JoinBuildSideSelection.JoinBuildSideSelection,
     targetSize: Long,
     logCardinalityEnabled: Boolean,
-    sizeEstimateThreshold: Double)
+    sizeEstimateThreshold: Double,
+    outputColumns: JoinOutputColumns = JoinOutputColumns())
+
+/** Positions in the original join inputs. None keeps the entire side. */
+case class JoinOutputColumns(left: Option[Seq[Int]] = None, right: Option[Seq[Int]] = None) {
+  def selectLeft[T](columns: Seq[T]): Seq[T] = left.map(_.map(columns)).getOrElse(columns)
+
+  def selectRight[T](columns: Seq[T]): Seq[T] = right.map(_.map(columns)).getOrElse(columns)
+}
 
 /**
  * Statistics for join cardinality logging to help diagnose performance issues.

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -104,7 +104,9 @@ trait JoinGatherer extends LazySpillable {
    */
   def gatherRowEstimate(targetSize: Long): Int = {
     val bitSizePerRow = getFixedWidthBitSize
-    if (bitSizePerRow.isDefined) {
+    if (bitSizePerRow.contains(0)) {
+      Math.min(numRowsLeft, Int.MaxValue).toInt
+    } else if (bitSizePerRow.isDefined) {
       Math.min(Math.min((targetSize / bitSizePerRow.get) * 8, numRowsLeft), Integer.MAX_VALUE).toInt
     } else {
       // WARNING magic number below. The rowEstimateMultiplier is arbitrary, we want to get
@@ -144,8 +146,35 @@ trait JoinGatherer extends LazySpillable {
 object JoinGatherer {
   def apply(gatherMap: LazySpillableGatherMap,
       inputData: LazySpillableColumnarBatch,
-      outOfBoundsPolicy: OutOfBoundsPolicy): JoinGatherer =
-    new JoinGathererImpl(gatherMap, inputData, outOfBoundsPolicy)
+      outOfBoundsPolicy: OutOfBoundsPolicy,
+      columns: Option[Seq[Int]] = None): JoinGatherer = {
+    if (columns.exists(_.isEmpty)) {
+      withResource(gatherMap) { map =>
+        withResource(inputData) { _ =>
+          new RowCountOnlyJoinGatherer(map.getRowCount)
+        }
+      }
+    } else {
+      new JoinGathererImpl(gatherMap, inputData, outOfBoundsPolicy, columns)
+    }
+  }
+
+  def sameTable(data: LazySpillableColumnarBatch, columns: Option[Seq[Int]]): JoinGatherer = {
+    if (columns.exists(_.isEmpty)) {
+      withResource(data)(batch => new RowCountOnlyJoinGatherer(batch.numRows))
+    } else {
+      new JoinGathererSameTable(data, columns)
+    }
+  }
+
+  /** Create an owning cuDF table for the selected columns of a borrowed batch. */
+  def selectedTable(batch: ColumnarBatch, columns: Option[Seq[Int]]): Table = columns match {
+    case Some(indices) =>
+      new Table(indices.iterator.map { i =>
+        batch.column(i).asInstanceOf[GpuColumnVector].getBase
+      }.toArray: _*)
+    case None => GpuColumnVector.from(batch)
+  }
 
   def apply(leftMap: LazySpillableGatherMap,
       leftData: LazySpillableColumnarBatch,
@@ -163,6 +192,7 @@ object JoinGatherer {
     NvtxRegistry.CALC_GATHER_SIZE {
       val rowsLeft = gatherer.numRowsLeft
       val rowEstimate: Long = gatherer.getFixedWidthBitSize match {
+        case Some(0) => rowsLeft
         case Some(fixedBitSize) =>
           // Odd corner cases for tests, make sure we do at least one row
           Math.max(1, (targetSize / fixedBitSize) * 8)
@@ -538,7 +568,8 @@ object JoinGathererImpl {
 class JoinGathererImpl(
     private val gatherMap: LazySpillableGatherMap,
     private val data: LazySpillableColumnarBatch,
-    boundsCheckPolicy: OutOfBoundsPolicy) extends JoinGatherer {
+    boundsCheckPolicy: OutOfBoundsPolicy,
+    columns: Option[Seq[Int]] = None) extends JoinGatherer {
 
   assert(data.numCols > 0, "data with no columns should have been filtered out already")
 
@@ -546,10 +577,11 @@ class JoinGathererImpl(
   private var gatheredUpTo: Long = 0
   private var gatheredUpToCheckpoint: Long = 0
   private val totalRows: Long = gatherMap.getRowCount
+  private val outputTypes = columns.map(_.iterator.map(data.dataTypes(_)).toArray)
+    .getOrElse(data.dataTypes)
   private val (fixedWidthRowSizeBits, nullRowSizeBits) = {
-    val dts = data.dataTypes
-    val fw = JoinGathererImpl.fixedWidthRowSizeBits(dts)
-    val nullVal = JoinGathererImpl.nullRowSizeBits(dts)
+    val fw = JoinGathererImpl.fixedWidthRowSizeBits(outputTypes)
+    val nullVal = JoinGathererImpl.nullRowSizeBits(outputTypes)
     (fw, nullVal)
   }
 
@@ -587,11 +619,11 @@ class JoinGathererImpl(
     assert((start + n) <= totalRows)
     val ret = withResource(gatherMap.toColumnView(start, n)) { gatherView =>
       val batch = data.getBatch
-      val gatheredTable = withResource(GpuColumnVector.from(batch)) { table =>
+      val gatheredTable = withResource(JoinGatherer.selectedTable(batch, columns)) { table =>
         table.gather(gatherView, boundsCheckPolicy)
       }
       withResource(gatheredTable) { gt =>
-        GpuColumnVector.from(gt, GpuColumnVector.extractTypes(batch))
+        GpuColumnVector.from(gt, outputTypes)
       }
     }
     gatheredUpTo += n
@@ -610,7 +642,7 @@ class JoinGathererImpl(
 
   override def getBitSizeMap(n: Int): ColumnView = {
     val cb = data.getBatch
-    val inputBitCounts = withResource(GpuColumnVector.from(cb)) { table =>
+    val inputBitCounts = withResource(JoinGatherer.selectedTable(cb, columns)) { table =>
       withResource(table.rowBitCount()) { bits =>
         bits.castTo(DType.INT64)
       }
@@ -652,7 +684,8 @@ class JoinGathererImpl(
  * JoinGatherer for the case where the gather produces the same table as the input table.
  */
 class JoinGathererSameTable(
-    private val data: LazySpillableColumnarBatch) extends JoinGatherer {
+    private val data: LazySpillableColumnarBatch,
+    columns: Option[Seq[Int]] = None) extends JoinGatherer {
 
   assert(data.numCols > 0, "data with no columns should have been filtered out already")
 
@@ -661,7 +694,7 @@ class JoinGathererSameTable(
   private var gatheredUpToCheckpoint: Long = 0
   private val totalRows: Long = data.numRows
   private val fixedWidthRowSizeBits = {
-    val dts = data.dataTypes
+    val dts = columns.map(_.iterator.map(data.dataTypes(_)).toArray).getOrElse(data.dataTypes)
     JoinGathererImpl.fixedWidthRowSizeBits(dts)
   }
 
@@ -724,14 +757,24 @@ class JoinGathererSameTable(
 
   private def isFullBatchGather(n: Int): Boolean = gatheredUpTo == 0 && n == totalRows
 
+  private lazy val dropMask = columns.map { indices =>
+    val mask = Array.fill(data.numCols)(true)
+    indices.foreach(i => mask(i) = false)
+    mask
+  }
+
   private def sliceForGather(n: Int): ColumnarBatch = {
     val cb = data.getBatch
     if (isFullBatchGather(n)) {
-      GpuColumnVector.incRefCounts(cb)
+      dropMask.map(GpuColumnVector.dropColumns(cb, _)).getOrElse(GpuColumnVector.incRefCounts(cb))
     } else {
       val splitStart = gatheredUpTo.toInt
       val splitEnd = splitStart + n
-      val inputColumns = GpuColumnVector.extractColumns(cb)
+      val inputColumns = columns match {
+        case Some(indices) =>
+          indices.iterator.map(cb.column(_).asInstanceOf[GpuColumnVector]).toArray
+        case None => GpuColumnVector.extractColumns(cb)
+      }
       val outputColumns: Array[vectorized.ColumnVector] = inputColumns.safeMap { c =>
         val views = c.getBase.splitAsViews(splitStart, splitEnd)
         assert(views.length == 3, s"Unexpected number of views: ${views.length}")
@@ -742,6 +785,34 @@ class JoinGathererSameTable(
         }
       }
       new ColumnarBatch(outputColumns, splitEnd - splitStart)
+    }
+  }
+}
+
+/** Tracks output rows without retaining a gather map or materializing GPU columns. */
+private class RowCountOnlyJoinGatherer(totalRows: Long) extends JoinGatherer {
+  private var remaining = totalRows
+  private var savedRemaining = totalRows
+
+  override def checkpoint: Unit = { savedRemaining = remaining }
+  override def restore: Unit = { remaining = savedRemaining }
+  override def numRowsLeft: Long = remaining
+  override def isDone: Boolean = remaining == 0
+  override def allowSpilling(): Unit = {}
+  override def close(): Unit = {}
+
+  override def gatherNext(n: Int): ColumnarBatch = {
+    assert(n <= remaining)
+    remaining -= n
+    new ColumnarBatch(Array.empty, n)
+  }
+
+  override def realCheapPerRowSizeEstimate: Double = 0.0
+  override def getFixedWidthBitSize: Option[Int] = Some(0)
+
+  override def getBitSizeMap(n: Int): ColumnView = {
+    withResource(Scalar.fromLong(0L)) { zero =>
+      ColumnVector.fromScalar(zero, n)
     }
   }
 }
@@ -797,6 +868,8 @@ case class MultiJoinGather(left: JoinGatherer, right: JoinGatherer) extends Join
         withResource(GpuScalar.from(l.toLong + r.toLong, LongType)) { s =>
           ai.rapids.cudf.ColumnVector.fromScalar(s, n)
         }
+      case (Some(0), None) => right.getBitSizeMap(n)
+      case (None, Some(0)) => left.getBitSizeMap(n)
       case (Some(l), None) =>
         withResource(GpuScalar.from(l.toLong, LongType)) { ls =>
           withResource(right.getBitSizeMap(n)) { rightBits =>
