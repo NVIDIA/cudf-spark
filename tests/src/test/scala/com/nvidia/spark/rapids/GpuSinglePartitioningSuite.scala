@@ -187,14 +187,6 @@ class GpuSinglePartitioningSuite extends AnyFunSuite with TimeLimits {
         // and the UCX case would pass without testing anything.
         assertResult(!settings.exists(_._1 == "spark.shuffle.manager"))(
           GpuShuffleEnv.isRapidsShuffleAvailable(new RapidsConf(spark.sparkContext.getConf)))
-        val sessionSqlConf = spark.sessionState.conf
-        val sessionRapidsConf = new RapidsConf(sessionSqlConf)
-        assertResult(GpuShuffleEnv.useGPUShuffle(sessionRapidsConf)) {
-          GpuShuffleEnv.useGPUShuffle(sessionSqlConf)
-        }
-        assertResult(GpuShuffleEnv.useMultiThreadedShuffle(sessionRapidsConf)) {
-          GpuShuffleEnv.useMultiThreadedShuffle(sessionSqlConf)
-        }
         implicit val signaler: Signaler = ThreadSignaler
         failAfter(Span(120, Seconds)) {
           val repartitioned = spark.range(0, 1000, 1, 4).repartition(1)

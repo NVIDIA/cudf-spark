@@ -253,8 +253,8 @@ object GpuShuffleEnv extends Logging {
   }
 
   private def isRapidsShuffleAvailable(
-      mode: RapidsConf.RapidsShuffleManagerMode.Value,
-      isSqlExecuteOnGPU: Boolean): Boolean = {
+      mode: => RapidsConf.RapidsShuffleManagerMode.Value,
+      isSqlExecuteOnGPU: => Boolean): Boolean = {
     // the driver has `mgr` defined when this is checked
     val sparkEnv = SparkEnv.get
     if (sparkEnv == null) {
@@ -268,11 +268,15 @@ object GpuShuffleEnv extends Logging {
       // executors have `env` defined when this is checked
       // in tests
       val isConfiguredInEnv = Option(env).exists(_.isRapidsShuffleConfigured)
-      (isConfiguredInEnv || isRapidsManager) &&
-        (mode == RapidsConf.RapidsShuffleManagerMode.MULTITHREADED ||
-          (mode == RapidsConf.RapidsShuffleManagerMode.UCX && !isExternalShuffleEnabled &&
+      if (isConfiguredInEnv || isRapidsManager) {
+        val resolvedMode = mode
+        (resolvedMode == RapidsConf.RapidsShuffleManagerMode.MULTITHREADED ||
+          (resolvedMode == RapidsConf.RapidsShuffleManagerMode.UCX && !isExternalShuffleEnabled &&
             !isSparkAuthenticateEnabled)) &&
-        isSqlExecuteOnGPU
+          isSqlExecuteOnGPU
+      } else {
+        false
+      }
     }
   }
 
