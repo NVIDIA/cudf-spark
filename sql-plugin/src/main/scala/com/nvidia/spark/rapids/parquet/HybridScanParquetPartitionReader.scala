@@ -70,15 +70,6 @@ private[parquet] class FetchedColumnChunks(
 /** Column-chunk ranges left for the materialize phase to read from `source` to the device. */
 private[parquet] case class DeviceFetch(source: HybridScanByteSource, ranges: Array[ByteRange])
 
-/**
- * The row groups that survive pruning. `releaseSemaphoreBeforeHostFetch` when pruning took the GPU
- * semaphore only to compare dictionary pages, so the semaphore is released if the column chunks
- * then go to host memory, and kept if they are read straight to the device.
- */
-private[parquet] case class SelectedRowGroups(
-    rowGroups: Array[Int],
-    releaseSemaphoreBeforeHostFetch: Boolean)
-
 /** What a hybrid read takes from its scan, the same for every file the scan reads. */
 private[parquet] case class HybridScanContext(
     readDataSchema: StructType,

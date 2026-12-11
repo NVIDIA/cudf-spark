@@ -16,8 +16,7 @@
 
 package com.nvidia.spark.rapids
 
-import java.io.{File, FileNotFoundException, IOException}
-import java.net.{URI, URISyntaxException}
+import java.io.{FileNotFoundException, IOException}
 import java.util.concurrent.{CompletionService, ConcurrentLinkedQueue, ExecutorCompletionService, Future, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
@@ -25,7 +24,6 @@ import scala.annotation.tailrec
 import scala.collection.JavaConverters._
 import scala.collection.mutable.{ArrayBuffer, LinkedHashMap, Queue}
 import scala.collection.mutable
-import scala.language.implicitConversions
 
 import ai.rapids.cudf.{HostMemoryBuffer, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -36,7 +34,7 @@ import com.nvidia.spark.rapids.io.async._
 import com.nvidia.spark.rapids.shims.SparkShimImpl
 import org.apache.commons.io.IOUtils
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.broadcast.Broadcast
@@ -185,16 +183,6 @@ trait HostMemoryBuffersWithMetaDataBase extends AutoCloseable {
   }
 }
 
-// This is a common trait for all kind of file formats
-trait MultiFileReaderFunctions {
-  @scala.annotation.nowarn(
-    "msg=method getAllStatistics in class FileSystem is deprecated"
-  )
-  protected def fileSystemBytesRead(): Long = {
-    FileSystem.getAllStatistics.asScala.map(_.getThreadStatistics.getBytesRead).sum
-  }
-}
-
 // Singleton thread pool used across all tasks for multifile reading.
 // Please note that the TaskContext is not set in these threads and should not be used.
 object MultiFileReaderThreadPool extends Logging {
@@ -266,42 +254,6 @@ object MultiFileReaderThreadPool extends Logging {
 
   // Tracking the number of running tasks for the current Executor.
   private[rapids] lazy val runningTaskNum = new AtomicInteger(0)
-}
-
-object MultiFileReaderUtils {
-
-  private implicit def toURI(path: String): URI = {
-    try {
-      val uri = new URI(path)
-      if (uri.getScheme != null) {
-        return uri
-      }
-    } catch {
-      case _: URISyntaxException =>
-    }
-    new File(path).getAbsoluteFile.toURI
-  }
-
-  private def hasPathInCloud(filePaths: Array[String], cloudSchemes: Set[String]): Boolean = {
-    // Assume the `filePath` always has a scheme, if not try using the local filesystem.
-    // If that doesn't work for some reasons, users need to configure it directly.
-    filePaths.exists(fp => cloudSchemes.contains(fp.getScheme))
-  }
-
-  def useMultiThreadReader(
-      coalescingEnabled: Boolean,
-      multiThreadEnabled: Boolean,
-      files: Array[String],
-      cloudSchemes: Set[String]): Boolean =
-    !coalescingEnabled || (multiThreadEnabled && hasPathInCloud(files, cloudSchemes))
-
-  private[rapids] def attachFilePathToMissingFile[T](runner: AsyncRunner[T], file: Path): Unit = {
-    runner.addFailureTransformer {
-      case error: FileNotFoundException =>
-        GpuFileNotFoundException(file.toUri.toString, error)
-      case error => error
-    }
-  }
 }
 
 /**

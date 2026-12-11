@@ -33,32 +33,6 @@ import org.apache.spark.sql.rapids.aggregate.GpuAggregateExpression
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-
-class FixerPair(op: GpuUnboundToUnboundWindowWithFixer) extends AutoCloseable {
-  var fixing: BatchedUnboundedToUnboundedWindowFixer = op.newUnboundedToUnboundedFixer
-  var collecting: BatchedUnboundedToUnboundedWindowFixer = op.newUnboundedToUnboundedFixer
-
-  def updateState(scalar: Scalar): Unit = {
-    collecting.updateState(scalar)
-  }
-
-  def fixUp(samePartitionMask: Either[cudf.ColumnVector, Boolean],
-      column: cudf.ColumnVector): cudf.ColumnVector =
-    fixing.fixUp(samePartitionMask, column)
-
-  def swap(): Unit = {
-    val tmp = fixing
-    tmp.reset()
-    fixing = collecting
-    collecting = tmp
-  }
-
-  override def close(): Unit = {
-    fixing.close()
-    collecting.close()
-  }
-}
-
 /**
  * An iterator that can do aggregations on window queries that need a small amount of
  * information from all of the batches to update the result in a second pass. It does this by
