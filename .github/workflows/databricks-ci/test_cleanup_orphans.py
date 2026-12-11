@@ -16,22 +16,22 @@ s = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(s)
 
 
-def cluster(profile="aws2", runtime="17.3", **overrides):
-    name = f"gha-42-1-{runtime}-CI_PART2-{profile}-1"
+def cluster(profile="aws2", runtime="17.3", prefix="gha", **overrides):
+    name = f"{prefix}-42-1-{runtime}-CI_PART2-{profile}-1"
     return dict({"cluster_id": "offline-1", "cluster_name": name, "creator_user_name": "ci",
-                 "custom_tags": s.managed_tags(profile, name), "state": "RUNNING"}, **overrides)
+                 "custom_tags": s.managed_tags(profile, name, s.owner_workflow(name)), "state": "RUNNING"}, **overrides)
 
 
 def run(**overrides):
     repo = {"full_name": "NVIDIA/cudf-spark"}
-    return dict({"id": 42, "run_attempt": 1, "workflow_id": 87, "path": s.WORKFLOW, "head_branch": "main",
+    return dict({"id": 42, "run_attempt": 1, "workflow_id": 87, "path": s.LEGACY_WORKFLOW, "head_branch": "main",
                  "repository": repo, "head_repository": repo, "event": "workflow_run",
                  "status": "completed", "conclusion": "cancelled"}, **overrides)
 
 
 class CleanupOrphansTest(unittest.TestCase):
     def setUp(self):
-        self.wf = {"id": 87, "path": s.WORKFLOW}
+        self.wf = {"id": 87, "path": s.LEGACY_WORKFLOW}
         self.gh = Mock(side_effect=[self.wf, run()])
         self.sleep = patch.object(s.time, "sleep").start()
         self.addCleanup(patch.stopall)
@@ -119,13 +119,44 @@ class CleanupOrphansTest(unittest.TestCase):
 
     def test_exact_historical_attempt_required(self):
         for change in ({"id": 43}, {"run_attempt": 2}, {"run_attempt": True}, {"workflow_id": 99},
-                       {"event": "workflow_dispatch"}, {"head_branch": "elsewhere"}, {"path": "elsewhere"},
+                       {"event": "push"}, {"head_branch": "elsewhere"}, {"path": "elsewhere"},
                        {"repository": {"full_name": "other/repo"}}, {"head_repository": None},
                        {"status": "in_progress"}, {"conclusion": None}):
             with self.subTest(change=change):
                 db = Mock(return_value={"clusters": [cluster()]})
                 with self.assertRaises(s.SweepError):
                     s.sweep(db, Mock(side_effect=[self.wf, run(**change)]), "aws2", "ci")
+                self.assertEqual(db.call_count, 1)
+
+    def test_direct_gpu_owner_requires_exact_workflow_bot_branch_and_terminal_attempt(self):
+        gpu = {"path": s.WORKFLOW, "id": 91}
+        owner = run(path=s.WORKFLOW, workflow_id=91, event="push",
+                    head_branch="pull-request/123", actor={"login": "copy-pr-bot[bot]"})
+        for state, conclusion, done in (("in_progress", None, False), ("completed", "failure", True)):
+            with self.subTest(state=state):
+                info = cluster(prefix="gpu-ci", state="TERMINATED")
+                db = Mock(side_effect=[{"clusters": [info]}, info, {}, None])
+                api = Mock(side_effect=[gpu, dict(owner, status=state, conclusion=conclusion)])
+                self.assertEqual(s.sweep(db, api, "aws2", "ci"), (1, int(done)))
+                self.assertEqual(api.call_args_list, [call("actions/workflows/gpu-premerge.yml"),
+                                                      call("actions/runs/42/attempts/1")])
+                self.assertEqual(any(c.args[0] == "POST" for c in db.call_args_list), done)
+        for change in ({"actor": {"login": "contributor"}}, {"head_branch": "main"},
+                       {"head_branch": "pull-request/1/nested"}, {"event": "workflow_dispatch"},
+                       {"workflow_id": 87}, {"run_attempt": 2}, {"path": s.LEGACY_WORKFLOW},
+                       {"path": ".github/workflows/gpu-ci.yml"}):
+            with self.subTest(change=change), self.assertRaises(s.SweepError):
+                s.terminal_attempt(Mock(return_value=dict(owner, **change)), gpu, 42, 1)
+
+    def test_mixed_native_and_legacy_tags_never_authorize_removal(self):
+        for prefix, wrong_workflow in (("gha", s.WORKFLOW), ("gpu-ci", s.LEGACY_WORKFLOW)):
+            with self.subTest(prefix=prefix):
+                info = cluster(prefix=prefix)
+                info["custom_tags"] = s.managed_tags("aws2", info["cluster_name"], wrong_workflow)
+                db = Mock(return_value={"clusters": [info]})
+                with self.assertRaises(s.SweepError):
+                    s.sweep(db, self.gh, "aws2", "ci")
+                self.gh.assert_not_called()
                 self.assertEqual(db.call_count, 1)
 
     def test_incomplete_inventory_is_not_a_successful_sweep(self):
@@ -255,3 +286,87 @@ class CleanupOrphansTest(unittest.TestCase):
               patch.object(s, "transport") as transport, self.assertRaisesRegex(ValueError, "workspace URL")):
             s.main()
         transport.assert_not_called()
+
+    def test_delta_lake_only_ownership_matching_and_sweep(self):
+        gpu = {"path": s.WORKFLOW, "id": 91}
+        owner = run(path=s.WORKFLOW, workflow_id=91, event="push",
+                    head_branch="pull-request/123", actor={"login": "copy-pr-bot[bot]"})
+        for runtime, profile, slot in (("17.3", "aws2", 1), ("18.3", "azure3", 2)):
+            name = f"gpu-ci-42-1-{runtime}-DELTA_LAKE_ONLY-{profile}-{slot}"
+            info = cluster(profile=profile, runtime=runtime, prefix="gpu-ci", cluster_name=name,
+                           custom_tags=s.managed_tags(profile, name, s.WORKFLOW))
+            with self.subTest(name=name):
+                self.assertEqual(s.ownership(info, profile, "ci"), (name, 42, 1))
+                # Active attempt is never terminated.
+                db_active = Mock(return_value={"clusters": [info]})
+                api_active = Mock(side_effect=[gpu, dict(owner, status="in_progress", conclusion=None)])
+                self.assertEqual(s.sweep(db_active, api_active, profile, "ci"), (1, 0))
+                db_active.assert_called_once_with("GET", "list", {"page_size": 100})
+                # Terminal attempt is terminated and permanently deleted.
+                terminated = dict(info, state="TERMINATED")
+                db_term = Mock(side_effect=[{"clusters": [info]}, info, {}, terminated, {}, None])
+                api_term = Mock(side_effect=[gpu, dict(owner, status="completed", conclusion="failure")])
+                self.assertEqual(s.sweep(db_term, api_term, profile, "ci"), (1, 1))
+                self.assertEqual([(c.args[0], c.args[1]) for c in db_term.call_args_list[1:]],
+                                 [("GET", "get"), ("POST", "delete"), ("GET", "get"),
+                                  ("POST", "permanent-delete"), ("GET", "get")])
+        # Missing management tag on a DELTA_LAKE_ONLY-named cluster fails loudly.
+        untagged_name = "gpu-ci-42-1-17.3-DELTA_LAKE_ONLY-aws2-1"
+        untagged = cluster(cluster_name=untagged_name, custom_tags={})
+        with self.assertRaisesRegex(s.SweepError, "missing its management tag"):
+            s.ownership(untagged, "aws2", "ci")
+        # Future uppercase snake-case mode names are accepted without editing cleanup-orphans.py.
+        for future_mode in ("CI_PART3", "ICEBERG_ONLY", "UC_ONLY"):
+            future_name = f"gpu-ci-42-1-17.3-{future_mode}-aws2-1"
+            future = cluster(cluster_name=future_name, custom_tags=s.managed_tags("aws2", future_name, s.WORKFLOW))
+            with self.subTest(future_mode=future_mode):
+                self.assertEqual(s.ownership(future, "aws2", "ci"), (future_name, 42, 1))
+        # Malformed mode syntax (lowercase, hyphenated, empty, leading digit, single-char) is rejected.
+        for bad_mode in ("delta_lake_only", "DELTA-ONLY", "", "1MODE", "X"):
+            bad_name = f"gpu-ci-42-1-17.3-{bad_mode}-aws2-1"
+            bad = cluster(cluster_name=bad_name, custom_tags=s.managed_tags("aws2", bad_name, s.WORKFLOW))
+            with self.subTest(bad_mode=bad_mode), self.assertRaisesRegex(s.SweepError, "managed-cluster identity"):
+                s.ownership(bad, "aws2", "ci")
+
+    def test_bad_cluster_during_listing_does_not_block_sweeping_other_orphans(self):
+        gpu = {"path": s.WORKFLOW, "id": 91}
+        owner = run(path=s.WORKFLOW, workflow_id=91, event="push",
+                    head_branch="pull-request/123", actor={"login": "copy-pr-bot[bot]"})
+        bad_name = "gpu-ci-42-1-17.3-delta-only-aws2-1"
+        bad = cluster(cluster_id="bad-1", cluster_name=bad_name,
+                      custom_tags=s.managed_tags("aws2", bad_name, s.WORKFLOW))
+        orphan_name = "gpu-ci-42-1-17.3-DELTA_LAKE_ONLY-aws2-1"
+        orphan = cluster(cluster_id="orphan-1", cluster_name=orphan_name,
+                         custom_tags=s.managed_tags("aws2", orphan_name, s.WORKFLOW), state="RUNNING")
+        terminated = dict(orphan, state="TERMINATED")
+        db = Mock(side_effect=[{"clusters": [bad, orphan]}, orphan, {}, terminated, {}, None])
+        api = Mock(side_effect=[gpu, dict(owner, status="completed", conclusion="failure")])
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf), self.assertRaisesRegex(s.SweepError, "1 managed cluster"):
+            s.sweep(db, api, "aws2", "ci")
+        # Verified orphan was terminated and permanently deleted; bad cluster was never mutated.
+        self.assertEqual([(c.args[0], c.args[1], c.args[2]) for c in db.call_args_list[1:]], [
+            ("GET", "get", {"cluster_id": "orphan-1"}),
+            ("POST", "delete", {"cluster_id": "orphan-1"}),
+            ("GET", "get", {"cluster_id": "orphan-1"}),
+            ("POST", "permanent-delete", {"cluster_id": "orphan-1"}),
+            ("GET", "get", {"cluster_id": "orphan-1"}),
+        ])
+        self.assertIn("::warning::aws2: cluster bad-1:", buf.getvalue())
+
+        # Conflicting duplicate cluster_id across pages is skipped without blocking another valid orphan.
+        dup_a = cluster(cluster_id="dup-1", prefix="gpu-ci")
+        dup_b_name = "gpu-ci-99-1-17.3-CI_PART1-aws2-1"
+        dup_b = cluster(cluster_id="dup-1", cluster_name=dup_b_name,
+                        custom_tags=s.managed_tags("aws2", dup_b_name, s.WORKFLOW))
+        db_dup = Mock(side_effect=[
+            {"clusters": [dup_a], "next_page_token": "p2"},
+            {"clusters": [dup_b, orphan]},
+            orphan, {}, terminated, {}, None,
+        ])
+        api_dup = Mock(side_effect=[gpu, dict(owner, status="completed", conclusion="failure")])
+        buf_dup = io.StringIO()
+        with contextlib.redirect_stderr(buf_dup), self.assertRaisesRegex(s.SweepError, "1 managed cluster"):
+            s.sweep(db_dup, api_dup, "aws2", "ci")
+        self.assertTrue(all(c.args[2] == {"cluster_id": "orphan-1"} for c in db_dup.call_args_list[2:]))
+        self.assertIn("::warning::aws2: cluster dup-1:", buf_dup.getvalue())

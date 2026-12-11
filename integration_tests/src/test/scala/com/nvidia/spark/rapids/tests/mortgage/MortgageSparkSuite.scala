@@ -45,10 +45,10 @@ class MortgageSparkSuite extends AnyFunSuite {
     val prop = System.getProperty("rapids.shuffle.manager.override", "false")
     if (prop.equalsIgnoreCase("true")) {
       info("RAPIDS SHUFFLE MANAGER ACTIVE")
-      // configure the cache-only shuffle manager (disable transport)
+      // UCX mode on a local master, which starts no transport
       builder = builder
           .config("spark.shuffle.manager", rapidsShuffle)
-          .config("spark.rapids.shuffle.mode", "CACHE_ONLY")
+          .config("spark.rapids.shuffle.mode", "UCX")
     } else {
       info("RAPIDS SHUFFLE MANAGER INACTIVE")
     }

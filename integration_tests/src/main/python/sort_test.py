@@ -397,3 +397,14 @@ def test_orderby_nested_ridealong_limit(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
             lambda spark : two_col_df(spark, UniqueLongGen(), data_gen)\
                     .orderBy(f.col('a').desc()).limit(100))
+
+
+@allow_non_gpu('RDDScanExec')
+def test_local_checkpoint_with_aliased_ordering():
+    def do_it(spark):
+        # Range is ordered by id, so aliasing id gives an output ordering whose SortOrder also
+        # lists v as an equivalent expression. localCheckpoint keeps that ordering in the
+        # RDDScanExec it plans, which GPU planning must accept.
+        df = spark.range(10, 30).selectExpr("id", "id AS v").localCheckpoint()
+        return df.selectExpr("id", "v + 1 AS w")
+    assert_gpu_and_cpu_are_equal_collect(do_it)

@@ -85,6 +85,11 @@ def _force_plugin_conf(conf, key, value):
 
 
 def _get_plugin_conf(conf, key, default=None):
+    """Read a plugin setting from a dict, SparkConf or spark.conf as the plugin resolves it.
+
+    The spark.cudf.* name wins over its spark.rapids.* alias. SparkConf and spark.conf accept
+    only a string or None as default.
+    """
     canonical = _canonical_plugin_conf_key(key)
     return conf.get(canonical, conf.get(_legacy_plugin_conf_key(canonical), default))
 

@@ -157,6 +157,7 @@ class WorkloadTest(unittest.TestCase):
         profiles = {p: dict(host="https://sample.cloud.databricks.com", driver="gpu", worker="gpu",
                             creator_user_name="owned") for p in workload.CLOUD}
         secrets = {"DATABRICKS_PROFILES_JSON": json.dumps(profiles), "TEST_TYPE": "pre-commit",
+                   "GH_TOKEN": "fixture-control-only-github",
                    **{p: f"fixture-control-only-{p}" for p in profiles}}
         empty = {"stdout": [], "stderr": [], "diagnostics": []}
         with patch.dict(os.environ, secrets, clear=True):
@@ -164,6 +165,7 @@ class WorkloadTest(unittest.TestCase):
                 env = workload.attempt_env(p, "17.3", "4.0.0", "CI_PART1", False, self.tmp)
                 self.assertEqual(env["DATABRICKS_TOKEN"], secrets[p])
                 self.assertTrue(set(env).isdisjoint(profiles))
+                self.assertNotIn("GH_TOKEN", env)
                 self.assertEqual(env["TEST_TYPE"], "pre-commit")
                 with patch.dict(os.environ, TEST_TYPE="typo"), self.assertRaisesRegex(ValueError, "TEST_TYPE"):
                     workload.attempt_env(p, "17.3", "4.0.0", "CI_PART1", False, self.tmp)
@@ -184,6 +186,7 @@ class WorkloadTest(unittest.TestCase):
                             ("test", {"ok": False, "exit": 76, "stage": "test", "junit": None}, 76)]:
                         remote.return_value = report, empty
                         self.assertEqual(workload.run_workload(phase, env, "owned", self.tmp, source), expected)
+                        self.assertEqual(remote.call_args.kwargs["label"], phase)
                         payload = remote.call_args.args[1]
                         self.assertEqual(render.call_args.args[0].get("test_type"), "pre-commit" if phase == "test" else None)
                         self.assertNotIn("fixture-control-only", payload)
@@ -199,6 +202,19 @@ class WorkloadTest(unittest.TestCase):
                     remote.side_effect = RuntimeError("ambiguous HTTPS launch")
                     with self.assertRaisesRegex(RuntimeError, "ambiguous"):
                         workload.run_workload("test", env, "owned", self.tmp, source)
+
+    def test_driver_progress_and_timeout_name_only_the_current_phase(self):
+        for phase in ("build", "test"):
+            with (self.subTest(phase=phase), redirect_stdout(io.StringIO()) as out,
+                  patch.object(transport.time, "monotonic", return_value=100) as clock,
+                  patch.object(transport.time, "sleep", side_effect=lambda seconds: setattr(
+                      clock, "return_value", clock.return_value + seconds))):
+                responses = iter([{"started": True}, None])
+                with self.assertRaisesRegex(RuntimeError, f"Databricks {phase} exceeded its 15s deadline"):
+                    transport.run_driver(lambda _: next(responses), "", hashlib.sha256(b"").hexdigest(), "",
+                                         deadline_seconds=15, label=phase)
+                self.assertEqual(out.getvalue().splitlines(), [
+                    f"Started {phase}; waiting for completion", f"Databricks {phase} still running (0s elapsed)"])
 
     def test_postrun_streams_and_failure_evidence(self):
         receipt = self.tmp / "console.json"
@@ -368,6 +384,100 @@ sys.exit(int(sys.argv[1]))
             response.status, response.read.return_value = 200, b""
             for path in ("/delete", "/permanent-delete"):
                 self.assertEqual(call("POST", transport.CLUSTERS + path, cluster_id="owned"), {})
+
+    def test_delta_lake_only_workload_and_driver_validation(self):
+        source = {"revision": "a" * 40, "submodules": dict.fromkeys(workload.SUBMODULES, "b" * 40)}
+        profiles = {p: dict(host="https://sample.cloud.databricks.com", driver="gpu", worker="gpu",
+                            creator_user_name="owned") for p in workload.CLOUD}
+        secrets = {"DATABRICKS_PROFILES_JSON": json.dumps(profiles), "TEST_TYPE": "pre-commit",
+                   **{p: f"fixture-control-only-{p}" for p in profiles}}
+        empty = {"stdout": [], "stderr": [], "diagnostics": []}
+        with patch.dict(os.environ, secrets, clear=True):
+            for runtime, spark in (("17.3", "4.0.0"), ("18.3", "4.1.0")):
+                for reduced in (False, True):
+                    with self.subTest(runtime=runtime, reduced=reduced):
+                        env = workload.attempt_env("aws2", runtime, spark, "DELTA_LAKE_ONLY", reduced, self.tmp)
+                        self.assertEqual(env["EXTRA_ENVS"], f"TEST_MODE=DELTA_LAKE_ONLY,REDUCED_IT={str(reduced).lower()}")
+                        self.assertEqual(env["TEST_TYPE"], "pre-commit")
+                        self.assertEqual(env["DATABRICKS_RUNTIME"], f"{runtime}.x-gpu-ml-scala2.13")
+                        env["DATABRICKS_CLUSTER_ID"] = "owned"
+                        with redirect_stdout(io.StringIO()), \
+                                patch.object(workload, "workspace_api"), patch.object(workload, "command_context"), \
+                                patch.object(workload, "driver_payload", wraps=workload.driver_payload) as render, \
+                                patch.object(workload, "run_driver") as remote:
+                            for phase, report, expected in [
+                                    ("build", {"ok": True, "exit": 0, "stage": "complete"}, 0),
+                                    ("test", {"ok": True, "exit": 0, "stage": "complete", "junit": [4, 1, 0],
+                                              "ready": ["databricks"]}, 0),
+                                    ("test", {"ok": True, "exit": 0, "stage": "complete", "junit": [4, 4, 0],
+                                              "ready": ["databricks"]}, 1),
+                                    ("test", {"ok": True, "exit": 0, "stage": "complete", "junit": [4, 0, 1],
+                                              "ready": ["databricks"]}, 1),
+                                    ("test", {"ok": True, "exit": 0, "stage": "complete", "junit": [4, 0, 0],
+                                              "ready": []}, 1),
+                                    ("test", {"ok": True, "exit": 0, "stage": "complete", "junit": [4, 0, 0],
+                                              "ready": ["databricks", "upstream"]}, 1),
+                                    ("test", {"ok": False, "exit": 76, "stage": "test", "junit": None}, 76)]:
+                                remote.return_value = report, empty
+                                self.assertEqual(workload.run_workload(phase, env, "owned", self.tmp, source), expected)
+                                self.assertEqual(render.call_args.args[0]["mode"], "DELTA_LAKE_ONLY")
+                                self.assertEqual(render.call_args.args[0]["reduced"], reduced)
+            for bad_mode in ("DEFAULT", "CI_PART3", "PYARROW_ONLY", "MULTITHREADED_SHUFFLE", ""):
+                with self.subTest(bad_mode=bad_mode):
+                    with self.assertRaisesRegex(ValueError, "Invalid Databricks test selection"):
+                        workload.attempt_env("aws2", "17.3", "4.0.0", bad_mode, False, self.tmp)
+                    bad_env = workload.attempt_env("aws2", "17.3", "4.0.0", "DELTA_LAKE_ONLY", False, self.tmp)
+                    bad_env["DATABRICKS_CLUSTER_ID"] = "owned"
+                    bad_env["EXTRA_ENVS"] = f"TEST_MODE={bad_mode},REDUCED_IT=false"
+                    with self.assertRaisesRegex(ValueError, "Invalid remote workload selection"):
+                        workload.run_workload("test", bad_env, "owned", self.tmp, source)
+
+        cap = Path(capture_console.__file__).read_text()
+        xml = '<testsuite><testcase name="test_delta_a"/><testcase name="test_delta_b"/></testsuite>'
+        for reduced, rc, evidence, expected in [
+                (False, 0, "good", 0), (True, 0, "good", 0),
+                (False, 0, "missing-junit", 1), (False, 0, "all-skipped", 1),
+                (False, 0, "failure-in-junit", 1), (True, 0, "skipped-sibling", 1),
+                (False, 0, "no-databricks", 1), (False, 76, "missing-junit", 76)]:
+            with self.subTest(reduced=reduced, rc=rc, evidence=evidence), tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
+                home = Path(tmp).resolve()
+                tree, work, markers, version = (home / n for n in ("spark-rapids", "work", ".databricks-fallback", "version"))
+                work.mkdir()
+                version.write_text("18.3")
+                reports = tree / "scala2.13/integration_tests/target/run_dir_delta"
+                reports.mkdir(parents=True)
+                report = reports / "TEST-pytest-delta.xml"
+                plan = dict(phase="test", source=source, runtime="18.3", spark="4.1.0",
+                            reduced=reduced, mode="DELTA_LAKE_ONLY", test_type="pre-commit")
+                expected_env = f"pre-commit:DELTA_LAKE_ONLY:{str(reduced).lower()}"
+                script = f'[[ "$TEST_TYPE:$TEST_MODE:$REDUCED_IT" == "{expected_env}" ]] || exit 98\n'
+                if evidence != "no-databricks":
+                    script += 'bash "$SPARK_STARTUP_CHECK" databricks || exit $?\n'
+                if evidence != "missing-junit":
+                    text = {"failure-in-junit": "<testsuite><testcase><failure/></testcase></testsuite>",
+                            "all-skipped": "<testsuite><testcase><skipped/></testcase></testsuite>"}.get(evidence, xml)
+                    script += f"echo '{text}' > '{report}'\n"
+                if evidence == "skipped-sibling":
+                    script += f"echo '<testsuite><testcase><skipped/></testcase></testsuite>' > '{reports}/TEST-pytest-other.xml'\n"
+                hook = f"""printf '{{"phase":"READY","runtime":"%s"}}' "$1" > '{markers}'/spark-readiness-"$1".json"""
+                plan["source"] = dict(source, revision=commit_launchers(tree, {
+                    "test.sh": script + f"echo delta-output; exit {rc}", "spark_readiness.sh": hook,
+                    "run-test-command.sh": 'exec "$@"'}))
+                with patch.multiple(driver, HOME=home, SOURCE=tree, MARKERS=markers, DBR_VERSION=version), \
+                        patch.object(driver, "verify_checkout"):
+                    result = driver.run_phase(plan, {"capture.py": cap}, work)
+                self.assertEqual(result["exit"], expected)
+                self.assertEqual(result["ok"], expected == 0)
+                if evidence == "good":
+                    self.assertEqual(result["junit"], [2, 0, 0])
+                    self.assertEqual(result["ready"], ["databricks"])
+                if evidence == "no-databricks":
+                    self.assertEqual(result["stage"], "readiness")
+        for bad_mode in ("DEFAULT", "PYARROW_ONLY", "CI_PART3"):
+            with self.subTest(driver_bad_mode=bad_mode), self.assertRaisesRegex(ValueError, "Invalid phase inputs"):
+                driver.run_phase(dict(phase="test", source=source, runtime="17.3", spark="4.0.0",
+                                      reduced=False, mode=bad_mode, test_type="pre-commit"), {}, self.tmp)
+
 
 if __name__ == "__main__":
     unittest.main()

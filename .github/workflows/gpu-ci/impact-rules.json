@@ -1,18 +1,135 @@
 {
-  "ignore_paths": ["skills/*", "docs/img/*", "*.md", "*.rst", "*.adoc", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg"],
+  "ignore_paths": [
+    "skills/*",
+    "docs/img/*",
+    "*.md",
+    "*.rst",
+    "*.adoc",
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.webp",
+    "*.svg",
+    ".github/CODEOWNERS",
+    ".github/copy-pr-bot.yaml",
+    "jenkins/dependency-check.sh",
+    "jenkins/Dockerfile-blossom.integration.ubuntu",
+    "jenkins/Dockerfile-blossom.integration.rocky"
+  ],
   "file_owners": {
     ".github/workflows/gpu-ci/check-reports.py": "unit",
-    ".github/workflows/gpu-ci/it.sh": "integration"
+    ".github/workflows/gpu-ci/it.sh": "integration",
+    "integration_tests/conftest.py": "integration",
+    "integration_tests/pytest.ini": "integration",
+    "integration_tests/run_path_character_tests.sh": "integration",
+    "integration_tests/run_pyspark_from_build.sh": "integration",
+    "integration_tests/run_unity_catalog_server.sh": "integration",
+    "integration_tests/runtests.py": "integration",
+    "jenkins/spark-tests.sh": "integration"
+  },
+  "path_owners": {
+    "tests/**": "unit",
+    "scala2.13/tests/**": "unit",
+    "integration_tests/src/test/scala/**": "unit",
+    "integration_tests/src/test/spark*/**": "unit",
+    "integration_tests/src/main/python/**": "integration",
+    "sql-plugin/src/main/spark*db*/**/*.scala": "databricks_shim",
+    "sql-plugin/src/main/spark*db*/**/*.java": "databricks_shim",
+    "delta-lake/delta-spark*db*/**": "databricks_only",
+    "scala2.13/delta-lake/delta-spark*db*/**": "databricks_only",
+    "delta-lake/common/src/main/databricks/**": "databricks_only",
+    "delta-lake/common/src/main/db-*/**": "databricks_only",
+    "jenkins/databricks/**": "databricks_only",
+    "iceberg/**": "iceberg",
+    "iceberg-common/**": "iceberg",
+    "scala2.13/iceberg/**": "iceberg",
+    "scala2.13/iceberg-common/**": "iceberg"
+  },
+  "module_routes": {
+    "iceberg": {
+      "unit": "full",
+      "integration": {
+        "shard": 2,
+        "scalas": ["2.13"]
+      }
+    }
+  },
+  "ut_rules": {
+    "full_only_suites": [
+      "FileCacheIntegrationSuite",
+      "DeltaRuntimeShimSuite",
+      "GpuDeletionVectorWriterSuite"
+    ],
+    "shim_dependencies": {
+      "411": [["2.13", "401"]]
+    },
+    "versioned_path_prefixes": [
+      "tests/src/test/",
+      "integration_tests/src/test/"
+    ],
+    "scala_suite_mixins": [
+      "RapidsTestsTrait",
+      "RapidsSQLTestsTrait"
+    ]
+  },
+  "it_special_phases": {
+    "files": {
+      "avro_test.py": 1,
+      "regexp_test.py": 1,
+      "regexp_no_unicode_test.py": 1,
+      "noop_write_test.py": 2,
+      "path_character_test.py": "full",
+      "delta_lake_catalog_managed_test.py": 1,
+      "delta_lake_catalog_rest_test.py": 1
+    },
+    "prefixes": {
+      "iceberg/": 2
+    },
+    "markers": {
+      "tz_sensitive_test": 1,
+      "unity_catalog": 1,
+      "regexp": 1,
+      "shuffle_test": 2,
+      "iceberg": 2,
+      "iceberg_fast_test": 2
+    },
+    "phase_only_markers": [
+      "unity_catalog",
+      "iceberg",
+      "iceberg_fast_test"
+    ],
+    "excluded_shell_refs": [
+      "jenkins/databricks/**",
+      "jenkins/spark-tests.sh"
+    ]
   },
   "scala_suite_bases": [
     "AnyFunSuite",
     "SparkQueryCompareTestSuite",
-    "RmmSparkRetrySuiteBase"
+    "RmmSparkRetrySuiteBase",
+    "RapidsShuffleTestHelper",
+    "SpillUnitTestBase",
+    "GpuUnitTests",
+    "GpuExpressionTestSuite"
   ],
   "pytest_decorators": [
+    "allow_non_gpu",
+    "allow_non_gpu_conditional",
+    "allow_non_gpu_databricks",
+    "allow_non_gpu_delta_write_if",
+    "approximate_float",
+    "datagen_overrides",
+    "delta_lake",
+    "disable_ansi_mode",
+    "iceberg",
+    "iceberg_fast_test",
     "ignore_order",
-    "pytest.mark.ignore_order",
-    "pytest.mark.parametrize",
-    "pytest.mark.premerge_ci_1"
+    "incompat",
+    "parametrize",
+    "premerge_ci_1",
+    "skipif",
+    "validate_execs_in_gpu_plan",
+    "xfail"
   ]
 }

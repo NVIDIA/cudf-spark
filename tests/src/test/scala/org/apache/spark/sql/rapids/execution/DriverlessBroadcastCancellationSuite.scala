@@ -169,7 +169,7 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
           }
         }
         catalog.registerShuffle(91)
-        val conf = new RapidsConf(Map("spark.rapids.shuffle.mode" -> "CACHE_ONLY"))
+        val conf = new RapidsConf(Map("spark.rapids.shuffle.mode" -> "UCX"))
         val testEnv = new GpuShuffleEnv(conf) {
           override protected def createBroadcastCache():
               ExecutorBroadcastCache[SpillableColumnarBatch] = cache

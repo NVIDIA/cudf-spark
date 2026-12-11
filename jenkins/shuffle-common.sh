@@ -55,7 +55,6 @@ invoke_shuffle_integration_test() {
     # Premerge-specific configs
     if [[ "$run_mode" == "premerge" ]]; then
         env_vars+="TEST_PARALLEL=0 "
-        env_vars+="PYSP_TEST_spark_master=$SPARK_MASTER "
         env_vars+="PYSP_TEST_spark_cores_max=2 "
         env_vars+="PYSP_TEST_spark_executor_cores=1 "
         env_vars+="PYSP_TEST_spark_rapids_memory_gpu_minAllocFraction=0 "

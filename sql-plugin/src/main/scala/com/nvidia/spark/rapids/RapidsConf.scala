@@ -36,7 +36,7 @@ import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOption
 
 object RapidsConf extends Logging with RapidsConfEntries {
   object RapidsShuffleManagerMode extends Enumeration {
-    val UCX, CACHE_ONLY, MULTITHREADED = Value
+    val UCX, MULTITHREADED = Value
   }
 
   object ShuffleKudoMode extends Enumeration {
@@ -745,7 +745,7 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
     get(READER_USE_READ_ESTIMATE_FROM_SCHEMA) match {
       case Some(true) => false
       case Some(false) => true
-      case None => chunkedReaderEnabled
+      case None => false
     }
 
   lazy val maxGpuColumnSizeBytes: Long = get(MAX_GPU_COLUMN_SIZE_BYTES)
@@ -1099,12 +1099,6 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
       .withName(get(SHUFFLE_MANAGER_MODE)) == RapidsShuffleManagerMode.MULTITHREADED
 
   def isMultithreadedShuffleSkipMergeEnabled: Boolean = get(MULTITHREADED_SHUFFLE_SKIP_MERGE)
-
-  def isCacheOnlyShuffleManagerMode: Boolean =
-    RapidsShuffleManagerMode
-      .withName(get(SHUFFLE_MANAGER_MODE)) == RapidsShuffleManagerMode.CACHE_ONLY
-
-  def isGPUShuffle: Boolean = isUCXShuffleManagerMode || isCacheOnlyShuffleManagerMode
 
   def shuffleKudoGpuSerializerEnabled: Boolean = shuffleKudoSerializerEnabled &&
     shuffleKudoWriteMode == ShuffleKudoMode.GPU
