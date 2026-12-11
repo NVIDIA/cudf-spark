@@ -28,7 +28,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExecBase, SerializeBatchDeserializeHostBuffer, SerializeConcatHostBuffersDeserializeBatch}
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExecBase, SerializeConcatHostBuffersDeserializeBatch}
 import org.apache.spark.sql.types.{DoubleType, FloatType, IntegerType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -88,14 +88,6 @@ class SerializationSuite extends AnyFunSuite
     new ColumnarBatch(Array.empty, 0)
   }
 
-  private def createDeserializedHostBuffer(
-      batch: ColumnarBatch): SerializeBatchDeserializeHostBuffer = {
-    withResource(new SerializeBatchDeserializeHostBuffer(batch)) { obj =>
-      // Return a deserialized form of the object as if it was read on the driver
-      SerializationUtils.clone(obj)
-    }
-  }
-
   private def makeBroadcastBatch(
       gpuBatch: ColumnarBatch): SerializeConcatHostBuffersDeserializeBatch = {
     val attrs = GpuColumnVector.extractTypes(gpuBatch).map(t => AttributeReference("", t)())
@@ -109,7 +101,7 @@ class SerializationSuite extends AnyFunSuite
         gpuBatch.numRows(),
         0L)
     } else {
-      val buffer = createDeserializedHostBuffer(gpuBatch)
+      val buffer = TestUtils.sentToDriver(gpuBatch)
       // makeBroadcastBatch consumes `buffer`
       GpuBroadcastExchangeExecBase.makeBroadcastBatch(
         Array(buffer), attrs, NoopMetric, NoopMetric, NoopMetric, SQLConf.get)

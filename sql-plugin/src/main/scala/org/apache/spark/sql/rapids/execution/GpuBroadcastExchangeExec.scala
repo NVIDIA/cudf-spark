@@ -26,7 +26,7 @@ import scala.concurrent.ExecutionContext
 import scala.ref.WeakReference
 import scala.util.control.NonFatal
 
-import ai.rapids.cudf.{HostMemoryBuffer, JCudfSerialization}
+import ai.rapids.cudf.{ContiguousTable, HostMemoryBuffer, JCudfSerialization}
 import ai.rapids.cudf.JCudfSerialization.HostConcatResult
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -64,9 +64,9 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * to disk, this class does not subclass `AutoCloseable`. Instead we implement a `closeInternal`
  * method only to be triggered via GC.
  *
- * @param data HostConcatResult populated for a broadcast that has column, otherwise it is null.
- *             Only the object built with it keeps it. An object that `doReadObject` fills keeps
- *             the data it read instead, which can spill in a JVM with a spill framework.
+ * @param data host data populated for a broadcast that has column, otherwise it is null.
+ *             It is transient because we want the executor to deserialize its `data` from Spark's
+ *             torrent-backed input stream.
  * @param output used to find the schema for this broadcast batch
  * @param numRows number of rows for this broadcast batch
  * @param dataLen size in bytes for this broadcast batch
@@ -74,16 +74,12 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 // scalastyle:off no.finalize
 @SerialVersionUID(100L)
 class SerializeConcatHostBuffersDeserializeBatch(
-    data: HostConcatResult,
+    @transient private[execution] var data: BroadcastHostData,
     output: Seq[Attribute],
     var numRows: Int,
     var dataLen: Long)
   extends Serializable with Logging {
   @transient private var dataTypes = output.map(_.dataType).toArray
-
-  // The host data, null for a rows-only broadcast. Visible to tests in this package.
-  @transient private[execution] var hostData: BroadcastHostData =
-    if (data == null) null else PlainHostData(data)
 
   // used for memoization of deserialization to GPU on Executor
   @transient private var batchInternal: SpillableColumnarBatch = null
@@ -105,8 +101,8 @@ class SerializeConcatHostBuffersDeserializeBatch(
   }
 
   /**
-   * The GPU batch, built from the host data by the first caller. The host data is kept after the
-   * GPU batch is built, so that `doWriteObject` and `hostBatch` never need the GPU.
+   * The GPU batch, built from `data` by the first caller. `data` is kept after the GPU batch is
+   * built, so that `doWriteObject` and `hostBatch` never need the GPU.
    */
   def batch: SpillableColumnarBatch = this.synchronized(maybeGpuBatch).getOrElse {
     materializeLock.synchronized {
@@ -121,31 +117,26 @@ class SerializeConcatHostBuffersDeserializeBatch(
   }
 
   /**
-   * Build the GPU batch from the host data. Called by `batch` while holding `materializeLock`
-   * but not this object's monitor. Protected for tests that pause it.
+   * Build the GPU batch from `data`. Called by `batch` while holding `materializeLock` but not
+   * this object's monitor. Protected for tests that pause it.
    */
   protected def buildGpuBatch(): SpillableColumnarBatch = {
-    // `closeInternal` takes `materializeLock` to detach the host data
-    val host = hostData
-    if (host == null || host.header.getNumColumns == 0) {
-      // If there is no host data or there are no columns, this is a rows-only batch
+    if (data == null || data.getTableHeader.getNumColumns == 0) {
+      // If `data` is null or there are no columns, this is a rows-only batch
       SpillableColumnarBatch(
         new ColumnarBatch(Array.empty, numRows),
         SpillPriorities.ACTIVE_BATCHING_PRIORITY)
-    } else if (host.header.getNumRows == 0) {
+    } else if (data.getTableHeader.getNumRows == 0) {
       // If we have columns but no rows, we can use the emptyBatchFromTypes optimization
       SpillableColumnarBatch(
         GpuColumnVector.emptyBatchFromTypes(dataTypes),
         SpillPriorities.ACTIVE_BATCHING_PRIORITY)
     } else {
       // Regular GPU batch with rows/cols
-      val table = host match {
-        case PlainHostData(result) => result.toContiguousTable
-        case SpillableHostData(header, _, handle) =>
-          // A copy on disk is read into a new host buffer, which this closes
-          withResource(new HostConcatResult(header, handle.materialize()))(_.toContiguousTable)
-      }
-      SpillableColumnarBatch(table, dataTypes, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+      SpillableColumnarBatch(
+        data.toContiguousTable,
+        dataTypes,
+        SpillPriorities.ACTIVE_BATCHING_PRIORITY)
     }
   }
 
@@ -161,30 +152,25 @@ class SerializeConcatHostBuffersDeserializeBatch(
     // memory manager lock: a copy on disk is read back into a new host buffer.
     withHostData { held =>
       NvtxRegistry.BROADCAST_MANIFEST_BATCH {
-        held match {
-          case null => new ColumnarBatch(Array.empty, numRows)
-          case PlainHostData(result) => buildHostBatch(result.getTableHeader, result.getHostBuffer)
-          case SpillableHostData(header, _, handle) =>
-            withResource(handle.materialize())(buildHostBatch(header, _))
+        if (held == null) {
+          new ColumnarBatch(Array.empty, numRows)
+        } else {
+          held.toHostBatch(dataTypes)
         }
       }
     }
   }
 
-  private def buildHostBatch(
-      header: JCudfSerialization.SerializedTableHeader,
-      buffer: HostMemoryBuffer): ColumnarBatch = {
-    val hostColumns = SerializedHostTableUtils.buildHostColumns(header, buffer, dataTypes)
-    new ColumnarBatch(hostColumns.toArray, header.getNumRows)
-  }
-
   /**
-   * Run `body` on the host data, or on null when there is none, holding a reference to it but
-   * not this object's monitor. The reference keeps `closeInternal` from freeing the host data
-   * while `body` runs.
+   * Run `body` on `data`, or on null when there is none, holding a reference to it but not this
+   * object's monitor. The reference keeps `closeInternal` from freeing `data` while `body` runs.
    */
-  private def withHostData[T](body: BroadcastHostData => T): T =
-    withResource(this.synchronized(Option(hostData).map(_.incRefCount()).orNull))(body)
+  private def withHostData[T](body: BroadcastHostData => T): T = {
+    val held = this.synchronized {
+      if (data == null) null else data.incRefCount()
+    }
+    withResource(held)(body)
+  }
 
   /**
    * Create the backend provider that lets a broadcast hash join choose between an on-demand
@@ -236,15 +222,14 @@ class SerializeConcatHostBuffersDeserializeBatch(
    * a collected broadcast result on an stream to torrent broadcast to executors, and also
    * when the executor MemoryStore evicts a "broadcast_[id]" block to make room in host memory.
    *
-   * The driver will have its host data populated on construction and the executor will
-   * deserialize the object and, as part of the deserialization, invoke `doReadObject`.
-   * This will populate the host data before any task has had a chance to call `.batch` on this
-   * class.
+   * The driver will have `data` populated on construction and the executor will deserialize
+   * the object and, as part of the deserialization, invoke `doReadObject`.
+   * This will populate `data` before any task has had a chance to call `.batch` on this class.
    *
-   * The host data is kept after the batch is loaded onto the GPU, so this method only reads host
-   * memory, or the file that the spill framework moved the host data to. Spark calls it while
-   * holding its memory manager lock, which GPU tasks may also need, so it must not wait on the
-   * GPU semaphore, a device allocation, a host allocation, or `materializeLock`.
+   * `data` is kept after the batch is loaded onto the GPU, so this method only reads host
+   * memory, or the file that the spill framework moved `data` to. Spark calls it while holding
+   * its memory manager lock, which GPU tasks may also need, so it must not wait on the GPU
+   * semaphore, a device allocation, a host allocation, or `materializeLock`.
    *
    * Public for unit tests.
    *
@@ -252,7 +237,7 @@ class SerializeConcatHostBuffersDeserializeBatch(
    */
   def doWriteObject(out: ObjectOutputStream): Unit = {
     withHostData { held =>
-      if (held == null || held.header.getNumColumns == 0) {
+      if (held == null || held.getTableHeader.getNumColumns == 0) {
         JCudfSerialization.writeRowsToStream(out, numRows)
       } else if (numRows == 0) {
         // We didn't get any data back, but we need to write out an empty table that matches
@@ -261,29 +246,21 @@ class SerializeConcatHostBuffersDeserializeBatch(
         }
         out.writeObject(dataTypes)
       } else {
-        held match {
-          case PlainHostData(result) =>
-            JCudfSerialization.writeConcatedStream(
-              Array(result.getTableHeader), Array(result.getHostBuffer), out)
-          case SpillableHostData(_, headerBytes, handle) =>
-            // The bytes `doReadObject` read
-            out.write(headerBytes)
-            handle.writeTo(out)
-        }
+        held.writeTo(out)
         out.writeObject(dataTypes)
       }
     }
   }
 
   /**
-   * Deserializes a broadcast result in the host into the host data, `numRows` and `dataLen`.
-   * In a JVM with a spill framework, the host data can spill.
+   * Deserializes a broadcast result in the host into `data`, `numRows` and `dataLen`.
+   * In a JVM with a spill framework, `data` can spill.
    *
    * Public for unit tests.
    */
   def doReadObject(in: ObjectInputStream): Unit = this.synchronized {
-    // no-op if we already have `batchInternal` or the host data set
-    if (batchInternal == null && hostData == null) {
+    // no-op if we already have `batchInternal` or `data` set
+    if (batchInternal == null && data == null) {
       NvtxRegistry.DESERIALIZE_BATCH {
         val (header, headerBytes) = SerializedHostTableUtils.readTableHeaderAndBytes(in)
         numRows = header.getNumRows
@@ -300,14 +277,14 @@ class SerializeConcatHostBuffersDeserializeBatch(
           val buffer = SerializedHostTableUtils.readTableData(in, header,
             if (spillable) HostMemoryBuffer.allocate(dataLen, false)
             else HostMemoryBuffer.allocate(dataLen))
-          hostData = closeOnExcept(buffer) { _ =>
+          data = closeOnExcept(buffer) { _ =>
             dataTypes = in.readObject().asInstanceOf[Array[DataType]]
             // kept until GC finalizes this object, so we mark it as such
             buffer.noWarnLeakExpected()
             if (spillable) {
-              SpillableHostData(header, headerBytes, SpillableBroadcastHostHandle(buffer))
+              new SpillableHostData(header, headerBytes, SpillableBroadcastHostHandle(buffer))
             } else {
-              PlainHostData(new HostConcatResult(header, buffer))
+              new RefCountedHostConcatResult(new HostConcatResult(header, buffer))
             }
           }
         }
@@ -331,8 +308,8 @@ class SerializeConcatHostBuffersDeserializeBatch(
     // build cache waits for builds in flight, which must not stall `batch` or `doWriteObject`.
     val detached = materializeLock.synchronized {
       this.synchronized {
-        val held = Seq(hashBuildCacheInternal, hostData, batchInternal)
-        hostData = null
+        val held = Seq(hashBuildCacheInternal, data, batchInternal)
+        data = null
         batchInternal = null
         hashBuildCacheInternal = null
         held
@@ -350,22 +327,40 @@ class SerializeConcatHostBuffersDeserializeBatch(
 // scalastyle:on no.finalize
 
 /**
- * The host data of a `SerializeConcatHostBuffersDeserializeBatch`. `close` drops a reference.
+ * The host data of a `SerializeConcatHostBuffersDeserializeBatch`: a serialized table, which it
+ * copies to the GPU, builds on the host, or writes, without handing out its buffers. `close`
+ * drops a reference.
  */
 private[execution] sealed trait BroadcastHostData extends AutoCloseable {
-  def header: JCudfSerialization.SerializedTableHeader
+  def getTableHeader: JCudfSerialization.SerializedTableHeader
 
   /** Add a reference, which a call to `close` drops. */
   def incRefCount(): BroadcastHostData
+
+  def toContiguousTable: ContiguousTable
+
+  /** The table's columns on the host, which the caller closes. */
+  def toHostBatch(dataTypes: Array[DataType]): ColumnarBatch
+
+  /** Write the table as `JCudfSerialization` serializes it: its header, then its data. */
+  def writeTo(out: OutputStream): Unit
+
+  protected final def buildHostBatch(
+      buffer: HostMemoryBuffer,
+      dataTypes: Array[DataType]): ColumnarBatch = {
+    val header = getTableHeader
+    val hostColumns = SerializedHostTableUtils.buildHostColumns(header, buffer, dataTypes)
+    new ColumnarBatch(hostColumns.toArray, header.getNumRows)
+  }
 }
 
 /**
- * Host data in a plain host buffer: what `makeBroadcastBatch` concatenated, or what
- * `doReadObject` read in a JVM with no spill framework.
+ * A `HostConcatResult` whose host buffer counts the references: what `makeBroadcastBatch`
+ * concatenated, or what `doReadObject` read in a JVM with no spill framework.
  */
-private[execution] case class PlainHostData(result: HostConcatResult)
+private[execution] class RefCountedHostConcatResult(result: HostConcatResult)
     extends BroadcastHostData {
-  override def header: JCudfSerialization.SerializedTableHeader = result.getTableHeader
+  override def getTableHeader: JCudfSerialization.SerializedTableHeader = result.getTableHeader
 
   override def incRefCount(): BroadcastHostData = {
     result.getHostBuffer.incRefCount()
@@ -373,6 +368,15 @@ private[execution] case class PlainHostData(result: HostConcatResult)
   }
 
   override def close(): Unit = result.close()
+
+  override def toContiguousTable: ContiguousTable = result.toContiguousTable
+
+  override def toHostBatch(dataTypes: Array[DataType]): ColumnarBatch =
+    buildHostBatch(result.getHostBuffer, dataTypes)
+
+  override def writeTo(out: OutputStream): Unit =
+    JCudfSerialization.writeConcatedStream(
+      Array(result.getTableHeader), Array(result.getHostBuffer), out)
 }
 
 /**
@@ -380,12 +384,14 @@ private[execution] case class PlainHostData(result: HostConcatResult)
  * handle that the spill framework can move to disk. The header's bytes followed by the data are
  * the bytes that were read.
  */
-private[execution] case class SpillableHostData(
+private[execution] class SpillableHostData(
     header: JCudfSerialization.SerializedTableHeader,
     headerBytes: Array[Byte],
     handle: SpillableBroadcastHostHandle) extends BroadcastHostData {
   // Atomic because a reference can be dropped on another thread than the one that took it
   private val refCount = new AtomicInteger(1)
+
+  override def getTableHeader: JCudfSerialization.SerializedTableHeader = header
 
   override def incRefCount(): BroadcastHostData = {
     if (refCount.getAndUpdate(count => if (count > 0) count + 1 else count) <= 0) {
@@ -400,6 +406,19 @@ private[execution] case class SpillableHostData(
     if (refCount.decrementAndGet() == 0) {
       handle.close()
     }
+  }
+
+  // A copy on disk is read back into a new host buffer, which this closes
+  override def toContiguousTable: ContiguousTable =
+    withResource(new HostConcatResult(header, handle.materialize()))(_.toContiguousTable)
+
+  override def toHostBatch(dataTypes: Array[DataType]): ColumnarBatch =
+    withResource(handle.materialize())(buildHostBatch(_, dataTypes))
+
+  override def writeTo(out: OutputStream): Unit = {
+    // The bytes `doReadObject` read
+    out.write(headerBytes)
+    handle.writeTo(out)
   }
 }
 
@@ -848,7 +867,7 @@ object GpuBroadcastExchangeExecBase {
     val rowsOnly = buffers.isEmpty || buffers.head.header.getNumColumns == 0
     var numRows = 0
     var dataLen: Long = 0
-    val hostConcatResult = if (rowsOnly) {
+    val data = if (rowsOnly) {
       numRows = withResource(buffers) { _ =>
         require(output.isEmpty,
           "Rows-only broadcast resolved had non-empty " +
@@ -870,7 +889,7 @@ object GpuBroadcastExchangeExecBase {
       hostConcatResult.getHostBuffer.noWarnLeakExpected()
       numRows = hostConcatResult.getTableHeader.getNumRows
       dataLen = hostConcatResult.getTableHeader.getDataLen
-      hostConcatResult
+      new RefCountedHostConcatResult(hostConcatResult)
     }
     numOutputBatches += 1
     numOutputRows += numRows
@@ -878,7 +897,7 @@ object GpuBroadcastExchangeExecBase {
 
     // create the batch we will broadcast out
     new SerializeConcatHostBuffersDeserializeBatch(
-      hostConcatResult, output, numRows, dataLen)
+      data, output, numRows, dataLen)
   }
 }
 

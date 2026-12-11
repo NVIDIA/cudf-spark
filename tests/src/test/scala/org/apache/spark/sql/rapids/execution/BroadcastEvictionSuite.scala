@@ -36,7 +36,6 @@ import com.nvidia.spark.rapids.CudfTestHelper.{withHostAllocator, withRecordedHo
 import com.nvidia.spark.rapids.jni.GpuRetryOOM
 import com.nvidia.spark.rapids.spill.{DiskHandle, SpillableHostBufferHandle, SpillFramework,
   SpillUnitTestBase}
-import org.apache.commons.lang3.SerializationUtils
 import org.scalatest.concurrent.Eventually
 import org.scalatest.time.{Seconds, Span}
 
@@ -113,11 +112,17 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
   private def makeBroadcastBatch(
       gpuBatch: ColumnarBatch): SerializeConcatHostBuffersDeserializeBatch = {
     val attrs = GpuColumnVector.extractTypes(gpuBatch).map(t => AttributeReference("", t)())
-    val buffer = withResource(new SerializeBatchDeserializeHostBuffer(gpuBatch)) { obj =>
-      SerializationUtils.clone(obj)
-    }
     GpuBroadcastExchangeExecBase.makeBroadcastBatch(
-      Array(buffer), attrs, NoopMetric, NoopMetric, NoopMetric, SQLConf.get)
+      Array(TestUtils.sentToDriver(gpuBatch)), attrs, NoopMetric, NoopMetric, NoopMetric,
+      SQLConf.get)
+  }
+
+  /** Run `body` on the host data `makeBroadcastBatch` concatenates for `gpuBatch`, built apart. */
+  private def withConcatResult[T](gpuBatch: ColumnarBatch)(body: HostConcatResult => T): T = {
+    val result = withResource(TestUtils.sentToDriver(gpuBatch)) { sent =>
+      JCudfSerialization.concatToHostBuffer(Array(sent.header), Array(sent.buffer))
+    }
+    withResource(result)(body)
   }
 
   private def withBroadcast[T](b: SerializeConcatHostBuffersDeserializeBatch)
@@ -393,15 +398,17 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
 
   test("closing a broadcast while eviction writes it keeps the host data until the write ends") {
     withResource(buildLargeBatch()) { expected =>
-      withBroadcast(makeBroadcastBatch(expected)) { broadcast =>
-        broadcast.batch
-        val hostBuffer = driverHostData(broadcast).getHostBuffer
-        val written = closeDuringEviction(broadcast)(
-          whileWriting =
-            assert(hostBuffer.getRefCount == 1, "the eviction does not hold the host buffer"),
-          afterWrite =
-            assert(hostBuffer.getRefCount == 0, "the eviction did not release the host buffer"))
-        withBroadcast(read(written))(assertSameData(expected, _))
+      // Records the host buffer the broadcast's host data is in
+      withRecordedHostAllocations { recorder =>
+        withBroadcast(makeBroadcastBatch(expected)) { broadcast =>
+          broadcast.batch
+          val written = closeDuringEviction(broadcast)(
+            whileWriting =
+              assert(!recorder.allClosed, "the eviction does not hold the host buffer"),
+            afterWrite =
+              assert(recorder.allClosed, "the eviction did not release the host buffer"))
+          withBroadcast(read(written))(assertSameData(expected, _))
+        }
       }
     }
   }
@@ -475,7 +482,7 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
   }
 
   private def isSpillable(broadcast: SerializeConcatHostBuffersDeserializeBatch): Boolean =
-    broadcast.hostData.isInstanceOf[SpillableHostData]
+    broadcast.data.isInstanceOf[SpillableHostData]
 
   /** Spill the host copy that an executor's `broadcast` read to disk. */
   private def spillHostCopy(broadcast: SerializeConcatHostBuffersDeserializeBatch): Unit = {
@@ -491,14 +498,6 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
     SpillFramework.storesInternal = null
     try body finally SpillFramework.storesInternal = stores
   }
-
-  /** The host data of a broadcast built on the driver. */
-  private def driverHostData(
-      broadcast: SerializeConcatHostBuffersDeserializeBatch): HostConcatResult =
-    broadcast.hostData match {
-      case PlainHostData(result) => result
-      case other => fail(s"expected the driver's host data, got $other")
-    }
 
   /**
    * Start writing `broadcast` on `pool`, as an eviction does, and wait until the write pauses at
@@ -594,7 +593,7 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
         }
         // With no spill framework, the copy is a plain host buffer, written concatenated
         val rewritten = withBroadcast(withoutSpillFramework(read(bytes))) { copy =>
-          assert(copy.hostData == null || copy.hostData.isInstanceOf[PlainHostData])
+          assert(copy.data == null || copy.data.isInstanceOf[RefCountedHostConcatResult])
           val rewritten = withoutSpillFramework(write(copy))
           assertSameData(expected, copy)
           rewritten
@@ -606,8 +605,7 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
 
   test("an executor records a table header's bytes as it reads them") {
     withResource(buildBatch()) { expected =>
-      withBroadcast(makeBroadcastBatch(expected)) { broadcast =>
-        val result = driverHostData(broadcast)
+      withConcatResult(expected) { result =>
         val stream = new ByteArrayOutputStream()
         JCudfSerialization.writeConcatedStream(
           Array(result.getTableHeader), Array(result.getHostBuffer), stream)
@@ -821,13 +819,14 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
   test("a broadcast built on the driver keeps a plain host buffer, and writes it as before") {
     withResource(buildBatch()) { expected =>
       withBroadcast(makeBroadcastBatch(expected)) { broadcast =>
-        val result = driverHostData(broadcast)
         assert(residency == ((0, 0, 0)))
         val stream = new ByteArrayOutputStream()
-        withResource(new ObjectOutputStream(stream)) { oos =>
-          JCudfSerialization.writeConcatedStream(
-            Array(result.getTableHeader), Array(result.getHostBuffer), oos)
-          oos.writeObject(GpuColumnVector.extractTypes(expected))
+        withConcatResult(expected) { result =>
+          withResource(new ObjectOutputStream(stream)) { oos =>
+            JCudfSerialization.writeConcatedStream(
+              Array(result.getTableHeader), Array(result.getHostBuffer), oos)
+            oos.writeObject(GpuColumnVector.extractTypes(expected))
+          }
         }
         assert(write(broadcast).sameElements(stream.toByteArray))
       }
