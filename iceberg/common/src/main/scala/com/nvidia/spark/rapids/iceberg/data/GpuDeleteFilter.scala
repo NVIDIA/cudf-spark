@@ -200,7 +200,19 @@ class GpuDeleteFilter(
       ret
   }
 
+  private var loadedContexts: Option[Seq[DeleteFilterContext]] = None
   private val activeIterators = new ArrayBuffer[AutoCloseable]()
+
+  private def getOrLoadContexts(): Seq[DeleteFilterContext] = {
+    loadedContexts.getOrElse {
+      val eqContexts = loadEqDeleteContexts()
+      val allContexts = closeOnExcept(eqContexts) { _ =>
+        eqContexts ++ loadPosDeletesContext()
+      }
+      loadedContexts = Some(allContexts)
+      allContexts
+    }
+  }
 
 
   /**
@@ -263,19 +275,14 @@ class GpuDeleteFilter(
     val mergeFunc = (delCol1: GpuColumnVector, delCol2: GpuColumnVector) => {
       GpuColumnVector.from(delCol1.getBase.or(delCol2.getBase), BooleanType)
     }
-    val eqContexts = loadEqDeleteContexts()
-    val allContexts = closeOnExcept(eqContexts) { _ =>
-      eqContexts ++ loadPosDeletesContext()
-    }
+    val allContexts = getOrLoadContexts()
     val createdIterators = new ArrayBuffer[AutoCloseable](allContexts.size)
-    var nextContextIndex = 0
     try {
       val result = allContexts
         .zipWithIndex
         .foldLeft(input) {
           case (inputBatches, (ctx, idx)) =>
             val outputBatches = ctx.filter(inputBatches)
-            nextContextIndex = idx + 1
             createdIterators += outputBatches
             isDeleteColIdx match {
               case Some(colIdx) =>
@@ -296,7 +303,6 @@ class GpuDeleteFilter(
     } catch {
       case t: Throwable =>
         createdIterators.safeClose(t)
-        allContexts.drop(nextContextIndex).safeClose(t)
         throw t
     }
   }
@@ -462,11 +468,13 @@ class GpuDeleteFilter(
   }
 
   override def close(): Unit = {
-    try {
-      activeIterators.safeClose()
-    } finally {
-      activeIterators.clear()
-    }
+    val toClose = new ArrayBuffer[AutoCloseable](
+      activeIterators.size + loadedContexts.map(_.size).getOrElse(0))
+    toClose ++= activeIterators
+    loadedContexts.foreach(toClose ++= _)
+    activeIterators.clear()
+    loadedContexts = None
+    toClose.safeClose()
   }
 }
 
@@ -503,7 +511,8 @@ private case class DeleteFilterContext(
 
     // No condition, so buildSide doesn't affect anything, but GpuBuildRight matches
     // the join convention used in HashedExistenceJoinIterator (leftSemiHashJoinBuildRight)
-    new HashedExistenceJoinIterator(buildBatch,
+    new HashedExistenceJoinIterator(
+      LazySpillableColumnarBatch.spillOnly(buildBatch),
       buildKeys,
       probeSide,
       probeKeys,

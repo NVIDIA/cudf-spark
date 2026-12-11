@@ -91,6 +91,7 @@ class GpuSingleThreadIcebergParquetReader(
       if (!dataIterator.hasNext) {
         withResource(parquetIterator) { _ =>
           parquetIterator = null
+          dataIterator = null
           withResource(gpuDeleteFilter) { _ =>
             gpuDeleteFilter = None
           }
@@ -103,6 +104,7 @@ class GpuSingleThreadIcebergParquetReader(
   override def close(): Unit = {
     withResource(parquetIterator) { _ =>
       parquetIterator = null
+      dataIterator = null
       withResource(gpuDeleteFilter) { _ =>
         gpuDeleteFilter = None
       }

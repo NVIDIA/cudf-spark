@@ -24,66 +24,13 @@ import org.apache.iceberg.relocated.com.google.common.collect.Lists
 import org.apache.iceberg.spark.source.GpuSparkFileWriterFactory
 import org.apache.iceberg.util.CharSequenceSet
 
-private[io] abstract class GpuFanoutWriter[R]
-    extends PartitioningWriter[SpillableColumnarBatch, R] {
-  protected def newWriter(partitionSpec: PartitionSpec, partition: StructLike):
-      FileWriter[SpillableColumnarBatch, R]
-  protected def addResult(result: R): Unit
-  protected def aggregatedResult(): R
-
-  private var batchHandedOff = false
-
-  private val delegate: PartitioningWriter[SpillableColumnarBatch, R] =
+private[io] abstract class GpuFanoutWriter[R] extends GpuPartitioningWriter[R] {
+  override protected def createDelegate(
+      writerFactory: BiFunction[PartitionSpec, StructLike, FileWriter[SpillableColumnarBatch, R]],
+      resultConsumer: Consumer[R],
+      resultSupplier: Supplier[R]): PartitioningWriter[SpillableColumnarBatch, R] = {
     new GpuFanoutWriterBridge[SpillableColumnarBatch, R](
-      new BiFunction[PartitionSpec, StructLike, FileWriter[SpillableColumnarBatch, R]] {
-        override def apply(
-            partitionSpec: PartitionSpec,
-            partition: StructLike): FileWriter[SpillableColumnarBatch, R] = {
-          val writer = newWriter(partitionSpec, partition)
-          new FileWriter[SpillableColumnarBatch, R] {
-            override def write(row: SpillableColumnarBatch): Unit = {
-              batchHandedOff = true
-              writer.write(row)
-            }
-            override def length(): Long = writer.length()
-            override def result(): R = writer.result()
-            override def close(): Unit = writer.close()
-          }
-        }
-      },
-      new Consumer[R] {
-        override def accept(result: R): Unit = addResult(result)
-      },
-      new Supplier[R] {
-        override def get(): R = aggregatedResult()
-      })
-
-  override def write(
-      batch: SpillableColumnarBatch,
-      partitionSpec: PartitionSpec,
-      partition: StructLike): Unit = {
-    batchHandedOff = false
-    try {
-      delegate.write(batch, partitionSpec, partition)
-    } catch {
-      case t: Throwable =>
-        if (!batchHandedOff) {
-          try {
-            batch.close()
-          } catch {
-            case closeErr: Throwable => t.addSuppressed(closeErr)
-          }
-        }
-        throw t
-    }
-  }
-
-  override def close(): Unit = {
-    delegate.close()
-  }
-
-  override def result(): R = {
-    delegate.result()
+      writerFactory, resultConsumer, resultSupplier)
   }
 }
 

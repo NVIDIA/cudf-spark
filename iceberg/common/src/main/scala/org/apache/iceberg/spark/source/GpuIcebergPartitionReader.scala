@@ -41,7 +41,7 @@ class GpuIcebergPartitionReader(
     private val metrics: Map[String, GpuMetric],
 ) extends PartitionReader[ColumnarBatch] {
   private var inited = false
-  private var deleteFiltersInited = false
+  @volatile private var deleteFiltersInited = false
   
   private lazy val table = GpuSparkScanAccess.table(task.cpuPartition)
   private lazy val fileIO = table.io()
@@ -78,13 +78,18 @@ class GpuIcebergPartitionReader(
 
 
   override def close(): Unit = {
+    var firstError: Throwable = null
     try {
       if (inited) {
         reader.close()
       }
+    } catch {
+      case t: Throwable =>
+        firstError = t
+        throw t
     } finally {
       if (deleteFiltersInited) {
-        gpuDeleteFiterMap.values.flatten.toSeq.safeClose()
+        gpuDeleteFiterMap.values.flatten.toSeq.safeClose(firstError)
       }
     }
   }

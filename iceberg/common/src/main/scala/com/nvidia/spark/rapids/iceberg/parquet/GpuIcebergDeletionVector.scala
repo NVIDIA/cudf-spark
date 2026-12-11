@@ -156,12 +156,12 @@ private[parquet] object GpuIcebergDeletionVector extends Logging {
               s"${dataTable.getNumberOfColumns} from ${splits.mkString("; ")}")
           }
         }
-        metrics(NUM_OUTPUT_BATCHES) += 1
         val evolved = ParquetSchemaUtils.evolveSchemaIfNeededAndClose(
           dataTable, clippedParquetSchema, readDataSchema,
           isSchemaCaseSensitive, useFieldId)
         withResource(GpuParquetScan.rebaseDateTime(
             evolved, dateRebaseMode, timestampRebaseMode)) { rebased =>
+          metrics(NUM_OUTPUT_BATCHES) += 1
           new Table((Array(rowIndex) ++
             (0 until rebased.getNumberOfColumns).map(rebased.getColumn)): _*)
         }

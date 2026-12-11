@@ -30,6 +30,12 @@ public interface GpuDataWriter extends DataWriter<ColumnarBatch> {
   @Override
   void write(ColumnarBatch record) throws IOException;
 
+  /**
+   * Writes a batch of records with associated row metadata.
+   *
+   * <p>Unlike {@link #write(ColumnarBatch)} and {@link GpuDeltaWriter}, implementations borrow
+   * both {@code metadata} and {@code record} and leave closing them to the caller.
+   */
   default void write(ColumnarBatch metadata, ColumnarBatch record) throws IOException {
     throw new UnsupportedOperationException("Writing records with metadata is not supported");
   }
