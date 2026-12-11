@@ -703,6 +703,20 @@ sys.exit(int(sys.argv[1]))
                 self.assertNotIn("targeted_skipped_ok", res)
                 self.assertEqual(calls, expected_calls)
 
+        # _merge_consoles preserves bounded per-pass output from targeted + every fallback part.
+        with tempfile.TemporaryDirectory() as tmp_cons:
+            cons = Path(tmp_cons) / "console.json"
+            driver._merge_consoles(cons, [
+                ("targeted (TARGETED)", [b"targeted-out\n", b"", b"", b""]),
+                ("fallback (CI_PART2)", [b"part2-out\n", b"part2-err\n", b"", b""]),
+                ("fallback (CI_PART1)", [b"part1-out\n", b"", b"", b""]),
+            ])
+            merged = driver._read_console(cons)
+            self.assertIn(b"targeted-out", merged[0])
+            self.assertIn(b"part2-out", merged[0])
+            self.assertIn(b"part1-out", merged[0])
+            self.assertIn(b"part2-err", merged[1])
+
         # fallback_modes_for mirrors all 4 test.sh DB_TEST_LAYOUT=timed guards.
         with tempfile.TemporaryDirectory() as tmp_split:
             src = Path(tmp_split)

@@ -8,8 +8,10 @@ test edits narrow via `gpu-ci/it_impact.affected_cases` (respecting
 `cluster.targeted` exclusions and `max_targets`) to `TARGETED`
 (`db-<runtime>-targeted`) or `DELTA_LAKE_ONLY` (`db-<runtime>-delta`) with
 explicit `targets`; `[databricks]` PRs without a Databricks path match whose
-effective paths are empty or confined to `cluster.build_only_prefixes` run
-`BUILD_ONLY` (`db-<runtime>-build`, build phase only); pure Delta Lake changes
+non-empty effective paths are all confined to `cluster.build_only_prefixes` run
+`BUILD_ONLY` (`db-<runtime>-build`, build phase only — documentation-only and
+workflow-only PRs with `[databricks]` have no effective paths and still select
+both test parts); pure Delta Lake changes
 (`delta-lake/**` or `@delta_lake`-marked `delta_*_test.py`, excluding shared
 helpers such as `delta_lake_utils.py`) narrow to `DELTA_LAKE_ONLY`; single-DBR
 shim files (`carryForward=none` on both base and merge) or single-DBR

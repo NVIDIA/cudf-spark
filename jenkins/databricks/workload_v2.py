@@ -14,6 +14,7 @@
 
 """Run the pinned project's launchers on the driver, with trusted capture and source verification."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -279,6 +280,39 @@ def stage_launchers(revision, phase, work):
                                                           "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": ""})
 
 
+def _read_console(path):
+    """Read a 4-stream base64 console.json produced by capture_console.py, or None."""
+    try:
+        raw = json.loads(path.read_text(encoding="ascii"))
+        if isinstance(raw, list) and len(raw) == 4 and all(isinstance(s, str) for s in raw):
+            return [base64.b64decode(s.encode("ascii")) for s in raw]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _merge_consoles(destination, passes):
+    """Merge bounded per-pass console streams into destination so earlier passes stay visible."""
+    limits = (128 * 1024, 128 * 1024, 32 * 1024, 32 * 1024)
+    merged = []
+    for idx, limit in enumerate(limits):
+        non_empty = [(label, streams[idx]) for label, streams in passes if streams and streams[idx]]
+        if not non_empty:
+            merged.append(b"")
+            continue
+        per_pass = max(1024, limit // len(non_empty))
+        parts = []
+        for label, data in non_empty:
+            header = f"=== {label} ===\n".encode("utf-8")
+            body = data[-max(0, per_pass - len(header)):] if len(header) + len(data) > per_pass else data
+            parts.append(header + body)
+        merged.append(b"\n".join(parts))
+    try:
+        destination.write_text(json.dumps([base64.b64encode(c).decode("ascii") for c in merged]), encoding="ascii")
+    except OSError:
+        pass
+
+
 def run_phase(plan, files, work):
     """Run one build or test phase and report its exit code and verification evidence."""
     phase, mode, runtime = plan["phase"], plan["mode"], plan["runtime"]
@@ -362,35 +396,47 @@ def run_phase(plan, files, work):
                     else:
                         prior_xmls = set(reports.glob("run_dir*/TEST-pytest-*.xml"))
                         fb_modes = fallback_modes_for(mode, targets, SOURCE, env=env)
+                        saved_consoles = [(f"targeted ({mode})", _read_console(logs))]
                         fb_total = fb_skipped = fb_failed = 0
-                        for fb_mode in fb_modes:
-                            ready = []
-                            for marker in MARKERS.glob("spark-readiness-*.json"):
-                                marker.unlink()
-                            fb_env = {k: v for k, v in env.items() if k != "DB_TARGET_TESTS"}
-                            fb_env["TEST_MODE"] = fb_mode
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                raise subprocess.TimeoutExpired(command, budget_seconds)
-                            stage = phase
-                            rc = subprocess.run(capture + command, cwd=HOME,
-                                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                                stderr=subprocess.DEVNULL, env=fb_env, timeout=remaining).returncode
-                            rc = rc if rc >= 0 else 128 - rc
-                            failed_command = bool(rc)
-                            stage = phase if failed_command else "junit"
-                            fb_counts, fb_empty = junit(reports, exclude=prior_xmls)
-                            prior_xmls |= set(reports.glob("run_dir*/TEST-pytest-*.xml"))
-                            fb_total += fb_counts[0]
-                            fb_skipped += fb_counts[1]
-                            fb_failed += fb_counts[2]
-                            counts = [fb_total, fb_skipped, fb_failed]
-                            if fb_empty and not failed_command:
-                                detail = "pytest report had no executed cases"
-                            if failed_command or fb_empty or fb_counts[0] <= fb_counts[1] or fb_counts[2]:
-                                raise ValueError("Missing or failed product tests")
-                            stage = "readiness"
-                            verify_readiness(["databricks", "upstream"] if fb_mode == "CI_PART1" else ["databricks"])
+                        try:
+                            for idx, fb_mode in enumerate(fb_modes):
+                                ready = []
+                                for marker in MARKERS.glob("spark-readiness-*.json"):
+                                    marker.unlink()
+                                fb_logs = work / f"console-fb-{idx}.json"
+                                fb_capture = ["bash", str(work / "run-test-command.sh"),
+                                              "/usr/bin/python3", "-I", str(work / "capture.py"), str(fb_logs)]
+                                fb_env = {k: v for k, v in env.items() if k != "DB_TARGET_TESTS"}
+                                fb_env["TEST_MODE"] = fb_mode
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    raise subprocess.TimeoutExpired(command, budget_seconds)
+                                stage = phase
+                                rc = subprocess.run(fb_capture + command, cwd=HOME,
+                                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                    stderr=subprocess.DEVNULL, env=fb_env, timeout=remaining).returncode
+                                saved_consoles.append((f"fallback ({fb_mode})", _read_console(fb_logs)))
+                                try:
+                                    fb_logs.unlink()
+                                except OSError:
+                                    pass
+                                rc = rc if rc >= 0 else 128 - rc
+                                failed_command = bool(rc)
+                                stage = phase if failed_command else "junit"
+                                fb_counts, fb_empty = junit(reports, exclude=prior_xmls)
+                                prior_xmls |= set(reports.glob("run_dir*/TEST-pytest-*.xml"))
+                                fb_total += fb_counts[0]
+                                fb_skipped += fb_counts[1]
+                                fb_failed += fb_counts[2]
+                                counts = [fb_total, fb_skipped, fb_failed]
+                                if fb_empty and not failed_command:
+                                    detail = "pytest report had no executed cases"
+                                if failed_command or fb_empty or fb_counts[0] <= fb_counts[1] or fb_counts[2]:
+                                    raise ValueError("Missing or failed product tests")
+                                stage = "readiness"
+                                verify_readiness(["databricks", "upstream"] if fb_mode == "CI_PART1" else ["databricks"])
+                        finally:
+                            _merge_consoles(logs, saved_consoles)
                         ready = ["databricks"]
         stage = phase if rc else "complete"
     except subprocess.TimeoutExpired:
