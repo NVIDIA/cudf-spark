@@ -40,4 +40,13 @@ object SparkSessionUtils {
   def cloneSession(ss: org.apache.spark.sql.SparkSession): org.apache.spark.sql.SparkSession = {
     ss.asInstanceOf[SparkSession].cloneSession()
   }
+
+  /**
+   * Releases the per-session artifact state (e.g. cached blocks referenced by the clone) of a
+   * session created by `cloneSession`. The session itself is not stopped, because that would
+   * stop the shared SparkContext.
+   */
+  def releaseClonedSession(ss: org.apache.spark.sql.SparkSession): Unit = {
+    ss.asInstanceOf[SparkSession].artifactManager.close()
+  }
 }

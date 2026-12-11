@@ -159,10 +159,12 @@ def test_auto_compact_basic(spark_tmp_path, auto_compact_conf, enable_deletion_v
 
 # Auto Compact on a table with deletion vectors must fall back to the CPU
 # (https://github.com/NVIDIA/cudf-spark/issues/17179) instead of failing in the GPU hook.
+# OSS Delta only: Databricks compacts in the background, so these assertions made right after
+# the triggering write do not hold there.
 _dv_auto_compact_skip = pytest.mark.skipif(
-    not supports_delta_lake_deletion_vectors() or
-    (not is_databricks_runtime() and not is_spark_353_or_later()),
-    reason="Needs deletion vectors and auto compaction support")
+    not supports_delta_lake_deletion_vectors() or is_databricks_runtime() or
+    not is_spark_353_or_later(),
+    reason="Needs OSS deletion vectors and synchronous auto compaction support")
 _auto_compact_enabled_key = "spark.databricks.delta.autoCompact.enabled"
 
 
@@ -280,9 +282,8 @@ def test_auto_compact_deletion_vector_table_with_active_dvs(spark_tmp_path, part
         read_func=read_history, base_path=data_path, conf=conf)
 
 
-# The table still has deletion vector files although new ones can no longer be written. On OSS
-# Delta such a table is compacted on the GPU (Databricks falls back to the CPU for it), and in
-# both cases deleted rows must not reappear.
+# The table still has deletion vector files although new ones can no longer be written. Such a
+# table is compacted on the GPU, and deleted rows must not reappear.
 @ignore_order(local=True)
 @delta_lake
 @allow_non_gpu(*delta_meta_allow)
@@ -313,9 +314,7 @@ def test_auto_compact_dv_files_with_dv_writes_disabled(spark_tmp_path, partition
     captured_plans = []
     assert_rapids_delta_write(lambda spark: trigger(spark, gpu_path), conf,
                               require_non_empty=True, captured_plans_out=captured_plans)
-    if not is_databricks_runtime():
-        # Databricks falls back to the CPU for tables that still have DV files.
-        assert_inline_auto_compaction_used_gpu(captured_plans)
+    assert_inline_auto_compaction_used_gpu(captured_plans)
 
     def summarize(spark, table_path):
         assert_deleted_rows_stay_deleted(spark, table_path)

@@ -37,4 +37,7 @@ object SparkSessionUtils {
   }
 
   def cloneSession(ss: SparkSession): SparkSession = ss.cloneSession()
+
+  // Spark 3.x has no per-session artifact state to release.
+  def releaseClonedSession(ss: SparkSession): Unit = {}
 }
