@@ -801,7 +801,7 @@ class SpillableHostBufferHandle private[spill] (
       com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
       try {
         materialized = closeOnExcept(HostMemoryBuffer.allocate(sizeInBytes)) { hmb =>
-          diskHandle.materializeToHostMemoryBuffer(hmb)
+          readFromDisk(diskHandle, hmb)
           hmb
         }
       } finally {
@@ -810,6 +810,10 @@ class SpillableHostBufferHandle private[spill] (
     }
     materialized
   }
+
+  /** Read this handle's spilled bytes into `hmb`, for `materialize`. */
+  protected def readFromDisk(diskHandle: DiskHandle, hmb: HostMemoryBuffer): Unit =
+    diskHandle.materializeToHostMemoryBuffer(hmb)
 
   /**
    * Copy this handle's bytes into `dst` starting at `dstOffset`, without

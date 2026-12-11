@@ -23,13 +23,27 @@ import com.nvidia.spark.rapids.{HostMemoryInputStream, SpillPriorities}
 import com.nvidia.spark.rapids.Arm.withResource
 import org.apache.commons.io.IOUtils
 
+import org.apache.spark.sql.rapids.GpuTaskMetrics
+
 /**
  * The handle for an executor's host copy of a broadcast's data. It spills before any task's
  * data, whichever thread read the broadcast, and `writeTo` copies it out without allocating, as
- * eviction from Spark's memory store needs.
+ * eviction from Spark's memory store needs. Its spills and its reads from disk count in the task
+ * metrics `gpuBroadcastSpillToDiskBytes` and `gpuBroadcastBuildReadTime`.
  */
 class SpillableBroadcastHostHandle private (buffer: HostMemoryBuffer)
     extends SpillableHostBufferHandle(buffer.getLength, host = Some(buffer)) {
+
+  override protected def executeSpill(block: => Long): Long = {
+    val spilledBytes = super.executeSpill(block)
+    GpuTaskMetrics.get.recordBroadcastSpillToDisk(spilledBytes)
+    spilledBytes
+  }
+
+  // In a task, only a GPU build reads a broadcast copy back. hostBatch reads one on driver
+  // threads, where GpuTaskMetrics.get returns metrics that no task reports.
+  override protected def readFromDisk(diskHandle: DiskHandle, hmb: HostMemoryBuffer): Unit =
+    GpuTaskMetrics.get.broadcastBuildReadTime(super.readFromDisk(diskHandle, hmb))
 
   /**
    * Copy this handle's bytes to `out`, from host memory or from disk, without allocating a
