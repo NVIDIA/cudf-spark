@@ -1,5 +1,5 @@
 # Change log
-Generated on 2026-12-09
+Generated on 2026-12-11
 
 ## Release 26.12
 
@@ -17,8 +17,6 @@ Generated on 2026-12-09
 |[#16115](https://github.com/NVIDIA/cudf-spark/issues/16115)|[FEA] Add support for Spark 4.0.5|
 |[#16623](https://github.com/NVIDIA/cudf-spark/issues/16623)|[FEA] Add Delta Lake support for Spark 4.1.4|
 |[#16625](https://github.com/NVIDIA/cudf-spark/issues/16625)|[FEA] Add Delta Lake support for Spark 4.0.5|
-|[#16622](https://github.com/NVIDIA/cudf-spark/issues/16622)|[FEA] Add Apache Iceberg support for Spark 4.2.1|
-|[#16849](https://github.com/NVIDIA/cudf-spark/issues/16849)|[EPIC] Track Spark maintenance-release behavior parity across 4.0.5, 4.1.4, and 4.2.1|
 |[#16624](https://github.com/NVIDIA/cudf-spark/issues/16624)|[FEA] Add Apache Iceberg support for Spark 4.1.4|
 |[#16626](https://github.com/NVIDIA/cudf-spark/issues/16626)|[FEA] Add Apache Iceberg support for Spark 4.0.5|
 |[#16743](https://github.com/NVIDIA/cudf-spark/issues/16743)|[FEA] Stopgap for #13918: slice scan batches so input_file_name() cannot overflow the 2 GiB string limit|
@@ -34,7 +32,7 @@ Generated on 2026-12-09
 |[#16349](https://github.com/NVIDIA/cudf-spark/issues/16349)|[FEA] Support GPU Parquet execution for Delta server-side planned scans|
 |[#16389](https://github.com/NVIDIA/cudf-spark/issues/16389)|[FEA] Support Delta DataSource V2 batch scans|
 |[#12820](https://github.com/NVIDIA/cudf-spark/issues/12820)|[FEA] Build against $SPARK_HOME jars instead of Maven|
-|[#15443](https://github.com/NVIDIA/cudf-spark/issues/15443)|[FEA] Iceberg v3: support table encryption and native Parquet encryption|
+|[#15443](https://github.com/NVIDIA/cudf-spark/issues/15443)|[FEA] Iceberg v3: fall back to CPU for encrypted tables|
 |[#16308](https://github.com/NVIDIA/cudf-spark/issues/16308)|[TASK] A failed UCX shuffle transfer surfaces as a timeout|
 |[#16233](https://github.com/NVIDIA/cudf-spark/issues/16233)|[FEA] Follow up CSV split retry with general BOM handling and JSON split recovery|
 |[#16413](https://github.com/NVIDIA/cudf-spark/issues/16413)|[FEA] Cover nested list type promotion in Iceberg reads|
@@ -53,7 +51,6 @@ Generated on 2026-12-09
 |[#16091](https://github.com/NVIDIA/cudf-spark/issues/16091)|Prefilter aggregate fact inputs with an existing selective dimension|
 |[#16090](https://github.com/NVIDIA/cudf-spark/issues/16090)|Reorder selective dimension joins before large fact-chain shuffles|
 |[#16086](https://github.com/NVIDIA/cudf-spark/issues/16086)|Add a fail-closed driver-free GPU-resident broadcast path|
-|[#16290](https://github.com/NVIDIA/cudf-spark/issues/16290)|[FEA][DBR 18.3] Benchmark RAPIDS performance on Databricks Runtime 18.3|
 |[#16519](https://github.com/NVIDIA/cudf-spark/issues/16519)|[FEA] Improve file partitioning for Delta server side planned GPU scans|
 |[#16675](https://github.com/NVIDIA/cudf-spark/issues/16675)|[FEA] Enable compatible floating-point ROUND/BROUND at scale zero on GPU|
 |[#16629](https://github.com/NVIDIA/cudf-spark/issues/16629)|[FEA] Copy Arrow batches into host columns in bulk in HostColumnarToGpu, including binary columns|
@@ -63,6 +60,13 @@ Generated on 2026-12-09
 ### Bugs Fixed
 |||
 |:---|:---|
+|[#14076](https://github.com/NVIDIA/cudf-spark/issues/14076)|[BUG] NDS2.0 query16 validation failure due to unmatched results(intermittent)|
+|[#16756](https://github.com/NVIDIA/cudf-spark/issues/16756)|[BUG] A GPU merge count with no GROUP BY returns null when its input is only empty batches|
+|[#17047](https://github.com/NVIDIA/cudf-spark/issues/17047)|[BUG] Parquet hybrid-scan auto_local test expects a fallback after a successful read on Dataproc|
+|[#16858](https://github.com/NVIDIA/cudf-spark/issues/16858)|[BUG] [AutoSparkUT] Binary map_zip_with repeats values and loses missing-side nulls|
+|[#17281](https://github.com/NVIDIA/cudf-spark/issues/17281)|[BUG] map_zip_with returns values attached to the wrong keys|
+|[#17351](https://github.com/NVIDIA/cudf-spark/issues/17351)|[BUG] Ordinary Delta OPTIMIZE fails instead of falling back on DV-enabled OSS Delta tables when persistent DV writes are disabled|
+|[#17063](https://github.com/NVIDIA/cudf-spark/issues/17063)|[BUG] test_path_characters fails in nightly CI: InvalidPathException on non-ASCII path (non-UTF-8 JVM locale)|
 |[#16872](https://github.com/NVIDIA/cudf-spark/issues/16872)|[BUG] Driverless broadcast metric assertion fails on Spark 3.4.0 and 3.5.0|
 |[#17289](https://github.com/NVIDIA/cudf-spark/issues/17289)|[BUG] test_delta_dml_many_packed_dv_files counts zero DV files when Spark testing mode is on|
 |[#17002](https://github.com/NVIDIA/cudf-spark/issues/17002)|[BUG] RDD actions over a single-partition GPU shuffle hang with GPU kudo writes|
@@ -704,7 +708,6 @@ Generated on 2026-12-09
 ### PRs
 |||
 |:---|:---|
-|[#17198](https://github.com/NVIDIA/cudf-spark/pull/17198)|Refresh the v26.10.1 release changelog for Delta Lake 4.3.2.x [skip ci]|
 |[#17176](https://github.com/NVIDIA/cudf-spark/pull/17176)|Allow Delta Lake 4.3.2.x patch releases in the Delta 4.3 runtime shim|
 |[#17165](https://github.com/NVIDIA/cudf-spark/pull/17165)|Update CHANGELOG for the v26.10.1 release [skip ci]|
 |[#17164](https://github.com/NVIDIA/cudf-spark/pull/17164)|[DOC] Update download links for v26.10.1 [skip ci]|
