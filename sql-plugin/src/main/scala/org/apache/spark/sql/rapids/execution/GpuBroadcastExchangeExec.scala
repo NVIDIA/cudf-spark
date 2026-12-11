@@ -271,6 +271,8 @@ class SerializeConcatHostBuffersDeserializeBatch(
             in, header, HostMemoryBuffer.allocate(dataLen))) { _ => }
           dataTypes = Array.empty
         } else {
+          // The executor plugin starts the spill framework, so a cluster's driver has none when
+          // it deserializes its own evicted broadcast. Nothing reads a copy with no rows.
           val spillable = numRows > 0 && SpillFramework.isInitialized
           // Pageable first: a copy in the pinned pool would keep its pinned memory, since a full
           // pool falls back to pageable memory rather than spill.
@@ -355,8 +357,9 @@ private[execution] sealed trait BroadcastHostData extends AutoCloseable {
 }
 
 /**
- * A `HostConcatResult` whose host buffer counts the references: what `makeBroadcastBatch`
- * concatenated, or what `doReadObject` read in a JVM with no spill framework.
+ * A `HostConcatResult` whose host buffer counts the references. It holds the driver's own
+ * object, which `makeBroadcastBatch` concatenated, and each copy `doReadObject` keeps plain: one
+ * read where no spill framework runs, as on a cluster's driver, or one with no rows.
  */
 private[execution] class RefCountedHostConcatResult(result: HostConcatResult)
     extends BroadcastHostData {
