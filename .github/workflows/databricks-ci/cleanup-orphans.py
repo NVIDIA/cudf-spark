@@ -18,9 +18,12 @@ from runtimes import RUNTIME
 from workload import creator_name, profile_config
 
 
-# A previously supported DBR can still own an orphan after its shim is retired.
-OWNER = re.compile(r"(?:gha|gpu-ci)-([1-9][0-9]{0,19})-([1-9][0-9]{0,3})-"
-                   rf"({RUNTIME})-CI_PART[12]-(aws2|aws|azure3)-[12]")
+PROVIDER_RE = "|".join(re.escape(p) for p in PROVIDERS)
+# A previously supported DBR or future test mode can still own a managed cluster.
+OWNER = re.compile(
+    rf"(?:gha|gpu-ci)-([1-9][0-9]{{0,19}})-([1-9][0-9]{{0,3}})-({RUNTIME})-"
+    rf"[A-Z][A-Z0-9_]{{1,63}}-({PROVIDER_RE})-[12]"
+)
 TERMINAL = {"success", "failure", "cancelled", "timed_out", "skipped", "neutral", "action_required",
             "stale", "startup_failure"}
 
@@ -95,9 +98,9 @@ def terminal_attempt(github, workflow, run_id, attempt):
 
 
 def candidates(db, profile, creator):
-    """Collect matching clusters across all inventory pages before deleting any."""
+    """Collect matching clusters across all inventory pages before deleting any, isolating per-cluster errors."""
     # Finish pagination before deleting; mutation can change the contents of later pages.
-    result, tokens = {}, set()
+    result, tainted, tokens, errors = {}, set(), set(), 0
     params = {"page_size": 100}
     for _ in range(100):
         page = db("GET", "list", params)
@@ -105,11 +108,16 @@ def candidates(db, profile, creator):
         if not isinstance(entries, list):
             raise SweepError("Invalid clusters/list response")
         for info in entries:
-            owner = ownership(info, profile, creator, listing=True)
-            if owner:
-                cid = info.get("cluster_id")
+            cid = info.get("cluster_id") if isinstance(info, dict) else None
+            label = cid if isinstance(cid, str) and cid else "<unknown>"
+            try:
+                owner = ownership(info, profile, creator, listing=True)
+                if not owner:
+                    continue
                 if not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", cid):
                     raise SweepError("Invalid managed cluster ID")
+                if cid in tainted:
+                    continue
                 if info.get("creator_user_name") != creator:
                     detail = db("GET", "get", {"cluster_id": cid})
                     if detail is None:
@@ -122,10 +130,15 @@ def candidates(db, profile, creator):
                     if ownership(detail, profile, creator) != owner:
                         raise SweepError("Cannot confirm inventory ownership")
                 if result.setdefault(cid, owner) != owner:
+                    result.pop(cid, None)
+                    tainted.add(cid)
                     raise SweepError("Inconsistent managed cluster in workspace listing")
+            except SweepError as exc:
+                errors += 1
+                print(f"::warning::{profile}: cluster {label}: {exc}", file=sys.stderr)
         token = page.get("next_page_token")
         if token is None or token == "":
-            return result
+            return result, errors
         if not isinstance(token, str) or token in tokens:
             raise SweepError("Invalid or repeated clusters/list page token")
         tokens.add(token)
@@ -180,11 +193,11 @@ def remove(db, profile, creator, cid, owner):
 
 def sweep(db, github, profile, creator):
     """Remove clusters owned by finished attempts and return the matched and removed counts."""
-    matches = candidates(db, profile, creator)
-    if not matches:
+    matches, errors = candidates(db, profile, creator)
+    if not matches and not errors:
         return 0, 0
     workflows = {}
-    deleted = errors = 0
+    deleted = 0
     for cid, owner in matches.items():
         tag, run, attempt = owner
         try:
@@ -199,7 +212,7 @@ def sweep(db, github, profile, creator):
                 deleted += int(remove(db, profile, creator, cid, owner))
         except SweepError as exc:
             errors += 1
-            print(f"::warning::{profile}: {exc}", file=sys.stderr)
+            print(f"::warning::{profile}: cluster {cid}: {exc}", file=sys.stderr)
     if errors:
         raise SweepError(f"{errors} managed cluster(s) could not be verified or cleaned; retry on next sweep")
     return len(matches), deleted

@@ -20,6 +20,8 @@ GPU_POLICY = HERE.parents[1] / "gpu-ci-suites.json"
 RELEASE_VERSION = r"[0-9]{2}\.(?:0[1-9]|1[0-2])"
 # The native approval admits at most four DB cells; never silently drop a runtime.
 MAX_LANES = 4
+MODE_SLUGS = {"CI_PART1": "part1", "CI_PART2": "part2", "DELTA_LAKE_ONLY": "delta"}
+VALID_MODES = tuple(MODE_SLUGS)
 
 
 class GitHubReadUnavailable(ValueError):
@@ -141,6 +143,17 @@ def db_rows(candidate, revisions, title):
     ], env={"PATH": os.environ["PATH"], "PR_TITLE": title}, timeout=90))
     check(type(plan["run"]) is bool and type(plan["reduced_it"]) is bool
           and plan["reduced_it"] == (revisions["policy"][2] == "1"), "Invalid Databricks selection")
+    modes = plan.get("modes")
+    if modes is None:
+        modes = ["CI_PART1", "CI_PART2"]
+    check(modes in (["CI_PART1", "CI_PART2"], ["DELTA_LAKE_ONLY"]),
+          "Invalid Databricks selection")
+    selected_runtimes = plan.get("runtimes")
+    if selected_runtimes is not None:
+        check(isinstance(selected_runtimes, list) and selected_runtimes
+              and len(selected_runtimes) == len(set(selected_runtimes))
+              and all(isinstance(v, str) and re.fullmatch(r"[0-9]+\.[0-9]+", v) for v in selected_runtimes),
+              "Invalid Databricks selection")
     if not plan["run"]:
         return []
     versions = json.loads(subprocess.check_output([
@@ -148,8 +161,14 @@ def db_rows(candidate, revisions, title):
     ], timeout=45))
     check(isinstance(versions, dict) and versions and all(re.fullmatch(r"[0-9]+\.[0-9]+", v) for v in versions),
           "No supported Databricks runtime found for the selected merge")
-    rows = [dict(kind="databricks", group=f"db-{version}-part{n}", runtime=version, mode=f"CI_PART{n}")
-            for version in sorted(versions) for n in (1, 2)]
+    if selected_runtimes is not None:
+        check(set(selected_runtimes).issubset(versions),
+              "Selected Databricks runtime is not supported for the selected merge")
+        target_versions = sorted(selected_runtimes)
+    else:
+        target_versions = sorted(versions)
+    rows = [dict(kind="databricks", group=f"db-{version}-{MODE_SLUGS[mode]}", runtime=version, mode=mode)
+            for version in target_versions for mode in modes]
     check(len(rows) <= MAX_LANES, f"Selected {len(rows)} Databricks cells; this workflow allows at most {MAX_LANES}")
     return rows
 

@@ -573,3 +573,71 @@ class GhaAttemptsTest(unittest.TestCase):
         self.assertEqual(self.adapter.mock_calls, [])
         self.client.assert_not_called()
         self.assertFalse(self.args.state_dir.exists())
+
+    def test_delta_lake_only_lifecycle_cleanup_retry_and_invalid_mode(self):
+        self.discover.return_value = {"17.3": "4.0.0", "18.3": "4.1.0"}
+        for runtime in ("17.3", "18.3"):
+            with self.subTest(runtime=runtime):
+                self.args.operation = "run"
+                self.args.runtime = runtime
+                self.args.mode = "DELTA_LAKE_ONLY"
+                self.args.state_dir = self.root / f"delta-{runtime}"
+                self.run_row()
+                config = self.api.specs[-1]
+                expected_name = f"gpu-ci-42-1-{runtime}-DELTA_LAKE_ONLY-aws2-1"
+                self.assertEqual(config["cluster_name"], expected_name)
+                self.assertEqual(config["custom_tags"]["CI_BUILD_TAG"], expected_name)
+                self.assertEqual(self.adapter.attempt_env.call_args.args[3], "DELTA_LAKE_ONLY")
+                self.post()
+                self.post()
+                self.assertTrue((self.args.state_dir / "cleanup-complete").is_file())
+        self.assertEqual(self.api.writes(), ["create", "delete", "permanent-delete"] * 2)
+
+        # Failed DELTA_LAKE_ONLY attempt cleans up and retries only with an exact matching retry slot.
+        self.args.operation = "run"
+        self.args.runtime, self.args.mode = "17.3", "DELTA_LAKE_ONLY"
+        self.args.state_dir = self.root / "delta-fail-1"
+        self.adapter.run_workload.side_effect = [0, 12]
+        with self.assertRaisesRegex(attempts.Failure, "Test failed"):
+            self.run_row()
+        self.post()
+        for bad_slot in ("", "42:2:17.3:CI_PART2", "42:2:18.3:DELTA_LAKE_ONLY"):
+            self.args.operation = "run"
+            self.args.state_dir = self.root / f"delta-bad-{bad_slot or 'empty'}"
+            with self.subTest(bad_slot=bad_slot), patch.dict(
+                    attempts.os.environ, GITHUB_RUN_ATTEMPT="2", DB_RETRY_SLOT=bad_slot), \
+                    self.assertRaisesRegex(attempts.Failure, "rerun"):
+                self.run_row()
+        self.args.operation = "run"
+        self.args.state_dir = self.root / "delta-retry-2"
+        self.adapter.run_workload.side_effect = None
+        with patch.dict(attempts.os.environ, GITHUB_RUN_ATTEMPT="2", DB_RETRY_SLOT="42:2:17.3:DELTA_LAKE_ONLY"):
+            self.run_row()
+            self.post()
+        self.assertEqual(self.api.specs[-1]["cluster_name"], "gpu-ci-42-2-17.3-DELTA_LAKE_ONLY-aws2-1")
+        self.assertEqual(self.api.writes(), ["create", "delete", "permanent-delete"] * 4)
+
+        # Invalid modes fail before workspace access in both run_row and CLI main.
+        self.client.reset_mock()
+        for bad_mode in ("DEFAULT", "CI_PART3", "PYARROW_ONLY"):
+            self.args.operation = "run"
+            self.args.mode = bad_mode
+            self.args.state_dir = self.root / f"bad-{bad_mode}"
+            with self.subTest(bad_mode=bad_mode), self.assertRaisesRegex(attempts.Failure, "Unsupported Databricks test mode"):
+                self.run_row()
+        self.client.assert_not_called()
+        output = self.root / "delta-main-output"
+        output.write_text("")
+        self.args.state_dir = self.root / "delta-cli"
+        with patch.object(sys, "argv", ["attempts.py", "run", "--runtime", "18.3", "--mode", "DELTA_LAKE_ONLY",
+                                        "--candidate", str(self.args.candidate), "--merge-sha", self.args.merge_sha,
+                                        "--state-dir", str(self.args.state_dir)]), \
+                patch.dict(sys.modules, workload=self.adapter), patch.object(attempts.signal, "signal"), \
+                patch.dict(attempts.os.environ, GITHUB_OUTPUT=str(output)):
+            attempts.main()
+        with contextlib.redirect_stderr(io.StringIO()), \
+                patch.object(sys, "argv", ["attempts.py", "run", "--runtime", "18.3", "--mode", "DEFAULT",
+                                           "--state-dir", str(self.root / "cli-bad")]), \
+                patch.dict(sys.modules, workload=self.adapter), self.assertRaises(SystemExit) as exited:
+            attempts.main()
+        self.assertEqual(exited.exception.code, 2)
