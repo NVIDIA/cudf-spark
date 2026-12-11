@@ -16,9 +16,6 @@
 
 package com.nvidia.spark.rapids
 
-import java.io.OutputStream
-import java.util.concurrent.atomic.AtomicInteger
-
 import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuffer, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRetryNoSplit, SizeProvider}
@@ -466,9 +463,6 @@ class SpillableBuffer(
 class SpillableHostBuffer(handle: SpillableHostBufferHandle,
                           val length: Long)
     extends AutoCloseable with SizeProvider {
-  // Atomic because a reference can be dropped on another thread than the one that took it
-  private val refCount = new AtomicInteger(1)
-
   /**
    * Set a new spill priority.
    */
@@ -477,23 +471,10 @@ class SpillableHostBuffer(handle: SpillableHostBufferHandle,
   }
 
   /**
-   * Add a reference, which a call to `close` drops. The buffer leaves the cache when the last
-   * reference is dropped.
-   */
-  def incRefCount(): SpillableHostBuffer = {
-    if (refCount.getAndUpdate(count => if (count > 0) count + 1 else count) <= 0) {
-      throw new IllegalStateException("Use after free on SpillableHostBuffer")
-    }
-    this
-  }
-
-  /**
-   * Drop a reference, and remove the buffer from the cache when it was the last one.
+   * Remove the buffer from the cache.
    */
   override def close(): Unit = {
-    if (refCount.decrementAndGet() == 0) {
-      handle.close()
-    }
+    handle.close()
   }
 
   def getHostBuffer(): HostMemoryBuffer = {
@@ -505,13 +486,6 @@ class SpillableHostBuffer(handle: SpillableHostBufferHandle,
    */
   def materializeInto(dst: HostMemoryBuffer, dstOffset: Long): Unit = {
     handle.materializeInto(dst, dstOffset)
-  }
-
-  /**
-   * Copy this buffer's bytes to `out`, from host memory or from disk, without allocating.
-   */
-  def writeTo(out: OutputStream): Unit = {
-    handle.writeTo(out)
   }
 
   /**
@@ -570,16 +544,6 @@ object SpillableHostBuffer {
           s"greater than the backing host buffer length ${buffer.getLength} B")
     }
     new SpillableHostBuffer(SpillableHostBufferHandle(buffer), length)
-  }
-
-  /**
-   * Create a new SpillableHostBuffer that spills at `priority`, whichever task creates it.
-   * @note This takes over ownership of buffer, and buffer should not be used after this.
-   * @param buffer the buffer to make spillable
-   * @param priority the spill priority of this buffer
-   */
-  def withSpillPriority(buffer: HostMemoryBuffer, priority: Long): SpillableHostBuffer = {
-    new SpillableHostBuffer(SpillableHostBufferHandle(buffer, Some(priority)), buffer.getLength)
   }
 
   def sliceWithRetry(shb: SpillableHostBuffer, start: Long, len: Long): HostMemoryBuffer = {

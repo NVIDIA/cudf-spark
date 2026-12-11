@@ -18,6 +18,7 @@ package com.nvidia.spark.rapids.spill
 
 import java.io.{File, OutputStream}
 import java.math.RoundingMode
+import java.nio.ByteBuffer
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -26,6 +27,7 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.format.CodecType
+import org.apache.commons.io.IOUtils
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.types._
@@ -225,6 +227,15 @@ trait SpillUnitTestBase extends FunSuiteWithTempDir {
     }
   }
 
+  /** A conf for `withDiskStore` that compresses and encrypts spills as asked. */
+  protected final def spillConf(
+      compressionEnabled: Boolean,
+      encryptionEnabled: Boolean): SparkConf =
+    new SparkConf(false)
+      .set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled.toString)
+      .set("spark.io.compression.codec", "zstd")
+      .set("spark.shuffle.spill.compress", compressionEnabled.toString)
+
   /** Run `body` with the disk store replaced by one built from `conf`, under the temp dir. */
   protected final def withDiskStore[T](conf: SparkConf)(body: DiskHandleStore => T): T = {
     val originalDiskStore = SpillFramework.stores.diskStore
@@ -293,6 +304,55 @@ trait SpillUnitTestBase extends FunSuiteWithTempDir {
       }
       written.write(b, off, len)
     }
+  }
+
+  private val patternChunkSize = 1 << 20
+  // Byte i of a pattern buffer is i % 251, so a chunk at any offset is a slice of this array
+  private lazy val pattern = Array.tabulate[Byte](patternChunkSize + 251)(i => (i % 251).toByte)
+
+  /** Checks that the bytes written are the pattern `writePattern` writes, and counts them. */
+  protected class PatternCheckingStream extends OutputStream {
+    var count = 0L
+
+    override def write(b: Int): Unit = write(Array(b.toByte), 0, 1)
+
+    override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+      var done = 0
+      while (done < len) {
+        val n = math.min(len - done, patternChunkSize)
+        val expected = ByteBuffer.wrap(pattern, ((count + done) % 251).toInt, n)
+        assert(ByteBuffer.wrap(b, off + done, n) == expected,
+          s"the $n bytes written at offset ${count + done} differ")
+        done += n
+      }
+      count += len
+    }
+  }
+
+  protected final def writePattern(hmb: HostMemoryBuffer): Unit = {
+    var offset = 0L
+    while (offset < hmb.getLength) {
+      val len = math.min(patternChunkSize.toLong, hmb.getLength - offset)
+      hmb.setBytes(offset, pattern, offset % 251, len)
+      offset += len
+    }
+  }
+
+  protected final def assertPattern(hmb: HostMemoryBuffer): Unit = {
+    val checked = new PatternCheckingStream
+    IOUtils.copyLarge(new HostMemoryInputStream(hmb, hmb.getLength), checked,
+      new Array[Byte](patternChunkSize))
+    assertResult(hmb.getLength)(checked.count)
+  }
+
+  /** A host handle for `buffer` that spills at `priority`, whichever task makes it. */
+  protected final def hostHandleAt(
+      buffer: HostMemoryBuffer, priority: Long): SpillableHostBufferHandle = {
+    val handle = new SpillableHostBufferHandle(buffer.getLength, host = Some(buffer))
+    // Set before the store tracks the handle, since the store orders its handles by priority
+    handle.taskPriority = priority
+    SpillFramework.stores.hostStore.trackNoSpill(handle)
+    handle
   }
 
   protected final def testCloseWhileSpilling[T <: SpillableHandle](

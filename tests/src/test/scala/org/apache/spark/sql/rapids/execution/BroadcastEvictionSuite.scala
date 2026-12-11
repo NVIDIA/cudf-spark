@@ -30,12 +30,12 @@ import ai.rapids.cudf.{ColumnVector => CudfColumnVector, DType, HostColumnVector
 import ai.rapids.cudf.HostColumnVector.{BasicType, ListType, StructData}
 import ai.rapids.cudf.JCudfSerialization.HostConcatResult
 import com.nvidia.spark.rapids.{GpuColumnVector, GpuDeviceManager, GpuKryoRegistrator,
-  GpuSemaphore, NoopMetric, SpillableColumnarBatch, SpillableHostBuffer, SpillPriorities,
-  TestUtils}
+  GpuSemaphore, NoopMetric, SpillableColumnarBatch, SpillPriorities, TestUtils}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.CudfTestHelper.{withHostAllocator, withRecordedHostAllocations}
 import com.nvidia.spark.rapids.jni.GpuRetryOOM
-import com.nvidia.spark.rapids.spill.{DiskHandle, SpillFramework, SpillUnitTestBase}
+import com.nvidia.spark.rapids.spill.{DiskHandle, SpillableHostBufferHandle, SpillFramework,
+  SpillUnitTestBase}
 import org.apache.commons.lang3.SerializationUtils
 import org.scalatest.concurrent.Eventually
 import org.scalatest.time.{Seconds, Span}
@@ -629,9 +629,9 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
 
   test("an executor's copy is one host handle, which spills before task data") {
     // A handle of `priority` and its buffer, whose ref count falls to 0 when the handle spills
-    def handle(priority: Long): (SpillableHostBuffer, HostMemoryBuffer) =
+    def handle(priority: Long): (SpillableHostBufferHandle, HostMemoryBuffer) =
       closeOnExcept(HostMemoryBuffer.allocate(64)) { buffer =>
-        (SpillableHostBuffer.withSpillPriority(buffer, priority), buffer)
+        (hostHandleAt(buffer, priority), buffer)
       }
     withResource(buildBatch()) { expected =>
       val bytes = withBroadcast(makeBroadcastBatch(expected))(write)

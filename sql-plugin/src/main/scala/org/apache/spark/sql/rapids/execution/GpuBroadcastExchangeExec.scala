@@ -19,6 +19,7 @@ package org.apache.spark.sql.rapids.execution
 import java.io._
 import java.util.UUID
 import java.util.concurrent._
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable
 import scala.concurrent.ExecutionContext
@@ -34,7 +35,7 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.lore.{GpuLoreDumpRDD, SimpleRDD}
 import com.nvidia.spark.rapids.lore.GpuLore.LORE_DUMP_RDD_TAG
 import com.nvidia.spark.rapids.shims.{BroadcastExchangeShims, ShimBroadcastExchangeLike, ShimUnaryExecNode, SparkShimImpl}
-import com.nvidia.spark.rapids.spill.SpillFramework
+import com.nvidia.spark.rapids.spill.{SpillableBroadcastHostHandle, SpillFramework}
 
 import org.apache.spark.{MapOutputStatistics, SparkException}
 import org.apache.spark.broadcast.Broadcast
@@ -140,9 +141,9 @@ class SerializeConcatHostBuffersDeserializeBatch(
       // Regular GPU batch with rows/cols
       val table = host match {
         case PlainHostData(result) => result.toContiguousTable
-        case SpillableHostData(header, _, buffer) =>
+        case SpillableHostData(header, _, handle) =>
           // A copy on disk is read into a new host buffer, which this closes
-          withResource(new HostConcatResult(header, buffer.getHostBuffer()))(_.toContiguousTable)
+          withResource(new HostConcatResult(header, handle.materialize()))(_.toContiguousTable)
       }
       SpillableColumnarBatch(table, dataTypes, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
     }
@@ -163,8 +164,8 @@ class SerializeConcatHostBuffersDeserializeBatch(
         held match {
           case null => new ColumnarBatch(Array.empty, numRows)
           case PlainHostData(result) => buildHostBatch(result.getTableHeader, result.getHostBuffer)
-          case SpillableHostData(header, _, buffer) =>
-            withResource(buffer.getHostBuffer())(buildHostBatch(header, _))
+          case SpillableHostData(header, _, handle) =>
+            withResource(handle.materialize())(buildHostBatch(header, _))
         }
       }
     }
@@ -264,10 +265,10 @@ class SerializeConcatHostBuffersDeserializeBatch(
           case PlainHostData(result) =>
             JCudfSerialization.writeConcatedStream(
               Array(result.getTableHeader), Array(result.getHostBuffer), out)
-          case SpillableHostData(_, headerBytes, buffer) =>
+          case SpillableHostData(_, headerBytes, handle) =>
             // The bytes `doReadObject` read
             out.write(headerBytes)
-            buffer.writeTo(out)
+            handle.writeTo(out)
         }
         out.writeObject(dataTypes)
       }
@@ -304,8 +305,7 @@ class SerializeConcatHostBuffersDeserializeBatch(
             // kept until GC finalizes this object, so we mark it as such
             buffer.noWarnLeakExpected()
             if (spillable) {
-              SpillableHostData(header, headerBytes, SpillableHostBuffer.withSpillPriority(
-                buffer, SpillPriorities.BROADCAST_HOST_COPY_PRIORITY))
+              SpillableHostData(header, headerBytes, SpillableBroadcastHostHandle(buffer))
             } else {
               PlainHostData(new HostConcatResult(header, buffer))
             }
@@ -377,19 +377,30 @@ private[execution] case class PlainHostData(result: HostConcatResult)
 
 /**
  * What `doReadObject` read: the table's header, the header's bytes as read, and the data in a
- * buffer that the spill framework can move to disk. The header's bytes followed by the data are
+ * handle that the spill framework can move to disk. The header's bytes followed by the data are
  * the bytes that were read.
  */
 private[execution] case class SpillableHostData(
     header: JCudfSerialization.SerializedTableHeader,
     headerBytes: Array[Byte],
-    buffer: SpillableHostBuffer) extends BroadcastHostData {
+    handle: SpillableBroadcastHostHandle) extends BroadcastHostData {
+  // Atomic because a reference can be dropped on another thread than the one that took it
+  private val refCount = new AtomicInteger(1)
+
   override def incRefCount(): BroadcastHostData = {
-    buffer.incRefCount()
+    if (refCount.getAndUpdate(count => if (count > 0) count + 1 else count) <= 0) {
+      throw new IllegalStateException("Use after free on SpillableHostData")
+    }
     this
   }
 
-  override def close(): Unit = buffer.close()
+  // Counted here because closing a handle frees it at once, as the spill framework's shutdown
+  // expects of every handle it tracks
+  override def close(): Unit = {
+    if (refCount.decrementAndGet() == 0) {
+      handle.close()
+    }
+  }
 }
 
 // scalastyle:off no.finalize
