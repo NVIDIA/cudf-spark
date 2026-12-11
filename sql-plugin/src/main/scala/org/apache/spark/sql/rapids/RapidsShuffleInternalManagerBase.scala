@@ -16,7 +16,7 @@
 
 package org.apache.spark.sql.rapids
 
-import java.io.{InputStream, IOException, OutputStream}
+import java.io.{IOException, OutputStream}
 import java.util.concurrent.{Callable, CompletableFuture, ConcurrentHashMap, ConcurrentLinkedQueue,
   ExecutionException, Executors, ExecutorService, Future, FutureTask, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
@@ -1199,7 +1199,11 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
 }
 
 class BytesInFlightLimiter(maxBytesInFlight: Long) {
+  // One shared budget, not separate fetched and decoded limits. fetchedInFlight is the
+  // portion of inFlight held by blocks awaiting their first decoded-batch admission.
+  // The difference identifies admitted decoded work that can run and release quota.
   private var inFlight: Long = 0L
+  private var fetchedInFlight: Long = 0L
   private var failureCause: Throwable = null
 
   def acquire(sz: Long): Boolean = {
@@ -1224,6 +1228,34 @@ class BytesInFlightLimiter(maxBytesInFlight: Long) {
     if (failureCause != null) {
       throw new IOException("Compression batch failed; quota acquisition aborted", failureCause)
     }
+  }
+
+  def acquireFetched(sz: Long): Boolean = synchronized {
+    if (acquire(sz)) {
+      fetchedInFlight += sz
+      true
+    } else false
+  }
+
+  def releaseFetched(sz: Long): Unit = synchronized {
+    fetchedInFlight -= sz
+    release(sz)
+  }
+
+  // Atomically transfer fetched bytes to decoded-batch accounting; failure changes neither.
+  // Releasing oldSize first would leave a retained block unaccounted for if admission fails.
+  // Conversely, keeping fetched reservations can fill the budget with no decoded work able
+  // to run. The ordinary inFlight == 0 exception cannot help then: allow one decoded batch
+  // over budget when only fetched reservations remain. Check and update under the same lock
+  // so concurrent workers cannot both claim this exception for a positive-sized batch.
+  // oldSize is zero when readmitting a block that already transitioned on an earlier batch.
+  def replace(oldSize: Long, newSize: Long): Boolean = synchronized {
+    if (inFlight == fetchedInFlight || inFlight - oldSize + newSize <= maxBytesInFlight) {
+      inFlight += newSize - oldSize
+      fetchedInFlight -= oldSize
+      notifyAll()
+      true
+    } else false
   }
 
   def signalFailure(t: Throwable): Unit = synchronized {
@@ -1467,11 +1499,38 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     case class BlockState(
         blockId: BlockId,
         batchIter: BaseSerializedTableIterator,
-        origStream: AutoCloseable)
+        origStream: AutoCloseable,
+        fetchedSize: Long)
       extends Iterator[(Int, ColumnarBatch)] with AutoCloseable {
 
       private val closed = new AtomicBoolean(false)
       private var nextBatchSize: Option[Long] = None
+      private val fetchedReservation = new AtomicLong()
+
+      def reserveFetched(): Boolean = synchronized {
+        if (closed.get()) {
+          false
+        } else if (fetchedReservation.get() != 0L) {
+          // A worker deferred before opening its codec still owns its original reservation.
+          true
+        } else if (limiter.acquireFetched(fetchedSize)) {
+          fetchedReservation.set(fetchedSize)
+          true
+        } else false
+      }
+
+      def releaseFetched(): Unit = synchronized {
+        limiter.releaseFetched(fetchedReservation.getAndSet(0L))
+      }
+
+      def reserveFirstBatch(size: Long): Boolean = synchronized {
+        // Serialize the ownership transfer with close(): cleanup must release either the
+        // fetched reservation here or leave decoded quota for deserializeBlock to release.
+        if (!closed.get() && limiter.replace(fetchedReservation.get(), size)) {
+          fetchedReservation.set(0L)
+          true
+        } else false
+      }
 
       // Register on the task thread, before submission: a cancelled queued worker may never run.
       onTaskCompletion(context) { close() }
@@ -1517,8 +1576,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         }
       }
 
-      override def close(): Unit = {
+      override def close(): Unit = synchronized {
         if (closed.compareAndSet(false, true)) {
+          releaseFetched()
           origStream.close() // make sure we call this on error
         }
       }
@@ -1562,7 +1622,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             shuffleReadTimeNs.foreach(_ += futureWaitThisCall)
             // if the future returned a block state, we have more work to do
             pending match {
-              case Some(leftOver@BlockState(_, _, _)) =>
+              case Some(leftOver) =>
                 if (leftOver.isInitialized) {
                   pendingIts.enqueue(leftOver)
                 } else {
@@ -1621,35 +1681,37 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
 
     // Reader thread: reads the first header (this is where the codec gets created), then
     // admits and decodes the block, or hands the paused BlockState back to the task thread.
-    private def initializeTask(blockId: BlockId, batchIter: BaseSerializedTableIterator,
-        inputStream: InputStream): Unit = {
-      initializeTask(BlockState(blockId, batchIter, inputStream))
-    }
-
     private def initializeTask(blockState: BlockState): Unit = {
       futures += RapidsShuffleInternalManagerBase.queueReadTask(() => {
-        if (outputQueueClosed.get()) {
-          blockState.close()
-          None
-        } else if (pendingAdmissionFailures.get() > 0) {
-          // Work may have been queued before another worker failed admission. Check here,
-          // before reading the first header opens the codec, not only on the submitting thread.
-          // Workers already past this check may still initialize; this is not a codec-count cap.
-          Some(blockState)
-        } else {
-          val nextBatchSize = blockState.getNextBatchSize
-          limiterAcquireCount.foreach(_ += 1)
-          if (limiter.acquire(nextBatchSize)) {
-            deserializeBlock(blockState, nextBatchSize)
-          } else {
-            // The header has opened this block's codec, but its batch cannot fit. Publish
-            // the pressure before returning the paused state so queued workers stop opening
-            // more codecs even before the task thread collects this future into pendingIts.
-            pendingAdmissionFailures.incrementAndGet()
-            limiterAcquireFailCount.foreach(_ += 1)
-            limiterPendingBlockCount.foreach(_ += 1)
+        try {
+          if (outputQueueClosed.get()) {
+            blockState.close()
+            None
+          } else if (pendingAdmissionFailures.get() > 0) {
+            // Work may have been queued before another worker failed admission. Check here,
+            // before reading the first header opens the codec, not only on the submitting thread.
+            // Workers already past this check may still initialize; this is not a codec-count cap.
+            // Keep the fetched reservation while deferred; these bytes are still retained.
             Some(blockState)
+          } else {
+            val nextBatchSize = blockState.getNextBatchSize
+            limiterAcquireCount.foreach(_ += 1)
+            if (blockState.reserveFirstBatch(nextBatchSize)) {
+              deserializeBlock(blockState, nextBatchSize)
+            } else {
+              // The header has opened this block's codec, but its batch cannot fit. Publish
+              // the pressure before returning the paused state so queued workers stop opening
+              // more codecs even before the task thread collects this future into pendingIts.
+              pendingAdmissionFailures.incrementAndGet()
+              limiterAcquireFailCount.foreach(_ += 1)
+              limiterPendingBlockCount.foreach(_ += 1)
+              Some(blockState)
+            }
           }
+        } catch {
+          case t: Throwable =>
+            blockState.close()
+            throw t
         }
       })
     }
@@ -1711,7 +1773,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           // check if we can handle the head batch now
           val nextBatchSize = blockState.getNextBatchSize
           limiterAcquireCount.foreach(_ += 1)
-          if (limiter.acquire(nextBatchSize)) {
+          if (blockState.reserveFirstBatch(nextBatchSize)) {
             // kick off deserialization task
             pendingIts.dequeue()
             // Clear this block's pressure signal only after reserving its next batch.
@@ -1725,8 +1787,16 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         }
       } else if (pendingAdmissionFailures.get() == 0) {
         if (unopenedIts.nonEmpty) {
-          while (unopenedIts.nonEmpty && pendingAdmissionFailures.get() == 0) {
-            initializeTask(unopenedIts.dequeue())
+          var remaining = unopenedIts.size
+          while (remaining > 0 && pendingAdmissionFailures.get() == 0) {
+            remaining -= 1
+            val blockState = unopenedIts.dequeue()
+            // This queue mixes the block that failed task-side admission with blocks that
+            // workers deferred while retaining quota. Stopping at an unreserved head could
+            // deadlock: the reserved blocks behind it must run to free the quota it needs.
+            // Try each block once without draining more fetch results.
+            if (blockState.reserveFetched()) initializeTask(blockState)
+            else unopenedIts.enqueue(blockState)
           }
         } else if (fetcherIterator.hasNext) {
           NvtxRegistry.QUEUE_FETCHED {
@@ -1743,12 +1813,13 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             // onto our queue until the results in the fetcher iterator
             // are all dequeued (the ones that were completed up until now).
             var readBlockedTime = 0L
-            while (amountToDrain > 0 && pendingAdmissionFailures.get() == 0 &&
+            var didFit = true
+            while (amountToDrain > 0 && didFit && pendingAdmissionFailures.get() == 0 &&
                 fetcherIterator.hasNext) {
               amountToDrain -= 1
               // fetch block time accounts for time spent waiting for streams.next()
               val readBlockedStart = System.nanoTime()
-              val (blockId: BlockId, inputStream) = fetcherIterator.next()
+              val (blockId: BlockId, inputStream, fetchedSize) = fetcherIterator.nextWithSize()
               val ioWaitThisBlock = System.nanoTime() - readBlockedStart
               readBlockedTime += ioWaitThisBlock
               ioWaitTimeNs.foreach(_ += ioWaitThisBlock)
@@ -1757,7 +1828,15 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
               // Creating the serializer stream here also keeps its task-completion cleanup.
               val batchIter = serializerInstance.deserializeStream(inputStream)
                 .asKeyValueIterator.asInstanceOf[BaseSerializedTableIterator]
-              initializeTask(blockId, batchIter, inputStream)
+              val blockState = BlockState(blockId, batchIter, inputStream, fetchedSize)
+              // Charge queued blocks before submission, even if every worker is busy.
+              // Workers replace this charge with decoded-batch accounting after opening
+              // the codec; active readers retain the existing batch-only accounting.
+              // This bounds draining while the pool is busy, not total resident memory:
+              // active compressed buffers and output awaiting consumption are not added to
+              // decoded quota. One non-fitting fetched block is retained here, then we stop.
+              didFit = blockState.reserveFetched()
+              if (didFit) initializeTask(blockState) else unopenedIts.enqueue(blockState)
             }
             // keep track of the overall metric which includes blocked time
             val fetchTime = System.nanoTime() - fetchTimeStart

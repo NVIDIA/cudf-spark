@@ -21,7 +21,7 @@ package org.apache.spark.sql.rapids
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, FilterInputStream, InputStream, IOException}
 import java.nio.ByteBuffer
-import java.util.concurrent.{Callable, CountDownLatch, ExecutorService, Future, TimeUnit}
+import java.util.concurrent.{Callable, CountDownLatch, Executors, ExecutorService, Future, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import ai.rapids.cudf.{HostColumnVector, HostMemoryBuffer}
@@ -121,7 +121,9 @@ class RapidsShuffleThreadedReaderSuite
       codecOpenRecovers: Boolean = false,
       detectCorrupt: Boolean = true,
       checksumEnabled: Boolean = false,
-      verifyFinalExhaustion: Boolean = false): Unit = {
+      verifyFinalExhaustion: Boolean = false,
+      verifyQueuedBudget: Boolean = false,
+      unreservedLastBlock: Boolean = false): Unit = {
     val noBatchFrame = emptyFrameMapIds.nonEmpty
     // SparkSessionHolder applies SQL settings, while the fetcher reads SparkEnv.conf.
     SparkSessionHolder.withSparkSession(new SparkConf(false), _ => {
@@ -142,7 +144,7 @@ class RapidsShuffleThreadedReaderSuite
 
         val reduceId = 15
         val shuffleId = 22
-        val numMaps = if (verifyUnopenedBlocks) 8
+        val numMaps = if (verifyQueuedBudget) 16 else if (verifyUnopenedBlocks) 8
           else if (forceInitialAdmissionFailure || cleanupReadFailure) 2 else 6
         val keyValuePairsPerMap = if (forceInitialAdmissionFailure) 1 else 10
         val streamsScheduled = new CountDownLatch(
@@ -268,6 +270,16 @@ class RapidsShuffleThreadedReaderSuite
         }
         serializationStream.close()
 
+        // Model small compressed blocks expanding into larger batches. Allow all fetched
+        // reservations plus one decoded batch, but not two decoded batches, so these tests
+        // still exercise worker-side admission failure rather than task-side backpressure.
+        val readerLimit = if (forceInitialAdmissionFailure) {
+          withResource(new DataInputStream(
+              new ByteArrayInputStream(byteOutputStream.toByteArray))) { in =>
+            new SerializedTableHeader(in).getDataLen + numMaps
+          }
+        } else maxBytesInFlight
+
         // With one batch per block, a pending block must have failed initial admission.
         // Hold the admitted worker at its first payload read until another worker has
         // returned a paused block. This forces the scheduling path without sleeps.
@@ -291,6 +303,7 @@ class RapidsShuffleThreadedReaderSuite
         val localBlockManagerId = BlockManagerId("test-client", "test-client", 1)
         when(blockManager.blockManagerId).thenReturn(localBlockManagerId)
         val fetchedStreams = new AtomicInteger()
+        val twoStreamsFetched = new CountDownLatch(2)
         val buffers = (0 until numMaps).map { mapId =>
           // Create a ManagedBuffer with the shuffle data.
           val bytes = if (emptyFrameMapIds.contains(mapId)) {
@@ -309,8 +322,14 @@ class RapidsShuffleThreadedReaderSuite
           }
           val nioBuffer = new NioManagedBuffer(ByteBuffer.wrap(bytes))
           val managedBuffer = new RecordingManagedBuffer(nioBuffer, injectError) {
+            override def size(): Long = {
+              if (unreservedLastBlock && mapId == numMaps - 1) readerLimit
+              else if (forceInitialAdmissionFailure) 1L
+              else super.size()
+            }
             override def createInputStream(): InputStream = {
               fetchedStreams.incrementAndGet()
+              twoStreamsFetched.countDown()
               val raw = super.createInputStream()
               if (!forceInitialAdmissionFailure) {
                 if (verifyUnboundedSubmission) {
@@ -507,12 +526,15 @@ class RapidsShuffleThreadedReaderSuite
 
         // Initially leave only two workers free: one admits a batch and the other fails
         // admission. The remaining workers then pick up already-submitted unopened blocks.
-        val blockersEntered = new CountDownLatch(if (verifyUnopenedBlocks) 2 else 0)
-        val blockers = if (verifyUnopenedBlocks) {
-          (0 until 2).map { _ =>
+        val blockersEntered = new CountDownLatch(
+          if (verifyQueuedBudget) numReaderThreads else if (verifyUnopenedBlocks) 2 else 0)
+        val releaseBusyWorkers = new CountDownLatch(1)
+        val blockers = if (verifyUnopenedBlocks || verifyQueuedBudget) {
+          (0 until blockersEntered.getCount.toInt).map { _ =>
             RapidsShuffleInternalManagerBase.queueReadTask(() => {
               blockersEntered.countDown()
-              assert(initialAdmissionFailed.await(30, TimeUnit.SECONDS))
+              val release = if (verifyQueuedBudget) releaseBusyWorkers else initialAdmissionFailed
+              assert(release.await(30, TimeUnit.SECONDS))
             })
           }
         } else Seq.empty
@@ -527,13 +549,33 @@ class RapidsShuffleThreadedReaderSuite
           shuffleHandle,
           taskContext,
           metrics,
-          maxBytesInFlight,
+          readerLimit,
           serializerManager,
           blockManager,
           mapOutputTracker = mapOutputTracker,
           numReaderThreads = numReaderThreads)
 
-        if (noBatchFrame) {
+        if (verifyQueuedBudget) {
+          val consumer = Executors.newSingleThreadExecutor()
+          val read = consumer.submit(new Callable[Int] {
+            override def call(): Int = shuffleReader.read().map { entry =>
+              withResource(entry.asInstanceOf[Product2[Any, Any]]._2
+                  .asInstanceOf[ColumnarBatch]) { _ => 1 }
+            }.sum
+          })
+          try {
+            assert(twoStreamsFetched.await(30, TimeUnit.SECONDS))
+            intercept[TimeoutException](read.get(1, TimeUnit.SECONDS))
+            assert(fetchedStreams.get() == 2,
+              "Only the admitted block and one non-fitting block may be opened")
+            releaseBusyWorkers.countDown()
+            assert(read.get(30, TimeUnit.SECONDS) == keyValuePairsPerMap * numMaps)
+          } finally {
+            releaseBusyWorkers.countDown()
+            consumer.shutdownNow()
+            taskContext.markTaskCompleted(None)
+          }
+        } else if (noBatchFrame) {
           try {
             failAfter(Span(10, Seconds)) {
               val error = intercept[IllegalStateException] {
@@ -758,16 +800,101 @@ class RapidsShuffleThreadedReaderSuite
     runShuffleRead(numReaderThreads = 2, verifyUnboundedSubmission = true)
   }
 
-  test("queued workers keep codecs unopened after byte admission fails and later resume") {
+  test("busy reader threads retain only byte-admitted blocks and one pending block") {
     RapidsShuffleInternalManagerBase.stopThreadPool()
     try {
-      failAfter(Span(60, Seconds)) {
-        runShuffleRead(numReaderThreads = 4, maxBytesInFlight = 1,
-          useNonEmptyBatches = true, forceInitialAdmissionFailure = true,
-          verifyUnopenedBlocks = true)
-      }(ThreadSignaler)
+      runShuffleRead(numReaderThreads = 2, maxBytesInFlight = 1, verifyQueuedBudget = true)
     } finally {
       RapidsShuffleInternalManagerBase.stopThreadPool()
+    }
+  }
+
+  test("queued reservations transition atomically to decoded batches") {
+    val limiter = new BytesInFlightLimiter(1000)
+    assert(limiter.acquireFetched(50))
+    assert(limiter.replace(50, 200))
+    assert(limiter.getBytesInFlight == 200)
+    assert(limiter.acquireFetched(750))
+    assert(!limiter.replace(750, 900))
+    assert(limiter.getBytesInFlight == 950) // Failed admission retains the fetched reservation.
+    assert(limiter.replace(750, 20))
+    assert(limiter.getBytesInFlight == 220)
+    limiter.release(200)
+    limiter.release(20)
+    assert(limiter.getBytesInFlight == 0)
+  }
+
+  test("one decoded batch makes progress while queued blocks retain their reservations") {
+    val limiter = new BytesInFlightLimiter(1000)
+    assert(limiter.acquireFetched(500))
+    assert(limiter.acquireFetched(500))
+    assert(limiter.replace(500, 2000)) // No decoded work: allow one oversized batch.
+    assert(limiter.getBytesInFlight == 2500)
+    assert(!limiter.replace(500, 2000)) // The other worker cannot claim the exception too.
+    assert(limiter.getBytesInFlight == 2500)
+    limiter.release(2000)
+    assert(limiter.replace(500, 2000))
+    limiter.release(2000)
+    assert(limiter.getBytesInFlight == 0)
+  }
+
+  test("closing a paused block releases its retained fetched reservation") {
+    val limiter = new BytesInFlightLimiter(1000)
+    assert(limiter.acquire(900))
+    assert(limiter.acquireFetched(50))
+    assert(!limiter.replace(50, 200))
+    assert(limiter.getBytesInFlight == 950)
+    limiter.releaseFetched(50)
+    assert(limiter.getBytesInFlight == 900)
+    limiter.release(900)
+    assert(limiter.getBytesInFlight == 0)
+  }
+
+  test("concurrent workers cannot both claim the over-budget progress exception") {
+    val workers = Executors.newFixedThreadPool(2)
+    try {
+      (0 until 20).foreach { _ =>
+        val limiter = new BytesInFlightLimiter(1000)
+        assert(limiter.acquireFetched(500))
+        assert(limiter.acquireFetched(500))
+        val ready = new CountDownLatch(2)
+        val start = new CountDownLatch(1)
+        val attempts = (0 until 2).map { _ =>
+          workers.submit(new Callable[Boolean] {
+            override def call(): Boolean = {
+              ready.countDown()
+              assert(start.await(10, TimeUnit.SECONDS))
+              limiter.replace(500, 2000)
+            }
+          })
+        }
+        assert(ready.await(10, TimeUnit.SECONDS))
+        start.countDown()
+        assert(attempts.map(_.get(10, TimeUnit.SECONDS)).count(identity) == 1)
+        assert(limiter.getBytesInFlight == 2500)
+        limiter.release(2000)
+        limiter.releaseFetched(500)
+        assert(limiter.getBytesInFlight == 0)
+      }
+    } finally {
+      workers.shutdownNow()
+    }
+  }
+
+  Seq(false, true).foreach { unreservedLastBlock =>
+    test(s"queued workers defer codecs and resume - unreservedLastBlock=$unreservedLastBlock") {
+      RapidsShuffleInternalManagerBase.stopThreadPool()
+      try {
+        failAfter(Span(60, Seconds)) {
+          // The last fetched block can be waiting for quota ahead of deferred, reserved blocks.
+          // Those reserved blocks must still resume instead of deadlocking behind it.
+          runShuffleRead(numReaderThreads = 4, maxBytesInFlight = 1,
+            useNonEmptyBatches = true, forceInitialAdmissionFailure = true,
+            verifyUnopenedBlocks = true, unreservedLastBlock = unreservedLastBlock)
+        }(ThreadSignaler)
+      } finally {
+        RapidsShuffleInternalManagerBase.stopThreadPool()
+      }
     }
   }
 

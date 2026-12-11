@@ -742,6 +742,12 @@ final class RapidsShuffleBlockFetcherIterator(
    * Throws a FetchFailedException if the next block could not be fetched.
    */
   override def next(): (BlockId, InputStream) = {
+    val (blockId, stream, _) = nextWithSize()
+    (blockId, stream)
+  }
+
+  /** Return the fetched size without reading the stream or opening its deferred codec. */
+  def nextWithSize(): (BlockId, InputStream, Long) = {
     if (!hasNext) {
       // from SparkCoreErrors
       throw new NoSuchElementException()
@@ -1038,7 +1044,7 @@ final class RapidsShuffleBlockFetcherIterator(
         currentResult.address,
         detectCorrupt && streamCompressedOrEncrypted,
         currentResult.isNetworkReqDone,
-        Option(checkedIn), retryCodecOpen))
+        Option(checkedIn), retryCodecOpen), currentResult.buf.size())
   }
 
   /**
