@@ -26,12 +26,14 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
-import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
+import com.nvidia.spark.rapids.fileio.FileIOConfig
+import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import com.nvidia.spark.rapids.shims.GpuFileFormatDataWriterShim
 import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
 import org.apache.hadoop.mapreduce.TaskAttemptContext
 
-import org.apache.spark.TaskOutputFileAlreadyExistException
+import org.apache.spark.{TaskContext, TaskOutputFileAlreadyExistException}
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.sql.catalyst.InternalRow
@@ -219,6 +221,7 @@ abstract class GpuFileFormatDataWriter(
   override def commit(): WriteTaskResult = {
     updateWritersNumber()
     releaseResources()
+    description.closeFileIO()
     val (taskCommitMessage, taskCommitTime) = TimingUtils.timeTakenMs {
       committer.commitTask(taskAttemptContext)
     }
@@ -230,15 +233,43 @@ abstract class GpuFileFormatDataWriter(
   }
 
   override def abort(): Unit = {
+    var firstError: Throwable = null
     try {
       updateWritersNumber()
       releaseResources()
+    } catch {
+      case t: Throwable =>
+        firstError = t
+    }
+    try {
+      description.closeFileIO()
+    } catch {
+      case t: Throwable =>
+        if (firstError == null) {
+          firstError = t
+        } else {
+          firstError.addSuppressed(t)
+        }
     } finally {
-      committer.abortTask(taskAttemptContext)
+      try {
+        committer.abortTask(taskAttemptContext)
+      } catch {
+        case t: Throwable =>
+          if (firstError == null) {
+            firstError = t
+          } else {
+            firstError.addSuppressed(t)
+          }
+      }
+    }
+    if (firstError != null) {
+      throw firstError
     }
   }
 
-  override def close(): Unit = { /* Writers are closed in releaseResources */ }
+  override def close(): Unit = {
+    description.closeFileIO()
+  }
 }
 
 /** GPU data writer for empty partitions */
@@ -1144,6 +1175,7 @@ case class GpuWriterBucketSpec(
 class GpuWriteJobDescription(
     val uuid: String, // prevent collision between different (appending) write jobs
     val serializableHadoopConf: SerializableConfiguration,
+    val broadcastedFileIOConfig: Broadcast[FileIOConfig],
     val outputWriterFactory: ColumnarOutputWriterFactory,
     val allColumns: Seq[Attribute],
     val dataColumns: Seq[Attribute],
@@ -1157,7 +1189,29 @@ class GpuWriteJobDescription(
     val concurrentWriterPartitionFlushSize: Long)
   extends Serializable {
 
-  lazy val fileIO: HadoopFileIO = new HadoopFileIO(serializableHadoopConf.value)
+  @transient private var cachedFileIO: RapidsFileIO = _
+
+  def fileIO: RapidsFileIO = synchronized {
+    if (cachedFileIO == null) {
+      cachedFileIO = broadcastedFileIOConfig.value.load(serializableHadoopConf.value)
+      // Fallback cleanup if writer construction fails before commit()/abort()/close() runs.
+      Option(TaskContext.get()).foreach { tc =>
+        tc.addTaskCompletionListener[Unit](_ => closeFileIO())
+      }
+    }
+    cachedFileIO
+  }
+
+  private[rapids] def closeFileIO(): Unit = {
+    val toClose = synchronized {
+      val io = cachedFileIO
+      cachedFileIO = null
+      io
+    }
+    if (toClose != null) {
+      toClose.close()
+    }
+  }
 
   assert(AttributeSet(allColumns) == AttributeSet(partitionColumns ++ dataColumns),
     s"""

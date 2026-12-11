@@ -16,16 +16,20 @@
 
 package com.nvidia.spark.rapids.parquet
 
+import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
-import java.util.Arrays
+import java.util.{Arrays, Collections}
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{GpuMetric, NoopMetric, NvtxRegistry, PerfIO, RapidsConf}
-import com.nvidia.spark.rapids.Arm.closeOnExcept
+import com.nvidia.spark.rapids.{GpuMetric, HostAlloc, NoopMetric, NvtxRegistry, PerfIOConf, RapidsConf}
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.filecache.FileCache
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
+
+import org.apache.spark.{SparkConf, SparkEnv}
 
 /**
  * Shared helpers for reading and caching Parquet footer bytes.
@@ -36,6 +40,10 @@ import org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
  */
 object ParquetFooterUtils {
   val FooterLengthSize: Int = java.lang.Integer.BYTES
+  private lazy val footerPrefetchBytes: Long = {
+    val conf = Option(SparkEnv.get).map(_.conf).getOrElse(new SparkConf(false))
+    PerfIOConf.S3PERF_SUFFIX_PREFETCH_SIZE.get(conf.getAll.toMap)
+  }
   private val ParquetMagicEncrypted = "PARE".getBytes(StandardCharsets.US_ASCII)
 
   def verifyParquetMagic(filePath: Path, magic: Array[Byte]): Unit = {
@@ -77,9 +85,47 @@ object ParquetFooterUtils {
    */
   def readFooterBufferFromInputFile(
       inputFile: RapidsInputFile,
-      filePath: Path): HostMemoryBuffer = {
+      filePath: Path): HostMemoryBuffer =
+    readFooterBufferFromInputFile(inputFile, filePath, footerPrefetchBytes)
+
+  private[rapids] def readFooterBufferFromInputFile(
+      inputFile: RapidsInputFile,
+      filePath: Path,
+      footerPrefetchSize: Long): HostMemoryBuffer = {
     NvtxRegistry.PARQUET_READ_FOOTER_BYTES {
-      PerfIO.readParquetFooterBuffer(inputFile, filePath, verifyParquetMagic)
+      val fileLen = inputFile.getLength
+      val minLen = MAGIC.length + FooterLengthSize + MAGIC.length
+      if (fileLen < minLen) {
+        throw new RuntimeException(
+          s"$filePath is not a Parquet file (too small length: $fileLen)")
+      }
+      val trailerLen = FooterLengthSize + MAGIC.length
+      val prefetchSize = Math.min(fileLen, Math.max(footerPrefetchSize, trailerLen.toLong))
+      withResource(HostAlloc.alloc(prefetchSize, preferPinned = false)) { tailBuf =>
+        inputFile.readTail(prefetchSize, tailBuf)
+        val view = tailBuf.asByteBuffer(prefetchSize - trailerLen, trailerLen)
+          .order(ByteOrder.LITTLE_ENDIAN)
+        val footerLength = view.getInt()
+        val trailerMagic = new Array[Byte](MAGIC.length)
+        view.get(trailerMagic)
+        verifyParquetMagic(filePath, trailerMagic)
+        val idx = footerIndex(filePath, fileLen, footerLength, FooterLengthSize)
+        val footerWithTrailerLen = fileLen - idx
+        closeOnExcept(
+            HostAlloc.alloc(MAGIC.length + footerWithTrailerLen, preferPinned = false)) { outBuf =>
+          outBuf.asByteBuffer(0, MAGIC.length).put(MAGIC)
+          if (footerWithTrailerLen <= prefetchSize) {
+            outBuf.copyFromHostBuffer(MAGIC.length, tailBuf,
+              prefetchSize - footerWithTrailerLen, footerWithTrailerLen)
+          } else {
+            val missingLen = footerWithTrailerLen - prefetchSize
+            inputFile.readVectored(
+              outBuf, Collections.singletonList(new CopyRange(idx, missingLen, MAGIC.length)))
+            outBuf.copyFromHostBuffer(MAGIC.length + missingLen, tailBuf, 0, prefetchSize)
+          }
+          outBuf
+        }
+      }
     }
   }
 
