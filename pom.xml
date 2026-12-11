@@ -243,8 +243,31 @@
                 <spark.version>${spark340.version}</spark.version>
                 <parquet.hadoop.version>1.12.3</parquet.hadoop.version>
                 <rapids.delta.artifactId1>cudf-spark-delta-24x</rapids.delta.artifactId1>
+                <iceberg.artifact.suffix>${spark34x.iceberg.artifact.suffix}</iceberg.artifact.suffix>
                 <slf4j.version>2.0.6</slf4j.version>
             </properties>
+            <dependencies>
+                <dependency>
+                    <groupId>com.h2database</groupId>
+                    <artifactId>h2</artifactId>
+                    <version>2.1.210</version>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>org.apache.spark</groupId>
+                    <artifactId>spark-hive_${scala.binary.version}</artifactId>
+                    <version>${spark.version}</version>
+                    <type>test-jar</type>
+                    <scope>test</scope>
+                </dependency>
+                <dependency>
+                    <groupId>org.apache.spark</groupId>
+                    <artifactId>spark-tags_${scala.binary.version}</artifactId>
+                    <version>${spark.version}</version>
+                    <type>test-jar</type>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
             <modules>
                 <module>delta-lake/delta-24x</module>
                 <module>iceberg/iceberg-stub</module>
@@ -264,6 +287,7 @@
                 <spark.version>${spark341.version}</spark.version>
                 <parquet.hadoop.version>1.12.3</parquet.hadoop.version>
                 <rapids.delta.artifactId1>cudf-spark-delta-24x</rapids.delta.artifactId1>
+                <iceberg.artifact.suffix>${spark34x.iceberg.artifact.suffix}</iceberg.artifact.suffix>
                 <slf4j.version>2.0.6</slf4j.version>
             </properties>
             <modules>
@@ -285,6 +309,7 @@
                 <spark.version>${spark342.version}</spark.version>
                 <parquet.hadoop.version>1.12.3</parquet.hadoop.version>
                 <rapids.delta.artifactId1>cudf-spark-delta-24x</rapids.delta.artifactId1>
+                <iceberg.artifact.suffix>${spark34x.iceberg.artifact.suffix}</iceberg.artifact.suffix>
                 <slf4j.version>2.0.6</slf4j.version>
             </properties>
             <modules>
@@ -306,6 +331,7 @@
                 <spark.version>${spark343.version}</spark.version>
                 <parquet.hadoop.version>1.12.3</parquet.hadoop.version>
                 <rapids.delta.artifactId1>cudf-spark-delta-24x</rapids.delta.artifactId1>
+                <iceberg.artifact.suffix>${spark34x.iceberg.artifact.suffix}</iceberg.artifact.suffix>
                 <slf4j.version>2.0.6</slf4j.version>
             </properties>
             <modules>
@@ -327,6 +353,7 @@
                 <spark.version>${spark344.version}</spark.version>
                 <parquet.hadoop.version>1.12.3</parquet.hadoop.version>
                 <rapids.delta.artifactId1>cudf-spark-delta-24x</rapids.delta.artifactId1>
+                <iceberg.artifact.suffix>${spark34x.iceberg.artifact.suffix}</iceberg.artifact.suffix>
                 <slf4j.version>2.0.6</slf4j.version>
             </properties>
             <modules>
