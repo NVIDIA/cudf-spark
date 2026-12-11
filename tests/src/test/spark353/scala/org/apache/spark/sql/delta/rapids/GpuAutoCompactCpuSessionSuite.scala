@@ -20,13 +20,27 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.delta.rapids
 
 import com.nvidia.spark.rapids.RapidsConf
+import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.hooks.GpuAutoCompactCpuSession
 
-class GpuAutoCompactCpuSessionSuite extends AnyFunSuite {
-  private lazy val spark = SparkSession.builder().master("local[1]").getOrCreate()
+class GpuAutoCompactCpuSessionSuite extends AnyFunSuite with BeforeAndAfterAll {
+  // Reuse a session that another suite already owns, and stop only a session created here.
+  private var ownsSession = false
+  private lazy val spark = SparkSession.getDefaultSession.getOrElse {
+    ownsSession = true
+    SparkSession.builder().master("local[1]").getOrCreate()
+  }
+
+  override def afterAll(): Unit = {
+    try {
+      if (ownsSession) spark.stop()
+    } finally {
+      super.afterAll()
+    }
+  }
 
   test("body runs on a clone with the plugin disabled and the clone is released") {
     var released: Option[SparkSession] = None
