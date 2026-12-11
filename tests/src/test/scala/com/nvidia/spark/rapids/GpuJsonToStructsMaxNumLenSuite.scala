@@ -44,22 +44,19 @@ class GpuJsonToStructsMaxNumLenSuite extends AnyFunSuite {
    */
   private def checkFallback(schema: MapType, options: Map[String, String],
       expectFallback: Boolean): Unit = {
-    // Fallback is gated on Spark 3.5.0+ (older releases ignore `maxNumLen`). Cancel rather than
-    // fail fallback-expecting checks when premerge runs this suite on Spark 3.3/3.4.
-    if (expectFallback) {
-      assume(VersionUtils.cmpSparkVersion(3, 5, 0) >= 0,
-        "maxNumLen fallback requires Spark 3.5.0+; older Spark ignores the option")
-    }
+    // Fallback is gated on Spark 3.5.0+ (older releases ignore `maxNumLen`), so on Spark 3.3/3.4
+    // non-default `maxNumLen` values must stay on GPU rather than falling back.
+    val shouldFallback = expectFallback && VersionUtils.cmpSparkVersion(3, 5, 0) >= 0
     // Explicit timezone required: `BaseExprMeta.tagSelfForGpu` runs `checkExprForTimezone` before
     // `tagExprForGpu`, and `JsonToStructs` defaults `timeZoneId` to `None`, whose `zoneId` throws.
     val expr = JsonToStructs(schema, options, Literal("{}"), Some("UTC"))
     val meta = GpuOverrides.wrapExpr(expr, new RapidsConf(Map.empty[String, String]), None)
     meta.tagForGpu()
     val reasons = meta.explain(all = true)
-    assert(meta.canThisBeReplaced == !expectFallback,
-      s"expected fallback=$expectFallback but meta says canThisBeReplaced=${meta
+    assert(meta.canThisBeReplaced == !shouldFallback,
+      s"expected fallback=$shouldFallback but meta says canThisBeReplaced=${meta
           .canThisBeReplaced}; reasons: $reasons")
-    if (expectFallback) {
+    if (shouldFallback) {
       // Match the specific fallback sentence, not the key name: `explain` prints the wrapped
       // expression (including its options map) before the reasons, so matching `maxNumLen` would
       // false-match even without this tag.
@@ -92,7 +89,7 @@ class GpuJsonToStructsMaxNumLenSuite extends AnyFunSuite {
   test("maxNumLen option key matching is case-insensitive") {
     checkFallback(mapStringSchema, Map("maxnumlen" -> "2"), expectFallback = true)
     checkFallback(mapStringSchema, Map("MAXNUMLEN" -> "1200"), expectFallback = true)
-    checkFallback(mapStringSchema, Map("maxNumLen" -> "2"), expectFallback = true)
+    checkFallback(mapStringSchema, Map("MaxNumLen" -> "2"), expectFallback = true)
   }
 
   test("explicit default maxNumLen 1000 stays on GPU") {

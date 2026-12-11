@@ -588,10 +588,13 @@ length limit on the GPU. The `from_json` map schemas (`MAP<STRING,STRING>` and
 `MAP<STRING,ARRAY<STRING>>`) enforce only the fixed default cap of 1,000 digits (excluding signs,
 `.`, `e`/`E`, and leading zeros; including exponent digits) for integer and floating-point tokens
 alike: a number past it makes the record a bad record, so the whole row is returned as null, the
-same as Spark with the default `maxNumLen`. On Spark 3.5.0+, an explicit `maxNumLen` other than
-the default runs the `from_json` map path on the CPU because the GPU has no matching option (the
-option key is matched case-insensitively, as Spark does). JSON Scan and the `from_json` struct
-path do not enforce a number-length cap, so a value the CPU rejects there can be read on the GPU.
+same as Spark 3.5.0+ with the default `maxNumLen`. On Spark versions prior to 3.5.0, CPU has no
+number-length cap, so the GPU `from_json` map path still enforces this 1,000-digit cap
+unconditionally and rejects >1,000-digit numbers that CPU accepts. On Spark 3.5.0+, an explicit
+`maxNumLen` other than the default runs the `from_json` map path on the CPU because the GPU has no
+matching option (the option key is matched case-insensitively, as Spark does). JSON Scan and the
+`from_json` struct path do not enforce a number-length cap, so a value the CPU rejects there can be
+read on the GPU.
 
 We, like Spark, cannot support an JSON string that is larger than 2 GiB is size.
 

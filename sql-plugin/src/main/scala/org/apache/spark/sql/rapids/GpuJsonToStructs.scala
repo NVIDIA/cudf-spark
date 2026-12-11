@@ -67,8 +67,9 @@ import org.apache.spark.sql.types._
  *  - float parsing is correctly rounded, but formatting uses Ryu (`ftos_converter`) for plain
  *    short decimals (<= 15 significant digits, scale in `[-22, 22]`) and OpenJDK 11 legacy `dtoa`
  *    outside that zone (which can differ from JDK 19+ Schubfach on rare boundary bit patterns);
- *  - on Spark 3.5.0+, an explicit `maxNumLen` other than the default 1000 falls back to CPU
- *    because the GPU map renderer enforces only the fixed default cap.
+ *  - the fixed 1,000-digit cap matches Spark 3.5.0+ default `maxNumLen`; on Spark 3.5.0+, an
+ *    explicit `maxNumLen` other than 1000 falls back to CPU, whereas on Spark < 3.5.0 CPU has no
+ *    number-length cap so GPU rejects >1,000-digit numbers that CPU accepts.
  */
 case class GpuJsonToStructs(
     schema: DataType,
