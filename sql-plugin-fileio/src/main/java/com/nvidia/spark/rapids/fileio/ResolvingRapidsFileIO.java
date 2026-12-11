@@ -22,7 +22,6 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
-import org.apache.spark.util.SerializableConfiguration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,7 +36,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** Chooses a FileIO when an input or output file is created. */
-public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable {
+public final class ResolvingRapidsFileIO implements RapidsFileIO {
     private static final Logger LOG = LoggerFactory.getLogger(ResolvingRapidsFileIO.class);
     private static final String IMPL_SUFFIX = ".impl";
 
@@ -47,18 +46,17 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
     // Per-scheme implementations and their scoped options, validated during construction.
     private final Map<String, FileIOConfig> routes;
     // The job configuration supplies Hadoop credentials, filesystems, and path qualification.
-    private final SerializableConfiguration hadoopConf;
+    private final Configuration hadoopConf;
     // Paths without a scheme are routed using the job's default filesystem URI.
     private final URI defaultUri;
-    // Thread-safe cache of lazily created clients; rebuilt lazily after deserialization.
-    private transient volatile Map<FileIOConfig, RapidsFileIO> delegates =
-            new ConcurrentHashMap<>();
+    // Thread-safe cache of lazily created clients.
+    private final Map<FileIOConfig, RapidsFileIO> delegates = new ConcurrentHashMap<>();
     // Marked true on close() so concurrent delegate creation releases its delegate instead of
     // leaving it unclosed in the cache.
-    private transient volatile boolean closed;
+    private volatile boolean closed;
 
     ResolvingRapidsFileIO(Map<String, String> options, Configuration conf) {
-        this.hadoopConf = new SerializableConfiguration(conf);
+        this.hadoopConf = conf;
         this.defaultUri = FileSystem.getDefaultUri(conf);
         this.defaultFileIO = new FileIOConfig(FileIOConfig.HADOOP_IMPL, FileIOConfig.IMPL_KEY,
                 new HashMap<>()).load(conf);
@@ -168,20 +166,6 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
         return null;
     }
 
-    private Map<FileIOConfig, RapidsFileIO> delegates() {
-        Map<FileIOConfig, RapidsFileIO> map = delegates;
-        if (map == null) {
-            synchronized (this) {
-                map = delegates;
-                if (map == null) {
-                    map = new ConcurrentHashMap<>();
-                    delegates = map;
-                }
-            }
-        }
-        return map;
-    }
-
     private FileIOConfig routeFor(Path path) {
         String scheme = path.toUri().getScheme();
         if (scheme == null) {
@@ -207,12 +191,11 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
         if (route == null) {
             return defaultFileIO;
         }
-        Map<FileIOConfig, RapidsFileIO> map = delegates();
-        RapidsFileIO io = map.computeIfAbsent(route, config -> config.load(hadoopConf.value()));
+        RapidsFileIO io = delegates.computeIfAbsent(route, config -> config.load(hadoopConf));
         if (closed) {
-            if (map.remove(route, io) && io instanceof AutoCloseable) {
+            if (delegates.remove(route, io)) {
                 try {
-                    ((AutoCloseable) io).close();
+                    io.close();
                 } catch (Exception e) {
                     LOG.warn("Failed to close delegate created during ResolvingRapidsFileIO "
                             + "shutdown", e);
@@ -230,7 +213,7 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
         if (path.isAbsolute()) {
             return path.makeQualified(defaultUri, path);
         }
-        return FileSystem.get(hadoopConf.value()).makeQualified(path);
+        return FileSystem.get(hadoopConf).makeQualified(path);
     }
 
     @Override
@@ -276,12 +259,9 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
     public void close() throws Exception {
         closed = true;
         Exception firstError = null;
-        Map<FileIOConfig, RapidsFileIO> map = delegates;
-        if (map != null) {
-            List<FileIOConfig> keys = new ArrayList<>(map.keySet());
-            for (FileIOConfig key : keys) {
-                firstError = closeCollectingErrors(map.remove(key), firstError);
-            }
+        List<FileIOConfig> keys = new ArrayList<>(delegates.keySet());
+        for (FileIOConfig key : keys) {
+            firstError = closeCollectingErrors(delegates.remove(key), firstError);
         }
         firstError = closeCollectingErrors(defaultFileIO, firstError);
         if (firstError != null) {
@@ -290,9 +270,9 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO, AutoCloseable 
     }
 
     private static Exception closeCollectingErrors(RapidsFileIO io, Exception firstError) {
-        if (io instanceof AutoCloseable) {
+        if (io != null) {
             try {
-                ((AutoCloseable) io).close();
+                io.close();
             } catch (Exception e) {
                 if (firstError == null) {
                     return e;

@@ -45,7 +45,7 @@ import org.apache.spark.serializer.KryoSerializer
 import org.apache.spark.sql.internal.SQLConf
 
 /** Records which locations Spark opened and can serve a remote URI from a local test file. */
-class RecordingFileIO(val options: JMap[String, String]) extends RapidsFileIO with AutoCloseable {
+class RecordingFileIO(val options: JMap[String, String]) extends RapidsFileIO {
   @transient private lazy val local = new HadoopFileIO(new Configuration())
 
   private def record(operation: String, value: String): Unit = {
@@ -282,7 +282,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     }
   }
 
-  test("each resolver retains its own Hadoop fallback configuration after shipping") {
+  test("each resolver retains its own Hadoop fallback configuration") {
     withTempPath { root =>
       Files.createDirectories(root.toPath)
       val hadoop = new Configuration(false)
@@ -296,30 +296,21 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       val file = new File(root, "fallback").getAbsolutePath
       withResource(readable.newOutputFile(file).create())(_.write(42))
 
-      for (io <- Seq(readable, SerializationUtils.clone(readable))) {
-        withResource(io.newInputFile(file).open())(in => assert(in.read() == 42))
-      }
-      for (io <- Seq(metadataOnly, SerializationUtils.clone(metadataOnly))) {
-        intercept[AssertionError] { withResource(io.newInputFile(file).open())(_.read()) }
-      }
+      withResource(readable.newInputFile(file).open())(in => assert(in.read() == 42))
+      intercept[AssertionError] { withResource(metadataOnly.newInputFile(file).open())(_.read()) }
     }
   }
 
-  test("the resolver snapshots options and restores delegates after shipping") {
+  test("the resolver snapshots options and reuses delegates per scheme") {
     val options = new java.util.HashMap[String, String]()
     options.put("s3.impl", recording)
     options.put("s3.option", "  original  ")
     val resolver = new ResolvingRapidsFileIO(options, new Configuration())
-    val path = new Path("s3://bucket/object")
-    val first = resolver.delegateFor(path)
     options.put("s3.option", "changed")
-    for (shipped <- Seq(SerializationUtils.clone(resolver), shipWithKryo(resolver))) {
-      val restored = shipped.delegateFor(path).asInstanceOf[RecordingFileIO]
-      assert(restored ne first)
-      assert(shipped.delegateFor(new Path("s3://other/key")) eq restored)
-      assert(restored.options.asScala.toMap == Map("option" -> "  original  "))
-      assert(shipped.delegateFor(new Path("file:///fallback")).isInstanceOf[HadoopFileIO])
-    }
+    val first = resolver.delegateFor(new Path("s3://bucket/object")).asInstanceOf[RecordingFileIO]
+    assert(resolver.delegateFor(new Path("s3://other/key")) eq first)
+    assert(first.options.asScala.toMap == Map("option" -> "  original  "))
+    assert(resolver.delegateFor(new Path("file:///fallback")).isInstanceOf[HadoopFileIO])
   }
 
   test("invalid explicit implementations identify the setting that selected them") {
@@ -670,7 +661,7 @@ object BlockingCloseableFileIO {
 }
 
 class BlockingCloseableFileIO(options: JMap[String, String])
-    extends RecordingFileIO(options) with AutoCloseable {
+    extends RecordingFileIO(options) {
   BlockingCloseableFileIO.entered.countDown()
   assert(BlockingCloseableFileIO.release.await(10, TimeUnit.SECONDS))
 

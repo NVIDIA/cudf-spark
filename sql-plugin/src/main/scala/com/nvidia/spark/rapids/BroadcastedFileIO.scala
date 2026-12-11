@@ -44,12 +44,8 @@ object BroadcastedFileIO {
   }
 
   def registerForTaskCleanup(io: RapidsFileIO): RapidsFileIO = {
-    io match {
-      case closeable: AutoCloseable =>
-        Option(TaskContext.get()).foreach { tc =>
-          tc.addTaskCompletionListener[Unit](_ => closeable.close())
-        }
-      case _ =>
+    Option(TaskContext.get()).foreach { tc =>
+      tc.addTaskCompletionListener[Unit](_ => io.close())
     }
     io
   }
