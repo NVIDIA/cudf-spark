@@ -770,6 +770,18 @@ will only be GPU-accelerated if the time zone used by the JVM is UTC.
 
 ### Window Functions
 
+With ANSI mode enabled, `SUM` of `BIGINT` values currently falls back to CPU for `ROWS` frames
+with finite lower and upper bounds that can contain more than one row. Spark checks
+each addition in frame order, so an intermediate `BIGINT` overflow must raise an error
+even if later values bring the final sum back into range. Single-row frames and
+non-ANSI sums remain eligible for GPU execution. Other non-running frames that stay on GPU
+(such as half-unbounded `ROWS` with positive upper or finite lower bounds, full-unbounded
+frames, and bounded `RANGE` frames) do not yet preserve this intermediate overflow check
+(tracked in cudf-spark issue #17072).
+This fallback also applies when an optimizer projects small Decimal values into `BIGINT`
+attributes before a bounded `ROWS` window, while an inline `SUM(UnscaledValue(...))` for
+Decimal precision at most 8 remains GPU eligible.
+
 Because of ordering differences between the CPU and the GPU window functions especially row based
 window functions like `row_number`, `lead`, and `lag` can produce different results if the ordering
 includes both `-0.0` and `0.0`, or if the ordering is ambiguous. Spark can produce different results
