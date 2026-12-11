@@ -106,6 +106,8 @@ object GpuDeviceManager extends Logging {
 
   @volatile private var poolSizeLimit = 0L
 
+  private[rapids] def getPoolSizeLimit: Long = poolSizeLimit
+
   // Never split below 100 MiB (but this is really just for testing)
   def getSplitUntilSize: Long = {
     val conf = new RapidsConf(SQLConf.get)

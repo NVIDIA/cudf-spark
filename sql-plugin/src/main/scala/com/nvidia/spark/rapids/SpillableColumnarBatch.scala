@@ -387,7 +387,9 @@ object SpillableColumnarBatch {
       ct: ContiguousTable,
       sparkTypes: Array[DataType],
       priority: Long): SpillableColumnarBatch = {
-    Cuda.DEFAULT_STREAM.sync()
+    closeOnExcept(ct) { _ =>
+      Cuda.DEFAULT_STREAM.sync()
+    }
     new SpillableColumnarBatchFromBufferImpl(
       SpillableColumnarBatchFromBufferHandle(ct, sparkTypes),
       ct.getRowCount.toInt,

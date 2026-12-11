@@ -231,6 +231,26 @@ object GpuParquetFileFormat {
     }
   }
 
+  // Workaround for https://github.com/NVIDIA/cudf/issues/25680: nvCOMP GZIP batched compression
+  // allocates a single scratch buffer scaling to ~15-19x input table size across all row groups
+  // in a write call. Pre-slicing GZIP batches to poolSize / 64 (floored at 64 MiB) keeps peak
+  // device memory around ~30% of the RMM pool on 16 GiB GPUs while leaving 80 GiB GPUs unsplit.
+  private[rapids] val GZIP_PRE_SPLIT_POOL_DIVISOR = 64L
+  private[rapids] val GZIP_PRE_SPLIT_MIN_BYTES = 64L * 1024L * 1024L
+
+  def maxWriteBatchBytes(compressionType: CompressionType): Option[Long] =
+    maxWriteBatchBytesForPool(compressionType, GpuDeviceManager.getPoolSizeLimit)
+
+  def maxWriteBatchBytesForPool(
+      compressionType: CompressionType,
+      poolSize: Long): Option[Long] = {
+    if (compressionType == CompressionType.GZIP && poolSize > 0) {
+      Some(math.max(poolSize / GZIP_PRE_SPLIT_POOL_DIVISOR, GZIP_PRE_SPLIT_MIN_BYTES))
+    } else {
+      None
+    }
+  }
+
   def parseCompressionType(compressionType: String): Option[CompressionType] = {
     compressionType match {
       case "NONE" | "UNCOMPRESSED" => Some(CompressionType.NONE)
@@ -475,6 +495,9 @@ class GpuParquetWriter(
   // sink. With the JNI sink, GPU allocation failures can occur only during that first phase;
   // host allocation failures can also occur after the writer state has advanced.
   override protected def canRetryGpuOomFromNativeWrite: Boolean = true
+
+  override protected def maxWriteBatchBytes: Option[Long] =
+    GpuParquetFileFormat.maxWriteBatchBytes(compressionType)
 
   override def throwIfRebaseNeededInExceptionMode(batch: ColumnarBatch): Unit = {
     val cols = GpuColumnVector.extractBases(batch)
