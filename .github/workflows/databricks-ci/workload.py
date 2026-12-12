@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 DB = HERE.parents[2] / "jenkins/databricks"
 sys.path.insert(0, str(DB))  # Trusted checkout, also with python -I.
 from https_transport_v2 import WORKSPACE_URL, command_context, run_driver, workspace_api
-from workload_v2 import SUBMODULES, TEST_TYPES, gitlinks, validate_source
+from workload_v2 import SUBMODULES, TEST_MODES, TEST_TYPES, gitlinks, validate_source
 
 CLEAN_ENV = {"PATH": os.defpath, "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1",
              "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
@@ -86,7 +86,7 @@ def attempt_env(profile, runtime, spark, part, reduced, directory):
     test_type = os.environ.get("TEST_TYPE")
     if test_type not in TEST_TYPES:
         raise ValueError("Missing or unsupported Databricks TEST_TYPE")
-    if (not re.fullmatch(SPARK_VERSION, spark) or part not in ("CI_PART1", "CI_PART2")
+    if (not re.fullmatch(SPARK_VERSION, spark) or part not in TEST_MODES
             or type(reduced) is not bool):
         raise ValueError("Invalid Databricks test selection")
     cfg = profile_config(profile)
@@ -135,7 +135,7 @@ def run_workload(phase, env, cluster_id, directory, source):
     validate_source(source)
     if cluster_id != env["DATABRICKS_CLUSTER_ID"] or phase not in ("build", "test"):
         raise ValueError("Unexpected workload cluster or phase")
-    options = re.fullmatch(r"TEST_MODE=(CI_PART[12]),REDUCED_IT=(true|false)", env["EXTRA_ENVS"])
+    options = re.fullmatch(r"TEST_MODE=(CI_PART[12]|DELTA_LAKE_ONLY),REDUCED_IT=(true|false)", env["EXTRA_ENVS"])
     spark = env["BASE_SPARK_VERSION"]
     if not options or not re.fullmatch(SPARK_VERSION, spark):
         raise ValueError("Invalid remote workload selection")

@@ -10,20 +10,71 @@
     ".github/workflows/gpu-ci-worker.yml",
     ".github/workflows/gpu-ci/",
     ".github/gpu-ci-suites.json",
+    "build/shimpler_source_graph.py",
+    "build/shimpler_source_resolver.py",
+    "build/shimpler_source_selectors.py",
+    "build/shimpler_source_targets.py",
     "jenkins/databricks/"
   ],
   "cluster": {
     "exclusive_files": [
       "jenkins/databricks/build.sh",
-      "jenkins/databricks/test.sh",
-      "jenkins/databricks/premerge-part2-modules.txt",
+      "jenkins/databricks/cluster_fallback.py",
+      "jenkins/databricks/clusterutils.py",
+      "jenkins/databricks/common_vars.sh",
+      "jenkins/databricks/create.py",
+      "jenkins/databricks/cudf_udf_test.sh",
+      "jenkins/databricks/deploy.sh",
+      "jenkins/databricks/fallback-config.py",
+      "jenkins/databricks/fallback.groovy",
       "jenkins/databricks/https_transport_v2.py",
+      "jenkins/databricks/init_cuda11_runtime.sh",
+      "jenkins/databricks/init_cudf_udf.sh",
+      "jenkins/databricks/maven-settings.xml",
+      "jenkins/databricks/params.py",
+      "jenkins/databricks/premerge-part2-modules.txt",
+      "jenkins/databricks/run-build.py",
+      "jenkins/databricks/run-test-command.sh",
+      "jenkins/databricks/run-tests.py",
+      "jenkins/databricks/run_it.sh",
+      "jenkins/databricks/setup.sh",
+      "jenkins/databricks/shutdown.py",
+      "jenkins/databricks/spark_readiness.sh",
+      "jenkins/databricks/test.sh",
       "jenkins/databricks/workload_v2.py"
     ],
     "include_regex": [
       "sql-plugin/src/main/.*[0-9x-]db[0-9]*/",
       "(^|/)delta-lake/",
+      "(^|/)delta_(?:lake[^/]*|variant_shredding|zorder)_test\\.py$",
       "databricks"
-    ]
+    ],
+    "exclude_regex": [
+      "^jenkins/databricks/tests/",
+      "^\\.github/workflows/databricks-ci/test_.*\\.py$"
+    ],
+    "delta_only": {
+      "dir_regex": [
+        "^(?:scala2\\.13/)?delta-lake/"
+      ],
+      "marked_test_regex": [
+        "^integration_tests/src/main/python/delta_(?:lake[^/]*|variant_shredding|zorder)_test\\.py$"
+      ],
+      "exclude_files": [
+        "integration_tests/src/main/python/delta_lake_utils_test.py"
+      ],
+      "required_markers": [
+        "delta_lake",
+        "pytest.mark.delta_lake"
+      ]
+    },
+    "single_runtime": {
+      "shim_regex": [
+        "^sql-plugin/src/main/spark([0-9]+db[0-9]*)/.*\\.(?:scala|java)$"
+      ],
+      "delta_module_regex": [
+        "^(?:scala2\\.13/)?delta-lake/delta-spark([0-9]+db[0-9]*)/"
+      ]
+    }
   }
 }

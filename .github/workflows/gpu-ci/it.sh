@@ -61,7 +61,7 @@ run_phase() {
 unset TEST TESTS TEST_TAGS RUN_DIR
 launcher=./integration_tests/run_pyspark_from_build.sh
 if [[ -n ${TARGETS_JSON+x} ]]; then
-  # Do not sample explicit node IDs. A runtime-specific skip falls back to this shard.
+  # Do not sample explicit targets. A runtime-specific skip falls back to this shard.
   needs_full_shard=false
   run_phase targeted env REDUCED_IT=false RANDOM_SELECT='' TESTS="$files" TEST_TAGS='' "$launcher"
   if [[ $needs_full_shard == false ]]; then exit 0; fi

@@ -25,6 +25,7 @@ from standalone import active_run
 DB = HERE.parents[2] / "jenkins/databricks"
 sys.path.insert(0, str(DB))
 import https_transport_v2 as https
+from workload_v2 import TEST_MODES
 
 PROVIDERS = tuple(CLOUD)
 REPO = "NVIDIA/cudf-spark"
@@ -284,6 +285,8 @@ def run_row(args, adapter):
     """Run one selected cell, or clean it up and report whether a known allocation was removed."""
     require_native_workflow()
     runtime_label(args.runtime)
+    if args.mode not in TEST_MODES:
+        raise Failure(f"Unsupported Databricks test mode: {args.mode}")
     root = args.state_dir.absolute()
     if root.is_symlink() or root.parent.resolve() != Path(os.environ["RUNNER_TEMP"]).resolve():
         raise Failure("State directory must be a direct child of RUNNER_TEMP")
@@ -388,7 +391,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("run", "cleanup"))
     parser.add_argument("--runtime", required=True, type=runtime_label)
-    parser.add_argument("--mode", required=True, choices=("CI_PART1", "CI_PART2"))
+    parser.add_argument("--mode", required=True, choices=TEST_MODES)
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--merge-sha")

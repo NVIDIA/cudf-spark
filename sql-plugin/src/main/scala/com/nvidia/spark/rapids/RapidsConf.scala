@@ -997,6 +997,15 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   lazy val validateIcebergDeletionVectorCrc: Boolean =
     get(VALIDATE_ICEBERG_DELETION_VECTOR_CRC)
 
+  lazy val icebergDictionaryHeaderReadBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_HEADER_READ_BYTES).toInt
+
+  lazy val icebergDictionaryMaxInitialReadBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_MAX_INITIAL_READ_BYTES).toInt
+
+  lazy val icebergDictionaryMaxPageBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_MAX_PAGE_BYTES).toInt
+
   lazy val isIcebergWriteEnabled: Boolean = get(ENABLE_ICEBERG_WRITE)
 
   lazy val isHiveDelimitedTextEnabled: Boolean = get(ENABLE_HIVE_TEXT)

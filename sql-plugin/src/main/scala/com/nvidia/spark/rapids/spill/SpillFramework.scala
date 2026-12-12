@@ -212,12 +212,11 @@ trait SpillableHandle extends StoreHandle with Logging {
 
   /**
    * Method used to determine whether a handle tracks an object that could be spilled.
-   * This is just a primary filtering mechanism, because there is a case where a handle
-   * will appear spillable according to this check, but then a thread will not be able to
-   * spill upon an attempt, because another thread has already started spilling the handle.
-   * However, this is not expected to cause an issue, as it only would come up with multiple
-   * threads trying to spill with overlapping spill plans. It would not, for instance,
-   * produce any false negatives.
+   * A spill plan selects handles with this check and counts their `approxSizeInBytes`
+   * toward the amount it needs. A handle that passes this check but then returns 0 from
+   * `spill` leaves the plan short of what it counted. That can still happen when another
+   * thread claims the handle between this check and `spill`. Device handles that another
+   * thread is already spilling fail this check; see `DeviceSpillableHandle.spillable`.
    *
    * @note At the level of `SpillableHandle`, the only requirement of spillability
    *       is that the size of the handle is > 0. `approxSizeInBytes` is known at
@@ -328,8 +327,14 @@ trait DeviceStoreHandle extends SpillableHandle {
 trait DeviceSpillableHandle[T <: AutoCloseable] extends DeviceStoreHandle {
   private[spill] var dev: Option[T]
 
+  /**
+   * A device handle is not spillable while `spilling` is set. A device spill, successful or
+   * failed, keeps `spilling` set and the device data until `releaseSpilled`, which runs only
+   * after the spilling thread's post-spill synchronize. Without this check a spill plan would
+   * count those bytes again and could stop before it reaches handles that can still spill.
+   */
   private[spill] override def spillable: Boolean = synchronized {
-    super.spillable && dev.isDefined
+    super.spillable && dev.isDefined && !spilling
   }
 
   protected def releaseDeviceResource(): Unit = {
@@ -1770,8 +1775,9 @@ trait SpillableStore[T <: SpillableHandle]
    *
    * We will build up this SpillPlan by adding spillables: handles
    * that are marked spillable given the `spillable` method returning true.
-   * The spill store will call `trySpill`, which moves handles from the
-   * `spillableHandles` array to the `spilledHandles` array.
+   * The spill store will call `trySpill`, which tries each handle added since
+   * the last call once and moves the ones it spills to the `spilledHandles` array.
+   * The store can then add more handles to the same plan and call `trySpill` again.
    *
    * At any point in time, a spill framework can call `getSpilled`
    * to obtain the list of spilled handles. The device store does this
@@ -1780,16 +1786,22 @@ trait SpillableStore[T <: SpillableHandle]
   class SpillPlan {
     private val spillableHandles = new util.ArrayList[T]()
     private val spilledHandles = new util.ArrayList[T]()
+    private var lastTryHadZeroSpill = false
 
     def add(spillable: T): Unit = {
       spillableHandles.add(spillable)
     }
 
+    /**
+     * Whether a handle tried by the last `trySpill` returned 0, so that the plan may have
+     * come up short while other handles can still be spilled.
+     */
+    private[spill] def hadZeroSpill: Boolean = lastTryHadZeroSpill
+
     def trySpill(): Long = {
       var amountSpilled = 0L
-      val it = spillableHandles.iterator()
-      while (it.hasNext) {
-        val handle = it.next()
+      lastTryHadZeroSpill = false
+      spillableHandles.forEach { handle =>
         val spilled = try handle.spill() catch {
           case t: Throwable =>
             // postSpill calls releaseSpilled for a failed spill that awaits the synchronize
@@ -1807,9 +1819,10 @@ trait SpillableStore[T <: SpillableHandle]
           // - this thread lost the race and the handle was closed
           // - another thread spilled it
           // - the handle isn't spillable anymore, due to ref count.
-          it.remove()
+          lastTryHadZeroSpill = true
         }
       }
+      spillableHandles.clear()
       amountSpilled
     }
 
@@ -1818,12 +1831,21 @@ trait SpillableStore[T <: SpillableHandle]
     }
   }
 
-  private def makeSpillPlan(spillNeeded: Long): SpillPlan = {
-    val plan = new SpillPlan()
+  /** A snapshot of the tracked handles that iterates in spill priority order. */
+  private[spill] def handlesInSpillOrder(): util.Iterator[T] = synchronized {
+    handles.priorityIterator()
+  }
+
+  /**
+   * Adds spillable handles from `allHandles`, a snapshot from `handlesInSpillOrder`, to `plan`
+   * until their sizes cover `spillNeeded`. The next call with the same snapshot continues from
+   * where this one stopped.
+   */
+  private[spill] def addToSpillPlan(
+      plan: SpillPlan,
+      allHandles: util.Iterator[T],
+      spillNeeded: Long): Unit = {
     var amountToSpill = 0L
-    val allHandles = synchronized {
-      handles.priorityIterator()
-    }
     // two threads could be here trying to spill and creating a list of spillables
     while (allHandles.hasNext && amountToSpill < spillNeeded) {
       val handle = allHandles.next()
@@ -1832,7 +1854,6 @@ trait SpillableStore[T <: SpillableHandle]
         plan.add(handle)
       }
     }
-    plan
   }
 
   protected def postSpill(plan: SpillPlan): Unit = { /* Optional post-spill hook */ }
@@ -1848,9 +1869,21 @@ trait SpillableStore[T <: SpillableHandle]
         // add more overhead for only a handful of places in the code.
         com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
         try {
-          val plan = makeSpillPlan(spillNeeded)
+          val plan = new SpillPlan()
           val amountSpilled = try {
-            plan.trySpill()
+            // A selected handle can spill 0 bytes, e.g. when another thread spilled it first.
+            // Plan again for the rest, continuing the same walk over one snapshot, rather than
+            // report a short amount, or 0, while other handles can still be spilled. The walk
+            // visits each handle at most once, so the loop ends and costs at most one full walk.
+            val allHandles = handlesInSpillOrder()
+            var spilled = 0L
+            var planAgain = true
+            while (planAgain) {
+              addToSpillPlan(plan, allHandles, spillNeeded - spilled)
+              spilled += plan.trySpill()
+              planAgain = spilled < spillNeeded && plan.hadZeroSpill
+            }
+            spilled
           } catch {
             case t: Throwable =>
               try postSpill(plan) catch {

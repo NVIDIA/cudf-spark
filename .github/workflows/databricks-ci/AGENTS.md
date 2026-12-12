@@ -1,10 +1,28 @@
 # Maintaining Databricks CI
 
 - [paths.json](paths.json) separates CPU helper-test triggers from cluster
-  selection. Both GPU selectors ignore the same [non-workload paths](../gpu-ci/impact-rules.json).
-  Reserve `cluster.exclusive_files` for DB-only scripts: editing one
-  selects Databricks without requiring standalone tests. Keep workspace tokens
-  on the runner, out of build and test commands sent to the cluster.
+  selection and narrowing rules (`cluster.include_regex`, `cluster.exclude_regex`,
+  `cluster.exclusive_files`, `cluster.delta_only`, `cluster.single_runtime`). Edit
+  [paths.json](paths.json) rather than [select-impact.py](select-impact.py) to adjust
+  narrowing paths, exclusions, or markers. `cluster.exclude_regex` suppresses cluster runs
+  for offline helper tests (`jenkins/databricks/tests/`, `.github/workflows/databricks-ci/test_*.py`)
+  only when present on both controller and base (intersected like `ignore_paths`, never overriding
+  `exclusive_files`). Both GPU selectors ignore the same
+  [non-workload paths](../gpu-ci/impact-rules.json) and share Git/shimpler helpers in
+  [impact_common.py](../gpu-ci/impact_common.py). Reserve
+  `cluster.exclusive_files` for DB-only scripts under `jenkins/databricks/`:
+  editing one selects Databricks without requiring standalone tests.
+  [select-impact.py](select-impact.py) reads `delta_only` and `single_runtime`
+  from `base:paths.json` (failing closed to full `CI_PART1`/`CI_PART2` and all
+  DBRs when absent on an older target branch), narrows to `DELTA_LAKE_ONLY`
+  (`db-<runtime>-delta`) only when all non-ignored paths match `delta_only` and
+  every test function/method in matched test files is AST-verified on both base
+  and merge with a marker in `required_markers`, and narrows `runtimes` only
+  when every non-ignored path matches `single_runtime` and is verified
+  single-DBR on both base and merge via `shimpler` (`carryForward=none`) or an
+  exclusive `delta-spark<shim>` module. `[databricks]` forces full
+  `CI_PART1`/`CI_PART2` across all DBRs. Keep workspace tokens on the runner,
+  out of build and test commands sent to the cluster.
 - [runtimes.py](runtimes.py) reads the Scala 2.13 release profiles and the
   corresponding `DatabricksShimVersion` declarations. Use that result for
   scheduling and reporting. For a new shim, also verify the driver

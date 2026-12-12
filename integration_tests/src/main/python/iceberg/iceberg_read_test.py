@@ -1373,6 +1373,17 @@ def _find_gpu_batch_scan_metric(frame, metric_name):
     raise AssertionError('GpuBatchScanExec was not executed')
 
 
+def _has_gpu_batch_scan_metric(frame, metric_name):
+    nodes = [frame._jdf.queryExecution().executedPlan()]
+    while nodes:
+        node = nodes.pop()
+        if node.getClass().getSimpleName() == 'GpuBatchScanExec':
+            return node.metrics().get(metric_name).isDefined()
+        children = node.children()
+        nodes.extend(children.apply(i) for i in range(children.size()))
+    raise AssertionError('GpuBatchScanExec was not executed')
+
+
 @iceberg
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
 @ignore_order(local=True)
@@ -1422,3 +1433,153 @@ def test_iceberg_parquet_bloom_filter_read(spark_tmp_table_factory, reader_type)
             assert scan_rows == 0
             assert scan_batches == 0
 
+
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@pytest.mark.parametrize('predicate,expect_rows', [
+    ("c1 = '2'", True),
+    ("c1 = '1.5'", False),
+    ("c0 = 1 AND c1 = '1.5'", False),
+])
+@ignore_order(local=True)
+def test_iceberg_parquet_dictionary_filter_read(
+        spark_tmp_table_factory, reader_type, predicate, expect_rows):
+    table_name = get_full_table_name(spark_tmp_table_factory)
+
+    def setup(spark):
+        props = _build_tblprops({})
+        props_sql = ', '.join(f"'{key}' = '{value}'" for key, value in props.items())
+        spark.sql(
+            f'CREATE TABLE {table_name} USING ICEBERG TBLPROPERTIES ({props_sql}) AS '
+            'SELECT CAST(id % 4 AS INT) AS c0, CAST(id % 4 AS STRING) AS c1 '
+            'FROM range(0, 1000, 1, 2)')
+
+    with_cpu_session(setup)
+
+    conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.rapids.sql.metrics.level': 'DEBUG',
+            'spark.sql.adaptive.enabled': 'false'}
+
+    gpu_frames = []
+
+    def read(spark):
+        df = spark.sql(f'SELECT c0, c1 FROM {table_name} WHERE {predicate}')
+        if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+            gpu_frames.append(df)
+        return df
+
+    assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+    assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictLoadTime') > 0
+    assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictFilterTime') > 0
+    scan_rows = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputRows')
+    scan_batches = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputBatches')
+    if expect_rows:
+        assert scan_rows > 0
+    else:
+        assert scan_rows == 0
+        assert scan_batches == 0
+
+
+def _create_large_dictionary_table(spark_tmp_table_factory):
+    # An uncompressed dictionary of 500 distinct 16-byte strings is about 10 KiB per file.
+    table_name = get_full_table_name(spark_tmp_table_factory)
+
+    def setup(spark):
+        props = _build_tblprops({'write.parquet.compression-codec': 'uncompressed'})
+        props_sql = ', '.join(f"'{key}' = '{value}'" for key, value in props.items())
+        spark.sql(
+            f'CREATE TABLE {table_name} USING ICEBERG TBLPROPERTIES ({props_sql}) AS '
+            "SELECT CAST(id AS INT) AS c0, "
+            "CONCAT('value-', LPAD(CAST(id % 500 AS STRING), 10, '0')) AS c1 "
+            'FROM range(0, 2000, 1, 2)')
+
+    with_cpu_session(setup)
+    return table_name
+
+
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@pytest.mark.parametrize('predicate,expect_rows', [
+    ("c1 = 'value-0000000042'", True),
+    ("c1 = 'value-0000000042.5'", False),
+])
+@ignore_order(local=True)
+def test_iceberg_parquet_dictionary_filter_header_first_read(
+        spark_tmp_table_factory, reader_type, predicate, expect_rows):
+    # An uncompressed dictionary larger than the minimum header read forces the header-first
+    # path and the continuation read for the remaining dictionary body.
+    table_name = _create_large_dictionary_table(spark_tmp_table_factory)
+    conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.rapids.sql.metrics.level': 'DEBUG',
+            'spark.sql.adaptive.enabled': 'false',
+            'spark.cudf.sql.format.iceberg.read.dictionary.headerReadBytes': '1024',
+            'spark.cudf.sql.format.iceberg.read.dictionary.maxInitialReadBytes': '0'}
+
+    gpu_frames = []
+
+    def read(spark):
+        df = spark.sql(f'SELECT c0, c1 FROM {table_name} WHERE {predicate}')
+        if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+            gpu_frames.append(df)
+        return df
+
+    assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+    assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictLoadTime') > 0
+    scan_rows = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputRows')
+    scan_batches = _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputBatches')
+    if expect_rows:
+        assert scan_rows > 0
+    else:
+        assert scan_rows == 0
+        assert scan_batches == 0
+
+
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@ignore_order(local=True)
+def test_iceberg_parquet_dictionary_filter_skips_oversized_pages(
+        spark_tmp_table_factory, reader_type):
+    # A dictionary page above maxPageBytes is not loaded, so its row group is kept even though
+    # the predicate value is absent from the dictionary.
+    table_name = _create_large_dictionary_table(spark_tmp_table_factory)
+    conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.rapids.sql.metrics.level': 'DEBUG',
+            'spark.sql.adaptive.enabled': 'false',
+            'spark.cudf.sql.format.iceberg.read.dictionary.maxPageBytes': '1024'}
+
+    gpu_frames = []
+
+    def read(spark):
+        df = spark.sql(f"SELECT c0, c1 FROM {table_name} WHERE c1 = 'value-0000000042.5'")
+        if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+            gpu_frames.append(df)
+        return df
+
+    assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+    assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictLoadTime') > 0
+    assert _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputRows') > 0
+
+
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@ignore_order(local=True)
+def test_iceberg_parquet_dictionary_filter_moderate_metrics(
+        spark_tmp_table_factory, reader_type):
+    # icebergDictFilterTime is published at MODERATE level while icebergDictLoadTime is not.
+    table_name = _create_large_dictionary_table(spark_tmp_table_factory)
+    conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.rapids.sql.metrics.level': 'MODERATE',
+            'spark.sql.adaptive.enabled': 'false'}
+
+    gpu_frames = []
+
+    def read(spark):
+        df = spark.sql(f"SELECT c0, c1 FROM {table_name} WHERE c1 = 'value-0000000042.5'")
+        if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+            gpu_frames.append(df)
+        return df
+
+    assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+    assert _find_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictFilterTime') > 0
+    assert not _has_gpu_batch_scan_metric(gpu_frames[0], 'icebergDictLoadTime')
+    assert _find_gpu_batch_scan_metric(gpu_frames[0], 'numOutputRows') == 0

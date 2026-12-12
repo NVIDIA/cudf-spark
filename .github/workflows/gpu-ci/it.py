@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 
 
 TEST_ROOT = Path("integration_tests/src/main/python")
+TARGET_RE = re.compile(r"(?:[a-z0-9_]+/)*[a-z0-9_]+_test\.py(?:::test_[a-zA-Z0-9_]+)?")
 
 
 @lru_cache(maxsize=1)
@@ -33,16 +34,16 @@ def shard_for(filename, root=Path(".")):
 
 
 def targets(shard):
-    """Return this shard's validated pytest node IDs, or an empty list for a full-shard run."""
+    """Return this shard's validated pytest targets (files or node IDs), or [] for a full-shard run."""
     if "TARGETS_JSON" not in os.environ:
         return []
     nodes = json.loads(os.environ["TARGETS_JSON"])
     if not isinstance(nodes, list) or not nodes:
-        raise ValueError("A targeted run requires a nonempty list of pytest node IDs")
+        raise ValueError("A targeted run requires a nonempty list of pytest targets")
     for node in nodes:
-        if not isinstance(node, str) or not re.fullmatch(r"[a-z0-9_]+_test\.py::test_[a-zA-Z0-9_]+", node):
-            raise ValueError("Invalid targeted pytest node ID")
-        filename = node.split("::")[0]
+        if not isinstance(node, str) or not TARGET_RE.fullmatch(node):
+            raise ValueError("Invalid targeted pytest target")
+        filename = node.split("::", 1)[0]
         if not (TEST_ROOT / filename).is_file() or shard_for(filename) != shard:
             raise ValueError(f"Unknown or wrong-shard target: {node}")
     if len(set(nodes)) != len(nodes):
@@ -50,8 +51,45 @@ def targets(shard):
     return nodes
 
 
+def _junit_target_keys(test, required_files):
+    """Map a JUnit testcase element to the file target and optional top-level node ID it satisfies."""
+    classname = (test.get("classname") or "").strip()
+    parts = [p for p in classname.split(".") if p]
+    if not parts:
+        return set()
+    if len(parts) >= 4 and parts[:4] == ["integration_tests", "src", "main", "python"]:
+        parts = parts[4:]
+    elif len(parts) >= 3 and parts[:3] == ["src", "main", "python"]:
+        parts = parts[3:]
+    if not parts:
+        return set()
+
+    rel_file = None
+    is_class_method = False
+    for end in range(len(parts), 0, -1):
+        candidate = "/".join(parts[:end]) + ".py"
+        if candidate in required_files or (TEST_ROOT / candidate).is_file():
+            rel_file = candidate
+            is_class_method = end < len(parts)
+            break
+    if rel_file is None:
+        for idx in range(len(parts) - 1, -1, -1):
+            if parts[idx].endswith("_test") or parts[idx].startswith("test_"):
+                rel_file = "/".join(parts[:idx + 1]) + ".py"
+                is_class_method = idx + 1 < len(parts)
+                break
+    if rel_file is None:
+        rel_file = f"{parts[-1]}.py"
+
+    keys = {rel_file}
+    name = (test.get("name") or "").split("[", 1)[0]
+    if name and not is_class_method:
+        keys.add(f"{rel_file}::{name}")
+    return keys
+
+
 def select_files(shard):
-    """Format the targeted node IDs or the full shard's test files for the pytest launcher."""
+    """Format the targeted files/node IDs or the full shard's test files for the pytest launcher."""
     nodes = targets(shard)
     if nodes:
         return " ".join(nodes)
@@ -71,6 +109,7 @@ def collect(target, output, phase, before):
         raise ValueError(f"{phase}: pytest produced no JUnit report")
     failed = False
     required = set(targets(int(os.environ["IT_SHARD"]))) if "TARGETS_JSON" in os.environ else set()
+    required_files = {item.split("::", 1)[0] for item in required}
     executed, skipped = set(), set()
     for i, path in enumerate(reports, start=1):
         dest = output / f"{phase}-{i}.xml"
@@ -79,10 +118,12 @@ def collect(target, output, phase, before):
         ran = sum(t.find("skipped") is None for t in tests)
         if required:
             for test in tests:
-                module = test.get("classname", "").rsplit(".", 1)[-1]
-                name = test.get("name", "").split("[", 1)[0]
-                seen = skipped if test.find("skipped") is not None else executed
-                seen.add(f"{module}.py::{name}")
+                has_problem = test.find("error") is not None or test.find("failure") is not None
+                is_skipped = test.find("skipped") is not None
+                if has_problem:
+                    continue
+                seen = skipped if is_skipped else executed
+                seen.update(_junit_target_keys(test, required_files))
         print(f"{dest.name}: {ran}/{len(tests)} cases executed", flush=True)
         failed |= not tests or (not required and not ran)
         failed |= any(t.find("error") is not None or t.find("failure") is not None for t in tests)

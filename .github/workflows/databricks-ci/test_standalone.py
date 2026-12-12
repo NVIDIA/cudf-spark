@@ -598,3 +598,157 @@ class ApprovedWorkerTest(unittest.TestCase):
         page(2, job("select", 2), second)
         with patch.object(job_receipts.time, "sleep"), self.assertRaisesRegex(ValueError, "Missing passing"):
             self.gate(rows, "success", selected_at=2)
+
+    def test_gpu_gate_accepts_delta_lake_only_and_single_dbr_and_rejects_mismatched_slugs(self):
+        steps = [dict(name=step, status="completed", conclusion="success")
+                 for step in ("Verify the selected revision", "Build and test on Databricks")]
+        placeholder = dict(self.selector, name="Lane ${{ matrix.group }}", conclusion="skipped", steps=[])
+        delta_rows = [dict(kind="databricks", runtime=v, mode="DELTA_LAKE_ONLY", group=f"db-{v}-delta")
+                      for v in ("17.3", "18.3")]
+        delta_jobs = [dict(self.selector, name=f"Databricks {v} / DELTA_LAKE_ONLY / Cell", steps=steps)
+                      for v in ("17.3", "18.3")]
+        all_jobs = [self.selector, placeholder, *delta_jobs]
+        self.selection_page.update(total_count=len(all_jobs), jobs=all_jobs)
+        self.gate([], "skipped", db_result="success", db=delta_rows, selected_at=2)
+
+        # Single-DBR DELTA_LAKE_ONLY cell.
+        single_jobs = [self.selector, placeholder, delta_jobs[1]]
+        self.selection_page.update(total_count=len(single_jobs), jobs=single_jobs)
+        self.gate([], "skipped", db_result="success", db=[delta_rows[1]], selected_at=2)
+
+        # Mismatched group slug or unknown mode is rejected before querying receipts.
+        for bad_row in (
+            dict(kind="databricks", runtime="18.3", mode="DELTA_LAKE_ONLY", group="db-18.3-part1"),
+            dict(kind="databricks", runtime="18.3", mode="UNKNOWN_MODE", group="db-18.3-delta"),
+        ):
+            with self.subTest(bad_row=bad_row), self.assertRaisesRegex(ValueError, "Invalid Databricks group"):
+                self.gate([], "skipped", db_result="success", db=[bad_row], selected_at=2)
+
+    def test_verify_group_sh_accepts_verified_narrowed_shims_and_rejects_spoofed_shims(self):
+        repo = Path(standalone.__file__).resolve().parents[3]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "work"
+            sub = Path(tmp) / "parquet-sub"
+            root.mkdir()
+            sub.mkdir()
+
+            def git(cwd, *args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Fixture", "-c", "user.email=ci@example.invalid",
+                     "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                     "-c", "protocol.file.allow=always", *args],
+                    cwd=cwd, text=True,
+                ).strip()
+
+            git(sub, "init", "-q")
+            (sub / "data").mkdir()
+            (sub / "data/sample.parquet").write_bytes(b"PAR1")
+            git(sub, "add", "-A")
+            git(sub, "commit", "-qm", "parquet")
+
+            git(root, "init", "-q")
+            git(root, "submodule", "add", "-q", str(sub), "thirdparty/parquet-testing")
+            copy_files = [
+                ".github/gpu-ci-suites.json",
+                ".github/actions/spark-archive-cache/releases.json",
+                ".github/workflows/databricks-ci/paths.json",
+                "pom.xml",
+                "scala2.13/pom.xml",
+                *(".github/workflows/gpu-ci/" + f for f in (
+                    "groups.py", "impact-rules.json", "impact_common.py", "it.py", "it_impact.py",
+                    "select_impact.py", "ut_impact.py", "verify-group.sh",
+                )),
+                *("build/" + f for f in (
+                    "shimpler_source_graph.py", "shimpler_source_resolver.py",
+                    "shimpler_source_selectors.py", "shimpler_source_targets.py",
+                )),
+            ]
+            for rel in copy_files:
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(repo / rel, dest)
+            suite_rel = "tests/src/test/scala/example/VerifySuite.scala"
+            suite_src = (
+                "package example\nimport org.scalatest.funsuite.AnyFunSuite\n\n"
+                'class VerifySuite extends AnyFunSuite {\n  test("ok") { assert(1 == 1) }\n}\n'
+            )
+            (root / suite_rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / suite_rel).write_text(suite_src)
+            git(root, "add", "-A")
+            git(root, "commit", "-qm", "base")
+            base = git(root, "rev-parse", "HEAD")
+
+            def commit_change(rel, text):
+                git(root, "checkout", "-q", base)
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text)
+                git(root, "add", "--", rel)
+                git(root, "commit", "-qm", "change")
+                return git(root, "rev-parse", "HEAD")
+
+            def run_verify(merge_sha, workload):
+                out = Path(tmp) / "github-output"
+                out.write_text("")
+                env = {
+                    **os.environ,
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "KIND": workload["kind"],
+                    "GROUP": workload["group"],
+                    "GPU_ARCH": workload.get("arch", "amd64"),
+                    "BASE_SHA": base,
+                    "MERGE_SHA": merge_sha,
+                    "WORKLOAD": json.dumps(workload),
+                    "GITHUB_OUTPUT": str(out),
+                }
+                proc = subprocess.run(["bash", ".github/workflows/gpu-ci/verify-group.sh"],
+                                      cwd=root, env=env, capture_output=True, text=True)
+                return proc, out.read_text()
+
+            # 1a. Valid narrowed unit shims without targets (spark420 non-Suite helper -> unit-213-2 shim 420 only).
+            m420_helper = commit_change(
+                "tests/src/test/spark420/scala/example/S420Helper.scala",
+                '/*** spark-rapids-shim-json-lines\n{"spark":["420"],"carryForward":"sameMinor"}\n'
+                'spark-rapids-shim-json-lines ***/\npackage example\nobject S420Helper\n',
+            )
+            narrowed_row = {"kind": "unit", "group": "unit-213-2", "scala": "2.13",
+                            "shims": [{"shim": "420", "unit-group": "scala213"}]}
+            proc, out = run_verify(m420_helper, narrowed_row)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(out, "")
+
+            # 1b. Valid narrowed unit shims WITH targeted versioned suite (spark420 S420Suite -> targets=["example.S420Suite"]).
+            m420 = commit_change(
+                "tests/src/test/spark420/scala/example/S420Suite.scala",
+                '/*** spark-rapids-shim-json-lines\n{"spark":["420"],"carryForward":"sameMinor"}\n'
+                'spark-rapids-shim-json-lines ***/\npackage example\nclass S420Suite extends AnyFunSuite {\n  test("a") { assert(true) }\n}\n',
+            )
+            narrowed_targeted_row = dict(narrowed_row, targets=["example.S420Suite"])
+            proc, out = run_verify(m420, narrowed_targeted_row)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(out.strip(), 'targets=["example.S420Suite"]')
+
+            # 2. Valid targeted suite emits targets to GITHUB_OUTPUT.
+            m_suite = commit_change(suite_rel, suite_src.replace("1 == 1", "2 == 2"))
+            targeted_row = {
+                "kind": "unit", "group": "unit-213-1", "scala": "2.13",
+                "shims": [{"shim": "401", "unit-group": "scala213"}],
+                "targets": ["example.VerifySuite"],
+            }
+            proc, out = run_verify(m_suite, targeted_row)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(out.strip(), 'targets=["example.VerifySuite"]')
+
+            # 3. Spoofed / unverified narrowed shims fail verification.
+            m_prod = commit_change("sql-plugin/src/main/scala/Product.scala", "object Product\n")
+            for label, merge_sha, bad_row in (
+                ("narrowed shims on full-coverage diff", m_prod, narrowed_row),
+                ("missing targets on versioned suite diff", m420, narrowed_row),
+                ("empty shims", m420_helper, dict(narrowed_row, shims=[])),
+                ("duplicate shims", m420_helper, dict(narrowed_row, shims=[{"shim": "420", "unit-group": "scala213"}] * 2)),
+                ("foreign shim from another group", m420_helper, dict(narrowed_row, shims=[{"shim": "330", "unit-group": "ut2"}])),
+                ("spoofed target on full-coverage diff", m_prod, targeted_row),
+            ):
+                with self.subTest(label):
+                    proc, _ = run_verify(merge_sha, bad_row)
+                    self.assertNotEqual(proc.returncode, 0, f"expected failure for {label}")

@@ -31,6 +31,7 @@ PUBLIC = "https://github.com/NVIDIA/cudf-spark.git"
 SUBMODULES = {"thirdparty/parquet-testing": "https://github.com/apache/parquet-testing.git",
               "thirdparty/spark-rapids-common": "https://github.com/NVIDIA/spark-rapids-common.git"}
 PATH = "/databricks/python/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+TEST_MODES = ("CI_PART1", "CI_PART2", "DELTA_LAKE_ONLY")
 TEST_TYPES = ("developer", "pre-commit", "nightly")
 
 
@@ -137,7 +138,7 @@ def stage_launchers(revision, phase, work):
 def run_phase(plan, files, work):
     """Run one build or test phase and report its exit code and verification evidence."""
     phase, mode, runtime = plan["phase"], plan["mode"], plan["runtime"]
-    if (phase not in ("build", "test") or mode not in ("CI_PART1", "CI_PART2")
+    if (phase not in ("build", "test") or mode not in TEST_MODES
             or (phase == "test" and plan.get("test_type") not in TEST_TYPES)
             or type(plan["reduced"]) is not bool or not re.fullmatch(r"\d+\.\d+", runtime)
             or not re.fullmatch(r"\d+\.\d+\.\d+", plan["spark"])):
