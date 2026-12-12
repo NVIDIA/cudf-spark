@@ -1370,15 +1370,19 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       try {
         val (blockId, stream) = fetcherIterator.next()
         val codecOverheadBytes = codecReservation.map(_.takeReservation()).getOrElse(0L)
-        val reservedStream = if (codecOverheadBytes == 0) stream else new FilterInputStream(stream) {
-          private val closed = new AtomicBoolean(false)
+        val reservedStream = if (codecOverheadBytes == 0) {
+          stream
+        } else {
+          new FilterInputStream(stream) {
+            private val closed = new AtomicBoolean(false)
 
-          override def close(): Unit = {
-            if (closed.compareAndSet(false, true)) {
-              try {
-                super.close()
-              } finally {
-                limiter.releaseCodec(codecOverheadBytes)
+            override def close(): Unit = {
+              if (closed.compareAndSet(false, true)) {
+                try {
+                  super.close()
+                } finally {
+                  limiter.releaseCodec(codecOverheadBytes)
+                }
               }
             }
           }

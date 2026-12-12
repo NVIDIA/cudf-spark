@@ -73,6 +73,30 @@ class ZstdCodecReservationSuite extends AnyFunSuite {
     assert(limiter.getBytesInFlight == 0)
   }
 
+  test("partial reads preserve the header across incremental size requests") {
+    val limiter = new BytesInFlightLimiter(1024)
+    val reservation = new ZstdCodecReservation(limiter, (header, length) => {
+      if (length < 5) -5L
+      else if (length < 6) -6L
+      else {
+        assert(header.take(length).sameElements(Array[Byte](1, 2, 3, 4, 5, 6)))
+        100L
+      }
+    })
+    val bytes = Array[Byte](1, 2, 3, 4, 5, 6, 7)
+    val stream = new ByteArrayInputStream(bytes) {
+      override def read(buffer: Array[Byte], offset: Int, length: Int): Int =
+        super.read(buffer, offset, math.min(length, 2))
+    }
+    assert(reservation.reserve())
+    withResource(reservation.prepare(stream)) { in =>
+      assert(bytes.map(_ => in.read()).sameElements(bytes.map(_.toInt)))
+      assert(in.read() == -1)
+    }
+    reservation.cancelReservation()
+    assert(limiter.getBytesInFlight == 0)
+  }
+
   test("truncated and invalid headers close the stream without retaining quota") {
     for (invalid <- Seq(false, true)) {
       val limiter = new BytesInFlightLimiter(1024)

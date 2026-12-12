@@ -16,10 +16,11 @@
 
 package org.apache.spark.sql.rapids
 
-import java.io.{EOFException, InputStream, PushbackInputStream}
+import java.io.{InputStream, PushbackInputStream}
 
 import com.nvidia.spark.rapids.Arm.closeOnExcept
 import com.nvidia.spark.rapids.jni.ZstdMemoryEstimator
+import org.apache.commons.io.IOUtils
 
 /** Task-thread ownership of a reservation before the fetcher returns its stream. */
 private[spark] class ZstdCodecReservation(
@@ -53,12 +54,8 @@ private[spark] class ZstdCodecReservation(
         while (size < 0) {
           val required = Math.toIntExact(-size)
           require(required > length && required <= header.length, "Invalid Zstd header request")
-          while (length < required) {
-            val b = replay.read()
-            if (b < 0) throw new EOFException("Truncated Zstd frame header")
-            header(length) = b.toByte
-            length += 1
-          }
+          IOUtils.readFully(replay, header, length, required - length)
+          length = required
           size = estimate(header, length)
         }
         require(size > 0, "Invalid Zstd workspace estimate")
