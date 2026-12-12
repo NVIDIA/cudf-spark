@@ -21,5 +21,7 @@ pytest-xdist >= 3.3.0
 pytz
 findspark
 fsspec == 2025.3.0
-fastparquet == 2024.5.0 ; python_version >= '3.9'
+fastparquet == 2024.5.0 ; python_version >= '3.9' and python_version < '3.10'
+# Correct bit-packed padding for Spark 3.5.10's stricter Parquet reader (fastparquet#980).
+fastparquet == 2026.9.0 ; python_version >= '3.10'
 setuptools ; python_version >= '3.12'
