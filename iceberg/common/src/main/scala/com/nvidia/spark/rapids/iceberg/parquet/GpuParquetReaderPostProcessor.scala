@@ -854,81 +854,92 @@ class GpuParquetReaderPostProcessor(
   def process(originalBatch: ColumnarBatch): ColumnarBatch = {
     require(originalBatch != null, "Columnar batch can't be null")
 
+    val passThrough = closeOnExcept(originalBatch) { _ =>
+      canPassThroughBatch
+    }
     // Fast path: if schemas match exactly, pass through without processing
-    if (canPassThroughBatch) {
+    if (passThrough) {
       currentNumRows = originalBatch.numRows()
-      return originalBatch
-    }
+      originalBatch
+    } else {
+      val (decodedBytes, spillableBatch) = closeOnExcept(originalBatch) { _ =>
+        // The DV path injects unprojected columns that get dropped below; charging them goes
+        // negative.
+        val bytes = rootAction match {
+          case ProcessStruct(_, indices) =>
+            indices.flatten.distinct.map { i =>
+              originalBatch.column(i).asInstanceOf[GpuColumnVector].getBase.getDeviceMemorySize
+            }.sum
+          case _ => GpuColumnVector.getTotalDeviceMemoryUsed(originalBatch)
+        }
+        (bytes, SpillableColumnarBatch(originalBatch, ACTIVE_ON_DECK_PRIORITY))
+      }
 
-    // The DV path injects unprojected columns that get dropped below; charging them goes negative.
-    val decodedBytes = rootAction match {
-      case ProcessStruct(_, indices) =>
-        indices.flatten.distinct.map { i =>
-          originalBatch.column(i).asInstanceOf[GpuColumnVector].getBase.getDeviceMemorySize
-        }.sum
-      case _ => GpuColumnVector.getTotalDeviceMemoryUsed(originalBatch)
-    }
+      val outputBatch = postProcessTimeMetric.ns {
+        // Snapshot the _pos counters before withRetryNoSplit. FetchRowPosition.execute commits
+        // its advance to the processor after fromLongs() succeeds, but a later field action in
+        // the same safeMap iteration (UpCast, FillNull, GpuColumnVector.from, ...) can still
+        // OOM and cause withRetryNoSplit to rerun this whole block. Without a restore, the
+        // retry would see already-advanced counters and produce wrong _pos values.
+        val snapBlockIndex = curBlockIndex
+        val snapProcessedRowCount = processedRowCount
+        val snapProcessedBlockRowCounts = processedBlockRowCounts
+        withRetryNoSplit(spillableBatch) { scb =>
+          curBlockIndex = snapBlockIndex
+          processedRowCount = snapProcessedRowCount
+          processedBlockRowCounts = snapProcessedBlockRowCounts
+          require(currentRowPositions == null, "Row-position cache leaked across retry attempts")
+          // getColumnarBatch() returns a batch with refcounts incremented.
+          // We MUST close it to balance the refcounts, even if an exception occurs.
+          withResource(scb.getColumnarBatch()) { batch =>
+            try {
+              currentNumRows = batch.numRows()
+              cacheNativeRowPositions(batch)
 
-    val outputBatch = postProcessTimeMetric.ns {
-      // Snapshot the _pos counters before withRetryNoSplit. FetchRowPosition.execute commits
-      // its advance to the processor after fromLongs() succeeds, but a later field action in
-      // the same safeMap iteration (UpCast, FillNull, GpuColumnVector.from, ...) can still
-      // OOM and cause withRetryNoSplit to rerun this whole block. Without a restore, the
-      // retry would see already-advanced counters and produce wrong _pos values.
-      val snapBlockIndex = curBlockIndex
-      val snapProcessedRowCount = processedRowCount
-      val snapProcessedBlockRowCounts = processedBlockRowCounts
-      withRetryNoSplit(SpillableColumnarBatch(originalBatch, ACTIVE_ON_DECK_PRIORITY)) { scb =>
-        curBlockIndex = snapBlockIndex
-        processedRowCount = snapProcessedRowCount
-        processedBlockRowCounts = snapProcessedBlockRowCounts
-        require(currentRowPositions == null, "Row-position cache leaked across retry attempts")
-        // getColumnarBatch() returns a batch with refcounts incremented.
-        // We MUST close it to balance the refcounts, even if an exception occurs.
-        withResource(scb.getColumnarBatch()) { batch =>
-          try {
-            currentNumRows = batch.numRows()
-            cacheNativeRowPositions(batch)
+              // Execute actions on batch (rootAction must be ProcessStruct here since
+              // PassThrough is handled by canPassThroughBatch early return)
+              val (fieldActions, inputIndices) = rootAction match {
+                case ProcessStruct(actions, indices) => (actions, indices)
+                case _ => throw new IllegalStateException(
+                  "Root action must be ProcessStruct, but got: " +
+                    rootAction.getClass.getSimpleName)
+              }
 
-            // Execute actions on batch (rootAction must be ProcessStruct here since
-            // PassThrough is handled by canPassThroughBatch early return)
-            val (fieldActions, inputIndices) = rootAction match {
-              case ProcessStruct(actions, indices) => (actions, indices)
-              case _ => throw new IllegalStateException(
-                s"Root action must be ProcessStruct, but got: ${rootAction.getClass.getSimpleName}")
-            }
-
-            // Root-level columns are not wrapped in a single struct column, so we cannot execute
-            // ProcessStruct directly here. Instead we run each field action against the matching
-            // batch column (or None for generated fields) and assemble the output batch ourselves.
-            val columns: Seq[ColumnVector] =
-              fieldActions.zip(inputIndices).zipWithIndex.safeMap {
-              case ((action, inputIndex), idx) =>
-                val col = inputIndex.map(i =>
-                  batch.column(i).asInstanceOf[GpuColumnVector].getBase)
-                val ctx = new ColumnActionContext(this, col, currentNumRows)
-                val result = action.execute(ctx)
-                closeOnExcept(result) { _ =>
-                  GpuColumnVector.from(result, expectedSparkTypes(idx)).asInstanceOf[ColumnVector]
-                }
-            }
-            new ColumnarBatch(columns.toArray[ColumnVector], currentNumRows)
-          } finally {
-            if (currentRowPositions != null) {
-              currentRowPositions.close()
-              currentRowPositions = null
-              currentMaxRowPosition = -1L
+              // Root-level columns are not wrapped in a single struct column, so we cannot
+              // execute ProcessStruct directly here. Instead we run each field action against
+              // the matching batch column (or None for generated fields) and assemble the output
+              // batch ourselves.
+              val columns: Seq[ColumnVector] =
+                fieldActions.zip(inputIndices).zipWithIndex.safeMap {
+                case ((action, inputIndex), idx) =>
+                  val col = inputIndex.map(i =>
+                    batch.column(i).asInstanceOf[GpuColumnVector].getBase)
+                  val ctx = new ColumnActionContext(this, col, currentNumRows)
+                  val result = action.execute(ctx)
+                  closeOnExcept(result) { _ =>
+                    GpuColumnVector.from(result, expectedSparkTypes(idx)).asInstanceOf[ColumnVector]
+                  }
+              }
+              new ColumnarBatch(columns.toArray[ColumnVector], currentNumRows)
+            } finally {
+              if (currentRowPositions != null) {
+                currentRowPositions.close()
+                currentRowPositions = null
+                currentMaxRowPosition = -1L
+              }
             }
           }
         }
       }
-    }
 
-    // Pass-through columns cancel out; getTotalDeviceMemoryUsed dedupes by native view.
-    val fabricatedBytes = math.max(0L,
-      GpuColumnVector.getTotalDeviceMemoryUsed(outputBatch) - decodedBytes)
-    outputBatchBytesMetric += fabricatedBytes
-    GpuTaskMetrics.get.recordOutputBatchBytes(fabricatedBytes)
-    outputBatch
+      closeOnExcept(outputBatch) { _ =>
+        // Pass-through columns cancel out; getTotalDeviceMemoryUsed dedupes by native view.
+        val fabricatedBytes = math.max(0L,
+          GpuColumnVector.getTotalDeviceMemoryUsed(outputBatch) - decodedBytes)
+        outputBatchBytesMetric += fabricatedBytes
+        GpuTaskMetrics.get.recordOutputBatchBytes(fabricatedBytes)
+        outputBatch
+      }
+    }
   }
 }

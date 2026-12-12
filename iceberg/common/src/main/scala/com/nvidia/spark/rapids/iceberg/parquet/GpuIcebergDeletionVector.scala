@@ -142,9 +142,9 @@ private[parquet] object GpuIcebergDeletionVector extends Logging {
       useFieldId: Boolean,
       splits: Array[PartitionedFile],
       metrics: Map[String, GpuMetric]): Table = {
-    require(rawTable.getNumberOfColumns > 0,
-      "cuDF deletion-vector output did not contain the file-row-index column")
     withResource(rawTable) { table =>
+      require(table.getNumberOfColumns > 0,
+        "cuDF deletion-vector output did not contain the file-row-index column")
       withResource(table.getColumn(0).castTo(DType.INT64)) { rowIndex =>
         val dataColumns = (1 until table.getNumberOfColumns).map(table.getColumn).toArray
         val dataTable = new Table(dataColumns: _*)
@@ -155,15 +155,15 @@ private[parquet] object GpuIcebergDeletionVector extends Logging {
             throw new IOException(s"Expected ${readDataSchema.length} columns but read " +
               s"${dataTable.getNumberOfColumns} from ${splits.mkString("; ")}")
           }
-          metrics(NUM_OUTPUT_BATCHES) += 1
-          val evolved = ParquetSchemaUtils.evolveSchemaIfNeededAndClose(
-            dataTable, clippedParquetSchema, readDataSchema,
-            isSchemaCaseSensitive, useFieldId)
-          withResource(GpuParquetScan.rebaseDateTime(
-              evolved, dateRebaseMode, timestampRebaseMode)) { rebased =>
-            new Table((Array(rowIndex) ++
-              (0 until rebased.getNumberOfColumns).map(rebased.getColumn)): _*)
-          }
+        }
+        metrics(NUM_OUTPUT_BATCHES) += 1
+        val evolved = ParquetSchemaUtils.evolveSchemaIfNeededAndClose(
+          dataTable, clippedParquetSchema, readDataSchema,
+          isSchemaCaseSensitive, useFieldId)
+        withResource(GpuParquetScan.rebaseDateTime(
+            evolved, dateRebaseMode, timestampRebaseMode)) { rebased =>
+          new Table((Array(rowIndex) ++
+            (0 until rebased.getNumberOfColumns).map(rebased.getColumn)): _*)
         }
       }
     }

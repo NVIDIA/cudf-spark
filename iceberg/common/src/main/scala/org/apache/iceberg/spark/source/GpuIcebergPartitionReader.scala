@@ -20,6 +20,7 @@ import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.GpuMetric
 import com.nvidia.spark.rapids.MapUtil.toMapStrict
+import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableSeq
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
 import com.nvidia.spark.rapids.iceberg.{IcebergDeletionVector, ShimUtils}
 import com.nvidia.spark.rapids.iceberg.ShimUtils.locationOf
@@ -40,6 +41,7 @@ class GpuIcebergPartitionReader(
     private val metrics: Map[String, GpuMetric],
 ) extends PartitionReader[ColumnarBatch] {
   private var inited = false
+  private var deleteFiltersInited = false
   
   private lazy val table = GpuSparkScanAccess.table(task.cpuPartition)
   private lazy val fileIO = table.io()
@@ -57,8 +59,8 @@ class GpuIcebergPartitionReader(
       deleteLoader.loadDeletionVector(delete)
     }
   }
-  private lazy val gpuDeleteFiterMap: Map[IcebergPartitionedFile, Option[GpuDeleteFilter]] =
-    tasks.map {
+  private lazy val gpuDeleteFiterMap: Map[IcebergPartitionedFile, Option[GpuDeleteFilter]] = {
+    val map = tasks.map {
       case (file, _) =>
         val postReadDeletes = deleteInfoMap(file).postReadDeletes
         val filter = if (postReadDeletes.nonEmpty) {
@@ -69,12 +71,21 @@ class GpuIcebergPartitionReader(
         }
         file -> filter
     }
+    deleteFiltersInited = true
+    map
+  }
   private lazy val reader: GpuIcebergParquetReader = createDataFileParquetReader()
 
 
   override def close(): Unit = {
-    if (inited) {
-      reader.close()
+    try {
+      if (inited) {
+        reader.close()
+      }
+    } finally {
+      if (deleteFiltersInited) {
+        gpuDeleteFiterMap.values.flatten.toSeq.safeClose()
+      }
     }
   }
 

@@ -31,13 +31,25 @@ private[io] abstract class GpuFanoutWriter[R]
   protected def addResult(result: R): Unit
   protected def aggregatedResult(): R
 
+  private var batchHandedOff = false
+
   private val delegate: PartitioningWriter[SpillableColumnarBatch, R] =
     new GpuFanoutWriterBridge[SpillableColumnarBatch, R](
       new BiFunction[PartitionSpec, StructLike, FileWriter[SpillableColumnarBatch, R]] {
         override def apply(
             partitionSpec: PartitionSpec,
-            partition: StructLike): FileWriter[SpillableColumnarBatch, R] =
-          newWriter(partitionSpec, partition)
+            partition: StructLike): FileWriter[SpillableColumnarBatch, R] = {
+          val writer = newWriter(partitionSpec, partition)
+          new FileWriter[SpillableColumnarBatch, R] {
+            override def write(row: SpillableColumnarBatch): Unit = {
+              batchHandedOff = true
+              writer.write(row)
+            }
+            override def length(): Long = writer.length()
+            override def result(): R = writer.result()
+            override def close(): Unit = writer.close()
+          }
+        }
       },
       new Consumer[R] {
         override def accept(result: R): Unit = addResult(result)
@@ -50,7 +62,20 @@ private[io] abstract class GpuFanoutWriter[R]
       batch: SpillableColumnarBatch,
       partitionSpec: PartitionSpec,
       partition: StructLike): Unit = {
-    delegate.write(batch, partitionSpec, partition)
+    batchHandedOff = false
+    try {
+      delegate.write(batch, partitionSpec, partition)
+    } catch {
+      case t: Throwable =>
+        if (!batchHandedOff) {
+          try {
+            batch.close()
+          } catch {
+            case closeErr: Throwable => t.addSuppressed(closeErr)
+          }
+        }
+        throw t
+    }
   }
 
   override def close(): Unit = {

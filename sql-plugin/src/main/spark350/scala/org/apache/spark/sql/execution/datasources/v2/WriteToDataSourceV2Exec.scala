@@ -460,16 +460,16 @@ case class GpuDeltaWritingSparkTask(
             GpuColumnVector.filter(rowIds, rowIdDataTypes, updateFilter)
           }
 
-          closeOnExcept(rowIds) { _ =>
-            if (rowIds.numRows() > 0) {
-              val rows = withResource(rowProjection.project(batch)) { rows =>
+          if (rowIds.numRows() > 0) {
+            val rows = closeOnExcept(rowIds) { _ =>
+              withResource(rowProjection.project(batch)) { rows =>
                 GpuColumnVector.filter(rows, rowDataTypes, updateFilter)
               }
-
-              writer.update(null, rowIds, rows)
-            } else {
-              rowIds.close()
             }
+
+            writer.update(null, rowIds, rows)
+          } else {
+            rowIds.close()
           }
         }
 
@@ -515,16 +515,16 @@ case class GpuDeltaWithMetadataWritingSparkTask(
             GpuColumnVector.filter(rowIds, rowIdDataTypes, deleteFilter)
           }
 
-          closeOnExcept(rowIds) { _ =>
-            if (rowIds.numRows() > 0) {
-              val metadataBatch = withResource(metadataProjection.project(batch)) { metaBatch =>
+          if (rowIds.numRows() > 0) {
+            val metadataBatch = closeOnExcept(rowIds) { _ =>
+              withResource(metadataProjection.project(batch)) { metaBatch =>
                 GpuColumnVector.filter(metaBatch, metadataDataTypes, deleteFilter)
               }
-
-              writer.delete(metadataBatch, rowIds)
-            } else {
-              rowIds.close()
             }
+
+            writer.delete(metadataBatch, rowIds)
+          } else {
+            rowIds.close()
           }
         }
       }
@@ -536,22 +536,22 @@ case class GpuDeltaWithMetadataWritingSparkTask(
             GpuColumnVector.filter(rowIds, rowIdDataTypes, updateFilter)
           }
 
-          closeOnExcept(rowIds) { _ =>
-            if (rowIds.numRows() > 0) {
-              val rows = withResource(rowProjection.project(batch)) { rows =>
+          if (rowIds.numRows() > 0) {
+            val rows = closeOnExcept(rowIds) { _ =>
+              withResource(rowProjection.project(batch)) { rows =>
                 GpuColumnVector.filter(rows, rowDataTypes, updateFilter)
               }
-
-              closeOnExcept(rows) { _ =>
-                val metadataBatch = withResource(metadataProjection.project(batch)) { metadata =>
-                  GpuColumnVector.filter(metadata, metadataDataTypes, updateFilter)
-                }
-
-                writer.update(metadataBatch, rowIds, rows)
-              }
-            } else {
-              rowIds.close()
             }
+
+            val metadataBatch = closeOnExcept(Seq(rowIds, rows)) { _ =>
+              withResource(metadataProjection.project(batch)) { metadata =>
+                GpuColumnVector.filter(metadata, metadataDataTypes, updateFilter)
+              }
+            }
+
+            writer.update(metadataBatch, rowIds, rows)
+          } else {
+            rowIds.close()
           }
         }
       }

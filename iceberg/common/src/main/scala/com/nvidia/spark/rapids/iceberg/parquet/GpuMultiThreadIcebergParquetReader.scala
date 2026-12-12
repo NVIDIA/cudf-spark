@@ -228,6 +228,8 @@ class GpuMultiThreadIcebergParquetReader(
         shadedFileReadSchema,
         conf.metrics)
 
+      require(!postProcessors.containsKey(icebergFile),
+        "Iceberg parquet partition file post processor already exists!")
       deletionVector.foreach { dv =>
         val oldVector = deletionVectors.put(icebergFile, dv)
         require(oldVector == null,
