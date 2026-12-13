@@ -404,14 +404,21 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
   val SHUFFLE_MULTITHREADED_MAX_BYTES_IN_FLIGHT =
     conf("spark.cudf.shuffle.multiThreaded.maxBytesInFlight")
       .doc(
-        "The size limit, in bytes, that the RAPIDS shuffle manager configured in " +
-        "\"MULTITHREADED\" mode will allow to be serialized or deserialized concurrently " +
-        "per task. This is also the maximum amount of memory that will be used per task. " +
-        "This should be set larger " +
-        "than Spark's default maxBytesInFlight (48MB). The larger this setting is, the " +
-        "more compressed shuffle chunks are processed concurrently. In practice, " +
-        "care needs to be taken to not go over the amount of off-heap memory that Netty has " +
-        "available. See https://github.com/NVIDIA/cudf-spark/issues/9153.")
+        "The per-task admission budget, in bytes, for concurrent serialization or " +
+        "deserialization in the RAPIDS shuffle manager configured in \"MULTITHREADED\" mode. " +
+        "With Zstd shuffle compression and more than one reader thread, the reader charges " +
+        "estimated native decoder workspace as well as decoded batches. The first stream's " +
+        "workspace estimate is reused for subsequent streams in that reader task, and each " +
+        "stream's reservation remains charged until the stream closes, including pauses " +
+        "between batches. The same budget can therefore allow fewer streams to be open " +
+        "concurrently. This is not a strict task-memory or executor-memory cap: one " +
+        "oversized codec can be admitted on an empty reader, and one batch can proceed when " +
+        "only codec reservations remain. The estimate excludes Java buffers and " +
+        "dictionaries and may differ for later frames or another native Zstd build. This " +
+        "should be set larger than Spark's default maxBytesInFlight (48MB). Larger budgets " +
+        "allow more shuffle chunks to be processed concurrently. Account separately for " +
+        "Netty off-heap memory availability. See " +
+        "https://github.com/NVIDIA/cudf-spark/issues/9153.")
       .startupOnly()
       .bytesConf(ByteUnit.BYTE)
       .createWithDefault(128 * 1024 * 1024)
