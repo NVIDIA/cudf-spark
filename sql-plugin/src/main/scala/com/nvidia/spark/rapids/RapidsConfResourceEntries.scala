@@ -25,6 +25,20 @@ private[rapids] trait RapidsConfResourceEntries {
 
   val MULTITHREAD_READ_NUM_THREADS_DEFAULT = 20
 
+  val SHUFFLE_MULTITHREADED_ZSTD_WORKSPACE_ACCOUNTING_ENABLED =
+    conf("spark.cudf.shuffle.multiThreaded.zstdWorkspaceAccounting.enabled")
+      .sinceVersion("27.02.0")
+      .doc("Include estimated native Zstd decoder workspace in the threaded shuffle reader's " +
+        "maxBytesInFlight admission budget. Applies only to Zstd shuffle compression with " +
+        "more than one reader thread. The first stream's estimate is reused per reader task. " +
+        "On recoverable estimator failure, a fixed 1 MiB reservation is reused instead; " +
+        "neither estimate is a hard memory bound. Set to false to bypass header inspection " +
+        "and decoder workspace reservations, restoring decoded-batch-only accounting. " +
+        "This does not disable reader correctness or cleanup fixes.")
+      .startupOnly()
+      .booleanConf
+      .createWithDefault(true)
+
   // Resource Configuration
 
   val PINNED_POOL_SIZE = conf("spark.cudf.memory.pinnedPool.size")

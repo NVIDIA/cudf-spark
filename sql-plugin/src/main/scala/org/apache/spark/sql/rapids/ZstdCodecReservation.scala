@@ -18,14 +18,19 @@ package org.apache.spark.sql.rapids
 
 import java.io.{InputStream, PushbackInputStream}
 
+import scala.util.control.NonFatal
+
 import com.nvidia.spark.rapids.Arm.closeOnExcept
 import com.nvidia.spark.rapids.jni.ZstdMemoryEstimator
 import org.apache.commons.io.IOUtils
 
+import org.apache.spark.internal.Logging
+
 /** Task-thread ownership of a reservation before the fetcher returns its stream. */
 private[spark] class ZstdCodecReservation(
     val limiter: BytesInFlightLimiter,
-    estimate: (Array[Byte], Int) => Long = ZstdMemoryEstimator.estimateDStreamSize) {
+    estimate: (Array[Byte], Int) => Long = ZstdMemoryEstimator.estimateDStreamSize)
+    extends Logging {
   private var overhead: Option[Long] = None
   private var pending = 0L
 
@@ -50,15 +55,29 @@ private[spark] class ZstdCodecReservation(
       closeOnExcept(new PushbackInputStream(in, 18)) { replay =>
         val header = new Array[Byte](18) // ZSTD_FRAMEHEADERSIZE_MAX, including magic bytes
         var length = 0
-        var size = estimate(header, length)
+        // Only estimator failures are recoverable here. Input reads remain outside this
+        // catch so truncated streams and I/O failures follow Spark's normal fetch failure path.
+        def estimateOrFallback(): Long = {
+          try {
+            val size = estimate(header, length)
+            require(size > 0 || (size < 0 && size >= -header.length && -size > length),
+              "Invalid Zstd workspace estimate or header request")
+            size
+          } catch {
+            case e @ (_: LinkageError | NonFatal(_)) =>
+              logWarning("Unable to estimate Zstd decoder workspace; using a fixed 1 MiB " +
+                "reservation for this reader task. This is approximate accounting, not a " +
+                "memory bound.", e)
+              ZstdCodecReservation.FALLBACK_BYTES
+          }
+        }
+        var size = estimateOrFallback()
         while (size < 0) {
-          val required = Math.toIntExact(-size)
-          require(required > length && required <= header.length, "Invalid Zstd header request")
+          val required = (-size).toInt
           IOUtils.readFully(replay, header, length, required - length)
           length = required
-          size = estimate(header, length)
+          size = estimateOrFallback()
         }
-        require(size > 0, "Invalid Zstd workspace estimate")
         replay.unread(header, 0, length)
         // The first block is opened before any batch or codec can hold this reader's quota.
         // Retain the reservation across the fetcher's internal codec-opening retries.
@@ -80,4 +99,8 @@ private[spark] class ZstdCodecReservation(
   }
 
   def cancelReservation(): Unit = limiter.releaseCodec(takeReservation())
+}
+
+private[spark] object ZstdCodecReservation {
+  val FALLBACK_BYTES: Long = 1024L * 1024L
 }

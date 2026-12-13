@@ -24,6 +24,19 @@ import org.apache.spark.sql.internal.SQLConf
 
 class RapidsConfSuite extends AnyFunSuite {
 
+  test("Zstd workspace accounting defaults on and accepts canonical and legacy switches") {
+    val key = "spark.cudf.shuffle.multiThreaded.zstdWorkspaceAccounting.enabled"
+    val legacy = "spark.rapids.shuffle.multiThreaded.zstdWorkspaceAccounting.enabled"
+    assert(new RapidsConf(Map.empty[String, String])
+      .shuffleMultiThreadedZstdWorkspaceAccountingEnabled)
+    assert(!new RapidsConf(Map(key -> "false"))
+      .shuffleMultiThreadedZstdWorkspaceAccountingEnabled)
+    assert(!new RapidsConf(Map(legacy -> "false"))
+      .shuffleMultiThreadedZstdWorkspaceAccountingEnabled)
+    assert(new RapidsConf(Map(key -> "true", legacy -> "false"))
+      .shuffleMultiThreadedZstdWorkspaceAccountingEnabled)
+  }
+
   for (strategy <- Seq("INNER_SORT_WITH_POST", "inner_sort_with_post", "Inner_Sort_With_Post")) {
     test(s"join strategy $strategy aliases INNER_HASH_WITH_POST") {
       val key = RapidsConf.JOIN_STRATEGY.key

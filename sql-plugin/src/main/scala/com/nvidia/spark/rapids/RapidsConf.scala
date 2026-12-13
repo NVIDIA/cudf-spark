@@ -1068,6 +1068,9 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val shuffleCompressionMaxBatchMemory: Long = get(SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY)
 
+  lazy val shuffleMultiThreadedZstdWorkspaceAccountingEnabled: Boolean =
+    get(SHUFFLE_MULTITHREADED_ZSTD_WORKSPACE_ACCOUNTING_ENABLED)
+
   lazy val shuffleMultiThreadedMaxBytesInFlight: Long =
     get(SHUFFLE_MULTITHREADED_MAX_BYTES_IN_FLIGHT)
 

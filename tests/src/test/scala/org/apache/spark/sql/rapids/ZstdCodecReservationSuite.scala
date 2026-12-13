@@ -97,21 +97,93 @@ class ZstdCodecReservationSuite extends AnyFunSuite {
     assert(limiter.getBytesInFlight == 0)
   }
 
-  test("truncated and invalid headers close the stream without retaining quota") {
-    for (invalid <- Seq(false, true)) {
-      val limiter = new BytesInFlightLimiter(1024)
-      val reservation = new ZstdCodecReservation(limiter, (_, _) => {
-        if (invalid) throw new IOException("bad header") else -6L
+  for (failure <- Seq[Throwable](new IOException("bad header"),
+      new UnsatisfiedLinkError("missing estimator"), new NoClassDefFoundError("estimator"));
+      prefixLength <- Seq(0, 5)) {
+    test(s"${failure.getClass.getSimpleName} after $prefixLength bytes falls back and replays") {
+      val limiter = new BytesInFlightLimiter(2 * ZstdCodecReservation.FALLBACK_BYTES)
+      var calls = 0
+      val reservation = new ZstdCodecReservation(limiter, (_, length) => {
+        calls += 1
+        if (length < prefixLength) -prefixLength.toLong else throw failure
       })
+      val bytes = Array[Byte](1, 2, 3, 4, 5, 6, 7)
+      assert(reservation.reserve())
+      withResource(reservation.prepare(new ByteArrayInputStream(bytes))) { in =>
+        assert(bytes.map(_ => in.read()).sameElements(bytes.map(_.toInt)))
+        assert(in.read() == -1)
+      }
+      val first = reservation.takeReservation()
+      assert(first == ZstdCodecReservation.FALLBACK_BYTES)
+      assert(limiter.getBytesInFlight == first)
+      val callsAfterFallback = calls
+      assert(reservation.reserve())
+      val next = new ByteArrayInputStream(bytes)
+      withResource(reservation.prepare(next)) { in => assert(in eq next) }
+      assert(calls == callsAfterFallback)
+      assert(limiter.getBytesInFlight == 2 * first)
+      reservation.cancelReservation()
+      limiter.releaseCodec(first)
+      assert(limiter.getBytesInFlight == 0)
+    }
+  }
+
+  for (invalid <- Seq(0L, -19L, Long.MinValue, -5L)) {
+    test(s"invalid estimator result $invalid falls back without consuming more bytes") {
+      val limiter = new BytesInFlightLimiter(1024)
+      val reservation = new ZstdCodecReservation(limiter,
+        (_, length) => if (length == 0) -5L else invalid)
+      val bytes = Array[Byte](1, 2, 3, 4, 5, 6)
+      assert(reservation.reserve())
+      withResource(reservation.prepare(new ByteArrayInputStream(bytes))) { in =>
+        assert(bytes.map(_ => in.read()).sameElements(bytes.map(_.toInt)))
+        assert(in.read() == -1)
+      }
+      assert(limiter.getBytesInFlight == ZstdCodecReservation.FALLBACK_BYTES)
+      reservation.cancelReservation()
+      assert(limiter.getBytesInFlight == 0)
+    }
+  }
+
+  for (failure <- Seq[Throwable](new EOFException("truncated"),
+      new IOException("stream read failed"), new InterruptedException("cancelled"),
+      new OutOfMemoryError("fatal"))) {
+    test(s"${failure.getClass.getSimpleName} from stream propagates and closes it") {
+      val limiter = new BytesInFlightLimiter(1024)
+      val reservation = new ZstdCodecReservation(limiter, (_, _) => -6L)
       var closed = false
       val stream = new ByteArrayInputStream(Array[Byte](1)) {
+        override def read(buffer: Array[Byte], offset: Int, length: Int): Int = throw failure
         override def close(): Unit = { closed = true }
       }
       assert(reservation.reserve())
-      if (invalid) intercept[IOException](reservation.prepare(stream))
-      else intercept[EOFException](reservation.prepare(stream))
+      val thrown = intercept[Throwable](reservation.prepare(stream))
+      assert(thrown eq failure)
       reservation.cancelReservation()
       assert(closed)
+      assert(limiter.getBytesInFlight == 0)
+    }
+  }
+
+  test("truncated header propagates EOF without retaining quota") {
+    val limiter = new BytesInFlightLimiter(1024)
+    val reservation = new ZstdCodecReservation(limiter, (_, _) => -6L)
+    assert(reservation.reserve())
+    intercept[EOFException](reservation.prepare(new ByteArrayInputStream(Array[Byte](1))))
+    reservation.cancelReservation()
+    assert(limiter.getBytesInFlight == 0)
+  }
+
+  for (failure <- Seq[Throwable](new InterruptedException("cancelled"),
+      new OutOfMemoryError("fatal"))) {
+    test(s"${failure.getClass.getSimpleName} from estimator is not masked") {
+      val limiter = new BytesInFlightLimiter(1024)
+      val reservation = new ZstdCodecReservation(limiter, (_, _) => throw failure)
+      assert(reservation.reserve())
+      val thrown = intercept[Throwable](
+        reservation.prepare(new ByteArrayInputStream(Array.emptyByteArray)))
+      assert(thrown eq failure)
+      reservation.cancelReservation()
       assert(limiter.getBytesInFlight == 0)
     }
   }

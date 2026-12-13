@@ -1745,7 +1745,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
   override def read(): Iterator[Product2[K, C]] = {
     val conf = SparkEnv.get.conf
     // Other codecs and the single-threaded reader retain their existing behavior.
-    val codecReservation = if (numReaderThreads > 1 && conf.get(config.SHUFFLE_COMPRESS) &&
+    val accountingEnabled = new RapidsConf(conf).shuffleMultiThreadedZstdWorkspaceAccountingEnabled
+    val codecReservation = if (accountingEnabled &&
+        numReaderThreads > 1 && conf.get(config.SHUFFLE_COMPRESS) &&
         CompressionCodec.createCodec(conf).isInstanceOf[ZStdCompressionCodec]) {
       Some(new ZstdCodecReservation(new BytesInFlightLimiter(maxBytesInFlight)))
     } else {
