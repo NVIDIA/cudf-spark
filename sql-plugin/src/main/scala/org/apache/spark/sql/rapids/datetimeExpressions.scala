@@ -57,6 +57,9 @@ trait GpuTimeUnaryExpression extends GpuUnaryExpression with TimeZoneAwareExpres
   override def outputTypeOverride: DType = DType.INT32
 
   override lazy val resolved: Boolean = childrenResolved && checkInputDataTypes().isSuccess
+
+  override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression =
+    copy(timeZoneId = Option(timeZoneId))
 }
 
 case class GpuWeekDay(child: Expression)
@@ -93,9 +96,6 @@ case class GpuDayOfWeek(child: Expression)
 case class GpuMinute(child: Expression, timeZoneId: Option[String] = None)
     extends GpuTimeUnaryExpression {
 
-  override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression =
-    copy(timeZoneId = Option(timeZoneId))
-
   override protected def doColumnar(input: GpuColumnVector): ColumnVector =
     if (GpuOverrides.isUTCTimezone(zoneId)) {
       input.getBase.minute()
@@ -110,9 +110,6 @@ case class GpuMinute(child: Expression, timeZoneId: Option[String] = None)
 case class GpuSecond(child: Expression, timeZoneId: Option[String] = None)
     extends GpuTimeUnaryExpression {
 
-  override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression =
-    copy(timeZoneId = Option(timeZoneId))
-
   override protected def doColumnar(input: GpuColumnVector): ColumnVector =
     if (GpuOverrides.isUTCTimezone(zoneId)) {
       input.getBase.second()
@@ -126,9 +123,6 @@ case class GpuSecond(child: Expression, timeZoneId: Option[String] = None)
 
 case class GpuHour(child: Expression, timeZoneId: Option[String] = None)
   extends GpuTimeUnaryExpression {
-
-  override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression =
-    copy(timeZoneId = Option(timeZoneId))
 
   override protected def doColumnar(input: GpuColumnVector): ColumnVector =
     if (GpuOverrides.isUTCTimezone(zoneId)) {
@@ -157,6 +151,9 @@ abstract class GpuTimeMath(
        with Serializable {
 
   def this(start: Expression, interval: Expression) = this(start, interval, None)
+
+  override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression =
+    copy(timeZoneId = Option(timeZoneId))
 
   override def left: Expression = start
   override def right: Expression = interval
@@ -212,10 +209,6 @@ case class GpuDateAddInterval(start: Expression,
     timeZoneId: Option[String] = None,
     ansiEnabled: Boolean = SQLConf.get.ansiEnabled)
     extends GpuTimeMath(start, interval, timeZoneId) {
-
-  override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression = {
-    copy(timeZoneId = Option(timeZoneId))
-  }
 
   override def intervalMath(us_s: Scalar, us: ColumnView): ColumnVector = {
     us.add(us_s)
@@ -820,6 +813,9 @@ abstract class GpuToTimestamp
 
   import GpuToTimestamp._
 
+  override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression =
+    copy(timeZoneId = Option(timeZoneId))
+
   def downScaleFactor = DateUtils.ONE_SECOND_MICROSECONDS
 
   def sparkFormat: String
@@ -913,10 +909,6 @@ case class GpuUnixTimestamp(strTs: Expression,
     timeZoneId: Option[String] = None) extends GpuToTimestamp {
   override def strfFormat = strf
 
-  override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression = {
-    copy(timeZoneId = Option(timeZoneId))
-  }
-
   override def left: Expression = strTs
   override def right: Expression = format
 
@@ -928,10 +920,6 @@ case class GpuToUnixTimestamp(strTs: Expression,
     strf: String,
     timeZoneId: Option[String] = None) extends GpuToTimestamp {
   override def strfFormat = strf
-
-  override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression = {
-    copy(timeZoneId = Option(timeZoneId))
-  }
 
   override def left: Expression = strTs
   override def right: Expression = format
@@ -949,9 +937,6 @@ case class GpuGetTimestamp(
   override def strfFormat = strf
   override val downScaleFactor = 1
   override def dataType: DataType = TimestampType
-
-  override def withTimeZone(timeZoneId: String): TimeZoneAwareExpression =
-    copy(timeZoneId = Option(timeZoneId))
 
   override def left: Expression = strTs
   override def right: Expression = format
