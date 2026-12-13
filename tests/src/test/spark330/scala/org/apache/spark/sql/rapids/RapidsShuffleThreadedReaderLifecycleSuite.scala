@@ -47,7 +47,14 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     assert(latch.await(timeoutSeconds, TimeUnit.SECONDS), "Timed out waiting for reader worker")
   }
 
-  private class Fixture(blocks: Int = 1, decode: () => Unit = () => ()) {
+  private class Fixture(
+      blocks: Int = 1,
+      decode: () => Unit = () => (),
+      closeStream: Int => Unit = _ => (),
+      closeBatch: () => Unit = () => (),
+      onExhausted: () => Unit = () => (),
+      extraReportedResults: Int = 0,
+      batchSize: Long = 1L) {
     val context = TaskContext.empty()
     val streamCloses = new AtomicInteger
     val batchCloses = new AtomicInteger
@@ -62,7 +69,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       val batches = new BaseSerializedTableIterator {
         private var remaining = true
         override def hasNext: Boolean = remaining
-        override def peekNextBatchSize(): Option[Long] = if (remaining) Some(1L) else None
+        override def peekNextBatchSize(): Option[Long] = if (remaining) Some(batchSize) else None
         override def next(): (Int, ColumnarBatch) = {
           // A worker must not mark the task failed if cancellation closes its stream.
           assert(TaskContext.get() == null)
@@ -73,6 +80,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
             override def close(): Unit = {
               batchCloses.incrementAndGet()
               super.close()
+              closeBatch()
             }
           })
         }
@@ -93,12 +101,19 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       override def getMapSizes: GetMapSizesResult = GetMapSizesResult(Iterator.empty, false)
     }
     private val fetcher = mock(classOf[RapidsShuffleBlockFetcherIterator])
-    when(fetcher.hasNext).thenAnswer(_ => opened.get < blocks)
-    when(fetcher.resultCount).thenAnswer(_ => blocks - opened.get)
+    when(fetcher.hasNext).thenAnswer { _ =>
+      val available = opened.get < blocks
+      if (!available) onExhausted()
+      available
+    }
+    when(fetcher.resultCount).thenAnswer(_ => blocks - opened.get + extraReportedResults)
     when(fetcher.next()).thenAnswer { _ =>
       val id = opened.getAndIncrement()
       val stream = new ByteArrayInputStream(Array.emptyByteArray) {
-        override def close(): Unit = { streamCloses.incrementAndGet() }
+        override def close(): Unit = {
+          streamCloses.incrementAndGet()
+          closeStream(id)
+        }
       }
       (ShuffleBlockId(1, id.toLong, 0): BlockId, reservation.prepare(stream))
     }
@@ -173,6 +188,67 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       } finally f.complete()
       assert(!f.iterator.hasNext)
       f.assertReleased(1)
+    }
+  }
+
+  for (reuseFailure <- Seq(false, true)) {
+    test(s"completion attempts every cancelled stream close (same error: $reuseFailure)") {
+      withReaderPool {
+        val entered = new CountDownLatch(1)
+        val release = new CountDownLatch(1)
+        val blocker = RapidsShuffleInternalManagerBase.queueReadTask(new Callable[Unit] {
+          override def call(): Unit = {
+            entered.countDown()
+            await(release)
+          }
+        })
+        await(entered)
+        val first = new IllegalStateException("stream close failed")
+        val second = if (reuseFailure) first else new IllegalStateException("other close failed")
+        var f: Fixture = null
+        var completed = false
+        // Empty batches isolate persistent stream reservations from worker batch charges.
+        f = new Fixture(blocks = 3, extraReportedResults = 1, batchSize = 0L,
+          closeStream = id => { if (id < 2) throw (if (id == 0) first else second) },
+          onExhausted = () => {
+            if (!completed) {
+              completed = true
+              // All streams have been scheduled behind the blocked pool worker. Complete
+              // synchronously here so no consumer races the reader's mutable future queue.
+              f.complete()
+            }
+          })
+        try {
+          val thrown = intercept[Exception](f.iterator.hasNext)
+          assert(thrown.getMessage.contains("stream close failed") ||
+            thrown.getMessage.contains("other close failed"))
+          f.assertReleased(0)
+          assert(f.decoded.get == 0)
+          if (!reuseFailure) {
+            assert(first.getSuppressed.contains(second) || second.getSuppressed.contains(first))
+          }
+          f.complete()
+          f.assertReleased(0)
+        } finally {
+          release.countDown()
+          blocker.get(timeoutSeconds, TimeUnit.SECONDS)
+          joinWorkers()
+        }
+      }
+    }
+  }
+
+  test("completion attempts every queued batch close when a close fails") {
+    withReaderPool {
+      val failure = new IllegalStateException("batch close failed")
+      val f = new Fixture(blocks = 2, closeBatch = () => throw failure)
+      assert(f.iterator.hasNext)
+      joinWorkers()
+      val thrown = intercept[Exception](f.complete())
+      assert(thrown.getMessage.contains("batch close failed"))
+      f.assertReleased(2)
+      f.complete()
+      f.assertReleased(2)
     }
   }
 

@@ -1448,54 +1448,49 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       // if we weren't able to cancel, we are going to make a best attempt at getting the future
       // and we are going to close it. The timeout is to prevent an (unlikely) infinite wait.
       // If we do timeout then this handler is going to throw.
-      var failedFuture: Option[Throwable] = None
+      var cleanupFailure: Option[Throwable] = None
+      var interrupted = false
+      def attemptCleanup(action: => Unit): Unit = {
+        try {
+          action
+        } catch {
+          case t: Throwable =>
+            if (t.isInstanceOf[InterruptedException]) {
+              interrupted = true
+            }
+            cleanupFailure match {
+              case None => cleanupFailure = Some(t)
+              case Some(first) if first ne t => first.addSuppressed(t)
+              case _ => // The same failure can be reported by more than one close.
+            }
+        }
+      }
       futuresAndCancellations
         .filter { case (_, didCancel) => !didCancel }
         .foreach { case (future, _) =>
-          try {
-            // this could either be a successful future, or it finished with exception
-            // the case when it will fail with exception is when the underlying stream is closed
-            // as part of the shutdown process of the task.
+          attemptCleanup {
+            // A worker can finish with an exception when task shutdown closes its stream.
             future.get(10, TimeUnit.MILLISECONDS).foreach(_.close())
-          } catch {
-            case t: Throwable =>
-              // this is going to capture the first exception and not worry about others
-              // because we probably don't want to spam the UI or log with an exception per
-              // block we are fetching
-              if (failedFuture.isEmpty) {
-                failedFuture = Some(t)
-              }
           }
         }
       futures.clear()
 
       var batch = queued.poll()
       while (batch != null) {
-        batch._2.safeClose()
+        attemptCleanup { batch._2.safeClose() }
         batch = queued.poll()
       }
 
-      // close any materialized BlockState objects that are holding onto netty buffers or
-      // file descriptors
-      pendingIts.safeClose()
+      // A failed close must not prevent releasing the remaining buffers, file descriptors,
+      // or codec reservations, including streams whose workers were cancelled before starting.
+      pendingIts.foreach { block => attemptCleanup { block.close() } }
       pendingIts.clear()
-      activeBlockStates.keySet().forEach { block => block.close() }
-      try {
-        if (fallbackIter != null) {
-          fallbackIter.close()
-        }
-      } catch {
-        case t: Throwable =>
-          if (failedFuture.isEmpty) {
-            failedFuture = Some(t)
-          } else {
-            failedFuture.get.addSuppressed(t)
-          }
-      } finally {
-        failedFuture.foreach { e =>
-          throw e
-        }
+      activeBlockStates.keySet().forEach { block => attemptCleanup { block.close() } }
+      if (fallbackIter != null) {
+        attemptCleanup { fallbackIter.close() }
       }
+      if (interrupted) Thread.currentThread().interrupt()
+      cleanupFailure.foreach(throw _)
     }
 
     override def hasNext: Boolean = {
