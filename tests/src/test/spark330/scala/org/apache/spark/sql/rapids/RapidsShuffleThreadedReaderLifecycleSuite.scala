@@ -1,0 +1,210 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["330","350"],"carryForward":"all"}
+spark-rapids-shim-json-lines ***/
+package org.apache.spark.sql.rapids
+
+import java.io.{ByteArrayInputStream, InputStream}
+import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
+
+import scala.reflect.ClassTag
+
+import com.nvidia.spark.rapids.{BaseSerializedTableIterator, GpuColumnarBatchSerializer}
+import com.nvidia.spark.rapids.Arm.withResource
+import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.{mock, when}
+import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Seconds, Span}
+
+import org.apache.spark.{MapOutputTracker, TaskContext}
+import org.apache.spark.serializer.{DeserializationStream, SerializerInstance, SerializerManager}
+import org.apache.spark.shuffle.FetchFailedException
+import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.storage.{BlockId, BlockManager, RapidsShuffleBlockFetcherIterator,
+  ShuffleBlockId}
+
+class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLimits {
+  private val timeoutSeconds = 10L
+
+  private def await(latch: CountDownLatch): Unit = {
+    assert(latch.await(timeoutSeconds, TimeUnit.SECONDS), "Timed out waiting for reader worker")
+  }
+
+  private class Fixture(blocks: Int = 1, decode: () => Unit = () => ()) {
+    val context = TaskContext.empty()
+    val streamCloses = new AtomicInteger
+    val batchCloses = new AtomicInteger
+    val decoded = new AtomicInteger
+    val limiter = new BytesInFlightLimiter(1024)
+    val reservation = new ZstdCodecReservation(limiter, (_, _) => 100L)
+    private val opened = new AtomicInteger
+    private val serializer = mock(classOf[GpuColumnarBatchSerializer])
+    private val instance = mock(classOf[SerializerInstance])
+    when(serializer.newInstance()).thenReturn(instance)
+    when(instance.deserializeStream(any(classOf[InputStream]))).thenAnswer { _ =>
+      val batches = new BaseSerializedTableIterator {
+        private var remaining = true
+        override def hasNext: Boolean = remaining
+        override def peekNextBatchSize(): Option[Long] = if (remaining) Some(1L) else None
+        override def next(): (Int, ColumnarBatch) = {
+          // A worker must not mark the task failed if cancellation closes its stream.
+          assert(TaskContext.get() == null)
+          decode()
+          remaining = false
+          decoded.incrementAndGet()
+          (0, new ColumnarBatch(Array.empty) {
+            override def close(): Unit = {
+              batchCloses.incrementAndGet()
+              super.close()
+            }
+          })
+        }
+      }
+      new DeserializationStream {
+        override def readObject[T: ClassTag](): T = throw new UnsupportedOperationException
+        override def close(): Unit = ()
+        override def asKeyValueIterator: Iterator[(Any, Any)] = batches
+      }
+    }
+    private val dependency = mock(classOf[GpuShuffleDependency[Int, Int, Int]])
+    when(dependency.serializer).thenReturn(serializer)
+    private val handle = new ShuffleHandleWithMetrics[Int, Int, Int](1, Map.empty, dependency)
+    private val reader = new RapidsShuffleThreadedReaderBase[Int, Int](handle, context,
+      context.taskMetrics.createTempShuffleReadMetrics(), 1024,
+      mock(classOf[SerializerManager]), mock(classOf[BlockManager]),
+      mock(classOf[MapOutputTracker]), numReaderThreads = 2) {
+      override def getMapSizes: GetMapSizesResult = GetMapSizesResult(Iterator.empty, false)
+    }
+    private val fetcher = mock(classOf[RapidsShuffleBlockFetcherIterator])
+    when(fetcher.hasNext).thenAnswer(_ => opened.get < blocks)
+    when(fetcher.resultCount).thenAnswer(_ => blocks - opened.get)
+    when(fetcher.next()).thenAnswer { _ =>
+      val id = opened.getAndIncrement()
+      val stream = new ByteArrayInputStream(Array.emptyByteArray) {
+        override def close(): Unit = { streamCloses.incrementAndGet() }
+      }
+      (ShuffleBlockId(1, id.toLong, 0): BlockId, reservation.prepare(stream))
+    }
+    val iterator: Iterator[(Any, Any)] =
+      new reader.RapidsShuffleThreadedBlockIterator(fetcher, serializer,
+        Some(reservation))
+
+    def complete(): Unit = context.markTaskCompleted(None)
+
+    def assertReleased(expectedBatches: Int): Unit = {
+      assert(streamCloses.get == blocks)
+      assert(batchCloses.get == expectedBatches)
+      assert(limiter.getBytesInFlight == 0)
+    }
+  }
+
+  private def withReaderPool(f: => Unit): Unit = {
+    // One pool worker makes the barrier FIFO; the reader still uses its threaded path.
+    RapidsShuffleInternalManagerBase.startThreadPoolIfNeeded(0, 1)
+    implicit val signaler: Signaler = ThreadSignaler
+    try failAfter(Span(30, Seconds))(f) finally RapidsShuffleInternalManagerBase.stopThreadPool()
+  }
+
+  private def joinWorkers(): Unit = {
+    RapidsShuffleInternalManagerBase.queueReadTask(new Callable[Unit] {
+      override def call(): Unit = ()
+    }).get(timeoutSeconds, TimeUnit.SECONDS)
+  }
+
+  test("exhaustion settles a worker whose last queued batch was already consumed") {
+    withReaderPool {
+      val f = new Fixture(blocks = 2)
+      try {
+        assert(f.iterator.hasNext)
+        joinWorkers()
+        assert(f.decoded.get == 2)
+        for (_ <- 0 until 2) {
+          withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        }
+        // The second future is still pending in the reader, but its output was consumed.
+        assert(!f.iterator.hasNext)
+        assert(!f.iterator.hasNext)
+        intercept[NoSuchElementException](f.iterator.next())
+      } finally f.complete()
+      f.assertReleased(2)
+    }
+  }
+
+  test("worker fetch failure is unwrapped and registered on the consuming task") {
+    withReaderPool {
+      val failure = new java.util.concurrent.atomic.AtomicReference[FetchFailedException]
+      val f = new Fixture(decode = () => {
+        val error = new FetchFailedException(null, 1, 0L, 0, 0, "worker fetch failure")
+        failure.set(error)
+        throw error
+      })
+      try {
+        val thrown = intercept[FetchFailedException](f.iterator.hasNext)
+        assert(thrown eq failure.get)
+        assert(f.context.fetchFailed.contains(thrown))
+      } finally f.complete()
+      f.assertReleased(0)
+    }
+  }
+
+  test("completion closes a queued batch exactly once") {
+    withReaderPool {
+      val f = new Fixture
+      try {
+        assert(f.iterator.hasNext)
+        joinWorkers()
+      } finally f.complete()
+      assert(!f.iterator.hasNext)
+      f.assertReleased(1)
+    }
+  }
+
+  test("completion racing a late publication closes its batch and stream exactly once") {
+    withReaderPool {
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val f = new Fixture(decode = () => {
+        entered.countDown()
+        await(release)
+      })
+      val consumer = Executors.newSingleThreadExecutor()
+      val result = consumer.submit(new Callable[Boolean] {
+        override def call(): Boolean = f.iterator.hasNext
+      })
+      try {
+        await(entered)
+        f.complete()
+        assert(f.streamCloses.get == 1)
+        release.countDown()
+        assert(!result.get(timeoutSeconds, TimeUnit.SECONDS))
+        joinWorkers()
+        assert(f.decoded.get == 1)
+        assert(!f.iterator.hasNext)
+        assert(f.context.fetchFailed.isEmpty)
+        f.assertReleased(1)
+      } finally {
+        release.countDown()
+        consumer.shutdownNow()
+        assert(consumer.awaitTermination(timeoutSeconds, TimeUnit.SECONDS))
+        f.complete()
+      }
+    }
+  }
+}
