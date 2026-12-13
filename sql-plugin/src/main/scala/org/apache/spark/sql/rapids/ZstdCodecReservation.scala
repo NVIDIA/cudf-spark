@@ -21,7 +21,6 @@ import java.io.{InputStream, PushbackInputStream}
 import scala.util.control.NonFatal
 
 import com.nvidia.spark.rapids.Arm.closeOnExcept
-import com.nvidia.spark.rapids.jni.ZstdMemoryEstimator
 import org.apache.commons.io.IOUtils
 
 import org.apache.spark.internal.Logging
@@ -29,7 +28,8 @@ import org.apache.spark.internal.Logging
 /** Task-thread ownership of a reservation before the fetcher returns its stream. */
 private[spark] class ZstdCodecReservation(
     val limiter: BytesInFlightLimiter,
-    estimate: (Array[Byte], Int) => Long = ZstdMemoryEstimator.estimateDStreamSize)
+    // TEMPORARY CI bypass: revert this commit once the JNI estimator is published.
+    estimate: (Array[Byte], Int) => Long = (_, _) => ZstdCodecReservation.FALLBACK_BYTES)
     extends Logging {
   private var overhead: Option[Long] = None
   private var pending = 0L
