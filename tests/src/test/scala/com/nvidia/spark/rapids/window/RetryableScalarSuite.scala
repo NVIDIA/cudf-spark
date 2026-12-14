@@ -31,9 +31,9 @@ class RetryableScalarSuite extends AnyFunSuite {
       state.checkpoint()
 
       second = makeScalar()
+      state.update(Some(second))
       assert(first ne second)
       assert(first == second)
-      state.update(Some(second))
 
       assert(first.getScalarHandle !== 0L)
       assert(second.getScalarHandle !== 0L)
@@ -60,9 +60,9 @@ class RetryableScalarSuite extends AnyFunSuite {
       state.checkpoint()
 
       second = Scalar.fromBool(false)
+      state.update(Some(second))
       assert(first ne second)
       assert(first == second)
-      state.update(Some(second))
 
       state.restore()
       assert(second.getScalarHandle === 0L)
