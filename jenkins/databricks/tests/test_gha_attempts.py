@@ -641,3 +641,90 @@ class GhaAttemptsTest(unittest.TestCase):
                 patch.dict(sys.modules, workload=self.adapter), self.assertRaises(SystemExit) as exited:
             attempts.main()
         self.assertEqual(exited.exception.code, 2)
+
+    def test_build_only_and_targeted_lifecycle_targets_validation_and_retry(self):
+        self.discover.return_value = {"17.3": "4.0.0", "18.3": "4.1.0"}
+        self.adapter.attempt_env.side_effect = (
+            lambda profile, runtime, spark, mode, reduced, scratch, targets=None: {
+                **self.env,
+                "EXTRA_ENVS": f"TEST_MODE={mode},REDUCED_IT={str(reduced).lower()}",
+                **({"DB_TARGETS_JSON": json.dumps(targets)} if targets is not None else {}),
+            }
+        )
+
+        # BUILD_ONLY executes only the build phase and skips test phase cleanly.
+        self.args.operation = "run"
+        self.args.runtime, self.args.mode = "17.3", "BUILD_ONLY"
+        self.args.targets_json = None
+        self.args.state_dir = self.root / "build-only-173"
+        self.run_row()
+        self.assertEqual([c.args[0] for c in self.adapter.run_workload.call_args_list], ["build"])
+        self.assertEqual(self.api.specs[-1]["cluster_name"], "gpu-ci-42-1-17.3-BUILD_ONLY-aws2-1")
+        self.post()
+        self.assertTrue((self.args.state_dir / "cleanup-complete").is_file())
+
+        # TARGETED validates --targets-json, forwards targets to attempt_env, runs build+test, and honors retry slot.
+        self.adapter.run_workload.reset_mock()
+        self.args.operation = "run"
+        self.args.runtime, self.args.mode = "18.3", "TARGETED"
+        self.args.targets_json = json.dumps(["csv_test.py::test_a", "parquet_test.py"])
+        self.args.state_dir = self.root / "targeted-183"
+        self.run_row()
+        self.assertEqual([c.args[0] for c in self.adapter.run_workload.call_args_list], ["build", "test"])
+        self.assertEqual(self.adapter.attempt_env.call_args.kwargs["targets"], ["csv_test.py::test_a", "parquet_test.py"])
+        self.assertEqual(self.api.specs[-1]["cluster_name"], "gpu-ci-42-1-18.3-TARGETED-aws2-1")
+        self.post()
+
+        # Failed TARGETED run retries only with exact DB_RETRY_SLOT.
+        self.args.operation = "run"
+        self.args.state_dir = self.root / "targeted-fail-1"
+        self.adapter.run_workload.side_effect = [0, 12]
+        with self.assertRaisesRegex(attempts.Failure, "Test failed"):
+            self.run_row()
+        self.post()
+        for bad_slot in ("", "42:2:18.3:CI_PART1", "42:2:17.3:TARGETED"):
+            self.args.operation = "run"
+            self.args.state_dir = self.root / f"targeted-bad-{bad_slot or 'empty'}"
+            with self.subTest(bad_slot=bad_slot), patch.dict(
+                    attempts.os.environ, GITHUB_RUN_ATTEMPT="2", DB_RETRY_SLOT=bad_slot), \
+                    self.assertRaisesRegex(attempts.Failure, "rerun"):
+                self.run_row()
+        self.args.operation = "run"
+        self.args.state_dir = self.root / "targeted-retry-2"
+        self.adapter.run_workload.side_effect = None
+        with patch.dict(attempts.os.environ, GITHUB_RUN_ATTEMPT="2", DB_RETRY_SLOT="42:2:18.3:TARGETED"):
+            self.run_row()
+            self.post()
+        self.assertEqual(self.api.specs[-1]["cluster_name"], "gpu-ci-42-2-18.3-TARGETED-aws2-1")
+
+        # Invalid --targets-json fails closed before any workspace call.
+        self.client.reset_mock()
+        for mode, bad_json in (
+            ("TARGETED", None), ("TARGETED", "[]"), ("TARGETED", "{not-json"),
+            ("TARGETED", '["../bad_test.py"]'), ("CI_PART1", '["csv_test.py"]'),
+            ("BUILD_ONLY", '["csv_test.py"]'),
+        ):
+            self.args.operation = "run"
+            self.args.mode = mode
+            self.args.targets_json = bad_json
+            self.args.state_dir = self.root / f"bad-targets-{mode}-{abs(hash(bad_json))}"
+            with self.subTest(mode=mode, bad_json=bad_json), \
+                    self.assertRaisesRegex(attempts.Failure, "Invalid Databricks targets"):
+                self.run_row()
+        self.client.assert_not_called()
+
+        # CLI accepts --mode TARGETED --targets-json and --mode BUILD_ONLY.
+        output = self.root / "targeted-cli-out"
+        output.write_text("")
+        for cli_mode, extra_args in (
+            ("BUILD_ONLY", []),
+            ("TARGETED", ["--targets-json", '["csv_test.py::test_a"]']),
+        ):
+            cli_dir = self.root / f"cli-{cli_mode}"
+            with self.subTest(cli_mode=cli_mode), \
+                    patch.object(sys, "argv", ["attempts.py", "run", "--runtime", "17.3", "--mode", cli_mode,
+                                               "--candidate", str(self.args.candidate), "--merge-sha", self.args.merge_sha,
+                                               "--state-dir", str(cli_dir), *extra_args]), \
+                    patch.dict(sys.modules, workload=self.adapter), patch.object(attempts.signal, "signal"), \
+                    patch.dict(attempts.os.environ, GITHUB_OUTPUT=str(output)):
+                attempts.main()

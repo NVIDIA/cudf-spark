@@ -4,18 +4,27 @@
   Scala/shim assignments and IT shard overrides. Balance using measured durations.
 - [impact-rules.json](impact-rules.json) is the single declarative source of truth for
   standalone test impact selection (update JSON rules rather than hardcoding paths/phases in Python):
-  - `ignore_paths`: non-workload globs ignored by both standalone and Databricks selectors.
-  - `file_owners`: exact paths needing full UT **or** IT (including known `100755` launchers).
+  - `ignore_paths`: non-workload globs ignored by both standalone and Databricks selectors
+    (including `.github/workflows/*`, so unrelated workflows, configs, and selector/helper
+    edits run `CPU CI` rather than GPU suites; exact execution scripts in `file_owners` and
+    Databricks `cluster.execution_files` override this exclusion).
+  - `file_owners`: exact paths needing full UT (`"unit"`), full IT (`"integration"`), or both
+    (`"full"`), including known `100755` launchers and standalone GPU execution scripts under
+    `.github/workflows/` (overrides `ignore_paths`).
   - `path_owners`: path globs (`*` single-segment, `**` multi-directory) routing to `unit`,
-    `integration`, `databricks_only`, `databricks_shim`, or a named `module_routes` entry. Keep
-    `integration_tests/src/main/{scala,java,spark*}`, `integration_tests/src/test/resources`,
-    and `integration_tests/pom.xml` unowned so they retain full UT and IT coverage;
-    `integration_tests/src/test/{scala,spark*}` route to `unit`. `databricks_shim` entries
-    require shimpler annotation verification on both `base` and `merge` to confirm zero
-    standalone Spark targets before skipping standalone; both `databricks_only` and
-    `databricks_shim` also require controller and target [Databricks rules](../databricks-ci/paths.json) coverage.
-  - `module_routes`: named custom routing policies (e.g. `iceberg` -> full UT plus Scala 2.13 IT
-    shard 2). Every custom owner used in `path_owners` must be defined here.
+    `integration`, `databricks_only`, `product_shim` (or legacy `databricks_shim`), or a named
+    `module_routes` entry. Keep `integration_tests/src/main/{scala,java,spark*}`,
+    `integration_tests/src/test/resources`, and `integration_tests/pom.xml` unowned so they
+    retain full UT and IT coverage; `tests/**`, `sql-plugin/src/test/**`,
+    `udf-compiler/src/test/**`, and `integration_tests/src/test/{scala,spark*}` route to `unit`.
+    `product_shim` entries resolve exact affected standalone UT and IT shims via shimpler on
+    both `base` and `merge` (running full `ci_unit` on affected shims, skipping unaffected IT
+    shims, and skipping standalone completely only when zero standalone targets match and both
+    controller and target [Databricks rules](../databricks-ci/paths.json) cover the path).
+  - `module_routes`: named custom routing policies supporting `"unit": "full" | "skip" | {"scalas": [...]}`
+    and `"integration": "full" | "skip" | {"shard": 1|2, "scalas": [...]}` (e.g. `iceberg` -> full UT
+    plus Scala 2.13 IT shard 2; `delta_213` -> Scala 2.13 UT and IT). Every custom owner used in
+    `path_owners` must be defined here.
   - `ut_rules`: `full_only_suites`, `shim_dependencies` (extra `(scala, shim)` targets pulled in
     by a shim, e.g. `411` -> `2.13/401`), `versioned_path_prefixes`, and `scala_suite_mixins`
     (e.g. `RapidsTestsTrait`, `RapidsSQLTestsTrait` for AutoSparkUT targeting) consumed by `ut_impact.py`.
@@ -41,5 +50,23 @@
   a failed-jobs rerun, a cancelled group is not a passing result.
 - IT consumes the [standalone Spark archive](../../actions/spark-archive-cache/AGENTS.md).
   Never restore an AMD64 Maven cache on ARM64.
-- When changing test selection, compare parameterized case IDs per Spark shim and phase
-  against premerge logs, including `[reduced-it]`; equal totals can hide different cases.
+- Impact rules take priority over `[reduced-it]`: if impact selection needs no IT, IT workers
+  are skipped; if specific IT targets are selected under `[reduced-it]`, `it.sh` passes
+  `REDUCED_IT=true` through and `it.py` lets collected-but-skipped targets pass without
+  forcing a full-shard fallback (while still failing on test failures or missing/uncollected
+  targets). On Databricks, `[databricks]` forces `run=True` while still following path/mode/
+  runtime/target rules.
+- When migrating Scala 2.12 tests from Spark 3.3.0 to 3.4.0 (before Blossom CI is deprecated),
+  update [gpu-ci-suites.json](../../gpu-ci-suites.json) (`it-212-{1,2}` shim `330 -> 340`) and
+  [releases.json](../../actions/spark-archive-cache/releases.json) together (`3.4.0` is already
+  pre-warmed), and compare parameterized case IDs per Spark shim and phase against premerge logs,
+  including `[reduced-it]`; equal totals can hide different cases.
+- **Java/Scala package & test-class renames:** Ordinary `*Suite.scala` targeting in
+  [ut_impact.py](ut_impact.py) derives package names dynamically from file paths, so package-only
+  renames work automatically for leaf suites. However, if a rename changes `RapidsTestSettings` or
+  `org.apache.spark.sql.rapids.suites`, update [ut_impact.py](ut_impact.py) and
+  [select_impact.py](select_impact.py); if it renames suite base classes, AutoSparkUT mixins
+  (`RapidsTestsTrait`, `RapidsSQLTestsTrait`), or `full_only_suites`, update
+  [impact-rules.json](impact-rules.json); and if it changes upstream Maven coordinates/properties
+  or `pom.xml` test/shade properties (`ai.rapids.refcount.debug`, package `<include>` filters),
+  update [the Maven cache guide](../../actions/maven-cache/AGENTS.md) and sync `scala2.13/pom.xml`.

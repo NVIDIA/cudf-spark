@@ -2,26 +2,36 @@
 
 - [paths.json](paths.json) separates CPU helper-test triggers from cluster
   selection and narrowing rules (`cluster.include_regex`, `cluster.exclude_regex`,
-  `cluster.exclusive_files`, `cluster.delta_only`, `cluster.single_runtime`). Edit
+  `cluster.exclusive_files`, `cluster.execution_files`, `cluster.delta_only`,
+  `cluster.single_runtime`, `cluster.targeted`, `cluster.build_only_prefixes`). Edit
   [paths.json](paths.json) rather than [select-impact.py](select-impact.py) to adjust
   narrowing paths, exclusions, or markers. `cluster.exclude_regex` suppresses cluster runs
-  for offline helper tests (`jenkins/databricks/tests/`, `.github/workflows/databricks-ci/test_*.py`)
-  only when present on both controller and base (intersected like `ignore_paths`, never overriding
-  `exclusive_files`). Both GPU selectors ignore the same
+  for offline helper tests (`jenkins/databricks/tests/`) and unrelated `.github/workflows/` files
+  (validated by `CPU CI` instead of GPU clusters) only when present on both controller and base
+  (intersected like `ignore_paths`, never overriding `exclusive_files` or `execution_files`). Both GPU selectors ignore the same
   [non-workload paths](../gpu-ci/impact-rules.json) and share Git/shimpler helpers in
   [impact_common.py](../gpu-ci/impact_common.py). Reserve
-  `cluster.exclusive_files` for DB-only scripts under `jenkins/databricks/`:
-  editing one selects Databricks without requiring standalone tests.
-  [select-impact.py](select-impact.py) reads `delta_only` and `single_runtime`
-  from `base:paths.json` (failing closed to full `CI_PART1`/`CI_PART2` and all
-  DBRs when absent on an older target branch), narrows to `DELTA_LAKE_ONLY`
-  (`db-<runtime>-delta`) only when all non-ignored paths match `delta_only` and
-  every test function/method in matched test files is AST-verified on both base
-  and merge with a marker in `required_markers`, and narrows `runtimes` only
-  when every non-ignored path matches `single_runtime` and is verified
+  `cluster.exclusive_files` for DB-only scripts under `jenkins/databricks/`
+  (editing one selects Databricks without requiring standalone tests) and
+  `cluster.execution_files` for Databricks execution scripts under `.github/workflows/`
+  (overrides `ignore_paths` and `exclude_regex` for Databricks without triggering standalone).
+  [select-impact.py](select-impact.py) reads `delta_only`, `single_runtime`,
+  `targeted`, and `build_only_prefixes` strictly from `base:paths.json`
+  (failing closed to full `CI_PART1`/`CI_PART2` and all DBRs when absent on an
+  older target branch). `[databricks]` forces `run=True` while still applying
+  mode/runtime/target narrowing: pure Python IT diffs narrow via
+  `gpu-ci/it_impact.affected_cases` (respecting `cluster.targeted` exclusions and
+  `max_targets`) to `TARGETED` (`db-<runtime>-targeted`) or `DELTA_LAKE_ONLY`
+  (`db-<runtime>-delta`) with `targets` passed via `DB_TARGETS_JSON` /
+  `--targets-json` (never `EXTRA_ENVS`); non-path-triggered `[databricks]` PRs
+  whose non-empty effective paths all match `cluster.build_only_prefixes` run
+  `BUILD_ONLY` (`db-<runtime>-build`, build phase only, while workflow/doc-only
+  PRs with explicit `[databricks]` keep full `CI_PART1`/`CI_PART2`); pure Delta diffs narrow
+  to `DELTA_LAKE_ONLY` only when every test in matched test files is AST-verified
+  on both base and merge with a marker in `required_markers`; and `runtimes`
+  narrows only when every effective path matches `single_runtime` and is verified
   single-DBR on both base and merge via `shimpler` (`carryForward=none`) or an
-  exclusive `delta-spark<shim>` module. `[databricks]` forces full
-  `CI_PART1`/`CI_PART2` across all DBRs. Keep workspace tokens on the runner,
+  exclusive `delta-spark<shim>` module. Keep workspace tokens on the runner,
   out of build and test commands sent to the cluster.
 - [runtimes.py](runtimes.py) reads the Scala 2.13 release profiles and the
   corresponding `DatabricksShimVersion` declarations. Use that result for
@@ -47,3 +57,10 @@
 - [CPU CI](../cpu-ci.sh) runs these helper tests for changes matching `helper_tests`
   in [paths.json](paths.json). Cover selection, failed-only retries and cleanup
   without allocating clusters.
+- **Java/Scala package & artifact renames:** When renaming plugin packages,
+  Spark entry-point classes, or shaded JAR artifact names, audit and update
+  [test.sh](../../../jenkins/databricks/test.sh) (`RapidsShuffleManager`),
+  [common_vars.sh](../../../jenkins/databricks/common_vars.sh) (`PCBS_CONF`),
+  [cudf_udf_test.sh](../../../jenkins/databricks/cudf_udf_test.sh) (`rapids-4-spark_*.jar`),
+  and [workload_v2.py](../../../jenkins/databricks/workload_v2.py) (`PLUGIN_JAR_RE`), and add
+  `[databricks]` to the PR title if the migration diff does not touch a Databricks-matched path.
