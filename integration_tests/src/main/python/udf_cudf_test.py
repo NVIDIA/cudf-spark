@@ -1,4 +1,4 @@
-# Copyright (c) 2020-2023, NVIDIA CORPORATION.
+# Copyright (c) 2020-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,6 +14,7 @@
 
 import pytest
 
+from asserts import assert_equal_with_local_sort
 from conftest import is_at_least_precommit_run
 from data_gen import copy_and_update
 
@@ -72,7 +73,11 @@ def _assert_cpu_gpu(cpu_func, gpu_func, cpu_conf={}, gpu_conf={}, is_sort=False)
     print('### WRITE: GPU TOOK {} CPU TOOK {} ###'.format(
         gpu_end - gpu_start, cpu_end - cpu_start))
     if is_sort:
-        assert cpu_ret.sort() == gpu_ret.sort()
+        # list.sort() returns None, so the old comparison never checked anything. Sort locally in a
+        # NaN-aware way and compare with assert_equal, since some of these results contain NaN.
+        # assert_equal also compares Row field names, so the CPU and GPU queries must name their
+        # output columns the same way.
+        assert_equal_with_local_sort(cpu_ret, gpu_ret)
     else:
         assert cpu_ret == gpu_ret
 
@@ -241,11 +246,11 @@ def test_group_agg(enable_cudf_udf):
 
     def cpu_run(spark):
         df = _create_df(spark)
-        return df.groupby("id").agg(_sum_cpu_func(df.v)).collect()
+        return df.groupby("id").agg(_sum_cpu_func(df.v).alias("sum_v")).collect()
 
     def gpu_run(spark):
         df = _create_df(spark)
-        return df.groupby("id").agg(_sum_gpu_func(df.v)).collect()
+        return df.groupby("id").agg(_sum_gpu_func(df.v).alias("sum_v")).collect()
 
     conf = copy_and_update(_conf, {
         # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
@@ -269,12 +274,12 @@ def test_sql_group(enable_cudf_udf):
 
     def cpu_run(spark):
         _ = spark.udf.register("sum_cpu_udf", _sum_cpu_func)
-        q = "SELECT sum_cpu_udf(v1) FROM VALUES (3, 0), (2, 0), (1, 1) tbl(v1, v2) GROUP BY v2"
+        q = "SELECT sum_cpu_udf(v1) AS sum_v FROM VALUES (3, 0), (2, 0), (1, 1) tbl(v1, v2) GROUP BY v2"
         return spark.sql(q).collect()
 
     def gpu_run(spark):
         _ = spark.udf.register("sum_gpu_udf", _sum_gpu_func)
-        q = "SELECT sum_gpu_udf(v1) FROM VALUES (3, 0), (2, 0), (1, 1) tbl(v1, v2) GROUP BY v2"
+        q = "SELECT sum_gpu_udf(v1) AS sum_v FROM VALUES (3, 0), (2, 0), (1, 1) tbl(v1, v2) GROUP BY v2"
         return spark.sql(q).collect()
 
     conf = copy_and_update(_conf, {
