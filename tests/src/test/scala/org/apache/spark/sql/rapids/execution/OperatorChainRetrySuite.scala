@@ -93,6 +93,9 @@ class OperatorChainRetrySuite extends RmmSparkRetrySuiteBase {
     val buffer = withResource(new SerializeBatchDeserializeHostBuffer(batch)) { obj =>
       SerializationUtils.clone(obj)
     }
+    // `GpuColumnVector.from` copies each column to a NEW device vector owning its own
+    // ref; close the batch once the (deep-cloned) host buffer no longer needs it.
+    batch.close()
     val payload = GpuBroadcastExchangeExecBase.makeBroadcastBatch(
       Array(buffer), buildAttrs, NoopMetric, NoopMetric, NoopMetric, spark.sessionState.conf)
     spark.sparkContext.broadcast(payload.asInstanceOf[Any])
