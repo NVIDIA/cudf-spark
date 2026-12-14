@@ -24,6 +24,7 @@ import java.util.{Collections, Set => JSet}
 import com.nvidia.spark.rapids.{FQSuiteName, GpuDeltaWrite, GpuMetric, GpuRowToColumnarExec,
   GpuScan, GpuWrite, RapidsConf, TargetSize}
 import com.nvidia.spark.rapids.shims.{GpuBatchScanExec, ReplaceDataExecShim, WriteDeltaExecShim}
+import org.mockito.Mockito.{mock, when}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.{ShuffleDependency, SparkEnv, TaskContext}
@@ -262,14 +263,19 @@ class GpuV2RowLevelWriteSummarySuite extends AnyFunSuite with FQSuiteName {
         RowLevelOperation.Command.DELETE,
         RowLevelOperation.Command.MERGE
       ).foreach { cmd =>
-        val cpuReplace = ReplaceDataExec(
-          child, () => (), emptyReplaceProjections, new StubGpuWrite, cmd, "t")
+        // Spark 5 changes the CPU constructors, but the fields used by the shims are stable.
+        val cpuReplace = mock(classOf[ReplaceDataExec])
+        when(cpuReplace.rowLevelCommand).thenReturn(cmd)
+        when(cpuReplace.refreshCache).thenReturn(() => ())
+        when(cpuReplace.projections).thenReturn(emptyReplaceProjections)
         val gpuReplace = ReplaceDataExecShim.convertToGpu(
           cpuReplace, child, new StubGpuWrite).asInstanceOf[GpuReplaceDataExec]
         assert(gpuReplace.rowLevelCommand === Some(cmd))
 
-        val cpuDelta = WriteDeltaExec(
-          child, () => (), emptyDeltaProjections, new StubGpuDeltaWrite, cmd, "t")
+        val cpuDelta = mock(classOf[WriteDeltaExec])
+        when(cpuDelta.rowLevelCommand).thenReturn(cmd)
+        when(cpuDelta.refreshCache).thenReturn(() => ())
+        when(cpuDelta.projections).thenReturn(emptyDeltaProjections)
         val gpuDelta = WriteDeltaExecShim.convertToGpu(
           cpuDelta, child, new StubGpuDeltaWrite).asInstanceOf[GpuWriteDeltaExec]
         assert(gpuDelta.rowLevelCommand === Some(cmd))

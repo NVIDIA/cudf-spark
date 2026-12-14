@@ -29,7 +29,6 @@ class RapidsTestSettings extends BackendTestSettings {
 
   enableSuite[RapidsXPathFunctionsSuite]
   enableSuite[RapidsApproximatePercentileQuerySuite]
-    .exclude("percentile_approx(col, ...), input rows contains null, with group by", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14634"))
     .exclude("SPARK-32908: maximum target error in percentile_approx", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14635"))
   enableSuite[RapidsDataFrameReaderWriterSuite]
   enableSuite[RapidsInsertSuite]
@@ -557,9 +556,7 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsPersistedViewTestSuite]
   enableSuite[RapidsRowDataSourceStrategySuite]
   enableSuite[RapidsConfigBehaviorSuite]
-  // P1 recovery: restore each case after its linked issue is fixed and CPU/GPU pass.
   enableSuite[RapidsHigherOrderFunctionsSuite]
-    .exclude("MapZipWith", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/16858"))
   enableSuite[RapidsLiteralExpressionSuite]
   enableSuite[RapidsNondeterministicSuite]
   // The timestamp tests use the SPARK-40851 zone list in the shared RAPIDS replacements.

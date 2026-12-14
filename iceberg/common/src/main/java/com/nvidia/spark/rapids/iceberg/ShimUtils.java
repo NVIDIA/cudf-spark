@@ -42,6 +42,7 @@ import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.schema.SchemaWithPartnerVisitor;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType;
 import org.apache.iceberg.spark.source.GpuSparkScan;
 import org.apache.iceberg.types.Type;
@@ -109,9 +110,27 @@ public class ShimUtils {
     }
 
     public static IntPredicate rowGroupFilter(
-            ParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
-            Expression filter, boolean caseSensitive, GpuMetric dictFilterTime) {
-        return IMPL.rowGroupFilter(reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime);
+            ParquetFileReader reader, IcebergInputFile inputFile, ParquetReadOptions options,
+            Schema requiredSchema, MessageType fileSchema, Expression filter,
+            boolean caseSensitive, GpuMetric dictFilterTime, GpuMetric dictLoadTime,
+            GpuMetric bloomFilterTime, GpuMetric bloomLoadTime,
+            int dictHeaderReadBytes, int dictMaxInitialReadBytes, int dictMaxPageBytes) {
+        return IMPL.rowGroupFilter(
+                reader, inputFile, options, requiredSchema, fileSchema, filter, caseSensitive,
+                dictFilterTime, dictLoadTime, bloomFilterTime, bloomLoadTime,
+                dictHeaderReadBytes, dictMaxInitialReadBytes, dictMaxPageBytes);
+    }
+
+    public static int bloomFilterLength(ColumnChunkMetaData column) {
+        return IMPL.bloomFilterLength(column);
+    }
+
+    public static boolean hasWriteDefault(Types.NestedField field) {
+        return IMPL.hasWriteDefault(field);
+    }
+
+    public static IcebergDefaultAccessor newDefaultAccessor() {
+        return IMPL.newDefaultAccessor();
     }
 
     public static int rowIdFieldId() {

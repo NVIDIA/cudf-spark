@@ -47,6 +47,9 @@ import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.util.{ShutdownHookManager, ThreadUtils, Utils}
 
 object TrampolineUtil {
+  /** `text` redacted by `spark.sql.redaction.string.regex`. */
+  def redact(text: String): String = Utils.redact(SQLConf.get.stringRedactionPattern, text)
+
   def doExecuteBroadcast[T](child: SparkPlan): Broadcast[T] = child.doExecuteBroadcast()
 
   def isSupportedRelation(mode: BroadcastMode): Boolean =

@@ -1055,9 +1055,19 @@ abstract class GpuSum(
     }
   }
 
+  override def windowOutput(result: ColumnVector, isRunningBatched: Boolean): ColumnVector = {
+    // A batch-local prefix may exceed the result bounds even when the full prefix is valid.
+    // The running fixer must add the previous batch's sum before checking bounds or casting.
+    if (isRunningBatched) {
+      result.incRefCount()
+    } else {
+      windowOutput(result)
+    }
+  }
+
   // RUNNING WINDOW
   override def newFixer(): BatchedRunningWindowFixer =
-    new SumBinaryFixer(resultType, failOnErrorOverride)
+    new SumBinaryFixer(resultType, failOnErrorOverride, internalSumForWindowDataType)
 
   override def groupByScanInputProjection(isRunningBatched: Boolean): Seq[Expression] =
     windowInputProjection
@@ -1072,13 +1082,8 @@ abstract class GpuSum(
   override def scanAggregation(isRunningBatched: Boolean): Seq[AggAndReplace[ScanAggregation]] =
     Seq(AggAndReplace(ScanAggregation.sum(), Some(ReplacePolicy.PRECEDING)))
 
-  override def scanCombine(isRunningBatched: Boolean, cols: Seq[ColumnVector]): ColumnVector = {
-    if (internalSumForWindowDataType != resultType) {
-      GpuCast.doCast(cols.head, internalSumForWindowDataType, resultType, castOptions)
-    } else {
-      cols.head.incRefCount()
-    }
-  }
+  override def scanCombine(isRunningBatched: Boolean, cols: Seq[ColumnVector]): ColumnVector =
+    windowOutput(cols.head, isRunningBatched)
 }
 
 /** Sum aggregation for non-decimal types */
@@ -1226,17 +1231,6 @@ abstract class GpuDecimalSum(
   override def windowOutput(result: ColumnVector): ColumnVector = {
     // Check for overflow
     GpuCast.checkNFixDecimalBounds(result, dt, failOnErrorOverride)
-  }
-
-  override def scanCombine(isRunningBatched: Boolean, cols: Seq[ColumnVector]): ColumnVector = {
-    // We do bounds checks if we are not going to use the running fixer and it is decimal
-    // The fixer will do the bounds checks for us on the actual final values.
-    if (!isRunningBatched) {
-      // Check for overflow
-      GpuCast.checkNFixDecimalBounds(cols.head, dt, failOnErrorOverride)
-    } else {
-      super.scanCombine(isRunningBatched, cols)
-    }
   }
 }
 

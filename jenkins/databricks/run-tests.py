@@ -242,6 +242,7 @@ def main():
 
     test_command = [
         "env",
+        "DB_TEST_LAYOUT=legacy",  # Preserve the existing SSH split, including Blossom premerge.
         "LOCAL_JAR_PATH=%s" % params.jar_path,
         "SPARK_CONF=%s" % params.spark_conf,
         "BASE_SPARK_VERSION=%s" % params.base_spark_pom_version,
