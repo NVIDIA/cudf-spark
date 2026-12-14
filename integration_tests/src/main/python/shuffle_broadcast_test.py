@@ -397,6 +397,49 @@ def test_executor_broadcast_scalar_subquery(aqe, location, scalar):
 
 
 @ignore_order(local=True)
+@pytest.mark.parametrize('aqe', ['false', 'true'])
+def test_executor_broadcast_scalar_subquery_shared_build_control(aqe):
+    _require_ucx()
+
+    def query(spark):
+        return spark.sql("""SELECT /*+ BROADCAST(d) */ a.id AS probe, d.id AS build
+            FROM (SELECT * FROM range(10000) WHERE id < (
+              SELECT /*+ BROADCAST(b) */ max(x.id)
+              FROM range(7) x JOIN range(10) b ON x.id % 100 = b.id)) a
+            JOIN range(10) d ON a.id % 100 = d.id""")
+
+    def check_sharing(cpu_plan, gpu_plan):
+        nodes = _subquery_plan_nodes(gpu_plan)
+        if aqe == 'true':
+            joins = [node for node in nodes
+                     if node.getClass().getSimpleName() == 'GpuBroadcastHashJoinExec']
+            assert len(joins) == 2, gpu_plan.toString()
+            exchanges = [join.broadcastExchange() for join in joins]
+            assert len({exchange.id() for exchange in exchanges}) == 1, gpu_plan.toString()
+            for exchange in exchanges:
+                assert_metric_unset_or_zero(exchange, 'driverlessBuildBytes')
+                assert_metric_unset_or_zero(exchange, 'driverlessStageFallbacks')
+            assert plan_metric(exchanges[0], 'dataSize') > 0
+        else:
+            joins = [node for node in nodes
+                     if node.getClass().getSimpleName() == 'GpuDriverlessBroadcastHashJoinExec']
+            assert len(joins) == 2, gpu_plan.toString()
+            builds = []
+            for join in joins:
+                build = join.buildPlan()
+                while build.getClass().getSimpleName() == 'ReusedExchangeExec':
+                    build = build.child()
+                builds.append(build)
+                assert_metric_unset_or_zero(join.fallbackBroadcast(), 'collectTime')
+            assert len({build.id() for build in builds}) == 1, gpu_plan.toString()
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=dict(_conf, **{'spark.sql.adaptive.enabled': aqe,
+                                  'spark.sql.exchange.reuse': 'true'}),
+        gpu_plan_assertion=check_sharing, require_non_empty=True)
+
+
+@ignore_order(local=True)
 @allow_non_gpu('EmptyRelationExec')
 @pytest.mark.parametrize('aqe', ['false', 'true'])
 @pytest.mark.parametrize('empty', [False, True])

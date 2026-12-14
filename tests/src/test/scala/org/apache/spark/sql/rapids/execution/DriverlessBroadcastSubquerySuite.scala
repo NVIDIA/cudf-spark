@@ -165,6 +165,14 @@ class DriverlessBroadcastSubquerySuite extends AnyFunSuite with BeforeAndAfterAl
         aqe, driverless = true)
     }
 
+    test(s"the scalar and parent shared-build control with AQE=$aqe") {
+      assertParent(physical("""SELECT /*+ BROADCAST(d) */ a.id, d.id
+        FROM (SELECT * FROM range(10000) WHERE id < (
+          SELECT /*+ BROADCAST(b) */ MAX(x.id)
+          FROM range(7) x JOIN range(10) b ON x.id % 100 = b.id)) a
+        JOIN range(10) d ON a.id % 100 = d.id""", aqe), aqe, driverless = !aqe)
+    }
+
     Seq(false, true).foreach { buildLeft =>
       Seq(false, true).foreach { projectLeft =>
         test(s"residual scalar projectLeft=$projectLeft buildLeft=$buildLeft AQE=$aqe") {
