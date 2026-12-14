@@ -90,9 +90,7 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     private def bhj(joinType: JoinType, left: SparkPlan, right: SparkPlan,
         leftKeys: Seq[Attribute], rightKeys: Seq[Attribute]): GpuBroadcastHashJoinExec = {
       new GpuBroadcastHashJoinExec(
-        leftKeys, rightKeys, joinType, GpuBuildRight, None, left, right, false) {
-        override def nodeName: String = "GpuBroadcastHashJoin"
-      }
+        leftKeys, rightKeys, joinType, GpuBuildRight, None, left, right, false)
     }
 
     // The opening link: left stream keys fa, right build keys fk (distinct attrs).
@@ -160,19 +158,60 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     val result = OperatorChainRule.analyze(parts.factJoin)
     assert(result.left.exists(_.reason.contains("not an eligible dim lookup")))
   }
+  test("apply descends beneath a refused inner top and rewrites the LO chain below (BLK-1)") {
+    val parts = new ChainParts(1)
+    // The regate regression shape: an INNER join on top whose own chain is refused (its
+    // left child is the dim LO join, not a stream) — the entry-gate refusal must keep the
+    // inner node STOCK while apply's fallback descent still reaches the eligible LO chain
+    // beneath it. ChainParts(1) builds inner top + 1 LO dim beneath, exactly the prescribed
+    // `Inner(LeftOuter(...), F1)` shape read top-down.
+    val loChainTop = parts.dimJoins.last
+    val stacked = new GpuBroadcastHashJoinExec(
+      Seq(parts.dimJoins.head.leftKeys.head), Seq(parts.dimBuilds.last.output.head), Inner,
+      GpuBuildRight, None, loChainTop, parts.dimBuilds.last, false)
+    val conf = new org.apache.spark.sql.internal.SQLConf()
+    conf.setConfString(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED.key,
+      "false")
+    conf.setConfString("spark.cudf.sql.operatorChainSelection.enabled", "true")
+    val applied = org.apache.spark.sql.internal.SQLConf.withExistingConf(conf) {
+      OperatorChainRule.apply(stacked)
+    }
+    // The inner top stays stock (rewriting it would DROP the join); plan rewrites copy the
+    // node, so stockness is judged by the node CLASS and its own join semantics, not by
+    // instance identity. Beneath it the LO chain's top becomes the boundary wrapper over
+    // the UNMODIFIED LO subtree.
+    assert(applied.isInstanceOf[GpuBroadcastHashJoinExec] &&
+        !applied.isInstanceOf[GpuChainMaterializeExec],
+      "the refused inner top must remain a stock broadcast hash join")
+    assert(applied.asInstanceOf[GpuBroadcastHashJoinExec].joinType == Inner,
+      "the stock top keeps its own join semantics")
+    val wrapperChild = applied.children.head
+    assert(wrapperChild.isInstanceOf[GpuChainMaterializeExec],
+      "apply must still rewrite the eligible LO chain beneath the refused inner top")
+    val wrapper = wrapperChild.asInstanceOf[GpuChainMaterializeExec]
+    assert(wrapper.child eq loChainTop,
+      "the rewritten LO chain keeps the stock subtree untouched")
+    assert(wrapper.chainLength == 2,
+      "the wrapper records the LO chain's link count for explain")
+  }
+
+  test("lone left-outer link is refused: chain requires at least two links (BLK-2)") {
+    val parts = new ChainParts(0, factJoinType = LeftOuter)
+    // A single LO dim lookup over a plain stream has no chain (zero savings) and would
+    // lose the stock DistinctHashPlan / HASH_TABLE_REUSE handling — analyze refuses it, so
+    // apply keeps it stock.
+    val result = OperatorChainRule.analyze(parts.factJoin)
+    assert(result.left.exists(_.reason.contains("chain requires at least two links")))
+  }
 
   test("conditional link is refused with the condition reason") {
     val parts = new ChainParts(1)
     val conditional = new GpuBroadcastHashJoinExec(
       Seq(parts.factStream.output.head), Seq(parts.factBuild.output.head), Inner,
-      GpuBuildRight, Some(Literal(true)), parts.factStream, parts.factBuild, false) {
-      override def nodeName: String = "GpuBroadcastHashJoin"
-    }
+      GpuBuildRight, Some(Literal(true)), parts.factStream, parts.factBuild, false) 
     val dim = new GpuBroadcastHashJoinExec(
       Seq(parts.factStream.output.head), Seq(parts.dimBuilds.head.output.head), LeftOuter,
-      GpuBuildRight, None, conditional, parts.dimBuilds.head, false) {
-      override def nodeName: String = "GpuBroadcastHashJoin"
-    }
+      GpuBuildRight, None, conditional, parts.dimBuilds.head, false) 
     val result = OperatorChainRule.analyze(dim)
     assert(result.left.exists(_.reason.contains("condition")))
   }
@@ -181,14 +220,10 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     val parts = new ChainParts(1)
     val rightOuterFact = new GpuBroadcastHashJoinExec(
       Seq(parts.factStream.output.head), Seq(parts.factBuild.output.head), RightOuter,
-      GpuBuildRight, None, parts.factStream, parts.factBuild, false) {
-      override def nodeName: String = "GpuBroadcastHashJoin"
-    }
+      GpuBuildRight, None, parts.factStream, parts.factBuild, false) 
     val dim = new GpuBroadcastHashJoinExec(
       Seq(parts.factStream.output.head), Seq(parts.dimBuilds.head.output.head), LeftOuter,
-      GpuBuildRight, None, rightOuterFact, parts.dimBuilds.head, false) {
-      override def nodeName: String = "GpuBroadcastHashJoin"
-    }
+      GpuBuildRight, None, rightOuterFact, parts.dimBuilds.head, false) 
     val result = OperatorChainRule.analyze(dim)
     assert(result.left.exists(_.reason.contains("fact inner join")))
   }
@@ -199,9 +234,7 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     // stream.
     val dim = new GpuBroadcastHashJoinExec(
       Seq(parts.factBuild.output.head), Seq(parts.dimBuilds.head.output.head), LeftOuter,
-      GpuBuildRight, None, parts.factJoin, parts.dimBuilds.head, false) {
-      override def nodeName: String = "GpuBroadcastHashJoin"
-    }
+      GpuBuildRight, None, parts.factJoin, parts.dimBuilds.head, false) 
     val result = OperatorChainRule.analyze(dim)
     assert(result.left.exists(_.reason.contains("probe keys span")))
   }
@@ -212,9 +245,7 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     val lower = parts.dimJoins.head
     val dim1 = new GpuBroadcastHashJoinExec(
       Seq(parts.dimBuilds.head.output.head), Seq(parts.dimBuilds(1).output.head), LeftOuter,
-      GpuBuildRight, None, lower, parts.dimBuilds(1), false) {
-      override def nodeName: String = "GpuBroadcastHashJoin"
-    }
+      GpuBuildRight, None, lower, parts.dimBuilds(1), false) 
     val result = OperatorChainRule.analyze(dim1)
     assert(result.left.exists(_.reason.contains("probe keys span")))
   }
@@ -225,9 +256,7 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     // its exchange; the rule must refuse the link (and with it the chain).
     val dim = new GpuBroadcastHashJoinExec(
       Seq(parts.factStream.output.head), Seq(parts.dimBuilds.head.output.head), LeftOuter,
-      GpuBuildRight, None, parts.factJoin, StubPlan("Intervening", Seq(attr("dx"))), false) {
-      override def nodeName: String = "GpuBroadcastHashJoin"
-    }
+      GpuBuildRight, None, parts.factJoin, StubPlan("Intervening", Seq(attr("dx"))), false) 
     val result = OperatorChainRule.analyze(dim)
     assert(result.left.exists(_.reason.contains("build side is not the broadcast exchange")))
   }
@@ -266,14 +295,10 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     val parts = new ChainParts(1)
     val conditional = new GpuBroadcastHashJoinExec(
       Seq(parts.factStream.output.head), Seq(parts.factBuild.output.head), Inner,
-      GpuBuildRight, Some(Literal(true)), parts.factStream, parts.factBuild, false) {
-      override def nodeName: String = "GpuBroadcastHashJoin"
-    }
+      GpuBuildRight, Some(Literal(true)), parts.factStream, parts.factBuild, false) 
     val dim = new GpuBroadcastHashJoinExec(
       Seq(parts.factStream.output.head), Seq(parts.dimBuilds.head.output.head),
-      LeftOuter, GpuBuildRight, None, conditional, parts.dimBuilds.head, false) {
-      override def nodeName: String = "GpuBroadcastHashJoin"
-    }
+      LeftOuter, GpuBuildRight, None, conditional, parts.dimBuilds.head, false) 
     // The conf is pinned AQE-off (the bare JVM fallback has it ON, Spark's default), so the
     // stock fallback below is attributable to the shape refusal, not the conf gate.
     val conf = new org.apache.spark.sql.internal.SQLConf()
@@ -385,9 +410,7 @@ class OperatorChainRuleSuite extends AnyFunSuite {
       Seq(parts.factStream.output.head), Seq(parts.dimBuilds.head.output.head), LeftOuter,
       GpuBuildRight, None, parts.factJoin,
       org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec(7,
-        parts.dimBuilds.head, parts.dimBuilds.head), false) {
-      override def nodeName: String = "GpuBroadcastHashJoin"
-    }
+        parts.dimBuilds.head, parts.dimBuilds.head), false)
     // Pin AQE OFF so the conf guard cannot short-circuit `apply` before the walk reaches
     // `isQueryStageNode` — the bare JVM fallback conf has AQE ON (Spark's default), which is
     // what made the earlier version of this test vacuous. The chain flag is ON so the walk
@@ -436,9 +459,7 @@ class OperatorChainRuleSuite extends AnyFunSuite {
       parts.dimBuilds.head.output, parts.dimBuilds.head)
     val dimWithReuse = new GpuBroadcastHashJoinExec(
       Seq(parts.factStream.output.head), Seq(reused.output.head), LeftOuter,
-      GpuBuildRight, None, parts.factJoin, reused, false) {
-      override def nodeName: String = "GpuBroadcastHashJoin"
-    }
+      GpuBuildRight, None, parts.factJoin, reused, false) 
     val result = OperatorChainRule.analyze(dimWithReuse)
     assert(result.isRight, s"reuse must be admitted, got ${result.left.map(_.reason)}")
     val shape = result.right.get

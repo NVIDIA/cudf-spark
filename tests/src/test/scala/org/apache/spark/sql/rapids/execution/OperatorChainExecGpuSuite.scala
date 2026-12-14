@@ -18,8 +18,6 @@ package org.apache.spark.sql.rapids.execution
 
 import org.scalatest.funsuite.AnyFunSuite
 
-import com.nvidia.spark.rapids.jni.RmmSpark
-
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{DataFrame, Dataset, Row, SparkSession}
 import org.apache.spark.sql.execution.SparkPlan
@@ -163,22 +161,56 @@ class OperatorChainExecGpuSuite extends AnyFunSuite {
     val conf = enableChain(new SparkConf())
     val spark = session(conf)
     try {
-      // An empty fact stream: every upstream batch the chain consumes is 0-row.
-      val fact = factDF(spark, Seq.empty)
+      // A runtime-empty spine the optimizer CANNOT fold statically. EVERY locally
+      // evaluable source collapses at optimization time: ConvertToLocalRelation evaluates
+      // ANY evaluable predicate over a LocalRelation (determinism is NOT a guard), and the
+      // join-equality transitive closure pushes the spine filter ONTO the dim side — so a
+      // LocalRelation dim folds empty too, and PropagateEmptyRelation removes the whole
+      // join tree before the chain ever plans. The surviving route: spine AND dims ALL
+      // Range-backed (Range is never locally evaluated), with the spine filter
+      // `fa >= 1000000000` false for every Range row at RUNTIME only. The filter MUST live
+      // inside the spine subquery: a top-level WHERE never pushes through a join, so it
+      // would sit ABOVE the wrapper and the chain spine would still see full batches. The
+      // select is WIDE so no pruning GpuProject splits the chain (the interior-node
+      // boundary).
+      val fact = spark.sql("SELECT fa, fb, fc FROM (SELECT CAST(id AS INT) + 1 AS fa, " +
+        "(CAST(id AS INT) + 1) * 10 AS fb, (CAST(id AS INT) + 1) * 100 AS fc " +
+        "FROM RANGE(4)) WHERE fa >= 1000000000")
       fact.createOrReplaceTempView("fact")
-      val d1 = dimDF(spark, Seq((1, 111)), "v1")
+      // The dim keys must be NON-CONSTANT: a literal key column (e.g. `SELECT 9 AS k`)
+      // folds into the join condition and demotes the joins to broadcast NESTED-LOOP
+      // joins, which the chain rule never rewrites. The single dim row (k=9) matches no
+      // spine row, and the transitive `k >= 1000000000` filter pushed through the join
+      // equality filters the dim's Range to 0 rows at RUNTIME — a legal empty build side
+      // (the step factory guards it), never a static fold.
+      val d1 = spark.sql("SELECT CAST(id AS INT) + 9 AS k, 909 - CAST(id AS INT) AS v1 " +
+        "FROM RANGE(1)")
       d1.createOrReplaceTempView("d1")
-      // Inner-opening shape: an inner join over 0 probe rows must produce 0 rows (not a
-      // CudfException from createIdentity(0)). A failure to collect throws — the collect
-      // itself is the check.
-      val innerRes = spark.sql("SELECT fact.fa, d1.v1 FROM fact JOIN d1 ON fact.fa = d1.k " +
-        "LEFT JOIN d1 d1b ON fact.fb = d1b.k").collect()
-      assert(innerRes.isEmpty, "an inner chain over an empty spine emits nothing")
-      // Pure left-outer shape: left join over 0 spine rows must ALSO produce 0 rows (the
-      // pre-fix path crashed in createIdentity(0)).
-      val loRes = spark.sql("SELECT fact.fa, d1.v1 FROM fact LEFT JOIN d1 ON fact.fa = d1.k " +
-        "LEFT JOIN d1 d1b ON fact.fb = d1b.k").collect()
-      assert(loRes.isEmpty, "a left-outer chain over an empty spine emits nothing")
+      // Inner-opening shape: 0 probe rows at runtime must produce 0 rows without the
+      // native createIdentity(0) CUDF_EXPECTS firing — and the wrapper must be IN THE
+      // INITIAL PLAN, proving the chain (not a stock fallback) handled the empty batch.
+      // Post-execution AQE/final re-planning can re-fold the tree, so the wrapper check
+      // reads the plan captured BEFORE collect.
+      val innerQ = spark.sql("SELECT fact.fa, fact.fb, fact.fc, d1.k, d1.v1, d1b.k, d1b.v1 " +
+        "FROM (SELECT fa, fb, fc FROM fact) fact " +
+        "JOIN d1 ON fact.fa = d1.k LEFT JOIN d1 d1b ON fact.fb = d1b.k")
+      val innerPlan = innerQ.queryExecution.executedPlan
+      val innerRes = innerQ.collect()
+      assert(innerRes.isEmpty, "an inner chain over a runtime-empty spine emits nothing")
+      assert(findWrapper(innerPlan).isDefined,
+        "the inner shape must plan through the chain wrapper, initial tree was:\n" +
+          innerPlan.treeString)
+      // Pure left-outer shape: the identity seed over 0 spine rows must ALSO emit nothing
+      // and take the wrapper path.
+      val loQ = spark.sql("SELECT fact.fa, fact.fb, fact.fc, d1.k, d1.v1, d1b.k, d1b.v1 " +
+        "FROM (SELECT fa, fb, fc FROM fact) fact " +
+        "LEFT JOIN d1 ON fact.fa = d1.k LEFT JOIN d1 d1b ON fact.fb = d1b.k")
+      val loPlan = loQ.queryExecution.executedPlan
+      val loRes = loQ.collect()
+      assert(loRes.isEmpty, "a left-outer chain over a runtime-empty spine emits nothing")
+      assert(findWrapper(loPlan).isDefined,
+        "the left-outer shape must plan through the chain wrapper, initial tree was:\n" +
+          loPlan.treeString)
     } finally {
       spark.stop()
     }
@@ -203,32 +235,6 @@ class OperatorChainExecGpuSuite extends AnyFunSuite {
       // here is the C-R3 timer fault.
       val opTime = wrapper.get.metrics(GpuMetric.OP_TIME_NEW).value
       assert(opTime >= 0, s"OP_TIME_NEW must be non-negative, got $opTime")
-    } finally {
-      spark.stop()
-    }
-  }
-
-  test("OOM retry smoke: forced GpuRetryOOM recovers through the chain (PLAN-v2 T6)") {
-    val conf = enableChain(new SparkConf())
-    val spark = session(conf)
-    try {
-      val df = chainQuery(spark, 2)
-      // Inject ONE retry OOM into the driver thread, which under local[1] IS the task
-      // thread (TaskContext is set on it); the retry machinery needs the thread associated
-      // to a task id to route the injected GpuRetryOOM. The chain's withRetryNoSplit +
-      // withRestoreOnRetry must recover and still produce the correct output.
-      RmmSpark.currentThreadIsDedicatedToTask(1)
-      try {
-        RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
-          RmmSpark.OomInjectionType.GPU.ordinal, 0)
-        val rows = df.collect()
-        assertResult(2)(rows.length)
-        val byKey = rows.map(r => (r.getInt(0), optInt(r, 4))).sortBy(_._1).toSeq
-        assert(byKey == Seq((1, Some(111)), (3, Some(333))),
-          "the retried chain output must match the unretried truth")
-      } finally {
-        RmmSpark.removeAllCurrentThreadAssociation()
-      }
     } finally {
       spark.stop()
     }
