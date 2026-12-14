@@ -20,11 +20,11 @@ import scala.collection.mutable
 
 import ai.rapids.cudf.{Table => CudfTable}
 import com.nvidia.spark.rapids._
-import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRestoreOnRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.SplittableJoinIterator.PreparedJoinBatch
-import com.nvidia.spark.rapids.chain.{ActiveChainState, BroadcastJoinChainAdapter, LinkRole,
+import com.nvidia.spark.rapids.chain.{ActiveChainState, ChainLinkAdapter, LinkRole,
   OperatorChainOps, OperatorChainRule, ReshapeSemantics, TaskChainStep, TaskChainStepFactory}
 import com.nvidia.spark.rapids.jni.GpuOOM
 import com.nvidia.spark.rapids.lore.GpuLore
@@ -200,11 +200,7 @@ private[execution] object ChainPipelineCompiler {
     val linkIter = shape.links.iterator
     while (ok && linkIter.hasNext) {
       val link = linkIter.next()
-      val adapter = if (BroadcastJoinChainAdapter.canHandle(link.node)) {
-        Some(BroadcastJoinChainAdapter)
-      } else {
-        None
-      }
+      val adapter = ChainLinkAdapter.ownerOf(link.node)
       adapter match {
         case Some(a) =>
           a.checkEligibility(link.node, LinkRole.forReshape(link.reshape), "live") match {
@@ -356,8 +352,20 @@ private[execution] class ChainPipelineIterator(
    */
   private def processBatch(cb: LazySpillableColumnarBatch): Option[JoinGatherer] = {
     closeChainState()
+    // A 0-row spine batch produces no output rows through either chain shape (an inner join
+    // over 0 probe rows matches nothing; a left-outer chain over 0 spine rows preserves 0),
+    // and the identity seed the pure left-outer shape needs refuses an empty selection
+    // natively — so short-circuit before opening any chain state. Upstream GPU operators
+    // (filters, empty file splits) routinely emit 0-row batches.
+    if (cb.numRows == 0) {
+      return None
+    }
     withRetryNoSplit[Option[JoinGatherer]] {
-      withRestoreOnRetry(Seq(cb)) {
+      // The spine batch AND every step's build batch checkpoint to spillable and restore on a
+      // retryable OOM (the stock join's built batch rides the same restore — without it the
+      // probe phase's unspill OOM would leave the next attempt reading a re-spilled wrapper
+      // whose cached batch is gone).
+      withRestoreOnRetry(cb +: steps.flatMap(_.sourceBatch)) {
         val state = ActiveChainState.open(cb, hasFactJoin, bindingSources, bindingColumns)
         activeState = state
         try {
@@ -381,9 +389,12 @@ private[execution] class ChainPipelineIterator(
             // gathered Table view only needs the device data alive during the call — after
             // materialize returns, the wrappers re-spill via allowSpilling.
             val materializedTable = try {
-              withResource(state.sources.map(_.getBatch).map(GpuColumnVector.from)) { tables =>
-                OperatorChainOps.materialize(
-                  state.nativeChain, tables, bindingSources, bindingColumns)
+              // safeMap: a failure at source k (unspill OOM, from() throw) must close the
+              // Tables already converted at 0..k-1, not leak them.
+              withResource(state.sources.safeMap(s => GpuColumnVector.from(s.getBatch))) {
+                tables =>
+                  OperatorChainOps.materialize(
+                    state.nativeChain, tables, bindingSources, bindingColumns)
               }
             } finally {
               state.sources.foreach(_.allowSpilling())
@@ -409,8 +420,10 @@ private[execution] class ChainPipelineIterator(
 
     override def gatherNext(n: Int): ColumnarBatch = {
       require(!emitted, "table gatherer emits once")
-      // from() increments the columns' refcounts, so the batch outlives this close.
-      val ret = closeOnExcept(table) { t => GpuColumnVector.from(t, outputTypes) }
+      // No close here: the outer gather retry loop may call gatherNext again after a
+      // retryable OOM, so `table` must stay alive; `close()` is the single owner.
+      // from() increments the columns' refcounts, so the batch outlives the table close.
+      val ret = GpuColumnVector.from(table, outputTypes)
       emitted = true
       ret
     }
@@ -440,8 +453,8 @@ private[execution] class ChainPipelineIterator(
 
     override def close(): Unit = {
       closeChainState()
-      // gatherNext already closed the table; a skipped batch (short-circuit before emit)
-      // still holds it, so close idempotently.
+      // The single owner of the materialized table on every exit path (emitted, skipped, or
+      // error); safeClose makes the double-close path harmless.
       table.safeClose()
     }
   }

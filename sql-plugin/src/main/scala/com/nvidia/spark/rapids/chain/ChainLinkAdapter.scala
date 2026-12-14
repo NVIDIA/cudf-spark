@@ -281,17 +281,30 @@ private[chain] class BroadcastJoinStepFactory(
     }
     // The hash build retains the key table's columns, so build it over a projection of the
     // built batch and close the projection on all paths; a failure here leaves builtBatch to
-    // the caller's partial-open cleanup.
-    closeOnExcept(builtBatch) { _ =>
+    // the caller's partial-open cleanup. The projection's getBatch re-pins the wrapper's
+    // cached batch, so a final allowSpilling() hands the device memory back to the spiller —
+    // without it the build batch stays pinned on the GPU for the whole probe phase.
+    val step = closeOnExcept(builtBatch) { _ =>
       withResource(BroadcastJoinChainAdapter.projectProbeKeys(builtBatch, boundRightKeys)) {
         keysTable =>
           val hashBuild = OperatorChainOps.buildHash(keysTable, nullsEqual)
-          val magnification =
+          // A 0-row build table divides 0/0 in the stock stats and yields NaN, which poisons
+          // the chain's magnification product and silently disables pre-split sizing. A
+          // left-outer link over an empty build emits one row per probe row; an inner link
+          // emits none.
+          val magnification = if (keysTable.getRowCount == 0) {
+            if (joinKind == JoinChain.JOIN_LEFT_OUTER) 1.0 else 0.0
+          } else {
             JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor
+          }
           new BroadcastJoinChainStep(joinKind, boundLeftKeys, hashBuild, builtBatch,
             sourceIndex, magnification, opTimeNew, numOutputRows, joinTime)
       }
     }
+    // The build batch is re-pinned by the projection's getBatch above; hand it back to the
+    // spiller before returning the step.
+    builtBatch.allowSpilling()
+    step
   }
 }
 

@@ -37,6 +37,20 @@ object OperatorKind {
    * absence-carrying axis, and right/full outer are chain-final.
    */
   case object JoinOp extends OperatorKind
+
+  /**
+   * Extension seam (designed, not implemented): a spine-shrinking filter link. No adapter or
+   * eligibility rule this campaign; a future adapter would emit one chain row per surviving
+   * spine row.
+   */
+  case object FilterOp extends OperatorKind
+
+  /**
+   * Extension seam (designed, not implemented): a segmented-spine aggregate link. No adapter
+   * or eligibility rule this campaign; a future adapter would emit one chain row per group
+   * over the spine's segmentation.
+   */
+  case object AggregateOp extends OperatorKind
 }
 
 /**
@@ -131,12 +145,12 @@ object ActiveChainState {
  * paths via `withResource`/`closeOnExcept` (single-owner per resource on every path).
  *
  * Key-space contract (verified against the cudf probe kernel, `hash_csr_probe_
- * selected_count_kernel`): the native probe consumes `factKeys` rows in the chain's CURRENT
- * fact-axis row space — each probe row resolves through the fact axis via `resolved_row`,
- * and an absent selection row matches nothing. So per-batch probe keys must be produced in
- * the chain's current chain-row space, which is exactly what the native `materialize` with a
- * key-column binding produces (present rows gather their bound values; absent rows read as
- * NULL — and NULL keys match nothing under SQL null-unequal semantics).
+ * selected_count_kernel`): the native probe hashes each chain row's key at the SPINE row the
+ * chain's fact axis resolves to (`resolved_row`), and an absent selection row matches nothing.
+ * Per-batch probe keys are therefore produced in SPINE SOURCE row space — projected directly
+ * from the raw spine batch (see `BroadcastJoinChainAdapter.projectProbeKeys`) — never gathered
+ * to chain-row space. The boundary `materialize` binds output columns by (source index,
+ * column index) so each gathered value comes from its own source table.
  */
 object OperatorChainOps {
 

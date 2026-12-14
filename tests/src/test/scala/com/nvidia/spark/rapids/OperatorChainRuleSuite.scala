@@ -101,11 +101,16 @@ class OperatorChainRuleSuite extends AnyFunSuite {
         leftKeys = Seq(factStream.output.head),
         rightKeys = Seq(factBuild.output.head))
 
-    // Dim links: left side is the lower chain; probe key reuses the fact stream attr.
+    // Dim links: left side is the lower chain. Each dim probes a DISTINCT spine column
+    // (dim i probes fa/fb/fc by position), so the WIP-1 wrong-column class cannot regress
+    // unnoticed: an off-by-one key binding flips the probe column and the tests below read
+    // per-dim key sources.
+    val dimProbeAttrs = Seq(factStream.output(0), factStream.output(1),
+      factStream.output(2))
     val dimJoins: Seq[GpuBroadcastHashJoinExec] = dimBuilds.indices.foldLeft(Seq(factJoin)) {
       (lower, i) =>
         lower :+ bhj(dimJoinType, lower.last, dimBuilds(i),
-          leftKeys = Seq(factStream.output.head),
+          leftKeys = Seq(dimProbeAttrs(i % dimProbeAttrs.length)),
           rightKeys = Seq(dimBuilds(i).output.head))
     }
     val top: GpuBroadcastHashJoinExec = dimJoins.last
@@ -126,8 +131,9 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     val shape = result.right.get
     assertResult(2)(shape.links.size - 1)
     assert(shape.links.head.kind == OperatorKind.JoinOp)
-    // Every dim key references the fact stream attribute (fa), so each resolves FactStream.
-    // The packed sequence aligns with links: the fact entry first.
+    // The dims probe distinct spine columns (fa/fb/fc), but ALL resolve FactStream —
+    // distinct keys must still ride the spine source. The packed sequence aligns with
+    // links: the fact entry first.
     assert(shape.keySources ==
       Seq(ChainKeySource.FactStream, ChainKeySource.FactStream,
         ChainKeySource.FactStream))
@@ -147,10 +153,12 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     assert(shape.links.forall(_.reshape == ReshapeSemantics.Preserving1to1))
   }
 
-  test("single inner join is refused: no deferred dimension") {
+  test("single inner join is refused: never a chain top (BLK-1 entry gate)") {
     val parts = new ChainParts(0)
+    // An Inner top is refused at the entry gate (a rewrite would DROP the join), which is
+    // also what keeps a lone inner join from ever being rewritten.
     val result = OperatorChainRule.analyze(parts.factJoin)
-    assert(result.left.exists(_.reason.contains("no dimension links")))
+    assert(result.left.exists(_.reason.contains("not an eligible dim lookup")))
   }
 
   test("conditional link is refused with the condition reason") {
@@ -236,6 +244,7 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     val conf = new org.apache.spark.sql.internal.SQLConf()
     conf.setConfString(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED.key,
       "false")
+    conf.setConfString("spark.cudf.sql.operatorChainSelection.enabled", "true")
     val applied = org.apache.spark.sql.internal.SQLConf.withExistingConf(conf) {
       OperatorChainRule.apply(UnaryStub("Wrapper", parts.top))
     }
@@ -270,6 +279,7 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     val conf = new org.apache.spark.sql.internal.SQLConf()
     conf.setConfString(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED.key,
       "false")
+    conf.setConfString("spark.cudf.sql.operatorChainSelection.enabled", "true")
     val untouched = org.apache.spark.sql.internal.SQLConf.withExistingConf(conf) {
       OperatorChainRule.apply(dim)
     }
@@ -343,6 +353,7 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     val confOff = new org.apache.spark.sql.internal.SQLConf()
     confOff.setConfString(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED.key,
       "false")
+    confOff.setConfString("spark.cudf.sql.operatorChainSelection.enabled", "true")
     val applied = org.apache.spark.sql.internal.SQLConf.withExistingConf(confOff) {
       OperatorChainRule.apply(parts.top)
     }
@@ -377,9 +388,62 @@ class OperatorChainRuleSuite extends AnyFunSuite {
         parts.dimBuilds.head, parts.dimBuilds.head), false) {
       override def nodeName: String = "GpuBroadcastHashJoin"
     }
-    val refused = OperatorChainRule.apply(staged)
+    // Pin AQE OFF so the conf guard cannot short-circuit `apply` before the walk reaches
+    // `isQueryStageNode` — the bare JVM fallback conf has AQE ON (Spark's default), which is
+    // what made the earlier version of this test vacuous. The chain flag is ON so the walk
+    // (not the flag gate) is what refuses the stage.
+    val conf = new org.apache.spark.sql.internal.SQLConf()
+    conf.setConfString(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED.key,
+      "false")
+    conf.setConfString("spark.cudf.sql.operatorChainSelection.enabled", "true")
+    val refused = org.apache.spark.sql.internal.SQLConf.withExistingConf(conf) {
+      OperatorChainRule.apply(staged)
+    }
     assert(refused eq staged,
-      "an interior query stage node must refuse the chain")
+      "an interior query stage node must refuse the chain via isQueryStageNode")
+  }
+
+  test("flag-off apply is plan identity (S1 stop condition)") {
+    val parts = new ChainParts(2)
+    val eligiblePlan = UnaryStub("Wrapper", parts.top)
+    // The conf entry defaults to false; asserting apply's identity with the flag explicitly
+    // off pins the S1 stop condition "flag-off plan identity asserted in-suite" — the
+    // selection rule contributes NOTHING to the plan when the conf is off.
+    val conf = new org.apache.spark.sql.internal.SQLConf()
+    conf.setConfString("spark.cudf.sql.operatorChainSelection.enabled", "false")
+    conf.setConfString(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED.key,
+      "false")
+    val out = org.apache.spark.sql.internal.SQLConf.withExistingConf(conf) {
+      OperatorChainRule.apply(eligiblePlan)
+    }
+    assert(out eq eligiblePlan,
+      "with the selection flag off, apply must return the exact plan unchanged")
+    // A bare eligible chain too (no synthetic wrapper around it).
+    val bare = org.apache.spark.sql.internal.SQLConf.withExistingConf(conf) {
+      OperatorChainRule.apply(parts.top)
+    }
+    assert(bare eq parts.top, "flag-off apply keeps an eligible chain stock")
+  }
+
+  test("ReusedExchangeExec build side is admitted with correct key binding") {
+    val parts = new ChainParts(2)
+    // A reused broadcast exchange over the SAME dim build exchange: eligibility resolves
+    // the reuse to the underlying exchange, and the resolved build-side output (bhj.right,
+    // the reuse node) binds rightKeys — the shape must carry the dim's own attrs so the
+    // adapter's compile binds keys against the reuse node's output, not the original
+    // exchange's.
+    val reused = org.apache.spark.sql.execution.exchange.ReusedExchangeExec(
+      parts.dimBuilds.head.output, parts.dimBuilds.head)
+    val dimWithReuse = new GpuBroadcastHashJoinExec(
+      Seq(parts.factStream.output.head), Seq(reused.output.head), LeftOuter,
+      GpuBuildRight, None, parts.factJoin, reused, false) {
+      override def nodeName: String = "GpuBroadcastHashJoin"
+    }
+    val result = OperatorChainRule.analyze(dimWithReuse)
+    assert(result.isRight, s"reuse must be admitted, got ${result.left.map(_.reason)}")
+    val shape = result.right.get
+    assert(shape.links.exists(l => l.buildSide eq reused),
+      "the admitted link's build side is the reuse node itself (key binding target)")
   }
 
 }
