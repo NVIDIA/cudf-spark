@@ -17,7 +17,7 @@ package org.apache.spark.sql.rapids.execution
 
 import java.nio.file.Files
 
-import com.nvidia.spark.rapids.{DatabricksShimVersion, GpuCpuBridgeExpression, ShimLoader}
+import com.nvidia.spark.rapids.{DatabricksShimVersion, GpuCpuBridgeExpression, RowBasedShuffleChecksumConf, ShimLoader}
 import org.scalatest.{BeforeAndAfterAll, Outcome}
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -49,6 +49,8 @@ class DriverlessBroadcastSubquerySuite extends AnyFunSuite with BeforeAndAfterAl
       .config("spark.sql.extensions", "com.nvidia.spark.rapids.SQLExecPlugin")
       .config("spark.shuffle.manager", ShimLoader.getRapidsShuffleManagerClass)
       .config("spark.rapids.shuffle.mode", "UCX")
+      .config(RowBasedShuffleChecksumConf.ChecksumEnabledKey, "false")
+      .config(RowBasedShuffleChecksumConf.ChecksumMismatchFullRetryKey, "false")
       .config("spark.rapids.sql.join.hashTable.reuse", "false")
       .config("spark.cudf.sql.driverlessBroadcast.enabled", "true")
       .config("spark.sql.shuffle.partitions", "2")
@@ -82,8 +84,10 @@ class DriverlessBroadcastSubquerySuite extends AnyFunSuite with BeforeAndAfterAl
     WHERE x.id < (SELECT MAX(id) FROM range(8))"""
   private val nestedLoop = """SELECT /*+ BROADCAST(b) */ MAX(x.id)
     FROM range(7) x JOIN range(7) b ON x.id <= b.id"""
+  // Keep the build key nullable so Spark 4.2 retains a null-aware anti join.
   private val anti = """SELECT MAX(x.id) FROM range(7) x
-    WHERE x.id NOT IN (SELECT id FROM range(9,11))"""
+    WHERE x.id NOT IN (
+      SELECT IF(id % 13 = 0, CAST(NULL AS BIGINT), id) FROM range(9,11))"""
   private val hash = """SELECT /*+ BROADCAST(b) */ MAX(x.id)
     FROM range(7) x JOIN range(7) b ON x.id = b.id"""
   private val pruning = """SELECT /*+ BROADCAST(i) */ MAX(f.v)
@@ -169,7 +173,7 @@ class DriverlessBroadcastSubquerySuite extends AnyFunSuite with BeforeAndAfterAl
           val condition = if (projectLeft) s"a.id + $scalar < d.id" else s"a.id < d.id + $scalar"
           val plan = physical(s"""SELECT /*+ BROADCAST($build) */ a.id, d.id
             FROM range(100) a JOIN range(10) d ON a.id % 10 = d.id AND $condition""", aqe)
-          // AstUtil extracts the scalar into a left-input projection in both expressions.
+          // With ANSI off, AstUtil extracts the scalar into a left-input projection.
           // An intervening build projection retains the existing standard path.
           assertParent(plan, aqe, driverless = !buildLeft)
         }
