@@ -186,6 +186,12 @@ object JoinChainRule extends Logging {
     if (!top.joinType.isInstanceOf[InnerLike] && top.joinType != LeftOuter) {
       return Left(NotDimLookup(top.joinType.toString))
     }
+    if (top.joinType.isInstanceOf[InnerLike] &&
+        !top.left.isInstanceOf[GpuBroadcastHashJoinExec]) {
+      // A lone inner join (or an inner whose left is not a dim lookup) has no deferred
+      // dimension to materialize; the stock path wins.
+      return Left(Conditional("chain has no dimension links"))
+    }
     val dimLinks = scala.collection.mutable.ListBuffer.empty[GpuBroadcastHashJoinExec]
     if (top.joinType == LeftOuter) {
       asDimLink(top) match {
@@ -205,12 +211,18 @@ object JoinChainRule extends Logging {
           }
         case bhj: GpuBroadcastHashJoinExec =>
           // The bottom of the chain: the fact link. Its inner type was checked above.
+          // A fact join with no dim link above it has no deferred dimension; the stock
+          // path wins.
           return asFactJoin(bhj) match {
-            case Right(factJoin) => analyzeShape(factJoin, dimLinks.toList)
+            case Right(factJoin) if dimLinks.nonEmpty =>
+              analyzeShape(factJoin, dimLinks.toList)
+            case Right(_) => Left(Conditional("chain has no dimension links"))
             case Left(refusal) => Left(refusal)
           }
         case other =>
-          Left(NotJoin(other.nodeName))
+          // Not a join: the chain walk ended without an inner fact link. Return instead
+          // of looping (the walk below a scan/aggregate/exchange cannot continue).
+          return Left(NotJoin(other.nodeName))
       }
     }
     // Unreachable: the loop always returns.
@@ -276,16 +288,23 @@ object JoinChainRule extends Logging {
   }
 
   /**
-   * Rewrite the whole plan: every top-level eligible chain becomes a [[GpuJoinChainExec]],
-   * everything else is untouched. This is the `GpuTransitionOverrides` entry point.
+   * Rewrite the whole plan: every top-of-chain eligible chain becomes a
+   * [[GpuJoinChainExec]], everything else is untouched. This is the
+   * `GpuTransitionOverrides` entry point. `transformDown` visits the top of each chain
+   * first, so the maximal eligible chain at each top-of-chain join is rewritten once and
+   * the descendants of ineligible subtrees still get visited (per-subtree fallback; real
+   * query roots are rarely joins — `insertColumnarFromGpu` runs immediately before this
+   * rule).
    */
-  def apply(plan: SparkPlan): SparkPlan = {
-    rewrite(plan) match {
-      case Right(exec) => exec
-      case Left(refusal) =>
-        logDebug(s"join chain selection refused the plan top: ${refusal.reason}")
-        plan
-    }
+  def apply(plan: SparkPlan): SparkPlan = plan.transformDown {
+    case bhj: GpuBroadcastHashJoinExec =>
+      rewrite(bhj) match {
+        case Right(exec) => exec
+        case Left(refusal) =>
+          logDebug(s"join chain selection refused at ${bhj.nodeName}: ${refusal.reason}")
+          bhj
+      }
+    case other => other
   }
 
   /**
