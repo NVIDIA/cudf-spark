@@ -22,7 +22,7 @@ import org.apache.avro.file.SeekableInput
 
 private[rapids] class AvroSeekableInputStream(in: SeekableInput) extends InputStream
     with SeekableInput {
-  var oneByte = new Array[Byte](1)
+  val oneByte = new Array[Byte](1)
 
   override def read(): Int = {
     val n = read(oneByte, 0, 1)
