@@ -46,6 +46,7 @@ import org.apache.spark.sql.execution.datasources.v2._
 import org.apache.spark.sql.execution.datasources.v2.csv.CSVScan
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{CorrectedTimeParserPolicy, LegacyTimeParserPolicy}
+import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -351,6 +352,9 @@ case class GpuCSVScan(
     maxReaderBatchSizeBytes: Long,
     maxGpuColumnSizeBytes: Long)
   extends TextBasedFileScan(sparkSession, options) with GpuScan with HistorySizedFileScan {
+
+  /** The GPU CSV reader takes no data source filters. */
+  override def pushedFilters: Array[Filter] = Array.empty
 
   private lazy val parsedOptions: CSVOptions = new CSVOptions(
     options.asScala.toMap,

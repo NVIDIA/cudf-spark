@@ -97,6 +97,7 @@ class CudfNthLikeAggregate(opName: String, override val dataType: DataType, offs
 }
 
 object CudfNthLikeAggregate {
+  private[aggregate] final val IGNORE_NULLS_SUFFIX = " ignore nulls"
   def newFirstExcludeNulls(dataType: DataType): CudfAggregate =
     new CudfNthLikeAggregate("CudfFirst", dataType, 0, NullPolicy.EXCLUDE)
 

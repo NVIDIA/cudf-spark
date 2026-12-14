@@ -1681,7 +1681,8 @@ case class GpuFirst(child: Expression, ignoreNulls: Boolean)
   override def children: Seq[Expression] = child :: Nil
   override def nullable: Boolean = true
   override def dataType: DataType = child.dataType
-  override def toString: String = s"gpufirst($child)${if (ignoreNulls) " ignore nulls"}"
+  override def toString: String =
+    s"gpufirst($child)${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
 
   override def checkInputDataTypes(): TypeCheckResult = {
     val defaultCheck = super.checkInputDataTypes()
@@ -1738,7 +1739,8 @@ case class GpuLast(child: Expression, ignoreNulls: Boolean)
   override def children: Seq[Expression] = child :: Nil
   override def nullable: Boolean = true
   override def dataType: DataType = child.dataType
-  override def toString: String = s"gpulast($child)${if (ignoreNulls) " ignore nulls"}"
+  override def toString: String =
+    s"gpulast($child)${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
 
   override def checkInputDataTypes(): TypeCheckResult = {
     val defaultCheck = super.checkInputDataTypes()
@@ -1774,7 +1776,7 @@ case class GpuNthValue(child: Expression, offset: Expression, ignoreNulls: Boole
   override def nullable: Boolean = true
   override def dataType: DataType = child.dataType
   override def toString: String = s"gpu_nth_value($child, $offset)" +
-      s"${if (ignoreNulls) " ignore nulls"}"
+      s"${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
 
   override def checkInputDataTypes(): TypeCheckResult = {
     val defaultCheck = super.checkInputDataTypes()

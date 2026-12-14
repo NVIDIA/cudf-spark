@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2023, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,7 +25,7 @@ import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.types.{DataType, IntegerType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-case object GpuSinglePartitioning extends GpuExpression with ShimExpression
+sealed abstract class GpuSinglePartitioningBase extends GpuExpression with ShimExpression
     with GpuPartitioning {
   /**
    * Returns the result of evaluating this expression on the entire `ColumnarBatch`.
@@ -51,17 +51,6 @@ case object GpuSinglePartitioning extends GpuExpression with ShimExpression
     }
   }
 
-  // these next overrides are required since `GpuSinglePartitioning` is used as a static class
-  // and the RAPIDS Shuffle Manager can be enabled and disabled dynamically
-  override def usesGPUShuffle: Boolean =
-    GpuShuffleEnv.useGPUShuffle(new RapidsConf(SQLConf.get))
-
-  override def usesMultiThreadedShuffle: Boolean =
-    GpuShuffleEnv.useMultiThreadedShuffle(new RapidsConf(SQLConf.get))
-
-  override def usesKudoGPUSlicing: Boolean =
-    new RapidsConf(SQLConf.get).shuffleKudoGpuSerializerEnabled
-
   override def nullable: Boolean = false
 
   override def dataType: DataType = IntegerType
@@ -75,3 +64,30 @@ case object GpuSinglePartitioning extends GpuExpression with ShimExpression
     case _ => true
   }
 }
+
+/**
+ * Plans and matches a single-partition shuffle. The shuffle's map tasks run the
+ * `GpuSinglePartitioner` that the exchange builds instead.
+ */
+case object GpuSinglePartitioning extends GpuSinglePartitioningBase {
+  // these next overrides are required since `GpuSinglePartitioning` is used as a static class
+  // and the RAPIDS Shuffle Manager can be enabled and disabled dynamically
+  override def usesGPUShuffle: Boolean =
+    GpuShuffleEnv.useGPUShuffle(new RapidsConf(SQLConf.get))
+
+  override def usesMultiThreadedShuffle: Boolean =
+    GpuShuffleEnv.useMultiThreadedShuffle(new RapidsConf(SQLConf.get))
+
+  override def usesKudoGPUSlicing: Boolean =
+    new RapidsConf(SQLConf.get).shuffleKudoGpuSerializerEnabled
+}
+
+/**
+ * The partitioner a single-partition shuffle's map tasks run, built per shuffle on the driver
+ * with the modes that chose its writer and serializer. A map task's own conf lacks the
+ * session's settings outside a SQL execution, as in an RDD action.
+ */
+case class GpuSinglePartitioner(
+    override val usesGPUShuffle: Boolean,
+    override val usesMultiThreadedShuffle: Boolean,
+    override val usesKudoGPUSlicing: Boolean) extends GpuSinglePartitioningBase

@@ -165,6 +165,11 @@ case class GpuParquetScan(
 }
 
 object GpuParquetScan {
+  private[parquet] final val EOF_PREFIX = "Reached the end of stream with "
+  private[parquet] final val EOF_SUFFIX = " bytes left to read"
+  private[parquet] final val DEPRECATED_HONORED_SUFFIX =
+    "the deprecated one will be honored if both are set."
+  private[parquet] final val PARQUET_SUFFIX = ".parquet"
   private def hasPotentiallyShreddedVariant(
       dataTypes: Iterable[DataType], sqlConf: SQLConf): Boolean = {
     dataTypes.exists { dataType =>
@@ -507,7 +512,7 @@ class HMBSeekableInputStream(
     val amountRead = read(buffer)
     val remaining = buffer.length - amountRead
     if (remaining > 0) {
-      throw new EOFException("Reached the end of stream with " + remaining + " bytes left to read")
+      throw new EOFException(GpuParquetScan.EOF_PREFIX + remaining + GpuParquetScan.EOF_SUFFIX)
     }
   }
 
@@ -516,7 +521,7 @@ class HMBSeekableInputStream(
     val amountRead = read(buffer, offset, length)
     val remaining = length - amountRead
     if (remaining > 0) {
-      throw new EOFException("Reached the end of stream with " + remaining + " bytes left to read")
+      throw new EOFException(GpuParquetScan.EOF_PREFIX + remaining + GpuParquetScan.EOF_SUFFIX)
     }
   }
 
@@ -590,8 +595,8 @@ class HMBSeekableInputStream(
       bytesRead = read(temp, 0, nextReadLength)
     }
     if (bytesRead < 0 && buf.remaining > 0) {
-      throw new EOFException("Reached the end of stream with " +
-          buf.remaining + " bytes left to read")
+      throw new EOFException(GpuParquetScan.EOF_PREFIX +
+          buf.remaining + GpuParquetScan.EOF_SUFFIX)
     }
   }
 }
@@ -1329,7 +1334,7 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
       .map { deprecatedVal =>
         logWarning(s"${RapidsConf.PARQUET_MULTITHREADED_COMBINE_THRESHOLD} is deprecated, " +
           s"use ${RapidsConf.READER_MULTITHREADED_COMBINE_THRESHOLD} instead. But for now " +
-          "the deprecated one will be honored if both are set.")
+          GpuParquetScan.DEPRECATED_HONORED_SUFFIX)
         deprecatedVal
       }.getOrElse(rapidsConf.getMultithreadedCombineThreshold)
   protected val combineWaitTime =
@@ -1337,7 +1342,7 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
       .map { f =>
         logWarning(s"${RapidsConf.PARQUET_MULTITHREADED_COMBINE_WAIT_TIME} is deprecated, " +
           s"use ${RapidsConf.READER_MULTITHREADED_COMBINE_WAIT_TIME} instead. But for now " +
-          "the deprecated one will be honored if both are set.")
+          GpuParquetScan.DEPRECATED_HONORED_SUFFIX)
         f.intValue()
       }.getOrElse(rapidsConf.getMultithreadedCombineWaitTime)
   protected val keepReadsInOrderFromConf =
@@ -1345,7 +1350,7 @@ abstract class AbstractGpuParquetMultiFilePartitionReaderFactory(
       .map { deprecatedVal =>
         logWarning(s"${RapidsConf.PARQUET_MULTITHREADED_READ_KEEP_ORDER} is deprecated, " +
           s"use ${RapidsConf.READER_MULTITHREADED_READ_KEEP_ORDER} instead. But for now " +
-          "the deprecated one will be honored if both are set.")
+          GpuParquetScan.DEPRECATED_HONORED_SUFFIX)
         deprecatedVal
       }.getOrElse(rapidsConf.getMultithreadedReaderKeepOrder)
   protected val compressCfg = CpuCompressionConfig.forParquet(rapidsConf)
@@ -1926,10 +1931,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       schema: MessageType): Unit = {
     val fileMeta = new FileMetaData(schema, Collections.emptyMap[String, String],
       ParquetPartitionReader.PARQUET_CREATOR)
-    val metadataConverter = new ParquetMetadataConverter
-    val footer = new ParquetMetadata(fileMeta, blocks.asJava)
-    val meta = metadataConverter.toParquetMetadata(ParquetPartitionReader.PARQUET_VERSION, footer)
-    org.apache.parquet.format.Util.writeFileMetaData(meta, out)
+    GpuParquetUtils.writeFooter(out, fileMeta, blocks)
   }
 
   /**
@@ -1940,45 +1942,17 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
    * @param realStartOffset starting file offset of the first block
    * @return updated block metadata
    */
-  @scala.annotation.nowarn(
-    "msg=method getPath in class ColumnChunkMetaData is deprecated"
-  )
   protected def computeBlockMetaData(
       blocks: Seq[BlockMetaData],
       realStartOffset: Long): Seq[BlockMetaData] = {
-    val outputBlocks = new ArrayBuffer[BlockMetaData](blocks.length)
-    var totalBytesToCopy = 0L
-    blocks.foreach { block =>
-      val columns = block.getColumns.asScala
-      val outputColumns = new ArrayBuffer[ColumnChunkMetaData](columns.length)
-      columns.foreach { column =>
-        // update column metadata to reflect new position in the output file
-        val startPosCol = column.getStartingPos
-        val offsetAdjustment = realStartOffset + totalBytesToCopy - startPosCol
-        val newDictOffset = if (column.getDictionaryPageOffset > 0) {
-          column.getDictionaryPageOffset + offsetAdjustment
-        } else {
-          0
-        }
-        val columnSize = column.getTotalSize
-        //noinspection ScalaDeprecation
-        outputColumns += ColumnChunkMetaData.get(
-          column.getPath,
-          column.getPrimitiveType,
-          column.getCodec,
-          column.getEncodingStats,
-          column.getEncodings,
-          column.getStatistics,
-          column.getStartingPos + offsetAdjustment,
-          newDictOffset,
-          column.getValueCount,
-          columnSize,
-          column.getTotalUncompressedSize)
-        totalBytesToCopy += columnSize
+    var position = realStartOffset
+    blocks.map { block =>
+      val relocated = GpuParquetUtils.relocateBlock(block, position)
+      block.getColumns.asScala.foreach { column =>
+        position = Math.addExact(position, column.getTotalSize)
       }
-      outputBlocks += GpuParquetUtils.newBlockMeta(block, outputColumns.toSeq)
+      relocated
     }
-    outputBlocks.toSeq
   }
 
   /**
@@ -3753,7 +3727,7 @@ object MakeParquetTableProducer extends Logging {
   ): GpuDataProducer[Table] = {
     debugDumpPrefix.foreach { prefix =>
       if (debugDumpAlways) {
-        val p = DumpUtils.dumpBuffer(conf, buffers, prefix, ".parquet")
+        val p = DumpUtils.dumpBuffer(conf, buffers, prefix, GpuParquetScan.PARQUET_SUFFIX)
         logWarning(s"Wrote data for ${splits.mkString(", ")} to $p")
       }
     }
@@ -3774,7 +3748,7 @@ object MakeParquetTableProducer extends Logging {
           case e: Exception =>
             val dumpMsg = debugDumpPrefix.map { prefix =>
               if (!debugDumpAlways) {
-                val p = DumpUtils.dumpBuffer(conf, buffers, prefix, ".parquet")
+                val p = DumpUtils.dumpBuffer(conf, buffers, prefix, GpuParquetScan.PARQUET_SUFFIX)
                 s", data dumped to $p"
               } else {
                 ""
@@ -3817,17 +3791,12 @@ abstract class AbstractParquetTableReader(
     clippedParquetSchema: MessageType,
     splits: Array[PartitionedFile],
     debugDumpPrefix: Option[String],
-    debugDumpAlways: Boolean) extends RetryableTableProducer with Logging {
-
-  protected def createReader(): ChunkedReader
+    debugDumpAlways: Boolean) extends ParquetChunkedTableProducer with Logging {
 
   protected def additionalResources: Seq[AutoCloseable] = Seq.empty
 
   private[this] lazy val splitsString = splits.mkString("; ")
-  private var activeReader: ChunkedReader = _
-  private var completedChunks = 0
-  private var checkpointedChunks = 0
-  private var closed = false
+  override protected def readerResources: Seq[AutoCloseable] = buffers ++ additionalResources
 
   protected def postProcessChunk(chunk: Table): Table
 
@@ -3836,7 +3805,7 @@ abstract class AbstractParquetTableReader(
       table, clippedParquetSchema, readDataSchema, isSchemaCaseSensitive, useFieldId)
   }
 
-  private def decodeNext(reader: ChunkedReader): Table = {
+  override protected def decodeNext(reader: ChunkedReader): Table = {
     NvtxIdWithMetrics(NvtxRegistry.PARQUET_DECODE, metrics(GPU_DECODE_TIME)) {
       try {
         reader.next
@@ -3844,7 +3813,7 @@ abstract class AbstractParquetTableReader(
         case e: Exception =>
           val dumpMsg = debugDumpPrefix.map { prefix =>
             if (!debugDumpAlways) {
-              val p = DumpUtils.dumpBuffer(conf, buffers, prefix, ".parquet")
+              val p = DumpUtils.dumpBuffer(conf, buffers, prefix, GpuParquetScan.PARQUET_SUFFIX)
               s", data dumped to $p"
             } else {
               ""
@@ -3855,7 +3824,7 @@ abstract class AbstractParquetTableReader(
     }
   }
 
-  private def readNext(reader: ChunkedReader): Table = {
+  override protected def readNext(reader: ChunkedReader): Table = {
     val table = decodeNext(reader)
     val postProcessedTable = closeOnExcept(table)(postProcessChunk)
     closeOnExcept(postProcessedTable) { _ =>
@@ -3872,56 +3841,6 @@ abstract class AbstractParquetTableReader(
       GpuParquetScan.rebaseDateTime(evolvedSchemaTable, dateRebaseMode, timestampRebaseMode)
     GpuMetric.recordOutputBatchBytes(outputTable, metrics.get(GPU_OUTPUT_BATCH_BYTES))
     outputTable
-  }
-
-  private def closeReader(): Unit = {
-    val reader = activeReader
-    activeReader = null
-    if (reader != null) {
-      reader.close()
-    }
-  }
-
-  private def getReader: ChunkedReader = {
-    if (activeReader == null) {
-      require(!closed, "Parquet table reader is closed")
-      val reader = createReader()
-      closeOnExcept(reader) { _ =>
-        var replayed = 0
-        while (replayed < completedChunks) {
-          require(reader.hasNext,
-            s"Unable to restore Parquet reader to chunk $completedChunks")
-          withResource(decodeNext(reader))(_ => ())
-          replayed += 1
-        }
-        activeReader = reader
-      }
-    }
-    activeReader
-  }
-
-  override def hasNext: Boolean = getReader.hasNext
-
-  override def next: Table = {
-    val result = readNext(getReader)
-    completedChunks += 1
-    result
-  }
-
-  override def checkpoint(): Unit = checkpointedChunks = completedChunks
-
-  override def restore(): Unit = {
-    completedChunks = checkpointedChunks
-    closeReader()
-  }
-
-  override def close(): Unit = {
-    if (!closed) {
-      closed = true
-      val reader = Option(activeReader).toSeq
-      activeReader = null
-      (reader ++ buffers ++ additionalResources).safeClose()
-    }
   }
 }
 

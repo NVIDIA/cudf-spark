@@ -21,12 +21,12 @@ import org.apache.commons.io.output.ByteArrayOutputStream
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.mapreduce.RecordWriter
 import org.apache.parquet.column.ParquetProperties
-import org.apache.parquet.hadoop.{CodecFactory, MemoryManager, ParquetFileWriter,
-  ParquetOutputFormat, ParquetRecordWriter, ParquetWriter}
+import org.apache.parquet.hadoop.{ParquetOutputFormat, ParquetWriter}
 import org.apache.parquet.hadoop.ParquetFileWriter.Mode
 import org.apache.parquet.hadoop.api.WriteSupport
 import org.apache.parquet.hadoop.metadata.CompressionCodecName
 import org.apache.parquet.io.{DelegatingPositionOutputStream, OutputFile, PositionOutputStream}
+import org.apache.parquet.io.api.{Binary, RecordConsumer}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.InternalRow
@@ -100,59 +100,97 @@ private case class CloseableColumnBatchIterator(iter: Iterator[ColumnarBatch]) e
   }
 }
 
-/**
- * Similar to ParquetFileFormat
- */
-private[rapids] class ParquetOutputFileFormat {
-
-  @scala.annotation.nowarn(
-    "msg=constructor .* in class .* is deprecated"
-  )
-  def getRecordWriter(output: OutputFile, conf: Configuration): RecordWriter[Void, InternalRow] = {
-    import ParquetOutputFormat._
-
-    val blockSize = getLongBlockSize(conf)
-    val maxPaddingSize =
-      conf.getInt(MAX_PADDING_BYTES, ParquetWriter.MAX_PADDING_SIZE_DEFAULT)
-    val validating = getValidation(conf)
-
-    val writeSupport = new ParquetWriteSupport().asInstanceOf[WriteSupport[InternalRow]]
-    val init = writeSupport.init(conf): @scala.annotation.nowarn(
-      "cat=deprecation&msg=method init in class WriteSupport is deprecated"
-    )
-    val writer = new ParquetFileWriter(output, init.getSchema,
-      Mode.CREATE, blockSize, maxPaddingSize)
-    writer.start()
-
-    val writerVersion =
-      ParquetProperties.WriterVersion.fromString(conf.get(ParquetOutputFormat.WRITER_VERSION,
-        ParquetProperties.WriterVersion.PARQUET_1_0.toString))
-
-    val codecFactory = new CodecFactory(conf, getPageSize(conf))
-
-    new ParquetRecordWriter[InternalRow](writer, writeSupport, init.getSchema,
-      init.getExtraMetaData, blockSize, getPageSize(conf),
-      codecFactory.getCompressor(CompressionCodecName.UNCOMPRESSED), getDictionaryPageSize(conf),
-      getEnableDictionary(conf), validating, writerVersion,
-      ParquetOutputFileFormat.getMemoryManager(conf))
-
-  }
+/** A record writer that exposes Parquet's buffered data size without inspecting row values. */
+private[rapids] abstract class SizedParquetRecordWriter
+    extends RecordWriter[Void, InternalRow] with AutoCloseable {
+  def getDataSize: Long
+  def getWrittenValueBytes: Long
+  override def close(): Unit = close(null)
 }
 
-private object ParquetOutputFileFormat {
-  var memoryManager: MemoryManager = _
-  val DEFAULT_MEMORY_POOL_RATIO: Float = 0.95f
-  val DEFAULT_MIN_MEMORY_ALLOCATION: Long = 1 * 1024 * 1024 // 1MB
+/**
+ * Similar to ParquetFileFormat, using the public ParquetWriter size-accounting API.
+ * The cache record target bounds each writer's lifetime, rather than the Hadoop record writer's
+ * shared MemoryManager. The size is encoded buffered data, not a strict heap or file-size cap.
+ */
+private[rapids] class ParquetOutputFileFormat {
+  /**
+   * Count payload lengths during the existing write traversal, without inspecting rows again.
+   * Binary.length does not copy its payload. This also covers nested and transformed values,
+   * whose size cannot be obtained cheaply from a GenericInternalRow or ColumnarBatchRow.
+   */
+  private class CountingWriteSupport extends ParquetWriteSupport {
+    var writtenValueBytes: Long = 0L
 
-  def getMemoryManager(conf: Configuration): MemoryManager = {
-    synchronized {
-      if (memoryManager == null) {
-        import ParquetOutputFormat._
-        val maxLoad = conf.getFloat(MEMORY_POOL_RATIO, DEFAULT_MEMORY_POOL_RATIO)
-        val minAllocation = conf.getLong(MIN_MEMORY_ALLOCATION, DEFAULT_MIN_MEMORY_ALLOCATION)
-        memoryManager = new MemoryManager(maxLoad, minAllocation)
-      }
+    override def prepareForWrite(delegate: RecordConsumer): Unit = {
+      super.prepareForWrite(new RecordConsumer {
+        override def startMessage(): Unit = delegate.startMessage()
+        override def endMessage(): Unit = delegate.endMessage()
+        override def startField(name: String, index: Int): Unit = delegate.startField(name, index)
+        override def endField(name: String, index: Int): Unit = delegate.endField(name, index)
+        override def startGroup(): Unit = delegate.startGroup()
+        override def endGroup(): Unit = delegate.endGroup()
+        override def flush(): Unit = delegate.flush()
+
+        override def addInteger(value: Int): Unit = {
+          writtenValueBytes += 4
+          delegate.addInteger(value)
+        }
+        override def addLong(value: Long): Unit = {
+          writtenValueBytes += 8
+          delegate.addLong(value)
+        }
+        override def addBoolean(value: Boolean): Unit = {
+          writtenValueBytes += 1
+          delegate.addBoolean(value)
+        }
+        override def addBinary(value: Binary): Unit = {
+          writtenValueBytes += value.length().toLong + 4
+          delegate.addBinary(value)
+        }
+        override def addFloat(value: Float): Unit = {
+          writtenValueBytes += 4
+          delegate.addFloat(value)
+        }
+        override def addDouble(value: Double): Unit = {
+          writtenValueBytes += 8
+          delegate.addDouble(value)
+        }
+      })
     }
-    memoryManager
+  }
+
+  private class WriterBuilder(output: OutputFile, support: CountingWriteSupport)
+      extends ParquetWriter.Builder[InternalRow, WriterBuilder](output) {
+    override protected def self(): WriterBuilder = this
+
+    override protected def getWriteSupport(conf: Configuration): WriteSupport[InternalRow] =
+      support.asInstanceOf[WriteSupport[InternalRow]]
+  }
+
+  def getRecordWriter(output: OutputFile, conf: Configuration): SizedParquetRecordWriter = {
+    import ParquetOutputFormat._
+
+    val support = new CountingWriteSupport
+    val writer = new WriterBuilder(output, support).withConf(conf)
+      .withWriteMode(Mode.CREATE)
+      .withRowGroupSize(getLongBlockSize(conf))
+      .withPageSize(getPageSize(conf))
+      .withDictionaryPageSize(getDictionaryPageSize(conf))
+      .withDictionaryEncoding(getEnableDictionary(conf))
+      .withValidation(getValidation(conf))
+      .withWriterVersion(ParquetProperties.WriterVersion.fromString(
+        conf.get(WRITER_VERSION, ParquetProperties.WriterVersion.PARQUET_1_0.toString)))
+      .withMaxPaddingSize(conf.getInt(MAX_PADDING_BYTES, ParquetWriter.MAX_PADDING_SIZE_DEFAULT))
+      .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+      .build()
+
+    new SizedParquetRecordWriter {
+      override def getDataSize: Long = writer.getDataSize
+      override def getWrittenValueBytes: Long = support.writtenValueBytes
+      override def write(key: Void, row: InternalRow): Unit = writer.write(row)
+      override def close(context: org.apache.hadoop.mapreduce.TaskAttemptContext): Unit =
+        writer.close()
+    }
   }
 }

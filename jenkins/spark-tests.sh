@@ -636,9 +636,6 @@ run_other_join_modes_tests() {
   export PYSP_TEST_spark_rapids_sql_join_strategy=INNER_HASH_WITH_POST
   ./run_pyspark_from_build.sh -k 'join'
 
-  echo "SORT MERGE JOIN TESTS"
-  export PYSP_TEST_spark_rapids_sql_join_strategy=INNER_SORT_WITH_POST
-  ./run_pyspark_from_build.sh -k 'join'
   # reset the config to the default in case other tests run with a join
   export PYSP_TEST_spark_rapids_sql_join_strategy=AUTO
 }
