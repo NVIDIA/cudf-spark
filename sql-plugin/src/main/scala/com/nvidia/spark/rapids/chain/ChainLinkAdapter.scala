@@ -16,23 +16,25 @@
 
 package com.nvidia.spark.rapids.chain
 
-import com.nvidia.spark.rapids.{GpuBindReferences, GpuBuildRight, GpuColumnVector,
-  GpuExpression, GpuMetric, GpuProjectExec, LazySpillableColumnarBatch, NvtxIdWithMetrics,
-  NvtxRegistry}
+import com.nvidia.spark.rapids.{ConcatAndConsumeAll, GpuBindReferences, GpuBuildRight,
+  GpuCoalesceIterator, GpuColumnVector, GpuExpression, GpuMetric, GpuProjectExec,
+  GpuShuffledHashJoinExec, LazySpillableColumnarBatch, NoopMetric, NvtxIdWithMetrics,
+  NvtxRegistry, RequireSingleBatch}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.chain.OperatorChainRule.{LinkPlan, Refusal}
 import com.nvidia.spark.rapids.jni.JoinChain
+
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.{InnerLike, JoinType, LeftOuter}
 import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
-import org.apache.spark.sql.types.StructType
-
+import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec,
   GpuBroadcastHashJoinExecBase, GpuBroadcastHelper, GpuHashJoin, JoinBuildSideStats}
+import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /** What role a chain link plays, matching [[ReshapeSemantics]]' algebra. */
 sealed trait LinkRole
@@ -89,7 +91,7 @@ trait ChainLinkAdapter {
 
 object ChainLinkAdapter {
   /** Adapters tried in order per link; the first `canHandle` match owns the node. */
-  val registry: Seq[ChainLinkAdapter] = Seq(BroadcastJoinChainAdapter)
+  val registry: Seq[ChainLinkAdapter] = Seq(BroadcastJoinChainAdapter, ShuffledJoinChainAdapter)
 
   /** The adapter owning `plan`, if any. */
   def ownerOf(plan: SparkPlan): Option[ChainLinkAdapter] = registry.find(_.canHandle(plan))
@@ -132,8 +134,227 @@ trait TaskChainStepFactory extends Serializable {
   /**
    * Open the task-scoped step. Runs inside the retry block once per task; on failure the
    * pipeline iterator closes every partially opened step so the retry re-runs the whole open.
+   *
+   * @param buildIter BY-NAME: the partition's shuffled build side for a partition-zipped
+   *   factory (`needsPartitionZip` true) — re-evaluated on every open so an OOM retry's
+   *   replayed open re-reads the same partition; the empty iterator otherwise (a broadcast
+   *   build reads its global payload and never evaluates this).
    */
-  def openTask(opTime: GpuMetric): TaskChainStep
+  def openTask(opTime: GpuMetric, buildIter: => Iterator[ColumnarBatch]): TaskChainStep
+
+  /**
+   * True when the step's build side must align with the spine's partition (a shuffled
+   * link: its build is the co-partitioned shuffle output of the SAME spine partition, not
+   * a global broadcast payload). The wrapper hands each task the build RDD's matching
+   * partition iterator.
+   */
+  def needsPartitionZip: Boolean = false
+}
+
+/**
+ * The shuffled-link adapter: the classic `GpuShuffledHashJoinExec` as a chain link. Unlike
+ * the broadcast base, the shuffle join's build side is NOT a prebuilt global payload: it is
+ * the per-partition output of a hash-shuffled child, whose partition covers exactly the
+ * rows the same partition's spine side streams (both children carry the join's required
+ * `HashPartitioning` distribution, so EnsureRequirements places the exchanges directly
+ * beneath the join; the wrapper aligns the build RDD's partition k with the spine's
+ * partition k — the same co-partitioning the stock join's `zipPartitions` relies on). The
+ * step therefore materializes the build batch from the partition iterator once per task —
+ * the stock join's own `RequireSingleBatch` build goal — and probes it with the same
+ * per-link contract the broadcast step follows.
+ *
+ * The adapter owns the SHJ ONLY as the opening INNER link: a mid-stack SHJ's build side is
+ * not partition-zipped with the chain's streamed input, and a LEFT_OUTER opener would emit
+ * its unmatched build rows through the chain (the chain's output row space is the spine
+ * axis).
+ *
+ * Only the classic exec is admitted: the sized variants
+ * (`GpuShuffledSymmetricHashJoinExec`/`GpuShuffledAsymmetricHashJoinExec`) pick their build
+ * side at execution time from the measured input sizes (`JoinSizer.getJoinInfo`), which the
+ * driver-time compilation of a chain link cannot express — they stay stock (the spine they
+ * form feeds BHJ dim lookups exactly as in the broadcast-only feature).
+ */
+object ShuffledJoinChainAdapter extends ChainLinkAdapter with Logging {
+
+  override def canHandle(plan: SparkPlan): Boolean = plan match {
+    case _: GpuShuffledHashJoinExec => true
+    case _ => false
+  }
+
+  override def checkEligibility(
+      plan: SparkPlan,
+      role: LinkRole,
+      what: String): Either[Refusal, LinkPlan] = plan match {
+    case shj: GpuShuffledHashJoinExec =>
+      val shape = role match {
+        case LinkRole.Opener if shj.joinType.isInstanceOf[InnerLike] => Right(())
+        // Two refusals beyond the broadcast link's gates (they refuse the SHJ as a LINK;
+        // the walk then falls the node back to a stock spine bottom, so the dims above
+        // still chain over its output):
+        // - an opener that is NOT inner (LEFT_OUTER) would emit its unmatched BUILD rows
+        //   through the chain, but the chain's output row space is the SPINE axis — refused;
+        // - a DIM lookup SHJ is refused: its build side must be partition-zipped with the
+        //   CHAIN's streamed input, which only holds when the SHJ sits directly above the
+        //   spine with the exchanges at both children (the opener position).
+        case LinkRole.Opener => Left(Refusal.NotFactInner(shj.joinType.toString))
+        case LinkRole.DimLookup =>
+          Left(Refusal.Conditional(s"$what must be an INNER opener over the streamed spine; " +
+            "a mid-stack shuffled build is not partition-zipped with the chain's spine"))
+      }
+      shape.flatMap { _ =>
+        val keys = shj.leftKeys ++ shj.rightKeys
+        if (keys.exists(!_.deterministic)) {
+          Left(Refusal.Conditional(s"$what has nondeterministic join keys"))
+        } else if (shj.right.output.isEmpty || shj.left.output.isEmpty) {
+          Left(Refusal.Conditional(
+            s"$what has an empty side; the boundary gatherer needs both payloads"))
+        } else if (GpuHashJoin.buildSideNeedsNullFilter(
+            shj.joinType,
+            GpuHashJoin.compareNullsEqual(shj.joinType, shj.rightKeys),
+            shj.buildSide,
+            shj.rightKeys)) {
+          Left(Refusal.Conditional(s"$what needs a build-side null filter; not supported"))
+        } else if (shj.condition.isDefined) {
+          Left(Refusal.Conditional(
+            s"$what has a condition; the AST filter reindexes the spine"))
+        } else if (shj.buildSide != GpuBuildRight) {
+          Left(Refusal.Conditional(s"$what must keep the spine side on the left (streamed)"))
+        } else {
+          Right(LinkPlan(
+            shj, OperatorKind.JoinOp, reshapeOf(shj.joinType), shj.left, shj.right))
+        }
+      }
+    case other =>
+      Left(Refusal.NotJoin(other.nodeName))
+  }
+
+  private def reshapeOf(joinType: JoinType): ReshapeSemantics = joinType match {
+    case _: InnerLike => ReshapeSemantics.Reshaping
+    case LeftOuter => ReshapeSemantics.Preserving1to1
+    case _ => ReshapeSemantics.ChainFinal
+  }
+
+  override def compile(
+      link: LinkPlan,
+      spineOutput: Seq[Attribute],
+      sourceIndex: Int): TaskChainStepFactory = {
+    val shj = link.node.asInstanceOf[GpuShuffledHashJoinExec]
+    // Probe keys bind against the spine input output; build keys against the link's
+    // build-side output (the shuffle exchange's child output — the stock join binds the
+    // same keys against the same attributes).
+    val boundLeftKeys = GpuBindReferences.bindGpuReferencesNoMetrics(shj.leftKeys, spineOutput)
+    val boundRightKeys = GpuBindReferences.bindGpuReferencesNoMetrics(
+      shj.rightKeys, shj.right.output)
+    val nullsEqual = GpuHashJoin.compareNullsEqual(shj.joinType, shj.rightKeys)
+    val joinKind = LinkRole.forReshape(reshapeOf(shj.joinType)) match {
+      case LinkRole.Opener => JoinChain.JOIN_INNER
+      case _ => JoinChain.JOIN_LEFT_OUTER
+    }
+    val buildSchema: StructType = shj.right.schema
+    // Per-node metric handles the step maintains, so per-join OP_TIME_NEW/NUM_OUTPUT_ROWS/
+    // JOIN_TIME attribution survives the plan-preserving rewrite (OP_TIME_NEW arrives from
+    // the GpuExec base map; the classic SHJ adds OP_TIME_LEGACY/JOIN_TIME).
+    val opTimeNew = shj.allMetrics(GpuMetric.OP_TIME_NEW)
+    val numOutputRows = shj.gpuLongMetric(GpuMetric.NUM_OUTPUT_ROWS)
+    val joinTime = shj.gpuLongMetric(GpuMetric.JOIN_TIME)
+    new ShuffledJoinStepFactory(boundLeftKeys, boundRightKeys, nullsEqual, joinKind,
+      buildSchema, sourceIndex, opTimeNew, numOutputRows, joinTime)
+  }
+}
+
+/** Serializable factory; opens the task-scoped step per task. */
+private[chain] class ShuffledJoinStepFactory(
+    boundLeftKeys: Seq[GpuExpression],
+    boundRightKeys: Seq[GpuExpression],
+    nullsEqual: Boolean,
+    joinKind: Int,
+    buildSchema: StructType,
+    sourceIndex: Int,
+    opTimeNew: GpuMetric,
+    numOutputRows: GpuMetric,
+    joinTime: GpuMetric) extends TaskChainStepFactory {
+
+  // The shuffled build is the co-partitioned shuffle output of the SAME spine partition;
+  // the wrapper hands the task the build RDD's matching partition iterator.
+  override val needsPartitionZip: Boolean = true
+
+  override def openTask(opTime: GpuMetric,
+      buildIter: => Iterator[ColumnarBatch]): TaskChainStep = {
+    // Pull the whole partition's build side and coalesce it into ONE batch (`RequireSingleBatch`
+    // concatenates every input batch, with OOM retry — the stock join's build goal). A
+    // build partition too large to concatenate as one table throws (the OOM path splits
+    // the spine batch and replays the chain); the coalescer never emits multiple batches
+    // under this goal, so `getSingleBatchWithVerification` is defense in depth, not an
+    // abort path. The stock join's per-stream-batch build splitting is NOT expressible as
+    // a chain link — an oversized build partition fails the task rather than silently
+    // probing a partial table.
+    val coalesced = new GpuCoalesceIterator(
+      buildIter,
+      buildSchema.fields.map(_.dataType).toArray,
+      RequireSingleBatch,
+      NoopMetric, NoopMetric, NoopMetric, NoopMetric,
+      NoopMetric, NoopMetric, NoopMetric, "chain build batch")
+    val builtBatch = NvtxIdWithMetrics(NvtxRegistry.BUILD_JOIN_TABLE, opTime) {
+      ConcatAndConsumeAll.getSingleBatchWithVerification(coalesced,
+        org.apache.spark.sql.rapids.execution.TrampolineUtil.toAttributes(buildSchema))
+    }
+    val built = withResource(builtBatch) { b =>
+      val spillable = LazySpillableColumnarBatch(b, s"chain_built_$sourceIndex")
+      spillable.allowSpilling()
+      spillable
+    }
+    val step = closeOnExcept(built) { _ =>
+      withResource(BroadcastJoinChainAdapter.projectProbeKeys(built, boundRightKeys)) {
+        keysTable =>
+          val hashBuild = OperatorChainOps.buildHash(keysTable, nullsEqual)
+          val magnification = if (keysTable.getRowCount == 0) {
+            if (joinKind == JoinChain.JOIN_LEFT_OUTER) 1.0 else 0.0
+          } else {
+            JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor
+          }
+          new ShuffledJoinChainStep(joinKind, boundLeftKeys, hashBuild, built,
+            sourceIndex, magnification, opTimeNew, numOutputRows, joinTime)
+      }
+    }
+    built.allowSpilling()
+    step
+  }
+}
+
+/**
+ * The task-scoped shuffled join step: same per-link contract as the broadcast step (own
+ * probe-key projection, prebuilt hash, spine-row-space probing, single-owner build batch).
+ */
+private[chain] class ShuffledJoinChainStep(
+    joinKind: Int,
+    boundLeftKeys: Seq[GpuExpression],
+    hashBuild: JoinChain.HashBuild,
+    builtBatch: LazySpillableColumnarBatch,
+    sourceIndex: Int,
+    override val magnification: Double,
+    opTimeNew: GpuMetric,
+    numOutputRows: GpuMetric,
+    joinTime: GpuMetric) extends TaskChainStep {
+
+  override def sourceBatch: Option[LazySpillableColumnarBatch] = Some(builtBatch)
+
+  override def applyBatch(state: ActiveChainState): Unit = {
+    opTimeNew.ns {
+      withResource(BroadcastJoinChainAdapter.projectProbeKeys(state.spineBatch, boundLeftKeys)) {
+        spineKeys =>
+          NvtxIdWithMetrics(NvtxRegistry.JOIN_GATHER, joinTime) {
+            OperatorChainOps.probeAndAdvance(state.nativeChain, hashBuild, spineKeys, joinKind)
+          }
+      }
+    }
+    numOutputRows += state.rowCount
+    state.addSource(builtBatch)
+  }
+
+  override def close(): Unit = {
+    hashBuild.close()
+    builtBatch.close()
+  }
 }
 
 /**
@@ -270,7 +491,9 @@ private[chain] class BroadcastJoinStepFactory(
     numOutputRows: GpuMetric,
     joinTime: GpuMetric) extends TaskChainStepFactory {
 
-  override def openTask(opTime: GpuMetric): TaskChainStep = {
+  // The broadcast payload is global; the partition-zipped build iterator is never consumed.
+  override def openTask(opTime: GpuMetric,
+      buildIter: => Iterator[ColumnarBatch]): TaskChainStep = {
     val batch = NvtxIdWithMetrics(NvtxRegistry.BUILD_JOIN_TABLE, opTime) {
       GpuBroadcastHelper.getBroadcastBatch(buildBroadcast, buildSchema)
     }

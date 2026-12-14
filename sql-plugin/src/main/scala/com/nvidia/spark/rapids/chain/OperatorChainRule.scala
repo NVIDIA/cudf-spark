@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.plans.{InnerLike, JoinType, LeftOuter}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec,
   ShuffleQueryStageExec}
-import org.apache.spark.sql.rapids.execution.{GpuBroadcastHashJoinExec, GpuHashJoin}
+import org.apache.spark.sql.rapids.execution.{GpuHashJoin, GpuJoinExec}
 import com.nvidia.spark.rapids.RapidsConf
 
 /** Where a link's probe-key expressions evaluate before the chain-row lookup. */
@@ -150,7 +150,8 @@ object OperatorChainRule extends Logging {
   /**
    * Analyze `plan` as the top of a chain. The walk descends the spine with explicit returns —
    * NO unbounded loop — collecting links top-down and appending them
-   * bottom-up so links come out in spine order.
+   * bottom-up so links come out in spine order. Links are any adapter-owned GPU hash join
+   * (broadcast or shuffled) per the registry's ownership.
    *
    * The opening link may be an AST-free INNER (with dim lookups above it) OR the chain may be
    * dim-lookups-only: a pure left-outer stack over the raw streamed input whose fact axis is
@@ -160,7 +161,7 @@ object OperatorChainRule extends Logging {
    */
   def analyze(plan: SparkPlan): Either[Refusal, ChainShape] = {
     val top = plan match {
-      case j: GpuBroadcastHashJoinExec => j
+      case j: GpuJoinExec => j
       case other => return Left(Refusal.NotJoin(other.nodeName))
     }
     // The chain's TOP link is always a dim lookup (the last dim join the rewrite replaces).
@@ -183,24 +184,52 @@ object OperatorChainRule extends Logging {
      * spine order. Every branch ends in an explicit `return` or a terminal expression —
      * the walk cannot loop forever (kept structurally).
      */
+    // The spine bottom for a pure left-outer chain: the streamed input is `lower` itself.
+    // A single remaining dim lookup has no deferred dimension to materialize and never
+    // rewrites (the 1-link refusal).
+    def spineBottom(lower: SparkPlan, seen: List[LinkPlan]): Either[Refusal, ChainShape] =
+      if (seen.size < 2) {
+        Left(Refusal.Conditional("chain requires at least two links"))
+      } else {
+        analyzeShape(None, lower, seen)
+      }
+
     @tailrec
     def walk(lower: SparkPlan, seen: List[LinkPlan])
         : Either[Refusal, ChainShape] = lower match {
-      case bhj: GpuBroadcastHashJoinExec if bhj.joinType == LeftOuter =>
-        joinEligibility(bhj, LinkRole.DimLookup, "dim lookup") match {
-          case Right(link) => walk(bhj.left, link :: seen)
+      case j: GpuJoinExec if j.joinType == LeftOuter =>
+        joinEligibility(j, LinkRole.DimLookup, "dim lookup") match {
+          case Right(link) => walk(j.left, link :: seen)
+          // An INELIGIBLE join the broadcast adapter does not own (a shuffled/sized spine)
+          // stops being a link and becomes the pure left-outer chain's spine bottom: its
+          // output streams the dims above it stock — the v2 semantics restored (s26/s42).
+          // An ineligible BHJ keeps v2's outright refusal.
+          case Left(_) if !ChainLinkAdapter.ownerOf(j).contains(BroadcastJoinChainAdapter) =>
+            spineBottom(j, seen)
           case Left(refusal) => Left(refusal)
         }
-      case bhj: GpuBroadcastHashJoinExec =>
+      case j: GpuJoinExec =>
         // The bottom of the walk is a non-left-outer join: the opening inner link. The entry
         // gate seeds the walk with the LeftOuter top, so `seen` is never empty here — an
         // inner bottom always completes a ≥2-link chain.
-        if (!bhj.joinType.isInstanceOf[InnerLike]) {
-          Left(Refusal.NotFactInner(bhj.joinType.toString))
+        if (!j.joinType.isInstanceOf[InnerLike]) {
+          // A non-inner join that is not the top (the top gate already refused it) cannot
+          // be the opener: a join the broadcast adapter does not own stays stock as the
+          // spine bottom of the dims above; a BHJ keeps v2's outright refusal.
+          if (!ChainLinkAdapter.ownerOf(j).contains(BroadcastJoinChainAdapter)) {
+            spineBottom(j, seen)
+          } else {
+            Left(Refusal.NotFactInner(j.joinType.toString))
+          }
         } else {
-          joinEligibility(bhj, LinkRole.Opener, "inner fact join") match {
+          joinEligibility(j, LinkRole.Opener, "inner fact join") match {
             case Right(link) =>
-              analyzeShape(Some(link), bhj.left, seen)
+              analyzeShape(Some(link), j.left, seen)
+            // An ineligible non-broadcast join (BuildLeft SHJ, condition, null filter, …)
+            // stays stock as the spine bottom of the dims above; an ineligible BHJ keeps
+            // v2's outright refusal.
+            case Left(_) if !ChainLinkAdapter.ownerOf(j).contains(BroadcastJoinChainAdapter) =>
+              spineBottom(j, seen)
             case Left(refusal) => Left(refusal)
           }
         }
@@ -253,7 +282,7 @@ object OperatorChainRule extends Logging {
         // `links` are the walk's adapter-verified plans, spine order; the ChainShape fields
         // below unpack them (keySources align link-for-link; the fact link probes FactStream).
         val links = factOpt.toList ++ dimLinks
-        val joinOf = (l: LinkPlan) => l.node.asInstanceOf[GpuBroadcastHashJoinExec]
+        val joinOf = (l: LinkPlan) => l.node.asInstanceOf[GpuJoinExec]
         Right(ChainShape(
           spine,
           links,
@@ -280,7 +309,7 @@ object OperatorChainRule extends Logging {
       factLink: Option[LinkPlan],
       earlierDims: Seq[LinkPlan])
       : Either[Refusal, ChainKeySource] = {
-    val joinOf = (l: LinkPlan) => l.node.asInstanceOf[GpuBroadcastHashJoinExec]
+    val joinOf = (l: LinkPlan) => l.node.asInstanceOf[GpuJoinExec]
     val refIds = joinOf(link).leftKeys.flatMap(_.references.map(_.exprId)).toSet
     if (refIds.isEmpty) {
       Left(Refusal.Conditional("dim lookup keys reference nothing"))
@@ -321,12 +350,12 @@ object OperatorChainRule extends Logging {
       plan
     } else {
       plan match {
-        case bhj: GpuBroadcastHashJoinExec =>
-          analyze(bhj) match {
+        case j: GpuJoinExec =>
+          analyze(j) match {
             case Right(shape) => rewrite(shape)
             case Left(refusal) =>
-              logDebug(s"operator chain selection refused at ${bhj.nodeName}: ${refusal.reason}")
-              bhj.mapChildren(apply)
+              logDebug(s"operator chain selection refused at ${j.nodeName}: ${refusal.reason}")
+              j.mapChildren(apply)
           }
         case other => other.mapChildren(apply)
       }

@@ -17,8 +17,8 @@
 package org.apache.spark.sql.rapids.execution
 
 import ai.rapids.cudf.Table
-import com.nvidia.spark.rapids.{GpuBuildRight, GpuColumnVector, NoopMetric, RapidsConf,
-  RmmSparkRetrySuiteBase}
+import com.nvidia.spark.rapids.{CoalesceReadOption, GpuBuildRight, GpuColumnVector,
+  GpuShuffledHashJoinExec, NoopMetric, RapidsConf, RmmSparkRetrySuiteBase}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.chain.{OperatorChainRule, ReshapeSemantics}
 import com.nvidia.spark.rapids.jni.RmmSpark
@@ -29,7 +29,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
-import org.apache.spark.sql.catalyst.plans.LeftOuter
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.physical.IdentityBroadcastMode
 import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.exchange.BroadcastExchangeExec
@@ -67,6 +67,18 @@ class OperatorChainRetrySuite extends RmmSparkRetrySuiteBase {
       throw new UnsupportedOperationException("LeafStub is not executed")
     override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
       throw new UnsupportedOperationException("LeafStub is not executed")
+  }
+
+  /**
+   * A leaf serving a pre-built columnar batch, for a shuffled build side the step's
+   * `openTask` actually reads.
+   */
+  private case class TableLeaf(
+      override val output: Seq[Attribute],
+      batches: RDD[ColumnarBatch]) extends LeafExecNode {
+    override protected def doExecute(): RDD[InternalRow] =
+      throw new UnsupportedOperationException("TableLeaf is not row-executed")
+    override protected def doExecuteColumnar(): RDD[ColumnarBatch] = batches
   }
 
   /**
@@ -214,6 +226,135 @@ class OperatorChainRetrySuite extends RmmSparkRetrySuiteBase {
     val byFa = rows.sortBy(_._1)
     assert(byFa == Seq((1, Some(111), Some(1010)), (2, None, None), (3, Some(333), None),
       (4, None, Some(4040))), s"the retried chain output must match the join truth, got $byFa")
+    val retries = RmmSpark.getAndResetNumRetryThrow(taskId)
+    assert(retries >= 1, s"the injected GpuRetryOOM must land inside a chain retry block, " +
+      s"got $retries retry throws")
+  }
+
+  /**
+   * The shuffled-link variant of the retry shape: an INNER `GpuShuffledHashJoinExec`
+   * opener whose build side is a `TableLeaf` serving a real 2-row columnar batch, plus
+   * one BHJ dim lookup above. The SHJ step's build is materialized from the build plan's
+   * columnar RDD at open time (the stock join's single-batch coalescing goal), so the
+   * retry must survive an OOM inside that build WITHOUT splitting and replay the whole
+   * chain with identical output. The build RDD iterator is re-obtained per retry through
+   * `buildIterOf`, so a replayed open re-reads the same single partition.
+   */
+  test("forced GpuRetryOOM retries through the shuffled-spine chain pipeline") {
+    spark = SparkSession.builder()
+        .master("local[1]")
+        .appName(this.getClass.getSimpleName)
+        .getOrCreate()
+    val fa = AttributeReference("fa", IntegerType, nullable = false)()
+    val fb = AttributeReference("fb", IntegerType, nullable = false)()
+    val k1 = AttributeReference("k1", IntegerType, nullable = false)()
+    val v1 = AttributeReference("v1", IntegerType, nullable = false)()
+
+    // Build side of the SHJ: a 2-row table leaf whose columnar RDD yields the build
+    // batch the partition-zipped factory consumes.
+    val buildTable = new Table.TestBuilder()
+        .column(1.asInstanceOf[java.lang.Integer], 3)
+        .column(11.asInstanceOf[java.lang.Integer], 33)
+        .build()
+    val buildBatch = withResource(buildTable) { t =>
+      GpuColumnVector.from(t, Array[org.apache.spark.sql.types.DataType](IntegerType,
+        IntegerType))
+    }
+    // The build side is a plain table leaf (NO exchange wrapper): pulling a
+    // ShuffledBatchRDD iterator needs a real TaskContext the retry suite's dedicated task
+    // thread does not provide, and the eligibility does not require an exchange — the
+    // step consumes the build plan's columnar partition iterator directly.
+    val buildLeaf = TableLeaf(Seq(k1, v1),
+      spark.sparkContext.parallelize(Seq(buildBatch), numSlices = 1))
+    val shj = GpuShuffledHashJoinExec(
+      Seq(fa), Seq(k1), Inner, GpuBuildRight, None, LeafStub(Seq(fa, fb)), buildLeaf,
+      CoalesceReadOption(spark.sessionState.conf), false)(Seq(fa), Seq(k1))
+
+    // One BHJ dim lookup above the SHJ opener probing the spine's fb column. The dim's
+    // rightKeys must be the SAME AttributeReference instances the broadcast payload and
+    // the exchange child carry (the adapter binds the rightKeys against the build output
+    // by ExprId).
+    val k2 = AttributeReference("k2", IntegerType, nullable = false)()
+    val v2 = AttributeReference("v2", IntegerType, nullable = false)()
+    val b2 = broadcastPayload(Seq(10, 40), Seq(1010, 4040), Seq(k2, v2))
+    val ex2 = exchangeStub(Seq(k2, v2), b2)
+    val dim = GpuBroadcastHashJoinExec(
+      Seq(fb), Seq(ex2.output.head), LeftOuter, GpuBuildRight, None, shj, ex2, false)
+
+    val shape = OperatorChainRule.analyze(dim) match {
+      case Right(s) => s
+      case Left(r) => fail(s"expected an eligible shuffled-spine chain, got ${r.reason}")
+    }
+    assert(shape.links.head.reshape == ReshapeSemantics.Reshaping,
+      "the shuffled opener reshapes the spine")
+    val factories = ChainPipelineCompiler.compile(shape).getOrElse(
+      fail("the shuffled-spine chain must compile through the adapters"))
+
+    val joinOptions = RapidsConf.getJoinOptions(spark.sessionState.conf, 1L * 1024 * 1024)
+    val spineTable = new Table.TestBuilder()
+        .column(1.asInstanceOf[java.lang.Integer], 2, 3, 4)
+        .column(10.asInstanceOf[java.lang.Integer], 20, 30, 40)
+        .build()
+    val spineBatch = withResource(spineTable) { t =>
+      GpuColumnVector.from(t, Array[org.apache.spark.sql.types.DataType](IntegerType,
+        IntegerType))
+    }
+
+    // The SHJ factory is partition-zipped: hand the pipeline a per-open build iterator.
+    // `buildIterOf` re-runs on EVERY openTask call (a by-name parameter), so a retry's
+    // replayed step-open re-reads the same partition. The single-partition build batch is
+    // DEEP-CLONED per open (an iterator over a shared batch would hand the retry a batch
+    // the first open's close destroyed); the clone matches how a real partition iterator
+    // yields fresh batches.
+    val buildRdd = shape.links.head.buildSide.executeColumnar()
+    val buildBatchTemplate = buildRdd.iterator(buildRdd.partitions(0),
+      org.apache.spark.TaskContext.get()).next()
+    val buildIterOf: Int => Iterator[ColumnarBatch] = _ => {
+      // The SAME round trip makeBroadcastBatch performs: serialize the template batch to
+      // host buffers, deep-clone, and materialize a FRESH device batch (the template's
+      // columns die with the first open's close, so every open needs its own copy).
+      val cloned = withResource(
+        new SerializeBatchDeserializeHostBuffer(buildBatchTemplate)) { obj =>
+        SerializationUtils.clone(obj)
+      }
+      val serialized = GpuBroadcastExchangeExecBase.makeBroadcastBatch(
+        Array(cloned), Seq(k1, v1), NoopMetric, NoopMetric, NoopMetric,
+        spark.sessionState.conf)
+      Iterator.single(serialized.batch.getColumnarBatch())
+    }
+    val iterator = new ChainPipelineIterator(
+      Iterator.single(spineBatch),
+      shape.spine.output,
+      factories,
+      // Output = spine (fa, fb) then the SHJ build (k1, v1) then d2 (k2, v2).
+      Array(IntegerType, IntegerType, IntegerType, IntegerType, IntegerType, IntegerType),
+      hasFactJoin = true,
+      bindingSources = Array(0, 0, 1, 1, 2, 2),
+      bindingColumns = Array(0, 1, 0, 1, 0, 1),
+      joinOptions,
+      NoopMetric,
+      NoopMetric,
+      buildIterOf = buildIterOf)
+
+    RmmSpark.getAndResetNumRetryThrow(taskId)
+    RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+      RmmSpark.OomInjectionType.GPU.ordinal, 0)
+    val batches = withResource(iterator) { it =>
+      it.toList
+    }
+    val rows = batches.flatMap { cb =>
+      withResource(cb) { batch =>
+        (0 until batch.numRows()).map(row => (
+          collectInt(batch, 0, row).get, collectInt(batch, 3, row),
+          collectInt(batch, 5, row)))
+      }
+    }
+    // Inner SHJ keeps spine rows 1 and 3 (their fa matches the build keys 1, 3); the dim
+    // probes fb = 10 and 30 against keys 10, 40 — the retried output must equal the
+    // unretried join truth.
+    val byFa = rows.sortBy(_._1)
+    assert(byFa == Seq((1, Some(11), Some(1010)), (3, Some(33), None)),
+      s"the retried shuffled-spine chain output must match the join truth, got $byFa")
     val retries = RmmSpark.getAndResetNumRetryThrow(taskId)
     assert(retries >= 1, s"the injected GpuRetryOOM must land inside a chain retry block, " +
       s"got $retries retry throws")

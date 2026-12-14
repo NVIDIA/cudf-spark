@@ -30,6 +30,7 @@ import com.nvidia.spark.rapids.jni.GpuOOM
 import com.nvidia.spark.rapids.lore.GpuLore
 import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
+import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
@@ -106,6 +107,72 @@ case class GpuChainMaterializeExec(
 
   private def executeChain(
       shape: OperatorChainRule.ChainShape): RDD[ColumnarBatch] = {
+    // Compile each link through the adapter registry on the driver; a compile failure means a
+    // post-rule drift the live analysis could not see, and the stock path wins.
+    val stepFactories = ChainPipelineCompiler.compile(shape) match {
+      case Some(factories) => factories
+      case None => return child.executeColumnar()
+    }
+
+    val spineRdd = shape.spine.executeColumnar()
+    val spineOutput = shape.spine.output
+
+    // A partition-zipped factory (the shuffled opener) consumes the co-partitioned shuffle
+    // output of the SAME spine partition. Spark's QueryExecution pipeline runs
+    // EnsureRequirements BEFORE the plugin's columnar rule (the chain hook sits inside
+    // that rule), so the exchanges satisfying the opener's `requiredChildDistribution`
+    // (the spine key's hash partitioning on BOTH children) are already in the wrapped
+    // subtree: the spine stage and the build side are both reads of exchanges keyed by the
+    // same hash partitioning, and partition k of each side holds the same key space — the
+    // same guarantee the stock join's `zipPartitions` relies on. The partition-COUNT
+    // equality is asserted here (a count mismatch means the alignment assumption broke;
+    // per-partition expression equality is what EnsureRequirements itself enforces). The
+    // build iterator stays BY-NAME into openTask, so an OOM retry's replayed open
+    // re-derives it.
+    // The compiler emits exactly one factory per link in spine order, so the factory index
+    // IS the link index; assert it so a future compiler drift fails loudly instead of
+    // handing a link the wrong build side.
+    require(stepFactories.length == shape.links.length,
+      s"the chain compiled ${stepFactories.length} step factories for " +
+        s"${shape.links.length} links; the compiler and the shape disagree")
+    val buildProvider = stepFactories.zipWithIndex.collect {
+      case (factory, i) if factory.needsPartitionZip =>
+        val buildRdd = shape.links(i).buildSide.executeColumnar()
+        // Fail fast on a partition-count mismatch: a build RDD misaligned with the spine
+        // stage means EnsureRequirements did not place the co-partitioned exchanges as
+        // assumed, and per-partition probing would silently read the wrong key space.
+        require(buildRdd.partitions.length == spineRdd.partitions.length,
+          s"chain build side has ${buildRdd.partitions.length} partitions but the spine " +
+            s"stage has ${spineRdd.partitions.length}; the shuffled opener's build side " +
+            "is not co-partitioned with the spine")
+        (i, buildRdd)
+    }
+    spineRdd.mapPartitions { spineIter =>
+      val taskContext = TaskContext.get()
+      val partitionIdx = taskContext.partitionId()
+      runPipelineIterator(shape, spineOutput, stepFactories, spineIter, i => {
+        buildProvider.collectFirst {
+          // The task context MUST ride the iterator call: a cached/persisted build RDD
+          // routes through getOrCompute, which dereferences it (a null context NPEs
+          // mid-task).
+          case (fi, rdd) if fi == i =>
+            rdd.iterator(rdd.partitions(partitionIdx), taskContext)
+        }.getOrElse(Iterator[ColumnarBatch]())
+      })
+    }
+  }
+
+  /**
+   * Run the chain pipeline over the given spine iterator, handing factory `i` the build
+   * iterator `buildIterOf(i)` for its partition-zipped build side (an empty iterator for
+   * broadcast factories, which read a global payload instead).
+   */
+  private def runPipelineIterator(
+      shape: OperatorChainRule.ChainShape,
+      spineOutput: Seq[Attribute],
+      stepFactories: Seq[TaskChainStepFactory],
+      spineIter: Iterator[ColumnarBatch],
+      buildIterOf: Int => Iterator[ColumnarBatch]): Iterator[ColumnarBatch] = {
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
     val opTime = gpuLongMetric(OP_TIME_LEGACY)
@@ -113,13 +180,6 @@ case class GpuChainMaterializeExec(
 
     val targetBatchSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
     val joinOptions = RapidsConf.getJoinOptions(conf, targetBatchSize)
-
-    // Compile each link through the adapter registry on the driver; a compile failure means a
-    // post-rule drift the live analysis could not see, and the stock path wins.
-    val stepFactories = ChainPipelineCompiler.compile(shape) match {
-      case Some(factories) => factories
-      case None => return child.executeColumnar()
-    }
     val outputTypes = child.output.map(_.dataType).toArray
     // The bindings: output column j gathers source bindingSources(j) column bindingColumns(j).
     // Sources: 0 = spine stream, 1 = the opening build side (when the chain owns the inner
@@ -139,6 +199,8 @@ case class GpuChainMaterializeExec(
         bindingColumnsB += c
       }
     }
+    // Dim build sides start at source 2 (after spine and the opener build) when the chain
+    // owns the inner join; 1 otherwise.
     val dimStart = if (hasFact) 2 else 1
     shape.links.drop(if (hasFact) 1 else 0).zipWithIndex.foreach { case (link, i) =>
       val buildLen = link.buildSide.output.length
@@ -147,27 +209,21 @@ case class GpuChainMaterializeExec(
         bindingColumnsB += c
       }
     }
-
-    val spineRdd = shape.spine.executeColumnar()
-    val spineOutput = shape.spine.output
-
-    spineRdd.mapPartitions { spineIter =>
-      val iterator = new ChainPipelineIterator(
-        spineIter,
-        spineOutput,
-        stepFactories,
-        outputTypes,
-        hasFact,
-        bindingSourcesB.toArray,
-        bindingColumnsB.toArray,
-        joinOptions,
-        opTime,
-        chainGatherTime)
-      iterator.map { cb =>
-        numOutputRows += cb.numRows()
-        numOutputBatches += 1
-        cb
-      }
+    new ChainPipelineIterator(
+      spineIter,
+      spineOutput,
+      stepFactories,
+      outputTypes,
+      hasFact,
+      bindingSourcesB.toArray,
+      bindingColumnsB.toArray,
+      joinOptions,
+      opTime,
+      chainGatherTime,
+      buildIterOf).map { cb =>
+      numOutputRows += cb.numRows()
+      numOutputBatches += 1
+      cb
     }
   }
 }
@@ -234,7 +290,8 @@ private[execution] class ChainPipelineIterator(
     bindingColumns: Array[Int],
     joinOptions: JoinOptions,
     opTime: GpuMetric,
-    chainGatherTime: GpuMetric)
+    chainGatherTime: GpuMetric,
+    buildIterOf: Int => Iterator[ColumnarBatch] = _ => Iterator[ColumnarBatch]())
     extends SplittableJoinIterator[PreparedJoinBatch](
       NvtxRegistry.JOIN_GATHER,
       // The stream wrapper takes its own reference via incRefCounts and the incoming batch is
@@ -277,8 +334,8 @@ private[execution] class ChainPipelineIterator(
         val buffer = mutable.ListBuffer.empty[TaskChainStep]
         try {
           var magnification = 1.0
-          stepFactories.foreach { factory =>
-            val step = factory.openTask(opTime)
+          stepFactories.zipWithIndex.foreach { case (factory, i) =>
+            val step = factory.openTask(opTime, buildIterOf(i))
             buffer += step
             magnification *= step.magnification
           }
