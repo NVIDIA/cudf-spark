@@ -21,11 +21,12 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids
 
 import java.io._
+import java.lang.management.ManagementFactory
 import java.nio.ByteBuffer
 import java.util.Optional
 import java.util.UUID
 import java.util.concurrent.{CancellationException, CountDownLatch, Future, FutureTask, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
@@ -1368,7 +1369,8 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
     val mergersInWrite = new CountDownLatch(2)
     val producerAtEnd = new CountDownLatch(1)
     val cancelInterruptObserved = new CountDownLatch(2)
-    val releaseMergers = new CountDownLatch(1)
+    val releaseMergers = Array.fill(2)(new CountDownLatch(1))
+    val mergerThreadIds = Array.fill(2)(new AtomicLong(-1L))
     val releaseProducer = new CountDownLatch(1)
     val abortedWhileWriting = new AtomicBoolean(false)
     val abortCount = new AtomicInteger(0)
@@ -1394,13 +1396,15 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
                   override def write(bytes: Array[Byte], offset: Int, length: Int): Unit = {
                     if (writerNumber < 2 && firstWriteBlocked.compareAndSet(false, true)) {
                       inWrite.set(true)
+                      mergerThreadIds(writerNumber).set(Thread.currentThread().getId)
                       var interrupted = false
                       try {
                         mergersInWrite.countDown()
+                        val releaseLatch = releaseMergers(writerNumber)
                         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
-                        while (releaseMergers.getCount > 0 && System.nanoTime() < deadline) {
+                        while (releaseLatch.getCount > 0 && System.nanoTime() < deadline) {
                           try {
-                            releaseMergers.await(
+                            releaseLatch.await(
                               math.max(1L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
                           } catch {
                             case _: InterruptedException =>
@@ -1410,7 +1414,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
                               }
                           }
                         }
-                        if (releaseMergers.getCount > 0) {
+                        if (releaseLatch.getCount > 0) {
                           throw new AssertionError("Timed out waiting to release mergers")
                         }
                         super.write(bytes, offset, length)
@@ -1491,38 +1495,53 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
     }, "deterministic-abort-stopper")
     stopThread.setDaemon(true)
 
+    val threadMxBean = ManagementFactory.getThreadMXBean
+    def awaitStopBlockedOnMerger(candidateIndices: Seq[Int]): Int = {
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+      var blockedOn = -1
+      while (blockedOn < 0 && System.nanoTime() < deadline) {
+        assert(stopThread.isAlive, "stop(false) exited before all mergers were drained")
+        assert(!abortedWhileWriting.get(),
+          "mapOutputWriter.abort() must not run while a BatchMerger is inside write()")
+        assert(abortCount.get() == 0,
+          "mapOutputWriter.abort() must wait for active BatchMerger steps to finish")
+        val info = threadMxBean.getThreadInfo(stopThread.getId)
+        if (info != null && info.getThreadState == Thread.State.BLOCKED) {
+          val ownerId = info.getLockOwnerId
+          blockedOn = candidateIndices.find(i => mergerThreadIds(i).get() == ownerId).getOrElse(-1)
+        }
+        if (blockedOn < 0) {
+          Thread.`yield`()
+        }
+      }
+      assert(blockedOn >= 0,
+        "stop(false) should block draining each active merger before aborting map output writers")
+      blockedOn
+    }
+
     try {
       writeThread.start()
       assert(mergersInWrite.await(5, TimeUnit.SECONDS),
         "Both batch mergers should enter write() concurrently")
+      assert(mergerThreadIds(0).get() != mergerThreadIds(1).get(),
+        "Both batch mergers should run on distinct threads")
       assert(producerAtEnd.await(5, TimeUnit.SECONDS),
         "Write thread should pause after submitting all records")
 
       stopThread.start()
       assert(cancelInterruptObserved.await(5, TimeUnit.SECONDS),
         "stop(false) should cancel all active mergers before draining")
-      val drainWaitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-      var stopBlockedInDrain = false
-      while (!stopBlockedInDrain && System.nanoTime() < drainWaitDeadline) {
-        assert(stopThread.isAlive, "stop(false) exited before mergers were released")
-        assert(!abortedWhileWriting.get(),
-          "mapOutputWriter.abort() must not run while a BatchMerger is inside write()")
-        assert(abortCount.get() == 0,
-          "mapOutputWriter.abort() must wait for active BatchMerger steps to finish")
-        stopBlockedInDrain = stopThread.getState == Thread.State.BLOCKED &&
-          stopThread.getStackTrace.exists(_.getMethodName == "drainCancel")
-        if (!stopBlockedInDrain) {
-          Thread.`yield`()
-        }
-      }
-      assert(stopBlockedInDrain,
-        "stop(false) should block draining active mergers before aborting map output writers")
+      val firstDrained = awaitStopBlockedOnMerger(Seq(0, 1))
+      releaseMergers(firstDrained).countDown()
+
+      val secondDrained = 1 - firstDrained
+      awaitStopBlockedOnMerger(Seq(secondDrained))
       assert(!abortedWhileWriting.get(),
         "mapOutputWriter.abort() must not run while a BatchMerger is inside write()")
       assert(abortCount.get() == 0,
         "mapOutputWriter.abort() must wait for active BatchMerger steps to finish")
     } finally {
-      releaseMergers.countDown()
+      releaseMergers.foreach(_.countDown())
       releaseProducer.countDown()
       cleanupThreadedWriter(writer, stopThread, writeThread)
     }

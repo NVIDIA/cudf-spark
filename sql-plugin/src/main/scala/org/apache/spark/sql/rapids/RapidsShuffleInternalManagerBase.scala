@@ -1195,11 +1195,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       case rapidsWriter: RapidsLocalDiskShuffleMapOutputWriter =>
         // finishWritePhase() will enable spill
         rapidsWriter.finishWritePhase()
-        val handle = rapidsWriter.getPartialFileHandle().getOrElse {
-          if (aborted) {
+        val handle = rapidsWriter.getPartialFileHandle() match {
+          case Some(h) => h
+          case None if aborted =>
             throw new IOException("Shuffle write aborted")
-          }
-          throw new IllegalStateException("RAPIDS writer should have a handle")
+          case None =>
+            throw new IllegalStateException("RAPIDS writer should have a handle")
         }
         val lengths = rapidsWriter.getPartitionLengths()
         (handle, lengths)
