@@ -165,6 +165,24 @@ abstract class GpuShuffleExchangeExecBaseWithMetrics(
       sparkContext.submitMapStage(shuffleDependencyColumnar)
     }
   }
+
+  /**
+   * `base` (the advisory size AQE would use) multiplied by this shuffle's uncompressed/compressed
+   * ratio r = `dataSize` / compressed map output bytes. None until the map stage has finished
+   * or when `spark.cudf.sql.adaptive.shuffleRatioAdvisory.enabled` is false.
+   */
+  protected def ratioScaledAdvisory(base: Long): Option[Long] =
+    if (!RapidsConf.SHUFFLE_RATIO_ADVISORY_ENABLED.get(SQLConf.get)) None
+    else mapOutputStatisticsFuture.value.flatMap(_.toOption).flatMap { stats =>
+      val compressed = if (stats == null) 0L else stats.bytesByPartitionId.sum
+      val uncompressed = metrics(GpuShuffleExchangeExecBase.METRIC_DATA_SIZE).value
+      val scaled = GpuShuffleExchangeExecBase.scaleAdvisory(base, uncompressed, compressed)
+      scaled.foreach { s =>
+        logInfo(s"Shuffle ratio advisory: shuffle ${stats.shuffleId} uncompressed " +
+          s"$uncompressed compressed $compressed advisory $base -> $s")
+      }
+      scaled
+    }
 }
 
 /**
@@ -335,6 +353,23 @@ abstract class GpuShuffleExchangeExecBase(
 }
 
 object GpuShuffleExchangeExecBase {
+  /** Bounds of the uncompressed/compressed ratio a shuffle's advisory size is multiplied by. */
+  private val MinAdvisoryRatio = 1.0d
+  private val MaxAdvisoryRatio = 64.0d
+
+  /**
+   * `base` times the shuffle's uncompressed/compressed ratio, clamped to [1, 64] so the advisory
+   * never shrinks and a bad reading cannot grow it without bound. None if either size is unknown.
+   */
+  def scaleAdvisory(base: Long, uncompressedBytes: Long, compressedBytes: Long): Option[Long] =
+    if (base <= 0L || uncompressedBytes <= 0L || compressedBytes <= 0L) {
+      None
+    } else {
+      val ratio = math.min(MaxAdvisoryRatio, math.max(MinAdvisoryRatio,
+        uncompressedBytes.toDouble / compressedBytes))
+      Some(math.min(Long.MaxValue.toDouble, base * ratio).toLong)
+    }
+
   val METRIC_DATA_SIZE = "dataSize"
   val METRIC_DESC_DATA_SIZE = "data size"
   val METRIC_DATA_READ_SIZE = "dataReadSize"

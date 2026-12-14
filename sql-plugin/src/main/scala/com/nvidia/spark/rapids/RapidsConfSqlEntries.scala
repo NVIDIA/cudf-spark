@@ -150,6 +150,16 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .booleanConf
     .createWithDefault(false)
 
+  val SHUFFLE_RATIO_ADVISORY_ENABLED =
+    conf("spark.cudf.sql.adaptive.shuffleRatioAdvisory.enabled")
+      .doc("When true, each GPU shuffle's AQE advisory partition size is " +
+        "spark.sql.adaptive.advisoryPartitionSizeInBytes multiplied by that shuffle's " +
+        "uncompressed to compressed size ratio, measured when its map stage finishes. " +
+        "Read by Spark 3.5 and later for shuffles coalesced on their own and for rebalances.")
+      .internal()
+      .booleanConf
+      .createWithDefault(true)
+
   val DFUDF_ENABLED = conf("spark.cudf.sql.dfudf.enabled")
     .doc("When set to false, the DataFrame UDF plugin is disabled. True enables it.")
     .internal()
