@@ -201,7 +201,6 @@ class GpuDeleteFilter(
   }
 
   private var loadedContexts: Option[Seq[DeleteFilterContext]] = None
-  private val activeIterators = new ArrayBuffer[AutoCloseable]()
 
   private def getOrLoadContexts(): Seq[DeleteFilterContext] = {
     loadedContexts.getOrElse {
@@ -275,36 +274,25 @@ class GpuDeleteFilter(
     val mergeFunc = (delCol1: GpuColumnVector, delCol2: GpuColumnVector) => {
       GpuColumnVector.from(delCol1.getBase.or(delCol2.getBase), BooleanType)
     }
-    val allContexts = getOrLoadContexts()
-    val createdIterators = new ArrayBuffer[AutoCloseable](allContexts.size)
-    try {
-      val result = allContexts
-        .zipWithIndex
-        .foldLeft(input) {
-          case (inputBatches, (ctx, idx)) =>
-            val outputBatches = ctx.filter(inputBatches)
-            createdIterators += outputBatches
-            isDeleteColIdx match {
-              case Some(colIdx) =>
-                outputBatches.map { cb =>
-                  mergeColumn(cb, cb.numCols() - 1, colIdx)(mergeFunc)
-                }
-              case None => if (idx == 0) {
-                outputBatches
-              } else {
-                outputBatches.map { cb =>
-                  mergeColumn(cb, cb.numCols() - 1, cb.numCols() - 2)(mergeFunc)
-                }
+    getOrLoadContexts()
+      .zipWithIndex
+      .foldLeft(input) {
+        case (inputBatches, (ctx, idx)) =>
+          val outputBatches = ctx.filter(inputBatches)
+          isDeleteColIdx match {
+            case Some(colIdx) =>
+              outputBatches.map { cb =>
+                mergeColumn(cb, cb.numCols() - 1, colIdx)(mergeFunc)
+              }
+            case None => if (idx == 0) {
+              outputBatches
+            } else {
+              outputBatches.map { cb =>
+                mergeColumn(cb, cb.numCols() - 1, cb.numCols() - 2)(mergeFunc)
               }
             }
-        }
-      activeIterators ++= createdIterators
-      result
-    } catch {
-      case t: Throwable =>
-        createdIterators.safeClose(t)
-        throw t
-    }
+          }
+      }
   }
 
   private def computeRequiredSchema(): Schema = {
@@ -468,13 +456,9 @@ class GpuDeleteFilter(
   }
 
   override def close(): Unit = {
-    val toClose = new ArrayBuffer[AutoCloseable](
-      activeIterators.size + loadedContexts.map(_.size).getOrElse(0))
-    toClose ++= activeIterators
-    loadedContexts.foreach(toClose ++= _)
-    activeIterators.clear()
+    val contexts = loadedContexts
     loadedContexts = None
-    toClose.safeClose()
+    contexts.foreach(_.safeClose())
   }
 }
 
@@ -502,7 +486,7 @@ private case class DeleteFilterContext(
     probeKeys: Seq[GpuExpression],
     opTime: GpuMetric,
     joinTime: GpuMetric) extends AutoCloseable {
-  def filter(input: Iterator[ColumnarBatch]): HashedExistenceJoinIterator = {
+  def filter(input: Iterator[ColumnarBatch]): Iterator[ColumnarBatch] = {
     val probeSide = input.map { cb =>
       withResource(cb) {
         LazySpillableColumnarBatch(_, "Deletes probe")
