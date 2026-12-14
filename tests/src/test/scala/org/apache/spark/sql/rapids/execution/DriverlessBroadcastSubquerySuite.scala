@@ -17,8 +17,8 @@ package org.apache.spark.sql.rapids.execution
 
 import java.nio.file.Files
 
-import com.nvidia.spark.rapids.{GpuCpuBridgeExpression, ShimLoader}
-import org.scalatest.BeforeAndAfterAll
+import com.nvidia.spark.rapids.{DatabricksShimVersion, GpuCpuBridgeExpression, ShimLoader}
+import org.scalatest.{BeforeAndAfterAll, Outcome}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
@@ -35,6 +35,12 @@ import org.apache.spark.util.Utils
 class DriverlessBroadcastSubquerySuite extends AnyFunSuite with BeforeAndAfterAll {
   private var session: SparkSession = _
   private val directory = Files.createTempDirectory("driverless-subqueries").toFile
+
+  override protected def withFixture(test: NoArgTest): Outcome = {
+    assume(!ShimLoader.getShimVersion.isInstanceOf[DatabricksShimVersion],
+      "Databricks plans no driverless broadcast")
+    super.withFixture(test)
+  }
 
   override def beforeAll(): Unit = {
     super.beforeAll()
@@ -122,7 +128,29 @@ class DriverlessBroadcastSubquerySuite extends AnyFunSuite with BeforeAndAfterAl
       "null-aware anti join" -> anti, "hash join" -> hash).foreach { case (name, scalar) =>
       Seq(false, true).foreach { build =>
         test(s"$name on build=$build permits the parent with AQE=$aqe") {
-          assertParent(physical(filtered(scalar, build), aqe), aqe, driverless = true)
+          val plan = physical(filtered(scalar, build), aqe)
+          assertParent(plan, aqe, driverless = true)
+          if (!aqe) {
+            val producers = plan.flatMap(_.subqueries)
+            name match {
+              case "nested-loop join" =>
+                assert(producers.exists { producer =>
+                  producer.exists(_.isInstanceOf[GpuBroadcastNestedLoopJoinExec])
+                })
+              case "null-aware anti join" =>
+                assert(producers.exists { producer =>
+                  producer.exists {
+                    case join: GpuBroadcastHashJoinExec => join.isNullAwareAntiJoin
+                    case _ => false
+                  }
+                })
+              case "hash join" =>
+                assert(producers.exists { producer =>
+                  producer.exists(_.isInstanceOf[GpuDriverlessBroadcastHashJoinExec])
+                })
+              case _ =>
+            }
+          }
         }
       }
     }

@@ -321,7 +321,8 @@ def _subquery_plan_nodes(plan):
 
 
 def _is_empty_adaptive_result(plan):
-    return any(node.getClass().getSimpleName() == 'LocalTableScanExec' and node.rows().isEmpty()
+    return any(node.getClass().getSimpleName() == 'EmptyRelationExec' or
+               node.getClass().getSimpleName() == 'LocalTableScanExec' and node.rows().isEmpty()
                for node in collect_plan_nodes(plan, include_wrapped=True))
 
 
@@ -341,6 +342,7 @@ _scalar_producers = [
 
 
 @ignore_order(local=True)
+@allow_non_gpu('EmptyRelationExec')
 @pytest.mark.parametrize('aqe', ['false', 'true'])
 @pytest.mark.parametrize('location', ['probe', 'build', 'key'])
 @pytest.mark.parametrize('scalar', _scalar_producers,
@@ -385,6 +387,7 @@ def test_executor_broadcast_scalar_subquery(aqe, location, scalar):
 
 
 @ignore_order(local=True)
+@allow_non_gpu('EmptyRelationExec')
 @pytest.mark.parametrize('aqe', ['false', 'true'])
 @pytest.mark.parametrize('empty', [False, True])
 def test_executor_broadcast_runtime_bloom_scalar(aqe, empty):
@@ -399,9 +402,9 @@ def test_executor_broadcast_runtime_bloom_scalar(aqe, empty):
             ON f.k = d.k""")
 
     def check_native(cpu_plan, gpu_plan):
-        assert 'might_contain' in gpu_plan.toString().lower(), gpu_plan.toString()
         if aqe == 'true' and empty and _is_empty_adaptive_result(gpu_plan):
             return
+        assert 'might_contain' in gpu_plan.toString().lower(), gpu_plan.toString()
         join = _native_join(gpu_plan)
         assert_metric_unset_or_zero(join.fallbackBroadcast(), 'collectTime')
         if not empty:
