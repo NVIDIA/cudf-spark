@@ -504,6 +504,7 @@ object ConfVersionInfo {
     "spark.cudf.sql.join.fullOuter.enabled" -> V21_06_0,
     "spark.cudf.sql.join.hashTable.reuse" -> V26_10_0,
     "spark.cudf.sql.join.inner.enabled" -> V21_06_0,
+    "spark.cudf.sql.joinChainSelection.enabled" -> "Unreleased",
     "spark.cudf.sql.join.leftAnti.enabled" -> V21_06_0,
     "spark.cudf.sql.join.leftOuter.enabled" -> V21_06_0,
     "spark.cudf.sql.join.leftSemi.enabled" -> V21_06_0,

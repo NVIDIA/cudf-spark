@@ -1225,6 +1225,8 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val isProjectSplitRetryEnabled: Boolean = get(PROJECT_SPLIT_RETRY_ENABLED)
 
+  lazy val isJoinChainSelectionEnabled: Boolean = get(JOIN_CHAIN_SELECTION_ENABLED)
+
   lazy val chunkedPackBounceBufferCount: Int = get(CHUNKED_PACK_BOUNCE_BUFFER_COUNT)
 
   lazy val spillToDiskBounceBufferSize: Long = get(SPILL_TO_DISK_BOUNCE_BUFFER_SIZE)

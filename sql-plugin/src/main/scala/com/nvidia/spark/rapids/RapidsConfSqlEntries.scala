@@ -99,6 +99,17 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .checkValue(_ > 0, "must be positive")
     .createWithDefault(32)
 
+  val JOIN_CHAIN_SELECTION_ENABLED = conf("spark.cudf.sql.joinChainSelection.enabled")
+    .doc("When true, a chain of back-to-back broadcast hash joins over the same streamed " +
+      "fact side defers materializing the joined columns: an AST-free inner join opens the " +
+      "chain, AST-free left outer joins record per-row lookups, and the chain boundary " +
+      "materializes the fact and dimension columns once instead of once per join. Chains " +
+      "that do not match this shape, and joins with residual conditions, nondeterministic " +
+      "keys, or existence joins, fall back to the unmodified plan.")
+    .internal()
+    .booleanConf
+    .createWithDefault(false)
+
   val SQL_ENABLED = conf("spark.cudf.sql.enabled")
     .doc("Enable (true) or disable (false) sql operations on the GPU")
     .commonlyUsed()

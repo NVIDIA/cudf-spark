@@ -41,6 +41,7 @@ import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, ENSURE_RE
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.rapids.{GpuDataSourceScanExec, GpuFileSourceScanExec, GpuShuffleEnv, GpuTaskMetrics}
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, GpuBroadcastExchangeExecBase, GpuBroadcastToRowExec, GpuCustomShuffleReaderExec, GpuHashJoin, GpuShuffleExchangeExecBase, GpuSubqueryBroadcastExec}
+import com.nvidia.spark.rapids.joinchain.JoinChainRule
 import org.apache.spark.sql.rapids.execution.GpuDriverlessBroadcastHashJoinExec
 import org.apache.spark.sql.rapids.execution.PCBSNullSafeRowToColumnarExec
 import org.apache.spark.sql.types.StructType
@@ -988,6 +989,9 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
           updatedPlan = prunePartitionForFileSourceScan(updatedPlan)
         }
         updatedPlan = insertColumnarFromGpu(updatedPlan)
+        if (rapidsConf.isJoinChainSelectionEnabled) {
+          updatedPlan = JoinChainRule.apply(updatedPlan)
+        }
         updatedPlan = insertCoalesce(updatedPlan)
         // only insert shuffle coalesces when using normal shuffle
         if (!GpuShuffleEnv.useGPUShuffle(rapidsConf)) {
