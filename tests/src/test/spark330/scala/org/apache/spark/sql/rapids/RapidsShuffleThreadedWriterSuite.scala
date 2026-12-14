@@ -1366,8 +1366,10 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
     // both in-flight writes finish.
     val nextWriterNumber = new AtomicInteger(0)
     val mergersInWrite = new CountDownLatch(2)
+    val producerAtEnd = new CountDownLatch(1)
     val cancelInterruptObserved = new CountDownLatch(2)
     val releaseMergers = new CountDownLatch(1)
+    val releaseProducer = new CountDownLatch(1)
     val abortedWhileWriting = new AtomicBoolean(false)
     val abortCount = new AtomicInteger(0)
     val mergerWriteError = new AtomicReference[Throwable](null)
@@ -1395,7 +1397,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
                       var interrupted = false
                       try {
                         mergersInWrite.countDown()
-                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
                         while (releaseMergers.getCount > 0 && System.nanoTime() < deadline) {
                           try {
                             releaseMergers.await(
@@ -1407,6 +1409,9 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
                                 cancelInterruptObserved.countDown()
                               }
                           }
+                        }
+                        if (releaseMergers.getCount > 0) {
+                          throw new AssertionError("Timed out waiting to release mergers")
                         }
                         super.write(bytes, offset, length)
                       } catch {
@@ -1446,7 +1451,24 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
 
     val writer = createWriter()
     // Two full 7-partition batches so both merger pool threads write concurrently.
-    val records = createTestRecords((0 until 14).map(_ % 7).iterator)
+    // Hold the producer at iterator exhaustion until onAbort() cancellation and draining
+    // have been observed, so write()'s own cleanupBatch cannot mask missing onAbort() cancels.
+    val rawRecords = createTestRecords((0 until 14).map(_ % 7).iterator)
+    val records = new Iterator[Product2[Int, ColumnarBatch]] {
+      override def hasNext: Boolean = {
+        if (rawRecords.hasNext) {
+          true
+        } else {
+          producerAtEnd.countDown()
+          if (!releaseProducer.await(15, TimeUnit.SECONDS)) {
+            throw new AssertionError("Timed out waiting to release producer")
+          }
+          false
+        }
+      }
+
+      override def next(): Product2[Int, ColumnarBatch] = rawRecords.next()
+    }
     val writeError = new AtomicReference[Throwable](null)
     val writeFatal = new AtomicReference[Throwable](null)
     val writeThread = new Thread(() => {
@@ -1473,16 +1495,35 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       writeThread.start()
       assert(mergersInWrite.await(5, TimeUnit.SECONDS),
         "Both batch mergers should enter write() concurrently")
+      assert(producerAtEnd.await(5, TimeUnit.SECONDS),
+        "Write thread should pause after submitting all records")
 
       stopThread.start()
       assert(cancelInterruptObserved.await(5, TimeUnit.SECONDS),
         "stop(false) should cancel all active mergers before draining")
+      val drainWaitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+      var stopBlockedInDrain = false
+      while (!stopBlockedInDrain && System.nanoTime() < drainWaitDeadline) {
+        assert(stopThread.isAlive, "stop(false) exited before mergers were released")
+        assert(!abortedWhileWriting.get(),
+          "mapOutputWriter.abort() must not run while a BatchMerger is inside write()")
+        assert(abortCount.get() == 0,
+          "mapOutputWriter.abort() must wait for active BatchMerger steps to finish")
+        stopBlockedInDrain = stopThread.getState == Thread.State.BLOCKED &&
+          stopThread.getStackTrace.exists(_.getMethodName == "drainCancel")
+        if (!stopBlockedInDrain) {
+          Thread.sleep(1)
+        }
+      }
+      assert(stopBlockedInDrain,
+        "stop(false) should block draining active mergers before aborting map output writers")
       assert(!abortedWhileWriting.get(),
         "mapOutputWriter.abort() must not run while a BatchMerger is inside write()")
       assert(abortCount.get() == 0,
         "mapOutputWriter.abort() must wait for active BatchMerger steps to finish")
     } finally {
       releaseMergers.countDown()
+      releaseProducer.countDown()
       cleanupThreadedWriter(writer, stopThread, writeThread)
     }
 

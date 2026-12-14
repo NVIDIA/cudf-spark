@@ -953,10 +953,6 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
           case ee: ExecutionException => throw ee.getCause
         }
 
-        if (aborted) {
-          throw new IOException("Shuffle write aborted")
-        }
-
         // CRITICAL: Preserve handle before any commit
         // commitAllPartitions() would flush/rename data, so we extract first
         val mtCatalog = GpuShuffleEnv.getMultithreadedCatalog
