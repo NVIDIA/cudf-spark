@@ -92,8 +92,12 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
       val hostConcatedRet = GpuMetric.ns(asyncReadTimeMetric, opTimeMetric) {
         readFutureOpt.map { readFuture =>
           // An async read is running, waiting for the result
+          if (!readFuture.isDone) {
+            GpuSemaphore.releaseIfNecessary(TaskContext.get())
+          }
           readFuture.get()
         }.getOrElse { // The first batch, just read it directly
+          GpuSemaphore.releaseIfNecessary(TaskContext.get())
           iter.next()
         }
       }

@@ -16,7 +16,12 @@
 
 package com.nvidia.spark.rapids.shuffle
 
-import com.nvidia.spark.rapids.{RapidsShuffleHandle, ShuffleMetadata}
+import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
+
+import com.nvidia.spark.rapids.{AcquireFailed, GpuDeviceManager, GpuSemaphore,
+  RapidsShuffleHandle, ScalableTaskCompletion, SemaphoreAcquired, ShuffleMetadata,
+  TaskRegistryTracker, TestUtils}
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.spill.SpillableDeviceBufferHandle
 import org.mockito.ArgumentCaptor
@@ -25,6 +30,8 @@ import org.mockito.Mockito._
 
 import org.apache.spark.FetchFailed
 import org.apache.spark.shuffle.rapids.{RapidsShuffleFetchFailedException, RapidsShuffleTimeoutException}
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class RapidsShuffleIteratorSuite extends RapidsShuffleTestHelper {
@@ -246,6 +253,101 @@ class RapidsShuffleIteratorSuite extends RapidsShuffleTestHelper {
       assertResult(10)(testMetricsUpdater.totalRowsFetched)
     } finally {
       RmmSpark.taskDone(taskId)
+    }
+  }
+
+  test("blocked pollForResult yields GpuSemaphore and re-acquires before returning batch") {
+    val prevRmmTaskInit = GpuDeviceManager.rmmTaskInitEnabled
+    val executor = Executors.newSingleThreadExecutor()
+    val ctx1 = new MockTaskContext(taskAttemptId = 401L, partitionId = 0)
+    val ctx2 = new MockTaskContext(taskAttemptId = 402L, partitionId = 1)
+    try {
+      GpuDeviceManager.setRmmTaskInitEnabled(false)
+      SparkSession.builder
+        .appName("RapidsShuffleIteratorSemaphoreTest")
+        .master("local[1]")
+        .config("spark.rapids.sql.concurrentGpuTasks", "1")
+        .getOrCreate()
+      ScalableTaskCompletion.reset()
+      GpuSemaphore.shutdown()
+      GpuSemaphore.initialize(1)
+
+      val enteredPoll = new CountDownLatch(1)
+      val allowDeliverBatch = new CountDownLatch(1)
+      val batchReturned = new CountDownLatch(1)
+      val allowTask1Finish = new CountDownLatch(1)
+
+      val cb = new ColumnarBatch(Array.empty, 10)
+      val handle = mock[RapidsShuffleHandle]
+      doAnswer(_ => (cb, 123L)).when(mockCatalog)
+        .getColumnarBatchAndRemove(any[RapidsShuffleHandle](), any())
+
+      val ac = ArgumentCaptor.forClass(classOf[RapidsShuffleFetchHandler])
+      when(mockTransport.makeClient(any())).thenReturn(client)
+      doNothing().when(client).doFetch(any(), ac.capture())
+
+      val cl = TestUtils.withTaskContext(ctx1) {
+        RapidsShuffleTestHelper.makeIterator(
+          mockConf, mockTransport, testMetricsUpdater, ctx1.taskAttemptId(), mockCatalog)
+      }
+      cl.start()
+      val handler = ac.getValue
+      handler.start(1)
+
+      doAnswer { invocation =>
+        enteredPoll.countDown()
+        assert(allowDeliverBatch.await(10, TimeUnit.SECONDS),
+          "Timed out waiting to deliver shuffle batch")
+        handler.batchReceived(handle)
+        invocation.callRealMethod()
+      }.when(cl).pollForResult(anyLong())
+
+      val task1Future = executor.submit(new Callable[Int] {
+        override def call(): Int = {
+          RmmSpark.currentThreadIsDedicatedToTask(ctx1.taskAttemptId())
+          try {
+            GpuSemaphore.acquireIfNecessary(ctx1)
+            TestUtils.withTaskContext(ctx1) {
+              assert(cl.hasNext)
+              withResource(cl.next()) { resultCb =>
+                batchReturned.countDown()
+                assert(allowTask1Finish.await(10, TimeUnit.SECONDS),
+                  "Timed out waiting for main thread semaphore verification")
+                resultCb.numRows()
+              }
+            }
+          } finally {
+            GpuSemaphore.releaseIfNecessary(ctx1)
+            RmmSpark.taskDone(ctx1.taskAttemptId())
+          }
+        }
+      })
+
+      assert(enteredPoll.await(10, TimeUnit.SECONDS),
+        "Timed out waiting for RapidsShuffleIterator to enter pollForResult")
+
+      assertResult(SemaphoreAcquired)(GpuSemaphore.tryAcquire(ctx2))
+      allowDeliverBatch.countDown()
+      assert(!batchReturned.await(50, TimeUnit.MILLISECONDS),
+        "RapidsShuffleIterator returned a batch while Task 2 held GpuSemaphore")
+
+      GpuSemaphore.releaseIfNecessary(ctx2)
+      assert(batchReturned.await(10, TimeUnit.SECONDS),
+        "RapidsShuffleIterator did not re-acquire GpuSemaphore after Task 2 released it")
+      assertResult(AcquireFailed(1))(GpuSemaphore.tryAcquire(ctx2))
+
+      allowTask1Finish.countDown()
+      assertResult(10)(task1Future.get(10, TimeUnit.SECONDS))
+    } finally {
+      executor.shutdownNow()
+      GpuSemaphore.releaseIfNecessary(ctx1)
+      GpuSemaphore.releaseIfNecessary(ctx2)
+      TaskRegistryTracker.clearRegistry()
+      ScalableTaskCompletion.reset()
+      GpuSemaphore.shutdown()
+      SparkSession.getActiveSession.foreach(_.stop())
+      SparkSession.clearActiveSession()
+      GpuDeviceManager.setRmmTaskInitEnabled(prevRmmTaskInit)
     }
   }
 }

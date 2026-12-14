@@ -350,13 +350,13 @@ object SpillableColumnarBatch {
    */
   def apply(batch: ColumnarBatch,
       priority: Long): SpillableColumnarBatch = {
-    Cuda.DEFAULT_STREAM.sync()
     val numRows = batch.numRows()
     if (batch.numCols() <= 0) {
       // We consumed it
       batch.close()
       new JustRowsColumnarBatch(numRows)
     } else {
+      Cuda.DEFAULT_STREAM.sync()
       if (GpuCompressedColumnVector.isBatchCompressed(batch)) {
         new SpillableCompressedColumnarBatchImpl(
           SpillableCompressedColumnarBatchHandle(batch),

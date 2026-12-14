@@ -300,7 +300,7 @@ abstract class AbstractGpuCoalesceIterator(
     OpNameNvtxMap.get(s"$opName: collect").getOrElse(NvtxRegistry.GPU_COALESCE_ITERATOR),
     inputIter, streamTime)
 
-  private var batchInitialized: Boolean = false
+  protected var batchInitialized: Boolean = false
 
   /**
    * This iterator is redefined if this coalesce iterator is under a `SplittableGoal`
@@ -334,6 +334,14 @@ abstract class AbstractGpuCoalesceIterator(
    * Remove whatever is on deck and return it.
    */
   protected def popOnDeck(): ColumnarBatch
+
+  protected def moveOnDeckToBatch(): (Int, Long) = {
+    val batch = popOnDeck()
+    val rows = batch.numRows()
+    val bytes = getBatchDataSize(batch)
+    addBatch(batch)
+    (rows, bytes)
+  }
 
   /** Perform the necessary cleanup for an input batch */
   protected def cleanupInputBatch(batch: ColumnarBatch): Unit = batch.close()
@@ -486,10 +494,9 @@ abstract class AbstractGpuCoalesceIterator(
 
     // check if there is a batch "on deck" from a previous call to next()
     if (hasOnDeck) {
-      val batch = popOnDeck()
-      numRows += batch.numRows()
-      numBytes += getBatchDataSize(batch)
-      addBatch(batch)
+      val (rows, bytes) = moveOnDeckToBatch()
+      numRows += rows
+      numBytes += bytes
     }
 
     // there is a hard limit of 2^31 rows
@@ -805,29 +812,43 @@ class GpuCoalesceIterator(iter: Iterator[ColumnarBatch],
     batches.clear()
   }
 
-  private var onDeck: Option[SpillableColumnarBatch] = None
+  private var onDeck: Option[(SpillableColumnarBatch, Long)] = None
 
   override protected def hasOnDeck: Boolean = onDeck.isDefined
 
   override protected def saveOnDeck(batch: ColumnarBatch): Unit = {
     // wrap batch on a closeOnExcept, in case assert throws
-    closeOnExcept(batch) { _ =>
+    val dataSize = closeOnExcept(batch) { _ =>
       assert(onDeck.isEmpty)
+      getBatchDataSize(batch)
     }
-    onDeck = Some(SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+    onDeck = Some((SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY),
+      dataSize))
   }
 
   override protected def clearOnDeck(): Unit = {
-    onDeck.foreach(_.close())
+    onDeck.foreach(_._1.close())
     onDeck = None
   }
 
   override protected def popOnDeck(): ColumnarBatch = {
     val ret = withRetryNoSplit[ColumnarBatch] {
-      onDeck.get.getColumnarBatch()
+      onDeck.get._1.getColumnarBatch()
     }
     clearOnDeck()
     ret
+  }
+
+  override protected def moveOnDeckToBatch(): (Int, Long) = {
+    val (scb, dataSize) = onDeck.get
+    onDeck = None
+    if (!batchInitialized) {
+      initNewBatch(null)
+      batchInitialized = true
+    }
+    scb.setSpillPriority(SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    batches.append(scb)
+    (scb.numRows(), dataSize)
   }
 }
 

@@ -17,6 +17,7 @@
 package com.nvidia.spark.rapids
 
 import java.math.RoundingMode
+import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
 
 import ai.rapids.cudf.{ColumnVector, Cuda, DType, Table}
 import com.nvidia.spark.rapids.Arm.withResource
@@ -27,6 +28,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -160,7 +162,8 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
       GpuMetric.NUM_OUTPUT_ROWS -> com.nvidia.spark.rapids.NoopMetric,
       GpuMetric.OP_TIME_LEGACY -> com.nvidia.spark.rapids.NoopMetric,
       GpuMetric.READ_THROTTLING_TIME -> com.nvidia.spark.rapids.NoopMetric,
-      GpuMetric.SYNC_READ_TIME -> com.nvidia.spark.rapids.NoopMetric
+      GpuMetric.SYNC_READ_TIME -> com.nvidia.spark.rapids.NoopMetric,
+      GpuMetric.ASYNC_READ_TIME -> com.nvidia.spark.rapids.NoopMetric
     )
   }
 
@@ -264,6 +267,244 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
       targetBatchSize = 100000,
       minSplitSize = Some(1L),
       forceSplitRetry = true)
+  }
+
+  private def runBlockedUpstreamYieldsSemaphoreTest(readOption: CoalesceReadOption): Unit = {
+    TrampolineUtil.cleanupAnyExistingSession()
+    val conf = createSparkConf()
+        .set("spark.rapids.sql.concurrentGpuTasks", "1")
+        .set("spark.rapids.sql.concurrentGpuTasks.dynamic", "false")
+    TestUtils.withGpuSparkSession(conf) { _ =>
+      GpuShuffleEnv.init(new RapidsConf(conf))
+      ScalableTaskCompletion.reset()
+      GpuSemaphore.shutdown()
+      GpuSemaphore.initialize(1)
+      val executor = Executors.newSingleThreadExecutor()
+      val ctx1 = new MockTaskContext(taskAttemptId = 201L, partitionId = 0)
+      val ctx2 = new MockTaskContext(taskAttemptId = 202L, partitionId = 1)
+      try {
+        withResource(buildBatch()) { batchA =>
+          withResource(buildBatch()) { batchB =>
+            val dataTypes = GpuColumnVector.extractTypes(batchA)
+            val serializedData = if (readOption.kudoEnabled) {
+              val partitionIndices = Array(0, 5)
+              val gp = createGpuPartitioning(partitionIndices)
+              GpuColumnVector.incRefCounts(batchA)
+              val cols = GpuColumnVector.extractColumns(batchA)
+              withResource(gp.sliceInternalGpuOrCpuAndClose(
+                  batchA.numRows, partitionIndices, cols).map(_._1)) { parts =>
+                serializeBatchesToStream(parts, dataTypes)
+              }
+            } else {
+              val byteOut = new java.io.ByteArrayOutputStream()
+              val serMetrics = Map.empty[String, GpuMetric].withDefaultValue(NoopMetric)
+              val ser = new GpuColumnarBatchSerializer(serMetrics, dataTypes,
+                RapidsConf.ShuffleKudoMode.CPU, false, false)
+              withResource(ser.newInstance().serializeStream(byteOut)) { stream =>
+                stream.writeKey(0)
+                stream.writeValue(batchA)
+                stream.writeKey(0)
+                stream.writeValue(batchB)
+              }
+              byteOut.toByteArray
+            }
+
+            val rawIter = if (readOption.kudoEnabled) {
+              deserializeStreamToIterator(serializedData, dataTypes)
+            } else {
+              val serMetrics = Map.empty[String, GpuMetric].withDefaultValue(NoopMetric)
+              val ser = new GpuColumnarBatchSerializer(serMetrics, dataTypes,
+                RapidsConf.ShuffleKudoMode.CPU, false, false)
+              ser.newInstance()
+                .deserializeStream(new java.io.ByteArrayInputStream(serializedData))
+                .asKeyValueIterator.map(_._2).asInstanceOf[Iterator[ColumnarBatch]]
+            }
+
+            val secondPullEntered = new CountDownLatch(1)
+            val allowSecondPull = new CountDownLatch(1)
+            val secondGpuBatchReady = new CountDownLatch(1)
+            val allowTask1Finish = new CountDownLatch(1)
+
+            val gatedIter = new Iterator[ColumnarBatch] {
+              private var seenNextCalls = 0
+              override def hasNext: Boolean = rawIter.hasNext
+              override def next(): ColumnarBatch = {
+                seenNextCalls += 1
+                if (seenNextCalls == 2) {
+                  secondPullEntered.countDown()
+                  assert(allowSecondPull.await(10, TimeUnit.SECONDS),
+                    "Timed out waiting to unblock upstream shuffle iterator")
+                }
+                rawIter.next()
+              }
+            }
+
+            val metricsMap = createMetricsMap()
+            val expectedTotalRows = if (readOption.kudoEnabled) {
+              batchA.numRows
+            } else {
+              batchA.numRows + batchB.numRows
+            }
+
+            val task1Future = executor.submit(new Callable[Int] {
+              override def call(): Int = {
+                RmmSpark.currentThreadIsDedicatedToTask(ctx1.taskAttemptId())
+                try {
+                  TestUtils.withTaskContext(ctx1) {
+                    val coalesceIter = GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
+                      gatedIter, targetSize = 1L, dataTypes, readOption, metricsMap)
+                    try {
+                      var rows = 0
+                      assert(coalesceIter.hasNext)
+                      withResource(coalesceIter.next()) { firstGpuBatch =>
+                        rows += firstGpuBatch.numRows()
+                      }
+                      assert(coalesceIter.hasNext)
+                      withResource(coalesceIter.next()) { secondGpuBatch =>
+                        secondGpuBatchReady.countDown()
+                        assert(allowTask1Finish.await(10, TimeUnit.SECONDS),
+                          "Timed out waiting for main thread semaphore verification")
+                        rows += secondGpuBatch.numRows()
+                      }
+                      rows
+                    } finally {
+                      coalesceIter match {
+                        case asyncIter: GpuShuffleAsyncCoalesceIterator => asyncIter.close()
+                        case ac: AutoCloseable => ac.close()
+                        case _ =>
+                      }
+                    }
+                  }
+                } finally {
+                  GpuSemaphore.releaseIfNecessary(ctx1)
+                  RmmSpark.taskDone(ctx1.taskAttemptId())
+                }
+              }
+            })
+
+            assert(secondPullEntered.await(10, TimeUnit.SECONDS),
+              s"Timed out waiting for second upstream pull for $readOption")
+
+            assertResult(SemaphoreAcquired)(GpuSemaphore.tryAcquire(ctx2))
+            allowSecondPull.countDown()
+            assert(!secondGpuBatchReady.await(50, TimeUnit.MILLISECONDS),
+              "Task 1 returned a GPU batch while Task 2 still held GpuSemaphore")
+
+            GpuSemaphore.releaseIfNecessary(ctx2)
+            assert(secondGpuBatchReady.await(10, TimeUnit.SECONDS),
+              "Task 1 did not re-acquire GpuSemaphore after Task 2 released it")
+
+            assertResult(AcquireFailed(1))(GpuSemaphore.tryAcquire(ctx2))
+            allowTask1Finish.countDown()
+
+            assertResult(expectedTotalRows)(task1Future.get(10, TimeUnit.SECONDS))
+          }
+        }
+      } finally {
+        executor.shutdownNow()
+        GpuSemaphore.releaseIfNecessary(ctx1)
+        GpuSemaphore.releaseIfNecessary(ctx2)
+        TaskRegistryTracker.clearRegistry()
+        ScalableTaskCompletion.reset()
+        GpuSemaphore.shutdown()
+      }
+    }
+  }
+
+  Seq(
+    ("Kudo GPU", CoalesceReadOption(kudoEnabled = true,
+      kudoMode = RapidsConf.ShuffleKudoMode.GPU, useAsync = false)),
+    ("Kudo CPU sync", CoalesceReadOption(kudoEnabled = true,
+      kudoMode = RapidsConf.ShuffleKudoMode.CPU, useAsync = false)),
+    ("Kudo CPU async", CoalesceReadOption(kudoEnabled = true,
+      kudoMode = RapidsConf.ShuffleKudoMode.CPU, useAsync = true)),
+    ("JCudf CPU sync", CoalesceReadOption(kudoEnabled = false,
+      kudoMode = RapidsConf.ShuffleKudoMode.CPU, useAsync = false))
+  ).foreach { case (modeName, readOption) =>
+    test(s"blocked upstream shuffle iterator yields GpuSemaphore ($modeName)") {
+      runBlockedUpstreamYieldsSemaphoreTest(readOption)
+    }
+  }
+
+  test("empty zero-column shuffle batches still acquire GpuSemaphore and metadata wrap does not") {
+    TrampolineUtil.cleanupAnyExistingSession()
+    val conf = createSparkConf()
+        .set("spark.rapids.sql.concurrentGpuTasks", "1")
+        .set("spark.rapids.sql.concurrentGpuTasks.dynamic", "false")
+    TestUtils.withGpuSparkSession(conf) { _ =>
+      GpuShuffleEnv.init(new RapidsConf(conf))
+      ScalableTaskCompletion.reset()
+      GpuSemaphore.shutdown()
+      GpuSemaphore.initialize(1)
+      val ctx1 = new MockTaskContext(taskAttemptId = 301L, partitionId = 0)
+      val ctx2 = new MockTaskContext(taskAttemptId = 302L, partitionId = 1)
+      try {
+        GpuSemaphore.acquireIfNecessary(ctx2)
+        TestUtils.withTaskContext(ctx1) {
+          withResource(SpillableColumnarBatch(new ColumnarBatch(Array.empty, 7),
+              SpillPriorities.ACTIVE_ON_DECK_PRIORITY)) { scb =>
+            assertResult(7)(scb.numRows())
+            assertResult(0L)(scb.sizeInBytes)
+            assertResult(AcquireFailed(1))(GpuSemaphore.tryAcquire(ctx1))
+          }
+        }
+        GpuSemaphore.releaseIfNecessary(ctx2)
+
+        TestUtils.withTaskContext(ctx1) {
+          val emptyIter = new GpuShuffleCoalesceIterator(
+            Iterator.single(RowCountOnlyMergeResult(5)), Array.empty)
+          assert(emptyIter.hasNext)
+          assertResult(SemaphoreAcquired)(GpuSemaphore.tryAcquire(ctx2))
+          GpuSemaphore.releaseIfNecessary(ctx2)
+
+          withResource(emptyIter.next()) { emptyGpuBatch =>
+            assertResult(5)(emptyGpuBatch.numRows())
+            assertResult(0)(emptyGpuBatch.numCols())
+            assertResult(AcquireFailed(1))(GpuSemaphore.tryAcquire(ctx2))
+          }
+        }
+        GpuSemaphore.releaseIfNecessary(ctx1)
+
+        GpuSemaphore.acquireIfNecessary(ctx2)
+        val secondBatchPulledWithoutSem = new java.util.concurrent.atomic.AtomicBoolean(false)
+        val upstreamZeroColBatches = new Iterator[ColumnarBatch] {
+          private var count = 0
+          override def hasNext: Boolean = count < 2
+          override def next(): ColumnarBatch = {
+            count += 1
+            if (count == 2) {
+              assertResult(AcquireFailed(1))(GpuSemaphore.tryAcquire(ctx1))
+              secondBatchPulledWithoutSem.set(true)
+              GpuSemaphore.releaseIfNecessary(ctx2)
+            }
+            new ColumnarBatch(Array.empty, 3)
+          }
+        }
+        TestUtils.withTaskContext(ctx1) {
+          val coalesceIter = new GpuCompressionAwareCoalesceIterator(
+            upstreamZeroColBatches,
+            Array.empty,
+            TargetSize(1024L),
+            maxDecompressBatchMemory = 1024L * 1024L,
+            NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric,
+            NoopMetric, NoopMetric, "test",
+            TableCompressionCodecConfig(1024, 1024))
+          assert(coalesceIter.hasNext)
+          withResource(coalesceIter.next()) { combined =>
+            assertResult(6)(combined.numRows())
+            assertResult(AcquireFailed(1))(GpuSemaphore.tryAcquire(ctx2))
+          }
+        }
+        assert(secondBatchPulledWithoutSem.get(),
+          "Expected second batch to be pulled before GpuSemaphore acquisition")
+      } finally {
+        GpuSemaphore.releaseIfNecessary(ctx1)
+        GpuSemaphore.releaseIfNecessary(ctx2)
+        TaskRegistryTracker.clearRegistry()
+        ScalableTaskCompletion.reset()
+        GpuSemaphore.shutdown()
+      }
+    }
   }
 
 }

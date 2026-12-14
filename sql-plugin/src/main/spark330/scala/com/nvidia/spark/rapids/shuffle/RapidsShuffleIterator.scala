@@ -360,6 +360,9 @@ class RapidsShuffleIterator(
 
   private[this] val taskContext: Option[TaskContext] = Option(TaskContext.get())
 
+  private def currentTaskContext: Option[TaskContext] =
+    Option(TaskContext.get()).orElse(taskContext)
+
   taskContext.foreach(onTaskCompletion(_)(receiveBufferCleaner()))
 
   def pollForResult(timeoutSeconds: Long): Option[ShuffleClientResult] = {
@@ -368,75 +371,65 @@ class RapidsShuffleIterator(
 
   override def next(): ColumnarBatch = {
     NvtxRegistry.RAPIDS_SHUFFLE_ITERATOR_NEXT.push()
-
-    // If N tasks downstream are accumulating memory we run the risk OOM
-    // On the other hand, if wait here we may not start processing batches that are ready.
-    // Not entirely clear what the right answer is, at this time.
-    //
-    // It is worth noting that we can get in the situation where spilled buffers are acquired
-    // (since the scheduling does not take into account the state of the buffer in the catalog),
-    // which in turn could spill other device buffers that could have been handed off downstream
-    // without a copy. In other words, more investigation is needed to find if some heuristics
-    // could be applied to pipeline the copies back to device at acquire time.
-    //
-    // For now: picking to acquire the semaphore now. The batch fetches for *this* task are about to
-    // get started, a few lines below. Assuming that any task that is in the semaphore, has active
-    // fetches and so it could produce device memory. Note this is not allowing for some external
-    // thread to schedule the fetches for us, it may be something we consider in the future, given
-    // memory pressure.
-    // No good way to get a metric in here for semaphore time.
-    taskContext.foreach(GpuSemaphore.acquireIfNecessary)
-
-    if (!started) {
-      // kick off if we haven't already
-      start()
-      started = true
-    }
-
-    val blockedStart = System.currentTimeMillis()
-    var result: Option[ShuffleClientResult] = None
-    RmmSpark.waitingOnPool()
     try {
-      result = pollForResult(timeoutSeconds)
-    } finally {
-      RmmSpark.doneWaitingOnPool()
-    }
-    val blockedTime = System.currentTimeMillis() - blockedStart
+      if (!started) {
+        // kick off if we haven't already
+        start()
+        started = true
+      }
 
-    result match {
-      case Some(BufferReceived(handle)) =>
-        NvtxRegistry.RAPIDS_SHUFFLE_ITERATOR_GOT_BATCH.push()
-        try {
-          val (cb, memoryUsedBytes) = catalog.getColumnarBatchAndRemove(handle, sparkTypes)
-          metricsUpdater.update(blockedTime, 1, memoryUsedBytes, cb.numRows())
-          cb
-        } finally {
-          NvtxRegistry.RAPIDS_SHUFFLE_ITERATOR_GOT_BATCH.pop()
-          NvtxRegistry.RAPIDS_SHUFFLE_ITERATOR_NEXT.pop()
-        }
-      case Some(
-        TransferError(blockManagerId, shuffleBlockBatchId, mapIndex, errorMessage, throwable)) =>
-        taskContext.foreach(GpuSemaphore.releaseIfNecessary)
-        metricsUpdater.update(blockedTime, 0, 0, 0)
-        val exp = new RapidsShuffleFetchFailedException(
-          blockManagerId,
-          shuffleBlockBatchId.shuffleId,
-          shuffleBlockBatchId.mapId,
-          mapIndex,
-          shuffleBlockBatchId.startReduceId,
-          s"Transfer error detected by shuffle iterator, failing task. ${errorMessage}",
-          throwable)
-        throw exp
-      case None =>
-        // NOTE: this isn't perfect, since what we really want is the transport to
-        // bubble this error, but for now we'll make this a fatal exception.
-        taskContext.foreach(GpuSemaphore.releaseIfNecessary)
-        metricsUpdater.update(blockedTime, 0, 0, 0)
-        val errMsg = s"Timed out after ${timeoutSeconds} seconds while waiting for a shuffle batch."
-        logError(errMsg)
-        throw new RapidsShuffleTimeoutException(errMsg)
-      case _ =>
-        throw new IllegalStateException(s"Invalid result type $result")
+      if (resolvedBatches.isEmpty) {
+        currentTaskContext.foreach(GpuSemaphore.releaseIfNecessary)
+      }
+
+      val blockedStart = System.currentTimeMillis()
+      var result: Option[ShuffleClientResult] = None
+      RmmSpark.waitingOnPool()
+      try {
+        result = pollForResult(timeoutSeconds)
+      } finally {
+        RmmSpark.doneWaitingOnPool()
+      }
+      val blockedTime = System.currentTimeMillis() - blockedStart
+
+      result match {
+        case Some(BufferReceived(handle)) =>
+          NvtxRegistry.RAPIDS_SHUFFLE_ITERATOR_GOT_BATCH.push()
+          try {
+            currentTaskContext.foreach(GpuSemaphore.acquireIfNecessary)
+            val (cb, memoryUsedBytes) = catalog.getColumnarBatchAndRemove(handle, sparkTypes)
+            metricsUpdater.update(blockedTime, 1, memoryUsedBytes, cb.numRows())
+            cb
+          } finally {
+            NvtxRegistry.RAPIDS_SHUFFLE_ITERATOR_GOT_BATCH.pop()
+          }
+        case Some(
+          TransferError(blockManagerId, shuffleBlockBatchId, mapIndex, errorMessage, throwable)) =>
+          currentTaskContext.foreach(GpuSemaphore.releaseIfNecessary)
+          metricsUpdater.update(blockedTime, 0, 0, 0)
+          val exp = new RapidsShuffleFetchFailedException(
+            blockManagerId,
+            shuffleBlockBatchId.shuffleId,
+            shuffleBlockBatchId.mapId,
+            mapIndex,
+            shuffleBlockBatchId.startReduceId,
+            s"Transfer error detected by shuffle iterator, failing task. ${errorMessage}",
+            throwable)
+          throw exp
+        case None =>
+          // NOTE: this isn't perfect, since what we really want is the transport to
+          // bubble this error, but for now we'll make this a fatal exception.
+          currentTaskContext.foreach(GpuSemaphore.releaseIfNecessary)
+          metricsUpdater.update(blockedTime, 0, 0, 0)
+          val errMsg =
+            s"Timed out after ${timeoutSeconds} seconds while waiting for a shuffle batch."
+          logError(errMsg)
+          throw new RapidsShuffleTimeoutException(errMsg)
+        case _ =>
+          throw new IllegalStateException(s"Invalid result type $result")
+      }
+    } finally {
+      NvtxRegistry.RAPIDS_SHUFFLE_ITERATOR_NEXT.pop()
     }
   }
 }

@@ -694,6 +694,7 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
       throw new NoSuchElementException("No more host batches to concatenate")
     }
 
+    GpuSemaphore.releaseIfNecessary(TaskContext.get())
     // Check for pending results from splits first
     getNextResult() match {
       case Some(result) => result
@@ -758,11 +759,17 @@ abstract class GpuCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
       throw new NoSuchElementException("No more host batches to concatenate")
     }
 
+    if (pendingResultIter.exists(_.hasNext)) {
+      GpuSemaphore.acquireIfNecessary(TaskContext.get())
+    }
     // Check for pending results from splits first
     getNextResult() match {
       case Some(result) => result
       case None =>
         // No pending results, proceed with normal concatenation
+        if (numTablesInBatch == serializedTables.size() && batchByteSize < targetBatchByteSize) {
+          GpuSemaphore.releaseIfNecessary(TaskContext.get())
+        }
         withResource(new NvtxRange("BufferNextBatch", NvtxColor.ORANGE)) { _ =>
           bufferNextBatch()
         }
@@ -862,10 +869,13 @@ abstract class GpuMetricIteratorBase[T](
     iter.hasNext
   }
 
+  protected def beforeNextInput(): Unit = {}
+
   override def next(): ColumnarBatch = {
     if (!hasNext) {
       throw new NoSuchElementException("No more columnar batches")
     }
+    beforeNextInput()
     val inputBatch = GpuMetric.ns(readTimeMetric, opTimeMetric) {
       iter.next()
     }
@@ -910,6 +920,10 @@ class GpuShuffleCoalesceIterator(iter: Iterator[CoalescedHostResult],
     readTimeMetric: GpuMetric = NoopMetric,
     opTimeMetric: GpuMetric = NoopMetric) extends GpuMetricIteratorBase[CoalescedHostResult](
     iter, outputBatchesMetric, outputRowsMetric, readTimeMetric, opTimeMetric) {
+
+  override protected def beforeNextInput(): Unit = {
+    GpuSemaphore.releaseIfNecessary(TaskContext.get())
+  }
 
   override protected def convertToOutputBatch(hostCoalescedResult: CoalescedHostResult):
     ColumnarBatch = {
