@@ -1455,6 +1455,291 @@ def test_delta_merge_deletion_vector_db173(spark_tmp_path, spark_tmp_table_facto
         merge_sql=merge_sql, compare_logs=False, conf=conf)
 
 
+# A MERGE that may write persistent DVs, with the DV read optimizations on and nothing that would
+# add commits or reorganize the written files.
+_persistent_dv_merge_conf = copy_and_update(delta_merge_enabled_conf, {
+    "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+    "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+    "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true",
+    "spark.databricks.delta.autoCompact.enabled": "false",
+    "spark.databricks.delta.optimizeWrite.enabled": "false"})
+
+
+def _assert_merge_capturing_plans(captured_plans, expected_command="GpuMergeIntoCommand"):
+    """An assert_func for assert_delta_sql_merge_collect that compares the CPU and GPU results and
+    appends the GPU plans to `captured_plans`."""
+    def assert_func(do_merge, data_path, conf, expect_write=True):
+        cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+        gpu_result = assert_rapids_delta_write(
+            lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+            expected_command=expected_command, captured_plans_out=captured_plans)
+        assert_equal(cpu_result, gpu_result)
+    return assert_func
+
+
+def _merge_join_scans(captured_plans, file_scans_only=False):
+    """The scans in the captured plans that run the GPU merge processor. Delta may materialize an
+    in-memory MERGE source and scan it with the target's column names, so `file_scans_only` keeps
+    only file scans."""
+    kind = "FileSourceScanExec" if file_scans_only else "Scan"
+    scans = []
+    for plan in captured_plans:
+        nodes = collect_plan_nodes(plan, include_wrapped=True)
+        if any(node.getClass().getSimpleName() == "GpuRapidsProcessDeltaMergeJoinExec"
+               for node in nodes):
+            scans += [node for node in nodes if kind in node.getClass().getSimpleName()]
+    assert scans, "no scan under the GPU MERGE processor was captured"
+    return scans
+
+
+def _output_names(nodes):
+    names = set()
+    for node in nodes:
+        output = node.output().iterator()
+        while output.hasNext():
+            names.add(output.next().name())
+    return names
+
+
+_PERSISTENT_DV_MERGES = {
+    "update_insert":
+        "WHEN MATCHED THEN UPDATE SET t.a = s.a, t.b = s.b "
+        "WHEN NOT MATCHED THEN INSERT (id, a, b) VALUES (s.id, s.a, s.b)",
+    "update_from_target": "WHEN MATCHED THEN UPDATE SET t.a = t.a + s.a",
+    "conditional_delete":
+        "WHEN MATCHED AND t.b % 2 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET t.b = s.b",
+    "delete_only": "WHEN MATCHED THEN DELETE",
+    "delete_insert":
+        "WHEN MATCHED THEN DELETE "
+        "WHEN NOT MATCHED THEN INSERT (id, a, b) VALUES (s.id, s.a, s.b)",
+}
+# These UPDATEs leave the target-only `payload` unassigned, so the target must provide it.
+_PERSISTENT_DV_MERGES_READING_PAYLOAD = {"update_insert", "update_from_target",
+                                         "conditional_delete"}
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
+@pytest.mark.parametrize("merge_kind", list(_PERSISTENT_DV_MERGES), ids=idfn)
+@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+def test_delta_merge_persistent_dv_prunes_target(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, use_cdf):
+    """A MERGE that writes persistent DVs leaves the unmodified rows in place. Without CDF or an
+    UPDATE that needs it, its join does not scan the target-only `payload` column."""
+    conf = _persistent_dv_merge_conf
+    captured_plans = []
+    compare_and_capture = _assert_merge_capturing_plans(captured_plans)
+
+    def check_history(spark, path):
+        row = spark.sql(f"DESCRIBE HISTORY delta.`{path}`") \
+            .where("operation = 'MERGE'").orderBy("version", ascending=False).first()
+        metrics = row["operationMetrics"]
+        assert int(metrics["numTargetDeletionVectorsAdded"]) > 0, metrics
+        assert int(metrics["numTargetRowsCopied"]) == 0, metrics
+
+    def assert_func(do_merge, data_path, conf, expect_write=True):
+        compare_and_capture(do_merge, data_path, conf, expect_write)
+        with_cpu_session(lambda spark: check_history(spark, data_path + "/GPU"), conf=conf)
+
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=use_cdf, enable_deletion_vectors=True,
+        src_table_func=lambda spark: spark.range(0, 400, 7).selectExpr(
+            "id", "CAST(id * 3 AS INT) AS a", "CAST(id + 1 AS INT) AS b"),
+        # Nullable `payload`: the INSERT clauses leave it unset.
+        dest_table_func=lambda spark: spark.range(0, 300, 1, 4).selectExpr(
+            "id", "CAST(id AS INT) AS a", "CAST(id AS INT) AS b",
+            "IF(id >= 0, concat('payload-', id), NULL) AS payload"),
+        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id " +
+                  _PERSISTENT_DV_MERGES[merge_kind],
+        compare_logs=False, conf=conf, assert_func=assert_func)
+
+    scanned = _output_names(_merge_join_scans(captured_plans))
+    # CDF writes the pre-image of updated and deleted rows.
+    needs_payload = use_cdf or merge_kind in _PERSISTENT_DV_MERGES_READING_PAYLOAD
+    assert ("payload" in scanned) == needs_payload, scanned
+
+
+# MERGEs whose merge processor must read only the source and target columns its expressions use
+# (https://github.com/NVIDIA/cudf-spark/issues/17380).
+_PROCESSOR_PRUNING_MERGES = {
+    # Every target column comes from the source.
+    "update_star_insert_star": "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *",
+    "delete_insert":
+        "WHEN MATCHED AND s.a % 3 = 0 THEN DELETE "
+        "WHEN NOT MATCHED THEN INSERT (id, a, b, t_extra1, t_extra2) "
+        "VALUES (s.id, s.a, s.b, s.a, s.b)",
+    # The update leaves b, t_extra1 and t_extra2 unassigned, so the target must provide them.
+    "update_unassigned":
+        "WHEN MATCHED THEN UPDATE SET t.a = s.a "
+        "WHEN NOT MATCHED THEN INSERT (id, a, b, t_extra1, t_extra2) "
+        "VALUES (s.id, s.a, s.b, s.a, s.b)",
+}
+_PROCESSOR_PRUNING_SOURCE_DIR = "MERGE_SRC_PARQUET"
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
+@pytest.mark.parametrize("merge_kind", list(_PROCESSOR_PRUNING_MERGES), ids=idfn)
+@pytest.mark.parametrize("persistent,low_shuffle,use_cdf", [
+    pytest.param(True, False, False, id="persistent"),
+    pytest.param(True, False, True, id="persistent_cdf"),
+    pytest.param(False, False, False, id="rewrite"),
+    pytest.param(False, False, True, id="rewrite_cdf"),
+    # The low shuffle merge runs the processor only for change data. Its existing-DV metadata
+    # probe limits and counts Delta's object-backed file list on CPU.
+    pytest.param(False, True, True, id="low_shuffle_cdf", marks=allow_non_gpu_conditional(
+        True, "LocalLimitExec", "GlobalLimitExec", "HashAggregateExec"))])
+def test_delta_merge_processor_reads_only_used_columns(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, persistent, low_shuffle, use_cdf):
+    """The join under the merge processor reads only the columns the processor uses: never the
+    unused source column `s_extra`, and the target-only columns only when a written row needs
+    them (copied rows, change data, or an UPDATE that leaves them unassigned). With the
+    non-nullable source of `update_star_insert_star` the target columns are NOT NULL, so writing
+    one of the typed nulls that stand in for dropped rows would fail."""
+    conf = copy_and_update(_persistent_dv_merge_conf, {
+        "spark.rapids.sql.delta.lowShuffleMerge.enabled": str(low_shuffle).lower(),
+        "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent).lower(),
+        # Keep the source scan in the join so its columns can be checked.
+        "spark.databricks.delta.merge.materializeSource": "none"})
+    expected_command = "GpuLowShuffleMergeCommand" if low_shuffle and not persistent \
+        else "GpuMergeIntoCommand"
+    source_path = spark_tmp_path + "/" + _PROCESSOR_PRUNING_SOURCE_DIR
+    star = merge_kind == "update_star_insert_star"
+
+    def src_table_func(spark):
+        if star:
+            # A source without a file scan, so every scanned column belongs to the target.
+            return spark.range(0, 400, 7).selectExpr(
+                "id", "CAST(id * 3 AS INT) AS a", "CAST(id + 1 AS INT) AS b",
+                "CAST(-id AS INT) AS t_extra1", "CAST(id * 11 AS INT) AS t_extra2")
+        spark.range(0, 400, 7).selectExpr(
+            "id", "CAST(id * 3 AS INT) AS a", "CAST(id + 1 AS INT) AS b",
+            "concat('unused-', id) AS s_extra").write.mode("overwrite").parquet(source_path)
+        return spark.read.parquet(source_path)
+
+    def dest_table_func(spark):
+        values = [("id", "id"), ("CAST(id AS INT)", "a"), ("CAST(id AS INT)", "b"),
+                  ("CAST(id * 2 AS INT)", "t_extra1"), ("CAST(id * 5 AS INT)", "t_extra2")]
+        if not star:
+            # Writing the nullable Parquet source into a NOT NULL column adds AssertNotNull, which
+            # moves the whole processor to the CPU, so every column is nullable.
+            values = [(f"IF(id >= 0, {v}, NULL)", name) for v, name in values]
+        return spark.range(0, 300, 1, 4).selectExpr(*[f"{v} AS {name}" for v, name in values])
+
+    captured_plans = []
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=use_cdf, enable_deletion_vectors=True,
+        src_table_func=src_table_func,
+        dest_table_func=dest_table_func,
+        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id " +
+                  _PROCESSOR_PRUNING_MERGES[merge_kind],
+        compare_logs=False, conf=conf,
+        assert_func=_assert_merge_capturing_plans(captured_plans, expected_command))
+
+    join_scans = _merge_join_scans(captured_plans)
+    user_columns = {"id", "a", "b", "t_extra1", "t_extra2", "s_extra"}
+    scanned = _output_names(join_scans) & user_columns
+    target_values_needed = use_cdf or not persistent or merge_kind == "update_unassigned"
+    assert ({"t_extra1", "t_extra2"} <= scanned) == target_values_needed, scanned
+    if star and not target_values_needed:
+        assert scanned == {"id"}, scanned
+    if not star:
+        def root_paths(node):
+            # The plan string abbreviates the location, so read the relation's paths.
+            if "FileSourceScanExec" not in node.getClass().getSimpleName():
+                return ""
+            return node.relation().location().rootPaths().toString()
+        source_scans = [node for node in join_scans
+                        if _PROCESSOR_PRUNING_SOURCE_DIR in root_paths(node)]
+        assert source_scans, "the source scan was not captured: " + str(
+            [(node.getClass().getSimpleName(), root_paths(node)) for node in join_scans])
+        assert "s_extra" not in _output_names(source_scans), _output_names(source_scans)
+
+
+# More persistent-DV MERGE forms whose merge processor must read only the target columns that the
+# written rows use, each with an in-memory source that has every target column.
+_PROCESSOR_PRUNING_VARIANTS = {
+    # Unmatched target rows are deleted on a target-column condition, so the target provides `a`.
+    "not_matched_by_source":
+        "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT * "
+        "WHEN NOT MATCHED BY SOURCE AND t.a % 4 = 0 THEN DELETE",
+    # Every 14th source key appears twice; the copy with a = -1 matches no clause, and Databricks
+    # applies the WHEN MATCHED conditions when detecting multiple matches, so the merge is not
+    # ambiguous and goes through the de-duplication window.
+    "duplicate_matches":
+        "WHEN MATCHED AND s.a >= 0 THEN UPDATE SET * WHEN NOT MATCHED AND s.a >= 0 THEN INSERT *",
+    # The source adds `new_col`, which schema evolution adds to the target.
+    "schema_evolution": "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *",
+    # An UPDATE with a non-deterministic value still prunes the target. The value is always 0, so
+    # the CPU and GPU tables can be compared.
+    "nondeterministic_value":
+        "WHEN MATCHED THEN UPDATE SET t.a = s.a + CAST(floor(rand()) AS INT), t.b = s.b, "
+        "t.t_extra1 = s.t_extra1, t.t_extra2 = s.t_extra2 WHEN NOT MATCHED THEN INSERT *",
+}
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
+@pytest.mark.parametrize("merge_kind", list(_PROCESSOR_PRUNING_VARIANTS), ids=idfn)
+@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+def test_delta_merge_processor_pruning_variants(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, use_cdf):
+    """A persistent-DV MERGE with low shuffle merge off reads from the target only the columns
+    its written rows need. Without change data that is `id`, plus `a` for the NOT MATCHED BY
+    SOURCE condition; change data needs every target column for its pre-images."""
+    conf = copy_and_update(_persistent_dv_merge_conf, {
+        "spark.databricks.delta.schema.autoMerge.enabled":
+            str(merge_kind == "schema_evolution").lower()})
+
+    def src_table_func(spark):
+        columns = ["id", "CAST(id * 3 AS INT) AS a", "CAST(id + 1 AS INT) AS b",
+                   "CAST(-id AS INT) AS t_extra1", "CAST(id * 11 AS INT) AS t_extra2"]
+        if merge_kind == "schema_evolution":
+            columns.append("CAST(id * 13 AS INT) AS new_col")
+        source = spark.range(0, 400, 7).selectExpr(*columns)
+        if merge_kind == "duplicate_matches":
+            source = source.union(spark.range(0, 400, 14).selectExpr(
+                "id", "CAST(-1 AS INT) AS a", "CAST(-2 AS INT) AS b",
+                "CAST(-3 AS INT) AS t_extra1", "CAST(-4 AS INT) AS t_extra2"))
+        return source
+
+    def dest_table_func(spark):
+        return spark.range(0, 300, 1, 4).selectExpr(
+            "id", "CAST(id AS INT) AS a", "CAST(id AS INT) AS b",
+            "CAST(id * 2 AS INT) AS t_extra1", "CAST(id * 5 AS INT) AS t_extra2")
+
+    captured_plans = []
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=use_cdf, enable_deletion_vectors=True,
+        src_table_func=src_table_func,
+        dest_table_func=dest_table_func,
+        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id " +
+                  _PROCESSOR_PRUNING_VARIANTS[merge_kind],
+        compare_logs=False, conf=conf,
+        assert_func=_assert_merge_capturing_plans(captured_plans))
+
+    # The source is in memory, so the file scans under the join read the target.
+    scanned = _output_names(_merge_join_scans(captured_plans, file_scans_only=True))
+    scanned &= {"id", "a", "b", "t_extra1", "t_extra2", "new_col"}
+    if use_cdf:
+        assert {"t_extra1", "t_extra2"} <= scanned, scanned
+    else:
+        expected = {"id", "a"} if merge_kind == "not_matched_by_source" else {"id"}
+        assert scanned == expected, scanned
+
+
 # DBR can scan Delta table-state AddFiles through this CPU metadata operator.
 @allow_non_gpu("ColumnarToRowExec", "ExternalRDDScanExec", *delta_meta_allow)
 @delta_lake

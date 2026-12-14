@@ -1094,7 +1094,7 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
   }
 
   private def addMergeJoinProcessor(
-      joinedPlan: LogicalPlan,
+      inputPlan: LogicalPlan,
       outputRowSchema: StructType,
       targetRowHasNoMatch: Expression,
       sourceRowHasNoMatch: Expression,
@@ -1110,22 +1110,17 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     def wrap(e: Expression): BaseExprMeta[Expression] = {
       GpuOverrides.wrapExpr(e, context.rapidsConf, None)
     }
+    // Every expression the processor evaluates, in the order its explain output lists them.
+    val processorExprs = Seq(targetRowHasNoMatch, sourceRowHasNoMatch) ++
+        matchedConditions ++ matchedOutputs.flatten.flatten ++
+        notMatchedConditions ++ notMatchedOutputs.flatten.flatten ++
+        notMatchedBySourceConditions ++ notMatchedBySourceOutputs.flatten.flatten ++
+        noopCopyOutput ++ deleteRowOutput
+    // Both the GPU node and the CPU fallback below read this plan. The copied rows and the change
+    // data need every target column here, so only unused source columns are dropped.
+    val joinedPlan = GpuMergeIntoCommand.pruneMergeProcessorInput(inputPlan, processorExprs)
 
-    val targetRowHasNoMatchMeta = wrap(targetRowHasNoMatch)
-    val sourceRowHasNoMatchMeta = wrap(sourceRowHasNoMatch)
-    val matchedConditionsMetas = matchedConditions.map(wrap)
-    val matchedOutputsMetas = matchedOutputs.map(_.map(_.map(wrap)))
-    val notMatchedConditionsMetas = notMatchedConditions.map(wrap)
-    val notMatchedOutputsMetas = notMatchedOutputs.map(_.map(_.map(wrap)))
-    val notMatchedBySourceConditionsMetas = notMatchedBySourceConditions.map(wrap)
-    val notMatchedBySourceOutputsMetas = notMatchedBySourceOutputs.map(_.map(_.map(wrap)))
-    val noopCopyOutputMetas = noopCopyOutput.map(wrap)
-    val deleteRowOutputMetas = deleteRowOutput.map(wrap)
-    val allMetas = Seq(targetRowHasNoMatchMeta, sourceRowHasNoMatchMeta) ++
-        matchedConditionsMetas ++ matchedOutputsMetas.flatten.flatten ++
-        notMatchedConditionsMetas ++ notMatchedOutputsMetas.flatten.flatten ++
-        notMatchedBySourceConditionsMetas ++ notMatchedBySourceOutputsMetas.flatten.flatten ++
-        noopCopyOutputMetas ++ deleteRowOutputMetas
+    val allMetas = processorExprs.map(wrap)
     allMetas.foreach(_.tagForGpu())
     val canReplace = allMetas.forall(_.canExprTreeBeReplaced) &&
         context.rapidsConf.isOperatorEnabled(

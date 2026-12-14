@@ -47,7 +47,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.encoders.{ExpressionEncoder, RowEncoder}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, BasePredicate, CreateNamedStruct, EqualNullSafe, Expression, If, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, PredicateHelper, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BasePredicate, CreateNamedStruct, EqualNullSafe, Expression, If, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, PredicateHelper, UnsafeProjection}
 import org.apache.spark.sql.catalyst.expressions.codegen.GeneratePredicate
 import org.apache.spark.sql.catalyst.plans.logical.{DeltaMergeIntoClause, DeltaMergeIntoMatchedClause, DeltaMergeIntoMatchedDeleteClause, DeltaMergeIntoMatchedUpdateClause, DeltaMergeIntoNotMatchedBySourceClause, DeltaMergeIntoNotMatchedBySourceDeleteClause, DeltaMergeIntoNotMatchedBySourceUpdateClause, DeltaMergeIntoNotMatchedClause, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
@@ -1239,6 +1239,24 @@ case class GpuMergeIntoCommand(
     // carry the name cannot be mistaken for it.
     val rowDroppedColumnIndex = targetOutputCols.size
 
+    // When the unmodified rows stay in place (persistent deletion vectors) and there is no CDC,
+    // every target row that is copied or deleted is dropped from the output, so its values are
+    // never written. Typed nulls stand in for them, and addMergeJoinProcessor reads only the
+    // columns the processor's expressions use, so the other target columns stay out of the scan
+    // and the join's shuffle. A null the GPU cannot produce (for example a VARIANT) would move the
+    // whole processor to the CPU, so such a column keeps its value and is still read.
+    val droppedTargetRowsNeedNoValues = !writeUnmodifiedRows && !cdcEnabled
+    val droppedTargetOutputCols: Seq[Expression] = if (droppedTargetRowsNeedNoValues) {
+      targetOutputCols.map { c =>
+        val typedNull = Literal(null, c.dataType)
+        val meta = GpuOverrides.wrapExpr(typedNull, rapidsConf, None)
+        meta.tagForGpu()
+        if (meta.canExprTreeBeReplaced) typedNull else c
+      }
+    } else {
+      targetOutputCols
+    }
+
     if (cdcEnabled) {
       outputRowSchema = outputRowSchema
           .add(ROW_DROPPED_COL, DataTypes.BooleanType)
@@ -1280,7 +1298,7 @@ case class GpuMergeIntoCommand(
     def deleteOutput(incrMetricExpr: Expression): Seq[Seq[Expression]] = {
       // Generate expressions to set the ROW_DELETED_COL = true and CDC_TYPE_COLUMN_NAME =
       // CDC_TYPE_NOT_CDC
-      val mainDataOutput = targetOutputCols :+ TrueLiteral :+ incrMetricExpr :+
+      val mainDataOutput = droppedTargetOutputCols :+ TrueLiteral :+ incrMetricExpr :+
           CDC_TYPE_NOT_CDC_LITERAL
       val exprs = if (cdcEnabled) {
         // For delete we do a no-op copy with ROW_DELETED_COL = false, INCR_ROW_COUNT_COL as a
@@ -1378,11 +1396,11 @@ case class GpuMergeIntoCommand(
         resolveOnJoinedPlan(targetOutputCols :+ FalseLiteral :+ incrNoopCountExpr :+
             CDC_TYPE_NOT_CDC_LITERAL)
       } else {
-        resolveOnJoinedPlan(targetOutputCols :+ TrueLiteral :+ TrueLiteral :+
+        resolveOnJoinedPlan(droppedTargetOutputCols :+ TrueLiteral :+ TrueLiteral :+
             CDC_TYPE_NOT_CDC_LITERAL)
       }
     val deleteRowOutput =
-      resolveOnJoinedPlan(targetOutputCols :+ TrueLiteral :+ TrueLiteral :+
+      resolveOnJoinedPlan(droppedTargetOutputCols :+ TrueLiteral :+ TrueLiteral :+
           CDC_TYPE_NOT_CDC_LITERAL)
     val processorInputPlan = if (materializedValues.isEmpty) {
       joinedPlan
@@ -1465,7 +1483,7 @@ case class GpuMergeIntoCommand(
 
   private def addMergeJoinProcessor(
       spark: SparkSession,
-      joinedPlan: LogicalPlan,
+      inputPlan: LogicalPlan,
       outputRowSchema: StructType,
       targetRowHasNoMatch: Expression,
       sourceRowHasNoMatch: Expression,
@@ -1481,22 +1499,16 @@ case class GpuMergeIntoCommand(
     def wrap(e: Expression): BaseExprMeta[Expression] = {
       GpuOverrides.wrapExpr(e, rapidsConf, None)
     }
+    // Every expression the processor evaluates, in the order its explain output lists them.
+    val processorExprs = Seq(targetRowHasNoMatch, sourceRowHasNoMatch) ++
+        matchedConditions ++ matchedOutputs.flatten.flatten ++
+        notMatchedConditions ++ notMatchedOutputs.flatten.flatten ++
+        notMatchedBySourceConditions ++ notMatchedBySourceOutputs.flatten.flatten ++
+        noopCopyOutput ++ deleteRowOutput
+    // Both the GPU node and the CPU fallback below read this plan.
+    val joinedPlan = GpuMergeIntoCommand.pruneMergeProcessorInput(inputPlan, processorExprs)
 
-    val targetRowHasNoMatchMeta = wrap(targetRowHasNoMatch)
-    val sourceRowHasNoMatchMeta = wrap(sourceRowHasNoMatch)
-    val matchedConditionsMetas = matchedConditions.map(wrap)
-    val matchedOutputsMetas = matchedOutputs.map(_.map(_.map(wrap)))
-    val notMatchedConditionsMetas = notMatchedConditions.map(wrap)
-    val notMatchedOutputsMetas = notMatchedOutputs.map(_.map(_.map(wrap)))
-    val notMatchedBySourceConditionsMetas = notMatchedBySourceConditions.map(wrap)
-    val notMatchedBySourceOutputsMetas = notMatchedBySourceOutputs.map(_.map(_.map(wrap)))
-    val noopCopyOutputMetas = noopCopyOutput.map(wrap)
-    val deleteRowOutputMetas = deleteRowOutput.map(wrap)
-    val allMetas = Seq(targetRowHasNoMatchMeta, sourceRowHasNoMatchMeta) ++
-        matchedConditionsMetas ++ matchedOutputsMetas.flatten.flatten ++
-        notMatchedConditionsMetas ++ notMatchedOutputsMetas.flatten.flatten ++
-        notMatchedBySourceConditionsMetas ++ notMatchedBySourceOutputsMetas.flatten.flatten ++
-        noopCopyOutputMetas ++ deleteRowOutputMetas
+    val allMetas = processorExprs.map(wrap)
     allMetas.foreach(_.tagForGpu())
     val canReplace = allMetas.forall(_.canExprTreeBeReplaced) && rapidsConf.isOperatorEnabled(
       "spark.cudf.sql.exec.RapidsProcessDeltaMergeJoinExec", false, false)
@@ -1732,6 +1744,32 @@ object GpuMergeIntoCommand {
       matches: RDD[GpuDeletionVectorBitmapGenerator.MergeFileMatches],
       files: GpuDeletionVectorBitmapGenerator.CandidateFiles,
       nameToAddFileMap: Map[String, AddFile])
+
+  /**
+   * The merge processor's input, narrowed to the columns its expressions read.
+   *
+   * The processor node declares every input column as referenced, and the CPU fallback decodes
+   * whole input rows, so without this projection Catalyst keeps every source and target column
+   * through the join and both scans. The projection keeps the same attributes, so the expressions
+   * bind as before; the optimizer pushes it through the filters, windows and the join into the
+   * scans. When an expression is unresolved or reads a column the plan does not produce, the plan
+   * is returned unchanged, so binding fails as it would without the projection.
+   */
+  private[rapids] def pruneMergeProcessorInput(
+      plan: LogicalPlan,
+      exprs: Seq[Expression]): LogicalPlan = {
+    if (!exprs.forall(_.resolved)) {
+      plan
+    } else {
+      val referenced = AttributeSet(exprs.flatMap(_.references))
+      val kept = plan.output.filter(referenced.contains)
+      if (kept.size == plan.output.size || !referenced.subsetOf(AttributeSet(kept))) {
+        plan
+      } else {
+        Project(kept, plan)
+      }
+    }
+  }
 
   /**
    * @param targetRowHasNoMatch   whether a joined row is a target row with no match in the source
