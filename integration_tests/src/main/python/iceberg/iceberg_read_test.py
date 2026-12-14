@@ -14,6 +14,7 @@
 
 from decimal import Decimal
 import json
+import time
 
 import pytest
 
@@ -27,7 +28,7 @@ from iceberg import _build_tblprops, check_default_rows, get_full_table_name, ic
     rapids_reader_types, runtime_iceberg_version, supports_iceberg_v3, \
     ICEBERG_V3_UNSUPPORTED_REASON, iceberg_variant_read_conf, setup_iceberg_fixed_default_table
 from marks import allow_non_gpu, iceberg, iceberg_fast_test, ignore_order, incompat
-from spark_session import is_spark_400_or_later, is_spark_411_or_later, \
+from spark_session import _get_plugin_conf, is_spark_400_or_later, is_spark_411_or_later, \
     with_cpu_session, with_gpu_session
 
 pytestmark = [iceberg_unsupported_mark, iceberg]
@@ -1478,6 +1479,66 @@ def test_iceberg_parquet_dictionary_filter_read(
     else:
         assert scan_rows == 0
         assert scan_batches == 0
+
+
+@iceberg
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@ignore_order(local=True)
+def test_iceberg_parquet_split_footer_read(spark_tmp_table_factory, reader_type):
+    table_name = get_full_table_name(spark_tmp_table_factory)
+
+    def setup(spark):
+        props = _build_tblprops({
+            'write.delete.mode': 'merge-on-read',
+            'write.parquet.row-group-size-bytes': '1024',
+            'write.parquet.page-size-bytes': '512',
+            'write.parquet.page-row-limit': '100',
+            'read.split.target-size': '1024',
+            'read.split.open-file-cost': '0',
+        })
+        props_sql = ', '.join(f"'{key}' = '{value}'" for key, value in props.items())
+        spark.sql(
+            f'CREATE TABLE {table_name} USING ICEBERG TBLPROPERTIES ({props_sql}) AS '
+            'SELECT id, CAST(id % 4 AS STRING) AS payload FROM range(0, 2000, 1, 1)')
+        spark.sql(f'DELETE FROM {table_name} WHERE id % 7 = 0')
+
+    with_cpu_session(setup)
+
+    conf = {'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.rapids.sql.metrics.level': 'MODERATE',
+            'spark.sql.adaptive.enabled': 'false'}
+
+    query = (f"SELECT id, payload, _file, _pos FROM {table_name} "
+             "WHERE payload = '2' AND id > 100")
+
+    def run_pass():
+        gpu_frames = []
+
+        def read(spark):
+            df = spark.sql(query)
+            if spark.conf.get('spark.rapids.sql.enabled') == 'true':
+                gpu_frames.append(df)
+            return df
+
+        assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
+        return gpu_frames[0]
+
+    filecache_enabled = with_gpu_session(
+        lambda spark: _get_plugin_conf(spark.conf, 'spark.cudf.filecache.enabled', 'false'),
+        conf=conf) == 'true'
+
+    run_pass()
+    second_frame = run_pass()
+    if filecache_enabled:
+        footer_hits = _find_gpu_batch_scan_metric(second_frame, 'filecacheFooterHits')
+        # FileCache writes asynchronously; retry briefly until the cached footer is visible.
+        attempts = 0
+        while footer_hits == 0 and attempts < 10:
+            time.sleep(1)
+            second_frame = run_pass()
+            footer_hits = _find_gpu_batch_scan_metric(second_frame, 'filecacheFooterHits')
+            attempts += 1
+        assert footer_hits > 0
 
 
 def _create_large_dictionary_table(spark_tmp_table_factory):
