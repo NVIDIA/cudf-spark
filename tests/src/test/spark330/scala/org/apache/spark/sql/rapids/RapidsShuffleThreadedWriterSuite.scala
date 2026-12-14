@@ -1512,7 +1512,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
         stopBlockedInDrain = stopThread.getState == Thread.State.BLOCKED &&
           stopThread.getStackTrace.exists(_.getMethodName == "drainCancel")
         if (!stopBlockedInDrain) {
-          Thread.sleep(1)
+          Thread.`yield`()
         }
       }
       assert(stopBlockedInDrain,
