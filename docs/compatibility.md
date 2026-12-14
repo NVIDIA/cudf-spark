@@ -468,13 +468,18 @@ floating-point values, are converted by Spark through the CPU bridge.
 
 For timestamp targets, values stored as Variant timestamps stay on the GPU. `parse_json` stores
 timestamps as strings; these are converted on the GPU with the plugin's string to timestamp cast in
-the session time zone, which matches Spark's `try_variant_get` for the formats Spark reads. They
-use the bridge when `spark.rapids.sql.castStringToTimestamp.enabled` is false, or when the GPU cast
-does not support the session time zone, such as a fixed offset that is not a whole number of hours
-(`+05:30`) or a zone id that Java does not parse (`+8:00`). Booleans, objects, arrays and UUIDs are
-null, as in Spark. Values stored as TIMESTAMP_NTZ or DATE, which Spark shifts by the session time
-zone, numbers, which Spark reads as seconds, binaries, nanosecond timestamps and TIME values use
-the bridge.
+the session time zone, which matches Spark's `try_variant_get` for the formats Spark reads, with
+two exceptions that come from that cast: strings in the earliest second Spark can hold, which
+starts at `-290308-12-21T19:59:05Z`
+([NVIDIA/cudf-spark-jni#5598](https://github.com/NVIDIA/cudf-spark-jni/issues/5598)), and strings
+with a DEL character (0x7F) before the time zone, which Spark returns as null and the GPU reads as
+if the DEL were not there. Strings use the bridge when
+`spark.rapids.sql.castStringToTimestamp.enabled` is false, or when the GPU cast does not support
+the session time zone, such as a fixed offset that is not a whole number of hours (`+05:30`) or a
+zone id that Java does not parse (`+8:00`). Booleans, objects, arrays and UUIDs are null, as in
+Spark. Values stored as TIMESTAMP_NTZ or DATE, which Spark shifts by the session time zone,
+numbers, which Spark reads as seconds, binaries, nanosecond timestamps and TIME values use the
+bridge.
 
 SQL-null parents stay on the GPU for every target, and missing paths and encoded Variant
 nulls do for every target except decimal. For decimal targets, a missing path or encoded

@@ -65,7 +65,8 @@ trait Spark400PlusCommonShims extends Spark350PlusNonDBShims {
         GpuVariantGetMeta)
         .incompat("Boolean, integer, floating-point, and string targets decode exact physical " +
           "types and may differ from Spark casts, and timestamp targets may differ from Spark " +
-          "for strings in the earliest second Spark holds. For targets other than decimal, " +
+          "for strings in the earliest second Spark holds or with a DEL character before the " +
+          "time zone. For targets other than decimal, " +
           "object field ids that are unsorted or outside the metadata dictionary, which the " +
           "Variant spec forbids, can return NULL where Spark returns a value or raises an error")
     ).map(r => (r.getClassFor.asSubclass(classOf[Expression]), r)).toMap

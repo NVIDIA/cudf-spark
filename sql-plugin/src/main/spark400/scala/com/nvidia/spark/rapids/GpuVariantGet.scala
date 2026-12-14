@@ -253,15 +253,29 @@ object GpuVariantGet extends Logging {
     val rows = extraction.rowCount
     val parentNullCount = extraction.parentNullCount
     val rawNulls = extraction.getValue.getNullCount
-    val undecoded = rows - rawNulls - decodedRows
     val status = extraction.getStatus
     // The status reductions and byte checks run only when the null counts leave a question open.
     // When every raw null is a SQL-null parent, no row is missing or malformed at extraction.
-    (undecoded == 0 || undecoded == countStatus(status, VariantOperationStatus.VARIANT_NULL)) &&
+    mayBeCovered(extraction, decodedRows) &&
       (rawNulls == parentNullCount ||
         (!containsStatus(status, VariantOperationStatus.MALFORMED_VARIANT) &&
           !extraction.hasUnrecognizedPrimitiveStep)) &&
       (parentNullCount == rows || !extraction.failsVariantConstructor())
+  }
+
+  /**
+   * The first condition of `isCovered`, which needs no decoded column: whether every row that a
+   * decoder did not accept, when it accepted `decodedRows` rows, none of them a Variant null, is a
+   * raw null (a SQL-null parent, a missing path or a malformed row, which `isCovered` checks
+   * further) or a Variant null. A decoder that knows only a bound on the rows it would accept can
+   * ask this first and skip decoding a batch that falls back anyway.
+   */
+  private[rapids] def mayBeCovered(
+      extraction: GpuVariantExtraction.Extraction,
+      decodedRows: Long): Boolean = {
+    val undecoded = extraction.rowCount - extraction.getValue.getNullCount - decodedRows
+    undecoded == 0 ||
+      undecoded == countStatus(extraction.getStatus, VariantOperationStatus.VARIANT_NULL)
   }
 
   // The status column is non-nullable UINT8. If cuDF changes that, contains fails the query

@@ -25,7 +25,7 @@ import java.util.{Arrays, Optional}
 import ai.rapids.cudf.{ColumnVector, ColumnView, DType, HostColumnVector,
   VariantOperationStatus, VariantUtils}
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.jni.GpuTimeZoneDB
+import com.nvidia.spark.rapids.jni.{GpuRetryOOM, GpuTimeZoneDB}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkThrowable
@@ -878,16 +878,58 @@ class GpuVariantGetSuite extends AnyFunSuite {
     Seq("+05:30", "UTC+05:30", "+8:00", "Nowhere/City").foreach { zone =>
       withClue(zone)(assert(!GpuVariantTimestamp.gpuParsesStringsIn(zone)))
     }
-    // The first question for a zone, here one not asked about before, loads the time zone
-    // database itself, as before an executor's background load has finished. (Suites in this
-    // JVM run one after another, and this loads it again at once.)
+    // The first question for a zone loads the time zone database itself, as before an
+    // executor's background load has finished. The zone is asked about only here, so no answer
+    // is kept for it. (Suites in this JVM run one after another, and this loads it again at
+    // once.)
     GpuTimeZoneDB.shutdown()
     try {
-      assert(GpuVariantTimestamp.gpuParsesStringsIn("Asia/Tokyo"))
-      assert(GpuTimeZoneDB.getIndexToTransitionTable("Asia/Tokyo") != null)
+      assert(GpuVariantTimestamp.gpuParsesStringsIn("Pacific/Chatham"))
+      assert(GpuTimeZoneDB.getIndexToTransitionTable("Pacific/Chatham") != null)
     } finally {
       // Zones asked about before do not load it again, and later tests cast in them.
       GpuTimeZoneDB.cacheDatabase()
+    }
+  }
+
+  test("a failed time zone database load sends strings to the CPU and is retried later") {
+    // The zones are asked about only here, so no answer is kept for them.
+    var loads = 0
+    def load(): Unit = {
+      loads += 1
+      GpuTimeZoneDB.cacheDatabase()
+    }
+    val strings = Seq(idField(leafString("2026-11-29T10:00:00Z")))
+    try {
+      assert(!GpuVariantTimestamp.checkParsesStringsIn("America/Adak",
+        () => throw new IllegalStateException("load timezone DB cache failed!")))
+      // For a minute after the failure, the load is not tried again for any zone and strings
+      // need the CPU.
+      assert(!GpuVariantTimestamp.checkParsesStringsIn("America/Adak", () => load()))
+      assert(!GpuVariantTimestamp.checkParsesStringsIn("Pacific/Marquesas", () => load()))
+      assert(loads == 0)
+      withVariant(strings)(v => assert(timestampsOrFallback(v, "America/Adak").isEmpty))
+      // A minute after the failure, the load is tried again.
+      GpuVariantTimestamp.setLastLoadFailure(
+        Some(System.nanoTime() - java.util.concurrent.TimeUnit.SECONDS.toNanos(61)))
+      assert(GpuVariantTimestamp.checkParsesStringsIn("America/Adak", () => load()))
+      assert(loads == 1)
+      withVariant(strings) { v =>
+        assert(timestampsOrFallback(v, "America/Adak").get ==
+          sparkTimestamps(strings, "America/Adak"))
+      }
+      // An out-of-memory error, which the database wraps, is rethrown unwrapped for the retry
+      // framework, and is not taken for a failed load.
+      val oom = new GpuRetryOOM("test")
+      val thrown = intercept[GpuRetryOOM] {
+        GpuVariantTimestamp.checkParsesStringsIn("Pacific/Marquesas",
+          () => throw new IllegalStateException("load timezone DB cache failed!", oom))
+      }
+      assert(thrown eq oom)
+      assert(GpuVariantTimestamp.checkParsesStringsIn("Pacific/Marquesas", () => load()))
+      assert(loads == 2)
+    } finally {
+      GpuVariantTimestamp.setLastLoadFailure(None)
     }
   }
 
@@ -985,6 +1027,18 @@ class GpuVariantGetSuite extends AnyFunSuite {
     withVariant(firstSecond) { v =>
       val gpu = timestampsOrFallback(v, "UTC").get
       assert(gpu == Seq(9223372036854551616L, Long.MaxValue, null, null, null) || gpu == spark)
+    }
+    // And strings with a DEL character before the time zone: Spark trims the zone with
+    // String.trim, which keeps DEL, so the zone id does not parse and Spark returns null, while
+    // the plugin's cast also trims DEL and reads the zone. Spark's result is accepted too, for
+    // a cast that trims as Spark does.
+    val del = Seq("2024-01-02 03:04:05\u007fZ", "2024-01-02 03:04:05\u007f+01:00")
+      .map(s => idField(leafString(s)))
+    val sparkDel = sparkTimestamps(del, "UTC")
+    assert(sparkDel == Seq(null, null))
+    withVariant(del) { v =>
+      val gpu = timestampsOrFallback(v, "UTC").get
+      assert(gpu == Seq(1704164645000000L, 1704161045000000L) || gpu == sparkDel)
     }
   }
 

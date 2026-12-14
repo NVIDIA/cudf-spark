@@ -845,7 +845,7 @@ def test_variant_try_get_quoted_path_falls_back(spark_tmp_path):
 
 @allow_non_gpu('ProjectExec', 'VariantGet')
 @incompat
-@pytest.mark.parametrize('target_type', ['int', 'decimal(9,2)'])
+@pytest.mark.parametrize('target_type', ['int', 'decimal(9,2)', 'timestamp'])
 @pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
 def test_variant_get_strict_mode_falls_back(spark_tmp_path, target_type):
     data_path = spark_tmp_path + '/VARIANT_STRICT_MODE_FALLBACK_PARQUET'

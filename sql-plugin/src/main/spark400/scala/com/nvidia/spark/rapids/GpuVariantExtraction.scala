@@ -44,9 +44,10 @@ private[rapids] object GpuVariantExtraction {
 
   /**
    * The decimal APIs plus the logical type of each value, which TIMESTAMP targets read to tell
-   * TIMESTAMP from TIMESTAMP_NTZ values and to find the types that Spark reads as null. No method
-   * signature shows that the plain cast decodes microsecond timestamps; cuDF Java gained that just
-   * before the status-aware cast, so the status-aware cast stands for it.
+   * TIMESTAMP from TIMESTAMP_NTZ values, to find the types that Spark reads as null, and to count
+   * the timestamps and strings before decoding them. No method signature shows that the plain
+   * cast decodes microsecond timestamps; cuDF Java gained that just before the status-aware cast,
+   * so the status-aware cast stands for it.
    */
   def hasTimestampApis(loadClass: String => Class[_]): Boolean =
     hasDecimalApis(loadClass) && {
@@ -57,7 +58,7 @@ private[rapids] object GpuVariantExtraction {
         typeId.getReturnType == classOf[ColumnVector] &&
           Modifier.isStatic(typeId.getModifiers) &&
           logicalType.getMethod("getNativeId").getReturnType == java.lang.Integer.TYPE &&
-          Seq("OBJECT", "ARRAY", "BOOLEAN", "TIMESTAMP", "UUID")
+          Seq("OBJECT", "ARRAY", "BOOLEAN", "STRING", "TIMESTAMP", "UUID")
             .forall(logicalType.getField(_).getType == logicalType)
       } catch {
         case _: ClassNotFoundException | _: NoSuchMethodException | _: NoSuchFieldException |
