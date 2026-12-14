@@ -60,7 +60,10 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     val batchCloses = new AtomicInteger
     val decoded = new AtomicInteger
     val limiter = new BytesInFlightLimiter(1024)
-    val reservation = new ZstdCodecReservation(limiter, (_, _) => 100L)
+    val reservation = new CodecReservation(limiter, new CodecWorkspaceEstimator {
+      override def estimate(in: InputStream): CodecWorkspaceEstimate =
+        CodecWorkspaceEstimate(100L, in)
+    })
     private val opened = new AtomicInteger
     private val serializer = mock(classOf[GpuColumnarBatchSerializer])
     private val instance = mock(classOf[SerializerInstance])
@@ -119,7 +122,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     }
     val iterator: Iterator[(Any, Any)] =
       new reader.RapidsShuffleThreadedBlockIterator(fetcher, serializer,
-        reservation)
+        limiter, reservation)
 
     def complete(): Unit = context.markTaskCompleted(None)
 

@@ -25,10 +25,41 @@ import org.apache.spark.SparkConf
 class CodecReservationSuite extends AnyFunSuite {
   test("Zstd selects workspace accounting for a compressed multithreaded reader") {
     val conf = new SparkConf(false).set("spark.io.compression.codec", "zstd")
-    val reservation = CodecReservation.create(conf, true, 2, 1024L)
-    assert(reservation.isInstanceOf[ZstdCodecReservation])
+    val estimator = CodecWorkspaceEstimator.create(conf, true, 2)
+    val limiter = new BytesInFlightLimiter(1024L)
+    val reservation = new CodecReservation(limiter, estimator)
+    assert(estimator.isInstanceOf[ZstdWorkspaceEstimator])
     assert(reservation.prepareInput.isDefined)
-    assert(reservation.limiter.getBytesInFlight == 0)
+    assert(limiter.getBytesInFlight == 0)
+  }
+
+  test("reader accounting caches an arbitrary estimator and retains quota across fetch retries") {
+    val limiter = new BytesInFlightLimiter(100L)
+    var estimates = 0
+    val estimator = new CodecWorkspaceEstimator {
+      override def estimate(in: java.io.InputStream): CodecWorkspaceEstimate = {
+        estimates += 1
+        CodecWorkspaceEstimate(60L, in)
+      }
+    }
+    val reservation = new CodecReservation(limiter, estimator)
+    val first = new ByteArrayInputStream(Array[Byte](1))
+    val retry = new ByteArrayInputStream(Array[Byte](2))
+    assert(reservation.reserve())
+    assert(reservation.prepare(first) eq first)
+    assert(reservation.prepare(retry) eq retry)
+    assert(estimates == 1)
+    assert(limiter.getBytesInFlight == 60L)
+    val charge = reservation.takeReservation()
+    assert(charge == 60L)
+    assert(!reservation.reserve())
+    limiter.releaseCodec(charge)
+    assert(reservation.reserve())
+    assert(limiter.getBytesInFlight == 60L)
+    reservation.cancelReservation()
+    reservation.cancelReservation()
+    assert(limiter.getBytesInFlight == 0L)
+    assert(estimates == 1)
   }
 
   for ((name, codec, enabled, threads, compressed) <- Seq(
@@ -40,24 +71,28 @@ class CodecReservationSuite extends AnyFunSuite {
       val conf = new SparkConf(false)
         .set("spark.io.compression.codec", codec)
         .set("spark.shuffle.compress", compressed.toString)
-      val reservation = CodecReservation.create(conf, enabled, threads, 1024L)
-      assert(reservation.isInstanceOf[NoopCodecReservation])
+      val estimator = CodecWorkspaceEstimator.create(conf, enabled, threads)
+      val limiter = new BytesInFlightLimiter(1024L)
+      val reservation = new CodecReservation(limiter, estimator)
+      assert(estimator eq NoopCodecWorkspaceEstimator)
       // None keeps the fetcher's original serializerManager.wrapStream path, without
       // reading or replacing the input to estimate codec workspace.
       assert(reservation.prepareInput.isEmpty)
       val stream = new ByteArrayInputStream(Array[Byte](1, 2, 3))
-      val prepared = reservation.prepareInput.fold(stream: java.io.InputStream)(_(stream))
+      val estimate = estimator.estimate(stream)
+      assert(estimate.bytes == 0L)
+      val prepared = estimate.input
       assert(prepared eq stream)
       assert(prepared.available() == 3)
-      assert(reservation.limiter.acquire(100L))
+      assert(limiter.acquire(100L))
       for (_ <- 0 until 2) {
         assert(reservation.reserve())
         assert(reservation.takeReservation() == 0L)
         reservation.cancelReservation()
-        assert(reservation.limiter.getBytesInFlight == 100L)
+        assert(limiter.getBytesInFlight == 100L)
       }
-      reservation.limiter.release(100L)
-      assert(reservation.limiter.getBytesInFlight == 0L)
+      limiter.release(100L)
+      assert(limiter.getBytesInFlight == 0L)
     }
   }
 }

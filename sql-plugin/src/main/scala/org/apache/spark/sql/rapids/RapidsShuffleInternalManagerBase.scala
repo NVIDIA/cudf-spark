@@ -1343,15 +1343,14 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
   class RapidsShuffleThreadedBlockIterator(
       fetcherIterator: RapidsShuffleBlockFetcherIterator,
       serializer: GpuColumnarBatchSerializer,
-      codecReservation: CodecReservation =
-          new NoopCodecReservation(new BytesInFlightLimiter(maxBytesInFlight)))
+      limiter: BytesInFlightLimiter,
+      codecReservation: CodecReservation)
     extends Iterator[(Any, Any)] {
     private val queued = new LinkedBlockingQueue[(Int, ColumnarBatch)]
     private val outputQueueClosed = new AtomicBoolean(false)
     private val activeBlockStates = new ConcurrentHashMap[BlockState, java.lang.Boolean]()
     private val futures = new mutable.Queue[Future[Option[BlockState]]]()
     private val serializerInstance = serializer.newInstance()
-    private val limiter = codecReservation.limiter
 
     // Only the threaded writer's blocks reach this reader, as getReaderImpl makes sure.
     // Every serializer writes a header for each batch or throws. One that wrote nothing would
@@ -1741,8 +1740,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     val conf = SparkEnv.get.conf
     // Other codecs and the single-threaded reader retain their existing behavior.
     val accountingEnabled = new RapidsConf(conf).shuffleMultiThreadedZstdWorkspaceAccountingEnabled
-    val codecReservation = CodecReservation.create(
-      conf, accountingEnabled, numReaderThreads, maxBytesInFlight)
+    val limiter = new BytesInFlightLimiter(maxBytesInFlight)
+    val estimator = CodecWorkspaceEstimator.create(conf, accountingEnabled, numReaderThreads)
+    val codecReservation = new CodecReservation(limiter, estimator)
     val wrappedStreams = RapidsShuffleBlockFetcherIterator.makeIterator(
       context,
       blockManager,
@@ -1756,6 +1756,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     val recordIter = new RapidsShuffleThreadedBlockIterator(
       wrappedStreams,
       dep.serializer.asInstanceOf[GpuColumnarBatchSerializer],
+      limiter,
       codecReservation)
 
     // Update the context task metrics for each record read.
