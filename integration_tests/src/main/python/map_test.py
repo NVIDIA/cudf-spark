@@ -852,7 +852,10 @@ def test_sql_map_scalars(query):
             lambda spark: spark.sql('SELECT {}'.format(query)))
 
 
-@pytest.mark.parametrize('data_gen', map_gens_sample + maps_with_binary_value \
+# The CPU map_zip_with treats NaN keys as never equal before Spark 4.1.0 and keeps 0.0 and -0.0 as
+# separate keys before Spark 4.0, so those float/double keys are left out on those versions.
+@pytest.mark.parametrize('data_gen', maps_without_neg_zero_keys_before_spark_400(
+                             map_gens_sample, nan_too_before_spark_410=True) + maps_with_binary_value \
                          + [MapGen(f(nullable=False, min_val=-10, max_val=10), f(), min_length=10) for f in [ByteGen, ShortGen, IntegerGen, LongGen]] \
                          + [MapGen(StringGen(pattern='key_[0-9]', nullable=False), StringGen(), min_length=10)],
                          ids=idfn)

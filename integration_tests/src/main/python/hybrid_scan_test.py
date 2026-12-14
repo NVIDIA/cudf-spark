@@ -768,9 +768,16 @@ def test_hybrid_scan_coalescing_reader_reports_fallback(spark_tmp_path, reader_t
     """The coalescing reader never runs hybrid, so a read it takes reports the fallback. AUTO
     chooses it for local files."""
     data_path = spark_tmp_path + '/HYBRID_SCAN_DATA'
-    if reader_type == 'AUTO' and urlparse(data_path).scheme not in ('', 'file', 'hdfs'):
-        pytest.skip('AUTO picks MULTITHREADED for cloud paths')
     with_cpu_session(lambda spark: write_test_data(spark, data_path))
+    if reader_type == 'AUTO':
+        def in_cloud(spark):
+            conf = spark._jvm.com.nvidia.spark.rapids.RapidsConf(
+                spark._jsparkSession.sessionState().conf())
+            cloud = conf.getCloudSchemes().mkString(',').split(',')
+            return any(urlparse(f).scheme in cloud
+                       for f in spark.read.parquet(data_path).inputFiles())
+        if with_cpu_session(in_cloud):
+            pytest.skip('AUTO picks MULTITHREADED for cloud paths')
     assert_spark_exception(
         lambda: with_gpu_session(
             lambda spark: spark.read.parquet(data_path).filter('sorted_int < 500').collect(),

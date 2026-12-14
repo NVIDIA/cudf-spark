@@ -111,6 +111,8 @@ trait DeltaRuntimeShim {
 
   def getGpuDeltaCatalog(cpuCatalog: DeltaCatalog, rapidsConf: RapidsConf): StagingTableCatalog
 
+  def filterIsManagedLocationProperty: Boolean = false
+
   /**
    * Detect a DataFrameWriter V1 mode("overwrite").saveAsTable operation so it retains the
    * existing table metadata. Delta versions before 4.1 require stack-trace inspection.
@@ -124,6 +126,8 @@ trait DeltaRuntimeShim {
 object DeltaRuntimeShim {
   private val SparkVersion = """^(\d+)\.(\d+)\.(\d+).*""".r
   private val DELTA_MAJOR_MINOR = """^(\d+)\.(\d+)\..*""".r
+  private val DELTA_432_PATCH_VERSION = """^4\.3\.2\.\d+$""".r
+  private val SUPPORTED_OSS_DELTA_43_VERSIONS = Set("4.3.0", "4.3.1")
 
   private def isDelta42Plus(deltaVersion: String): Boolean = deltaVersion match {
     case DELTA_MAJOR_MINOR(major, minor) =>
@@ -132,13 +136,24 @@ object DeltaRuntimeShim {
     case _ => false
   }
 
+  private def isDelta432PatchVersion(deltaVersion: String): Boolean =
+    deltaVersion != null && DELTA_432_PATCH_VERSION.pattern.matcher(deltaVersion).matches()
+
+  private[rapids] def isSupportedDelta43Version(deltaVersion: String): Boolean =
+    SUPPORTED_OSS_DELTA_43_VERSIONS.contains(deltaVersion) ||
+      isDelta432PatchVersion(deltaVersion)
+
+  private[rapids] def shouldFilterIsManagedLocationProperty(deltaVersion: String): Boolean =
+    deltaVersion == "4.3.1" || isDelta432PatchVersion(deltaVersion)
+
   private[rapids] def getDelta42PlusShimClassName(
       deltaVersion: String,
       sparkVersion: String): Option[String] = {
     (deltaVersion, sparkVersion) match {
-      case ("4.2.0", SparkVersion("4", "0", "1" | "5") | SparkVersion("4", "1", "1" | "4")) =>
+      case ("4.2.0", SparkVersion("4", "0", "1") | SparkVersion("4", "1", "1")) =>
         Some("org.apache.spark.sql.delta.rapids.delta42x.Delta42xRuntimeShim")
-      case ("4.3.0", SparkVersion("4", "0", "1" | "5") | SparkVersion("4", "1", "1" | "4")) =>
+      case (_, SparkVersion("4", "0", "1") | SparkVersion("4", "1", "1"))
+          if isSupportedDelta43Version(deltaVersion) =>
         Some("org.apache.spark.sql.delta.rapids.delta43x.Delta43xRuntimeShim")
       case _ => None
     }
@@ -150,14 +165,35 @@ object DeltaRuntimeShim {
    * checked before the shim is loaded.
    */
   private[rapids] def getDelta33ShimClassName(deltaVersion: String): Option[String] = {
-    if (deltaVersion.startsWith("3.3.")) {
+    if (deltaVersion != null && deltaVersion.startsWith("3.3.")) {
       Some("org.apache.spark.sql.delta.rapids.delta33x.Delta33xRuntimeShim")
     } else {
       None
     }
   }
 
+  private[rapids] def getSpark4PreDelta42ShimClassName(
+      deltaVersion: String,
+      sparkVersion: String): Option[String] = {
+    (deltaVersion, sparkVersion) match {
+      case (version, SparkVersion("4", "0", _)) if version != null && version.startsWith("4.0.") =>
+        Some("org.apache.spark.sql.delta.rapids.delta40x.Delta40xRuntimeShim")
+      case ("4.1.0", SparkVersion("4", "1", "0" | "1")) =>
+        Some("org.apache.spark.sql.delta.rapids.delta41x.Delta41xRuntimeShim")
+      case _ => None
+    }
+  }
+
   private def getPreDelta42ShimClassName(deltaVersion: String): Option[String] = {
+    SPARK_VERSION match {
+      case SparkVersion(major, _, _) if BigInt(major) >= 4 =>
+        getSpark4PreDelta42ShimClassName(deltaVersion, SPARK_VERSION)
+      case _ =>
+        getPreSpark4ShimClassName(deltaVersion)
+    }
+  }
+
+  private def getPreSpark4ShimClassName(deltaVersion: String): Option[String] = {
     if (VersionUtils.cmpSparkVersion(3, 2, 0) < 0) {
       None
     } else if (VersionUtils.cmpSparkVersion(3, 3, 0) < 0) {
@@ -178,11 +214,6 @@ object DeltaRuntimeShim {
     } else if (VersionUtils.cmpSparkVersion(3, 5, 2) > 0 &&
                VersionUtils.cmpSparkVersion(4, 0, 0) < 0) {
       getDelta33ShimClassName(deltaVersion)
-    } else if (VersionUtils.cmpSparkVersion(4, 0, 0) >= 0 &&
-               VersionUtils.cmpSparkVersion(4, 1, 0) < 0) {
-      Some("org.apache.spark.sql.delta.rapids.delta40x.Delta40xRuntimeShim")
-    } else if (VersionUtils.cmpSparkVersion(4, 1, 0) >= 0) {
-      Some("org.apache.spark.sql.delta.rapids.delta41x.Delta41xRuntimeShim")
     } else {
       None
     }
@@ -190,7 +221,9 @@ object DeltaRuntimeShim {
 
   private[rapids] def getShimClassName(
       deltaVersion: String = io.delta.VERSION): Option[String] = {
-    if (isDelta42Plus(deltaVersion)) {
+    if (deltaVersion == null) {
+      None
+    } else if (isDelta42Plus(deltaVersion)) {
       getDelta42PlusShimClassName(deltaVersion, SPARK_VERSION)
     } else {
       getPreDelta42ShimClassName(deltaVersion)
@@ -284,4 +317,7 @@ object DeltaRuntimeShim {
   def getGpuDeltaCatalog(cpuCatalog: DeltaCatalog, rapidsConf: RapidsConf): StagingTableCatalog = {
     shimInstance.getGpuDeltaCatalog(cpuCatalog, rapidsConf)
   }
+
+  def filterIsManagedLocationProperty: Boolean =
+    shimInstance.filterIsManagedLocationProperty
 }

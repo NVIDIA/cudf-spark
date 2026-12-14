@@ -35,7 +35,7 @@ delta_update_enabled_conf = copy_and_update(delta_writes_enabled_conf,
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="UPDATE record-count validation was added in OSS Delta 4.3")
 def test_delta_update_num_records_validation(spark_tmp_path):
     conf = copy_and_update(delta_update_enabled_conf, {
@@ -280,7 +280,9 @@ def test_delta_update_persistent_dv_repeated_with_existing_dv(spark_tmp_path):
 
     cpu_path = data_path + "/CPU"
     gpu_path = data_path + "/GPU"
-    updates = [("id IN (1, 3)", 2, 1, 0), ("id = 5", 1, 0, 1), ("id = 99", 0, 0, 0)]
+    # (predicate, rows updated, DVs added, DVs updated). Rewriting a file's existing DV is reported
+    # by DBR 17.3 as both a new DV and an updated DV, on the CPU and the GPU.
+    updates = [("id IN (1, 3)", 2, 1, 0), ("id = 5", 1, 1, 1), ("id = 99", 0, 0, 0)]
     for predicate, expected_rows, expected_added, expected_updated in updates:
         def update(spark, path):
             return spark.sql(f"UPDATE delta.`{path}` SET v = v + 1 WHERE {predicate}").collect()

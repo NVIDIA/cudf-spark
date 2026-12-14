@@ -116,7 +116,7 @@ class GpuIcebergPartitionReader(
       .toSeq
 
     val inputFiles = tasks.flatMap(t => Seq(t.file()) ++ t.deletes().asScala)
-      .map(f => locationOf(f) -> rapidsFileIO.newInputFile(locationOf(f)))
+      .map(f => locationOf(f) -> rapidsFileIO.newInputFile(locationOf(f), f.fileSizeInBytes()))
       .toMap
 
     val taskMap = toMapStrict(tasks.map(t => {
@@ -152,7 +152,10 @@ class GpuIcebergPartitionReader(
       threadConf,
       task.expectedSchema,
       nameMapping,
-      task.validateDeletionVectorCrc)
+      task.validateDeletionVectorCrc,
+      task.dictionaryHeaderReadBytes,
+      task.dictionaryMaxInitialReadBytes,
+      task.dictionaryMaxPageBytes)
   }
 
   private def constantsMap(icebergFile: IcebergPartitionedFile): java.util.Map[Integer, _] = {

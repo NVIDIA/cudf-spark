@@ -173,7 +173,7 @@ def test_delta_merge_check_overflow_in_table_write_error(
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="MERGE record-count validation was added in OSS Delta 4.3")
 def test_delta_merge_num_records_validation(spark_tmp_path, spark_tmp_table_factory):
     updates_view = spark_tmp_table_factory.get()
@@ -298,7 +298,7 @@ def _assert_merge_succeeds_on_gpu_like_cpu(
 
 
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 MERGE test helper coverage")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 MERGE test helper coverage")
 @pytest.mark.parametrize("path, expected", [
     ("/tmp//warehouse//GPU", "/tmp/warehouse/GPU"),
     ("file:///tmp//warehouse//GPU", "file:/tmp/warehouse/GPU"),
@@ -331,7 +331,7 @@ duplicate_insert_columns_merge_sql = (
 
 @allow_non_gpu("CreateTableExec", *delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="MERGE into an empty-schema target error was added in OSS Delta 4.3")
 @pytest.mark.parametrize("merge_sql", empty_schema_error_merge_sqls,
                          ids=["not_matched_insert_star", "not_matched_insert_columns",
@@ -348,7 +348,7 @@ def test_delta_merge_empty_schema_target_error(
 
 @allow_non_gpu("CreateTableExec", *delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="Case-variant duplicate MERGE column check was added in OSS Delta 4.3")
 @pytest.mark.parametrize("auto_merge", [False, True], ids=["no_schema_evolution", "schema_evolution"])
 @pytest.mark.parametrize("column_kind", ["generated", "identity"])
@@ -363,7 +363,7 @@ def test_delta_merge_case_variant_duplicate_insert_columns_error(
 
 @allow_non_gpu("CreateTableExec", *delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="MERGE into an empty-schema target was changed in OSS Delta 4.3")
 def test_delta_merge_empty_schema_target_with_schema_evolution(
         spark_tmp_path, spark_tmp_table_factory):
@@ -378,7 +378,7 @@ def test_delta_merge_empty_schema_target_with_schema_evolution(
 
 @allow_non_gpu("CreateTableExec", *delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="Case-variant duplicate MERGE column check was added in OSS Delta 4.3")
 def test_delta_merge_case_variant_duplicate_insert_columns_plain_table(
         spark_tmp_path, spark_tmp_table_factory):
@@ -815,6 +815,25 @@ def test_delta_merge_standard_upsert_db173_smoke(spark_tmp_path, spark_tmp_table
         num_slices=10,
         compare_logs=False,
         conf=delta_merge_enabled_conf)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Databricks 17.3+ materializes this MERGE source into an RDD scan")
+def test_delta_merge_aliased_ordered_source_db173(spark_tmp_path, spark_tmp_table_factory):
+    # Range is ordered by id, so aliasing id gives the source an output ordering whose SortOrder
+    # also lists v as an equivalent expression. MERGE materializes the source into an RDD scan
+    # that keeps that ordering, and GPU planning must accept it.
+    src_table_func = lambda spark: spark.range(10, 30).selectExpr("id", "id AS v")
+    dest_table_func = lambda spark: spark.range(20).selectExpr("id", "id * 10 AS v")
+    merge_sql = "MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id" \
+                " WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+    assert_delta_sql_merge_collect(spark_tmp_path, spark_tmp_table_factory, use_cdf=False,
+                                   enable_deletion_vectors=False, src_table_func=src_table_func,
+                                   dest_table_func=dest_table_func, merge_sql=merge_sql,
+                                   compare_logs=False, conf=delta_merge_enabled_conf)
 
 
 @allow_non_gpu(*delta_meta_allow)
@@ -1478,7 +1497,9 @@ def test_delta_dml_dv_metadata_cpu_scope(spark_tmp_path, command, column_mapping
     gpu_command = "Gpu" + ("MergeInto" if command == "MERGE" else command.title()) + "Command"
 
     def run(spark, path, remainder):
-        enabled_before = spark.conf.get("spark.rapids.sql.enabled")
+        # The CPU-scoped metadata pass toggles the canonical name; check both aliases.
+        enabled_names = ("spark.rapids.sql.enabled", "spark.cudf.sql.enabled")
+        enabled_before = {name: spark.conf.get(name, None) for name in enabled_names}
         predicate = f"pmod(id, 16) = {remainder}"
         if command == "DELETE":
             sql = f"DELETE FROM delta.`{path}` WHERE {predicate}"
@@ -1489,7 +1510,7 @@ def test_delta_dml_dv_metadata_cpu_scope(spark_tmp_path, command, column_mapping
                    f"USING (SELECT id FROM range(1024) WHERE {predicate}) AS s "
                    "ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = t.v + 10")
         result = spark.sql(sql).collect()
-        assert spark.conf.get("spark.rapids.sql.enabled") == enabled_before
+        assert {name: spark.conf.get(name, None) for name in enabled_names} == enabled_before
         return result
 
     # Two operations on existing DVs verify that the metadata scope does not disable later DML.
@@ -3002,7 +3023,7 @@ def test_delta_dv_dml_operation_logging(
         return spark.sql(statements[command]).collect()
 
     expected_command = {"DELETE": "GpuDeleteCommand", "UPDATE": "GpuUpdateCommand",
-                        "MERGE": "GpuMergeIntoCommand43x" if is_oss_delta_lake_43()
+                        "MERGE": "GpuMergeIntoCommand43x" if is_supported_oss_delta_lake_43()
                             else "GpuMergeIntoCommand42x"}[command]
     assert_gpu_and_cpu_writes_are_equal_collect(
         run_command, lambda spark, path: read_delta_path(spark, path).orderBy("id"),
@@ -3088,7 +3109,7 @@ def test_delta_merge_dv_clauses(spark_tmp_path, use_cdf, persistent_dv, merge_ca
     if is_databricks_runtime():
         expected_command = "GpuMergeIntoCommand"
     else:
-        expected_command = "GpuMergeIntoCommand43x" if is_oss_delta_lake_43() \
+        expected_command = "GpuMergeIntoCommand43x" if is_supported_oss_delta_lake_43() \
             else "GpuMergeIntoCommand42x"
     # Mixed clauses always write data, so also exercise the helper's default write check.
     # Other cases include no-ops and full-file deletion without replacement Parquet data.

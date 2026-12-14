@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from functools import lru_cache
 import json
 import os.path
 import pytest
 import re
+from pyspark.sql import Row
 
 from spark_session import is_databricks122_or_later, supports_delta_lake_deletion_vectors, \
     is_databricks173_or_later, is_spark_353_or_later, is_spark_356_or_later, \
@@ -90,6 +92,11 @@ def set_delta_num_records(spark, target_path, num_records, log_version=0):
     jvm.org.apache.spark.sql.delta.DeltaLog.clearCache()
 
 
+_SUPPORTED_OSS_DELTA_43_VERSIONS = ("4.3.0", "4.3.1")
+_DELTA_432_PATCH_RE = re.compile(r"\A4\.3\.2\.[0-9]+\Z")
+
+
+@lru_cache(maxsize=1)
 def _loaded_delta_lake_version():
     try:
         context_class_loader = (
@@ -138,31 +145,31 @@ def is_oss_delta_lake_41_or_42():
 
 
 def is_oss_delta_lake_42_or_43():
-    return (not is_databricks_runtime()
-            and _loaded_delta_lake_version() in ("4.2.0", "4.3.0"))
+    return is_oss_delta_lake_42() or is_supported_oss_delta_lake_43()
 
 
-def is_oss_delta_lake_43():
-    return (not is_databricks_runtime()
-            and _loaded_delta_lake_version() == "4.3.0")
+def is_supported_oss_delta_lake_43():
+    if is_databricks_runtime():
+        return False
+    version = _loaded_delta_lake_version()
+    return (version in _SUPPORTED_OSS_DELTA_43_VERSIONS
+            or (isinstance(version, str) and bool(_DELTA_432_PATCH_RE.match(version))))
 
 
 def is_oss_delta_lake_40_to_43():
-    return (not is_databricks_runtime()
-            and _loaded_delta_lake_version() in ("4.0.0", "4.0.1", "4.1.0", "4.2.0", "4.3.0"))
+    return is_oss_delta_lake_40() or is_oss_delta_lake_41_to_43()
 
 
 def is_oss_delta_lake_41_to_43():
-    return (not is_databricks_runtime()
-            and _loaded_delta_lake_version() in ("4.1.0", "4.2.0", "4.3.0"))
+    return is_oss_delta_lake_41_or_42() or is_supported_oss_delta_lake_43()
 
 
 delta_reorg_xfail = pytest.mark.xfail(
     not is_databricks_runtime()
-    and _loaded_delta_lake_version() in ("4.0.1", "4.1.0", "4.2.0", "4.3.0")
-    and not is_spark_local_mode(),
-    reason="Delta Lake REORG in 4.0.1, 4.1.0, 4.2.0 and 4.3.0 calls SparkSession.active on "
-           "executors in distributed mode: "
+    and not is_spark_local_mode()
+    and (_loaded_delta_lake_version() in ("4.0.1", "4.1.0", "4.2.0") or is_supported_oss_delta_lake_43()),
+    reason="Delta Lake REORG in 4.0.1, 4.1.0, 4.2.0 and supported 4.3 releases calls "
+           "SparkSession.active on executors in distributed mode: "
            "https://github.com/delta-io/delta/issues/7776")
 
 
@@ -260,7 +267,22 @@ def _fixup_operation_parameters(opp):
         if _normalize_row_tracking_column_names(properties_json):
             opp["properties"] = json.dumps(properties_json, sort_keys=True)
 
-def assert_delta_history_equal(conf, cpu_table, gpu_table):
+def _normalize_delta_history_row(row):
+    row_dict = row.asDict(recursive=False)
+    operation_metrics = row_dict.get("operationMetrics")
+    if isinstance(operation_metrics, dict):
+        operation_metrics = dict(operation_metrics)
+        _fixup_operation_metrics(operation_metrics)
+        row_dict["operationMetrics"] = operation_metrics
+    operation_parameters = row_dict.get("operationParameters")
+    if isinstance(operation_parameters, dict):
+        operation_parameters = dict(operation_parameters)
+        _fixup_operation_parameters(operation_parameters)
+        row_dict["operationParameters"] = operation_parameters
+    return Row(**row_dict)
+
+
+def assert_delta_history_equal(conf, cpu_table, gpu_table, ignore_metrics=()):
     # Project all columns except for the `timestamp` column, which won't match between CPU and GPU.
     cols = ["version", "userId", "userName", "operation", "operationParameters", "job", "notebook",
             "clusterId", "readVersion", "isolationLevel", "isBlindAppend", "operationMetrics", "userMetadata"]
@@ -268,6 +290,13 @@ def assert_delta_history_equal(conf, cpu_table, gpu_table):
                                    .select(cols).collect(), conf=conf)
     gpu_history = with_cpu_session(lambda spark: spark.sql("DESCRIBE HISTORY {}".format(gpu_table))
                                    .select(cols).collect(), conf=conf)
+    cpu_history = [_normalize_delta_history_row(row) for row in cpu_history]
+    gpu_history = [_normalize_delta_history_row(row) for row in gpu_history]
+    # The normalized rows hold copies of the metrics maps, so dropping entries is local to the check.
+    for row in cpu_history + gpu_history:
+        if row["operationMetrics"]:
+            for metric in ignore_metrics:
+                row["operationMetrics"].pop(metric, None)
     assert_equal(cpu_history, gpu_history)
 
 
@@ -879,3 +908,42 @@ def assert_rapids_gpu_delete_ran(do_test, conf):
         return result
     finally:
         callback.endCapture()
+
+
+_UTC_TIMESTAMP_PARTITION_CONF = "spark.databricks.delta.write.utcTimestampPartitionValues"
+
+
+def create_timestamp_partitioned_table(spark, path):
+    """Creates an empty `(id LONG, ts TIMESTAMP)` Delta table partitioned by `ts`."""
+    spark.sql(f"""
+        CREATE TABLE delta.`{path}` (id LONG, ts TIMESTAMP)
+        USING DELTA
+        TBLPROPERTIES ('delta.enableDeletionVectors' = 'false')
+        PARTITIONED BY (ts)
+    """)
+
+
+def insert_timestamp_partition_row(spark, path, row_id, write_utc_partition_values, ts_literal):
+    """
+    Inserts one row, writing the partition value either as a UTC ISO string
+    (`write_utc_partition_values` true) or as a session-time-zone local string (false), so
+    logically equal timestamps get different raw partition strings in the Delta log.
+    """
+    previous_value = spark.conf.get(_UTC_TIMESTAMP_PARTITION_CONF, None)
+    try:
+        spark.conf.set(_UTC_TIMESTAMP_PARTITION_CONF, str(write_utc_partition_values).lower())
+        spark.sql(f"INSERT INTO delta.`{path}` VALUES ({row_id}, '{ts_literal}')")
+    finally:
+        if previous_value is None:
+            spark.conf.unset(_UTC_TIMESTAMP_PARTITION_CONF)
+        else:
+            spark.conf.set(_UTC_TIMESTAMP_PARTITION_CONF, previous_value)
+
+
+def get_raw_timestamp_partition_values(spark, path):
+    """
+    Returns the distinct raw `ts` partition strings of every AddFile in the whole Delta log
+    history, including files that were later removed.
+    """
+    return {r[0] for r in spark.read.json(path + "/_delta_log/*.json")
+            .where("add IS NOT NULL").selectExpr("add.partitionValues.ts").collect()}
