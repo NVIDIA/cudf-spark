@@ -196,6 +196,7 @@ class CudfNthLikeAggregate(opName: String, override val dataType: DataType, offs
 }
 
 object CudfNthLikeAggregate {
+  private[aggregate] final val IGNORE_NULLS_SUFFIX = " ignore nulls"
   def newFirstExcludeNulls(dataType: DataType): CudfAggregate =
     new CudfNthLikeAggregate("CudfFirst", dataType, 0, NullPolicy.EXCLUDE)
 
@@ -1055,9 +1056,19 @@ abstract class GpuSum(
     }
   }
 
+  override def windowOutput(result: ColumnVector, isRunningBatched: Boolean): ColumnVector = {
+    // A batch-local prefix may exceed the result bounds even when the full prefix is valid.
+    // The running fixer must add the previous batch's sum before checking bounds or casting.
+    if (isRunningBatched) {
+      result.incRefCount()
+    } else {
+      windowOutput(result)
+    }
+  }
+
   // RUNNING WINDOW
   override def newFixer(): BatchedRunningWindowFixer =
-    new SumBinaryFixer(resultType, failOnErrorOverride)
+    new SumBinaryFixer(resultType, failOnErrorOverride, internalSumForWindowDataType)
 
   override def groupByScanInputProjection(isRunningBatched: Boolean): Seq[Expression] =
     windowInputProjection
@@ -1072,13 +1083,8 @@ abstract class GpuSum(
   override def scanAggregation(isRunningBatched: Boolean): Seq[AggAndReplace[ScanAggregation]] =
     Seq(AggAndReplace(ScanAggregation.sum(), Some(ReplacePolicy.PRECEDING)))
 
-  override def scanCombine(isRunningBatched: Boolean, cols: Seq[ColumnVector]): ColumnVector = {
-    if (internalSumForWindowDataType != resultType) {
-      GpuCast.doCast(cols.head, internalSumForWindowDataType, resultType, castOptions)
-    } else {
-      cols.head.incRefCount()
-    }
-  }
+  override def scanCombine(isRunningBatched: Boolean, cols: Seq[ColumnVector]): ColumnVector =
+    windowOutput(cols.head, isRunningBatched)
 }
 
 /** Sum aggregation for non-decimal types */
@@ -1226,17 +1232,6 @@ abstract class GpuDecimalSum(
   override def windowOutput(result: ColumnVector): ColumnVector = {
     // Check for overflow
     GpuCast.checkNFixDecimalBounds(result, dt, failOnErrorOverride)
-  }
-
-  override def scanCombine(isRunningBatched: Boolean, cols: Seq[ColumnVector]): ColumnVector = {
-    // We do bounds checks if we are not going to use the running fixer and it is decimal
-    // The fixer will do the bounds checks for us on the actual final values.
-    if (!isRunningBatched) {
-      // Check for overflow
-      GpuCast.checkNFixDecimalBounds(cols.head, dt, failOnErrorOverride)
-    } else {
-      super.scanCombine(isRunningBatched, cols)
-    }
   }
 }
 
@@ -1777,7 +1772,8 @@ case class GpuFirst(child: Expression, ignoreNulls: Boolean)
   override def children: Seq[Expression] = child :: Nil
   override def nullable: Boolean = true
   override def dataType: DataType = child.dataType
-  override def toString: String = s"gpufirst($child)${if (ignoreNulls) " ignore nulls"}"
+  override def toString: String =
+    s"gpufirst($child)${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
 
   override def checkInputDataTypes(): TypeCheckResult = {
     val defaultCheck = super.checkInputDataTypes()
@@ -1834,7 +1830,8 @@ case class GpuLast(child: Expression, ignoreNulls: Boolean)
   override def children: Seq[Expression] = child :: Nil
   override def nullable: Boolean = true
   override def dataType: DataType = child.dataType
-  override def toString: String = s"gpulast($child)${if (ignoreNulls) " ignore nulls"}"
+  override def toString: String =
+    s"gpulast($child)${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
 
   override def checkInputDataTypes(): TypeCheckResult = {
     val defaultCheck = super.checkInputDataTypes()
@@ -1870,7 +1867,7 @@ case class GpuNthValue(child: Expression, offset: Expression, ignoreNulls: Boole
   override def nullable: Boolean = true
   override def dataType: DataType = child.dataType
   override def toString: String = s"gpu_nth_value($child, $offset)" +
-      s"${if (ignoreNulls) " ignore nulls"}"
+      s"${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
 
   override def checkInputDataTypes(): TypeCheckResult = {
     val defaultCheck = super.checkInputDataTypes()

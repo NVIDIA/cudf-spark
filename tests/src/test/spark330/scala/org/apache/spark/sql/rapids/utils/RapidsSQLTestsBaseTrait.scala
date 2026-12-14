@@ -172,10 +172,19 @@ object RapidsSQLTestsBaseTrait extends Logging {
       .set("spark.sql.warehouse.dir", warehouse)
       .set("spark.sql.cache.serializer", "com.nvidia.spark.ParquetCachedBatchSerializer")
       .set("spark.rapids.sql.explain", "ALL")
-      // uncomment below config to run `strict mode`, where fallback to CPU is treated as fail
-      // .set("spark.rapids.sql.test.enabled", "true")
-      // .set("spark.rapids.sql.test.allowedNonGpu",
-      // "SerializeFromObjectExec,DeserializeToObjectExec,ExternalRDDScanExec")
+      // Apply the target registry's validation policy to inherited tests and direct actions.
+      .set("spark.rapids.sql.test.enabled",
+        BackendTestSettings.instance.strictGpuValidation.toString)
+      .set("spark.rapids.sql.test.allowedNonGpu", Seq(
+        // Dataset input/output serialization is a CPU boundary.
+        "SerializeFromObjectExec", "DeserializeToObjectExec", "ExternalRDDScanExec",
+        // Catalog/session commands run on the driver. Queries they start are checked separately.
+        "AlterTableExec", "CreateNamespaceExec", "DropNamespaceExec",
+        "CreateVariableExec", "SetVariableExec", "DropVariableExec",
+        "SetCatalogAndNamespaceExec", "ShowCreateTableExec", "ShowTablePropertiesExec",
+        "CacheTableAsSelectExec", "UncacheTableExec",
+        // AQE may replace the result with an empty relation after GPU stages have run.
+        "EmptyRelationExec").mkString(","))
       .set("spark.rapids.sql.csv.read.decimal.enabled", "true")
       .set("spark.rapids.sql.format.avro.enabled", "true")
       .set("spark.rapids.sql.format.avro.read.enabled", "true")
@@ -197,7 +206,6 @@ object RapidsSQLTestsBaseTrait extends Logging {
       .set("spark.rapids.sql.exec.CollectLimitExec", "true")
       .set("spark.rapids.sql.exec.FlatMapCoGroupsInPandasExec", "true")
       .set("spark.rapids.sql.exec.WindowInPandasExec", "true")
-      .set("spark.rapids.sql.hasExtendedYearValues", "false")
       .setAppName("rapids spark plugin running Vanilla Spark UT")
 
     Seq("allocFraction", "maxAllocFraction", "minAllocFraction").foreach { key =>
