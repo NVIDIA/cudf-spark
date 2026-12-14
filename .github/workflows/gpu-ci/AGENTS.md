@@ -61,7 +61,7 @@
   [releases.json](../../actions/spark-archive-cache/releases.json) together (`3.4.0` is already
   pre-warmed), and compare parameterized case IDs per Spark shim and phase against premerge logs,
   including `[reduced-it]`; equal totals can hide different cases.
-- **Java/Scala package & test-class renames (e.g. `#17434`):** Ordinary `*Suite.scala` targeting in
+- **Java/Scala package & test-class renames:** Ordinary `*Suite.scala` targeting in
   [ut_impact.py](ut_impact.py) derives package names dynamically from file paths, so package-only
   renames work automatically for leaf suites. However, if a rename changes `RapidsTestSettings` or
   `org.apache.spark.sql.rapids.suites`, update [ut_impact.py](ut_impact.py) and

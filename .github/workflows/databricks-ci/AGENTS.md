@@ -57,7 +57,7 @@
 - [CPU CI](../cpu-ci.sh) runs these helper tests for changes matching `helper_tests`
   in [paths.json](paths.json). Cover selection, failed-only retries and cleanup
   without allocating clusters.
-- **Java/Scala package & artifact renames (e.g. `#17434`):** When renaming plugin packages,
+- **Java/Scala package & artifact renames:** When renaming plugin packages,
   Spark entry-point classes, or shaded JAR artifact names, audit and update
   [test.sh](../../../jenkins/databricks/test.sh) (`RapidsShuffleManager`),
   [common_vars.sh](../../../jenkins/databricks/common_vars.sh) (`PCBS_CONF`),
