@@ -33,10 +33,6 @@ import com.nvidia.spark.rapids.shims.ShimSparkPlan
 
 /**
  * A leaf plan node the analyzer/wrapper machinery only reads `output`/`nodeName` from.
- * TOP-LEVEL so Spark's `makeCopy` (the canonicalization/rebuild path) can reflectively
- * construct it: a nested case class carries an `$outer` constructor parameter that
- * `makeCopy`'s argument list cannot supply (the failure mode the wrapper-survival test
- * guards against).
  */
 private case class StubPlan(override val nodeName: String,
     override val output: Seq[Attribute]) extends ShimSparkPlan {
@@ -68,9 +64,11 @@ private class ChainBHJ(
 
 /**
  * Non-GPU unit tests for the plan-preserving boundary wrapper's Design C contract: the
- * plan-tree shape (stock children intact), the adapter allowlist, the LORE fallback gate,
- * and the live re-validation seam. GPU parity and OOM-retry round trips run under the full
- * remote suite (S3) per the campaign's gating plan.
+ * plan-tree shape (stock children intact), the adapter allowlist, and the live re-validation
+ * seam. The EXECUTION path (internalDoExecuteColumnar through the compiled pipeline, pure
+ * left-outer identity chains, 0-row spine batches, OOM retry, and the C-R3 metric
+ * contract) is covered by [[OperatorChainExecGpuSuite]], which runs real GPU queries under
+ * the plugin session — the JNI seam needs a CUDA context, so those tests cannot run here.
  */
 class OperatorChainExecSuite extends AnyFunSuite {
 
@@ -111,10 +109,12 @@ class OperatorChainExecSuite extends AnyFunSuite {
         leftKeys = Seq(factStream.output.head),
         rightKeys = Seq(factBuild.output.head))
 
+    // Each dim probes a DISTINCT spine column (dim i probes output column i mod 3): the
+    // wrong-column WIP-1 regression class shows up as a key binding flip.
     val dimJoins: Seq[GpuBroadcastHashJoinExec] = dimBuilds.indices.foldLeft(Seq(factJoin)) {
       (lower, i) =>
         lower :+ bhj(LeftOuter, lower.last, dimBuilds(i),
-          leftKeys = Seq(factStream.output.head),
+          leftKeys = Seq(factStream.output(i % 3)),
           rightKeys = Seq(dimBuilds(i).output.head))
     }
     val top: GpuBroadcastHashJoinExec = dimJoins.last
@@ -224,25 +224,31 @@ class OperatorChainExecSuite extends AnyFunSuite {
       "the registry must not claim arbitrary plan nodes")
   }
 
-  test("LORE dump tags mark the interior node the wrapper must bypass") {
+  test("LORE-tagged interior node forces the wrapper's stock fallback") {
     val parts = new ChainParts(1)
     val shape = OperatorChainRule.analyze(parts.top).right.get
     val wrapper = OperatorChainRule.rewrite(shape)
     // Tag an interior node the way GpuLore.tagForLore does: the dump-path tag rides the node
-    // whose data should be dumped. The wrapper's live gate reads these tag values over the
-    // child tree, so assert the tag round-trips through the TreeNodeTag machinery it reads.
+    // whose data should be dumped.
     parts.factJoin.setTagValue(com.nvidia.spark.rapids.lore.GpuLore.LORE_DUMP_PATH_TAG,
       "loreId-1")
     assert(parts.factJoin.getTagValue(
       com.nvidia.spark.rapids.lore.GpuLore.LORE_DUMP_PATH_TAG).isDefined,
       "the interior node carries the LORE dump tag")
-    assert(shape.links.nonEmpty)
-    assert(wrapper.child eq parts.top)
-    // The wrapper's live gate refuses to compile a chain whose INTERIOR node carries a dump
-    // tag (the dump must see the real joins), so the re-analysis reports it.
-    val interiorTagged = parts.factJoin.getTagValue(
-      com.nvidia.spark.rapids.lore.GpuLore.LORE_DUMP_PATH_TAG)
-    assert(interiorTagged.isDefined,
-      "the tagged node the wrapper must bypass stays tagged after rewrite")
+    // The wrapper's LIVE gate (provable on the bare JVM — the gate decision precedes any
+    // GPU work): with a dump tag on an interior node, executing the wrapper must NOT
+    // compile a chain — the dump must see the real joins. The tagged call therefore takes
+    // child.executeColumnar(), whose failure mode differs from the chain path's; a NPE from
+    // SparkPlan.session() on the never-initialized stub proves the stock child path ran
+    // (the chain path would instead fail building chain state, not touching the session).
+    val thrown = intercept[Throwable] {
+      wrapper.internalDoExecuteColumnar().collect()
+    }
+    // Walk to the root cause.
+    var root = thrown
+    while (root.getCause != null) root = root.getCause
+    assert(root.isInstanceOf[NullPointerException],
+      s"the tagged wrapper must fall back to the stock child path (session-less stub " +
+        s"NPE), not build a chain pipeline; got ${root.getClass.getName}")
   }
 }
