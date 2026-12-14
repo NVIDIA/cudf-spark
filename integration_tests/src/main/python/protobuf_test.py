@@ -1557,8 +1557,9 @@ def test_from_protobuf_null_check_and_size_validate_malformed_rows(
     malformed_hidden_opt_row = (_encode_varint_field(1, 4) +
                                 _encode_length_delimited_field(2, truncated_hidden_opt_item))
     malformed_wire_row = bytes([0x08, 0x80])
-    rows = [(0, valid_row), (1, empty_row), (2, malformed_req_row),
-            (3, malformed_hidden_opt_row), (4, malformed_wire_row), (5, None)]
+    # Malformed items at flattened indices 2 and 5 must invalidate parent rows 1 and 3.
+    rows = [(0, valid_row), (1, malformed_req_row), (2, valid_row),
+            (3, malformed_hidden_opt_row), (4, malformed_wire_row), (5, empty_row), (6, None)]
 
     def run_root_null(spark):
         df = _one_partition_df(spark, rows)

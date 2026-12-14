@@ -87,7 +87,7 @@ object FieldReads {
       All
     } else {
       val initialSource: SourceLookup = expr => if (isDecode(expr)) Some(Seq.empty) else None
-      trace(plans.toList, initialSource, Map.empty, Unread, matched = false)
+      trace(plans.toList, initialSource, Map.empty, Unread)
     }
 
   @tailrec
@@ -95,18 +95,16 @@ object FieldReads {
       plans: List[SparkPlan],
       sourcePath: SourceLookup,
       carriedIn: Map[ExprId, Seq[String]],
-      reads: FieldReads,
-      matched: Boolean): FieldReads = plans match {
+      reads: FieldReads): FieldReads = plans match {
     // Carried values reach the query output, so each carried subtree is read as a whole.
     case Nil => readAllCarried(carriedIn, reads)
     case plan :: rest =>
       stepPlan(plan, sourcePath, carriedIn, reads) match {
         case None =>
-          if (matched) readAllCarried(carriedIn, reads) else All
+          if (carriedIn.isEmpty) All else readAllCarried(carriedIn, reads)
         case Some((nextReads, hit, nextCarried)) =>
-          val found = matched || hit || nextCarried.nonEmpty
-          if (!found) {
-            // Never hide fields when the decode expression was not found in its own plan.
+          // Only the plan evaluating the decode starts without carried attributes.
+          if (carriedIn.isEmpty && !hit) {
             All
           } else if (nextReads == All || nextCarried.isEmpty) {
             nextReads
@@ -115,7 +113,7 @@ object FieldReads {
               case attr: Attribute => nextCarried.get(attr.exprId)
               case _ => None
             }
-            trace(rest, nextSource, nextCarried, nextReads, matched = true)
+            trace(rest, nextSource, nextCarried, nextReads)
           }
       }
   }
