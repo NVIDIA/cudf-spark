@@ -1457,21 +1457,12 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
     // Two full 7-partition batches so both merger pool threads write concurrently.
     // Hold the producer at iterator exhaustion until onAbort() cancellation and draining
     // have been observed, so write()'s own cleanupBatch cannot mask missing onAbort() cancels.
-    val rawRecords = createTestRecords((0 until 14).map(_ % 7).iterator)
-    val records = new Iterator[Product2[Int, ColumnarBatch]] {
-      override def hasNext: Boolean = {
-        if (rawRecords.hasNext) {
-          true
-        } else {
-          producerAtEnd.countDown()
-          if (!releaseProducer.await(15, TimeUnit.SECONDS)) {
-            throw new AssertionError("Timed out waiting to release producer")
-          }
-          false
-        }
+    val records = createTestRecords((0 until 14).map(_ % 7).iterator) ++ {
+      producerAtEnd.countDown()
+      if (!releaseProducer.await(15, TimeUnit.SECONDS)) {
+        throw new AssertionError("Timed out waiting to release producer")
       }
-
-      override def next(): Product2[Int, ColumnarBatch] = rawRecords.next()
+      Iterator.empty
     }
     val writeError = new AtomicReference[Throwable](null)
     val writeFatal = new AtomicReference[Throwable](null)
@@ -2030,12 +2021,8 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
   }
 
   test("stop(false) before handle extraction throws IOException instead of missing handle error") {
-    val nextWriterNumber = new AtomicInteger(0)
-    val reachedExtract = new CountDownLatch(1)
-    val releaseExtract = new CountDownLatch(1)
     val abortCount = new AtomicInteger(0)
-    val writeError = new AtomicReference[Throwable](null)
-    val writeFatal = new AtomicReference[Throwable](null)
+    lazy val writer: RapidsShuffleThreadedWriter[Int, ColumnarBatch] = createWriter()
 
     shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
       conf, blockManager, blockResolver) {
@@ -2043,14 +2030,13 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
           shuffleId: Int,
           mapTaskId: Long,
           numPartitions: Int): ShuffleMapOutputWriter = {
-        val writerNumber = nextWriterNumber.getAndIncrement()
         new RapidsLocalDiskShuffleMapOutputWriter(
           shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
           override def finishWritePhase(): Unit = {
-            if (writerNumber == 0) {
-              reachedExtract.countDown()
-              assert(releaseExtract.await(5, TimeUnit.SECONDS))
-            }
+            assert(getPartialFileHandle().isDefined)
+            submitWriterTask {
+              assert(writer.stop(false).isEmpty)
+            }.get(5, TimeUnit.SECONDS)
             super.finishWritePhase()
           }
 
@@ -2062,35 +2048,14 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       }
     }
 
-    val writer = createWriter()
-    val writeThread = new Thread(() => {
-      try {
+    val err = try {
+      intercept[IOException] {
         writer.write(createTestRecords(Iterator(5, 0)))
-      } catch {
-        case NonFatal(e) => writeError.set(e)
-        case t: Throwable =>
-          writeFatal.set(t)
-          throw t
       }
-    }, "handle-extract-abort-writer")
-    writeThread.setDaemon(true)
-
-    try {
-      writeThread.start()
-      assert(reachedExtract.await(5, TimeUnit.SECONDS),
-        "writer did not reach finishWritePhase for batch 0")
-      assert(writer.stop(false).isEmpty)
     } finally {
-      releaseExtract.countDown()
-      cleanupThreadedWriter(writer, writeThread)
+      writer.stop(false)
     }
-
-    assert(!writeThread.isAlive, "write thread did not exit")
-    assert(writeFatal.get() == null, s"unexpected fatal error: ${writeFatal.get()}")
-    assert(writeError.get().isInstanceOf[IOException],
-      s"expected IOException when stop(false) aborted before handle extraction, " +
-        s"got ${writeError.get()}")
-    assert(writeError.get().getMessage.contains("Shuffle write aborted"))
+    assert(err.getMessage.contains("Shuffle write aborted"))
     assert(abortCount.get() == 2,
       s"expected both batch writers to be aborted, got ${abortCount.get()}")
     assert(writer.getBytesInFlight == 0L)
