@@ -333,7 +333,7 @@ _scalar_producers = [
     'SELECT /*+ BROADCAST(b) */ max(x.id) '
     'FROM range(7) x JOIN range(7) b ON x.id <= b.id',
     'SELECT max(x.id) FROM range(7) x '
-    'WHERE x.id NOT IN (SELECT id FROM range(9,11))',
+    'WHERE x.id NOT IN (SELECT IF(id % 13 = 0, CAST(NULL AS BIGINT), id) FROM range(9,11))',
     'SELECT /*+ BROADCAST(b) */ max(x.id) '
     'FROM range(7) x JOIN range(7) b ON x.id = b.id',
     'SELECT max(id) FROM range(0)',
@@ -349,6 +349,7 @@ _scalar_producers = [
                          ids=['simple', 'nested', 'bnlj', 'naaj', 'bhj', 'empty', 'null'])
 def test_executor_broadcast_scalar_subquery(aqe, location, scalar):
     _require_ucx()
+    null_scalar = scalar in _scalar_producers[-2:]  # The empty and all-NULL producers.
 
     def query(spark):
         # The CPU broadcast worker can wait on an inner broadcast with a one-thread pool;
@@ -369,14 +370,23 @@ def test_executor_broadcast_scalar_subquery(aqe, location, scalar):
             FROM ({left}) a JOIN ({right}) b ON a.k = {key}""")
 
     def check_native(cpu_plan, gpu_plan):
-        if aqe == 'true' and ('range(0)' in scalar or 'NULL' in scalar) and \
-                _is_empty_adaptive_result(gpu_plan):
+        if aqe == 'true' and null_scalar and _is_empty_adaptive_result(gpu_plan):
             return  # AQE eliminated the empty join; result equality is still checked.
         join = _native_join(gpu_plan)
         assert_metric_unset_or_zero(join.fallbackBroadcast(), 'collectTime')
         assert_metric_unset_or_zero(join.fallbackBroadcast(), 'driverlessStageFallbacks')
-        if 'range(0)' not in scalar and 'NULL' not in scalar:
+        if not null_scalar:
             assert plan_metric(join, 'executorBuilds') > 0
+        producers = [node for node in _subquery_plan_nodes(gpu_plan) if node.id() != join.id()]
+        if 'x.id <= b.id' in scalar:
+            assert any(node.getClass().getSimpleName() == 'GpuBroadcastNestedLoopJoinExec'
+                       for node in producers), gpu_plan.toString()
+        elif 'NOT IN' in scalar:
+            assert any(node.getClass().getSimpleName() == 'GpuBroadcastHashJoinExec' and
+                       node.isNullAwareAntiJoin() for node in producers), gpu_plan.toString()
+        elif 'x.id = b.id' in scalar:
+            assert any(node.getClass().getSimpleName() == 'GpuDriverlessBroadcastHashJoinExec'
+                       for node in producers), gpu_plan.toString()
 
     # For bounded-pool coverage, start Spark with broadcastExchange.maxThreadThreshold=1.
     # Nested scalars must retain Spark's normal subquery pool. A one-thread subquery
