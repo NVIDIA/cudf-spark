@@ -465,12 +465,66 @@ trait GpuDecimalMultiplyBase extends GpuExpression {
 
   override def sql: String = s"(${left.sql} * ${right.sql})"
 
+  private[this] val nativeExpressionsEnabled: Boolean =
+    RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(SQLConf.get)
   private[this] lazy val lhsType: DecimalType = DecimalUtil.asDecimalType(left.dataType)
   private[this] lazy val rhsType: DecimalType = DecimalUtil.asDecimalType(right.dataType)
+  private[this] lazy val canUseNativeMultiply: Boolean =
+    (lhsType.scale.toLong + rhsType.scale.toLong - dataType.scale.toLong) <=
+      DType.DECIMAL128_MAX_PRECISION
   private[this] lazy val (intermediateLhsType, intermediateRhsType) =
     DecimalMultiplyChecks.intermediateLhsRhsTypes(lhsType, rhsType, dataType)
   private[this] lazy val intermediateResultType =
     DecimalMultiplyChecks.intermediateResultType(lhsType, rhsType, dataType)
+
+  private def widenToDecimal128(cv: ColumnVector): ColumnVector = {
+    if (cv.getType.getTypeId == DType.DTypeEnum.DECIMAL128) {
+      cv.incRefCount()
+    } else {
+      cv.castTo(DType.create(DType.DTypeEnum.DECIMAL128, cv.getType.getScale))
+    }
+  }
+
+  private def nativeMultiply(batch: ColumnarBatch): GpuColumnVector = {
+    val castLhs = withResource(left.columnarEval(batch)) { lhs =>
+      widenToDecimal128(lhs.getBase)
+    }
+    val retTab = withResource(castLhs) { castLhs =>
+      val castRhs = withResource(right.columnarEval(batch)) { rhs =>
+        widenToDecimal128(rhs.getBase)
+      }
+      withResource(castRhs) { castRhs =>
+        DecimalMultiply128(castLhs, castRhs, -dataType.scale)
+      }
+    }
+    val retCol = withResource(retTab) { retTab =>
+      val product128 = retTab.getColumn(1)
+      if (failOnError) {
+        withResource(retTab.getColumn(0).any()) { anyOverflow =>
+          if (anyOverflow.isValid && anyOverflow.getBoolean) {
+            throw new ArithmeticException(GpuCast.INVALID_INPUT_MESSAGE)
+          }
+        }
+        product128.incRefCount()
+      } else {
+        withResource(Scalar.fromNull(product128.getType)) { nullVal =>
+          retTab.getColumn(0).ifElse(nullVal, product128)
+        }
+      }
+    }
+    val finalCol = if (dataType.precision < DType.DECIMAL128_MAX_PRECISION) {
+      withResource(retCol) { retCol =>
+        GpuCast.doCast(
+          retCol,
+          DecimalType(DType.DECIMAL128_MAX_PRECISION, dataType.scale),
+          dataType,
+          CastOptions.getArithmeticCastOptions(failOnError))
+      }
+    } else {
+      retCol
+    }
+    GpuColumnVector.from(finalCol, dataType)
+  }
 
   def regularMultiply(batch: ColumnarBatch): GpuColumnVector = {
     val castLhs = withResource(left.columnarEval(batch)) { lhs =>
@@ -527,7 +581,9 @@ trait GpuDecimalMultiplyBase extends GpuExpression {
   }
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-    if (useLongMultiply) {
+    if (nativeExpressionsEnabled && canUseNativeMultiply) {
+      nativeMultiply(batch)
+    } else if (useLongMultiply) {
       longMultiply(batch)
     } else {
       regularMultiply(batch)
@@ -754,12 +810,17 @@ case class GpuMultiply(
   override def binaryOp: BinaryOp = BinaryOp.MUL
   override def astOperator: Option[BinaryOperator] = Some(ast.BinaryOperator.MUL)
 
+  private[this] val nativeExpressionsEnabled: Boolean =
+    RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(SQLConf.get)
+
   // AST cannot raise the ANSI overflow error.
   override def selfConvertsToAst: Boolean = super.selfConvertsToAst &&
-    !(failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType))
+    !(failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) &&
+    !nativeExpressionsEnabled
 
   override protected def astJitCompatible: Boolean =
-    !failOnError && dataType.isInstanceOf[IntegralType]
+    !failOnError && dataType.isInstanceOf[IntegralType] &&
+      !nativeExpressionsEnabled
 
   private def multiplyOverflowError(msg: String): ArithmeticException = {
     RapidsErrorUtils.arithmeticOverflowError(msg, origin)

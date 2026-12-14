@@ -26,6 +26,7 @@ import com.nvidia.spark.rapids.jni.{Arithmetic, CastStrings, ExceptionWithRowInd
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, ImplicitCastInputTypes}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.shims.{OriginContextShim, RapidsErrorUtils}
 import org.apache.spark.sql.types._
 
@@ -645,6 +646,9 @@ abstract class GpuRoundBase(
     val ansiEnabled: Boolean)
   extends GpuBinaryExpressionArgsAnyScalar with Serializable with ImplicitCastInputTypes {
 
+  private[this] val nativeExpressionsEnabled: Boolean =
+    RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(SQLConf.get)
+
   override def left: Expression = child
   override def right: Expression = scale
 
@@ -659,41 +663,149 @@ abstract class GpuRoundBase(
     val lhsValue = value.getBase
     val scaleVal = scale.getValue.asInstanceOf[Int]
 
+    if (nativeExpressionsEnabled) {
+      doNativeColumnar(lhsValue, scaleVal)
+    } else {
+      child.dataType match {
+        case DecimalType.Fixed(_, s) =>
+          // Only needs to perform round when required scale < input scale
+          val rounded = if (scaleVal < s) {
+            Arithmetic.round(lhsValue, scaleVal, roundMode)
+          } else {
+            lhsValue.incRefCount()
+          }
+          withResource(rounded) { _ =>
+            // Fit the output datatype
+            rounded.castTo(
+              DecimalUtil.createCudfDecimal(dataType.asInstanceOf[DecimalType]))
+          }
+        case ByteType =>
+          fixUpOverflowInts(() => Scalar.fromByte(0.toByte), scaleVal, lhsValue)
+        case ShortType =>
+          fixUpOverflowInts(() => Scalar.fromShort(0.toShort), scaleVal, lhsValue)
+        case IntegerType =>
+          fixUpOverflowInts(() => Scalar.fromInt(0), scaleVal, lhsValue)
+        case LongType =>
+          fixUpOverflowInts(() => Scalar.fromLong(0L), scaleVal, lhsValue)
+        case FloatType =>
+          fpZeroReplacement(
+            () => Scalar.fromFloat(0.0f),
+            () => Scalar.fromFloat(Float.PositiveInfinity),
+            () => Scalar.fromFloat(Float.NegativeInfinity),
+            scaleVal, lhsValue)
+        case DoubleType =>
+          fpZeroReplacement(
+            () => Scalar.fromDouble(0.0),
+            () => Scalar.fromDouble(Double.PositiveInfinity),
+            () => Scalar.fromDouble(Double.NegativeInfinity),
+            scaleVal, lhsValue)
+        case _ =>
+          throw new IllegalArgumentException(s"Round operator doesn't support $dataType")
+      }
+    }
+  }
+
+  private def doNativeColumnar(lhsValue: ColumnVector, scaleVal: Int): ColumnVector = {
     child.dataType match {
       case DecimalType.Fixed(_, s) =>
-        // Only needs to perform round when required scale < input scale
+        val targetType = DecimalUtil.createCudfDecimal(dataType.asInstanceOf[DecimalType])
         val rounded = if (scaleVal < s) {
-          Arithmetic.round(lhsValue, scaleVal, roundMode)
+          Arithmetic.round(lhsValue, scaleVal, roundMode, ansiEnabled)
         } else {
           lhsValue.incRefCount()
         }
-        withResource(rounded) { _ =>
-          // Fit the output datatype
-          rounded.castTo(
-            DecimalUtil.createCudfDecimal(dataType.asInstanceOf[DecimalType]))
+        withResource(rounded) { r =>
+          if (r.getType.equals(targetType)) {
+            r.incRefCount()
+          } else {
+            r.castTo(targetType)
+          }
         }
       case ByteType =>
-        fixUpOverflowInts(() => Scalar.fromByte(0.toByte), scaleVal, lhsValue)
+        nativeIntegralRound(() => Scalar.fromByte(0.toByte), scaleVal, lhsValue)
       case ShortType =>
-        fixUpOverflowInts(() => Scalar.fromShort(0.toShort), scaleVal, lhsValue)
+        nativeIntegralRound(() => Scalar.fromShort(0.toShort), scaleVal, lhsValue)
       case IntegerType =>
-        fixUpOverflowInts(() => Scalar.fromInt(0), scaleVal, lhsValue)
+        nativeIntegralRound(() => Scalar.fromInt(0), scaleVal, lhsValue)
       case LongType =>
-        fixUpOverflowInts(() => Scalar.fromLong(0L), scaleVal, lhsValue)
+        nativeIntegralRound(() => Scalar.fromLong(0L), scaleVal, lhsValue)
       case FloatType =>
-        fpZeroReplacement(
+        nativeFpRound(
           () => Scalar.fromFloat(0.0f),
           () => Scalar.fromFloat(Float.PositiveInfinity),
           () => Scalar.fromFloat(Float.NegativeInfinity),
           scaleVal, lhsValue)
       case DoubleType =>
-        fpZeroReplacement(
+        nativeFpRound(
           () => Scalar.fromDouble(0.0),
           () => Scalar.fromDouble(Double.PositiveInfinity),
           () => Scalar.fromDouble(Double.NegativeInfinity),
           scaleVal, lhsValue)
       case _ =>
         throw new IllegalArgumentException(s"Round operator doesn't support $dataType")
+    }
+  }
+
+  private def zeroWithInputValidity(zeroFn: () => Scalar, lhs: ColumnVector): ColumnVector = {
+    withResource(zeroFn()) { s =>
+      withResource(ColumnVector.fromScalar(s, lhs.getRowCount.toInt)) { zero =>
+        // set null mask if necessary
+        if (lhs.hasNulls) {
+          zero.mergeAndSetValidity(BinaryOp.BITWISE_AND, lhs)
+        } else {
+          zero.incRefCount()
+        }
+      }
+    }
+  }
+
+  private def roundWithAnsiCheck(lhs: ColumnVector, scale: Int): ColumnVector = {
+    try {
+      Arithmetic.round(lhs, scale, roundMode, ansiEnabled)
+    } catch {
+      // ANSI mode throws ExceptionWithRowIndex if overflow would occur
+      case rowException: ExceptionWithRowIndex =>
+        val errorRowIndex = rowException.getRowIndex
+        val inputValue = ColumnViewUtils.getElementStringFromColumnView(lhs, errorRowIndex)
+        throw new ArithmeticException(
+          s"Rounding $inputValue to scale $scale with mode $roundMode caused " +
+            s"overflow in ANSI mode")
+    }
+  }
+
+  private def nativeIntegralRound(
+      zeroFn: () => Scalar,
+      scale: Int,
+      lhs: ColumnVector): ColumnVector = {
+    val isInt64MaxDigit = -scale == 19 && lhs.getType == DType.INT64
+    if (isInt64MaxDigit && !ansiEnabled) {
+      fixUpInt64OnBounds(lhs)
+    } else if (-scale >= lhs.getType.getPrecisionForInt && !(isInt64MaxDigit && ansiEnabled)) {
+      zeroWithInputValidity(zeroFn, lhs)
+    } else {
+      roundWithAnsiCheck(lhs, scale)
+    }
+  }
+
+  private def nativeFpRound(
+      zeroFn: () => Scalar,
+      infFn: () => Scalar,
+      negInfFn: () => Scalar,
+      scale: Int,
+      lhs: ColumnVector): ColumnVector = {
+    val maxDigits = if (dataType == FloatType) 39 else 309
+    if (-scale >= maxDigits) {
+      replaceFiniteWithZero(zeroFn, infFn, negInfFn, lhs)
+    } else if (scale >= maxDigits) {
+      withResource(zeroFn()) { zero =>
+        lhs.add(zero)
+      }
+    } else {
+      withResource(Arithmetic.round(lhs, scale, roundMode, ansiEnabled)) { rounded =>
+        withResource(zeroFn()) { zero =>
+          rounded.add(zero)
+        }
+      }
     }
   }
 
@@ -716,28 +828,9 @@ abstract class GpuRoundBase(
     if (-scale == 19 && lhs.getType == DType.INT64) {
       fixUpInt64OnBounds(lhs)
     } else if (-scale >= lhs.getType.getPrecisionForInt) {
-      withResource(zeroFn()) { s =>
-        withResource(ColumnVector.fromScalar(s, lhs.getRowCount.toInt)) { zero =>
-          // set null mask if necessary
-          if (lhs.hasNulls) {
-            zero.mergeAndSetValidity(BinaryOp.BITWISE_AND, lhs)
-          } else {
-            zero.incRefCount()
-          }
-        }
-      }
+      zeroWithInputValidity(zeroFn, lhs)
     } else {
-      try {
-        Arithmetic.round(lhs, scale, roundMode, ansiEnabled)
-      } catch {
-        // ANSI mode throws ExceptionWithRowIndex if overflow would occur
-        case rowException: ExceptionWithRowIndex =>
-          val errorRowIndex = rowException.getRowIndex
-          val inputValue = ColumnViewUtils.getElementStringFromColumnView(lhs, errorRowIndex)
-          throw new ArithmeticException(
-            s"Rounding $inputValue to scale $scale with mode $roundMode caused " +
-              s"overflow in ANSI mode")
-      }
+      roundWithAnsiCheck(lhs, scale)
     }
   }
 
@@ -799,6 +892,33 @@ abstract class GpuRoundBase(
     }
   }
 
+  private def replaceFiniteWithZero(
+      zeroFn: () => Scalar,
+      infFn: () => Scalar,
+      negInfFn: () => Scalar,
+      lhs: ColumnVector): ColumnVector = {
+    // replaces common values (!Null AND !Nan AND !Inf And !-Inf) with zero, while keeps
+    // all the special values unchanged
+    withResource(Seq(zeroFn(), infFn(), negInfFn())) { case Seq(zero, inf, negInf) =>
+      // builds joined predicate: !Null AND !Nan AND !Inf And !-Inf
+      val joinedPredicate = {
+        val conditions = Seq(() => lhs.isNotNan,
+                             () => lhs.notEqualTo(inf),
+                             () => lhs.notEqualTo(negInf))
+        conditions.foldLeft(lhs.isNotNull) { case (buffer, builder) =>
+          withResource(buffer) { _ =>
+            withResource(builder()) { predicate =>
+              buffer.and(predicate)
+            }
+          }
+        }
+      }
+      withResource(joinedPredicate) { cond =>
+        cond.ifElse(zero, lhs)
+      }
+    }
+  }
+
   // Fixes up float points rounded by a scale exceeding the max digits of data type. Under this
   // circumstance, cuDF produces different results to Spark.
   // Compared to integral values, fixing up round overflow of float points needs to take care
@@ -818,26 +938,7 @@ abstract class GpuRoundBase(
         }
       }
     } else if (-scale >= maxDigits) {
-      // replaces common values (!Null AND !Nan AND !Inf And !-Inf) with zero, while keeps
-      // all the special values unchanged
-      withResource(Seq(zeroFn(), infFn(), negInfFn())) { case Seq(zero, inf, negInf) =>
-        // builds joined predicate: !Null AND !Nan AND !Inf And !-Inf
-        val joinedPredicate = {
-          val conditions = Seq(() => lhs.isNotNan,
-                               () => lhs.notEqualTo(inf),
-                               () => lhs.notEqualTo(negInf))
-          conditions.foldLeft(lhs.isNotNull) { case (buffer, builder) =>
-            withResource(buffer) { _ =>
-              withResource(builder()) { predicate =>
-                buffer.and(predicate)
-              }
-            }
-          }
-        }
-        withResource(joinedPredicate) { cond =>
-          cond.ifElse(zero, lhs)
-        }
-      }
+      replaceFiniteWithZero(zeroFn, infFn, negInfFn, lhs)
     } else if (scale >= maxDigits) {
       // just returns the original values
       lhs.incRefCount()

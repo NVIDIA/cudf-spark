@@ -391,6 +391,13 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(true)
 
+  val ENABLE_NATIVE_EXPRESSIONS = conf("spark.cudf.sql.expression.native.enabled")
+      .doc("When enabled, route supported GPU expressions through the standalone native " +
+        "cudf_spark_lib kernel paths for parity and test validation.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   // FILE FORMATS
   val MULTITHREAD_READ_NUM_THREADS = conf("spark.cudf.sql.multiThreadedRead.numThreads")
       .doc("The maximum number of threads on each executor to use for reading small " +
