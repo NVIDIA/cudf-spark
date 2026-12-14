@@ -497,6 +497,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
   test("the resolver closes delegates constructed concurrently with close()") {
     val entered = new CountDownLatch(1)
     val release = new CountDownLatch(1)
+    val started = new CountDownLatch(2)
     val createdCount = new AtomicInteger(0)
     val closedCount = new AtomicInteger(0)
     BlockingCloseableFileIO.entered = entered
@@ -509,36 +510,58 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     val resolver = new ResolvingRapidsFileIO(options, new Configuration())
     val worker1Error = new AtomicReference[Throwable]()
     val worker2Error = new AtomicReference[Throwable]()
+    val closerError = new AtomicReference[Throwable]()
     val worker1 = new Thread(() => {
       try {
-        resolver.newInputFile("s3://bucket/object-1")
+        resolver.delegateFor(new Path("s3://bucket/object-1"))
       } catch {
         case t: Throwable => worker1Error.set(t)
       }
     })
     val worker2 = new Thread(() => {
       try {
-        resolver.newInputFile("s3://bucket/object-2")
+        started.countDown()
+        resolver.delegateFor(new Path("s3://bucket/object-2"))
       } catch {
         case t: Throwable => worker2Error.set(t)
       }
     })
+    val closer = new Thread(() => {
+      try {
+        started.countDown()
+        resolver.close()
+      } catch {
+        case t: Throwable => closerError.set(t)
+      }
+    })
+    def awaitBlocked(thread: Thread): Unit = {
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+      while (thread.getState != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+        Thread.sleep(5)
+      }
+      assert(thread.getState == Thread.State.BLOCKED)
+    }
     worker1.start()
     try {
       assert(entered.await(10, TimeUnit.SECONDS))
-      // Start a second concurrent reader on the same route while worker1 is constructing.
+      // Start a second concurrent reader and close() while worker1 holds the resolver monitor.
       worker2.start()
-      // close() must return while delegate construction is blocked.
-      resolver.close()
+      closer.start()
+      assert(started.await(10, TimeUnit.SECONDS))
+      awaitBlocked(worker2)
+      awaitBlocked(closer)
       assert(closedCount.get() == 0)
       release.countDown()
       worker1.join(10000)
       worker2.join(10000)
-      assert(!worker1.isAlive && !worker2.isAlive)
-      assert(worker1Error.get().isInstanceOf[IllegalStateException])
-      assert(worker2Error.get().isInstanceOf[IllegalStateException])
+      closer.join(10000)
+      assert(!worker1.isAlive && !worker2.isAlive && !closer.isAlive)
+      assert(worker1Error.get() == null)
+      assert(closerError.get() == null)
+      assert(worker2Error.get() == null || worker2Error.get().isInstanceOf[IllegalStateException])
       assert(createdCount.get() == 1)
       assert(closedCount.get() == 1)
+      intercept[IllegalStateException] { resolver.delegateFor(new Path("s3://bucket/object-3")) }
       // A second close() must not double-close the delegate.
       resolver.close()
       assert(closedCount.get() == 1)
@@ -546,6 +569,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       release.countDown()
       worker1.join(5000)
       worker2.join(5000)
+      closer.join(5000)
     }
   }
 

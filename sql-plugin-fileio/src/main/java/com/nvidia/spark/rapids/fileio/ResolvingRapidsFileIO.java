@@ -22,8 +22,6 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.net.URI;
@@ -33,11 +31,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /** Chooses a FileIO when an input or output file is created. */
 public final class ResolvingRapidsFileIO implements RapidsFileIO {
-    private static final Logger LOG = LoggerFactory.getLogger(ResolvingRapidsFileIO.class);
     private static final String IMPL_SUFFIX = ".impl";
 
     // All unconfigured schemes use this resolver's Hadoop fallback with the supplied job settings.
@@ -49,11 +45,10 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
     private final Configuration hadoopConf;
     // Paths without a scheme are routed using the job's default filesystem URI.
     private final URI defaultUri;
-    // Thread-safe cache of lazily created clients.
-    private final Map<FileIOConfig, RapidsFileIO> delegates = new ConcurrentHashMap<>();
-    // Marked true on close() so concurrent delegate creation releases its delegate instead of
-    // leaving it unclosed in the cache.
-    private volatile boolean closed;
+    // Guarded by this; lazily caches one delegate per route until close().
+    private final Map<FileIOConfig, RapidsFileIO> delegates = new HashMap<>();
+    // Guarded by this.
+    private boolean closed;
 
     ResolvingRapidsFileIO(Map<String, String> options, Configuration conf) {
         this.hadoopConf = conf;
@@ -191,19 +186,7 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
         if (route == null) {
             return defaultFileIO;
         }
-        RapidsFileIO io = delegates.computeIfAbsent(route, config -> config.load(hadoopConf));
-        if (closed) {
-            if (delegates.remove(route, io)) {
-                try {
-                    io.close();
-                } catch (Exception e) {
-                    LOG.warn("Failed to close delegate created during ResolvingRapidsFileIO "
-                            + "shutdown", e);
-                }
-            }
-            throw new IllegalStateException("ResolvingRapidsFileIO is closed");
-        }
-        return io;
+        return delegates.computeIfAbsent(route, config -> config.load(hadoopConf));
     }
 
     private Path qualify(Path path) throws IOException {
@@ -256,13 +239,16 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
     }
 
     @Override
-    public void close() throws Exception {
+    public synchronized void close() throws Exception {
+        if (closed) {
+            return;
+        }
         closed = true;
         Exception firstError = null;
-        List<FileIOConfig> keys = new ArrayList<>(delegates.keySet());
-        for (FileIOConfig key : keys) {
-            firstError = closeCollectingErrors(delegates.remove(key), firstError);
+        for (RapidsFileIO io : delegates.values()) {
+            firstError = closeCollectingErrors(io, firstError);
         }
+        delegates.clear();
         firstError = closeCollectingErrors(defaultFileIO, firstError);
         if (firstError != null) {
             throw firstError;
