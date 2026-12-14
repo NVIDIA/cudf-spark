@@ -21,6 +21,8 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.execution.python
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream}
+import java.io.IOException
+import java.nio.channels.{SelectionKey, Selector, SocketChannel}
 import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
@@ -59,14 +61,19 @@ class GpuArrowPythonMetricsOutputSuite extends AnyFunSuite {
 
     def newMockReaderInput(): ReaderInputStream = mock[ReaderInputStream]
 
+    def newTestWriter(context: TaskContext): Writer = {
+      newWriter(null, null, Iterator.empty, 0, context)
+    }
+
     def newTestReader(
         stream: DataInputStream,
         context: TaskContext,
-        readerInput: Option[ReaderInputStream] = None): ReaderIterator = {
-      val writer = newWriter(null, null, Iterator.empty, 0, context)
+        readerInput: Option[ReaderInputStream] = None,
+        writer: Writer = null): ReaderIterator = {
+      val actualWriter = if (writer != null) writer else newTestWriter(context)
       newReaderIterator(
         stream,
-        writer,
+        actualWriter,
         0L,
         null,
         null,
@@ -74,6 +81,35 @@ class GpuArrowPythonMetricsOutputSuite extends AnyFunSuite {
         new AtomicBoolean(true),
         context,
         readerInput)
+    }
+
+    def failWriterWithIdleTimeout(
+        writer: Writer,
+        cause: IOException,
+        context: TaskContext): Unit = {
+      val worker = mock[PythonWorker]
+      when(worker.channel).thenReturn(mock[SocketChannel])
+      when(worker.selector).thenReturn(mock[Selector])
+      when(worker.selectionKey).thenReturn(mock[SelectionKey])
+      val handle = mock[PythonWorkerHandle]
+      when(handle.isAlive()).thenReturn(true)
+      when(handle.destroy()).thenReturn(true)
+      when(handle.terminationDiagnostics()).thenReturn(None)
+      val idleTimeoutHandler = new BasePythonRunner.IdleTimeoutHandler(
+        worker = worker,
+        handle = Some(handle),
+        idleTimeoutSeconds = 1L,
+        killOnIdleTimeout = true,
+        context = Some(context),
+        loggerName = getClass.getName,
+        workerName = "Python worker")
+      idleTimeoutHandler.onIdleTimeout(hasInputs = true)
+      writer.getClass
+        .getMethod("pipelinedIdleTimeoutHandler_$eq", classOf[Option[_]])
+        .invoke(writer, Some(idleTimeoutHandler))
+      writer.getClass
+        .getMethod("setException", classOf[Throwable], classOf[Boolean])
+        .invoke(writer, cause, java.lang.Boolean.TRUE)
     }
   }
 
@@ -109,6 +145,41 @@ class GpuArrowPythonMetricsOutputSuite extends AnyFunSuite {
     }
   }
 
+  test("Spark 5 Arrow reader translates post-init writer I/O failure to idle timeout error") {
+    val context = new MockTaskContext(taskAttemptId = 1L, partitionId = 0)
+    withTestSparkEnv {
+      val runner = new TestRunner()
+      val writer = runner.newTestWriter(context)
+      val readerInput = runner.newMockReaderInput()
+      val writerFailure = new IOException("broken pipe while writing to worker")
+      val input = new ByteArrayInputStream(initAndMetricsStream()) {
+        private var injected = false
+
+        override def read(b: Array[Byte], off: Int, len: Int): Int = {
+          val n = super.read(b, off, len)
+          if (!injected && available() == 0) {
+            injected = true
+            runner.failWriterWithIdleTimeout(writer, writerFailure, context)
+          }
+          n
+        }
+      }
+      val reader = runner.newTestReader(
+        new DataInputStream(input),
+        context,
+        Some(readerInput),
+        writer)
+
+      val ex = intercept[PythonWorkerException](reader.hasNext)
+      assert(ex.getMessage.contains("idle timeout"))
+      assertResult(Seq(writerFailure))(ex.getSuppressed.toSeq)
+      assert(mockingDetails(readerInput).getInvocations.stream()
+        .anyMatch(_.getMethod.getName.contains("enableInput")))
+      assertResult(memoryBytesSpilled)(context.taskMetrics().memoryBytesSpilled)
+      assertResult(diskBytesSpilled)(context.taskMetrics().diskBytesSpilled)
+    }
+  }
+
   private def writeInitResponse(dataOut: DataOutputStream, json: String): Unit = {
     val bytes = json.getBytes(StandardCharsets.UTF_8)
     dataOut.writeInt(SpecialLengths.START_OF_INIT_RESPONSE)
@@ -127,19 +198,33 @@ class GpuArrowPythonMetricsOutputSuite extends AnyFunSuite {
     output.toByteArray
   }
 
-  private def metricsStreamWithEndSignals(): Array[Byte] = {
+  private def writeInitAndMetrics(dataOut: DataOutputStream): Unit = {
     val metrics =
       s"""{"bootTimestampMs":10,"initTimestampMs":20,"finishTimestampMs":30,""" +
         s""""pythonExecutionDurationMs":7,"memoryBytesSpilled":$memoryBytesSpilled,""" +
         s""""diskBytesSpilled":$diskBytesSpilled}"""
     val metricsBytes = metrics.getBytes(StandardCharsets.UTF_8)
-    val output = new ByteArrayOutputStream()
-    val dataOut = new DataOutputStream(output)
 
     writeInitResponse(dataOut, "{}")
     dataOut.writeInt(SpecialLengths.METRICS_DATA)
     dataOut.writeInt(metricsBytes.length)
     dataOut.write(metricsBytes)
+  }
+
+  private def initAndMetricsStream(): Array[Byte] = {
+    val output = new ByteArrayOutputStream()
+    val dataOut = new DataOutputStream(output)
+
+    writeInitAndMetrics(dataOut)
+    dataOut.flush()
+    output.toByteArray
+  }
+
+  private def metricsStreamWithEndSignals(): Array[Byte] = {
+    val output = new ByteArrayOutputStream()
+    val dataOut = new DataOutputStream(output)
+
+    writeInitAndMetrics(dataOut)
     dataOut.writeInt(SpecialLengths.END_OF_DATA_SECTION)
     dataOut.writeInt(0)
     dataOut.writeInt(SpecialLengths.END_OF_STREAM)
