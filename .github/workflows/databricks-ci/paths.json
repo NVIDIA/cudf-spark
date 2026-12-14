@@ -43,6 +43,15 @@
       "jenkins/databricks/test.sh",
       "jenkins/databricks/workload_v2.py"
     ],
+    "execution_files": [
+      ".github/workflows/databricks-ci.yml",
+      ".github/workflows/databricks-ci/attempts.py",
+      ".github/workflows/databricks-ci/capture_console.py",
+      ".github/workflows/databricks-ci/console_filter.py",
+      ".github/workflows/databricks-ci/prior-cleanup.py",
+      ".github/workflows/databricks-ci/submodules.sh",
+      ".github/workflows/databricks-ci/workload.py"
+    ],
     "include_regex": [
       "sql-plugin/src/main/.*[0-9x-]db[0-9]*/",
       "(^|/)delta-lake/",
@@ -51,7 +60,7 @@
     ],
     "exclude_regex": [
       "^jenkins/databricks/tests/",
-      "^\\.github/workflows/databricks-ci/test_.*\\.py$"
+      "^\\.github/workflows/"
     ],
     "delta_only": {
       "dir_regex": [
@@ -75,6 +84,35 @@
       "delta_module_regex": [
         "^(?:scala2\\.13/)?delta-lake/delta-spark([0-9]+db[0-9]*)/"
       ]
-    }
+    },
+    "targeted": {
+      "exclude_files": [
+        "cache_test.py",
+        "cudf_udf_test.py",
+        "delta_lake_catalog_managed_test.py",
+        "delta_lake_catalog_rest_test.py",
+        "path_character_test.py"
+      ],
+      "exclude_markers": [
+        "shuffle_test",
+        "pyarrow_test",
+        "cudf_udf",
+        "unity_catalog",
+        "iceberg",
+        "iceberg_fast_test",
+        "tz_sensitive_test"
+      ],
+      "max_targets": 64
+    },
+    "build_only_prefixes": [
+      "tests/",
+      "scala2.13/tests/",
+      "sql-plugin/src/test/",
+      "scala2.13/sql-plugin/src/test/",
+      "udf-compiler/src/test/",
+      "scala2.13/udf-compiler/src/test/",
+      "integration_tests/src/test/scala/",
+      "integration_tests/src/test/spark"
+    ]
   }
 }
