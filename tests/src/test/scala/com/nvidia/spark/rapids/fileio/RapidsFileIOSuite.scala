@@ -39,6 +39,8 @@ import org.apache.commons.lang3.SerializationUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, FSDataInputStream, Path, RawLocalFileSystem}
 import org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
+import org.scalatest.concurrent.Eventually._
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.{SparkConf, TaskContext}
 import org.apache.spark.serializer.KryoSerializer
@@ -534,13 +536,6 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
         case t: Throwable => closerError.set(t)
       }
     })
-    def awaitBlocked(thread: Thread): Unit = {
-      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-      while (thread.getState != Thread.State.BLOCKED && System.nanoTime() < deadline) {
-        Thread.sleep(5)
-      }
-      assert(thread.getState == Thread.State.BLOCKED)
-    }
     worker1.start()
     try {
       assert(entered.await(10, TimeUnit.SECONDS))
@@ -548,8 +543,10 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       worker2.start()
       closer.start()
       assert(started.await(10, TimeUnit.SECONDS))
-      awaitBlocked(worker2)
-      awaitBlocked(closer)
+      eventually(timeout(Span(10, Seconds))) {
+        assert(worker2.getState == Thread.State.BLOCKED)
+        assert(closer.getState == Thread.State.BLOCKED)
+      }
       assert(closedCount.get() == 0)
       release.countDown()
       worker1.join(10000)
