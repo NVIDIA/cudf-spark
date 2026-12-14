@@ -30,11 +30,11 @@ import org.apache.spark.internal.Logging
 private[spark] class ZstdCodecReservation(
     val limiter: BytesInFlightLimiter,
     estimate: (Array[Byte], Int) => Long = ZstdMemoryEstimator.estimateDStreamSize)
-    extends Logging {
+    extends CodecReservation with Logging {
   private var overhead: Option[Long] = None
   private var pending = 0L
 
-  def reserve(): Boolean = {
+  override def reserve(): Boolean = {
     require(pending == 0, "Previous codec reservation was not transferred")
     overhead.forall { size =>
       if (limiter.acquireCodec(size)) {
@@ -45,6 +45,8 @@ private[spark] class ZstdCodecReservation(
       }
     }
   }
+
+  override def prepareInput: Option[InputStream => InputStream] = Some(prepare _)
 
   // Called after decryption but BEFORE Spark constructs its decompressor. Replaying the
   // prefix preserves the original compressed stream, including its frame header.
@@ -92,13 +94,13 @@ private[spark] class ZstdCodecReservation(
   // POC assumption: all frames read by this task have the first frame's workspace needs.
   // This avoids scanning every compressed block. It is NOT a hard bound for mixed windows
   // or a different Zstd native build than the estimator; validate against malloc telemetry.
-  def takeReservation(): Long = {
+  override def takeReservation(): Long = {
     val size = pending
     pending = 0
     size
   }
 
-  def cancelReservation(): Unit = limiter.releaseCodec(takeReservation())
+  override def cancelReservation(): Unit = limiter.releaseCodec(takeReservation())
 }
 
 private[spark] object ZstdCodecReservation {

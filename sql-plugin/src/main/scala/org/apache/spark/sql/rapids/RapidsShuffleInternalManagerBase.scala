@@ -38,7 +38,7 @@ import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
 import org.apache.spark.{InterruptibleIterator, MapOutputTracker, ShuffleDependency, SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.executor.ShuffleWriteMetrics
 import org.apache.spark.internal.{config, Logging}
-import org.apache.spark.io.{CompressionCodec, ZStdCompressionCodec}
+import org.apache.spark.io.CompressionCodec
 import org.apache.spark.network.buffer.ManagedBuffer
 import org.apache.spark.serializer.SerializerManager
 import org.apache.spark.shuffle.{ShuffleWriter, _}
@@ -1343,15 +1343,15 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
   class RapidsShuffleThreadedBlockIterator(
       fetcherIterator: RapidsShuffleBlockFetcherIterator,
       serializer: GpuColumnarBatchSerializer,
-      codecReservation: Option[ZstdCodecReservation] = None)
+      codecReservation: CodecReservation =
+          new NoopCodecReservation(new BytesInFlightLimiter(maxBytesInFlight)))
     extends Iterator[(Any, Any)] {
     private val queued = new LinkedBlockingQueue[(Int, ColumnarBatch)]
     private val outputQueueClosed = new AtomicBoolean(false)
     private val activeBlockStates = new ConcurrentHashMap[BlockState, java.lang.Boolean]()
     private val futures = new mutable.Queue[Future[Option[BlockState]]]()
     private val serializerInstance = serializer.newInstance()
-    private val limiter = codecReservation.map(_.limiter)
-      .getOrElse(new BytesInFlightLimiter(maxBytesInFlight))
+    private val limiter = codecReservation.limiter
 
     // Only the threaded writer's blocks reach this reader, as getReaderImpl makes sure.
     // Every serializer writes a header for each batch or throws. One that wrote nothing would
@@ -1369,7 +1369,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       // codec. Transfer ownership to the stream so the charge survives paused batches.
       try {
         val (blockId, stream) = fetcherIterator.next()
-        val codecOverheadBytes = codecReservation.map(_.takeReservation()).getOrElse(0L)
+        val codecOverheadBytes = codecReservation.takeReservation()
         val reservedStream = if (codecOverheadBytes == 0) {
           stream
         } else {
@@ -1390,7 +1390,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         (blockId, reservedStream)
       } catch {
         case t: Throwable =>
-          codecReservation.foreach(_.cancelReservation())
+          codecReservation.cancelReservation()
           throw t
       }
     }
@@ -1694,7 +1694,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             // Stop before opening another codec when its persistent overhead would
             // exceed the budget. Existing paused blocks are handled above first.
             while (amountToDrain > 0 && fetcherIterator.hasNext && didFit &&
-                codecReservation.forall(_.reserve())) {
+                codecReservation.reserve()) {
               amountToDrain -= 1
               // fetch block time accounts for time spent waiting for streams.next()
               val readBlockedStart = System.nanoTime()
@@ -1741,13 +1741,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     val conf = SparkEnv.get.conf
     // Other codecs and the single-threaded reader retain their existing behavior.
     val accountingEnabled = new RapidsConf(conf).shuffleMultiThreadedZstdWorkspaceAccountingEnabled
-    val codecReservation = if (accountingEnabled &&
-        numReaderThreads > 1 && conf.get(config.SHUFFLE_COMPRESS) &&
-        CompressionCodec.createCodec(conf).isInstanceOf[ZStdCompressionCodec]) {
-      Some(new ZstdCodecReservation(new BytesInFlightLimiter(maxBytesInFlight)))
-    } else {
-      None
-    }
+    val codecReservation = CodecReservation.create(
+      conf, accountingEnabled, numReaderThreads, maxBytesInFlight)
     val wrappedStreams = RapidsShuffleBlockFetcherIterator.makeIterator(
       context,
       blockManager,
@@ -1756,7 +1751,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       serializerManager,
       readMetrics,
       fetchContinuousBlocksInBatch,
-      codecReservation.map(reservation => reservation.prepare _))
+      codecReservation.prepareInput)
 
     val recordIter = new RapidsShuffleThreadedBlockIterator(
       wrappedStreams,

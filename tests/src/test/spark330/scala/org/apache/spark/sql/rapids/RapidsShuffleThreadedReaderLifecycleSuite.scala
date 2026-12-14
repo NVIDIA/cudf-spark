@@ -119,7 +119,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     }
     val iterator: Iterator[(Any, Any)] =
       new reader.RapidsShuffleThreadedBlockIterator(fetcher, serializer,
-        Some(reservation))
+        reservation)
 
     def complete(): Unit = context.markTaskCompleted(None)
 

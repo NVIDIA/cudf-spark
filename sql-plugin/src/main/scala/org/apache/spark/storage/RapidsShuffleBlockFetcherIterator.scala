@@ -1621,7 +1621,7 @@ object RapidsShuffleBlockFetcherIterator {
       serializerManager: SerializerManager,
       readMetrics: ShuffleReadMetricsReporter,
       fetchContinuousBlocksInBatch: Boolean,
-      prepareZstdInput: Option[InputStream => InputStream] = None):
+      prepareCodecInput: Option[InputStream => InputStream] = None):
       RapidsShuffleBlockFetcherIterator = {
     new RapidsShuffleBlockFetcherIterator(
       context,
@@ -1629,7 +1629,7 @@ object RapidsShuffleBlockFetcherIterator {
       blockManager,
       sparkEnv.mapOutputTracker,
       blocksByAddress,
-      (blockId, in) => prepareZstdInput match {
+      (blockId, in) => prepareCodecInput match {
         case Some(prepare) =>
           // Keep IV/header/codec-open failures in the existing task-thread refetch path.
           val decrypted = serializerManager.wrapForEncryption(in)
