@@ -61,9 +61,10 @@ run_phase() {
 unset TEST TESTS TEST_TAGS RUN_DIR
 launcher=./integration_tests/run_pyspark_from_build.sh
 if [[ -n ${TARGETS_JSON+x} ]]; then
-  # Do not sample explicit targets. A runtime-specific skip falls back to this shard.
+  # Honor [reduced-it] on explicit targets while keeping RANDOM_SELECT disabled.
+  # On non-reduced runs, a runtime-specific skip falls back to this shard.
   needs_full_shard=false
-  run_phase targeted env REDUCED_IT=false RANDOM_SELECT='' TESTS="$files" TEST_TAGS='' "$launcher"
+  run_phase targeted env REDUCED_IT="${REDUCED_IT:-false}" RANDOM_SELECT='' TESTS="$files" TEST_TAGS='' "$launcher"
   if [[ $needs_full_shard == false ]]; then exit 0; fi
   unset TARGETS_JSON
   files=$(python3 "$it" files "$IT_SHARD")
