@@ -154,7 +154,7 @@ abstract class ReplacementRule[INPUT <: BASE, BASE, WRAP_TYPE <: RapidsMeta[INPU
 
   override def confKey: String = {
     if (confKeyCache == null) {
-      confKeyCache = "spark.rapids.sql." + confKeyPart + "." + tag.runtimeClass.getSimpleName
+      confKeyCache = "spark.cudf.sql." + confKeyPart + "." + tag.runtimeClass.getSimpleName
     }
     confKeyCache
   }
@@ -412,6 +412,8 @@ trait GpuOverridesListener {
 }
 
 object GpuOverrides extends Logging {
+  ClassInitializationTestHook.onGpuOverridesInitialization()
+
   val FLOAT_DIFFERS_GROUP_INCOMPAT =
     "when enabling these, there may be extra groups produced for floating point grouping " +
     "keys (e.g. -0.0, and 0.0)"
@@ -1037,277 +1039,16 @@ object GpuOverrides extends Logging {
     }
   }
 
+  private sealed trait PlanTagResult
+  private final case class PlanDisabled(reasons: Set[String]) extends PlanTagResult
+  private final case class PlanTagged(
+      wrap: SparkPlanMeta[SparkPlan],
+      optimizations: Seq[Optimization]) extends PlanTagResult
+
   def wrapAndTagPlan(plan: SparkPlan, conf: RapidsConf): SparkPlanMeta[SparkPlan] = {
     val wrap = GpuOverrides.wrapPlan(plan, conf, None)
     wrap.tagForGpu()
     wrap
-  }
-
-  private def doConvertPlan(wrap: SparkPlanMeta[SparkPlan], conf: RapidsConf,
-      optimizations: Seq[Optimization]): SparkPlan = {
-    val convertedPlan = wrap.convertIfNeeded()
-    val sparkPlan = addSortsIfNeeded(convertedPlan, conf)
-    GpuOverrides.listeners.foreach(_.optimizedPlan(wrap, sparkPlan, optimizations))
-    sparkPlan
-  }
-
-  private def getOptimizations(wrap: SparkPlanMeta[SparkPlan],
-      conf: RapidsConf): Seq[Optimization] = {
-    if (conf.optimizerEnabled) {
-      // we need to run these rules both before and after CBO because the cost
-      // is impacted by forcing operators onto CPU due to other rules that we have
-      wrap.runAfterTagRules()
-      val optimizer = try {
-        ShimLoaderTemp.newOptimizerClass(conf.optimizerClassName)
-      } catch {
-        case e: Exception =>
-          throw new RuntimeException(s"Failed to create optimizer ${conf.optimizerClassName}", e)
-      }
-      optimizer.optimize(conf, wrap)
-    } else {
-      Seq.empty
-    }
-  }
-
-  private def addSortsIfNeeded(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
-    plan.transformUp {
-      case operator: SparkPlan =>
-        ensureOrdering(operator, conf)
-    }
-  }
-
-  // copied from Spark EnsureRequirements but only does the ordering checks and
-  // check to convert any SortExec added to GpuSortExec
-  private def ensureOrdering(operator: SparkPlan, conf: RapidsConf): SparkPlan = {
-    val requiredChildOrderings: Seq[Seq[SortOrder]] = operator.requiredChildOrdering
-    var children: Seq[SparkPlan] = operator.children
-    assert(requiredChildOrderings.length == children.length)
-
-    // Now that we've performed any necessary shuffles, add sorts to guarantee output orderings:
-    children = children.zip(requiredChildOrderings).map { case (child, requiredOrdering) =>
-      // If child.outputOrdering already satisfies the requiredOrdering, we do not need to sort.
-      if (SortOrder.orderingSatisfies(child.outputOrdering, requiredOrdering)) {
-        child
-      } else {
-        val sort = SortExec(requiredOrdering, global = false, child = child)
-        // just specifically check Sort to see if we can change Sort to GPUSort
-        val sortMeta = new GpuSortMeta(sort, conf, None, new SortDataFromReplacementRule)
-        sortMeta.initReasons()
-        sortMeta.tagPlanForGpu()
-        if (sortMeta.canThisBeReplaced) {
-          sortMeta.convertToGpu()
-        } else {
-          sort
-        }
-      }
-    }
-    operator.withNewChildren(children)
-  }
-
-  private final class SortDataFromReplacementRule extends DataFromReplacementRule {
-    override val operationName: String = "Exec"
-    override def confKey = "spark.rapids.sql.exec.SortExec"
-
-    override def getChecks: Option[TypeChecks[_]] = None
-  }
-
-  /**
-   * Only run the explain and don't actually convert or run on GPU.
-   * This gets the plan from the dataframe so it's after catalyst has run through all the
-   * rules to modify the plan. This means we have to try to undo some of the last rules
-   * to make it close to when the columnar rules would normally run on the plan.
-   */
-  def explainPotentialGpuPlan(df: DataFrame, explain: String): String = {
-    val plan = df.queryExecution.executedPlan
-    val conf = new RapidsConf(plan.conf)
-    val updatedPlan = prepareExplainOnly(plan)
-    // Here we look for subqueries to pull out and do the explain separately on them.
-    val subQueryExprs = getSubQueriesFromPlan(plan)
-    val preparedSubPlans = subQueryExprs.map(_.plan).map(prepareExplainOnly(_))
-    val subPlanExplains = preparedSubPlans.map(explainSinglePlan(_, conf, explain))
-    val topPlanExplain = explainSinglePlan(updatedPlan, conf, explain)
-    (subPlanExplains :+ topPlanExplain).mkString("\n")
-  }
-
-  private def explainSinglePlan(updatedPlan: SparkPlan, conf: RapidsConf,
-      explain: String): String = {
-    val wrap = wrapAndTagPlan(updatedPlan, conf)
-    val reasonsToNotReplaceEntirePlan = wrap.getReasonsNotToReplaceEntirePlan
-    if (conf.allowDisableEntirePlan && reasonsToNotReplaceEntirePlan.nonEmpty) {
-      "Can't replace any part of this plan due to: " +
-        s"${reasonsToNotReplaceEntirePlan.mkString(",")}"
-    } else {
-      wrap.runAfterTagRules()
-      wrap.tagForExplain()
-      wrap.explain(RapidsConf.shouldExplainAll(explain))
-    }
-  }
-
-  /**
-   * Use explain mode on an active SQL plan as its processed through catalyst.
-   * This path is the same as being run through the plugin running on hosts with
-   * GPUs.
-   */
-  private def explainCatalystSQLPlan(updatedPlan: SparkPlan, conf: RapidsConf): Unit = {
-    // Since we set "NOT_ON_GPU" as the default value of spark.rapids.sql.explain, here we keep
-    // "ALL" as default value of "explainSetting", unless spark.rapids.sql.explain is changed
-    // by the user.
-    val explainSetting = if (conf.shouldExplain &&
-      conf.isConfExplicitlySet(RapidsConf.EXPLAIN.key)) {
-      conf.explain
-    } else {
-      "ALL"
-    }
-    val explainOutput = explainSinglePlan(updatedPlan, conf, explainSetting)
-    if (explainOutput.nonEmpty) {
-      logWarning(s"\n$explainOutput")
-    }
-  }
-
-  private def getSubqueryExpressions(e: Expression): Seq[ExecSubqueryExpression] = {
-    val childExprs = e.children.flatMap(getSubqueryExpressions(_))
-    val res = e match {
-      case sq: ExecSubqueryExpression => Seq(sq)
-      case _ => Seq.empty
-    }
-    childExprs ++ res
-  }
-
-  private def getSubQueriesFromPlan(plan: SparkPlan): Seq[ExecSubqueryExpression] = {
-    val childPlans = plan.children.flatMap(getSubQueriesFromPlan)
-    val pSubs = plan.expressions.flatMap(getSubqueryExpressions)
-    childPlans ++ pSubs
-  }
-
-  private def prepareExplainOnly(plan: SparkPlan): SparkPlan = {
-    // Strip out things that would have been added after our GPU plugin would have
-    // processed the plan.
-    // AQE we look at the input plan so pretty much just like if AQE wasn't enabled.
-    val planAfter = plan.transformUp {
-      case ia: InputAdapter => prepareExplainOnly(ia.child)
-      case ws: WholeStageCodegenExec => prepareExplainOnly(ws.child)
-      case c2r: ColumnarToRowExec => prepareExplainOnly(c2r.child)
-      case re: ReusedExchangeExec => prepareExplainOnly(re.child)
-      case aqe: AdaptiveSparkPlanExec =>
-        prepareExplainOnly(SparkShimImpl.getAdaptiveInputPlan(aqe))
-      case sub: SubqueryExec => prepareExplainOnly(sub.child)
-    }
-    planAfter
-  }
-}
-
-/**
- * Note, this class should not be referenced directly in source code.
- * It should be loaded by reflection using ShimLoader.newInstanceOf, see ./docs/dev/shims.md
- */
-protected class ExplainPlanImpl extends ExplainPlanBase {
-  override def explainPotentialGpuPlan(df: DataFrame, explain: String): String = {
-    GpuOverrides.explainPotentialGpuPlan(df, explain)
-  }
-}
-
-// work around any GpuOverride failures
-object GpuOverrideUtil extends Logging {
-  def withActiveSession[T](sparkSession: SparkSession)(body: => T): T = {
-    if (sparkSession == null) {
-      // A session is only captured for rules registered through ColumnarOverrideRules.
-      // Direct callers (including tests) intentionally preserve the existing unscoped behavior.
-      body
-    } else {
-      SparkSessionUtils.withActiveSession(sparkSession)(body)
-    }
-  }
-
-  def tryOverride(fn: SparkPlan => SparkPlan): SparkPlan => SparkPlan = { plan =>
-    val planOriginal = plan.clone()
-    val failOnError = TEST_CONF.get(plan.conf) || !SUPPRESS_PLANNING_FAILURE.get(plan.conf)
-    try {
-      fn(plan)
-    } catch {
-      case NonFatal(t) if !failOnError =>
-        logWarning("Failed to apply GPU overrides, falling back on the original plan: " + t, t)
-        planOriginal
-      case fatal: Throwable =>
-        logError("Encountered an exception applying GPU overrides " + fatal, fatal)
-        throw fatal
-    }
-  }
-}
-
-/** Tag the initial plan when AQE is enabled */
-case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
-    extends Rule[SparkPlan] with Logging {
-  override def apply(sparkPlan: SparkPlan): SparkPlan =
-      GpuOverrideUtil.withActiveSession(sparkSession) {
-    GpuOverrideUtil.tryOverride { plan =>
-      // Exposing a bare exchange at the root is only valid while AQE is preparing a
-      // query stage. Tag the exchanges seen in this rule so transition cleanup can
-      // distinguish that path from final adaptive plan execution.
-      GpuTransitionOverrides.tagAqeQueryStageExchanges(plan)
-      // Note that we disregard the GPU plan returned here and instead rely on side effects of
-      // tagging the underlying SparkPlan.
-      val converted = GpuOverrides().applyWithContext(plan, Some("AQE Query Stage Prep"))
-      DriverlessBroadcastStage.tagEligibleBuilds(plan, converted)
-      // return the original plan which is now modified as a side-effect of invoking GpuOverrides
-      plan
-    }(sparkPlan)
-  }
-}
-
-case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPlan] with Logging {
-
-  // Spark calls this method once for the whole plan when AQE is off. When AQE is on, it
-  // gets called once for each query stage (where a query stage is an `Exchange`).
-  override def apply(sparkPlan: SparkPlan): SparkPlan =
-    GpuOverrideUtil.withActiveSession(sparkSession) {
-      applyWithContext(sparkPlan, None)
-    }
-
-  def applyWithContext(sparkPlan: SparkPlan, context: Option[String]): SparkPlan =
-      GpuOverrideUtil.tryOverride { plan =>
-    val conf = new RapidsConf(plan.conf)
-    if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
-      GpuOverrides.logDuration(conf.shouldExplain,
-        t => f"Plan conversion to the GPU took $t%.2f ms") {
-        var updatedPlan = updateForAdaptivePlan(plan, conf)
-        updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
-        updatedPlan = applyOverrides(updatedPlan, conf)
-        if (conf.logQueryTransformations) {
-          val logPrefix = context.map(str => s"[$str]").getOrElse("")
-          logWarning(s"${logPrefix}Transformed query:" +
-            s"\nOriginal Plan:\n$plan\nTransformed Plan:\n$updatedPlan")
-        }
-        updatedPlan
-      }
-    } else if (conf.isSqlEnabled && conf.isSqlExplainOnlyEnabled) {
-      // this mode logs the explain output and returns the original CPU plan
-      var updatedPlan = updateForAdaptivePlan(plan, conf)
-      updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
-      GpuOverrides.explainCatalystSQLPlan(updatedPlan, conf)
-      plan
-    } else {
-      plan
-    }
-  }(sparkPlan)
-
-  private def updateForAdaptivePlan(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
-    if (plan.conf.adaptiveExecutionEnabled) {
-      // AQE can cause Spark to inject undesired CPU shuffles into the plan because GPU and CPU
-      // distribution expressions are not semantically equal.
-      var newPlan = GpuOverrides.removeExtraneousShuffles(plan, conf)
-
-      // Some Spark implementations are caching CPU exchanges for reuse which can be problematic
-      // when the RAPIDS Accelerator replaces the original exchange.
-      if (conf.isAqeExchangeReuseFixupEnabled && plan.conf.exchangeReuseEnabled) {
-        newPlan = GpuOverrides.fixupCpuReusedExchanges(newPlan)
-      }
-
-      // AQE can cause ReusedExchangeExec instance to cache the wrong aggregation buffer type
-      // compared to the desired buffer type from a reused GPU shuffle.
-      GpuOverrides.fixupReusedExchangeOutputs(newPlan)
-    } else {
-      plan
-    }
   }
 
   /**
@@ -1395,7 +1136,285 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
     deltaLogScans.nonEmpty
   }
 
-  private def applyOverrides(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
+  private def doConvertPlan(wrap: SparkPlanMeta[SparkPlan], conf: RapidsConf,
+      optimizations: Seq[Optimization]): SparkPlan = {
+    val convertedPlan = wrap.convertIfNeeded()
+    val sparkPlan = addSortsIfNeeded(convertedPlan, conf)
+    GpuOverrides.listeners.foreach(_.optimizedPlan(wrap, sparkPlan, optimizations))
+    sparkPlan
+  }
+
+  private def getOptimizations(wrap: SparkPlanMeta[SparkPlan],
+      conf: RapidsConf): Seq[Optimization] = {
+    if (conf.optimizerEnabled) {
+      // we need to run these rules both before and after CBO because the cost
+      // is impacted by forcing operators onto CPU due to other rules that we have
+      wrap.runAfterTagRules()
+      val optimizer = try {
+        ShimLoaderTemp.newOptimizerClass(conf.optimizerClassName)
+      } catch {
+        case e: Exception =>
+          throw new RuntimeException(s"Failed to create optimizer ${conf.optimizerClassName}", e)
+      }
+      optimizer.optimize(conf, wrap)
+    } else {
+      Seq.empty
+    }
+  }
+
+  private def addSortsIfNeeded(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
+    plan.transformUp {
+      case operator: SparkPlan =>
+        ensureOrdering(operator, conf)
+    }
+  }
+
+  // copied from Spark EnsureRequirements but only does the ordering checks and
+  // check to convert any SortExec added to GpuSortExec
+  private def ensureOrdering(operator: SparkPlan, conf: RapidsConf): SparkPlan = {
+    val requiredChildOrderings: Seq[Seq[SortOrder]] = operator.requiredChildOrdering
+    var children: Seq[SparkPlan] = operator.children
+    assert(requiredChildOrderings.length == children.length)
+
+    // Now that we've performed any necessary shuffles, add sorts to guarantee output orderings:
+    children = children.zip(requiredChildOrderings).map { case (child, requiredOrdering) =>
+      // If child.outputOrdering already satisfies the requiredOrdering, we do not need to sort.
+      if (SortOrder.orderingSatisfies(child.outputOrdering, requiredOrdering)) {
+        child
+      } else {
+        val sort = SortExec(requiredOrdering, global = false, child = child)
+        // just specifically check Sort to see if we can change Sort to GPUSort
+        val sortMeta = new GpuSortMeta(sort, conf, None, new SortDataFromReplacementRule)
+        sortMeta.initReasons()
+        sortMeta.tagPlanForGpu()
+        if (sortMeta.canThisBeReplaced) {
+          sortMeta.convertToGpu()
+        } else {
+          sort
+        }
+      }
+    }
+    operator.withNewChildren(children)
+  }
+
+  private final class SortDataFromReplacementRule extends DataFromReplacementRule {
+    override val operationName: String = "Exec"
+    override def confKey = "spark.cudf.sql.exec.SortExec"
+
+    override def getChecks: Option[TypeChecks[_]] = None
+  }
+
+  /**
+   * Only run the explain and don't actually convert or run on GPU.
+   * This gets the plan from the dataframe so it's after catalyst has run through all the
+   * rules to modify the plan. This means we have to try to undo some of the last rules
+   * to make it close to when the columnar rules would normally run on the plan.
+   */
+  def explainPotentialGpuPlan(df: DataFrame, explain: String): String = {
+    val plan = df.queryExecution.executedPlan
+    val conf = new RapidsConf(plan.conf)
+    val updatedPlan = prepareExplainOnly(plan)
+    // Here we look for subqueries to pull out and do the explain separately on them.
+    val subQueryExprs = getSubQueriesFromPlan(plan)
+    val preparedSubPlans = subQueryExprs.map(_.plan).map(prepareExplainOnly(_))
+    val subPlanExplains = preparedSubPlans.map(explainSinglePlan(_, conf, explain))
+    val topPlanExplain = explainSinglePlan(updatedPlan, conf, explain)
+    (subPlanExplains :+ topPlanExplain).mkString("\n")
+  }
+
+  private def explainSinglePlan(updatedPlan: SparkPlan, conf: RapidsConf,
+      explain: String): String = {
+    val wrap = wrapAndTagPlan(updatedPlan, conf)
+    val reasonsToNotReplaceEntirePlan = wrap.getReasonsNotToReplaceEntirePlan
+    if (conf.allowDisableEntirePlan && reasonsToNotReplaceEntirePlan.nonEmpty) {
+      "Can't replace any part of this plan due to: " +
+        s"${reasonsToNotReplaceEntirePlan.mkString(",")}"
+    } else {
+      wrap.runAfterTagRules()
+      wrap.tagForExplain()
+      wrap.explain(RapidsConf.shouldExplainAll(explain))
+    }
+  }
+
+  /**
+   * Use explain mode on an active SQL plan as its processed through catalyst.
+   * This path is the same as being run through the plugin running on hosts with
+   * GPUs.
+   */
+  private def explainCatalystSQLPlan(updatedPlan: SparkPlan, conf: RapidsConf): Unit = {
+    // Since we set "NOT_ON_GPU" as the default value of spark.cudf.sql.explain, here we keep
+    // "ALL" as default value of "explainSetting", unless spark.cudf.sql.explain is changed
+    // by the user.
+    val explainSetting = if (conf.shouldExplain &&
+      conf.isConfExplicitlySet(RapidsConf.EXPLAIN.key)) {
+      conf.explain
+    } else {
+      "ALL"
+    }
+    val explainOutput = explainSinglePlan(updatedPlan, conf, explainSetting)
+    if (explainOutput.nonEmpty) {
+      logWarning(s"\n$explainOutput")
+    }
+  }
+
+  private def getSubqueryExpressions(e: Expression): Seq[ExecSubqueryExpression] = {
+    val childExprs = e.children.flatMap(getSubqueryExpressions(_))
+    val res = e match {
+      case sq: ExecSubqueryExpression => Seq(sq)
+      case _ => Seq.empty
+    }
+    childExprs ++ res
+  }
+
+  private def getSubQueriesFromPlan(plan: SparkPlan): Seq[ExecSubqueryExpression] = {
+    val childPlans = plan.children.flatMap(getSubQueriesFromPlan)
+    val pSubs = plan.expressions.flatMap(getSubqueryExpressions)
+    childPlans ++ pSubs
+  }
+
+  private def prepareExplainOnly(plan: SparkPlan): SparkPlan = {
+    // Strip out things that would have been added after our GPU plugin would have
+    // processed the plan.
+    // AQE we look at the input plan so pretty much just like if AQE wasn't enabled.
+    val planAfter = plan.transformUp {
+      case ia: InputAdapter => prepareExplainOnly(ia.child)
+      case ws: WholeStageCodegenExec => prepareExplainOnly(ws.child)
+      case c2r: ColumnarToRowExec => prepareExplainOnly(c2r.child)
+      case re: ReusedExchangeExec => prepareExplainOnly(re.child)
+      case aqe: AdaptiveSparkPlanExec =>
+        prepareExplainOnly(SparkShimImpl.getAdaptiveInputPlan(aqe))
+      case sub: SubqueryExec => prepareExplainOnly(sub.child)
+    }
+    planAfter
+  }
+}
+
+/**
+ * Note, this class should not be referenced directly in source code.
+ * It should be loaded by reflection using ShimLoader.newInstanceOf, see ./docs/dev/shims.md
+ */
+protected class ExplainPlanImpl extends ExplainPlanBase {
+  override def explainPotentialGpuPlan(df: DataFrame, explain: String): String = {
+    GpuOverrides.explainPotentialGpuPlan(df, explain)
+  }
+}
+
+// work around any GpuOverride failures
+object GpuOverrideUtil extends Logging {
+  def withActiveSession[T](sparkSession: SparkSession)(body: => T): T = {
+    if (sparkSession == null) {
+      // A session is only captured for rules registered through ColumnarOverrideRules.
+      // Direct callers (including tests) intentionally preserve the existing unscoped behavior.
+      body
+    } else {
+      SparkSessionUtils.withActiveSession(sparkSession)(body)
+    }
+  }
+
+  def tryOverride(fn: SparkPlan => SparkPlan): SparkPlan => SparkPlan = { plan =>
+    val failOnError = TEST_CONF.get(plan.conf) || !SUPPRESS_PLANNING_FAILURE.get(plan.conf)
+    val fallbackPlan = if (failOnError) None else Some(plan.clone())
+    try {
+      fn(plan)
+    } catch {
+      case NonFatal(t) if fallbackPlan.isDefined =>
+        logWarning("Failed to apply GPU overrides, falling back on the original plan: " + t, t)
+        fallbackPlan.get
+      case fatal: Throwable =>
+        logError("Encountered an exception applying GPU overrides " + fatal, fatal)
+        throw fatal
+    }
+  }
+}
+
+/** Tag the initial plan when AQE is enabled */
+case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
+    extends Rule[SparkPlan] with Logging {
+  override def apply(sparkPlan: SparkPlan): SparkPlan =
+      GpuOverrideUtil.withActiveSession(sparkSession) {
+    // Exposing a bare exchange at the root is only valid while AQE is preparing a
+    // query stage. Tag the exchanges seen in this rule so transition cleanup can
+    // distinguish that path from final adaptive plan execution. The tag marks query-stage
+    // roots, not GPU decisions, so apply it before `tryOverride` takes its fallback clone:
+    // a suppressed planning failure must not drop it.
+    GpuTransitionOverrides.tagAqeQueryStageExchanges(sparkPlan)
+    GpuOverrideUtil.tryOverride { plan =>
+      // Note that we disregard the GPU plan returned here and instead rely on side effects of
+      // tagging the underlying SparkPlan.
+      val converted = GpuOverrides().applyWithContext(plan, Some("AQE Query Stage Prep"))
+      DriverlessBroadcastStage.tagEligibleBuilds(plan, converted)
+      // return the original plan which is now modified as a side-effect of invoking GpuOverrides
+      plan
+    }(sparkPlan)
+  }
+}
+
+case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPlan] with Logging {
+
+  // Spark calls this method once for the whole plan when AQE is off. When AQE is on, it
+  // gets called once for each query stage (where a query stage is an `Exchange`).
+  override def apply(sparkPlan: SparkPlan): SparkPlan =
+    GpuOverrideUtil.withActiveSession(sparkSession) {
+      GpuOverrideUtil.tryOverride { plan =>
+        applyWithContext(plan, None)
+      }(sparkPlan)
+    }
+
+  private[rapids] def applyWithContext(
+      plan: SparkPlan,
+      context: Option[String]): SparkPlan = {
+    val conf = new RapidsConf(plan.conf)
+    if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
+      GpuOverrides.logDuration(conf.shouldExplain,
+        t => f"Plan conversion to the GPU took $t%.2f ms") {
+        var updatedPlan = updateForAdaptivePlan(plan, conf)
+        updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
+        updatedPlan = applyOverrides(updatedPlan, conf)
+        if (conf.logQueryTransformations) {
+          val logPrefix = context.map(str => s"[$str]").getOrElse("")
+          logWarning(s"${logPrefix}Transformed query:" +
+            s"\nOriginal Plan:\n$plan\nTransformed Plan:\n$updatedPlan")
+        }
+        updatedPlan
+      }
+    } else if (conf.isSqlEnabled && conf.isSqlExplainOnlyEnabled) {
+      // this mode logs the explain output and returns the original CPU plan
+      var updatedPlan = updateForAdaptivePlan(plan, conf)
+      updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
+      GpuOverrides.explainCatalystSQLPlan(updatedPlan, conf)
+      plan
+    } else {
+      plan
+    }
+  }
+
+  private def updateForAdaptivePlan(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
+    if (plan.conf.adaptiveExecutionEnabled) {
+      // AQE can cause Spark to inject undesired CPU shuffles into the plan because GPU and CPU
+      // distribution expressions are not semantically equal.
+      var newPlan = GpuOverrides.removeExtraneousShuffles(plan, conf)
+
+      // Some Spark implementations are caching CPU exchanges for reuse which can be problematic
+      // when the RAPIDS Accelerator replaces the original exchange.
+      if (conf.isAqeExchangeReuseFixupEnabled && plan.conf.exchangeReuseEnabled) {
+        newPlan = GpuOverrides.fixupCpuReusedExchanges(newPlan)
+      }
+
+      // AQE can cause ReusedExchangeExec instance to cache the wrong aggregation buffer type
+      // compared to the desired buffer type from a reused GPU shuffle.
+      GpuOverrides.fixupReusedExchangeOutputs(newPlan)
+    } else {
+      plan
+    }
+  }
+
+  /** Delegates to `GpuOverrides.isDeltaLakeMetadataQuery` on the companion object. */
+  def isDeltaLakeMetadataQuery(plan: SparkPlan, detectDeltaCheckpoint: Boolean): Boolean =
+    GpuOverrides.isDeltaLakeMetadataQuery(plan, detectDeltaCheckpoint)
+
+  private def tagPlanForOverrides(
+      plan: SparkPlan,
+      conf: RapidsConf): GpuOverrides.PlanTagResult = {
     val wrap = GpuOverrides.wrapAndTagPlan(plan, conf)
     val detectDeltaCheckpoint = conf.isDetectDeltaCheckpointQueries
     if (conf.isDetectDeltaLogQueries && isDeltaLakeMetadataQuery(plan, detectDeltaCheckpoint)) {
@@ -1403,30 +1422,39 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
     }
     val reasonsToNotReplaceEntirePlan = wrap.getReasonsNotToReplaceEntirePlan
     if (conf.allowDisableEntirePlan && reasonsToNotReplaceEntirePlan.nonEmpty) {
-      if (conf.shouldExplain) {
-        logWarning("Can't replace any part of this plan due to: " +
-            s"${reasonsToNotReplaceEntirePlan.mkString(",")}")
-      }
-      plan
+      GpuOverrides.PlanDisabled(reasonsToNotReplaceEntirePlan)
     } else {
       val optimizations = GpuOverrides.getOptimizations(wrap, conf)
       wrap.runAfterTagRules()
-      if (conf.shouldExplain) {
-        wrap.tagForExplain()
-        val explain = wrap.explain(conf.shouldExplainAll)
-        if (explain.nonEmpty) {
-          logWarning(s"\n$explain")
-          if (conf.optimizerShouldExplainAll && optimizations.nonEmpty) {
-            logWarning(s"Cost-based optimizations applied:\n${optimizations.mkString("\n")}")
+      GpuOverrides.PlanTagged(wrap, optimizations)
+    }
+  }
+
+  private def applyOverrides(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
+    tagPlanForOverrides(plan, conf) match {
+      case GpuOverrides.PlanDisabled(reasonsToNotReplaceEntirePlan) =>
+        if (conf.shouldExplain) {
+          logWarning("Can't replace any part of this plan due to: " +
+              s"${reasonsToNotReplaceEntirePlan.mkString(",")}")
+        }
+        plan
+      case GpuOverrides.PlanTagged(wrap, optimizations) =>
+        if (conf.shouldExplain) {
+          wrap.tagForExplain()
+          val explain = wrap.explain(conf.shouldExplainAll)
+          if (explain.nonEmpty) {
+            logWarning(s"\n$explain")
+            if (conf.optimizerShouldExplainAll && optimizations.nonEmpty) {
+              logWarning(s"Cost-based optimizations applied:\n${optimizations.mkString("\n")}")
+            }
           }
         }
-      }
-      val convertedPlan = GpuOverrides.doConvertPlan(wrap, conf, optimizations)
-      if (conf.isTagLoreIdEnabled) {
-        GpuLore.tagForLore(convertedPlan, conf)
-      } else {
-        convertedPlan
-      }
+        val convertedPlan = GpuOverrides.doConvertPlan(wrap, conf, optimizations)
+        if (conf.isTagLoreIdEnabled) {
+          GpuLore.tagForLore(convertedPlan, conf)
+        } else {
+          convertedPlan
+        }
     }
   }
 }

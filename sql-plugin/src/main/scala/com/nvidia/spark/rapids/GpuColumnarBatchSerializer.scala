@@ -171,13 +171,17 @@ class GpuColumnarBatchSerializer(metrics: Map[String, GpuMetric], dataTypes: Arr
                                  kudoMeasureBufferCopy: Boolean)
   extends Serializer with Serializable {
 
+  /**
+   * Whether this serializer writes with `KudoGpuSerializerInstance`, which needs each batch
+   * with columns sliced and serialized on the GPU by the partitioner.
+   */
+  def needsKudoGPUSlicing: Boolean = useKudo && kudoMode == ShuffleKudoMode.GPU
+
   override def newInstance(): SerializerInstance = {
-    if (useKudo) {
-      if (kudoMode == ShuffleKudoMode.GPU) {
-        new KudoGpuSerializerInstance(metrics, dataTypes)
-      } else {
-        new KudoSerializerInstance(metrics, dataTypes, kudoMeasureBufferCopy)
-      }
+    if (needsKudoGPUSlicing) {
+      new KudoGpuSerializerInstance(metrics, dataTypes)
+    } else if (useKudo) {
+      new KudoSerializerInstance(metrics, dataTypes, kudoMeasureBufferCopy)
     } else {
       new GpuColumnarBatchSerializerInstance(metrics)
     }
@@ -576,7 +580,11 @@ private class KudoGpuSerializerInstance(
                 remaining = remaining - read
               }
               flush()
-            case _ =>
+            case other =>
+              // Writing nothing would lose the batch's rows. A reader would find no block, or a
+              // block with no batch, which only the RAPIDS threaded reader rejects.
+              throw new IllegalStateException("The GPU kudo serializer writes only batches " +
+                s"serialized on the GPU, but got a column of ${other.getClass.getName}")
           }
         } else {
           dataSize += KudoSerializer.writeRowCountToStream(out, batch.numRows())

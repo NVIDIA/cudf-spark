@@ -44,6 +44,7 @@ import org.apache.iceberg.parquet.GpuParquetIO;
 import org.apache.iceberg.schema.SchemaWithPartnerVisitor;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType;
 import org.apache.iceberg.spark.source.GpuSparkScan;
 import org.apache.iceberg.types.Type;
@@ -86,6 +87,16 @@ public interface IcebergShimUtils {
         throw new UnsupportedOperationException("Iceberg initial defaults are not supported");
     }
 
+    /** Returns whether this field has an Iceberg v3 write default. */
+    default boolean hasWriteDefault(Types.NestedField field) {
+        return false;
+    }
+
+    /** Creates an accessor for defaults present in the data writer schema. */
+    default IcebergDefaultAccessor newDefaultAccessor() {
+        return (field, sparkField) -> sparkField;
+    }
+
     /**
      * Prunes a Parquet schema while preserving the validity of default-only containers.
      *
@@ -104,10 +115,20 @@ public interface IcebergShimUtils {
      * field with an initial default. Later shims can use their default-aware native filters.
      */
     default IntPredicate rowGroupFilter(
-            ParquetFileReader reader, Schema requiredSchema, MessageType fileSchema,
-            Expression filter, boolean caseSensitive, GpuMetric dictFilterTime) {
+            ParquetFileReader reader, IcebergInputFile inputFile, ParquetReadOptions options,
+            Schema requiredSchema, MessageType fileSchema, Expression filter,
+            boolean caseSensitive, GpuMetric dictFilterTime, GpuMetric dictLoadTime,
+            GpuMetric bloomFilterTime, GpuMetric bloomLoadTime,
+            int dictHeaderReadBytes, int dictMaxInitialReadBytes, int dictMaxPageBytes) {
         return ParquetReadUtils.rowGroupFilter(
-                reader, requiredSchema, fileSchema, filter, caseSensitive, dictFilterTime);
+                reader, inputFile, options, requiredSchema, fileSchema, filter, caseSensitive,
+                dictFilterTime, dictLoadTime, bloomFilterTime, bloomLoadTime,
+                dictHeaderReadBytes, dictMaxInitialReadBytes, dictMaxPageBytes);
+    }
+
+    /** Iceberg 1.6 does not expose bloom lengths; read the header to find the body size. */
+    default int bloomFilterLength(ColumnChunkMetaData column) {
+        return -1;
     }
 
     /**
