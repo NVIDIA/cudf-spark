@@ -33,7 +33,7 @@ public interface GpuDataWriter extends DataWriter<ColumnarBatch> {
   /**
    * Writes a batch of records with associated row metadata.
    *
-   * <p>Unlike {@link #write(ColumnarBatch)} and {@link GpuDeltaWriter}, implementations borrow
+   * <p>Unlike {@code write(ColumnarBatch)} and {@code GpuDeltaWriter}, implementations borrow
    * both {@code metadata} and {@code record} and leave closing them to the caller.
    */
   default void write(ColumnarBatch metadata, ColumnarBatch record) throws IOException {
