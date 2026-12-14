@@ -57,3 +57,10 @@
 - [CPU CI](../cpu-ci.sh) runs these helper tests for changes matching `helper_tests`
   in [paths.json](paths.json). Cover selection, failed-only retries and cleanup
   without allocating clusters.
+- **Java/Scala package & artifact renames (e.g. `#17434`):** When renaming plugin packages,
+  Spark entry-point classes, or shaded JAR artifact names, audit and update
+  [test.sh](../../../jenkins/databricks/test.sh) (`RapidsShuffleManager`),
+  [common_vars.sh](../../../jenkins/databricks/common_vars.sh) (`PCBS_CONF`),
+  [cudf_udf_test.sh](../../../jenkins/databricks/cudf_udf_test.sh) (`rapids-4-spark_*.jar`),
+  and [workload_v2.py](../../../jenkins/databricks/workload_v2.py) (`PLUGIN_JAR_RE`), and add
+  `[databricks]` to the PR title if the migration diff does not touch a Databricks-matched path.
