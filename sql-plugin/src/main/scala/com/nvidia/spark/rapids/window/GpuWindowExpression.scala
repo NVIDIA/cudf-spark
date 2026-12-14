@@ -913,6 +913,8 @@ private[window] final class RetryableScalar extends AutoCloseable {
 
   def get: Option[Scalar] = current
 
+  // Expects either a freshly owned Scalar (refCount 1) or the already-owned current/checkpointed
+  // reference without an extra incRefCount().
   def update(next: Option[Scalar]): Unit = {
     current.foreach { prev =>
       if (!containsRef(next, prev) && (!hasCheckpoint || !containsRef(checkpointed, prev))) {

@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.window
 
-import ai.rapids.cudf.{DType, Scalar}
+import ai.rapids.cudf.{ColumnVector, DType, Scalar}
 import com.nvidia.spark.rapids.Arm.withResource
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -135,5 +135,84 @@ class RetryableScalarSuite extends AnyFunSuite {
       assert(state.get.exists(_ eq scalar))
     }
     assert(scalar.getScalarHandle === 0L)
+  }
+
+  private def verifyScalarUnsupportedByEquals(makeScalar: () => Scalar): Unit = {
+    var first: Scalar = null
+    var second: Scalar = null
+    withResource(new RetryableScalar) { state =>
+      first = makeScalar()
+      state.update(Some(first))
+      state.checkpoint()
+
+      second = makeScalar()
+      state.update(Some(second))
+      assert(first ne second)
+      intercept[IllegalStateException] {
+        first.equals(second)
+      }
+
+      state.restore()
+      assert(second.getScalarHandle === 0L)
+      assert(first.getScalarHandle !== 0L)
+      assert(state.get.exists(_ eq first))
+
+      state.checkpoint()
+      second = makeScalar()
+      state.update(Some(second))
+      state.clearCheckpoint()
+      assert(first.getScalarHandle === 0L)
+      assert(second.getScalarHandle !== 0L)
+      assert(state.get.exists(_ eq second))
+    }
+    assert(second.getScalarHandle === 0L)
+  }
+
+  test("handles scalars whose Scalar.equals throws IllegalStateException") {
+    verifyScalarUnsupportedByEquals { () =>
+      Scalar.durationFromLong(DType.DURATION_MICROSECONDS, 42L)
+    }
+    verifyScalarUnsupportedByEquals { () =>
+      withResource(ColumnVector.fromInts(1)) { col =>
+        Scalar.structFromColumnViews(col)
+      }
+    }
+  }
+
+  test("update(None), repeated checkpoint, and no-op restore/clearCheckpoint transitions") {
+    var first: Scalar = null
+    var second: Scalar = null
+    withResource(new RetryableScalar) { state =>
+      // No-op restore and clearCheckpoint when no checkpoint is active.
+      first = Scalar.fromBool(false)
+      state.update(Some(first))
+      state.restore()
+      state.clearCheckpoint()
+      assert(first.getScalarHandle !== 0L)
+      assert(state.get.exists(_ eq first))
+
+      // update(None) under checkpoint keeps checkpointed open for restore, and clearCheckpoint
+      // closes it.
+      state.checkpoint()
+      state.update(None)
+      assert(first.getScalarHandle !== 0L)
+      assert(state.get.isEmpty)
+      state.restore()
+      assert(first.getScalarHandle !== 0L)
+      assert(state.get.exists(_ eq first))
+
+      // Repeated checkpoint closes previously checkpointed scalar when current moved on.
+      state.checkpoint()
+      second = Scalar.fromBool(false)
+      state.update(Some(second))
+      state.checkpoint()
+      assert(first.getScalarHandle === 0L)
+      assert(second.getScalarHandle !== 0L)
+
+      state.update(None)
+      state.clearCheckpoint()
+      assert(second.getScalarHandle === 0L)
+      assert(state.get.isEmpty)
+    }
   }
 }
