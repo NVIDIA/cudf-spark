@@ -25,8 +25,8 @@ shows its build and test logs. Failed or missing results block the **GPU CI gate
 
 [paths.json](paths.json) separates the CPU helper-test paths from the cluster
 selection and narrowing rules (`cluster.include_regex`, `cluster.exclude_regex`,
-`cluster.exclusive_files`, `cluster.delta_only`, `cluster.single_runtime`,
-`cluster.targeted`, and `cluster.build_only_prefixes`). Narrowing rules are read
+`cluster.exclusive_files`, `cluster.execution_files`, `cluster.delta_only`,
+`cluster.single_runtime`, `cluster.targeted`, and `cluster.build_only_prefixes`). Narrowing rules are read
 strictly from the target base branch so a PR cannot weaken its own coverage; older
 target branches without optional narrowing sections fail closed to full
 `CI_PART1`/`CI_PART2` across all supported DBRs.

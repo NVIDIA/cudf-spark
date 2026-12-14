@@ -1183,17 +1183,25 @@ def test_impact_zero():
     def test_databricks_cluster_exclude_regex_and_base_defense_in_depth(self):
         db_mod = runpy.run_path(str(source.HERE / "select-impact.py"))
         db_select, cluster_impact = db_mod["select"], db_mod["cluster_impact"]
-        # Controller cluster.exclude_regex excludes offline helper tests & .github/workflows/* while keeping runtime scripts triggering.
+        # Controller cluster.exclude_regex excludes offline helper tests & unrelated .github/workflows/*
+        # while preserving GPU CI coverage for runtime/execution scripts.
         self.assertFalse(cluster_impact([b"jenkins/databricks/tests/readiness_selection_test.py"]))
         self.assertFalse(cluster_impact([b".github/workflows/databricks-ci/test_source.py"]))
-        self.assertFalse(cluster_impact([b".github/workflows/databricks-ci/attempts.py"]))
+        self.assertFalse(cluster_impact([b".github/workflows/databricks-ci/select-impact.py"]))
         self.assertFalse(cluster_impact([b".github/workflows/databricks-cleanup.yml"]))
         self.assertTrue(cluster_impact([b"jenkins/databricks/test.sh"]))
+        self.assertTrue(cluster_impact([b".github/workflows/databricks-ci/attempts.py"]))
+        self.assertTrue(cluster_impact([b".github/workflows/databricks-ci/workload.py"]))
+        self.assertTrue(cluster_impact([b".github/workflows/databricks-ci.yml"]))
 
         for path in ("jenkins/databricks/tests/readiness_selection_test.py",
                      ".github/workflows/databricks-ci/test_source.py",
-                     ".github/workflows/databricks-ci/attempts.py",
-                     ".github/workflows/gpu-premerge.yml"):
+                     ".github/workflows/databricks-ci/select-impact.py",
+                     ".github/workflows/databricks-ci/paths.json",
+                     ".github/workflows/gpu-ci/impact-rules.json",
+                     ".github/workflows/gpu-ci/select_impact.py",
+                     ".github/workflows/gpu-premerge.yml",
+                     ".github/workflows/auto-merge.yml"):
             with self.subTest(excluded_path=path):
                 head = self.commit_from(self.base, {path: "# test edit\n"})
                 merge = self.make_merge(self.base, head)
@@ -1201,6 +1209,30 @@ def test_impact_zero():
                 self.assertFalse(plan["run"])
                 if path.startswith(".github/workflows/"):
                     self.assertEqual(self.plan(self.base, merge), {"unit": [], "integration": {}})
+
+        # Scripts that directly control standalone test execution override .github/workflows/* ignore_paths.
+        exec_cases = (
+            (".github/workflows/gpu-ci/check-reports.py", {"unit": None, "integration": {}}, False),
+            (".github/workflows/gpu-ci/it.sh", {"unit": [], "integration": None}, False),
+            (".github/workflows/gpu-ci/it.py", {"unit": [], "integration": None}, False),
+            (".github/workflows/gpu-ci/run-group.sh", {"unit": None, "integration": None}, False),
+            (".github/workflows/gpu-ci/verify-group.sh", {"unit": None, "integration": None}, False),
+            (".github/workflows/gpu-ci/build-local-image.sh", {"unit": None, "integration": None}, False),
+            (".github/workflows/gpu-ci/cache-key.sh", {"unit": None, "integration": None}, False),
+            (".github/workflows/gpu-ci/select-image.py", {"unit": None, "integration": None}, False),
+            (".github/workflows/gpu-ci-worker.yml", {"unit": None, "integration": None}, False),
+            (".github/workflows/gpu-ci-lane.yml", {"unit": None, "integration": None}, False),
+            (".github/workflows/databricks-ci/workload.py", {"unit": [], "integration": {}}, True),
+            (".github/workflows/databricks-ci/capture_console.py", {"unit": [], "integration": {}}, True),
+            (".github/workflows/databricks-ci/attempts.py", {"unit": [], "integration": {}}, True),
+            (".github/workflows/databricks-ci.yml", {"unit": [], "integration": {}}, True),
+        )
+        for path, expected_standalone, expected_db in exec_cases:
+            with self.subTest(exec_script=path):
+                head = self.commit_from(self.base, {path: "# runtime edit\n"})
+                merge = self.make_merge(self.base, head)
+                self.assertEqual(self.plan(self.base, merge), expected_standalone)
+                self.assertEqual(db_select(self.root, self.base, head, merge, "Update exec script")["run"], expected_db)
 
         # Base+control defense-in-depth: if base paths.json lacks exclude_regex, PR head cannot self-exclude.
         repo = source.HERE.parents[2]
@@ -1576,7 +1608,7 @@ class SourceTest(unittest.TestCase):
             ([python, db], {}, it_target, True),
             ([scala, python], ut_target, it_target, False),
             ([scala, python, db], ut_target, it_target, True),
-            ([".github/workflows/gpu-ci/check-reports.py", python, db], {}, it_target, True),
+            ([".github/workflows/gpu-ci/check-reports.py", python, db], ut_full, it_target, True),
             ([scala, "integration_tests/pytest.ini"], ut_target, it_full, False),
             ([".github/workflows/gpu-premerge.yml", ".github/workflows/databricks-ci/paths.json"], {}, {}, False),
             ([db], {}, {}, True),

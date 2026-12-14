@@ -703,19 +703,126 @@ sys.exit(int(sys.argv[1]))
                 self.assertNotIn("targeted_skipped_ok", res)
                 self.assertEqual(calls, expected_calls)
 
-        # _merge_consoles preserves bounded per-pass output from targeted + every fallback part.
+        # _merge_consoles preserves bounded per-pass output and console_filter redaction invariants.
         with tempfile.TemporaryDirectory() as tmp_cons:
-            cons = Path(tmp_cons) / "console.json"
+            cons_dir = Path(tmp_cons)
+            cons = cons_dir / "console.json"
             driver._merge_consoles(cons, [
-                ("targeted (TARGETED)", [b"targeted-out\n", b"", b"", b""]),
-                ("fallback (CI_PART2)", [b"part2-out\n", b"part2-err\n", b"", b""]),
-                ("fallback (CI_PART1)", [b"part1-out\n", b"", b"", b""]),
+                ("targeted (TARGETED)", [b"[INFO] targeted-out\n", b"", b"", b""]),
+                ("fallback (CI_PART2)", [b"[INFO] part2-out\n", b"[INFO] part2-err\n", b"", b""]),
+                ("fallback (CI_PART1)", [b"[INFO] part1-out\n", b"", b"", b""]),
+            ])
+            snap = snapshot(cons_dir, True, True)
+            self.assertIn("=== targeted (TARGETED) ===", snap["stdout"])
+            self.assertIn("[INFO] targeted-out", snap["stdout"])
+            self.assertIn("[INFO] part2-out", snap["stdout"])
+            self.assertIn("[INFO] part1-out", snap["stdout"])
+            self.assertIn("[INFO] part2-err", snap["stderr"])
+
+            # Mid-line cut across password=secret: place the raw cut right after "password=" so an
+            # unaligned slice would leak midline-secret-value, and verify line-aligned drop + marker.
+            header_len = len(b"=== fallback (CI_PART1) ===\n")
+            per_pass_2 = (128 * 1024 - 1) // 2
+            secret_tail = b"midline-secret-value\n"
+            after_midline = b"[INFO] public after midline\n"
+            raw_budget = per_pass_2 - header_len
+            pad_line = b"[INFO] " + (b"padding word " * 8) + b"ok\n"
+            midline_fill = pad_line * ((raw_budget - len(secret_tail) - len(after_midline)) // len(pad_line))
+            midline_tail = secret_tail + midline_fill + after_midline
+            extra_pad = raw_budget - len(midline_tail)
+            midline_stream = (b"x" * 2048) + b"\npassword=" + midline_tail + (b"y" * extra_pad)
+            # Confirm raw slicing without line alignment would have landed right on midline-secret-value.
+            self.assertTrue(midline_stream[-raw_budget:].startswith(b"midline-secret-value\n"))
+            driver._merge_consoles(cons, [
+                ("targeted (TARGETED)", [b"[INFO] targeted ok\n", b"", b"", b""]),
+                ("fallback (CI_PART1)", [midline_stream, b"", b"", b""]),
             ])
             merged = driver._read_console(cons)
-            self.assertIn(b"targeted-out", merged[0])
-            self.assertIn(b"part2-out", merged[0])
-            self.assertIn(b"part1-out", merged[0])
-            self.assertIn(b"part2-err", merged[1])
+            self.assertNotIn(b"midline-secret-value", merged[0])
+            self.assertIn(b"bytes omitted ...]", merged[0])
+            snap = snapshot(cons_dir, True, True)
+            self.assertNotIn("midline-secret-value", "\n".join(snap["stdout"]))
+            self.assertIn("[... omitted ...]", snap["stdout"])
+            self.assertIn("[INFO] public after midline", snap["stdout"])
+
+            # Line-boundary cuts that drop the opening line of multi-line private blocks must still
+            # suppress orphan continuation lines via the omission marker until the next record.
+            multiline_cases = [
+                ("colon-opener", b"password:\n", b"orphan-colon-secret\n", b"[INFO] after colon\n"),
+                ("xtrace-opener", b"+ echo $SECRET\n", b"orphan-xtrace-secret\n", b"[INFO] after xtrace\n"),
+                ("yaml-block", b"secret: |\n", b"  orphan-yaml-secret\n", b"[INFO] after yaml\n"),
+                ("folded-header", b"Authorization:\n", b"  orphan-header-secret\n", b"[INFO] after header\n"),
+                ("quoted-block", b'token = "\n', b'orphan-quoted-secret\n"\n', b"[INFO] after quoted\n"),
+                ("xml-block", b"<password>\n", b"orphan-xml-secret\n</password>\n", b"[INFO] after xml\n"),
+                ("pem-block", b"-----BEGIN PRIVATE KEY-----\n",
+                 b"orphan-pem-secret\n-----END PRIVATE KEY-----\n", b"[INFO] after pem\n"),
+                ("encoded-record", b"secret:\n", b"[INFO] orphan-encoded-token\n", b"[INFO] after encoded\n"),
+            ]
+            for label, opener, orphan, after in multiline_cases:
+                with self.subTest(multiline_cut=label):
+                    # Place opener just before the kept window so opener is dropped while orphan + after remain.
+                    approx_marker = len(b"[... 100000 bytes omitted ...]\n")
+                    avail = per_pass_2 - header_len - approx_marker
+                    body_tail = orphan + after
+                    pad_entry = b"[INFO] " + (b"padding word " * 8) + b"ok\n"
+                    target_fill = avail - len(body_tail)
+                    full_reps = max(0, (target_fill - 24) // len(pad_entry))
+                    rem = target_fill - full_reps * len(pad_entry)
+                    tail_pad = b"[INFO] " + (b"p" * max(1, rem - len(b"[INFO]  ok\n"))) + b" ok\n"
+                    extra_lines = pad_entry * full_reps + tail_pad
+                    stream = (b"P" * 2048 + b"\n") + opener + body_tail + extra_lines
+                    self.assertGreater(header_len + len(stream), per_pass_2)
+                    driver._merge_consoles(cons, [
+                        ("targeted (TARGETED)", [b"[INFO] targeted ok\n", b"", b"", b""]),
+                        ("fallback (CI_PART1)", [stream, b"", b"", b""]),
+                    ])
+                    merged = driver._read_console(cons)
+                    self.assertNotIn(opener, merged[0])
+                    self.assertIn(orphan, merged[0])
+                    snap = snapshot(cons_dir, True, True)
+                    joined = "\n".join(snap["stdout"])
+                    self.assertNotIn("orphan-", joined)
+                    self.assertIn(after.decode().strip(), snap["stdout"])
+
+            # Single giant line without newlines exceeding per_pass drops all bytes without leaking.
+            giant = b"password=" + b"S" * (128 * 1024)
+            driver._merge_consoles(cons, [
+                ("targeted (TARGETED)", [b"[INFO] targeted ok\n", b"", b"", b""]),
+                ("fallback (CI_PART1)", [giant, b"", b"", b""]),
+            ])
+            snap = snapshot(cons_dir, True, True)
+            self.assertNotIn("SSSS", "\n".join(snap["stdout"]))
+            self.assertIn("[... omitted ...]", snap["stdout"])
+
+            # Full 3-pass oversized streams across all 4 channels stay under console_filter.snapshot caps.
+            big_log = (b"[INFO] " + (b"log entry " * 10) + b"ok\n") * 2000
+            big_diag = (b"[ERROR] " + (b"diag entry " * 10) + b"end\n") * 600
+            driver._merge_consoles(cons, [
+                ("targeted (TARGETED)", [big_log, big_log, big_diag, big_diag]),
+                ("fallback (CI_PART2)", [big_log, big_log, big_diag, big_diag]),
+                ("fallback (CI_PART1)", [big_log, big_log, big_diag, big_diag]),
+            ])
+            merged = driver._read_console(cons)
+            for chunk, cap in zip(merged, (128 * 1024, 128 * 1024, 32 * 1024, 32 * 1024)):
+                self.assertLessEqual(len(chunk), cap)
+                self.assertIn(b"bytes omitted ...]", chunk)
+            snap = snapshot(cons_dir, True, False)
+            self.assertIn("=== targeted (TARGETED) ===", snap["diagnostics"])
+            self.assertIn("=== fallback (CI_PART2) ===", snap["diagnostics"])
+            self.assertIn("=== fallback (CI_PART1) ===", snap["diagnostics"])
+
+            # _read_console rejects symlinks and oversized receipts; _merge_consoles does not follow symlinks.
+            victim = cons_dir / "victim.txt"
+            victim.write_text("untouched")
+            sym = cons_dir / "sym-console.json"
+            sym.symlink_to(victim)
+            self.assertIsNone(driver._read_console(sym))
+            oversized = cons_dir / "oversized.json"
+            oversized.write_bytes(b" " * (512 * 1024 + 1))
+            self.assertIsNone(driver._read_console(oversized))
+            driver._merge_consoles(sym, [("targeted (TARGETED)", [b"[INFO] safe\n", b"", b"", b""])])
+            self.assertEqual(victim.read_text(), "untouched")
+            self.assertFalse(sym.is_symlink())
 
         # fallback_modes_for mirrors all 4 test.sh DB_TEST_LAYOUT=timed guards.
         with tempfile.TemporaryDirectory() as tmp_split:

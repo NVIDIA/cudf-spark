@@ -135,10 +135,12 @@ def _load_cluster_rules(repo=None, base=None):
     """Read cluster path and narrowing rules, enforcing target-branch policy when available."""
     rules = json.loads((HERE / "paths.json").read_text())["cluster"]
     patterns, exclusive = list(rules["include_regex"]), list(rules["exclusive_files"])
+    execution_files = list(rules.get("execution_files", []))
     exclude_patterns = list(rules.get("exclude_regex", []))
     ignored = list(json.loads((GPU_CI_DIR / "impact-rules.json").read_text())["ignore_paths"])
-    if not (isinstance(patterns, list) and patterns and isinstance(exclusive, list) and isinstance(ignored, list)
-            and all(isinstance(s, str) and s for s in patterns + exclusive + ignored)):
+    if not (isinstance(patterns, list) and patterns and isinstance(exclusive, list)
+            and isinstance(execution_files, list) and isinstance(ignored, list)
+            and all(isinstance(s, str) and s for s in patterns + exclusive + execution_files + ignored)):
         raise ValueError("Invalid GPU ignore paths or Databricks cluster rules")
     _compile_regex_list(exclude_patterns, "Databricks cluster.exclude_regex")
     delta_only = _parse_delta_only(rules.get("delta_only"), "Databricks cluster.delta_only")
@@ -163,14 +165,17 @@ def _load_cluster_rules(repo=None, base=None):
                 raise ValueError("Invalid base Databricks cluster rules")
             base_patterns = base_cluster.get("include_regex")
             base_exclusive = base_cluster.get("exclusive_files")
+            base_execution = base_cluster.get("execution_files", [])
             if not (isinstance(base_patterns, list) and base_patterns and isinstance(base_exclusive, list)
-                    and all(isinstance(s, str) and s for s in base_patterns + base_exclusive)):
+                    and isinstance(base_execution, list)
+                    and all(isinstance(s, str) and s for s in base_patterns + base_exclusive + base_execution)):
                 raise ValueError("Invalid base Databricks cluster rules")
             base_exclude = base_cluster.get("exclude_regex", [])
             _compile_regex_list(base_exclude, "base Databricks cluster.exclude_regex")
             # Preserve every trigger rule on base, and intersect exclude_regex so a PR cannot exclude itself.
             patterns = list(dict.fromkeys([*base_patterns, *patterns]))
             exclusive = list(dict.fromkeys([*base_exclusive, *exclusive]))
+            execution_files = list(dict.fromkeys([*base_execution, *execution_files]))
             base_exclude_set = set(base_exclude)
             exclude_patterns = [pat for pat in exclude_patterns if pat in base_exclude_set]
             # Read narrowing rules strictly from base (older bases without optional keys fail closed to None).
@@ -182,18 +187,22 @@ def _load_cluster_rules(repo=None, base=None):
             build_only_prefixes = _parse_build_only_prefixes(
                 base_cluster.get("build_only_prefixes"), "base Databricks cluster.build_only_prefixes"
             )
-    return patterns, exclusive, exclude_patterns, ignored, delta_only, single_runtime, targeted, build_only_prefixes
+    return (patterns, exclusive, execution_files, exclude_patterns, ignored,
+            delta_only, single_runtime, targeted, build_only_prefixes)
 
 
-def _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns):
-    """Filter out shared ignore_paths and non-exclusive cluster.exclude_regex paths."""
+def _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns, execution_files=()):
+    """Filter out shared ignore_paths and non-protected cluster.exclude_regex paths."""
     exclude_re = re.compile("|".join(f"(?:{p})" for p in exclude_patterns), re.DOTALL) if exclude_patterns else None
-    exclusive_set = set(exclusive)
+    protected = set(exclusive) | set(execution_files)
     result = []
     for path in map(os.fsdecode, paths):
+        if path in protected:
+            result.append(path)
+            continue
         if matches_ignore(path, ignored):
             continue
-        if path not in exclusive_set and exclude_re is not None and exclude_re.search(path):
+        if exclude_re is not None and exclude_re.search(path):
             continue
         result.append(path)
     return result
@@ -201,10 +210,11 @@ def _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns):
 
 def cluster_impact(paths, *, repo=None, base=None):
     """Decide whether the non-documentation paths need a Databricks cluster."""
-    patterns, exclusive, exclude_patterns, ignored, _, _, _, _ = _load_cluster_rules(repo, base)
+    patterns, exclusive, execution_files, exclude_patterns, ignored, _, _, _, _ = _load_cluster_rules(repo, base)
     match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
-    for path in _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns):
-        if path in exclusive or match.search(path):
+    protected = set(exclusive) | set(execution_files)
+    for path in _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns, execution_files):
+        if path in protected or match.search(path):
             return True
     return False
 
@@ -633,11 +643,12 @@ def select(repo, base, head, merge, title):
                     )
                     if not allowed_regular:
                         unsafe_mode_paths.add(raw_path.decode("utf-8", errors="surrogateescape"))
-                (patterns, exclusive, exclude_patterns, ignored, delta_only,
+                (patterns, exclusive, execution_files, exclude_patterns, ignored, delta_only,
                  single_runtime, targeted, build_only_prefixes) = _load_cluster_rules(repo, base)
-                effective = _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns)
+                effective = _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns, execution_files)
                 match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
-                path_run = any(path in exclusive or match.search(path) for path in effective)
+                protected = set(exclusive) | set(execution_files)
+                path_run = any(path in protected or match.search(path) for path in effective)
                 run = path_run or force_db
                 reason = "databricks-path" if path_run else ("databricks-title" if force_db else "no-databricks-impact")
                 if run and not (unsafe_mode_paths & set(effective)):

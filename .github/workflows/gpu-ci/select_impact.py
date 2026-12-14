@@ -131,9 +131,9 @@ def load_rules(root, base):
     if not isinstance(rules["ignore_paths"], list) or not all(isinstance(p, str) and p for p in rules["ignore_paths"]):
         raise ValueError("Invalid GPU ignore paths")
     owners = rules["file_owners"]
-    if not isinstance(owners, dict) or any(not isinstance(k, str) or not k or v not in ("unit", "integration")
+    if not isinstance(owners, dict) or any(not isinstance(k, str) or not k or v not in ("unit", "integration", "full")
                                            for k, v in owners.items()):
-        raise ValueError("file_owners must map exact paths to unit or integration")
+        raise ValueError("file_owners must map exact paths to unit, integration, or full")
 
     module_routes = _validate_module_routes(rules.get("module_routes", {}))
     valid_path_owners = BUILTIN_PATH_OWNERS | set(module_routes)
@@ -199,7 +199,7 @@ def db_only_files(root, base, paths, *, pattern_db_paths=()):
     return hits_exclusive | extra
 
 
-def modified_files(root, base, merge, ignored):
+def modified_files(root, base, merge, ignored, *, file_owners=()):
     """Return non-doc A/M/D regular-file edits and modes; None means cannot safely narrow."""
     if not all(re.fullmatch(r"[0-9a-f]{40}", rev) for rev in (base, merge)):
         return None
@@ -213,7 +213,7 @@ def modified_files(root, base, merge, ignored):
         return None
     edits = {}
     for meta, path in zip(fields[::2], fields[1::2]):
-        if matches_ignore(path, ignored):
+        if path not in file_owners and matches_ignore(path, ignored):
             continue
         match = RAW_EDIT.fullmatch(meta)
         if not match:
@@ -322,7 +322,7 @@ def select_impact(root, base, merge, *, runtime):
         raise ValueError(f"Unknown test runtime: {runtime}")
     try:
         rules = load_rules(root, base)
-        paths = modified_files(root, base, merge, rules["ignore_paths"])
+        paths = modified_files(root, base, merge, rules["ignore_paths"], file_owners=rules["file_owners"])
         if paths is None:
             return full
         if not paths:
@@ -387,7 +387,10 @@ def select_impact(root, base, merge, *, runtime):
                 owner = rules["file_owners"][path]
                 if owner == "unit":
                     unit_full = unit_all_shims = True
+                elif owner == "integration":
+                    it_full = it_all_scalas = True
                 else:
+                    unit_full = unit_all_shims = True
                     it_full = it_all_scalas = True
                 continue
             if mode != "100644":

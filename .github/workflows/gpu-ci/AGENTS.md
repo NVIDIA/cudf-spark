@@ -5,9 +5,12 @@
 - [impact-rules.json](impact-rules.json) is the single declarative source of truth for
   standalone test impact selection (update JSON rules rather than hardcoding paths/phases in Python):
   - `ignore_paths`: non-workload globs ignored by both standalone and Databricks selectors
-    (including `.github/workflows/*`, so workflow/script/config edits run `CPU CI` rather than
-    full GPU suites).
-  - `file_owners`: exact paths needing full UT **or** IT (including known `100755` launchers).
+    (including `.github/workflows/*`, so unrelated workflows, configs, and selector/helper
+    edits run `CPU CI` rather than GPU suites; exact execution scripts in `file_owners` and
+    Databricks `cluster.execution_files` override this exclusion).
+  - `file_owners`: exact paths needing full UT (`"unit"`), full IT (`"integration"`), or both
+    (`"full"`), including known `100755` launchers and standalone GPU execution scripts under
+    `.github/workflows/` (overrides `ignore_paths`).
   - `path_owners`: path globs (`*` single-segment, `**` multi-directory) routing to `unit`,
     `integration`, `databricks_only`, `product_shim` (or legacy `databricks_shim`), or a named
     `module_routes` entry. Keep `integration_tests/src/main/{scala,java,spark*}`,

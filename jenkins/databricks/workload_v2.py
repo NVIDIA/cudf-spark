@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -281,18 +282,33 @@ def stage_launchers(revision, phase, work):
 
 
 def _read_console(path):
-    """Read a 4-stream base64 console.json produced by capture_console.py, or None."""
+    """Read a bounded 4-stream base64 console.json produced by capture_console.py, or None."""
+    cap = 512 * 1024
     try:
-        raw = json.loads(path.read_text(encoding="ascii"))
-        if isinstance(raw, list) and len(raw) == 4 and all(isinstance(s, str) for s in raw):
-            return [base64.b64decode(s.encode("ascii")) for s in raw]
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_size > cap:
+                return None
+            data = stream.read(cap + 1)
+        if len(data) > cap:
+            return None
+        raw = json.loads(data)
+        if not isinstance(raw, list) or len(raw) != 4 or not all(isinstance(s, str) for s in raw):
+            return None
+        streams = []
+        for encoded, max_kb in zip(raw, (129, 129, 33, 33)):
+            chunk = base64.b64decode(encoded, validate=True)
+            if len(chunk) > max_kb * 1024:
+                return None
+            streams.append(chunk)
+        return streams
     except (OSError, ValueError):
-        pass
-    return None
+        return None
 
 
 def _merge_consoles(destination, passes):
-    """Merge bounded per-pass console streams into destination so earlier passes stay visible."""
+    """Merge bounded per-pass console streams into destination while preserving filter framing."""
     limits = (128 * 1024, 128 * 1024, 32 * 1024, 32 * 1024)
     merged = []
     for idx, limit in enumerate(limits):
@@ -300,15 +316,38 @@ def _merge_consoles(destination, passes):
         if not non_empty:
             merged.append(b"")
             continue
-        per_pass = max(1024, limit // len(non_empty))
+        per_pass = (limit - (len(non_empty) - 1)) // len(non_empty)
         parts = []
         for label, data in non_empty:
             header = f"=== {label} ===\n".encode("utf-8")
-            body = data[-max(0, per_pass - len(header)):] if len(header) + len(data) > per_pass else data
-            parts.append(header + body)
+            if len(header) + len(data) <= per_pass:
+                parts.append(header + data)
+                continue
+            max_marker = f"[... {len(data)} bytes omitted ...]\n".encode("ascii")
+            avail = per_pass - len(header) - len(max_marker)
+            kept = data[-(avail + 1):].partition(b"\n")[2] if avail > 0 else b""
+            omitted = len(data) - len(kept)
+            marker = f"[... {omitted} bytes omitted ...]\n".encode("ascii")
+            parts.append(header + marker + kept)
         merged.append(b"\n".join(parts))
+    payload = json.dumps([base64.b64encode(c).decode("ascii") for c in merged]).encode("ascii")
+    tmp = destination.with_name(f".{destination.name}.tmp.{os.getpid()}")
     try:
-        destination.write_text(json.dumps([base64.b64encode(c).decode("ascii") for c in merged]), encoding="ascii")
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(payload)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, destination)
     except OSError:
         pass
 
@@ -412,14 +451,16 @@ def run_phase(plan, files, work):
                                 if remaining <= 0:
                                     raise subprocess.TimeoutExpired(command, budget_seconds)
                                 stage = phase
-                                rc = subprocess.run(fb_capture + command, cwd=HOME,
-                                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                                    stderr=subprocess.DEVNULL, env=fb_env, timeout=remaining).returncode
-                                saved_consoles.append((f"fallback ({fb_mode})", _read_console(fb_logs)))
                                 try:
-                                    fb_logs.unlink()
-                                except OSError:
-                                    pass
+                                    rc = subprocess.run(fb_capture + command, cwd=HOME,
+                                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                        stderr=subprocess.DEVNULL, env=fb_env, timeout=remaining).returncode
+                                finally:
+                                    saved_consoles.append((f"fallback ({fb_mode})", _read_console(fb_logs)))
+                                    try:
+                                        fb_logs.unlink()
+                                    except OSError:
+                                        pass
                                 rc = rc if rc >= 0 else 128 - rc
                                 failed_command = bool(rc)
                                 stage = phase if failed_command else "junit"

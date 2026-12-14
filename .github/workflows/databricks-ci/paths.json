@@ -43,6 +43,15 @@
       "jenkins/databricks/test.sh",
       "jenkins/databricks/workload_v2.py"
     ],
+    "execution_files": [
+      ".github/workflows/databricks-ci.yml",
+      ".github/workflows/databricks-ci/attempts.py",
+      ".github/workflows/databricks-ci/capture_console.py",
+      ".github/workflows/databricks-ci/console_filter.py",
+      ".github/workflows/databricks-ci/prior-cleanup.py",
+      ".github/workflows/databricks-ci/submodules.sh",
+      ".github/workflows/databricks-ci/workload.py"
+    ],
     "include_regex": [
       "sql-plugin/src/main/.*[0-9x-]db[0-9]*/",
       "(^|/)delta-lake/",
