@@ -27,6 +27,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+
 import pytest
 from typing import Callable, Dict
 from pyspark.sql.types import StringType, IntegerType
@@ -44,7 +46,7 @@ from marks import allow_non_gpu, delta_lake, ignore_order, disable_ansi_mode, \
     allow_non_gpu_conditional, allow_non_gpu_delta_write_if
 from spark_session import is_spark_353_or_later, \
     is_before_spark_353, with_cpu_session, is_spark_400_or_later, is_databricks173_or_later, \
-    is_databricks_version
+    is_databricks_version, with_spark_session
 
 
 def assert_liquid_clustering_delta_logs_equivalent(data_path):
@@ -99,6 +101,70 @@ def test_delta_ctas_sql_liquid_clustering(spark_tmp_path, spark_tmp_table_factor
         conf=delta_writes_enabled_conf)
     assert_liquid_clustering_delta_logs_equivalent(data_path)
 
+
+
+@delta_lake
+@pytest.mark.skipif(not is_databricks_version(18, 3),
+                    reason="DBR 18.3 collects expression stats for string clustering keys")
+@pytest.mark.parametrize("operation", ["ctas", "optimize"])
+def test_delta_liquid_write_expression_stats_fallback(
+        spark_tmp_path, spark_tmp_table_factory, operation):
+    table = spark_tmp_table_factory.get()
+    path = spark_tmp_path + "/expression_stats"
+    conf = copy_and_update(delta_writes_enabled_conf, {
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.liquid.eagerClustering.enabled": "false",
+        "spark.databricks.delta.expressionStats.collectOnWrite.enabled": "true",
+        "spark.rapids.sql.command.OptimizeTableCommand": "true",
+        "spark.rapids.sql.command.OptimizeTableCommandEdge": "true",
+        "spark.sql.adaptive.enabled": "false",
+    })
+    ddl = f"USING DELTA CLUSTER BY (region) LOCATION '{path}' " \
+          "TBLPROPERTIES ('delta.enableDeletionVectors' = 'false')"
+    columns = "id, IF(id % 2 = 0, 'us', 'EU') AS region, CAST(id AS STRING) AS value"
+
+    def setup_optimize(spark):
+        spark.sql(f"CREATE TABLE {table} (id BIGINT, region STRING, value STRING) {ddl}")
+        for start in range(0, 50, 10):
+            spark.sql(f"INSERT INTO {table} SELECT {columns} FROM range({start}, {start + 10})")
+
+    def write(spark):
+        callback = spark.sparkContext._jvm.org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        callback.startCapture()
+        try:
+            spark.sql(sql).collect()
+            plans = callback.getResultsWithTimeout(10000)
+            assert any(callback.didFallBack(plan, "DataWritingCommandExec") for plan in plans)
+            assert not any(callback.contains(plan, "GpuDataWritingCommandExec") for plan in plans)
+        finally:
+            callback.endCapture()
+
+    if operation == "optimize":
+        with_cpu_session(setup_optimize, conf=conf)
+        sql = f"OPTIMIZE {table}"
+    else:
+        sql = f"CREATE TABLE {table} {ddl} AS SELECT {columns} FROM range(50)"
+    with_spark_session(write, conf=copy_and_update(conf, {
+        "spark.rapids.sql.enabled": "true",
+        "spark.rapids.sql.test.enabled": "false",
+    }))
+
+    def check(spark):
+        expected = spark.sql(f"SELECT {columns} FROM range(50)").orderBy("id").collect()
+        assert spark.table(table).orderBy("id").collect() == expected
+        commit = spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first()
+        if operation == "optimize":
+            assert commit.operation == "OPTIMIZE"
+            assert int(commit.operationMetrics["numRemovedFiles"]) > 0
+        stats = spark.read.json(f"{path}/_delta_log/{commit.version:020d}.json") \
+            .where("add IS NOT NULL").select("add.stats").collect()
+        assert stats
+        for row in stats:
+            expression_stats = json.loads(row.stats)["expressionStats"]
+            assert {"lower_string_string", "upper_string_string"} <= expression_stats.keys()
+
+    with_cpu_session(check, conf=conf)
 
 
 def create_clustered_table_sql(spark, table_name, path, enable_deletion_vectors=None):

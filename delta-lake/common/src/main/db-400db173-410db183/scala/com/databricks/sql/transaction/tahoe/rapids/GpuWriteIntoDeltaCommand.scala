@@ -195,7 +195,10 @@ class GpuWriteIntoDeltaCommandMeta(
         if (!metrics.contains(TASK_COMMIT_TIME)) {
           willNotWorkOnGpu(s"Delta basic statistics tracker is missing $TASK_COMMIT_TIME")
         }
-      case _: DeltaJobStatisticsTracker =>
+      case delta: DeltaJobStatisticsTracker =>
+        if (GpuWriteIntoDeltaCommandStats.hasExpressionStats(delta)) {
+          willNotWorkOnGpu(GpuWriteIntoDeltaCommandStats.unsupportedExpressionStats)
+        }
       case _: StatisticsOnLoadJobTracker =>
         willNotWorkOnGpu("DBR StatisticsOnLoadJobTracker is not supported on GPU")
       case tracker =>
