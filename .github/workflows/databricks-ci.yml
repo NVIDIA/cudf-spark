@@ -37,6 +37,7 @@ jobs:
     env:
       DB_RUNTIME: ${{ fromJSON(inputs.row).runtime }}
       DB_MODE: ${{ fromJSON(inputs.row).mode }}
+      DB_TARGETS_JSON: ${{ fromJSON(inputs.row).targets != null && toJSON(fromJSON(inputs.row).targets) || '' }}
       TEST_TYPE: pre-commit
       EXPECTED_TARGET: ${{ inputs.base-branch }}
       EXPECTED_BASE: ${{ inputs.base-sha }}
@@ -70,6 +71,7 @@ jobs:
         run: |
           args=()
           if [[ ${EXPECTED_POLICY:2:1} == 1 ]]; then args+=(--reduced); fi
+          if [[ -n "${DB_TARGETS_JSON:-}" ]]; then args+=(--targets-json "$DB_TARGETS_JSON"); fi
           /usr/bin/python3 -I control/.github/workflows/databricks-ci/attempts.py run \
             --runtime "$DB_RUNTIME" --mode "$DB_MODE" --candidate candidate --merge-sha "$EXPECTED_MERGE" \
             --state-dir "$RUNNER_TEMP/db-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DB_RUNTIME-$DB_MODE" "${args[@]}"
