@@ -22,7 +22,8 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.ExprId
 import org.apache.spark.sql.catalyst.plans.{InnerLike, JoinType, LeftOuter}
 import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec,
+  ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, GpuBroadcastHashJoinExec, GpuHashJoin}
 import com.nvidia.spark.rapids.GpuBuildRight
@@ -46,7 +47,7 @@ object OperatorChainRule extends Logging {
    * the chain's bottom-most link, `links` are the chain's join links in spine order, and
    * `keySources` record where each link's probe keys evaluate (links order). For the join
    * kind the exec copies out only extracted keys/types/flags — no join node survives into
-   * the exec (the B5 requirement).
+   * the exec.
    *
    * @param spine the streamed child of the bottom-most link
    * @param links the join links in chain order (chain order = output order)
@@ -121,14 +122,22 @@ object OperatorChainRule extends Logging {
     final case class Conditional(override val reason: String) extends Refusal
   }
 
-  private def isAdaptiveSubtree(plan: SparkPlan): Boolean = plan match {
-    case _: AdaptiveSparkPlanExec => true
-    case _ => plan.children.exists(isAdaptiveSubtree)
+  // The rule runs pre-AQE in GpuTransitionOverrides, but GpuTransitionOverrides also runs on
+  // AQE inner stages (Spark applies post-stage-creation columnar rules per new stage), where
+  // the outer AdaptiveSparkPlanExec wrapper is NOT in the subtree. The conf check + query
+  // stage nodes close that gap: an AQE-enabled session or an already-wrapped stage stays
+  // stock (the marker-only check missed re-planned stages).
+  private def isAdaptiveSubtree(plan: SparkPlan): Boolean =
+    plan.conf.adaptiveExecutionEnabled || isQueryStageNode(plan)
+
+  private def isQueryStageNode(plan: SparkPlan): Boolean = plan match {
+    case _: AdaptiveSparkPlanExec | _: ShuffleQueryStageExec | _: BroadcastQueryStageExec => true
+    case _ => plan.children.exists(isQueryStageNode)
   }
 
   /**
    * The join kind's per-link eligibility: an unconditional AST-free BuildRight broadcast
-   * hash join whose build side IS the broadcast exchange (B7.3 — any intervening operator,
+   * hash join whose build side IS the broadcast exchange (any intervening operator,
    * including a row-count-preserving project, refuses the link), with deterministic keys,
    * non-empty sides, and no build-side null filter.
    */
@@ -168,12 +177,12 @@ object OperatorChainRule extends Logging {
 
   /**
    * Analyze `plan` as the top of a chain. The walk descends the spine with explicit returns —
-   * NO unbounded loop (the B2 root cause) — collecting links top-down and appending them
-   * bottom-up so links come out in spine order (the B4 root cause fixed structurally).
+   * NO unbounded loop — collecting links top-down and appending them
+   * bottom-up so links come out in spine order.
    *
    * The opening link may be an AST-free INNER (with dim lookups above it) OR the chain may be
    * dim-lookups-only: a pure left-outer stack over the raw streamed input whose fact axis is
-   * the identity seed (`createIdentity` semantics) — the B9.4 requirement so all-LeftOuter
+   * the identity seed (`createIdentity` semantics) so all-LeftOuter
    * chains stay eligible. A lone inner join (or a lone left-outer lookup) has no deferred
    * dimension to materialize and never rewrites.
    */
@@ -198,7 +207,7 @@ object OperatorChainRule extends Logging {
      * Walk down the spine: `seen` holds the left-outer links visited so far, the lowest
      * (closest to the fact axis) first — each descent PREPENDS, so `seen` is already in
      * spine order. Every branch ends in an explicit `return` or a terminal expression —
-     * the walk cannot loop forever (the B2 fix, kept structurally).
+     * the walk cannot loop forever (kept structurally).
      */
     @tailrec
     def walk(lower: SparkPlan, seen: List[GpuBroadcastHashJoinExec])
@@ -240,7 +249,7 @@ object OperatorChainRule extends Logging {
    * Verify the collected shape and resolve each link's probe-key source. Links arrive in
    * spine order; the per-link key binding resolves against the RESOLVED side output (the
    * streamed input for FactStream, the owning build side otherwise) — never against raw
-   * exchange output by ExprId alone (the B7.4 requirement). A link whose probe would need a
+     * exchange output by ExprId alone. A link whose probe would need a
    * non-FactStream key source is REFUSED: the native seam probes the chain's fact axis only,
    * and left-outer compaction over a non-spine axis cannot express SQL LEFT JOIN key reuse
    * (a designed-out limit, recorded — not silently fallen back).
@@ -257,7 +266,7 @@ object OperatorChainRule extends Logging {
     while (i < dimLinks.length && refusal.isEmpty) {
       resolveKeySource(dimLinks(i), spineIds, factOpt, dimLinks.take(i)) match {
         // The native seam probes the chain's fact axis only; FactBuild/DimIndex sources
-        // stay RESOLVED for the boundary gather but cannot drive the probe (the D5 limit).
+        // stay RESOLVED for the boundary gather but cannot drive the probe.
         case Right(ChainKeySource.FactStream) => sources += ChainKeySource.FactStream
         case Right(_) =>
           refusal = Some(Refusal.SpanningKeys("dim lookup"))
@@ -291,7 +300,7 @@ object OperatorChainRule extends Logging {
    * Resolve where a dim link's probe keys evaluate. Every referenced attribute of the link's
    * left keys must belong to exactly one chain side: the spine input, the opening fact join's
    * build side, or one earlier dim's build side. FactBuild/DimIndex are resolved (the caller
-   * refuses a non-FactStream PROBE with `SpanningKeys`, the D5 seam limit); resolution stays
+   * refuses a non-FactStream PROBE with `SpanningKeys`); resolution stays
    * for documentation and future per-axis probing.
    */
   private def resolveKeySource(
@@ -319,59 +328,45 @@ object OperatorChainRule extends Logging {
   }
 
   /**
-   * Rewrite the whole plan: every top-of-chain eligible chain becomes an
-   * [[org.apache.spark.sql.rapids.execution.OperatorChainExec]], everything else untouched.
-   * `transformDown` visits the top of each chain first (the B3 fix), so the maximal eligible
-   * chain at each top-of-chain join is rewritten once and ineligible subtrees still get their
-   * descendants visited (per-subtree fallback). Refusals log at debug with the exact reason.
+   * Rewrite the whole plan: every top-of-chain eligible chain becomes a
+   * [[org.apache.spark.sql.rapids.execution.GpuChainMaterializeExec]], everything else
+   * untouched. The traversal visits the top of each chain first, so the maximal
+   * eligible chain at each top-of-chain join is rewritten once, and ineligible subtrees still
+   * get their descendants visited (per-subtree fallback). A rewritten node STOPS the descent:
+   * the wrapper's child is the ORIGINAL stock join, which the rule would match again, so
+   * `transformDown`'s automatic child recursion would nest wrappers without bound — the
+   * wrapper's subtree is re-validated live at execution time instead. Refusals log at debug
+   * with the exact reason.
    */
   def apply(plan: SparkPlan): SparkPlan = {
     if (isAdaptiveSubtree(plan)) {
       logDebug(s"operator chain selection refused: ${Refusal.AqeReplanned().reason}")
       plan
     } else {
-      plan.transformDown {
+      plan match {
         case bhj: GpuBroadcastHashJoinExec =>
-          analyze(bhj).map(rewrite) match {
-            case Right(exec) => exec
+          analyze(bhj) match {
+            case Right(shape) => rewrite(shape)
             case Left(refusal) =>
               logDebug(s"operator chain selection refused at ${bhj.nodeName}: ${refusal.reason}")
-              bhj
+              bhj.mapChildren(apply)
           }
-        case other => other
+        case other => other.mapChildren(apply)
       }
     }
   }
 
   /**
-   * Rewrite the eligible chain whose top node is `shape`'s top link into the exec, handing
-   * the exec a fully-parametrized child list (spine + per-link build children) plus extracted
-   * keys/types/flags — no join node rides along (the B5 requirement).
+   * Rewrite the eligible chain into the plan-preserving unary boundary over the subtree's TOP
+   * node (`shape.links.last.node` — the last dim lookup, or the opening join when the walk
+   * found it directly). The subtree stays UNMODIFIED stock nodes; the wrapper re-validates the
+   * shape live at execution time, so no keys/flags ride along (the monolithic exec's extracted
+   * parameter list is structurally gone). `shape.spine` (the streamed
+   * input) stays INSIDE the wrapped subtree — the wrapper executes it through the compiled
+   * pipeline, never through the stock joins above it.
    */
   def rewrite(shape: ChainShape)
-      : org.apache.spark.sql.rapids.execution.OperatorChainExec = {
-    val joins = shape.links.collect {
-      case l if l.kind == OperatorKind.JoinOp => l.node.asInstanceOf[GpuBroadcastHashJoinExec]
-    }
-    val hasFact = joins.headOption.exists(_.joinType.isInstanceOf[InnerLike])
-    val factKeysL = if (hasFact) joins.head.leftKeys else Seq.empty
-    val factKeysR = if (hasFact) joins.head.rightKeys else Seq.empty
-    val factNullEq = if (hasFact) {
-      GpuHashJoin.compareNullsEqual(joins.head.joinType, joins.head.rightKeys)
-    } else {
-      true
-    }
-    org.apache.spark.sql.rapids.execution.OperatorChainExec(
-      // children first: the streamed spine input, then each link's build child (Spark's
-      // makeCopy maps the transformed children list positionally).
-      shape.spine,
-      shape.links.map(_.buildSide),
-      shape.compareNullsEqual.drop(if (hasFact) 1 else 0),
-      shape.leftKeys.drop(if (hasFact) 1 else 0),
-      shape.rightKeys.drop(if (hasFact) 1 else 0),
-      hasFact,
-      factKeysL,
-      factKeysR,
-      factNullEq)
-  }
+      : org.apache.spark.sql.rapids.execution.GpuChainMaterializeExec =
+    org.apache.spark.sql.rapids.execution.GpuChainMaterializeExec(
+      shape.links.last.node, shape.links.length)
 }

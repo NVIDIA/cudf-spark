@@ -18,7 +18,8 @@ package com.nvidia.spark.rapids.chain
 
 import scala.collection.mutable
 
-import ai.rapids.cudf.{DeviceMemoryBuffer, Table}
+import ai.rapids.cudf.Table
+import com.nvidia.spark.rapids.LazySpillableColumnarBatch
 import com.nvidia.spark.rapids.jni.JoinChain
 
 /**
@@ -58,148 +59,76 @@ object ReshapeSemantics {
   case object ChainFinal extends ReshapeSemantics
 }
 
-/** One axis of the chain state, the cudf `row_map_view` triple. */
-case class SpineMap(
-    /** Axis addressing mode the native chain stores for this axis. */
-    kind: AxisKind.Value,
-    /** Output row -> source row for `Explicit`; null for identity/strided. */
-    gatherMap: DeviceMemoryBuffer,
-    /** Per-output-row presence bits; null when every row is present. */
-    presence: DeviceMemoryBuffer,
-    /** Output rows this axis resolves. */
-    numRows: Int)
-
 /**
- * Axis addressing mode, mirroring `JoinChain.AXIS_*`. The ids are the exact Java constants
- * (0/1/2) the JNI adapter crosses; `Enumeration` ids make the mapping structural.
- */
-object AxisKind extends Enumeration {
-  type AxisKind = Value
-  /** Output row i addresses source row i. */
-  val Identity = Value(JoinChain.AXIS_IDENTITY)
-  /** Output row i addresses source row gatherMap[i]; absence per presence bits. */
-  val Explicit = Value(JoinChain.AXIS_EXPLICIT)
-  /** Output row i addresses source row offset + i * stride. */
-  val Strided = Value(JoinChain.AXIS_STRIDED)
-}
-
-/**
- * One non-spine input a link touches (a join link carries exactly one — the build side).
- * `sourceId` indexes the chain's source table list the boundary materialize consumes.
- */
-case class LinkInput(
-    /** Which chain source this input's rows address. */
-    sourceId: Int,
-    /** Output row -> source row for `Explicit`; null for identity/strided. */
-    gatherMap: DeviceMemoryBuffer,
-    /** Per-output-row presence bits; null when every row is present. */
-    presence: DeviceMemoryBuffer,
-    /** Column count the input contributes to the boundary output. */
-    payloadColumns: Int)
-
-/**
- * One link of an in-flight chain: what the operator is, how it reshapes the chain, and the
- * per-axis maps its advance produced. The links accumulate in spine order — chain order =
- * output order (an audit finding root-caused to reversed accumulation in the v1 walk).
- */
-case class OperatorLink(
-    kind: OperatorKind,
-    reshape: ReshapeSemantics,
-    /** The link's spine-axis map (the new fact axis the native advance installed). */
-    spineMap: SpineMap,
-    /** The link's non-spine inputs, each with its own axis map. */
-    inputs: Seq[LinkInput])
-
-/**
- * Per-batch chain state: the spine-side and per-input maps of every accumulated link,
- * decision-ready for the boundary materialization. Owned by the chain exec's task and closed
- * at the batch boundary — the state never outlives a batch boundary (no cross-stage chains),
- * with a finalizer as the GC safety net for a task failure mid-chain.
+ * The LIVE batch-scoped chain state one `ChainPipelineIterator` owns per spine batch. It
+ * holds the native chain being advanced, the spine batch reference (the chain's axis 0), the
+ * per-step build batches appended in spine order (axes 1..m), and the boundary bindings
+ * computed by the wrapper's compiler. The state never outlives a batch boundary: the pipeline
+ * iterator closes it on every exit path (zero-match short-circuit, boundary gather close, OOM
+ * split, exception).
  *
- * This is the plugin-owned generic carrier: it records exactly the data the JNI adapter
- * consumes (axis kind/map/presence per axis, source binding ids) and nothing join-specific.
+ * Ownership is single-owner per resource: `close()` closes the native chain only. The spine
+ * batch stays owned by the pipeline iterator (it closes the wrapper after each batch), and
+ * the build batches stay owned by their task-scoped steps — so a state close never destroys
+ * a batch the retry must replay.
  */
-class OperatorChainState extends AutoCloseable {
+final class ActiveChainState private[chain] (
+    /** The native chain for this batch. */
+    val nativeChain: JoinChain,
+    /** This batch's spine input, the chain's source 0; NOT owned by the state. */
+    val spineBatch: LazySpillableColumnarBatch,
+    /** Per-boundary-column source index, in output order (spine columns first). */
+    val bindingSources: Array[Int],
+    /** Per-boundary-column column index within its source, in output order. */
+    val bindingColumns: Array[Int]) extends AutoCloseable {
 
-  private val linkBuffer = mutable.ListBuffer.empty[OperatorLink]
+  private val buildBatches = mutable.ArrayBuffer.empty[LazySpillableColumnarBatch]
   private var closed = false
-  private var allIdentity = true
-  private var sourceCountInternal = 0
-  private val sourceRowCounts = mutable.ListBuffer.empty[Int]
 
-  /**
-   * Rows the chain is deciding over: the last link's spine length, or — before the first
-   * link — the fact source's rows, the identity seed a preserving link must mirror.
-   */
-  def rowCount: Int = linkBuffer.lastOption
-    .map(_.spineMap.numRows)
-    .getOrElse(sourceRowCounts.headOption.getOrElse(0))
+  /** Rows the chain is currently deciding over (the native chain's row count). */
+  def rowCount: Int = nativeChain.size()
 
-  /** The accumulated links, in spine order (chain order = output order). */
-  def links: Seq[OperatorLink] = linkBuffer.toList
-
-  /** Number of distinct source tables the chain resolves against. */
-  def sourceCount: Int = sourceCountInternal
-
-  /** Row count of source `i` (the fact table is source 0 for the join backend). */
-  def sourceRowCount(sourceId: Int): Int = sourceRowCounts(sourceId)
-
-  /** True when every axis so far is the identity — the boundary may then copy zero-copy. */
-  def isFactIdentity: Boolean = allIdentity
-
-  /**
-   * Append a link in spine order. The state takes ownership of the link's device buffers and
-   * closes them at the batch boundary. A broken row-count invariant here means the chain
-   * algebra is broken upstream, so it fails loudly rather than corrupting the materialized
-   * output (the v1 `appendLink` require pattern).
-   */
-  def appendLink(link: OperatorLink): Unit = {
-    if (link.reshape == ReshapeSemantics.Reshaping) {
-      // A reshaping link reindexes every accumulated axis; the spine map it records is the
-      // new output row space.
-      allIdentity = allIdentity && link.spineMap.kind == AxisKind.Identity
-    } else if (link.reshape == ReshapeSemantics.Preserving1to1) {
-      // The spine survives 1:1: the link's spine map must mirror the previous spine length.
-      require(link.spineMap.numRows == rowCount,
-        s"preserving link spine has ${link.spineMap.numRows} rows, chain state has $rowCount")
-      allIdentity = allIdentity && link.spineMap.kind == AxisKind.Identity
-    }
-    linkBuffer += link
+  /** Register this step's build batch as a chain source (appended in spine order). */
+  def addSource(batch: LazySpillableColumnarBatch): Unit = {
+    buildBatches += batch
   }
 
-  /** Declare a chain source (the fact table first, then each link input's table). */
-  def addSource(numRows: Int): Unit = {
-    sourceRowCounts += numRows
-    sourceCountInternal += 1
-  }
+  /** The chain's sources in axis order: 0 = the spine stream, then the build batches. */
+  def sources: Seq[LazySpillableColumnarBatch] = spineBatch +: buildBatches.toSeq
 
   override def close(): Unit = {
     if (!closed) {
       closed = true
-      linkBuffer.foreach { link =>
-        if (link.spineMap.gatherMap != null) link.spineMap.gatherMap.close()
-        if (link.spineMap.presence != null) link.spineMap.presence.close()
-        link.inputs.foreach { input =>
-          if (input.gatherMap != null) input.gatherMap.close()
-          if (input.presence != null) input.presence.close()
-        }
-      }
-      linkBuffer.clear()
-      sourceRowCounts.clear()
-      sourceCountInternal = 0
+      nativeChain.close()
     }
   }
+}
 
-  /** Finalizer as a safety net: the maps hold device memory the chain normally closes first. */
-  override def finalize(): Unit = {
-    close()
+object ActiveChainState {
+  /**
+   * Open one batch's chain state. A chain whose opening link reshapes the spine (the INNER
+   * fact join) starts from an UNSEEDED chain — the link's advance installs the fact axis from
+   * the link itself. A pure left-outer chain (dim lookups only over the raw spine) seeds an
+   * IDENTITY axis over the spine rows.
+   */
+  def open(
+      spineBatch: LazySpillableColumnarBatch,
+      hasFactJoin: Boolean,
+      bindingSources: Array[Int],
+      bindingColumns: Array[Int]): ActiveChainState = {
+    val chain = if (hasFactJoin) {
+      OperatorChainOps.newEmptyChain()
+    } else {
+      OperatorChainOps.newIdentityChain(spineBatch.numRows)
+    }
+    new ActiveChainState(chain, spineBatch, bindingSources, bindingColumns)
   }
 }
 
 /**
- * The ONLY place that touches `com.nvidia.spark.rapids.jni.JoinChain` (D5): the plugin-side
+ * The ONLY place that touches `com.nvidia.spark.rapids.jni.JoinChain`: the plugin-side
  * adapter over the native join-chain surface. Every method closes its intermediates on all
- * paths via `withResource`/`closeOnExcept` (the B8 ownership discipline).
+ * paths via `withResource`/`closeOnExcept` (single-owner per resource on every path).
  *
  * Key-space contract (verified against the cudf probe kernel, `hash_csr_probe_
  * selected_count_kernel`): the native probe consumes `factKeys` rows in the chain's CURRENT
@@ -211,7 +140,8 @@ class OperatorChainState extends AutoCloseable {
  */
 object OperatorChainOps {
 
-  /** Create a chain whose fact axis is the identity over `rows` rows (B9.4 dim-lookups-only). */
+  /** Create a chain whose fact axis is the identity over `rows` rows (the dim-lookups-only
+    * chain seeds this way instead of an opening join). */
   def newIdentityChain(rows: Int): JoinChain = JoinChain.createIdentity(rows)
 
   /** Create an unseeded chain (RIGHT/FULL_OUTER over a 0-row fact stream). */
@@ -219,7 +149,7 @@ object OperatorChainOps {
 
   /**
    * Build the reusable hash table over one link's build-side keys (per task per input —
-   * never rebuilt per batch, the B9.2 requirement).
+   * never rebuilt per batch).
    */
   def buildHash(keys: Table, nullsEqual: Boolean): JoinChain.HashBuild =
     JoinChain.HashBuild.build(keys, nullsEqual)

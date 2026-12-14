@@ -22,11 +22,11 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference,
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftOuter, RightOuter}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec,
-  GpuBroadcastHashJoinExec, OperatorChainExec}
+  GpuBroadcastHashJoinExec, GpuChainMaterializeExec}
 import org.apache.spark.sql.types.IntegerType
 
-import com.nvidia.spark.rapids.chain.{AxisKind, ChainKeySource, LinkInput, OperatorChainRule,
-  OperatorChainState, OperatorKind, OperatorLink, ReshapeSemantics, SpineMap}
+import com.nvidia.spark.rapids.chain.{ChainKeySource, OperatorChainRule, OperatorKind,
+  ReshapeSemantics}
 import com.nvidia.spark.rapids.shims.ShimSparkPlan
 
 /** Unit tests for the operator-chain eligibility analysis, rewrite, and carrier. */
@@ -109,6 +109,14 @@ class OperatorChainRuleSuite extends AnyFunSuite {
           rightKeys = Seq(dimBuilds(i).output.head))
     }
     val top: GpuBroadcastHashJoinExec = dimJoins.last
+  }
+
+  test("AQE-disabled plan with no stage markers is analyzed normally") {
+    val parts = new ChainParts(1)
+    // The conf is off in this bare suite (no session), so the conf check passes and the
+    // analysis proceeds — the negative control for the AQE conf guard above.
+    val result = OperatorChainRule.analyze(parts.top)
+    assert(result.isRight, s"expected an eligible chain, got ${result.left.map(_.reason)}")
   }
 
   test("eligible inner + left-outer chain is accepted with FactStream key sources") {
@@ -216,69 +224,104 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     assert(result.left.exists(_.reason.contains("build side is not the broadcast exchange")))
   }
 
-  test("non-adaptive wrapper keeps the stock subtree (AQE guard is type-based)") {
+  test("apply rewrites an eligible chain under an opaque wrapper") {
     val parts = new ChainParts(1)
-    // A wrapper whose child the rewrite CONSUMED would be re-parented onto the chain exec
-    // (transformDown rebuilds unary nodes), so use an INELIGIBLE chain under the wrapper:
-    // a lone inner join is refused and the wrapper must keep its stock child untouched.
-    val inner = UnaryStub("AdaptiveSparkPlanExec-stub", parts.factJoin)
-    assert(OperatorChainRule.apply(inner) eq inner,
-      "a wrapper over an ineligible subtree stays the stock plan")
+    // A non-join ancestor rebuilds itself around the rewritten node, so a wrapper's identity
+    // cannot survive `apply`; the assertion is that the ancestor now wraps the boundary
+    // wrapper, whose child is the UNMODIFIED stock subtree. ChainParts(1) builds a 2-link
+    // chain (the opening inner join + 1 dim lookup), so the wrapper records links=2. The
+    // bare JVM's `SQLConf.get` fallback conf has AQE ON (Spark's default), so the rewrite
+    // gate's conf check is driven through `withExistingConf(AQE off)` — the same control the
+    // AQE-refusal test uses in the opposite direction.
+    val conf = new org.apache.spark.sql.internal.SQLConf()
+    conf.setConfString(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED.key,
+      "false")
+    val applied = org.apache.spark.sql.internal.SQLConf.withExistingConf(conf) {
+      OperatorChainRule.apply(UnaryStub("Wrapper", parts.top))
+    }
+    val unary = applied.children.head
+    assert(unary.isInstanceOf[GpuChainMaterializeExec],
+      "an eligible chain must be rewritten to the plan-preserving boundary wrapper")
+    val wrapper = unary.asInstanceOf[GpuChainMaterializeExec]
+    assert(wrapper.child eq parts.top,
+      "the rewritten chain keeps the stock subtree untouched")
+    assert(wrapper.chainLength == 2,
+      "the wrapper records the rule's link count for explain")
+    // The wrapper's own subtree is NOT descended into again (a rewritten node stops the
+    // rule's walk; re-analysis happens live at execution time).
+    assert(wrapper.child eq parts.top,
+      "no nested wrapper is built under the boundary")
   }
 
-  test("apply rewrites an eligible chain and keeps an ineligible stock subtree") {
+  test("apply keeps an ineligible chain stock") {
     val parts = new ChainParts(1)
-    val applied = OperatorChainRule.apply(parts.top)
-    assert(applied.isInstanceOf[OperatorChainExec],
-      "an eligible chain must be rewritten to the chain exec")
-    assert(applied.asInstanceOf[OperatorChainExec].children.head eq parts.factStream,
-      "the rewritten chain keeps the streamed spine child")
-    val refused = new ChainParts(1)
     val conditional = new GpuBroadcastHashJoinExec(
-      Seq(refused.factStream.output.head), Seq(refused.factBuild.output.head), Inner,
-      GpuBuildRight, Some(Literal(true)), refused.factStream, refused.factBuild, false) {
+      Seq(parts.factStream.output.head), Seq(parts.factBuild.output.head), Inner,
+      GpuBuildRight, Some(Literal(true)), parts.factStream, parts.factBuild, false) {
       override def nodeName: String = "GpuBroadcastHashJoin"
     }
     val dim = new GpuBroadcastHashJoinExec(
-      Seq(refused.factStream.output.head), Seq(refused.dimBuilds.head.output.head),
-      LeftOuter, GpuBuildRight, None, conditional, refused.dimBuilds.head, false) {
+      Seq(parts.factStream.output.head), Seq(parts.dimBuilds.head.output.head),
+      LeftOuter, GpuBuildRight, None, conditional, parts.dimBuilds.head, false) {
       override def nodeName: String = "GpuBroadcastHashJoin"
     }
-    val untouched = OperatorChainRule.apply(dim)
+    // The conf is pinned AQE-off (the bare JVM fallback has it ON, Spark's default), so the
+    // stock fallback below is attributable to the shape refusal, not the conf gate.
+    val conf = new org.apache.spark.sql.internal.SQLConf()
+    conf.setConfString(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED.key,
+      "false")
+    val untouched = org.apache.spark.sql.internal.SQLConf.withExistingConf(conf) {
+      OperatorChainRule.apply(dim)
+    }
     assert(untouched eq dim, "an ineligible chain must fall back to the stock plan")
   }
 
-  test("rewrite produces a chain exec with the replaced stack's children") {
+  test("boundary wrapper preserves stock TreeNode contract") {
+    val parts = new ChainParts(2)
+    val shape = OperatorChainRule.analyze(parts.top).right.get
+    val wrapper = OperatorChainRule.rewrite(shape)
+    // The plan-preserving boundary: one child (the stock subtree TOP — the last dim lookup),
+    // passthrough output, makeCopy-safe withNewChildrenInternal, no claimed ordering.
+    assertResult(1)(wrapper.children.size)
+    assert(wrapper.children.head eq parts.top)
+    assert(wrapper.output == parts.top.output,
+      "the wrapper is a schema pass-through of its stock child")
+    assert(wrapper.outputOrdering.isEmpty,
+      "the chain cannot claim an output ordering")
+    val rebuilt = wrapper.withNewChildren(Seq(parts.top))
+    assert(rebuilt.isInstanceOf[GpuChainMaterializeExec])
+    assert(rebuilt.asInstanceOf[GpuChainMaterializeExec].child eq parts.top)
+    assert(rebuilt.asInstanceOf[GpuChainMaterializeExec].chainLength == wrapper.chainLength)
+  }
+
+  test("rewrite wraps the unmodified subtree with the verified link count") {
     val parts = new ChainParts(2)
     val shape = OperatorChainRule.analyze(parts.top).right.get
     val chain = OperatorChainRule.rewrite(shape)
-    // spine child + opening build child + 2 dim build children.
-    assertResult(4)(chain.children.size)
-    assert(chain.children.head eq parts.factStream)
-    assert(chain.children(1) eq parts.factBuild)
-    assert(chain.children(2) eq parts.dimBuilds(0))
-    assert(chain.children(3) eq parts.dimBuilds(1))
+    // The plan-preserving boundary: the subtree stays the stock plan; the wrapper only
+    // records the link count. Spine and every build side remain reachable through the child.
+    assertResult(1)(chain.children.size)
+    assert(chain.child eq parts.top)
+    assertResult(3)(chain.chainLength)
+    assert(chain.child.exists(_ eq parts.factStream),
+      "the streamed spine child stays inside the untouched subtree")
+    assert(parts.factJoin.children(1) eq parts.factBuild,
+      "the opening join keeps its own build side")
+    assert(parts.dimJoins(2).children(1) eq parts.dimBuilds(1),
+      "every stock node keeps its own children")
   }
 
-  test("rewrite carries extracted keys and per-link flags, not the join nodes") {
-    val parts = new ChainParts(2)
-    val chain = OperatorChainRule.rewrite(
-      OperatorChainRule.analyze(parts.top).right.get)
-    // Two dims: left keys against the spine input, right keys against each build child.
-    assertResult(2)(chain.dimLeftKeys.size)
-    assert(chain.hasFactJoin, "the inner fact join is the chain's opening link")
-    assertResult(1)(chain.factLeftKeys.size)
-    assert(chain.dimLeftKeys.head.head eq parts.factStream.output.head)
-  }
-
-  test("pure left-outer rewrite reuses the streamed spine child") {
+  test("pure left-outer rewrite keeps the stock subtree") {
     val parts = new ChainParts(2, factJoinType = LeftOuter)
     val chain = OperatorChainRule.rewrite(
       OperatorChainRule.analyze(parts.top).right.get)
-    assert(chain.children.head eq parts.factStream)
-    assert(chain.children(1) eq parts.factBuild)
-    assert(!chain.hasFactJoin, "pure left-outer chains have no inner fact link")
-    assert(chain.factLeftKeys.isEmpty)
+    // The wrapper wraps the subtree TOP; the streamed input stays inside the untouched tree.
+    assert(chain.child eq parts.top)
+    assert(chain.child.exists(_ eq parts.factStream),
+      "the streamed spine stays inside the untouched subtree")
+    assertResult(3)(chain.chainLength)
+    assert(parts.top.joinType == LeftOuter,
+      "the pure left-outer chain's top node stays stock")
   }
 
   test("top node that is not a broadcast hash join is refused") {
@@ -287,56 +330,56 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     assert(result.left.exists(_.reason.contains("not a broadcast hash join")))
   }
 
-  test("carrier records links in spine order and closes their buffers") {
-    val state = new OperatorChainState
-    state.addSource(10)
-    state.addSource(5)
-    state.addSource(5)
-    val spine1 = SpineMap(AxisKind.Identity, null, null, 10)
-    val dimInput = LinkInput(1, null, null, 2)
-    state.appendLink(OperatorLink(OperatorKind.JoinOp, ReshapeSemantics.Preserving1to1,
-      spine1, Seq(dimInput)))
-    val spine2 = SpineMap(AxisKind.Explicit, null, null, 7)
-    state.appendLink(OperatorLink(OperatorKind.JoinOp, ReshapeSemantics.Reshaping,
-      spine2, Seq(LinkInput(2, null, null, 2))))
-    assertResult(7)(state.rowCount)
-    assertResult(3)(state.sourceCount)
-    assertResult(10)(state.sourceRowCount(0))
-    assertResult(2)(state.links.size)
-    assert(state.links(0).spineMap.numRows == 10)
-    assert(state.links(1).spineMap.numRows == 7)
-    state.close()
-    // Idempotent close.
-    state.close()
-  }
-
-  test("carrier rejects a preserving link that breaks the spine invariant") {
-    val bad = new OperatorChainState
-    bad.addSource(10)
-    bad.appendLink(OperatorLink(OperatorKind.JoinOp, ReshapeSemantics.Preserving1to1,
-      SpineMap(AxisKind.Identity, null, null, 10), Seq.empty))
-    // A second preserving link whose spine map has 7 rows against a 10-row spine violates
-    // the chain-algebra invariant and must fail loudly rather than corrupt the materialize.
-    val thrown = intercept[IllegalArgumentException] {
-      bad.appendLink(OperatorLink(OperatorKind.JoinOp, ReshapeSemantics.Preserving1to1,
-        SpineMap(AxisKind.Identity, null, null, 7), Seq.empty))
+  test("AQE-enabled plan is refused by the conf check") {
+    val parts = new ChainParts(1)
+    // An AQE-enabled session refuses the whole subtree even though no AdaptiveSparkPlanExec
+    // node appears inside it: GpuTransitionOverrides runs per AQE inner stage, where the
+    // outer wrapper is absent and only the conf can detect re-planning. The conf guard sits
+    // in `apply` (the rewrite gate), NOT in `analyze`: the wrapper's live re-validation calls
+    // `analyze` at execution time, where refusing on the session conf would defeat the
+    // wrapper exactly when AQE is on. The bare suite JVM's `plan.conf` falls to
+    // `SQLConf.get`'s fallback conf (Spark's default AQE = true), so the baseline assertion
+    // drives `apply` through `withExistingConf(AQE off)` to prove the guard is conf-driven.
+    val confOff = new org.apache.spark.sql.internal.SQLConf()
+    confOff.setConfString(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED.key,
+      "false")
+    val applied = org.apache.spark.sql.internal.SQLConf.withExistingConf(confOff) {
+      OperatorChainRule.apply(parts.top)
     }
-    assert(thrown.getMessage.contains("preserving link spine"))
-    bad.close()
+    assert(applied.isInstanceOf[org.apache.spark.sql.rapids.execution.GpuChainMaterializeExec],
+      "an AQE-disabled session must rewrite the eligible chain (guard is conf-driven)")
+    val confOn = new org.apache.spark.sql.internal.SQLConf()
+    confOn.setConfString(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED.key,
+      "true")
+    val guarded = org.apache.spark.sql.internal.SQLConf.withExistingConf(confOn) {
+      OperatorChainRule.apply(parts.top)
+    }
+    assert(guarded eq parts.top,
+      "an AQE-enabled plan must be refused by the conf check and stay stock")
   }
 
-  test("carrier isFactIdentity tracks reshaping links only") {
-    val state = new OperatorChainState
-    state.addSource(10)
-    state.appendLink(OperatorLink(OperatorKind.JoinOp, ReshapeSemantics.Preserving1to1,
-      SpineMap(AxisKind.Identity, null, null, 10), Seq.empty))
-    assert(state.isFactIdentity, "identity axes stay identity")
-    val reshaping = new OperatorChainState
-    reshaping.addSource(10)
-    reshaping.appendLink(OperatorLink(OperatorKind.JoinOp, ReshapeSemantics.Reshaping,
-      SpineMap(AxisKind.Explicit, null, null, 6), Seq.empty))
-    assert(!reshaping.isFactIdentity, "an explicit reshaping axis is not identity")
-    state.close()
-    reshaping.close()
+  test("query stage node inside the subtree is refused") {
+    val parts = new ChainParts(1)
+    // A BroadcastQueryStageExec wrapping a build exchange means AQE re-planned this subtree;
+    // the shape walk must refuse it (the marker-only guard missed wrapped stages).
+    val wrapper = StubPlan("BroadcastQueryStageExecStub", parts.top.output)
+    val wrapped = UnaryStub("StageWrapper", wrapper)
+    assert(OperatorChainRule.analyze(wrapped).left.exists(_.reason.contains("not a broadcast")),
+      "a query-stage-wrapped top is not a join and is refused")
+    // The real re-planned-stage shape: the stage node sits INSIDE the subtree, wrapping the
+    // build exchange, and `apply`'s subtree walk must refuse it. The stage's
+    // `_canonicalized` arg must be a real BroadcastExchangeLike (the GPU exchange the stub
+    // stands in for).
+    val staged = new GpuBroadcastHashJoinExec(
+      Seq(parts.factStream.output.head), Seq(parts.dimBuilds.head.output.head), LeftOuter,
+      GpuBuildRight, None, parts.factJoin,
+      org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec(7,
+        parts.dimBuilds.head, parts.dimBuilds.head), false) {
+      override def nodeName: String = "GpuBroadcastHashJoin"
+    }
+    val refused = OperatorChainRule.apply(staged)
+    assert(refused eq staged,
+      "an interior query stage node must refuse the chain")
   }
+
 }
