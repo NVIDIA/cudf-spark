@@ -25,7 +25,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 
-import org.mockito.Mockito.when
+import org.mockito.Mockito.{mockingDetails, when}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
@@ -34,7 +34,6 @@ import org.apache.spark.api.python._
 import org.apache.spark.sql.rapids.execution.python.shims.GpuArrowPythonRunner
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
-import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuArrowPythonMetricsOutputSuite extends AnyFunSuite {
   private val memoryBytesSpilled = 123L
@@ -58,9 +57,12 @@ class GpuArrowPythonMetricsOutputSuite extends AnyFunSuite {
       maxBatchSize = 1024,
       pythonOutSchema = schema) {
 
+    def newMockReaderInput(): ReaderInputStream = mock[ReaderInputStream]
+
     def newTestReader(
         stream: DataInputStream,
-        context: TaskContext): Iterator[ColumnarBatch] = {
+        context: TaskContext,
+        readerInput: Option[ReaderInputStream] = None): ReaderIterator = {
       val writer = newWriter(null, null, Iterator.empty, 0, context)
       newReaderIterator(
         stream,
@@ -70,21 +72,59 @@ class GpuArrowPythonMetricsOutputSuite extends AnyFunSuite {
         null,
         None,
         new AtomicBoolean(true),
-        context)
+        context,
+        readerInput)
     }
   }
 
-  test("Spark 5 Arrow reader consumes metrics data before end marker") {
+  test("Spark 5 Arrow reader consumes init response, enables input, and records metrics") {
     val context = new MockTaskContext(taskAttemptId = 1L, partitionId = 0)
     withTestSparkEnv {
+      val runner = new TestRunner()
+      val readerInput = runner.newMockReaderInput()
       val input = new ByteArrayInputStream(metricsStreamWithEndSignals())
-      val reader = new TestRunner().newTestReader(new DataInputStream(input), context)
+      val reader = runner.newTestReader(new DataInputStream(input), context, Some(readerInput))
 
       assert(!reader.hasNext)
+      assert(mockingDetails(readerInput).getInvocations.stream()
+        .anyMatch(_.getMethod.getName.contains("enableInput")))
       assertResult(memoryBytesSpilled)(context.taskMetrics().memoryBytesSpilled)
       assertResult(diskBytesSpilled)(context.taskMetrics().diskBytesSpilled)
       assertResult(0)(input.available())
     }
+  }
+
+  test("Spark 5 Arrow reader surfaces init error without enabling reader input") {
+    val context = new MockTaskContext(taskAttemptId = 1L, partitionId = 0)
+    withTestSparkEnv {
+      val runner = new TestRunner()
+      val readerInput = runner.newMockReaderInput()
+      val input = new ByteArrayInputStream(initErrorStream("boom during init"))
+      val reader = runner.newTestReader(new DataInputStream(input), context, Some(readerInput))
+
+      val ex = intercept[PythonException](reader.hasNext)
+      assert(ex.getMessage.contains("boom during init"))
+      assert(!mockingDetails(readerInput).getInvocations.stream()
+        .anyMatch(_.getMethod.getName.contains("enableInput")))
+    }
+  }
+
+  private def writeInitResponse(dataOut: DataOutputStream, json: String): Unit = {
+    val bytes = json.getBytes(StandardCharsets.UTF_8)
+    dataOut.writeInt(SpecialLengths.START_OF_INIT_RESPONSE)
+    dataOut.writeInt(bytes.length)
+    dataOut.write(bytes)
+  }
+
+  private def initErrorStream(traceback: String): Array[Byte] = {
+    val output = new ByteArrayOutputStream()
+    val dataOut = new DataOutputStream(output)
+    val payload =
+      s"""{"error":{"message":"init failed","traceback":"$traceback",""" +
+        """"errorClass":"RuntimeError","isPayloadError":false}}"""
+    writeInitResponse(dataOut, payload)
+    dataOut.flush()
+    output.toByteArray
   }
 
   private def metricsStreamWithEndSignals(): Array[Byte] = {
@@ -96,6 +136,7 @@ class GpuArrowPythonMetricsOutputSuite extends AnyFunSuite {
     val output = new ByteArrayOutputStream()
     val dataOut = new DataOutputStream(output)
 
+    writeInitResponse(dataOut, "{}")
     dataOut.writeInt(SpecialLengths.METRICS_DATA)
     dataOut.writeInt(metricsBytes.length)
     dataOut.write(metricsBytes)
