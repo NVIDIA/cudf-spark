@@ -29,7 +29,7 @@ import com.nvidia.spark.rapids.GpuColumnVector
 import com.nvidia.spark.rapids.GpuMetric.GPU_OUTPUT_BATCH_BYTES
 import com.nvidia.spark.rapids.GpuScalar
 import com.nvidia.spark.rapids.NoopMetric
-import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
+import com.nvidia.spark.rapids.RapidsPluginImplicits.{AutoCloseableColumn, AutoCloseableProducingSeq}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.SpillableColumnarBatch
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
@@ -892,6 +892,7 @@ class GpuParquetReaderPostProcessor(
           // getColumnarBatch() returns a batch with refcounts incremented.
           // We MUST close it to balance the refcounts, even if an exception occurs.
           withResource(scb.getColumnarBatch()) { batch =>
+            var primaryError: Throwable = null
             try {
               currentNumRows = batch.numRows()
               cacheNativeRowPositions(batch)
@@ -921,12 +922,15 @@ class GpuParquetReaderPostProcessor(
                   }
               }
               new ColumnarBatch(columns.toArray[ColumnVector], currentNumRows)
+            } catch {
+              case t: Throwable =>
+                primaryError = t
+                throw t
             } finally {
-              if (currentRowPositions != null) {
-                currentRowPositions.close()
-                currentRowPositions = null
-                currentMaxRowPosition = -1L
-              }
+              val rowPositions = currentRowPositions
+              currentRowPositions = null
+              currentMaxRowPosition = -1L
+              rowPositions.safeClose(primaryError)
             }
           }
         }
