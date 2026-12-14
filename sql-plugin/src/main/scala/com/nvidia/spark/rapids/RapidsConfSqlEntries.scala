@@ -438,6 +438,21 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .booleanConf
     .createWithDefault(true)
 
+  val PARQUET_CACHE_ROW_GROUP_SIZE_BYTES =
+    conf("spark.cudf.sql.cache.serializer.rowGroupSizeBytes")
+      .doc("Uncompressed byte target for Parquet cache records. The GPU writer may exceed " +
+        "this target because it cannot split below its page fragment granularity. " +
+        "The CPU writer uses it as a row-size budget and always admits at least one row.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v >= 1024L,
+        "The Parquet cache row group size bytes must be at least 1024.")
+      // G1 treats objects of at least half a region as humongous, using whole regions.
+      // Below 8 MiB, arrays are ordinary objects with 16 MiB+ regions and use one region
+      // with 8 MiB regions. The 512 KiB margin allows for rows, pages, footer and array header.
+      // This is a soft target: large rows/pages and very wide schemas can exceed the boundary.
+      .createWithDefault(8L * 1024 * 1024 - 512L * 1024)
+
   val PARQUET_WRITER_ROW_GROUP_SIZE_ROWS =
     conf("spark.cudf.sql.format.parquet.writer.rowGroupSizeRows")
       .doc("Maximum number of rows in a Parquet row group written by the GPU writer. " +
@@ -1032,6 +1047,40 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
         "deletion-vector data, but may allow corrupted deletion vectors to be read.")
       .booleanConf
       .createWithDefault(true)
+
+  val ICEBERG_READ_DICTIONARY_HEADER_READ_BYTES =
+    conf("spark.cudf.sql.format.iceberg.read.dictionary.headerReadBytes")
+      .doc("Number of bytes read from the start of an Iceberg Parquet dictionary page to " +
+        "decode its page header when the page size is not bounded by the column chunk " +
+        "metadata. Body bytes that do not fit in this read are fetched with a second read.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v >= 1024L && v <= Integer.MAX_VALUE.toLong,
+        s"The Iceberg dictionary header read size must be in [1024, ${Integer.MAX_VALUE}] " +
+          "so the dictionary page header fits in a single read.")
+      .createWithDefault(4L * 1024)
+
+  val ICEBERG_READ_DICTIONARY_MAX_INITIAL_READ_BYTES =
+    conf("spark.cudf.sql.format.iceberg.read.dictionary.maxInitialReadBytes")
+      .doc("Largest span from the start of an Iceberg Parquet column chunk to its first data " +
+        "page that is fetched in a single read to load the dictionary page. Larger spans read " +
+        "the page header first. Set to 0 to always read the header first.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v >= 0L && v <= Integer.MAX_VALUE.toLong,
+        s"The Iceberg dictionary initial read size must be in [0, ${Integer.MAX_VALUE}].")
+      .createWithDefault(8L * 1024 * 1024)
+
+  val ICEBERG_READ_DICTIONARY_MAX_PAGE_BYTES =
+    conf("spark.cudf.sql.format.iceberg.read.dictionary.maxPageBytes")
+      .doc("Largest compressed or uncompressed size, as declared by the page header, of an " +
+        "Iceberg Parquet dictionary page that is loaded for row-group pruning. Row groups " +
+        "with a larger dictionary page are kept without dictionary pruning.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v > 0L && v <= Integer.MAX_VALUE.toLong,
+        s"The Iceberg dictionary page size limit must be in [1, ${Integer.MAX_VALUE}].")
+      .createWithDefault(16L * 1024 * 1024)
 
   val ENABLE_ICEBERG_WRITE = conf("spark.cudf.sql.format.iceberg.write.enabled")
     .doc("When set to false disables Iceberg write acceleration")

@@ -21,13 +21,16 @@ import java.util.function.IntPredicate
 
 import scala.collection.JavaConverters._
 
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.iceberg.Schema
 import org.apache.iceberg.expressions.{Binder, Expression}
 import org.apache.iceberg.parquet.{ParquetBloomRowGroupFilter, ParquetDictionaryRowGroupFilter, ParquetMetricsRowGroupFilter, ParquetSchemaUtil}
+import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType
 
 /** Compatibility implementations used by Iceberg shims before 1.12. */
@@ -47,13 +50,18 @@ object ParquetReadUtils {
   def rowGroupFilter(
       reader: ParquetFileReader,
       inputFile: IcebergInputFile,
+      options: ParquetReadOptions,
       requiredSchema: Schema,
       fileSchema: MessageType,
       filter: Expression,
       caseSensitive: Boolean,
       dictFilterTime: GpuMetric,
+      dictLoadTime: GpuMetric,
       bloomFilterTime: GpuMetric,
-      bloomLoadTime: GpuMetric): IntPredicate = {
+      bloomLoadTime: GpuMetric,
+      dictHeaderReadBytes: Int,
+      dictMaxInitialReadBytes: Int,
+      dictMaxPageBytes: Int): IntPredicate = {
     // Older filters treat absent columns as null, ignoring initial defaults. Spark must
     // evaluate these residuals after defaults are materialized, so retain every row group.
     if (hasMissingDefaultFilter(fileSchema, requiredSchema, filter, caseSensitive)) {
@@ -62,15 +70,25 @@ object ParquetReadUtils {
       val stats = new ParquetMetricsRowGroupFilter(requiredSchema, filter, caseSensitive)
       val dictionary = new ParquetDictionaryRowGroupFilter(requiredSchema, filter, caseSensitive)
       val bloom = new ParquetBloomRowGroupFilter(requiredSchema, filter, caseSensitive)
+      val dictionaries = GpuParquetDictionaryPageReadStore.factory(inputFile, options,
+        dictLoadTime, dictHeaderReadBytes, dictMaxInitialReadBytes, dictMaxPageBytes)
       val blooms = GpuParquetBloomFilterReader.factory(inputFile, bloomLoadTime)
       val blocks = reader.getRowGroups
       val shouldRead: IntPredicate = (index: Int) => {
         val block = blocks.get(index)
         stats.shouldRead(fileSchema, block) &&
-          dictFilterTime.ns {
-            dictionary.shouldRead(fileSchema, block, reader.getDictionaryReader(block))
+          dictFilterTime.ns(Seq(dictLoadTime)) {
+            withResource(dictionaries.apply(block)) { store =>
+              try {
+                dictionary.shouldRead(fileSchema, block, store)
+              } catch {
+                // Keep the row group when a dictionary page cannot be loaded, including pages
+                // above maxPageBytes; corrupt data pages still fail when they are read.
+                case _: ParquetDecodingException => true
+              }
+            }
           } &&
-          bloomFilterTime.ns {
+          bloomFilterTime.ns(Seq(bloomLoadTime)) {
             bloom.shouldRead(fileSchema, block, blooms.apply(block))
           }
       }

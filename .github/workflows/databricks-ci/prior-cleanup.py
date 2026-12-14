@@ -15,7 +15,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # Trusted checkout, including under python -I.
 from runtimes import runtime_label
-from source import NATIVE_WORKFLOW, REPO, native_pr
+from source import NATIVE_WORKFLOW, REPO, VALID_MODES, native_pr
 
 BUILD = "Build and test on Databricks"
 REMOVAL = "Confirm allocated cluster removal"
@@ -108,7 +108,7 @@ def verify(get, run, attempt, runtime, mode, branch, head):
     """Authorize a scheduled cell retry from its own receipts; never schedule or count missing work."""
     require(run > 0 and 1 <= attempt <= 32, "Invalid run or more than 31 previous attempts to check")
     runtime_label(runtime)
-    require(mode in ("CI_PART1", "CI_PART2"), "Unknown Databricks test part")
+    require(mode in VALID_MODES, "Unknown Databricks test part")
     if attempt == 1:
         return None
     current = get(f"actions/runs/{run}")
@@ -165,7 +165,7 @@ def main():
     """Export a slot only for a cell GitHub actually scheduled again; this is not a passing test receipt."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=runtime_label)
-    parser.add_argument("--mode", required=True, choices=("CI_PART1", "CI_PART2"))
+    parser.add_argument("--mode", required=True, choices=VALID_MODES)
     args = parser.parse_args()
     branch = "pull-request/" + native_pr()
     deadline = time.monotonic() + 90
