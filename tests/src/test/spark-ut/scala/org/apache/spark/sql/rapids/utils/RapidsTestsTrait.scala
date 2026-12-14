@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
 import java.io.File
@@ -88,6 +85,8 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
       "Test suite: " + this.getClass.getSimpleName +
         "; Suite test number: " + TestStats.suiteTestNumber +
         "; OffloadRapids number: " + TestStats.offloadRapidsTestNumber + "\n")
+    info(s"${getClass.getSimpleName} GpuProjectExec evaluations: " +
+      s"${TestStats.offloadRapidsUnitNumber}/${TestStats.testUnitNumber}")
     TestStats.printMarkdown(this.getClass.getSimpleName)
     TestStats.reset()
   }
@@ -431,6 +430,9 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
 
   def shouldNotFallback(): Unit = {
     TestStats.offloadRapids = false
+    if (suiteSettings.strictGpuValidation) {
+      fail(s"Expression evaluation fell back to CPU in ${getClass.getSimpleName}")
+    }
   }
 
   def canConvertToDataFrame(inputRow: InternalRow): Boolean = {

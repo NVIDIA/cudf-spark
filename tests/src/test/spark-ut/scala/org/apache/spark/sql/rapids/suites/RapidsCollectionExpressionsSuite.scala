@@ -14,17 +14,16 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["330"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
 import scala.util.Random
 
+import com.nvidia.spark.rapids.VersionUtils
+
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{ArrayIntersect, CollectionExpressionsSuite,
   Literal, MapFromEntries, Shuffle}
-import org.apache.spark.sql.rapids.utils.RapidsTestsTrait
+import org.apache.spark.sql.rapids.utils.{BackendTestSettings, RapidsTestsTrait}
 import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DoubleType,
   FloatType, IntegerType, LongType, ShortType, StringType, StructField, StructType}
 
@@ -38,7 +37,6 @@ import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType,
  * Original Spark test:
  *  sql/catalyst/src/test/scala/org/apache/spark/sql/catalyst/expressions/
  *    CollectionExpressionsSuite.scala
- * Test count: 48 tests
  *
  * Migration notes:
  * - CollectionExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper,
@@ -54,9 +52,7 @@ import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType,
 class RapidsCollectionExpressionsSuite
   extends CollectionExpressionsSuite
   with RapidsTestsTrait {
-  // All 48 tests from CollectionExpressionsSuite will be inherited and run on GPU
-  // The checkEvaluation method is overridden in RapidsTestsTrait to execute on GPU
-  // GPU-specific expression configuration is handled by RapidsTestsTrait
+  override protected def suiteSettings: BackendTestSettings = RapidsCollectionExpressionsSuite
 
   // GPU-specific test for "Array Intersect"
   // Original test: CollectionExpressionsSuite.scala lines 2168-2278
@@ -244,11 +240,7 @@ class RapidsCollectionExpressionsSuite
     assert(evaluateWithUnsafeProjection(Shuffle(ai0, seed1)) !==
       evaluateWithUnsafeProjection(Shuffle(ai0, seed2)))
 
-    val shuffle = Shuffle(ai0, seed1)
-    assert(shuffle.fastEquals(shuffle))
-    assert(!shuffle.fastEquals(Shuffle(ai0, seed1)))
-    assert(!shuffle.fastEquals(shuffle.freshCopy()))
-    assert(!shuffle.fastEquals(Shuffle(ai0, seed2)))
+    RapidsShuffleChecks.checkFastEquals(ai0, seed1, seed2)
   }
 
   // Verify GPU matches CPU for the mixed edge case:
@@ -268,5 +260,32 @@ class RapidsCollectionExpressionsSuite
       Seq(null, InternalRow.fromSeq(Seq(null, 20))),
       entryType)
     checkEvaluation(MapFromEntries(mixed), null)
+  }
+}
+
+object RapidsCollectionExpressionsSuite extends BackendTestSettings {
+  override def strictGpuValidation: Boolean = false
+
+  private val suite = enableSuite[RapidsCollectionExpressionsSuite]
+    .exclude("Array Intersect", ADJUST_UT(
+      "Replaced by testRapids version that doesn't check the order of the elements in " +
+        "the result array. See https://github.com/NVIDIA/spark-rapids/issues/13696 " +
+        "for more details."))
+    .exclude("Shuffle", ADJUST_UT(
+      "Replaced by testRapids version that adjusts the expected results to match the " +
+        "running by --master local[2]."))
+
+  // Spark 4.2 split the out-of-bounds checks from the two map lookup tests.
+  private val splitElementAt = VersionUtils.cmpSparkVersion(4, 2, 0) >= 0
+  suite.exclude(if (splitElementAt) "defaultValueOutOfBound" else "elementAt",
+    KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/16903 - " +
+      "Spark 3.4+ ElementAt.defaultValueOutOfBound is ignored by GpuElementAt."),
+    condition = VersionUtils.cmpSparkVersion(3, 4, 0) >= 0)
+
+  if (splitElementAt) {
+    val duplicateKey = KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/17402 - " +
+      "GpuElementAt returns the last value instead of the first for duplicate map keys.")
+    suite.exclude("elementAt - Linear Lookup", duplicateKey)
+    suite.exclude("elementAt - Hash Lookup", duplicateKey)
   }
 }

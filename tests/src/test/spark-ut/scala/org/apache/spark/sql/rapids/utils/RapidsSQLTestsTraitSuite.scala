@@ -14,31 +14,22 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
-import com.nvidia.spark.rapids.GpuProjectExec
+import com.nvidia.spark.rapids.{GpuProjectExec, ShimLoaderTemp, VersionUtils}
 
-import org.apache.spark.{SPARK_VERSION, SparkConf}
 import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.rapids.GpuInMemoryTableScanExec
 
 /** Regression tests for the shared inherited SQL-suite adapter. */
 class RapidsSQLTestsTraitSuite extends QueryTest with RapidsSQLTestsTrait {
-  override def shouldRun(testName: String): Boolean = true
-
-  // Spark 3.3 keeps the legacy registry default, so force strict mode for this suite.
-  // Spark 4.2 must inherit RapidsTestSettings.strictGpuValidation. Forcing it here would
-  // keep these tests green after that registry override was removed.
-  override def sparkConf: SparkConf = {
-    val conf = super.sparkConf
-    if (SPARK_VERSION.startsWith("3.")) {
-      conf.set("spark.rapids.sql.test.enabled", "true")
-    }
-    conf
+  // Exercise the original registry default on 4.2.0, including after shared suites move out.
+  override protected def suiteSettings: BackendTestSettings = {
+    if (VersionUtils.cmpSparkVersion(4, 2, 0) == 0) super.suiteSettings
+    else RapidsSQLTestsTraitSuite
   }
+
+  override def shouldRun(testName: String): Boolean = true
 
   test("checkAnswer executes supported computation on the GPU") {
     assert(spark.conf.get("spark.rapids.sql.test.enabled").toBoolean)
@@ -69,24 +60,31 @@ class RapidsSQLTestsTraitSuite extends QueryTest with RapidsSQLTestsTrait {
   }
 
   test("CPU cache pruning metadata does not permit a CPU result filter") {
-    val cached = spark.range(3).toDF().cache()
-    try {
-      cached.count()
-      val filtered = cached.filter("id > 1")
-      checkAnswer(filtered, Seq(Row(2L)))
-      assert(getExecutedPlan(filtered).exists {
-        case scan: GpuInMemoryTableScanExec => scan.predicates.nonEmpty
-        case _ => false
-      })
-      withSQLConf("spark.rapids.sql.exec.FilterExec" -> "false") {
-        val error = intercept[IllegalArgumentException] {
-          checkAnswer(cached.filter("id > 1"), Seq(Row(2L)))
+    withGpuCacheScan {
+      val cached = spark.range(3).toDF().cache()
+      try {
+        cached.count()
+        val filtered = cached.filter("id > 1")
+        checkAnswer(filtered, Seq(Row(2L)))
+        // AQE can hide the GPU cache scan under TableCacheQueryStageExec.
+        val plan = filtered.queryExecution.executedPlan
+        val helper = ShimLoaderTemp.newAdaptiveSparkPlanHelperShim()
+        val scans = helper.collect(plan) { case scan: GpuInMemoryTableScanExec => scan }
+        assert(scans.exists(_.predicates.nonEmpty), s"No GPU cache scan with predicates: $plan")
+        withSQLConf("spark.rapids.sql.exec.FilterExec" -> "false") {
+          val error = intercept[IllegalArgumentException] {
+            checkAnswer(cached.filter("id > 1"), Seq(Row(2L)))
+          }
+          assert(error.getMessage.contains("Part of the plan is not columnar"))
+          assert(error.getMessage.contains("FilterExec"))
         }
-        assert(error.getMessage.contains("Part of the plan is not columnar"))
-        assert(error.getMessage.contains("FilterExec"))
+      } finally {
+        cached.unpersist(blocking = true)
       }
-    } finally {
-      cached.unpersist(blocking = true)
     }
   }
+}
+
+object RapidsSQLTestsTraitSuite extends BackendTestSettings {
+  override def strictGpuValidation: Boolean = true
 }

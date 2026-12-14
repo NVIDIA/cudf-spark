@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["420"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
 import com.nvidia.spark.rapids.{GpuExec, ShimLoaderTemp}
@@ -25,9 +22,11 @@ import org.scalatest.Tag
 
 import org.apache.spark.sql.DataFrameTungstenSuite
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
-import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
+import org.apache.spark.sql.rapids.utils.{BackendTestSettings, RapidsSQLTestsTrait}
 
 class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQLTestsTrait {
+  override protected def suiteSettings: BackendTestSettings = RapidsDataFrameTungstenSuite
+
   override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit
       pos: Position): Unit = {
     super.test(testName, testTags: _*) {
@@ -40,6 +39,8 @@ class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQL
           withSQLConf(key -> s"${spark.conf.get(key)},MapElementsExec") {
             testFun
           }
+        } else if (testName == "primitive data type accesses in persist data") {
+          withGpuCacheScan(testFun)
         } else {
           testFun
         }
@@ -59,4 +60,10 @@ class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQL
       }
     }
   }
+}
+
+object RapidsDataFrameTungstenSuite extends BackendTestSettings {
+  override def strictGpuValidation: Boolean = true
+
+  enableSuite[RapidsDataFrameTungstenSuite]
 }

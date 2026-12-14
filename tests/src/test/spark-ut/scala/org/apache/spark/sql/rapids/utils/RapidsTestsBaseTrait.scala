@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
 import java.io.File
@@ -29,8 +26,11 @@ trait RapidsTestsBaseTrait {
   protected val warehouse: String = basePath + "/spark-warehouse"
   protected val metaStorePathAbsolute: String = basePath + "/meta"
 
+  // Spark registers tests during superclass construction, before suite fields initialize.
+  protected def suiteSettings: BackendTestSettings = BackendTestSettings.instance
+
   def shouldRun(testName: String): Boolean = {
-    BackendTestSettings.shouldRun(getClass.getCanonicalName, testName)
+    BackendTestSettings.shouldRun(suiteSettings, getClass.getCanonicalName, testName)
   }
 
   protected def getJavaMajorVersion(): Int = {
