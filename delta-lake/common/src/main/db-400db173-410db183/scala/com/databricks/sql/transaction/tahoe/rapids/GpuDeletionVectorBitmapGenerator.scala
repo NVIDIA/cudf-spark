@@ -38,7 +38,8 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.TaskContext
 import org.apache.spark.paths.SparkPath
-import org.apache.spark.sql.{Column, Encoder, SparkSession}
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.{Column, DataFrame, Encoder, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, PythonUDF, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
@@ -133,6 +134,226 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
   }
 
   /**
+   * The candidate files of a DML, indexed by a small file ID: the URL-encoded path that
+   * input_file_name() returns for the file, its key in the candidate-file map, and its current
+   * deletion vector, when the table's DVs are readable.
+   */
+  case class CandidateFiles(
+      encodedPaths: Array[String],
+      paths: Array[String],
+      existingDvs: Array[Option[String]]) {
+    def size: Int = paths.length
+  }
+
+  def candidateFiles(
+      nameToAddFileMap: Map[String, AddFile],
+      hasReadableDVs: Boolean): CandidateFiles = {
+    val sorted = nameToAddFileMap.toSeq.sortBy(_._1)
+    val encodedPaths = sorted.map { case (path, _) =>
+      // Match the encoded file-path key used by Delta's existing-DV lookup join.
+      SparkPath.fromPath(new Path(path)).urlEncoded
+    }.toArray
+    require(encodedPaths.distinct.length == encodedPaths.length,
+      "Different DML candidate files have the same encoded scan path")
+    CandidateFiles(
+      encodedPaths,
+      sorted.map(_._1).toArray,
+      sorted.map { case (_, add) =>
+        if (hasReadableDVs) Option(add.deletionVector).map(_.serializeToBase64()) else None
+      }.toArray)
+  }
+
+  /**
+   * A local relation from the encoded file path that input_file_name() returns to the file ID.
+   * Keeping it local avoids scanning an ExternalRDD on the broadcast side of a join.
+   */
+  def fileIdLookup(
+      spark: SparkSession,
+      files: CandidateFiles,
+      pathColumnName: String,
+      idColumnName: String): DataFrame = {
+    val filePathAttr = AttributeReference(pathColumnName, StringType, nullable = false)()
+    val fileIdAttr = AttributeReference(idColumnName, LongType, nullable = false)()
+    val rows = files.encodedPaths.indices.map { id =>
+      InternalRow(UTF8String.fromString(files.encodedPaths(id)), id.toLong)
+    }
+    TrampolineConnectShims.createDataFrame(
+      spark.asInstanceOf[TrampolineConnectShims.SparkSession],
+      LocalRelation(Seq(filePathAttr, fileIdAttr), rows))
+  }
+
+  /**
+   * Partitions for the shuffle that combines the partial bitmaps of each file: avoid hundreds of
+   * near-empty reduce tasks while keeping enough parallelism to persist larger sets of DVs.
+   */
+  private def bitmapPartitions(spark: SparkSession, fileCount: Int): Int = {
+    val filePartitions = math.ceil(fileCount.toDouble / TargetFilesPerBitmapPartition).toInt
+    math.min(spark.sessionState.conf.numShufflePartitions,
+      math.max(spark.sparkContext.defaultParallelism, filePartitions))
+  }
+
+  /**
+   * What the MERGE discovery join found in one target file.
+   *
+   * @param fileId the file's index in the MERGE's CandidateFiles
+   * @param matchedPairs number of joined (source row, target row) pairs
+   * @param effectivePairs number of those pairs that take a WHEN MATCHED action
+   * @param matchedRows number of distinct target rows in any pair
+   * @param effectiveRows number of distinct target rows in an effective pair; a WHEN MATCHED
+   *                      clause updates or deletes each of them, so the file's deletion vector
+   *                      marks each of them
+   * @param effectiveRowsBitmap the row indexes of the effective rows, as a portable
+   *                            RoaringBitmapArray; null when there are none
+   */
+  case class MergeFileMatches(
+      fileId: Int,
+      matchedPairs: Long,
+      effectivePairs: Long,
+      matchedRows: Long,
+      effectiveRows: Long,
+      effectiveRowsBitmap: Array[Byte])
+
+  /** The join pairs one task saw for one file. */
+  private class FileMatchBuilder {
+    private var matchedPairs = 0L
+    private var effectivePairs = 0L
+    private val effectiveRows = new PartialBitmap()
+    // Target rows in a pair that takes no WHEN MATCHED action. Usually there are none.
+    private var otherRows: PartialBitmap = _
+
+    def add(rowIndex: Long, effective: Boolean): Unit = {
+      matchedPairs += 1
+      if (effective) {
+        effectivePairs += 1
+        effectiveRows.add(rowIndex)
+      } else {
+        if (otherRows == null) {
+          otherRows = new PartialBitmap()
+        }
+        otherRows.add(rowIndex)
+      }
+    }
+
+    def result: (Long, Long, Array[Byte], Array[Byte]) = (
+      matchedPairs,
+      effectivePairs,
+      if (effectivePairs > 0) effectiveRows.toBytes else null,
+      if (otherRows != null) otherRows.toBytes else null)
+  }
+
+  /**
+   * Builds, from the MERGE discovery join, each touched file's pair counts and the bitmap of the
+   * target rows that a WHEN MATCHED clause modifies.
+   *
+   * `joinedRows` has one row per joined pair: the file ID (long), the target row's physical row
+   * index (long) and whether the pair takes a WHEN MATCHED action (boolean). Each task builds
+   * small partial bitmaps per file; one shuffle combines them per file. The counts are exact sums
+   * over the pairs and the row counts are cardinalities of the combined bitmaps, so they do not
+   * depend on how the join distributed the pairs over tasks.
+   */
+  def buildMergeFileMatches(
+      spark: SparkSession,
+      joinedRows: RDD[InternalRow],
+      files: CandidateFiles): RDD[MergeFileMatches] = {
+    val fileCount = files.size
+    val partials = joinedRows.mapPartitions { rows =>
+      val builders = mutable.HashMap.empty[Int, FileMatchBuilder]
+      rows.foreach { row =>
+        if (row.isNullAt(0)) {
+          throw new IllegalStateException(
+            "A matched MERGE target file was absent from the candidate-file map")
+        }
+        if (row.isNullAt(1)) {
+          throw new IllegalStateException("The MERGE target scan did not produce physical " +
+            "row indexes, so it must run on the GPU")
+        }
+        val fileId = row.getLong(0)
+        require(fileId >= 0 && fileId < fileCount, s"Invalid MERGE file ID: $fileId")
+        builders.getOrElseUpdate(fileId.toInt, new FileMatchBuilder())
+          .add(row.getLong(1), !row.isNullAt(2) && row.getBoolean(2))
+      }
+      builders.iterator.map { case (fileId, builder) => fileId -> builder.result }
+    }
+    partials.groupByKey(bitmapPartitions(spark, fileCount)).map { case (fileId, parts) =>
+      var matchedPairs = 0L
+      var effectivePairs = 0L
+      val effective = new RoaringBitmapArray()
+      var other: RoaringBitmapArray = null
+      parts.foreach { case (pairs, effPairs, effectiveBytes, otherBytes) =>
+        matchedPairs += pairs
+        effectivePairs += effPairs
+        if (effectiveBytes != null) {
+          orInto(effective, effectiveBytes)
+        }
+        if (otherBytes != null) {
+          if (other == null) {
+            other = new RoaringBitmapArray()
+          }
+          orInto(other, otherBytes)
+        }
+      }
+      val effectiveRows = effective.cardinality
+      val matchedRows = if (other == null) {
+        effectiveRows
+      } else {
+        other.or(effective)
+        other.cardinality
+      }
+      val bitmap = if (effectiveRows > 0) {
+        effective.runOptimize()
+        effective.serializeAsByteArray(RoaringBitmapArrayFormat.Portable)
+      } else {
+        null
+      }
+      MergeFileMatches(fileId, matchedPairs, effectivePairs, matchedRows, effectiveRows, bitmap)
+    }
+  }
+
+  /**
+   * Persists the deletion vectors that MERGE discovery built for the files with effective rows
+   * and returns those files with their new DVs. DBR's writer merges each file's existing DV.
+   */
+  def writeMergeDeletionVectors(
+      spark: SparkSession,
+      txn: OptimisticTransaction,
+      matches: RDD[MergeFileMatches],
+      files: CandidateFiles,
+      nameToAddFileMap: Map[String, AddFile]): Seq[TouchedFileWithDV] = {
+    // findFilesWithMatchingRows parses each result's path as a URI, so the DV data carries the
+    // encoded path, as Delta's own bitmap generator does with input_file_name().
+    val encodedPaths = files.encodedPaths
+    val existingDvs = files.existingDvs
+    val rowIndexData = matches.filter(_.effectiveRows > 0).map { m =>
+      newDvData(encodedPaths(m.fileId), existingDvs(m.fileId), m.effectiveRowsBitmap,
+        m.effectiveRows)
+    }
+    val storedResults = storeDeletionVectors(spark, txn, rowIndexData)
+    DMLWithDeletionVectorsHelper.findFilesWithMatchingRows(txn, nameToAddFileMap, storedResults)
+  }
+
+  /** ORs a partial bitmap, serialized by PartialBitmap.toBytes, into `bitmap`. */
+  private def orInto(bitmap: RoaringBitmapArray, bytes: Array[Byte]): Unit =
+    bitmap.or(RoaringBitmapArray.readFrom(bytes))
+
+  /**
+   * Writes the deletion vectors in `rowIndexData` (DBR's DV data objects, see newDvData) with
+   * DBR's writer and returns what it stored. The writer runs on the CPU, so the plugin is off for
+   * `spark` while it is planned.
+   */
+  private def storeDeletionVectors(
+      spark: SparkSession,
+      txn: OptimisticTransaction,
+      rowIndexData: RDD[AnyRef]): Seq[DeletionVectorResult] = {
+    val prefixLength = DeltaUtils.getRandomPrefixLength(txn.metadata)
+    GpuDeltaCpuFallback.withRapidsDisabled(spark) {
+      spark.createDataset(rowIndexData)(dvDataEncoder)
+        .mapPartitions(dvWriter(spark, txn.deltaLog.newDeltaHadoopConf(),
+          txn.deltaLog.dataPath, prefixLength))(DeletionVectorResult.encoder)
+        .collect().toSeq
+    }
+  }
+
+  /**
    * input_file_name() reflects the file of the batch being processed. Python UDFs may merge batches
    * from different files and subqueries may plan as shuffled joins, so conditions containing them
    * must be evaluated after the file path has been attached to each row.
@@ -161,27 +382,8 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
     // does not control QueryExecution's session-owned planner on DBR, so use an isolated session.
     val scanSpark = isolatedSession(spark)
     scanSpark.sessionState.conf.setConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED, false)
-    val fileMetadata = nameToAddFileMap.toSeq.sortBy(_._1).map { case (path, add) =>
-      val existingDv = if (hasReadableDVs) {
-        Option(add.deletionVector).map(_.serializeToBase64())
-      } else {
-        None
-      }
-      // Match the encoded file-path key used by Delta's existing-DV lookup join.
-      (SparkPath.fromPath(new Path(path)).urlEncoded, path, existingDv)
-    }.toArray
-    require(fileMetadata.map(_._1).distinct.length == fileMetadata.length,
-      "Different DELETE candidate files have the same encoded scan path")
-    // Keep the small file-ID lookup local instead of scanning an ExternalRDD on the broadcast
-    // side of the matched-row query.
-    val filePathAttr = AttributeReference(FilePathColumn, StringType, nullable = false)()
-    val fileIdAttr = AttributeReference(FileIdColumn, LongType, nullable = false)()
-    val fileIdRows = fileMetadata.indices.map { id =>
-      InternalRow(UTF8String.fromString(fileMetadata(id)._1), id.toLong)
-    }
-    val fileIds = TrampolineConnectShims.createDataFrame(
-      scanSpark.asInstanceOf[TrampolineConnectShims.SparkSession],
-      LocalRelation(Seq(filePathAttr, fileIdAttr), fileIdRows))
+    val files = candidateFiles(nameToAddFileMap, hasReadableDVs)
+    val fileIds = fileIdLookup(scanSpark, files, FilePathColumn, FileIdColumn)
 
     val filteredTargetDf = if (canFilterBeforeFileName(condition)) {
       // Keep the predicate below input_file_name(), whose non-deterministic projection otherwise
@@ -211,7 +413,7 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
       case Some(plan) =>
         val storedResults = SQLExecution.withNewExecutionId(
           queryExecution, Some("DML partial deletion vectors")) {
-          val fileCount = fileMetadata.length
+          val fileCount = files.size
           val partialBitmaps = plan.executeColumnar().mapPartitions { batches =>
             val bitmaps = mutable.HashMap.empty[Long, PartialBitmap]
             batches.foreach { batch =>
@@ -249,30 +451,19 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
             }
             bitmaps.iterator.map { case (fileId, bitmap) => fileId -> bitmap.toBytes }
           }
+          val paths = files.paths
+          val existingDvs = files.existingDvs
           // The shuffle carries one compact bitmap per touched file, not the matched rows.
-          // Avoid hundreds of near-empty reduce tasks while retaining enough parallelism to
-          // persist larger sets of deletion vectors.
-          val filePartitions = math.ceil(
-            fileMetadata.length.toDouble / TargetFilesPerBitmapPartition).toInt
-          val bitmapPartitions = math.min(spark.sessionState.conf.numShufflePartitions,
-            math.max(spark.sparkContext.defaultParallelism, filePartitions))
-          val rowIndexData = partialBitmaps.groupByKey(bitmapPartitions)
+          val rowIndexData = partialBitmaps.groupByKey(bitmapPartitions(spark, fileCount))
             .map { case (fileId, parts) =>
               val bitmap = new RoaringBitmapArray()
-              parts.foreach(bytes => bitmap.or(RoaringBitmapArray.readFrom(bytes)))
+              parts.foreach(orInto(bitmap, _))
               bitmap.runOptimize()
-              val (_, path, existingDv) = fileMetadata(fileId.toInt)
-              newDvData(path, existingDv,
+              newDvData(paths(fileId.toInt), existingDvs(fileId.toInt),
                 bitmap.serializeAsByteArray(RoaringBitmapArrayFormat.Portable),
                 bitmap.cardinality)
             }
-          val prefixLength = DeltaUtils.getRandomPrefixLength(txn.metadata)
-          GpuDeltaCpuFallback.withRapidsDisabled(scanSpark) {
-            scanSpark.createDataset(rowIndexData)(dvDataEncoder)
-              .mapPartitions(dvWriter(scanSpark, txn.deltaLog.newDeltaHadoopConf(),
-                txn.deltaLog.dataPath, prefixLength))(DeletionVectorResult.encoder)
-              .collect().toSeq
-          }
+          storeDeletionVectors(scanSpark, txn, rowIndexData)
         }
         DMLWithDeletionVectorsHelper.findFilesWithMatchingRows(
           txn, nameToAddFileMap, storedResults)

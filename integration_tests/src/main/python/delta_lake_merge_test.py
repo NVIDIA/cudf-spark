@@ -1030,6 +1030,13 @@ def test_delta_merge_duplicate_source_rows_matched_conditions_db173(
 @pytest.mark.parametrize("src_rows,merge_sql", _dup_match_rejected_cases)
 def test_delta_merge_duplicate_source_rows_ambiguous_error_db173(
         spark_tmp_path, spark_tmp_table_factory, src_rows, merge_sql):
+    _assert_dup_match_ambiguous_error(spark_tmp_path, spark_tmp_table_factory, src_rows, merge_sql,
+                                      enable_deletion_vectors=False,
+                                      conf=delta_merge_no_cpu_bridge_conf)
+
+
+def _assert_dup_match_ambiguous_error(spark_tmp_path, spark_tmp_table_factory, src_rows, merge_sql,
+                                      enable_deletion_vectors, conf):
     src_table = spark_tmp_table_factory.get()
 
     def do_merge(spark):
@@ -1037,7 +1044,7 @@ def test_delta_merge_duplicate_source_rows_ambiguous_error_db173(
         target_path = spark_tmp_path + ("/GPU" if gpu_enabled else "/CPU")
         spark.createDataFrame(_dup_match_target_rows, "k INT, v STRING, cur BOOLEAN") \
             .write.format("delta") \
-            .option("delta.enableDeletionVectors", "false") \
+            .option("delta.enableDeletionVectors", str(enable_deletion_vectors).lower()) \
             .mode("overwrite") \
             .save(target_path)
         spark.createDataFrame(src_rows, "k INT, v STRING, apply BOOLEAN") \
@@ -1047,7 +1054,7 @@ def test_delta_merge_duplicate_source_rows_ambiguous_error_db173(
 
     assert_gpu_and_cpu_error(
         do_merge,
-        conf=delta_merge_no_cpu_bridge_conf,
+        conf=conf,
         error_message="DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE")
 
 
@@ -3314,3 +3321,208 @@ def test_delta_merge_identity_column_overflow_guard(
         assert min(new_skeys) > max(old_skeys)
     else:
         assert max(new_skeys) < min(old_skeys)
+
+
+# A MERGE that writes persistent DVs can build them in the discovery join instead of joining the
+# source with the touched files again; this conf chooses between the two.
+_DISCOVERY_DV_CONF = "spark.cudf.sql.delta.merge.discoveryDeletionVectors.enabled"
+
+# The MERGE clauses for the deletion vectors that discovery builds. A `dup` source row is a second
+# match for a target row; most clauses give it no WHEN MATCHED action, so it must not make the
+# merge ambiguous, and an unconditional DELETE must count its target row once.
+_DISCOVERY_DV_MERGES = {
+    "update_insert":
+        "WHEN MATCHED AND NOT s.dup THEN UPDATE SET t.v = s.v "
+        "WHEN NOT MATCHED THEN INSERT (k, v, p) VALUES (s.k, s.v, s.p)",
+    "conditional_update": "WHEN MATCHED AND NOT s.dup AND s.k % 2 = 0 THEN UPDATE SET t.v = s.v",
+    "delete_update":
+        "WHEN MATCHED AND NOT s.dup AND t.v % 2 = 0 THEN DELETE "
+        "WHEN MATCHED AND NOT s.dup THEN UPDATE SET t.v = s.v",
+    "delete_with_duplicates": "WHEN MATCHED THEN DELETE",
+    "no_effective_match":
+        "WHEN MATCHED AND s.v < 0 THEN UPDATE SET t.v = s.v "
+        "WHEN NOT MATCHED THEN INSERT (k, v, p) VALUES (s.k, s.v, s.p)",
+    "empty_source":
+        "WHEN MATCHED THEN UPDATE SET t.v = s.v "
+        "WHEN NOT MATCHED THEN INSERT (k, v, p) VALUES (s.k, s.v, s.p)",
+}
+
+# CPU operators that some discovery-DV MERGEs plan around the GPU MERGE.
+_DISCOVERY_DV_CPU_EXECS = {
+    # Without source rows the MERGE checks whether the target is empty with a CPU take(1).
+    "empty_source": ("CollectLimitExec", "EmptyRelationExec"),
+    # With AQE, the join-again path replaces Delta's empty bitmap aggregation with
+    # EmptyRelationExec.
+    "no_effective_match": ("EmptyRelationExec",),
+}
+
+# Merge metrics that depend on timing or on how the written files were laid out.
+_DISCOVERY_DV_UNCOMPARED_METRICS = ("numTargetBytesAdded", "numOutputBytes")
+
+
+def _discovery_dv_partition(id_expr):
+    # Values whose partition directory names need path escaping.
+    return (f"CASE CAST(({id_expr}) % 3 AS INT) "
+            "WHEN 0 THEN 'a b' WHEN 1 THEN 'c%d' ELSE 'e' END AS p")
+
+
+def _discovery_dv_source(spark, merge_kind, merge_round):
+    # Keys from 120 have no target row. `dup` rows share a key with a base row when it is a
+    # multiple of 21, and are the only match of their target row otherwise.
+    base = spark.range(0, 160, 3).selectExpr(
+        f"CAST(id + {merge_round} AS INT) AS k", f"CAST(id * 4 + {merge_round} AS INT) AS v",
+        _discovery_dv_partition(f"id + {merge_round}"), "false AS dup")
+    dups = spark.range(0, 120, 7).selectExpr(
+        f"CAST(id + {merge_round} AS INT) AS k", "CAST(id * 5 + 1 AS INT) AS v",
+        _discovery_dv_partition(f"id + {merge_round}"), "true AS dup")
+    source = base.union(dups)
+    return source.limit(0) if merge_kind == "empty_source" else source
+
+
+def _has_discovery_file_ids(plans):
+    for plan in plans:
+        for node in collect_plan_nodes(plan, include_wrapped=True):
+            output = node.output().iterator()
+            while output.hasNext():
+                if output.next().name().startswith("_file_id_"):
+                    return True
+    return False
+
+
+def _merge_history_metrics(spark, path):
+    rows = spark.sql(f"DESCRIBE HISTORY delta.`{path}`") \
+        .where("operation = 'MERGE'").orderBy("version").collect()
+    return [{key: value for key, value in row["operationMetrics"].items()
+             if not key.endswith("TimeMs") and key not in _DISCOVERY_DV_UNCOMPARED_METRICS}
+            for row in rows]
+
+
+def _assert_discovery_dv_merges(spark_tmp_path, spark_tmp_table_factory, merge_kind, aqe,
+                                partitioned_cdf, extra_conf=None):
+    """Runs two MERGEs on a table whose files already have DVs, on the CPU and on the GPU with
+    discovery building the DVs and with a second join building them, and compares the results,
+    the tables and, between the GPU runs, the MERGE metrics. `partitioned_cdf` partitions the
+    target by values that need path escaping and turns change data feed on."""
+    path = spark_tmp_path + "/DELTA_DATA"
+    use_cdf = partitioned_cdf
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.sql.adaptive.enabled": str(aqe).lower()}, extra_conf or {})
+    runs = {"CPU": None, "GPU_DISCOVERY": "true", "GPU_JOIN": "false"}
+
+    def setup(spark):
+        for run in runs:
+            setup_delta_dest_table(
+                spark, path + "/" + run,
+                lambda session: session.range(0, 120, 1, 4).selectExpr(
+                    "CAST(id AS INT) AS k", "CAST(id AS INT) AS v", _discovery_dv_partition("id"),
+                    "IF(id >= 0, concat('payload-', id), NULL) AS payload"),
+                use_cdf, partition_columns=["p"] if partitioned_cdf else None,
+                enable_deletion_vectors=True)
+            # Give every file an existing DV for the MERGEs to extend.
+            spark.sql(f"DELETE FROM delta.`{path}/{run}` WHERE k % 10 = 5").collect()
+
+    def merge(spark, run, merge_round):
+        source = spark_tmp_table_factory.get()
+        _discovery_dv_source(spark, merge_kind, merge_round).createOrReplaceTempView(source)
+        return spark.sql(
+            f"MERGE INTO delta.`{path}/{run}` AS t USING {source} AS s ON t.k = s.k " +
+            _DISCOVERY_DV_MERGES[merge_kind]).collect()
+
+    with_cpu_session(setup, conf=conf)
+    for merge_round in range(2):
+        cpu_result = with_cpu_session(lambda spark: merge(spark, "CPU", merge_round), conf=conf)
+        for run in ("GPU_DISCOVERY", "GPU_JOIN"):
+            plans = []
+            gpu_result = assert_rapids_delta_write(
+                lambda spark: merge(spark, run, merge_round),
+                conf=copy_and_update(conf, {_DISCOVERY_DV_CONF: runs[run]}),
+                expected_command="GpuMergeIntoCommand", captured_plans_out=plans)
+            assert_equal(cpu_result, gpu_result)
+            if merge_kind != "empty_source":
+                has_ids = _has_discovery_file_ids(plans)
+                assert has_ids == (run == "GPU_DISCOVERY"), \
+                    f"{run}: discovery file IDs present = {has_ids}"
+
+    def read_table(spark, run):
+        df = (read_delta_path_with_cdf if use_cdf else read_delta_path)(spark, path + "/" + run)
+        return df.sort(df.columns).collect()
+
+    tables = {run: with_cpu_session(lambda spark: read_table(spark, run), conf=conf)
+              for run in runs}
+    # The CPU MERGE can be followed by an automatic OPTIMIZE commit, so the change feed's commit
+    # versions are compared only between the GPU runs.
+    def without_commit_version(rows):
+        return sorted((tuple(value for key, value in row.asDict().items()
+                             if key != "_commit_version") for row in rows), key=str)
+    for run in ("GPU_DISCOVERY", "GPU_JOIN"):
+        assert_equal(without_commit_version(tables["CPU"]), without_commit_version(tables[run]))
+    assert_equal(tables["GPU_DISCOVERY"], tables["GPU_JOIN"])
+    discovery_metrics, join_metrics = [
+        with_cpu_session(lambda spark: _merge_history_metrics(spark, path + "/" + run), conf=conf)
+        for run in ("GPU_DISCOVERY", "GPU_JOIN")]
+    assert discovery_metrics == join_metrics, \
+        f"discovery {discovery_metrics} vs join {join_metrics}"
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
+@pytest.mark.parametrize("merge_kind", [
+    pytest.param(kind, marks=allow_non_gpu_conditional(True, *_DISCOVERY_DV_CPU_EXECS[kind]))
+    if kind in _DISCOVERY_DV_CPU_EXECS else kind
+    for kind in _DISCOVERY_DV_MERGES], ids=idfn)
+# This file turns AQE off on Spark 4 because plan checks could see a non-final plan
+# (https://github.com/NVIDIA/spark-rapids/issues/14319). These tests check only the final plans
+# they capture, and DBR runs MERGE with AQE on by default, so they cover both.
+@pytest.mark.parametrize("aqe", [False, True], ids=idfn)
+@pytest.mark.parametrize("partitioned_cdf", [False, True], ids=idfn)
+def test_delta_merge_discovery_deletion_vectors(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, aqe, partitioned_cdf):
+    _assert_discovery_dv_merges(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, aqe, partitioned_cdf)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires DBR 17.3+")
+@pytest.mark.parametrize("reader_type", ["PERFILE", "MULTITHREADED", "COALESCING"])
+def test_delta_merge_discovery_deletion_vectors_readers(
+        spark_tmp_path, spark_tmp_table_factory, reader_type):
+    """Small batches split each file over several batches, and a coalescing reader may combine
+    files, while every pair must keep its own file's ID and row index."""
+    _assert_discovery_dv_merges(
+        spark_tmp_path, spark_tmp_table_factory, "delete_update", aqe=False,
+        partitioned_cdf=False, extra_conf={
+            "spark.rapids.sql.format.parquet.reader.type": reader_type,
+            "spark.rapids.sql.reader.batchSizeRows": "7"})
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
+# Discovery builds the DVs only without NOT MATCHED BY SOURCE clauses.
+@pytest.mark.parametrize("src_rows,merge_sql", [
+    pytest.param([(1, "x", True), (1, "y", True), (4, "d", True)], _dup_match_sql_plain,
+                 id="both_effective_plain")] +
+    [case for case in _dup_match_rejected_cases if "NOT MATCHED BY SOURCE" not in case.values[1]])
+@pytest.mark.parametrize("discovery_dvs", [True, False], ids=idfn)
+def test_delta_merge_discovery_deletion_vectors_ambiguous_error(
+        spark_tmp_path, spark_tmp_table_factory, src_rows, merge_sql, discovery_dvs):
+    _assert_dup_match_ambiguous_error(
+        spark_tmp_path, spark_tmp_table_factory, src_rows, merge_sql,
+        enable_deletion_vectors=True,
+        conf=copy_and_update(delta_merge_no_cpu_bridge_conf, {
+            "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+            "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+            _DISCOVERY_DV_CONF: str(discovery_dvs).lower()}))
