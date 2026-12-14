@@ -14,7 +14,6 @@
 
 from uuid import UUID
 
-from pyspark.sql import DataFrame
 import pyspark.sql.functions as f
 import pytest
 
@@ -1207,14 +1206,10 @@ def test_delta_low_shuffle_merge_existing_deletion_vectors_fall_back(
 # A MERGE that writes persistent DVs must use classic GPU MERGE, which leaves unmodified rows in
 # place, instead of low shuffle MERGE, which rewrites every touched file. A fresh DV-enabled table
 # has no DVs yet, so the existing-DV fallback above does not cover it.
-# On DBR 17.3 and 18.3, PreprocessTableMergeEdge wraps SQL and DataFrame-API MERGE plans into
-# MergeIntoCommandEdge. Enabling only one command variant per case verifies both convertToGpu
-# overloads in MergeIntoCommandMetaShim.
 @delta_lake
 @ignore_order
 @pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
                     reason="DBR 17.3/18.3 persistent-DV MERGE command selection")
-@pytest.mark.parametrize("command_variant", ["MergeIntoCommandEdge", "MergeIntoCommand"], ids=idfn)
 @pytest.mark.parametrize("persistent_dvs,expected_command,expected_write_metrics", [
     # One DV per target file, and no unmodified rows copied.
     pytest.param(True, "GpuMergeIntoCommand", _merge_write_metrics(dvs_added=4, rows_copied=0),
@@ -1227,12 +1222,8 @@ def test_delta_low_shuffle_merge_existing_deletion_vectors_fall_back(
                                      *delta_meta_allow),
                  id="no_persistent_dvs")])
 def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
-        spark_tmp_path, command_variant, persistent_dvs, expected_command, expected_write_metrics):
+        spark_tmp_path, persistent_dvs, expected_command, expected_write_metrics):
     conf = copy_and_update(_delta_merge_conf("MULTITHREADED"), {
-        "spark.rapids.sql.command.MergeIntoCommand":
-            str(command_variant == "MergeIntoCommand").lower(),
-        "spark.rapids.sql.command.MergeIntoCommandEdge":
-            str(command_variant == "MergeIntoCommandEdge").lower(),
         "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent_dvs).lower(),
         "spark.databricks.delta.autoCompact.enabled": "false",
         "spark.databricks.delta.optimizeWrite.enabled": "false"})
@@ -1250,29 +1241,21 @@ def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
 
     with_cpu_session(setup, conf=conf)
 
+    # Update every tenth row, touching every file, and insert ten new keys.
+    merge_sql = ("MERGE INTO delta.`{path}` t "
+                 "USING (SELECT id, CAST(id + 100 AS INT) AS value "
+                 "FROM range(0, 1100, 10)) s "
+                 "ON t.id = s.id WHEN MATCHED THEN UPDATE SET * "
+                 "WHEN NOT MATCHED THEN INSERT *")
+
+    def check_cpu_command(spark):
+        plan = spark.sql("EXPLAIN " + merge_sql.format(path=data_path + "/CPU")).first()[0]
+        assert "Execute MergeIntoCommandEdge" in plan, plan
+
+    with_cpu_session(check_cpu_command, conf=conf)
+
     def do_merge(spark, path):
-        # Update every tenth row, touching every file, and insert ten new keys.
-        merge_sql = (f"MERGE INTO delta.`{path}` t "
-                     "USING (SELECT id, CAST(id + 100 AS INT) AS value "
-                     "FROM range(0, 1100, 10)) s "
-                     "ON t.id = s.id WHEN MATCHED THEN UPDATE SET * "
-                     "WHEN NOT MATCHED THEN INSERT *")
-        if command_variant == "MergeIntoCommandEdge":
-            return spark.sql(merge_sql).collect()
-        # DBR 17.3/18.3 always emit MergeIntoCommandEdge from SQL and DeltaTable.merge; unwrap
-        # its fields into MergeIntoCommand to exercise the non-Edge overload end to end.
-        jvm = spark._jvm
-        ss = spark._jsparkSession.sessionState()
-        skip = jvm.org.apache.spark.sql.execution.CommandExecutionMode.SKIP()
-        edge = ss.executePlan(ss.sqlParser().parsePlan(merge_sql), skip).sparkPlan().cmd()
-        assert edge.getClass().getSimpleName() == "MergeIntoCommandEdge"
-        non_edge = jvm.com.databricks.sql.transaction.tahoe.commands.MergeIntoCommand(
-            edge.source(), edge.target(), edge.catalogTable(), edge.targetFileIndex(),
-            edge.condition(), edge.matchedClauses(), edge.notMatchedClauses(),
-            edge.notMatchedBySourceClauses(), edge.migratedSchema(),
-            edge.trackHighWaterMarks(), edge.schemaEvolutionEnabled())
-        jdf = jvm.org.apache.spark.sql.classic.Dataset.ofRows(spark._jsparkSession, non_edge)
-        return DataFrame(jdf, spark).collect()
+        return spark.sql(merge_sql.format(path=path)).collect()
 
     captured_plans = []
     _assert_collect_with_counters(

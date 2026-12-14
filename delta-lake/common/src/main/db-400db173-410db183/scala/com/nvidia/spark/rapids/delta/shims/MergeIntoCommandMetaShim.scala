@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.delta.shims
 
-import com.databricks.sql.transaction.tahoe.{RowTracking, Snapshot}
+import com.databricks.sql.transaction.tahoe.RowTracking
 import com.databricks.sql.transaction.tahoe.commands.{MergeIntoCommand, MergeIntoCommandBase,
   MergeIntoCommandEdge}
 import com.databricks.sql.transaction.tahoe.rapids.{GpuDeltaLog, GpuLowShuffleMergeCommand,
@@ -26,14 +26,8 @@ import com.nvidia.spark.rapids.{RapidsConf, RapidsMeta}
 import com.nvidia.spark.rapids.delta.{MergeIntoCommandEdgeMeta, MergeIntoCommandMeta}
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.execution.command.RunnableCommand
 
-/**
- * Both command variants share the same eligibility checks and GPU command selection. On DBR 17.3
- * and 18.3, PreprocessTableMergeEdge wraps SQL and DataFrame-API MERGE plans into
- * MergeIntoCommandEdge; MergeIntoCommand routes through the same helpers when emitted directly.
- */
 object MergeIntoCommandMetaShim extends Logging {
   def tagForGpu(meta: MergeIntoCommandMeta, mergeCmd: MergeIntoCommand): Unit = {
     tagForGpuCommon(meta, mergeCmd)
@@ -80,37 +74,11 @@ object MergeIntoCommandMetaShim extends Logging {
   }
 
   def convertToGpu(mergeCmd: MergeIntoCommand, conf: RapidsConf): RunnableCommand = {
-    convertToGpuCommon(
-      mergeCmd,
-      mergeCmd.catalogTable,
-      mergeCmd.trackHighWaterMarks,
-      snapshotAtAnalysis = None,
-      conf)
-  }
-
-  def convertToGpu(mergeCmd: MergeIntoCommandEdge, conf: RapidsConf): RunnableCommand = {
-    convertToGpuCommon(
-      mergeCmd,
-      mergeCmd.catalogTable,
-      mergeCmd.trackHighWaterMarks,
-      // This is safe to forward as-is because DBR analysis has already encoded snapshot reuse
-      // eligibility in this Option: Some(snapshot) means the Edge command may reuse the analyzed
-      // snapshot, while None makes GpuDeltaLog open the transaction on the latest snapshot.
-      mergeCmd.snapshotAtAnalysis,
-      conf)
-  }
-
-  private def convertToGpuCommon(
-      mergeCmd: MergeIntoCommandBase,
-      catalogTable: Option[CatalogTable],
-      trackHighWaterMarks: Set[String],
-      snapshotAtAnalysis: Option[Snapshot],
-      conf: RapidsConf): RunnableCommand = {
     if (useLowShuffleMerge(mergeCmd, conf)) {
       GpuLowShuffleMergeCommand(
         mergeCmd.source,
         mergeCmd.target,
-        catalogTable,
+        mergeCmd.catalogTable,
         mergeCmd.targetFileIndex,
         new GpuDeltaLog(mergeCmd.targetFileIndex.deltaLog, conf),
         mergeCmd.condition,
@@ -118,14 +86,13 @@ object MergeIntoCommandMetaShim extends Logging {
         mergeCmd.notMatchedClauses,
         mergeCmd.notMatchedBySourceClauses,
         mergeCmd.migratedSchema,
-        trackHighWaterMarks,
-        mergeCmd.schemaEvolutionEnabled,
-        snapshotAtAnalysis)(conf)
+        mergeCmd.trackHighWaterMarks,
+        mergeCmd.schemaEvolutionEnabled)(conf)
     } else {
       GpuMergeIntoCommand(
         mergeCmd.source,
         mergeCmd.target,
-        catalogTable,
+        mergeCmd.catalogTable,
         mergeCmd.targetFileIndex,
         new GpuDeltaLog(mergeCmd.targetFileIndex.deltaLog, conf),
         mergeCmd.condition,
@@ -133,9 +100,45 @@ object MergeIntoCommandMetaShim extends Logging {
         mergeCmd.notMatchedClauses,
         mergeCmd.notMatchedBySourceClauses,
         mergeCmd.migratedSchema,
-        trackHighWaterMarks,
+        mergeCmd.trackHighWaterMarks,
+        mergeCmd.schemaEvolutionEnabled)(conf)
+    }
+  }
+
+  def convertToGpu(mergeCmd: MergeIntoCommandEdge, conf: RapidsConf): RunnableCommand = {
+    if (useLowShuffleMerge(mergeCmd, conf)) {
+      GpuLowShuffleMergeCommand(
+        mergeCmd.source,
+        mergeCmd.target,
+        mergeCmd.catalogTable,
+        mergeCmd.targetFileIndex,
+        new GpuDeltaLog(mergeCmd.targetFileIndex.deltaLog, conf),
+        mergeCmd.condition,
+        mergeCmd.matchedClauses,
+        mergeCmd.notMatchedClauses,
+        mergeCmd.notMatchedBySourceClauses,
+        mergeCmd.migratedSchema,
+        mergeCmd.trackHighWaterMarks,
         mergeCmd.schemaEvolutionEnabled,
-        snapshotAtAnalysis)(conf)
+        mergeCmd.snapshotAtAnalysis)(conf)
+    } else {
+      GpuMergeIntoCommand(
+        mergeCmd.source,
+        mergeCmd.target,
+        mergeCmd.catalogTable,
+        mergeCmd.targetFileIndex,
+        new GpuDeltaLog(mergeCmd.targetFileIndex.deltaLog, conf),
+        mergeCmd.condition,
+        mergeCmd.matchedClauses,
+        mergeCmd.notMatchedClauses,
+        mergeCmd.notMatchedBySourceClauses,
+        mergeCmd.migratedSchema,
+        mergeCmd.trackHighWaterMarks,
+        mergeCmd.schemaEvolutionEnabled,
+        // This is safe to forward as-is because DBR analysis has already encoded snapshot reuse
+        // eligibility in this Option: Some(snapshot) means the Edge command may reuse the analyzed
+        // snapshot, while None makes GpuDeltaLog open the transaction on the latest snapshot.
+        mergeCmd.snapshotAtAnalysis)(conf)
     }
   }
 }
