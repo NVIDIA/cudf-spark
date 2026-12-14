@@ -78,11 +78,13 @@ public final class GpuDictionaryRowGroupFilter implements GpuRowGroupFilter {
     long startNs = recordFilterTimer ? System.nanoTime() : 0L;
     long loadNs = localLoadTime.value();
     try (GpuParquetDictionaryPageReadStore store = dictionaries.apply(block)) {
-      return dictionary.shouldRead(fileSchema, block, store);
-    } catch (ParquetDecodingException failure) {
-      // Keep the row group when a dictionary page cannot be loaded, including pages above
-      // maxPageBytes; corrupt data pages still fail when they are read.
-      return true;
+      try {
+        return dictionary.shouldRead(fileSchema, block, store);
+      } catch (ParquetDecodingException failure) {
+        // Keep the row group when a dictionary page cannot be loaded, including pages above
+        // maxPageBytes; corrupt data pages still fail when they are read.
+        return true;
+      }
     } finally {
       if (recordFilterTimer) {
         localFilterTime.add(System.nanoTime() - startNs - (localLoadTime.value() - loadNs));
