@@ -20,7 +20,7 @@ import java.math.RoundingMode
 import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
 
 import ai.rapids.cudf.{ColumnVector, Cuda, DType, Table}
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{withResource, withResourceIfAllowed}
 import com.nvidia.spark.rapids.jni.RmmSpark
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
@@ -353,7 +353,7 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
                   TestUtils.withTaskContext(ctx1) {
                     val coalesceIter = GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
                       gatedIter, targetSize = 1L, dataTypes, readOption, metricsMap)
-                    try {
+                    withResourceIfAllowed(coalesceIter) { _ =>
                       var rows = 0
                       assert(coalesceIter.hasNext)
                       withResource(coalesceIter.next()) { firstGpuBatch =>
@@ -367,12 +367,6 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
                         rows += secondGpuBatch.numRows()
                       }
                       rows
-                    } finally {
-                      coalesceIter match {
-                        case asyncIter: GpuShuffleAsyncCoalesceIterator => asyncIter.close()
-                        case ac: AutoCloseable => ac.close()
-                        case _ =>
-                      }
                     }
                   }
                 } finally {

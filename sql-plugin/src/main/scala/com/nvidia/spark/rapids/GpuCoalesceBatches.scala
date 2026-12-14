@@ -827,8 +827,9 @@ class GpuCoalesceIterator(iter: Iterator[ColumnarBatch],
   }
 
   override protected def clearOnDeck(): Unit = {
-    onDeck.foreach(_._1.close())
+    val prev = onDeck
     onDeck = None
+    prev.foreach(_._1.safeClose())
   }
 
   override protected def popOnDeck(): ColumnarBatch = {
@@ -842,13 +843,15 @@ class GpuCoalesceIterator(iter: Iterator[ColumnarBatch],
   override protected def moveOnDeckToBatch(): (Int, Long) = {
     val (scb, dataSize) = onDeck.get
     onDeck = None
-    if (!batchInitialized) {
-      initNewBatch(null)
-      batchInitialized = true
+    closeOnExcept(scb) { _ =>
+      if (!batchInitialized) {
+        initNewBatch(null)
+        batchInitialized = true
+      }
+      scb.setSpillPriority(SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+      batches.append(scb)
+      (scb.numRows(), dataSize)
     }
-    scb.setSpillPriority(SpillPriorities.ACTIVE_BATCHING_PRIORITY)
-    batches.append(scb)
-    (scb.numRows(), dataSize)
   }
 }
 

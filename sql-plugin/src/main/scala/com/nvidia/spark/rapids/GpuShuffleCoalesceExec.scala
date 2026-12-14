@@ -882,8 +882,10 @@ abstract class GpuMetricIteratorBase[T](
     opTimeMetric.ns {
       NvtxRegistry.SHUFFLE_CONCAT_LOAD_BATCH {
         val batch = convertToOutputBatch(inputBatch)
-        outputBatchesMetric += 1
-        outputRowsMetric += batch.numRows()
+        closeOnExcept(batch) { _ =>
+          outputBatchesMetric += 1
+          outputRowsMetric += batch.numRows()
+        }
         batch
       }
     }

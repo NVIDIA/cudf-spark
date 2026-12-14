@@ -16,14 +16,17 @@
 
 package com.nvidia.spark.rapids.shuffle
 
-import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.{Callable, CountDownLatch, ExecutionException, Executors, TimeUnit}
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
 
+import ai.rapids.cudf.DeviceMemoryBuffer
 import com.nvidia.spark.rapids.{AcquireFailed, GpuDeviceManager, GpuSemaphore,
   RapidsShuffleHandle, ScalableTaskCompletion, SemaphoreAcquired, ShuffleMetadata,
-  TaskRegistryTracker, TestUtils}
-import com.nvidia.spark.rapids.Arm.withResource
+  ShuffleReceivedBufferCatalog, SpillPriorities, TaskRegistryTracker, TestUtils}
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.jni.RmmSpark
-import com.nvidia.spark.rapids.spill.SpillableDeviceBufferHandle
+import com.nvidia.spark.rapids.spill.{SpillableDeviceBufferHandle, SpillFramework}
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers._
 import org.mockito.Mockito._
@@ -338,6 +341,105 @@ class RapidsShuffleIteratorSuite extends RapidsShuffleTestHelper {
 
       allowTask1Finish.countDown()
       assertResult(10)(task1Future.get(10, TimeUnit.SECONDS))
+    } finally {
+      executor.shutdownNow()
+      GpuSemaphore.releaseIfNecessary(ctx1)
+      GpuSemaphore.releaseIfNecessary(ctx2)
+      TaskRegistryTracker.clearRegistry()
+      ScalableTaskCompletion.reset()
+      GpuSemaphore.shutdown()
+      SparkSession.getActiveSession.foreach(_.stop())
+      SparkSession.clearActiveSession()
+      GpuDeviceManager.setRmmTaskInitEnabled(prevRmmTaskInit)
+    }
+  }
+
+  test("interrupted semaphore wait after pollForResult closes received handle without leaking") {
+    val prevRmmTaskInit = GpuDeviceManager.rmmTaskInitEnabled
+    val executor = Executors.newSingleThreadExecutor()
+    val ctx1 = new MockTaskContext(taskAttemptId = 501L, partitionId = 0)
+    val ctx2 = new MockTaskContext(taskAttemptId = 502L, partitionId = 1)
+    try {
+      GpuDeviceManager.setRmmTaskInitEnabled(false)
+      SparkSession.builder
+        .appName("RapidsShuffleIteratorCancelLeakTest")
+        .master("local[1]")
+        .config("spark.rapids.sql.concurrentGpuTasks", "1")
+        .getOrCreate()
+      ScalableTaskCompletion.reset()
+      GpuSemaphore.shutdown()
+      GpuSemaphore.initialize(1)
+
+      assertResult(0)(SpillFramework.stores.deviceStore.numHandles)
+      val realCatalog = new ShuffleReceivedBufferCatalog()
+      val tableMeta = RapidsShuffleTestHelper.mockTableMeta(4)
+      val dmb = DeviceMemoryBuffer.allocate(64)
+      val handle = closeOnExcept(dmb) { _ =>
+        realCatalog.addBuffer(dmb, tableMeta, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+      }
+      assertResult(1)(SpillFramework.stores.deviceStore.numHandles)
+
+      val (cl, polledLatch, task1Thread) = closeOnExcept(handle) { _ =>
+        val ac = ArgumentCaptor.forClass(classOf[RapidsShuffleFetchHandler])
+        when(mockTransport.makeClient(any())).thenReturn(client)
+        doNothing().when(client).doFetch(any(), ac.capture())
+
+        val iter = TestUtils.withTaskContext(ctx1) {
+          RapidsShuffleTestHelper.makeIterator(
+            mockConf, mockTransport, testMetricsUpdater, ctx1.taskAttemptId(), realCatalog)
+        }
+        iter.start()
+        val handler = ac.getValue
+        handler.start(1)
+        assert(handler.batchReceived(handle))
+
+        val latch = new CountDownLatch(1)
+        val threadRef = new AtomicReference[Thread]()
+        doAnswer { invocation =>
+          val res = invocation.callRealMethod()
+          latch.countDown()
+          res
+        }.when(iter).pollForResult(anyLong())
+
+        GpuSemaphore.acquireIfNecessary(ctx2)
+        (iter, latch, threadRef)
+      }
+
+      val task1Future = executor.submit(new Callable[ColumnarBatch] {
+        override def call(): ColumnarBatch = {
+          task1Thread.set(Thread.currentThread())
+          RmmSpark.currentThreadIsDedicatedToTask(ctx1.taskAttemptId())
+          try {
+            TestUtils.withTaskContext(ctx1) {
+              cl.next()
+            }
+          } finally {
+            GpuSemaphore.releaseIfNecessary(ctx1)
+            RmmSpark.taskDone(ctx1.taskAttemptId())
+          }
+        }
+      })
+
+      assert(polledLatch.await(10, TimeUnit.SECONDS),
+        "Timed out waiting for pollForResult to dequeue handle")
+
+      val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+      while ({
+        val t = task1Thread.get()
+        t == null || t.getState != Thread.State.WAITING
+      } && System.nanoTime() < deadlineNs) {
+        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1))
+      }
+      assertResult(Thread.State.WAITING)(task1Thread.get().getState)
+
+      task1Thread.get().interrupt()
+      val execEx = intercept[ExecutionException] {
+        task1Future.get(10, TimeUnit.SECONDS)
+      }
+      assert(execEx.getCause.isInstanceOf[InterruptedException],
+        s"Expected InterruptedException, got ${execEx.getCause}")
+
+      assertResult(0)(SpillFramework.stores.deviceStore.numHandles)
     } finally {
       executor.shutdownNow()
       GpuSemaphore.releaseIfNecessary(ctx1)

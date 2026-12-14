@@ -28,6 +28,7 @@ import scala.collection
 import scala.collection.mutable
 
 import com.nvidia.spark.rapids.{GpuSemaphore, NvtxRegistry, RapidsConf, RapidsShuffleHandle, ShuffleReceivedBufferCatalog}
+import com.nvidia.spark.rapids.Arm.closeOnExcept
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.jni.RmmSpark
 
@@ -396,11 +397,17 @@ class RapidsShuffleIterator(
 
       result match {
         case Some(BufferReceived(handle)) =>
-          NvtxRegistry.RAPIDS_SHUFFLE_ITERATOR_GOT_BATCH.push()
+          closeOnExcept(handle) { _ =>
+            NvtxRegistry.RAPIDS_SHUFFLE_ITERATOR_GOT_BATCH.push()
+          }
           try {
-            currentTaskContext.foreach(GpuSemaphore.acquireIfNecessary)
+            closeOnExcept(handle) { _ =>
+              currentTaskContext.foreach(GpuSemaphore.acquireIfNecessary)
+            }
             val (cb, memoryUsedBytes) = catalog.getColumnarBatchAndRemove(handle, sparkTypes)
-            metricsUpdater.update(blockedTime, 1, memoryUsedBytes, cb.numRows())
+            closeOnExcept(cb) { _ =>
+              metricsUpdater.update(blockedTime, 1, memoryUsedBytes, cb.numRows())
+            }
             cb
           } finally {
             NvtxRegistry.RAPIDS_SHUFFLE_ITERATOR_GOT_BATCH.pop()

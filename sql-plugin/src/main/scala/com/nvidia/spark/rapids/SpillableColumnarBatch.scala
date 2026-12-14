@@ -353,25 +353,28 @@ object SpillableColumnarBatch {
     val numRows = batch.numRows()
     if (batch.numCols() <= 0) {
       // We consumed it
-      batch.close()
-      new JustRowsColumnarBatch(numRows)
+      withResource(batch) { _ =>
+        new JustRowsColumnarBatch(numRows)
+      }
     } else {
-      Cuda.DEFAULT_STREAM.sync()
-      if (GpuCompressedColumnVector.isBatchCompressed(batch)) {
-        new SpillableCompressedColumnarBatchImpl(
-          SpillableCompressedColumnarBatchHandle(batch),
-          numRows)
-      } else if (GpuColumnVectorFromBuffer.isFromBuffer(batch)) {
-        new SpillableColumnarBatchFromBufferImpl(
-          SpillableColumnarBatchFromBufferHandle(batch),
-          numRows,
-          GpuColumnVector.extractTypes(batch)
-        )
-      } else {
-        new SpillableColumnarBatchImpl(
-          SpillableColumnarBatchHandle(batch),
-          numRows,
-          GpuColumnVector.extractTypes(batch))
+      closeOnExcept(batch) { _ =>
+        Cuda.DEFAULT_STREAM.sync()
+        if (GpuCompressedColumnVector.isBatchCompressed(batch)) {
+          new SpillableCompressedColumnarBatchImpl(
+            SpillableCompressedColumnarBatchHandle(batch),
+            numRows)
+        } else if (GpuColumnVectorFromBuffer.isFromBuffer(batch)) {
+          new SpillableColumnarBatchFromBufferImpl(
+            SpillableColumnarBatchFromBufferHandle(batch),
+            numRows,
+            GpuColumnVector.extractTypes(batch)
+          )
+        } else {
+          new SpillableColumnarBatchImpl(
+            SpillableColumnarBatchHandle(batch),
+            numRows,
+            GpuColumnVector.extractTypes(batch))
+        }
       }
     }
   }

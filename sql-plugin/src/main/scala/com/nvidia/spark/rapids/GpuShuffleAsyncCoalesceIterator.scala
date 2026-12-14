@@ -42,7 +42,7 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
     asyncReadTimeMetric: GpuMetric = NoopMetric,
     opTimeMetric: GpuMetric = NoopMetric,
     readThrottlingMetric: GpuMetric = NoopMetric,
-) extends Iterator[ColumnarBatch] {
+) extends Iterator[ColumnarBatch] with AutoCloseable {
 
   // Don't install the callback if in a unit test
   Option(TaskContext.get()).foreach { tc =>
@@ -59,7 +59,7 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
       }
     )
 
-  def close(): Unit = {
+  override def close(): Unit = {
     executor.shutdownNow(10, TimeUnit.SECONDS)
   }
 
