@@ -641,6 +641,15 @@ def test_delta_db173_native_managed_ctas_rtas(
         }
         location = spark.sql(f"DESCRIBE DETAIL {table}").select("location").first()[0]
         logs = read_delta_logs(spark, location + "/_delta_log/*.json")
+        # An overwriteSchema commit assigns new physical column names, so the final schema does
+        # not map the names used by earlier versions. Extend the mapping from each commit's own
+        # metaData, which also covers versions written before the schema changed.
+        for _, actions in sorted(logs.items()):
+            for action in actions:
+                if "metaData" in action:
+                    for field in json.loads(action["metaData"]["schemaString"])["fields"]:
+                        physical_to_logical[field.get("metadata", {}).get(
+                            "delta.columnMapping.physicalName", field["name"])] = field["name"]
         ignored_tags = {
             "INSERTION_TIME", "MAX_INSERTION_TIME", "MIN_INSERTION_TIME", "ZCUBE_ID",
             "compactedInto", "optimizeCommandId"
@@ -989,7 +998,10 @@ def _run_delta_db173_native_sql_ctas_rtas(
         if empty_input:
             assert_equal(cpu_state[0], [])
             assert_equal(cpu_state[2], [])
-        assert_delta_history_equal(conf, cpu_table, gpu_table)
+        # An empty GPU write may emit a valid zero-row Parquet file while DBR's CPU writer emits
+        # no data file, so the file count is only comparable when the input contains rows.
+        assert_delta_history_equal(conf, cpu_table, gpu_table,
+                                   ignore_metrics=("numFiles",) if empty_input else ())
 
     def check_delta_logs(spark):
         def location(table):
@@ -3323,6 +3335,28 @@ def test_delta_dpo_sql_insert_overwrite_multiple_partition_columns(spark_tmp_pat
 column_mappings = ["name"]
 if is_spark_340_or_later() or is_databricks_runtime():
     column_mappings.append("id")
+
+
+@delta_lake
+def test_delta_optimized_write_partition_key_case_insensitive():
+    def assert_partitioning(spark):
+        jvm = spark.sparkContext._jvm
+        output = spark.range(1).selectExpr("id AS lower_partition_key") \
+            ._jdf.queryExecution().executedPlan().output()
+        requested = jvm.org.apache.spark.api.python.PythonUtils \
+            .toSeq(["LOWER_PARTITION_KEY"])
+        partitioning = jvm.org.apache.spark.sql.rapids.delta.DeltaShufflePartitionsUtil \
+            .partitioningForRebalance(output, requested, 4)
+
+        assert partitioning.getClass().getSimpleName() == "HashPartitioning"
+        assert partitioning.numPartitions() == 4
+        keys = partitioning.expressions()
+        assert keys.size() == 1
+        assert keys.apply(0).exprId() == output.apply(0).exprId(), \
+            "Case-insensitive lookup did not select the output partition attribute"
+
+    with_gpu_session(assert_partitioning)
+
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake

@@ -73,8 +73,8 @@ def _assert_equal(cpu, gpu, float_check, path):
     elif (t is dict):
         # The order of key/values is not guaranteed in python dicts, nor are they guaranteed by Spark
         # so sort the items to do our best with ignoring the order of dicts
-        cpu_items = list(cpu.items()).sort(key=_RowCmp)
-        gpu_items = list(gpu.items()).sort(key=_RowCmp)
+        cpu_items = sorted(cpu.items(), key=_RowCmp)
+        gpu_items = sorted(gpu.items(), key=_RowCmp)
         _assert_equal(cpu_items, gpu_items, float_check, path + ["map"])
     elif (t is int):
         assert cpu == gpu, f"GPU ({gpu}) and CPU ({cpu}) int values are different at {path}"
