@@ -183,7 +183,7 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
         return route == null || route.isHadoop();
     }
 
-    RapidsFileIO delegateFor(Path path) {
+    synchronized RapidsFileIO delegateFor(Path path) {
         if (closed) {
             throw new IllegalStateException("ResolvingRapidsFileIO is closed");
         }
@@ -277,7 +277,9 @@ public final class ResolvingRapidsFileIO implements RapidsFileIO {
                 if (firstError == null) {
                     return e;
                 }
-                firstError.addSuppressed(e);
+                if (firstError != e) {
+                    firstError.addSuppressed(e);
+                }
             }
         }
         return firstError;

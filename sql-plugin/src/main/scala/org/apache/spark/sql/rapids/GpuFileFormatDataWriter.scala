@@ -247,7 +247,7 @@ abstract class GpuFileFormatDataWriter(
       case t: Throwable =>
         if (firstError == null) {
           firstError = t
-        } else {
+        } else if (firstError ne t) {
           firstError.addSuppressed(t)
         }
     } finally {
@@ -257,7 +257,7 @@ abstract class GpuFileFormatDataWriter(
         case t: Throwable =>
           if (firstError == null) {
             firstError = t
-          } else {
+          } else if (firstError ne t) {
             firstError.addSuppressed(t)
           }
       }

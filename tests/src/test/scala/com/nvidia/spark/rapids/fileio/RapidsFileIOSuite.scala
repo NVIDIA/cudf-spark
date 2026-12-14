@@ -497,40 +497,77 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
   test("the resolver closes delegates constructed concurrently with close()") {
     val entered = new CountDownLatch(1)
     val release = new CountDownLatch(1)
+    val createdCount = new AtomicInteger(0)
     val closedCount = new AtomicInteger(0)
     BlockingCloseableFileIO.entered = entered
     BlockingCloseableFileIO.release = release
+    BlockingCloseableFileIO.createdCount = createdCount
     BlockingCloseableFileIO.closedCount = closedCount
 
     val options = new java.util.HashMap[String, String]()
     options.put("s3.impl", classOf[BlockingCloseableFileIO].getName)
     val resolver = new ResolvingRapidsFileIO(options, new Configuration())
-    val workerError = new AtomicReference[Throwable]()
-    val worker = new Thread(() => {
+    val worker1Error = new AtomicReference[Throwable]()
+    val worker2Error = new AtomicReference[Throwable]()
+    val worker1 = new Thread(() => {
       try {
-        resolver.newInputFile("s3://bucket/object")
+        resolver.newInputFile("s3://bucket/object-1")
       } catch {
-        case t: Throwable => workerError.set(t)
+        case t: Throwable => worker1Error.set(t)
       }
     })
-    worker.start()
+    val worker2 = new Thread(() => {
+      try {
+        resolver.newInputFile("s3://bucket/object-2")
+      } catch {
+        case t: Throwable => worker2Error.set(t)
+      }
+    })
+    worker1.start()
     try {
       assert(entered.await(10, TimeUnit.SECONDS))
+      // Start a second concurrent reader on the same route while worker1 is constructing.
+      worker2.start()
       // close() must return while delegate construction is blocked.
       resolver.close()
       assert(closedCount.get() == 0)
       release.countDown()
-      worker.join(10000)
-      assert(!worker.isAlive)
-      assert(workerError.get().isInstanceOf[IllegalStateException])
+      worker1.join(10000)
+      worker2.join(10000)
+      assert(!worker1.isAlive && !worker2.isAlive)
+      assert(worker1Error.get().isInstanceOf[IllegalStateException])
+      assert(worker2Error.get().isInstanceOf[IllegalStateException])
+      assert(createdCount.get() == 1)
       assert(closedCount.get() == 1)
       // A second close() must not double-close the delegate.
       resolver.close()
       assert(closedCount.get() == 1)
     } finally {
       release.countDown()
-      worker.join(5000)
+      worker1.join(5000)
+      worker2.join(5000)
     }
+  }
+
+  test("the resolver closes all delegates when close() throws the same exception instance") {
+    val sharedError = new java.io.IOException("shared close failure")
+    val closedCount = new AtomicInteger(0)
+    SharedErrorCloseFileIO.sharedError = sharedError
+    SharedErrorCloseFileIO.closedCount = closedCount
+
+    val options = new java.util.HashMap[String, String]()
+    for (scheme <- Seq("s3", "gs", "custom.io")) {
+      options.put(scheme + ".impl", classOf[SharedErrorCloseFileIO].getName)
+      options.put(scheme + ".route", scheme)
+    }
+    val resolver = new ResolvingRapidsFileIO(options, new Configuration())
+    for (uri <- Seq("s3://b/1", "gs://b/2", "custom.io://b/3")) {
+      resolver.delegateFor(new Path(uri))
+    }
+    val thrown = intercept[java.io.IOException] { resolver.close() }
+    assert(thrown eq sharedError)
+    assert(thrown.getSuppressed.isEmpty)
+    assert(closedCount.get() == 3)
   }
 
   for (format <- Seq("parquet", "orc")) {
@@ -657,16 +694,37 @@ class RedirectingHadoopFileIO(options: JMap[String, String])
 object BlockingCloseableFileIO {
   @volatile var entered: CountDownLatch = _
   @volatile var release: CountDownLatch = _
+  @volatile var createdCount: AtomicInteger = _
   @volatile var closedCount: AtomicInteger = _
 }
 
 class BlockingCloseableFileIO(options: JMap[String, String])
     extends RecordingFileIO(options) {
+  BlockingCloseableFileIO.createdCount.incrementAndGet()
   BlockingCloseableFileIO.entered.countDown()
   assert(BlockingCloseableFileIO.release.await(10, TimeUnit.SECONDS))
 
+  override def equals(other: Any): Boolean = other match {
+    case that: BlockingCloseableFileIO => this.options == that.options
+    case _ => false
+  }
+
+  override def hashCode(): Int = options.hashCode()
+
   override def close(): Unit = {
     BlockingCloseableFileIO.closedCount.incrementAndGet()
+  }
+}
+
+object SharedErrorCloseFileIO {
+  @volatile var sharedError: java.io.IOException = _
+  @volatile var closedCount: AtomicInteger = _
+}
+
+class SharedErrorCloseFileIO(options: JMap[String, String]) extends RecordingFileIO(options) {
+  override def close(): Unit = {
+    SharedErrorCloseFileIO.closedCount.incrementAndGet()
+    throw SharedErrorCloseFileIO.sharedError
   }
 }
 
