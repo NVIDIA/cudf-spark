@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "420"}
+{"spark":["420"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids
 
@@ -152,7 +152,7 @@ class RapidsShuffleManagerChecksumSuite extends AnyFunSuite with FQSuiteName {
   private def rapidsShuffleConf(checksumEnabled: Boolean, fullRetry: Boolean): SparkConf = {
     new SparkConf(loadDefaults = false)
       .set("spark.app.id", "shuffle-checksum-test")
-      .set("spark.rapids.shuffle.mode", "CACHE_ONLY")
+      .set("spark.rapids.shuffle.mode", "UCX")
       .set(checksumEnabledKey, checksumEnabled.toString)
       .set(fullRetryKey, fullRetry.toString)
   }

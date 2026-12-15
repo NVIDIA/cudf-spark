@@ -200,6 +200,32 @@ class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
     }
   }
 
+  test("a materialized compressed SpillableColumnarBatch closes once per reference") {
+    // GpuCompressionAwareCoalesceIterator.concatBatches materializes a compressed input and
+    // closes it
+    val batch = buildCompressedBatch(0, 1000)
+    val buffer = batch.column(0).asInstanceOf[GpuCompressedColumnVector].getTableBuffer
+    val spillable = SpillableColumnarBatch(batch, -1)
+    val materialized = spillable.getColumnarBatch()
+    val afterMaterialize = buffer.getRefCount
+    materialized.close()
+    val afterConsumerClose = buffer.getRefCount
+    spillable.close()
+    assertResult((2, 1, 0), "(references after materialize, after the consumer's close, after " +
+      "the spillable's close)")((afterMaterialize, afterConsumerClose, buffer.getRefCount))
+  }
+
+  test("spilling a compressed batch handle releases its device buffer") {
+    val batch = buildCompressedBatch(0, 1000)
+    val buffer = batch.column(0).asInstanceOf[GpuCompressedColumnVector].getTableBuffer
+    val (spilled, afterSpill) =
+      withResource(SpillableCompressedColumnarBatchHandle(batch)) { handle =>
+        (SpillFramework.stores.deviceStore.spill(handle.approxSizeInBytes), buffer.getRefCount)
+      }
+    assert(spilled > 0)
+    assertResult(0)(afterSpill)
+  }
+
 
   test("a second handle prevents buffer to be spilled") {
     val buffer = DeviceMemoryBuffer.allocate(123)
@@ -343,6 +369,23 @@ class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
       assertResult(0)(hmb.getRefCount)
       withResource(spillableBuffer.getHostBuffer()) { memoryBuffer =>
         assertResult(memoryBuffer.getLength)(hmb.getLength)
+      }
+    }
+  }
+
+  test("host originated: get a host memory buffer over 2 GiB after spill to disk") {
+    // Past Integer.MAX_VALUE bytes, a copy count that is an Int no longer fits
+    val len = (1L << 31) + 1
+    val spillableBuffer = closeOnExcept(HostMemoryBuffer.allocate(len)) { hmb =>
+      writePattern(hmb)
+      SpillableHostBuffer(hmb, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    }
+    withResource(spillableBuffer) { _ =>
+      assertResult(len)(SpillFramework.stores.hostStore.spill(len))
+      assertResult(1)(SpillFramework.stores.diskStore.numHandles)
+      withResource(spillableBuffer.getHostBuffer()) { memoryBuffer =>
+        assertResult(len)(memoryBuffer.getLength)
+        assertPattern(memoryBuffer)
       }
     }
   }
@@ -569,6 +612,27 @@ class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
     }
   }
 
+  test("the off-heap limit warns that spillStorageSize is ignored only when it is set") {
+    val ignored = s"ignoring ${RapidsConf.HOST_SPILL_STORAGE_SIZE.key}"
+    def warningsOnInitialize(sc: SparkConf): Array[String] = {
+      SpillFramework.shutdown()
+      sc.set(RapidsConf.OFF_HEAP_LIMIT_ENABLED.key, "true")
+      LogCaptureUtils.captureLogsFrom(
+          Seq("com.nvidia.spark.rapids.spill.SpillFramework"), "WARN") {
+        SpillFramework.initialize(new RapidsConf(sc))
+      }
+    }
+    try {
+      val whenSet = warningsOnInitialize(
+        new SparkConf().set(RapidsConf.HOST_SPILL_STORAGE_SIZE.key, "16MB"))
+      assert(whenSet.exists(_.contains(ignored)), whenSet.mkString("\n"))
+      val whenUnset = warningsOnInitialize(new SparkConf())
+      assert(!whenUnset.exists(_.contains(ignored)), whenUnset.mkString("\n"))
+    } finally {
+      SpillFramework.shutdown()
+    }
+  }
+
   test("direct spill to disk: when buffer exceeds maximum size") {
     var (bigTable, sparkTypes) = buildTableOfLongs(2 * 1024 * 1024)
     closeOnExcept(bigTable) { _ =>
@@ -729,11 +793,7 @@ class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
   } {
     test(s"disk spill with compression=$compressionEnabled encryption=$encryptionEnabled " +
         s"batches=$numBatches") {
-      val conf = new SparkConf(false)
-        .set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled.toString)
-        .set("spark.io.compression.codec", "zstd")
-        .set("spark.shuffle.spill.compress", compressionEnabled.toString)
-      readWriteTestWithBatches(conf, numBatches)
+      readWriteTestWithBatches(spillConf(compressionEnabled, encryptionEnabled), numBatches)
     }
   }
 

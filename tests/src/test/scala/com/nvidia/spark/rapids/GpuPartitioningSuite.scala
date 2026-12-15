@@ -16,21 +16,30 @@
 
 package com.nvidia.spark.rapids
 
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, ObjectInputStream, ObjectOutputStream}
 import java.math.RoundingMode
 
-import ai.rapids.cudf.{ColumnVector, Cuda, DType, Scalar, Table}
+import scala.collection.mutable.ArrayBuffer
+
+import ai.rapids.cudf.{ColumnVector, Cuda, DType, HostMemoryAllocator, HostMemoryBuffer, Scalar,
+  Table}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.CudfTestHelper.withHostAllocator
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
-import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
+import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, Hash, RmmSpark}
 import com.nvidia.spark.rapids.shims.GpuHashPartitioning
+import org.mockito.Mockito.mockStatic
+import org.mockito.invocation.InvocationOnMock
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.{SparkConf, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, Murmur3Hash, Pmod}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, Expression,
+  ExprId, Literal, Murmur3Hash, Pmod, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RangePartitioning}
 import org.apache.spark.sql.functions.{col, count, lit}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.rapids.execution.{GpuShuffleExchangeExecBase, TrampolineUtil}
 import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, IntegerType, LongType,
@@ -215,6 +224,66 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
+  /** Counts the host allocations made on the creating thread while `metric` is not timing. */
+  private class TimerProbingHostAllocator(delegate: HostMemoryAllocator, metric: GpuMetric)
+      extends HostMemoryAllocator {
+    private val owner = Thread.currentThread()
+    var allocations = 0
+    var untimedAllocations = 0
+
+    override def allocate(amount: Long, preferPinned: Boolean): HostMemoryBuffer = {
+      probe()
+      delegate.allocate(amount, preferPinned)
+    }
+
+    override def allocate(amount: Long): HostMemoryBuffer = {
+      probe()
+      delegate.allocate(amount)
+    }
+
+    private def probe(): Unit = {
+      if (Thread.currentThread() eq owner) {
+        allocations += 1
+        // A timer that is already running refuses to activate. An idle one activates, so it is
+        // stopped again at once, adding no time.
+        if (metric.tryActivateTimer(Seq.empty)) {
+          metric.deactivateTimer(0L, Seq.empty)
+          untimedAllocations += 1
+        }
+      }
+    }
+  }
+
+  Seq("CPU", "GPU").foreach { writeMode =>
+    test(s"$writeMode kudo write mode slicing counts host allocation in the copy time") {
+      TrampolineUtil.cleanupAnyExistingSession()
+      val conf = new SparkConf()
+          .set(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "none")
+          .set(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key, writeMode)
+      TestUtils.withGpuSparkSession(conf) { _ =>
+        GpuShuffleEnv.init(new RapidsConf(conf))
+        val partitionIndices = Array(0, 2, 2)
+        val gp = partitioning(partitionIndices.length)
+        assert(!gp.usesGPUShuffle)
+        assertResult(writeMode == "GPU")(gp.usesKudoGPUSlicing)
+        val copyTime = new LocalGpuMetric
+        gp.setupDebugMetrics(Map(GpuMetric.COPY_TO_HOST_TIME -> copyTime))
+        withResource(buildBatch()) { batch =>
+          GpuColumnVector.incRefCounts(batch)
+          val columns = GpuColumnVector.extractColumns(batch)
+          withHostAllocator(new TimerProbingHostAllocator(_, copyTime)) { allocator =>
+            val parts = gp.sliceInternalGpuOrCpuAndClose(batch.numRows, partitionIndices, columns)
+            withResource(parts.map(_._1)) { _ =>
+              assert(allocator.allocations > 0)
+              assertResult(0)(allocator.untimedAllocations)
+              assert(copyTime.value > 0)
+            }
+          }
+        }
+      }
+    }
+  }
+
   /** Slices a rows-only batch and returns (partition, rows, columns) for each slice. */
   private def sliceRowsOnly(gp: GpuPartitioning, numRows: Int,
       partitionIndices: Array[Int]): Seq[(Int, Int, Int)] = {
@@ -241,13 +310,14 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
     assertResult(Seq.empty)(sliceRowsOnly(partitioning(2), 0, Array(0, 0)))
   }
 
-  private def cacheOnlyShuffleConf(): SparkConf = new SparkConf()
+  // the sessions run on a local master, which starts no UCX transport
+  private def ucxShuffleConf(): SparkConf = new SparkConf()
       .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
-      .set("spark.rapids.shuffle.mode", RapidsConf.RapidsShuffleManagerMode.CACHE_ONLY.toString)
+      .set("spark.rapids.shuffle.mode", RapidsConf.RapidsShuffleManagerMode.UCX.toString)
 
   test("GPU shuffle slices a rows-only batch by row count") {
     TrampolineUtil.cleanupAnyExistingSession()
-    val conf = cacheOnlyShuffleConf()
+    val conf = ucxShuffleConf()
     TestUtils.withGpuSparkSession(conf) { _ =>
       GpuShuffleEnv.init(new RapidsConf(conf))
       val gp = partitioning(1)
@@ -269,7 +339,7 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   test("rows-only range partitioning round-trips through the GPU shuffle") {
     TrampolineUtil.cleanupAnyExistingSession()
-    val conf = cacheOnlyShuffleConf().set("spark.sql.adaptive.enabled", "false")
+    val conf = ucxShuffleConf().set("spark.sql.adaptive.enabled", "false")
     TestUtils.withGpuSparkSession(conf) { spark =>
       // The literal key folds into the partitioning, so the exchange's child has no columns.
       val df = spark.range(0, 1000, 1, 4).select(lit(1L).as("k"))
@@ -298,9 +368,90 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
   private def cpuHashPartition(keys: Seq[Literal], numPartitions: Int): Int =
     Pmod(new Murmur3Hash(keys), Literal(numPartitions)).eval(InternalRow.empty).asInstanceOf[Int]
 
+  test("hash partitioning invokes fused Murmur3 partition IDs") {
+    TrampolineUtil.cleanupAnyExistingSession()
+    val conf = new SparkConf()
+    TestUtils.withGpuSparkSession(conf) { _ =>
+      GpuShuffleEnv.init(new RapidsConf(conf))
+      val fusedCalls = ArrayBuffer.empty[(Int, Int)]
+      var rawHashCalls = 0
+      withResource(mockStatic(classOf[Hash], (invocation: InvocationOnMock) => {
+        invocation.getMethod.getName match {
+          case "murmurHash32Pmod" =>
+            fusedCalls += ((invocation.getArgument[Int](0), invocation.getArgument[Int](1)))
+          case "murmurHash32" => rawHashCalls += 1
+          case _ =>
+        }
+        invocation.callRealMethod()
+      })) { _ =>
+        val key = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "key")
+        Seq(100, 200).foreach { numPartitions =>
+          val partitioning = GpuHashPartitioning(Seq(key), numPartitions)
+          val (offsets, columns) = partitioning.partitionInternalAndClose(buildBatch())
+          withResource(columns) { _ =>
+            assertResult(numPartitions)(offsets.length)
+            assertResult(4)(columns.length)
+            columns.foreach(column => assertResult(10L)(column.getBase.getRowCount))
+          }
+        }
+        assertResult(Seq((42, 100), (42, 200)))(fusedCalls.toSeq)
+        assertResult(0)(rawHashCalls)
+      }
+    }
+  }
+
+  private val intKey = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "key")
+
+  // Each partitioner is built inside the session, since it reads the batch limit when built.
+  // Each puts at least five of the batch's ten rows in one partition, more than 64 bytes.
+  Seq[(String, () => GpuExpression with GpuPartitioning)](
+    "hash" -> (() => GpuHashPartitioning(Seq(intKey), 4)),
+    "round-robin" -> (() => GpuRoundRobinPartitioning(2)),
+    "range" -> { () =>
+      val sorter = new GpuSorter(Seq(SortOrder(intKey, Ascending)),
+        Array(AttributeReference(intKey.name, IntegerType)()), Map.empty[String, GpuMetric])
+      GpuRangePartitioner(Array(InternalRow(2)), sorter)
+    }
+  ).foreach { case (name, build) =>
+    test(s"$name partitioner keeps its batch size and debug metric through serialization") {
+      TrampolineUtil.cleanupAnyExistingSession()
+      val conf = new SparkConf().set(RapidsConf.SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE.key, "64")
+      TestUtils.withGpuSparkSession(conf) { _ =>
+        GpuShuffleEnv.init(new RapidsConf(conf))
+        val copyTime = new LocalGpuMetric
+        val sent = build()
+        sent.setupDebugMetrics(Map(GpuMetric.COPY_TO_HOST_TIME -> copyTime))
+        val bytes = new ByteArrayOutputStream()
+        withResource(new ObjectOutputStream(bytes)) { out =>
+          // One stream writes copyTime once, so the metric read back is the partitioner's own.
+          out.writeObject((sent, copyTime))
+        }
+        // A map task outside a SQL execution reads only the defaults from its conf.
+        SQLConf.withExistingConf(new SQLConf) {
+          val (partitioner, receivedCopyTime) =
+            withResource(new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray))) {
+              _.readObject().asInstanceOf[(GpuExpression, LocalGpuMetric)]
+            }
+          withResource(buildBatch()) { batch =>
+            // partition will consume batch, so increment refcounts enabling withResource to close
+            GpuColumnVector.incRefCounts(batch)
+            val slices =
+              partitioner.columnarEvalAny(batch).asInstanceOf[Array[(ColumnarBatch, Int)]]
+            withResource(slices.map(_._1)) { _ =>
+              // The default limit gives each partition with rows one slice. Only the 64-byte
+              // limit set on the driver splits one.
+              assert(slices.length > slices.map(_._2).distinct.length)
+            }
+          }
+          assert(receivedCopyTime.value > 0)
+        }
+      }
+    }
+  }
+
   test("hash partitioning sends every row of a rows-only batch to the CPU's partition") {
     val kudoGpuWriteConf = new SparkConf().set(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key, "GPU")
-    Seq(new SparkConf(), cacheOnlyShuffleConf(), kudoGpuWriteConf).foreach { conf =>
+    Seq(new SparkConf(), ucxShuffleConf(), kudoGpuWriteConf).foreach { conf =>
       TrampolineUtil.cleanupAnyExistingSession()
       TestUtils.withGpuSparkSession(conf) { _ =>
         GpuShuffleEnv.init(new RapidsConf(conf))
@@ -392,7 +543,7 @@ class GpuPartitioningSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   test("rows-only hash partitioning round-trips through the GPU shuffle") {
     TrampolineUtil.cleanupAnyExistingSession()
-    val conf = cacheOnlyShuffleConf().set("spark.sql.adaptive.enabled", "false")
+    val conf = ucxShuffleConf().set("spark.sql.adaptive.enabled", "false")
     TestUtils.withGpuSparkSession(conf) { spark =>
       // The literal key folds into the partitioning, so the exchange's child has no columns.
       val df = spark.range(0, 1000, 1, 4).select(lit(1L).as("k"))

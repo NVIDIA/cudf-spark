@@ -15,24 +15,8 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "350"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "358"}
-{"spark": "359"}
-{"spark": "400"}
-{"spark": "401"}
-{"spark": "402"}
-{"spark": "403"}
-{"spark": "404"}
-{"spark": "411"}
-{"spark": "412"}
-{"spark": "413"}
+{"spark":["350"],"carryForward":"sameMinor"}
+{"spark":["400","411"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.iceberg
 
@@ -148,7 +132,10 @@ class GpuMultiThreadIcebergParquetReaderSuite
               hasRowPositionMetadata = false),
             expectedSchema,
             nameMapping = None,
-            validateDeletionVectorCrc = false)
+            validateDeletionVectorCrc = false,
+            dictionaryHeaderReadBytes = 4096,
+            dictionaryMaxInitialReadBytes = 8 << 20,
+            dictionaryMaxPageBytes = 16 << 20)
 
           withResource(new GpuMultiThreadIcebergParquetReader(
               rapidsFileIO, files, file => {

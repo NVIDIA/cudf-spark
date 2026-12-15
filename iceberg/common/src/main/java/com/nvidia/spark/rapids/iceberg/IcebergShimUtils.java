@@ -16,13 +16,14 @@
 
 package com.nvidia.spark.rapids.iceberg;
 
-import com.nvidia.spark.rapids.GpuMetric;
-import com.nvidia.spark.rapids.NoopMetric$;
 import com.nvidia.spark.rapids.RapidsConf;
-import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
+import com.nvidia.spark.rapids.iceberg.parquet.BaseActionBuildingVisitor;
+import com.nvidia.spark.rapids.iceberg.parquet.ColumnAction;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuRowGroupFilter;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuRowGroupFilterBuilder;
+import com.nvidia.spark.rapids.iceberg.parquet.ParquetReadUtils;
 import com.nvidia.spark.rapids.iceberg.parquet.converter.ParquetUnshader;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
-import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
@@ -36,14 +37,15 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.io.PartitioningWriter;
 import org.apache.iceberg.io.WriteResult;
-import org.apache.iceberg.parquet.GpuParquetIO;
-import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.iceberg.schema.SchemaWithPartnerVisitor;
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType;
 import org.apache.iceberg.spark.source.GpuSparkScan;
+import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.Types;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.read.Scan;
 import org.apache.spark.sql.connector.write.DeltaBatchWrite;
-import scala.Option;
 
 import java.io.IOException;
 import java.io.Serializable;
@@ -66,6 +68,53 @@ public interface IcebergShimUtils {
 
     /** Returns the Iceberg table format version from the table's current metadata. */
     int formatVersion(Table table);
+
+    /** Returns whether this field has an Iceberg v3 initial default. */
+    default boolean hasInitialDefault(Types.NestedField field) {
+        return false;
+    }
+
+    /** Converts an Iceberg v3 initial default to Spark's internal value representation. */
+    default Object initialDefaultToSpark(Types.NestedField field) {
+        throw new UnsupportedOperationException("Iceberg initial defaults are not supported");
+    }
+
+    /** Returns whether this field has an Iceberg v3 write default. */
+    default boolean hasWriteDefault(Types.NestedField field) {
+        return false;
+    }
+
+    /** Creates an accessor for defaults present in the data writer schema. */
+    default IcebergDefaultAccessor newDefaultAccessor() {
+        return (field, sparkField) -> sparkField;
+    }
+
+    /**
+     * Prunes a Parquet schema while preserving the validity of default-only containers.
+     *
+     * <p>Runtimes before Iceberg 1.12 need the compatibility projection. A later shim can
+     * override this method when its native projection preserves the required physical leaves.
+     */
+    default MessageType pruneColumns(
+            MessageType fileSchema, Schema requiredSchema, boolean useFallbackIds) {
+        return ParquetReadUtils.pruneColumns(fileSchema, requiredSchema, useFallbackIds);
+    }
+
+    /**
+     * Creates the row-group filter configured by {@code builder}, borrowing its reader for the
+     * filter's lifetime.
+     *
+     * <p>Runtimes before Iceberg 1.12 need to retain groups when a filter references a missing
+     * field with an initial default. Later shims can use their default-aware native filters.
+     */
+    default GpuRowGroupFilter rowGroupFilter(GpuRowGroupFilterBuilder builder) {
+        return ParquetReadUtils.rowGroupFilter(builder);
+    }
+
+    /** Iceberg 1.6 does not expose bloom lengths; read the header to find the body size. */
+    default int bloomFilterLength(ColumnChunkMetaData column) {
+        return -1;
+    }
 
     /**
      * Returns the fully qualified location URI of an Iceberg {@link ContentFile},
@@ -154,30 +203,6 @@ public interface IcebergShimUtils {
     Map<String, Map<String, String>> storageCredentialOverlays(FileIO fileIO);
 
     /**
-     * Open a shaded {@link ParquetFileReader} for an iceberg {@link IcebergInputFile}.
-     *
-     * <p>The default impl opens via
-     * {@code ParquetFileReader.open(InputFile, ParquetReadOptions)} without footer caching
-     * and bumps the footer-miss counter on every call so dashboards see non-zero activity
-     * instead of silently interpreting "all zeros" as "everything was cached". This default
-     * is used by 1.6.x / 1.9.x whose shaded {@code ParquetFileReader} has no public API to
-     * inject pre-parsed footer metadata. 1.10.x overrides this to route through
-     * {@code FileCache} via the 4-arg
-     * {@code (InputFile, ParquetMetadata, ParquetReadOptions, SeekableInputStream)}
-     * constructor.
-     */
-    default ParquetFileReader openParquetReader(
-            IcebergInputFile inputFile,
-            Path filePath,
-            ParquetReadOptions options,
-            scala.collection.immutable.Map<String, GpuMetric> metrics) throws IOException {
-        Option<GpuMetric> opt = metrics.get(GpuMetric.FILECACHE_FOOTER_MISSES());
-        GpuMetric missCounter = opt.isDefined() ? opt.get() : NoopMetric$.MODULE$;
-        missCounter.$plus$eq(1L);
-        return ParquetFileReader.open(GpuParquetIO.file(inputFile.getDelegate()), options);
-    }
-
-    /**
      * Constructs the version-appropriate {@code GpuSparkCopyOnWriteScan} subclass.
      *
      * <p>Iceberg 1.6.x, 1.9.x, and 1.10.x have {@code SparkCopyOnWriteScan}
@@ -190,4 +215,14 @@ public interface IcebergShimUtils {
             Scan cpuScan,
             RapidsConf rapidsConf,
             boolean queryUsesInputFile);
+
+    /**
+     * Creates the visitor used to reconcile requested and file schemas.
+     * The common visitor avoids Variant APIs absent from Iceberg 1.6.x;
+     * Variant-enabled shims supply the additional callback.
+     */
+    default SchemaWithPartnerVisitor<Type, ColumnAction> newActionBuildingVisitor(
+            Map<Integer, ?> idToConstant) {
+        return new BaseActionBuildingVisitor(idToConstant);
+    }
 }

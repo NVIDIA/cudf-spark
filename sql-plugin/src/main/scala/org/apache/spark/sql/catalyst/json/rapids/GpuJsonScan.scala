@@ -28,6 +28,7 @@ import com.fasterxml.jackson.core.JsonToken
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuTextBasedPartitionReader.LineDelimitedReadChunk
+import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, ShimFilePartitionReaderFactory}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.io.Text
@@ -36,7 +37,8 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, GpuJsonUtils, JSONOptions, JSONOptionsInRead}
+import org.apache.spark.sql.catalyst.json.{CreateJacksonParserShim, GpuJsonUtils, JSONOptions,
+  JSONOptionsInRead}
 import org.apache.spark.sql.catalyst.util.PermissiveMode
 import org.apache.spark.sql.connector.read.{PartitionReader, PartitionReaderFactory}
 import org.apache.spark.sql.execution.QueryExecutionException
@@ -47,6 +49,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuJsonReadCommon
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.shims.GpuJsonToStructsShim
+import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.{DataType, DateType, DecimalType, DoubleType, FloatType, StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -178,7 +181,7 @@ object GpuJsonScan {
       if (!meta.conf.isJsonDateTimeReadEnabled) {
         meta.willNotWorkOnGpu("JsonScan on GPU does not support DateType or TimestampType" +
           " by default due to compatibility. " +
-          "Set `spark.rapids.sql.json.read.datetime.enabled` to `true` to enable them.")
+          "Set `spark.cudf.sql.json.read.datetime.enabled` to `true` to enable them.")
       }
 
       if (!GpuOverrides.isUTCTimezone(parsedOptions.zoneId)) {
@@ -251,7 +254,10 @@ case class GpuJsonScan(
     maxReaderBatchSizeRows: Integer,
     maxReaderBatchSizeBytes: Long,
     maxGpuColumnSizeBytes: Long)
-  extends TextBasedFileScan(sparkSession, options) with GpuScan {
+  extends TextBasedFileScan(sparkSession, options) with GpuScan with HistorySizedFileScan {
+
+  /** The GPU JSON reader takes no data source filters. */
+  override def pushedFilters: Array[Filter] = Array.empty
 
   private lazy val parsedOptions: JSONOptions = new JSONOptions(
     options.asScala.toMap,
@@ -264,7 +270,7 @@ case class GpuJsonScan(
     this.copy(partitionFilters = partitionFilters, dataFilters = dataFilters)
   }
 
-  override def createReaderFactory(): PartitionReaderFactory = {
+  override def createReaderFactory(): PartitionReaderFactory = observed {
     val caseSensitiveMap = options.asCaseSensitiveMap.asScala.toMap
     // Hadoop Configurations are case sensitive.
     val hadoopConf = sparkSession.sessionState.newHadoopConfWithOptions(caseSensitiveMap)
@@ -308,6 +314,7 @@ case class GpuJsonPartitionReaderFactory(
 }
 
 object JsonPartitionReader {
+  private final val SHOULD_NOT_BE_CALLED_MSG = "THIS SHOULD NOT BE CALLED"
   private class JsonHostLineBuffererFactory(parsedOptions: JSONOptions)
       extends LineBuffererFactory[HostLineBufferer] {
     private val jsonFactory = parsedOptions.buildJsonFactory()
@@ -321,7 +328,7 @@ object JsonPartitionReader {
               case Some(encoding) =>
                 val text = new Text()
                 text.set(line, offset, len)
-                CreateJacksonParser.text(encoding, jsonFactory, text)
+                CreateJacksonParserShim.text(encoding, parsedOptions, jsonFactory, text)
               case None => jsonFactory.createParser(line, offset, len)
             }
             withResource(parser) { jsonParser =>
@@ -515,12 +522,12 @@ class JsonPartitionReader(
   //  only after we have nested support added in.
   //  https://github.com/NVIDIA/spark-rapids/issues/10539
   override def castStringToBool(input: cudf.ColumnVector): cudf.ColumnVector =
-    throw new IllegalStateException("THIS SHOULD NOT BE CALLED")
+    throw new IllegalStateException(JsonPartitionReader.SHOULD_NOT_BE_CALLED_MSG)
 
   override def dateFormat: Option[String] =
-    throw new IllegalStateException("THIS SHOULD NOT BE CALLED")
+    throw new IllegalStateException(JsonPartitionReader.SHOULD_NOT_BE_CALLED_MSG)
 
   override def timestampFormat: String =
-    throw new IllegalStateException("THIS SHOULD NOT BE CALLED")
+    throw new IllegalStateException(JsonPartitionReader.SHOULD_NOT_BE_CALLED_MSG)
 
 }

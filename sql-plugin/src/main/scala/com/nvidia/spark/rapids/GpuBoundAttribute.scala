@@ -306,7 +306,7 @@ case class GpuBoundReference(ordinal: Int, dataType: DataType, nullable: Boolean
     (val exprId: ExprId, val name: String)
   extends GpuLeafExpression with ShimExpression {
 
-  override def selfSupportsAstJit: Boolean = true
+  override def selfSupportsAstJit: Boolean = GpuAstJitExpression.isSupportedDataType(dataType)
 
   override def toString: String =
     s"input[$ordinal, ${dataType.simpleString}, $nullable]($name#${exprId.id})"
@@ -322,6 +322,8 @@ case class GpuBoundReference(ordinal: Int, dataType: DataType, nullable: Boolean
       case cv: GpuColumnVector => cv.incRefCount()
     }
   }
+
+  override def selfConvertsToAst: Boolean = true
 
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
     // Spark treats all inputs as a single sequence of columns. For example, a join will put all

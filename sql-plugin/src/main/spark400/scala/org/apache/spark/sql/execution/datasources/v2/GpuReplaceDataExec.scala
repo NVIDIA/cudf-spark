@@ -14,22 +14,13 @@
  * limitations under the License.
  */
 /*** spark-rapids-shim-json-lines
-{"spark": "400"}
-{"spark": "401"}
-{"spark": "402"}
-{"spark": "403"}
-{"spark": "404"}
-{"spark": "411"}
-{"spark": "412"}
-{"spark": "413"}
-{"spark": "420"}
-{"spark": "500"}
+{"spark":["400","420"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.execution.datasources.v2
 
 import com.nvidia.spark.rapids.{GpuDataWriter, GpuDataWriterFactory, GpuWrite}
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.GpuProjectingColumnarBatch
@@ -80,14 +71,23 @@ case class GpuReplaceDataWritingSparkTask(
   override protected def write(
       writer: GpuDataWriter,
       batch: ColumnarBatch): Unit = {
-    withResource(rowProjection.project(batch)) { projected =>
-      metadataProjection match {
-        case Some(projection) =>
-          withResource(projection.project(batch)) { metadata =>
+    metadataProjection match {
+      case Some(projection) =>
+        val (projected, metadata) = withResource(batch) { _ =>
+          closeOnExcept(rowProjection.project(batch)) { projected =>
+            (projected, projection.project(batch))
+          }
+        }
+        withResource(projected) { _ =>
+          withResource(metadata) { _ =>
             writer.write(metadata, projected)
           }
-        case None => writer.write(projected)
-      }
+        }
+      case None =>
+        val projected = withResource(batch) { _ =>
+          rowProjection.project(batch)
+        }
+        writer.write(projected)
     }
   }
 }

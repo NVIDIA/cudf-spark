@@ -15,21 +15,8 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "340"}
-{"spark": "341"}
-{"spark": "342"}
-{"spark": "343"}
-{"spark": "344"}
-{"spark": "350"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "358"}
-{"spark": "359"}
+{"spark":["340"],"carryForward":"sameMinor"}
+{"spark":["350"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
@@ -189,8 +176,7 @@ case class GpuBatchScanExec(
               // SPARK-48949. Inert here: the `...v2.bucketing.partition.filter.enabled` config
               // that makes `commonPartitionValues` an intersection instead of a union does not
               // exist before Spark 4.0, so this filter can never drop a group on the versions
-              // this shim serves. Kept identical to the spark350db143 copy so the next SPJ
-              // audit diff between the two stays cheap.
+              // this shim serves.
               val filteredGroupedPartitions = groupedPartitions.filter {
                 case (partValues, _) =>
                   commonPartValuesMap.keySet.contains(

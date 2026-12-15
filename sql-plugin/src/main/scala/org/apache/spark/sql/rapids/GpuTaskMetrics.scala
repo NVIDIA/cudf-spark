@@ -59,6 +59,12 @@ class GpuTaskMetrics extends Serializable with Logging {
   private val spillToDiskBytes = new SizeInBytesAccumulator
   private val outputBatchBytes = new SizeInBytesAccumulator
 
+  // An executor's host copy of a broadcast: the part of spillToDiskBytes that its spills wrote,
+  // and the time GPU builds took to read it back. Unlike readSpillFromDiskTimeNs, the time
+  // includes waiting for another read of the same spill file.
+  private val broadcastSpillToDiskBytes = new SizeInBytesAccumulator
+  private val broadcastBuildReadTimeNs = new NanoSecondAccumulator
+
   private val maxDeviceMemoryBytes = new HighWatermarkAccumulator
   private val maxHostMemoryBytes = new HighWatermarkAccumulator
   private val maxPageableMemoryBytes = new HighWatermarkAccumulator
@@ -135,6 +141,8 @@ class GpuTaskMetrics extends Serializable with Logging {
     "gpuReadSpillFromDiskTime" -> readSpillFromDiskTimeNs,
     "gpuSpillToHostBytes" -> spillToHostBytes,
     "gpuSpillToDiskBytes" -> spillToDiskBytes,
+    "gpuBroadcastSpillToDiskBytes" -> broadcastSpillToDiskBytes,
+    "gpuBroadcastBuildReadTime" -> broadcastBuildReadTimeNs,
     "gpuOutputBatchBytes" -> outputBatchBytes,
     "gpuMaxDeviceMemoryBytes" -> maxDeviceMemoryBytes,
     "gpuMaxHostMemoryBytes" -> maxHostMemoryBytes,
@@ -244,6 +252,18 @@ class GpuTaskMetrics extends Serializable with Logging {
     spillToDiskBytes.add(sizeInBytes)
   }
 
+  def recordBroadcastSpillToDisk(sizeInBytes: Long): Unit = {
+    broadcastSpillToDiskBytes.add(sizeInBytes)
+  }
+
+  def broadcastBuildReadTime[A](f: => A): A = {
+    timeIt(broadcastBuildReadTimeNs, "broadcastBuildReadTime", NvtxColor.ORANGE, f)
+  }
+
+  def getBroadcastSpillToDiskBytes: Long = broadcastSpillToDiskBytes.value.value
+
+  def getBroadcastBuildReadTime: Long = broadcastBuildReadTimeNs.value.value
+
   def updateRetry(taskAttemptId: Long): Unit = {
     val rc = RmmSpark.getAndResetNumRetryThrow(taskAttemptId)
     if (rc > 0) {
@@ -328,6 +348,14 @@ class GpuTaskMetrics extends Serializable with Logging {
       case "crt"   => perfioS3CrtExecutors
       case _       => perfioS3S3aExecutors
     }
+    recordPerfioBackendOnce(acc)
+  }
+
+  /**
+   * Metric recording must never fail a task, so an accumulator that is not registered yet
+   * (AccumulatorV2.id throws) is ignored.
+   */
+  private def recordPerfioBackendOnce(acc: LongAccumulator): Unit = {
     try {
       if (PerfIO.reportedBackendAccIds.add(acc.id)) {
         acc.add(1L)
@@ -344,13 +372,7 @@ class GpuTaskMetrics extends Serializable with Logging {
       case "grpc" => perfioGcsGrpcExecutors
       case _      => perfioGcsHttpExecutors
     }
-    try {
-      if (PerfIO.reportedBackendAccIds.add(acc.id)) {
-        acc.add(1L)
-      }
-    } catch {
-      case _: IllegalArgumentException => // accumulator not yet registered; no-op
-    }
+    recordPerfioBackendOnce(acc)
   }
 
   def recordPerfioS3IcebergFallback(): Unit = {
@@ -418,6 +440,17 @@ object GpuTaskMetrics extends Logging {
           taskLevelMetrics.remove(tc.taskAttemptId())
         )
       }
+    }
+  }
+
+  /** Read the current task's semaphore wait without creating fallback metrics. */
+  def getCurrentSemWaitTime: Long = {
+    val tc = TaskContext.get()
+    if (tc == null) {
+      0L
+    } else {
+      val metrics = taskLevelMetrics.get(tc.taskAttemptId())
+      if (metrics == null) 0L else metrics.getSemWaitTime()
     }
   }
 

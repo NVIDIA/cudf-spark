@@ -173,6 +173,12 @@ case class GpuLowShuffleMergeCommand(
       "number of target rows updated when not matched by source"),
     "numTargetRowsNotMatchedBySourceDeleted" -> createMetric(sc,
       "number of target rows deleted when not matched by source"),
+    "numTargetDeletionVectorsAdded" ->
+      createMetric(sc, "number of deletion vectors added to target"),
+    "numTargetDeletionVectorsRemoved" ->
+      createMetric(sc, "number of deletion vectors removed from target"),
+    "numTargetDeletionVectorsUpdated" ->
+      createMetric(sc, "number of deletion vectors updated in target"),
     "numTargetFilesBeforeSkipping" -> createMetric(sc, "number of target files before skipping"),
     "numTargetFilesAfterSkipping" -> createMetric(sc, "number of target files after skipping"),
     "numTargetFilesRemoved" -> createMetric(sc, "number of files removed to target"),
@@ -438,7 +444,7 @@ trait MergeExecutor extends AnalysisHelper with PredicateHelper with Logging wit
 
   def execute(): Seq[FileAction]
 
-  override def close(): Unit = {}
+  override def close(): Unit = { /* Nothing to close by default */ }
 
   protected def targetOutputCols: Seq[NamedExpression] = {
     context.deltaTxn.metadata.schema.map { col =>
@@ -1123,7 +1129,7 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     allMetas.foreach(_.tagForGpu())
     val canReplace = allMetas.forall(_.canExprTreeBeReplaced) &&
         context.rapidsConf.isOperatorEnabled(
-          "spark.rapids.sql.exec.RapidsProcessDeltaMergeJoinExec", false, false)
+          "spark.cudf.sql.exec.RapidsProcessDeltaMergeJoinExec", false, false)
     if (context.rapidsConf.shouldExplainAll || (context.rapidsConf.shouldExplain && !canReplace)) {
       val exprExplains = allMetas.map(_.explain(context.rapidsConf.shouldExplainAll))
       val execWorkInfo = if (canReplace) {
@@ -1199,8 +1205,10 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     val sourceRowIdCol = uniqueColumnName(
       GpuMergeIntoCommand.SOURCE_ROW_ID_COL, taken :+ targetRowIdCol)
 
-    var sourceDF = sourcePlanDF.withColumn(
-      sourceRowPresentCol, DFUDFShims.exprToColumn(incrSourceRowCountExpr))
+    // Count before the join in a filter so pruning the presence marker cannot remove the UDF.
+    var sourceDF = sourcePlanDF
+      .filter(DFUDFShims.exprToColumn(incrSourceRowCountExpr))
+      .withColumn(sourceRowPresentCol, lit(true))
     var targetDF = targetPlanDF.withColumn(targetRowPresentCol, lit(true))
     if (isDeleteWithDuplicateMatches) {
       targetDF = targetDF.withColumn(targetRowIdCol, monotonically_increasing_id())
@@ -1494,8 +1502,10 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     val sourceRowIdCol = uniqueColumnName(
       GpuMergeIntoCommand.SOURCE_ROW_ID_COL, taken :+ targetRowIdCol)
 
-    var sourceDF = sourcePlanDF.withColumn(
-      sourceRowPresentCol, DFUDFShims.exprToColumn(incrSourceRowCountExpr))
+    // Count before the join in a filter so pruning the presence marker cannot remove the UDF.
+    var sourceDF = sourcePlanDF
+      .filter(DFUDFShims.exprToColumn(incrSourceRowCountExpr))
+      .withColumn(sourceRowPresentCol, lit(true))
     var targetDF = targetPlanDF.withColumn(targetRowPresentCol, lit(true))
     if (hasNonEffectiveDuplicateMatches) {
       targetDF = targetDF.withColumn(targetRowIdCol, monotonically_increasing_id())

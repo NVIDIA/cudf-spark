@@ -15,9 +15,8 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":"410db183"}
-{"spark":"420"}
-{"spark":"500"}
+{"spark":["410db183"],"carryForward":"none"}
+{"spark":["420"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids.shims
@@ -26,4 +25,7 @@ package com.nvidia.spark.rapids.shims
 private[shims] object SparkProtobufCompat extends BinarySparkProtobufCompat {
   override private[shims] def unwrapMessageDescriptor(raw: AnyRef): AnyRef =
     ProtobufReflection.invoke0[AnyRef](raw, "descriptor")
+
+  override private[shims] def messagesWithExtensions(raw: AnyRef): Set[String] =
+    readExtensionOwners(raw)
 }

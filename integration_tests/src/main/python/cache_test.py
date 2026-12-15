@@ -23,7 +23,9 @@ from conftest import is_not_utc
 from data_gen import *
 from pyspark import StorageLevel
 import pyspark.sql.functions as f
-from spark_session import with_cpu_session, with_gpu_session, is_spark_35x, is_spark_local_mode
+from spark_session import (with_cpu_session, with_gpu_session, with_spark_session, is_spark_35x,
+    is_spark_local_mode, is_before_spark_340, is_spark_350_or_351, is_databricks173_or_later,
+    _get_plugin_conf)
 from join_test import create_df
 from marks import (incompat, allow_non_gpu, ignore_order, disable_ansi_mode, inject_oom,
     large_data_test)
@@ -453,9 +455,13 @@ def test_cache_map_and_array(data_gen, enable_vectorized):
 
     assert_gpu_and_cpu_are_equal_collect(helper)
 
-@allow_non_gpu('InMemoryTableScanExec')
+# UDT-bearing input operators and cached scans intentionally stay on the CPU.
+@allow_non_gpu('InMemoryTableScanExec', 'ShuffleExchangeExec', 'ProjectExec',
+    'SortAggregateExec', 'SortExec')
 @pytest.mark.parametrize('aqe_enabled', ['true', 'false'])
-def test_cache_udt(aqe_enabled):
+@pytest.mark.parametrize('cache_input', ['rows', 'repartition', 'aggregate'])
+@pytest.mark.parametrize('udt_column', ['all', 'mllib_v', 'ml_v', 'ml_array', 'ml_struct', 'ml_map'])
+def test_cache_udt(aqe_enabled, cache_input, udt_column):
     schema = StructType([
         StructField('mllib_v', mllib.VectorUDT(), nullable=True),
         StructField('ml_v', ml.VectorUDT(), nullable=True),
@@ -474,24 +480,134 @@ def test_cache_udt(aqe_enabled):
         (mllib.SparseVector(1, [0, ], [1, ]), ml.SparseVector(1, [0, ], [1, ]),
             [ml.SparseVector(1, [0, ], [1, ])], (ml.SparseVector(1, [0, ], [1, ]),),
             {'sparse': ml.SparseVector(1, [0, ], [1, ])},
-            Decimal('-12.34'), Decimal('-9876543210.12'))]
+            Decimal('-12.34'), Decimal('-9876543210.12')),
+        (None, None, [None], (None,), {'null': None}, Decimal('0.00'), Decimal('0.00'))]
 
     def fun(spark):
         df = spark.createDataFrame(spark.sparkContext.parallelize(values), schema)
+        if udt_column != 'all':
+            # Check each nested shape independently so a top-level UDT cannot mask a missing
+            # recursive schema check. Keep decimal columns alongside each UDT.
+            df = df.select(udt_column, 'decimal32', 'decimal64')
+        if cache_input == 'repartition':
+            df = df.repartition(2)
+        elif cache_input == 'aggregate':
+            columns = df.columns
+            df = df.withColumn('key', f.monotonically_increasing_id()).groupBy('key').agg(
+                *[f.first(c).alias(c) for c in columns]).select(*columns)
         df.cache().count()
         return df
 
     def canonicalize(cpu_result, gpu_result):
         # The generic result comparator does not handle vector UDT values. Check each round trip
         # against the source first, then give it stable strings for its final CPU/GPU comparison.
-        assert cpu_result == values, "CPU result not equal to source values"
-        assert gpu_result == values, "GPU result not equal to source values"
+        expected = values if udt_column == 'all' else [
+            (row[schema.fieldNames().index(udt_column)], row[-2], row[-1]) for row in values]
+        # Shuffle output order is unspecified; compare the complete values in a stable order.
+        expected = sorted(expected, key=lambda row: row[-2])
+        cpu_result = sorted(cpu_result, key=lambda row: row[-2])
+        gpu_result = sorted(gpu_result, key=lambda row: row[-2])
+        assert cpu_result == expected, "CPU result not equal to source values"
+        assert gpu_result == expected, "GPU result not equal to source values"
         return [repr(row) for row in cpu_result], [repr(row) for row in gpu_result]
 
     assert_gpu_fallback_collect(
         fun, 'InMemoryTableScanExec',
-        conf={'spark.sql.adaptive.enabled': aqe_enabled},
+        conf={'spark.sql.adaptive.enabled': aqe_enabled, 'spark.sql.shuffle.partitions': '2'},
         result_canonicalize_func_before_compare=canonicalize)
+
+# Generate these types in SQL and project strings because PySpark cannot collect calendar
+# intervals. NullType supports GPU columnar caching but not Spark's CPU row-to-columnar
+# conversion. Materialize the complete cache before projecting to exercise the AQE transition.
+@allow_non_gpu('InMemoryTableScanExec', 'ShuffleExchangeExec', 'ProjectExec', 'ColumnarToRowExec')
+@ignore_order(local=True)
+@pytest.mark.parametrize('aqe_enabled', ['true', 'false'])
+@pytest.mark.parametrize('cache_input', ['rows', 'repartition'])
+@pytest.mark.parametrize('value_expr, gpu_cache', [
+    ('null', True),
+    ('array(null)', True),
+    ("named_struct('code', null)", True),
+    ('map(1, null)', True),
+    ("named_struct('same', 7, 'same', 'second', '_pcbs_0', null)", True),
+    ('make_interval(1, 2, 0, cast(id as int), 4, 5, 6.123456)', False),
+    pytest.param("cast('2024-01-02 03:04:05.123456' as timestamp_ntz)", False,
+        marks=pytest.mark.skipif(is_before_spark_340(),
+            reason='SQL TIMESTAMP_NTZ syntax requires Spark 3.4 or newer'))],
+    ids=['null', 'array_null', 'struct_null', 'map_null', 'duplicate_struct_null',
+        'calendar_interval', 'timestamp_ntz'])
+def test_cache_unsupported_row_to_columnar_types(aqe_enabled, cache_input, value_expr, gpu_cache):
+    def fun(spark):
+        df = spark.range(4).selectExpr('id',
+            'case when id = 0 then null else {} end as value'.format(value_expr))
+        if cache_input == 'repartition':
+            df = df.repartition(2)
+        df.cache().count()
+        return df.selectExpr('id', 'cast(value as string) as value')
+
+    conf = {'spark.sql.adaptive.enabled': aqe_enabled, 'spark.sql.shuffle.partitions': '2'}
+    # Spark's default serializer keeps cache scans on the CPU, including GPU-supported types.
+    gpu_cache_supported = gpu_cache and _pcbs_enabled
+    if gpu_cache_supported:
+        conf['spark.rapids.sql.exec.InMemoryTableScanExec'] = 'true'
+    # Spark 3.5.0/3.5.1 cannot wrap a GPU cache scan in a table-cache stage (#10603).
+    # AQE can create that stage for row input too, without an explicit repartition.
+    # Databricks 17.3+ has no GPU replacement for that stage and also keeps its cache scan on CPU.
+    aqe_cache_fallback = (aqe_enabled == 'true' and
+                          (is_spark_350_or_351() or
+                           (is_databricks173_or_later() and cache_input == 'repartition')))
+    if gpu_cache_supported and not aqe_cache_fallback:
+        assert_cpu_and_gpu_are_equal_collect_with_capture(
+            fun, exist_classes='GpuInMemoryTableScanExec', conf=conf)
+    else:
+        assert_gpu_fallback_collect(fun, 'InMemoryTableScanExec', conf=conf)
+
+@pytest.mark.parametrize('value_expr', ['null', 'array(null)',
+    "named_struct('code', null)", 'map(1, null)'],
+    ids=['null', 'array_null', 'struct_null', 'map_null'])
+@pytest.mark.parametrize('materialization_mode', ['disabled', 'explainOnly', 'enabled'])
+def test_cache_nulltype_mode_change_before_materialization(value_expr, materialization_mode):
+    def oracle(spark):
+        expected = spark.range(4).selectExpr('id',
+            'cast({} as string) as value'.format(value_expr)).orderBy('id')
+        return expected.schema, expected.collect()
+
+    expected_schema, expected_rows = with_cpu_session(oracle)
+
+    def check(spark):
+        cached = spark.range(4).selectExpr('id', value_expr + ' as value').repartition(2).cache()
+        try:
+            # The cached AQE plan can capture a different execution mode at registration.
+            if materialization_mode == 'explainOnly':
+                spark.conf.set('spark.rapids.sql.mode', 'explainOnly')
+            else:
+                spark.conf.set('spark.rapids.sql.enabled',
+                    str(materialization_mode == 'enabled').lower())
+            assert cached.count() == 4
+            actual = cached.selectExpr('id', 'cast(value as string) as value').orderBy('id')
+            assert actual.schema == expected_schema
+            assert actual.collect() == expected_rows
+            if materialization_mode == 'enabled' and _pcbs_enabled:
+                plan = actual._jdf.queryExecution().executedPlan().toString()
+                if is_spark_350_or_351() or is_databricks173_or_later():
+                    # AQE table-cache query stages require a CPU cache scan on these versions.
+                    spark._jvm.org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback.assertDidFallBack(
+                        actual._jdf, 'InMemoryTableScanExec')
+                    assert 'GpuInMemoryTableScan' not in plan
+                    assert 'GpuSort' in plan
+                else:
+                    assert 'GpuInMemoryTableScan' in plan
+        finally:
+            cached.unpersist(blocking=True)
+
+    with_spark_session(check, conf={
+        'spark.rapids.sql.enabled': str(materialization_mode != 'enabled').lower(),
+        'spark.rapids.sql.mode': 'executeOnGPU',
+        'spark.rapids.sql.exec.InMemoryTableScanExec': 'true',
+        'spark.sql.adaptive.enabled': 'true',
+        'spark.sql.shuffle.partitions': '2',
+        # Keep the original session so execution observes the later mode change.
+        'spark.sql.sources.bucketing.autoBucketedScan.enabled': 'false',
+        'spark.sql.adaptive.applyFinalStageShuffleOptimizations': 'false'})
 
 @pytest.mark.parametrize('enable_vectorized_conf', enable_vectorized_confs, ids=idfn)
 @ignore_order(local=True)
@@ -700,6 +816,68 @@ _pcbs_gpu_scan_conf = {'spark.rapids.sql.exec.InMemoryTableScanExec': 'true',
                        'spark.sql.adaptive.enabled': 'false'}
 
 
+@_requires_pcbs_enabled
+@pytest.mark.parametrize('enable_vectorized_conf', enable_vectorized_confs, ids=idfn)
+def test_cache_project_nested_binary_and_map(enable_vectorized_conf):
+    def query(spark):
+        cached = gen_df(spark, [
+            ('discarded', StringGen('.{256,512}')),
+            ('selected_map', MapGen(IntegerGen(nullable=False), binary_gen)),
+            ('selected_binary', binary_gen)], length=4096).cache()
+        cached.count()
+        return cached.select('selected_binary', 'selected_map')
+
+    conf = copy_and_update(_pcbs_gpu_scan_conf, enable_vectorized_conf)
+    conf.update({'spark.rapids.sql.batchSizeBytes': '64k',
+                 'spark.rapids.sql.cache.serializer.rowGroupSizeBytes': '8k'})
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, exist_classes='GpuInMemoryTableScanExec', conf=conf)
+
+
+@_requires_pcbs_enabled
+def test_cache_cpu_columnar_read():
+    def find_cache_scan(plan):
+        if 'InMemoryTableScan' in plan.nodeName():
+            return plan
+        children = plan.children().iterator()
+        while children.hasNext():
+            scan = find_cache_scan(children.next())
+            if scan is not None:
+                return scan
+        return None
+
+    def check(spark):
+        source = spark.range(2000).selectExpr('id', 'cast(id as string) as value').cache()
+        assert source.count() == 2000
+        # Reading one cached relation while building another catches lost Hadoop settings.
+        derived = source.select('value').cache()
+        assert derived.count() == 2000
+        scan = find_cache_scan(source._jdf.queryExecution().executedPlan())
+        assert scan is not None and scan.supportsColumnar()
+        # executeColumnar reaches the Spark package-private ParquetColumnVector path.
+        assert scan.executeColumnar().count() > 0
+
+    with_cpu_session(check, conf={'spark.sql.adaptive.enabled': 'false',
+                                  'spark.rapids.sql.batchSizeBytes': '1k'})
+
+
+@_requires_pcbs_enabled
+@allow_non_gpu(any=True)
+@pytest.mark.skipif(not is_spark_35x(), reason='reproduces the Spark 3.5 CPU cache scan')
+def test_cache_cpu_scan_feeds_gpu_aggregate():
+    def check(spark):
+        cached = spark.range(10).selectExpr(
+            'cast(id as string) as s',
+            "cast('2026-01-01 00:00:00' as timestamp_ntz) as ts").cache()
+        assert cached.count() == 10
+        result = cached.groupBy('s').count()
+        assert len(result.collect()) == 10
+        spark._jvm.org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback.assertContains(
+            result._jdf, 'HostColumnarToGpu')
+
+    with_gpu_session(check, conf={'spark.sql.adaptive.enabled': 'false'})
+
+
 def _cached_relation(spark, df):
     """Return the InMemoryRelation caching df. The serializer is handed rows, not columnar
     batches, unless the relation's cachedPlan supports columnar output."""
@@ -748,12 +926,58 @@ def test_cache_converted_rows_across_batches():
             .withColumn('s', _padded_value_col(100)) \
             .withColumn('iv', f.expr('make_interval(0, 0, 0, 0, 0, 0, id)')).cache()
         assert df.count() == rows
+        relation = _cached_relation(spark, df)
+        assert not relation.cachedPlan().supportsColumnar(), 'expected the CPU row writer'
+        assert relation.cacheBuilder().cachedColumnBuffers().count() > 1
         mismatched = f.substring('s', 1, 10) != f.lpad(f.col('id').cast('string'), 10, '0')
         return [r.id for r in df.where(mismatched).select('id').collect()]
 
-    # The CPU session caches through the serializer's CPU writer whatever the plugin supports
-    # on the GPU. A 1 KiB budget puts a batch boundary every few dozen rows.
-    assert with_cpu_session(check, conf={'spark.rapids.sql.batchSizeBytes': '1k'}) == []
+    # The CPU writer must honor the cache record target independently of the GPU batch target.
+    assert with_cpu_session(check, conf={
+        'spark.rapids.sql.batchSizeBytes': '1g',
+        'spark.rapids.sql.cache.serializer.rowGroupSizeBytes': '1k'}) == []
+
+
+@_requires_pcbs_enabled
+@pytest.mark.parametrize('target_bytes,batch_bytes,value_bytes,rows', [
+    (16 * 1024, 1024 * 1024, 512, 256),
+    (32 * 1024, 16 * 1024, 512, 256),
+    (1024, 1024 * 1024, 2048, 3)],
+    ids=['cache-target', 'existing-budget', 'oversized-row'])
+def test_cache_cpu_record_budget(target_bytes, batch_bytes, value_bytes, rows, record_property):
+    def check(spark):
+        # A CPU SQL project supplies rows; input value bytes counted during writing drive the cap.
+        cached = spark.range(0, rows, 1, 1).selectExpr(
+            'id', "lpad(cast(id as string), {}, '0') as value".format(value_bytes)).cache()
+        try:
+            relation = _cached_relation(spark, cached)
+            assert not relation.cachedPlan().supportsColumnar(), 'expected the CPU row writer'
+            assert cached.count() == rows
+            records = relation.cacheBuilder().cachedColumnBuffers().collect()
+            record_property('cached_record_count', len(records))
+            record_property('max_cached_record_bytes',
+                            max(record.sizeInBytes() for record in records))
+            assert len(records) > 1
+            assert sum(record.numRows() for record in records) == rows
+            assert all(record.numRows() > 0 and record.sizeInBytes() > 0 for record in records)
+            if value_bytes > target_bytes:
+                # An oversized first row must make progress in its own record.
+                assert [record.numRows() for record in records] == [1] * rows
+            else:
+                # The existing batch budget reserves 0.5% for metadata. This two-column
+                # schema needs less than 4 KiB for Parquet page headers and its footer.
+                budget = min(target_bytes, int(batch_bytes - batch_bytes * 0.5 / 100))
+                assert all(record.sizeInBytes() <= budget + 4096 for record in records)
+            assert [tuple(row) for row in cached.collect()] == [
+                (i, str(i).zfill(value_bytes)) for i in range(rows)]
+        finally:
+            cached.unpersist(blocking=True)
+
+    with_cpu_session(check, conf={
+        'spark.sql.adaptive.enabled': 'false',
+        'spark.sql.inMemoryColumnarStorage.compressed': 'false',
+        'spark.rapids.sql.batchSizeBytes': str(batch_bytes),
+        'spark.rapids.sql.cache.serializer.rowGroupSizeBytes': str(target_bytes)})
 
 
 # One partition of 2300 values of 1 MiB: 2411724800 bytes, more than a cuDF column can hold.
@@ -847,7 +1071,7 @@ def test_cache_partition_with_column_over_2gib(data_type, route):
         'aqe_gpu': (_over_2gib_from_gpu_aggregate, 'AdaptiveSparkPlan')}[route]
 
     def check(spark):
-        pool = spark.conf.get('spark.rapids.memory.gpu.allocSize', None)
+        pool = _get_plugin_conf(spark.conf, 'spark.cudf.memory.gpu.allocSize')
         # The cached batch alone is about 2 GiB on the GPU, and slicing it copies it.
         if pool is not None and \
                 spark._jvm.org.apache.spark.network.util.JavaUtils.byteStringAsBytes(pool) < 4 << 30:
@@ -870,3 +1094,76 @@ def test_cache_partition_with_column_over_2gib(data_type, route):
 
     with_gpu_session(check, conf={'spark.sql.adaptive.enabled': 'true',
                                   'spark.sql.shuffle.partitions': '1'})
+
+
+# Keep the GPU producer target large so this tests splitting within a writer invocation.
+_pcbs_row_group_target = 1024 * 1024
+_pcbs_row_group_rows = 20001
+_pcbs_row_group_conf = copy_and_update(_pcbs_gpu_scan_conf, {
+    'spark.sql.inMemoryColumnarStorage.compressed': 'false',
+    'spark.rapids.sql.batchSizeBytes': '1g',
+    'spark.rapids.sql.cache.serializer.rowGroupSizeBytes': str(_pcbs_row_group_target)})
+
+
+def _row_group_cache_input(spark):
+    source = spark.range(0, _pcbs_row_group_rows, 1, 1)
+    text = f.rpad(f.col('id').cast('string'), 512, 'y')
+    payload = f.rpad(f.concat(f.lit('binary-'), f.col('id').cast('string')), 512, 'x')
+    return source.select(
+        'id',
+        f.when(f.col('id') % 11 != 0, text).alias('text'),
+        f.when(f.col('id') % 13 != 0, payload.cast('binary')).alias('payload'),
+        (f.col('id') - 65536).cast('decimal(12, 2)').alias('amount'),
+        f.col('id').cast('timestamp').alias('ts'),
+        f.when(f.col('id') % 5 != 0, f.struct(
+            f.when(f.col('id') % 3 != 0, f.col('id')).alias('child'),
+            f.array(f.col('id') % 17, f.lit(None).cast('long')).alias('values')))
+            .alias('nested'))
+
+
+def _row_group_cache_reads(spark, cached, on_gpu):
+    # Compare every reordered value, including binary and nested nulls, rather than
+    # hashing types that the GPU hash expression does not support.
+    projected = cached.select('nested', 'payload', 'ts', 'amount', 'text', 'id')
+    payload_only = cached.select('payload')
+    result = [sorted(projected.collect(), key=lambda row: row.id),
+              sorted(payload_only.collect(),
+                     key=lambda row: (row.payload is not None, row.payload or b'')),
+              cached.select().count()]
+    if on_gpu:
+        _assert_read_on_gpu_scan(spark, projected)
+        _assert_read_on_gpu_scan(spark, payload_only)
+    return result
+
+
+@_requires_pcbs_enabled
+@allow_non_gpu('ColumnarToRowExec')
+def test_cache_gpu_row_groups(record_property):
+    expected = with_cpu_session(
+        lambda spark: _row_group_cache_reads(spark, _row_group_cache_input(spark), False),
+        conf=_pcbs_row_group_conf)
+
+    def check(spark):
+        cached = _row_group_cache_input(spark).persist(StorageLevel.DISK_ONLY)
+        try:
+            relation = _cached_relation(spark, cached)
+            assert relation.cachedPlan().supportsColumnar(), 'expected the GPU columnar writer'
+            assert cached.count() == _pcbs_row_group_rows
+            records = relation.cacheBuilder().cachedColumnBuffers().collect()
+            record_property('cached_record_count', len(records))
+            record_property('max_cached_record_bytes',
+                            max(record.sizeInBytes() for record in records))
+            assert len(records) > 1
+            assert sum(record.numRows() for record in records) == _pcbs_row_group_rows
+            # cuDF cuts on page-fragment boundaries using average uncompressed row widths.
+            # These uniformly bounded 512-byte values allow one target-sized fragment of
+            # overshoot, plus 64 KiB for page headers and the standalone Parquet footer.
+            max_record_bytes = 2 * _pcbs_row_group_target + 64 * 1024
+            assert all(0 < record.sizeInBytes() <= max_record_bytes for record in records)
+            assert_equal(expected, _row_group_cache_reads(spark, cached, True))
+            spark.conf.set('spark.rapids.sql.enabled', 'false')
+            assert_equal(expected, _row_group_cache_reads(spark, cached, False))
+        finally:
+            cached.unpersist(blocking=True)
+
+    with_gpu_session(check, conf=_pcbs_row_group_conf)
