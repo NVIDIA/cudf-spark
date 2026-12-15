@@ -15,6 +15,8 @@
  */
 package org.apache.spark.rdd
 
+import java.util.Objects
+
 import scala.reflect.ClassTag
 
 import org.apache.spark.{SparkContext, TaskContext}
@@ -31,6 +33,8 @@ object GpuRddUtils {
       rdd: RDD[T],
       f: (TaskContext, Int, Iterator[T]) => Iterator[U],
       preservesPartitioning: Boolean = false): RDD[U] = {
+    Objects.requireNonNull(rdd, "rdd must not be null")
+    Objects.requireNonNull(f, "f must not be null")
     new MapPartitionsRDD[U, T](rdd, f, preservesPartitioning)
   }
 

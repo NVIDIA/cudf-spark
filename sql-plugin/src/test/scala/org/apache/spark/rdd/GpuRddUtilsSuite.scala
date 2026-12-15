@@ -15,73 +15,151 @@
  */
 package org.apache.spark.rdd
 
+import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.{SparkConf, SparkContext}
+import org.apache.spark.{HashPartitioner, SparkConf, SparkContext, TaskContext}
 import org.apache.spark.util.CallSite
 
-class GpuRddUtilsSuite extends AnyFunSuite {
+object GpuRddUtilsSuite {
+  private def captureCallSiteA(sc: SparkContext): CallSite = sc.getCallSite()
+  private def captureCallSiteB(sc: SparkContext): CallSite = sc.getCallSite()
 
-  private def withSparkContext(body: SparkContext => Unit): Unit = {
+  private val multiplyWithPartitionMeta: (TaskContext, Int, Iterator[Int]) => Iterator[(Int, Int)] =
+    (tc, pid, it) => {
+      require(tc != null, "TaskContext must not be null")
+      require(tc.partitionId() == pid, s"Expected pid $pid, got ${tc.partitionId()}")
+      it.map(v => (pid, v * 10))
+    }
+
+  private val passthroughPairs:
+      (TaskContext, Int, Iterator[(Int, Int)]) => Iterator[(Int, Int)] =
+    (_, _, it) => it
+}
+
+class GpuRddUtilsSuite extends AnyFunSuite with BeforeAndAfterAll {
+
+  private var sc: SparkContext = _
+
+  override def beforeAll(): Unit = {
+    super.beforeAll()
     val conf = new SparkConf(false)
       .setMaster("local[1]")
       .setAppName("GpuRddUtilsSuite")
       .set("spark.ui.enabled", "false")
       .set("spark.driver.host", "127.0.0.1")
       .set("spark.driver.bindAddress", "127.0.0.1")
-    val sc = new SparkContext(conf)
+    sc = new SparkContext(conf)
+  }
+
+  override def afterAll(): Unit = {
     try {
-      body(sc)
+      if (sc != null) {
+        sc.stop()
+      }
     } finally {
-      sc.stop()
+      super.afterAll()
     }
   }
 
-  test("withCachedCallSite caches call site, restores on exit/exception, and preserves outer") {
-    withSparkContext { sc =>
-      assert(sc.getLocalProperty(CallSite.SHORT_FORM) == null)
-      assert(sc.getLocalProperty(CallSite.LONG_FORM) == null)
+  test("withCachedCallSite handles null SparkContext") {
+    assert(GpuRddUtils.withCachedCallSite(null) { 42 } == 42)
+  }
 
-      val innerCs = GpuRddUtils.withCachedCallSite(sc) {
+  test("withCachedCallSite caches call site, reuses across nested calls, and restores on exit") {
+    assert(sc.getLocalProperty(CallSite.SHORT_FORM) == null)
+    assert(sc.getLocalProperty(CallSite.LONG_FORM) == null)
+
+    val (csA, csB, nestedCs) = GpuRddUtils.withCachedCallSite(sc) {
+      val shortProp = sc.getLocalProperty(CallSite.SHORT_FORM)
+      val longProp = sc.getLocalProperty(CallSite.LONG_FORM)
+      assert(shortProp != null && shortProp.nonEmpty)
+      assert(longProp != null && longProp.nonEmpty)
+      assert(shortProp != longProp)
+
+      val a = GpuRddUtilsSuite.captureCallSiteA(sc)
+      val b = GpuRddUtilsSuite.captureCallSiteB(sc)
+      val nested = GpuRddUtils.withCachedCallSite(sc) {
+        GpuRddUtilsSuite.captureCallSiteB(sc)
+      }
+      assert(a.shortForm == shortProp)
+      assert(a.longForm == longProp)
+      (a, b, nested)
+    }
+    assert(csA == csB)
+    assert(csA == nestedCs)
+    assert(sc.getLocalProperty(CallSite.SHORT_FORM) == null)
+    assert(sc.getLocalProperty(CallSite.LONG_FORM) == null)
+  }
+
+  test("withCachedCallSite restores both properties on exception") {
+    intercept[IllegalStateException] {
+      GpuRddUtils.withCachedCallSite(sc) {
         assert(sc.getLocalProperty(CallSite.SHORT_FORM) != null)
         assert(sc.getLocalProperty(CallSite.LONG_FORM) != null)
-        sc.getCallSite()
+        throw new IllegalStateException("boom")
       }
-      assert(innerCs.shortForm.nonEmpty)
-      assert(sc.getLocalProperty(CallSite.SHORT_FORM) == null)
-      assert(sc.getLocalProperty(CallSite.LONG_FORM) == null)
+    }
+    assert(sc.getLocalProperty(CallSite.SHORT_FORM) == null)
+    assert(sc.getLocalProperty(CallSite.LONG_FORM) == null)
+  }
 
-      intercept[IllegalStateException] {
-        GpuRddUtils.withCachedCallSite(sc) {
-          assert(sc.getLocalProperty(CallSite.SHORT_FORM) != null)
-          throw new IllegalStateException("boom")
-        }
-      }
-      assert(sc.getLocalProperty(CallSite.SHORT_FORM) == null)
-
-      sc.setLocalProperty(CallSite.SHORT_FORM, "outer-short")
-      sc.setLocalProperty(CallSite.LONG_FORM, "outer-long")
-      try {
-        GpuRddUtils.withCachedCallSite(sc) {
-          assert(sc.getLocalProperty(CallSite.SHORT_FORM) == "outer-short")
-          assert(sc.getLocalProperty(CallSite.LONG_FORM) == "outer-long")
-        }
+  test("withCachedCallSite preserves full and partial outer call site properties") {
+    sc.setLocalProperty(CallSite.SHORT_FORM, "outer-short")
+    sc.setLocalProperty(CallSite.LONG_FORM, "outer-long")
+    try {
+      GpuRddUtils.withCachedCallSite(sc) {
         assert(sc.getLocalProperty(CallSite.SHORT_FORM) == "outer-short")
         assert(sc.getLocalProperty(CallSite.LONG_FORM) == "outer-long")
-      } finally {
-        sc.setLocalProperty(CallSite.SHORT_FORM, null)
-        sc.setLocalProperty(CallSite.LONG_FORM, null)
       }
+      assert(sc.getLocalProperty(CallSite.SHORT_FORM) == "outer-short")
+      assert(sc.getLocalProperty(CallSite.LONG_FORM) == "outer-long")
+    } finally {
+      sc.setLocalProperty(CallSite.SHORT_FORM, null)
+      sc.setLocalProperty(CallSite.LONG_FORM, null)
+    }
+
+    sc.setLocalProperty(CallSite.SHORT_FORM, "partial-short")
+    try {
+      GpuRddUtils.withCachedCallSite(sc) {
+        assert(sc.getLocalProperty(CallSite.SHORT_FORM) == "partial-short")
+        assert(sc.getLocalProperty(CallSite.LONG_FORM) != null)
+      }
+      assert(sc.getLocalProperty(CallSite.SHORT_FORM) == "partial-short")
+      assert(sc.getLocalProperty(CallSite.LONG_FORM) == null)
+    } finally {
+      sc.setLocalProperty(CallSite.SHORT_FORM, null)
+      sc.setLocalProperty(CallSite.LONG_FORM, null)
     }
   }
 
-  test("mapPartitionsNoClean constructs MapPartitionsRDD directly") {
-    withSparkContext { sc =>
-      val base = sc.parallelize(Seq(1, 2, 3, 4), 2)
-      val mapped = GpuRddUtils.mapPartitionsNoClean(
-        base,
-        (_: org.apache.spark.TaskContext, _: Int, it: Iterator[Int]) => it.map(_ * 10))
-      assert(mapped.collect().sorted.sameElements(Array(10, 20, 30, 40)))
+  test("mapPartitionsNoClean executes with TaskContext, partition id, and preservesPartitioning") {
+    val base = sc.parallelize(Seq(1, 2, 3, 4), 2)
+    val mapped = GpuRddUtils.mapPartitionsNoClean(base, GpuRddUtilsSuite.multiplyWithPartitionMeta)
+    val collected = mapped.collect()
+    assert(collected.map(_._2).sorted.sameElements(Array(10, 20, 30, 40)))
+    assert(collected.map(_._1).toSet == Set(0, 1))
+
+    val partitioner = new HashPartitioner(2)
+    val partitioned = sc.parallelize(Seq((1, 10), (2, 20)), 2).partitionBy(partitioner)
+    val dropped = GpuRddUtils.mapPartitionsNoClean(
+      partitioned,
+      GpuRddUtilsSuite.passthroughPairs,
+      preservesPartitioning = false)
+    assert(dropped.partitioner.isEmpty)
+
+    val preserved = GpuRddUtils.mapPartitionsNoClean(
+      partitioned,
+      GpuRddUtilsSuite.passthroughPairs,
+      preservesPartitioning = true)
+    assert(preserved.partitioner.contains(partitioner))
+    assert(preserved.collect().sorted.sameElements(Array((1, 10), (2, 20))))
+
+    intercept[NullPointerException] {
+      GpuRddUtils.mapPartitionsNoClean[Int, Int](null, (_, _, it) => it)
+    }
+    intercept[NullPointerException] {
+      GpuRddUtils.mapPartitionsNoClean[Int, Int](base, null)
     }
   }
 }
