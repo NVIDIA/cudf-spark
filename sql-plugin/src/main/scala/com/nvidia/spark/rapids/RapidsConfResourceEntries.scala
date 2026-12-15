@@ -550,6 +550,36 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
     .booleanConf
     .createWithDefault(false)
 
+  val RECLAIM_ON_QUERY_END = conf("spark.cudf.memory.reclaimOnQueryEnd")
+    .doc("A comma-separated list of what the plugin frees when a SQL query ends, empty by " +
+      "default. Its one name, shuffle, makes the RAPIDS Shuffle Manager reclaim each GPU " +
+      "shuffle once the SQL query that wrote it has ended: the executors free the shuffle's " +
+      "buffers, and the driver clears its map outputs and keeps the shuffle registered. It " +
+      "takes effect only when spark.cudf.shuffle.mode is UCX, the RAPIDS Shuffle Manager is " +
+      "configured and spark.cudf.sql.mode is executeOnGPU, and never on Databricks. Any other " +
+      "setup logs one warning and reclaims nothing. Name shuffle only when queries run one at " +
+      "a time, share no DataFrame and return no results through toLocalIterator, as in a power " +
+      "test that runs independent queries one after another. A shuffle waits for Spark's own " +
+      "cleanup, as it does when the list leaves shuffle out, when Spark marks its map stage " +
+      "indeterminate, as for repartition(n) without columns, when Delta Lake's optimized write " +
+      "builds it, or when its query computes it from a nondeterministic expression such as " +
+      "rand() or uuid(), a sample, a limit, or an RDD. A later action that reuses a DataFrame " +
+      "reruns the map stage of each reclaimed shuffle it reads. The driver clears a shuffle's " +
+      "map outputs shortly after its query ends, and an action that judged the shuffle " +
+      "available before that clear can read part of its old output and rerun the rest. Such " +
+      "an action can be a second action on the same DataFrame, a concurrent query that shares " +
+      "it, or toLocalIterator, whose jobs run after its query ends. That action then returns " +
+      "duplicated or missing rows if the shuffle depends on input order, as first(), last() or " +
+      "row_number() over ties can. Its fetch failure can also make Spark drop every map output " +
+      "on that executor, so a concurrent query that reads a GPU round-robin shuffle there can " +
+      "fail. Leave shuffle out for such workloads.")
+    .internal()
+    .startupOnly()
+    .stringConf
+    .checkValues(QueryEndReclaimPolicy.acceptedNames)
+    .toSequence
+    .createWithDefault(Nil)
+
   val RANGE_SHUFFLE_INPUT_BATCHING_ENABLED =
     conf("spark.cudf.sql.rangeShuffle.inputBatching.enabled")
       .doc("Enables experimental one-input-batch-at-a-time consumption for GPU range shuffles " +

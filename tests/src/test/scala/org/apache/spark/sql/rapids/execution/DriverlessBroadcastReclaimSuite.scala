@@ -83,7 +83,7 @@ class DriverlessBroadcastReclaimSuite extends AnyFunSuite with BeforeAndAfterEac
       .set("spark.sql.classic.shuffleDependency.fileCleanup.enabled", "false")
       .set(RowBasedShuffleChecksumConf.ChecksumEnabledKey, "false")
       .set(RowBasedShuffleChecksumConf.ChecksumMismatchFullRetryKey, "false")
-      .set("spark.rapids.shuffle.ucx.cleanupOnQueryEnd.enabled", gateOn.toString)
+      .set("spark.rapids.memory.reclaimOnQueryEnd", if (gateOn) "shuffle" else "")
       .set("spark.rapids.sql.driverlessBroadcast.enabled", "true")
       .set("spark.rapids.sql.join.hashTable.reuse", "false")
     spark = SparkSession.builder().config(conf).getOrCreate()

@@ -16,6 +16,7 @@
 
 package com.nvidia.spark.rapids
 
+import com.nvidia.spark.rapids.QueryEndReclaimPolicy.Part
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkConf
@@ -28,17 +29,20 @@ import org.apache.spark.sql.rapids.GpuShuffleEnv
  */
 class UcxReclaimAdmissionSuite extends AnyFunSuite {
   // Inputs use legacy names to cover alias resolution; reasons name the canonical keys.
-  private val gateKey = "spark.rapids.shuffle.ucx.cleanupOnQueryEnd.enabled"
+  private val gateKey = "spark.rapids.memory.reclaimOnQueryEnd"
   private val modeKey = "spark.rapids.shuffle.mode"
   private val managerKey = "spark.shuffle.manager"
 
   private val base = new SparkConf(false)
     .set(managerKey, GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
     .set(modeKey, "UCX")
-    .set(gateKey, "true")
+    .set(gateKey, "shuffle")
 
-  private def refusal(conf: SparkConf, isDataBricks: Boolean): Option[String] =
-    UcxShuffleReclaim.refusal(new RapidsConf(conf), conf, isDataBricks)
+  private def refusal(conf: SparkConf, isDataBricks: Boolean): Option[String] = {
+    val rapidsConf = new RapidsConf(conf)
+    UcxShuffleReclaim.refusal(Part.Shuffle, rapidsConf.queryEndReclaimPolicy, rapidsConf, conf,
+      isDataBricks)
+  }
 
   private def assertRefusalNames(refused: Option[String], names: String*): Unit = {
     assert(refused.isDefined, "the setup was admitted")
@@ -53,7 +57,30 @@ class UcxReclaimAdmissionSuite extends AnyFunSuite {
 
   test("an unset gate key refuses, with a reason that names the key") {
     assertRefusalNames(refusal(base.clone.remove(gateKey), isDataBricks = false),
-      RapidsConf.SHUFFLE_UCX_CLEANUP_ON_QUERY_END_ENABLED.key)
+      RapidsConf.RECLAIM_ON_QUERY_END.key)
+  }
+
+  test("the policy key parses an empty list and shuffle, and rejects an unknown name") {
+    val policyKey = RapidsConf.RECLAIM_ON_QUERY_END.key
+    def parts(value: String): Set[Part.Value] =
+      new RapidsConf(new SparkConf(false).set(policyKey, value)).queryEndReclaimPolicy.parts
+    assertResult(Set.empty)(parts(""))
+    assertResult(Set(Part.Shuffle))(parts(" shuffle "))
+    val e = intercept[IllegalArgumentException](parts("shuffle,nope"))
+    assert(e.getMessage.contains(policyKey) && e.getMessage.contains("nope"), e.getMessage)
+  }
+
+  test("an empty policy admits no poll, and broadcast alone admits the poll and refuses the " +
+      "shuffle reclaim") {
+    val conf = base.clone.remove(gateKey)
+    val rapidsConf = new RapidsConf(conf)
+    def pollAdmitted(policy: QueryEndReclaimPolicy): Boolean =
+      UcxShuffleReclaim.pollAdmitted(policy, rapidsConf, conf, isDataBricks = false)
+    val broadcastAlone = QueryEndReclaimPolicy(Set(Part.Broadcast))
+    assert(!pollAdmitted(rapidsConf.queryEndReclaimPolicy))
+    assert(pollAdmitted(broadcastAlone))
+    assertRefusalNames(UcxShuffleReclaim.refusal(Part.Shuffle, broadcastAlone, rapidsConf, conf,
+      isDataBricks = false), RapidsConf.RECLAIM_ON_QUERY_END.key)
   }
 
   test("MULTITHREADED mode refuses, with a reason that names MULTITHREADED") {
