@@ -23,10 +23,10 @@ import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.when
 
 import org.apache.spark.{ShuffleDependency, SparkEnv}
-import org.apache.spark.shuffle.ShuffleManager
+import org.apache.spark.shuffle.BlockingShuffleManager
 
 object ShuffleManagerTestShim {
-  def stubManager(env: SparkEnv, manager: ShuffleManager): Unit = {
+  def stubManager(env: SparkEnv, manager: BlockingShuffleManager): Unit = {
     when(env.blockingShuffleManager).thenReturn(manager)
     when(env.shuffleManagerFor(any[ShuffleDependency[_, _, _]])).thenReturn(manager)
   }
