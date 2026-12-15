@@ -86,10 +86,10 @@ class GpuKryoRegistratorSuite extends AnyFunSuite with BeforeAndAfter {
         .set(RapidsConf.SQL_ENABLED.key, "true")
         .set(RapidsConf.TEST_CONF.key, "true")
       TestUtils.withGpuSparkSession(conf) { spark =>
-        assert(spark.read.parquet(parquetPath).collect().map(_.getLong(0)).sorted.toSeq ==
-          (0L until 10L))
-        assert(spark.read.orc(orcPath).collect().map(_.getLong(0)).sorted.toSeq ==
-          (0L until 10L))
+        assert(spark.read.schema("id BIGINT").parquet(parquetPath).collect()
+          .map(_.getLong(0)).sorted.toSeq == (0L until 10L))
+        assert(spark.read.schema("id BIGINT").orc(orcPath).collect()
+          .map(_.getLong(0)).sorted.toSeq == (0L until 10L))
       }
     } finally {
       org.apache.commons.io.FileUtils.deleteQuietly(root)
