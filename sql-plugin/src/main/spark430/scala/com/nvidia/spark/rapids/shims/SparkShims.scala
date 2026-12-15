@@ -25,6 +25,7 @@ import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
 
 import org.apache.spark.sql.catalyst.expressions.{Ceil, Expression, Floor, GetJsonObject, JsonToStructs,
   NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate, SubstringIndex}
+import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningCollection}
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuAnsiCeil, GpuAnsiFloor, SubstringIndexMeta}
@@ -32,6 +33,11 @@ import org.apache.spark.sql.types.DoubleType
 import org.apache.spark.unsafe.types.UTF8String
 
 object SparkShimImpl extends Spark420PlusShims {
+  // SPARK-56877: independently computed join inputs must share keyed metadata references.
+  override def createPartitioningCollection(
+      partitionings: Seq[Partitioning]): PartitioningCollection =
+    PartitioningCollection.fromPartitionings(partitionings)
+
   override def getExprs: Map[Class[_ <: Expression], ExprRule[_ <: Expression]] = {
     val checks = ExprChecks.unaryProjectInputMatchesOutput(
       TypeSig.DOUBLE + TypeSig.LONG + TypeSig.DECIMAL_128,

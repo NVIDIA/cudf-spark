@@ -603,7 +603,7 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
             } else {
               val child = plan.children.head
               assert(child.isInstanceOf[GpuHashAggregateExec] ||
-                (cmpSparkVersion(5, 0, 0) >= 0 && child.isInstanceOf[GpuSortExec]))
+                (cmpSparkVersion(4, 3, 0) >= 0 && child.isInstanceOf[GpuSortExec]))
             }
             assert(gpuPlan.find(_.isInstanceOf[SortAggregateExec]).isEmpty)
             assert(gpuPlan.children.forall(exec => exec.isInstanceOf[GpuExec]))
