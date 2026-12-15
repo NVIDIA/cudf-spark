@@ -16,15 +16,17 @@
 
 package com.nvidia.spark.rapids.chain
 
-import com.nvidia.spark.rapids.{CoalesceReadOption, GpuBindReferences, GpuBuildRight,
-  GpuCoalesceIterator, GpuColumnVector, GpuExpression, GpuMetric, GpuProjectExec,
-  GpuShuffledAsymmetricHashJoinExec, GpuShuffledHashJoinExec,
+import com.nvidia.spark.rapids.{CoalesceReadOption, GpuBindReferences, GpuBoundReference,
+  GpuBuildRight, GpuCoalesceIterator, GpuColumnVector, GpuExpression, GpuMetric,
+  GpuProjectExec, GpuShuffledAsymmetricHashJoinExec, GpuShuffledHashJoinExec,
   GpuShuffledSizedHashJoinExec, LazySpillableColumnarBatch, NoopMetric,
   NvtxIdWithMetrics, NvtxRegistry, RapidsConf, RequireSingleBatch}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRestoreOnRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.chain.OperatorChainRule.{LinkPlan, Refusal}
 import com.nvidia.spark.rapids.jni.JoinChain
+
+import scala.collection.mutable
 
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
@@ -138,6 +140,14 @@ trait TaskChainStep extends AutoCloseable {
    * per resource).
    */
   def sourceBatch: Option[LazySpillableColumnarBatch]
+
+  /**
+   * True when this link reshapes the chain's row space (an INNER link): a chain containing
+   * one has NO identity fact axis even when no link sits at the opener position, so the
+   * zero-copy spine passthrough's `size == spine rows` proof (which assumes every link
+   * preserves the spine 1:1) does not apply.
+   */
+  def isReshaping: Boolean = false
 
   /**
    * Apply this link to one spine batch's chain state. For a join step this projects the link's
@@ -499,7 +509,6 @@ class SizedShuffledStepFactory(
     val builtBatch = withResource(buildBatch) { b =>
       LazySpillableColumnarBatch(b, s"chain_built_$sourceIndex")
     }
-    builtBatch.allowSpilling()
     // The stock sized join builds its hash under `BaseHashJoinIterator`'s retry scope
     // (the built batch checkpoints before the build and restores on a retryable OOM);
     // the sizer's own zip-time stats work is stock-equivalent and needs no retry here.
@@ -525,7 +534,7 @@ class SizedShuffledStepFactory(
                     JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor)
               }
             }
-            new ShuffledJoinChainStep(JoinChain.JOIN_LEFT_OUTER, boundLeftKeys, hashBuild,
+            new HashJoinChainStep(JoinChain.JOIN_LEFT_OUTER, boundLeftKeys, hashBuild,
               builtBatch, sourceIndex, magnification, opTimeNew, numOutputRows, joinTime)
           }
         }
@@ -701,11 +710,10 @@ private[chain] class ShuffledJoinStepFactory(
               "stock join's sub-partitioned build is not expressible as a chain link")
       }
     }
-    val built = withResource(builtBatch) { b =>
-      val spillable = LazySpillableColumnarBatch(b, s"chain_built_$sourceIndex")
-      spillable.allowSpilling()
-      spillable
-    }
+    // No allowSpilling here: the probe-key projection below immediately unspills the
+    // batch it just spilled (one stream sync + spill round-trip wasted) — the final
+    // allowSpilling after the projection hands the memory back instead.
+    val built = LazySpillableColumnarBatch(builtBatch, s"chain_built_$sourceIndex")
     val step = closeOnExcept(built) { _ =>
       withResource(BroadcastJoinChainAdapter.projectProbeKeys(built, boundRightKeys)) {
         keysTable =>
@@ -720,48 +728,12 @@ private[chain] class ShuffledJoinStepFactory(
               JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor
             }
           }
-          new ShuffledJoinChainStep(joinKind, boundLeftKeys, hashBuild, built,
+          new HashJoinChainStep(joinKind, boundLeftKeys, hashBuild, built,
             sourceIndex, magnification, opTimeNew, numOutputRows, joinTime)
       }
     }
     built.allowSpilling()
     step
-  }
-}
-
-/**
- * The task-scoped shuffled join step: same per-link contract as the broadcast step (own
- * probe-key projection, prebuilt hash, spine-row-space probing, single-owner build batch).
- */
-private[chain] class ShuffledJoinChainStep(
-    joinKind: Int,
-    boundLeftKeys: Seq[GpuExpression],
-    hashBuild: JoinChain.HashBuild,
-    builtBatch: LazySpillableColumnarBatch,
-    sourceIndex: Int,
-    override val magnification: Double,
-    opTimeNew: GpuMetric,
-    numOutputRows: GpuMetric,
-    joinTime: GpuMetric) extends TaskChainStep {
-
-  override def sourceBatch: Option[LazySpillableColumnarBatch] = Some(builtBatch)
-
-  override def applyBatch(state: ActiveChainState): Unit = {
-    opTimeNew.ns {
-      withResource(BroadcastJoinChainAdapter.projectProbeKeys(state.spineBatch, boundLeftKeys)) {
-        spineKeys =>
-          NvtxIdWithMetrics(NvtxRegistry.JOIN_GATHER, joinTime) {
-            OperatorChainOps.probeAndAdvance(state.nativeChain, hashBuild, spineKeys, joinKind)
-          }
-      }
-    }
-    numOutputRows += state.rowCount
-    state.addSource(builtBatch)
-  }
-
-  override def close(): Unit = {
-    hashBuild.close()
-    builtBatch.close()
   }
 }
 
@@ -841,6 +813,38 @@ object BroadcastJoinChainAdapter extends ChainLinkAdapter with Logging {
       case _ => None
     }
 
+  // P2-3: every task over the same broadcast payload re-ran `JoinBuildSideStats.fromTable`
+  // (a distinct-count GPU reduction + D2H sync) for stats that never change — the payload is
+  // immutable and the key binding is fixed at compile time. The cache is per-JVM (each
+  // executor deserializes its own object copy); entries are keyed by the broadcast id and
+  // the bound build keys, and capped so a long-lived JVM cannot grow it unboundedly.
+  private val broadcastStatsCache =
+    mutable.LinkedHashMap.empty[(Int, Seq[GpuExpression], Boolean), JoinBuildSideStats]
+
+  /** Observability seam (tests): the number of cache entries the P2-3 stats cache holds. */
+  def statsCacheSize: Int = synchronized(broadcastStatsCache.size)
+
+  /**
+   * The build-side stats for one broadcast payload, computed once per JVM per payload.
+   * `compute` runs the GPU work (`JoinBuildSideStats.fromTable`) and must be called with
+   * the key table still open; the cache only stores the immutable result.
+   */
+  private[chain] def cachedBuildStats(
+      broadcastId: Int,
+      boundKeys: Seq[GpuExpression],
+      nullsEqual: Boolean,
+      compute: => JoinBuildSideStats): JoinBuildSideStats = synchronized {
+    val key = (broadcastId, boundKeys, nullsEqual)
+    broadcastStatsCache.get(key).getOrElse {
+      val stats = compute
+      broadcastStatsCache.put(key, stats)
+      if (broadcastStatsCache.size > 128) {
+        broadcastStatsCache.remove(broadcastStatsCache.head._1)
+      }
+      stats
+    }
+  }
+
   override def compile(
       link: LinkPlan,
       spineOutput: Seq[Attribute],
@@ -858,18 +862,23 @@ object BroadcastJoinChainAdapter extends ChainLinkAdapter with Logging {
       case LinkRole.Opener => JoinChain.JOIN_INNER
       case _ => JoinChain.JOIN_LEFT_OUTER
     }
-    val buildBroadcast: Broadcast[Any] = resolveBuildExchange(bhj.right).getOrElse(
+    val broadcastExchange = resolveBuildExchange(bhj.right).getOrElse(
       throw new IllegalStateException(
-        s"chain build child is not a broadcast exchange: ${bhj.right.nodeName}")
-    ).executeColumnarBroadcast[Any]()
+        s"chain build child is not a broadcast exchange: ${bhj.right.nodeName}"))
+    val buildBroadcast: Broadcast[Any] = broadcastExchange.executeColumnarBroadcast[Any]()
     val buildSchema: StructType = bhj.right.schema
+    // The stats cache key binds the broadcast payload to the exact build keys this link
+    // projects: two links over one payload with different keys cache separately (their
+    // distinct counts can differ).
+    val cachedStatsKey = (broadcastExchange.id, boundRightKeys, nullsEqual)
     // Per-node metric handles the step maintains, so per-join OP_TIME_NEW/NUM_OUTPUT_ROWS/
     // JOIN_TIME attribution survives the plan-preserving rewrite.
     val opTimeNew = bhj.allMetrics(GpuMetric.OP_TIME_NEW)
     val numOutputRows = bhj.gpuLongMetric(GpuMetric.NUM_OUTPUT_ROWS)
     val joinTime = bhj.gpuLongMetric(GpuMetric.JOIN_TIME)
     new BroadcastJoinStepFactory(boundLeftKeys, boundRightKeys, nullsEqual, joinKind,
-      buildBroadcast, buildSchema, sourceIndex, opTimeNew, numOutputRows, joinTime)
+      buildBroadcast, buildSchema, sourceIndex, opTimeNew, numOutputRows, joinTime,
+      cachedStatsKey)
   }
 
   /**
@@ -877,13 +886,36 @@ object BroadcastJoinChainAdapter extends ChainLinkAdapter with Logging {
    * through the fact axis to a SPINE SOURCE row and hashes the key table at that resolved
    * position, so probe keys must be produced in spine row space from the raw batch — never
    * gathered to chain rows.
+   *
+   * The fast path serves the dominant equi-join shape (every key a plain `GpuBoundReference`
+   * over the batch's own columns) without the full `GpuProjectExec.project` pipeline: a
+   * `Table` over the referenced columns directly. `Table`'s constructor takes its own
+   * refcount per adopted column, so the wrapper batch's vectors are only borrowed and the
+   * returned table is the caller's to close — the same ownership the `GpuProjectExec`
+   * path hands back through `GpuColumnVector.from`.
    */
   private[chain] def projectProbeKeys(
       spineBatch: LazySpillableColumnarBatch,
-      boundKeys: Seq[GpuExpression]): ai.rapids.cudf.Table =
-    withResource(GpuProjectExec.project(spineBatch.getBatch, boundKeys)) { keyBatch =>
-      GpuColumnVector.from(keyBatch)
+      boundKeys: Seq[GpuExpression]): ai.rapids.cudf.Table = {
+    val batch = spineBatch.getBatch
+    val ordinals = boundKeys.foldLeft(Option(Seq.empty[Int]): Option[Seq[Int]]) {
+      case (acc, GpuBoundReference(ordinal, _, _)) if acc.isDefined &&
+          ordinal >= 0 && ordinal < batch.numCols() => Some(acc.get :+ ordinal)
+      case _ => None
     }
+    ordinals match {
+      case Some(ords) =>
+        // The returned Table OWNS its per-column refcounts; the caller closes it (the
+        // same ownership the GpuProjectExec path hands back through
+        // GpuColumnVector.from).
+        new ai.rapids.cudf.Table(ords.map(i => batch.column(i)
+          .asInstanceOf[GpuColumnVector].getBase): _*)
+      case None =>
+        withResource(GpuProjectExec.project(batch, boundKeys)) { keyBatch =>
+          GpuColumnVector.from(keyBatch)
+        }
+    }
+  }
 }
 
 /** Serializable factory; opens the task-scoped step per task. */
@@ -897,7 +929,8 @@ private[chain] class BroadcastJoinStepFactory(
     sourceIndex: Int,
     opTimeNew: GpuMetric,
     numOutputRows: GpuMetric,
-    joinTime: GpuMetric) extends TaskChainStepFactory {
+    joinTime: GpuMetric,
+    statsCacheKey: (Int, Seq[GpuExpression], Boolean)) extends TaskChainStepFactory {
 
   // The broadcast payload is global; the partition-zipped build iterator is never consumed.
   override def openTask(opTime: GpuMetric,
@@ -905,11 +938,10 @@ private[chain] class BroadcastJoinStepFactory(
     val batch = NvtxIdWithMetrics(NvtxRegistry.BUILD_JOIN_TABLE, opTime) {
       GpuBroadcastHelper.getBroadcastBatch(buildBroadcast, buildSchema)
     }
-    val builtBatch = withResource(batch) { b =>
-      val spillable = LazySpillableColumnarBatch(b, s"chain_built_$sourceIndex")
-      spillable.allowSpilling()
-      spillable
-    }
+    // No allowSpilling here: the probe-key projection below immediately unspills the
+    // batch it just spilled (one stream sync + spill round-trip wasted) — the final
+    // allowSpilling after the projection hands the memory back instead.
+    val builtBatch = LazySpillableColumnarBatch(batch, s"chain_built_$sourceIndex")
     // The hash build retains the key table's columns, so build it over a projection of the
     // built batch and close the projection on all paths; a failure here leaves builtBatch to
     // the caller's partial-open cleanup. The projection's getBatch re-pins the wrapper's
@@ -929,10 +961,12 @@ private[chain] class BroadcastJoinStepFactory(
             if (joinKind == JoinChain.JOIN_LEFT_OUTER) 1.0 else 0.0
           } else {
             closeOnExcept(hashBuild) { _ =>
-              JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor
+              BroadcastJoinChainAdapter.cachedBuildStats(
+                statsCacheKey._1, statsCacheKey._2, statsCacheKey._3,
+                JoinBuildSideStats.fromTable(keysTable)).streamMagnificationFactor
             }
           }
-          new BroadcastJoinChainStep(joinKind, boundLeftKeys, hashBuild, builtBatch,
+          new HashJoinChainStep(joinKind, boundLeftKeys, hashBuild, builtBatch,
             sourceIndex, magnification, opTimeNew, numOutputRows, joinTime)
       }
     }
@@ -944,11 +978,15 @@ private[chain] class BroadcastJoinStepFactory(
 }
 
 /**
- * The task-scoped join step. Owns its `HashBuild` and build batch; closed once by the pipeline
+ * The task-scoped hash-join step shared by every join-link adapter (broadcast, classic
+ * shuffled, sized). Owns its `HashBuild` and build batch; closed once by the pipeline
  * iterator (never by the batch state), so a per-batch state close cannot destroy the next
- * spine batch's build.
+ * spine batch's build. Probe keys come from the raw spine batch in spine row space (the
+ * native probe resolves chain rows back to spine rows before hashing the key table); the
+ * work is timed on the owning stock node's OP_TIME_NEW so per-join attribution survives
+ * the rewrite (the wrapper's tracking RDD subtracts the descendant deltas).
  */
-private[chain] class BroadcastJoinChainStep(
+private[chain] class HashJoinChainStep(
     joinKind: Int,
     boundLeftKeys: Seq[GpuExpression],
     hashBuild: JoinChain.HashBuild,
@@ -959,13 +997,11 @@ private[chain] class BroadcastJoinChainStep(
     numOutputRows: GpuMetric,
     joinTime: GpuMetric) extends TaskChainStep {
 
+  override def isReshaping: Boolean = joinKind == JoinChain.JOIN_INNER
+
   override def sourceBatch: Option[LazySpillableColumnarBatch] = Some(builtBatch)
 
   override def applyBatch(state: ActiveChainState): Unit = {
-    // Probe keys come from the raw spine batch in spine row space (the native probe resolves
-    // chain rows back to spine rows before hashing the key table). Timed on the owning stock
-    // node's OP_TIME_NEW so per-join attribution survives the rewrite: the wrapper's
-    // tracking RDD subtracts the descendant deltas).
     opTimeNew.ns {
       withResource(BroadcastJoinChainAdapter.projectProbeKeys(state.spineBatch, boundLeftKeys)) {
         spineKeys =>

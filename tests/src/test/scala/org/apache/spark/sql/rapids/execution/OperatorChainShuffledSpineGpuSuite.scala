@@ -253,6 +253,62 @@ class OperatorChainShuffledSpineGpuSuite extends AnyFunSuite {
     }
   }
 
+  test("mid-stack inner link chains with dims on both sides (P2-1, GPU)") {
+    // P2-1: an Inner BHJ BETWEEN left-outer links (the `LO -> IN -> LO` stack) now
+    // rewrites: the Inner becomes the chain's OPENER over the streamed spine, the lower
+    // LO dim chains beneath it and the upper LO dim above. Under the pre-P2-1 rule the
+    // whole stack stayed stock (an Inner was never chainable mid-stack), so the
+    // plan-level assertion pins the rewrite and the row/sum parity pins the semantics
+    // end-to-end on real GPU. Wide selects keep Catalyst pruning from inserting an
+    // interior GpuProject between the chained joins (the existing tests' contract).
+    val fact = "(SELECT CAST(id AS INT) AS fa, (CAST(id AS INT) * 3) % 1000 AS fb, " +
+      "(CAST(id AS INT) * 7) % 1000 AS fc, (CAST(id AS INT) * 11) % 1000 AS fd, " +
+      "(CAST(id AS INT) * 13) % 1000 AS fe, (CAST(id AS INT) * 17) % 1000 AS ff " +
+      "FROM RANGE(500000)) f1 " +
+      "LEFT JOIN (SELECT CAST(id AS INT) AS k1, CAST(id AS INT) % 7 AS v1 " +
+      "FROM RANGE(500000)) d1 ON f1.fa = d1.k1 " +
+      "JOIN (SELECT CAST(id AS INT) AS k2, CAST(id AS INT) % 11 AS v2 " +
+      "FROM RANGE(500000)) d2 ON f1.fb = d2.k2 " +
+      "LEFT JOIN (SELECT CAST(id AS INT) AS k3, CAST(id AS INT) % 13 AS v3 " +
+      "FROM RANGE(500000)) d3 ON f1.fc = d3.k3"
+    val spark = session(enableChain(new SparkConf()))
+    try {
+      // The nested subqueries flatten into ONE scope under `f` — the dim columns are
+      // visible unqualified (qualifying them as `d1.k1` fails analysis).
+      val df = spark.sql(s"SELECT fa, fb, fc, fd, fe, ff, k1, v1, k2, v2, k3, v3 " +
+        s"FROM ($fact) f")
+      val plan = df.queryExecution.executedPlan
+      val wrapper = findWrapper(plan)
+      assert(wrapper.isDefined,
+        s"the mid-stack inner shape must rewrite, got:\n${plan.treeString}")
+      assertResult(3)(wrapper.get.chainLength)
+      // The Inner (d2) filters the spine to fb in [0, 1000) — all N rows (fb is defined
+      // as (3i) % 1000) — so the chain preserves the full spine: N rows, with every dim
+      // value the stock 1:1 truth (v1 = fa % 7 via k1 = fa; v2 = fb % 11 via k2 = fb;
+      // v3 = fc % 13 via k3 = fc).
+      assertResult(N)(df.count())
+      val got = df.agg(sum("fa"), sum("v1"), sum("v2"), sum("v3")).collect().head
+      // v2/v3 sum over the JOINED dim rows: fb/fc = (3i/7i) % 1000 permutes [0,1000) per
+      // block (3 and 7 are invertible mod 1000), and the dim value is the key row's
+      // id % m — the same per-block constant the existing expectedV2Sum derives.
+      def blockSum(m: Int): Long = (N / 1000L) * (0 until 1000).map(g => g % m).sum
+      assertResult((N.toLong * (N - 1) / 2, sumMod(N, 7), blockSum(11), blockSum(13)))(
+        (got.getLong(0), got.getLong(1), got.getLong(2), got.getLong(3)))
+      // Each dim's value comes from the dim row its SPINE KEY matches (d1 keys fa, d2 keys
+      // fb = (3fa)%1000, d3 keys fc = (7fa)%1000) — the dim value is that key row's id % m,
+      // the same joined-dim-value semantics the existing tests pin.
+      val spot = Seq(0, 1, 12345, 499999).map { v =>
+        val r = df.filter(col("fa") === v).collect().head
+        (r.getInt(0), r.getInt(7), r.getInt(9), r.getInt(11))
+      }
+      val want = Seq(0, 1, 12345, 499999).map(v =>
+        (v, v % 7, ((3 * v) % 1000) % 11, ((7 * v) % 1000) % 13))
+      assert(spot == want, s"per-dim 1:1 binding must match the stock truth, got $spot want $want")
+    } finally {
+      spark.stop()
+    }
+  }
+
   /**
    * The v3 SHJ-link shape: the spine join ITSELF is a classic shuffled hash join
    * (`GpuShuffledHashJoinExec`, static BuildRight) opening the chain, with BHJ dim

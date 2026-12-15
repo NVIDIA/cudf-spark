@@ -507,6 +507,25 @@ private[execution] class ChainBuildPartitionBuffer(
 }
 
 /**
+ * The placeholder "built batch" the pipeline iterator's base class closes unconditionally
+ * but never reads: the chain's build batches are task-scoped step resources, so the
+ * base-class slot is dead. Allocates nothing; a read is a pipeline bug and throws loudly.
+ */
+private[execution] object NoopBuiltBatch extends LazySpillableColumnarBatch {
+  override val numRows: Int = 0
+  override val numCols: Int = 0
+  override val deviceMemorySize: Long = 0L
+  override val dataTypes: Array[DataType] = Array.empty
+  override def getBatch: ColumnarBatch =
+    throw new IllegalStateException("the chain's placeholder built batch is never read")
+  override def releaseBatch(): ColumnarBatch = getBatch
+  override def allowSpilling(): Unit = {}
+  override def checkpoint(): Unit = {}
+  override def restore(): Unit = {}
+  override def close(): Unit = {}
+}
+
+/**
  * Driver-side compilation of a verified `ChainShape` into the task factories the wrapper's RDD
  * consumes. One factory per link, compiled through the adapter registry — the genericity seam:
  * new operator kinds plug in here without touching the exec or the pipeline iterator. Source
@@ -517,9 +536,12 @@ private[execution] class ChainBuildPartitionBuffer(
 private[execution] object ChainPipelineCompiler {
 
   /**
-   * Compile `shape`'s links in spine order, or None when any link has no adapter or fails its
-   * adapter's live eligibility (a post-rule drift between rewrite-time and execute-time
-   * validation makes the caller fall back to stock execution).
+   * Compile `shape`'s links in spine order, or None when any link has no adapter (a
+   * post-rule drift between rewrite-time and execute-time validation makes the caller
+   * fall back to stock execution). The eligibility itself was verified by the SAME
+   * `analyze` call that produced this shape, moments earlier on the same immutable tree —
+   * re-running the per-link gates here duplicated that work on the hot path (the gates
+   * are deterministic, so the re-check could never disagree).
    */
   def compile(shape: OperatorChainRule.ChainShape): Option[Seq[TaskChainStepFactory]] = {
     val spineOutput = shape.spine.output
@@ -529,15 +551,10 @@ private[execution] object ChainPipelineCompiler {
     val linkIter = shape.links.iterator
     while (ok && linkIter.hasNext) {
       val link = linkIter.next()
-      val adapter = ChainLinkAdapter.ownerOf(link.node)
-      adapter match {
+      ChainLinkAdapter.ownerOf(link.node) match {
         case Some(a) =>
-          a.checkEligibility(link.node, link.role, "live") match {
-            case Right(_) =>
-              stepFactories += a.compile(link, spineOutput, sourceIndex)
-              sourceIndex += 1
-            case Left(_) => ok = false
-          }
+          stepFactories += a.compile(link, spineOutput, sourceIndex)
+          sourceIndex += 1
         case None => ok = false
       }
     }
@@ -576,11 +593,11 @@ private[execution] class ChainPipelineIterator(
         }
       },
       streamAttributes,
-      // The chain has no single built batch; the build batches are task-scoped step resources.
-      // The placeholder is closed by the base class and never read.
-      LazySpillableColumnarBatch(
-        GpuColumnVector.emptyBatchFromTypes(Array.empty[DataType]),
-        "chain_unused_built"),
+      // The chain has no single built batch; the build batches are task-scoped step
+      // resources. The placeholder exists only because the base class's `close()` unconditionally
+      // closes a built batch — the no-op instance allocates nothing and refuses any read
+      // (a read would mean a pipeline bug: the chain never joins against it).
+      NoopBuiltBatch,
       joinOptions.targetSize,
       joinOptions.sizeEstimateThreshold,
       opTime = opTime,
@@ -668,11 +685,10 @@ private[execution] class ChainPipelineIterator(
       // OOM visibility as the per-batch chain work, so a `GpuRetryOOM` there reaches the
       // enclosing `withRetryNoSplit` retry machinery instead of escaping unhandled through
       // `setupNextGatherer` (outside `createGatherer`'s split catch). A
-      // `GpuSplitAndRetryOOM`/`OutOfMemoryError` is a task-level condition here: splitting
-      // the spine batch cannot shrink a task-scoped build partition, so the attempt-built
-      // steps tear down (the next open re-runs the whole open against the intact
-      // replayable build buffer) while the preopened zip-time step stays live, and the OOM
-      // propagates loud.
+      // `GpuSplitAndRetryOOM`/`OutOfMemoryError` is task-level (splitting the spine batch
+      // cannot shrink a task-scoped build partition): the attempt-built steps tear down and
+      // the OOM propagates loud; the preopened zip-time step stays live (it cannot be
+      // rebuilt — its build batch was consumed at zip time — and stays owned by `close()`).
       case oom @ (_: OutOfMemoryError | _: GpuOOM) =>
         closeChainState()
         // The attempt-built steps tear down (the next open re-runs the whole open against
@@ -762,7 +778,8 @@ private[execution] class ChainPipelineIterator(
           if (shortCircuited) {
             closeChainState()
             None
-          } else if (!hasFactJoin && state.nativeChain.size() == cb.numRows) {
+          } else if (!hasFactJoin && !steps.exists(_.isReshaping) &&
+              state.nativeChain.size() == cb.numRows) {
             // THE ZERO-COPY SPINE PASSTHROUGH (the stock JoinGathererSameTable's mechanism):
             // a pure left-outer chain whose every link matched 1:0-or-1 keeps the fact axis
             // IDENTITY over exactly the spine rows (the native 1:0-or-1 fast path keeps

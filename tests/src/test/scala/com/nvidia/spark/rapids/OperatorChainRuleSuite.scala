@@ -600,6 +600,83 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     assert(shape.spine eq sym, "the sized spine's output is the streamed input")
   }
 
+  test("mid-stack inner broadcast join chains between its lower and upper dims") {
+    // P2-1: an Inner BHJ BETWEEN left-outer links is now admitted as a chain LINK (the
+    // native `advance_join_chain` reindexes every accumulated axis for a reshaping link,
+    // so the dims above probe through the composed maps exactly as they do above a
+    // bottom opener). The tree here is `IN - LO - IN - LO`: the lower fact join stays the
+    // opener (the chain head), the mid-stack Inner rides as the second reshaping link —
+    // both compile to JOIN_INNER and both reindex. Only FactStream probing is expressible
+    // over the native seam, so the shape analysis gate still rules.
+    val parts = new ChainParts(2)
+    val inner = new GpuBroadcastHashJoinExec(
+      Seq(parts.dimJoins.head.output.head), Seq(parts.factBuild.output.head), Inner,
+      GpuBuildRight, None, parts.dimJoins.head, parts.factBuild, false)
+    val top = new GpuBroadcastHashJoinExec(
+      Seq(parts.factStream.output.head), Seq(parts.dimBuilds(1).output.head), LeftOuter,
+      GpuBuildRight, None, inner, parts.dimBuilds(1), false)
+    val result = OperatorChainRule.analyze(top)
+    assert(result.isRight, s"a mid-stack inner link must chain, got ${result.left}")
+    val shape = result.right.get
+    withClue("IN opener + IN link + LO dim") { assertResult(3)(shape.links.length) }
+    assert(shape.links(1).node eq inner, "the mid-stack Inner rides as a chain link")
+    assert(shape.spine eq parts.factStream, "the streamed input is the opener's left child")
+    assert(shape.links.head.reshape == ReshapeSemantics.Reshaping,
+      "the bottom fact join stays the chain's opener")
+  }
+
+  test("mid-stack inner with a build-probing dim above stays stock (v2 semantics)") {
+    // A dim ABOVE the mid-stack Inner probing the Inner's BUILD side needs a FactBuild
+    // probe the native seam cannot express — and the v2 opener-slot fallback refuses it
+    // the same way (the opener-slot shape has the Inner's own LEFT output as the spine,
+    // where the build column does not exist). The whole stack stays stock.
+    val spine = StubPlan("FactScan", Seq(attr("fa"), attr("fb")))
+    val dimBuild1 = exchangeStub(Seq(attr("dk1"), attr("dv1")))
+    val dimBuild2 = exchangeStub(Seq(attr("dk2"), attr("dv2")))
+    val loDim = new GpuBroadcastHashJoinExec(
+      Seq(spine.output.head), Seq(dimBuild1.output.head), LeftOuter,
+      GpuBuildRight, None, spine, dimBuild1, false)
+    val inner = new GpuBroadcastHashJoinExec(
+      Seq(loDim.output.head), Seq(dimBuild2.output.head), Inner,
+      GpuBuildRight, None, loDim, dimBuild2, false)
+    // The dim above the Inner probes dv2 — a column of the Inner's BUILD side.
+    val dimBuild3 = exchangeStub(Seq(attr("dk3"), attr("dv3")))
+    val top = new GpuBroadcastHashJoinExec(
+      Seq(dimBuild2.output.tail.head), Seq(dimBuild3.output.head), LeftOuter,
+      GpuBuildRight, None, inner, dimBuild3, false)
+    assert(OperatorChainRule.analyze(top).isLeft,
+      "a build-probing dim above a mid-stack Inner must keep the whole stack stock")
+  }
+
+  test("mid-stack inner over a build-probing dim keeps v2's outright refusal") {
+    // The v2 semantics the mid-stack admission must NOT break: a dim BELOW the Inner
+    // (d0 probes d1's build column) makes the below-subchain unchainable — under v2 the
+    // Inner was the bottom-inner opener slot and analyzeShape refused the FactStream
+    // gate with `SpanningKeys` (a BROADCAST opener keeps the refusal loud; only
+    // non-broadcast openers fall back). The mid-stack admission must refuse the same way.
+    val spine = StubPlan("FactScan", Seq(attr("fa"), attr("fb"), attr("fc")))
+    val d1Build = exchangeStub(Seq(attr("dk1"), attr("dv1")))
+    val d1 = new GpuBroadcastHashJoinExec(
+      Seq(spine.output.head), Seq(d1Build.output.head), LeftOuter,
+      GpuBuildRight, None, spine, d1Build, false)
+    // d0 probes d1's BUILD column dv1 — a DimIndex source below the Inner.
+    val d0Build = exchangeStub(Seq(attr("dk0"), attr("dv0")))
+    val d0 = new GpuBroadcastHashJoinExec(
+      Seq(d1Build.output.tail.head), Seq(d0Build.output.head), LeftOuter,
+      GpuBuildRight, None, d1, d0Build, false)
+    val d2Build = exchangeStub(Seq(attr("dk2"), attr("dv2")))
+    val d2 = new GpuBroadcastHashJoinExec(
+      Seq(spine.output(1)), Seq(d2Build.output.head), Inner,
+      GpuBuildRight, None, d0, d2Build, false)
+    val d3Build = exchangeStub(Seq(attr("dk3"), attr("dv3")))
+    val d3 = new GpuBroadcastHashJoinExec(
+      Seq(spine.output(2)), Seq(d3Build.output.head), LeftOuter,
+      GpuBuildRight, None, d2, d3Build, false)
+    val result = OperatorChainRule.analyze(d3)
+    assert(result.isLeft, s"an unchainable subchain below a broadcast Inner opener must " +
+      s"keep the refusal, got ${result.right.map(_.links.map(_.node.nodeName))}")
+  }
+
   test("shuffled hash join with left-side build falls back to a stock spine bottom") {
     // An INNER BuildLeft SHJ cannot be the opener (the probe hashes the spine side), but
     // it is still a valid spine bottom: it stays stock and its output streams the pure

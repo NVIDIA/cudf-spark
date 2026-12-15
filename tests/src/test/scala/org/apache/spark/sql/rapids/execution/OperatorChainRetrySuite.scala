@@ -23,8 +23,9 @@ import com.nvidia.spark.rapids.{CoalesceReadOption, GpuBindReferences, GpuBuildR
   GpuColumnVector, GpuMetric, GpuShuffledHashJoinExec, NoopMetric, RapidsConf,
   RmmSparkRetrySuiteBase, SerializedTableColumn}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.chain.{GuardedTaskStep, OperatorChainRule, ReshapeSemantics,
-  SizedShuffledStepFactory, TaskChainStep, TaskChainStepFactory}
+import com.nvidia.spark.rapids.chain.{BroadcastJoinChainAdapter, GuardedTaskStep,
+  OperatorChainRule, ReshapeSemantics, SizedShuffledStepFactory, TaskChainStep,
+  TaskChainStepFactory}
 import com.nvidia.spark.rapids.jni.{GpuRetryOOM, RmmSpark}
 import org.apache.commons.lang3.SerializationUtils
 
@@ -774,6 +775,56 @@ class OperatorChainRetrySuite extends RmmSparkRetrySuiteBase {
     val retries = RmmSpark.getAndResetNumRetryThrow(taskId)
     assert(retries >= 1, s"the injected GpuRetryOOM must land inside the sized build's " +
       s"retry block, got $retries retry throws")
+  }
+
+  test("broadcast step openTask caches the build stats per broadcast payload (P2-3)") {
+    spark = SparkSession.builder()
+        .master("local[1]")
+        .appName(this.getClass.getSimpleName)
+        .getOrCreate()
+    // The same broadcast payload + key binding must yield the same magnification WITHOUT
+    // re-running `JoinBuildSideStats.fromTable`'s distinct-count GPU kernel per task: the
+    // P2-3 cache records the stats on the first open and serves every later open of the
+    // same payload. The cache content is asserted directly (the fromTable work is a GPU
+    // reduction + sync no counter can observe here).
+    val top = buildChainTree()
+    val shape = OperatorChainRule.analyze(top) match {
+      case Right(s) => s
+      case Left(r) => fail(s"expected an eligible pure left-outer chain, got ${r.reason}")
+    }
+    val factories = ChainPipelineCompiler.compile(shape).getOrElse(
+      fail("the chain shape must compile through the adapters"))
+    val spineBatch = withResource(new Table.TestBuilder()
+        .column(1.asInstanceOf[java.lang.Integer], 2)
+        .column(10.asInstanceOf[java.lang.Integer], 20)
+        .column(100.asInstanceOf[java.lang.Integer], 200)
+        .build()) { t =>
+      GpuColumnVector.from(t, Array[org.apache.spark.sql.types.DataType](IntegerType,
+        IntegerType, IntegerType))
+    }
+    // Two SEPARATE step factories over the SAME compiled link share the broadcast
+    // payload; each openTask would run distinctCount without the cache.
+    val factory0 = factories(0)
+    val step0 = factory0.openTask(NoopMetric, Iterator.empty)
+    val step1 = factory0.openTask(NoopMetric, Iterator.empty)
+    step0.close()
+    step1.close()
+    val cacheKeyCount = BroadcastJoinChainAdapter.statsCacheSize
+    assert(cacheKeyCount >= 1, s"the first open must record the build stats in the " +
+      s"cache, got $cacheKeyCount cached entries")
+    // A second open (a new task's step, the same payload) must NOT grow the cache: the
+    // stats ride the first entry.
+    val step2 = factory0.openTask(NoopMetric, Iterator.empty)
+    step2.close()
+    withClue("a later open of the same payload must reuse the cached stats") {
+      assertResult(cacheKeyCount)(BroadcastJoinChainAdapter.statsCacheSize)
+    }
+    // Spot parity: the cached magnification equals the fromTable truth for this payload
+    // (3 distinct keys of 3 rows => magnification 1.0).
+    assert(step0.magnification == 1.0, s"expected a 1:1 dim magnification, " +
+      s"got ${step0.magnification}")
+    // The spine batch closes with the iterator-less usage here.
+    spineBatch.close()
   }
 
   test("host build buffer replays the partition on every open (H2b seam)") {

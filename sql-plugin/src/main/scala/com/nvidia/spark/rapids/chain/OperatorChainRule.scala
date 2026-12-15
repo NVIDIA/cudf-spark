@@ -16,8 +16,6 @@
 
 package com.nvidia.spark.rapids.chain
 
-import scala.annotation.tailrec
-
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.ExprId
 import org.apache.spark.sql.catalyst.plans.{InnerLike, JoinType, LeftOuter}
@@ -198,7 +196,9 @@ object OperatorChainRule extends Logging {
         analyzeShape(None, lower, seen)
       }
 
-    @tailrec
+    // The walk is NOT tail-recursive anymore: a mid-stack Inner's refused-shape fallback
+    // re-walks the subtree BELOW it (`walk(j.left, seen)`), a call the JVM stack bounds
+    // exactly like any other recursion (a query tree is shallow vs. the stack).
     def walk(lower: SparkPlan, seen: List[LinkPlan])
         : Either[Refusal, ChainShape] = lower match {
       case j: GpuJoinExec if j.joinType == LeftOuter =>
@@ -223,6 +223,39 @@ object OperatorChainRule extends Logging {
                 }
               case Left(_) => spineBottom(j, seen)
             }
+          case Left(refusal) => Left(refusal)
+        }
+      case j: GpuJoinExec if j.joinType.isInstanceOf[InnerLike] =>
+        // A MID-STACK Inner (dims were collected BELOW it): P2-1. The native
+        // `advance_join_chain` reindexes every accumulated axis for a reshaping link, so
+        // the Inner becomes a chain LINK and the walk continues below it — the dims
+        // beneath it re-append in spine order ahead of it in `links`, and the dims ABOVE
+        // probe through the composed maps exactly as they do above a bottom opener. The
+        // whole chain still probes the FACT axis only (`analyzeShape`'s FactStream gate
+        // runs over ALL links at the end), so a dim anywhere in the chain whose probe
+        // keys reference a build side keeps the stock fallback: the Inner stays stock as
+        // the spine bottom of the stack above it (the v2 semantics), never a refusal.
+        joinEligibility(j, LinkRole.Opener, "inner fact join") match {
+          case Right(link) =>
+            walk(j.left, link :: seen) match {
+              case Right(shape) => Right(shape)
+              // v2 restore, same rule as the bottom opener's: a NON-broadcast opener the
+              // adapter ELIGIBLY accepted that then fails the shape analysis (a dim
+              // probing a build side — SpanningKeys) does NOT kill the chain — the dims
+              // below it chain over its OUTPUT as a pure left-outer stack (the dims-above
+              // seen list is dropped; their keys must re-resolve against the opener's
+              // output stream). A BROADCAST opener keeps v2's outright refusal (an
+              // ineligible shape above a BHJ opener was never chainable).
+              case Left(_: Refusal.SpanningKeys)
+                  if !ChainLinkAdapter.ownerOf(j).contains(BroadcastJoinChainAdapter) =>
+                spineBottom(j, seen.takeWhile(_ ne link))
+              case Left(refusal) => Left(refusal)
+            }
+          // An ineligible non-broadcast join (BuildLeft SHJ, condition, null filter, …)
+          // stays stock as the spine bottom of the dims above; an ineligible BHJ keeps
+          // v2's outright refusal.
+          case Left(_) if !ChainLinkAdapter.ownerOf(j).contains(BroadcastJoinChainAdapter) =>
+            spineBottom(j, seen)
           case Left(refusal) => Left(refusal)
         }
       case j: GpuJoinExec =>

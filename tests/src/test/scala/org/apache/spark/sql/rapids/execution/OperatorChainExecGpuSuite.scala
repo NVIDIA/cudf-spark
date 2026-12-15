@@ -36,7 +36,7 @@ import com.nvidia.spark.rapids.GpuMetric
  *
  * - `GpuChainMaterializeExec.internalDoExecuteColumnar` → `ChainPipelineCompiler.compile`
  *   → `BroadcastJoinChainAdapter.compile` → `BroadcastJoinStepFactory.openTask` →
- *   `BroadcastJoinChainStep.applyBatch` → `OperatorChainOps` (every seam executes).
+ *   `HashJoinChainStep.applyBatch` → `OperatorChainOps` (every seam executes).
  * - Pure left-outer chains (hasFactJoin = false, identity fact axis — Edit List #7b).
  * - 0-row spine batches (BLK-3's short-circuit under both chain shapes).
  * - `GpuRetryOOM` recovery with spine + build batches in the restore set (BLK-4 / T6).
