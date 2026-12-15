@@ -132,7 +132,9 @@ class HybridScanDeviceReadSuite extends SparkQueryCompareTestSuite {
     val filters = new HybridScanFilters(readSchema, true, Array(filter))
     val context = HybridScanContext(readSchema, filters, 1.0,
       RapidsConf.PARQUET_HYBRID_SCAN_MAX_H2D_PACK_SIZE.defaultValue,
-      RapidsConf.PARQUET_HYBRID_SCAN_MIN_H2D_PACK_SIZE.defaultValue, newMetrics(), gdsMode)
+      RapidsConf.PARQUET_HYBRID_SCAN_MIN_H2D_PACK_SIZE.defaultValue, newMetrics(), gdsMode,
+      RapidsConf.MAX_READER_BATCH_SIZE_ROWS.defaultValue,
+      RapidsConf.MAX_READER_BATCH_SIZE_BYTES.defaultValue, skipReadEstimate = false)
     val split = HybridScanSplit(source, 0, new File(path.toUri.getPath).length())
     val reader = closeOnExcept(source) { _ =>
       closeOnExcept(thriftFooter(path)) { footer =>

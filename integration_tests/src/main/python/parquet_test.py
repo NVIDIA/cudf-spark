@@ -278,21 +278,54 @@ def _scan_output_batches(plan):
     raise AssertionError('no scan with numOutputBatches in plan')
 
 
-def test_parquet_read_estimate_limits_output_batches(spark_tmp_path):
-    data_path = spark_tmp_path + '/PARQUET_DATA'
+_batching_reader_confs = [pytest.param({}, id='default'),
+    pytest.param(hybrid_parquet_file_reader_conf, id='hybrid'),
+    pytest.param(copy_and_update(hybrid_parquet_file_reader_conf,
+        {'spark.rapids.sql.format.parquet.reader.type': 'MULTITHREADED'}),
+        id='hybrid_multithreaded')]
+
+
+def _write_many_row_groups(data_path):
     # Small row groups so one file holds many blocks for the reader to coalesce.
     with_cpu_session(
         lambda spark: gen_df(spark, [('a', long_gen)], length=8192).coalesce(1).write
             .option('parquet.block.size', 4096).parquet(data_path),
         conf=rebase_write_corrected_conf)
 
+
+@pytest.mark.parametrize('reader_confs', _batching_reader_confs)
+def test_parquet_read_batch_size_rows_limits_output_batches(spark_tmp_path, reader_confs):
+    data_path = spark_tmp_path + '/PARQUET_DATA'
+    _write_many_row_groups(data_path)
+
+    def batches_for(rows):
+        captured = {}
+        assert_cpu_and_gpu_are_equal_collect_with_capture(
+            lambda spark: spark.read.parquet(data_path),
+            conf=copy_and_update(reader_confs, {
+                'spark.sql.adaptive.enabled': 'false',
+                'spark.rapids.sql.metrics.level': 'DEBUG',
+                'spark.rapids.sql.reader.batchSizeRows': rows}),
+            gpu_plan_assertion=lambda cpu_plan, gpu_plan: captured.update(
+                {'batches': _scan_output_batches(gpu_plan)}))
+        return captured['batches']
+
+    # A 1-row limit makes every row group its own batch.
+    assert batches_for(1) > batches_for(2147483647)
+
+
+@pytest.mark.parametrize('reader_confs', _batching_reader_confs)
+def test_parquet_read_estimate_limits_output_batches(spark_tmp_path, reader_confs):
+    data_path = spark_tmp_path + '/PARQUET_DATA'
+    _write_many_row_groups(data_path)
+
     def batches_for(chunked, use_estimate):
         """Batches the scan produced. use_estimate of None leaves the config unset."""
-        conf = {
+        conf = copy_and_update(reader_confs, {
             'spark.sql.adaptive.enabled': 'false',
             'spark.rapids.sql.metrics.level': 'DEBUG',
             'spark.rapids.sql.reader.chunked': chunked,
-            'spark.rapids.sql.reader.batchSizeBytes': 4096}
+            'spark.rapids.sql.reader.batchSizeBytes': 4096})
         if use_estimate is not None:
             conf['spark.rapids.sql.reader.useReadEstimateFromSchema'] = use_estimate
         captured = {}
@@ -307,7 +340,9 @@ def test_parquet_read_estimate_limits_output_batches(spark_tmp_path):
     assert batches_for('false', 'true') > batches_for('false', 'false')
     # Unset uses the estimate, with or without a chunked reader.
     assert batches_for('false', None) == batches_for('false', 'true')
-    assert batches_for('true', None) == batches_for('true', 'true')
+    # The hybrid reader does not take a chunked read.
+    if not reader_confs.get('spark.rapids.sql.format.parquet.hybridScan.enabled'):
+        assert batches_for('true', None) == batches_for('true', 'true')
 
 
 """

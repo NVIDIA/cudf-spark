@@ -686,6 +686,35 @@ def test_hybrid_scan_multithreaded_early_limit_closes_cleanly(spark_tmp_path):
     assert len(rows) == 5
 
 
+# A 1-byte reader batch limit makes every row group its own batch, so each file splits into several.
+_batch_per_row_group_conf = {'spark.rapids.sql.reader.batchSizeBytes': '1'}
+
+
+@pytest.mark.parametrize('where', ['filter_int = 7', "filter_str = 'key_500'"],
+                         ids=['dict_keeps_all', 'dict_keeps_none'])
+def test_hybrid_scan_multithreaded_batches_within_file(spark_tmp_path, where):
+    """The task thread prunes with dictionaries before splitting a file into batches, and drains
+    one file's batches while the next file waits."""
+    data_path = spark_tmp_path + '/HYBRID_SCAN_DATA'
+    with_cpu_session(lambda spark: write_test_data(spark, data_path, files=4))
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.read.parquet(data_path).filter(where),
+        conf=hybrid_mt_conf(**_one_task_conf, **_batch_per_row_group_conf))
+
+
+@allow_non_gpu('CollectLimitExec')
+@pytest.mark.parametrize('reader_confs', hybrid_reader_confs)
+def test_hybrid_scan_early_limit_within_file(spark_tmp_path, reader_confs):
+    """A limit stops the task while a file still has batches to decode, so the reader closes with
+    them pending. Which rows come back is not fixed, so only the count is checked."""
+    data_path = spark_tmp_path + '/HYBRID_SCAN_DATA'
+    with_cpu_session(lambda spark: write_test_data(spark, data_path, files=2))
+    rows = with_gpu_session(
+        lambda spark: spark.read.parquet(data_path).filter('sorted_int >= 0').limit(5).collect(),
+        conf=copy_and_update(reader_confs, _one_task_conf, _batch_per_row_group_conf))
+    assert len(rows) == 5
+
+
 _supported_type_gens = [
     ('filter_col', IntegerGen(nullable=False)),
     ('bool_col', boolean_gen),
