@@ -35,6 +35,7 @@ import org.apache.iceberg.spark.SparkReadConf;
 import org.apache.iceberg.spark.SparkReadOptions;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.TableScanUtil;
+import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.read.Batch;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.Scan;
@@ -173,6 +174,18 @@ public final class GpuSparkScanAccess {
     } catch (NoSuchMethodException e) {
       return null;
     }
+  }
+
+  /** Use the scan's session even on planning threads without an active session. */
+  public static SparkSession sparkSession(Scan scan) {
+    return readField(readConf(scan), SparkSession.class, "spark");
+  }
+
+  /** Match SparkScan's adaptive sizing guard, including runtimes without that feature. */
+  public static boolean usesAdaptiveSplitSize(Scan scan) {
+    SparkReadConf conf = readConf(scan);
+    return ADJUST_SPLIT_SIZE != null && conf.splitSizeOption() == null
+        && Boolean.TRUE.equals(invokeMethod(conf, Boolean.class, "adaptiveSplitSizeEnabled"));
   }
 
   /** The split size Iceberg groups this scan by, after its adaptive adjustment if it has one. */

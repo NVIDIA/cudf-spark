@@ -19,10 +19,13 @@ package org.apache.iceberg.spark.source
 import java.util.Objects
 import java.util.concurrent.atomic.AtomicBoolean
 
+import scala.collection.JavaConverters._
+import scala.collection.mutable
 import scala.util.control.NonFatal
 
+import com.nvidia.spark.rapids.iceberg.ShimUtils
 import com.nvidia.spark.rapids.perf.ScanSplitHeuristic
-import org.apache.iceberg.SchemaParser
+import org.apache.iceberg.{ScanTask, SchemaParser}
 
 import org.apache.spark.SparkContext
 import org.apache.spark.internal.Logging
@@ -53,22 +56,28 @@ class GpuSparkBatch(
     val hadoopConf = sparkContext.broadcast(
       new SerializableConfiguration(sparkContext.hadoopConfiguration))
 
-    // The same key and size are used to decide and to record; no key, nothing recorded. Delete
-    // files are checked at each planning, since runtime filtering can drop tasks that have them.
-    val key = parentScan.historyKey()
-      .filter(_ => GpuSparkBatch.withoutDeletes(parentScan.cpuScan))
-    lazy val listedBytes =
-      GpuSparkScanAccess.dataBytes(GpuSparkScanAccess.tasks(parentScan.cpuScan))
-    val cpuPartitions = key.flatMap { k =>
-      GpuSparkBatch.regroup(parentScan.cpuScan, cpuBatch, listedBytes, (listed, icebergSplit) =>
-        // Planning can run without an active session.
-        SparkSession.getActiveSession.orElse(SparkSession.getDefaultSession)
-          .fold(icebergSplit) { spark =>
-            // Like an explicit split size, a learned split is not held to Iceberg's adaptive
-            // parallelism; it keeps the parallelism Spark keeps for file scans.
-            ScanSplitHeuristic.learnedFileSplit(Some(k), spark, listed, icebergSplit)
-          })
-    }.getOrElse(cpuBatch.planInputPartitions())
+    // Runtime filters may change both the selected files and their associated deletes.
+    val scan = parentScan.cpuScan
+    val canRegroup = parentScan.sizable && GpuSparkBatch.withoutDeletes(scan)
+    val key = if (canRegroup) parentScan.historyKey() else None
+    lazy val tasks = GpuSparkScanAccess.tasks(scan)
+    lazy val listedBytes = GpuSparkScanAccess.dataBytes(tasks)
+    val regrouped = if (canRegroup) {
+      GpuSparkBatch.regroup(scan, cpuBatch, icebergSplit => {
+        val spark = GpuSparkScanAccess.sparkSession(scan)
+        // A learned split takes precedence. Keep the history key and size bucket based on
+        // actual data bytes, without the synthetic cost of opening each file.
+        val defaultSplit = if (GpuSparkScanAccess.usesAdaptiveSplitSize(scan)) {
+          GpuSparkBatch.fileSplitBytes(spark, tasks.asScala, icebergSplit)
+        } else {
+          icebergSplit
+        }
+        ScanSplitHeuristic.learnedFileSplit(key, spark, listedBytes, defaultSplit)
+      })
+    } else {
+      None
+    }
+    val cpuPartitions = regrouped.getOrElse(cpuBatch.planInputPartitions())
     val partitions: Array[InputPartition] = cpuPartitions.map { partition =>
       new GpuSparkInputPartition(partition,
         parentScan.rapidsConf,
@@ -97,6 +106,28 @@ object GpuSparkBatch extends Logging {
   private val warnedNotRegrouped = new AtomicBoolean(false)
 
   /**
+   * Spark FilePartition.maxSplitBytes for the files left after Iceberg pruning. Count each
+   * file once even if several tasks refer to it. Leave empty and non-file scans unchanged.
+   */
+  private[source] def fileSplitBytes(spark: SparkSession, tasks: Iterable[ScanTask],
+      icebergSplit: Long): Long = {
+    val conf = spark.sessionState.conf
+    val openCost = conf.filesOpenCostInBytes
+    if (tasks.isEmpty || !tasks.forall(_.isFileScanTask)) {
+      icebergSplit
+    } else {
+      val seen = mutable.HashSet.empty[String]
+      val total = tasks.iterator.map(_.asFileScanTask().file())
+        .filter(file => seen.add(ShimUtils.locationOf(file)))
+        .map(_.fileSizeInBytes() + openCost).sum
+      val target = math.min(conf.filesMaxPartitionBytes,
+        math.max(openCost, total / ScanSplitHeuristic.minPartitionNum(spark)))
+      // Iceberg requires a positive target even when Spark's open cost is zero.
+      if (target > 0) target else icebergSplit
+    }
+  }
+
+  /**
    * Whether the scan's tasks have no delete files (merge-on-read, deletion vectors). History
    * neither sizes nor records a scan with delete files: their bytes and columns are not the data
    * files' ratio, and the GPU reader disables coalescing for them.
@@ -106,26 +137,25 @@ object GpuSparkBatch extends Logging {
       !GpuSparkScanAccess.hasDeletes(GpuSparkScanAccess.tasks(cpuScan))
     } catch {
       case NonFatal(e) =>
-        logDebug(s"Iceberg scan not sized by history: $e")
+        logDebug(s"Iceberg scan not regrouped: $e")
         false
     }
 
   /**
    * The tasks of a sizable scan without delete files (see `GpuSparkScan.sizable` and
-   * `withoutDeletes`) regrouped by `decide(listedBytes, icebergSplit)`, or None to keep Iceberg's
-   * groups: for a `split-size` read option, which is still recorded.
+   * `withoutDeletes`) regrouped by `decide(icebergSplit)`. Keep the original groups on an
+   * explicit read option, an unchanged target or a planning failure.
    */
   def regroup(
       cpuScan: Scan,
       cpuBatch: Batch,
-      listedBytes: => Long,
-      decide: (Long, Long) => Long): Option[Array[InputPartition]] = {
+      decide: Long => Long): Option[Array[InputPartition]] = {
     try {
       if (GpuSparkScanAccess.hasExplicitSplitSize(cpuScan)) {
         None
       } else {
         val icebergSplit = GpuSparkScanAccess.splitSize(cpuScan)
-        val split = decide(listedBytes, icebergSplit)
+        val split = decide(icebergSplit)
         if (split == icebergSplit) {
           None
         } else {

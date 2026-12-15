@@ -90,6 +90,20 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
     eventually(timeout(10.seconds), interval(100.millis))(assert(recorded(sql) == 2))
   }
 
+  test("an adaptive GPU scan without a history match uses Spark's cap and preserves rows") {
+    val sql = "SELECT id, p FROM local.db.t WHERE p = 2"
+    val conf = "spark.sql.files.maxPartitionBytes"
+    val previous = spark.conf.getOption(conf)
+    spark.conf.set(conf, "32768")
+    try {
+      assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))
+      assert(partitions(sql) > onCpu(partitions(sql)))
+      assert(rows(sql) == onCpu(rows(sql)))
+    } finally {
+      previous.fold(spark.conf.unset(conf))(value => spark.conf.set(conf, value))
+    }
+  }
+
   test("a regrouped GPU Iceberg scan returns the same rows as the CPU") {
     val sql = "SELECT id, p, pad FROM local.db.t WHERE p < 3"
     assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))

@@ -62,7 +62,7 @@ the history metrics API (`MetricStores.current()`) only; the driver plugin's
   neighbouring size). The first that finds a reading gives the ratio, which sets
   `split = targetBatchBytes / ratio`, clamped to `[minBytes, min(maxBytes, listedBytes / minPartitionNum)]`
   (defaults 64 MiB and 4 GiB). If `listedBytes / minPartitionNum` is below `minBytes`, the scan
-  keeps Spark's split (an Iceberg scan, Iceberg's).
+  keeps its static split, including the adaptive target for eligible Iceberg scans.
 - **minPartitionNum**: resolved as Spark does for file scans: `spark.sql.files.minPartitionNum`,
   else `spark.sql.leafNodeDefaultParallelism`, else the SparkContext's default parallelism (the
   cores registered when the query plans, if nothing is configured), for Iceberg scans too. Like
@@ -83,8 +83,13 @@ is recorded. A plan that is executed again is recorded again before Spark 4.0; f
 an executed plan's RDD, so running the same Dataset again records it once. An Iceberg scan
 registers its newest planning, since runtime filtering re-plans it. Iceberg's own groups are kept, and nothing is recorded, for scans other
 than batch query scans (copy-on-write rewrites, changelog and staged scans), metadata tables,
-partition-key grouping, and scans with delete files (merge-on-read, deletion vectors). A
+partition-key grouping, input file expressions, and scans with delete files (merge-on-read,
+deletion vectors). A
 `split-size` read option also keeps Iceberg's groups, but the scan is still recorded.
+
+Without a usable history entry, eligible GPU Iceberg reads with adaptive sizing enabled use
+Spark's file scan parallelism and open cost as described in the
+[Iceberg scan options](../../../../../../../../../docs/additional-functionality/iceberg-per-table-scan-options.md).
 
 Only a `split-size` option on the read itself keeps Iceberg's split. History replaces the split
 that comes from the session conf `spark.sql.iceberg.read.split-size` (Iceberg 1.12+), the table

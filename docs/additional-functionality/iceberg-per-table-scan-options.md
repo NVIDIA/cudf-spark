@@ -133,6 +133,23 @@ Tables for which no `spark.cudf.iceberg.<…>.*` conf is set at any scope and
 no matching `TBLPROPERTIES` is configured behave exactly as if the cuDF plugin
 catalog wrapper were not in use.
 
+## Adaptive GPU split sizing
+
+For ungrouped Iceberg batch scans with adaptive sizing enabled, the GPU reader
+uses Spark's file scan target when there is no learned split. It adds
+`spark.sql.files.openCostInBytes` to each distinct selected file's size and
+divides the total by `spark.sql.files.minPartitionNum` (defaulting to Spark's
+leaf node parallelism). The open cost is the lower bound and
+`spark.sql.files.maxPartitionBytes` is the upper bound. The result can exceed
+the table's `read.split.target-size`. Changing `spark.sql.shuffle.partitions`
+alone leaves this target unchanged.
+
+An explicit `split-size` read option, including one set by the catalog wrapper,
+takes precedence. Scans with delete files, partition grouping or input file
+expressions keep Iceberg's partitions. To disable adaptive sizing for a table,
+set `read.split.adaptive-size.enabled=false`. Learned splits, when enabled,
+still take precedence over the adaptive calculation.
+
 ## Caveats
 
 - Suffixes other than the three listed above are rejected with an

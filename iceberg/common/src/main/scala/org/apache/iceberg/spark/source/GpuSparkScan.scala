@@ -76,8 +76,9 @@ abstract class GpuSparkScan(val cpuScan: Scan,
     new GpuSparkBatch(GpuSparkScanAccess.toBatch(cpuScan), this)
   }
 
-  /** Whether history may size this scan (see `GpuSparkScan.sizable`); fixed for the scan. */
-  @transient private lazy val sizable: Boolean = GpuSparkScan.sizable(cpuScan)
+  /** Preserve the original file boundaries for input file expressions. */
+  @transient private[source] lazy val sizable: Boolean =
+    !queryUsesInputFile && GpuSparkScan.sizable(cpuScan)
 
   /**
    * History key at this planning (runtime filters can change it); None when history is off or
@@ -155,7 +156,7 @@ object GpuSparkScan extends Logging {
   }
 
   /**
-   * Whether history may size and record this scan: a batch query scan (not copy-on-write,
+   * Whether the plugin may size this scan: a batch query scan (not copy-on-write,
    * changelog or staged) not grouped by partition key. Delete files are checked at each planning
    * (see `GpuSparkBatch.withoutDeletes`). Metadata tables are not planned on the GPU.
    */

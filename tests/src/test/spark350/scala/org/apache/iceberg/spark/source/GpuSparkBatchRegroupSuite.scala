@@ -29,6 +29,8 @@ import org.apache.iceberg.ContentFile
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.connector.expressions.Expressions
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{InputPartition, Scan}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
@@ -57,7 +59,8 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     GpuSparkScanAccess.dataBytes(GpuSparkScanAccess.tasks(scan))
 
   private def regroup(scan: Scan, decide: (Long, Long) => Long) =
-    GpuSparkBatch.regroup(scan, GpuSparkScanAccess.toBatch(scan), listedOf(scan), decide)
+    GpuSparkBatch.regroup(scan, GpuSparkScanAccess.toBatch(scan),
+      split => decide(listedOf(scan), split))
 
   private def groupsOf(parts: Array[InputPartition]) =
     parts.toSeq.map(p => GpuSparkScanAccess.taskGroup(p))
@@ -96,6 +99,70 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
       if (name == "locality") {
         assert(parts.exists(_.preferredLocations().nonEmpty), "fixture has no locations")
         assert(regrouped.forall(_.preferredLocations().nonEmpty), name)
+      }
+    }
+  }
+
+  private def gpuScan(scan: Scan) =
+    new GpuSparkBatchQueryScan(scan, new RapidsConf(Map.empty[String, String]), false)
+
+  private def gpuPartitions(scan: GpuSparkBatchQueryScan): Array[InputPartition] =
+    scan.toBatch.planInputPartitions().map(_.asInstanceOf[GpuSparkInputPartition].cpuPartition)
+
+  test("adaptive sizing counts distinct selected files and uses Spark scan parallelism") {
+    withSqlConf("spark.sql.files.openCostInBytes" -> "4096",
+        "spark.sql.files.minPartitionNum" -> "7", "spark.sql.shuffle.partitions" -> "321") {
+      val scan = scanOf(spark.table("local.db.t"))
+      val gpu = gpuScan(scan)
+      def checkTarget(): Long = {
+        val tasks = GpuSparkScanAccess.tasks(scan).asScala.toSeq
+        val expected = (listedOf(scan) + tasks.size * 4096L) / 7
+        val original = GpuSparkScanAccess.splitSize(scan)
+        assert(GpuSparkBatch.fileSplitBytes(spark, tasks ++ tasks, original) == expected)
+        val atTarget = GpuSparkScanAccess.planInputPartitions(scan,
+          GpuSparkScanAccess.toBatch(scan), expected)
+        val actual = gpuPartitions(gpu)
+        assert(groupsOf(actual).map(_.sizeBytes()) == groupsOf(atTarget).map(_.sizeBytes()))
+        assert(coverage(cpuTasks(actual)) == coverage(cpuTasks(partitionsOf(scan))))
+        expected
+      }
+      val before = checkTarget()
+      gpu.filter(Array(new Predicate("IN", Array(Expressions.column("p"), Expressions.literal(1)))))
+      assert(checkTarget() < before)
+    }
+  }
+
+  test("the adaptive target respects Spark's open cost floor and maximum partition size") {
+    val tasks = GpuSparkScanAccess.tasks(scanOf(spark.table("local.db.t"))).asScala
+    withSqlConf("spark.sql.files.openCostInBytes" -> "4096",
+        "spark.sql.files.maxPartitionBytes" -> "65536") {
+      withSqlConf("spark.sql.files.minPartitionNum" -> "100000") {
+        assert(GpuSparkBatch.fileSplitBytes(spark, tasks, 1L) == 4096L)
+      }
+      withSqlConf("spark.sql.files.minPartitionNum" -> "1") {
+        assert(GpuSparkBatch.fileSplitBytes(spark, tasks, 1L) == 65536L)
+        assert(GpuSparkBatch.fileSplitBytes(spark, Nil, 1024L) == 1024L)
+      }
+    }
+  }
+
+  test("explicit split sizes and disabled adaptive sizing retain the original partitions") {
+    def check(scan: Scan): Unit = {
+      assert(!GpuSparkScanAccess.usesAdaptiveSplitSize(scan))
+      assert(groupsOf(gpuPartitions(gpuScan(scan))).map(_.sizeBytes()) ==
+        groupsOf(partitionsOf(scan)).map(_.sizeBytes()))
+    }
+    withSqlConf("spark.sql.files.maxPartitionBytes" -> "16384") {
+      val scan = scanOf(spark.table("local.db.t"))
+      val inputFile = new GpuSparkBatchQueryScan(scan, new RapidsConf(Map.empty[String, String]),
+        queryUsesInputFile = true)
+      assert(groupsOf(gpuPartitions(inputFile)).map(_.sizeBytes()) ==
+        groupsOf(partitionsOf(scan)).map(_.sizeBytes()))
+      check(scanOf(spark.read.option("split-size", (64 * kb).toString).table("local.db.t")))
+      val prop = "read.split.adaptive-size.enabled"
+      spark.sql(s"ALTER TABLE local.db.t SET TBLPROPERTIES ('$prop'='false')")
+      try check(scanOf(spark.table("local.db.t"))) finally {
+        spark.sql(s"ALTER TABLE local.db.t UNSET TBLPROPERTIES ('$prop')")
       }
     }
   }
