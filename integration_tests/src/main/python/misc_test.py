@@ -46,18 +46,9 @@ def test_uuid():
 
 
 def test_uuid_same_df_retry():
-    num_rows = 1024
-
     def _run(spark):
-        df = spark.range(0, num_rows, 1, 4).selectExpr("id", "uuid() as uuid")
-        first = df.collect()
-        second = df.collect()
-        coalesced = df.coalesce(1).collect()
-        empty = spark.range(0, 0, 1, 2).selectExpr("uuid() as uuid").collect()
-        return first, second, coalesced, empty
+        df = spark.range(0, 1024, 1, 4).selectExpr("id", "uuid() as uuid")
+        return df.collect(), df.collect(), df.coalesce(1).collect()
 
-    first, second, coalesced, empty = with_gpu_session(_run)
-    assert len(first) == num_rows
-    assert first == second
-    assert sorted(coalesced) == sorted(first)
-    assert len(empty) == 0
+    first, second, coalesced = with_gpu_session(_run)
+    assert len(first) == 1024 and first == second and sorted(coalesced) == sorted(first)

@@ -109,13 +109,6 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
       failOnError = false)(), "plus_one")(),
     GpuAlias(GpuRand(GpuLiteral(RAND_SEED, IntegerType), doContextCheck), "rnd")())
 
-  private def mixedUuidExprs(doContextCheck: Boolean): Seq[GpuExpression] = Seq(
-    GpuAlias(GpuAdd(
-      GpuBoundReference(0, IntegerType, true)(NamedExpression.newExprId, "int"),
-      GpuLiteral(1, IntegerType),
-      failOnError = false)(), "plus_one")(),
-    GpuAlias(GpuUuid(RAND_SEED.toLong, doContextCheck), "uuid")())
-
   private def collectInts(cb: ColumnarBatch, col: Int): Array[Int] = {
     val gcv = cb.column(col).asInstanceOf[GpuColumnVector]
     withResource(gcv.copyToHost()) { hcv =>
@@ -130,13 +123,6 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
     }
   }
 
-  private def collectStrings(cb: ColumnarBatch, col: Int): Array[String] = {
-    val gcv = cb.column(col).asInstanceOf[GpuColumnVector]
-    withResource(gcv.copyToHost()) { hcv =>
-      (0 until cb.numRows()).map(pos => hcv.getUTF8String(pos).toString).toArray
-    }
-  }
-
   private def assertMixedRandBatchesEqual(retried: ColumnarBatch, ref: ColumnarBatch): Unit = {
     assertResult(ref.numRows())(retried.numRows())
     assertResult(ref.numCols())(retried.numCols())
@@ -147,19 +133,6 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
     (0 until NUM_ROWS).foreach { i =>
       assertResult(refPlus(i))(retPlus(i))
       assertResult(refRand(i))(retRand(i))
-    }
-  }
-
-  private def assertMixedUuidBatchesEqual(retried: ColumnarBatch, ref: ColumnarBatch): Unit = {
-    assertResult(ref.numRows())(retried.numRows())
-    assertResult(ref.numCols())(retried.numCols())
-    val refPlus = collectInts(ref, 0)
-    val retPlus = collectInts(retried, 0)
-    val refUuid = collectStrings(ref, 1)
-    val retUuid = collectStrings(retried, 1)
-    (0 until NUM_ROWS).foreach { i =>
-      assertResult(refPlus(i))(retPlus(i))
-      assertResult(refUuid(i))(retUuid(i))
     }
   }
 
@@ -275,38 +248,35 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
     assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
   }
 
-  test("flat mixed deterministic + GpuUuid supports split-retry path") {
-    val batches = Seq(true, false).safeMap { forceSplit =>
-      val sb = newSpillable()
-      if (forceSplit) {
-        RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
-          RmmSpark.OomInjectionType.GPU.ordinal, 0)
+  test("flat and tiered mixed deterministic + GpuUuid support split-retry path") {
+    Seq(false, true).foreach { useTiered =>
+      val outputs = Seq(true, false).map { forceSplit =>
+        val exprs = addOneExprs() :+ GpuAlias(GpuUuid(RAND_SEED.toLong, true), "uuid")()
+        val tierOpt = if (useTiered) {
+          val tier = GpuBindReferences.bindGpuReferencesTiered(
+            exprs, batchAttrs, new SQLConf(), Map.empty)
+          assert(tier.areAllRetryable)
+          Some(tier)
+        } else {
+          None
+        }
+        val sb = newSpillable()
+        if (forceSplit) {
+          RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+            RmmSpark.OomInjectionType.GPU.ordinal, 0)
+        }
+        val out = tierOpt.map(_.projectAndCloseWithRetrySingleBatch(sb))
+          .getOrElse(GpuProjectExec.projectAndCloseWithRetrySingleBatch(sb, exprs))
+        withResource(out) { cb =>
+          val uuids = withResource(cb.column(1).asInstanceOf[GpuColumnVector].copyToHost()) { h =>
+            (0 until cb.numRows()).map(i => h.getUTF8String(i).toString)
+          }
+          (collectInts(cb, 0).toSeq, uuids)
+        }
       }
-      GpuProjectExec.projectAndCloseWithRetrySingleBatch(
-        sb, mixedUuidExprs(doContextCheck = true))
+      assert(outputs.head === outputs(1))
+      assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
     }
-    withResource(batches) { case Seq(retried, ref) =>
-      assertMixedUuidBatchesEqual(retried, ref)
-    }
-    assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
-  }
-
-  test("tiered mixed deterministic + GpuUuid supports split-retry path") {
-    val batches = Seq(true, false).safeMap { forceSplit =>
-      val tier = GpuBindReferences.bindGpuReferencesTiered(
-        mixedUuidExprs(doContextCheck = true), batchAttrs, new SQLConf(), Map.empty)
-      assert(tier.areAllRetryable)
-      val sb = newSpillable()
-      if (forceSplit) {
-        RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
-          RmmSpark.OomInjectionType.GPU.ordinal, 0)
-      }
-      tier.projectAndCloseWithRetrySingleBatch(sb)
-    }
-    withResource(batches) { case Seq(retried, ref) =>
-      assertMixedUuidBatchesEqual(retried, ref)
-    }
-    assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
   }
 
   test("flat mixed retryable + non-retryable stays on no-split path") {
