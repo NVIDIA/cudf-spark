@@ -359,10 +359,10 @@ class OperatorChainRuleSuite extends AnyFunSuite {
       "the pure left-outer chain's top node stays stock")
   }
 
-  test("top node that is not a broadcast hash join is refused") {
+  test("top node that is not an adapter-owned join is refused") {
     val parts = new ChainParts(1)
     val result = OperatorChainRule.analyze(parts.factStream)
-    assert(result.left.exists(_.reason.contains("not a broadcast hash join")))
+    assert(result.left.exists(_.reason.contains("not a join the chain adapters own")))
   }
 
   /** A shuffled-hash-join spine node: the classic exec with a static BuildRight side. */
@@ -417,6 +417,37 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     assert(OperatorChainRule.analyze(dim1).left.exists(
       _.reason.contains("chain requires at least two links")),
       "a lone dim over a sized spine must not chain")
+  }
+
+  test("dims probing an eligible SHJ opener's build side fall back to the v2 spine bottom") {
+    // THE B6 regression guard: `BHJ_dim2(LO) -> BHJ_dim1(LO) -> SHJ(Inner, BuildRight)` where
+    // BHJ_dim1's probe keys reference a column of the SHJ's RIGHT (build) side. Under v2
+    // (`b88c08a5be`) that exact tree chained BOTH dims over the SHJ's output as a pure
+    // left-outer stack (the SHJ was an opaque spine bottom). The v3 SHJ interception admits
+    // the SHJ as the opener and then the shape analysis refuses the FactBuild probe with
+    // `SpanningKeys` — which must NOT kill the chain: the walk must fall back to the v2
+    // spine-bottom semantics (SHJ stays stock, dims chain over its output).
+    val spine = StubPlan("FactScan", Seq(attr("fa"), attr("fb")))
+    val shjBuild = exchangeStub(Seq(attr("fk"), attr("fv")))
+    val shj = shuffledHashJoin(spine, shjBuild, Inner)
+    // dim1 probes the SHJ's BUILD-side column fk (present in the SHJ's output) — a
+    // FactBuild key source the native seam refuses with SpanningKeys.
+    val dimBuild1 = exchangeStub(Seq(attr("dk1"), attr("dv1")))
+    val dimBuild2 = exchangeStub(Seq(attr("dk2"), attr("dv2")))
+    val dim1 = new GpuBroadcastHashJoinExec(
+      Seq(shjBuild.output.head), Seq(dimBuild1.output.head), LeftOuter,
+      GpuBuildRight, None, shj, dimBuild1, false)
+    val dim2 = new GpuBroadcastHashJoinExec(
+      Seq(dim1.output.head), Seq(dimBuild2.output.head), LeftOuter,
+      GpuBuildRight, None, dim1, dimBuild2, false)
+    val result = OperatorChainRule.analyze(dim2)
+    assert(result.isRight, s"a FactBuild probe over an eligible SHJ must fall back to the " +
+      s"v2 spine bottom, got ${result.left.map(_.reason)}")
+    val shape = result.right.get
+    assert(shape.links.forall(_.node.isInstanceOf[GpuBroadcastHashJoinExec]),
+      "the SHJ stays stock (no SHJ link in the chain); the dims chain as a pure LO stack")
+    assert(shape.spine eq shj, "the SHJ's output is the streamed input")
+    assert(shape.links.length == 2, "both dims chain over the SHJ")
   }
 
   test("two dims over a sized-variant spine chain as a pure left-outer stack") {
@@ -522,7 +553,8 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     // the shape walk must refuse it (the marker-only guard missed wrapped stages).
     val wrapper = StubPlan("BroadcastQueryStageExecStub", parts.top.output)
     val wrapped = UnaryStub("StageWrapper", wrapper)
-    assert(OperatorChainRule.analyze(wrapped).left.exists(_.reason.contains("not a broadcast")),
+    assert(OperatorChainRule.analyze(wrapped).left.exists(
+      _.reason.contains("not a join the chain adapters own")),
       "a query-stage-wrapped top is not a join and is refused")
     // The real re-planned-stage shape: the stage node sits INSIDE the subtree, wrapping the
     // build exchange, and `apply`'s subtree walk must refuse it. The stage's

@@ -16,10 +16,10 @@
 
 package com.nvidia.spark.rapids.chain
 
-import com.nvidia.spark.rapids.{ConcatAndConsumeAll, GpuBindReferences, GpuBuildRight,
-  GpuCoalesceIterator, GpuColumnVector, GpuExpression, GpuMetric, GpuProjectExec,
-  GpuShuffledHashJoinExec, LazySpillableColumnarBatch, NoopMetric, NvtxIdWithMetrics,
-  NvtxRegistry, RequireSingleBatch}
+import com.nvidia.spark.rapids.{CoalesceReadOption, GpuBindReferences, GpuBuildRight,
+  GpuColumnVector, GpuExpression, GpuMetric, GpuProjectExec, GpuShuffledHashJoinExec,
+  LazySpillableColumnarBatch, NoopMetric, NvtxIdWithMetrics, NvtxRegistry, RapidsConf,
+  RequireSingleBatch}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.chain.OperatorChainRule.{LinkPlan, Refusal}
 import com.nvidia.spark.rapids.jni.JoinChain
@@ -164,9 +164,10 @@ trait TaskChainStepFactory extends Serializable {
  * per-link contract the broadcast step follows.
  *
  * The adapter owns the SHJ ONLY as the opening INNER link: a mid-stack SHJ's build side is
- * not partition-zipped with the chain's streamed input, and a LEFT_OUTER opener would emit
- * its unmatched build rows through the chain (the chain's output row space is the spine
- * axis).
+ * not partition-zipped with the chain's streamed input, and an opening LEFT_OUTER SHJ would
+ * need the chain to represent its unmatched build rows through the join's right-axis
+ * semantics, which the chain's spine-row-space output cannot express (the LO dim-lookup
+ * shape covers the preserving case instead).
  *
  * Only the classic exec is admitted: the sized variants
  * (`GpuShuffledSymmetricHashJoinExec`/`GpuShuffledAsymmetricHashJoinExec`) pick their build
@@ -191,8 +192,9 @@ object ShuffledJoinChainAdapter extends ChainLinkAdapter with Logging {
         // Two refusals beyond the broadcast link's gates (they refuse the SHJ as a LINK;
         // the walk then falls the node back to a stock spine bottom, so the dims above
         // still chain over its output):
-        // - an opener that is NOT inner (LEFT_OUTER) would emit its unmatched BUILD rows
-        //   through the chain, but the chain's output row space is the SPINE axis — refused;
+        // - an opening LEFT_OUTER SHJ cannot feed the chain: its unmatched rows come from
+        //   the join's right (build) axis under BuildRight, which the chain's
+        //   spine-row-space output cannot represent — refused;
         // - a DIM lookup SHJ is refused: its build side must be partition-zipped with the
         //   CHAIN's streamed input, which only holds when the SHJ sits directly above the
         //   spine with the exchanges at both children (the opener position).
@@ -257,8 +259,19 @@ object ShuffledJoinChainAdapter extends ChainLinkAdapter with Logging {
     val opTimeNew = shj.allMetrics(GpuMetric.OP_TIME_NEW)
     val numOutputRows = shj.gpuLongMetric(GpuMetric.NUM_OUTPUT_ROWS)
     val joinTime = shj.gpuLongMetric(GpuMetric.JOIN_TIME)
+    // The stock build-preparation inputs snapshot at compile time (driver): the noop'd
+    // output metrics, the executor conf read option, and the batch-size target — all
+    // serializable task values, matching how the stock join builds the same map per task.
+    val coalesceMetrics = shj.allMetrics ++
+      Map(GpuMetric.NUM_INPUT_ROWS -> NoopMetric,
+          GpuMetric.NUM_INPUT_BATCHES -> NoopMetric,
+          GpuMetric.NUM_OUTPUT_BATCHES -> NoopMetric,
+          GpuMetric.NUM_OUTPUT_ROWS -> NoopMetric)
+    val targetBatchSize = Math.max(
+      RapidsConf.GPU_BATCH_SIZE_BYTES.get(shj.conf), 10 * 1024)
     new ShuffledJoinStepFactory(boundLeftKeys, boundRightKeys, nullsEqual, joinKind,
-      buildSchema, sourceIndex, opTimeNew, numOutputRows, joinTime)
+      buildSchema, sourceIndex, opTimeNew, numOutputRows, joinTime,
+      targetBatchSize, coalesceMetrics, shj.readOption)
   }
 }
 
@@ -272,7 +285,10 @@ private[chain] class ShuffledJoinStepFactory(
     sourceIndex: Int,
     opTimeNew: GpuMetric,
     numOutputRows: GpuMetric,
-    joinTime: GpuMetric) extends TaskChainStepFactory {
+    joinTime: GpuMetric,
+    targetBatchSize: Long,
+    coalesceMetrics: Map[String, GpuMetric],
+    readOption: CoalesceReadOption) extends TaskChainStepFactory {
 
   // The shuffled build is the co-partitioned shuffle output of the SAME spine partition;
   // the wrapper hands the task the build RDD's matching partition iterator.
@@ -280,23 +296,48 @@ private[chain] class ShuffledJoinStepFactory(
 
   override def openTask(opTime: GpuMetric,
       buildIter: => Iterator[ColumnarBatch]): TaskChainStep = {
-    // Pull the whole partition's build side and coalesce it into ONE batch (`RequireSingleBatch`
-    // concatenates every input batch, with OOM retry — the stock join's build goal). A
-    // build partition too large to concatenate as one table throws (the OOM path splits
-    // the spine batch and replays the chain); the coalescer never emits multiple batches
-    // under this goal, so `getSingleBatchWithVerification` is defense in depth, not an
-    // abort path. The stock join's per-stream-batch build splitting is NOT expressible as
-    // a chain link — an oversized build partition fails the task rather than silently
-    // probing a partial table.
-    val coalesced = new GpuCoalesceIterator(
+    // Materialize the whole partition's build side into ONE batch through the STOCK SHJ
+    // build preparation (`prepareBuildBatchesForJoin`): it detects the host-serialized
+    // shuffle output the default `shuffledHashJoinOptimizeShuffle=true` planning produces
+    // (`SerializedTableColumn`/Kudo) and picks the matching coalescing iterator, so the
+    // chain consumes exactly what the stock join's build side reads. The eligibility gates
+    // refuse any SHJ whose build side needs a null filter, so the plain
+    // `RequireSingleBatch` goal replaces the stock inner-join filter goal, and
+    // sub-partitioning is off: a build partition that cannot coalesce to one batch returns
+    // the multi-batch branch the chain cannot express (the stock join's
+    // `doJoinBySubPartition` has no chain-link shape) — a loud task failure instead of
+    // silently probing a partial table. The stream iterator is empty: the chain streams
+    // the spine itself; the semaphore-acquire path still runs inside the preparation.
+    // `subPartConf=Some(false)` pins the stock preparation to the single-batch goal: the
+    // chain ALWAYS needs the whole partition as one batch (its `RequireSingleBatch` goal
+    // concats everything), so the stock heuristic that infers sub-partitioning from a
+    // multi-batch shuffle output must not fire — the buffer hands over already-deserialized
+    // GPU batches, the preparation would otherwise see "overflow" and take the
+    // sub-partitioned branch the chain cannot express. A build partition that cannot fit
+    // one batch fails the task loudly inside the concat, exactly the refusal semantics the
+    // eligibility gates promised.
+    val (buildData, _) = GpuShuffledHashJoinExec.prepareBuildBatchesForJoin(
       buildIter,
-      buildSchema.fields.map(_.dataType).toArray,
+      Iterator[ColumnarBatch](),
+      targetBatchSize,
+      org.apache.spark.sql.rapids.execution.TrampolineUtil.toAttributes(buildSchema),
       RequireSingleBatch,
-      NoopMetric, NoopMetric, NoopMetric, NoopMetric,
-      NoopMetric, NoopMetric, NoopMetric, "chain build batch")
+      Some(false),
+      coalesceMetrics,
+      readOption)
     val builtBatch = NvtxIdWithMetrics(NvtxRegistry.BUILD_JOIN_TABLE, opTime) {
-      ConcatAndConsumeAll.getSingleBatchWithVerification(coalesced,
-        org.apache.spark.sql.rapids.execution.TrampolineUtil.toAttributes(buildSchema))
+      buildData match {
+        case Left(singleBatch) => singleBatch
+        case Right(_) =>
+          // `prepareBuildBatchesForJoin` hands the multi-batch iterator back unclosed
+          // (its contract passes ownership to the caller's sub-partitioning join), so
+          // drain-and-close it before refusing.
+          val leftovers = buildData.right.get
+          leftovers.foreach(_.close())
+          throw new IllegalStateException(
+            "the chain build partition does not coalesce into a single batch; the " +
+              "stock join's sub-partitioned build is not expressible as a chain link")
+      }
     }
     val built = withResource(builtBatch) { b =>
       val spillable = LazySpillableColumnarBatch(b, s"chain_built_$sourceIndex")
@@ -310,7 +351,12 @@ private[chain] class ShuffledJoinStepFactory(
           val magnification = if (keysTable.getRowCount == 0) {
             if (joinKind == JoinChain.JOIN_LEFT_OUTER) 1.0 else 0.0
           } else {
-            JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor
+            // fromTable allocates GPU state and can throw a retryable OOM; on failure the
+            // freshly built hash must close (the built batch and the key projection close
+            // via the enclosing closeOnExcept/withResource).
+            closeOnExcept(hashBuild) { _ =>
+              JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor
+            }
           }
           new ShuffledJoinChainStep(joinKind, boundLeftKeys, hashBuild, built,
             sourceIndex, magnification, opTimeNew, numOutputRows, joinTime)

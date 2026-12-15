@@ -263,7 +263,10 @@ class OperatorChainRetrySuite extends RmmSparkRetrySuiteBase {
     // The build side is a plain table leaf (NO exchange wrapper): pulling a
     // ShuffledBatchRDD iterator needs a real TaskContext the retry suite's dedicated task
     // thread does not provide, and the eligibility does not require an exchange — the
-    // step consumes the build plan's columnar partition iterator directly.
+    // step consumes the build plan's columnar partition iterator directly. The template
+    // batch below is deep-cloned per open through the SAME serialize round trip the
+    // broadcast payload takes, and the template itself closes with the spine batch at the
+    // end of the test (both refcounts were taken by the wrappers that read them).
     val buildLeaf = TableLeaf(Seq(k1, v1),
       spark.sparkContext.parallelize(Seq(buildBatch), numSlices = 1))
     val shj = GpuShuffledHashJoinExec(
@@ -322,6 +325,10 @@ class OperatorChainRetrySuite extends RmmSparkRetrySuiteBase {
         spark.sessionState.conf)
       Iterator.single(serialized.batch.getColumnarBatch())
     }
+    // buildBatchTemplate closes AFTER the pipeline iterator: the by-name buildIterOf
+    // serializes the template per open (the serialized copy owns its own refs), so the
+    // template's own refs only close at the end — after the iterator closed every cloned
+    // build batch.
     val iterator = new ChainPipelineIterator(
       Iterator.single(spineBatch),
       shape.spine.output,
@@ -339,8 +346,11 @@ class OperatorChainRetrySuite extends RmmSparkRetrySuiteBase {
     RmmSpark.getAndResetNumRetryThrow(taskId)
     RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
       RmmSpark.OomInjectionType.GPU.ordinal, 0)
-    val batches = withResource(iterator) { it =>
-      it.toList
+    val batches = try {
+      iterator.toList
+    } finally {
+      iterator.close()
+      buildBatchTemplate.close()
     }
     val rows = batches.flatMap { cb =>
       withResource(cb) { batch =>

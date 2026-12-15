@@ -22,7 +22,9 @@ import ai.rapids.cudf.{Table => CudfTable}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.GpuShuffleCoalesceUtils
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRestoreOnRetry, withRetryNoSplit}
+import com.nvidia.spark.rapids.SpillPriorities
 import com.nvidia.spark.rapids.SplittableJoinIterator.PreparedJoinBatch
 import com.nvidia.spark.rapids.chain.{ActiveChainState, ChainLinkAdapter, LinkRole,
   OperatorChainOps, OperatorChainRule, ReshapeSemantics, TaskChainStep, TaskChainStepFactory}
@@ -117,6 +119,25 @@ case class GpuChainMaterializeExec(
     val spineRdd = shape.spine.executeColumnar()
     val spineOutput = shape.spine.output
 
+    // Everything the task closure references is materialized HERE on the driver: metrics
+    // handles from this exec, conf-derived join options, the output schema, and the source
+    // bindings. The zipped RDD's lambdas below capture ONLY these plain values (plus the
+    // step factories and the by-index build map), so no `SparkPlan`, no live conf, and no
+    // `this` crosses into task serialization.
+    val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
+    val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val opTime = gpuLongMetric(OP_TIME_LEGACY)
+    val chainGatherTime = gpuLongMetric(CHAIN_GATHER_TIME)
+    val targetBatchSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
+    val joinOptions = RapidsConf.getJoinOptions(conf, targetBatchSize)
+    val outputTypes = child.output.map(_.dataType).toArray
+    val (bindingSources, bindingColumns, hasFact) =
+      GpuChainMaterializeExec.computeBindings(spineOutput, shape.links)
+    val pipelineArgs = PipelineArgs(
+      spineOutput, outputTypes, bindingSources, bindingColumns, hasFact,
+      stepFactories, joinOptions, numOutputRows, numOutputBatches, opTime,
+      chainGatherTime)
+
     // A partition-zipped factory (the shuffled opener) consumes the co-partitioned shuffle
     // output of the SAME spine partition. Spark's QueryExecution pipeline runs
     // EnsureRequirements BEFORE the plugin's columnar rule (the chain hook sits inside
@@ -124,18 +145,20 @@ case class GpuChainMaterializeExec(
     // (the spine key's hash partitioning on BOTH children) are already in the wrapped
     // subtree: the spine stage and the build side are both reads of exchanges keyed by the
     // same hash partitioning, and partition k of each side holds the same key space — the
-    // same guarantee the stock join's `zipPartitions` relies on. The partition-COUNT
-    // equality is asserted here (a count mismatch means the alignment assumption broke;
-    // per-partition expression equality is what EnsureRequirements itself enforces). The
-    // build iterator stays BY-NAME into openTask, so an OOM retry's replayed open
-    // re-derives it.
+    // same guarantee the stock join's `zipPartitions` relies on. `zipPartitions` wires the
+    // build RDDs into the output RDD's DEPENDENCIES as narrow OneToOneDependencies, so the
+    // DAGScheduler schedules every upstream shuffle stage (a bare `mapPartitions` closure
+    // never does) and the build RDDs' `@transient` state re-derives per task through the
+    // normal dependency path instead of surviving a closure serialization. Per-partition
+    // expression equality is what EnsureRequirements itself enforces; the partition-COUNT
+    // equality is asserted here as the alignment guard.
     // The compiler emits exactly one factory per link in spine order, so the factory index
     // IS the link index; assert it so a future compiler drift fails loudly instead of
     // handing a link the wrong build side.
     require(stepFactories.length == shape.links.length,
       s"the chain compiled ${stepFactories.length} step factories for " +
         s"${shape.links.length} links; the compiler and the shape disagree")
-    val buildProvider = stepFactories.zipWithIndex.collect {
+    val buildSides = stepFactories.zipWithIndex.collect {
       case (factory, i) if factory.needsPartitionZip =>
         val buildRdd = shape.links(i).buildSide.executeColumnar()
         // Fail fast on a partition-count mismatch: a build RDD misaligned with the spine
@@ -147,45 +170,104 @@ case class GpuChainMaterializeExec(
             "is not co-partitioned with the spine")
         (i, buildRdd)
     }
-    spineRdd.mapPartitions { spineIter =>
-      val taskContext = TaskContext.get()
-      val partitionIdx = taskContext.partitionId()
-      runPipelineIterator(shape, spineOutput, stepFactories, spineIter, i => {
-        buildProvider.collectFirst {
-          // The task context MUST ride the iterator call: a cached/persisted build RDD
-          // routes through getOrCompute, which dereferences it (a null context NPEs
-          // mid-task).
-          case (fi, rdd) if fi == i =>
-            rdd.iterator(rdd.partitions(partitionIdx), taskContext)
-        }.getOrElse(Iterator[ColumnarBatch]())
-      })
+    // The chain admits ONE opener, so at most one factory is partition-zipped; the zipped
+    // build iterator is buffered ONCE per task into a replayable partition buffer, and the
+    // provider hands every open (including an OOM retry's replayed one) a FRESH
+    // materializing iterator over the buffer — replay reads the already-fetched data
+    // instead of re-consuming a single-pass zipped iterator or re-issuing the shuffle read.
+    buildSides match {
+      case Seq() =>
+        spineRdd.mapPartitions { spineIter =>
+          GpuChainMaterializeExec.runPipelineIterator(
+            pipelineArgs, spineIter, _ => Iterator[ColumnarBatch]())
+        }
+      case Seq((openerIdx, buildRdd)) =>
+        spineRdd.zipPartitions(buildRdd) { (spineIter, buildIter) =>
+          val buffer = new ChainBuildPartitionBuffer(
+            buildIter,
+            shape.links(openerIdx).buildSide.output.map(_.dataType).toArray,
+            TaskContext.get().partitionId())
+          GpuChainMaterializeExec.runPipelineIterator(pipelineArgs, spineIter, i =>
+            if (i == openerIdx) buffer.replay else Iterator[ColumnarBatch]())
+        }
+      case _ =>
+        // Only the opener role is partition-zipped (one per chain); more is a compiler
+        // drift that must fail loudly, not silently mis-pair build sides.
+        throw new IllegalStateException(
+          s"chain compiled ${buildSides.length} partition-zipped factories; the " +
+            "chain admits at most one opener")
     }
   }
+
+}
+
+object GpuChainMaterializeExec {
+  val CHAIN_GATHER_TIME = "chainGatherTime"
+  val DESCRIPTION_CHAIN_GATHER_TIME = "Time spent gathering chained join output"
 
   /**
    * Run the chain pipeline over the given spine iterator, handing factory `i` the build
    * iterator `buildIterOf(i)` for its partition-zipped build side (an empty iterator for
-   * broadcast factories, which read a global payload instead).
+   * broadcast factories, which read a global payload instead). `args` carries every
+   * driver-computed value the task closure needs — metrics handles, conf-derived join
+   * options, output schema, source bindings — so the closure the RDD ships to executors
+   * references only serializable task values, never the exec's `SparkPlan` graph or a live
+   * conf.
    */
-  private def runPipelineIterator(
-      shape: OperatorChainRule.ChainShape,
-      spineOutput: Seq[Attribute],
-      stepFactories: Seq[TaskChainStepFactory],
+  private[execution] def runPipelineIterator(
+      args: PipelineArgs,
       spineIter: Iterator[ColumnarBatch],
-      buildIterOf: Int => Iterator[ColumnarBatch]): Iterator[ColumnarBatch] = {
-    val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
-    val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val chainGatherTime = gpuLongMetric(CHAIN_GATHER_TIME)
+      buildIterOf: Int => Iterator[ColumnarBatch]): Iterator[ColumnarBatch] =
+    new ChainPipelineIterator(
+      spineIter,
+      args.spineOutput,
+      args.stepFactories,
+      args.outputTypes,
+      args.hasFact,
+      args.bindingSources,
+      args.bindingColumns,
+      args.joinOptions,
+      args.opTime,
+      args.chainGatherTime,
+      buildIterOf).map { cb =>
+      args.numOutputRows += cb.numRows()
+      args.numOutputBatches += 1
+      cb
+    }
 
-    val targetBatchSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
-    val joinOptions = RapidsConf.getJoinOptions(conf, targetBatchSize)
-    val outputTypes = child.output.map(_.dataType).toArray
+  /**
+   * The serializable driver-side pipeline parameters. `GpuMetric` handles are Spark
+   * `AccumulatorV2` wrappers (serializable, task-scoped updates); `JoinOptions` is a plain
+   * case class. Nothing here references a `SparkPlan`.
+   */
+  private[execution] case class PipelineArgs(
+      spineOutput: Seq[Attribute],
+      outputTypes: Array[DataType],
+      bindingSources: Array[Int],
+      bindingColumns: Array[Int],
+      hasFact: Boolean,
+      stepFactories: Seq[TaskChainStepFactory],
+      joinOptions: JoinOptions,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      opTime: GpuMetric,
+      chainGatherTime: GpuMetric) extends Serializable
+
+  /**
+   * The boundary's source bindings, computed on the driver: output column j gathers source
+   * `bindingSources(j)` column `bindingColumns(j)`. Sources: 0 = spine stream, 1 = the
+   * opening build side (when the chain owns the inner join), then each dim build side — the
+   * replaced join stack's output in chain order.
+   */
+  private[execution] def computeBindings(
+      spineOutput: Seq[Attribute],
+      links: Seq[com.nvidia.spark.rapids.chain.OperatorChainRule.LinkPlan])
+      : (Array[Int], Array[Int], Boolean) = {
     // The bindings: output column j gathers source bindingSources(j) column bindingColumns(j).
     // Sources: 0 = spine stream, 1 = the opening build side (when the chain owns the inner
     // join), then each dim build side — the replaced join stack's output in chain order.
-    val hasFact = shape.links.headOption.exists(_.reshape == ReshapeSemantics.Reshaping)
-    val spineLen = shape.spine.output.length
+    val hasFact = links.headOption.exists(_.reshape == ReshapeSemantics.Reshaping)
+    val spineLen = spineOutput.length
     val bindingSourcesB = mutable.ArrayBuffer.empty[Int]
     val bindingColumnsB = mutable.ArrayBuffer.empty[Int]
     Seq.range(0, spineLen).foreach { c =>
@@ -193,7 +275,7 @@ case class GpuChainMaterializeExec(
       bindingColumnsB += c
     }
     if (hasFact) {
-      val buildLen = shape.links.head.buildSide.output.length
+      val buildLen = links.head.buildSide.output.length
       Seq.range(0, buildLen).foreach { c =>
         bindingSourcesB += 1
         bindingColumnsB += c
@@ -202,35 +284,85 @@ case class GpuChainMaterializeExec(
     // Dim build sides start at source 2 (after spine and the opener build) when the chain
     // owns the inner join; 1 otherwise.
     val dimStart = if (hasFact) 2 else 1
-    shape.links.drop(if (hasFact) 1 else 0).zipWithIndex.foreach { case (link, i) =>
+    links.drop(if (hasFact) 1 else 0).zipWithIndex.foreach { case (link, i) =>
       val buildLen = link.buildSide.output.length
       Seq.range(0, buildLen).foreach { c =>
         bindingSourcesB += dimStart + i
         bindingColumnsB += c
       }
     }
-    new ChainPipelineIterator(
-      spineIter,
-      spineOutput,
-      stepFactories,
-      outputTypes,
-      hasFact,
-      bindingSourcesB.toArray,
-      bindingColumnsB.toArray,
-      joinOptions,
-      opTime,
-      chainGatherTime,
-      buildIterOf).map { cb =>
-      numOutputRows += cb.numRows()
-      numOutputBatches += 1
-      cb
-    }
+    (bindingSourcesB.toArray, bindingColumnsB.toArray, hasFact)
   }
 }
 
-object GpuChainMaterializeExec {
-  val CHAIN_GATHER_TIME = "chainGatherTime"
-  val DESCRIPTION_CHAIN_GATHER_TIME = "Time spent gathering chained join output"
+/**
+ * A per-task replayable buffer over one partition-zipped build side. Spark's
+ * `zipPartitions` hands the build side a single-pass position-sensitive iterator, but the
+ * pipeline's by-name `buildIterOf(i)` must produce a FULL-partition iterator on EVERY open —
+ * including an OOM retry's replayed one — so the partition is drained into spillable batches
+ * exactly once (the same buffering the stock sized join does before entering its retry
+ * block) and every open materializes fresh copies from the retained batches. The buffer
+ * retains its batches for the whole task (closed by the task-completion hook): the step's
+ * `LazySpillableColumnarBatch` takes its own reference, so a closed batch state or a failed
+ * open never destroys a later open's replay source, and the shuffle blocks are read once
+ * (no re-fetch, no double-counted shuffle metrics).
+ *
+ * Ownership per batch: the buffer holds one `SpillableColumnarBatch` reference for the task;
+ * `replay` hands out independent materialized copies (`getColumnarBatch` incRefs), and the
+ * consumer closes each copy — the stock coalescer takes the copy's ownership inside its own
+ * `SpillableColumnarBatch` wrapping. The materialize is deliberately NOT wrapped in a
+ * per-copy retry that closes its input: a shared buffer batch closed by such a wrapper on
+ * an unhandled OOM would poison every later replay; a `GpuRetryOOM` instead propagates to
+ * the caller's own retry block, whose replayed open materializes fresh copies from the
+ * still-intact buffer.
+ */
+private[execution] class ChainBuildPartitionBuffer(
+    partitionIter: Iterator[ColumnarBatch],
+    buildDataTypes: Array[DataType],
+    partitionIdx: Int)
+    extends TaskAutoCloseableResource {
+
+  private val batches: mutable.Queue[SpillableColumnarBatch] = mutable.Queue.empty
+
+  // Drain the partition up front, converting each batch to a real GPU batch: the zipped
+  // build partition under the default `shuffledHashJoinOptimizeShuffle=true` carries
+  // host-serialized shuffle output (`SerializedTableColumn`/Kudo), which a
+  // `SpillableColumnarBatch` cannot retain (its handle computation casts the columns to
+  // `GpuColumnVector`). The conversion IS the shuffle deserialization the stock join's
+  // build read performs; on failure close what was buffered — the zipped iterator cannot
+  // be resumed, so the task fails into Spark's own task retry.
+  try {
+    while (partitionIter.hasNext) {
+      batches += SpillableColumnarBatch(
+        GpuShuffleCoalesceUtils.deserializeShuffleBatch(
+          partitionIter.next(), buildDataTypes),
+        SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    }
+  } catch {
+    case t: Throwable =>
+      batches.foreach(_.close())
+      batches.clear()
+      throw t
+  }
+
+  /**
+   * A fresh single-pass iterator materializing each buffered batch; every call (including
+   * an OOM retry's replayed open) replays the WHOLE partition from the top. Each yielded
+   * batch is the caller's to close.
+   */
+  def replay: Iterator[ColumnarBatch] = new Iterator[ColumnarBatch] {
+    private val cursor = batches.iterator
+    override def hasNext: Boolean = cursor.hasNext
+    override def next(): ColumnarBatch = cursor.next().getColumnarBatch()
+  }
+
+  override def close(): Unit = {
+    if (!closed) {
+      batches.foreach(_.close())
+      batches.clear()
+      super.close()
+    }
+  }
 }
 
 /**
@@ -362,7 +494,24 @@ private[execution] class ChainPipelineIterator(
 
   override protected def prepareJoinBatch(
       cb: LazySpillableColumnarBatch): PreparedJoinBatch = {
-    ensureStepsOpen()
+    try {
+      ensureStepsOpen()
+    } catch {
+      // The task-scoped step open (build-side coalescing, hash builds) runs inside the same
+      // OOM visibility as the per-batch chain work, so a `GpuRetryOOM` there reaches the
+      // enclosing `withRetryNoSplit` retry machinery instead of escaping unhandled through
+      // `setupNextGatherer` (outside `createGatherer`'s split catch). A
+      // `GpuSplitAndRetryOOM`/`OutOfMemoryError` is a task-level condition here: splitting
+      // the spine batch cannot shrink a task-scoped build partition, so partial step state
+      // is torn down (the next open re-runs the whole open against the intact replayable
+      // build buffer) and the OOM propagates loud.
+      case oom @ (_: OutOfMemoryError | _: GpuOOM) =>
+        closeChainState()
+        steps.safeClose()
+        steps = Seq.empty
+        materialized = false
+        throw oom
+    }
     // Chain rows ~= spine rows x the product of the steps' magnifications (each link emits one
     // row per match, or one unmatched row), the same sizing estimate the stock inner join uses.
     PreparedJoinBatch(Math.ceil(cb.numRows * totalMagnification).toLong)

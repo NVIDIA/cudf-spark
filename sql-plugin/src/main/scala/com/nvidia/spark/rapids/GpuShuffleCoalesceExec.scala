@@ -142,6 +142,46 @@ object GpuShuffleCoalesceUtils {
   private[rapids] final val NO_TABLES_TO_CONCAT_MSG = "no tables to be concatenated"
 
   /**
+   * Materialize ONE batch read off a shuffle deserializer into a real GPU batch. Under the
+   * default `shuffledHashJoinOptimizeShuffle=true` planning the shuffle reader emits
+   * single-column batches wrapping `SerializedTableColumn`/`KudoSerializedTableColumn`
+   * (host-serialized output); already-serialized batches convert through the matching
+   * concat path (the JCudf/Kudo operator the coalescing iterators use), and a plain GPU
+   * batch passes through unchanged. Callers that must retain the batch in the spill
+   * framework (whose handle computation dereferences real `GpuColumnVector`s) call this
+   * FIRST — a serialized column batch is not spillable.
+   *
+   * @param batch a batch from the shuffle read path (serialized or already on GPU)
+   * @param dataTypes the real schema of the deserialized table (a serialized batch wraps
+   *   its payload in one column of a different type)
+   * @return the caller-owned GPU `ColumnarBatch` (a passthrough result is the same object)
+   */
+  def deserializeShuffleBatch(
+      batch: ColumnarBatch,
+      dataTypes: Array[DataType]): ColumnarBatch = {
+    if (batch.numCols() == 1) {
+      batch.column(0) match {
+        case kudo: KudoSerializedTableColumn =>
+          val operator = new KudoGpuTableOperator(dataTypes)
+          withResource(batch) { _ =>
+            operator.concat(Array(kudo))
+          }
+        case ser: SerializedTableColumn =>
+          val hostResult = withResource(ser) { _ =>
+            new JCudfTableOperator().concat(Array(ser))
+          }
+          withResource(batch) { _ =>
+            GpuSemaphore.acquireIfNecessary(TaskContext.get())
+            withResource(hostResult)(_.toGpuBatch(dataTypes))
+          }
+        case _ => batch // already a GPU batch
+      }
+    } else {
+      batch // multi-column batches are always real GPU batches
+    }
+  }
+
+  /**
    * Creates a split policy that divides a sequence of tables based on target byte size.
    * splitTargetSizeInHalfGpu uses dataSize/2 when dataSize is known and smaller than
    * targetSize/2, ensuring the byte-size loop always finds a valid split point for 2+

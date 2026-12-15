@@ -91,7 +91,9 @@ object OperatorChainRule extends Logging {
 
   object Refusal {
     final case class NotJoin(nodeName: String) extends Refusal {
-      override def reason: String = s"$nodeName is not a broadcast hash join"
+      override def reason: String =
+        s"$nodeName is not a join the chain adapters own (broadcast or classic shuffled " +
+          "hash join)"
     }
 
     final case class NotFactInner(joinType: String) extends Refusal {
@@ -224,7 +226,19 @@ object OperatorChainRule extends Logging {
         } else {
           joinEligibility(j, LinkRole.Opener, "inner fact join") match {
             case Right(link) =>
-              analyzeShape(Some(link), j.left, seen)
+              analyzeShape(Some(link), j.left, seen) match {
+                case Right(shape) => Right(shape)
+                // v2 restore: an opener the adapter ELIGIBLY accepted that then fails the
+                // shape analysis (a dim probing the opener's build side — SpanningKeys)
+                // does NOT kill the chain. Under v2 this exact tree chained all the dims
+                // over the opener's output as a pure left-outer stack; keep that semantics
+                // (the opener stays stock as the spine bottom). Any other refusal is a
+                // post-adapter gate the adapter itself produced — keep the refusal.
+                case Left(_: Refusal.SpanningKeys)
+                    if !ChainLinkAdapter.ownerOf(j).contains(BroadcastJoinChainAdapter) =>
+                  spineBottom(j, seen)
+                case Left(refusal) => Left(refusal)
+              }
             // An ineligible non-broadcast join (BuildLeft SHJ, condition, null filter, …)
             // stays stock as the spine bottom of the dims above; an ineligible BHJ keeps
             // v2's outright refusal.
