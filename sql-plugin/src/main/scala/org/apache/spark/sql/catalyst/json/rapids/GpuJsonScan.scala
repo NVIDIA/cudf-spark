@@ -29,7 +29,7 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuTextBasedPartitionReader.LineDelimitedReadChunk
 import com.nvidia.spark.rapids.perf.HistorySizedFileScan
-import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, ShimFilePartitionReaderFactory}
+import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, ShimFilePartitionReaderFactory, SparkShimImpl}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.io.Text
 
@@ -82,6 +82,11 @@ object GpuJsonScan {
   def tagSupportOptions(op: JsonReaderType,
                         options: JSONOptionsInRead,
                         meta: RapidsMeta[_, _, _]): Unit = {
+    // This whole-document option changes row cardinality even when every column is pruned.
+    if (SparkShimImpl.isJsonEmbeddedArrayRead(options)) {
+      meta.willNotWorkOnGpu(s"$op does not support explodeEmbeddedArray")
+    }
+
     if (options.multiLine) {
       meta.willNotWorkOnGpu(s"$op does not support multiLine")
     }

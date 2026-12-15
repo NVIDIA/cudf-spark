@@ -25,6 +25,7 @@ import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
 
 import org.apache.spark.sql.catalyst.expressions.{Ceil, Expression, Floor, GetJsonObject, JsonToStructs,
   NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate, SubstringIndex}
+import org.apache.spark.sql.catalyst.json.JSONOptions
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningCollection}
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
@@ -38,6 +39,9 @@ object SparkShimImpl extends Spark420PlusShims {
   override def createInnerJoinPartitioning(
       partitionings: Seq[Partitioning]): PartitioningCollection =
     InnerJoinPartitioningShim.create(partitionings)
+
+  override def isJsonEmbeddedArrayRead(options: JSONOptions): Boolean =
+    options.explodeEmbeddedArray.isDefined
 
   override def getExprs: Map[Class[_ <: Expression], ExprRule[_ <: Expression]] = {
     val checks = ExprChecks.unaryProjectInputMatchesOutput(

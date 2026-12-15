@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTablePartitio
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CreateMap, Expression,
   MapConcat, MapFromArrays, MapFromEntries, ScalaUDF, StringToMap}
+import org.apache.spark.sql.catalyst.json.JSONOptions
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastMode, Partitioning, PartitioningCollection}
 import org.apache.spark.sql.catalyst.trees.TreeNode
 import org.apache.spark.sql.catalyst.util.DateFormatter
@@ -86,6 +87,7 @@ trait SparkShims {
   def getExecs: Map[Class[_ <: SparkPlan], ExecRule[_ <: SparkPlan]]
   def getScans: Map[Class[_ <: Scan], ScanRule[_ <: Scan]]
   def getPartitionings: Map[Class[_ <: Partitioning], PartRule[_ <: Partitioning]] = Map.empty
+  def isJsonEmbeddedArrayRead(options: JSONOptions): Boolean = false
   // Construct inner-join output metadata using the Spark version's keyed invariants.
   def createInnerJoinPartitioning(partitionings: Seq[Partitioning]): PartitioningCollection =
     PartitioningCollection(partitionings)
