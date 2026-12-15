@@ -91,6 +91,9 @@ class GpuLiquidOptimizeWriteIntoDeltaCommandMeta(
         willNotWorkOnGpu("DBR statistics-on-load are not supported by the GPU " +
           "WriteIntoDeltaCommand")
       case _: BasicWriteJobStatsTracker =>
+      case delta: DeltaJobStatisticsTracker
+          if GpuWriteIntoDeltaCommandStats.hasExpressionStats(delta) =>
+        willNotWorkOnGpu(GpuWriteIntoDeltaCommandStats.unsupportedExpressionStats)
       case delta: DeltaJobStatisticsTracker =>
         GpuWriteIntoDeltaCommandStats.extractStatsCollectionSchema(delta) match {
           case Left(reason) => willNotWorkOnGpu(reason)

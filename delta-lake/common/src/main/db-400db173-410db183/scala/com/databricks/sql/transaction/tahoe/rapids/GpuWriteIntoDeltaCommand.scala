@@ -196,9 +196,8 @@ class GpuWriteIntoDeltaCommandMeta(
           willNotWorkOnGpu(s"Delta basic statistics tracker is missing $TASK_COMMIT_TIME")
         }
       case delta: DeltaJobStatisticsTracker =>
-        GpuWriteIntoDeltaCommandStats.extractStatsCollectionSchema(delta) match {
-          case Left(reason) => willNotWorkOnGpu(reason)
-          case Right(_) =>
+        if (GpuWriteIntoDeltaCommandStats.hasExpressionStats(delta)) {
+          willNotWorkOnGpu(GpuWriteIntoDeltaCommandStats.unsupportedExpressionStats)
         }
       case _: StatisticsOnLoadJobTracker =>
         willNotWorkOnGpu("DBR StatisticsOnLoadJobTracker is not supported on GPU")
@@ -234,7 +233,8 @@ case class GpuWriteIntoDeltaCommand(
 
   override def requireSingleBatch: Boolean = false
 
-  private def columnarStatsTrackers: Seq[ColumnarWriteJobStatsTracker] = {
+  private def columnarStatsTrackers(
+      sparkSession: SparkSession): Seq[ColumnarWriteJobStatsTracker] = {
     val serializableConf = new SerializableConfiguration(cpuCmd.hadoopConf)
     cpuCmd.statsTrackers.map {
       case tracker: BasicWriteJobStatsTracker =>
@@ -242,7 +242,7 @@ case class GpuWriteIntoDeltaCommand(
         new BasicColumnarWriteJobStatsTracker(
           serializableConf, GpuMetric.wrap(metrics))
       case tracker: DeltaJobStatisticsTracker =>
-        GpuWriteIntoDeltaCommandStats(tracker)
+        GpuWriteIntoDeltaCommandStats(cpuCmd, tracker, sparkSession)
       case tracker =>
         throw new IllegalStateException(
           s"Unsupported Delta write statistics tracker ${tracker.getClass.getName}")
@@ -317,7 +317,7 @@ case class GpuWriteIntoDeltaCommand(
         hadoopConf = cpuCmd.hadoopConf,
         partitionColumns = partitionColumns,
         bucketSpec = None,
-        statsTrackers = columnarStatsTrackers,
+        statsTrackers = columnarStatsTrackers(sparkSession),
         options = cpuCmd.options,
         useStableSort = rapidsConf.stableSort,
         concurrentWriterPartitionFlushSize = rapidsConf.concurrentWriterPartitionFlushSize,
