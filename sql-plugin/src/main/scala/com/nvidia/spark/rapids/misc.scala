@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,12 +16,11 @@
 
 package com.nvidia.spark.rapids
 
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.StringUtils
-import com.nvidia.spark.rapids.shims.ShimExpression
-import java.util
-import java.util.concurrent.atomic.AtomicLong
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, Uuid}
+import org.apache.spark.sql.catalyst.expressions.{Expression, ExpressionWithRandomSeed, Uuid}
+import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionRetryable
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -29,12 +28,24 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * Returns a universally unique identifier (UUID) string. The value is returned
  * as a canonical UUID 36-character string. E.g.:
  *   46707d92-02f4-4817-8116-a4c3b23e6266
- * It ignores the seed in `Uuid`, the `jni.Misc` always uses a random seed to
- * generate UUIDs.
+ *
+ * Uses a stateless counter-based GPU PRNG (Philox4x32-10) keyed by
+ * `(randomSeed + partitionIndex, rowOffset + i)`. While GPU output does not match
+ * Spark CPU's MersenneTwister values, re-evaluating the same analyzed DataFrame or
+ * retrying/splitting a batch produces the exact same sequence of UUIDs on GPU,
+ * matching Spark's fault-tolerance contract (SPARK-23599, SPARK-14393).
  */
-case class GpuUuid() extends GpuExpression with ShimExpression {
+case class GpuUuid(
+    randomSeed: Long,
+    doContextCheck: Boolean = false)
+  extends GpuLeafExpression
+    with ExpressionWithRandomSeed
+    with GpuExpressionRetryable
+    with GpuNondeterministic {
 
   override lazy val deterministic: Boolean = false
+
+  override def foldable: Boolean = false
 
   override def hasSideEffects: Boolean = false
 
@@ -42,36 +53,56 @@ case class GpuUuid() extends GpuExpression with ShimExpression {
 
   override def nullable: Boolean = false
 
-  override def children: Seq[Expression] = Nil
+  override def prettyName: String = "uuid"
 
-  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-    GpuColumnVector.from(
-      StringUtils.randomUUIDsWithSeed(batch.numRows, GpuUuid.randomSeed), dataType)
+  override def seedExpression: Expression = GpuLiteral(randomSeed, LongType)
+
+  override def withNewSeed(seed: Long): GpuUuid = GpuUuid(seed, doContextCheck)
+
+  // Added in Spark 4.1.0
+  def withShiftedSeed(shift: Long): Expression = withNewSeed(randomSeed + shift)
+
+  @transient private var partitionSeed: Long = _
+  @transient private var rowOffset: Long = 0L
+  private var checkpointedRowOffset: Option[Long] = None
+
+  override protected def initializeInternal(partitionIndex: Int): Unit = {
+    // Seed with the parent partition index so values stay stable across
+    // coalesce/union (SPARK-14393). Reset rowOffset and checkpoint state because
+    // the prior partition's state is no longer valid.
+    partitionSeed = randomSeed + partitionIndex
+    rowOffset = 0L
+    checkpointedRowOffset = None
   }
-}
 
-object GpuUuid {
-  // Stores the sequence ID for generating UUIDs.
-  private val sequence = new AtomicLong(0L)
+  override def doColumnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    ensureInitialized()
+    val numRows = batch.numRows()
+    if (numRows == 0) {
+      withResource(GpuColumnVector.emptyBatchFromTypes(Array(dataType))) { emptyBatch =>
+        emptyBatch.column(0).asInstanceOf[GpuColumnVector].incRefCount()
+      }
+    } else {
+      val startOffset = rowOffset
+      val result = GpuColumnVector.from(
+        StringUtils.randomUUIDsWithSeed(numRows, partitionSeed, startOffset), dataType)
+      // Advance only after the column is created so a failure leaves state untouched.
+      rowOffset = startOffset + numRows
+      result
+    }
+  }
 
-  /**
-   * Generate a seed for UUID generation.
-   * The seed is generated based on the current time in nanoseconds, the process
-   * name, the GPU UUID, and a sequence ID that increments with each call to
-   * this method. This method ensures (do best effort) that the seed is unique
-   * across different runs, including different Spark jobs, different executions
-   * of the same job, set backward of the clock, etc.
-   *
-   * @return A seed for UUID generation.
-   */
-  private def randomSeed: Long = {
-    var seed = System.nanoTime
-    val processName = ExecutorCache.getProcessName
-    val gpuUUID = ExecutorCache.getCurrentDeviceUuid
-    seed = seed * 37 + processName.hashCode
-    seed = seed * 37 + util.Arrays.hashCode(gpuUUID)
-    seed = seed * 37 + sequence.incrementAndGet
-    seed
+  override def doCheckpoint(): Unit = {
+    // In a task, checkpoint is called before columnarEval. If the hosting operator
+    // didn't call initialize() for us, fall back here just like columnarEval does.
+    ensureInitialized()
+    checkpointedRowOffset = Some(rowOffset)
+  }
+
+  override def doRestore(): Unit = {
+    assert(checkpointedRowOffset.isDefined,
+      "GpuUuid restore called without a prior checkpoint")
+    rowOffset = checkpointedRowOffset.get
   }
 }
 
@@ -82,9 +113,13 @@ class GpuUuidMeta(
     rule: DataFromReplacementRule)
     extends ExprMeta[Uuid](expr, conf, parent, rule) {
 
+  override def tagExprForGpu(): Unit = {
+    if (expr.randomSeed.isEmpty) {
+      willNotWorkOnGpu("Uuid expression does not have a resolved random seed")
+    }
+  }
+
   override def convertToGpuImpl(): GpuExpression = {
-    // Gpu Uuid ignores the seed in the original Spark Uuid expression,
-    // because it always uses a random seed to generate UUIDs.
-    GpuUuid()
+    GpuUuid(expr.randomSeed.get, conf.isRetryContextCheckEnabled)
   }
 }

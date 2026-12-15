@@ -28,12 +28,13 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuGreaterThan
 import org.apache.spark.sql.rapids.catalyst.expressions.{GpuExpressionRetryable, GpuRand}
-import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, IntegerType}
+import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, IntegerType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
   private val NUM_ROWS = 500
   private val RAND_SEED = 10
+  private val UUID_SEED = 10L
   private val batchAttrs = Seq(AttributeReference("int", IntegerType)(ExprId(10)))
 
   private def buildBatch(ints: Seq[Int] = 0 until NUM_ROWS): ColumnarBatch = {
@@ -43,6 +44,9 @@ class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
 
   private def newGpuRand(ctxCheck: Boolean=false) =
     GpuRand(GpuLiteral(RAND_SEED, IntegerType), ctxCheck)
+
+  private def newGpuUuid(ctxCheck: Boolean = false) =
+    GpuUuid(UUID_SEED, ctxCheck)
 
   test("GPU rand outputs the same sequence with checkpoint and restore") {
     val gpuRand = newGpuRand()
@@ -288,6 +292,201 @@ class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
     assert(condition.committedRows == NUM_ROWS,
       s"a restore took back rows of a committed split: ${condition.committedRows} counted")
     assert(condition.checkpoints == 4, s"one checkpoint per attempt: ${condition.checkpoints}")
+  }
+
+  test("GPU uuid outputs the same sequence with checkpoint and restore") {
+    val gpuUuid = newGpuUuid()
+    withResource(buildBatch()) { inputCB =>
+      gpuUuid.checkpoint()
+      val uuidHCol1 = withResource(gpuUuid.columnarEval(inputCB)) { uuidCol1 =>
+        uuidCol1.copyToHost()
+      }
+      withResource(uuidHCol1) { _ =>
+        assert(uuidHCol1.getRowCount.toInt == NUM_ROWS)
+        gpuUuid.restore()
+        val uuidHCol2 = withResource(gpuUuid.columnarEval(inputCB)) { uuidCol2 =>
+          uuidCol2.copyToHost()
+        }
+        withResource(uuidHCol2) { _ =>
+          assert(uuidHCol1.getRowCount == uuidHCol2.getRowCount)
+          (0 until uuidHCol1.getRowCount.toInt).foreach { pos =>
+            assert(uuidHCol1.getUTF8String(pos) == uuidHCol2.getUTF8String(pos))
+          }
+        }
+      }
+    }
+  }
+
+  test("GPU uuid stream is independent of input batch boundaries and restores") {
+    def evaluate(partition: Int, sizes: Seq[Int], restore: Boolean): Seq[String] = {
+      val uuidExpr = newGpuUuid(ctxCheck = true)
+      uuidExpr.initialize(partition)
+      sizes.flatMap { size =>
+        withResource(buildBatch(0 until size)) { batch =>
+          uuidExpr.checkpoint()
+          if (restore) {
+            withResource(uuidExpr.columnarEval(batch)) { _ => () }
+            uuidExpr.restore()
+          }
+          withResource(uuidExpr.columnarEval(batch)) { column =>
+            withResource(column.copyToHost()) { host =>
+              (0 until size).map(pos => host.getUTF8String(pos).toString)
+            }
+          }
+        }
+      }
+    }
+    val partitions = Seq(0, 3)
+    val unevenBatchSizes = Seq(0, 1, 17, 0, 233, 249)
+    val singleRowBatchSizes = Seq.fill(NUM_ROWS)(1)
+    partitions.foreach { partition =>
+      val expected = evaluate(partition, Seq(NUM_ROWS), restore = false)
+      Seq(unevenBatchSizes, singleRowBatchSizes).foreach { sizes =>
+        assert(sizes.sum == NUM_ROWS)
+        assert(evaluate(partition, sizes, restore = false) === expected)
+        assert(evaluate(partition, sizes, restore = true) === expected)
+      }
+    }
+    assert(evaluate(0, Seq(NUM_ROWS), restore = false) !==
+      evaluate(3, Seq(NUM_ROWS), restore = false))
+  }
+
+  test("GPU project retry with GPU uuid") {
+    def projectUuid(): Seq[GpuExpression] = Seq(GpuAlias(newGpuUuid(), "uuid")())
+
+    Seq(true, false).foreach { useTieredProject =>
+      val conf = new SQLConf()
+      conf.setConfString(RapidsConf.ENABLE_TIERED_PROJECT.key, useTieredProject.toString)
+      val boundProjectUuid = GpuBindReferences.bindGpuReferencesTiered(projectUuid(),
+        batchAttrs, conf, Map.empty)
+      assert(boundProjectUuid.areAllRetryable)
+      val batches = Seq(true, false).safeMap { forceRetry =>
+        val boundProjectList = GpuBindReferences.bindGpuReferencesTiered(
+          projectUuid() ++ batchAttrs, batchAttrs, conf, Map.empty)
+        assert(boundProjectList.areAllRetryable)
+
+        val sb = closeOnExcept(buildBatch()) { cb =>
+          SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+        }
+        closeOnExcept(sb) { _ =>
+          if (forceRetry) {
+            RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+              RmmSpark.OomInjectionType.GPU.ordinal, 0)
+          }
+        }
+        boundProjectList.projectAndCloseWithRetrySingleBatch(sb)
+      }
+      val uuidCols = withResource(batches) { case Seq(retriedBatch, batch) =>
+        assert(retriedBatch.numRows() == batch.numRows())
+        assert(retriedBatch.numCols() == batch.numCols())
+        batches.safeMap(_.column(0).asInstanceOf[GpuColumnVector].copyToHost())
+      }
+      withResource(uuidCols) { case Seq(retriedUuid, uuid) =>
+        (0 until uuid.getRowCount.toInt).foreach { pos =>
+          assert(retriedUuid.getUTF8String(pos) == uuid.getUTF8String(pos))
+        }
+      }
+    }
+  }
+
+  test("GPU filter retry with GPU uuid") {
+    def filterUuid(): Seq[GpuExpression] = Seq(
+      GpuGreaterThan(
+        newGpuUuid(),
+        GpuLiteral.create("2", StringType)))
+
+    Seq(true, false).foreach { useTieredProject =>
+      val conf = new SQLConf()
+      conf.setConfString(RapidsConf.ENABLE_TIERED_PROJECT.key, useTieredProject.toString)
+      val tables = Seq(true, false).safeMap { forceRetry =>
+        val boundCondition = GpuBindReferences.bindGpuReferencesTiered(filterUuid(),
+          batchAttrs, conf, Map.empty)
+        assert(boundCondition.areAllRetryable)
+
+        val cb = buildBatch()
+        if (forceRetry) {
+          RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+            RmmSpark.OomInjectionType.GPU.ordinal, 0)
+        }
+        val batchSeq = GpuFilter.filterAndClose(cb, boundCondition,
+          NoopMetric, NoopMetric, NoopMetric).toSeq
+        withResource(batchSeq) { _ =>
+          val tables = batchSeq.safeMap(GpuColumnVector.from)
+          if (tables.size == 1) {
+            tables.head
+          } else {
+            withResource(tables) { _ =>
+              assert(tables.size > 1)
+              Table.concatenate(tables: _*)
+            }
+          }
+        }
+      }
+
+      val cols = withResource(tables) { case Seq(retriedTable, table) =>
+        assert(retriedTable.getRowCount == table.getRowCount)
+        assert(retriedTable.getNumberOfColumns == table.getNumberOfColumns)
+        tables.safeMap(_.getColumn(0).copyToHost())
+      }
+      withResource(cols) { case Seq(retriedInts, ints) =>
+        (0 until ints.getRowCount.toInt).foreach { pos =>
+          assert(retriedInts.getInt(pos) == ints.getInt(pos))
+        }
+      }
+    }
+  }
+
+  test("GPU project with GPU uuid for context check enabled") {
+    val boundCheckExprs = GpuBindReferences.bindGpuReferences(
+      Seq(GpuAlias(newGpuUuid(true), "uuid")()),
+      batchAttrs, Map.empty)
+
+    assertThrows[IllegalStateException] {
+      GpuProjectExec.projectAndClose(buildBatch(), boundCheckExprs, NoopMetric)
+    }
+
+    assertThrows[IllegalStateException] {
+      RmmRapidsRetryIterator.withRetryNoSplit(buildBatch()) { cb =>
+        GpuProjectExec.project(cb, boundCheckExprs)
+      }
+    }
+
+    Seq(true, false).foreach { forceOOM =>
+      val scb = SpillableColumnarBatch(buildBatch(), SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+      if (forceOOM) {
+        RmmSpark.forceRetryOOM(
+          RmmSpark.getCurrentThreadId, 1, RmmSpark.OomInjectionType.GPU.ordinal, 0)
+      }
+      GpuProjectExec.projectAndCloseWithRetrySingleBatch(scb, boundCheckExprs).close()
+    }
+  }
+
+  test("GPU project with GPU uuid for context check disabled") {
+    val boundExprs = GpuBindReferences.bindGpuReferences(
+      Seq(GpuAlias(newGpuUuid(false), "uuid")()),
+      batchAttrs, Map.empty)
+
+    GpuProjectExec.projectAndClose(buildBatch(), boundExprs, NoopMetric).close()
+
+    RmmRapidsRetryIterator.withRetryNoSplit(buildBatch()) { cb =>
+      GpuProjectExec.project(cb, boundExprs)
+    }.close()
+
+    assertThrows[IllegalStateException] {
+      val cb = buildBatch()
+      RmmSpark.forceRetryOOM(
+        RmmSpark.getCurrentThreadId, 1, RmmSpark.OomInjectionType.GPU.ordinal, 0)
+      RmmRapidsRetryIterator.withRetryNoSplit(cb)(GpuProjectExec.project(_, boundExprs))
+    }
+
+    Seq(true, false).foreach { forceOOM =>
+      val scb = SpillableColumnarBatch(buildBatch(), SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+      if (forceOOM) {
+        RmmSpark.forceRetryOOM(
+          RmmSpark.getCurrentThreadId, 1, RmmSpark.OomInjectionType.GPU.ordinal, 0)
+      }
+      GpuProjectExec.projectAndCloseWithRetrySingleBatch(scb, boundExprs).close()
+    }
   }
 }
 
