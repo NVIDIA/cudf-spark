@@ -28,9 +28,9 @@
 # limitations under the License.
 
 import json
+from typing import Callable, Dict
 
 import pytest
-from typing import Callable, Dict
 from pyspark.sql.types import StringType, IntegerType
 
 from asserts import assert_gpu_and_cpu_writes_are_equal_collect
