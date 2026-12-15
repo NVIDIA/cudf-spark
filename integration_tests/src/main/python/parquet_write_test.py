@@ -693,6 +693,36 @@ def test_non_empty_ctas(spark_tmp_path, spark_tmp_table_factory, allow_non_empty
                 raise e
     with_gpu_session(test_it, conf)
 
+@pytest.mark.skipif(not is_spark_430_or_later(), reason='SPARK-56558 requires Spark 4.3+')
+@pytest.mark.parametrize('provider', ['USING PARQUET', ''], ids=['datasource', 'hive'])
+@pytest.mark.parametrize('allow_non_empty', [False, True])
+@pytest.mark.allow_non_gpu(*test_non_empty_ctas_non_gpu_execs)
+def test_non_empty_ctas_if_not_exists(spark_tmp_path, spark_tmp_table_factory,
+                                    provider, allow_non_empty):
+    conf = {
+        'spark.sql.hive.convertCTAS': 'true',
+        'spark.sql.legacy.allowNonEmptyLocationInCTAS': str(allow_non_empty)
+    }
+
+    def write(spark, path):
+        spark.range(41, 44).write.parquet(path)
+        name = spark_tmp_table_factory.get()
+        query = "CREATE TABLE IF NOT EXISTS {} {} LOCATION '{}' AS SELECT 7L AS id".format(
+            name, provider, path)
+        if allow_non_empty:
+            spark.sql(query).collect()
+            assert spark.catalog.tableExists(name)
+        else:
+            with pytest.raises(pyspark.sql.utils.AnalysisException, match='non-empty directory'):
+                spark.sql(query).collect()
+            assert not spark.catalog.tableExists(name)
+        expected = [7] if allow_non_empty else [41, 42, 43]
+        assert [row.id for row in spark.read.parquet(path).orderBy('id').collect()] == expected
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        write, lambda spark, path: spark.read.parquet(path).orderBy('id'),
+        spark_tmp_path, conf=conf)
+
 @pytest.mark.parametrize('parquet_gens', parquet_write_gens_list, ids=idfn)
 @allow_non_gpu(*non_utc_allow)
 def test_write_empty_parquet_round_trip(spark_tmp_path, parquet_gens):

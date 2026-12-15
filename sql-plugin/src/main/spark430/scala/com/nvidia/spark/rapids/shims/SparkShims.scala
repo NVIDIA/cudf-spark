@@ -23,6 +23,7 @@ package com.nvidia.spark.rapids.shims
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
 
+import org.apache.spark.sql.SaveMode
 import org.apache.spark.sql.catalyst.expressions.{Ceil, Expression, Floor, GetJsonObject, JsonToStructs,
   NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate, SubstringIndex}
 import org.apache.spark.sql.catalyst.json.JSONOptions
@@ -42,6 +43,10 @@ object SparkShimImpl extends Spark420PlusShims {
 
   override def isJsonEmbeddedArrayRead(options: JSONOptions): Boolean =
     options.explodeEmbeddedArray.isDefined
+
+  // SPARK-56558: IF NOT EXISTS must still protect a nonempty location when the table is absent.
+  override def isCtasRootPathCheckRequired(saveMode: SaveMode): Boolean =
+    saveMode == SaveMode.ErrorIfExists || saveMode == SaveMode.Ignore
 
   override def getExprs: Map[Class[_ <: Expression], ExprRule[_ <: Expression]] = {
     val checks = ExprChecks.unaryProjectInputMatchesOutput(

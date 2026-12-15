@@ -21,7 +21,7 @@ import org.apache.hadoop.fs.FileStatus
 import org.apache.parquet.schema.MessageType
 
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{SparkSession => SqlSparkSession}
+import org.apache.spark.sql.{SaveMode, SparkSession => SqlSparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTablePartition}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
@@ -88,6 +88,8 @@ trait SparkShims {
   def getScans: Map[Class[_ <: Scan], ScanRule[_ <: Scan]]
   def getPartitionings: Map[Class[_ <: Partitioning], PartRule[_ <: Partitioning]] = Map.empty
   def isJsonEmbeddedArrayRead(options: JSONOptions): Boolean = false
+  def isCtasRootPathCheckRequired(saveMode: SaveMode): Boolean =
+    saveMode == SaveMode.ErrorIfExists
   // Construct inner-join output metadata using the Spark version's keyed invariants.
   def createInnerJoinPartitioning(partitionings: Seq[Partitioning]): PartitioningCollection =
     PartitioningCollection(partitionings)
