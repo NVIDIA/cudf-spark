@@ -310,8 +310,12 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
     private val tablePath: Option[String] = None,
     private val isCDCRead: Boolean = false,
     private val lowShuffleMergeDiscoveryScan: Boolean,
-    private val lowShuffleMergeRowIndexColumn: String
+    private val lowShuffleMergeRowIndexColumn: String,
+    private val lowShuffleMergeRetentionScan: Boolean = false
 ) extends GpuDeltaParquetFileFormatBase with Logging {
+
+  require(!(lowShuffleMergeDiscoveryScan && lowShuffleMergeRetentionScan),
+    "A scan cannot be both a low-shuffle merge discovery scan and a retention scan")
 
   // Validate either we have all arguments for DV enabled read or none of them.
 
@@ -435,7 +439,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       rowGroupNumRows: Array[Int],
       maxChunkRows: Int): Long = {
     val dvInfo = new DeletionVector.DeletionVectorInfo(
-      serializedBitmap, false, rowGroupOffsets, rowGroupNumRows)
+      serializedBitmap, lowShuffleMergeRetentionScan, rowGroupOffsets, rowGroupNumRows)
     GpuSemaphore.acquireIfNecessary(TaskContext.get())
     RmmRapidsRetryIterator.withRetryNoSplit {
       DeletionVector.computeNumDeletedRows(dvInfo, maxChunkRows)
@@ -505,7 +509,8 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
     val dvReadInfo = deletionVectorReadInfo
     val effectiveTablePath = tablePath.orElse(
       dvReadInfo.filter(info =>
-        hasNonEmptyDeletionVectors(info) || requiresPhysicalRowIndex(readDataSchema))
+        lowShuffleMergeRetentionScan || hasNonEmptyDeletionVectors(info) ||
+          requiresPhysicalRowIndex(readDataSchema))
         .map(_.tablePath))
     GpuDeltaParquetPartitionReaderFactory(
       sqlConf,
@@ -631,7 +636,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
               RapidsDeletionVectors.getRowGroupMetadata(chunkedBlocks)
             val maybeDvInfo = maybeSerializedDV.map(serializedDV =>
               new DeletionVector.DeletionVectorInfo(serializedDV,
-                false, rowGroupOffsets, rowGroupNumRows))
+                lowShuffleMergeRetentionScan, rowGroupOffsets, rowGroupNumRows))
 
             val hostBuf = dataBuffer.getDataHostBuffer()
             // Duplicate request is ok, and start to use the GPU just after the host
@@ -680,7 +685,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
         val dv = RapidsDeletionVectors.lookupDeletionVector(split, deletionVectorReadInfo)
         if (dv.dvDescriptor.isEmpty && dv.filterType.isEmpty &&
             dv.rowIndexFilterProvider.isEmpty) {
-          totalNumRows
+          if (lowShuffleMergeRetentionScan) 0L else totalNumRows
         } else {
           withResource(RapidsDeletionVectors.loadDeletionVector(
               conf, split, tablePathOpt.get, deletionVectorReadInfo)) { serializedBitmap =>
@@ -703,6 +708,8 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       if (!requiresPhysicalRowIndex(readDataSchema)) {
         super.readEmptySchemaBatches(chunkedBlocks, rows)
       } else {
+        require(!lowShuffleMergeRetentionScan,
+          "Physical row-index reads do not support retention vectors")
         val (offsets, counts) = RapidsDeletionVectors.getRowGroupMetadata(chunkedBlocks)
         val deletedRows = tablePathOpt.map(path =>
           RapidsDeletionVectors.loadScalaBitmap(conf, split, path, deletionVectorReadInfo))
@@ -766,7 +773,8 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
     val preparedPartitionSchema = prepareSchema(fileScan.readPartitionSchema)
     val effectiveTablePath = tablePath.orElse(
       dvReadInfo.filter(info =>
-        hasNonEmptyDeletionVectors(info) || requiresPhysicalRowIndex(preparedReadDataSchema))
+        lowShuffleMergeRetentionScan || hasNonEmptyDeletionVectors(info) ||
+          requiresPhysicalRowIndex(preparedReadDataSchema))
         .map(_.tablePath))
     GpuDeltaParquetMultiFilePartitionReaderFactory(
       fileScan.conf,
@@ -845,9 +853,10 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
     /**
      * True if at least one file in this batch carries a deletion vector descriptor.
      */
-    lazy val hasDeletionVectors: Boolean = perFileEntries.exists { entry =>
-      entry.dvDescriptor.isDefined || entry.rowIndexFilterProvider.isDefined
-    }
+    lazy val hasDeletionVectors: Boolean = lowShuffleMergeRetentionScan ||
+      perFileEntries.exists { entry =>
+        entry.dvDescriptor.isDefined || entry.rowIndexFilterProvider.isDefined
+      }
 
     /**
      * Returns a copy with the loaded bitmaps and per-partition alive row counts set.
@@ -1055,6 +1064,8 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
 
     private def readIndexOnlyBatches(
         meta: DeltaParquetHostMemoryEmptyMetaData): Iterator[ColumnarBatch] = {
+      require(!lowShuffleMergeRetentionScan,
+        "Physical row-index reads do not support retention vectors")
       // Capture the JVM data before closing the spillable DV metadata. The iterator creates
       // GPU batches only as they are requested, so a large split never becomes one GPU column.
       val (schema, offsets, counts, deletedRows, partitionValues) = withResource(meta) { _ =>
@@ -1232,7 +1243,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
               .map(spillableDvInfo =>
                 new DeletionVector.DeletionVectorInfo(
                   spillableDvInfo.serializedBitmap.getDataHostBuffer(),
-                  false,
+                  lowShuffleMergeRetentionScan,
                   spillableDvInfo.rowGroupOffsets,
                   spillableDvInfo.rowGroupNumRows
                 ))
@@ -1572,12 +1583,12 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       }
 
       val numDeletedRows = if (dvInfos.isEmpty) {
-        0L
+        if (lowShuffleMergeRetentionScan) totalNumRows else 0L
       } else {
         withResource(dvInfos.safeMap(_.serializedBitmap.getDataHostBuffer())) { bitmaps =>
           val hostDvInfos = bitmaps.zip(dvInfos).map { case (bitmap, info) =>
             new DeletionVector.DeletionVectorInfo(
-              bitmap, false, info.rowGroupOffsets, info.rowGroupNumRows)
+              bitmap, lowShuffleMergeRetentionScan, info.rowGroupOffsets, info.rowGroupNumRows)
           }
           GpuSemaphore.acquireIfNecessary(TaskContext.get())
           RmmRapidsRetryIterator.withRetryNoSplit {
@@ -1765,17 +1776,17 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
         val totalRows = partitionEntries.foldLeft(0L) { case (sum, (_, entry)) =>
           sum + totalNumRows(entry.rowGroupNumRows)
         }
-        val entriesWithDV = partitionEntries.filter { case (_, entry) =>
+        val (entriesWithDV, entriesWithoutDV) = partitionEntries.partition { case (_, entry) =>
           entry.dvDescriptor.isDefined || entry.rowIndexFilterProvider.isDefined
         }
-        val numDeleted = if (entriesWithDV.isEmpty) {
+        val deletedFromDV = if (entriesWithDV.isEmpty) {
           0L
         } else {
           withResource(entriesWithDV.toSeq.safeMap(
               _._1.gpuBitmap.getDataHostBuffer())) { bitmaps =>
             val dvInfos = bitmaps.zip(entriesWithDV).map { case (bitmap, (_, entry)) =>
               new DeletionVector.DeletionVectorInfo(
-                bitmap, false, entry.rowGroupOffsets, entry.rowGroupNumRows)
+                bitmap, lowShuffleMergeRetentionScan, entry.rowGroupOffsets, entry.rowGroupNumRows)
             }.toArray
             RmmRapidsRetryIterator.withRetryNoSplit {
               dvInfos.map { info =>
@@ -1783,6 +1794,13 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
               }.sum
             }
           }
+        }
+        val numDeleted = if (lowShuffleMergeRetentionScan) {
+          deletedFromDV + entriesWithoutDV.foldLeft(0L) { case (sum, (_, entry)) =>
+            sum + totalNumRows(entry.rowGroupNumRows)
+          }
+        } else {
+          deletedFromDV
         }
         require(numDeleted <= totalRows,
           s"Deletion vector cardinality ($numDeleted) exceeds " +
@@ -1910,7 +1928,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
           .map { case (loaded, entry) =>
             new DeletionVector.DeletionVectorInfo(
               loaded.gpuBitmap.getDataHostBuffer(),
-              false, entry.rowGroupOffsets, entry.rowGroupNumRows)
+              lowShuffleMergeRetentionScan, entry.rowGroupOffsets, entry.rowGroupNumRows)
           }.toArray
         // MakeParquetTableWithDVProducer closes the dataBuffer and the bitmaps in dvInfos.
         MakeParquetTableWithDVProducer(useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes,

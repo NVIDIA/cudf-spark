@@ -234,6 +234,8 @@ object GpuDeltaParquetFileFormat {
 
   val LOW_SHUFFLE_MERGE_REWRITE_SCAN_OPTION =
     DeltaReadSupport.LOW_SHUFFLE_MERGE_REWRITE_SCAN_OPTION
+  val LOW_SHUFFLE_MERGE_RETENTION_SCAN_OPTION =
+    DeltaReadSupport.LOW_SHUFFLE_MERGE_RETENTION_SCAN_OPTION
   val LOW_SHUFFLE_MERGE_DISCOVERY_SCAN_OPTION =
     DeltaReadSupport.LOW_SHUFFLE_MERGE_DISCOVERY_SCAN_OPTION
   val LOW_SHUFFLE_MERGE_ROW_INDEX_COLUMN_OPTION =
@@ -241,6 +243,9 @@ object GpuDeltaParquetFileFormat {
 
   def isLowShuffleMergeRewriteScan(options: Map[String, String]): Boolean =
     options.get(LOW_SHUFFLE_MERGE_REWRITE_SCAN_OPTION).contains("true")
+
+  def isLowShuffleMergeRetentionScan(options: Map[String, String]): Boolean =
+    options.get(LOW_SHUFFLE_MERGE_RETENTION_SCAN_OPTION).contains("true")
 
   def isLowShuffleMergeDiscoveryScan(options: Map[String, String]): Boolean =
     options.get(LOW_SHUFFLE_MERGE_DISCOVERY_SCAN_OPTION).contains("true")
