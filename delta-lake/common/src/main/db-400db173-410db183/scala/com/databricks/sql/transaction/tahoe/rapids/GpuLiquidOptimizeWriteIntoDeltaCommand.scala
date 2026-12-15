@@ -23,13 +23,10 @@ import com.databricks.sql.transaction.tahoe.stats.{DeltaJobStatisticsTracker,
   StatisticsOnLoadJobTracker}
 import com.nvidia.spark.rapids.{DataFromReplacementRule, DataWritingCommandMeta,
   GpuDataWritingCommand, GpuMetric, GpuParquetFileFormat, NoopMetric, RapidsConf, RapidsMeta}
-import com.nvidia.spark.rapids.delta.{GpuDeltaJobStatisticsTracker, GpuStatisticsCollection,
-  RapidsDeltaUtils}
+import com.nvidia.spark.rapids.delta.RapidsDeltaUtils
 
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.RuntimeReplaceable
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.{BasicWriteJobStatsTracker,
@@ -178,20 +175,7 @@ case class GpuLiquidOptimizeWriteIntoDeltaCommand(
         NoopMetric)
       ConvertedTracker(gpu, () => ())
     case delta: DeltaJobStatisticsTracker =>
-      val dataSchema = delta.dataCols.toStructType
-      val statsSchema = GpuWriteIntoDeltaCommandStats.extractStatsCollectionSchema(delta)
-        .fold(reason => throw new IllegalStateException(reason), identity)
-      val explodedDataSchema = GpuStatisticsCollection.explode(dataSchema).toMap
-      val statsColExpr = delta.statsColExpr.transform {
-        case runtime: RuntimeReplaceable => runtime.replacement
-      }
-      val batchStatsToRow = (batch: ColumnarBatch, row: InternalRow) => {
-        GpuStatisticsCollection.batchStatsToRow(
-          statsSchema, explodedDataSchema, batch, row)
-      }
-      val gpu = new GpuDeltaJobStatisticsTracker(
-        delta.dataCols, statsColExpr, batchStatsToRow)
-      ConvertedTracker(gpu, () => delta.recordedStats = gpu.recordedStats)
+      ConvertedTracker(GpuWriteIntoDeltaCommandStats(delta), () => ())
     case other =>
       throw new IllegalStateException(s"Unsupported write statistics tracker " +
         other.getClass.getName)

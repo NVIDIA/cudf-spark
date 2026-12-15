@@ -818,13 +818,16 @@ def test_delta_db173_native_sql_ctas_rtas_empty_input(
                *delta_meta_allow)
 @delta_lake
 @pytest.mark.skipif(
-    not (is_databricks_version(17, 3) or is_databricks_version(18, 3)),
-    reason="Explicit DBR statistics-column layouts require DBR 17.3 or 18.3")
+    not is_databricks173_or_later(),
+    reason="Explicit statistics-column layouts require DBR 17.3 or later")
 @pytest.mark.parametrize("stats_case,indexed_cols", [
     pytest.param("flat", None, id="flat-default-indexed"),
     pytest.param("flat", 1, id="flat-equal-width-indexed"),
+    pytest.param("flat", 0, id="flat-zero-indexed"),
     pytest.param("nested", None, id="nested-default-indexed"),
     pytest.param("nested", 3, id="nested-equal-width-indexed"),
+    pytest.param("mixed", None, id="nested-mixed-types"),
+    pytest.param("none", 0, id="no-indexed-columns"),
 ])
 @pytest.mark.parametrize("operation", ["ctas", "rtas", "optimize"])
 def test_delta_db_native_write_explicit_stats_columns(
@@ -837,31 +840,47 @@ def test_delta_db_native_write_explicit_stats_columns(
         "spark.sql.adaptive.enabled": "false",
     })
     table = spark_tmp_table_factory.get()
-    stats_columns = (
-        "selected" if stats_case == "flat" else "nested.high,selected,nested.low")
+    stats_columns = {
+        "flat": "selected",
+        "nested": "nested.high,selected,nested.low",
+        "mixed": "nested,selected",
+        "none": None,
+    }[stats_case]
     properties = [
-        f"'delta.dataSkippingStatsColumns' = '{stats_columns}'",
         "'delta.enableDeletionVectors' = 'false'",
     ]
+    if stats_columns is not None:
+        properties.append(f"'delta.dataSkippingStatsColumns' = '{stats_columns}'")
+    column_mapping = stats_case in ("nested", "mixed")
+    if column_mapping:
+        properties.append("'delta.columnMapping.mode' = 'name'")
     if indexed_cols is not None:
         properties.append(f"'delta.dataSkippingNumIndexedCols' = '{indexed_cols}'")
     property_sql = ", ".join(properties)
+    table_schema = (
+        "first BIGINT, selected BIGINT, "
+        "nested STRUCT<low: BIGINT, high: BIGINT, flag: BOOLEAN>")
+    nested_value = (
+        "named_struct("
+        "'low', IF(id % 4 = 0, CAST(NULL AS BIGINT), id + 2000L), "
+        "'high', id + 3000L, "
+        "'flag', IF(id % 5 = 0, CAST(NULL AS BOOLEAN), id % 2 = 0))")
 
     def setup(spark):
         if operation == "rtas":
-            spark.sql(
-                f"CREATE TABLE {table} (first BIGINT, selected BIGINT, "
-                "nested STRUCT<low: BIGINT, high: BIGINT>) USING DELTA").collect()
+            mapping_sql = (
+                " TBLPROPERTIES ('delta.columnMapping.mode' = 'name')"
+                if column_mapping else "")
+            spark.sql(f"CREATE TABLE {table} ({table_schema}) USING DELTA{mapping_sql}").collect()
         elif operation == "optimize":
             spark.sql(
-                f"CREATE TABLE {table} (first BIGINT, selected BIGINT, "
-                "nested STRUCT<low: BIGINT, high: BIGINT>) USING DELTA "
+                f"CREATE TABLE {table} ({table_schema}) USING DELTA "
                 f"TBLPROPERTIES ({property_sql})").collect()
             for start in range(0, 60, 10):
                 spark.sql(
                     f"INSERT INTO {table} "
                     "SELECT id AS first, id + 1000L AS selected, "
-                    "named_struct('low', id + 2000L, 'high', id + 3000L) AS nested "
+                    f"{nested_value} AS nested "
                     f"FROM range({start}, {start + 10})").collect()
 
     if operation != "ctas":
@@ -874,7 +893,7 @@ def test_delta_db_native_write_explicit_stats_columns(
         return spark.sql(
             f"{command} {table} USING DELTA TBLPROPERTIES ({property_sql}) AS "
             "SELECT /*+ COALESCE(1) */ id AS first, id + 1000L AS selected, "
-            "named_struct('low', id + 2000L, 'high', id + 3000L) AS nested "
+            f"{nested_value} AS nested "
             "FROM range(60)").collect()
 
     if operation == "optimize":
@@ -892,29 +911,92 @@ def test_delta_db_native_write_explicit_stats_columns(
             aqe_enabled=False)
 
     def check(spark):
-        expected_bounds = {
-            ("selected",): (1000, 1059),
-        }
-        if stats_case == "nested":
-            expected_bounds.update({
-                ("nested", "low"): (2000, 2059),
-                ("nested", "high"): (3000, 3059),
+        expected_stats = {}
+        if stats_case != "none":
+            expected_stats[("selected",)] = {
+                "bounds": (1000, 1059),
+                "null_count": 0,
+                "predicate": "selected >= 1000",
+                "count": 60,
+            }
+        if stats_case in ("nested", "mixed"):
+            expected_stats.update({
+                ("nested", "low"): {
+                    "bounds": (2001, 2059),
+                    "null_count": 15,
+                    "predicate": "nested.low >= 2001",
+                    "count": 45,
+                },
+                ("nested", "high"): {
+                    "bounds": (3000, 3059),
+                    "null_count": 0,
+                    "predicate": "nested.high >= 3000",
+                    "count": 60,
+                },
             })
-        for column_path, (lower_bound, _) in expected_bounds.items():
-            predicate = f"{'.'.join(column_path)} >= {lower_bound}"
-            assert spark.table(table).where(predicate).count() == 60
+        if stats_case == "mixed":
+            expected_stats[("nested", "flag")] = {
+                "bounds": None,
+                "null_count": 12,
+                "predicate": "nested.flag IS NULL",
+                "count": 12,
+            }
+        for expected in expected_stats.values():
+            assert spark.table(table).where(expected["predicate"]).count() == expected["count"]
 
         commit = spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first()
+        if operation == "optimize":
+            assert commit.operation == "OPTIMIZE"
+            assert int(commit.operationMetrics["numRemovedFiles"]) > 0
         location = spark.sql(f"DESCRIBE DETAIL {table}").select("location").first()[0]
         stats_rows = spark.read.json(
             f"{location}/_delta_log/{commit.version:020d}.json") \
             .where("add IS NOT NULL").select("add.stats").collect()
         assert stats_rows, f"{operation} did not commit AddFile statistics"
         stats = [json.loads(row.stats) for row in stats_rows]
-        expected_layout = (
-            {"selected": None}
-            if stats_case == "flat"
-            else {"selected": None, "nested": {"low": None, "high": None}})
+
+        metadata_rows = spark.read.json(f"{location}/_delta_log/*.json") \
+            .withColumn("log_file", f.input_file_name()) \
+            .where("metaData IS NOT NULL") \
+            .select("log_file", "metaData.schemaString").collect()
+        assert metadata_rows, f"{operation} did not commit Delta metadata"
+        metadata_schema = json.loads(max(metadata_rows, key=lambda row: row.log_file).schemaString)
+
+        def physical_path(logical_path):
+            fields = metadata_schema["fields"]
+            result = []
+            for name in logical_path:
+                field = next(field for field in fields if field["name"] == name)
+                result.append(
+                    field.get("metadata", {}).get("delta.columnMapping.physicalName", name))
+                field_type = field["type"]
+                fields = field_type["fields"] if isinstance(field_type, dict) else []
+            return tuple(result)
+
+        stats_paths = {
+            logical_path: physical_path(logical_path)
+            for logical_path in expected_stats
+        }
+        selected_name = physical_path(("selected",))[0]
+        nested_names = {
+            name: physical_path(("nested", name))[1]
+            for name in ("low", "high", "flag")
+        }
+        nested_name = physical_path(("nested",))[0]
+        expected_min_max_layout = {}
+        expected_null_count_layout = {}
+        if stats_case != "none":
+            expected_min_max_layout[selected_name] = None
+            expected_null_count_layout[selected_name] = None
+        if stats_case in ("nested", "mixed"):
+            expected_min_max_layout[nested_name] = {
+                nested_names["low"]: None,
+                nested_names["high"]: None,
+            }
+            expected_null_count_layout[nested_name] = dict(
+                expected_min_max_layout[nested_name])
+        if stats_case == "mixed":
+            expected_null_count_layout[nested_name][nested_names["flag"]] = None
 
         def assert_layout(actual, expected):
             assert list(actual) == list(expected), (
@@ -930,17 +1012,28 @@ def test_delta_db_native_write_explicit_stats_columns(
             return value
 
         for file_stats in stats:
-            for field in ("minValues", "maxValues", "nullCount"):
-                assert_layout(file_stats[field], expected_layout)
-            for column_path in expected_bounds:
-                assert stat_value(file_stats, "nullCount", column_path) == 0
-        for column_path, (expected_min, expected_max) in expected_bounds.items():
-            assert min(
-                stat_value(file_stats, "minValues", column_path)
-                for file_stats in stats) == expected_min
-            assert max(
-                stat_value(file_stats, "maxValues", column_path)
-                for file_stats in stats) == expected_max
+            assert file_stats["numRecords"] > 0
+            if stats_case == "none":
+                for field in ("minValues", "maxValues", "nullCount"):
+                    assert file_stats.get(field) is None
+            else:
+                assert_layout(file_stats["minValues"], expected_min_max_layout)
+                assert_layout(file_stats["maxValues"], expected_min_max_layout)
+                assert_layout(file_stats["nullCount"], expected_null_count_layout)
+        assert sum(file_stats["numRecords"] for file_stats in stats) == 60
+        for logical_path, expected in expected_stats.items():
+            stats_path = stats_paths[logical_path]
+            assert sum(
+                stat_value(file_stats, "nullCount", stats_path)
+                for file_stats in stats) == expected["null_count"]
+            if expected["bounds"] is not None:
+                expected_min, expected_max = expected["bounds"]
+                assert min(
+                    stat_value(file_stats, "minValues", stats_path)
+                    for file_stats in stats) == expected_min
+                assert max(
+                    stat_value(file_stats, "maxValues", stats_path)
+                    for file_stats in stats) == expected_max
 
     with_cpu_session(check, conf=conf)
 
