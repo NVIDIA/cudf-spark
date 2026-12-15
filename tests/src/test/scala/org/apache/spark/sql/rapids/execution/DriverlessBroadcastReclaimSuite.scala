@@ -167,7 +167,7 @@ class DriverlessBroadcastReclaimSuite extends AnyFunSuite with BeforeAndAfterEac
   private def rows(df: DataFrame): Seq[String] = df.collect().map(_.toString).sorted.toSeq
 
   test("with the reclaim gate off, a second collect reuses the cached build, and an ABSENT " +
-      "reclaim that detaches the build logs its line at INFO") {
+      "reclaim logs the build it detaches") {
     val listener = start(gateOn = false)
     val df = query()
     val first = rows(df)
@@ -186,14 +186,15 @@ class DriverlessBroadcastReclaimSuite extends AnyFunSuite with BeforeAndAfterEac
     val reply =
       RapidsShuffleReclaimResponseMsg(Array(ShuffleReclaimRequest(buildId, Long.MaxValue)))
     val lines = LogCaptureUtils.captureLogsFrom(
-        Seq(classOf[RapidsShuffleInternalManagerBase].getName), "INFO") {
-      // the second reclaim detaches nothing, so its line stays at DEBUG
+        Seq(classOf[RapidsShuffleInternalManagerBase].getName)) {
       (1 to 2).foreach(_ => reclaimer.poll(SparkEnv.get.executorId, _ => reply, () => false))
     }.filter(_.startsWith(s"Reclaimed shuffle $buildId "))
     assertResult(Seq(ABSENT, ABSENT))(sent.map(_.outcome))
-    assertResult(1, lines.toSeq)(lines.length)
+    assertResult(2, lines.toSeq)(lines.length)
     assert(lines.head.contains("ABSENT") && lines.head.contains(" 1 cached broadcast builds"),
       lines.head)
+    // the second reclaim finds the build gone
+    assert(lines(1).contains(" 0 cached broadcast builds"), lines(1))
     assertResult(0, "builds cached after the reclaim")(cachedBuilds)
     drain()
     assertResult(Seq.empty, "failed tasks")(listener.failedTasks)
@@ -243,7 +244,7 @@ class DriverlessBroadcastReclaimSuite extends AnyFunSuite with BeforeAndAfterEac
         "no task of the second collect reached the UDF")
       assertResult(2, "builds cached before the reclaim")(cachedBuilds)
       val lines = LogCaptureUtils.captureLogsFrom(
-          Seq(classOf[RapidsShuffleInternalManagerBase].getName), "INFO") {
+          Seq(classOf[RapidsShuffleInternalManagerBase].getName)) {
         ShuffleCleanupManagerTestUtils.releaseReclaimPolls()
         held = false
         awaitAnswered(buildId)
