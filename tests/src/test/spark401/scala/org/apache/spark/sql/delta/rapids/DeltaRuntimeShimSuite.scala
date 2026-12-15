@@ -26,7 +26,7 @@ import scala.annotation.nowarn
 import scala.collection.mutable.ArrayBuffer
 
 import com.nvidia.spark.rapids.{GpuOverrides, RapidsConf, SparkQueryCompareTestSuite}
-import com.nvidia.spark.rapids.delta.{DeltaProvider, NoDeltaProvider}
+import com.nvidia.spark.rapids.delta.{DeltaProvider, GpuStatsColumnSelection, NoDeltaProvider}
 import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.{SPARK_VERSION, SparkConf, SparkException}
@@ -47,7 +47,8 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.types.{IntegerType, StructField, StructType, VariantType}
+import org.apache.spark.sql.types.{IntegerType, LongType, MetadataBuilder, StructField, StructType,
+  VariantType}
 
 class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
   private def isDelta43: Boolean = DeltaRuntimeShim.isSupportedDelta43Version(io.delta.VERSION)
@@ -77,6 +78,29 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
       case _ => fail(s"Unexpected Delta Lake version: ${io.delta.VERSION}")
     }
     assert(provider.getClass.getSimpleName == s"$expectedProvider$$")
+  }
+
+  test("explicit stats columns select the new logical column after a physical name collision") {
+    def field(logicalName: String, physicalName: String): StructField = {
+      val metadata = new MetadataBuilder()
+        .putString("delta.columnMapping.physicalName", physicalName)
+        .build()
+      StructField(logicalName, LongType, metadata = metadata)
+    }
+
+    val schema = StructType(Seq(
+      field("amount_old", "amount"),
+      field("amount", "col-new")))
+    val deltaMetadata = Metadata(
+      schemaString = schema.json,
+      configuration = Map(
+        "delta.columnMapping.mode" -> "name",
+        "delta.dataSkippingStatsColumns" -> "amount"))
+
+    val selection = GpuStatsColumnSelection.fromMetadata(deltaMetadata, schema)
+
+    assert(selection.tableDataSchema.fieldNames === Array("col-new"))
+    assert(selection.numIndexedCols === -1)
   }
 
   test("Delta 4.2 runtime shim selection covers supported Spark versions") {

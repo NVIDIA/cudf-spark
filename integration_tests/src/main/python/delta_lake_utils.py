@@ -164,6 +164,13 @@ def is_oss_delta_lake_41_to_43():
     return is_oss_delta_lake_41_or_42() or is_supported_oss_delta_lake_43()
 
 
+def is_oss_delta_lake_33_to_43():
+    version = _loaded_delta_lake_version()
+    return (not is_databricks_runtime()
+            and isinstance(version, str)
+            and (version.startswith("3.3.") or is_oss_delta_lake_40_to_43()))
+
+
 delta_reorg_xfail = pytest.mark.xfail(
     not is_databricks_runtime()
     and not is_spark_local_mode()

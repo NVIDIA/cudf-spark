@@ -2296,36 +2296,42 @@ def test_delta_deletion_vector_count_star_after_empty_batch(
 
 @delta_lake
 @pytest.mark.parametrize(
-    "version,is_db,expected_43,expected_42_or_43,expected_41_to_43,expected_40_to_43", [
-        ("4.0.1", False, False, False, False, True),
-        ("4.1.0", False, False, False, True, True),
-        ("4.2.0", False, False, True, True, True),
-        ("4.3.0", False, True, True, True, True),
-        ("4.3.1", False, True, True, True, True),
-        ("4.3.2.0", False, True, True, True, True),
-        ("4.3.2.2", False, True, True, True, True),
-        ("4.3.2.3", False, True, True, True, True),
-        ("4.3.2.10", False, True, True, True, True),
-        ("4.3.2", False, False, False, False, False),
-        ("4.3.2.", False, False, False, False, False),
-        ("4.3.2.x", False, False, False, False, False),
-        ("4.3.2.\u0663", False, False, False, False, False),
-        ("4.3.2.2-SNAPSHOT", False, False, False, False, False),
-        ("4.3.2.2.1", False, False, False, False, False),
-        ("4.3.3", False, False, False, False, False),
-        ("4.3.", False, False, False, False, False),
-        ("4.3.x", False, False, False, False, False),
-        ("4.4.0", False, False, False, False, False),
-        (None, False, False, False, False, False),
-        ("4.3.0", True, False, False, False, False),
-        ("4.3.2.3", True, False, False, False, False),
+    "version,is_db,expected_43,expected_42_or_43,expected_41_to_43,expected_40_to_43,"
+    "expected_33_to_43", [
+        ("3.3.0", False, False, False, False, False, True),
+        ("3.3.3", False, False, False, False, False, True),
+        ("4.0.1", False, False, False, False, True, True),
+        ("4.1.0", False, False, False, True, True, True),
+        ("4.2.0", False, False, True, True, True, True),
+        ("4.3.0", False, True, True, True, True, True),
+        ("4.3.1", False, True, True, True, True, True),
+        ("4.3.2.0", False, True, True, True, True, True),
+        ("4.3.2.2", False, True, True, True, True, True),
+        ("4.3.2.3", False, True, True, True, True, True),
+        ("4.3.2.10", False, True, True, True, True, True),
+        ("4.3.2", False, False, False, False, False, False),
+        ("4.3.2.", False, False, False, False, False, False),
+        ("4.3.2.x", False, False, False, False, False, False),
+        ("4.3.2.\u0663", False, False, False, False, False, False),
+        ("4.3.2.2-SNAPSHOT", False, False, False, False, False, False),
+        ("4.3.2.2.1", False, False, False, False, False, False),
+        ("4.3.3", False, False, False, False, False, False),
+        ("4.3.", False, False, False, False, False, False),
+        ("4.3.x", False, False, False, False, False, False),
+        ("4.4.0", False, False, False, False, False, False),
+        (None, False, False, False, False, False, False),
+        ("3.3.3", True, False, False, False, False, False),
+        ("4.3.0", True, False, False, False, False, False),
+        ("4.3.2.3", True, False, False, False, False, False),
     ])
 def test_oss_delta_lake_version_classifiers(
         monkeypatch, version, is_db,
-        expected_43, expected_42_or_43, expected_41_to_43, expected_40_to_43):
+        expected_43, expected_42_or_43, expected_41_to_43, expected_40_to_43,
+        expected_33_to_43):
     monkeypatch.setattr(delta_lake_utils, "is_databricks_runtime", lambda: is_db)
     monkeypatch.setattr(delta_lake_utils, "_loaded_delta_lake_version", lambda: version)
     assert delta_lake_utils.is_supported_oss_delta_lake_43() is expected_43
     assert delta_lake_utils.is_oss_delta_lake_42_or_43() is expected_42_or_43
     assert delta_lake_utils.is_oss_delta_lake_41_to_43() is expected_41_to_43
     assert delta_lake_utils.is_oss_delta_lake_40_to_43() is expected_40_to_43
+    assert delta_lake_utils.is_oss_delta_lake_33_to_43() is expected_33_to_43
