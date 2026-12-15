@@ -20,9 +20,9 @@ import java.nio.charset.StandardCharsets
 import java.util.Arrays
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{GpuMetric, NoopMetric, NvtxRegistry, PerfIO, RapidsConf}
-import com.nvidia.spark.rapids.Arm.closeOnExcept
-import com.nvidia.spark.rapids.filecache.FileCache
+import com.nvidia.spark.rapids.{GpuMetric, NvtxRegistry, PerfIO, RapidsConf}
+import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile
+import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile.CacheKey
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.hadoop.ParquetFileWriter.MAGIC
@@ -92,35 +92,7 @@ object ParquetFooterUtils {
       inputFile: RapidsInputFile,
       metrics: Map[String, GpuMetric],
       readFooterBuffer: => HostMemoryBuffer): HostMemoryBuffer = {
-    FileCache.get.getFooter(inputFile).map { footer =>
-      metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_HITS, NoopMetric) += 1
-      metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_HITS_SIZE, NoopMetric) += footer.getLength
-      footer
-    }.getOrElse {
-      metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_MISSES, NoopMetric) += 1
-      val cacheToken = FileCache.get.startFooterCache(inputFile)
-      cacheToken.map { token =>
-        var needTokenCancel = true
-        try {
-          closeOnExcept(readFooterBuffer) { footer =>
-            metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_MISSES_SIZE, NoopMetric) +=
-              footer.getLength
-            token.complete(footer.slice(0, footer.getLength))
-            needTokenCancel = false
-            footer
-          }
-        } finally {
-          if (needTokenCancel) {
-            token.cancel()
-          }
-        }
-      }.getOrElse {
-        closeOnExcept(readFooterBuffer) { footer =>
-          metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_MISSES_SIZE, NoopMetric) +=
-            footer.getLength
-          footer
-        }
-      }
-    }
+    CachedRapidsInputFile.wrap(inputFile, metrics)
+      .getOrLoad(CacheKey.footer(), () => readFooterBuffer)
   }
 }

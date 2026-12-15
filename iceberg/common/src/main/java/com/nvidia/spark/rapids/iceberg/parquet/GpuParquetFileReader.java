@@ -23,7 +23,8 @@ import java.util.function.Function;
 
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
-import com.nvidia.spark.rapids.fileio.RapidsInputFiles;
+import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile;
+import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile.CacheKey;
 import com.nvidia.spark.rapids.iceberg.parquet.converter.ToIcebergShaded;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.parquet.HMBInputFile;
@@ -41,18 +42,15 @@ import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
 import org.apache.iceberg.shaded.org.apache.parquet.io.SeekableInputStream;
 
 /**
- * Metadata needed by GPU Iceberg scans. Footer bytes come from FileCache or PerfIO readTail;
- * the parsed footer is retained by this reader. Iceberg evaluates row-group predicates using
- * the direct metadata providers below backed by {@link CachedRapidsInputFile}, without opening
- * a CPU ParquetFileReader.
+ * Metadata needed by GPU Iceberg scans. Footers, dictionaries, and bloom filters are served
+ * through {@link CachedRapidsInputFile} (backed directly by {@code FileCache}) without opening
+ * a CPU ParquetFileReader. The parsed footer is retained by this reader.
  * Each scan task owns a reader and its codec factory; dictionary stores must close before the reader.
  */
 public final class GpuParquetFileReader implements Closeable {
-  private final RapidsInputFile inputFile;
-  private final RapidsInputFile cachedInputFile;
+  private final CachedRapidsInputFile inputFile;
   private final Path filePath;
   private final ParquetReadOptions options;
-  private final scala.collection.immutable.Map<String, GpuMetric> metrics;
   private ParquetMetadata footer;
 
   public GpuParquetFileReader(RapidsInputFile inputFile, ParquetReadOptions options,
@@ -62,17 +60,16 @@ public final class GpuParquetFileReader implements Closeable {
 
   public GpuParquetFileReader(RapidsInputFile inputFile, Path filePath,
       ParquetReadOptions options, scala.collection.immutable.Map<String, GpuMetric> metrics) {
-    this.inputFile = inputFile;
-    this.cachedInputFile = RapidsInputFiles.cached(inputFile, metrics);
+    this.inputFile = CachedRapidsInputFile.wrap(inputFile, metrics);
     this.filePath = filePath;
     this.options = options;
-    this.metrics = metrics;
   }
 
   public ParquetMetadata getFooter() {
     if (footer == null) {
-      try (HostMemoryBuffer buffer = ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-          () -> ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) {
+      try (HostMemoryBuffer buffer = inputFile.getOrLoad(CacheKey.footer(),
+          () -> ParquetFooterUtils.readFooterBufferFromInputFile(
+              inputFile.getDelegate(), filePath))) {
         InputFile footerFile = ToIcebergShaded.shade(new HMBInputFile(buffer));
         try (SeekableInputStream stream = footerFile.newStream()) {
           // The public parser preserves schema, key-value metadata and the options' split filter.
@@ -101,17 +98,17 @@ public final class GpuParquetFileReader implements Closeable {
   public Function<BlockMetaData, GpuParquetDictionaryPageReadStore> getDictionaryReaders(
       GpuMetric localDictLoadTime, int headerReadBytes, int maxInitialReadBytes,
       int maxPageBytes) {
-    return GpuParquetDictionaryPageReadStore.factory(cachedInputFile, options, localDictLoadTime,
+    return GpuParquetDictionaryPageReadStore.factory(inputFile, options, localDictLoadTime,
         headerReadBytes, maxInitialReadBytes, maxPageBytes);
   }
 
   public Function<BlockMetaData, BloomFilterReader> getBloomFilterReaders() {
-    return GpuParquetBloomFilterReader.factory(cachedInputFile);
+    return GpuParquetBloomFilterReader.factory(inputFile);
   }
 
   public Function<BlockMetaData, BloomFilterReader> getBloomFilterReaders(
       GpuMetric localBloomLoadTime) {
-    return GpuParquetBloomFilterReader.factory(cachedInputFile, localBloomLoadTime);
+    return GpuParquetBloomFilterReader.factory(inputFile, localBloomLoadTime);
   }
 
   @Override
