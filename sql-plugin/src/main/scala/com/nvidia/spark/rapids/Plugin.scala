@@ -251,7 +251,7 @@ object RapidsPluginUtils extends Logging {
 
   /** Default-profile CPU task capacity, including Spark 4.3 fractional CPU amounts. */
   def getTaskSlots(conf: SparkConf, executorCores: Int): Int = {
-    val configured = BigDecimal(conf.get("spark.task.cpus", "1"))
+    val configured = BigDecimal(conf.get("spark.task.cpus", "1").trim)
     // Preserve the Python worker budget's fallback for legacy nonpositive settings.
     val taskCpus = if (configured > 0) configured else BigDecimal(1)
     // Decimal division avoids losing a slot to binary rounding, e.g. 1 / 0.1.

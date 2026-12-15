@@ -153,13 +153,13 @@ object ExecutorBroadcastFaultSupport {
     require(context.isLocal, "Local task capacity requires a local Spark scheduler")
     // defaultParallelism controls partition counts and can differ from scheduler capacity.
     val cores = context.schedulerBackend.asInstanceOf[LocalSchedulerBackend].totalCores
-    val taskCpus = BigDecimal(context.getConf.get("spark.task.cpus", "1"))
+    val taskCpus = BigDecimal(context.getConf.get("spark.task.cpus", "1").trim)
     BigDecimal(cores).quot(taskCpus).min(BigDecimal(Int.MaxValue)).toInt
   }
 
   private[testing] def awaitParallelBuildSlots(session: SparkSession): Unit = {
     val context = session.sparkContext
-    val taskCores = BigDecimal(context.getConf.get("spark.task.cpus", "1"))
+    val taskCores = BigDecimal(context.getConf.get("spark.task.cpus", "1").trim)
     if (context.isLocal) {
       require(localTaskSlots(session) >= 2,
         "Parallel build test requires two local CPU task slots")

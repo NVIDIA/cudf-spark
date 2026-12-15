@@ -63,8 +63,10 @@ class RapidsPluginUtilsSuite extends AnyFunSuite {
     val cases = Table(
       ("cores", "taskCpus", "expected"),
       (4, "1", 4),
+      (4, " 1 ", 4),
       (4, "2", 2),
       (4, "0.5", 8),
+      (4, " \t0.5\n ", 8),
       (4, "1.5", 2),
       (1, "0.1", 10),
       (1, "1.000000001", 0),

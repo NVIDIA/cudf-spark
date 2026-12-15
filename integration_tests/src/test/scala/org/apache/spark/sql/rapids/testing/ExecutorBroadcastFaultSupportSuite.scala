@@ -60,13 +60,14 @@ class ExecutorBroadcastFaultSupportSuite extends AnyFunSuite {
 
   private val fractionalCases = if (classOf[org.apache.spark.TaskContext].getMethods
       .exists(_.getName == "cpuAmount")) {
-    Seq((1, 4, "0.5", 2), (3, 1, "1.5", 2))
+    Seq((1, 4, "0.5", 2), (1, 4, " 0.5 ", 2), (3, 1, "1.5", 2))
   } else {
     Seq.empty
   }
 
   private val taskSlotCases = Seq(
     (1, 4, "1", 1),
+    (1, 4, " 1 ", 1),
     (2, 1, "1", 2),
     (2, 4, "2", 1),
     (4, 1, "2", 2)) ++ fractionalCases
