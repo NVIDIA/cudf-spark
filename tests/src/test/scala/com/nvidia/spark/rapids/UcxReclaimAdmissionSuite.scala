@@ -38,9 +38,12 @@ class UcxReclaimAdmissionSuite extends AnyFunSuite {
     .set(modeKey, "UCX")
     .set(gateKey, "shuffle")
 
-  private def refusal(conf: SparkConf, isDataBricks: Boolean): Option[String] = {
+  private def refusal(
+      conf: SparkConf,
+      isDataBricks: Boolean,
+      part: Part.Value = Part.Shuffle): Option[String] = {
     val rapidsConf = new RapidsConf(conf)
-    UcxShuffleReclaim.refusal(Part.Shuffle, rapidsConf.queryEndReclaimPolicy, rapidsConf, conf,
+    UcxShuffleReclaim.refusal(part, rapidsConf.queryEndReclaimPolicy, rapidsConf, conf,
       isDataBricks)
   }
 
@@ -60,12 +63,13 @@ class UcxReclaimAdmissionSuite extends AnyFunSuite {
       RapidsConf.RECLAIM_ON_QUERY_END.key)
   }
 
-  test("the policy key parses an empty list and shuffle, and rejects an unknown name") {
+  test("the policy key parses an empty list, shuffle and broadcast, and rejects an unknown name") {
     val policyKey = RapidsConf.RECLAIM_ON_QUERY_END.key
     def parts(value: String): Set[Part.Value] =
       new RapidsConf(new SparkConf(false).set(policyKey, value)).queryEndReclaimPolicy.parts
     assertResult(Set.empty)(parts(""))
     assertResult(Set(Part.Shuffle))(parts(" shuffle "))
+    assertResult(Set(Part.Shuffle, Part.Broadcast))(parts("shuffle, broadcast"))
     val e = intercept[IllegalArgumentException](parts("shuffle,nope"))
     assert(e.getMessage.contains(policyKey) && e.getMessage.contains("nope"), e.getMessage)
   }
@@ -81,6 +85,17 @@ class UcxReclaimAdmissionSuite extends AnyFunSuite {
     assert(pollAdmitted(broadcastAlone))
     assertRefusalNames(UcxShuffleReclaim.refusal(Part.Shuffle, broadcastAlone, rapidsConf, conf,
       isDataBricks = false), RapidsConf.RECLAIM_ON_QUERY_END.key)
+  }
+
+  test("broadcast needs Spark's cleaner to track references and to block, and shuffle does not") {
+    val both = base.clone.set(gateKey, "shuffle,broadcast")
+    assertResult(None)(refusal(both, isDataBricks = false, Part.Broadcast))
+    Seq("spark.cleaner.referenceTracking", "spark.cleaner.referenceTracking.blocking").foreach {
+      key =>
+        val off = both.clone.set(key, "false")
+        assertRefusalNames(refusal(off, isDataBricks = false, Part.Broadcast), s"$key is false")
+        assertResult(None)(refusal(off, isDataBricks = false))
+    }
   }
 
   test("MULTITHREADED mode refuses, with a reason that names MULTITHREADED") {

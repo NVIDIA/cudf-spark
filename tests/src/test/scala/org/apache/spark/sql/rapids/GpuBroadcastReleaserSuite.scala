@@ -1,0 +1,108 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.rapids
+
+import ai.rapids.cudf.Rmm
+import com.nvidia.spark.rapids.{DatabricksShimVersion, LogCaptureUtils, ShimLoader, TestUtils}
+import com.nvidia.spark.rapids.shims.SparkShimImpl
+import org.scalatest.concurrent.Eventually.eventually
+import org.scalatest.concurrent.PatienceConfiguration.{Interval, Timeout}
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Millis, Seconds, Span}
+
+import org.apache.spark.{SparkConf, SparkEnv}
+import org.apache.spark.scheduler.SparkListenerEvent
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.functions.{broadcast, col}
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, SerializeConcatHostBuffersDeserializeBatch}
+import org.apache.spark.storage.BroadcastBlockId
+
+/**
+ * The UCX query-end release of a regular GPU broadcast, in local mode, where the tasks read the
+ * driver's own value.
+ */
+class GpuBroadcastReleaserSuite extends AnyFunSuite {
+  import GpuBroadcastReleaserSuite._
+
+  /** Runs a broadcast join, and returns its GPU broadcast's id and value, and nothing else. */
+  private def runJoin(spark: SparkSession): (Long, SerializeConcatHostBuffersDeserializeBatch) = {
+    val build = spark.range(0, BuildRows, 1, 2).selectExpr("id AS bk", "id * 3 AS bv")
+    val probe = spark.range(0, ProbeRows, 1, 2)
+      .selectExpr(s"(id * 7) % $BuildRows AS pk", "id AS pv")
+    val df = probe.join(broadcast(build), col("pk") === col("bk")).where(col("pv") % 1000 === 0)
+    assert(df.collect().nonEmpty)
+    val exchanges = SparkShimImpl.findOperators(df.queryExecution.executedPlan,
+      _.isInstanceOf[GpuBroadcastExchangeExec])
+    assertResult(1, "GPU broadcasts")(exchanges.size)
+    val broadcasted = exchanges.head.executeBroadcast[SerializeConcatHostBuffersDeserializeBatch]()
+    (broadcasted.id, broadcasted.value)
+  }
+
+  private def waitFor(check: => Unit): Unit =
+    eventually(Timeout(Span(WaitSeconds, Seconds)), Interval(Span(200, Millis)))(check)
+
+  test("an executor's next poll closes the value of a cleaned GPU broadcast, which the test " +
+      "holds so that no GC can") {
+    assume(!ShimLoader.getShimVersion.isInstanceOf[DatabricksShimVersion],
+      "the UCX query-end reclaim does not run on Databricks")
+    val conf = new SparkConf()
+      .set("spark.shuffle.manager", ShimLoader.getRapidsShuffleManagerClass)
+      .set("spark.rapids.shuffle.mode", "UCX")
+      .set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.driverlessBroadcast.enabled", "false")
+      .set("spark.rapids.memory.reclaimOnQueryEnd", "broadcast")
+    TestUtils.withGpuSparkSession(conf) { spark =>
+      // what earlier suites left for the GC goes first
+      System.gc()
+      System.runFinalization()
+      val baseline = Rmm.getTotalBytesAllocated
+      val (id, value) = runJoin(spark)
+      val gpuBytes = value.heldBytes._1
+      assert(gpuBytes > 0 && Rmm.getTotalBytesAllocated > baseline, "no GPU batch was built")
+      GpuBroadcastReleaser.release(Array(id), () => true)
+      assertResult(gpuBytes, "GPU bytes after a release that was stopped")(value.heldBytes._1)
+      // the end event keeps the query's plan, and its broadcast, until another event follows it
+      spark.sparkContext.listenerBus.post(Nudge)
+      spark.sparkContext.listenerBus.waitUntilEmpty(WaitSeconds * 1000L)
+      val lines = LogCaptureUtils.captureLogsFrom(
+          Seq(GpuBroadcastReleaser.getClass.getName.stripSuffix("$"))) {
+        waitFor {
+          System.gc()
+          assert(SparkEnv.get.blockManager.getStatus(BroadcastBlockId(id)).isEmpty,
+            s"ContextCleaner has not removed broadcast $id")
+        }
+        waitFor(assert(Rmm.getTotalBytesAllocated <= baseline, "the GPU batch is still allocated"))
+        // returns once the executor plugin stopped, and the poll thread with it
+        spark.stop()
+      }.filter(_.startsWith(s"Released GPU broadcast $id:"))
+      assertResult(1, lines.toSeq)(lines.length)
+      assert(lines.head.contains(s"its GPU batch, $gpuBytes bytes"), lines.head)
+      intercept[IllegalStateException](value.batch)
+    }
+  }
+}
+
+object GpuBroadcastReleaserSuite {
+  val BuildRows = 100000L
+  val ProbeRows = 20000L
+  val WaitSeconds = 60L
+
+  /** An event that no listener acts on, and that no event log records. */
+  object Nudge extends SparkListenerEvent {
+    override protected[spark] def logEvent: Boolean = false
+  }
+}

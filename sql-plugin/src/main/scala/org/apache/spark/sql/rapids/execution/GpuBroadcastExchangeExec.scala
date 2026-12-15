@@ -60,10 +60,9 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * Class that is used to broadcast results (a contiguous host batch) to executors.
  *
  * This is instantiated in the driver, serialized to an output stream provided by Spark
- * to broadcast, and deserialized on the executor. Both the driver's and executor's copies
- * are cleaned via GC. Because Spark closes `AutoCloseable` broadcast results after spilling
- * to disk, this class does not subclass `AutoCloseable`. Instead we implement a `closeInternal`
- * method only to be triggered via GC.
+ * to broadcast, and deserialized on the executor. Because Spark closes `AutoCloseable` broadcast
+ * results after spilling to disk, this class does not subclass `AutoCloseable`. Instead
+ * `closeInternal` frees a copy, at the points its own doc lists.
  *
  * @param data host data populated for a broadcast that has column, otherwise it is null.
  *             It is transient because we want the executor to deserialize its `data` from Spark's
@@ -312,10 +311,19 @@ class SerializeConcatHostBuffersDeserializeBatch(
 
   def dataSize: Long = dataLen
 
+  /** The bytes of the GPU batch and of the host copy that this holds, 0 for each it lacks. */
+  private[rapids] def heldBytes: (Long, Long) = this.synchronized {
+    val gpuBytes = if (batchInternal == null) 0L else batchInternal.sizeInBytes
+    (gpuBytes, if (data == null) 0L else dataLen)
+  }
+
   /**
-   * This method is meant to only be called from `finalize` and it is not a regular
-   * AutoCloseable.close because we do not want Spark to close `batchInternal` when it spills
-   * the broadcast block's host torrent data.
+   * Frees the GPU batch, the cached hash tables and the host copy, and makes every later read
+   * throw. It is not a regular AutoCloseable.close because we do not want Spark to close
+   * `batchInternal` when it spills the broadcast block's host torrent data. Its callers are
+   * `finalize`, `GpuBroadcastHelper.asRDD` when the task that deserialized its own copy
+   * completes, and `GpuBroadcastReleaser` once Spark's ContextCleaner has cleaned the broadcast,
+   * when no plan can read it again.
    *
    * Reference: https://github.com/NVIDIA/spark-rapids/issues/8602
    *

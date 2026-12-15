@@ -552,12 +552,19 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
 
   val RECLAIM_ON_QUERY_END = conf("spark.cudf.memory.reclaimOnQueryEnd")
     .doc("A comma-separated list of what the plugin frees when a SQL query ends, empty by " +
-      "default. Its one name, shuffle, makes the RAPIDS Shuffle Manager reclaim each GPU " +
+      "default: shuffle, broadcast, or both. Each takes effect only when " +
+      "spark.cudf.shuffle.mode is UCX, the RAPIDS Shuffle Manager is configured and " +
+      "spark.cudf.sql.mode is executeOnGPU, and never on Databricks. Any other setup logs one " +
+      "warning for each name and frees nothing for it. broadcast makes each executor free its " +
+      "copy of a GPU broadcast exchange's data, on the GPU and in host memory, within about a " +
+      "second of Spark's ContextCleaner cleaning the broadcast, instead of at the executor's " +
+      "own garbage collection. The cleaner finds a broadcast only after a garbage collection " +
+      "on the driver, which Spark forces every spark.cleaner.periodicGC.interval. broadcast " +
+      "also needs spark.cleaner.referenceTracking and spark.cleaner.referenceTracking.blocking " +
+      "at their default, true. shuffle makes the RAPIDS Shuffle Manager reclaim each GPU " +
       "shuffle once the SQL query that wrote it has ended: the executors free the shuffle's " +
-      "buffers, and the driver clears its map outputs and keeps the shuffle registered. It " +
-      "takes effect only when spark.cudf.shuffle.mode is UCX, the RAPIDS Shuffle Manager is " +
-      "configured and spark.cudf.sql.mode is executeOnGPU, and never on Databricks. Any other " +
-      "setup logs one warning and reclaims nothing. Name shuffle only when queries run one at " +
+      "buffers, and the driver clears its map outputs and keeps the shuffle registered. " +
+      "Name shuffle only when queries run one at " +
       "a time, share no DataFrame and return no results through toLocalIterator, as in a power " +
       "test that runs independent queries one after another. A shuffle waits for Spark's own " +
       "cleanup, as it does when the list leaves shuffle out, when Spark marks its map stage " +

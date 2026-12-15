@@ -21,11 +21,14 @@ import com.nvidia.spark.rapids.QueryEndReclaimPolicy.Part
 import org.apache.spark.{SparkConf, SparkContext}
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.rapids.{GpuBroadcastCleanerListener, GpuShuffleEnv,
-  GpuShuffleRegistry, UcxSqlEndListener}
+import org.apache.spark.sql.rapids.{GpuBroadcastCleanerListener, GpuBroadcastReleaser,
+  GpuShuffleEnv, GpuShuffleRegistry, UcxSqlEndListener}
 
 /** The checks that decide which parts of the query-end reclaim run in UCX mode. */
 private[rapids] object UcxShuffleReclaim {
+  private val CleanerTrackingKey = "spark.cleaner.referenceTracking"
+  private val CleanerBlockingKey = "spark.cleaner.referenceTracking.blocking"
+
   /**
    * Why the UCX reclaim of a part must not run, or None when it may. The driver plugin and the
    * executor plugin both call this, so the two sides agree. It reads the configured shuffle
@@ -34,7 +37,8 @@ private[rapids] object UcxShuffleReclaim {
    * @param part the part of the policy to check
    * @param policy the parts that the policy names
    * @param conf the RAPIDS configuration
-   * @param sparkConf the Spark configuration, which names the shuffle manager
+   * @param sparkConf the Spark configuration, which names the shuffle manager and how Spark's
+   *                  ContextCleaner runs
    * @param isDataBricks whether the plugin runs on a Databricks shim
    * @return the first check that failed, with the configured value it found, or None
    */
@@ -60,6 +64,12 @@ private[rapids] object UcxShuffleReclaim {
     } else if (!conf.isSqlExecuteOnGPU) {
       // no GPU is set up then, so the executor's reclaim endpoint could not start its thread
       Some(s"$notRun: ${RapidsConf.SQL_MODE.key} is not executeOnGPU")
+    } else if (part == Part.Broadcast && !sparkConf.getBoolean(CleanerTrackingKey, true)) {
+      Some(s"$notRun: $CleanerTrackingKey is false, so Spark cleans no broadcast")
+    } else if (part == Part.Broadcast && !sparkConf.getBoolean(CleanerBlockingKey, true)) {
+      // an executor could release a value while its block stays, and evicting that block fails
+      Some(s"$notRun: $CleanerBlockingKey is false, so Spark can report a broadcast cleaned " +
+        "before the executors removed its blocks")
     } else {
       None
     }
@@ -167,8 +177,10 @@ private[rapids] object UcxShuffleReclaimExecutor extends Logging {
     if (UcxShuffleReclaim.pollAdmitted(conf.queryEndReclaimPolicy, conf, sparkConf,
         VersionUtils.isDataBricks)) {
       logInfo("Initializing shuffle reclaim endpoint for UCX mode")
+      // the driver names cleaned GPU broadcasts only when it admits the broadcast part
       val endpoint = new ShuffleCleanupEndpoint(pluginContext, ucxReclaimer =
-        Some(new UcxCatalogReclaimer(send = UcxCatalogReclaimer.sendTo(pluginContext))))
+        Some(new UcxCatalogReclaimer(send = UcxCatalogReclaimer.sendTo(pluginContext),
+          releaseBroadcasts = GpuBroadcastReleaser.release)))
       endpoint.start()
       Some(endpoint)
     } else {
