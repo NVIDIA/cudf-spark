@@ -38,6 +38,7 @@ class ShuffleCleanupManagerSuite extends AnyFunSuite with BeforeAndAfterEach {
   private val shuffle1 = 4101
   private val shuffle2 = 4102
   private val shuffle3 = 4103
+  private val broadcast1 = 4201L
   private val execution1 = 51L
   private val execution2 = 52L
   private val w1 = 900L
@@ -220,6 +221,22 @@ class ShuffleCleanupManagerSuite extends AnyFunSuite with BeforeAndAfterEach {
     val warned = lines.filter(_.contains("with NO executor result reported"))
     assertResult(1, lines.mkString("\n"))(warned.size)
     assert(warned.head.contains(s"$shuffle2"), warned.head)
+  }
+
+  test("a cleaned broadcast goes to each executor at one poll, until it expires 5 minutes " +
+      "after its cleaning") {
+    val h = new Harness(_ => true)
+    def released(executorId: String): Seq[Long] =
+      h.manager.handleReclaimPoll(executorId).broadcastIds.toSeq
+    h.manager.releaseBroadcast(broadcast1)
+    assertResult(Seq(broadcast1))(released("e1"))
+    assertResult(Seq.empty)(released("e1"))
+    h.now.set(fiveMinutesMs)
+    h.manager.runTick()
+    assertResult(Seq(broadcast1))(released("e2"))
+    h.now.set(fiveMinutesMs + 1)
+    h.manager.runTick()
+    assertResult(Seq.empty)(released("e3"))
   }
 
   test("a held poll hands out no request until the release") {

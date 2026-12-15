@@ -1,0 +1,49 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.rapids
+
+import scala.collection.mutable.ArrayBuffer
+
+import org.mockito.ArgumentCaptor
+import org.mockito.Mockito.{verify, when}
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatestplus.mockito.MockitoSugar.mock
+
+import org.apache.spark.{CleanerListener, ContextCleaner, SparkContext}
+
+class GpuBroadcastCleanerListenerSuite extends AnyFunSuite {
+  test("the cleaner listener forwards each recorded GPU broadcast once, and nothing after the " +
+      "driver plugin shuts down") {
+    val cleaner = mock[ContextCleaner]
+    val sc = mock[SparkContext]
+    when(sc.cleaner).thenReturn(Some(cleaner))
+    val forwarded = new ArrayBuffer[Long]()
+    GpuBroadcastCleanerListener.init(sc, forwarded += _)
+    try {
+      GpuBroadcastCleanerListener.attach()
+      val attached = ArgumentCaptor.forClass(classOf[CleanerListener])
+      verify(cleaner).attachListener(attached.capture())
+      Seq(7L, 8L).foreach(GpuBroadcastCleanerListener.register)
+      Seq(5L, 7L, 7L).foreach(attached.getValue.broadcastCleaned)
+      GpuBroadcastCleanerListener.shutdown()
+      attached.getValue.broadcastCleaned(8L)
+      assertResult(Seq(7L))(forwarded)
+    } finally {
+      GpuBroadcastCleanerListener.shutdown()
+    }
+  }
+}

@@ -52,6 +52,7 @@ import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, Exchange}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.rapids.GpuBroadcastCleanerListener
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -670,6 +671,10 @@ abstract class GpuBroadcastExchangeExecBase(
         NvtxIdWithMetrics(NvtxRegistry.BROADCAST, broadcastTime) {
           // Broadcast the relation
           sparkContext.broadcast(broadcastResult)
+      }
+      // an empty relation holds no GPU memory
+      if (broadcastResult.isInstanceOf[SerializeConcatHostBuffersDeserializeBatch]) {
+        GpuBroadcastCleanerListener.register(broadcasted.id)
       }
       broadcasted
     }

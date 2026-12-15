@@ -90,6 +90,8 @@ import org.apache.spark.sql.rapids.execution.TrampolineUtil
  * Under UCX, the manager clears the map outputs of each GPU shuffle that an ended SQL execution
  * wrote, on its own thread, and keeps the shuffle registered. Each executor then gets the
  * shuffle, with the execution's task-id watermark, at its polls until it reports a result.
+ * Each executor also gets, at one poll, the id of each GPU broadcast that Spark's ContextCleaner
+ * cleaned.
  *
  * @param clock the current time in milliseconds
  * @param postEvent posts an event to the listener bus
@@ -134,6 +136,10 @@ class ShuffleCleanupManager(
    * expires. A later execution's clear of the same shuffle replaces its request.
    */
   private val pendingReclaims = new ConcurrentHashMap[Int, ShuffleCleanupManager.PendingReclaim]()
+
+  /** The GPU broadcasts that Spark's ContextCleaner cleaned, by id, until each expires. */
+  private val cleanedBroadcasts =
+    new ConcurrentHashMap[Long, ShuffleCleanupManager.CleanedBroadcast]()
 
   /**
    * Scheduled executor for periodic stale entry cleanup.
@@ -323,13 +329,27 @@ class ShuffleCleanupManager(
   }
 
   /**
-   * Handle a UCX executor's poll for shuffles to reclaim.
+   * Hands a GPU broadcast that Spark's ContextCleaner cleaned to each executor at its next poll,
+   * so that the executor can release its value. ContextCleaner's thread calls this, so it neither
+   * blocks nor throws.
+   *
+   * @param broadcastId the cleaned broadcast's id
+   */
+  def releaseBroadcast(broadcastId: Long): Unit = {
+    cleanedBroadcasts.put(broadcastId, new ShuffleCleanupManager.CleanedBroadcast(clock()))
+    logDebug(s"Cleaned GPU broadcast $broadcastId goes to each executor at its next poll")
+  }
+
+  /**
+   * Handle a UCX executor's poll for shuffles to reclaim and broadcasts to release.
    *
    * @param executorId the executor polling for work
-   * @return the requests that the executor has not reported a result for
+   * @return the requests that the executor has not reported a result for, and the cleaned
+   *         broadcasts that no earlier reply to the executor named
    */
   def handleReclaimPoll(executorId: String): RapidsShuffleReclaimResponseMsg = {
     val requests = new ArrayBuffer[ShuffleReclaimRequest]()
+    val broadcastIds = new ArrayBuffer[Long]()
     if (!reclaimPollsHeld) {
       val iter = pendingReclaims.entrySet().iterator()
       while (iter.hasNext) {
@@ -339,12 +359,24 @@ class ShuffleCleanupManager(
           requests += ShuffleReclaimRequest(entry.getKey, pending.watermark)
         }
       }
+      // no result comes back for a broadcast, so its id goes to each executor once
+      val broadcasts = cleanedBroadcasts.entrySet().iterator()
+      while (broadcasts.hasNext) {
+        val entry = broadcasts.next()
+        if (entry.getValue.sentTo.add(executorId)) {
+          broadcastIds += entry.getKey
+        }
+      }
     }
     if (requests.nonEmpty) {
       logDebug(s"Sending ${requests.size} shuffles to executor $executorId to reclaim: " +
         s"${requests.map(_.shuffleId).mkString(", ")}")
     }
-    RapidsShuffleReclaimResponseMsg(requests.toArray)
+    if (broadcastIds.nonEmpty) {
+      logDebug(s"Sending ${broadcastIds.size} cleaned broadcasts to executor $executorId to " +
+        s"release: ${broadcastIds.mkString(", ")}")
+    }
+    RapidsShuffleReclaimResponseMsg(requests.toArray, broadcastIds.toArray)
   }
 
   /**
@@ -371,7 +403,10 @@ class ShuffleCleanupManager(
     }
   }
 
-  /** Removes each UCX request older than `staleEntryMaxAgeMs`, answered or not. */
+  /**
+   * Removes each UCX request older than `staleEntryMaxAgeMs`, answered or not, and each cleaned
+   * broadcast as old, whichever executors it reached.
+   */
   private def expireReclaims(): Unit = {
     val now = clock()
     val iter = pendingReclaims.entrySet().iterator()
@@ -391,6 +426,12 @@ class ShuffleCleanupManager(
         }
         // by value, so a later request for the shuffle stays
         pendingReclaims.remove(entry.getKey, pending)
+      }
+    }
+    val broadcasts = cleanedBroadcasts.values().iterator()
+    while (broadcasts.hasNext) {
+      if (now - broadcasts.next().cleanedAtMs > staleEntryMaxAgeMs) {
+        broadcasts.remove()
       }
     }
   }
@@ -415,6 +456,7 @@ class ShuffleCleanupManager(
     pendingCleanup.clear()
     reportedExecutors.clear()
     pendingReclaims.clear()
+    cleanedBroadcasts.clear()
   }
 
   // Test hooks for the UCX reclaim. The driver's clear, the executors' polls and a running job
@@ -428,7 +470,7 @@ class ShuffleCleanupManager(
   /** Open unless a test holds the driver's clears. */
   @volatile private var driverStepsOpen = new CountDownLatch(0)
 
-  /** Makes each UCX poll hand out no request, until the release below. */
+  /** Makes each UCX poll hand out no request and no broadcast, until the release below. */
   private[rapids] def holdReclaimPollsForTesting(): Unit = {
     reclaimPollsHeld = true
   }
@@ -490,5 +532,15 @@ object ShuffleCleanupManager {
   private final class PendingReclaim(val watermark: Long, val registeredAtMs: Long) {
     /** The executors that reported a result for this watermark. */
     val reported: JSet[String] = ConcurrentHashMap.newKeySet[String]()
+  }
+
+  /**
+   * A GPU broadcast that Spark's ContextCleaner cleaned, which each executor releases.
+   *
+   * @param cleanedAtMs when the driver learned of the cleaning
+   */
+  private final class CleanedBroadcast(val cleanedAtMs: Long) {
+    /** The executors whose poll replies named the broadcast. */
+    val sentTo: JSet[String] = ConcurrentHashMap.newKeySet[String]()
   }
 }

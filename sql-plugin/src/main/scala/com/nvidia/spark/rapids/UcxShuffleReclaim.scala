@@ -21,7 +21,8 @@ import com.nvidia.spark.rapids.QueryEndReclaimPolicy.Part
 import org.apache.spark.{SparkConf, SparkContext}
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.rapids.{GpuShuffleEnv, GpuShuffleRegistry, UcxSqlEndListener}
+import org.apache.spark.sql.rapids.{GpuBroadcastCleanerListener, GpuShuffleEnv,
+  GpuShuffleRegistry, UcxSqlEndListener}
 
 /** The checks that decide which parts of the query-end reclaim run in UCX mode. */
 private[rapids] object UcxShuffleReclaim {
@@ -81,9 +82,11 @@ private[rapids] object UcxShuffleReclaim {
 private[rapids] object UcxShuffleReclaimDriver extends Logging {
   /**
    * Starts the manager that answers the executors' polls when `UcxShuffleReclaim.pollAdmitted`
-   * admits them, and, when `UcxShuffleReclaim.refusal` admits the shuffle part, the GPU shuffle
-   * registry and the UCX listener on the shared listener queue, as MULTITHREADED's listener
-   * is. Logs the shuffle part's refusal when the policy names it.
+   * admits them. When `UcxShuffleReclaim.refusal` admits the broadcast part, starts recording
+   * GPU broadcasts, whose cleaner listener the driver plugin attaches in registerMetrics. When it
+   * admits the shuffle part, starts the GPU shuffle registry and the UCX listener on the shared
+   * listener queue, as MULTITHREADED's listener is. Logs each part's refusal when the policy
+   * names it.
    *
    * @return the listener it registered, which the driver plugin shuts down
    */
@@ -95,6 +98,16 @@ private[rapids] object UcxShuffleReclaimDriver extends Logging {
     val isDataBricks = VersionUtils.isDataBricks
     if (UcxShuffleReclaim.pollAdmitted(policy, conf, sparkConf, isDataBricks)) {
       ShuffleCleanupManager.init(sc)
+    }
+    UcxShuffleReclaim.refusal(Part.Broadcast, policy, conf, sparkConf, isDataBricks) match {
+      case None =>
+        GpuBroadcastCleanerListener.init(sc, broadcastId =>
+          Option(ShuffleCleanupManager.get).foreach(_.releaseBroadcast(broadcastId)))
+        logInfo("Recording GPU broadcasts for UCX broadcast reclaim")
+      case Some(reason) =>
+        if (policy.parts.contains(Part.Broadcast)) {
+          logWarning(reason)
+        }
     }
     UcxShuffleReclaim.refusal(Part.Shuffle, policy, conf, sparkConf, isDataBricks) match {
       case None =>

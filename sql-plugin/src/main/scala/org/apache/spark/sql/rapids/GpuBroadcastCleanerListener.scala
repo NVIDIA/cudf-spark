@@ -1,0 +1,106 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.rapids
+
+import java.util.{Set => JSet}
+import java.util.concurrent.ConcurrentHashMap
+
+import org.apache.spark.{CleanerListener, SparkContext}
+
+/**
+ * Hands the id of each GPU broadcast that Spark's ContextCleaner cleaned to the UCX query-end
+ * reclaim. The cleaner reports a broadcast once no plan can read it, after every executor
+ * removed its blocks. It calls this on its one thread, inside a catch that skips the listeners
+ * after a throw, so this neither blocks nor throws.
+ *
+ * Note: This file is placed in org.apache.spark.sql.rapids package to access the private[spark]
+ * CleanerListener and SparkContext.cleaner.
+ *
+ * @param broadcastIds the ids of the GPU broadcasts not yet cleaned
+ * @param forward hands a cleaned GPU broadcast's id to the reclaim
+ */
+private[rapids] class GpuBroadcastCleanerListener(
+    broadcastIds: JSet[Long],
+    forward: Long => Unit) extends CleanerListener {
+  override def broadcastCleaned(broadcastId: Long): Unit = {
+    if (broadcastIds.remove(broadcastId)) {
+      forward(broadcastId)
+    }
+  }
+
+  override def rddCleaned(rddId: Int): Unit = {}
+
+  override def shuffleCleaned(shuffleId: Int): Unit = {}
+
+  override def accumCleaned(accId: Long): Unit = {}
+
+  override def checkpointCleaned(rddId: Long): Unit = {}
+}
+
+/**
+ * The driver's ids of the GPU broadcasts that the UCX query-end reclaim releases, and their
+ * cleaner listener. They exist only while a driver plugin that admitted the broadcast part runs.
+ */
+object GpuBroadcastCleanerListener {
+  @volatile private var state: State = _
+
+  private final class State(val sc: SparkContext, val forward: Long => Unit) {
+    val broadcastIds: JSet[Long] = ConcurrentHashMap.newKeySet[Long]()
+  }
+
+  /** Starts recording GPU broadcasts, when the driver plugin admits the broadcast part. */
+  def init(sc: SparkContext, forward: Long => Unit): Unit = {
+    state = new State(sc, forward)
+  }
+
+  /**
+   * Attaches the listener to the context's ContextCleaner, which Spark builds after the driver
+   * plugin's init and before its registerMetrics, which calls this. A context without a cleaner
+   * cleans nothing, so the recording stops.
+   */
+  def attach(): Unit = {
+    val s = state
+    if (s != null) {
+      s.sc.cleaner match {
+        case Some(cleaner) =>
+          cleaner.attachListener(new GpuBroadcastCleanerListener(s.broadcastIds, s.forward))
+        case None =>
+          state = null
+      }
+    }
+  }
+
+  /** Records a GPU broadcast, while the broadcast part runs. */
+  def register(broadcastId: Long): Unit = {
+    val s = state
+    if (s != null) {
+      s.broadcastIds.add(broadcastId)
+    }
+  }
+
+  /**
+   * Stops the recording, when the driver plugin shuts down. ContextCleaner cannot detach its
+   * listener, so the set empties and the listener forwards nothing more.
+   */
+  def shutdown(): Unit = {
+    val s = state
+    state = null
+    if (s != null) {
+      s.broadcastIds.clear()
+    }
+  }
+}

@@ -27,20 +27,23 @@ import org.apache.spark.sql.rapids.{ProxyRapidsShuffleInternalManagerBase,
 /**
  * Reclaims the UCX shuffles the driver releases to this executor from its
  * `ShuffleBufferCatalog`, for a `ShuffleCleanupEndpoint`, and sends each result as its reclaim
- * ends.
+ * ends. Hands the cleaned GPU broadcasts that the driver names to their own handler.
  *
  * @param reclaim frees what the executor holds of a shuffle for writers at or below a watermark,
  *                and frees no further buffer once its stop check reads true
  * @param send sends one result to the driver
+ * @param releaseBroadcasts releases this executor's values of cleaned GPU broadcasts, by id, and
+ *                          releases no further one once its stop check reads true
  */
 class UcxCatalogReclaimer(
     reclaim: (Int, Long, () => Boolean) => ShuffleReclaimResult =
       UcxCatalogReclaimer.reclaimOnShuffleManager,
-    send: ShuffleReclaimResult => Unit) extends Logging {
+    send: ShuffleReclaimResult => Unit,
+    releaseBroadcasts: (Array[Long], () => Boolean) => Unit = (_, _) => ()) extends Logging {
 
   /**
-   * Polls the driver once and reclaims the shuffles its reply names, on the endpoint's poll
-   * thread.
+   * Polls the driver once, reclaims the shuffles its reply names, and then hands the reply's
+   * cleaned broadcasts to their handler, on the endpoint's poll thread.
    *
    * @param executorId this executor's id, which the poll names
    * @param ask sends a message to the driver and returns its reply
@@ -50,12 +53,17 @@ class UcxCatalogReclaimer(
   def poll(executorId: String, ask: AnyRef => AnyRef, isClosed: () => Boolean): Unit = {
     if (!isClosed()) {
       ask(RapidsShuffleReclaimPollMsg(executorId)) match {
-        case RapidsShuffleReclaimResponseMsg(requests) =>
+        case RapidsShuffleReclaimResponseMsg(requests, broadcastIds) =>
           if (requests.nonEmpty) {
             logDebug(s"Received ${requests.length} shuffles to reclaim: " +
               s"${requests.map(_.shuffleId).mkString(", ")}")
           }
           reclaimRequests(requests, isClosed)
+          if (broadcastIds.nonEmpty) {
+            logDebug(s"Received ${broadcastIds.length} cleaned broadcasts to release: " +
+              s"${broadcastIds.mkString(", ")}")
+            releaseBroadcasts(broadcastIds, isClosed)
+          }
 
         case other =>
           logWarning(s"Unexpected response from driver: $other")
