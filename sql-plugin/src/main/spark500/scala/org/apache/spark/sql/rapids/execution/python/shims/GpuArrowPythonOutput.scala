@@ -52,9 +52,7 @@ trait GpuArrowPythonOutput extends GpuArrowOutput { _: GpuBasePythonRunner[_] =>
       val gpuArrowReader = newGpuArrowReader
 
       protected override def read(): ColumnarBatch = {
-        if (writer.exception.isDefined) {
-          throw writer.exception.get
-        }
+        throwIfWriterFailed()
         try {
           // Because of batching and other things we have to be sure that we release the semaphore
           // before any operation that could block. This is because we are using multiple threads
