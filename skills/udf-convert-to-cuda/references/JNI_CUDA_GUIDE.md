@@ -119,10 +119,12 @@ cub::DeviceScan::InclusiveSum(temp_storage.data(), temp_storage_bytes, in, out, 
 Top-level native functions should accept stream and MR as the last two parameters, with defaults:
 
 ```cpp
+#include <cuda/memory_resource>
+
 std::unique_ptr<cudf::column> my_op(
     cudf::column_view const& input,
-    rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+    rmm::cuda_stream_view stream                           = cudf::get_default_stream(),
+    cuda::mr::resource_ref<cuda::mr::device_accessible> mr = cudf::get_current_device_resource_ref());
 ```
 
 Use the passed-in `mr` for the returned column and `cudf::get_current_device_resource_ref()` for short-lived temporaries. Propagate `stream` to every libcudf call, Thrust call, and kernel launch — do not introduce `rmm::cuda_stream_default` inside the implementation.

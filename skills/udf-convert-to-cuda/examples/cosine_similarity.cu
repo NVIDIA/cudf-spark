@@ -16,6 +16,7 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/std/cmath>
 
 #include <thrust/iterator/counting_iterator.h>
@@ -56,7 +57,7 @@ struct cosine_similarity_functor {
 std::unique_ptr<cudf::column> cosine_similarity(cudf::lists_column_view const& lv1,
                                                 cudf::lists_column_view const& lv2,
                                                 rmm::cuda_stream_view stream,
-                                                rmm::device_async_resource_ref mr)
+                                                cuda::mr::resource_ref<cuda::mr::device_accessible> mr)
 {
   if (!cudf::have_same_types(lv1.child(), lv2.child()) ||
       lv1.child().type().id() != cudf::type_id::FLOAT32) {

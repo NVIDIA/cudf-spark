@@ -13,7 +13,8 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
-#include <rmm/resource_ref.hpp>
+
+#include <cuda/memory_resource>
 
 #include <cstdint>
 #include <stdexcept>
@@ -33,7 +34,7 @@ __global__ void multiply_by_2_kernel(int32_t const* input, int32_t* output, cudf
 std::unique_ptr<cudf::column> integer_multiply_by_2(
   cudf::column_view const& input,
   rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  cuda::mr::resource_ref<cuda::mr::device_accessible> mr)
 {
   if (input.type().id() != cudf::type_id::INT32) {
     throw std::invalid_argument("input must be INT32");
