@@ -19,6 +19,8 @@ package com.nvidia.spark.rapids.parquet
 import java.io.{File, RandomAccessFile}
 import java.nio.{ByteBuffer, ByteOrder}
 
+import scala.collection.mutable.ArrayBuffer
+
 import ai.rapids.cudf.{ByteRange, DeviceMemoryBuffer, HostMemoryBuffer}
 import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric, NoopMetric, RapidsConf, SparkQueryCompareTestSuite, TestUtils}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -122,19 +124,19 @@ class HybridScanDeviceReadSuite extends SparkQueryCompareTestSuite {
     }
   }
 
-  /** Read the whole file through `source` with `filter` pushed; None when no batch comes back. */
+  /** Read the whole file through `source` with `filter` pushed, into batches of up to `maxRows`. */
   private def read[T](
       source: HybridScanByteSource,
       path: Path,
       filter: Filter,
-      gdsMode: GpuDirectStorageMode.Value)(
-      body: Option[ColumnarBatch] => T): T = {
+      gdsMode: GpuDirectStorageMode.Value,
+      maxRows: Int = RapidsConf.MAX_READER_BATCH_SIZE_ROWS.defaultValue)(
+      body: Seq[ColumnarBatch] => T): T = {
     val filters = new HybridScanFilters(readSchema, true, Array(filter))
     val context = HybridScanContext(readSchema, filters, 1.0,
       RapidsConf.PARQUET_HYBRID_SCAN_MAX_H2D_PACK_SIZE.defaultValue,
       RapidsConf.PARQUET_HYBRID_SCAN_MIN_H2D_PACK_SIZE.defaultValue, newMetrics(), gdsMode,
-      RapidsConf.MAX_READER_BATCH_SIZE_ROWS.defaultValue,
-      RapidsConf.MAX_READER_BATCH_SIZE_BYTES.defaultValue, skipReadEstimate = false)
+      maxRows, RapidsConf.MAX_READER_BATCH_SIZE_BYTES.defaultValue, skipReadEstimate = false)
     val split = HybridScanSplit(source, 0, new File(path.toUri.getPath).length())
     val reader = closeOnExcept(source) { _ =>
       closeOnExcept(thriftFooter(path)) { footer =>
@@ -143,12 +145,20 @@ class HybridScanDeviceReadSuite extends SparkQueryCompareTestSuite {
       }
     }
     withResource(reader) { r =>
-      if (r.next()) {
-        withResource(r.get())(batch => body(Some(batch)))
-      } else {
-        body(None)
+      val batches = new ArrayBuffer[ColumnarBatch]()
+      closeOnExcept(batches) { _ =>
+        while (r.next()) {
+          batches += r.get()
+        }
       }
+      withResource(batches)(b => body(b.toSeq))
     }
+  }
+
+  /** Both reads' batches match, one for one. */
+  private def compareReads(host: Seq[ColumnarBatch], device: Seq[ColumnarBatch]): Unit = {
+    assert(device.length == host.length)
+    host.zip(device).foreach { case (h, d) => TestUtils.compareBatches(h, d) }
   }
 
   private def hostSource(path: Path): HybridScanFileByteSource = {
@@ -181,10 +191,9 @@ class HybridScanDeviceReadSuite extends SparkQueryCompareTestSuite {
         val metrics = newMetrics()
         val rangeReader = new CountingReader(path, metrics, direct)
         read(new HybridScanFileByteSource(fileIO, path, metrics, rangeReader), path,
-            filterCase.filter, gdsMode) { batch =>
-          read(hostSource(path), path, filterCase.filter, GpuDirectStorageMode.OFF) { hostBatch =>
-            assert(batch.isDefined == hostBatch.isDefined)
-            batch.foreach(TestUtils.compareBatches(hostBatch.get, _))
+            filterCase.filter, gdsMode) { batches =>
+          read(hostSource(path), path, filterCase.filter, GpuDirectStorageMode.OFF) { host =>
+            compareReads(host, batches)
           }
         }
         val deviceBytes = metrics(GpuMetric.HYBRID_SCAN_DEVICE_BYTES_READ).value
@@ -196,6 +205,33 @@ class HybridScanDeviceReadSuite extends SparkQueryCompareTestSuite {
           assert(rangeReader.deviceReads == 0)
           assert(rangeReader.hostReads > 0)
           assert(deviceBytes == 0)
+        }
+      }
+    }
+  }
+
+  // The filter keeps every row, so a 1-row limit gives one non-empty batch per row group.
+  for (gdsMode <- GpuDirectStorageMode.values.toSeq; direct <- Seq(true, false)) {
+    val file = if (direct) "a device-direct file" else "a file not readable to the device"
+    test(s"a batch per row group on $file in $gdsMode decodes the same rows as a host read") {
+      withParquetFile { path =>
+        val metrics = newMetrics()
+        val rangeReader = new CountingReader(path, metrics, direct)
+        val filter = LessThan("sorted_int", Int.MaxValue)
+        val numBatches = read(new HybridScanFileByteSource(fileIO, path, metrics, rangeReader),
+            path, filter, gdsMode, maxRows = 1) { batches =>
+          read(hostSource(path), path, filter, GpuDirectStorageMode.OFF, maxRows = 1) { host =>
+            compareReads(host, batches)
+          }
+          batches.length
+        }
+        assert(numBatches > 1)
+        if (direct && gdsMode != GpuDirectStorageMode.OFF) {
+          assert(rangeReader.deviceReads == numBatches)
+          assert(rangeReader.hostReads == 0)
+        } else {
+          assert(rangeReader.deviceReads == 0)
+          assert(rangeReader.hostReads > 0)
         }
       }
     }
