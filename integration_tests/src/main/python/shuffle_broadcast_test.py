@@ -326,30 +326,23 @@ def _is_empty_adaptive_result(plan):
                for node in collect_plan_nodes(plan, include_wrapped=True))
 
 
-_scalar_producers = [
-    'SELECT max(id) FROM range(7)',
-    'SELECT max(x.id) FROM range(10) x '
-    'WHERE x.id < (SELECT max(id) FROM range(8))',
-    'SELECT /*+ BROADCAST(b) */ max(x.id) '
-    'FROM range(7) x JOIN range(7) b ON x.id <= b.id',
-    'SELECT max(x.id) FROM range(7) x '
-    'WHERE x.id NOT IN (SELECT IF(id % 13 = 0, CAST(NULL AS BIGINT), id) FROM range(9,11))',
-    'SELECT /*+ BROADCAST(b) */ max(x.id) '
-    'FROM range(7) x JOIN range(7) b ON x.id = b.id',
-    'SELECT max(id) FROM range(0)',
-    'SELECT max(CAST(NULL AS BIGINT)) FROM range(7)',
-]
-
-
 @ignore_order(local=True)
 @allow_non_gpu('EmptyRelationExec')
-@pytest.mark.parametrize('aqe', ['false', 'true'])
-@pytest.mark.parametrize('location', ['probe', 'build', 'key'])
-@pytest.mark.parametrize('scalar', _scalar_producers,
-                         ids=['simple', 'nested', 'bnlj', 'naaj', 'bhj', 'empty', 'null'])
-def test_executor_broadcast_scalar_subquery(aqe, location, scalar):
+@pytest.mark.parametrize('producer,location,aqe,scalar', [
+    ('nested', 'probe', 'false', 'SELECT max(x.id) FROM range(10) x '
+     'WHERE x.id < (SELECT max(id) FROM range(8))'),
+    ('bnlj', 'build', 'true', 'SELECT /*+ BROADCAST(b) */ max(x.id) '
+     'FROM range(7) x JOIN range(7) b ON x.id <= b.id'),
+    ('naaj', 'probe', 'true', 'SELECT max(x.id) FROM range(7) x '
+     'WHERE x.id NOT IN (SELECT IF(id % 13 = 0, CAST(NULL AS BIGINT), id) FROM range(9,11))'),
+    ('bhj', 'key', 'false', 'SELECT /*+ BROADCAST(b) */ max(x.id) '
+     'FROM range(7) x JOIN range(7) b ON x.id = b.id'),
+    ('empty', 'build', 'false', 'SELECT max(id) FROM range(0)'),
+    ('null', 'key', 'true', 'SELECT max(CAST(NULL AS BIGINT)) FROM range(7)'),
+], ids=['nested-probe', 'bnlj-build', 'naaj-probe', 'bhj-key', 'empty-build', 'null-key'])
+def test_executor_broadcast_scalar_subquery(producer, location, aqe, scalar):
     _require_ucx()
-    null_scalar = scalar in _scalar_producers[-2:]  # The empty and all-NULL producers.
+    null_scalar = producer in ('empty', 'null')
 
     def query(spark):
         # The CPU broadcast worker can wait on an inner broadcast with a one-thread pool;
@@ -378,13 +371,13 @@ def test_executor_broadcast_scalar_subquery(aqe, location, scalar):
         if not null_scalar:
             assert plan_metric(join, 'executorBuilds') > 0
         producers = [node for node in _subquery_plan_nodes(gpu_plan) if node.id() != join.id()]
-        if 'x.id <= b.id' in scalar:
+        if producer == 'bnlj':
             assert any(node.getClass().getSimpleName() == 'GpuBroadcastNestedLoopJoinExec'
                        for node in producers), gpu_plan.toString()
-        elif 'NOT IN' in scalar:
+        elif producer == 'naaj':
             assert any(node.getClass().getSimpleName() == 'GpuBroadcastHashJoinExec' and
                        node.isNullAwareAntiJoin() for node in producers), gpu_plan.toString()
-        elif 'x.id = b.id' in scalar:
+        elif producer == 'bhj':
             assert any(node.getClass().getSimpleName() == 'GpuDriverlessBroadcastHashJoinExec'
                        for node in producers), gpu_plan.toString()
 

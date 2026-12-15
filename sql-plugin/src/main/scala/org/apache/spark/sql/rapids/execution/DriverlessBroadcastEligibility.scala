@@ -90,17 +90,14 @@ private[execution] object DriverlessBroadcastEligibility {
       new IdentityHashMap[SparkPlan, JBoolean]())
     val builds = Collections.newSetFromMap(
       new IdentityHashMap[SparkPlan, JBoolean]())
-    def canonical(build: SparkPlan): Unit = {
-      build match {
-        case exchange: GpuBroadcastExchangeExec => blocked += exchange.cpuCanonical.canonicalized
-        case exchange: BroadcastExchangeExec =>
-          blocked += exchange.canonicalized
-        case stage: BroadcastQueryStageExec => canonical(stage.plan)
-        case reused: ReusedExchangeExec => canonical(reused.child)
-        case _ =>
-      }
+    def canonical(build: SparkPlan): Unit = build match {
+      case exchange: GpuBroadcastExchangeExec => blocked += exchange.cpuCanonical.canonicalized
+      case exchange: BroadcastExchangeExec =>
+        blocked += exchange.canonicalized
+      case stage: BroadcastQueryStageExec => canonical(stage.plan)
+      case reused: ReusedExchangeExec => canonical(reused.child)
+      case _ =>
     }
-
     def visit(node: SparkPlan, inSubquery: Boolean, gpuBuild: Boolean = false): Unit = {
       val seen = if (inSubquery) subqueries else if (gpuBuild) builds else normal
       if (seen.add(node)) {
