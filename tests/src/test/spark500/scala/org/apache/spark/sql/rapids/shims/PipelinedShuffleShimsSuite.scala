@@ -163,16 +163,23 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with BeforeAndAfterEach {
       GpuSemaphore.shutdown(); GpuSemaphore.initialize(1)
       val (t1, t2) = (new MockTaskContext(1L, 0), new MockTaskContext(2L, 1))
       GpuSemaphore.acquireIfNecessary(t1)
-      val (b1, b2) = (intBatch(7), intBatch(8))
-      val wrapped = PipelinedShuffleShims.wrapReaderBatchIterator(dep, t1, Iterator(b1, b2))
+      val (b1, b2, b3) = (intBatch(7), intBatch(8), intBatch(9))
+      val wrapped = PipelinedShuffleShims.wrapReaderBatchIterator(dep, t1, Iterator(b1, b2, b3))
       assert(wrapped.hasNext && GpuSemaphore.tryAcquire(t2) == SemaphoreAcquired)
       GpuSemaphore.releaseIfNecessary(t2)
       withResource(wrapped.next()) { _ =>
         assert(GpuSemaphore.tryAcquire(t2).isInstanceOf[AcquireFailed])
       }
       assert(wrapped.hasNext)
-      ScalableTaskCompletion.reset()
+      GpuSemaphore.acquireIfNecessary(t2)
+      Thread.currentThread().interrupt()
+      try { intercept[InterruptedException](wrapped.next()) } finally {
+        Thread.interrupted(); GpuSemaphore.releaseIfNecessary(t2)
+      }
       assert(b2.column(0).asInstanceOf[GpuColumnVector].getBase.getRefCount == 0)
+      assert(wrapped.hasNext)
+      ScalableTaskCompletion.reset()
+      assert(b3.column(0).asInstanceOf[GpuColumnVector].getBase.getRefCount == 0)
     }
   }
 }

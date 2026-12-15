@@ -24,7 +24,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
 
 import com.nvidia.spark.rapids.{GpuSemaphore, ScalableTaskCompletion, SparkPlanMeta}
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 
 import org.apache.spark.{Aggregator, Partition, Partitioner, PipelinedShuffleDependency, ShuffleDependency, SparkEnv, TaskContext}
 import org.apache.spark.rdd.{RDD, ShuffleReducePartitionMapping}
@@ -158,10 +158,11 @@ object PipelinedShuffleShims {
 
       override def next(): ColumnarBatch = {
         if (!hasNext) throw new NoSuchElementException("Walked off of the end...")
-        val batch = pendingBatch
-        pendingBatch = null
-        GpuSemaphore.acquireIfNecessary(context)
-        batch
+        val batch = pendingBatch; pendingBatch = null
+        closeOnExcept(batch) { _ =>
+          GpuSemaphore.acquireIfNecessary(context)
+          batch
+        }
       }
     }
   }
