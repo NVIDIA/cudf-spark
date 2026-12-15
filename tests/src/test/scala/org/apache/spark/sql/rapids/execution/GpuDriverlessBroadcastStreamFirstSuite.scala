@@ -21,13 +21,15 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.Cuda
-import com.nvidia.spark.rapids.{DatabricksShimVersion, RowBasedShuffleChecksumConf, ShimLoader}
+import com.nvidia.spark.rapids.{DatabricksShimVersion, RowBasedShuffleChecksumConf, ScalableTaskCompletion, ShimLoader}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.shims.SparkShimImpl
+import org.mockito.Mockito.when
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatestplus.mockito.MockitoSugar.mock
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, TaskContext}
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.functions.{broadcast, col}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -254,10 +256,77 @@ class GpuDriverlessBroadcastStreamFirstSuite extends AnyFunSuite with BeforeAndA
     assert(earlyStopWrapped.closeCount == 0)
     completionCleanup()
     assert(earlyStopWrapped.closeCount == 1)
-    assert(earlyUnregisterCalls.get() == 1)
+    assert(earlyUnregisterCalls.get() == 0)
     completionCleanup()
     assert(earlyStopWrapped.closeCount == 1)
-    assert(earlyUnregisterCalls.get() == 1)
+    assert(earlyUnregisterCalls.get() == 0)
+
+    var explicitCloseWrapped: TrackedSpillable = null
+    val explicitUnregisterCalls = new AtomicInteger(0)
+    val explicitCloseIter =
+      GpuDriverlessBroadcastHashJoinExec.runStreamBeforeBuild[TrackedSpillable](
+        Iterator.single(new ColumnarBatch(Array.empty, 1)),
+        cb => {
+          explicitCloseWrapped = new TrackedSpillable(cb, events, "explicitClose")
+          explicitCloseWrapped
+        },
+        spilled => withResource(spilled)(_.batch),
+        () => new ColumnarBatch(Array.empty, 1),
+        _ => () => { explicitUnregisterCalls.incrementAndGet(); () }) { (_, combined) =>
+        combined
+      }
+    explicitCloseIter.asInstanceOf[AutoCloseable].close()
+    assert(explicitCloseWrapped.closeCount == 1)
+    assert(explicitUnregisterCalls.get() == 1)
+  }
+
+  test("ScalableTaskCompletion closes unconsumed first batch without illegal self-removal") {
+    ScalableTaskCompletion.reset()
+    try {
+      val events = ArrayBuffer.empty[String]
+      val earlyTc = mock[TaskContext]
+      when(earlyTc.taskAttemptId()).thenReturn(9101L)
+      var earlyWrapped: TrackedSpillable = null
+      val unconsumed = GpuDriverlessBroadcastHashJoinExec.runStreamBeforeBuild[TrackedSpillable](
+        Iterator.single(new ColumnarBatch(Array.empty, 2)),
+        cb => {
+          earlyWrapped = new TrackedSpillable(cb, events, "realHandleEarly")
+          earlyWrapped
+        },
+        spilled => withResource(spilled)(_.batch),
+        () => new ColumnarBatch(Array.empty, 1),
+        GpuDriverlessBroadcastHashJoinExec.registerTaskCleanup(Some(earlyTc))) {
+        (_, combined) => combined
+      }
+      assert(unconsumed.hasNext)
+      assert(earlyWrapped.closeCount == 0)
+      // Triggers TopLevelTaskCompletion.callAllCallbacks with invokingACallback = true;
+      // calling removeCallback() inside the running callback would throw IllegalStateException.
+      ScalableTaskCompletion.reset()
+      assert(earlyWrapped.closeCount == 1)
+
+      val consumedTc = mock[TaskContext]
+      when(consumedTc.taskAttemptId()).thenReturn(9102L)
+      var consumedWrapped: TrackedSpillable = null
+      val firstBatch = new ColumnarBatch(Array.empty, 3)
+      val consumed = GpuDriverlessBroadcastHashJoinExec.runStreamBeforeBuild[TrackedSpillable](
+        Iterator.single(firstBatch),
+        cb => {
+          consumedWrapped = new TrackedSpillable(cb, events, "realHandleConsumed")
+          consumedWrapped
+        },
+        spilled => withResource(spilled)(_.batch),
+        () => new ColumnarBatch(Array.empty, 1),
+        GpuDriverlessBroadcastHashJoinExec.registerTaskCleanup(Some(consumedTc))) {
+        (_, combined) => combined
+      }
+      assert(consumed.next() eq firstBatch)
+      assert(consumedWrapped.closeCount == 1)
+      ScalableTaskCompletion.reset()
+      assert(consumedWrapped.closeCount == 1)
+    } finally {
+      ScalableTaskCompletion.reset()
+    }
   }
 
   test("GPU driverless broadcast preserves inner and empty-stream outer join results") {
@@ -305,5 +374,14 @@ class GpuDriverlessBroadcastStreamFirstSuite extends AnyFunSuite with BeforeAndA
     val outerRows = leftOuterBuildLeft.select("bk", "bv", "pk").collect().sortBy(_.getLong(0))
     val expectedOuter = (0L until 8L).map(i => Row(i, i * 10L, null))
     assert(outerRows.toSeq == expectedOuter)
+
+    // Exercise early task completion where a downstream filter/limit stops before consuming
+    // every partition's prefetched stream batch under a real Spark TaskContext.
+    val earlyStopRows = spark.range(0, 64, 1, 4)
+      .selectExpr("id % 8 AS pk", "id AS pv")
+      .join(broadcast(build), col("pk") === col("bk"), "inner")
+      .limit(1)
+      .collect()
+    assert(earlyStopRows.length == 1)
   }
 }

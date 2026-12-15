@@ -103,13 +103,7 @@ case class GpuDriverlessBroadcastHashJoinExec(
             withRetryNoSplit[ColumnarBatch](spilled.getColumnarBatch())
           },
           () => openBuild().next(),
-          cleanup => tc match {
-            case Some(context) =>
-              val handle = onTaskCompletion(context)(cleanup)
-              () => handle.removeCallback()
-            case None =>
-              () => ()
-          }) {
+          GpuDriverlessBroadcastHashJoinExec.registerTaskCleanup(tc)) {
           (built, combinedStream) =>
             doJoinWithSpillableBuilt(built, combinedStream, joinOptions, numOutputRows,
               numOutputBatches, opTime, joinTime, allowBuiltSpillingBeforeStream = true)
@@ -159,6 +153,21 @@ object GpuDriverlessBroadcastHashJoinExec extends Logging {
         toClose.toSeq.safeClose()
       }
     }
+
+    def closeFromTaskCompletion(): Unit = {
+      // ScalableTaskCompletion forbids removing callbacks while a completion callback is running.
+      unregisterCleanup = () => ()
+      close()
+    }
+  }
+
+  private[execution] def registerTaskCleanup(
+      tc: Option[TaskContext])(cleanup: => Unit): () => Unit = tc match {
+    case Some(context) =>
+      val handle = onTaskCompletion(context)(cleanup)
+      () => handle.removeCallback()
+    case None =>
+      () => ()
   }
 
   /**
@@ -189,7 +198,8 @@ object GpuDriverlessBroadcastHashJoinExec extends Logging {
           closeOnExcept(new PrefetchedStreamIterator(first, streamIter, unwrapFirst)) {
             combined =>
               closeOnExcept(built) { _ =>
-                combined.setUnregisterCleanup(registerCleanup(combined.close()))
+                combined.setUnregisterCleanup(
+                  registerCleanup(combined.closeFromTaskCompletion()))
               }
               runJoin(built, combined)
           }

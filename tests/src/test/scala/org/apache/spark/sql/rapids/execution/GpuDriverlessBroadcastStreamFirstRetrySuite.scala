@@ -23,13 +23,14 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.shims.ShimBinaryExecNode
 import com.nvidia.spark.rapids.spill.SpillFramework
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
-import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.execution.LeafExecNode
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression}
+import org.apache.spark.sql.catalyst.plans.{Inner, JoinType}
+import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan}
 import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -41,6 +42,23 @@ class GpuDriverlessBroadcastStreamFirstRetrySuite extends RmmSparkRetrySuiteBase
   private case class TestLeafExec(override val output: Seq[Attribute]) extends LeafExecNode {
     override protected def doExecute(): RDD[InternalRow] =
       throw new UnsupportedOperationException("TestLeafExec is not executable")
+  }
+
+  private case class TestHashJoinExec(
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression],
+      joinType: JoinType,
+      buildSide: GpuBuildSide,
+      override val condition: Option[Expression],
+      left: SparkPlan,
+      right: SparkPlan) extends ShimBinaryExecNode with GpuHashJoin {
+    override lazy val allMetrics: Map[String, GpuMetric] = Map.empty
+
+    override protected def doExecute(): RDD[InternalRow] =
+      throw new UnsupportedOperationException("TestHashJoinExec is not executable")
+
+    override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] =
+      throw new UnsupportedOperationException("TestHashJoinExec is not executable")
   }
 
   override def afterEach(): Unit = {
@@ -58,15 +76,14 @@ class GpuDriverlessBroadcastStreamFirstRetrySuite extends RmmSparkRetrySuiteBase
 
   test("spilled prefetched stream batch can spill built side during retry OOM on restore") {
     val allocated = Rmm.getTotalBytesAllocated
-    val joinExec = GpuDriverlessBroadcastHashJoinExec(
+    val joinExec = TestHashJoinExec(
       Seq(streamKey),
       Seq(buildKey),
       Inner,
       GpuBuildRight,
       condition = None,
       TestLeafExec(Seq(streamKey)),
-      TestLeafExec(Seq(buildKey)),
-      fallbackBroadcast = null)
+      TestLeafExec(Seq(buildKey)))
     val joinOptions = JoinOptions(
       strategy = JoinStrategy.INNER_HASH_WITH_POST,
       buildSideSelection = JoinBuildSideSelection.FIXED,
@@ -76,8 +93,9 @@ class GpuDriverlessBroadcastStreamFirstRetrySuite extends RmmSparkRetrySuiteBase
 
     var builtDeviceBytes = 0L
     var spilledBuiltDuringRestore = 0L
+    val streamBatches = Seq(() => intBatch(1, 2, 3), () => intBatch(3, 4)).iterator.map(_())
     val joined = GpuDriverlessBroadcastHashJoinExec.runStreamBeforeBuild[SpillableColumnarBatch](
-      Iterator(intBatch(1, 2, 3), intBatch(3, 4)),
+      streamBatches,
       cb => closeOnExcept(cb)(
         SpillableColumnarBatch(_, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)),
       (sb: SpillableColumnarBatch) => withResource(sb) { spilled =>
