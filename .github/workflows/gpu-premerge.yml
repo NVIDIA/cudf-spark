@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-name: GPU CI
+name: GPU premerge CI
 on:
   push:
     branches: ['pull-request/[0-9]+']
@@ -22,7 +22,8 @@ jobs:
       number: ${{ steps.revision.outputs.number }}
       policy: ${{ steps.revision.outputs.policy }}
       matrix: ${{ steps.plan.outputs.matrix }}
-      registered: ${{ steps.plan.outputs.registered }}
+      db_matrix: ${{ steps.plan.outputs.db_matrix }}
+      profile-keys: ${{ steps.profiles.outcome == 'success' && steps.plan.outputs.profile_keys || '{}' }}
       attempt: ${{ github.run_attempt }}
     steps:
       - uses: &checkout actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -52,6 +53,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REVISION: ${{ toJSON(steps.revision.outputs) }}
+      - name: Verify the selected workspace credential mapping
+        id: profiles
+        if: steps.plan.outputs.db_matrix != '' && steps.plan.outputs.db_matrix != '{"include":[]}'
+        run: python3 -I control/.github/workflows/databricks-ci/profiles.py
+        env:
+          PROFILE_KEYS: ${{ steps.plan.outputs.profile_keys }}
 
   lane:
     name: Lane ${{ matrix.group }}
@@ -63,7 +70,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
-    permissions: {contents: read, pull-requests: read, actions: write}
+    permissions: {contents: read, actions: write}
     uses: ./.github/workflows/gpu-ci-lane.yml
     with:
       row: ${{ toJSON(matrix) }}
@@ -75,14 +82,37 @@ jobs:
       approval-run-id: ${{ format('{0}', github.run_id) }}
       approval-run-attempt: ${{ format('{0}', github.run_attempt) }}
       title-policy: ${{ needs.select.outputs.policy }}
-      worker-registered: ${{ needs.select.outputs.registered == 'true' }}
+
+  databricks:
+    name: Databricks ${{ matrix.runtime }} / ${{ matrix.mode }}
+    needs: select
+    if: needs.select.outputs.db_matrix != '' && needs.select.outputs.db_matrix != '{"include":[]}'
+    concurrency:
+      group: gpu-premerge-db-${{ needs.select.outputs.number }}-${{ matrix.group }}-${{ github.run_attempt > 1 && github.run_id || 'auto' }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.select.outputs.db_matrix || '{"include":[]}') }}
+    permissions: {contents: read, actions: read, pull-requests: read}
+    uses: ./.github/workflows/databricks-ci.yml
+    secrets:
+      aws2: ${{ secrets[fromJSON(needs.select.outputs.profile-keys || '{}').aws2] }}
+      aws: ${{ secrets[fromJSON(needs.select.outputs.profile-keys || '{}').aws] }}
+      azure3: ${{ secrets[fromJSON(needs.select.outputs.profile-keys || '{}').azure3] }}
+    with:
+      row: ${{ toJSON(matrix) }}
+      base-branch: ${{ needs.select.outputs.branch }}
+      base-sha: ${{ needs.select.outputs.base }}
+      head-sha: ${{ needs.select.outputs.head }}
+      merge-sha: ${{ needs.select.outputs.merge }}
+      title-policy: ${{ needs.select.outputs.policy }}
 
   gate:
     name: GPU CI gate
     if: always() && github.repository == 'NVIDIA/cudf-spark' && github.actor == 'copy-pr-bot[bot]' && !github.event.deleted
-    needs: [select, lane]
+    needs: [select, lane, databricks]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions: {actions: read, contents: read, pull-requests: read}
     steps:
       - uses: *checkout
@@ -92,3 +122,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ toJSON(needs.select) }}
           LANE_RESULT: ${{ needs.lane.result }}
+          DB_RESULT: ${{ needs.databricks.result }}

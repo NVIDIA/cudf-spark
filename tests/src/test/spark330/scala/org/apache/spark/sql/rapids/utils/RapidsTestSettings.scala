@@ -556,9 +556,7 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsPersistedViewTestSuite]
   enableSuite[RapidsRowDataSourceStrategySuite]
   enableSuite[RapidsConfigBehaviorSuite]
-  // P1 recovery: restore each case after its linked issue is fixed and CPU/GPU pass.
   enableSuite[RapidsHigherOrderFunctionsSuite]
-    .exclude("MapZipWith", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/16858"))
   enableSuite[RapidsLiteralExpressionSuite]
   enableSuite[RapidsNondeterministicSuite]
   // The timestamp tests use the SPARK-40851 zone list in the shared RAPIDS replacements.

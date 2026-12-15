@@ -30,7 +30,12 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-trait GpuPartitioning extends Partitioning {
+// GpuSinglePartitioner needs this trait to be Serializable, to keep the driver's batch sizes and
+// d2hCopyTime on a map task. Those fields live in GpuSinglePartitioningBase, which is Serializable
+// only through this trait. If the trait were not Serializable, deserialization would rerun that
+// class's constructor, which reads the batch sizes from the task's conf and resets d2hCopyTime.
+// The plugin's other partitioners are Serializable whether or not this trait is.
+trait GpuPartitioning extends Partitioning with Serializable {
   private[this] val (
     maxCpuBatchSize, maxCompressionBatchSize, _useGPUShuffle,
         _useKudoGPUSlicing, _useMultiThreadedShuffle) = {
