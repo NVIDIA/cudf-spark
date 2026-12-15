@@ -13,7 +13,7 @@ case "${1:?missing CPU CI operation}" in
       { echo "::error::Invalid helper_tests path list in $config"; exit 1; }
     pathspecs=()
     while IFS= read -r path; do pathspecs+=("$path"); done <<< "$paths"
-    if git --literal-pathspecs diff --quiet HEAD^1 HEAD -- "${pathspecs[@]}"; then
+    if git --no-replace-objects --literal-pathspecs diff --quiet HEAD^1 HEAD -- "${pathspecs[@]}"; then
       exit 0
     fi
     python3 -B -m unittest discover -s .github/workflows/databricks-ci

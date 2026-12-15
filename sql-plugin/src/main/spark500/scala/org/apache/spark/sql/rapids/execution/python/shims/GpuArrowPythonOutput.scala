@@ -44,15 +44,15 @@ trait GpuArrowPythonOutput extends GpuArrowOutput { _: GpuBasePythonRunner[_] =>
       worker: PythonWorker,
       pid: Option[PythonWorkerHandle],
       releasedOrClosed: AtomicBoolean,
-      context: TaskContext): Iterator[ColumnarBatch] = {
+      context: TaskContext,
+      readerInput: Option[ReaderInputStream]): ReaderIterator = {
 
-    new ReaderIterator(stream, writer, startTime, env, worker, pid, releasedOrClosed, context) {
+    new ReaderIterator(
+      stream, writer, startTime, env, worker, pid, releasedOrClosed, context, readerInput) {
       val gpuArrowReader = newGpuArrowReader
 
       protected override def read(): ColumnarBatch = {
-        if (writer.exception.isDefined) {
-          throw writer.exception.get
-        }
+        throwIfWriterFailed()
         try {
           // Because of batching and other things we have to be sure that we release the semaphore
           // before any operation that could block. This is because we are using multiple threads

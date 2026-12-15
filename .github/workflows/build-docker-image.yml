@@ -10,6 +10,9 @@ on:
       config:
         required: true
         type: string
+      base-sha:
+        description: Exact first parent of the premerge merge commit
+        type: string
       merge-sha:
         description: Exact merge commit for premerge validation only
         type: string
@@ -31,7 +34,18 @@ jobs:
       - uses: NVIDIA/spark-rapids-common/checkout@main
         with:
           ref: ${{ !inputs.publish && inputs.merge-sha || '' }}
+          fetch-depth: ${{ !inputs.publish && '2' || '1' }}
           persist-credentials: false
+      - name: Verify merge checkout
+        if: ${{ !inputs.publish }}
+        env:
+          BASE_SHA: ${{ inputs.base-sha }}
+          HEAD_SHA: ${{ github.sha }}
+          MERGE_SHA: ${{ inputs.merge-sha }}
+        run: |
+          [[ -n "$BASE_SHA" && -n "$MERGE_SHA" ]]
+          [[ "$(git --no-replace-objects rev-parse HEAD)" == "$MERGE_SHA" ]]
+          [[ "$(git --no-replace-objects show -s --format=%P HEAD)" == "$BASE_SHA $HEAD_SHA" ]]
       - uses: NVIDIA/spark-rapids-common/checkout@main
         with:
           repository: NVIDIA/spark-rapids-common
