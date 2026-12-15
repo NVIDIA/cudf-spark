@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["400","420"],"carryForward":"all"}
+{"spark":["400","411","420"],"carryForward":"sameMinor"}
 {"spark":["400db173","410db183"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids
@@ -32,6 +32,10 @@ import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.sources.InsertableRelation
 import org.apache.spark.sql.types.LongType
 
+/**
+ * Released Spark 4.x V1 fallback writes return no rows. Spark 5.0 (SPARK-58239) returns INSERT
+ * result rows, so this suite skips it: https://github.com/NVIDIA/cudf-spark/issues/17504
+ */
 class GpuV1FallbackWritersSuite extends SparkQueryCompareTestSuite with MockitoSugar {
   test("V1 fallback writes publish the V1Write custom metrics and return no rows") {
     withGpuSparkSession { _ =>

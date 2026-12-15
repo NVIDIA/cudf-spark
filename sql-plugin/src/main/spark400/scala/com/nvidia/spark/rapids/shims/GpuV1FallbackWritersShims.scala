@@ -27,8 +27,9 @@ import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
 /**
- * Apache Spark 4.0+ V1 fallback writes publish the V1Write custom metrics (SPARK-50315) and
- * return no rows.
+ * Apache Spark 4.0+ V1 fallback writes publish the V1Write custom metrics (SPARK-50315).
+ * Released Spark versions return no rows. Spark 5.0 (SPARK-58239) also returns INSERT result
+ * rows: https://github.com/NVIDIA/cudf-spark/issues/17504
  */
 object GpuV1FallbackWritersShims {
   def createWriteMetrics(sc: SparkContext, write: V1Write): Map[String, SQLMetric] =
