@@ -867,6 +867,8 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     val itemsAlias = Alias(GetStructField(decode, 2, Some("items")), "items")()
     val itemsAttr = itemsAlias.toAttribute
     val extractProj = ProjectExec(Seq(itemsAlias, childAlias), scan)
+    assert(analyzeReads(Seq(extractProj), decode) == path(Seq("items")).merge(path(Seq("child"))))
+
     val itemAttr = AttributeReference("item", itemStructType, nullable = false)()
     val posAttr = AttributeReference("pos", IntegerType, nullable = false)()
 
@@ -939,10 +941,11 @@ class ProtobufSchemaSuite extends AnyFunSuite {
       StructField("mid_unused", StringType, nullable = true),
       StructField("subs", ArrayType(subType, containsNull = false), nullable = true)))
     val deepRootType = StructType(Seq(
-      StructField("top_unused", IntegerType, nullable = true),
+      StructField("mid_index", IntegerType, nullable = true),
       StructField("mids", ArrayType(midType, containsNull = false), nullable = true)))
     val deepDecode = FakeDecode(bin, deepRootType)
-    val midsAlias = Alias(GetStructField(deepDecode, 1, Some("mids")), "mids")()
+    val mids = GetStructField(deepDecode, 1, Some("mids"))
+    val midsAlias = Alias(mids, "mids")()
     val p0 = ProjectExec(Seq(midsAlias), scan)
     val midAttr = AttributeReference("mid", midType, nullable = false)()
     val g1 = GenerateExec(Explode(midsAlias.toAttribute), Nil, outer = false, Seq(midAttr), p0)
@@ -950,8 +953,18 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     val p1 = ProjectExec(Seq(subsAlias), g1)
     val subAttr = AttributeReference("sub", subType, nullable = false)()
     val g2 = GenerateExec(Explode(subsAlias.toAttribute), Nil, outer = false, Seq(subAttr), p1)
-    val p2 = ProjectExec(Seq(Alias(GetStructField(subAttr, 0, Some("k")), "k")()), g2)
+    val readK = Seq(Alias(GetStructField(subAttr, 0, Some("k")), "k")())
+    val p2 = ProjectExec(readK, g2)
     assert(analyzeReads(Seq(p0, g1, p1, g2, p2), deepDecode) == path(Seq("mids", "subs", "k")))
+
+    // Only GenerateExec reads the index in explode(mids[mid_index].subs).
+    val midIndex = GetStructField(deepDecode, 0, Some("mid_index"))
+    val mid = GetArrayItem(mids, midIndex, failOnError = false)
+    val indexedGen = GenerateExec(Explode(GetStructField(mid, 1, Some("subs"))),
+      Nil, outer = false, Seq(subAttr), scan)
+    val indexedRead = ProjectExec(readK, indexedGen)
+    assert(analyzeReads(Seq(indexedGen, indexedRead), deepDecode) ==
+      path(Seq("mids", "subs", "k")).merge(path(Seq("mid_index"))))
 
     // Exploding a scalar array records canonical path(Seq("nums")) (same leaf as Size/IsNotNull).
     val scalarArrRootType = StructType(Seq(
