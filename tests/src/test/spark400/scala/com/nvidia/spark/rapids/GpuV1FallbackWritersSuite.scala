@@ -83,8 +83,9 @@ class DriverAccumUpdatesListener extends SparkListener {
   val updates = new ConcurrentLinkedQueue[(Long, Long, Long)]()
 
   override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
-    case SparkListenerDriverAccumUpdates(executionId, accumUpdates) =>
-      accumUpdates.foreach { case (id, value) => updates.add((executionId, id, value)) }
+    // Match by type: Databricks adds fields to this case class, so its extractor arity differs.
+    case e: SparkListenerDriverAccumUpdates =>
+      e.accumUpdates.foreach { case (id, value) => updates.add((e.executionId, id, value)) }
     case _ =>
   }
 }
