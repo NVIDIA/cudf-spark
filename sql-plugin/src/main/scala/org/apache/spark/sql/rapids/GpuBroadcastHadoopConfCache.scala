@@ -38,7 +38,7 @@ object GpuBroadcastHadoopConfCache {
       val bc: Broadcast[SerializableConfiguration])
 
   private val MAX_ENTRIES = 8
-  // Golden-ratio odd multiplier for mixing entry key hashes.
+  // Golden-ratio odd multiplier for mixing entry key and value hashes.
   private val HASH_MULTIPLIER = 0x9E3779B97F4A7C15L
   private val VALUE_HASH_ROTATE_BITS = 17
 
@@ -47,9 +47,9 @@ object GpuBroadcastHadoopConfCache {
   private val entries = new ArrayList[Entry](MAX_ENTRIES)
 
   private def entryHash(key: String, value: String): Long = {
-    val kh = key.hashCode.toLong
-    val vh = if (value != null) value.hashCode.toLong else 0L
-    (kh * HASH_MULTIPLIER) ^ java.lang.Long.rotateLeft(vh, VALUE_HASH_ROTATE_BITS)
+    val kh = key.hashCode.toLong * HASH_MULTIPLIER
+    val vh = if (value != null) value.hashCode.toLong * HASH_MULTIPLIER else 0L
+    kh ^ java.lang.Long.rotateLeft(vh, VALUE_HASH_ROTATE_BITS)
   }
 
   private def matchesEntry(
@@ -80,83 +80,107 @@ object GpuBroadcastHadoopConfCache {
       hadoopConf: Configuration): Broadcast[SerializableConfiguration] = {
     Objects.requireNonNull(sc, "sc must not be null")
     Objects.requireNonNull(hadoopConf, "hadoopConf must not be null")
-    // Single-pass lock-free MRU verification: 1 iterator pass, zero allocation on cache hits.
-    val mru = mruEntry
-    val mruMap = if (mru != null && (mru.scRef.get() eq sc) && !sc.isStopped) mru.map else null
-    var mruMatch = mruMap != null
-    var h = 0L
-    var sz = 0
-    val it = hadoopConf.iterator()
-    while (it.hasNext) {
-      val e = it.next()
-      val k = e.getKey
-      val v = e.getValue
-      h ^= entryHash(k, v)
-      sz += 1
-      if (mruMatch) {
-        val cv = mruMap.get(k)
-        if (cv == null) {
-          if (v != null || !mruMap.containsKey(k)) {
-            mruMatch = false
-          }
-        } else if (!cv.equals(v)) {
-          mruMatch = false
-        }
-      }
-    }
-    if (mruMatch && mru.size == sz && mru.hash == h && !sc.isStopped) {
-      mru.bc
-    } else {
+    if (sc.isStopped) {
       entries.synchronized {
-        if ((ownerScRef.get() ne sc) || sc.isStopped) {
+        val owner = ownerScRef.get()
+        if ((owner eq sc) || owner == null || owner.isStopped) {
           entries.clear()
           mruEntry = null
-          ownerScRef = new WeakReference[SparkContext](if (sc.isStopped) null else sc)
+          ownerScRef = new WeakReference[SparkContext](null)
         }
-        if (sc.isStopped) {
-          sc.broadcast(new SerializableConfiguration(hadoopConf))
-        } else {
-          var hit: Entry = null
-          var i = 0
-          val n = entries.size()
-          while (hit == null && i < n) {
-            val e = entries.get(i)
-            if (e.hash == h && e.size == sz && matchesEntry(hadoopConf, e.map)) {
-              hit = e
-              if (i != n - 1) {
-                entries.remove(i)
-                entries.add(e)
-              }
+      }
+      sc.broadcast(new SerializableConfiguration(hadoopConf))
+    } else {
+      // Single-pass lock-free MRU verification: 1 iterator pass, zero extra cache allocation
+      // on MRU hits.
+      val mru = mruEntry
+      val mruMap =
+        if (mru != null && (mru.scRef.get() eq sc) && mru.bc.isValid) mru.map else null
+      var mruMatch = mruMap != null
+      var h = 0L
+      var sz = 0
+      val it = hadoopConf.iterator()
+      while (it.hasNext) {
+        val e = it.next()
+        val k = e.getKey
+        val v = e.getValue
+        h += entryHash(k, v)
+        sz += 1
+        if (mruMatch) {
+          val cv = mruMap.get(k)
+          if (cv == null) {
+            if (v != null || !mruMap.containsKey(k)) {
+              mruMatch = false
             }
-            i += 1
+          } else if (!cv.equals(v)) {
+            mruMatch = false
           }
-          if (hit != null) {
-            mruEntry = hit
-            hit.bc
+        }
+      }
+      if (mruMatch && mru.size == sz && mru.hash == h && !sc.isStopped && mru.bc.isValid) {
+        mru.bc
+      } else {
+        entries.synchronized {
+          if (sc.isStopped) {
+            val owner = ownerScRef.get()
+            if ((owner eq sc) || owner == null || owner.isStopped) {
+              entries.clear()
+              mruEntry = null
+              ownerScRef = new WeakReference[SparkContext](null)
+            }
+            sc.broadcast(new SerializableConfiguration(hadoopConf))
           } else {
-            // Clone before hashing and broadcasting so concurrent or subsequent mutations to
-            // the caller's Configuration cannot corrupt the cached snapshot or broadcast value.
-            val cloned = new Configuration(hadoopConf)
-            val map = new HashMap[String, String](math.max(16, sz * 2))
-            var clonedHash = 0L
-            var clonedSize = 0
-            val it2 = cloned.iterator()
-            while (it2.hasNext) {
-              val e = it2.next()
-              val k = e.getKey
-              val v = e.getValue
-              map.put(k, v)
-              clonedHash ^= entryHash(k, v)
-              clonedSize += 1
+            if (ownerScRef.get() ne sc) {
+              entries.clear()
+              mruEntry = null
+              ownerScRef = new WeakReference[SparkContext](sc)
             }
-            val bc = sc.broadcast(new SerializableConfiguration(cloned))
-            val ne = new Entry(ownerScRef, clonedHash, clonedSize, map, bc)
-            if (entries.size() >= MAX_ENTRIES) {
-              entries.remove(0)
+            var hit: Entry = null
+            var i = entries.size() - 1
+            while (hit == null && i >= 0) {
+              val e = entries.get(i)
+              if (!e.bc.isValid) {
+                entries.remove(i)
+                if (mruEntry eq e) {
+                  mruEntry = null
+                }
+              } else if (e.hash == h && e.size == sz && matchesEntry(hadoopConf, e.map)) {
+                hit = e
+                if (i != entries.size() - 1) {
+                  entries.remove(i)
+                  entries.add(e)
+                }
+              }
+              i -= 1
             }
-            entries.add(ne)
-            mruEntry = ne
-            bc
+            if (hit != null) {
+              mruEntry = hit
+              hit.bc
+            } else {
+              // Clone before hashing and broadcasting so concurrent or subsequent mutations to
+              // the caller's Configuration cannot corrupt the cached snapshot or broadcast value.
+              val cloned = new Configuration(hadoopConf)
+              val map = new HashMap[String, String](math.max(16, sz * 2))
+              var clonedHash = 0L
+              var clonedSize = 0
+              val it2 = cloned.iterator()
+              while (it2.hasNext) {
+                val e = it2.next()
+                val k = e.getKey
+                val v = e.getValue
+                map.put(k, v)
+                clonedHash += entryHash(k, v)
+                clonedSize += 1
+              }
+              val bc = sc.broadcast(new SerializableConfiguration(cloned))
+              val ne = new Entry(ownerScRef, clonedHash, clonedSize, map, bc)
+              if (entries.size() >= MAX_ENTRIES) {
+                entries.remove(0)
+              }
+              entries.add(ne)
+              mruEntry = ne
+              bc
+            }
           }
         }
       }

@@ -310,7 +310,7 @@ object GpuFileFormatWriter extends Logging {
   }
 
   /** Writes data out in a single Spark task. */
-  private def executeTask(
+  private[rapids] def executeTask(
       description: GpuWriteJobDescription,
       jobTrackerId: String,
       sparkStageId: Int,
