@@ -126,13 +126,13 @@ object GpuCpuBridgeThreadPool extends Logging {
         val sparkConf = SparkEnv.get.conf
         // Use the Rapids plugin's method to estimate cores, which considers executor cores
         val estimatedCores = RapidsPluginUtils.estimateCoresOnExec(sparkConf)
-        val taskSlots = sparkConf.getInt("spark.task.cpus", 1)
-        val maxTasks = estimatedCores / taskSlots
+        val taskCpus = sparkConf.get("spark.task.cpus", "1")
+        val maxTasks = RapidsPluginUtils.getTaskSlots(sparkConf, estimatedCores)
 
-        logDebug(s"Estimated cores: $estimatedCores, task CPUs: $taskSlots, max tasks: $maxTasks")
+        logDebug(s"Estimated cores: $estimatedCores, task CPUs: $taskCpus, max tasks: $maxTasks")
         if (maxTasks < 1) {
           logWarning(s"Calculated CPU bridge max tasks as $maxTasks from $estimatedCores " +
-            s"estimated cores and $taskSlots CPUs per task; using 1 thread")
+            s"estimated cores and $taskCpus CPUs per task; using 1 thread")
         }
 
         // Ensure we have at least 1 thread. The upper bound is naturally limited by
