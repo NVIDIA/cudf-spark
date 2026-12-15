@@ -110,11 +110,18 @@ scheme.
    bad class or a failed constructor for an explicit route raises an error naming the selecting key
    and class.
 4. **Thread safety and closing.** Because multithreaded reader pools and async writers invoke
-   `RapidsFileIO` concurrently within a task, custom implementations must be thread-safe. Custom
-   implementations that allocate closeable resources (such as SDK HTTP clients or thread pools)
-   should implement `java.lang.AutoCloseable`; RAPIDS registers a Spark task completion listener
-   to close `AutoCloseable` `RapidsFileIO` instances (including `ResolvingRapidsFileIO`, which
-   closes all of its instantiated `AutoCloseable` delegates) when the task finishes.
+   `RapidsFileIO` concurrently within a task, custom implementations and the `RapidsInputFile`
+   and `RapidsOutputFile` instances they return must be thread-safe. `RapidsFileIO` extends
+   `java.lang.AutoCloseable` with a default no-op `close()`, so implementations that allocate
+   closeable resources (such as SDK HTTP clients or thread pools) only need to override an
+   idempotent `close()`. For reads, RAPIDS registers a Spark task completion listener to close
+   the task's `RapidsFileIO` when the task finishes. For writes, `GpuFileFormatDataWriter`
+   closes `RapidsFileIO` after releasing output writers and before committing the task output
+   (with a task completion listener fallback if writer construction fails early), so a `close()`
+   failure aborts the task instead of leaving committed output behind. `ResolvingRapidsFileIO`
+   closes all of its instantiated delegates and its Hadoop fallback. Because `close()` can run
+   while a cancelled background read is still in progress, it must be safe to call concurrently
+   with other methods, and implementations may reject new calls that start after `close()`.
 
 ## Breaking changes, compatibility, and limitations
 
@@ -123,12 +130,16 @@ scheme.
   `HadoopFileIO` with their existing Hadoop settings and credentials. They can upgrade without
   changing configuration or rewriting data. Jobs that already set this previously unused key
   will now load the named class.
-- **Extension code.** The `RapidsFileIO` methods keep their signatures. Custom classes need the
-  public `Map` constructor to opt into configuration-based loading (and may implement
-  `AutoCloseable` for per-task cleanup). Direct callers of plugin internals must pass
-  `Broadcast[FileIOConfig]` to the `GpuWriteJobDescription` constructor or replace
-  `RapidsDeletionVectorStore.createInstance(fileIO)` with `new RapidsDeletionVectorStore(fileIO)`,
-  as applicable.
+- **Extension code.** Existing `RapidsFileIO` methods keep their signatures, while the interface
+  now extends `java.lang.AutoCloseable` (with a default no-op `close()`) and no longer extends
+  `java.io.Serializable`. Implementations that still need Java serialization must declare
+  `implements Serializable` explicitly. Custom classes need the public `Map` constructor to opt
+  into configuration-based loading, can override `close()` for per-task cleanup, should override
+  `newOutputFile(String)` to support GPU writes (which `ColumnarOutputWriter` invokes directly),
+  and must implement `RapidsInputFile.path()` when `FileCache` is enabled. Direct callers of
+  plugin internals must pass `Broadcast[FileIOConfig]` to the `GpuWriteJobDescription`
+  constructor or replace `RapidsDeletionVectorStore.createInstance(fileIO)` with
+  `new RapidsDeletionVectorStore(fileIO)`, as applicable.
 - **Non-FileIO formats (CSV, JSON, Avro, Hive delimited text) and Delta paths.** GPU CSV, JSON,
   and Hive delimited text scans delegate reading to Spark's `HadoopFileLinesReader`
   (`LineRecordReader`), and GPU Avro scans open Hadoop `FSDataInputStream` directly. Delta
@@ -139,7 +150,10 @@ scheme.
   Custom FileIO write implementations must materialize output at the exact task-attempt path passed
   to `newOutputFile` so it is visible to the job's Hadoop `FileSystem` when the committer commits
   the task. Committers that intercept `FileSystem.create` to stage pending uploads (such as the S3A
-  magic committer) are not supported with custom FileIOs.
+  magic committer) are not supported with custom FileIOs. In static `SaveMode.Overwrite` writes,
+  existing matching output is deleted before `FileIOConfig` validation runs on shims that do not
+  delay overwrite deletion (all shims except Spark 4.0.5+, 4.1.4+, and 4.2.1+), and before
+  executor tasks fail for a read-only custom `RapidsFileIO` on all shims.
 - **Relation to `HadoopFileIO` providers (#17009, #17200).** `spark.cudf.sql.fileio.impl`
   selects the `RapidsFileIO` implementation at the session or URI-scheme boundary. When a scheme
   routes to a custom `RapidsFileIO`, that implementation handles the scheme directly and bypasses
@@ -150,6 +164,7 @@ scheme.
   `Table.io()` in `IcebergFileIO` and use the table's storage settings, including any credentials
   supplied by the catalog. An Iceberg table and a direct Parquet scan can therefore use different
   clients for the same URI scheme in one session.
-- **Filtered Parquet scans.** The existing Parquet dictionary and Bloom filter pruning path
-  reuses the parsed footer and opens the file through Hadoop. The configured Hadoop filesystem
-  must therefore support those reads even when a custom FileIO serves the data and footer reads.
+- **Filtered Parquet scans.** Whenever Parquet filter pushdown produces pushed filters, the
+  existing dictionary and Bloom filter pruning path (`ParquetFileReader`) reuses the parsed
+  footer and opens the file through Hadoop. The configured Hadoop filesystem must therefore
+  support those reads even when a custom FileIO serves the data and footer reads.
