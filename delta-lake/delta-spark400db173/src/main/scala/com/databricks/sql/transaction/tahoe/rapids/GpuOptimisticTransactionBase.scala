@@ -51,13 +51,13 @@ abstract class GpuOptimisticTransactionBase(
       inputData: Dataset[_],
       writeOptions: TransactionalWriteOptions,
       isOptimize: Boolean,
-      isLiquidClustering: Boolean,
+      keepPartitionIdTag: Boolean,
       additionalConstraints: Seq[Constraint],
-      isCDCWritePhase: Boolean,
-      context: Option[String]): Seq[FileAction] = {
-    if (isCDCWritePhase) {
-      super.writeFiles(inputData, writeOptions, isOptimize, isLiquidClustering,
-        additionalConstraints, isCDCWritePhase, context)
+      isRemoveColumnMapping: Boolean,
+      cdcTypeForAllFiles: Option[String]): Seq[FileAction] = {
+    if (isRemoveColumnMapping || cdcTypeForAllFiles.nonEmpty) {
+      super.writeFiles(inputData, writeOptions, isOptimize, keepPartitionIdTag,
+        additionalConstraints, isRemoveColumnMapping, cdcTypeForAllFiles)
     } else {
       writeFiles(inputData, writeOptions.deltaOptions, additionalConstraints)
     }

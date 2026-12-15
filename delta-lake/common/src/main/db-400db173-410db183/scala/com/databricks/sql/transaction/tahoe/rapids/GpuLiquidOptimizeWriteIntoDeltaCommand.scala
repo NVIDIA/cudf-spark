@@ -44,7 +44,7 @@ import org.apache.spark.util.SerializableConfiguration
 
 /** Limits the generic DBR V1 write rule to the native liquid OPTIMIZE call stack. */
 object GpuLiquidOptimizeWriteContext {
-  private val activeKey = "spark.rapids.sql.delta.liquidOptimizeWrite.active"
+  private val activeKey = "spark.cudf.sql.delta.liquidOptimizeWrite.active"
 
   def isActive: Boolean = SparkContext.getActive
     .exists(_.getLocalProperty(activeKey) == "true")
@@ -92,6 +92,9 @@ class GpuLiquidOptimizeWriteIntoDeltaCommandMeta(
         willNotWorkOnGpu("DBR statistics-on-load are not supported by the GPU " +
           "WriteIntoDeltaCommand")
       case _: BasicWriteJobStatsTracker =>
+      case delta: DeltaJobStatisticsTracker
+          if GpuWriteIntoDeltaCommandStats.hasExpressionStats(delta) =>
+        willNotWorkOnGpu(GpuWriteIntoDeltaCommandStats.unsupportedExpressionStats)
       case delta: DeltaJobStatisticsTracker =>
         GpuLiquidOptimizeWriteIntoDeltaCommand.extractStatsCollectionSchema(delta) match {
           case Left(reason) => willNotWorkOnGpu(reason)

@@ -52,7 +52,7 @@
     },
     {
       "path": ".agents/skills/check-shim-compatibility/SKILL.md",
-      "description": "Agent-guided shim, caller, profile and related-PR review with build evidence",
+      "description": "Agent-guided shim, caller, profile and merged-target review with build evidence",
       "scope": [
         "**/src/main/**",
         "**/src/test/spark*/**",
