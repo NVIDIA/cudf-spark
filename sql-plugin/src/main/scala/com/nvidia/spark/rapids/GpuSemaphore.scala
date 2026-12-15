@@ -57,7 +57,7 @@ private object GpuTaskMemoryEstimator {
 
 class GpuTaskMemoryEstimator(val stageId: Int,
                              val taskId: Long,
-                             val defaultEstimate: Long,
+                             var defaultEstimate: Long,
                              val allowDynamicUpdate: Boolean) {
   import GpuTaskMemoryEstimator._
 
@@ -91,7 +91,7 @@ class GpuTaskMemoryEstimator(val stageId: Int,
   }
 }
 
-class StatEstimator(minEntries:Int, defaultValue: Double) {
+class StatEstimator(minEntries: Int, private[rapids] var defaultValue: Double) {
   require(minEntries > 0, "Minimum entries must be positive")
   private val values = ArrayBuffer.empty[Double]
 
@@ -131,11 +131,29 @@ class StatEstimator(minEntries:Int, defaultValue: Double) {
   }
 }
 
-class GpuStageMemoryEstimator(val stageId: Int, 
-                              private val defaultEstimate: Long, 
-                              val allowDynamicUpdate: Boolean) {
+/** Leaf lock in `SemaphoreTaskInfo -> PrioritySemaphore.lock -> GpuStageMemoryEstimator`. */
+class GpuStageMemoryEstimator(
+    val stageId: Int,
+    private var defaultEstimate: Long,
+    val allowDynamicUpdate: Boolean,
+    private var initialBudget: Long = -1L,
+    budgetProvider: () => Long = null,
+    computeDefaultForBudget: Long => Long = null) {
   private val stats = new StatEstimator(4, defaultEstimate.toDouble)
   private val activeTasks = new util.HashMap[Long, GpuTaskMemoryEstimator]()
+
+  // Lazily upgrades a zero-budget cold-stage estimator using its captured stage settings.
+  private[rapids] def refreshBudgetIfNeeded(): Unit = synchronized {
+    if (initialBudget == 0L && budgetProvider != null) {
+      val currentBudget = budgetProvider()
+      if (currentBudget > 0L) {
+        defaultEstimate = computeDefaultForBudget(currentBudget)
+        initialBudget = currentBudget
+        stats.defaultValue = defaultEstimate.toDouble
+        activeTasks.values().forEach(_.defaultEstimate = defaultEstimate)
+      }
+    }
+  }
 
   override def toString: String = synchronized {
     s"Stage $stageId Estimator ${activeTasks.keySet()}"
@@ -167,6 +185,7 @@ class GpuStageMemoryEstimator(val stageId: Int,
   }
 
   def estimate(): Long = synchronized {
+    refreshBudgetIfNeeded()
     if (!allowDynamicUpdate) {
       return defaultEstimate
     }
@@ -273,13 +292,19 @@ object GpuSemaphore {
   }
 
   // For now we are going to have one permit for each 32 MiB of GPU memory.
-  private val PERMIT_MEMORY_SIZE: Long = 32L * 1024 * 1024
+  private[rapids] val PERMIT_MEMORY_SIZE: Long = 32L * 1024 * 1024
 
   def memToPermits(memory: Long): Long = math.max(1, memory / PERMIT_MEMORY_SIZE)
 
   def memToPermitsWithMax(memory: Long): Long = math.min(computeMaxPermits(), memToPermits(memory))
 
-  private def computeMaxPermits(): Long = memToPermits(GpuDeviceManager.getMemorySize)
+  /** Effective GPU memory budget: prefers initialized RMM pool ceiling, else `getMemorySize`. */
+  private[rapids] def effectiveMemorySize(): Long = {
+    val initializedPoolSize = GpuDeviceManager.getInitializedRmmPoolSize
+    if (initializedPoolSize > 0L) initializedPoolSize else GpuDeviceManager.getMemorySize
+  }
+
+  private[rapids] def computeMaxPermits(): Long = memToPermits(effectiveMemorySize())
 
   private def isDynamicEnabled(conf: SQLConf): Boolean = {
     RapidsConf.getOption(conf, RapidsConf.DYNAMIC_CONCURRENT_GPU_TASKS.key)
@@ -287,17 +312,20 @@ object GpuSemaphore {
       .getOrElse(RapidsConf.DYNAMIC_CONCURRENT_GPU_TASKS.defaultValue)
   }
 
-  private def computeDefaultMemory(conf: SQLConf): Long = {
-    val totalMemory = GpuDeviceManager.getMemorySize
-    val concurrentInt: Integer = RapidsConf.CONCURRENT_GPU_TASKS.get(conf).getOrElse {
-      val batchBytes = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
-      math.max(1, math.min(4, totalMemory / (4 * batchBytes))).toInt
+  private def computeDefaultMemory(
+      totalMemory: Long, batchBytes: Long, configuredConcurrent: Option[Int]): Long = {
+    val concurrentInt = configuredConcurrent.getOrElse {
+      math.max(1L, math.min(4L, totalMemory / (4L * batchBytes))).toInt
     }
-
     // Just to be cautious we are going to ask for at least 1 byte as the default
     // This should never happen in practice, but we want to be safe
-    math.max(totalMemory / math.max(concurrentInt, 1), 1)
+    math.max(totalMemory / math.max(concurrentInt, 1), 1L)
   }
+
+  private[rapids] def computeDefaultMemory(
+      conf: SQLConf, totalMemory: Long = effectiveMemorySize()): Long =
+    computeDefaultMemory(totalMemory, math.max(RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf), 1L),
+      RapidsConf.CONCURRENT_GPU_TASKS.get(conf).map(_.intValue()))
 }
 
 /**
@@ -333,7 +361,9 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
    * should be very few in here at a time.
    */
   private val activeThreads = new util.LinkedHashSet[Thread]()
-  private var permitsUsed: Long = 0;
+  private var permitsUsed: Long = 0
+  private var acquiredBeforeBudgetInit: Boolean = false
+  @volatile private var lastComputedFromUninitializedBudget: Boolean = false
   private lazy val trackSemaphore = RapidsConf.TRACE_TASK_GPU_OWNERSHIP.get(SQLConf.get)
   /**
    * If this task holds the GPU semaphore or not.
@@ -382,6 +412,26 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
     activeThreads.add(t)
   }
 
+  private def computeTaskPermits(semaphore: GpuBackingSemaphore): Long = {
+    val uninitializedBefore = GpuSemaphore.effectiveMemorySize() <= 0L
+    val estimatedBytes = memoryEstimator.estimate()
+    lastComputedFromUninitializedBudget =
+      uninitializedBefore && GpuSemaphore.effectiveMemorySize() <= 0L
+    math.min(semaphore.maxPermits, GpuSemaphore.memToPermits(estimatedBytes))
+  }
+
+  def upgradeBootstrapPermitsIfNeeded(semaphore: GpuBackingSemaphore): Unit = synchronized {
+    if (hasSemaphore && acquiredBeforeBudgetInit && GpuSemaphore.effectiveMemorySize() > 0L) {
+      val targetPermits = GpuSemaphore.memToPermitsWithMax(memoryEstimator.estimate())
+      val delta = targetPermits - permitsUsed
+      if (delta > 0L) {
+        semaphore.adjustOccupiedPermits(delta)
+        permitsUsed = targetPermits
+      }
+      acquiredBeforeBudgetInit = false
+    }
+  }
+
   /**
    * Block the current thread until we have the semaphore.
    * @param semaphore what we are going to wait on.
@@ -422,12 +472,13 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
         if (!done && shouldBlockOnSemaphore) {
           // We cannot be in a synchronized block and wait on the semaphore
           // so we have to release it and grab it again afterwards.
-          val used = semaphore.acquire(() => 
-              GpuSemaphore.memToPermitsWithMax(memoryEstimator.estimate()),
+          val used = semaphore.acquire(
+            () => computeTaskPermits(semaphore),
             () => lastAcquired > 0,
             TaskPriority.getTaskPriority(taskAttemptId), taskAttemptId)
           synchronized {
             permitsUsed = used
+            acquiredBeforeBudgetInit = lastComputedFromUninitializedBudget
             // We now own the semaphore so we need to wake up all of the other tasks that are
             // waiting.
             hasSemaphore = true
@@ -468,20 +519,21 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
     } else {
       if (blockedThreads.size() == 0) {
         // No other threads for this task are waiting, so we might be able to grab this directly
-        val numPermits = GpuSemaphore.memToPermitsWithMax(memoryEstimator.estimate())
-        val ret = semaphore.tryAcquire(numPermits,
+        val acquired = semaphore.tryAcquireWithPermits(
+          () => computeTaskPermits(semaphore),
           TaskPriority.getTaskPriority(taskAttemptId),
           () => lastAcquired > 0,
           taskAttemptId)
-        if (ret) {
+        if (acquired.isDefined) {
           hasSemaphore = true
           lastAcquired = System.nanoTime()
           activeThreads.add(t)
-          permitsUsed = numPermits
+          permitsUsed = acquired.get
+          acquiredBeforeBudgetInit = lastComputedFromUninitializedBudget
           // no need to notify because there are no other threads and we are holding the lock
           // to ensure that.
         }
-        ret
+        acquired.isDefined
       } else {
         false
       }
@@ -494,6 +546,7 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
     if (hasSemaphore) {
       semaphore.release(permitsUsed)
       hasSemaphore = false
+      acquiredBeforeBudgetInit = false
       lastReleased = System.nanoTime()
       GpuTaskMetrics.get.addSemaphoreHoldingTime(lastReleased - lastAcquired)
       nvtxRange.foreach(_.close())
@@ -508,17 +561,30 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
   }
 }
 
+/**
+ * Acyclic lock order:
+ *  1. `SemaphoreTaskInfo -> PrioritySemaphore.lock -> GpuStageMemoryEstimator` (`blockUntilReady`
+ *     releases `SemaphoreTaskInfo` before `PrioritySemaphore.acquire`).
+ *  2. `stageEstimatorsLock` is an independent leaf lock guarding `stageEstimators` and
+ *     `hasUninitializedStages`, always released before calling into estimators or semaphore locks.
+ */
 private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Logging {
 
   import GpuSemaphore._
 
   type GpuBackingSemaphore = PrioritySemaphore[Long]
-  private val semaphore = new GpuBackingSemaphore(computeMaxPermits(), maxConcurrentGpuTasksLimit)
+  @volatile private var taskInitCompleted: Boolean = !GpuDeviceManager.rmmTaskInitEnabled
+  private def instanceMaxPermits(): Long =
+    if (!taskInitCompleted && GpuDeviceManager.rmmTaskInitEnabled) 1L else computeMaxPermits()
+  private val semaphore = new GpuBackingSemaphore(
+    () => instanceMaxPermits(), maxConcurrentGpuTasksLimit)
   // A map of taskAttemptId => semaphoreTaskInfo.
   // This map keeps track of all tasks that are both active on the GPU and blocked waiting
   // on the GPU.
   private val tasks = new ConcurrentHashMap[Long, SemaphoreTaskInfo]
 
+  private val stageEstimatorsLock = new Object()
+  @volatile private var hasUninitializedStages: Boolean = false
   private val stageEstimators = {
     val lru = new util.LinkedHashMap[Int, GpuStageMemoryEstimator]() {
       override def removeEldestEntry(entry: Map.Entry[Int, GpuStageMemoryEstimator]): Boolean = {
@@ -529,7 +595,7 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
         size > 100
       }
     }
-    util.Collections.synchronizedMap(lru)
+    lru
   }
 
   // Executor-wide manager to track GPU bubble time metrics for all non-GPU workloads.
@@ -545,22 +611,61 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
     }
   }
 
+  private def getOrCreateStageEstimator(stageId: Int): GpuStageMemoryEstimator =
+    stageEstimatorsLock.synchronized {
+      var estimator = stageEstimators.get(stageId)
+      if (estimator == null) {
+        val conf = SQLConf.get
+        val batchBytes = math.max(RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf), 1L)
+        val configured = RapidsConf.CONCURRENT_GPU_TASKS.get(conf).map(_.intValue())
+        val budget = effectiveMemorySize()
+        if (budget <= 0L) hasUninitializedStages = true
+        val computeForBudget: Long => Long =
+          b => computeDefaultMemory(b, batchBytes, configured)
+        estimator = new GpuStageMemoryEstimator(stageId, computeForBudget(budget),
+          isDynamicEnabled(conf), budget, () => effectiveMemorySize(), computeForBudget)
+        stageEstimators.put(stageId, estimator)
+      }
+      estimator
+    }
+
+  private def refreshAllStageEstimators(): Unit = {
+    if (hasUninitializedStages && effectiveMemorySize() > 0L) {
+      val snapshot = stageEstimatorsLock.synchronized {
+        if (!hasUninitializedStages) Array.empty[GpuStageMemoryEstimator]
+        else {
+          hasUninitializedStages = false
+          stageEstimators.values().toArray(Array.empty[GpuStageMemoryEstimator])
+        }
+      }
+      snapshot.foreach(_.refreshBudgetIfNeeded())
+    }
+  }
+
+  private def finishTaskInitAndRefreshBudgets(taskInfo: SemaphoreTaskInfo): Unit = {
+    GpuDeviceManager.initializeFromTask()
+    if (effectiveMemorySize() > 0L) {
+      refreshAllStageEstimators()
+      taskInfo.upgradeBootstrapPermitsIfNeeded(semaphore)
+      if (!taskInitCompleted) {
+        taskInitCompleted = true
+        semaphore.wakeUpWaiters()
+      }
+    }
+  }
+
   def tryAcquire(context: TaskContext): TryAcquireResult = {
     // Make sure that the thread/task is registered before we try and block
     TaskRegistryTracker.registerThreadForRetry()
     val taskAttemptId = context.taskAttemptId()
     val stageId = context.stageId()
-    val stageEstimate = stageEstimators.computeIfAbsent(stageId, _ => {
-      new GpuStageMemoryEstimator(stageId,
-        computeDefaultMemory(SQLConf.get),
-        isDynamicEnabled(SQLConf.get))
-    })
+    val stageEstimate = getOrCreateStageEstimator(stageId)
     val taskInfo = tasks.computeIfAbsent(taskAttemptId, _ => {
       onTaskCompletion(context, completeTask)
       new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr)
     })
     if (taskInfo.tryAcquire(semaphore, taskAttemptId)) {
-      GpuDeviceManager.initializeFromTask()
+      finishTaskInitAndRefreshBudgets(taskInfo)
       stageEstimate.addTaskIfNeeded(taskAttemptId)
       SemaphoreAcquired
     } else {
@@ -580,18 +685,14 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
     TaskRegistryTracker.registerThreadForRetry()
     GpuTaskMetrics.get.semWaitTime {
       val stageId = context.stageId()
-      val stageEstimate = stageEstimators.computeIfAbsent(stageId, _ => {
-        new GpuStageMemoryEstimator(stageId,
-          computeDefaultMemory(SQLConf.get),
-          isDynamicEnabled(SQLConf.get))
-      })
+      val stageEstimate = getOrCreateStageEstimator(stageId)
       val taskAttemptId = context.taskAttemptId()
       val taskInfo = tasks.computeIfAbsent(taskAttemptId, _ => {
         onTaskCompletion(context, completeTask)
         new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr)
       })
       taskInfo.blockUntilReady(semaphore)
-      GpuDeviceManager.initializeFromTask()
+      finishTaskInitAndRefreshBudgets(taskInfo)
       stageEstimate.addTaskIfNeeded(taskAttemptId)
     }
   }
@@ -618,7 +719,9 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
       throw new IllegalStateException(s"Completion of unknown task $taskAttemptId")
     }
     refs.releaseSemaphore(semaphore)
-    val estimator = stageEstimators.get(refs.stageId)
+    val estimator = stageEstimatorsLock.synchronized {
+      stageEstimators.get(refs.stageId)
+    }
     if (estimator != null) {
       estimator.taskDone(refs.taskAttemptId)
     }
