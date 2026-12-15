@@ -89,11 +89,25 @@ class SerializeConcatHostBuffersDeserializeBatch(
   // `doWriteObject` needs the monitor while Spark holds its memory manager lock.
   // Lock order: `materializeLock`, then this object's monitor.
   @transient private lazy val materializeLock = new Object
+  // Set by `closeInternal` as it detaches the fields. Read under this object's monitor, so that
+  // a reader fails instead of answering with no columns from the detached fields.
+  @transient private var closed = false
 
-  private def maybeGpuBatch: Option[SpillableColumnarBatch] = Option(batchInternal)
+  // Called holding this object's monitor.
+  private def checkOpen(): Unit = {
+    if (closed) {
+      throw new IllegalStateException("attempting to use a closed broadcast")
+    }
+  }
+
+  private def maybeGpuBatch: Option[SpillableColumnarBatch] = {
+    checkOpen()
+    Option(batchInternal)
+  }
 
   // Visible to tests in this package.
   private[execution] def hashBuildCache: HashBuildCache = this.synchronized {
+    checkOpen()
     if (hashBuildCacheInternal == null) {
       hashBuildCacheInternal = new HashBuildCache
     }
@@ -167,6 +181,7 @@ class SerializeConcatHostBuffersDeserializeBatch(
    */
   private def withHostData[T](body: BroadcastHostData => T): T = {
     val held = this.synchronized {
+      checkOpen()
       if (data == null) null else data.incRefCount()
     }
     withResource(held)(body)
@@ -310,6 +325,7 @@ class SerializeConcatHostBuffersDeserializeBatch(
     // build cache waits for builds in flight, which must not stall `batch` or `doWriteObject`.
     val detached = materializeLock.synchronized {
       this.synchronized {
+        closed = true
         val held = Seq(hashBuildCacheInternal, data, batchInternal)
         data = null
         batchInternal = null
