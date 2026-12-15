@@ -30,7 +30,7 @@ import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.execution.{CoalescedPartitioner, CoalescedPartitionSpec, ShufflePartitionSpec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.GpuShuffleDependency
+import org.apache.spark.sql.rapids.shims.{PipelinedShuffleRddMixin, PipelinedShuffleShims}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 case class ShuffledBatchRDDPartition(index: Int, spec: ShufflePartitionSpec) extends Partition
@@ -57,7 +57,10 @@ class ShuffledBatchRDD(
     var dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch],
     metrics: Map[String, SQLMetric],
     partitionSpecs: Array[ShufflePartitionSpec])
-  extends RDD[ColumnarBatch](dependency.rdd.context, Nil) {
+  extends RDD[ColumnarBatch](dependency.rdd.context, Nil)
+  with PipelinedShuffleRddMixin {
+
+  override protected def pipelinedPartitionSpecs: Array[ShufflePartitionSpec] = partitionSpecs
 
   def this(
       dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch],
@@ -75,11 +78,7 @@ class ShuffledBatchRDD(
     // that path must not count as submitted readers. Mark before a reader can return results.
     if (Thread.holdsLock(RDDCheckpointData) &&
         SparkEnv.get.executorId == SparkContext.DRIVER_IDENTIFIER) {
-      dependency match {
-        case gpu: GpuShuffleDependency[_, _, _] =>
-          gpu.roundRobinRetryGuard.foreach(_.markReaderSubmitted())
-        case _ =>
-      }
+      PipelinedShuffleShims.markReaderSubmitted(dependency)
     }
     out.defaultWriteObject()
   }
@@ -117,7 +116,9 @@ class ShuffledBatchRDD(
       dependency, sqlMetricsReporter)
     metrics(GpuMetric.NUM_PARTITIONS).add(1)
     metrics(GpuMetric.PARTITION_SIZE).add(partitionSize)
-    reader.read().asInstanceOf[Iterator[Product2[Int, ColumnarBatch]]].map(_._2)
+    val rawBatches =
+      reader.read().asInstanceOf[Iterator[Product2[Int, ColumnarBatch]]].map(_._2)
+    PipelinedShuffleShims.wrapReaderBatchIterator(dependency, context, rawBatches)
   }
 
   override def clearDependencies(): Unit = {

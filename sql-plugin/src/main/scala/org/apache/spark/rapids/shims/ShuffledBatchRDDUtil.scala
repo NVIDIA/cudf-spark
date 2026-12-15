@@ -24,6 +24,7 @@ import org.apache.spark.sql.execution.{CoalescedMapperPartitionSpec, CoalescedPa
 import org.apache.spark.sql.execution.metric.SQLShuffleReadMetricsReporter
 import org.apache.spark.sql.rapids.ShuffleManagerShims
 import org.apache.spark.sql.rapids.execution.ShuffledBatchRDDPartition
+import org.apache.spark.sql.rapids.shims.PipelinedShuffleShims
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.storage.{BlockId, BlockManagerId}
 
@@ -37,6 +38,9 @@ object ShuffledBatchRDDUtil {
   def preferredLocations(
       partition: Partition,
       dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch]): Seq[String] = {
+    if (PipelinedShuffleShims.isPipelinedDependency(dependency)) {
+      return Nil
+    }
     val tracker = SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
     partition.asInstanceOf[ShuffledBatchRDDPartition].spec match {
       case CoalescedPartitionSpec(startReducerIndex, endReducerIndex, _) =>
@@ -70,6 +74,10 @@ object ShuffledBatchRDDUtil {
       dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch],
       sqlMetricsReporter: SQLShuffleReadMetricsReporter):
   (ShuffleReader[Nothing, Nothing], Long) = {
+    if (PipelinedShuffleShims.isPipelinedDependency(dependency)) {
+      return PipelinedShuffleShims.getReaderAndPartSize(
+        split, context, dependency, sqlMetricsReporter)
+    }
     split.asInstanceOf[ShuffledBatchRDDPartition].spec match {
       case CoalescedPartitionSpec(startReducerIndex, endReducerIndex, _) =>
         val reader = SparkEnv.get.shuffleManager.getReader(
