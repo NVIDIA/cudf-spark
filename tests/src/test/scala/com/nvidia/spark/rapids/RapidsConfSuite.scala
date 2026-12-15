@@ -24,17 +24,17 @@ import org.apache.spark.sql.internal.SQLConf
 
 class RapidsConfSuite extends AnyFunSuite {
 
-  test("Zstd workspace accounting defaults on and accepts canonical and legacy switches") {
-    val key = "spark.cudf.shuffle.multiThreaded.zstdWorkspaceAccounting.enabled"
-    val legacy = "spark.rapids.shuffle.multiThreaded.zstdWorkspaceAccounting.enabled"
+  test("Codec workspace accounting defaults on and accepts canonical and legacy switches") {
+    val key = "spark.cudf.shuffle.multiThreaded.codecWorkspaceAccounting.enabled"
+    val legacy = "spark.rapids.shuffle.multiThreaded.codecWorkspaceAccounting.enabled"
     assert(new RapidsConf(Map.empty[String, String])
-      .shuffleMultiThreadedZstdWorkspaceAccountingEnabled)
+      .shuffleMultiThreadedCodecWorkspaceAccountingEnabled)
     assert(!new RapidsConf(Map(key -> "false"))
-      .shuffleMultiThreadedZstdWorkspaceAccountingEnabled)
+      .shuffleMultiThreadedCodecWorkspaceAccountingEnabled)
     assert(!new RapidsConf(Map(legacy -> "false"))
-      .shuffleMultiThreadedZstdWorkspaceAccountingEnabled)
+      .shuffleMultiThreadedCodecWorkspaceAccountingEnabled)
     assert(new RapidsConf(Map(key -> "true", legacy -> "false"))
-      .shuffleMultiThreadedZstdWorkspaceAccountingEnabled)
+      .shuffleMultiThreadedCodecWorkspaceAccountingEnabled)
   }
 
   for (strategy <- Seq("INNER_SORT_WITH_POST", "inner_sort_with_post", "Inner_Sort_With_Post")) {

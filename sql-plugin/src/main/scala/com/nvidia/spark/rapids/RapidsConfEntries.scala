@@ -407,7 +407,7 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
         "The per-task admission budget, in bytes, for concurrent serialization or " +
         "deserialization in the RAPIDS shuffle manager configured in \"MULTITHREADED\" mode. " +
         "With Zstd shuffle compression, more than one reader thread, and " +
-        "spark.cudf.shuffle.multiThreaded.zstdWorkspaceAccounting.enabled=true, the reader " +
+        "spark.cudf.shuffle.multiThreaded.codecWorkspaceAccounting.enabled=true, the reader " +
         "charges estimated native decoder workspace as well as decoded batches. The first " +
         "stream's workspace estimate is reused for subsequent streams in that reader task, " +
         "and each stream's reservation remains charged until the stream closes, including " +

@@ -1755,7 +1755,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
   override def read(): Iterator[Product2[K, C]] = {
     val conf = SparkEnv.get.conf
     // Other codecs and the single-threaded reader retain their existing behavior.
-    val accountingEnabled = new RapidsConf(conf).shuffleMultiThreadedZstdWorkspaceAccountingEnabled
+    val accountingEnabled = new RapidsConf(conf).shuffleMultiThreadedCodecWorkspaceAccountingEnabled
     val limiter = new BytesInFlightLimiter(maxBytesInFlight)
     val estimator = CodecWorkspaceEstimator.create(conf, accountingEnabled, numReaderThreads)
     val codecReservation = new CodecReservation(limiter, estimator)

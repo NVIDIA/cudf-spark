@@ -37,9 +37,11 @@ private[spark] object CodecWorkspaceEstimator {
       conf: SparkConf,
       accountingEnabled: Boolean,
       numReaderThreads: Int): CodecWorkspaceEstimator = {
-    if (accountingEnabled && numReaderThreads > 1 && conf.get(config.SHUFFLE_COMPRESS) &&
-        CompressionCodec.createCodec(conf).isInstanceOf[ZStdCompressionCodec]) {
-      new ZstdWorkspaceEstimator
+    if (accountingEnabled && numReaderThreads > 1 && conf.get(config.SHUFFLE_COMPRESS)) {
+      CompressionCodec.createCodec(conf) match {
+        case _: ZStdCompressionCodec => new ZstdWorkspaceEstimator
+        case _ => NoopCodecWorkspaceEstimator
+      }
     } else {
       NoopCodecWorkspaceEstimator
     }
