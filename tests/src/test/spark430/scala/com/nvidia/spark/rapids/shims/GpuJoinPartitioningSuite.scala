@@ -46,10 +46,14 @@ class GpuJoinPartitioningSuite extends AnyFunSuite {
     child
   }
 
-  for (symmetric <- Seq(false, true); nested <- Seq(false, true)) {
-    test(s"keyed inner join matches CPU with symmetric=$symmetric nested=$nested") {
-      val leftKeys = KeyedPartitioning(Seq(a), Vector(InternalRow(1), InternalRow(2)))
-      val rightKeys = KeyedPartitioning(Seq(b), Vector(InternalRow(1), InternalRow(2)))
+  for (symmetric <- Seq(false, true); nested <- Seq(false, true);
+      leftMarked <- Seq(false, true); rightMarked <- Seq(false, true)) {
+    test(s"keyed inner join matches CPU with symmetric=$symmetric nested=$nested " +
+        s"leftMarked=$leftMarked rightMarked=$rightMarked") {
+      val leftKeys = KeyedPartitioning(Seq(a), Vector(InternalRow(1), InternalRow(2)),
+        mayContainUnknownPartitionKeys = leftMarked)
+      val rightKeys = KeyedPartitioning(Seq(b), Vector(InternalRow(1), InternalRow(2)),
+        mayContainUnknownPartitionKeys = rightMarked)
       assert(leftKeys.partitionKeys == rightKeys.partitionKeys)
       assert(!(leftKeys.partitionKeys eq rightKeys.partitionKeys))
       val rightPartitioning = if (nested) {
@@ -75,6 +79,7 @@ class GpuJoinPartitioningSuite extends AnyFunSuite {
       }
       assert(keyed.size == 2)
       assert(keyed.forall(_.partitionKeys eq keyed.head.partitionKeys))
+      assert(keyed.forall(_.mayContainUnknownPartitionKeys == (leftMarked && rightMarked)))
     }
   }
 }

@@ -44,12 +44,13 @@ def test_slice_large_length(start):
 
 
 @pytest.mark.parametrize('delimiter', ['.', 'xx', '', None])
-def test_substring_index_minimum_count(delimiter):
+@pytest.mark.parametrize('input_expression', ['s', 'concat(s, s)'])
+def test_substring_index_minimum_count(delimiter, input_expression):
     # SPARK-58443: negating Integer.MIN_VALUE must not wrap around.
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.createDataFrame(
             [('a.b.c',), ('axxbxxc',), ('',), (None,)], 's string').select(
-                f.substring_index('s', delimiter, -(2**31))))
+                f.substring_index(f.expr(input_expression), delimiter, -(2**31))))
 
 
 @pytest.mark.parametrize('index_expression', ['-2147483648', 'i'])
@@ -58,7 +59,7 @@ def test_element_at_minimum_index_ansi_error(index_expression):
     assert_gpu_and_cpu_error(
         lambda spark: spark.createDataFrame(
             [([1, 2], -(2**31))], 'a array<int>, i int').selectExpr(
-                f'element_at(a, {index_expression})'),
+                f'element_at(a, {index_expression})').collect(),
         conf={'spark.sql.ansi.enabled': 'true'},
         error_message='INVALID_ARRAY_INDEX_IN_ELEMENT_AT')
 

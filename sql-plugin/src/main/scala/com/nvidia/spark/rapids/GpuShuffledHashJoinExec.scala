@@ -182,7 +182,7 @@ case class GpuShuffledHashJoinExec(
 
   override def outputPartitioning: Partitioning = joinType match {
     case _: InnerLike =>
-      SparkShimImpl.createPartitioningCollection(
+      SparkShimImpl.createInnerJoinPartitioning(
         Seq(left.outputPartitioning, right.outputPartitioning))
     case LeftOuter => left.outputPartitioning
     case RightOuter => right.outputPartitioning

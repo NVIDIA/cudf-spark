@@ -86,7 +86,8 @@ trait SparkShims {
   def getExecs: Map[Class[_ <: SparkPlan], ExecRule[_ <: SparkPlan]]
   def getScans: Map[Class[_ <: Scan], ScanRule[_ <: Scan]]
   def getPartitionings: Map[Class[_ <: Partitioning], PartRule[_ <: Partitioning]] = Map.empty
-  def createPartitioningCollection(partitionings: Seq[Partitioning]): PartitioningCollection =
+  // Construct inner-join output metadata using the Spark version's keyed invariants.
+  def createInnerJoinPartitioning(partitionings: Seq[Partitioning]): PartitioningCollection =
     PartitioningCollection(partitionings)
   def getDataWriteCmds: Map[Class[_ <: DataWritingCommand],
     DataWritingCommandRule[_ <: DataWritingCommand]]
