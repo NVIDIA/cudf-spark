@@ -30,8 +30,9 @@ selection and narrowing rules (`cluster.include_regex`, `cluster.exclude_regex`,
 bootstrapping PR identity and ordered merge parents (`[base, head]`) from the approved copied
 head, pre-merge Databricks selection and cell scripts (and their rules) run from the verified PR
 `merge` commit so PR workflow, script, and config changes take effect immediately on
-`/ok to test`-approved runs; missing or invalid optional narrowing
-sections fail closed to full `CI_PART1`/`CI_PART2` across all supported DBRs. Post-merge and
+`/ok to test`-approved runs; omitting an optional narrowing section disables only that
+optimization (while parse or schema errors fail closed globally to full `CI_PART1`/`CI_PART2`
+across all supported DBRs). Post-merge and
 scheduled cleanup jobs keep their own trusted branch triggers.
 
 On the driver, the [build script](../../../jenkins/databricks/build.sh) caches the

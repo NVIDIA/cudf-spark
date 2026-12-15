@@ -25,7 +25,8 @@
   `gpu-ci/impact-rules.json:file_owners`).
   [select-impact.py](select-impact.py) reads `delta_only`, `single_runtime`,
   `targeted`, and `build_only_prefixes` from `merge:paths.json`
-  (failing closed to full `CI_PART1`/`CI_PART2` and all DBRs when absent or invalid). `[databricks]` forces `run=True` while still applying
+  (omitting an optional section disables only that narrowing optimization; parse or schema errors
+  fail closed globally to full `CI_PART1`/`CI_PART2` and all DBRs). `[databricks]` forces `run=True` while still applying
   mode/runtime/target narrowing: pure Python IT diffs narrow via
   `gpu-ci/it_impact.affected_cases` (respecting `cluster.targeted` exclusions and
   `max_targets`) to `TARGETED` (`db-<runtime>-targeted`) or `DELTA_LAKE_ONLY`

@@ -1,5 +1,6 @@
 {
   "helper_tests": [
+    ".github/workflows/build-docker-image.yml",
     ".github/workflows/cpu-ci.yml",
     ".github/workflows/cpu-ci.sh",
     ".github/workflows/databricks-ci.yml",

@@ -89,7 +89,7 @@ def verify(run, number, *, selected=None):
         check(left > 0, f"Timed out waiting for the test merge of PR #{number}")
         return left
 
-    for delay in (0, 2, 5):
+    for delay in (0, 2, 5, 5, 5, 5):
         if delay:
             check(remaining() > delay, f"Timed out waiting for the test merge of PR #{number}")
             time.sleep(delay)
@@ -104,7 +104,8 @@ def verify(run, number, *, selected=None):
         shas = (base, head) if selected is None and merge is None else (base, head, merge)
         check(all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in shas), "Invalid PR revision")
         policy = title_policy(pr["title"])
-        identity = (pr["base"]["ref"], base, pr["head"]["repo"]["full_name"], pr["head"]["ref"], policy)
+        head_repo = (pr["head"].get("repo") or {}).get("full_name")
+        identity = (pr["base"]["ref"], head_repo, pr["head"]["ref"], policy)
         check(initial is None or initial == identity, "PR source, target or test policy changed while waiting")
         initial = identity
         revisions = {"base": base, "head": head, "merge": merge, "policy": policy}
@@ -115,30 +116,43 @@ def verify(run, number, *, selected=None):
         if selected is None and (pr["mergeable"] is None or merge is None):
             reason = "GitHub has not computed a test merge"
             continue
-        commit = api(f"git/commits/{merge}", timeout=remaining())
+        try:
+            commit = api(f"git/commits/{merge}", timeout=remaining())
+        except ValueError as exc:
+            if selected is None and not os.environ.get("EXPECTED_MERGE") and "HTTP 404" in str(exc):
+                reason = f"Synthetic merge {merge} is not readable yet"
+                continue
+            raise
         check(commit["sha"] == merge, "Unexpected synthetic merge commit identity")
         parents = [p["sha"] for p in commit["parents"]]
         if selected is not None:
             check(parents == [base, head], "Selected merge does not have the selected base and PR head as parents")
         elif len(parents) == 2 and parents[1] == head and parents[0] != base:
-            # pulls.get can lag the merge ref after the target advances. Corroborate its first parent.
-            target = pr["base"]["ref"]
-            live = api(f"git/ref/heads/{quote(target, safe='/')}", timeout=remaining())
-            obj = live.get("object") if isinstance(live, dict) else None
-            check(isinstance(obj, dict) and live.get("ref") == f"refs/heads/{target}"
-                  and obj.get("type") == "commit" and isinstance(obj.get("sha"), str)
-                  and re.fullmatch(r"[0-9a-f]{40}", obj["sha"]), f"Invalid target branch ref: {target}")
-            if parents[0] == obj["sha"]:
-                print(f"Verified merge base {parents[0]} against refs/heads/{target} (PR reported {base})",
-                      file=sys.stderr)
-            base = revisions["base"] = obj["sha"]
+            # pulls.get and refs/heads/<target> can advance independently of merge_commit_sha.
+            # Accept parents[0] only when it is verified as an ancestor of refs/heads/<target>.
+            if isinstance(parents[0], str) and re.fullmatch(r"[0-9a-f]{40}", parents[0]):
+                target = pr["base"]["ref"]
+                try:
+                    lineage = api(f"compare/{parents[0]}...refs/heads/{quote(target, safe='/')}?per_page=1",
+                                  timeout=remaining())
+                except ValueError as exc:
+                    if not os.environ.get("EXPECTED_MERGE") and "HTTP 404" in str(exc):
+                        reason = f"Synthetic merge base {parents[0]} is not readable yet"
+                        continue
+                    raise
+                merge_base = (lineage.get("merge_base_commit") or {}).get("sha") if isinstance(lineage, dict) else None
+                if (isinstance(lineage, dict) and lineage.get("status") in ("ahead", "identical")
+                        and merge_base == parents[0]):
+                    print(f"Verified merge base {parents[0]} against refs/heads/{target} (PR reported {base})",
+                          file=sys.stderr)
+                    base = revisions["base"] = parents[0]
         if parents == [base, head]:
             expected = os.environ.get("EXPECTED_BASE")
             check(not expected or expected == base, "PR revision changed after selection")
             return pr, revisions
         reason = f"Synthetic merge {merge} has unexpected parents: expected {[base, head]}, got {parents}"
         check(not os.environ.get("EXPECTED_MERGE"), reason)  # A pinned Git commit cannot acquire new parents.
-    raise ValueError(f"PR #{number} after 3 readiness checks: {reason}")
+    raise ValueError(f"PR #{number} after 6 readiness checks: {reason}")
 
 
 def validate_targets(targets, mode):

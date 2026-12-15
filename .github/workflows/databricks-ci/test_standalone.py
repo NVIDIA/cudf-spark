@@ -143,13 +143,13 @@ class ApprovedWorkerTest(unittest.TestCase):
         self.parent["status"] = "queued"
         for check in (copied.revision, lambda: self.gate([], "skipped")):
             with (self.subTest(check=check), patch.object(standalone.time, "sleep"),
-                  self.assertRaisesRegex(ValueError, "after 3 startup checks.*queued")):
+                  self.assertRaisesRegex(ValueError, "after 6 startup checks.*queued")):
                 check()
         for status in ("queued", "requested", "pending", "waiting"):
             with (self.subTest(status=status), patch.dict(self.parent, status=status),
                   patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="41", GITHUB_RUN_ATTEMPT="1"),
                   patch.object(standalone.time, "sleep"),
-                  self.assertRaisesRegex(ValueError, f"after 3 startup checks.*{status}")):
+                  self.assertRaisesRegex(ValueError, f"after 6 startup checks.*{status}")):
                 standalone.validate(self.inputs, "40", "2")
         self.receipts.assert_not_called()
 
@@ -199,10 +199,23 @@ class ApprovedWorkerTest(unittest.TestCase):
             standalone.validate(self.inputs, "40", "2")
             self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5])
 
-        with (patch.dict(self.parent, status="queued"), patch.object(standalone.time, "sleep") as sleep,
-              self.assertRaisesRegex(ValueError, "after 3 startup checks.*queued")):
+        # Reusable workflow fan-out can keep the parent run in 'pending' beyond 7s before flipping to in_progress.
+        sleeps = 0
+        def activate_on_fourth(_):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == 3:
+                self.parent["status"] = "in_progress"
+
+        with (patch.dict(self.parent, status="pending"),
+              patch.object(standalone.time, "sleep", side_effect=activate_on_fourth) as sleep):
             standalone.validate(self.inputs, "40", "2")
-        self.assertEqual(sleep.call_count, 2)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5, 5])
+
+        with (patch.dict(self.parent, status="queued"), patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "after 6 startup checks.*queued")):
+            standalone.validate(self.inputs, "40", "2")
+        self.assertEqual(sleep.call_count, 5)
 
         with (patch.dict(self.listing, workflow_runs=[]), patch.object(standalone.time, "monotonic", side_effect=[0, 1, 2, 3, 29]),
               patch.object(standalone.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, "timed out.*no matching")):
@@ -472,7 +485,8 @@ class ApprovedWorkerTest(unittest.TestCase):
         """Keep the tested merge even if GitHub has refreshed, or is rebuilding, its synthetic merge."""
         for current_merge in (self.merge, "e" * 40, None):
             with (self.subTest(current_merge=current_merge), patch.dict(self.pr["base"], sha="f" * 40),
-                  patch.dict(self.pr, merge_commit_sha=current_merge, mergeable=None)):
+                  patch.dict(self.pr, title="[WIP] Reworded title [reduced-it] [serial-ut]",
+                             merge_commit_sha=current_merge, mergeable=None)):
                 standalone.validate(self.inputs, "40", "2")
                 self.gate([], "skipped")
                 with self.assertRaisesRegex(ValueError, "did not all pass"):

@@ -20,6 +20,8 @@
     "jenkins/Dockerfile-blossom.integration.rocky"
   ],
   "file_owners": {
+    ".github/workflows/ci-images/select.py": "full",
+    ".github/workflows/ci-images/tag-baseline.py": "full",
     ".github/workflows/databricks-ci/source.py": "full",
     ".github/workflows/gpu-ci-lane.yml": "full",
     ".github/workflows/gpu-ci-worker.yml": "full",

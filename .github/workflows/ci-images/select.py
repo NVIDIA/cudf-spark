@@ -190,7 +190,7 @@ def select(pr_base=None):
             base = payload["before"]
             if not re.fullmatch(r"[0-9a-f]{40}", base):
                 raise ValueError(f"Invalid push base: {base}")
-            if subprocess.run(["git", "cat-file", "-e", base + "^{commit}"],
+            if subprocess.run(["git", "--no-replace-objects", "cat-file", "-e", base + "^{commit}"],
                               stderr=subprocess.DEVNULL).returncode:
                 git("fetch", "--no-tags", "--depth=1", "origin", base)
     tracked = paths("ls-files", "-z")

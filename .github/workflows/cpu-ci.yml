@@ -27,6 +27,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      base-sha: ${{ steps.pr.outputs.base-sha }}
       merge: ${{ steps.pr.outputs.merge-sha }}
       base-branch: ${{ steps.pr.outputs.base-branch }}
       skip-ci: ${{ steps.pr.outputs.skip-ci }}
@@ -85,7 +86,7 @@ jobs:
               if (pr.number !== Number(number) || pr.base.repo.full_name !== repo || pr.head.sha !== context.sha)
                 throw new Error('PR does not match the copied push');
               if (!pr.base.ref || !/^[0-9a-f]{40}$/.test(pr.base.sha)) throw new Error('Invalid PR base');
-              if (initial && (pr.base.ref !== initial.base.ref || pr.base.sha !== initial.base.sha ||
+              if (initial && (pr.base.ref !== initial.base.ref ||
                   pr.head.repo?.full_name !== initial.head.repo?.full_name || pr.head.ref !== initial.head.ref))
                 throw new Error('PR source or target changed while waiting for the test merge');
               initial ??= pr;
@@ -104,20 +105,32 @@ jobs:
               if (!copyExists || pr.state !== 'open' || pr.mergeable === false) throw new Error('No current testable PR for this copy');
               if (pr.mergeable === null || !pr.merge_commit_sha) return false;
               if (pr.mergeable !== true || !/^[0-9a-f]{40}$/.test(pr.merge_commit_sha)) throw new Error('Invalid PR merge metadata');
-              const {data: merge} = await read(github.rest.git.getCommit, {commit_sha: pr.merge_commit_sha});
+              let merge;
+              try {
+                ({data: merge} = await read(github.rest.git.getCommit, {commit_sha: pr.merge_commit_sha}));
+              } catch (e) {
+                if (e.status === 404) return false;
+                throw e;
+              }
               if (merge.sha !== pr.merge_commit_sha) throw new Error('Unexpected merge commit identity');
               const parents = merge.parents.map(p => p.sha);
               if (parents.length !== 2 || parents[1] !== context.sha) return false;
               if (parents[0] !== pr.base.sha) {
-                // The PR record can lag behind the test merge. Corroborate only a disputed base.
-                const ref = 'heads/' + pr.base.ref;
-                const {data: target} = await read(github.rest.git.getRef, {ref});
-                const object = target?.object;
-                if (target?.ref !== 'refs/' + ref || object?.type !== 'commit' ||
-                    typeof object.sha !== 'string' || !/^[0-9a-f]{40}$/.test(object.sha))
-                  throw new Error('Invalid target ref: ' + ref);
-                if (parents[0] !== object.sha) return false;
-                core.info(`Verified merge base ${parents[0]} against refs/${ref} (PR reported ${pr.base.sha})`);
+                // pulls.get and refs/heads/<target> can advance independently of merge_commit_sha.
+                // Accept parents[0] only when it is verified as an ancestor of refs/heads/<target>.
+                if (!/^[0-9a-f]{40}$/.test(parents[0] || '')) return false;
+                let lineage;
+                try {
+                  ({data: lineage} = await read(github.rest.repos.compareCommitsWithBasehead, {
+                    basehead: `${parents[0]}...refs/heads/${pr.base.ref}`, per_page: 1,
+                  }));
+                } catch (e) {
+                  if (e.status === 404) return false;
+                  throw e;
+                }
+                if (!['ahead', 'identical'].includes(lineage?.status) || lineage?.merge_base_commit?.sha !== parents[0])
+                  return false;
+                core.info(`Verified merge base ${parents[0]} against refs/heads/${pr.base.ref} (PR reported ${pr.base.sha})`);
               }
               core.setOutput('base-branch', pr.base.ref);
               core.setOutput('base-sha', parents[0]);
@@ -128,10 +141,11 @@ jobs:
             }
             // Share one server-directed wait across all reads. Never accept a pre-wait snapshot.
             let waited = false;
-            for (let probe = 0; probe < 3;) {
+            const delays = [0, 2000, 5000, 5000, 5000, 5000];
+            for (let probe = 0; probe < delays.length;) {
               try {
                 if (await select()) return;
-                if (++probe < 3) await sleep(probe === 1 ? 2000 : 5000);
+                if (++probe < delays.length) await sleep(delays[probe]);
               } catch (e) {
                 const h = e.response?.headers ?? {};
                 const after = h['retry-after'];
@@ -158,7 +172,7 @@ jobs:
                 await sleep(delay);
               }
             }
-            throw new Error('GitHub did not return a test merge matching the current base and copied head after 3 reads');
+            throw new Error(`GitHub did not return a test merge matching the current base and copied head after ${delays.length} reads`);
       - uses: NVIDIA/spark-rapids-common/checkout@main
         if: &run-checks steps.pr.outputs.cpu-scope == 'true' && steps.pr.outputs.skip-ci == 'false'
         with:
@@ -205,6 +219,7 @@ jobs:
     uses: ./.github/workflows/build-docker-image.yml
     with:
       config: ${{ toJSON(matrix.image) }}
+      base-sha: ${{ needs.select.outputs.base-sha }}
       merge-sha: ${{ needs.select.outputs.merge }}
 
   result:

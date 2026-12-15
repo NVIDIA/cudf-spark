@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -141,12 +142,31 @@ class ControllerWorkflowTest(unittest.TestCase):
                 return subprocess.run(["bash", "-euo", "pipefail", "-c", gate_run], cwd=cwd, env=env,
                                       capture_output=True, text=True)
 
+            def run_plan(cwd, *, checkout, merge=merge_sha, base=base_sha, head=head_sha):
+                env = {
+                    "PATH": os.environ["PATH"],
+                    "CHECKOUT": checkout,
+                    "BASE_SHA": base,
+                    "HEAD_SHA": head,
+                    "GITHUB_SHA": head_sha,
+                    "MERGE_SHA": merge,
+                }
+                return subprocess.run(["bash", "-euo", "pipefail", "-c", plan["run"]], cwd=cwd, env=env,
+                                      capture_output=True, text=True)
+
+            ok_plan = run_plan(ws_path, checkout="true")
+            self.assertEqual((ok_plan.returncode, ok_plan.stdout.strip()), (0, "candidate:select"))
+            self.assertNotEqual(run_plan(ws_path, checkout="true", merge="").returncode, 0)
+            self.assertNotEqual(run_plan(ws_path, checkout="true", base=OTHER).returncode, 0)
+
             ok_cand = run_gate(ws_path, select_result="success", checkout="true")
             self.assertEqual((ok_cand.returncode, ok_cand.stdout.strip()), (0, "candidate:result"))
             # checkout=false (e.g. [skip ci] or unsupported target) runs control even with a non-empty merge and no candidate dir.
             no_cand = ws_path / "no-cand"
             (no_cand / "control/.github/workflows/gpu-ci").mkdir(parents=True)
             (no_cand / "control/.github/workflows/gpu-ci/copied.py").write_text('import sys; print("control:" + sys.argv[1])\n')
+            ok_plan_noop = run_plan(no_cand, checkout="false")
+            self.assertEqual((ok_plan_noop.returncode, ok_plan_noop.stdout.strip()), (0, "control:select"))
             ok_noop = run_gate(no_cand, select_result="success", checkout="false")
             self.assertEqual((ok_noop.returncode, ok_noop.stdout.strip()), (0, "control:result"))
             ok_fail = run_gate(no_cand, select_result="failure", checkout="true")
@@ -158,12 +178,122 @@ class ControllerWorkflowTest(unittest.TestCase):
         cpu = workflow_config("cpu-ci.yml")
         cpu_steps = cpu["jobs"]["select"]["steps"]
         pr_step = next(s for s in cpu_steps if s.get("id") == "pr")
-        self.assertIn("core.setOutput('base-sha', parents[0])", pr_step["with"]["script"])
+        pr_script = pr_step["with"]["script"]
+        self.assertIn("core.setOutput('base-sha', parents[0])", pr_script)
+        self.assertIn("compareCommitsWithBasehead", pr_script)
         verify_idx = next(i for i, s in enumerate(cpu_steps) if s.get("name") == "Verify merge checkout")
         db_idx = next(i for i, s in enumerate(cpu_steps) if s.get("name") == "Test changed GPU and Databricks CI helpers")
         self.assertLess(verify_idx, db_idx)
         self.assertIn('git --no-replace-objects rev-parse HEAD', cpu_steps[verify_idx]["run"])
         self.assertIn('git --no-replace-objects show -s --format=%P HEAD', cpu_steps[verify_idx]["run"])
+        self.assertEqual(cpu["jobs"]["select"]["outputs"].get("base-sha"), "${{ steps.pr.outputs.base-sha }}")
+        self.assertEqual(cpu["jobs"]["validate"]["with"].get("base-sha"), "${{ needs.select.outputs.base-sha }}")
+        self.assertEqual(cpu["jobs"]["validate"]["with"].get("merge-sha"), "${{ needs.select.outputs.merge }}")
+        img_wf = workflow_config("build-docker-image.yml")
+        img_steps = img_wf["jobs"]["build"]["steps"]
+        img_verify_idx = next(i for i, s in enumerate(img_steps) if s.get("name") == "Verify merge checkout")
+        img_recipe_idx = next(i for i, s in enumerate(img_steps) if s.get("id") == "recipe")
+        self.assertLess(img_verify_idx, img_recipe_idx)
+        self.assertIn('git --no-replace-objects rev-parse HEAD', img_steps[img_verify_idx]["run"])
+        self.assertIn('git --no-replace-objects show -s --format=%P HEAD', img_steps[img_verify_idx]["run"])
+        if shutil.which("node"):
+            node_harness = """
+const script = process.env.PR_SCRIPT;
+const run = new Function('github', 'context', 'core', `return (async () => {\\n${script}\\n})();`);
+const HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40), BASE2 = 'c'.repeat(40), MERGE = 'd'.repeat(40);
+const ctx = {
+  actor: 'copy-pr-bot[bot]',
+  repo: {owner: 'NVIDIA', repo: 'cudf-spark'},
+  ref: 'refs/heads/pull-request/12',
+  sha: HEAD,
+  payload: {deleted: false, after: HEAD},
+};
+async function execCase(rest) {
+  const outputs = {};
+  const core = {setOutput: (k, v) => { outputs[k] = v; }, info: () => {}, notice: () => {}};
+  await run({rest}, ctx, core);
+  return outputs;
+}
+(async () => {
+  // 1) Mid-poll base advance + initial getCommit 404 + ancestor parents[0] behind refs/heads/main.
+  let pulls = 0, commits = 0;
+  const out = await execCase({
+    git: {
+      getRef: async () => ({data: {object: {sha: HEAD}}}),
+      getCommit: async () => {
+        if (++commits === 1) throw Object.assign(new Error('Not Found'), {status: 404});
+        return {data: {sha: MERGE, parents: [{sha: BASE}, {sha: HEAD}]}};
+      },
+    },
+    pulls: {
+      get: async () => {
+        const n = ++pulls;
+        return {data: {
+          number: 12, state: 'open', title: 'CI test',
+          mergeable: n === 1 ? null : true, merge_commit_sha: n === 1 ? null : MERGE,
+          head: {sha: HEAD, ref: 'topic', repo: {full_name: 'fork/spark-rapids'}},
+          base: {ref: 'main', sha: n === 1 ? BASE : BASE2, repo: {full_name: 'NVIDIA/cudf-spark'}},
+        }};
+      },
+    },
+    repos: {
+      compareCommitsWithBasehead: async ({basehead}) => {
+        if (basehead !== `${BASE}...refs/heads/main`) throw new Error('unexpected basehead: ' + basehead);
+        return {data: {status: 'ahead', merge_base_commit: {sha: BASE}}};
+      },
+    },
+  });
+  if (out['base-sha'] !== BASE || out['merge-sha'] !== MERGE || out['cpu-scope'] !== true)
+    throw new Error('unexpected outputs: ' + JSON.stringify(out));
+  // 2) Trivial non-flag title edit during CPU CI gate recheck succeeds without failing.
+  process.env.VERIFY_SELECTION = 'true';
+  process.env.SELECTED_BASE = 'main';
+  process.env.SELECTED_SKIP = 'false';
+  await execCase({
+    pulls: {
+      get: async () => ({data: {
+        number: 12, state: 'open', title: '[WIP] Reworded CI test title',
+        head: {sha: HEAD}, base: {ref: 'main'},
+      }}),
+    },
+  });
+  delete process.env.VERIFY_SELECTION;
+  // 3) Diverged parents[0] fails closed.
+  let failed = false;
+  const origSetTimeout = require('node:timers/promises').setTimeout;
+  require('node:timers/promises').setTimeout = async () => {};
+  try {
+    await execCase({
+      git: {
+        getRef: async () => ({data: {object: {sha: HEAD}}}),
+        getCommit: async () => ({data: {sha: MERGE, parents: [{sha: BASE}, {sha: HEAD}]}}),
+      },
+      pulls: {
+        get: async () => ({data: {
+          number: 12, state: 'open', title: 'CI test', mergeable: true, merge_commit_sha: MERGE,
+          head: {sha: HEAD, ref: 'topic', repo: {full_name: 'fork/spark-rapids'}},
+          base: {ref: 'main', sha: BASE2, repo: {full_name: 'NVIDIA/cudf-spark'}},
+        }}),
+      },
+      repos: {
+        compareCommitsWithBasehead: async () => ({data: {status: 'diverged', merge_base_commit: {sha: 'e'.repeat(40)}}}),
+      },
+    });
+  } catch (e) {
+    failed = /matching the current base/.test(e.message);
+  } finally {
+    require('node:timers/promises').setTimeout = origSetTimeout;
+  }
+  if (!failed) throw new Error('expected diverged parent to fail closed');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+            res = subprocess.run(
+                ["node", "-e", node_harness],
+                env={"PATH": os.environ["PATH"], "PR_SCRIPT": pr_script,
+                     "GITHUB_REPOSITORY": "NVIDIA/cudf-spark", "GITHUB_RUN_ATTEMPT": "1"},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
 
         # Post-merge / scheduled cleanup workflow stays on its trusted branch checkout.
         cleanup = workflow_config("databricks-cleanup.yml")
@@ -1584,6 +1714,8 @@ def test_impact_zero():
             repo / ".github/workflows/gpu-ci-worker.yml",
             repo / ".github/workflows/databricks-ci.yml",
             repo / ".github/workflows/databricks-cleanup.yml",
+            repo / ".github/workflows/ci-images/select.py",
+            repo / ".github/workflows/ci-images/tag-baseline.py",
             *(p for d in ("gpu-ci", "databricks-ci")
               for p in (repo / ".github/workflows" / d).rglob("*")
               if p.is_file() and "__pycache__" not in p.parts
@@ -1592,17 +1724,26 @@ def test_impact_zero():
         discovered = {p.relative_to(repo).as_posix() for p in workflow_roots}
         self.assertEqual(discovered - (live_files | selector_or_offline), set())
         self.assertEqual(live_files & selector_or_offline, set())
+        for img_helper in (".github/workflows/ci-images/select.py", ".github/workflows/ci-images/tag-baseline.py"):
+            head_img = self.commit_from(self.base, {img_helper: "# image selector edit\n"})
+            merge_img = self.make_merge(self.base, head_img)
+            self.assertEqual(self.plan(self.base, merge_img), self.full)
 
-        # PR merge rules control cluster.exclude_regex immediately, while protected exclusive/execution files still trigger DB.
+        # PR merge rules control cluster.exclude_regex immediately on a non-ignored path,
+        # while protected exclusive/execution files still trigger Databricks.
         paths_no_excl = json.loads((repo / select_impact.DB_RULES_PATH).read_text())
         paths_no_excl["cluster"].pop("exclude_regex", None)
         no_excl_base = self.commit_from(self.base, {select_impact.DB_RULES_PATH: json.dumps(paths_no_excl)})
+        non_ignored_db = "jenkins/databricks/non_ignored_helper.py"
+        head_without_excl = self.commit_from(no_excl_base, {non_ignored_db: "# helper edit\n"})
+        merge_without_excl = self.make_merge(no_excl_base, head_without_excl)
+        self.assertTrue(db_select(self.root, no_excl_base, head_without_excl, merge_without_excl, "Without exclude_regex")["run"])
         head_pr_excl = self.commit_from(no_excl_base, {
             select_impact.DB_RULES_PATH: json.dumps({
                 **paths_no_excl,
-                "cluster": {**paths_no_excl["cluster"], "exclude_regex": ["^jenkins/databricks/tests/"]},
+                "cluster": {**paths_no_excl["cluster"], "exclude_regex": [f"^{non_ignored_db}$"]},
             }),
-            "jenkins/databricks/tests/readiness_selection_test.py": "# test edit\n",
+            non_ignored_db: "# helper edit\n",
         })
         merge_pr_excl = self.make_merge(no_excl_base, head_pr_excl)
         self.assertFalse(db_select(self.root, no_excl_base, head_pr_excl, merge_pr_excl, "Add exclude_regex")["run"])
@@ -1895,7 +2036,7 @@ class SourceTest(unittest.TestCase):
                        head={"sha": HEAD, "ref": "topic", "repo": {"full_name": "contributor/fork"}},
                        base={"sha": BASE, "ref": "main", "repo": {"full_name": source.REPO}})
         self.parents = [{"sha": BASE}, {"sha": HEAD}]
-        self.target_ref = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}}
+        self.lineage = {"status": "diverged", "merge_base_commit": {"sha": "0" * 40}}
         self.db = [dict(kind="databricks", runtime=v, mode=f"CI_PART{i}", group=f"db-{v}-part{i}")
                    for v in ("17.3", "18.3") for i in (1, 2)]
         self.copy, self.latest = HEAD, 88
@@ -1920,9 +2061,10 @@ class SourceTest(unittest.TestCase):
         marker = f"Selected {MERGE} policy {source.title_policy(self.pr['title'])} target {self.pr['base']['ref']}"
         selector = dict(name="select", head_sha=HEAD, run_id=88, run_attempt=1, status="completed", conclusion="success",
                         steps=[dict(name=marker, status="completed", conclusion="success")])
+        if path.startswith("compare/") and path.endswith(f"...refs/heads/{self.pr['base']['ref']}?per_page=1"):
+            return deepcopy(self.lineage)
         views = {"actions/runs/88": self.run, "actions/runs/88/attempts/1/jobs?per_page=100":
                  {"total_count": 1, "jobs": [selector]}, f"git/ref/heads/{branch}": {"object": {"sha": self.copy}},
-                 f"git/ref/heads/{self.pr['base']['ref']}": self.target_ref,
                  f"actions/workflows/7/runs?branch={branch}&event=push&head_sha={HEAD}&per_page=1":
                      {"workflow_runs": [{"id": self.latest}]},
                  "pulls/12": self.pr,
@@ -2219,15 +2361,39 @@ class SourceTest(unittest.TestCase):
         self.parents = [{"sha": OTHER}, {"sha": HEAD}]
         with (patch.dict(os.environ, EXPECTED_BASE="", EXPECTED_MERGE=""), patch.object(source.time, "sleep") as sleep,
               patch.object(source, "api", side_effect=self.api) as get,
-              self.assertRaisesRegex(ValueError, "3 readiness checks.*unexpected parents")):
+              self.assertRaisesRegex(ValueError, "6 readiness checks.*unexpected parents")):
             source.verify(self.run, "12")
-        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5])
-        self.assertLessEqual(get.call_count, 11)  # Three PR/commit/ref observations and two copy rechecks.
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5, 5, 5, 5])
+        self.assertLessEqual(get.call_count, 23)  # Six PR/commit/compare observations and five copy rechecks.
 
     def test_readiness_retry_does_not_follow_changed_identity(self):
         pending = dict(self.pr, mergeable=None, merge_commit_sha=None)
-        for changes in ({"base": dict(self.pr["base"], sha=OTHER)},
-                        {"base": dict(self.pr["base"], ref=self.first_release_branch)},
+        # Advancing base.sha or editing non-policy PR title text during readiness polling must succeed.
+        advanced_base = dict(self.pr, title="[WIP] Reworded PR title", base=dict(self.pr["base"], sha=OTHER))
+        snapshots = iter((pending, advanced_base))
+        self.parents = [{"sha": OTHER}, {"sha": HEAD}]
+        with (patch.dict(os.environ, EXPECTED_BASE="", EXPECTED_MERGE=""),
+              patch.object(source, "api", side_effect=lambda path, *, timeout:
+                           next(snapshots) if path == "pulls/12" else self.api(path))):
+            _, revisions = source.verify(self.run, "12")
+        self.assertEqual((revisions["base"], revisions["merge"]), (OTHER, MERGE))
+        self.parents = [{"sha": BASE}, {"sha": HEAD}]
+
+        # Transient 404 on git/commits/{merge} retries within the readiness budget.
+        commit_reads = 0
+        def transient_404(path, *, timeout):
+            nonlocal commit_reads
+            if path == f"git/commits/{MERGE}":
+                commit_reads += 1
+                if commit_reads == 1:
+                    raise ValueError(f"GitHub GET {path} failed (HTTP 404, attempt 1/3)")
+            return self.api(path)
+        with (patch.dict(os.environ, EXPECTED_MERGE=""),
+              patch.object(source, "api", side_effect=transient_404)):
+            _, revisions = source.verify(self.run, "12")
+        self.assertEqual((commit_reads, revisions["merge"]), (2, MERGE))
+
+        for changes in ({"base": dict(self.pr["base"], ref=self.first_release_branch)},
                         {"head": dict(self.pr["head"], ref="another")}, {"head": dict(self.pr["head"], sha=OTHER)},
                         {"head": dict(self.pr["head"], repo={"full_name": "another/fork"})}, {"title": "[skip ci]"}):
             snapshots = iter((pending, dict(self.pr, **changes)))
@@ -2257,7 +2423,6 @@ class SourceTest(unittest.TestCase):
     def test_base_advanced_after_plan_with_same_head(self):
         self.pr["base"]["sha"] = OTHER
         self.pr["merge_commit_sha"] = "e" * 40
-        self.target_ref["object"]["sha"] = OTHER
         def read(path, *, timeout=45):
             if path == f"git/commits/{MERGE}":
                 return {"sha": MERGE, "parents": [{"sha": BASE}, {"sha": HEAD}]}
@@ -2271,10 +2436,14 @@ class SourceTest(unittest.TestCase):
 
     def test_stale_pr_base_accepts_only_verified_target_parent(self):
         self.parents[0]["sha"] = OTHER
-        for target, pinned_base, pinned_merge in (("main", "", ""), (self.first_release_branch, OTHER, MERGE)):
-            with (self.subTest(target=target), patch.dict(self.pr["base"], ref=target),
+        for target, status, pinned_base, pinned_merge in (
+            ("main", "identical", "", ""),
+            ("main", "ahead", "", ""),
+            (self.first_release_branch, "ahead", OTHER, MERGE),
+        ):
+            with (self.subTest(target=target, status=status), patch.dict(self.pr["base"], ref=target),
                   patch.dict(os.environ, EXPECTED_BASE=pinned_base, EXPECTED_MERGE=pinned_merge, EXPECTED_TARGET=target)):
-                self.target_ref = {"ref": f"refs/heads/{target}", "object": {"type": "commit", "sha": OTHER}}
+                self.lineage = {"status": status, "merge_base_commit": {"sha": OTHER}}
                 source.api.reset_mock()
                 # Model eight seconds spent on each completed GET, including the commit lookup.
                 with patch.object(source.time, "monotonic", side_effect=lambda: 8 * source.api.call_count):
@@ -2282,24 +2451,24 @@ class SourceTest(unittest.TestCase):
                 self.assertEqual((revisions["base"], revisions["head"], revisions["merge"]), (OTHER, HEAD, MERGE))
                 calls = source.api.call_args_list
                 self.assertEqual([c.args[0] for c in calls],
-                                 ["pulls/12", f"git/commits/{MERGE}", f"git/ref/heads/{target}"])
+                                 ["pulls/12", f"git/commits/{MERGE}", f"compare/{OTHER}...refs/heads/{target}?per_page=1"])
                 self.assertEqual([c.kwargs["timeout"] for c in calls], [45, 37, 29])
                 source.time.sleep.assert_not_called()
         self.posts.assert_not_called()
 
     def test_unproven_parent_or_changed_pin_cannot_replace_pr_base(self):
         cases = (
-            ("wrong ref", OTHER, HEAD, "refs/heads/topic", "commit", OTHER, ""),
-            ("tag object", OTHER, HEAD, "refs/heads/main", "tag", OTHER, ""),
-            ("target moved", OTHER, HEAD, "refs/heads/main", "commit", BASE, ""),
-            ("wrong head", OTHER, BASE, "refs/heads/main", "commit", OTHER, ""),
-            ("malformed sha", "short", HEAD, "refs/heads/main", "commit", "short", ""),
-            ("old pin", OTHER, HEAD, "refs/heads/main", "commit", OTHER, BASE),
+            ("diverged", OTHER, HEAD, {"status": "diverged", "merge_base_commit": {"sha": OTHER}}, ""),
+            ("behind", OTHER, HEAD, {"status": "behind", "merge_base_commit": {"sha": BASE}}, ""),
+            ("wrong merge base", OTHER, HEAD, {"status": "ahead", "merge_base_commit": {"sha": BASE}}, ""),
+            ("wrong head", OTHER, BASE, {"status": "identical", "merge_base_commit": {"sha": OTHER}}, ""),
+            ("malformed sha", "short", HEAD, {"status": "identical", "merge_base_commit": {"sha": "short"}}, ""),
+            ("old pin", OTHER, HEAD, {"status": "identical", "merge_base_commit": {"sha": OTHER}}, BASE),
         )
-        for label, first, second, ref, kind, sha, pinned in cases:
+        for label, first, second, lineage, pinned in cases:
             with self.subTest(label=label), patch.dict(os.environ, EXPECTED_BASE=pinned):
                 self.parents = [{"sha": first}, {"sha": second}]
-                self.target_ref = {"ref": ref, "object": {"type": kind, "sha": sha}}
+                self.lineage = lineage
                 source.api.reset_mock()
                 with self.assertRaises(ValueError):
                     source.verify(self.run, "12")

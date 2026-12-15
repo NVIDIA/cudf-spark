@@ -15,7 +15,8 @@
     controller, and worker-execution script under `.github/workflows/` (`gpu-premerge.yml`,
     `gpu-ci-lane.yml`, `gpu-ci-worker.yml`, `copied.py`, `groups.py`, `job_receipts.py`,
     `standalone.py`, `source.py`, `run-group.sh`, `verify-group.sh`, `check-reports.py`,
-    `it.{py,sh}`, `select-image.py`, `build-local-image.sh`, `cache-key.sh`; overrides
+    `it.{py,sh}`, `select-image.py`, `ci-images/select.py`, `ci-images/tag-baseline.py`,
+    `build-local-image.sh`, `cache-key.sh`; overrides
     `ignore_paths`). When adding a new workflow or script under `gpu-ci/` or `databricks-ci/`,
     classify it explicitly in `file_owners` / `cluster.execution_files` (or in the selector/offline
     inventory test in `test_source.py`).
