@@ -226,7 +226,6 @@ def test_atan(data_descr):
 _asinh_supports_ast = (
     is_databricks_version(18, 3) or is_spark_420_or_later() or
     (spark_version_tuple() == (3, 5, 3) and math.isfinite(f.asinh(f.lit(-1e12))._jc.expr().eval(None))))
-
 @approximate_float
 @pytest.mark.parametrize('data_descr', [(double_gen, _asinh_supports_ast)], ids=idfn)
 def test_asinh(data_descr):
