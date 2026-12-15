@@ -20,12 +20,15 @@ sys.path.insert(0, str(HERE))  # Trusted checkout, including under python -I.
 sys.path.insert(0, str(HERE.parent / "gpu-ci"))
 from profiles import CLOUD
 from runtimes import discover, runtime_label
+from source import VALID_MODES, validate_targets
 from standalone import active_run
 
 DB = HERE.parents[2] / "jenkins/databricks"
 sys.path.insert(0, str(DB))
 import https_transport_v2 as https
 from workload_v2 import TEST_MODES
+
+ALLOWED_MODES = tuple(dict.fromkeys((*TEST_MODES, *VALID_MODES)))
 
 PROVIDERS = tuple(CLOUD)
 REPO = "NVIDIA/cudf-spark"
@@ -261,7 +264,8 @@ def run_attempt(api, path, env, workload):
                 or ready.get("single_user_name") != spec["single_user_name"]):
             raise Failure("Allocated cluster does not match the dedicated single-node runtime or principal")
         env = dict(env, DATABRICKS_CLUSTER_ID=cluster)
-        for phase in ("build", "test"):
+        phases = ("build",) if re.search(r"(?:^|,)TEST_MODE=BUILD_ONLY(?:,|$)", env.get("EXTRA_ENVS", "")) else ("build", "test")
+        for phase in phases:
             rc = workload(phase, env, cluster)
             if rc:
                 # Neither a product exit code nor driver-controlled output authorizes fallback.
@@ -285,7 +289,7 @@ def run_row(args, adapter):
     """Run one selected cell, or clean it up and report whether a known allocation was removed."""
     require_native_workflow()
     runtime_label(args.runtime)
-    if args.mode not in TEST_MODES:
+    if args.mode not in ALLOWED_MODES:
         raise Failure(f"Unsupported Databricks test mode: {args.mode}")
     root = args.state_dir.absolute()
     if root.is_symlink() or root.parent.resolve() != Path(os.environ["RUNNER_TEMP"]).resolve():
@@ -314,6 +318,11 @@ def run_row(args, adapter):
             raise Failure("Run requires a candidate checkout and merge SHA")
         if root.is_relative_to(args.candidate.resolve()) or args.candidate.resolve().is_relative_to(root):
             raise Failure("Candidate checkout and state directory must be disjoint")
+        raw_targets = getattr(args, "targets_json", None)
+        try:
+            targets = validate_targets(json.loads(raw_targets) if raw_targets else None, args.mode)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise Failure(f"Invalid Databricks targets: {exc}") from exc
         spark = discover(args.candidate, args.merge_sha).get(args.runtime)
         if not spark:
             raise Failure(f"DBR {args.runtime} is not enabled at {args.merge_sha}")
@@ -344,7 +353,11 @@ def run_row(args, adapter):
             directory.mkdir(mode=0o700)
             with TemporaryDirectory(dir=private) as scratch:
                 scratch = Path(scratch)
-                env = adapter.attempt_env(profile, args.runtime, spark, args.mode, args.reduced, scratch)
+                if targets is not None:
+                    env = adapter.attempt_env(profile, args.runtime, spark, args.mode, args.reduced, scratch,
+                                              targets=targets)
+                else:
+                    env = adapter.attempt_env(profile, args.runtime, spark, args.mode, args.reduced, scratch)
                 env.update(identity, CI_CREATOR=adapter.creator_name(profile), BUILD_TAG=f"{owner}-{label}",
                            IDLE_TIMEOUT="390", DB_ZONE="auto")
                 print(f"DBR {args.runtime}, {args.mode}: {label}", flush=True)
@@ -391,11 +404,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("run", "cleanup"))
     parser.add_argument("--runtime", required=True, type=runtime_label)
-    parser.add_argument("--mode", required=True, choices=TEST_MODES)
+    parser.add_argument("--mode", required=True, choices=ALLOWED_MODES)
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--merge-sha")
     parser.add_argument("--reduced", action="store_true")
+    parser.add_argument("--targets-json")
     args = parser.parse_args()
     # The worker invokes this script with python -I from a trusted checkout.
     import workload

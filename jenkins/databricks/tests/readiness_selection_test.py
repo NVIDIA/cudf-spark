@@ -69,7 +69,7 @@ class ReadinessSelectionTest(unittest.TestCase):
                    override=None, extra_envs="", upstream="1", hook_exit=0, delta_exit=0,
                    jar_path="", delta_report="<testcase name='test_delta_scan_read'/>",
                    unsafe_delta_directory=False, integration_runner=None, test_type="nightly", layout=None,
-                   archive_env=None, home_dir=None):
+                   archive_env=None, home_dir=None, db_target_tests=None):
         script = Path(__file__).resolve().parents[1] / "test.sh"
         with ExitStack() as workspaces:
             for _ in range(10):
@@ -140,6 +140,8 @@ class ReadinessSelectionTest(unittest.TestCase):
                        PYSP_TEST_spark_databricks_clusterUsageTags_sparkVersion=version)
             if layout is not None:
                 env["DB_TEST_LAYOUT"] = layout
+            if db_target_tests is not None:
+                env["DB_TARGET_TESTS"] = db_target_tests
             if integration_runner is not None:
                 shutil.copyfile(integration_runner, integration_dir / "run_pyspark_from_build.sh")
                 self.stub_spark(root, run_root, env)
@@ -600,6 +602,79 @@ class ReadinessSelectionTest(unittest.TestCase):
                 self.assertIn(f"-m delta_lake --delta_lake --test_type={test_type}", p2.stdout)
                 self.assertIn("-m shuffle_test", p2.stdout)
                 self.assertIn("-m pyarrow_test --pyarrow_test", p2.stdout)
+
+    def test_targeted_and_delta_db_target_tests_and_rejections(self):
+        # TEST_MODE=TARGETED passes DB_TARGET_TESTS to TESTS, disables RANDOM_SELECT, and preserves REDUCED_IT.
+        for reduced in ("false", "true"):
+            with self.subTest(mode="TARGETED", reduced=reduced):
+                result = self.run_script(
+                    mode="TARGETED", hook=True, test_type="pre-commit",
+                    extra_envs=f"REDUCED_IT={reduced}",
+                    db_target_tests="csv_test.py::test_a parquet_test.py")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("READINESS databricks", result.stdout)
+                self.assertNotIn("READINESS upstream", result.stdout)
+                launches = [line for line in result.stdout.splitlines() if line.startswith("PRODUCT_TEST ")]
+                self.assertEqual(len(launches), 1, result.stdout)
+                self.assertIn("--runtime_env=databricks --test_type=pre-commit", launches[0])
+                self.assertIn("TEST_FILES csv_test.py::test_a parquet_test.py", result.stdout)
+                self.assertIn("RANDOM_SELECT=", result.stderr)
+                self.assertIn(f"REDUCED_IT={reduced}", result.stderr)
+                for excluded in ("--delta_lake", "-k cache_test", "-m shuffle_test", "--pyarrow_test"):
+                    self.assertNotIn(excluded, result.stdout)
+
+        # TEST_MODE=DELTA_LAKE_ONLY with DB_TARGET_TESTS passes TESTS + RANDOM_SELECT= + DRIVER_MEMORY=4g.
+        for reduced in ("false", "true"):
+            with self.subTest(mode="DELTA_LAKE_ONLY", reduced=reduced):
+                result = self.run_script(
+                    mode="DELTA_LAKE_ONLY", hook=True, test_type="pre-commit",
+                    extra_envs=f"REDUCED_IT={reduced}",
+                    db_target_tests="delta_lake_test.py::test_delta_a")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("READINESS databricks", result.stdout)
+                self.assertNotIn("READINESS upstream", result.stdout)
+                launches = [line for line in result.stdout.splitlines() if line.startswith("PRODUCT_TEST ")]
+                self.assertEqual(len(launches), 1, result.stdout)
+                self.assertIn("-m delta_lake --delta_lake --test_type=pre-commit", launches[0])
+                self.assertIn("TEST_FILES delta_lake_test.py::test_delta_a", result.stdout)
+                self.assertIn("DRIVER_MEMORY=4g", result.stderr)
+                self.assertIn("RANDOM_SELECT=", result.stderr)
+                self.assertIn(f"REDUCED_IT={reduced}", result.stderr)
+
+        # Reject invalid DB_TARGET_TESTS / TARGETED combinations before running any product tests.
+        for label, kwargs, expected_err in (
+            ("extra-envs", dict(mode="TARGETED", extra_envs="DB_TARGET_TESTS=csv_test.py"),
+             "must be passed directly in the environment, not via EXTRA_ENVS"),
+            ("local-jar-path", dict(mode="DELTA_LAKE_ONLY", jar_path="./prebuilt jars", db_target_tests="delta_lake_test.py"),
+             "not supported with LOCAL_JAR_PATH"),
+            ("readiness-only", dict(mode="CI_PART1", override="1", db_target_tests="csv_test.py"),
+             "not supported with SPARK_READINESS_ONLY=1"),
+            ("ci-part1-with-targets", dict(mode="CI_PART1", db_target_tests="csv_test.py"),
+             "only supported with TEST_MODE=DELTA_LAKE_ONLY or TARGETED"),
+            ("targeted-without-targets", dict(mode="TARGETED"),
+             "TEST_MODE=TARGETED requires non-empty DB_TARGET_TESTS"),
+        ):
+            with self.subTest(reject=label):
+                result = self.run_script(**kwargs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected_err, result.stderr)
+                self.assertNotIn("PRODUCT_TEST", result.stdout)
+
+    def test_blossom_modes_unchanged_when_db_target_tests_unset(self):
+        for mode, expect_upstream, expect_delta, expect_part2 in (
+            ("DEFAULT", True, True, False),
+            ("CI_PART1", True, False, False),
+            ("CI_PART2", False, True, True),
+            ("DELTA_LAKE_ONLY", False, True, False),
+        ):
+            with self.subTest(mode=mode):
+                result = self.run_script(mode=mode, hook=True, test_type="pre-commit")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("READINESS databricks", result.stdout)
+                self.assertEqual("READINESS upstream" in result.stdout, expect_upstream)
+                self.assertEqual("-m delta_lake --delta_lake --test_type=pre-commit" in result.stdout, expect_delta)
+                self.assertEqual("TEST_FILES json_test.py" in result.stdout, expect_part2)
+                self.assertNotIn("DB_TARGET_TESTS", result.stdout)
 
 
 if __name__ == "__main__":

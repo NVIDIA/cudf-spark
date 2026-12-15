@@ -194,21 +194,38 @@ class GpuVariantGetSuite extends AnyFunSuite {
   }
 
   test("all integer widths decode independently and retain the original extraction status") {
-    val numbers = Seq(7L, 300L, 40000L, 3000000000L, -9L)
-    val rows = numbers.zip(Seq(1, 2, 4, 8, 1)).map { case (n, width) =>
+    val numbers = Seq(7L, 300L, 40000L, 3000000000L, -9L, -100L)
+    val rows = numbers.zip(Seq(1, 2, 4, 8, 1, 8)).map { case (n, width) =>
       integerObject(n, width)
+    }
+    val success = VariantOperationStatus.SUCCESS.getNativeId
+    val overflow = VariantOperationStatus.OVERFLOW.getNativeId
+    val mismatch = VariantOperationStatus.TYPE_MISMATCH.getNativeId
+    // cuDF decodes any integer width to INT8 when the value fits. A value that does not fit is
+    // OVERFLOW, and a string is TYPE_MISMATCH. Neither changes the extraction status.
+    val withString = rows :+ stringId
+    withVariant(withString) { variant =>
+      GpuVariantExtraction.withRawExtraction(variant, "$.id") { raw =>
+        withResource(VariantUtils.castVariantValueWithStatus(
+            raw.getValue, DType.INT8, raw.getStatus)) { cast =>
+          withResource(cast.getValue.copyToHost()) { host =>
+            assert(Seq(0, 4, 5).map(host.getByte(_)) == Seq[Byte](7, -9, -100))
+            Seq(1, 2, 3, 6).foreach(i => assert(host.isNull(i)))
+          }
+          withResource(cast.getStatus.copyToHost()) { host =>
+            assert(withString.indices.map(host.getByte(_).toInt) ==
+              Seq(success, overflow, overflow, overflow, success, success, mismatch))
+          }
+        }
+        withResource(raw.getStatus.copyToHost()) { host =>
+          withString.indices.foreach(i => assert(host.getByte(i) == success))
+        }
+      }
     }
     withVariant(rows) { variant =>
       GpuVariantExtraction.withRawExtraction(variant, "$.id") { raw =>
         assert(raw.getStatus.getValid == null)
         withResource(raw.getStatus.copyToHost()) { before =>
-          withResource(VariantUtils.castVariantValueWithStatus(
-              raw.getValue, DType.INT8, raw.getStatus)) { first =>
-            withResource(first.getStatus.copyToHost()) { host =>
-              assert(host.getByte(1) == VariantOperationStatus.TYPE_MISMATCH.getNativeId)
-              assert(before.getByte(1) == VariantOperationStatus.SUCCESS.getNativeId)
-            }
-          }
           withResource(decode(raw, LongType)(noFallback)) { result =>
             withResource(result.copyToHost()) { host =>
               numbers.indices.foreach(i => assert(host.getLong(i) == numbers(i)))
@@ -219,8 +236,7 @@ class GpuVariantGetSuite extends AnyFunSuite {
           }
           withResource(decode(raw, ByteType)(noFallback)) { result =>
             withResource(result.copyToHost()) { host =>
-              assert(host.getByte(0) == 7)
-              assert(host.getByte(4) == -9)
+              assert(Seq(0, 4, 5).map(host.getByte(_)) == Seq[Byte](7, -9, -100))
               Seq(1, 2, 3).foreach(i => assert(host.isNull(i)))
             }
           }
