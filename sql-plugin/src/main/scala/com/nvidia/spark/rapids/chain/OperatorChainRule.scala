@@ -79,7 +79,9 @@ object OperatorChainRule extends Logging {
       /** The link's streamed (probe) side. */
       spineSide: SparkPlan,
       /** The link's build side — the exchange itself for the join kind. */
-      buildSide: SparkPlan)
+      buildSide: SparkPlan,
+      /** The role the adapter verified (an opener may keep the spine 1:1). */
+      role: LinkRole)
 
   /**
    * Why a plan node or link could not join the chain. Reported rather than silently skipped
@@ -202,12 +204,25 @@ object OperatorChainRule extends Logging {
       case j: GpuJoinExec if j.joinType == LeftOuter =>
         joinEligibility(j, LinkRole.DimLookup, "dim lookup") match {
           case Right(link) => walk(j.left, link :: seen)
-          // An INELIGIBLE join the broadcast adapter does not own (a shuffled/sized spine)
-          // stops being a link and becomes the pure left-outer chain's spine bottom: its
-          // output streams the dims above it stock — the v2 semantics restored (s26/s42).
-          // An ineligible BHJ keeps v2's outright refusal.
+          // An INELIGIBLE dim lookup the broadcast adapter does not own (a shuffled/sized
+          // join) gets TWO fallbacks, in order: (1) the OPENER slot — an LO shuffled join
+          // CAN open the chain (its unmatched build rows emit through the link's own
+          // LEFT_OUTER axis; the chain's identity seed preserves the spine 1:1, so the
+          // s26/s42 spines chain instead of staying stock); a dim whose probe keys
+          // reference the opener's BUILD side is not expressible over the identity seed
+          // (`SpanningKeys`) and falls back with (2) the v2 spine bottom: j stays stock
+          // and its output streams the dims above. An ineligible BHJ keeps v2's outright
+          // refusal.
           case Left(_) if !ChainLinkAdapter.ownerOf(j).contains(BroadcastJoinChainAdapter) =>
-            spineBottom(j, seen)
+            joinEligibility(j, LinkRole.Opener, "left-outer opener") match {
+              case Right(opener) =>
+                analyzeShape(Some(opener), j.left, seen) match {
+                  case Right(shape) => Right(shape)
+                  case Left(_: Refusal.SpanningKeys) => spineBottom(j, seen)
+                  case Left(refusal) => Left(refusal)
+                }
+              case Left(_) => spineBottom(j, seen)
+            }
           case Left(refusal) => Left(refusal)
         }
       case j: GpuJoinExec =>

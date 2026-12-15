@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Distribution, Partitioning,
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuHashExpression, GpuMurmur3Hash}
 import org.apache.spark.sql.rapids.execution._
 import org.apache.spark.sql.types.DataType
@@ -374,6 +375,64 @@ object GpuShuffledSizedHashJoinExec {
           lazyStream, info.exprs.boundStreamKeys, info.exprs.streamOutput,
           joinOptions, info.joinType, info.buildSide,
           info.exprs.compareNullsEqual, conditionForLogging, opTime, joinTime)
+    }
+  }
+
+  /**
+   * The operator-chain consumer's stock fallback: produce the SAME join output the sized
+   * exec's own dispatch produces for a partition whose sizer outcome the chain cannot
+   * express (a flipped build side, or a build that overflows one batch). The chain's
+   * pipeline streams this iterator as the spine replacement for the partition — the dims
+   * above probe it exactly like a stock shuffled spine. `condition` is the exec's own
+   * condition (the chain factory carries it); `metricsMap` is the sizer's metrics map so
+   * BUILD_DATA_SIZE and the build coalesce metrics attribute to the sized node.
+   */
+  private[rapids] def createChainStockIterator(
+      info: JoinInfo,
+      condition: Option[Expression],
+      gpuBatchSizeBytes: Long,
+      partitionNumAmplification: Double,
+      metricsMap: Map[String, GpuMetric]): Iterator[ColumnarBatch] = {
+    val joinOptions = RapidsConf.getJoinOptions(SQLConf.get, gpuBatchSizeBytes)
+    if (info.buildSize <= gpuBatchSizeBytes) {
+      // The doSmallBuildJoin wiring, minus the exec instance: the same lazy stream
+      // wrapper, the same single-batch build coalesce, the same createJoinIterator
+      // dispatch.
+      val opTime = metricsMap(GpuMetric.OP_TIME_LEGACY)
+      val lazyStream = new Iterator[LazySpillableColumnarBatch]() {
+        override def hasNext: Boolean = info.streamIter.hasNext
+
+        override def next(): LazySpillableColumnarBatch = {
+          withResource(info.streamIter.next()) { batch =>
+            LazySpillableColumnarBatch(batch, "stream_batch")
+          }
+        }
+      }
+      val buildIter = new GpuCoalesceIterator(
+        info.buildIter,
+        info.exprs.buildTypes,
+        RequireSingleBatch,
+        numInputRows = NoopMetric,
+        numInputBatches = NoopMetric,
+        numOutputRows = NoopMetric,
+        numOutputBatches = NoopMetric,
+        collectTime = NoopMetric,
+        concatTime = metricsMap(GpuMetric.CONCAT_TIME),
+        opTime = opTime,
+        opName = "build batch")
+      val batch = if (buildIter.hasNext) {
+        buildIter.next()
+      } else {
+        GpuColumnVector.emptyBatchFromTypes(info.exprs.buildTypes)
+      }
+      val spillableBuiltBatch = withResource(batch) { b =>
+        LazySpillableColumnarBatch(b, "built")
+      }
+      createJoinIterator(info, spillableBuiltBatch, lazyStream, joinOptions,
+        condition, opTime, metricsMap(JOIN_TIME))
+    } else {
+      new BigSizedJoinIterator(info, joinOptions, condition,
+        partitionNumAmplification, metricsMap)
     }
   }
 }

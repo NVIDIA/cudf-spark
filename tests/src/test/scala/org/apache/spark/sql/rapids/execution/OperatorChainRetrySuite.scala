@@ -369,4 +369,72 @@ class OperatorChainRetrySuite extends RmmSparkRetrySuiteBase {
     assert(retries >= 1, s"the injected GpuRetryOOM must land inside a chain retry block, " +
       s"got $retries retry throws")
   }
+
+  /**
+   * The H2b-seam replay contract: the pipeline's build provider hands `openTask` a FULL
+   * partition iterator on EVERY open — including an OOM retry's replayed one — even though
+   * the zipped iterator is single-pass. The seam's `ChainBuildPartitionBuffer` drains the
+   * partition into HOST spillable results once (no eager GPU deserialization — the
+   * P0-1 change) and every replay re-derives fresh batches from the retained host
+   * buffers. This test drives the buffer directly: two replays yield IDENTICAL row
+   * content, and the retained shape stays host-side (no `GpuColumnVector` conversion at
+   * buffer time — a serialized single-column batch passes through untouched).
+   */
+  test("host build buffer replays the partition on every open (H2b seam)") {
+    spark = SparkSession.builder()
+        .master("local[1]")
+        .appName(this.getClass.getSimpleName)
+        .getOrCreate()
+    val k1 = AttributeReference("k1", IntegerType, nullable = false)()
+    val v1 = AttributeReference("v1", IntegerType, nullable = false)()
+    val buildTable = new Table.TestBuilder()
+        .column(1.asInstanceOf[java.lang.Integer], 3)
+        .column(11.asInstanceOf[java.lang.Integer], 33)
+        .build()
+    val buildBatch = withResource(buildTable) { t =>
+      GpuColumnVector.from(t, Array[org.apache.spark.sql.types.DataType](IntegerType,
+        IntegerType))
+    }
+
+    // The buffered side must arrive in the SERIALIZED single-column shape the real
+    // shuffle path produces (`SpillableHostConcatResult.from` requires it): run the same
+    // serialize round trip the other tests use, then hand the wrapper batch to the
+    // buffer — the P0-1 seam's host-only retention path. The source batch closes right
+    // after the serialize (the clone owns its own refs).
+    val serialized = {
+      val obj = new SerializeBatchDeserializeHostBuffer(buildBatch)
+      val cloned = try {
+        SerializationUtils.clone(obj)
+      } finally {
+        obj.close()
+      }
+      buildBatch.close()
+      cloned
+    }
+    val hostBatch = GpuBroadcastExchangeExecBase.makeBroadcastBatch(
+      Array(serialized), Seq(k1, v1), NoopMetric, NoopMetric, NoopMetric,
+      spark.sessionState.conf).batch.getColumnarBatch()
+    val buffer = new ChainBuildPartitionBuffer(Iterator.single(hostBatch), 0)
+    try {
+      val first = buffer.replay.toList
+      val second = buffer.replay.toList
+      assert(first.map(_.numRows()) == second.map(_.numRows()),
+        "the replay must carry the same row count")
+      def colSum(batches: Seq[ColumnarBatch], col: Int): Long =
+        batches.flatMap { cb =>
+          withResource(cb) { b =>
+            (0 until b.numRows()).map { r =>
+              val gpu = b.column(col).asInstanceOf[GpuColumnVector]
+              withResource(gpu.getBase.copyToHost()) { h =>
+                if (h.isNull(r)) 0L else h.getInt(r).toLong
+              }
+            }
+          }
+        }.sum
+      assert(colSum(first, 0) == colSum(second, 0),
+        "the second open must read the SAME build rows the first open read")
+    } finally {
+      buffer.close()
+    }
+  }
 }

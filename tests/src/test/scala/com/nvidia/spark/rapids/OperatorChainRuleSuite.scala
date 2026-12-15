@@ -25,8 +25,8 @@ import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec,
   GpuBroadcastHashJoinExec, GpuChainMaterializeExec}
 import org.apache.spark.sql.types.IntegerType
 
-import com.nvidia.spark.rapids.chain.{ChainKeySource, OperatorChainRule, OperatorKind,
-  ReshapeSemantics}
+import com.nvidia.spark.rapids.chain.{ChainKeySource, LinkRole, OperatorChainRule, OperatorKind,
+  ReshapeSemantics, ShuffledJoinChainAdapter, SizedShuffledJoinChainAdapter}
 import com.nvidia.spark.rapids.shims.ShimSparkPlan
 
 /** Unit tests for the operator-chain eligibility analysis, rewrite, and carrier. */
@@ -395,13 +395,15 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     assert(shape.spine eq spine, "the streamed spine is the SHJ's left child")
   }
 
-  test("sized-variant spines are no chain link but their dims still chain (v2 restore)") {
-    // Both sized variants pick their build side at execution time from the input sizes;
-    // the chain compiles its build at driver time, so these nodes are structurally
-    // unchainable AS LINKS. They fall to the v2 spine-bottom semantics: the sized join
-    // stays stock and its OUTPUT streams the pure left-outer chain of the dims above
-    // (the s26/s42 production shapes). With only ONE dim above, the 1-link refusal keeps
-    // the whole stack stock.
+  test("sized-variant spines chain per their adapter (v2 semantics where refused)") {
+    // The sized ASYMMETRIC LeftOuter variant IS chainable now (the sized adapter's
+    // zip-time sizer makes the runtime build-side decision chainable — the H2a
+    // admission): a sized LO spine with one dim above rewrites as a 2-link chain. The
+    // SYMMETRIC Inner variant stays structurally unchainable (its build side can flip to
+    // the streamed side) and falls to the v2 spine-bottom semantics: the sized join stays
+    // stock and its OUTPUT streams the pure left-outer chain of the dims above. With
+    // only ONE dim above a SYMMETRIC spine, the 1-link refusal keeps the whole stack
+    // stock.
     val left = StubPlan("L", Seq(attr("la"), attr("lb")))
     val right = exchangeStub(Seq(attr("rk"), attr("rv")))
     val asym = GpuShuffledAsymmetricHashJoinExec(
@@ -409,14 +411,31 @@ class OperatorChainRuleSuite extends AnyFunSuite {
       isGpuShuffle = true, 1L << 30, 3.0, CoalesceReadOption(
         new org.apache.spark.sql.internal.SQLConf()), isSkewJoin = false)(
       Seq(left.output.head), Seq(right.output.head), 3)
-    // One dim above the sized spine: refused (chain requires at least two links).
+    // One dim above the sized LO spine: CHAINS as a 2-link chain (the H2a admission).
     val dim1 = new GpuBroadcastHashJoinExec(
       Seq(asym.output.head), Seq(exchangeStub(Seq(attr("dk"), attr("dv"))).output.head),
       LeftOuter, GpuBuildRight, None, asym,
       exchangeStub(Seq(attr("dk"), attr("dv"))), false)
-    assert(OperatorChainRule.analyze(dim1).left.exists(
+    val loResult = OperatorChainRule.analyze(dim1)
+    assert(loResult.isRight, s"the sized LO opener must chain, got ${loResult.left}")
+    assert(loResult.right.get.links.length == 2, "opener + one dim")
+    assert(loResult.right.get.links.head.node eq asym,
+      "the sized LO join is the chain's opener")
+
+    // The symmetric Inner variant stays refused as a link; one dim above hits the
+    // 1-link refusal (v2 semantics preserved).
+    val sym = GpuShuffledSymmetricHashJoinExec(
+      Inner, Seq(left.output.head), Seq(right.output.head), None, left, right,
+      isGpuShuffle = true, 1L << 30, 3.0, CoalesceReadOption(
+        new org.apache.spark.sql.internal.SQLConf()), isSkewJoin = false)(
+      Seq(left.output.head), Seq(right.output.head))
+    val symDim = new GpuBroadcastHashJoinExec(
+      Seq(sym.output.head), Seq(exchangeStub(Seq(attr("dk"), attr("dv"))).output.head),
+      LeftOuter, GpuBuildRight, None, sym,
+      exchangeStub(Seq(attr("dk"), attr("dv"))), false)
+    assert(OperatorChainRule.analyze(symDim).left.exists(
       _.reason.contains("chain requires at least two links")),
-      "a lone dim over a sized spine must not chain")
+      "a lone dim over a SYMMETRIC sized spine must not chain")
   }
 
   test("dims probing an eligible SHJ opener's build side fall back to the v2 spine bottom") {
@@ -499,11 +518,78 @@ class OperatorChainRuleSuite extends AnyFunSuite {
       s"a BuildLeft SHJ under one dim must hit the 1-link refusal, got ${result.left}")
   }
 
-  test("left-outer shuffled opener stays a stock spine bottom") {
-    // A LEFT_OUTER SHJ opener would emit its unmatched BUILD rows through the chain, but
-    // the chain's output row space is the SPINE axis — so the LO SHJ is never a link. It
-    // still serves as the spine bottom of the dims above (the dims chain as pure LO over
-    // its output); with one dim the 1-link refusal keeps the whole stack stock.
+  test("left-outer sized opener chains with identity axis (H2a: s26/s42 shape)") {
+    // THE P1-2/H2a headline shape: a LEFT_OUTER sized asymmetric SHJ opens the chain —
+    // its unmatched BUILD rows emit through its own link's LEFT_OUTER right-map axis
+    // (SQL NULL in the dim columns), NOT through the chain's spine row space, so the
+    // LO-opener refusal the classic exec needed does not apply: the sized adapter admits
+    // the LO opener per partition when the sizer picks BuildRight with a single-batch
+    // build. The chain seeds the identity axis (hasFactJoin = false); the dims above
+    // probe the streamed spine exactly like the pure-LO stack.
+    val spine = StubPlan("FactScan", Seq(attr("fa"), attr("fb")))
+    val build = exchangeStub(Seq(attr("fk"), attr("fv")))
+    val asym = GpuShuffledAsymmetricHashJoinExec(
+      LeftOuter, Seq(spine.output.head), Seq(build.output.head), None, spine, build,
+      isGpuShuffle = true, 1L << 30, 3.0, CoalesceReadOption(
+        new org.apache.spark.sql.internal.SQLConf()), isSkewJoin = false)(
+      Seq(spine.output.head), Seq(build.output.head), 3)
+    val dimBuild1 = exchangeStub(Seq(attr("dk1"), attr("dv1")))
+    val dimBuild2 = exchangeStub(Seq(attr("dk2"), attr("dv2")))
+    val dim1 = new GpuBroadcastHashJoinExec(
+      Seq(asym.output.head), Seq(dimBuild1.output.head), LeftOuter,
+      GpuBuildRight, None, asym, dimBuild1, false)
+    val dim2 = new GpuBroadcastHashJoinExec(
+      Seq(dim1.output.head), Seq(dimBuild2.output.head), LeftOuter,
+      GpuBuildRight, None, dim1, dimBuild2, false)
+    val result = OperatorChainRule.analyze(dim2)
+    assert(result.isRight, s"the sized LO opener must chain, got ${result.left.map(_.reason)}")
+    val shape = result.right.get
+    assert(shape.links.length == 3, "opener + 2 dims")
+    assert(shape.links.head.node eq asym,
+      "the sized LO SHJ IS the chain's opener link")
+    assert(shape.links.head.reshape == ReshapeSemantics.Preserving1to1,
+      "the LO opener preserves the spine 1:1 (identity fact axis)")
+    assert(shape.links.forall(l => (l.node eq asym) ||
+      l.node.isInstanceOf[GpuBroadcastHashJoinExec]),
+      "the dims above the sized opener chain as dim lookups")
+  }
+
+  test("left-outer sized opener with 2+ dims rewrites through apply") {
+    // The full-rewrite pin for the sized LO opener: apply turns the 3-link stack into
+    // the boundary wrapper (the s26 shape end to end at plan level).
+    val spine = StubPlan("FactScan", Seq(attr("fa"), attr("fb")))
+    val build = exchangeStub(Seq(attr("fk"), attr("fv")))
+    val asym = GpuShuffledAsymmetricHashJoinExec(
+      LeftOuter, Seq(spine.output.head), Seq(build.output.head), None, spine, build,
+      isGpuShuffle = true, 1L << 30, 3.0, CoalesceReadOption(
+        new org.apache.spark.sql.internal.SQLConf()), isSkewJoin = false)(
+      Seq(spine.output.head), Seq(build.output.head), 3)
+    val dimBuild1 = exchangeStub(Seq(attr("dk1"), attr("dv1")))
+    val dimBuild2 = exchangeStub(Seq(attr("dk2"), attr("dv2")))
+    val dim1 = new GpuBroadcastHashJoinExec(
+      Seq(asym.output.head), Seq(dimBuild1.output.head), LeftOuter,
+      GpuBuildRight, None, asym, dimBuild1, false)
+    val dim2 = new GpuBroadcastHashJoinExec(
+      Seq(dim1.output.head), Seq(dimBuild2.output.head), LeftOuter,
+      GpuBuildRight, None, dim1, dimBuild2, false)
+    val conf = new org.apache.spark.sql.internal.SQLConf()
+    conf.setConfString(org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED.key,
+      "false")
+    conf.setConfString("spark.cudf.sql.operatorChainSelection.enabled", "true")
+    val applied = org.apache.spark.sql.internal.SQLConf.withExistingConf(conf) {
+      OperatorChainRule.apply(dim2)
+    }
+    assert(applied.isInstanceOf[GpuChainMaterializeExec],
+      s"the sized-LO-opener stack must rewrite, got ${applied.nodeName}")
+    assertResult(3)(applied.asInstanceOf[GpuChainMaterializeExec].chainLength)
+  }
+
+  test("left-outer classic shuffled opener stays a stock spine bottom") {
+    // The classic GpuShuffledHashJoinExec(LeftOuter) is NOT an opener link: the sized
+    // LO opener is admitted through the sized adapter's per-partition sizer, but the
+    // classic exec has no sizer (static BuildRight only) and its LO-opener role stays
+    // refused — the dims above still chain over its output as a pure LO stack (v2
+    // semantics); with one dim the 1-link refusal keeps the whole stack stock.
     val spine = StubPlan("FactScan", Seq(attr("fa"), attr("fb")))
     val build = exchangeStub(Seq(attr("fk"), attr("fv")))
     val shjLo = GpuShuffledHashJoinExec(
@@ -516,6 +602,35 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     val result = OperatorChainRule.analyze(dim)
     assert(result.left.exists(_.reason.contains("chain requires at least two links")),
       s"an LO SHJ under one dim must hit the 1-link refusal, got ${result.left}")
+  }
+
+  test("LO opener: classic adapter refuses, sized adapter admits") {
+    // The adapter-level pin under the sized-LO admission: the classic SHJ's OWN
+    // eligibility check still refuses the Opener role for LeftOuter (no per-partition
+    // sizer to admit it), while the sized adapter's check accepts it — the two adapters'
+    // LO-opener policies must not drift.
+    val spine = StubPlan("FactScan", Seq(attr("fa"), attr("fb")))
+    val build = exchangeStub(Seq(attr("fk"), attr("fv")))
+    val shjLo = GpuShuffledHashJoinExec(
+      Seq(spine.output.head), Seq(build.output.head), LeftOuter, GpuBuildRight, None,
+      spine, build, CoalesceReadOption(new org.apache.spark.sql.internal.SQLConf()), false)(
+      Seq(spine.output.head), Seq(build.output.head))
+    assert(ShuffledJoinChainAdapter.checkEligibility(
+      shjLo, LinkRole.Opener, "test").isLeft,
+      "the classic LO opener stays refused at the classic adapter")
+    val asym = GpuShuffledAsymmetricHashJoinExec(
+      LeftOuter, Seq(spine.output.head), Seq(build.output.head), None, spine, build,
+      isGpuShuffle = true, 1L << 30, 3.0, CoalesceReadOption(
+        new org.apache.spark.sql.internal.SQLConf()), isSkewJoin = false)(
+      Seq(spine.output.head), Seq(build.output.head), 3)
+    val sizedOpener = SizedShuffledJoinChainAdapter.checkEligibility(
+      asym, LinkRole.Opener, "test")
+    assert(sizedOpener.isRight,
+      s"the sized LO opener is admitted at the sized adapter (per-partition sizer), " +
+        s"got ${sizedOpener.left}")
+    assert(SizedShuffledJoinChainAdapter.checkEligibility(
+      asym, LinkRole.DimLookup, "test").isLeft,
+      "a sized SHJ as a mid-stack dim lookup stays refused (not partition-zipped)")
   }
 
   test("AQE-enabled plan is refused by the conf check") {

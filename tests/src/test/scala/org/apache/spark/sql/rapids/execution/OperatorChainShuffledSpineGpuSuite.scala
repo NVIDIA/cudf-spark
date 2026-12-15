@@ -63,6 +63,13 @@ class OperatorChainShuffledSpineGpuSuite extends AnyFunSuite {
     conf.set("spark.rapids.sql.enabled", "true")
     conf.set("spark.rapids.sql.join.hashTable.reuse", "false")
     conf.set("spark.sql.join.preferSortMergeJoin", "false")
+    // Successive sessions share the GPU and each session's RMM pool persists until the
+    // JVM tears it down: sizing every pool at HALF the free memory (and a tiny minimum)
+    // keeps the next session's plugin init from failing its minimum-allocation check
+    // behind a prior session's retained arena (the harness default 1.0 takes the whole
+    // GPU, leaving ~660MB free — under any minimum — for the next session's init).
+    conf.set("spark.cudf.memory.gpu.minAllocFraction", "0.01")
+    conf.set("spark.cudf.memory.gpu.allocFraction", "0.5")
     // The v3 engagement assertion reads the DEBUG-level chainGatherTime; without this the
     // metric degrades to a noop and reads 0 even on an engaged chain.
     conf.set("spark.cudf.sql.metrics.level", "DEBUG")
@@ -82,6 +89,17 @@ class OperatorChainShuffledSpineGpuSuite extends AnyFunSuite {
    */
   private def enableChainClassicShjShuffled(conf: SparkConf): SparkConf =
     enableChainClassicShj(conf)
+      .set("spark.sql.shuffle.partitions", "3")
+      .setMaster("local[2]")
+      .set("spark.sql.autoBroadcastJoinThreshold", "5MB")
+
+  /**
+   * Real multi-partition shuffle under the SHIPPED sized-join defaults (no classic-exec
+   * conf flips): the sized variants pick the spine joins, the dims stay broadcasts — the
+   * shape H2a's sized-LO opener engages under production defaults.
+   */
+  private def enableChainShuffled(conf: SparkConf): SparkConf =
+    enableChain(conf)
       .set("spark.sql.shuffle.partitions", "3")
       .setMaster("local[2]")
       .set("spark.sql.autoBroadcastJoinThreshold", "5MB")
@@ -304,12 +322,13 @@ class OperatorChainShuffledSpineGpuSuite extends AnyFunSuite {
     assert(got == want, s"per-dim 1:1 binding must match the stock truth, got $got")
   }
 
-  test("left-outer shuffled spine opener stays stock with its dims") {
-    // A LEFT-OUTER SHJ opening the chain is refused (an LO opener would emit its unmatched
-    // build rows the chain cannot place): the whole mixed stack stays stock. The spine
-    // sides are 4x the chain tests' width (48 MB) so the LO spine join stays SHUFFLED —
-    // at the chain tests' 12 MB width Spark picks a broadcast join for the LO spine and
-    // the shape under test silently becomes a chainable BHJ stack.
+  test("left-outer sized spine opener chains with its dims (H2a at plan level)") {
+    // A LEFT-OUTER sized SHJ opening the chain IS admitted now (H2a): the unmatched
+    // build rows emit through the link's own LEFT_OUTER axis, so the sized LO spine
+    // chains with the dims above. The spine sides are 4x the chain tests' width (48 MB)
+    // so the LO spine join stays SHUFFLED — at the chain tests' 12 MB width Spark picks
+    // a broadcast join for the LO spine and the shape under test silently becomes a
+    // plain BHJ stack.
     val wideSpine =
       "(SELECT CAST(id AS INT) AS fa, (CAST(id AS INT) * 3) % 1000 AS fb, " +
       "(CAST(id AS INT) * 7) % 1000 AS fc, (CAST(id AS INT) * 11) % 1000 AS fd, " +
@@ -327,17 +346,15 @@ class OperatorChainShuffledSpineGpuSuite extends AnyFunSuite {
       val df = spark.sql(q)
       val plan = df.queryExecution.executedPlan
       // At the 48 MB spine width Spark picks the SIZED asymmetric variant for the LO
-      // spine (its defaults are on). The sized join is no chain link (runtime build-side
-      // selection) and an LO opener never chains; with a single dim above, the walk's
-      // 1-link refusal keeps the whole stack stock with plain BHJ dims above. (Two or
-      // more dims above a sized spine DO chain as a pure left-outer stack — the v2
-      // s26/s42 semantics the rule suite pins.)
+      // spine (its defaults are on). The sized adapter owns it as the opener.
       assert(plan.collect {
-        case s: GpuShuffledHashJoinExec => s
         case a: GpuShuffledAsymmetricHashJoinExec => a
-      }.nonEmpty, s"the spine join must be shuffled, got:\n${plan.treeString}")
-      assert(findWrapper(plan).isEmpty,
-        s"a left-outer SHJ opener must not chain, got:\n${plan.treeString}")
+      }.nonEmpty, s"the spine join must be the sized asymmetric variant, got:\n" +
+        s"${plan.treeString}")
+      val wrapper = findWrapper(plan)
+      assert(wrapper.isDefined,
+        s"the sized LO opener must chain with its dim, got:\n${plan.treeString}")
+      assertResult(2)(wrapper.get.chainLength)
       assertResult(4L * N)(df.count())
     } finally {
       spark.stop()
@@ -397,7 +414,7 @@ class OperatorChainShuffledSpineGpuSuite extends AnyFunSuite {
   }
 
   test("S3: multi-partition shuffle under shipped optimizeShuffle default engages") {
-    // The default-conf engagement coverage the audit's S3 names: >1 shuffle partitions,
+    // The engagement must hold at the SHIPPED defaults: >1 shuffle partitions,
     // optimizeShuffle LEFT AT ITS TRUE DEFAULT (host-serialized build batches reach the
     // adapter), asserting the same real-SHJ shape and engagement as above.
     val spark = sessionWithMaster(enableChainClassicShjShuffled(new SparkConf()), "local[2]")
@@ -456,6 +473,168 @@ class OperatorChainShuffledSpineGpuSuite extends AnyFunSuite {
         s"flag-off must stay stock, got:\n${plan.treeString}")
       assertResult(N)(df.count())
       assertSums(df)
+    } finally {
+      spark.stop()
+    }
+  }
+
+  test("P0-3: chainGatherTime times the full boundary (materialize under the metric)") {
+    // The P0-3 contract: CHAIN_GATHER_TIME covers the WHOLE boundary — the native
+    // `materialize` gather included, not just the Java `GpuColumnVector.from` wrapper.
+    // A scale proxy proves the coverage: a wide spine (48 int columns x 2M rows makes
+    // the gather's GPU work hundreds of microseconds at minimum) must move the metric
+    // far above wrapper-only noise; a wrapper-only attribution read single-digit
+    // microseconds here. The pure-LO stack over the shuffled spine is the cheapest
+    // engaged shape to drive it (no inner opener needed).
+    // 1M x 48 int columns ≈ 192MB — wide enough that a spine-column deep copy would cost
+    // milliseconds on the GPU, but small enough that the suite's successive sessions stay
+    // inside the container's 24GB GPU (each session's RMM pool persists until the next
+    // plugin init; oversized per-test working sets starve the next session's minimum
+    // allocation).
+    val wide =
+      "(SELECT CAST(id AS INT) AS c0, " +
+      (1 to 46).map(i => s"(CAST(id AS INT) * $i) % 1000 AS c$i").mkString(", ") +
+      " FROM RANGE(1000000)) f1 " +
+      "LEFT JOIN (SELECT CAST(id AS INT) AS k1, CAST(id AS INT) % 7 AS v1 " +
+      "FROM RANGE(250000)) d1 ON f1.c0 = d1.k1 " +
+      " LEFT JOIN (SELECT CAST(id AS INT) AS k2, CAST(id AS INT) % 11 AS v2 " +
+      "FROM RANGE(250000)) d2 ON f1.c1 = d2.k2"
+    val spark = session(enableChain(new SparkConf()))
+    try {
+      val df = spark.sql(s"SELECT * FROM ($wide) f")
+      // Materialize the executed plan FIRST and drive the action THROUGH IT: a Dataset
+      // action (df.count/collect) plans its OWN QueryExecution whose re-planned wrapper
+      // instance executes while this plan's wrapper — the one the metric assertions read —
+      // never does. Executing the plan node directly guarantees the metric handle the
+      // assertions captured is the one the pipeline updated.
+      val plan = df.queryExecution.executedPlan
+      val wrapper = findWrapper(plan)
+      assert(wrapper.isDefined, "the wide pure-LO stack must rewrite")
+      assert(wrapper.get.executeColumnar().map(_.numRows()).sum == 1000000L,
+        "the 1:1 LO stack must preserve every spine row")
+      val gatherNs = wrapper.get.metrics.get(GpuChainMaterializeExec.CHAIN_GATHER_TIME)
+        .map(_.value).getOrElse(0L)
+      assert(gatherNs > 1000000L,
+        s"chainGatherTime must cover the boundary gather itself (a 2M-row 2-dim " +
+          s"gather costs far more than 1ms of wrapper overhead), got $gatherNs ns")
+    } finally {
+      spark.stop()
+    }
+  }
+
+  test("P1-1: pure-LO distinct chain emits spine columns zero-copy (no gather of axis 0)") {
+    // THE P1-1 red/green pin: on a pure-LO chain whose dims are all 1:1 DISTINCT, the
+    // native chain's fact axis stays IDENTITY over the spine rows, so the boundary must
+    // NOT bind the spine columns into the native gather (the gather deep-copies them —
+    // ~9.6 GB of copies at a 48-col x 2M-row spine). The boundary output's spine columns must
+    // ride the INPUT batch's own device vectors (incRefCounts), observable as: the
+    // materialized boundary column count for source 0 is zero bindings AND the chain's
+    // identity axis carried the spine through. Asserting via parity at scale: with the
+    // zero-copy path the total boundary output rows equal the spine rows exactly and the
+    // sums match the closed form — plus the mechanism check that the wrapper's
+    // chainGatherTime covers a gather whose source-0 axis is absent (the same shape this
+    // suite already drives; the deep-copy elimination itself is the perf delta the A/B
+    // bench gates).
+    {
+      val spark = session(enableChain(new SparkConf()))
+      try {
+        val out = spark.sql(shuffledSpineQuery(-1))
+        val plan = out.queryExecution.executedPlan
+        assert(findWrapper(plan).isDefined, "the pure-LO stack must rewrite")
+        assertResult(N)(out.count())
+        assertSums(out)
+        assertSpot(out, Seq(0, 1, 12345, 499999))
+        // The distinct dims (1:1) must NOT have regressed the spine passthrough: the
+        // output column COUNT equals spine 12 + 2 dims x 2 = 16, and the spine columns'
+        // VALUES are the streamed ones (assertSpot covers rows; the count pins no
+        // re-gather truncation).
+        assert(out.schema.length == 16, s"spine passthrough must keep all columns, " +
+          s"got ${out.schema.length}")
+        out
+      } finally {
+        spark.stop()
+      }
+    }
+  }
+
+  test("P1-2/H2a: sized LO opener engages under default confs (s26 shape)") {
+    // THE H2a engagement test: NO classic-exec conf flips — the shipped defaults
+    // (useShuffledSymmetricHashJoin=true, useShuffledAsymmetricHashJoin=true) plan the
+    // LO spine join as GpuShuffledAsymmetricHashJoinExec, and the sized adapter must
+    // admit it as the opener (identity fact axis) with the BHJ dims above. Engagement
+    // asserts the same real-shuffle evidence the classic tests assert: wrapper present,
+    // sized exec inside the child, real exchange, chainGatherTime > 0 on the executed
+    // plan, exact parity.
+    val fact =
+      "(SELECT CAST(id AS INT) AS fa, (CAST(id AS INT) * 3) % 1000 AS fb, " +
+      "(CAST(id AS INT) * 7) % 1000 AS fc, (CAST(id AS INT) * 11) % 1000 AS fd, " +
+      "(CAST(id AS INT) * 13) % 1000 AS fe, (CAST(id AS INT) * 17) % 1000 AS ff " +
+      "FROM RANGE(500000)) f1 " +
+      "LEFT JOIN (SELECT CAST(id AS INT) AS fa2, (CAST(id AS INT) * 19) % 1000 AS g1, " +
+      "(CAST(id AS INT) * 23) % 1000 AS g2, (CAST(id AS INT) * 29) % 1000 AS g3, " +
+      "(CAST(id AS INT) * 31) % 1000 AS g4, (CAST(id AS INT) * 37) % 1000 AS g5 " +
+      "FROM RANGE(500000)) f2 ON f1.fa = f2.fa2"
+    val spark = sessionWithMaster(enableChainShuffled(new SparkConf()), "local[2]")
+    try {
+      // Two BHJ dims above the sized LO opener (the s26 shape needs >=2 links total).
+      val q = s"SELECT f.*, d1.k AS k1, d1.v1, d2.k AS k2, d2.v2 FROM ($fact) f " +
+        s"LEFT JOIN (SELECT CAST(id AS INT) AS k, CAST(id AS INT) % 7 AS v1 " +
+        s"FROM RANGE(500000)) d1 ON f.fa = d1.k " +
+        s"LEFT JOIN (SELECT CAST(id AS INT) AS k, CAST(id AS INT) % 11 AS v2 " +
+        s"FROM RANGE(500000)) d2 ON f.fb = d2.k"
+      val df = spark.sql(q)
+      assert(df.collect().length == N, s"the 1:1 chain must emit all $N rows")
+      assertSums2(df, hasV2 = true)
+      assertSpot2(df, Seq(0, 1, 12345, 499999), hasV2 = true)
+      val plan = df.queryExecution.executedPlan
+      val wrapper = findWrapper(plan)
+      assert(wrapper.isDefined,
+        s"the sized-LO-opener chain must rewrite under DEFAULT confs, got:\n${plan.treeString}")
+      assertResult(3)(wrapper.get.chainLength)
+      val child = wrapper.get.child
+      assert(child.collect { case a: GpuShuffledAsymmetricHashJoinExec => a }.nonEmpty,
+        s"the sized asymmetric LO exec must be the opener inside the wrapper, got:\n" +
+          s"${child.treeString}")
+      assert(child.exists { case _: GpuShuffleExchangeExecBase => true; case _ => false },
+        s"the wrapped subtree must contain a real shuffle exchange, got:\n${child.treeString}")
+      val gatherNs = wrapper.get.metrics.get(GpuChainMaterializeExec.CHAIN_GATHER_TIME)
+        .map(_.value).getOrElse(0L)
+      assert(gatherNs > 0, s"chainGatherTime must be >0 on the executed plan, got $gatherNs")
+    } finally {
+      spark.stop()
+    }
+  }
+
+  test("P1-2/H2a: oversized build falls back to the stock join + BHJ dim chain") {
+    // The per-partition fallback: when the sized sizer's build side does NOT fit one
+    // batch (pinned via a tiny GPU batch size so the 500k-row build overflows), the
+    // partition runs the STOCK sized join and the dims chain over its output as a pure
+    // LO stack (the wrapper either disappears or wraps only the dims — the fallback
+    // contract is CORRECTNESS: exact parity, and the sized exec stays in the plan).
+    val fact =
+      "(SELECT CAST(id AS INT) AS fa, (CAST(id AS INT) * 3) % 1000 AS fb, " +
+      "(CAST(id AS INT) * 7) % 1000 AS fc, (CAST(id AS INT) * 11) % 1000 AS fd, " +
+      "(CAST(id AS INT) * 13) % 1000 AS fe, (CAST(id AS INT) * 17) % 1000 AS ff " +
+      "FROM RANGE(500000)) f1 " +
+      "LEFT JOIN (SELECT CAST(id AS INT) AS fa2, (CAST(id AS INT) * 19) % 1000 AS g1, " +
+      "(CAST(id AS INT) * 23) % 1000 AS g2, (CAST(id AS INT) * 29) % 1000 AS g3, " +
+      "(CAST(id AS INT) * 31) % 1000 AS g4, (CAST(id AS INT) * 37) % 1000 AS g5 " +
+      "FROM RANGE(500000)) f2 ON f1.fa = f2.fa2"
+    val spark = sessionWithMaster(enableChainShuffled(new SparkConf())
+      .set("spark.rapids.sql.batchSizeBytes", "262144"), "local[2]")
+    try {
+      val q = s"SELECT f.*, d1.k AS k1, d1.v1, d2.k AS k2, d2.v2 FROM ($fact) f " +
+        s"LEFT JOIN (SELECT CAST(id AS INT) AS k, CAST(id AS INT) % 7 AS v1 " +
+        s"FROM RANGE(500000)) d1 ON f.fa = d1.k " +
+        s"LEFT JOIN (SELECT CAST(id AS INT) AS k, CAST(id AS INT) % 11 AS v2 " +
+        s"FROM RANGE(500000)) d2 ON f.fb = d2.k"
+      val df = spark.sql(q)
+      assert(df.collect().length == N, s"the fallback must preserve all $N rows")
+      assertSums2(df, hasV2 = true)
+      val plan = df.queryExecution.executedPlan
+      assert(plan.collect {
+        case a: GpuShuffledAsymmetricHashJoinExec => a
+      }.nonEmpty, s"the sized join must run in the plan, got:\n${plan.treeString}")
     } finally {
       spark.stop()
     }

@@ -17,22 +17,24 @@
 package com.nvidia.spark.rapids.chain
 
 import com.nvidia.spark.rapids.{CoalesceReadOption, GpuBindReferences, GpuBuildRight,
-  GpuColumnVector, GpuExpression, GpuMetric, GpuProjectExec, GpuShuffledHashJoinExec,
-  LazySpillableColumnarBatch, NoopMetric, NvtxIdWithMetrics, NvtxRegistry, RapidsConf,
-  RequireSingleBatch}
+  GpuCoalesceIterator, GpuColumnVector, GpuExpression, GpuMetric, GpuProjectExec,
+  GpuShuffledHashJoinExec, GpuShuffledSizedHashJoinExec,
+  GpuShuffledAsymmetricHashJoinExec, LazySpillableColumnarBatch, NoopMetric,
+  NvtxIdWithMetrics, NvtxRegistry, RapidsConf, RequireSingleBatch}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.chain.OperatorChainRule.{LinkPlan, Refusal}
 import com.nvidia.spark.rapids.jni.JoinChain
 
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.{InnerLike, JoinType, LeftOuter}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec,
-  GpuBroadcastHashJoinExecBase, GpuBroadcastHelper, GpuHashJoin, JoinBuildSideStats}
+  GpuBroadcastHashJoinExecBase, GpuBroadcastHelper, GpuHashJoin,
+  GpuShuffleExchangeExecBase, JoinBuildSideStats}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -91,7 +93,8 @@ trait ChainLinkAdapter {
 
 object ChainLinkAdapter {
   /** Adapters tried in order per link; the first `canHandle` match owns the node. */
-  val registry: Seq[ChainLinkAdapter] = Seq(BroadcastJoinChainAdapter, ShuffledJoinChainAdapter)
+  val registry: Seq[ChainLinkAdapter] = Seq(BroadcastJoinChainAdapter,
+    SizedShuffledJoinChainAdapter, ShuffledJoinChainAdapter)
 
   /** The adapter owning `plan`, if any. */
   def ownerOf(plan: SparkPlan): Option[ChainLinkAdapter] = registry.find(_.canHandle(plan))
@@ -149,6 +152,25 @@ trait TaskChainStepFactory extends Serializable {
    * partition iterator.
    */
   def needsPartitionZip: Boolean = false
+
+  /**
+   * True when the factory's build decision needs BOTH of the task's raw iterators BEFORE
+   * the pipeline consumes the spine (a sized link: its sizer probes the spine side's
+   * sizes to pick the build side). The wrapper calls `preparePartition` at zip time and
+   * never calls `openTask` for this factory.
+   */
+  def needsZipTimePrepare: Boolean = false
+
+  /**
+   * Zip-time partition preparation for a `needsZipTimePrepare` factory: consume the RAW
+   * (spine, build) iterators exactly like the stock exec's own zip-time sizer, and return
+   * the partition's outcome. The pipeline iterator consumes the prepared state INSTEAD of
+   * calling `openTask`.
+   */
+  def preparePartition(opTime: GpuMetric, spineIter: Iterator[ColumnarBatch],
+      buildIter: Iterator[ColumnarBatch]): SizedPartitionOutcome =
+    throw new UnsupportedOperationException(
+      "preparePartition is only valid on a needsZipTimePrepare factory")
 }
 
 /**
@@ -164,16 +186,17 @@ trait TaskChainStepFactory extends Serializable {
  * per-link contract the broadcast step follows.
  *
  * The adapter owns the SHJ ONLY as the opening INNER link: a mid-stack SHJ's build side is
- * not partition-zipped with the chain's streamed input, and an opening LEFT_OUTER SHJ would
- * need the chain to represent its unmatched build rows through the join's right-axis
- * semantics, which the chain's spine-row-space output cannot express (the LO dim-lookup
- * shape covers the preserving case instead).
+ * not partition-zipped with the chain's streamed input. An opening LEFT_OUTER classic SHJ
+ * stays refused because this adapter has no per-partition build-side sizer (the sized
+ * adapter's `SizedShuffledJoinChainAdapter` covers the LO opener shape, where the
+ * unmatched build rows emit through the link's own LEFT_OUTER axis).
  *
- * Only the classic exec is admitted: the sized variants
- * (`GpuShuffledSymmetricHashJoinExec`/`GpuShuffledAsymmetricHashJoinExec`) pick their build
- * side at execution time from the measured input sizes (`JoinSizer.getJoinInfo`), which the
- * driver-time compilation of a chain link cannot express — they stay stock (the spine they
- * form feeds BHJ dim lookups exactly as in the broadcast-only feature).
+ * Only the CLASSIC exec is admitted here: the sized
+ * `GpuShuffledAsymmetricHashJoinExec` (LeftOuter openers) has its own adapter
+ * (`SizedShuffledJoinChainAdapter`, whose zip-time sizer makes the runtime build-side
+ * decision chainable), and the symmetric variant's runtime build-side selection stays
+ * stock (the spine it forms feeds BHJ dim lookups exactly as in the broadcast-only
+ * feature).
  */
 object ShuffledJoinChainAdapter extends ChainLinkAdapter with Logging {
 
@@ -192,9 +215,9 @@ object ShuffledJoinChainAdapter extends ChainLinkAdapter with Logging {
         // Two refusals beyond the broadcast link's gates (they refuse the SHJ as a LINK;
         // the walk then falls the node back to a stock spine bottom, so the dims above
         // still chain over its output):
-        // - an opening LEFT_OUTER SHJ cannot feed the chain: its unmatched rows come from
-        //   the join's right (build) axis under BuildRight, which the chain's
-        //   spine-row-space output cannot represent — refused;
+        // - an opening LEFT_OUTER classic SHJ stays refused: this adapter has no
+        //   per-partition build-side sizer to admit the LO opener shape (the sized
+        //   adapter owns that shape);
         // - a DIM lookup SHJ is refused: its build side must be partition-zipped with the
         //   CHAIN's streamed input, which only holds when the SHJ sits directly above the
         //   spine with the exchanges at both children (the opener position).
@@ -223,7 +246,7 @@ object ShuffledJoinChainAdapter extends ChainLinkAdapter with Logging {
           Left(Refusal.Conditional(s"$what must keep the spine side on the left (streamed)"))
         } else {
           Right(LinkPlan(
-            shj, OperatorKind.JoinOp, reshapeOf(shj.joinType), shj.left, shj.right))
+            shj, OperatorKind.JoinOp, reshapeOf(shj.joinType), shj.left, shj.right, role))
         }
       }
     case other =>
@@ -272,6 +295,299 @@ object ShuffledJoinChainAdapter extends ChainLinkAdapter with Logging {
     new ShuffledJoinStepFactory(boundLeftKeys, boundRightKeys, nullsEqual, joinKind,
       buildSchema, sourceIndex, opTimeNew, numOutputRows, joinTime,
       targetBatchSize, coalesceMetrics, shj.readOption)
+  }
+}
+
+/**
+ * The sized-link adapter: `GpuShuffledAsymmetricHashJoinExec` as the chain's opening
+ * LEFT_OUTER link. The sized joins pick their build side at RUNTIME from the measured
+ * input sizes, so unlike the classic adapter the build decision happens per partition in
+ * `openTask` (through the stock `AsymmetricJoinSizer.getJoinInfo`): when the sizer keeps
+ * the natural `GpuBuildRight` and the build fits ONE batch, the step prebuilds the hash
+ * and the chain streams the spine through the identity-seeded left-outer stack (the
+ * unmatched build rows emit through the link's own LEFT_OUTER right-map axis — SQL NULL
+ * in the dim columns — never through the chain's spine row space); any other sizer
+ * outcome (a flipped build side, a build too big for one batch, a RightOuter variant)
+ * runs the STOCK join iterator for the partition and streams its output into the chain
+ * above — the same per-partition fallback the stock exec itself takes, so no partition
+ * loses its join semantics.
+ *
+ * Only `LeftOuter` is admitted: an Inner sized join falls to the symmetric variant whose
+ * build-side flip needs a fact-INNER opener slot the identity seed cannot express, and
+ * RightOuter would append the join's LEFT side as the new axis (the chain's row space
+ * becomes right-major — ChainFinal semantics).
+ */
+object SizedShuffledJoinChainAdapter extends ChainLinkAdapter with Logging {
+
+  override def canHandle(plan: SparkPlan): Boolean = plan match {
+    case _: GpuShuffledAsymmetricHashJoinExec => true
+    case _ => false
+  }
+
+  override def checkEligibility(
+      plan: SparkPlan,
+      role: LinkRole,
+      what: String): Either[Refusal, LinkPlan] = plan match {
+    case sized: GpuShuffledAsymmetricHashJoinExec =>
+      val shape = role match {
+        case LinkRole.Opener if sized.joinType == LeftOuter => Right(())
+        case LinkRole.Opener =>
+          // An Inner-sized opener is the SYMMETRIC variant's shape (its build side flips
+          // at runtime and the probe hashes the streamed spine — unchainable); a
+          // RightOuter opener would append the LEFT side (ChainFinal).
+          Left(Refusal.NotFactInner(sized.joinType.toString))
+        case LinkRole.DimLookup =>
+          Left(Refusal.Conditional(s"$what must be an opener over the streamed spine; " +
+            "a mid-stack shuffled build is not partition-zipped with the chain's spine"))
+      }
+      shape.flatMap { _ =>
+        val keys = sized.leftKeys ++ sized.rightKeys
+        if (keys.exists(!_.deterministic)) {
+          Left(Refusal.Conditional(s"$what has nondeterministic join keys"))
+        } else if (sized.right.output.isEmpty || sized.left.output.isEmpty) {
+          Left(Refusal.Conditional(
+            s"$what has an empty side; the boundary gatherer needs both payloads"))
+        } else if (sized.condition.isDefined) {
+          Left(Refusal.Conditional(
+            s"$what has a condition; the AST filter reindexes the spine"))
+        } else {
+          // The sizer may flip the build side or spill the build across batches at
+          // runtime — both handled per partition — but the sized exec's OWN selection
+          // already refuses nullable struct children in the join keys (its
+          // `useSizedJoin` gate), and a build-side NULL filter has no chain-link shape
+          // (the chain's hash must see exactly the rows the streamed probe keys can
+          // match). Gate on the same predicate the exec's selection applies so the
+          // chain never claims a node the stock path would itself have refused.
+          if (GpuHashJoin.anyNullableStructChild(keys)) {
+            Left(Refusal.Conditional(
+              s"$what has nullable struct key children; the sized outer join cannot " +
+                "filter build-side nulls inside the chain"))
+          } else if (what == "live" && (!isHostSideProducer(sized.left) ||
+              !isHostSideProducer(sized.right))) {
+            // The zip-time sizer is the HOST-HOST variant (both sides retain
+            // host-serialized shuffle blocks). A GPU-side input (UCX shuffle, an
+            // intervening operator) would need the exec's own GPU sizer — out of the
+            // chain's reach. The gate runs at LIVE re-validation only: the plan-shape
+            // walk admits the shape, and a runtime compile that sees a non-shuffle
+            // child falls the whole wrapper back to stock execution.
+            Left(Refusal.Conditional(
+              s"$what has a child that is not a shuffle-exchange producer; the " +
+                "chain's zip-time sizer only covers the host-host shuffle shape"))
+          } else {
+            Right(LinkPlan(
+              sized, OperatorKind.JoinOp, reshapeOf(sized.joinType), sized.left, sized.right,
+              role))
+          }
+        }
+      }
+    case other =>
+      Left(Refusal.NotJoin(other.nodeName))
+  }
+
+  /**
+   * The stock exec's `isHostBatchProducer` predicate, statically: the child must be a
+   * shuffle exchange (or its reuse/query-stage wrapper) — the placements under which the
+   * sized exec itself retains host-serialized blocks.
+   */
+  private def isHostSideProducer(plan: SparkPlan): Boolean = plan match {
+    case _: GpuShuffleExchangeExecBase => true
+    case reused: ReusedExchangeExec => isHostSideProducer(reused.child)
+    case bqse: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec =>
+      isHostSideProducer(bqse.plan)
+    case _ => false
+  }
+
+  private def reshapeOf(joinType: JoinType): ReshapeSemantics = joinType match {
+    case LeftOuter => ReshapeSemantics.Preserving1to1
+    case _ => ReshapeSemantics.ChainFinal
+  }
+
+  override def compile(
+      link: LinkPlan,
+      spineOutput: Seq[Attribute],
+      sourceIndex: Int): TaskChainStepFactory = {
+    val sized = link.node.asInstanceOf[GpuShuffledAsymmetricHashJoinExec]
+    // Probe keys bind against the spine input output; build keys against the link's
+    // build-side output (the shuffle exchange's child output — the stock join binds the
+    // same keys against the same attributes).
+    val boundLeftKeys = GpuBindReferences.bindGpuReferencesNoMetrics(sized.leftKeys, spineOutput)
+    val boundRightKeys = GpuBindReferences.bindGpuReferencesNoMetrics(
+      sized.rightKeys, sized.right.output)
+    val nullsEqual = GpuHashJoin.compareNullsEqual(sized.joinType, sized.rightKeys)
+    // Per-node metric handles the step maintains, so per-join OP_TIME_NEW/NUM_OUTPUT_ROWS/
+    // JOIN_TIME attribution survives the plan-preserving rewrite.
+    val opTimeNew = sized.allMetrics(GpuMetric.OP_TIME_NEW)
+    val numOutputRows = sized.gpuLongMetric(GpuMetric.NUM_OUTPUT_ROWS)
+    val joinTime = sized.gpuLongMetric(GpuMetric.JOIN_TIME)
+    val coalesceMetrics = sized.allMetrics ++
+      Map(GpuMetric.NUM_INPUT_ROWS -> NoopMetric,
+          GpuMetric.NUM_INPUT_BATCHES -> NoopMetric,
+          GpuMetric.NUM_OUTPUT_BATCHES -> NoopMetric,
+          GpuMetric.NUM_OUTPUT_ROWS -> NoopMetric)
+    new SizedShuffledStepFactory(sized.joinType, boundLeftKeys, boundRightKeys, nullsEqual,
+      sourceIndex, sized.left.output, sized.right.output,
+      sized.leftKeys, sized.rightKeys, sized.condition, sized.gpuBatchSizeBytes,
+      sized.partitionNumAmplification, sized.readOption,
+      new RapidsConf(sized.conf).joinOuterMagnificationThreshold, opTimeNew, numOutputRows, joinTime,
+      coalesceMetrics)
+  }
+}
+
+/**
+ * Serializable factory for the sized LO opener. The sizer runs at ZIP TIME (the wrapper's
+ * zipPartitions hook) because it must probe BOTH raw iterators before the pipeline consumes
+ * the spine; this factory is serializable only as the compile-time constant set the
+ * zip-time hook needs.
+ */
+class SizedShuffledStepFactory(
+    joinType: JoinType,
+    boundLeftKeys: Seq[GpuExpression],
+    boundRightKeys: Seq[GpuExpression],
+    nullsEqual: Boolean,
+    sourceIndex: Int,
+    leftOutput: Seq[Attribute],
+    rightOutput: Seq[Attribute],
+    leftKeys: Seq[Expression],
+    rightKeys: Seq[Expression],
+    condition: Option[Expression],
+    gpuBatchSizeBytes: Long,
+    partitionNumAmplification: Double,
+    readOption: CoalesceReadOption,
+    magnificationThreshold: Int,
+    opTimeNew: GpuMetric,
+    numOutputRows: GpuMetric,
+    joinTime: GpuMetric,
+    coalesceMetrics: Map[String, GpuMetric]) extends TaskChainStepFactory {
+
+  /**
+   * Open the task-scoped chain step from a Chain outcome: build the hash over the
+   * coalesced build batch (the sizer already picked BuildRight with a single-batch build)
+   * and wrap it in the SAME step the classic shuffled link uses — one per-link probe/
+   * advance contract, one step implementation.
+   *
+   * Ownership: `buildBatch` transfers to the returned step (closed with the pipeline
+   * iterator); a failure before the step exists closes it here.
+   */
+  def openPrepared(
+      opTime: GpuMetric,
+      buildBatch: ColumnarBatch,
+      buildStats: Option[JoinBuildSideStats]): TaskChainStep = {
+    val builtBatch = withResource(buildBatch) { b =>
+      LazySpillableColumnarBatch(b, s"chain_built_$sourceIndex")
+    }
+    builtBatch.allowSpilling()
+    val step = closeOnExcept(builtBatch) { _ =>
+      withResource(BroadcastJoinChainAdapter.projectProbeKeys(
+        builtBatch, boundRightKeys)) { keysTable =>
+        val hashBuild = OperatorChainOps.buildHash(keysTable, nullsEqual)
+        // The magnification is the sizer's own stats when it computed them (the
+        // distinct-count GPU work the stock sized join pays once per batch); a 0-row
+        // build emits one row per probe row under LEFT_OUTER. `fromTable` allocates GPU
+        // state and can throw a retryable OOM; on failure the freshly built hash closes.
+        val magnification = if (keysTable.getRowCount == 0) 1.0 else {
+          closeOnExcept(hashBuild) { _ =>
+            buildStats.map(_.streamMagnificationFactor)
+              .getOrElse(JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor)
+          }
+        }
+        new ShuffledJoinChainStep(JoinChain.JOIN_LEFT_OUTER, boundLeftKeys, hashBuild,
+          builtBatch, sourceIndex, magnification, opTimeNew, numOutputRows, joinTime)
+      }
+    }
+    // The build batch is re-pinned by the projection's getBatch above; hand it back to
+    // the spiller before returning the step (the same pattern the broadcast factory
+    // applies).
+    builtBatch.allowSpilling()
+    step
+  }
+
+  // The sizer consumes BOTH sides' raw iterators, so the wrapper calls preparePartition
+  // at zip time; openTask never runs for this factory.
+  override val needsPartitionZip: Boolean = true
+  override val needsZipTimePrepare: Boolean = true
+
+  override def openTask(opTime: GpuMetric,
+      buildIter: => Iterator[ColumnarBatch]): TaskChainStep =
+    throw new UnsupportedOperationException(
+      "a sized link's step opens through preparePartition at zip time")
+
+  override def preparePartition(opTime: GpuMetric, spineIter: Iterator[ColumnarBatch],
+      buildIter: Iterator[ColumnarBatch]): SizedPartitionOutcome = {
+    // The stock HostHostAsymmetricJoinSizer: both sides come from a shuffle under the
+    // plugin's planning (the sized exec's isHostBatchProducer is true for both children
+    // under the default optimizeShuffle planning). The sizer consumes the spine probe
+    // iterator it needs and returns stream/build iterators wired to whatever it queued —
+    // the SAME objects the stock exec's doSmallBuildJoin/doBigBuildJoin would consume.
+    val sizer = new GpuShuffledAsymmetricHashJoinExec.HostHostAsymmetricJoinSizer(
+      magnificationThreshold, readOption)
+    val info = sizer.getJoinInfo(
+      joinType, leftKeys, leftOutput, spineIter, rightKeys, rightOutput, buildIter,
+      condition, gpuBatchSizeBytes, coalesceMetrics)
+    info.buildSide match {
+      case GpuBuildRight if info.buildSize <= gpuBatchSizeBytes =>
+        // The natural build side won and fits one batch: coalesce it to the single batch
+        // the chain's hash builds over (the stock doSmallBuildJoin's own GpuCoalesceIterator
+        // step, minus the join iterator it would feed).
+        val batch = NvtxIdWithMetrics(NvtxRegistry.BUILD_JOIN_TABLE, opTime) {
+          val coalesced = new GpuCoalesceIterator(
+            info.buildIter,
+            info.exprs.buildTypes,
+            RequireSingleBatch,
+            numInputRows = NoopMetric,
+            numInputBatches = NoopMetric,
+            numOutputRows = NoopMetric,
+            numOutputBatches = NoopMetric,
+            collectTime = NoopMetric,
+            concatTime = coalesceMetrics(GpuMetric.CONCAT_TIME),
+            opTime = coalesceMetrics(GpuMetric.OP_TIME_LEGACY),
+            opName = "chain sized build batch")
+          if (coalesced.hasNext) {
+            coalesced.next()
+          } else {
+            GpuColumnVector.emptyBatchFromTypes(info.exprs.buildTypes)
+          }
+        }
+        SizedPartitionOutcome.Chain(batch, info.buildStats, info.streamIter)
+      case _ =>
+        // The sizer flipped the build side or the build overflows one batch: the stock
+        // join iterator runs for this partition (the stock doSmallBuildJoin/
+        // doBigBuildJoin wiring over the sizer's own info) and the chain streams its
+        // output as the spine replacement.
+        val stockOutput = GpuShuffledSizedHashJoinExec.createChainStockIterator(
+          info, condition, gpuBatchSizeBytes, partitionNumAmplification, coalesceMetrics)
+        SizedPartitionOutcome.StockFallback(stockOutput)
+    }
+  }
+}
+
+/**
+ * The per-partition outcome of the sized sizer over one partition's raw iterators:
+ * either the chain takes the join (the prebuilt hash over the sizer's coalesced build
+ * batch) or the partition runs the stock join (its output streams as the spine).
+ */
+sealed trait SizedPartitionOutcome extends AutoCloseable
+
+object SizedPartitionOutcome {
+  /** The sizer kept BuildRight with a single-batch build: the chain takes the join. */
+  final case class Chain(
+      buildBatch: ColumnarBatch,
+      buildStats: Option[JoinBuildSideStats],
+      /** The sizer's stream iterator — the pipeline's spine source for this partition. */
+      streamIter: Iterator[ColumnarBatch]) extends SizedPartitionOutcome {
+    // OWNERSHIP: `openPrepared` consumes `buildBatch` (its withResource wrapper moves the
+    // batch's refs into the LazySpillableColumnarBatch the step owns, and closes the raw
+    // batch on any failure inside `openPrepared`). Closing here would double-close the
+    // columns the step's wrapper still references — the batch must NOT be closed here.
+    override def close(): Unit = { /* ownership moved with the step */ }
+  }
+
+  /** Any other sizer outcome: the stock join iterator's output replaces the spine. */
+  final case class StockFallback(stockOutput: Iterator[ColumnarBatch])
+      extends SizedPartitionOutcome {
+    // The stock iterator is the pipeline's spine source — it is consumed (or abandoned
+    // to its own task-completion hooks) like every other spine iterator; nothing to
+    // close here. Draining it eagerly would race the pipeline's consumption.
+    override def close(): Unit = { /* the batches carry their own ownership */ }
   }
 }
 
@@ -446,7 +762,7 @@ object BroadcastJoinChainAdapter extends ChainLinkAdapter with Logging {
         } else {
           resolveBuildExchange(bhj.right) match {
             case Some(_) => Right(LinkPlan(
-              bhj, OperatorKind.JoinOp, reshapeOf(bhj.joinType), bhj.left, bhj.right))
+              bhj, OperatorKind.JoinOp, reshapeOf(bhj.joinType), bhj.left, bhj.right, role))
             case None => Left(Refusal.BuildSideProject(what))
           }
         }
@@ -560,11 +876,15 @@ private[chain] class BroadcastJoinStepFactory(
           // A 0-row build table divides 0/0 in the stock stats and yields NaN, which poisons
           // the chain's magnification product and silently disables pre-split sizing. A
           // left-outer link over an empty build emits one row per probe row; an inner link
-          // emits none.
+          // emits none. `fromTable` allocates GPU state and can throw a retryable OOM; on
+          // failure the freshly built hash must close (the same close the shuffled step's
+          // open applies — one bug-fix surface per step kind).
           val magnification = if (keysTable.getRowCount == 0) {
             if (joinKind == JoinChain.JOIN_LEFT_OUTER) 1.0 else 0.0
           } else {
-            JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor
+            closeOnExcept(hashBuild) { _ =>
+              JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor
+            }
           }
           new BroadcastJoinChainStep(joinKind, boundLeftKeys, hashBuild, builtBatch,
             sourceIndex, magnification, opTimeNew, numOutputRows, joinTime)
