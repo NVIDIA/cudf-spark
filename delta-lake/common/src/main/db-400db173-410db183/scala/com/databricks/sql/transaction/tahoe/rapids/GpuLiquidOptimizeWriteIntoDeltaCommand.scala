@@ -19,7 +19,7 @@ package com.databricks.sql.transaction.tahoe.rapids
 import com.databricks.sql.io.skipping.liquid.ClusteredTableUtils
 import com.databricks.sql.transaction.tahoe.DeltaIdentityColumnStatsTracker
 import com.databricks.sql.transaction.tahoe.commands.WriteIntoDeltaCommand
-import com.databricks.sql.transaction.tahoe.stats.{DeltaJobStatisticsTracker, DeltaStatistics,
+import com.databricks.sql.transaction.tahoe.stats.{DeltaJobStatisticsTracker,
   StatisticsOnLoadJobTracker}
 import com.nvidia.spark.rapids.{DataFromReplacementRule, DataWritingCommandMeta,
   GpuDataWritingCommand, GpuMetric, GpuParquetFileFormat, NoopMetric, RapidsConf, RapidsMeta}
@@ -29,7 +29,7 @@ import com.nvidia.spark.rapids.delta.{GpuDeltaJobStatisticsTracker, GpuStatistic
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{CreateNamedStruct, RuntimeReplaceable}
+import org.apache.spark.sql.catalyst.expressions.RuntimeReplaceable
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.{BasicWriteJobStatsTracker,
@@ -38,7 +38,6 @@ import org.apache.spark.sql.rapids.{BasicColumnarWriteJobStatsTracker,
   ColumnarWriteJobStatsTracker}
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims.{
   SparkSession => ClassicSparkSession}
-import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.SerializableConfiguration
 
@@ -93,7 +92,7 @@ class GpuLiquidOptimizeWriteIntoDeltaCommandMeta(
           "WriteIntoDeltaCommand")
       case _: BasicWriteJobStatsTracker =>
       case delta: DeltaJobStatisticsTracker =>
-        GpuLiquidOptimizeWriteIntoDeltaCommand.extractStatsCollectionSchema(delta) match {
+        GpuWriteIntoDeltaCommandStats.extractStatsCollectionSchema(delta) match {
           case Left(reason) => willNotWorkOnGpu(reason)
           case Right(_) =>
         }
@@ -108,57 +107,6 @@ class GpuLiquidOptimizeWriteIntoDeltaCommandMeta(
     conf.stableSort,
     conf.concurrentWriterPartitionFlushSize,
     conf.outputDebugDumpPrefix)
-}
-
-object GpuLiquidOptimizeWriteIntoDeltaCommand {
-  def extractStatsCollectionSchema(
-      tracker: DeltaJobStatisticsTracker): Either[String, StructType] = {
-    val dataSchema = StructType(tracker.dataCols.map { attr =>
-      StructField(attr.name, attr.dataType, attr.nullable, attr.metadata)
-    })
-    val nullCountSchema = tracker.statsColExpr.collect {
-      case struct: CreateNamedStruct => struct.dataType
-    }.collectFirst {
-      case schema: StructType if schema.fieldNames.contains(DeltaStatistics.NULL_COUNT) =>
-        schema(DeltaStatistics.NULL_COUNT).dataType match {
-          case nullCountSchema: StructType => Right(nullCountSchema)
-          case other => Left(s"DBR Delta statistics ${DeltaStatistics.NULL_COUNT} field has " +
-            s"unsupported type $other")
-        }
-    }.getOrElse(Left(
-      s"DBR Delta statistics expression has no ${DeltaStatistics.NULL_COUNT} struct"))
-    nullCountSchema.flatMap(projectStatsCollectionSchema(dataSchema, _))
-  }
-
-  private def projectStatsCollectionSchema(
-      dataSchema: StructType,
-      statsShape: StructType,
-      parentPath: Seq[String] = Nil): Either[String, StructType] = {
-    statsShape.fields.foldLeft[Either[String, Seq[StructField]]](Right(Seq.empty)) {
-      case (result, statsField) =>
-        result.flatMap { projectedFields =>
-          val fieldPath = parentPath :+ statsField.name
-          dataSchema.fields.find(_.name == statsField.name) match {
-            case None =>
-              Left(s"DBR Delta statistics field ${fieldPath.mkString(".")} is not present " +
-                "in the write data schema")
-            case Some(dataField) =>
-              (dataField.dataType, statsField.dataType) match {
-                case (dataStruct: StructType, statsStruct: StructType) =>
-                  projectStatsCollectionSchema(dataStruct, statsStruct, fieldPath)
-                    .map(projected => projectedFields :+ dataField.copy(dataType = projected))
-                case (_: StructType, _) | (_, _: StructType) =>
-                  Left(s"DBR Delta statistics field ${fieldPath.mkString(".")} has a " +
-                    "different nested structure than the write data schema")
-                case _ =>
-                  // nullCount contains Long leaves. Keep only its shape and ordering while using
-                  // the original data types required for min/max collection.
-                  Right(projectedFields :+ dataField)
-              }
-          }
-        }
-    }.map(StructType(_))
-  }
 }
 
 /**
@@ -227,10 +175,8 @@ case class GpuLiquidOptimizeWriteIntoDeltaCommand(
         NoopMetric)
       ConvertedTracker(gpu, () => ())
     case delta: DeltaJobStatisticsTracker =>
-      val dataSchema = StructType(delta.dataCols.map { attr =>
-        StructField(attr.name, attr.dataType, attr.nullable, attr.metadata)
-      })
-      val statsSchema = GpuLiquidOptimizeWriteIntoDeltaCommand.extractStatsCollectionSchema(delta)
+      val dataSchema = delta.dataCols.toStructType
+      val statsSchema = GpuWriteIntoDeltaCommandStats.extractStatsCollectionSchema(delta)
         .fold(reason => throw new IllegalStateException(reason), identity)
       val explodedDataSchema = GpuStatisticsCollection.explode(dataSchema).toMap
       val statsColExpr = delta.statsColExpr.transform {

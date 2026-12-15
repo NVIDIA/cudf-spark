@@ -813,6 +813,93 @@ def test_delta_db173_native_sql_ctas_rtas_empty_input(
         spark_tmp_table_factory, False, True, False, empty_input=True)
 
 
+@allow_non_gpu('AppendDataExecV1', 'AtomicCreateTableAsSelectExec',
+               'AtomicReplaceTableAsSelectExec', 'ExecutedCommandExec', 'HashAggregateExec',
+               *delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(
+    not is_databricks_version(18, 3),
+    reason="Explicit DBR statistics-column layouts require DBR 18.3")
+@pytest.mark.parametrize("indexed_cols", [None, 1], ids=["default-indexed", "one-indexed"])
+@pytest.mark.parametrize("operation", ["ctas", "rtas", "optimize"])
+def test_delta_db183_native_write_explicit_stats_columns(
+        spark_tmp_table_factory, operation, indexed_cols):
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf, {
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.rapids.sql.command.OptimizeTableCommand": "false",
+        "spark.rapids.sql.command.OptimizeTableCommandEdge": "false",
+        "spark.sql.adaptive.enabled": "false",
+    })
+    table = spark_tmp_table_factory.get()
+    properties = [
+        "'delta.dataSkippingStatsColumns' = 'selected'",
+        "'delta.enableDeletionVectors' = 'false'",
+    ]
+    if indexed_cols is not None:
+        properties.append(f"'delta.dataSkippingNumIndexedCols' = '{indexed_cols}'")
+    property_sql = ", ".join(properties)
+
+    def setup(spark):
+        if operation == "rtas":
+            spark.sql(
+                f"CREATE TABLE {table} (first BIGINT, selected BIGINT) USING DELTA").collect()
+        elif operation == "optimize":
+            spark.sql(
+                f"CREATE TABLE {table} (first BIGINT, selected BIGINT) USING DELTA "
+                f"TBLPROPERTIES ({property_sql})").collect()
+            for start in range(0, 60, 10):
+                spark.sql(
+                    f"INSERT INTO {table} "
+                    f"SELECT id AS first, id + 1000L AS selected "
+                    f"FROM range({start}, {start + 10})").collect()
+
+    if operation != "ctas":
+        with_cpu_session(setup, conf=conf)
+
+    def write(spark):
+        if operation == "optimize":
+            return spark.sql(f"OPTIMIZE {table}").collect()
+        command = "CREATE TABLE" if operation == "ctas" else "REPLACE TABLE"
+        return spark.sql(
+            f"{command} {table} USING DELTA TBLPROPERTIES ({property_sql}) AS "
+            "SELECT /*+ COALESCE(1) */ id AS first, id + 1000L AS selected "
+            "FROM range(60)").collect()
+
+    if operation == "optimize":
+        assert_rapids_delta_write(
+            write, conf=conf,
+            required_gpu_classes=["GpuDataWritingCommandExec", "GpuWriteFilesExec"],
+            require_same_plan=True,
+            forbidden_cpu_fallback_classes=["DataWritingCommandExec", "WriteFilesExec"])
+    else:
+        assert_db173_gpu_data_writing_command(
+            write, conf=conf, optimized_write=False,
+            expected_atomic_gpu_class=(
+                "GpuAtomicCreateTableAsSelectExec"
+                if operation == "ctas" else "GpuAtomicReplaceTableAsSelectExec"),
+            aqe_enabled=False)
+
+    def check(spark):
+        assert spark.table(table).where("selected >= 1000").count() == 60
+        commit = spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first()
+        location = spark.sql(f"DESCRIBE DETAIL {table}").select("location").first()[0]
+        stats_rows = spark.read.json(
+            f"{location}/_delta_log/{commit.version:020d}.json") \
+            .where("add IS NOT NULL").select("add.stats").collect()
+        assert stats_rows, f"{operation} did not commit AddFile statistics"
+        stats = [json.loads(row.stats) for row in stats_rows]
+        for file_stats in stats:
+            for field in ("minValues", "maxValues", "nullCount"):
+                assert set(file_stats[field]) == {"selected"}, (
+                    f"{operation} wrote an unexpected {field} layout: {file_stats}")
+            assert file_stats["nullCount"]["selected"] == 0
+        assert min(file_stats["minValues"]["selected"] for file_stats in stats) == 1000
+        assert max(file_stats["maxValues"]["selected"] for file_stats in stats) == 1059
+
+    with_cpu_session(check, conf=conf)
+
+
 def _assert_db173_gpu_atomic_control_command(
         do_test, conf, expected_atomic_gpu_class, expected_error=None):
     """Assert an atomic wrapper for a no-op or expected-error command with no nested write."""
