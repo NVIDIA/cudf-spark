@@ -477,53 +477,12 @@ trait GpuDecimalMultiplyBase extends GpuExpression {
   private[this] lazy val intermediateResultType =
     DecimalMultiplyChecks.intermediateResultType(lhsType, rhsType, dataType)
 
-  private def widenToDecimal128(cv: ColumnVector): ColumnVector = {
-    if (cv.getType.getTypeId == DType.DTypeEnum.DECIMAL128) {
+  private def widenToDecimal128(cv: ColumnVector, reuseIf128: Boolean): ColumnVector = {
+    if (reuseIf128 && cv.getType.getTypeId == DType.DTypeEnum.DECIMAL128) {
       cv.incRefCount()
     } else {
       cv.castTo(DType.create(DType.DTypeEnum.DECIMAL128, cv.getType.getScale))
     }
-  }
-
-  private def nativeMultiply(batch: ColumnarBatch): GpuColumnVector = {
-    val castLhs = withResource(left.columnarEval(batch)) { lhs =>
-      widenToDecimal128(lhs.getBase)
-    }
-    val retTab = withResource(castLhs) { castLhs =>
-      val castRhs = withResource(right.columnarEval(batch)) { rhs =>
-        widenToDecimal128(rhs.getBase)
-      }
-      withResource(castRhs) { castRhs =>
-        DecimalMultiply128(castLhs, castRhs, -dataType.scale)
-      }
-    }
-    val retCol = withResource(retTab) { retTab =>
-      val product128 = retTab.getColumn(1)
-      if (failOnError) {
-        withResource(retTab.getColumn(0).any()) { anyOverflow =>
-          if (anyOverflow.isValid && anyOverflow.getBoolean) {
-            throw new ArithmeticException(GpuCast.INVALID_INPUT_MESSAGE)
-          }
-        }
-        product128.incRefCount()
-      } else {
-        withResource(Scalar.fromNull(product128.getType)) { nullVal =>
-          retTab.getColumn(0).ifElse(nullVal, product128)
-        }
-      }
-    }
-    val finalCol = if (dataType.precision < DType.DECIMAL128_MAX_PRECISION) {
-      withResource(retCol) { retCol =>
-        GpuCast.doCast(
-          retCol,
-          DecimalType(DType.DECIMAL128_MAX_PRECISION, dataType.scale),
-          dataType,
-          CastOptions.getArithmeticCastOptions(failOnError))
-      }
-    } else {
-      retCol
-    }
-    GpuColumnVector.from(finalCol, dataType)
   }
 
   def regularMultiply(batch: ColumnarBatch): GpuColumnVector = {
@@ -551,38 +510,47 @@ trait GpuDecimalMultiplyBase extends GpuExpression {
     }
   }
 
-  def longMultiply(batch: ColumnarBatch): GpuColumnVector = {
+  def longMultiply(batch: ColumnarBatch, nativeMode: Boolean = false): GpuColumnVector = {
     val castLhs = withResource(left.columnarEval(batch)) { lhs =>
-      lhs.getBase.castTo(DType.create(DType.DTypeEnum.DECIMAL128, lhs.getBase.getType.getScale))
+      widenToDecimal128(lhs.getBase, nativeMode)
     }
     val retTab = withResource(castLhs) { castLhs =>
       val castRhs = withResource(right.columnarEval(batch)) { rhs =>
-        rhs.getBase.castTo(DType.create(DType.DTypeEnum.DECIMAL128, rhs.getBase.getType.getScale))
+        widenToDecimal128(rhs.getBase, nativeMode)
       }
       withResource(castRhs) { castRhs =>
         DecimalMultiply128(castLhs, castRhs, -dataType.scale)
       }
     }
     val retCol = withResource(retTab) { retTab =>
+      val product128 = retTab.getColumn(1)
       if (failOnError) {
         withResource(retTab.getColumn(0).any()) { anyOverflow =>
           if (anyOverflow.isValid && anyOverflow.getBoolean) {
             throw new ArithmeticException(GpuCast.INVALID_INPUT_MESSAGE)
           }
         }
-        retTab.getColumn(1).incRefCount()
+        product128.incRefCount()
       } else {
-        withResource(GpuScalar.from(null, dataType)) { nullVal =>
-          retTab.getColumn(0).ifElse(nullVal, retTab.getColumn(1))
+        withResource(Scalar.fromNull(product128.getType)) { nullVal =>
+          retTab.getColumn(0).ifElse(nullVal, product128)
         }
       }
     }
-    GpuColumnVector.from(retCol, dataType)
+    val finalCol = if (nativeMode && dataType.precision < DType.DECIMAL128_MAX_PRECISION) {
+      withResource(retCol) { retCol =>
+        GpuCast.doCast(retCol, DecimalType(DType.DECIMAL128_MAX_PRECISION, dataType.scale),
+          dataType, CastOptions.getArithmeticCastOptions(failOnError))
+      }
+    } else {
+      retCol
+    }
+    GpuColumnVector.from(finalCol, dataType)
   }
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
     if (nativeExpressionsEnabled && canUseNativeMultiply) {
-      nativeMultiply(batch)
+      longMultiply(batch, nativeMode = true)
     } else if (useLongMultiply) {
       longMultiply(batch)
     } else {
