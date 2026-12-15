@@ -16,7 +16,7 @@ import pytest
 
 from asserts import assert_cpu_and_gpu_are_equal_collect_with_capture, assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_error, assert_gpu_fallback_collect, collect_plan_nodes, plan_metric
 from spark_session import (is_before_spark_320, is_databricks_version,
-                           is_spark_411_or_later, is_spark_430_or_later, is_spark_500_or_later,
+                           is_spark_411_or_later, is_spark_430_or_later,
                            with_cpu_session)
 from conftest import is_not_utc
 from data_gen import *
@@ -670,8 +670,8 @@ def test_union_attribute_normalization(aqe_enabled):
 
 
 @allow_non_gpu("BatchScanExec")
-@pytest.mark.skipif(not is_spark_500_or_later(),
-                    reason="Spark 5.0 KeyedPartitioning union support")
+@pytest.mark.skipif(not is_spark_430_or_later(),
+                    reason="Spark 4.3+ KeyedPartitioning union support")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
 @ignore_order(local=True)
 def test_union_keyed_partitioning(aqe_enabled):
