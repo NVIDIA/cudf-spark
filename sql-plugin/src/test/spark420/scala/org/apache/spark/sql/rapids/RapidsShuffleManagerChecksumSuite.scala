@@ -164,7 +164,7 @@ class RapidsShuffleManagerChecksumSuite extends AnyFunSuite with FQSuiteName {
     val env = mock[SparkEnv]
     when(env.conf).thenReturn(conf)
     when(env.blockManager).thenReturn(blockManager)
-    when(ShuffleManagerTestShim.manager(env)).thenReturn(mock[SortShuffleManager])
+    ShuffleManagerTestShim.stubManager(env, mock[SortShuffleManager])
     SparkEnv.set(env)
     try {
       f

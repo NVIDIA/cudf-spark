@@ -15,7 +15,7 @@
 import pytest
 import pyspark.sql.functions as f
 
-from asserts import assert_gpu_and_cpu_are_equal_collect
+from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_error
 from marks import incompat
 from spark_session import is_spark_430_or_later
 
@@ -50,3 +50,31 @@ def test_substring_index_minimum_count(delimiter):
         lambda spark: spark.createDataFrame(
             [('a.b.c',), ('axxbxxc',), ('',), (None,)], 's string').select(
                 f.substring_index('s', delimiter, -(2**31))))
+
+
+@pytest.mark.parametrize('index_expression', ['-2147483648', 'i'])
+def test_element_at_minimum_index_ansi_error(index_expression):
+    # SPARK-57335 / cudf-spark#16965: abs(INT_MIN) must not hide an invalid index.
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame(
+            [([1, 2], -(2**31))], 'a array<int>, i int').selectExpr(
+                f'element_at(a, {index_expression})'),
+        conf={'spark.sql.ansi.enabled': 'true'},
+        error_message='INVALID_ARRAY_INDEX_IN_ELEMENT_AT')
+
+
+@pytest.mark.parametrize('index_expression', ['-2147483648', 'i'])
+def test_element_at_minimum_index_non_ansi(index_expression):
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(
+            [([1, 2], -(2**31)), ([], -(2**31)), (None, -(2**31))],
+            'a array<int>, i int').selectExpr(f'element_at(a, {index_expression})'),
+        conf={'spark.sql.ansi.enabled': 'false'})
+
+
+def test_element_at_minimum_index_preserves_nulls():
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(
+            [(None, -(2**31)), ([1, 2], None)], 'a array<int>, i int').selectExpr(
+                'element_at(a, i)'),
+        conf={'spark.sql.ansi.enabled': 'true'})

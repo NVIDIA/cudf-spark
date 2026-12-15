@@ -19,9 +19,15 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids
 
-import org.apache.spark.SparkEnv
+import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.when
+
+import org.apache.spark.{ShuffleDependency, SparkEnv}
 import org.apache.spark.shuffle.ShuffleManager
 
 object ShuffleManagerTestShim {
-  def manager(env: SparkEnv): ShuffleManager = env.blockingShuffleManager
+  def stubManager(env: SparkEnv, manager: ShuffleManager): Unit = {
+    when(env.blockingShuffleManager).thenReturn(manager)
+    when(env.shuffleManagerFor(any[ShuffleDependency[_, _, _]])).thenReturn(manager)
+  }
 }
