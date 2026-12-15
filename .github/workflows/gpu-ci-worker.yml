@@ -175,7 +175,7 @@ jobs:
         with:
           name: ${{ env.GROUP }}-junit-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.KIND == 'unit' && format('{0}/unit-junit/', runner.temp) || format('target/gpu-it-junit/{0}-{1}/*.xml', env.SCALA, fromJSON(fromJSON(inputs.workload).row).shard) }}
-          if-no-files-found: error
+          if-no-files-found: ${{ steps.test.outcome == 'success' && 'error' || 'warn' }}
           retention-days: 7
       - name: Remove local build tag
         if: always() && steps.image.outputs.build != ''

@@ -523,7 +523,7 @@ class SharedRecomputableHandle[T <: AutoCloseable] private[spill] (
     // All threads decide whether to build, wait, or reuse under the lock.
     val action: AcquireAction[T] = synchronized {
       if (closed) {
-        throw new IllegalStateException("attempting to materialize a closed handle")
+        throw new IllegalStateException(SpillFramework.CLOSED_HANDLE_MSG)
       }
       dev match {
         case Some(resource) =>
@@ -562,7 +562,7 @@ class SharedRecomputableHandle[T <: AutoCloseable] private[spill] (
       val lease = new Lease(this, candidate.get, rebuilt = true)
       synchronized {
         if (closed) {
-          throw new IllegalStateException("attempting to materialize a closed handle")
+          throw new IllegalStateException(SpillFramework.CLOSED_HANDLE_MSG)
         }
         SpillFramework.stores.deviceStore.track(this)
         dev = candidate
@@ -760,7 +760,7 @@ object SpillableHostBufferHandle extends Logging {
   }
 }
 
-class SpillableHostBufferHandle private (
+class SpillableHostBufferHandle private[spill] (
     val sizeInBytes: Long,
     private[spill] override var host: Option[HostMemoryBuffer] = None,
     private[spill] var disk: Option[DiskHandle] = None)
@@ -785,7 +785,7 @@ class SpillableHostBufferHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       // after spilling, the host can get removed asynchronously, so let's
       // use disk if it's defined even if host is still present
       } else if (disk.isDefined) {
@@ -795,7 +795,7 @@ class SpillableHostBufferHandle private (
         materialized.incRefCount()
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (materialized == null) {
@@ -806,7 +806,7 @@ class SpillableHostBufferHandle private (
       com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
       try {
         materialized = closeOnExcept(HostMemoryBuffer.allocate(sizeInBytes)) { hmb =>
-          diskHandle.materializeToHostMemoryBuffer(hmb)
+          readFromDisk(diskHandle, hmb)
           hmb
         }
       } finally {
@@ -815,6 +815,10 @@ class SpillableHostBufferHandle private (
     }
     materialized
   }
+
+  /** Read this handle's spilled bytes into `hmb`, for `materialize`. */
+  protected def readFromDisk(diskHandle: DiskHandle, hmb: HostMemoryBuffer): Unit =
+    diskHandle.materializeToHostMemoryBuffer(hmb)
 
   /**
    * Copy this handle's bytes into `dst` starting at `dstOffset`, without
@@ -831,7 +835,7 @@ class SpillableHostBufferHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       // after spilling, the host can get removed asynchronously, so let's
       // use disk if it's defined even if host is still present
       } else if (disk.isDefined) {
@@ -841,7 +845,7 @@ class SpillableHostBufferHandle private (
         hostBuf.incRefCount()
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (hostBuf != null) {
@@ -935,7 +939,7 @@ class SpillableHostBufferHandle private (
         diskHandle = disk.get
       } else {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       }
     }
     if (hostBuffer != null) {
@@ -1005,7 +1009,7 @@ class SpillableDeviceBufferHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       } else if (host.isDefined) {
         // since we spilled, host must be set.
         hostHandle = host.get
@@ -1014,7 +1018,7 @@ class SpillableDeviceBufferHandle private (
         materialized.incRefCount()
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     // if `materialized` is null, we spilled. This is a terminal
@@ -1114,14 +1118,14 @@ class SpillableColumnarBatchHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       } else if (host.isDefined) {
         hostHandle = host.get
       } else if (dev.isDefined) {
         materialized = GpuColumnVector.incRefCounts(dev.get)
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (materialized == null) {
@@ -1265,14 +1269,14 @@ class SpillableColumnarBatchFromBufferHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       } else if (host.isDefined) {
         hostHandle = host.get
       } else if (dev.isDefined) {
         materialized = GpuColumnVector.incRefCounts(dev.get)
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (materialized == null) {
@@ -1383,14 +1387,14 @@ class SpillableCompressedColumnarBatchHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       } else if (host.isDefined) {
         hostHandle = host.get
       } else if (dev.isDefined) {
         materialized = GpuCompressedColumnVector.incRefCounts(dev.get)
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (materialized == null) {
@@ -1498,7 +1502,7 @@ class SpillableHostColumnarBatchHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       // after spilling, the host can get removed asynchronously, so let's
       // use disk if it's defined even if host is still present
       } else if (disk.isDefined) {
@@ -1507,7 +1511,7 @@ class SpillableHostColumnarBatchHandle private (
         materialized = RapidsHostColumnVector.incRefCounts(host.get)
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (materialized == null) {
@@ -1660,7 +1664,7 @@ class DiskHandle private(
   def materializeToHostMemoryBuffer(mb: HostMemoryBuffer): Unit = {
     withInputWrappedStream { in =>
       withResource(new HostMemoryOutputStream(mb)) { out =>
-        val len = IOUtils.copy(in, out)
+        val len = IOUtils.copyLarge(in, out)
         if (len != mb.getLength) {
           throw new IllegalStateException(
             s"Expected to read ${mb.getLength} bytes, but got $len bytes from disk")
@@ -2415,7 +2419,7 @@ class SpillableTableHandle private (
     var hostHandle: SpillableHostBufferHandle = null
     synchronized {
       if (closed) {
-        throw new IllegalStateException("attempting to materialize a closed handle")
+        throw new IllegalStateException(SpillFramework.CLOSED_HANDLE_MSG)
       } else if (host.isDefined) {
         hostHandle = host.get
       } else if (dev.isDefined) {
@@ -2519,6 +2523,8 @@ object SpillableTableHandle {
 }
 
 object SpillFramework extends Logging {
+  private[spill] final val CLOSED_HANDLE_MSG = "attempting to materialize a closed handle"
+  private[spill] final val OPEN_HANDLE_NO_BUFFER_MSG = "open handle has no underlying buffer"
   /**
    * Returns the first failure, recording `t` as suppressed unless it is that same failure.
    */
@@ -2543,6 +2549,9 @@ object SpillFramework extends Logging {
     storesInternal
   }
 
+  /** Whether `initialize` ran in this JVM, and `shutdown` has not run since. */
+  def isInitialized: Boolean = storesInternal != null
+
   private var hostSpillBounceBufferPool: BounceBufferPool[HostMemoryBuffer] = _
 
   private lazy val conf: SparkConf = {
@@ -2561,7 +2570,7 @@ object SpillFramework extends Logging {
 
     val hostSpillStorageSize = if (rapidsConf.offHeapLimitEnabled) {
       // Disable the limit because it is handled by the RapidsHostMemoryStore
-      if (rapidsConf.hostSpillStorageSize == -1) {
+      if (rapidsConf.hostSpillStorageSize != -1) {
         logWarning(s"both ${RapidsConf.OFF_HEAP_LIMIT_ENABLED} and " +
           s"${RapidsConf.HOST_SPILL_STORAGE_SIZE} are set; using " +
           s"${RapidsConf.OFF_HEAP_LIMIT_SIZE} and ignoring ${RapidsConf.HOST_SPILL_STORAGE_SIZE}")
