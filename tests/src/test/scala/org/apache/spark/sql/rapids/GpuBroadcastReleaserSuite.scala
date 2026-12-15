@@ -65,6 +65,8 @@ class GpuBroadcastReleaserSuite extends AnyFunSuite {
       .set("spark.sql.adaptive.enabled", "false")
       .set("spark.rapids.sql.driverlessBroadcast.enabled", "false")
       .set("spark.rapids.memory.reclaimOnQueryEnd", "broadcast")
+      // the test runs its own GCs, after it checks the value before the cleaning
+      .set("spark.rapids.memory.reclaimOnQueryEnd.driverGcDelay", "600000")
     TestUtils.withGpuSparkSession(conf) { spark =>
       // what earlier suites left for the GC goes first
       System.gc()

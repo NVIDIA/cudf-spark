@@ -21,8 +21,8 @@ import com.nvidia.spark.rapids.QueryEndReclaimPolicy.Part
 import org.apache.spark.{SparkConf, SparkContext}
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.rapids.{GpuBroadcastCleanerListener, GpuBroadcastReleaser,
-  GpuShuffleEnv, GpuShuffleRegistry, UcxSqlEndListener}
+import org.apache.spark.sql.rapids.{DriverGcTrigger, GpuBroadcastCleanerListener,
+  GpuBroadcastReleaser, GpuShuffleEnv, GpuShuffleRegistry, UcxSqlEndListener}
 
 /** The checks that decide which parts of the query-end reclaim run in UCX mode. */
 private[rapids] object UcxShuffleReclaim {
@@ -93,10 +93,10 @@ private[rapids] object UcxShuffleReclaimDriver extends Logging {
   /**
    * Starts the manager that answers the executors' polls when `UcxShuffleReclaim.pollAdmitted`
    * admits them. When `UcxShuffleReclaim.refusal` admits the broadcast part, starts recording
-   * GPU broadcasts, whose cleaner listener the driver plugin attaches in registerMetrics. When it
-   * admits the shuffle part, starts the GPU shuffle registry and the UCX listener on the shared
-   * listener queue, as MULTITHREADED's listener is. Logs each part's refusal when the policy
-   * names it.
+   * GPU broadcasts, whose cleaner listener the driver plugin attaches in registerMetrics, and
+   * forcing the driver GC that lets the cleaner find them. When it admits the shuffle part,
+   * starts the GPU shuffle registry and the UCX listener on the shared listener queue, as
+   * MULTITHREADED's listener is. Logs each part's refusal when the policy names it.
    *
    * @return the listener it registered, which the driver plugin shuts down
    */
@@ -113,6 +113,8 @@ private[rapids] object UcxShuffleReclaimDriver extends Logging {
       case None =>
         GpuBroadcastCleanerListener.init(sc, broadcastId =>
           Option(ShuffleCleanupManager.get).foreach(_.releaseBroadcast(broadcastId)))
+        DriverGcTrigger.start(sc, conf.queryEndReclaimDriverGcDelayMs,
+          conf.queryEndReclaimDriverGcMinIntervalMs)
         logInfo("Recording GPU broadcasts for UCX broadcast reclaim")
       case Some(reason) =>
         if (policy.parts.contains(Part.Broadcast)) {

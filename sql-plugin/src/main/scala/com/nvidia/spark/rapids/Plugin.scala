@@ -49,8 +49,8 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.internal.StaticSQLConf
-import org.apache.spark.sql.rapids.{GpuBroadcastCleanerListener, GpuShuffleEnv,
-  GpuShuffleRegistry, ShuffleCleanupListener, UcxSqlEndListener, XxHash64Utils}
+import org.apache.spark.sql.rapids.{DriverGcTrigger, GpuBroadcastCleanerListener,
+  GpuShuffleEnv, GpuShuffleRegistry, ShuffleCleanupListener, UcxSqlEndListener, XxHash64Utils}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
 class PluginException(msg: String) extends RuntimeException(msg)
@@ -649,6 +649,7 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
           // Shutdown listener first to trigger cleanup for any remaining jobs
           () => Option(shuffleCleanupListener).foreach(_.shutdown()),
           () => Option(ucxReclaimListener).foreach(_.shutdown()),
+          () => DriverGcTrigger.shutdown(),
           () => GpuBroadcastCleanerListener.shutdown(),
           () => ShuffleCleanupManager.shutdown(),
           () => GpuShuffleRegistry.shutdown()))

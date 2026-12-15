@@ -1052,6 +1052,11 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   lazy val queryEndReclaimPolicy: QueryEndReclaimPolicy =
     QueryEndReclaimPolicy.fromNames(get(RECLAIM_ON_QUERY_END))
 
+  lazy val queryEndReclaimDriverGcDelayMs: Int = get(RECLAIM_ON_QUERY_END_DRIVER_GC_DELAY)
+
+  lazy val queryEndReclaimDriverGcMinIntervalMs: Int =
+    get(RECLAIM_ON_QUERY_END_DRIVER_GC_MIN_INTERVAL)
+
   lazy val shuffleMaxClientThreads: Int = get(SHUFFLE_MAX_CLIENT_THREADS)
 
   lazy val shuffleClientThreadKeepAliveTime: Int = get(SHUFFLE_CLIENT_THREAD_KEEPALIVE)

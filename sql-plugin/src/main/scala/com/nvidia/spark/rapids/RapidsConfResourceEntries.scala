@@ -559,7 +559,10 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
       "copy of a GPU broadcast exchange's data, on the GPU and in host memory, within about a " +
       "second of Spark's ContextCleaner cleaning the broadcast, instead of at the executor's " +
       "own garbage collection. The cleaner finds a broadcast only after a garbage collection " +
-      "on the driver, which Spark forces every spark.cleaner.periodicGC.interval. broadcast " +
+      "on the driver, so broadcast also makes the driver force one about a second after each " +
+      "SQL query ends, at most one every 10 seconds, as " +
+      "spark.cudf.memory.reclaimOnQueryEnd.driverGcDelay and " +
+      "spark.cudf.memory.reclaimOnQueryEnd.driverGcMinInterval set. broadcast " +
       "also needs spark.cleaner.referenceTracking and spark.cleaner.referenceTracking.blocking " +
       "at their default, true. shuffle makes the RAPIDS Shuffle Manager reclaim each GPU " +
       "shuffle once the SQL query that wrote it has ended: the executors free the shuffle's " +
@@ -586,6 +589,29 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
     .checkValues(QueryEndReclaimPolicy.acceptedNames)
     .toSequence
     .createWithDefault(Nil)
+
+  val RECLAIM_ON_QUERY_END_DRIVER_GC_DELAY =
+    conf("spark.cudf.memory.reclaimOnQueryEnd.driverGcDelay")
+      .doc(s"When ${RECLAIM_ON_QUERY_END.key} names broadcast, how many milliseconds after a " +
+        "SQL query ends the driver forces a garbage collection, so that Spark's ContextCleaner " +
+        "finds the broadcasts, shuffles and RDDs that nothing references anymore. Queries " +
+        "that end while a collection waits share it.")
+      .internal()
+      .startupOnly()
+      .integerConf
+      .checkValue(_ >= 0, "The driver GC delay must not be negative")
+      .createWithDefault(1000)
+
+  val RECLAIM_ON_QUERY_END_DRIVER_GC_MIN_INTERVAL =
+    conf("spark.cudf.memory.reclaimOnQueryEnd.driverGcMinInterval")
+      .doc(s"When ${RECLAIM_ON_QUERY_END.key} names broadcast, the least number of " +
+        "milliseconds from the end of one garbage collection that the driver forces to the " +
+        "start of the next. A collection that comes due sooner waits until then.")
+      .internal()
+      .startupOnly()
+      .integerConf
+      .checkValue(_ >= 0, "The driver GC minimum interval must not be negative")
+      .createWithDefault(10000)
 
   val RANGE_SHUFFLE_INPUT_BATCHING_ENABLED =
     conf("spark.cudf.sql.rangeShuffle.inputBatching.enabled")
