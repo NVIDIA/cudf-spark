@@ -1,5 +1,5 @@
 # Change log
-Generated on 2026-12-01
+Generated on 2026-12-15
 
 ## Release 26.10
 
@@ -179,6 +179,10 @@ Generated on 2026-12-01
 ### PRs
 |||
 |:---|:---|
+|[#17489](https://github.com/NVIDIA/cudf-spark/pull/17489)|[DOC] Update download links for v26.10.2 [skip ci]|
+|[#17468](https://github.com/NVIDIA/cudf-spark/pull/17468)|Fall back to CPU for Delta auto compaction on tables with deletion vectors|
+|[#17382](https://github.com/NVIDIA/cudf-spark/pull/17382)|Fix Delta optimized write on a partitioned table with column mapping enabled|
+|[#17198](https://github.com/NVIDIA/cudf-spark/pull/17198)|Refresh the v26.10.1 release changelog for Delta Lake 4.3.2.x [skip ci]|
 |[#17176](https://github.com/NVIDIA/cudf-spark/pull/17176)|Allow Delta Lake 4.3.2.x patch releases in the Delta 4.3 runtime shim|
 |[#17165](https://github.com/NVIDIA/cudf-spark/pull/17165)|Update CHANGELOG for the v26.10.1 release [skip ci]|
 |[#17164](https://github.com/NVIDIA/cudf-spark/pull/17164)|[DOC] Update download links for v26.10.1 [skip ci]|
@@ -243,6 +247,7 @@ Generated on 2026-12-01
 |[#16055](https://github.com/NVIDIA/cudf-spark/pull/16055)|Move stable scalar helpers to root-safe modules|
 |[#15992](https://github.com/NVIDIA/cudf-spark/pull/15992)|Add Delta 4.3 provider and runtime with basic features|
 |[#16103](https://github.com/NVIDIA/cudf-spark/pull/16103)|Make build info event root-safe across runtimes|
+|[#15080](https://github.com/NVIDIA/cudf-spark/pull/15080)|Fix byte position accounting in cached batch output [reduced-it]|
 |[#15717](https://github.com/NVIDIA/cudf-spark/pull/15717)|Support Iceberg v3 deletion vector writes on GPU [reduced-it]|
 |[#16057](https://github.com/NVIDIA/cudf-spark/pull/16057)|Document RapidsConf entry placement for agents [skip ci]|
 |[#16060](https://github.com/NVIDIA/cudf-spark/pull/16060)|Shorten Variant integer-cast resource lifetimes|
