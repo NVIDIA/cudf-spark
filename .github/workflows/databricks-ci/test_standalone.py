@@ -769,3 +769,172 @@ class ApprovedWorkerTest(unittest.TestCase):
                 with self.subTest(label):
                     proc, _ = run_verify(merge_sha, bad_row)
                     self.assertNotEqual(proc.returncode, 0, f"expected failure for {label}")
+
+
+class CheckReportsTest(unittest.TestCase):
+    SCRIPT = Path(__file__).resolve().parents[1] / "gpu-ci" / "check-reports.py"
+    WORKER = Path(__file__).resolve().parents[1] / "gpu-ci-worker.yml"
+
+    @staticmethod
+    def write_xml(directory, filename, classname, *, failed=False, skipped=False, raw=None):
+        directory.mkdir(parents=True, exist_ok=True)
+        if raw is not None:
+            (directory / filename).write_text(raw)
+            return
+        body = '<failure message="boom"/>' if failed else ('<skipped/>' if skipped else "")
+        failures = "1" if failed else "0"
+        (directory / filename).write_text(
+            f'<testsuite name="{classname}" tests="1" errors="0" failures="{failures}">'
+            f'<testcase classname="{classname}" name="case1">{body}</testcase></testsuite>\n'
+        )
+
+    def run_check(self, cwd, runner_temp, *args):
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "RUNNER_TEMP": str(runner_temp)}
+        return subprocess.run([sys.executable, str(self.SCRIPT), *args],
+                              cwd=cwd, env=env, capture_output=True, text=True)
+
+    def test_stages_failed_upstream_sql_plugin_reports_when_tests_never_ran(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            rtemp = Path(tmp).resolve() / "temp"
+            rtemp.mkdir(parents=True)
+            mod = root / "scala2.13" / "sql-plugin"
+            mod.mkdir(parents=True)
+            (mod / "pom.xml").write_text("<project/>\n")
+            self.write_xml(mod / "target/spark401/surefire-reports", "TEST-ArmSuite.xml",
+                           "com.nvidia.spark.rapids.ArmSuite", failed=True)
+
+            proc = self.run_check(root, rtemp, "2.13", "401", "scala213")
+            self.assertNotEqual(proc.returncode, 0)
+            staged = rtemp / "unit-junit/spark401/modules/sql-plugin/TEST-ArmSuite.xml"
+            self.assertTrue(staged.is_file(), f"expected staged upstream XML; stderr={proc.stderr}")
+            self.assertIn('failures="1"', staged.read_text())
+
+    def test_stages_classifierless_integration_tests_and_keeps_tests_evidence_mandatory(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            rtemp = Path(tmp).resolve() / "temp"
+            rtemp.mkdir(parents=True)
+            for rel, reports_sub, cls in (
+                ("sql-plugin", "target/spark330/surefire-reports", "com.nvidia.spark.rapids.ArmSuite"),
+                ("integration_tests", "target/surefire-reports", "com.nvidia.spark.rapids.functionsSuite"),
+            ):
+                mod = root / rel
+                mod.mkdir(parents=True)
+                (mod / "pom.xml").write_text("<project/>\n")
+                self.write_xml(mod / reports_sub, f"TEST-{cls.rsplit('.', 1)[-1]}.xml", cls)
+
+            # Passing upstream modules must never satisfy missing tests/ evidence.
+            proc = self.run_check(root, rtemp, "2.12", "330", "ut2")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertTrue((rtemp / "unit-junit/spark330/modules/sql-plugin/TEST-ArmSuite.xml").is_file())
+            self.assertTrue((rtemp / "unit-junit/spark330/modules/integration_tests/TEST-functionsSuite.xml").is_file())
+
+            # Once tests/ also passes, full ut2 passes with all reports staged.
+            self.write_xml(root / "tests/target/spark330/surefire-reports", "TEST-SampleSuite.xml",
+                           "com.nvidia.spark.rapids.SampleSuite")
+            proc = self.run_check(root, rtemp, "2.12", "330", "ut2")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((rtemp / "unit-junit/spark330/surefire-reports/TEST-SampleSuite.xml").is_file())
+
+    def test_upstream_failure_suite_abort_or_invalid_xml_fails_even_when_tests_pass(self):
+        for label, kwargs in (
+            ("testcase failure", dict(failed=True)),
+            ("suite-level error attr", dict(raw='<testsuite name="S" tests="0" errors="1" failures="0"/>')),
+            ("mismatched testcase count", dict(
+                raw='<testsuite name="S" tests="2" errors="0" failures="0"><testcase classname="S" name="t"/></testsuite>')),
+            ("non-testsuite root", dict(raw='<bad/>')),
+            ("malformed xml", dict(raw='<testsuite')),
+        ):
+            with self.subTest(label), TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve() / "repo"
+                rtemp = Path(tmp).resolve() / "temp"
+                rtemp.mkdir(parents=True)
+                self.write_xml(root / "tests/target/spark340/surefire-reports", "TEST-OkSuite.xml",
+                               "com.nvidia.spark.rapids.OkSuite")
+                mod = root / "udf-compiler"
+                mod.mkdir(parents=True)
+                (mod / "pom.xml").write_text("<project/>\n")
+                self.write_xml(mod / "target/spark340/surefire-reports", "TEST-OpcodeSuite.xml",
+                               "com.nvidia.spark.rapids.OpcodeSuite", **kwargs)
+                proc = self.run_check(root, rtemp, "2.12", "340", "ut2")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertTrue((rtemp / "unit-junit/spark340/modules/udf-compiler/TEST-OpcodeSuite.xml").is_file())
+
+    def test_scala_and_shim_isolation_and_symlink_rejection(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            rtemp = Path(tmp).resolve() / "temp"
+            rtemp.mkdir(parents=True)
+            self.write_xml(root / "tests/target/spark340/surefire-reports", "TEST-OkSuite.xml",
+                           "com.nvidia.spark.rapids.OkSuite")
+            # Different Scala root and different shim must not be staged for 2.12 / 340.
+            for rel, sub in (
+                ("scala2.13/sql-plugin", "target/spark340/surefire-reports"),
+                ("sql-plugin", "target/spark356/surefire-reports"),
+            ):
+                mod = root / rel
+                mod.mkdir(parents=True)
+                (mod / "pom.xml").write_text("<project/>\n")
+                self.write_xml(mod / sub, "TEST-OtherSuite.xml", "com.nvidia.spark.rapids.OtherSuite", failed=True)
+
+            proc = self.run_check(root, rtemp, "2.12", "340", "ut2")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse((rtemp / "unit-junit/spark340/modules").exists())
+
+            # Symlinked upstream report directory must be rejected before rglob, even when empty.
+            ext_dir = Path(tmp).resolve() / "ext_reports"
+            ext_dir.mkdir()
+            linked_mod = root / "udf-compiler"
+            linked_mod.mkdir(parents=True)
+            (linked_mod / "pom.xml").write_text("<project/>\n")
+            (linked_mod / "target/spark340").mkdir(parents=True)
+            (linked_mod / "target/spark340/surefire-reports").symlink_to(ext_dir)
+            proc = self.run_check(root, rtemp, "2.12", "340", "ut2")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("linked JUnit report", proc.stderr)
+            (linked_mod / "target/spark340/surefire-reports").unlink()
+
+            # Symlinked upstream JUnit report file must be rejected.
+            outside = Path(tmp).resolve() / "outside.xml"
+            outside.write_text('<testsuite name="X" tests="1" errors="0" failures="0"><testcase classname="X" name="t"/></testsuite>')
+            bad_dir = root / "sql-plugin/target/spark340/surefire-reports"
+            bad_dir.mkdir(parents=True)
+            (bad_dir / "TEST-Linked.xml").symlink_to(outside)
+            proc = self.run_check(root, rtemp, "2.12", "340", "ut2")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("linked JUnit report", proc.stderr)
+
+    def test_scala213_delta_and_targeted_skip_exit_code_preserved(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            rtemp = Path(tmp).resolve() / "temp"
+            rtemp.mkdir(parents=True)
+            t401 = root / "scala2.13/tests/target/spark401"
+            self.write_xml(t401 / "unit-reports", "TEST-Unit.xml", "com.nvidia.spark.rapids.UnitSuite")
+            self.write_xml(t401 / "filecache-reports", "TEST-FC.xml",
+                           "org.apache.spark.sql.rapids.filecache.FileCacheIntegrationSuite")
+            self.write_xml(t401 / "surefire-reports", "TEST-D401.xml",
+                           "org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite")
+            t411 = root / "scala2.13/tests/target/spark411/surefire-reports"
+            self.write_xml(t411, "TEST-D411a.xml", "org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite")
+            self.write_xml(t411, "TEST-D411b.xml", "org.apache.spark.sql.delta.rapids.GpuDeletionVectorWriterSuite")
+            sql_mod = root / "scala2.13/sql-plugin"
+            sql_mod.mkdir(parents=True)
+            (sql_mod / "pom.xml").write_text("<project/>\n")
+            self.write_xml(sql_mod / "target/spark401/surefire-reports", "TEST-AllSkipped.xml",
+                           "com.nvidia.spark.rapids.SkippedSuite", skipped=True)
+
+            proc = self.run_check(root, rtemp, "2.13", "401", "scala213")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((rtemp / "unit-junit/spark401/modules/sql-plugin/TEST-AllSkipped.xml").is_file())
+
+            # Targeted mode still returns 3 when all cases in selected suite are skipped.
+            self.write_xml(root / "tests/target/spark330/surefire-reports", "TEST-Sel.xml",
+                           "example.SelSuite", skipped=True)
+            proc = self.run_check(root, rtemp, "2.12", "330", "ut1", "example.SelSuite")
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+
+    def test_worker_upload_requires_files_on_success_and_warns_on_early_failure(self):
+        text = self.WORKER.read_text()
+        self.assertIn("if-no-files-found: ${{ steps.test.outcome == 'success' && 'error' || 'warn' }}", text)

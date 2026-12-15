@@ -23,6 +23,8 @@ import com.databricks.sql.transaction.tahoe.stats.DeltaJobStatisticsTracker
 import com.nvidia.spark.rapids.delta.{GpuDeltaJobStatisticsTracker, GpuStatisticsCollection}
 
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.CreateNamedStruct
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.execution.datasources.WriteTaskStats
 import org.apache.spark.sql.rapids.{ColumnarWriteJobStatsTracker, ColumnarWriteTaskStatsTracker}
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims.SparkSession
@@ -30,6 +32,21 @@ import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 private object GpuWriteIntoDeltaCommandStats {
+  val unsupportedExpressionStats = "DBR Delta expression statistics are not supported on GPU"
+
+  def hasExpressionStats(tracker: DeltaJobStatisticsTracker): Boolean = {
+    // Use the native tracker after DBR has resolved the table metadata, including for CTAS.
+    // Only inspect the outer stats struct: a data column can also be named expressionStats.
+    tracker.statsColExpr.collectFirst {
+      case struct: CreateNamedStruct => struct
+    }.exists { struct =>
+      struct.dataType.fieldNames.iterator.zip(struct.valExprs.iterator).exists {
+        case (name, value) =>
+          name == "expressionStats" && value.exists(_.isInstanceOf[AggregateExpression])
+      }
+    }
+  }
+
   def apply(
       cpuCmd: WriteIntoDeltaCommand,
       nativeTracker: DeltaJobStatisticsTracker,
