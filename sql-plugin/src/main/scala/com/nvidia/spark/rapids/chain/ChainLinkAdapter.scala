@@ -18,10 +18,11 @@ package com.nvidia.spark.rapids.chain
 
 import com.nvidia.spark.rapids.{CoalesceReadOption, GpuBindReferences, GpuBuildRight,
   GpuCoalesceIterator, GpuColumnVector, GpuExpression, GpuMetric, GpuProjectExec,
-  GpuShuffledHashJoinExec, GpuShuffledSizedHashJoinExec,
-  GpuShuffledAsymmetricHashJoinExec, LazySpillableColumnarBatch, NoopMetric,
+  GpuShuffledAsymmetricHashJoinExec, GpuShuffledHashJoinExec,
+  GpuShuffledSizedHashJoinExec, LazySpillableColumnarBatch, NoopMetric,
   NvtxIdWithMetrics, NvtxRegistry, RapidsConf, RequireSingleBatch}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRestoreOnRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.chain.OperatorChainRule.{LinkPlan, Refusal}
 import com.nvidia.spark.rapids.jni.JoinChain
 
@@ -30,13 +31,32 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.{InnerLike, JoinType, LeftOuter}
 import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
+import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec,
+  ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec,
-  GpuBroadcastHashJoinExecBase, GpuBroadcastHelper, GpuHashJoin,
-  GpuShuffleExchangeExecBase, JoinBuildSideStats}
+  GpuBroadcastHashJoinExecBase, GpuBroadcastHelper, GpuCustomShuffleReaderExec,
+  GpuHashJoin, GpuShuffleExchangeExecBase, JoinBuildSideStats}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
+
+/**
+ * Test-only pass-through step that records when it was closed: a suite driving the pipeline
+ * iterator directly uses it as a preopened step to prove the step survives retry/split
+ * teardowns and closes exactly once at iterator close (the use-after-free pin).
+ */
+class GuardedTaskStep(under: TaskChainStep) extends TaskChainStep {
+  var timesClosed: Int = 0
+
+  override def magnification: Double = under.magnification
+  override def sourceBatch: Option[LazySpillableColumnarBatch] = under.sourceBatch
+  override def applyBatch(state: ActiveChainState): Unit = under.applyBatch(state)
+
+  override def close(): Unit = {
+    timesClosed += 1
+    under.close()
+  }
+}
 
 /** What role a chain link plays, matching [[ReshapeSemantics]]' algebra. */
 sealed trait LinkRole
@@ -362,17 +382,19 @@ object SizedShuffledJoinChainAdapter extends ChainLinkAdapter with Logging {
             Left(Refusal.Conditional(
               s"$what has nullable struct key children; the sized outer join cannot " +
                 "filter build-side nulls inside the chain"))
-          } else if (what == "live" && (!isHostSideProducer(sized.left) ||
-              !isHostSideProducer(sized.right))) {
+          } else if (what == "live" && (sized.isGpuShuffle ||
+              !isHostSideProducer(sized.left) || !isHostSideProducer(sized.right))) {
             // The zip-time sizer is the HOST-HOST variant (both sides retain
-            // host-serialized shuffle blocks). A GPU-side input (UCX shuffle, an
-            // intervening operator) would need the exec's own GPU sizer — out of the
-            // chain's reach. The gate runs at LIVE re-validation only: the plan-shape
-            // walk admits the shape, and a runtime compile that sees a non-shuffle
-            // child falls the whole wrapper back to stock execution.
+            // host-serialized shuffle blocks); the gate mirrors the stock exec's own
+            // `isHostBatchProducer` decision exactly — a GPU-centric shuffle (UCX) or a
+            // non-shuffle child needs a GPU sizer out of the chain's reach, and the
+            // whole wrapper falls back to stock instead of throwing at runtime. The
+            // gate runs at LIVE re-validation only: the plan-shape walk admits the
+            // shape, and the fallback is the runtime compile's refusal.
             Left(Refusal.Conditional(
-              s"$what has a child that is not a shuffle-exchange producer; the " +
-                "chain's zip-time sizer only covers the host-host shuffle shape"))
+              s"$what runs a GPU-side shuffle (UCX) or a child that is not a " +
+                "host-serialized shuffle producer; the chain's zip-time sizer only " +
+                "covers the host-host shuffle shape"))
           } else {
             Right(LinkPlan(
               sized, OperatorKind.JoinOp, reshapeOf(sized.joinType), sized.left, sized.right,
@@ -385,15 +407,17 @@ object SizedShuffledJoinChainAdapter extends ChainLinkAdapter with Logging {
   }
 
   /**
-   * The stock exec's `isHostBatchProducer` predicate, statically: the child must be a
-   * shuffle exchange (or its reuse/query-stage wrapper) — the placements under which the
-   * sized exec itself retains host-serialized blocks.
+   * The stock exec's `isHostBatchProducer` decision, mirrored EXACTLY (UCX plans MUST
+   * fall back, not throw at runtime): `isGpuShuffle` routes every shape to GPU (the
+   * host-host sizer would otherwise hit `SpillableHostConcatResult.from`'s serialized-
+   * column throw on incoming GPU batches), and the host shape is a shuffle exchange, its
+   * reuse, a query stage over either, or a `GpuCustomShuffleReaderExec` — the placements
+   * under which the sized exec itself retains host-serialized blocks.
    */
   private def isHostSideProducer(plan: SparkPlan): Boolean = plan match {
-    case _: GpuShuffleExchangeExecBase => true
+    case _: GpuShuffleExchangeExecBase | _: GpuCustomShuffleReaderExec => true
     case reused: ReusedExchangeExec => isHostSideProducer(reused.child)
-    case bqse: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec =>
-      isHostSideProducer(bqse.plan)
+    case bqse: ShuffleQueryStageExec => isHostSideProducer(bqse.plan)
     case _ => false
   }
 
@@ -428,8 +452,8 @@ object SizedShuffledJoinChainAdapter extends ChainLinkAdapter with Logging {
       sourceIndex, sized.left.output, sized.right.output,
       sized.leftKeys, sized.rightKeys, sized.condition, sized.gpuBatchSizeBytes,
       sized.partitionNumAmplification, sized.readOption,
-      new RapidsConf(sized.conf).joinOuterMagnificationThreshold, opTimeNew, numOutputRows, joinTime,
-      coalesceMetrics)
+      new RapidsConf(sized.conf).joinOuterMagnificationThreshold,
+      opTimeNew, numOutputRows, joinTime, coalesceMetrics)
   }
 }
 
@@ -476,23 +500,45 @@ class SizedShuffledStepFactory(
       LazySpillableColumnarBatch(b, s"chain_built_$sourceIndex")
     }
     builtBatch.allowSpilling()
-    val step = closeOnExcept(builtBatch) { _ =>
-      withResource(BroadcastJoinChainAdapter.projectProbeKeys(
-        builtBatch, boundRightKeys)) { keysTable =>
-        val hashBuild = OperatorChainOps.buildHash(keysTable, nullsEqual)
-        // The magnification is the sizer's own stats when it computed them (the
-        // distinct-count GPU work the stock sized join pays once per batch); a 0-row
-        // build emits one row per probe row under LEFT_OUTER. `fromTable` allocates GPU
-        // state and can throw a retryable OOM; on failure the freshly built hash closes.
-        val magnification = if (keysTable.getRowCount == 0) 1.0 else {
-          closeOnExcept(hashBuild) { _ =>
-            buildStats.map(_.streamMagnificationFactor)
-              .getOrElse(JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor)
+    // The stock sized join builds its hash under `BaseHashJoinIterator`'s retry scope
+    // (the built batch checkpoints before the build and restores on a retryable OOM);
+    // the sizer's own zip-time stats work is stock-equivalent and needs no retry here.
+    // The chain's build is NOT inside any iterator's retry block (it runs at zip time),
+    // so it carries its own `withRetryNoSplit`: a retryable OOM in the projection, the
+    // native `HashBuild`, or the fallback `JoinBuildSideStats.fromTable` spills the built
+    // batch and re-runs the whole build idempotently instead of failing the task.
+    val step = try {
+      withRetryNoSplit[TaskChainStep] {
+        withRestoreOnRetry(builtBatch) {
+          withResource(BroadcastJoinChainAdapter.projectProbeKeys(
+            builtBatch, boundRightKeys)) { keysTable =>
+            val hashBuild = OperatorChainOps.buildHash(keysTable, nullsEqual)
+            // The magnification is the sizer's own stats when it computed them (the
+            // distinct-count GPU work the stock sized join pays once per batch); a 0-row
+            // build emits one row per probe row under LEFT_OUTER. `fromTable` allocates
+            // GPU state and can throw a retryable OOM; on failure the freshly built hash
+            // closes.
+            val magnification = if (keysTable.getRowCount == 0) 1.0 else {
+              closeOnExcept(hashBuild) { _ =>
+                buildStats.map(_.streamMagnificationFactor)
+                  .getOrElse(
+                    JoinBuildSideStats.fromTable(keysTable).streamMagnificationFactor)
+              }
+            }
+            new ShuffledJoinChainStep(JoinChain.JOIN_LEFT_OUTER, boundLeftKeys, hashBuild,
+              builtBatch, sourceIndex, magnification, opTimeNew, numOutputRows, joinTime)
           }
         }
-        new ShuffledJoinChainStep(JoinChain.JOIN_LEFT_OUTER, boundLeftKeys, hashBuild,
-          builtBatch, sourceIndex, magnification, opTimeNew, numOutputRows, joinTime)
       }
+    } catch {
+      // The retry machinery re-runs the build on every retryable OOM, so closing the built
+      // batch INSIDE the retry scope would kill the handle a restore needs ("attempting to
+      // materialize a closed handle"). The close fires only when the failure is FINAL (the
+      // retry exhausted, or a non-retryable error) — on success the returned step owns the
+      // batch (its close releases hashBuild + builtBatch).
+      case t: Throwable =>
+        builtBatch.close()
+        throw t
     }
     // The build batch is re-pinned by the projection's getBatch above; hand it back to
     // the spiller before returning the step (the same pattern the broadcast factory

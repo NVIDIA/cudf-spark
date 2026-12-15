@@ -20,7 +20,7 @@ import scala.collection.mutable
 
 import ai.rapids.cudf.{Table => CudfTable}
 import com.nvidia.spark.rapids._
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRestoreOnRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.SpillPriorities
@@ -291,21 +291,27 @@ object GpuChainMaterializeExec {
       val preopened = Array.fill(args.stepFactories.length)(None: Option[
         TaskChainStep])
       preopened(openerIdx) = Some(openerStep)
-      new ChainPipelineIterator(
-        streamIter,
-        args.spineOutput,
-        args.stepFactories,
-        args.outputTypes,
-        args.hasFact,
-        args.bindingSources,
-        args.bindingColumns,
-        args.joinOptions,
-        args.opTime,
-        args.chainGatherTime,
-        preopened = preopened).map { cb =>
-        args.numOutputRows += cb.numRows()
-        args.numOutputBatches += 1
-        cb
+      // The preopened step is live the moment it exists; the iterator's constructor (and
+      // the `.map` wrapper below it) may throw before `TaskAutoCloseableResource`
+      // registers the task-completion close, so the construction itself must carry the
+      // failure close.
+      closeOnExcept(openerStep) { _ =>
+        new ChainPipelineIterator(
+          streamIter,
+          args.spineOutput,
+          args.stepFactories,
+          args.outputTypes,
+          args.hasFact,
+          args.bindingSources,
+          args.bindingColumns,
+          args.joinOptions,
+          args.opTime,
+          args.chainGatherTime,
+          preopened = preopened).map { cb =>
+          args.numOutputRows += cb.numRows()
+          args.numOutputBatches += 1
+          cb
+        }
       }
     case SizedPartitionOutcome.StockFallback(stockOutput) =>
       // Remap the boundary bindings for the stock output's schema (see the doc above).
@@ -465,8 +471,7 @@ private[execution] class ChainBuildPartitionBuffer(
     }
   } catch {
     case t: Throwable =>
-      retained.foreach(_.foreach(_.close()))
-      retained.clear()
+      closeRetained()
       throw t
   }
 
@@ -481,10 +486,21 @@ private[execution] class ChainBuildPartitionBuffer(
     case Right(gpu) => gpu.getColumnarBatch()
   }
 
+  // Scala 2.12's `Either.foreach` is RIGHT-biased: a `foreach(_.foreach(_.close()))`
+  // teardown closes only the `Right` GPU entries and silently skips every `Left`
+  // `SpillableHostConcatResult` — each of which owns a spill-framework host buffer —
+  // leaking them on success, failure, and task completion alike. Both sides close
+  // explicitly here.
+  private def closeRetained(): Unit = {
+    // safeClose per entry: a close that throws must not skip the remaining retained
+    // handles (the queue teardown runs on failure paths where throws are expected).
+    retained.foreach(_.fold(_.safeClose(), _.safeClose()))
+    retained.clear()
+  }
+
   override def close(): Unit = {
     if (!closed) {
-      retained.foreach(_.foreach(_.close()))
-      retained.clear()
+      closeRetained()
       super.close()
     }
   }
@@ -575,7 +591,14 @@ private[execution] class ChainPipelineIterator(
 
   // Task-scoped steps: built once inside the retry block, assigned only on success.
   private var materialized = false
-  private var steps: Seq[TaskChainStep] = Seq.empty
+  // All live steps in spine order, owned by `close()`. The preopened zip-time steps start
+  // live AT CONSTRUCTION — they cannot be rebuilt (the zip-time sizer consumed the build
+  // partition), so they must be closed exactly once on EVERY exit path: normal
+  // completion, an empty spine partition (whose `setupNextGatherer` never opens the
+  // attempt-built steps), a non-OOM open failure, and an OOM teardown alike. Seeding
+  // `steps` here (instead of only after a successful open) is what guarantees that.
+  private val preopenedSteps: Seq[TaskChainStep] = preopened.flatten.toList
+  private var steps: Seq[TaskChainStep] = preopenedSteps
   private var totalMagnification = 1.0
 
   // Per-spine-batch chain state (batch-scoped; closed on every exit path).
@@ -598,11 +621,17 @@ private[execution] class ChainPipelineIterator(
           stepFactories.zipWithIndex.foreach { case (factory, i) =>
             // A zip-time-prepared opener's step already exists (built at zip time against
             // the co-partitioned build partition the sizer consumed); every other factory
-            // opens lazily here.
-            val step = (if (i < preopened.length) preopened(i) else None)
-              .getOrElse(factory.openTask(opTime, buildIterOf(i)))
-            buffer += step
-            magnification *= step.magnification
+            // opens lazily here. A preopened step is NOT added to `buffer` (whose
+            // safeClose runs on every failed attempt): a retry's replayed open must find
+            // it still live, not re-run a build whose inputs are consumed.
+            val pre = if (i < preopened.length) preopened(i) else None
+            val step = pre.getOrElse(factory.openTask(opTime, buildIterOf(i)))
+            pre match {
+              case Some(_) => magnification *= step.magnification
+              case None =>
+                buffer += step
+                magnification *= step.magnification
+            }
           }
           totalMagnification = magnification
           buffer.toList
@@ -612,7 +641,12 @@ private[execution] class ChainPipelineIterator(
             throw t
         }
       }
-      steps = opened
+      // Spine order: only the opener (index 0) is ever zip-time-prepared (the compiler's
+      // `require` pins it), so the preopened step precedes every attempt-built step.
+      // `preopenedSteps` are already live in `steps` (seeded at construction) — this only
+      // appends the attempt-built ones, so a failure before this point still leaves them
+      // owned by `close()`.
+      steps = preopenedSteps ++ opened
       materialized = true
     }
   }
@@ -635,13 +669,19 @@ private[execution] class ChainPipelineIterator(
       // enclosing `withRetryNoSplit` retry machinery instead of escaping unhandled through
       // `setupNextGatherer` (outside `createGatherer`'s split catch). A
       // `GpuSplitAndRetryOOM`/`OutOfMemoryError` is a task-level condition here: splitting
-      // the spine batch cannot shrink a task-scoped build partition, so partial step state
-      // is torn down (the next open re-runs the whole open against the intact replayable
-      // build buffer) and the OOM propagates loud.
+      // the spine batch cannot shrink a task-scoped build partition, so the attempt-built
+      // steps tear down (the next open re-runs the whole open against the intact
+      // replayable build buffer) while the preopened zip-time step stays live, and the OOM
+      // propagates loud.
       case oom @ (_: OutOfMemoryError | _: GpuOOM) =>
         closeChainState()
-        steps.safeClose()
-        steps = Seq.empty
+        // The attempt-built steps tear down (the next open re-runs the whole open against
+        // the intact replayable build buffer); the preopened zip-time steps stay live —
+        // they cannot be rebuilt (their build batch was consumed at zip time) and remain
+        // owned by `close()` through the rethrow.
+        val opened = steps.drop(preopenedSteps.length)
+        opened.safeClose()
+        steps = preopenedSteps
         materialized = false
         throw oom
     }

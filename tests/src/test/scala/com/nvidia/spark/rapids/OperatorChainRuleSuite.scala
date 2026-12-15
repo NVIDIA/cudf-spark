@@ -16,18 +16,19 @@
 
 package com.nvidia.spark.rapids
 
-import org.scalatest.funsuite.AnyFunSuite
-
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, ExprId, Literal}
-import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftOuter, RightOuter}
-import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec,
-  GpuBroadcastHashJoinExec, GpuChainMaterializeExec}
-import org.apache.spark.sql.types.IntegerType
-
 import com.nvidia.spark.rapids.chain.{ChainKeySource, LinkRole, OperatorChainRule, OperatorKind,
   ReshapeSemantics, ShuffledJoinChainAdapter, SizedShuffledJoinChainAdapter}
 import com.nvidia.spark.rapids.shims.ShimSparkPlan
+import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, ExprId, Literal}
+import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftOuter, RightOuter}
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.exchange.ENSURE_REQUIREMENTS
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec,
+  GpuBroadcastHashJoinExec, GpuChainMaterializeExec, GpuCustomShuffleReaderExec}
+import org.apache.spark.sql.types.IntegerType
 
 /** Unit tests for the operator-chain eligibility analysis, rewrite, and carrier. */
 class OperatorChainRuleSuite extends AnyFunSuite {
@@ -71,6 +72,16 @@ class OperatorChainRuleSuite extends AnyFunSuite {
       output.map(a => a))
     val cpu = org.apache.spark.sql.execution.exchange.BroadcastExchangeExec(mode, child)
     GpuBroadcastExchangeExec(mode, child)(cpu)
+  }
+  /**
+   * A `GpuShuffleExchangeExec` standing in for a real host-serialized shuffle exchange
+   * (the stream side a sized join sees under the plugin's planning): the live host-producer
+   * gate matches it by type (`GpuShuffleExchangeExecBase`), the tests never execute it.
+   */
+  private def shuffleStub(output: Seq[Attribute]): GpuShuffleExchangeExec = {
+    val child = StubPlan("ShuffleChild", output)
+    GpuShuffleExchangeExec(GpuSinglePartitioning, child, ENSURE_REQUIREMENTS)(
+      GpuSinglePartitioning)
   }
 
   /**
@@ -436,6 +447,96 @@ class OperatorChainRuleSuite extends AnyFunSuite {
     assert(OperatorChainRule.analyze(symDim).left.exists(
       _.reason.contains("chain requires at least two links")),
       "a lone dim over a SYMMETRIC sized spine must not chain")
+  }
+  test("live gate mirrors the stock host/GPU admission (UCX falls back)") {
+    // BLOCKING-2 pin: the sized adapter's live gate must reproduce the stock exec's own
+    // `isHostBatchProducer` decision. Under a GPU-centric shuffle (`isGpuShuffle = true`,
+    // the UCX shape) the incoming batches are GPU batches — admitting the zip-time
+    // host-host sizer threw `IllegalStateException("Expected SerializedTableColumn...")`
+    // at runtime instead of falling back. The live compile must refuse and the wrapper
+    // fall back to stock.
+    // The children must be VALID host-serialized shuffle producers (shuffle stubs, not a
+    // bare stub plan or a broadcast exchange): with non-producer children the
+    // `|| !isHostSideProducer(...)` arm short-circuits the refusal regardless of
+    // `sized.isGpuShuffle`, and the test would pass even if the gate dropped its
+    // `isGpuShuffle` term (the vacuity the cert gate flagged). With producer children the
+    // ONLY differing input between the two nodes below is `isGpuShuffle`, so the
+    // refusal/admission pair proves that term is load-bearing.
+    val left = shuffleStub(Seq(attr("la"), attr("lb")))
+    val right = shuffleStub(Seq(attr("rk"), attr("rv")))
+    val ucxSized = GpuShuffledAsymmetricHashJoinExec(
+      LeftOuter, Seq(left.output.head), Seq(right.output.head), None, left, right,
+      isGpuShuffle = true, 1L << 30, 3.0, CoalesceReadOption(
+        new org.apache.spark.sql.internal.SQLConf()), isSkewJoin = false)(
+      Seq(left.output.head), Seq(right.output.head), 3)
+    val hostShuffleSized = GpuShuffledAsymmetricHashJoinExec(
+      LeftOuter, Seq(left.output.head), Seq(right.output.head), None, left, right,
+      isGpuShuffle = false, 1L << 30, 3.0, CoalesceReadOption(
+        new org.apache.spark.sql.internal.SQLConf()), isSkewJoin = false)(
+      Seq(left.output.head), Seq(right.output.head), 3)
+    assert(SizedShuffledJoinChainAdapter.checkEligibility(
+      hostShuffleSized, LinkRole.Opener, "live").isRight,
+      "the same producer shape with isGpuShuffle = false must be admitted live")
+    val result = SizedShuffledJoinChainAdapter.checkEligibility(ucxSized, LinkRole.Opener,
+      "live")
+    assert(result.isLeft,
+      "the live compile must refuse a UCX (GPU-shuffle) sized opener")
+    assert(result.left.get.reason.contains("host-serialized shuffle producer") ||
+      result.left.get.reason.contains("host-host"),
+      s"the refusal must name the host-host sizer's shape scope, got " +
+        s"${result.left.get.reason}")
+    // A plan-shape ("rule") pass over the SAME node still admits it — the gate defers to
+    // live re-validation, and the runtime fallback is what carries the UCX semantics.
+    val planShape = SizedShuffledJoinChainAdapter.checkEligibility(
+      ucxSized, LinkRole.Opener, "dim lookup")
+    assert(planShape.isRight,
+      "the plan-shape walk must still admit the sized shape for the wrapper to rewrite")
+  }
+
+  test("live gate refuses a non-shuffle child and admits a custom-shuffle reader") {
+    // The stock `isHostBatchProducer` admits a `GpuCustomShuffleReaderExec` child (an AQE
+    // reader over a host shuffle); the chain's live gate must admit it too — refusing it
+    // would stock-fallback a shape the sizer serves.
+    // BOTH sides must be host-serialized shuffle producers for the stock gate to admit the
+    // node (a StubPlan stream side is exactly the non-producer the refusal covers; a
+    // broadcast stub is not a shuffle exchange either). The BUILD side of a sized join
+    // under real planning is a SHUFFLE exchange too (the build-side shuffle feeds the
+    // sizer's host-serialized blocks), so BOTH children are shuffle stubs in the
+    // admission cases.
+    val left = shuffleStub(Seq(attr("la"), attr("lb")))
+    val right = shuffleStub(Seq(attr("rk"), attr("rv")))
+    val hostSized = GpuShuffledAsymmetricHashJoinExec(
+      LeftOuter, Seq(left.output.head), Seq(right.output.head), None, left, right,
+      isGpuShuffle = false, 1L << 30, 3.0, CoalesceReadOption(
+        new org.apache.spark.sql.internal.SQLConf()), isSkewJoin = false)(
+      Seq(left.output.head), Seq(right.output.head), 3)
+    val reader = GpuCustomShuffleReaderExec(right, Seq.empty[
+      org.apache.spark.sql.execution.ShufflePartitionSpec])
+    val withReader = GpuShuffledAsymmetricHashJoinExec(
+      LeftOuter, Seq(left.output.head), Seq(reader.output.head), None, left, reader,
+      isGpuShuffle = false, 1L << 30, 3.0, CoalesceReadOption(
+        new org.apache.spark.sql.internal.SQLConf()), isSkewJoin = false)(
+      Seq(left.output.head), Seq(right.output.head), 3)
+    assert(SizedShuffledJoinChainAdapter.checkEligibility(
+      withReader, LinkRole.Opener, "live").isRight,
+      "a GpuCustomShuffleReaderExec child is a host producer and must be admitted live")
+    // A plain non-shuffle child is NOT a host producer: the live gate refuses (the
+    // wrapper then falls back to stock rather than entering the host-host sizer). The
+    // build side here is a raw stub plan (not a shuffle exchange) — the exact shape the
+    // mirrored stock gate's `case _ => false` covers.
+    val stubChild = StubPlan("S", Seq(attr("sk"), attr("sv")))
+    val plain = GpuShuffledAsymmetricHashJoinExec(
+      LeftOuter, Seq(left.output.head), Seq(stubChild.output.head), None, left, stubChild,
+      isGpuShuffle = false, 1L << 30, 3.0, CoalesceReadOption(
+        new org.apache.spark.sql.internal.SQLConf()), isSkewJoin = false)(
+      Seq(left.output.head), Seq(stubChild.output.head), 3)
+    assert(SizedShuffledJoinChainAdapter.checkEligibility(
+      plain, LinkRole.Opener, "live").isLeft,
+      "a non-shuffle child must be refused at live compile (stock fallback)")
+    // Sanity on the host-side direct exchange shape this suite's other tests rely on.
+    assert(SizedShuffledJoinChainAdapter.checkEligibility(
+      hostSized, LinkRole.Opener, "live").isRight,
+      "a direct host shuffle exchange must be admitted live")
   }
 
   test("dims probing an eligible SHJ opener's build side fall back to the v2 spine bottom") {
