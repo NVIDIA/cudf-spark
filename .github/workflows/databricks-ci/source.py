@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify the copy bot's PR revision; never load Python or Actions from the candidate."""
+"""Verify the copy bot's PR revision and candidate merge checkout before executing candidate scripts."""
 
 import argparse
 import json
@@ -69,8 +69,6 @@ def check(ok, message):
     """Raise a validation error when the required condition is not met."""
     if not ok:
         raise ValueError(message)
-
-
 
 
 def title_policy(title):
@@ -211,13 +209,27 @@ def eligible_branch(branch, policy, *, catalog_text=None):
     return policy[0] == "0" and (branch == "main" or bool(release and release[1] >= minimum))
 
 
-def eligible_target(candidate, base, branch, policy):
-    """Use the pinned release target's floor; only a missing catalog uses the rollout default."""
-    text = None
-    if re.fullmatch(rf"release/{RELEASE_VERSION}", branch):
-        path = ".github/gpu-ci-suites.json"
-        entry = subprocess.check_output(["git", "--no-replace-objects", "ls-tree", base, "--", path], cwd=candidate)
-        text = subprocess.check_output(["git", "--no-replace-objects", "show", f"{base}:{path}"], cwd=candidate) if entry else None
+def eligible_target(candidate, merge, branch, policy, *, base=None):
+    """Validate target eligibility strictly from the verified PR merge's suite catalog."""
+    if policy[0] != "0":
+        return False
+    is_release = bool(re.fullmatch(rf"release/{RELEASE_VERSION}", branch))
+    if branch != "main" and not is_release:
+        return False
+    path = ".github/gpu-ci-suites.json"
+    entry = subprocess.check_output(["git", "--no-replace-objects", "ls-tree", merge, "--", path], cwd=candidate)
+    if not entry:
+        if is_release:
+            base_entry = (
+                subprocess.check_output(["git", "--no-replace-objects", "ls-tree", base, "--", path], cwd=candidate)
+                if base is not None
+                else b""
+            )
+            if not base_entry:
+                # Pre-catalog release branch (neither base nor merge has a GPU suite catalog).
+                return False
+        check(False, f"Missing {path} in selected merge {merge}")
+    text = subprocess.check_output(["git", "--no-replace-objects", "show", f"{merge}:{path}"], cwd=candidate)
     return eligible_branch(branch, policy, catalog_text=text)
 
 
@@ -243,7 +255,18 @@ def native_pr():
     return match[1]
 
 
-def verify_cell(candidate):
+def verify_candidate_parents(candidate, base, head, merge):
+    """Verify candidate checkout HEAD is merge and its ordered parents are [base, head]."""
+    check(subprocess.check_output(
+        ["git", "--no-replace-objects", "-C", str(candidate), "rev-parse", "HEAD"], text=True,
+    ).strip() == merge, "Candidate checkout is not the selected Databricks merge")
+    parents = subprocess.check_output(
+        ["git", "--no-replace-objects", "-C", str(candidate), "show", "-s", "--format=%P", "HEAD"], text=True,
+    ).strip().split()
+    check(parents == [base, head], "Candidate checkout parents do not match the selected base and PR head")
+
+
+def verify_cell(candidate, *, bootstrap=False):
     """Bind this cell to the native bot run's selected merge, PR policy and runtime plan."""
     number = native_pr()
     expected = {k: os.environ["EXPECTED_" + k.upper()] for k in ("base", "merge", "head", "target", "policy")}
@@ -258,10 +281,12 @@ def verify_cell(candidate):
     pr, revisions = active_copy(number, head, run, attempt, worker=True, selected=(expected["base"], expected["merge"]))
     check(pr["base"]["ref"] == expected["target"] and all(revisions[k] == expected[k] for k in revisions),
           "Databricks source or policy changed after selection")
-    check(subprocess.check_output(["git", "--no-replace-objects", "-C", str(candidate), "rev-parse", "HEAD"], text=True).strip() == revisions["merge"],
-          "Candidate checkout is not the selected Databricks merge")
-    check(eligible_target(candidate, revisions["base"], expected["target"], revisions["policy"]),
-          "Databricks target is ineligible under the selected base policy")
+    verify_candidate_parents(candidate, revisions["base"], revisions["head"], revisions["merge"])
+    if bootstrap:
+        return
+    check(eligible_target(candidate, revisions["merge"], expected["target"], revisions["policy"],
+                          base=revisions["base"]),
+          "Databricks target is ineligible under the selected merge policy")
     rows = db_rows(candidate, revisions, pr["title"])
     raw_targets = os.environ.get("DB_TARGETS_JSON", "")
     expected_targets = json.loads(raw_targets) if raw_targets else None
@@ -274,7 +299,10 @@ def main():
     """Verify a native Databricks cell immediately before the credentialed workload."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, required=True)
-    verify_cell(parser.parse_args().candidate.resolve())
+    parser.add_argument("--bootstrap", action="store_true",
+                        help="Verify PR identity and candidate merge parents before executing candidate scripts")
+    args = parser.parse_args()
+    verify_cell(args.candidate.resolve(), bootstrap=args.bootstrap)
 
 
 if __name__ == "__main__":

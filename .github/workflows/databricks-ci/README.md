@@ -26,10 +26,13 @@ shows its build and test logs. Failed or missing results block the **GPU CI gate
 [paths.json](paths.json) separates the CPU helper-test paths from the cluster
 selection and narrowing rules (`cluster.include_regex`, `cluster.exclude_regex`,
 `cluster.exclusive_files`, `cluster.execution_files`, `cluster.delta_only`,
-`cluster.single_runtime`, `cluster.targeted`, and `cluster.build_only_prefixes`). Narrowing rules are read
-strictly from the target base branch so a PR cannot weaken its own coverage; older
-target branches without optional narrowing sections fail closed to full
-`CI_PART1`/`CI_PART2` across all supported DBRs.
+`cluster.single_runtime`, `cluster.targeted`, and `cluster.build_only_prefixes`). After
+bootstrapping PR identity and ordered merge parents (`[base, head]`) from the approved copied
+head, pre-merge Databricks selection and cell scripts (and their rules) run from the verified PR
+`merge` commit so PR workflow, script, and config changes take effect immediately on
+`/ok to test`-approved runs; missing or invalid optional narrowing
+sections fail closed to full `CI_PART1`/`CI_PART2` across all supported DBRs. Post-merge and
+scheduled cleanup jobs keep their own trusted branch triggers.
 
 On the driver, the [build script](../../../jenkins/databricks/build.sh) caches the
 maven distribution and the [test script](../../../jenkins/databricks/test.sh)

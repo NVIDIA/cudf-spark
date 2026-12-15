@@ -364,7 +364,8 @@ class ApprovedWorkerTest(unittest.TestCase):
 
     def test_selected_standalone_lane_needs_no_registration_lookup(self):
         rev = copied.revision()
-        with (patch.dict(os.environ, REVISION=json.dumps(rev)), patch.object(copied, "standalone_rows", return_value=[self.row]),
+        with (patch.dict(os.environ, REVISION=json.dumps(rev)), patch.object(copied, "eligible_target", return_value=True),
+              patch.object(copied, "standalone_rows", return_value=[self.row]),
               patch.object(copied, "databricks_rows", return_value=[]), patch.object(copied, "output") as emit):
             copied.select()
         self.assertEqual({key: json.loads(value) for key, value in emit.call_args.kwargs.items()},
@@ -376,6 +377,7 @@ class ApprovedWorkerTest(unittest.TestCase):
         rev = copied.revision()
         rev["profile_keys"] = {"aws2": "OTHER_SECRET", "extra": "OTHER_SECRET"}
         with (patch.dict(os.environ, REVISION=json.dumps(rev), OTHER_SECRET="unused", DATABRICKS_AWS2_TOKEN="dummy"),
+              patch.object(copied, "eligible_target", return_value=True),
               patch.object(copied, "standalone_rows", return_value=[]),
               patch.object(copied, "databricks_rows", return_value=[{"group": "db-99.1-part1"}]),
               patch.object(copied, "output") as emit):
@@ -430,14 +432,14 @@ class ApprovedWorkerTest(unittest.TestCase):
             tree = git("write-tree")
             head = git("commit-tree", tree, "-p", base, "-m", "docs")
             merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "merge")
-            # The tested merge supplies runtime metadata. Selection code comes from the approved copy.
+            # Candidate supplies merge rules and runtime metadata; copied.select() imports only sibling modules next to itself.
             untrusted = Path("candidate/.github/workflows/databricks-ci/source.py")
             untrusted.parent.mkdir(parents=True)
             untrusted.write_text("raise AssertionError('executed candidate selector')\n")
             policy = sys.modules["source"].title_policy
 
-            def matrix(title, branch="main"):
-                rev = dict(base=base, head=head, merge=merge, branch=branch, checkout="true",
+            def matrix(title, branch="main", merge_sha=merge, head_sha=head):
+                rev = dict(base=base, head=head_sha, merge=merge_sha, branch=branch, checkout="true",
                            policy=policy(title), title_json=json.dumps(title))
                 with (patch.dict(os.environ, REVISION=json.dumps(rev)),
                       patch.object(copied, "standalone_rows", return_value=[]), patch.object(copied, "output") as emit):
@@ -452,12 +454,17 @@ class ApprovedWorkerTest(unittest.TestCase):
             self.assertTrue(expected)
             self.assertEqual(matrix("docs"), [])
             self.assertEqual(matrix("docs [databricks] [reduced-it]"), expected)
-            copy_policy = Path(tmp, "copy-policy.json")
-            with patch.object(sys.modules["source"], "GPU_POLICY", copy_policy):
-                copy_policy.write_text(json.dumps({"minimum_release": "91.01"}))
+            # Release eligibility reads strictly from the verified PR merge catalog, ignoring control GPU_POLICY.
+            with patch.object(sys.modules["source"], "GPU_POLICY", Path(tmp, "missing-copy-policy.json")):
                 self.assertEqual(matrix("[Databricks]", TEST_RELEASE_BRANCH), expected)
-                copy_policy.write_text(json.dumps({"minimum_release": "90.01"}))
                 self.assertEqual(matrix("[databricks]", "release/90.11"), [])
+            # A PR raising minimum_release on merge takes effect immediately on release branches.
+            catalog.write_text(json.dumps({"minimum_release": "91.01"}))
+            git("add", ".github/gpu-ci-suites.json")
+            raised_tree = git("write-tree")
+            raised_head = git("commit-tree", raised_tree, "-p", base, "-m", "raise floor")
+            raised_merge = git("commit-tree", raised_tree, "-p", base, "-p", raised_head, "-m", "merge raise floor")
+            self.assertEqual(matrix("[Databricks]", TEST_RELEASE_BRANCH, merge_sha=raised_merge, head_sha=raised_head), [])
             self.assertEqual(matrix("[skip ci] [databricks]"), [])
             self.receipts.assert_not_called()
 
@@ -755,6 +762,28 @@ class ApprovedWorkerTest(unittest.TestCase):
             proc, out = run_verify(m_suite, targeted_row)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(out.strip(), 'targets=["example.VerifySuite"]')
+
+            # 2b. PR adding a scala_suite_bases entry in impact-rules.json + matching suite passes verify-group.sh replay.
+            git(root, "checkout", "-q", base)
+            pr_rules = json.loads((root / ".github/workflows/gpu-ci/impact-rules.json").read_text())
+            pr_rules["scala_suite_bases"].append("CustomLeafBase")
+            (root / ".github/workflows/gpu-ci/impact-rules.json").write_text(json.dumps(pr_rules))
+            custom_suite = "tests/src/test/scala/example/CustomBaseSuite.scala"
+            (root / custom_suite).write_text(
+                "package example\nclass CustomBaseSuite extends CustomLeafBase {\n"
+                '  test("ok") { assert(true) }\n}\n'
+            )
+            git(root, "add", "--", ".github/workflows/gpu-ci/impact-rules.json", custom_suite)
+            git(root, "commit", "-qm", "pr scala_suite_bases + CustomBaseSuite")
+            m_pr_rules = git(root, "rev-parse", "HEAD")
+            pr_targeted_row = {
+                "kind": "unit", "group": "unit-213-1", "scala": "2.13",
+                "shims": [{"shim": "401", "unit-group": "scala213"}],
+                "targets": ["example.CustomBaseSuite"],
+            }
+            proc, out = run_verify(m_pr_rules, pr_targeted_row)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(out.strip(), 'targets=["example.CustomBaseSuite"]')
 
             # 3. Spoofed / unverified narrowed shims fail verification.
             m_prod = commit_change("sql-plugin/src/main/scala/Product.scala", "object Product\n")

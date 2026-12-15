@@ -5,12 +5,20 @@
 - [impact-rules.json](impact-rules.json) is the single declarative source of truth for
   standalone test impact selection (update JSON rules rather than hardcoding paths/phases in Python):
   - `ignore_paths`: non-workload globs ignored by both standalone and Databricks selectors
-    (including `.github/workflows/*`, so unrelated workflows, configs, and selector/helper
-    edits run `CPU CI` rather than GPU suites; exact execution scripts in `file_owners` and
-    Databricks `cluster.execution_files` override this exclusion).
+    (including `.github/workflows/*` and `jenkins/databricks/tests/*`, so unrelated workflows,
+    offline helper tests, rule configs, and pure impact selectors run `CPU CI` rather than
+    blanket GPU suites — letting rule+test PRs demonstrate narrowed selection in the same PR;
+    live GPU workflow/controller/execution files in `file_owners` and Databricks
+    `cluster.execution_files` override this exclusion).
   - `file_owners`: exact paths needing full UT (`"unit"`), full IT (`"integration"`), or both
-    (`"full"`), including known `100755` launchers and standalone GPU execution scripts under
-    `.github/workflows/` (overrides `ignore_paths`).
+    (`"full"`), including known `100755` launchers and every live standalone GPU workflow,
+    controller, and worker-execution script under `.github/workflows/` (`gpu-premerge.yml`,
+    `gpu-ci-lane.yml`, `gpu-ci-worker.yml`, `copied.py`, `groups.py`, `job_receipts.py`,
+    `standalone.py`, `source.py`, `run-group.sh`, `verify-group.sh`, `check-reports.py`,
+    `it.{py,sh}`, `select-image.py`, `build-local-image.sh`, `cache-key.sh`; overrides
+    `ignore_paths`). When adding a new workflow or script under `gpu-ci/` or `databricks-ci/`,
+    classify it explicitly in `file_owners` / `cluster.execution_files` (or in the selector/offline
+    inventory test in `test_source.py`).
   - `path_owners`: path globs (`*` single-segment, `**` multi-directory) routing to `unit`,
     `integration`, `databricks_only`, `product_shim` (or legacy `databricks_shim`), or a named
     `module_routes` entry. Keep `integration_tests/src/main/{scala,java,spark*}`,
@@ -19,8 +27,8 @@
     `udf-compiler/src/test/**`, and `integration_tests/src/test/{scala,spark*}` route to `unit`.
     `product_shim` entries resolve exact affected standalone UT and IT shims via shimpler on
     both `base` and `merge` (running full `ci_unit` on affected shims, skipping unaffected IT
-    shims, and skipping standalone completely only when zero standalone targets match and both
-    controller and target [Databricks rules](../databricks-ci/paths.json) cover the path).
+    shims, and skipping standalone completely only when zero standalone targets match and the PR
+    merge's [Databricks rules](../databricks-ci/paths.json) cover the path).
   - `module_routes`: named custom routing policies supporting `"unit": "full" | "skip" | {"scalas": [...]}`
     and `"integration": "full" | "skip" | {"shard": 1|2, "scalas": [...]}` (e.g. `iceberg` -> full UT
     plus Scala 2.13 IT shard 2; `delta_213` -> Scala 2.13 UT and IT). Every custom owner used in
@@ -36,9 +44,18 @@
   matching, and canonical `ut_rules`/`it_special_phases` validators live in
   [impact_common.py](impact_common.py) (reused by `select_impact.py`, `ut_impact.py`,
   `it_impact.py`, and `databricks-ci/select-impact.py`).
-- A rule change takes effect after it lands on the target branch; `load_rules` strictly validates
-  every present optional section while accepting older 4-key base configs (`ignore_paths`,
-  `file_owners`, `scala_suite_bases`, `pytest_decorators`). UT and IT impact are resolved
+- After verifying the copied PR head and ordered synthetic merge parents (`[base, head]`),
+  pre-merge GPU CI runs selection, Databricks cell scripts, standalone workers, and the final gate
+  — and reads [gpu-ci-suites.json](../../gpu-ci-suites.json),
+  [impact-rules.json](impact-rules.json), and [paths.json](../databricks-ci/paths.json) — from
+  the verified PR `merge` commit (not `base`/`main`). When a PR changes tests, test roots,
+  suite bases/mixins, or phases, include the matching impact and workflow config updates
+  (and selector unit tests via `python3 -m unittest discover -s .github/workflows/databricks-ci`)
+  in the **same PR** so they take effect immediately and can be validated in that PR's `/ok to test`
+  GPU CI run. `load_rules` strictly validates every present optional
+  section while accepting older 4-key configs (`ignore_paths`, `file_owners`,
+  `scala_suite_bases`, `pytest_decorators`, failing closed to full coverage for omitted optional
+  sections). UT and IT impact are resolved
   independently (no cross-family widening on pure UT or IT changes). `select_impact.py` allows
   `A`/`M`/`D` regular files (rejecting symlinks, submodules, and mode changes) and may emit
   optional `unit_shims` and `integration_scalas` filters plus `shard -> None` full-shard entries

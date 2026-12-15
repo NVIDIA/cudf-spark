@@ -19,7 +19,7 @@ PATH_RULES = HERE / "paths.json"
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args])
+    return subprocess.check_output(["git", "--no-replace-objects", *args])
 
 
 def paths(*args):

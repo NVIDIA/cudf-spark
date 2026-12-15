@@ -49,8 +49,15 @@
       ".github/workflows/databricks-ci/capture_console.py",
       ".github/workflows/databricks-ci/console_filter.py",
       ".github/workflows/databricks-ci/prior-cleanup.py",
+      ".github/workflows/databricks-ci/profiles.py",
+      ".github/workflows/databricks-ci/runtimes.py",
+      ".github/workflows/databricks-ci/source.py",
       ".github/workflows/databricks-ci/submodules.sh",
-      ".github/workflows/databricks-ci/workload.py"
+      ".github/workflows/databricks-ci/workload.py",
+      ".github/workflows/gpu-ci/copied.py",
+      ".github/workflows/gpu-ci/job_receipts.py",
+      ".github/workflows/gpu-ci/standalone.py",
+      ".github/workflows/gpu-premerge.yml"
     ],
     "include_regex": [
       "sql-plugin/src/main/.*[0-9x-]db[0-9]*/",

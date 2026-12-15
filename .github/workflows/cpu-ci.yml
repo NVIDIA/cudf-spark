@@ -120,6 +120,7 @@ jobs:
                 core.info(`Verified merge base ${parents[0]} against refs/${ref} (PR reported ${pr.base.sha})`);
               }
               core.setOutput('base-branch', pr.base.ref);
+              core.setOutput('base-sha', parents[0]);
               core.setOutput('merge-sha', pr.merge_commit_sha);
               core.setOutput('skip-ci', /\[skip ci\]/i.test(pr.title));
               core.setOutput('cpu-scope', inScope);
@@ -164,6 +165,15 @@ jobs:
           ref: ${{ steps.pr.outputs.merge-sha }}
           fetch-depth: 2
           persist-credentials: false
+      - name: Verify merge checkout
+        if: *run-checks
+        env:
+          BASE_SHA: ${{ steps.pr.outputs.base-sha }}
+          HEAD_SHA: ${{ github.sha }}
+          MERGE_SHA: ${{ steps.pr.outputs.merge-sha }}
+        run: |
+          [[ "$(git --no-replace-objects rev-parse HEAD)" == "$MERGE_SHA" ]]
+          [[ "$(git --no-replace-objects show -s --format=%P HEAD)" == "$BASE_SHA $HEAD_SHA" ]]
       - name: Test changed GPU and Databricks CI helpers
         if: *run-checks
         run: bash .github/workflows/cpu-ci.sh db-tests
