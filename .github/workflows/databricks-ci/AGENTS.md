@@ -7,18 +7,26 @@
   [paths.json](paths.json) rather than [select-impact.py](select-impact.py) to adjust
   narrowing paths, exclusions, or markers. `cluster.exclude_regex` suppresses cluster runs
   for offline helper tests (`jenkins/databricks/tests/`) and unrelated `.github/workflows/` files
-  (validated by `CPU CI` instead of GPU clusters) only when present on both controller and base
-  (intersected like `ignore_paths`, never overriding `exclusive_files` or `execution_files`). Both GPU selectors ignore the same
-  [non-workload paths](../gpu-ci/impact-rules.json) and share Git/shimpler helpers in
-  [impact_common.py](../gpu-ci/impact_common.py). Reserve
+  (validated by `CPU CI` instead of GPU clusters), never overriding `exclusive_files` or
+  `execution_files`. After `control/.../source.py --bootstrap` verifies PR identity and ordered
+  merge parents (`[base, head]`), pre-merge Databricks selection, cell scripts, and rules
+  ([paths.json](paths.json) and the shared [non-workload paths](../gpu-ci/impact-rules.json)) run
+  from the verified PR `merge` commit (not `base`/`main`) and share Git/shimpler helpers in
+  [impact_common.py](../gpu-ci/impact_common.py),
+  so include matching impact/workflow config updates and helper tests in the **same PR** as test
+  or module changes to validate them immediately on `/ok to test`. Reserve
   `cluster.exclusive_files` for DB-only scripts under `jenkins/databricks/`
   (editing one selects Databricks without requiring standalone tests) and
-  `cluster.execution_files` for Databricks execution scripts under `.github/workflows/`
-  (overrides `ignore_paths` and `exclude_regex` for Databricks without triggering standalone).
+  `cluster.execution_files` for every live Databricks workflow, controller, and execution script
+  under `.github/workflows/` (`gpu-premerge.yml`, `databricks-ci.yml`, `copied.py`,
+  `job_receipts.py`, `standalone.py`, `source.py`, `profiles.py`, `runtimes.py`, `attempts.py`,
+  `workload.py`, `prior-cleanup.py`, `submodules.sh`, `capture_console.py`, `console_filter.py`; overrides
+  `ignore_paths` and `exclude_regex` for Databricks — shared GPU/DB controllers also live in
+  `gpu-ci/impact-rules.json:file_owners`).
   [select-impact.py](select-impact.py) reads `delta_only`, `single_runtime`,
-  `targeted`, and `build_only_prefixes` strictly from `base:paths.json`
-  (failing closed to full `CI_PART1`/`CI_PART2` and all DBRs when absent on an
-  older target branch). `[databricks]` forces `run=True` while still applying
+  `targeted`, and `build_only_prefixes` from `merge:paths.json`
+  (omitting an optional section disables only that narrowing optimization; parse or schema errors
+  fail closed globally to full `CI_PART1`/`CI_PART2` and all DBRs). `[databricks]` forces `run=True` while still applying
   mode/runtime/target narrowing: pure Python IT diffs narrow via
   `gpu-ci/it_impact.affected_cases` (respecting `cluster.targeted` exclusions and
   `max_targets`) to `TARGETED` (`db-<runtime>-targeted`) or `DELTA_LAKE_ONLY`
