@@ -25,9 +25,9 @@ import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
-import org.apache.spark.{SparkConf, SparkContext}
+import org.apache.spark.{SparkConf, SparkContext, SparkEnv}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.RapidsPrivateUtil
+import org.apache.spark.sql.rapids.{GpuShuffleEnv, RapidsPrivateUtil}
 
 class CudfConfKeysSuite extends AnyFunSuite {
   private val canonicalSqlEnabled = "spark.cudf.sql.enabled"
@@ -142,6 +142,92 @@ class CudfConfKeysSuite extends AnyFunSuite {
     assert(RapidsConf.getOption(conf, legacySqlEnabled).contains("true"))
   }
 
+  test("typed SparkConf lookup handles defaults, legacy fallback, and canonical precedence") {
+    val empty = new SparkConf(false)
+    assert(RapidsConf.get(empty, RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE) ===
+      RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE.defaultValue)
+    assert(RapidsConf.get(empty, RapidsConf.TEST_IO_ENCRYPTION).isEmpty)
+
+    val legacyOnly = new SparkConf(false)
+      .set(RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE.legacyKey, "4m")
+      .set(RapidsConf.TEST_IO_ENCRYPTION.legacyKey, "true")
+    assert(RapidsConf.get(legacyOnly, RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE) === 4L * 1024 * 1024)
+    assert(RapidsConf.get(legacyOnly, RapidsConf.TEST_IO_ENCRYPTION).contains(true))
+
+    val canonicalWins = new SparkConf(false)
+      .set(RapidsConf.SQL_ENABLED.legacyKey, "not-a-boolean")
+      .set(RapidsConf.SQL_ENABLED.key, "false")
+      .set(RapidsConf.OUTPUT_DEBUG_DUMP_PREFIX.legacyKey, "legacy")
+      .set(RapidsConf.OUTPUT_DEBUG_DUMP_PREFIX.key, "")
+    assert(!RapidsConf.SQL_ENABLED.get(canonicalWins))
+    assert(RapidsConf.OUTPUT_DEBUG_DUMP_PREFIX.get(canonicalWins).contains(""))
+
+    val invalidCanonical = new SparkConf(false)
+      .set(RapidsConf.SQL_ENABLED.legacyKey, "true")
+      .set(RapidsConf.SQL_ENABLED.key, "not-a-boolean")
+    val error = intercept[IllegalArgumentException](
+      RapidsConf.get(invalidCanonical, RapidsConf.SQL_ENABLED))
+    assert(error.getMessage.contains(canonicalSqlEnabled))
+  }
+
+  test("Map entry lookup respects null canonical values without falling back to legacy") {
+    val conf = Map[String, String](
+      canonicalSqlEnabled -> null,
+      legacySqlEnabled -> "false")
+    assert(RapidsConf.SQL_ENABLED.get(conf) === RapidsConf.SQL_ENABLED.defaultValue)
+  }
+
+  test("SQLConf chunked reader memory limit matches RapidsConf semantics") {
+    val defaultConf = new SQLConf()
+    assert(RapidsConf.isLimitChunkedReaderMemoryUsage(defaultConf))
+
+    val canonicalFalse = new SQLConf()
+    canonicalFalse.setConfString(RapidsConf.LIMIT_CHUNKED_READER_MEMORY_USAGE.key, "false")
+    assert(!RapidsConf.isLimitChunkedReaderMemoryUsage(canonicalFalse))
+
+    val deprecatedOnly = new SQLConf()
+    deprecatedOnly.setConfString(RapidsConf.CHUNKED_SUBPAGE_READER.key, "false")
+    val messages = LogCaptureUtils.captureLogsFrom(Seq("com.nvidia.spark.rapids.RapidsConf")) {
+      assert(!RapidsConf.isLimitChunkedReaderMemoryUsage(deprecatedOnly))
+    }
+    assert(messages.exists(_.contains("is deprecated and is replaced by")))
+
+    val matching = new SQLConf()
+    matching.setConfString(RapidsConf.LIMIT_CHUNKED_READER_MEMORY_USAGE.key, "false")
+    matching.setConfString(RapidsConf.CHUNKED_SUBPAGE_READER.key, "false")
+    assert(!RapidsConf.isLimitChunkedReaderMemoryUsage(matching))
+
+    val conflicting = new SQLConf()
+    conflicting.setConfString(RapidsConf.LIMIT_CHUNKED_READER_MEMORY_USAGE.key, "true")
+    conflicting.setConfString(RapidsConf.CHUNKED_SUBPAGE_READER.key, "false")
+    intercept[IllegalStateException](RapidsConf.isLimitChunkedReaderMemoryUsage(conflicting))
+  }
+
+  test("GpuShuffleEnv SQLConf overloads short-circuit disabled and unavailable shuffle paths") {
+    assume(SparkEnv.get == null, "test expects no active SparkEnv")
+
+    val disabled = new SQLConf()
+    disabled.setConfString(RapidsConf.SHUFFLE_MANAGER_ENABLED.key, "false")
+    disabled.setConfString(RapidsConf.SHUFFLE_MANAGER_MODE.key, "INVALID_MODE")
+    disabled.setConfString(RapidsConf.SQL_MODE.key, "INVALID_SQL_MODE")
+    assert(!GpuShuffleEnv.useGPUShuffle(disabled))
+    assert(!GpuShuffleEnv.useMultiThreadedShuffle(disabled))
+
+    val ucxWithoutEnv = new SQLConf()
+    ucxWithoutEnv.setConfString(RapidsConf.SHUFFLE_MANAGER_ENABLED.key, "true")
+    ucxWithoutEnv.setConfString(RapidsConf.SHUFFLE_MANAGER_MODE.key, "UCX")
+    ucxWithoutEnv.setConfString(RapidsConf.SQL_MODE.key, "INVALID_SQL_MODE")
+    assert(!GpuShuffleEnv.useGPUShuffle(ucxWithoutEnv))
+    assert(!GpuShuffleEnv.useMultiThreadedShuffle(ucxWithoutEnv))
+
+    val mtWithoutEnv = new SQLConf()
+    mtWithoutEnv.setConfString(RapidsConf.SHUFFLE_MANAGER_ENABLED.key, "true")
+    mtWithoutEnv.setConfString(RapidsConf.SHUFFLE_MANAGER_MODE.key, "MULTITHREADED")
+    mtWithoutEnv.setConfString(RapidsConf.SQL_MODE.key, "INVALID_SQL_MODE")
+    assert(!GpuShuffleEnv.useGPUShuffle(mtWithoutEnv))
+    assert(!GpuShuffleEnv.useMultiThreadedShuffle(mtWithoutEnv))
+  }
+
   test("dynamic operator and optimizer cost keys accept legacy aliases") {
     val legacyOperator = "spark.rapids.sql.exec.ProjectExec"
     val canonicalOperator = "spark.cudf.sql.exec.ProjectExec"
@@ -222,6 +308,21 @@ class CudfConfKeysSuite extends AnyFunSuite {
     assert(warnings(0).contains(legacyRetired))
     assert(warnings(1).contains(retired))
     assert(!messages.exists(_.contains("configuration namespace is deprecated")))
+  }
+
+  test("warnAboutConfs fast path skips clean keys and still logs later warnings") {
+    val sparkContext = mock[SparkContext]
+    val retired = "spark.cudf.sql.hasExtendedYearValues"
+    val messages = LogCaptureUtils.captureLogsFrom(Seq(
+      "com.nvidia.spark.rapids.RapidsConf")) {
+      RapidsConf.warnAboutConfs(sparkContext, Seq("spark.app.name", canonicalSqlEnabled))
+      RapidsConf.warnAboutConfs(sparkContext, Seq(retired))
+      RapidsConf.warnAboutConfs(sparkContext, Seq(retired, legacySqlEnabled))
+      RapidsConf.warnAboutConfs(sparkContext, Seq(retired, legacySqlEnabled))
+    }
+
+    assert(messages.count(_.contains("no longer have any effect")) === 1)
+    assert(messages.count(_.contains("configuration namespace is deprecated")) === 1)
   }
 
   test("the private module's resolver copy agrees with this resolver") {

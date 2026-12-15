@@ -205,7 +205,6 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
 
   private def buildReader(sqlConf: SQLConf,
                           broadcastConf: Broadcast[SerializableConfiguration],
-                          rapidsConf: RapidsConf,
                           dataSchema: StructType,
                           partitionSchema: StructType,
                           readSchema: StructType,
@@ -218,9 +217,9 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
       partitionSchema = partitionSchema,
       requestedOutputDataSchema = readSchema,
       requestedAttributes = requestedAttributes,
-      maxReaderBatchSizeRows = rapidsConf.maxReadBatchSizeRows,
-      maxReaderBatchSizeBytes = rapidsConf.maxReadBatchSizeBytes,
-      maxGpuColumnSizeBytes = rapidsConf.maxGpuColumnSizeBytes,
+      maxReaderBatchSizeRows = RapidsConf.getMaxReadBatchSizeRows(sqlConf),
+      maxReaderBatchSizeBytes = RapidsConf.getMaxReadBatchSizeBytes(sqlConf),
+      maxGpuColumnSizeBytes = RapidsConf.getMaxGpuColumnSizeBytes(sqlConf),
       metrics = allMetrics,
       params = options
     )
@@ -371,13 +370,11 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
     val broadcastHadoopConf       = sparkSession.sparkContext.broadcast(
                                       new SerializableConfiguration(hadoopConf))
     val sqlConf                   = sparkSession.sessionState.conf
-    val rapidsConf                = new RapidsConf(sqlConf)
     val requestedOutputDataSchema = getRequestedOutputDataSchema(hiveTableRelation.tableMeta.schema,
                                                                  partitionAttributes,
                                                                  requestedAttributes)
     val reader                    = buildReader(sqlConf,
                                                 broadcastHadoopConf,
-                                                rapidsConf,
                                                 hiveTableRelation.tableMeta.dataSchema,
                                                 hiveTableRelation.tableMeta.partitionSchema,
                                                 requestedOutputDataSchema,

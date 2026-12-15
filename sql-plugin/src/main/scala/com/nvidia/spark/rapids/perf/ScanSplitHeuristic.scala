@@ -146,6 +146,11 @@ final case class ScanSplitLimits(
 object ScanSplitLimits {
   def apply(conf: RapidsConf): ScanSplitLimits = ScanSplitLimits(
     conf.historyScanSplitMinBytes, conf.historyScanSplitMaxBytes, conf.historyScanSplitMaxAge)
+
+  def apply(conf: SQLConf): ScanSplitLimits = ScanSplitLimits(
+    RapidsConf.HISTORY_SCAN_SPLIT_MIN_BYTES.get(conf),
+    RapidsConf.HISTORY_SCAN_SPLIT_MAX_BYTES.get(conf),
+    Duration.ofDays(RapidsConf.HISTORY_SCAN_SPLIT_MAX_AGE_DAYS.get(conf).toLong))
 }
 
 /**
@@ -504,14 +509,14 @@ object ScanSplitHeuristic extends Logging {
       sparkMaxSplitBytes: Long): Long = {
     lazy val listed = listedBytes
     instance.fileSourceSplit(key, sparkMaxSplitBytes, listed, scanHistoryKey => {
-      val rapidsConf = new RapidsConf(spark.sessionState.conf)
+      val sqlConf = spark.sessionState.conf
       ScanContext(
         key = scanHistoryKey,
         listedBytes = listed,
-        batchSizeBytes = rapidsConf.gpuTargetBatchSizeBytes,
+        batchSizeBytes = RapidsConf.getGpuTargetBatchSizeBytes(sqlConf),
         minPartitionNum = minPartitionNum(spark),
         maxSplitBytes = sparkMaxSplitBytes,
-        limits = ScanSplitLimits(rapidsConf))
+        limits = ScanSplitLimits(sqlConf))
     }, System.currentTimeMillis())
   }
 

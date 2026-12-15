@@ -549,10 +549,9 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
       originalSelectedAttributes: Seq[Attribute],
       conf: SQLConf): RDD[ColumnarBatch] = {
 
-    val rapidsConf = new RapidsConf(conf)
-    val targetBytes = rapidsConf.gpuTargetBatchSizeBytes
-    val readerMemoryBytes = if (rapidsConf.limitChunkedReaderMemoryUsage) {
-      (rapidsConf.chunkedReaderMemoryUsageRatio * targetBytes).toLong
+    val targetBytes = RapidsConf.getGpuTargetBatchSizeBytes(conf)
+    val readerMemoryBytes = if (RapidsConf.isLimitChunkedReaderMemoryUsage(conf)) {
+      (RapidsConf.getChunkedReaderMemoryUsageRatio(conf) * targetBytes).toLong
     } else {
       0L
     }

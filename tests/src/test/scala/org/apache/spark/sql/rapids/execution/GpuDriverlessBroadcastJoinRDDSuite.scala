@@ -26,6 +26,7 @@ import org.apache.spark.{FetchFailed, HashPartitioner, NarrowDependency, Shuffle
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.shuffle.FetchFailedException
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.ShuffleReadSnapshot
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -73,8 +74,9 @@ class GpuDriverlessBroadcastJoinRDDSuite extends AnyFunSuite with BeforeAndAfter
     val ordinaryShuffle = new ShuffledBatchRDD(dependency, metrics)
     assert(ordinaryShuffle.preferredLocations(ordinaryShuffle.partitions(0)).nonEmpty,
       "The materialized ordinary shuffle must expose a real producer location")
-    new DriverlessBroadcastBuildRDD(dependency, metrics, StructType(Nil), Nil, Map.empty,
-      new RapidsConf(Map("spark.rapids.shuffle.compression.codec" -> "none")))
+    val conf = new SQLConf()
+    conf.setConfString(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "none")
+    new DriverlessBroadcastBuildRDD(dependency, metrics, StructType(Nil), Nil, Map.empty, conf)
   }
 
   test("broadcast build locality does not place consumers on its producer") {
@@ -319,6 +321,15 @@ class GpuDriverlessBroadcastJoinRDDSuite extends AnyFunSuite with BeforeAndAfter
     assert(initializationTime.value > 0)
     assert(opTime.value >= initializationTime.value,
       "Build/cache initialization must execute inside the iterator timing boundary")
+  }
+
+  test("policy SQLConf rejections match RapidsConf rejections") {
+    val sqlConf = new SQLConf()
+    sqlConf.setConfString(RapidsConf.DRIVERLESS_BROADCAST_MAX_EXECUTORS.key, "8")
+    val expected = DriverlessBroadcastPolicy.rejections(new RapidsConf(sqlConf))
+    val actual = DriverlessBroadcastPolicy.rejections(sqlConf)
+    assert(actual === expected)
+    assert(actual.contains("UCX GPU shuffle mode is required"))
   }
 
 }
