@@ -2313,6 +2313,7 @@ def test_from_json_input_wrapped_in_whitespaces():
 @pytest.mark.parametrize('payload,expected_count', [
     ('{"Records":[]}', 0),
     ('{"Records":[{"a":1},{"a":2},{"a":3}]}', 3)])
+@allow_non_gpu('FileSourceScanExec', 'BatchScanExec')
 def test_json_embedded_array_count_fallback(spark_tmp_path, use_v1, payload, expected_count):
     # SPARK-57678: counting JSON document lines does not count the exploded records.
     path = spark_tmp_path + '/embedded_array'
