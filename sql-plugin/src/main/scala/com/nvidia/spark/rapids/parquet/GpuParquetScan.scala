@@ -2812,9 +2812,14 @@ abstract class MultiFileCoalescingParquetPartitionReaderBase(
   }
 
   /**
-   * Extension point called after each batch is assembled by [[populateCurrentBlockChunk():*]].
-   * Subclasses override this to inject additional per-batch metadata (e.g. DV entries) into
-   * the returned [[CurrentChunkMeta]] without touching the assembly loop.
+   * Extension point called after each batch is assembled by [[populateCurrentBlockChunk():*]],
+   * and re-invoked via [[onChunkFilesUpdated]] if one or more files in the chunk are skipped
+   * during `readPartFiles` (with `meta.currentChunk` filtered to the surviving files and
+   * `meta.extraInfo` refreshed from the first surviving block after closing any replaced
+   * `extraInfo`). Subclasses override this to inject additional per-batch metadata (e.g. DV
+   * entries) into the returned [[CurrentChunkMeta]] without touching the assembly loop.
+   * Overrides must remain idempotent and must not leak resources if the initial `extraInfo`
+   * is replaced before [[prepareForDecode]].
    * Default implementation returns the meta unchanged.
    */
   protected def augmentChunkMeta(meta: CurrentChunkMeta): CurrentChunkMeta = meta

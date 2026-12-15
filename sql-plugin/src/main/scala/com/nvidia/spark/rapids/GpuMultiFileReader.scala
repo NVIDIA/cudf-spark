@@ -1333,7 +1333,8 @@ abstract class MultiFileCoalescingPartitionReaderBase(
    * Hook called when one or more files in the current chunk were skipped during
    * `readPartFiles` (e.g., due to ignoreMissingFiles or ignoreCorruptFiles) so
    * subclasses can refresh per-file metadata derived from [[CurrentChunkMeta.currentChunk]]
-   * before [[prepareForDecode]] runs.
+   * before [[prepareForDecode]] runs. Before this hook is invoked, `meta.extraInfo` is
+   * refreshed from the first surviving block (closing the previous `extraInfo` if replaced).
    * Default implementation returns the meta unchanged.
    */
   protected def onChunkFilesUpdated(meta: CurrentChunkMeta): CurrentChunkMeta = meta
@@ -1415,7 +1416,17 @@ abstract class MultiFileCoalescingPartitionReaderBase(
               val updatedMeta = if (effectiveChunk eq meta.currentChunk) {
                 meta
               } else {
-                onChunkFilesUpdated(meta.copy(currentChunk = effectiveChunk))
+                val firstSurvivingBlock = effectiveChunk.groupsByFile.valuesIterator.next()
+                  .fileBlockGroup.blocks.head
+                val refreshedMeta = if (firstSurvivingBlock.extraInfo eq meta.extraInfo) {
+                  meta.copy(currentChunk = effectiveChunk)
+                } else {
+                  meta.extraInfo.close()
+                  meta.copy(
+                    currentChunk = effectiveChunk,
+                    extraInfo = firstSurvivingBlock.extraInfo)
+                }
+                onChunkFilesUpdated(refreshedMeta)
               }
               prepareForDecode(updatedMeta)
             }
@@ -1432,6 +1443,7 @@ abstract class MultiFileCoalescingPartitionReaderBase(
             (iter, decodeMeta, effectiveRows)
           case maybeBuf =>
             maybeBuf.foreach(_.close())
+            meta.extraInfo.close()
             val emptyMeta = meta.copy(currentChunk = FileMajorBlockChunk.empty)
             (CachedGpuBatchIterator(EmptyTableReader, colTypes), emptyMeta,
               emptyMeta.rowsPerPartition)
