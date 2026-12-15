@@ -1461,7 +1461,7 @@ abstract class MultiFileCoalescingPartitionReaderBase(
         }
         filesAndBlocks += file -> dataBlocks
       }
-      val tasks = new java.util.ArrayList[(Path, Future[AsyncResult[(Seq[DataBlockBase], Long)]])]()
+      val tasks = new java.util.ArrayList[Future[AsyncResult[(Seq[DataBlockBase], Long)]]]()
 
       val batchContext = createBatchContext(filesAndBlocks, clippedSchema)
       // First, estimate the output file size for the initial allocating.
@@ -1475,7 +1475,6 @@ abstract class MultiFileCoalescingPartitionReaderBase(
         var offset = writeFileHeader(hmb, batchContext)
 
         val allOutputBlocks = scala.collection.mutable.ArrayBuffer[DataBlockBase]()
-        val survivingFiles = scala.collection.mutable.HashSet[Path]()
         val tc = TaskContext.get
         val threadPool = MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf)
         filesAndBlocks.foreach { case (file, blocks) =>
@@ -1485,15 +1484,22 @@ abstract class MultiFileCoalescingPartitionReaderBase(
           // Third, copy the blocks for each file in parallel using background threads
           val runner = getBatchRunner(tc, file, outLocal, blocks, offset, batchContext)
           MultiFileReaderUtils.attachFilePathToMissingFile(runner, file)
-          tasks.add((file, threadPool.submit(runner)))
+          tasks.add(threadPool.submit(runner))
           offset += fileBlockSize
         }
 
-        for ((file, future) <- tasks.asScala) {
+        val fileIter = filesAndBlocks.keysIterator
+        var skippedFiles: mutable.HashSet[Path] = null
+        for (future <- tasks.asScala) {
+          val file = fileIter.next()
           val (blocks, bytesRead) = future.get().data
           if (blocks.nonEmpty) {
             allOutputBlocks ++= blocks
-            survivingFiles += file
+          } else {
+            if (skippedFiles == null) {
+              skippedFiles = new mutable.HashSet[Path]()
+            }
+            skippedFiles += file
           }
           TrampolineUtil.incBytesRead(inputMetrics, bytesRead)
         }
@@ -1502,10 +1508,10 @@ abstract class MultiFileCoalescingPartitionReaderBase(
           hmb.close()
           None
         } else {
-          val effectiveChunk = if (survivingFiles.size == chunk.groupsByFile.size) {
+          val effectiveChunk = if (skippedFiles == null) {
             chunk
           } else {
-            chunk.filterFiles(survivingFiles.contains)
+            chunk.filterFiles(file => !skippedFiles.contains(file))
           }
           // Fourth, calculate the final buffer size
           val finalBufferSize = calculateFinalBlocksOutputSize(offset, allOutputBlocks.toSeq,

@@ -38,38 +38,41 @@ import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructFiel
 class UnclaimedParquetFileFormat extends ParquetFileFormat
 
 /**
- * Local FileSystem that allows the first open of a matching file (footer read) and fails
- * subsequent opens (data-range copy) to deterministically test mid-read missing/corrupt files.
+ * Local FileSystem that allows the initial footer opens of a matching file (readTail +
+ * readVectored in readFooterBufUsingHadoop) and fails the subsequent data-range open to
+ * deterministically test mid-read missing/corrupt files.
  */
-class FailOnSecondOpenLocalFileSystem extends RawLocalFileSystem {
-  override def getScheme: String = FailOnSecondOpenLocalFileSystem.SCHEME
+class FailOnDataOpenLocalFileSystem extends RawLocalFileSystem {
+  override def getScheme: String = FailOnDataOpenLocalFileSystem.SCHEME
 
-  override def getUri: URI = URI.create(s"${FailOnSecondOpenLocalFileSystem.SCHEME}:///")
+  override def getUri: URI = URI.create(s"${FailOnDataOpenLocalFileSystem.SCHEME}:///")
 
   override def open(f: Path, bufferSize: Int): FSDataInputStream = {
     val pathStr = f.toUri.getPath
-    val count = FailOnSecondOpenLocalFileSystem.openCounts
+    val count = FailOnDataOpenLocalFileSystem.openCounts
       .computeIfAbsent(pathStr, _ => new AtomicInteger(0))
       .incrementAndGet()
-    val failSubstrings = Option(getConf.get(FailOnSecondOpenLocalFileSystem.FAIL_PATHS_KEY))
+    val failSubstrings = Option(getConf.get(FailOnDataOpenLocalFileSystem.FAIL_PATHS_KEY))
       .map(_.split(",").filter(_.nonEmpty).toSeq)
       .getOrElse(Seq.empty)
-    if (count >= 2 && failSubstrings.exists(pathStr.contains)) {
-      val mode = getConf.get(FailOnSecondOpenLocalFileSystem.FAIL_MODE_KEY, "missing")
+    val failOpenNum = getConf.getInt(FailOnDataOpenLocalFileSystem.FAIL_OPEN_NUM_KEY, 3)
+    if (count >= failOpenNum && failSubstrings.exists(pathStr.contains)) {
+      val mode = getConf.get(FailOnDataOpenLocalFileSystem.FAIL_MODE_KEY, "missing")
       if (mode == "corrupt") {
-        throw new IOException(s"Simulated corrupt read on second open: $f")
+        throw new IOException(s"Simulated corrupt read on open #$count: $f")
       } else {
-        throw new FileNotFoundException(s"Simulated missing file on second open: $f")
+        throw new FileNotFoundException(s"Simulated missing file on open #$count: $f")
       }
     }
     super.open(f, bufferSize)
   }
 }
 
-object FailOnSecondOpenLocalFileSystem {
-  val SCHEME = "failsecondopen"
-  val FAIL_PATHS_KEY = "rapids.test.failSecondOpen.paths"
-  val FAIL_MODE_KEY = "rapids.test.failSecondOpen.mode"
+object FailOnDataOpenLocalFileSystem {
+  val SCHEME = "failondataopen"
+  val FAIL_PATHS_KEY = "rapids.test.failOnDataOpen.paths"
+  val FAIL_MODE_KEY = "rapids.test.failOnDataOpen.mode"
+  val FAIL_OPEN_NUM_KEY = "rapids.test.failOnDataOpen.openNum"
   val openCounts = new ConcurrentHashMap[String, AtomicInteger]()
 }
 
@@ -474,22 +477,26 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
     }
   }
 
-  private def withFailSecondOpenFs[T](
+  private def withFailOnDataOpenFs[T](
       spark: org.apache.spark.sql.SparkSession,
       failPaths: String,
       mode: String)(body: => T): T = {
     val hconf = spark.sparkContext.hadoopConfiguration
-    val implKey = s"fs.${FailOnSecondOpenLocalFileSystem.SCHEME}.impl"
-    val disableCacheKey = s"fs.${FailOnSecondOpenLocalFileSystem.SCHEME}.impl.disable.cache"
+    val implKey = s"fs.${FailOnDataOpenLocalFileSystem.SCHEME}.impl"
+    val disableCacheKey = s"fs.${FailOnDataOpenLocalFileSystem.SCHEME}.impl.disable.cache"
     val keys = Seq(implKey, disableCacheKey,
-      FailOnSecondOpenLocalFileSystem.FAIL_PATHS_KEY,
-      FailOnSecondOpenLocalFileSystem.FAIL_MODE_KEY)
+      FailOnDataOpenLocalFileSystem.FAIL_PATHS_KEY,
+      FailOnDataOpenLocalFileSystem.FAIL_MODE_KEY,
+      FailOnDataOpenLocalFileSystem.FAIL_OPEN_NUM_KEY)
     val prev = keys.map(k => k -> Option(hconf.get(k)))
-    FailOnSecondOpenLocalFileSystem.openCounts.clear()
-    hconf.set(implKey, classOf[FailOnSecondOpenLocalFileSystem].getName)
+    FailOnDataOpenLocalFileSystem.openCounts.clear()
+    hconf.set(implKey, classOf[FailOnDataOpenLocalFileSystem].getName)
     hconf.set(disableCacheKey, "true")
-    hconf.set(FailOnSecondOpenLocalFileSystem.FAIL_PATHS_KEY, failPaths)
-    hconf.set(FailOnSecondOpenLocalFileSystem.FAIL_MODE_KEY, mode)
+    hconf.set(FailOnDataOpenLocalFileSystem.FAIL_PATHS_KEY, failPaths)
+    hconf.set(FailOnDataOpenLocalFileSystem.FAIL_MODE_KEY, mode)
+    // readFooterBufUsingHadoop performs two opens (readTail + readVectored); open #3 is
+    // the data-range copy in ParquetCopyBlocksRunner / MultiFileCloudParquetPartitionReader.
+    hconf.setInt(FailOnDataOpenLocalFileSystem.FAIL_OPEN_NUM_KEY, 3)
     try {
       body
     } finally {
@@ -497,57 +504,64 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
         case (k, Some(v)) => hconf.set(k, v)
         case (k, None) => hconf.unset(k)
       }
-      FailOnSecondOpenLocalFileSystem.openCounts.clear()
+      FailOnDataOpenLocalFileSystem.openCounts.clear()
     }
   }
 
-  for ((mode, sqlConfKey) <- Seq(
-      ("missing", "spark.sql.files.ignoreMissingFiles"),
-      ("corrupt", "spark.sql.files.ignoreCorruptFiles"))) {
-    test(s"coalescing Parquet reader aligns partition values when a file fails ($mode)") {
-      withTempPath { dir =>
-        val path = dir.getCanonicalPath
-        withCpuSparkSession { spark =>
-          spark.range(10, 12, 1, 1).write.parquet(s"$path/p=1")
-          spark.range(20, 22, 1, 1).write.parquet(s"$path/p=2")
-          spark.range(30, 32, 1, 1).write.parquet(s"$path/p=3")
-        }
-        val conf = new SparkConf()
-          .set(RapidsConf.PARQUET_READER_TYPE.key, "COALESCING")
-          .set(sqlConfKey, "true")
-          .set("spark.sql.sources.useV1SourceList", "parquet")
-          .set("spark.sql.files.maxPartitionBytes", "1g")
-          .set("spark.sql.files.minPartitionNum", "1")
-        val schema = StructType(Seq(
-          StructField("id", LongType, nullable = true),
-          StructField("p", IntegerType, nullable = true)))
-        withGpuSparkSession({ spark =>
-          withFailSecondOpenFs(spark, "/p=1/", mode) {
-            val hostHandlesBefore = SpillFramework.stores.hostStore.numHandles
-            val df = spark.read.schema(schema)
-              .parquet(s"${FailOnSecondOpenLocalFileSystem.SCHEME}://$path")
-            val scans = df.queryExecution.executedPlan.collect {
-              case scan: GpuFileSourceScanExec => scan
-            }
-            assert(scans.size == 1, "Expected one GPU Parquet scan")
-            assert(scans.head.inputRDD.getNumPartitions == 1)
-            val rows = df.collect().map(r => (r.getLong(0), r.getInt(1))).toSet
-            assert(rows === Set((20L, 2), (21L, 2), (30L, 3), (31L, 3)))
-            assert(FailOnSecondOpenLocalFileSystem.openCounts.entrySet().stream()
-              .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() >= 2),
-              "Expected p=1 file to succeed footer open and fail on second (data) open")
-            assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
-          }
-        }, conf)
-      }
-    }
-  }
-
-  test("coalescing Parquet reader handles all files in a chunk missing after footer read") {
+  test("coalescing Parquet reader aligns partition values when first file disappears on data " +
+      "read") {
     withTempPath { dir =>
       val path = dir.getCanonicalPath
       withCpuSparkSession { spark =>
-        spark.range(10, 12, 1, 1).write.parquet(s"$path/p=1")
+        // Make p=1 strictly larger so Spark sorts it first in the single coalesced FilePartition.
+        spark.range(10, 1010, 1, 1).write.parquet(s"$path/p=1")
+        spark.range(20, 22, 1, 1).write.parquet(s"$path/p=2")
+        spark.range(30, 32, 1, 1).write.parquet(s"$path/p=3")
+      }
+      val conf = new SparkConf()
+        .set(RapidsConf.PARQUET_READER_TYPE.key, "COALESCING")
+        .set("spark.sql.files.ignoreMissingFiles", "true")
+        .set("spark.sql.sources.useV1SourceList", "parquet")
+        .set("spark.sql.files.maxPartitionBytes", "1g")
+        .set("spark.sql.files.minPartitionNum", "1")
+      val schema = StructType(Seq(
+        StructField("id", LongType, nullable = true),
+        StructField("p", IntegerType, nullable = true)))
+      withGpuSparkSession({ spark =>
+        withFailOnDataOpenFs(spark, "/p=1/", "missing") {
+          val hostHandlesBefore = SpillFramework.stores.hostStore.numHandles
+          val df = spark.read.schema(schema)
+            .parquet(s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")
+          val scans = df.queryExecution.executedPlan.collect {
+            case scan: GpuFileSourceScanExec => scan
+          }
+          assert(scans.size == 1, "Expected one GPU Parquet scan")
+          assert(scans.head.inputRDD.getNumPartitions == 1)
+          scans.head.readerFactory match {
+            case factory: MultiFilePartitionReaderFactoryBase =>
+              assert(!factory.useMultiThread(Array(
+                s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")),
+                "Expected COALESCING reader for ignoreMissingFiles=true")
+            case other => fail(s"Expected MultiFilePartitionReaderFactoryBase, got $other")
+          }
+          val rows = df.collect().map(r => (r.getLong(0), r.getInt(1))).toSet
+          assert(rows === Set((20L, 2), (21L, 2), (30L, 3), (31L, 3)))
+          assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 3),
+            "Expected p=1 to succeed both footer opens and fail on open #3 (data copy)")
+          assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 3))
+          assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
+        }
+      }, conf)
+    }
+  }
+
+  test("coalescing Parquet reader handles all files in a chunk missing on data read") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withCpuSparkSession { spark =>
+        spark.range(10, 1010, 1, 1).write.parquet(s"$path/p=1")
         spark.range(20, 22, 1, 1).write.parquet(s"$path/p=2")
       }
       val conf = new SparkConf()
@@ -560,20 +574,73 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
         StructField("id", LongType, nullable = true),
         StructField("p", IntegerType, nullable = true)))
       withGpuSparkSession({ spark =>
-        withFailSecondOpenFs(spark, "/p=1/,/p=2/", "missing") {
+        withFailOnDataOpenFs(spark, "/p=1/,/p=2/", "missing") {
           val hostHandlesBefore = SpillFramework.stores.hostStore.numHandles
           val df = spark.read.schema(schema)
-            .parquet(s"${FailOnSecondOpenLocalFileSystem.SCHEME}://$path")
+            .parquet(s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")
           val scans = df.queryExecution.executedPlan.collect {
             case scan: GpuFileSourceScanExec => scan
           }
           assert(scans.size == 1, "Expected one GPU Parquet scan")
           assert(scans.head.inputRDD.getNumPartitions == 1)
+          scans.head.readerFactory match {
+            case factory: MultiFilePartitionReaderFactoryBase =>
+              assert(!factory.useMultiThread(Array(
+                s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")),
+                "Expected COALESCING reader for ignoreMissingFiles=true")
+            case other => fail(s"Expected MultiFilePartitionReaderFactoryBase, got $other")
+          }
           assert(df.collect().isEmpty)
-          assert(FailOnSecondOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() >= 2))
-          assert(FailOnSecondOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() >= 2))
+          assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 3))
+          assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 3))
+          assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
+        }
+      }, conf)
+    }
+  }
+
+  test("multithreaded Parquet reader aligns partition values when a file fails under " +
+      "ignoreCorruptFiles") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withCpuSparkSession { spark =>
+        spark.range(10, 1010, 1, 1).write.parquet(s"$path/p=1")
+        spark.range(20, 22, 1, 1).write.parquet(s"$path/p=2")
+        spark.range(30, 32, 1, 1).write.parquet(s"$path/p=3")
+      }
+      val conf = new SparkConf()
+        .set(RapidsConf.PARQUET_READER_TYPE.key, "COALESCING")
+        .set("spark.sql.files.ignoreCorruptFiles", "true")
+        .set("spark.sql.sources.useV1SourceList", "parquet")
+        .set("spark.sql.files.maxPartitionBytes", "1g")
+        .set("spark.sql.files.minPartitionNum", "1")
+      val schema = StructType(Seq(
+        StructField("id", LongType, nullable = true),
+        StructField("p", IntegerType, nullable = true)))
+      withGpuSparkSession({ spark =>
+        withFailOnDataOpenFs(spark, "/p=1/", "corrupt") {
+          val hostHandlesBefore = SpillFramework.stores.hostStore.numHandles
+          val df = spark.read.schema(schema)
+            .parquet(s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")
+          val scans = df.queryExecution.executedPlan.collect {
+            case scan: GpuFileSourceScanExec => scan
+          }
+          assert(scans.size == 1, "Expected one GPU Parquet scan")
+          assert(scans.head.inputRDD.getNumPartitions == 1)
+          scans.head.readerFactory match {
+            case factory: MultiFilePartitionReaderFactoryBase =>
+              // ignoreCorruptFiles=true disables COALESCING and falls back to MULTITHREADED.
+              assert(factory.useMultiThread(Array(
+                s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")),
+                "Expected MULTITHREADED fallback for ignoreCorruptFiles=true")
+            case other => fail(s"Expected MultiFilePartitionReaderFactoryBase, got $other")
+          }
+          val rows = df.collect().map(r => (r.getLong(0), r.getInt(1))).toSet
+          assert(rows === Set((20L, 2), (21L, 2), (30L, 3), (31L, 3)))
+          assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 3))
           assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
         }
       }, conf)

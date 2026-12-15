@@ -446,6 +446,7 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
 
     val updatedChunks = ArrayBuffer[Seq[Path]]()
     val preparedChunks = ArrayBuffer[Seq[Path]]()
+    val allocatedBuffers = ArrayBuffer[HostMemoryBuffer]()
 
     override def checkIfNeedToSplitDataBlock(
         currentBlockInfo: SingleDataBlockInfo,
@@ -466,7 +467,10 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
       4L + count * 4L
     }
 
-    override def writeFileHeader(buffer: HostMemoryBuffer, batchContext: BatchContext): Long = 0L
+    override def writeFileHeader(buffer: HostMemoryBuffer, batchContext: BatchContext): Long = {
+      allocatedBuffers += buffer
+      0L
+    }
 
     override def writeFileFooter(
         buffer: HostMemoryBuffer,
@@ -581,6 +585,8 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         assert(actual === Seq((20, 2), (21, 2), (30, 3), (31, 3), (40, 4), (41, 4)))
         assert(reader.updatedChunks.toSeq === Seq(Seq(f2, f3)))
         assert(reader.preparedChunks.toSeq === Seq(Seq(f2, f3), Seq(f4)))
+        assert(reader.allocatedBuffers.size == 2)
+        assert(reader.allocatedBuffers.forall(_.getRefCount == 0))
       }
       assert(SpillFramework.stores.hostStore.numHandles == handlesBefore)
 
@@ -590,6 +596,8 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         assert(actual === Seq((40, 4), (41, 4)))
         assert(reader.updatedChunks.isEmpty)
         assert(reader.preparedChunks.toSeq === Seq(Seq(f4)))
+        assert(reader.allocatedBuffers.size == 2)
+        assert(reader.allocatedBuffers.forall(_.getRefCount == 0))
       }
       assert(SpillFramework.stores.hostStore.numHandles == handlesBefore)
     } finally {
