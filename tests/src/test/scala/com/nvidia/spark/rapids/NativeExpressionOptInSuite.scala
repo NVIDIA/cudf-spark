@@ -192,10 +192,11 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite {
       s"GpuDecimalMultiply negative scale decimals ($suffix)",
       spark => {
         val rows = Seq(
-          Row(new java.math.BigDecimal("1200"), new java.math.BigDecimal("30")),
-          Row(new java.math.BigDecimal("-500"), new java.math.BigDecimal("40")),
-          Row(null, new java.math.BigDecimal("10")))
+          Row(0, new java.math.BigDecimal("1200"), new java.math.BigDecimal("30")),
+          Row(1, new java.math.BigDecimal("-500"), new java.math.BigDecimal("40")),
+          Row(2, null, new java.math.BigDecimal("10")))
         val schema = StructType(Seq(
+          StructField("id", IntegerType, nullable = false),
           StructField("a", DecimalType(5, -2), nullable = true),
           StructField("b", DecimalType(4, -1), nullable = true)))
         spark.createDataFrame(spark.sparkContext.parallelize(rows, 2), schema)
@@ -203,8 +204,9 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite {
       conf = nativeConf(
         nativeEnabled,
         ansiEnabled = false,
-        extra = Map(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true")))(
-      df => df.select((col("a") * col("b")).as("prod")))
+        extra = Map(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true")),
+      sort = true)(
+      df => df.select(col("id"), (col("a") * col("b")).as("prod")))
 
     testBothCpuGpuExpectedException[Exception](
       s"GpuDecimalMultiply ANSI overflow ($suffix)",
@@ -327,8 +329,9 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite {
   test("Native opt-in normalizes -0.0 sign bits across all floating-point scales") {
     withGpuSparkSession(spark => {
       import spark.implicits._
-      val df = Seq((-0.0f, -0.0), (-0.001f, -0.001), (-1.0f, -1.0)).toDF("f", "d")
+      val df = Seq((0, -0.0f, -0.0), (1, -0.001f, -0.001), (2, -1.0f, -1.0)).toDF("id", "f", "d")
       val rows = df.select(
+        col("id"),
         round(col("f"), 0),
         round(col("f"), 2),
         round(col("f"), -1),
@@ -339,22 +342,22 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite {
         round(col("d"), -1),
         round(col("d"), 400),
         round(col("d"), -400),
-        bround(col("d"), 400)).collect()
+        bround(col("d"), 400)).collect().sortBy(_.getInt(0))
 
       // Row 0 (-0.0f, -0.0): every scale must yield positive +0.0 (sign bit 0)
       val r0 = rows(0)
-      for (i <- 0 until 5) {
+      for (i <- 1 until 6) {
         assertResult(0)(java.lang.Float.floatToRawIntBits(r0.getFloat(i)))
       }
-      for (i <- 5 until 11) {
+      for (i <- 6 until 12) {
         assertResult(0L)(java.lang.Double.doubleToRawLongBits(r0.getDouble(i)))
       }
       // Row 1 (-0.001f, -0.001) at scale 2 rounds to +0.0
-      assertResult(0)(java.lang.Float.floatToRawIntBits(rows(1).getFloat(1)))
-      assertResult(0L)(java.lang.Double.doubleToRawLongBits(rows(1).getDouble(6)))
+      assertResult(0)(java.lang.Float.floatToRawIntBits(rows(1).getFloat(2)))
+      assertResult(0L)(java.lang.Double.doubleToRawLongBits(rows(1).getDouble(7)))
       // Row 2 (-1.0f, -1.0) at scale -1 rounds to +0.0
-      assertResult(0)(java.lang.Float.floatToRawIntBits(rows(2).getFloat(2)))
-      assertResult(0L)(java.lang.Double.doubleToRawLongBits(rows(2).getDouble(7)))
+      assertResult(0)(java.lang.Float.floatToRawIntBits(rows(2).getFloat(3)))
+      assertResult(0L)(java.lang.Double.doubleToRawLongBits(rows(2).getDouble(8)))
     }, conf = nativeConf(nativeEnabled = true))
   }
 
@@ -456,11 +459,12 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite {
     val (cpuOk, gpuOk) = runOnCpuAndGpu(
       spark => {
         import spark.implicits._
-        Seq((125.toByte, 5000000000000000000L), (10.toByte, -5000000000000000000L)).toDF("b", "l")
+        Seq((0, 125.toByte, 5000000000000000000L), (1, 10.toByte, -5000000000000000000L))
+          .toDF("id", "b", "l")
       },
-      df => df.select(bround(col("b"), -1).as("br_b"), bround(col("l"), -19).as("br_l")),
+      df => df.select(col("id"), bround(col("b"), -1).as("br_b"), bround(col("l"), -19).as("br_l")),
       conf = ansiConf)
-    compareResults(sort = false, 0.0, cpuOk, gpuOk)
+    compareResults(sort = true, 0.0, cpuOk, gpuOk)
 
     withGpuSparkSession(spark => {
       import spark.implicits._
