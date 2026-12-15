@@ -29,7 +29,7 @@ from pyspark.sql.types import *
 from marks import *
 import pyspark.sql.functions as f
 from spark_session import is_databricks104_or_later, with_cpu_session, is_spark_340_or_later, \
-    is_spark_420_or_later, is_spark_500_or_later, is_before_spark_352
+    is_spark_420_or_later, is_spark_430_or_later, is_before_spark_352
 
 pytestmark = pytest.mark.nightly_resource_consuming_test
 
@@ -1838,18 +1838,18 @@ def exact_percentile_reduction(df):
 
 _exact_percentile_issue = 'https://github.com/NVIDIA/cudf-spark/issues/15516'
 _exact_percentile_strict_skip_reason = \
-    f'{_exact_percentile_issue}: Spark 5 exact percentile coverage uses the Spark 500 variant'
+    f'{_exact_percentile_issue}: Spark 4.3+ exact percentile coverage uses the endpoint-delta variant'
 _exact_percentile_tolerance_reason = \
-    f'{_exact_percentile_issue}: Spark 5 exact percentile result tolerance'
+    f'{_exact_percentile_issue}: Spark 4.3+ exact percentile result tolerance'
 
-@pytest.mark.skipif(is_spark_500_or_later(),
+@pytest.mark.skipif(is_spark_430_or_later(),
                     reason=_exact_percentile_strict_skip_reason)
 @pytest.mark.parametrize('data_gen', exact_percentile_reduction_data_gen, ids=idfn)
 def test_exact_percentile_reduction(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: exact_percentile_reduction(gen_df(spark, data_gen)))
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 @approximate_float
 @pytest.mark.parametrize('data_gen', exact_percentile_reduction_data_gen, ids=idfn)
@@ -1857,7 +1857,7 @@ def test_exact_percentile_reduction_spark500(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: exact_percentile_reduction(gen_df(spark, data_gen)))
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 def test_exact_percentile_endpoint_delta_reduction_spark500():
     assert_gpu_and_cpu_are_equal_collect(
@@ -1974,7 +1974,7 @@ def _assert_exact_percentile_reduction_partial_fallback_to_cpu(
               'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg}
     )
 
-@pytest.mark.skipif(is_spark_500_or_later(),
+@pytest.mark.skipif(is_spark_430_or_later(),
                     reason=_exact_percentile_strict_skip_reason)
 @allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
                'AggregateExpression', 'Alias', 'Cast', 'Literal', 'ProjectExec',
@@ -1988,7 +1988,7 @@ def test_exact_percentile_reduction_partial_fallback_to_cpu(data_gen,  replace_m
     _assert_exact_percentile_reduction_partial_fallback_to_cpu(
         data_gen, replace_mode, use_obj_hash_agg)
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 @approximate_float
 @allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
@@ -2036,7 +2036,7 @@ def exact_percentile_groupby(df):
     )
 
 @ignore_order
-@pytest.mark.skipif(is_spark_500_or_later(),
+@pytest.mark.skipif(is_spark_430_or_later(),
                     reason=_exact_percentile_strict_skip_reason)
 @pytest.mark.parametrize('data_gen', exact_percentile_groupby_data_gen, ids=idfn)
 def test_exact_percentile_groupby(data_gen):
@@ -2044,7 +2044,7 @@ def test_exact_percentile_groupby(data_gen):
         lambda spark: exact_percentile_groupby(gen_df(spark, data_gen)))
 
 @ignore_order
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 @approximate_float
 @pytest.mark.parametrize('data_gen', exact_percentile_groupby_data_gen, ids=idfn)
@@ -2053,7 +2053,7 @@ def test_exact_percentile_groupby_spark500(data_gen):
         lambda spark: exact_percentile_groupby(gen_df(spark, data_gen)))
 
 @ignore_order(local=True)
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 def test_exact_percentile_endpoint_delta_groupby_frequency_spark500():
     # The first group distinguishes endpoint-delta from weighted-endpoints across -Inf. The second
@@ -2082,7 +2082,7 @@ exact_percentile_groupby_cpu_fallback_data_gen = [
     for data_gen in [IntegerGen(), _exact_percentile_fp_gen(DoubleGen)]]
 
 @ignore_order
-@pytest.mark.skipif(is_spark_500_or_later(),
+@pytest.mark.skipif(is_spark_430_or_later(),
                     reason=_exact_percentile_strict_skip_reason)
 @allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
                'AggregateExpression', 'Alias', 'Cast', 'Literal', 'ProjectExec',
@@ -2118,7 +2118,7 @@ def test_exact_percentile_groupby_partial_fallback_to_cpu(data_gen, replace_mode
               'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg})
 
 @ignore_order
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 @approximate_float
 @allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',

@@ -15,6 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
+{"spark":["430"],"carryForward":"sameMinor"}
 {"spark":["500"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 
@@ -24,15 +25,15 @@ import org.apache.spark.SparkConf;
 import org.apache.spark.sql.rapids.ProxyRapidsShuffleInternalManagerBase;
 
 /**
- * Spark 5 requires custom shuffle managers to implement BlockingShuffleManager.
+ * Spark 4.3+ requires custom shuffle managers to implement BlockingShuffleManager.
  * Keep that package-private Spark type in Spark's package so Scaladoc can resolve it.
  *
  * Spark resolves the class configured by {@code spark.shuffle.manager} through
  * {@code Utils.classForName}, not through ShimLoader. The manager and every
  * superclass needed to define it must therefore be visible from the dist jar root.
  * Copy this class there via {@code unshimmed-from-each-spark3xx.txt}. Leaving it
- * only under {@code spark500/} causes NoClassDefFoundError when defining
- * {@code com.nvidia.spark.rapids.spark500.RapidsShuffleManager}.
+ * only under a version directory causes NoClassDefFoundError when defining
+ * a version-specific {@code RapidsShuffleManager}.
  */
 public abstract class RapidsBlockingShuffleManagerBase
     extends ProxyRapidsShuffleInternalManagerBase implements BlockingShuffleManager {

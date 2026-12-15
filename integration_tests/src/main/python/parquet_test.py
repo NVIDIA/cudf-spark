@@ -1303,11 +1303,11 @@ def test_parquet_read_nano_as_longs_31x(std_input_path):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.read.parquet(data_path))
 
-# Spark 5 enables nanosecond timestamp types by default when spark.testing is set. These tests
+# Spark 4.3+ enables nanosecond timestamp types by default when spark.testing is set. These tests
 # verify the legacy rejection behavior, so keep the preview feature disabled there.
 legacy_parquet_nanos_error_conf = copy_and_update(
     original_parquet_file_reader_conf,
-    {'spark.sql.timestampNanosTypes.enabled': False} if is_spark_500_or_later() else {})
+    {'spark.sql.timestampNanosTypes.enabled': False} if is_spark_430_or_later() else {})
 
 @pytest.mark.skipif(is_before_spark_320(), reason='Spark 3.1.x supports reading timestamps in nanos')
 def test_parquet_read_nano_as_longs_false(std_input_path):

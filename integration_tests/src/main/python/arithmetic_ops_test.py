@@ -668,13 +668,13 @@ def test_hypot(data_gen):
         ))
 
 # Keep integral and decimal floor/ceil under the default ANSI setting. Double inputs are
-# split out because Spark 5 ANSI mode throws for generated NaN/Infinity/overflow cases
+# split out because Spark 4.3+ ANSI mode throws for generated NaN/Infinity/overflow cases
 # before this parity test can compare CPU and GPU results.
 _floor_ceil_integral_decimal_gens = [long_gen] + _arith_decimal_gens_no_neg_scale + [
     DecimalGen(30, 15)]
 
 def _floor_ceil_double_conf():
-    if is_spark_500_or_later():
+    if is_spark_430_or_later():
         return {'spark.sql.ansi.enabled': 'false'}
     return {}
 

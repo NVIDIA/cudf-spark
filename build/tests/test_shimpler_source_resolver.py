@@ -283,6 +283,7 @@ class SourceResolverTest(unittest.TestCase):
             '414': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
             '420': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
             '421': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
+            '430': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
         }
         for target, (artifact_ids, delta_modules) in expected.items():
             profile = profiles['release' + target]

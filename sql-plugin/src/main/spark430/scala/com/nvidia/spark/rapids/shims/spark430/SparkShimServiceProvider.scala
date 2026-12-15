@@ -15,23 +15,22 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["500"],"carryForward":"none"}
+{"spark":["430"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
+package com.nvidia.spark.rapids.shims.spark430
 
-package org.apache.spark.sql.rapids.shims
+import com.nvidia.spark.rapids.SparkShimVersion
 
-import org.apache.spark.sql.catalyst.trees.SQLQueryContext
-import org.apache.spark.sql.errors.DataTypeErrors
-import org.apache.spark.sql.types.{Decimal, DecimalType}
+object SparkShimServiceProvider {
+  val VERSION = SparkShimVersion(4, 3, 0)
+  val VERSIONNAMES = Seq(s"$VERSION")
+}
 
-object RapidsErrorUtils extends RapidsErrorUtils340PlusBase
-  with SequenceSizeExceededLimitErrorBuilder with ArrayInvalidArgumentErrorUtils {
+class SparkShimServiceProvider extends com.nvidia.spark.rapids.SparkShimServiceProvider {
 
-  override def cannotChangeDecimalPrecisionError(
-      value: Decimal,
-      toType: DecimalType,
-      context: SQLQueryContext = null): ArithmeticException = {
-    DataTypeErrors.cannotChangeDecimalPrecisionError(
-      value, toType.precision, toType.scale, context)
+  override def getShimVersion: SparkShimVersion = SparkShimServiceProvider.VERSION
+
+  override def matchesVersion(version: String): Boolean = {
+    SparkShimServiceProvider.VERSIONNAMES.contains(version)
   }
 }

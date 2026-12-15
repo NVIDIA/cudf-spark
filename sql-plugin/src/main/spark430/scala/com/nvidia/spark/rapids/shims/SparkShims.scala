@@ -15,6 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
+{"spark":["430"],"carryForward":"sameMinor"}
 {"spark":["500"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
@@ -33,7 +34,7 @@ object SparkShimImpl extends Spark420PlusShims {
     }
 
   override def canonicalizeArraySortComparator(expr: Expression): Expression = {
-    // Spark 5 stores mutable evaluator state in NamedLambdaVariable's case-class value field.
+    // Spark 4.3+ stores mutable evaluator state in NamedLambdaVariable's case-class value field.
     // Replace it with the stateless attribute before comparing comparator trees.
     expr.transformUp {
       case variable: NamedLambdaVariable => variable.toAttribute

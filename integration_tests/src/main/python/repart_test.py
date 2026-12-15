@@ -16,7 +16,7 @@ import pytest
 
 from asserts import assert_cpu_and_gpu_are_equal_collect_with_capture, assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_error, assert_gpu_fallback_collect, collect_plan_nodes, plan_metric
 from spark_session import (is_before_spark_320, is_databricks_version,
-                           is_spark_411_or_later, is_spark_500_or_later,
+                           is_spark_411_or_later, is_spark_430_or_later, is_spark_500_or_later,
                            with_cpu_session)
 from conftest import is_not_utc
 from data_gen import *
@@ -538,8 +538,8 @@ def test_hash_partition_zero_column_literal_key(num_parts, by_partition):
         gpu_plan_assertion = _assert_zero_column_exchange('GpuHashPartitioning'))
 
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
-                    reason="SPARK-58317 PartitioningCollection intersection is Spark 5.0+ only")
+@pytest.mark.skipif(not is_spark_430_or_later(),
+                    reason="SPARK-58317 PartitioningCollection intersection requires Spark 4.3+")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
 @ignore_order(local=True)
 def test_union_partitioning_collection_intersection(aqe_enabled):
@@ -573,8 +573,8 @@ def test_union_partitioning_collection_intersection(aqe_enabled):
         conf=conf)
 
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
-                    reason="SPARK-58317 PartitioningCollection pass-through is Spark 5.0+ only")
+@pytest.mark.skipif(not is_spark_430_or_later(),
+                    reason="SPARK-58317 PartitioningCollection pass-through requires Spark 4.3+")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
 @ignore_order(local=True)
 def test_union_partitioning_collection_multi_candidate(aqe_enabled):
@@ -624,8 +624,8 @@ def test_union_partitioning_collection_multi_candidate(aqe_enabled):
         gpu_plan_assertion=_assert_multi_candidate_collection)
 
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
-                    reason="SPARK-58819 attribute normalization is Spark 5.0+ only")
+@pytest.mark.skipif(not is_spark_430_or_later(),
+                    reason="SPARK-58819 attribute normalization requires Spark 4.3+")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
 @ignore_order(local=True)
 def test_union_attribute_normalization(aqe_enabled):

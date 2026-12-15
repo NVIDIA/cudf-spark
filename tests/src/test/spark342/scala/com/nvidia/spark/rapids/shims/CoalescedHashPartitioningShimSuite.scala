@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["342","420"],"carryForward":"sameMinor"}
+{"spark":["342","420","430"],"carryForward":"sameMinor"}
 {"spark":["351","352","353","354","355","356"],"carryForward":"none"}
 {"spark":["357","400db173","410db183"],"carryForward":"none"}
 {"spark":["358","400"],"carryForward":"all"}

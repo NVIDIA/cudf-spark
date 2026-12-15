@@ -22,7 +22,7 @@ from dateutil import tz
 from marks import allow_non_gpu, approximate_float, disable_ansi_mode, ignore_order, incompat, tz_sensitive_test
 from pyspark.sql.types import *
 from spark_session import with_cpu_session, is_before_spark_340, is_before_spark_350, is_before_spark_400, \
-    is_spark_420_or_later, is_spark_500_or_later
+    is_spark_420_or_later, is_spark_430_or_later
 import pyspark.sql.functions as f
 from timezones import all_timezones, fixed_offset_timezones, fixed_offset_timezones_iana, variable_offset_timezones, variable_offset_timezones_iana
 
@@ -31,7 +31,7 @@ non_utc_tz_allow = ['TruncTimestamp', 'MonthsBetween'] if not is_utc() else []
 # Others work in all supported time zones
 
 def timestamp_overflow_error_message(expected):
-    if is_spark_500_or_later():
+    if is_spark_430_or_later():
         return re.compile('overflow', re.IGNORECASE)
     return expected
 
