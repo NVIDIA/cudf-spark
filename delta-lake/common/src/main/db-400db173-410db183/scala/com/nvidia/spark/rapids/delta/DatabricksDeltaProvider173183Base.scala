@@ -55,6 +55,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Not
 }
 import org.apache.spark.sql.catalyst.plans.logical.TableSpec
+import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.execution.{
   ColumnarToRowExec,
@@ -75,6 +76,7 @@ import org.apache.spark.sql.execution.datasources.v2.rapids.{
   GpuAtomicDeltaWriteContext,
   GpuAtomicReplaceTableAsSelectExec
 }
+import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuFileSourceScanExec, GpuNot}
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims
 import org.apache.spark.sql.sources.InsertableRelation
@@ -271,6 +273,22 @@ abstract class DatabricksDeltaProvider173183Base extends DatabricksDeltaProvider
   override protected def toGpuWrite(
      writeConfig: DeltaWriteV1Config,
      rapidsConf: RapidsConf): V1Write = new GpuDeltaV1Write {
+    // Report the replaced DBR write's metrics so the V1 fallback exec returns the same
+    // (num_affected_rows, num_inserted_rows) row.
+    @volatile private var commitSqlMetrics: Map[String, SQLMetric] = Map.empty
+
+    override def supportedCustomMetrics(): Array[CustomMetric] =
+      writeConfig.cpuWrite.supportedCustomMetrics()
+
+    override def reportDriverMetrics(): Array[CustomTaskMetric] =
+      commitSqlMetrics.map { case (metricName, metric) =>
+        val metricValue = metric.value
+        new CustomTaskMetric {
+          override def name(): String = metricName
+          override def value(): Long = metricValue
+        }
+      }.toArray
+
     override def toInsertableRelation(): InsertableRelation = {
       new InsertableRelation {
         override def insert(data: DataFrame, overwrite: Boolean): Unit = {
@@ -287,7 +305,11 @@ abstract class DatabricksDeltaProvider173183Base extends DatabricksDeltaProvider
             DeltaLogShim.getMetadata(deltaLog).configuration,
             data)
           val gpuWrite = GpuWriteIntoDelta(new GpuDeltaLog(deltaLog, rapidsConf), cpuWrite)
-          gpuWrite.run(session)
+          try {
+            gpuWrite.run(session)
+          } finally {
+            commitSqlMetrics = gpuWrite.getCommitSqlMetrics
+          }
 
           // Match InsertInto behavior by refreshing cached plans that refer to this relation,
           // including the relation itself when it is cached.
