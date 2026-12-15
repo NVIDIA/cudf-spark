@@ -278,7 +278,7 @@ abstract class DatabricksDeltaProvider173183Base extends DatabricksDeltaProvider
     @volatile private var commitSqlMetrics: Map[String, SQLMetric] = Map.empty
 
     override def supportedCustomMetrics(): Array[CustomMetric] =
-      writeConfig.cpuWrite.supportedCustomMetrics()
+      writeConfig.cpuWriteMetrics.toArray
 
     override def reportDriverMetrics(): Array[CustomTaskMetric] =
       commitSqlMetrics.map { case (metricName, metric) =>

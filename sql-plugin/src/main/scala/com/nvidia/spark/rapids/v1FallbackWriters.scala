@@ -78,7 +78,7 @@ trait GpuV1FallbackWriters extends LeafV2CommandExec with SupportsV1Write with G
   override lazy val additionalMetrics: Map[String, GpuMetric] = GpuMetric.wrap(writeMetrics)
 
   override def run(): Seq[InternalRow] = {
-    GpuV1FallbackWritersShims.runWrite(sparkContext, write, writeMetrics) {
+    GpuV1FallbackWritersShims.runWrite(sparkContext, write, writeMetrics, output) {
       writeWithV1(write.toInsertableRelation)
       refreshCache()
     }

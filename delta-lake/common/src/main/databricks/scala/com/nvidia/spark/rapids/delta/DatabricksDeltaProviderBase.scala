@@ -32,6 +32,7 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.catalog.{StagingTableCatalog, SupportsWrite}
+import org.apache.spark.sql.connector.metric.CustomMetric
 import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.command.RunnableCommand
@@ -182,7 +183,8 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
       deltaLog: DeltaLog,
       forceOverwrite: Boolean,
       options: mutable.HashMap[String, String],
-      cpuWrite: V1Write)
+      // Only the CPU write's metric declarations, so the GPU write does not retain its builder.
+      cpuWriteMetrics: Seq[CustomMetric])
 
   private def extractWriteV1Config(
       meta: RapidsMeta[_, _, _],
@@ -215,7 +217,8 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
           f.get(outerObj).asInstanceOf[mutable.HashMap[String, String]]
         }
         if (forceOverwrite.isDefined && options.isDefined) {
-          Some(DeltaWriteV1Config(deltaLog, forceOverwrite.get, options.get, write))
+          Some(DeltaWriteV1Config(deltaLog, forceOverwrite.get, options.get,
+            write.supportedCustomMetrics().toSeq))
         } else {
           meta.willNotWorkOnGpu(s"write class has unsupported outer class $outerClass")
           None

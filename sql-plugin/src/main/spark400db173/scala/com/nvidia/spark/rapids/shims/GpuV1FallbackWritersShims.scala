@@ -22,13 +22,14 @@ package com.nvidia.spark.rapids.shims
 
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
 /**
- * Databricks V1 fallback writes publish the V1Write custom metrics and, when the write reports
- * both output and copied rows, return the inserted row count as
+ * Databricks V1 fallback writes publish the V1Write custom metrics and, when the exec has output
+ * columns and the write reports both output and copied rows, return the inserted row count as
  * (num_affected_rows, num_inserted_rows).
  */
 object GpuV1FallbackWritersShims {
@@ -43,18 +44,21 @@ object GpuV1FallbackWritersShims {
   def runWrite(
       sc: SparkContext,
       write: V1Write,
-      writeMetrics: Map[String, SQLMetric])(doWrite: => Unit): Seq[InternalRow] = {
+      writeMetrics: Map[String, SQLMetric],
+      output: Seq[Attribute])(doWrite: => Unit): Seq[InternalRow] = {
     try {
       doWrite
     } finally {
       write.reportDriverMetrics().foreach { taskMetric =>
         writeMetrics.get(taskMetric.name()).foreach(_.set(taskMetric.value()))
       }
-      val executionId = sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
-      SQLMetrics.postDriverMetricUpdates(sc, executionId, writeMetrics.values.toSeq)
+      if (writeMetrics.nonEmpty) {
+        val executionId = sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
+        SQLMetrics.postDriverMetricUpdates(sc, executionId, writeMetrics.values.toSeq)
+      }
     }
     (writeMetrics.get(NUM_OUTPUT_ROWS), writeMetrics.get(NUM_COPIED_ROWS)) match {
-      case (Some(outputRows), Some(copiedRows)) =>
+      case (Some(outputRows), Some(copiedRows)) if output.nonEmpty =>
         val insertedRows = outputRows.value - copiedRows.value
         Seq(InternalRow(insertedRows, insertedRows))
       case _ =>

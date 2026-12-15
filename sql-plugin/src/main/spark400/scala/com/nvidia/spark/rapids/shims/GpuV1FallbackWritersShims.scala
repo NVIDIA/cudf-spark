@@ -22,6 +22,7 @@ package com.nvidia.spark.rapids.shims
 
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
@@ -40,15 +41,18 @@ object GpuV1FallbackWritersShims {
   def runWrite(
       sc: SparkContext,
       write: V1Write,
-      writeMetrics: Map[String, SQLMetric])(doWrite: => Unit): Seq[InternalRow] = {
+      writeMetrics: Map[String, SQLMetric],
+      output: Seq[Attribute])(doWrite: => Unit): Seq[InternalRow] = {
     try {
       doWrite
     } finally {
       write.reportDriverMetrics().foreach { taskMetric =>
         writeMetrics.get(taskMetric.name()).foreach(_.set(taskMetric.value()))
       }
-      val executionId = sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
-      SQLMetrics.postDriverMetricUpdates(sc, executionId, writeMetrics.values.toSeq)
+      if (writeMetrics.nonEmpty) {
+        val executionId = sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
+        SQLMetrics.postDriverMetricUpdates(sc, executionId, writeMetrics.values.toSeq)
+      }
     }
     Nil
   }

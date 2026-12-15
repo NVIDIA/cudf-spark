@@ -22,6 +22,7 @@ package com.nvidia.spark.rapids.shims
 
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.execution.metric.SQLMetric
 
@@ -32,7 +33,8 @@ object GpuV1FallbackWritersShims {
   def runWrite(
       sc: SparkContext,
       write: V1Write,
-      writeMetrics: Map[String, SQLMetric])(doWrite: => Unit): Seq[InternalRow] = {
+      writeMetrics: Map[String, SQLMetric],
+      output: Seq[Attribute])(doWrite: => Unit): Seq[InternalRow] = {
     doWrite
     Nil
   }

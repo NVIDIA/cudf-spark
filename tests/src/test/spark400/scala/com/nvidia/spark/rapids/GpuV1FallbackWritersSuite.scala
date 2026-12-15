@@ -20,8 +20,11 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids
 
+import java.util.concurrent.ConcurrentLinkedQueue
+
 import org.scalatestplus.mockito.MockitoSugar
 
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
@@ -29,6 +32,9 @@ import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.connector.catalog.SupportsWrite
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomSumMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.write.V1Write
+import org.apache.spark.sql.execution.SQLExecution
+import org.apache.spark.sql.execution.ui.SparkListenerDriverAccumUpdates
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.sources.InsertableRelation
 import org.apache.spark.sql.types.LongType
 
@@ -38,18 +44,48 @@ import org.apache.spark.sql.types.LongType
  */
 class GpuV1FallbackWritersSuite extends SparkQueryCompareTestSuite with MockitoSugar {
   test("V1 fallback writes publish the V1Write custom metrics and return no rows") {
-    withGpuSparkSession { _ =>
+    withGpuSparkSession { spark =>
+      val sc = spark.sparkContext
       val plan = LocalRelation(
         Seq(AttributeReference("id", LongType)()), (0L until 3L).map(InternalRow(_)))
-      Seq[V1Write => GpuV1FallbackWriters](
-        GpuAppendDataExecV1(mock[SupportsWrite], plan, () => (), _),
-        GpuOverwriteByExpressionExecV1(mock[SupportsWrite], plan, () => (), _)
-      ).foreach { newExec =>
-        val exec = newExec(new RowCountingV1Write)
-        assert(exec.executeCollect().isEmpty)
-        assert(exec.metrics(WrittenRowsMetric.NAME).value == 3)
+      // SQLMetrics.postDriverMetricUpdates posts only within a SQL execution.
+      val executionId = 987654321L
+      val listener = new DriverAccumUpdatesListener
+      sc.addSparkListener(listener)
+      try {
+        Seq[V1Write => GpuV1FallbackWriters](
+          GpuAppendDataExecV1(mock[SupportsWrite], plan, () => (), _),
+          GpuOverwriteByExpressionExecV1(mock[SupportsWrite], plan, () => (), _)
+        ).foreach { newExec =>
+          val exec = newExec(new RowCountingV1Write)
+          sc.setLocalProperty(SQLExecution.EXECUTION_ID_KEY, executionId.toString)
+          val rows = try {
+            exec.executeCollect()
+          } finally {
+            sc.setLocalProperty(SQLExecution.EXECUTION_ID_KEY, null)
+          }
+          assert(rows.isEmpty)
+          val metric = exec.metrics(WrittenRowsMetric.NAME)
+          assert(metric.value == 3)
+          TrampolineUtil.waitForListenerEvents(sc, 10000)
+          assert(listener.updates.contains((executionId, metric.id, 3L)))
+        }
+      } finally {
+        sc.removeSparkListener(listener)
       }
     }
+  }
+}
+
+/** Records the driver-side SQL metric updates posted to the listener bus. */
+class DriverAccumUpdatesListener extends SparkListener {
+  /** (execution id, accumulator id, value) */
+  val updates = new ConcurrentLinkedQueue[(Long, Long, Long)]()
+
+  override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+    case SparkListenerDriverAccumUpdates(executionId, accumUpdates) =>
+      accumUpdates.foreach { case (id, value) => updates.add((executionId, id, value)) }
+    case _ =>
   }
 }
 
