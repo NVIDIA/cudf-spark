@@ -26,7 +26,8 @@
 500	src/main/java/org/apache/spark/shuffle/RapidsBlockingShuffleManagerBase.java	sql-plugin/src/main/spark430/java/org/apache/spark/shuffle/RapidsBlockingShuffleManagerBase.java
 400db173,410db183	src/main/scala/com/nvidia/spark/rapids/DatabricksShimServiceProvider.scala	sql-plugin/src/main/spark400db173/scala/com/nvidia/spark/rapids/DatabricksShimServiceProvider.scala
 359,413,410db183,500	src/main/scala/com/nvidia/spark/rapids/GpuDeltaWrite.scala	sql-plugin/src/main/spark350/scala/com/nvidia/spark/rapids/GpuDeltaWrite.scala
-359,413,500	src/main/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala
+359,413	src/main/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala
+500	src/main/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala	sql-plugin/src/main/spark430/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala
 359,413,410db183,500	src/main/scala/com/nvidia/spark/rapids/GpuMergeRowsExecMeta.scala	sql-plugin/src/main/spark350/scala/com/nvidia/spark/rapids/GpuMergeRowsExecMeta.scala
 413,400db173,410db183,500	src/main/scala/com/nvidia/spark/rapids/GpuVariantGet.scala	sql-plugin/src/main/spark400/scala/com/nvidia/spark/rapids/GpuVariantGet.scala
 359	src/main/scala/com/nvidia/spark/rapids/RapidsShuffleManager.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/RapidsShuffleManager.scala

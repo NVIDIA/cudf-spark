@@ -44,9 +44,11 @@ trait GpuArrowPythonOutput extends GpuArrowOutput { _: GpuBasePythonRunner[_] =>
       worker: PythonWorker,
       pid: Option[PythonWorkerHandle],
       releasedOrClosed: AtomicBoolean,
-      context: TaskContext): Iterator[ColumnarBatch] = {
+      context: TaskContext,
+      readerInput: Option[ReaderInputStream]): ReaderIterator = {
 
-    new ReaderIterator(stream, writer, startTime, env, worker, pid, releasedOrClosed, context) {
+    new ReaderIterator(
+      stream, writer, startTime, env, worker, pid, releasedOrClosed, context, readerInput) {
       val gpuArrowReader = newGpuArrowReader
 
       protected override def read(): ColumnarBatch = {

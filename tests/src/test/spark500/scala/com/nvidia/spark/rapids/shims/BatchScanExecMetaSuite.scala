@@ -123,7 +123,8 @@ class BatchScanExecMetaSuite extends SparkQueryCompareTestSuite with MockitoSuga
     val aggregate = LocalTableScanExec(Seq(bloom), Nil, None)
     val perPartitionBloomFilter = PerPartitionBloomFilter(
       BloomFilterMightContain(bloom, Literal(1L)),
-      PerPartitionSizing(100L, Some(1000L), 1L))
+      PerPartitionSizing(numItems = 100L, numBits = Some(1000L), fpp = None,
+        minPartitionKeys = 1L))
     // Spark requires the per-partition filter and its aggregate child to be defined together.
     val cpuScan = BatchScanExec(
       output = Seq(id, data),
@@ -147,7 +148,8 @@ class BatchScanExecMetaSuite extends SparkQueryCompareTestSuite with MockitoSuga
     val aggregate = ProjectExec(Seq(bloom), LocalTableScanExec(Seq(bloom), Nil, None))
     val perPartitionBloomFilter = PerPartitionBloomFilter(
       BloomFilterMightContain(bloom, Literal(1L)),
-      PerPartitionSizing(100L, Some(1000L), 1L))
+      PerPartitionSizing(numItems = 100L, numBits = Some(1000L), fpp = None,
+        minPartitionKeys = 1L))
     val cpuScan = BatchScanExec(
       output = Seq(id, data),
       scan = mock[Scan],

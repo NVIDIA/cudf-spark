@@ -20,12 +20,84 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
+import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, GetJsonObject, JsonToStructs,
-  NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate}
+import org.apache.spark.sql.catalyst.expressions.{Ceil, Expression, Floor, GetJsonObject, JsonToStructs,
+  NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate, SubstringIndex}
+import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.{GpuAnsiCeil, GpuAnsiFloor, SubstringIndexMeta}
+import org.apache.spark.sql.types.DoubleType
+import org.apache.spark.unsafe.types.UTF8String
 
 object SparkShimImpl extends Spark420PlusShims {
+  override def getExprs: Map[Class[_ <: Expression], ExprRule[_ <: Expression]] = {
+    val checks = ExprChecks.unaryProjectInputMatchesOutput(
+      TypeSig.DOUBLE + TypeSig.LONG + TypeSig.DECIMAL_128,
+      TypeSig.DOUBLE + TypeSig.LONG + TypeSig.DECIMAL_128)
+    val rounding: Map[Class[_ <: Expression], ExprRule[_ <: Expression]] = Seq(
+      GpuOverrides.expr[Floor]("Floor of a number", checks,
+        (floor, conf, p, r) => new FloorRuleMeta(floor, conf, p, r) {
+          override def convertToGpu(child: Expression): GpuExpression =
+            if (floor.failOnError && floor.child.dataType == DoubleType) {
+              GpuAnsiFloor(child)
+            } else {
+              super.convertToGpu(child)
+            }
+        }),
+      GpuOverrides.expr[Ceil]("Ceiling of a number", checks,
+        (ceil, conf, p, r) => new CeilRuleMeta(ceil, conf, p, r) {
+          override def convertToGpu(child: Expression): GpuExpression =
+            if (ceil.failOnError && ceil.child.dataType == DoubleType) {
+              GpuAnsiCeil(child)
+            } else {
+              super.convertToGpu(child)
+            }
+        })
+    ).map(rule => (rule.getClassFor.asSubclass(classOf[Expression]), rule)).toMap
+    val substringIndex = GpuOverrides.expr[SubstringIndex](
+      "substring_index operator",
+      ExprChecks.projectOnly(TypeSig.STRING, TypeSig.STRING,
+        Seq(ParamCheck("str", TypeSig.STRING, TypeSig.STRING),
+          ParamCheck("delim", TypeSig.lit(TypeEnum.STRING), TypeSig.STRING),
+          ParamCheck("count", TypeSig.lit(TypeEnum.INT), TypeSig.INT))),
+      (substring, conf, parent, rule) => new SubstringIndexMeta(substring, conf, parent, rule) {
+        override def convertToGpu(
+            column: Expression,
+            delimiter: Expression,
+            count: Expression): GpuExpression = (count, delimiter) match {
+          // SPARK-58443: Spark cannot contain 2^31 delimiters in one UTF8String. Do not
+          // pass this count to the native implementation, which overflows when negating it.
+          case (GpuLiteral(Int.MinValue, _), GpuLiteral(value: UTF8String, _))
+              if value.numBytes() > 0 => column.asInstanceOf[GpuExpression]
+          case _ => super.convertToGpu(column, delimiter, count)
+        }
+      })
+    (super.getExprs ++ rounding).updated(classOf[SubstringIndex], substringIndex)
+  }
+
+  override def getExecs: Map[Class[_ <: SparkPlan], ExecRule[_ <: SparkPlan]] = {
+    val fileScan = GpuOverrides.exec[FileSourceScanExec](
+      "Reading data from files, often from Hive tables",
+      ExecChecks(
+        (TypeSig.commonCudfTypes + TypeSig.NULL + TypeSig.STRUCT + TypeSig.MAP +
+          TypeSig.ARRAY + TypeSig.DECIMAL_128 + TypeSig.BINARY +
+          GpuTypeShims.additionalCommonOperatorSupportedTypes).nested(),
+        TypeSig.all),
+      (scan, conf, parent, rule) => new FileSourceScanExecMeta(scan, conf, parent, rule) {
+        override def tagPlanForGpu(): Unit = {
+          super.tagPlanForGpu()
+          // Archive entry iteration belongs to Spark's V1 readers, not the GPU file readers.
+          if (SQLConf.get.getConfString(
+              "spark.sql.files.archive.reader.enabled", "false").toBoolean) {
+            willNotWorkOnGpu("Archive file reads are not supported on the GPU")
+          }
+        }
+      })
+    super.getExecs.updated(classOf[FileSourceScanExec], fileScan)
+  }
+
   override protected def isBridgeCloneSafeStatefulExpression(expr: Expression): Boolean =
     expr match {
       case _: GetJsonObject | _: JsonToStructs | _: RegExpExtract | _: RegExpExtractAll |

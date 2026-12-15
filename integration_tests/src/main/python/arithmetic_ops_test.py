@@ -1745,3 +1745,46 @@ def test_try_multiply_fallback_to_cpu(data_gen):
     assert_gpu_fallback_collect(
         lambda spark: binary_op_df(spark, data_gen).selectExpr(
             "try_multiply(a, b) as result"), "Multiply")
+
+
+@pytest.mark.skipif(not is_spark_430_or_later(), reason="ANSI floor/ceil overflow checks require Spark 4.3+")
+@pytest.mark.parametrize('func', ['floor', 'ceil'])
+def test_floor_ceil_ansi_double_valid(func):
+    data = [(None,), (float('nan'),), (0.25,), (-0.25,),
+            (float(-(2 ** 63)),), (float(2 ** 63 - 1024),)]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, 'a double').selectExpr(f'{func}(a)'),
+        conf={'spark.sql.ansi.enabled': 'true'})
+
+
+@pytest.mark.skipif(not is_spark_430_or_later(), reason="ANSI floor/ceil overflow checks require Spark 4.3+")
+@pytest.mark.parametrize('func', ['floor', 'ceil'])
+# The double immediately below -2^63 is 2048 smaller. Keep import compatible with Python 3.8.
+@pytest.mark.parametrize('overflow', [math.inf, -math.inf, float(2 ** 63),
+                                    float(-(2 ** 63) - 2048)])
+def test_floor_ceil_ansi_double_overflow(func, overflow):
+    # Include NaN with overflow so it cannot mask the bound check's min/max reductions.
+    data = [(float('nan'),), (1.25,), (overflow,), (None,)]
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame(data, 'a double').selectExpr(f'{func}(a)').collect(),
+        conf={'spark.sql.ansi.enabled': 'true'},
+        error_message='ARITHMETIC_OVERFLOW')
+
+
+@pytest.mark.skipif(not is_spark_430_or_later(), reason="Per-expression floor/ceil ANSI mode requires Spark 4.3+")
+@pytest.mark.parametrize('func', ['floor', 'ceil'])
+@pytest.mark.parametrize('built_with_ansi', [False, True])
+def test_floor_ceil_preserves_analyzed_ansi_mode(func, built_with_ansi):
+    def query(spark):
+        spark.conf.set('spark.sql.ansi.enabled', built_with_ansi)
+        df = spark.createDataFrame([(math.inf,), (-math.inf,), (None,)], 'a double') \
+            .selectExpr(f'{func}(a)')
+        df._jdf.queryExecution().analyzed()
+        spark.conf.set('spark.sql.ansi.enabled', not built_with_ansi)
+        return df
+
+    if built_with_ansi:
+        assert_gpu_and_cpu_error(lambda spark: query(spark).collect(), conf={},
+                                error_message='ARITHMETIC_OVERFLOW')
+    else:
+        assert_gpu_and_cpu_are_equal_collect(query)

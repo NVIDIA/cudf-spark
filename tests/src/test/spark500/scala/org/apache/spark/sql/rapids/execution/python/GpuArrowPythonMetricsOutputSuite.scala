@@ -70,7 +70,8 @@ class GpuArrowPythonMetricsOutputSuite extends AnyFunSuite {
         null,
         None,
         new AtomicBoolean(true),
-        context)
+        context,
+        None)
     }
   }
 
@@ -96,6 +97,11 @@ class GpuArrowPythonMetricsOutputSuite extends AnyFunSuite {
     val output = new ByteArrayOutputStream()
     val dataOut = new DataOutputStream(output)
 
+    // Worker initialization precedes output and metrics in Spark 5's current protocol.
+    val initResponse = "{}".getBytes(StandardCharsets.UTF_8)
+    dataOut.writeInt(SpecialLengths.START_OF_INIT_RESPONSE)
+    dataOut.writeInt(initResponse.length)
+    dataOut.write(initResponse)
     dataOut.writeInt(SpecialLengths.METRICS_DATA)
     dataOut.writeInt(metricsBytes.length)
     dataOut.write(metricsBytes)
