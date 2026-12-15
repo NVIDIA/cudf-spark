@@ -2634,3 +2634,23 @@ def test_parquet_unknown_type_annotation_map_physical(spark_tmp_path, reader_con
         return df
 
     assert_gpu_and_cpu_are_equal_collect(read_and_check_schema, conf=conf)
+
+
+@pytest.mark.skipif(not is_spark_430_or_later(), reason="Empty-file schema inference requires Spark 4.3+")
+@pytest.mark.parametrize('v1_enabled_list', ['', 'parquet'])
+def test_parquet_schema_inference_with_zero_length_file(spark_tmp_path, v1_enabled_list):
+    data_path = spark_tmp_path + '/zero_length_schema'
+
+    def setup(spark):
+        spark.range(3).coalesce(1).write.parquet(data_path)
+        jvm = spark._jvm
+        empty_path = jvm.org.apache.hadoop.fs.Path(data_path + '/empty.parquet')
+        fs = empty_path.getFileSystem(spark.sparkContext._jsc.hadoopConfiguration())
+        fs.create(empty_path).close()
+        assert spark.read.parquet(data_path).count() == 3
+
+    with_cpu_session(setup)
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.read.parquet(data_path),
+        exist_classes='GpuFileSourceScanExec' if v1_enabled_list else 'GpuBatchScanExec',
+        conf={'spark.sql.sources.useV1SourceList': v1_enabled_list})

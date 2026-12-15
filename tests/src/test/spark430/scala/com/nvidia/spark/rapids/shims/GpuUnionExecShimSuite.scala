@@ -23,7 +23,7 @@ import org.mockito.Mockito.{doReturn, spy}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
+import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, AttributeReference, Literal}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, KeyedPartitioning,
   Partitioning, PartitioningCollection, SinglePartition, UnknownPartitioning}
 import org.apache.spark.sql.execution.{LocalTableScanExec, SparkPlan, UnionExec}
@@ -52,7 +52,7 @@ class GpuUnionExecShimSuite extends AnyFunSuite {
   }
 
   test("Spark 4.3 union intersects partitioning collections and remaps output attributes") {
-    check(PartitioningCollection(Seq(HashPartitioning(Seq(a), 2),
+    check(PartitioningCollection(Seq(HashPartitioning(Seq(Add(a, Literal(1))), 4),
       HashPartitioning(Seq(a), 4))), HashPartitioning(Seq(b), 4))
     check(PartitioningCollection(Seq(SinglePartition)), SinglePartition)
   }

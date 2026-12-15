@@ -1283,3 +1283,16 @@ def test_date_trunc_long_min_value_overflow_column_format():
             "from values ('YEAR'), ('MILLISECOND') as t(fmt)".format(
                 _LONG_MIN_TIMESTAMP_MICROS)).collect()
     assert_gpu_and_cpu_error(run, conf={}, error_message='ArithmeticException')
+
+
+@pytest.mark.skipif(not is_spark_430_or_later(), reason="Nanosecond timestamp types require Spark 4.3+")
+@pytest.mark.parametrize('timestamp_type', ['TIMESTAMP_LTZ(9)', 'TIMESTAMP_NTZ(9)'])
+@allow_non_gpu('ProjectExec')
+def test_nanosecond_timestamp_fallback(timestamp_type):
+    # The nanos value stays inside the CPU expression; only its string result crosses to Python.
+    # This also verifies that unsupported nanos values never reach CudfUnsafeRow's fast path.
+    assert_gpu_fallback_collect(
+        lambda spark: spark.range(3).selectExpr(
+            f"CAST(CAST(timestamp_nanos(id * 1000 + 1) AS {timestamp_type}) AS STRING)"),
+        cpu_fallback_class_name='ProjectExec',
+        conf={'spark.sql.timestampNanosTypes.enabled': 'true'})
