@@ -34,15 +34,6 @@ suitable environment using the tools and permissions chosen by the developer.
   validation. Obtain explicit maintainer approval before publishing those changes (including
   drafts or follow-up pushes) or requesting targeted CI validation. This exception does not
   waive known product-test failures. Identify where validation ran, including when it ran in CI.
-- **Update GPU CI impact and workflow configs in the same PR:** When adding or refactoring
-  test roots/layouts, Scala suite base classes or mixins, pytest markers or special phases,
-  or module/shim routing, include the matching updates to
-  [`.github/workflows/gpu-ci/impact-rules.json`](.github/workflows/gpu-ci/impact-rules.json),
-  [`.github/workflows/databricks-ci/paths.json`](.github/workflows/databricks-ci/paths.json),
-  [`.github/gpu-ci-suites.json`](.github/gpu-ci-suites.json), and their selector tests/guides
-  in the same PR. GPU CI selectors read these configuration files from the PR's verified
-  `merge` commit, so rule updates take effect immediately and can be validated in that same PR
-  via `python3 -m unittest discover -s .github/workflows/databricks-ci` and the PR's GPU CI run.
 
 See the [unit-test guide](tests/README.md) and
 [integration-test guide](integration_tests/README.md) for commands and environment setup.
