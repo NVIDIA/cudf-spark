@@ -1331,7 +1331,7 @@ abstract class MultiFileCoalescingPartitionReaderBase(
 
   /**
    * Hook called when one or more files in the current chunk were skipped during
-   * [[readPartFiles]] (e.g., due to ignoreMissingFiles or ignoreCorruptFiles) so
+   * `readPartFiles` (e.g., due to ignoreMissingFiles or ignoreCorruptFiles) so
    * subclasses can refresh per-file metadata derived from [[CurrentChunkMeta.currentChunk]]
    * before [[prepareForDecode]] runs.
    * Default implementation returns the meta unchanged.
