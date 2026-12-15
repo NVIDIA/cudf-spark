@@ -642,6 +642,15 @@ def test_delta_db173_native_managed_ctas_rtas(
         }
         location = spark.sql(f"DESCRIBE DETAIL {table}").select("location").first()[0]
         logs = read_delta_logs(spark, location + "/_delta_log/*.json")
+        # An overwriteSchema commit assigns new physical column names, so the final schema does
+        # not map the names used by earlier versions. Extend the mapping from each commit's own
+        # metaData, which also covers versions written before the schema changed.
+        for _, actions in sorted(logs.items()):
+            for action in actions:
+                if "metaData" in action:
+                    for field in json.loads(action["metaData"]["schemaString"])["fields"]:
+                        physical_to_logical[field.get("metadata", {}).get(
+                            "delta.columnMapping.physicalName", field["name"])] = field["name"]
         ignored_tags = {
             "INSERTION_TIME", "MAX_INSERTION_TIME", "MIN_INSERTION_TIME", "ZCUBE_ID",
             "compactedInto", "optimizeCommandId"
@@ -990,7 +999,10 @@ def _run_delta_db173_native_sql_ctas_rtas(
         if empty_input:
             assert_equal(cpu_state[0], [])
             assert_equal(cpu_state[2], [])
-        assert_delta_history_equal(conf, cpu_table, gpu_table)
+        # An empty GPU write may emit a valid zero-row Parquet file while DBR's CPU writer emits
+        # no data file, so the file count is only comparable when the input contains rows.
+        assert_delta_history_equal(conf, cpu_table, gpu_table,
+                                   ignore_metrics=("numFiles",) if empty_input else ())
 
     def check_delta_logs(spark):
         def location(table):
@@ -2768,6 +2780,125 @@ def test_delta_target_alias_fallback(spark_tmp_path):
         overwrite, read_delta_path, data_path, delta_write_fallback_check, conf=_delta_confs)
 
 
+@allow_non_gpu(*delta_meta_allow)
+# Databricks keeps the partitioned data write on the CPU. As in
+# test_delta_replace_where_save_as_table_preserves_unmatched_rows, only the GPU atomic replace is
+# required there.
+@allow_non_gpu_conditional(is_databricks_runtime(), 'DataWritingCommandExec', 'WriteFilesExec')
+@delta_lake
+@ignore_order
+@delta_rtas_truncate_skip
+@pytest.mark.parametrize("mode", ["dynamic", "static"])
+@pytest.mark.parametrize("by_path", [True, False], ids=["path", "table_name"])
+@pytest.mark.parametrize("create_with_sql", [True, False], ids=["sql_create", "df_create"])
+def test_delta_save_as_table_partition_overwrite_mode_option(
+        spark_tmp_path, spark_tmp_table_factory, by_path, create_with_sql, mode):
+    # The writer option decides what a V1 saveAsTable overwrite replaces: only the partitions in the
+    # new data ("dynamic") or the whole table ("static"). The session conf is set to the opposite
+    # value, so ignoring the option in either mode changes the result.
+    # Without the #16647 override (#16868) the GPU replaces the whole table in dynamic mode, so the
+    # CPU/GPU comparison fails first. The row-set assertion catches a different case: CPU and GPU
+    # both wrong in the same way. The command is GpuAtomicReplaceTableAsSelectExec with or without
+    # the override, so that check only confirms the GPU route.
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    table_names = {"CPU": spark_tmp_table_factory.get(), "GPU": spark_tmp_table_factory.get()}
+
+    def setup_tables(spark):
+        source = spark.createDataFrame([(1, 1), (2, 2), (3, 3), (4, None)], "id LONG, p INT")
+        for name, table in table_names.items():
+            ident = "delta.`{}/{}`".format(data_path, name) if by_path else table
+            if create_with_sql:
+                spark.sql("CREATE TABLE {} (id LONG, p INT) USING delta PARTITIONED BY (p)"
+                          .format(ident))
+                source.write.format("delta").mode("append").saveAsTable(ident)
+            else:
+                source.write.format("delta").partitionBy("p").saveAsTable(ident)
+
+    def table_ident(path):
+        return "delta.`{}`".format(path) if by_path else table_names[path.rsplit("/", 1)[1]]
+
+    def overwrite(spark, path):
+        replacement = spark.createDataFrame([(10, 1), (11, 4), (12, None)], "id LONG, p INT")
+        (replacement.write.format("delta").mode("overwrite").partitionBy("p")
+         .option("partitionOverwriteMode", mode).saveAsTable(table_ident(path)))
+
+    def read_table(spark, path):
+        return spark.read.table(table_ident(path))
+
+    write_confs = copy_and_update(
+        _delta_confs,
+        {"spark.sql.sources.partitionOverwriteMode": "static" if mode == "dynamic" else "dynamic"})
+    with_cpu_session(setup_tables, conf=_delta_confs)
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        overwrite, read_table, data_path, conf=write_confs,
+        expected_command="GpuAtomicReplaceTableAsSelectExec",
+        required_gpu_classes=[] if is_databricks_runtime() else None)
+    # CPU/GPU parity is asserted above; also pin the rows. Dynamic keeps the untouched partitions
+    # 2 and 3, static replaces the whole table.
+    replaced = {(10, 1), (11, 4), (12, None)}
+    expected = replaced | {(2, 2), (3, 3)} if mode == "dynamic" else replaced
+    rows = with_cpu_session(
+        lambda spark: {tuple(r) for r in read_table(spark, data_path + "/GPU").collect()},
+        conf=_delta_confs)
+    assert rows == expected
+
+
+@allow_non_gpu(*delta_meta_allow)
+# Databricks keeps the partitioned data write on the CPU. As in
+# test_delta_replace_where_save_as_table_preserves_unmatched_rows, only the GPU atomic replace is
+# required there.
+@allow_non_gpu_conditional(is_databricks_runtime(), 'DataWritingCommandExec', 'WriteFilesExec')
+@delta_lake
+@ignore_order
+@delta_rtas_truncate_skip
+@pytest.mark.parametrize("replace_kind", [
+    "write_to_create_or_replace", "write_to_replace", "replace_table_as_select",
+    "create_or_replace_table_as_select"])
+def test_delta_table_replace_ignores_dynamic_partition_overwrite(
+        spark_tmp_path, spark_tmp_table_factory, replace_kind):
+    # On Delta 4.3 a table replace must replace the whole table even when the session conf is
+    # DYNAMIC; only an overwrite of the data may be dynamic (#16868).
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    table_names = {"CPU": spark_tmp_table_factory.get(), "GPU": spark_tmp_table_factory.get()}
+    confs = copy_and_update(_delta_confs, {"spark.sql.sources.partitionOverwriteMode": "DYNAMIC"})
+
+    def setup_tables(spark):
+        source = spark.createDataFrame([(1, 1), (2, 2), (3, 3), (4, None)], "id LONG, p INT")
+        for table in table_names.values():
+            spark.sql("CREATE TABLE {} (id LONG, p INT) USING delta PARTITIONED BY (p)".format(table))
+            source.write.format("delta").mode("append").saveAsTable(table)
+
+    def replace(spark, path):
+        table = table_names[path.rsplit("/", 1)[1]]
+        replacement = spark.createDataFrame([(10, 1), (11, 4), (12, None)], "id LONG, p INT")
+        if replace_kind.startswith("write_to"):
+            writer = replacement.writeTo(table).using("delta").partitionedBy("p")
+            writer.createOrReplace() if replace_kind == "write_to_create_or_replace" \
+                else writer.replace()
+        else:
+            view = spark_tmp_table_factory.get()
+            replacement.createOrReplaceTempView(view)
+            statement = "CREATE OR REPLACE" if replace_kind.startswith("create") else "REPLACE"
+            spark.sql("{} TABLE {} USING delta PARTITIONED BY (p) AS SELECT * FROM {}"
+                      .format(statement, table, view))
+
+    def read_table(spark, path):
+        return spark.read.table(table_names[path.rsplit("/", 1)[1]])
+
+    with_cpu_session(setup_tables, conf=_delta_confs)
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        replace, read_table, data_path, conf=confs,
+        expected_command="GpuAtomicReplaceTableAsSelectExec",
+        required_gpu_classes=[] if is_databricks_runtime() else None)
+    rows = with_cpu_session(
+        lambda spark: {tuple(r) for r in read_table(spark, data_path + "/GPU").collect()},
+        conf=_delta_confs)
+    if is_supported_oss_delta_lake_43():
+        # Older Delta (seen on 2.3.0) also lets the session conf make a replace dynamic on the CPU,
+        # so only CPU/GPU parity above is asserted there.
+        assert rows == {(10, 1), (11, 4), (12, None)}
+
+
 @allow_non_gpu(*delta_meta_allow, delta_write_fallback_allow)
 @delta_lake
 @ignore_order
@@ -3324,6 +3455,28 @@ def test_delta_dpo_sql_insert_overwrite_multiple_partition_columns(spark_tmp_pat
 column_mappings = ["name"]
 if is_spark_340_or_later() or is_databricks_runtime():
     column_mappings.append("id")
+
+
+@delta_lake
+def test_delta_optimized_write_partition_key_case_insensitive():
+    def assert_partitioning(spark):
+        jvm = spark.sparkContext._jvm
+        output = spark.range(1).selectExpr("id AS lower_partition_key") \
+            ._jdf.queryExecution().executedPlan().output()
+        requested = jvm.org.apache.spark.api.python.PythonUtils \
+            .toSeq(["LOWER_PARTITION_KEY"])
+        partitioning = jvm.org.apache.spark.sql.rapids.delta.DeltaShufflePartitionsUtil \
+            .partitioningForRebalance(output, requested, 4)
+
+        assert partitioning.getClass().getSimpleName() == "HashPartitioning"
+        assert partitioning.numPartitions() == 4
+        keys = partitioning.expressions()
+        assert keys.size() == 1
+        assert keys.apply(0).exprId() == output.apply(0).exprId(), \
+            "Case-insensitive lookup did not select the output partition attribute"
+
+    with_gpu_session(assert_partitioning)
+
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
