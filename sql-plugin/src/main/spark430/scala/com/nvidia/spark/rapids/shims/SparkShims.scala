@@ -25,36 +25,19 @@ import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
 
 import org.apache.spark.sql.catalyst.expressions.{Ceil, Expression, Floor, GetJsonObject, JsonToStructs,
   NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate, SubstringIndex}
-import org.apache.spark.sql.catalyst.plans.physical.{KeyedPartitioning, Partitioning,
-  PartitioningCollection}
+import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningCollection}
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuAnsiCeil, GpuAnsiFloor, SubstringIndexMeta}
+import org.apache.spark.sql.rapids.shims.InnerJoinPartitioningShim
 import org.apache.spark.sql.types.DoubleType
 import org.apache.spark.unsafe.types.UTF8String
 
 object SparkShimImpl extends Spark420PlusShims {
   // SPARK-56877: independently computed join inputs must share keyed metadata references.
   override def createInnerJoinPartitioning(
-      partitionings: Seq[Partitioning]): PartitioningCollection = {
-    // SPARK-59050: as in Spark's ShuffledJoin, inner equality removes undeclared keys
-    // when marked and unmarked keyed inputs meet. A collection cannot mix these markers.
-    val markers = partitionings.flatMap(PartitioningCollection.keyedMarkerOf)
-    val normalized = if (markers.contains(true) && markers.contains(false)) {
-      partitionings.map {
-        case p: Partitioning with Expression
-            if PartitioningCollection.keyedMarkerOf(p).contains(true) =>
-          p.transform {
-            case k: KeyedPartitioning if k.mayContainUnknownPartitionKeys =>
-              k.copy(mayContainUnknownPartitionKeys = false)
-          }.asInstanceOf[Partitioning]
-        case p => p
-      }
-    } else {
-      partitionings
-    }
-    PartitioningCollection.fromPartitionings(normalized)
-  }
+      partitionings: Seq[Partitioning]): PartitioningCollection =
+    InnerJoinPartitioningShim.create(partitionings)
 
   override def getExprs: Map[Class[_ <: Expression], ExprRule[_ <: Expression]] = {
     val checks = ExprChecks.unaryProjectInputMatchesOutput(
