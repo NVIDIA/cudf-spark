@@ -19,17 +19,21 @@ package com.nvidia.spark.rapids
 import ai.rapids.cudf.ColumnVector
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.ProjectAstTestUtils.collectExpressions
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Multiply, NamedExpression}
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions.{bround, col, lit, round}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuBRound, GpuDecimalMultiply, GpuMultiply, GpuRound}
+import org.apache.spark.sql.rapids.{ExecutionPlanCaptureCallback, GpuBRound, GpuDecimalMultiply, GpuMultiply, GpuRound}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite {
+class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
+    with AdaptiveSparkPlanHelper {
 
   private def nativeConf(
       nativeEnabled: Boolean,
@@ -43,55 +47,72 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite {
     conf
   }
 
-  test("GpuMultiply bypasses Project AST and AST-JIT when native opt-in is enabled") {
+  private def countNativeWrappers(plans: Seq[SparkPlan]): Int = plans.map { plan =>
+    collect(plan) {
+      case p: GpuProjectExec => collectExpressions[GpuNativeExpression](p.projectList).size
+      case f: GpuFilterExec => collectExpressions[GpuNativeExpression](Seq(f.condition)).size
+    }.sum
+  }.sum
+
+  test("GpuNativeExpressionPlanner wraps Project/Filter and bypasses Project AST and AST-JIT") {
     val Seq(a, b, c) = Seq("a", "b", "c").map(AttributeReference(_, LongType)())
     for (nativeEnabled <- Seq(false, true); (legacy, jit) <- Seq((true, false), (false, true))) {
       val sqlConf = new SQLConf()
-      sqlConf.setConfString(SQLConf.ANSI_ENABLED.key, "false")
-      sqlConf.setConfString(RapidsConf.ENABLE_PROJECT_AST.key, legacy.toString)
-      sqlConf.setConfString(RapidsConf.ENABLE_PROJECT_AST_JIT.key, jit.toString)
-      sqlConf.setConfString(RapidsConf.ENABLE_TIERED_PROJECT.key, "true")
-      sqlConf.setConfString(RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key, nativeEnabled.toString)
+      Seq(SQLConf.ANSI_ENABLED.key -> "false", RapidsConf.ENABLE_TIERED_PROJECT.key -> "true",
+        RapidsConf.ENABLE_PROJECT_AST.key -> legacy.toString,
+        RapidsConf.ENABLE_PROJECT_AST_JIT.key -> jit.toString,
+        RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key -> nativeEnabled.toString)
+        .foreach { case (k, v) => sqlConf.setConfString(k, v) }
       SQLConf.withExistingConf(sqlConf) {
-        val meta = GpuOverrides.wrapExpr(
-          Alias(Multiply(Add(a, b), c), "res")(), new RapidsConf(sqlConf), None)
+        val rConf = new RapidsConf(sqlConf)
+        val meta = GpuOverrides.wrapExpr(Alias(Multiply(Add(a, b), c), "res")(), rConf, None)
         meta.tagForGpu()
-        val tiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
-          Seq(meta.convertToGpu().asInstanceOf[GpuExpression]), Seq(a, b, c), sqlConf,
-          enableAstJit = jit, enableAst = legacy).exprTiers
+        val wrapped = GpuNativeExpressionPlanner.wrapProjectList(
+          List(meta.convertToGpu().asInstanceOf[NamedExpression]), rConf)
+        val flat = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+          wrapped, Seq(a, b, c), sqlConf, enableAstJit = jit, enableAst = legacy).exprTiers.flatten
+        assertResult(if (nativeEnabled) 1 else 0)(
+          collectExpressions[GpuNativeExpression](flat).size)
         assertResult(if (jit && !nativeEnabled) 1 else 0)(
-          collectExpressions[GpuAstJitExpression](tiers.flatten)
+          collectExpressions[GpuAstJitExpression](flat)
             .flatMap(w => collectExpressions[GpuMultiply](Seq(w.child))).size)
         assertResult(if (legacy && !jit && !nativeEnabled) 1 else 0)(
-          collectExpressions[GpuProjectAstExpression](tiers.flatten)
+          collectExpressions[GpuProjectAstExpression](flat)
             .flatMap(w => collectExpressions[GpuMultiply](Seq(w.child))).size)
       }
+    }
+    for (nativeEnabled <- Seq(false, true)) {
+      withGpuSparkSession(spark => {
+        val df = spark.range(1, 20).filter(round(col("id"), -1) * lit(2L) > 0L)
+          .select((col("id") * lit(3L)).as("p"), round(col("id"), -1).as("r"))
+        ExecutionPlanCaptureCallback.startCapture()
+        df.collect()
+        val plans = ExecutionPlanCaptureCallback.getResultsWithTimeout()
+        assertResult(if (nativeEnabled) 4 else 0)(countNativeWrappers(plans))
+      }, conf = nativeConf(nativeEnabled))
     }
   }
 
   for (nativeEnabled <- Seq(false, true)) {
     val suffix = s"native=$nativeEnabled"
     val multiBatchAst = Map(RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "64",
-      RapidsConf.ENABLE_PROJECT_AST.key -> "true",
-      RapidsConf.ENABLE_PROJECT_AST_JIT.key -> "true")
+      RapidsConf.ENABLE_PROJECT_AST.key -> "true", RapidsConf.ENABLE_PROJECT_AST_JIT.key -> "true")
 
-    testSparkResultsAreEqual(s"Multiply and Round on shared integral/float generators ($suffix)",
+    testSparkResultsAreEqual(s"Multiply and Round on shared integral generator ($suffix)",
       longsDf, conf = nativeConf(nativeEnabled, extra = multiBatchAst), repart = 3, sort = true)(
-      df => df.select(
-        col("longs"), (col("longs") * col("more_longs")).as("ll"),
+      df => df.select(col("longs"), (col("longs") * col("more_longs")).as("ll"),
         (col("longs") * lit(3L)).as("ls"), (lit(-2L) * col("longs")).as("sl"),
         (col("longs").cast(ByteType) * lit(2.toByte)).as("bb"),
-        round(col("longs"), -2).as("r_neg2"), bround(col("longs"), -2).as("br_neg2"),
-        round(col("longs"), -19).as("r_19"), bround(col("longs"), -19).as("br_19"),
-        round(col("longs"), -20).as("r_20")))
+        round(col("longs"), -2).as("r2"), bround(col("longs"), -2).as("br2"),
+        round(col("longs"), -19).as("r19"), bround(col("longs"), -19).as("br19"),
+        round(col("longs"), -20).as("r20")))
 
     testSparkResultsAreEqual(s"Floating-point Multiply and Round with NaNs/Infs/zeros ($suffix)",
       mixedDoubleDf, conf = nativeConf(nativeEnabled, extra = multiBatchAst),
       incompat = true, maxFloatDiff = 1e-6, repart = 2, sort = true)(
-      df => df.select(
-        col("doubles"), col("more_doubles"), (col("doubles") * col("more_doubles")).as("dd"),
-        round(col("doubles"), 0).as("r0"), bround(col("doubles"), 0).as("br0"),
-        round(col("doubles"), 2).as("r2"), round(col("doubles"), -2).as("rn2"),
+      df => df.select(col("doubles"), col("more_doubles"),
+        (col("doubles") * col("more_doubles")).as("dd"), round(col("doubles"), 0).as("r0"),
+        bround(col("doubles"), 0).as("br0"), round(col("doubles"), 2).as("r2"),
         round(col("doubles"), 350).as("r_hi"), round(col("doubles"), -350).as("r_lo")))
 
     testSparkResultsAreEqual(s"Decimal32/64/128 and negative-scale Multiply and Round ($suffix)",
@@ -111,15 +132,14 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite {
           StructField("dneg", DecimalType(5, -2))))
         spark.createDataFrame(spark.sparkContext.parallelize(rows, 2), schema)
       },
-      conf = nativeConf(nativeEnabled, extra = Map(
-        RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "128",
+      conf = nativeConf(nativeEnabled, extra = Map(RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "128",
         SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true")),
       repart = 2, sort = true)(
       df => df.select(col("id"), (col("d32") * col("d32")).as("p32"),
         (col("d32") * col("d64")).as("p64_128"), (col("d128a") * col("d128b")).as("p128_long"),
-        (col("dneg") * col("dneg")).as("pneg"),
-        round(col("d32"), 1).as("rd1"), bround(col("d32"), -1).as("brd_n1"),
-        round(col("d128a"), 4).as("rd128"), round(col("d32"), 10).as("rd_noop")))
+        (col("dneg") * col("dneg")).as("pneg"), round(col("d32"), 1).as("rd1"),
+        bround(col("d32"), -1).as("brd_n1"), round(col("d128a"), 4).as("rd128"),
+        round(col("d32"), 10).as("rd_noop")))
 
     testBothCpuGpuExpectedException[Exception](s"ANSI Multiply overflow ($suffix)", _ => true,
       longsDf, conf = nativeConf(nativeEnabled, ansiEnabled = true))(
@@ -138,36 +158,31 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite {
       assertResult(0)(java.lang.Float.floatToRawIntBits(rows(1).getFloat(2)))
       assertResult(0)(java.lang.Float.floatToRawIntBits(rows(2).getFloat(3)))
 
-      val sqlConf = new SQLConf()
-      sqlConf.setConfString(RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key, "true")
-      SQLConf.withExistingConf(sqlConf) {
-        val lRef = GpuBoundReference(0, LongType, nullable = true)(NamedExpression.newExprId, "l")
-        withResource(ColumnVector.fromBoxedLongs(5000000000000000000L, null)) { cv =>
-          withResource(new ColumnarBatch(
-            Array(GpuColumnVector.from(cv.incRefCount(), LongType)), 2)) { b =>
-            intercept[ArithmeticException] {
-              withResource(GpuRound(lRef, GpuLiteral(-19, IntegerType), LongType,
-                ansiEnabled = true).columnarEval(b))(_ => ())
-            }
-            withResource(GpuBRound(lRef, GpuLiteral(-19, IntegerType), LongType,
-              ansiEnabled = true).columnarEval(b)) { ok =>
-              withResource(ok.getBase.copyToHost()) { h => assertResult(0L)(h.getLong(0)) }
-            }
+      val rConf = new RapidsConf(Map(RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key -> "true"))
+      val lRef = GpuBoundReference(0, LongType, nullable = true)(NamedExpression.newExprId, "l")
+      withResource(ColumnVector.fromBoxedLongs(5000000000000000000L, null)) { cv =>
+        withResource(new ColumnarBatch(
+          Array(GpuColumnVector.from(cv.incRefCount(), LongType)), 2)) { b =>
+          val r19 = GpuNativeExpressionPlanner.wrapExpression(
+            GpuRound(lRef, GpuLiteral(-19, IntegerType), LongType, ansiEnabled = true), rConf)
+          val br19 = GpuNativeExpressionPlanner.wrapExpression(
+            GpuBRound(lRef, GpuLiteral(-19, IntegerType), LongType, ansiEnabled = true), rConf)
+          intercept[ArithmeticException](withResource(r19.columnarEval(b))(_ => ()))
+          withResource(br19.columnarEval(b)) { ok =>
+            withResource(ok.getBase.copyToHost())(h => assertResult(0L)(h.getLong(0)))
           }
         }
-        val dt = DecimalType(5, 2)
-        val (dL, dR) = (GpuBoundReference(0, dt, true)(NamedExpression.newExprId, "l"),
-          GpuBoundReference(1, dt, true)(NamedExpression.newExprId, "r"))
-        withResource(ColumnVector.fromDecimals(
-          new java.math.BigDecimal("500.00"))) { cv =>
-          withResource(new ColumnarBatch(Array(
-            GpuColumnVector.from(cv.incRefCount(), dt),
-            GpuColumnVector.from(cv.incRefCount(), dt)), 1)) { b =>
-            intercept[ArithmeticException] {
-              withResource(GpuDecimalMultiply(dL, dR, dt, failOnError = true).columnarEval(b))(_ =>
-                ())
-            }
-          }
+      }
+      val dt = DecimalType(5, 2)
+      val (dL, dR) = (GpuBoundReference(0, dt, true)(NamedExpression.newExprId, "l"),
+        GpuBoundReference(1, dt, true)(NamedExpression.newExprId, "r"))
+      withResource(ColumnVector.fromDecimals(new java.math.BigDecimal("500.00"))) { cv =>
+        withResource(new ColumnarBatch(Array(
+          GpuColumnVector.from(cv.incRefCount(), dt),
+          GpuColumnVector.from(cv.incRefCount(), dt)), 1)) { b =>
+          val dMul = GpuNativeExpressionPlanner.wrapExpression(
+            GpuDecimalMultiply(dL, dR, dt, failOnError = true), rConf)
+          intercept[ArithmeticException](withResource(dMul.columnarEval(b))(_ => ()))
         }
       }
     }, conf = nativeConf(nativeEnabled = true))

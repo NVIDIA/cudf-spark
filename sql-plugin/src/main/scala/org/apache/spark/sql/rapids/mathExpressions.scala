@@ -26,7 +26,6 @@ import com.nvidia.spark.rapids.jni.{Arithmetic, CastStrings, ExceptionWithRowInd
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, ImplicitCastInputTypes}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.shims.{OriginContextShim, RapidsErrorUtils}
 import org.apache.spark.sql.types._
 
@@ -646,9 +645,6 @@ abstract class GpuRoundBase(
     val ansiEnabled: Boolean)
   extends GpuBinaryExpressionArgsAnyScalar with Serializable with ImplicitCastInputTypes {
 
-  private[this] val nativeExpressionsEnabled: Boolean =
-    RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(SQLConf.get)
-
   override def left: Expression = child
   override def right: Expression = scale
 
@@ -665,24 +661,16 @@ abstract class GpuRoundBase(
 
     child.dataType match {
       case DecimalType.Fixed(_, s) =>
-        val targetType = DecimalUtil.createCudfDecimal(dataType.asInstanceOf[DecimalType])
         // Only needs to perform round when required scale < input scale
         val rounded = if (scaleVal < s) {
-          if (nativeExpressionsEnabled) {
-            Arithmetic.round(lhsValue, scaleVal, roundMode, ansiEnabled)
-          } else {
-            Arithmetic.round(lhsValue, scaleVal, roundMode)
-          }
+          Arithmetic.round(lhsValue, scaleVal, roundMode)
         } else {
           lhsValue.incRefCount()
         }
-        withResource(rounded) { r =>
+        withResource(rounded) { _ =>
           // Fit the output datatype
-          if (nativeExpressionsEnabled && r.getType.equals(targetType)) {
-            r.incRefCount()
-          } else {
-            r.castTo(targetType)
-          }
+          rounded.castTo(
+            DecimalUtil.createCudfDecimal(dataType.asInstanceOf[DecimalType]))
         }
       case ByteType =>
         fixUpOverflowInts(() => Scalar.fromByte(0.toByte), scaleVal, lhsValue)
@@ -725,11 +713,9 @@ abstract class GpuRoundBase(
     // Rounding on the max digit of long values, which should be specialized handled since
     // it may be needed to round up, which will produce inconsistent results because of
     // overflow. Otherwise, we only need to handle round down situations.
-    val isInt64MaxDigit = -scale == 19 && lhs.getType == DType.INT64
-    if (isInt64MaxDigit && !(nativeExpressionsEnabled && ansiEnabled)) {
+    if (-scale == 19 && lhs.getType == DType.INT64) {
       fixUpInt64OnBounds(lhs)
-    } else if (-scale >= lhs.getType.getPrecisionForInt &&
-        !(isInt64MaxDigit && nativeExpressionsEnabled && ansiEnabled)) {
+    } else if (-scale >= lhs.getType.getPrecisionForInt) {
       withResource(zeroFn()) { s =>
         withResource(ColumnVector.fromScalar(s, lhs.getRowCount.toInt)) { zero =>
           // set null mask if necessary
@@ -823,7 +809,7 @@ abstract class GpuRoundBase(
       scale: Int,
       lhs: ColumnVector): ColumnVector = {
     val maxDigits = if (dataType == FloatType) 39 else 309
-    if (scale == 0 && !nativeExpressionsEnabled) {
+    if (scale == 0) {
       // Spark rounds via BigDecimal, which loses the sign of zero. IEEE rounding retains it.
       // Adding positive zero normalizes either zero sign without changing other rounded values.
       withResource(Arithmetic.round(lhs, scale, roundMode)) { rounded =>
@@ -853,16 +839,8 @@ abstract class GpuRoundBase(
         }
       }
     } else if (scale >= maxDigits) {
-      if (nativeExpressionsEnabled) {
-        withResource(zeroFn())(lhs.add)
-      } else {
-        // just returns the original values
-        lhs.incRefCount()
-      }
-    } else if (nativeExpressionsEnabled) {
-      withResource(Arithmetic.round(lhs, scale, roundMode, ansiEnabled)) { rounded =>
-        withResource(zeroFn())(rounded.add)
-      }
+      // just returns the original values
+      lhs.incRefCount()
     } else {
       Arithmetic.round(lhs, scale, roundMode)
     }
