@@ -685,18 +685,20 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     val itemsA = GetArrayStructFields(GetStructField(d, 2, Some("items")),
       itemStructType("a"), 0, 2, containsNull = true)
     val filter = FilterExec(IsNotNull(itemsA), passProj)
-    val sort = SortExec(Seq(SortOrder(GetStructField(d, 0, Some("top")), Ascending)),
-      global = false, filter)
+    val child = GetStructField(d, 1, Some("child"))
+    val childA = GetStructField(child, 0, Some("a"))
+    val order = SortOrder(GetStructField(d, 0, Some("top")), Ascending,
+      sameOrderExpressions = Seq(childA))
+    val sort = SortExec(Seq(order), global = false, filter)
     val topProj = ProjectExec(
-      Seq(Alias(GetStructField(GetStructField(d, 1, Some("child")), 1, Some("b")), "cb")()),
-      sort)
+      Seq(Alias(GetStructField(child, 1, Some("b")), "cb")()), sort)
     assert(analyzeReads(Seq(decodeProj, passProj, filter, sort, topProj), decode) ==
-      path(Seq("top")).merge(path(Seq("child", "b"))).merge(path(Seq("items", "a"))))
+      path(Seq("top")).merge(path(Seq("child", "b"))).merge(pathTo(Seq("items"), Unread)))
 
     // Project (alias) -> BaseAggregateExec (grouping, aggregate function arg, aggregate filter).
     // Mock BaseAggregateExec rather than constructing HashAggregateExec so the test stays
     // independent of Spark/Databricks HashAggregateExec constructor differences.
-    val groupKey = Alias(GetStructField(GetStructField(d, 1, Some("child")), 0, Some("a")), "ca")()
+    val groupKey = Alias(childA, "ca")()
     val itemsB = GetArrayStructFields(GetStructField(d, 2, Some("items")),
       itemStructType("b"), 1, 2, containsNull = true)
     val aggFilter = GreaterThan(GetStructField(d, 0, Some("top")), Literal(0))
@@ -743,7 +745,8 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     // Carrying the struct to a projection that drops it leaves every field unread.
     val dropProj = ProjectExec(Seq(Alias(Literal(1), "one")()), decodeProj)
     assert(analyzeReads(Seq(decodeProj, dropProj), decode) == Unread)
-    // Failing to locate the decode expression in its own plan fails closed to All.
+    // Missing the plan or the decode expression in it fails closed to All.
+    assert(analyzeReads(Seq.empty, decode) == All)
     assert(analyzeReads(Seq(elemProj), decode, isDecode = Some(_ => false)) == All)
 
     // GetArrayStructFields must resolve the canonical schema field name via ordinal, not
@@ -792,22 +795,27 @@ class ProtobufSchemaSuite extends AnyFunSuite {
       Seq(Alias(IsNotNull(GetStructField(decode, 1, Some("child"))), "has_child")()), scan)
     assert(analyzeReads(Seq(childNullProj), decode) == pathTo(Seq("child"), Unread))
 
-    val itemsSizeProj = ProjectExec(
-      Seq(Alias(Size(GetStructField(decode, 2, Some("items"))), "cnt")()), scan)
+    val items = GetStructField(decode, 2, Some("items"))
+    val itemsSizeProj = ProjectExec(Seq(Alias(Size(items), "cnt")()), scan)
     assert(analyzeReads(Seq(itemsSizeProj), decode) == pathTo(Seq("items"), Unread))
+
+    val itemsA = GetArrayStructFields(items, itemStructType("a"), 0, 2, containsNull = true)
+    Seq(Size(itemsA), IsNull(itemsA), IsNotNull(itemsA)).foreach { expr =>
+      val proj = ProjectExec(Seq(Alias(expr, "result")()), scan)
+      assert(analyzeReads(Seq(proj), decode) == pathTo(Seq("items"), Unread))
+    }
+    // Unlike the array itself, an individual element can be null because its field is null.
+    val firstA = GetArrayItem(itemsA, Literal(0), failOnError = false)
+    val firstNull = ProjectExec(Seq(Alias(IsNull(firstA), "is_null")()), scan)
+    assert(analyzeReads(Seq(firstNull), decode) == path(Seq("items", "a")))
 
     // Typical Spark-generated filter pushed below Project for explode(parsed.items).
     val explodeFilter = FilterExec(
-      And(
-        And(IsNotNull(decode),
-          GreaterThan(Size(GetStructField(decode, 2, Some("items"))), Literal(0))),
-        IsNotNull(GetStructField(decode, 2, Some("items")))),
-      scan)
+      And(And(IsNotNull(decode), GreaterThan(Size(items), Literal(0))), IsNotNull(items)), scan)
     assert(analyzeReads(Seq(explodeFilter), decode) == pathTo(Seq("items"), Unread))
 
     // Dynamic index reads inside IsNotNull(items[top]) are still recorded.
-    val elemAt = new ElementAt(GetStructField(decode, 2, Some("items")),
-      GetStructField(decode, 0, Some("top")))
+    val elemAt = new ElementAt(items, GetStructField(decode, 0, Some("top")))
     val elemNullProj = ProjectExec(Seq(Alias(IsNotNull(elemAt), "ok")()), scan)
     assert(analyzeReads(Seq(elemNullProj), decode) ==
       pathTo(Seq("items"), Unread).merge(path(Seq("top"))))

@@ -176,7 +176,8 @@ object FieldReads {
       Some((nextReads, hit, nextCarried))
 
     case s: SortExec =>
-      val (nextReads, hit) = mergeExprReads(reads, s.sortOrder, sourcePath)
+      // SortOrder.children also includes sameOrderExpressions, which are not evaluated.
+      val (nextReads, hit) = mergeExprReads(reads, s.sortOrder.map(_.child), sourcePath)
       val nextCarried = s.output.flatMap(a => carriedIn.get(a.exprId).map(a.exprId -> _)).toMap
       Some((nextReads, hit, nextCarried))
 
@@ -254,16 +255,18 @@ object FieldReads {
       readsIn(index, sourcePath).map(r.merge).getOrElse(r)
     }
 
+  @tailrec
   private def shallowReadsIn(
       target: Expression,
-      sourcePath: SourceLookup): Option[FieldReads] =
-    if (hasStruct(target.dataType)) {
+      sourcePath: SourceLookup): Option[FieldReads] = target match {
+    // Projecting a field from each element preserves the array's offsets and validity.
+    case g: GetArrayStructFields => shallowReadsIn(g.child, sourcePath)
+    case _ if hasStruct(target.dataType) =>
       accessPath(target, sourcePath).map { case (names, indices) =>
         mergeIndexReads(pathTo(names, Unread), indices, sourcePath)
       }
-    } else {
-      None
-    }
+    case _ => None
+  }
 
   private def readsInChildren(expr: Expression, sourcePath: SourceLookup): Option[FieldReads] = {
     val (reads, hit) = mergeExprReads(Unread, expr.children, sourcePath)
