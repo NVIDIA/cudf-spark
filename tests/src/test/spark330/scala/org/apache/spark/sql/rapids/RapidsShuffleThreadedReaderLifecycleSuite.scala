@@ -54,16 +54,26 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       closeBatch: () => Unit = () => (),
       onExhausted: () => Unit = () => (),
       extraReportedResults: Int = 0,
-      batchSize: Long = 1L) {
+      batchSize: Long = 1L,
+      budget: Long = 1024L,
+      retryPreparation: Boolean = false,
+      failFetchAt: Int = -1,
+      estimatorEnabled: Boolean = true) {
     val context = TaskContext.empty()
     val streamCloses = new AtomicInteger
     val batchCloses = new AtomicInteger
     val decoded = new AtomicInteger
-    val limiter = new BytesInFlightLimiter(1024)
-    val reservation = new CodecReservation(limiter, new CodecWorkspaceEstimator {
-      override def estimate(in: InputStream): CodecWorkspaceEstimate =
-        CodecWorkspaceEstimate(100L, in)
-    })
+    val limiter = new BytesInFlightLimiter(budget)
+    val estimates = new AtomicInteger
+    private val estimator = if (!estimatorEnabled) NoopCodecWorkspaceEstimator else {
+      new CodecWorkspaceEstimator {
+        override def estimate(in: InputStream): CodecWorkspaceEstimate = {
+          estimates.incrementAndGet()
+          CodecWorkspaceEstimate(100L, in)
+        }
+      }
+    }
+    private var prepareInput: Option[InputStream => InputStream] = None
     private val opened = new AtomicInteger
     private val serializer = mock(classOf[GpuColumnarBatchSerializer])
     private val instance = mock(classOf[SerializerInstance])
@@ -118,11 +128,22 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
           closeStream(id)
         }
       }
-      (ShuffleBlockId(1, id.toLong, 0): BlockId, reservation.prepare(stream))
+      val prepared = prepareInput.map(_(stream)).getOrElse(stream)
+      if (retryPreparation) {
+        assert(prepareInput.get(prepared) eq prepared)
+      }
+      if (id == failFetchAt) {
+        prepared.close()
+        throw new IllegalStateException("fetch failed after preparation")
+      }
+      (ShuffleBlockId(1, id.toLong, 0): BlockId, prepared)
     }
     val iterator: Iterator[(Any, Any)] =
-      new reader.RapidsShuffleThreadedBlockIterator(fetcher, serializer,
-        limiter, reservation)
+      new reader.RapidsShuffleThreadedBlockIterator(prepare => {
+        prepareInput = prepare
+        assert(prepare.isDefined == estimatorEnabled)
+        fetcher
+      }, serializer, limiter, estimator)
 
     def complete(): Unit = context.markTaskCompleted(None)
 
@@ -144,6 +165,55 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     RapidsShuffleInternalManagerBase.queueReadTask(new Callable[Unit] {
       override def call(): Unit = ()
     }).get(timeoutSeconds, TimeUnit.SECONDS)
+  }
+
+  test("reader caches its estimate across streams and internal fetch retries") {
+    withReaderPool {
+      // Only one workspace fits, so the next stream requires the previous charge to be released.
+      val f = new Fixture(blocks = 3, budget = 100L, retryPreparation = true)
+      try {
+        var count = 0
+        while (f.iterator.hasNext) {
+          withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => count += 1 }
+        }
+        assert(count == 3)
+        assert(f.estimates.get == 1)
+      } finally f.complete()
+      f.assertReleased(3)
+    }
+  }
+
+  for (failedBlock <- Seq(0, 1)) {
+    test(s"fetch failure at block $failedBlock releases its pending workspace charge once") {
+      withReaderPool {
+        val f = new Fixture(blocks = failedBlock + 1, budget = 100L, failFetchAt = failedBlock)
+        try {
+          // Fetching the next block can happen before the previous batch is returned.
+          val thrown = intercept[IllegalStateException] {
+            while (f.iterator.hasNext) {
+              withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+            }
+          }
+          assert(thrown.getMessage == "fetch failed after preparation")
+          assert(f.limiter.getBytesInFlight == 0)
+        } finally f.complete()
+        f.complete()
+        f.assertReleased(failedBlock)
+      }
+    }
+  }
+
+  test("no-op estimator keeps the original fetcher wrapping path") {
+    withReaderPool {
+      val f = new Fixture(blocks = 2, estimatorEnabled = false)
+      try {
+        while (f.iterator.hasNext) {
+          withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        }
+        assert(f.estimates.get == 0)
+      } finally f.complete()
+      f.assertReleased(2)
+    }
   }
 
   test("exhaustion settles a worker whose last queued batch was already consumed") {

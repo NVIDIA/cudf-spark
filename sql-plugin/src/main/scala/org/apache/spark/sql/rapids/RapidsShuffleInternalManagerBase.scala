@@ -1357,11 +1357,50 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
 
 
   class RapidsShuffleThreadedBlockIterator(
-      fetcherIterator: RapidsShuffleBlockFetcherIterator,
+      makeFetcher: Option[java.io.InputStream => java.io.InputStream] =>
+        RapidsShuffleBlockFetcherIterator,
       serializer: GpuColumnarBatchSerializer,
       limiter: BytesInFlightLimiter,
-      codecReservation: CodecReservation)
+      estimator: CodecWorkspaceEstimator)
     extends Iterator[(Any, Any)] {
+    // Cache the first stream's estimate for this reader; each open stream owns a separate charge.
+    private var codecWorkspaceBytes: Option[Long] = None
+    private var pendingCodecBytes = 0L
+
+    // The fetcher calls this after decryption and before constructing the decompressor.
+    // Internal fetch retries reuse the pending charge until a stream is returned to us.
+    private def prepareCodecInput(in: java.io.InputStream): java.io.InputStream = {
+      if (codecWorkspaceBytes.isDefined) {
+        in
+      } else {
+        val result = estimator.estimate(in)
+        closeOnExcept(result.input) { prepared =>
+          require(result.bytes >= 0, "Codec workspace estimate must not be negative")
+          require(limiter.acquireCodec(result.bytes),
+            "First codec must be admitted on an empty reader")
+          pendingCodecBytes = result.bytes
+          codecWorkspaceBytes = Some(result.bytes)
+          prepared
+        }
+      }
+    }
+
+    // Preserve the original serializerManager.wrapStream path when inspection is unnecessary.
+    private val fetcherIterator = makeFetcher(
+      if (estimator eq NoopCodecWorkspaceEstimator) None else Some(prepareCodecInput _))
+
+    private def reserveCodecWorkspace(): Boolean = {
+      require(pendingCodecBytes == 0, "Previous codec reservation was not transferred")
+      codecWorkspaceBytes.forall { size =>
+        if (limiter.acquireCodec(size)) {
+          pendingCodecBytes = size
+          true
+        } else {
+          false
+        }
+      }
+    }
+
     private val queued = new LinkedBlockingQueue[(Int, ColumnarBatch)]
     private val outputQueueClosed = new AtomicBoolean(false)
     private val activeBlockStates = new ConcurrentHashMap[BlockState, java.lang.Boolean]()
@@ -1384,7 +1423,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       // codec. Transfer ownership to the stream so the charge survives paused batches.
       try {
         val (blockId, stream) = fetcherIterator.next()
-        val codecOverheadBytes = codecReservation.takeReservation()
+        val codecOverheadBytes = pendingCodecBytes
+        pendingCodecBytes = 0L
         val reservedStream = if (codecOverheadBytes == 0) {
           stream
         } else {
@@ -1405,7 +1445,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         (blockId, reservedStream)
       } catch {
         case t: Throwable =>
-          codecReservation.cancelReservation()
+          limiter.releaseCodec(pendingCodecBytes)
+          pendingCodecBytes = 0L
           throw t
       }
     }
@@ -1709,7 +1750,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             // Stop before opening another codec when its persistent overhead would
             // exceed the budget. Existing paused blocks are handled above first.
             while (amountToDrain > 0 && fetcherIterator.hasNext && didFit &&
-                codecReservation.reserve()) {
+                reserveCodecWorkspace()) {
               amountToDrain -= 1
               // fetch block time accounts for time spent waiting for streams.next()
               val readBlockedStart = System.nanoTime()
@@ -1758,22 +1799,19 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     val accountingEnabled = new RapidsConf(conf).shuffleMultiThreadedCodecWorkspaceAccountingEnabled
     val limiter = new BytesInFlightLimiter(maxBytesInFlight)
     val estimator = CodecWorkspaceEstimator.create(conf, accountingEnabled, numReaderThreads)
-    val codecReservation = new CodecReservation(limiter, estimator)
-    val wrappedStreams = RapidsShuffleBlockFetcherIterator.makeIterator(
-      context,
-      blockManager,
-      SparkEnv.get,
-      blocksByAddress,
-      serializerManager,
-      readMetrics,
-      fetchContinuousBlocksInBatch,
-      codecReservation.prepareInput)
-
     val recordIter = new RapidsShuffleThreadedBlockIterator(
-      wrappedStreams,
+      prepareInput => RapidsShuffleBlockFetcherIterator.makeIterator(
+        context,
+        blockManager,
+        SparkEnv.get,
+        blocksByAddress,
+        serializerManager,
+        readMetrics,
+        fetchContinuousBlocksInBatch,
+        prepareInput),
       dep.serializer.asInstanceOf[GpuColumnarBatchSerializer],
       limiter,
-      codecReservation)
+      estimator)
 
     // Update the context task metrics for each record read.
     val metricIter = CompletionIterator[(Any, Any), Iterator[(Any, Any)]](
