@@ -20,7 +20,7 @@ import java.util.{Collections, IdentityHashMap}
 
 import scala.collection.mutable.ArrayBuffer
 
-import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, RapidsConf}
+import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuOverrides, RapidsConf}
 import com.nvidia.spark.rapids.shims.BroadcastExchangeShims
 
 import org.apache.spark.{SparkEnv, SparkException}
@@ -86,8 +86,6 @@ private[execution] object DriverlessBroadcastEligibility {
     val blocked = ArrayBuffer.empty[SparkPlan]
     val normal = Collections.newSetFromMap(
       new IdentityHashMap[SparkPlan, JBoolean]())
-    val subqueries = Collections.newSetFromMap(
-      new IdentityHashMap[SparkPlan, JBoolean]())
     val builds = Collections.newSetFromMap(
       new IdentityHashMap[SparkPlan, JBoolean]())
     def canonical(build: SparkPlan): Unit = build match {
@@ -98,25 +96,27 @@ private[execution] object DriverlessBroadcastEligibility {
       case reused: ReusedExchangeExec => canonical(reused.child)
       case _ =>
     }
-    def visit(node: SparkPlan, inSubquery: Boolean, gpuBuild: Boolean = false): Unit = {
-      val seen = if (inSubquery) subqueries else if (gpuBuild) builds else normal
+    def visit(node: SparkPlan, gpuBuild: Boolean = false): Unit = {
+      val seen = if (gpuBuild) builds else normal
       if (seen.add(node)) {
-        if (inSubquery || !gpuBuild) canonical(node)
+        if (!gpuBuild) canonical(node)
         node match {
           case join: GpuBroadcastHashJoinExec if joinRejections(join).isEmpty =>
             val (build, stream) = join.buildSide match {
               case GpuBuildLeft => (join.left, join.right)
               case GpuBuildRight => (join.right, join.left)
             }
-            visit(build, inSubquery, gpuBuild = true)
-            visit(stream, inSubquery)
-          case stage: QueryStageExec => visit(stage.plan, inSubquery, gpuBuild)
-          case reused: ReusedExchangeExec => visit(reused.child, inSubquery, gpuBuild)
+            visit(build, gpuBuild = true)
+            visit(stream)
+          case stage: QueryStageExec => visit(stage.plan, gpuBuild)
+          case reused: ReusedExchangeExec => visit(reused.child, gpuBuild)
           // These wrappers are leaves to ordinary plan traversal. Their broadcasts may be
           // reused by this query through the shared AQE stage cache.
-          case reused: ReusedSubqueryExec => visit(reused.child, inSubquery = true)
+          case reused: ReusedSubqueryExec => visit(reused.child)
           case adaptive: AdaptiveSparkPlanExec =>
-            visit(adaptive.executedPlan, inSubquery = true)
+            // The initial adaptive plan is still CPU. Inspect its GPU conversion without
+            // changing the live plan, so eligible joins can share a Driverless build.
+            visit(GpuOverrides().apply(adaptive.executedPlan.clone()))
           case dpp: SubqueryAdaptiveBroadcastExec =>
             dpp.child match {
               case adaptive: AdaptiveSparkPlanExec =>
@@ -127,18 +127,18 @@ private[execution] object DriverlessBroadcastEligibility {
                   blocked += BroadcastExchangeExec(
                     HashedRelationBroadcastMode(keys), buildPlan).canonicalized
                 }
-                visit(buildPlan, inSubquery = true)
-              case other => visit(other, inSubquery = true)
+                visit(buildPlan)
+              case other => visit(other)
             }
-          case _ => node.children.foreach(visit(_, inSubquery))
+          case _ => node.children.foreach(visit(_))
         }
         node.expressions.foreach(_.foreach {
-          case subquery: ExecSubqueryExpression => visit(subquery.plan, inSubquery = true)
+          case subquery: ExecSubqueryExpression => visit(subquery.plan)
           case _ =>
         })
       }
     }
-    visit(plan, inSubquery = false)
+    visit(plan)
     blocked.toSeq
   }
 

@@ -337,9 +337,12 @@ def _is_empty_adaptive_result(plan):
      'WHERE x.id NOT IN (SELECT IF(id % 13 = 0, CAST(NULL AS BIGINT), id) FROM range(9,11))'),
     ('bhj', 'key', 'false', 'SELECT /*+ BROADCAST(b) */ max(x.id) '
      'FROM range(7) x JOIN range(7) b ON x.id = b.id'),
+    ('bhj', 'key', 'true', 'SELECT /*+ BROADCAST(b) */ max(x.id) '
+     'FROM range(7) x JOIN range(7) b ON x.id = b.id'),
     ('empty', 'build', 'false', 'SELECT max(id) FROM range(0)'),
     ('null', 'key', 'true', 'SELECT max(CAST(NULL AS BIGINT)) FROM range(7)'),
-], ids=['nested-probe', 'bnlj-build', 'naaj-probe', 'bhj-key', 'empty-build', 'null-key'])
+], ids=['nested-probe', 'bnlj-build', 'naaj-probe', 'bhj-key', 'bhj-key-aqe',
+        'empty-build', 'null-key'])
 def test_executor_broadcast_scalar_subquery(producer, location, aqe, scalar):
     _require_ucx()
     null_scalar = producer in ('empty', 'null')
@@ -390,6 +393,35 @@ def test_executor_broadcast_scalar_subquery(producer, location, aqe, scalar):
 
 
 @ignore_order(local=True)
+@pytest.mark.parametrize('build_side', ['left', 'right'])
+def test_executor_broadcast_residual_scalar(build_side):
+    _require_ucx()
+
+    def query(spark):
+        build = 'a' if build_side == 'left' else 'b'
+        return spark.sql(f"""SELECT /*+ BROADCAST({build}) */ a.id AS probe, b.id AS build
+            FROM range(100) a JOIN range(10) b ON a.id % 10 = b.id
+            AND a.id + (SELECT max(id) FROM range(7)) < b.id + 20""")
+
+    def check_native(cpu_plan, gpu_plan):
+        if build_side == 'left':
+            joins = [node for node in collect_plan_nodes(gpu_plan, include_wrapped=True)
+                     if node.getClass().getSimpleName() == 'GpuBroadcastHashJoinExec']
+            assert len(joins) == 1, gpu_plan.toString()
+            # Scalar extraction puts a projection above the build exchange.
+            assert joins[0].left().getClass().getSimpleName() == 'GpuProjectExec'
+            assert plan_metric(joins[0].broadcastExchange(), 'dataSize') > 0
+        else:
+            join = _native_join(gpu_plan)
+            assert_metric_unset_or_zero(join.fallbackBroadcast(), 'collectTime')
+            assert plan_metric(join, 'executorBuilds') > 0
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=dict(_conf, **{'spark.sql.ansi.enabled': 'false'}),
+        gpu_plan_assertion=check_native, require_non_empty=True)
+
+
+@ignore_order(local=True)
 @pytest.mark.parametrize('aqe', ['false', 'true'])
 def test_executor_broadcast_scalar_subquery_shared_build_control(aqe):
     _require_ucx()
@@ -403,28 +435,20 @@ def test_executor_broadcast_scalar_subquery_shared_build_control(aqe):
 
     def check_sharing(cpu_plan, gpu_plan):
         nodes = _subquery_plan_nodes(gpu_plan)
-        if aqe == 'true':
-            joins = [node for node in nodes
-                     if node.getClass().getSimpleName() == 'GpuBroadcastHashJoinExec']
-            assert len(joins) == 2, gpu_plan.toString()
-            exchanges = [join.broadcastExchange() for join in joins]
-            assert len({exchange.id() for exchange in exchanges}) == 1, gpu_plan.toString()
-            for exchange in exchanges:
-                assert_metric_unset_or_zero(exchange, 'driverlessBuildBytes')
-                assert_metric_unset_or_zero(exchange, 'driverlessStageFallbacks')
-            assert plan_metric(exchanges[0], 'dataSize') > 0
-        else:
-            joins = [node for node in nodes
-                     if node.getClass().getSimpleName() == 'GpuDriverlessBroadcastHashJoinExec']
-            assert len(joins) == 2, gpu_plan.toString()
-            builds = []
-            for join in joins:
-                build = join.buildPlan()
-                while build.getClass().getSimpleName() == 'ReusedExchangeExec':
-                    build = build.child()
-                builds.append(build)
-                assert_metric_unset_or_zero(join.fallbackBroadcast(), 'collectTime')
-            assert len({build.id() for build in builds}) == 1, gpu_plan.toString()
+        joins = [node for node in nodes
+                 if node.getClass().getSimpleName() == 'GpuDriverlessBroadcastHashJoinExec']
+        assert len(joins) == 2, gpu_plan.toString()
+        builds = []
+        for join in joins:
+            build = join.buildPlan()
+            while build.getClass().getSimpleName() == 'ReusedExchangeExec':
+                build = build.child()
+            builds.append(build)
+            assert_metric_unset_or_zero(join.fallbackBroadcast(), 'collectTime')
+            assert_metric_unset_or_zero(join.fallbackBroadcast(), 'driverlessStageFallbacks')
+            if aqe == 'true':
+                assert plan_metric(join.fallbackBroadcast(), 'driverlessBuildBytes') > 0
+        assert len({build.id() for build in builds}) == 1, gpu_plan.toString()
 
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         query, conf=dict(_conf, **{'spark.sql.adaptive.enabled': aqe,

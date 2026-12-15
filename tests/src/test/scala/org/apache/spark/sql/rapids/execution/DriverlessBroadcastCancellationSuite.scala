@@ -265,22 +265,20 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
       assert(!unsupported(cpu))
       assert(!unsupported(gpu))
       assert(!unsupported(bridge))
-      assert(unsupported(InSubqueryExec(Literal(1L), subquery, ExprId(3), false)))
+      assert(unsupported(InSubqueryExec(Literal(1L), subquery, ExprId(3))))
     }
   }
 
-  test("a reused adaptive scalar exposes its broadcast to shared-build analysis") {
+  test("an eligible join inside a reused adaptive scalar keeps its build Driverless") {
     val spark = session.newSession()
     spark.conf.set("spark.sql.adaptive.enabled", "true")
     spark.withActive {
       val plan = spark.sql("""SELECT /*+ BROADCAST(b) */ MAX(a.id)
         FROM range(10) a JOIN range(7) b ON a.id = b.id""").queryExecution.executedPlan
         .asInstanceOf[AdaptiveSparkPlanExec]
-      val build = plan.executedPlan.collectFirst { case e: BroadcastExchangeExec => e }.get
       val scalar = ScalarSubquery(ReusedSubqueryExec(SubqueryExec("shared", plan)), ExprId(1))
       val outer = ProjectExec(Seq(Alias(scalar, "s")()), EmptyColumnarPlan())
-      assert(DriverlessBroadcastEligibility.sharedBuilds(outer)
-        .exists(_.fastEquals(build.canonicalized)))
+      assert(DriverlessBroadcastEligibility.sharedBuilds(outer).isEmpty)
     }
   }
 
@@ -313,8 +311,13 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
       val standard = BroadcastHashJoinExec(Seq(key), reused.output, Inner, BuildRight,
         None, probe, reused, false)
       Seq(Seq(gpu, standard), Seq(standard, gpu)).foreach { consumers =>
-        val blocked = DriverlessBroadcastEligibility.sharedBuilds(UnionExec(consumers))
-        assert(blocked.exists(_.fastEquals(cpu.canonicalized)))
+        val plan = UnionExec(consumers)
+        val scalar = ScalarSubquery(SubqueryExec("mixed", ProjectExec(Seq(key), plan)), ExprId(4))
+        val outer = ProjectExec(Seq(Alias(scalar, "s")()), probe)
+        Seq(plan, outer).foreach { consumer =>
+          val blocked = DriverlessBroadcastEligibility.sharedBuilds(consumer)
+          assert(blocked.exists(_.fastEquals(cpu.canonicalized)))
+        }
       }
     }
   }
