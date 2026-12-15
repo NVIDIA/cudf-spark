@@ -598,3 +598,343 @@ class ApprovedWorkerTest(unittest.TestCase):
         page(2, job("select", 2), second)
         with patch.object(job_receipts.time, "sleep"), self.assertRaisesRegex(ValueError, "Missing passing"):
             self.gate(rows, "success", selected_at=2)
+
+    def test_gpu_gate_accepts_delta_lake_only_and_single_dbr_and_rejects_mismatched_slugs(self):
+        steps = [dict(name=step, status="completed", conclusion="success")
+                 for step in ("Verify the selected revision", "Build and test on Databricks")]
+        placeholder = dict(self.selector, name="Lane ${{ matrix.group }}", conclusion="skipped", steps=[])
+        delta_rows = [dict(kind="databricks", runtime=v, mode="DELTA_LAKE_ONLY", group=f"db-{v}-delta")
+                      for v in ("17.3", "18.3")]
+        delta_jobs = [dict(self.selector, name=f"Databricks {v} / DELTA_LAKE_ONLY / Cell", steps=steps)
+                      for v in ("17.3", "18.3")]
+        all_jobs = [self.selector, placeholder, *delta_jobs]
+        self.selection_page.update(total_count=len(all_jobs), jobs=all_jobs)
+        self.gate([], "skipped", db_result="success", db=delta_rows, selected_at=2)
+
+        # Single-DBR DELTA_LAKE_ONLY cell.
+        single_jobs = [self.selector, placeholder, delta_jobs[1]]
+        self.selection_page.update(total_count=len(single_jobs), jobs=single_jobs)
+        self.gate([], "skipped", db_result="success", db=[delta_rows[1]], selected_at=2)
+
+        # TARGETED, DELTA_LAKE_ONLY+targets, and BUILD_ONLY cells pass copied.result() when group & targets are valid.
+        for mode, slug, targets in (
+            ("TARGETED", "targeted", ["cast_test.py::test_c"]),
+            ("DELTA_LAKE_ONLY", "delta", ["delta_lake_test.py::test_d"]),
+            ("BUILD_ONLY", "build", None),
+        ):
+            row = dict(kind="databricks", runtime="18.3", mode=mode, group=f"db-18.3-{slug}")
+            if targets is not None:
+                row["targets"] = targets
+            job = dict(self.selector, name=f"Databricks 18.3 / {mode} / Cell", steps=steps)
+            self.selection_page.update(total_count=3, jobs=[self.selector, placeholder, job])
+            with self.subTest(valid_mode=mode):
+                self.gate([], "skipped", db_result="success", db=[row], selected_at=2)
+
+        # Mismatched group slug, unknown mode, or invalid mode/targets pairing is rejected before querying receipts.
+        for bad_row in (
+            dict(kind="databricks", runtime="18.3", mode="DELTA_LAKE_ONLY", group="db-18.3-part1"),
+            dict(kind="databricks", runtime="18.3", mode="UNKNOWN_MODE", group="db-18.3-delta"),
+            dict(kind="databricks", runtime="18.3", mode="TARGETED", group="db-18.3-targeted"),
+            dict(kind="databricks", runtime="18.3", mode="BUILD_ONLY", group="db-18.3-build", targets=["cast_test.py"]),
+            dict(kind="databricks", runtime="18.3", mode="TARGETED", group="db-18.3-build", targets=["cast_test.py"]),
+        ):
+            with self.subTest(bad_row=bad_row), self.assertRaises(ValueError):
+                self.gate([], "skipped", db_result="success", db=[bad_row], selected_at=2)
+
+    def test_verify_group_sh_accepts_verified_narrowed_shims_and_rejects_spoofed_shims(self):
+        repo = Path(standalone.__file__).resolve().parents[3]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "work"
+            sub = Path(tmp) / "parquet-sub"
+            root.mkdir()
+            sub.mkdir()
+
+            def git(cwd, *args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Fixture", "-c", "user.email=ci@example.invalid",
+                     "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                     "-c", "protocol.file.allow=always", *args],
+                    cwd=cwd, text=True,
+                ).strip()
+
+            git(sub, "init", "-q")
+            (sub / "data").mkdir()
+            (sub / "data/sample.parquet").write_bytes(b"PAR1")
+            git(sub, "add", "-A")
+            git(sub, "commit", "-qm", "parquet")
+
+            git(root, "init", "-q")
+            git(root, "submodule", "add", "-q", str(sub), "thirdparty/parquet-testing")
+            copy_files = [
+                ".github/gpu-ci-suites.json",
+                ".github/actions/spark-archive-cache/releases.json",
+                ".github/workflows/databricks-ci/paths.json",
+                "pom.xml",
+                "scala2.13/pom.xml",
+                *(".github/workflows/gpu-ci/" + f for f in (
+                    "groups.py", "impact-rules.json", "impact_common.py", "it.py", "it_impact.py",
+                    "select_impact.py", "ut_impact.py", "verify-group.sh",
+                )),
+                *("build/" + f for f in (
+                    "shimpler_source_graph.py", "shimpler_source_resolver.py",
+                    "shimpler_source_selectors.py", "shimpler_source_targets.py",
+                )),
+            ]
+            for rel in copy_files:
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(repo / rel, dest)
+            suite_rel = "tests/src/test/scala/example/VerifySuite.scala"
+            suite_src = (
+                "package example\nimport org.scalatest.funsuite.AnyFunSuite\n\n"
+                'class VerifySuite extends AnyFunSuite {\n  test("ok") { assert(1 == 1) }\n}\n'
+            )
+            (root / suite_rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / suite_rel).write_text(suite_src)
+            git(root, "add", "-A")
+            git(root, "commit", "-qm", "base")
+            base = git(root, "rev-parse", "HEAD")
+
+            def commit_change(rel, text):
+                git(root, "checkout", "-q", base)
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text)
+                git(root, "add", "--", rel)
+                git(root, "commit", "-qm", "change")
+                return git(root, "rev-parse", "HEAD")
+
+            def run_verify(merge_sha, workload):
+                out = Path(tmp) / "github-output"
+                out.write_text("")
+                env = {
+                    **os.environ,
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "KIND": workload["kind"],
+                    "GROUP": workload["group"],
+                    "GPU_ARCH": workload.get("arch", "amd64"),
+                    "BASE_SHA": base,
+                    "MERGE_SHA": merge_sha,
+                    "WORKLOAD": json.dumps(workload),
+                    "GITHUB_OUTPUT": str(out),
+                }
+                proc = subprocess.run(["bash", ".github/workflows/gpu-ci/verify-group.sh"],
+                                      cwd=root, env=env, capture_output=True, text=True)
+                return proc, out.read_text()
+
+            # 1a. Valid narrowed unit shims without targets (spark420 non-Suite helper -> unit-213-2 shim 420 only).
+            m420_helper = commit_change(
+                "tests/src/test/spark420/scala/example/S420Helper.scala",
+                '/*** spark-rapids-shim-json-lines\n{"spark":["420"],"carryForward":"sameMinor"}\n'
+                'spark-rapids-shim-json-lines ***/\npackage example\nobject S420Helper\n',
+            )
+            narrowed_row = {"kind": "unit", "group": "unit-213-2", "scala": "2.13",
+                            "shims": [{"shim": "420", "unit-group": "scala213"}]}
+            proc, out = run_verify(m420_helper, narrowed_row)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(out, "")
+
+            # 1b. Valid narrowed unit shims WITH targeted versioned suite (spark420 S420Suite -> targets=["example.S420Suite"]).
+            m420 = commit_change(
+                "tests/src/test/spark420/scala/example/S420Suite.scala",
+                '/*** spark-rapids-shim-json-lines\n{"spark":["420"],"carryForward":"sameMinor"}\n'
+                'spark-rapids-shim-json-lines ***/\npackage example\nclass S420Suite extends AnyFunSuite {\n  test("a") { assert(true) }\n}\n',
+            )
+            narrowed_targeted_row = dict(narrowed_row, targets=["example.S420Suite"])
+            proc, out = run_verify(m420, narrowed_targeted_row)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(out.strip(), 'targets=["example.S420Suite"]')
+
+            # 2. Valid targeted suite emits targets to GITHUB_OUTPUT.
+            m_suite = commit_change(suite_rel, suite_src.replace("1 == 1", "2 == 2"))
+            targeted_row = {
+                "kind": "unit", "group": "unit-213-1", "scala": "2.13",
+                "shims": [{"shim": "401", "unit-group": "scala213"}],
+                "targets": ["example.VerifySuite"],
+            }
+            proc, out = run_verify(m_suite, targeted_row)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(out.strip(), 'targets=["example.VerifySuite"]')
+
+            # 3. Spoofed / unverified narrowed shims fail verification.
+            m_prod = commit_change("sql-plugin/src/main/scala/Product.scala", "object Product\n")
+            for label, merge_sha, bad_row in (
+                ("narrowed shims on full-coverage diff", m_prod, narrowed_row),
+                ("missing targets on versioned suite diff", m420, narrowed_row),
+                ("empty shims", m420_helper, dict(narrowed_row, shims=[])),
+                ("duplicate shims", m420_helper, dict(narrowed_row, shims=[{"shim": "420", "unit-group": "scala213"}] * 2)),
+                ("foreign shim from another group", m420_helper, dict(narrowed_row, shims=[{"shim": "330", "unit-group": "ut2"}])),
+                ("spoofed target on full-coverage diff", m_prod, targeted_row),
+            ):
+                with self.subTest(label):
+                    proc, _ = run_verify(merge_sha, bad_row)
+                    self.assertNotEqual(proc.returncode, 0, f"expected failure for {label}")
+
+
+class CheckReportsTest(unittest.TestCase):
+    SCRIPT = Path(__file__).resolve().parents[1] / "gpu-ci" / "check-reports.py"
+    WORKER = Path(__file__).resolve().parents[1] / "gpu-ci-worker.yml"
+
+    @staticmethod
+    def write_xml(directory, filename, classname, *, failed=False, skipped=False, raw=None):
+        directory.mkdir(parents=True, exist_ok=True)
+        if raw is not None:
+            (directory / filename).write_text(raw)
+            return
+        body = '<failure message="boom"/>' if failed else ('<skipped/>' if skipped else "")
+        failures = "1" if failed else "0"
+        (directory / filename).write_text(
+            f'<testsuite name="{classname}" tests="1" errors="0" failures="{failures}">'
+            f'<testcase classname="{classname}" name="case1">{body}</testcase></testsuite>\n'
+        )
+
+    def run_check(self, cwd, runner_temp, *args):
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "RUNNER_TEMP": str(runner_temp)}
+        return subprocess.run([sys.executable, str(self.SCRIPT), *args],
+                              cwd=cwd, env=env, capture_output=True, text=True)
+
+    def test_stages_failed_upstream_sql_plugin_reports_when_tests_never_ran(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            rtemp = Path(tmp).resolve() / "temp"
+            rtemp.mkdir(parents=True)
+            mod = root / "scala2.13" / "sql-plugin"
+            mod.mkdir(parents=True)
+            (mod / "pom.xml").write_text("<project/>\n")
+            self.write_xml(mod / "target/spark401/surefire-reports", "TEST-ArmSuite.xml",
+                           "com.nvidia.spark.rapids.ArmSuite", failed=True)
+
+            proc = self.run_check(root, rtemp, "2.13", "401", "scala213")
+            self.assertNotEqual(proc.returncode, 0)
+            staged = rtemp / "unit-junit/spark401/modules/sql-plugin/TEST-ArmSuite.xml"
+            self.assertTrue(staged.is_file(), f"expected staged upstream XML; stderr={proc.stderr}")
+            self.assertIn('failures="1"', staged.read_text())
+
+    def test_stages_classifierless_integration_tests_and_keeps_tests_evidence_mandatory(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            rtemp = Path(tmp).resolve() / "temp"
+            rtemp.mkdir(parents=True)
+            for rel, reports_sub, cls in (
+                ("sql-plugin", "target/spark330/surefire-reports", "com.nvidia.spark.rapids.ArmSuite"),
+                ("integration_tests", "target/surefire-reports", "com.nvidia.spark.rapids.functionsSuite"),
+            ):
+                mod = root / rel
+                mod.mkdir(parents=True)
+                (mod / "pom.xml").write_text("<project/>\n")
+                self.write_xml(mod / reports_sub, f"TEST-{cls.rsplit('.', 1)[-1]}.xml", cls)
+
+            # Passing upstream modules must never satisfy missing tests/ evidence.
+            proc = self.run_check(root, rtemp, "2.12", "330", "ut2")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertTrue((rtemp / "unit-junit/spark330/modules/sql-plugin/TEST-ArmSuite.xml").is_file())
+            self.assertTrue((rtemp / "unit-junit/spark330/modules/integration_tests/TEST-functionsSuite.xml").is_file())
+
+            # Once tests/ also passes, full ut2 passes with all reports staged.
+            self.write_xml(root / "tests/target/spark330/surefire-reports", "TEST-SampleSuite.xml",
+                           "com.nvidia.spark.rapids.SampleSuite")
+            proc = self.run_check(root, rtemp, "2.12", "330", "ut2")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((rtemp / "unit-junit/spark330/surefire-reports/TEST-SampleSuite.xml").is_file())
+
+    def test_upstream_failure_suite_abort_or_invalid_xml_fails_even_when_tests_pass(self):
+        for label, kwargs in (
+            ("testcase failure", dict(failed=True)),
+            ("suite-level error attr", dict(raw='<testsuite name="S" tests="0" errors="1" failures="0"/>')),
+            ("mismatched testcase count", dict(
+                raw='<testsuite name="S" tests="2" errors="0" failures="0"><testcase classname="S" name="t"/></testsuite>')),
+            ("non-testsuite root", dict(raw='<bad/>')),
+            ("malformed xml", dict(raw='<testsuite')),
+        ):
+            with self.subTest(label), TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve() / "repo"
+                rtemp = Path(tmp).resolve() / "temp"
+                rtemp.mkdir(parents=True)
+                self.write_xml(root / "tests/target/spark340/surefire-reports", "TEST-OkSuite.xml",
+                               "com.nvidia.spark.rapids.OkSuite")
+                mod = root / "udf-compiler"
+                mod.mkdir(parents=True)
+                (mod / "pom.xml").write_text("<project/>\n")
+                self.write_xml(mod / "target/spark340/surefire-reports", "TEST-OpcodeSuite.xml",
+                               "com.nvidia.spark.rapids.OpcodeSuite", **kwargs)
+                proc = self.run_check(root, rtemp, "2.12", "340", "ut2")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertTrue((rtemp / "unit-junit/spark340/modules/udf-compiler/TEST-OpcodeSuite.xml").is_file())
+
+    def test_scala_and_shim_isolation_and_symlink_rejection(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            rtemp = Path(tmp).resolve() / "temp"
+            rtemp.mkdir(parents=True)
+            self.write_xml(root / "tests/target/spark340/surefire-reports", "TEST-OkSuite.xml",
+                           "com.nvidia.spark.rapids.OkSuite")
+            # Different Scala root and different shim must not be staged for 2.12 / 340.
+            for rel, sub in (
+                ("scala2.13/sql-plugin", "target/spark340/surefire-reports"),
+                ("sql-plugin", "target/spark356/surefire-reports"),
+            ):
+                mod = root / rel
+                mod.mkdir(parents=True)
+                (mod / "pom.xml").write_text("<project/>\n")
+                self.write_xml(mod / sub, "TEST-OtherSuite.xml", "com.nvidia.spark.rapids.OtherSuite", failed=True)
+
+            proc = self.run_check(root, rtemp, "2.12", "340", "ut2")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse((rtemp / "unit-junit/spark340/modules").exists())
+
+            # Symlinked upstream report directory must be rejected before rglob, even when empty.
+            ext_dir = Path(tmp).resolve() / "ext_reports"
+            ext_dir.mkdir()
+            linked_mod = root / "udf-compiler"
+            linked_mod.mkdir(parents=True)
+            (linked_mod / "pom.xml").write_text("<project/>\n")
+            (linked_mod / "target/spark340").mkdir(parents=True)
+            (linked_mod / "target/spark340/surefire-reports").symlink_to(ext_dir)
+            proc = self.run_check(root, rtemp, "2.12", "340", "ut2")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("linked JUnit report", proc.stderr)
+            (linked_mod / "target/spark340/surefire-reports").unlink()
+
+            # Symlinked upstream JUnit report file must be rejected.
+            outside = Path(tmp).resolve() / "outside.xml"
+            outside.write_text('<testsuite name="X" tests="1" errors="0" failures="0"><testcase classname="X" name="t"/></testsuite>')
+            bad_dir = root / "sql-plugin/target/spark340/surefire-reports"
+            bad_dir.mkdir(parents=True)
+            (bad_dir / "TEST-Linked.xml").symlink_to(outside)
+            proc = self.run_check(root, rtemp, "2.12", "340", "ut2")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("linked JUnit report", proc.stderr)
+
+    def test_scala213_delta_and_targeted_skip_exit_code_preserved(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            rtemp = Path(tmp).resolve() / "temp"
+            rtemp.mkdir(parents=True)
+            t401 = root / "scala2.13/tests/target/spark401"
+            self.write_xml(t401 / "unit-reports", "TEST-Unit.xml", "com.nvidia.spark.rapids.UnitSuite")
+            self.write_xml(t401 / "filecache-reports", "TEST-FC.xml",
+                           "org.apache.spark.sql.rapids.filecache.FileCacheIntegrationSuite")
+            self.write_xml(t401 / "surefire-reports", "TEST-D401.xml",
+                           "org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite")
+            t411 = root / "scala2.13/tests/target/spark411/surefire-reports"
+            self.write_xml(t411, "TEST-D411a.xml", "org.apache.spark.sql.delta.rapids.DeltaRuntimeShimSuite")
+            self.write_xml(t411, "TEST-D411b.xml", "org.apache.spark.sql.delta.rapids.GpuDeletionVectorWriterSuite")
+            sql_mod = root / "scala2.13/sql-plugin"
+            sql_mod.mkdir(parents=True)
+            (sql_mod / "pom.xml").write_text("<project/>\n")
+            self.write_xml(sql_mod / "target/spark401/surefire-reports", "TEST-AllSkipped.xml",
+                           "com.nvidia.spark.rapids.SkippedSuite", skipped=True)
+
+            proc = self.run_check(root, rtemp, "2.13", "401", "scala213")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((rtemp / "unit-junit/spark401/modules/sql-plugin/TEST-AllSkipped.xml").is_file())
+
+            # Targeted mode still returns 3 when all cases in selected suite are skipped.
+            self.write_xml(root / "tests/target/spark330/surefire-reports", "TEST-Sel.xml",
+                           "example.SelSuite", skipped=True)
+            proc = self.run_check(root, rtemp, "2.12", "330", "ut1", "example.SelSuite")
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+
+    def test_worker_upload_requires_files_on_success_and_warns_on_early_failure(self):
+        text = self.WORKER.read_text()
+        self.assertIn("if-no-files-found: ${{ steps.test.outcome == 'success' && 'error' || 'warn' }}", text)

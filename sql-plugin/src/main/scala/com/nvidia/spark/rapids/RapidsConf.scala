@@ -145,6 +145,9 @@ object RapidsConf extends Logging with RapidsConfEntries {
 
   def getGpuTargetBatchSizeBytes(conf: SQLConf): Long = GPU_BATCH_SIZE_BYTES.get(conf)
 
+  def getParquetCacheRowGroupSizeBytes(conf: SQLConf): Long =
+    PARQUET_CACHE_ROW_GROUP_SIZE_BYTES.get(conf)
+
   def getMaxReadBatchSizeRows(conf: SQLConf): Int = MAX_READER_BATCH_SIZE_ROWS.get(conf)
 
   def getMaxReadBatchSizeBytes(conf: SQLConf): Long = MAX_READER_BATCH_SIZE_BYTES.get(conf)
@@ -936,6 +939,8 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val isParquetInt96WriteEnabled: Boolean = get(ENABLE_PARQUET_INT96_WRITE)
 
+  lazy val parquetCacheRowGroupSizeBytes: Long = get(PARQUET_CACHE_ROW_GROUP_SIZE_BYTES)
+
   lazy val parquetWriterRowGroupSizeRows: Option[Integer] =
     get(PARQUET_WRITER_ROW_GROUP_SIZE_ROWS)
 
@@ -1081,6 +1086,15 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val validateIcebergDeletionVectorCrc: Boolean =
     get(VALIDATE_ICEBERG_DELETION_VECTOR_CRC)
+
+  lazy val icebergDictionaryHeaderReadBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_HEADER_READ_BYTES).toInt
+
+  lazy val icebergDictionaryMaxInitialReadBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_MAX_INITIAL_READ_BYTES).toInt
+
+  lazy val icebergDictionaryMaxPageBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_MAX_PAGE_BYTES).toInt
 
   lazy val isIcebergWriteEnabled: Boolean = get(ENABLE_ICEBERG_WRITE)
 
