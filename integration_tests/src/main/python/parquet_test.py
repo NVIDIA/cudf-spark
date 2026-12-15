@@ -305,9 +305,9 @@ def test_parquet_read_estimate_limits_output_batches(spark_tmp_path):
 
     # Without a chunked reader the estimate caps a batch before the byte limit is reached.
     assert batches_for('false', 'true') > batches_for('false', 'false')
-    # Unset uses the estimate only when there is no chunked reader.
+    # Unset uses the estimate, with or without a chunked reader.
     assert batches_for('false', None) == batches_for('false', 'true')
-    assert batches_for('true', None) == batches_for('true', 'false')
+    assert batches_for('true', None) == batches_for('true', 'true')
 
 
 """

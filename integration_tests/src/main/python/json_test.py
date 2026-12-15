@@ -840,7 +840,7 @@ def test_from_json_map_with_invalid():
 @pytest.mark.parametrize('allow_single_quotes', ['true', 'false'])
 @pytest.mark.parametrize('allow_non_numeric_numbers', ['true', 'false'])
 @pytest.mark.parametrize('allow_unquoted_chars', ['true', 'false'])
-def test_from_json_map_with_options(allow_single_quotes,  
+def test_from_json_map_with_options(allow_single_quotes,
                                     allow_non_numeric_numbers,
                                     allow_unquoted_chars):
     # Test the input with:
@@ -849,20 +849,61 @@ def test_from_json_map_with_options(allow_single_quotes,
     #  - Numbers with leading zeros
     #  - Non-numeric numbers
     #  - Unquoted control characters in quoted strings
+    # Project through map_entries to verify exact key/value pairs in JSON document entry order.
     json_string_gen = StringGen(r'{"a": "[0-9]{0,5}"}') \
         .with_special_pattern(r"""{'a': "[0-9]{0,5}"}""", weight=50) \
         .with_special_pattern(r'{"a": 0[0-9]{0,5}}', weight=50) \
         .with_special_pattern(r'{"a": [+-]?(INF|Infinity|NaN)}', weight=50) \
         .with_special_pattern(r'{"(a|a\r\n\tb)": "(xyz|01\r\n\t23)"}', weight=50)
     options = {"allowSingleQuotes": allow_single_quotes,
-                # Cannot test `allowNumericLeadingZeros==true` because the GPU output always has
-                # leading zeros while the CPU output does not, thus test will always fail.
+               # Kept false instead of expanding the matrix: this flag only gates number-token
+               # acceptance, so leading-zero rows verify mutual rejection; true is covered by
+               # test_from_json_map_numeric.
                "allowNumericLeadingZeros": "false",
                "allowNonNumericNumbers": allow_non_numeric_numbers,
                "allowUnquotedControlChars": allow_unquoted_chars}
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark : unary_op_df(spark, json_string_gen, length=20) \
-            .select(f.from_json(f.col('a'), 'MAP<STRING,STRING>', options)),
+            .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>', options))),
+        conf=_enable_all_types_conf)
+
+@allow_non_gpu(*non_utc_allow)
+def test_from_json_map_numeric():
+    # With allowNumericLeadingZeros=true, GPU re-renders MAP<STRING,STRING> number tokens
+    # canonically to match Spark CPU (mirrors test_from_json_map_with_arrays_numeric). Uses
+    # map_entries to verify exact key/value pairs in JSON document entry order.
+    schema = StructType([StructField("a", StringType())])
+    data = [
+        ['{"a": 007, "b": -007}'],         # leading zeros: both render 7 / -7
+        ['{"a": -0, "b": -0.0}'],          # signed zero: -0 renders 0, -0.0 keeps the sign
+        ['{"a": 1.00000, "b": -1.00000}'], # float re-render: both render 1.0 / -1.0
+        ['{"a": 1e2, "b": 1e-2}'],         # exponents: both render 100.0 / 0.01
+    ]
+    options = {"allowNumericLeadingZeros": "true"}
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark : spark.createDataFrame(data, schema=schema) \
+            .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>', options))),
+        conf=_enable_all_types_conf)
+
+@allow_non_gpu(*non_utc_allow)
+def test_from_json_map_render():
+    # Covers MAP<STRING,STRING> rendering across value kinds (mirroring the
+    # test_from_json_map_with_arrays_* suite): unescaped strings, quoted non-numeric tokens,
+    # compact nested values, JSON null -> SQL NULL, and duplicate keys in document order.
+    # Numeric normalization is covered by test_from_json_map_numeric.
+    schema = StructType([StructField("a", StringType())])
+    data = [
+        ['{"a": "x\\"y", "b": "p\\\\q"}'], # escaped quote / backslash resolved
+        ['{"a": "\\u00e9"}'],              # unicode escape resolved
+        ['{"a": NaN, "b": Infinity, "c": -Infinity}'], # non-numeric tokens rendered quoted
+        ['{"a": {"x": 1}, "b": [1, 2]}'],  # nested values re-serialized compactly
+        ['{"a": null, "b": "z"}'],         # JSON null keeps its pair as a SQL NULL value
+        ['{"a": "1", "a": "2"}'],          # duplicate keys: every occurrence kept, document order
+    ]
+    options = {"allowNonNumericNumbers": "true"}
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark : spark.createDataFrame(data, schema=schema) \
+            .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>', options))),
         conf=_enable_all_types_conf)
 
 @allow_non_gpu('ProjectExec', 'JsonToStructs')
@@ -875,6 +916,80 @@ def test_from_json_map_fallback():
             .select(f.from_json(f.col('a'), 'MAP<STRING,INT>')),
         'JsonToStructs',
         conf=_enable_all_types_conf)
+
+# Explicit non-default maxNumLen falls back to CPU for map schemas because the GPU map renderer
+# enforces only the fixed default cap of 1000.
+@pytest.mark.skipif(is_before_spark_350(), reason="maxNumLen is a Spark 3.5.0+ option")
+@pytest.mark.parametrize('schema', ['MAP<STRING,STRING>', 'MAP<STRING,ARRAY<STRING>>'])
+@pytest.mark.parametrize('max_num_len,max_num_len_key', [
+    ('2', 'maxNumLen'),          # lowered cap
+    ('1200', 'maxNumLen'),       # raised cap
+    ('2', 'maxnumlen'),          # option keys are case-insensitive in Spark
+    ('1200', 'MAXNUMLEN'),
+])
+@allow_non_gpu('ProjectExec', 'JsonToStructs')
+def test_from_json_map_max_num_len_fallback(schema, max_num_len, max_num_len_key):
+    # Small cap-agnostic input ('1') verifies CPU fallback routing only; boundary digit-cap
+    # behavior is covered by test_from_json_map_1001_boundary_fallback.
+    json_string_gen = StringGen(r'{"a": "x", "b": 1}')
+    assert_gpu_fallback_collect(
+        lambda spark : unary_op_df(spark, json_string_gen) \
+            .select(f.from_json(f.col('a'), schema, {max_num_len_key: max_num_len})),
+        'JsonToStructs',
+        conf=_enable_all_types_conf)
+
+@allow_non_gpu(*non_utc_allow)
+@pytest.mark.skipif(is_before_spark_350(), reason="maxNumLen is a Spark 3.5.0+ option")
+@pytest.mark.parametrize('map_schema,data', [
+    ('MAP<STRING,STRING>', [['{"a": "x", "b": 1}']]),
+    ('MAP<STRING,ARRAY<STRING>>', [['{"a": ["x"], "b": ["1"]}']]),
+])
+def test_from_json_map_default_max_num_len_gpu(map_schema, data):
+    # Explicit maxNumLen=1000 matches the GPU map renderer's fixed default cap, so both map
+    # schemas and key casings stay on GPU without falling back.
+    schema = StructType([StructField("a", StringType())])
+    for key in ('maxNumLen', 'MAXNUMLEN'):
+        options = {key: '1000'}
+        assert_gpu_and_cpu_are_equal_collect(
+            lambda spark : spark.createDataFrame(data, schema=schema) \
+                .select(f.map_entries(f.from_json(f.col('a'), map_schema, options))),
+            conf=_enable_all_types_conf)
+
+@pytest.mark.skipif(is_before_spark_350(), reason="maxNumLen is a Spark 3.5.0+ option")
+@allow_non_gpu('ProjectExec', 'JsonToStructs')
+def test_from_json_map_1001_boundary_fallback():
+    # A 1001-digit integer is rejected by CPU at the default maxNumLen=1000 (matching the GPU's
+    # fixed 1000-digit cap) and accepted by CPU at maxNumLen=1001, so the maxNumLen=1001 query
+    # must fall back to CPU. The token is an unquoted 1001-digit integer (1 followed by 1000
+    # zeros); quoting it would make it a string token instead.
+    schema = StructType([StructField("a", StringType())])
+    expected_val = '1' + '0' * 1000
+    data = [['{"a": ' + expected_val + '}']]
+    cpu_default = with_cpu_session(
+        lambda spark : spark.createDataFrame(data, schema=schema) \
+            .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>', {}))) \
+            .collect(),
+        conf=_enable_all_types_conf)
+    assert len(cpu_default) == 1 and cpu_default[0][0] is None, \
+        "CPU must reject the 1001-digit number at default maxNumLen=1000: {}".format(cpu_default)
+    assert_gpu_fallback_collect(
+        lambda spark : spark.createDataFrame(data, schema=schema) \
+            .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>',
+                                              {'maxNumLen': '1001'}))),
+        'JsonToStructs',
+        conf=_enable_all_types_conf)
+    cpu_entries = with_cpu_session(
+        lambda spark : spark.createDataFrame(data, schema=schema) \
+            .select(f.map_entries(f.from_json(f.col('a'), 'MAP<STRING,STRING>',
+                                              {'maxNumLen': '1001'}))) \
+            .collect(),
+        conf=_enable_all_types_conf)
+    assert len(cpu_entries) == 1 and cpu_entries[0][0] is not None and \
+        len(cpu_entries[0][0]) == 1, \
+        "CPU must accept the 1001-digit number at maxNumLen=1001: {}".format(cpu_entries)
+    assert cpu_entries[0][0][0][1] == expected_val, \
+        "CPU should return the 1001-digit integer, got: {}".format(cpu_entries[0][0])
+
 
 @allow_non_gpu('ProjectExec', 'JsonToStructs')
 @pytest.mark.parametrize('schema', ['MAP<STRING,ARRAY<INT>>', 'MAP<STRING,ARRAY<DOUBLE>>'])
@@ -893,11 +1008,10 @@ def test_from_json_map_array_fallback(schema):
 def test_from_json_map_with_arrays_corner_cases():
     # Fixed literal inputs (not randomly generated) covering malformed and edge JSON for the
     # MAP<STRING,ARRAY<STRING>> path, asserting GPU == Spark CPU. The map is compared as
-    # map_entries(...) -- an array of <key,value> structs -- because the map-equality path in
-    # asserts.py only checks row-level null-ness, not the keys/values. Entry order is JSON document
-    # order on both engines (matching test_map_entries in map_test.py), so no sort is needed. Keys
-    # within a row are kept distinct; duplicate-key, escape, and non-string-element divergences live
-    # in the *_xfail probes below. All cases here are expected to match Spark CPU exactly.
+    # map_entries(...) -- an array of <key,value> structs -- to verify exact key/value pairs in
+    # JSON document entry order (matching test_map_entries in map_test.py), so no sort is needed.
+    # Keys within a row are kept distinct; duplicate-key, escape, and non-string-element cases live
+    # in the dedicated tests below. All cases here are expected to match Spark CPU exactly.
     schema = StructType([StructField("a", StringType())])
     many_keys = '{' + ', '.join('"k{}": ["v{}"]'.format(i, i) for i in range(10)) + '}'
     wide_inner = '{"a": [' + ', '.join('"e{}"'.format(i) for i in range(50)) + ']}'
@@ -933,7 +1047,7 @@ def test_from_json_map_with_arrays_corner_cases():
         ['{"a": ["x", "y", "z"]}'],      # basic multi-element
         ['{"a": [null, "x"]}'],          # literal-null element + non-null sibling
         ['{"a": [""]}'],                 # empty-string element
-        ['{"a": [1, 22, 333, 1.5, true, false]}'],   # scalar number/bool/decimal elements: raw text == Spark string coercion (verified xpass)
+        ['{"a": [1, 22, 333, 1.5, true, false]}'],   # scalar elements: canonical spellings match
         ['{"a": ["é", "日本"]}'],  # literal UTF-8 elements (no escape sequences)
         ['{ "a" : [ "x" , "y" ] }'],     # surrounding whitespace
         ['{"": ["x"]}'],                 # empty key
@@ -947,16 +1061,9 @@ def test_from_json_map_with_arrays_corner_cases():
         conf=_enable_all_types_conf)
 
 @allow_non_gpu(*non_utc_allow)
-@pytest.mark.xfail(reason="GPU keeps map array string elements as raw JSON (escapes not "
-                          "unescaped) while Spark unescapes them. This differs on all Spark "
-                          "versions: string elements are VALUE_STRING tokens unescaped via "
-                          "getText, so Spark 4.0 enableExactStringParsing does not apply. "
-                          "docs/compatibility.md 'JSON Normalization (String Types)'; "
-                          "https://github.com/NVIDIA/cudf-spark/issues/15240",
-                   strict=False)
-def test_from_json_map_with_arrays_escaped_xfail():
-    # Escaped quote/backslash and \\u escape sequences inside string elements: GPU keeps them
-    # verbatim, Spark unescapes -> documented divergence.
+def test_from_json_map_with_arrays_escaped():
+    # Escaped quote/backslash and \\u escape sequences inside string elements: the GPU unescapes
+    # them, matching Spark CPU.
     schema = StructType([StructField("a", StringType())])
     data = [
         ['{"a": ["x\\"y", "p\\\\q"]}'],
@@ -968,13 +1075,9 @@ def test_from_json_map_with_arrays_escaped_xfail():
         conf=_enable_all_types_conf)
 
 @allow_non_gpu(*non_utc_allow)
-@pytest.mark.xfail(reason="Duplicate map keys: GPU keeps every occurrence (dense). On Spark 3.5.x "
-                          "from_json also keeps duplicates so this currently XPASSES under map_entries, "
-                          "but the behavior is mapKeyDedupPolicy/version-sensitive (later Spark may "
-                          "last-wins or raise), so it is left as a non-strict probe rather than a hard "
-                          "assertion. docs/compatibility.md duplicate-key note.",
-                   strict=False)
-def test_from_json_map_with_arrays_duplicate_keys_xfail():
+def test_from_json_map_with_arrays_duplicate_keys():
+    # Duplicate map keys: both GPU and Spark from_json keep every occurrence in JSON document
+    # order (see docs/compatibility.md).
     schema = StructType([StructField("a", StringType())])
     data = [['{"a": ["1"], "a": ["2", "3"]}']]
     assert_gpu_and_cpu_are_equal_collect(
@@ -983,16 +1086,9 @@ def test_from_json_map_with_arrays_duplicate_keys_xfail():
         conf=_enable_all_types_conf)
 
 @allow_non_gpu(*non_utc_allow)
-@pytest.mark.xfail(reason="Nested object/array elements: the GPU returns each element's raw JSON "
-                          "substring, while Spark re-serializes them (whitespace and key formatting "
-                          "normalized). This differs on ALL Spark versions: from_json on a string "
-                          "column parses via a Reader (CreateJacksonParser.utf8String), so Spark "
-                          "4.0's enableExactStringParsing raw-bytes path (which requires a "
-                          "byte[]/file source) is unreachable and the CPU always re-serializes "
-                          "non-string tokens. docs/compatibility.md 'from_json Function'; "
-                          "https://github.com/NVIDIA/cudf-spark/issues/15240",
-                   strict=False)
-def test_from_json_map_with_arrays_nested_elements_xfail():
+def test_from_json_map_with_arrays_nested_elements():
+    # Nested object/array elements: the GPU re-serializes them compactly (whitespace and key
+    # formatting normalized), matching Spark CPU's re-serialization.
     schema = StructType([StructField("a", StringType())])
     data = [
         ['{"a": [{"x": 1}]}'],
@@ -1006,23 +1102,14 @@ def test_from_json_map_with_arrays_nested_elements_xfail():
 @allow_non_gpu(*non_utc_allow)
 @pytest.mark.skipif(is_before_spark_400(),
                     reason="spark.sql.json.enableExactStringParsing exists only in Spark 4.0+")
-@pytest.mark.xfail(reason="Regression guard that enableExactStringParsing is a no-op for from_json "
-                          "on a string column: with the option explicitly false the GPU raw "
-                          "elements diverge from the CPU exactly as they do with the default true, "
-                          "because from_json parses via a Reader (CreateJacksonParser.utf8String) "
-                          "and the option's raw-bytes path only applies to byte[]/file sources. "
-                          "docs/compatibility.md 'from_json Function'; "
-                          "https://github.com/NVIDIA/cudf-spark/issues/15240",
-                   strict=False)
-def test_from_json_map_with_arrays_exact_string_parsing_off_xfail():
-    # Spark 4.0+ only: force enableExactStringParsing=false to confirm the option is a no-op for
-    # from_json on a string column -- the CPU re-serializes non-string tokens (so the GPU raw
-    # elements still diverge) exactly as with the default true, because the option's raw-bytes path
-    # is unreachable for a Reader source.
+def test_from_json_map_with_arrays_exact_string_parsing_off():
+    # Spark 4.0+ only: confirm enableExactStringParsing=false is a no-op for from_json on a string
+    # column. Because from_json parses via a Reader (not byte[]/file), the raw-bytes path is
+    # unreachable and GPU matches CPU identically to the default true.
     schema = StructType([StructField("a", StringType())])
     data = [
-        ['{"a": [{"x": 1}]}'],       # nested object: GPU raw vs CPU re-serialized
-        ['{"a": [007, 1.00000]}'],   # numbers: GPU raw token vs CPU re-rendered
+        ['{"a": [{"x": 1}]}'],       # nested object: both re-serialize compactly
+        ['{"a": [007, 1.00000]}'],   # numbers: both re-render canonically
     ]
     options = {"allowNumericLeadingZeros": "true"}
     conf = copy_and_update(_enable_all_types_conf,
@@ -1033,21 +1120,15 @@ def test_from_json_map_with_arrays_exact_string_parsing_off_xfail():
         conf=conf)
 
 @allow_non_gpu(*non_utc_allow)
-@pytest.mark.xfail(reason="GPU keeps raw JSON number tokens; Spark re-renders them, so "
-                          "non-canonical spellings differ (007->7, 1.00000->1.0, 1e2->100.0). "
-                          "This differs on ALL Spark versions: from_json on a string column parses "
-                          "via a Reader (CreateJacksonParser.utf8String), so Spark 4.0's "
-                          "enableExactStringParsing raw-bytes path (which requires a byte[]/file "
-                          "source) is unreachable and the CPU always re-renders numbers via "
-                          "copyCurrentStructure. docs/compatibility.md 'from_json Function'; "
-                          "https://github.com/NVIDIA/cudf-spark/issues/15240",
-                   strict=False)
-def test_from_json_map_with_arrays_numeric_xfail():
-    # allowNumericLeadingZeros makes 007 parseable; floats diverge under default options.
+def test_from_json_map_with_arrays_numeric():
+    # allowNumericLeadingZeros makes 007 parseable; the GPU re-renders number tokens canonically,
+    # matching Spark CPU (007 -> 7, 1.00000 -> 1.0, 1e2 -> 100.0).
     schema = StructType([StructField("a", StringType())])
     data = [
-        ['{"a": [007]}'],            # leading zeros: GPU "007" vs Spark "7"
-        ['{"a": [1.00000, 1e2]}'],   # float re-render: GPU "1.00000"/"1e2" vs Spark "1.0"/"100.0"
+        ['{"a": [007]}'],            # leading zeros: both render 7
+        ['{"a": [-007]}'],           # negative leading zeros: sign kept, both render -7
+        ['{"a": [1.00000, 1e2]}'],   # float re-render: both render 1.0 / 100.0
+        ['{"a": [-1.00000, 1e-2]}'], # negative float / negative exponent: -1.0 / 0.01
     ]
     options = {"allowNumericLeadingZeros": "true"}
     assert_gpu_and_cpu_are_equal_collect(
@@ -1063,9 +1144,9 @@ def test_from_json_map_with_arrays_options(allow_single_quotes, allow_unquoted_c
     # MAP<STRING,ARRAY<STRING>> dispatch, proving the parser options reach the array path. Inputs
     # exercise single-quoted strings and literal control chars in elements; when an option is off
     # both engines reject its input alike (bad record -> null), so every combo stays GPU==CPU.
-    # allowNumericLeadingZeros stays false and allowNonNumericNumbers is not toggled here: where
-    # either would accept the token the GPU keeps it raw while Spark re-renders/quotes it -- the
-    # test_from_json_map_with_arrays_numeric_xfail / _nonnumeric_xfail probes cover those.
+    # allowNumericLeadingZeros stays false and allowNonNumericNumbers is not toggled here: the
+    # test_from_json_map_with_arrays_numeric / _nonnumeric tests cover the rendering of tokens
+    # those options accept.
     json_string_gen = StringGen(r'{"a": \["[0-9]{0,5}"\]}') \
         .with_special_pattern(r"""{'a': \['[0-9]{0,5}'\]}""", weight=50) \
         .with_special_pattern(r'{"(a|a\r\n\tb)": \["(xyz|01\r\n\t23)"\]}', weight=50)
@@ -1077,19 +1158,9 @@ def test_from_json_map_with_arrays_options(allow_single_quotes, allow_unquoted_c
         conf=_enable_all_types_conf)
 
 @allow_non_gpu(*non_utc_allow)
-@pytest.mark.xfail(reason="GPU keeps the bare NaN/Infinity token under allowNonNumericNumbers; "
-                          "Spark re-serializes non-numeric numbers as quoted strings (NaN -> "
-                          "'NaN', Infinity -> 'Infinity'), so the elements differ. This differs on "
-                          "ALL Spark versions: from_json on a string column parses via a Reader "
-                          "(CreateJacksonParser.utf8String), so Spark 4.0's enableExactStringParsing "
-                          "raw-bytes path (which requires a byte[]/file source) is unreachable and "
-                          "the CPU always re-serializes non-string tokens. docs/compatibility.md "
-                          "'from_json Function'; "
-                          "https://github.com/NVIDIA/cudf-spark/issues/15240",
-                   strict=False)
-def test_from_json_map_with_arrays_nonnumeric_xfail():
-    # allowNonNumericNumbers=true makes NaN/Infinity parseable; the GPU emits the bare token whereas
-    # Spark quotes it (verified GPU ['NaN','Infinity'] vs CPU ['"NaN"','"Infinity"']).
+def test_from_json_map_with_arrays_nonnumeric():
+    # allowNonNumericNumbers=true makes NaN/Infinity parseable; the GPU re-serializes the bare
+    # token as a quoted string (NaN -> "NaN", Infinity -> "Infinity"), matching Spark CPU.
     schema = StructType([StructField("a", StringType())])
     data = [
         ['{"a": [NaN, Infinity]}'],   # bare non-numeric tokens

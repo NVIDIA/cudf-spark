@@ -185,7 +185,7 @@ def command_context(call, cluster_id):
                   file=sys.stderr, flush=True)
 
 
-def run_driver(query, payload, sha256, formatter, *, deadline_seconds=7200, label="build/test"):
+def run_driver(query, payload, sha256, formatter, *, deadline_seconds=7200, label="workload"):
     """Run reviewed Python once. Return its report and bounded post-run console pages.
 
     The caller supplies trusted payload/formatter text and its expected payload hash.
@@ -214,7 +214,7 @@ print(json.dumps({{"started": True}}))
 """
     started = query(setup)
     if not isinstance(started, dict) or started.get("started") is not True:
-        raise RuntimeError("Driver did not confirm build process launch; not resubmitting")
+        raise RuntimeError(f"Driver did not confirm {label} launch; not resubmitting")
     print(f"Started {label}; waiting for completion", flush=True)
     last_notice = 0
     start = time.monotonic()
@@ -225,14 +225,14 @@ print(json.dumps({{"started": True}}))
                 raise ValueError("Invalid driver process exit code")
             break
         if time.monotonic() >= last_notice:
-            print(f"Build/test process still running ({int(time.monotonic() - start)}s elapsed)", flush=True)
+            print(f"Databricks {label} still running ({int(time.monotonic() - start)}s elapsed)", flush=True)
             last_notice = time.monotonic() + 60
         time.sleep(15)
     else:
-        raise RuntimeError("Driver build/test process exceeded its deadline")
+        raise RuntimeError(f"Databricks {label} exceeded its {deadline_seconds}s deadline")
 
     if rc:
-        result = {"ok": False, "exit": rc if rc >= 0 else 128 - rc, "lines": [f"Driver build process exit {rc}"]}
+        result = {"ok": False, "exit": rc if rc >= 0 else 128 - rc, "lines": [f"Driver {label} process exit {rc}"]}
     else:
         result = query("""
 import stat
@@ -246,14 +246,14 @@ try:
             raise ValueError()
         _ci_report = json.loads(raw)
 except (OSError, ValueError):
-    _ci_report = {"ok":False,"lines":["Driver exited without a complete build report"]}
+    _ci_report = {"ok":False,"lines":["Driver exited without a complete report"]}
 print(json.dumps(_ci_report))
 """)
     if not isinstance(result, dict) or type(result.get("ok")) is not bool:
         raise ValueError("Invalid driver result")
     passed = result["ok"]
     snapshot = {k: [] for k in CHANNELS}
-    print("Final driver console: " + ("success tails" if passed else "failure tails and diagnostic evidence"), flush=True)
+    print(f"Final {label} console: " + ("success tails" if passed else "failure tails and diagnostic evidence"), flush=True)
     # Fetch small pages. A truncated command response would discard the entire JSON tail.
     try:
         counts = query(f"""
