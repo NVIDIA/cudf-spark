@@ -22,22 +22,26 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.HostMemoryBuffer
+import ai.rapids.cudf.{ColumnVector, HostMemoryBuffer, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.io.async.{AsyncMetrics, AsyncResult, AsyncRunner, FastReleaseResult}
 import com.nvidia.spark.rapids.parquet._
 import com.nvidia.spark.rapids.shims.PartitionedFileUtilsShim
+import com.nvidia.spark.rapids.spill.SpillFramework
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.schema.{MessageType, Type}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.TaskContext
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.datasources.PartitionedFile
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.sources.Filter
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
@@ -403,6 +407,194 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
           assert(reader.hostBuffers.forall(_.getRefCount == 0))
         }
       }
+    }
+  }
+
+  private case class TestCoalescingBlock(values: Seq[Int]) extends DataBlockBase {
+    override def getRowCount: Long = values.size.toLong
+    override def getReadDataSize: Long = values.size.toLong * 4L
+    override def getBlockSize: Long = values.size.toLong * 4L
+  }
+
+  private case class TestCoalescingSingleBlock(
+      override val filePath: Path,
+      override val partitionValues: InternalRow,
+      override val dataBlock: TestCoalescingBlock,
+      override val readSchema: StructType,
+      splitAfter: Boolean = false) extends SingleDataBlockInfo {
+    override val schema: SchemaBase = new SchemaBase {
+      override def isEmpty: Boolean = false
+    }
+    override val extraInfo: ExtraInfo = new ExtraInfo {}
+  }
+
+  private class CoalescingSkippedFileReader(
+      blocks: Seq[TestCoalescingSingleBlock],
+      skippedFiles: Set[Path],
+      partSchema: StructType)
+      extends MultiFileCoalescingPartitionReaderBase(
+        new Configuration(false),
+        blocks,
+        partSchema,
+        maxReadBatchSizeRows = 1000,
+        maxReadBatchSizeBytes = 1L << 20,
+        targetBatchSizeBytes = 1L << 20,
+        maxGpuColumnSizeBytes = 1L << 20,
+        skipReadEstimate = true,
+        poolConf = new ThreadPoolConfBuilder(2, false, 1L << 20, 10000L, false).build(),
+        execMetrics = Map("bufferTime" -> NoopMetric)) {
+
+    val updatedChunks = ArrayBuffer[Seq[Path]]()
+    val preparedChunks = ArrayBuffer[Seq[Path]]()
+
+    override def checkIfNeedToSplitDataBlock(
+        currentBlockInfo: SingleDataBlockInfo,
+        nextBlockInfo: SingleDataBlockInfo): Boolean = {
+      currentBlockInfo.asInstanceOf[TestCoalescingSingleBlock].splitAfter
+    }
+
+    override def calculateEstimatedBlocksOutputSize(batchContext: BatchContext): Long = {
+      val dataBytes = batchContext.origChunkedBlocks.values.flatten.map(_.getBlockSize).sum
+      Math.max(4L, dataBytes)
+    }
+
+    override def calculateFinalBlocksOutputSize(
+        footerOffset: Long,
+        blocks: collection.Seq[DataBlockBase],
+        batchContext: BatchContext): Long = {
+      val count = blocks.map(_.getRowCount).sum.toInt
+      4L + count * 4L
+    }
+
+    override def writeFileHeader(buffer: HostMemoryBuffer, batchContext: BatchContext): Long = 0L
+
+    override def writeFileFooter(
+        buffer: HostMemoryBuffer,
+        bufferSize: Long,
+        footerOffset: Long,
+        blocks: Seq[DataBlockBase],
+        batchContext: BatchContext): (HostMemoryBuffer, Long) = {
+      val allValues = blocks.flatMap(_.asInstanceOf[TestCoalescingBlock].values)
+      val size = 4L + allValues.size * 4L
+      val outBuf = withResource(buffer) { _ =>
+        closeOnExcept(HostMemoryBuffer.allocate(size)) { hmb =>
+          hmb.setInt(0, allValues.size)
+          allValues.zipWithIndex.foreach { case (v, i) =>
+            hmb.setInt(4L + i * 4L, v)
+          }
+          hmb
+        }
+      }
+      (outBuf, size)
+    }
+
+    override def getBatchRunner(
+        tc: TaskContext,
+        file: Path,
+        outhmb: HostMemoryBuffer,
+        blocks: ArrayBuffer[DataBlockBase],
+        offset: Long,
+        batchContext: BatchContext): AsyncRunner[(Seq[DataBlockBase], Long)] = {
+      AsyncRunner.newUnboundedTask(() => {
+        withResource(outhmb) { _ =>
+          if (skippedFiles.contains(file)) {
+            (Seq.empty, 0L)
+          } else {
+            (blocks.toSeq, blocks.map(_.getBlockSize).sum)
+          }
+        }
+      })
+    }
+
+    override def getFileFormatShortName: String = "TEST"
+
+    override protected def onChunkFilesUpdated(meta: CurrentChunkMeta): CurrentChunkMeta = {
+      updatedChunks += meta.currentChunk.groupsByFile.keys.toSeq
+      meta
+    }
+
+    override protected def prepareForDecode(meta: CurrentChunkMeta): CurrentChunkMeta = {
+      preparedChunks += meta.currentChunk.groupsByFile.keys.toSeq
+      meta
+    }
+
+    override def readBufferToTablesAndClose(
+        dataBuffer: HostMemoryBuffer,
+        dataSize: Long,
+        clippedSchema: SchemaBase,
+        readSchema: StructType,
+        extraInfo: ExtraInfo): GpuDataProducer[Table] = {
+      val values = withResource(dataBuffer) { buf =>
+        val count = buf.getInt(0)
+        (0 until count).map(i => buf.getInt(4L + i * 4L)).toArray
+      }
+      val table = withResource(ColumnVector.fromInts(values: _*)) { col =>
+        new Table(col)
+      }
+      new SingleGpuDataProducer(table)
+    }
+  }
+
+  private def readAllIntPairs(reader: MultiFileCoalescingPartitionReaderBase): Seq[(Int, Int)] = {
+    val rows = ArrayBuffer[(Int, Int)]()
+    while (reader.next()) {
+      withResource(reader.get()) { batch =>
+        val idCol = batch.column(0).asInstanceOf[GpuColumnVector].getBase
+        val partCol = batch.column(1).asInstanceOf[GpuColumnVector].getBase
+        withResource(idCol.copyToHost()) { hostIds =>
+          withResource(partCol.copyToHost()) { hostParts =>
+            for (i <- 0 until batch.numRows()) {
+              rows += ((hostIds.getInt(i), hostParts.getInt(i)))
+            }
+          }
+        }
+      }
+    }
+    rows.toSeq
+  }
+
+  test("coalescing reader refreshes chunk metadata and partition values when files are skipped") {
+    val readSchema = StructType(Seq(StructField("id", IntegerType, nullable = false)))
+    val partSchema = StructType(Seq(StructField("p", IntegerType, nullable = false)))
+    val f1 = new Path("file:///tmp/p=1/f1")
+    val f2 = new Path("file:///tmp/p=2/f2")
+    val f3 = new Path("file:///tmp/p=3/f3")
+    val f4 = new Path("file:///tmp/p=4/f4")
+    val blocks = Seq(
+      TestCoalescingSingleBlock(f1, InternalRow(1), TestCoalescingBlock(Seq(10, 11)), readSchema),
+      TestCoalescingSingleBlock(f2, InternalRow(2), TestCoalescingBlock(Seq(20, 21)), readSchema),
+      TestCoalescingSingleBlock(f3, InternalRow(3), TestCoalescingBlock(Seq(30, 31)),
+        readSchema, splitAfter = true),
+      TestCoalescingSingleBlock(f4, InternalRow(4), TestCoalescingBlock(Seq(40, 41)), readSchema))
+
+    SparkSession.builder.appName("multiFileReaderTests").master("local[1]").getOrCreate()
+    GpuSemaphore.shutdown()
+    GpuSemaphore.initialize(1)
+    GpuDeviceManager.setRmmTaskInitEnabled(false)
+    val tc = new MockTaskContext(1L, 0)
+    TrampolineUtil.setTaskContext(tc)
+    try {
+      // Skip the first file in chunk 1: surviving rows in f2 and f3 must keep p=2 and p=3.
+      val handlesBefore = SpillFramework.stores.hostStore.numHandles
+      withResource(new CoalescingSkippedFileReader(blocks, Set(f1), partSchema)) { reader =>
+        val actual = readAllIntPairs(reader)
+        assert(actual === Seq((20, 2), (21, 2), (30, 3), (31, 3), (40, 4), (41, 4)))
+        assert(reader.updatedChunks.toSeq === Seq(Seq(f2, f3)))
+        assert(reader.preparedChunks.toSeq === Seq(Seq(f2, f3), Seq(f4)))
+      }
+      assert(SpillFramework.stores.hostStore.numHandles == handlesBefore)
+
+      // Skip all files in chunk 1: reader must skip empty chunk cleanly and emit chunk 2 with p=4.
+      withResource(new CoalescingSkippedFileReader(blocks, Set(f1, f2, f3), partSchema)) { reader =>
+        val actual = readAllIntPairs(reader)
+        assert(actual === Seq((40, 4), (41, 4)))
+        assert(reader.updatedChunks.isEmpty)
+        assert(reader.preparedChunks.toSeq === Seq(Seq(f4)))
+      }
+      assert(SpillFramework.stores.hostStore.numHandles == handlesBefore)
+    } finally {
+      GpuSemaphore.releaseIfNecessary(tc)
+      TrampolineUtil.unsetTaskContext()
     }
   }
 }

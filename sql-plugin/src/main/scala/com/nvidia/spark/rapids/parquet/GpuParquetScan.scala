@@ -2802,6 +2802,10 @@ abstract class MultiFileCoalescingParquetPartitionReaderBase(
     augmentChunkMeta(meta)
   }
 
+  override protected def onChunkFilesUpdated(meta: CurrentChunkMeta): CurrentChunkMeta = {
+    augmentChunkMeta(meta)
+  }
+
   /**
    * Extension point called after each batch is assembled by [[populateCurrentBlockChunk():*]].
    * Subclasses override this to inject additional per-batch metadata (e.g. DV entries) into

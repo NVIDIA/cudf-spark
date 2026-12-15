@@ -1098,9 +1098,22 @@ abstract class MultiFileCoalescingPartitionReaderBase(
     val allPartValues: Array[InternalRow] =
       groupsByFile.values.map(_.partitionValue).toArray
     def isEmpty: Boolean = groupsByFile.isEmpty
+
+    def filterFiles(includedFiles: Path => Boolean): FileMajorBlockChunk = {
+      val filtered = LinkedHashMap[Path, FileBlockGroupWithPartition]()
+      groupsByFile.foreach { case (path, group) =>
+        if (includedFiles(path)) {
+          filtered += path -> group
+        }
+      }
+      new FileMajorBlockChunk(filtered)
+    }
   }
 
   protected object FileMajorBlockChunk {
+    def empty: FileMajorBlockChunk =
+      new FileMajorBlockChunk(LinkedHashMap.empty[Path, FileBlockGroupWithPartition])
+
     /**
      * Builds a chunk by grouping the given blocks by file path.
      * rowsPerPartition and allPartValues are computed from the groups.
@@ -1317,6 +1330,15 @@ abstract class MultiFileCoalescingPartitionReaderBase(
   def startNewBufferRetry: Unit = ()
 
   /**
+   * Hook called when one or more files in the current chunk were skipped during
+   * [[readPartFiles]] (e.g., due to ignoreMissingFiles or ignoreCorruptFiles) so
+   * subclasses can refresh per-file metadata derived from [[CurrentChunkMeta.currentChunk]]
+   * before [[prepareForDecode]] runs.
+   * Default implementation returns the meta unchanged.
+   */
+  protected def onChunkFilesUpdated(meta: CurrentChunkMeta): CurrentChunkMeta = meta
+
+  /**
    * Hook called after the copy phase (readPartFiles) completes, before GPU decode.
    * Subclasses override to perform additional per-batch preparation using the copied buffer
    * The returned [[CurrentChunkMeta]] replaces the input for all subsequent decode operations.
@@ -1386,23 +1408,33 @@ abstract class MultiFileCoalescingPartitionReaderBase(
       if (meta.currentChunk.isEmpty) {
         (CachedGpuBatchIterator(EmptyTableReader, colTypes), meta, meta.rowsPerPartition)
       } else {
-        val dataBuffer = readPartFiles(meta.currentChunk, meta.clippedSchema)
-        if (dataBuffer.length == 0) {
-          dataBuffer.close()
-          (CachedGpuBatchIterator(EmptyTableReader, colTypes), meta, meta.rowsPerPartition)
-        } else {
-          val decodeMeta = closeOnExcept(dataBuffer) { _ => prepareForDecode(meta) }
-          val effectiveRows = getRowsPerPartition(
-            decodeMeta.rowsPerPartition, decodeMeta.allPartValues, decodeMeta.extraInfo)
-          startNewBufferRetry
-          val iter = RmmRapidsRetryIterator.withRetryNoSplit(
-              Seq[AutoCloseable](dataBuffer, decodeMeta.extraInfo)) { _ =>
-            val dataBuf = dataBuffer.getDataHostBuffer()
-            val tableReader = readBufferToTablesAndClose(dataBuf, dataBuf.getLength,
-              decodeMeta.clippedSchema, decodeMeta.readSchema, decodeMeta.extraInfo)
-            CachedGpuBatchIterator(tableReader, colTypes)
-          }
-          (iter, decodeMeta, effectiveRows)
+        val (dataBufferOpt, effectiveChunk) = readPartFiles(meta.currentChunk, meta.clippedSchema)
+        dataBufferOpt match {
+          case Some(dataBuffer) if dataBuffer.length > 0 =>
+            val decodeMeta = closeOnExcept(dataBuffer) { _ =>
+              val updatedMeta = if (effectiveChunk eq meta.currentChunk) {
+                meta
+              } else {
+                onChunkFilesUpdated(meta.copy(currentChunk = effectiveChunk))
+              }
+              prepareForDecode(updatedMeta)
+            }
+            val effectiveRows = getRowsPerPartition(
+              decodeMeta.rowsPerPartition, decodeMeta.allPartValues, decodeMeta.extraInfo)
+            startNewBufferRetry
+            val iter = RmmRapidsRetryIterator.withRetryNoSplit(
+                Seq[AutoCloseable](dataBuffer, decodeMeta.extraInfo)) { _ =>
+              val dataBuf = dataBuffer.getDataHostBuffer()
+              val tableReader = readBufferToTablesAndClose(dataBuf, dataBuf.getLength,
+                decodeMeta.clippedSchema, decodeMeta.readSchema, decodeMeta.extraInfo)
+              CachedGpuBatchIterator(tableReader, colTypes)
+            }
+            (iter, decodeMeta, effectiveRows)
+          case maybeBuf =>
+            maybeBuf.foreach(_.close())
+            val emptyMeta = meta.copy(currentChunk = FileMajorBlockChunk.empty)
+            (CachedGpuBatchIterator(EmptyTableReader, colTypes), emptyMeta,
+              emptyMeta.rowsPerPartition)
         }
       }
     }
@@ -1412,11 +1444,12 @@ abstract class MultiFileCoalescingPartitionReaderBase(
    * Read all data blocks into HostMemoryBuffer
    * @param chunk the file-major data blocks to be read
    * @param clippedSchema the clipped schema is used to calculate the estimated output size
-   * @return the HostMemoryBuffer
+   * @return the optional HostMemoryBuffer (None if all files were skipped) and the
+   *         effective chunk containing only files whose blocks were copied
    */
   private def readPartFiles(
       chunk: FileMajorBlockChunk,
-      clippedSchema: SchemaBase): SpillableHostBuffer = {
+      clippedSchema: SchemaBase): (Option[SpillableHostBuffer], FileMajorBlockChunk) = {
 
     NvtxIdWithMetrics(NvtxRegistry.BUFFER_FILE_SPLIT, metrics("bufferTime")) {
       val filesAndBlocks = LinkedHashMap[Path, ArrayBuffer[DataBlockBase]]()
@@ -1428,7 +1461,7 @@ abstract class MultiFileCoalescingPartitionReaderBase(
         }
         filesAndBlocks += file -> dataBlocks
       }
-      val tasks = new java.util.ArrayList[Future[AsyncResult[(Seq[DataBlockBase], Long)]]]()
+      val tasks = new java.util.ArrayList[(Path, Future[AsyncResult[(Seq[DataBlockBase], Long)]])]()
 
       val batchContext = createBatchContext(filesAndBlocks, clippedSchema)
       // First, estimate the output file size for the initial allocating.
@@ -1437,89 +1470,108 @@ abstract class MultiFileCoalescingPartitionReaderBase(
       val initBuf = withRetryNoSplit[HostMemoryBuffer] {
         HostMemoryBuffer.allocate(initTotalSize)
       }
-      val (buffer, bufferSize, footerOffset, outBlocks) =
-        closeOnExcept(initBuf) { hmb =>
-          // Second, write header
-          var offset = writeFileHeader(hmb, batchContext)
+      val readResult = closeOnExcept(initBuf) { hmb =>
+        // Second, write header
+        var offset = writeFileHeader(hmb, batchContext)
 
-          val allOutputBlocks = scala.collection.mutable.ArrayBuffer[DataBlockBase]()
-          val tc = TaskContext.get
-          val threadPool = MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf)
-          filesAndBlocks.foreach { case (file, blocks) =>
-            val fileBlockSize = blocks.map(_.getBlockSize).sum
-            // use a single buffer and slice it up for different files if we need
-            val outLocal = hmb.slice(offset, fileBlockSize)
-            // Third, copy the blocks for each file in parallel using background threads
-            val runner = getBatchRunner(tc, file, outLocal, blocks, offset, batchContext)
-            MultiFileReaderUtils.attachFilePathToMissingFile(runner, file)
-            tasks.add(threadPool.submit(runner))
-            offset += fileBlockSize
-          }
+        val allOutputBlocks = scala.collection.mutable.ArrayBuffer[DataBlockBase]()
+        val survivingFiles = scala.collection.mutable.HashSet[Path]()
+        val tc = TaskContext.get
+        val threadPool = MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf)
+        filesAndBlocks.foreach { case (file, blocks) =>
+          val fileBlockSize = blocks.map(_.getBlockSize).sum
+          // use a single buffer and slice it up for different files if we need
+          val outLocal = hmb.slice(offset, fileBlockSize)
+          // Third, copy the blocks for each file in parallel using background threads
+          val runner = getBatchRunner(tc, file, outLocal, blocks, offset, batchContext)
+          MultiFileReaderUtils.attachFilePathToMissingFile(runner, file)
+          tasks.add((file, threadPool.submit(runner)))
+          offset += fileBlockSize
+        }
 
-          for (future <- tasks.asScala) {
-            val (blocks, bytesRead) = future.get().data
+        for ((file, future) <- tasks.asScala) {
+          val (blocks, bytesRead) = future.get().data
+          if (blocks.nonEmpty) {
             allOutputBlocks ++= blocks
-            TrampolineUtil.incBytesRead(inputMetrics, bytesRead)
+            survivingFiles += file
           }
+          TrampolineUtil.incBytesRead(inputMetrics, bytesRead)
+        }
 
+        if (allOutputBlocks.isEmpty) {
+          hmb.close()
+          None
+        } else {
+          val effectiveChunk = if (survivingFiles.size == chunk.groupsByFile.size) {
+            chunk
+          } else {
+            chunk.filterFiles(survivingFiles.contains)
+          }
           // Fourth, calculate the final buffer size
           val finalBufferSize = calculateFinalBlocksOutputSize(offset, allOutputBlocks.toSeq,
             batchContext)
 
-          (hmb, finalBufferSize, offset, allOutputBlocks.toSeq)
+          Some((hmb, finalBufferSize, offset, allOutputBlocks.toSeq, effectiveChunk))
         }
+      }
 
-      // The footer size can change vs the initial estimated because we are combining more
-      // blocks and offsets are larger, check to make sure we allocated enough memory before
-      // writing. Not sure how expensive this is, we could throw exception instead if the
-      // written size comes out > then the estimated size.
-      var buf: HostMemoryBuffer = buffer
-      val totalBufferSize = if (bufferSize > initTotalSize) {
-        // Just ensure to close buffer when there is an exception
-        closeOnExcept(buffer) { _ =>
-          logWarning(s"The original estimated size $initTotalSize is too small, " +
-            s"reallocating and copying data to bigger buffer size: $bufferSize")
-        }
-        // Copy the old buffer to a new allocated bigger buffer and close the old buffer
-        buf = withResource(buffer) { _ =>
-          withResource(new HostMemoryInputStream(buffer, footerOffset)) { in =>
-            // realloc memory and copy
-            val newBuf = withRetryNoSplit[HostMemoryBuffer] {
-              HostMemoryBuffer.allocate(bufferSize)
+      readResult match {
+        case None =>
+          (None, FileMajorBlockChunk.empty)
+        case Some((buffer, bufferSize, footerOffset, outBlocks, effectiveChunk)) =>
+          // The footer size can change vs the initial estimated because we are combining more
+          // blocks and offsets are larger, check to make sure we allocated enough memory before
+          // writing. Not sure how expensive this is, we could throw exception instead if the
+          // written size comes out > then the estimated size.
+          var buf: HostMemoryBuffer = buffer
+          val totalBufferSize = if (bufferSize > initTotalSize) {
+            // Just ensure to close buffer when there is an exception
+            closeOnExcept(buffer) { _ =>
+              logWarning(s"The original estimated size $initTotalSize is too small, " +
+                s"reallocating and copying data to bigger buffer size: $bufferSize")
             }
-            closeOnExcept(newBuf) { newhmb =>
-              withResource(new HostMemoryOutputStream(newhmb)) { out =>
-                IOUtils.copy(in, out)
+            // Copy the old buffer to a new allocated bigger buffer and close the old buffer
+            buf = withResource(buffer) { _ =>
+              withResource(new HostMemoryInputStream(buffer, footerOffset)) { in =>
+                // realloc memory and copy
+                val newBuf = withRetryNoSplit[HostMemoryBuffer] {
+                  HostMemoryBuffer.allocate(bufferSize)
+                }
+                closeOnExcept(newBuf) { newhmb =>
+                  withResource(new HostMemoryOutputStream(newhmb)) { out =>
+                    IOUtils.copy(in, out)
+                  }
+                  newhmb
+                }
               }
-              newhmb
+            }
+            bufferSize
+          } else {
+            initTotalSize
+          }
+
+          // Fifth, write footer,
+          // The implementation should be in charge of closing buf when there is an exception
+          // thrown, Closing the original buf and returning a new allocated buffer is allowed,
+          // but there is no reason to do that.
+          // If you have to do this, please think about to add other abstract methods first.
+          val (finalBuffer, finalBufferSize) = writeFileFooter(buf, totalBufferSize, footerOffset,
+            outBlocks, batchContext)
+
+          closeOnExcept(finalBuffer) { _ =>
+            // triple check we didn't go over memory
+            if (finalBufferSize > totalBufferSize) {
+              throw new QueryExecutionException(s"Calculated buffer size $totalBufferSize is to " +
+                s"small, actual written: ${finalBufferSize}")
             }
           }
-        }
-        bufferSize
-      } else {
-        initTotalSize
+          logDebug(s"$getFileFormatShortName Coalescing reading estimates the initTotalSize:" +
+            s" $initTotalSize, and the true size: $finalBufferSize")
+          val spillableBuf = SpillableHostBuffer(finalBuffer,
+            finalBufferSize,
+            SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+          (Some(spillableBuf), effectiveChunk)
       }
-
-      // Fifth, write footer,
-      // The implementation should be in charge of closing buf when there is an exception thrown,
-      // Closing the original buf and returning a new allocated buffer is allowed, but there is no
-      // reason to do that.
-      // If you have to do this, please think about to add other abstract methods first.
-      val (finalBuffer, finalBufferSize) = writeFileFooter(buf, totalBufferSize, footerOffset,
-        outBlocks, batchContext)
-
-      closeOnExcept(finalBuffer) { _ =>
-        // triple check we didn't go over memory
-        if (finalBufferSize > totalBufferSize) {
-          throw new QueryExecutionException(s"Calculated buffer size $totalBufferSize is to " +
-            s"small, actual written: ${finalBufferSize}")
-        }
-      }
-      logDebug(s"$getFileFormatShortName Coalescing reading estimates the initTotalSize:" +
-        s" $initTotalSize, and the true size: $finalBufferSize")
-      SpillableHostBuffer(finalBuffer,
-        finalBufferSize,
-        SpillPriorities.ACTIVE_BATCHING_PRIORITY)
     }
   }
 
