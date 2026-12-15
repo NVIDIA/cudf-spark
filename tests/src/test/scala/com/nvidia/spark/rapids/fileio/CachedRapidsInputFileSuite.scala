@@ -53,7 +53,7 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
     override def write(src: ByteBuffer): Int = throw new UnsupportedOperationException
     override def position(): Long = pos.toLong
     override def position(newPosition: Long): SeekableByteChannel = {
-      pos = math.toIntExact(newPosition)
+      pos = Math.toIntExact(newPosition)
       this
     }
     override def size(): Long = data.length.toLong
@@ -79,7 +79,7 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
       Some(new FileCacheStartedToken {
         override def complete(buff: HostMemoryBuffer): Unit = {
           withResource(buff) { b =>
-            val bytes = new Array[Byte](math.toIntExact(b.getLength))
+            val bytes = new Array[Byte](Math.toIntExact(b.getLength))
             b.getBytes(bytes, 0, 0L, bytes.length)
             footers.put(file.path(), bytes)
           }
@@ -102,7 +102,7 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
       Some(new FileCacheStartedToken {
         override def complete(buff: HostMemoryBuffer): Unit = {
           withResource(buff) { b =>
-            val bytes = new Array[Byte](math.toIntExact(b.getLength))
+            val bytes = new Array[Byte](Math.toIntExact(b.getLength))
             b.getBytes(bytes, 0, 0L, bytes.length)
             ranges.put((file.path(), offset, length), bytes)
           }
@@ -123,7 +123,7 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
     override def open(): SeekableInputStream = throw new UnsupportedOperationException
 
     override def readTail(length: Long, output: HostMemoryBuffer): Unit = {
-      val len = math.toIntExact(length)
+      val len = Math.toIntExact(length)
       output.setBytes(0L, bytes, bytes.length - len, len)
     }
 
@@ -131,8 +131,8 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
       val call = ranges.asScala.map(r => (r.getInputOffset, r.getLength, r.getOutputOffset)).toSeq
       vectoredCalls += call
       ranges.asScala.foreach { r =>
-        output.setBytes(r.getOutputOffset, bytes, math.toIntExact(r.getInputOffset),
-          math.toIntExact(r.getLength))
+        output.setBytes(r.getOutputOffset, bytes, Math.toIntExact(r.getInputOffset),
+          Math.toIntExact(r.getLength))
       }
     }
   }
@@ -151,7 +151,7 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
   )
 
   private def readBytes(buf: HostMemoryBuffer): Array[Byte] = {
-    val out = new Array[Byte](math.toIntExact(buf.getLength))
+    val out = new Array[Byte](Math.toIntExact(buf.getLength))
     buf.getBytes(out, 0, 0L, out.length)
     out
   }

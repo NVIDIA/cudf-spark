@@ -70,7 +70,7 @@ class GpuParquetFileReaderCacheSuite extends SparkQueryCompareTestSuite {
     override def write(src: ByteBuffer): Int = throw new UnsupportedOperationException
     override def position(): Long = pos.toLong
     override def position(newPosition: Long): SeekableByteChannel = {
-      pos = math.toIntExact(newPosition)
+      pos = Math.toIntExact(newPosition)
       this
     }
     override def size(): Long = data.length.toLong
@@ -95,7 +95,7 @@ class GpuParquetFileReaderCacheSuite extends SparkQueryCompareTestSuite {
       Some(new FileCacheStartedToken {
         override def complete(buff: HostMemoryBuffer): Unit = {
           withResource(buff) { b =>
-            val bytes = new Array[Byte](math.toIntExact(b.getLength))
+            val bytes = new Array[Byte](Math.toIntExact(b.getLength))
             b.getBytes(bytes, 0, 0L, bytes.length)
             footers.put(file.path(), bytes)
           }
@@ -118,7 +118,7 @@ class GpuParquetFileReaderCacheSuite extends SparkQueryCompareTestSuite {
       Some(new FileCacheStartedToken {
         override def complete(buff: HostMemoryBuffer): Unit = {
           withResource(buff) { b =>
-            val bytes = new Array[Byte](math.toIntExact(b.getLength))
+            val bytes = new Array[Byte](Math.toIntExact(b.getLength))
             b.getBytes(bytes, 0, 0L, bytes.length)
             ranges.put((file.path(), offset, length), bytes)
           }
@@ -249,7 +249,7 @@ class GpuParquetFileReaderCacheSuite extends SparkQueryCompareTestSuite {
             path, ParquetReadOptions.builder().build(), metrics1)) { reader =>
           readAllMetadata(reader)
         }
-        assert(first == (4, true, false))
+        assert(first == ((4, true, false)))
         assert(counting.tailReads > 0)
         assert(counting.vectoredReads >= 2)
         assert(metrics1(GpuMetric.FILECACHE_FOOTER_MISSES).value == 1L)
@@ -305,7 +305,7 @@ class GpuParquetFileReaderCacheSuite extends SparkQueryCompareTestSuite {
                 path, ParquetReadOptions.builder().build(), metrics1)) { reader =>
               readAllMetadata(reader)
             }
-            assert(first == (4, true, false))
+            assert(first == ((4, true, false)))
             assert(metrics1(GpuMetric.FILECACHE_FOOTER_MISSES).value == 1L)
             assert(metrics1(GpuMetric.FILECACHE_DATA_RANGE_MISSES).value >= 2L)
 
