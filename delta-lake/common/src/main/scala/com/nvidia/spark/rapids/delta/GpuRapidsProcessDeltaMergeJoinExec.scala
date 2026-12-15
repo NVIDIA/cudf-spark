@@ -473,23 +473,25 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
     }
     withResource(predCol) { _ =>
       withResource(GpuColumnVector.from(input)) { inTable =>
-        withResource(inTable.filter(predCol)) { matchedTable =>
-          // The first filter already counts the matching rows. When all or none match, which is
-          // common (no row of the batch lacks a match, or a condition holds for every row that
-          // reaches it), the whole batch goes to one side and the second filter is skipped.
-          val matchedRows = matchedTable.getRowCount
-          if (matchedRows == input.numRows() || matchedRows == 0) {
+        val matchedBatch = withResource(inTable.filter(predCol)) { matchedTable =>
+          GpuColumnVector.from(matchedTable, inputTypes)
+        }
+        // The first filter already counts the matching rows. When all or none match, which is
+        // common (no row of the batch lacks a match, or a condition holds for every row that
+        // reaches it), the whole batch goes to one side and the second filter is skipped.
+        val matchedRows = matchedBatch.numRows()
+        if (matchedRows == input.numRows() || matchedRows == 0) {
+          withResource(matchedBatch) { _ =>
             wholeBatchTo(matched = matchedRows > 0, input, inputTypes)
-          } else {
-            val matchedBatch = GpuColumnVector.from(matchedTable, inputTypes)
-            closeOnExcept(matchedBatch) { _ =>
-              val notMatchedBatch = withResource(predCol.not()) { notPredCol =>
-                withResource(inTable.filter(notPredCol)) { notMatchedTable =>
-                  GpuColumnVector.from(notMatchedTable, inputTypes)
-                }
+          }
+        } else {
+          closeOnExcept(matchedBatch) { _ =>
+            val notMatchedBatch = withResource(predCol.not()) { notPredCol =>
+              withResource(inTable.filter(notPredCol)) { notMatchedTable =>
+                GpuColumnVector.from(notMatchedTable, inputTypes)
               }
-              (matchedBatch, notMatchedBatch)
             }
+            (matchedBatch, notMatchedBatch)
           }
         }
       }
