@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["330","350","400","420"],"carryForward":"all"}
+{"spark":["330","350"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids.shims
@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.execution.metric.SQLMetric
 
-/** Apache Spark V1 fallback writes report no write metrics and return no rows. */
+/** Apache Spark 3.x V1 fallback writes report no write metrics and return no rows. */
 object GpuV1FallbackWritersShims {
   def createWriteMetrics(sc: SparkContext, write: V1Write): Map[String, SQLMetric] = Map.empty
 
