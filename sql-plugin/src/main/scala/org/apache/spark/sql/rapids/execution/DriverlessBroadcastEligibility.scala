@@ -68,7 +68,7 @@ private[execution] object DriverlessBroadcastEligibility {
     planRejections(plan, gpuBuildReadRejections(conf), conf.get(RapidsConf.HASH_TABLE_REUSE))
 
   private[execution] def planRejections(plan: SparkPlan, conf: SQLConf): Seq[String] =
-    planRejections(plan, gpuBuildReadRejections(conf), RapidsConf.isHashTableReuseEnabled(conf))
+    planRejections(plan, gpuBuildReadRejections(conf), RapidsConf.HASH_TABLE_REUSE.get(conf))
 
   private[execution] def joinRejections(join: GpuBroadcastHashJoinExec): Seq[String] = Seq(
     // The custom RDD does not execute the base join's empty/all-null NAAJ handling.

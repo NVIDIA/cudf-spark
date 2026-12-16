@@ -44,8 +44,8 @@ private[execution] object DriverlessBroadcastPolicy extends Logging {
   }
 
   private def rejections(maxExecutors: => Int): Seq[String] = Option(SparkEnv.get).map { env =>
-    val isUcxMode = RapidsConf.RapidsShuffleManagerMode.withName(
-      RapidsConf.SHUFFLE_MANAGER_MODE.get(env.conf)) == RapidsConf.RapidsShuffleManagerMode.UCX
+    val isUcxMode =
+      RapidsConf.getShuffleManagerMode(env.conf) == RapidsConf.RapidsShuffleManagerMode.UCX
     Seq(
       platformRejection(ShimLoader.getShimVersion),
       // The build reader consumes GPU shuffle blocks, not disk-shuffle ManagedBuffers.
@@ -66,7 +66,7 @@ private[execution] object DriverlessBroadcastPolicy extends Logging {
   def rejections(conf: RapidsConf): Seq[String] = rejections(conf.driverlessBroadcastMaxExecutors)
 
   def rejections(conf: SQLConf): Seq[String] =
-    rejections(RapidsConf.getDriverlessBroadcastMaxExecutors(conf))
+    rejections(RapidsConf.DRIVERLESS_BROADCAST_MAX_EXECUTORS.get(conf))
 
   def checkExecutorLimit(limit: Int): Unit = {
     val env = SparkEnv.get

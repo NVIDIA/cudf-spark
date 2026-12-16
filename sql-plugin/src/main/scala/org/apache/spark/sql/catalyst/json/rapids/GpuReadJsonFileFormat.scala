@@ -62,9 +62,9 @@ class GpuReadJsonFileFormat extends JsonFileFormat with GpuReadFileFormatWithMet
       requiredSchema,
       partitionSchema,
       jsonOpts,
-      RapidsConf.getMaxReadBatchSizeRows(sqlConf),
-      RapidsConf.getMaxReadBatchSizeBytes(sqlConf),
-      RapidsConf.getMaxGpuColumnSizeBytes(sqlConf),
+      RapidsConf.MAX_READER_BATCH_SIZE_ROWS.get(sqlConf),
+      RapidsConf.MAX_READER_BATCH_SIZE_BYTES.get(sqlConf),
+      RapidsConf.MAX_GPU_COLUMN_SIZE_BYTES.get(sqlConf),
       metrics,
       options)
     PartitionReaderIterator.buildReader(factory)

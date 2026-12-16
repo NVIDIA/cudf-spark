@@ -112,7 +112,7 @@ object DriverlessBroadcastStage {
   /** Tag only exchanges whose original parent was successfully converted to a GPU hash join. */
   def tagEligibleBuilds(original: SparkPlan, converted: SparkPlan): Unit = {
     if (original.conf.adaptiveExecutionEnabled &&
-        RapidsConf.isDriverlessBroadcastEnabled(original.conf)) {
+        RapidsConf.DRIVERLESS_BROADCAST_ENABLED.get(original.conf)) {
       original.foreach {
         case build: BroadcastExchangeExec => build.unsetTagValue(eligible)
         case _ =>

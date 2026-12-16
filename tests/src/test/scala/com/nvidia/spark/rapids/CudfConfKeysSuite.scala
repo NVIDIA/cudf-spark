@@ -144,15 +144,15 @@ class CudfConfKeysSuite extends AnyFunSuite {
 
   test("typed SparkConf lookup handles defaults, legacy fallback, and canonical precedence") {
     val empty = new SparkConf(false)
-    assert(RapidsConf.get(empty, RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE) ===
+    assert(RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE.get(empty) ===
       RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE.defaultValue)
-    assert(RapidsConf.get(empty, RapidsConf.TEST_IO_ENCRYPTION).isEmpty)
+    assert(RapidsConf.TEST_IO_ENCRYPTION.get(empty).isEmpty)
 
     val legacyOnly = new SparkConf(false)
       .set(RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE.legacyKey, "4m")
       .set(RapidsConf.TEST_IO_ENCRYPTION.legacyKey, "true")
-    assert(RapidsConf.get(legacyOnly, RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE) === 4L * 1024 * 1024)
-    assert(RapidsConf.get(legacyOnly, RapidsConf.TEST_IO_ENCRYPTION).contains(true))
+    assert(RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE.get(legacyOnly) === 4L * 1024 * 1024)
+    assert(RapidsConf.TEST_IO_ENCRYPTION.get(legacyOnly).contains(true))
 
     val canonicalWins = new SparkConf(false)
       .set(RapidsConf.SQL_ENABLED.legacyKey, "not-a-boolean")
@@ -166,7 +166,7 @@ class CudfConfKeysSuite extends AnyFunSuite {
       .set(RapidsConf.SQL_ENABLED.legacyKey, "true")
       .set(RapidsConf.SQL_ENABLED.key, "not-a-boolean")
     val error = intercept[IllegalArgumentException](
-      RapidsConf.get(invalidCanonical, RapidsConf.SQL_ENABLED))
+      RapidsConf.SQL_ENABLED.get(invalidCanonical))
     assert(error.getMessage.contains(canonicalSqlEnabled))
   }
 

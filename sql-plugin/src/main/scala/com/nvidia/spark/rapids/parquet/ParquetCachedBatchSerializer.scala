@@ -322,10 +322,10 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
 
     val useCompression = conf.useCompression
     val bytesAllowedPerBatch = getGpuBytesAllowedPerBatch(conf)
-    val rowGroupSizeBytes = RapidsConf.getParquetCacheRowGroupSizeBytes(conf)
+    val rowGroupSizeBytes = RapidsConf.PARQUET_CACHE_ROW_GROUP_SIZE_BYTES.get(conf)
     val (schemaWithUnambiguousNames, _) = getSupportedSchemaFromUnsupported(schema)
     val structSchema = schemaWithUnambiguousNames.toStructType
-    if (RapidsConf.isSqlEnabled(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
+    if (RapidsConf.SQL_ENABLED.get(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
         isSchemaSupportedByCudf(schema)) {
       def putOnGpuIfNeeded(batch: ColumnarBatch): ColumnarBatch = {
         if (!batch.column(0).isInstanceOf[GpuColumnVector]) {
@@ -549,9 +549,9 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
       originalSelectedAttributes: Seq[Attribute],
       conf: SQLConf): RDD[ColumnarBatch] = {
 
-    val targetBytes = RapidsConf.getGpuTargetBatchSizeBytes(conf)
+    val targetBytes = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
     val readerMemoryBytes = if (RapidsConf.isLimitChunkedReaderMemoryUsage(conf)) {
-      (RapidsConf.getChunkedReaderMemoryUsageRatio(conf) * targetBytes).toLong
+      (RapidsConf.CHUNKED_READER_MEMORY_USAGE_RATIO.get(conf) * targetBytes).toLong
     } else {
       0L
     }
@@ -659,7 +659,7 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
     }
     val (cachedSchemaWithNames, selectedSchemaWithNames) =
       getSupportedSchemaFromUnsupported(cacheAttributes, selectedAttributes)
-    if (RapidsConf.isSqlEnabled(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
+    if (RapidsConf.SQL_ENABLED.get(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
         isSchemaSupportedByCudf(cachedSchemaWithNames)) {
       val batches = convertCachedBatchToColumnarInternal(input, cachedSchemaWithNames,
         selectedSchemaWithNames, selectedAttributes, conf)
@@ -1125,7 +1125,7 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
 
     val conf: SQLConf = getConfFromMap(sharedConf)
     val bytesAllowedPerBatch = math.min(getBytesAllowedPerBatch(conf),
-      RapidsConf.getParquetCacheRowGroupSizeBytes(conf))
+      RapidsConf.PARQUET_CACHE_ROW_GROUP_SIZE_BYTES.get(conf))
     val hadoopConf: Configuration = getHadoopConf(cachedAttributes.toStructType, conf)
 
     def getInternalRowToCachedBatchIterator: Iterator[CachedBatch] = {
@@ -1465,19 +1465,19 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
 
     val useCompression = conf.useCompression
     val (schemaWithUnambiguousNames, _) = getSupportedSchemaFromUnsupported(schema)
-    if (RapidsConf.isSqlEnabled(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
+    if (RapidsConf.SQL_ENABLED.get(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
         isSchemaSupportedByCudf(schema)) {
       val structSchema = schemaWithUnambiguousNames.toStructType
       if (structSchema.isEmpty) {
         input.mapPartitions(zeroColumnBatches)
       } else {
         val bytesAllowedPerBatch = getGpuBytesAllowedPerBatch(conf)
-        val rowGroupSizeBytes = RapidsConf.getParquetCacheRowGroupSizeBytes(conf)
+        val rowGroupSizeBytes = RapidsConf.PARQUET_CACHE_ROW_GROUP_SIZE_BYTES.get(conf)
         val converters = new GpuRowToColumnConverter(structSchema)
         // This only sizes each batch's builders. The goal sets no size target: a partition stays
         // one batch unless the iterator has to split it, as at a column's size limit.
-        val initialBuilderBytes = RapidsConf.getGpuTargetBatchSizeBytes(conf)
-        val enableR2cRetry = RapidsConf.isR2cRetryEnabled(conf)
+        val initialBuilderBytes = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
+        val enableR2cRetry = RapidsConf.ENABLE_R2C_RETRY.get(conf)
         val columnarBatchRdd = input.mapPartitions(iter => {
           new RowToColumnarIterator(iter, structSchema, TargetSize(Long.MaxValue),
             initialBuilderBytes, converters, enableR2cRetry)

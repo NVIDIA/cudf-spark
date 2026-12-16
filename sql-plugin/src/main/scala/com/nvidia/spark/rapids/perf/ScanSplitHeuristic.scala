@@ -513,7 +513,7 @@ object ScanSplitHeuristic extends Logging {
       ScanContext(
         key = scanHistoryKey,
         listedBytes = listed,
-        batchSizeBytes = RapidsConf.getGpuTargetBatchSizeBytes(sqlConf),
+        batchSizeBytes = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sqlConf),
         minPartitionNum = minPartitionNum(spark),
         maxSplitBytes = sparkMaxSplitBytes,
         limits = ScanSplitLimits(sqlConf))

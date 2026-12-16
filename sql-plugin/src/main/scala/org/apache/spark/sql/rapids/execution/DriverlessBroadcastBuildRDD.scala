@@ -36,9 +36,10 @@ private[execution] class DriverlessBroadcastBuildRDD(
     joinMetrics: Map[String, GpuMetric],
     conf: SQLConf) extends ShuffledBatchRDD(buildDependency, exchangeMetrics) {
 
-  private val maxExecutors = RapidsConf.getDriverlessBroadcastMaxExecutors(conf)
+  private val maxExecutors: Int = RapidsConf.DRIVERLESS_BROADCAST_MAX_EXECUTORS.get(conf)
   private val codecConfigs = TableCompressionCodec.makeCodecConfig(conf)
-  private val maxDecompressBatchMemory = RapidsConf.getShuffleCompressionMaxBatchMemory(conf)
+  private val maxDecompressBatchMemory =
+    RapidsConf.SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY.get(conf)
   private val shuffleId = buildDependency.shuffleId
 
   // Consumers build executor-local replicas, so the shuffle producer must not attract

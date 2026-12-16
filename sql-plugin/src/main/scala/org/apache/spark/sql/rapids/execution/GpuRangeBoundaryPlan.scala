@@ -72,7 +72,7 @@ private[rapids] object GpuRangeBoundaryPlan {
   // host-serialized read as it comes back onto the GPU.
   private def wrapPostShuffleCoalesce(
       terminal: SparkPlan, sqlConf: SQLConf): SparkPlan = {
-    val targetSize = RapidsConf.getGpuTargetBatchSizeBytes(sqlConf)
+    val targetSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sqlConf)
     if (GpuShuffleEnv.useGPUShuffle(sqlConf)) {
       GpuCoalesceBatches(terminal, TargetSize(targetSize))
     } else {

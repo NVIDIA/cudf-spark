@@ -725,7 +725,7 @@ object InternalColumnarRddConverter extends Logging {
       // We have to fall back to doing a slow transition.
       val converters = new GpuExternalRowToColumnConverter(schema)
       val goal = TargetSize(
-        RapidsConf.getGpuTargetBatchSizeBytes(df.sparkSession.sessionState.conf))
+        RapidsConf.GPU_BATCH_SIZE_BYTES.get(df.sparkSession.sessionState.conf))
       input.mapPartitions { rowIter =>
         new ExternalRowToColumnarIterator(rowIter, schema, goal, converters)
       }

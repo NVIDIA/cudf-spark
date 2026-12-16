@@ -217,9 +217,9 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
       partitionSchema = partitionSchema,
       requestedOutputDataSchema = readSchema,
       requestedAttributes = requestedAttributes,
-      maxReaderBatchSizeRows = RapidsConf.getMaxReadBatchSizeRows(sqlConf),
-      maxReaderBatchSizeBytes = RapidsConf.getMaxReadBatchSizeBytes(sqlConf),
-      maxGpuColumnSizeBytes = RapidsConf.getMaxGpuColumnSizeBytes(sqlConf),
+      maxReaderBatchSizeRows = RapidsConf.MAX_READER_BATCH_SIZE_ROWS.get(sqlConf),
+      maxReaderBatchSizeBytes = RapidsConf.MAX_READER_BATCH_SIZE_BYTES.get(sqlConf),
+      maxGpuColumnSizeBytes = RapidsConf.MAX_GPU_COLUMN_SIZE_BYTES.get(sqlConf),
       metrics = allMetrics,
       params = options
     )

@@ -108,7 +108,7 @@ object GpuDeviceManager extends Logging {
 
   // Never split below 100 MiB (but this is really just for testing)
   def getSplitUntilSize: Long = {
-    RapidsConf.getSplitUntilSizeOverride(SQLConf.get)
+    RapidsConf.SPLIT_UNTIL_SIZE_OVERRIDE.get(SQLConf.get)
         .getOrElse(Math.max(poolSizeLimit / 8, 100 * 1024 * 1024))
   }
 

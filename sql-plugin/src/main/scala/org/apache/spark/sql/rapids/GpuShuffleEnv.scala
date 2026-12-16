@@ -296,7 +296,7 @@ object GpuShuffleEnv extends Logging {
   }
 
   def useGPUShuffle(conf: SQLConf): Boolean = {
-    RapidsConf.isShuffleManagerEnabled(conf) && {
+    RapidsConf.SHUFFLE_MANAGER_ENABLED.get(conf) && {
       val mode = RapidsConf.getShuffleManagerMode(conf)
       mode == RapidsConf.RapidsShuffleManagerMode.UCX &&
         isRapidsShuffleAvailable(mode, RapidsConf.isSqlExecuteOnGPU(conf))
@@ -310,7 +310,7 @@ object GpuShuffleEnv extends Logging {
   }
 
   def useMultiThreadedShuffle(conf: SQLConf): Boolean = {
-    RapidsConf.isShuffleManagerEnabled(conf) && {
+    RapidsConf.SHUFFLE_MANAGER_ENABLED.get(conf) && {
       val mode = RapidsConf.getShuffleManagerMode(conf)
       mode == RapidsConf.RapidsShuffleManagerMode.MULTITHREADED &&
         isRapidsShuffleAvailable(mode, RapidsConf.isSqlExecuteOnGPU(conf))
