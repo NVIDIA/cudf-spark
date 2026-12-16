@@ -16,10 +16,16 @@
 
 package org.apache.spark.sql.rapids
 
-import java.util.concurrent.{ScheduledFuture, ScheduledThreadPoolExecutor, TimeUnit}
+import java.lang.management.ManagementFactory
+import java.util.concurrent.{LinkedBlockingQueue, ScheduledFuture, ScheduledThreadPoolExecutor,
+  TimeUnit}
+import javax.management.{ListenerNotFoundException, Notification, NotificationEmitter}
+import javax.management.openmbean.{CompositeDataSupport, CompositeType, OpenType, SimpleType}
 
+import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
+import com.sun.management.GarbageCollectionNotificationInfo
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.scheduler.SparkListenerEvent
@@ -50,7 +56,7 @@ class DriverGcTriggerSuite extends AnyFunSuite {
     val events = new ArrayBuffer[SparkListenerEvent]()
     val gcs = new ArrayBuffer[Long]()
     val trigger = new DriverGcTrigger(1000, 10000, () => scheduler.nowMs, scheduler,
-      events += _, () => gcs += scheduler.nowMs)
+      events += _, () => gcs += scheduler.nowMs, () => Map.empty)
     trigger.onExecutionEnd()
     scheduler.nowMs = 500
     trigger.onExecutionEnd()
@@ -76,7 +82,7 @@ class DriverGcTriggerSuite extends AnyFunSuite {
           trigger.onExecutionEnd()
         }
         scheduler.nowMs += 200
-      })
+      }, () => Map.empty)
     trigger.onExecutionEnd()
     // the first GC, then the second at 2,000 ms, which waits until 10 s after 1,200 ms
     scheduler.runNext()
@@ -84,5 +90,65 @@ class DriverGcTriggerSuite extends AnyFunSuite {
     scheduler.runNext()
     assertResult(Seq(1000L, 11200L))(gcs)
     assert(scheduler.tasks.isEmpty)
+  }
+
+  test("a System.gc() that another caller ran inside the interval delays the next forced GC, " +
+      "and the late report of the trigger's own GC does not") {
+    val scheduler = new FakeScheduler
+    val gcs = new ArrayBuffer[Long]()
+    // one collector runs every GC, and numbers each by its count
+    val trigger = new DriverGcTrigger(1000, 10000, () => scheduler.nowMs, scheduler, _ => (),
+      () => {
+        gcs += scheduler.nowMs
+        scheduler.nowMs += 200
+      }, () => Map("old" -> gcs.size.toLong))
+    trigger.onExecutionEnd()
+    scheduler.runNext()
+    // the JVM reports the trigger's collection 1 after the call returned at 1,200 ms
+    scheduler.nowMs = 1300
+    trigger.onSystemGcEnd("old", 1)
+    trigger.onExecutionEnd()
+    // due at 2,300 ms, so it waits until 10 s after 1,200 ms
+    scheduler.runNext()
+    scheduler.runNext()
+    // another caller's collection 3 ends at 15,000 ms, inside the interval after 11,400 ms
+    scheduler.nowMs = 15000
+    trigger.onSystemGcEnd("old", 3)
+    trigger.onExecutionEnd()
+    // due at 16,000 ms, so it waits until 10 s after 15,000 ms
+    scheduler.runNext()
+    scheduler.runNext()
+    assertResult(Seq(1000L, 11200L, 25000L))(gcs)
+    assert(scheduler.tasks.isEmpty)
+  }
+
+  test("the JVM reports a System.gc() to a listening trigger, and no other cause, until it " +
+      "shuts down") {
+    val reports = new LinkedBlockingQueue[String]()
+    val trigger = new DriverGcTrigger(1000, 10000, () => 0L, new FakeScheduler, _ => (), () => (),
+        () => Map.empty) {
+      override private[rapids] def onSystemGcEnd(collector: String, collectionId: Long): Unit =
+        reports.add(collector)
+    }
+    val young = new Notification(GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION,
+      this, 1)
+    young.setUserData(new CompositeDataSupport(
+      new CompositeType("gc", "gc", Array("gcCause"), Array("gcCause"),
+        Array[OpenType[_]](SimpleType.STRING)),
+      Array("gcCause"), Array[AnyRef]("G1 Evacuation Pause")))
+    trigger.handleNotification(young, null)
+    assert(reports.isEmpty, "a collection of another cause reached the trigger")
+    DriverGcTrigger.listen(trigger)
+    try {
+      System.gc()
+      assert(reports.poll(30, TimeUnit.SECONDS) != null, "no System.gc() reached the trigger")
+    } finally {
+      DriverGcTrigger.shutdown()
+    }
+    ManagementFactory.getGarbageCollectorMXBeans.asScala.foreach {
+      case emitter: NotificationEmitter =>
+        intercept[ListenerNotFoundException](emitter.removeNotificationListener(trigger))
+      case _ =>
+    }
   }
 }

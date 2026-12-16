@@ -111,8 +111,10 @@ private[rapids] object UcxShuffleReclaimDriver extends Logging {
     }
     UcxShuffleReclaim.refusal(Part.Broadcast, policy, conf, sparkConf, isDataBricks) match {
       case None =>
-        GpuBroadcastCleanerListener.init(sc, broadcastId =>
-          Option(ShuffleCleanupManager.get).foreach(_.releaseBroadcast(broadcastId)))
+        GpuBroadcastCleanerListener.init(sc, broadcastId => {
+          DriverGcTrigger.broadcastCleaned()
+          Option(ShuffleCleanupManager.get).foreach(_.releaseBroadcast(broadcastId))
+        })
         DriverGcTrigger.start(sc, conf.queryEndReclaimDriverGcDelayMs,
           conf.queryEndReclaimDriverGcMinIntervalMs)
         logInfo("Recording GPU broadcasts for UCX broadcast reclaim")

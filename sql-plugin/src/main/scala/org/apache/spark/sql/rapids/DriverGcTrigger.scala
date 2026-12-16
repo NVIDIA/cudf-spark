@@ -16,10 +16,14 @@
 
 package org.apache.spark.sql.rapids
 
-import java.lang.management.ManagementFactory
+import java.lang.management.{GarbageCollectorMXBean, ManagementFactory}
 import java.util.concurrent.{ScheduledExecutorService, TimeUnit}
+import javax.management.{Notification, NotificationEmitter, NotificationListener}
+import javax.management.openmbean.CompositeData
 
-import com.sun.management.HotSpotDiagnosticMXBean
+import scala.collection.JavaConverters._
+
+import com.sun.management.{GarbageCollectionNotificationInfo, HotSpotDiagnosticMXBean}
 
 import org.apache.spark.SparkContext
 import org.apache.spark.internal.Logging
@@ -36,17 +40,20 @@ import org.apache.spark.util.ThreadUtils
  * Each end posts an event that no listener handles, since a listener queue keeps the last event
  * it took, and an execution's end event holds the execution's plan. Each end then asks for a GC
  * after `delayMs`, and an end that comes while a GC waits shares it. A GC that comes due within
- * `minIntervalMs` of the end of the last one waits until then. Nothing is skipped.
+ * `minIntervalMs` of the end of the last System.gc() collection, whoever called it, Spark's
+ * periodic GC included, waits until then. Nothing is skipped.
  *
  * Note: This file is placed in org.apache.spark.sql.rapids package to override the
  * protected[spark] SparkListenerEvent.logEvent, which keeps the event out of the event log.
  *
  * @param delayMs the time from the end that schedules a GC to the GC
- * @param minIntervalMs the least time from the end of one GC to the start of the next
+ * @param minIntervalMs the least time from the end of one System.gc() collection to the start
+ *                      of the next forced GC
  * @param clock the current time in milliseconds
  * @param executor the one thread that runs the GCs
  * @param postEvent posts an event to the listener bus
  * @param gc runs a GC
+ * @param collectionCounts each garbage collector's count of the collections it ran, by name
  */
 private[rapids] class DriverGcTrigger(
     delayMs: Long,
@@ -54,7 +61,9 @@ private[rapids] class DriverGcTrigger(
     clock: () => Long,
     executor: ScheduledExecutorService,
     postEvent: SparkListenerEvent => Unit,
-    gc: () => Unit) extends SparkListener with Logging {
+    gc: () => Unit,
+    collectionCounts: () => Map[String, Long])
+  extends SparkListener with NotificationListener with Logging {
 
   private val fireTask: Runnable = new Runnable {
     override def run(): Unit = fire()
@@ -66,8 +75,23 @@ private[rapids] class DriverGcTrigger(
   /** Whether the driver plugin shut the trigger down. Guarded by this object's lock. */
   private var stopped = false
 
-  /** When the last GC ended. Read and written on the executor's one thread only. */
+  /**
+   * When the last System.gc() collection ended: the trigger's own when its call returned, or
+   * another caller's when the JVM reported it. Guarded by this object's lock.
+   */
   private var lastGcEndMs: Option[Long] = None
+
+  /**
+   * Each collector's count when the trigger's last GC returned. The JVM numbers each collector's
+   * collections, and can report the trigger's own GC after the call returns, so a report numbered
+   * at or below this count is of that GC. Guarded by this object's lock.
+   */
+  private var countsAtLastGc = Map.empty[String, Long]
+
+  // The INFO line's counts since start. Guarded by this object's lock.
+  private var requestsMerged = 0L
+  private var gcsRun = 0L
+  private var broadcastsCleaned = 0L
 
   override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
     // match by type, since the SQL events' extractors change arity between Spark versions
@@ -84,13 +108,15 @@ private[rapids] class DriverGcTrigger(
       if (!pending) {
         pending = true
         executor.schedule(fireTask, delayMs, TimeUnit.MILLISECONDS)
+      } else {
+        requestsMerged += 1
       }
     }
   }
 
   private def fire(): Unit = {
-    val waitMs = lastGcEndMs.fold(0L)(_ + minIntervalMs - clock())
     val run = synchronized {
+      val waitMs = lastGcEndMs.fold(0L)(_ + minIntervalMs - clock())
       if (stopped) {
         false
       } else if (waitMs > 0) {
@@ -106,10 +132,42 @@ private[rapids] class DriverGcTrigger(
       val startMs = clock()
       gc()
       val endMs = clock()
-      lastGcEndMs = Some(endMs)
-      logInfo(s"Forced a driver GC in ${endMs - startMs} ms")
+      val counts = collectionCounts()
+      val (gcs, merged, cleaned) = synchronized {
+        // over any report of this GC that came during the call
+        lastGcEndMs = Some(endMs)
+        countsAtLastGc = counts
+        gcsRun += 1
+        (gcsRun, requestsMerged, broadcastsCleaned)
+      }
+      logInfo(s"Forced a driver GC in ${endMs - startMs} ms. Since start: $gcs forced GCs, " +
+        s"$merged requests merged into a waiting GC, $cleaned GPU broadcasts cleaned")
     }
   }
+
+  /** Restarts the interval at the end of a System.gc() collection that another caller ran. */
+  private[rapids] def onSystemGcEnd(collector: String, collectionId: Long): Unit = synchronized {
+    if (collectionId > countsAtLastGc.getOrElse(collector, 0L)) {
+      lastGcEndMs = Some(clock())
+    }
+  }
+
+  /** Counts a GPU broadcast that Spark's ContextCleaner cleaned, for the INFO line. */
+  private[rapids] def broadcastCleaned(): Unit = synchronized {
+    broadcastsCleaned += 1
+  }
+
+  /** Takes the JVM's report of each collection, on the JVM's notification thread. */
+  override def handleNotification(notification: Notification, handback: Any): Unit =
+    notification.getUserData match {
+      // the cause first, since the JVM reports every collection, young ones included
+      case data: CompositeData if notification.getType ==
+          GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION &&
+          data.get("gcCause") == "System.gc()" =>
+        val info = GarbageCollectionNotificationInfo.from(data)
+        onSystemGcEnd(info.getGcName, info.getGcInfo.getId)
+      case _ =>
+    }
 
   /** Stops the GCs, when the driver plugin shuts down. */
   def shutdown(): Unit = {
@@ -128,6 +186,10 @@ object DriverGcTrigger extends Logging {
 
   @volatile private var running: DriverGcTrigger = _
 
+  /** The JVM's garbage collectors, each of which reports every collection it runs. */
+  private lazy val gcBeans: Seq[GarbageCollectorMXBean] =
+    ManagementFactory.getGarbageCollectorMXBeans.asScala.toSeq
+
   /**
    * Starts forcing a driver GC after each SQL execution ends, when the driver plugin admits the
    * broadcast part of the UCX query-end reclaim, and logs the two JVM flags that change what a
@@ -139,23 +201,46 @@ object DriverGcTrigger extends Logging {
       clock = () => TimeUnit.NANOSECONDS.toMillis(System.nanoTime()),
       executor = ThreadUtils.newDaemonSingleThreadScheduledExecutor("query-end-driver-gc"),
       postEvent = event => sc.listenerBus.post(event),
-      gc = () => System.gc())
-    running = trigger
+      gc = () => System.gc(),
+      collectionCounts = () => gcBeans.map(bean => bean.getName -> bean.getCollectionCount).toMap)
+    listen(trigger)
     sc.addSparkListener(trigger)
     logInfo(s"Forcing a driver GC $delayMs ms after each SQL execution ends, and at least " +
-      s"$minIntervalMs ms after the last one ends, with " +
+      s"$minIntervalMs ms after the last System.gc() collection ends, with " +
       s"ExplicitGCInvokesConcurrent=${vmFlag("ExplicitGCInvokesConcurrent")} and " +
       s"DisableExplicitGC=${vmFlag("DisableExplicitGC")}")
   }
 
-  /** Stops the GCs, when the driver plugin shuts down. */
+  /**
+   * Makes `trigger` the running one, and has the JVM report each collection to it. A System.gc()
+   * arrives on the old generation's collector, or on the young one's under
+   * ExplicitGCInvokesConcurrent, so the trigger hears every collector.
+   */
+  private[rapids] def listen(trigger: DriverGcTrigger): Unit = {
+    running = trigger
+    gcEmitters.foreach(_.addNotificationListener(trigger, null, null))
+  }
+
+  /** Stops the GCs and the JVM's reports, when the driver plugin shuts down. */
   def shutdown(): Unit = {
     val trigger = running
     running = null
     if (trigger != null) {
       trigger.shutdown()
+      gcEmitters.foreach(_.removeNotificationListener(trigger))
     }
   }
+
+  /** Counts a GPU broadcast that Spark's ContextCleaner cleaned, for the trigger's INFO line. */
+  def broadcastCleaned(): Unit = {
+    val trigger = running
+    if (trigger != null) {
+      trigger.broadcastCleaned()
+    }
+  }
+
+  private def gcEmitters: Seq[NotificationEmitter] =
+    gcBeans.collect { case emitter: NotificationEmitter => emitter }
 
   /** A HotSpot flag's value, or unknown on a JVM that lacks it or will not tell. */
   private def vmFlag(name: String): String =
