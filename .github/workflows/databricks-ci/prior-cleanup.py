@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Block a DB cell rerun until its previous allocations have confirmed cleanup."""
+"""Grant a native retry slot only for a proven unstarted workload or a removed, unsuccessful allocation."""
 
 import argparse
 from datetime import datetime
@@ -14,14 +14,17 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # Trusted checkout, including under python -I.
-from attempts import PROVIDERS, REPO, WORKFLOW
 from runtimes import runtime_label
+from source import NATIVE_WORKFLOW, REPO, VALID_MODES, native_pr
 
-JANITOR = ".github/workflows/databricks-cleanup.yml"
 BUILD = "Build and test on Databricks"
-CLEANUP = "Confirm cluster cleanup"
-RECONCILE = "Reconcile only clusters owned by finished GHA attempts"
-PROFILES = {f"reconcile ({profile})" for profile in PROVIDERS}
+REMOVAL = "Confirm allocated cluster removal"
+PREFLIGHT = "Confirm no cluster creation was requested"
+TEARDOWN = "Clean up the cluster"
+CONFIRMED = "Confirm cluster cleanup"
+UNCONFIRMED = "Report unconfirmed cluster cleanup"
+TEARDOWN_STEPS = {TEARDOWN, CONFIRMED, UNCONFIRMED, REMOVAL, PREFLIGHT}
+UNSUCCESSFUL = {"failure", "cancelled", "timed_out"}
 TERMINAL = {"success", "failure", "cancelled", "skipped", "timed_out", "action_required",
             "neutral", "stale", "startup_failure"}
 
@@ -45,8 +48,8 @@ def jobs(get, run, attempt):
     result = get(f"actions/runs/{run}/attempts/{attempt}/jobs?per_page=100")
     rows = result["jobs"]
     # These workflows have fewer than 100 jobs. Never infer absence from a truncated page.
-    require(len(rows) == result["total_count"] <= 100 and
-            all(j["run_id"] == run and j.get("run_attempt", attempt) == attempt and j["name"] for j in rows),
+    require(isinstance(rows, list) and len(rows) == result["total_count"] <= 100 and
+            all(j["run_id"] == run and j.get("run_attempt") == attempt and j["name"] for j in rows),
             f"Incomplete or mismatched jobs for run {run}, attempt {attempt}")
     return rows
 
@@ -63,88 +66,108 @@ def completed(row, conclusion):
     return row.get("status") == "completed" and row.get("conclusion") == conclusion
 
 
-def reconciled(get, after):
-    """Look for a successful sweep of all managed profiles that started after the prior attempt."""
-    # A later queued/completed time is insufficient: the sweep must *start* after the old attempt.
-    result = get("actions/workflows/databricks-cleanup.yml/runs?branch=main&event=schedule&status=success&per_page=10")
-    for run in result["workflow_runs"][:10]:
-        if not (run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO and
-                run["path"] == JANITOR and run["head_branch"] == "main" and run["event"] == "schedule" and
-                completed(run, "success") and timestamp(run["run_started_at"]) > after):
-            continue
-        rows = jobs(get, run["id"], run["run_attempt"])
-        if len(rows) != len(PROFILES) or {j["name"] for j in rows} != PROFILES:
-            continue
-        for job in rows:
-            step = named(job.get("steps", []), RECONCILE)
-            if not (completed(job, "success") and completed(step, "success") and
-                    after < timestamp(step["started_at"]) <= timestamp(step["completed_at"])):
-                break
-        else:
-            print(f"Confirmed all three managed cleanup profiles in run {run['id']}, attempt {run['run_attempt']}")
-            return True
-    return False
+def attempt_window(get, run, attempt):
+    """Read the time bounds of the exact completed native GPU attempt."""
+    prior = get(f"actions/runs/{run}/attempts/{attempt}")
+    require(prior["id"] == run and prior["run_attempt"] == attempt and prior["path"] == NATIVE_WORKFLOW and
+            prior["status"] == "completed" and prior["conclusion"] in TERMINAL,
+            f"Cannot establish when GPU attempt {attempt} finished")
+    start, end = timestamp(prior["run_started_at"]), timestamp(prior["updated_at"])
+    require(start <= end, f"Inconsistent GPU run times for attempt {attempt}")
+    return start, end
 
 
-def verify(get, run, attempt, runtime, mode):
-    """Admit a new cell attempt only after accounting for earlier allocations and cleanup."""
+def never_assigned(row):
+    """Recognize an explicit Actions cancellation before a runner started the job."""
+    return (completed(row, "cancelled") and type(row.get("runner_id")) is int and row["runner_id"] == 0
+            and not row.get("runner_name") and "started_at" in row and row["started_at"] is None
+            and row.get("steps") == [])
+
+
+def verify_receipt(get, run, attempt, row, head):
+    """Reject a job receipt from another commit or outside the original attempt window."""
+    require(type(row.get("id")) is int and row["id"] > 0 and row.get("head_sha") == head,
+            f"Wrong or missing job identity for {row['name']}, attempt {attempt}")
+    start, end = attempt_window(get, run, attempt)
+    finished = timestamp(row["completed_at"])
+    started = start if never_assigned(row) else timestamp(row.get("started_at"))
+    require(start <= started <= finished <= end, f"Inconsistent completion time for {row['name']}, attempt {attempt}")
+
+
+def inherited_selector(get, run, attempt, row, head):
+    """A selective rerun can list a successful selector that finished before this attempt started."""
+    if not completed(row, "success"):
+        return False
+    require(type(row.get("id")) is int and row["id"] > 0 and row.get("head_sha") == head,
+            f"Wrong or missing selector identity for attempt {attempt}")
+    boundary, _ = attempt_window(get, run, attempt)
+    return timestamp(row.get("started_at")) <= timestamp(row.get("completed_at")) < boundary
+
+
+def verify(get, run, attempt, runtime, mode, branch, head):
+    """Authorize a scheduled cell retry from its own receipts; never schedule or count missing work."""
     require(run > 0 and 1 <= attempt <= 32, "Invalid run or more than 31 previous attempts to check")
     runtime_label(runtime)
-    require(mode in ("CI_PART1", "CI_PART2"), "Unknown Databricks test part")
-    cell = f"Lane db-{runtime}-part{mode[-1]} / Databricks / Cell"
+    require(mode in VALID_MODES, "Unknown Databricks test part")
     if attempt == 1:
-        return
+        return None
     current = get(f"actions/runs/{run}")
     require(current["id"] == run and current["run_attempt"] == attempt and current["status"] == "in_progress"
-            and current["path"] == WORKFLOW and current["event"] == "workflow_run"
-            and current["repository"]["full_name"] == REPO, "Not the active Databricks controller attempt")
-    after = None
+            and current["path"] == NATIVE_WORKFLOW and current["event"] == "push" and current["head_sha"] == head
+            and current["head_branch"] == branch and current["actor"]["login"] == "copy-pr-bot[bot]"
+            and current["repository"]["full_name"] == current["head_repository"]["full_name"] == REPO,
+            "Not the active native GPU attempt")
+    cell = f"Databricks {runtime} / {mode} / Cell"
+    retryable = False
     for n in range(1, attempt):
         history = jobs(get, run, n)
-        require(history, f"No job history for controller attempt {n}")
+        require(history, f"No job history for GPU attempt {n}")
         row = named(history, cell)
         if not row:
-            select = named(history, "select")
-            # A failed-only rerun can omit siblings. A full selection must account for the cell.
-            if n == 1 or select:
-                require(select.get("status") == "completed" and
-                        select.get("conclusion") in ("failure", "cancelled", "skipped", "timed_out"),
-                        f"Missing Actions record for {cell}, attempt {n}; prior allocation cannot be verified")
+            selector = named(history, "select")
+            if retryable and (not selector or inherited_selector(get, run, n, selector, head)):
+                continue  # A selective rerun may omit an already accounted-for lane.
+            # Databricks needs a successful selector before its matrix can expand.
+            db_jobs = [j for j in history if j["name"].lower().startswith("databricks")]
+            placeholder = named(db_jobs, "Databricks ${{ matrix.runtime }} / ${{ matrix.mode }}")
+            unexpanded = not db_jobs or (len(db_jobs) == 1 and completed(placeholder, "skipped")
+                                         and placeholder.get("steps") == [])
+            require(selector.get("status") == "completed" and selector.get("conclusion") in UNSUCCESSFUL and unexpanded,
+                    f"Missing Actions record for {cell}, attempt {n}")
+            verify_receipt(get, run, n, selector, head)
+            retryable = True
             continue
-        require(row["status"] == "completed" and row["conclusion"] in TERMINAL,
-                f"Unknown prior result for {cell}, attempt {n}")
-        if row["conclusion"] in ("success", "skipped"):
-            continue
-        if (row["conclusion"] == "cancelled" and "started_at" in row and row["started_at"] is None
-                and row.get("steps") == [] and row.get("runner_id") == 0):
-            continue  # Cancelled before a runner or any step started.
-        steps = row.get("steps", [])
-        if completed(named(steps, BUILD), "skipped") or completed(named(steps, CLEANUP), "success"):
-            continue
-        prior = get(f"actions/runs/{run}/attempts/{n}")
-        require(prior["id"] == run and prior["run_attempt"] == n and prior["path"] == WORKFLOW and
-                prior["status"] == "completed" and prior["conclusion"] in TERMINAL,
-                f"Cannot establish when controller attempt {n} finished")
-        end = timestamp(prior["updated_at"])
-        require(timestamp(prior["run_started_at"]) <= timestamp(row["completed_at"]) <= end,
-                f"Inconsistent completion time for {cell}, attempt {n}")
-        after = max(after, end) if after else end
-    if after and not reconciled(get, after):
-        raise ValueError(f"{cell}: prior cluster cleanup is unconfirmed. Wait for the hourly managed cleanup "
-                         f"on main to run all three profiles successfully after {after.isoformat()}, "
-                         "then use Re-run failed jobs on this run. No new cluster was requested.")
+        steps = row["steps"]
+        build, removal = named(steps, BUILD), named(steps, REMOVAL)
+        # A setup failure or fail-fast cancellation can skip the only allocating step.
+        unsuccessful = row["status"] == "completed" and row["conclusion"] in UNSUCCESSFUL
+        unstarted = (unsuccessful and completed(build, "skipped")
+                     and all(completed(s, "skipped") for s in steps if s["name"] in TEARDOWN_STEPS))
+        removed = (unsuccessful and build.get("status") == "completed" and build.get("conclusion") in UNSUCCESSFUL
+                   and completed(removal, "success") and steps.index(build) < steps.index(removal))
+        preflight = named(steps, PREFLIGHT)
+        if preflight and not completed(preflight, "skipped"):
+            # A failed preflight proves no create only for this cell, before allocator entry.
+            retry_safe = (completed(row, "failure") and completed(build, "failure") and completed(preflight, "success")
+                          and completed(named(steps, TEARDOWN), "success") and completed(named(steps, CONFIRMED), "success")
+                          and completed(named(steps, UNCONFIRMED), "skipped")
+                          and completed(removal, "skipped") and steps.index(build) < steps.index(preflight))
+        else:
+            retry_safe = never_assigned(row) or unstarted or removed
+        require(retry_safe, f"{cell}, attempt {n}: no proof of an unstarted workload, no create request, or "
+                            "confirmed removal after an unsuccessful build; no new cluster authorized")
+        verify_receipt(get, run, n, row, head)
+        retryable = True
+    return f"{run}:{attempt}:{runtime}:{mode}"
 
 
 def main():
-    """Check cleanup evidence before retrying a cell from the trusted main workflow."""
+    """Export a slot only for a cell GitHub actually scheduled again; this is not a passing test receipt."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", required=True, type=runtime_label)
-    parser.add_argument("--mode", required=True, choices=("CI_PART1", "CI_PART2"))
+    parser.add_argument("--mode", required=True, choices=VALID_MODES)
     args = parser.parse_args()
-    require(os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_EVENT_NAME"] == "workflow_run"
-            and os.environ["GITHUB_REF"] == "refs/heads/main"
-            and os.environ["GITHUB_WORKFLOW_REF"] == f"{REPO}/{WORKFLOW}@refs/heads/main",
-            "Cleanup admission runs only in the trusted main Databricks controller")
+    branch = "pull-request/" + native_pr()
     deadline = time.monotonic() + 90
 
     def get(path):
@@ -154,7 +177,11 @@ def main():
         return json.loads(subprocess.check_output(["gh", "api", "--method", "GET", f"repos/{REPO}/{path}"],
                                                   timeout=min(15, remaining)))
 
-    verify(get, int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]), args.runtime, args.mode)
+    slot = verify(get, int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]), args.runtime, args.mode,
+                  branch, os.environ["GITHUB_SHA"])
+    if slot:
+        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+            print(f"DB_RETRY_SLOT={slot}", file=env)
 
 
 if __name__ == "__main__":

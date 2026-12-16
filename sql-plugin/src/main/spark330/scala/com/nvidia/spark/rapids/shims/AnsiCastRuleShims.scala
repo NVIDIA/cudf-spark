@@ -48,12 +48,9 @@ trait AnsiCastRuleShims extends SparkShims {
         override val timestampChecks: TypeSig = TIMESTAMP + DATE + STRING
         override val sparkTimestampSig: TypeSig = TIMESTAMP + DATE + STRING
 
-        // stringChecks are the same, but adding in PS note
-        private val fourDigitYearMsg: String = "Only 4 digit year parsing is available. To " +
-          s"enable parsing anyways set ${RapidsConf.HAS_EXTENDED_YEAR_VALUES} to false."
-        override val stringChecks: TypeSig = gpuNumeric + BOOLEAN + STRING + BINARY +
-          TypeSig.psNote(TypeEnum.DATE, fourDigitYearMsg) +
-          TypeSig.psNote(TypeEnum.TIMESTAMP, fourDigitYearMsg)
+        // stringChecks are the same, without the shim's additional interval types
+        override val stringChecks: TypeSig = gpuNumeric + BOOLEAN + STRING + BINARY + DATE +
+          TIMESTAMP
 
         // binaryChecks are the same
         override val decimalChecks: TypeSig = gpuNumeric + STRING

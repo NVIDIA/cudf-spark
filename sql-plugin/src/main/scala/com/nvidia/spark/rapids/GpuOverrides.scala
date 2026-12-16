@@ -154,7 +154,7 @@ abstract class ReplacementRule[INPUT <: BASE, BASE, WRAP_TYPE <: RapidsMeta[INPU
 
   override def confKey: String = {
     if (confKeyCache == null) {
-      confKeyCache = "spark.rapids.sql." + confKeyPart + "." + tag.runtimeClass.getSimpleName
+      confKeyCache = "spark.cudf.sql." + confKeyPart + "." + tag.runtimeClass.getSimpleName
     }
     confKeyCache
   }
@@ -412,6 +412,8 @@ trait GpuOverridesListener {
 }
 
 object GpuOverrides extends Logging {
+  ClassInitializationTestHook.onGpuOverridesInitialization()
+
   val FLOAT_DIFFERS_GROUP_INCOMPAT =
     "when enabling these, there may be extra groups produced for floating point grouping " +
     "keys (e.g. -0.0, and 0.0)"
@@ -1197,7 +1199,7 @@ object GpuOverrides extends Logging {
 
   private final class SortDataFromReplacementRule extends DataFromReplacementRule {
     override val operationName: String = "Exec"
-    override def confKey = "spark.rapids.sql.exec.SortExec"
+    override def confKey = "spark.cudf.sql.exec.SortExec"
 
     override def getChecks: Option[TypeChecks[_]] = None
   }
@@ -1240,8 +1242,8 @@ object GpuOverrides extends Logging {
    * GPUs.
    */
   private def explainCatalystSQLPlan(updatedPlan: SparkPlan, conf: RapidsConf): Unit = {
-    // Since we set "NOT_ON_GPU" as the default value of spark.rapids.sql.explain, here we keep
-    // "ALL" as default value of "explainSetting", unless spark.rapids.sql.explain is changed
+    // Since we set "NOT_ON_GPU" as the default value of spark.cudf.sql.explain, here we keep
+    // "ALL" as default value of "explainSetting", unless spark.cudf.sql.explain is changed
     // by the user.
     val explainSetting = if (conf.shouldExplain &&
       conf.isConfExplicitlySet(RapidsConf.EXPLAIN.key)) {
@@ -1339,8 +1341,13 @@ case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
     GpuOverrideUtil.tryOverride { plan =>
       // Note that we disregard the GPU plan returned here and instead rely on side effects of
       // tagging the underlying SparkPlan.
-      val converted = GpuOverrides().applyWithContext(plan, Some("AQE Query Stage Prep"))
-      DriverlessBroadcastStage.tagEligibleBuilds(plan, converted)
+      if (plan.conf.adaptiveExecutionEnabled &&
+          RapidsConf.DRIVERLESS_BROADCAST_ENABLED.get(plan.conf)) {
+        val converted = GpuOverrides().applyWithContext(plan, Some("AQE Query Stage Prep"))
+        DriverlessBroadcastStage.tagEligibleBuilds(plan, converted)
+      } else {
+        GpuOverrides().applyTagOnly(plan)
+      }
       // return the original plan which is now modified as a side-effect of invoking GpuOverrides
       plan
     }(sparkPlan)
@@ -1365,8 +1372,7 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
     if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
       GpuOverrides.logDuration(conf.shouldExplain,
         t => f"Plan conversion to the GPU took $t%.2f ms") {
-        var updatedPlan = updateForAdaptivePlan(plan, conf)
-        updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
+        var updatedPlan = preparePlanForOverrides(plan, conf)
         updatedPlan = applyOverrides(updatedPlan, conf)
         if (conf.logQueryTransformations) {
           val logPrefix = context.map(str => s"[$str]").getOrElse("")
@@ -1377,13 +1383,17 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
       }
     } else if (conf.isSqlEnabled && conf.isSqlExplainOnlyEnabled) {
       // this mode logs the explain output and returns the original CPU plan
-      var updatedPlan = updateForAdaptivePlan(plan, conf)
-      updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
+      val updatedPlan = preparePlanForOverrides(plan, conf)
       GpuOverrides.explainCatalystSQLPlan(updatedPlan, conf)
       plan
     } else {
       plan
     }
+  }
+
+  private def preparePlanForOverrides(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
+    val updatedPlan = updateForAdaptivePlan(plan, conf)
+    SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
   }
 
   private def updateForAdaptivePlan(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
@@ -1425,6 +1435,22 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
       val optimizations = GpuOverrides.getOptimizations(wrap, conf)
       wrap.runAfterTagRules()
       GpuOverrides.PlanTagged(wrap, optimizations)
+    }
+  }
+
+  private[rapids] def applyTagOnly(plan: SparkPlan): Unit = {
+    val conf = new RapidsConf(plan.conf)
+    if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
+      val updatedPlan = preparePlanForOverrides(plan, conf)
+      tagPlanForOverrides(updatedPlan, conf) match {
+        case GpuOverrides.PlanTagged(_, optimizations)
+            if conf.shouldExplain && conf.optimizerShouldExplainAll && optimizations.nonEmpty =>
+          logWarning(s"Cost-based optimizations applied:\n${optimizations.mkString("\n")}")
+        case _ =>
+      }
+    } else if (conf.isSqlEnabled && conf.isSqlExplainOnlyEnabled) {
+      val updatedPlan = preparePlanForOverrides(plan, conf)
+      GpuOverrides.explainCatalystSQLPlan(updatedPlan, conf)
     }
   }
 
