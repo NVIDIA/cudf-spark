@@ -14,7 +14,12 @@ is updated, or reopens. It does not wait for `/ok to test` or report through the
 ## GPU CI
 
 [GPU premerge CI](gpu-premerge.yml) runs on PRs targeting `main` and release branches at or above the
-[configured minimum](../gpu-ci-suites.json).
+[configured minimum](../gpu-ci-suites.json). After verifying the copied PR head and synthetic merge
+parents (`[base, head]`), pre-merge selection, Databricks execution, standalone workers, and the
+final gate run scripts and configs ([gpu-ci-suites.json](../gpu-ci-suites.json),
+[impact-rules.json](gpu-ci/impact-rules.json), and [paths.json](databricks-ci/paths.json)) from the
+verified PR `merge` commit so workflow, helper, and rule updates take effect and can be validated
+directly in the same PR.
 Documentation-only or Skills-only edits skip standalone tests. UT and IT are
 selected independently: an isolated ScalaTest suite or pytest case runs on its
 assigned shims; a UT-only runner change can require full UT without widening
