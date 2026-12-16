@@ -52,7 +52,9 @@ object GpuBroadcastReleaser extends Logging {
 
   /**
    * Closes this executor's value of each broadcast, in order, until `isStopped` reads true. A
-   * broadcast that this executor never read, or whose value its GC took, has none to close.
+   * broadcast that this executor never read, or whose value its GC took, has none to close. A
+   * value whose block is still in Spark's memory store stays open for its finalizer, since
+   * evicting that block writes the value.
    *
    * @param broadcastIds the ids of the GPU broadcasts that Spark's ContextCleaner cleaned
    * @param isStopped the reclaim endpoint's closed check, which device shutdown waits for
@@ -63,8 +65,15 @@ object GpuBroadcastReleaser extends Logging {
       val ids = broadcastIds.iterator
       while (ids.hasNext && !isStopped()) {
         val id = ids.next()
-        values.get(BroadcastBlockId(id)) match {
-          case value: SerializeConcatHostBuffersDeserializeBatch => releaseOne(id, value)
+        val blockId = BroadcastBlockId(id)
+        values.get(blockId) match {
+          case value: SerializeConcatHostBuffersDeserializeBatch =>
+            // the driver reports a broadcast cleaned even when an executor's removal failed
+            if (env.blockManager.memoryStore.contains(blockId)) {
+              logDebug(s"GPU broadcast $id waits for its finalizer, since its block is in memory")
+            } else {
+              releaseOne(id, value)
+            }
           case _ =>
         }
       }

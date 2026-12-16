@@ -25,11 +25,12 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Millis, Seconds, Span}
 
 import org.apache.spark.{SparkConf, SparkEnv}
+import org.apache.spark.memory.MemoryMode
 import org.apache.spark.scheduler.SparkListenerEvent
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.functions.{broadcast, col}
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, SerializeConcatHostBuffersDeserializeBatch}
-import org.apache.spark.storage.BroadcastBlockId
+import org.apache.spark.storage.{BroadcastBlockId, RDDBlockId}
 
 /**
  * The UCX query-end release of a regular GPU broadcast, in local mode, where the tasks read the
@@ -55,8 +56,8 @@ class GpuBroadcastReleaserSuite extends AnyFunSuite {
   private def waitFor(check: => Unit): Unit =
     eventually(Timeout(Span(WaitSeconds, Seconds)), Interval(Span(200, Millis)))(check)
 
-  test("an executor's next poll closes the value of a cleaned GPU broadcast, which the test " +
-      "holds so that no GC can") {
+  /** Runs `body` in a local GPU session in UCX mode, with the broadcast part of the reclaim on. */
+  private def withBroadcastSession(body: SparkSession => Unit): Unit = {
     assume(!ShimLoader.getShimVersion.isInstanceOf[DatabricksShimVersion],
       "the UCX query-end reclaim does not run on Databricks")
     val conf = new SparkConf()
@@ -65,9 +66,40 @@ class GpuBroadcastReleaserSuite extends AnyFunSuite {
       .set("spark.sql.adaptive.enabled", "false")
       .set("spark.rapids.sql.driverlessBroadcast.enabled", "false")
       .set("spark.rapids.memory.reclaimOnQueryEnd", "broadcast")
-      // the test runs its own GCs, after it checks the value before the cleaning
+      // the tests run their own GCs, after they check the value before the cleaning
       .set("spark.rapids.memory.reclaimOnQueryEnd.driverGcDelay", "600000")
-    TestUtils.withGpuSparkSession(conf) { spark =>
+    TestUtils.withGpuSparkSession(conf)(body)
+  }
+
+  test("a release leaves the value of a broadcast whose block is still in memory, so storage " +
+      "for an unrelated RDD can still evict the block") {
+    withBroadcastSession { spark =>
+      val (id, value) = runJoin(spark)
+      try {
+        val store = SparkEnv.get.blockManager.memoryStore
+        val block = BroadcastBlockId(id)
+        assert(store.contains(block))
+        // as when the removal request never reached this executor, which the driver counts as
+        // no block removed
+        GpuBroadcastReleaser.release(Array(id), () => false)
+        val memory = SparkEnv.get.memoryManager
+        val unrelated = RDDBlockId(Int.MaxValue, 0)
+        // one byte more than is free, so that Spark evicts a block to make room
+        while (store.contains(block)) {
+          val bytes = memory.maxOnHeapStorageMemory - memory.onHeapStorageMemoryUsed + 1L
+          assert(memory.acquireStorageMemory(unrelated, bytes, MemoryMode.ON_HEAP))
+          memory.releaseStorageMemory(bytes, MemoryMode.ON_HEAP)
+        }
+        assert(value.heldBytes._2 > 0, "the release closed a value whose block was in memory")
+      } finally {
+        value.closeInternal()
+      }
+    }
+  }
+
+  test("an executor's next poll closes the value of a cleaned GPU broadcast, which the test " +
+      "holds so that no GC can") {
+    withBroadcastSession { spark =>
       // what earlier suites left for the GC goes first
       System.gc()
       System.runFinalization()
