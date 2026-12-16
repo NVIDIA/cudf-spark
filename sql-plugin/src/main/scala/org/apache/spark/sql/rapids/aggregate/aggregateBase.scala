@@ -85,6 +85,19 @@ trait GpuAggregateFunction extends GpuExpression
     }
 
   /**
+   * The cuDF update aggregates used when a FILTER clause is present. Aggregates whose
+   * filtered input has a different shape than the unfiltered input must override this
+   * (along with [[filteredPostUpdate]]) so that `postUpdateAttr` binds correctly.
+   */
+  def filteredUpdateAggregates: Seq[CudfAggregate] = updateAggregates
+
+  /**
+   * The post-update expressions used when a FILTER clause is present. See
+   * [[filteredUpdateAggregates]].
+   */
+  def filteredPostUpdate: Seq[Expression] = postUpdate
+
+  /**
    * These are values that spark calls initial because it uses
    * them to initialize the aggregation buffer, and returns them in case
    * of an empty aggregate when there are no expressions.
@@ -205,11 +218,12 @@ case class WrappedAggFunction(aggregateFunction: GpuAggregateFunction, filter: E
   override def children: Seq[Expression] = Seq(aggregateFunction, filter)
 
   override val initialValues: Seq[Expression] = aggregateFunction.initialValues
-  override lazy val updateAggregates: Seq[CudfAggregate] = aggregateFunction.updateAggregates
+  override lazy val updateAggregates: Seq[CudfAggregate] =
+    aggregateFunction.filteredUpdateAggregates
   override lazy val mergeAggregates: Seq[CudfAggregate] = aggregateFunction.mergeAggregates
   override val evaluateExpression: Expression = aggregateFunction.evaluateExpression
 
-  override lazy val postUpdate: Seq[Expression] = aggregateFunction.postUpdate
+  override lazy val postUpdate: Seq[Expression] = aggregateFunction.filteredPostUpdate
 
   override lazy val preMerge: Seq[Expression] = aggregateFunction.preMerge
   override lazy val postMerge: Seq[Expression] = aggregateFunction.postMerge
