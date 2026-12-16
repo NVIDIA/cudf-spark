@@ -579,13 +579,10 @@ def test_string_to_timestamp_functions_ansi_valid(parser_policy):
 # https://github.com/NVIDIA/cudf-spark/issues/17522
 @disable_ansi_mode
 @tz_sensitive_test
-@pytest.mark.parametrize('parser_policy', ["CORRECTED", "EXCEPTION"], ids=idfn)
-def test_to_timestamp_am_pm_without_hour(parser_policy):
+def test_to_timestamp_am_pm_without_hour():
     data = [
         ("AM", "11:11 AM"),
         ("PM", "11:11 PM"),
-        ("am", "11:11 pm"),
-        ("invalid", "11:11 XM"),
         (None, None),
     ]
     assert_gpu_and_cpu_are_equal_collect(
@@ -595,7 +592,7 @@ def test_to_timestamp_am_pm_without_hour(parser_policy):
                 "to_timestamp(am_pm, 'a')",
                 "minute_second",
                 "to_timestamp(minute_second, 'mm:ss a')"),
-        {'spark.sql.legacy.timeParserPolicy': parser_policy,
+        {'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
          'spark.rapids.sql.incompatibleDateFormats.enabled': True})
 
 

@@ -610,6 +610,7 @@ object CorrectedTimeParserPolicy extends TimeParserPolicy
 
 object GpuToTimestamp {
   private[rapids] final val ISO_DATE_FORMAT = "yyyy-MM-dd"
+  private val SPARK_HOUR_PATTERN_CHARS = Set('H', 'h', 'K', 'k')
 
   // We are compatible with Spark for these formats when the timeParserPolicy is CORRECTED
   // or EXCEPTION. It is possible that other formats may be supported but these are the only
@@ -629,9 +630,7 @@ object GpuToTimestamp {
     "MM-yyyy",
     "MM/dd/yyyy",
     "MM-dd-yyyy",
-    "MMyyyy",
-    "a",
-    "mm:ss a"
+    "MMyyyy"
   )
 
   // These patterns use the JNI parser's fractional-second and offset tokens. Their
@@ -750,6 +749,40 @@ object GpuToTimestamp {
     }
   }
 
+  private[rapids] def shouldUseDefaultAmPmHour(
+      sparkFormat: String,
+      strfFormat: String): Boolean = {
+    // Check the original pattern because unsupported hour fields can pass through conversion
+    // without becoming a cuDF hour token.
+    strfFormat.contains("%p") &&
+      !sparkFormat.exists(SPARK_HOUR_PATTERN_CHARS.contains) &&
+      !strfFormat.contains("%I") &&
+      !strfFormat.contains("%H")
+  }
+
+  private def parseTimestampWithCudfDefaultAmPmHour(
+      input: ColumnVector,
+      sparkFormat: String,
+      strfFormat: String,
+      dtype: DType,
+      failOnError: Boolean): ColumnVector = {
+    if (shouldUseDefaultAmPmHour(sparkFormat, strfFormat)) {
+      // Spark defaults the hour to 12 for PM and 0 for AM when the pattern has no hour.
+      // New cuDF applies %p only to %I, while older cuDF applies %p as it is parsed.
+      // Prepend a synthetic 12-hour field so both behaviors preserve Spark's default.
+      withResource(Scalar.fromString("12 ")) { defaultHour =>
+        withResource(ColumnVector.fromScalar(defaultHour, input.getRowCount.toInt)) { hours =>
+          withResource(ColumnVector.stringConcatenate(Array(hours, input))) { adjustedInput =>
+            parseTimestampWithCudf(
+              adjustedInput, s"%I $strfFormat", dtype, failOnError)
+          }
+        }
+      }
+    } else {
+      parseTimestampWithCudf(input, strfFormat, dtype, failOnError)
+    }
+  }
+
   def parseStringAsTimestamp(
       lhs: GpuColumnVector,
       sparkFormat: String,
@@ -791,7 +824,8 @@ object GpuToTimestamp {
       parsed
     } else {
       // Fallback for incompatibleDateFormats: keep the legacy regex+cuDF chain.
-      parseTimestampWithCudf(lhs.getBase, strfFormat, dtype, failOnError)
+      parseTimestampWithCudfDefaultAmPmHour(
+        lhs.getBase, sparkFormat, strfFormat, dtype, failOnError)
     }
 
     // in addition to date/timestamp strings, we also need to check for special dates and null
