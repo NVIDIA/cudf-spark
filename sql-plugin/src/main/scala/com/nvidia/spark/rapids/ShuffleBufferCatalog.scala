@@ -45,6 +45,12 @@ case class ShuffleBufferId(
   val mapId: Long = blockId.mapId
 }
 
+sealed trait ShuffleStageMode
+object ShuffleStageMode {
+  case object Materialized extends ShuffleStageMode
+  case object Pipelined extends ShuffleStageMode
+}
+
 /**
  * Catalog for lookup of shuffle buffers by block ID
  *
@@ -104,6 +110,26 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
     removeAndCloseBuffers(bufferIds)
   }
 
+  def removeBlock(blockId: ShuffleBlockId): Int = {
+    GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
+    var detached = Array.empty[ShuffleBufferId]
+    Option(activeShuffles.get(blockId.shuffleId)).foreach { info =>
+      info.blocks.computeIfPresent(blockId, (_, ids) => ids.synchronized {
+        detached = ids.toArray
+        ids.clear()
+        null
+      })
+    }
+    if (detached.nonEmpty) removeAndCloseBuffers(detached)._1 else 0
+  }
+
+  def removeMapBlocks(shuffleId: Int, mapId: Long): Int =
+    Option(activeShuffles.get(shuffleId)).fold(0) { info =>
+      val matchingBlocks = new ArrayBuffer[ShuffleBlockId]()
+      info.blocks.forEachKey(Long.MaxValue, id => if (id.mapId == mapId) matchingBlocks += id)
+      matchingBlocks.map(removeBlock).sum
+    }
+
   /**
    * Removes the lookup entries of buffers already detached from their blocks, then closes
    * every removed handle, even if one close fails. Once `isStopped` reads true it closes no
@@ -162,6 +188,13 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
     }
     bufferId
   }
+
+  private[rapids] def registerCachedHandle(blockId: ShuffleBlockId)(
+      buildHandle: ShuffleBufferId => (SpillableDeviceBufferHandle, TableMeta)): ShuffleBufferId =
+    registerBuffer(blockId) { bufferId =>
+      val (handle, meta) = buildHandle(bufferId)
+      trackCachedHandle(bufferId, handle, meta)
+    }
 
   /**
    * Adds a contiguous table shuffle table to the device storage. This does NOT take ownership of
@@ -234,14 +267,23 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
    * @param shuffleId shuffle identifier
    * @param writerTaskId the task attempt id of the map task that writes through the registration
    */
-  def registerShuffle(shuffleId: Int, writerTaskId: Long): Unit = {
+  def registerShuffle(shuffleId: Int, writerTaskId: Long, mode: ShuffleStageMode): Unit = {
     activeShuffles.compute(shuffleId, (_, existing) => {
-      val registration =
-        if (existing == null) new ShuffleRegistration(mapIdsCanRepeat) else existing
+      val registration = if (existing == null) {
+        new ShuffleRegistration(mapIdsCanRepeat && mode == ShuffleStageMode.Materialized, mode)
+      } else if (existing.mode != mode) {
+        throw new IllegalStateException(
+          s"Shuffle $shuffleId active in ${existing.mode} mode; cannot register as $mode")
+      } else {
+        existing
+      }
       registration.recordWriter(writerTaskId)
       registration
     })
   }
+
+  def registerShuffle(shuffleId: Int, writerTaskId: Long): Unit =
+    registerShuffle(shuffleId, writerTaskId, ShuffleStageMode.Materialized)
 
   /**
    * Registers a shuffle for a caller that passes no task id, as a writer at `Long.MaxValue`, so
@@ -249,6 +291,12 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
    * argument, lets `registerShuffle` still pass as a function of the shuffle id.
    */
   def registerShuffle(shuffleId: Int): Unit = registerShuffle(shuffleId, Long.MaxValue)
+
+  def registerPipelinedShuffle(shuffleId: Int, writerTaskId: Long = Long.MaxValue): Unit =
+    registerShuffle(shuffleId, writerTaskId, ShuffleStageMode.Pipelined)
+
+  def shuffleMode(shuffleId: Int): Option[ShuffleStageMode] =
+    Option(activeShuffles.get(shuffleId)).map(_.mode)
 
   /**
    * Frees what this executor holds of a shuffle when every writer that registered it is at or
@@ -312,6 +360,14 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
           // currently shuffle unregister can get called on the driver which never saw a register
           logWarning(s"Ignoring unregister of unknown shuffle $shuffleId")
         }
+    }
+  }
+
+  def unregisterShuffle(shuffleId: Int, mode: ShuffleStageMode): Boolean = {
+    GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
+    removeRegistration(shuffleId)(_.mode == mode).exists { info =>
+      removeAndCloseBuffers(info.listedBufferIds)
+      true
     }
   }
 
@@ -592,7 +648,9 @@ object ShuffleBufferCatalog {
    * `activeShuffles` operation that removes the registration, and a commit holds it while it
    * takes block-list monitors, so the locks nest in that order only.
    */
-  private[rapids] final class ShuffleRegistration(mapIdsCanRepeat: Boolean) {
+  private[rapids] final class ShuffleRegistration(
+      mapIdsCanRepeat: Boolean,
+      val mode: ShuffleStageMode = ShuffleStageMode.Materialized) {
     /**
      * A shuffle block can be comprised of multiple batches, each given a `ShuffleBufferId`. The
      * lists hold every buffer not yet removed, committed or not, and cleanup goes through them.
@@ -618,7 +676,7 @@ object ShuffleBufferCatalog {
 
     /** Whether every writer that registered the shuffle is at or below `watermark`. */
     private[ShuffleBufferCatalog] def mayReclaimAt(watermark: Long): Boolean =
-      maxWriterTaskId <= watermark
+      mode == ShuffleStageMode.Materialized && maxWriterTaskId <= watermark
 
     /** Called by a removal before the registration leaves `activeShuffles`. */
     private[ShuffleBufferCatalog] def markRemoved(): Unit = synchronized {
@@ -638,6 +696,9 @@ object ShuffleBufferCatalog {
         mapId: Long,
         bufferIds: Iterable[ShuffleBufferId],
         sizes: Array[Long]): Option[CommittedMapOutput] = {
+      if (committedOutputs.isEmpty) {
+        throw new IllegalStateException(s"Shuffle $shuffleId ($mode) does not commit map outputs")
+      }
       // built before the monitor, which a removal waits for while it holds its map bin
       val output = new CommittedMapOutput(bufferIds, sizes)
       val idsByBlock = bufferIds.groupBy(_.blockId)

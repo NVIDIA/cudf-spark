@@ -21,8 +21,8 @@ import java.util
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{BaseDeviceMemoryBuffer, Cuda, DeviceMemoryBuffer, Rmm}
+import com.nvidia.spark.rapids.{NvtxRegistry, RmmRapidsRetryIterator}
 import com.nvidia.spark.rapids.Arm.closeOnExcept
-import com.nvidia.spark.rapids.NvtxRegistry
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.format.TableMeta
 import com.nvidia.spark.rapids.jni.RmmSpark
@@ -154,11 +154,14 @@ class BufferReceiveState(
     // Its catch closes the state again if that close or the window's transaction then fails.
     if (!closed) {
       closed = true
-      if (workingOn != null) {
+      val unfinished = workingOn
+      workingOn = null
+      workingOnOffset = 0L
+      if (unfinished != null) {
         logWarning(s"BufferReceiveState closing, but there are unfinished batches")
       }
       // each is released even when one before it fails, and the first failure is thrown
-      Seq[AutoCloseable](bounceBuffer, workingOn, () => transportOnClose()).safeClose()
+      Seq[AutoCloseable](bounceBuffer, unfinished, () => transportOnClose()).safeClose()
     }
   }
 
@@ -237,6 +240,19 @@ class BufferReceiveState(
     }
   }
 
+  protected def allocateReceiveBuffer(size: Long): DeviceMemoryBuffer =
+    RmmRapidsRetryIterator.withRetryNoSplit[DeviceMemoryBuffer](Rmm.alloc(size, stream))
+
+  protected def onShuffleTasksWorking(taskIds: Array[Long]): Unit =
+    RmmSpark.shuffleThreadWorkingOnTasks(taskIds)
+
+  protected def onShuffleTasksFinished(taskIds: Array[Long]): Unit =
+    RmmSpark.poolThreadFinishedForTasks(taskIds)
+
+  protected def copyBounceSlice(dst: DeviceMemoryBuffer, dOff: Long,
+      src: BaseDeviceMemoryBuffer, sOff: Long, len: Long): Unit =
+    dst.copyFromDeviceBufferAsync(dOff, src, sOff, len, stream)
+
   /**
    * When a receive is complete, the client calls `consumeWindow` to copy out
    * of the bounce buffer in this `BufferReceiveState` any complete batches, or to
@@ -251,10 +267,13 @@ class BufferReceiveState(
     toConsume -= 1
     NvtxRegistry.CONSUME_WINDOW {
       advance()
-      closeOnExcept(new ArrayBuffer[DeviceMemoryBuffer]()) { toClose =>
+      val workingTaskBatches = new ArrayBuffer[Array[Long]](currentBlocks.size)
+      try closeOnExcept(new ArrayBuffer[DeviceMemoryBuffer]()) { toClose =>
         val results = currentBlocks.flatMap { b =>
           val pendingTransferRequest = b.block.request
-          RmmSpark.shuffleThreadWorkingOnTasks(pendingTransferRequest.handler.getTaskIds)
+          val taskIds = pendingTransferRequest.handler.getTaskIds
+          onShuffleTasksWorking(taskIds)
+          workingTaskBatches.append(taskIds)
           val fullSize = pendingTransferRequest.tableMeta.bufferMeta().size()
 
           var contigBuffer: DeviceMemoryBuffer = null
@@ -265,15 +284,15 @@ class BufferReceiveState(
 
           if (fullSize == b.rangeSize()) {
             // we have the full buffer!
-            contigBuffer = Rmm.alloc(b.rangeSize(), stream)
+            contigBuffer = allocateReceiveBuffer(b.rangeSize())
             toClose.append(contigBuffer)
 
-            contigBuffer.copyFromDeviceBufferAsync(0, deviceBounceBuffer,
-              bounceBufferByteOffset, b.rangeSize(), stream)
+            copyBounceSlice(contigBuffer, 0, deviceBounceBuffer,
+              bounceBufferByteOffset, b.rangeSize())
           } else {
             if (workingOn != null) {
-              workingOn.copyFromDeviceBufferAsync(workingOnOffset, deviceBounceBuffer,
-                bounceBufferByteOffset, b.rangeSize(), stream)
+              copyBounceSlice(workingOn, workingOnOffset, deviceBounceBuffer,
+                bounceBufferByteOffset, b.rangeSize())
 
               workingOnOffset += b.rangeSize()
               if (workingOnOffset == fullSize) {
@@ -286,10 +305,10 @@ class BufferReceiveState(
               // need to keep it around. Only the field owns it, so that if this window fails, the
               // catch in RapidsShuffleClient.doHandleBounceBufferReceive closes the state, which
               // frees it once.
-              workingOn = Rmm.alloc(fullSize, stream)
+              workingOn = allocateReceiveBuffer(fullSize)
 
-              workingOn.copyFromDeviceBufferAsync(0, deviceBounceBuffer,
-                bounceBufferByteOffset, b.rangeSize(), stream)
+              copyBounceSlice(workingOn, 0, deviceBounceBuffer,
+                bounceBufferByteOffset, b.rangeSize())
 
               workingOnOffset += b.rangeSize()
             }
@@ -310,11 +329,8 @@ class BufferReceiveState(
         // Sync once, instead of for each copy.
         // We need to synchronize, because we can't ask ucx to overwrite our bounce buffer
         // unless all that data has truly moved to our final buffer in our stream
-        stream.sync()
+        if (stream != null) stream.sync()
 
-        results.foreach { result =>
-          RmmSpark.poolThreadFinishedForTasks(result.handler.getTaskIds)
-        }
         received += results.size
 
         // cpu is in sync, we can recycle the bounce buffer
@@ -324,6 +340,8 @@ class BufferReceiveState(
         }
 
         results
+      } finally {
+        workingTaskBatches.foreach(onShuffleTasksFinished)
       }
     }
   }
