@@ -930,6 +930,12 @@ extensively tested and may produce different results compared to the CPU. Known 
 
 - Valid dates and timestamps followed by trailing characters (including whitespace) may be parsed to non-null
   values on GPU where Spark would treat the data as invalid and return null
+- Twelve-hour formats using `hh` support valid hour values from `01` through `12`, with
+  `12 AM` representing midnight and `12 PM` representing noon. Invalid values such as `00`
+  and `13` may be parsed to non-null values on GPU where Spark returns null.
+- When a twelve-hour format requires `a`, missing or unrecognized AM/PM text may be accepted
+  on GPU where Spark returns null. Other invalid date or time fields in the same input, such
+  as February 30, minute 60, or second 60, may also be normalized instead of returning null.
 
 To attempt to use other formats on the GPU, set
 [`spark.cudf.sql.incompatibleDateFormats.enabled`](additional-functionality/advanced_configs.md#sql.incompatibleDateFormats.enabled)
