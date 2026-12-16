@@ -16,15 +16,23 @@
 
 package org.apache.spark.sql.rapids
 
+import java.util.concurrent.{CountDownLatch, ScheduledThreadPoolExecutor, ThreadFactory, TimeUnit}
+import java.util.concurrent.atomic.AtomicReference
+
 import ai.rapids.cudf.Rmm
-import com.nvidia.spark.rapids.{DatabricksShimVersion, LogCaptureUtils, ShimLoader, TestUtils}
+import com.nvidia.spark.rapids.{DatabricksShimVersion, LogCaptureUtils,
+  RapidsShuffleReclaimPollMsg, RapidsShuffleReclaimResponseMsg, ShimLoader,
+  ShuffleCleanupEndpoint, TestUtils, UcxCatalogReclaimer}
 import com.nvidia.spark.rapids.shims.SparkShimImpl
+import org.mockito.Mockito.when
 import org.scalatest.concurrent.Eventually.eventually
 import org.scalatest.concurrent.PatienceConfiguration.{Interval, Timeout}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Millis, Seconds, Span}
+import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.{SparkConf, SparkEnv}
+import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.memory.MemoryMode
 import org.apache.spark.scheduler.SparkListenerEvent
 import org.apache.spark.sql.SparkSession
@@ -92,6 +100,71 @@ class GpuBroadcastReleaserSuite extends AnyFunSuite {
         }
         assert(value.heldBytes._2 > 0, "the release closed a value whose block was in memory")
       } finally {
+        value.closeInternal()
+      }
+    }
+  }
+
+  test("closing the reclaim endpoint waits for a release that found it open, after the wait " +
+      "for the poll thread ends") {
+    withBroadcastSession { spark =>
+      val (id, value) = runJoin(spark)
+      // what the cleaning removes before the driver names the broadcast
+      SparkEnv.get.blockManager.removeBroadcast(id, false)
+      val ctx = mock[PluginContext]
+      when(ctx.executorID()).thenReturn("1")
+      when(ctx.ask(RapidsShuffleReclaimPollMsg("1"))).thenReturn(
+        RapidsShuffleReclaimResponseMsg(Array.empty, Array(id)),
+        RapidsShuffleReclaimResponseMsg(Array.empty))
+      val pollThread = new AtomicReference[Thread]()
+      val threads: ThreadFactory = (task: Runnable) => {
+        val thread = new Thread(task, "gpu-broadcast-releaser-test-poll")
+        thread.setDaemon(true)
+        pollThread.set(thread)
+        thread
+      }
+      val waitEnded = new CountDownLatch(1)
+      val scheduler = new ScheduledThreadPoolExecutor(1, threads) {
+        // close() stops the poll thread once its wait for that thread ends
+        override def shutdownNow(): java.util.List[Runnable] = {
+          waitEnded.countDown()
+          super.shutdownNow()
+        }
+      }
+      val endpoint = new ShuffleCleanupEndpoint(ctx, 10, Some(new UcxCatalogReclaimer(
+        send = _ => (), releaseBroadcasts = GpuBroadcastReleaser.release)), scheduler)
+      // a task's read holds the value's monitor, and an interrupt does not end a wait for it
+      val reading = new CountDownLatch(1)
+      val readDone = new CountDownLatch(1)
+      val reader = new Thread(() => value.synchronized {
+        reading.countDown()
+        readDone.await()
+      })
+      val closer = new Thread(() => endpoint.close())
+      reader.setDaemon(true)
+      closer.setDaemon(true)
+      try {
+        reader.start()
+        assert(reading.await(WaitSeconds, TimeUnit.SECONDS))
+        endpoint.start()
+        waitFor(assert(Option(pollThread.get).exists { thread =>
+          thread.getState == Thread.State.BLOCKED &&
+            thread.getStackTrace.exists(_.getMethodName == "heldBytes")
+        }, "the release does not wait for the value's monitor"))
+        closer.start()
+        assert(waitEnded.await(WaitSeconds, TimeUnit.SECONDS),
+          "close() did not stop waiting for the poll thread")
+        closer.join(1000)
+        assert(closer.isAlive, "close() returned before the release that found it open closed " +
+          "the value")
+        readDone.countDown()
+        closer.join(WaitSeconds * 1000)
+        assert(!closer.isAlive, "close() did not return")
+        assertResult((0L, 0L))(value.heldBytes)
+      } finally {
+        readDone.countDown()
+        endpoint.close()
+        scheduler.shutdownNow()
         value.closeInternal()
       }
     }

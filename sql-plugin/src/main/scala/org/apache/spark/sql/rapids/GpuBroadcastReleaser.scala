@@ -19,6 +19,7 @@ package org.apache.spark.sql.rapids
 import java.lang.reflect.Method
 import java.util.{Map => JMap}
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 import scala.util.control.NonFatal
 
@@ -50,6 +51,11 @@ object GpuBroadcastReleaser extends Logging {
         None
     }
 
+  // A release closes a value only while it holds this for reading, which it takes while the
+  // reclaim endpoint is open. The endpoint's close takes it for writing, so that device shutdown
+  // follows the last close, which can wait on locks that an interrupt does not end.
+  private val closing = new ReentrantReadWriteLock()
+
   /**
    * Closes this executor's value of each broadcast, in order, until `isStopped` reads true. A
    * broadcast that this executor never read, or whose value its GC took, has none to close. A
@@ -72,12 +78,36 @@ object GpuBroadcastReleaser extends Logging {
             if (env.blockManager.memoryStore.contains(blockId)) {
               logDebug(s"GPU broadcast $id waits for its finalizer, since its block is in memory")
             } else {
-              releaseOne(id, value)
+              whileOpen(isStopped)(releaseOne(id, value))
             }
           case _ =>
         }
       }
     }
+  }
+
+  /** Runs `closeValue` holding `closing` for reading, unless the endpoint has closed. */
+  private def whileOpen(isStopped: () => Boolean)(closeValue: => Unit): Unit = {
+    // a try, since the endpoint takes it for writing only once it has closed
+    if (closing.readLock().tryLock()) {
+      try {
+        if (!isStopped()) {
+          closeValue
+        }
+      } finally {
+        closing.readLock().unlock()
+      }
+    }
+  }
+
+  /**
+   * Waits for each release that found the reclaim endpoint open to finish its close. The endpoint
+   * calls this once its closed check reads true, right before device shutdown. Like the hash build
+   * cache's close, it waits through interrupts, and keeps the interrupt status.
+   */
+  def awaitReleases(): Unit = {
+    closing.writeLock().lock()
+    closing.writeLock().unlock()
   }
 
   private def releaseOne(id: Long, value: SerializeConcatHostBuffersDeserializeBatch): Unit = {
