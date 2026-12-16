@@ -605,8 +605,10 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
   val RECLAIM_ON_QUERY_END_DRIVER_GC_MIN_INTERVAL =
     conf("spark.cudf.memory.reclaimOnQueryEnd.driverGcMinInterval")
       .doc(s"When ${RECLAIM_ON_QUERY_END.key} names broadcast, the least number of " +
-        "milliseconds from the end of one garbage collection that the driver forces to the " +
-        "start of the next. A collection that comes due sooner waits until then.")
+        "milliseconds from the end of the last System.gc() collection to the start of the " +
+        "next one that the driver forces. The last collection can be the driver's own or " +
+        "another caller's, such as Spark's periodic GC. A forced collection that comes due " +
+        "sooner waits until then.")
       .internal()
       .startupOnly()
       .integerConf
