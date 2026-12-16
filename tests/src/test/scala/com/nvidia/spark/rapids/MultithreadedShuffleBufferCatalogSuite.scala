@@ -16,8 +16,8 @@
 
 package com.nvidia.spark.rapids
 
-import java.io.{File, InputStream}
-import java.nio.channels.ClosedChannelException
+import java.io.{ByteArrayOutputStream, File, InputStream}
+import java.nio.channels.{Channels, ClosedByInterruptException, ClosedChannelException}
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
@@ -278,6 +278,38 @@ class MultithreadedShuffleBufferCatalogSuite
           "no reads completed after unregisterShuffle; the retained buffer was not readable")
         assert(leakedReaders == 0, s"$leakedReaders reader thread(s) did not stop after the test")
         info(s"retained reads survived unregisterShuffle across $iteration iterations")
+    }
+  }
+
+  test("interrupting a local shuffle read leaves a retained Netty transfer readable") {
+    withFileOnlyPartition("skipmerge-interrupt-") { fixture =>
+      val buffer = fixture.catalog.getMergedBuffer(fixture.blockId)
+      val region = buffer.convertToNetty().asInstanceOf[FileRegion]
+      try {
+        Arm.withResource(buffer.createInputStream()) { input =>
+          assert(input.read() == 7)
+          fixture.catalog.unregisterShuffle(fixture.blockId.shuffleId)
+          // Interrupt a read on the shared channel, as cancelling a shuffle reader can do.
+          assertThrows[ClosedByInterruptException] {
+            Thread.currentThread().interrupt()
+            try {
+              input.read()
+            } finally {
+              assert(Thread.interrupted())
+            }
+          }
+        }
+
+        val out = new ByteArrayOutputStream()
+        Arm.withResource(Channels.newChannel(out)) { target =>
+          assert(region.transferTo(target, 0L) == buffer.size())
+        }
+        assert(out.toByteArray.sameElements(Array.fill[Byte](100)(7)))
+      } finally {
+        region.release()
+      }
+      assert(fixture.handle.isPhysicallyClosed)
+      assert(!fixture.backingFile.exists())
     }
   }
 
