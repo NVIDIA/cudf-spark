@@ -313,9 +313,10 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
     }
 
   /**
-   * Projects one clause output onto the rows that take it. When the output drops every row, only
-   * the control columns after ROW_DROPPED_COL are evaluated, for their row-count metric, and the
-   * rows are neither built nor kept, so they need no filtering later.
+   * Projects one clause output onto the rows that take it. When the output drops every row, the
+   * rows are neither built nor kept, so they need no filtering later. Only the control columns
+   * after ROW_DROPPED_COL are evaluated then, for their row-count metric, unless they are all
+   * literals, which count nothing.
    */
   private def projectOutput(
       batch: ColumnarBatch,
@@ -323,8 +324,9 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
       results: ArrayBuffer[ColumnarBatch]): Unit = {
     rowDroppedLiteral(exprs) match {
       case Some(true) =>
-        withResource(GpuProjectExec.project(batch, exprs.drop(rowDroppedColumnIndex.get + 1))) {
-          _ => ()
+        val controls = exprs.drop(rowDroppedColumnIndex.get + 1)
+        if (!controls.forall(_.isInstanceOf[GpuLiteral])) {
+          withResource(GpuProjectExec.project(batch, controls))(_ => ())
         }
       case dropped =>
         results.append(GpuProjectExec.project(batch, exprs))
@@ -472,19 +474,19 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
       nullsAsFalse(evaluated.getBase)
     }
     withResource(predCol) { _ =>
-      withResource(GpuColumnVector.from(input)) { inTable =>
-        val matchedBatch = withResource(inTable.filter(predCol)) { matchedTable =>
-          GpuColumnVector.from(matchedTable, inputTypes)
-        }
-        // The first filter already counts the matching rows. When all or none match, which is
-        // common (no row of the batch lacks a match, or a condition holds for every row that
-        // reaches it), the whole batch goes to one side and the second filter is skipped.
-        val matchedRows = matchedBatch.numRows()
-        if (matchedRows == input.numRows() || matchedRows == 0) {
-          withResource(matchedBatch) { _ =>
-            wholeBatchTo(matched = matchedRows > 0, input, inputTypes)
+      // No row or every row matches when every row of the batch has a match, or when a
+      // condition holds for every row that reaches it, which is common. Reducing the mask finds
+      // these cases, so the whole batch goes to one side without filtering or copying it. No
+      // row matching is checked first: it is the usual result of the no-match checks.
+      if (!anyTrue(predCol)) {
+        wholeBatchTo(matched = false, input, inputTypes)
+      } else if (allTrue(predCol)) {
+        wholeBatchTo(matched = true, input, inputTypes)
+      } else {
+        withResource(GpuColumnVector.from(input)) { inTable =>
+          val matchedBatch = withResource(inTable.filter(predCol)) { matchedTable =>
+            GpuColumnVector.from(matchedTable, inputTypes)
           }
-        } else {
           closeOnExcept(matchedBatch) { _ =>
             val notMatchedBatch = withResource(predCol.not()) { notPredCol =>
               withResource(inTable.filter(notPredCol)) { notMatchedTable =>
@@ -497,6 +499,13 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
       }
     }
   }
+
+  // The masks have no nulls (see nullsAsFalse), and the batches reaching them are not empty.
+  private def allTrue(mask: ColumnVector): Boolean =
+    withResource(mask.all()) { all => all.isValid && all.getBoolean }
+
+  private def anyTrue(mask: ColumnVector): Boolean =
+    withResource(mask.any()) { any => any.isValid && any.getBoolean }
 
   private def nullsAsFalse(mask: ColumnVector): ColumnVector = {
     if (mask.hasNulls) {

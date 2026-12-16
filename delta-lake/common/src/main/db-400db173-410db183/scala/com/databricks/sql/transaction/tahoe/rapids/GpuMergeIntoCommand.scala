@@ -765,8 +765,9 @@ case class GpuMergeIntoCommand(
       val matches = GpuDeletionVectorBitmapGenerator.buildMergeFileMatches(
         spark, queryExecution.toRdd, files)
       // The bitmaps wait on the executors until the changed rows are written. Blocks lost by then
-      // are recomputed from the discovery join, as for any persisted RDD.
-      matches.persist(StorageLevel.MEMORY_AND_DISK)
+      // are recomputed from the discovery join, as for any persisted RDD (writeDVs keeps the
+      // recomputation from counting the source rows again).
+      matches.setName(DISCOVERY_DELETION_VECTORS_RDD_NAME).persist(StorageLevel.MEMORY_AND_DISK)
       val fileMatches = try {
         matches.map(_.copy(effectiveRowsBitmap = null)).collect()
       } catch {
@@ -776,7 +777,8 @@ case class GpuMergeIntoCommand(
       }
       (matches, fileMatches)
     }
-    discoveryDeletionVectors = Some(DiscoveryDeletionVectors(matches, files, nameToAddFileMap))
+    discoveryDeletionVectors = Some(DiscoveryDeletionVectors(matches, files,
+      fileMatches.filter(_.effectiveRows > 0).map(_.fileId).toSeq, nameToAddFileMap))
 
     val matchedPairs = fileMatches.map(_.matchedPairs).sum
     val effectivePairs = fileMatches.map(_.effectivePairs).sum
@@ -877,10 +879,15 @@ case class GpuMergeIntoCommand(
     } else {
       val touchedFiles = discoveryDeletionVectors match {
         case Some(dvs) =>
+          // Blocks of the bitmaps lost since discovery are recomputed from the discovery join.
+          // If Spark must rerun the join's source scan for that, the scan counts its rows into
+          // numSourceRows again, so keep the count that discovery made.
+          val discoveredSourceRows = metrics("numSourceRows").value
           try {
             GpuDeletionVectorBitmapGenerator.writeMergeDeletionVectors(
-              spark, deltaTxn, dvs.matches, dvs.files, dvs.nameToAddFileMap)
+              spark, deltaTxn, dvs.matches, dvs.files, dvs.dvFileIds, dvs.nameToAddFileMap)
           } finally {
+            metrics("numSourceRows").set(discoveredSourceRows)
             releaseDiscoveryDeletionVectors()
           }
         case None =>
@@ -1724,6 +1731,8 @@ object GpuMergeIntoCommand {
   val SOURCE_ROW_ID_COL = "_source_row_id_"
   val FILE_NAME_COL = "_file_name_"
   val FILE_ID_COL = "_file_id_"
+  // The name of the RDD of the deletion vectors that discovery builds, shown in the Spark UI.
+  val DISCOVERY_DELETION_VECTORS_RDD_NAME = "mergeDiscoveryDeletionVectors"
   val SOURCE_ROW_PRESENT_COL = "_source_row_present_"
   val TARGET_ROW_PRESENT_COL = "_target_row_present_"
   val DUPLICATE_MATCH_RANK_COL = "_duplicate_match_rank_"
@@ -1739,10 +1748,12 @@ object GpuMergeIntoCommand {
   /**
    * The deletion vectors that MERGE discovery built: per touched file, the bitmap of the rows a
    * WHEN MATCHED clause modifies, persisted on the executors until `writeDVs` writes them.
+   * `dvFileIds` are the IDs of the files with such rows.
    */
   private[rapids] case class DiscoveryDeletionVectors(
       matches: RDD[GpuDeletionVectorBitmapGenerator.MergeFileMatches],
       files: GpuDeletionVectorBitmapGenerator.CandidateFiles,
+      dvFileIds: Seq[Int],
       nameToAddFileMap: Map[String, AddFile])
 
   /**

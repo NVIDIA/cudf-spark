@@ -310,24 +310,32 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
   }
 
   /**
-   * Persists the deletion vectors that MERGE discovery built for the files with effective rows
-   * and returns those files with their new DVs. DBR's writer merges each file's existing DV.
+   * Persists the deletion vectors that MERGE discovery built for the files with effective rows,
+   * `dvFileIds`, and returns those files with their new DVs. DBR's writer merges each file's
+   * existing DV.
    */
   def writeMergeDeletionVectors(
       spark: SparkSession,
       txn: OptimisticTransaction,
       matches: RDD[MergeFileMatches],
       files: CandidateFiles,
+      dvFileIds: Seq[Int],
       nameToAddFileMap: Map[String, AddFile]): Seq[TouchedFileWithDV] = {
     // findFilesWithMatchingRows parses each result's path as a URI, so the DV data carries the
-    // encoded path, as Delta's own bitmap generator does with input_file_name().
-    val encodedPaths = files.encodedPaths
-    val existingDvs = files.existingDvs
+    // encoded path, as Delta's own bitmap generator does with input_file_name(). The tasks get
+    // the paths and DVs of these files only, not of every candidate.
+    val dvFiles = dvFileIds.map(id => id -> (files.encodedPaths(id), files.existingDvs(id))).toMap
     val rowIndexData = matches.filter(_.effectiveRows > 0).map { m =>
-      newDvData(encodedPaths(m.fileId), existingDvs(m.fileId), m.effectiveRowsBitmap,
-        m.effectiveRows)
+      // Only a recomputation that read a different source can find modified rows in a file
+      // that discovery did not.
+      val (encodedPath, existingDv) = dvFiles.getOrElse(m.fileId,
+        throw new IllegalStateException("The MERGE source changed while its deletion vectors " +
+          "were recomputed. Make the source deterministic or materialize it."))
+      newDvData(encodedPath, existingDv, m.effectiveRowsBitmap, m.effectiveRows)
     }
-    val storedResults = storeDeletionVectors(spark, txn, rowIndexData)
+    // The writer turns the plugin off in the session it gets, so give it a copy of the
+    // command's session: queries other threads plan in that session meanwhile keep the plugin.
+    val storedResults = storeDeletionVectors(isolatedSession(spark), txn, rowIndexData)
     DMLWithDeletionVectorsHelper.findFilesWithMatchingRows(txn, nameToAddFileMap, storedResults)
   }
 
@@ -337,17 +345,18 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
 
   /**
    * Writes the deletion vectors in `rowIndexData` (DBR's DV data objects, see newDvData) with
-   * DBR's writer and returns what it stored. The writer runs on the CPU, so the plugin is off for
-   * `spark` while it is planned.
+   * DBR's writer and returns what it stored. The writer is DBR's function over those JVM objects,
+   * which has no GPU version, so it is planned with the plugin off in `isolatedSpark`. That must
+   * be a session no other query uses, such as one from isolatedSession.
    */
   private def storeDeletionVectors(
-      spark: SparkSession,
+      isolatedSpark: SparkSession,
       txn: OptimisticTransaction,
       rowIndexData: RDD[AnyRef]): Seq[DeletionVectorResult] = {
     val prefixLength = DeltaUtils.getRandomPrefixLength(txn.metadata)
-    GpuDeltaCpuFallback.withRapidsDisabled(spark) {
-      spark.createDataset(rowIndexData)(dvDataEncoder)
-        .mapPartitions(dvWriter(spark, txn.deltaLog.newDeltaHadoopConf(),
+    GpuDeltaCpuFallback.withRapidsDisabled(isolatedSpark) {
+      isolatedSpark.createDataset(rowIndexData)(dvDataEncoder)
+        .mapPartitions(dvWriter(isolatedSpark, txn.deltaLog.newDeltaHadoopConf(),
           txn.deltaLog.dataPath, prefixLength))(DeletionVectorResult.encoder)
         .collect().toSeq
     }

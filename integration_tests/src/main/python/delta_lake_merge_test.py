@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import re
+from contextlib import contextmanager
 
 import pyspark.sql.functions as f
 import pytest
@@ -1035,8 +1036,30 @@ def test_delta_merge_duplicate_source_rows_ambiguous_error_db173(
                                       conf=delta_merge_no_cpu_bridge_conf)
 
 
+# The name of the RDD of the deletion vectors that MERGE discovery builds and persists:
+# GpuMergeIntoCommand.DISCOVERY_DELETION_VECTORS_RDD_NAME.
+_DISCOVERY_DV_RDD_NAME = "mergeDiscoveryDeletionVectors"
+
+
+@contextmanager
+def _assert_discovery_dvs_unpersisted(spark):
+    """Asserts that the block, whether it fails or not, leaves no discovery deletion vectors
+    persisted. Other persisted RDDs, such as Delta's cached table state, are ignored."""
+    def persisted_ids():
+        return {rdd_id for rdd_id, rdd in spark.sparkContext._jsc.getPersistentRDDs().items()
+                if rdd.name() == _DISCOVERY_DV_RDD_NAME}
+    before = persisted_ids()
+    try:
+        yield
+    finally:
+        left = persisted_ids() - before
+        assert not left, f"Discovery deletion vectors left persisted: RDDs {sorted(left)}"
+
+
 def _assert_dup_match_ambiguous_error(spark_tmp_path, spark_tmp_table_factory, src_rows, merge_sql,
-                                      enable_deletion_vectors, conf):
+                                      enable_deletion_vectors, conf, discovery_dvs=None):
+    """`discovery_dvs`, when set, is whether the GPU MERGE must build the deletion vectors in
+    discovery before it fails."""
     src_table = spark_tmp_table_factory.get()
 
     def do_merge(spark):
@@ -1049,8 +1072,24 @@ def _assert_dup_match_ambiguous_error(spark_tmp_path, spark_tmp_table_factory, s
             .save(target_path)
         spark.createDataFrame(src_rows, "k INT, v STRING, apply BOOLEAN") \
             .createOrReplaceTempView(src_table)
-        return spark.sql(merge_sql.format(
-            dest_table=f"delta.`{target_path}`", src_table=src_table)).collect()
+        sql = merge_sql.format(dest_table=f"delta.`{target_path}`", src_table=src_table)
+        if not gpu_enabled:
+            return spark.sql(sql).collect()
+        callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        callback.startCapture()
+        error = None
+        try:
+            # The MERGE fails after discovery may have persisted its deletion vectors.
+            with _assert_discovery_dvs_unpersisted(spark):
+                return spark.sql(sql).collect()
+        except Exception as e:
+            error = e
+            raise
+        finally:
+            plans = callback.getResultsWithTimeout(10000)
+            if discovery_dvs is not None:
+                assert _has_discovery_file_ids(plans) == discovery_dvs, \
+                    f"Discovery deletion vectors built: {not discovery_dvs}; MERGE error: {error}"
 
     assert_gpu_and_cpu_error(
         do_merge,
@@ -2810,7 +2849,14 @@ def test_delta_merge_persistent_dv_row_tracking_fallback(spark_tmp_path):
     " WHEN MATCHED AND s.b > 'a' AND s.b < 'g' THEN UPDATE SET d.a = s.a / 2, d.b = s.b" \
     " WHEN MATCHED AND s.b > 'g' AND s.b < 'z' THEN UPDATE SET d.a = s.a / 4, d.b = concat('extra', s.b)" \
     " WHEN NOT MATCHED AND s.b > 'b' AND s.b < 'f' THEN INSERT *" \
-    " WHEN NOT MATCHED AND s.b > 'f' AND s.b < 'z' THEN INSERT (b) VALUES ('not here')" ], ids=idfn)
+    " WHEN NOT MATCHED AND s.b > 'f' AND s.b < 'z' THEN INSERT (b) VALUES ('not here')",
+    # Conditions that fold to a FALSE or a NULL literal send every row on to the next clause.
+    "MERGE INTO {dest_table} d USING {src_table} s ON d.a == s.a" \
+    " WHEN MATCHED AND 1 = 0 THEN DELETE" \
+    " WHEN MATCHED AND CAST(NULL AS BOOLEAN) THEN DELETE" \
+    " WHEN MATCHED AND s.b > 'q' THEN UPDATE SET d.b = s.b" \
+    " WHEN NOT MATCHED AND 1 = 0 THEN INSERT (b) VALUES ('not here')" \
+    " WHEN NOT MATCHED THEN INSERT *"], ids=idfn)
 @pytest.mark.parametrize("num_slices", num_slices_to_test, ids=idfn)
 @pytest.mark.parametrize("enable_deletion_vector", merge_deletion_vector_values(), ids=idfn)
 def test_delta_merge_upsert_with_condition(spark_tmp_path, spark_tmp_table_factory, use_cdf, merge_sql, num_slices,
@@ -3715,9 +3761,12 @@ def _assert_discovery_dv_merges(spark_tmp_path, spark_tmp_table_factory, merge_k
     def merge(spark, run, merge_round):
         source = spark_tmp_table_factory.get()
         _discovery_dv_source(spark, merge_kind, merge_round).createOrReplaceTempView(source)
-        return spark.sql(
-            f"MERGE INTO delta.`{path}/{run}` AS t USING {source} AS s ON t.k = s.k " +
-            _DISCOVERY_DV_MERGES[merge_kind]).collect()
+        merge_sql = (f"MERGE INTO delta.`{path}/{run}` AS t USING {source} AS s ON t.k = s.k " +
+                     _DISCOVERY_DV_MERGES[merge_kind])
+        if run == "CPU":
+            return spark.sql(merge_sql).collect()
+        with _assert_discovery_dvs_unpersisted(spark):
+            return spark.sql(merge_sql).collect()
 
     with_cpu_session(setup, conf=conf)
     for merge_round in range(2):
@@ -3810,4 +3859,5 @@ def test_delta_merge_discovery_deletion_vectors_ambiguous_error(
         conf=copy_and_update(delta_merge_no_cpu_bridge_conf, {
             "spark.databricks.delta.merge.deletionVectors.persistent": "true",
             "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
-            _DISCOVERY_DV_CONF: str(discovery_dvs).lower()}))
+            _DISCOVERY_DV_CONF: str(discovery_dvs).lower()}),
+        discovery_dvs=discovery_dvs)
