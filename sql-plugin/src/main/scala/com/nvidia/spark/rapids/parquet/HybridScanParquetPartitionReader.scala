@@ -1217,7 +1217,7 @@ private[parquet] class HybridScanPerFileParquetPartitionReader(
         }
       }
       if (pending.isEmpty) {
-        close()
+        this.close()
       }
       pending.isDefined
     }
