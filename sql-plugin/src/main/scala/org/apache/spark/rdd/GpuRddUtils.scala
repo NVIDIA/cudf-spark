@@ -41,6 +41,10 @@ object GpuRddUtils {
   /**
    * Caches Spark's thread-local CallSite for the duration of `body` so nested RDD
    * constructors reuse it instead of repeatedly capturing full JVM stack traces.
+   *
+   * `body` must execute synchronously on the calling thread: Spark local properties are
+   * inherited by child threads, whereas restoration in `finally` only applies to the calling
+   * thread.
    */
   def withCachedCallSite[T](sc: SparkContext)(body: => T): T = {
     if (sc == null) {
