@@ -23,6 +23,7 @@ import javax.management.{ListenerNotFoundException, Notification, NotificationEm
 import javax.management.openmbean.CompositeData
 
 import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
 
 import com.nvidia.spark.rapids.Arm.closeOnExcept
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
@@ -103,8 +104,8 @@ private[rapids] class DriverGcTrigger(
    */
   private var reportedIds = Map.empty[String, Long]
 
-  /** How long the due GC has waited for reports. Guarded by this object's lock. */
-  private var reportWaitMs = 0L
+  /** When the due GC began to wait for reports, while it waits. Guarded by this object's lock. */
+  private var reportWaitStartMs: Option[Long] = None
 
   // The INFO line's counts since start. Guarded by this object's lock.
   private var requestsMerged = 0L
@@ -117,7 +118,11 @@ private[rapids] class DriverGcTrigger(
     case _ => // ignore other events, the trigger's own included
   }
 
-  /** A SQL execution ended: moves every listener queue past its end event, and asks for a GC. */
+  /**
+   * A SQL execution ended: moves every listener queue past its end event, and asks for a GC.
+   * Spark posts an event to its queues one at a time, so a queue that takes the end event after
+   * the trigger posted the advance keeps the end event last, until the next event.
+   */
   def onExecutionEnd(): Unit = synchronized {
     if (!stopped) {
       // at every end, since an end that shares a waiting GC could otherwise be the last event in
@@ -133,33 +138,18 @@ private[rapids] class DriverGcTrigger(
   }
 
   private def fire(): Unit = {
-    val countsNow = collectionCounts()
-    val run = synchronized {
-      // a collection whose report has not come can be another caller's System.gc()
-      val unreported = countsNow.exists { case (collector, count) =>
-        count > reportedIds.getOrElse(collector, count)
-      }
-      val waitMs = if (unreported && reportWaitMs < DriverGcTrigger.MAX_REPORT_WAIT_MS) {
-        reportWaitMs += DriverGcTrigger.REPORT_CHECK_MS
-        DriverGcTrigger.REPORT_CHECK_MS
-      } else {
-        if (unreported) {
-          // a report that never came, so the next GC does not wait for it again
-          markReported(countsNow)
+    val run = try {
+      admit(collectionCounts())
+    } catch {
+      case NonFatal(e) =>
+        // a request left pending would keep every later end from asking for a GC, and the
+        // scheduler would keep this failure where nobody reads it
+        synchronized {
+          pending = false
+          reportWaitStartMs = None
         }
-        reportWaitMs = 0
-        lastGcEndMs.fold(0L)(_ + minIntervalMs - clock())
-      }
-      if (stopped) {
+        logWarning("Failed to force a driver GC, so the next SQL execution end asks again", e)
         false
-      } else if (waitMs > 0) {
-        executor.schedule(fireTask, waitMs, TimeUnit.MILLISECONDS)
-        false
-      } else {
-        // an execution that ends from now on needs a GC that starts after its end
-        pending = false
-        true
-      }
     }
     if (run) {
       val startMs = clock()
@@ -177,6 +167,42 @@ private[rapids] class DriverGcTrigger(
       }
       logInfo(s"Forced a driver GC in ${returnedMs - startMs} ms. Since start: $gcs forced GCs, " +
         s"$merged requests merged into a waiting GC, $cleaned GPU broadcasts cleaned")
+    }
+  }
+
+  /**
+   * Whether the due GC runs now. Otherwise it schedules itself again, unless the trigger stopped.
+   *
+   * @param countsNow each collector's count of the collections it ran, read just before
+   */
+  private def admit(countsNow: Map[String, Long]): Boolean = synchronized {
+    // a collection whose report has not come can be another caller's System.gc()
+    val unreported = countsNow.exists { case (collector, count) =>
+      count > reportedIds.getOrElse(collector, count)
+    }
+    val nowMs = clock()
+    // by the time that has passed, since a check can run long after it asked to
+    val waitingSinceMs = reportWaitStartMs.getOrElse(nowMs)
+    val waitMs = if (unreported && nowMs - waitingSinceMs < DriverGcTrigger.MAX_REPORT_WAIT_MS) {
+      reportWaitStartMs = Some(waitingSinceMs)
+      DriverGcTrigger.REPORT_CHECK_MS
+    } else {
+      if (unreported) {
+        // a report that never came, so the next GC does not wait for it again
+        markReported(countsNow)
+      }
+      reportWaitStartMs = None
+      lastGcEndMs.fold(0L)(_ + minIntervalMs - nowMs)
+    }
+    if (stopped) {
+      false
+    } else if (waitMs > 0) {
+      executor.schedule(fireTask, waitMs, TimeUnit.MILLISECONDS)
+      false
+    } else {
+      // an execution that ends from now on needs a GC that starts after its end
+      pending = false
+      true
     }
   }
 
@@ -222,7 +248,10 @@ private[rapids] class DriverGcTrigger(
       case _ =>
     }
 
-  /** Stops the GCs, when the driver plugin shuts down. */
+  /**
+   * Stops the GCs, when the driver plugin shuts down. A GC that the trigger has admitted can
+   * still run after this returns, since an interrupt does not end System.gc().
+   */
   def shutdown(): Unit = {
     synchronized {
       stopped = true

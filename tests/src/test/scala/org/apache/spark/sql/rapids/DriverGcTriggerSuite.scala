@@ -286,4 +286,39 @@ class DriverGcTriggerSuite extends AnyFunSuite {
     scheduler.runNext()
     assertResult(Seq(1000L, 11500L))(gcs)
   }
+
+  test("a report check that runs late ends the wait once a second has passed since it began") {
+    val scheduler = new FakeScheduler
+    val gcs = new ArrayBuffer[Long]()
+    var count = 0L
+    val trigger = new DriverGcTrigger(1000, 10000, () => scheduler.nowMs, scheduler, _ => (),
+      () => gcs += scheduler.nowMs, () => Map("old" -> count))
+    trigger.markReportedNow()
+    // collection 1, whose report never comes
+    count = 1
+    trigger.onExecutionEnd()
+    scheduler.runNext()
+    // the check asked for 10 ms later runs 1,100 ms later
+    scheduler.nowMs = 2100
+    scheduler.tasks.remove(0)._2.run()
+    assertResult(Seq(2100L))(gcs)
+  }
+
+  test("a GC whose count read fails leaves the next SQL execution end to ask for a GC") {
+    val scheduler = new FakeScheduler
+    var failing = true
+    val trigger = new DriverGcTrigger(1000, 10000, () => scheduler.nowMs, scheduler, _ => (),
+      () => (), () => {
+        if (failing) {
+          failing = false
+          throw new IllegalStateException("no count")
+        }
+        Map.empty
+      })
+    trigger.onExecutionEnd()
+    // as a real scheduler does, which keeps what its task throws
+    Try(scheduler.runNext())
+    trigger.onExecutionEnd()
+    assert(scheduler.tasks.nonEmpty, "the later end asked for no GC")
+  }
 }
