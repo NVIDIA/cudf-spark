@@ -18,12 +18,15 @@ package com.nvidia.spark.rapids
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 
+import com.nvidia.spark.rapids.shims.ShimLeafExecNode
 import org.apache.commons.io.{FileUtils => CommonsFileUtils}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.{Partition, SparkConf, SparkContext, TaskContext}
 import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.storage.StorageLevel
@@ -63,6 +66,18 @@ object GpuTaskMetricsRegistrationRDDSuite {
 
     override def getPreferredLocations(split: Partition): Seq[String] =
       locs.map(loc => s"$loc-${split.index}")
+  }
+
+  private case class TestGpuLeafExec(
+      @transient parent: RDD[ColumnarBatch]) extends ShimLeafExecNode with GpuExec {
+    override def output: Seq[Attribute] = Nil
+
+    override lazy val allMetrics: Map[String, GpuMetric] = Map.empty
+
+    override protected def doExecute(): RDD[InternalRow] =
+      throw new UnsupportedOperationException("Row execution is not supported")
+
+    override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = parent
   }
 }
 
@@ -157,5 +172,34 @@ class GpuTaskMetricsRegistrationRDDSuite extends AnyFunSuite with BeforeAndAfter
     } finally {
       CommonsFileUtils.deleteQuietly(checkpointDir)
     }
+  }
+
+  test("GpuExec.executeColumnarRDD wraps with task metrics RDD only when metrics are set") {
+    val taskMetrics = new GpuTaskMetrics()
+    taskMetrics.register(sc)
+    val parent = new GpuTaskMetricsRegistrationRDDSuite.CountingBatchRDD(
+      sc,
+      numPartitions = 2,
+      locs = Seq("hostA", "hostB"),
+      counterKey = "none",
+      emitBatch = true,
+      recordSemHoldNs = 42L)
+
+    val execWithMetrics = GpuTaskMetricsRegistrationRDDSuite.TestGpuLeafExec(parent)
+    execWithMetrics.setTaskMetrics(taskMetrics)
+    val wrapped = execWithMetrics.doExecuteColumnar()
+    assert(wrapped.isInstanceOf[GpuTaskMetricsRegistrationRDD])
+    assert(wrapped.partitions.length == 2)
+    assert(wrapped.preferredLocations(wrapped.partitions(0)) == Seq("hostA-0", "hostB-0"))
+    assert(wrapped.preferredLocations(wrapped.partitions(1)) == Seq("hostA-1", "hostB-1"))
+    assert(wrapped.count() == 2L)
+    assert(taskMetrics.getSemaphoreHoldingTime == 84L)
+
+    val execWithoutMetrics = GpuTaskMetricsRegistrationRDDSuite.TestGpuLeafExec(parent)
+    val unwrapped = execWithoutMetrics.doExecuteColumnar()
+    assert(unwrapped eq parent)
+    assert(!unwrapped.isInstanceOf[GpuTaskMetricsRegistrationRDD])
+    assert(unwrapped.count() == 2L)
+    assert(taskMetrics.getSemaphoreHoldingTime == 84L)
   }
 }
