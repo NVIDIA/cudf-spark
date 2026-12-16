@@ -107,7 +107,9 @@ private[rapids] class DriverGcTrigger(
   /** When the due GC began to wait for reports, while it waits. Guarded by this object's lock. */
   private var reportWaitStartMs: Option[Long] = None
 
-  // The INFO line's counts since start. Guarded by this object's lock.
+  // The INFO line's counts since start: its forced GCs count calls of System.gc(), which do
+  // nothing under DisableExplicitGC, and its cleaned broadcasts count the cleaner's reports,
+  // whichever collection found them. Guarded by this object's lock.
   private var requestsMerged = 0L
   private var gcsRun = 0L
   private var broadcastsCleaned = 0L

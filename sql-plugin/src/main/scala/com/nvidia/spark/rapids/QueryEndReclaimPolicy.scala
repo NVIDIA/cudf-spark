@@ -32,7 +32,7 @@ object QueryEndReclaimPolicy {
   }
 
   /** The part names that the key accepts. */
-  val acceptedNames: Set[String] = Set(Part.Shuffle.toString, Part.Broadcast.toString)
+  val acceptedNames: Set[String] = Part.values.map(_.toString)
 
   /** The policy that a list of accepted part names asks for. */
   def fromNames(names: Seq[String]): QueryEndReclaimPolicy =

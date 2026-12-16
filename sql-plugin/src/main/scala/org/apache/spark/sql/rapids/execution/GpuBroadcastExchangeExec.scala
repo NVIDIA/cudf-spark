@@ -318,9 +318,12 @@ class SerializeConcatHostBuffersDeserializeBatch(
   }
 
   /**
-   * Frees the GPU batch, the cached hash tables and the host copy, and makes every later read
-   * throw. It is not a regular AutoCloseable.close because we do not want Spark to close
-   * `batchInternal` when it spills the broadcast block's host torrent data. Its callers are
+   * Frees the GPU batch, the cached hash tables and the host copy, and makes later reads of them
+   * throw, through `batch`, `hashBuildCache`, `hostBatch` and `doWriteObject`. What a reader took
+   * before, such as a reference to the host copy or a ColumnarBatch of the GPU batch, stays its
+   * own, and `numRows` and `dataSize` stay readable. It is not a regular AutoCloseable.close
+   * because we do not want Spark to close `batchInternal` when it spills the broadcast block's
+   * host torrent data. Its callers are
    * `finalize`, `GpuBroadcastHelper.asRDD` when the task that deserialized its own copy
    * completes, and `GpuBroadcastReleaser` once Spark's ContextCleaner has cleaned the broadcast,
    * when no plan can read it again.

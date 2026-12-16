@@ -47,8 +47,9 @@ class UcxCatalogReclaimer(
    *
    * @param executorId this executor's id, which the poll names
    * @param ask sends a message to the driver and returns its reply
-   * @param isClosed the endpoint's closed check. Once it reads true, no further reclaim starts,
-   *                 and the one in flight frees no further buffer.
+   * @param isClosed the endpoint's closed check. Once it reads true, no further reclaim or
+   *                 release starts, and a reclaim in flight frees no further buffer. A free
+   *                 that read it just before it turned true can still be in flight.
    */
   def poll(executorId: String, ask: AnyRef => AnyRef, isClosed: () => Boolean): Unit = {
     if (!isClosed()) {

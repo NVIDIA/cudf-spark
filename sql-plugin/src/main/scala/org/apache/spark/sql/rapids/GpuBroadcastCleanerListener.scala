@@ -23,9 +23,9 @@ import org.apache.spark.{CleanerListener, SparkContext}
 
 /**
  * Hands the id of each GPU broadcast that Spark's ContextCleaner cleaned to the UCX query-end
- * reclaim. The cleaner reports a broadcast once no plan can read it, after every executor
- * removed its blocks. It calls this on its one thread, inside a catch that skips the listeners
- * after a throw, so this neither blocks nor throws.
+ * reclaim. The cleaner reports a broadcast once no plan can read it and its removal requests
+ * returned, though a request that failed can leave a block. It calls this on its one thread,
+ * inside a catch that skips the listeners after a throw, so this does not throw.
  *
  * Note: This file is placed in org.apache.spark.sql.rapids package to access the private[spark]
  * CleanerListener and SparkContext.cleaner.
