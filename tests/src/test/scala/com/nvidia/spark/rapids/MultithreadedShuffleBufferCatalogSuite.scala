@@ -17,7 +17,8 @@
 package com.nvidia.spark.rapids
 
 import java.io.{ByteArrayOutputStream, File, InputStream}
-import java.nio.channels.{Channels, ClosedByInterruptException, ClosedChannelException}
+import java.nio.ByteBuffer
+import java.nio.channels.{AsynchronousCloseException, Channels, ClosedByInterruptException, ClosedChannelException, FileChannel}
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
@@ -25,7 +26,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
 import _root_.io.netty.channel.FileRegion
-import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
+import com.nvidia.spark.rapids.spill.{ClosedPartialFileHandleException, SpillablePartialFileHandle}
 import org.mockito.ArgumentMatchers._
 import org.mockito.Mockito._
 import org.scalatest.BeforeAndAfterEach
@@ -310,6 +311,54 @@ class MultithreadedShuffleBufferCatalogSuite
       }
       assert(fixture.handle.isPhysicallyClosed)
       assert(!fixture.backingFile.exists())
+    }
+  }
+
+  private val fileChannelField = {
+    val field = classOf[SpillablePartialFileHandle].getDeclaredField("fileChannel")
+    field.setAccessible(true)
+    field
+  }
+
+  test("readAt retries an asynchronously closed shared channel on a private channel") {
+    withFileOnlyPartition("skipmerge-retry-") { fixture =>
+      // Use the real channel state for final isOpen() and close() with either mock maker.
+      val shared = mock[FileChannel](
+        withSettings().useConstructor().defaultAnswer(CALLS_REAL_METHODS))
+      // Simulate a sibling closing the channel after isOpen, partway through the read.
+      when(shared.read(any[ByteBuffer](), anyLong())).thenAnswer(invocation => {
+        invocation.getArgument[ByteBuffer](0).put(0.toByte)
+        throw new AsynchronousCloseException
+      })
+      fileChannelField.set(fixture.handle, Some(shared))
+
+      val bytes = new Array[Byte](5)
+      assert(fixture.handle.readAt(97L, bytes, 1, 3) == 3)
+      assert(bytes.sameElements(Array[Byte](0, 7, 7, 7, 0)))
+      verify(shared).read(any[ByteBuffer](), anyLong())
+      assert(fileChannelField.get(fixture.handle) == Some(shared))
+    }
+  }
+
+  test("readAt rejects a physically closed FILE_ONLY handle") {
+    withFileOnlyPartition("skipmerge-closed-") { fixture =>
+      fixture.handle.close()
+      assertThrows[ClosedPartialFileHandleException] {
+        fixture.handle.readAt(0L, new Array[Byte](1), 0, 1)
+      }
+    }
+  }
+
+  test("readAt rejects a closed handle even if its cached channel is still open") {
+    withFileOnlyPartition("skipmerge-closing-") { fixture =>
+      Arm.withResource(FileChannel.open(fixture.backingFile.toPath)) { channel =>
+        fixture.handle.close()
+        // Simulate close() setting closed before doClose() clears the cached channel.
+        fileChannelField.set(fixture.handle, Some(channel))
+        assertThrows[ClosedPartialFileHandleException] {
+          fixture.handle.readAt(0L, new Array[Byte](1), 0, 1)
+        }
+      }
     }
   }
 

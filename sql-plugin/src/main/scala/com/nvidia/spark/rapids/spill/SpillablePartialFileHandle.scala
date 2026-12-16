@@ -30,9 +30,9 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
-/** Marks only the expected acquire-after-close race; other lease failures must stay visible. */
+/** Distinguishes reads and lease requests after close from other failures. */
 private[rapids] final class ClosedPartialFileHandleException
-    extends IllegalStateException("Cannot acquire a read lease on a closed partial file handle")
+    extends IllegalStateException("Cannot read from a closed partial file handle")
 
 /**
  * A specialized spillable handle for partial files that provides unified write/read
@@ -528,14 +528,14 @@ class SpillablePartialFileHandle private (
       def read(channel: FileChannel): Int =
         channel.read(ByteBuffer.wrap(bytes, offset, actualLength), position)
 
-      val channel = getOrOpenFileChannel()
+      val channel = getReadChannel(shared = true)
       try {
         read(channel)
       } catch {
         case _: ClosedChannelException if !Thread.currentThread().isInterrupted =>
           // Another reader can be interrupted after we check isOpen. Retry this positional
           // read once on a private channel so another cancellation cannot close it.
-          withResource(openReadChannel())(read)
+          withResource(getReadChannel(shared = false))(read)
       }
     }
 
@@ -570,20 +570,19 @@ class SpillablePartialFileHandle private (
     }
   }
 
-  private def openReadChannel(): FileChannel = synchronized {
+  // The handle owns the shared channel. The caller must close a private channel.
+  private def getReadChannel(shared: Boolean): FileChannel = synchronized {
     if (closed) {
       throw new ClosedPartialFileHandleException
     }
-    FileChannel.open(file.toPath)
-  }
-
-  private def getOrOpenFileChannel(): FileChannel = synchronized {
     fileChannel match {
       // Interrupting a positional read closes the channel for every reader of this handle.
-      case Some(channel) if channel.isOpen => channel
+      case Some(channel) if shared && channel.isOpen => channel
       case _ =>
-        val channel = openReadChannel()
-        fileChannel = Some(channel)
+        val channel = FileChannel.open(file.toPath)
+        if (shared) {
+          fileChannel = Some(channel)
+        }
         channel
     }
   }
