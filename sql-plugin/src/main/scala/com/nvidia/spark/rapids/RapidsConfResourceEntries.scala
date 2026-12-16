@@ -405,10 +405,15 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.rapids.gpu.coreDump.pipePattern")
 
   val COALESCE_BATCHES_YIELD_BEFORE_LOOKAHEAD =
     conf("spark.rapids.sql.coalesceBatches.yieldBeforeLookahead")
-      .doc("Allow TargetSize batch coalescers to yield when the accumulated estimated batch " +
-        "size reaches or exceeds the target, without probing the next upstream batch. " +
-        "Final-batch tagging is omitted when EOF is unknown, " +
-        "which may add work for downstream key batching. Other batching goals are unchanged.")
+    .doc("Lets a GpuCoalesceBatches node return a batch when its accumulated batch " +
+      "size reaches or exceeds its TargetSize goal, without probing the next upstream batch. " +
+      "This can help when fetching the next batch involves CPU work or blocking I/O, " +
+      "such as text decompression or waiting for background reads, and a downstream " +
+      "operator releases the GPU semaphore between batches, as file writes and " +
+      "shuffle partitioning do. A batch returned this way is not marked as the last " +
+      "of its partition when EOF is unknown, which can add work for downstream " +
+      "key batching. Other batching goals are unchanged.")
+      .sinceVersion(ConfVersionInfo.UNRELEASED_VERSION)
       .booleanConf
       .createWithDefault(false)
 
