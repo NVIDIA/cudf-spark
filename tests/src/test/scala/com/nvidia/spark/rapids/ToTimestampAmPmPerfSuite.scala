@@ -19,11 +19,12 @@ package com.nvidia.spark.rapids
 import java.io.File
 import java.util.UUID
 
+import org.scalatest.BeforeAndAfterAll
+
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{DataFrame, FileUtils => SparkFileUtils, SparkSession}
 import org.apache.spark.sql.functions.{col, hash, lit, sum, to_timestamp, when}
 import org.apache.spark.sql.rapids.GpuGetTimestamp
-import org.scalatest.BeforeAndAfterAll
 
 /**
  * Opt-in performance coverage for parsing AM/PM without an hour.
