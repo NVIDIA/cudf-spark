@@ -593,9 +593,9 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
   val RECLAIM_ON_QUERY_END_DRIVER_GC_DELAY =
     conf("spark.cudf.memory.reclaimOnQueryEnd.driverGcDelay")
       .doc(s"When ${RECLAIM_ON_QUERY_END.key} names broadcast, how many milliseconds after a " +
-        "SQL query ends the driver forces a garbage collection, so that Spark's ContextCleaner " +
-        "finds the broadcasts, shuffles and RDDs that nothing references anymore. Queries " +
-        "that end while a collection waits share it.")
+        "SQL query ends, at the earliest, the driver forces a garbage collection, so that " +
+        "Spark's ContextCleaner finds the broadcasts, shuffles and RDDs that nothing " +
+        "references anymore. Queries that end while a collection waits share it.")
       .internal()
       .startupOnly()
       .integerConf
@@ -604,11 +604,12 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
 
   val RECLAIM_ON_QUERY_END_DRIVER_GC_MIN_INTERVAL =
     conf("spark.cudf.memory.reclaimOnQueryEnd.driverGcMinInterval")
-      .doc(s"When ${RECLAIM_ON_QUERY_END.key} names broadcast, the least number of " +
-        "milliseconds from the end of the last System.gc() collection to the start of the " +
-        "next one that the driver forces. The last collection can be the driver's own or " +
-        "another caller's, such as Spark's periodic GC. A forced collection that comes due " +
-        "sooner waits until then.")
+      .doc(s"When ${RECLAIM_ON_QUERY_END.key} names broadcast, how many milliseconds the " +
+        "driver waits from the end of the last System.gc() collection it knows of to the " +
+        "start of the next one it forces. That collection can be the driver's own or another " +
+        "caller's, such as Spark's periodic GC, which the driver learns of once it ends. A " +
+        "forced collection that comes due sooner waits until then. Another caller's can " +
+        "still start sooner, as Spark's periodic GC does on a timer of its own.")
       .internal()
       .startupOnly()
       .integerConf

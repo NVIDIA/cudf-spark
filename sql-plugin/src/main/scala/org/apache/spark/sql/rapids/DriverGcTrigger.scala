@@ -43,17 +43,19 @@ import org.apache.spark.util.ThreadUtils
  * Each end posts an event that no listener handles, since a listener queue keeps the last event
  * it took, and an execution's end event holds the execution's plan. Each end then asks for a GC
  * after `delayMs`, and an end that comes while a GC waits shares it. A GC that comes due within
- * `minIntervalMs` of the end of the last System.gc() collection, whoever called it, Spark's
- * periodic GC included, waits until then. The JVM reports a collection only after it ends, so a
- * GC that comes due while a collection's report has not come waits for that report, for at most
- * a second. Nothing is skipped.
+ * `minIntervalMs` of the end of the last System.gc() collection that the trigger knows of,
+ * whoever called it, Spark's periodic GC included, waits until then. The JVM reports a
+ * collection only after it ends, so a GC that comes due while a collection's report has not come
+ * waits for that report, for at most a second. Nothing is skipped. The interval is a target:
+ * another caller's System.gc() can still start within it, as Spark's periodic GC does on a timer
+ * of its own.
  *
  * Note: This file is placed in org.apache.spark.sql.rapids package to override the
  * protected[spark] SparkListenerEvent.logEvent, which keeps the event out of the event log.
  *
  * @param delayMs the time from the end that schedules a GC to the GC
- * @param minIntervalMs the least time from the end of one System.gc() collection to the start
- *                      of the next forced GC
+ * @param minIntervalMs the time from the end of the last System.gc() collection that the
+ *                      trigger knows of to the start of the next forced GC
  * @param clock the current time in milliseconds
  * @param executor the one thread that runs the GCs
  * @param postEvent posts an event to the listener bus
@@ -81,15 +83,17 @@ private[rapids] class DriverGcTrigger(
   private var stopped = false
 
   /**
-   * When the last System.gc() collection ended: the trigger's own when its call returned, or
-   * another caller's when the JVM reported it. Guarded by this object's lock.
+   * The latest time by which the last System.gc() collection ended: for the trigger's own, when
+   * it had read the collectors' counts after the call returned, and for another caller's, when
+   * the JVM's report came. Guarded by this object's lock.
    */
   private var lastGcEndMs: Option[Long] = None
 
   /**
-   * Each collector's count when the trigger's last GC returned. The JVM numbers each collector's
-   * collections, and can report the trigger's own GC after the call returns, so a report numbered
-   * at or below this count is of that GC. Guarded by this object's lock.
+   * Each collector's count read after the trigger's last GC returned. The JVM numbers each
+   * collector's collections, and can report the trigger's own GC after the call returns, so a
+   * report numbered at or below this count is of a collection that ended by `lastGcEndMs`.
+   * Guarded by this object's lock.
    */
   private var countsAtLastGc = Map.empty[String, Long]
 
@@ -160,16 +164,18 @@ private[rapids] class DriverGcTrigger(
     if (run) {
       val startMs = clock()
       gc()
-      val endMs = clock()
+      val returnedMs = clock()
       val counts = collectionCounts()
+      // after the counts, so that each collection they include, another caller's too, has ended
+      val countedMs = clock()
       val (gcs, merged, cleaned) = synchronized {
-        // over any report of this GC that came during the call
-        lastGcEndMs = Some(endMs)
+        // a report that came meanwhile can have set a later end already
+        lastGcEndMs = Some(lastGcEndMs.fold(countedMs)(math.max(_, countedMs)))
         countsAtLastGc = counts
         gcsRun += 1
         (gcsRun, requestsMerged, broadcastsCleaned)
       }
-      logInfo(s"Forced a driver GC in ${endMs - startMs} ms. Since start: $gcs forced GCs, " +
+      logInfo(s"Forced a driver GC in ${returnedMs - startMs} ms. Since start: $gcs forced GCs, " +
         s"$merged requests merged into a waiting GC, $cleaned GPU broadcasts cleaned")
     }
   }

@@ -257,4 +257,33 @@ class DriverGcTriggerSuite extends AnyFunSuite {
     assertResult(Seq(1000L + DriverGcTrigger.MAX_REPORT_WAIT_MS, 21000L,
       41000L + DriverGcTrigger.REPORT_CHECK_MS))(gcs)
   }
+
+  test("another caller's collection that ends after a forced GC returns, and before the " +
+      "trigger reads the counts, starts the interval at its end") {
+    val scheduler = new FakeScheduler
+    val gcs = new ArrayBuffer[Long]()
+    var count = 0L
+    val trigger = new DriverGcTrigger(1000, 10000, () => scheduler.nowMs, scheduler, _ => (),
+      () => {
+        gcs += scheduler.nowMs
+        count += 1
+      }, () => {
+        // collection 2 ends 500 ms after the trigger's collection 1 returned
+        if (count == 1) {
+          scheduler.nowMs += 500
+          count = 2
+        }
+        Map("old" -> count)
+      })
+    trigger.markReportedNow()
+    trigger.onExecutionEnd()
+    scheduler.runNext()
+    // both reports come after the trigger read the counts, which include both collections
+    trigger.onGcEnd("old", 1, systemGc = true)
+    trigger.onGcEnd("old", 2, systemGc = true)
+    trigger.onExecutionEnd()
+    scheduler.runNext()
+    scheduler.runNext()
+    assertResult(Seq(1000L, 11500L))(gcs)
+  }
 }
