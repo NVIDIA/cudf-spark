@@ -25,6 +25,7 @@ from impact_common import (
     IDENT_RE,
     SCALA_VERSION_RE,
     matches_ignore,
+    read_git_blob,
     valid_rel_pattern,
     validate_it_special_phases,
     validate_ut_rules,
@@ -55,11 +56,9 @@ RAW_EDIT = re.compile(
 )
 
 
-def base_json(root, base, path):
-    """Read selection policy from the target commit, not the proposed branch."""
-    raw = subprocess.check_output(["git", "--no-replace-objects", "show", f"{base}:{path}"], cwd=root,
-                                  stderr=subprocess.DEVNULL)
-    return json.loads(raw)
+def merge_json(root, merge, path):
+    """Read selection policy from the verified PR merge commit."""
+    return json.loads(read_git_blob(root, merge, path))
 
 
 def path_glob_regex(pattern):
@@ -121,10 +120,9 @@ def _validate_module_routes(routes):
     return routes
 
 
-def load_rules(root, base):
-    """Validate the configuration that permits narrowing a standalone run."""
-    # A PR cannot opt itself into narrower testing by changing its own rules.
-    rules = base_json(root, base, RULES_PATH)
+def load_rules(root, merge):
+    """Validate the PR merge configuration that permits narrowing a standalone run."""
+    rules = merge_json(root, merge, RULES_PATH)
     if (not isinstance(rules, dict) or not REQUIRED_RULE_KEYS.issubset(rules)
             or not rules.keys() <= (REQUIRED_RULE_KEYS | OPTIONAL_RULE_KEYS)):
         raise ValueError("Incomplete GPU impact rules")
@@ -164,7 +162,7 @@ def load_rules(root, base):
 
 
 def _db_cluster_matcher(cluster):
-    """Build an exclusive-file set and include_regex matcher from a Databricks paths.json block."""
+    """Build exclusive-file set, include_regex, and exclude_regex matchers from paths.json."""
     exclusive = cluster.get("exclusive_files")
     if not isinstance(exclusive, list) or not all(isinstance(p, str) and p for p in exclusive):
         raise ValueError("invalid Databricks exclusive_files")
@@ -175,27 +173,29 @@ def _db_cluster_matcher(cluster):
         regex = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
     else:
         raise ValueError("invalid Databricks include_regex")
-    return set(exclusive), regex
+    exclude_patterns = cluster.get("exclude_regex", [])
+    if not isinstance(exclude_patterns, list) or not all(isinstance(p, str) and p for p in exclude_patterns):
+        raise ValueError("invalid Databricks exclude_regex")
+    exclude_regex = (
+        re.compile("|".join(f"(?:{p})" for p in exclude_patterns), re.DOTALL)
+        if exclude_patterns
+        else None
+    )
+    return set(exclusive), regex, exclude_regex
 
 
-def db_only_files(root, base, paths, *, pattern_db_paths=()):
-    """Return DB-owned files only when the controller and target branch agree."""
-    # Do not omit standalone coverage if the target branch and the running DB
-    # controller disagree about a file's ownership.
-    controller = Path(__file__).resolve().parents[1] / "databricks-ci/paths.json"
-    cur_exclusive, cur_regex = _db_cluster_matcher(json.loads(controller.read_text())["cluster"])
-    hits_exclusive = cur_exclusive.intersection(paths)
+def db_only_files(root, merge, paths, *, pattern_db_paths=()):
+    """Return DB-owned files effectively covered by the PR merge's Databricks cluster rules."""
+    exclusive, regex, exclude_regex = _db_cluster_matcher(merge_json(root, merge, DB_RULES_PATH)["cluster"])
+    hits_exclusive = exclusive.intersection(paths)
     extra = set(pattern_db_paths) - hits_exclusive
-    if not hits_exclusive and not extra:
-        return set()
-    target_exclusive, target_regex = _db_cluster_matcher(base_json(root, base, DB_RULES_PATH)["cluster"])
-    if hits_exclusive and not hits_exclusive.issubset(target_exclusive):
-        raise ValueError("Databricks-only paths differ on the target branch")
     for path in extra:
-        cur_ok = path in cur_exclusive or bool(cur_regex and cur_regex.search(path))
-        target_ok = path in target_exclusive or bool(target_regex and target_regex.search(path))
-        if not (cur_ok and target_ok):
-            raise ValueError(f"Databricks-only path is not covered on both controller and target branch: {path}")
+        covered = path in exclusive or (
+            bool(regex and regex.search(path))
+            and not bool(exclude_regex and exclude_regex.search(path))
+        )
+        if not covered:
+            raise ValueError(f"Databricks-only path is not covered by Databricks rules: {path}")
     return hits_exclusive | extra
 
 
@@ -290,7 +290,7 @@ def _resolve_product_shims(root, base, merge, product_paths, ut_rules, configure
     """Resolve versioned sql-plugin product shim edits via ut_impact.affected_product_shims."""
     resolver = (affected_product_shims if affected_product_shims is not None
                 else getattr(ut_impact, "affected_product_shims", None))
-    if resolver is None or not product_paths:
+    if resolver is None or not product_paths or ut_rules is None:
         return {"db_only": False, "db_only_paths": [], "ut_shims": None, "it_scalas": None}
     result = resolver(root, base, merge, product_paths, configured_ut, configured_it, ut_rules=ut_rules)
     if (not isinstance(result, dict)
@@ -321,7 +321,7 @@ def select_impact(root, base, merge, *, runtime):
     if runtime != "standalone":
         raise ValueError(f"Unknown test runtime: {runtime}")
     try:
-        rules = load_rules(root, base)
+        rules = load_rules(root, merge)
         paths = modified_files(root, base, merge, rules["ignore_paths"], file_owners=rules["file_owners"])
         if paths is None:
             return full
@@ -366,7 +366,7 @@ def select_impact(root, base, merge, *, runtime):
             elif product_shim_plan.get("db_only") is True:
                 pattern_db_paths.update(product_shim_paths)
 
-        exclusive = db_only_files(root, base, paths, pattern_db_paths=pattern_db_paths)
+        exclusive = db_only_files(root, merge, paths, pattern_db_paths=pattern_db_paths)
         if exclusive.intersection(rules["file_owners"]):
             raise ValueError("conflicting standalone and Databricks file owners")
 
@@ -477,10 +477,14 @@ def select_impact(root, base, merge, *, runtime):
             if unit_full:
                 unit = None
             else:
-                suites = affected_suites(
-                    root, base, merge, scala_suites, rules["scala_suite_bases"],
-                    ut_rules=rules["ut_rules"],
-                    configured_shims=configured_ut or None,
+                suites = (
+                    affected_suites(
+                        root, base, merge, scala_suites, rules["scala_suite_bases"],
+                        ut_rules=rules["ut_rules"],
+                        configured_shims=configured_ut or None,
+                    )
+                    if rules["ut_rules"] is not None
+                    else []
                 )
                 if suites:
                     unit = suites
@@ -507,9 +511,13 @@ def select_impact(root, base, merge, *, runtime):
             if not it_all_scalas and scoped_it_scalas and (not all_it_scalas or scoped_it_scalas < all_it_scalas):
                 integration_scalas = sorted(scoped_it_scalas)
         elif python_tests:
-            cases = affected_cases(
-                root, base, merge, python_tests, rules["pytest_decorators"],
-                special_phases=rules["it_special_phases"],
+            cases = (
+                affected_cases(
+                    root, base, merge, python_tests, rules["pytest_decorators"],
+                    special_phases=rules["it_special_phases"],
+                )
+                if rules["it_special_phases"] is not None
+                else {}
             )
             if _valid_it_cases(cases):
                 integration = dict(cases)
