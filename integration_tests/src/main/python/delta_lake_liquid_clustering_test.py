@@ -27,8 +27,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pytest
+import json
 from typing import Callable, Dict
+
+import pytest
 from pyspark.sql.types import StringType, IntegerType
 
 from asserts import assert_gpu_and_cpu_writes_are_equal_collect
@@ -44,7 +46,7 @@ from marks import allow_non_gpu, delta_lake, ignore_order, disable_ansi_mode, \
     allow_non_gpu_conditional, allow_non_gpu_delta_write_if
 from spark_session import is_spark_353_or_later, \
     is_before_spark_353, with_cpu_session, is_spark_400_or_later, is_databricks173_or_later, \
-    is_databricks_version
+    is_databricks_version, with_spark_session
 
 
 def assert_liquid_clustering_delta_logs_equivalent(data_path):
@@ -99,6 +101,105 @@ def test_delta_ctas_sql_liquid_clustering(spark_tmp_path, spark_tmp_table_factor
         conf=delta_writes_enabled_conf)
     assert_liquid_clustering_delta_logs_equivalent(data_path)
 
+
+@delta_lake
+@pytest.mark.skipif(
+    not is_databricks_version(18, 3),
+    reason="Requires DBR 18.3 expression stats on string clustering keys, absent on DBR 17.3")
+@pytest.mark.parametrize("operation, clustering_key, collect_expression_stats, expect_fallback", [
+    pytest.param("ctas", "region", True, True, id="ctas-string-stats-on"),
+    pytest.param("ctas", "region", False, False, id="ctas-string-stats-off"),
+    pytest.param("ctas", "id", True, False, id="ctas-numeric-stats-on"),
+    # The RTAS fixture exercises GPU writes with ordinary native statistics layouts.
+    pytest.param("rtas", "region", False, False, id="rtas-string-stats-off"),
+    pytest.param("rtas", "id", True, False, id="rtas-numeric-stats-on"),
+    pytest.param("optimize", "region", True, True, id="optimize-string-stats-on"),
+    pytest.param("optimize", "region", False, False, id="optimize-string-stats-off"),
+    pytest.param("optimize", "id", True, False, id="optimize-numeric-stats-on"),
+])
+def test_delta_liquid_write_expression_stats(
+        spark_tmp_path, spark_tmp_table_factory, operation, clustering_key,
+        collect_expression_stats, expect_fallback):
+    gpu_command = {
+        "ctas": "GpuAtomicCreateTableAsSelectExec",
+        "rtas": "GpuAtomicReplaceTableAsSelectExec",
+        "optimize": "GpuOptimizeTableCommandEdge",
+    }[operation]
+    table = spark_tmp_table_factory.get()
+    path = spark_tmp_path + "/expression_stats"
+    conf = copy_and_update(delta_writes_enabled_conf, {
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.liquid.eagerClustering.enabled": "false",
+        "spark.databricks.delta.properties.defaults.enableDeletionVectors": "false",
+        "spark.databricks.delta.expressionStats.collectOnWrite.enabled":
+            str(collect_expression_stats).lower(),
+        "spark.rapids.sql.command.OptimizeTableCommand": "true",
+        "spark.rapids.sql.command.OptimizeTableCommandEdge": "true",
+        "spark.sql.adaptive.enabled": "false",
+    })
+    ddl = (f"USING DELTA CLUSTER BY ({clustering_key}) LOCATION '{path}' "
+           "TBLPROPERTIES ('delta.enableDeletionVectors' = 'false')")
+    columns = "id, IF(id % 2 = 0, 'us', 'EU') AS region, CAST(id AS STRING) AS value"
+
+    def setup(spark):
+        spark.sql(f"CREATE TABLE {table} (id BIGINT, region STRING, value STRING) {ddl}")
+        if operation == "optimize":
+            for start in range(0, 50, 10):
+                spark.sql(f"INSERT INTO {table} SELECT {columns} FROM range({start}, {start + 10})")
+
+    def write(spark):
+        callback = spark.sparkContext._jvm.org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        callback.startCapture()
+        try:
+            spark.sql(sql).collect()
+            plans = callback.getResultsWithTimeout(10000)
+            assert len(plans) > 0, f"No execution plans captured for {operation}"
+            assert any(callback.contains(plan, gpu_command) for plan in plans), (
+                f"Expected the outer {operation} command to run as {gpu_command}. "
+                "Captured plans:\n" + "\n".join(str(plan) for plan in plans))
+            cpu_write = any(callback.didFallBack(plan, "DataWritingCommandExec") for plan in plans)
+            gpu_write = any(callback.contains(plan, "GpuDataWritingCommandExec") for plan in plans)
+            assert (cpu_write, gpu_write) == (expect_fallback, not expect_fallback), (
+                f"{operation} with key {clustering_key} and expression stats collection "
+                f"{collect_expression_stats}: expected "
+                f"{'CPU fallback' if expect_fallback else 'GPU write'}, "
+                f"captured CPU writer={cpu_write}, GPU writer={gpu_write}")
+        finally:
+            callback.endCapture()
+
+    if operation in ("rtas", "optimize"):
+        with_cpu_session(setup, conf=conf)
+    if operation == "optimize":
+        sql = f"OPTIMIZE {table}"
+    else:
+        command = "REPLACE" if operation == "rtas" else "CREATE"
+        sql = f"{command} TABLE {table} {ddl} AS SELECT {columns} FROM range(50)"
+    with_spark_session(write, conf=copy_and_update(conf, {
+        "spark.rapids.sql.enabled": "true",
+        "spark.rapids.sql.test.enabled": "false",
+    }))
+
+    def check(spark):
+        expected = spark.sql(f"SELECT {columns} FROM range(50)").orderBy("id").collect()
+        assert spark.table(table).orderBy("id").collect() == expected
+        commit = spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first()
+        if operation == "optimize":
+            assert commit.operation == "OPTIMIZE"
+            assert int(commit.operationMetrics["numRemovedFiles"]) > 0
+        stats = spark.read.json(f"{path}/_delta_log/{commit.version:020d}.json") \
+            .where("add IS NOT NULL").select("add.stats").collect()
+        assert stats, f"{operation} did not commit any file statistics"
+        for row in stats:
+            expression_stats = json.loads(row.stats).get("expressionStats")
+            if expect_fallback:
+                assert expression_stats and (
+                    {"lower_string_string", "upper_string_string"} <= expression_stats.keys()
+                ), f"{operation} did not commit the expected expression statistics"
+            else:
+                assert not expression_stats, f"{operation} unexpectedly committed expression stats"
+
+    with_cpu_session(check, conf=conf)
 
 
 def create_clustered_table_sql(spark, table_name, path, enable_deletion_vectors=None):
