@@ -56,9 +56,9 @@ public class TestSparkRapidsJarTool {
       Map<String, byte[]> rapidsEntries = entries(
           "Rapids-Plugin", "26.10.0-SNAPSHOT", new byte[] {1, 2, 3, 4});
       Map<String, byte[]> renamedEntries = entries(
-          "cuDF-Plugin", "26.12.0-SNAPSHOT", new byte[] {1, 2, 3, 4});
+          "cuDF-Plugin", "26.12.0", new byte[] {1, 2, 3, 4});
       Map<String, byte[]> changedPayloadEntries = entries(
-          "cuDF-Plugin", "26.12.0-SNAPSHOT", new byte[] {1, 2, 3, 5});
+          "cuDF-Plugin", "26.12.0", new byte[] {1, 2, 3, 5});
 
       writeJar(rapidsJar, rapidsEntries, false, 1_600_000_000_000L);
       writeJar(renamedJar, reverse(renamedEntries), true, 1_700_000_000_000L);
