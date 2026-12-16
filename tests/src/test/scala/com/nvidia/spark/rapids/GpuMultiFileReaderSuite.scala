@@ -577,8 +577,7 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         ignoreMissingFiles = true,
         ignoreCorruptFiles = false) {
 
-    val augmentedCalls =
-      ArrayBuffer[(Seq[Path], DateTimeRebaseMode, DateTimeRebaseMode, Boolean)]()
+    val augmentedCalls = ArrayBuffer[(Seq[Path], ParquetExtraInfo)]()
     val preparedExtraInfos = ArrayBuffer[ExtraInfo]()
     val decodedExtraInfos = ArrayBuffer[ExtraInfo]()
     val allocatedBuffers = ArrayBuffer[HostMemoryBuffer]()
@@ -640,8 +639,7 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     override protected def augmentChunkMeta(meta: CurrentChunkMeta): CurrentChunkMeta = {
       val files = meta.currentChunk.groupsByFile.keys.toSeq
       val info = meta.extraInfo.asInstanceOf[ParquetExtraInfo]
-      augmentedCalls += ((files, info.dateRebaseMode, info.timestampRebaseMode,
-        info.hasInt96Timestamps))
+      augmentedCalls += ((files, info))
       meta.copy(extraInfo = AugmentedParquetExtraInfo(
         info.dateRebaseMode, info.timestampRebaseMode, info.hasInt96Timestamps, files))
     }
@@ -694,9 +692,10 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     val f2 = new Path("file:///tmp/p=2/f2")
     val f3 = new Path("file:///tmp/p=3/f3")
     val f4 = new Path("file:///tmp/p=4/f4")
+    val f1Extra = TestCoalescingExtraInfo("f1")
     val blocks = Seq(
       TestCoalescingSingleBlock(f1, InternalRow(1), TestCoalescingBlock(Seq(10, 11)), readSchema,
-        TestCoalescingExtraInfo("f1")),
+        f1Extra),
       TestCoalescingSingleBlock(f2, InternalRow(2), TestCoalescingBlock(Seq(20, 21)), readSchema,
         TestCoalescingExtraInfo("f2")),
       TestCoalescingSingleBlock(f3, InternalRow(3), TestCoalescingBlock(Seq(30, 31)), readSchema,
@@ -732,6 +731,25 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
       }
       assert(SpillFramework.stores.hostStore.numHandles == handlesBefore)
 
+      // Skip a middle file in chunk 1: surviving rows in f1 and f3 must keep p=1 and p=3,
+      // and the existing extraInfo instance from f1 must be retained (eq) when swapping the chunk.
+      withResource(new CoalescingSkippedFileReader(blocks, Set(f2), partSchema)) { reader =>
+        val actual = readAllIntPairs(reader)
+        assert(actual === Seq((10, 1), (11, 1), (30, 3), (31, 3), (40, 4), (41, 4)))
+        assert(reader.updatedChunks.toSeq === Seq((Seq(f1, f3), f1Extra)))
+        assert(reader.updatedChunks.head._2 eq f1Extra)
+        val expectedUpdatedExtra = TestCoalescingExtraInfo("updated:f1,f3")
+        assert(reader.preparedChunks.toSeq === Seq(
+          (Seq(f1, f3), expectedUpdatedExtra),
+          (Seq(f4), TestCoalescingExtraInfo("f4"))))
+        assert(reader.decodedExtraInfos.toSeq === Seq(
+          expectedUpdatedExtra,
+          TestCoalescingExtraInfo("f4")))
+        assert(reader.allocatedBuffers.size == 2)
+        assert(reader.allocatedBuffers.forall(_.getRefCount == 0))
+      }
+      assert(SpillFramework.stores.hostStore.numHandles == handlesBefore)
+
       // Skip all files in chunk 1: reader must skip empty chunk cleanly and emit chunk 2 with p=4.
       withResource(new CoalescingSkippedFileReader(blocks, Set(f1, f2, f3), partSchema)) { reader =>
         val actual = readAllIntPairs(reader)
@@ -749,7 +767,7 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     }
   }
 
-  test("coalescing Parquet reader refreshes rebase extraInfo and delegates to augmentChunkMeta " +
+  test("coalescing Parquet reader refreshes extraInfo and delegates to augmentChunkMeta " +
       "when first file is skipped") {
     val readSchema = StructType(Seq(StructField("id", IntegerType, nullable = false)))
     val partSchema = StructType(Seq(StructField("p", IntegerType, nullable = false)))
@@ -763,8 +781,10 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     val b2 = new BlockMetaData()
     b2.setRowCount(2L)
     val compressCfg = CpuCompressionConfig.disabled()
-    // f1 and f2 share timestampRebaseMode so checkIfNeedToSplitDataBlock coalesces them into
-    // one chunk, while differing in dateRebaseMode and hasInt96Timestamps.
+    // Use matching rebase modes so coalescing does not depend on #16962, with distinct
+    // ParquetExtraInfo instances to verify refresh from the first surviving block.
+    val f1Extra = new ParquetExtraInfo(DateTimeRebaseCorrected, DateTimeRebaseCorrected, false)
+    val f2Extra = new ParquetExtraInfo(DateTimeRebaseCorrected, DateTimeRebaseCorrected, false)
     val blocks = Seq(
       ParquetSingleDataBlockMeta(
         f1,
@@ -772,14 +792,14 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         InternalRow(1),
         parquetSchema,
         readSchema,
-        new ParquetExtraInfo(DateTimeRebaseLegacy, DateTimeRebaseCorrected, true)),
+        f1Extra),
       ParquetSingleDataBlockMeta(
         f2,
         ParquetDataBlock(b2, compressCfg),
         InternalRow(2),
         parquetSchema,
         readSchema,
-        new ParquetExtraInfo(DateTimeRebaseCorrected, DateTimeRebaseCorrected, false)))
+        f2Extra))
     val valuesByBlock = Map(b1 -> Seq(10, 11), b2 -> Seq(20, 21))
 
     SparkSession.builder.appName("multiFileReaderTests").master("local[1]").getOrCreate()
@@ -794,9 +814,11 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
           new Configuration(false), blocks, valuesByBlock, Set(f1), partSchema)) { reader =>
         val actual = readAllIntPairs(reader)
         assert(actual === Seq((20, 2), (21, 2)))
-        assert(reader.augmentedCalls.toSeq === Seq(
-          (Seq(f1, f2), DateTimeRebaseLegacy, DateTimeRebaseCorrected, true),
-          (Seq(f2), DateTimeRebaseCorrected, DateTimeRebaseCorrected, false)))
+        assert(reader.augmentedCalls.size == 2)
+        assert(reader.augmentedCalls(0)._1 === Seq(f1, f2))
+        assert(reader.augmentedCalls(0)._2 eq f1Extra)
+        assert(reader.augmentedCalls(1)._1 === Seq(f2))
+        assert(reader.augmentedCalls(1)._2 eq f2Extra)
         val expectedExtra = AugmentedParquetExtraInfo(
           DateTimeRebaseCorrected, DateTimeRebaseCorrected, false, Seq(f2))
         assert(reader.preparedExtraInfos.toSeq === Seq(expectedExtra))

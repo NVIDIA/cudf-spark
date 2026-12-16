@@ -557,6 +557,66 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  test("coalescing Parquet reader aligns partition values when middle file disappears on data " +
+      "read") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withCpuSparkSession { spark =>
+        // Size files strictly descending (p=1 > p=2 > p=3) so Spark sorts p=2 into the middle
+        // of the single coalesced FilePartition.
+        spark.range(10, 5010, 1, 1).write.parquet(s"$path/p=1")
+        spark.range(20, 1020, 1, 1).write.parquet(s"$path/p=2")
+        spark.range(30, 32, 1, 1).write.parquet(s"$path/p=3")
+      }
+      def parquetSize(subDir: String): Long = {
+        new java.io.File(s"$path/$subDir").listFiles()
+          .filter(_.getName.endsWith(".parquet"))
+          .map(_.length())
+          .sum
+      }
+      assert(parquetSize("p=1") > parquetSize("p=2") && parquetSize("p=2") > parquetSize("p=3"))
+      val conf = new SparkConf()
+        .set(RapidsConf.PARQUET_READER_TYPE.key, "COALESCING")
+        .set("spark.sql.files.ignoreMissingFiles", "true")
+        .set("spark.sql.sources.useV1SourceList", "parquet")
+        .set("spark.sql.files.maxPartitionBytes", "1g")
+        .set("spark.sql.files.minPartitionNum", "1")
+      val schema = StructType(Seq(
+        StructField("id", LongType, nullable = true),
+        StructField("p", IntegerType, nullable = true)))
+      withGpuSparkSession({ spark =>
+        withFailOnDataOpenFs(spark, "/p=2/", "missing") {
+          val hostHandlesBefore = SpillFramework.stores.hostStore.numHandles
+          val df = spark.read.schema(schema)
+            .parquet(s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")
+          val scans = df.queryExecution.executedPlan.collect {
+            case scan: GpuFileSourceScanExec => scan
+          }
+          assert(scans.size == 1, "Expected one GPU Parquet scan")
+          assert(scans.head.inputRDD.getNumPartitions == 1)
+          scans.head.readerFactory match {
+            case factory: MultiFilePartitionReaderFactoryBase =>
+              assert(!factory.useMultiThread(Array(
+                s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")),
+                "Expected COALESCING reader for ignoreMissingFiles=true")
+            case other => fail(s"Expected MultiFilePartitionReaderFactoryBase, got $other")
+          }
+          val rows = df.collect().map(r => (r.getLong(0), r.getInt(1))).toSet
+          val expected = ((10L until 5010L).map(i => (i, 1)) ++ Seq((30L, 3), (31L, 3))).toSet
+          assert(rows === expected)
+          assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 3))
+          assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 3),
+            "Expected p=2 to succeed both footer opens and fail on open #3 (data copy)")
+          assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+            .anyMatch(e => e.getKey.contains("/p=3/") && e.getValue.get() == 3))
+          assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
+        }
+      }, conf)
+    }
+  }
+
   test("coalescing Parquet reader handles all files in a chunk missing on data read") {
     withTempPath { dir =>
       val path = dir.getCanonicalPath
