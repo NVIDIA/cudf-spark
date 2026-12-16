@@ -629,7 +629,9 @@ object GpuToTimestamp {
     "MM-yyyy",
     "MM/dd/yyyy",
     "MM-dd-yyyy",
-    "MMyyyy"
+    "MMyyyy",
+    "a",
+    "mm:ss a"
   )
 
   // These patterns use the JNI parser's fractional-second and offset tokens. Their

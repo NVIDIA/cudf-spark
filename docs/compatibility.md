@@ -921,6 +921,12 @@ on the GPU without requiring any additional settings.
 - `MM/dd/yyyy`
 - `MM-dd-yyyy`
 - `MMyyyy`
+- `a`
+- `mm:ss a`
+
+For the hourless AM/PM formats, `a` parses AM as midnight and PM as noon. The
+`mm:ss a` format preserves the parsed minute and second while applying the same
+missing-hour default.
 
 With `CORRECTED`, timestamp parsing also supports `yyyy-MM-dd` followed by a space or
 the quoted literal `'T'`, then `HH:mm:ss`, optionally followed by `.SSS` and an offset
