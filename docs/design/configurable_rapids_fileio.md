@@ -6,7 +6,7 @@ parent: Developer Overview
 
 # RFC for configurable RapidsFileIO
 
-**Status** Proposed for review. [Feature request #17025](https://github.com/NVIDIA/cudf-spark/issues/17025)
+**Status** Implemented. [Feature request #17025](https://github.com/NVIDIA/cudf-spark/issues/17025)
 
 ## Background
 
