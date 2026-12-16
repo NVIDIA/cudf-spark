@@ -72,9 +72,9 @@ class GpuBroadcastReleaserSuite extends AnyFunSuite {
       .set("spark.rapids.shuffle.mode", "UCX")
       .set("spark.sql.adaptive.enabled", "false")
       .set("spark.rapids.sql.driverlessBroadcast.enabled", "false")
-      .set("spark.rapids.memory.reclaimOnQueryEnd", "broadcast")
+      .set("spark.rapids.memory.cleanup.queryEnd", "broadcast")
       // the tests run their own GCs, after they check the value before the cleaning
-      .set("spark.rapids.memory.reclaimOnQueryEnd.driverGcDelay", "600000")
+      .set("spark.rapids.memory.cleanup.queryEnd.driverGcDelay", "600000")
     TestUtils.withGpuSparkSession(conf)(body)
   }
 

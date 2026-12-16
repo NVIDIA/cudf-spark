@@ -550,7 +550,7 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
     .booleanConf
     .createWithDefault(false)
 
-  val RECLAIM_ON_QUERY_END = conf("spark.cudf.memory.reclaimOnQueryEnd")
+  val RECLAIM_ON_QUERY_END = conf("spark.cudf.memory.cleanup.queryEnd")
     .doc("A comma-separated list of what the plugin frees when a SQL query ends, empty by " +
       "default: shuffle, broadcast, or both. Each takes effect only when " +
       "spark.cudf.shuffle.mode is UCX, the RAPIDS Shuffle Manager is configured and " +
@@ -561,8 +561,8 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
       "own garbage collection. The cleaner finds a broadcast only after a garbage collection " +
       "on the driver, so broadcast also makes the driver force one about a second after each " +
       "SQL query ends, at most one every 10 seconds, as " +
-      "spark.cudf.memory.reclaimOnQueryEnd.driverGcDelay and " +
-      "spark.cudf.memory.reclaimOnQueryEnd.driverGcMinInterval set. broadcast " +
+      "spark.cudf.memory.cleanup.queryEnd.driverGcDelay and " +
+      "spark.cudf.memory.cleanup.queryEnd.driverGcMinInterval set. broadcast " +
       "also needs spark.cleaner.referenceTracking and spark.cleaner.referenceTracking.blocking " +
       "at their default, true. shuffle makes the RAPIDS Shuffle Manager reclaim each GPU " +
       "shuffle once the SQL query that wrote it has ended: the executors free the shuffle's " +
@@ -591,7 +591,7 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
     .createWithDefault(Nil)
 
   val RECLAIM_ON_QUERY_END_DRIVER_GC_DELAY =
-    conf("spark.cudf.memory.reclaimOnQueryEnd.driverGcDelay")
+    conf("spark.cudf.memory.cleanup.queryEnd.driverGcDelay")
       .doc(s"When ${RECLAIM_ON_QUERY_END.key} names broadcast, how many milliseconds after a " +
         "SQL query ends, at the earliest, the driver forces a garbage collection, so that " +
         "Spark's ContextCleaner finds the broadcasts, shuffles and RDDs that nothing " +
@@ -603,7 +603,7 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
       .createWithDefault(1000)
 
   val RECLAIM_ON_QUERY_END_DRIVER_GC_MIN_INTERVAL =
-    conf("spark.cudf.memory.reclaimOnQueryEnd.driverGcMinInterval")
+    conf("spark.cudf.memory.cleanup.queryEnd.driverGcMinInterval")
       .doc(s"When ${RECLAIM_ON_QUERY_END.key} names broadcast, how many milliseconds the " +
         "driver waits from the end of the last System.gc() collection it knows of to the " +
         "start of the next one it forces. That collection can be the driver's own or another " +

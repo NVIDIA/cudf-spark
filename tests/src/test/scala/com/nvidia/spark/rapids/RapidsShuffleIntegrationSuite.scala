@@ -552,7 +552,7 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
       .set("spark.sql.classic.shuffleDependency.fileCleanup.enabled", "false")
       .set(RowBasedShuffleChecksumConf.ChecksumEnabledKey, "false")
       .set(RowBasedShuffleChecksumConf.ChecksumMismatchFullRetryKey, "false")
-      .set("spark.rapids.memory.reclaimOnQueryEnd", if (gateOn) "shuffle" else "")
+      .set("spark.rapids.memory.cleanup.queryEnd", if (gateOn) "shuffle" else "")
       .setAll(extraConf)
     spark = SparkSession.builder().config(conf).getOrCreate()
     val listener = new RapidsShuffleIntegrationSuite.ReclaimTestListener

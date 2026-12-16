@@ -32,7 +32,7 @@ import org.apache.spark.sql.rapids.{DriverGcTrigger, GpuBroadcastCleanerListener
  */
 class UcxReclaimAdmissionSuite extends AnyFunSuite {
   // Inputs use legacy names to cover alias resolution; reasons name the canonical keys.
-  private val gateKey = "spark.rapids.memory.reclaimOnQueryEnd"
+  private val gateKey = "spark.rapids.memory.cleanup.queryEnd"
   private val modeKey = "spark.rapids.shuffle.mode"
   private val managerKey = "spark.shuffle.manager"
 

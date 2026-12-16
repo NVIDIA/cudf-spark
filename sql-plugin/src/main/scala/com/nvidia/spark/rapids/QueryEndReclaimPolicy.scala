@@ -17,7 +17,7 @@
 package com.nvidia.spark.rapids
 
 /**
- * What the plugin frees when a SQL query ends, as spark.cudf.memory.reclaimOnQueryEnd names it.
+ * What the plugin frees when a SQL query ends, as spark.cudf.memory.cleanup.queryEnd names it.
  * Each part runs on its own, where its own checks admit it.
  *
  * @param parts the parts that the key names
