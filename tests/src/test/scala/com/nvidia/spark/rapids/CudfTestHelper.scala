@@ -130,20 +130,21 @@ object CudfTestHelper {
     }
   }
 
-  /** Delegates host allocations, recording the largest request and every buffer returned. */
+  /** Delegates host allocations, recording each request and every buffer returned. */
   class RecordingHostAllocator(delegate: HostMemoryAllocator) extends HostMemoryAllocator {
     private val buffers = ArrayBuffer[HostMemoryBuffer]()
-    private var largestRequest = 0L
+    private val requested = ArrayBuffer[(Long, Option[Boolean])]()
 
     override def allocate(amount: Long, preferPinned: Boolean): HostMemoryBuffer =
-      record(amount)(delegate.allocate(amount, preferPinned))
+      record(amount, Some(preferPinned))(delegate.allocate(amount, preferPinned))
 
     override def allocate(amount: Long): HostMemoryBuffer =
-      record(amount)(delegate.allocate(amount))
+      record(amount, None)(delegate.allocate(amount))
 
-    private def record(amount: Long)(doAllocate: => HostMemoryBuffer): HostMemoryBuffer = {
+    private def record(amount: Long, preferPinned: Option[Boolean])(
+        doAllocate: => HostMemoryBuffer): HostMemoryBuffer = {
       synchronized {
-        largestRequest = math.max(largestRequest, amount)
+        requested += ((amount, preferPinned))
       }
       val buffer = doAllocate
       synchronized {
@@ -152,7 +153,10 @@ object CudfTestHelper {
       buffer
     }
 
-    def largest: Long = synchronized(largestRequest)
+    def largest: Long = synchronized(if (requested.isEmpty) 0L else requested.map(_._1).max)
+
+    /** Each request's size, and its `preferPinned` when the caller passed one. */
+    def requests: Seq[(Long, Option[Boolean])] = synchronized(requested.toList)
 
     def count: Int = synchronized(buffers.length)
 
