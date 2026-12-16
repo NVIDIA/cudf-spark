@@ -1601,6 +1601,51 @@ def test_delta_sql_insert_v1_write(spark_tmp_table_factory, spark_tmp_path, over
     assert [tuple(row) for row in gpu_rows] == sorted(expected)
 
 
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="DBR 17.3+ V1 fallback writes return INSERT row counts")
+@pytest.mark.parametrize("overwrite", [False, True], ids=["insert_into", "insert_overwrite"])
+@pytest.mark.parametrize("use_path", [False, True], ids=["catalog", "path"])
+@pytest.mark.parametrize("num_rows", [0, 3], ids=["empty", "three_rows"])
+def test_delta_db_sql_insert_result_row(spark_tmp_table_factory, spark_tmp_path, overwrite,
+                                        use_path, num_rows):
+    def target(suffix):
+        return f"delta.`{spark_tmp_path}/{suffix}`" if use_path else spark_tmp_table_factory.get()
+
+    cpu_table = target("CPU")
+    gpu_table = target("GPU")
+
+    def create_tables(spark):
+        for table in [cpu_table, gpu_table]:
+            spark.sql(f"CREATE TABLE {table} (id BIGINT, data STRING) USING DELTA")
+            spark.sql(f"INSERT INTO {table} VALUES (-1L, 'initial')")
+
+    def insert_rows(spark, table):
+        mode = "OVERWRITE" if overwrite else "INTO"
+        values = "VALUES (1L, 'a'), (2L, 'b'), (3L, 'c')"
+        if num_rows == 0:
+            values = f"SELECT * FROM {values} AS v(id, data) WHERE id < 0"
+        return spark.sql(f"INSERT {mode} {table} {values}").collect()
+
+    with_cpu_session(create_tables, conf=_delta_confs)
+    cpu_result = with_cpu_session(lambda spark: insert_rows(spark, cpu_table), conf=_delta_confs)
+    gpu_result = assert_rapids_delta_write(
+        lambda spark: insert_rows(spark, gpu_table), conf=_delta_confs, require_non_empty=True,
+        expected_command="GpuOverwriteByExpressionExecV1" if overwrite else "GpuAppendDataExecV1")
+    # DBR returns (num_affected_rows, num_inserted_rows) for V1 fallback Delta inserts.
+    if num_rows > 0:
+        assert [tuple(row) for row in cpu_result] == [(num_rows, num_rows)]
+    assert_equal(cpu_result, gpu_result)
+
+    def read_rows(spark, table):
+        return spark.sql(f"SELECT * FROM {table} ORDER BY id").collect()
+
+    cpu_rows = with_cpu_session(lambda spark: read_rows(spark, cpu_table), conf=_delta_confs)
+    gpu_rows = with_cpu_session(lambda spark: read_rows(spark, gpu_table), conf=_delta_confs)
+    assert_equal(cpu_rows, gpu_rows)
+
+
 @allow_non_gpu("OverwriteByExpressionExecV1", "DataWritingCommandExec", "WriteFilesExec",
                *delta_meta_allow, delta_write_fallback_allow)
 @delta_lake
