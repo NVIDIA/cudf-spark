@@ -41,7 +41,9 @@ import org.apache.spark.util.ThreadUtils
  * it took, and an execution's end event holds the execution's plan. Each end then asks for a GC
  * after `delayMs`, and an end that comes while a GC waits shares it. A GC that comes due within
  * `minIntervalMs` of the end of the last System.gc() collection, whoever called it, Spark's
- * periodic GC included, waits until then. Nothing is skipped.
+ * periodic GC included, waits until then. The JVM reports a collection only after it ends, so a
+ * GC that comes due while a collection's report has not come waits for that report, for at most
+ * a second. Nothing is skipped.
  *
  * Note: This file is placed in org.apache.spark.sql.rapids package to override the
  * protected[spark] SparkListenerEvent.logEvent, which keeps the event out of the event log.
@@ -88,6 +90,15 @@ private[rapids] class DriverGcTrigger(
    */
   private var countsAtLastGc = Map.empty[String, Long]
 
+  /**
+   * The highest collection id the JVM has reported for each collector, of any cause. A count
+   * above it is a collection whose report has not come. Guarded by this object's lock.
+   */
+  private var reportedIds = Map.empty[String, Long]
+
+  /** How long the due GC has waited for reports. Guarded by this object's lock. */
+  private var reportWaitMs = 0L
+
   // The INFO line's counts since start. Guarded by this object's lock.
   private var requestsMerged = 0L
   private var gcsRun = 0L
@@ -115,8 +126,23 @@ private[rapids] class DriverGcTrigger(
   }
 
   private def fire(): Unit = {
+    val countsNow = collectionCounts()
     val run = synchronized {
-      val waitMs = lastGcEndMs.fold(0L)(_ + minIntervalMs - clock())
+      // a collection whose report has not come can be another caller's System.gc()
+      val unreported = countsNow.exists { case (collector, count) =>
+        count > reportedIds.getOrElse(collector, count)
+      }
+      val waitMs = if (unreported && reportWaitMs < DriverGcTrigger.MAX_REPORT_WAIT_MS) {
+        reportWaitMs += DriverGcTrigger.REPORT_CHECK_MS
+        DriverGcTrigger.REPORT_CHECK_MS
+      } else {
+        if (unreported) {
+          // a report that never came, so the next GC does not wait for it again
+          markReported(countsNow)
+        }
+        reportWaitMs = 0
+        lastGcEndMs.fold(0L)(_ + minIntervalMs - clock())
+      }
       if (stopped) {
         false
       } else if (waitMs > 0) {
@@ -145,10 +171,28 @@ private[rapids] class DriverGcTrigger(
     }
   }
 
-  /** Restarts the interval at the end of a System.gc() collection that another caller ran. */
-  private[rapids] def onSystemGcEnd(collector: String, collectionId: Long): Unit = synchronized {
-    if (collectionId > countsAtLastGc.getOrElse(collector, 0L)) {
-      lastGcEndMs = Some(clock())
+  /**
+   * The JVM's report that a collection ended. A System.gc() that another caller ran restarts the
+   * interval.
+   */
+  private[rapids] def onGcEnd(collector: String, collectionId: Long, systemGc: Boolean): Unit =
+    synchronized {
+      markReported(Map(collector -> collectionId))
+      if (systemGc && collectionId > countsAtLastGc.getOrElse(collector, 0L)) {
+        lastGcEndMs = Some(clock())
+      }
+    }
+
+  /** Takes every collection so far as reported, once the JVM reports each later one. */
+  private[rapids] def markReportedNow(): Unit = {
+    val counts = collectionCounts()
+    synchronized(markReported(counts))
+  }
+
+  /** Takes each collector's collections up to its count as reported. Called holding the lock. */
+  private def markReported(counts: Map[String, Long]): Unit = {
+    reportedIds = counts.foldLeft(reportedIds) { case (ids, (collector, count)) =>
+      ids.updated(collector, math.max(count, ids.getOrElse(collector, count)))
     }
   }
 
@@ -160,12 +204,12 @@ private[rapids] class DriverGcTrigger(
   /** Takes the JVM's report of each collection, on the JVM's notification thread. */
   override def handleNotification(notification: Notification, handback: Any): Unit =
     notification.getUserData match {
-      // the cause first, since the JVM reports every collection, young ones included
+      // the raw items, with no GcInfo built, since the JVM reports every young collection too
       case data: CompositeData if notification.getType ==
-          GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION &&
-          data.get("gcCause") == "System.gc()" =>
-        val info = GarbageCollectionNotificationInfo.from(data)
-        onSystemGcEnd(info.getGcName, info.getGcInfo.getId)
+          GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION =>
+        onGcEnd(data.get("gcName").toString,
+          data.get("gcInfo").asInstanceOf[CompositeData].get("id").asInstanceOf[Long],
+          data.get("gcCause") == "System.gc()")
       case _ =>
     }
 
@@ -183,6 +227,15 @@ object DriverGcTrigger extends Logging {
   private object QueueAdvance extends SparkListenerEvent {
     override protected[spark] def logEvent: Boolean = false
   }
+
+  /** How soon a due GC checks again for a report that has not come, in milliseconds. */
+  private[rapids] val REPORT_CHECK_MS = 10L
+
+  /**
+   * How long a due GC waits for reports at most, in milliseconds. A report comes within
+   * milliseconds of its collection's end, so a longer wait is for one that will not come.
+   */
+  private[rapids] val MAX_REPORT_WAIT_MS = 1000L
 
   @volatile private var running: DriverGcTrigger = _
 
@@ -219,6 +272,8 @@ object DriverGcTrigger extends Logging {
   private[rapids] def listen(trigger: DriverGcTrigger): Unit = {
     running = trigger
     gcEmitters.foreach(_.addNotificationListener(trigger, null, null))
+    // after the listener, so that the JVM reports every later collection to the trigger
+    trigger.markReportedNow()
   }
 
   /** Stops the GCs and the JVM's reports, when the driver plugin shuts down. */

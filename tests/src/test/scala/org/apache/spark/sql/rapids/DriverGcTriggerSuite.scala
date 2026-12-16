@@ -106,14 +106,14 @@ class DriverGcTriggerSuite extends AnyFunSuite {
     scheduler.runNext()
     // the JVM reports the trigger's collection 1 after the call returned at 1,200 ms
     scheduler.nowMs = 1300
-    trigger.onSystemGcEnd("old", 1)
+    trigger.onGcEnd("old", 1, systemGc = true)
     trigger.onExecutionEnd()
     // due at 2,300 ms, so it waits until 10 s after 1,200 ms
     scheduler.runNext()
     scheduler.runNext()
     // another caller's collection 3 ends at 15,000 ms, inside the interval after 11,400 ms
     scheduler.nowMs = 15000
-    trigger.onSystemGcEnd("old", 3)
+    trigger.onGcEnd("old", 3, systemGc = true)
     trigger.onExecutionEnd()
     // due at 16,000 ms, so it waits until 10 s after 15,000 ms
     scheduler.runNext()
@@ -123,23 +123,35 @@ class DriverGcTriggerSuite extends AnyFunSuite {
   }
 
   test("the JVM reports a System.gc() to a listening trigger, and no other cause, until it " +
-      "shuts down") {
+      "shuts down, and the collections before it listened count as reported") {
+    val scheduler = new FakeScheduler
+    val gcs = new ArrayBuffer[Long]()
     val reports = new LinkedBlockingQueue[String]()
-    val trigger = new DriverGcTrigger(1000, 10000, () => 0L, new FakeScheduler, _ => (), () => (),
-        () => Map.empty) {
-      override private[rapids] def onSystemGcEnd(collector: String, collectionId: Long): Unit =
-        reports.add(collector)
+    var count = 5L
+    val trigger = new DriverGcTrigger(1000, 10000, () => scheduler.nowMs, scheduler, _ => (),
+        () => gcs += scheduler.nowMs, () => Map("old" -> count)) {
+      override private[rapids] def onGcEnd(collector: String, collectionId: Long,
+          systemGc: Boolean): Unit = if (systemGc) reports.add(collector)
     }
+    // a young collection's report, with the items the JVM gives every report
+    val info = new CompositeType("gcInfo", "gcInfo", Array("id"), Array("id"),
+      Array[OpenType[_]](SimpleType.LONG))
+    val items = Array("gcName", "gcCause", "gcInfo")
     val young = new Notification(GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION,
       this, 1)
-    young.setUserData(new CompositeDataSupport(
-      new CompositeType("gc", "gc", Array("gcCause"), Array("gcCause"),
-        Array[OpenType[_]](SimpleType.STRING)),
-      Array("gcCause"), Array[AnyRef]("G1 Evacuation Pause")))
+    young.setUserData(new CompositeDataSupport(new CompositeType("gc", "gc", items, items,
+      Array[OpenType[_]](SimpleType.STRING, SimpleType.STRING, info)), items,
+      Array[AnyRef]("young", "G1 Evacuation Pause",
+        new CompositeDataSupport(info, Array("id"), Array[AnyRef](Long.box(1L))))))
     trigger.handleNotification(young, null)
-    assert(reports.isEmpty, "a collection of another cause reached the trigger")
+    assert(reports.isEmpty, "a collection of another cause reached the trigger as a System.gc()")
     DriverGcTrigger.listen(trigger)
     try {
+      // collection 6 ends after the trigger listens, and its report has not come
+      count = 6
+      trigger.onExecutionEnd()
+      scheduler.runNext()
+      assert(gcs.isEmpty, "a GC that did not wait for the report of collection 6")
       System.gc()
       assert(reports.poll(30, TimeUnit.SECONDS) != null, "no System.gc() reached the trigger")
     } finally {
@@ -150,5 +162,59 @@ class DriverGcTriggerSuite extends AnyFunSuite {
         intercept[ListenerNotFoundException](emitter.removeNotificationListener(trigger))
       case _ =>
     }
+  }
+
+  test("a GC that comes due before a collection's report waits for the report, which can " +
+      "restart the interval") {
+    val scheduler = new FakeScheduler
+    val gcs = new ArrayBuffer[Long]()
+    var others = 0L
+    val trigger = new DriverGcTrigger(1000, 10000, () => scheduler.nowMs, scheduler, _ => (),
+      () => gcs += scheduler.nowMs, () => Map("old" -> (gcs.size + others)))
+    trigger.markReportedNow()
+    trigger.onExecutionEnd()
+    // another caller's collection 1 ends just before the GC comes due at 1,000 ms
+    others = 1
+    scheduler.runNext()
+    // its report, a System.gc()'s, comes at 1,003 ms
+    scheduler.nowMs = 1003
+    trigger.onGcEnd("old", 1, systemGc = true)
+    while (gcs.isEmpty && scheduler.nowMs < 20000) {
+      scheduler.runNext()
+    }
+    assertResult(Seq(11003L))(gcs)
+  }
+
+  test("a due GC waits at most a second for a report that does not come, and a report of any " +
+      "cause counts") {
+    val scheduler = new FakeScheduler
+    val gcs = new ArrayBuffer[Long]()
+    var young = 0L
+    val trigger = new DriverGcTrigger(1000, 10000, () => scheduler.nowMs, scheduler, _ => (),
+      () => gcs += scheduler.nowMs, () => Map("old" -> gcs.size.toLong, "young" -> young))
+    trigger.markReportedNow()
+    // young collection 1, whose report never comes
+    young = 1
+    trigger.onExecutionEnd()
+    while (gcs.isEmpty && scheduler.nowMs < 10000) {
+      scheduler.runNext()
+    }
+    assertResult(Seq(1000L + DriverGcTrigger.MAX_REPORT_WAIT_MS))(gcs)
+    trigger.onGcEnd("old", 1, systemGc = true)
+    // the next GC does not wait for that report again
+    scheduler.nowMs = 20000
+    trigger.onExecutionEnd()
+    scheduler.runNext()
+    trigger.onGcEnd("old", 2, systemGc = true)
+    // young collection 2 ends just before the next GC comes due, and its report comes 3 ms later
+    young = 2
+    scheduler.nowMs = 40000
+    trigger.onExecutionEnd()
+    scheduler.runNext()
+    scheduler.nowMs = 41003
+    trigger.onGcEnd("young", 2, systemGc = false)
+    scheduler.runNext()
+    assertResult(Seq(1000L + DriverGcTrigger.MAX_REPORT_WAIT_MS, 21000L,
+      41000L + DriverGcTrigger.REPORT_CHECK_MS))(gcs)
   }
 }
