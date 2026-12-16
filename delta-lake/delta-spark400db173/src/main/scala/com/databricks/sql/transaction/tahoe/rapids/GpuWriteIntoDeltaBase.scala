@@ -27,12 +27,18 @@ import com.databricks.sql.transaction.tahoe.commands.WriteIntoDeltaEdge
 
 import org.apache.spark.sql._
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
+import org.apache.spark.sql.execution.metric.SQLMetric
 
 /** Common GPU version of Delta Lake's WriteIntoDelta. */
 abstract class GpuWriteIntoDeltaBase(
     gpuDeltaLog: GpuDeltaLog,
     cpuWrite: WriteIntoDeltaEdge)
     extends LeafRunnableCommand {
+
+  @volatile private var commitSqlMetrics: Map[String, SQLMetric] = Map.empty
+
+  /** SQL metrics registered with the committed transaction, like WriteIntoDeltaEdge. */
+  def getCommitSqlMetrics: Map[String, SQLMetric] = commitSqlMetrics
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     gpuDeltaLog.withNewTransaction { txn =>
@@ -43,7 +49,11 @@ abstract class GpuWriteIntoDeltaBase(
           Option(cpuWrite.partitionColumns),
           cpuWrite.options.replaceWhere,
           cpuWrite.options.userMetadata)
-        commitActions(txn, actions, operation)
+        try {
+          commitActions(txn, actions, operation)
+        } finally {
+          commitSqlMetrics = txn.getSqlMetrics
+        }
       }
     }
     Seq.empty
