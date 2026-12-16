@@ -745,6 +745,14 @@ def test_impact_zero():
                     'spark-rapids-shim-json-lines ***/\nobject SharedShim\n'
                 ),
             }, {"unit": None, "integration": {}, "unit_shims": [["2.13", "420"]]}),
+            ("versioned Spark430 suite selects its configured Scala2.13 UT shim", {
+                "tests/src/test/spark430/scala/example/S430Suite.scala": (
+                    '/*** spark-rapids-shim-json-lines\n{"spark":["430"],"carryForward":"sameMinor"}\n'
+                    'spark-rapids-shim-json-lines ***/\npackage example\n'
+                    'class S430Suite extends AnyFunSuite {\n  test("ok") { assert(true) }\n}\n'
+                ),
+            }, {"unit": ["example.S430Suite"], "integration": {},
+                "unit_shims": [["2.13", "430"]]}),
             ("unannotated sql-plugin spark*db* file keeps full coverage", {
                 "sql-plugin/src/main/spark400db173/scala/NoHeader.scala": "object NoHeader\n",
             }, self.full),
@@ -783,7 +791,7 @@ def test_impact_zero():
                 "delta-lake/delta-43x/src/main/scala/Delta43.scala": "object Delta43\n",
                 "scala2.13/delta-lake/delta-40x/src/main/scala/Delta40.scala": "object Delta40\n",
             }, {"unit": None, "integration": None,
-                "unit_shims": [["2.13", "350"], ["2.13", "401"], ["2.13", "420"]],
+                "unit_shims": [["2.13", "350"], ["2.13", "401"], ["2.13", "420"], ["2.13", "430"]],
                 "integration_scalas": ["2.13"]}),
             ("OSS iceberg/-only -> unit + 2.13 shard 2", {
                 "iceberg/common/src/main/java/IcebergFileIO.java": "class IcebergFileIO {}\n",

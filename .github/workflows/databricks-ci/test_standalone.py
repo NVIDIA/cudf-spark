@@ -770,7 +770,8 @@ class ApprovedWorkerTest(unittest.TestCase):
             m_suite = commit_change(suite_rel, suite_src.replace("1 == 1", "2 == 2"))
             targeted_row = {
                 "kind": "unit", "group": "unit-213-1", "scala": "2.13",
-                "shims": [{"shim": "401", "unit-group": "scala213"}],
+                "shims": [{"shim": "401", "unit-group": "scala213"},
+                          {"shim": "430", "unit-group": "scala213"}],
                 "targets": ["example.VerifySuite"],
             }
             proc, out = run_verify(m_suite, targeted_row)
@@ -792,7 +793,8 @@ class ApprovedWorkerTest(unittest.TestCase):
             m_pr_rules = git(root, "rev-parse", "HEAD")
             pr_targeted_row = {
                 "kind": "unit", "group": "unit-213-1", "scala": "2.13",
-                "shims": [{"shim": "401", "unit-group": "scala213"}],
+                "shims": [{"shim": "401", "unit-group": "scala213"},
+                          {"shim": "430", "unit-group": "scala213"}],
                 "targets": ["example.CustomBaseSuite"],
             }
             proc, out = run_verify(m_pr_rules, pr_targeted_row)

@@ -44,7 +44,7 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * - SPARK-58317: Flattens each child's PartitioningCollection, intersects the
  *   index-co-locatable candidates (SinglePartition and HashPartitioningLike), and
  *   returns UnknownPartitioning(0), the single common candidate, or a PartitioningCollection.
- * - SPARK-58819: Maps every child's partitioning (including the first child)
+ * - Maps every child's partitioning (including the first child)
  *   directly to union output attributes using AttributeMap (keyed by ExprId) before comparison,
  *   retaining only partitioning members whose attributes are in the child's outputSet.
  */
