@@ -34,7 +34,6 @@ import org.scalatestplus.mockito.MockitoSugar.mock
 import org.apache.spark.{SparkConf, SparkEnv}
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.memory.MemoryMode
-import org.apache.spark.scheduler.SparkListenerEvent
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.functions.{broadcast, col}
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, SerializeConcatHostBuffersDeserializeBatch}
@@ -182,8 +181,8 @@ class GpuBroadcastReleaserSuite extends AnyFunSuite {
       assert(gpuBytes > 0 && Rmm.getTotalBytesAllocated > baseline, "no GPU batch was built")
       GpuBroadcastReleaser.release(Array(id), () => true)
       assertResult(gpuBytes, "GPU bytes after a release that was stopped")(value.heldBytes._1)
-      // the end event keeps the query's plan, and its broadcast, until another event follows it
-      spark.sparkContext.listenerBus.post(Nudge)
+      // the end event keeps the query's plan, and its broadcast, until another event follows
+      // it, such as the event that the trigger posts at each end
       spark.sparkContext.listenerBus.waitUntilEmpty(WaitSeconds * 1000L)
       val lines = LogCaptureUtils.captureLogsFrom(
           Seq(GpuBroadcastReleaser.getClass.getName.stripSuffix("$"))) {
@@ -207,9 +206,4 @@ object GpuBroadcastReleaserSuite {
   val BuildRows = 100000L
   val ProbeRows = 20000L
   val WaitSeconds = 60L
-
-  /** An event that no listener acts on, and that no event log records. */
-  object Nudge extends SparkListenerEvent {
-    override protected[spark] def logEvent: Boolean = false
-  }
 }

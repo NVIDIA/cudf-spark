@@ -320,8 +320,9 @@ class SerializationSuite extends AnyFunSuite
         broadcast.closeInternal()
         intercept[IllegalStateException](broadcast.batch)
         intercept[IllegalStateException](broadcast.hostBatch)
-        val oos = new ObjectOutputStream(new ByteArrayOutputStream())
-        intercept[IllegalStateException](broadcast.doWriteObject(oos))
+        withResource(new ObjectOutputStream(new ByteArrayOutputStream())) { oos =>
+          intercept[IllegalStateException](broadcast.doWriteObject(oos))
+        }
       }
     }
   }
