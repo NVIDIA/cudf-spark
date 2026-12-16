@@ -31,6 +31,30 @@ class RapidsSQLTestsTraitSuite extends QueryTest with RapidsSQLTestsTrait {
 
   override def shouldRun(testName: String): Boolean = true
 
+  test("missing shared suite settings fail during discovery on every Spark version") {
+    class MissingSettings extends SharedSuite
+    val error = intercept[IllegalStateException] {
+      new MissingSettings().shouldRun("inherited case")
+    }
+    assert(error.getMessage.contains("MissingSettings"))
+    assert(error.getMessage.contains("suiteSettings"))
+  }
+
+  test("shared settings register their own suite and preserve explicit exclusions") {
+    val settings = new SuiteTestSettings[RapidsSQLTestsTraitSuite](strictGpuValidation = false) {
+      suite.exclude("excluded", ADJUST_UT("exclusion for the registration test"))
+    }
+    val owner = getClass.getCanonicalName
+    assert(settings.shouldRun(owner, "enabled"))
+    assert(!settings.shouldRun(owner, "excluded"))
+    val error = intercept[IllegalArgumentException] {
+      settings.shouldRun("WrongSuite", "enabled")
+    }
+    assert(error.getMessage.contains("WrongSuite"))
+    // Legacy registries deliberately leave unregistered variants disabled.
+    assert(!new BackendTestSettings {}.shouldRun("UnregisteredSuite", "enabled"))
+  }
+
   test("checkAnswer executes supported computation on the GPU") {
     assert(spark.conf.get("spark.rapids.sql.test.enabled").toBoolean)
     val df = spark.range(3).selectExpr("id + 1 AS value")

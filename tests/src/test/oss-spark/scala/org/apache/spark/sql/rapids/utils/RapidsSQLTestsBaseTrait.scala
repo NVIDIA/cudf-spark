@@ -171,7 +171,7 @@ object RapidsSQLTestsBaseTrait extends Logging {
   def nativeSparkConf(
       origin: SparkConf,
       warehouse: String,
-      strictGpu: Boolean = BackendTestSettings.instance.strictGpuValidation): SparkConf = {
+      strictGpu: Boolean): SparkConf = {
     // Add Locale setting
     Locale.setDefault(Locale.US)
     // Spark use "America/Los_Angeles" as default timezone in tests

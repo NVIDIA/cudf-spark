@@ -22,10 +22,11 @@ import org.scalatest.Tag
 
 import org.apache.spark.sql.DataFrameTungstenSuite
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
-import org.apache.spark.sql.rapids.utils.{BackendTestSettings, RapidsSQLTestsTrait}
+import org.apache.spark.sql.rapids.utils.{RapidsSQLTestsTrait, SharedSuite, SuiteTestSettings}
 
-class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQLTestsTrait {
-  override protected def suiteSettings: BackendTestSettings = RapidsDataFrameTungstenSuite
+class RapidsDataFrameTungstenSuite
+    extends DataFrameTungstenSuite with RapidsSQLTestsTrait with SharedSuite {
+  override protected def suiteSettings = RapidsDataFrameTungstenSuite
 
   override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit
       pos: Position): Unit = {
@@ -34,10 +35,10 @@ class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQL
       try {
         if (testName == "access only some column of the all of columns") {
           // Dataset.map builds the cache input using a CPU Scala closure. The result
-          // query must still use the GPU filter asserted below.
+          // query must read the cached column and filter it on the GPU.
           val key = "spark.rapids.sql.test.allowedNonGpu"
           withSQLConf(key -> s"${spark.conf.get(key)},MapElementsExec") {
-            testFun
+            withGpuCacheScan(testFun)
           }
         } else if (testName == "primitive data type accesses in persist data") {
           withGpuCacheScan(testFun)
@@ -51,6 +52,7 @@ class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQL
         assert(gpuNodes.nonEmpty, s"No GPU execution in $testName:\n$plan")
         if (testName == "access only some column of the all of columns") {
           // The last query asserts the filtered count; the earlier count only warms the cache.
+          ExecutionPlanCaptureCallback.assertContains(plan, "GpuInMemoryTableScanExec")
           ExecutionPlanCaptureCallback.assertContains(plan, "GpuFilterExec")
         }
         info(s"GPU execution verified for $testName: " +
@@ -62,8 +64,5 @@ class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQL
   }
 }
 
-object RapidsDataFrameTungstenSuite extends BackendTestSettings {
-  override def strictGpuValidation: Boolean = true
-
-  enableSuite[RapidsDataFrameTungstenSuite]
-}
+object RapidsDataFrameTungstenSuite
+    extends SuiteTestSettings[RapidsDataFrameTungstenSuite](strictGpuValidation = true)

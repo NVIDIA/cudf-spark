@@ -1758,6 +1758,91 @@ def test_impact_zero():
         merge_protected = self.make_merge(no_excl_base, head_protected)
         self.assertTrue(db_select(self.root, no_excl_base, head_protected, merge_protected, "Protected edit")["run"])
 
+    def test_shared_spark_suites_target_their_own_settings_on_every_standalone_shim(self):
+        # Use the real wrappers so a missing settings override or companion fails with the suite name.
+        repo = source.HERE.parents[2]
+        package = "org.apache.spark.sql.rapids.suites"
+        base = self.init_catalog_repo()
+        rules = json.loads((repo / select_impact.RULES_PATH).read_text())
+        helper_tests = json.loads((repo / select_impact.DB_RULES_PATH).read_text())["helper_tests"]
+        cluster_impact = runpy.run_path(str(source.HERE / "select-impact.py"))["cluster_impact"]
+        for root in rules["ut_rules"]["shared_suite_roots"]:
+            directory = repo / root / package.replace(".", "/")
+            wrappers = {str(p.relative_to(repo)): p.read_text() for p in directory.glob("*Suite.scala")}
+            self.assertTrue(wrappers, root)
+            seed = self.commit_from(base, wrappers)
+            for path, wrapper in wrappers.items():
+                with self.subTest(suite=path):
+                    changed = re.sub(r"(strictGpuValidation\s*=\s*)(true|false)",
+                                     lambda m: m[1] + ("false" if m[2] == "true" else "true"), wrapper)
+                    self.assertNotEqual(changed, wrapper)
+                    edited = self.commit_from(seed, {path: changed})
+                    # cpu-ci.sh db-tests checks the literal helper paths independently of DB cluster impact.
+                    self.assertEqual(self.git("--literal-pathspecs", "diff", "--name-only",
+                                              seed, edited, "--", *helper_tests), path)
+                    self.assertFalse(cluster_impact([os.fsencode(path)], repo=self.root, merge=edited))
+                    self.assertEqual(self.plan(seed, edited), {
+                        "unit": [f"{package}.{Path(path).stem}"], "integration": {},
+                    })
+
+    def test_ut_shared_and_versioned_companions(self):
+        base = self.init_catalog_repo()
+        package = "org.apache.spark.sql.rapids.suites"
+
+        def wrapper(name, parent, targets=()):
+            selector = ""
+            if targets:
+                selector = (f'/*** spark-rapids-shim-json-lines\n{{"spark":{json.dumps(targets)},'
+                            '"carryForward":"all"}\nspark-rapids-shim-json-lines ***/\n')
+            return (f"{selector}package {package}\n"
+                    f"class {name} extends {parent} with RapidsSQLTestsTrait with SharedSuite {{\n"
+                    f"  override protected def suiteSettings = {name}\n"
+                    '  test("sample") { assert(true) }\n'
+                    "}\n"
+                    f"object {name} extends SuiteTestSettings[{name}](strictGpuValidation = true) {{\n"
+                    '  suite.exclude("old case")\n'
+                    "}\n")
+
+        path = "tests/src/test/{}/scala/org/apache/spark/sql/rapids/suites/{}.scala"
+        shared = path.format("oss-spark", "SharedFooSuite")
+        metric = path.format("spark420", "MetricFooSuite")
+        alias = path.format("spark340", "AliasFooSuite")
+        files = {
+            shared: wrapper("SharedFooSuite", "FooSuite"),
+            metric: wrapper("MetricFooSuite", "FooSuite", ["420"]),
+            alias: wrapper("AliasFooSuite", "FooShim.Upstream", ["340", "350", "400", "420"]),
+        }
+        seed = self.commit_from(base, files)
+        edit = {p: s.replace("old case", "new case") for p, s in files.items()}
+        for p, shims in (
+            (shared, []),
+            (metric, [["2.13", "420"]]),
+            (alias, [["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"]]),
+        ):
+            with self.subTest(path=p):
+                expected = {"unit": [f"{package}.{Path(p).stem}"], "integration": {}}
+                if shims:
+                    expected["unit_shims"] = shims
+                for change in (edit[p], files[p].replace("assert(true)", "assert(1 == 1)")):
+                    self.assertEqual(self.plan(seed, self.commit_from(seed, {p: change})), expected)
+
+        full_ut = {"unit": None, "integration": {}}
+        for label, changes in (
+            ("different scopes", {shared: edit[shared], metric: edit[metric]}),
+            ("test POM", {shared: edit[shared], "tests/pom.xml": "<project/>"}),
+            ("shared helper", {shared: edit[shared], "tests/src/test/oss-spark/scala/Helpers.scala": "object Helpers"}),
+            ("wrong owner", {shared: files[shared].replace("[SharedFooSuite]", "[OtherSuite]")}),
+            ("wrong settings", {shared: files[shared].replace("= SharedFooSuite", "= OtherSuite")}),
+            ("missing mixin", {shared: files[shared].replace(" with SharedSuite", "")}),
+            ("extra object", {shared: files[shared] + "object Extra\n"}),
+            ("missing companion", {shared: files[shared].split("object SharedFooSuite")[0]}),
+        ):
+            with self.subTest(fallback=label):
+                self.assertEqual(self.plan(seed, self.commit_from(seed, changes)), full_ut)
+        self.assertEqual(self.plan(seed, self.commit_from(seed, {
+            shared: edit[shared], "sql-plugin/src/main/scala/Prod.scala": "object Prod",
+        })), self.full)
+
     def test_ut_versioned_uniform_shim_autosparkut_and_rapids_test_settings(self):
         base = self.init_catalog_repo()
 

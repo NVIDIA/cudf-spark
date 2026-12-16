@@ -47,3 +47,10 @@ trait RapidsTestsBaseTrait {
     }
   }
 }
+
+/** Shared suites must provide their own settings even on versions with a legacy registry. */
+trait SharedSuite extends RapidsTestsBaseTrait {
+  override protected def suiteSettings: SuiteTestSettings[_] = {
+    throw new IllegalStateException(s"${getClass.getName} must override suiteSettings")
+  }
+}

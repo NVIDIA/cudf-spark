@@ -227,7 +227,7 @@
                                 <goals><goal>add-test-source</goal></goals>
                                 <configuration>
                                     <sources>
-                                        <source>${shim.source.module.basedir}/src/test/spark-ut/scala</source>
+                                        <source>${shim.source.module.basedir}/src/test/oss-spark/scala</source>
                                     </sources>
                                 </configuration>
                             </execution>

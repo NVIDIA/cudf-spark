@@ -17,7 +17,7 @@
 package org.apache.spark.sql.rapids.suites
 
 import org.apache.spark.sql.catalyst.expressions.ConditionalExpressionSuite
-import org.apache.spark.sql.rapids.utils.{BackendTestSettings, RapidsTestsTrait}
+import org.apache.spark.sql.rapids.utils.{RapidsTestsTrait, SharedSuite, SuiteTestSettings}
 
 /**
  * RAPIDS GPU tests for conditional expressions.
@@ -42,15 +42,12 @@ import org.apache.spark.sql.rapids.utils.{BackendTestSettings, RapidsTestsTrait}
  */
 class RapidsConditionalExpressionSuite
   extends ConditionalExpressionSuite
-  with RapidsTestsTrait {
+  with RapidsTestsTrait with SharedSuite {
   // The inherited checkEvaluation calls must exercise the GPU adapter; direct Catalyst
   // type, nullability and code-generation assertions remain auxiliary CPU checks.
   // strictGpuValidation turns any CPU fallback into a test failure.
-  override protected def suiteSettings: BackendTestSettings = RapidsConditionalExpressionSuite
+  override protected def suiteSettings = RapidsConditionalExpressionSuite
 }
 
-object RapidsConditionalExpressionSuite extends BackendTestSettings {
-  override def strictGpuValidation: Boolean = true
-
-  enableSuite[RapidsConditionalExpressionSuite]
-}
+object RapidsConditionalExpressionSuite
+    extends SuiteTestSettings[RapidsConditionalExpressionSuite](strictGpuValidation = true)

@@ -23,12 +23,12 @@ import org.scalactic.source.Position
 import org.scalatest.Tag
 
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
-import org.apache.spark.sql.rapids.utils.{BackendTestSettings, RapidsSQLTestsTrait}
+import org.apache.spark.sql.rapids.utils.{RapidsSQLTestsTrait, SharedSuite, SuiteTestSettings}
 
 // SPARK-43039 renamed the suite and moved it to the parquet package in Spark 3.5.
 class RapidsFileMetadataStructRowIndexSuite
-    extends RowIndexSuiteShim.Upstream with RapidsSQLTestsTrait {
-  override protected def suiteSettings: BackendTestSettings = RapidsFileMetadataStructRowIndexSuite
+    extends RowIndexSuiteShim.Upstream with RapidsSQLTestsTrait with SharedSuite {
+  override protected def suiteSettings = RapidsFileMetadataStructRowIndexSuite
 
   override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit
       pos: Position): Unit = {
@@ -69,12 +69,11 @@ class RapidsFileMetadataStructRowIndexSuite
   }
 }
 
-object RapidsFileMetadataStructRowIndexSuite extends BackendTestSettings {
-  override def strictGpuValidation: Boolean = true
-
+object RapidsFileMetadataStructRowIndexSuite
+    extends SuiteTestSettings[RapidsFileMetadataStructRowIndexSuite](strictGpuValidation = true) {
   private val rowIndex = KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/17350 - " +
     "GPU Parquet reads do not populate the temporary column with generated row indexes.")
-  enableSuite[RapidsFileMetadataStructRowIndexSuite]
+  suite
     .exclude("reading _tmp_metadata_row_index - not present in a table", rowIndex)
     .exclude("reading _tmp_metadata_row_index - present in a table", rowIndex)
 }

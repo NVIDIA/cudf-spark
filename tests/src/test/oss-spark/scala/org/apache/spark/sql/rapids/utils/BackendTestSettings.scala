@@ -252,6 +252,18 @@ abstract class BackendTestSettings {
   }
 }
 
+/** A shared suite's companion registers exactly its own class during test discovery. */
+abstract class SuiteTestSettings[T <: RapidsTestsBaseTrait : ClassTag](
+    override val strictGpuValidation: Boolean) extends BackendTestSettings {
+  protected final val suite: SuiteSettings = enableSuite[T]
+
+  private[utils] final override def shouldRun(suiteName: String, testName: String): Boolean = {
+    val owner = implicitly[ClassTag[T]].runtimeClass.getCanonicalName
+    require(suiteName == owner, s"$suiteName uses suiteSettings for $owner")
+    super.shouldRun(suiteName, testName)
+  }
+}
+
 object BackendTestSettings {
   lazy val instance: BackendTestSettings = {
     Class

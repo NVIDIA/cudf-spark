@@ -25,10 +25,9 @@ from impact_common import (
 )
 
 
-SUITE_PATH = re.compile(r"tests/src/test/scala/((?:[a-zA-Z_]\w*/)+)([A-Z]\w*Suite)\.scala", re.ASCII)
+SUITE_SUFFIX = r"((?:[a-zA-Z_]\w*/)+)([A-Z]\w*Suite)\.scala"
 VERSIONED_SUITE_PATH = re.compile(
-    r"tests/src/test/(?:scala|scala-(?:2\.12|2\.13)|spark[0-9]{3}[a-z0-9]*/scala(?:-(?:2\.12|2\.13))?)/"
-    r"((?:[a-zA-Z_]\w*/)+)([A-Z]\w*Suite)\.scala",
+    r"tests/src/test/(?:scala-(?:2\.12|2\.13)|spark[0-9]{3}[a-z0-9]*/scala(?:-(?:2\.12|2\.13))?)/" + SUITE_SUFFIX,
     re.ASCII,
 )
 RAPIDS_TEST_SETTINGS_PATH = re.compile(
@@ -70,7 +69,8 @@ def _resolve_ut_rules(ut_rules):
     }
     versioned_path_prefixes = tuple(sorted(set(validated["versioned_path_prefixes"]), key=len, reverse=True))
     scala_suite_mixins = frozenset(validated.get("scala_suite_mixins", ()))
-    return full_only_suites, shim_dependencies, versioned_path_prefixes, scala_suite_mixins
+    return (full_only_suites, shim_dependencies, versioned_path_prefixes, scala_suite_mixins,
+            tuple(validated["shared_suite_roots"]))
 
 
 def _scan_scala_structure(source):
@@ -159,13 +159,27 @@ def _scan_scala_structure(source):
     return ("".join(top), "".join(all_c)) if stack == [("code", 0)] else None
 
 
-def _suite_header_info(source, package, name, bases, mixins=()):
+def _suite_header_info(source, package, name, bases, mixins=(), *, require_settings=False):
     """Return (normalized_header, matched_by_mixin) for a single targetable ScalaTest suite, or None."""
     scanned = _scan_scala_structure(source)
     if scanned is None:
         return None
     top_code, all_code = scanned
-    # Only the suite class may exist at top level; inner helper types inside its body are allowed.
+    # The only other allowed top-level type is the suite's own settings companion.
+    # The scanner has already hidden the class and companion bodies in top_code.
+    companion = re.search(
+        rf"^[ \t]*object\s+{re.escape(name)}\s+extends\s+SuiteTestSettings\[\s*{re.escape(name)}\s*\]"
+        r"\s*\(\s*strictGpuValidation\s*=\s*(?:true|false)\s*\)\s*(?:\{\s*\})?\s*\Z",
+        top_code, re.MULTILINE,
+    )
+    if companion:
+        if package != RAPIDS_SUITES_PACKAGE or not re.search(
+                rf"^[ \t]*override\s+protected\s+def\s+suiteSettings\s*=\s*{re.escape(name)}[ \t]*$",
+                all_code, re.MULTILINE):
+            return None
+        top_code = top_code[:companion.start()]
+    elif require_settings:
+        return None
     if (re.findall(r"\b(?:package|class|object|trait)\b", top_code) != ["package", "class"]
             or not re.search(rf"^[ \t]*package {re.escape(package)}[ \t]*$", top_code, re.MULTILINE)
             or "@" in top_code
@@ -176,7 +190,7 @@ def _suite_header_info(source, package, name, bases, mixins=()):
             )):
         return None
     declaration = re.search(
-        rf"^[ \t]*(?:final[ \t]+)?class[ \t]+{re.escape(name)}\s+extends\s+([A-Za-z_]\w*)"
+        rf"^[ \t]*(?:final[ \t]+)?class[ \t]+{re.escape(name)}\s+extends\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)"
         r"((?:\s+with\s+[A-Za-z_]\w*)*)\s*(\{)?",
         top_code,
         re.MULTILINE,
@@ -188,6 +202,10 @@ def _suite_header_info(source, package, name, bases, mixins=()):
     by_mixin = bool(mixins and any(trait in mixins for trait in with_traits))
     if not (by_base or by_mixin):
         return None
+    if companion and (not by_mixin or "SharedSuite" not in with_traits):
+        return None
+    if "." in declaration[1] and not companion:
+        return None
     has_brace = bool(declaration[3])
     tail = top_code[declaration.end():]
     if has_brace:
@@ -197,7 +215,8 @@ def _suite_header_info(source, package, name, bases, mixins=()):
         return None
     if not by_mixin and not re.search(r"^\s+test\w*\(", all_code, re.MULTILINE):
         return None
-    return f"package {package}\n" + " ".join(declaration.group(0).split()), by_mixin
+    header = f"package {package}\n" + " ".join(declaration.group(0).split())
+    return header + (f"\nobject {name}" if companion else ""), by_mixin
 
 
 def suite_header(source, package, name, bases, *, mixins=()):
@@ -453,7 +472,9 @@ def affected_suites(root, base, merge, paths, bases, *, ut_rules=None, configure
         return []
     suites = []
     try:
-        full_only_suites, shim_dependencies, versioned_path_prefixes, scala_suite_mixins = _resolve_ut_rules(ut_rules)
+        full_only_suites, shim_dependencies, versioned_path_prefixes, scala_suite_mixins, shared_roots = (
+            _resolve_ut_rules(ut_rules)
+        )
         for rev in (base, merge):
             subprocess.check_output(
                 ["git", "--no-replace-objects", "rev-parse", "--verify", "-q", f"{rev}^{{commit}}"],
@@ -461,7 +482,11 @@ def affected_suites(root, base, merge, paths, bases, *, ut_rules=None, configure
                 stderr=subprocess.DEVNULL,
             )
 
-        has_versioned = any(not SUITE_PATH.fullmatch(path) for path in paths)
+        # Shared wrappers use the same all-shim scope as ordinary unversioned tests.
+        # A mix with versioned sources still goes through the uniform-shim guard.
+        roots = "|".join(map(re.escape, ["tests/src/test/scala/", *shared_roots]))
+        unversioned = re.compile(rf"(?:{roots})" + SUITE_SUFFIX, re.ASCII)
+        has_versioned = any(not unversioned.fullmatch(path) for path in paths)
         if has_versioned:
             shims_input = configured_shims if configured_shims is not None else _default_configured_shims(root)
             configured = {(str(s), str(v)) for s, v in shims_input}
@@ -509,7 +534,7 @@ def affected_suites(root, base, merge, paths, bases, *, ut_rules=None, configure
                 suites.extend(f"{RAPIDS_SUITES_PACKAGE}.{name}" for name in changed_names)
                 continue
 
-            match = VERSIONED_SUITE_PATH.fullmatch(path)
+            match = unversioned.fullmatch(path) or VERSIONED_SUITE_PATH.fullmatch(path)
             if not match:
                 return []
             package, name = match[1][:-1].replace("/", "."), match[2]
@@ -521,6 +546,7 @@ def affected_suites(root, base, merge, paths, bases, *, ut_rules=None, configure
             new_info = _suite_header_info(
                 read_git_blob(root, merge, path).decode("utf-8"),
                 package, name, bases, mixins=scala_suite_mixins,
+                require_settings=path.startswith(shared_roots),
             )
             if new_info is None:
                 return []
@@ -562,7 +588,7 @@ def affected_ut_shims(root, base, merge, paths, configured_shims, *, ut_rules=No
     if not paths or not configured:
         return None
     try:
-        _, shim_dependencies, versioned_path_prefixes, _ = _resolve_ut_rules(ut_rules)
+        _, shim_dependencies, versioned_path_prefixes, _, _ = _resolve_ut_rules(ut_rules)
         resolved = _resolve_ut_shims_by_path(
             root, base, merge, paths, configured, shim_dependencies, versioned_path_prefixes,
         )
@@ -583,7 +609,7 @@ def affected_product_shims(root, base, merge, paths, configured_ut_shims, config
     configured_ut = {(str(scala), str(shim)) for scala, shim in configured_ut_shims}
     configured_it = {(str(scala), str(shim)) for scala, shim in configured_it_shims}
     try:
-        _, shim_dependencies, _, _ = _resolve_ut_rules(ut_rules)
+        _, shim_dependencies, _, _, _ = _resolve_ut_rules(ut_rules)
         graph_mod, resolver_mod, selectors_mod, external_targets = load_shimpler_modules()
         needed_scalas = {scala for scala, _ in configured_ut | configured_it}
         pom_cache = {}
