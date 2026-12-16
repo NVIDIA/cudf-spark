@@ -122,7 +122,7 @@ class ShuffleCleanupManager(
   private val pendingCleanup = new ConcurrentHashMap[Int, Long]()
 
   /**
-   * Track which executors have reported stats for each shuffle.
+   * Track which executors have answered each cleanup request, with or without stats.
    * Maps shuffleId -> Set of executorIds that have reported.
    * Used to avoid sending cleanup requests multiple times to the same executor.
    */
@@ -197,8 +197,8 @@ class ShuffleCleanupManager(
   }
 
   /**
-   * Handle cleanup statistics from executor.
-   * Immediately posts a SparkRapidsShuffleDiskSavingsEvent for each non-zero stat.
+   * Handle a cleanup report from an executor.
+   * Posts a SparkRapidsShuffleDiskSavingsEvent for each measured result, including zero bytes.
    *
    * @param executorId the executor reporting stats
    * @param stats cleanup statistics
@@ -215,8 +215,7 @@ class ShuffleCleanupManager(
         reported.add(executorId)
       }
 
-      // Immediately emit event if there are non-zero bytes
-      if (stat.bytesFromMemory > 0 || stat.bytesFromDisk > 0) {
+      if (!stat.acknowledgmentOnly) {
         logDebug(s"Emitting SparkRapidsShuffleDiskSavingsEvent for shuffle $shuffleId " +
           s"from executor $executorId: " +
           s"bytesFromMemory=${stat.bytesFromMemory}, bytesFromDisk=${stat.bytesFromDisk}")

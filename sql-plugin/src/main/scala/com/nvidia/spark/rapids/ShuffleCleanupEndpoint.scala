@@ -142,9 +142,7 @@ class ShuffleCleanupEndpoint(
     val catalog = GpuShuffleEnv.getMultithreadedCatalog
     if (catalog.isEmpty) {
       logDebug("MultithreadedShuffleBufferCatalog not available, skipping cleanup")
-      // Still report empty stats so driver knows we processed the request
-      val emptyStats = shuffleIds.map(id => ShuffleCleanupStats(id, 0, 0))
-      reportStats(emptyStats)
+      reportStats(shuffleIds.map(ShuffleCleanupStats.acknowledgment))
       return
     }
 
@@ -160,16 +158,13 @@ class ShuffleCleanupEndpoint(
               s"bytesFromMemory=${s.bytesFromMemory}, bytesFromDisk=${s.bytesFromDisk}")
             statsBuffer += s
           case None =>
-            // This executor didn't have data for this shuffle
-            logDebug(s"No data for shuffle $shuffleId on this executor")
-            // Report zero stats so driver knows we processed it
-            statsBuffer += ShuffleCleanupStats(shuffleId, 0, 0)
+            logDebug(s"No published map outputs for shuffle $shuffleId on this executor")
+            statsBuffer += ShuffleCleanupStats.acknowledgment(shuffleId)
         }
       } catch {
         case e: Exception =>
           logWarning(s"Failed to clean up shuffle $shuffleId", e)
-          // Report zero stats on error
-          statsBuffer += ShuffleCleanupStats(shuffleId, 0, 0)
+          statsBuffer += ShuffleCleanupStats.acknowledgment(shuffleId)
       }
     }
 
@@ -183,9 +178,9 @@ class ShuffleCleanupEndpoint(
    */
   private def reportStats(stats: Array[ShuffleCleanupStats]): Unit = {
     try {
-      val nonZeroStats = stats.filter(s => s.bytesFromMemory > 0 || s.bytesFromDisk > 0)
-      if (nonZeroStats.nonEmpty) {
-        logDebug(s"Reporting cleanup stats to driver for ${nonZeroStats.length} shuffle(s)")
+      val measuredCount = stats.count(s => !s.acknowledgmentOnly)
+      if (measuredCount > 0) {
+        logDebug(s"Reporting cleanup stats to driver for $measuredCount shuffle(s)")
       }
       pluginContext.send(RapidsShuffleCleanupStatsMsg(executorId, stats))
     } catch {
@@ -297,15 +292,12 @@ class ShuffleCleanupEndpoint(
 
     // Report final stats to driver (best effort)
     if (statsBuffer.nonEmpty) {
-      val nonZeroStats = statsBuffer.filter(s => s.bytesFromMemory > 0 || s.bytesFromDisk > 0)
-      if (nonZeroStats.nonEmpty) {
-        try {
-          logInfo(s"Reporting final cleanup stats for ${nonZeroStats.size} shuffle(s)")
-          pluginContext.send(RapidsShuffleCleanupStatsMsg(executorId, nonZeroStats.toArray))
-        } catch {
-          case e: Exception =>
-            logWarning("Failed to report final cleanup stats to driver", e)
-        }
+      try {
+        logInfo(s"Reporting final cleanup stats for ${statsBuffer.size} shuffle(s)")
+        pluginContext.send(RapidsShuffleCleanupStatsMsg(executorId, statsBuffer.toArray))
+      } catch {
+        case e: Exception =>
+          logWarning("Failed to report final cleanup stats to driver", e)
       }
     }
   }
