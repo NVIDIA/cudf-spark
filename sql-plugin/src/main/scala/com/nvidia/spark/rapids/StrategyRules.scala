@@ -36,8 +36,9 @@ class StrategyRules extends SparkStrategy {
   }
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
-    if (strategies.nonEmpty &&
-        RapidsConf.SQL_ENABLED.get(plan.conf) && RapidsConf.isSqlExecuteOnGPU(plan.conf)) {
+    if (RapidsConf.SQL_ENABLED.get(plan.conf) &&
+        RapidsConf.isSqlExecuteOnGPU(plan.conf) &&
+        strategies.nonEmpty) {
       // Using view since the strategies are first fit.
       strategies.view.map(_(plan)).find(_.nonEmpty).getOrElse(Nil)
     } else {

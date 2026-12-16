@@ -330,6 +330,12 @@ class GpuDriverlessBroadcastJoinRDDSuite extends AnyFunSuite with BeforeAndAfter
     val actual = DriverlessBroadcastPolicy.rejections(sqlConf)
     assert(actual === expected)
     assert(actual.contains("UCX GPU shuffle mode is required"))
+
+    val invalidConf = new SQLConf()
+    invalidConf.setConfString(RapidsConf.DRIVERLESS_BROADCAST_MAX_EXECUTORS.key, "0")
+    val error = intercept[IllegalArgumentException](
+      DriverlessBroadcastPolicy.rejections(invalidConf))
+    assert(error.getMessage.contains("must be positive"))
   }
 
 }
