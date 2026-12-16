@@ -74,14 +74,22 @@ class UcxCatalogReclaimer(
   /**
    * Reclaims the shuffles of one poll reply in order, sending each result before the next
    * reclaim starts. Once the endpoint closes, the rest of the reply gets no reclaim and no
-   * result, since the executor is stopping and its catalog goes with it.
+   * result, since the executor is stopping and its catalog goes with it. A result that fails to
+   * send leaves its request open, which the driver names again at the next poll.
    */
   private[rapids] def reclaimRequests(
       requests: Array[ShuffleReclaimRequest],
       isClosed: () => Boolean): Unit = {
     val pending = requests.iterator
     while (pending.hasNext && !isClosed()) {
-      send(reclaimOne(pending.next(), isClosed))
+      val result = reclaimOne(pending.next(), isClosed)
+      try {
+        send(result)
+      } catch {
+        // the reply's broadcasts follow, and the driver names each of them once
+        case NonFatal(e) =>
+          logWarning(s"Failed to send the reclaim result of shuffle ${result.shuffleId}", e)
+      }
     }
   }
 

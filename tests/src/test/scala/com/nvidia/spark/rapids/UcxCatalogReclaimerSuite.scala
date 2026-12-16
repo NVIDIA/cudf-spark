@@ -142,6 +142,18 @@ class UcxCatalogReclaimerSuite extends AnyFunSuite {
     assertResult(Seq("reclaim 1", "release 7,8, same check: true"))(record)
   }
 
+  test("a result that fails to send leaves the next reclaim and the reply's broadcasts to run") {
+    val record = new ArrayBuffer[String]()
+    val reclaimer = new UcxCatalogReclaimer((id, w, _) => {
+      record += s"reclaim $id"
+      removed(id, w)
+    }, _ => throw new java.io.IOException("failed send"),
+      (broadcastIds, _) => record += s"release ${broadcastIds.mkString(",")}")
+    reclaimer.poll("1", _ => RapidsShuffleReclaimResponseMsg(requests(1, 2), Array(7L)),
+      () => false)
+    assertResult(Seq("reclaim 1", "reclaim 2", "release 7"))(record)
+  }
+
   test("the default reclaim answers ABSENT for a shuffle that this executor never held") {
     // another suite in this JVM may leave a SparkEnv, so the shuffle id is one no suite uses
     val sent = new ArrayBuffer[ShuffleReclaimResult]()
