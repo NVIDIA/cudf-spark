@@ -249,10 +249,6 @@ class BufferReceiveState(
   protected def onShuffleTasksFinished(taskIds: Array[Long]): Unit =
     RmmSpark.poolThreadFinishedForTasks(taskIds)
 
-  protected def copyBounceSlice(dst: DeviceMemoryBuffer, dOff: Long,
-      src: BaseDeviceMemoryBuffer, sOff: Long, len: Long): Unit =
-    dst.copyFromDeviceBufferAsync(dOff, src, sOff, len, stream)
-
   /**
    * When a receive is complete, the client calls `consumeWindow` to copy out
    * of the bounce buffer in this `BufferReceiveState` any complete batches, or to
@@ -287,12 +283,12 @@ class BufferReceiveState(
             contigBuffer = allocateReceiveBuffer(b.rangeSize())
             toClose.append(contigBuffer)
 
-            copyBounceSlice(contigBuffer, 0, deviceBounceBuffer,
-              bounceBufferByteOffset, b.rangeSize())
+            contigBuffer.copyFromDeviceBufferAsync(0, deviceBounceBuffer,
+              bounceBufferByteOffset, b.rangeSize(), stream)
           } else {
             if (workingOn != null) {
-              copyBounceSlice(workingOn, workingOnOffset, deviceBounceBuffer,
-                bounceBufferByteOffset, b.rangeSize())
+              workingOn.copyFromDeviceBufferAsync(workingOnOffset, deviceBounceBuffer,
+                bounceBufferByteOffset, b.rangeSize(), stream)
 
               workingOnOffset += b.rangeSize()
               if (workingOnOffset == fullSize) {
@@ -307,8 +303,8 @@ class BufferReceiveState(
               // frees it once.
               workingOn = allocateReceiveBuffer(fullSize)
 
-              copyBounceSlice(workingOn, 0, deviceBounceBuffer,
-                bounceBufferByteOffset, b.rangeSize())
+              workingOn.copyFromDeviceBufferAsync(0, deviceBounceBuffer,
+                bounceBufferByteOffset, b.rangeSize(), stream)
 
               workingOnOffset += b.rangeSize()
             }
