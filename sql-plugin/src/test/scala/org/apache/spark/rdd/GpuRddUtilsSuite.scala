@@ -135,7 +135,9 @@ class GpuRddUtilsSuite extends AnyFunSuite with BeforeAndAfterAll {
 
   test("mapPartitionsNoClean executes with TaskContext, partition id, and preservesPartitioning") {
     val base = sc.parallelize(Seq(1, 2, 3, 4), 2)
+    assert(base.scope.nonEmpty)
     val mapped = GpuRddUtils.mapPartitionsNoClean(base, GpuRddUtilsSuite.multiplyWithPartitionMeta)
+    assert(mapped.scope.isEmpty)
     val collected = mapped.collect()
     assert(collected.map(_._2).sorted.sameElements(Array(10, 20, 30, 40)))
     assert(collected.map(_._1).toSet == Set(0, 1))
@@ -146,12 +148,14 @@ class GpuRddUtilsSuite extends AnyFunSuite with BeforeAndAfterAll {
       partitioned,
       GpuRddUtilsSuite.passthroughPairs,
       preservesPartitioning = false)
+    assert(dropped.scope.isEmpty)
     assert(dropped.partitioner.isEmpty)
 
     val preserved = GpuRddUtils.mapPartitionsNoClean(
       partitioned,
       GpuRddUtilsSuite.passthroughPairs,
       preservesPartitioning = true)
+    assert(preserved.scope.isEmpty)
     assert(preserved.partitioner.contains(partitioner))
     assert(preserved.collect().sorted.sameElements(Array((1, 10), (2, 20))))
 
