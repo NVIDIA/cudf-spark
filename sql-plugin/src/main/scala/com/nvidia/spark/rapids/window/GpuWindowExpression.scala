@@ -909,11 +909,18 @@ private[window] final class RetryableScalar extends AutoCloseable {
   private var checkpointed: Option[Scalar] = None
   private var hasCheckpoint: Boolean = false
 
+  // Compare by reference identity: Scalar.equals compares values, so Option.contains would treat
+  // two distinct equal-valued Scalar instances as the same handle and skip closing one.
+  private def containsRef(opt: Option[Scalar], target: Scalar): Boolean =
+    opt.exists(_ eq target)
+
   def get: Option[Scalar] = current
 
+  // Expects either a freshly owned Scalar (refCount 1) or the already-owned current/checkpointed
+  // reference without an extra incRefCount().
   def update(next: Option[Scalar]): Unit = {
     current.foreach { prev =>
-      if (!hasCheckpoint || !checkpointed.contains(prev)) {
+      if (!containsRef(next, prev) && (!hasCheckpoint || !containsRef(checkpointed, prev))) {
         prev.close()
       }
     }
@@ -929,7 +936,7 @@ private[window] final class RetryableScalar extends AutoCloseable {
   def restore(): Unit = {
     if (hasCheckpoint) {
       current.foreach { cur =>
-        if (!checkpointed.contains(cur)) {
+        if (!containsRef(checkpointed, cur)) {
           cur.close()
         }
       }
@@ -942,7 +949,7 @@ private[window] final class RetryableScalar extends AutoCloseable {
   def clearCheckpoint(): Unit = {
     if (hasCheckpoint) {
       checkpointed.foreach { ckpt =>
-        if (!current.contains(ckpt)) {
+        if (!containsRef(current, ckpt)) {
           ckpt.close()
         }
       }
