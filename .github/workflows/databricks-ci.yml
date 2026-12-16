@@ -55,10 +55,11 @@ jobs:
         timeout-minutes: 10
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |
-          python3 -I control/.github/workflows/databricks-ci/prior-cleanup.py --runtime "$DB_RUNTIME" --mode "$DB_MODE"
+          python3 -I control/.github/workflows/databricks-ci/source.py --candidate candidate --bootstrap
+          python3 -I candidate/.github/workflows/databricks-ci/prior-cleanup.py --runtime "$DB_RUNTIME" --mode "$DB_MODE"
           /usr/bin/python3 -I -c 'import requests'
-          bash control/.github/workflows/databricks-ci/submodules.sh candidate
-          python3 -I control/.github/workflows/databricks-ci/source.py --candidate candidate
+          bash candidate/.github/workflows/databricks-ci/submodules.sh candidate
+          python3 -I candidate/.github/workflows/databricks-ci/source.py --candidate candidate
       - name: Build and test on Databricks
         id: attempts
         timeout-minutes: 320
@@ -72,7 +73,7 @@ jobs:
           args=()
           if [[ ${EXPECTED_POLICY:2:1} == 1 ]]; then args+=(--reduced); fi
           if [[ -n "${DB_TARGETS_JSON:-}" ]]; then args+=(--targets-json "$DB_TARGETS_JSON"); fi
-          /usr/bin/python3 -I control/.github/workflows/databricks-ci/attempts.py run \
+          /usr/bin/python3 -I candidate/.github/workflows/databricks-ci/attempts.py run \
             --runtime "$DB_RUNTIME" --mode "$DB_MODE" --candidate candidate --merge-sha "$EXPECTED_MERGE" \
             --state-dir "$RUNNER_TEMP/db-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DB_RUNTIME-$DB_MODE" "${args[@]}"
       - name: Clean up the cluster
@@ -86,7 +87,7 @@ jobs:
           aws: ${{ secrets.aws }}
           azure3: ${{ secrets.azure3 }}
         run: |
-          /usr/bin/python3 -I control/.github/workflows/databricks-ci/attempts.py cleanup \
+          /usr/bin/python3 -I candidate/.github/workflows/databricks-ci/attempts.py cleanup \
             --runtime "$DB_RUNTIME" --mode "$DB_MODE" \
             --state-dir "$RUNNER_TEMP/db-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$DB_RUNTIME-$DB_MODE"
       - name: Confirm cluster cleanup

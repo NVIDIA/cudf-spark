@@ -16,6 +16,7 @@
 
 package com.nvidia.spark.rapids
 
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.hive.common.io.DiskRangeList
@@ -67,4 +68,5 @@ case class OrcPartitionReaderContext(
     blockIterator: BufferedIterator[OrcOutputStripe],
     requestedMapping: Option[Array[Int]],
     writerTimezone: String,
-    writerUsedProlepticGregorian: Boolean)
+    writerUsedProlepticGregorian: Boolean,
+    inputFile: RapidsInputFile)

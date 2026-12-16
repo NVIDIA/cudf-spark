@@ -466,6 +466,21 @@ For decimal targets, decimal payloads use Spark's HALF_UP rounding and return SQ
 final target overflow. Other source representations, including integer, string, boolean, and
 floating-point values, are converted by Spark through the CPU bridge.
 
+For timestamp targets, values stored as Variant timestamps stay on the GPU. `parse_json` stores
+timestamps as strings; these are converted on the GPU with the plugin's string to timestamp cast in
+the session time zone, which matches Spark's `try_variant_get` for the formats Spark reads, with
+two exceptions that come from that cast: strings in the earliest second Spark can hold, which
+starts at `-290308-12-21T19:59:05Z`
+([NVIDIA/cudf-spark-jni#5598](https://github.com/NVIDIA/cudf-spark-jni/issues/5598)), and strings
+with a DEL character (0x7F) before the time zone, which Spark returns as null and the GPU reads as
+if the DEL were not there. Strings use the bridge when
+`spark.rapids.sql.castStringToTimestamp.enabled` is false, or when the GPU cast does not support
+the session time zone, such as a fixed offset that is not a whole number of hours (`+05:30`) or a
+zone id that Java does not parse (`+8:00`). Booleans, objects, arrays and UUIDs are null, as in
+Spark. Values stored as TIMESTAMP_NTZ or DATE, which Spark shifts by the session time zone,
+numbers, which Spark reads as seconds, binaries, nanosecond timestamps and TIME values use the
+bridge.
+
 SQL-null parents stay on the GPU for every target, and missing paths and encoded Variant
 nulls do for every target except decimal. For decimal targets, a missing path or encoded
 Variant null uses the bridge, so that malformed object field ids raise Spark's error.
@@ -547,9 +562,16 @@ use classic GPU merge to avoid corrupting those values during discovery and temp
 [the native reader column-collision issue](https://github.com/NVIDIA/cudf-spark/issues/16381).
 
 On Databricks Runtime 17.3, tables with existing deletion vectors fall back to classic
-GPU merge before low shuffle merge builds temporary deletion vectors. The existing
-CPU fallback for MERGE operations configured to write persistent deletion vectors
-is unchanged.
+GPU merge before low shuffle merge builds temporary deletion vectors. MERGE operations
+that write persistent deletion vectors also use classic merge, on the GPU when it can
+write them and on the CPU otherwise (see
+[Delta Lake GPU support on Databricks](download.md#delta-lake-gpu-support-on-databricks)).
+A MERGE writes them when the table has deletion vectors enabled and
+`spark.databricks.delta.merge.deletionVectors.persistent` is `true`, which is the Delta
+Lake default. On tables with deletion vectors enabled, low shuffle merge therefore runs
+only when that setting is `false`. Classic GPU merge leaves unmodified rows in place and
+marks the replaced rows with deletion vectors, while low shuffle merge rewrites every
+touched file.
 
 Tables with row tracking enabled fall back to classic GPU merge, even when
 [`spark.cudf.sql.delta.lowShuffleMerge.enabled`](additional-functionality/advanced_configs.md#sql.delta.lowShuffleMerge.enabled)

@@ -32,6 +32,7 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.catalog.{StagingTableCatalog, SupportsWrite}
+import org.apache.spark.sql.connector.metric.CustomMetric
 import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.command.RunnableCommand
@@ -186,7 +187,9 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
   protected case class DeltaWriteV1Config(
       deltaLog: DeltaLog,
       forceOverwrite: Boolean,
-      options: mutable.HashMap[String, String])
+      options: mutable.HashMap[String, String],
+      // Only the CPU write's metric declarations, so the GPU write does not retain its builder.
+      cpuWriteMetrics: Seq[CustomMetric])
 
   private def extractWriteV1Config(
       meta: RapidsMeta[_, _, _],
@@ -219,7 +222,8 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
           f.get(outerObj).asInstanceOf[mutable.HashMap[String, String]]
         }
         if (forceOverwrite.isDefined && options.isDefined) {
-          Some(DeltaWriteV1Config(deltaLog, forceOverwrite.get, options.get))
+          Some(DeltaWriteV1Config(deltaLog, forceOverwrite.get, options.get,
+            write.supportedCustomMetrics().toSeq))
         } else {
           meta.willNotWorkOnGpu(s"write class has unsupported outer class $outerClass")
           None
@@ -273,7 +277,7 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
       meta: AppendDataExecV1Meta): GpuExec = {
     if (isNativeStagedDeltaTable(cpuExec.table.getClass)) {
       GpuAppendDataExecV1(
-        cpuExec.table, cpuExec.plan, cpuExec.refreshCache, cpuExec.write)
+        cpuExec.table, cpuExec.plan, cpuExec.refreshCache, cpuExec.write, cpuExec.output)
     } else {
       val gpuWrite = cpuExec.write match {
         case write: GpuDeltaV1Write => write
@@ -285,7 +289,8 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
           }
           toGpuWrite(writeConfig, meta.conf)
       }
-      GpuAppendDataExecV1(cpuExec.table, cpuExec.plan, cpuExec.refreshCache, gpuWrite)
+      GpuAppendDataExecV1(
+        cpuExec.table, cpuExec.plan, cpuExec.refreshCache, gpuWrite, cpuExec.output)
     }
   }
 
@@ -327,7 +332,8 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
       case _ => throw new IllegalStateException("Missing Delta write config from tagging pass")
     }
     val gpuWrite = toGpuWrite(writeConfig, meta.conf)
-    GpuOverwriteByExpressionExecV1(cpuExec.table, cpuExec.plan, cpuExec.refreshCache, gpuWrite)
+    GpuOverwriteByExpressionExecV1(
+      cpuExec.table, cpuExec.plan, cpuExec.refreshCache, gpuWrite, cpuExec.output)
   }
 
   protected def toGpuWrite(

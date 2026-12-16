@@ -27,6 +27,15 @@
   [releases.json](../.github/actions/spark-archive-cache/releases.json) (promote
   `3.4.0` to primary) in the same PR and verify `protobuf_test.py` and case-ID
   parity across shards.
+- **Update & validate CI config in the same PR:** GPU CI selectors read
+  [impact-rules.json](../.github/workflows/gpu-ci/impact-rules.json),
+  [paths.json](../.github/workflows/databricks-ci/paths.json), and
+  [gpu-ci-suites.json](../.github/gpu-ci-suites.json) from the PR's verified
+  `merge` commit (not `main`). Include any marker, special-phase, launcher,
+  Databricks/Delta pattern, or shim-assignment updates (plus selector tests via
+  `python3 -m unittest discover -s .github/workflows/databricks-ci`) in the
+  **same PR** so they take effect immediately and can be validated in that PR's
+  GPU CI run.
 - **Shared fixtures & JVM helpers:** Files under `integration_tests/src/test/resources/`
   and `integration_tests/src/main/{scala,java,spark*}/` are shared with Scala
   unit tests (`MortgageSparkSuite` and `integration_tests/src/test/scala/`), so
