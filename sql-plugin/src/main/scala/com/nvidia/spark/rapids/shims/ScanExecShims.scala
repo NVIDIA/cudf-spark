@@ -25,12 +25,14 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 
 object ScanExecShims {
-  def tagGpuFileSourceScanExecSupport(meta: SparkPlanMeta[FileSourceScanExec]): Unit = {
+  def tagGpuFileSourceScanExecSupport(
+      meta: SparkPlanMeta[FileSourceScanExec],
+      supportsHiddenMetadata: Boolean = false): Unit = {
     if (meta.wrapped.expressions.exists {
       case FileSourceMetadataAttribute(_) => true
       case _ => false
     }) {
-      if (!DeltaProvider().isDVScan(meta)) {
+      if (!supportsHiddenMetadata && !DeltaProvider().isDVScan(meta)) {
         meta.willNotWorkOnGpu("hidden metadata columns are not supported on GPU")
       }
     }

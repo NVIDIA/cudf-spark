@@ -31,6 +31,7 @@ import org.apache.spark.rdd.{InputFileBlockHolder, RDD}
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.expressions.{And, Ascending, Attribute, AttributeReference, BoundReference, DynamicPruningExpression, Expression, Literal, PlanExpression, Predicate, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.FileSourceMetadataAttribute
 import org.apache.spark.sql.catalyst.json.rapids.GpuReadJsonFileFormat
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, UnknownPartitioning}
@@ -87,21 +88,26 @@ case class GpuFileSourceScanExec(
 
   import GpuMetric._
 
-  override val output: Seq[Attribute] = requiredPartitionSchema.map { requiredPartSchema =>
-    // output attrs = data attrs ++ partition attrs
-    val (dataOutAttrs, partOutAttrs) = originalOutput.splitAt(requiredSchema.length)
-    val prunedPartOutAttrs = requiredPartSchema.map { f =>
-      partOutAttrs(relation.partitionSchema.indexOf(f))
-    }
-    dataOutAttrs ++ prunedPartOutAttrs
-  }.getOrElse(originalOutput)
-
-  val readPartitionSchema = requiredPartitionSchema.getOrElse(relation.partitionSchema)
-
   @transient private val gpuFormat = relation.fileFormat match {
     case g: GpuReadFileFormatWithMetrics => g
     case f => throw new IllegalStateException(s"${f.getClass} is not a GPU format with metrics")
   }
+
+  override val output: Seq[Attribute] = requiredPartitionSchema.map { requiredPartSchema =>
+    // Output order is data, partition columns, then any file-constant metadata.
+    val (dataOutAttrs, partOutAttrs) = originalOutput.splitAt(requiredSchema.length)
+    val prunedPartOutAttrs = requiredPartSchema.map { f =>
+      partOutAttrs(relation.partitionSchema.indexOf(f))
+    }
+    val fileMetadata = if (gpuFormat.readsFileConstantMetadata) {
+      partOutAttrs.drop(relation.partitionSchema.length)
+    } else {
+      Nil
+    }
+    dataOutAttrs ++ prunedPartOutAttrs ++ fileMetadata
+  }.getOrElse(originalOutput)
+
+  val readPartitionSchema = requiredPartitionSchema.getOrElse(relation.partitionSchema)
 
   private val isPerFileReadEnabled = gpuFormat.isPerFileReadEnabled(rapidsConf)
 
@@ -272,7 +278,16 @@ case class GpuFileSourceScanExec(
   private lazy val pushedDownFilters = {
     val supportNestedPredicatePushdown =
       DataSourceUtils.supportNestedPredicatePushdown(relation)
-    dataFilters.flatMap(DataSourceStrategy.translateFilter(_, supportNestedPredicatePushdown))
+    // The Parquet predicate uses names rather than attribute identities. A metadata field's
+    // name can also belong to a table column.
+    val parquetFilters = if (gpuFormat.readsFileConstantMetadata) {
+      dataFilters.filterNot(_.references.exists { attr =>
+        FileSourceMetadataAttribute.isValid(attr.metadata)
+      })
+    } else {
+      dataFilters
+    }
+    parquetFilters.flatMap(DataSourceStrategy.translateFilter(_, supportNestedPredicatePushdown))
   }
 
   override lazy val metadata: Map[String, String] = {

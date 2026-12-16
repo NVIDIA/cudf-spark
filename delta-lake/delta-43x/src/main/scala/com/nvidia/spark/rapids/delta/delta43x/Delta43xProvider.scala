@@ -44,6 +44,7 @@ import org.apache.spark.sql.delta.commands.{DeleteCommand, DeltaInsertReplaceOnO
 import org.apache.spark.sql.delta.coordinatedcommits.CatalogOwnedTableUtils
 import org.apache.spark.sql.delta.rapids.delta43x.InsertReplaceOnOrUsingCommandMeta
 import org.apache.spark.sql.delta.serverSidePlanning.ServerSidePlannedTable
+import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.command.RunnableCommand
 import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.execution.datasources.v2.{AppendDataExecV1, AtomicCreateTableAsSelectExec,
@@ -338,6 +339,10 @@ object Delta43xProvider extends DeltaProviderBase with Logging {
         isCDCRead = fmt.isCDCRead)
     }
   }
+
+  override def getRowTrackingReadFileFormat(
+      meta: SparkPlanMeta[FileSourceScanExec]): Option[FileFormat] =
+    GpuDelta43xRowTrackingRead.forScan(meta)
 
   override def convertToGpu(
       cpuExec: AppendDataExecV1,

@@ -71,6 +71,9 @@ trait GpuReadFileFormatWithMetrics extends FileFormat {
   /** Whether the reader uses the pushed filters; a reader that ignores them says so. */
   def usesPushedFilters: Boolean = true
 
+  /** Whether the reader appends file-constant metadata after its partition columns. */
+  def readsFileConstantMetadata: Boolean = false
+
   def createMultiFileReaderFactory(
       broadcastedConf: Broadcast[SerializableConfiguration],
       pushedFilters: Array[Filter],
