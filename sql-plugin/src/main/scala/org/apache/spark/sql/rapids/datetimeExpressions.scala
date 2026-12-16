@@ -730,6 +730,48 @@ object GpuToTimestamp {
     }
   }
 
+  private def parseTimestampWithCudf(
+      input: ColumnVector,
+      strfFormat: String,
+      dtype: DType,
+      failOnError: Boolean): ColumnVector = {
+    withResource(isTimestamp(input, strfFormat)) { isTs =>
+      if (failOnError && !BoolUtils.isAllValidTrue(isTs)) {
+        throw new IllegalArgumentException(
+          "Exception occurred when parsing timestamp in ANSI mode")
+      }
+      withResource(Scalar.fromNull(dtype)) { nullValue =>
+        withResource(input.asTimestamp(dtype, strfFormat)) { tsVec =>
+          isTs.ifElse(tsVec, nullValue)
+        }
+      }
+    }
+  }
+
+  private def parseTimestampWithCudfDefaultAmPmHour(
+      input: ColumnVector,
+      strfFormat: String,
+      dtype: DType,
+      failOnError: Boolean): ColumnVector = {
+    if (strfFormat.contains("%p") &&
+        !strfFormat.contains("%I") &&
+        !strfFormat.contains("%H")) {
+      // Spark defaults the hour to 12 for PM and 0 for AM when the pattern has no hour.
+      // New cuDF applies %p only to %I, while older cuDF applies %p as it is parsed.
+      // Prepend a synthetic 12-hour field so both behaviors preserve Spark's default.
+      withResource(Scalar.fromString("12 ")) { defaultHour =>
+        withResource(ColumnVector.fromScalar(defaultHour, input.getRowCount.toInt)) { hours =>
+          withResource(ColumnVector.stringConcatenate(Array(hours, input))) { adjustedInput =>
+            parseTimestampWithCudf(
+              adjustedInput, s"%I $strfFormat", dtype, failOnError)
+          }
+        }
+      }
+    } else {
+      parseTimestampWithCudf(input, strfFormat, dtype, failOnError)
+    }
+  }
+
   def parseStringAsTimestamp(
       lhs: GpuColumnVector,
       sparkFormat: String,
@@ -771,17 +813,8 @@ object GpuToTimestamp {
       parsed
     } else {
       // Fallback for incompatibleDateFormats: keep the legacy regex+cuDF chain.
-      withResource(isTimestamp(lhs.getBase, strfFormat)) { isTs =>
-        if(failOnError && !BoolUtils.isAllValidTrue(isTs)) {
-          throw new IllegalArgumentException(
-            "Exception occurred when parsing timestamp in ANSI mode")
-        }
-        withResource(Scalar.fromNull(dtype)) { nullValue =>
-          withResource(lhs.getBase.asTimestamp(dtype, strfFormat)) { tsVec =>
-            isTs.ifElse(tsVec, nullValue)
-          }
-        }
-      }
+      parseTimestampWithCudfDefaultAmPmHour(
+        lhs.getBase, strfFormat, dtype, failOnError)
     }
 
     // in addition to date/timestamp strings, we also need to check for special dates and null
