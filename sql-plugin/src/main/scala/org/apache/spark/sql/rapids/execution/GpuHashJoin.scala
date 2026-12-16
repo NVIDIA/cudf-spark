@@ -570,6 +570,8 @@ object JoinImpl {
 }
 
 object GpuHashJoin {
+  private[execution] final val INNER_HASH_WITH_POST_STRATEGY = "INNER_HASH_WITH_POST strategy"
+
   /**
    * Captures the normalized join condition and child plans after extracting any non-AST
    * expressions that can be safely computed on one side of the join.
@@ -1501,7 +1503,7 @@ class HashJoinIterator(
     val leftRowCount = leftKeys.getRowCount
     val rightRowCount = rightKeys.getRowCount
     val result = convertInnerJoinMapsToTargetType(innerMaps, leftRowCount, rightRowCount,
-      joinType, "INNER_HASH_WITH_POST strategy")
+      joinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
@@ -1616,7 +1618,7 @@ class ConditionalHashJoinIterator(
     }
 
     val result = convertInnerJoinMapsToTargetType(filteredMaps, leftRowCount, rightRowCount,
-      joinType, "INNER_HASH_WITH_POST strategy")
+      joinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
@@ -1836,7 +1838,7 @@ class HashJoinStreamSideIterator(
     val rightRowCount = rightKeys.getRowCount
 
     val result = convertInnerJoinMapsToTargetType(innerMaps, leftRowCount, rightRowCount,
-      subJoinType, "INNER_HASH_WITH_POST strategy")
+      subJoinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
@@ -1899,7 +1901,7 @@ class HashJoinStreamSideIterator(
     val rightRowCount = rightTable.getRowCount
 
     val result = convertInnerJoinMapsToTargetType(filteredMaps, leftRowCount, rightRowCount,
-      subJoinType, "INNER_HASH_WITH_POST strategy")
+      subJoinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
