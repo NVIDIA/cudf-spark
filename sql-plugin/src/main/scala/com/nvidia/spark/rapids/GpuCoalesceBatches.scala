@@ -957,7 +957,8 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
     NUM_INPUT_ROWS -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_INPUT_ROWS),
     NUM_INPUT_BATCHES -> createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_INPUT_BATCHES),
     CONCAT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_CONCAT_TIME),
-    "readyBatchesYielded" -> createMetric(DEBUG_LEVEL, "ready batches yielded before lookahead")
+    NUM_BATCHES_YIELDED_EARLY ->
+      createMetric(DEBUG_LEVEL, DESCRIPTION_NUM_BATCHES_YIELDED_EARLY)
   )
 
   override protected def doExecute(): RDD[InternalRow] = {
@@ -992,7 +993,7 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
     val concatTime = gpuLongMetric(CONCAT_TIME)
     val opTime = gpuLongMetric(OP_TIME_LEGACY)
     val yieldReady = RapidsConf.COALESCE_BATCHES_YIELD_BEFORE_LOOKAHEAD.get(conf)
-    val readyBatches = gpuLongMetric("readyBatchesYielded")
+    val readyBatches = gpuLongMetric(NUM_BATCHES_YIELDED_EARLY)
 
     // cache in local vars to avoid serializing the plan
     val outputSchema = schema

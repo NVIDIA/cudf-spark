@@ -178,7 +178,7 @@ class GpuCoalesceBatchesSuite extends SparkQueryCompareTestSuite {
           assertResult(numRows)(coalesce.metrics(GpuMetric.NUM_OUTPUT_ROWS).value)
           assertResult(inputBatches)(coalesce.metrics(GpuMetric.NUM_OUTPUT_BATCHES).value)
           assertResult(if (enabled) inputBatches else 0L)(
-            coalesce.metrics("readyBatchesYielded").value)
+            coalesce.metrics(GpuMetric.NUM_BATCHES_YIELDED_EARLY).value)
         }, conf)
       }
     }
