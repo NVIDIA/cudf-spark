@@ -157,7 +157,8 @@ abstract class DatabricksDeltaProvider173183Base extends DatabricksDeltaProvider
     val isLowShuffleMergeDiscoveryScan =
       GpuDeltaParquetFileFormat.isLowShuffleMergeDiscoveryScan(relation.options)
     val isLowShuffleMergeRewriteScan =
-      GpuDeltaParquetFileFormat.isLowShuffleMergeRewriteScan(relation.options)
+      GpuDeltaParquetFileFormat.isLowShuffleMergeRewriteScan(relation.options) ||
+        GpuDeltaParquetFileFormat.isLowShuffleMergeRetentionScan(relation.options)
     val useNativeReader = if (!isLowShuffleMergeDiscoveryScan && !isLowShuffleMergeRewriteScan) {
       isPushDVPredicateDownEnabled(rapidsConf)
     } else {

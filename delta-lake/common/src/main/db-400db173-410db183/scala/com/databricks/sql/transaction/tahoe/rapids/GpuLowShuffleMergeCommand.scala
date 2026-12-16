@@ -163,6 +163,8 @@ case class GpuLowShuffleMergeCommand(
     "numSourceRows" -> createMetric(sc, "number of source rows"),
     "numSourceRowsInSecondScan" ->
       createMetric(sc, "number of source rows (during repeated scan)"),
+    "numTargetRowsInRetentionScan" ->
+      createMetric(sc, "number of target rows retained in changed-row scan"),
     "numTargetRowsCopied" -> createMetric(sc, "number of target rows rewritten unmodified"),
     "numTargetRowsInserted" -> createMetric(sc, "number of inserted rows"),
     "numTargetRowsUpdated" -> createMetric(sc, "number of updated rows"),
@@ -335,7 +337,7 @@ case class GpuLowShuffleMergeCommand(
     val deltaActions = mergeExecutor.execute()
     // Metrics should be recorded before commit (where they are written to delta logs).
     metrics("executionTimeMs").set((System.nanoTime() - startTime) / 1000 / 1000)
-    deltaTxn.registerSQLMetrics(spark, metrics)
+    deltaTxn.registerSQLMetrics(spark, metrics - "numTargetRowsInRetentionScan")
 
     // This is a best-effort sanity check.
     if (metrics("numSourceRowsInSecondScan").value >= 0 &&
@@ -632,18 +634,15 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
       files: Seq[AddFile],
       retainMarkedRows: Boolean = false): DataFrame = {
     val targetDF = buildTargetDFWithFiles(files)
-    val rewriteOptions = if (retainMarkedRows) {
-      Map(
-        GpuDeltaParquetFileFormat.LOW_SHUFFLE_MERGE_REWRITE_SCAN_OPTION -> "true",
-        GpuDeltaParquetFileFormat.LOW_SHUFFLE_MERGE_RETENTION_SCAN_OPTION -> "true")
+    val scanOption = if (retainMarkedRows) {
+      GpuDeltaParquetFileFormat.LOW_SHUFFLE_MERGE_RETENTION_SCAN_OPTION -> "true"
     } else {
-      Map(GpuDeltaParquetFileFormat.LOW_SHUFFLE_MERGE_REWRITE_SCAN_OPTION -> "true")
+      GpuDeltaParquetFileFormat.LOW_SHUFFLE_MERGE_REWRITE_SCAN_OPTION -> "true"
     }
     val markedPlan = targetDF.queryExecution.analyzed.transform {
       case r: LogicalRelation if r.relation.isInstanceOf[HadoopFsRelation] =>
         val relation = r.relation.asInstanceOf[HadoopFsRelation]
-        r.copy(relation = relation.copy(
-          options = relation.options ++ rewriteOptions)(context.spark))
+        r.copy(relation = relation.copy(options = relation.options + scanOption)(context.spark))
     }
     Dataset.ofRows(context.spark, markedPlan)
   }
@@ -687,6 +686,8 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
   // UDFs to update metrics
   private val incrSourceRowCountExpr: Expression = context.cmd
     .metricUpdateExpr("numSourceRowsInSecondScan", deterministic = false)
+  private val incrRetentionTargetRowCountExpr: Expression = context.cmd
+    .metricUpdateExpr("numTargetRowsInRetentionScan", deterministic = false)
   private val incrUpdatedCountExpr: Expression = context.cmd
     .metricUpdateExpr("numTargetRowsUpdated", deterministic = false)
   private val incrUpdatedMatchedCountExpr: Expression = context.cmd
@@ -1230,7 +1231,9 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     var sourceDF = sourcePlanDF
       .filter(DFUDFShims.exprToColumn(incrSourceRowCountExpr))
       .withColumn(sourceRowPresentCol, lit(true))
-    var targetDF = targetPlanDF.withColumn(targetRowPresentCol, lit(true))
+    var targetDF = targetPlanDF
+      .filter(DFUDFShims.exprToColumn(incrRetentionTargetRowCountExpr))
+      .withColumn(targetRowPresentCol, lit(true))
     if (isDeleteWithDuplicateMatches) {
       targetDF = targetDF.withColumn(targetRowIdCol, monotonically_increasing_id())
       if (context.cmd.notMatchedClauses.nonEmpty) {
@@ -1527,7 +1530,9 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     var sourceDF = sourcePlanDF
       .filter(DFUDFShims.exprToColumn(incrSourceRowCountExpr))
       .withColumn(sourceRowPresentCol, lit(true))
-    var targetDF = targetPlanDF.withColumn(targetRowPresentCol, lit(true))
+    var targetDF = targetPlanDF
+      .filter(DFUDFShims.exprToColumn(incrRetentionTargetRowCountExpr))
+      .withColumn(targetRowPresentCol, lit(true))
     if (hasNonEffectiveDuplicateMatches) {
       targetDF = targetDF.withColumn(targetRowIdCol, monotonically_increasing_id())
       sourceDF = sourceDF.withColumn(sourceRowIdCol, monotonically_increasing_id())

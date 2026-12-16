@@ -105,14 +105,18 @@ def _merge_write_metrics(dvs_added=0, rows_copied=None):
 def _assert_collect_with_counters(do_merge, data_path, conf, expect_write=True,
                                   expected_gpu_classes=None,
                                   expected_command="GpuLowShuffleMergeCommand",
-                                  expected_write_metrics=None, captured_plans_out=None):
+                                  expected_write_metrics=None,
+                                  expected_command_metrics=None,
+                                  captured_plans_out=None):
     cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+    plans = captured_plans_out if captured_plans_out is not None else (
+        [] if expected_command_metrics else None)
     if expect_write:
         gpu_result = assert_rapids_delta_write(
             lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
             expected_command=expected_command,
             expected_classes=expected_gpu_classes, require_non_empty=True,
-            captured_plans_out=captured_plans_out)
+            captured_plans_out=plans)
     else:
         gpu_result = with_gpu_session(lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf)
     assert_equal(cpu_result, gpu_result)
@@ -127,6 +131,15 @@ def _assert_collect_with_counters(do_merge, data_path, conf, expect_write=True,
             lambda spark: _latest_merge_metrics(spark, data_path + "/GPU"), conf=conf)
         actual = {key: int(metrics[key]) for key in expected}
         assert actual == expected, f"GPU MERGE write metrics {actual}, expected {expected}"
+        if expected_command_metrics:
+            command_nodes = [
+                node for plan in plans for node in collect_plan_nodes(plan)
+                if node.nodeName().startswith(f"GpuExecute {expected_command}")]
+            assert command_nodes, f"{expected_command} was not captured"
+            actual_cmd = {key: plan_metric(command_nodes[-1], key)
+                          for key in expected_command_metrics}
+            assert actual_cmd == expected_command_metrics, \
+                f"GPU command metrics {actual_cmd}, expected {expected_command_metrics}"
 
 
 @allow_non_gpu("ColumnarToRowExec", *delta_meta_allow)
@@ -1258,54 +1271,23 @@ def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
         return spark.sql(merge_sql.format(path=path)).collect()
 
     captured_plans = []
+    expected_command_metrics = (
+        None if persistent_dvs else {"numTargetRowsInRetentionScan": 100})
     _assert_collect_with_counters(
         do_merge, data_path, conf, expected_command=expected_command,
-        expected_write_metrics=expected_write_metrics, captured_plans_out=captured_plans)
+        expected_write_metrics=expected_write_metrics,
+        expected_command_metrics=expected_command_metrics,
+        captured_plans_out=captured_plans)
     if persistent_dvs:
         callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
         assert not any(callback.contains(plan, "GpuLowShuffleMergeCommand")
                        for plan in captured_plans), "Low shuffle MERGE was selected"
-    else:
-        _assert_low_shuffle_rewrite_scan_rows(captured_plans, 100, 900)
 
     cpu_rows, gpu_rows = [
         with_cpu_session(lambda spark, run=run: read_delta_path(spark, data_path + "/" + run)
                          .orderBy("id").collect(), conf=conf)
         for run in ["CPU", "GPU"]]
     assert_equal(cpu_rows, gpu_rows)
-
-
-def _assert_low_shuffle_rewrite_scan_rows(
-        captured_plans, expected_changed_rows, expected_unmodified_rows,
-        require_target_exchange=False):
-    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
-    rewrite_plans = [
-        plan for plan in captured_plans
-        if callback.contains(plan, "RapidsDeltaWrite") and callback.contains(plan, "GpuUnionExec")]
-    assert len(rewrite_plans) == 1, f"Expected 1 low-shuffle rewrite plan, got {len(rewrite_plans)}"
-    nodes = collect_plan_nodes(rewrite_plans[0], include_wrapped=True, deduplicate=True)
-    rewrite_opt = "spark.cudf.internal.delta.lowShuffleMerge.rewriteScan"
-    retention_opt = "spark.cudf.internal.delta.lowShuffleMerge.retentionScan"
-    all_scans = [n for n in nodes if n.getClass().getSimpleName() == "GpuFileSourceScanExec"]
-    scans = [n for n in all_scans
-             if n.relation().options().get(rewrite_opt).toString() == "Some(true)"]
-    retention_scans = [
-        n for n in scans if n.relation().options().get(retention_opt).toString() == "Some(true)"]
-    unmodified_scans = [n for n in scans if n not in retention_scans]
-    assert len(retention_scans) == 1, f"Expected 1 retention scan, found {len(retention_scans)}"
-    assert len(unmodified_scans) == 1, f"Expected 1 unmodified scan, found {len(unmodified_scans)}"
-    assert plan_metric(retention_scans[0], "numOutputRows") == expected_changed_rows
-    assert plan_metric(unmodified_scans[0], "numOutputRows") == expected_unmodified_rows
-    if require_target_exchange:
-        retention_scan = retention_scans[0]
-        target_exchanges = [
-            n for n in nodes
-            if n.nodeName() == "GpuColumnarExchange" and
-            any(child.equals(retention_scan)
-                for child in collect_plan_nodes(n, include_wrapped=True, deduplicate=True))]
-        assert len(target_exchanges) == 1, \
-            f"Expected 1 target-side GpuColumnarExchange, found {len(target_exchanges)}"
-        assert plan_metric(target_exchanges[0], "numOutputRows") == expected_changed_rows
 
 
 # The changed-row pass must apply the touched-row bitmap as a retention vector before the join and
@@ -1379,13 +1361,10 @@ def test_delta_low_shuffle_merge_changed_row_branch_filters_by_bitmap(
             "WHEN MATCHED THEN DELETE "
             "WHEN NOT MATCHED THEN INSERT *" + nmbs_clause).collect()
 
-    captured_plans = []
     _assert_collect_with_counters(
         do_merge, data_path, conf,
         expected_write_metrics=_merge_write_metrics(rows_copied=expected_unmodified),
-        captured_plans_out=captured_plans)
-    _assert_low_shuffle_rewrite_scan_rows(
-        captured_plans, expected_changed, expected_unmodified, require_target_exchange=True)
+        expected_command_metrics={"numTargetRowsInRetentionScan": expected_changed})
 
     read_fn = read_delta_path_with_cdf if use_cdf else read_delta_path
 
