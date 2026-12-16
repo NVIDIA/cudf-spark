@@ -31,11 +31,17 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
  */
 public interface ColumnarInputFile<F> {
 
-  String path();
+  default String path() {
+    return rawInputFile().path();
+  }
 
-  long getLength() throws IOException;
+  default long getLength() throws IOException {
+    return rawInputFile().getLength();
+  }
 
-  OptionalLong getLastModificationTime() throws IOException;
+  default OptionalLong getLastModificationTime() throws IOException {
+    return rawInputFile().getLastModificationTime();
+  }
 
   /** Underlying storage input file (used by {@code FileCache} for path/stat metadata). */
   RapidsInputFile rawInputFile();

@@ -327,4 +327,19 @@ class CachedColumnarInputFileSuite extends AnyFunSuite {
     }
     assert(raw.vectoredCalls.last == Seq((20L, 10L, 0L), (25L, 10L, 10L)))
   }
+
+  test("wrap rejects an already-cached ColumnarInputFile") {
+    val cache = new InMemoryFileCache
+    val metrics = newMetrics()
+    val raw = new RecordingInputFile("memory:///double.parquet", Array.fill[Byte](16)(1))
+    val cached = CachedColumnarInputFile.wrap(
+      new StringFooterColumnarFile(raw, Array.emptyByteArray, metrics), cache, metrics)
+
+    assert(cached.path() == raw.path())
+    assert(cached.getLength == raw.getLength)
+    assert(cached.getLastModificationTime == raw.getLastModificationTime)
+    intercept[IllegalArgumentException](CachedColumnarInputFile.wrap(cached, metrics))
+    intercept[IllegalArgumentException](CachedColumnarInputFile.wrap(cached, cache, metrics))
+    intercept[IllegalArgumentException](new CachedColumnarInputFile(cached, cache, metrics))
+  }
 }

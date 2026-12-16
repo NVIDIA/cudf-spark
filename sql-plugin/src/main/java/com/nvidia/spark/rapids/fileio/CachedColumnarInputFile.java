@@ -23,7 +23,6 @@ import java.nio.channels.SeekableByteChannel;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.OptionalLong;
 
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
@@ -66,7 +65,12 @@ public final class CachedColumnarInputFile<F> implements ColumnarInputFile<F> {
       ColumnarInputFile<F> delegate,
       FileCache cache,
       Map<String, GpuMetric> metrics) {
-    this.delegate = Objects.requireNonNull(delegate, "delegate can't be null");
+    Objects.requireNonNull(delegate, "delegate can't be null");
+    if (delegate instanceof CachedColumnarInputFile<?>) {
+      throw new IllegalArgumentException(
+          "inputFile is already wrapped in CachedColumnarInputFile");
+    }
+    this.delegate = delegate;
     this.cache = Objects.requireNonNull(cache, "cache can't be null");
     Objects.requireNonNull(metrics, "metrics can't be null");
     this.footerHits = BaseColumnarInputFile.metricOrNoop(
@@ -94,9 +98,6 @@ public final class CachedColumnarInputFile<F> implements ColumnarInputFile<F> {
   public static <F> CachedColumnarInputFile<F> wrap(
       ColumnarInputFile<F> inputFile,
       Map<String, GpuMetric> metrics) {
-    if (inputFile instanceof CachedColumnarInputFile<?>) {
-      return (CachedColumnarInputFile<F>) inputFile;
-    }
     return new CachedColumnarInputFile<>(inputFile, metrics);
   }
 
@@ -104,25 +105,7 @@ public final class CachedColumnarInputFile<F> implements ColumnarInputFile<F> {
       ColumnarInputFile<F> inputFile,
       FileCache cache,
       Map<String, GpuMetric> metrics) {
-    if (inputFile instanceof CachedColumnarInputFile<?>) {
-      return (CachedColumnarInputFile<F>) inputFile;
-    }
     return new CachedColumnarInputFile<>(inputFile, cache, metrics);
-  }
-
-  @Override
-  public String path() {
-    return delegate.path();
-  }
-
-  @Override
-  public long getLength() throws IOException {
-    return delegate.getLength();
-  }
-
-  @Override
-  public OptionalLong getLastModificationTime() throws IOException {
-    return delegate.getLastModificationTime();
   }
 
   @Override

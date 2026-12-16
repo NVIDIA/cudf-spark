@@ -21,7 +21,6 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
-import java.util.OptionalLong;
 
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
@@ -49,21 +48,6 @@ public abstract class BaseColumnarInputFile<F> implements ColumnarInputFile<F> {
     this.inputFile = Objects.requireNonNull(inputFile, "inputFile can't be null");
     Objects.requireNonNull(metrics, "metrics can't be null");
     this.readFsTime = metricOrNoop(metrics, GpuMetric$.MODULE$.READ_FS_TIME());
-  }
-
-  @Override
-  public String path() {
-    return inputFile.path();
-  }
-
-  @Override
-  public long getLength() throws IOException {
-    return inputFile.getLength();
-  }
-
-  @Override
-  public OptionalLong getLastModificationTime() throws IOException {
-    return inputFile.getLastModificationTime();
   }
 
   @Override
