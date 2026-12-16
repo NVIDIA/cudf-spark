@@ -46,4 +46,23 @@ class GpuBroadcastCleanerListenerSuite extends AnyFunSuite {
       GpuBroadcastCleanerListener.shutdown()
     }
   }
+
+  test("a later start stops the listener that an earlier start attached from forwarding") {
+    val cleaner = mock[ContextCleaner]
+    val sc = mock[SparkContext]
+    when(sc.cleaner).thenReturn(Some(cleaner))
+    val earlier = new ArrayBuffer[Long]()
+    GpuBroadcastCleanerListener.init(sc, earlier += _)
+    try {
+      GpuBroadcastCleanerListener.attach()
+      val attached = ArgumentCaptor.forClass(classOf[CleanerListener])
+      verify(cleaner).attachListener(attached.capture())
+      GpuBroadcastCleanerListener.register(7L)
+      GpuBroadcastCleanerListener.init(mock[SparkContext], _ => ())
+      attached.getValue.broadcastCleaned(7L)
+      assert(earlier.isEmpty, "the earlier start's listener forwarded a broadcast")
+    } finally {
+      GpuBroadcastCleanerListener.shutdown()
+    }
+  }
 }

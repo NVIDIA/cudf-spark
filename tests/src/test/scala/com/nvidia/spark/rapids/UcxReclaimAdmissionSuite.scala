@@ -17,15 +17,18 @@
 package com.nvidia.spark.rapids
 
 import com.nvidia.spark.rapids.QueryEndReclaimPolicy.Part
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatestplus.mockito.MockitoSugar.mock
 
-import org.apache.spark.SparkConf
-import org.apache.spark.sql.rapids.GpuShuffleEnv
+import org.apache.spark.{SparkConf, SparkContext}
+import org.apache.spark.sql.rapids.{DriverGcTrigger, GpuBroadcastCleanerListener, GpuShuffleEnv}
 
 /**
  * The check that both plugins run before they start the UCX shuffle reclaim. Each test changes
  * one input of a setup the check admits. The check is a pure function of its inputs, so the
- * suite needs no SparkContext, shuffle manager or GPU.
+ * suite needs no SparkContext, shuffle manager or GPU, and the tests of the driver's start give
+ * it mock contexts.
  */
 class UcxReclaimAdmissionSuite extends AnyFunSuite {
   // Inputs use legacy names to cover alias resolution; reasons name the canonical keys.
@@ -130,5 +133,38 @@ class UcxReclaimAdmissionSuite extends AnyFunSuite {
     // no GPU is set up in this mode, so the endpoint's poll thread could not start
     val explainOnly = base.clone.set("spark.rapids.sql.mode", "explainOnly")
     assertRefusalNames(refusal(explainOnly, isDataBricks = false), RapidsConf.SQL_MODE.key)
+  }
+
+  /** Stops what the driver plugin's shutdown stops of the reclaim, each whatever the others do. */
+  private def stopDriverReclaim(): Unit =
+    Seq[AutoCloseable](() => DriverGcTrigger.shutdown(),
+      () => GpuBroadcastCleanerListener.shutdown(),
+      () => ShuffleCleanupManager.shutdown()).safeClose()
+
+  test("a driver GC delay that the key rejects fails the driver's start before it starts " +
+      "anything") {
+    val badDelay = base.clone.set(gateKey, "broadcast").set(gateKey + ".driverGcDelay", "-1")
+    try {
+      intercept[IllegalArgumentException] {
+        UcxShuffleReclaimDriver.start(mock[SparkContext], new RapidsConf(badDelay), badDelay)
+      }
+      assert(ShuffleCleanupManager.get == null, "the failed start left a cleanup manager running")
+    } finally {
+      stopDriverReclaim()
+    }
+  }
+
+  test("a driver start shuts down the reclaim that another context started, with the policy " +
+      "empty too, since Spark never shuts down a context whose plugin init failed") {
+    val broadcastOn = base.clone.set(gateKey, "broadcast")
+    val off = base.clone.remove(gateKey)
+    try {
+      UcxShuffleReclaimDriver.start(mock[SparkContext], new RapidsConf(broadcastOn), broadcastOn)
+      assert(ShuffleCleanupManager.get != null, "the broadcast part started no cleanup manager")
+      UcxShuffleReclaimDriver.start(mock[SparkContext], new RapidsConf(off), off)
+      assert(ShuffleCleanupManager.get == null, "the other context's cleanup manager still runs")
+    } finally {
+      stopDriverReclaim()
+    }
   }
 }

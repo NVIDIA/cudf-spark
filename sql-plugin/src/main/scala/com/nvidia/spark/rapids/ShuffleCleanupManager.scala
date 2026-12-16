@@ -502,10 +502,7 @@ object ShuffleCleanupManager {
   private var instanceContext: SparkContext = _
 
   def init(sc: SparkContext): Unit = synchronized {
-    if (instance != null && (instanceContext ne sc)) {
-      instance.shutdown()
-      instance = null
-    }
+    shutdownIfOtherContext(sc)
     if (instance == null) {
       instance = new ShuffleCleanupManager(sc)
       instanceContext = sc
@@ -513,6 +510,15 @@ object ShuffleCleanupManager {
   }
 
   def get: ShuffleCleanupManager = instance
+
+  /** Shuts down a manager that a context other than `sc` built. */
+  def shutdownIfOtherContext(sc: SparkContext): Unit = synchronized {
+    if (instance != null && (instanceContext ne sc)) {
+      instance.shutdown()
+      instance = null
+      instanceContext = null
+    }
+  }
 
   def shutdown(): Unit = synchronized {
     if (instance != null) {

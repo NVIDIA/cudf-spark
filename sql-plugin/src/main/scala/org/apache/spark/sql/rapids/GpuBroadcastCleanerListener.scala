@@ -62,8 +62,12 @@ object GpuBroadcastCleanerListener {
     val broadcastIds: JSet[Long] = ConcurrentHashMap.newKeySet[Long]()
   }
 
-  /** Starts recording GPU broadcasts, when the driver plugin admits the broadcast part. */
-  def init(sc: SparkContext, forward: Long => Unit): Unit = {
+  /**
+   * Starts recording GPU broadcasts, when the driver plugin admits the broadcast part. Recording
+   * that an earlier start left stops, as `shutdown` stops it.
+   */
+  def init(sc: SparkContext, forward: Long => Unit): Unit = synchronized {
+    shutdown()
     state = new State(sc, forward)
   }
 
@@ -72,7 +76,7 @@ object GpuBroadcastCleanerListener {
    * plugin's init and before its registerMetrics, which calls this. A context without a cleaner
    * cleans nothing, so the recording stops.
    */
-  def attach(): Unit = {
+  def attach(): Unit = synchronized {
     val s = state
     if (s != null) {
       s.sc.cleaner match {
@@ -96,7 +100,7 @@ object GpuBroadcastCleanerListener {
    * Stops the recording, when the driver plugin shuts down. ContextCleaner cannot detach its
    * listener, so the set empties and the listener forwards nothing more.
    */
-  def shutdown(): Unit = {
+  def shutdown(): Unit = synchronized {
     val s = state
     state = null
     if (s != null) {

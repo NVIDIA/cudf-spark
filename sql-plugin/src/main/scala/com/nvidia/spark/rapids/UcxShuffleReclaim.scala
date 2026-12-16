@@ -96,7 +96,9 @@ private[rapids] object UcxShuffleReclaimDriver extends Logging {
    * GPU broadcasts, whose cleaner listener the driver plugin attaches in registerMetrics, and
    * forcing the driver GC that lets the cleaner find them. When it admits the shuffle part,
    * starts the GPU shuffle registry and the UCX listener on the shared listener queue, as
-   * MULTITHREADED's listener is. Logs each part's refusal when the policy names it.
+   * MULTITHREADED's listener is. Logs each part's refusal when the policy names it. First it
+   * shuts down what another context started, since Spark never shuts down the plugins of a
+   * context whose plugin init failed.
    *
    * @return the listener it registered, which the driver plugin shuts down
    */
@@ -104,19 +106,30 @@ private[rapids] object UcxShuffleReclaimDriver extends Logging {
       sc: SparkContext,
       conf: RapidsConf,
       sparkConf: SparkConf): Option[UcxSqlEndListener] = {
+    DriverGcTrigger.shutdown()
+    GpuBroadcastCleanerListener.shutdown()
+    ShuffleCleanupManager.shutdownIfOtherContext(sc)
     val policy = conf.queryEndReclaimPolicy
     val isDataBricks = VersionUtils.isDataBricks
+    val broadcastRefusal =
+      UcxShuffleReclaim.refusal(Part.Broadcast, policy, conf, sparkConf, isDataBricks)
+    // read before anything starts, so that a value they reject fails the start with nothing to
+    // undo, and unused when the broadcast part is refused
+    val (driverGcDelayMs, driverGcMinIntervalMs) = if (broadcastRefusal.isEmpty) {
+      (conf.queryEndReclaimDriverGcDelayMs, conf.queryEndReclaimDriverGcMinIntervalMs)
+    } else {
+      (0, 0)
+    }
     if (UcxShuffleReclaim.pollAdmitted(policy, conf, sparkConf, isDataBricks)) {
       ShuffleCleanupManager.init(sc)
     }
-    UcxShuffleReclaim.refusal(Part.Broadcast, policy, conf, sparkConf, isDataBricks) match {
+    broadcastRefusal match {
       case None =>
         GpuBroadcastCleanerListener.init(sc, broadcastId => {
           DriverGcTrigger.broadcastCleaned()
           Option(ShuffleCleanupManager.get).foreach(_.releaseBroadcast(broadcastId))
         })
-        DriverGcTrigger.start(sc, conf.queryEndReclaimDriverGcDelayMs,
-          conf.queryEndReclaimDriverGcMinIntervalMs)
+        DriverGcTrigger.start(sc, driverGcDelayMs, driverGcMinIntervalMs)
         logInfo("Recording GPU broadcasts for UCX broadcast reclaim")
       case Some(reason) =>
         if (policy.parts.contains(Part.Broadcast)) {
