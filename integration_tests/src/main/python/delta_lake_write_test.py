@@ -137,10 +137,15 @@ def test_delta_write_statistics_quoted_column_names(spark_tmp_path):
     not is_oss_delta_lake_33_to_43(),
     reason="Explicit statistics columns require OSS Delta 3.3+")
 @pytest.mark.parametrize("column_mapping", [None, "name"], ids=["no_mapping", "name_mapping"])
-def test_delta_write_explicit_stats_columns(spark_tmp_path, column_mapping):
+@pytest.mark.parametrize("stats_columns,whole_struct", [
+    pytest.param("NeStEd.HiGh,SeLeCtEd,nEsTeD.LoW", False, id="nested_paths"),
+    pytest.param("NeStEd,SeLeCtEd", True, id="whole_struct"),
+])
+def test_delta_write_explicit_stats_columns(
+        spark_tmp_path, column_mapping, stats_columns, whole_struct):
     data_path = spark_tmp_path + "/EXPLICIT_COLUMN_STATISTICS"
     properties = [
-        "'delta.dataSkippingStatsColumns' = 'NeStEd.HiGh,SeLeCtEd,nEsTeD.LoW'",
+        f"'delta.dataSkippingStatsColumns' = '{stats_columns}'",
         "'delta.dataSkippingNumIndexedCols' = '1'",
     ]
     if column_mapping is not None:
@@ -151,14 +156,14 @@ def test_delta_write_explicit_stats_columns(spark_tmp_path, column_mapping):
         spark.sql(
             f"CREATE TABLE delta.`{path}` ("
             "first BIGINT, selected BIGINT, "
-            "nested STRUCT<low: BIGINT, high: BIGINT, ignored: BIGINT>) "
+            "nested STRUCT<low: BIGINT, high: BIGINT, ignored: BIGINT, flag: BOOLEAN>) "
             f"USING DELTA TBLPROPERTIES ({property_sql})").collect()
         spark.sql(
             f"INSERT INTO delta.`{path}` "
             "SELECT /*+ COALESCE(1) */ id AS first, id + 1000L AS selected, "
             "named_struct("
             "'low', IF(id = 0, CAST(NULL AS BIGINT), id + 2000L), "
-            "'high', id + 3000L, 'ignored', id + 4000L) AS nested "
+            "'high', id + 3000L, 'ignored', id + 4000L, 'flag', id % 2 = 0) AS nested "
             "FROM range(60)").collect()
 
     assert_gpu_and_cpu_writes_are_equal_collect(
@@ -207,18 +212,25 @@ def test_delta_write_explicit_stats_columns(spark_tmp_path, column_mapping):
         assert cpu_stats == gpu_stats
         assert len(gpu_stats) == 1
         file_stats = gpu_stats[0]
-        assert file_stats["minValues"] == {
+        expected_min_values = {
             "selected": 1000,
             "nested": {"low": 2001, "high": 3000},
         }
-        assert file_stats["maxValues"] == {
+        expected_max_values = {
             "selected": 1059,
             "nested": {"low": 2059, "high": 3059},
         }
-        assert file_stats["nullCount"] == {
+        expected_null_count = {
             "selected": 0,
             "nested": {"low": 1, "high": 0},
         }
+        if whole_struct:
+            expected_min_values["nested"]["ignored"] = 4000
+            expected_max_values["nested"]["ignored"] = 4059
+            expected_null_count["nested"].update({"ignored": 0, "flag": 0})
+        assert file_stats["minValues"] == expected_min_values
+        assert file_stats["maxValues"] == expected_max_values
+        assert file_stats["nullCount"] == expected_null_count
         assert spark.read.format("delta").load(data_path + "/GPU") \
             .where("selected >= 1000 AND nested.low >= 2001").count() == 59
 
