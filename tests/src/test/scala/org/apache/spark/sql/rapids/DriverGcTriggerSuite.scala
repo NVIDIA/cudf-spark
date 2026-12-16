@@ -24,6 +24,7 @@ import javax.management.openmbean.{CompositeDataSupport, CompositeType, OpenType
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
+import scala.util.Try
 
 import com.sun.management.GarbageCollectionNotificationInfo
 import org.scalatest.funsuite.AnyFunSuite
@@ -162,6 +163,45 @@ class DriverGcTriggerSuite extends AnyFunSuite {
         intercept[ListenerNotFoundException](emitter.removeNotificationListener(trigger))
       case _ =>
     }
+  }
+
+  /** Takes `trigger` off each collector that still reports to it, and says whether one did. */
+  private def stillListening(trigger: DriverGcTrigger): Boolean =
+    ManagementFactory.getGarbageCollectorMXBeans.asScala.collect {
+      case emitter: NotificationEmitter =>
+        try {
+          emitter.removeNotificationListener(trigger)
+          true
+        } catch {
+          case _: ListenerNotFoundException => false
+        }
+    }.contains(true)
+
+  test("a trigger that listens in place of another takes the other off the JVM's reports") {
+    def newTrigger() = new DriverGcTrigger(1000, 10000, () => 0L, new FakeScheduler, _ => (),
+      () => (), () => Map.empty)
+    val earlier = newTrigger()
+    try {
+      DriverGcTrigger.listen(earlier)
+      DriverGcTrigger.listen(newTrigger())
+    } finally {
+      DriverGcTrigger.shutdown()
+    }
+    assert(!stillListening(earlier), "the JVM still reports to the trigger that was replaced")
+  }
+
+  test("shutdown takes the trigger off the JVM's reports when stopping its thread fails") {
+    val scheduler = new FakeScheduler {
+      override def shutdownNow(): java.util.List[Runnable] = throw new SecurityException("denied")
+    }
+    val trigger = new DriverGcTrigger(1000, 10000, () => 0L, scheduler, _ => (), () => (),
+      () => Map.empty)
+    DriverGcTrigger.listen(trigger)
+    val stopped = Try(DriverGcTrigger.shutdown())
+    // before the checks, so that a failed check leaves no listener for later tests
+    val listening = stillListening(trigger)
+    assert(stopped.failed.toOption.exists(_.isInstanceOf[SecurityException]), stopped)
+    assert(!listening, "the JVM still reports to the trigger")
   }
 
   test("a GC that comes due before a collection's report waits for the report, which can " +

@@ -18,11 +18,14 @@ package org.apache.spark.sql.rapids
 
 import java.lang.management.{GarbageCollectorMXBean, ManagementFactory}
 import java.util.concurrent.{ScheduledExecutorService, TimeUnit}
-import javax.management.{Notification, NotificationEmitter, NotificationListener}
+import javax.management.{ListenerNotFoundException, Notification, NotificationEmitter,
+  NotificationListener}
 import javax.management.openmbean.CompositeData
 
 import scala.collection.JavaConverters._
 
+import com.nvidia.spark.rapids.Arm.closeOnExcept
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.sun.management.{GarbageCollectionNotificationInfo, HotSpotDiagnosticMXBean}
 
 import org.apache.spark.SparkContext
@@ -265,24 +268,41 @@ object DriverGcTrigger extends Logging {
   }
 
   /**
-   * Makes `trigger` the running one, and has the JVM report each collection to it. A System.gc()
-   * arrives on the old generation's collector, or on the young one's under
-   * ExplicitGCInvokesConcurrent, so the trigger hears every collector.
+   * Makes `trigger` the running one, in place of any earlier one, and has the JVM report each
+   * collection to it. A System.gc() arrives on the old generation's collector, or on the young
+   * one's under ExplicitGCInvokesConcurrent, so the trigger hears every collector. A failure
+   * leaves no collector reporting to it.
    */
-  private[rapids] def listen(trigger: DriverGcTrigger): Unit = {
+  private[rapids] def listen(trigger: DriverGcTrigger): Unit = synchronized {
+    shutdown()
     running = trigger
-    gcEmitters.foreach(_.addNotificationListener(trigger, null, null))
-    // after the listener, so that the JVM reports every later collection to the trigger
-    trigger.markReportedNow()
+    val stopReports: AutoCloseable = () => shutdown()
+    closeOnExcept(stopReports) { _ =>
+      gcEmitters.foreach(_.addNotificationListener(trigger, null, null))
+      // after the listener, so that the JVM reports every later collection to the trigger
+      trigger.markReportedNow()
+    }
   }
 
-  /** Stops the GCs and the JVM's reports, when the driver plugin shuts down. */
-  def shutdown(): Unit = {
+  /**
+   * Stops the GCs and the JVM's reports, when the driver plugin shuts down. Each step runs
+   * whatever an earlier one throws, and the first failure is thrown once all have run.
+   */
+  def shutdown(): Unit = synchronized {
     val trigger = running
     running = null
     if (trigger != null) {
-      trigger.shutdown()
-      gcEmitters.foreach(_.removeNotificationListener(trigger))
+      val stops = Seq[AutoCloseable](() => trigger.shutdown()) ++ gcEmitters.map { emitter =>
+        val stopReports: AutoCloseable = () =>
+          try {
+            emitter.removeNotificationListener(trigger)
+          } catch {
+            // a collector that a failed listen never reached
+            case _: ListenerNotFoundException =>
+          }
+        stopReports
+      }
+      stops.safeClose()
     }
   }
 
