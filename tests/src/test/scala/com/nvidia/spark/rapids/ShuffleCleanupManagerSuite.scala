@@ -286,4 +286,23 @@ class ShuffleCleanupManagerSuite extends AnyFunSuite with BeforeAndAfterEach {
       ShuffleCleanupManager.shutdown()
     }
   }
+
+  test("a shutdown that an interrupt ends while a driver step runs keeps the caller's interrupt") {
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val h = new Harness(_ => {
+      entered.countDown()
+      release.await(awaitSeconds, TimeUnit.SECONDS)
+    })
+    try {
+      h.manager.reclaimAfterExecution(execution1, Seq(shuffle1), w1)
+      assert(entered.await(awaitSeconds, TimeUnit.SECONDS), "the driver step never started")
+      Thread.currentThread().interrupt()
+      h.manager.shutdown()
+      assert(Thread.currentThread().isInterrupted, "shutdown cleared the caller's interrupt")
+    } finally {
+      Thread.interrupted()
+      release.countDown()
+    }
+  }
 }

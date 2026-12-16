@@ -451,6 +451,8 @@ class ShuffleCleanupManager(
     } catch {
       case _: InterruptedException =>
         cleanupExecutor.shutdownNow()
+        // the interrupt that ended the wait is the caller's to act on
+        Thread.currentThread().interrupt()
     }
 
     pendingCleanup.clear()
