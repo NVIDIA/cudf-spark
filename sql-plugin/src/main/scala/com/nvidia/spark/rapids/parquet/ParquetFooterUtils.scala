@@ -23,8 +23,7 @@ import java.util.{Arrays, Collections}
 import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.{GpuMetric, HostAlloc, NvtxRegistry, PerfIOConf, RapidsConf}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile
-import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile.CacheKey
+import com.nvidia.spark.rapids.fileio.{CachedRapidsInputFile, CacheKey}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.apache.hadoop.fs.Path

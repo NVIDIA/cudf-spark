@@ -44,139 +44,6 @@ import scala.collection.immutable.Map;
  */
 public final class CachedRapidsInputFile implements RapidsInputFile {
 
-  @FunctionalInterface
-  public interface IOSupplier<T> {
-    T get() throws IOException;
-  }
-
-  /** Identifies a cached entry in {@code FileCache} for a file. */
-  public abstract static class CacheKey {
-    private CacheKey() {}
-
-    /** Framed file footer entry (e.g. Parquet {@code MAGIC + footer + footerLen + MAGIC}). */
-    public static CacheKey footer() {
-      return FooterKey.INSTANCE;
-    }
-
-    /** Exact byte-range entry {@code [offset, offset + length)}. */
-    public static CacheKey dataRange(long offset, long length) {
-      if (offset < 0 || length < 0) {
-        throw new IllegalArgumentException(
-            "Invalid data range cache key: offset=" + offset + ", length=" + length);
-      }
-      return new DataRangeKey(offset, length);
-    }
-
-    abstract HostMemoryBuffer get(
-        FileCache cache,
-        RapidsInputFile file,
-        Map<String, GpuMetric> metrics) throws IOException;
-
-    abstract Option<FileCacheStartedToken> startCache(FileCache cache, RapidsInputFile file);
-
-    abstract void recordMiss(Map<String, GpuMetric> metrics, long bytes);
-
-    private static final class FooterKey extends CacheKey {
-      static final FooterKey INSTANCE = new FooterKey();
-
-      @Override
-      HostMemoryBuffer get(
-          FileCache cache,
-          RapidsInputFile file,
-          Map<String, GpuMetric> metrics) {
-        long startNs = System.nanoTime();
-        Option<HostMemoryBuffer> cached = cache.getFooter(file);
-        if (!cached.isDefined()) {
-          return null;
-        }
-        HostMemoryBuffer buffer = cached.get();
-        metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_FOOTER_HITS()).add(1L);
-        metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_FOOTER_HITS_SIZE())
-            .add(buffer.getLength());
-        metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_FOOTER_READ_TIME())
-            .add(System.nanoTime() - startNs);
-        return buffer;
-      }
-
-      @Override
-      Option<FileCacheStartedToken> startCache(FileCache cache, RapidsInputFile file) {
-        return cache.startFooterCache(file);
-      }
-
-      @Override
-      void recordMiss(Map<String, GpuMetric> metrics, long bytes) {
-        metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_FOOTER_MISSES()).add(1L);
-        metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_FOOTER_MISSES_SIZE()).add(bytes);
-      }
-    }
-
-    private static final class DataRangeKey extends CacheKey {
-      final long offset;
-      final long length;
-
-      DataRangeKey(long offset, long length) {
-        this.offset = offset;
-        this.length = length;
-      }
-
-      @Override
-      HostMemoryBuffer get(
-          FileCache cache,
-          RapidsInputFile file,
-          Map<String, GpuMetric> metrics) throws IOException {
-        Option<SeekableByteChannel> chOpt = cache.getDataRangeChannel(file, offset, length);
-        if (!chOpt.isDefined()) {
-          return null;
-        }
-        long startNs = System.nanoTime();
-        HostMemoryBuffer buffer = HostMemoryBuffer.allocate(length, false);
-        boolean success = false;
-        try (SeekableByteChannel channel = chOpt.get()) {
-          copyFromChannel(channel, buffer, 0L, length);
-          success = true;
-          return buffer;
-        } finally {
-          if (!success) {
-            buffer.close();
-          } else {
-            metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_DATA_RANGE_HITS()).add(1L);
-            metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_DATA_RANGE_HITS_SIZE()).add(length);
-            metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_DATA_RANGE_READ_TIME())
-                .add(System.nanoTime() - startNs);
-          }
-        }
-      }
-
-      @Override
-      Option<FileCacheStartedToken> startCache(FileCache cache, RapidsInputFile file) {
-        return cache.startDataRangeCache(file, offset, length);
-      }
-
-      @Override
-      void recordMiss(Map<String, GpuMetric> metrics, long bytes) {
-        metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_DATA_RANGE_MISSES()).add(1L);
-        metricOrNoop(metrics, GpuMetric$.MODULE$.FILECACHE_DATA_RANGE_MISSES_SIZE()).add(bytes);
-      }
-    }
-  }
-
-  private static final class CachedCopy implements AutoCloseable {
-    final SeekableByteChannel channel;
-    final long length;
-    final long outputOffset;
-
-    CachedCopy(SeekableByteChannel channel, long length, long outputOffset) {
-      this.channel = channel;
-      this.length = length;
-      this.outputOffset = outputOffset;
-    }
-
-    @Override
-    public void close() throws IOException {
-      channel.close();
-    }
-  }
-
   private static final Comparator<CopyRange> BY_INPUT_THEN_OUTPUT =
       Comparator.comparingLong(CopyRange::getInputOffset)
           .thenComparingLong(CopyRange::getOutputOffset);
@@ -401,12 +268,12 @@ public final class CachedRapidsInputFile implements RapidsInputFile {
     return coalesced;
   }
 
-  private static GpuMetric metricOrNoop(Map<String, GpuMetric> metrics, String name) {
+  static GpuMetric metricOrNoop(Map<String, GpuMetric> metrics, String name) {
     Option<GpuMetric> metric = metrics.get(name);
     return metric.isDefined() ? metric.get() : NoopMetric$.MODULE$;
   }
 
-  private static void copyFromChannel(
+  static void copyFromChannel(
       SeekableByteChannel channel,
       HostMemoryBuffer output,
       long outputOffset,

@@ -23,8 +23,8 @@ import java.util.function.Function;
 
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
+import com.nvidia.spark.rapids.fileio.CacheKey;
 import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile;
-import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile.CacheKey;
 import com.nvidia.spark.rapids.iceberg.parquet.converter.ToIcebergShaded;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.parquet.HMBInputFile;

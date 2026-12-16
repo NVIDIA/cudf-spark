@@ -29,7 +29,6 @@ import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.filecache.FileCache
-import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile.CacheKey
 import com.nvidia.spark.rapids.jni.fileio.{RapidsInputFile, SeekableInputStream}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.scalatest.funsuite.AnyFunSuite
