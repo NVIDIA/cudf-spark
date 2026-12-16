@@ -32,7 +32,8 @@ import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.rapids.{ExternalSourceBase, GpuFileSourceScanExec}
-import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{DateType, IntegerType, LongType, StringType, StructField,
+  StructType, TimestampType}
 
 /** Stands in for a ParquetFileFormat subclass, such as Delta's, that no provider claims. */
 class UnclaimedParquetFileFormat extends ParquetFileFormat
@@ -701,6 +702,160 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
           assert(rows === Set((20L, 2), (21L, 2), (30L, 3), (31L, 3)))
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
             .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 3))
+          assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
+        }
+      }, conf)
+    }
+  }
+
+  test("Parquet readers split batches when only one datetime rebase mode differs") {
+    val cases = Seq(
+      ("int96_legacy_vs_corrected", "LEGACY", "CORRECTED", "CORRECTED", "CORRECTED"),
+      ("int96_corrected_vs_legacy", "CORRECTED", "CORRECTED", "LEGACY", "CORRECTED"),
+      ("date_corrected_vs_legacy", "CORRECTED", "CORRECTED", "CORRECTED", "LEGACY"))
+    withTempPath { dir =>
+      val basePath = dir.getCanonicalPath
+      val writeConf = new SparkConf()
+        .set("spark.sql.session.timeZone", "UTC")
+        .set("spark.sql.parquet.outputTimestampType", "INT96")
+      withCpuSparkSession({ spark =>
+        cases.foreach { case (name, firstInt96, firstDate, secondInt96, secondDate) =>
+          val tablePath = s"$basePath/$name"
+          spark.conf.set("spark.sql.parquet.int96RebaseModeInWrite", firstInt96)
+          spark.conf.set("spark.sql.parquet.datetimeRebaseModeInWrite", firstDate)
+          spark.range(0, 1000, 1, 1)
+            .selectExpr("id", "'first' as src", "date'1000-01-01' as d",
+              "timestamp'1000-01-01 00:00:00' as ts")
+            .write.mode("overwrite").parquet(tablePath)
+          spark.conf.set("spark.sql.parquet.int96RebaseModeInWrite", secondInt96)
+          spark.conf.set("spark.sql.parquet.datetimeRebaseModeInWrite", secondDate)
+          spark.range(0, 10, 1, 1)
+            .selectExpr("id", "'second' as src", "date'1000-01-01' as d",
+              "timestamp'1000-01-01 00:00:00' as ts")
+            .write.mode("append").parquet(tablePath)
+        }
+      }, writeConf)
+
+      def readCounts(spark: org.apache.spark.sql.SparkSession,
+          tablePath: String): Map[(String, String, String), Int] = {
+        spark.read.parquet(tablePath).select("src", "d", "ts").collect()
+          .groupBy(r => (r.getString(0), r.getDate(1).toString, r.getTimestamp(2).toString))
+          .map { case (k, v) => k -> v.length }
+      }
+
+      val readBaseConf = new SparkConf()
+        .set("spark.sql.session.timeZone", "UTC")
+        .set("spark.sql.sources.useV1SourceList", "parquet")
+        .set("spark.sql.files.maxPartitionBytes", "1g")
+        .set("spark.sql.files.minPartitionNum", "1")
+      val expectedByCase = withCpuSparkSession({ spark =>
+        cases.map { case (name, _, _, _, _) =>
+          name -> readCounts(spark, s"$basePath/$name")
+        }.toMap
+      }, readBaseConf)
+
+      Seq("COALESCING", "MULTITHREADED").foreach { readerType =>
+        val gpuConf = readBaseConf.clone()
+          .set(RapidsConf.PARQUET_READER_TYPE.key, readerType)
+          .set(RapidsConf.READER_MULTITHREADED_COMBINE_THRESHOLD.key, "64m")
+          .set(RapidsConf.READER_MULTITHREADED_READ_KEEP_ORDER.key, "true")
+        withGpuSparkSession({ spark =>
+          cases.foreach { case (name, _, _, _, _) =>
+            val tablePath = s"$basePath/$name"
+            val df = spark.read.parquet(tablePath).select("src", "d", "ts")
+            val scans = df.queryExecution.executedPlan.collect {
+              case scan: GpuFileSourceScanExec => scan
+            }
+            assert(scans.size == 1, s"Expected one GPU Parquet scan for $readerType/$name")
+            assert(scans.head.inputRDD.getNumPartitions == 1)
+            val actual = df.collect()
+              .groupBy(r => (r.getString(0), r.getDate(1).toString, r.getTimestamp(2).toString))
+              .map { case (k, v) => k -> v.length }
+            assert(actual === expectedByCase(name),
+              s"Mismatch for reader=$readerType case=$name")
+          }
+        }, gpuConf)
+      }
+    }
+  }
+
+  test("coalescing Parquet reader splits mixed date rebase modes when first file disappears on " +
+      "data read") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      val writeConf = new SparkConf()
+        .set("spark.sql.session.timeZone", "UTC")
+        .set("spark.sql.parquet.outputTimestampType", "INT96")
+        .set("spark.sql.parquet.int96RebaseModeInWrite", "CORRECTED")
+      withCpuSparkSession({ spark =>
+        // Size files strictly descending (p=1 > p=2 > p=3) so Spark orders them A, B, C in
+        // a single FilePartition: A (LEGACY date, disappears on open #3), B (CORRECTED date
+        // in year 2000), C (LEGACY date 1500-01-01).
+        spark.conf.set("spark.sql.parquet.datetimeRebaseModeInWrite", "LEGACY")
+        spark.range(0, 5000, 1, 1)
+          .selectExpr("id", "date'1500-01-01' as d", "timestamp'2000-01-01 00:00:00' as ts")
+          .write.parquet(s"$path/p=1")
+        spark.conf.set("spark.sql.parquet.datetimeRebaseModeInWrite", "CORRECTED")
+        spark.range(10000, 11000, 1, 1)
+          .selectExpr("id", "date'2000-01-01' as d", "timestamp'2000-01-01 00:00:00' as ts")
+          .write.parquet(s"$path/p=2")
+        spark.conf.set("spark.sql.parquet.datetimeRebaseModeInWrite", "LEGACY")
+        spark.range(20000, 20001, 1, 1)
+          .selectExpr("id", "date'1500-01-01' as d", "timestamp'2000-01-01 00:00:00' as ts")
+          .write.parquet(s"$path/p=3")
+      }, writeConf)
+      def parquetSize(subDir: String): Long = {
+        new java.io.File(s"$path/$subDir").listFiles()
+          .filter(_.getName.endsWith(".parquet"))
+          .map(_.length())
+          .sum
+      }
+      assert(parquetSize("p=1") > parquetSize("p=2") && parquetSize("p=2") > parquetSize("p=3"))
+
+      val conf = new SparkConf()
+        .set("spark.sql.session.timeZone", "UTC")
+        .set(RapidsConf.PARQUET_READER_TYPE.key, "COALESCING")
+        .set("spark.sql.files.ignoreMissingFiles", "true")
+        .set("spark.sql.sources.useV1SourceList", "parquet")
+        .set("spark.sql.files.maxPartitionBytes", "1g")
+        .set("spark.sql.files.minPartitionNum", "1")
+      val schema = StructType(Seq(
+        StructField("id", LongType, nullable = true),
+        StructField("d", DateType, nullable = true),
+        StructField("ts", TimestampType, nullable = true),
+        StructField("p", IntegerType, nullable = true)))
+      withGpuSparkSession({ spark =>
+        withFailOnDataOpenFs(spark, "/p=1/", "missing") {
+          val hostHandlesBefore = SpillFramework.stores.hostStore.numHandles
+          val df = spark.read.schema(schema)
+            .parquet(s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")
+            .select("id", "d", "ts")
+          val scans = df.queryExecution.executedPlan.collect {
+            case scan: GpuFileSourceScanExec => scan
+          }
+          assert(scans.size == 1, "Expected one GPU Parquet scan")
+          assert(scans.head.inputRDD.getNumPartitions == 1)
+          scans.head.readerFactory match {
+            case factory: MultiFilePartitionReaderFactoryBase =>
+              assert(!factory.useMultiThread(Array(
+                s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")),
+                "Expected COALESCING reader for ignoreMissingFiles=true")
+            case other => fail(s"Expected MultiFilePartitionReaderFactoryBase, got $other")
+          }
+          val rows = df.collect()
+            .map(r => (r.getLong(0), r.getDate(1).toString, r.getTimestamp(2).toString))
+            .toSet
+          val expected = ((10000L until 11000L).map(i =>
+            (i, "2000-01-01", "2000-01-01 00:00:00.0")) ++
+            Seq((20000L, "1500-01-01", "2000-01-01 00:00:00.0"))).toSet
+          assert(rows === expected)
+          assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 3),
+            "Expected p=1 to succeed both footer opens and fail on open #3 (data copy)")
+          assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 3))
+          assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+            .anyMatch(e => e.getKey.contains("/p=3/") && e.getValue.get() == 3))
           assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
         }
       }, conf)

@@ -1866,7 +1866,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       nextFilePath: String): Boolean = {
     // We need to ensure all files we are going to combine have the same datetime
     // rebase mode.
-    if (currentDateRebaseMode != nextDateRebaseMode &&
+    if (currentDateRebaseMode != nextDateRebaseMode ||
       currentTimestampRebaseMode != nextTimestampRebaseMode) {
       logInfo(s"datetime rebase mode for the next file ${nextFilePath} is different " +
         s"then current file ${currentFilePath}, splitting into another batch.")
