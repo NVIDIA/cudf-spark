@@ -55,14 +55,18 @@ final class UcxPartitionFrameCoalescer[T <: AutoCloseable](
   private var pendingMeta = 0
   private var closed = false
 
+  private def ensureOpen(): Unit =
+    if (closed) throw new IllegalStateException(s"Coalescer for partition $partitionId is closed")
+
   private def buildAndReset(atEnd: Boolean): UcxStreamingFrame[T] = {
+    val chunks = pending.toArray
     var cursor = 0L
-    val offsets = pending.map { c =>
+    val offsets = chunks.map { c =>
       val off = if (c.dataBytes == 0L) -1L else cursor
       cursor += alignUp(c.dataBytes)
       off
     }
-    val frame = UcxStreamingFrame(partitionId, pending.toArray, offsets.toArray,
+    val frame = UcxStreamingFrame(partitionId, chunks, offsets,
       pendingAligned, FRAME_HEADER_BYTES + pendingMeta, atEnd)
     pending.clear()
     pendingAligned = 0L
@@ -70,42 +74,39 @@ final class UcxPartitionFrameCoalescer[T <: AutoCloseable](
     frame
   }
 
-  def offer(chunk: UcxPayloadChunk[T]): Array[UcxStreamingFrame[T]] = closeOnExcept(chunk) { c =>
-    if (closed) throw new IllegalStateException(s"Coalescer for partition $partitionId is closed")
-    require(c.dataBytes <= maxFrameBytes)
-    require(c.metaBytes.length <= maxMetaPayloadBytes - CHUNK_META_ENTRY_HEADER_BYTES)
-    val cAligned = alignUp(c.dataBytes)
-    require(cAligned <= maxFrameBytes)
-    val cMeta = CHUNK_META_ENTRY_HEADER_BYTES + c.metaBytes.length
-    closeOnExcept(new ArrayBuffer[UcxStreamingFrame[T]](2)) { ready =>
+  def offer(chunk: UcxPayloadChunk[T])(emit: UcxStreamingFrame[T] => Unit): Unit =
+    closeOnExcept(chunk) { c =>
+      ensureOpen()
+      require(c.metaBytes.length <= maxMetaPayloadBytes - CHUNK_META_ENTRY_HEADER_BYTES)
+      val cAligned = alignUp(c.dataBytes)
+      require(c.dataBytes <= maxFrameBytes && cAligned <= maxFrameBytes)
+      val cMeta = CHUNK_META_ENTRY_HEADER_BYTES + c.metaBytes.length
       if (pendingAligned + cAligned > maxFrameBytes || pendingMeta > maxMetaPayloadBytes - cMeta) {
-        ready += buildAndReset(atEnd = false)
+        closeOnExcept(buildAndReset(atEnd = false))(emit)
       }
       pending += c
       pendingAligned += cAligned
       pendingMeta += cMeta
       if (pendingAligned >= minFrameBytes || pending.length == maxChunksPerFrame ||
           pendingMeta == maxMetaPayloadBytes) {
-        ready += buildAndReset(atEnd = false)
+        closeOnExcept(buildAndReset(atEnd = false))(emit)
       }
-      ready.toArray
     }
-  }
 
+  /** Each successful emit takes ownership before slicing continues. Failure closes the coalescer
+   * because earlier frames may already be in flight. */
   def sliceAndOffer(totalBytes: Long)(
-      sliceFn: (Long, Long, Int) => (T, Array[Byte])): Array[UcxStreamingFrame[T]] = {
-    val ranges = computeSliceRanges(totalBytes, maxFrameBytes)
-    closeOnExcept(new ArrayBuffer[UcxStreamingFrame[T]](ranges.length)) { emitted =>
-      ranges.indices.foreach { i =>
-        val (payload, meta) = sliceFn(ranges(i).offset, ranges(i).length, i)
-        emitted ++= offer(closeOnExcept(payload)(p => UcxPayloadChunk(ranges(i).length, meta, p)))
-      }
-      emitted.toArray
+      sliceFn: (Long, Long, Int) => (T, Array[Byte]))(
+      emit: UcxStreamingFrame[T] => Unit): Unit = closeOnExcept(this) { _ =>
+    ensureOpen()
+    computeSliceRanges(totalBytes, maxFrameBytes).zipWithIndex.foreach { case (range, i) =>
+      val (payload, meta) = sliceFn(range.offset, range.length, i)
+      offer(closeOnExcept(payload)(p => UcxPayloadChunk(range.length, meta, p)))(emit)
     }
   }
 
   def flush(atEnd: Boolean): Option[UcxStreamingFrame[T]] = {
-    if (closed) throw new IllegalStateException(s"Coalescer for partition $partitionId is closed")
+    ensureOpen()
     if (pending.nonEmpty || atEnd) Some(buildAndReset(atEnd)) else None
   }
 
@@ -237,14 +238,14 @@ object RapidsUcxStreamingChunkController {
     if (bytes <= 0L) 0L else ((bytes - 1L) | (CHUNK_ALIGNMENT_BYTES - 1L)) + 1L
 
   def computeSliceRanges(
-      totalBytes: Long, maxChunkBytes: Long = DEFAULT_MAX_CHUNK_BYTES): Array[UcxSliceRange] = {
+      totalBytes: Long, maxChunkBytes: Long = DEFAULT_MAX_CHUNK_BYTES): Iterator[UcxSliceRange] = {
     require(totalBytes >= 0L && maxChunkBytes >= CHUNK_ALIGNMENT_BYTES,
       s"Invalid slice input: totalBytes=$totalBytes, maxChunkBytes=$maxChunkBytes")
-    if (totalBytes == 0L) Array(UcxSliceRange(0L, 0L)) else {
-      val stride = maxChunkBytes & ~(CHUNK_ALIGNMENT_BYTES - 1L)
-      Array.tabulate(Math.toIntExact((totalBytes - 1L) / stride + 1L)) { i =>
-        UcxSliceRange(i.toLong * stride, math.min(stride, totalBytes - i.toLong * stride))
-      }
+    val stride = maxChunkBytes & ~(CHUNK_ALIGNMENT_BYTES - 1L)
+    val count = if (totalBytes == 0L) 1 else Math.toIntExact((totalBytes - 1L) / stride + 1L)
+    Iterator.tabulate(count) { i =>
+      val offset = i.toLong * stride
+      UcxSliceRange(offset, math.min(stride, totalBytes - offset))
     }
   }
 }

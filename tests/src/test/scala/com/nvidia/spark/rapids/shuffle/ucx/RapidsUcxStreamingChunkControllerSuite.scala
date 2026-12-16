@@ -31,11 +31,8 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
     override def close(): Unit = closes.incrementAndGet()
   }
 
-  private def chunk(
-      bytes: Long, metaLen: Int = 8): (UcxPayloadChunk[TrackedResource], TrackedResource) = {
-    val res = new TrackedResource()
-    (UcxPayloadChunk(bytes, new Array[Byte](metaLen), res), res)
-  }
+  private def chunk(bytes: Long, metaLen: Int = 8): UcxPayloadChunk[TrackedResource] =
+    UcxPayloadChunk(bytes, new Array[Byte](metaLen), new TrackedResource)
 
   test("computeSliceRanges aligns stride to 256 bytes and handles empty payloads") {
     assertResult(Seq(UcxSliceRange(0L, 0L)))(computeSliceRanges(0L, 1024L).toSeq)
@@ -46,52 +43,57 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
 
   test("even the first chunk must fit; metadata pressure flushes pending fragments") {
     withResource(new UcxPartitionFrameCoalescer[TrackedResource](1, 512L, 512L, 4, 32)) { c =>
-      Seq(chunk(513L), chunk(1L, 17)).foreach { case (bad, res) =>
-        intercept[IllegalArgumentException](c.offer(bad))
-        assert(res.closes.get() == 1)
+      Seq(chunk(513L), chunk(1L, 17)).foreach { bad =>
+        intercept[IllegalArgumentException](c.offer(bad)(_ => fail()))
+        assert(bad.payload.closes.get() == 1)
       }
-      assert(c.offer(chunk(1L)._1).isEmpty)
-      withResource(c.offer(chunk(1L, 16)._1)) { frames =>
-        assertResult(Seq(44, 52))(frames.map(_.wireMetaBytes).toSeq)
-      }
+      c.offer(chunk(1L))(_ => fail())
+      val sizes = ArrayBuffer.empty[Int]
+      c.offer(chunk(1L, 16))(frame => withResource(frame)(f => sizes += f.wireMetaBytes))
+      assertResult(Seq(44, 52))(sizes.toSeq)
     }
   }
 
   test("coalescer buffers tiny fragments to minFrameBytes and enforces frame limits") {
     withResource(new UcxPartitionFrameCoalescer[TrackedResource](3, 1024L, 1536L, 4)) { c =>
-      val ((c1, r1), (c2, r2), (c3, r3)) = (chunk(100L, 4), chunk(0L, 4), chunk(700L, 8))
-      assert(c.offer(c1).isEmpty && c.offer(c2).isEmpty)
-      val frames = c.offer(c3)
-      assertResult(1)(frames.length)
-      withResource(frames.head) { f =>
+      val chunks = Seq(chunk(100L, 4), chunk(0L, 4), chunk(700L, 8))
+      chunks.init.foreach(part => c.offer(part)(_ => fail()))
+      c.offer(chunks.last)(frame => withResource(frame) { f =>
         assertResult((3, Seq(0L, -1L, 256L), 1024L, 20 + 3 * 16 + 16, false))(
           (f.partitionId, f.alignedOffsets.toSeq, f.alignedDataBytes, f.wireMetaBytes, f.atEnd))
-      }
-      assert(Seq(r1, r2, r3).forall(_.closes.get() == 1) && c.flush(atEnd = false).isEmpty)
+      })
+      assert(chunks.forall(_.payload.closes.get() == 1) && c.flush(atEnd = false).isEmpty)
       withResource(c.flush(atEnd = true).get)(ef => assert(ef.atEnd && ef.chunks.isEmpty))
     }
   }
 
-  test("sliceAndOffer splits oversized payloads, retains tail, and closes on mid-slice failure") {
-    val created = new ArrayBuffer[TrackedResource]()
+  test("sliceAndOffer hands off each full frame before slicing again and retains the tail") {
+    val slices = Array.fill(3)(new TrackedResource)
     withResource(new UcxPartitionFrameCoalescer[TrackedResource](1, 512L, 1024L)) { c =>
-      def slice(offset: Long, length: Long, idx: Int): (TrackedResource, Array[Byte]) = {
-        created += new TrackedResource()
-        (created.last, Array(idx.toByte))
-      }
-      intercept[OutOfMemoryError] {
-        c.sliceAndOffer(2500L) { (off, len, idx) =>
-          if (idx == 2) throw new OutOfMemoryError("Direct buffer memory")
-          slice(off, len, idx)
-        }
-      }
-      assertResult(Seq(1, 1))(created.map(_.closes.get()).toSeq)
-      withResource(c.sliceAndOffer(2300L)(slice)) { frames =>
-        assertResult(Seq(1024L, 1024L))(frames.map(_.alignedDataBytes).toSeq)
-      }
-      assertResult(0)(created.last.closes.get())
+      c.sliceAndOffer(2300L) { (_, _, i) =>
+        if (i > 0) assert(slices(i - 1).closes.get() == 1)
+        (slices(i), Array(i.toByte))
+      } { frame => withResource(frame)(f => assert(f.alignedDataBytes == 1024L)) }
+      assertResult(Seq(1, 1, 0))(slices.map(_.closes.get()).toSeq)
     }
-    assert(created.forall(_.closes.get() == 1))
+    assert(slices.forall(_.closes.get() == 1))
+  }
+
+  test("failed slicing closes buffered chunks, not dispatched frames, and rejects retries") {
+    val slices = Array.fill(2)(new TrackedResource)
+    withResource(new UcxPartitionFrameCoalescer[TrackedResource](1, 1000L, 1000L)) { c =>
+      withResource(ArrayBuffer.empty[UcxStreamingFrame[TrackedResource]]) { sent =>
+        intercept[OutOfMemoryError] {
+          c.sliceAndOffer(2000L) { (_, _, i) =>
+            if (i == 2) throw new OutOfMemoryError("Direct buffer memory")
+            (slices(i), Array(i.toByte))
+          }(sent += _)
+        }
+        assertResult(Seq(0, 1))(slices.map(_.closes.get()).toSeq)
+        intercept[IllegalStateException](c.sliceAndOffer(2000L)((_, _, _) => fail())(sent += _))
+      }
+    }
+    assert(slices.forall(_.closes.get() == 1))
   }
 
   test("per-peer and global credit backpressure isolates peers and unblocks on lease close") {
@@ -126,20 +128,20 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
       intercept[IllegalArgumentException](c.tryAcquireCredit(1L, 513L))
       val held = c.acquireCredit(1L, 0L, 100L)
       assert(c.tryAcquireCredit(1L, 0L).isEmpty)
-      val (tChunk, tRes) = chunk(512L)
-      val tFrame = UcxStreamingFrame(0, Array(tChunk), Array(0L), 512L, 36, atEnd = false)
+      def frame(size: Long) = UcxStreamingFrame(0, Array(chunk(size)), Array(0L), size, 44, false)
+      val tFrame = frame(512L)
       intercept[TimeoutException](c.dispatchWithCredit(1L, tFrame, timeoutMs = 30L)((_, _) => ()))
-      assertResult(1)(tRes.closes.get())
+      assertResult(1)(tFrame.chunks.head.payload.closes.get())
       var cancelled = false
       intercept[InterruptedException](
         c.acquireCredit(1L, 256L, 1000L, () => cancelled, () => cancelled = true))
       held.close()
-      val (fChunk, fRes) = chunk(256L)
-      val fFrame = UcxStreamingFrame(0, Array(fChunk), Array(0L), 256L, 36, atEnd = false)
+      val fFrame = frame(256L)
       intercept[IllegalStateException] {
         c.dispatchWithCredit(1L, fFrame, 100L)((_, _) => throw new IllegalStateException("fail"))
       }
-      assertResult((1, 0L, 0))((fRes.closes.get(), c.totalBytesInFlight, c.totalChunksInFlight))
+      assert(fFrame.chunks.head.payload.closes.get() == 1)
+      assertResult((0L, 0))(c.totalBytesInFlight -> c.totalChunksInFlight)
       c.fail(new RuntimeException("peer reset"))
       intercept[IllegalStateException](c.tryAcquireCredit(1L, 64L))
     }
