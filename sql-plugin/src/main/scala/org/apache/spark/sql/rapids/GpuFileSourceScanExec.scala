@@ -281,8 +281,9 @@ case class GpuFileSourceScanExec(
     // The Parquet predicate uses names rather than attribute identities. A metadata field's
     // name can also belong to a table column.
     val parquetFilters = if (gpuFormat.readsFileConstantMetadata) {
-      dataFilters.filterNot(_.references.exists { attr =>
-        FileSourceMetadataAttribute.isValid(attr.metadata)
+      dataFilters.filterNot(_.references.exists {
+        case FileSourceMetadataAttribute(_) => true
+        case _ => false
       })
     } else {
       dataFilters

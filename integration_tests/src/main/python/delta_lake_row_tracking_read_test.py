@@ -193,3 +193,93 @@ def test_delta_row_tracking_scan_fallback(row_tracking_table, unsupported):
     assert_gpu_fallback_collect(
         lambda spark: _read(spark, row_tracking_table).selectExpr(*columns),
         "FileSourceScanExec", conf=conf)
+
+
+def test_delta_row_tracking_range_sampling(row_tracking_table):
+    def ordered(spark):
+        return _read(spark, row_tracking_table).selectExpr("id", "_metadata.row_id").orderBy("id")
+
+    def assert_boundary_scan(_, gpu_plan):
+        boundary_scans = []
+        for node in collect_plan_nodes(gpu_plan, include_wrapped=True):
+            subqueries = node.subqueries().iterator()
+            while subqueries.hasNext():
+                plan = subqueries.next()
+                if plan.getClass().getSimpleName() == "GpuRangeBoundaryExec":
+                    boundary_scans.extend(child for child in collect_plan_nodes(plan)
+                                          if child.getClass().getSimpleName() ==
+                                          "GpuFileSourceScanExec")
+        assert [list(scan.requiredSchema().fieldNames()) for scan in boundary_scans] == [["id"]]
+
+    conf = dict(_CONF, **{
+        "spark.cudf.sql.rangePartitioning.sampleKeysOnly": "true",
+        "spark.sql.adaptive.enabled": "false",
+        "spark.sql.shuffle.partitions": "4",
+    })
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        ordered, exist_classes="GpuFileSourceScanExec", conf=conf,
+        require_non_empty=True, gpu_plan_assertion=assert_boundary_scan)
+
+
+@pytest.mark.parametrize("unsupported", ["active_deletion_vector", "column_mapping"])
+def test_delta_row_tracking_table_fallback(spark_tmp_path, unsupported):
+    path = spark_tmp_path + "/delta"
+    has_dv = unsupported == "active_deletion_vector"
+
+    def setup(spark):
+        writer = spark.range(16, numPartitions=1).write.format("delta").option(
+            "delta.enableRowTracking", "true").option("delta.enableDeletionVectors", has_dv)
+        if not has_dv:
+            writer = writer.option("delta.columnMapping.mode", "name")
+        writer.save(path)
+        if has_dv:
+            spark.sql(f"DELETE FROM delta.`{path}` WHERE id = 0").collect()
+            change = spark.sql(f"DESCRIBE HISTORY delta.`{path}` LIMIT 1").first()
+            assert int(change.operationMetrics["numDeletionVectorsAdded"]) == 1
+            return change.version
+        else:
+            files = spark.read.format("delta").load(path).inputFiles()
+            assert "id" not in spark.read.parquet(*files).columns
+            return 0
+
+    version = with_cpu_session(setup, conf={
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+    })
+
+    def query(spark):
+        return spark.read.format("delta").option("versionAsOf", version).load(path).selectExpr(
+            "id", "_metadata.row_id")
+
+    conf = dict(_CONF, **{"spark.databricks.delta.stats.skipping": "true"})
+    rows = with_cpu_session(lambda spark: query(spark).collect(), conf=conf)
+    assert {tuple(row) for row in rows} == {(i, i) for i in range(int(has_dv), 16)}
+    assert_gpu_fallback_collect(query, "FileSourceScanExec", conf=conf)
+
+
+def test_delta_row_tracking_skipped_group_in_batch(row_tracking_table):
+    _, _, expected, _ = row_tracking_table
+    first, last = 0, max(i for i, values in expected.items() if values[2] == 0)
+
+    def query(spark):
+        return _read(spark, row_tracking_table).where(
+            f"p = 0 AND id IN ({first}, {last})").selectExpr("id", "_metadata.row_id")
+
+    def assert_groups_in_one_batch(_, gpu_plan):
+        scans = [node for node in collect_plan_nodes(gpu_plan, include_wrapped=True)
+                 if node.getClass().getSimpleName() == "GpuFileSourceScanExec"]
+        assert len(scans) == 1
+        assert plan_metric(scans[0], "rowGroupsFetched") == 2
+        assert plan_metric(scans[0], "numOutputBatches") == 1
+
+    # Partition p=0 has one file with at least three row groups. Keep the first and last
+    # groups in the same split and batch and prune all groups between them.
+    conf = dict(_CONF, **{
+        "spark.sql.files.maxPartitionBytes": str(1024 * 1024),
+        "spark.sql.files.minPartitionNum": "1",
+        "spark.rapids.sql.reader.batchSizeRows": "4096",
+    })
+    rows = with_cpu_session(lambda spark: query(spark).collect(), conf=conf)
+    assert {tuple(row) for row in rows} == {(i, expected[i][0]) for i in (first, last)}
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, exist_classes="GpuFileSourceScanExec", conf=conf,
+        require_non_empty=True, gpu_plan_assertion=assert_groups_in_one_batch)

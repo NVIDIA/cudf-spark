@@ -44,11 +44,10 @@ import org.apache.spark.util.SerializableConfiguration
 /** Supplies the stored values and file defaults to Delta's row tracking projection. */
 private[delta43x] case class GpuDelta43xRowTrackingRead(
     format: DeltaParquetFileFormat,
-    fileConstants: StructType,
-    rowIndexColumn: Int) extends GpuReadParquetFileFormat {
+    fileConstants: StructType) extends GpuReadParquetFileFormat {
 
   // ParquetFileFormat's equality accepts every Parquet format, regardless of its read layout.
-  private def readLayout = (format, fileConstants, rowIndexColumn)
+  private def readLayout = (format, fileConstants)
 
   override def equals(other: Any): Boolean = other match {
     case that: GpuDelta43xRowTrackingRead => readLayout == that.readLayout
@@ -71,6 +70,12 @@ private[delta43x] case class GpuDelta43xRowTrackingRead(
       rapidsConf: RapidsConf,
       metrics: Map[String, GpuMetric],
       options: Map[String, String]): GpuParquetPartitionReaderFactory = {
+    // A scan copied for range sampling can prune or move the generated column.
+    val rowIndexColumn = readDataSchema.fields.indexWhere {
+      case FileSourceGeneratedMetadataStructField(_, internalName) =>
+        internalName == ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME
+      case _ => false
+    }
     GpuParquetPartitionReaderFactory(sqlConf, broadcastedConf, dataSchema, readDataSchema,
       partitionSchema, filters.toArray, rapidsConf, metrics, options,
       rowIndexColumn = rowIndexColumn)
@@ -180,12 +185,7 @@ private[delta43x] object GpuDelta43xRowTrackingRead {
           val constantSchema = StructType(constants.map { attr =>
             StructField(attr.name, attr.dataType, attr.nullable)
           })
-          val rowIndexColumn = scan.requiredSchema.fields.indexWhere {
-            case FileSourceGeneratedMetadataStructField(_, internalName) =>
-              generatedFields.get(internalName).contains(ParquetFileFormat.ROW_INDEX)
-            case _ => false
-          }
-          Some(GpuDelta43xRowTrackingRead(format, constantSchema, rowIndexColumn))
+          Some(GpuDelta43xRowTrackingRead(format, constantSchema))
         } else {
           None
         }
