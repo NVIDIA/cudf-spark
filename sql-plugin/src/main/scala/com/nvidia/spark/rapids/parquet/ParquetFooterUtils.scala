@@ -23,7 +23,7 @@ import java.util.{Arrays, Collections}
 import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.{GpuMetric, HostAlloc, NvtxRegistry, PerfIOConf, RapidsConf}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.fileio.{CachedRapidsInputFile, CacheKey}
+import com.nvidia.spark.rapids.fileio.{BaseColumnarInputFile, CachedColumnarInputFile}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.apache.hadoop.fs.Path
@@ -138,7 +138,11 @@ object ParquetFooterUtils {
       inputFile: RapidsInputFile,
       metrics: Map[String, GpuMetric],
       readFooterBuffer: => HostMemoryBuffer): HostMemoryBuffer = {
-    CachedRapidsInputFile.wrap(inputFile, metrics)
-      .getOrLoad(CacheKey.footer(), () => readFooterBuffer)
+    val loadFooter = () => readFooterBuffer
+    val uncached = new BaseColumnarInputFile[Unit](inputFile, metrics) {
+      override def readFooterBuffer(): HostMemoryBuffer = loadFooter()
+      override def parseFooter(footerBuffer: HostMemoryBuffer): Unit = ()
+    }
+    CachedColumnarInputFile.wrap(uncached, metrics).readFooterBuffer()
   }
 }

@@ -38,7 +38,7 @@ import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.SchemaUtils._
-import com.nvidia.spark.rapids.filecache.FileCache
+import com.nvidia.spark.rapids.fileio.{CachedColumnarInputFile, OrcColumnarInputFile}
 import com.nvidia.spark.rapids.io.async._
 import com.nvidia.spark.rapids.jni.{CastStrings, GpuTimeZoneDB, RmmSpark}
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
@@ -2117,6 +2117,10 @@ private[rapids] object GpuOrcTailReader {
       inputFile: RapidsInputFile): ByteBuffer = {
     GpuOrcFileFilterHandler.readOrcTailBuffer(filePath, inputFile)
   }
+
+  def loadOrcTailFromBuffer(bb: ByteBuffer): OrcTail = {
+    GpuOrcFileFilterHandler.loadOrcTailFromBuffer(bb)
+  }
 }
 
 private object GpuOrcFileFilterHandler {
@@ -2127,40 +2131,11 @@ private object GpuOrcFileFilterHandler {
       filePath: Path,
       inputFile: RapidsInputFile,
       metrics: Map[String, GpuMetric]): OrcTail = {
-    val cachedFooter = FileCache.get.getFooter(inputFile)
-    val bb = cachedFooter.map { hmb =>
-      // ORC can only deal with on-heap buffers
-      val hmbLength = hmb.getLength
-      val bb = withResource(hmb) { _ =>
-        val bb = ByteBuffer.allocate(hmbLength.toInt)
-        hmb.getBytes(bb.array(), 0, 0, hmbLength.toInt)
-        bb
-      }
-      metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_HITS, NoopMetric) += 1
-      metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_HITS_SIZE, NoopMetric) += hmbLength
-      bb
-    }.getOrElse {
-      metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_MISSES, NoopMetric) += 1
-      val bb = readOrcTailBuffer(filePath, inputFile)
-      val bbSize = bb.remaining()
-      metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_MISSES_SIZE, NoopMetric) += bbSize
-      // footer was not cached, so try to cache it
-      // If we get a filecache token then we can complete the caching by providing the data.
-      // If we do not get a token then we should not cache this data.
-      val cacheToken = FileCache.get.startFooterCache(inputFile)
-      cacheToken.foreach { t =>
-        val hmb = closeOnExcept(HostMemoryBuffer.allocate(bbSize, false)) { hmb =>
-          hmb.setBytes(0, bb.array(), 0, bbSize)
-          hmb
-        }
-        t.complete(hmb)
-      }
-      bb
-    }
-    loadOrcTailFromBuffer(bb)
+    CachedColumnarInputFile.wrap(
+      new OrcColumnarInputFile(inputFile, filePath, metrics), metrics).readFooter()
   }
 
-  private def loadOrcTailFromBuffer(bb: ByteBuffer): OrcTail = {
+  def loadOrcTailFromBuffer(bb: ByteBuffer): OrcTail = {
     if (bb.remaining == 0) {
       buildEmptyTail()
     } else {

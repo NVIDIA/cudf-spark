@@ -21,35 +21,26 @@ import java.io.IOException;
 import java.util.List;
 import java.util.function.Function;
 
-import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
-import com.nvidia.spark.rapids.fileio.CacheKey;
-import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile;
-import com.nvidia.spark.rapids.iceberg.parquet.converter.ToIcebergShaded;
+import com.nvidia.spark.rapids.fileio.CachedColumnarInputFile;
+import com.nvidia.spark.rapids.fileio.ColumnarInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
-import com.nvidia.spark.rapids.parquet.HMBInputFile;
-import com.nvidia.spark.rapids.parquet.ParquetFooterUtils;
 import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.BloomFilterReader;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.FileMetaData;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.FileMetaData.EncryptionType;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ParquetMetadata;
-import org.apache.iceberg.shaded.org.apache.parquet.io.InputFile;
 import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
-import org.apache.iceberg.shaded.org.apache.parquet.io.SeekableInputStream;
 
 /**
  * Metadata needed by GPU Iceberg scans. Footers, dictionaries, and bloom filters are served
- * through {@link CachedRapidsInputFile} (backed directly by {@code FileCache}) without opening
- * a CPU ParquetFileReader. The parsed footer is retained by this reader.
+ * transparently through {@link ColumnarInputFile} (wrapped with {@link CachedColumnarInputFile})
+ * without opening a CPU ParquetFileReader. The parsed footer is retained by this reader.
  * Each scan task owns a reader and its codec factory; dictionary stores must close before the reader.
  */
 public final class GpuParquetFileReader implements Closeable {
-  private final CachedRapidsInputFile inputFile;
-  private final Path filePath;
+  private final ColumnarInputFile<ParquetMetadata> inputFile;
   private final ParquetReadOptions options;
   private ParquetMetadata footer;
 
@@ -60,27 +51,24 @@ public final class GpuParquetFileReader implements Closeable {
 
   public GpuParquetFileReader(RapidsInputFile inputFile, Path filePath,
       ParquetReadOptions options, scala.collection.immutable.Map<String, GpuMetric> metrics) {
-    this.inputFile = CachedRapidsInputFile.wrap(inputFile, metrics);
-    this.filePath = filePath;
+    this(CachedColumnarInputFile.wrap(
+        new IcebergParquetColumnarInputFile(inputFile, filePath, options, metrics), metrics),
+        options);
+  }
+
+  public GpuParquetFileReader(ColumnarInputFile<ParquetMetadata> inputFile,
+      ParquetReadOptions options) {
+    this.inputFile = inputFile;
     this.options = options;
   }
 
   public ParquetMetadata getFooter() {
     if (footer == null) {
-      try (HostMemoryBuffer buffer = inputFile.getOrLoad(CacheKey.footer(),
-          () -> ParquetFooterUtils.readFooterBufferFromInputFile(
-              inputFile.getDelegate(), filePath))) {
-        InputFile footerFile = ToIcebergShaded.shade(new HMBInputFile(buffer));
-        try (SeekableInputStream stream = footerFile.newStream()) {
-          // The public parser preserves schema, key-value metadata and the options' split filter.
-          ParquetMetadata parsed = ParquetFileReader.readFooter(footerFile, options, stream);
-          if (parsed.getFileMetaData().getEncryptionType() != EncryptionType.UNENCRYPTED) {
-            throw new UnsupportedOperationException("GPU Iceberg does not support encrypted Parquet");
-          }
-          footer = parsed;
-        }
+      try {
+        footer = inputFile.readFooter();
       } catch (IOException failure) {
-        throw new ParquetDecodingException("Unable to read file footer: " + inputFile.path(), failure);
+        throw new ParquetDecodingException(
+            "Unable to read file footer: " + inputFile.path(), failure);
       }
     }
     return footer;

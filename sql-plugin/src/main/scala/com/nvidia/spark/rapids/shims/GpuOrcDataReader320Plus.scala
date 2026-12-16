@@ -15,14 +15,15 @@
  */
 package com.nvidia.spark.rapids.shims
 
-import java.io.EOFException
 import java.nio.ByteBuffer
-import java.nio.channels.SeekableByteChannel
+
+import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.Arm.closeOnExcept
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
+import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.apache.hadoop.hive.common.io.DiskRangeList
 import org.apache.orc.OrcProto
 import org.apache.orc.impl.{BufferChunk, BufferChunkList, DataReaderProperties, InStream, OrcCodecPool}
@@ -31,53 +32,6 @@ abstract class GpuOrcDataReader320Plus(
     props: DataReaderProperties,
     inputFile: RapidsInputFile,
     metrics: Map[String, GpuMetric]) extends GpuOrcDataReaderBase(props, inputFile, metrics) {
-
-  private class BufferChunkLoader(useDirect: Boolean) extends BlockLoader {
-    override def loadRemoteBlocks(
-        first: DiskRangeList,
-        last: DiskRangeList,
-        data: ByteBuffer): DiskRangeList = {
-      var current = first
-      val offset = current.getOffset
-      while (current ne last.next) {
-        val buffer = if (current eq last) data else data.duplicate()
-        buffer.position((current.getOffset - offset).toInt)
-        buffer.limit((current.getEnd - offset).toInt)
-        current.asInstanceOf[BufferChunk].setChunk(buffer)
-        // see if the filecache wants any of this data
-        val cacheToken = fileCache.startDataRangeCache(inputFile,
-          current.getOffset, current.getLength)
-        cacheToken.foreach { token =>
-          val hmb = closeOnExcept(HostMemoryBuffer.allocate(current.getLength, false)) { hmb =>
-            hmb.setBytes(0, buffer.array(),
-              buffer.arrayOffset() + buffer.position(), current.getLength)
-            hmb
-          }
-          token.complete(hmb)
-        }
-        current = current.next
-      }
-      current
-    }
-
-    override def loadCachedBlock(
-        chunk: DiskRangeList,
-        channel: SeekableByteChannel): DiskRangeList = {
-      val buffer = if (useDirect) {
-        ByteBuffer.allocateDirect(chunk.getLength)
-      } else {
-        ByteBuffer.allocate(chunk.getLength)
-      }
-      while (buffer.remaining() > 0) {
-        if (channel.read(buffer) < 0) {
-          throw new EOFException(s"Unexpected EOF while reading cached block for $filePathString")
-        }
-      }
-      buffer.flip()
-      chunk.asInstanceOf[BufferChunk].setChunk(buffer)
-      chunk
-    }
-  }
 
   override protected def parseStripeFooter(buf: ByteBuffer, size: Int): OrcProto.StripeFooter = {
     OrcProto.StripeFooter.parseFrom(
@@ -89,17 +43,45 @@ abstract class GpuOrcDataReader320Plus(
 
   override def readFileData(chunks: BufferChunkList, forceDirect: Boolean): BufferChunkList = {
     if (chunks != null) {
-      readDiskRanges(chunks.get, new BufferChunkLoader(forceDirect))
+      val planned = new ArrayBuffer[(BufferChunk, Long, Int)]
+      val ranges = new ArrayBuffer[CopyRange]
+      var totalSize = 0L
+      var current: DiskRangeList = chunks.get
+      while (current != null) {
+        val len = current.getLength
+        if (len > 0) {
+          planned += ((current.asInstanceOf[BufferChunk], totalSize, len))
+          ranges += new CopyRange(current.getOffset, len, totalSize)
+          totalSize += len
+        }
+        current = current.next
+      }
+      if (ranges.nonEmpty) {
+        withResource(HostMemoryBuffer.allocate(totalSize, false)) { hmb =>
+          readRangesToHostMemory(hmb, ranges.toSeq)
+          planned.foreach { case (chunk, outputOffset, len) =>
+            val buffer = if (forceDirect) {
+              val direct = ByteBuffer.allocateDirect(len)
+              direct.put(hmb.asByteBuffer(outputOffset, len))
+              direct.flip()
+              direct
+            } else {
+              val bytes = new Array[Byte](len)
+              hmb.getBytes(bytes, 0, outputOffset, len)
+              ByteBuffer.wrap(bytes)
+            }
+            chunk.setChunk(buffer)
+          }
+        }
+      }
     }
     chunks
   }
 
   override def close(): Unit = {
     if (compression.getCodec != null) {
-      if (compression.getCodec != null) {
-        OrcCodecPool.returnCodec(compression.getCodec.getKind, compression.getCodec)
-        compression.withCodec(null)
-      }
+      OrcCodecPool.returnCodec(compression.getCodec.getKind, compression.getCodec)
+      compression.withCodec(null)
     }
     super.close()
   }

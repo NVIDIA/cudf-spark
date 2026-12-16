@@ -33,7 +33,7 @@ import com.codahale.metrics.MetricRegistry
 import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric, NoopMetric, SparkQueryCompareTestSuite}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.filecache.{FileCache, FileCacheConf, FileCacheManager}
-import com.nvidia.spark.rapids.fileio.CachedRapidsInputFile
+import com.nvidia.spark.rapids.fileio.CachedColumnarInputFile
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopInputFile
 import com.nvidia.spark.rapids.jni.fileio.{RapidsInputFile, SeekableInputStream}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
@@ -243,10 +243,13 @@ class GpuParquetFileReaderCacheSuite extends SparkQueryCompareTestSuite {
           HadoopInputFile.create(path, spark.sparkContext.hadoopConfiguration))
         val cache = new InMemoryFileCache
 
+        val options = ParquetReadOptions.builder().build()
         val metrics1 = newCacheMetrics()
         val first = withResource(new GpuParquetFileReader(
-            new CachedRapidsInputFile(counting, cache, metrics1),
-            path, ParquetReadOptions.builder().build(), metrics1)) { reader =>
+            CachedColumnarInputFile.wrap(
+              new IcebergParquetColumnarInputFile(counting, path, options, metrics1),
+              cache, metrics1),
+            options)) { reader =>
           readAllMetadata(reader)
         }
         assert(first == ((4, true, false)))
@@ -263,8 +266,10 @@ class GpuParquetFileReaderCacheSuite extends SparkQueryCompareTestSuite {
 
         val metrics2 = newCacheMetrics()
         val second = withResource(new GpuParquetFileReader(
-            new CachedRapidsInputFile(counting, cache, metrics2),
-            path, ParquetReadOptions.builder().build(), metrics2)) { reader =>
+            CachedColumnarInputFile.wrap(
+              new IcebergParquetColumnarInputFile(counting, path, options, metrics2),
+              cache, metrics2),
+            options)) { reader =>
           readAllMetadata(reader)
         }
         assert(second == first)
@@ -299,10 +304,13 @@ class GpuParquetFileReaderCacheSuite extends SparkQueryCompareTestSuite {
               HadoopInputFile.create(path, spark.sparkContext.hadoopConfiguration))
 
             // Pass 1 misses and populates the real RocksDB-backed FileCacheManager.
+            val options = ParquetReadOptions.builder().build()
             val metrics1 = newCacheMetrics()
             val first = withResource(new GpuParquetFileReader(
-                new CachedRapidsInputFile(counting, realCache, metrics1),
-                path, ParquetReadOptions.builder().build(), metrics1)) { reader =>
+                CachedColumnarInputFile.wrap(
+                  new IcebergParquetColumnarInputFile(counting, path, options, metrics1),
+                  realCache, metrics1),
+                options)) { reader =>
               readAllMetadata(reader)
             }
             assert(first == ((4, true, false)))
@@ -323,8 +331,10 @@ class GpuParquetFileReaderCacheSuite extends SparkQueryCompareTestSuite {
               val beforeVec = counting.vectoredReads
               metrics2 = newCacheMetrics()
               val second = withResource(new GpuParquetFileReader(
-                  new CachedRapidsInputFile(counting, realCache, metrics2),
-                  path, ParquetReadOptions.builder().build(), metrics2)) { reader =>
+                  CachedColumnarInputFile.wrap(
+                    new IcebergParquetColumnarInputFile(counting, path, options, metrics2),
+                    realCache, metrics2),
+                  options)) { reader =>
                 readAllMetadata(reader)
               }
               assert(second == first)

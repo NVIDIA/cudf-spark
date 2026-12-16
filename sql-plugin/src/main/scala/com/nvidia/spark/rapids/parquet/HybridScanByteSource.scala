@@ -17,7 +17,9 @@
 package com.nvidia.spark.rapids.parquet
 
 import java.io.{File, FileNotFoundException}
+import java.util.{List => JList}
 
+import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{ByteRange, DeviceMemoryBuffer, HostMemoryBuffer}
@@ -26,14 +28,12 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
-import com.nvidia.spark.rapids.filecache.FileCache
-import com.nvidia.spark.rapids.fileio.ResolvingRapidsFileIO
+import com.nvidia.spark.rapids.fileio.{CachedColumnarInputFile, ParquetColumnarInputFile, ResolvingRapidsFileIO}
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.jni.NativeFileSource
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import com.nvidia.spark.rapids.parquet.HybridScanPipeline.HostBufferLayout
-import com.nvidia.spark.rapids.parquet.ParquetPartitionReader.LocalCopy
 import org.apache.hadoop.fs.{FileSystem, Path, RawLocalFileSystem}
 
 import org.apache.spark.{SparkConf, SparkEnv}
@@ -117,38 +117,32 @@ private[parquet] class HybridScanFileByteSource(
       buffer: HostMemoryBuffer,
       ranges: Array[ByteRange],
       layout: HostBufferLayout): Unit = {
-    val remoteRanges = new ArrayBuffer[CopyRange](ranges.length)
-    withResource(new ArrayBuffer[LocalCopy](ranges.length)) { cachedRanges =>
-      layout.fileOrder.foreach { i =>
-        val offset = ranges(i).offset()
-        val size = ranges(i).size()
-        // An empty range has nothing to read but still owns a slot in the result, so that the
-        // caller can keep passing the buffers to the reader in the order it asked for them.
-        if (size > 0) {
-          FileCache.get.getDataRangeChannel(inputFile, offset, size) match {
-            case Some(channel) => cachedRanges += LocalCopy(channel, size, layout.offsets(i))
-            case None => remoteRanges += new CopyRange(offset, size, layout.offsets(i))
-          }
-        }
-      }
-      val out = new HostMemoryOutputStream(buffer)
-      cachedRanges.foreach { cached =>
-        execMetrics.getOrElse(FILECACHE_DATA_RANGE_HITS, NoopMetric) += 1
-        execMetrics.getOrElse(FILECACHE_DATA_RANGE_HITS_SIZE, NoopMetric) += cached.length
-        execMetrics.getOrElse(FILECACHE_DATA_RANGE_READ_TIME, NoopMetric).ns {
-          out.seek(cached.outputOffset)
-          out.copyFromChannel(cached.channel, cached.length)
-        }
+    val copyRanges = new ArrayBuffer[CopyRange](ranges.length)
+    layout.fileOrder.foreach { i =>
+      val size = ranges(i).size()
+      // An empty range has nothing to read but still owns a slot in the result, so that the
+      // caller can keep passing the buffers to the reader in the order it asked for them.
+      if (size > 0) {
+        copyRanges += new CopyRange(ranges(i).offset(), size, layout.offsets(i))
       }
     }
-    if (remoteRanges.nonEmpty) {
-      rangeReader.readToHost(inputFile, buffer, GpuParquetScan.coalesceReads(remoteRanges.toSeq))
-      remoteRanges.foreach { range =>
-        execMetrics.getOrElse(FILECACHE_DATA_RANGE_MISSES, NoopMetric) += 1
-        execMetrics.getOrElse(FILECACHE_DATA_RANGE_MISSES_SIZE, NoopMetric) += range.getLength
-        FileCache.get.startDataRangeCache(inputFile, range.getInputOffset, range.getLength)
-            .foreach(_.complete(buffer.slice(range.getOutputOffset, range.getLength)))
+    if (copyRanges.nonEmpty) {
+      val uncached = rangeReader match {
+        case _: RapidsFileIORangeReader =>
+          new ParquetColumnarInputFile(inputFile, filePath, execMetrics)
+        case _ =>
+          // Delegate coalesced remote reads to rangeReader (e.g. KvikIO) while keeping FileCache
+          // hits/misses in CachedColumnarInputFile. Exclude READ_FS_TIME on BaseColumnarInputFile
+          // because NativeFileRangeReader.readToHost already times its own native read.
+          new ParquetColumnarInputFile(inputFile, filePath, execMetrics - READ_FS_TIME) {
+            override protected def readCoalescedChunks(
+                output: HostMemoryBuffer,
+                coalescedRanges: JList[CopyRange]): Unit = {
+              rangeReader.readToHost(rawInputFile(), output, coalescedRanges.asScala.toSeq)
+            }
+          }
       }
+      CachedColumnarInputFile.wrap(uncached, execMetrics).readChunks(buffer, copyRanges.asJava)
     }
   }
 
@@ -252,7 +246,11 @@ private[parquet] class RapidsFileIORangeReader(execMetrics: Map[String, GpuMetri
       inputFile: RapidsInputFile,
       buffer: HostMemoryBuffer,
       ranges: Seq[CopyRange]): Unit = {
-    GpuParquetScan.readRangesToHostMemory(inputFile, buffer, ranges, execMetrics)
+    if (ranges.nonEmpty) {
+      execMetrics.getOrElse(READ_FS_TIME, NoopMetric).ns {
+        inputFile.readVectored(buffer, ranges.asJava)
+      }
+    }
   }
 }
 

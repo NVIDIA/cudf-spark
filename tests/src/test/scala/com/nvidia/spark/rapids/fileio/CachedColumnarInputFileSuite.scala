@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids.fileio
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
+import java.nio.charset.StandardCharsets
 import java.util.{List => JList, OptionalLong}
 
 import scala.collection.JavaConverters._
@@ -33,9 +34,10 @@ import com.nvidia.spark.rapids.jni.fileio.{RapidsInputFile, SeekableInputStream}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.scalatest.funsuite.AnyFunSuite
 
-class CachedRapidsInputFileSuite extends AnyFunSuite {
+class CachedColumnarInputFileSuite extends AnyFunSuite {
 
-  private class ByteArrayChannel(data: Array[Byte]) extends SeekableByteChannel {
+  private class ByteArrayChannel(data: Array[Byte], onClose: () => Unit)
+      extends SeekableByteChannel {
     private var pos = 0
     private var open = true
 
@@ -58,13 +60,20 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
     override def size(): Long = data.length.toLong
     override def truncate(size: Long): SeekableByteChannel = throw new UnsupportedOperationException
     override def isOpen: Boolean = open
-    override def close(): Unit = { open = false }
+    override def close(): Unit = {
+      if (open) {
+        open = false
+        onClose()
+      }
+    }
   }
 
   private class InMemoryFileCache extends FileCache {
     private val footers = mutable.HashMap.empty[String, Array[Byte]]
     private val ranges = mutable.HashMap.empty[(String, Long, Long), Array[Byte]]
     var cancelledTokens = 0
+    var openChannels = 0
+    var maxOpenChannels = 0
 
     override def getFooter(file: RapidsInputFile): Option[HostMemoryBuffer] = {
       footers.get(file.path()).map { bytes =>
@@ -91,7 +100,11 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
         file: RapidsInputFile,
         offset: Long,
         length: Long): Option[SeekableByteChannel] = {
-      ranges.get((file.path(), offset, length)).map(new ByteArrayChannel(_))
+      ranges.get((file.path(), offset, length)).map { bytes =>
+        openChannels += 1
+        maxOpenChannels = math.max(maxOpenChannels, openChannels)
+        new ByteArrayChannel(bytes, () => { openChannels -= 1 })
+      }
     }
 
     override def startDataRangeCache(
@@ -136,6 +149,30 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
     }
   }
 
+  private class StringFooterColumnarFile(
+      raw: RapidsInputFile,
+      footerPayload: Array[Byte],
+      metrics: Map[String, GpuMetric],
+      failFooter: Boolean = false) extends BaseColumnarInputFile[String](raw, metrics) {
+    var footerReads = 0
+    var footerParses = 0
+
+    override def readFooterBuffer(): HostMemoryBuffer = {
+      footerReads += 1
+      if (failFooter) {
+        throw new IOException("footer boom")
+      }
+      val buf = HostMemoryBuffer.allocate(footerPayload.length, false)
+      buf.setBytes(0L, footerPayload, 0, footerPayload.length)
+      buf
+    }
+
+    override def parseFooter(footerBuffer: HostMemoryBuffer): String = {
+      footerParses += 1
+      new String(readBytes(footerBuffer), StandardCharsets.UTF_8)
+    }
+  }
+
   private def newMetrics(): Map[String, GpuMetric] = Map(
     GpuMetric.FILECACHE_FOOTER_HITS -> new LocalGpuMetric,
     GpuMetric.FILECACHE_FOOTER_HITS_SIZE -> new LocalGpuMetric,
@@ -146,7 +183,8 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
     GpuMetric.FILECACHE_DATA_RANGE_HITS_SIZE -> new LocalGpuMetric,
     GpuMetric.FILECACHE_DATA_RANGE_MISSES -> new LocalGpuMetric,
     GpuMetric.FILECACHE_DATA_RANGE_MISSES_SIZE -> new LocalGpuMetric,
-    GpuMetric.FILECACHE_DATA_RANGE_READ_TIME -> new LocalGpuMetric
+    GpuMetric.FILECACHE_DATA_RANGE_READ_TIME -> new LocalGpuMetric,
+    GpuMetric.READ_FS_TIME -> new LocalGpuMetric
   )
 
   private def readBytes(buf: HostMemoryBuffer): Array[Byte] = {
@@ -155,103 +193,84 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
     out
   }
 
-  test("footer CacheKey misses once, populates FileCache, and hits without calling loader") {
+  test("readFooterBuffer and readFooter miss once, populate FileCache, and hit transparently") {
     val cache = new InMemoryFileCache
     val metrics = newMetrics()
+    val expected = "PAR1footer-payloadPAR1"
     val raw = new RecordingInputFile("memory:///footer.parquet", Array.tabulate[Byte](64)(_.toByte))
-    val cached = new CachedRapidsInputFile(raw, cache, metrics)
-    val expected = "PAR1footer-payloadPAR1".getBytes("UTF-8")
-    var loaderCalls = 0
+    val uncached = new StringFooterColumnarFile(
+      raw, expected.getBytes(StandardCharsets.UTF_8), metrics)
+    val file: ColumnarInputFile[String] = CachedColumnarInputFile.wrap(uncached, cache, metrics)
 
-    def loadFooter(): HostMemoryBuffer = {
-      loaderCalls += 1
-      val buf = HostMemoryBuffer.allocate(expected.length, false)
-      buf.setBytes(0L, expected, 0, expected.length)
-      buf
+    withResource(file.readFooterBuffer()) { first =>
+      assert(new String(readBytes(first), StandardCharsets.UTF_8) == expected)
     }
-
-    withResource(cached.getOrLoad(CacheKey.footer(), () => loadFooter())) { first =>
-      assert(readBytes(first).sameElements(expected))
-    }
-    assert(loaderCalls == 1)
+    assert(uncached.footerReads == 1)
+    assert(uncached.footerParses == 0)
     assert(metrics(GpuMetric.FILECACHE_FOOTER_MISSES).value == 1L)
     assert(metrics(GpuMetric.FILECACHE_FOOTER_MISSES_SIZE).value == expected.length.toLong)
     assert(metrics(GpuMetric.FILECACHE_FOOTER_HITS).value == 0L)
 
-    withResource(cached.getOrLoad(CacheKey.footer(), () => loadFooter())) { second =>
-      assert(readBytes(second).sameElements(expected))
-    }
-    assert(loaderCalls == 1)
+    // Parsed readFooter() hits the cached buffer without calling delegate.readFooterBuffer().
+    assert(file.readFooter() == expected)
+    assert(uncached.footerReads == 1)
+    assert(uncached.footerParses == 1)
     assert(metrics(GpuMetric.FILECACHE_FOOTER_HITS).value == 1L)
     assert(metrics(GpuMetric.FILECACHE_FOOTER_HITS_SIZE).value == expected.length.toLong)
     assert(metrics(GpuMetric.FILECACHE_FOOTER_MISSES).value == 1L)
   }
 
-  test("footer CacheKey cancels token when loader throws") {
+  test("readFooterBuffer cancels FileCache token when delegate throws") {
     val cache = new InMemoryFileCache
     val metrics = newMetrics()
     val raw = new RecordingInputFile("memory:///err.parquet", Array.fill[Byte](16)(1))
-    val cached = new CachedRapidsInputFile(raw, cache, metrics)
+    val uncached = new StringFooterColumnarFile(raw, Array.emptyByteArray, metrics,
+      failFooter = true)
+    val file: ColumnarInputFile[String] = CachedColumnarInputFile.wrap(uncached, cache, metrics)
 
-    intercept[IOException] {
-      cached.getOrLoad(CacheKey.footer(), () => throw new IOException("boom"))
-    }
+    intercept[IOException](file.readFooter())
     assert(cache.cancelledTokens == 1)
     assert(metrics(GpuMetric.FILECACHE_FOOTER_HITS).value == 0L)
   }
 
-  test("dataRange CacheKey and readVectored serve hits with zero remote reads") {
+  test("readChunks serves hits with zero remote reads and keeps at most one open channel") {
     val data = Array.tabulate[Byte](128)(i => (i * 3).toByte)
     val cache = new InMemoryFileCache
     val metrics = newMetrics()
     val raw = new RecordingInputFile("memory:///ranges.parquet", data)
-    val cached = new CachedRapidsInputFile(raw, cache, metrics)
+    val file: ColumnarInputFile[String] = CachedColumnarInputFile.wrap(
+      new StringFooterColumnarFile(raw, Array.emptyByteArray, metrics), cache, metrics)
 
-    // Test single dataRange CacheKey via getOrLoad.
-    var loadCount = 0
-    def loadSlice(): HostMemoryBuffer = {
-      loadCount += 1
-      val buf = HostMemoryBuffer.allocate(16, false)
-      buf.setBytes(0L, data, 8, 16)
-      buf
-    }
-    withResource(cached.getOrLoad(CacheKey.dataRange(8L, 16L), () => loadSlice())) { first =>
-      assert(readBytes(first).sameElements(data.slice(8, 24)))
-    }
-    withResource(cached.getOrLoad(CacheKey.dataRange(8L, 16L), () => loadSlice())) { second =>
-      assert(readBytes(second).sameElements(data.slice(8, 24)))
-    }
-    assert(loadCount == 1)
-    assert(metrics(GpuMetric.FILECACHE_DATA_RANGE_MISSES).value == 1L)
-    assert(metrics(GpuMetric.FILECACHE_DATA_RANGE_HITS).value == 1L)
-
-    // Test readVectored miss -> hit with zero delegate calls on pass 2.
     val ranges = Seq(new CopyRange(32L, 16L, 0L), new CopyRange(64L, 24L, 16L)).asJava
     withResource(HostMemoryBuffer.allocate(40, false)) { out1 =>
-      cached.readVectored(out1, ranges)
+      file.readChunks(out1, ranges)
       assert(readBytes(out1).sameElements(data.slice(32, 48) ++ data.slice(64, 88)))
     }
     assert(raw.vectoredCalls.size == 1)
+    assert(metrics(GpuMetric.READ_FS_TIME).value > 0L)
 
     withResource(HostMemoryBuffer.allocate(40, false)) { out2 =>
-      cached.readVectored(out2, ranges)
+      file.readChunks(out2, ranges)
       assert(readBytes(out2).sameElements(data.slice(32, 48) ++ data.slice(64, 88)))
     }
     assert(raw.vectoredCalls.size == 1)
-    assert(metrics(GpuMetric.FILECACHE_DATA_RANGE_HITS).value == 3L)
+    assert(cache.maxOpenChannels == 1)
+    assert(cache.openChannels == 0)
+    assert(metrics(GpuMetric.FILECACHE_DATA_RANGE_HITS).value == 2L)
     assert(metrics(GpuMetric.FILECACHE_DATA_RANGE_READ_TIME).value > 0L)
   }
 
-  test("readVectored coalesces contiguous remote misses and caches each range individually") {
+  test("readChunks coalesces contiguous remote misses and caches each range individually") {
     val data = Array.tabulate[Byte](64)(i => (i + 1).toByte)
     val cache = new InMemoryFileCache
     val metrics = newMetrics()
     val raw = new RecordingInputFile("memory:///coalesce.parquet", data)
-    val cached = new CachedRapidsInputFile(raw, cache, metrics)
+    val file: ColumnarInputFile[String] = CachedColumnarInputFile.wrap(
+      new StringFooterColumnarFile(raw, Array.emptyByteArray, metrics), cache, metrics)
 
     // Pre-populate range [20, 30) in FileCache.
     withResource(HostMemoryBuffer.allocate(10, false)) { warm =>
-      cached.readVectored(warm, Seq(new CopyRange(20L, 10L, 0L)).asJava)
+      file.readChunks(warm, Seq(new CopyRange(20L, 10L, 0L)).asJava)
     }
     assert(raw.vectoredCalls.size == 1)
 
@@ -262,7 +281,7 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
       new CopyRange(0L, 10L, 0L),
       new CopyRange(20L, 10L, 20L)).asJava
     withResource(HostMemoryBuffer.allocate(40, false)) { out =>
-      cached.readVectored(out, mixed)
+      file.readChunks(out, mixed)
       assert(readBytes(out).sameElements(data.slice(0, 40)))
     }
 
@@ -273,24 +292,26 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
 
     // Follow-up read of [10,20) alone must hit FileCache with zero additional remote reads.
     withResource(HostMemoryBuffer.allocate(10, false)) { sub =>
-      cached.readVectored(sub, Seq(new CopyRange(10L, 10L, 0L)).asJava)
+      file.readChunks(sub, Seq(new CopyRange(10L, 10L, 0L)).asJava)
       assert(readBytes(sub).sameElements(data.slice(10, 20)))
     }
     assert(raw.vectoredCalls.size == 2)
     assert(metrics(GpuMetric.FILECACHE_DATA_RANGE_HITS).value == 2L)
   }
 
-  test("readVectored does not coalesce non-contiguous output slots or overlapping inputs") {
+  test("readChunks does not coalesce non-contiguous output slots or overlapping inputs") {
     val data = Array.tabulate[Byte](64)(i => (i + 10).toByte)
     val cache = new InMemoryFileCache
+    val metrics = newMetrics()
     val raw = new RecordingInputFile("memory:///gaps.parquet", data)
-    val cached = new CachedRapidsInputFile(raw, cache, newMetrics())
+    val file: ColumnarInputFile[String] = CachedColumnarInputFile.wrap(
+      new StringFooterColumnarFile(raw, Array.emptyByteArray, metrics), cache, metrics)
 
     // Contiguous input [0,10) and [10,20), but output has a 30-byte gap [10..40).
     val gapped = Seq(new CopyRange(0L, 10L, 0L), new CopyRange(10L, 10L, 40L)).asJava
     withResource(HostMemoryBuffer.allocate(50, false)) { out =>
       out.setBytes(0L, new Array[Byte](50), 0, 50)
-      cached.readVectored(out, gapped)
+      file.readChunks(out, gapped)
       val actual = readBytes(out)
       assert(actual.slice(0, 10).sameElements(data.slice(0, 10)))
       assert(actual.slice(10, 40).forall(_ == 0))
@@ -301,7 +322,7 @@ class CachedRapidsInputFileSuite extends AnyFunSuite {
     // Overlapping input [20,30) and [25,35) must stay separate.
     val overlapping = Seq(new CopyRange(20L, 10L, 0L), new CopyRange(25L, 10L, 10L)).asJava
     withResource(HostMemoryBuffer.allocate(20, false)) { out =>
-      cached.readVectored(out, overlapping)
+      file.readChunks(out, overlapping)
       assert(readBytes(out).sameElements(data.slice(20, 30) ++ data.slice(25, 35)))
     }
     assert(raw.vectoredCalls.last == Seq((20L, 10L, 0L), (25L, 10L, 10L)))
