@@ -128,12 +128,24 @@ def test_delta_row_tracking_perfile(row_tracking_table, dv_pushdown):
     })
     tracking = ("_metadata.row_id AS tracking_id",
                 "_metadata.row_commit_version AS tracking_version")
+
+    def assert_scan_format(gpu_plan, expected_formats):
+        formats = [node.relation().fileFormat().getClass().getSimpleName()
+                   for node in collect_plan_nodes(gpu_plan, include_wrapped=True)
+                   if node.getClass().getSimpleName() == "GpuFileSourceScanExec"]
+        assert len(formats) == 1
+        assert formats[0] in expected_formats
+
+    def assert_ordinary_scan(_, gpu_plan):
+        assert_scan_format(gpu_plan, {"GpuDelta4xParquetFileFormat", "GpuDeltaParquetFileFormat2"})
+
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         lambda spark: _read(spark, row_tracking_table).select("id", "row_id", "base_row_id", "p"),
         exist_classes="GpuFileSourceScanExec", non_exist_classes="FileSourceScanExec",
-        conf=conf, require_non_empty=True)
+        conf=conf, require_non_empty=True, gpu_plan_assertion=assert_ordinary_scan)
 
     def assert_tracking_projection(_, gpu_plan):
+        assert_scan_format(gpu_plan, {"GpuDelta43xRowTrackingRead"})
         coalesces = 0
         for node in collect_plan_nodes(gpu_plan, include_wrapped=True):
             if node.getClass().getSimpleName() == "GpuProjectExec":

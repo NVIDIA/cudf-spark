@@ -760,11 +760,10 @@ object GpuFileSourceScanExec {
     }
   }
 
-  def convertFileFormat(relation: HadoopFsRelation, rapidsConf: RapidsConf): FileFormat = {
-    val format = relation.fileFormat
-    val cls = format.getClass
+  def convertFileFormat(meta: SparkPlanMeta[FileSourceScanExec]): FileFormat = {
+    val cls = meta.wrapped.relation.fileFormat.getClass
     if (ExternalSource.isSupportedFormat(cls)) {
-      ExternalSource.getReadFileFormat(relation, rapidsConf)
+      ExternalSource.getReadFileFormat(meta)
     } else if (classOf[CSVFileFormat].isAssignableFrom(cls)) {
       new GpuReadCSVFileFormat
     } else if (GpuOrcFileFormat.isSparkOrcFormat(cls)) {

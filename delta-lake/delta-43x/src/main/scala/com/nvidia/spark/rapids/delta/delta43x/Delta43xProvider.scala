@@ -340,9 +340,14 @@ object Delta43xProvider extends DeltaProviderBase with Logging {
     }
   }
 
+  override def supportsRowTrackingRead(meta: SparkPlanMeta[FileSourceScanExec]): Boolean =
+    GpuDelta43xRowTrackingRead.getReadInfo(meta).isDefined
+
   override def getRowTrackingReadFileFormat(
       meta: SparkPlanMeta[FileSourceScanExec]): Option[FileFormat] =
-    GpuDelta43xRowTrackingRead.forScan(meta)
+    GpuDelta43xRowTrackingRead.getReadInfo(meta).map { info =>
+      GpuDelta43xRowTrackingRead(info.format, info.fileConstants)
+    }
 
   override def convertToGpu(
       cpuExec: AppendDataExecV1,

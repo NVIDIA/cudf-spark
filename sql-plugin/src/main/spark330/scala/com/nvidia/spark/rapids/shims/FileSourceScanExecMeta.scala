@@ -21,7 +21,6 @@ spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
 import com.nvidia.spark.rapids._
-import com.nvidia.spark.rapids.delta.DeltaProvider
 
 import org.apache.spark.sql.catalyst.expressions.DynamicPruningExpression
 import org.apache.spark.sql.execution._
@@ -64,11 +63,8 @@ class FileSourceScanExecMeta(plan: FileSourceScanExec,
   // partition filters and data filters are not run on the GPU
   override val childExprs: Seq[ExprMeta[_]] = Seq.empty
 
-  private lazy val rowTrackingFormat =
-    DeltaProvider().getRowTrackingReadFileFormat(this)
-
   override def tagPlanForGpu(): Unit = {
-    ScanExecShims.tagGpuFileSourceScanExecSupport(this, rowTrackingFormat.isDefined)
+    ScanExecShims.tagGpuFileSourceScanExecSupport(this)
     ExternalSource.tagUnclaimedParquetSubclass(this)
   }
 
@@ -86,7 +82,7 @@ class FileSourceScanExecMeta(plan: FileSourceScanExec,
       wrapped.relation.partitionSchema,
       wrapped.relation.dataSchema,
       wrapped.relation.bucketSpec,
-      rowTrackingFormat.getOrElse(GpuFileSourceScanExec.convertFileFormat(wrapped.relation, conf)),
+      GpuFileSourceScanExec.convertFileFormat(this),
       options)(sparkSession)
 
     GpuFileSourceScanExec(

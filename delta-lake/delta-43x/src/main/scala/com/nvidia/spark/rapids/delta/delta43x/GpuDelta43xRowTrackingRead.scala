@@ -108,6 +108,8 @@ private[delta43x] case class GpuDelta43xRowTrackingRead(
 }
 
 private[delta43x] object GpuDelta43xRowTrackingRead {
+  case class ReadInfo(format: DeltaParquetFileFormat, fileConstants: StructType)
+
   private val storedFields = Set(RowId.ROW_ID, RowCommitVersion.METADATA_STRUCT_FIELD_NAME)
   // Delta copies the whole metadata struct. Follow projected aliases to distinguish fields the
   // query uses from those copied through the struct or used internally to resolve row tracking.
@@ -152,7 +154,7 @@ private[delta43x] object GpuDelta43xRowTrackingRead {
     }
   }
 
-  def forScan(meta: SparkPlanMeta[FileSourceScanExec]): Option[FileFormat] = {
+  def getReadInfo(meta: SparkPlanMeta[FileSourceScanExec]): Option[ReadInfo] = {
     val scan = meta.wrapped
     val conf = meta.conf
     scan.relation.fileFormat match {
@@ -192,7 +194,7 @@ private[delta43x] object GpuDelta43xRowTrackingRead {
           val constantSchema = StructType(constants.map { attr =>
             StructField(attr.name, attr.dataType, attr.nullable)
           })
-          Some(GpuDelta43xRowTrackingRead(format, constantSchema))
+          Some(ReadInfo(format, constantSchema))
         } else {
           None
         }
