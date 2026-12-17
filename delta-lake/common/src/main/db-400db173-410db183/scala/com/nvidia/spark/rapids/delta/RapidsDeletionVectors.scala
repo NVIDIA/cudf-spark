@@ -137,19 +137,6 @@ object RapidsDeletionVectors extends Logging {
     Seq(relativePath, absolute.toString, absolute.toUri.toString).distinct
   }
 
-  def buildDeletionVectorReadInfoForFiles(
-      tablePath: String,
-      files: Seq[com.databricks.sql.transaction.tahoe.actions.AddFile])
-  : RapidsDeletionVectorReadInfo = {
-    val filePathToDVMap = files.filter(_.deletionVector != null).flatMap { addFile =>
-      fileKeys(tablePath, addFile.path).map { key =>
-        key -> RapidsDeletionVectorDescriptorWithFilterType(
-          addFile.deletionVector, RowIndexFilterType.IF_CONTAINED)
-      }
-    }.toMap
-    RapidsDeletionVectorReadInfo(tablePath, filePathToDVMap, Map.empty)
-  }
-
   def buildDeletionVectorReadInfo(
       relation: HadoopFsRelation,
       tablePath: Option[String]): Option[RapidsDeletionVectorReadInfo] = {

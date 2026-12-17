@@ -1548,8 +1548,12 @@ def test_delta_low_shuffle_merge_partitioned_chunked_empty_chunks(spark_tmp_path
                     reason="DBR 17.3/18.3 IF_NOT_CONTAINED row-index filter support")
 @pytest.mark.parametrize("reader_type", low_shuffle_merge_reader_types, ids=idfn)
 @pytest.mark.parametrize("enable_dv", [False, True], ids=["cow", "dv_enabled"])
+@pytest.mark.parametrize("marked_rows", [
+    pytest.param([0, 10, 20, 30, 40], id="subset"),
+    pytest.param([], id="empty"),
+])
 def test_delta_if_not_contained_row_index_filter_cpu_and_gpu(
-        spark_tmp_path, reader_type, enable_dv):
+        spark_tmp_path, reader_type, enable_dv, marked_rows):
     conf = copy_and_update(_delta_merge_conf(reader_type), {
         "spark.databricks.delta.optimizeWrite.enabled": "false",
         "spark.databricks.delta.autoCompact.enabled": "false"})
@@ -1572,7 +1576,7 @@ def test_delta_if_not_contained_row_index_filter_cpu_and_gpu(
         add_file = files.get(0)
 
         rba = jvm.com.databricks.sql.transaction.tahoe.deletionvectors.RoaringBitmapArray()
-        for idx in [0, 10, 20, 30, 40]:
+        for idx in marked_rows:
             rba.add(idx)
         rba.runOptimize()
         fmt = jvm.com.databricks.sql.transaction.tahoe.deletionvectors \
@@ -1616,7 +1620,7 @@ def test_delta_if_not_contained_row_index_filter_cpu_and_gpu(
         jdf = jvm.org.apache.spark.sql.classic.Dataset.ofRows(spark._jsparkSession, replaced)
         return sorted((r.getLong(0), r.getLong(1)) for r in jdf.collectAsList())
 
-    expected = [(i, i * 10) for i in [0, 10, 20, 30, 40]]
+    expected = [(i, i * 10) for i in marked_rows]
     cpu_rows = with_cpu_session(read_retained, conf=conf)
     gpu_rows = with_gpu_session(read_retained, conf=conf)
     assert cpu_rows == expected

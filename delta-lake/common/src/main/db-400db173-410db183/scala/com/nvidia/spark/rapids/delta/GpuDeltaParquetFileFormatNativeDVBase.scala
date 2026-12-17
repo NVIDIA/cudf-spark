@@ -53,10 +53,9 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
-import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory}
+import org.apache.spark.sql.connector.read.{PartitionReader, PartitionReaderFactory}
 import org.apache.spark.sql.execution.QueryExecutionException
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, PartitionedFile}
-import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.sources._
@@ -426,9 +425,13 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
   @transient private lazy val deletionVectorReadInfo: Option[RapidsDeletionVectorReadInfo] =
     RapidsDeletionVectors.buildDeletionVectorReadInfo(relation, tablePath)
 
-  private def hasNonEmptyDeletionVectors(info: RapidsDeletionVectorReadInfo): Boolean = {
-    info.filePathToDVMap.values.exists(_.descriptor.cardinality != 0) ||
-      info.filePathToFilterProvider.values.exists(_.getCardinality != 0)
+  private def hasEffectiveDeletionVectors(info: RapidsDeletionVectorReadInfo): Boolean = {
+    // An empty IF_CONTAINED bitmap deletes nothing and can be skipped, whereas an empty
+    // IF_NOT_CONTAINED (retention) bitmap must still run to filter out every row.
+    info.filePathToDVMap.values.exists(dv =>
+      dv.filterType == RowIndexFilterType.IF_NOT_CONTAINED || dv.descriptor.cardinality != 0) ||
+      info.filePathToFilterProvider.values.exists(p =>
+        p.getRowIndexFilterType == RowIndexFilterType.IF_NOT_CONTAINED || p.getCardinality != 0)
   }
 
   private def requiresPhysicalRowIndex(schema: StructType): Boolean =
@@ -503,47 +506,12 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
   //
   /////////////////////////////////
 
-  private def wrapWithRetentionRowCounter(
-      reader: PartitionReader[ColumnarBatch],
-      retentionRowCountMetric: Option[SQLMetric]): PartitionReader[ColumnarBatch] = {
-    retentionRowCountMetric match {
-      case Some(metric) =>
-        new PartitionReader[ColumnarBatch] {
-          private var countedCurrent = false
-
-          override def next(): Boolean = {
-            countedCurrent = false
-            reader.next()
-          }
-
-          override def get(): ColumnarBatch = {
-            val batch = reader.get()
-            if (!countedCurrent) {
-              metric.add(batch.numRows())
-              countedCurrent = true
-            }
-            batch
-          }
-
-          override def close(): Unit = reader.close()
-        }
-      case None => reader
-    }
-  }
-
-  private def resolveScanDvState(options: Map[String, String]): (
-      Option[Broadcast[RapidsDeletionVectorReadInfo]],
-      Option[RapidsDeletionVectorReadInfo],
-      Option[SQLMetric]) = {
-    val scanState = LowShuffleMergeScanContext.get(options)
-    val broadcastedDvReadInfo = scanState.flatMap(_.broadcastedDvReadInfo)
-    val inlineDvReadInfo = if (broadcastedDvReadInfo.isDefined) None else deletionVectorReadInfo
-    val retentionMetric = if (lowShuffleMergeRetentionScan) {
-      scanState.flatMap(_.retentionRowCountMetric)
-    } else {
-      None
-    }
-    (broadcastedDvReadInfo, inlineDvReadInfo, retentionMetric)
+  private def broadcastDeletionVectorReadInfo(
+      dvReadInfo: Option[RapidsDeletionVectorReadInfo])
+  : Option[Broadcast[RapidsDeletionVectorReadInfo]] = {
+    dvReadInfo
+      .filter(info => info.filePathToDVMap.nonEmpty || info.filePathToFilterProvider.nonEmpty)
+      .map(info => relation.sparkSession.sparkContext.broadcast(info))
   }
 
   override def createPartitionReaderFactory(sqlConf: SQLConf,
@@ -555,12 +523,11 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       rapidsConf: RapidsConf,
       metrics: Map[String, GpuMetric],
       options: Map[String, String]) : GpuParquetPartitionReaderFactoryBase = {
-    val (broadcastedDvReadInfo, inlineDvReadInfo, retentionRowCountMetric) =
-      resolveScanDvState(options)
-    val effectiveDvInfo = broadcastedDvReadInfo.map(_.value).orElse(inlineDvReadInfo)
+    val dvReadInfo = deletionVectorReadInfo
+    val broadcastedDvReadInfo = broadcastDeletionVectorReadInfo(dvReadInfo)
     val effectiveTablePath = tablePath.orElse(
-      effectiveDvInfo.filter(info =>
-        lowShuffleMergeRetentionScan || hasNonEmptyDeletionVectors(info) ||
+      dvReadInfo.filter(info =>
+        lowShuffleMergeRetentionScan || hasEffectiveDeletionVectors(info) ||
           requiresPhysicalRowIndex(readDataSchema))
         .map(_.tablePath))
     GpuDeltaParquetPartitionReaderFactory(
@@ -574,9 +541,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       metrics,
       options,
       broadcastedDvReadInfo,
-      inlineDvReadInfo,
-      effectiveTablePath,
-      retentionRowCountMetric)
+      effectiveTablePath)
   }
 
   override def buildReaderWithPartitionValuesAndMetrics(
@@ -612,20 +577,9 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       metrics: Map[String, GpuMetric],
       params: Map[String, String],
       broadcastedDvReadInfo: Option[Broadcast[RapidsDeletionVectorReadInfo]],
-      deletionVectorReadInfo: Option[RapidsDeletionVectorReadInfo],
-      tablePathOpt: Option[String],
-      retentionRowCountMetric: Option[SQLMetric] = None
+      tablePathOpt: Option[String]
   ) extends GpuParquetPartitionReaderFactoryBase(sqlConf, broadcastedConf, dataSchema,
     readDataSchema, partitionSchema, rapidsConf, metrics = metrics, params = params) {
-
-    private def effectiveDeletionVectorReadInfo: Option[RapidsDeletionVectorReadInfo] =
-      broadcastedDvReadInfo.map(_.value).orElse(deletionVectorReadInfo)
-
-    override def buildColumnarReader(
-        partitionedFile: PartitionedFile): PartitionReader[ColumnarBatch] = {
-      wrapWithRetentionRowCounter(super.buildColumnarReader(partitionedFile),
-        retentionRowCountMetric)
-    }
 
     protected override def buildBaseColumnarParquetReader(
         file: PartitionedFile): PartitionReader[ColumnarBatch] = {
@@ -646,7 +600,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
         maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate, compressCfg,
         metrics, singleFileInfo.dateRebaseMode, singleFileInfo.timestampRebaseMode,
         singleFileInfo.hasInt96Timestamps, readUseFieldId,
-        effectiveDeletionVectorReadInfo, tablePathOpt)
+        broadcastedDvReadInfo.map(_.value), tablePathOpt)
     }
   }
 
@@ -862,15 +816,14 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       pushedFilters: Array[Filter],
       fileScan: GpuFileSourceScanExec): PartitionReaderFactory = {
     val poolConf = ThreadPoolConfBuilder(fileScan.rapidsConf)
-    val (broadcastedDvReadInfo, inlineDvReadInfo, retentionRowCountMetric) =
-      resolveScanDvState(fileScan.relation.options)
-    val effectiveDvInfo = broadcastedDvReadInfo.map(_.value).orElse(inlineDvReadInfo)
+    val dvReadInfo = deletionVectorReadInfo
+    val broadcastedDvReadInfo = broadcastDeletionVectorReadInfo(dvReadInfo)
     val preparedDataSchema = prepareSchema(fileScan.relation.dataSchema)
     val preparedReadDataSchema = prepareSchema(fileScan.requiredSchema)
     val preparedPartitionSchema = prepareSchema(fileScan.readPartitionSchema)
     val effectiveTablePath = tablePath.orElse(
-      effectiveDvInfo.filter(info =>
-        lowShuffleMergeRetentionScan || hasNonEmptyDeletionVectors(info) ||
+      dvReadInfo.filter(info =>
+        lowShuffleMergeRetentionScan || hasEffectiveDeletionVectors(info) ||
           requiresPhysicalRowIndex(preparedReadDataSchema))
         .map(_.tablePath))
     GpuDeltaParquetMultiFilePartitionReaderFactory(
@@ -885,9 +838,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       fileScan.allMetrics,
       fileScan.queryUsesInputFile,
       broadcastedDvReadInfo,
-      inlineDvReadInfo,
-      effectiveTablePath,
-      retentionRowCountMetric)
+      effectiveTablePath)
   }
 
   /**
@@ -988,20 +939,13 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       metrics: Map[String, GpuMetric],
       queryUsesInputFile: Boolean,
       broadcastedDvReadInfo: Option[Broadcast[RapidsDeletionVectorReadInfo]],
-      deletionVectorReadInfo: Option[RapidsDeletionVectorReadInfo],
-      tablePathOpt: Option[String],
-      retentionRowCountMetric: Option[SQLMetric] = None)
+      tablePathOpt: Option[String])
     extends AbstractGpuParquetMultiFilePartitionReaderFactory(sqlConf, broadcastedConf,
       dataSchema, readDataSchema, partitionSchema, filters, rapidsConf, poolConfBuilder,
       metrics, queryUsesInputFile) with Logging {
 
     private def effectiveDeletionVectorReadInfo: Option[RapidsDeletionVectorReadInfo] =
-      broadcastedDvReadInfo.map(_.value).orElse(deletionVectorReadInfo)
-
-    override def createColumnarReader(
-        partition: InputPartition): PartitionReader[ColumnarBatch] = {
-      wrapWithRetentionRowCounter(super.createColumnarReader(partition), retentionRowCountMetric)
-    }
+      broadcastedDvReadInfo.map(_.value)
 
     private val failedOnNotMetadataOnly =
       lowShuffleMergeDiscoveryScan && rapidsConf.isTestEnabled &&
