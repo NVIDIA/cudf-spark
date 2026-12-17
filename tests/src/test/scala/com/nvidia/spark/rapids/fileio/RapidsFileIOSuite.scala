@@ -34,7 +34,6 @@ import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile, RapidsOutputFile, SeekableInputStream}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
-import com.nvidia.spark.rapids.parquet.ParquetFooterUtils
 import org.apache.commons.lang3.SerializationUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, FSDataInputStream, Path, RawLocalFileSystem}
@@ -396,7 +395,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       val path = new Path(file.toURI)
       val inputFile = new HadoopFileIO(new Configuration()).newInputFile(path)
       val err = intercept[RuntimeException] {
-        ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, path)
+        ParquetColumnarInputFile.readFooterBufferFromInputFile(inputFile, path)
       }
       assert(err.getMessage.contains("corrupted file"))
     }
@@ -416,7 +415,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       val expected = MAGIC ++ bytes.takeRight(footerLen + 8)
       val fileIO = new HadoopFileIO(new Configuration())
       for (prefetch <- Seq(0L, 8L, footerLen.toLong, bytes.length.toLong)) {
-        withResource(ParquetFooterUtils.readFooterBufferFromInputFile(
+        withResource(ParquetColumnarInputFile.readFooterBufferFromInputFile(
             fileIO.newInputFile(path), path, prefetch)) { buf =>
           val actual = new Array[Byte](buf.getLength.toInt)
           buf.getBytes(actual, 0, 0, actual.length)

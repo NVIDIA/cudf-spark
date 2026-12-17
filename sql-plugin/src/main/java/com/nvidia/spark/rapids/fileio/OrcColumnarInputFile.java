@@ -16,16 +16,13 @@
 
 package com.nvidia.spark.rapids.fileio;
 
-import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.List;
 import java.util.Objects;
 
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.GpuOrcTailReader;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
-import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
 import org.apache.hadoop.fs.Path;
 import org.apache.orc.impl.OrcTail;
 import scala.collection.immutable.Map;
@@ -70,29 +67,5 @@ public class OrcColumnarInputFile extends BaseColumnarInputFile<OrcTail> {
       footerBuffer.getBytes(bb.array(), 0, 0L, len);
     }
     return GpuOrcTailReader.loadOrcTailFromBuffer(bb);
-  }
-
-  @Override
-  protected void readCoalescedChunks(
-      HostMemoryBuffer output,
-      List<CopyRange> coalescedRanges) throws IOException {
-    try {
-      inputFile.readVectored(output, coalescedRanges);
-    } catch (IOException e) {
-      throw new IOException(
-          "Failed to read " + filePath + " ranges " + formatRanges(coalescedRanges), e);
-    }
-  }
-
-  private static String formatRanges(List<CopyRange> ranges) {
-    StringBuilder sb = new StringBuilder(ranges.size() * 16);
-    for (int i = 0; i < ranges.size(); i++) {
-      if (i > 0) {
-        sb.append(',');
-      }
-      CopyRange range = ranges.get(i);
-      sb.append(range.getInputOffset()).append(':').append(range.getLength());
-    }
-    return sb.toString();
   }
 }

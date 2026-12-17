@@ -22,10 +22,10 @@ import java.util.Objects;
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.fileio.BaseColumnarInputFile;
+import com.nvidia.spark.rapids.fileio.ParquetColumnarInputFile;
 import com.nvidia.spark.rapids.iceberg.parquet.converter.ToIcebergShaded;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.parquet.HMBInputFile;
-import com.nvidia.spark.rapids.parquet.ParquetFooterUtils;
 import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader;
@@ -52,8 +52,8 @@ public final class IcebergParquetColumnarInputFile extends BaseColumnarInputFile
   }
 
   @Override
-  public HostMemoryBuffer readFooterBuffer() {
-    return ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath);
+  public HostMemoryBuffer readFooterBuffer() throws IOException {
+    return ParquetColumnarInputFile.readFooterBufferFromInputFile(inputFile, filePath);
   }
 
   @Override

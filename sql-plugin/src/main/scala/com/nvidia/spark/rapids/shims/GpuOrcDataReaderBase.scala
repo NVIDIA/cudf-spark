@@ -17,7 +17,7 @@ package com.nvidia.spark.rapids.shims
 
 import java.io.IOException
 import java.nio.ByteBuffer
-import java.util.Collections
+import java.util.{Collections, List => JList, OptionalLong}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
@@ -27,7 +27,7 @@ import com.nvidia.spark.rapids.{GpuMetric, HostMemoryOutputStream}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.filecache.FileCache
 import com.nvidia.spark.rapids.fileio.{CachedColumnarInputFile, ColumnarInputFile, OrcColumnarInputFile}
-import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
+import com.nvidia.spark.rapids.jni.fileio.{RapidsInputFile, SeekableInputStream}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import org.apache.hadoop.hive.common.io.DiskRangeList
 import org.apache.orc.{DataReader, OrcProto, StripeInformation}
@@ -41,9 +41,28 @@ abstract class GpuOrcDataReaderBase(
   protected val filePathString = props.getPath.toString
   protected def fileCache: FileCache = FileCache.get
   protected val compression = props.getCompression
-  protected lazy val columnarInputFile: ColumnarInputFile[OrcTail] =
+  protected lazy val columnarInputFile: ColumnarInputFile[OrcTail] = {
+    val withErrorContext = new RapidsInputFile {
+      override def path(): String = inputFile.path()
+      override def getLength: Long = inputFile.getLength
+      override def getLastModificationTime: OptionalLong = inputFile.getLastModificationTime
+      override def open(): SeekableInputStream = inputFile.open()
+      override def readTail(length: Long, output: HostMemoryBuffer): Unit =
+        inputFile.readTail(length, output)
+      override def readVectored(output: HostMemoryBuffer, ranges: JList[CopyRange]): Unit = {
+        try {
+          inputFile.readVectored(output, ranges)
+        } catch {
+          case e: IOException =>
+            val rangeSummary = ranges.asScala.map(r =>
+              s"${r.getInputOffset}:${r.getLength}").mkString(",")
+            throw new IOException(s"Failed to read $filePathString ranges $rangeSummary", e)
+        }
+      }
+    }
     CachedColumnarInputFile.wrap(
-      new OrcColumnarInputFile(inputFile, props.getPath, metrics), fileCache, metrics)
+      new OrcColumnarInputFile(withErrorContext, props.getPath, metrics), fileCache, metrics)
+  }
 
   // cache of the last stripe footer that was read and the corresponding stripe info for it
   private var lastStripeFooter: OrcProto.StripeFooter = null

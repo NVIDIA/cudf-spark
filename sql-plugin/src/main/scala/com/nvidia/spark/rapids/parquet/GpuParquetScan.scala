@@ -36,7 +36,7 @@ import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsConf.ParquetFooterReaderType
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
-import com.nvidia.spark.rapids.fileio.{CachedColumnarInputFile, ParquetColumnarInputFile}
+import com.nvidia.spark.rapids.fileio.{CachedColumnarInputFile, ColumnarInputFile, ParquetColumnarInputFile}
 import com.nvidia.spark.rapids.io.async._
 import com.nvidia.spark.rapids.jni.{DateTimeRebase, ParquetFooter, RmmSpark}
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
@@ -354,6 +354,12 @@ object GpuParquetScan {
     }
   }
 
+  lazy val footerPrefetchBytes: Long = {
+    val conf = Option(org.apache.spark.SparkEnv.get).map(_.conf)
+      .getOrElse(new org.apache.spark.SparkConf(false))
+    PerfIOConf.S3PERF_SUFFIX_PREFETCH_SIZE.get(conf.getAll.toMap)
+  }
+
   def throwIfRebaseNeededInExceptionMode(table: Table, dateRebaseMode: DateTimeRebaseMode,
       timestampRebaseMode: DateTimeRebaseMode): Unit = {
     (0 until table.getNumberOfColumns).foreach { i =>
@@ -646,17 +652,6 @@ protected case class GpuParquetFileFilterHandler(
     convertToParquetNative(schema).asInstanceOf[ParquetFooter.StructElement]
   }
 
-  private def getFooterBuffer(
-      inputFile: RapidsInputFile,
-      filePath: Path,
-      metrics: Map[String, GpuMetric]): HostMemoryBuffer = {
-    withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-        ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) { hmb =>
-      // buffer includes header and trailing length and magic, stripped here
-      hmb.slice(MAGIC.length, hmb.getLength - Integer.BYTES - MAGIC.length)
-    }
-  }
-
   /**
    * Read the Thrift footer of a Parquet file: the footer bytes alone, without the leading magic
    * or the trailing footer length and magic from the framed buffer. This is what the
@@ -667,8 +662,9 @@ protected case class GpuParquetFileFilterHandler(
       filePath: Path,
       fileSize: Long = -1L): HostMemoryBuffer = {
     val inputFile = GpuParquetScan.openInputFile(fileIO, filePath, fileSize)
-    withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-        ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) { buf =>
+    val columnarFile = CachedColumnarInputFile.wrap(
+      new ParquetColumnarInputFile(inputFile, filePath, metrics), metrics)
+    withResource(columnarFile.readFooterBuffer()) { buf =>
       // Drop the leading magic, and the trailing footer length and magic, to leave the thrift
       // metadata the hybrid scan reader expects.
       val thriftFooterLength = buf.getLength - MAGIC.length - FOOTER_LENGTH_SIZE - MAGIC.length
@@ -677,12 +673,14 @@ protected case class GpuParquetFileFilterHandler(
   }
 
   private def readAndFilterFooter(
-      inputFile: RapidsInputFile,
+      columnarFile: ColumnarInputFile[ParquetMetadata],
       file: PartitionedFile,
-      readDataSchema: StructType,
-      filePath: Path): ParquetFooter = {
+      readDataSchema: StructType): ParquetFooter = {
     val footerSchema = convertToFooterSchema(readDataSchema)
-    val footerBuffer = getFooterBuffer(inputFile, filePath, metrics)
+    val footerBuffer = withResource(columnarFile.readFooterBuffer()) { hmb =>
+      // buffer includes header and trailing length and magic, stripped here
+      hmb.slice(MAGIC.length, hmb.getLength - Integer.BYTES - MAGIC.length)
+    }
     withResource(footerBuffer) { footerBuffer =>
       NvtxRegistry.PARQUET_PARSE_FILTER_FOOTER {
         // In the future, if we know we're going to read the entire file,
@@ -694,19 +692,6 @@ protected case class GpuParquetFileFilterHandler(
         ParquetFooter.readAndFilter(footerBuffer, file.start, len,
           footerSchema, !isCaseSensitive)
       }
-    }
-  }
-
-  private def readAndSimpleFilterFooter(
-      inputFile: RapidsInputFile,
-      file: PartitionedFile,
-      filePath: Path): ParquetMetadata = {
-    NvtxRegistry.PARQUET_READ_FOOTER {
-      val options = org.apache.parquet.ParquetReadOptions.builder()
-        .withMetadataFilter(ParquetMetadataConverter.range(file.start, file.start + file.length))
-        .build()
-      CachedColumnarInputFile.wrap(
-        new ParquetColumnarInputFile(inputFile, filePath, options, metrics), metrics).readFooter()
     }
   }
 
@@ -729,12 +714,17 @@ protected case class GpuParquetFileFilterHandler(
         }
       }
       val inputFile = GpuParquetScan.openInputFile(fileIO, filePath, file.fileSize)
+      val readOptions = org.apache.parquet.ParquetReadOptions.builder()
+        .withMetadataFilter(ParquetMetadataConverter.range(file.start, file.start + file.length))
+        .build()
+      val columnarFile: ColumnarInputFile[ParquetMetadata] = CachedColumnarInputFile.wrap(
+        new ParquetColumnarInputFile(inputFile, filePath, readOptions, metrics), metrics)
       val footer: ParquetMetadata = try {
         footerReader match {
           case reader
               if GpuParquetFileFilterHandler.useNativeFooterReader(reader, readDataSchema) =>
-            val (serialized, rowIndexOffsets) = withResource(readAndFilterFooter(inputFile, file,
-              readDataSchema, filePath)) { tableFooter =>
+            val (serialized, rowIndexOffsets) = withResource(readAndFilterFooter(columnarFile, file,
+              readDataSchema)) { tableFooter =>
                 if (tableFooter.getNumColumns <= 0) {
                   // Special case because java parquet reader does not like having 0 columns.
                   val offsets = tableFooter.getRowIndexOffsets
@@ -785,7 +775,9 @@ protected case class GpuParquetFileFilterHandler(
             }
             footer
           case _ =>
-            readAndSimpleFilterFooter(inputFile, file, filePath)
+            NvtxRegistry.PARQUET_READ_FOOTER {
+              columnarFile.readFooter()
+            }
         }
       } catch {
         case e if GpuParquetCrypto.isColumnarCryptoException(e) =>

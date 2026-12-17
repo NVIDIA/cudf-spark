@@ -1591,9 +1591,11 @@ private case class GpuOrcFileFilterHandler(
     val filePath = new Path(new URI(partFile.filePath.toString()))
     val fs = filePath.getFileSystem(conf)
     val inputFile = fileIO.newInputFile(filePath)
+    val columnarInputFile = CachedColumnarInputFile.wrap(
+      new OrcColumnarInputFile(inputFile, filePath, metrics), metrics)
     val orcFileReaderOpts = OrcFile.readerOptions(conf)
         .filesystem(fs)
-        .orcTail(GpuOrcFileFilterHandler.getOrcTail(filePath, inputFile, metrics))
+        .orcTail(columnarInputFile.readFooter())
 
     // After getting the necessary information from ORC reader, we must close the ORC reader
     OrcShims.withReader(OrcFile.createReader(filePath, orcFileReaderOpts)) { orcReader =>
@@ -2126,14 +2128,6 @@ private[rapids] object GpuOrcTailReader {
 private object GpuOrcFileFilterHandler {
   // footer buffer is prefixed by a file size and a file modification timestamp
   private val TAIL_PREFIX_SIZE = 2 * java.lang.Long.BYTES
-
-  private def getOrcTail(
-      filePath: Path,
-      inputFile: RapidsInputFile,
-      metrics: Map[String, GpuMetric]): OrcTail = {
-    CachedColumnarInputFile.wrap(
-      new OrcColumnarInputFile(inputFile, filePath, metrics), metrics).readFooter()
-  }
 
   def loadOrcTailFromBuffer(bb: ByteBuffer): OrcTail = {
     if (bb.remaining == 0) {
