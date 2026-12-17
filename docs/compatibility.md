@@ -466,6 +466,21 @@ For decimal targets, decimal payloads use Spark's HALF_UP rounding and return SQ
 final target overflow. Other source representations, including integer, string, boolean, and
 floating-point values, are converted by Spark through the CPU bridge.
 
+For timestamp targets, values stored as Variant timestamps stay on the GPU. `parse_json` stores
+timestamps as strings; these are converted on the GPU with the plugin's string to timestamp cast in
+the session time zone, which matches Spark's `try_variant_get` for the formats Spark reads, with
+two exceptions that come from that cast: strings in the earliest second Spark can hold, which
+starts at `-290308-12-21T19:59:05Z`
+([NVIDIA/cudf-spark-jni#5598](https://github.com/NVIDIA/cudf-spark-jni/issues/5598)), and strings
+with a DEL character (0x7F) before the time zone, which Spark returns as null and the GPU reads as
+if the DEL were not there. Strings use the bridge when
+`spark.rapids.sql.castStringToTimestamp.enabled` is false, or when the GPU cast does not support
+the session time zone, such as a fixed offset that is not a whole number of hours (`+05:30`) or a
+zone id that Java does not parse (`+8:00`). Booleans, objects, arrays and UUIDs are null, as in
+Spark. Values stored as TIMESTAMP_NTZ or DATE, which Spark shifts by the session time zone,
+numbers, which Spark reads as seconds, binaries, nanosecond timestamps and TIME values use the
+bridge.
+
 SQL-null parents stay on the GPU for every target, and missing paths and encoded Variant
 nulls do for every target except decimal. For decimal targets, a missing path or encoded
 Variant null uses the bridge, so that malformed object field ids raise Spark's error.
@@ -806,6 +821,18 @@ will only be GPU-accelerated if the time zone used by the JVM is UTC.
 
 ### Window Functions
 
+With ANSI mode enabled, `SUM` of `BIGINT` values currently falls back to CPU for `ROWS` frames
+with finite lower and upper bounds that can contain more than one row. Spark checks
+each addition in frame order, so an intermediate `BIGINT` overflow must raise an error
+even if later values bring the final sum back into range. Single-row frames and
+non-ANSI sums remain eligible for GPU execution. Other non-running frames that stay on GPU
+(such as half-unbounded `ROWS` with positive upper or finite lower bounds, full-unbounded
+frames, and bounded `RANGE` frames) do not yet preserve this intermediate overflow check
+(tracked in cudf-spark issue #17072).
+This fallback also applies when an optimizer projects small Decimal values into `BIGINT`
+attributes before a bounded `ROWS` window, while an inline `SUM(UnscaledValue(...))` for
+Decimal precision at most 8 remains GPU eligible.
+
 Because of ordering differences between the CPU and the GPU window functions especially row based
 window functions like `row_number`, `lead`, and `lag` can produce different results if the ordering
 includes both `-0.0` and `0.0`, or if the ordering is ambiguous. Spark can produce different results
@@ -930,6 +957,12 @@ extensively tested and may produce different results compared to the CPU. Known 
 
 - Valid dates and timestamps followed by trailing characters (including whitespace) may be parsed to non-null
   values on GPU where Spark would treat the data as invalid and return null
+- Twelve-hour formats using `hh` support valid hour values from `01` through `12`, with
+  `12 AM` representing midnight and `12 PM` representing noon. Invalid values such as `00`
+  and `13` may be parsed to non-null values on GPU where Spark returns null.
+- When a twelve-hour format requires `a`, missing or unrecognized AM/PM text may be accepted
+  on GPU where Spark returns null. Other invalid date or time fields in the same input, such
+  as February 30, minute 60, or second 60, may also be normalized instead of returning null.
 
 To attempt to use other formats on the GPU, set
 [`spark.cudf.sql.incompatibleDateFormats.enabled`](additional-functionality/advanced_configs.md#sql.incompatibleDateFormats.enabled)
