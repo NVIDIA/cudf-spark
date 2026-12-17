@@ -21,6 +21,7 @@ jobs:
       branch: ${{ steps.revision.outputs.branch }}
       number: ${{ steps.revision.outputs.number }}
       policy: ${{ steps.revision.outputs.policy }}
+      checkout: ${{ steps.revision.outputs.checkout }}
       matrix: ${{ steps.plan.outputs.matrix }}
       db_matrix: ${{ steps.plan.outputs.db_matrix }}
       profile-keys: ${{ steps.profiles.outcome == 'success' && steps.plan.outputs.profile_keys || '{}' }}
@@ -49,14 +50,24 @@ jobs:
           persist-credentials: false
       - id: plan
         name: Selected ${{ steps.revision.outputs.merge }} policy ${{ steps.revision.outputs.policy }} target ${{ steps.revision.outputs.branch }}
-        run: python3 -I control/.github/workflows/gpu-ci/copied.py select
+        run: |
+          if [[ "$CHECKOUT" == true ]]; then
+            [[ "$(git --no-replace-objects -C candidate rev-parse HEAD)" == "$MERGE_SHA" ]]
+            [[ "$(git --no-replace-objects -C candidate show -s --format=%P HEAD)" == "$BASE_SHA $HEAD_SHA" ]]
+            exec python3 -I candidate/.github/workflows/gpu-ci/copied.py select
+          fi
+          exec python3 -I control/.github/workflows/gpu-ci/copied.py select
         env:
           GH_TOKEN: ${{ github.token }}
           REVISION: ${{ toJSON(steps.revision.outputs) }}
+          CHECKOUT: ${{ steps.revision.outputs.checkout }}
+          BASE_SHA: ${{ steps.revision.outputs.base }}
+          HEAD_SHA: ${{ steps.revision.outputs.head }}
+          MERGE_SHA: ${{ steps.revision.outputs.merge }}
       - name: Verify the selected workspace credential mapping
         id: profiles
         if: steps.plan.outputs.db_matrix != '' && steps.plan.outputs.db_matrix != '{"include":[]}'
-        run: python3 -I control/.github/workflows/databricks-ci/profiles.py
+        run: python3 -I candidate/.github/workflows/databricks-ci/profiles.py
         env:
           PROFILE_KEYS: ${{ steps.plan.outputs.profile_keys }}
 
@@ -116,10 +127,29 @@ jobs:
     permissions: {actions: read, contents: read, pull-requests: read}
     steps:
       - uses: *checkout
-        with: {persist-credentials: false}
-      - run: python3 -I .github/workflows/gpu-ci/copied.py result
+        with: {path: control, persist-credentials: false}
+      - uses: *checkout
+        if: needs.select.result == 'success' && needs.select.outputs.checkout == 'true'
+        with:
+          ref: ${{ needs.select.outputs.merge }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          if [[ "$SELECT_RESULT" == success && "$CHECKOUT" == true ]]; then
+            [[ -n "$MERGE_SHA" && "$HEAD_SHA" == "$GITHUB_SHA" ]]
+            [[ "$(git --no-replace-objects -C candidate rev-parse HEAD)" == "$MERGE_SHA" ]]
+            [[ "$(git --no-replace-objects -C candidate show -s --format=%P HEAD)" == "$BASE_SHA $HEAD_SHA" ]]
+            exec python3 -I candidate/.github/workflows/gpu-ci/copied.py result
+          fi
+          exec python3 -I control/.github/workflows/gpu-ci/copied.py result
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ toJSON(needs.select) }}
           LANE_RESULT: ${{ needs.lane.result }}
           DB_RESULT: ${{ needs.databricks.result }}
+          SELECT_RESULT: ${{ needs.select.result }}
+          CHECKOUT: ${{ needs.select.outputs.checkout }}
+          BASE_SHA: ${{ needs.select.outputs.base }}
+          HEAD_SHA: ${{ needs.select.outputs.head }}
+          MERGE_SHA: ${{ needs.select.outputs.merge }}

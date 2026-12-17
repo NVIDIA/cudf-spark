@@ -131,13 +131,24 @@ def _parse_build_only_prefixes(raw, label):
     return tuple(raw)
 
 
-def _load_cluster_rules(repo=None, base=None):
-    """Read cluster path and narrowing rules, enforcing target-branch policy when available."""
-    rules = json.loads((HERE / "paths.json").read_text())["cluster"]
-    patterns, exclusive = list(rules["include_regex"]), list(rules["exclusive_files"])
-    execution_files = list(rules.get("execution_files", []))
-    exclude_patterns = list(rules.get("exclude_regex", []))
-    ignored = list(json.loads((GPU_CI_DIR / "impact-rules.json").read_text())["ignore_paths"])
+def _load_cluster_rules(repo=None, merge=None):
+    """Read cluster path and narrowing rules from the PR merge commit (or local files when offline)."""
+    if repo is not None and merge is not None:
+        paths_doc = json.loads(read_git_blob(repo, merge, ".github/workflows/databricks-ci/paths.json"))
+        gpu_doc = json.loads(read_git_blob(repo, merge, ".github/workflows/gpu-ci/impact-rules.json"))
+    else:
+        paths_doc = json.loads((HERE / "paths.json").read_text())
+        gpu_doc = json.loads((GPU_CI_DIR / "impact-rules.json").read_text())
+    if not isinstance(paths_doc, dict) or not isinstance(gpu_doc, dict):
+        raise ValueError("Invalid GPU ignore paths or Databricks cluster rules")
+    rules = paths_doc.get("cluster")
+    if not isinstance(rules, dict):
+        raise ValueError("Invalid Databricks cluster rules")
+    patterns = rules.get("include_regex")
+    exclusive = rules.get("exclusive_files")
+    execution_files = rules.get("execution_files", [])
+    exclude_patterns = rules.get("exclude_regex", [])
+    ignored = gpu_doc.get("ignore_paths")
     if not (isinstance(patterns, list) and patterns and isinstance(exclusive, list)
             and isinstance(execution_files, list) and isinstance(ignored, list)
             and all(isinstance(s, str) and s for s in patterns + exclusive + execution_files + ignored)):
@@ -149,45 +160,7 @@ def _load_cluster_rules(repo=None, base=None):
     build_only_prefixes = _parse_build_only_prefixes(
         rules.get("build_only_prefixes"), "Databricks cluster.build_only_prefixes"
     )
-    if repo is not None and base is not None:
-        base_rules_raw = read_git_blob(repo, base, ".github/workflows/gpu-ci/impact-rules.json", optional=True)
-        if base_rules_raw is not None:
-            base_ignored = json.loads(base_rules_raw).get("ignore_paths")
-            if not (isinstance(base_ignored, list) and all(isinstance(s, str) and s for s in base_ignored)):
-                raise ValueError("Invalid base GPU ignore paths")
-            # A PR must not suppress Databricks selection by broadening ignore_paths on its own head.
-            base_ignored_set = set(base_ignored)
-            ignored = [glob for glob in ignored if glob in base_ignored_set]
-        base_paths_raw = read_git_blob(repo, base, ".github/workflows/databricks-ci/paths.json", optional=True)
-        if base_paths_raw is not None:
-            base_cluster = json.loads(base_paths_raw).get("cluster")
-            if not isinstance(base_cluster, dict):
-                raise ValueError("Invalid base Databricks cluster rules")
-            base_patterns = base_cluster.get("include_regex")
-            base_exclusive = base_cluster.get("exclusive_files")
-            base_execution = base_cluster.get("execution_files", [])
-            if not (isinstance(base_patterns, list) and base_patterns and isinstance(base_exclusive, list)
-                    and isinstance(base_execution, list)
-                    and all(isinstance(s, str) and s for s in base_patterns + base_exclusive + base_execution)):
-                raise ValueError("Invalid base Databricks cluster rules")
-            base_exclude = base_cluster.get("exclude_regex", [])
-            _compile_regex_list(base_exclude, "base Databricks cluster.exclude_regex")
-            # Preserve every trigger rule on base, and intersect exclude_regex so a PR cannot exclude itself.
-            patterns = list(dict.fromkeys([*base_patterns, *patterns]))
-            exclusive = list(dict.fromkeys([*base_exclusive, *exclusive]))
-            execution_files = list(dict.fromkeys([*base_execution, *execution_files]))
-            base_exclude_set = set(base_exclude)
-            exclude_patterns = [pat for pat in exclude_patterns if pat in base_exclude_set]
-            # Read narrowing rules strictly from base (older bases without optional keys fail closed to None).
-            delta_only = _parse_delta_only(base_cluster.get("delta_only"), "base Databricks cluster.delta_only")
-            single_runtime = _parse_single_runtime(
-                base_cluster.get("single_runtime"), "base Databricks cluster.single_runtime"
-            )
-            targeted = _parse_targeted(base_cluster.get("targeted"), "base Databricks cluster.targeted")
-            build_only_prefixes = _parse_build_only_prefixes(
-                base_cluster.get("build_only_prefixes"), "base Databricks cluster.build_only_prefixes"
-            )
-    return (patterns, exclusive, execution_files, exclude_patterns, ignored,
+    return (list(patterns), list(exclusive), list(execution_files), list(exclude_patterns), list(ignored),
             delta_only, single_runtime, targeted, build_only_prefixes)
 
 
@@ -208,9 +181,9 @@ def _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns, execut
     return result
 
 
-def cluster_impact(paths, *, repo=None, base=None):
+def cluster_impact(paths, *, repo=None, merge=None):
     """Decide whether the non-documentation paths need a Databricks cluster."""
-    patterns, exclusive, execution_files, exclude_patterns, ignored, _, _, _, _ = _load_cluster_rules(repo, base)
+    patterns, exclusive, execution_files, exclude_patterns, ignored, _, _, _, _ = _load_cluster_rules(repo, merge)
     match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
     protected = set(exclusive) | set(execution_files)
     for path in _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns, execution_files):
@@ -307,13 +280,9 @@ def _is_all_pure_delta(repo, base, merge, effective_paths, delta_only):
         return False
 
 
-def _load_it_rules(repo, base):
-    """Load standalone pytest_decorators and it_special_phases strictly from base when available."""
-    raw = read_git_blob(repo, base, ".github/workflows/gpu-ci/impact-rules.json", optional=True)
-    if raw is not None:
-        rules = json.loads(raw)
-    else:
-        rules = json.loads((GPU_CI_DIR / "impact-rules.json").read_text())
+def _load_it_rules(repo, merge):
+    """Load standalone pytest_decorators and it_special_phases from the PR merge commit."""
+    rules = json.loads(read_git_blob(repo, merge, ".github/workflows/gpu-ci/impact-rules.json"))
     if not isinstance(rules, dict):
         raise ValueError("Invalid GPU impact rules")
     decorators = rules.get("pytest_decorators")
@@ -430,7 +399,9 @@ def _select_targets(repo, base, merge, effective_paths, targeted, delta_only):
         if rel_path.relative_to(TEST_ROOT).as_posix() in exclude_files:
             return None, None
     try:
-        decorators, special_phases = _load_it_rules(repo, base)
+        decorators, special_phases = _load_it_rules(repo, merge)
+        if special_phases is None:
+            return None, None
         by_shard = it_impact.affected_cases(
             Path(repo), base, merge, effective_paths, decorators, special_phases=special_phases
         )
@@ -644,7 +615,7 @@ def select(repo, base, head, merge, title):
                     if not allowed_regular:
                         unsafe_mode_paths.add(raw_path.decode("utf-8", errors="surrogateescape"))
                 (patterns, exclusive, execution_files, exclude_patterns, ignored, delta_only,
-                 single_runtime, targeted, build_only_prefixes) = _load_cluster_rules(repo, base)
+                 single_runtime, targeted, build_only_prefixes) = _load_cluster_rules(repo, merge)
                 effective = _effective_cluster_paths(paths, ignored, exclusive, exclude_patterns, execution_files)
                 match = re.compile("|".join(f"(?:{p})" for p in patterns), re.DOTALL)
                 protected = set(exclusive) | set(execution_files)

@@ -317,7 +317,7 @@ abstract class GpuShuffleExchangeExecBase(
       schema: StructType,
       output: Seq[Attribute],
       joinMetrics: Map[String, GpuMetric],
-      conf: RapidsConf): RDD[ColumnarBatch] = executeQuery {
+      conf: SQLConf): RDD[ColumnarBatch] = executeQuery {
     SparkShimImpl.attachTreeIfSupported(this, "execute") {
       executeColumnarRDD(new DriverlessBroadcastBuildRDD(shuffleDependencyColumnar,
         metrics ++ readMetrics, schema, output, joinMetrics, conf))
