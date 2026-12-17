@@ -150,8 +150,9 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
       file: PartitionedFile,
       metrics: Map[String, GpuMetric]): HybridScanSplit = {
     val filePath = new Path(new URI(file.filePath.toString()))
-    val rangeReader = HybridScanFileByteSource.createRangeReader(filePath, metrics)
-    HybridScanSplit(new HybridScanFileByteSource(fileIO, filePath, metrics, rangeReader),
+    val rangeReader = HybridScanFileByteSource.createRangeReader(fileIO, filePath, metrics)
+    HybridScanSplit(
+      new HybridScanFileByteSource(fileIO, filePath, metrics, rangeReader, file.fileSize),
       file.start, file.length)
   }
 

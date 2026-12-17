@@ -27,6 +27,8 @@ import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.filecache.FileCache
+import com.nvidia.spark.rapids.fileio.ResolvingRapidsFileIO
+import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.jni.NativeFileSource
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
@@ -95,7 +97,8 @@ private[parquet] class HybridScanFileByteSource(
     fileIO: RapidsFileIO,
     filePath: Path,
     execMetrics: Map[String, GpuMetric],
-    rangeReader: HybridScanRangeReader) extends HybridScanByteSource {
+    rangeReader: HybridScanRangeReader,
+    fileSize: Long = -1L) extends HybridScanByteSource {
 
   override def fetchToHostBuffer(
       ranges: Array[ByteRange],
@@ -104,7 +107,7 @@ private[parquet] class HybridScanFileByteSource(
       HostMemoryBuffer.allocate(layout.totalSize)
     }
     closeOnExcept(buffer) { _ =>
-      fillRanges(fileIO.newInputFile(filePath), buffer, ranges, layout)
+      fillRanges(GpuParquetScan.openInputFile(fileIO, filePath, fileSize), buffer, ranges, layout)
     }
     buffer
   }
@@ -183,6 +186,12 @@ private[parquet] class HybridScanFileByteSource(
 }
 
 private[parquet] object HybridScanFileByteSource extends Logging {
+  private def usesHadoopFileIO(fileIO: RapidsFileIO, filePath: Path): Boolean = fileIO match {
+    case _ if fileIO.getClass == classOf[HadoopFileIO] => true
+    case resolver: ResolvingRapidsFileIO => resolver.usesHadoop(filePath)
+    case _ => false
+  }
+
   /** The range reader for `filePath`: native if it is a local file, Hadoop if not. */
   def createRangeReader(
       filePath: Path,
@@ -192,6 +201,22 @@ private[parquet] object HybridScanFileByteSource extends Logging {
       new NativeFileRangeReader(filePath, execMetrics)
     } else {
       logDebug(s"Hybrid scan reads $filePath through Hadoop")
+      new RapidsFileIORangeReader(execMetrics)
+    }
+  }
+
+  /**
+   * The range reader for `filePath` under `fileIO`: native KvikIO only when `fileIO` serves
+   * `filePath` through HadoopFileIO; custom FileIO implementations keep reads on `fileIO`.
+   */
+  def createRangeReader(
+      fileIO: RapidsFileIO,
+      filePath: Path,
+      execMetrics: Map[String, GpuMetric]): HybridScanRangeReader = {
+    if (usesHadoopFileIO(fileIO, filePath)) {
+      createRangeReader(filePath, execMetrics)
+    } else {
+      logDebug(s"Hybrid scan reads $filePath through custom RapidsFileIO")
       new RapidsFileIORangeReader(execMetrics)
     }
   }
