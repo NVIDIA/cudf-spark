@@ -36,7 +36,7 @@ import org.apache.spark.util.SerializableConfiguration
  * A FileFormat that allows reading CSV files with the GPU.
  */
 class GpuReadCSVFileFormat extends CSVFileFormat with GpuReadFileFormatWithMetrics {
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
       partitionSchema: StructType,

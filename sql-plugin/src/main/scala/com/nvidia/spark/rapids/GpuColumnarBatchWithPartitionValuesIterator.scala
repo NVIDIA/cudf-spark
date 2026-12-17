@@ -60,7 +60,7 @@ class GpuColumnarBatchWithPartitionValuesIterator(
         val (readPartValues, readPartRows) = closeOnExcept(batch) { _ =>
           computeValuesAndRowNumsForBatch(batch.numRows())
         }
-        outputIter = BatchWithPartitionDataUtils.addPartitionValuesToBatch(batch, readPartRows,
+        outputIter = BatchWithConstantDataUtils.addConstantValuesToBatch(batch, readPartRows,
           readPartValues, partSchema, maxGpuColumnSizeBytes)
         outputIter.next()
       } else {

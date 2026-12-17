@@ -497,7 +497,7 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
   val MAX_GPU_COLUMN_SIZE_BYTES = conf("spark.cudf.sql.columnSizeBytes")
     .doc("Limit the max number of bytes for a GPU column. It is same as the cudf " +
       "row count limit of a column. It is used by the multi-file readers. " +
-      "See com.nvidia.spark.rapids.BatchWithPartitionDataUtils.")
+      "See com.nvidia.spark.rapids.BatchWithConstantDataUtils.")
     .internal()
     .bytesConf(ByteUnit.BYTE)
     .checkValue(v => v >= 0 && v <= Integer.MAX_VALUE,

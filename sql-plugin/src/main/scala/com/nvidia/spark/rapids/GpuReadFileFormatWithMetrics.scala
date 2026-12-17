@@ -55,10 +55,10 @@ trait GpuReadFileFormatWithMetrics extends FileFormat {
     throw new IllegalStateException(s"${this.getClass.getCanonicalName} should not be writing")
   }
 
-  def buildReaderWithPartitionValuesAndMetrics(
+  def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
-      partitionSchema: StructType,
+      constantSchema: StructType,
       requiredSchema: StructType,
       filters: Seq[Filter],
       options: Map[String, String],

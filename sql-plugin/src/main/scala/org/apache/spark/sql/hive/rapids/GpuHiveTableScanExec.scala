@@ -23,7 +23,7 @@ import scala.collection.immutable.HashSet
 import scala.collection.mutable
 
 import ai.rapids.cudf.{CaptureGroups, ColumnVector, DType, RegexProgram, Scalar, Schema, Table}
-import com.nvidia.spark.rapids.{ColumnarPartitionReaderWithPartitionValues, CSVPartitionReaderBase, DateUtils, GpuColumnVector, GpuExec, GpuMetric, HostStringColBufferer, HostStringColBuffererFactory, NvtxIdWithMetrics, NvtxRegistry, PartitionReaderIterator, RapidsConf}
+import com.nvidia.spark.rapids.{ColumnarPartitionReaderWithConstantValues, CSVPartitionReaderBase, DateUtils, GpuColumnVector, GpuExec, GpuMetric, HostStringColBufferer, HostStringColBuffererFactory, NvtxIdWithMetrics, NvtxRegistry, PartitionReaderIterator, RapidsConf}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
@@ -431,7 +431,7 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
 }
 
 /**
- * Partition-reader styled similarly to `ColumnarPartitionReaderWithPartitionValues`,
+ * Partition-reader styled similarly to `ColumnarPartitionReaderWithConstantValues`,
  * but orders the output columns alphabetically.
  * This is required since the [[GpuHiveTableScanExec.requestedAttributes]] have the columns
  * ordered alphabetically by name, even though the table schema (and hence, the file-schema)
@@ -442,10 +442,8 @@ class AlphabeticallyReorderingColumnPartitionReader(fileReader: PartitionReader[
                                                     partitionSchema: StructType,
                                                     maxGpuColumnSizeBytes: Long,
                                                     requestedAttributes: Seq[Attribute])
-  extends ColumnarPartitionReaderWithPartitionValues(fileReader,
-                                                     partitionValues,
-                                                     partitionSchema,
-                                                     maxGpuColumnSizeBytes) {
+  extends ColumnarPartitionReaderWithConstantValues(
+    fileReader, partitionValues, partitionSchema, maxGpuColumnSizeBytes) {
   override def get(): ColumnarBatch = {
     val fileBatch: ColumnarBatch = super.get()
     if (partitionSchema.isEmpty) {

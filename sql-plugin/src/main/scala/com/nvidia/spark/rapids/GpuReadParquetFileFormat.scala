@@ -48,7 +48,7 @@ class GpuReadParquetFileFormat extends ParquetFileFormat with GpuReadFileFormatW
       broadcastedConf: Broadcast[SerializableConfiguration],
       dataSchema: StructType,
       readDataSchema: StructType,
-      partitionSchema: StructType,
+      constantSchema: StructType,
       filters: Seq[Filter],
       rapidsConf: RapidsConf,
       metrics: Map[String, GpuMetric],
@@ -58,7 +58,7 @@ class GpuReadParquetFileFormat extends ParquetFileFormat with GpuReadFileFormatW
       broadcastedConf,
       dataSchema,
       readDataSchema,
-      partitionSchema,
+      constantSchema,
       filters.toArray,
       rapidsConf,
       metrics,
@@ -66,10 +66,10 @@ class GpuReadParquetFileFormat extends ParquetFileFormat with GpuReadFileFormatW
       !isDeltaParquetSource)
   }
 
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
-      partitionSchema: StructType,
+      constantSchema: StructType,
       requiredSchema: StructType,
       filters: Seq[Filter],
       options: Map[String, String],
@@ -84,7 +84,7 @@ class GpuReadParquetFileFormat extends ParquetFileFormat with GpuReadFileFormatW
       broadcastedHadoopConf,
       dataSchema,
       requiredSchema,
-      partitionSchema,
+      constantSchema,
       filters,
       new RapidsConf(sqlConf),
       metrics,

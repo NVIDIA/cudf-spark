@@ -95,12 +95,12 @@ case class GpuFileSourceScanExec(
 
   override val output: Seq[Attribute] = requiredPartitionSchema.map { requiredPartSchema =>
     // Output order is data, partition columns, then any file-constant metadata.
-    val (dataOutAttrs, partOutAttrs) = originalOutput.splitAt(requiredSchema.length)
+    val (dataOutAttrs, constantOutAttrs) = originalOutput.splitAt(requiredSchema.length)
     val prunedPartOutAttrs = requiredPartSchema.map { f =>
-      partOutAttrs(relation.partitionSchema.indexOf(f))
+      constantOutAttrs(relation.partitionSchema.indexOf(f))
     }
     val fileMetadata = if (gpuFormat.readsFileConstantMetadata) {
-      partOutAttrs.drop(relation.partitionSchema.length)
+      constantOutAttrs.drop(relation.partitionSchema.length)
     } else {
       Nil
     }
@@ -367,10 +367,10 @@ case class GpuFileSourceScanExec(
   lazy val inputRDD: RDD[InternalRow] = {
     val readFile: Option[(PartitionedFile) => Iterator[InternalRow]] =
       if (isPerFileReadEnabled) {
-        val reader = gpuFormat.buildReaderWithPartitionValuesAndMetrics(
+        val reader = gpuFormat.buildReaderWithConstantValuesAndMetrics(
           sparkSession = relation.sparkSession,
           dataSchema = relation.dataSchema,
-          partitionSchema = readPartitionSchema,
+          constantSchema = readPartitionSchema,
           requiredSchema = requiredSchema,
           filters = pushedDownFilters,
           options = relation.options,

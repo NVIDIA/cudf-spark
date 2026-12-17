@@ -484,7 +484,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       effectiveTablePath)
   }
 
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
       partitionSchema: StructType,
@@ -494,7 +494,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       hadoopConf: Configuration,
       metrics: Map[String, GpuMetric])
   : PartitionedFile => Iterator[InternalRow] = {
-    super.buildReaderWithPartitionValuesAndMetrics(
+    super.buildReaderWithConstantValuesAndMetrics(
       sparkSession,
       dataSchema,
       partitionSchema,
@@ -1038,7 +1038,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
         math.min(maxGpuColumnSizeBytes, math.min(maxReadBatchSizeBytes, targetBatchSizeBytes)))
 
       indexBatches.flatMap { batch =>
-        BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+        BatchWithConstantDataUtils.addConstantRowToBatch(batch,
           partitionValues, partitionSchema, maxGpuColumnSizeBytes)
       }
     }
@@ -1145,7 +1145,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
                 new ColumnarBatch(columns, numRows)
               }
               // This helper owns batch on success and failure, and retries lazy partition columns.
-              BatchWithPartitionDataUtils.addPartitionValuesToBatch(
+              BatchWithConstantDataUtils.addConstantValuesToBatch(
                 batch, rowsPerPartition, partitionValues, partitionSchema, maxGpuColumnSizeBytes)
             }
           }
@@ -1243,7 +1243,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
               batchIter.flatMap { batch =>
                 // we have to add partition values here for this batch, we already verified that
                 // its not different for all the blocks in this batch
-                BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+                BatchWithConstantDataUtils.addConstantRowToBatch(batch,
                   partedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
               }
             }

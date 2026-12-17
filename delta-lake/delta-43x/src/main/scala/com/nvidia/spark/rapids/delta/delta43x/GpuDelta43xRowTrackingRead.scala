@@ -67,7 +67,7 @@ private[delta43x] case class GpuDelta43xRowTrackingRead(
       broadcastedConf: Broadcast[SerializableConfiguration],
       dataSchema: StructType,
       readDataSchema: StructType,
-      partitionSchema: StructType,
+      constantSchema: StructType,
       filters: Seq[Filter],
       rapidsConf: RapidsConf,
       metrics: Map[String, GpuMetric],
@@ -79,11 +79,11 @@ private[delta43x] case class GpuDelta43xRowTrackingRead(
       case _ => false
     }
     GpuParquetPartitionReaderFactory(sqlConf, broadcastedConf, dataSchema, readDataSchema,
-      partitionSchema, filters.toArray, rapidsConf, metrics, options,
+      constantSchema, filters.toArray, rapidsConf, metrics, options,
       rowIndexColumnIndex = rowIndexColumnIndex)
   }
 
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
       partitionSchema: StructType,
@@ -92,17 +92,18 @@ private[delta43x] case class GpuDelta43xRowTrackingRead(
       options: Map[String, String],
       hadoopConf: Configuration,
       metrics: Map[String, GpuMetric]): PartitionedFile => Iterator[InternalRow] = {
-    // The existing partition column reader can append both sets of constants to the GPU batch.
     val constantSchema = StructType(partitionSchema.fields ++ fileConstants.fields)
-    val read = super.buildReaderWithPartitionValuesAndMetrics(sparkSession, dataSchema,
+    val read = super.buildReaderWithConstantValuesAndMetrics(sparkSession, dataSchema,
       constantSchema, requiredSchema, filters, options, hadoopConf, metrics)
     val extractors = format.fileConstantMetadataExtractors
     file => {
-      val values = fileConstants.map { field =>
+      val fileConstantValues = fileConstants.map { field =>
         FileFormat.getFileConstantMetadataColumnValue(field.name, file, extractors).value
       }
-      read(file.copy(partitionValues = new JoinedRow(file.partitionValues,
-        InternalRow.fromSeq(values))))
+      val constantValues = new JoinedRow(file.partitionValues,
+        InternalRow.fromSeq(fileConstantValues))
+      // Spark's PartitionedFile carries the values to append through its partitionValues field.
+      read(file.copy(partitionValues = constantValues))
     }
   }
 }

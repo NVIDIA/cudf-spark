@@ -181,7 +181,7 @@ case class GpuDeltaParquetFileFormat(
   private def effectiveOptimizationsEnabled: Boolean =
     optimizationsEnabled && !hasDeletionVectorRead && !hasDeletionVectorsInTahoeFileIndex
 
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
       partitionSchema: StructType,
@@ -191,7 +191,7 @@ case class GpuDeltaParquetFileFormat(
       hadoopConf: Configuration,
       metrics: Map[String, GpuMetric])
   : PartitionedFile => Iterator[InternalRow] = {
-    val dataReader = super.buildReaderWithPartitionValuesAndMetrics(
+    val dataReader = super.buildReaderWithConstantValuesAndMetrics(
       sparkSession,
       dataSchema,
       partitionSchema,

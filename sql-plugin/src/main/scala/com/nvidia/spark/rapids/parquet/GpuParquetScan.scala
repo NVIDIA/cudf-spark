@@ -487,7 +487,7 @@ object GpuParquetScan {
 
 // contains meta about all the blocks in a file
 case class ParquetFileInfoWithBlockMeta(filePath: Path, blocks: collection.Seq[BlockMetaData],
-    partValues: InternalRow, schema: MessageType, readSchema: StructType,
+    constantValues: InternalRow, schema: MessageType, readSchema: StructType,
     dateRebaseMode: DateTimeRebaseMode, timestampRebaseMode: DateTimeRebaseMode,
     hasInt96Timestamps: Boolean,
     // Row number of the first row in each block considering all rows in blocks.
@@ -1614,7 +1614,7 @@ abstract class GpuParquetPartitionReaderFactoryBase(
     broadcastedConf: Broadcast[SerializableConfiguration],
     dataSchema: StructType,
     readDataSchema: StructType,
-    partitionSchema: StructType,
+    constantSchema: StructType,
     rapidsConf: RapidsConf,
     metrics: Map[String, GpuMetric],
     params: Map[String, String])
@@ -1652,7 +1652,7 @@ abstract class GpuParquetPartitionReaderFactoryBase(
   override def buildColumnarReader(
       partitionedFile: PartitionedFile): PartitionReader[ColumnarBatch] = {
     val reader = buildBaseColumnarParquetReader(partitionedFile)
-    ColumnarPartitionReaderWithPartitionValues.newReader(partitionedFile, reader, partitionSchema,
+    ColumnarPartitionReaderWithConstantValues.newReader(partitionedFile, reader, constantSchema,
       maxGpuColumnSizeBytes)
   }
 
@@ -1665,7 +1665,7 @@ case class GpuParquetPartitionReaderFactory(
     broadcastedConf: Broadcast[SerializableConfiguration],
     dataSchema: StructType,
     readDataSchema: StructType,
-    partitionSchema: StructType,
+    constantSchema: StructType,
     filters: Array[Filter],
     @transient rapidsConf: RapidsConf,
     metrics: Map[String, GpuMetric],
@@ -1673,7 +1673,7 @@ case class GpuParquetPartitionReaderFactory(
     hybridScanAllowed: Boolean = false,
     rowIndexColumnIndex: Int = -1)
   extends GpuParquetPartitionReaderFactoryBase(
-    sqlConf, broadcastedConf, dataSchema, readDataSchema, partitionSchema,
+    sqlConf, broadcastedConf, dataSchema, readDataSchema, constantSchema,
     rapidsConf, metrics, params) with Logging {
 
   // Only set for an eligible read.
@@ -1738,7 +1738,7 @@ case class GpuParquetPartitionReaderFactory(
     }
     metrics.get(ROW_GROUPS_FETCHED).foreach(_ += singleFileInfo.numRowGroups)
     new ParquetPartitionReader(fileIO, conf, file, singleFileInfo.filePath, singleFileInfo.blocks,
-      singleFileInfo.schema, isCaseSensitive, readDataSchema, partitionSchema, debugDumpPrefix,
+      singleFileInfo.schema, isCaseSensitive, readDataSchema, constantSchema, debugDumpPrefix,
       debugDumpAlways, maxReadBatchSizeRows, maxReadBatchSizeBytes, targetSizeBytes,
       useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate, compressCfg,
       metrics, singleFileInfo.dateRebaseMode,
@@ -3526,7 +3526,7 @@ class MultiFileCloudParquetPartitionReader(
           batchIter.flatMap { batch =>
             // we have to add partition values here for this batch, we already verified that
             // its not different for all the blocks in this batch
-            BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+            BatchWithConstantDataUtils.addConstantRowToBatch(batch,
               partedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
           }
         }
@@ -3837,7 +3837,7 @@ case class ParquetTableReader(
  * @param clippedParquetSchema the Parquet schema from the original Parquet file that has been
  *                             clipped to contain only the columns to be read
  * @param readDataSchema the Spark schema describing what will be read
- * @param partitionSchema the schema of the partition columns added to every batch afterwards
+ * @param constantSchema the schema of the constant columns added to every batch afterwards
  * @param debugDumpPrefix a path prefix to use for dumping the fabricated Parquet data or null
  * @param debugDumpAlways whether to debug dump always or only on errors
  * @param targetBatchSizeBytes the target size of a batch
@@ -3852,7 +3852,7 @@ abstract class AbstractParquetPartitionReader(
     clippedParquetSchema: MessageType,
     override val isSchemaCaseSensitive: Boolean,
     readDataSchema: StructType,
-    partitionSchema: StructType,
+    constantSchema: StructType,
     debugDumpPrefix: Option[String],
     debugDumpAlways: Boolean,
     maxReadBatchSizeRows: Integer,
@@ -3999,8 +3999,8 @@ abstract class AbstractParquetPartitionReader(
   protected def readEmptySchemaBatches(
       chunkedBlocks: Seq[BlockMetaData],
       rows: Long): Iterator[ColumnarBatch] = {
-    // Cap each batch like a decoded one. Partition columns are added to every batch later.
-    val outputSchema = StructType(readDataSchema.fields ++ partitionSchema.fields)
+    // Cap each batch like a decoded one. Constant columns are added to every batch later.
+    val outputSchema = StructType(readDataSchema.fields ++ constantSchema.fields)
     GpuNullBatchIterator(readDataSchema, rows,
       GpuNullBatchIterator.maxRows(outputSchema, maxReadBatchSizeRows, targetBatchSizeBytes))
   }
@@ -4015,7 +4015,7 @@ class ParquetPartitionReader(
     clippedParquetSchema: MessageType,
     override val isSchemaCaseSensitive: Boolean,
     readDataSchema: StructType,
-    partitionSchema: StructType,
+    constantSchema: StructType,
     debugDumpPrefix: Option[String],
     debugDumpAlways: Boolean,
     maxReadBatchSizeRows: Integer,
@@ -4032,7 +4032,7 @@ class ParquetPartitionReader(
     useFieldId: Boolean,
     rowIndexColumnIndex: Int = -1) extends AbstractParquetPartitionReader(
   fileIO, conf, split, filePath, clippedBlocks, clippedParquetSchema, isSchemaCaseSensitive,
-  readDataSchema, partitionSchema, debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows,
+  readDataSchema, constantSchema, debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows,
   maxReadBatchSizeBytes, targetBatchSizeBytes, skipReadEstimate, compressCfg, execMetrics,
   useFieldId, rowIndexColumnIndex) {
 
