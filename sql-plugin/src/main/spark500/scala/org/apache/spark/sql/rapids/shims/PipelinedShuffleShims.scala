@@ -21,7 +21,7 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.shims
 
 import com.google.common.util.concurrent.Uninterruptibles
-import com.nvidia.spark.rapids.{CoalesceReadOption, GpuSemaphore, RapidsConf, SparkPlanMeta}
+import com.nvidia.spark.rapids.{CoalesceReadOption, GpuSemaphore, RapidsConf, SparkPlanMeta, TaskRegistryTracker}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
 
@@ -103,7 +103,6 @@ object PipelinedShuffleShims {
     private var failure: Throwable = _
     private val producer = new Thread(() => produce(), "pipelined shuffle reader")
     producer.setDaemon(true)
-    producer.start()
     context.addTaskPreCompletionListener { _ =>
       // Stop before Spark frees the reader's current frame, even if a read ate the interrupt.
       finish()
@@ -114,6 +113,7 @@ object PipelinedShuffleShims {
         pendingBatch = null
       }
     }
+    if (!context.isCompleted()) producer.start() else finish()
 
     private def finish(error: Throwable = null): Unit = synchronized {
       if (!finished) failure = error
@@ -145,7 +145,9 @@ object PipelinedShuffleShims {
         if ((Thread.currentThread() eq taskThread) && (TaskContext.get() eq context)) {
           GpuSemaphore.releaseIfNecessary(context)
         }
-        while (pendingBatch == null && !finished) wait()
+        TaskRegistryTracker.withRmmPoolWait {
+          while (pendingBatch == null && !finished) wait()
+        }
       }
       if (failure != null) throw failure
       pendingBatch != null

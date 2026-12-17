@@ -22,9 +22,10 @@ package org.apache.spark.sql.rapids.shims
 
 import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 
-import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuDeviceManager, GpuMetric, GpuOverrides, GpuSemaphore, NoopMetric, RapidsConf, RapidsMeta, ScalableTaskCompletion}
+import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuMetric, GpuOverrides, GpuSemaphore, NoopMetric, RapidsConf, RapidsMeta, ScalableTaskCompletion, TaskRegistryTracker}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
+import com.nvidia.spark.rapids.jni.{RmmSpark, RmmSparkThreadState, ThreadStateRegistry}
 import org.scalatest.concurrent.{Eventually, Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Seconds, Span}
@@ -53,6 +54,7 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
   private val streaming = classOf[StreamingShuffleManager].getName
 
   private def withSpark(manager: String, gpu: Boolean = false)(f: SparkSession => Unit): Unit = {
+    if (gpu) assume(!sys.env.get("CUDA_VISIBLE_DEVICES").contains(""), "requires a visible GPU")
     TrampolineUtil.cleanupAnyExistingSession()
     val spark = SparkSession.builder().master("local[8]").appName("PipelinedShuffleShimsSuite")
       .config("spark.plugins", if (gpu) "com.nvidia.spark.SQLPlugin" else "")
@@ -68,7 +70,6 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
   }
 
   test("AQE local pipelining must not strand a GPU join with one GPU permit") {
-    assume(!sys.env.get("CUDA_VISIBLE_DEVICES").contains(""), "requires a visible GPU")
     withSpark(channel, gpu = true) { spark =>
       spark.conf.set("spark.sql.adaptive.enabled", "true")
       spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
@@ -181,50 +182,64 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
     }
   }
 
-  test("only the waiting task yields its permit; host next never acquires; cleanup owns pending") {
-    withSpark(streaming) { spark =>
+  test("only the waiting task yields its permit; host next never acquires")(checkHandoff(false))
+  test("RMM tracks the producer and the task's pool wait")(checkHandoff(true))
+
+  private def checkHandoff(gpu: Boolean): Unit =
+    withSpark(streaming, gpu) { spark =>
       val dep = new PipelinedShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
         spark.sparkContext.emptyRDD[(Int, ColumnarBatch)], new HashPartitioner(1))
       val tc = new MockTaskContext(1L, 0)
-      val init = GpuDeviceManager.rmmTaskInitEnabled
-      GpuSemaphore.shutdown()
-      GpuDeviceManager.setRmmTaskInitEnabled(false)
-      GpuSemaphore.initialize(1)
+      val task = Thread.currentThread()
       TaskContext.setTaskContext(tc)
       class HostBatch(n: Int) extends ColumnarBatch(Array.empty, n) {
         var closes = 0
         override def close(): Unit = closes += 1
       }
       val pending = new HostBatch(3)
+      var producerId = 0L
       try {
-        // Count even redundant acquires that would leave an already-held permit unchanged.
-        var acquires = 0
-        GpuTaskMetrics.registerOnTask(new GpuTaskMetrics {
-          override def semWaitTime[A](f: => A): A = {
-            acquires += 1
-            super.semWaitTime(f)
+        if (gpu) {
+          TaskRegistryTracker.registerDedicatedThreadForRetry()
+          // Don't let the Java watchdog infer the wait independently of the native pool flag.
+          ThreadStateRegistry.removeThread(RmmSpark.getCurrentThreadId)
+          tc.addTaskPreCompletionListener { _ =>
+            assert(RmmSpark.getStateOf(producerId) == RmmSparkThreadState.UNKNOWN)
           }
-        })
+        }
+        GpuTaskMetrics.registerOnTask(new GpuTaskMetrics)
         val gate = new CountDownLatch(1)
         val second = new CountDownLatch(1)
+        val checked = new CountDownLatch(1)
         val input = Iterator.tabulate(3) { i =>
-          if (i == 0) gate.await()
+          if (i == 0) gate.await() else if (i == 1) second.await()
           assert(TaskContext.get() eq tc)
-          if (i == 1) second.await()
+          if (gpu && i == 1) {
+            producerId = RmmSpark.getCurrentThreadId
+            // A failed blocking host allocation gets an immediate retry only in deadlock.
+            def probe(expected: RmmSparkThreadState): Unit = {
+              assert(RmmSpark.isThreadWorkingOnTaskAsPoolThread)
+              RmmSpark.postCpuAllocFailed(true, true, RmmSpark.preCpuAlloc(1, true))
+              try assert(RmmSpark.getStateOf(producerId) == expected)
+              finally RmmSpark.cpuDeallocate(0, 1)
+            }
+            try probe(RmmSparkThreadState.THREAD_BLOCKED) finally checked.countDown()
+            eventually(timeout(Span(10, Seconds))) { assert(task.getState == Thread.State.WAITING) }
+            probe(RmmSparkThreadState.THREAD_RUNNING)
+          }
           if (i == 2) pending else new HostBatch(i + 1)
         }
         val it = PipelinedShuffleShims.wrapReaderBatchIterator(dep, tc, input)
         GpuSemaphore.acquireIfNecessary(tc)
         val held = GpuSemaphore.getLastSemAcqAndRelTime(tc)
+        val initialWait = GpuTaskMetrics.getCurrentSemWaitTime
         val async = new FutureTask[Boolean](() => {
           TaskContext.setTaskContext(tc)
           try it.hasNext finally TaskContext.unset()
         })
         val thread = new Thread(async)
         thread.start()
-        eventually(timeout(Span(10, Seconds))) {
-          assert(thread.getState == Thread.State.WAITING)
-        }
+        eventually(timeout(Span(10, Seconds))) { assert(thread.getState == Thread.State.WAITING) }
         assert(GpuSemaphore.getLastSemAcqAndRelTime(tc) == held)
         gate.countDown()
         assert(async.get(10, TimeUnit.SECONDS))
@@ -232,25 +247,23 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
         withResource(it.next())(b => assert(b.numRows() == 1))
         assert(GpuSemaphore.getLastSemAcqAndRelTime(tc) == held)
         // Interrupt the task at the empty slot, then resume without acquiring for host data.
-        Thread.currentThread().interrupt()
+        task.interrupt()
         try intercept[InterruptedException](it.next()) finally Thread.interrupted()
         val released = GpuSemaphore.getLastSemAcqAndRelTime(tc)
         assert(released._2 > held._2)
         second.countDown()
+        if (gpu) assert(checked.await(10, TimeUnit.SECONDS))
         assert(it.hasNext)
-        Thread.currentThread().interrupt()
+        task.interrupt()
         try withResource(it.next())(b => assert(b.numRows() == 2)) finally Thread.interrupted()
-        assert(GpuSemaphore.getLastSemAcqAndRelTime(tc) == released)
-        assert(acquires == 1) // Only the test's initial acquire, not either host batch.
-        assert(it.hasNext)
+        assert(GpuTaskMetrics.getCurrentSemWaitTime == initialWait && initialWait > 0)
+        assert(it.hasNext && GpuSemaphore.getLastSemAcqAndRelTime(tc) == released)
       } finally {
         tc.markTaskComplete()
         TaskContext.unset()
         ScalableTaskCompletion.reset()
-        GpuSemaphore.shutdown()
-        GpuDeviceManager.setRmmTaskInitEnabled(init)
+        if (!gpu) GpuSemaphore.shutdown()
       }
       assert(pending.closes == 1)
     }
-  }
 }
