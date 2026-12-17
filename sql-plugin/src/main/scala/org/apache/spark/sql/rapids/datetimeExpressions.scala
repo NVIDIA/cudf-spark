@@ -752,7 +752,7 @@ object GpuToTimestamp {
 
   /**
    * Returns the first string before `rowLimit` that CORRECTED parsing rejected, that contains
-   * a non-ASCII character, and that `legacyParses` accepts.
+   * a multi-byte character, and that `legacyParses` accepts.
    */
   private def firstNonAsciiLegacyParsable(
       input: ColumnVector,
@@ -801,9 +801,10 @@ object GpuToTimestamp {
    * Under EXCEPTION, Spark probes its LEGACY SimpleDateFormat parser after CORRECTED parsing
    * fails and raises SparkUpgradeException if LEGACY succeeds. SimpleDateFormat accepts any
    * Unicode decimal digit, while the JNI probe reads only ASCII digits, so JNI never reports a
-   * disagreement for a row with non-ASCII characters. Rows that CORRECTED parsing rejected and
-   * that contain non-ASCII characters are checked on the host with Spark's own LEGACY formatter,
-   * in row order.
+   * disagreement for a row with a multi-byte character. Rows that CORRECTED parsing rejected and
+   * whose byte count differs from their character count are checked on the host with Spark's own
+   * LEGACY formatter, in row order. JNI decides invalid UTF-8 without continuation bytes, which
+   * decodes to U+FFFD on the host.
    */
   private def parseWithFusedParser(
       input: ColumnVector,
@@ -827,7 +828,8 @@ object GpuToTimestamp {
       CastStrings.parseTimestampWithFormat(input, sparkFormat, parserPolicy, failOnError)
     } catch {
       case e: CastException if failOnError =>
-        // The reported row is the first invalid row. JNI decides only ASCII rows.
+        // The reported row is the first invalid row. JNI decides only rows without multi-byte
+        // characters.
         if (e.isTimeParserPolicyDisagreement || legacyParses(e.getStringWithError)) {
           throw upgradeError(e.getStringWithError, e)
         }
@@ -835,8 +837,8 @@ object GpuToTimestamp {
         throw new IllegalArgumentException(
           "Exception occurred when parsing timestamp in ANSI mode", e)
       case e: CastException =>
-        // Without ANSI, JNI reports the first ASCII disagreement. An earlier non-ASCII row
-        // may disagree first.
+        // Without ANSI, JNI reports the first disagreement among rows without multi-byte
+        // characters. An earlier row with one may disagree first.
         val earlier = withResource(CastStrings.parseTimestampWithFormat(input, sparkFormat,
             CastStrings.TIME_PARSER_POLICY_CORRECTED, false)) { corrected =>
           firstNonAsciiLegacyParsable(input, corrected, e.getRowWithError, legacyParses)

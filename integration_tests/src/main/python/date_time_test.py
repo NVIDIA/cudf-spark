@@ -886,6 +886,48 @@ def test_string_to_timestamp_exception_policy_first_disagreement_is_non_ascii():
         error_message=unicode_value)
 
 
+# Invalid UTF-8 without continuation bytes, such as a stray Latin-1 byte, decodes to U+FFFD on the
+# CPU, which LEGACY reads as a non-digit. Such a row has as many bytes as characters, so the GPU
+# decides it without the host check.
+stray_utf8_lead_byte_disagreement_cases = [
+    (b"2024-05-06\xc3", "yyyy-MM-dd"),
+    (b"2024-05-06 Montr\xe9al", "yyyy-MM-dd"),
+    (b"05/06/2024\xff", "MM/dd/yyyy"),
+    (b"012024\xc3", "MMyyyy"),
+]
+
+
+@pytest.mark.parametrize('ansi_enabled', [True, False], ids=['ANSI_ON', 'ANSI_OFF'])
+@pytest.mark.parametrize('operator', exception_policy_operators, ids=idfn)
+@pytest.mark.parametrize('value,fmt', stray_utf8_lead_byte_disagreement_cases, ids=idfn)
+def test_string_to_timestamp_exception_policy_stray_utf8_lead_byte(
+        ansi_enabled, operator, value, fmt):
+    def fun(spark):
+        return spark.createDataFrame([(bytearray(value),)], "b binary") \
+            .selectExpr("{}(cast(b as string), '{}')".format(operator, fmt)) \
+            .collect()
+
+    assert_gpu_and_cpu_error(
+        fun,
+        conf={
+            'spark.sql.ansi.enabled': ansi_enabled,
+            'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
+            'spark.rapids.sql.incompatibleDateFormats.enabled': False,
+        },
+        error_message="different result")
+
+
+@disable_ansi_mode
+def test_string_to_timestamp_exception_policy_stray_utf8_lead_byte_without_disagreement():
+    # LEGACY reads day 0 from "0" followed by U+FFFD, so neither parser accepts the first value.
+    data = [(bytearray(b"2024-05-0\xc3"),), (bytearray(b"2024-05-06"),), (None,)]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, "b binary")
+            .selectExpr("to_timestamp(cast(b as string), 'yyyy-MM-dd')"),
+        {'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
+         'spark.rapids.sql.incompatibleDateFormats.enabled': False})
+
+
 @disable_ansi_mode
 def test_string_to_timestamp_corrected_policy_unicode_digits():
     cases = unicode_digit_disagreement_cases + [("202405\u0660\u0666", "yyyyMMdd")]

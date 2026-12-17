@@ -1022,8 +1022,10 @@ guaranteed to produce the same results as the CPU:
 
 LEGACY timeParserPolicy support has the following limitations when running on the GPU:
 
-- Years after 294247, outside the timestamp range, are parsed as null, while Spark fails the query
-- Only ASCII digits are supported. Spark also accepts other Unicode decimal digits
+- Dates after the timestamp range, up to year 292278994, are parsed as null, while Spark fails the
+  query
+- Only ASCII digits are supported. Spark also accepts other Unicode decimal digits, so a value
+  containing them can parse to a different result or to null
 - The proleptic Gregorian calendar is used instead of the hybrid Julian+Gregorian calendar
   that Spark uses in legacy mode
 - `yyyyMMdd`, `yyyymmdd` and `yyyy-mm-dd` have only been tested with the `UTC` and
