@@ -25,8 +25,38 @@ import com.databricks.sql.execution.metric.IncrementMetric
 import com.databricks.sql.transaction.tahoe.DeltaParquetFileFormat
 import com.databricks.sql.transaction.tahoe.sources.DeltaSQLConf
 import com.nvidia.spark.rapids.{RapidsConf, RapidsMeta, SparkPlanMeta}
+import java.util.concurrent.ConcurrentHashMap
 
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec}
+import org.apache.spark.sql.execution.metric.SQLMetric
+
+/**
+ * Driver-side registry sharing per-execution broadcast DV metadata and retention-scan row counters
+ * between LowShuffleMergeExecutor and GpuDeltaParquetFileFormatNativeDV without embedding the DV
+ * map in task closures or adding non-deterministic filter nodes that block predicate pushdown.
+ */
+case class LowShuffleMergeScanState(
+    broadcastedDvReadInfo: Option[Broadcast[RapidsDeletionVectorReadInfo]],
+    retentionRowCountMetric: Option[SQLMetric])
+
+object LowShuffleMergeScanContext {
+  private val states = new ConcurrentHashMap[String, LowShuffleMergeScanState]()
+
+  def register(id: String, state: LowShuffleMergeScanState): Unit = {
+    states.put(id, state)
+  }
+
+  def get(options: Map[String, String]): Option[LowShuffleMergeScanState] = {
+    options.get(DeltaReadSupport.LOW_SHUFFLE_MERGE_SCAN_STATE_ID_OPTION).flatMap { id =>
+      Option(states.get(id))
+    }
+  }
+
+  def unregister(id: String): Unit = {
+    states.remove(id)
+  }
+}
 
 /** Reader eligibility checks shared by file-format tagging and provider selection. */
 object DeltaReadSupport {
@@ -37,6 +67,8 @@ object DeltaReadSupport {
     LOW_SHUFFLE_MERGE_OPTION_PREFIX + "rewriteScan"
   val LOW_SHUFFLE_MERGE_RETENTION_SCAN_OPTION =
     LOW_SHUFFLE_MERGE_OPTION_PREFIX + "retentionScan"
+  val LOW_SHUFFLE_MERGE_SCAN_STATE_ID_OPTION =
+    LOW_SHUFFLE_MERGE_OPTION_PREFIX + "scanStateId"
   val LOW_SHUFFLE_MERGE_DISCOVERY_SCAN_OPTION =
     LOW_SHUFFLE_MERGE_OPTION_PREFIX + "discoveryScan"
   val LOW_SHUFFLE_MERGE_ROW_INDEX_COLUMN_OPTION =

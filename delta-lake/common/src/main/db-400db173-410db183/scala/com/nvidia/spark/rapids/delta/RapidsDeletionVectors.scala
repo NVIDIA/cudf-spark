@@ -56,6 +56,15 @@ object RapidsDeletionVectors extends Logging {
       filterType: Option[RowIndexFilterType],
       rowIndexFilterProvider: Option[RowIndexFilterProvider])
 
+  private[delta] def isSupportedRowIndexFilterType(filterType: RowIndexFilterType): Boolean =
+    filterType == RowIndexFilterType.IF_CONTAINED ||
+      filterType == RowIndexFilterType.IF_NOT_CONTAINED
+
+  private[delta] def isRetentionFilter(dv: DeletionVectorLookupResult): Boolean =
+    dv.filterType.contains(RowIndexFilterType.IF_NOT_CONTAINED) ||
+      dv.rowIndexFilterProvider.exists(
+        _.getRowIndexFilterType == RowIndexFilterType.IF_NOT_CONTAINED)
+
   private[delta] def isMissingRowIndexFilterAssertion(e: AssertionError): Boolean =
     Option(e.getMessage).exists(_.contains(MISSING_ROW_INDEX_FILTER_MESSAGE))
 
@@ -123,6 +132,24 @@ object RapidsDeletionVectors extends Logging {
     }
   }
 
+  private def fileKeys(tablePath: String, relativePath: String): Seq[String] = {
+    val absolute = absolutePath(tablePath, relativePath)
+    Seq(relativePath, absolute.toString, absolute.toUri.toString).distinct
+  }
+
+  def buildDeletionVectorReadInfoForFiles(
+      tablePath: String,
+      files: Seq[com.databricks.sql.transaction.tahoe.actions.AddFile])
+  : RapidsDeletionVectorReadInfo = {
+    val filePathToDVMap = files.filter(_.deletionVector != null).flatMap { addFile =>
+      fileKeys(tablePath, addFile.path).map { key =>
+        key -> RapidsDeletionVectorDescriptorWithFilterType(
+          addFile.deletionVector, RowIndexFilterType.IF_CONTAINED)
+      }
+    }.toMap
+    RapidsDeletionVectorReadInfo(tablePath, filePathToDVMap, Map.empty)
+  }
+
   def buildDeletionVectorReadInfo(
       relation: HadoopFsRelation,
       tablePath: Option[String]): Option[RapidsDeletionVectorReadInfo] = {
@@ -134,15 +161,10 @@ object RapidsDeletionVectors extends Logging {
         val matchingFiles = tahoeFileIndex
           .matchingFiles(partitionFilters = Seq.empty, dataFilters = Seq(TrueLiteral))
 
-        def fileKeys(relativePath: String): Seq[String] = {
-          val absolute = absolutePath(tahoeFileIndex.path.toString, relativePath)
-          Seq(relativePath, absolute.toString, absolute.toUri.toString).distinct
-        }
-
         val filePathToFilterProvider = {
           val fromRowIndexFilters = tahoeFileIndex.rowIndexFilters.getOrElse(Map.empty)
             .flatMap { case (path, provider) =>
-              fileKeys(path).map(_ -> provider)
+              fileKeys(tahoeFileIndex.path.toString, path).map(_ -> provider)
             }
           val fromMatchingFiles = matchingFiles.flatMap { addFile =>
             val provider = try {
@@ -153,7 +175,9 @@ object RapidsDeletionVectors extends Logging {
               // still cover the file lookup, so skip this optional provider path.
               case e: AssertionError if isMissingRowIndexFilterAssertion(e) => None
             }
-            provider.toSeq.flatMap { p => fileKeys(addFile.path).map(_ -> p) }
+            provider.toSeq.flatMap { p =>
+              fileKeys(tahoeFileIndex.path.toString, addFile.path).map(_ -> p)
+            }
           }
           (fromRowIndexFilters ++ fromMatchingFiles).toMap
         }
@@ -161,7 +185,7 @@ object RapidsDeletionVectors extends Logging {
         val filesWithDVs = matchingFiles.filter(_.deletionVector != null)
         val filePathToDVMap = filesWithDVs.flatMap { addFile =>
           val filterType = filterTypes.getOrElse(addFile.path, RowIndexFilterType.IF_CONTAINED)
-          fileKeys(addFile.path).map { key =>
+          fileKeys(tahoeFileIndex.path.toString, addFile.path).map { key =>
             key -> RapidsDeletionVectorDescriptorWithFilterType(addFile.deletionVector, filterType)
           }
         }.toMap
@@ -287,7 +311,7 @@ object RapidsDeletionVectors extends Logging {
     if (dvDescriptorOpt.isDefined && filterTypeOpt.isDefined) {
       val dvDesc = dvDescriptorOpt.get
       filterTypeOpt.get match {
-        case RowIndexFilterType.IF_CONTAINED =>
+        case ft if isSupportedRowIndexFilterType(ft) =>
           if (dvDesc.cardinality == 0) {
             serializedEmptyBitmap()
           } else {
@@ -297,7 +321,8 @@ object RapidsDeletionVectors extends Logging {
           }
         case unexpectedFilterType => throw new IllegalStateException(
           UNEXPECTED_ROW_INDEX_FILTER_TYPE +
-            s"Expected: ${RowIndexFilterType.IF_CONTAINED}; Actual: ${unexpectedFilterType}")
+            s"Expected: ${RowIndexFilterType.IF_CONTAINED} or " +
+            s"${RowIndexFilterType.IF_NOT_CONTAINED}; Actual: ${unexpectedFilterType}")
       }
     } else if (dvDescriptorOpt.isDefined || filterTypeOpt.isDefined) {
       throw new IllegalStateException(
@@ -311,9 +336,10 @@ object RapidsDeletionVectors extends Logging {
   private def loadDeletionVector(
       conf: Configuration,
       rowIndexFilterProvider: RowIndexFilterProvider): HostMemoryBuffer = {
-    require(rowIndexFilterProvider.getRowIndexFilterType == RowIndexFilterType.IF_CONTAINED,
+    require(isSupportedRowIndexFilterType(rowIndexFilterProvider.getRowIndexFilterType),
       UNEXPECTED_ROW_INDEX_FILTER_TYPE +
-        s"Expected: ${RowIndexFilterType.IF_CONTAINED}; " +
+        s"Expected: ${RowIndexFilterType.IF_CONTAINED} or " +
+        s"${RowIndexFilterType.IF_NOT_CONTAINED}; " +
         s"Actual: ${rowIndexFilterProvider.getRowIndexFilterType}")
     if (rowIndexFilterProvider.getCardinality == 0) {
       serializedEmptyBitmap()
