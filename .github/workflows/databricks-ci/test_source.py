@@ -1770,7 +1770,10 @@ def test_impact_zero():
             directory = repo / root / package.replace(".", "/")
             wrappers = {str(p.relative_to(repo)): p.read_text() for p in directory.glob("*Suite.scala")}
             self.assertTrue(wrappers, root)
-            seed = self.commit_from(base, wrappers)
+            seed = self.commit_from(base, {
+                **wrappers,
+                ".github/workflows/databricks-ci/test_source.py": Path(__file__).read_text(),
+            })
             for path, wrapper in wrappers.items():
                 with self.subTest(suite=path):
                     changed = re.sub(r"(strictGpuValidation\s*=\s*)(true|false)",
@@ -1786,33 +1789,24 @@ def test_impact_zero():
                     })
 
     def test_versioned_shared_spark_suites_target_their_own_settings(self):
-        # Versioned SharedSuite wrappers are not helper_tests entries, so only the
-        # standalone shim targeting is checked here.
+        # Versioned SharedSuite wrappers are not helper_tests entries; avoid literal
+        # suite names here because affected_suites greps the repo for external refs.
         repo = source.HERE.parents[2]
         package = "org.apache.spark.sql.rapids.suites"
         base = self.init_catalog_repo()
         cluster_impact = runpy.run_path(str(source.HERE / "select-impact.py"))["cluster_impact"]
         wrappers = {
             p.relative_to(repo).as_posix(): p.read_text()
-            for p in (repo / "tests/src/test").glob(
-                "spark*/scala*/org/apache/spark/sql/rapids/suites/*Suite.scala")
+            for p in sorted((repo / "tests/src/test").glob(
+                "spark*/scala*/org/apache/spark/sql/rapids/suites/*Suite.scala"))
             if "with SharedSuite" in p.read_text()
         }
-        required = {
-            "tests/src/test/spark340/scala/org/apache/spark/sql/rapids/suites/"
-                "RapidsFileMetadataStructRowIndexSuite.scala",
-            "tests/src/test/spark420/scala/org/apache/spark/sql/rapids/suites/"
-                "RapidsSimpleMetricViewSuite.scala",
-        }
-        self.assertTrue(required <= set(wrappers), sorted(required - set(wrappers)))
-        expected_shims = {
-            "tests/src/test/spark340/scala/org/apache/spark/sql/rapids/suites/"
-                "RapidsFileMetadataStructRowIndexSuite.scala":
-                [["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"]],
-            "tests/src/test/spark420/scala/org/apache/spark/sql/rapids/suites/"
-                "RapidsSimpleMetricViewSuite.scala": [["2.13", "420"]],
-        }
-        seed = self.commit_from(base, wrappers)
+        shim_dirs = {Path(path).parts[3] for path in wrappers}
+        self.assertTrue({"spark340", "spark420"} <= shim_dirs, sorted(shim_dirs))
+        seed = self.commit_from(base, {
+            **wrappers,
+            ".github/workflows/databricks-ci/test_source.py": Path(__file__).read_text(),
+        })
         for path, wrapper in wrappers.items():
             with self.subTest(suite=path):
                 changed = re.sub(r"(strictGpuValidation\s*=\s*)(true|false)",
@@ -1821,16 +1815,18 @@ def test_impact_zero():
                 edited = self.commit_from(seed, {path: changed})
                 self.assertFalse(cluster_impact([os.fsencode(path)], repo=self.root, merge=edited))
                 result = self.plan(seed, edited)
-                if path in expected_shims:
-                    self.assertEqual(result, {
-                        "unit": [f"{package}.{Path(path).stem}"],
-                        "integration": {},
-                        "unit_shims": expected_shims[path],
-                    })
-                else:
+                self.assertEqual(
+                    {k: v for k, v in result.items() if k != "unit_shims"},
+                    {"unit": [f"{package}.{Path(path).stem}"], "integration": {}},
+                )
+                if '"spark":["420"]' in wrapper and '"carryForward":"all"' in wrapper:
+                    self.assertEqual(result["unit_shims"], [["2.13", "420"]])
+                elif '"spark":["340","350","400","420"]' in wrapper and '"carryForward":"all"' in wrapper:
                     self.assertEqual(
-                        {k: v for k, v in result.items() if k != "unit_shims"},
-                        {"unit": [f"{package}.{Path(path).stem}"], "integration": {}})
+                        result["unit_shims"],
+                        [["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"]],
+                    )
+                else:
                     self.assertTrue(result.get("unit_shims"), path)
 
     def test_ut_shared_and_versioned_companions(self):
