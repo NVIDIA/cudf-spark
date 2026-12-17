@@ -20,7 +20,7 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids
 
 import java.io.{ByteArrayInputStream, InputStream}
-import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.{Callable, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.reflect.ClassTag
@@ -357,7 +357,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     }
   }
 
-  test("cancelling a running future leaves its stream open until decoding exits") {
+  test("cancelled decoding keeps its stream until late publication closes batch and stream once") {
     withReaderPool {
       val entered = new CountDownLatch(1)
       val interrupted = new CountDownLatch(1)
@@ -380,9 +380,11 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
         if (!completed) {
           completed = true
           await(entered)
+          // Complete before the consumer dequeues the future, so cancellation is deterministic.
           f.complete()
           await(interrupted)
-          assert(f.streamCloses.get == 0)
+          assert(f.streamCloses.get == 0, "cleanup closed a stream still owned by a worker")
+          assert(f.decoded.get == 0)
           assert(f.limiter.getBytesInFlight == 101L)
           release.countDown()
         }
@@ -392,42 +394,11 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
         joinWorkers()
         assert(!f.iterator.hasNext)
         assert(f.decoded.get == 1)
-        f.assertReleased(1)
-      } finally {
-        release.countDown()
-        joinWorkers()
-        f.complete()
-      }
-    }
-  }
-
-  test("completion racing a late publication closes its batch and stream exactly once") {
-    withReaderPool {
-      val entered = new CountDownLatch(1)
-      val release = new CountDownLatch(1)
-      val f = new Fixture(decode = () => {
-        entered.countDown()
-        await(release)
-      })
-      val consumer = Executors.newSingleThreadExecutor()
-      val result = consumer.submit(new Callable[Boolean] {
-        override def call(): Boolean = f.iterator.hasNext
-      })
-      try {
-        await(entered)
-        f.complete()
-        assert(f.streamCloses.get == 0, "cleanup closed a stream still owned by a worker")
-        release.countDown()
-        assert(!result.get(timeoutSeconds, TimeUnit.SECONDS))
-        joinWorkers()
-        assert(f.decoded.get == 1)
-        assert(!f.iterator.hasNext)
         assert(f.context.fetchFailed.isEmpty)
         f.assertReleased(1)
       } finally {
         release.countDown()
-        consumer.shutdownNow()
-        assert(consumer.awaitTermination(timeoutSeconds, TimeUnit.SECONDS))
+        joinWorkers()
         f.complete()
       }
     }
