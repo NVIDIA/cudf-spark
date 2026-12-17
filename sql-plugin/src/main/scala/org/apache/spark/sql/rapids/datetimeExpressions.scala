@@ -611,9 +611,14 @@ object CorrectedTimeParserPolicy extends TimeParserPolicy
 object GpuToTimestamp {
   private[rapids] final val ISO_DATE_FORMAT = "yyyy-MM-dd"
 
-  // We are compatible with Spark for these formats when the timeParserPolicy is CORRECTED
-  // or EXCEPTION. It is possible that other formats may be supported but these are the only
-  // ones that we have tests for.
+  // EXCEPTION requires a variable-width LEGACY numeric probe for this format. Until that probe
+  // is available, only CORRECTED is compatible on the GPU.
+  val CORRECTED_ONLY_PARSING_FORMATS = Set("mm:ss a")
+
+  // We are compatible with Spark for these formats when the timeParserPolicy is CORRECTED.
+  // Except for CORRECTED_ONLY_PARSING_FORMATS, they are also compatible with EXCEPTION. It is
+  // possible that other formats may be supported but these are the only ones that we have tests
+  // for.
   val CORRECTED_COMPATIBLE_FORMATS = Set(
     ISO_DATE_FORMAT,
     "yyyy/MM/dd",

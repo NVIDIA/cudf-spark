@@ -55,6 +55,7 @@ class ToTimestampAmPmPerfSuite
   private def sparkConf(): SparkConf = {
     new SparkConf()
       .set("spark.sql.adaptive.enabled", "false")
+      .set("spark.sql.legacy.timeParserPolicy", "CORRECTED")
       .set("spark.sql.session.timeZone", "UTC")
       .set(RapidsConf.INCOMPATIBLE_DATE_FORMATS.key, "true")
   }
