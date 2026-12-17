@@ -466,6 +466,21 @@ For decimal targets, decimal payloads use Spark's HALF_UP rounding and return SQ
 final target overflow. Other source representations, including integer, string, boolean, and
 floating-point values, are converted by Spark through the CPU bridge.
 
+For timestamp targets, values stored as Variant timestamps stay on the GPU. `parse_json` stores
+timestamps as strings; these are converted on the GPU with the plugin's string to timestamp cast in
+the session time zone, which matches Spark's `try_variant_get` for the formats Spark reads, with
+two exceptions that come from that cast: strings in the earliest second Spark can hold, which
+starts at `-290308-12-21T19:59:05Z`
+([NVIDIA/cudf-spark-jni#5598](https://github.com/NVIDIA/cudf-spark-jni/issues/5598)), and strings
+with a DEL character (0x7F) before the time zone, which Spark returns as null and the GPU reads as
+if the DEL were not there. Strings use the bridge when
+`spark.rapids.sql.castStringToTimestamp.enabled` is false, or when the GPU cast does not support
+the session time zone, such as a fixed offset that is not a whole number of hours (`+05:30`) or a
+zone id that Java does not parse (`+8:00`). Booleans, objects, arrays and UUIDs are null, as in
+Spark. Values stored as TIMESTAMP_NTZ or DATE, which Spark shifts by the session time zone,
+numbers, which Spark reads as seconds, binaries, nanosecond timestamps and TIME values use the
+bridge.
+
 SQL-null parents stay on the GPU for every target, and missing paths and encoded Variant
 nulls do for every target except decimal. For decimal targets, a missing path or encoded
 Variant null uses the bridge, so that malformed object field ids raise Spark's error.
@@ -547,9 +562,16 @@ use classic GPU merge to avoid corrupting those values during discovery and temp
 [the native reader column-collision issue](https://github.com/NVIDIA/cudf-spark/issues/16381).
 
 On Databricks Runtime 17.3, tables with existing deletion vectors fall back to classic
-GPU merge before low shuffle merge builds temporary deletion vectors. The existing
-CPU fallback for MERGE operations configured to write persistent deletion vectors
-is unchanged.
+GPU merge before low shuffle merge builds temporary deletion vectors. MERGE operations
+that write persistent deletion vectors also use classic merge, on the GPU when it can
+write them and on the CPU otherwise (see
+[Delta Lake GPU support on Databricks](download.md#delta-lake-gpu-support-on-databricks)).
+A MERGE writes them when the table has deletion vectors enabled and
+`spark.databricks.delta.merge.deletionVectors.persistent` is `true`, which is the Delta
+Lake default. On tables with deletion vectors enabled, low shuffle merge therefore runs
+only when that setting is `false`. Classic GPU merge leaves unmodified rows in place and
+marks the replaced rows with deletion vectors, while low shuffle merge rewrites every
+touched file.
 
 Tables with row tracking enabled fall back to classic GPU merge, even when
 [`spark.cudf.sql.delta.lowShuffleMerge.enabled`](additional-functionality/advanced_configs.md#sql.delta.lowShuffleMerge.enabled)
@@ -582,8 +604,19 @@ over this the JSON is considered invalid and all values will be returned as null
 `get_json_object` and `json_tuple` have a maximum nesting depth of 64. An exception is thrown if
 the nesting depth goes over the maximum.
 
-Spark 3.5.0 and above have limits on maximum string length 20,000,000 and maximum number length of
-1,000. We do not have any of these limits on the GPU.
+Spark 3.5.0 and above have limits on maximum string length (20,000,000) and maximum number length
+(1,000, tunable through the `maxNumLen` option where supported). We do not enforce the string
+length limit on the GPU. The `from_json` map schemas (`MAP<STRING,STRING>` and
+`MAP<STRING,ARRAY<STRING>>`) enforce only the fixed default cap of 1,000 digits (excluding signs,
+`.`, `e`/`E`, and leading zeros; including exponent digits) for integer and floating-point tokens
+alike: a number past it makes the record a bad record, so the whole row is returned as null, the
+same as Spark 3.5.0+ with the default `maxNumLen`. On Spark versions prior to 3.5.0, CPU has no
+number-length cap, so the GPU `from_json` map path still enforces this 1,000-digit cap
+unconditionally and rejects >1,000-digit numbers that CPU accepts. On Spark 3.5.0+, an explicit
+`maxNumLen` other than the default runs the `from_json` map path on the CPU because the GPU has no
+matching option (the option key is matched case-insensitively, as Spark does). JSON Scan and the
+`from_json` struct path do not enforce a number-length cap, so a value the CPU rejects there can be
+read on the GPU.
 
 We, like Spark, cannot support an JSON string that is larger than 2 GiB is size.
 
@@ -647,8 +680,12 @@ In versions of Spark prior to 4.0.0 input JSON Strings were parsed to JSON token
 strings. This effectively normalizes the output string. So things like single quotes are transformed into double
 quotes, floating point numbers are parsed and converted back to strings possibly changing the format, and
 escaped characters are converted back to their simplest form. We try to support this on the GPU as well. Single quotes
-will be converted to double quotes. Only `get_json_object` and `json_tuple` attempt to normalize floating point
-numbers. There is no implementation on the GPU right now that tries to normalize escape characters.
+will be converted to double quotes. Only `get_json_object`, `json_tuple`, and the `from_json` map
+path (`MAP<STRING,STRING>` and `MAP<STRING,ARRAY<STRING>>` schemas; see the `from_json` Function
+section below) attempt to normalize floating-point numbers. The `from_json` map path also
+normalizes escape characters for map keys, leaf string values/elements, and nested object/array
+strings; the `from_json` struct path and general JSON Scan still do not normalize escape
+characters.
 
 ### `from_json` Function
 
@@ -660,22 +697,36 @@ JSON Scan only supports parsing top level structs. The GPU implementation of `fr
 a `MAP<STRING,STRING>` or `MAP<STRING,ARRAY<STRING>>` as a top level schema, but does not currently support
 arrays at the top level.
 
-For map schemas the values (and, for `MAP<STRING,ARRAY<STRING>>`, the array elements) are extracted as raw JSON
-text. Three cases can therefore differ from Spark: (1) escape sequences are not normalized or unescaped (see the
-JSON Normalization section above); (2) array elements that are JSON objects or nested arrays are returned as their
-raw JSON substring rather than Spark's re-serialized form; and (3) numeric elements keep their raw JSON token,
-whereas Spark re-renders numbers, so non-canonical spellings differ (`007` -> `"7"` with `allowNumericLeadingZeros`,
-`1.00000` -> `"1.0"`, `1e2` -> `"100.0"`) and non-numeric numbers stay bare while Spark quotes them (`NaN` ->
-`"NaN"`, `Infinity` -> `"Infinity"` with `allowNonNumericNumbers`); tokens already matching Spark's rendering
-(`1`, `1.5`, `true`) are unaffected. All three cases differ from Spark on ALL versions, including 4.0.0+, because
-`from_json` on a string column parses via a Reader (Spark's `CreateJacksonParser.utf8String`): Spark 4.0.0's
-`spark.sql.json.enableExactStringParsing` (default `true`) preserves raw source text only for `Array[Byte]` / file
-sources (e.g. `spark.read.json`), never a Reader, so its raw path is unreachable here and the CPU always
-re-serializes non-string tokens (cases 2 and 3). Case (1) likewise differs on all versions because JSON string
-tokens are always unescaped by Spark. For `MAP<STRING,ARRAY<STRING>>` a map value that is
-neither a JSON array nor the JSON `null` literal (i.e. a scalar or object) makes the entire row null, matching
-Spark's PERMISSIVE bad-record handling. Duplicate keys are kept in document order, which matches Spark 3.5.x
-`from_json`; later Spark versions may de-duplicate per `spark.sql.mapKeyDedupPolicy`.
+For map schemas, keys, values, and array elements (`MAP<STRING,ARRAY<STRING>>`) are normalized to
+match Spark's Jackson rendering rather than returned as raw JSON text: strings and keys are
+de-quoted and JSON-unescaped, JSON objects and nested arrays are re-serialized compactly (with
+inner keys/strings re-escaped and inner numbers re-rendered), numbers are re-rendered canonically
+(`007` -> `7` with `allowNumericLeadingZeros`, `1.00000` -> `1.0`, `1e2` -> `100.0`), and
+non-numeric numbers are quoted (`NaN` -> `"NaN"`, `Infinity` -> `"Infinity"` with
+`allowNonNumericNumbers`).
+
+Three caveats are known:
+
+- **Invalid UTF-8**: Spark decodes input through an `InputStreamReader`, replacing invalid byte
+  sequences with `U+FFFD`, while the GPU copies raw bytes through unchanged.
+- **Floating-point formatting**: parsing is correctly rounded (matching Java `Double.parseDouble`),
+  but formatting can still differ slightly from Spark's JVM `Double.toString` on two edge classes:
+  plain short decimals (up to 15 significant digits and decimal scale in `[-22, 22]`) use the GPU's
+  Ryu-based shortest-representation formatter (`ftos_converter`) rather than legacy JDK
+  `FloatingDecimal.dtoa`, and values outside that range match OpenJDK 11 legacy
+  `FloatingDecimal.dtoa` (JDK 8/11/17) rather than JDK 19+'s Schubfach algorithm on the few
+  boundary bit patterns where those JDKs differ.
+- **`maxNumLen`**: on Spark 3.5.0+, an explicit `maxNumLen` option other than the Spark default
+  (`1000`) runs the map path on the CPU (see the Limits section above).
+
+A map value that is the JSON `null` literal keeps its pair and yields a SQL NULL value (for
+`MAP<STRING,ARRAY<STRING>>`, a null inner list). For `MAP<STRING,ARRAY<STRING>>`, a map value that
+is neither a JSON array nor the JSON `null` literal (i.e., a scalar or object) makes the entire row
+null, matching Spark's PERMISSIVE bad-record handling. A number past the 1,000-digit cap makes the
+row null the same way, whether it is a value, an array element, or buried inside a nested value
+(see the Limits section above). Duplicate keys are kept in document order on every supported Spark
+version: `JacksonParser.convertMap` builds `ArrayBasedMapData` directly, so
+`spark.sql.mapKeyDedupPolicy` never applies to `from_json`.
 
 ### `to_json` Function
 

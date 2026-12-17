@@ -137,22 +137,25 @@ abstract class GpuWindowExpressionMetaBase(
                   s" range function, found ${unsupportedOrderTypes.mkString(", ")}")
               }
 
+              val rangeIncompatibleOrderByPrefix =
+                "Range window frame is not 100% compatible when the order by type is "
+
               def checkRangeBoundaryConfig(dt: DataType): Unit = {
                 dt match {
                   case ByteType => if (!conf.isRangeWindowByteEnabled) willNotWorkOnGpu(
-                    s"Range window frame is not 100% compatible when the order by type is " +
+                    rangeIncompatibleOrderByPrefix +
                       s"byte and the range value calculated has overflow. " +
                       s"To enable it please set ${RapidsConf.ENABLE_RANGE_WINDOW_BYTES} to true.")
                   case ShortType => if (!conf.isRangeWindowShortEnabled) willNotWorkOnGpu(
-                    s"Range window frame is not 100% compatible when the order by type is " +
+                    rangeIncompatibleOrderByPrefix +
                       s"short and the range value calculated has overflow. " +
                       s"To enable it please set ${RapidsConf.ENABLE_RANGE_WINDOW_SHORT} to true.")
                   case IntegerType => if (!conf.isRangeWindowIntEnabled) willNotWorkOnGpu(
-                    s"Range window frame is not 100% compatible when the order by type is " +
+                    rangeIncompatibleOrderByPrefix +
                       s"int and the range value calculated has overflow. " +
                       s"To enable it please set ${RapidsConf.ENABLE_RANGE_WINDOW_INT} to true.")
                   case LongType => if (!conf.isRangeWindowLongEnabled) willNotWorkOnGpu(
-                    s"Range window frame is not 100% compatible when the order by type is " +
+                    rangeIncompatibleOrderByPrefix +
                       s"long and the range value calculated has overflow. " +
                       s"To enable it please set ${RapidsConf.ENABLE_RANGE_WINDOW_LONG} to true.")
                   case FloatType => if (!conf.isRangeWindowFloatEnabled) willNotWorkOnGpu(
@@ -906,11 +909,18 @@ private[window] final class RetryableScalar extends AutoCloseable {
   private var checkpointed: Option[Scalar] = None
   private var hasCheckpoint: Boolean = false
 
+  // Compare by reference identity: Scalar.equals compares values, so Option.contains would treat
+  // two distinct equal-valued Scalar instances as the same handle and skip closing one.
+  private def containsRef(opt: Option[Scalar], target: Scalar): Boolean =
+    opt.exists(_ eq target)
+
   def get: Option[Scalar] = current
 
+  // Expects either a freshly owned Scalar (refCount 1) or the already-owned current/checkpointed
+  // reference without an extra incRefCount().
   def update(next: Option[Scalar]): Unit = {
     current.foreach { prev =>
-      if (!hasCheckpoint || !checkpointed.contains(prev)) {
+      if (!containsRef(next, prev) && (!hasCheckpoint || !containsRef(checkpointed, prev))) {
         prev.close()
       }
     }
@@ -926,7 +936,7 @@ private[window] final class RetryableScalar extends AutoCloseable {
   def restore(): Unit = {
     if (hasCheckpoint) {
       current.foreach { cur =>
-        if (!checkpointed.contains(cur)) {
+        if (!containsRef(checkpointed, cur)) {
           cur.close()
         }
       }
@@ -939,7 +949,7 @@ private[window] final class RetryableScalar extends AutoCloseable {
   def clearCheckpoint(): Unit = {
     if (hasCheckpoint) {
       checkpointed.foreach { ckpt =>
-        if (!current.contains(ckpt)) {
+        if (!containsRef(current, ckpt)) {
           ckpt.close()
         }
       }

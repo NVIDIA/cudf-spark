@@ -31,7 +31,6 @@ import com.nvidia.spark.rapids.shims.{GpuHashPartitioning, GpuRangePartitioning,
 import org.apache.spark.{MapOutputStatistics, Partition, ShuffleDependency, SparkContext, SparkEnv, SparkException, TaskContext}
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.{DeterministicLevel, MapPartitionsRDD, RDD, RDDCheckpointData}
-import org.apache.spark.serializer.Serializer
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
@@ -201,7 +200,7 @@ abstract class GpuShuffleExchangeExecBase(
 
   // Shuffle produces a lot of small output batches that should be coalesced together.
   // This coalesce occurs on the GPU and should always be done when using RAPIDS shuffle,
-  // when it is under UCX or CACHE_ONLY modes.
+  // when it is under UCX mode.
   // Normal shuffle performs the coalesce on the CPU to optimize the transfers to the GPU.
   override def coalesceAfter: Boolean = useGPUShuffle
 
@@ -240,7 +239,7 @@ abstract class GpuShuffleExchangeExecBase(
 
   // This value must be lazy because the child's output may not have been resolved
   // yet in all cases.
-  private lazy val serializer: Serializer = new GpuColumnarBatchSerializer(
+  private lazy val serializer: GpuColumnarBatchSerializer = new GpuColumnarBatchSerializer(
     allMetrics, sparkTypes, kudoMode, useKudo, kudoBufferCopyMeasurementEnabled)
 
   @transient lazy val inputBatchRDD: RDD[ColumnarBatch] = child.executeColumnar()
@@ -436,7 +435,7 @@ object GpuShuffleExchangeExecBase {
       outputAttributes: Seq[Attribute],
       newPartitioning: GpuPartitioning,
       sparkTypes: Array[DataType],
-      serializer: Serializer,
+      serializer: GpuColumnarBatchSerializer,
       useGPUShuffle: Boolean,
       useMultiThreadedShuffle: Boolean,
       rangeInputBatchingEnabled: Boolean,
@@ -476,7 +475,8 @@ object GpuShuffleExchangeExecBase {
       rdd
     }
     val partitioner: GpuExpression = getPartitioner(newRdd, outputAttributes,
-      newPartitioning, metrics, rangeBoundaryPlan)
+      newPartitioning, metrics, rangeBoundaryPlan, serializer, useGPUShuffle,
+      useMultiThreadedShuffle)
     val useRangeInputBatching = rangeInputBatchingEnabled &&
       newPartitioning.isInstanceOf[GpuRangePartitioning]
     // Inject debugging subMetrics, such as D2HTime before SliceOnCpu
@@ -642,7 +642,10 @@ object GpuShuffleExchangeExecBase {
     outputAttributes: Seq[Attribute],
     newPartitioning: GpuPartitioning,
     metrics: Map[String, GpuMetric],
-    rangeBoundaryPlan: Option[GpuRangeBoundaryExec]): GpuExpression with GpuPartitioning = {
+    rangeBoundaryPlan: Option[GpuRangeBoundaryExec],
+    serializer: GpuColumnarBatchSerializer,
+    useGPUShuffle: Boolean,
+    useMultiThreadedShuffle: Boolean): GpuExpression with GpuPartitioning = {
     newPartitioning match {
       case h: GpuHashPartitioning =>
         GpuBindReferences.bindReference(h, outputAttributes, metrics)
@@ -668,7 +671,9 @@ object GpuShuffleExchangeExecBase {
         new GpuRangePartitioner(bounds, sorter,
           boundaryProjection.map(_ => boundarySorter), boundaryProjection)
       case GpuSinglePartitioning =>
-        GpuSinglePartitioning
+        // Slice for this shuffle's writer and serializer. UCX does not support GPU kudo writes.
+        GpuSinglePartitioner(useGPUShuffle, useMultiThreadedShuffle,
+          serializer.needsKudoGPUSlicing)
       case rrp: GpuRoundRobinPartitioning =>
         GpuBindReferences.bindReference(rrp, outputAttributes, metrics)
       case _ => sys.error(s"Exchange not implemented for $newPartitioning")

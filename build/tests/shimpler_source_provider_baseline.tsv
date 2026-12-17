@@ -44,7 +44,7 @@
 359	src/main/scala/com/nvidia/spark/rapids/shims/BatchScanExecMeta.scala	sql-plugin/src/main/spark350/scala/com/nvidia/spark/rapids/shims/BatchScanExecMeta.scala
 413,400db173	src/main/scala/com/nvidia/spark/rapids/shims/BatchScanExecMeta.scala	sql-plugin/src/main/spark400/scala/com/nvidia/spark/rapids/shims/BatchScanExecMeta.scala
 410db183	src/main/scala/com/nvidia/spark/rapids/shims/BatchScanExecMeta.scala	sql-plugin/src/main/spark410db183/scala/com/nvidia/spark/rapids/shims/BatchScanExecMeta.scala
-500	src/main/scala/com/nvidia/spark/rapids/shims/BatchScanExecMeta.scala	sql-plugin/src/main/spark420/scala/com/nvidia/spark/rapids/shims/BatchScanExecMeta.scala
+500	src/main/scala/com/nvidia/spark/rapids/shims/BatchScanExecMeta.scala	sql-plugin/src/main/spark500/scala/com/nvidia/spark/rapids/shims/BatchScanExecMeta.scala
 359,413,400db173,410db183,500	src/main/scala/com/nvidia/spark/rapids/shims/BatchScanExecMetaBase.scala	sql-plugin/src/main/spark350/scala/com/nvidia/spark/rapids/shims/BatchScanExecMetaBase.scala
 359,400db173	src/main/scala/com/nvidia/spark/rapids/shims/BloomFilterConstantsShims.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/shims/BloomFilterConstantsShims.scala
 413,410db183,500	src/main/scala/com/nvidia/spark/rapids/shims/BloomFilterConstantsShims.scala	sql-plugin/src/main/spark410db183/scala/com/nvidia/spark/rapids/shims/BloomFilterConstantsShims.scala

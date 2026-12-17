@@ -90,4 +90,9 @@ object GCSInputFile {
   def create(filePath: Path, conf: Configuration): GCSInputFile = {
     new GCSInputFile(HadoopInputFile.create(filePath, conf), filePath.toUri, conf)
   }
+
+  @throws[IOException]
+  def create(filePath: Path, conf: Configuration, length: Long): GCSInputFile = {
+    new GCSInputFile(HadoopInputFile.create(filePath, conf, length), filePath.toUri, conf)
+  }
 }

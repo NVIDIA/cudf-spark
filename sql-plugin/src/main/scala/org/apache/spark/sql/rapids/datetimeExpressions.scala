@@ -611,11 +611,13 @@ object ExceptionTimeParserPolicy extends TimeParserPolicy
 object CorrectedTimeParserPolicy extends TimeParserPolicy
 
 object GpuToTimestamp {
+  private[rapids] final val ISO_DATE_FORMAT = "yyyy-MM-dd"
+
   // We are compatible with Spark for these formats when the timeParserPolicy is CORRECTED.
   // It is possible that other formats may be supported but these are the only ones that we
   // have tests for.
   val CORRECTED_COMPATIBLE_FORMATS = Set(
-    "yyyy-MM-dd",
+    ISO_DATE_FORMAT,
     "yyyy/MM/dd",
     "yyyy-MM",
     "yyyy/MM",
@@ -636,7 +638,7 @@ object GpuToTimestamp {
   // EXCEPTION first tries CORRECTED parsing and then probes LEGACY parsing on failure. Formats
   // in this set must therefore match Spark under both parsers, including success/failure behavior.
   val EXCEPTION_COMPATIBLE_FORMATS = Set(
-    "yyyy-MM-dd",
+    ISO_DATE_FORMAT,
     "yyyy/MM/dd",
     "yyyy-MM",
     "yyyy/MM",
@@ -666,7 +668,7 @@ object GpuToTimestamp {
   // formatter: cuDF's %z would describe UTC even after shifting to the session timezone.
   // Keep the base formats explicit so certifying a parsing format cannot certify formatting.
   val CORRECTED_FORMATTING_FORMATS: Set[String] = Set(
-    "yyyy-MM-dd",
+    ISO_DATE_FORMAT,
     "yyyy/MM/dd",
     "yyyy-MM",
     "yyyy/MM",
@@ -687,7 +689,7 @@ object GpuToTimestamp {
   // is possible that other formats may be supported but these are the only ones that we have
   // tests for.
   val LEGACY_COMPATIBLE_FORMATS = Set(
-    "yyyy-MM-dd",
+    ISO_DATE_FORMAT,
     "yyyy-mm-dd",
     "yyyy/MM/dd",
     "dd-MM-yyyy",
@@ -1120,7 +1122,7 @@ class FromUnixTimeMeta(a: FromUnixTime,
    */
   private val FORMATS_BY_CONVERSION: Map[String, (String, FmtConverter)] = Map(
     // spark format -> (intermediate format, converter)
-    "yyyyMMdd" -> (("yyyy-MM-dd",
+    "yyyyMMdd" -> ((GpuToTimestamp.ISO_DATE_FORMAT,
       col => {
         withResource(Scalar.fromString("-")) { dashStr =>
           withResource(Scalar.fromString("")) { emptyStr =>
