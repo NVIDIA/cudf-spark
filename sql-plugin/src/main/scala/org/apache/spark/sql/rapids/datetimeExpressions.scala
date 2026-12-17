@@ -804,7 +804,8 @@ object GpuToTimestamp {
    * disagreement for a row with a multi-byte character. Rows that CORRECTED parsing rejected and
    * whose byte count differs from their character count are checked on the host with Spark's own
    * LEGACY formatter, in row order. JNI decides invalid UTF-8 without continuation bytes, which
-   * decodes to U+FFFD on the host.
+   * decodes to U+FFFD on the host, a non-digit with JDK 9+ default locale data (#16433 covers
+   * JDK 8).
    */
   private def parseWithFusedParser(
       input: ColumnVector,

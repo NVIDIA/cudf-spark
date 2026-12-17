@@ -887,8 +887,8 @@ def test_string_to_timestamp_exception_policy_first_disagreement_is_non_ascii():
 
 
 # Invalid UTF-8 without continuation bytes, such as a stray Latin-1 byte, decodes to U+FFFD on the
-# CPU, which LEGACY reads as a non-digit. Such a row has as many bytes as characters, so the GPU
-# decides it without the host check.
+# CPU, which LEGACY reads as a non-digit with JDK 9+ default locale data (#16433 covers JDK 8).
+# Such a row has as many bytes as characters, so the GPU decides it without the host check.
 stray_utf8_lead_byte_disagreement_cases = [
     (b"2024-05-06\xc3", "yyyy-MM-dd"),
     (b"2024-05-06 Montr\xe9al", "yyyy-MM-dd"),

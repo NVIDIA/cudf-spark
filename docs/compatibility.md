@@ -965,8 +965,9 @@ supported on the GPU without requiring any additional settings.
 Spark first uses CORRECTED parsing under `EXCEPTION`, then probes LEGACY parsing after a failure and
 raises an error when the parsers disagree. The GPU preserves that behavior for the formats above.
 Spark's LEGACY parser also accepts non-ASCII Unicode decimal digits. The GPU checks values that
-fail CORRECTED parsing and contain non-ASCII characters with Spark's LEGACY parser on the CPU, so
-many such values can slow parsing.
+fail CORRECTED parsing and contain multi-byte characters with Spark's LEGACY parser on the CPU, so
+many such values can slow parsing. Values with invalid UTF-8 bytes but no multi-byte characters
+are decided on the GPU.
 
 `yyyyMMdd` falls back to the CPU under `EXCEPTION` unless incompatible formats are enabled.
 
