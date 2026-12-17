@@ -102,19 +102,33 @@ object ExecutionEndCallbacks extends Logging {
   }
 }
 
+/** Driver lifecycle shared by history-backed planning decisions. */
+trait HistoryHeuristic {
+  def name: String
+  def enabled(conf: RapidsConf): Boolean
+  def metrics: Seq[HistoryMetric]
+  def declare(): Unit
+
+  @volatile protected var active: Option[HistoryPolicy] = None
+
+  def enable(policy: HistoryPolicy): Unit = active = Some(policy)
+  def disable(): Unit = active = None
+  def isEnabled: Boolean = active.isDefined
+}
+
 /**
  * Starts and stops the history-backed heuristics. External dependencies are injected for tests.
  *
  * @param currentStore the installed store; `MetricStores.current()` in production
  */
 private[perf] class HistoryLifecycle(
-    heuristics: Seq[ScanSplitHeuristic],
+    heuristics: Seq[HistoryHeuristic],
     currentStore: () => MetricStore) extends Logging {
 
   /** Store at `start`; None while stopped. */
   private var storeAtStart: Option[MetricStore] = None
   /** Heuristics enabled at `start`. */
-  private var started: Seq[ScanSplitHeuristic] = Nil
+  private var started: Seq[HistoryHeuristic] = Nil
 
   /**
    * Every family these heuristics record, whether or not a heuristic is enabled, so the ids a
@@ -129,7 +143,7 @@ private[perf] class HistoryLifecycle(
    * @return whether any heuristic is enabled
    */
   def start(provider: String, policy: HistoryPolicy, addListener: SparkListener => Unit,
-      isOn: ScanSplitHeuristic => Boolean = _ => true): Boolean = synchronized {
+      isOn: HistoryHeuristic => Boolean = _ => true): Boolean = synchronized {
     stop()
     val requested = Option(provider).map(_.trim.toLowerCase(Locale.ROOT)).getOrElse("")
     started = heuristics.filter(isOn)
@@ -184,7 +198,7 @@ private[perf] class HistoryLifecycle(
 object HistoryHeuristics {
 
   private val lifecycle = new HistoryLifecycle(
-    heuristics = Seq(ScanSplitHeuristic.instance),
+    heuristics = Seq(ScanSplitHeuristic.instance, ShuffleHistory),
     currentStore = () => MetricStores.current())
 
   /** At driver plugin init. */

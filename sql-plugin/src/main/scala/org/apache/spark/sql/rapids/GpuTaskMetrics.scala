@@ -72,6 +72,15 @@ class GpuTaskMetrics extends Serializable with Logging {
   private val maxDiskMemoryBytes = new HighWatermarkAccumulator
 
   private val maxGpuFootprint = new SizeInBytesAccumulator
+  private var stagePeak: Option[MaxLongAccumulator] = None
+
+  /** Unlike gpuMaxTaskFootprint (a sum on the driver), merge successful tasks by maximum. */
+  def trackStagePeak(sc: SparkContext): MaxLongAccumulator = {
+    val peak = new MaxLongAccumulator
+    sc.register(peak)
+    stagePeak = Some(peak)
+    peak
+  }
 
   // Disk write savings from SpillablePartialFileHandle
   private val diskWriteSavedBytes = new LongAccumulator
@@ -313,10 +322,13 @@ class GpuTaskMetrics extends Serializable with Logging {
     }
   }
 
-  def updateFootprint(taskAttemptId: Long): Unit = {
-    val maxFootprint = RmmSpark.getMaxGpuTaskMemory(taskAttemptId)
+  def updateFootprint(taskAttemptId: Long): Unit =
+    recordFootprint(RmmSpark.getMaxGpuTaskMemory(taskAttemptId))
+
+  def recordFootprint(maxFootprint: Long): Unit = {
     if (maxFootprint > 0) {
       maxGpuFootprint.setValue(maxFootprint)
+      stagePeak.foreach(_.add(maxFootprint))
     }
   }
 

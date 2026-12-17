@@ -195,7 +195,7 @@ object ScanContext {
 }
 
 /** Sizes a scan's split from the decode-expansion ratio of earlier scans that read the same. */
-class ScanSplitHeuristic(store: () => MetricStore) extends Logging {
+class ScanSplitHeuristic(store: () => MetricStore) extends HistoryHeuristic with Logging {
 
   def name: String = "scan.split"
 
@@ -209,15 +209,6 @@ class ScanSplitHeuristic(store: () => MetricStore) extends Logging {
   def metrics: Seq[HistoryMetric] = Seq(ScanExpansionRatio)
 
   private val history = new MetricHistory(ScanExpansionRatio, store)
-
-  /** Set while history-backed planning is on; otherwise the static split stands. */
-  @volatile private var active: Option[HistoryPolicy] = None
-
-  def enable(policy: HistoryPolicy): Unit = active = Some(policy)
-
-  def disable(): Unit = active = None
-
-  def isEnabled: Boolean = active.isDefined
 
   /** Declares the family up front. */
   def declare(): Unit = active.foreach(policy => history.declare(policy))
