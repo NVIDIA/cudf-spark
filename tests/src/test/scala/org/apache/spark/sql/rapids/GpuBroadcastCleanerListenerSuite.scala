@@ -39,12 +39,28 @@ class GpuBroadcastCleanerListenerSuite extends AnyFunSuite {
       verify(cleaner).attachListener(attached.capture())
       Seq(7L, 8L).foreach(GpuBroadcastCleanerListener.register)
       Seq(5L, 7L, 7L).foreach(attached.getValue.broadcastCleaned)
+      assertResult(GpuBroadcastCleanerListener.Tracking(awaitingCleaning = true, cleaned = 1L))(
+        GpuBroadcastCleanerListener.tracking)
       GpuBroadcastCleanerListener.shutdown()
       attached.getValue.broadcastCleaned(8L)
       assertResult(Seq(7L))(forwarded)
+      assertResult(GpuBroadcastCleanerListener.Tracking(awaitingCleaning = false, cleaned = 0L))(
+        GpuBroadcastCleanerListener.tracking)
     } finally {
       GpuBroadcastCleanerListener.shutdown()
     }
+  }
+
+  test("the recorded ids say whether a GPU broadcast awaits its cleaning, and count each cleaned " +
+      "id once") {
+    val ids = new GpuBroadcastCleanerListener.TrackedIds
+    Seq(7L, 8L).foreach(ids.add)
+    assertResult(Seq(false, true, false))(Seq(5L, 7L, 7L).map(ids.clean))
+    assertResult(GpuBroadcastCleanerListener.Tracking(awaitingCleaning = true, cleaned = 1L))(
+      ids.read)
+    assert(ids.clean(8L))
+    assertResult(GpuBroadcastCleanerListener.Tracking(awaitingCleaning = false, cleaned = 2L))(
+      ids.read)
   }
 
   test("a later start stops the listener that an earlier start attached from forwarding") {

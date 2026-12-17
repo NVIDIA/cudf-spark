@@ -47,9 +47,13 @@ import org.apache.spark.util.ThreadUtils
  * `minIntervalMs` of the end of the last System.gc() collection that the trigger knows of,
  * whoever called it, Spark's periodic GC included, waits until then. The JVM reports a
  * collection only after it ends, so a GC that comes due while a collection's report has not come
- * waits for that report, for at most a second. Nothing is skipped. The interval is a target:
- * another caller's System.gc() can still start within it, as Spark's periodic GC does on a timer
- * of its own.
+ * waits for that report, for at most a second. The interval is a target: another caller's
+ * System.gc() can still start within it, as Spark's periodic GC does on a timer of its own.
+ *
+ * A due GC runs only while a GPU broadcast awaits its cleaning, or when one was cleaned since the
+ * last forced GC started: the cleaner removes the driver's block of a broadcast only after the GC
+ * that found it, so the driver's copy needs one more GC to be finalized. Otherwise the GC is
+ * skipped, and leaves the interval as it was.
  *
  * Note: This file is placed in org.apache.spark.sql.rapids package to override the
  * protected[spark] SparkListenerEvent.logEvent, which keeps the event out of the event log.
@@ -62,6 +66,7 @@ import org.apache.spark.util.ThreadUtils
  * @param postEvent posts an event to the listener bus
  * @param gc runs a GC
  * @param collectionCounts each garbage collector's count of the collections it ran, by name
+ * @param broadcasts whether a GPU broadcast awaits its cleaning, and how many were cleaned
  */
 private[rapids] class DriverGcTrigger(
     delayMs: Long,
@@ -70,7 +75,8 @@ private[rapids] class DriverGcTrigger(
     executor: ScheduledExecutorService,
     postEvent: SparkListenerEvent => Unit,
     gc: () => Unit,
-    collectionCounts: () => Map[String, Long])
+    collectionCounts: () => Map[String, Long],
+    broadcasts: () => GpuBroadcastCleanerListener.Tracking)
   extends SparkListener with NotificationListener with Logging {
 
   private val fireTask: Runnable = new Runnable {
@@ -107,12 +113,14 @@ private[rapids] class DriverGcTrigger(
   /** When the due GC began to wait for reports, while it waits. Guarded by this object's lock. */
   private var reportWaitStartMs: Option[Long] = None
 
+  /** The count of cleaned GPU broadcasts when the last forced GC started. Guarded by the lock. */
+  private var cleanedAtLastGc = 0L
+
   // The INFO line's counts since start: its forced GCs count calls of System.gc(), which do
-  // nothing under DisableExplicitGC, and its cleaned broadcasts count the cleaner's reports,
-  // whichever collection found them. Guarded by this object's lock.
+  // nothing under DisableExplicitGC. Guarded by this object's lock.
   private var requestsMerged = 0L
   private var gcsRun = 0L
-  private var broadcastsCleaned = 0L
+  private var gcsSkipped = 0L
 
   override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
     // match by type, since the SQL events' extractors change arity between Spark versions
@@ -153,23 +161,46 @@ private[rapids] class DriverGcTrigger(
         logWarning("Failed to force a driver GC, so the next SQL execution end asks again", e)
         false
     }
-    if (run) {
+    if (run && freesBroadcasts()) {
       val startMs = clock()
       gc()
       val returnedMs = clock()
       val counts = collectionCounts()
       // after the counts, so that each collection they include, another caller's too, has ended
       val countedMs = clock()
-      val (gcs, merged, cleaned) = synchronized {
+      val (gcs, skipped, merged, cleaned) = synchronized {
         // a report that came meanwhile can have set a later end already
         lastGcEndMs = Some(lastGcEndMs.fold(countedMs)(math.max(_, countedMs)))
         countsAtLastGc = counts
         gcsRun += 1
-        (gcsRun, requestsMerged, broadcastsCleaned)
+        (gcsRun, gcsSkipped, requestsMerged, cleanedAtLastGc)
       }
       logInfo(s"Forced a driver GC in ${returnedMs - startMs} ms. Since start: $gcs forced GCs, " +
-        s"$merged requests merged into a waiting GC, $cleaned GPU broadcasts cleaned")
+        s"$skipped skipped with no GPU broadcast to free, $merged requests merged into a " +
+        s"waiting GC, $cleaned GPU broadcasts cleaned")
     }
+  }
+
+  /**
+   * Whether the GC that `admit` let run can free a GPU broadcast, as the class comment says, and
+   * counts it as skipped when it cannot.
+   */
+  private def freesBroadcasts(): Boolean = {
+    val tracking = broadcasts()
+    val frees = synchronized {
+      val found = tracking.awaitingCleaning || tracking.cleaned != cleanedAtLastGc
+      if (found) {
+        cleanedAtLastGc = tracking.cleaned
+      } else {
+        gcsSkipped += 1
+      }
+      found
+    }
+    if (!frees) {
+      logDebug("Skipped a driver GC: no GPU broadcast awaits its cleaning, and none was cleaned " +
+        "since the last forced GC started")
+    }
+    frees
   }
 
   /**
@@ -233,11 +264,6 @@ private[rapids] class DriverGcTrigger(
     }
   }
 
-  /** Counts a GPU broadcast that Spark's ContextCleaner cleaned, for the INFO line. */
-  private[rapids] def broadcastCleaned(): Unit = synchronized {
-    broadcastsCleaned += 1
-  }
-
   /** Takes the JVM's report of each collection, on the JVM's notification thread. */
   override def handleNotification(notification: Notification, handback: Any): Unit =
     notification.getUserData match {
@@ -295,7 +321,8 @@ object DriverGcTrigger extends Logging {
       executor = ThreadUtils.newDaemonSingleThreadScheduledExecutor("query-end-driver-gc"),
       postEvent = event => sc.listenerBus.post(event),
       gc = () => System.gc(),
-      collectionCounts = () => gcBeans.map(bean => bean.getName -> bean.getCollectionCount).toMap)
+      collectionCounts = () => gcBeans.map(bean => bean.getName -> bean.getCollectionCount).toMap,
+      broadcasts = () => GpuBroadcastCleanerListener.tracking)
     listen(trigger)
     sc.addSparkListener(trigger)
     logInfo(s"Forcing a driver GC $delayMs ms after each SQL execution ends, and at least " +
@@ -340,14 +367,6 @@ object DriverGcTrigger extends Logging {
         stopReports
       }
       stops.safeClose()
-    }
-  }
-
-  /** Counts a GPU broadcast that Spark's ContextCleaner cleaned, for the trigger's INFO line. */
-  def broadcastCleaned(): Unit = {
-    val trigger = running
-    if (trigger != null) {
-      trigger.broadcastCleaned()
     }
   }
 

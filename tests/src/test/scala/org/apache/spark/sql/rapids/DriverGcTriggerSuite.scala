@@ -26,12 +26,17 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 import scala.util.Try
 
+import com.nvidia.spark.rapids.LogCaptureUtils
 import com.sun.management.GarbageCollectionNotificationInfo
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.scheduler.SparkListenerEvent
 
 class DriverGcTriggerSuite extends AnyFunSuite {
+  /** A GPU broadcast awaits its cleaning, so a due GC runs. */
+  private val Awaiting =
+    GpuBroadcastCleanerListener.Tracking(awaitingCleaning = true, cleaned = 0L)
+
   /** Runs the tasks the trigger schedules on the test's thread, at a clock that the test moves. */
   private class FakeScheduler extends ScheduledThreadPoolExecutor(1) {
     var nowMs = 0L
@@ -66,11 +71,12 @@ class DriverGcTriggerSuite extends AnyFunSuite {
     def newTrigger(
         counts: () => Map[String, Long] = () => Map.empty,
         onGc: () => Unit = () => (),
-        postEvent: SparkListenerEvent => Unit = _ => ()): DriverGcTrigger =
+        postEvent: SparkListenerEvent => Unit = _ => (),
+        tracking: () => GpuBroadcastCleanerListener.Tracking = () => Awaiting): DriverGcTrigger =
       new DriverGcTrigger(1000, 10000, () => nowMs, this, postEvent, () => {
         gcs += nowMs
         onGc()
-      }, counts)
+      }, counts, tracking)
   }
 
   test("ends that come while a GC waits share it and each post the event, and a trigger that " +
@@ -143,7 +149,7 @@ class DriverGcTriggerSuite extends AnyFunSuite {
     val reports = new LinkedBlockingQueue[String]()
     var count = 5L
     val trigger = new DriverGcTrigger(1000, 10000, () => scheduler.nowMs, scheduler, _ => (),
-        () => gcs += scheduler.nowMs, () => Map("old" -> count)) {
+        () => gcs += scheduler.nowMs, () => Map("old" -> count), () => Awaiting) {
       override private[rapids] def onGcEnd(collector: String, collectionId: Long,
           systemGc: Boolean): Unit = if (systemGc) reports.add(collector)
     }
@@ -315,5 +321,42 @@ class DriverGcTriggerSuite extends AnyFunSuite {
     Try(scheduler.runNext())
     trigger.onExecutionEnd()
     assert(scheduler.tasks.nonEmpty, "the later end asked for no GC")
+  }
+
+  test("a GC that comes due while no GPU broadcast awaits its cleaning is skipped and counted, " +
+      "and the next end can force one without waiting out an interval") {
+    val scheduler = new FakeScheduler
+    var tracking = GpuBroadcastCleanerListener.Tracking(awaitingCleaning = false, cleaned = 0L)
+    val trigger = scheduler.newTrigger(tracking = () => tracking)
+    val lines = LogCaptureUtils.captureLogsFrom(Seq(classOf[DriverGcTrigger].getName), "INFO") {
+      trigger.onExecutionEnd()
+      scheduler.runNext()
+      assert(scheduler.gcs.isEmpty, "a GC ran with no GPU broadcast to free")
+      // a query that made a GPU broadcast ends a second after the skipped GC
+      tracking = Awaiting
+      scheduler.nowMs = 2000
+      trigger.onExecutionEnd()
+      scheduler.runNext()
+    }
+    assertResult(Seq(3000L))(scheduler.gcs)
+    assert(lines.exists(_.contains("Since start: 1 forced GCs, 1 skipped")), lines.mkString("\n"))
+  }
+
+  test("a GC runs when a GPU broadcast was cleaned since the last forced GC started, since the " +
+      "driver's copy of it waits for that GC, and the GC after it is skipped") {
+    val scheduler = new FakeScheduler
+    var tracking = Awaiting
+    val trigger = scheduler.newTrigger(tracking = () => tracking, onGc = () => {
+      if (scheduler.gcs.size == 1) {
+        // the cleaner cleans the last tracked broadcast, which the first GC found
+        tracking = GpuBroadcastCleanerListener.Tracking(awaitingCleaning = false, cleaned = 1L)
+      }
+    })
+    Seq(0L, 20000L, 40000L).foreach { endMs =>
+      scheduler.nowMs = endMs
+      trigger.onExecutionEnd()
+      scheduler.runNext()
+    }
+    assertResult(Seq(1000L, 21000L))(scheduler.gcs)
   }
 }

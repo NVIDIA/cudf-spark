@@ -16,8 +16,7 @@
 
 package org.apache.spark.sql.rapids
 
-import java.util.{Set => JSet}
-import java.util.concurrent.ConcurrentHashMap
+import java.util.{HashSet => JHashSet}
 
 import org.apache.spark.{CleanerListener, SparkContext}
 
@@ -30,14 +29,14 @@ import org.apache.spark.{CleanerListener, SparkContext}
  * Note: This file is placed in org.apache.spark.sql.rapids package to access the private[spark]
  * CleanerListener and SparkContext.cleaner.
  *
- * @param broadcastIds the ids of the GPU broadcasts not yet cleaned
+ * @param broadcasts the GPU broadcasts not yet cleaned, and a count of those cleaned
  * @param forward hands a cleaned GPU broadcast's id to the reclaim
  */
 private[rapids] class GpuBroadcastCleanerListener(
-    broadcastIds: JSet[Long],
+    broadcasts: GpuBroadcastCleanerListener.TrackedIds,
     forward: Long => Unit) extends CleanerListener {
   override def broadcastCleaned(broadcastId: Long): Unit = {
-    if (broadcastIds.remove(broadcastId)) {
+    if (broadcasts.clean(broadcastId)) {
       forward(broadcastId)
     }
   }
@@ -56,10 +55,46 @@ private[rapids] class GpuBroadcastCleanerListener(
  * cleaner listener. They exist only while a driver plugin that admitted the broadcast part runs.
  */
 object GpuBroadcastCleanerListener {
+  /**
+   * What the driver's GC trigger reads before it forces a GC: whether a GPU broadcast awaits its
+   * cleaning, and how many GPU broadcasts were cleaned since the broadcast part started.
+   */
+  private[rapids] final case class Tracking(awaitingCleaning: Boolean, cleaned: Long)
+
+  /**
+   * The ids of the GPU broadcasts not yet cleaned, and a count of those cleaned. One lock covers
+   * both, so a reader never finds an id gone before the count that records its cleaning.
+   */
+  private[rapids] final class TrackedIds {
+    private val ids = new JHashSet[Long]()
+    private var cleaned = 0L
+
+    def add(broadcastId: Long): Unit = synchronized {
+      ids.add(broadcastId)
+    }
+
+    /** Takes out and counts the id of a cleaned broadcast, and says whether it was tracked. */
+    def clean(broadcastId: Long): Boolean = synchronized {
+      val tracked = ids.remove(broadcastId)
+      if (tracked) {
+        cleaned += 1
+      }
+      tracked
+    }
+
+    def clear(): Unit = synchronized {
+      ids.clear()
+    }
+
+    def read: Tracking = synchronized {
+      Tracking(!ids.isEmpty, cleaned)
+    }
+  }
+
   @volatile private var state: State = _
 
   private final class State(val sc: SparkContext, val forward: Long => Unit) {
-    val broadcastIds: JSet[Long] = ConcurrentHashMap.newKeySet[Long]()
+    val broadcasts = new TrackedIds
   }
 
   /**
@@ -81,7 +116,7 @@ object GpuBroadcastCleanerListener {
     if (s != null) {
       s.sc.cleaner match {
         case Some(cleaner) =>
-          cleaner.attachListener(new GpuBroadcastCleanerListener(s.broadcastIds, s.forward))
+          cleaner.attachListener(new GpuBroadcastCleanerListener(s.broadcasts, s.forward))
         case None =>
           state = null
       }
@@ -92,8 +127,14 @@ object GpuBroadcastCleanerListener {
   def register(broadcastId: Long): Unit = {
     val s = state
     if (s != null) {
-      s.broadcastIds.add(broadcastId)
+      s.broadcasts.add(broadcastId)
     }
+  }
+
+  /** What the recording holds now, or nothing awaiting and nothing cleaned without one. */
+  def tracking: Tracking = {
+    val s = state
+    if (s != null) s.broadcasts.read else Tracking(awaitingCleaning = false, cleaned = 0L)
   }
 
   /**
@@ -104,7 +145,7 @@ object GpuBroadcastCleanerListener {
     val s = state
     state = null
     if (s != null) {
-      s.broadcastIds.clear()
+      s.broadcasts.clear()
     }
   }
 }

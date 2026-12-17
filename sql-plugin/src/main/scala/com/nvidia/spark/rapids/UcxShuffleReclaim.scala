@@ -125,10 +125,8 @@ private[rapids] object UcxShuffleReclaimDriver extends Logging {
     }
     broadcastRefusal match {
       case None =>
-        GpuBroadcastCleanerListener.init(sc, broadcastId => {
-          DriverGcTrigger.broadcastCleaned()
-          Option(ShuffleCleanupManager.get).foreach(_.releaseBroadcast(broadcastId))
-        })
+        GpuBroadcastCleanerListener.init(sc, broadcastId =>
+          Option(ShuffleCleanupManager.get).foreach(_.releaseBroadcast(broadcastId)))
         DriverGcTrigger.start(sc, driverGcDelayMs, driverGcMinIntervalMs)
         logInfo("Recording GPU broadcasts for UCX broadcast reclaim")
       case Some(reason) =>

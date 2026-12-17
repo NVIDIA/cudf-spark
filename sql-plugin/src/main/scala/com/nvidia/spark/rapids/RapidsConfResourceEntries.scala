@@ -562,8 +562,10 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
       "on the driver, so broadcast also makes the driver force one about a second after each " +
       "SQL query ends, at most one every 10 seconds, as " +
       "spark.cudf.memory.cleanup.queryEnd.driverGcDelay and " +
-      "spark.cudf.memory.cleanup.queryEnd.driverGcMinInterval set. broadcast " +
-      "also needs spark.cleaner.referenceTracking and spark.cleaner.referenceTracking.blocking " +
+      "spark.cudf.memory.cleanup.queryEnd.driverGcMinInterval set. The driver forces none " +
+      "while no GPU broadcast awaits its cleaning and none was cleaned since its last forced " +
+      "collection. broadcast also needs spark.cleaner.referenceTracking and " +
+      "spark.cleaner.referenceTracking.blocking " +
       "at their default, true. shuffle makes the RAPIDS Shuffle Manager reclaim each GPU " +
       "shuffle once the SQL query that wrote it has ended: the executors free the shuffle's " +
       "buffers, and the driver clears its map outputs and keeps the shuffle registered. " +
@@ -594,8 +596,8 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
     conf("spark.cudf.memory.cleanup.queryEnd.driverGcDelay")
       .doc(s"When ${RECLAIM_ON_QUERY_END.key} names broadcast, how many milliseconds after a " +
         "SQL query ends, at the earliest, the driver forces a garbage collection, so that " +
-        "Spark's ContextCleaner finds the broadcasts, shuffles and RDDs that nothing " +
-        "references anymore. Queries that end while a collection waits share it.")
+        "Spark's ContextCleaner finds the GPU broadcasts that nothing references anymore. " +
+        "Queries that end while a collection waits share it.")
       .internal()
       .startupOnly()
       .integerConf
