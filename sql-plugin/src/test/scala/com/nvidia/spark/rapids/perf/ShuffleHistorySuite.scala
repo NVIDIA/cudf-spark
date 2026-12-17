@@ -18,8 +18,8 @@ package com.nvidia.spark.rapids.perf
 
 import java.time.Duration
 
-import com.nvidia.spark.history.{MetricStores, Observation}
-import com.nvidia.spark.rapids.{GpuRoundRobinPartitioning, RapidsConf}
+import com.nvidia.spark.history.{DimValue, MetricStores, Observation}
+import com.nvidia.spark.rapids.{GpuCoalesceBatches, GpuFilterExec, GpuProjectExec, GpuRoundRobinPartitioning, RapidsConf, TargetSize}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkContext
@@ -27,7 +27,7 @@ import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.plans.logical.Range
 import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
-import org.apache.spark.sql.execution.{RangeExec, SQLExecution}
+import org.apache.spark.sql.execution.{FilterExec, ProjectExec, RangeExec, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
 import org.apache.spark.sql.rapids.GpuTaskMetrics
@@ -37,7 +37,8 @@ class ShuffleHistorySuite extends AnyFunSuite {
   private val static = ShuffleEstimates(1024, 1, 4096)
 
   private def withHistory(body: (SparkContext, FakeMetricStore) => Unit): Unit = {
-    val spark = SparkSession.builder().master("local[2]").getOrCreate()
+    val spark = SparkSession.builder().master("local[2]")
+      .config("spark.sql.codegen.wholeStage", false).getOrCreate()
     val sc = spark.sparkContext
     val store = new FakeMetricStore
     HistoryHeuristics.start(sc, new RapidsConf(Map(
@@ -54,16 +55,32 @@ class ShuffleHistorySuite extends AnyFunSuite {
     }
   }
 
-  private def exchange(end: Long = 10, count: Int = 4, linked: Boolean = true)
-      : GpuShuffleExchangeExec = {
+  private def shuffle(child: SparkPlan, count: Int): GpuShuffleExchangeExec =
+    GpuShuffleExchangeExec(GpuRoundRobinPartitioning(count), child,
+      ENSURE_REQUIREMENTS)(RoundRobinPartitioning(count))
+
+  private def exchange(end: Long = 10, count: Int = 4): GpuShuffleExchangeExec = {
     val logical = Range(0L, end, 1L, Some(2))
-    val child = RangeExec(logical)
-    val cpu = ShuffleExchangeExec(RoundRobinPartitioning(count), child)
-    if (linked) cpu.setLogicalLink(logical)
-    val gpu = GpuShuffleExchangeExec(GpuRoundRobinPartitioning(count), child,
-      ENSURE_REQUIREMENTS)(cpu.outputPartitioning)
-    gpu.copyTagsFrom(cpu)
+    val gpu = shuffle(RangeExec(logical), count)
+    gpu.setLogicalLink(logical)
     gpu
+  }
+
+  test("filtered SQL looks up shuffle history by the filter or projection below coalescing") {
+    withHistory { (sc, store) =>
+      Seq("id", "id + 1").foreach { column =>
+        val query = SparkSession.active.sql(
+          s"SELECT $column FROM range(10) WHERE id > 2").queryExecution
+        val producer = query.executedPlan.transformUp {
+          case f: FilterExec => GpuFilterExec(f.condition, f.child)()
+          case p: ProjectExec => GpuProjectExec(p.projectList.toList, p.child)()
+        }
+        val gpu = shuffle(GpuCoalesceBatches(producer, TargetSize(4096)), 4)
+        ShuffleHistory.plan(sc, gpu, None)(fail("unused shuffle"))
+        val key = DimValue.of(query.optimizedPlan.semanticHash().toLong)
+        assert(store.lookupCalls.exists(_._1.where().get("plan").values().contains(key)))
+      }
+    }
   }
 
   test("execution end observes write bytes, max/mean and the maximum across map tasks") {
@@ -127,7 +144,7 @@ class ShuffleHistorySuite extends AnyFunSuite {
         assert(ExecutionEndCallbacks.trackedCount == 0)
         assert(store.lookupCalls.isEmpty)
       }
-      check(exchange(linked = false))
+      check(shuffle(RangeExec(Range(0L, 10L, 1L, Some(2))), 4))
       HistoryHeuristics.stop()
       check(exchange())
     }

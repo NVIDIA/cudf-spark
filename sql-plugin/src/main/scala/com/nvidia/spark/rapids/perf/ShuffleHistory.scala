@@ -19,13 +19,14 @@ package com.nvidia.spark.rapids.perf
 import java.time.Duration
 
 import com.nvidia.spark.history.{DimensionSpec, DimMatch, DimValue, MetricStores, Retention}
-import com.nvidia.spark.rapids.RapidsConf
+import com.nvidia.spark.rapids.{GpuCoalesceBatches, GpuRowToColumnarExec, GpuShuffleCoalesceExec, HostColumnarToGpu, RapidsConf}
 
 import org.apache.spark.SparkContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.SQLShuffleWriteMetricsReporter
 import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase
@@ -59,10 +60,15 @@ object ShuffleHistory extends HistoryHeuristic with Logging {
   def estimates(exchange: GpuShuffleExchangeExecBase, static: => ShuffleEstimates)
       : ShuffleEstimates = exchange.getTagValue(learned).getOrElse(static)
 
-  // Spark inserts exchanges without a logical link of their own. Use the producer's preserved
-  // provenance in that case. Normalize partition expressions against the output, not exprIds.
+  // Only look through unlinked transitions, never past a filter or projection.
+  private def producer(plan: SparkPlan): SparkPlan = plan match {
+    case _: GpuCoalesceBatches | _: GpuShuffleCoalesceExec | _: GpuRowToColumnarExec |
+        _: HostColumnarToGpu if plan.logicalLink.isEmpty => producer(plan.children.head)
+    case _ => plan
+  }
+
   private def keys(exchange: GpuShuffleExchangeExecBase): Option[Seq[Map[String, DimValue]]] =
-    exchange.logicalLink.orElse(exchange.child.logicalLink).map { logical =>
+    exchange.logicalLink.orElse(producer(exchange.child).logicalLink).map { logical =>
       val output = exchange.outputPartitioning
       val partitioning = output match {
         case e: Expression => QueryPlan.normalizeExpressions(e, exchange.output).semanticHash()
@@ -89,12 +95,8 @@ object ShuffleHistory extends HistoryHeuristic with Logging {
     }
   }
 
-  private def record(
-      keys: Seq[Map[String, DimValue]],
-      bytes: Long,
-      peak: Long,
-      sizes: => Option[Array[Long]],
-      policy: HistoryPolicy): Unit = {
+  private def record(keys: Seq[Map[String, DimValue]], bytes: Long, peak: Long,
+      sizes: => Option[Array[Long]], policy: HistoryPolicy): Unit = {
     // Don't force a lazy dependency for an exchange that never ran.
     if (bytes > 0 && peak > 0) {
       sizes.foreach { partitions =>
@@ -118,10 +120,7 @@ object ShuffleHistory extends HistoryHeuristic with Logging {
       try {
         keys(exchange).foreach { dims =>
           lookup(dims, policy).foreach(exchange.setTagValue(learned, _))
-          for {
-            id <- ExecutionEndCallbacks.currentExecutionId(sc)
-            metrics <- stage
-          } {
+          for (id <- ExecutionEndCallbacks.currentExecutionId(sc); metrics <- stage) {
             val peak = metrics.trackStagePeak(sc)
             val written = exchange.metrics(SQLShuffleWriteMetricsReporter.SHUFFLE_BYTES_WRITTEN)
             ExecutionEndCallbacks.register(id, () =>
