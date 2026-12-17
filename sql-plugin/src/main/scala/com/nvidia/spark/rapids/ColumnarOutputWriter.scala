@@ -249,7 +249,12 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
   protected[this] def bufferBatchAndClose(batch: ColumnarBatch): Long = {
     val startTimestamp = System.nanoTime
     nvtxId {
-      withResource(transformAndClose(batch)) { maybeTransformed =>
+      // The cudf writers do not accept DICTIONARY32 columns, which input_file_name() can
+      // produce. With includeRetry this runs inside the split-and-retry in
+      // writeSpillableAndClose, so a decode that overflows the column size limit splits
+      // the batch.
+      val decoded = DictionaryDecode.decodeAndClose(batch)
+      withResource(transformAndClose(decoded)) { maybeTransformed =>
         encodeAndBufferToHost(maybeTransformed)
       }
     }

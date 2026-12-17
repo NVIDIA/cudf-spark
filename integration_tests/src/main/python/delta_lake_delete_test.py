@@ -1470,3 +1470,32 @@ def test_delta_delete_43_stats_event_honors_always_report_zero_metrics(
         expected = 0 if always_report else None
         assert gpu_events[0].get("numDeletedRows") == expected
         assert gpu_events[0].get("numCopiedRows") == expected
+
+
+# DELETE finds the files to rewrite, or the rows its deletion vectors mark, by reading
+# input_file_name() with every matching target row. The GPU returns that column as a DICTIONARY32
+# instead of a STRING that repeats the path on every row.
+# https://github.com/NVIDIA/cudf-spark/issues/13918
+@allow_non_gpu("ColumnarToRowExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_oss_delta_lake_33(),
+                    reason="The input_file_name() encoding of DML plans is checked on OSS Delta 3.3")
+@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values, ids=idfn)
+def test_delta_delete_input_file_name_dictionary(spark_tmp_path, enable_deletion_vectors):
+    captured_plans = []
+    conf = copy_and_update(
+        delta_delete_enabled_conf,
+        {"spark.databricks.delta.delete.deletionVectors.persistent":
+             str(enable_deletion_vectors).lower()})
+    assert_delta_sql_delete_collect(
+        spark_tmp_path,
+        use_cdf=False,
+        dest_table_func=lambda spark: unary_op_df(spark, int_gen),
+        delete_sql="DELETE FROM delta.`{path}` WHERE a > 0",
+        enable_deletion_vectors=enable_deletion_vectors,
+        conf=conf,
+        assert_gpu_delete_command=True,
+        captured_gpu_plans=captured_plans)
+    encodings = input_file_name_encodings(captured_plans)
+    assert encodings and all(encodings), encodings

@@ -973,6 +973,55 @@ def test_parquet_input_meta(spark_tmp_path, v1_enabled_list, reader_confs):
                         'input_file_block_length()'),
             conf=all_confs)
 
+# More than 4 output columns convert to rows with RowConversion instead of per row, which
+# decodes the dictionary column input_file_name() returns.
+@ignore_order
+@pytest.mark.parametrize('reader_confs', reader_opt_confs)
+@pytest.mark.parametrize('v1_enabled_list', ["", "parquet"])
+def test_parquet_input_file_name_many_columns(spark_tmp_path, v1_enabled_list, reader_confs):
+    data_path = spark_tmp_path + '/PARQUET_DATA'
+    gens = [('a', long_gen), ('b', int_gen), ('c', string_gen), ('d', double_gen)]
+    with_cpu_session(
+            lambda spark : gen_df(spark, gens).repartition(3).write.parquet(data_path))
+    all_confs = copy_and_update(reader_confs, {'spark.sql.sources.useV1SourceList': v1_enabled_list})
+    assert_gpu_and_cpu_are_equal_collect(
+            lambda spark : spark.read.parquet(data_path)\
+                    .selectExpr('a', 'b', 'c', 'd', 'input_file_name()'),
+            conf=all_confs)
+
+# Shuffles, partial aggregates and broadcast joins carry input_file_name() as a dictionary
+# column; the exchange decodes it before serialization.
+_input_file_name_queries = {
+    'hash_repartition': lambda df: df.repartition(4, 'a'),
+    'hash_repartition_on_file': lambda df: df.repartition(4, 'f'),
+    'round_robin': lambda df: df.repartition(3),
+    'distinct': lambda df: df.select('f').distinct(),
+    'group_by_file': lambda df: df.groupBy('f').count(),
+    'grouped_values': lambda df: df.groupBy('a').agg(f.count('f'), f.min('f'), f.max('f')),
+    'broadcast_join': lambda df: df.join(
+        f.broadcast(df.sparkSession.range(0, 100).selectExpr('CAST(id AS INT) AS a')), 'a'),
+}
+
+@ignore_order(local=True)
+@pytest.mark.parametrize('query', list(_input_file_name_queries), ids=idfn)
+@pytest.mark.parametrize('kudo_mode', ['off', 'CPU', 'GPU'], ids=idfn)
+def test_parquet_input_file_name_through_shuffle(spark_tmp_path, query, kudo_mode):
+    if kudo_mode == 'GPU' and query == 'round_robin':
+        # Fails without input_file_name() too: a round-robin repartition of a STRING column
+        # with GPU kudo writes trips SlicedSerializedColumnVector's `end > start` assertion.
+        pytest.skip('GPU kudo round-robin repartition fails independently of input_file_name()')
+    data_path = spark_tmp_path + '/PARQUET_DATA'
+    gens = [('a', IntegerGen(min_val=0, max_val=200, special_cases=[])), ('b', string_gen)]
+    with_cpu_session(
+            lambda spark : gen_df(spark, gens).repartition(3).write.parquet(data_path))
+    conf = {'spark.rapids.shuffle.kudo.serializer.enabled': str(kudo_mode != 'off').lower()}
+    if kudo_mode != 'off':
+        conf['spark.rapids.shuffle.kudo.serializer.write.mode'] = kudo_mode
+    assert_gpu_and_cpu_are_equal_collect(
+            lambda spark : _input_file_name_queries[query](
+                spark.read.parquet(data_path).select('a', 'b', f.input_file_name().alias('f'))),
+            conf=conf)
+
 # input_file_name() needs rows * path bytes of string data in one batch, which cudf caps at 2 GiB.
 # The internal conf lowers that cap (to ~6 MiB of string data, ~40K rows for these paths) so a
 # single large row group has to be sliced without needing gigabytes of GPU memory.
