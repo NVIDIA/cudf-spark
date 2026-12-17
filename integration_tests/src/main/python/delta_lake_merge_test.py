@@ -3314,3 +3314,54 @@ def test_delta_merge_identity_column_overflow_guard(
         assert min(new_skeys) > max(old_skeys)
     else:
         assert max(new_skeys) < min(old_skeys)
+
+
+# MERGE finds the files it touches by joining the source with the target rows and
+# input_file_name(). The GPU returns that column as a DICTIONARY32 instead of a STRING that repeats
+# the path on every row, as long as the source is the broadcast side of the join and no MATCHED
+# clause condition reads the file name (a MATCHED-only MERGE with clause conditions wraps it in
+# CASE WHEN). The source comes from range() so that its size estimate is small enough to broadcast.
+# With deletion vectors, a second query reads input_file_name() to build them, and always gets a
+# dictionary.
+# https://github.com/NVIDIA/cudf-spark/issues/13918
+@allow_non_gpu("ColumnarToRowExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_oss_delta_lake_33(),
+                    reason="The input_file_name() encoding of DML plans is checked on OSS Delta 3.3")
+@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values, ids=idfn)
+@pytest.mark.parametrize("merge_clauses, expect_dictionary", [
+    pytest.param("WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *", True,
+                 id="upsert"),
+    pytest.param("WHEN MATCHED THEN UPDATE SET *", True, id="matched_only"),
+    pytest.param("WHEN MATCHED AND {src_table}.b > '50' THEN UPDATE SET *", False,
+                 id="conditional_matched_only")])
+def test_delta_merge_input_file_name_dictionary(spark_tmp_path, spark_tmp_table_factory,
+                                                enable_deletion_vectors, merge_clauses,
+                                                expect_dictionary):
+    captured_plans = []
+
+    def assert_with_capture(do_merge, data_path, conf, expect_write=True):
+        cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+        gpu_result = assert_rapids_delta_write(
+            lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+            expected_command="GpuMergeIntoCommand", captured_plans_out=captured_plans)
+        assert_equal(cpu_result, gpu_result)
+
+    conf = copy_and_update(
+        delta_merge_enabled_conf,
+        {"spark.databricks.delta.merge.deletionVectors.persistent":
+             str(enable_deletion_vectors).lower()})
+    merge_sql = "MERGE INTO {dest_table} USING {src_table} ON {dest_table}.a == {src_table}.a " \
+                + merge_clauses
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=False, enable_deletion_vectors=enable_deletion_vectors,
+        src_table_func=lambda spark: spark.range(0, 100).selectExpr(
+            "CAST(id AS INT) AS a", "CAST(id AS STRING) AS b"),
+        dest_table_func=lambda spark: two_col_df(
+            spark, SetValuesGen(IntegerType(), range(200)), string_gen, seed=1),
+        merge_sql=merge_sql, compare_logs=False, conf=conf, assert_func=assert_with_capture)
+    expected = {expect_dictionary, True} if enable_deletion_vectors else {expect_dictionary}
+    encodings = input_file_name_encodings(captured_plans)
+    assert set(encodings) == expected, encodings

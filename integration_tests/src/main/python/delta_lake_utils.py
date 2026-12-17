@@ -130,6 +130,12 @@ def is_oss_delta_lake_24():
     return not is_databricks_runtime() and _loaded_delta_lake_version() == "2.4.0"
 
 
+def is_oss_delta_lake_33():
+    version = _loaded_delta_lake_version()
+    return (not is_databricks_runtime()
+            and isinstance(version, str) and version.startswith("3.3."))
+
+
 def is_oss_delta_lake_40():
     return (not is_databricks_runtime()
             and _loaded_delta_lake_version() in ("4.0.0", "4.0.1"))
@@ -691,6 +697,30 @@ def assert_delta_optimized_write(callback, plans, enabled, expected_partition_ke
             assert actual_keys == expected_partition_keys, \
                 f"Expected GPU optimized-write hash keys {sorted(expected_partition_keys)}, " \
                 f"got {sorted(actual_keys)}"
+
+
+def input_file_name_encodings(captured_plans):
+    """
+    For every GpuInputFileName in the captured GPU plans, whether it returns a DICTIONARY32
+    column (True) or a STRING column that repeats the path on every row (False). Plan strings
+    leave the encoding out, so it is read from the expressions.
+    https://github.com/NVIDIA/cudf-spark/issues/13918
+    """
+    def scala_seq(seq):
+        it = seq.iterator()
+        while it.hasNext():
+            yield it.next()
+
+    encodings = []
+    for plan in captured_plans:
+        for node in collect_plan_nodes(plan, include_wrapped=True, deduplicate=True):
+            pending = list(scala_seq(node.expressions()))
+            while pending:
+                expr = pending.pop()
+                if expr.getClass().getSimpleName() == "GpuInputFileName":
+                    encodings.append(expr.outputDictionary())
+                pending.extend(scala_seq(expr.children()))
+    return encodings
 
 
 def assert_rapids_delta_write(

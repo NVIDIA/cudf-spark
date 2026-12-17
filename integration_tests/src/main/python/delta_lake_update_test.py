@@ -80,7 +80,8 @@ def delta_sql_update_test(spark_tmp_path, use_cdf, dest_table_func, update_sql,
 def assert_delta_sql_update_collect(spark_tmp_path, use_cdf, enable_deletion_vectors, dest_table_func,
                                     update_sql,
                                     partition_columns=None,
-                                    conf=delta_update_enabled_conf):
+                                    conf=delta_update_enabled_conf,
+                                    captured_gpu_plans=None):
     def read_data(spark, path):
         read_func = read_delta_path_with_cdf if use_cdf else read_delta_path
         df = read_func(spark, path)
@@ -90,7 +91,9 @@ def assert_delta_sql_update_collect(spark_tmp_path, use_cdf, enable_deletion_vec
         gpu_path = data_path + "/GPU"
         # compare resulting dataframe from the update operation (some older Spark versions return empty here)
         cpu_result = with_cpu_session(lambda spark: do_update(spark, cpu_path).collect(), conf=conf)
-        gpu_result = assert_rapids_delta_write(lambda spark: do_update(spark, gpu_path).collect(), conf=conf, expected_command="GpuUpdateCommand")
+        gpu_result = assert_rapids_delta_write(lambda spark: do_update(spark, gpu_path).collect(), conf=conf,
+                                               expected_command="GpuUpdateCommand",
+                                               captured_plans_out=captured_gpu_plans)
         assert_equal(cpu_result, gpu_result)
         # compare table data results, read both via CPU to make sure GPU write can be read by CPU
         cpu_result = with_cpu_session(lambda spark: read_data(spark, cpu_path).collect(), conf=conf)
@@ -703,3 +706,31 @@ def test_delta_update_cpu_command_increment_metric_db173(spark_tmp_path):
 
     delta_sql_update_test(spark_tmp_path, use_cdf=False, dest_table_func=dest_table_func,
                           update_sql=update_sql, check_func=checker)
+
+
+# UPDATE finds the files to rewrite, or the rows its deletion vectors mark, by reading
+# input_file_name() with every matching target row. The GPU returns that column as a DICTIONARY32
+# instead of a STRING that repeats the path on every row.
+# https://github.com/NVIDIA/cudf-spark/issues/13918
+@allow_non_gpu("ColumnarToRowExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_oss_delta_lake_33(),
+                    reason="The input_file_name() encoding of DML plans is checked on OSS Delta 3.3")
+@pytest.mark.parametrize("enable_deletion_vectors", dml_deletion_vector_values, ids=idfn)
+def test_delta_update_input_file_name_dictionary(spark_tmp_path, enable_deletion_vectors):
+    captured_plans = []
+    conf = copy_and_update(
+        delta_update_enabled_conf,
+        {"spark.databricks.delta.update.deletionVectors.persistent":
+             str(enable_deletion_vectors).lower()})
+    assert_delta_sql_update_collect(
+        spark_tmp_path,
+        use_cdf=False,
+        enable_deletion_vectors=enable_deletion_vectors,
+        dest_table_func=lambda spark: unary_op_df(spark, int_gen),
+        update_sql="UPDATE delta.`{path}` SET a = 1 WHERE a > 0",
+        conf=conf,
+        captured_gpu_plans=captured_plans)
+    encodings = input_file_name_encodings(captured_plans)
+    assert encodings and all(encodings), encodings
