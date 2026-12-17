@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -52,14 +53,253 @@ class ControllerWorkflowTest(unittest.TestCase):
         self.assertIn(f"github.workflow_ref == format('{source.REPO}/{source.NATIVE_WORKFLOW}@{{0}}', github.ref)", cell["if"])
         steps = cell["steps"]
         verify = next(i for i, step in enumerate(steps) if step.get("name") == "Verify the selected revision")
-        self.assertTrue(steps[verify]["run"].strip().endswith("source.py --candidate candidate"))
+        verify_lines = [line.strip() for line in steps[verify]["run"].strip().splitlines() if line.strip()]
+        self.assertEqual(
+            verify_lines[0],
+            "python3 -I control/.github/workflows/databricks-ci/source.py --candidate candidate --bootstrap",
+        )
+        self.assertIn("python3 -I candidate/.github/workflows/databricks-ci/prior-cleanup.py", steps[verify]["run"])
+        self.assertIn("bash candidate/.github/workflows/databricks-ci/submodules.sh candidate", steps[verify]["run"])
+        self.assertEqual(
+            verify_lines[-1],
+            "python3 -I candidate/.github/workflows/databricks-ci/source.py --candidate candidate",
+        )
         for i, step in enumerate(steps):
             if "DATABRICKS_PROFILES_JSON" in step.get("env", {}):
                 self.assertGreater(i, verify)
         for step_id in ("attempts", "teardown"):
-            bindings = next(step["env"] for step in steps if step.get("id") == step_id)
+            step = next(s for s in steps if s.get("id") == step_id)
+            self.assertIn("/usr/bin/python3 -I candidate/.github/workflows/databricks-ci/attempts.py", step["run"])
+            bindings = step["env"]
             self.assertEqual([bindings[a] for a in aliases], ["${{ secrets." + a + " }}" for a in aliases])
             self.assertEqual(bindings.get("GH_TOKEN"), "${{ github.token }}" if step_id == "attempts" else None)
+
+    def test_premerge_workflows_verify_merge_parents_before_running_candidate_scripts(self):
+        gpu = workflow_config("gpu-premerge.yml")
+        select_steps = gpu["jobs"]["select"]["steps"]
+        plan = next(s for s in select_steps if s.get("id") == "plan")
+        self.assertIn('git --no-replace-objects -C candidate rev-parse HEAD', plan["run"])
+        self.assertIn('git --no-replace-objects -C candidate show -s --format=%P HEAD', plan["run"])
+        self.assertIn("candidate/.github/workflows/gpu-ci/copied.py select", plan["run"])
+        self.assertIn("control/.github/workflows/gpu-ci/copied.py select", plan["run"])
+        profiles = next(s for s in select_steps if s.get("id") == "profiles")
+        self.assertEqual(profiles["run"].strip(), "python3 -I candidate/.github/workflows/databricks-ci/profiles.py")
+
+        self.assertEqual(
+            gpu["jobs"]["select"]["outputs"].get("checkout"),
+            "${{ steps.revision.outputs.checkout }}",
+        )
+        gate_steps = gpu["jobs"]["gate"]["steps"]
+        cand_checkout = next(s for s in gate_steps if s.get("with", {}).get("path") == "candidate")
+        self.assertEqual(
+            cand_checkout.get("if"),
+            "needs.select.result == 'success' && needs.select.outputs.checkout == 'true'",
+        )
+        gate_run = gate_steps[-1]["run"]
+        self.assertIn('[[ "$SELECT_RESULT" == success && "$CHECKOUT" == true ]]', gate_run)
+        self.assertIn('[[ -n "$MERGE_SHA" && "$HEAD_SHA" == "$GITHUB_SHA" ]]', gate_run)
+        self.assertIn('git --no-replace-objects -C candidate rev-parse HEAD', gate_run)
+        self.assertIn('git --no-replace-objects -C candidate show -s --format=%P HEAD', gate_run)
+        self.assertIn("candidate/.github/workflows/gpu-ci/copied.py result", gate_run)
+        self.assertIn("control/.github/workflows/gpu-ci/copied.py result", gate_run)
+
+        # Behaviorally replay the exact gate shell step for checkout=true, checkout=false (no-op/[skip ci]),
+        # failed selection, missing merge SHA, and mismatched parents.
+        with TemporaryDirectory() as ws:
+            ws_path = Path(ws)
+            for side in ("control", "candidate"):
+                stub = ws_path / side / ".github/workflows/gpu-ci/copied.py"
+                stub.parent.mkdir(parents=True)
+                stub.write_text(f'import sys; print("{side}:" + sys.argv[1])\n')
+            cand = ws_path / "candidate"
+            git_cfg = ["-c", "user.name=Fixture", "-c", "user.email=ci@example.invalid",
+                       "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+            def cgit(*args):
+                return subprocess.check_output(["git", *git_cfg, *args], cwd=cand, text=True).strip()
+            cgit("init", "-q")
+            cgit("add", ".")
+            cgit("commit", "-qm", "base")
+            base_sha = cgit("rev-parse", "HEAD")
+            cgit("checkout", "-qb", "pr")
+            (cand / "change.txt").write_text("pr\n")
+            cgit("add", "change.txt")
+            cgit("commit", "-qm", "head")
+            head_sha = cgit("rev-parse", "HEAD")
+            cgit("checkout", "-q", base_sha)
+            cgit("merge", "--no-ff", "-qm", "merge", head_sha)
+            merge_sha = cgit("rev-parse", "HEAD")
+
+            def run_gate(cwd, *, select_result, checkout, merge=merge_sha, base=base_sha, head=head_sha):
+                env = {
+                    "PATH": os.environ["PATH"],
+                    "SELECT_RESULT": select_result,
+                    "CHECKOUT": checkout,
+                    "BASE_SHA": base,
+                    "HEAD_SHA": head,
+                    "GITHUB_SHA": head_sha,
+                    "MERGE_SHA": merge,
+                }
+                return subprocess.run(["bash", "-euo", "pipefail", "-c", gate_run], cwd=cwd, env=env,
+                                      capture_output=True, text=True)
+
+            def run_plan(cwd, *, checkout, merge=merge_sha, base=base_sha, head=head_sha):
+                env = {
+                    "PATH": os.environ["PATH"],
+                    "CHECKOUT": checkout,
+                    "BASE_SHA": base,
+                    "HEAD_SHA": head,
+                    "GITHUB_SHA": head_sha,
+                    "MERGE_SHA": merge,
+                }
+                return subprocess.run(["bash", "-euo", "pipefail", "-c", plan["run"]], cwd=cwd, env=env,
+                                      capture_output=True, text=True)
+
+            ok_plan = run_plan(ws_path, checkout="true")
+            self.assertEqual((ok_plan.returncode, ok_plan.stdout.strip()), (0, "candidate:select"))
+            self.assertNotEqual(run_plan(ws_path, checkout="true", merge="").returncode, 0)
+            self.assertNotEqual(run_plan(ws_path, checkout="true", base=OTHER).returncode, 0)
+
+            ok_cand = run_gate(ws_path, select_result="success", checkout="true")
+            self.assertEqual((ok_cand.returncode, ok_cand.stdout.strip()), (0, "candidate:result"))
+            # checkout=false (e.g. [skip ci] or unsupported target) runs control even with a non-empty merge and no candidate dir.
+            no_cand = ws_path / "no-cand"
+            (no_cand / "control/.github/workflows/gpu-ci").mkdir(parents=True)
+            (no_cand / "control/.github/workflows/gpu-ci/copied.py").write_text('import sys; print("control:" + sys.argv[1])\n')
+            ok_plan_noop = run_plan(no_cand, checkout="false")
+            self.assertEqual((ok_plan_noop.returncode, ok_plan_noop.stdout.strip()), (0, "control:select"))
+            ok_noop = run_gate(no_cand, select_result="success", checkout="false")
+            self.assertEqual((ok_noop.returncode, ok_noop.stdout.strip()), (0, "control:result"))
+            ok_fail = run_gate(no_cand, select_result="failure", checkout="true")
+            self.assertEqual((ok_fail.returncode, ok_fail.stdout.strip()), (0, "control:result"))
+            # Checked-out success with empty merge or wrong parents must fail closed.
+            self.assertNotEqual(run_gate(ws_path, select_result="success", checkout="true", merge="").returncode, 0)
+            self.assertNotEqual(run_gate(ws_path, select_result="success", checkout="true", base=OTHER).returncode, 0)
+
+        cpu = workflow_config("cpu-ci.yml")
+        cpu_steps = cpu["jobs"]["select"]["steps"]
+        pr_step = next(s for s in cpu_steps if s.get("id") == "pr")
+        pr_script = pr_step["with"]["script"]
+        self.assertIn("core.setOutput('base-sha', parents[0])", pr_script)
+        self.assertIn("compareCommitsWithBasehead", pr_script)
+        verify_idx = next(i for i, s in enumerate(cpu_steps) if s.get("name") == "Verify merge checkout")
+        db_idx = next(i for i, s in enumerate(cpu_steps) if s.get("name") == "Test changed GPU and Databricks CI helpers")
+        self.assertLess(verify_idx, db_idx)
+        self.assertIn('git --no-replace-objects rev-parse HEAD', cpu_steps[verify_idx]["run"])
+        self.assertIn('git --no-replace-objects show -s --format=%P HEAD', cpu_steps[verify_idx]["run"])
+        self.assertEqual(cpu["jobs"]["select"]["outputs"].get("base-sha"), "${{ steps.pr.outputs.base-sha }}")
+        self.assertEqual(cpu["jobs"]["validate"]["with"].get("base-sha"), "${{ needs.select.outputs.base-sha }}")
+        self.assertEqual(cpu["jobs"]["validate"]["with"].get("merge-sha"), "${{ needs.select.outputs.merge }}")
+        img_wf = workflow_config("build-docker-image.yml")
+        img_steps = img_wf["jobs"]["build"]["steps"]
+        img_verify_idx = next(i for i, s in enumerate(img_steps) if s.get("name") == "Verify merge checkout")
+        img_recipe_idx = next(i for i, s in enumerate(img_steps) if s.get("id") == "recipe")
+        self.assertLess(img_verify_idx, img_recipe_idx)
+        self.assertIn('git --no-replace-objects rev-parse HEAD', img_steps[img_verify_idx]["run"])
+        self.assertIn('git --no-replace-objects show -s --format=%P HEAD', img_steps[img_verify_idx]["run"])
+        if shutil.which("node"):
+            node_harness = """
+const script = process.env.PR_SCRIPT;
+const run = new Function('github', 'context', 'core', `return (async () => {\\n${script}\\n})();`);
+const HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40), BASE2 = 'c'.repeat(40), MERGE = 'd'.repeat(40);
+const ctx = {
+  actor: 'copy-pr-bot[bot]',
+  repo: {owner: 'NVIDIA', repo: 'cudf-spark'},
+  ref: 'refs/heads/pull-request/12',
+  sha: HEAD,
+  payload: {deleted: false, after: HEAD},
+};
+async function execCase(rest) {
+  const outputs = {};
+  const core = {setOutput: (k, v) => { outputs[k] = v; }, info: () => {}, notice: () => {}};
+  await run({rest}, ctx, core);
+  return outputs;
+}
+(async () => {
+  // 1) Mid-poll base advance + initial getCommit 404 + ancestor parents[0] behind refs/heads/main.
+  let pulls = 0, commits = 0;
+  const out = await execCase({
+    git: {
+      getRef: async () => ({data: {object: {sha: HEAD}}}),
+      getCommit: async () => {
+        if (++commits === 1) throw Object.assign(new Error('Not Found'), {status: 404});
+        return {data: {sha: MERGE, parents: [{sha: BASE}, {sha: HEAD}]}};
+      },
+    },
+    pulls: {
+      get: async () => {
+        const n = ++pulls;
+        return {data: {
+          number: 12, state: 'open', title: 'CI test',
+          mergeable: n === 1 ? null : true, merge_commit_sha: n === 1 ? null : MERGE,
+          head: {sha: HEAD, ref: 'topic', repo: {full_name: 'fork/spark-rapids'}},
+          base: {ref: 'main', sha: n === 1 ? BASE : BASE2, repo: {full_name: 'NVIDIA/cudf-spark'}},
+        }};
+      },
+    },
+    repos: {
+      compareCommitsWithBasehead: async ({basehead}) => {
+        if (basehead !== `${BASE}...refs/heads/main`) throw new Error('unexpected basehead: ' + basehead);
+        return {data: {status: 'ahead', merge_base_commit: {sha: BASE}}};
+      },
+    },
+  });
+  if (out['base-sha'] !== BASE || out['merge-sha'] !== MERGE || out['cpu-scope'] !== true)
+    throw new Error('unexpected outputs: ' + JSON.stringify(out));
+  // 2) Trivial non-flag title edit during CPU CI gate recheck succeeds without failing.
+  process.env.VERIFY_SELECTION = 'true';
+  process.env.SELECTED_BASE = 'main';
+  process.env.SELECTED_SKIP = 'false';
+  await execCase({
+    pulls: {
+      get: async () => ({data: {
+        number: 12, state: 'open', title: '[WIP] Reworded CI test title',
+        head: {sha: HEAD}, base: {ref: 'main'},
+      }}),
+    },
+  });
+  delete process.env.VERIFY_SELECTION;
+  // 3) Diverged parents[0] fails closed.
+  let failed = false;
+  const origSetTimeout = require('node:timers/promises').setTimeout;
+  require('node:timers/promises').setTimeout = async () => {};
+  try {
+    await execCase({
+      git: {
+        getRef: async () => ({data: {object: {sha: HEAD}}}),
+        getCommit: async () => ({data: {sha: MERGE, parents: [{sha: BASE}, {sha: HEAD}]}}),
+      },
+      pulls: {
+        get: async () => ({data: {
+          number: 12, state: 'open', title: 'CI test', mergeable: true, merge_commit_sha: MERGE,
+          head: {sha: HEAD, ref: 'topic', repo: {full_name: 'fork/spark-rapids'}},
+          base: {ref: 'main', sha: BASE2, repo: {full_name: 'NVIDIA/cudf-spark'}},
+        }}),
+      },
+      repos: {
+        compareCommitsWithBasehead: async () => ({data: {status: 'diverged', merge_base_commit: {sha: 'e'.repeat(40)}}}),
+      },
+    });
+  } catch (e) {
+    failed = /matching the current base/.test(e.message);
+  } finally {
+    require('node:timers/promises').setTimeout = origSetTimeout;
+  }
+  if (!failed) throw new Error('expected diverged parent to fail closed');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+            res = subprocess.run(
+                ["node", "-e", node_harness],
+                env={"PATH": os.environ["PATH"], "PR_SCRIPT": pr_script,
+                     "GITHUB_REPOSITORY": "NVIDIA/cudf-spark", "GITHUB_RUN_ATTEMPT": "1"},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        # Post-merge / scheduled cleanup workflow stays on its trusted branch checkout.
+        cleanup = workflow_config("databricks-cleanup.yml")
+        cleanup_text = json.dumps(cleanup)
+        self.assertNotIn("merge-sha", cleanup_text)
+        self.assertNotIn("candidate/.github/workflows/", cleanup_text)
 
     def test_protected_databricks_jobs_use_github_hosted_runners(self):
         for filename, job in (("databricks-ci.yml", "cell"), ("databricks-cleanup.yml", "reconcile")):
@@ -194,7 +434,7 @@ def test_impact_zero():
             ).read_text(),
         })
 
-    def test_release_pr_cannot_change_its_own_gpu_cutoff(self):
+    def test_release_pr_uses_merge_gpu_cutoff(self):
         catalog = ".github/gpu-ci-suites.json"
         repo = source.HERE.parents[2]
         config = json.loads((repo / catalog).read_text())
@@ -206,23 +446,35 @@ def test_impact_zero():
         base = self.commit({catalog: configs["90.12"]})
         raised = self.commit({catalog: configs["91.01"], "product.scala": "changed"})
 
-        def groups(base, merge):
-            rev = dict(branch="release/90.12", base=base, merge=merge, policy="0000")
-            if not source.eligible_target(self.root, base, rev["branch"], rev["policy"]):
+        def groups(base, merge, branch="release/90.12"):
+            rev = dict(branch=branch, base=base, merge=merge, policy="0000")
+            if not source.eligible_target(self.root, rev["merge"], rev["branch"], rev["policy"], base=rev["base"]):
                 return set()
             return {r["group"] for r in source.standalone_rows(self.root, rev)}
 
-        with patch.object(source, "GPU_POLICY", self.root / catalog), patch.dict(os.environ, GITHUB_WORKSPACE=str(self.root)):
-            self.assertEqual(groups(base, raised), expected)
-            self.assertEqual(groups(no_catalog, raised), set())  # First rollout: use the configured floor.
+        # eligible_target must read strictly from the verified merge catalog, never control GPU_POLICY.
+        with (patch.object(source, "GPU_POLICY", self.root / "nonexistent-gpu-policy.json"),
+              patch.dict(os.environ, GITHUB_WORKSPACE=str(self.root))):
+            self.assertEqual(groups(base, raised), set())
+            self.assertEqual(groups(no_catalog, raised), set())
             lowered = self.commit({catalog: configs["90.12"], "product.scala": "changed again"})
-            self.assertEqual(groups(raised, lowered), set())
-            self.assertEqual(groups(no_catalog, lowered), expected)
+            self.assertEqual(groups(raised, lowered), expected)
+            lowered_from_no_catalog = self.commit_from(no_catalog, {catalog: configs["90.12"], "product.scala": "changed again"})
+            self.assertEqual(groups(no_catalog, lowered_from_no_catalog), expected)
+            # Pre-catalog release branch (neither base nor merge has the catalog) is ineligible without reading GPU_POLICY.
+            self.assertFalse(source.eligible_target(self.root, no_catalog, "release/90.12", "0000", base=no_catalog))
+            # Deleting the catalog on a cataloged release branch or on main fails closed.
+            with self.assertRaisesRegex(ValueError, "Missing .github/gpu-ci-suites.json"):
+                source.eligible_target(self.root, no_catalog, "release/90.12", "0000", base=base)
+            with self.assertRaisesRegex(ValueError, "Missing .github/gpu-ci-suites.json"):
+                source.eligible_target(self.root, no_catalog, "main", "0000", base=base)
             invalid = self.commit({catalog: "{}"})
             with self.assertRaisesRegex(ValueError, "minimum_release"):
-                groups(invalid, lowered)
+                groups(base, invalid)
+            with self.assertRaisesRegex(ValueError, "minimum_release"):
+                groups(base, invalid, branch="main")
             with self.assertRaises(subprocess.CalledProcessError):
-                groups("f" * 40, lowered)
+                groups(base, "f" * 40)
 
     def test_unavailable_path_selector_requires_a_runnable_fallback(self):
         runner = source.HERE.parent / "gpu-ci/select-groups.sh"
@@ -233,13 +485,17 @@ def test_impact_zero():
             "scala2.13/pom.xml": "<project/>",
             ".github/actions/spark-archive-cache/releases.json": "{}",
         }
-        for suites, expected in (({}, None), ({"unit": {"enabled": False}}, None),
-                                 ({"unit": {"groups": [group]}}, group["group"])):
-            with self.subTest(suites=suites):
-                base = self.commit({**files, catalog: json.dumps({"suites": suites})})
-                # A proposed catalog must not suppress its own validation.
-                candidate = {"unit": {"enabled": False, "exclude_paths": ["**"], "groups": [group]}}
-                merge = self.commit({catalog: json.dumps({"suites": candidate}), "change": str(base)})
+        base_disabled = {"unit": {"enabled": False, "groups": [group]}}
+        base = self.commit({**files, catalog: json.dumps({"suites": base_disabled})})
+        for idx, (merge_suites, expected) in enumerate((
+            ({}, None),
+            ({"unit": {"enabled": False, "groups": [group]}}, None),
+            ({"unit": {"groups": [group]}, "integration": {"enabled": False, "groups": [group]}}, None),
+            ({"unit": {"groups": [group]}, "integration": {"enabled": False, "comment": "paused", "groups": [group]}}, group["group"]),
+            ({"unit": {"groups": [group]}}, group["group"]),
+        )):
+            with self.subTest(merge_suites=merge_suites):
+                merge = self.commit_from(base, {catalog: json.dumps({"suites": merge_suites}), "change": f"{base}-{idx}"})
                 # This workspace intentionally has no checkout of the shared path selector.
                 result = subprocess.run(["bash", runner, self.root, base, merge],
                                         env={**os.environ, "GITHUB_WORKSPACE": str(self.root)},
@@ -250,6 +506,98 @@ def test_impact_zero():
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual([r["group"] for r in json.loads(result.stdout)["include"]], [expected])
+        # Missing catalog on merge fails closed.
+        base_ok = self.commit_from(base, {catalog: json.dumps({"suites": {"unit": {"groups": [group]}}})})
+        merge_missing = self.commit_from(base_ok, {catalog: None, "change": "drop-catalog"})
+        missing_result = subprocess.run(["bash", runner, self.root, base_ok, merge_missing],
+                                        env={**os.environ, "GITHUB_WORKSPACE": str(self.root)},
+                                        capture_output=True, text=True)
+        self.assertNotEqual(missing_result.returncode, 0)
+        self.assertIn(f"Missing {catalog}", missing_result.stderr)
+        # When the path selector is present and rejects a malformed PR merge catalog, fail closed instead of falling back.
+        with TemporaryDirectory() as ws:
+            sel_dir = Path(ws) / "common/workflow-suite-selector"
+            sel_dir.mkdir(parents=True)
+            (sel_dir / "index.js").write_text(
+                'exports.selectSuites = () => { throw new Error("Invalid suite catalog schema"); };\n'
+            )
+            merge_bad = self.commit_from(base_ok, {catalog: json.dumps({"suites": {"unit": {"groups": [group]}}}), "change": "bad"})
+            rejected = subprocess.run(["bash", runner, self.root, base_ok, merge_bad],
+                                      env={**os.environ, "GITHUB_WORKSPACE": ws},
+                                      capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("Suite catalog rejected by path selector", rejected.stderr)
+            self.assertNotIn("selecting all enabled GPU suites", rejected.stderr)
+            # Broken selector export/load (exit 2) still falls back to all enabled suites.
+            (sel_dir / "index.js").write_text("module.exports = {};\n")
+            fb = subprocess.run(["bash", runner, self.root, base_ok, merge_bad],
+                                env={**os.environ, "GITHUB_WORKSPACE": ws},
+                                capture_output=True, text=True)
+            self.assertEqual(fb.returncode, 0, fb.stderr)
+            self.assertEqual([r["group"] for r in json.loads(fb.stdout)["include"]], [group["group"]])
+            # Wrong base (not merge^1) must fail closed.
+            wrong_base = subprocess.run(["bash", runner, self.root, base, merge_bad],
+                                        env={**os.environ, "GITHUB_WORKSPACE": ws},
+                                        capture_output=True, text=True)
+            self.assertNotEqual(wrong_base.returncode, 0)
+            self.assertIn("does not match the candidate checkout", wrong_base.stderr)
+
+    def test_two_parent_merge_diff_ignores_base_advances_and_covers_all_pr_commits(self):
+        # Simulate a real PR synthetic merge: main advances independently with product/DB changes,
+        # while the PR makes two commits (a ScalaTest body edit followed by a docs-only commit).
+        fork_point = self.init_catalog_repo()
+        pr_commit1 = self.commit_from(fork_point, {self.scala: self.suite.replace("1 == 1", "2 == 2")})
+        pr_head = self.commit_from(pr_commit1, {"README.md": "Docs follow-up\n"})
+        main_base = self.commit_from(fork_point, {
+            "sql-plugin/src/main/scala/com/nvidia/spark/rapids/MainOnlyAdvance.scala": "object MainOnlyAdvance\n",
+            "sql-plugin/src/main/spark350db143/scala/com/nvidia/spark/rapids/MainOnlyDb.scala": "object MainOnlyDb\n",
+        })
+        self.git("checkout", "-q", main_base)
+        self.git("merge", "--no-ff", "-qm", "Synthetic PR merge", pr_head)
+        merge = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.git("show", "-s", "--format=%P", merge).split(), [main_base, pr_head])
+
+        # Standalone GPU impact compares base..merge: sees only the PR's ScalaTest edit (from commit 1),
+        # ignoring main's unrelated product/DB commits and not fooled by commit 2 being docs-only.
+        suites = json.loads((self.root / ".github/gpu-ci-suites.json").read_text())["suites"]
+        matrix = gpu_matrix(self.root, suites, main_base, merge)
+        self.assertTrue(matrix["include"])
+        self.assertTrue(all(row["kind"] == "unit" and row["targets"] == ["example.ImpactFixtureSuite"]
+                            for row in matrix["include"]))
+        # Databricks impact compares base..merge: main's DB shim advance must NOT trigger Databricks.
+        db_selector = source.HERE / "select-impact.py"
+        db_plan = json.loads(subprocess.check_output(
+            [sys.executable, "-I", str(db_selector), "--repo", str(self.root),
+             "--base", main_base, "--head", pr_head, "--merge", merge],
+            env={**os.environ, "PR_TITLE": "Narrow UT fix"},
+            text=True,
+        ))
+        self.assertFalse(db_plan["run"])
+        # select-groups.sh validates HEAD==merge and merge^1==main_base, passes only the base..merge PR files
+        # to workflow-suite-selector, and rejects fork_point as base.
+        runner = source.HERE.parent / "gpu-ci/select-groups.sh"
+        with TemporaryDirectory() as ws:
+            sel_dir = Path(ws) / "common/workflow-suite-selector"
+            sel_dir.mkdir(parents=True)
+            seen = Path(ws) / "seen.json"
+            (sel_dir / "index.js").write_text(
+                f'const fs = require("node:fs");\n'
+                f'exports.selectSuites = (files, _catalog) => {{\n'
+                f'  fs.writeFileSync({json.dumps(str(seen))}, JSON.stringify(files.map(f => f.filename)));\n'
+                f'  return ["unit", "integration"];\n'
+                f'}};\n'
+            )
+            ok = subprocess.run(["bash", runner, self.root, main_base, merge],
+                                env={**os.environ, "GITHUB_WORKSPACE": ws},
+                                capture_output=True, text=True)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(sorted(json.loads(seen.read_text())), sorted([self.scala, "README.md"]))
+            self.assertEqual(json.loads(ok.stdout), matrix)
+            bad = subprocess.run(["bash", runner, self.root, fork_point, merge],
+                                 env={**os.environ, "GITHUB_WORKSPACE": ws},
+                                 capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("does not match the candidate checkout", bad.stderr)
 
     def test_body_edits_select_only_the_changed_suite_and_case(self):
         scala = self.commit({self.scala: self.suite.replace("1 == 1", "2 == 2")})
@@ -917,17 +1265,28 @@ def test_impact_zero():
         with self.assertRaises(ValueError):
             source.validate_targets(max_targets + ["t_256_test.py"], "TARGETED")
 
-        # Base policy defense-in-depth: a PR cannot suppress Databricks via an ignore_paths glob absent on base.
+        # PR merge ignore_paths controls Databricks selection: absent on merge -> triggers; added in PR -> skips.
+        narrow_rules = {
+            **json.loads((source.HERE.parent / "gpu-ci/impact-rules.json").read_text()),
+            "ignore_paths": ["*.md"],
+        }
         narrow_base = self.commit_from(base, {
-            ".github/workflows/gpu-ci/impact-rules.json": json.dumps({
-                **json.loads((source.HERE.parent / "gpu-ci/impact-rules.json").read_text()),
-                "ignore_paths": ["*.md"],
-            }),
+            ".github/workflows/gpu-ci/impact-rules.json": json.dumps(narrow_rules),
         })
         png_head = self.commit_from(narrow_base, {"docs/databricks.png": "png\n"})
         png_merge = self.make_merge(narrow_base, png_head)
         plan = db_select(self.root, narrow_base, png_head, png_merge, "Touch Databricks image")
         self.assertEqual((plan["run"], plan["modes"]), (True, ["CI_PART1", "CI_PART2"]))
+        png_ignored_head = self.commit_from(narrow_base, {
+            ".github/workflows/gpu-ci/impact-rules.json": json.dumps({
+                **narrow_rules,
+                "ignore_paths": ["*.md", "*.png"],
+            }),
+            "docs/databricks.png": "png\n",
+        })
+        png_ignored_merge = self.make_merge(narrow_base, png_ignored_head)
+        self.assertFalse(db_select(self.root, narrow_base, png_ignored_head, png_ignored_merge,
+                                   "Ignore Databricks image")["run"])
 
         # delta_lake_utils.py alone does not trigger DB; combined with delta-lake/ widens to CI_PART1/2 (not DELTA_LAKE_ONLY).
         plan, rows = run_db({"integration_tests/src/main/python/delta_lake_utils.py": "x = 1\n"})
@@ -1074,9 +1433,35 @@ def test_impact_zero():
             {"unit": [], "integration": {2: None}},
         )
 
-        # Old 2-key base paths.json (without delta_only/single_runtime) fails closed to full CI_PART1/2 & all runtimes.
+        # Same-PR config + code edit takes effect immediately from merge (without landing on base first).
+        self.assertEqual(
+            self.plan(self.base, self.commit_from(self.base, {
+                select_impact.RULES_PATH: json.dumps(custom_rules),
+                "custom-mod/src/A.scala": "object A\n",
+            })),
+            {"unit": None, "integration": {1: None}, "integration_scalas": ["2.12"]},
+        )
+        # True 4-key merge impact-rules.json (without ut_rules/it_special_phases) fails closed without reading local disk.
+        four_key_rules = {k: rules[k] for k in select_impact.REQUIRED_RULE_KEYS}
+        four_key_base = self.commit_from(self.base, {select_impact.RULES_PATH: json.dumps(four_key_rules)})
+        self.assertEqual(
+            self.plan(four_key_base, self.commit_from(four_key_base, {
+                self.scala: self.suite.replace("1 == 1", "2 == 2"),
+            })),
+            self.full,
+        )
+        self.assertEqual(
+            self.plan(four_key_base, self.commit_from(four_key_base, {
+                self.python: self.cases.replace("2 * value", "value * 2"),
+            })),
+            self.full,
+        )
+
+        # Old 2-key paths.json (without delta_only/single_runtime) fails closed to full CI_PART1/2 & all runtimes,
+        # while a PR adding delta_only/single_runtime on merge activates them immediately.
         db_select = runpy.run_path(str(source.HERE / "select-impact.py"))["select"]
-        old_paths = json.loads((repo / select_impact.DB_RULES_PATH).read_text())
+        full_paths = json.loads((repo / select_impact.DB_RULES_PATH).read_text())
+        old_paths = json.loads(json.dumps(full_paths))
         old_paths["cluster"] = {
             "exclusive_files": old_paths["cluster"]["exclusive_files"],
             "include_regex": old_paths["cluster"]["include_regex"],
@@ -1088,6 +1473,42 @@ def test_impact_zero():
         delta_merge = self.make_merge(old_db_base, delta_head)
         plan = db_select(self.root, old_db_base, delta_head, delta_merge, "Fix Delta")
         self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["CI_PART1", "CI_PART2"], None))
+        delta_with_rules_head = self.commit_from(old_db_base, {
+            select_impact.DB_RULES_PATH: json.dumps(full_paths),
+            "delta-lake/delta-spark410db183/src/main/scala/Tx.scala": "object Tx\n",
+        })
+        delta_with_rules_merge = self.make_merge(old_db_base, delta_with_rules_head)
+        plan = db_select(self.root, old_db_base, delta_with_rules_head, delta_with_rules_merge, "Enable Delta rules")
+        self.assertEqual((plan["run"], plan["modes"]), (True, ["DELTA_LAKE_ONLY"]))
+        # With Databricks shim POM/provider metadata, adding single_runtime on merge narrows runtimes immediately.
+        repo = source.HERE.parents[2]
+        dbr_seed = [
+            "scala2.13/pom.xml",
+            "sql-plugin/src/main/spark400db173/scala/com/nvidia/spark/rapids/shims/spark400db173/SparkShimServiceProvider.scala",
+            "sql-plugin/src/main/spark410db183/scala/com/nvidia/spark/rapids/shims/spark410db183/SparkShimServiceProvider.scala",
+            "delta-lake/delta-spark400db173/pom.xml",
+            "delta-lake/delta-spark410db183/pom.xml",
+            "scala2.13/delta-lake/delta-spark400db173/pom.xml",
+            "scala2.13/delta-lake/delta-spark410db183/pom.xml",
+        ]
+        dbr_old_base = self.commit_from(old_db_base, {p: (repo / p).read_text() for p in dbr_seed if (repo / p).is_file()})
+        dbr_head = self.commit_from(dbr_old_base, {
+            select_impact.DB_RULES_PATH: json.dumps(full_paths),
+            "delta-lake/delta-spark410db183/src/main/scala/Tx.scala": "object Tx\n",
+        })
+        dbr_merge = self.make_merge(dbr_old_base, dbr_head)
+        plan = db_select(self.root, dbr_old_base, dbr_head, dbr_merge, "Enable single runtime")
+        self.assertEqual((plan["run"], plan["modes"], plan["runtimes"]), (True, ["DELTA_LAKE_ONLY"], ["18.3"]))
+        # Four-key merge impact-rules.json (missing it_special_phases) fails closed on Databricks targeted selection.
+        four_key_db_base = self.commit_from(four_key_base, {
+            "integration_tests/src/main/python/cast_test.py": "def test_c():\n    assert 1 == 1\n",
+        })
+        cast_head = self.commit_from(four_key_db_base, {
+            "integration_tests/src/main/python/cast_test.py": "def test_c():\n    assert 2 == 2\n",
+        })
+        cast_merge = self.make_merge(four_key_db_base, cast_head)
+        plan = db_select(self.root, four_key_db_base, cast_head, cast_merge, "Cast tweak [databricks]")
+        self.assertEqual((plan["run"], plan["modes"], plan["targets"]), (True, ["CI_PART1", "CI_PART2"], None))
 
     def test_impact_config_or_detector_failure_downgrades_to_defaults(self):
         # Corrupt impact-rules.json on base -> standalone downgrades to full UT + full IT (never fails CI).
@@ -1180,7 +1601,7 @@ def test_impact_zero():
         self.assertEqual(self.plan(old_base, m3),
                          {"unit": [], "integration": {2: ["dec_expand_test.py::test_bare_and_qualified"]}})
 
-    def test_databricks_cluster_exclude_regex_and_base_defense_in_depth(self):
+    def test_databricks_cluster_exclude_regex_and_merge_rules(self):
         db_mod = runpy.run_path(str(source.HERE / "select-impact.py"))
         db_select, cluster_impact = db_mod["select"], db_mod["cluster_impact"]
         # Controller cluster.exclude_regex excludes offline helper tests & unrelated .github/workflows/*
@@ -1194,24 +1615,45 @@ def test_impact_zero():
         self.assertTrue(cluster_impact([b".github/workflows/databricks-ci/workload.py"]))
         self.assertTrue(cluster_impact([b".github/workflows/databricks-ci.yml"]))
 
+        repo = source.HERE.parents[2]
         for path in ("jenkins/databricks/tests/readiness_selection_test.py",
                      ".github/workflows/databricks-ci/test_source.py",
                      ".github/workflows/databricks-ci/select-impact.py",
                      ".github/workflows/databricks-ci/paths.json",
+                     ".github/workflows/databricks-cleanup.yml",
                      ".github/workflows/gpu-ci/impact-rules.json",
                      ".github/workflows/gpu-ci/select_impact.py",
-                     ".github/workflows/gpu-premerge.yml",
                      ".github/workflows/auto-merge.yml"):
             with self.subTest(excluded_path=path):
-                head = self.commit_from(self.base, {path: "# test edit\n"})
+                content = (repo / path).read_text() + "\n" if path.endswith(".json") else "# test edit\n"
+                head = self.commit_from(self.base, {path: content})
                 merge = self.make_merge(self.base, head)
                 plan = db_select(self.root, self.base, head, merge, "Update workflow or helper tests")
                 self.assertFalse(plan["run"])
-                if path.startswith(".github/workflows/"):
-                    self.assertEqual(self.plan(self.base, merge), {"unit": [], "integration": {}})
+                self.assertEqual(self.plan(self.base, merge), {"unit": [], "integration": {}})
 
-        # Scripts that directly control standalone test execution override .github/workflows/* ignore_paths.
+        # Corrupting either JSON rule file in the PR merge fails closed on Databricks (and on standalone when active).
+        for bad_cfg, extra_files in (
+            (select_impact.RULES_PATH, {}),
+            (select_impact.DB_RULES_PATH, {}),
+            (select_impact.DB_RULES_PATH, {"jenkins/databricks/test.sh": "# edit\n"}),
+        ):
+            with self.subTest(corrupt_config=bad_cfg, extra=sorted(extra_files)):
+                head = self.commit_from(self.base, {bad_cfg: "{not json", **extra_files})
+                merge = self.make_merge(self.base, head)
+                plan = db_select(self.root, self.base, head, merge, "Corrupt config")
+                self.assertEqual((plan["run"], plan["reason"]), (True, "impact-fallback"))
+                expected_standalone = {"unit": [], "integration": {}} if bad_cfg == select_impact.DB_RULES_PATH and not extra_files else self.full
+                self.assertEqual(self.plan(self.base, merge), expected_standalone)
+
+        # Live runtime workflow/controller/execution files override .github/workflows/* ignore_paths & exclude_regex.
         exec_cases = (
+            (".github/workflows/gpu-premerge.yml", {"unit": None, "integration": None}, True),
+            (".github/workflows/gpu-ci/copied.py", {"unit": None, "integration": None}, True),
+            (".github/workflows/gpu-ci/job_receipts.py", {"unit": None, "integration": None}, True),
+            (".github/workflows/databricks-ci/source.py", {"unit": None, "integration": None}, True),
+            (".github/workflows/gpu-ci/standalone.py", {"unit": None, "integration": None}, True),
+            (".github/workflows/gpu-ci/groups.py", {"unit": None, "integration": None}, False),
             (".github/workflows/gpu-ci/check-reports.py", {"unit": None, "integration": {}}, False),
             (".github/workflows/gpu-ci/it.sh", {"unit": [], "integration": None}, False),
             (".github/workflows/gpu-ci/it.py", {"unit": [], "integration": None}, False),
@@ -1224,6 +1666,11 @@ def test_impact_zero():
             (".github/workflows/gpu-ci-lane.yml", {"unit": None, "integration": None}, False),
             (".github/workflows/databricks-ci/workload.py", {"unit": [], "integration": {}}, True),
             (".github/workflows/databricks-ci/capture_console.py", {"unit": [], "integration": {}}, True),
+            (".github/workflows/databricks-ci/console_filter.py", {"unit": [], "integration": {}}, True),
+            (".github/workflows/databricks-ci/prior-cleanup.py", {"unit": [], "integration": {}}, True),
+            (".github/workflows/databricks-ci/profiles.py", {"unit": [], "integration": {}}, True),
+            (".github/workflows/databricks-ci/runtimes.py", {"unit": [], "integration": {}}, True),
+            (".github/workflows/databricks-ci/submodules.sh", {"unit": [], "integration": {}}, True),
             (".github/workflows/databricks-ci/attempts.py", {"unit": [], "integration": {}}, True),
             (".github/workflows/databricks-ci.yml", {"unit": [], "integration": {}}, True),
         )
@@ -1234,21 +1681,82 @@ def test_impact_zero():
                 self.assertEqual(self.plan(self.base, merge), expected_standalone)
                 self.assertEqual(db_select(self.root, self.base, head, merge, "Update exec script")["run"], expected_db)
 
-        # Base+control defense-in-depth: if base paths.json lacks exclude_regex, PR head cannot self-exclude.
-        repo = source.HERE.parents[2]
+        # If a PR's exclude_regex excludes a DB-only databricks_only path, standalone fails closed instead of skipping.
+        paths_excl_db = json.loads((repo / select_impact.DB_RULES_PATH).read_text())
+        paths_excl_db["cluster"]["exclude_regex"].append("^delta-lake/delta-spark400db173/")
+        head_excl_db = self.commit_from(self.base, {
+            select_impact.DB_RULES_PATH: json.dumps(paths_excl_db),
+            "delta-lake/delta-spark400db173/src/main/scala/Dummy.scala": "object Dummy\n",
+        })
+        merge_excl_db = self.make_merge(self.base, head_excl_db)
+        self.assertFalse(db_select(self.root, self.base, head_excl_db, merge_excl_db, "Exclude DB module")["run"])
+        self.assertEqual(self.plan(self.base, merge_excl_db), self.full)
+
+        # Every non-doc, non-test GPU/Databricks workflow file must be explicitly classified as live runtime or selector/offline.
+        gpu_rules = json.loads((repo / select_impact.RULES_PATH).read_text())
+        db_rules = json.loads((repo / select_impact.DB_RULES_PATH).read_text())
+        live_files = set(gpu_rules["file_owners"]) | set(db_rules["cluster"]["execution_files"])
+        selector_or_offline = {
+            ".github/workflows/databricks-cleanup.yml",
+            ".github/workflows/databricks-ci/cleanup-orphans.py",
+            ".github/workflows/databricks-ci/paths.json",
+            ".github/workflows/databricks-ci/select-impact.py",
+            ".github/workflows/gpu-ci/impact-rules.json",
+            ".github/workflows/gpu-ci/impact_common.py",
+            ".github/workflows/gpu-ci/it_impact.py",
+            ".github/workflows/gpu-ci/select-groups.sh",
+            ".github/workflows/gpu-ci/select_impact.py",
+            ".github/workflows/gpu-ci/ut_impact.py",
+        }
+        workflow_roots = [
+            repo / ".github/workflows/gpu-premerge.yml",
+            repo / ".github/workflows/gpu-ci-lane.yml",
+            repo / ".github/workflows/gpu-ci-worker.yml",
+            repo / ".github/workflows/databricks-ci.yml",
+            repo / ".github/workflows/databricks-cleanup.yml",
+            repo / ".github/workflows/ci-images/select.py",
+            repo / ".github/workflows/ci-images/tag-baseline.py",
+            *(p for d in ("gpu-ci", "databricks-ci")
+              for p in (repo / ".github/workflows" / d).rglob("*")
+              if p.is_file() and "__pycache__" not in p.parts
+              and not p.name.endswith(".md") and not p.name.startswith("test_")),
+        ]
+        discovered = {p.relative_to(repo).as_posix() for p in workflow_roots}
+        self.assertEqual(discovered - (live_files | selector_or_offline), set())
+        self.assertEqual(live_files & selector_or_offline, set())
+        for img_helper in (".github/workflows/ci-images/select.py", ".github/workflows/ci-images/tag-baseline.py"):
+            head_img = self.commit_from(self.base, {img_helper: "# image selector edit\n"})
+            merge_img = self.make_merge(self.base, head_img)
+            self.assertEqual(self.plan(self.base, merge_img), self.full)
+
+        # PR merge rules control cluster.exclude_regex immediately on a non-ignored path,
+        # while protected exclusive/execution files still trigger Databricks.
         paths_no_excl = json.loads((repo / select_impact.DB_RULES_PATH).read_text())
         paths_no_excl["cluster"].pop("exclude_regex", None)
         no_excl_base = self.commit_from(self.base, {select_impact.DB_RULES_PATH: json.dumps(paths_no_excl)})
-        # Even if the PR head re-adds exclude_regex (or a broader regex), base lacks it -> still triggers DB.
-        head_self_excl = self.commit_from(no_excl_base, {
+        non_ignored_db = "jenkins/databricks/non_ignored_helper.py"
+        head_without_excl = self.commit_from(no_excl_base, {non_ignored_db: "# helper edit\n"})
+        merge_without_excl = self.make_merge(no_excl_base, head_without_excl)
+        self.assertTrue(db_select(self.root, no_excl_base, head_without_excl, merge_without_excl, "Without exclude_regex")["run"])
+        head_pr_excl = self.commit_from(no_excl_base, {
             select_impact.DB_RULES_PATH: json.dumps({
                 **paths_no_excl,
-                "cluster": {**paths_no_excl["cluster"], "exclude_regex": ["^jenkins/databricks/tests/", "^jenkins/databricks/"]},
+                "cluster": {**paths_no_excl["cluster"], "exclude_regex": [f"^{non_ignored_db}$"]},
             }),
-            "jenkins/databricks/tests/readiness_selection_test.py": "# test edit\n",
+            non_ignored_db: "# helper edit\n",
         })
-        merge_self_excl = self.make_merge(no_excl_base, head_self_excl)
-        self.assertTrue(db_select(self.root, no_excl_base, head_self_excl, merge_self_excl, "Self exclude attempt")["run"])
+        merge_pr_excl = self.make_merge(no_excl_base, head_pr_excl)
+        self.assertFalse(db_select(self.root, no_excl_base, head_pr_excl, merge_pr_excl, "Add exclude_regex")["run"])
+        # Protected exclusive_files still trigger Databricks even if exclude_regex matches their prefix.
+        head_protected = self.commit_from(no_excl_base, {
+            select_impact.DB_RULES_PATH: json.dumps({
+                **paths_no_excl,
+                "cluster": {**paths_no_excl["cluster"], "exclude_regex": ["^jenkins/databricks/"]},
+            }),
+            "jenkins/databricks/test.sh": "# protected edit\n",
+        })
+        merge_protected = self.make_merge(no_excl_base, head_protected)
+        self.assertTrue(db_select(self.root, no_excl_base, head_protected, merge_protected, "Protected edit")["run"])
 
     def test_ut_versioned_uniform_shim_autosparkut_and_rapids_test_settings(self):
         base = self.init_catalog_repo()
@@ -1528,7 +2036,7 @@ class SourceTest(unittest.TestCase):
                        head={"sha": HEAD, "ref": "topic", "repo": {"full_name": "contributor/fork"}},
                        base={"sha": BASE, "ref": "main", "repo": {"full_name": source.REPO}})
         self.parents = [{"sha": BASE}, {"sha": HEAD}]
-        self.target_ref = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}}
+        self.lineage = {"status": "diverged", "merge_base_commit": {"sha": "0" * 40}}
         self.db = [dict(kind="databricks", runtime=v, mode=f"CI_PART{i}", group=f"db-{v}-part{i}")
                    for v in ("17.3", "18.3") for i in (1, 2)]
         self.copy, self.latest = HEAD, 88
@@ -1553,9 +2061,10 @@ class SourceTest(unittest.TestCase):
         marker = f"Selected {MERGE} policy {source.title_policy(self.pr['title'])} target {self.pr['base']['ref']}"
         selector = dict(name="select", head_sha=HEAD, run_id=88, run_attempt=1, status="completed", conclusion="success",
                         steps=[dict(name=marker, status="completed", conclusion="success")])
+        if path.startswith("compare/") and path.endswith(f"...refs/heads/{self.pr['base']['ref']}?per_page=1"):
+            return deepcopy(self.lineage)
         views = {"actions/runs/88": self.run, "actions/runs/88/attempts/1/jobs?per_page=100":
                  {"total_count": 1, "jobs": [selector]}, f"git/ref/heads/{branch}": {"object": {"sha": self.copy}},
-                 f"git/ref/heads/{self.pr['base']['ref']}": self.target_ref,
                  f"actions/workflows/7/runs?branch={branch}&event=push&head_sha={HEAD}&per_page=1":
                      {"workflow_runs": [{"id": self.latest}]},
                  "pulls/12": self.pr,
@@ -1565,11 +2074,17 @@ class SourceTest(unittest.TestCase):
     def cell(self):
         source.verify_cell(Path("."))
 
+    def merge_git(self, *extra, catalog=None):
+        """Return mocked git subprocess responses for verify_cell: HEAD + parents + merge catalog ls-tree/show + extras."""
+        text = json.dumps({"minimum_release": self.minimum_release}).encode() if catalog is None else catalog
+        return [MERGE, f"{BASE} {HEAD}", b"100644 blob ...", text, *extra]
+
     def test_cluster_impact_is_independent_of_cpu_helper_tests(self):
         impact = runpy.run_path(str(source.HERE / "select-impact.py"))["cluster_impact"]
         cases = [
             ([], False),
-            ([".github/workflows/gpu-ci/job_receipts.py", "README.md"], False),
+            ([".github/workflows/gpu-ci/select_impact.py", "README.md"], False),
+            ([".github/workflows/gpu-ci/job_receipts.py", "README.md"], True),
             ([".github/actions/spark-archive-cache/archive.py"], False),
             ([".github/workflows/databricks-cleanup.yml"], False),
             (["jenkins/databricks/test.sh"], True),
@@ -1610,14 +2125,15 @@ class SourceTest(unittest.TestCase):
             ([scala, python, db], ut_target, it_target, True),
             ([".github/workflows/gpu-ci/check-reports.py", python, db], ut_full, it_target, True),
             ([scala, "integration_tests/pytest.ini"], ut_target, it_full, False),
-            ([".github/workflows/gpu-premerge.yml", ".github/workflows/databricks-ci/paths.json"], {}, {}, False),
+            ([".github/workflows/gpu-premerge.yml"], ut_full, it_full, True),
+            ([".github/workflows/gpu-ci/impact-rules.json", ".github/workflows/databricks-ci/paths.json"], {}, {}, False),
             ([db], {}, {}, True),
             (["pom.xml", scala, python], ut_full, it_full, False),
             (None, ut_full, it_full, True),  # Neither selector can read the diff.
         ]
 
-        def base_json(repo, ref, path):
-            self.assertEqual(ref, BASE)
+        def merge_json(repo, ref, path):
+            self.assertEqual(ref, MERGE)
             return json.loads((repo / path).read_text())
 
         for paths, ut, it, needs_db in combinations:
@@ -1634,7 +2150,8 @@ class SourceTest(unittest.TestCase):
                         return diff
                     if "cat-file" in cmd:
                         spec = cmd[-1]
-                        rel = spec.split(":", 1)[1]
+                        ref, rel = spec.split(":", 1)
+                        self.assertEqual(ref, MERGE)
                         target = root / rel
                         if not target.is_file():
                             raise subprocess.CalledProcessError(1, cmd)
@@ -1648,7 +2165,7 @@ class SourceTest(unittest.TestCase):
 
                 with (
                     patch.object(subprocess, "check_output", side_effect=[unavailable if paths is None else raw]),
-                    patch.object(select_impact, "base_json", side_effect=base_json),
+                    patch.object(select_impact, "merge_json", side_effect=merge_json),
                     patch.object(select_impact, "affected_suites", return_value=suite),
                     patch.object(select_impact, "affected_cases", return_value={1: case}),
                 ):
@@ -1661,34 +2178,47 @@ class SourceTest(unittest.TestCase):
                 self.assertEqual({r["group"]: r.get("targets") for r in standalone}, ut | it)
                 self.assertEqual(rows, self.db if needs_db else [])
 
-    def test_missing_invalid_or_disagreeing_base_rules_keep_full_standalone(self):
+    def test_missing_invalid_or_uncovered_merge_rules_keep_full_standalone(self):
         root = source.HERE.parents[2]
         kinds = ["unit", "integration"]
         full = gpu_matrix(root, kinds)
         db_path = "jenkins/databricks/test.sh"
         current_rules = json.loads((root / select_impact.RULES_PATH).read_text())
-        for base_rules in (FileNotFoundError("no impact policy"), {"file_owners": {}}, current_rules):
-            def base_json(repo, ref, path):
-                self.assertEqual(ref, BASE)  # Never use the candidate's policy to drop its own lanes.
+        for merge_rules in (FileNotFoundError("no impact policy"), {"file_owners": {}}, current_rules):
+            def merge_json(repo, ref, path):
+                self.assertEqual(ref, MERGE)
                 if path == select_impact.DB_RULES_PATH:
                     return {"cluster": {"exclusive_files": []}}
                 self.assertEqual(path, select_impact.RULES_PATH)
-                if isinstance(base_rules, Exception):
-                    raise base_rules
-                return base_rules
+                if isinstance(merge_rules, Exception):
+                    raise merge_rules
+                return merge_rules
 
             with (
-                self.subTest(base_rules=base_rules),
+                self.subTest(merge_rules=merge_rules),
                 patch.object(select_impact, "modified_files", return_value={db_path: "100755"}),
-                patch.object(select_impact, "base_json", side_effect=base_json),
+                patch.object(select_impact, "merge_json", side_effect=merge_json),
             ):
                 self.assertEqual(gpu_matrix(root, kinds, BASE, MERGE), full)
+        # Adding a new DB-exclusive file in merge paths.json takes effect immediately for standalone skipping.
+        custom_db_path = "jenkins/databricks/custom_db_helper.sh"
+        def merge_json_custom(repo, ref, path):
+            self.assertEqual(ref, MERGE)
+            if path == select_impact.DB_RULES_PATH:
+                return {"cluster": {"exclusive_files": [custom_db_path]}}
+            self.assertEqual(path, select_impact.RULES_PATH)
+            return current_rules
+        with (
+            patch.object(select_impact, "modified_files", return_value={custom_db_path: "100755"}),
+            patch.object(select_impact, "merge_json", side_effect=merge_json_custom),
+        ):
+            self.assertEqual(gpu_matrix(root, kinds, BASE, MERGE), {"include": []})
 
     def test_db_selection_preserves_reduced_policy_and_confirms_cell(self):
         self.pr["title"] = "[Databricks] [REDUCED-IT]"
         with (patch.dict(os.environ, EXPECTED_POLICY="0110"),
-              patch.object(source.subprocess, "check_output", side_effect=[
-                  MERGE, b'{"run":true,"reduced_it":true}', b'{"17.3":"4.0.0","18.3":"4.1.0"}'] * 2)):
+              patch.object(source.subprocess, "check_output", side_effect=self.merge_git(
+                  b'{"run":true,"reduced_it":true}', b'{"17.3":"4.0.0","18.3":"4.1.0"}') * 2)):
             self.cell()
             with patch.dict(os.environ, DB_RUNTIME="99.1"), self.assertRaisesRegex(ValueError, "not selected"):
                 self.cell()
@@ -1707,7 +2237,7 @@ class SourceTest(unittest.TestCase):
         source.api.assert_not_called()
 
     def test_allocation_rechecks_mutable_approval_after_selection(self):
-        with (patch.object(source.subprocess, "check_output", return_value=MERGE),
+        with (patch.object(source.subprocess, "check_output", side_effect=self.merge_git()),
               patch.object(source, "db_rows", return_value=self.db) as plan):
             self.cell()
             for copied, latest, attempt, status, conclusion, error in (
@@ -1735,10 +2265,31 @@ class SourceTest(unittest.TestCase):
         with patch.object(source, "db_rows") as plan:
             with patch.object(source.subprocess, "check_output", return_value=OTHER), self.assertRaisesRegex(ValueError, "checkout"):
                 self.cell()
+            for bad_parents in (f"{OTHER} {HEAD}", f"{HEAD} {BASE}", BASE, f"{BASE} {HEAD} {OTHER}"):
+                with (self.subTest(bad_parents=bad_parents),
+                      patch.object(source.subprocess, "check_output", side_effect=[MERGE, bad_parents]),
+                      self.assertRaisesRegex(ValueError, "parents do not match")):
+                    self.cell()
             self.latest = 89
             with self.assertRaisesRegex(ValueError, "latest copy run"):
                 self.cell()
             plan.assert_not_called()
+
+    def test_bootstrap_verifies_parents_without_running_candidate_selection(self):
+        candidate = Path(".")
+        with (patch.object(source.subprocess, "check_output", side_effect=[MERGE, f"{BASE} {HEAD}"]) as git,
+              patch.object(source, "eligible_target") as eligible,
+              patch.object(source, "db_rows") as rows):
+            source.verify_cell(candidate, bootstrap=True)
+        self.assertEqual([c.args[0] for c in git.call_args_list], [
+            ["git", "--no-replace-objects", "-C", str(candidate), "rev-parse", "HEAD"],
+            ["git", "--no-replace-objects", "-C", str(candidate), "show", "-s", "--format=%P", "HEAD"],
+        ])
+        eligible.assert_not_called()
+        rows.assert_not_called()
+        with (patch.object(source.subprocess, "check_output", side_effect=[MERGE, f"{OTHER} {HEAD}"]),
+              self.assertRaisesRegex(ValueError, "parents do not match")):
+            source.verify_cell(candidate, bootstrap=True)
 
     def test_native_failed_only_cell_uses_carried_selector_and_pinned_merge(self):
         self.run["run_attempt"] = 2
@@ -1752,7 +2303,7 @@ class SourceTest(unittest.TestCase):
                 return dict(id=88, run_attempt=2, run_started_at="2001-01-01T01:00:00Z")
             return self.api(route, **kw)
         with (patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"), patch.object(standalone, "api", side_effect=read) as calls,
-              patch.object(source.subprocess, "check_output", return_value=MERGE),
+              patch.object(source.subprocess, "check_output", side_effect=self.merge_git()),
               patch.object(source, "db_rows", return_value=self.db) as plan):
             self.cell()
         self.assertIn(path + "1/jobs?per_page=100", [c.args[0] for c in calls.call_args_list])
@@ -1810,15 +2361,39 @@ class SourceTest(unittest.TestCase):
         self.parents = [{"sha": OTHER}, {"sha": HEAD}]
         with (patch.dict(os.environ, EXPECTED_BASE="", EXPECTED_MERGE=""), patch.object(source.time, "sleep") as sleep,
               patch.object(source, "api", side_effect=self.api) as get,
-              self.assertRaisesRegex(ValueError, "3 readiness checks.*unexpected parents")):
+              self.assertRaisesRegex(ValueError, "6 readiness checks.*unexpected parents")):
             source.verify(self.run, "12")
-        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5])
-        self.assertLessEqual(get.call_count, 11)  # Three PR/commit/ref observations and two copy rechecks.
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5, 5, 5, 5])
+        self.assertLessEqual(get.call_count, 23)  # Six PR/commit/compare observations and five copy rechecks.
 
     def test_readiness_retry_does_not_follow_changed_identity(self):
         pending = dict(self.pr, mergeable=None, merge_commit_sha=None)
-        for changes in ({"base": dict(self.pr["base"], sha=OTHER)},
-                        {"base": dict(self.pr["base"], ref=self.first_release_branch)},
+        # Advancing base.sha or editing non-policy PR title text during readiness polling must succeed.
+        advanced_base = dict(self.pr, title="[WIP] Reworded PR title", base=dict(self.pr["base"], sha=OTHER))
+        snapshots = iter((pending, advanced_base))
+        self.parents = [{"sha": OTHER}, {"sha": HEAD}]
+        with (patch.dict(os.environ, EXPECTED_BASE="", EXPECTED_MERGE=""),
+              patch.object(source, "api", side_effect=lambda path, *, timeout:
+                           next(snapshots) if path == "pulls/12" else self.api(path))):
+            _, revisions = source.verify(self.run, "12")
+        self.assertEqual((revisions["base"], revisions["merge"]), (OTHER, MERGE))
+        self.parents = [{"sha": BASE}, {"sha": HEAD}]
+
+        # Transient 404 on git/commits/{merge} retries within the readiness budget.
+        commit_reads = 0
+        def transient_404(path, *, timeout):
+            nonlocal commit_reads
+            if path == f"git/commits/{MERGE}":
+                commit_reads += 1
+                if commit_reads == 1:
+                    raise ValueError(f"GitHub GET {path} failed (HTTP 404, attempt 1/3)")
+            return self.api(path)
+        with (patch.dict(os.environ, EXPECTED_MERGE=""),
+              patch.object(source, "api", side_effect=transient_404)):
+            _, revisions = source.verify(self.run, "12")
+        self.assertEqual((commit_reads, revisions["merge"]), (2, MERGE))
+
+        for changes in ({"base": dict(self.pr["base"], ref=self.first_release_branch)},
                         {"head": dict(self.pr["head"], ref="another")}, {"head": dict(self.pr["head"], sha=OTHER)},
                         {"head": dict(self.pr["head"], repo={"full_name": "another/fork"})}, {"title": "[skip ci]"}):
             snapshots = iter((pending, dict(self.pr, **changes)))
@@ -1848,24 +2423,27 @@ class SourceTest(unittest.TestCase):
     def test_base_advanced_after_plan_with_same_head(self):
         self.pr["base"]["sha"] = OTHER
         self.pr["merge_commit_sha"] = "e" * 40
-        self.target_ref["object"]["sha"] = OTHER
         def read(path, *, timeout=45):
             if path == f"git/commits/{MERGE}":
                 return {"sha": MERGE, "parents": [{"sha": BASE}, {"sha": HEAD}]}
             self.assertNotEqual(path, f"git/commits/{self.pr['merge_commit_sha']}")
             return self.api(path)
         with (patch.object(source, "api", side_effect=read), patch.object(source, "db_rows", return_value=self.db) as rows,
-              patch.object(source.subprocess, "check_output", return_value=MERGE)):
+              patch.object(source.subprocess, "check_output", side_effect=self.merge_git())):
             self.cell()
             self.assertEqual(rows.call_args.args[1]["merge"], MERGE)
         self.posts.assert_not_called()
 
     def test_stale_pr_base_accepts_only_verified_target_parent(self):
         self.parents[0]["sha"] = OTHER
-        for target, pinned_base, pinned_merge in (("main", "", ""), (self.first_release_branch, OTHER, MERGE)):
-            with (self.subTest(target=target), patch.dict(self.pr["base"], ref=target),
+        for target, status, pinned_base, pinned_merge in (
+            ("main", "identical", "", ""),
+            ("main", "ahead", "", ""),
+            (self.first_release_branch, "ahead", OTHER, MERGE),
+        ):
+            with (self.subTest(target=target, status=status), patch.dict(self.pr["base"], ref=target),
                   patch.dict(os.environ, EXPECTED_BASE=pinned_base, EXPECTED_MERGE=pinned_merge, EXPECTED_TARGET=target)):
-                self.target_ref = {"ref": f"refs/heads/{target}", "object": {"type": "commit", "sha": OTHER}}
+                self.lineage = {"status": status, "merge_base_commit": {"sha": OTHER}}
                 source.api.reset_mock()
                 # Model eight seconds spent on each completed GET, including the commit lookup.
                 with patch.object(source.time, "monotonic", side_effect=lambda: 8 * source.api.call_count):
@@ -1873,24 +2451,24 @@ class SourceTest(unittest.TestCase):
                 self.assertEqual((revisions["base"], revisions["head"], revisions["merge"]), (OTHER, HEAD, MERGE))
                 calls = source.api.call_args_list
                 self.assertEqual([c.args[0] for c in calls],
-                                 ["pulls/12", f"git/commits/{MERGE}", f"git/ref/heads/{target}"])
+                                 ["pulls/12", f"git/commits/{MERGE}", f"compare/{OTHER}...refs/heads/{target}?per_page=1"])
                 self.assertEqual([c.kwargs["timeout"] for c in calls], [45, 37, 29])
                 source.time.sleep.assert_not_called()
         self.posts.assert_not_called()
 
     def test_unproven_parent_or_changed_pin_cannot_replace_pr_base(self):
         cases = (
-            ("wrong ref", OTHER, HEAD, "refs/heads/topic", "commit", OTHER, ""),
-            ("tag object", OTHER, HEAD, "refs/heads/main", "tag", OTHER, ""),
-            ("target moved", OTHER, HEAD, "refs/heads/main", "commit", BASE, ""),
-            ("wrong head", OTHER, BASE, "refs/heads/main", "commit", OTHER, ""),
-            ("malformed sha", "short", HEAD, "refs/heads/main", "commit", "short", ""),
-            ("old pin", OTHER, HEAD, "refs/heads/main", "commit", OTHER, BASE),
+            ("diverged", OTHER, HEAD, {"status": "diverged", "merge_base_commit": {"sha": OTHER}}, ""),
+            ("behind", OTHER, HEAD, {"status": "behind", "merge_base_commit": {"sha": BASE}}, ""),
+            ("wrong merge base", OTHER, HEAD, {"status": "ahead", "merge_base_commit": {"sha": BASE}}, ""),
+            ("wrong head", OTHER, BASE, {"status": "identical", "merge_base_commit": {"sha": OTHER}}, ""),
+            ("malformed sha", "short", HEAD, {"status": "identical", "merge_base_commit": {"sha": "short"}}, ""),
+            ("old pin", OTHER, HEAD, {"status": "identical", "merge_base_commit": {"sha": OTHER}}, BASE),
         )
-        for label, first, second, ref, kind, sha, pinned in cases:
+        for label, first, second, lineage, pinned in cases:
             with self.subTest(label=label), patch.dict(os.environ, EXPECTED_BASE=pinned):
                 self.parents = [{"sha": first}, {"sha": second}]
-                self.target_ref = {"ref": ref, "object": {"type": kind, "sha": sha}}
+                self.lineage = lineage
                 source.api.reset_mock()
                 with self.assertRaises(ValueError):
                     source.verify(self.run, "12")
@@ -1904,12 +2482,12 @@ class SourceTest(unittest.TestCase):
         standalone.api.assert_not_called()
         with (patch.dict(self.pr["base"], ref=self.first_release_branch),
               patch.dict(os.environ, EXPECTED_TARGET=self.first_release_branch),
-              patch.object(source.subprocess, "check_output", side_effect=[
-                  MERGE, b"100644 blob ...", b'{"minimum_release":"91.01"}']) as git,
+              patch.object(source.subprocess, "check_output",
+                           side_effect=self.merge_git(catalog=b'{"minimum_release":"91.01"}')) as git,
               patch.object(source, "db_rows") as rows,
-              self.assertRaisesRegex(ValueError, "ineligible under the selected base policy")):
+              self.assertRaisesRegex(ValueError, "ineligible under the selected merge policy")):
             self.cell()
-        self.assertEqual(git.call_args.args[0], ["git", "--no-replace-objects", "show", f"{BASE}:.github/gpu-ci-suites.json"])
+        self.assertEqual(git.call_args.args[0], ["git", "--no-replace-objects", "show", f"{MERGE}:.github/gpu-ci-suites.json"])
         rows.assert_not_called()
 
     def test_verify_cell_and_validate_targets_for_targeted_delta_and_build_only(self):
@@ -1923,7 +2501,7 @@ class SourceTest(unittest.TestCase):
             plan = json.dumps({"run": True, "reduced_it": False, "modes": [mode], "targets": targets}).encode()
             with (self.subTest(mode=mode),
                   patch.dict(os.environ, DB_MODE=mode, DB_TARGETS_JSON=env_targets),
-                  patch.object(source.subprocess, "check_output", side_effect=[MERGE, plan, versions])):
+                  patch.object(source.subprocess, "check_output", side_effect=self.merge_git(plan, versions))):
                 self.cell()
 
         # Mismatched or missing DB_TARGETS_JSON fails verify_cell.
@@ -1931,7 +2509,7 @@ class SourceTest(unittest.TestCase):
         for bad_env in ("", '["other_test.py::test_x"]'):
             with (self.subTest(bad_env=bad_env),
                   patch.dict(os.environ, DB_MODE="TARGETED", DB_TARGETS_JSON=bad_env),
-                  patch.object(source.subprocess, "check_output", side_effect=[MERGE, plan, versions]),
+                  patch.object(source.subprocess, "check_output", side_effect=self.merge_git(plan, versions)),
                   self.assertRaisesRegex(ValueError, "not selected")):
                 self.cell()
 
@@ -1965,7 +2543,7 @@ class SourceTest(unittest.TestCase):
             source.eligible_branch("main", "0000")
 
     def test_third_runtime_cannot_allocate_above_four_cell_budget(self):
-        with (patch.object(source.subprocess, "check_output", side_effect=[
-                MERGE, b'{"run":true,"reduced_it":false}', b'{"1.0":{}, "2.0":{}, "3.0":{}}']),
+        with (patch.object(source.subprocess, "check_output", side_effect=self.merge_git(
+                b'{"run":true,"reduced_it":false}', b'{"1.0":{}, "2.0":{}, "3.0":{}}')),
               self.assertRaisesRegex(ValueError, "6 Databricks cells; this workflow allows at most 4")):
             self.cell()
