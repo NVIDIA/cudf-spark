@@ -55,34 +55,67 @@ class GpuWindowGroupLimitSuite extends SparkQueryCompareTestSuite {
     assert(tagged(global).convertIfNeeded().children.head.isInstanceOf[GpuSortExec])
   }
 
-  for (fn <- Seq("row_number", "rank", "dense_rank"); enabled <- Seq(true, false)) {
+  private def checkParity(sql: String, enabled: Boolean): GpuWindowGroupLimitExec = {
+    val conf = new SparkConf().set("spark.sql.adaptive.enabled", "false")
+      .set("spark.sql.shuffle.partitions", "2")
+      .set(RapidsConf.METRICS_LEVEL.key, "DEBUG")
+      .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "4k")
+      .set(RapidsConf.ENABLE_WINDOW_GROUP_LIMIT_OPT.key, enabled.toString)
+    val cpu = withCpuSparkSession(_.sql(sql).collect().sortBy(_.getLong(0)), conf)
+    withGpuSparkSession({ spark =>
+      val df = spark.sql(sql)
+      assertResult(cpu.toSeq)(df.collect().sortBy(_.getLong(0)).toSeq)
+      val plan = df.queryExecution.executedPlan
+      val limits = plan.collect { case l: GpuWindowGroupLimitExec => l }
+      val partial = limits.find(_.mode == Partial).getOrElse(fail(plan.toString))
+      assert(partial.outputOrdering.isEmpty == enabled)
+      assert((partial.requiredChildOrdering == Seq(Nil)) == enabled)
+      assert(partial.child.find(_.isInstanceOf[GpuSortExec]).isEmpty == enabled)
+      assert(limits.exists(_.mode == Final) != enabled)
+      partial
+    }, conf)
+  }
+
+  private val functions = Seq("row_number", "rank", "dense_rank")
+  for (fn <- functions; enabled <- Seq(true, false)) {
     test(s"GPU $fn matches CPU across batches, groupLimit optimization enabled=$enabled") {
       val key = if (fn == "row_number") "id" else "id DIV 8"
       val sql = s"""SELECT * FROM (SELECT id, $fn() OVER
         | (PARTITION BY id % 4 ORDER BY $key DESC NULLS LAST) AS r
         | FROM range(0, 8192, 1, 2)) WHERE r <= 2""".stripMargin
-      val conf = new SparkConf().set("spark.sql.adaptive.enabled", "false")
-        .set("spark.sql.shuffle.partitions", "2")
-        .set(RapidsConf.METRICS_LEVEL.key, "DEBUG")
-        .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "4k")
-        .set(RapidsConf.ENABLE_WINDOW_GROUP_LIMIT_OPT.key, enabled.toString)
-      val cpu = withCpuSparkSession(_.sql(sql).collect().sortBy(_.getLong(0)), conf)
-      withGpuSparkSession({ spark =>
-        val df = spark.sql(sql)
-        assertResult(cpu.toSeq)(df.collect().sortBy(_.getLong(0)).toSeq)
-        val plan = df.queryExecution.executedPlan
-        val limits = plan.collect { case l: GpuWindowGroupLimitExec => l }
-        val partial = limits.find(_.mode == Partial).getOrElse(fail(plan.toString))
-        assert(partial.outputOrdering.isEmpty == enabled)
-        assert((partial.requiredChildOrdering == Seq(Nil)) == enabled)
-        assert(partial.child.find(_.isInstanceOf[GpuSortExec]).isEmpty == enabled)
-        assert(limits.exists(_.mode == Final) != enabled)
-        if (enabled) {
-          // Two partitions, four groups each, two rows per rank with the tied key.
-          val rowsPerGroup = if (fn == "dense_rank") 4 else 2
-          assertResult(8 * rowsPerGroup)(partial.metrics(GpuMetric.NUM_OUTPUT_ROWS).value)
-        }
-      }, conf)
+      val partial = checkParity(sql, enabled)
+      if (enabled) {
+        // Two partitions, four groups each, two rows per rank with the tied key.
+        val rowsPerGroup = if (fn == "dense_rank") 4 else 2
+        assertResult(8 * rowsPerGroup)(partial.metrics(GpuMetric.NUM_OUTPUT_ROWS).value)
+      }
+    }
+  }
+
+  for (fn <- functions; t <- Seq("FLOAT", "DOUBLE")) {
+    test(s"GPU $fn matches CPU for mixed $t ordering across merges and budget flushes") {
+      // Each pair of 512-row range batches shares 32 groups. The late NULL wins;
+      // (NaN, -0.0) and (NaN, +0.0) from different batches tie at K = 2.
+      val tieBreaker = if (fn == "row_number") ", id DESC" else ""
+      val sql = s"""WITH positions AS (
+        | SELECT id, (id DIV 1024) * 32 + id % 32 AS p, (id DIV 32) % 32 AS pos
+        | FROM range(0, 8192, 1, 2)
+        |), order_keys AS (
+        | SELECT id, p, CASE WHEN pos = 17 THEN NULL WHEN pos % 16 < 3
+        |   THEN CAST('NaN' AS $t) ELSE CAST(1 AS $t) END AS a,
+        | CASE pos WHEN 0 THEN CAST('-0.0' AS $t) WHEN 1 THEN NULL
+        |   ELSE CAST(pos % 16 AS $t) END AS b FROM positions
+        |)
+        |SELECT * FROM (SELECT id, $fn() OVER (PARTITION BY p
+        | ORDER BY a DESC NULLS FIRST, b ASC NULLS LAST$tieBreaker) AS r FROM order_keys)
+        |WHERE r <= 2""".stripMargin
+      val partial = checkParity(sql, enabled = true)
+      assert(partial.partialSorter.isDefined)
+      val batches = partial.metrics(GpuMetric.NUM_OUTPUT_BATCHES).value
+      // Flush before the two partitions end, but not after every input batch.
+      assert(batches > 2 && batches < partial.child.metrics(GpuMetric.NUM_OUTPUT_BATCHES).value)
+      // Independent per-batch filtering would emit four candidates for each of 256 groups.
+      assert(partial.metrics(GpuMetric.NUM_OUTPUT_ROWS).value < 256 * 4)
     }
   }
 }
