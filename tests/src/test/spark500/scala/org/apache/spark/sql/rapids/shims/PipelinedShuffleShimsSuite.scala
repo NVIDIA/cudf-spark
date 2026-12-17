@@ -30,7 +30,6 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.{HashPartitioner, MapOutputTrackerMaster, PipelinedShuffleDependency, SparkEnv, TaskContext}
-import org.apache.spark.rapids.shims.ShuffledBatchRDDUtil
 import org.apache.spark.rdd.RDDCheckpointData
 import org.apache.spark.scheduler.MapStatus
 import org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager
@@ -41,6 +40,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RangePart
 import org.apache.spark.sql.execution.{CoalescedMapperPartitionSpec, CoalescedPartitionSpec, LocalTableScanExec, PartialMapperPartitionSpec, PartialReducerPartitionSpec, ShufflePartitionSpec}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.metric.{SQLMetrics, SQLShuffleReadMetricsReporter}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{ExecutionPlanCaptureCallback, GpuRoundRobinShuffleRetry, GpuShuffleDependency, GpuTaskMetrics}
 import org.apache.spark.sql.rapids.execution.{ShuffledBatchRDD, ShuffledBatchRDDPartition, TrampolineUtil}
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
@@ -91,22 +91,24 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
 
   test("local AQE stays GPU eligible; already flagged non-local exchanges have exact reasons") {
     val attr = AttributeReference("a", IntegerType, nullable = false)()
-    def check(spark: SparkSession, exchange: ShuffleExchangeExec, reasons: Set[String]): Unit = {
-      val meta = GpuOverrides.wrapPlan(exchange, new RapidsConf(spark.sessionState.conf), None)
+    def check(exchange: ShuffleExchangeExec, reasons: Set[String]): Unit = {
+      val meta = GpuOverrides.wrapPlan(exchange, new RapidsConf(SQLConf.get), None)
       meta.tagForGpu()
       assert(exchange.getTagValue(RapidsMeta.gpuSupportedTag).getOrElse(Set.empty) == reasons)
       assert(meta.canThisBeReplaced == reasons.isEmpty)
     }
     def hash = ShuffleExchangeExec(HashPartitioning(Seq(attr), 2),
       LocalTableScanExec(Seq(attr), Nil, None), pipelined = true)
-    withSpark(channel)(check(_, hash, Set.empty))
-    withSpark(streaming) { spark =>
-      check(spark, hash.copy(pipelined = false), Set.empty)
-      check(spark, hash, Set("pipelined shuffle SQL exchange is not yet enabled on GPU"))
-      check(spark, hash.copy(outputPartitioning = RangePartitioning(
-        Seq(SortOrder(attr, Ascending)), 2)),
+    val unsupported = Set("pipelined shuffle SQL exchange is not yet enabled on GPU")
+    withSpark(channel)(_ => check(hash, Set.empty))
+    withSpark(streaming) { _ =>
+      check(hash.copy(pipelined = false), Set.empty)
+      check(hash, unsupported)
+      check(hash.copy(outputPartitioning = RangePartitioning(Seq(SortOrder(attr, Ascending)), 2)),
         Set("pipelined range shuffle is not supported on GPU"))
     }
+    assert(SparkEnv.get == null)
+    check(hash, unsupported)
   }
 
   test("streaming reads use the spec's reducer, not the task index or blocking tracker") {
@@ -140,20 +142,23 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
         assert(shuffled.preferredLocations(shuffled.partitions(0)).isEmpty)
       } finally tracker.unregisterShuffle(dep.shuffleId)
 
-      val invalid = Array[ShufflePartitionSpec](CoalescedPartitionSpec(0, 2),
-        CoalescedPartitionSpec(2, 3), PartialReducerPartitionSpec(1, 0, 1, 0L),
-        PartialMapperPartitionSpec(0, 0, 1), CoalescedMapperPartitionSpec(0, 1, 1))
-      invalid.foreach { spec =>
-        val error = intercept[IllegalArgumentException] {
-          ShuffledBatchRDDUtil.getReaderAndPartSize(ShuffledBatchRDDPartition(0, spec),
-            new MockTaskContext(1L, 0), dep, null)
-        }
-        assert(error.getMessage.contains(s"requires one reducer and all maps, got $spec"))
+      def reject(spec: ShufflePartitionSpec, reason: String): Unit = {
+        val split = ShuffledBatchRDDPartition(0, spec)
+        val error = intercept[IllegalArgumentException](shuffled.compute(split,
+          new MockTaskContext(1L, 0)))
+        assert(error.getMessage.contains(reason))
       }
+      Seq(CoalescedPartitionSpec(0, 2), CoalescedPartitionSpec(2, 3),
+        PartialReducerPartitionSpec(1, 0, 1, 0L), PartialMapperPartitionSpec(0, 0, 1),
+        CoalescedMapperPartitionSpec(0, 1, 1)).foreach(spec =>
+        reject(spec, s"requires one reducer and all maps, got $spec"))
       val rows = shuffled.mapPartitionsWithIndex { (idx, it) =>
         it.map(batch => withResource(batch)(b => (idx, b.numRows())))
       }.collect().sorted
       assert(rows.toSeq == Seq((0, 2), (0, 12), (1, 1), (1, 11)))
+      spark.conf.set(RapidsConf.SHUFFLE_KUDO_READ_MODE.key, "CPU")
+      spark.conf.set(RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.key, "true")
+      reject(CoalescedPartitionSpec(0, 1), RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.key)
     }
   }
 
@@ -204,6 +209,7 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
         val second = new CountDownLatch(1)
         val input = Iterator.tabulate(3) { i =>
           if (i == 0) gate.await()
+          assert(TaskContext.get() eq tc)
           if (i == 1) second.await()
           if (i == 2) pending else new HostBatch(i + 1)
         }
