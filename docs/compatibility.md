@@ -499,11 +499,11 @@ limitations. When
 values occurring before the transition between the Julian and Gregorian calendars, i.e.: date <= 1582-10-04.
 
 Starting with Spark 3.5.10 in the Spark 3.5 line, the CPU vectorized reader rejects a bit-packed
-run that declares more groups than the page contains values. Fastparquet 2024.5.0 can produce
-such a run for nullable columns when the row count is divisible by eight. The GPU reader currently
-accepts these files. With `spark.sql.files.ignoreCorruptFiles=false`, the CPU read fails while the
-GPU read returns the file's rows. With `ignoreCorruptFiles=true`, the CPU skips the file while the
-GPU includes its rows. Set
+run that declares more groups than are needed to encode the page's values. Fastparquet 2024.5.0
+can produce such a run for nullable columns when the row count is divisible by eight. The GPU
+reader currently accepts these files. With `spark.sql.files.ignoreCorruptFiles=false`, the CPU
+read fails while the GPU read returns the file's rows. With `ignoreCorruptFiles=true`, the CPU
+skips the file while the GPU includes its rows. Set
 [`spark.cudf.sql.format.parquet.read.enabled`](additional-functionality/advanced_configs.md#sql.format.parquet.read.enabled)
 to `false` to preserve Spark's behavior for affected files. [Issue #17333](https://github.com/NVIDIA/cudf-spark/issues/17333)
 tracks GPU reader validation for malformed Parquet pages.

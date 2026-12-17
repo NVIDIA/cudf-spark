@@ -107,6 +107,7 @@ rebase_write_corrected_conf = {
 }
 
 legacy_fastparquet_valid_row_count = 2047
+malformed_legacy_fastparquet_row_count = 2048
 
 pandas_min_date = date(year=1677, month=9, day=22)   # Pandas.Timestamp.min, rounded up.
 pandas_max_date = date(year=2262, month=4, day=11)   # Pandas.Timestamp.max, rounded down.
@@ -445,19 +446,22 @@ def test_cpu_reading_malformed_file_written_with_legacy_fastparquet(
 @pytest.mark.skipif(
     not (is_spark_35x() and spark_version_tuple() >= (3, 5, 10)),
     reason="Spark 3.5.10 introduced strict bit-packed group validation")
-@pytest.mark.xfail(
-    strict=True,
-    reason="https://github.com/NVIDIA/cudf-spark/issues/17333")
 @pytest.mark.parametrize("ignore_corrupt_files", [False, True], ids=["raised", "ignored"])
 def test_gpu_reading_malformed_file_matches_cpu(
         std_input_path, ignore_corrupt_files):
-    """Track the known GPU mismatch after independently verifying CPU behavior."""
+    """Accept only the known mismatch where GPU returns every malformed-file row."""
     read, conf = malformed_legacy_fastparquet_read(std_input_path, ignore_corrupt_files)
-    if ignore_corrupt_files:
-        assert with_gpu_session(read, conf=conf) == []
-    else:
-        with pytest.raises(Exception, match="ParquetDecodingException"):
-            with_gpu_session(read, conf=conf)
+    try:
+        gpu_rows = with_gpu_session(read, conf=conf)
+    except Exception as error:
+        if not ignore_corrupt_files and "ParquetDecodingException" in str(error):
+            return
+        raise
+
+    if ignore_corrupt_files and gpu_rows == []:
+        return
+    assert len(gpu_rows) == malformed_legacy_fastparquet_row_count
+    pytest.xfail("GPU returns the malformed file's rows; see issue #17333")
 
 
 @pytest.mark.skipif(condition=fastparquet_unavailable(),
