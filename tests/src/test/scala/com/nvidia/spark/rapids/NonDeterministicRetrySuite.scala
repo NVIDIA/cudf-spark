@@ -365,7 +365,7 @@ class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
         val cb = buildBatch()
         if (forceSplit) {
           RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
-            RmmSpark.OomInjectionType.GPU.ordinal, 0)
+            RmmSpark.OomInjectionType.GPU.ordinal, 2)
         }
         withResource(GpuFilter.filterAndClose(
             cb, cond, NoopMetric, NoopMetric, NoopMetric).toVector) { batches =>
