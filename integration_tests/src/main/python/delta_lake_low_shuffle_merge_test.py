@@ -1366,17 +1366,18 @@ def test_delta_low_shuffle_merge_changed_row_branch_filters_by_bitmap(
         expected_write_metrics=_merge_write_metrics(rows_copied=expected_unmodified),
         expected_command_metrics={"numTargetRowsInRetentionScan": expected_changed})
 
-    read_fn = read_delta_path_with_cdf if use_cdf else read_delta_path
-
-    def read_sorted(spark, path):
+    def read_sorted(spark, path, read_fn):
         df = read_fn(spark, path)
         return df.sort(df.columns).collect()
 
-    cpu_rows, gpu_rows = [
-        with_cpu_session(lambda spark, run=run: read_sorted(spark, data_path + "/" + run),
-                         conf=conf)
-        for run in ["CPU", "GPU"]]
-    assert_equal(cpu_rows, gpu_rows)
+    readers = [read_delta_path, read_delta_path_with_cdf] if use_cdf else [read_delta_path]
+    for read_fn in readers:
+        cpu_rows, gpu_rows = [
+            with_cpu_session(
+                lambda spark, run=run, fn=read_fn: read_sorted(spark, data_path + "/" + run, fn),
+                conf=conf)
+            for run in ["CPU", "GPU"]]
+        assert_equal(cpu_rows, gpu_rows)
 
 
 @allow_non_gpu(*delta_meta_allow)
