@@ -27,7 +27,7 @@ import java.util.concurrent.TimeUnit
 import scala.annotation.nowarn
 import scala.collection.mutable
 
-import com.databricks.sql.io.RowIndexFilterType
+import com.databricks.sql.io.{RowIndexFilterProvider, RowIndexFilterType}
 import com.databricks.sql.transaction.tahoe._
 import com.databricks.sql.transaction.tahoe.actions.{AddCDCFile, AddFile,
   DeletionVectorDescriptor, FileAction}
@@ -35,7 +35,7 @@ import com.databricks.sql.transaction.tahoe.commands.{DeletionVectorUtils, Delta
 import com.databricks.sql.transaction.tahoe.commands.cdc.CDCReader._
 import com.databricks.sql.transaction.tahoe.commands.merge.MergeIntoMaterializeSource
 import com.databricks.sql.transaction.tahoe.deletionvectors.{RoaringBitmapArray,
-  RoaringBitmapArrayFormat}
+  RoaringBitmapArrayFormat, StoredBitmap}
 import com.databricks.sql.transaction.tahoe.files.{TahoeBatchFileIndex, TahoeFileIndex}
 import com.databricks.sql.transaction.tahoe.rapids.MergeExecutor.{
   totalBytesAndDistinctPartitionValues,
@@ -52,7 +52,8 @@ import com.databricks.sql.transaction.tahoe.rapids.MergeExecutor.{
   TARGET_ROW_PRESENT_FIELD}
 import com.databricks.sql.transaction.tahoe.schema.ImplicitMetadataOperation
 import com.databricks.sql.transaction.tahoe.sources.DeltaSQLConf
-import com.databricks.sql.transaction.tahoe.util.{AnalysisHelper, DeltaFileOperations}
+import com.databricks.sql.transaction.tahoe.util.{AnalysisHelper, BitmapFilter,
+  DeltaFileOperations}
 import com.nvidia.spark.rapids.{BaseExprMeta, GpuOverrides, RapidsConf, SparkPlanMeta}
 import com.nvidia.spark.rapids.RapidsConf.DELTA_LOW_SHUFFLE_MERGE_DEL_VECTOR_BROADCAST_THRESHOLD
 import com.nvidia.spark.rapids.delta._
@@ -81,12 +82,14 @@ import org.apache.spark.sql.catalyst.plans.logical.{DeltaMergeAction, DeltaMerge
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.nvidia.DFUDFShims
+import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.types.{BooleanType, LongType, StringType, StructField, StructType}
 
 /**
@@ -163,6 +166,8 @@ case class GpuLowShuffleMergeCommand(
     "numSourceRows" -> createMetric(sc, "number of source rows"),
     "numSourceRowsInSecondScan" ->
       createMetric(sc, "number of source rows (during repeated scan)"),
+    "numTargetRowsInRetentionScan" ->
+      createMetric(sc, "number of target rows retained in changed-row scan"),
     "numTargetRowsCopied" -> createMetric(sc, "number of target rows rewritten unmodified"),
     "numTargetRowsInserted" -> createMetric(sc, "number of inserted rows"),
     "numTargetRowsUpdated" -> createMetric(sc, "number of updated rows"),
@@ -335,7 +340,7 @@ case class GpuLowShuffleMergeCommand(
     val deltaActions = mergeExecutor.execute()
     // Metrics should be recorded before commit (where they are written to delta logs).
     metrics("executionTimeMs").set((System.nanoTime() - startTime) / 1000 / 1000)
-    deltaTxn.registerSQLMetrics(spark, metrics)
+    deltaTxn.registerSQLMetrics(spark, metrics - "numTargetRowsInRetentionScan")
 
     // This is a best-effort sanity check.
     if (metrics("numSourceRowsInSecondScan").value >= 0 &&
@@ -419,7 +424,7 @@ case class GpuLowShuffleMergeCommand(
  */
 case class MergeExecutorContext(cmd: GpuLowShuffleMergeCommand,
     spark: SparkSession,
-    deltaTxn: OptimisticTransaction,
+    deltaTxn: GpuOptimisticTransactionBase,
     rapidsConf: RapidsConf)
 
 trait MergeExecutor extends AnalysisHelper with PredicateHelper with Logging with AutoCloseable {
@@ -626,17 +631,60 @@ class InsertOnlyMergeExecutor(override val context: MergeExecutorContext) extend
  * 3. Read the touched files again, filtering unmodified rows with collected row identifiers
  * collected in first step, and saving them without shuffle.
  */
-class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extends MergeExecutor {
+class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
+    extends MergeExecutor with AdaptiveSparkPlanHelper {
 
-  private def buildRewriteTargetDFWithFiles(files: Seq[AddFile]): DataFrame = {
-    val targetDF = buildTargetDFWithFiles(files)
+  // Build IF_NOT_CONTAINED providers so pass 2 carries explicit retention semantics on its
+  // TahoeBatchFileIndex: both DBR's CPU reader (KeepMarkedRowsFilter) and the GPU native DV reader
+  // keep only the touched rows.
+  private lazy val retentionRowIndexFilters: Map[String, RowIndexFilterProvider] = {
+    val deltaLog = context.deltaTxn.deltaLog
+    val tablePath = deltaLog.dataPath.toString
+    val fs = deltaLog.dataPath.getFileSystem(deltaLog.newDeltaHadoopConf())
+    touchedFilesWithTemporaryDVs.flatMap { addFile =>
+      val provider: RowIndexFilterProvider =
+        BitmapFilter.IfNotContained.Provider(StoredBitmap.inline(addFile.deletionVector))
+      val absPath = DeltaFileOperations.absolutePath(tablePath, addFile.path)
+      val qualifiedPath = fs.makeQualified(absPath)
+      Seq(absPath.toString, qualifiedPath.toString).distinct.map(_ -> provider)
+    }.toMap
+  }
+
+  private def buildRewriteTargetDFWithFiles(
+      files: Seq[AddFile],
+      retainMarkedRows: Boolean = false): DataFrame = {
+    val scanFiles = if (retainMarkedRows) {
+      // Do not attach IF_CONTAINED AddFile.deletionVector on the retention pass; pass
+      // IF_NOT_CONTAINED via TahoeBatchFileIndex.rowIndexFilters so CPU fallback is also correct.
+      files.map(_.copy(deletionVector = null))
+    } else {
+      files
+    }
+    val targetDF = buildTargetDFWithFiles(scanFiles)
+    val retentionFileIndexOpt = if (retainMarkedRows && retentionRowIndexFilters.nonEmpty) {
+      val deltaLog = context.deltaTxn.deltaLog
+      Some(new TahoeBatchFileIndex(
+        context.spark,
+        "merge",
+        scanFiles,
+        deltaLog,
+        deltaLog.dataPath,
+        context.deltaTxn.snapshot,
+        rowIndexFilters = Some(retentionRowIndexFilters)))
+    } else {
+      None
+    }
+    val scanOption = if (retainMarkedRows) {
+      GpuDeltaParquetFileFormat.LOW_SHUFFLE_MERGE_RETENTION_SCAN_OPTION -> "true"
+    } else {
+      GpuDeltaParquetFileFormat.LOW_SHUFFLE_MERGE_REWRITE_SCAN_OPTION -> "true"
+    }
     val markedPlan = targetDF.queryExecution.analyzed.transform {
       case r: LogicalRelation if r.relation.isInstanceOf[HadoopFsRelation] =>
         val relation = r.relation.asInstanceOf[HadoopFsRelation]
         r.copy(relation = relation.copy(
-          options = relation.options +
-            (GpuDeltaParquetFileFormat.LOW_SHUFFLE_MERGE_REWRITE_SCAN_OPTION -> "true"))(
-          context.spark))
+          location = retentionFileIndexOpt.getOrElse(relation.location),
+          options = relation.options + scanOption)(context.spark))
     }
     Dataset.ofRows(context.spark, markedPlan)
   }
@@ -758,7 +806,8 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     }
 
     // Trying to detect if we can execute the merge plan.
-    val mergePlanOverrideSucceed = verifyGpuPlan(planForMergeExecution(touchedFiles)) { planMeta =>
+    val mergePlanOverrideSucceed = verifyGpuPlan(
+      planForMergeExecution(touchedFilesWithTemporaryDVs)) { planMeta =>
       var targetScanCount = 0
       var gpuTargetScanCount = 0
       def count(meta: SparkPlanMeta[SparkPlan]): Unit = {
@@ -784,7 +833,8 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
       return true
     }
 
-    val deletionVectorSize = touchedFiles.values.map(_._1.serializedSizeInBytes()).sum
+    // Both pass 2 (retention scan) and pass 3 (unmodified-row scan) broadcast the DV map.
+    val deletionVectorSize = touchedFiles.values.map(_._1.serializedSizeInBytes()).sum * 2
     val maxDelVectorSize = context.rapidsConf
       .get(DELTA_LOW_SHUFFLE_MERGE_DEL_VECTOR_BROADCAST_THRESHOLD)
     if (deletionVectorSize > maxDelVectorSize) {
@@ -814,8 +864,21 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
   override def execute(): Seq[FileAction] = {
     val newFiles = context.cmd.withStatusCode("DELTA",
       s"Rewriting ${touchedFiles.size} files and saving modified data") {
-      val df = planForMergeExecution(touchedFiles)
-      context.deltaTxn.writeFiles(df)
+      val df = planForMergeExecution(touchedFilesWithTemporaryDVs)
+      context.deltaTxn match {
+        case txn: GpuOptimisticTransactionWriteBase =>
+          txn.writeFilesWithPlanHook(df) { executedPlan =>
+            val retentionScanRows = collect(executedPlan) {
+              case scan: GpuFileSourceScanExec
+                  if GpuDeltaParquetFileFormat.isLowShuffleMergeRetentionScan(
+                    scan.relation.options) =>
+                scan.metrics("numOutputRows").value
+            }.sum
+            context.cmd.metrics("numTargetRowsInRetentionScan").set(retentionScanRows)
+          }
+        case txn =>
+          txn.writeFiles(df)
+      }
     }
 
     // Update metrics
@@ -900,6 +963,25 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
 
   private lazy val touchedFiles: Map[String, (Roaring64Bitmap, AddFile)] = this.findTouchedFiles()
 
+  // Build temporary inline DVs once and reuse them across both rewrite passes: the changed-row
+  // pass applies them as retention vectors (keep marked rows) and the unmodified-row pass applies
+  // them as deletion vectors (drop marked rows). Reusing them as pass-2 retention vectors relies
+  // on shouldFallback() requiring a DV-free table so no already-deleted rows can be mixed in.
+  private lazy val touchedFilesWithTemporaryDVs: Seq[AddFile] = {
+    val hadoopConf = context.deltaTxn.deltaLog.newDeltaHadoopConf()
+    val tablePath = context.deltaTxn.deltaLog.dataPath.toString
+    touchedFiles.values.map { case (bitmap, addFile) =>
+      require(addFile.deletionVector == null,
+        s"Low shuffle merge cannot share retention/deletion vectors for file with existing DV: " +
+          s"${addFile.path}")
+      addFile.copy(deletionVector = MergeExecutor.toDeletionVector(
+        bitmap,
+        None,
+        hadoopConf,
+        tablePath))
+    }.toSeq
+  }
+
   private def planForFindingTouchedFiles(): DataFrame = {
     // Apply an inner join to find matched rows. With NOT MATCHED BY SOURCE clauses, preserve
     // target-only rows as well and retain only those which take an NMBS action. The generated
@@ -908,9 +990,8 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     touchedFileDiscoveryPlan.df
   }
 
-  private def planForMergeExecution(touchedFiles: Map[String, (Roaring64Bitmap, AddFile)])
-  : DataFrame = {
-    getModifiedDF(touchedFiles).unionAll(getUnmodifiedDF(touchedFiles))
+  private def planForMergeExecution(filesWithTemporaryDVs: Seq[AddFile]): DataFrame = {
+    getModifiedDF(filesWithTemporaryDVs).unionAll(getUnmodifiedDF(filesWithTemporaryDVs))
   }
 
   /**
@@ -1182,8 +1263,7 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
   }
 
   /** Generate both rewritten table rows and explicit change-data-feed rows. */
-  private def getModifiedDFWithCdf(
-      touchedFiles: Map[String, (Roaring64Bitmap, AddFile)]): DataFrame = {
+  private def getModifiedDFWithCdf(filesWithTemporaryDVs: Seq[AddFile]): DataFrame = {
     import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 
     val isDeleteWithDuplicateMatches = multipleMatchDeleteOnlyOvercount.nonEmpty
@@ -1191,7 +1271,7 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     val sourcePlanDF = context.cmd.mergeSourceDF
     val (targetPlanDF, rowTrackingCols, rowTrackingUpdateExprs) =
       UpdateCommandShims.preserveRowTrackingColumns(
-        buildRewriteTargetDFWithFiles(touchedFiles.values.map(_._2).toSeq),
+        buildRewriteTargetDFWithFiles(filesWithTemporaryDVs, retainMarkedRows = true),
         context.deltaTxn.snapshot,
         Seq.empty,
         Seq.empty)
@@ -1467,18 +1547,18 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
    * 3. Target rows which are updated
    * 4. Target rows which are deleted
    */
-  private def getModifiedDF(touchedFiles: Map[String, (Roaring64Bitmap, AddFile)]): DataFrame = {
+  private def getModifiedDF(filesWithTemporaryDVs: Seq[AddFile]): DataFrame = {
     if (DeltaConfigs.CHANGE_DATA_FEED.fromMetaData(context.deltaTxn.metadata)) {
-      return getModifiedDFWithCdf(touchedFiles)
+      return getModifiedDFWithCdf(filesWithTemporaryDVs)
     }
 
-    // The join itself selects touched target rows, so this pass can scan the touched files without
-    // applying the temporary deletion vectors used by the unmodified-row pass.
+    // Apply the touched-row bitmaps as retention vectors so only affected target rows enter the
+    // join and shuffle; untouched rows are copied by getUnmodifiedDF.
     // The write pass updates numSourceRowsInSecondScan, not the discovery counter.
     val sourcePlanDF = context.cmd.mergeSourceDF
     val (targetPlanDF, rowTrackingCols, rowTrackingUpdateExprs) =
       UpdateCommandShims.preserveRowTrackingColumns(
-        buildRewriteTargetDFWithFiles(touchedFiles.values.map(_._2).toSeq),
+        buildRewriteTargetDFWithFiles(filesWithTemporaryDVs, retainMarkedRows = true),
         context.deltaTxn.snapshot,
         Seq.empty,
         Seq.empty)
@@ -1711,16 +1791,7 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     repartitionIfNeeded(modifiedDF)
   }
 
-  private def getUnmodifiedDF(touchedFiles: Map[String, (Roaring64Bitmap, AddFile)]): DataFrame = {
-    val hadoopConf = context.deltaTxn.deltaLog.newDeltaHadoopConf()
-    val tablePath = context.deltaTxn.deltaLog.dataPath.toString
-    val filesWithTemporaryDVs = touchedFiles.values.map { case (bitmap, addFile) =>
-      addFile.copy(deletionVector = MergeExecutor.toDeletionVector(
-        bitmap,
-        Option(addFile.deletionVector),
-        hadoopConf,
-        tablePath))
-    }.toSeq
+  private def getUnmodifiedDF(filesWithTemporaryDVs: Seq[AddFile]): DataFrame = {
     val (targetDF, _, _) = UpdateCommandShims.preserveRowTrackingColumns(
       buildRewriteTargetDFWithFiles(filesWithTemporaryDVs),
       context.deltaTxn.snapshot,
