@@ -259,14 +259,7 @@ class GetJsonObjectCombiner(private val exp: GpuGetJsonObject) extends GpuExpres
             case u: UTF8String => u.toString
             case _ => null.asInstanceOf[String]
           }
-          val pathInstructions = parseJsonPath(str)
-          if (hasSeparateWildcard(pathInstructions)) {
-            // If has separate wildcard path, should return all nulls
-            None
-          } else {
-            // Filter out the unneeded instructions before we cache it
-            pathInstructions.map(JsonPathParser.filterInstructionsForJni)
-          }
+          pathForJni(parseJsonPath(str))
         }
         (StructField(fieldName(id), e.dataType, e.nullable), parsedPath)
     }
@@ -334,6 +327,29 @@ object GpuGetJsonObject {
       list.indices.exists { idx => hasSeparate(list, idx) }
     }
   }
+
+  /**
+   * Instructions to send to JNI, or None when the path selects nothing.
+   * A separate wildcard is defined to return null. An array index above
+   * Int.MaxValue cannot occur in one Spark string, and the JNI instruction
+   * stores that index in a 32-bit field which rejects it. Returning None
+   * keeps the query on GPU and produces a null column instead.
+   */
+  private[rapids] def pathForJni(
+      instructions: Option[List[PathInstruction]]): Option[List[PathInstruction]] = {
+    if (hasSeparateWildcard(instructions) || hasIndexBeyondInt(instructions)) {
+      None
+    } else {
+      instructions.map(JsonPathParser.filterInstructionsForJni)
+    }
+  }
+
+  private def hasIndexBeyondInt(instructions: Option[List[PathInstruction]]): Boolean = {
+    instructions.exists(_.exists {
+      case PathInstruction.Index(index) => index > Int.MaxValue
+      case _ => false
+    })
+  }
 }
 
 case class GpuGetJsonObject(
@@ -368,14 +384,7 @@ case class GpuGetJsonObject(
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuScalar): ColumnVector = {
     val fromGpu = cachedInstructions.getOrElse {
-      val pathInstructions = parseJsonPath(rhs)
-      val checkedPathInstructions = if (hasSeparateWildcard(pathInstructions)) {
-        // If has separate wildcard path, should return all nulls
-        None
-      } else {
-        // Filter out the unneeded instructions before we cache it
-        pathInstructions.map(JsonPathParser.filterInstructionsForJni)
-      }
+      val checkedPathInstructions = pathForJni(parseJsonPath(rhs))
 
       cachedInstructions = Some(checkedPathInstructions)
       checkedPathInstructions
