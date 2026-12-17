@@ -127,20 +127,15 @@ private[parquet] class HybridScanFileByteSource(
       }
     }
     if (copyRanges.nonEmpty) {
-      val uncached = rangeReader match {
-        case _: RapidsFileIORangeReader =>
-          new ParquetColumnarInputFile(inputFile, filePath, execMetrics)
-        case _ =>
-          // Delegate coalesced remote reads to rangeReader (e.g. KvikIO) while keeping FileCache
-          // hits/misses in CachedColumnarInputFile. Exclude READ_FS_TIME on BaseColumnarInputFile
-          // because NativeFileRangeReader.readToHost already times its own native read.
-          new ParquetColumnarInputFile(inputFile, filePath, execMetrics - READ_FS_TIME) {
-            override protected def readCoalescedChunks(
-                output: HostMemoryBuffer,
-                coalescedRanges: JList[CopyRange]): Unit = {
-              rangeReader.readToHost(rawInputFile(), output, coalescedRanges.asScala.toSeq)
-            }
-          }
+      // Delegate coalesced remote reads to rangeReader (RapidsFileIO, KvikIO, or test wrappers)
+      // while keeping FileCache hits/misses in CachedColumnarInputFile. Exclude READ_FS_TIME on
+      // BaseColumnarInputFile because every HybridScanRangeReader.readToHost times its own read.
+      val uncached = new ParquetColumnarInputFile(inputFile, filePath, execMetrics - READ_FS_TIME) {
+        override protected def readCoalescedChunks(
+            output: HostMemoryBuffer,
+            coalescedRanges: JList[CopyRange]): Unit = {
+          rangeReader.readToHost(rawInputFile(), output, coalescedRanges.asScala.toSeq)
+        }
       }
       CachedColumnarInputFile.wrap(uncached, execMetrics).readChunks(buffer, copyRanges.asJava)
     }
