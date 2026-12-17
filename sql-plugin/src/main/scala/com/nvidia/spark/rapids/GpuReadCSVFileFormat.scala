@@ -54,7 +54,6 @@ class GpuReadCSVFileFormat extends CSVFileFormat with GpuReadFileFormatWithMetri
       sqlConf.csvColumnPruning,
       sqlConf.sessionLocalTimeZone,
       sqlConf.columnNameOfCorruptRecord)
-    val rapidsConf = new RapidsConf(sqlConf)
     val factory = GpuCSVPartitionReaderFactory(
       sqlConf,
       broadcastedHadoopConf,
@@ -62,9 +61,9 @@ class GpuReadCSVFileFormat extends CSVFileFormat with GpuReadFileFormatWithMetri
       requiredSchema,
       partitionSchema,
       csvOpts,
-      rapidsConf.maxReadBatchSizeRows,
-      rapidsConf.maxReadBatchSizeBytes,
-      rapidsConf.maxGpuColumnSizeBytes,
+      RapidsConf.MAX_READER_BATCH_SIZE_ROWS.get(sqlConf),
+      RapidsConf.MAX_READER_BATCH_SIZE_BYTES.get(sqlConf),
+      RapidsConf.MAX_GPU_COLUMN_SIZE_BYTES.get(sqlConf),
       metrics,
       options)
     PartitionReaderIterator.buildReader(factory)

@@ -16,7 +16,6 @@
 
 package com.nvidia.spark.rapids.delta
 
-import com.databricks.sql.io.RowIndexFilterType
 import com.databricks.sql.transaction.tahoe.{
   DeltaColumnMapping,
   DeltaColumnMappingMode,
@@ -234,6 +233,8 @@ object GpuDeltaParquetFileFormat {
 
   val LOW_SHUFFLE_MERGE_REWRITE_SCAN_OPTION =
     DeltaReadSupport.LOW_SHUFFLE_MERGE_REWRITE_SCAN_OPTION
+  val LOW_SHUFFLE_MERGE_RETENTION_SCAN_OPTION =
+    DeltaReadSupport.LOW_SHUFFLE_MERGE_RETENTION_SCAN_OPTION
   val LOW_SHUFFLE_MERGE_DISCOVERY_SCAN_OPTION =
     DeltaReadSupport.LOW_SHUFFLE_MERGE_DISCOVERY_SCAN_OPTION
   val LOW_SHUFFLE_MERGE_ROW_INDEX_COLUMN_OPTION =
@@ -241,6 +242,9 @@ object GpuDeltaParquetFileFormat {
 
   def isLowShuffleMergeRewriteScan(options: Map[String, String]): Boolean =
     options.get(LOW_SHUFFLE_MERGE_REWRITE_SCAN_OPTION).contains("true")
+
+  def isLowShuffleMergeRetentionScan(options: Map[String, String]): Boolean =
+    options.get(LOW_SHUFFLE_MERGE_RETENTION_SCAN_OPTION).contains("true")
 
   def isLowShuffleMergeDiscoveryScan(options: Map[String, String]): Boolean =
     options.get(LOW_SHUFFLE_MERGE_DISCOVERY_SCAN_OPTION).contains("true")
@@ -292,8 +296,8 @@ object GpuDeltaParquetFileFormat {
     }
     if (hasUnsupportedRowIndexFiltersInTahoeFileIndex(meta.wrapped.relation)) {
       meta.willNotWorkOnGpu(
-        "DBR 17.3/18.3 native deletion vector reads on GPU support only IF_CONTAINED " +
-          "row-index filters")
+        "DBR 17.3/18.3 native deletion vector reads on GPU support only IF_CONTAINED and " +
+          "IF_NOT_CONTAINED row-index filters")
     }
     if (isDeletionVectorRead(format) ||
         hasDeletionVectorSkipRowColumn ||
@@ -364,7 +368,8 @@ object GpuDeltaParquetFileFormat {
     relation.location match {
       case tahoeFileIndex: TahoeFileIndex =>
         val hasUnsupportedCachedFilter = tahoeFileIndex.rowIndexFilters.exists { filters =>
-          filters.values.exists(_.getRowIndexFilterType != RowIndexFilterType.IF_CONTAINED)
+          filters.values.exists(p =>
+            !RapidsDeletionVectors.isSupportedRowIndexFilterType(p.getRowIndexFilterType))
         }
         hasUnsupportedCachedFilter || tahoeFileIndex.matchingFiles(
           Seq.empty, Seq(TrueLiteral)).exists { addFile =>
@@ -375,8 +380,8 @@ object GpuDeltaParquetFileFormat {
                 if RapidsDeletionVectors.isMissingRowIndexFilterAssertion(e) =>
               None
           }
-          provider.exists {
-            _.getRowIndexFilterType != RowIndexFilterType.IF_CONTAINED
+          provider.exists { p =>
+            !RapidsDeletionVectors.isSupportedRowIndexFilterType(p.getRowIndexFilterType)
           }
         }
       case _ => false

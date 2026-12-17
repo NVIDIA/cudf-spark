@@ -55,7 +55,6 @@ class GpuReadJsonFileFormat extends JsonFileFormat with GpuReadFileFormatWithMet
       options,
       sparkSession.sessionState.conf.sessionLocalTimeZone,
       sparkSession.sessionState.conf.columnNameOfCorruptRecord)
-    val rapidsConf = new RapidsConf(sqlConf)
     val factory = GpuJsonPartitionReaderFactory(
       sqlConf,
       broadcastedHadoopConf,
@@ -63,9 +62,9 @@ class GpuReadJsonFileFormat extends JsonFileFormat with GpuReadFileFormatWithMet
       requiredSchema,
       partitionSchema,
       jsonOpts,
-      rapidsConf.maxReadBatchSizeRows,
-      rapidsConf.maxReadBatchSizeBytes,
-      rapidsConf.maxGpuColumnSizeBytes,
+      RapidsConf.MAX_READER_BATCH_SIZE_ROWS.get(sqlConf),
+      RapidsConf.MAX_READER_BATCH_SIZE_BYTES.get(sqlConf),
+      RapidsConf.MAX_GPU_COLUMN_SIZE_BYTES.get(sqlConf),
       metrics,
       options)
     PartitionReaderIterator.buildReader(factory)

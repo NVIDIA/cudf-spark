@@ -105,14 +105,18 @@ def _merge_write_metrics(dvs_added=0, rows_copied=None):
 def _assert_collect_with_counters(do_merge, data_path, conf, expect_write=True,
                                   expected_gpu_classes=None,
                                   expected_command="GpuLowShuffleMergeCommand",
-                                  expected_write_metrics=None, captured_plans_out=None):
+                                  expected_write_metrics=None,
+                                  expected_command_metrics=None,
+                                  captured_plans_out=None):
     cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+    plans = captured_plans_out if captured_plans_out is not None else (
+        [] if expected_command_metrics else None)
     if expect_write:
         gpu_result = assert_rapids_delta_write(
             lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
             expected_command=expected_command,
             expected_classes=expected_gpu_classes, require_non_empty=True,
-            captured_plans_out=captured_plans_out)
+            captured_plans_out=plans)
     else:
         gpu_result = with_gpu_session(lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf)
     assert_equal(cpu_result, gpu_result)
@@ -127,6 +131,15 @@ def _assert_collect_with_counters(do_merge, data_path, conf, expect_write=True,
             lambda spark: _latest_merge_metrics(spark, data_path + "/GPU"), conf=conf)
         actual = {key: int(metrics[key]) for key in expected}
         assert actual == expected, f"GPU MERGE write metrics {actual}, expected {expected}"
+        if expected_command_metrics:
+            command_nodes = [
+                node for plan in plans for node in collect_plan_nodes(plan)
+                if node.nodeName().startswith(f"GpuExecute {expected_command}")]
+            assert command_nodes, f"{expected_command} was not captured"
+            actual_cmd = {key: plan_metric(command_nodes[-1], key)
+                          for key in expected_command_metrics}
+            assert actual_cmd == expected_command_metrics, \
+                f"GPU command metrics {actual_cmd}, expected {expected_command_metrics}"
 
 
 @allow_non_gpu("ColumnarToRowExec", *delta_meta_allow)
@@ -1258,9 +1271,13 @@ def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
         return spark.sql(merge_sql.format(path=path)).collect()
 
     captured_plans = []
+    expected_command_metrics = (
+        None if persistent_dvs else {"numTargetRowsInRetentionScan": 100})
     _assert_collect_with_counters(
         do_merge, data_path, conf, expected_command=expected_command,
-        expected_write_metrics=expected_write_metrics, captured_plans_out=captured_plans)
+        expected_write_metrics=expected_write_metrics,
+        expected_command_metrics=expected_command_metrics,
+        captured_plans_out=captured_plans)
     if persistent_dvs:
         callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
         assert not any(callback.contains(plan, "GpuLowShuffleMergeCommand")
@@ -1271,6 +1288,344 @@ def test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge(
                          .orderBy("id").collect(), conf=conf)
         for run in ["CPU", "GPU"]]
     assert_equal(cpu_rows, gpu_rows)
+
+
+# The changed-row pass must apply the touched-row bitmap as a retention vector before the join and
+# shuffle, so untouched target rows in touched files are not shuffled.
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
+                    reason="DBR 17.3/18.3 changed-row retention filtering")
+@pytest.mark.parametrize("reader_type", low_shuffle_merge_reader_types, ids=idfn)
+@pytest.mark.parametrize("use_cdf,use_chunked_reader,with_nmbs", [
+    pytest.param(False, False, False, id="upsert"),
+    pytest.param(False, True, False, id="upsert_chunked"),
+    pytest.param(True, False, False, id="cdf"),
+    pytest.param(False, False, True, id="nmbs")])
+def test_delta_low_shuffle_merge_changed_row_branch_filters_by_bitmap(
+        spark_tmp_path, reader_type, use_cdf, use_chunked_reader, with_nmbs):
+    conf = copy_and_update(_delta_merge_conf(reader_type), {
+        "spark.rapids.sql.reader.chunked": str(use_chunked_reader).lower(),
+        # Force a shuffled join and avoid DBR 18.3 AQE stage cancellation double-counting
+        # numSourceRows (#16685).
+        "spark.sql.adaptive.enabled": "false",
+        "spark.sql.autoBroadcastJoinThreshold": "-1",
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.sql.files.maxPartitionBytes": "65536",
+        "parquet.block.size": "16384",
+        "spark.rapids.sql.reader.batchSizeRows": "256",
+        "spark.rapids.sql.reader.batchSizeBytes": "8192",
+        "spark.rapids.sql.batchSizeBytes": "8192"})
+    data_path = spark_tmp_path + "/DELTA_DATA"
+
+    def setup(spark):
+        # 8,000 rows across 4 files, each split into several row groups via an uncompressed payload.
+        data = spark.range(8000, numPartitions=4) \
+            .withColumn("value", f.lit(0)) \
+            .withColumn("payload", f.sha2(f.col("id").cast("string"), 256))
+        for run in ["CPU", "GPU"]:
+            path = data_path + "/" + run
+            data.write.format("delta") \
+                .option("delta.enableDeletionVectors", "false") \
+                .option("delta.enableChangeDataFeed", str(use_cdf).lower()) \
+                .option("delta.autoOptimize.autoCompact", "false") \
+                .option("delta.autoOptimize.optimizeWrite", "false") \
+                .option("maxRecordsPerFile", 2000) \
+                .option("parquet.block.size", 16384) \
+                .option("parquet.enable.dictionary", "false") \
+                .option("compression", "uncompressed") \
+                .save(path)
+            files = [r["file"] for r in spark.read.format("delta").load(path)
+                     .select(f.input_file_name().alias("file")).distinct().collect()]
+            assert len(files) == 4
+            assert all(len(parquet_row_group_midpoints(spark, path)) > 1 for path in files)
+
+    with_cpu_session(setup, conf=conf)
+
+    # Touch 80 matched rows across all 4 files (40 updates + 40 deletes) and insert 10 new keys.
+    # With NMBS, also update 32 disjoint target-only rows (id % 250 == 1).
+    nmbs_clause = (" WHEN NOT MATCHED BY SOURCE AND t.id % 250 = 1 "
+                   "THEN UPDATE SET t.value = -1" if with_nmbs else "")
+    expected_changed = 80 + (32 if with_nmbs else 0)
+    expected_unmodified = 8000 - expected_changed
+
+    def do_merge(spark, path):
+        src = (spark.range(0, 8000, 100).union(spark.range(8000, 8010))
+               .selectExpr("id", "CAST(id + 100 AS INT) AS value", "'src' AS payload"))
+        src.createOrReplaceTempView("lsm_retention_src")
+        return spark.sql(
+            f"MERGE INTO delta.`{path}` t USING lsm_retention_src s ON t.id = s.id "
+            "WHEN MATCHED AND s.id % 200 = 0 THEN UPDATE SET t.value = s.value, t.payload = s.payload "
+            "WHEN MATCHED THEN DELETE "
+            "WHEN NOT MATCHED THEN INSERT *" + nmbs_clause).collect()
+
+    _assert_collect_with_counters(
+        do_merge, data_path, conf,
+        expected_write_metrics=_merge_write_metrics(rows_copied=expected_unmodified),
+        expected_command_metrics={"numTargetRowsInRetentionScan": expected_changed})
+
+    def read_sorted(spark, path, read_fn):
+        df = read_fn(spark, path)
+        return df.sort(df.columns).collect()
+
+    readers = [read_delta_path, read_delta_path_with_cdf] if use_cdf else [read_delta_path]
+    for read_fn in readers:
+        cpu_rows, gpu_rows = [
+            with_cpu_session(
+                lambda spark, run=run, fn=read_fn: read_sorted(spark, data_path + "/" + run, fn),
+                conf=conf)
+            for run in ["CPU", "GPU"]]
+        assert_equal(cpu_rows, gpu_rows)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
+                    reason="DBR 17.3/18.3 changed-row retention edge cases")
+@pytest.mark.parametrize("case_name", [
+    "matched_noop",
+    "full_file_touched",
+    "default_aqe_broadcast",
+])
+def test_delta_low_shuffle_merge_retention_edge_cases(spark_tmp_path, case_name):
+    conf = copy_and_update(_delta_merge_conf("COALESCING"), {
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "parquet.block.size": "16384"})
+    if case_name != "default_aqe_broadcast":
+        conf = copy_and_update(conf, {
+            "spark.sql.adaptive.enabled": "false",
+            "spark.sql.autoBroadcastJoinThreshold": "-1"})
+    data_path = spark_tmp_path + "/DELTA_DATA"
+
+    def setup(spark):
+        data = spark.range(8000, numPartitions=4) \
+            .withColumn("value", f.lit(0)) \
+            .withColumn("payload", f.sha2(f.col("id").cast("string"), 256))
+        for run in ["CPU", "GPU"]:
+            data.write.format("delta") \
+                .option("delta.enableDeletionVectors", "false") \
+                .option("delta.autoOptimize.autoCompact", "false") \
+                .option("delta.autoOptimize.optimizeWrite", "false") \
+                .option("maxRecordsPerFile", 2000) \
+                .option("parquet.block.size", 16384) \
+                .option("parquet.enable.dictionary", "false") \
+                .option("compression", "uncompressed") \
+                .save(data_path + "/" + run)
+
+    with_cpu_session(setup, conf=conf)
+
+    if case_name == "matched_noop":
+        # 80 matched rows; only 40 satisfy the WHEN MATCHED condition, so 40 are no-op copies.
+        expected_retained = 80
+        expected_copied = 8000 - 40
+
+        def do_merge(spark, path):
+            src = spark.range(0, 8000, 100).selectExpr(
+                "id", "CAST(id + 100 AS INT) AS value")
+            src.createOrReplaceTempView("lsm_retention_edge_src")
+            return spark.sql(
+                f"MERGE INTO delta.`{path}` t USING lsm_retention_edge_src s ON t.id = s.id "
+                "WHEN MATCHED AND s.id % 200 = 0 THEN UPDATE SET t.value = s.value").collect()
+    elif case_name == "full_file_touched":
+        # Touch all 2,000 rows in file 0 plus 10 rows in file 1; files 2 and 3 are untouched.
+        expected_retained = 2010
+        expected_copied = 1990
+
+        def do_merge(spark, path):
+            src = (spark.range(0, 2000).union(spark.range(2000, 4000, 200))
+                   .selectExpr("id", "CAST(id + 1 AS INT) AS value"))
+            src.createOrReplaceTempView("lsm_retention_edge_src")
+            return spark.sql(
+                f"MERGE INTO delta.`{path}` t USING lsm_retention_edge_src s ON t.id = s.id "
+                "WHEN MATCHED THEN UPDATE SET t.value = s.value").collect()
+    else:
+        # Leave AQE and broadcast joins at DBR defaults.
+        expected_retained = 80
+        expected_copied = 7920
+
+        def do_merge(spark, path):
+            src = (spark.range(0, 8000, 100).union(spark.range(8000, 8010))
+                   .selectExpr("id", "CAST(id + 100 AS INT) AS value", "'src' AS payload"))
+            src.createOrReplaceTempView("lsm_retention_edge_src")
+            return spark.sql(
+                f"MERGE INTO delta.`{path}` t USING lsm_retention_edge_src s ON t.id = s.id "
+                "WHEN MATCHED AND s.id % 200 = 0 THEN UPDATE SET t.value = s.value, t.payload = s.payload "
+                "WHEN MATCHED THEN DELETE "
+                "WHEN NOT MATCHED THEN INSERT *").collect()
+
+    _assert_collect_with_counters(
+        do_merge, data_path, conf,
+        expected_write_metrics=_merge_write_metrics(rows_copied=expected_copied),
+        expected_command_metrics={"numTargetRowsInRetentionScan": expected_retained})
+
+    cpu_rows, gpu_rows = [
+        with_cpu_session(lambda spark, run=run: read_delta_path(spark, data_path + "/" + run)
+                         .orderBy("id").collect(), conf=conf)
+        for run in ["CPU", "GPU"]]
+    assert_equal(cpu_rows, gpu_rows)
+
+
+# On a partitioned multi-file table with small chunks, retention chunks from untouched row groups
+# have 0 rows and must preserve subsequent partition values across coalesced files.
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
+                    reason="DBR 17.3/18.3 partitioned chunked retention regression")
+@pytest.mark.parametrize("reader_type", ["MULTITHREADED", "COALESCING"], ids=idfn)
+def test_delta_low_shuffle_merge_partitioned_chunked_empty_chunks(spark_tmp_path, reader_type):
+    conf = copy_and_update(_delta_merge_conf(reader_type), {
+        "spark.rapids.sql.reader.chunked": "true",
+        "spark.sql.adaptive.enabled": "false",
+        "spark.sql.autoBroadcastJoinThreshold": "-1",
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.sql.files.openCostInBytes": "1",
+        "spark.sql.files.maxPartitionBytes": "134217728",
+        "parquet.block.size": "16384",
+        "spark.rapids.sql.reader.batchSizeRows": "256",
+        "spark.rapids.sql.reader.batchSizeBytes": "8192",
+        "spark.rapids.sql.batchSizeBytes": "8192"})
+    data_path = spark_tmp_path + "/DELTA_DATA"
+
+    def setup(spark):
+        # 4 files across 2 partitions (2,000 rows each), each split into multiple row groups.
+        data = spark.range(8000, numPartitions=4) \
+            .withColumn("p", (f.col("id") / 4000).cast("int")) \
+            .withColumn("value", f.lit(0)) \
+            .withColumn("payload", f.sha2(f.col("id").cast("string"), 256))
+        for run in ["CPU", "GPU"]:
+            path = data_path + "/" + run
+            data.write.format("delta") \
+                .partitionBy("p") \
+                .option("delta.enableDeletionVectors", "false") \
+                .option("delta.autoOptimize.autoCompact", "false") \
+                .option("delta.autoOptimize.optimizeWrite", "false") \
+                .option("maxRecordsPerFile", 2000) \
+                .option("parquet.block.size", 16384) \
+                .option("parquet.enable.dictionary", "false") \
+                .option("compression", "uncompressed") \
+                .save(path)
+            files = [r["file"] for r in spark.read.format("delta").load(path)
+                     .select(f.input_file_name().alias("file")).distinct().collect()]
+            assert len(files) == 4
+            assert all(len(parquet_row_group_midpoints(spark, path)) > 1 for path in files)
+
+    with_cpu_session(setup, conf=conf)
+
+    # Touch only the last 50 rows of each 2,000-row file so earlier chunks have 0 retained rows.
+    def do_merge(spark, path):
+        src = (spark.range(0, 8000)
+               .where((f.col("id") % 2000) >= 1950)
+               .selectExpr("id", "CAST(id + 1 AS INT) AS value"))
+        src.createOrReplaceTempView("lsm_part_chunk_src")
+        return spark.sql(
+            f"MERGE INTO delta.`{path}` t USING lsm_part_chunk_src s ON t.id = s.id "
+            "WHEN MATCHED THEN UPDATE SET t.value = s.value").collect()
+
+    _assert_collect_with_counters(
+        do_merge, data_path, conf,
+        expected_write_metrics=_merge_write_metrics(rows_copied=7800),
+        expected_command_metrics={"numTargetRowsInRetentionScan": 200})
+
+    cpu_rows, gpu_rows = [
+        with_cpu_session(lambda spark, run=run: read_delta_path(spark, data_path + "/" + run)
+                         .orderBy("id").collect(), conf=conf)
+        for run in ["CPU", "GPU"]]
+    assert_equal(cpu_rows, gpu_rows)
+
+
+# Verify IF_NOT_CONTAINED row-index filters work identically on both DBR's CPU reader and the
+# native GPU DV reader across CoW and DV-enabled tables (so even a CPU fallback of pass 2 keeps
+# only the marked rows instead of dropping them).
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
+                    reason="DBR 17.3/18.3 IF_NOT_CONTAINED row-index filter support")
+@pytest.mark.parametrize("reader_type", low_shuffle_merge_reader_types, ids=idfn)
+@pytest.mark.parametrize("enable_dv", [False, True], ids=["cow", "dv_enabled"])
+@pytest.mark.parametrize("marked_rows", [
+    pytest.param([0, 10, 20, 30, 40], id="subset"),
+    pytest.param([], id="empty"),
+])
+def test_delta_if_not_contained_row_index_filter_cpu_and_gpu(
+        spark_tmp_path, reader_type, enable_dv, marked_rows):
+    conf = copy_and_update(_delta_merge_conf(reader_type), {
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false"})
+    path = spark_tmp_path + "/DELTA_IF_NOT_CONTAINED"
+
+    with_cpu_session(
+        lambda spark: spark.range(100, numPartitions=1)
+            .withColumn("v", f.col("id") * 10)
+            .write.format("delta")
+            .option("delta.enableDeletionVectors", str(enable_dv).lower())
+            .mode("overwrite").save(path),
+        conf=conf)
+
+    def read_retained(spark):
+        jvm = spark._jvm
+        delta_log = jvm.com.databricks.sql.transaction.tahoe.DeltaLog.forTable(
+            spark._jsparkSession, path)
+        snap = delta_log.unsafeVolatileSnapshot()
+        files = snap.allFiles().collectAsList()
+        add_file = files.get(0)
+
+        rba = jvm.com.databricks.sql.transaction.tahoe.deletionvectors.RoaringBitmapArray()
+        for idx in marked_rows:
+            rba.add(idx)
+        rba.runOptimize()
+        fmt = jvm.com.databricks.sql.transaction.tahoe.deletionvectors \
+            .RoaringBitmapArrayFormat.Portable()
+        dv_desc = jvm.com.databricks.sql.transaction.tahoe.actions \
+            .DeletionVectorDescriptor.inlineInLog(
+                rba.serializeAsByteArray(fmt), rba.cardinality())
+        stored = jvm.com.databricks.sql.transaction.tahoe.deletionvectors \
+            .StoredBitmap.inline(dv_desc)
+        provider = getattr(
+            jvm.com.databricks.sql.transaction.tahoe.util,
+            "BitmapFilter$IfNotContained$Provider")(stored)
+
+        scala_seq = jvm.scala.jdk.CollectionConverters.ListHasAsScala(files).asScala().toList()
+        empty_map = getattr(jvm.scala.collection.immutable, "Map$").__getattr__("MODULE$").empty()
+        abs_path = jvm.com.databricks.sql.transaction.tahoe.util.DeltaFileOperations.absolutePath(
+            delta_log.dataPath().toString(), add_file.path())
+        fs = delta_log.dataPath().getFileSystem(delta_log.newDeltaHadoopConf())
+        qualified = fs.makeQualified(abs_path)
+        scala_map = empty_map.updated(abs_path.toString(), provider) \
+            .updated(qualified.toString(), provider)
+
+        base_df = delta_log.createDataFrame(
+            snap, scala_seq, False, jvm.scala.Option.empty(), False)
+        tbfi_cls = jvm.com.databricks.sql.transaction.tahoe.files.TahoeBatchFileIndex
+        tbfi = tbfi_cls(
+            spark._jsparkSession,
+            "merge",
+            scala_seq,
+            delta_log,
+            delta_log.dataPath(),
+            snap,
+            jvm.scala.Some(scala_map),
+            getattr(tbfi_cls, "$lessinit$greater$default$8")(),
+            getattr(tbfi_cls, "$lessinit$greater$default$9")(),
+            getattr(tbfi_cls, "$lessinit$greater$default$10")(),
+            getattr(tbfi_cls, "$lessinit$greater$default$11")(),
+        )
+        replaced = jvm.com.databricks.sql.transaction.tahoe.DeltaTableUtils.replaceFileIndex(
+            base_df.queryExecution().logical(), tbfi)
+        jdf = jvm.org.apache.spark.sql.classic.Dataset.ofRows(spark._jsparkSession, replaced)
+        return sorted((r.getLong(0), r.getLong(1)) for r in jdf.collectAsList())
+
+    expected = [(i, i * 10) for i in marked_rows]
+    cpu_rows = with_cpu_session(read_retained, conf=conf)
+    gpu_rows = with_gpu_session(read_retained, conf=conf)
+    assert cpu_rows == expected
+    assert gpu_rows == expected
 
 
 @allow_non_gpu(*delta_meta_allow)
