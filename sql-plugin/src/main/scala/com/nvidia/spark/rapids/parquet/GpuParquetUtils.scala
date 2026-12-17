@@ -20,6 +20,8 @@ import java.io.OutputStream
 
 import scala.collection.JavaConverters._
 
+import ai.rapids.cudf.{ColumnVector, Scalar, Table}
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.shims.parquet.GpuParquetUtilsShims
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData, ColumnPath, FileMetaData, ParquetMetadata}
@@ -28,6 +30,41 @@ import org.apache.parquet.schema.MessageType
 import org.apache.spark.internal.Logging
 
 object GpuParquetUtils extends Logging {
+  /**
+   * Builds a column from file-relative row ranges in batch order with a fixed number of GPU
+   * operations regardless of the number of ranges. The caller owns the result.
+   */
+  private[rapids] def buildRowIndexColumn(rowGroupRanges: Array[(Long, Int)]): ColumnVector = {
+    if (rowGroupRanges.isEmpty) {
+      ColumnVector.fromLongs()
+    } else if (rowGroupRanges.length == 1) {
+      val (offset, numRows) = rowGroupRanges.head
+      withResource(Scalar.fromLong(offset))(ColumnVector.sequence(_, numRows))
+    } else {
+      // index = (range start - rows in earlier ranges) repeated for each row + position in batch
+      val shifts = new Array[Long](rowGroupRanges.length)
+      val counts = new Array[Int](rowGroupRanges.length)
+      var previousRows = 0L
+      rowGroupRanges.zipWithIndex.foreach { case ((offset, numRows), i) =>
+        shifts(i) = offset - previousRows
+        counts(i) = numRows
+        previousRows += numRows
+      }
+      val repeated = withResource(ColumnVector.fromLongs(shifts: _*)) { shiftColumn =>
+        withResource(ColumnVector.fromInts(counts: _*)) { countColumn =>
+          withResource(new Table(shiftColumn))(_.repeat(countColumn))
+        }
+      }
+      withResource(repeated) { repeatedShifts =>
+        withResource(Scalar.fromLong(0L)) { zero =>
+          withResource(ColumnVector.sequence(zero, Math.toIntExact(previousRows))) { positions =>
+            repeatedShifts.getColumn(0).add(positions)
+          }
+        }
+      }
+    }
+  }
+
   def writeFooter(
       out: OutputStream,
       fileMetadata: FileMetaData,

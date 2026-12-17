@@ -251,43 +251,6 @@ private object PhysicalRowIndexes {
       }
     }
   }
-
-  /**
-   * Builds the indexes of already flattened file-relative ranges with a constant number of GPU
-   * operations however many ranges there are; the caller owns the result. Fragmented deletion
-   * vectors produce many short ranges, so a column per range would be needlessly expensive.
-   */
-  def buildColumn(rowGroupRanges: Array[(Long, Int)]): ColumnVector = {
-    if (rowGroupRanges.isEmpty) {
-      ColumnVector.fromLongs()
-    } else if (rowGroupRanges.length == 1) {
-      val (offset, numRows) = rowGroupRanges.head
-      withResource(Scalar.fromLong(offset))(ColumnVector.sequence(_, numRows))
-    } else {
-      // index = (range start - rows in earlier ranges) repeated for each row + position in batch
-      val shifts = new Array[Long](rowGroupRanges.length)
-      val counts = new Array[Int](rowGroupRanges.length)
-      var previousRows = 0L
-      rowGroupRanges.zipWithIndex.foreach { case ((offset, numRows), i) =>
-        shifts(i) = offset - previousRows
-        counts(i) = numRows
-        previousRows += numRows
-      }
-      // The inputs are closed as soon as the repeated shifts exist to keep the scopes shallow.
-      val repeated = withResource(ColumnVector.fromLongs(shifts: _*)) { shiftColumn =>
-        withResource(ColumnVector.fromInts(counts: _*)) { countColumn =>
-          withResource(new Table(shiftColumn))(_.repeat(countColumn))
-        }
-      }
-      withResource(repeated) { repeatedShifts =>
-        withResource(Scalar.fromLong(0L)) { zero =>
-          withResource(ColumnVector.sequence(zero, Math.toIntExact(previousRows))) { positions =>
-            repeatedShifts.getColumn(0).add(positions)
-          }
-        }
-      }
-    }
-  }
 }
 
 /**
@@ -469,7 +432,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       val rows = batchRanges.iterator.map(_._2).sum
       RmmRapidsRetryIterator.withRetryNoSplit {
         GpuSemaphore.acquireIfNecessary(TaskContext.get())
-        withResource(PhysicalRowIndexes.buildColumn(batchRanges)) { indexes =>
+        withResource(GpuParquetUtils.buildRowIndexColumn(batchRanges)) { indexes =>
           val columns = schema.fields.safeMap { field =>
             if (GpuDeltaParquetFileFormatBase.isGpuRowIndexColumn(field)) {
               GpuColumnVector.from(indexes.incRefCount(), LongType).asInstanceOf[SparkVector]
@@ -1169,7 +1132,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
           // CPU iterator progress is outside the retry; every attempt rebuilds only this batch.
           RmmRapidsRetryIterator.withRetryNoSplit {
             GpuSemaphore.acquireIfNecessary(TaskContext.get())
-            withResource(PhysicalRowIndexes.buildColumn(ranges)) { indexes =>
+            withResource(GpuParquetUtils.buildRowIndexColumn(ranges)) { indexes =>
               val columns = schema.fields.zipWithIndex.safeMap { case (field, index) =>
                 if (outputColumns.rowIndexColumn.contains(index)) {
                   GpuColumnVector.from(indexes.incRefCount(), field.dataType)

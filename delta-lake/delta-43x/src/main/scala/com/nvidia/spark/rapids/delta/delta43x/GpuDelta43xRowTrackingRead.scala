@@ -41,14 +41,16 @@ import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.util.SerializableConfiguration
 
-/** Supplies the stored values and file defaults to Delta's row tracking projection. */
+/**
+ * Supplies the stored values and file defaults to Delta's row tracking projection.
+ * */
 private[delta43x] case class GpuDelta43xRowTrackingRead(
     format: DeltaParquetFileFormat,
     fileConstants: StructType) extends GpuReadParquetFileFormat {
 
-  // ParquetFileFormat's equality accepts every Parquet format, regardless of its read layout.
   private def readLayout = (format, fileConstants)
 
+  // ParquetFileFormat's equality accepts every Parquet format, regardless of its read layout.
   override def equals(other: Any): Boolean = other match {
     case that: GpuDelta43xRowTrackingRead => readLayout == that.readLayout
     case _ => false
@@ -110,11 +112,11 @@ private[delta43x] object GpuDelta43xRowTrackingRead {
   // Delta copies the whole metadata struct. Follow projected aliases to distinguish fields the
   // query uses from those copied through the struct or used internally to resolve row tracking.
   @tailrec
-  private def dropsUnusedMetadata(
+  private def usesRowTrackingWithoutOtherMetadata(
       parent: Option[RapidsMeta[_, _, _]],
       projected: Map[ExprId, Expression],
       stored: AttributeSet,
-      unsupported: AttributeSet): Boolean = {
+      otherFileMetadata: AttributeSet): Boolean = {
     def resolve(expr: Expression): Expression = expr.transformUp {
       case attr: AttributeReference => projected.getOrElse(attr.exprId, attr)
       case GetStructField(struct: CreateNamedStruct, index, _) => struct.valExprs(index)
@@ -124,8 +126,10 @@ private[delta43x] object GpuDelta43xRowTrackingRead {
           if storedFields.contains(name) && stored.contains(attr) &&
             alias.explicitMetadata.contains(
               FileSourceMetadataAttribute.cleanupFileSourceMetadataInformation(attr).metadata) =>
-        // For this dependency check, keep the resolved field as a reference to the stored field.
-        // The Delta projection itself still evaluates the full coalesce on the GPU.
+        // For scan eligibility, treat Delta's row-tracking coalesce as a reference
+        // to the stored field. This lets the check distinguish metadata used by
+        // Delta's fallback calculation from metadata the query references directly.
+        // The GPU projection still evaluates the full coalesce.
         attr
       case Alias(child, _) => child
     }
@@ -134,14 +138,14 @@ private[delta43x] object GpuDelta43xRowTrackingRead {
       case Some(meta) => meta.wrapped match {
         case project: ProjectExec =>
           val output = project.projectList.map(expr => expr.exprId -> resolve(expr)).toMap
-          if (output.values.exists(_.references.intersect(unsupported).nonEmpty)) {
-            dropsUnusedMetadata(meta.parent, output, stored, unsupported)
+          if (output.values.exists(_.references.intersect(otherFileMetadata).nonEmpty)) {
+            usesRowTrackingWithoutOtherMetadata(meta.parent, output, stored, otherFileMetadata)
           } else {
             output.values.exists(_.references.intersect(stored).nonEmpty)
           }
         case filter: FilterExec
-            if resolve(filter.condition).references.intersect(unsupported).isEmpty =>
-          dropsUnusedMetadata(meta.parent, projected, stored, unsupported)
+            if resolve(filter.condition).references.intersect(otherFileMetadata).isEmpty =>
+          usesRowTrackingWithoutOtherMetadata(meta.parent, projected, stored, otherFileMetadata)
         case _ => false
       }
       case _ => false
@@ -179,9 +183,12 @@ private[delta43x] object GpuDelta43xRowTrackingRead {
           case FileSourceGeneratedMetadataAttribute(attr, internalName)
               if generatedFields.get(internalName).exists(storedFields.contains) => attr
         })
-        val unsupported = AttributeSet(metadata.filterNot(stored.contains))
+        // All file metadata in the scan output except the stored row_id and row_commit_version.
+        // Includes file_path and inputs to Delta's fallback, such as base_row_id and row_index.
+        val otherFileMetadata = AttributeSet(metadata.filterNot(stored.contains))
         if (stored.nonEmpty && supportedOutput &&
-            dropsUnusedMetadata(meta.parent, Map.empty, stored, unsupported)) {
+            usesRowTrackingWithoutOtherMetadata(meta.parent, Map.empty, stored,
+              otherFileMetadata)) {
           val constantSchema = StructType(constants.map { attr =>
             StructField(attr.name, attr.dataType, attr.nullable)
           })

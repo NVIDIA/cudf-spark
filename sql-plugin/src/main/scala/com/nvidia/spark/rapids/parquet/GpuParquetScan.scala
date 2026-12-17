@@ -3949,7 +3949,7 @@ abstract class AbstractParquetPartitionReader(
           rowsInGroup -= count
           nextIndex += count
         }
-        ranges
+        ranges.toArray
       }
 
       if (ranges.isEmpty) {
@@ -3958,19 +3958,11 @@ abstract class AbstractParquetPartitionReader(
         withRetryNoSplit(SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_BATCHING_PRIORITY)) {
           spillable =>
             withResource(spillable.getColumnarBatch()) { input =>
-              withResource(ranges.toArray.safeMap { case (start, count) =>
-                withResource(Scalar.fromLong(start)) { first =>
-                  ColumnVector.sequence(first, count)
-                }
-              }) { segments =>
-                val indices = if (segments.length == 1) segments.head.incRefCount() else {
-                  ColumnVector.concatenate(segments: _*)
-                }
-                withResource(GpuColumnVector.from(indices, LongType)) { rowIndexes =>
-                  val columns = Array.tabulate(input.numCols())(input.column)
-                  columns(rowIndexColumn) = rowIndexes
-                  GpuColumnVector.incRefCounts(new ColumnarBatch(columns, input.numRows()))
-                }
+              withResource(GpuColumnVector.from(
+                  GpuParquetUtils.buildRowIndexColumn(ranges), LongType)) { rowIndexes =>
+                val columns = Array.tabulate(input.numCols())(input.column)
+                columns(rowIndexColumn) = rowIndexes
+                GpuColumnVector.incRefCounts(new ColumnarBatch(columns, input.numRows()))
               }
             }
         }
