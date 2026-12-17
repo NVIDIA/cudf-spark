@@ -22,6 +22,7 @@ package com.nvidia.spark.rapids.shims
 import com.nvidia.spark.rapids.GpuEvalMode
 
 import org.apache.spark.sql.catalyst.expressions.{Add, BinaryArithmetic, Divide, Expression, Multiply, Remainder, Subtract}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 
 object TryModeShim {
   def getEvalMode(expr: BinaryArithmetic): GpuEvalMode.Value = {
@@ -34,6 +35,14 @@ object TryModeShim {
       case _ => throw new RuntimeException(s"Unsupported expression $expr for eval mode")
     }
     if (failOnError) {
+      GpuEvalMode.ANSI
+    } else {
+      GpuEvalMode.LEGACY
+    }
+  }
+
+  def getEvalMode(sum: Sum): GpuEvalMode.Value = {
+    if (sum.useAnsiAdd) {
       GpuEvalMode.ANSI
     } else {
       GpuEvalMode.LEGACY

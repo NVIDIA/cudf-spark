@@ -51,7 +51,8 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     try {
       thread.setContextClassLoader(new ClassLoader(null) {})
       val module = moduleClass.getField("MODULE$").get(null)
-      Seq("isVariantCudfAvailable", "isVariantDecimalCudfAvailable").foreach { probe =>
+      Seq("isVariantCudfAvailable", "isVariantDecimalCudfAvailable",
+          "isVariantTimestampCudfAvailable").foreach { probe =>
         withClue(probe) {
           assert(moduleClass.getMethod(probe).invoke(module) == java.lang.Boolean.TRUE)
         }
@@ -181,6 +182,31 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     assert(!GpuVariantExtraction.hasRequiredApis(_ => throw new NoClassDefFoundError))
   }
 
+  test("timestamp targets also need the Variant logical type APIs") {
+    assert(GpuVariantExtraction.hasTimestampApis(loadClass))
+    def withFixtures(utils: Class[_])(name: String): Class[_] = name match {
+      case "ai.rapids.cudf.VariantUtils" => utils
+      case "ai.rapids.cudf.VariantOperationResult" => classOf[Result]
+      case "ai.rapids.cudf.VariantOperationStatus" => classOf[Status]
+      case other => loadClass(other)
+    }
+    // Without the decimal APIs, which stand for timestamp decoding: here ROW_NULL is missing,
+    // and the real VariantUtils has getVariantTypeId.
+    def withStatus(status: Class[_])(name: String): Class[_] =
+      if (name == "ai.rapids.cudf.VariantOperationStatus") status else loadClass(name)
+    assert(GpuVariantExtraction.hasTimestampApis(withStatus(classOf[Status])))
+    assert(!GpuVariantExtraction.hasTimestampApis(withStatus(classOf[MissingRowNullStatus])))
+    // With a VariantUtils that has the decimal APIs but lacks getVariantTypeId.
+    assert(fixtureApis())
+    assert(!GpuVariantExtraction.hasTimestampApis(withFixtures(classOf[Utils])))
+    // Without VariantLogicalType.
+    assert(!GpuVariantExtraction.hasTimestampApis { name =>
+      if (name == "ai.rapids.cudf.VariantLogicalType") throw new ClassNotFoundException(name)
+      else loadClass(name)
+    })
+    assert(!GpuVariantExtraction.hasTimestampApis(_ => throw new NoClassDefFoundError))
+  }
+
   private def assertRejected(
       targetType: DataType,
       strict: Boolean = false,
@@ -196,11 +222,9 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     assert(!meta.canThisBeReplaced)
   }
 
-  test("timestamps, strict mode, and disabled gates stay on the CPU") {
-    Seq(TimestampType, TimestampNTZType).foreach { target =>
-      assertRejected(targetType = target)
-    }
-    Seq(IntegerType, DecimalType(10, 2), DecimalType(38, 38)).foreach { target =>
+  test("TIMESTAMP_NTZ targets, strict mode, and disabled gates stay on the CPU") {
+    assertRejected(targetType = TimestampNTZType)
+    Seq(IntegerType, TimestampType, DecimalType(10, 2), DecimalType(38, 38)).foreach { target =>
       assertRejected(targetType = target, strict = true)
       assertRejected(targetType = target, bridge = false)
       assertRejected(targetType = target, incompatible = false)
@@ -243,6 +267,31 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     SQLConf.withExistingConf(sqlConf) {
       assertRejected(targetType = DecimalType(10, -2))
     }
+  }
+
+  test("try_variant_get to TIMESTAMP runs on the GPU in the session time zone") {
+    def plan(zone: String, settings: (String, String)*): GpuVariantGet = {
+      val conf = new RapidsConf(Map(
+        RapidsConf.ENABLE_CPU_BRIDGE.key -> "true",
+        RapidsConf.INCOMPATIBLE_OPS.key -> "true") ++ settings)
+      val meta = GpuOverrides.wrapExpr(VariantGet(
+        BoundReference(0, VariantType, nullable = true), Literal("$.a"), TimestampType,
+        failOnError = false, timeZoneId = Some(zone)), conf, None)
+      meta.tagForGpu()
+      assert(meta.canThisBeReplaced)
+      meta.convertToGpu().asInstanceOf[GpuVariantGet]
+    }
+    Seq("UTC", "America/Los_Angeles", "+05:30").foreach { zone =>
+      withClue(zone) {
+        val gpu = plan(zone)
+        assert(gpu.dataType == TimestampType && gpu.castStringToTimestamp)
+        assert(gpu.cpuFallback.timeZoneId.contains(zone))
+      }
+    }
+    // With the plugin's string to timestamp cast disabled, strings are converted on the CPU, but
+    // the expression stays on the GPU for values stored as timestamps.
+    assert(!plan("UTC", RapidsConf.ENABLE_CAST_STRING_TO_TIMESTAMP.key -> "false")
+      .castStringToTimestamp)
   }
 
   test("Variant extraction is supported outside UTC") {
