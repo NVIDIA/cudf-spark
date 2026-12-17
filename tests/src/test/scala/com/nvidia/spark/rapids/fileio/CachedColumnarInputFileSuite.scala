@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.fileio
 
-import java.io.IOException
+import java.io.{EOFException, IOException}
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 import java.nio.charset.StandardCharsets
@@ -74,6 +74,10 @@ class CachedColumnarInputFileSuite extends AnyFunSuite {
     var cancelledTokens = 0
     var openChannels = 0
     var maxOpenChannels = 0
+
+    def putRange(path: String, offset: Long, length: Long, bytes: Array[Byte]): Unit = {
+      ranges.put((path, offset, length), bytes)
+    }
 
     override def getFooter(file: RapidsInputFile): Option[HostMemoryBuffer] = {
       footers.get(file.path()).map { bytes =>
@@ -341,5 +345,22 @@ class CachedColumnarInputFileSuite extends AnyFunSuite {
     intercept[IllegalArgumentException](CachedColumnarInputFile.wrap(cached, metrics))
     intercept[IllegalArgumentException](CachedColumnarInputFile.wrap(cached, cache, metrics))
     intercept[IllegalArgumentException](new CachedColumnarInputFile(cached, cache, metrics))
+  }
+
+  test("readChunks raises EOFException and closes channel on truncated cache payload") {
+    val cache = new InMemoryFileCache
+    val metrics = newMetrics()
+    val raw = new RecordingInputFile("memory:///truncated.parquet", Array.fill[Byte](64)(1))
+    val file: ColumnarInputFile[String] = CachedColumnarInputFile.wrap(
+      new StringFooterColumnarFile(raw, Array.emptyByteArray, metrics), cache, metrics)
+
+    // Store fewer bytes than the requested range length to trigger early EOF.
+    cache.putRange(raw.path(), 32L, 16L, Array.fill[Byte](8)(2))
+    val ranges = Seq(new CopyRange(32L, 16L, 0L), new CopyRange(48L, 8L, 16L)).asJava
+    withResource(HostMemoryBuffer.allocate(24, false)) { out =>
+      intercept[EOFException](file.readChunks(out, ranges))
+    }
+    assert(cache.openChannels == 0)
+    assert(raw.vectoredCalls.isEmpty)
   }
 }
