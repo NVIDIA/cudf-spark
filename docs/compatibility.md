@@ -960,18 +960,20 @@ supported on the GPU without requiring any additional settings.
 - `MM-yyyy`
 - `MM/dd/yyyy`
 - `MM-dd-yyyy`
-- `yyyyMMdd`
 - `MMyyyy`
 
 Spark first uses CORRECTED parsing under `EXCEPTION`, then probes LEGACY parsing after a failure and
 raises an error when the parsers disagree. The GPU preserves that behavior for the formats above.
-Spark's LEGACY parser also accepts non-ASCII Unicode decimal digits. The GPU rechecks values that
+Spark's LEGACY parser also accepts non-ASCII Unicode decimal digits. The GPU checks values that
 fail CORRECTED parsing and contain non-ASCII characters with Spark's LEGACY parser on the CPU, so
 many such values can slow parsing.
 
-For the `CORRECTED` and `EXCEPTION` formats above that contain `yyyy`, the GPU parses unsigned
-four-digit years only. Spark also parses signed years, such as `+12345-01-01` with `yyyy-MM-dd`
-or `+123450101` with `yyyyMMdd`; the GPU returns null for these values.
+`yyyyMMdd` falls back to the CPU under `EXCEPTION` unless incompatible formats are enabled.
+
+Under `CORRECTED`, `yyyyMMdd` parses signed and extended years like Spark, such as `+123450101`.
+For the other `CORRECTED` and `EXCEPTION` formats above that contain `yyyy`, the GPU parses
+unsigned four-digit years only. Spark also parses signed years, such as `+12345-01-01` with
+`yyyy-MM-dd`; the GPU returns null for these values.
 
 Valid Spark date/time formats that do not appear in the list above may also be supported but have not been
 extensively tested and may produce different results compared to the CPU. Known issues include:
@@ -1032,7 +1034,8 @@ LEGACY timeParserPolicy support has the following limitations when running on th
 When formatting dates and timestamps as strings using functions such as `from_unixtime`, only a
 subset of valid format strings are supported on the GPU.
 
-`yyyyMMdd` is supported for parsing only. Formatting with `yyyyMMdd` falls back to the CPU unless
+`from_unixtime` supports `yyyyMMdd` on the GPU. `date_format` with `yyyyMMdd` falls back to the CPU
+unless
 [`spark.cudf.sql.incompatibleDateFormats.enabled`](additional-functionality/advanced_configs.md#sql.incompatibleDateFormats.enabled)
 is set to `true`.
 

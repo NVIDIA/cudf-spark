@@ -637,6 +637,8 @@ object GpuToTimestamp {
 
   // EXCEPTION first tries CORRECTED parsing and then probes LEGACY parsing on failure. Formats
   // in this set must therefore match Spark under both parsers, including success/failure behavior.
+  // yyyyMMdd is excluded: its CORRECTED parse needs the checked parser for signed and extended
+  // years, which cannot also probe LEGACY.
   val EXCEPTION_COMPATIBLE_FORMATS = Set(
     ISO_DATE_FORMAT,
     "yyyy/MM/dd",
@@ -652,7 +654,6 @@ object GpuToTimestamp {
     "MM-yyyy",
     "MM/dd/yyyy",
     "MM-dd-yyyy",
-    "yyyyMMdd",
     "MMyyyy"
   )
 
@@ -663,6 +664,10 @@ object GpuToTimestamp {
     fraction <- Set("", ".SSS")
     offset <- Set("", "X", "XX", "XXX")
   } yield s"yyyy-MM-dd${separator}HH:mm:ss$fraction$offset") -- CORRECTED_COMPATIBLE_FORMATS
+
+  // CORRECTED formats parsed by the checked JNI entry point. It accepts signed and extended
+  // years like Spark's formatter and propagates arithmetic overflow.
+  val CORRECTED_CHECKED_FORMATS: Set[String] = CORRECTED_TIMESTAMP_FORMATS + "yyyyMMdd"
 
   // Formatting fractions does not depend on timeParserPolicy. Offsets need a separate
   // formatter: cuDF's %z would describe UTC even after shifting to the session timezone.
@@ -794,10 +799,11 @@ object GpuToTimestamp {
    * Parses a format certified for the fused JNI parser under CORRECTED or EXCEPTION.
    *
    * Under EXCEPTION, Spark probes its LEGACY SimpleDateFormat parser after CORRECTED parsing
-   * fails and raises SparkUpgradeException if LEGACY succeeds. The JNI probe covers ASCII
-   * input, but SimpleDateFormat also accepts any Unicode decimal digit. Rows that CORRECTED
-   * parsing rejected and that contain non-ASCII characters are therefore rechecked on the host
-   * with Spark's own LEGACY formatter, in row order.
+   * fails and raises SparkUpgradeException if LEGACY succeeds. SimpleDateFormat accepts any
+   * Unicode decimal digit, while the JNI probe reads only ASCII digits, so JNI never reports a
+   * disagreement for a row with non-ASCII characters. Rows that CORRECTED parsing rejected and
+   * that contain non-ASCII characters are checked on the host with Spark's own LEGACY formatter,
+   * in row order.
    */
   private def parseWithFusedParser(
       input: ColumnVector,
@@ -821,7 +827,7 @@ object GpuToTimestamp {
       CastStrings.parseTimestampWithFormat(input, sparkFormat, parserPolicy, failOnError)
     } catch {
       case e: CastException if failOnError =>
-        // The reported row is the first invalid row.
+        // The reported row is the first invalid row. JNI decides only ASCII rows.
         if (e.isTimeParserPolicyDisagreement || legacyParses(e.getStringWithError)) {
           throw upgradeError(e.getStringWithError, e)
         }
@@ -894,7 +900,7 @@ object GpuToTimestamp {
       CorrectedTimeParserPolicy
     }
     // `tsVector` will be closed in replaceSpecialDates
-    val tsVector = if (!exceptionPolicy && CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)) {
+    val tsVector = if (!exceptionPolicy && CORRECTED_CHECKED_FORMATS.contains(sparkFormat)) {
       // Resolve local seconds in the session zone before checked microsecond arithmetic.
       // Numeric offsets in the input override that zone, matching Spark's formatter.
       closeOnExcept(CastStrings.parseTimestampWithFormatChecked(lhs.getBase, sparkFormat,
@@ -981,11 +987,14 @@ abstract class GpuToTimestamp
   val failOnError: Boolean = SQLConf.get.ansiEnabled
 
   private def usesCheckedParser: Boolean = timeParserPolicy == CorrectedTimeParserPolicy &&
-    CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)
+    CORRECTED_CHECKED_FORMATS.contains(sparkFormat)
 
   // Spark propagates arithmetic overflow even when ANSI is disabled or for try_to_timestamp.
+  // EXCEPTION can raise SparkUpgradeException even when ANSI is disabled. Conditional
+  // expressions must evaluate this only on the rows they select.
   override def hasSideEffects: Boolean = super.hasSideEffects || failOnError ||
-    (left.dataType == StringType && usesCheckedParser)
+    (left.dataType == StringType &&
+      (usesCheckedParser || timeParserPolicy == ExceptionTimeParserPolicy))
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuScalar): ColumnVector = {
     val tmp = lhs.dataType match {
