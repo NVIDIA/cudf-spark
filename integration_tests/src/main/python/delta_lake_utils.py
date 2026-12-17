@@ -92,6 +92,7 @@ def set_delta_num_records(spark, target_path, num_records, log_version=0):
     jvm.org.apache.spark.sql.delta.DeltaLog.clearCache()
 
 
+_DELTA_411_PATCH_RE = re.compile(r"\A4\.1\.1\.[0-9]+\Z")
 _SUPPORTED_OSS_DELTA_43_VERSIONS = ("4.3.0", "4.3.1")
 _DELTA_432_PATCH_RE = re.compile(r"\A4\.3\.2\.[0-9]+\Z")
 
@@ -140,8 +141,11 @@ def is_oss_delta_lake_42():
 
 
 def is_oss_delta_lake_41_or_42():
-    return (not is_databricks_runtime()
-            and _loaded_delta_lake_version() in ("4.1.0", "4.2.0"))
+    if is_databricks_runtime():
+        return False
+    version = _loaded_delta_lake_version()
+    return (version in ("4.1.0", "4.2.0")
+            or (isinstance(version, str) and bool(_DELTA_411_PATCH_RE.match(version))))
 
 
 def is_oss_delta_lake_42_or_43():

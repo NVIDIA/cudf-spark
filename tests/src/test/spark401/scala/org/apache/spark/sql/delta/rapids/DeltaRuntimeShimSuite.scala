@@ -72,6 +72,7 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
     val expectedProvider = io.delta.VERSION match {
       case "4.0.0" | "4.0.1" => "Delta40xProvider"
       case "4.1.0" => "Delta41xProvider"
+      case v if v.matches("""4\.1\.1\.\d+""") => "Delta41xProvider"
       case "4.2.0" => "Delta42xProvider"
       case _ if isDelta43 => "Delta43xProvider"
       case _ => fail(s"Unexpected Delta Lake version: ${io.delta.VERSION}")
@@ -150,7 +151,9 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
       ("4.0.0", "4.0.0", "delta40x"),
       ("4.0.1", "4.0.5", "delta40x"),
       ("4.1.0", "4.1.0", "delta41x"),
-      ("4.1.0", "4.1.1", "delta41x")
+      ("4.1.0", "4.1.1", "delta41x"),
+      ("4.1.1.3", "4.1.1", "delta41x"),
+      ("4.1.1.10", "4.1.1", "delta41x")
     ).foreach { case (deltaVersion, sparkVersion, expectedShim) =>
       val shimClassName =
         DeltaRuntimeShim.getSpark4PreDelta42ShimClassName(deltaVersion, sparkVersion)
@@ -158,10 +161,18 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
     }
   }
 
-  test("pre-4.2 runtime shim selection rejects unsupported Spark lines") {
+  test("pre-4.2 runtime shim selection rejects unsupported combinations") {
     Seq(
       ("4.1.0", "4.0.1"),
       ("4.0.1", "4.1.1"),
+      ("4.1.1.3", "4.1.0"),
+      ("4.1.1.3", "4.1.2"),
+      ("4.1.1", "4.1.1"),
+      ("4.1.1.", "4.1.1"),
+      ("4.1.1.x", "4.1.1"),
+      ("4.1.1.3-SNAPSHOT", "4.1.1"),
+      ("4.1.1.3.1", "4.1.1"),
+      ("4.1.2.3", "4.1.1"),
       ("4.1.0", "4.1.2"),
       ("4.1.0", "4.1.3"),
       ("4.1.0", "4.1.4"),
