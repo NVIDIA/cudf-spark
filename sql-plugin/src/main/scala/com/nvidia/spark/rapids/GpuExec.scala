@@ -25,7 +25,6 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{Partition, TaskContext}
 import org.apache.spark.internal.Logging
-import org.apache.spark.rapids.LocationPreservingMapPartitionsRDD
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, ExprId}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
@@ -94,6 +93,20 @@ class GpuOpTimeTrackingRDD[T: scala.reflect.ClassTag](
 
   override def getPreferredLocations(split: Partition): Seq[String] =
     firstParent[T].preferredLocations(split)
+}
+
+private[rapids] class GpuTaskMetricsRegistrationRDD(
+    prev: RDD[ColumnarBatch],
+    gpuMetrics: GpuTaskMetrics) extends RDD[ColumnarBatch](prev) {
+  override def compute(split: Partition, context: TaskContext): Iterator[ColumnarBatch] = {
+    gpuMetrics.makeSureRegistered()
+    firstParent[ColumnarBatch].iterator(split, context)
+  }
+
+  override def getPartitions: Array[Partition] = firstParent[ColumnarBatch].partitions
+
+  override def getPreferredLocations(split: Partition): Seq[String] =
+    firstParent[ColumnarBatch].preferredLocations(split)
 }
 
 object GpuExec {
@@ -409,13 +422,11 @@ trait GpuExec extends SparkPlan with Logging {
     val wrappedForLORE = this.dumpLoreRDD(origin)
 
     val metrics = getTaskMetrics
-    metrics.map { gpuMetrics =>
-      // This is ugly, but it reduces the need to change all exec nodes, so we are doing it here
-      LocationPreservingMapPartitionsRDD(wrappedForLORE) { iter =>
-        gpuMetrics.makeSureRegistered()
-        iter
-      }
-    }.getOrElse(wrappedForLORE)
+    if (metrics.isDefined) {
+      new GpuTaskMetricsRegistrationRDD(wrappedForLORE, metrics.get)
+    } else {
+      wrappedForLORE
+    }
   }
 
   override def stringArgs: Iterator[Any] = super.stringArgs ++ loreArgs
