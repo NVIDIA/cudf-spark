@@ -74,9 +74,12 @@ public class ParquetColumnarInputFile extends BaseColumnarInputFile<ParquetMetad
 
   @Override
   public ParquetMetadata parseFooter(HostMemoryBuffer footerBuffer) throws IOException {
+    NvtxRegistry$.MODULE$.PARQUET_READ_FOOTER().push();
     try (ParquetFileReader reader =
         ParquetFileReader.open(new HMBInputFile(footerBuffer), options)) {
       return reader.getFooter();
+    } finally {
+      NvtxRegistry$.MODULE$.PARQUET_READ_FOOTER().pop();
     }
   }
 

@@ -775,9 +775,7 @@ protected case class GpuParquetFileFilterHandler(
             }
             footer
           case _ =>
-            NvtxRegistry.PARQUET_READ_FOOTER {
-              columnarFile.readFooter()
-            }
+            columnarFile.readFooter()
         }
       } catch {
         case e if GpuParquetCrypto.isColumnarCryptoException(e) =>
