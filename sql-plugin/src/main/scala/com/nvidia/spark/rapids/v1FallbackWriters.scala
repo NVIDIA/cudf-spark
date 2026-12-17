@@ -16,6 +16,8 @@
 
 package com.nvidia.spark.rapids
 
+import com.nvidia.spark.rapids.shims.GpuV1FallbackWritersShims
+
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
@@ -23,6 +25,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connector.catalog.SupportsWrite
 import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.execution.datasources.v2.{LeafV2CommandExec, SupportsV1Write}
+import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
@@ -36,7 +39,8 @@ case class GpuAppendDataExecV1(
     table: SupportsWrite,
     plan: LogicalPlan,
     refreshCache: () => Unit,
-    write: V1Write) extends GpuV1FallbackWriters
+    write: V1Write,
+    output: Seq[Attribute] = Nil) extends GpuV1FallbackWriters
 
 /**
  * GPU version of OverwriteByExpressionExecV1
@@ -55,13 +59,12 @@ case class GpuOverwriteByExpressionExecV1(
     table: SupportsWrite,
     plan: LogicalPlan,
     refreshCache: () => Unit,
-    write: V1Write) extends GpuV1FallbackWriters
+    write: V1Write,
+    output: Seq[Attribute] = Nil) extends GpuV1FallbackWriters
 
 /** GPU version of V1FallbackWriters */
 trait GpuV1FallbackWriters extends LeafV2CommandExec with SupportsV1Write with GpuExec {
   override def supportsColumnar: Boolean = false
-
-  override def output: Seq[Attribute] = Nil
 
   def table: SupportsWrite
 
@@ -69,10 +72,16 @@ trait GpuV1FallbackWriters extends LeafV2CommandExec with SupportsV1Write with G
 
   def write: V1Write
 
+  private lazy val writeMetrics: Map[String, SQLMetric] =
+    GpuV1FallbackWritersShims.createWriteMetrics(sparkContext, write)
+
+  override lazy val additionalMetrics: Map[String, GpuMetric] = GpuMetric.wrap(writeMetrics)
+
   override def run(): Seq[InternalRow] = {
-    writeWithV1(write.toInsertableRelation)
-    refreshCache()
-    Nil
+    GpuV1FallbackWritersShims.runWrite(sparkContext, write, writeMetrics, output) {
+      writeWithV1(write.toInsertableRelation)
+      refreshCache()
+    }
   }
 
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
