@@ -99,7 +99,8 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
   // Checking emitted buffers below cannot detect every native writer state change.
   protected def canRetryGpuOomFromNativeWrite: Boolean = false
 
-  // Optional per-write byte cap to bound temporary device memory inside the native writer.
+  // Optional target per-write byte cap. Batches that cannot be split, including one-row
+  // batches, may exceed it.
   protected def maxWriteBatchBytes: Option[Long] = None
 
   private lazy val debugDumpOutputStream: Option[OutputStream] = try {
@@ -215,19 +216,18 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
     val ceilSplits = (sizeBytes - 1L) / maxBytes + 1L
     val numSplits = math.min(numRows.toLong, ceilSplits).toInt
     val splitIndices = GpuBatchUtils.generateSplitIndices(numRows, numSplits)
-    val cts = withResource(sb.getColumnarBatch()) { cb =>
-      withResource(GpuColumnVector.from(cb)) { tbl =>
-        tbl.contiguousSplit(splitIndices: _*)
-      }
-    }
-    val slices = new Array[SpillableColumnarBatch](cts.length)
-    closeOnExcept(slices) { _ =>
-      withResource(cts) { _ =>
-        for (i <- cts.indices) {
-          val ct = cts(i)
-          cts(i) = null
-          slices(i) = SpillableColumnarBatch(
-            ct, dataTypes, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    closeOnExcept(new Array[SpillableColumnarBatch](numSplits)) { slices =>
+      withResource(sb.getColumnarBatch()) { cb =>
+        withResource(GpuColumnVector.from(cb)) { tbl =>
+          withResource(tbl.contiguousSplit(splitIndices: _*)) { cts =>
+            for (i <- cts.indices) {
+              val ct = cts(i)
+              // The factory consumes ct even if synchronization fails.
+              cts(i) = null
+              slices(i) = SpillableColumnarBatch(
+                ct, dataTypes, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+            }
+          }
         }
       }
       slices
@@ -238,19 +238,26 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
       spillableBatch: SpillableColumnarBatch,
       maxBytes: Long): Array[SpillableColumnarBatch] = {
     if (includeRetry) {
-      val result = new mutable.ArrayBuffer[SpillableColumnarBatch]()
+      // The retry iterator does not own the input yet.
+      val result = closeOnExcept(spillableBatch) { _ =>
+        new mutable.ArrayBuffer[SpillableColumnarBatch]()
+      }
       closeOnExcept(result) { _ =>
         withResource(withRetry(spillableBatch, splitSpillableInHalfByRows) { sb =>
           if (shouldPreSplit(sb, maxBytes)) {
             contiguousSplitBatch(sb, maxBytes)
           } else {
-            Array(sb.incRefCount())
+            val single = new Array[SpillableColumnarBatch](1)
+            single(0) = sb.incRefCount()
+            single
           }
         }) { iter =>
-          iter.foreach(result ++= _)
+          iter.foreach { slices =>
+            ColumnarOutputWriter.transferSlices(slices, reverse = false)(result += _)
+          }
         }
+        result.toArray
       }
-      result.toArray
     } else {
       withRetryNoSplit(spillableBatch) { sb =>
         contiguousSplitBatch(sb, maxBytes)
@@ -271,7 +278,7 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
   def writeSpillableAndClose(spillableBatch: SpillableColumnarBatch): Long = {
     val writeStartTime = System.nanoTime
     val numRows = spillableBatch.numRows()
-    closeOnExcept(spillableBatch) { _ =>
+    val pending = closeOnExcept(spillableBatch) { _ =>
       val cb = withRetryNoSplit[ColumnarBatch] {
         spillableBatch.getColumnarBatch()
       }
@@ -282,27 +289,22 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
         // Otherwise it WILL corrupt writers that generate metadata in this method (like delta)
         statsTrackers.foreach(_.newBatch(path(), cb))
       }
+      mutable.ListBuffer(spillableBatch)
     }
-    val maxBytes = maxWriteBatchBytes.filter(_ > 0)
-    val pending = mutable.ListBuffer(spillableBatch)
     val gpuTime = closeOnExcept(pending) { _ =>
+      val maxBytes = maxWriteBatchBytes.filter(_ > 0)
       var totalGpuTime = 0L
       while (pending.nonEmpty) {
-        val batch = pending.remove(0)
-        if (maxBytes.exists(shouldPreSplit(batch, _))) {
+        if (maxBytes.exists(shouldPreSplit(pending.head, _))) {
           val splitStart = System.nanoTime
           val slices = nvtxId {
-            splitBatchForWrite(batch, maxBytes.get)
+            splitBatchForWrite(pending.remove(0), maxBytes.get)
           }
           totalGpuTime += System.nanoTime - splitStart
-          // Prepend in reverse so slices stay in row order and oversized slices from skewed
-          // variable-width rows are split again before encoding (numRows strictly decreases).
-          var i = slices.length - 1
-          while (i >= 0) {
-            slices(i) +=: pending
-            i -= 1
-          }
+          // Recheck skewed slices before encoding, in the original row order.
+          ColumnarOutputWriter.transferSlices(slices, reverse = true)(_ +=: pending)
         } else {
+          val batch = pending.remove(0)
           totalGpuTime += (if (includeRetry) {
             //TODO: we should really apply the transformations to cast timestamps
             // to the expected types before spilling but we need a SpillableTable
@@ -468,6 +470,19 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
 }
 
 object ColumnarOutputWriter {
+  // The destination owns a slice only after insertion succeeds. On failure, close the rest.
+  private[rapids] def transferSlices(
+      slices: Array[SpillableColumnarBatch],
+      reverse: Boolean)(insert: SpillableColumnarBatch => Unit): Unit = {
+    closeOnExcept(slices) { _ =>
+      val indices = if (reverse) slices.indices.reverse else slices.indices
+      indices.foreach { i =>
+        insert(slices(i))
+        slices(i) = null
+      }
+    }
+  }
+
   // Match the retry and split exceptions recognized by RmmRapidsRetryIterator.withRetry.
   @tailrec
   private def isRetryableByWithRetry(t: Throwable): Boolean = t match {

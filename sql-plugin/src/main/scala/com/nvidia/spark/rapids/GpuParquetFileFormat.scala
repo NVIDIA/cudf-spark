@@ -231,10 +231,9 @@ object GpuParquetFileFormat {
     }
   }
 
-  // Workaround for https://github.com/NVIDIA/cudf/issues/25680: nvCOMP GZIP batched compression
-  // allocates a single scratch buffer scaling to ~15-19x input table size across all row groups
-  // in a write call. Pre-slicing GZIP batches to poolSize / 64 (floored at 64 MiB) keeps peak
-  // device memory around ~30% of the RMM pool on 16 GiB GPUs while leaving 80 GiB GPUs unsplit.
+  // Workaround for https://github.com/NVIDIA/cudf/issues/25680: nvCOMP GZIP scratch grows
+  // with all the pages in one write. Target 1/64 of the RMM pool (at least 64 MiB) to leave
+  // room for compression. An 80 GiB pool keeps the default 1 GiB batch below the 1.25 GiB target.
   private[rapids] val GZIP_PRE_SPLIT_POOL_DIVISOR = 64L
   private[rapids] val GZIP_PRE_SPLIT_MIN_BYTES = 64L * 1024L * 1024L
 

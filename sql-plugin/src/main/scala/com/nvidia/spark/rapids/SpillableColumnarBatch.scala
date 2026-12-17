@@ -387,13 +387,20 @@ object SpillableColumnarBatch {
       ct: ContiguousTable,
       sparkTypes: Array[DataType],
       priority: Long): SpillableColumnarBatch = {
-    closeOnExcept(ct) { _ =>
-      Cuda.DEFAULT_STREAM.sync()
+    fromContiguousTable(ct, sparkTypes, Cuda.DEFAULT_STREAM)
+  }
+
+  private[rapids] def fromContiguousTable(
+      ct: ContiguousTable,
+      sparkTypes: Array[DataType],
+      stream: Cuda.Stream): SpillableColumnarBatch = {
+    val numRows = closeOnExcept(ct) { _ =>
+      stream.sync()
+      ct.getRowCount.toInt
     }
-    new SpillableColumnarBatchFromBufferImpl(
-      SpillableColumnarBatchFromBufferHandle(ct, sparkTypes),
-      ct.getRowCount.toInt,
-      sparkTypes)
+    closeOnExcept(SpillableColumnarBatchFromBufferHandle(ct, sparkTypes)) { handle =>
+      new SpillableColumnarBatchFromBufferImpl(handle, numRows, sparkTypes)
+    }
   }
 }
 

@@ -140,6 +140,8 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
         }
       }
       super.bufferBatchAndClose(batch)
+      // Isolate the pre-split contribution to addGpuTime without skipping encoding or cleanup.
+      0L
     }
 
     def throwOnNextBufferBatchAndClose(exception: Throwable): Unit = {
@@ -1481,7 +1483,7 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
   test("writeSpillableAndClose pre-splits oversized batches and preserves stats and retry") {
     resetMocks()
     includeRetry = true
-    val statsTracker = mock[ColumnarWriteTaskStatsTracker]
+    val statsTracker = mock[GpuWriteTaskStatsTracker]
     val jobTracker = new ColumnarWriteJobStatsTracker {
       override def newTaskInstance(): ColumnarWriteTaskStatsTracker = statsTracker
       override def processStats(stats: Seq[WriteTaskStats], jobCommitTime: Long): Unit = {}
@@ -1502,6 +1504,9 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
       assert(mockOutputWriter.writtenRowCounts == Seq(67, 67, 66))
       assert(mockOutputWriter.writtenFirstColInts == rows200)
       verify(statsTracker, times(1)).newBatch(any(), any())
+      val gpuTime = ArgumentCaptor.forClass(classOf[Long])
+      verify(statsTracker).addGpuTime(gpuTime.capture())
+      assert(gpuTime.getValue > 0L)
     }
     assert(Rmm.getTotalBytesAllocated == allocBefore1)
 
@@ -1514,6 +1519,7 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
       assert(mockOutputWriter.writeSpillableAndClose(sb) == 1L)
       assert(mockOutputWriter.writtenRowCounts == Seq(1))
       assert(mockOutputWriter.writtenFirstColInts == Seq(42))
+      verify(statsTracker).addGpuTime(0L)
     }
     assert(Rmm.getTotalBytesAllocated == allocBefore2)
 
@@ -1563,6 +1569,23 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
       assert(mockOutputWriter.writtenRowCounts.isEmpty)
     }
     assert(Rmm.getTotalBytesAllocated == allocBefore5)
+  }
+
+  test("writeSpillableAndClose closes the input on a non-retryable pre-split failure") {
+    resetMocksWithAndWithoutRetry {
+      val allocBefore = Rmm.getTotalBytesAllocated
+      val cb = buildBatchWithPartitionedCol(1, 2)
+      withColumnarBatchesVerifyClosed(Seq(cb)) {
+        val failure = new IllegalStateException("pre-split failed")
+        mockOutputWriter.maxWriteBatchBytesOverride = Some(1L)
+        mockOutputWriter.throwOnNextPreSplit(failure)
+        val sb = SpillableColumnarBatch(cb, ACTIVE_ON_DECK_PRIORITY)
+        val thrown = intercept[IllegalStateException](mockOutputWriter.writeSpillableAndClose(sb))
+        assert(thrown eq failure)
+        assert(mockOutputWriter.writtenRowCounts.isEmpty)
+      }
+      assert(Rmm.getTotalBytesAllocated == allocBefore)
+    }
   }
 
   test("writeSpillableAndClose re-splits oversized slices from uneven string rows") {
