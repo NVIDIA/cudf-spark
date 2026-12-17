@@ -29,7 +29,8 @@ import ai.rapids.cudf.{ColumnVector, NvtxColor, Scalar}
 import com.nvidia.spark.Retryable
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm._
-import com.nvidia.spark.rapids.RapidsPluginImplicits.ReallyAGpuExpression
+import com.nvidia.spark.rapids.RapidsPluginImplicits.{AutoCloseableProducingSeq, AutoCloseableSeq,
+  ReallyAGpuExpression}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRestoreOnRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.shims.{GpuMergeRowMetricsShims, ShimExpression, ShimUnaryExecNode}
 
@@ -318,7 +319,7 @@ object GpuMergeRowsExec {
     def applyOutputs(
         batch: ColumnarBatch,
         outputDataTypes: Array[DataType]): Seq[ColumnarBatch] = {
-      outputs.map { output =>
+      outputs.safeMap { output =>
         // Spark InternalRow merge actions can have different widths, as with Iceberg row lineage.
         // cuDF concatenation requires equal schemas, so materialize omitted trailing fields.
         val paddedOutput = if (output.length == outputDataTypes.length) {
@@ -536,9 +537,12 @@ class GpuMergeBatchIterator(
           if (writeSummaryEnabled) {
             attemptMetrics.record(instructionExec, filtered.numRows(), sourcePresent)
           }
-          outputs ++= instructionExec.applyOutputs(filtered, outputDataTypes)
-            .map(SpillableColumnarBatch
-              .apply(_, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+          instructionExec.applyOutputs(filtered, outputDataTypes).safeConsume { cb =>
+            val spillable = closeOnExcept(cb) { _ =>
+              SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+            }
+            outputs += spillable
+          }
         }
       }
     }

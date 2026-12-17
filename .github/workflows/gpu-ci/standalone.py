@@ -67,7 +67,7 @@ def active_run(number, sha, run_id, attempt):
         check(left > 0, f"{label}: startup check timed out ({reason})")
         return left
 
-    for delay in (0, 2, 5):
+    for delay in (0, 2, 5, 5, 5, 5):
         if delay:
             check(remaining() > delay, f"{label}: startup check timed out ({reason})")
             time.sleep(delay)
@@ -101,7 +101,7 @@ def active_run(number, sha, run_id, attempt):
             return copy, deadline
         reason = f"run status={status!r}, conclusion={conclusion!r}"
         check(status in ("queued", "requested", "pending", "waiting") and conclusion is None, f"{label}: {reason}")
-    raise ValueError(f"{label}: not active after 3 startup checks ({reason})")
+    raise ValueError(f"{label}: not active after 6 startup checks ({reason})")
 
 
 def active_copy(number, sha, run_id, attempt, *, worker=False, selected=None):
