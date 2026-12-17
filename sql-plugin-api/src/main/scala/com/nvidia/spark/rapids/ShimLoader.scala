@@ -115,6 +115,11 @@ object ShimLoader {
     s"com.nvidia.spark.rapids.$shimId.RapidsShuffleManager"
   }
 
+  def getRapidsPipelinedShuffleManagerClass: String = {
+    initShimProviderIfNeeded()
+    s"com.nvidia.spark.rapids.$shimId.RapidsPipelinedShuffleManager"
+  }
+
   @scala.annotation.tailrec
   private def findURLClassLoader(classLoader: ClassLoader): Option[ClassLoader] = {
     // walk up the classloader hierarchy until we hit a classloader we can mutate
@@ -326,9 +331,17 @@ object ShimLoader {
   )
 
   def newInternalShuffleManager(conf: SparkConf, isDriver: Boolean): Any = {
-    val shuffleClassLoader = getShimClassLoader()
-    val shuffleClassName = "org.apache.spark.sql.rapids.RapidsShuffleInternalManagerBase"
-    val shuffleClass = shuffleClassLoader.loadClass(shuffleClassName)
+    newShuffleManager("org.apache.spark.sql.rapids.RapidsShuffleInternalManagerBase",
+      conf, isDriver)
+  }
+
+  def newInternalPipelinedShuffleManager(conf: SparkConf, isDriver: Boolean): Any = {
+    newShuffleManager("org.apache.spark.sql.rapids.shims.RapidsPipelinedShuffleInternalManager",
+      conf, isDriver)
+  }
+
+  private def newShuffleManager(className: String, conf: SparkConf, isDriver: Boolean): Any = {
+    val shuffleClass = getShimClassLoader().loadClass(className)
     shuffleClass.getConstructor(classOf[SparkConf], java.lang.Boolean.TYPE)
       .newInstance(conf, java.lang.Boolean.valueOf(isDriver))
   }

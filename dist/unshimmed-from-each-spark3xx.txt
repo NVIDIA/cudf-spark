@@ -1,5 +1,7 @@
 com/nvidia/spark/rapids/*/RapidsShuffleManager.class
+com/nvidia/spark/rapids/*/RapidsPipelinedShuffleManager.class
 org/apache/spark/shuffle/RapidsBlockingShuffleManagerBase.class
+org/apache/spark/shuffle/RapidsPipelinedShuffleManagerBase.class
 com/nvidia/spark/rapids/AvroProvider.class
 com/nvidia/spark/rapids/HiveProvider.class
 com/nvidia/spark/rapids/iceberg/IcebergProvider.class
