@@ -94,15 +94,17 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
       }
     }
 
-    def withBatch(values: Seq[java.lang.Long], empty: Seq[Boolean])(
+    def withBatch(values: Seq[java.lang.Long], empty: Seq[Boolean],
+        sumType: DecimalType = inputType)(
         f: org.apache.spark.sql.vectorized.ColumnarBatch => Unit): Unit = {
-      val sumValues = withResource(CudfColumnVector.fromBoxedLongs(values: _*)) { unscaled =>
-        unscaled.castTo(DType.create(DType.DTypeEnum.DECIMAL64, 0))
-      }
+      // decimalFromBoxedLongs takes unscaled values and the cudf raw scale,
+      // which is the negation of the Spark DecimalType scale (scale 0 -> 0).
+      val sumValues =
+        CudfColumnVector.decimalFromBoxedLongs(-sumType.scale, values: _*)
       withResource(sumValues) { _ =>
         withResource(CudfColumnVector.fromBooleans(empty: _*)) { emptyColumn =>
           withResource(new org.apache.spark.sql.vectorized.ColumnarBatch(Array(
-              GpuColumnVector.from(sumValues.incRefCount(), inputType),
+              GpuColumnVector.from(sumValues.incRefCount(), sumType),
               GpuColumnVector.from(emptyColumn.incRefCount(), BooleanType)),
               values.size)) { batch =>
             f(batch)
@@ -163,6 +165,119 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
       }
       for (error <- Seq(cpuNullOverflow, gpuNullOverflow)) {
         assert(error.getMessage.toLowerCase.contains("overflow in sum of decimals"))
+      }
+    }
+
+    // nullOnEmpty = false produces the intermediate (sum, isEmpty) buffer
+    // representation used by postUpdate/postMerge: empty partials must stay
+    // (0, true) — never (null, true) — so a downstream CPU merge cannot see a
+    // null sum, while a defensive (null, true) input normalizes to (0, true)
+    // and (null, false) still signals overflow.
+    def checkGpuRows(values: Seq[java.lang.Long], empty: Seq[Boolean],
+        nullOnOverflow: Boolean, nullOnEmpty: Boolean,
+        expected: Seq[Option[Long]]): Unit = {
+      withBatch(values, empty) { batch =>
+        withResource(GpuCheckOverflowAfterSum(data, isEmpty, decimalType, nullOnOverflow,
+            nullOnEmpty = nullOnEmpty).columnarEval(batch)) { result =>
+          withResource(result.copyToHost()) { host =>
+            val gpu = values.indices.map { index =>
+              if (host.isNullAt(index)) None else Some(host.getLong(index))
+            }
+            assert(gpu == expected, s"gpu=$gpu expected=$expected")
+          }
+        }
+      }
+    }
+
+    // Fast path: the sum column has no nulls, so the (0, true) rows pass
+    // through unchanged without evaluating isEmpty.
+    checkGpuRows(Seq[java.lang.Long](maxValue, 0L), Seq(false, true),
+      nullOnOverflow = false, nullOnEmpty = false,
+      Seq(Some(maxValue), Some(0L)))
+
+    // Slow path, ANSI off (nullOnOverflow = true): out-of-bounds sums become
+    // null, and every isEmpty row — including a defensive (null, true) —
+    // becomes a non-null 0.
+    checkGpuRows(Seq[java.lang.Long](maxValue, overflowValue, null, 0L, null),
+      Seq(false, false, false, true, true),
+      nullOnOverflow = true, nullOnEmpty = false,
+      Seq(Some(maxValue), None, None, Some(0L), Some(0L)))
+
+    // Slow path, ANSI on (nullOnOverflow = false): (null, true) rows are not
+    // overflow and normalize to 0 alongside the genuine (0, true) row.
+    checkGpuRows(Seq[java.lang.Long](maxValue, 0L, null),
+      Seq(false, true, true),
+      nullOnOverflow = false, nullOnEmpty = false,
+      Seq(Some(maxValue), Some(0L), Some(0L)))
+
+    // Overflow detection is unchanged with nullOnEmpty = false: an
+    // out-of-bounds sum still throws the bounds error and a null sum on a
+    // non-empty partial still throws the overflow error.
+    withBatch(Seq[java.lang.Long](maxValue, overflowValue, null),
+        Seq(false, false, true)) { batch =>
+      val gpuOverflow = intercept[ArithmeticException] {
+        withResource(GpuCheckOverflowAfterSum(data, isEmpty, decimalType,
+            nullOnOverflow = false, nullOnEmpty = false)
+            .columnarEval(batch)) { _ => () }
+      }
+      for (error <- Seq(cpuOverflow, gpuOverflow)) {
+        assert(error.getMessage.contains(overflowValue.toString))
+        assert(error.getMessage.toLowerCase.replace(" ", "").contains("decimal(15,0)"))
+      }
+    }
+
+    withBatch(Seq[java.lang.Long](maxValue, null), Seq(false, false)) { batch =>
+      val gpuNullOverflow = intercept[ArithmeticException] {
+        withResource(GpuCheckOverflowAfterSum(data, isEmpty, decimalType,
+            nullOnOverflow = false, nullOnEmpty = false)
+            .columnarEval(batch)) { _ => () }
+      }
+      for (error <- Seq(cpuNullOverflow, gpuNullOverflow)) {
+        assert(error.getMessage.toLowerCase.contains("overflow in sum of decimals"))
+      }
+    }
+
+    // The fast path must not evaluate isEmpty at all: a leaf that throws on
+    // columnarEval proves (0, true) rows pass straight through whenever the
+    // sum column has no nulls.
+    case class ThrowingIsEmpty() extends GpuLeafExpression {
+      override def dataType: DataType = BooleanType
+      override def nullable: Boolean = false
+      override def columnarEval(
+          batch: org.apache.spark.sql.vectorized.ColumnarBatch): GpuColumnVector =
+        throw new AssertionError("isEmpty must not be evaluated on fast path")
+    }
+    val throwingIsEmpty = ThrowingIsEmpty()
+    withBatch(Seq[java.lang.Long](maxValue, 0L), Seq(false, true)) { batch =>
+      withResource(GpuCheckOverflowAfterSum(data, throwingIsEmpty, decimalType,
+          nullOnOverflow = false, nullOnEmpty = false).columnarEval(batch)) { result =>
+        withResource(result.copyToHost()) { host =>
+          val gpu = Seq(0, 1).map { index =>
+            if (host.isNullAt(index)) None else Some(host.getLong(index))
+          }
+          assert(gpu == Seq(Some(maxValue), Some(0L)), s"gpu=$gpu")
+        }
+      }
+    }
+
+    // Non-zero scale: the (null, true) -> 0 normalization must build the
+    // zero scalar at the target decimal's own scale — Decimal(0, 15, 2),
+    // not a scale-0 literal — so both (0, true) and defensive (null, true)
+    // rows yield a non-null unscaled 0 on the slow path.
+    val scaledInputType = DecimalType(18, 2)
+    val scaledData = GpuBoundReference(0, scaledInputType, nullable = true)(
+      ExprId(2), "sumScaled")
+    val scaledDecimalType = DecimalType(15, 2)
+    withBatch(Seq[java.lang.Long](maxValue, 0L, null), Seq(false, true, true),
+        sumType = scaledInputType) { batch =>
+      withResource(GpuCheckOverflowAfterSum(scaledData, isEmpty, scaledDecimalType,
+          nullOnOverflow = false, nullOnEmpty = false).columnarEval(batch)) { result =>
+        withResource(result.copyToHost()) { host =>
+          val gpu = Seq(0, 1, 2).map { index =>
+            if (host.isNullAt(index)) None else Some(host.getLong(index))
+          }
+          assert(gpu == Seq(Some(maxValue), Some(0L), Some(0L)), s"gpu=$gpu")
+        }
       }
     }
     assert(GpuExpressionsUtils.cachedNullVectors.get.size() == cachedNullsBefore)

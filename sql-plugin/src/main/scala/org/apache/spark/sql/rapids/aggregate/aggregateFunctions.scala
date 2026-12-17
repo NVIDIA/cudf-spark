@@ -876,12 +876,13 @@ case class GpuCheckOverflowAfterSum(
     data: Expression,
     isEmpty: Expression,
     dataType: DecimalType,
-    nullOnOverflow: Boolean) extends GpuExpression with ShimExpression {
+    nullOnOverflow: Boolean,
+    nullOnEmpty: Boolean = true) extends GpuExpression with ShimExpression {
 
   override def nullable: Boolean = true
 
   override def toString: String =
-    s"CheckOverflowAfterSum($data, $isEmpty, $dataType, $nullOnOverflow)"
+    s"CheckOverflowAfterSum($data, $isEmpty, $dataType, $nullOnOverflow, $nullOnEmpty)"
 
   override def sql: String = data.sql
 
@@ -906,26 +907,37 @@ case class GpuCheckOverflowAfterSum(
         GpuCast.checkNFixDecimalBounds(dataCol.getBase, dataType, !nullOnOverflow)
       }
       withResource(fixedData) { _ =>
-        withResource(isEmpty.columnarEval(batch)) { isEmptyCol =>
-          val isEmptyBase = isEmptyCol.getBase
-          if (!nullOnOverflow) {
-            // ANSI mode
-            val problem = withResource(fixedData.isNull) { isNull =>
-              withResource(isEmptyBase.not()) { notEmpty =>
-                isNull.and(notEmpty)
-              }
-            }
-            withResource(problem) { _ =>
-              withResource(problem.any()) { anyProblem =>
-                if (anyProblem.isValid && anyProblem.getBoolean) {
-                  throw new ArithmeticException("Overflow in sum of decimals.")
+        if (!nullOnEmpty && !fixedData.hasNulls) {
+          GpuColumnVector.from(fixedData.incRefCount(), dataType)
+        } else {
+          withResource(isEmpty.columnarEval(batch)) { isEmptyCol =>
+            val isEmptyBase = isEmptyCol.getBase
+            if (!nullOnOverflow && fixedData.hasNulls) {
+              // ANSI mode
+              val problem = withResource(fixedData.isNull) { isNull =>
+                withResource(isEmptyBase.not()) { notEmpty =>
+                  isNull.and(notEmpty)
                 }
               }
+              withResource(problem) { _ =>
+                withResource(problem.any()) { anyProblem =>
+                  if (anyProblem.isValid && anyProblem.getBoolean) {
+                    throw new ArithmeticException("Overflow in sum of decimals.")
+                  }
+                }
+              }
+              // No problems fall through...
             }
-            // No problems fall through...
-          }
-          withResource(GpuScalar.from(null, dataType)) { nullScale =>
-            GpuColumnVector.from(isEmptyBase.ifElse(nullScale, fixedData), dataType)
+            if (nullOnEmpty) {
+              withResource(GpuScalar.from(null, dataType)) { nullScale =>
+                GpuColumnVector.from(isEmptyBase.ifElse(nullScale, fixedData), dataType)
+              }
+            } else {
+              withResource(GpuScalar.from(Decimal(0, dataType.precision, dataType.scale),
+                dataType)) { zeroScalar =>
+                GpuColumnVector.from(isEmptyBase.ifElse(zeroScalar, fixedData), dataType)
+              }
+            }
           }
         }
       }
@@ -1258,7 +1270,8 @@ abstract class GpuDecimalSum(
 
   override lazy val postUpdate: Seq[Expression] = CurrentOrigin.withOrigin(capturedOrigin) {
     if (failOnErrorOverride) {
-      Seq(GpuCheckOverflowAfterSum(updateSum.attr, updateIsEmpty.attr, dt, !failOnErrorOverride),
+      Seq(GpuCheckOverflowAfterSum(updateSum.attr, updateIsEmpty.attr, dt,
+        !failOnErrorOverride, nullOnEmpty = false),
         updateIsEmpty.attr)
     } else {
       Seq(updateSum.attr, updateIsEmpty.attr)
@@ -1285,7 +1298,8 @@ abstract class GpuDecimalSum(
     val mergedSum = GpuIf(mergeIsOverflow.attr, GpuLiteral.create(null, dt), mergeSum.attr)
     if (failOnErrorOverride) {
       Seq(
-        GpuCheckOverflowAfterSum(mergedSum, mergeIsEmpty.attr, dt, !failOnErrorOverride),
+        GpuCheckOverflowAfterSum(mergedSum, mergeIsEmpty.attr, dt, !failOnErrorOverride,
+          nullOnEmpty = false),
         mergeIsEmpty.attr)
     } else {
       Seq(mergedSum, mergeIsEmpty.attr)

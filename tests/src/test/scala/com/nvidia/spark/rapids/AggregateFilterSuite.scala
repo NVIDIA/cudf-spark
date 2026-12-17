@@ -27,8 +27,9 @@ import org.apache.spark.sql.catalyst.expressions.NamedExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
+import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.rapids.aggregate.{GpuAggregateFunction, GpuBasicDecimalSum,
-  GpuDecimalSumIsOverflow, GpuFirst, GpuLast}
+  GpuDecimal128Sum, GpuDecimalSumIsOverflow, GpuFirst, GpuLast}
 import org.apache.spark.sql.types.{BooleanType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -832,6 +833,238 @@ class AggregateFilterSuite extends GpuUnitTests {
     setupT2s,
     "SELECT sum(CAST(s AS DECIMAL(12, 2))) FILTER (WHERE acc) FROM t2s",
     conf = ansiOff)
+
+  // ---------------------------------------------------------------------
+  // Case 2d: DECIMAL64 (GpuBasicDecimalSum) empty-partial buffers must stay
+  // (0, true) — never (null, true) — through postUpdate/postMerge so the CPU
+  // final merge in replaceMode=partial cannot see a null sum (P1 on
+  // NVIDIA/cudf-spark#17535). ansi=true keeps the overflow-checked path and
+  // the excluded rules keep the review's exact plan shape: no AQE, no
+  // ConstantFolding/ConvertToLocalRelation/DecimalAggregates rewrites.
+  // ---------------------------------------------------------------------
+
+  private def p1AggConf(mode: String, ansi: Boolean,
+      batchSizeBytes: Option[String] = None): SparkConf = {
+    val conf = new SparkConf()
+      .set("spark.sql.shuffle.partitions", "4")
+      .set("spark.sql.adaptive.enabled", "false")
+      .set("spark.sql.ansi.enabled", ansi.toString)
+      .set("spark.rapids.sql.hashAgg.replaceMode", mode)
+      .set("spark.sql.optimizer.excludedRules",
+        "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation," +
+        "org.apache.spark.sql.catalyst.optimizer.ConstantFolding," +
+        "org.apache.spark.sql.catalyst.optimizer.DecimalAggregates")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key, nonGpuOps)
+    batchSizeBytes.foreach(b => conf.set("spark.rapids.sql.batchSizeBytes", b))
+    conf
+  }
+
+  private val decimal64PartialP1 = p1AggConf("partial", ansi = true)
+  private val decimal64PartialP1MultiBatch =
+    p1AggConf("partial", ansi = true, Some("128"))
+  private val decimal64FinalP1 = p1AggConf("final", ansi = true)
+  private val decimal128PartialP1 = p1AggConf("partial", ansi = true)
+
+  /**
+   * Like [[compareSqlWithGpuAggExpr]] but for split aggregate modes: asserts
+   * the GPU plan contains a `GpuHashAggregateExec` running `gpuMode` with the
+   * expected aggregate function AND a CPU `HashAggregateExec` running
+   * `cpuMode`, then compares CPU/GPU results.
+   */
+  private def compareSqlSplitAgg(testName: String,
+      setup: SparkSession => Unit,
+      query: String,
+      conf: SparkConf,
+      expectedAggClass: Class[_ <: GpuAggregateFunction],
+      gpuMode: AggregateMode,
+      cpuMode: AggregateMode): Unit = {
+    test(testName) {
+      val cpu = Try(collectSql(conf, setup, query, useGpu = false)._1)
+      val gpu = Try(withGpuSparkSession({ spark =>
+        setup(spark)
+        val df = spark.sql(query)
+        val plan = df.queryExecution.executedPlan
+        val hasGpuAgg = plan.collect { case e: GpuHashAggregateExec => e }
+          .exists(_.aggregateExpressions.exists { aggExpr =>
+            aggExpr.mode == gpuMode &&
+              expectedAggClass.isInstance(aggExpr.origAggregateFunction)
+          })
+        assert(hasGpuAgg,
+          s"GPU plan does not contain ${expectedAggClass.getSimpleName} " +
+            s"mode=$gpuMode for query:\n$query\n$plan")
+        val hasCpuAgg = plan.collect {
+          case h: HashAggregateExec
+              if h.aggregateExpressions.exists(_.mode == cpuMode) => h
+        }.nonEmpty
+        assert(hasCpuAgg,
+          s"GPU plan does not contain a CPU HashAggregateExec mode=$cpuMode " +
+            s"for query:\n$query\n$plan")
+        df.collect()
+      }, conf))
+      (cpu, gpu) match {
+        case (Success(cpuRows), Success(gpuRows)) =>
+          compareResults(true, 0.0, cpuRows, gpuRows)
+        case (Success(cpuRows), Failure(e)) =>
+          fail(s"CPU returned ${describeRows(cpuRows)} but GPU threw " +
+            s"${describeFailure(e)} for query:\n$query")
+        case (Failure(e), Success(gpuRows)) =>
+          fail(s"CPU threw ${describeFailure(e)} but GPU returned " +
+            s"${describeRows(gpuRows)} for query:\n$query")
+        case (Failure(e1), Failure(e2)) =>
+          fail(s"both engines threw for query:\n$query\n" +
+            s"  cpu: ${describeFailure(e1)}\n" +
+            s"  gpu: ${describeFailure(e2)}")
+      }
+    }
+  }
+
+  // The review's exact P1 repro: GPU partial -> CPU final with ANSI on.
+  // Empty-filtered partitions (id < 50) must hand (0, true) buffers to the
+  // CPU final merge, not (null, true).
+  compareSqlSplitAgg("2d decimal64(8,2) sum FILTER partial->final p1 repro",
+    setupT2d,
+    "SELECT sum(d8) FILTER (WHERE id >= 50) FROM t2d",
+    decimal64PartialP1,
+    classOf[GpuBasicDecimalSum], Partial, Final)
+
+  // Tiny batches force multiple update batches inside the GPU partial whose
+  // internal merge (postMerge) also emits (0, true) before the CPU final.
+  compareSqlSplitAgg("2d decimal64(8,2) sum FILTER multi-batch partial->final",
+    setupT2d,
+    "SELECT sum(d8) FILTER (WHERE id >= 50) FROM t2d",
+    decimal64PartialP1MultiBatch,
+    classOf[GpuBasicDecimalSum], Partial, Final)
+
+  compareSqlSplitAgg("2d decimal64(8,2) sum FILTER groupBy partial->final",
+    setupT2d,
+    "SELECT k, sum(d8) FILTER (WHERE id >= 50) FROM t2d GROUP BY k ORDER BY k",
+    decimal64PartialP1,
+    classOf[GpuBasicDecimalSum], Partial, Final)
+
+  // CPU partial -> GPU final: the GPU merge consumes CPU-produced
+  // (sum, isEmpty) buffers through preMerge/postMerge.
+  compareSqlSplitAgg("2d decimal64(8,2) sum FILTER final->partial",
+    setupT2d,
+    "SELECT sum(d8) FILTER (WHERE id >= 50) FROM t2d",
+    decimal64FinalP1,
+    classOf[GpuBasicDecimalSum], Final, Partial)
+
+  compareSqlSplitAgg("2d decimal64(8,2) sum FILTER groupBy final->partial",
+    setupT2d,
+    "SELECT k, sum(d8) FILTER (WHERE id >= 50) FROM t2d GROUP BY k ORDER BY k",
+    decimal64FinalP1,
+    classOf[GpuBasicDecimalSum], Final, Partial)
+
+  // Every partition rejects every row -> all partials are (0, true) and the
+  // final result must still be NULL on both engines. Split-agg assertions
+  // pin the GPU partial / CPU final plan shape as well.
+  compareSqlSplitAgg("2d decimal64(8,2) sum FILTER all rows rejected partial mode",
+    setupT2d,
+    "SELECT sum(d8) FILTER (WHERE id < 0) FROM t2d",
+    decimal64PartialP1,
+    classOf[GpuBasicDecimalSum], Partial, Final)
+
+  compareSqlSplitAgg("2d decimal64(8,2) sum FILTER all rows rejected final mode",
+    setupT2d,
+    "SELECT sum(d8) FILTER (WHERE id < 0) FROM t2d",
+    decimal64FinalP1,
+    classOf[GpuBasicDecimalSum], Final, Partial)
+
+  // Empty input: range(0, 0, 1, 4) yields four 0-row partitions, so every
+  // GPU partial emits an empty buffer and the CPU final still returns NULL.
+  private def setupT2dEmpty(spark: SparkSession): Unit =
+    spark.range(0, 0, 1, 4).selectExpr(
+      "id",
+      "CAST(id AS DECIMAL(8, 2)) AS d8"
+    ).createOrReplaceTempView("t2d_empty")
+
+  compareSqlSplitAgg("2d decimal64(8,2) sum FILTER empty input partial->final",
+    setupT2dEmpty,
+    "SELECT sum(d8) FILTER (WHERE id >= 50) FROM t2d_empty",
+    decimal64PartialP1,
+    classOf[GpuBasicDecimalSum], Partial, Final)
+
+  // ANSI off keeps the same split plan; postUpdate/postMerge skip the
+  // overflow check but still pass nullOnEmpty = false buffers along.
+  compareSqlSplitAgg("2d decimal64(8,2) sum FILTER ansi off partial->final",
+    setupT2d,
+    "SELECT sum(d8) FILTER (WHERE id >= 50) FROM t2d",
+    p1AggConf("partial", ansi = false),
+    classOf[GpuBasicDecimalSum], Partial, Final)
+
+  // DECIMAL(5,2) -> DECIMAL(15,2) is the other DECIMAL64 widening shape.
+  private def setupT2e(spark: SparkSession): Unit =
+    spark.range(0, 100, 1, 4).selectExpr(
+      "id",
+      "CAST(id / 10 AS INT) AS k",
+      "CAST(id AS DECIMAL(5, 2)) AS d5"
+    ).createOrReplaceTempView("t2e")
+
+  compareSqlSplitAgg("2d decimal64(5,2) sum FILTER partial->final",
+    setupT2e,
+    "SELECT sum(d5) FILTER (WHERE id >= 50) FROM t2e",
+    decimal64PartialP1,
+    classOf[GpuBasicDecimalSum], Partial, Final)
+
+  compareSqlSplitAgg("2d decimal64(5,2) sum FILTER groupBy partial->final",
+    setupT2e,
+    "SELECT k, sum(d5) FILTER (WHERE id >= 50) FROM t2e GROUP BY k ORDER BY k",
+    decimal64PartialP1,
+    classOf[GpuBasicDecimalSum], Partial, Final)
+
+  compareSqlSplitAgg("2d decimal64(5,2) sum FILTER final->partial",
+    setupT2e,
+    "SELECT sum(d5) FILTER (WHERE id >= 50) FROM t2e",
+    decimal64FinalP1,
+    classOf[GpuBasicDecimalSum], Final, Partial)
+
+  // DECIMAL(12,2) -> DECIMAL(22,2) takes GpuDecimal128Sum, whose chunked
+  // postUpdate/postMerge already emits (0, true); verify it still merges
+  // cleanly through the CPU final in partial mode.
+  compareSqlSplitAgg("2d decimal128(12,2) sum FILTER partial->final",
+    setupT2a,
+    "SELECT sum(d) FILTER (WHERE id >= 50) FROM t2a",
+    decimal128PartialP1,
+    classOf[GpuDecimal128Sum], Partial, Final)
+
+  compareSqlSplitAgg("2d decimal128(12,2) sum FILTER groupBy partial->final",
+    setupT2b,
+    "SELECT k, sum(d) FILTER (WHERE id >= 50) FROM t2b GROUP BY k ORDER BY k",
+    decimal128PartialP1,
+    classOf[GpuDecimal128Sum], Partial, Final)
+
+  // DECIMAL(5,2) cannot overflow its DECIMAL(15,2) sum with feasible row
+  // counts, so overflow is injected through the accepted rows' CAST: ids
+  // >= 1000 do not fit DECIMAL(5,2) and ANSI mode must throw while the
+  // all-rejected leading partitions still produce (0, true) buffers.
+  // range(0, 2000, 1, 4) -> partitions [0,500) [500,1000) [1000,1500)
+  // [1500,2000): the first two reject every row for id >= 1000.
+  private def setupRangeBig(spark: SparkSession): Unit =
+    spark.range(0, 2000, 1, 4).createOrReplaceTempView("rngbig")
+
+  compareSqlThrows("2d decimal64(5,2) sum FILTER cast overflow on accepted rows",
+    setupRangeBig,
+    "SELECT sum(CAST(id AS DECIMAL(5, 2))) FILTER (WHERE id >= 1000) FROM rngbig",
+    conf = decimal64PartialP1)
+
+  // ---------------------------------------------------------------------
+  // Case 2e: first/last on MapType exercises GpuFirstLastBase's packed
+  // struct merge with a nested physical column type.
+  // ---------------------------------------------------------------------
+
+  private def setupT2m(spark: SparkSession): Unit =
+    spark.range(0, 20, 1, 4).selectExpr(
+      "id",
+      "map('k', id) AS m",
+      "id >= 15 AS acc"
+    ).createOrReplaceTempView("t2m")
+
+  // acc = id >= 15 leaves only partition 3 with accepted rows -> the
+  // first/last maps are deterministic on both engines.
+  compareSql("2e first/last FILTER map type",
+    setupT2m,
+    """SELECT first(m) FILTER (WHERE acc), last(m) FILTER (WHERE acc)
+       |FROM t2m""".stripMargin)
 
   // ---------------------------------------------------------------------
   // Case 3a: reduction percentile(v, 0.5, freq) FILTER
