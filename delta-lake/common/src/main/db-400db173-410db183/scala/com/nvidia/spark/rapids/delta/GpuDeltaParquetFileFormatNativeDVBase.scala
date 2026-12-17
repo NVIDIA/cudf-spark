@@ -64,8 +64,8 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkVect
 import org.apache.spark.util.SerializableConfiguration
 
 /** Optional metadata columns emitted by cuDF's Parquet deletion-vector reader. */
-private case class DeletionVectorOutputColumns(rowIndexColumn: Option[Int] = None) {
-  def needsRowIndex: Boolean = rowIndexColumn.isDefined
+private case class DeletionVectorOutputColumns(rowIndexColumnIndex: Option[Int] = None) {
+  def needsRowIndex: Boolean = rowIndexColumnIndex.isDefined
 
   /**
    * Replaces the synthetic row-index placeholder after Parquet schema evolution. cuDF prepends
@@ -83,7 +83,7 @@ private case class DeletionVectorOutputColumns(rowIndexColumn: Option[Int] = Non
         withResource(table) { tableToClose =>
           require(rowIndexToClose.isDefined,
             "cuDF row-index output does not match the requested metadata columns")
-          val outputIndex = rowIndexColumn.get
+          val outputIndex = rowIndexColumnIndex.get
           require(outputIndex >= 0 && outputIndex < tableToClose.getNumberOfColumns,
             s"Metadata column index $outputIndex is outside the " +
               s"${tableToClose.getNumberOfColumns}-column output")
@@ -1134,7 +1134,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
             GpuSemaphore.acquireIfNecessary(TaskContext.get())
             withResource(GpuParquetUtils.buildRowIndexColumn(ranges)) { indexes =>
               val columns = schema.fields.zipWithIndex.safeMap { case (field, index) =>
-                if (outputColumns.rowIndexColumn.contains(index)) {
+                if (outputColumns.rowIndexColumnIndex.contains(index)) {
                   GpuColumnVector.from(indexes.incRefCount(), field.dataType)
                     .asInstanceOf[SparkVector]
                 } else {

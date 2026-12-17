@@ -1671,7 +1671,7 @@ case class GpuParquetPartitionReaderFactory(
     metrics: Map[String, GpuMetric],
     @transient params: Map[String, String],
     hybridScanAllowed: Boolean = false,
-    rowIndexColumn: Int = -1)
+    rowIndexColumnIndex: Int = -1)
   extends GpuParquetPartitionReaderFactoryBase(
     sqlConf, broadcastedConf, dataSchema, readDataSchema, partitionSchema,
     rapidsConf, metrics, params) with Logging {
@@ -1724,12 +1724,12 @@ case class GpuParquetPartitionReaderFactory(
       file: PartitionedFile,
       conf: Configuration): PartitionReader[ColumnarBatch] = {
     val startTime = System.nanoTime()
-    val singleFileInfo = if (rowIndexColumn < 0) {
+    val singleFileInfo = if (rowIndexColumnIndex < 0) {
       filterHandler.filterBlocks(fileIO, footerReadType, file, conf, filters, readDataSchema)
     } else {
       // A generated row index has no physical column. The Java footer reader preserves
       // individual row groups even when none of the requested columns is stored in the file.
-      val physicalSchema = StructType(readDataSchema.fields.patch(rowIndexColumn, Nil, 1))
+      val physicalSchema = StructType(readDataSchema.fields.patch(rowIndexColumnIndex, Nil, 1))
       filterHandler.filterBlocks(fileIO, ParquetFooterReaderType.JAVA, file, conf, filters,
         physicalSchema)
     }
@@ -1743,7 +1743,7 @@ case class GpuParquetPartitionReaderFactory(
       useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate, compressCfg,
       metrics, singleFileInfo.dateRebaseMode,
       singleFileInfo.timestampRebaseMode, singleFileInfo.hasInt96Timestamps, readUseFieldId,
-      rowIndexColumn)
+      rowIndexColumnIndex)
   }
 }
 
@@ -3862,7 +3862,7 @@ abstract class AbstractParquetPartitionReader(
     override val compressCfg: CpuCompressionConfig,
     override val execMetrics: Map[String, GpuMetric],
     useFieldId: Boolean,
-    rowIndexColumn: Int = -1) extends FilePartitionReaderBase(conf, execMetrics)
+    rowIndexColumnIndex: Int = -1) extends FilePartitionReaderBase(conf, execMetrics)
   with ParquetPartitionReaderBase {
 
   private val blockIterator:  BufferedIterator[BlockMetaData] = clippedBlocks.iterator.buffered
@@ -3921,7 +3921,7 @@ abstract class AbstractParquetPartitionReader(
           batch
         }
       }
-      if (rowIndexColumn < 0) batches else populateRowIndexes(batches, currentChunkedBlocks)
+      if (rowIndexColumnIndex < 0) batches else populateRowIndexes(batches, currentChunkedBlocks)
     }
   }
 
@@ -3961,7 +3961,7 @@ abstract class AbstractParquetPartitionReader(
               withResource(GpuColumnVector.from(
                   GpuParquetUtils.buildRowIndexColumn(ranges), LongType)) { rowIndexes =>
                 val columns = Array.tabulate(input.numCols())(input.column)
-                columns(rowIndexColumn) = rowIndexes
+                columns(rowIndexColumnIndex) = rowIndexes
                 GpuColumnVector.incRefCounts(new ColumnarBatch(columns, input.numRows()))
               }
             }
@@ -4030,11 +4030,11 @@ class ParquetPartitionReader(
     timestampRebaseMode: DateTimeRebaseMode,
     hasInt96Timestamps: Boolean,
     useFieldId: Boolean,
-    rowIndexColumn: Int = -1) extends AbstractParquetPartitionReader(
+    rowIndexColumnIndex: Int = -1) extends AbstractParquetPartitionReader(
   fileIO, conf, split, filePath, clippedBlocks, clippedParquetSchema, isSchemaCaseSensitive,
   readDataSchema, partitionSchema, debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows,
   maxReadBatchSizeBytes, targetBatchSizeBytes, skipReadEstimate, compressCfg, execMetrics,
-  useFieldId, rowIndexColumn) {
+  useFieldId, rowIndexColumnIndex) {
 
   override protected def readBuffer(
       parquetOpts: ParquetOptions,

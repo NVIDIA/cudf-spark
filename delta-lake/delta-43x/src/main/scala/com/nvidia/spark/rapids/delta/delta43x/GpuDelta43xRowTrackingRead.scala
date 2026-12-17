@@ -73,14 +73,14 @@ private[delta43x] case class GpuDelta43xRowTrackingRead(
       metrics: Map[String, GpuMetric],
       options: Map[String, String]): GpuParquetPartitionReaderFactory = {
     // A scan copied for range sampling can prune or move the generated column.
-    val rowIndexColumn = readDataSchema.fields.indexWhere {
+    val rowIndexColumnIndex = readDataSchema.fields.indexWhere {
       case FileSourceGeneratedMetadataStructField(_, internalName) =>
         internalName == ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME
       case _ => false
     }
     GpuParquetPartitionReaderFactory(sqlConf, broadcastedConf, dataSchema, readDataSchema,
       partitionSchema, filters.toArray, rapidsConf, metrics, options,
-      rowIndexColumn = rowIndexColumn)
+      rowIndexColumnIndex = rowIndexColumnIndex)
   }
 
   override def buildReaderWithPartitionValuesAndMetrics(
