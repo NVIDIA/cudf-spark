@@ -551,40 +551,23 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
     .createWithDefault(false)
 
   val RECLAIM_ON_QUERY_END = conf("spark.cudf.memory.cleanup.queryEnd")
-    .doc("A comma-separated list of what the plugin frees when a SQL query ends, empty by " +
-      "default: shuffle, broadcast, or both. Each takes effect only when " +
-      "spark.cudf.shuffle.mode is UCX, the RAPIDS Shuffle Manager is configured and " +
-      "spark.cudf.sql.mode is executeOnGPU, and never on Databricks. Any other setup logs one " +
-      "warning for each name and frees nothing for it. broadcast makes each executor free its " +
-      "copy of a GPU broadcast exchange's data, on the GPU and in host memory, within about a " +
-      "second of Spark's ContextCleaner cleaning the broadcast, instead of at the executor's " +
-      "own garbage collection. The cleaner finds a broadcast only after a garbage collection " +
-      "on the driver, so broadcast also makes the driver force one about a second after each " +
-      "SQL query ends, at most one every 10 seconds, as " +
-      "spark.cudf.memory.cleanup.queryEnd.driverGcDelay and " +
-      "spark.cudf.memory.cleanup.queryEnd.driverGcMinInterval set. The driver forces none " +
-      "while no GPU broadcast awaits its cleaning and none was cleaned since its last forced " +
-      "collection. broadcast also needs spark.cleaner.referenceTracking and " +
-      "spark.cleaner.referenceTracking.blocking " +
-      "at their default, true. shuffle makes the RAPIDS Shuffle Manager reclaim each GPU " +
-      "shuffle once the SQL query that wrote it has ended: the executors free the shuffle's " +
-      "buffers, and the driver clears its map outputs and keeps the shuffle registered. " +
-      "Name shuffle only when queries run one at " +
-      "a time, share no DataFrame and return no results through toLocalIterator, as in a power " +
-      "test that runs independent queries one after another. A shuffle waits for Spark's own " +
-      "cleanup, as it does when the list leaves shuffle out, when Spark marks its map stage " +
-      "indeterminate, as for repartition(n) without columns, when Delta Lake's optimized write " +
-      "builds it, or when its query computes it from a nondeterministic expression such as " +
-      "rand() or uuid(), a sample, a limit, or an RDD. A later action that reuses a DataFrame " +
-      "reruns the map stage of each reclaimed shuffle it reads. The driver clears a shuffle's " +
-      "map outputs shortly after its query ends, and an action that judged the shuffle " +
-      "available before that clear can read part of its old output and rerun the rest. Such " +
-      "an action can be a second action on the same DataFrame, a concurrent query that shares " +
-      "it, or toLocalIterator, whose jobs run after its query ends. That action then returns " +
-      "duplicated or missing rows if the shuffle depends on input order, as first(), last() or " +
-      "row_number() over ties can. Its fetch failure can also make Spark drop every map output " +
-      "on that executor, so a concurrent query that reads a GPU round-robin shuffle there can " +
-      "fail. Leave shuffle out for such workloads.")
+    .doc("Defines what is freed at the end of each SQL execution, and takes effect only in UCX " +
+      "shuffle mode, never on Databricks. It accepts a comma-separated list: broadcast, shuffle, " +
+      "or empty, which is the default. When these conditions are not met, it is disabled: it " +
+      "logs a warning and frees nothing, and freeing a GPU broadcast on the executors takes two " +
+      "garbage collections, one on the driver and one on the executor. broadcast: each executor " +
+      "frees its GPU and host copies of a GPU broadcast within a short delay after Spark's " +
+      "ContextCleaner cleans it. So that the cleaner finds the broadcasts, the driver forces a " +
+      "garbage collection after SQL executions end, while a GPU broadcast awaits cleaning, with " +
+      "the delay and minimum interval that spark.cudf.memory.cleanup.queryEnd.driverGcDelay and " +
+      "spark.cudf.memory.cleanup.queryEnd.driverGcMinInterval set. broadcast requires " +
+      "spark.cleaner.referenceTracking and spark.cleaner.referenceTracking.blocking to be true, " +
+      "their default. shuffle: each executor frees the buffers of a GPU shuffle at the end of " +
+      "the SQL execution that wrote it, and a later action that reads the shuffle reruns its map " +
+      "stage. Use shuffle only when SQL executions run one at a time, share no DataFrame and do " +
+      "not call toLocalIterator. Otherwise a query that reads a freed shuffle can return " +
+      "duplicated or missing rows, or fail. Some shuffles are left to Spark's own cleanup, such " +
+      "as those whose rerun might not reproduce their output.")
     .internal()
     .startupOnly()
     .stringConf

@@ -282,6 +282,12 @@ class ShuffleCleanupManager(
    * every executor to reclaim each one that the driver held up to `watermark`. It returns at
    * once, and the manager's thread does the work.
    *
+   * The clear can cross a job that judged a shuffle available just before it: a second action on
+   * the same DataFrame, a concurrent query that shares the shuffle, or a job of toLocalIterator.
+   * That job reads part of the old output and reruns the rest, so a map side that depends on
+   * input order returns duplicated or missing rows, and its fetch failure can drop the other map
+   * outputs on that executor.
+   *
    * @param executionId the SQL execution that wrote the shuffles
    * @param shuffleIds the shuffles to reclaim
    * @param watermark the largest task id seen before the execution ended
