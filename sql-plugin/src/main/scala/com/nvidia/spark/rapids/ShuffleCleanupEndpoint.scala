@@ -40,12 +40,16 @@ import org.apache.spark.sql.rapids.GpuShuffleEnv
  * @param ucxReclaimer when set, the endpoint polls for UCX reclaims through it, in place of the
  *                     MULTITHREADED cleanup
  * @param executorService runs the polls, by default on one daemon thread on the executor's GPU
+ * @param multithreadedCatalog finds the MULTITHREADED catalog to clean up, by default the one of
+ *                             `GpuShuffleEnv`
  */
 class ShuffleCleanupEndpoint(
     pluginContext: PluginContext,
     pollIntervalMs: Long = 1000,
     ucxReclaimer: Option[UcxCatalogReclaimer] = None,
-    executorService: ScheduledExecutorService = ShuffleCleanupEndpoint.newPollThread())
+    executorService: ScheduledExecutorService = ShuffleCleanupEndpoint.newPollThread(),
+    multithreadedCatalog: () => Option[MultithreadedShuffleBufferCatalog] =
+      () => GpuShuffleEnv.getMultithreadedCatalog)
   extends Logging with AutoCloseable {
 
   private val executorId: String = pluginContext.executorID()
@@ -139,7 +143,7 @@ class ShuffleCleanupEndpoint(
    * Process cleanup for the given shuffle IDs and report statistics.
    */
   private def processCleanup(shuffleIds: Array[Int]): Unit = {
-    val catalog = GpuShuffleEnv.getMultithreadedCatalog
+    val catalog = multithreadedCatalog()
     if (catalog.isEmpty) {
       logDebug("MultithreadedShuffleBufferCatalog not available, skipping cleanup")
       reportStats(shuffleIds.map(ShuffleCleanupStats.acknowledgment))
@@ -260,7 +264,7 @@ class ShuffleCleanupEndpoint(
    * Called during executor shutdown to ensure no data is left behind.
    */
   private def finalCleanup(): Unit = {
-    val catalog = GpuShuffleEnv.getMultithreadedCatalog
+    val catalog = multithreadedCatalog()
     if (catalog.isEmpty) {
       return
     }

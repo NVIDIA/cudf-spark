@@ -32,7 +32,8 @@ import org.apache.spark.api.plugin.PluginContext
 /**
  * Tests of `ShuffleCleanupEndpoint` in both its modes: a UCX endpoint's reclaim polls and their
  * stop at close, the wait in `close()` for the poll thread in each mode, each mode's JVM shutdown
- * hook, and the poll's error handling. MULTITHREADED's poll and final cleanup are not tested here.
+ * hook, the poll's error handling, and the reports that a MULTITHREADED poll and final cleanup
+ * send to the driver.
  */
 class ShuffleCleanupEndpointSuite extends AnyFunSuite {
   private val awaitSeconds = 30L
@@ -96,9 +97,12 @@ class ShuffleCleanupEndpointSuite extends AnyFunSuite {
       ctx: PluginContext,
       reclaimer: Option[UcxCatalogReclaimer],
       scheduler: ScheduledThreadPoolExecutor,
-      release: () => Unit = () => ())(body: ShuffleCleanupEndpoint => Unit): Unit = {
+      release: () => Unit = () => (),
+      catalog: Option[MultithreadedShuffleBufferCatalog] = None)(
+      body: ShuffleCleanupEndpoint => Unit): Unit = {
     val endpoint = new ShuffleCleanupEndpoint(ctx, pollIntervalMs = 10,
-      ucxReclaimer = reclaimer, executorService = scheduler)
+      ucxReclaimer = reclaimer, executorService = scheduler,
+      multithreadedCatalog = () => catalog)
     try {
       endpoint.start()
       body(endpoint)
@@ -370,5 +374,79 @@ class ShuffleCleanupEndpointSuite extends AnyFunSuite {
     }
     assertResult(1, lines.mkString("\n"))(
       lines.count(_.contains("stops after a fatal error")))
+  }
+
+  /**
+   * A plugin context for executor 1, whose first MULTITHREADED poll returns `shuffleIds` and
+   * whose later polls return none. It adds each message it sends to `sent`, and counts down
+   * `reported` then.
+   */
+  private def multithreadedContext(
+      shuffleIds: Array[Int],
+      sent: ConcurrentLinkedQueue[AnyRef],
+      reported: CountDownLatch = new CountDownLatch(1)): PluginContext = {
+    val ctx = mock[PluginContext]
+    when(ctx.executorID()).thenReturn("1")
+    when(ctx.ask(RapidsShuffleCleanupPollMsg("1"))).thenReturn(
+      RapidsShuffleCleanupResponseMsg(shuffleIds), RapidsShuffleCleanupResponseMsg(Array.empty))
+    doAnswer(invocation => {
+      sent.add(invocation.getArgument[AnyRef](0))
+      reported.countDown()
+      null
+    }).when(ctx).send(any[AnyRef]())
+    ctx
+  }
+
+  /**
+   * A catalog where shuffle 1 has a published empty map output, and shuffle 2 is registered
+   * without any output.
+   */
+  private def catalogWithEmptyOutput(): MultithreadedShuffleBufferCatalog = {
+    val catalog = new MultithreadedShuffleBufferCatalog()
+    catalog.registerShuffle(1)
+    catalog.publishMapOutputOrFail(1, 0L, new MapOutputSegments.Builder().build(), 2)
+    catalog.registerShuffle(2)
+    catalog
+  }
+
+  private def cleanupReports(
+      sent: ConcurrentLinkedQueue[AnyRef]): List[(String, List[ShuffleCleanupStats])] =
+    sent.asScala.toList.map {
+      case RapidsShuffleCleanupStatsMsg(executorId, stats) => (executorId, stats.toList)
+      case other => fail(s"sent $other")
+    }
+
+  test("a MULTITHREADED poll reports a measured empty output, and only acknowledges a shuffle " +
+      "with no output") {
+    val sent = new ConcurrentLinkedQueue[AnyRef]()
+    val reported = new CountDownLatch(1)
+    val ctx = multithreadedContext(Array(1, 2, 3), sent, reported)
+    withEndpoint(ctx, None, newScheduler(), catalog = Some(catalogWithEmptyOutput())) { _ =>
+      assert(reported.await(awaitSeconds, TimeUnit.SECONDS), "the poll never reported")
+    }
+    assertResult(List(("1", List(
+      ShuffleCleanupStats(1, 0L, 0L),
+      ShuffleCleanupStats.acknowledgment(2),
+      ShuffleCleanupStats.acknowledgment(3)))))(cleanupReports(sent))
+  }
+
+  test("a MULTITHREADED poll without a catalog only acknowledges each shuffle") {
+    val sent = new ConcurrentLinkedQueue[AnyRef]()
+    val reported = new CountDownLatch(1)
+    val ctx = multithreadedContext(Array(4, 5), sent, reported)
+    withEndpoint(ctx, None, newScheduler()) { _ =>
+      assert(reported.await(awaitSeconds, TimeUnit.SECONDS), "the poll never reported")
+    }
+    assertResult(List(("1", List(
+      ShuffleCleanupStats.acknowledgment(4),
+      ShuffleCleanupStats.acknowledgment(5)))))(cleanupReports(sent))
+  }
+
+  test("a MULTITHREADED close reports a measured empty output, and nothing for a shuffle " +
+      "with no output") {
+    val sent = new ConcurrentLinkedQueue[AnyRef]()
+    val ctx = multithreadedContext(Array.empty, sent)
+    withEndpoint(ctx, None, newScheduler(), catalog = Some(catalogWithEmptyOutput())) { _ => }
+    assertResult(List(("1", List(ShuffleCleanupStats(1, 0L, 0L)))))(cleanupReports(sent))
   }
 }
