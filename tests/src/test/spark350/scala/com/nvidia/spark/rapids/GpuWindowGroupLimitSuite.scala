@@ -1,0 +1,88 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["350","400","420"],"carryForward":"all"}
+{"spark":["400db173","410db183"],"carryForward":"none"}
+spark-rapids-shim-json-lines ***/
+
+package com.nvidia.spark.rapids
+
+import com.nvidia.spark.rapids.shims.GpuWindowGroupLimitExec
+
+import org.apache.spark.SparkConf
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Rand, RowNumber, SortOrder}
+import org.apache.spark.sql.catalyst.plans.logical.Range
+import org.apache.spark.sql.execution.{RangeExec, SortExec}
+import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitExec}
+
+class GpuWindowGroupLimitSuite extends SparkQueryCompareTestSuite {
+  test("Partial planning skips small inputs and nondeterministic partition or order keys") {
+    val conf = new RapidsConf(Map.empty[String, String])
+    val range = Range(0L, 8L, 1L, Some(2))
+    val child = RangeExec(range)
+    child.setLogicalLink(range)
+    val order = Seq(SortOrder(child.output.head, Ascending))
+    val partial = WindowGroupLimitExec(Nil, order, RowNumber(), 7, Partial, child)
+    def tagged(plan: WindowGroupLimitExec): SparkPlanMeta[WindowGroupLimitExec] = {
+      val meta = GpuOverrides.wrapPlan(plan, conf, None)
+      meta.tagForGpu()
+      meta
+    }
+    val sorted = tagged(partial).convertIfNeeded().asInstanceOf[GpuWindowGroupLimitExec]
+    assert(sorted.partialSorter.isEmpty)
+    val local = SortExec(order, global = false, child)
+    assert(tagged(partial.copy(limit = 8, child = local)).convertIfNeeded()
+      .isInstanceOf[GpuRangeExec])
+    assert(tagged(partial.copy(partitionSpec = Seq(Rand(1L)))).shouldThisBeRemoved)
+    assert(tagged(partial.copy(orderSpec = Seq(SortOrder(Rand(1L), Ascending))))
+      .shouldThisBeRemoved)
+    assert(!tagged(partial.copy(limit = 8, mode = Final)).shouldThisBeRemoved)
+    val global = partial.copy(child = SortExec(order, global = true, child))
+    assert(tagged(global).convertIfNeeded().children.head.isInstanceOf[GpuSortExec])
+  }
+
+  for (fn <- Seq("row_number", "rank", "dense_rank"); enabled <- Seq(true, false)) {
+    test(s"GPU $fn matches CPU across batches, groupLimit optimization enabled=$enabled") {
+      val key = if (fn == "row_number") "id" else "id DIV 8"
+      val sql = s"""SELECT * FROM (SELECT id, $fn() OVER
+        | (PARTITION BY id % 4 ORDER BY $key DESC NULLS LAST) AS r
+        | FROM range(0, 8192, 1, 2)) WHERE r <= 2""".stripMargin
+      val conf = new SparkConf().set("spark.sql.adaptive.enabled", "false")
+        .set("spark.sql.shuffle.partitions", "2")
+        .set(RapidsConf.METRICS_LEVEL.key, "DEBUG")
+        .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "4k")
+        .set(RapidsConf.ENABLE_WINDOW_GROUP_LIMIT_OPT.key, enabled.toString)
+      val cpu = withCpuSparkSession(_.sql(sql).collect().sortBy(_.getLong(0)), conf)
+      withGpuSparkSession({ spark =>
+        val df = spark.sql(sql)
+        assertResult(cpu.toSeq)(df.collect().sortBy(_.getLong(0)).toSeq)
+        val plan = df.queryExecution.executedPlan
+        val limits = plan.collect { case l: GpuWindowGroupLimitExec => l }
+        val partial = limits.find(_.mode == Partial).getOrElse(fail(plan.toString))
+        assert(partial.outputOrdering.isEmpty == enabled)
+        assert((partial.requiredChildOrdering == Seq(Nil)) == enabled)
+        assert(partial.child.find(_.isInstanceOf[GpuSortExec]).isEmpty == enabled)
+        assert(limits.exists(_.mode == Final) != enabled)
+        if (enabled) {
+          // Two partitions, four groups each, two rows per rank with the tied key.
+          val rowsPerGroup = if (fn == "dense_rank") 4 else 2
+          assertResult(8 * rowsPerGroup)(partial.metrics(GpuMetric.NUM_OUTPUT_ROWS).value)
+        }
+      }, conf)
+    }
+  }
+}
