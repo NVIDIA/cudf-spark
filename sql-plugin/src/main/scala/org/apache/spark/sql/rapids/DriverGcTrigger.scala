@@ -36,10 +36,10 @@ import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
 import org.apache.spark.util.ThreadUtils
 
 /**
- * Forces a GC on the driver shortly after each SQL execution ends, so that Spark's
- * ContextCleaner finds the execution's broadcasts unreachable within seconds of its end, rather
- * than at Spark's periodic GC. The same GC lets the cleaner free the shuffles and RDDs that
- * nothing references anymore.
+ * Forces a GC on the driver shortly after a SQL execution ends, while a GPU broadcast awaits its
+ * cleaning, so that Spark's ContextCleaner finds the broadcasts that nothing references within
+ * seconds of the end, rather than at Spark's periodic GC. The same GC lets the cleaner free the
+ * shuffles and RDDs that nothing references anymore.
  *
  * Each end posts an event that no listener handles, since a listener queue keeps the last event
  * it took, and an execution's end event holds the execution's plan. Each end then asks for a GC
@@ -177,7 +177,7 @@ private[rapids] class DriverGcTrigger(
       }
       logInfo(s"Forced a driver GC in ${returnedMs - startMs} ms. Since start: $gcs forced GCs, " +
         s"$skipped skipped with no GPU broadcast to free, $merged requests merged into a " +
-        s"waiting GC, $cleaned GPU broadcasts cleaned")
+        s"waiting GC, $cleaned GPU broadcasts cleaned before this GC started")
     }
   }
 
@@ -310,10 +310,10 @@ object DriverGcTrigger extends Logging {
     ManagementFactory.getGarbageCollectorMXBeans.asScala.toSeq
 
   /**
-   * Starts forcing a driver GC after each SQL execution ends, when the driver plugin admits the
-   * broadcast part of the UCX query-end reclaim, and logs the two JVM flags that change what a
-   * forced GC does: without ExplicitGCInvokesConcurrent it stops the whole driver on G1, and
-   * with DisableExplicitGC it does nothing.
+   * Starts the trigger when the driver plugin admits the broadcast part of the UCX query-end
+   * reclaim, and logs the two JVM flags that change what a forced GC does: without
+   * ExplicitGCInvokesConcurrent it stops the whole driver on G1, and with DisableExplicitGC it
+   * does nothing.
    */
   def start(sc: SparkContext, delayMs: Long, minIntervalMs: Long): Unit = {
     val trigger = new DriverGcTrigger(delayMs, minIntervalMs,
@@ -325,9 +325,9 @@ object DriverGcTrigger extends Logging {
       broadcasts = () => GpuBroadcastCleanerListener.tracking)
     listen(trigger)
     sc.addSparkListener(trigger)
-    logInfo(s"Forcing a driver GC $delayMs ms after each SQL execution ends, and at least " +
-      s"$minIntervalMs ms after the last System.gc() collection ends, with " +
-      s"ExplicitGCInvokesConcurrent=${vmFlag("ExplicitGCInvokesConcurrent")} and " +
+    logInfo(s"Forcing a driver GC $delayMs ms after a SQL execution ends while a GPU broadcast " +
+      s"awaits cleaning, and at least $minIntervalMs ms after the last System.gc() collection " +
+      s"ends, with ExplicitGCInvokesConcurrent=${vmFlag("ExplicitGCInvokesConcurrent")} and " +
       s"DisableExplicitGC=${vmFlag("DisableExplicitGC")}")
   }
 

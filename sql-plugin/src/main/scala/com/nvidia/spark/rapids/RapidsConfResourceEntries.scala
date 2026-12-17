@@ -554,12 +554,13 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
     .doc("Defines what is freed at the end of each SQL execution, and takes effect only in UCX " +
       "shuffle mode, never on Databricks. It accepts a comma-separated list: broadcast, shuffle, " +
       "or empty, which is the default. When these conditions are not met, it is disabled: it " +
-      "logs a warning and frees nothing, and freeing a GPU broadcast on the executors takes two " +
-      "garbage collections, one on the driver and one on the executor. broadcast: each executor " +
-      "frees its GPU and host copies of a GPU broadcast within a short delay after Spark's " +
-      "ContextCleaner cleans it. So that the cleaner finds the broadcasts, the driver forces a " +
-      "garbage collection after SQL executions end, while a GPU broadcast awaits cleaning, with " +
-      "the delay and minimum interval that spark.cudf.memory.cleanup.queryEnd.driverGcDelay and " +
+      "logs a warning for each part it names and frees nothing. With Spark's reference tracking " +
+      "on, freeing a GPU broadcast on the executors then takes two garbage collections, one on " +
+      "the driver and one on the executor. broadcast: each executor frees its GPU and host " +
+      "copies of a GPU broadcast within a short delay after Spark's ContextCleaner cleans it. " +
+      "The driver forces a garbage collection after SQL executions end, while a GPU broadcast " +
+      "awaits cleaning, with the delay and minimum interval that " +
+      "spark.cudf.memory.cleanup.queryEnd.driverGcDelay and " +
       "spark.cudf.memory.cleanup.queryEnd.driverGcMinInterval set. broadcast requires " +
       "spark.cleaner.referenceTracking and spark.cleaner.referenceTracking.blocking to be true, " +
       "their default. shuffle: each executor frees the buffers of a GPU shuffle at the end of " +

@@ -284,8 +284,9 @@ class ShuffleCleanupManager(
    *
    * The clear can cross a job that judged a shuffle available just before it: a second action on
    * the same DataFrame, a concurrent query that shares the shuffle, or a job of toLocalIterator.
-   * That job reads part of the old output and reruns the rest, so a map side that depends on
-   * input order returns duplicated or missing rows, and its fetch failure can drop the other map
+   * That job can read part of the old output and rerun the rest, and the jobs of one
+   * toLocalIterator can read different outputs. Either way, a map side that depends on input
+   * order can return duplicated or missing rows, and a job's fetch failure can drop the other map
    * outputs on that executor.
    *
    * @param executionId the SQL execution that wrote the shuffles
