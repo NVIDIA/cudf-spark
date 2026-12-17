@@ -39,9 +39,9 @@ import org.apache.spark.sql.types.{DateType, IntegerType, LongType, StringType, 
 class UnclaimedParquetFileFormat extends ParquetFileFormat
 
 /**
- * Local FileSystem that allows the initial footer opens of a matching file (readTail +
- * readVectored in readFooterBufUsingHadoop) and fails the subsequent data-range open to
- * deterministically test mid-read missing/corrupt files.
+ * Local FileSystem that allows the initial footer open of a matching file (single tail-prefetch
+ * readTail in ParquetFooterUtils.readFooterBufferFromInputFile) and fails the subsequent
+ * data-range open to deterministically test mid-read missing/corrupt files.
  */
 class FailOnDataOpenLocalFileSystem extends RawLocalFileSystem {
   override def getScheme: String = FailOnDataOpenLocalFileSystem.SCHEME
@@ -56,7 +56,7 @@ class FailOnDataOpenLocalFileSystem extends RawLocalFileSystem {
     val failSubstrings = Option(getConf.get(FailOnDataOpenLocalFileSystem.FAIL_PATHS_KEY))
       .map(_.split(",").filter(_.nonEmpty).toSeq)
       .getOrElse(Seq.empty)
-    val failOpenNum = getConf.getInt(FailOnDataOpenLocalFileSystem.FAIL_OPEN_NUM_KEY, 3)
+    val failOpenNum = getConf.getInt(FailOnDataOpenLocalFileSystem.FAIL_OPEN_NUM_KEY, 2)
     if (count >= failOpenNum && failSubstrings.exists(pathStr.contains)) {
       val mode = getConf.get(FailOnDataOpenLocalFileSystem.FAIL_MODE_KEY, "missing")
       if (mode == "corrupt") {
@@ -495,9 +495,10 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
     hconf.set(disableCacheKey, "true")
     hconf.set(FailOnDataOpenLocalFileSystem.FAIL_PATHS_KEY, failPaths)
     hconf.set(FailOnDataOpenLocalFileSystem.FAIL_MODE_KEY, mode)
-    // readFooterBufUsingHadoop performs two opens (readTail + readVectored); open #3 is
-    // the data-range copy in ParquetCopyBlocksRunner / MultiFileCloudParquetPartitionReader.
-    hconf.setInt(FailOnDataOpenLocalFileSystem.FAIL_OPEN_NUM_KEY, 3)
+    // ParquetFooterUtils.readFooterBufferFromInputFile reads small footers in a single
+    // tail-prefetch open; open #2 is the data-range copy in ParquetCopyBlocksRunner /
+    // MultiFileCloudParquetPartitionReader.
+    hconf.setInt(FailOnDataOpenLocalFileSystem.FAIL_OPEN_NUM_KEY, 2)
     try {
       body
     } finally {
@@ -548,10 +549,10 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
           val rows = df.collect().map(r => (r.getLong(0), r.getInt(1))).toSet
           assert(rows === Set((20L, 2), (21L, 2), (30L, 3), (31L, 3)))
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 3),
-            "Expected p=1 to succeed both footer opens and fail on open #3 (data copy)")
+            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 2),
+            "Expected p=1 to succeed footer open and fail on open #2 (data copy)")
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 3))
+            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 2))
           assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
         }
       }, conf)
@@ -606,12 +607,12 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
           val expected = ((10L until 5010L).map(i => (i, 1)) ++ Seq((30L, 3), (31L, 3))).toSet
           assert(rows === expected)
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 3))
+            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 2))
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 3),
-            "Expected p=2 to succeed both footer opens and fail on open #3 (data copy)")
+            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 2),
+            "Expected p=2 to succeed footer open and fail on open #2 (data copy)")
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=3/") && e.getValue.get() == 3))
+            .anyMatch(e => e.getKey.contains("/p=3/") && e.getValue.get() == 2))
           assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
         }
       }, conf)
@@ -653,9 +654,9 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
           }
           assert(df.collect().isEmpty)
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 3))
+            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 2))
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 3))
+            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 2))
           assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
         }
       }, conf)
@@ -701,7 +702,7 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
           val rows = df.collect().map(r => (r.getLong(0), r.getInt(1))).toSet
           assert(rows === Set((20L, 2), (21L, 2), (30L, 3), (31L, 3)))
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 3))
+            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 2))
           assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
         }
       }, conf)
@@ -789,7 +790,7 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
         .set("spark.sql.parquet.int96RebaseModeInWrite", "CORRECTED")
       withCpuSparkSession({ spark =>
         // Size files strictly descending (p=1 > p=2 > p=3) so Spark orders them A, B, C in
-        // a single FilePartition: A (LEGACY date, disappears on open #3), B (CORRECTED date
+        // a single FilePartition: A (LEGACY date, disappears on open #2), B (CORRECTED date
         // in year 2000), C (LEGACY date 1500-01-01).
         spark.conf.set("spark.sql.parquet.datetimeRebaseModeInWrite", "LEGACY")
         spark.range(0, 5000, 1, 1)
@@ -850,12 +851,12 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
             Seq((20000L, "1500-01-01", "2000-01-01 00:00:00.0"))).toSet
           assert(rows === expected)
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 3),
-            "Expected p=1 to succeed both footer opens and fail on open #3 (data copy)")
+            .anyMatch(e => e.getKey.contains("/p=1/") && e.getValue.get() == 2),
+            "Expected p=1 to succeed footer open and fail on open #2 (data copy)")
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 3))
+            .anyMatch(e => e.getKey.contains("/p=2/") && e.getValue.get() == 2))
           assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
-            .anyMatch(e => e.getKey.contains("/p=3/") && e.getValue.get() == 3))
+            .anyMatch(e => e.getKey.contains("/p=3/") && e.getValue.get() == 2))
           assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
         }
       }, conf)
