@@ -107,12 +107,14 @@ case class GpuExpandExec(
     var projectionsForBind = projections
     var attributesForBind = child.output
     var preprojectIter = identity[Iterator[ColumnarBatch]] _
+    var boundPreprojectionsOpt: Option[GpuTieredProject] = None
     if (preprojectEnabled) {
       // Tiered projection is enabled, check if pre-projection is needed.
       val boundPreprojections = GpuBindReferences.bindGpuReferencesTiered(
         preprojectionList, child.output, conf, metricsMap)
       if (boundPreprojections.exprTiers.size > 1) {
         logDebug("GPU expanding with pre-projection.")
+        boundPreprojectionsOpt = Some(boundPreprojections)
         projectionsForBind = preprojectedProjections
         attributesForBind = preprojectionList.map(_.toAttribute)
         val opMetric = metricsMap(OP_TIME_LEGACY)
@@ -130,7 +132,13 @@ case class GpuExpandExec(
       GpuBindReferences.bindGpuReferencesTiered(pl, attributesForBind, conf, metricsMap)
     }
 
-    child.executeColumnar().mapPartitions { it =>
+    child.executeColumnar().mapPartitionsWithIndex { (partIndex, it) =>
+      boundPreprojectionsOpt.foreach { bp =>
+        GpuNondeterministic.initializeAll(bp.exprTiers.flatten, partIndex)
+      }
+      boundProjections.foreach { bp =>
+        GpuNondeterministic.initializeAll(bp.exprTiers.flatten, partIndex)
+      }
       new GpuExpandIterator(boundProjections, metricsMap, preprojectIter(it))
     }
   }

@@ -37,7 +37,6 @@ case class GpuUuid(randomSeed: Long, doContextCheck: Boolean = false)
 
   override lazy val deterministic: Boolean = false
   override def foldable: Boolean = false
-  override def hasSideEffects: Boolean = false
   override def dataType: DataType = StringType
   override def nullable: Boolean = false
   override def prettyName: String = "uuid"

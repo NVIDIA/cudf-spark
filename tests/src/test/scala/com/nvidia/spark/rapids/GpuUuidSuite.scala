@@ -19,7 +19,7 @@ package com.nvidia.spark.rapids
 import java.util.UUID
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{col, count, expr}
 
 class GpuUuidSuite extends SparkQueryCompareTestSuite {
 
@@ -102,5 +102,90 @@ class GpuUuidSuite extends SparkQueryCompareTestSuite {
         spark.range(0, 64, 1, 2).selectExpr("id", "uuid(null) as u").collect()))
       rInt.map(_.getString(1)).foreach(verifyValidUuidV4)
     }, new SparkConf())
+  }
+
+  test("uuid inside GpuGenerateExec is stable across coalesce and union") {
+    withGpuSparkSession(spark => {
+      val lazyGen = spark.range(0, 64, 1, 4).selectExpr("id", "explode(array(uuid())) as u")
+      val lazyBase = lazyGen.collect()
+      val lazyExec = lazyGen.queryExecution.executedPlan.collectFirst {
+        case g: GpuGenerateExec => g
+      }
+      assert(lazyExec.isDefined && lazyExec.get.generator.fixedLenLazyExpressions.nonEmpty)
+      val lazyById = lazyBase.map(r => (r.getLong(0), r.getString(1))).toMap
+      assert(lazyById.size == 64 && lazyById.values.toSet.size == 64)
+      assert(lazyGen.coalesce(1).collect()
+        .map(r => (r.getLong(0), r.getString(1))).toMap == lazyById)
+      val lazyUnioned = lazyGen.union(lazyGen).collect()
+      assert(lazyUnioned.length == 128 &&
+        lazyUnioned.forall(r => lazyById(r.getLong(0)) == r.getString(1)))
+
+      val mapGen = spark.range(0, 64, 1, 4).selectExpr("id", "explode(map(uuid(), id)) as (u, v)")
+      val mapBase = mapGen.collect()
+      val mapExec = mapGen.queryExecution.executedPlan.collectFirst {
+        case g: GpuGenerateExec => g
+      }
+      assert(mapExec.isDefined && mapExec.get.generator.fixedLenLazyExpressions.isEmpty)
+      val mapById = mapBase.map(r => (r.getLong(0), r.getString(1))).toMap
+      assert(mapById.size == 64 && mapById.values.toSet.size == 64)
+      assert(mapGen.coalesce(1).collect()
+        .map(r => (r.getLong(0), r.getString(1))).toMap == mapById)
+      val mapUnioned = mapGen.union(mapGen).collect()
+      assert(mapUnioned.length == 128 &&
+        mapUnioned.forall(r => mapById(r.getLong(0)) == r.getString(1)))
+    }, new SparkConf())
+  }
+
+  test("uuid inside GpuExpandExec and GpuHashAggregateExec is stable across coalesce and union") {
+    withGpuSparkSession(spark => {
+      val expandDf = spark.range(0, 64, 1, 4).selectExpr("id", "stack(2, uuid(), uuid()) as u")
+      val expandBase = expandDf.collect()
+      assert(expandDf.queryExecution.executedPlan.find(_.isInstanceOf[GpuExpandExec]).isDefined)
+      val expandById = expandBase.groupBy(_.getLong(0)).map {
+        case (k, rows) => k -> rows.map(_.getString(1)).toSet
+      }
+      assert(expandById.size == 64 && expandById.values.forall(_.size == 2))
+      assert(expandDf.coalesce(1).collect().groupBy(_.getLong(0)).map {
+        case (k, rows) => k -> rows.map(_.getString(1)).toSet
+      } == expandById)
+      val expandUnioned = expandDf.union(expandDf).collect()
+      assert(expandUnioned.length == 256 && expandUnioned.groupBy(_.getLong(0)).forall {
+        case (k, rows) => rows.length == 4 && rows.map(_.getString(1)).toSet == expandById(k)
+      })
+
+      val aggDf = spark.range(0, 64, 1, 4)
+        .groupBy("id")
+        .agg(count("*").as("cnt"), expr("uuid()").as("u"))
+      val aggBase = aggDf.collect()
+      val aggExec = aggDf.queryExecution.executedPlan.collectFirst {
+        case a: GpuHashAggregateExec => a
+      }
+      assert(aggExec.isDefined && aggExec.get.outputPartitioning.numPartitions > 1)
+      val aggById = aggBase.map(r => (r.getLong(0), r.getString(2))).toMap
+      assert(aggById.size == 64 && aggById.values.toSet.size == 64)
+      assert(aggDf.coalesce(1).collect()
+        .map(r => (r.getLong(0), r.getString(2))).toMap == aggById)
+      val aggUnioned = aggDf.union(aggDf).collect()
+      assert(aggUnioned.length == 128 &&
+        aggUnioned.forall(r => aggById(r.getLong(0)) == r.getString(2)))
+    }, new SparkConf().set("spark.sql.shuffle.partitions", "4"))
+  }
+
+  test("uuid mixed with non-retryable expressions works with retryContextCheck enabled") {
+    withGpuSparkSession(spark => {
+      val projDf = spark.range(0, 16, 1, 2)
+        .selectExpr("id",
+          "concat(uuid(), '-', cast(monotonically_increasing_id() as string)) as u")
+      val projRows = projDf.collect()
+      assert(projDf.queryExecution.executedPlan.find(_.isInstanceOf[GpuProjectExec]).isDefined)
+      assert(projRows.length == 16)
+      projRows.foreach(r => verifyValidUuidV4(r.getString(1).substring(0, 36)))
+
+      val filterDf = spark.range(0, 64, 1, 2)
+        .filter("uuid() > '0' AND monotonically_increasing_id() >= 0")
+      val filterRows = filterDf.collect()
+      assert(filterDf.queryExecution.executedPlan.find(_.isInstanceOf[GpuFilterExec]).isDefined)
+      assert(filterRows.nonEmpty)
+    }, new SparkConf().set(RapidsConf.TEST_RETRY_CONTEXT_CHECK_ENABLED.key, "true"))
   }
 }

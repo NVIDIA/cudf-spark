@@ -45,6 +45,7 @@ import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SampleExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuCreateArray, GpuCreateMap, GpuCreateNamedStruct, GpuPartitionwiseSampledRDD, GpuPoissonSampler}
+import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionRetryable
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -257,9 +258,12 @@ object GpuProjectExec {
     val retryables = GpuExpressionsUtils.collectRetryables(retryableExprs)
 
     val snd = if (notRetryableExprs.nonEmpty) {
+      val notRetryableInnerRetryables = GpuExpressionsUtils.collectRetryables(notRetryableExprs)
       withResource(sb.getColumnarBatch()) { cb =>
-        Some(SpillableColumnarBatch(project(cb, notRetryableExprs),
-          SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+        GpuExpressionRetryable.withNoRetryContext(notRetryableInnerRetryables) {
+          Some(SpillableColumnarBatch(project(cb, notRetryableExprs),
+            SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+        }
       }
     } else {
       None
@@ -268,32 +272,33 @@ object GpuProjectExec {
     withResource(snd) { snd =>
       RmmRapidsRetryIterator.withRetryNoSplit {
         retryables.foreach(_.checkpoint())
-        val retryableResults = withResource(sb.getColumnarBatch()) { cb =>
-          withRestoreOnRetry(retryables) {
+        withRestoreOnRetry(retryables) {
+          val retryableResults = withResource(sb.getColumnarBatch()) { cb =>
             // For now we are just going to run all of these and deal with losing work...
             project(cb, retryableExprs)
           }
-        }
-        if (snd.isEmpty) {
-          // We are done and the order should be the same so we don't need to do anything...
-          retryableResults
-        } else {
-          // There was a mix of retryable and non-retryable expressions.
-          withResource(retryableResults) { _ =>
-            withResource(snd.get.getColumnarBatch()) { nd =>
-              var ndAt = 0
-              var retryableAt = 0
-              val outputColumns = ArrayBuffer[ColumnVector]()
-              boundExprs.foreach { expr =>
-                if (expr.asInstanceOf[GpuExpression].retryable) {
-                  outputColumns += retryableResults.column(retryableAt)
-                  retryableAt += 1
-                } else {
-                  outputColumns += nd.column(ndAt)
-                  ndAt += 1
+          if (snd.isEmpty) {
+            // We are done and the order should be the same so we don't need to do anything...
+            retryableResults
+          } else {
+            // There was a mix of retryable and non-retryable expressions.
+            withResource(retryableResults) { _ =>
+              withResource(snd.get.getColumnarBatch()) { nd =>
+                var ndAt = 0
+                var retryableAt = 0
+                val outputColumns = ArrayBuffer[ColumnVector]()
+                boundExprs.foreach { expr =>
+                  if (expr.asInstanceOf[GpuExpression].retryable) {
+                    outputColumns += retryableResults.column(retryableAt)
+                    retryableAt += 1
+                  } else {
+                    outputColumns += nd.column(ndAt)
+                    ndAt += 1
+                  }
                 }
+                GpuColumnVector.incRefCounts(
+                  new ColumnarBatch(outputColumns.toArray, sb.numRows()))
               }
-              GpuColumnVector.incRefCounts(new ColumnarBatch(outputColumns.toArray, sb.numRows()))
             }
           }
         }
@@ -1208,7 +1213,9 @@ object GpuFilter {
       filterTime: GpuMetric): Iterator[ColumnarBatch] = {
     NvtxIdWithMetrics(NvtxRegistry.FILTER_BATCH, filterTime) {
       val filteredBatch = withResource(batch) { batch =>
-        GpuFilter(batch, boundCondition)
+        GpuExpressionRetryable.withNoRetryContext(boundCondition.retryables) {
+          GpuFilter(batch, boundCondition)
+        }
       }
       numOutputBatches += 1
       numOutputRows += filteredBatch.numRows()
