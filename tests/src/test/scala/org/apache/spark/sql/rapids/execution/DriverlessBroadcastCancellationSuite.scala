@@ -28,7 +28,7 @@ import org.apache.spark.{SparkEnv, SparkException}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{FileUtils, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, BindReferences, Expression, ExprId, Literal}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.Range
 import org.apache.spark.sql.catalyst.plans.physical.IdentityBroadcastMode
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.{DriverlessBroadcastPlanInfoTestSupport, InputAdapter, InSubqueryExec, LeafExecNode, ProjectExec, RangeExec, ReusedSubqueryExec, ScalarSubquery, SparkPlan, SubqueryExec, UnionExec, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{DriverlessBroadcastPlanInfoTestSupport, ExecSubqueryExpression, InputAdapter, InSubqueryExec, LeafExecNode, ProjectExec, RangeExec, ReusedSubqueryExec, ScalarSubquery, SparkPlan, SubqueryAdaptiveBroadcastExec, SubqueryExec, UnionExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ReusedExchangeExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelationBroadcastMode, HashJoin}
@@ -287,7 +287,7 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
     }
   }
 
-  test("a payload consumer inside a reused adaptive scalar blocks its build") {
+  test("a payload consumer inside a reused adaptive scalar blocks its build only with reuse") {
     val spark = session.newSession()
     spark.conf.set("spark.sql.adaptive.enabled", "true")
     spark.withActive {
@@ -297,6 +297,36 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
       val scalar = ScalarSubquery(ReusedSubqueryExec(SubqueryExec("shared", plan)), ExprId(1))
       val outer = ProjectExec(Seq(Alias(scalar, "s")()), EmptyColumnarPlan())
       assert(DriverlessBroadcastEligibility.sharedBuilds(outer).nonEmpty)
+      spark.conf.set("spark.sql.exchange.reuse", "false")
+      assert(DriverlessBroadcastEligibility.sharedBuilds(outer).isEmpty)
+    }
+  }
+
+  test("a nested DPP placeholder protects only its own adaptive plan") {
+    val spark = session.newSession()
+    spark.conf.set("spark.sql.adaptive.enabled", "true")
+    spark.conf.set("spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly", "true")
+    spark.withActive {
+      FileUtils.withTempPath { dir =>
+        val factPath = s"$dir/fact"
+        val dimensionPath = s"$dir/dimension"
+        spark.range(8).selectExpr("id AS v", "id % 2 AS k").write.partitionBy("k")
+          .parquet(factPath)
+        spark.range(2).selectExpr("id AS k", "id AS tag").write.parquet(dimensionPath)
+        val dimension = spark.read.parquet(dimensionPath).filter("tag = 1").hint("merge")
+        // Without a matching broadcast join in this plan, Spark drops the DPP.
+        val plan = spark.read.parquet(factPath).join(dimension, "k").selectExpr("max(v)")
+          .queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+        assert(plan.executedPlan.exists(_.expressions.exists(_.exists {
+          case subquery: ExecSubqueryExpression =>
+            subquery.plan.isInstanceOf[SubqueryAdaptiveBroadcastExec]
+          case _ => false
+        })))
+        val scalar = ScalarSubquery(SubqueryExec("nested", plan), ExprId(1))
+        val outer = ProjectExec(Seq(Alias(scalar, "s")()), EmptyColumnarPlan())
+        assert(DriverlessBroadcastEligibility.sharedBuilds(plan.executedPlan).nonEmpty)
+        assert(DriverlessBroadcastEligibility.sharedBuilds(outer).isEmpty)
+      }
     }
   }
 

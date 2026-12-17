@@ -309,11 +309,11 @@ def _is_empty_adaptive_result(plan):
 @ignore_order(local=True)
 @allow_non_gpu('EmptyRelationExec')
 @pytest.mark.parametrize('producer,location,aqe,scalar', [
-    ('nested', 'probe', 'false', 'SELECT max(x.id) FROM range(10) x '
+    ('nested', 'both', 'false', 'SELECT max(x.id) FROM range(10) x '
      'WHERE x.id < (SELECT max(id) FROM range(8))'),
-    ('bnlj', 'build', 'true', 'SELECT /*+ BROADCAST(b) */ max(x.id) '
+    ('bnlj', 'both', 'true', 'SELECT /*+ BROADCAST(b) */ max(x.id) '
      'FROM range(7) x JOIN range(7) b ON x.id <= b.id'),
-    ('naaj', 'probe', 'true', 'SELECT max(x.id) FROM range(7) x '
+    ('naaj', 'both', 'true', 'SELECT max(x.id) FROM range(7) x '
      'WHERE x.id NOT IN (SELECT IF(id % 13 = 0, CAST(NULL AS BIGINT), id) FROM range(9,11))'),
     ('bhj', 'key', 'false', 'SELECT /*+ BROADCAST(b) */ max(x.id) '
      'FROM range(7) x JOIN range(7) b ON x.id = b.id'),
@@ -321,7 +321,7 @@ def _is_empty_adaptive_result(plan):
      'FROM range(7) x JOIN range(7) b ON x.id = b.id'),
     ('empty', 'build', 'false', 'SELECT max(id) FROM range(0)'),
     ('null', 'key', 'true', 'SELECT max(CAST(NULL AS BIGINT)) FROM range(7)'),
-], ids=['nested-probe', 'bnlj-build', 'naaj-probe', 'bhj-key', 'bhj-key-aqe',
+], ids=['nested-both', 'bnlj-both', 'naaj-both', 'bhj-key', 'bhj-key-aqe',
         'empty-build', 'null-key'])
 def test_executor_broadcast_scalar_subquery(producer, location, aqe, scalar):
     _require_ucx()
@@ -337,9 +337,9 @@ def test_executor_broadcast_scalar_subquery(producer, location, aqe, scalar):
             key_scalar = 'CAST(NULL AS BIGINT)' if value is None else str(value)
         left = 'SELECT id AS probe, id % 11 AS k FROM range(0,128,1,8)'
         right = 'SELECT id AS build, id % 11 AS k FROM range(0,24,1,4)'
-        if location == 'probe':
+        if location in ('probe', 'both'):
             left += f' WHERE id < {key_scalar}'
-        if location == 'build':
+        if location in ('build', 'both'):
             right += f' WHERE id < {key_scalar}'
         key = f'b.k + {key_scalar}' if location == 'key' else 'b.k'
         return spark.sql(f"""SELECT /*+ BROADCAST(b) */ a.probe, b.build
@@ -522,22 +522,28 @@ def test_driverless_broadcast_aqe_dpp_uses_only_standard_build(spark_tmp_path, a
 
 
 @ignore_order(local=True)
-@pytest.mark.parametrize('aqe', ['false', 'true'])
-@pytest.mark.parametrize('shared', [False, True])
-def test_executor_broadcast_nested_dpp_shared_build(spark_tmp_path, aqe, shared):
+@pytest.mark.parametrize('aqe,build', [
+    ('false', 'separate'), ('true', 'separate'), ('false', 'shared'), ('true', 'shared'),
+    ('true', 'shared-no-reuse'), ('true', 'shared-smj'),
+], ids=['separate', 'separate-aqe', 'shared', 'shared-aqe', 'shared-no-reuse-aqe',
+        'shared-smj-aqe'])
+def test_executor_broadcast_nested_dpp_shared_build(spark_tmp_path, aqe, build):
     _require_ucx()
     fact_path, dim_path = _write_dpp_tables(spark_tmp_path)
+    shared = build == 'shared'
+    # A sort-merge join has no broadcast for its DPP to reuse, so Spark drops that DPP.
+    inner_hint = 'MERGE(i)' if build == 'shared-smj' else 'BROADCAST(i)'
 
     def query(spark):
         spark.read.parquet(fact_path).createOrReplaceTempView('scalar_dpp_fact')
         spark.read.parquet(dim_path).createOrReplaceTempView('scalar_dpp_dim')
-        scalar = """SELECT /*+ BROADCAST(i) */ max(f.v) FROM scalar_dpp_fact f
+        scalar = f"""SELECT /*+ {inner_hint} */ max(f.v) FROM scalar_dpp_fact f
             JOIN scalar_dpp_dim i ON f.k = i.k WHERE i.tag = 1"""
-        build = '(SELECT k FROM scalar_dpp_dim WHERE tag = 1)' if shared else \
-            '(SELECT id AS k FROM range(0,10,1,4))'
+        outer_build = '(SELECT id AS k FROM range(0,10,1,4))' if build == 'separate' else \
+            '(SELECT k FROM scalar_dpp_dim WHERE tag = 1)'
         return spark.sql(f"""SELECT /*+ BROADCAST(d) */ a.id AS probe, d.k AS build
             FROM (SELECT * FROM range(0,10000,1,8) WHERE id < ({scalar})) a
-            JOIN {build} d ON a.id % 8 = d.k""")
+            JOIN {outer_build} d ON a.id % 8 = d.k""")
 
     def check_sharing(cpu_plan, gpu_plan):
         nodes = collect_plan_nodes(
@@ -554,14 +560,17 @@ def test_executor_broadcast_nested_dpp_shared_build(spark_tmp_path, aqe, shared)
                      if node.getClass().getSimpleName() == 'GpuBroadcastExchangeExec']
         standard = [node for node in exchanges if (plan_metric(node, 'dataSize') or 0) > 0
                     and (plan_metric(node, 'collectTime') or 0) > 0]
-        assert len({node.id() for node in standard}) == 1, gpu_plan.toString()
+        expected = 0 if build == 'shared-smj' else 1
+        assert len({node.id() for node in standard}) == expected, gpu_plan.toString()
         for exchange in exchanges:
             assert_metric_unset_or_zero(exchange, 'driverlessStageFallbacks')
             if shared:
                 assert_metric_unset_or_zero(exchange, 'driverlessBuildBytes')
 
+    reuse = 'false' if build == 'shared-no-reuse' else 'true'
     assert_cpu_and_gpu_are_equal_collect_with_capture(
-        query, conf=dict(_dpp_conf, **{'spark.sql.adaptive.enabled': aqe}),
+        query, conf=dict(_dpp_conf, **{'spark.sql.adaptive.enabled': aqe,
+                                      'spark.sql.exchange.reuse': reuse}),
         gpu_plan_assertion=check_sharing, require_non_empty=True)
 
 

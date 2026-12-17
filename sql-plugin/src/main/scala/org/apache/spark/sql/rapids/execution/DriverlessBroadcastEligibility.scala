@@ -81,13 +81,41 @@ private[execution] object DriverlessBroadcastEligibility {
     }
   }
 
-  /** Broadcast consumers other than eligible GPU joins require a real payload, not a token. */
+  /**
+   * Broadcast consumers other than eligible GPU joins require a real payload, not a token.
+   * Without exchange reuse, Spark gives each broadcast exchange a single consumer.
+   */
   private[execution] def sharedBuilds(plan: SparkPlan): Seq[SparkPlan] = {
     val blocked = ArrayBuffer.empty[SparkPlan]
     val normal = Collections.newSetFromMap(
       new IdentityHashMap[SparkPlan, JBoolean]())
     val builds = Collections.newSetFromMap(
       new IdentityHashMap[SparkPlan, JBoolean]())
+    val nestedNodes = Collections.newSetFromMap(
+      new IdentityHashMap[SparkPlan, JBoolean]())
+
+    // A nested adaptive plan resolved its own consumers, including DPP, into eligibility tags
+    // during its AQE preparation. Its staged exchanges already have fixed stage-cache entries.
+    def nested(node: SparkPlan): Unit = {
+      if (nestedNodes.add(node)) {
+        node match {
+          case exchange: BroadcastExchangeExec =>
+            if (!exchange.getTagValue(DriverlessBroadcastStage.eligible).contains(true)) {
+              blocked += exchange.canonicalized
+            }
+            nested(exchange.child)
+          case adaptive: AdaptiveSparkPlanExec => nested(adaptive.executedPlan)
+          case reused: ReusedSubqueryExec => nested(reused.child)
+          case _: QueryStageExec | _: ReusedExchangeExec =>
+          case _ => node.children.foreach(nested)
+        }
+        node.expressions.foreach(_.foreach {
+          case subquery: ExecSubqueryExpression => nested(subquery.plan)
+          case _ =>
+        })
+      }
+    }
+
     def canonical(build: SparkPlan): Unit = build match {
       case exchange: GpuBroadcastExchangeExec => blocked += exchange.cpuCanonical.canonicalized
       case exchange: BroadcastExchangeExec
@@ -97,6 +125,7 @@ private[execution] object DriverlessBroadcastEligibility {
       case reused: ReusedExchangeExec => canonical(reused.child)
       case _ =>
     }
+
     def visit(node: SparkPlan, gpuBuild: Boolean = false): Unit = {
       val seen = if (gpuBuild) builds else normal
       if (seen.add(node)) {
@@ -114,22 +143,19 @@ private[execution] object DriverlessBroadcastEligibility {
           // These wrappers are leaves to ordinary plan traversal. Their broadcasts may be
           // reused by this query through the shared AQE stage cache.
           case reused: ReusedSubqueryExec => visit(reused.child)
-          case adaptive: AdaptiveSparkPlanExec =>
-            // AQE preparation already tags eligible CPU exchanges in the subquery's own plan.
-            visit(adaptive.executedPlan)
+          case adaptive: AdaptiveSparkPlanExec => nested(adaptive)
           case dpp: SubqueryAdaptiveBroadcastExec =>
+            // Spark reuses a broadcast for this DPP only through a matching join in this plan.
             dpp.child match {
-              case adaptive: AdaptiveSparkPlanExec =>
+              case adaptive: AdaptiveSparkPlanExec if dpp.buildKeys.nonEmpty =>
                 val buildPlan = adaptive.executedPlan
-                if (dpp.buildKeys.nonEmpty) {
-                  val keys = BindReferences.bindReferences(
-                    HashJoin.rewriteKeyExpr(dpp.buildKeys), buildPlan.output)
-                  blocked += BroadcastExchangeExec(
-                    HashedRelationBroadcastMode(keys), buildPlan).canonicalized
-                }
-                visit(buildPlan)
-              case other => visit(other)
+                val keys = BindReferences.bindReferences(
+                  HashJoin.rewriteKeyExpr(dpp.buildKeys), buildPlan.output)
+                blocked += BroadcastExchangeExec(
+                  HashedRelationBroadcastMode(keys), buildPlan).canonicalized
+              case _ =>
             }
+            visit(dpp.child)
           case _ => node.children.foreach(visit(_))
         }
         node.expressions.foreach(_.foreach {
@@ -138,7 +164,10 @@ private[execution] object DriverlessBroadcastEligibility {
         })
       }
     }
-    visit(plan)
+
+    if (plan.conf.exchangeReuseEnabled) {
+      visit(plan)
+    }
     blocked.toSeq
   }
 
