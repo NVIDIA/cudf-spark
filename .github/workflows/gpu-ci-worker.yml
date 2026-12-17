@@ -65,7 +65,6 @@ jobs:
           ref: ${{ github.sha }}
           path: control
           sparse-checkout: |
-            .github/gpu-ci-suites.json
             .github/workflows/gpu-ci/standalone.py
             .github/workflows/gpu-ci/job_receipts.py
             .github/workflows/databricks-ci/source.py
@@ -97,7 +96,7 @@ jobs:
           WORKLOAD: ${{ fromJSON(inputs.workload).row }}
         run: |
           set -euo pipefail
-          if [[ "$(git rev-parse HEAD)" != "$MERGE_SHA" || "$(git show -s --format=%P HEAD)" != "$BASE_SHA $HEAD_SHA" ]]; then
+          if [[ "$(git --no-replace-objects rev-parse HEAD)" != "$MERGE_SHA" || "$(git --no-replace-objects show -s --format=%P HEAD)" != "$BASE_SHA $HEAD_SHA" ]]; then
             echo "::error::Checkout does not match the expected revision and parents."
             exit 1
           fi
