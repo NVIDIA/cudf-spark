@@ -94,7 +94,7 @@
     {
       "id": "config-documentation",
       "rule": "New RapidsConf keys must have clear documentation strings, sensible defaults, and be mentioned in the PR description.",
-      "scope": ["sql-plugin/src/**/RapidsConf.scala"],
+      "scope": ["sql-plugin-api/src/**/RapidsConf*.scala"],
       "severity": "medium"
     },
     {
