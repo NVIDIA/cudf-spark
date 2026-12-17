@@ -18,10 +18,10 @@ package com.nvidia.spark.rapids
 
 import scala.util.{Failure, Success, Try}
 
-import ai.rapids.cudf.ColumnVector
+import ai.rapids.cudf.{ColumnVector, CudfException}
 import com.nvidia.spark.rapids.Arm.withResource
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.NamedExpression
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial}
@@ -29,7 +29,8 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.rapids.aggregate.{GpuAggregateFunction, GpuBasicDecimalSum,
-  GpuDecimal128Sum, GpuDecimalSumIsOverflow, GpuFirst, GpuLast}
+  GpuDecimal128Sum, GpuDecimalSumIsOverflow, GpuFirst, GpuLast,
+  GpuPercentileWithFrequency}
 import org.apache.spark.sql.types.{BooleanType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -156,30 +157,90 @@ class AggregateFilterSuite extends GpuUnitTests {
     }
   }
 
+  /** Asserts the root cause is an ArithmeticException (decimal overflow). */
+  private def assertArithmeticError(engine: String, query: String)(
+      rc: Throwable): Unit = {
+    assert(rc.isInstanceOf[ArithmeticException],
+      s"$engine root cause is not ArithmeticException for query:\n$query\n" +
+        s"  ${rc.getClass.getName}: ${rc.getMessage}")
+  }
+
   /**
-   * Runs `query` on CPU and GPU and requires BOTH engines to throw. Used for
-   * inputs that are invalid regardless of FILTER handling (e.g. negative
-   * percentile frequencies or decimal overflow on accepted rows).
+   * Asserts the executed plan contains a `GpuHashAggregateExec` running
+   * `gpuMode` with an instance of `expectedAggClass` AND a CPU
+   * `HashAggregateExec` running `cpuMode`.
+   */
+  private def assertSplitAggPlan(expectedAggClass: Class[_ <: GpuAggregateFunction],
+      gpuMode: AggregateMode, cpuMode: AggregateMode, query: String)(
+      plan: SparkPlan): Unit = {
+    val hasGpuAgg = plan.collect { case e: GpuHashAggregateExec => e }
+      .exists(_.aggregateExpressions.exists { aggExpr =>
+        aggExpr.mode == gpuMode &&
+          expectedAggClass.isInstance(aggExpr.origAggregateFunction)
+      })
+    assert(hasGpuAgg,
+      s"GPU plan does not contain ${expectedAggClass.getSimpleName} " +
+        s"mode=$gpuMode for query:\n$query\n$plan")
+    val hasCpuAgg = plan.collect {
+      case h: HashAggregateExec
+          if h.aggregateExpressions.exists(_.mode == cpuMode) => h
+    }.nonEmpty
+    assert(hasCpuAgg,
+      s"GPU plan does not contain a CPU HashAggregateExec mode=$cpuMode " +
+        s"for query:\n$query\n$plan")
+  }
+
+  /**
+   * Asserts the executed plan contains a `GpuHashAggregateExec` whose
+   * aggregate functions include an instance of `expectedAggClass`.
+   */
+  private def assertGpuAggExpr(expectedAggClass: Class[_ <: GpuAggregateFunction],
+      query: String)(plan: SparkPlan): Unit = {
+    val found = plan.collect {
+      case e: GpuHashAggregateExec =>
+        e.aggregateExpressions.exists { aggExpr =>
+          expectedAggClass.isInstance(aggExpr.origAggregateFunction)
+        }
+    }.contains(true)
+    assert(found,
+      s"GPU plan does not contain ${expectedAggClass.getSimpleName} " +
+        s"for query:\n$query\n$plan")
+  }
+
+  /**
+   * Runs `query` on CPU and GPU and requires BOTH engines to throw a root
+   * cause accepted by `checkCpuError`/`checkGpuError`. The GPU physical plan
+   * is materialized and checked by `checkGpuPlan` BEFORE collecting so
+   * planning failures or unexpected CPU fallbacks fail the test instead of
+   * being swallowed as the expected runtime error. Used for inputs that are
+   * invalid regardless of FILTER handling (e.g. negative percentile
+   * frequencies or decimal overflow on accepted rows).
    */
   private def compareSqlThrows(testName: String,
       setup: SparkSession => Unit,
       query: String,
-      conf: SparkConf = fourPartitions): Unit = {
+      checkCpuError: Throwable => Unit,
+      checkGpuError: Throwable => Unit,
+      conf: SparkConf = fourPartitions,
+      checkGpuPlan: SparkPlan => Unit): Unit = {
     test(testName) {
-      val cpu = Try(collectSql(conf, setup, query, useGpu = false)._1)
-      val gpu = Try(collectSql(conf, setup, query, useGpu = true)._1)
-      cpu match {
-        case Failure(_) => // expected
-        case Success(rows) =>
-          fail(s"CPU returned ${describeRows(rows)} but expected an exception " +
-            s"for query:\n$query")
-      }
-      gpu match {
-        case Failure(_) => // expected
-        case Success(rows) =>
-          fail(s"GPU returned ${describeRows(rows)} but expected an exception " +
-            s"for query:\n$query")
-      }
+      withCpuSparkSession({ spark =>
+        setup(spark)
+        val df = spark.sql(query)
+        val err = intercept[Throwable](df.collect())
+        checkCpuError(rootCause(err))
+      }, conf)
+      withGpuSparkSession({ spark =>
+        setup(spark)
+        val df = spark.sql(query)
+        // Materialize and verify the GPU physical plan BEFORE collecting so
+        // planning failures or unexpected CPU fallbacks fail the test instead
+        // of being swallowed as the expected runtime error.
+        val plan = df.queryExecution.executedPlan
+        checkGpuPlan(plan)
+        val err = intercept[Throwable](df.collect())
+        checkGpuError(rootCause(err))
+      }, conf)
     }
   }
 
@@ -697,10 +758,15 @@ class AggregateFilterSuite extends GpuUnitTests {
     "SELECT sum(d38ovf) FILTER (WHERE id < 2) FROM t2c",
     conf = ansiOff)
 
+  private val q2cD38Overflow =
+    "SELECT sum(d38ovf) FILTER (WHERE id < 2) FROM t2c"
   compareSqlThrows("2c decimal128(38,2) sum FILTER overflow on accepted rows ansi on",
     setupT2c,
-    "SELECT sum(d38ovf) FILTER (WHERE id < 2) FROM t2c",
-    conf = ansiOn)
+    q2cD38Overflow,
+    assertArithmeticError("CPU", q2cD38Overflow),
+    assertArithmeticError("GPU", q2cD38Overflow),
+    conf = ansiOn,
+    checkGpuPlan = assertGpuAggExpr(classOf[GpuDecimal128Sum], q2cD38Overflow))
 
   // The same huge values on rejected rows must not overflow: id >= 2 accepts
   // only small values -> a normal sum in both ANSI modes.
@@ -884,21 +950,7 @@ class AggregateFilterSuite extends GpuUnitTests {
         setup(spark)
         val df = spark.sql(query)
         val plan = df.queryExecution.executedPlan
-        val hasGpuAgg = plan.collect { case e: GpuHashAggregateExec => e }
-          .exists(_.aggregateExpressions.exists { aggExpr =>
-            aggExpr.mode == gpuMode &&
-              expectedAggClass.isInstance(aggExpr.origAggregateFunction)
-          })
-        assert(hasGpuAgg,
-          s"GPU plan does not contain ${expectedAggClass.getSimpleName} " +
-            s"mode=$gpuMode for query:\n$query\n$plan")
-        val hasCpuAgg = plan.collect {
-          case h: HashAggregateExec
-              if h.aggregateExpressions.exists(_.mode == cpuMode) => h
-        }.nonEmpty
-        assert(hasCpuAgg,
-          s"GPU plan does not contain a CPU HashAggregateExec mode=$cpuMode " +
-            s"for query:\n$query\n$plan")
+        assertSplitAggPlan(expectedAggClass, gpuMode, cpuMode, query)(plan)
         df.collect()
       }, conf))
       (cpu, gpu) match {
@@ -1042,10 +1094,16 @@ class AggregateFilterSuite extends GpuUnitTests {
   private def setupRangeBig(spark: SparkSession): Unit =
     spark.range(0, 2000, 1, 4).createOrReplaceTempView("rngbig")
 
+  private val q2dCastOverflow =
+    "SELECT sum(CAST(id AS DECIMAL(5, 2))) FILTER (WHERE id >= 1000) FROM rngbig"
   compareSqlThrows("2d decimal64(5,2) sum FILTER cast overflow on accepted rows",
     setupRangeBig,
-    "SELECT sum(CAST(id AS DECIMAL(5, 2))) FILTER (WHERE id >= 1000) FROM rngbig",
-    conf = decimal64PartialP1)
+    q2dCastOverflow,
+    assertArithmeticError("CPU", q2dCastOverflow),
+    assertArithmeticError("GPU", q2dCastOverflow),
+    conf = decimal64PartialP1,
+    checkGpuPlan = assertSplitAggPlan(classOf[GpuBasicDecimalSum],
+      Partial, Final, q2dCastOverflow))
 
   // ---------------------------------------------------------------------
   // Case 2e: first/last on MapType exercises GpuFirstLastBase's packed
@@ -1152,9 +1210,26 @@ class AggregateFilterSuite extends GpuUnitTests {
 
   // Negative frequency on ACCEPTED rows with non-null values is invalid on
   // both engines.
+  private val q3cNegFreq =
+    "SELECT percentile(v, 0.5, fnegacc) FILTER (WHERE id >= 50) FROM t3d"
   compareSqlThrows("3c percentile FILTER negative freq on accepted rows",
     setupT3d,
-    "SELECT percentile(v, 0.5, fnegacc) FILTER (WHERE id >= 50) FROM t3d")
+    q3cNegFreq,
+    { rc =>
+      assert((rc.isInstanceOf[IllegalArgumentException] ||
+          rc.isInstanceOf[SparkException]) &&
+        Option(rc.getMessage).exists(_.toLowerCase.contains("negative")),
+        s"CPU root cause is not a negative-frequency error for query:\n" +
+          s"$q3cNegFreq\n  ${rc.getClass.getName}: ${rc.getMessage}")
+    },
+    { rc =>
+      assert(rc.isInstanceOf[CudfException] &&
+        Option(rc.getMessage).exists(_.toLowerCase.contains("negative")),
+        s"GPU root cause is not a negative-frequency CudfException " +
+          s"for query:\n$q3cNegFreq\n  ${rc.getClass.getName}: ${rc.getMessage}")
+    },
+    checkGpuPlan = assertGpuAggExpr(classOf[GpuPercentileWithFrequency],
+      q3cNegFreq))
 
   // Negative frequency paired with a NULL value on accepted rows: the row is
   // skipped before its frequency is examined, so this must succeed.
