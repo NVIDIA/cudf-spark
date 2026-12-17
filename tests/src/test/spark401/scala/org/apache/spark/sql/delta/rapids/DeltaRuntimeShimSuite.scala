@@ -152,6 +152,7 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
       ("4.0.1", "4.0.5", "delta40x"),
       ("4.1.0", "4.1.0", "delta41x"),
       ("4.1.0", "4.1.1", "delta41x"),
+      ("4.1.1.0", "4.1.1", "delta41x"),
       ("4.1.1.3", "4.1.1", "delta41x"),
       ("4.1.1.10", "4.1.1", "delta41x")
     ).foreach { case (deltaVersion, sparkVersion, expectedShim) =>
@@ -170,6 +171,7 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
       ("4.1.1", "4.1.1"),
       ("4.1.1.", "4.1.1"),
       ("4.1.1.x", "4.1.1"),
+      ("4.1.1.\u0663", "4.1.1"),
       ("4.1.1.3-SNAPSHOT", "4.1.1"),
       ("4.1.1.3.1", "4.1.1"),
       ("4.1.2.3", "4.1.1"),
@@ -191,10 +193,12 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
         ("4.0.1", "delta40x", "4.1.0")
       } else {
         assert(org.apache.spark.SPARK_VERSION.startsWith("4.1.1"))
+        assert(DeltaRuntimeShim.getShimClassName("4.1.1.3").exists(_.contains("delta41x")))
         ("4.1.0", "delta41x", "4.0.1")
       }
     assert(DeltaRuntimeShim.getShimClassName(supportedDelta).exists(_.contains(expectedShim)))
     assert(DeltaRuntimeShim.getShimClassName(unsupportedDelta).isEmpty)
+    assert(DeltaRuntimeShim.getShimClassName("4.1.1").isEmpty)
   }
 
   test("Delta 3.3 runtime shim selection requires Delta 3.3") {
