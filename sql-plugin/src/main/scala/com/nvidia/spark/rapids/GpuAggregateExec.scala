@@ -911,7 +911,13 @@ object GpuAggFirstPassIterator {
 }
 
 // Partial mode:
-//  * boundFinalProjections: is a pass-through of the agg buffer
+//  * boundFinalProjections: is None (pass-through of the agg buffer) unless an aggregate
+//     overrides `postPartialOutput` to finalize its Spark partial buffer before the stage
+//     exits (e.g. GpuDecimal128Sum validating decimal precision bounds at stage exit)
+//  * boundResultReferences: is a pass-through of the merged aggregate
+//
+// PartialMerge mode:
+//  * boundFinalProjections: same as Partial mode
 //  * boundResultReferences: is a pass-through of the merged aggregate
 //
 // Final mode:
@@ -925,7 +931,8 @@ object GpuAggFirstPassIterator {
 //  * boundResultReferences: project the result expressions Spark expects in the output.
 case class BoundExpressionsModeAggregates(
     boundFinalProjections: Option[Seq[GpuExpression]],
-    boundResultReferences: Seq[Expression])
+    boundResultReferences: Seq[Expression],
+    partialOutputSkipRowLimit: Long = 0L)
 
 object GpuAggFinalPassIterator {
 
@@ -953,8 +960,33 @@ object GpuAggFinalPassIterator {
       val finalProjections = groupingAttributes ++
         aggregateExpressions.map(_.aggregateFunction.evaluateExpression)
       Some(GpuBindReferences.bindGpuReferences(finalProjections, aggBufferAttributes, metrics))
+    } else if (modeInfo.hasPartialMode || modeInfo.hasPartialMergeMode) {
+      val partialProjections = groupingAttributes ++
+        aggregateExpressions.flatMap(_.aggregateFunction.postPartialOutput)
+      if (partialProjections != aggBufferAttributes) {
+        Some(GpuBindReferences.bindGpuReferences(partialProjections, aggBufferAttributes, metrics))
+      } else {
+        None
+      }
     } else {
       None
+    }
+
+    val partialOutputSkipRowLimit = if (modeInfo.hasFinalMode || modeInfo.hasCompleteMode) {
+      0L
+    } else if (boundFinalProjections.isDefined) {
+      val limits = aggregateExpressions.collect {
+        case ae if ae.aggregateFunction.postPartialOutput !=
+            ae.aggregateFunction.aggBufferAttributes =>
+          if (ae.mode == Partial) {
+            ae.aggregateFunction.postPartialOutputSkipRowLimit
+          } else {
+            0L
+          }
+      }
+      if (limits.isEmpty) 0L else limits.min
+    } else {
+      0L
     }
 
     // allAttributes can be different things, depending on aggregation mode:
@@ -977,7 +1009,8 @@ object GpuAggFinalPassIterator {
     }
     BoundExpressionsModeAggregates(
       boundFinalProjections,
-      boundResultReferences)
+      boundResultReferences,
+      partialOutputSkipRowLimit)
   }
 
   private[this] def reorderFinalBatch(finalBatch: SpillableColumnarBatch,
@@ -995,12 +1028,17 @@ object GpuAggFinalPassIterator {
 
   def makeIter(cbIter: Iterator[ColumnarBatch],
       boundExpressions: BoundExpressionsModeAggregates,
-      metrics: GpuHashAggregateMetrics): Iterator[ColumnarBatch] = {
+      metrics: GpuHashAggregateMetrics,
+      inputRowsProcessed: () => Long = () => Long.MaxValue): Iterator[ColumnarBatch] = {
     val aggTime = metrics.computeAggTime
     val opTime = metrics.opTime
     cbIter.map { batch =>
       NvtxIdWithMetrics(NvtxRegistry.FINALIZE_AGG, aggTime, opTime) {
-        val finalBatch = boundExpressions.boundFinalProjections.map { exprs =>
+        val runFinalProjections = boundExpressions.boundFinalProjections.filter { _ =>
+          boundExpressions.partialOutputSkipRowLimit == 0L ||
+            inputRowsProcessed() > boundExpressions.partialOutputSkipRowLimit
+        }
+        val finalBatch = runFinalProjections.map { exprs =>
           GpuProjectExec.projectAndCloseWithRetrySingleBatch(
             SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_BATCHING_PRIORITY), exprs)
         }.getOrElse(batch)
@@ -1013,12 +1051,17 @@ object GpuAggFinalPassIterator {
 
   def makeIterFromSpillable(sbIter: Iterator[SpillableColumnarBatch],
       boundExpressions: BoundExpressionsModeAggregates,
-      metrics: GpuHashAggregateMetrics): Iterator[ColumnarBatch] = {
+      metrics: GpuHashAggregateMetrics,
+      inputRowsProcessed: () => Long = () => Long.MaxValue): Iterator[ColumnarBatch] = {
     val aggTime = metrics.computeAggTime
     val opTime = metrics.opTime
     sbIter.map { sb =>
       NvtxIdWithMetrics(NvtxRegistry.FINALIZE_AGG, aggTime, opTime) {
-        val finalBatch = boundExpressions.boundFinalProjections.map { exprs =>
+        val runFinalProjections = boundExpressions.boundFinalProjections.filter { _ =>
+          boundExpressions.partialOutputSkipRowLimit == 0L ||
+            inputRowsProcessed() > boundExpressions.partialOutputSkipRowLimit
+        }
+        val finalBatch = runFinalProjections.map { exprs =>
           SpillableColumnarBatch(
             GpuProjectExec.projectAndCloseWithRetrySingleBatch(sb, exprs),
             SpillPriorities.ACTIVE_BATCHING_PRIORITY)
@@ -2477,14 +2520,21 @@ class DynamicGpuPartialAggregateIterator(
     val sortedSplitIter = new PreProjectSplitIterator(sortedIter,
       preProcessAggHelper.preStepBound, metrics.opTime, metrics.numPreSplits)
 
-    val firstPassIter = GpuAggFirstPassIterator(sortedSplitIter, preProcessAggHelper,
+    var singlePassInputRows = 0L
+    val countedSortedSplitIter = sortedSplitIter.map { cb =>
+      singlePassInputRows += cb.numRows()
+      cb
+    }
+
+    val firstPassIter = GpuAggFirstPassIterator(countedSortedSplitIter, preProcessAggHelper,
       metrics)
 
     // Technically on a partial-agg, which this only works for, this last iterator should
     // be a noop except for some metrics. But for consistency between all of the
     // agg paths and to be more resilient in the future with code changes we include a final pass
     // iterator here.
-    GpuAggFinalPassIterator.makeIterFromSpillable(firstPassIter, postBoundReferences, metrics)
+    GpuAggFinalPassIterator.makeIterFromSpillable(
+      firstPassIter, postBoundReferences, metrics, () => singlePassInputRows)
   }
 
   private[this] def fullHashAggWithMerge(
@@ -2532,7 +2582,8 @@ class DynamicGpuPartialAggregateIterator(
       allMetrics
     )
 
-    GpuAggFinalPassIterator.makeIter(mergeIter, postBoundReferences, metrics)
+    GpuAggFinalPassIterator.makeIter(
+      mergeIter, postBoundReferences, metrics, () => localInputRowsMetrics.value)
   }
 
   override def next(): ColumnarBatch = {

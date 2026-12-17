@@ -19,17 +19,17 @@ package com.nvidia.spark.rapids
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, ObjectInputStream, ObjectOutputStream}
 import java.math.{BigDecimal, BigInteger}
 
-import ai.rapids.cudf.{ColumnVector => CudfColumnVector, DType, GroupByAggregation, HostColumnVector, Rmm, Table}
+import ai.rapids.cudf.{ColumnVector => CudfColumnVector, DType, GroupByAggregation, HostColumnVector, ReductionAggregation, Rmm, Table}
 import com.nvidia.spark.rapids.Arm.withResource
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.ExprId
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, ExprId}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.aggregate.{CudfSumOverflow, GpuDecimalSumOverflow, GpuExtractSumOverflow, GpuIsSumOverflowEmpty}
+import org.apache.spark.sql.rapids.aggregate.{CudfSumOverflow, GpuDecimal128Average, GpuDecimalSumOverflow, GpuExtractSumOverflow, GpuIsSumOverflowEmpty}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -133,28 +133,11 @@ class SumOverflowAggSuite extends SparkQueryCompareTestSuite {
     }
   }
 
-  test("GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck boundary conditions") {
-    assert(!GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
-      DecimalType(11, 2), DecimalType(21, 2)))
-    assert(!GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
-      DecimalType(28, 4), DecimalType(38, 4)))
-    assert(GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
-      DecimalType(29, 4), DecimalType(38, 4)))
-    assert(GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
-      DecimalType(38, 0), DecimalType(38, 0)))
-    assert(GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
-      DecimalType(20, 2), DecimalType(30, 3)))
-    assert(GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
-      DecimalType(20, 2), DecimalType(29, 2)))
-    assert(GpuDecimalSumOverflow.needsUpdateDecimalBoundsCheck(
-      LongType, DecimalType(20, 0)))
-  }
-
   test("GpuExtractSumOverflow is Java-serializable across Spark task dispatch") {
     val structDtype = CudfSumOverflow.structType(DecimalType(38, 0))
     val ref = GpuBoundReference(0, structDtype, nullable = true)(ExprId(99), "s")
     val expr = GpuExtractSumOverflow(ref, DecimalType(38, 0),
-      nullOnOverflow = false, extOverflow = None, zeroOnEmpty = true, checkDecimalBounds = true)
+      nullOnOverflow = false, extOverflow = None, zeroOnEmpty = true)
     val baos = new ByteArrayOutputStream()
     withResource(new ObjectOutputStream(baos)) { oos =>
       oos.writeObject(expr)
@@ -288,36 +271,11 @@ class SumOverflowAggSuite extends SparkQueryCompareTestSuite {
         }
       }
 
-      // 4. checkDecimalBounds=true for DECIMAL128 (> 10^38 - 1 but < 2^127) in non-ANSI and ANSI
+      // 4. ANSI wrap-overflow takes precedence over decimal bounds errors, extOverflow=true
+      //    is not swallowed when sum is NULL (zeroOnEmpty=false), and an out-of-bounds but
+      //    int128-representable sum with overflow=false passes through untouched because
+      //    decimal precision bounds are deferred to postPartialOutput/evaluateExpression.
       val overDec38 = new BigInteger("1" + "0" * 38) // 10^38: fits in int128, exceeds Decimal(38,0)
-      withResource(CudfColumnVector.decimalFromBigInt(
-          0, overDec38, BigInteger.valueOf(7L))) { sumCol =>
-        withResource(CudfColumnVector.fromBooleans(false, false)) { ovfCol =>
-          withResource(buildStructColumn(sumCol, ovfCol, None)) { structCol =>
-            val batch = new ColumnarBatch(Array(
-              GpuColumnVector.from(structCol.incRefCount(), decStructDtype)), 2)
-            withResource(batch) { _ =>
-              val structRef = GpuBoundReference(0, decStructDtype, nullable = true)(ExprId(6), "s")
-              val nonAnsi = GpuExtractSumOverflow(structRef, dec38, nullOnOverflow = true,
-                extOverflow = None, zeroOnEmpty = true, checkDecimalBounds = true)
-              withResource(nonAnsi.columnarEval(batch)) { res =>
-                withResource(res.getBase.copyToHost()) { h =>
-                  assert(h.isNull(0), "10^38 must become NULL with checkDecimalBounds=true")
-                  assert(!h.isNull(1) && h.getBigDecimal(1).compareTo(new BigDecimal("7")) == 0)
-                }
-              }
-              val ansi = GpuExtractSumOverflow(structRef, dec38, nullOnOverflow = false,
-                extOverflow = None, zeroOnEmpty = true, checkDecimalBounds = true)
-              intercept[ArithmeticException] {
-                withResource(ansi.columnarEval(batch)) { _ => () }
-              }
-            }
-          }
-        }
-      }
-
-      // 4b. Fused ANSI path preserves wrap-overflow precedence over bounds error and does not
-      //     swallow extOverflow=true when sum is NULL (zeroOnEmpty=false, NULL_LOGICAL_OR).
       withResource(CudfColumnVector.decimalFromBigInt(
           0, overDec38, BigInteger.valueOf(7L))) { sumCol =>
         withResource(CudfColumnVector.fromBooleans(true, false)) { ovfCol =>
@@ -327,7 +285,7 @@ class SumOverflowAggSuite extends SparkQueryCompareTestSuite {
             withResource(batch) { _ =>
               val structRef = GpuBoundReference(0, decStructDtype, nullable = true)(ExprId(8), "s")
               val ansiBoth = GpuExtractSumOverflow(structRef, dec38, nullOnOverflow = false,
-                extOverflow = None, zeroOnEmpty = true, checkDecimalBounds = true)
+                extOverflow = None, zeroOnEmpty = true)
               val ex = intercept[ArithmeticException] {
                 withResource(ansiBoth.columnarEval(batch)) { _ => () }
               }
@@ -350,12 +308,42 @@ class SumOverflowAggSuite extends SparkQueryCompareTestSuite {
                   GpuBoundReference(0, decStructDtype, nullable = true)(ExprId(9), "s")
                 val extRef = GpuBoundReference(1, BooleanType, nullable = true)(ExprId(10), "e")
                 val ansiNullSum = GpuExtractSumOverflow(structRef, dec38, nullOnOverflow = false,
-                  extOverflow = Some(extRef), zeroOnEmpty = false, checkDecimalBounds = true)
+                  extOverflow = Some(extRef), zeroOnEmpty = false)
                 val ex = intercept[ArithmeticException] {
                   withResource(ansiNullSum.columnarEval(batch)) { _ => () }
                 }
                 assert(ex.getMessage.contains("Overflow in sum of decimals"),
                   s"extOverflow=true with NULL sum must still throw, got: ${ex.getMessage}")
+              }
+            }
+          }
+        }
+      }
+
+      // Deferred decimal bounds: 10^38 exceeds Decimal(38,0) but fits int128. With
+      // overflow=false, GpuExtractSumOverflow must preserve the value in BOTH modes —
+      // non-ANSI must not null it and ANSI must not throw — since bounds are validated
+      // later by postPartialOutput/GpuCheckOverflow, not here.
+      withResource(CudfColumnVector.decimalFromBigInt(0, overDec38)) { sumCol =>
+        withResource(CudfColumnVector.fromBooleans(false)) { ovfCol =>
+          withResource(buildStructColumn(sumCol, ovfCol, None)) { structCol =>
+            val batch = new ColumnarBatch(Array(
+              GpuColumnVector.from(structCol.incRefCount(), decStructDtype)), 1)
+            withResource(batch) { _ =>
+              val structRef =
+                GpuBoundReference(0, decStructDtype, nullable = true)(ExprId(11), "s")
+              val expected = new BigDecimal(overDec38)
+              for (nullOnOverflow <- Seq(true, false)) {
+                val expr = GpuExtractSumOverflow(structRef, dec38,
+                  nullOnOverflow = nullOnOverflow, extOverflow = None, zeroOnEmpty = false)
+                withResource(expr.columnarEval(batch)) { res =>
+                  withResource(res.getBase.copyToHost()) { h =>
+                    assert(!h.isNull(0),
+                      s"nullOnOverflow=$nullOnOverflow nulled the out-of-bounds sum")
+                    assert(h.getBigDecimal(0).compareTo(expected) == 0,
+                      s"nullOnOverflow=$nullOnOverflow did not preserve 10^38")
+                  }
+                }
               }
             }
           }
@@ -413,6 +401,74 @@ class SumOverflowAggSuite extends SparkQueryCompareTestSuite {
     })
   }
 
+  test("CudfSumOverflow net-wrap contract on cancelling BIGINT values") {
+    withGpuSparkSession(_ => {
+      val allocatedBefore = Rmm.getTotalBytesAllocated
+      val structDtype = CudfSumOverflow.structType(LongType)
+      // [MAX, MAX, -MAX]: the running int64 sum wraps but the net result is Long.MaxValue.
+      // SUM_OVERFLOW must report the net value with overflow=false so cancellation is not
+      // mistaken for overflow (this is a libcudf operator contract, not a Spark SQL result).
+      val vals = Seq(Long.MaxValue, Long.MaxValue, -Long.MaxValue)
+
+      def assertNetMax(structCol: CudfColumnVector, exprId: Int): Unit = {
+        assertResult(1L)(structCol.getRowCount)
+        withResource(structCol.getChildColumnView(CudfSumOverflow.SUM_CHILD_INDEX)) { sumView =>
+          withResource(structCol.getChildColumnView(CudfSumOverflow.OVERFLOW_CHILD_INDEX)) {
+            ovfView =>
+              withResource(sumView.copyToHost()) { hSum =>
+                withResource(ovfView.copyToHost()) { hOvf =>
+                  assert(!hSum.isNull(0) && hSum.getLong(0) == Long.MaxValue,
+                    s"Expected net sum Long.MaxValue, got " +
+                      (if (hSum.isNull(0)) "NULL" else hSum.getLong(0).toString))
+                  assert(!hOvf.isNull(0) && !hOvf.getBoolean(0),
+                    "overflow must be false for cancelling sums")
+                }
+              }
+          }
+        }
+        val batch = new ColumnarBatch(Array(
+          GpuColumnVector.from(structCol.incRefCount(), structDtype)),
+          structCol.getRowCount.toInt)
+        withResource(batch) { _ =>
+          val structRef =
+            GpuBoundReference(0, structDtype, nullable = true)(ExprId(exprId), "s")
+          val extract = GpuExtractSumOverflow(structRef, LongType,
+            nullOnOverflow = false, extOverflow = None, zeroOnEmpty = false)
+          withResource(extract.columnarEval(batch)) { res =>
+            withResource(res.copyToHost()) { h =>
+              assert(!h.isNullAt(0) && h.getLong(0) == Long.MaxValue)
+            }
+          }
+        }
+      }
+
+      // GroupByAggregation.sumOverflow() over a single group
+      withResource(CudfColumnVector.fromInts(1, 1, 1)) { keys =>
+        withResource(CudfColumnVector.fromLongs(vals: _*)) { valueCol =>
+          withResource(new Table(keys, valueCol)) { tbl =>
+            withResource(tbl.groupBy(0).aggregate(
+                GroupByAggregation.sumOverflow().onColumn(1))) { grouped =>
+              assertNetMax(grouped.getColumn(1), exprId = 11)
+            }
+          }
+        }
+      }
+
+      // ReductionAggregation.sumOverflow() over the whole column
+      withResource(CudfColumnVector.fromLongs(vals: _*)) { valueCol =>
+        withResource(valueCol.reduce(ReductionAggregation.sumOverflow(), DType.STRUCT)) {
+          structScalar =>
+            withResource(CudfColumnVector.fromScalar(structScalar, 1)) { structCol =>
+              assertNetMax(structCol, exprId = 12)
+            }
+        }
+      }
+
+      assert(Rmm.getTotalBytesAllocated == allocatedBefore,
+        "RMM memory leak detected in CudfSumOverflow operator test")
+    })
+  }
+
   test("ANSI SUM(BIGINT/INT): Hash GroupBy, Sort GroupBy, Reduction, Filter, Canceling, Empty") {
     val ansiConf = new SparkConf().set(SQLConf.ANSI_ENABLED.key, "true")
 
@@ -438,24 +494,40 @@ class SumOverflowAggSuite extends SparkQueryCompareTestSuite {
         sum("vi").as("sum_i"))
     })
 
-    // Wrap-canceling [+MAX, +MAX, -MAX] within a single partition must not falsely overflow
-    val cancelRows = withGpuSparkSession(spark => {
+    // Safe-order cancellation [+MAX, -MAX, +MAX] never exceeds Long.MaxValue at any prefix,
+    // so CPU and GPU must agree on Long.MaxValue without any overflow being flagged.
+    assertCpuAndGpuRowsEqual(ansiConf, spark => {
       val schema = StructType(Seq(
         StructField("k", IntegerType, nullable = false),
         StructField("v", LongType, nullable = true)))
       val rows = Seq(
         Row(1, Long.MaxValue),
-        Row(1, Long.MaxValue),
         Row(1, -Long.MaxValue),
+        Row(1, Long.MaxValue),
         Row(2, null))
       val df = spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
         .groupBy("k").agg(sum("v").as("sum_l"))
-      val res = df.collect()
-      assert(hasCudfSumOverflow(df.queryExecution.executedPlan))
-      res
-    }, ansiConf)
-    compareResults(sort = true, floatEpsilon = 0.0,
-      fromCpu = Array(Row(1, Long.MaxValue), Row(2, null)), fromGpu = cancelRows)
+      df
+    })
+
+    // Multi-batch safe-order cancellation with a tiny batchSizeBytes. Alternating +/-MAX
+    // values keep every contiguous batch partial within int64 range no matter where
+    // RowToColumnar splits the batches (unlike [-MAX, 0, MAX, MAX], where a [MAX, MAX]
+    // batch would wrap inside cudf's per-batch sumOverflow even though the CPU running
+    // total never overflows). The merged result must be Long.MaxValue on both engines.
+    val multiBatchConf = ansiConf.clone()
+      .set("spark.rapids.sql.batchSizeBytes", "32")
+    assertCpuAndGpuRowsEqual(multiBatchConf, spark => {
+      val schema = StructType(Seq(StructField("v", LongType, nullable = true)))
+      val rows = Seq(
+        Row(Long.MaxValue),
+        Row(-Long.MaxValue),
+        Row(Long.MaxValue),
+        Row(-Long.MaxValue),
+        Row(Long.MaxValue))
+      spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+        .agg(sum("v").as("sum_l"))
+    })
 
     // Sort GroupBy (single-pass sorted partial agg and collect_list)
     val sortConf = new SparkConf()
@@ -665,6 +737,342 @@ class SumOverflowAggSuite extends SparkQueryCompareTestSuite {
         assertCpuAndGpuRowsEqual(conf, overflowSumQuery)
         assertCpuAndGpuRowsEqual(conf, mergeStageWrapQuery)
         assertCpuAndGpuRowsEqual(conf, overflowAvgQuery)
+      }
+    }
+  }
+
+  test("DECIMAL128 SUM/AVG precision bounds deferred to stage exit (cross-batch cancellation)") {
+    val dec38 = DecimalType(38, 0)
+    val neg6e37 = new BigDecimal("-6" + "0" * 37)
+    val sixE37 = new BigDecimal("6" + "0" * 37)
+    val sixE37p1 = new BigDecimal("6" + "0" * 36 + "1")
+    val neg6e37m1 = new BigDecimal("-6" + "0" * 36 + "1") // -(6e37) - 1
+    val sixDec = new BigDecimal(6)
+    val zeroDec = BigDecimal.ZERO
+
+    // batchSizeBytes tuned so RowToColumnar emits 2 rows per batch:
+    //  - ungrouped single DECIMAL(38,0) column: ~16 B/row -> 40 B budget
+    //  - grouped (INT, DECIMAL(38,0)) schema: ~20 B/row -> 48 B budget
+    // SUM(d) keeps the reviewer reproducer [-6e37, 0, 6e37, 6e37] -> 6e37. AVG(d) uses the
+    // 6-row sequence [-6e37, 0, 6e37, 6e37, -6e37, 6] -> SUM = 6, count = 6, AVG = 1.0,
+    // which fits the avg result type in BOTH ansi modes, so every AVG cancellation query
+    // asserts exact CPU/GPU rows equality. In both sequences the CPU running sum stays
+    // within [-6e37, 6e37] at every step while a batch subtotal of 1.2e38 (> 10^38 - 1 yet
+    // < int128 max) must be preserved across postUpdate/postMerge — proving the deferred
+    // stage-exit bounds check does not fire inside the stage.
+    for (ansi <- Seq(false, true)) {
+      val baseConf = new SparkConf().set(SQLConf.ANSI_ENABLED.key, ansi.toString)
+      val ungroupedConf = baseConf.clone().set("spark.rapids.sql.batchSizeBytes", "40")
+      val groupedConf = baseConf.clone().set("spark.rapids.sql.batchSizeBytes", "48")
+
+      // Grouped SUM(d): cross-batch cancellation must not false-overflow
+      assertCpuAndGpuRowsEqual(groupedConf, spark => {
+        val schema = StructType(Seq(
+          StructField("k", IntegerType, nullable = false),
+          StructField("d", dec38, nullable = true)))
+        val rows = Seq(
+          Row(1, neg6e37), Row(1, zeroDec), Row(1, sixE37), Row(1, sixE37))
+        spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+          .groupBy("k").agg(sum("d").as("s"))
+      })
+      // Grouped AVG(d): same cancellation; final avg = 1.0 fits the result type in both
+      // ansi modes so exact rows equality holds on both engines.
+      assertCpuAndGpuRowsEqual(groupedConf, spark => {
+        val schema = StructType(Seq(
+          StructField("k", IntegerType, nullable = false),
+          StructField("d", dec38, nullable = true)))
+        val rows = Seq(
+          Row(1, neg6e37), Row(1, zeroDec), Row(1, sixE37), Row(1, sixE37),
+          Row(1, neg6e37), Row(1, sixDec))
+        spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+          .groupBy("k").agg(avg("d").as("a"))
+      })
+
+      // Ungrouped reduction SUM(d) and AVG(d)
+      assertCpuAndGpuRowsEqual(ungroupedConf, spark => {
+        val schema = StructType(Seq(StructField("d", dec38, nullable = true)))
+        val rows = Seq(Row(neg6e37), Row(zeroDec), Row(sixE37), Row(sixE37))
+        spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+          .agg(sum("d").as("s"))
+      })
+      assertCpuAndGpuRowsEqual(ungroupedConf, spark => {
+        val schema = StructType(Seq(StructField("d", dec38, nullable = true)))
+        val rows = Seq(
+          Row(neg6e37), Row(zeroDec), Row(sixE37), Row(sixE37), Row(neg6e37), Row(sixDec))
+        spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+          .agg(avg("d").as("a"))
+      })
+
+      // Grouped SUM/AVG with FILTER (exercises WrappedAggFunction.postPartialOutput);
+      // key 2 has every row filtered out and must produce NULL on both engines.
+      assertCpuAndGpuRowsEqual(groupedConf, spark => {
+        val schema = StructType(Seq(
+          StructField("k", IntegerType, nullable = false),
+          StructField("d", dec38, nullable = true),
+          StructField("f", BooleanType, nullable = true)))
+        val rows = Seq(
+          Row(1, neg6e37, true), Row(1, zeroDec, true),
+          Row(1, sixE37, true), Row(1, sixE37, true),
+          Row(2, sixE37, false))
+        val df = spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+        df.createOrReplaceTempView("t_dec128_bounds_filter")
+        spark.sql("SELECT k, SUM(d) FILTER (WHERE f) " +
+          "FROM t_dec128_bounds_filter GROUP BY k")
+      })
+      assertCpuAndGpuRowsEqual(groupedConf, spark => {
+        val schema = StructType(Seq(
+          StructField("k", IntegerType, nullable = false),
+          StructField("d", dec38, nullable = true),
+          StructField("f", BooleanType, nullable = true)))
+        val rows = Seq(
+          Row(1, neg6e37, true), Row(1, zeroDec, true),
+          Row(1, sixE37, true), Row(1, sixE37, true),
+          Row(1, neg6e37, true), Row(1, sixDec, true),
+          Row(2, sixE37, false))
+        val df = spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+        df.createOrReplaceTempView("t_dec128_bounds_filter")
+        spark.sql("SELECT k, AVG(d) FILTER (WHERE f) " +
+          "FROM t_dec128_bounds_filter GROUP BY k")
+      })
+
+      // GPU Partial -> CPU Final: the GPU partial stage emits Spark-compatible buffers whose
+      // decimal precision bounds are validated once at stage exit via postPartialOutput.
+      val partialConf = ungroupedConf.clone()
+        .set(RapidsConf.HASH_AGG_REPLACE_MODE.key, "partial")
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "HashAggregateExec,AggregateExpression,AttributeReference,Alias,Sum,Average," +
+            "Cast,Literal,PromotePrecision,CheckOverflow,ShuffleExchangeExec")
+        .set("spark.sql.adaptive.enabled", "false")
+
+      // Cancelling data: batch subtotal 1.2e38 merges to 6e37 (SUM) / 6 (AVG sum buffer)
+      // before stage exit.
+      assertCpuAndGpuRowsEqual(partialConf, spark => {
+        val schema = StructType(Seq(StructField("d", dec38, nullable = true)))
+        val rows = Seq(Row(neg6e37), Row(zeroDec), Row(sixE37), Row(sixE37))
+        spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+          .agg(sum("d").as("s"))
+      })
+      assertCpuAndGpuRowsEqual(partialConf, spark => {
+        val schema = StructType(Seq(StructField("d", dec38, nullable = true)))
+        val rows = Seq(
+          Row(neg6e37), Row(zeroDec), Row(sixE37), Row(sixE37), Row(neg6e37), Row(sixDec))
+        spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+          .agg(avg("d").as("a"))
+      })
+
+      // Single-batch true precision overflow 1.2e38 must surface as NULL (non-ANSI) or
+      // ArithmeticException (ANSI) at the GPU partial stage exit.
+      val partialOverflowQuery: SparkSession => DataFrame = spark => {
+        val schema = StructType(Seq(StructField("d", dec38, nullable = true)))
+        spark.createDataFrame(spark.sparkContext.parallelize(
+          Seq(Row(sixE37), Row(sixE37)), 1), schema)
+          .agg(sum("d").as("s"), avg("d").as("a"))
+      }
+      if (ansi) {
+        assertCpuAndGpuBothThrowArithmetic(partialConf, partialOverflowQuery)
+      } else {
+        assertCpuAndGpuRowsEqual(partialConf, partialOverflowQuery)
+      }
+
+      // No-merge Partial paths emit per-batch partials; [6e37, 6e37] is a single batch whose
+      // 1.2e38 partial must still be rejected at stage exit. Each setting is tested under
+      // both normal "all" mode and GPU Partial -> CPU Final so postPartialOutput is forced
+      // to reject the value before it leaves the GPU stage rather than relying on the
+      // Final stage's evaluateExpression.
+      val noMergeSettings = Seq(
+        RapidsConf.SKIP_AGG_PASS_REDUCTION_RATIO.key -> "0.0",
+        RapidsConf.FORCE_SINGLE_PASS_PARTIAL_SORT_AGG.key -> "true")
+      val groupedOverflowQuery: SparkSession => DataFrame = spark => {
+        val schema = StructType(Seq(
+          StructField("k", IntegerType, nullable = false),
+          StructField("d", dec38, nullable = true)))
+        spark.createDataFrame(spark.sparkContext.parallelize(
+          Seq(Row(1, sixE37), Row(1, sixE37)), 1), schema)
+          .groupBy("k").agg(sum("d").as("s"), avg("d").as("a"))
+      }
+      for (stageConf <- Seq(baseConf, partialConf); (key, value) <- noMergeSettings) {
+        val noMergeConf = stageConf.clone().set(key, value)
+        if (ansi) {
+          assertCpuAndGpuBothThrowArithmetic(noMergeConf, groupedOverflowQuery)
+        } else {
+          assertCpuAndGpuRowsEqual(noMergeConf, groupedOverflowQuery)
+        }
+      }
+
+      // Complete-mode DISTINCT aggregates over [6e37, 6e37 + 1]: the distinct sum buffer
+      // 1.2e38 + 1 exceeds the bound and must be rejected for both SUM and AVG (AVG's
+      // pre-division sum check is also covered directly by the unit test below).
+      // DISTINCT aggregates are expressed in SQL: Spark's DataFrame Column API has no
+      // `distinct` aggregate helper, and RewriteDistinctAggregates decomposes them into a
+      // dedup stage followed by a regular sum/avg over the distinct values.
+      val distinctOverflowQueries: Seq[SparkSession => DataFrame] = Seq(
+        spark => {
+          val schema = StructType(Seq(StructField("d", dec38, nullable = true)))
+          val df = spark.createDataFrame(spark.sparkContext.parallelize(
+            Seq(Row(sixE37), Row(sixE37p1)), 1), schema)
+          df.createOrReplaceTempView("t_dec128_distinct_overflow")
+          spark.sql("SELECT SUM(DISTINCT d) AS s FROM t_dec128_distinct_overflow")
+        },
+        spark => {
+          val schema = StructType(Seq(StructField("d", dec38, nullable = true)))
+          val df = spark.createDataFrame(spark.sparkContext.parallelize(
+            Seq(Row(sixE37), Row(sixE37p1)), 1), schema)
+          df.createOrReplaceTempView("t_dec128_distinct_overflow")
+          spark.sql("SELECT AVG(DISTINCT d) AS a FROM t_dec128_distinct_overflow")
+        })
+      for (distinctOverflowQuery <- distinctOverflowQueries) {
+        if (ansi) {
+          assertCpuAndGpuBothThrowArithmetic(baseConf, distinctOverflowQuery)
+        } else {
+          assertCpuAndGpuRowsEqual(baseConf, distinctOverflowQuery)
+        }
+      }
+
+      // Cancelling DISTINCT data across batches: merged distinct sum is 6e37 + 1 for SUM;
+      // the 6-value AVG sequence sums to 6 (avg = 1.0).
+      assertCpuAndGpuRowsEqual(ungroupedConf, spark => {
+        val schema = StructType(Seq(StructField("d", dec38, nullable = true)))
+        val rows = Seq(Row(neg6e37), Row(zeroDec), Row(sixE37), Row(sixE37p1))
+        val df = spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+        df.createOrReplaceTempView("t_dec128_distinct_cancel")
+        spark.sql("SELECT SUM(DISTINCT d) AS s FROM t_dec128_distinct_cancel")
+      })
+      assertCpuAndGpuRowsEqual(ungroupedConf, spark => {
+        val schema = StructType(Seq(StructField("d", dec38, nullable = true)))
+        val rows = Seq(
+          Row(neg6e37), Row(zeroDec), Row(sixE37), Row(sixE37p1), Row(neg6e37m1), Row(sixDec))
+        val df = spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+        df.createOrReplaceTempView("t_dec128_distinct_cancel")
+        spark.sql("SELECT AVG(DISTINCT d) AS a FROM t_dec128_distinct_cancel")
+      })
+
+      // Multi-partition GPU Final merge: SUM partials -6e37, 6e37, 6e37, 0 merge to 6e37;
+      // AVG partials merge to sum = 6, count = 6 -> avg = 1.0.
+      assertCpuAndGpuRowsEqual(baseConf, spark => {
+        val schema = StructType(Seq(
+          StructField("k", IntegerType, nullable = false),
+          StructField("d", dec38, nullable = true)))
+        val rdd = spark.sparkContext.parallelize(Seq(Row(1, neg6e37)), 1)
+          .union(spark.sparkContext.parallelize(Seq(Row(1, sixE37)), 1))
+          .union(spark.sparkContext.parallelize(Seq(Row(1, sixE37)), 1))
+          .union(spark.sparkContext.parallelize(Seq(Row(1, zeroDec)), 1))
+        spark.createDataFrame(rdd, schema)
+          .groupBy("k").agg(sum("d").as("s"))
+      })
+      assertCpuAndGpuRowsEqual(baseConf, spark => {
+        val schema = StructType(Seq(
+          StructField("k", IntegerType, nullable = false),
+          StructField("d", dec38, nullable = true)))
+        val rdd = spark.sparkContext.parallelize(Seq(Row(1, neg6e37), Row(1, zeroDec)), 1)
+          .union(spark.sparkContext.parallelize(Seq(Row(1, sixE37)), 1))
+          .union(spark.sparkContext.parallelize(Seq(Row(1, sixE37)), 1))
+          .union(spark.sparkContext.parallelize(Seq(Row(1, neg6e37)), 1))
+          .union(spark.sparkContext.parallelize(Seq(Row(1, sixDec)), 1))
+        spark.createDataFrame(rdd, schema)
+          .groupBy("k").agg(avg("d").as("a"))
+      })
+    }
+  }
+
+  test("GpuDecimal128Average evaluateExpression validates sum bounds before division") {
+    withGpuSparkSession(_ => {
+      val dec38 = DecimalType(38, 0)
+      val allocatedBefore = Rmm.getTotalBytesAllocated
+      val childAttr = AttributeReference("d", dec38, nullable = true)()
+      // sum = 1.2e38 exceeds the Decimal(38,0) bound but fits int128; count = 10^7 makes the
+      // quotient 1.2e31 which would fit the avg result type — only the pre-division
+      // GpuCheckOverflow on the sum buffer (via sumForEvaluate) can reject it.
+      val sumOverBound = new BigInteger("12" + "0" * 37) // 1.2e38
+      for (failOnError <- Seq(false, true)) {
+        val agg = GpuDecimal128Average(childAttr, dec38, failOnError)
+        val boundExpr = GpuBindReferences.bindGpuReferencesNoMetrics(
+          Seq(agg.evaluateExpression), agg.aggBufferAttributes).head
+        withResource(CudfColumnVector.decimalFromBigInt(0, sumOverBound)) { sumCol =>
+          withResource(CudfColumnVector.fromLongs(10000000L)) { countCol =>
+            val batch = new ColumnarBatch(Array(
+              GpuColumnVector.from(sumCol.incRefCount(), dec38),
+              GpuColumnVector.from(countCol.incRefCount(), LongType)), 1)
+            withResource(batch) { _ =>
+              if (failOnError) {
+                intercept[ArithmeticException] {
+                  withResource(boundExpr.columnarEval(batch)) { _ => () }
+                }
+              } else {
+                withResource(boundExpr.columnarEval(batch)) { res =>
+                  withResource(res.copyToHost()) { h =>
+                    assert(h.isNullAt(0),
+                      "Out-of-bounds sum must yield NULL avg when failOnError=false")
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      assert(Rmm.getTotalBytesAllocated == allocatedBefore,
+        "RMM memory leak detected in GpuDecimal128Average.evaluateExpression")
+    })
+  }
+
+  test("GpuDecimalSumOverflow.partialSkipRowLimit boundary conditions") {
+    // headroom = resultType.precision - childType.precision (same scale required)
+    assert(GpuDecimalSumOverflow.partialSkipRowLimit(
+      DecimalType(11, 2), DecimalType(21, 2)) == 10000000000L)
+    assert(GpuDecimalSumOverflow.partialSkipRowLimit(
+      DecimalType(28, 4), DecimalType(38, 4)) == 10000000000L)
+    assert(GpuDecimalSumOverflow.partialSkipRowLimit(
+      DecimalType(29, 4), DecimalType(38, 4)) == 1000000000L)
+    assert(GpuDecimalSumOverflow.partialSkipRowLimit(
+      DecimalType(37, 0), DecimalType(38, 0)) == 10L)
+    // headroom <= 0, scale mismatch, or non-decimal child -> always run postPartialOutput
+    assert(GpuDecimalSumOverflow.partialSkipRowLimit(
+      DecimalType(38, 0), DecimalType(38, 0)) == 0L)
+    assert(GpuDecimalSumOverflow.partialSkipRowLimit(
+      DecimalType(20, 2), DecimalType(30, 3)) == 0L)
+    assert(GpuDecimalSumOverflow.partialSkipRowLimit(
+      LongType, DecimalType(20, 0)) == 0L)
+  }
+
+  test("DECIMAL128 partialOutputSkipRowLimit boundary: Decimal(37,0) -> Decimal(38,0)") {
+    // SUM/AVG over Decimal(37,0) produce a Decimal(38,0) sum buffer: headroom = 1, so
+    // postPartialOutputSkipRowLimit = 10^1 = 10 input rows per Partial task.
+    val dec37 = DecimalType(37, 0)
+    val nine37 = new BigDecimal("9" * 37)
+
+    for (ansi <- Seq(false, true)) {
+      val partialConf = new SparkConf()
+        .set(SQLConf.ANSI_ENABLED.key, ansi.toString)
+        .set(RapidsConf.HASH_AGG_REPLACE_MODE.key, "partial")
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "HashAggregateExec,AggregateExpression,AttributeReference,Alias,Sum,Average," +
+            "Cast,Literal,PromotePrecision,CheckOverflow,ShuffleExchangeExec")
+        .set("spark.sql.adaptive.enabled", "false")
+
+      // 10 rows: sum = 10 * (10^37 - 1) = 10^38 - 10 <= 10^38 - 1, so postPartialOutput is
+      // provably a no-op and may be skipped at Partial stage exit; CPU/GPU must still agree.
+      // (AVG is excluded here: its Decimal(38,6) result type cannot represent the ~1e37
+      // average on either engine.)
+      assertCpuAndGpuRowsEqual(partialConf, spark => {
+        val schema = StructType(Seq(StructField("d", dec37, nullable = true)))
+        spark.createDataFrame(spark.sparkContext.parallelize(
+          Seq.fill(10)(Row(nine37)), 1), schema)
+          .agg(sum("d").as("s"))
+      })
+
+      // 11 rows: 11 * (10^37 - 1) = 1.1e38 - 11 > 10^38 - 1 exceeds the Decimal(38,0) bound
+      // while still fitting int128. 11 > 10 forces postPartialOutput at stage exit for both
+      // SUM and AVG, which must reject the out-of-bounds sum exactly like Spark's
+      // CheckOverflow (NULL non-ANSI / ArithmeticException ANSI).
+      val overLimitQuery: SparkSession => DataFrame = spark => {
+        val schema = StructType(Seq(StructField("d", dec37, nullable = true)))
+        spark.createDataFrame(spark.sparkContext.parallelize(
+          Seq.fill(11)(Row(nine37)), 1), schema)
+          .agg(sum("d").as("s"), avg("d").as("a"))
+      }
+      if (ansi) {
+        assertCpuAndGpuBothThrowArithmetic(partialConf, overLimitQuery)
+      } else {
+        assertCpuAndGpuRowsEqual(partialConf, overLimitQuery)
       }
     }
   }

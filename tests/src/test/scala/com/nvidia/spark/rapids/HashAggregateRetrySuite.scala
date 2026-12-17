@@ -515,14 +515,18 @@ class HashAggregateRetrySuite
     val byKey = withResource(runSumOverflowMerge(grpHelper, batch)) { sp =>
       withResource(sp.getColumnarBatch()) { cb =>
         assertResult(6)(cb.numRows())
-        val hKeys = cb.column(0).asInstanceOf[GpuColumnVector].getBase.copyToHost()
-        val hSums = cb.column(1).asInstanceOf[GpuColumnVector].getBase.copyToHost()
-        val hEmpty = cb.column(2).asInstanceOf[GpuColumnVector].getBase.copyToHost()
-        withResource(Seq(hKeys, hSums, hEmpty)) { _ =>
-          (0 until 6).map { i =>
-            val s = if (hSums.isNull(i)) None else Some(hSums.getBigDecimal(i))
-            hKeys.getInt(i) -> ((s, hEmpty.getBoolean(i)))
-          }.toMap
+        withResource(cb.column(0).asInstanceOf[GpuColumnVector].getBase.copyToHost()) {
+          hKeys =>
+            withResource(cb.column(1).asInstanceOf[GpuColumnVector].getBase.copyToHost()) {
+              hSums =>
+                withResource(cb.column(2).asInstanceOf[GpuColumnVector].getBase.copyToHost()) {
+                  hEmpty =>
+                    (0 until 6).map { i =>
+                      val s = if (hSums.isNull(i)) None else Some(hSums.getBigDecimal(i))
+                      hKeys.getInt(i) -> ((s, hEmpty.getBoolean(i)))
+                    }.toMap
+                }
+            }
         }
       }
     }
@@ -573,21 +577,27 @@ class HashAggregateRetrySuite
     val mixHelper = new AggHelper(
       mixAttrs, Seq(keyAttr), mixAggs,
       forceMerge = true, new SQLConf(), isSorted = false, Map.empty)
-    val mixBatch = {
-      val kCol = ColumnVector.fromInts(1, 1, 1, 1)
-      val dCol = ColumnVector.decimalFromBigInt(
-        0, sixE37.negate(), BigInteger.ZERO, sixE37, sixE37)
-      val eCol = ColumnVector.fromBooleans(false, false, false, false)
-      val cCol = ColumnVector.fromLongs(1L, 1L, 1L, 1L)
-      val mCol = ColumnVector.fromInts(10, 40, 20, 30)
-      withResource(Seq(kCol, dCol, eCol, cCol, mCol)) { _ =>
-        new ColumnarBatch(Array(
-          GpuColumnVector.from(kCol.incRefCount(), IntegerType),
-          GpuColumnVector.from(dCol.incRefCount(), dec38),
-          GpuColumnVector.from(eCol.incRefCount(), BooleanType),
-          GpuColumnVector.from(dCol.incRefCount(), dec38),
-          GpuColumnVector.from(cCol.incRefCount(), LongType),
-          GpuColumnVector.from(mCol.incRefCount(), IntegerType)), 4)
+    // avgFn gets its own decimal values [-6e37, 1, 6e37, 6e37] (sum = 6e37 + 1) instead of
+    // aliasing sumFn's column, so the two aggregates are verified independently.
+    val mixBatch = withResource(ColumnVector.fromInts(1, 1, 1, 1)) { kCol =>
+      withResource(ColumnVector.decimalFromBigInt(
+          0, sixE37.negate(), BigInteger.ZERO, sixE37, sixE37)) { dCol =>
+        withResource(ColumnVector.decimalFromBigInt(
+            0, sixE37.negate(), BigInteger.ONE, sixE37, sixE37)) { dAvgCol =>
+          withResource(ColumnVector.fromBooleans(false, false, false, false)) { eCol =>
+            withResource(ColumnVector.fromLongs(1L, 1L, 1L, 1L)) { cCol =>
+              withResource(ColumnVector.fromInts(10, 40, 20, 30)) { mCol =>
+                new ColumnarBatch(Array(
+                  GpuColumnVector.from(kCol.incRefCount(), IntegerType),
+                  GpuColumnVector.from(dCol.incRefCount(), dec38),
+                  GpuColumnVector.from(eCol.incRefCount(), BooleanType),
+                  GpuColumnVector.from(dAvgCol.incRefCount(), dec38),
+                  GpuColumnVector.from(cCol.incRefCount(), LongType),
+                  GpuColumnVector.from(mCol.incRefCount(), IntegerType)), 4)
+              }
+            }
+          }
+        }
       }
     }
     RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
@@ -599,7 +609,7 @@ class HashAggregateRetrySuite
           assertResult(new BigDecimal(sixE37))(hSum.getBigDecimal(0))
         }
         withResource(cb.column(3).asInstanceOf[GpuColumnVector].getBase.copyToHost()) { hAvgSum =>
-          assertResult(new BigDecimal(sixE37))(hAvgSum.getBigDecimal(0))
+          assertResult(new BigDecimal(sixE37.add(BigInteger.ONE)))(hAvgSum.getBigDecimal(0))
         }
         withResource(cb.column(4).asInstanceOf[GpuColumnVector].getBase.copyToHost()) { hCount =>
           assertResult(4L)(hCount.getLong(0))
