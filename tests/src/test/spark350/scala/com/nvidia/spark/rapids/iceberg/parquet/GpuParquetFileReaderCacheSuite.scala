@@ -45,6 +45,8 @@ import org.apache.iceberg.shaded.org.apache.parquet.hadoop.example.ExampleParque
 import org.apache.iceberg.shaded.org.apache.parquet.schema.{MessageType, PrimitiveType}
 import org.apache.iceberg.shaded.org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.iceberg.shaded.org.apache.parquet.schema.Type.Repetition
+import org.scalatest.concurrent.Eventually._
+import org.scalatest.time.{Millis, Seconds, Span}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.api.plugin.PluginContext
@@ -317,19 +319,11 @@ class GpuParquetFileReaderCacheSuite extends SparkQueryCompareTestSuite {
             assert(metrics1(GpuMetric.FILECACHE_FOOTER_MISSES).value == 1L)
             assert(metrics1(GpuMetric.FILECACHE_DATA_RANGE_MISSES).value >= 2L)
 
-            // FileCacheManager writes asynchronously; wait briefly until all entries hit.
-            var attempts = 0
-            var metrics2 = newCacheMetrics()
-            var hitPassDeltaReads = -1
-            while (attempts < 25 &&
-                (metrics2(GpuMetric.FILECACHE_FOOTER_HITS).value == 0L ||
-                  metrics2(GpuMetric.FILECACHE_DATA_RANGE_MISSES).value > 0L)) {
-              if (attempts > 0) {
-                Thread.sleep(100)
-              }
+            // FileCacheManager writes asynchronously; retry until all entries hit with 0 I/O.
+            eventually(timeout(Span(10, Seconds)), interval(Span(50, Millis))) {
               val beforeTail = counting.tailReads
               val beforeVec = counting.vectoredReads
-              metrics2 = newCacheMetrics()
+              val metrics2 = newCacheMetrics()
               val second = withResource(new GpuParquetFileReader(
                   CachedColumnarInputFile.wrap(
                     new IcebergParquetColumnarInputFile(counting, path, options, metrics2),
@@ -338,15 +332,14 @@ class GpuParquetFileReaderCacheSuite extends SparkQueryCompareTestSuite {
                 readAllMetadata(reader)
               }
               assert(second == first)
-              hitPassDeltaReads = (counting.tailReads - beforeTail) +
+              val hitPassDeltaReads = (counting.tailReads - beforeTail) +
                 (counting.vectoredReads - beforeVec)
-              attempts += 1
+              assert(metrics2(GpuMetric.FILECACHE_FOOTER_HITS).value == 1L)
+              assert(metrics2(GpuMetric.FILECACHE_FOOTER_MISSES).value == 0L)
+              assert(metrics2(GpuMetric.FILECACHE_DATA_RANGE_HITS).value >= 2L)
+              assert(metrics2(GpuMetric.FILECACHE_DATA_RANGE_MISSES).value == 0L)
+              assert(hitPassDeltaReads == 0)
             }
-            assert(metrics2(GpuMetric.FILECACHE_FOOTER_HITS).value == 1L)
-            assert(metrics2(GpuMetric.FILECACHE_FOOTER_MISSES).value == 0L)
-            assert(metrics2(GpuMetric.FILECACHE_DATA_RANGE_HITS).value >= 2L)
-            assert(metrics2(GpuMetric.FILECACHE_DATA_RANGE_MISSES).value == 0L)
-            assert(hitPassDeltaReads == 0)
         }
       }
     } finally {
