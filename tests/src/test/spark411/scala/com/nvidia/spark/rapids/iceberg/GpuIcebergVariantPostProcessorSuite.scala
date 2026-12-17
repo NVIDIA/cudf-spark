@@ -80,7 +80,7 @@ class GpuIcebergVariantPostProcessorSuite extends AnyFunSuite with BeforeAndAfte
     ParquetFileInfoWithBlockMeta(
       filePath = new Path("/test/file.parquet"),
       blocks = Seq(block),
-      partValues = InternalRow.empty,
+      constantValues = InternalRow.empty,
       schema = ShimUtils.getParquetUnshader().unshade(shadedSchema),
       readSchema = StructType(Seq.empty),
       dateRebaseMode = null,

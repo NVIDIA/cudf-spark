@@ -857,7 +857,7 @@ case class GpuOrcPartitionReaderFactory(
         maxReadBatchSizeBytes, targetBatchSizeBytes,
         useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate,
         metrics, filterHandler.isCaseSensitive)
-      ColumnarPartitionReaderWithPartitionValues.newReader(partFile, reader, partitionSchema,
+      ColumnarPartitionReaderWithConstantValues.newReader(partFile, reader, partitionSchema,
         maxGpuColumnSizeBytes)
     }
   }
@@ -2555,10 +2555,10 @@ class MultiFileCloudOrcPartitionReader(
         meta.allPartValues match {
           case Some(partRowsAndValues) =>
             val (rowsPerPart, partValues) = partRowsAndValues.unzip
-            BatchWithPartitionDataUtils.addPartitionValuesToBatch(batch, rowsPerPart,
+            BatchWithConstantDataUtils.addConstantValuesToBatch(batch, rowsPerPart,
               partValues, partitionSchema, maxGpuColumnSizeBytes)
           case None =>
-            BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+            BatchWithConstantDataUtils.addConstantRowToBatch(batch,
               meta.partitionedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
         }
 
@@ -2621,7 +2621,7 @@ class MultiFileCloudOrcPartitionReader(
         batchIter.flatMap { batch =>
           // we have to add partition values here for this batch, we already verified that
           // its not different for all the blocks in this batch
-          BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+          BatchWithConstantDataUtils.addConstantRowToBatch(batch,
             partedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
         }
       }

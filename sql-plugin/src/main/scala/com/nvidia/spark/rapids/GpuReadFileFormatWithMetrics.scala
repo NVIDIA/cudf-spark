@@ -55,10 +55,10 @@ trait GpuReadFileFormatWithMetrics extends FileFormat {
     throw new IllegalStateException(s"${this.getClass.getCanonicalName} should not be writing")
   }
 
-  def buildReaderWithPartitionValuesAndMetrics(
+  def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
-      partitionSchema: StructType,
+      constantSchema: StructType,
       requiredSchema: StructType,
       filters: Seq[Filter],
       options: Map[String, String],
@@ -70,6 +70,9 @@ trait GpuReadFileFormatWithMetrics extends FileFormat {
 
   /** Whether the reader uses the pushed filters; a reader that ignores them says so. */
   def usesPushedFilters: Boolean = true
+
+  /** Whether the reader appends file-constant metadata after its partition columns. */
+  def readsFileConstantMetadata: Boolean = false
 
   def createMultiFileReaderFactory(
       broadcastedConf: Broadcast[SerializableConfiguration],

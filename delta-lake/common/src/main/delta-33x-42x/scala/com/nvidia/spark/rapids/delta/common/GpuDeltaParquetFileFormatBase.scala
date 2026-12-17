@@ -158,7 +158,7 @@ class GpuDeltaParquetFileFormatBase(
 
   override def hashCode(): Int = getClass.getCanonicalName.hashCode()
 
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
       partitionSchema: StructType,
@@ -175,7 +175,7 @@ class GpuDeltaParquetFileFormatBase(
     val useMetadataRowIndexConf = DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX
     val useMetadataRowIndex = sparkSession.sessionState.conf.getConf(useMetadataRowIndexConf)
 
-    val dataReader = super.buildReaderWithPartitionValuesAndMetrics(
+    val dataReader = super.buildReaderWithConstantValuesAndMetrics(
       sparkSession,
       dataSchema,
       partitionSchema,

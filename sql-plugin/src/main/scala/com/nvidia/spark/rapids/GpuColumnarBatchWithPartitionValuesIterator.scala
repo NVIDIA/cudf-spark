@@ -60,7 +60,7 @@ class GpuColumnarBatchWithPartitionValuesIterator(
         val (readPartValues, readPartRows) = closeOnExcept(batch) { _ =>
           computeValuesAndRowNumsForBatch(batch.numRows())
         }
-        outputIter = BatchWithPartitionDataUtils.addPartitionValuesToBatch(batch, readPartRows,
+        outputIter = BatchWithConstantDataUtils.addConstantValuesToBatch(batch, readPartRows,
           readPartValues, partSchema, maxGpuColumnSizeBytes)
         outputIter.next()
       } else {
@@ -74,7 +74,7 @@ class GpuColumnarBatchWithPartitionValuesIterator(
     val leftTotalRowNum = leftRowNums.sum
     if (batchRowNum == 0) {
       // Leave remaining partition counts untouched for subsequent chunks, while supplying one
-      // zero-row partition entry so BatchWithPartitionDataUtils attaches empty partition columns.
+      // zero-row partition entry so BatchWithConstantDataUtils attaches empty partition columns.
       if (leftValues.nonEmpty) {
         (Array(leftValues.head), Array(0L))
       } else {
