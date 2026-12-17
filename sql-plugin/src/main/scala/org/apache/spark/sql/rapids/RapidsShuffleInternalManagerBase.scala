@@ -34,6 +34,7 @@ import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.jni.kudo.OpenByteArrayOutputStream
 import com.nvidia.spark.rapids.shuffle.{CatalogShuffleRequestHandler, RapidsShuffleServer, RapidsShuffleTransport}
 import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
+import org.apache.commons.io.IOUtils
 
 import org.apache.spark.{InterruptibleIterator, MapOutputTracker, ShuffleDependency, SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.executor.ShuffleWriteMetrics
@@ -364,7 +365,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
   private class PartialFileSegmentInputStream(
       handle: SpillablePartialFileHandle,
       length: Long,
-      describe: => String) extends InputStream {
+      partitionId: Int,
+      partialFileIndex: Int) extends InputStream {
     private var remaining = length
 
     override def read(): Int = {
@@ -380,8 +382,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       } else {
         val bytesRead = handle.read(b, off, math.min(len.toLong, remaining).toInt)
         if (bytesRead <= 0) {
-          throw new IOException(s"EOF reading $describe, expected $length bytes, " +
-            s"got ${length - remaining}")
+          throw new IOException(s"EOF reading partition $partitionId from partial file " +
+            s"$partialFileIndex, expected $length bytes, got ${length - remaining}")
         }
         remaining -= bytesRead
         bytesRead
@@ -566,22 +568,27 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     }
 
     private def fail(t: Throwable): Unit = {
-      closeOutputStreamQuietly()
-      completionFuture.completeExceptionally(t)
-      // Signal the limiter so any producer blocked in acquireOrBlock wakes up and
-      // throws, allowing the write loop to exit and cleanupBatch to release all quotas.
-      limiter.signalFailure(t)
-      // Also release quota for already-completed futures that writeRecord will never see.
-      partitionRecords.values().asScala.foreach { recordQueue =>
-        recordQueue.forEach { future =>
-          if (future != null && future.isDone && !future.isCancelled) {
-            try {
-              val toRelease = future.get().quotaToRelease.getAndSet(0)
-              if (toRelease > 0) {
-                limiter.release(toRelease)
+      try {
+        // Closing an encrypting stream flushes it, so it can throw an Error that the quiet
+        // close does not catch. Fail the batch regardless.
+        closeOutputStreamQuietly()
+      } finally {
+        completionFuture.completeExceptionally(t)
+        // Signal the limiter so any producer blocked in acquireOrBlock wakes up and
+        // throws, allowing the write loop to exit and cleanupBatch to release all quotas.
+        limiter.signalFailure(t)
+        // Also release quota for already-completed futures that writeRecord will never see.
+        partitionRecords.values().asScala.foreach { recordQueue =>
+          recordQueue.forEach { future =>
+            if (future != null && future.isDone && !future.isCancelled) {
+              try {
+                val toRelease = future.get().quotaToRelease.getAndSet(0)
+                if (toRelease > 0) {
+                  limiter.release(toRelease)
+                }
+              } catch {
+                case _: Exception => // quota was released in the compression catch block
               }
-            } catch {
-              case _: Exception => // quota was released in the compression catch block
             }
           }
         }
@@ -775,8 +782,6 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
 
     // Track timing for metrics
     val writeStartTime = System.nanoTime()
-    // Track total written size (compressed size)
-    val totalCompressedSize = new AtomicLong(0L)
     var waitTimeOnLimiterNs: Long = 0L
     var inputFetchTimeNs: Long = 0L
 
@@ -894,9 +899,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                   serializer.writeValue(value.asInstanceOf[Any])
                 }
 
-                // Track total written data size (compressed size)
                 val compressedSize = buffer.getCount.toLong
-                totalCompressedSize.addAndGet(compressedSize)
 
                 // Release excess quota immediately after compression.
                 // Data is now in OpenByteArrayOutputStream (heap), only need to hold
@@ -1013,9 +1016,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         }
       }
 
-      // Update write metrics (except writeTime which is calculated at the end)
+      // Update write metrics (bytesWritten and writeTime are known once the output is final)
       writeMetrics.incRecordsWritten(recordsWritten)
-      writeMetrics.incBytesWritten(totalCompressedSize.get())
       limiterWaitTimeMetric.foreach(_ += waitTimeOnLimiterNs)
       serializationWaitTimeMetric.foreach(_ += totalSerializationWaitTimeNs)
       inputFetchTimeMetric.foreach(_ += inputFetchTimeNs)
@@ -1074,8 +1076,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       // Handle final output
       val mtCatalog = GpuShuffleEnv.getMultithreadedCatalog
 
-      val result = mtCatalog match {
+      // bytesWritten counts the bytes this attempt wrote to its output, initialization vectors
+      // included under IO encryption, as Spark's shuffle writers do.
+      val (result, bytesWritten) = mtCatalog match {
         case Some(catalog) =>
+          // The catalog may keep an earlier attempt's output, so count this attempt's files.
+          val partialFileBytes = partialFiles.map(_.partitionLengths.sum).sum
           // Store data in MultithreadedShuffleBufferCatalog instead of merging.
           // Hand off ownership atomically against concurrent stop(false) so abort() cannot close
           // published handles and a stopped writer cannot publish aborted handles.
@@ -1084,10 +1090,10 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
             storePartialFilesInCatalog(catalog, partialFiles.toSeq)
           }
           handlesTransferred = true
-          lengths
+          (lengths, partialFileBytes)
         case None =>
           // Fallback to original merge behavior
-          if (isMultiBatch) {
+          val lengths = if (isMultiBatch) {
             // Multi-batch: create NEW writer for final merge
             val finalMergeWriter = shuffleExecutorComponents.createMapOutputWriter(
               shuffleId,
@@ -1102,13 +1108,15 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
             }
 
             // mergePartialFiles closes handles in its finally block
-            val lengths = mergePartialFiles(partialFiles.toSeq, finalMergeWriter)
+            val mergedLengths = mergePartialFiles(partialFiles.toSeq, finalMergeWriter)
             handlesTransferred = true
-            lengths
+            mergedLengths
           } else {
             getPartitionLengths
           }
+          (lengths, lengths.sum)
       }
+      writeMetrics.incBytesWritten(bytesWritten)
 
       // Update write time: total time from start minus input fetch time
       val totalWriteTime = System.nanoTime() - writeStartTime
@@ -1201,16 +1209,11 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         } else {
           withResource(openPartitionStream(finalWriter, partitionId)) { os =>
             segments.foreach { case (partialFile, partialFileIndex) =>
-              val partitionLength = partialFile.partitionLengths(partitionId)
               // No reset needed - handle maintains read position automatically
               val segment = new PartialFileSegmentInputStream(partialFile.handle,
-                partitionLength, s"partition $partitionId from partial file $partialFileIndex")
+                partialFile.partitionLengths(partitionId), partitionId, partialFileIndex)
               withResource(serializerManager.wrapForEncryption(segment)) { in =>
-                var bytesRead = in.read(temp)
-                while (bytesRead != -1) {
-                  os.write(temp, 0, bytesRead)
-                  bytesRead = in.read(temp)
-                }
+                IOUtils.copyLarge(in, os, temp)
               }
             }
           }

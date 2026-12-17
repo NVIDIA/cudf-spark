@@ -127,32 +127,23 @@ class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
         mapIdsCanRepeat = SparkEnv.get.conf.get(config.SHUFFLE_USE_OLD_FETCH_PROTOCOL))
       shuffleReceivedBufferCatalog =
           new ShuffleReceivedBufferCatalog()
-      // Initialize MultithreadedShuffleBufferCatalog for MULTITHREADED mode when:
-      // 1. skipMerge is enabled
-      // 2. External Shuffle Service is disabled (ESS cannot access in-memory catalog)
-      // 3. Off-heap memory limits are enabled (prevents OOM from unbounded buffer growth)
-      // 4. IO encryption is disabled (a block must be a single encrypted stream)
+      // Initialize MultithreadedShuffleBufferCatalog for MULTITHREADED mode when skipMerge is
+      // enabled and none of its requirements are unmet (see skipMergeBlockers).
       if (rapidsConf.isMultiThreadedShuffleManagerMode) {
         if (!rapidsConf.isMultithreadedShuffleSkipMergeEnabled) {
           logInfo(GpuShuffleEnv.MT_SHUFFLE_CATALOG_DISABLED_PREFIX +
             "spark.cudf.shuffle.multithreaded.skipMerge is false")
-        } else if (GpuShuffleEnv.isExternalShuffleEnabled) {
-          logWarning(GpuShuffleEnv.MT_SHUFFLE_CATALOG_DISABLED_PREFIX +
-            "External Shuffle Service (ESS) is enabled. ESS cannot access in-memory catalog. " +
-            "Disable ESS (spark.shuffle.service.enabled=false) to use skipMerge feature.")
-        } else if (!rapidsConf.offHeapLimitEnabled) {
-          logWarning(GpuShuffleEnv.MT_SHUFFLE_CATALOG_DISABLED_PREFIX +
-            "spark.cudf.memory.host.offHeapLimit.enabled is false. " +
-            "Without off-heap memory limits, shuffle buffers could grow unbounded and cause OOM. " +
-            "Set spark.cudf.memory.host.offHeapLimit.enabled=true to use skipMerge feature.")
-        } else if (GpuShuffleEnv.isIoEncryptionEnabled(SparkEnv.get.conf)) {
-          logWarning(GpuShuffleEnv.MT_SHUFFLE_CATALOG_DISABLED_PREFIX +
-            "spark.io.encryption.enabled is true. The catalog serves a block from several " +
-            "separately encrypted segments, which a reader cannot decrypt as one stream. " +
-            "Partial shuffle files are merged instead.")
         } else {
-          multithreadedCatalog = new MultithreadedShuffleBufferCatalog()
-          logInfo("MultithreadedShuffleBufferCatalog enabled (ESS disabled, off-heap limits on)")
+          val blockers = GpuShuffleEnv.skipMergeBlockers(rapidsConf, SparkEnv.get.conf,
+            GpuShuffleEnv.isExternalShuffleEnabled)
+          if (blockers.isEmpty) {
+            multithreadedCatalog = new MultithreadedShuffleBufferCatalog()
+            logInfo("MultithreadedShuffleBufferCatalog enabled (ESS disabled, off-heap limits " +
+              "on, IO encryption off)")
+          } else {
+            logWarning(GpuShuffleEnv.MT_SHUFFLE_CATALOG_DISABLED_PREFIX +
+              blockers.mkString(" ") + " Partial shuffle files are merged instead.")
+          }
         }
       }
     }
@@ -216,8 +207,23 @@ object GpuShuffleEnv extends Logging {
     SparkEnv.get.blockManager.externalShuffleServiceEnabled
   }
 
-  /** Whether Spark encrypts shuffle and spill data on local disk (spark.io.encryption.enabled). */
-  def isIoEncryptionEnabled(conf: SparkConf): Boolean = conf.get(config.IO_ENCRYPTION_ENABLED)
+  /**
+   * The unmet requirements of the MULTITHREADED skip-merge catalog, as log messages, or none when
+   * it can be used. The executor's catalog and the driver's and executors' cleanup components
+   * all check this, so they are enabled together.
+   */
+  def skipMergeBlockers(
+      conf: RapidsConf,
+      sparkConf: SparkConf,
+      isEssEnabled: Boolean): Seq[String] = Seq(
+    isEssEnabled -> ("External Shuffle Service (ESS) is enabled and cannot access the " +
+      "in-memory catalog. Set spark.shuffle.service.enabled=false to use skipMerge."),
+    !conf.offHeapLimitEnabled -> ("spark.cudf.memory.host.offHeapLimit.enabled is false, so " +
+      "shuffle buffers could grow unbounded and cause OOM. Set it to true to use skipMerge."),
+    sparkConf.get(config.IO_ENCRYPTION_ENABLED) -> ("spark.io.encryption.enabled is true. The " +
+      "catalog would serve a block from several separately encrypted segments, which a " +
+      "reader cannot decrypt as one stream.")
+  ).collect { case (true, reason) => reason }
 
   // Returns true if authentication is requested, which is not supported
   // by the RAPIDS Shuffle Manager

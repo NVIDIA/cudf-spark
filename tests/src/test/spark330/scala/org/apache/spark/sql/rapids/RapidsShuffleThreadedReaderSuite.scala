@@ -379,4 +379,71 @@ class RapidsShuffleThreadedReaderSuite
       }
     }
   }
+
+  // The MULTITHREADED writer and reader, 2 threads each, with IO encryption. 400 KB GPU batches
+  // give each map task 4 range batches, so partial files are merged, and 64 KB CPU slices put
+  // several records into each partition of each batch.
+  private def multithreadedShuffleConf(ioEncryption: Boolean, skipMerge: Boolean): SparkConf = {
+    val conf = new SparkConf()
+      .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
+      .set(RapidsConf.SHUFFLE_MANAGER_MODE.key,
+        RapidsConf.RapidsShuffleManagerMode.MULTITHREADED.toString)
+      .set(RapidsConf.SHUFFLE_MULTITHREADED_WRITER_THREADS.key, "2")
+      .set(RapidsConf.SHUFFLE_MULTITHREADED_READER_THREADS.key, "2")
+      .set(config.IO_ENCRYPTION_ENABLED.key, ioEncryption.toString)
+      .set("spark.sql.adaptive.enabled", "false")
+      .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "400000")
+      .set(RapidsConf.SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE.key, "65536")
+      // The threaded writer's metrics need the DEBUG level.
+      .set(RapidsConf.METRICS_LEVEL.key, "DEBUG")
+    if (skipMerge) {
+      conf.set(RapidsConf.MULTITHREADED_SHUFFLE_SKIP_MERGE.key, "true")
+        .set(RapidsConf.OFF_HEAP_LIMIT_ENABLED.key, "true")
+        .set(RapidsConf.OFF_HEAP_LIMIT_SIZE.key, "4g")
+    }
+    conf
+  }
+
+  Seq(false, true).foreach { skipMerge =>
+    test(s"the MULTITHREADED writer's IO-encrypted shuffle reads back, skipMerge=$skipMerge") {
+      TestUtils.withGpuSparkSession(multithreadedShuffleConf(ioEncryption = true, skipMerge)) {
+        spark =>
+          assert(GpuShuffleEnv.isRapidsShuffleAvailable(new RapidsConf(spark.sparkContext.getConf)))
+          // IO encryption keeps the skip-merge catalog off.
+          assert(GpuShuffleEnv.getMultithreadedCatalog.isEmpty)
+          implicit val signaler: Signaler = ThreadSignaler
+          failAfter(Span(120, Seconds)) {
+            Seq[(String, Dataset[java.lang.Long] => Dataset[java.lang.Long])](
+              "spread" -> (_.repartition(5, col("id") % 5)),
+              "skewed" -> (_.repartition(5, col("id") * 0))
+            ).foreach { case (name, shuffle) =>
+              val df = shuffle(spark.range(0, 400000, 1, 2))
+              val ids = df.collect().map(_.longValue)
+              assertResult(400000, name)(ids.length)
+              assertResult(400000L * 399999L / 2, name)(ids.sum)
+              val plan = df.queryExecution.executedPlan
+              assert(plan.find(_.isInstanceOf[GpuShuffleExchangeExecBase]).isDefined, plan)
+              val rangeBatches = plan.collect {
+                case r: com.nvidia.spark.rapids.GpuRangeExec => r.metrics("numOutputBatches").value
+              }.sum
+              assert(rangeBatches >= 8, s"$name: expected 4 range batches per map task")
+              // Only the threaded writer adds to this metric.
+              val inputFetchNs = plan.collect { case e: GpuShuffleExchangeExecBase =>
+                e.metrics("rapidsThreadedWriterInputFetchTime").value
+              }.sum
+              assert(inputFetchNs > 0, s"$name: the threaded writer did not write this shuffle")
+            }
+          }
+      }
+    }
+  }
+
+  // Shows that the skipMerge session above would have used the catalog without IO encryption.
+  test("a skipMerge session without IO encryption enables the catalog") {
+    TestUtils.withGpuSparkSession(multithreadedShuffleConf(ioEncryption = false,
+        skipMerge = true)) { spark =>
+      assert(GpuShuffleEnv.getMultithreadedCatalog.isDefined)
+      assertResult(400000L)(spark.range(0, 400000, 1, 2).repartition(5, col("id") % 5).count())
+    }
+  }
 }
