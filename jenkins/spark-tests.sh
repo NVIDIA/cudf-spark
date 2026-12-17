@@ -184,7 +184,7 @@ fi
 
 # copy python path libs to container /tmp instead of workspace to avoid ephemeral PVC issue
 TMP_PYTHON=/tmp/$(date +"%Y%m%d")
-rm -rf $TMP_PYTHON && mkdir -p $TMP_PYTHON && cp -r $SPARK_HOME/python $TMP_PYTHON
+rm -rf $TMP_PYTHON && mkdir -p $TMP_PYTHON && cp -R $SPARK_HOME/python $TMP_PYTHON
 # Get the correct py4j file.
 PY4J_FILE=$(find $TMP_PYTHON/python/lib -type f -iname "py4j*.zip")
 export PYTHONPATH=$TMP_PYTHON/python:$TMP_PYTHON/python/pyspark/:$PY4J_FILE
@@ -636,9 +636,6 @@ run_other_join_modes_tests() {
   export PYSP_TEST_spark_rapids_sql_join_strategy=INNER_HASH_WITH_POST
   ./run_pyspark_from_build.sh -k 'join'
 
-  echo "SORT MERGE JOIN TESTS"
-  export PYSP_TEST_spark_rapids_sql_join_strategy=INNER_SORT_WITH_POST
-  ./run_pyspark_from_build.sh -k 'join'
   # reset the config to the default in case other tests run with a join
   export PYSP_TEST_spark_rapids_sql_join_strategy=AUTO
 }

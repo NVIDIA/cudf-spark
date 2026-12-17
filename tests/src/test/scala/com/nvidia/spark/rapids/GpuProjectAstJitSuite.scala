@@ -968,6 +968,113 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     }
   }
 
+  test("post-CSE Project backend summary counts mixed backends and honors explain modes") {
+    val left = reference(0, IntegerType)
+    val right = reference(1, IntegerType)
+    val third = reference(2, IntegerType)
+    val fourth = reference(3, IntegerType)
+    val shared = GpuAdd(left, right, failOnError = false)()
+    val expressions = Seq(
+      alias(GpuGreatest(Seq(shared, third)), "first"),
+      alias(GpuGreatest(Seq(shared, fourth)), "second"))
+
+    val conf = projectConf()
+    val tiered = bindProject(expressions, Seq(left, right, third, fourth), conf)
+    // Tier 0 has 1 shared JIT expression (+ forwarded refs); tier 1 has 2 regular outputs.
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 1, legacyAst = 0, regular = 2))(
+      GpuAstJitExpression.countFinalBackends(tiered.exprTiers))
+
+    conf.setConfString(RapidsConf.EXPLAIN.key, "NONE")
+    assertResult("")(
+      GpuBindReferences.formatFinalProjectAstExplanation(tiered, conf, enableAstJit = true))
+
+    conf.setConfString(RapidsConf.EXPLAIN.key, "NOT_ON_GPU")
+    val notOnGpu = GpuBindReferences.formatFinalProjectAstExplanation(
+      tiered, conf, enableAstJit = true)
+    assertResult("  SUMMARY ast_jit=1 legacy_ast=0 regular=2\n")(notOnGpu)
+
+    conf.setConfString(RapidsConf.EXPLAIN.key, "ALL")
+    val all = GpuBindReferences.formatFinalProjectAstExplanation(tiered, conf, enableAstJit = true)
+    assert(all.startsWith("  SUMMARY ast_jit=1 legacy_ast=0 regular=2\n"), all)
+    assert(all.contains("TIER 0"), all)
+    assert(all.contains("TIER 1"), all)
+
+    // Mixed JIT, legacy AST, and regular GPU in a single tier.
+    val jitNode = wrapOutputs(Seq(alias(GpuAdd(left, right, failOnError = false)(), "j"))).head
+    val legacyNode = GpuProjectAstExpression.wrap(
+      alias(GpuSubtract(GpuAdd(left, right, failOnError = false)(), third,
+        failOnError = false)(), "l"))
+    val regularNode = alias(GpuGreatest(Seq(left, right)), "r")
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 1, legacyAst = 1, regular = 1))(
+      GpuAstJitExpression.countFinalBackends(Seq(Seq(jitNode, legacyNode, regularNode))))
+  }
+
+  test("post-CSE Project backend count skips intermediate pass-throughs but counts final ones") {
+    val forwarded = alias(boundRef(0, IntegerType), "forwarded")
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 0, legacyAst = 0, regular = 1))(
+      GpuAstJitExpression.countFinalBackends(Seq(Seq(forwarded), Seq(forwarded))))
+  }
+
+  test("post-CSE Project backend summary isolates explain emission conditions") {
+    val left = reference(0, IntegerType)
+    val right = reference(1, IntegerType)
+    val third = reference(2, IntegerType)
+    val floatLeft = reference(0, FloatType)
+    val floatRight = reference(1, FloatType)
+    val floatThird = reference(2, FloatType)
+
+    def explain(
+        tiered: GpuTieredProject,
+        mode: String,
+        enableAstJit: Boolean = true): String = {
+      val conf = projectConf(jit = enableAstJit, legacy = true)
+      conf.setConfString(RapidsConf.EXPLAIN.key, mode)
+      GpuBindReferences.formatFinalProjectAstExplanation(tiered, conf, enableAstJit)
+    }
+
+    // Regular-only: silent under NOT_ON_GPU, emits summary and tier details under ALL.
+    val regularOnly = bindProject(
+      Seq(alias(GpuGreatest(Seq(left, right)), "r")), Seq(left, right), projectConf())
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 0, legacyAst = 0, regular = 1))(
+      GpuAstJitExpression.countFinalBackends(regularOnly.exprTiers))
+    assertResult("")(explain(regularOnly, "NOT_ON_GPU"))
+    val regularAll = explain(regularOnly, "ALL")
+    assert(regularAll.startsWith("  SUMMARY ast_jit=0 legacy_ast=0 regular=1\n"), regularAll)
+    assert(regularAll.contains("TIER 0"), regularAll)
+
+    // Empty projection isolates the `all` guard when hasAstOrJit is false and tierDetails is empty.
+    val emptyProject = GpuTieredProject(Seq(Seq.empty))
+    assertResult("")(explain(emptyProject, "NOT_ON_GPU"))
+    assertResult("  SUMMARY ast_jit=0 legacy_ast=0 regular=0\n")(explain(emptyProject, "ALL"))
+
+    // Non-JIT float legacy AST isolates legacyAst > 0 without producing unselected-JIT details.
+    val legacyExpr = GpuProjectAstExpression.wrap(
+      alias(GpuSubtract(GpuAdd(floatLeft, floatRight, failOnError = false)(), floatThird,
+        failOnError = false)(), "legacy"))
+    val legacyOnly = bindProject(
+      Seq(legacyExpr), Seq(floatLeft, floatRight, floatThird), projectConf(legacy = true))
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 0, legacyAst = 1, regular = 0))(
+      GpuAstJitExpression.countFinalBackends(legacyOnly.exprTiers))
+    assertResult("  SUMMARY ast_jit=0 legacy_ast=1 regular=0\n")(
+      explain(legacyOnly, "NOT_ON_GPU", enableAstJit = true))
+    assertResult("  SUMMARY ast_jit=0 legacy_ast=1 regular=0\n")(
+      explain(legacyOnly, "NOT_ON_GPU", enableAstJit = false))
+
+    // Unselected JIT candidate isolates tierDetails.nonEmpty when hasAstOrJit is false.
+    val unselectedJit = bindProject(
+      Seq(alias(GpuGreatest(Seq(GpuAdd(left, right, failOnError = false)(), third)), "g")),
+      Seq(left, right, third), projectConf(tiered = false))
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 0, legacyAst = 0, regular = 1))(
+      GpuAstJitExpression.countFinalBackends(unselectedJit.exprTiers))
+    val unselectedNotOnGpu = explain(unselectedJit, "NOT_ON_GPU", enableAstJit = true)
+    assert(unselectedNotOnGpu.startsWith("  SUMMARY ast_jit=0 legacy_ast=0 regular=1\n"),
+      unselectedNotOnGpu)
+    assert(unselectedNotOnGpu.contains("TIER 0"), unselectedNotOnGpu)
+    assert(unselectedNotOnGpu.contains("final backend: the regular GPU projection"),
+      unselectedNotOnGpu)
+    assertResult("")(explain(unselectedJit, "NOT_ON_GPU", enableAstJit = false))
+  }
+
   test("AST JIT guards unsupported leaf types and converts null string and decimal literals") {
     assert(!GpuBoundReference(0, BinaryType, nullable = true)(
       AttributeReference("b", BinaryType)().exprId, "b").selfSupportsAstJit)

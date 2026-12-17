@@ -37,19 +37,6 @@ import org.apache.spark.util.SerializableConfiguration
 
 /**
  * Simple metrics collected during an instance of [[GpuFileFormatDataWriter]].
- * These were first introduced in https://github.com/apache/spark/pull/18159 (SPARK-20703).
- */
-case class BasicColumnarWriteTaskStats(
-    partitions: Seq[InternalRow],
-    numFiles: Int,
-    numWriters: Int,
-    numBytes: Long,
-    numRows: Long)
-    extends WriteTaskStats
-
-
-/**
- * Simple metrics collected during an instance of [[GpuFileFormatDataWriter]].
  * This is the columnar version of
  * `org.apache.spark.sql.execution.datasources.BasicWriteTaskStatsTracker`.
  */
@@ -190,7 +177,6 @@ class BasicColumnarWriteTaskStatsTracker(
   }
 }
 
-
 /**
  * Simple `ColumnarWriteJobStatsTracker` implementation that's serializable,
  * capable of instantiating [[BasicColumnarWriteTaskStatsTracker]] on executors and processing the
@@ -260,8 +246,9 @@ object BasicColumnarWriteJobStatsTracker {
 
   def metrics: Map[String, GpuMetric] = {
     val sparkContext = SparkContext.getActive.get
-    val metricsConf = MetricsLevel(sparkContext.conf.get(RapidsConf.METRICS_LEVEL.key,
-      RapidsConf.METRICS_LEVEL.defaultValue))
+    val metricsConf = MetricsLevel(RapidsConf.getOption(
+      sparkContext.conf, RapidsConf.METRICS_LEVEL.key)
+      .getOrElse(RapidsConf.METRICS_LEVEL.defaultValue))
     val metricFactory = new GpuMetricFactory(metricsConf, sparkContext)
     Map(
       NUM_FILES_KEY -> metricFactory.create(GpuMetric.ESSENTIAL_LEVEL,

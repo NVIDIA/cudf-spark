@@ -13,14 +13,16 @@
 # limitations under the License.
 
 import math
-import pytest
 import re
+from decimal import Decimal
+from functools import reduce
+
+import pytest
 
 from asserts import *
 from conftest import is_databricks_runtime, spark_jvm
 from conftest import is_not_utc
 from data_gen import *
-from functools import reduce
 from pyspark.sql import Row
 from pyspark.sql.dataframe import DataFrame
 from pyspark.sql.types import *
@@ -684,6 +686,24 @@ def test_hash_reduction_count_action_after_join(override_batch_size_bytes):
     _assert_zero_column_agg_batches(
         lambda: assert_gpu_and_cpu_row_counts_equal(do_it, conf = conf),
         override_batch_size_bytes is not None)
+
+@pytest.mark.parametrize('ansi', [False, True], ids=['NOT_ANSI', 'ANSI'])
+def test_hash_reduction_after_filter_empties_files(spark_tmp_path, ansi):
+    # input_file_name() keeps the plugin from coalescing the filter's output, so a file whose
+    # rows all fail the filter reaches the aggregate as an empty batch. The modulo keeps Spark
+    # from pushing the filter down to the Parquet reader, which would skip such a file by its
+    # statistics. A count of the file name would become count(1) and drop it from the plan,
+    # so this takes its max.
+    data_path = spark_tmp_path + '/PARQUET_DATA'
+    with_cpu_session(lambda spark: spark.range(0, 100, 1, 4)
+                     .selectExpr('id', 'CAST(id AS DECIMAL(12, 2)) AS d')
+                     .write.parquet(data_path))
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.read.parquet(data_path)
+            .where('id % 100 >= 50')
+            .selectExpr('d', 'input_file_name() AS f')
+            .selectExpr('count(1)', 'sum(d)', 'avg(d)', 'max(f) IS NOT NULL'),
+        conf={'spark.sql.ansi.enabled': ansi})
 
 @pytest.mark.parametrize('override_batch_size_bytes', [None, 1], ids=idfn)
 def test_distinct_zero_columns(override_batch_size_bytes):
@@ -2928,6 +2948,25 @@ def test_hash_groupby_approx_percentile_partial_fallback_to_cpu(aqe_enabled):
         return spark.sql("select k, approx_percentile(v, array(0.1, 0.2)) from t group by k")
 
     assert_gpu_fallback_collect(lambda spark: approx_percentile_query(spark), 'ApproximatePercentile', conf)
+
+@incompat
+@allow_non_gpu('Alias', 'ObjectHashAggregateExec', 'AggregateExpression',
+    'ApproximatePercentile', 'Literal', 'ShuffleExchangeExec')
+@pytest.mark.parametrize('percentile', ['0.5', 'array(0.25, 0.75)'], ids=['scalar', 'array'])
+@pytest.mark.parametrize('decimal_type, values', [
+    (DecimalType(9, -50), [(Decimal('1e50'),), (Decimal('2e50'),), (Decimal('3e50'),)]),
+    (DecimalType(0, 0), [(None,)]),
+], ids=['extreme_scale', 'zero_precision'])
+def test_approx_percentile_unsupported_decimal_type_fallback(percentile, decimal_type, values):
+    schema = StructType([StructField('v', decimal_type)])
+    assert_gpu_fallback_collect(
+        lambda spark: spark.createDataFrame(values, schema).selectExpr(
+            f'percentile_approx(v, {percentile})'),
+        'ApproximatePercentile',
+        {'spark.sql.legacy.allowNegativeScaleOfDecimal': 'true',
+         'spark.sql.ansi.enabled': 'false',
+         'spark.sql.adaptive.enabled': 'false'})
+
 
 @incompat
 @ignore_order(local=True)
