@@ -21,9 +21,15 @@ import com.nvidia.spark.rapids.shims._
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.execution.{CoalesceExec, ColumnarToRowExec, InputAdapter,
+  RowToColumnarExec, SortExec, SparkPlan, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
+import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids._
 import org.apache.spark.sql.rapids.aggregate._
+import org.apache.spark.sql.rapids.execution.GpuCustomShuffleReaderExec
 import org.apache.spark.sql.types._
 
 case class PmodRuleMeta(
@@ -348,6 +354,99 @@ case class NthValueRuleMeta(
   override val needsAnsiCheck: Boolean = false
 }
 
+private object GpuFirstLastMetaUtils {
+  private val MAX_PLAN_WALK_DEPTH = 32
+
+  def mayHaveUnsetValueSet(parentMeta: Option[RapidsMeta[_, _, _]]): Boolean = {
+    parentMeta match {
+      case Some(aggExprMeta: GpuAggregateExpressionMeta) =>
+        aggExprMeta.parent match {
+          case Some(aggExecMeta: GpuBaseAggregateMeta[_]) =>
+            val aggExec = aggExecMeta.agg
+            val aggExpr = aggExprMeta.wrapped
+            if (aggExec.groupingExpressions.isEmpty) {
+              true
+            } else {
+              aggExpr.mode match {
+                case Partial | Complete =>
+                  aggExpr.filter.isDefined
+                case PartialMerge | Final =>
+                  upstreamPartialMayHaveUnsetValueSet(aggExec.child, 0)
+              }
+            }
+          case _ => true
+        }
+      case _ => true
+    }
+  }
+
+  private def upstreamPartialMayHaveUnsetValueSet(plan: SparkPlan, depth: Int): Boolean = {
+    if (depth > MAX_PLAN_WALK_DEPTH) {
+      return true
+    }
+    plan match {
+      case agg: BaseAggregateExec =>
+        if (agg.groupingExpressions.isEmpty) {
+          true
+        } else {
+          val hasFilteredFirstOrLast = agg.aggregateExpressions.exists { ae =>
+            ae.filter.isDefined && (ae.aggregateFunction.isInstanceOf[First] ||
+              ae.aggregateFunction.isInstanceOf[Last])
+          }
+          if (hasFilteredFirstOrLast) {
+            true
+          } else {
+            val modes = agg.aggregateExpressions.map(_.mode)
+            if (modes.contains(Final) || modes.contains(Complete)) {
+              true
+            } else if (modes.contains(PartialMerge)) {
+              upstreamPartialMayHaveUnsetValueSet(agg.child, depth + 1)
+            } else if (modes.nonEmpty && modes.forall(_ == Partial)) {
+              false
+            } else {
+              true
+            }
+          }
+        }
+      case g: GpuHashAggregateExec =>
+        if (g.groupingExpressions.isEmpty) {
+          true
+        } else {
+          val hasFilteredFirstOrLast = g.aggregateExpressions.exists { ae =>
+            ae.filter.isDefined && ae.origAggregateFunction.isInstanceOf[GpuFirstLastBase]
+          }
+          if (hasFilteredFirstOrLast) {
+            true
+          } else {
+            val modes = g.aggregateExpressions.map(_.mode)
+            if (modes.contains(Final) || modes.contains(Complete)) {
+              true
+            } else if (modes.contains(PartialMerge)) {
+              upstreamPartialMayHaveUnsetValueSet(g.child, depth + 1)
+            } else if (modes.nonEmpty && modes.forall(_ == Partial)) {
+              false
+            } else {
+              true
+            }
+          }
+        }
+      case s: ShuffleQueryStageExec =>
+        upstreamPartialMayHaveUnsetValueSet(s.plan, depth + 1)
+      case r: ReusedExchangeExec =>
+        upstreamPartialMayHaveUnsetValueSet(r.child, depth + 1)
+      case _: ShuffleExchangeLike | _: AQEShuffleReadExec | _: GpuCustomShuffleReaderExec |
+           _: GpuSortExec | _: GpuCoalesceBatches | _: SortExec | _: CoalesceExec |
+           _: WholeStageCodegenExec | _: InputAdapter |
+           _: ColumnarToRowExec | _: RowToColumnarExec |
+           _: GpuColumnarToRowExec | _: GpuRowToColumnarExec =>
+        plan.children.length != 1 ||
+          upstreamPartialMayHaveUnsetValueSet(plan.children.head, depth + 1)
+      case _ =>
+        true
+    }
+  }
+}
+
 case class FirstRuleMeta(
     a: First,
     override val conf: RapidsConf,
@@ -355,7 +454,8 @@ case class FirstRuleMeta(
     r: DataFromReplacementRule)
   extends AggExprMeta[First](a, conf, p, r) {
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression =
-    GpuFirst(childExprs.head, a.ignoreNulls)
+    GpuFirst(childExprs.head, a.ignoreNulls,
+      !a.ignoreNulls && GpuFirstLastMetaUtils.mayHaveUnsetValueSet(p))
 
   // First does not overflow, so it doesn't need the ANSI check
   override val needsAnsiCheck: Boolean = false
@@ -368,7 +468,8 @@ case class LastRuleMeta(
     r: DataFromReplacementRule)
   extends AggExprMeta[Last](a, conf, p, r) {
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression =
-    GpuLast(childExprs.head, a.ignoreNulls)
+    GpuLast(childExprs.head, a.ignoreNulls,
+      !a.ignoreNulls && GpuFirstLastMetaUtils.mayHaveUnsetValueSet(p))
 
   // Last does not overflow, so it doesn't need the ANSI check
   override val needsAnsiCheck: Boolean = false
