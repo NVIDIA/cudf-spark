@@ -104,17 +104,22 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
   }
 
   /**
-   * The reader and filter a file's first decode opened on the task thread. Only a result left on
-   * deck holds this, when the file split into more than one batch, so its later batches skip the
-   * parse. A file decoded in one batch closes it at once.
+   * The reader and filter a file's first decode opened on the task thread, and the chunk buffer
+   * it read back. Only a result left on deck holds this, when the file split into more than one
+   * batch, so its later batches skip the parse and slice `buffer` rather than reading it back
+   * again, which after a spill is a full read from disk. Holding `buffer` keeps it from spilling,
+   * as in `PERFILE`. A file decoded in one batch closes it at once.
    */
-  private class OpenReader(val reader: HybridScanReader, val ast: Option[CompiledExpression])
+  private class OpenReader(
+      val reader: HybridScanReader,
+      val ast: Option[CompiledExpression],
+      val buffer: HostMemoryBuffer)
     extends ReaderSource {
     private var closed = false
 
     override def close(): Unit = if (!closed) {
       closed = true
-      (Seq[AutoCloseable](reader) ++ ast).safeClose()
+      (Seq[AutoCloseable](reader, buffer) ++ ast).safeClose()
     }
   }
 
@@ -123,7 +128,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
    * task thread. The pool hands over its footer, which the task re-parses since the pool's reader
    * cannot cross threads, and one batch of every fetched row group. The task's first decode prunes
    * that with dictionaries and splits it, then leaves the batches after the first on deck as a
-   * copy holding the open reader, which shares this result's chunk buffer.
+   * copy holding the open reader and the chunk buffer it read back.
    *
    * The chunks are one spillable buffer in `memBuffersAndSizes`, so the pool's memory budget
    * covers them, each at its offset and size. `numRows` in `memBuffersAndSizes` is the surviving
@@ -346,13 +351,13 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
    */
   private def decodeResult(
       result: HybridFileResult): (Option[Table], Option[HybridFileResult]) = {
-    val (fetched, bufferAddress) = readFirstBatch(result)
     val (table, remaining) = result.readerSource match {
       case open: OpenReader =>
+        val fetched = sliceFirstBatch(result, open.buffer)
         val table = pipeline.materializeFetched(open.reader, open.ast, fetched)
         val rest = result.batches.tail
         (table, if (rest.isEmpty) None else Some(result.copy(batches = rest)))
-      case PoolFooter(footer) => decodeFirstOfFile(result, footer, fetched, bufferAddress)
+      case PoolFooter(footer) => decodeFirstOfFile(result, footer)
     }
     if (table.isEmpty && remaining.isEmpty) {
       // Nothing goes downstream, so don't hold the GPU while the next file is fetched.
@@ -364,15 +369,22 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
   /**
    * A file's first decode: open the reader, prune the fetched chunks with the dictionaries the
    * pool could not compare, split what survives into batches and decode the first. Batches left
-   * after it go on deck with the open reader, located in the chunk buffer at `bufferAddress`.
-   * Takes `fetched`.
+   * after it go on deck with the open reader and the chunk buffer read back here.
    */
   private def decodeFirstOfFile(
       result: HybridFileResult,
-      footer: SpillableHostBuffer,
-      fetched: FetchedColumnChunks,
-      bufferAddress: Long): (Option[Table], Option[HybridFileResult]) = {
-    val open = closeOnExcept(fetched)(_ => openForTask(footer))
+      footer: SpillableHostBuffer): (Option[Table], Option[HybridFileResult]) = {
+    // While waiting for the task, the chunks may have been moved to disk to free host memory.
+    // Reading them back allocates host memory again, which can fail while it is still short, so
+    // retry: a failed attempt waits for memory. Timed as buffer time, which the base reader's
+    // wait did not cover. Read back once and held, unspillable, for the file's later batches,
+    // since after a spill each read back is the whole buffer from disk. Held as in PERFILE.
+    val buffer = bufferTime.ns {
+      withRetryNoSplit[HostMemoryBuffer](result.chunkBuffer.getDataHostBuffer())
+    }
+    val fetched = closeOnExcept(buffer)(sliceFirstBatch(result, _))
+    val open = closeOnExcept(fetched)(_ => closeOnExcept(buffer)(openForTask(footer, _)))
+    val bufferAddress = buffer.getAddress
     closeOnExcept(open) { _ =>
       // After the wait the base reader times, so this is filter time it never counted.
       val pruned = filterTime.ns {
@@ -398,32 +410,25 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
     }
   }
 
-  /** Slice the result's first batch from its chunk buffer, returned with the buffer's address. */
-  private def readFirstBatch(result: HybridFileResult): (FetchedColumnChunks, Long) = {
+  /** Slice the result's first batch from the read-back chunk buffer. Never closes `buffer`. */
+  private def sliceFirstBatch(
+      result: HybridFileResult,
+      buffer: HostMemoryBuffer): FetchedColumnChunks = {
     val batch = result.batches.head
-    // While waiting for the task, the chunks may have been moved to disk to free host memory.
-    // Reading them back allocates host memory again, which can fail while it is still short, so
-    // retry: a failed attempt waits for memory. Timed as buffer time, which the base reader's
-    // wait did not cover.
-    val buffer = bufferTime.ns {
-      withRetryNoSplit[HostMemoryBuffer](result.chunkBuffer.getDataHostBuffer())
+    val hostChunks = batch.chunkOffsets.indices.toArray.safeMap { i =>
+      buffer.slice(batch.chunkOffsets(i), batch.chunkSizes(i))
     }
-    withResource(buffer) { _ =>
-      val hostChunks = batch.chunkOffsets.indices.toArray.safeMap { i =>
-        buffer.slice(batch.chunkOffsets(i), batch.chunkSizes(i))
-      }
-      // The chunks hold the buffer, so its address stays valid after it is closed here.
-      closeOnExcept(hostChunks) { _ =>
-        (new FetchedColumnChunks(batch.rowGroups, hostChunks), buffer.getAddress)
-      }
-    }
+    closeOnExcept(hostChunks)(new FetchedColumnChunks(batch.rowGroups, _))
   }
 
   /**
    * Parse the pool's footer into a fresh reader, since the pool's reader is on another thread,
-   * and compile the filter. Closes the footer, which the reader no longer needs.
+   * and compile the filter. Closes the footer, which the reader no longer needs. The reader
+   * returned takes `buffer`.
    */
-  private def openForTask(spillFooter: SpillableHostBuffer): OpenReader = {
+  private def openForTask(
+      spillFooter: SpillableHostBuffer,
+      buffer: HostMemoryBuffer): OpenReader = {
     // Read back with retry, as for the chunks.
     val footer = bufferTime.ns {
       withRetryNoSplit[HostMemoryBuffer](spillFooter.getDataHostBuffer())
@@ -439,7 +444,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
         HybridScanPipeline.openReader(footer, parquetOptions,
           context.execMetrics.getOrElse(HYBRID_SCAN_FOOTER_PARSE_TIME, NoopMetric))
       }
-      new OpenReader(reader, ast)
+      new OpenReader(reader, ast, buffer)
     }
   }
 }

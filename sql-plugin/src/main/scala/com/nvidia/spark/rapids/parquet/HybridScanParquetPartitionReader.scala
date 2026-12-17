@@ -532,11 +532,12 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       case None => table
     }
     val materialized = closeOnExcept(decoded) { t =>
-      // The file's own rebase mode is unknown without its key-value metadata, so fall back on
-      // the value based check the parquet-mr path uses in EXCEPTION mode: shifted dates are
-      // reported rather than returned. isEligible only allows datetime types in that mode.
-      GpuParquetScan.throwIfRebaseNeededInExceptionMode(t, DateTimeRebaseException,
-        DateTimeRebaseException)
+      // Skipped when the output filter returned the rows unfiltered: it already checked the ones
+      // it keeps, and checking them all would fail on rejected rows.
+      val alreadyChecked = outputAst.isDefined && filtered.isEmpty
+      if (!alreadyChecked) {
+        throwIfRebaseNeeded(t)
+      }
       t
     }
     if (materialized.getRowCount == 0) {
@@ -625,7 +626,8 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
    * they are. Spark's filter above the scan removes the rest either way, which is what makes
    * both choices correct.
    *
-   * None when the rows are returned as they are. Never closes `table`.
+   * None when the rows are returned as they are, which checks the rows the filter keeps for a
+   * needed rebase, as a gather or the reader's own filter would. Never closes `table`.
    */
   private def applyOutputFilter(
       table: Table,
@@ -638,8 +640,46 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       }
       val rows = table.getRowCount
       val keepFraction = if (rows == 0) 0.0 else kept.toDouble / rows
-      if (keepFraction > filterKeepThreshold) None else Some(table.filter(mask))
+      if (keepFraction > filterKeepThreshold) {
+        // Rejected rows are harmless to return, as Spark's filter drops them, except to the
+        // rebase check: the only value check run before that filter, it would fail the read on
+        // a rejected row's pre-1582 date. So check only the kept rows of the datetime columns.
+        datetimeColumns(table).foreach { datetimes =>
+          withResource(datetimes) { t =>
+            withResource(t.filter(mask))(throwIfRebaseNeeded)
+          }
+        }
+        None
+      } else {
+        Some(table.filter(mask))
+      }
     }
+  }
+
+  /**
+   * The file's own rebase mode is unknown without its key-value metadata, so fall back on the
+   * value based check the parquet-mr path uses in EXCEPTION mode: shifted dates are reported
+   * rather than returned. isEligible only allows datetime types in that mode.
+   *
+   * Only the datetime columns are checked, since the check allocates on the GPU for every column
+   * it is given. Never closes `table`, so a retry checks it again.
+   */
+  private def throwIfRebaseNeeded(table: Table): Unit =
+    datetimeColumns(table).foreach { datetimes =>
+      withResource(datetimes) { t =>
+        withRetryNoSplit[Unit] {
+          GpuParquetScan.throwIfRebaseNeededInExceptionMode(t, DateTimeRebaseException,
+            DateTimeRebaseException)
+        }
+      }
+    }
+
+  /** A table of `table`'s date and timestamp columns, sharing them, or None if it has none. */
+  private def datetimeColumns(table: Table): Option[Table] = {
+    val columns = (0 until table.getNumberOfColumns).map(table.getColumn).filter { c =>
+      c.getType == DType.TIMESTAMP_DAYS || c.getType == DType.TIMESTAMP_MICROSECONDS
+    }
+    if (columns.isEmpty) None else Some(new Table(columns: _*))
   }
 
   /**
@@ -1203,6 +1243,7 @@ private[parquet] class HybridScanPerFileParquetPartitionReader(
       batches: Array[FetchedColumnChunks]) extends GpuColumnarBatchIterator(true) {
     private var nextBatch = 0
     private var pending: Option[ColumnarBatch] = None
+    private var decodeClosed = false
 
     override def hasNext: Boolean = {
       // A batch the filter empties gives no table, so decode on until one does.
@@ -1216,10 +1257,21 @@ private[parquet] class HybridScanPerFileParquetPartitionReader(
           withResource(t)(GpuColumnVector.from(_, context.readDataSchema.fields.map(_.dataType)))
         }
       }
+      // Freed with the last decode rather than at the next call, which may come much later.
+      if (nextBatch == batches.length) {
+        closeDecode()
+      }
       if (pending.isEmpty) {
         this.close()
       }
       pending.isDefined
+    }
+
+    /** Close the reader, filter and fetched chunks, leaving any pending batch for `next`. */
+    private def closeDecode(): Unit = if (!decodeClosed) {
+      decodeClosed = true
+      nextBatch = batches.length
+      (Seq[AutoCloseable](reader) ++ ast ++ batches).safeClose()
     }
 
     override def next(): ColumnarBatch = {
@@ -1232,10 +1284,9 @@ private[parquet] class HybridScanPerFileParquetPartitionReader(
     }
 
     override def doClose(): Unit = {
-      val toClose = Seq[AutoCloseable](reader) ++ ast ++ batches ++ pending
+      val toClose = pending
       pending = None
-      nextBatch = batches.length
-      toClose.safeClose()
+      withResource(toClose)(_ => closeDecode())
     }
   }
 }

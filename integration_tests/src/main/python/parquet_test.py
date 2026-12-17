@@ -31,6 +31,7 @@ from pyspark.sql.types import *
 from pyspark.sql.functions import *
 from spark_init_internal import spark_version
 from spark_session import *
+from spark_session import _get_plugin_conf
 from conftest import is_databricks_runtime, is_dataproc_runtime
 from multithread_file_reader_utils import resource_bounded_multithreaded_reader_conf
 
@@ -341,7 +342,7 @@ def test_parquet_read_estimate_limits_output_batches(spark_tmp_path, reader_conf
     # Unset uses the estimate, with or without a chunked reader.
     assert batches_for('false', None) == batches_for('false', 'true')
     # The hybrid reader does not take a chunked read.
-    if not reader_confs.get('spark.rapids.sql.format.parquet.hybridScan.enabled'):
+    if not _get_plugin_conf(reader_confs, 'spark.cudf.sql.format.parquet.hybridScan.enabled'):
         assert batches_for('true', None) == batches_for('true', 'true')
 
 

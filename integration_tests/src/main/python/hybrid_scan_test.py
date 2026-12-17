@@ -32,7 +32,7 @@ from conftest import is_databricks_runtime, is_not_utc
 from data_gen import *
 from marks import allow_non_gpu, ignore_order, inject_oom
 from parquet_test import hybrid_fallback_parquet_file_reader_conf, hybrid_parquet_file_reader_conf, \
-    rebase_write_legacy_conf
+    rebase_write_corrected_conf, rebase_write_legacy_conf
 from spark_session import with_cpu_session, with_gpu_session
 
 
@@ -713,6 +713,29 @@ def test_hybrid_scan_early_limit_within_file(spark_tmp_path, reader_confs):
         lambda spark: spark.read.parquet(data_path).filter('sorted_int >= 0').limit(5).collect(),
         conf=copy_and_update(reader_confs, _one_task_conf, _batch_per_row_group_conf))
     assert len(rows) == 5
+
+
+@pytest.mark.parametrize('reader_confs', hybrid_reader_confs)
+def test_hybrid_scan_rejected_old_date_in_batch_above_keep_threshold(spark_tmp_path, reader_confs):
+    """Two 100-row groups, each its own batch. The filter keeps 99 rows of the first, above the
+    keep threshold, so the batch is returned unfiltered; its one rejected row holds a pre-1582
+    date that must not fail the rebase check, as it doesn't when the whole file is one batch."""
+    data_path = spark_tmp_path + '/HYBRID_SCAN_DATA'
+    with_cpu_session(
+        lambda spark: spark.range(0, 200, 1, 1).selectExpr(
+            'CAST(CASE WHEN id = 0 OR id > 100 THEN 0 ELSE 1 END AS INT) AS k',
+            "CASE WHEN id = 0 THEN DATE'1000-01-01' ELSE DATE'2000-01-01' END AS d"
+        ).write.options(**{
+            'parquet.block.size': 1,
+            'parquet.page.size.row.check.min': 100,
+            'parquet.page.size.row.check.max': 100,
+        }).parquet(data_path),
+        conf=rebase_write_corrected_conf)
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.read.parquet(data_path).filter('k = 1'),
+        conf=copy_and_update(reader_confs, {
+            'spark.rapids.sql.reader.batchSizeRows': '1',
+            'spark.rapids.sql.format.parquet.hybridScan.singleStage.filterKeepThreshold': '0.9'}))
 
 
 _supported_type_gens = [
