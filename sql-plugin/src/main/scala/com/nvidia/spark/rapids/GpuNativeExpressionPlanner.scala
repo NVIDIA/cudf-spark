@@ -129,7 +129,10 @@ case class GpuNativeExpression(child: GpuExpression, op: NativeExprOp)
   override def foldable: Boolean = child.foldable
   override def prettyName: String = s"native_${child.prettyName}"
   override def toString: String = s"NATIVE($child)"
-  override def hasSideEffects: Boolean = child.hasSideEffects
+  override def hasSideEffects: Boolean = child match {
+    case rnd: GpuRoundBase => rnd.ansiEnabled || rnd.hasSideEffects
+    case _ => child.hasSideEffects
+  }
   override def disableTieredProjectCombine: Boolean = true
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = child match {
     case _: GpuBoundReference => child.columnarEval(batch)
@@ -149,7 +152,11 @@ private[rapids] object GpuNativeExpressionPlanner {
     case decMul: GpuDecimalMultiplyBase =>
       val lhsScale = DecimalUtil.asDecimalType(decMul.left.dataType).scale.toLong
       val rhsScale = DecimalUtil.asDecimalType(decMul.right.dataType).scale.toLong
-      if (lhsScale + rhsScale - decMul.dataType.scale.toLong <= DType.DECIMAL128_MAX_PRECISION) {
+      val outScale = decMul.dataType.scale.toLong
+      val scaleDiff = lhsScale + rhsScale - outScale
+      val maxScale = DType.DECIMAL128_MAX_PRECISION
+      if (math.abs(lhsScale) <= maxScale && math.abs(rhsScale) <= maxScale &&
+          math.abs(outScale) <= maxScale && scaleDiff >= 0 && scaleDiff <= maxScale) {
         Some(DecimalMultiplyNativeOp)
       } else None
     case _: GpuRound => Some(RoundNativeOp(RoundMode.HALF_UP))

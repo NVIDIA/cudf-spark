@@ -146,18 +146,35 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
       df => df.select(col("longs") * lit(4L)))
   }
 
-  test("Native opt-in -0.0 sign normalization, ANSI Round(-19), and narrow Decimal bounds") {
+  testSparkResultsAreEqual("Native opt-in falls back for product scale -50",
+    spark => spark.createDataFrame(
+      spark.sparkContext.parallelize(Seq(Row(new java.math.BigDecimal("2E+25")))),
+      StructType(Seq(StructField("d", DecimalType(5, -25))))),
+    conf = nativeConf(nativeEnabled = true, extra = Map(
+      SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true")),
+    existClasses = "GpuDecimalMultiply", nonExistClasses = "GpuNativeExpression")(
+    df => df.select(col("d") * col("d")))
+
+  test("Native opt-in -0.0 sign normalization") {
     withGpuSparkSession(spark => {
       import spark.implicits._
-      val rows = Seq((0, -0.0f, -0.0), (1, -0.001f, -0.001), (2, -1.0f, -1.0)).toDF("id", "f", "d")
+      val df = Seq((0, -0.0f, -0.0), (1, -0.001f, -0.001), (2, -1.0f, -1.0))
+        .toDF("id", "f", "d").repartition(2)
         .select(col("id"), round(col("f"), 0), round(col("f"), 2), round(col("f"), -1),
           round(col("f"), 50), round(col("d"), 0), round(col("d"), 400), bround(col("d"), 400))
-        .collect().sortBy(_.getInt(0))
+      ExecutionPlanCaptureCallback.startCapture()
+      val rows = df.collect().sortBy(_.getInt(0))
+      val plans = ExecutionPlanCaptureCallback.getResultsWithTimeout()
+      assertResult(7)(countNativeWrappers(plans))
       for (i <- 1 to 4) assertResult(0)(java.lang.Float.floatToRawIntBits(rows(0).getFloat(i)))
       for (i <- 5 to 7) assertResult(0L)(java.lang.Double.doubleToRawLongBits(rows(0).getDouble(i)))
       assertResult(0)(java.lang.Float.floatToRawIntBits(rows(1).getFloat(2)))
       assertResult(0)(java.lang.Float.floatToRawIntBits(rows(2).getFloat(3)))
+    }, conf = nativeConf(nativeEnabled = true))
+  }
 
+  test("Native opt-in ANSI Round(-19) and narrow Decimal bounds") {
+    withGpuSparkSession(_ => {
       val rConf = new RapidsConf(Map(RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key -> "true"))
       val lRef = GpuBoundReference(0, LongType, nullable = true)(NamedExpression.newExprId, "l")
       withResource(ColumnVector.fromBoxedLongs(5000000000000000000L, null)) { cv =>
@@ -168,7 +185,7 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
           val br19 = GpuNativeExpressionPlanner.wrapExpression(
             GpuBRound(lRef, GpuLiteral(-19, IntegerType), LongType, ansiEnabled = true), rConf)
           intercept[ArithmeticException](withResource(r19.columnarEval(b))(_ => ()))
-          withResource(br19.columnarEval(b)) { ok =>
+          withResource(GpuIf(GpuLiteral(false), r19, br19).columnarEval(b)) { ok =>
             withResource(ok.getBase.copyToHost())(h => assertResult(0L)(h.getLong(0)))
           }
         }
