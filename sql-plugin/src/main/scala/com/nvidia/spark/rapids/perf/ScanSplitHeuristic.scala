@@ -22,8 +22,7 @@ import java.util.Locale
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
 
-import com.nvidia.spark.history.{DimensionSpec, DimMatch, DimValue, MetricStore, MetricStores,
-  Retention}
+import com.nvidia.spark.history.{DimMatch, DimValue, MetricStore, MetricStores}
 import com.nvidia.spark.rapids.{GpuMetric, NoopMetric, RapidsConf, ScanWithMetrics}
 
 import org.apache.spark.SparkContext
@@ -42,40 +41,6 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.vectorized.ColumnarBatch
-import org.apache.spark.util.LongAccumulator
-
-/**
- * Decode expansion: GPU output batch bytes / on-disk bytes of the scan's planned files. One
- * observation per completed scan, stamped at SQL execution end.
- *
- * Dimensions, see `ScanHistoryKey`: `plan` and `literals`, the two hashes of a `PlanKey`, and
- * `size`, the base 2 logarithm of the listed bytes, rounded down. Compared as exact values, so
- * decide and observe must derive them identically.
- */
-object ScanExpansionRatio extends HistoryMetric {
-
-  override val id: Int = 1
-
-  override val name: String = "scan.decode_expansion_ratio"
-
-  override val version: Int = 1
-
-  /** The name of the dimension that holds `PlanKey.plan`, a LONG. */
-  val planDimension: String = "plan"
-
-  /** The name of the dimension that holds `PlanKey.literals`, a LONG. */
-  val literalsDimension: String = "literals"
-
-  /** The name of the dimension that holds the size bucket, a LONG. */
-  val sizeDimension: String = "size"
-
-  override val dimensions: Seq[DimensionSpec] = Seq(
-    new DimensionSpec(planDimension, DimValue.Kind.LONG),
-    new DimensionSpec(literalsDimension, DimValue.Kind.LONG),
-    new DimensionSpec(sizeDimension, DimValue.Kind.LONG))
-
-  override val retention: Retention = new Retention(Duration.ofDays(7), Duration.ofDays(14))
-}
 
 /**
  * Where a scan stands in history: what it reads, and how much it lists, in buckets of a factor of
@@ -119,7 +84,6 @@ object ScanHistoryKey {
   /** The names of `ScanHistoryKey.queries`, by index, for the log. */
   val GroupNames: Seq[String] = Seq("exact", "near", "related")
 
-
   /** The key of a scan that lists `listedBytes`; None if it lists nothing. */
   def of(key: PlanKey, listedBytes: Long): Option[ScanHistoryKey] =
     if (listedBytes > 0L) {
@@ -146,6 +110,11 @@ final case class ScanSplitLimits(
 object ScanSplitLimits {
   def apply(conf: RapidsConf): ScanSplitLimits = ScanSplitLimits(
     conf.historyScanSplitMinBytes, conf.historyScanSplitMaxBytes, conf.historyScanSplitMaxAge)
+
+  def apply(conf: SQLConf): ScanSplitLimits = ScanSplitLimits(
+    RapidsConf.HISTORY_SCAN_SPLIT_MIN_BYTES.get(conf),
+    RapidsConf.HISTORY_SCAN_SPLIT_MAX_BYTES.get(conf),
+    Duration.ofDays(RapidsConf.HISTORY_SCAN_SPLIT_MAX_AGE_DAYS.get(conf).toLong))
 }
 
 /**
@@ -335,43 +304,6 @@ class ScanSplitHeuristic(store: () => MetricStore) extends Logging {
   private def shouldObserve(ctx: ScanContext): Boolean = ctx.plannedSplits > 0
 }
 
-/**
- * What a scan's tasks read, over every read to the end: the decoded bytes, the on-disk bytes of
- * the splits read, and how many splits that is.
- */
-final case class ReadTotals(decodedBytes: Long, listedBytes: Long, splitsRead: Long)
-
-/**
- * Running totals of a scan's tasks in Spark's own accumulators, so the size does not grow with
- * the number of tasks.
- */
-final class SplitTotals(
-    decoded: LongAccumulator,
-    listed: LongAccumulator,
-    finished: LongAccumulator) extends Serializable {
-
-  /** Counts one split read to the end: `listedBytes` on disk, `decodedBytes` decoded. */
-  def add(decodedBytes: Long, listedBytes: Long): Unit = {
-    decoded.add(decodedBytes)
-    listed.add(listedBytes)
-    finished.add(1L)
-  }
-
-  /** Returns and clears the totals atomically. */
-  def drain(): ReadTotals = synchronized {
-    val totals = ReadTotals(decoded.sum, listed.sum, finished.sum)
-    decoded.reset()
-    listed.reset()
-    finished.reset()
-    totals
-  }
-}
-
-object SplitTotals {
-  def create(sc: SparkContext): SplitTotals =
-    new SplitTotals(sc.longAccumulator, sc.longAccumulator, sc.longAccumulator)
-}
-
 object ScanSplitHeuristic extends Logging {
 
   /** The production heuristic: reads and writes the installed history store. */
@@ -504,14 +436,14 @@ object ScanSplitHeuristic extends Logging {
       sparkMaxSplitBytes: Long): Long = {
     lazy val listed = listedBytes
     instance.fileSourceSplit(key, sparkMaxSplitBytes, listed, scanHistoryKey => {
-      val rapidsConf = new RapidsConf(spark.sessionState.conf)
+      val sqlConf = spark.sessionState.conf
       ScanContext(
         key = scanHistoryKey,
         listedBytes = listed,
-        batchSizeBytes = rapidsConf.gpuTargetBatchSizeBytes,
+        batchSizeBytes = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sqlConf),
         minPartitionNum = minPartitionNum(spark),
         maxSplitBytes = sparkMaxSplitBytes,
-        limits = ScanSplitLimits(rapidsConf))
+        limits = ScanSplitLimits(sqlConf))
     }, System.currentTimeMillis())
   }
 
@@ -550,7 +482,7 @@ object ScanSplitHeuristic extends Logging {
 }
 
 /** Learned split sizing and per-split observation for a GPU DSv2 file scan. */
-trait HistorySizedFileScan extends FileScan with ScanWithMetrics {
+trait HistorySizedFileScan extends FileScan with ScanWithMetrics with RegistersForExecution {
 
   /** The filters this scan's reader gets; empty for a reader that takes none. */
   def pushedFilters: Array[Filter]
@@ -637,11 +569,17 @@ trait HistorySizedFileScan extends FileScan with ScanWithMetrics {
       splitReads, sc)
 }
 
+/** A scan that queues its planning for recording when its GPU batch scan exec runs. */
+trait RegistersForExecution {
+  /** Queues the scan's latest planning for recording when the current SQL execution ends. */
+  def registerForExecution(sc: SparkContext): Unit
+}
+
 object HistorySizedFileScan {
 
   /** Called by a GPU batch scan exec for its `scan`; does nothing for a scan without history. */
   def registerForExecution(scan: AnyRef, sc: SparkContext): Unit = scan match {
-    case history: HistorySizedFileScan => history.registerForExecution(sc)
+    case history: RegistersForExecution => history.registerForExecution(sc)
     case _ =>
   }
 }

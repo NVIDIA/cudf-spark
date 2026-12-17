@@ -20,7 +20,6 @@ import java.util.concurrent.{ConcurrentHashMap, Semaphore}
 
 import scala.annotation.nowarn
 
-import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.python.PythonConfEntries.CONCURRENT_PYTHON_WORKERS
 import org.apache.commons.lang3.mutable.MutableInt
@@ -43,8 +42,7 @@ import org.apache.spark.internal.Logging
  */
 object PythonWorkerSemaphore extends Logging {
 
-  private lazy val rapidsConf = new RapidsConf(SparkEnv.get.conf)
-  private lazy val workersPerGpu = rapidsConf.get(CONCURRENT_PYTHON_WORKERS)
+  private lazy val workersPerGpu = CONCURRENT_PYTHON_WORKERS.get(SparkEnv.get.conf)
   private lazy val enabled = workersPerGpu > 0
 
   // DO NOT ACCESS DIRECTLY!  Use `getInstance` instead.

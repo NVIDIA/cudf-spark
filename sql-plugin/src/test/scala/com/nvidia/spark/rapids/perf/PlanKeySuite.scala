@@ -21,6 +21,7 @@ import java.lang.management.ManagementFactory
 import scala.util.Try
 
 import org.apache.hadoop.fs.Path
+import org.mockito.Mockito.{mock, when}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.rdd.RDD
@@ -28,7 +29,8 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, AttributeReference, Cast,
   Contains, DynamicPruningExpression, EndsWith, EqualTo, Expression, ExprId, GreaterThan, In, InSet,
   IsNotNull, Literal, Not, ScalaUDF, StartsWith, Upper}
-import org.apache.spark.sql.execution.{InSubqueryExec, LeafExecNode, SubqueryExec}
+import org.apache.spark.sql.execution.{BaseSubqueryExec, InSubqueryExec, LeafExecNode,
+  ScalarSubquery, SubqueryExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.types.{BooleanType, DataType, DateType, DecimalType, IntegerType,
@@ -260,11 +262,32 @@ class PlanKeySuite extends AnyFunSuite {
     assert(first == keyOf(Nil, Seq(pruning(Some(Array[Any](2, 3, 1)), 99L))),
       "neither the order of the keys nor the subquery id matters")
     assert(first != keyOf(Nil, Seq(pruning(Some(Array[Any](1, 2)), 7L))))
-    val unresolved = keyOf(Nil, Seq(pruning(None, 1L)))
-    assert(unresolved.plan == first.plan && unresolved.literals != first.literals)
-    assert(unresolved.literalsText == "unresolved" && first.literalsText == "3,1,2")
+    assert(first.literalsText == "3,1,2")
+    assert(maybeKey(Nil, Seq(pruning(None, 1L))).isEmpty, "a set not known yet")
     assert(keyOf(Nil, Seq(DynamicPruningExpression(Literal.TrueLiteral))).plan != first.plan,
       "a pruning filter Spark dropped")
+  }
+
+  /**
+   * `part > (scalar subquery)`; `rows` is what the subquery returned, if it has run. A mock, as
+   * some vendor builds add `private[sql]` members to `BaseSubqueryExec`.
+   */
+  private def overScalar(rows: Option[Seq[InternalRow]]): Expression = {
+    val plan = mock(classOf[BaseSubqueryExec])
+    when(plan.schema).thenReturn(StructType(Seq(StructField("v", IntegerType))))
+    when(plan.executeCollect()).thenReturn(rows.getOrElse(Nil).toArray)
+    val s = ScalarSubquery(plan, ExprId(1))
+    rows.foreach(_ => s.updateResult())
+    GreaterThan(part, s)
+  }
+
+  test("a scalar subquery goes into the literals by its value, null included") {
+    val five = keyOf(Nil, Seq(overScalar(Some(Seq(InternalRow(5))))))
+    val six = keyOf(Nil, Seq(overScalar(Some(Seq(InternalRow(6))))))
+    val none = keyOf(Nil, Seq(overScalar(Some(Nil))))
+    assert(five.plan == six.plan && five.literals != six.literals)
+    assert(none.plan == five.plan && none.literals != five.literals, "no row gives null")
+    assert(maybeKey(Nil, Seq(overScalar(None))).isEmpty, "a subquery that has not run")
   }
 
   test("no literals gives NONE, and a scan with neither a name nor roots has no key") {
