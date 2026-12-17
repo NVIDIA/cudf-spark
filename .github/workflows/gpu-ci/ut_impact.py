@@ -174,7 +174,9 @@ def _suite_header_info(source, package, name, bases, mixins=(), *, require_setti
     )
     if companion:
         if package != RAPIDS_SUITES_PACKAGE or not re.search(
-                rf"^[ \t]*override\s+protected\s+def\s+suiteSettings\s*=\s*{re.escape(name)}[ \t]*$",
+                rf"^[ \t]*override\s+protected\s+def\s+suiteSettings"
+                rf"(?:\s*:\s*SuiteTestSettings\[\s*(?:_|{re.escape(name)})\s*\])?"
+                rf"\s*=\s*{re.escape(name)}[ \t]*$",
                 all_code, re.MULTILINE):
             return None
         top_code = top_code[:companion.start()]

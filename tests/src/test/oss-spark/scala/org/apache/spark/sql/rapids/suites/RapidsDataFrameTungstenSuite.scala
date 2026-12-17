@@ -40,7 +40,8 @@ class RapidsDataFrameTungstenSuite
           withSQLConf(key -> s"${spark.conf.get(key)},MapElementsExec") {
             withGpuCacheScan(testFun)
           }
-        } else if (testName == "primitive data type accesses in persist data") {
+        } else if (testName == "primitive data type accesses in persist data" ||
+            testName == "access cache multiple times") {
           withGpuCacheScan(testFun)
         } else {
           testFun
@@ -50,8 +51,9 @@ class RapidsDataFrameTungstenSuite
         val planHelper = ShimLoaderTemp.newAdaptiveSparkPlanHelperShim()
         val gpuNodes = planHelper.collect(plan) { case gpu: GpuExec => gpu }
         assert(gpuNodes.nonEmpty, s"No GPU execution in $testName:\n$plan")
-        if (testName == "access only some column of the all of columns") {
-          // The last query asserts the filtered count; the earlier count only warms the cache.
+        if (testName == "access only some column of the all of columns" ||
+            testName == "access cache multiple times") {
+          // The last query filters rows read back from the warmed cache.
           ExecutionPlanCaptureCallback.assertContains(plan, "GpuInMemoryTableScanExec")
           ExecutionPlanCaptureCallback.assertContains(plan, "GpuFilterExec")
         }

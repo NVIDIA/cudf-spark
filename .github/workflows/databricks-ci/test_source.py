@@ -1785,6 +1785,54 @@ def test_impact_zero():
                         "unit": [f"{package}.{Path(path).stem}"], "integration": {},
                     })
 
+    def test_versioned_shared_spark_suites_target_their_own_settings(self):
+        # Versioned SharedSuite wrappers are not helper_tests entries, so only the
+        # standalone shim targeting is checked here.
+        repo = source.HERE.parents[2]
+        package = "org.apache.spark.sql.rapids.suites"
+        base = self.init_catalog_repo()
+        cluster_impact = runpy.run_path(str(source.HERE / "select-impact.py"))["cluster_impact"]
+        wrappers = {
+            p.relative_to(repo).as_posix(): p.read_text()
+            for p in (repo / "tests/src/test").glob(
+                "spark*/scala*/org/apache/spark/sql/rapids/suites/*Suite.scala")
+            if "with SharedSuite" in p.read_text()
+        }
+        required = {
+            "tests/src/test/spark340/scala/org/apache/spark/sql/rapids/suites/"
+                "RapidsFileMetadataStructRowIndexSuite.scala",
+            "tests/src/test/spark420/scala/org/apache/spark/sql/rapids/suites/"
+                "RapidsSimpleMetricViewSuite.scala",
+        }
+        self.assertTrue(required <= set(wrappers), sorted(required - set(wrappers)))
+        expected_shims = {
+            "tests/src/test/spark340/scala/org/apache/spark/sql/rapids/suites/"
+                "RapidsFileMetadataStructRowIndexSuite.scala":
+                [["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"]],
+            "tests/src/test/spark420/scala/org/apache/spark/sql/rapids/suites/"
+                "RapidsSimpleMetricViewSuite.scala": [["2.13", "420"]],
+        }
+        seed = self.commit_from(base, wrappers)
+        for path, wrapper in wrappers.items():
+            with self.subTest(suite=path):
+                changed = re.sub(r"(strictGpuValidation\s*=\s*)(true|false)",
+                                 lambda m: m[1] + ("false" if m[2] == "true" else "true"), wrapper)
+                self.assertNotEqual(changed, wrapper)
+                edited = self.commit_from(seed, {path: changed})
+                self.assertFalse(cluster_impact([os.fsencode(path)], repo=self.root, merge=edited))
+                result = self.plan(seed, edited)
+                if path in expected_shims:
+                    self.assertEqual(result, {
+                        "unit": [f"{package}.{Path(path).stem}"],
+                        "integration": {},
+                        "unit_shims": expected_shims[path],
+                    })
+                else:
+                    self.assertEqual(
+                        {k: v for k, v in result.items() if k != "unit_shims"},
+                        {"unit": [f"{package}.{Path(path).stem}"], "integration": {}})
+                    self.assertTrue(result.get("unit_shims"), path)
+
     def test_ut_shared_and_versioned_companions(self):
         base = self.init_catalog_repo()
         package = "org.apache.spark.sql.rapids.suites"
@@ -1826,6 +1874,18 @@ def test_impact_zero():
                 for change in (edit[p], files[p].replace("assert(true)", "assert(1 == 1)")):
                     self.assertEqual(self.plan(seed, self.commit_from(seed, {p: change})), expected)
 
+        # SharedSuite narrows suiteSettings to SuiteTestSettings[_]; matching explicit
+        # return types still target the suite.
+        for decl in (
+            "override protected def suiteSettings: SuiteTestSettings[_] = SharedFooSuite",
+            "override protected def suiteSettings: SuiteTestSettings[SharedFooSuite] = SharedFooSuite",
+        ):
+            with self.subTest(declaration=decl):
+                typed = files[shared].replace(
+                    "override protected def suiteSettings = SharedFooSuite", decl)
+                expected = {"unit": [f"{package}.SharedFooSuite"], "integration": {}}
+                self.assertEqual(self.plan(seed, self.commit_from(seed, {shared: typed})), expected)
+
         full_ut = {"unit": None, "integration": {}}
         for label, changes in (
             ("different scopes", {shared: edit[shared], metric: edit[metric]}),
@@ -1833,6 +1893,12 @@ def test_impact_zero():
             ("shared helper", {shared: edit[shared], "tests/src/test/oss-spark/scala/Helpers.scala": "object Helpers"}),
             ("wrong owner", {shared: files[shared].replace("[SharedFooSuite]", "[OtherSuite]")}),
             ("wrong settings", {shared: files[shared].replace("= SharedFooSuite", "= OtherSuite")}),
+            ("wrong return type", {shared: files[shared].replace(
+                "override protected def suiteSettings = SharedFooSuite",
+                "override protected def suiteSettings: SuiteTestSettings[OtherSuite] = SharedFooSuite")}),
+            ("backend return type", {shared: files[shared].replace(
+                "override protected def suiteSettings = SharedFooSuite",
+                "override protected def suiteSettings: BackendTestSettings = SharedFooSuite")}),
             ("missing mixin", {shared: files[shared].replace(" with SharedSuite", "")}),
             ("extra object", {shared: files[shared] + "object Extra\n"}),
             ("missing companion", {shared: files[shared].split("object SharedFooSuite")[0]}),

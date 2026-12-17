@@ -208,7 +208,7 @@
             </build>
         </profile>
         <profile>
-            <id>release330</id>
+            <id>oss-spark-tests</id>
             <activation>
                 <property>
                     <name>!databricks</name>

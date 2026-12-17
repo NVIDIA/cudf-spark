@@ -368,11 +368,16 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
         logInfo("Offload to native backend in the test.\n")
       } else {
         logInfo("Not supported in native backend, fall back to vanilla spark in the test.\n")
-        shouldNotFallback()
+        shouldNotFallback(s"missing GpuProjectExec for $expression")
       }
     } else {
       logInfo("Has unsupported data type, fall back to vanilla spark.\n")
-      shouldNotFallback()
+      val unsupportedTypes = (expression +: expression.children)
+        .filterNot(checkDataTypeSupported)
+        .map(e => s"$e (${e.dataType})")
+        .distinct
+        .mkString(", ")
+      shouldNotFallback(s"unsupported data type for $expression: $unsupportedTypes")
     }
     if (isComparedByString) {
       val actualStr = result.head.get(0)
@@ -428,10 +433,13 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
     false
   }
 
-  def shouldNotFallback(): Unit = {
+  def shouldNotFallback(): Unit = shouldNotFallback("")
+
+  def shouldNotFallback(reason: String): Unit = {
     TestStats.offloadRapids = false
     if (suiteSettings.strictGpuValidation) {
-      fail(s"Expression evaluation fell back to CPU in ${getClass.getSimpleName}")
+      val detail = if (reason.nonEmpty) s": $reason" else ""
+      fail(s"Expression evaluation fell back to CPU in ${getClass.getSimpleName}$detail")
     }
   }
 
