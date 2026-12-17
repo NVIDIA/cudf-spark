@@ -1569,7 +1569,8 @@ case class GpuParquetMultiFilePartitionReaderFactory(
       new HybridScanMultithreadedParquetPartitionReader(fileIO, conf, files,
         HybridScanContext(readDataSchema, config.filters, config.filterKeepThreshold,
           config.maxH2DPackSize, config.minH2DPackSize, execMetrics,
-          RapidsConf.GpuDirectStorageMode.OFF),
+          RapidsConf.GpuDirectStorageMode.OFF, maxReadBatchSizeRows, maxReadBatchSizeBytes,
+          skipReadEstimate),
         readFooter,
         maxReadBatchSizeRows = maxReadBatchSizeRows,
         maxReadBatchSizeBytes = maxReadBatchSizeBytes,
@@ -1714,7 +1715,8 @@ case class GpuParquetPartitionReaderFactory(
       new HybridScanPerFileParquetPartitionReader(
         HybridScanSplit(byteSource, file.start, file.length), footer, options,
         HybridScanContext(readDataSchema, config.filters, config.filterKeepThreshold,
-          config.maxH2DPackSize, config.minH2DPackSize, metrics, config.gdsMode))
+          config.maxH2DPackSize, config.minH2DPackSize, metrics, config.gdsMode,
+          maxReadBatchSizeRows, maxReadBatchSizeBytes, skipReadEstimate))
     }
   }
 
