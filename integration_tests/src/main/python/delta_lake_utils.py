@@ -171,8 +171,8 @@ def is_oss_delta_lake_41_to_43():
 delta_reorg_xfail = pytest.mark.xfail(
     not is_databricks_runtime()
     and not is_spark_local_mode()
-    and (_loaded_delta_lake_version() in ("4.0.1", "4.1.0", "4.2.0") or is_supported_oss_delta_lake_43()),
-    reason="Delta Lake REORG in 4.0.1, 4.1.0, 4.2.0 and supported 4.3 releases calls "
+    and (_loaded_delta_lake_version() == "4.0.1" or is_oss_delta_lake_41_to_43()),
+    reason="Delta Lake REORG in 4.0.1 and supported 4.1 through 4.3 releases calls "
            "SparkSession.active on executors in distributed mode: "
            "https://github.com/delta-io/delta/issues/7776")
 
