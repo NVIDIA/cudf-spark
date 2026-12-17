@@ -24,7 +24,7 @@ import com.nvidia.spark.Retryable
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuOverrides.wrapExpr
-import com.nvidia.spark.rapids.shims.{GpuWindowUtil, ShimExpression}
+import com.nvidia.spark.rapids.shims.{GpuWindowUtil, ShimExpression, TryModeShim}
 import scala.util.{Left, Right}
 
 import org.apache.spark.internal.Logging
@@ -46,6 +46,16 @@ abstract class GpuWindowExpressionMetaBase(
     parent: Option[RapidsMeta[_,_,_]],
     rule: DataFromReplacementRule)
   extends ExprMeta[WindowExpression](windowExpression, conf, parent, rule) {
+
+  private def isSmallDecimalSumInput(input: Expression): Boolean = input match {
+    // DecimalAggregates rewrites small decimal sums to SUM(UnscaledValue(...)). Even the
+    // largest finite ROWS frame (at most 2^32 rows) cannot overflow BIGINT for these inputs.
+    case UnscaledValue(child) => child.dataType match {
+      case dt: DecimalType => dt.precision + 10 <= Decimal.MAX_LONG_DIGITS
+      case _ => false
+    }
+    case _ => false
+  }
 
   private def getAndCheckRowBoundaryValue(boundary: Expression) : Int = boundary match {
     case literal: Literal =>
@@ -84,6 +94,23 @@ abstract class GpuWindowExpressionMetaBase(
             // Will also verify that the types are what we expect.
             val lower = getAndCheckRowBoundaryValue(spec.lower)
             val upper = getAndCheckRowBoundaryValue(spec.upper)
+            if (spec.lower != UnboundedPreceding &&
+                spec.upper != UnboundedFollowing && lower != upper) {
+              windowFunction match {
+                case agg: AggregateExpression =>
+                  agg.aggregateFunction match {
+                    case sum: Sum if TryModeShim.getEvalMode(sum) == GpuEvalMode.ANSI &&
+                        sum.child.dataType == LongType &&
+                        !isSmallDecimalSumInput(sum.child) =>
+                      // Spark checks each addition in frame order. A wide rolling sum followed by
+                      // a BIGINT cast misses intermediate overflows cancelled by later values.
+                      willNotWorkOnGpu("ANSI BIGINT SUM over bounded ROWS frames cannot preserve " +
+                        "intermediate overflow checks (cudf-spark issue #17072)")
+                    case _ =>
+                  }
+                case _ =>
+              }
+            }
             windowFunction match {
               case _: Lead | _: Lag => // ignored we are good
               case _ =>
@@ -909,11 +936,18 @@ private[window] final class RetryableScalar extends AutoCloseable {
   private var checkpointed: Option[Scalar] = None
   private var hasCheckpoint: Boolean = false
 
+  // Compare by reference identity: Scalar.equals compares values, so Option.contains would treat
+  // two distinct equal-valued Scalar instances as the same handle and skip closing one.
+  private def containsRef(opt: Option[Scalar], target: Scalar): Boolean =
+    opt.exists(_ eq target)
+
   def get: Option[Scalar] = current
 
+  // Expects either a freshly owned Scalar (refCount 1) or the already-owned current/checkpointed
+  // reference without an extra incRefCount().
   def update(next: Option[Scalar]): Unit = {
     current.foreach { prev =>
-      if (!hasCheckpoint || !checkpointed.contains(prev)) {
+      if (!containsRef(next, prev) && (!hasCheckpoint || !containsRef(checkpointed, prev))) {
         prev.close()
       }
     }
@@ -929,7 +963,7 @@ private[window] final class RetryableScalar extends AutoCloseable {
   def restore(): Unit = {
     if (hasCheckpoint) {
       current.foreach { cur =>
-        if (!checkpointed.contains(cur)) {
+        if (!containsRef(checkpointed, cur)) {
           cur.close()
         }
       }
@@ -942,7 +976,7 @@ private[window] final class RetryableScalar extends AutoCloseable {
   def clearCheckpoint(): Unit = {
     if (hasCheckpoint) {
       checkpointed.foreach { ckpt =>
-        if (!current.contains(ckpt)) {
+        if (!containsRef(current, ckpt)) {
           ckpt.close()
         }
       }
