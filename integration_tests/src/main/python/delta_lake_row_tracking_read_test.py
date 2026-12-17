@@ -18,6 +18,7 @@ import pytest
 
 from asserts import (assert_cpu_and_gpu_are_equal_collect_with_capture,
                      assert_gpu_fallback_collect, collect_plan_nodes, plan_metric)
+from conftest import spark_jvm
 from delta_lake_utils import (ROW_TRACKING_COLUMN_NAME_KEYS, delta_meta_allow,
                               is_supported_oss_delta_lake_43)
 from marks import allow_non_gpu, delta_lake, ignore_order
@@ -52,7 +53,7 @@ def row_tracking_table(spark_tmp_path):
     def setup(spark):
         spark.sql(f"""
             CREATE TABLE delta.`{path}`
-                (id BIGINT, row_id BIGINT, base_row_id BIGINT, p INT)
+                (id BIGINT, row_id BIGINT, base_row_id BIGINT, row_commit_version BIGINT, p INT)
             USING DELTA PARTITIONED BY (p)
             TBLPROPERTIES (delta.enableRowTracking = true, delta.enableDeletionVectors = true)
         """)
@@ -73,7 +74,8 @@ def row_tracking_table(spark_tmp_path):
         for p, (start, end, stored) in enumerate([
                 (0, 2048, False), (2048, 4096, True), (4096, 4608, False), (4608, 4608, False)]):
             data = spark.range(start, end, numPartitions=1).selectExpr(
-                "id", "id + 100 AS row_id", "id + 200 AS base_row_id")
+                "id", "id + 100 AS row_id", "id + 200 AS base_row_id",
+                "id + 300 AS row_commit_version")
             if stored:
                 data = data.selectExpr(
                     "*",
@@ -120,6 +122,13 @@ def _read(spark, table):
     return spark.read.format("delta").option("versionAsOf", version).load(path)
 
 
+def _get_gpu_file_scan(plan):
+    scans = [node for node in collect_plan_nodes(plan, include_wrapped=True)
+             if node.getClass().getSimpleName() == "GpuFileSourceScanExec"]
+    assert len(scans) == 1, plan
+    return scans[0]
+
+
 @pytest.mark.parametrize("dv_pushdown", ["true", "false"])
 def test_delta_row_tracking_perfile(row_tracking_table, dv_pushdown):
     _, _, expected, row_groups = row_tracking_table
@@ -130,11 +139,8 @@ def test_delta_row_tracking_perfile(row_tracking_table, dv_pushdown):
                 "_metadata.row_commit_version AS tracking_version")
 
     def assert_scan_format(gpu_plan, expected_formats):
-        formats = [node.relation().fileFormat().getClass().getSimpleName()
-                   for node in collect_plan_nodes(gpu_plan, include_wrapped=True)
-                   if node.getClass().getSimpleName() == "GpuFileSourceScanExec"]
-        assert len(formats) == 1
-        assert formats[0] in expected_formats
+        file_format = _get_gpu_file_scan(gpu_plan).relation().fileFormat()
+        assert file_format.getClass().getSimpleName() in expected_formats
 
     def assert_ordinary_scan(_, gpu_plan):
         assert_scan_format(gpu_plan, {"GpuDelta4xParquetFileFormat", "GpuDeltaParquetFileFormat2"})
@@ -160,10 +166,7 @@ def test_delta_row_tracking_perfile(row_tracking_table, dv_pushdown):
 
     def assert_groups_skipped(cpu_plan, gpu_plan):
         assert_tracking_projection(cpu_plan, gpu_plan)
-        scans = [node for node in collect_plan_nodes(gpu_plan, include_wrapped=True)
-                 if node.getClass().getSimpleName() == "GpuFileSourceScanExec"]
-        assert len(scans) == 1
-        fetched = plan_metric(scans[0], "rowGroupsFetched")
+        fetched = plan_metric(_get_gpu_file_scan(gpu_plan), "rowGroupsFetched")
         assert 0 < fetched < row_groups
 
     def filtered(spark):
@@ -190,6 +193,57 @@ def test_delta_row_tracking_perfile(row_tracking_table, dv_pushdown):
     assert len({row.tracking_id for row in all_tracking}) == len(all_tracking) == len(expected)
     assert {(row.tracking_id, row.tracking_version) for row in all_tracking} == {
         (row_id, version) for row_id, version, _ in expected.values()}
+
+
+@pytest.mark.parametrize("field,expected_index", [("row_id", 0), ("row_commit_version", 1)])
+def test_delta_row_tracking_predicate_fallback(row_tracking_table, field, expected_index):
+    _, _, expected, _ = row_tracking_table
+    value = expected[42][expected_index]
+
+    def query(spark):
+        return _read(spark, row_tracking_table).where(f"_metadata.{field} = {value}").selectExpr(
+            "id", field, f"_metadata.{field} AS tracking_value")
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, exist_classes="FileSourceScanExec", non_exist_classes="GpuFileSourceScanExec",
+        conf=_CONF, require_non_empty=True)
+
+
+def test_delta_row_tracking_metadata_filter_not_pushed(row_tracking_table):
+    def query(spark):
+        return _read(spark, row_tracking_table).where("id = 0").selectExpr(
+            "id", "base_row_id", "_metadata.row_id", "_metadata.row_commit_version")
+
+    def check_pushdown(_cpu_plan, gpu_plan):
+        scan = _get_gpu_file_scan(gpu_plan)
+        assert scan.relation().fileFormat().getClass().getSimpleName() == "GpuDelta43xRowTrackingRead"
+        pushed = scan.metadata().apply("PushedFilters")
+        assert "EqualTo(id,0)" in pushed
+
+        # Delta resolves tracking predicates through coalesce, so they do not exercise
+        # name-based Parquet translation. Inject a simple metadata predicate into an
+        # eligible scan. Its name collides with the table's base_row_id column.
+        jvm = spark_jvm()
+        expressions = jvm.org.apache.spark.sql.catalyst.expressions
+        output = scan.output()
+        metadata_attr = next(
+            attr for attr in (output.apply(i) for i in range(output.size()))
+            if attr.name() == "base_row_id"
+            and expressions.FileSourceMetadataAttribute.unapply(attr).isDefined())
+        data_filters = scan.dataFilters()
+        filters = [data_filters.apply(i) for i in range(data_filters.size())]
+        id_filter = next(f for f in filters if f.getClass().getSimpleName() == "EqualTo")
+        metadata_filter = expressions.EqualTo(metadata_attr, id_filter.right())
+        scan_with_metadata_filter = scan.copy(
+            scan.relation(), scan.originalOutput(), scan.requiredSchema(), scan.partitionFilters(),
+            scan.optionalBucketSet(), scan.optionalNumCoalescedBuckets(),
+            jvm.PythonUtils.toSeq(filters + [metadata_filter]), scan.tableIdentifier(),
+            scan.disableBucketedScan(), scan.queryUsesInputFile(), scan.requiredPartitionSchema(),
+            scan.queryUsesInputFileName(), scan.rapidsConf(), scan.partitionPlanningScan())
+        assert scan_with_metadata_filter.metadata().apply("PushedFilters") == pushed
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=_CONF, require_non_empty=True, gpu_plan_assertion=check_pushdown)
 
 
 @pytest.mark.parametrize("unsupported", ["file_path", "row_index", "chunked", "multithreaded"])
