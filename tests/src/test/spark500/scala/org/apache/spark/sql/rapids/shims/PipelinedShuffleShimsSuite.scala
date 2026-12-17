@@ -20,166 +20,231 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.rapids.shims
 
-import scala.collection.mutable.ArrayBuffer
+import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 
-import ai.rapids.cudf.{JCudfSerialization, Table}
-import com.nvidia.spark.rapids.{AcquireFailed, GpuColumnarBatchSerializer, GpuColumnVector, GpuDeviceManager, GpuMetric, GpuOverrides, GpuSemaphore, NoopMetric, RapidsConf, ScalableTaskCompletion, SemaphoreAcquired, SerializedTableColumn}
+import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuDeviceManager, GpuMetric, GpuOverrides, GpuSemaphore, NoopMetric, RapidsConf, RapidsMeta, ScalableTaskCompletion}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
-import org.scalatest.BeforeAndAfterEach
+import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.{HashPartitioner, SparkEnv, TaskContext}
-import org.apache.spark.rdd.RDD
+import org.apache.spark.{HashPartitioner, MapOutputTrackerMaster, PipelinedShuffleDependency, SparkEnv, TaskContext}
+import org.apache.spark.rapids.shims.ShuffledBatchRDDUtil
+import org.apache.spark.rdd.RDDCheckpointData
+import org.apache.spark.scheduler.MapStatus
 import org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, ExprId, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RangePartitioning}
 import org.apache.spark.sql.execution.{CoalescedMapperPartitionSpec, CoalescedPartitionSpec, LocalTableScanExec, PartialMapperPartitionSpec, PartialReducerPartitionSpec, ShufflePartitionSpec}
-import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ShuffleExchangeExec}
-import org.apache.spark.sql.execution.metric.{SQLMetrics, SQLShuffleReadMetricsReporter, SQLShuffleWriteMetricsReporter}
-import org.apache.spark.sql.rapids.GpuRoundRobinShuffleRetry
-import org.apache.spark.sql.rapids.execution.{ShuffledBatchRDD, TrampolineUtil}
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+import org.apache.spark.sql.execution.metric.{SQLMetrics, SQLShuffleReadMetricsReporter}
+import org.apache.spark.sql.rapids.{ExecutionPlanCaptureCallback, GpuRoundRobinShuffleRetry, GpuShuffleDependency, GpuTaskMetrics}
+import org.apache.spark.sql.rapids.execution.{ShuffledBatchRDD, ShuffledBatchRDDPartition, TrampolineUtil}
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
-import org.apache.spark.sql.types.{DataType, IntegerType}
+import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-object PipelinedShuffleShimsSuite {
-  def intBatch(vals: Int*): ColumnarBatch =
-    withResource(new Table.TestBuilder().column(vals.map(Int.box): _*).build()) { tbl =>
-      GpuColumnVector.from(tbl, Array[DataType](IntegerType))
-    }
-}
+class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits {
+  private implicit val signaler: Signaler = ThreadSignaler
+  private val channel = classOf[PipelinedChannelShuffleManager].getName
+  private val streaming = classOf[StreamingShuffleManager].getName
 
-class PipelinedShuffleShimsSuite extends AnyFunSuite with BeforeAndAfterEach {
-  import PipelinedShuffleShimsSuite.intBatch
-
-  override def afterEach(): Unit = {
-    TaskContext.unset(); ScalableTaskCompletion.reset(); GpuSemaphore.shutdown()
-    TrampolineUtil.cleanupAnyExistingSession(); super.afterEach()
-  }
-
-  private def withSpark(mgr: String)(f: SparkSession => Unit): Unit = {
-    val spark = SparkSession.builder().master("local[4]").appName("PipelinedShuffleShimsSuite")
-      .config("spark.plugins", "com.nvidia.spark.SQLPlugin")
+  private def withSpark(manager: String, gpu: Boolean = false)(f: SparkSession => Unit): Unit = {
+    TrampolineUtil.cleanupAnyExistingSession()
+    val spark = SparkSession.builder().master("local[8]").appName("PipelinedShuffleShimsSuite")
+      .config("spark.plugins", if (gpu) "com.nvidia.spark.SQLPlugin" else "")
       .config(RapidsConf.ALLOW_MULTIPLE_JARS.key, "ALWAYS")
-      .config(RapidsConf.CONCURRENT_GPU_TASKS.key, "2")
+      .config(RapidsConf.CONCURRENT_GPU_TASKS.key, "1")
       .config(RapidsConf.RMM_ALLOC_FRACTION.key, "0.10")
       .config("spark.cudf.memory.gpu.minAllocFraction", "0.01")
       .config("spark.cudf.memory.gpu.maxAllocFraction", "0.20")
-      .config("spark.shuffle.manager.incremental", mgr)
+      .config("spark.shuffle.manager.incremental", manager)
+      .config("spark.shuffle.streaming.writerConnectionTimeout", "10s")
       .config("spark.ui.enabled", "false").getOrCreate()
-    try { f(spark) } finally { spark.stop() }
+    try f(spark) finally spark.stop()
   }
 
-  test("partition mapping and pipelined eligibility guards") {
-    val specs: Array[ShufflePartitionSpec] = Array(
-      CoalescedPartitionSpec(3, 4), CoalescedPartitionSpec(4, 6),
-      PartialReducerPartitionSpec(7, 0, 2, 0L), PartialMapperPartitionSpec(0, 0, 2),
-      CoalescedMapperPartitionSpec(0, 2, 4))
-    val mixin = new PipelinedShuffleRddMixin {
-      override protected def pipelinedPartitionSpecs: Array[ShufflePartitionSpec] = specs
-    }
-    assert(Seq(-1, 0, 1, 2, 3, 4, 5).map(mixin.reducePartitionIndex) ==
-      Seq(None, Some(3), None, Some(7), None, None, None))
-
-    val attr = AttributeReference("a", IntegerType, nullable = false)(ExprId(1))
-    val leaf = LocalTableScanExec(Seq(attr), Nil, None)
-    val pipeHash = ShuffleExchangeExec(
-      HashPartitioning(Seq(attr), 2), leaf, ENSURE_REQUIREMENTS, pipelined = true)
-    withSpark(classOf[PipelinedChannelShuffleManager].getName) { spark =>
-      assert(PipelinedShuffleShims.unsupportedPipelinedReasons(pipeHash)
-        .exists(_.contains("requires StreamingShuffleManager")))
-      val meta = GpuOverrides.wrapPlan(pipeHash, new RapidsConf(spark.sessionState.conf), None)
-      meta.tagForGpu()
-      assert(!meta.canThisBeReplaced)
-    }
-    withSpark(classOf[StreamingShuffleManager].getName) { spark =>
-      val conf = new RapidsConf(spark.sessionState.conf)
-      assert(PipelinedShuffleShims.unsupportedPipelinedReasons(pipeHash).isEmpty)
-      val pipeRange = ShuffleExchangeExec(
-        RangePartitioning(Seq(SortOrder(attr, Ascending)), 2),
-        leaf, ENSURE_REQUIREMENTS, pipelined = true)
-      assert(PipelinedShuffleShims.unsupportedPipelinedReasons(pipeRange)
-        .contains("pipelined range shuffle is not supported on GPU"))
-      val pipeMeta = GpuOverrides.wrapPlan(pipeHash, conf, None)
-      pipeMeta.tagForGpu()
-      assert(!pipeMeta.canThisBeReplaced)
-      val regMeta = GpuOverrides.wrapPlan(pipeHash.copy(pipelined = false), conf, None)
-      regMeta.tagForGpu()
-      assert(regMeta.canThisBeReplaced)
-    }
-  }
-
-  test("StreamingShuffleManager RDD routing, semaphore release, and prefetched batch cleanup") {
-    withSpark(classOf[StreamingShuffleManager].getName) { spark =>
-      val sc = spark.sparkContext
-      sc.setLocalProperty("spark.sql.execution.id", "101")
-      val mapRdd = sc.parallelize(0 until 2, 2).mapPartitionsWithIndex { (mIdx, _) =>
-        val tc = TaskContext.get()
-        val batches = (0 until 2).map { bIdx =>
-          GpuSemaphore.acquireIfNecessary(tc)
-          (bIdx, intBatch(mIdx * 10 + bIdx * 2, mIdx * 10 + bIdx * 2 + 1))
+  test("AQE local pipelining must not strand a GPU join with one GPU permit") {
+    assume(!sys.env.get("CUDA_VISIBLE_DEVICES").contains(""), "requires a visible GPU")
+    withSpark(channel, gpu = true) { spark =>
+      spark.conf.set("spark.sql.adaptive.enabled", "true")
+      spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      spark.conf.set("spark.sql.shuffle.partitions", "2")
+      spark.conf.set("spark.sql.shuffle.localPipelined.enabled", "true")
+      spark.listenerManager.register(new ExecutionPlanCaptureCallback)
+      val input = spark.range(0, 20000000, 1, 2)
+      ExecutionPlanCaptureCallback.startCapture()
+      try {
+        failAfter(Span(90, Seconds)) {
+          input.join(input, "id").write.format("noop").mode("overwrite").save()
         }
-        GpuSemaphore.releaseIfNecessary(tc)
-        tc.addTaskCompletionListener[Unit](_ => batches.foreach(p => withResource(p._2)(_ => ())))
-        batches.iterator
+        val plans = ExecutionPlanCaptureCallback.getResultsWithTimeout()
+        assert(plans.exists(ExecutionPlanCaptureCallback.contains(_, "GpuShuffleExchangeExec")))
+        assert(plans.exists(ExecutionPlanCaptureCallback.contains(_,
+          "GpuShuffledSymmetricHashJoinExec")))
+      } finally ExecutionPlanCaptureCallback.endCapture()
+    }
+  }
+
+  test("local AQE stays GPU eligible; already flagged non-local exchanges have exact reasons") {
+    val attr = AttributeReference("a", IntegerType, nullable = false)()
+    def check(spark: SparkSession, exchange: ShuffleExchangeExec, reasons: Set[String]): Unit = {
+      val meta = GpuOverrides.wrapPlan(exchange, new RapidsConf(spark.sessionState.conf), None)
+      meta.tagForGpu()
+      assert(exchange.getTagValue(RapidsMeta.gpuSupportedTag).getOrElse(Set.empty) == reasons)
+      assert(meta.canThisBeReplaced == reasons.isEmpty)
+    }
+    def hash = ShuffleExchangeExec(HashPartitioning(Seq(attr), 2),
+      LocalTableScanExec(Seq(attr), Nil, None), pipelined = true)
+    withSpark(channel)(check(_, hash, Set.empty))
+    withSpark(streaming) { spark =>
+      check(spark, hash.copy(pipelined = false), Set.empty)
+      check(spark, hash, Set("pipelined shuffle SQL exchange is not yet enabled on GPU"))
+      check(spark, hash.copy(outputPartitioning = RangePartitioning(
+        Seq(SortOrder(attr, Ascending)), 2)),
+        Set("pipelined range shuffle is not supported on GPU"))
+    }
+  }
+
+  test("streaming reads use the spec's reducer, not the task index or blocking tracker") {
+    withSpark(streaming) { spark =>
+      val sc = spark.sparkContext
+      // Encode both map and reducer in row-only batches to exercise the serializer without CUDA.
+      val maps = sc.parallelize(0 until 2, 2).flatMap { m =>
+        (0 until 2).map { r =>
+          val batch = new ColumnarBatch(Array.empty, 10 * m + r + 1)
+          TaskContext.get().addTaskCompletionListener[Unit](_ => withResource(batch)(_ => ()))
+          (r, batch)
+        }
       }
-      val ser = new GpuColumnarBatchSerializer(
+      val serializer = new GpuColumnarBatchSerializer(
         Map.empty[String, GpuMetric].withDefaultValue(NoopMetric),
-        Array(IntegerType), ShuffleKudoMode.CPU, useKudo = false, kudoMeasureBufferCopy = false)
-      val writeMetrics = SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(sc)
-      val dep = new GpuPipelinedShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
-        mapRdd.asInstanceOf[RDD[Product2[Int, ColumnarBatch]]], new HashPartitioner(2),
-        Array(IntegerType), ser,
-        shuffleWriterProcessor = ShuffleExchangeExec.createShuffleWriteProcessor(writeMetrics))
-      assert(SparkEnv.get.shuffleManagerFor(dep).isInstanceOf[StreamingShuffleManager])
-      val guard = new GpuRoundRobinShuffleRetry
-      dep.roundRobinRetryGuard = Some(guard)
-      val readMetrics = SQLShuffleReadMetricsReporter.createShuffleReadMetrics(sc) ++
+        Array.empty, ShuffleKudoMode.CPU, useKudo = false, kudoMeasureBufferCopy = false)
+      val dep = new PipelinedShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
+        maps, new HashPartitioner(2), serializer)
+      val metrics = SQLShuffleReadMetricsReporter.createShuffleReadMetrics(sc) ++
         Seq(GpuMetric.NUM_PARTITIONS, GpuMetric.PARTITION_SIZE).map(n =>
           n -> SQLMetrics.createMetric(sc, n))
-      val shuffled = new ShuffledBatchRDD(dep, readMetrics)
-      assert(shuffled.preferredLocations(shuffled.partitions(0)).isEmpty)
-      val rows = shuffled.mapPartitionsWithIndex { (rIdx, it) =>
-        val buf = new ArrayBuffer[(Int, Int)]()
-        while (it.hasNext) {
-          withResource(it.next()) { cb =>
-            val col = cb.column(0).asInstanceOf[SerializedTableColumn]
-            withResource(JCudfSerialization.readTableFrom(col.header, col.hostBuffer)) { p =>
-              withResource(p.getTable.getColumn(0).copyToHost()) { h =>
-                (0 until cb.numRows()).foreach(i => buf += ((rIdx, h.getInt(i.toLong))))
-              }
-            }
-          }
-        }
-        buf.iterator
-      }.collect().sorted
-      assert(guard.hasSubmittedReader)
-      assert(rows.toSeq == Seq((0, 0), (0, 1), (0, 10), (0, 11), (1, 2), (1, 3), (1, 12), (1, 13)))
+      val shuffled = new ShuffledBatchRDD(dep, metrics,
+        Array(CoalescedPartitionSpec(1, 2), CoalescedPartitionSpec(0, 1)))
+      assert((-1 to 2).map(shuffled.reducePartitionIndex) == Seq(None, Some(1), Some(0), None))
+      val tracker = SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+      tracker.registerShuffle(dep.shuffleId, 2, 2)
+      try {
+        tracker.registerMapOutput(dep.shuffleId, 0,
+          MapStatus(SparkEnv.get.blockManager.blockManagerId, Array(10L, 20L), 0L))
+        assert(tracker.getPreferredLocationsForShuffle(dep, 1).nonEmpty)
+        assert(shuffled.preferredLocations(shuffled.partitions(0)).isEmpty)
+      } finally tracker.unregisterShuffle(dep.shuffleId)
 
+      val invalid = Array[ShufflePartitionSpec](CoalescedPartitionSpec(0, 2),
+        CoalescedPartitionSpec(2, 3), PartialReducerPartitionSpec(1, 0, 1, 0L),
+        PartialMapperPartitionSpec(0, 0, 1), CoalescedMapperPartitionSpec(0, 1, 1))
+      invalid.foreach { spec =>
+        val error = intercept[IllegalArgumentException] {
+          ShuffledBatchRDDUtil.getReaderAndPartSize(ShuffledBatchRDDPartition(0, spec),
+            new MockTaskContext(1L, 0), dep, null)
+        }
+        assert(error.getMessage.contains(s"requires one reducer and all maps, got $spec"))
+      }
+      val rows = shuffled.mapPartitionsWithIndex { (idx, it) =>
+        it.map(batch => withResource(batch)(b => (idx, b.numRows())))
+      }.collect().sorted
+      assert(rows.toSeq == Seq((0, 2), (0, 12), (1, 1), (1, 11)))
+    }
+  }
+
+  test("blocking shuffle keeps the original iterator and marks only submitted readers") {
+    withSpark(streaming) { spark =>
+      val dep = new GpuShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
+        spark.sparkContext.emptyRDD[(Int, ColumnarBatch)], new HashPartitioner(1), Array.empty,
+        useGPUShuffle = false, useMultiThreadedShuffle = false)
+      val iter = Iterator.empty[ColumnarBatch]
+      val tc = new MockTaskContext(1L, 0)
+      assert(PipelinedShuffleShims.wrapReaderBatchIterator(dep, tc, iter) eq iter)
+      val guard = new GpuRoundRobinShuffleRetry
+      dep.roundRobinRetryGuard = Some(guard)
+      val shuffled = new ShuffledBatchRDD(dep, Map.empty)
+      val serializer = SparkEnv.get.closureSerializer.newInstance()
+      serializer.serialize(shuffled)
+      assert(!guard.hasSubmittedReader)
+      RDDCheckpointData.synchronized { serializer.serialize(shuffled) }
+      assert(guard.hasSubmittedReader)
+    }
+  }
+
+  test("only the waiting task yields its permit; host next never acquires; cleanup owns pending") {
+    withSpark(streaming) { spark =>
+      val dep = new PipelinedShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
+        spark.sparkContext.emptyRDD[(Int, ColumnarBatch)], new HashPartitioner(1))
+      val tc = new MockTaskContext(1L, 0)
+      val init = GpuDeviceManager.rmmTaskInitEnabled
+      GpuSemaphore.shutdown()
       GpuDeviceManager.setRmmTaskInitEnabled(false)
-      GpuSemaphore.shutdown(); GpuSemaphore.initialize(1)
-      val (t1, t2) = (new MockTaskContext(1L, 0), new MockTaskContext(2L, 1))
-      GpuSemaphore.acquireIfNecessary(t1)
-      val (b1, b2, b3) = (intBatch(7), intBatch(8), intBatch(9))
-      val wrapped = PipelinedShuffleShims.wrapReaderBatchIterator(dep, t1, Iterator(b1, b2, b3))
-      assert(wrapped.hasNext && GpuSemaphore.tryAcquire(t2) == SemaphoreAcquired)
-      GpuSemaphore.releaseIfNecessary(t2)
-      withResource(wrapped.next()) { _ =>
-        assert(GpuSemaphore.tryAcquire(t2).isInstanceOf[AcquireFailed])
+      GpuSemaphore.initialize(1)
+      TaskContext.setTaskContext(tc)
+      class HostBatch(n: Int) extends ColumnarBatch(Array.empty, n) {
+        var closes = 0
+        override def close(): Unit = closes += 1
       }
-      assert(wrapped.hasNext)
-      GpuSemaphore.acquireIfNecessary(t2)
-      Thread.currentThread().interrupt()
-      try { intercept[InterruptedException](wrapped.next()) } finally {
-        Thread.interrupted(); GpuSemaphore.releaseIfNecessary(t2)
+      val pending = new HostBatch(3)
+      try {
+        // Count even redundant acquires that would leave an already-held permit unchanged.
+        var acquires = 0
+        GpuTaskMetrics.registerOnTask(new GpuTaskMetrics {
+          override def semWaitTime[A](f: => A): A = {
+            acquires += 1
+            super.semWaitTime(f)
+          }
+        })
+        val gate = new CountDownLatch(1)
+        val second = new CountDownLatch(1)
+        val input = Iterator.tabulate(3) { i =>
+          if (i == 0) gate.await()
+          if (i == 1) second.await()
+          if (i == 2) pending else new HostBatch(i + 1)
+        }
+        val it = PipelinedShuffleShims.wrapReaderBatchIterator(dep, tc, input)
+        GpuSemaphore.acquireIfNecessary(tc)
+        val held = GpuSemaphore.getLastSemAcqAndRelTime(tc)
+        val async = new FutureTask[Boolean](() => {
+          TaskContext.setTaskContext(tc)
+          try it.hasNext finally TaskContext.unset()
+        })
+        val thread = new Thread(async)
+        thread.start()
+        failAfter(Span(10, Seconds)) {
+          while (thread.getState != Thread.State.WAITING) Thread.sleep(1)
+        }
+        assert(GpuSemaphore.getLastSemAcqAndRelTime(tc) == held)
+        gate.countDown()
+        assert(async.get(10, TimeUnit.SECONDS))
+        assert(it.hasNext && it.hasNext)
+        withResource(it.next())(b => assert(b.numRows() == 1))
+        assert(GpuSemaphore.getLastSemAcqAndRelTime(tc) == held)
+        // Interrupt the task at the empty slot, then resume without acquiring for host data.
+        Thread.currentThread().interrupt()
+        try intercept[InterruptedException](it.next()) finally Thread.interrupted()
+        val released = GpuSemaphore.getLastSemAcqAndRelTime(tc)
+        assert(released._2 > held._2)
+        second.countDown()
+        assert(it.hasNext)
+        Thread.currentThread().interrupt()
+        try withResource(it.next())(b => assert(b.numRows() == 2)) finally Thread.interrupted()
+        assert(GpuSemaphore.getLastSemAcqAndRelTime(tc) == released)
+        assert(acquires == 1) // Only the test's initial acquire, not either host batch.
+        assert(it.hasNext)
+      } finally {
+        tc.markTaskComplete()
+        TaskContext.unset()
+        ScalableTaskCompletion.reset()
+        GpuSemaphore.shutdown()
+        GpuDeviceManager.setRmmTaskInitEnabled(init)
       }
-      assert(b2.column(0).asInstanceOf[GpuColumnVector].getBase.getRefCount == 0)
-      assert(wrapped.hasNext)
-      ScalableTaskCompletion.reset()
-      assert(b3.column(0).asInstanceOf[GpuColumnVector].getBase.getRefCount == 0)
+      assert(pending.closes == 1)
     }
   }
 }

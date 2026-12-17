@@ -28,7 +28,6 @@ import org.apache.spark.shuffle.ShuffleReader
 import org.apache.spark.sql.execution.ShufflePartitionSpec
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.metric.SQLShuffleReadMetricsReporter
-import org.apache.spark.sql.rapids.GpuShuffleDependency
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 trait PipelinedShuffleRddMixin {
@@ -36,17 +35,9 @@ trait PipelinedShuffleRddMixin {
 }
 
 object PipelinedShuffleShims {
-  def unsupportedPipelinedReasons(shuffle: ShuffleExchangeExec): Seq[String] = Nil
   def tagPipelinedShuffleForGpu(
       meta: SparkPlanMeta[ShuffleExchangeExec], shuffle: ShuffleExchangeExec): Unit = {}
   def isPipelinedDependency(dependency: ShuffleDependency[_, _, _]): Boolean = false
-
-  private[rapids] def markReaderSubmitted(
-      dependency: ShuffleDependency[_, _, _]): Unit = dependency match {
-    case gpuDep: GpuShuffleDependency[_, _, _] =>
-      gpuDep.roundRobinRetryGuard.foreach(_.markReaderSubmitted())
-    case _ =>
-  }
 
   def getReaderAndPartSize(
       split: Partition, context: TaskContext,

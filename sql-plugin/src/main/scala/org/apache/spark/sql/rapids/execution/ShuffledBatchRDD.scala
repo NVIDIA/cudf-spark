@@ -30,6 +30,7 @@ import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.execution.{CoalescedPartitioner, CoalescedPartitionSpec, ShufflePartitionSpec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.GpuShuffleDependency
 import org.apache.spark.sql.rapids.shims.{PipelinedShuffleRddMixin, PipelinedShuffleShims}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -78,7 +79,11 @@ class ShuffledBatchRDD(
     // that path must not count as submitted readers. Mark before a reader can return results.
     if (Thread.holdsLock(RDDCheckpointData) &&
         SparkEnv.get.executorId == SparkContext.DRIVER_IDENTIFIER) {
-      PipelinedShuffleShims.markReaderSubmitted(dependency)
+      dependency match {
+        case gpu: GpuShuffleDependency[_, _, _] =>
+          gpu.roundRobinRetryGuard.foreach(_.markReaderSubmitted())
+        case _ =>
+      }
     }
     out.defaultWriteObject()
   }

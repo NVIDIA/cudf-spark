@@ -20,87 +20,53 @@ spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.rapids.shims
 
-import scala.collection.mutable.ArrayBuffer
-import scala.reflect.ClassTag
+import com.google.common.util.concurrent.Uninterruptibles
+import com.nvidia.spark.rapids.{GpuSemaphore, SparkPlanMeta}
+import com.nvidia.spark.rapids.Arm.withResource
 
-import com.nvidia.spark.rapids.{GpuSemaphore, ScalableTaskCompletion, SparkPlanMeta}
-import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-
-import org.apache.spark.{Aggregator, Partition, Partitioner, PipelinedShuffleDependency, ShuffleDependency, SparkEnv, TaskContext}
-import org.apache.spark.rdd.{RDD, ShuffleReducePartitionMapping}
-import org.apache.spark.serializer.Serializer
-import org.apache.spark.shuffle.{ShuffleReader, ShuffleWriteProcessor}
-import org.apache.spark.shuffle.streaming.StreamingShuffleManager
+import org.apache.spark.{Partition, PipelinedShuffleDependency, ShuffleDependency, SparkEnv, TaskContext}
+import org.apache.spark.rdd.ShuffleReducePartitionMapping
+import org.apache.spark.shuffle.ShuffleReader
+import org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager
 import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
-import org.apache.spark.sql.execution.{CoalescedMapperPartitionSpec, CoalescedPartitionSpec, PartialMapperPartitionSpec, PartialReducerPartitionSpec, ShufflePartitionSpec}
+import org.apache.spark.sql.execution.{CoalescedPartitionSpec, ShufflePartitionSpec}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
-import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
-import org.apache.spark.sql.rapids.{GpuRoundRobinShuffleRetry, GpuShuffleDependency}
+import org.apache.spark.sql.execution.metric.SQLShuffleReadMetricsReporter
 import org.apache.spark.sql.rapids.execution.ShuffledBatchRDDPartition
-import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
-
-class GpuPipelinedShuffleDependency[K: ClassTag, V: ClassTag, C: ClassTag](
-    rdd: RDD[_ <: Product2[K, V]], partitioner: Partitioner, val sparkTypes: Array[DataType],
-    serializer: Serializer = SparkEnv.get.serializer, keyOrdering: Option[Ordering[K]] = None,
-    aggregator: Option[Aggregator[K, V, C]] = None, mapSideCombine: Boolean = false,
-    shuffleWriterProcessor: ShuffleWriteProcessor = new ShuffleWriteProcessor,
-    val metrics: Map[String, SQLMetric] = Map.empty)
-  extends PipelinedShuffleDependency[K, V, C](
-    rdd, partitioner, serializer, keyOrdering, aggregator, mapSideCombine, shuffleWriterProcessor) {
-  private[rapids] var roundRobinRetryGuard: Option[GpuRoundRobinShuffleRetry] = None
-  override def toString: String = "GPU Pipelined Shuffle Dependency"
-}
 
 trait PipelinedShuffleRddMixin extends ShuffleReducePartitionMapping {
   protected def pipelinedPartitionSpecs: Array[ShufflePartitionSpec]
 
   override def reducePartitionIndex(partitionIndex: Int): Option[Int] = {
-    val specs = pipelinedPartitionSpecs
-    if (partitionIndex < 0 || partitionIndex >= specs.length) None
-    else specs(partitionIndex) match {
-      case CoalescedPartitionSpec(start, end, _) if end - start == 1 => Some(start)
-      case PartialReducerPartitionSpec(reducerIndex, _, _, _) => Some(reducerIndex)
-      case _ => None
-    }
+    pipelinedPartitionSpecs.lift(partitionIndex).flatMap(PipelinedShuffleShims.reducer)
   }
 }
 
 object PipelinedShuffleShims {
-  def unsupportedPipelinedReasons(shuffle: ShuffleExchangeExec): Seq[String] = {
-    if (!shuffle.pipelined) return Nil
-    val reasons = new ArrayBuffer[String](2)
-    val managerOpt = Option(SparkEnv.get).flatMap(env => Option(env.pipelinedShuffleManager))
-    if (!managerOpt.exists(_.isInstanceOf[StreamingShuffleManager])) {
-      val mgrName = managerOpt.map(_.getClass.getName).getOrElse("none")
-      reasons += s"pipelined shuffle on GPU requires StreamingShuffleManager, found $mgrName"
-    }
-    if (shuffle.outputPartitioning.isInstanceOf[RangePartitioning]) {
-      reasons += "pipelined range shuffle is not supported on GPU"
-    }
-    reasons.toSeq
-  }
-
   def tagPipelinedShuffleForGpu(
       meta: SparkPlanMeta[ShuffleExchangeExec],
       shuffle: ShuffleExchangeExec): Unit = {
-    if (shuffle.pipelined) {
-      val reasons = unsupportedPipelinedReasons(shuffle)
-      if (reasons.nonEmpty) reasons.foreach(meta.willNotWorkOnGpu)
-      else meta.willNotWorkOnGpu("pipelined shuffle SQL exchange is not yet enabled on GPU")
+    // AQE may already have marked a local exchange. Keep normal GPU conversion (blocking
+    // shuffle): a GPU join waiting on a CPU channel can starve its producers of GPU permits.
+    if (shuffle.pipelined && !SparkEnv.get.pipelinedShuffleManager
+        .isInstanceOf[PipelinedChannelShuffleManager]) {
+      val reason = if (shuffle.outputPartitioning.isInstanceOf[RangePartitioning]) {
+        "pipelined range shuffle is not supported on GPU"
+      } else {
+        "pipelined shuffle SQL exchange is not yet enabled on GPU"
+      }
+      meta.willNotWorkOnGpu(reason)
     }
   }
 
   def isPipelinedDependency(dependency: ShuffleDependency[_, _, _]): Boolean =
     dependency.isInstanceOf[PipelinedShuffleDependency[_, _, _]]
 
-  private[rapids] def markReaderSubmitted(
-      dependency: ShuffleDependency[_, _, _]): Unit = dependency match {
-    case gpuDep: GpuShuffleDependency[_, _, _] =>
-      gpuDep.roundRobinRetryGuard.foreach(_.markReaderSubmitted())
-    case pipeDep: GpuPipelinedShuffleDependency[_, _, _] =>
-      pipeDep.roundRobinRetryGuard.foreach(_.markReaderSubmitted())
-    case _ =>
+  private[shims] def reducer(spec: ShufflePartitionSpec): Option[Int] = spec match {
+    case CoalescedPartitionSpec(start, end, _) if start >= 0 && end > start && end == start + 1 =>
+      Some(start)
+    case _ => None
   }
 
   def getReaderAndPartSize(
@@ -109,61 +75,84 @@ object PipelinedShuffleShims {
       dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch],
       sqlMetricsReporter: SQLShuffleReadMetricsReporter):
       (ShuffleReader[Nothing, Nothing], Long) = {
-    val manager = SparkEnv.get.shuffleManagerFor(dependency)
-    val handle = dependency.shuffleHandle
-    val reader = split.asInstanceOf[ShuffledBatchRDDPartition].spec match {
-      case CoalescedPartitionSpec(start, end, _) =>
-        manager.getReader(handle, start, end, context, sqlMetricsReporter)
-      case PartialReducerPartitionSpec(rIdx, sMap, eMap, _) =>
-        manager.getReader(handle, sMap, eMap, rIdx, rIdx + 1, context, sqlMetricsReporter)
-      case s: PartialMapperPartitionSpec =>
-        manager.getReader(handle, s.mapIndex, s.mapIndex + 1,
-          s.startReducerIndex, s.endReducerIndex, context, sqlMetricsReporter)
-      case s: CoalescedMapperPartitionSpec =>
-        manager.getReader(handle, s.startMapIndex, s.endMapIndex,
-          0, s.numReducers, context, sqlMetricsReporter)
+    val spec = split.asInstanceOf[ShuffledBatchRDDPartition].spec
+    // StreamingShuffleManager ignores map ranges. Accepting a split would duplicate rows.
+    val start = reducer(spec).filter(_ < dependency.partitioner.numPartitions).getOrElse {
+      throw new IllegalArgumentException(
+        s"Pipelined shuffle ${dependency.shuffleId} requires one reducer and all maps, got $spec")
     }
-    (reader.asInstanceOf[ShuffleReader[Nothing, Nothing]], 0L)
+    val reader = SparkEnv.get.shuffleManagerFor(dependency).getReader[Nothing, Nothing](
+      dependency.shuffleHandle, start, start + 1, context, sqlMetricsReporter)
+    // PARTITION_SIZE measures materialized map output bytes. Live streams have no such blocks.
+    (reader, 0L)
   }
 
   def wrapReaderBatchIterator(
       dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch],
       context: TaskContext,
       iter: Iterator[ColumnarBatch]): Iterator[ColumnarBatch] = {
-    if (!isPipelinedDependency(dependency)) return iter
-    new Iterator[ColumnarBatch] {
-      private var pendingBatch: ColumnarBatch = null
-      private var exhausted: Boolean = false
-      private val cleanupHandle = Option(context).map { tc =>
-        ScalableTaskCompletion.onTaskCompletion(tc) {
-          val batch = pendingBatch
-          pendingBatch = null
-          if (batch != null) withResource(batch)(_ => ())
-        }
-      }
+    if (isPipelinedDependency(dependency)) new PipelinedBatches(context, iter) else iter
+  }
 
-      override def hasNext: Boolean = {
-        if (pendingBatch == null && !exhausted) {
-          GpuSemaphore.releaseIfNecessary(context)
-          if (iter.hasNext) {
-            pendingBatch = iter.next()
-          } else {
-            exhausted = true
-            cleanupHandle.foreach(_.removeCallback())
-            GpuSemaphore.releaseIfNecessary(context)
+  // Spark's hasNext can block, and its message queue doesn't include rows buffered in the
+  // current frame. Hand off one host batch at a time so only an actual wait yields the GPU.
+  private class PipelinedBatches(context: TaskContext, input: Iterator[ColumnarBatch])
+    extends Iterator[ColumnarBatch] {
+    private val taskThread = Thread.currentThread()
+    private var pendingBatch: ColumnarBatch = _
+    @volatile private var finished = false
+    private var failure: Throwable = _
+    private val producer = new Thread(() => produce(), "pipelined shuffle reader")
+    producer.setDaemon(true)
+    producer.start()
+    context.addTaskPreCompletionListener { _ =>
+      // Stop before Spark frees the reader's current frame, even if a read ate the interrupt.
+      finished = true
+      producer.interrupt()
+      Uninterruptibles.joinUninterruptibly(producer)
+      synchronized {
+        if (pendingBatch != null) withResource(pendingBatch)(_ => ())
+        pendingBatch = null
+      }
+    }
+
+    private def produce(): Unit = {
+      try {
+        while (!finished && input.hasNext) {
+          val batch = input.next()
+          synchronized {
+            pendingBatch = batch
+            notifyAll()
+            while (pendingBatch != null && !finished) wait()
           }
         }
-        pendingBatch != null
-      }
-
-      override def next(): ColumnarBatch = {
-        if (!hasNext) throw new NoSuchElementException("Walked off of the end...")
-        val batch = pendingBatch; pendingBatch = null
-        closeOnExcept(batch) { _ =>
-          GpuSemaphore.acquireIfNecessary(context)
-          batch
+      } catch {
+        case t: Throwable => synchronized { failure = t }
+      } finally {
+        synchronized {
+          finished = true
+          notifyAll()
         }
       }
+    }
+
+    override def hasNext: Boolean = synchronized {
+      if (pendingBatch == null && !finished) {
+        if ((Thread.currentThread() eq taskThread) && (TaskContext.get() eq context)) {
+          GpuSemaphore.releaseIfNecessary(context)
+        }
+        while (pendingBatch == null && !finished) wait()
+      }
+      if (failure != null) throw failure
+      pendingBatch != null
+    }
+
+    override def next(): ColumnarBatch = synchronized {
+      if (!hasNext) throw new NoSuchElementException("End of pipelined shuffle")
+      val batch = pendingBatch
+      pendingBatch = null
+      notifyAll()
+      batch
     }
   }
 }
