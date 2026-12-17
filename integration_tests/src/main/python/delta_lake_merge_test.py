@@ -20,6 +20,7 @@ import pytest
 
 from delta_lake_merge_common import *
 from marks import *
+from parquet_test_utils import parquet_row_group_midpoints
 from pyspark.sql.types import *
 from spark_session import (is_before_spark_320, is_databricks_runtime, spark_version,
                            supports_delta_lake_deletion_vectors, is_before_spark_353,
@@ -1596,7 +1597,9 @@ def test_delta_merge_persistent_dv_prunes_target(
                   _PERSISTENT_DV_MERGES[merge_kind],
         compare_logs=False, conf=conf, assert_func=assert_func)
 
-    scanned = _output_names(_merge_join_scans(captured_plans))
+    # The source is not a file, so these are the target scans: they must join on `id`.
+    scanned = _output_names(_merge_join_scans(captured_plans, file_scans_only=True))
+    assert "id" in scanned, scanned
     # CDF writes the pre-image of updated and deleted rows.
     needs_payload = use_cdf or merge_kind in _PERSISTENT_DV_MERGES_READING_PAYLOAD
     assert ("payload" in scanned) == needs_payload, scanned
@@ -1644,6 +1647,8 @@ def test_delta_merge_processor_reads_only_used_columns(
     one of the typed nulls that stand in for dropped rows would fail."""
     conf = copy_and_update(_persistent_dv_merge_conf, {
         "spark.rapids.sql.delta.lowShuffleMerge.enabled": str(low_shuffle).lower(),
+        # Fail instead of checking the classic merge's pruning if the low shuffle merge falls back.
+        "spark.rapids.sql.test.delta.lowShuffleMerge.failOnFallback": str(low_shuffle).lower(),
         "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent).lower(),
         # Keep the source scan in the join so its columns can be checked.
         "spark.databricks.delta.merge.materializeSource": "none"})
@@ -1701,6 +1706,11 @@ def test_delta_merge_processor_reads_only_used_columns(
         assert source_scans, "the source scan was not captured: " + str(
             [(node.getClass().getSimpleName(), root_paths(node)) for node in join_scans])
         assert "s_extra" not in _output_names(source_scans), _output_names(source_scans)
+        # The target scans join on `id`, so the target-only column check above has a target scan
+        # to check.
+        target_scans = [node for node in join_scans if root_paths(node) and
+                        _PROCESSOR_PRUNING_SOURCE_DIR not in root_paths(node)]
+        assert "id" in _output_names(target_scans), _output_names(target_scans)
 
 
 # More persistent-DV MERGE forms whose merge processor must read only the target columns that the
@@ -3697,13 +3707,13 @@ def _discovery_dv_partition(id_expr):
             "WHEN 0 THEN 'a b' WHEN 1 THEN 'c%d' ELSE 'e' END AS p")
 
 
-def _discovery_dv_source(spark, merge_kind, merge_round):
-    # Keys from 120 have no target row. `dup` rows share a key with a base row when it is a
+def _discovery_dv_source(spark, merge_kind, merge_round, scale=1):
+    # The target has keys below 120 * scale. `dup` rows share a key with a base row when it is a
     # multiple of 21, and are the only match of their target row otherwise.
-    base = spark.range(0, 160, 3).selectExpr(
+    base = spark.range(0, 160 * scale, 3).selectExpr(
         f"CAST(id + {merge_round} AS INT) AS k", f"CAST(id * 4 + {merge_round} AS INT) AS v",
         _discovery_dv_partition(f"id + {merge_round}"), "false AS dup")
-    dups = spark.range(0, 120, 7).selectExpr(
+    dups = spark.range(0, 120 * scale, 7).selectExpr(
         f"CAST(id + {merge_round} AS INT) AS k", "CAST(id * 5 + 1 AS INT) AS v",
         _discovery_dv_partition(f"id + {merge_round}"), "true AS dup")
     source = base.union(dups)
@@ -3729,11 +3739,16 @@ def _merge_history_metrics(spark, path):
 
 
 def _assert_discovery_dv_merges(spark_tmp_path, spark_tmp_table_factory, merge_kind, aqe,
-                                partitioned_cdf, extra_conf=None):
+                                partitioned_cdf, extra_conf=None, scale=1,
+                                merge_condition="t.k = s.k", check_target=None,
+                                check_discovery_plans=None):
     """Runs two MERGEs on a table whose files already have DVs, on the CPU and on the GPU with
     discovery building the DVs and with a second join building them, and compares the results,
     the tables and, between the GPU runs, the MERGE metrics. `partitioned_cdf` partitions the
-    target by values that need path escaping and turns change data feed on."""
+    target by values that need path escaping and turns change data feed on. `scale` multiplies
+    the target and source rows. `check_target(spark, path)` checks the GPU discovery run's target
+    table after setup, and `check_discovery_plans(plans)` checks the plans of each of its
+    MERGEs."""
     path = spark_tmp_path + "/DELTA_DATA"
     use_cdf = partitioned_cdf
     conf = copy_and_update(delta_merge_enabled_conf, {
@@ -3750,19 +3765,22 @@ def _assert_discovery_dv_merges(spark_tmp_path, spark_tmp_table_factory, merge_k
         for run in runs:
             setup_delta_dest_table(
                 spark, path + "/" + run,
-                lambda session: session.range(0, 120, 1, 4).selectExpr(
+                lambda session: session.range(0, 120 * scale, 1, 4).selectExpr(
                     "CAST(id AS INT) AS k", "CAST(id AS INT) AS v", _discovery_dv_partition("id"),
                     "IF(id >= 0, concat('payload-', id), NULL) AS payload"),
                 use_cdf, partition_columns=["p"] if partitioned_cdf else None,
                 enable_deletion_vectors=True)
             # Give every file an existing DV for the MERGEs to extend.
             spark.sql(f"DELETE FROM delta.`{path}/{run}` WHERE k % 10 = 5").collect()
+        if check_target is not None:
+            check_target(spark, path + "/GPU_DISCOVERY")
 
     def merge(spark, run, merge_round):
         source = spark_tmp_table_factory.get()
-        _discovery_dv_source(spark, merge_kind, merge_round).createOrReplaceTempView(source)
-        merge_sql = (f"MERGE INTO delta.`{path}/{run}` AS t USING {source} AS s ON t.k = s.k " +
-                     _DISCOVERY_DV_MERGES[merge_kind])
+        _discovery_dv_source(spark, merge_kind, merge_round, scale) \
+            .createOrReplaceTempView(source)
+        merge_sql = (f"MERGE INTO delta.`{path}/{run}` AS t USING {source} AS s "
+                     f"ON {merge_condition} " + _DISCOVERY_DV_MERGES[merge_kind])
         if run == "CPU":
             return spark.sql(merge_sql).collect()
         with _assert_discovery_dvs_unpersisted(spark):
@@ -3782,6 +3800,8 @@ def _assert_discovery_dv_merges(spark_tmp_path, spark_tmp_table_factory, merge_k
                 has_ids = _has_discovery_file_ids(plans)
                 assert has_ids == (run == "GPU_DISCOVERY"), \
                     f"{run}: discovery file IDs present = {has_ids}"
+            if run == "GPU_DISCOVERY" and check_discovery_plans is not None:
+                check_discovery_plans(plans)
 
     def read_table(spark, run):
         df = (read_delta_path_with_cdf if use_cdf else read_delta_path)(spark, path + "/" + run)
@@ -3839,6 +3859,107 @@ def test_delta_merge_discovery_deletion_vectors_readers(
         partitioned_cdf=False, extra_conf={
             "spark.rapids.sql.format.parquet.reader.type": reader_type,
             "spark.rapids.sql.reader.batchSizeRows": "7"})
+
+
+# The discovery joins of test_delta_merge_discovery_deletion_vectors_partials: the MERGE
+# condition, a name part of the source-target join it must plan, and its confs.
+_DISCOVERY_DV_PARTIAL_JOINS = {
+    # The streamed side's scan tasks build the partials. With the smaller source broadcast, a
+    # file has several only when it is split.
+    "broadcast": ("t.k = s.k", "BroadcastHashJoin", {}),
+    # The join tasks build the partials, each from the pairs of its keys.
+    "shuffled": ("t.k = s.k", "Shuffled", {"spark.sql.autoBroadcastJoinThreshold": "-1"}),
+    # Every source partition meets every target split, so the pairs of one target row with a
+    # base and a `dup` source row can come from different tasks.
+    "cartesian": ("t.k >= s.k AND t.k <= s.k", "CartesianProduct",
+                  {"spark.sql.autoBroadcastJoinThreshold": "-1"}),
+}
+
+
+def _assert_target_files_have_several_row_groups(spark, path):
+    jvm = spark.sparkContext._jvm
+    files = [row.f for row in spark.read.format("delta").load(path)
+             .selectExpr("input_file_name() AS f").distinct().collect()]
+    row_groups = [len(parquet_row_group_midpoints(
+        spark, jvm.org.apache.hadoop.fs.Path(jvm.java.net.URI(file)).toString()))
+        for file in files]
+    assert files and all(count > 1 for count in row_groups), row_groups
+
+
+def _scan_reads_by_file(scan):
+    """The (task, start, end) byte ranges that a GPU file scan's tasks read, by file path."""
+    reads = {}
+    for task, partition in enumerate(scan.inputRDD().partitions()):
+        if partition.getClass().getSimpleName() == "FilePartition":
+            file_partitions = [partition]
+        else:
+            # The multi-file readers' RDD wraps each task's file partition.
+            file_partitions = []
+            inputs = partition.inputPartitions().iterator()
+            while inputs.hasNext():
+                file_partitions.append(inputs.next())
+        for file_partition in file_partitions:
+            for split in file_partition.filesWithAbsolutePaths():
+                reads.setdefault(split.toPath().toString(), []).append(
+                    (task, split.start(), split.start() + split.length()))
+    return reads
+
+
+def _file_rows_read_by_several_tasks(path, reads):
+    # A split reads the row groups whose midpoints it contains.
+    midpoints = with_cpu_session(lambda spark: parquet_row_group_midpoints(spark, path))
+    return len({task for task, start, end in reads
+                if any(start <= midpoint < end for midpoint in midpoints)}) > 1
+
+
+def _discovery_join_and_split_check(expected_join):
+    """Checks that the discovery plans join the source and the target with `expected_join` and
+    that their target scan reads the rows of at least one file in several tasks."""
+    def check(plans):
+        joins, scans = [], []
+        for plan in plans:
+            if not _has_discovery_file_ids([plan]):
+                continue
+            for node in collect_plan_nodes(plan, include_wrapped=True):
+                name = node.getClass().getSimpleName()
+                # The file ID lookup is a left outer join; the source-target join is inner.
+                if "Cartesian" in name or ("Join" in name and
+                                           node.joinType().toString() == "Inner"):
+                    joins.append(name)
+                elif "FileSourceScanExec" in name:
+                    scans.append(node)
+        assert joins and all(expected_join in name for name in joins), joins
+        assert scans, "no target scan was captured in the discovery plans"
+        for scan in scans:
+            reads = _scan_reads_by_file(scan)
+            assert any(_file_rows_read_by_several_tasks(path, file_reads)
+                       for path, file_reads in reads.items() if len(file_reads) > 1), reads
+    return check
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires DBR 17.3+")
+@pytest.mark.parametrize("join", list(_DISCOVERY_DV_PARTIAL_JOINS), ids=idfn)
+@pytest.mark.parametrize("merge_kind", ["delete_update", "delete_with_duplicates"], ids=idfn)
+def test_delta_merge_discovery_deletion_vectors_partials(
+        spark_tmp_path, spark_tmp_table_factory, join, merge_kind):
+    """Discovery combines each file's partial bitmaps and pair counts from the tasks that saw its
+    pairs. The target files have several row groups, and the scan splits them over several
+    tasks, so the row indexes must stay relative to the file."""
+    merge_condition, expected_join, join_conf = _DISCOVERY_DV_PARTIAL_JOINS[join]
+    _assert_discovery_dv_merges(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, aqe=False, partitioned_cdf=False,
+        extra_conf=copy_and_update(join_conf, {
+            # Several row groups in each target file that the CPU writes...
+            "parquet.block.size": "2048",
+            # ...and a split size that puts them in different scan tasks.
+            "spark.sql.files.maxPartitionBytes": "2048"}),
+        scale=16, merge_condition=merge_condition,
+        check_target=_assert_target_files_have_several_row_groups,
+        check_discovery_plans=_discovery_join_and_split_check(expected_join))
 
 
 @allow_non_gpu(*delta_meta_allow)
