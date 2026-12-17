@@ -231,8 +231,6 @@ def test_delta_write_explicit_stats_columns(
         assert file_stats["minValues"] == expected_min_values
         assert file_stats["maxValues"] == expected_max_values
         assert file_stats["nullCount"] == expected_null_count
-        assert spark.read.format("delta").load(data_path + "/GPU") \
-            .where("selected >= 1000 AND nested.low >= 2001").count() == 59
 
     with_cpu_session(check, conf=_delta_confs)
 

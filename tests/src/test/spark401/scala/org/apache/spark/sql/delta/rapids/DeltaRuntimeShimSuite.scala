@@ -142,6 +142,21 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
     val selectedInner = selectedNested("inner-physical").dataType.asInstanceOf[StructType]
     assert(selectedInner.fieldNames === Array("deep-first-physical", "deep-second-physical"))
     assert(selection.numIndexedCols === -1)
+
+    val parentAndChildMetadata = Metadata(
+      schemaString = tableSchema.json,
+      configuration = Map(
+        "delta.columnMapping.mode" -> "name",
+        "delta.dataSkippingStatsColumns" -> "NeStEd,nested.first"))
+
+    val parentAndChildSelection =
+      GpuStatsColumnSelection.fromMetadata(parentAndChildMetadata, tableSchema)
+
+    assert(parentAndChildSelection.tableDataSchema.fieldNames === Array("nested-physical"))
+    val selectedChild = parentAndChildSelection.tableDataSchema("nested-physical")
+      .dataType.asInstanceOf[StructType]
+    assert(selectedChild.fieldNames === Array("first-physical"))
+    assert(parentAndChildSelection.numIndexedCols === -1)
   }
 
   test("stats column selection handles an empty explicit list and indexed-count fallback") {

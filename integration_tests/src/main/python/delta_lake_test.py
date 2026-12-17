@@ -2299,7 +2299,13 @@ def test_delta_deletion_vector_count_star_after_empty_batch(
     "version,is_db,expected_43,expected_42_or_43,expected_41_to_43,expected_40_to_43,"
     "expected_33_to_43", [
         ("3.3.0", False, False, False, False, False, True),
+        ("3.3.1", False, False, False, False, False, True),
+        ("3.3.2", False, False, False, False, False, True),
         ("3.3.3", False, False, False, False, False, True),
+        ("3.3.3-SNAPSHOT", False, False, False, False, False, False),
+        ("3.3.4", False, False, False, False, False, False),
+        ("3.3.", False, False, False, False, False, False),
+        ("3.3.x", False, False, False, False, False, False),
         ("4.0.1", False, False, False, False, True, True),
         ("4.1.0", False, False, False, True, True, True),
         ("4.2.0", False, False, True, True, True, True),

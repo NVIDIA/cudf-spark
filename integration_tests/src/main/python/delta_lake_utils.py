@@ -92,6 +92,7 @@ def set_delta_num_records(spark, target_path, num_records, log_version=0):
     jvm.org.apache.spark.sql.delta.DeltaLog.clearCache()
 
 
+_SUPPORTED_OSS_DELTA_33_VERSIONS = ("3.3.0", "3.3.1", "3.3.2", "3.3.3")
 _SUPPORTED_OSS_DELTA_43_VERSIONS = ("4.3.0", "4.3.1")
 _DELTA_432_PATCH_RE = re.compile(r"\A4\.3\.2\.[0-9]+\Z")
 
@@ -167,8 +168,8 @@ def is_oss_delta_lake_41_to_43():
 def is_oss_delta_lake_33_to_43():
     version = _loaded_delta_lake_version()
     return (not is_databricks_runtime()
-            and isinstance(version, str)
-            and (version.startswith("3.3.") or is_oss_delta_lake_40_to_43()))
+            and (version in _SUPPORTED_OSS_DELTA_33_VERSIONS
+                 or is_oss_delta_lake_40_to_43()))
 
 
 delta_reorg_xfail = pytest.mark.xfail(

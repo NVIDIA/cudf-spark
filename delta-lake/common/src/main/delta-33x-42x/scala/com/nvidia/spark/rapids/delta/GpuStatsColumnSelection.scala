@@ -48,22 +48,26 @@ object GpuStatsColumnSelection {
   private def selectPhysicalSchema(
       schema: StructType,
       paths: Seq[Seq[String]]): StructType = {
+    // Match logical names before mapping selected fields to physical names. This follows
+    // https://github.com/delta-io/delta/pull/8317. Supported Delta releases predate that fix,
+    // so this deliberately avoids their physical-name collision bug.
     val pathsByField = paths.filter(_.nonEmpty).groupBy(_.head.toLowerCase(Locale.ROOT))
     StructType(schema.flatMap { field =>
       pathsByField.get(field.name.toLowerCase(Locale.ROOT)).flatMap { matchingPaths =>
         val remainingPaths = matchingPaths.map(_.tail)
         val selectedType = field.dataType match {
-          case nested: StructType if remainingPaths.forall(_.nonEmpty) =>
+          case dataType if remainingPaths.forall(_.isEmpty) =>
+            Some(dataType match {
+              case nested: StructType => mapPhysicalNames(nested)
+              case other => other
+            })
+          case nested: StructType =>
             val selectedNested = selectPhysicalSchema(nested, remainingPaths)
             if (selectedNested.nonEmpty) {
               Some(selectedNested)
             } else {
               None
             }
-          case nested: StructType =>
-            Some(mapPhysicalNames(nested))
-          case dataType if remainingPaths.exists(_.isEmpty) =>
-            Some(dataType)
           case _ =>
             None
         }
