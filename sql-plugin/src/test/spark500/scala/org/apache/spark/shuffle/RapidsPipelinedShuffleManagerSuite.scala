@@ -25,18 +25,20 @@ import org.mockito.Mockito.{verify, when}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
-import org.apache.spark.{HashPartitioner, PipelinedShuffleDependency, ShuffleDependency,
-  SparkConf, SparkContext, TaskContext}
+import org.apache.spark.{Dependency, HashPartitioner, Partition, PipelinedShuffleDependency,
+  ShuffleDependency, SparkConf, SparkContext, TaskContext}
+import org.apache.spark.rdd.ShuffledRDD
 import org.apache.spark.shuffle.streaming.StreamingShuffleHandle
 
 class RapidsPipelinedShuffleManagerSuite extends AnyFunSuite with FQSuiteName {
-  test("Spark routes by dependency and runs a blocking shuffle after pipelined cleanup") {
+  test("Spark routes by dependency and runs a blocking shuffle after a pipelined round trip") {
     val conf = new SparkConf(false)
-      .setMaster("local[2]")
+      .setMaster("local[4]") // Two writers and two readers must run concurrently.
       .setAppName("dual-shuffle-managers")
       .set("spark.ui.enabled", "false")
       .set("spark.driver.host", "127.0.0.1")
       .set("spark.driver.bindAddress", "127.0.0.1")
+      .set("spark.shuffle.streaming.writerConnectionTimeout", "15s")
       .set("spark.shuffle.manager", ShimLoader.getRapidsShuffleManagerClass)
       .set("spark.shuffle.manager.incremental", ShimLoader.getRapidsPipelinedShuffleManagerClass)
     val sc = new SparkContext(conf)
@@ -65,7 +67,20 @@ class RapidsPipelinedShuffleManagerSuite extends AnyFunSuite with FQSuiteName {
         pipelined.registerShuffle(regular.shuffleId, regular)
       }
       assert(error.getMessage.contains("requires a PipelinedShuffleDependency"))
-      env.unregisterShuffleFromAllManagers(stream.shuffleId)
+
+      val shuffled = new ShuffledRDD[Int, Int, Int](input, stream.partitioner) {
+        override def getDependencies: Seq[Dependency[_]] = List(stream)
+        // Pipelined outputs have no materialized map blocks to locate.
+        override def getPreferredLocations(split: Partition): Seq[String] = Nil
+      }
+      sc.setLocalProperty("spark.sql.execution.id", "1")
+      try {
+        val partitions = shuffled.glom().collect().map(_.sorted.toList).toList
+        assert(partitions == List(List(2 -> 4), List(1 -> 2, 1 -> 3)))
+      } finally {
+        sc.setLocalProperty("spark.sql.execution.id", null)
+        env.unregisterShuffleFromAllManagers(stream.shuffleId)
+      }
       assert(sums.collect().toMap == Map(1 -> 5, 2 -> 4))
     } finally {
       sc.stop()
