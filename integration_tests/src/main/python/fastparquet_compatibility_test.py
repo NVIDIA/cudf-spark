@@ -19,12 +19,13 @@ import pandas as pd
 import pytest
 from pyspark.sql import DataFrame, SparkSession
 
-from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_same_data_or_error
+from asserts import assert_gpu_and_cpu_are_equal_collect
 from data_gen import *
 from fastparquet_utils import get_fastparquet_result_canonicalizer
 from parquet_test_utils import copy_from_local
 from spark_session import (
     is_before_spark_340,
+    is_spark_35x,
     spark_version_tuple,
     with_cpu_session,
     with_gpu_session,
@@ -104,6 +105,8 @@ rebase_write_corrected_conf = {
     'spark.sql.parquet.datetimeRebaseModeInWrite': 'CORRECTED',
     'spark.sql.parquet.int96RebaseModeInWrite': 'CORRECTED'
 }
+
+legacy_fastparquet_valid_row_count = 2047
 
 pandas_min_date = date(year=1677, month=9, day=22)   # Pandas.Timestamp.min, rounded up.
 pandas_max_date = date(year=2262, month=4, day=11)   # Pandas.Timestamp.max, rounded down.
@@ -376,7 +379,7 @@ def test_reading_file_written_with_fastparquet(column_gen, spark_tmp_path):
         # fastparquet 2024.5.0 emits an extra definition-level group when a nullable
         # row count is divisible by eight. Keep legacy-writer compatibility coverage
         # on a valid page; the malformed 2,048-row page is covered separately below.
-        dataframe = gen_df(spark, data_gen, 2047)
+        dataframe = gen_df(spark, data_gen, legacy_fastparquet_valid_row_count)
         os.makedirs(name=local_base_path, exist_ok=True)
         pandas_df = dataframe.toPandas()
         if isinstance(column_gen, StringGen):
@@ -409,34 +412,52 @@ def test_reading_file_written_with_fastparquet(column_gen, spark_tmp_path):
         rebase_write_corrected_conf)
 
 
-@pytest.mark.skipif(
-    spark_version_tuple() != (3, 5, 10),
-    reason="Spark 3.5.10 introduced strict bit-packed group validation")
-@pytest.mark.xfail(
-    strict=True,
-    reason="https://github.com/NVIDIA/cudf-spark/issues/17333")
-@pytest.mark.parametrize("ignore_corrupt_files", [False, True], ids=["raised", "ignored"])
-def test_reading_malformed_file_written_with_legacy_fastparquet(
-        std_input_path, ignore_corrupt_files):
-    """Track CPU/GPU parity for a malformed file from fastparquet 2024.5.0.
-
-    The writer added a 257th bit-packed definition-level group for 2,048 nullable
-    rows. Spark 3.5.10 rejects the file, while the GPU reader currently accepts it.
-    The strict xfail must be removed when both readers reject or ignore the file.
-    """
+def malformed_legacy_fastparquet_read(std_input_path, ignore_corrupt_files):
     data_path = (
         std_input_path +
         "/fastparquet-2024.5.0-nullable-double-2048.parquet"
     )
     conf = copy_and_update(
         rebase_write_corrected_conf,
-        {"spark.sql.files.ignoreCorruptFiles": str(ignore_corrupt_files).lower()},
+        {
+            "spark.sql.files.ignoreCorruptFiles": str(ignore_corrupt_files).lower(),
+            "spark.sql.parquet.enableVectorizedReader": "true",
+        },
     )
-    assert_gpu_and_cpu_same_data_or_error(
-        lambda spark: spark.read.parquet(data_path).collect(),
-        conf=conf,
-        error_message="ParquetDecodingException",
-    )
+    return lambda spark: spark.read.parquet(data_path).collect(), conf
+
+
+@pytest.mark.skipif(
+    not (is_spark_35x() and spark_version_tuple() >= (3, 5, 10)),
+    reason="Spark 3.5.10 introduced strict bit-packed group validation")
+@pytest.mark.parametrize("ignore_corrupt_files", [False, True], ids=["raised", "ignored"])
+def test_cpu_reading_malformed_file_written_with_legacy_fastparquet(
+        std_input_path, ignore_corrupt_files):
+    """Verify that the CPU vectorized reader rejects or ignores the malformed page."""
+    read, conf = malformed_legacy_fastparquet_read(std_input_path, ignore_corrupt_files)
+    if ignore_corrupt_files:
+        assert with_cpu_session(read, conf=conf) == []
+    else:
+        with pytest.raises(Exception, match="ParquetDecodingException"):
+            with_cpu_session(read, conf=conf)
+
+
+@pytest.mark.skipif(
+    not (is_spark_35x() and spark_version_tuple() >= (3, 5, 10)),
+    reason="Spark 3.5.10 introduced strict bit-packed group validation")
+@pytest.mark.xfail(
+    strict=True,
+    reason="https://github.com/NVIDIA/cudf-spark/issues/17333")
+@pytest.mark.parametrize("ignore_corrupt_files", [False, True], ids=["raised", "ignored"])
+def test_gpu_reading_malformed_file_matches_cpu(
+        std_input_path, ignore_corrupt_files):
+    """Track the known GPU mismatch after independently verifying CPU behavior."""
+    read, conf = malformed_legacy_fastparquet_read(std_input_path, ignore_corrupt_files)
+    if ignore_corrupt_files:
+        assert with_gpu_session(read, conf=conf) == []
+    else:
+        with pytest.raises(Exception, match="ParquetDecodingException"):
+            with_gpu_session(read, conf=conf)
 
 
 @pytest.mark.skipif(condition=fastparquet_unavailable(),
@@ -517,7 +538,7 @@ def test_reading_file_rewritten_with_fastparquet(column_gen, time_format, spark_
         """
         import fastparquet
         hdfs_tmp_data_path = hdfs_data_path + "_tmp"
-        spark_df = gen_df(spark, data_gen, 2048)
+        spark_df = gen_df(spark, data_gen, legacy_fastparquet_valid_row_count)
         # 1. Write to HDFS with Spark.
         spark_df.repartition(1).write.mode("overwrite").parquet(hdfs_tmp_data_path)
         # Make local base directory.
