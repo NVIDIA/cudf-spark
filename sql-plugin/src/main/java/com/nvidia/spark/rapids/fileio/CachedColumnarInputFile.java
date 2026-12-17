@@ -125,6 +125,7 @@ public final class CachedColumnarInputFile<F> implements ColumnarInputFile<F> {
       footerReadTime.add(System.nanoTime() - startNs);
       return buffer;
     }
+    footerMisses.add(1L);
     Option<FileCacheStartedToken> tokenOpt = cache.startFooterCache(raw);
     FileCacheStartedToken token = tokenOpt.isDefined() ? tokenOpt.get() : null;
     boolean needCancel = token != null;
@@ -133,11 +134,12 @@ public final class CachedColumnarInputFile<F> implements ColumnarInputFile<F> {
     try {
       loaded = delegate.readFooterBuffer();
       long len = loaded.getLength();
-      footerMisses.add(1L);
       footerMissesSize.add(len);
       if (token != null) {
-        token.complete(loaded.slice(0L, len));
+        HostMemoryBuffer slice = loaded.slice(0L, len);
+        // Once complete() is invoked, StartToken owns its terminal state and cancels on failure.
         needCancel = false;
+        token.complete(slice);
       }
       returnLoaded = true;
       return loaded;
@@ -179,6 +181,8 @@ public final class CachedColumnarInputFile<F> implements ColumnarInputFile<F> {
             dataRangeReadTime.add(System.nanoTime() - startNs);
           }
         } else {
+          dataRangeMisses.add(1L);
+          dataRangeMissesSize.add(len);
           missedRanges.add(range);
         }
       }
@@ -189,18 +193,17 @@ public final class CachedColumnarInputFile<F> implements ColumnarInputFile<F> {
       // original missed range individually under its own (offset, length) key.
       delegate.readChunks(output, missedRanges);
       for (CopyRange range : missedRanges) {
-        dataRangeMisses.add(1L);
-        dataRangeMissesSize.add(range.getLength());
         Option<FileCacheStartedToken> tokenOpt =
             cache.startDataRangeCache(raw, range.getInputOffset(), range.getLength());
         if (tokenOpt.isDefined()) {
           FileCacheStartedToken token = tokenOpt.get();
-          boolean completed = false;
+          boolean needCancel = true;
           try {
-            token.complete(output.slice(range.getOutputOffset(), range.getLength()));
-            completed = true;
+            HostMemoryBuffer slice = output.slice(range.getOutputOffset(), range.getLength());
+            needCancel = false;
+            token.complete(slice);
           } finally {
-            if (!completed) {
+            if (needCancel) {
               token.cancel();
             }
           }

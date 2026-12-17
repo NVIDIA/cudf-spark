@@ -993,11 +993,7 @@ trait OrcCommonFunctions extends OrcCodecWritingHelper { self: FilePartitionRead
       dataReader: GpuOrcDataReader,
       out: HostMemoryOutputStream,
       inputDataRanges: Seq[(Long, DiskRangeList)]): Unit = {
-
-    val start = System.nanoTime()
     dataReader.copyFileDataToHostStream(out, inputDataRanges)
-    val end = System.nanoTime()
-    metrics.get(READ_FS_TIME).foreach(_.add(end - start))
   }
 
   /** Get the ORC schema corresponding to the file being constructed for the GPU */

@@ -652,6 +652,12 @@ protected case class GpuParquetFileFilterHandler(
     convertToParquetNative(schema).asInstanceOf[ParquetFooter.StructElement]
   }
 
+  private def sliceThriftFooter(buf: HostMemoryBuffer): HostMemoryBuffer = {
+    // Drop the leading magic and the trailing footer length and magic from the framed buffer.
+    val thriftFooterLength = buf.getLength - MAGIC.length - FOOTER_LENGTH_SIZE - MAGIC.length
+    buf.slice(MAGIC.length, thriftFooterLength)
+  }
+
   /**
    * Read the Thrift footer of a Parquet file: the footer bytes alone, without the leading magic
    * or the trailing footer length and magic from the framed buffer. This is what the
@@ -664,12 +670,7 @@ protected case class GpuParquetFileFilterHandler(
     val inputFile = GpuParquetScan.openInputFile(fileIO, filePath, fileSize)
     val columnarFile = CachedColumnarInputFile.wrap(
       new ParquetColumnarInputFile(inputFile, filePath, metrics), metrics)
-    withResource(columnarFile.readFooterBuffer()) { buf =>
-      // Drop the leading magic, and the trailing footer length and magic, to leave the thrift
-      // metadata the hybrid scan reader expects.
-      val thriftFooterLength = buf.getLength - MAGIC.length - FOOTER_LENGTH_SIZE - MAGIC.length
-      buf.slice(MAGIC.length, thriftFooterLength)
-    }
+    withResource(columnarFile.readFooterBuffer())(sliceThriftFooter)
   }
 
   private def readAndFilterFooter(
@@ -677,10 +678,7 @@ protected case class GpuParquetFileFilterHandler(
       file: PartitionedFile,
       readDataSchema: StructType): ParquetFooter = {
     val footerSchema = convertToFooterSchema(readDataSchema)
-    val footerBuffer = withResource(columnarFile.readFooterBuffer()) { hmb =>
-      // buffer includes header and trailing length and magic, stripped here
-      hmb.slice(MAGIC.length, hmb.getLength - Integer.BYTES - MAGIC.length)
-    }
+    val footerBuffer = withResource(columnarFile.readFooterBuffer())(sliceThriftFooter)
     withResource(footerBuffer) { footerBuffer =>
       NvtxRegistry.PARQUET_PARSE_FILTER_FOOTER {
         // In the future, if we know we're going to read the entire file,
@@ -714,11 +712,9 @@ protected case class GpuParquetFileFilterHandler(
         }
       }
       val inputFile = GpuParquetScan.openInputFile(fileIO, filePath, file.fileSize)
-      val readOptions = org.apache.parquet.ParquetReadOptions.builder()
-        .withMetadataFilter(ParquetMetadataConverter.range(file.start, file.start + file.length))
-        .build()
+      val metadataFilter = ParquetMetadataConverter.range(file.start, file.start + file.length)
       val columnarFile: ColumnarInputFile[ParquetMetadata] = CachedColumnarInputFile.wrap(
-        new ParquetColumnarInputFile(inputFile, filePath, readOptions, metrics), metrics)
+        new ParquetColumnarInputFile(inputFile, filePath, metadataFilter, metrics), metrics)
       val footer: ParquetMetadata = try {
         footerReader match {
           case reader
@@ -1840,15 +1836,26 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
     blocks.foreach { block =>
       block.getColumns.asScala.foreach { column =>
         val columnSize = column.getTotalSize
+        if (columnSize < 0) {
+          throw new IllegalArgumentException(
+            s"Invalid negative Parquet column chunk size $columnSize in $filePath")
+        }
         if (columnSize > 0) {
-          ranges += new CopyRange(column.getStartingPos, columnSize, totalBytesToCopy + startPos)
-          totalBytesToCopy += columnSize
+          val outputOffset = Math.addExact(startPos, totalBytesToCopy)
+          totalBytesToCopy = Math.addExact(totalBytesToCopy, columnSize)
+          ranges += new CopyRange(column.getStartingPos, columnSize, outputOffset)
         }
       }
     }
+    val endPos = Math.addExact(startPos, totalBytesToCopy)
+    if (endPos > out.buffer.getLength) {
+      throw new QueryExecutionException(
+        s"Calculated buffer size ${out.buffer.getLength} is too small for $filePath, " +
+          s"required at least $endPos bytes")
+    }
     columnarFile.readChunks(out.buffer, ranges.asJava)
     // fixup output pos after blocks were copied possibly out of order
-    out.seek(startPos + totalBytesToCopy)
+    out.seek(endPos)
     computeBlockMetaData(blocks, realStartOffset)
   }
 
@@ -3901,6 +3908,11 @@ object ParquetPartitionReader {
       block: BlockMetaData,
       compressCfg: CpuCompressionConfig): Long = {
     block.getColumns.asScala.map { c =>
+      if (c.getTotalSize < 0 || c.getTotalUncompressedSize < 0) {
+        throw new IllegalArgumentException(
+          s"Invalid negative Parquet column chunk size: compressed=${c.getTotalSize}, " +
+            s"uncompressed=${c.getTotalUncompressedSize}")
+      }
       if (c.getCodec == CompressionCodecName.LZ4 && compressCfg.decompressLz4Cpu) {
         // Legacy LZ4 pages can be much smaller than the default Parquet page size, so a
         // page-count estimate based on uncompressed bytes can underallocate. Rewriting can

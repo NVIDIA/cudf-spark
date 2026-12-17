@@ -68,7 +68,7 @@ class CachedColumnarInputFileSuite extends AnyFunSuite {
     }
   }
 
-  private class InMemoryFileCache extends FileCache {
+  private class InMemoryFileCache(failOnComplete: Boolean = false) extends FileCache {
     private val footers = mutable.HashMap.empty[String, Array[Byte]]
     private val ranges = mutable.HashMap.empty[(String, Long, Long), Array[Byte]]
     var cancelledTokens = 0
@@ -91,6 +91,9 @@ class CachedColumnarInputFileSuite extends AnyFunSuite {
       Some(new FileCacheStartedToken {
         override def complete(buff: HostMemoryBuffer): Unit = {
           withResource(buff) { b =>
+            if (failOnComplete) {
+              throw new IllegalStateException("complete boom")
+            }
             val bytes = new Array[Byte](Math.toIntExact(b.getLength))
             b.getBytes(bytes, 0, 0L, bytes.length)
             footers.put(file.path(), bytes)
@@ -118,6 +121,9 @@ class CachedColumnarInputFileSuite extends AnyFunSuite {
       Some(new FileCacheStartedToken {
         override def complete(buff: HostMemoryBuffer): Unit = {
           withResource(buff) { b =>
+            if (failOnComplete) {
+              throw new IllegalStateException("complete boom")
+            }
             val bytes = new Array[Byte](Math.toIntExact(b.getLength))
             b.getBytes(bytes, 0, 0L, bytes.length)
             ranges.put((file.path(), offset, length), bytes)
@@ -130,7 +136,10 @@ class CachedColumnarInputFileSuite extends AnyFunSuite {
     override def close(): Unit = {}
   }
 
-  private class RecordingInputFile(filePath: String, bytes: Array[Byte]) extends RapidsInputFile {
+  private class RecordingInputFile(
+      filePath: String,
+      bytes: Array[Byte],
+      failVectored: Boolean = false) extends RapidsInputFile {
     val vectoredCalls = new ArrayBuffer[Seq[(Long, Long, Long)]]()
 
     override def path(): String = filePath
@@ -146,6 +155,9 @@ class CachedColumnarInputFileSuite extends AnyFunSuite {
     override def readVectored(output: HostMemoryBuffer, ranges: JList[CopyRange]): Unit = {
       val call = ranges.asScala.map(r => (r.getInputOffset, r.getLength, r.getOutputOffset)).toSeq
       vectoredCalls += call
+      if (failVectored) {
+        throw new IOException("vectored boom")
+      }
       ranges.asScala.foreach { r =>
         output.setBytes(r.getOutputOffset, bytes, Math.toIntExact(r.getInputOffset),
           Math.toIntExact(r.getLength))
@@ -234,6 +246,7 @@ class CachedColumnarInputFileSuite extends AnyFunSuite {
 
     intercept[IOException](file.readFooter())
     assert(cache.cancelledTokens == 1)
+    assert(metrics(GpuMetric.FILECACHE_FOOTER_MISSES).value == 1L)
     assert(metrics(GpuMetric.FILECACHE_FOOTER_HITS).value == 0L)
   }
 
@@ -362,5 +375,42 @@ class CachedColumnarInputFileSuite extends AnyFunSuite {
     }
     assert(cache.openChannels == 0)
     assert(raw.vectoredCalls.isEmpty)
+  }
+
+  test("readChunks records miss metrics even when delegate throws") {
+    val cache = new InMemoryFileCache
+    val metrics = newMetrics()
+    val raw = new RecordingInputFile(
+      "memory:///fail-chunks.parquet", Array.fill[Byte](64)(1), failVectored = true)
+    val file: ColumnarInputFile[String] = CachedColumnarInputFile.wrap(
+      new StringFooterColumnarFile(raw, Array.emptyByteArray, metrics), cache, metrics)
+
+    val ranges = Seq(new CopyRange(4L, 12L, 0L), new CopyRange(20L, 8L, 12L)).asJava
+    withResource(HostMemoryBuffer.allocate(20, false)) { out =>
+      intercept[IOException](file.readChunks(out, ranges))
+    }
+    assert(metrics(GpuMetric.FILECACHE_DATA_RANGE_MISSES).value == 2L)
+    assert(metrics(GpuMetric.FILECACHE_DATA_RANGE_MISSES_SIZE).value == 20L)
+  }
+
+  test("token.complete failure propagates without calling token.cancel") {
+    val cache = new InMemoryFileCache(failOnComplete = true)
+    val metrics = newMetrics()
+    val raw = new RecordingInputFile("memory:///complete-fail.parquet", Array.fill[Byte](64)(3))
+    val file: ColumnarInputFile[String] = CachedColumnarInputFile.wrap(
+      new StringFooterColumnarFile(raw, "PAR1abcPAR1".getBytes(StandardCharsets.UTF_8), metrics),
+      cache, metrics)
+
+    val footerErr = intercept[IllegalStateException](file.readFooter())
+    assert(footerErr.getMessage == "complete boom")
+    assert(cache.cancelledTokens == 0)
+
+    withResource(HostMemoryBuffer.allocate(16, false)) { out =>
+      val rangeErr = intercept[IllegalStateException] {
+        file.readChunks(out, Seq(new CopyRange(4L, 16L, 0L)).asJava)
+      }
+      assert(rangeErr.getMessage == "complete boom")
+    }
+    assert(cache.cancelledTokens == 0)
   }
 }

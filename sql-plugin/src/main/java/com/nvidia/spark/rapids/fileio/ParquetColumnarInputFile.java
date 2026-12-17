@@ -34,7 +34,8 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
 import com.nvidia.spark.rapids.parquet.GpuParquetScan$;
 import com.nvidia.spark.rapids.parquet.HMBInputFile;
 import org.apache.hadoop.fs.Path;
-import org.apache.parquet.ParquetReadOptions;
+import org.apache.parquet.format.converter.ParquetMetadataConverter;
+import org.apache.parquet.format.converter.ParquetMetadataConverter.MetadataFilter;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetFileWriter;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
@@ -45,26 +46,25 @@ public class ParquetColumnarInputFile extends BaseColumnarInputFile<ParquetMetad
 
   public static final int FOOTER_LENGTH_SIZE = Integer.BYTES;
   private static final byte[] PARQUET_MAGIC_ENCRYPTED = "PARE".getBytes(StandardCharsets.US_ASCII);
-  private static final ParquetReadOptions DEFAULT_OPTIONS = ParquetReadOptions.builder().build();
 
   private final Path filePath;
-  private final ParquetReadOptions options;
+  private final MetadataFilter metadataFilter;
 
   public ParquetColumnarInputFile(
       RapidsInputFile inputFile,
       Path filePath,
       Map<String, GpuMetric> metrics) {
-    this(inputFile, filePath, DEFAULT_OPTIONS, metrics);
+    this(inputFile, filePath, ParquetMetadataConverter.NO_FILTER, metrics);
   }
 
   public ParquetColumnarInputFile(
       RapidsInputFile inputFile,
       Path filePath,
-      ParquetReadOptions options,
+      MetadataFilter metadataFilter,
       Map<String, GpuMetric> metrics) {
     super(inputFile, metrics);
     this.filePath = Objects.requireNonNull(filePath, "filePath can't be null");
-    this.options = Objects.requireNonNull(options, "options can't be null");
+    this.metadataFilter = Objects.requireNonNull(metadataFilter, "metadataFilter can't be null");
   }
 
   @Override
@@ -73,11 +73,11 @@ public class ParquetColumnarInputFile extends BaseColumnarInputFile<ParquetMetad
   }
 
   @Override
+  @SuppressWarnings("deprecation")
   public ParquetMetadata parseFooter(HostMemoryBuffer footerBuffer) throws IOException {
     NvtxRegistry$.MODULE$.PARQUET_READ_FOOTER().push();
-    try (ParquetFileReader reader =
-        ParquetFileReader.open(new HMBInputFile(footerBuffer), options)) {
-      return reader.getFooter();
+    try {
+      return ParquetFileReader.readFooter(new HMBInputFile(footerBuffer), metadataFilter);
     } finally {
       NvtxRegistry$.MODULE$.PARQUET_READ_FOOTER().pop();
     }
