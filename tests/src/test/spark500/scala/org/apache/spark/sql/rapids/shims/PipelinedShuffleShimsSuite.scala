@@ -25,7 +25,7 @@ import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuDeviceManager, GpuMetric, GpuOverrides, GpuSemaphore, NoopMetric, RapidsConf, RapidsMeta, ScalableTaskCompletion}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
-import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
+import org.scalatest.concurrent.{Eventually, Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Seconds, Span}
 
@@ -47,7 +47,7 @@ import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits {
+class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventually {
   private implicit val signaler: Signaler = ThreadSignaler
   private val channel = classOf[PipelinedChannelShuffleManager].getName
   private val streaming = classOf[StreamingShuffleManager].getName
@@ -216,8 +216,8 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits {
         })
         val thread = new Thread(async)
         thread.start()
-        failAfter(Span(10, Seconds)) {
-          while (thread.getState != Thread.State.WAITING) Thread.sleep(1)
+        eventually(timeout(Span(10, Seconds))) {
+          assert(thread.getState == Thread.State.WAITING)
         }
         assert(GpuSemaphore.getLastSemAcqAndRelTime(tc) == held)
         gate.countDown()
