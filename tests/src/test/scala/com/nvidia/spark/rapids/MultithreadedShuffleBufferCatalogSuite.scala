@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids
 import java.io.{ByteArrayOutputStream, File, InputStream}
 import java.nio.ByteBuffer
 import java.nio.channels.{AsynchronousCloseException, Channels, ClosedByInterruptException, ClosedChannelException, FileChannel}
+import java.nio.file.Path
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
@@ -43,10 +44,20 @@ class MultithreadedShuffleBufferCatalogSuite
     extends AnyFunSuite with MockitoSugar with BeforeAndAfterEach {
   import MultithreadedShuffleBufferCatalogSuite.publish
 
+  // Each FileChannel.open in readAt looks up the path, including private retries.
+  private class ReadTrackingFile(file: File) extends File(file.getPath) {
+    var pathLookups = 0
+
+    override def toPath(): Path = {
+      pathLookups += 1
+      super.toPath()
+    }
+  }
+
   private case class FileOnlyPartitionFixture(
       catalog: MultithreadedShuffleBufferCatalog,
       handle: SpillablePartialFileHandle,
-      backingFile: File,
+      backingFile: ReadTrackingFile,
       blockId: ShuffleBlockId,
       batchId: ShuffleBlockBatchId)
 
@@ -288,8 +299,9 @@ class MultithreadedShuffleBufferCatalogSuite
       val region = buffer.convertToNetty().asInstanceOf[FileRegion]
       try {
         Arm.withResource(buffer.createInputStream()) { input =>
-          assert(input.read() == 7)
+          assert(input.read() == 0)
           fixture.catalog.unregisterShuffle(fixture.blockId.shuffleId)
+          assert(fixture.backingFile.pathLookups == 1)
           // Interrupt a read on the shared channel, as cancelling a shuffle reader can do.
           assertThrows[ClosedByInterruptException] {
             Thread.currentThread().interrupt()
@@ -299,13 +311,22 @@ class MultithreadedShuffleBufferCatalogSuite
               assert(Thread.interrupted())
             }
           }
+          // A private retry would throw the same exception but open another channel.
+          assert(fixture.backingFile.pathLookups == 1)
         }
 
         val out = new ByteArrayOutputStream()
         Arm.withResource(Channels.newChannel(out)) { target =>
           assert(region.transferTo(target, 0L) == buffer.size())
         }
-        assert(out.toByteArray.sameElements(Array.fill[Byte](100)(7)))
+        assert(out.toByteArray.sameElements(partitionBytes))
+
+        // The transfer must replace the closed shared channel and the next read must reuse it.
+        assert(fixture.backingFile.pathLookups == 2)
+        val next = new Array[Byte](1)
+        assert(fixture.handle.readAt(1L, next, 0, 1) == 1)
+        assert(next(0) == 1)
+        assert(fixture.backingFile.pathLookups == 2)
       } finally {
         region.release()
       }
@@ -334,7 +355,7 @@ class MultithreadedShuffleBufferCatalogSuite
 
       val bytes = new Array[Byte](5)
       assert(fixture.handle.readAt(97L, bytes, 1, 3) == 3)
-      assert(bytes.sameElements(Array[Byte](0, 7, 7, 7, 0)))
+      assert(bytes.sameElements(Array[Byte](0, 97, 98, 99, 0)))
       verify(shared).read(any[ByteBuffer](), anyLong())
       assert(fileChannelField.get(fixture.handle) == Some(shared))
     }
@@ -863,21 +884,24 @@ class MultithreadedShuffleBufferCatalogSuite
     firstFailure
   }
 
+  private def partitionBytes: Array[Byte] = Array.tabulate[Byte](100)(_.toByte)
+
   private def withFileOnlyPartition[T](
       filePrefix: String)(body: FileOnlyPartitionFixture => T): T = {
-    val backingFile = File.createTempFile(filePrefix, ".data")
+    val backingFile = new ReadTrackingFile(File.createTempFile(filePrefix, ".data"))
     try {
       val shuffleId = 1
       val catalog = new MultithreadedShuffleBufferCatalog()
       val handle = SpillablePartialFileHandle.createFileOnly(backingFile)
       try {
-        handle.write(Array.fill[Byte](100)(7.toByte), 0, 100)
+        val data = partitionBytes
+        handle.write(data, 0, data.length)
         handle.finishWrite()
 
         val blockId = ShuffleBlockId(shuffleId, 0L, 0)
         val batchId = ShuffleBlockBatchId(shuffleId, 0L, 0, 1)
         catalog.registerShuffle(shuffleId)
-        publish(catalog, shuffleId, 0L, (0, handle, 0L, 100L))
+        publish(catalog, shuffleId, 0L, (0, handle, 0L, data.length.toLong))
 
         body(FileOnlyPartitionFixture(catalog, handle, backingFile, blockId, batchId))
       } finally {
