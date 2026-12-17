@@ -76,8 +76,8 @@ separate Avro invocation selects `avro_test.py`, so it does not add the twelve A
 path-character cases; nightly jobs with Avro enabled can discover them.
 
 For ordinary remote reads, auto mode requires an explicit startup
-`spark.rapids.perfio.s3.enabled=true/false` or
-`spark.rapids.perfio.gcs.enabled=true/false`, or an explicit `--path_backend`.
+`spark.cudf.perfio.s3.enabled=true/false` or
+`spark.cudf.perfio.gcs.enabled=true/false`, or an explicit `--path_backend`.
 It does not predict an executor's opportunistic defaults from driver classes or runtime
 labels. Expected backends remain independent of the observed task counters.
 Use the existing connector/SDK classpath and credentials for each manual invocation:
@@ -628,13 +628,13 @@ To enable cudf_udf tests, need following pre requirements:
 
 To run cudf_udf tests, need following configuration changes:
    * Add configurations `--py-files` and `spark.executorEnv.PYTHONPATH` to specify the plugin jar for python modules 'rapids/daemon' 'rapids/worker'.
-   * Decrease `spark.rapids.memory.gpu.allocFraction` to reserve enough GPU memory for Python processes in case of out-of-memory.
-   * Add `spark.rapids.python.concurrentPythonWorkers` and `spark.rapids.python.memory.gpu.allocFraction` to reserve enough GPU memory for Python processes in case of out-of-memory.
+   * Decrease `spark.cudf.memory.gpu.allocFraction` to reserve enough GPU memory for Python processes in case of out-of-memory.
+   * Add `spark.cudf.python.concurrentPythonWorkers` and `spark.cudf.python.memory.gpu.allocFraction` to reserve enough GPU memory for Python processes in case of out-of-memory.
 
 As an example, here is the `spark-submit` command with the cudf_udf parameter on CUDA 12:
 
 ```
-$SPARK_HOME/bin/spark-submit --jars "cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar,cudf-spark-tests_2.12-27.02.0-SNAPSHOT.jar" --conf spark.rapids.memory.gpu.allocFraction=0.3 --conf spark.rapids.python.memory.gpu.allocFraction=0.3 --conf spark.rapids.python.concurrentPythonWorkers=2 --py-files "cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar" --conf spark.executorEnv.PYTHONPATH="cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar" ./runtests.py --cudf_udf
+$SPARK_HOME/bin/spark-submit --jars "cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar,cudf-spark-tests_2.12-27.02.0-SNAPSHOT.jar" --conf spark.cudf.memory.gpu.allocFraction=0.3 --conf spark.cudf.python.memory.gpu.allocFraction=0.3 --conf spark.cudf.python.concurrentPythonWorkers=2 --py-files "cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar" --conf spark.executorEnv.PYTHONPATH="cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar" ./runtests.py --cudf_udf
 ```
 
 ### Enabling fuzz tests
@@ -772,7 +772,7 @@ skipped unless both `--delta_lake` and `--unity_catalog` are passed and `DELTA_U
 reachable server.
 
 The suites only apply to a narrow, pinned combination: Scala 2.13, Delta Lake 4.2.0 or supported
-4.3 releases (4.3.0, 4.3.1, 4.3.2.2), Unity Catalog 0.6.0, and Spark 4.0.1 or
+4.3 releases (4.3.0, 4.3.1, 4.3.2.x), Unity Catalog 0.6.0, and Spark 4.0.1 or
 4.1.1. The 4.2 implementation validates the expected 0.6.0 `UCSingleCatalog` staging shape and
 falls back if that shape is not recognized. The 4.3 suite verifies that the CPU Delta catalog
 retains REST staging and commit control, including catalog identity, managed location,
@@ -798,7 +798,7 @@ bucket on local disk, and exports everything the tests need. To run the whole su
 ```
 
 The default is Delta 4.2.0. Pass `--delta-version 4.3.0` (or another supported 4.3 release:
-4.3.1 or 4.3.2.2) and select `delta_lake_catalog_rest_test.py` to run the REST safety suite.
+4.3.1 or 4.3.2.x) and select `delta_lake_catalog_rest_test.py` to run the REST safety suite.
 
 To keep one server alive across repeated test runs, start it without a command. It stays in the
 foreground and prints an env file to source from a second terminal:

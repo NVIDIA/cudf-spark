@@ -268,7 +268,8 @@ object XxHash64Utils {
       case ArrayType(c: StructType, _) => 1 + computeMaxStackSize(c)
       case ArrayType(c, _) => computeMaxStackSize(c)
       case st: StructType =>
-        1 + st.map(f => computeMaxStackSize(f.dataType)).max
+        // Start from 0 like `check_nested_depth`, so a struct with no fields counts 1.
+        1 + st.map(f => computeMaxStackSize(f.dataType)).foldLeft(0)(math.max)
       case mt: MapType =>
         2 + math.max(computeMaxStackSize(mt.keyType), computeMaxStackSize(mt.valueType))
       case _ => 1 // primitive types

@@ -33,7 +33,7 @@ from iceberg import (
 from marks import allow_non_gpu, allow_non_gpu_conditional, iceberg, ignore_order, iceberg_fast_test, incompat
 from spark_session import is_databricks_runtime, is_spark_35x, is_spark_400_or_later, \
     is_spark_40x, is_spark_41x, is_spark_411_or_later, spark_version, with_cpu_session, \
-    with_gpu_session
+    with_gpu_session, _get_plugin_conf
 
 iceberg_map_gens = [MapGen(f(nullable=False), f()) for f in [
     BooleanGen, ByteGen, ShortGen, IntegerGen, LongGen, FloatGen, DoubleGen, DateGen, TimestampGen ]] + \
@@ -1608,7 +1608,8 @@ def test_iceberg_read_with_filecache(format_version, spark_tmp_table_factory, re
     """Create a table on CPU, read it twice on GPU with file cache enabled,
     and verify both reads match the CPU result."""
     filecache_enabled = with_gpu_session(
-        lambda spark: spark.conf.get("spark.rapids.filecache.enabled", "false"), conf=iceberg_read_enabled_conf)
+        lambda spark: _get_plugin_conf(spark.conf, "spark.cudf.filecache.enabled", "false"),
+        conf=iceberg_read_enabled_conf)
     assert filecache_enabled == "true", \
         "spark.rapids.filecache.enabled must be set to true to run this test"
     table = get_full_table_name(spark_tmp_table_factory)
@@ -1674,8 +1675,8 @@ def test_iceberg_parquet_read_from_uri_invalid_s3_path(format_version, spark_tmp
 
     with_cpu_session(setup_iceberg_table)
     assert with_gpu_session(
-        lambda spark: spark.sparkContext.getConf().get(
-            'spark.rapids.perfio.s3.enabled', 'false') == 'true', conf=iceberg_read_enabled_conf), \
+        lambda spark: _get_plugin_conf(spark.sparkContext.getConf(),
+            'spark.cudf.perfio.s3.enabled', 'false') == 'true', conf=iceberg_read_enabled_conf), \
         "PerfIO S3 must be enabled at Spark startup for REST catalog tests"
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.sql(f"SELECT * FROM {table}"),
