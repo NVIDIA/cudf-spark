@@ -131,6 +131,7 @@ class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
       // 1. skipMerge is enabled
       // 2. External Shuffle Service is disabled (ESS cannot access in-memory catalog)
       // 3. Off-heap memory limits are enabled (prevents OOM from unbounded buffer growth)
+      // 4. IO encryption is disabled (a block must be a single encrypted stream)
       if (rapidsConf.isMultiThreadedShuffleManagerMode) {
         if (!rapidsConf.isMultithreadedShuffleSkipMergeEnabled) {
           logInfo(GpuShuffleEnv.MT_SHUFFLE_CATALOG_DISABLED_PREFIX +
@@ -144,6 +145,11 @@ class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
             "spark.cudf.memory.host.offHeapLimit.enabled is false. " +
             "Without off-heap memory limits, shuffle buffers could grow unbounded and cause OOM. " +
             "Set spark.cudf.memory.host.offHeapLimit.enabled=true to use skipMerge feature.")
+        } else if (GpuShuffleEnv.isIoEncryptionEnabled(SparkEnv.get.conf)) {
+          logWarning(GpuShuffleEnv.MT_SHUFFLE_CATALOG_DISABLED_PREFIX +
+            "spark.io.encryption.enabled is true. The catalog serves a block from several " +
+            "separately encrypted segments, which a reader cannot decrypt as one stream. " +
+            "Partial shuffle files are merged instead.")
         } else {
           multithreadedCatalog = new MultithreadedShuffleBufferCatalog()
           logInfo("MultithreadedShuffleBufferCatalog enabled (ESS disabled, off-heap limits on)")
@@ -209,6 +215,9 @@ object GpuShuffleEnv extends Logging {
   def isExternalShuffleEnabled: Boolean = {
     SparkEnv.get.blockManager.externalShuffleServiceEnabled
   }
+
+  /** Whether Spark encrypts shuffle and spill data on local disk (spark.io.encryption.enabled). */
+  def isIoEncryptionEnabled(conf: SparkConf): Boolean = conf.get(config.IO_ENCRYPTION_ENABLED)
 
   // Returns true if authentication is requested, which is not supported
   // by the RAPIDS Shuffle Manager

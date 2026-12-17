@@ -16,7 +16,7 @@
 
 package org.apache.spark.sql.rapids
 
-import java.io.{IOException, OutputStream}
+import java.io.{InputStream, IOException, OutputStream}
 import java.util.concurrent.{Callable, CompletableFuture, ConcurrentHashMap, ConcurrentLinkedQueue,
   ExecutionException, Executors, ExecutorService, Future, FutureTask, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
@@ -345,6 +345,51 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     quotaToRelease: AtomicLong)
 
   /**
+   * Opens a stream for one partition's data. With IO encryption, the shuffle reader decrypts
+   * each block as a single stream, so a partition's data must be one encrypted stream rather
+   * than a concatenation of separately encrypted pieces. Only call this for a partition with
+   * data: the encrypted stream writes its initialization vector as soon as it is opened.
+   */
+  private def openPartitionStream(writer: ShuffleMapOutputWriter, partitionId: Int):
+      OutputStream = {
+    closeOnExcept(writer.getPartitionWriter(partitionId).openStream()) { os =>
+      blockManager.serializerManager.wrapForEncryption(os)
+    }
+  }
+
+  /**
+   * Reads the next `length` bytes of a partial file. With IO encryption, wrap it with
+   * `SerializerManager.wrapForEncryption` to decrypt one partition's segment of that file.
+   */
+  private class PartialFileSegmentInputStream(
+      handle: SpillablePartialFileHandle,
+      length: Long,
+      describe: => String) extends InputStream {
+    private var remaining = length
+
+    override def read(): Int = {
+      val b = new Array[Byte](1)
+      if (read(b, 0, 1) == -1) -1 else b(0) & 0xFF
+    }
+
+    override def read(b: Array[Byte], off: Int, len: Int): Int = {
+      if (remaining == 0) {
+        -1
+      } else if (len == 0) {
+        0
+      } else {
+        val bytesRead = handle.read(b, off, math.min(len.toLong, remaining).toInt)
+        if (bytesRead <= 0) {
+          throw new IOException(s"EOF reading $describe, expected $length bytes, " +
+            s"got ${length - remaining}")
+        }
+        remaining -= bytesRead
+        bytesRead
+      }
+    }
+  }
+
+  /**
    * Cooperatively writes one GPU batch without occupying a merger thread while waiting for work.
    * At most one step is scheduled for this merger. A step drains all currently ready records and
    * yields when it reaches an empty queue or an unfinished compression future.
@@ -421,7 +466,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
               currentPartitionToWrite += 1
             case ReadyRecord(recordQueue) =>
               if (outputStream == null) {
-                outputStream = writer.getPartitionWriter(currentPartitionToWrite).openStream()
+                outputStream = openPartitionStream(writer, currentPartitionToWrite)
               }
               writeRecord(recordQueue)
             case FinishedPartition =>
@@ -837,8 +882,9 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                 // The buffer is closed by the merger thread after writing to disk.
                 val buffer = new OpenByteArrayOutputStream()
 
-                // Serialize + compress + encryption to memory buffer
-                val compressedOutputStream = blockManager.serializerManager.wrapStream(
+                // Serialize + compress to memory buffer. IO encryption is applied once per
+                // partition where records are written out (see openPartitionStream).
+                val compressedOutputStream = blockManager.serializerManager.wrapForCompression(
                   ShuffleBlockId(shuffleId, mapId, reducePartitionId), buffer)
 
                 val serializationStream = serializerInstance.serializeStream(
@@ -1130,39 +1176,40 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
    *   partition 1 data from partial file 0
    *   partition 1 data from partial file 1
    *   ...
+   *
+   * With IO encryption, each partial file's segment is a separate encrypted stream. They are
+   * decrypted and the merged partition is encrypted once, as Spark's
+   * UnsafeShuffleWriter.mergeSpillsWithFileStream does.
    */
   private def mergePartialFiles(
       partialFiles: Seq[PartialFile],
       finalWriter: ShuffleMapOutputWriter): Array[Long] = {
 
+    val serializerManager = blockManager.serializerManager
     try {
+      val temp = new Array[Byte](fileBufferSize)
       // For each partition, copy data from all partial files in order
       // Note: Each partial file is read sequentially from beginning to end,
       // so no need to reset read position between partitions
       (0 until numPartitions).foreach { partitionId =>
-        val partWriter = finalWriter.getPartitionWriter(partitionId)
+        val segments = partialFiles.zipWithIndex.filter { case (partialFile, _) =>
+          partialFile.partitionLengths(partitionId) > 0
+        }
 
-        withResource(partWriter.openStream()) { os =>
-          partialFiles.foreach { partialFile =>
-            val partitionLength = partialFile.partitionLengths(partitionId)
-            if (partitionLength > 0) {
-              val handle = partialFile.handle
-
-              // Read partition data sequentially
+        if (segments.isEmpty) {
+          finalWriter.getPartitionWriter(partitionId).openStream().close()
+        } else {
+          withResource(openPartitionStream(finalWriter, partitionId)) { os =>
+            segments.foreach { case (partialFile, partialFileIndex) =>
+              val partitionLength = partialFile.partitionLengths(partitionId)
               // No reset needed - handle maintains read position automatically
-              val temp = new Array[Byte](fileBufferSize)
-              var remaining = partitionLength
-              while (remaining > 0) {
-                val bytesToRead = math.min(remaining, temp.length).toInt
-                val bytesRead = handle.read(temp, 0, bytesToRead)
-                if (bytesRead > 0) {
+              val segment = new PartialFileSegmentInputStream(partialFile.handle,
+                partitionLength, s"partition $partitionId from partial file $partialFileIndex")
+              withResource(serializerManager.wrapForEncryption(segment)) { in =>
+                var bytesRead = in.read(temp)
+                while (bytesRead != -1) {
                   os.write(temp, 0, bytesRead)
-                  remaining -= bytesRead
-                } else {
-                  throw new IOException(
-                    s"EOF reading partition $partitionId " +
-                      s"from partial file ${partialFiles.indexOf(partialFile)}, " +
-                      s"expected $partitionLength bytes, got ${partitionLength - remaining}")
+                  bytesRead = in.read(temp)
                 }
               }
             }

@@ -542,13 +542,15 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
     // 1. skipMerge is enabled
     // 2. ESS is disabled
     // 3. Off-heap memory limits are enabled
+    // 4. IO encryption is disabled
     //
     // Spark 4.x can call DriverPlugin.init before SparkEnv/shuffleManager are fully initialized,
     // so we must avoid SparkEnv-based checks here and use SparkConf instead.
     val isEssEnabledByConf =
       sparkConf.getBoolean(TrampolineUtil.shuffleServiceEnabledKey, false)
+    val isIoEncryptionEnabled = GpuShuffleEnv.isIoEncryptionEnabled(sparkConf)
     if (conf.isMultiThreadedShuffleManagerMode && conf.isMultithreadedShuffleSkipMergeEnabled &&
-        !isEssEnabledByConf && conf.offHeapLimitEnabled) {
+        !isEssEnabledByConf && conf.offHeapLimitEnabled && !isIoEncryptionEnabled) {
       ShuffleCleanupManager.init(sc)
       shuffleCleanupListener = new ShuffleCleanupListener()
       sc.addSparkListener(shuffleCleanupListener)
@@ -562,6 +564,10 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
         conf.isMultithreadedShuffleSkipMergeEnabled && !conf.offHeapLimitEnabled) {
       logWarning("ShuffleCleanupManager disabled - off-heap memory limits are disabled. " +
         "Set spark.cudf.memory.host.offHeapLimit.enabled=true to use skipMerge feature.")
+    } else if (conf.isMultiThreadedShuffleManagerMode &&
+        conf.isMultithreadedShuffleSkipMergeEnabled && isIoEncryptionEnabled) {
+      logWarning("ShuffleCleanupManager disabled - spark.io.encryption.enabled is true, " +
+        "so partial shuffle files are merged.")
     }
 
     ucxReclaimListener = UcxShuffleReclaimDriver.start(sc, conf, sparkConf).orNull
@@ -760,9 +766,10 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         if (GpuShuffleEnv.isRapidsShuffleAvailable(conf)) {
           // Initialize ShuffleCleanupEndpoint for MULTITHREADED mode when
           // MultithreadedShuffleBufferCatalog is enabled (skipMerge=true, ESS disabled,
-          // off-heap limits on). Uses same condition as GpuShuffleEnv.init.
+          // off-heap limits on, IO encryption off). Uses same condition as GpuShuffleEnv.init.
           if (conf.isMultiThreadedShuffleManagerMode && conf.isMultithreadedShuffleSkipMergeEnabled
-              && !GpuShuffleEnv.isExternalShuffleEnabled && conf.offHeapLimitEnabled) {
+              && !GpuShuffleEnv.isExternalShuffleEnabled && conf.offHeapLimitEnabled
+              && !GpuShuffleEnv.isIoEncryptionEnabled(sparkConf)) {
             logInfo("Initializing shuffle cleanup endpoint for MULTITHREADED mode")
             shuffleCleanupEndpoint = new ShuffleCleanupEndpoint(pluginContext)
             shuffleCleanupEndpoint.start()
@@ -773,6 +780,10 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
           } else if (conf.isMultiThreadedShuffleManagerMode &&
               conf.isMultithreadedShuffleSkipMergeEnabled && !conf.offHeapLimitEnabled) {
             logWarning("ShuffleCleanupEndpoint disabled - off-heap memory limits are disabled")
+          } else if (conf.isMultiThreadedShuffleManagerMode &&
+              conf.isMultithreadedShuffleSkipMergeEnabled &&
+              GpuShuffleEnv.isIoEncryptionEnabled(sparkConf)) {
+            logWarning("ShuffleCleanupEndpoint disabled - spark.io.encryption.enabled is true")
           }
         }
       }
