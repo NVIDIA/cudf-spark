@@ -55,6 +55,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       onExhausted: () => Unit = () => (),
       extraReportedResults: Int = 0,
       batchSize: Long = 1L,
+      batchesPerBlock: Int = 1,
       budget: Long = 1024L,
       retryPreparation: Boolean = false,
       failFetchAt: Int = -1,
@@ -80,14 +81,16 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     when(serializer.newInstance()).thenReturn(instance)
     when(instance.deserializeStream(any(classOf[InputStream]))).thenAnswer { _ =>
       val batches = new BaseSerializedTableIterator {
-        private var remaining = true
-        override def hasNext: Boolean = remaining
-        override def peekNextBatchSize(): Option[Long] = if (remaining) Some(batchSize) else None
+        private var remaining = batchesPerBlock
+        override def hasNext: Boolean = remaining > 0
+        override def peekNextBatchSize(): Option[Long] = {
+          if (remaining > 0) Some(batchSize) else None
+        }
         override def next(): (Int, ColumnarBatch) = {
           // A worker must not mark the task failed if cancellation closes its stream.
           assert(TaskContext.get() == null)
           decode()
-          remaining = false
+          remaining -= 1
           decoded.incrementAndGet()
           (0, new ColumnarBatch(Array.empty) {
             override def close(): Unit = {
@@ -280,8 +283,8 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
         val second = if (reuseFailure) first else new IllegalStateException("other close failed")
         var f: Fixture = null
         var completed = false
-        // Empty batches isolate persistent stream reservations from worker batch charges.
-        f = new Fixture(blocks = 3, extraReportedResults = 1, batchSize = 0L,
+        // Nonempty batches also leave a pre-acquired charge on each queued operation.
+        f = new Fixture(blocks = 3, extraReportedResults = 1, batchSize = 1L,
           closeStream = id => { if (id < 2) throw (if (id == 0) first else second) },
           onExhausted = () => {
             if (!completed) {
@@ -311,6 +314,35 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     }
   }
 
+  test("completion refunds a paused block resubmission cancelled before starting") {
+    withReaderPool {
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val f = new Fixture(batchesPerBlock = 2, budget = 100L, decode = () => {
+        RapidsShuffleInternalManagerBase.queueReadTask(new Callable[Unit] {
+          override def call(): Unit = {
+            entered.countDown()
+            await(release)
+          }
+        })
+      })
+      try {
+        assert(f.iterator.hasNext)
+        await(entered)
+        // Returning the first batch resubmits the paused block behind the pool barrier.
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        assert(f.limiter.getBytesInFlight == 101L)
+        f.complete()
+        assert(f.decoded.get == 1)
+        f.assertReleased(1)
+      } finally {
+        release.countDown()
+        joinWorkers()
+        f.complete()
+      }
+    }
+  }
+
   test("completion attempts every queued batch close when a close fails") {
     withReaderPool {
       val failure = new IllegalStateException("batch close failed")
@@ -322,6 +354,50 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       f.assertReleased(2)
       f.complete()
       f.assertReleased(2)
+    }
+  }
+
+  test("cancelling a running future leaves its stream open until decoding exits") {
+    withReaderPool {
+      val entered = new CountDownLatch(1)
+      val interrupted = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      var completed = false
+      var f: Fixture = null
+      f = new Fixture(extraReportedResults = 1, decode = () => {
+        entered.countDown()
+        // Native decoding need not stop when Future.cancel interrupts the worker.
+        var released = false
+        while (!released) {
+          try {
+            await(release)
+            released = true
+          } catch {
+            case _: InterruptedException => interrupted.countDown()
+          }
+        }
+      }, onExhausted = () => {
+        if (!completed) {
+          completed = true
+          await(entered)
+          f.complete()
+          await(interrupted)
+          assert(f.streamCloses.get == 0)
+          assert(f.limiter.getBytesInFlight == 101L)
+          release.countDown()
+        }
+      })
+      try {
+        f.iterator.hasNext
+        joinWorkers()
+        assert(!f.iterator.hasNext)
+        assert(f.decoded.get == 1)
+        f.assertReleased(1)
+      } finally {
+        release.countDown()
+        joinWorkers()
+        f.complete()
+      }
     }
   }
 
@@ -340,7 +416,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       try {
         await(entered)
         f.complete()
-        assert(f.streamCloses.get == 1)
+        assert(f.streamCloses.get == 0, "cleanup closed a stream still owned by a worker")
         release.countDown()
         assert(!result.get(timeoutSeconds, TimeUnit.SECONDS))
         joinWorkers()
