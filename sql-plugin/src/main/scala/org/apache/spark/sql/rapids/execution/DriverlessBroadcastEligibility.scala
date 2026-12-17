@@ -20,7 +20,7 @@ import java.util.{Collections, IdentityHashMap}
 
 import scala.collection.mutable.ArrayBuffer
 
-import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuOverrides, RapidsConf}
+import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, RapidsConf}
 import com.nvidia.spark.rapids.shims.BroadcastExchangeShims
 
 import org.apache.spark.{SparkEnv, SparkException}
@@ -90,7 +90,8 @@ private[execution] object DriverlessBroadcastEligibility {
       new IdentityHashMap[SparkPlan, JBoolean]())
     def canonical(build: SparkPlan): Unit = build match {
       case exchange: GpuBroadcastExchangeExec => blocked += exchange.cpuCanonical.canonicalized
-      case exchange: BroadcastExchangeExec =>
+      case exchange: BroadcastExchangeExec
+          if !exchange.getTagValue(DriverlessBroadcastStage.eligible).contains(true) =>
         blocked += exchange.canonicalized
       case stage: BroadcastQueryStageExec => canonical(stage.plan)
       case reused: ReusedExchangeExec => canonical(reused.child)
@@ -114,9 +115,8 @@ private[execution] object DriverlessBroadcastEligibility {
           // reused by this query through the shared AQE stage cache.
           case reused: ReusedSubqueryExec => visit(reused.child)
           case adaptive: AdaptiveSparkPlanExec =>
-            // The initial adaptive plan is still CPU. Inspect its GPU conversion without
-            // changing the live plan, so eligible joins can share a Driverless build.
-            visit(GpuOverrides().apply(adaptive.executedPlan.clone()))
+            // AQE preparation already tags eligible CPU exchanges in the subquery's own plan.
+            visit(adaptive.executedPlan)
           case dpp: SubqueryAdaptiveBroadcastExec =>
             dpp.child match {
               case adaptive: AdaptiveSparkPlanExec =>
@@ -172,6 +172,8 @@ private[execution] object DriverlessBroadcastEligibility {
     }
   }
 
-  def analyze(plan: SparkPlan, conf: RapidsConf): Analysis =
-    new Analysis(planRejections(plan, conf), sharedBuilds(plan))
+  def analyze(plan: SparkPlan, conf: RapidsConf): Analysis = {
+    val reasons = planRejections(plan, conf)
+    new Analysis(reasons, if (reasons.isEmpty) sharedBuilds(plan) else Seq.empty)
+  }
 }

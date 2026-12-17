@@ -300,26 +300,6 @@ def test_executor_broadcast_aqe_converts_an_initial_shuffle_join():
         gpu_plan_assertion=check_native, require_non_empty=True)
 
 
-def _subquery_plan_nodes(plan):
-    nodes, seen = [], set()
-
-    def visit(root):
-        for node in collect_plan_nodes(root, include_wrapped=True):
-            identity = (node.getClass().getName(), node.id())
-            if identity in seen:
-                continue
-            seen.add(identity)
-            nodes.append(node)
-            if node.getClass().getSimpleName() == 'ReusedSubqueryExec':
-                visit(node.child())
-            subqueries = node.subqueries().iterator()
-            while subqueries.hasNext():
-                visit(subqueries.next())
-
-    visit(plan)
-    return nodes
-
-
 def _is_empty_adaptive_result(plan):
     return any(node.getClass().getSimpleName() == 'EmptyRelationExec' or
                node.getClass().getSimpleName() == 'LocalTableScanExec' and node.rows().isEmpty()
@@ -373,7 +353,8 @@ def test_executor_broadcast_scalar_subquery(producer, location, aqe, scalar):
         assert_metric_unset_or_zero(join.fallbackBroadcast(), 'driverlessStageFallbacks')
         if not null_scalar:
             assert plan_metric(join, 'executorBuilds') > 0
-        producers = [node for node in _subquery_plan_nodes(gpu_plan) if node.id() != join.id()]
+        producers = [node for node in collect_plan_nodes(
+            gpu_plan, include_wrapped=True, deduplicate=True, include_subqueries=True) if node.id() != join.id()]
         if producer == 'bnlj':
             assert any(node.getClass().getSimpleName() == 'GpuBroadcastNestedLoopJoinExec'
                        for node in producers), gpu_plan.toString()
@@ -434,7 +415,8 @@ def test_executor_broadcast_scalar_subquery_shared_build_control(aqe):
             JOIN range(10) d ON a.id % 100 = d.id""")
 
     def check_sharing(cpu_plan, gpu_plan):
-        nodes = _subquery_plan_nodes(gpu_plan)
+        nodes = collect_plan_nodes(
+            gpu_plan, include_wrapped=True, deduplicate=True, include_subqueries=True)
         joins = [node for node in nodes
                  if node.getClass().getSimpleName() == 'GpuDriverlessBroadcastHashJoinExec']
         assert len(joins) == 2, gpu_plan.toString()
@@ -488,19 +470,30 @@ def test_executor_broadcast_runtime_bloom_scalar(aqe, empty):
         gpu_plan_assertion=check_native)
 
 
+_dpp_conf = dict(_conf, **{
+    'spark.sql.exchange.reuse': 'true',
+    'spark.sql.optimizer.dynamicPartitionPruning.enabled': 'true',
+    'spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly': 'true'})
+
+
+def _write_dpp_tables(spark_tmp_path):
+    fact_path, dimension_path = spark_tmp_path + '/fact', spark_tmp_path + '/dimension'
+
+    def write(spark):
+        spark.range(128, numPartitions=4).selectExpr('id AS v', 'id % 8 AS k') \
+            .write.partitionBy('k').parquet(fact_path)
+        spark.range(8, numPartitions=2).selectExpr('id AS k', 'id % 3 AS tag') \
+            .write.parquet(dimension_path)
+
+    with_cpu_session(write)
+    return fact_path, dimension_path
+
+
 @ignore_order(local=True)
 @pytest.mark.parametrize('aqe', ['false', 'true'])
 def test_driverless_broadcast_aqe_dpp_uses_only_standard_build(spark_tmp_path, aqe):
     _require_ucx()
-    fact_path, dimension_path = spark_tmp_path + '/fact', spark_tmp_path + '/dimension'
-
-    def write(session):
-        session.range(128, numPartitions=4).selectExpr('id AS v', 'id % 8 AS k') \
-            .write.partitionBy('k').parquet(fact_path)
-        session.range(8, numPartitions=2).selectExpr('id AS k', 'id % 3 AS tag') \
-            .write.parquet(dimension_path)
-
-    with_cpu_session(write)
+    fact_path, dimension_path = _write_dpp_tables(spark_tmp_path)
 
     def query(session):
         fact = session.read.parquet(fact_path)
@@ -524,11 +517,7 @@ def test_driverless_broadcast_aqe_dpp_uses_only_standard_build(spark_tmp_path, a
         assert plan_metric(exchange, 'dataSize') > 0
 
     assert_cpu_and_gpu_are_equal_collect_with_capture(
-        query, conf=dict(_conf, **{
-            'spark.sql.adaptive.enabled': aqe,
-            'spark.sql.exchange.reuse': 'true',
-            'spark.sql.optimizer.dynamicPartitionPruning.enabled': 'true',
-            'spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly': 'true'}),
+        query, conf=dict(_dpp_conf, **{'spark.sql.adaptive.enabled': aqe}),
         gpu_plan_assertion=check_standard, require_non_empty=True)
 
 
@@ -537,15 +526,7 @@ def test_driverless_broadcast_aqe_dpp_uses_only_standard_build(spark_tmp_path, a
 @pytest.mark.parametrize('shared', [False, True])
 def test_executor_broadcast_nested_dpp_shared_build(spark_tmp_path, aqe, shared):
     _require_ucx()
-    fact_path, dim_path = spark_tmp_path + '/fact', spark_tmp_path + '/dimension'
-
-    def write(spark):
-        spark.range(128, numPartitions=4).selectExpr('id AS v', 'id % 8 AS k') \
-            .write.partitionBy('k').parquet(fact_path)
-        spark.range(8, numPartitions=2).selectExpr('id AS k', 'id % 3 AS tag') \
-            .write.parquet(dim_path)
-
-    with_cpu_session(write)
+    fact_path, dim_path = _write_dpp_tables(spark_tmp_path)
 
     def query(spark):
         spark.read.parquet(fact_path).createOrReplaceTempView('scalar_dpp_fact')
@@ -559,7 +540,8 @@ def test_executor_broadcast_nested_dpp_shared_build(spark_tmp_path, aqe, shared)
             JOIN {build} d ON a.id % 8 = d.k""")
 
     def check_sharing(cpu_plan, gpu_plan):
-        nodes = _subquery_plan_nodes(gpu_plan)
+        nodes = collect_plan_nodes(
+            gpu_plan, include_wrapped=True, deduplicate=True, include_subqueries=True)
         assert any('dynamicpruning' in node.toString().lower() for node in nodes), gpu_plan.toString()
         if shared:
             assert not any(node.getClass().getSimpleName() ==
@@ -579,11 +561,7 @@ def test_executor_broadcast_nested_dpp_shared_build(spark_tmp_path, aqe, shared)
                 assert_metric_unset_or_zero(exchange, 'driverlessBuildBytes')
 
     assert_cpu_and_gpu_are_equal_collect_with_capture(
-        query, conf=dict(_conf, **{
-            'spark.sql.adaptive.enabled': aqe,
-            'spark.sql.exchange.reuse': 'true',
-            'spark.sql.optimizer.dynamicPartitionPruning.enabled': 'true',
-            'spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly': 'true'}),
+        query, conf=dict(_dpp_conf, **{'spark.sql.adaptive.enabled': aqe}),
         gpu_plan_assertion=check_sharing, require_non_empty=True)
 
 

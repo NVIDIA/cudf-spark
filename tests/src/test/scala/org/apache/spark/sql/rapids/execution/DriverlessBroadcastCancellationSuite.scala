@@ -276,9 +276,27 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
       val plan = spark.sql("""SELECT /*+ BROADCAST(b) */ MAX(a.id)
         FROM range(10) a JOIN range(7) b ON a.id = b.id""").queryExecution.executedPlan
         .asInstanceOf[AdaptiveSparkPlanExec]
+      plan.executedPlan.foreach {
+        case exchange: BroadcastExchangeExec =>
+          exchange.setTagValue(DriverlessBroadcastStage.eligible, true)
+        case _ =>
+      }
       val scalar = ScalarSubquery(ReusedSubqueryExec(SubqueryExec("shared", plan)), ExprId(1))
       val outer = ProjectExec(Seq(Alias(scalar, "s")()), EmptyColumnarPlan())
       assert(DriverlessBroadcastEligibility.sharedBuilds(outer).isEmpty)
+    }
+  }
+
+  test("a payload consumer inside a reused adaptive scalar blocks its build") {
+    val spark = session.newSession()
+    spark.conf.set("spark.sql.adaptive.enabled", "true")
+    spark.withActive {
+      val plan = spark.sql("""SELECT MAX(a.id) FROM range(10) a
+        WHERE a.id NOT IN (SELECT id FROM range(7))""").queryExecution.executedPlan
+        .asInstanceOf[AdaptiveSparkPlanExec]
+      val scalar = ScalarSubquery(ReusedSubqueryExec(SubqueryExec("shared", plan)), ExprId(1))
+      val outer = ProjectExec(Seq(Alias(scalar, "s")()), EmptyColumnarPlan())
+      assert(DriverlessBroadcastEligibility.sharedBuilds(outer).nonEmpty)
     }
   }
 
