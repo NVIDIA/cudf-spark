@@ -21,13 +21,15 @@ spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids.shims
 
+import scala.collection.mutable.ArrayBuffer
+
 import ai.rapids.cudf
 import ai.rapids.cudf.GroupByOptions
-import com.nvidia.spark.rapids.{BaseExprMeta, BatchesToCoalesce, CloseableHolder, ConcatAndConsumeAll, DataFromReplacementRule, GpuBindReferences, GpuBoundReference, GpuColumnVector, GpuExec, GpuExpression, GpuMetric, GpuOverrides, GpuProjectExec, GpuSorter, NoopMetric, RapidsConf, RapidsMeta, SparkPlanMeta, SpillableColumnarBatch, SpillPriorities}
+import com.nvidia.spark.rapids.{BaseExprMeta, BatchesToCoalesce, CloseableBufferedIterator, ConcatAndConsumeAll, DataFromReplacementRule, GpuBindReferences, GpuBoundReference, GpuColumnVector, GpuExec, GpuExpression, GpuMetric, GpuOverrides, GpuProjectExec, GpuSorter, NoopMetric, RapidsConf, RapidsMeta, SparkPlanMeta, SpillableColumnarBatch, SpillPriorities}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.GpuMetric.{DESCRIPTION_SORT_TIME, MODERATE_LEVEL, SORT_TIME}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry, withRetryNoSplit}
-import com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM
 import com.nvidia.spark.rapids.window.{GpuDenseRank, GpuRank, GpuRowNumber}
 
 import org.apache.spark.internal.Logging
@@ -58,7 +60,7 @@ class GpuWindowGroupLimitExecMeta(limitExec: WindowGroupLimitExec,
 
   private val rankFunction = GpuOverrides.wrapExpr(limitExec.rankLikeFunction, conf, Some(this))
 
-  private val optimizePartial = limitExec.mode == Partial && conf.isWindowGroupLimitOptEnabled
+  private val optimizePartial = limitExec.mode == Partial && conf.isPartialWindowGroupLimitEnabled
   private val windowOrder = limitExec.partitionSpec.map(SortOrder(_, Ascending)) ++
     limitExec.orderSpec
 
@@ -270,17 +272,20 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
                                      numOutputBatches: GpuMetric,
                                      numOutputRows: GpuMetric,
                                      partialBudget: Option[Long] = None,
-                                     sorter: Option[GpuSorter] = None)
+                                     sorter: Option[GpuSorter] = None,
+                                     sortTime: GpuMetric = NoopMetric)
   extends Iterator[ColumnarBatch]
   with Logging {
 
   private var pieces: Iterator[ColumnarBatch] = Iterator.empty
+  private val bufferedInput = new CloseableBufferedIterator(input.map(spillable))
+  private var peeked = false
   private var inputRows = 0L
   private var emittedRows = 0L
   private var passThrough = false
   private val skipReductionRatio = 0.90
 
-  override def hasNext: Boolean = pieces.hasNext || input.hasNext
+  override def hasNext: Boolean = pieces.hasNext || bufferedInput.hasNext
 
   private val partByPositions: Array[Int] =
     boundPartitionSpec.map {
@@ -293,32 +298,25 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
   private def spillable(cb: ColumnarBatch): SpillableColumnarBatch =
     closeOnExcept(cb)(SpillableColumnarBatch(_, SpillPriorities.ACTIVE_BATCHING_PRIORITY))
 
-  // On a merge OOM, retry the two inputs independently before splitting either by rows.
-  // Partial may emit extra candidates, but must never drop a winner or repeat a tie.
   private def splitInput(work: BatchesToCoalesce): Seq[BatchesToCoalesce] = {
-    val parts = if (work.batches.length == 1) {
-      splitSpillableInHalfByRows(work.batches.head)
+    if (work.batches.length == 1) {
+      splitSpillableInHalfByRows(work.batches.head).map(b => BatchesToCoalesce(Array(b)))
     } else {
-      work.batches.toSeq
+      closeOnExcept(work) { _ =>
+        val (left, right) = work.batches.splitAt(work.batches.length / 2)
+        Seq(BatchesToCoalesce(left), BatchesToCoalesce(right))
+      }
     }
-    parts.map(b => BatchesToCoalesce(Array(b)))
   }
 
-  private def nextPiece(previous: Option[SpillableColumnarBatch]): ColumnarBatch = {
+  private def nextPiece(staging: ArrayBuffer[SpillableColumnarBatch]): ColumnarBatch = {
     if (!pieces.hasNext) {
-      val incoming = spillable(input.next())
-      inputRows += incoming.numRows()
-      val work = BatchesToCoalesce(previous.map(_.incRefCount()).toArray :+ incoming)
-      pieces = withRetry(work, splitInput _) { attempt =>
-        if (attempt.batches.length > 1 &&
-            attempt.batches.head.numRows().toLong + attempt.batches.last.numRows() > Int.MaxValue) {
-          throw new GpuSplitAndRetryOOM("Too many rows to concatenate for WindowGroupLimit")
-        }
+      pieces = withRetry(BatchesToCoalesce(staging.toArray), splitInput _) { attempt =>
         val types = attempt.batches.head.dataTypes
         val combined = ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(
           attempt.batches.safeMap(_.getColumnarBatch()), types)
         val sorted = sorter match {
-          case Some(s) => withResource(combined)(s.fullySortBatch(_, NoopMetric))
+          case Some(s) => withResource(combined)(s.fullySortBatch(_, sortTime))
           case None => combined
         }
         withResource(sorted) { inputCB =>
@@ -338,20 +336,45 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
           }
         }
       }
+      staging.clear() // The retry iterator owns the batches, including pending splits.
     }
     pieces.next()
   }
 
   private def nextPartial(budget: Long): ColumnarBatch = {
-    // State never outlives next(). Only the retry iterator can retain split pieces
-    // across calls, and it registers task-completion cleanup for early termination.
-    withResource(new CloseableHolder(spillable(nextPiece(None)))) { state =>
-      while (!pieces.hasNext && state.get.sizeInBytes < budget && input.hasNext) {
-        state.setAndCloseOld(spillable(nextPiece(Some(state.get))))
+    withResource(ArrayBuffer.empty[SpillableColumnarBatch]) { staging =>
+      var carry = true
+      while (carry) {
+        var bytes = staging.headOption.fold(0L)(_.sizeInBytes)
+        var rows = staging.headOption.fold(0L)(_.numRows().toLong)
+        def fits: Boolean = {
+          val batch = bufferedInput.head
+          peeked = true
+          bytes + batch.sizeInBytes <= budget && rows + batch.numRows() <= Int.MaxValue
+        }
+        var hasUnreduced = false
+        // Always take the first batch, even if oversized. Keep the lookahead spillable.
+        while (!pieces.hasNext && bufferedInput.hasNext &&
+            (staging.isEmpty || (bytes < budget && fits))) {
+          val batch = bufferedInput.next()
+          peeked = false
+          staging += batch
+          bytes += batch.sizeInBytes
+          rows += batch.numRows()
+          inputRows += batch.numRows()
+          hasUnreduced = true
+        }
+        // If nothing fits beside the carried winners, flush them without another sort.
+        if (hasUnreduced || pieces.hasNext) {
+          staging += spillable(nextPiece(staging))
+          carry = !pieces.hasNext && staging.head.sizeInBytes < budget / 2 && bufferedInput.hasNext
+        } else {
+          carry = false
+        }
       }
-      emittedRows += state.get.numRows()
+      emittedRows += staging.head.numRows()
       passThrough = !pieces.hasNext && emittedRows > inputRows * skipReductionRatio
-      withRetryNoSplit[ColumnarBatch](state.get.getColumnarBatch())
+      withRetryNoSplit[ColumnarBatch](staging.head.getColumnarBatch())
     }
   }
 
@@ -361,10 +384,15 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
       throw new NoSuchElementException()
     }
 
-    val result = if (passThrough) {
+    val result = if (passThrough && peeked) {
+      peeked = false
+      withRetryNoSplit(bufferedInput.next())(_.getColumnarBatch())
+    } else if (passThrough) {
       input.next()
     } else {
-      partialBudget.fold(nextPiece(None))(nextPartial)
+      partialBudget.fold {
+        if (pieces.hasNext) pieces.next() else nextPiece(ArrayBuffer(bufferedInput.next()))
+      }(nextPartial)
     }
     // Count every piece, including the later pieces of a split batch
     numOutputBatches += 1
@@ -521,6 +549,9 @@ case class GpuWindowGroupLimitExec(
 
   override def outputPartitioning: Partitioning = child.outputPartitioning
 
+  override lazy val additionalMetrics: Map[String, GpuMetric] =
+    Map(SORT_TIME -> createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_SORT_TIME))
+
   private[rapids] def partialSorter: Option[GpuSorter] = {
     val alreadySorted = SortOrder.orderingSatisfies(child.outputOrdering, windowOrder)
     if (optimizePartial && !alreadySorted) {
@@ -543,6 +574,7 @@ case class GpuWindowGroupLimitExec(
   override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     val numOutputBatches = gpuLongMetric(GpuMetric.NUM_OUTPUT_BATCHES)
     val numOutputRows = gpuLongMetric(GpuMetric.NUM_OUTPUT_ROWS)
+    val sortTime = gpuLongMetric(SORT_TIME)
 
     val boundPartitionSpec = GpuBindReferences.bindGpuReferences(gpuPartitionSpec, child.output,
       allMetrics)
@@ -559,7 +591,8 @@ case class GpuWindowGroupLimitExec(
                                          numOutputBatches,
                                          numOutputRows,
                                          budget,
-                                         sorter)
+                                         sorter,
+                                         sortTime)
     }
   }
 

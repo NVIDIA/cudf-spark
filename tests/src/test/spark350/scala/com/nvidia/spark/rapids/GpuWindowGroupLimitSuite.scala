@@ -60,25 +60,28 @@ class GpuWindowGroupLimitSuite extends SparkQueryCompareTestSuite {
       .set("spark.sql.shuffle.partitions", "2")
       .set(RapidsConf.METRICS_LEVEL.key, "DEBUG")
       .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "4k")
-      .set(RapidsConf.ENABLE_WINDOW_GROUP_LIMIT_OPT.key, enabled.toString)
+      .set(RapidsConf.ENABLE_PARTIAL_WINDOW_GROUP_LIMIT.key, enabled.toString)
     val cpu = withCpuSparkSession(_.sql(sql).collect().sortBy(_.getLong(0)), conf)
     withGpuSparkSession({ spark =>
-      val df = spark.sql(sql)
-      assertResult(cpu.toSeq)(df.collect().sortBy(_.getLong(0)).toSeq)
-      val plan = df.queryExecution.executedPlan
+      // Keep the input at 64 rows per batch independently of the reduction budget.
+      val plan = spark.sql(sql).queryExecution.executedPlan.transformUp {
+        case r: GpuRangeExec => r.copy(targetSizeBytes = 512L)
+      }
+      assertResult(cpu.toSeq)(plan.executeCollectPublic().sortBy(_.getLong(0)).toSeq)
       val limits = plan.collect { case l: GpuWindowGroupLimitExec => l }
       val partial = limits.find(_.mode == Partial).getOrElse(fail(plan.toString))
       assert(partial.outputOrdering.isEmpty == enabled)
       assert((partial.requiredChildOrdering == Seq(Nil)) == enabled)
       assert(partial.child.find(_.isInstanceOf[GpuSortExec]).isEmpty == enabled)
-      assert(limits.exists(_.mode == Final) != enabled)
+      assert(!limits.exists(_.mode == Final))
+      assert((partial.metrics(GpuMetric.SORT_TIME).value > 0) == enabled)
       partial
     }, conf)
   }
 
   private val functions = Seq("row_number", "rank", "dense_rank")
   for (fn <- functions; enabled <- Seq(true, false)) {
-    test(s"GPU $fn matches CPU across batches, groupLimit optimization enabled=$enabled") {
+    test(s"GPU $fn matches CPU across batches, Partial optimization enabled=$enabled") {
       val key = if (fn == "row_number") "id" else "id DIV 8"
       val sql = s"""SELECT * FROM (SELECT id, $fn() OVER
         | (PARTITION BY id % 4 ORDER BY $key DESC NULLS LAST) AS r
@@ -94,11 +97,11 @@ class GpuWindowGroupLimitSuite extends SparkQueryCompareTestSuite {
 
   for (fn <- functions; t <- Seq("FLOAT", "DOUBLE")) {
     test(s"GPU $fn matches CPU for mixed $t ordering across merges and budget flushes") {
-      // Each pair of 512-row range batches shares 32 groups. The late NULL wins;
+      // Each pair of 64-row batches shares four groups. The late NULL wins;
       // (NaN, -0.0) and (NaN, +0.0) from different batches tie at K = 2.
       val tieBreaker = if (fn == "row_number") ", id DESC" else ""
       val sql = s"""WITH positions AS (
-        | SELECT id, (id DIV 1024) * 32 + id % 32 AS p, (id DIV 32) % 32 AS pos
+        | SELECT id, (id DIV 128) * 4 + id % 4 AS p, (id DIV 4) % 32 AS pos
         | FROM range(0, 8192, 1, 2)
         |), order_keys AS (
         | SELECT id, p, CASE WHEN pos = 17 THEN NULL WHEN pos % 16 < 3
