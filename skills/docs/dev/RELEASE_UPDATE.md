@@ -7,11 +7,12 @@ Run this periodically. When a new cudf-spark release is on Maven Central, it mov
 ## 0. Check for a new release
 
 ```bash
+set -o pipefail
 curl -fsSL https://repo1.maven.org/maven2/com/nvidia/cudf-spark_2.12/maven-metadata.xml \
   | grep -oE '<version>[0-9]+\.[0-9]+\.[0-9]+</version>' | sed 's/<[^>]*>//g' | sort -V | tail -1
 ```
 
-Compare the result with `<rapids4spark.version>` in `skills/udf-gen-test/templates/scala/pom.xml` on `main`. Stop and report "no update" if either:
+If the command fails or prints nothing, stop and report that the release check failed. Don't treat that as "no update". Compare the result with `<rapids4spark.version>` in `skills/udf-gen-test/templates/scala/pom.xml` on `main`. Stop and report "no update" if either:
 - it is not newer, or
 - a branch or open PR for this version already exists (`gh pr list --search "[SKILLS] Update skills to cudf-spark <ver>"`).
 
