@@ -65,11 +65,11 @@ Follow `skills/docs/dev/VERSIONS.md`; it lists every file and property. Also:
 
 ## 4. Test locally
 
-Environment on this machine:
-- GPU commands must run outside the sandbox.
-- `CUDACXX` and `CUDAToolkit_ROOT` point at the toolkit matching step 1.
-- CMake must be at least the step-1 minimum.
-- `JAVA_HOME` is JDK 17.
+Requirements (see `TESTING.md`):
+- A local NVIDIA GPU. If the agent runs in a sandbox, run GPU commands outside it.
+- `CUDACXX` and `CUDAToolkit_ROOT` point at the CUDA toolkit from step 1.
+- CMake at least the step-1 minimum.
+- `JAVA_HOME` set to the JDK version in the template POM's Maven compiler properties.
 
 From `skills/`:
 
@@ -98,5 +98,5 @@ Everything must pass. If you can't get a check green, don't weaken it. Stop and 
   - for Performance, the justification that `skills/` is not shipped in the plugin
   - an AI-assistance disclosure
 - End the description with a TODO checklist: `- [ ] Human review of the diff and description`.
-- Push the branch to the fork and open the PR as a **draft**: `gh pr create --draft --repo NVIDIA/cudf-spark --base main --label skills …`. This is an automated version bump, like other bot bumps, so it is opened without prior approval. Drafts stay out of the review queue until a human marks them ready.
+- Push the branch to the fork and open the PR as a **draft**: `gh pr create --draft --repo NVIDIA/cudf-spark --base main --label skills …`. `AGENTS.md` allows this automated bump to open a draft without prior review. A human reviews it before marking it ready.
 - Report the PR link, a one-paragraph summary, and anything you were unsure about.

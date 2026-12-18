@@ -16,7 +16,7 @@ This document provides context for AI coding agents (Claude Code, GitHub Copilot
 - **Validation and CI** — follow [Testing changes](#testing-changes)
   and [Premerge requests](#premerge-requests). Use the tools and permissions chosen by the
   developer; hand steps outside that access back to them.
-- **AI-assisted changes require a human in the loop** — disclose AI assistance in the pull request description, then stop for human review of the complete diff and description before opening or updating the pull request. The pull request queue is not a staging area for work no human has read
+- **AI-assisted changes require a human in the loop** — disclose AI assistance in the pull request description, then stop for human review of the complete diff and description before opening or updating the pull request. The pull request queue is not a staging area for work no human has read. Exception: an automated version bump that follows [`skills/docs/dev/RELEASE_UPDATE.md`](skills/docs/dev/RELEASE_UPDATE.md) may open a **draft** pull request without prior review, provided its description says it was auto-generated and keeps an unchecked human-review TODO; a human must review it before marking it ready
 
 ## Testing changes
 
