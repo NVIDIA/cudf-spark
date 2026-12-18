@@ -15,7 +15,6 @@
  */
 package com.nvidia.spark.rapids
 
-import java.io.{File, FileOutputStream}
 import java.lang.ref.WeakReference
 import java.util
 
@@ -27,15 +26,18 @@ import com.nvidia.spark.rapids.fileio.FileIOConfig
 import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 import com.nvidia.spark.rapids.jni.RmmSpark.OomInjectionType
 import com.nvidia.spark.rapids.lore.{LoreId, OutputLoreId}
+import org.slf4j.LoggerFactory
 
 import org.apache.spark.{SparkConf, SparkContext}
-import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPrivateUtil
-import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy, TrampolineUtil}
+import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy,
+  UnshimmedTrampolineUtil}
 
-object RapidsConf extends Logging with RapidsConfEntries {
+object RapidsConf extends RapidsConfEntries {
+  private val log = LoggerFactory.getLogger(classOf[RapidsConf])
+
   object RapidsShuffleManagerMode extends Enumeration {
     val UCX, MULTITHREADED = Value
   }
@@ -121,7 +123,7 @@ object RapidsConf extends Logging with RapidsConfEntries {
       hasLimit: Option[Boolean],
       deprecatedConf: Option[Boolean]): Boolean = {
     if (deprecatedConf.isDefined) {
-      logWarning(s"'${CHUNKED_SUBPAGE_READER.key}' is deprecated and is replaced by " +
+      log.warn(s"'${CHUNKED_SUBPAGE_READER.key}' is deprecated and is replaced by " +
         s"'${LIMIT_CHUNKED_READER_MEMORY_USAGE}'.")
       if (hasLimit.isDefined && hasLimit.get != deprecatedConf.get) {
         throw new IllegalStateException(s"Both '${CHUNKED_SUBPAGE_READER.key}' and " +
@@ -189,18 +191,18 @@ object RapidsConf extends Logging with RapidsConfEntries {
             val replacements = legacyKeys.toSeq.sorted
               .map(key => s"$key -> ${CudfConfKeys.canonicalKey(key)}")
               .mkString(", ")
-            logWarning("The spark.rapids.* configuration namespace is deprecated. " +
+            log.warn("The spark.rapids.* configuration namespace is deprecated. " +
               "Use the corresponding spark.cudf.* names instead. " +
               s"Detected: $replacements")
           }
           val newShadowedKeys = shadowedKeys.filterNot(loggedNames).toSeq.sorted
           if (newShadowedKeys.nonEmpty) {
-            logWarning("These spark.rapids.* settings are ignored because their spark.cudf.* " +
+            log.warn("These spark.rapids.* settings are ignored because their spark.cudf.* " +
               s"names are also set: ${newShadowedKeys.mkString(", ")}")
           }
           val newRetiredKeys = retiredKeys.filterNot(loggedNames).toSeq.sorted
           if (newRetiredKeys.nonEmpty) {
-            logWarning("These settings no longer have any effect and are ignored: " +
+            log.warn("These settings no longer have any effect and are ignored: " +
               newRetiredKeys.mkString(", "))
           }
           loggedConfWarnings = LoggedConfWarnings(new WeakReference(sparkContext),
@@ -238,7 +240,7 @@ object RapidsConf extends Logging with RapidsConfEntries {
     val res = System.getProperty("com.nvidia.spark.rapids.runningTests", "false")
       .toLowerCase.toBoolean
     if (!res) {
-      logDebug("OOM injection in tests disable. To enable, set java property " +
+      log.debug("OOM injection in tests disable. To enable, set java property " +
         "`-Dcom.nvidia.spark.rapids.runningTest=true`, and configure using " +
         s"${TEST_RETRY_OOM_INJECTION_MODE.key}.")
     }
@@ -291,195 +293,8 @@ object RapidsConf extends Logging with RapidsConfEntries {
             oomInjectionFilter = oomFilter,
             withSplit = withSplit.toBoolean
           )
-          logDebug(s"Parsed ${ret} from ${injectConfStr} via injectConfMap=${injectConfMap}");
+          log.debug(s"Parsed ${ret} from ${injectConfStr} via injectConfMap=${injectConfMap}");
           ret
-      }
-    }
-  }
-
-  private def printSectionHeader(category: String): Unit =
-    ConsoleOutput.writeLine(s"\n### $category")
-
-  private def printToggleHeader(category: String): Unit = {
-    printSectionHeader(category)
-    ConsoleOutput.writeLine("Name | Description | Default Value | Notes | Since Version")
-    ConsoleOutput.writeLine("-----|-------------|---------------|-------|--------------")
-  }
-
-  private def printToggleHeaderWithSqlFunction(category: String): Unit = {
-    printSectionHeader(category)
-    ConsoleOutput.writeLine(
-      "Name | SQL Function(s) | Description | Default Value | Notes | Since Version")
-    ConsoleOutput.writeLine(
-      "-----|-----------------|-------------|---------------|-------|--------------")
-  }
-
-  def help(asTable: Boolean = false): Unit = {
-    helpCommon(asTable)
-    helpAdvanced(asTable)
-  }
-
-  def helpCommon(asTable: Boolean = false): Unit = {
-    if (asTable) {
-      ConsoleOutput.writeLine("---")
-      ConsoleOutput.writeLine("layout: page")
-      ConsoleOutput.writeLine("title: Configuration")
-      ConsoleOutput.writeLine("nav_order: 4")
-      ConsoleOutput.writeLine("---")
-      MarkdownUtils.printApacheSparkVersion("RapidsConf.helpCommon")
-      // scalastyle:off line.size.limit
-      ConsoleOutput.writeLine("""# NVIDIA cuDF plugin for Apache Spark Configuration
-        |The following is the list of options that `rapids-plugin-4-spark` supports.
-        |
-        |On startup use: `--conf [conf key]=[conf value]`. For example:
-        |
-        |```
-        |${SPARK_HOME}/bin/spark-shell --jars cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar \
-        |--conf spark.plugins=com.nvidia.spark.SQLPlugin \
-        |--conf spark.cudf.sql.concurrentGpuTasks=2
-        |```
-        |
-        |At runtime use: `spark.conf.set("[conf key]", [conf value])`. For example:
-        |
-        |```
-        |scala> spark.conf.set("spark.cudf.sql.concurrentGpuTasks", 2)
-        |```
-        |
-        | All configs can be set on startup, but some configs, especially for shuffle, will not
-        | work if they are set at runtime. Please check the column of "Applicable at" to see
-        | when the config can be set. "Startup" means only valid on startup, "Runtime" means
-        | valid on both startup and runtime.
-        |
-        |The "Since Version" column shows the first cuDF plugin release known to support
-        |the config. "Unreleased" means the config exists on this branch but is not in a tagged
-        |release yet. "Unknown" means the metadata has not been recorded yet.
-        |
-        |## Configuration Namespace
-        |
-        |`spark.cudf.*` is the canonical namespace for cuDF plugin configuration. The corresponding
-        |`spark.rapids.*` names are deprecated compatibility aliases. When both names of the same
-        |configuration are set, the `spark.cudf.*` value takes precedence. Spark's generic
-        |`spark.conf.get` and `spark.conf.unset` APIs continue to operate on the literal name that
-        |was set; alias resolution occurs when the cuDF plugin reads the configuration.
-        |""".stripMargin)
-      // scalastyle:on line.size.limit
-      ConsoleOutput.writeLine("\n## General Configuration\n")
-      ConsoleOutput.writeLine(
-        "Name | Description | Default Value | Applicable at | Since Version")
-      ConsoleOutput.writeLine(
-        "-----|-------------|--------------|---------------|--------------")
-    } else {
-      ConsoleOutput.writeLine("Commonly Used cuDF plugin Configs:")
-    }
-    val allConfs = registeredConfs.clone()
-    allConfs.append(RapidsPrivateUtil.getPrivateConfigs(): _*)
-    val outputConfs = allConfs.filter(_.isCommonlyUsed)
-    outputConfs.sortBy(_.key).foreach(_.help(asTable))
-    if (asTable) {
-      // scalastyle:off line.size.limit
-      ConsoleOutput.writeLine("""
-        |For more advanced configs, please refer to the [NVIDIA cuDF plugin for Apache Spark Advanced Configuration](./additional-functionality/advanced_configs.md) page.
-        |""".stripMargin)
-      // scalastyle:on line.size.limit
-    }
-  }
-
-  def helpAdvanced(asTable: Boolean = false): Unit = {
-    if (asTable) {
-      ConsoleOutput.writeLine("---")
-      ConsoleOutput.writeLine("layout: page")
-      // print advanced configuration
-      ConsoleOutput.writeLine("title: Advanced Configuration")
-      ConsoleOutput.writeLine("parent: Additional Functionality")
-      ConsoleOutput.writeLine("nav_order: 10")
-      ConsoleOutput.writeLine("---")
-      MarkdownUtils.printApacheSparkVersion("RapidsConf.helpAdvanced")
-      // scalastyle:off line.size.limit
-      ConsoleOutput.writeLine("""# NVIDIA cuDF plugin for Apache Spark Advanced Configuration
-        |Most users will not need to modify the configuration options listed below.
-        |They are documented here for completeness and advanced usage.
-        |
-        |The following configuration options are supported by the cuDF plugin.
-        |
-        |The "Since Version" column shows the first cuDF plugin release known to support
-        |the config. "Unreleased" means the config exists on this branch but is not in a tagged
-        |release yet. "Unknown" means the metadata has not been recorded yet.
-        |
-        |For commonly used configurations and examples of setting options, please refer to the
-        |[NVIDIA cuDF plugin for Apache Spark Configuration](../configs.md) page.
-        |""".stripMargin)
-      // scalastyle:on line.size.limit
-      ConsoleOutput.writeLine("\n## Advanced Configuration\n")
-
-      ConsoleOutput.writeLine(
-        "Name | Description | Default Value | Applicable at | Since Version")
-      ConsoleOutput.writeLine(
-        "-----|-------------|--------------|---------------|--------------")
-    } else {
-      ConsoleOutput.writeLine("Advanced cuDF Plugin Configs:")
-    }
-    val allConfs = registeredConfs.clone()
-    allConfs.append(RapidsPrivateUtil.getPrivateConfigs(): _*)
-    val outputConfs = allConfs.filterNot(_.isCommonlyUsed)
-    outputConfs.sortBy(_.key).foreach(_.help(asTable))
-    if (asTable) {
-      ConsoleOutput.writeLine("")
-      // scalastyle:off line.size.limit
-      ConsoleOutput.writeLine("""## Supported GPU Operators and Fine Tuning
-        |The cuDF plugin can be configured to enable or disable specific
-        |GPU accelerated expressions.  Enabled expressions are candidates for GPU execution. If the
-        |expression is configured as disabled, the accelerator plugin will not attempt replacement,
-        |and it will run on the CPU.
-        |
-        |Please leverage the [`spark.cudf.sql.explain`](#sql.explain) setting to get
-        |feedback from the plugin as to why parts of a query may not be executing on the GPU.
-        |
-        |**NOTE:** Setting
-        |[`spark.cudf.sql.incompatibleOps.enabled=true`](#sql.incompatibleOps.enabled)
-        |will enable all the settings in the table below which are not enabled by default due to
-        |incompatibilities.""".stripMargin)
-      // scalastyle:on line.size.limit
-
-      printToggleHeaderWithSqlFunction("Expressions\n")
-    }
-    GpuOverrides.expressions.values.toSeq.sortBy(_.tag.toString).foreach { rule =>
-      val sqlFunctions =
-        ConfHelper.getSqlFunctionsForClass(rule.tag.runtimeClass).map(_.mkString(", "))
-
-      // this is only for formatting, this is done to ensure the table has a column for a
-      // row where there isn't a SQL function
-      rule.confHelp(asTable, Some(sqlFunctions.getOrElse(" ")))
-    }
-    if (asTable) {
-      printToggleHeader("Execution\n")
-    }
-    GpuOverrides.execs.values.toSeq.sortBy(_.tag.toString).foreach(_.confHelp(asTable))
-    if (asTable) {
-      printToggleHeader("Commands\n")
-    }
-    GpuOverrides.commonRunnableCmds.values.toSeq.sortBy(_.tag.toString).foreach(_.confHelp(asTable))
-    if (asTable) {
-      printToggleHeader("Scans\n")
-    }
-    GpuOverrides.scans.values.toSeq.sortBy(_.tag.toString).foreach(_.confHelp(asTable))
-    if (asTable) {
-      printToggleHeader("Partitioning\n")
-    }
-    GpuOverrides.parts.values.toSeq.sortBy(_.tag.toString).foreach(_.confHelp(asTable))
-  }
-  def main(args: Array[String]): Unit = {
-    // Include the configs in PythonConfEntries
-    com.nvidia.spark.rapids.python.PythonConfEntries.init()
-    val configs = new FileOutputStream(new File(args(0)))
-    Console.withOut(configs) {
-      Console.withErr(configs) {
-        RapidsConf.helpCommon(true)
-      }
-    }
-    val advanced = new FileOutputStream(new File(args(1)))
-    Console.withOut(advanced) {
-      Console.withErr(advanced) {
-        RapidsConf.helpAdvanced(true)
       }
     }
   }
@@ -508,13 +323,13 @@ object RapidsConf extends Logging with RapidsConfEntries {
       new FileIOConfig(impl, util.Collections.emptyIterator())
     } else {
       new FileIOConfig(impl,
-        TrampolineUtil.getPrefixedSqlConfs(
+        UnshimmedTrampolineUtil.getPrefixedSqlConfs(
           conf, FileIOConfig.PREFIX, CudfConfKeys.legacyKey(FileIOConfig.PREFIX)).iterator.asJava)
     }
   }
 }
 
-class RapidsConf(rawConf: Map[String, String]) extends Logging {
+class RapidsConf(rawConf: Map[String, String]) {
 
   import ConfHelper._
   import RapidsConf._
@@ -727,7 +542,7 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
           "the ASYNC allocator")
       }
       if (fallbackMessage.isDefined) {
-        logWarning(s"${fallbackMessage.get}, falling back to ARENA")
+        log.warn(s"${fallbackMessage.get}, falling back to ARENA")
         pool = "ARENA"
       }
     }
@@ -893,7 +708,7 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
     val values = get(MULTITHREAD_READ_NUM_THREADS) +: deprecatedConfs.flatMap { deprecatedConf =>
       val confValue = get(deprecatedConf)
       confValue.foreach { _ =>
-        logWarning(s"$deprecatedConf is deprecated, use $MULTITHREAD_READ_NUM_THREADS. " +
+        log.warn(s"$deprecatedConf is deprecated, use $MULTITHREAD_READ_NUM_THREADS. " +
           "Conflicting multithreaded read thread count settings will use the largest value.")
       }
       confValue
