@@ -40,6 +40,11 @@ maven distribution and the [test script](../../../jenkins/databricks/test.sh)
 caches the spark distribution in `/dbfs/cached_jars`. Maven resolves project
 dependencies on the driver.
 
+The `CI_PART1` build of each runtime in `UNIT_TEST_RUNTIMES` ([workload.py](workload.py),
+currently DBR 17.3) also runs the Scala unit tests in `tests/`, as Blossom does.
+That build gets `UNIT_TEST_MINUTES` more time, and it fails unless the ScalaTest
+JUnit reports show executed cases and no failures.
+
 The [part 2 module list](../../../jenkins/databricks/premerge-part2-modules.txt)
 moves whole test files out of part 1 for supervised source premerge runs. Compare
 test-phase durations within each runtime when adjusting it. SSH and manual jobs keep their

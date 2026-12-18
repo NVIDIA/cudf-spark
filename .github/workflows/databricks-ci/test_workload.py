@@ -176,7 +176,12 @@ class WorkloadTest(unittest.TestCase):
                         patch.object(workload, "driver_payload", wraps=workload.driver_payload) as render, \
                         patch.object(workload, "run_driver") as remote:
                     for phase, report, expected in [
-                            ("build", {"ok": True, "exit": 0, "stage": "complete"}, 0),
+                            # The 17.3 CI_PART1 build also runs the Scala unit tests.
+                            ("build", {"ok": True, "exit": 0, "stage": "complete", "unit_junit": [5, 1, 0]}, 0),
+                            ("build", {"ok": True, "exit": 0, "stage": "complete"}, 1),
+                            ("build", {"ok": True, "exit": 0, "stage": "complete", "unit_junit": [2, 2, 0]}, 1),
+                            ("build", {"ok": True, "exit": 0, "stage": "complete", "unit_junit": [5, 0, 1]}, 1),
+                            ("build", {"ok": False, "exit": 42, "stage": "build", "unit_junit": [5, 0, 1]}, 42),
                             ("test", {"ok": True, "exit": 0, "stage": "complete", "junit": [3, 1, 0],
                                       "ready": ["databricks", "upstream"]}, 0),
                             ("test", {"ok": True, "exit": 0, "stage": "complete", "junit": [3, 3, 0],
@@ -189,6 +194,9 @@ class WorkloadTest(unittest.TestCase):
                         self.assertEqual(remote.call_args.kwargs["label"], phase)
                         payload = remote.call_args.args[1]
                         self.assertEqual(render.call_args.args[0].get("test_type"), "pre-commit" if phase == "test" else None)
+                        self.assertEqual(render.call_args.args[0].get("unit_tests"), True if phase == "build" else None)
+                        self.assertEqual(remote.call_args.kwargs["deadline_seconds"],
+                                         (95 + workload.UNIT_TEST_MINUTES) * 60 if phase == "build" else 275 * 60)
                         self.assertNotIn("fixture-control-only", payload)
                         self.assertNotIn("stage_archive", payload)
                         self.assertEqual(hashlib.sha256(payload.encode()).hexdigest(), remote.call_args.args[2])
@@ -202,6 +210,30 @@ class WorkloadTest(unittest.TestCase):
                     remote.side_effect = RuntimeError("ambiguous HTTPS launch")
                     with self.assertRaisesRegex(RuntimeError, "ambiguous"):
                         workload.run_workload("test", env, "owned", self.tmp, source)
+
+    def test_unit_tests_run_only_in_the_selected_runtime_part1_build(self):
+        source = {"revision": "a" * 40, "submodules": dict.fromkeys(workload.SUBMODULES, "b" * 40)}
+        profiles = {"aws2": dict(host="https://sample.cloud.databricks.com", driver="gpu", worker="gpu",
+                                 creator_user_name="owned")}
+        secrets = {"DATABRICKS_PROFILES_JSON": json.dumps(profiles), "TEST_TYPE": "pre-commit", "aws2": "fixture"}
+        build_report = {"ok": True, "exit": 0, "stage": "complete"}
+        empty = {"stdout": [], "stderr": [], "diagnostics": []}
+        with patch.dict(os.environ, secrets, clear=True), \
+                patch.object(workload, "workspace_api"), patch.object(workload, "command_context"), \
+                patch.object(workload, "driver_payload", wraps=workload.driver_payload) as render, \
+                patch.object(workload, "run_driver", return_value=(build_report, empty)) as remote:
+            for runtime, mode, targets, unit_tests in [
+                    ("17.3", "CI_PART1", None, True), ("17.3", "CI_PART2", None, False),
+                    ("18.3", "CI_PART1", None, False), ("17.3", "BUILD_ONLY", None, False),
+                    ("17.3", "TARGETED", ["csv_test.py::test_a"], False)]:
+                with self.subTest(runtime=runtime, mode=mode), redirect_stdout(io.StringIO()):
+                    env = workload.attempt_env("aws2", runtime, "4.0.0", mode, False, self.tmp, targets=targets)
+                    env["DATABRICKS_CLUSTER_ID"] = "owned"
+                    self.assertEqual(workload.run_workload("build", env, "owned", self.tmp, source),
+                                     1 if unit_tests else 0)
+                    self.assertEqual(render.call_args.args[0].get("unit_tests"), True if unit_tests else None)
+                    self.assertEqual(remote.call_args.kwargs["deadline_seconds"],
+                                     (95 + (workload.UNIT_TEST_MINUTES if unit_tests else 0)) * 60)
 
     def test_driver_progress_and_timeout_name_only_the_current_phase(self):
         for phase in ("build", "test"):
@@ -335,6 +367,61 @@ sys.exit(int(sys.argv[1]))
                     result = driver.run_phase(plan, files, work)
                 self.assertEqual(result["exit"], product_rc)
                 self.assertIn("building", snapshot(work, True, result["ok"])["stdout"])
+
+    def test_driver_build_runs_unit_tests_and_requires_their_reports(self):
+        source = {"revision": "a" * 40, "submodules": dict.fromkeys(workload.SUBMODULES, "b" * 40)}
+        files = {"capture.py": Path(capture_console.__file__).read_text()}
+        reports = "scala2.13/tests/target/spark400db173/surefire-reports/wave-1"
+        good = '<testsuite><testcase name="a"/><testcase name="b"><skipped/></testcase></testsuite>'
+        for unit_tests, evidence, product_rc, expected_rc, expected_counts in [
+                (True, good, 0, 0, [2, 1, 0]),
+                (True, '<testsuite><testcase name="a"><failure/></testcase></testsuite>', 0, 1, [1, 0, 1]),
+                (True, '<testsuite><testcase name="a"><skipped/></testcase></testsuite>', 0, 1, [1, 1, 0]),
+                (True, None, 0, 1, [0, 0, 0]),
+                (True, good, 42, 42, [2, 1, 0]),
+                (True, "SYMLINK", 0, 1, None),
+                (False, None, 0, 0, None)]:
+            with self.subTest(unit_tests=unit_tests, evidence=evidence, product_rc=product_rc), \
+                    tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
+                home = Path(tmp).resolve()
+                version = home / "version"
+                version.write_text("17.3")
+                work = home / "work"
+                work.mkdir()
+                tree = home / "source"
+                # Assert what the pinned build launcher receives, not just what the controller sends.
+                script = ('test -z "${DATABRICKS_TOKEN:-}${DBFS_CACHE_DIR:-}" || exit 99\n'
+                          f'[[ "${{RUN_UNIT_TESTS:-false}}" == "{str(unit_tests).lower()}" ]] || exit 98\n')
+                if evidence == "SYMLINK":
+                    target = home / "outside.xml"
+                    target.write_text(good)
+                    script += f"mkdir -p {reports} && ln -s '{target}' {reports}/TEST-Linked.xml\n"
+                elif evidence is not None:
+                    script += f"mkdir -p {reports} && echo '{evidence}' > {reports}/TEST-Suite.xml\n"
+                script += f"exit {product_rc}"
+                plan = dict(phase="build", mode="CI_PART1", reduced=False, runtime="17.3", spark="4.0.0",
+                            source=dict(source, revision=commit_launchers(tree, {"build.sh": script})))
+                if unit_tests:
+                    plan["unit_tests"] = True
+                with patch.multiple(driver, HOME=home, SOURCE=tree, DBR_VERSION=version), \
+                        patch.object(driver, "checkout"), \
+                        patch.object(driver.subprocess, "run", wraps=subprocess.run) as run, \
+                        patch.dict(os.environ, DATABRICKS_TOKEN="host-only"):
+                    result = driver.run_phase(plan, files, work)
+                self.assertEqual(result["exit"], expected_rc)
+                self.assertEqual(result["ok"], expected_rc == 0)
+                self.assertEqual(result.get("unit_junit"), expected_counts)
+                self.assertEqual("unit_junit" in result, unit_tests)
+                if expected_rc == 1:
+                    self.assertEqual(result["stage"], "junit")
+                budget = (75 + (driver.UNIT_TEST_MINUTES if unit_tests else 0)) * 60
+                self.assertIn(budget, [c.kwargs.get("timeout") for c in run.call_args_list])
+        for invalid in (dict(unit_tests="true"), dict(unit_tests=True, mode="CI_PART2"),
+                        dict(unit_tests=True, mode="BUILD_ONLY"),
+                        dict(unit_tests=True, phase="test", test_type="pre-commit")):
+            plan = dict(phase="build", mode="CI_PART1", reduced=False, runtime="17.3", spark="4.0.0", source=source)
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "Invalid phase inputs"):
+                driver.run_phase({**plan, **invalid}, files, self.tmp)
 
     def test_console_bounds_and_unavailable_receipt(self):
         receipt = self.tmp / "console.json"

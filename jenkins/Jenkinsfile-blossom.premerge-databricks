@@ -150,7 +150,8 @@ pipeline {
     } // end of stages
 } // end of pipeline
 
-// Run the Scala unit tests once per pre-merge run, on the runtimes where they pass (#1320)
+// Run the Scala unit tests once per pre-merge run, on the runtimes where they pass (#1320).
+// Keep in sync with UNIT_TEST_RUNTIMES in .github/workflows/databricks-ci/workload.py.
 boolean runUnitTests(String dbRuntime) {
     return params.TEST_MODE == 'CI_PART1' && dbRuntime == '17.3'
 }

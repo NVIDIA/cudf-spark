@@ -57,7 +57,10 @@
 - Keep reusable HTTPS transport under [jenkins/databricks](../../../jenkins/databricks/);
   GitHub selection, attempt reporting and orphan cleanup belong here.
   Both test parts use pre-commit mode. Compare JUnit by runtime and pytest invocation;
-  a passing report must not hide an empty or all-skipped one.
+  a passing report must not hide an empty or all-skipped one. The same applies to the
+  Scala unit-test reports of the `CI_PART1` build. Keep `UNIT_TEST_RUNTIMES` in
+  [workload.py](workload.py) in sync with `runUnitTests` in the
+  [Blossom Jenkinsfile](../../../jenkins/Jenkinsfile-blossom.premerge-databricks).
   The existing build and test scripts select and cache the Maven and Spark
   distributions in `/dbfs/cached_jars`. Do not duplicate their version list.
 - Run `python3 -m unittest discover -s .github/workflows/databricks-ci` and
