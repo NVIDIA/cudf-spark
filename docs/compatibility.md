@@ -341,9 +341,8 @@ use different timezones. A similar issue exists for writing dates as described
 [here](https://github.com/NVIDIA/cudf-spark/issues/139). GPU timestamp writes in UTC are supported
 from 1590 onward. Timestamps in the last 999 milliseconds before the Unix epoch are read one second
 later, matching the Apache ORC format behavior documented in
-[NVIDIA/cudf#23391](https://github.com/NVIDIA/cudf/pull/23391). In non-UTC timezones, timestamp
-writes fall back to CPU as tracked in
-[#15385](https://github.com/NVIDIA/cudf-spark/issues/15385).
+[NVIDIA/cudf#23391](https://github.com/NVIDIA/cudf/pull/23391). For GPU timestamp writes in
+non-UTC timezones, see [Writing ORC Files](#writing-orc-files).
 
 ORC writes containing `DATE` columns, including nested `DATE` columns, use the CPU writer by
 default. The cuDF ORC writer does not record calendar metadata in the file footer, so readers
@@ -388,7 +387,7 @@ E        at org.apache.spark.sql.execution.datasources.orc.OrcUtils$.createAggIn
 The Spark community is planning to work on a runtime fallback to read from actual rows when ORC
 file-statistics are missing (see [SPARK-34960 discussion](https://issues.apache.org/jira/browse/SPARK-34960)).
 
-*Writing ORC Files*
+### Writing ORC Files
 
 Timestamp writes use the JVM default timezone, independently of `spark.sql.session.timeZone`,
 to match the Apache ORC writer. Named timezones such as `Asia/Shanghai` and `America/New_York`
