@@ -105,7 +105,7 @@ Start with libcudf column APIs before writing custom kernels. Use custom CUDA ke
 - Use the output MR for returned columns when the API exposes one; use `cudf::get_current_device_resource_ref()` for short-lived temporary buffers.
 - Use RMM pinned memory for large host buffers. Small CPU-only metadata may use normal C++ containers.
 
-Example allocating CUB scratch buffers through the active RMM memory resource:
+Example allocating CUB scratch buffers through the current device's memory resource:
 
 ```cpp
 #include <cuda/buffer>
