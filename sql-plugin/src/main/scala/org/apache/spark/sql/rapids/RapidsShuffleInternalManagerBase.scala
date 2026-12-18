@@ -467,11 +467,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
               writer.getPartitionWriter(currentPartitionToWrite).openStream().close()
               currentPartitionToWrite += 1
             case ReadyRecord(recordQueue) =>
-              if (outputStream == null) {
-                outputStream = openPartitionStream(writer, currentPartitionToWrite)
-              }
               writeRecord(recordQueue)
             case FinishedPartition =>
+              if (outputStream == null) {
+                // No record of this partition had bytes, so it stays empty.
+                writer.getPartitionWriter(currentPartitionToWrite).openStream().close()
+              }
               closeOutputStream()
               partitionRecords.remove(currentPartitionToWrite)
               currentPartitionToWrite += 1
@@ -536,6 +537,11 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         record = queue.peek().get()
         buffer = record.buffer
         if (record.compressedSize > 0) {
+          // Opened at the first bytes, since an encrypted stream writes its IV when opened and
+          // the threaded reader rejects a non-empty block with no batch.
+          if (outputStream == null) {
+            outputStream = openPartitionStream(writer, currentPartitionToWrite)
+          }
           outputStream.write(buffer.getBuf, 0, record.compressedSize.toInt)
         }
         queue.poll()

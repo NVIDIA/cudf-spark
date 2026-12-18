@@ -114,6 +114,24 @@ class FailKeyZeroTestColumnarBatchSerializer extends TestColumnarBatchSerializer
   }
 }
 
+// Writes nothing for the records whose key is in zeroByteKeys. The plugin's serializers write a
+// header for every batch or throw, so this only checks what the writer does if one did not.
+class ZeroByteKeysTestColumnarBatchSerializer(zeroByteKeys: Set[Int])
+    extends TestColumnarBatchSerializer {
+  override def newInstance(): SerializerInstance = new TestColumnarBatchSerializerInstance() {
+    override def serializeStream(s: OutputStream): SerializationStream =
+      new TestColumnarBatchSerializationStream(s) {
+        private var skip = false
+        override def writeKey[T: ClassTag](key: T): SerializationStream = {
+          skip = zeroByteKeys.contains(key.asInstanceOf[Int])
+          if (skip) this else super.writeKey(key)
+        }
+        override def writeValue[T: ClassTag](value: T): SerializationStream =
+          if (skip) this else super.writeValue(value)
+      }
+  }
+}
+
 class OutOfOrderTestColumnarBatchSerializer(
     firstStarted: CountDownLatch,
     secondSerialized: CountDownLatch,
@@ -878,6 +896,29 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       writer.write(createTestRecords(keys.iterator))
       writer.stop(true)
       assertOutputReadsBack(writer, manager, keys)
+    }
+  }
+
+  // Without compression, a record the serializer writes nothing for is 0 bytes. Partition 3
+  // holds only such records, so it must stay 0 bytes rather than hold an initialization vector:
+  // a reducer fetches every non-empty block, and the threaded reader rejects one with no batch.
+  // Partition 5 mixes them with records that have data, starting with a 0-byte record.
+  for {
+    encrypted <- Seq(false, true)
+    (layout, keys) <- Seq(
+      "one batch" -> Seq(1, 3, 10, 5, 12, 19, 6),
+      // Batches 3,5 | 1,10,12,19: the first batch has only 0-byte records.
+      "two batches" -> Seq(3, 5, 1, 10, 12, 19))
+  } {
+    test(s"io encryption=$encrypted: $layout, a partition of only 0-byte records stays empty") {
+      val zeroByteKeys = Set(3, 10, 5, 19)
+      val manager = useShuffleOutput(codec = None, encrypted)
+      when(dependency.serializer).thenReturn(
+        new ZeroByteKeysTestColumnarBatchSerializer(zeroByteKeys))
+      val writer = createWriter()
+      writer.write(createTestRecords(keys.iterator))
+      writer.stop(true)
+      assertOutputReadsBack(writer, manager, keys.filterNot(zeroByteKeys))
     }
   }
 
