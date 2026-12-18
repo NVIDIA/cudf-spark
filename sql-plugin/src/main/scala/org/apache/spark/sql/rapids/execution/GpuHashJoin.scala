@@ -182,73 +182,6 @@ object JoinImpl {
   }
 
   /**
-   * Applies the AST filter to the inner gather maps result.
-   * Detects how the AST is compiled based on earlier rules.
-   * This is fragile and needs to be used with caution. This is
-   * not the same for all paths through the join code.
-   * @param inner the set of maps to filter
-   * @param leftTable the left AST related columns
-   * @param rightTable the right AST related columns
-   * @param compiledCondition the condition
-   * @param joinType the type of join being done
-   * @param buildSide the build side of the join
-   * @return a new set of filtered gather maps
-   */
-  def filterInnerJoinWithASTSwapByJoinTypeAndBuildSide(
-      inner: GatherMapsResult,
-      leftTable: Table,
-      rightTable: Table,
-      compiledCondition: CompiledExpression,
-      joinType: JoinType,
-      buildSide: GpuBuildSide): GatherMapsResult = {
-    // For the AST to work properly we have to match the rules that the condition was compiled for
-    // InnerLike && GpuBuildRight | LeftOuter | LeftSemi | LeftAnti =>
-    //   LEFT, RIGHT
-    // InnerLike && GpuBuildLeft | RightOuter=>
-    //   RIGHT, LEFT
-    val conditionCompiledRightLeft = joinType match {
-      case _: InnerLike if buildSide == GpuBuildLeft => true
-      case RightOuter => true
-      case _ => false
-    }
-    if (conditionCompiledRightLeft) {
-      filterInnerJoinWithSwappedAST(inner, leftTable, rightTable, compiledCondition)
-    } else {
-      filterInnerJoinWithAST(inner, leftTable, rightTable, compiledCondition)
-    }
-  }
-
-  /**
-   * Applies the AST filter to the inner gather maps result.
-   * Detects how the AST is compiled based on earlier rules.
-   * This is fragile and needs to be used with caution. This is
-   * not the same for all paths through the join code.
-   * @param inner the set of maps to filter
-   * @param leftTable the left AST related columns
-   * @param rightTable the right AST related columns
-   * @param compiledCondition the condition
-   * @param subJoinType the type of join being done
-   * @return a new set of filtered gather maps
-   */
-  def filterInnerJoinWithASTSwapBySubJoinType(inner: GatherMapsResult,
-                                              leftTable: Table,
-                                              rightTable: Table,
-                                              compiledCondition: CompiledExpression,
-                                              subJoinType: JoinType) = {
-    // For AST to work we have to match the order of the left and right tables
-    // that it was compiled for
-    // In this case it is
-    // subJoinType == LeftOuter | Inner => LEFT, RIGHT
-    // subJoinType == RightOuter => RIGHT, LEFT
-    // But that is not consistent everywhere
-    if (subJoinType == RightOuter) {
-      filterInnerJoinWithSwappedAST(inner, leftTable, rightTable, compiledCondition)
-    } else {
-      filterInnerJoinWithAST(inner, leftTable, rightTable, compiledCondition)
-    }
-  }
-
-  /**
    * Convert the results of an inner join to a left outer join
    * @param inner the inner join results
    * @param leftRowCount the number of rows in the left hand table
@@ -407,95 +340,6 @@ object JoinImpl {
     val arrayRet = Table.mixedInnerJoinGatherMaps(leftKeys, rightKeys, leftTable, rightTable,
       compiledCondition, nullEquality)
     GatherMapsResult(arrayRet(0), arrayRet(1))
-  }
-
-  /**
-   * Do an inner hash join with build side selection based on the config.
-   *
-   * @param leftKeys the left equality join keys
-   * @param rightKeys the right equality join keys
-   * @param compareNullsEqual true if nulls should be compared as equal
-   * @param buildSideSelection the build side selection strategy (AUTO, FIXED, or SMALLEST)
-   * @param suggestedBuildSide the suggested build side from the query plan. This is only used
-   *                           directly when buildSideSelection is FIXED. For AUTO or SMALLEST
-   *                           strategies, this serves as a hint but the actual physical build side
-   *                           will be determined dynamically based on row counts. The returned
-   *                           gather maps maintain consistent left/right semantics regardless of
-   *                           which physical build side is chosen.
-   * @return the gather maps to use
-   */
-  def innerHashJoin(leftKeys: Table, rightKeys: Table,
-                    compareNullsEqual: Boolean,
-                    buildSideSelection: JoinBuildSideSelection.JoinBuildSideSelection,
-                    suggestedBuildSide: GpuBuildSide): GatherMapsResult = {
-    // Select the physical build side for the join algorithm based on the strategy.
-    // This may differ from suggestedBuildSide when using AUTO or SMALLEST strategies.
-    val selectedBuildSide = JoinBuildSideSelection.selectPhysicalBuildSide(
-      buildSideSelection, suggestedBuildSide, leftKeys.getRowCount, rightKeys.getRowCount)
-    selectedBuildSide match {
-      case GpuBuildLeft => innerHashJoinBuildLeft(leftKeys, rightKeys, compareNullsEqual)
-      case GpuBuildRight => innerHashJoinBuildRight(leftKeys, rightKeys, compareNullsEqual)
-    }
-  }
-
-  /**
-   * Do an inner sort join with the build table as the left table.
-   * @param leftKeys the left equality join keys
-   * @param rightKeys the right equality join keys
-   * @param compareNullsEqual true if nulls should be compared as equal
-   * @return the gather maps to use
-   */
-  def innerSortJoinBuildLeft(leftKeys: Table, rightKeys: Table,
-                             compareNullsEqual: Boolean): GatherMapsResult = {
-    // The build table is always the right table, so switch the tables passed in
-    val arrayRet = JoinPrimitives.sortMergeInnerJoin(rightKeys, leftKeys,
-      false, compareNullsEqual)
-    // Then switch the gather maps result
-    GatherMapsResult(arrayRet(1), arrayRet(0))
-  }
-
-  /**
-   * Do an inner sort join with the build table as the right table.
-   * @param leftKeys the left equality join keys
-   * @param rightKeys the right equality join keys
-   * @param compareNullsEqual true if nulls should be compared as equal
-   * @return the gather maps to use
-   */
-  def innerSortJoinBuildRight(leftKeys: Table, rightKeys: Table,
-                              compareNullsEqual: Boolean): GatherMapsResult = {
-    // The build table is always the right table
-    val arrayRet = JoinPrimitives.sortMergeInnerJoin(leftKeys, rightKeys,
-      false, compareNullsEqual)
-    GatherMapsResult(arrayRet(0), arrayRet(1))
-  }
-
-  /**
-   * Do an inner sort join with build side selection based on the config.
-   *
-   * @param leftKeys the left equality join keys
-   * @param rightKeys the right equality join keys
-   * @param compareNullsEqual true if nulls should be compared as equal
-   * @param buildSideSelection the build side selection strategy (AUTO, FIXED, or SMALLEST)
-   * @param suggestedBuildSide the suggested build side from the query plan. This is only used
-   *                           directly when buildSideSelection is FIXED. For AUTO or SMALLEST
-   *                           strategies, this serves as a hint but the actual physical build side
-   *                           will be determined dynamically based on row counts. The returned
-   *                           gather maps maintain consistent left/right semantics regardless of
-   *                           which physical build side is chosen.
-   * @return the gather maps to use
-   */
-  def innerSortJoin(leftKeys: Table, rightKeys: Table,
-                    compareNullsEqual: Boolean,
-                    buildSideSelection: JoinBuildSideSelection.JoinBuildSideSelection,
-                    suggestedBuildSide: GpuBuildSide): GatherMapsResult = {
-    // Select the physical build side for the join algorithm based on the strategy.
-    // This may differ from suggestedBuildSide when using AUTO or SMALLEST strategies.
-    val selectedBuildSide = JoinBuildSideSelection.selectPhysicalBuildSide(
-      buildSideSelection, suggestedBuildSide, leftKeys.getRowCount, rightKeys.getRowCount)
-    selectedBuildSide match {
-      case GpuBuildLeft => innerSortJoinBuildLeft(leftKeys, rightKeys, compareNullsEqual)
-      case GpuBuildRight => innerSortJoinBuildRight(leftKeys, rightKeys, compareNullsEqual)
-    }
   }
 
   /**
@@ -726,6 +570,8 @@ object JoinImpl {
 }
 
 object GpuHashJoin {
+  private[execution] final val INNER_HASH_WITH_POST_STRATEGY = "INNER_HASH_WITH_POST strategy"
+
   /**
    * Captures the normalized join condition and child plans after extracting any non-AST
    * expressions that can be safely computed on one side of the join.
@@ -742,7 +588,7 @@ object GpuHashJoin {
       right: SparkPlan,
       finalProjectList: Option[List[NamedExpression]]) {
     def projectIfNeeded(joinExec: GpuExec): GpuExec = {
-      finalProjectList.map(GpuProjectExec(_, joinExec)).getOrElse(joinExec)
+      finalProjectList.map(GpuProjectExec(_, joinExec)()).getOrElse(joinExec)
     }
   }
 
@@ -801,9 +647,9 @@ object GpuHashJoin {
       val (remains, leftExpr, rightExpr) =
         AstUtil.extractNonAstFromJoinCond(conditionMeta, left.output, right.output)
       val leftChild =
-        if (leftExpr.nonEmpty) GpuProjectExec(leftExpr ++ left.output.toList, left) else left
+        if (leftExpr.nonEmpty) GpuProjectExec(leftExpr ++ left.output.toList, left)() else left
       val rightChild =
-        if (rightExpr.nonEmpty) GpuProjectExec(rightExpr ++ right.output.toList, right) else right
+        if (rightExpr.nonEmpty) GpuProjectExec(rightExpr ++ right.output.toList, right)() else right
       val finalProjectList = if (leftExpr.isEmpty && rightExpr.isEmpty) {
         None
       } else {
@@ -1028,202 +874,6 @@ object GpuHashJoin {
   }
 }
 
-/**
- * Enumeration of join strategies that can be used for join operations.
- */
-object JoinStrategy extends Enumeration {
-  type JoinStrategy = Value
-  /**
-   * AUTO: Use heuristics to automatically determine the best join strategy.
-   * This is the default and will evolve over time as we add more heuristics.
-   */
-  val AUTO = Value("AUTO")
-  /**
-   * INNER_HASH_WITH_POST: Force inner hash join with post-processing to convert to other
-   * join types and apply join filtering. This performs an inner hash join first, then
-   * applies post-processing transformations to produce the desired join type (e.g., left outer,
-   * semi, anti) and applies any conditional filters.
-   */
-  val INNER_HASH_WITH_POST = Value("INNER_HASH_WITH_POST")
-  /**
-   * INNER_SORT_WITH_POST: Force inner sort-merge join with post-processing to convert to other
-   * join types and apply join filtering. This performs an inner sort-merge join first, then
-   * applies post-processing transformations to produce the desired join type. Falls back to
-   * INNER_HASH_WITH_POST when ARRAY or STRUCT key types are present.
-   */
-  val INNER_SORT_WITH_POST = Value("INNER_SORT_WITH_POST")
-  /**
-   * HASH_ONLY: Force the use of traditional hash join only.
-   */
-  val HASH_ONLY = Value("HASH_ONLY")
-
-  /**
-   * Select the effective join strategy based on heuristics.
-   *
-   * Heuristics applied when strategy is AUTO:
-   * 1. For conditional joins (with AST) when join type is INNER, LEFT_OUTER, or RIGHT_OUTER:
-   *    Use INNER_HASH_WITH_POST as it provides better performance.
-   * 2. For unconditional LEFT_OUTER/RIGHT_OUTER joins when build side selection is AUTO or 
-   *    SMALLEST:
-   *    If the smaller side is NOT the fixed build side, switch to INNER_HASH_WITH_POST
-   *    to enable dynamic build side selection.
-   *
-   * @param configuredStrategy the strategy from the config
-   * @param joinType the type of join being performed
-   * @param hasCondition whether the join has an AST condition
-   * @param buildSideSelection the build side selection strategy
-   * @param leftRowCount the row count of the left side
-   * @param rightRowCount the row count of the right side
-   * @return the effective strategy to use
-   */
-  def selectStrategy(
-      configuredStrategy: JoinStrategy,
-      joinType: JoinType,
-      hasCondition: Boolean,
-      buildSideSelection: JoinBuildSideSelection.JoinBuildSideSelection,
-      leftRowCount: Long,
-      rightRowCount: Long): JoinStrategy = {
-    if (configuredStrategy != AUTO) {
-      // If not AUTO, use the configured strategy as-is
-      configuredStrategy
-    } else if (hasCondition) {
-      // Conditional joins with INNER, LEFT_OUTER, or RIGHT_OUTER,
-      // INNER_HASH_WITH_POST provides better performance
-      joinType match {
-        case _: InnerLike | LeftOuter | RightOuter =>
-          INNER_HASH_WITH_POST
-        case _ =>
-          // Fall through to dynamic build side heuristic
-          selectStrategyForDynamicBuildSide(joinType, hasCondition, buildSideSelection, 
-            leftRowCount, rightRowCount)
-      }
-    } else {
-      selectStrategyForDynamicBuildSide(joinType, hasCondition, buildSideSelection, 
-        leftRowCount, rightRowCount)
-    }
-  }
-
-  /**
-   * Selects a join strategy that may enable dynamic build side selection for outer joins.
-   * For unconditional LEFT_OUTER/RIGHT_OUTER joins when build side selection is AUTO or SMALLEST,
-   * if the smaller side is not the fixed build side, switches to INNER_HASH_WITH_POST to allow
-   * the inner join to dynamically select the optimal (smaller) build side.
-   */
-  private def selectStrategyForDynamicBuildSide(
-      joinType: JoinType,
-      hasCondition: Boolean,
-      buildSideSelection: JoinBuildSideSelection.JoinBuildSideSelection,
-      leftRowCount: Long,
-      rightRowCount: Long): JoinStrategy = {
-    if (!hasCondition && 
-        (buildSideSelection == JoinBuildSideSelection.AUTO || 
-         buildSideSelection == JoinBuildSideSelection.SMALLEST)) {
-      joinType match {
-        case LeftOuter if leftRowCount < rightRowCount =>
-          // For LEFT OUTER, the data movement build side must be right (GpuBuildRight).
-          // But left is smaller, so we can benefit from dynamic physical build side selection.
-          INNER_HASH_WITH_POST
-        case RightOuter if rightRowCount < leftRowCount =>
-          // For RIGHT OUTER, the data movement build side must be left (GpuBuildLeft).
-          // But right is smaller, so we can benefit from dynamic physical build side selection.
-          INNER_HASH_WITH_POST
-        case _ =>
-          // Default: use HASH_ONLY (traditional hash join)
-          HASH_ONLY
-      }
-    } else {
-      // Default: use HASH_ONLY (traditional hash join)
-      HASH_ONLY
-    }
-  }
-}
-
-/**
- * Enumeration of build side selection strategies for join operations.
- */
-object JoinBuildSideSelection extends Enumeration {
-  type JoinBuildSideSelection = Value
-  /**
-   * AUTO: Use heuristics to automatically determine the best build side.
-   * This will consider whether there is a cached build side and the observed demand.
-   * Without a reusable build provider, AUTO selects the smaller side.
-   */
-  val AUTO = Value("AUTO")
-  /**
-   * FIXED: Use the build side as specified by the query plan.
-   * This preserves the original Spark behavior without any dynamic selection.
-   */
-  val FIXED = Value("FIXED")
-  /**
-   * SMALLEST: Always select the side with the smallest row count as the build side.
-   * This is determined on a batch-by-batch basis at join time.
-   */
-  val SMALLEST = Value("SMALLEST")
-
-  /**
-   * Determine the physical build side for a join operation based on the selection strategy.
-   *
-   * This selects which side the join algorithm will use as its build table, which may differ
-   * from the data movement build side (which side was materialized/buffered/broadcast).
-   *
-   * @param selection the build side selection strategy (AUTO, FIXED, or SMALLEST)
-   * @param planBuildSide the build side from the query plan (used for FIXED, or as a hint for
-   *                      AUTO/SMALLEST strategies)
-   * @param leftRowCount the row count of the left side
-   * @param rightRowCount the row count of the right side
-   * @return the physical build side for the join algorithm to use
-   */
-  def selectPhysicalBuildSide(
-      selection: JoinBuildSideSelection,
-      planBuildSide: GpuBuildSide,
-      leftRowCount: Long,
-      rightRowCount: Long): GpuBuildSide = {
-    selection match {
-      case FIXED => planBuildSide
-      case AUTO | SMALLEST =>
-        // This is the ordinary non-cache-aware choice. Providers may override AUTO afterward.
-        if (leftRowCount < rightRowCount) GpuBuildLeft else GpuBuildRight
-    }
-  }
-}
-
-/**
- * Options to control join behavior.
- * @param strategy the join strategy to use (AUTO, INNER_HASH_WITH_POST, INNER_SORT_WITH_POST,
- *                 or HASH_ONLY)
- * @param buildSideSelection the build side selection strategy (AUTO, FIXED, or SMALLEST)
- * @param targetSize the target batch size in bytes for the join operation
- * @param logCardinalityEnabled whether to log cardinality statistics for debugging
- * @param sizeEstimateThreshold the threshold used to decide when to skip the expensive join
- *                              output size estimation (defaults to 0.75)
- */
-case class JoinOptions(
-    strategy: JoinStrategy.JoinStrategy,
-    buildSideSelection: JoinBuildSideSelection.JoinBuildSideSelection,
-    targetSize: Long,
-    logCardinalityEnabled: Boolean,
-    sizeEstimateThreshold: Double)
-
-/**
- * Statistics for join cardinality logging to help diagnose performance issues.
- * @param leftRowCount number of rows on the left side
- * @param rightRowCount number of rows on the right side
- * @param leftDistinctCount distinct count of left join keys
- * @param rightDistinctCount distinct count of right join keys
- * @param leftNullCounts null counts for each left key column
- * @param rightNullCounts null counts for each right key column
- * @param leftKeyTypes data types of the left join keys
- * @param rightKeyTypes data types of the right join keys
- */
-case class JoinCardinalityStats(
-    leftRowCount: Long,
-    rightRowCount: Long,
-    leftDistinctCount: Long,
-    rightDistinctCount: Long,
-    leftNullCounts: Seq[Long],
-    rightNullCounts: Seq[Long],
-    leftKeyTypes: Seq[DataType],
-    rightKeyTypes: Seq[DataType])
 
 /**
  * Class to hold statistics on the build-side batch of a hash join.
@@ -1267,7 +917,6 @@ private[execution] sealed trait HashJoinPlan {
 
 private[execution] case class InnerHashPlan(
     targetJoinType: JoinType,
-    isFallback: Boolean = false,
     useExactForSizing: Boolean = true)
     extends HashJoinPlan {
   override val backendRequest: Option[BackendJoinRequest] = Some(BackendJoinRequest.Inner)
@@ -1286,10 +935,6 @@ private[execution] case class DistinctHashPlan(joinType: JoinType, buildSide: Gp
     extends HashJoinPlan {
   override val backendRequest: Option[BackendJoinRequest] =
     Some(BackendJoinRequest.Distinct(joinType, buildSide))
-}
-
-private[execution] case object SortJoinPlan extends HashJoinPlan {
-  override val backendRequest: Option[BackendJoinRequest] = None
 }
 
 private[execution] case object MixedJoinPlan extends HashJoinPlan {
@@ -1343,7 +988,7 @@ abstract class BaseHashJoinIterator(
    * For regular hash joins no state is required. Outer joins that preserve the build side
    * need to mark all the build-side rows as unmatched so that the finalization emits them.
    */
-  protected def onEmptyStream(): Unit = {}
+  protected def onEmptyStream(): Unit = { /* No state needed for regular hash joins */ }
 
   // We can cache the stats within an iterator because the build side is not changing
   protected lazy val buildStats: JoinBuildSideStats = buildStatsOpt
@@ -1460,19 +1105,6 @@ abstract class BaseHashJoinIterator(
       fallback
     }
     new HashJoinBatch(numJoinRows, plan, operation)
-  }
-
-  /**
-   * Check if sort join is supported for the given key expressions.
-   * Sort join does not support ARRAY or STRUCT types in join keys.
-   */
-  protected def isSortJoinSupported(keys: Seq[GpuExpression]): Boolean = {
-    !keys.exists { expr =>
-      expr.dataType match {
-        case _: ArrayType | _: StructType => true
-        case _ => false
-      }
-    }
   }
 
   /**
@@ -1813,16 +1445,6 @@ class HashJoinIterator(
         leftRowCount,
         rightRowCount) match {
         case JoinStrategy.INNER_HASH_WITH_POST => InnerHashPlan(joinType)
-        case JoinStrategy.INNER_SORT_WITH_POST =>
-          // Check if sort join is supported (no ARRAY/STRUCT types)
-          if (isSortJoinSupported(boundBuiltKeys) && isSortJoinSupported(boundStreamKeys)) {
-            SortJoinPlan
-          } else {
-            logWarning("INNER_SORT_WITH_POST strategy requested but join keys contain ARRAY or " +
-              "STRUCT types which are not supported for sort joins. Falling back to " +
-              "INNER_HASH_WITH_POST strategy.")
-            InnerHashPlan(joinType, isFallback = true)
-          }
         case _ => DirectHashPlan(joinType)
       }
     }
@@ -1847,10 +1469,9 @@ class HashJoinIterator(
               leftKeys, rightKeys, hashBatch.operation.get)
             logJoinCompletion()
             result
-          case plan: InnerHashPlan =>
+          case _: InnerHashPlan =>
             computeNonCondInnerHashWithPost(
-              leftKeys, rightKeys, hashBatch.operation.get, plan.isFallback)
-          case SortJoinPlan => computeNonCondInnerSortWithPost(leftKeys, rightKeys)
+              leftKeys, rightKeys, hashBatch.operation.get)
           case _: DirectHashPlan =>
             computeWithHashJoin(leftKeys, rightKeys, hashBatch.operation.get)
           case MixedJoinPlan =>
@@ -1874,37 +1495,15 @@ class HashJoinIterator(
   private def computeNonCondInnerHashWithPost(
       leftKeys: Table,
       rightKeys: Table,
-      operation: ResolvedHashJoin,
-      isFallback: Boolean): GatherMapsResult = {
-    val implName = if (isFallback) {
-      "INNER_HASH_WITH_POST (fallback from INNER_SORT_WITH_POST)"
-    } else {
-      "INNER_HASH_WITH_POST"
-    }
-    logJoinCardinality(leftKeys, rightKeys, implName)
+      operation: ResolvedHashJoin): GatherMapsResult = {
+    logJoinCardinality(leftKeys, rightKeys, "INNER_HASH_WITH_POST")
 
     val innerMaps = operation.execute(leftKeys, rightKeys)
 
     val leftRowCount = leftKeys.getRowCount
     val rightRowCount = rightKeys.getRowCount
     val result = convertInnerJoinMapsToTargetType(innerMaps, leftRowCount, rightRowCount,
-      joinType, "INNER_HASH_WITH_POST strategy")
-    logJoinCompletion()
-    result
-  }
-
-  private def computeNonCondInnerSortWithPost(
-      leftKeys: Table,
-      rightKeys: Table): GatherMapsResult = {
-    logJoinCardinality(leftKeys, rightKeys, "INNER_SORT_WITH_POST")
-    
-    val innerMaps = JoinImpl.innerSortJoin(leftKeys, rightKeys, compareNullsEqual,
-      joinOptions.buildSideSelection, buildSide)
-
-    val leftRowCount = leftKeys.getRowCount
-    val rightRowCount = rightKeys.getRowCount
-    val result = convertInnerJoinMapsToTargetType(innerMaps, leftRowCount, rightRowCount,
-      joinType, "INNER_SORT_WITH_POST strategy")
+      joinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
@@ -1969,24 +1568,12 @@ class ConditionalHashJoinIterator(
       rightRowCount) match {
       case JoinStrategy.INNER_HASH_WITH_POST =>
         InnerHashPlan(joinType, useExactForSizing = false)
-      case JoinStrategy.INNER_SORT_WITH_POST =>
-        // Check if sort join is supported (no ARRAY/STRUCT types)
-        if (isSortJoinSupported(boundBuiltKeys) && isSortJoinSupported(boundStreamKeys)) {
-          SortJoinPlan
-        } else {
-          logWarning("INNER_SORT_WITH_POST strategy requested but join keys contain ARRAY or " +
-            "STRUCT types which are not supported for sort joins. Falling back to " +
-            "INNER_HASH_WITH_POST strategy.")
-          InnerHashPlan(joinType, isFallback = true, useExactForSizing = false)
-        }
       case _ => MixedJoinPlan
     }
   }
 
   // The AST condition is compiled based on the selected plan.
   // - INNER_HASH_WITH_POST compiles for the backend's resolved physical build side.
-  // - INNER_SORT_WITH_POST compiles for the data-movement build side because post-filtering uses
-  //   stable left/right gather-map semantics regardless of a sort join's physical build side.
   // - Mixed InnerLike joins select a physical build side per batch and use the AST for that side.
   override protected def joinGathererLeftRight(
       leftKeys: Table,
@@ -2000,11 +1587,9 @@ class ConditionalHashJoinIterator(
         withResource(GpuColumnVector.from(rightData.getBatch)) { rightTable =>
           // Dispatch the selected plan for this batch and return the gatherer.
           val maps = hashBatch.plan match {
-            case plan: InnerHashPlan =>
+            case _: InnerHashPlan =>
               computeInnerHashWithPost(leftKeys, rightKeys, leftTable, rightTable,
-                hashBatch.operation.get, plan.isFallback)
-            case SortJoinPlan =>
-              computeInnerSortWithPost(leftKeys, rightKeys, leftTable, rightTable, nullEquality)
+                hashBatch.operation.get)
             case MixedJoinPlan =>
               computeWithMixedJoin(leftKeys, rightKeys, leftTable, rightTable, nullEquality)
             case other =>
@@ -2021,14 +1606,8 @@ class ConditionalHashJoinIterator(
       rightKeys: Table,
       leftTable: Table,
       rightTable: Table,
-      operation: ResolvedHashJoin,
-      isFallback: Boolean): GatherMapsResult = {
-    val implName = if (isFallback) {
-      "INNER_HASH_WITH_POST (conditional, fallback from INNER_SORT_WITH_POST)"
-    } else {
-      "INNER_HASH_WITH_POST (conditional)"
-    }
-    logJoinCardinality(leftKeys, rightKeys, implName)
+      operation: ResolvedHashJoin): GatherMapsResult = {
+    logJoinCardinality(leftKeys, rightKeys, "INNER_HASH_WITH_POST (conditional)")
     
     val leftRowCount = leftKeys.getRowCount
     val rightRowCount = rightKeys.getRowCount
@@ -2039,34 +1618,7 @@ class ConditionalHashJoinIterator(
     }
 
     val result = convertInnerJoinMapsToTargetType(filteredMaps, leftRowCount, rightRowCount,
-      joinType, "INNER_HASH_WITH_POST strategy")
-    logJoinCompletion()
-    result
-  }
-
-  private def computeInnerSortWithPost(
-      leftKeys: Table,
-      rightKeys: Table,
-      leftTable: Table,
-      rightTable: Table,
-      nullEquality: NullEquality): GatherMapsResult = {
-    logJoinCardinality(leftKeys, rightKeys, "INNER_SORT_WITH_POST (conditional)")
-    
-    val leftRowCount = leftKeys.getRowCount
-    val rightRowCount = rightKeys.getRowCount
-
-    val innerMaps = JoinImpl.innerSortJoin(leftKeys, rightKeys,
-      nullEquality == NullEquality.EQUAL, joinOptions.buildSideSelection, buildSide)
-
-    val compiledCondition = lazyCompiledCondition.getForBuildSide(buildSide)
-
-    val filteredMaps = withResource(innerMaps) { _ =>
-      JoinImpl.filterInnerJoinWithASTSwapByJoinTypeAndBuildSide(innerMaps, leftTable, rightTable,
-        compiledCondition, joinType, buildSide)
-    }
-
-    val result = convertInnerJoinMapsToTargetType(filteredMaps, leftRowCount, rightRowCount,
-      joinType, "INNER_SORT_WITH_POST strategy")
+      joinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
@@ -2193,19 +1745,6 @@ class HashJoinStreamSideIterator(
       throw new IllegalStateException(s"unsupported join type $t with $buildSide")
   }
 
-  // This is used by sort and mixed join plans, which bypass ResolvedHashJoin. Derive
-  // their default cuDF/AST orientation based on the subJoinType, not the original buildSide:
-  // - LeftOuter expects BuildRight
-  // - RightOuter expects BuildLeft
-  // - Inner defaults to BuildRight
-  // Hash plans that go through the ResolvedHashJoin backend resolve their build side separately.
-  private val cudfBuildSide: GpuBuildSide = subJoinType match {
-    case LeftOuter => GpuBuildRight
-    case RightOuter => GpuBuildLeft
-    case Inner => GpuBuildRight
-    case t => throw new IllegalStateException(s"unexpected subJoinType: $t")
-  }
-
   override protected def selectHashJoinPlan(
       leftRowCount: Long,
       rightRowCount: Long): HashJoinPlan = {
@@ -2224,19 +1763,6 @@ class HashJoinStreamSideIterator(
         rightRowCount) match {
         case JoinStrategy.INNER_HASH_WITH_POST =>
           InnerHashPlan(subJoinType, useExactForSizing = lazyCompiledCondition.isEmpty)
-        case JoinStrategy.INNER_SORT_WITH_POST =>
-          // Check if sort join is supported (no ARRAY/STRUCT types)
-          if (isSortJoinSupported(boundBuiltKeys) && isSortJoinSupported(boundStreamKeys)) {
-            SortJoinPlan
-          } else {
-            logWarning("INNER_SORT_WITH_POST strategy requested but join keys contain ARRAY or " +
-              "STRUCT types which are not supported for sort joins. Falling back to " +
-              "INNER_HASH_WITH_POST strategy.")
-            InnerHashPlan(
-              subJoinType,
-              isFallback = true,
-              useExactForSizing = lazyCompiledCondition.isEmpty)
-          }
         case _ if lazyCompiledCondition.isDefined => MixedJoinPlan
         case _ => DirectHashPlan(subJoinType)
       }
@@ -2287,11 +1813,9 @@ class HashJoinStreamSideIterator(
       case _: DistinctHashPlan =>
         computeUnconditionalDistinctJoin(
           leftKeys, rightKeys, originalJoinType, hashBatch.operation.get)
-      case plan: InnerHashPlan =>
+      case _: InnerHashPlan =>
         computeUnconditionalInnerHashWithPost(
-          leftKeys, rightKeys, originalJoinType, hashBatch.operation.get, plan.isFallback)
-      case SortJoinPlan =>
-        computeUnconditionalInnerSortWithPost(leftKeys, rightKeys, originalJoinType)
+          leftKeys, rightKeys, originalJoinType, hashBatch.operation.get)
       case _: DirectHashPlan =>
         computeUnconditionalHashJoin(
           leftKeys, rightKeys, originalJoinType, hashBatch.operation.get)
@@ -2304,14 +1828,9 @@ class HashJoinStreamSideIterator(
       leftKeys: Table,
       rightKeys: Table,
       originalJoinType: Option[JoinType],
-      operation: ResolvedHashJoin,
-      isFallback: Boolean): GatherMapsResult = {
-    val implName = if (isFallback) {
-      s"INNER_HASH_WITH_POST (outer: $joinType, fallback from INNER_SORT_WITH_POST)"
-    } else {
-      s"INNER_HASH_WITH_POST (outer: $joinType)"
-    }
-    logJoinCardinality(leftKeys, rightKeys, implName, originalJoinType)
+      operation: ResolvedHashJoin): GatherMapsResult = {
+    logJoinCardinality(leftKeys, rightKeys, s"INNER_HASH_WITH_POST (outer: $joinType)",
+      originalJoinType)
 
     val innerMaps = operation.execute(leftKeys, rightKeys)
 
@@ -2319,26 +1838,7 @@ class HashJoinStreamSideIterator(
     val rightRowCount = rightKeys.getRowCount
 
     val result = convertInnerJoinMapsToTargetType(innerMaps, leftRowCount, rightRowCount,
-      subJoinType, "INNER_HASH_WITH_POST strategy")
-    logJoinCompletion()
-    result
-  }
-
-  private def computeUnconditionalInnerSortWithPost(
-      leftKeys: Table,
-      rightKeys: Table,
-      originalJoinType: Option[JoinType]): GatherMapsResult = {
-    logJoinCardinality(leftKeys, rightKeys, s"INNER_SORT_WITH_POST (outer: $joinType)", 
-      originalJoinType)
-
-    val innerMaps = JoinImpl.innerSortJoin(leftKeys, rightKeys, compareNullsEqual,
-      joinOptions.buildSideSelection, cudfBuildSide)
-
-    val leftRowCount = leftKeys.getRowCount
-    val rightRowCount = rightKeys.getRowCount
-
-    val result = convertInnerJoinMapsToTargetType(innerMaps, leftRowCount, rightRowCount,
-      subJoinType, "INNER_SORT_WITH_POST strategy")
+      subJoinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
@@ -2368,12 +1868,9 @@ class HashJoinStreamSideIterator(
     withResource(GpuColumnVector.from(leftData.getBatch)) { leftTable =>
       withResource(GpuColumnVector.from(rightData.getBatch)) { rightTable =>
         hashBatch.plan match {
-          case plan: InnerHashPlan =>
+          case _: InnerHashPlan =>
             computeConditionalInnerHashWithPost(leftKeys, rightKeys, leftTable, rightTable,
-              lazyCondition, originalJoinType, hashBatch.operation.get, plan.isFallback)
-          case SortJoinPlan =>
-            computeConditionalInnerSortWithPost(leftKeys, rightKeys, leftTable, rightTable,
-              lazyCondition, originalJoinType)
+              lazyCondition, originalJoinType, hashBatch.operation.get)
           case MixedJoinPlan =>
             computeConditionalMixedJoin(leftKeys, rightKeys, leftTable, rightTable,
               lazyCondition, originalJoinType)
@@ -2391,14 +1888,9 @@ class HashJoinStreamSideIterator(
       rightTable: Table,
       lazyCondition: LazyCompiledCondition,
       originalJoinType: Option[JoinType],
-      operation: ResolvedHashJoin,
-      isFallback: Boolean): GatherMapsResult = {
-    val implName = if (isFallback) {
-      s"INNER_HASH_WITH_POST (outer: $joinType, conditional, fallback from INNER_SORT_WITH_POST)"
-    } else {
-      s"INNER_HASH_WITH_POST (outer: $joinType, conditional)"
-    }
-    logJoinCardinality(leftKeys, rightKeys, implName, originalJoinType)
+      operation: ResolvedHashJoin): GatherMapsResult = {
+    logJoinCardinality(leftKeys, rightKeys,
+      s"INNER_HASH_WITH_POST (outer: $joinType, conditional)", originalJoinType)
 
     val innerMaps = operation.execute(leftKeys, rightKeys)
     val filteredMaps = withResource(innerMaps) { _ =>
@@ -2409,36 +1901,7 @@ class HashJoinStreamSideIterator(
     val rightRowCount = rightTable.getRowCount
 
     val result = convertInnerJoinMapsToTargetType(filteredMaps, leftRowCount, rightRowCount,
-      subJoinType, "INNER_HASH_WITH_POST strategy")
-    logJoinCompletion()
-    result
-  }
-
-  private def computeConditionalInnerSortWithPost(
-      leftKeys: Table,
-      rightKeys: Table,
-      leftTable: Table,
-      rightTable: Table,
-      lazyCondition: LazyCompiledCondition,
-      originalJoinType: Option[JoinType]): GatherMapsResult = {
-    logJoinCardinality(leftKeys, rightKeys, s"INNER_SORT_WITH_POST (outer: $joinType, conditional)",
-      originalJoinType)
-
-    val innerMaps = JoinImpl.innerSortJoin(leftKeys, rightKeys, compareNullsEqual,
-      joinOptions.buildSideSelection, cudfBuildSide)
-
-    val compiledCondition = lazyCondition.getForBuildSide(cudfBuildSide)
-
-    val filteredMaps = withResource(innerMaps) { _ =>
-      JoinImpl.filterInnerJoinWithASTSwapBySubJoinType(innerMaps, leftTable, rightTable,
-        compiledCondition, subJoinType)
-    }
-
-    val leftRowCount = leftTable.getRowCount
-    val rightRowCount = rightTable.getRowCount
-
-    val result = convertInnerJoinMapsToTargetType(filteredMaps, leftRowCount, rightRowCount,
-      subJoinType, "INNER_SORT_WITH_POST strategy")
+      subJoinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
@@ -2462,10 +1925,10 @@ class HashJoinStreamSideIterator(
         JoinImpl.rightOuterHashJoinBuildLeft(leftKeys, rightKeys, leftTable, rightTable,
           lazyCondition.getForBuildLeft, nullEquality)
       case Inner =>
-        // This mixed path bypasses ResolvedHashJoin. Use the subjoin's cuDF orientation as the
-        // FIXED plan-side choice; AUTO and SMALLEST may still select either physical side.
+        // This mixed path bypasses ResolvedHashJoin. Inner subjoins default to BuildRight for
+        // FIXED; AUTO and SMALLEST may still select either physical side.
         val selectedBuildSide = JoinBuildSideSelection.selectPhysicalBuildSide(
-          joinOptions.buildSideSelection, cudfBuildSide,
+          joinOptions.buildSideSelection, GpuBuildRight,
           leftKeys.getRowCount, rightKeys.getRowCount)
         selectedBuildSide match {
           case GpuBuildLeft =>
@@ -2616,12 +2079,12 @@ class HashJoinStreamSideIterator(
     }
     // Update all hits in the gather map with false (no longer needed) in the tracking table
     val updatedTrackingTable = withResource(filteredGatherMap) { filteredMap =>
-      // Get the current tracking table, or all true table to start with
+      // Get the current tracking table, or all true table to start with. The current tracker
+      // must stay open until the new one is installed below: this runs inside a retry block
+      // that does not restore the tracker, so a retry has to be able to read it again.
       val builtTrackingTable = builtSideTracker.map { spillableBatch =>
-        withResource(spillableBatch) { scb =>
-          withResource(scb.getColumnarBatch()) { trackingBatch =>
-            GpuColumnVector.from(trackingBatch)
-          }
+        withResource(spillableBatch.getColumnarBatch()) { trackingBatch =>
+          GpuColumnVector.from(trackingBatch)
         }
       }.getOrElse {
         trueColumnTable(built.numRows)
@@ -2633,10 +2096,11 @@ class HashJoinStreamSideIterator(
       }
     }
     val previousTracker = builtSideTracker
-    builtSideTracker = withResource(updatedTrackingTable) { _ =>
-      Some(SpillableColumnarBatch(
-        GpuColumnVector.from(updatedTrackingTable, Array[DataType](DataTypes.BooleanType)),
-        SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+    builtSideTracker = withResource(updatedTrackingTable) { trackingTable =>
+      closeOnExcept(GpuColumnVector.from(
+        trackingTable, Array[DataType](DataTypes.BooleanType))) { trackingBatch =>
+        Some(SpillableColumnarBatch(trackingBatch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+      }
     }
     // If we throw above, we should not close the existing tracker
     previousTracker.foreach(_.close())
@@ -2698,9 +2162,6 @@ class HashOuterJoinIterator(
       true
     } else {
       finalBatch = getFinalBatch()
-      // Now that we've manifested the final batch, we can close the stream iterator early to free
-      // GPU resources.
-      streamJoinIter.close()
       finalBatch.isDefined
     }
   }
@@ -2729,40 +2190,66 @@ class HashOuterJoinIterator(
 
   private def getFinalBatch(): Option[ColumnarBatch] = {
     NvtxIdWithMetrics(NvtxRegistry.GET_FINAL_BATCH, joinTime) {
-      streamJoinIter.releaseBuiltSideTracker() match {
-        case None => None
-        case Some(tracker) =>
-          val filteredBatch = withResource(tracker) { scb =>
-            withResource(scb.getColumnarBatch()) { trackerBatch =>
-              withResource(GpuColumnVector.from(trackerBatch)) { trackerTab =>
-                val batch = built.getBatch
-                withResource(GpuColumnVector.from(batch)) { builtTable =>
-                  withResource(builtTable.filter(trackerTab.getColumn(0))) { filterTab =>
-                    GpuColumnVector.from(filterTab, GpuColumnVector.extractTypes(batch))
+      val builtTypes = built.dataTypes
+      // filter returns an owning table. Release the stream iterator, tracker, and input table
+      // wrappers before retaining the filtered columns in the output batch.
+      val filteredTable = closeOnExcept(streamJoinIter) { _ =>
+        streamJoinIter.releaseBuiltSideTracker().map { tracker =>
+          closeOnExcept(tracker) { _ =>
+            built.checkpoint()
+          }
+          try {
+            withRetryNoSplit(tracker) { trackerAttempt =>
+              withRestoreOnRetry(built) {
+                withResource(trackerAttempt.getColumnarBatch()) { trackerBatch =>
+                  withResource(GpuColumnVector.from(trackerBatch)) { trackerTable =>
+                    withResource(GpuColumnVector.from(built.getBatch)) { builtTable =>
+                      builtTable.filter(trackerTable.getColumn(0))
+                    }
                   }
                 }
               }
             }
+          } finally {
+            built.allowSpilling()
+          }
+        }
+      }
+      closeOnExcept(filteredTable) { _ =>
+        streamJoinIter.close()
+      }
+
+      filteredTable.flatMap { filtered =>
+        val filteredBatch = withResource(filtered) { _ =>
+          if (filtered.getRowCount > 0) {
+            Some(GpuColumnVector.from(filtered, builtTypes))
+          } else {
+            None
+          }
+        }
+        filteredBatch.map { nonEmptyBatch =>
+          val numFilterRows = nonEmptyBatch.numRows()
+          val spillableFiltered = closeOnExcept(nonEmptyBatch) { _ =>
+            SpillableColumnarBatch(nonEmptyBatch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
           }
           // Combine build-side columns with null columns for stream side
-          withResource(filteredBatch) { builtBatch =>
-            val numFilterRows = builtBatch.numRows()
-            if (numFilterRows > 0) {
+          withRetryNoSplit(spillableFiltered) { filteredAttempt =>
+            withResource(filteredAttempt.getColumnarBatch()) { builtBatch =>
               val streamColumns = streamAttributes.safeMap { attr =>
                 GpuColumnVector.fromNull(numFilterRows, attr.dataType)
               }
-              withResource(new ColumnarBatch(streamColumns.toArray, numFilterRows)) { streamBatch =>
-                buildSide match {
-                  case GpuBuildRight =>
-                    Some(GpuColumnVector.combineColumns(streamBatch, builtBatch))
-                  case GpuBuildLeft =>
-                    Some(GpuColumnVector.combineColumns(builtBatch, streamBatch))
-                }
+              withResource(new ColumnarBatch(streamColumns.toArray, numFilterRows)) {
+                streamBatch =>
+                  buildSide match {
+                    case GpuBuildRight =>
+                      GpuColumnVector.combineColumns(streamBatch, builtBatch)
+                    case GpuBuildLeft =>
+                      GpuColumnVector.combineColumns(builtBatch, streamBatch)
+                  }
               }
-            } else {
-              None
             }
           }
+        }
       }
     }
   }

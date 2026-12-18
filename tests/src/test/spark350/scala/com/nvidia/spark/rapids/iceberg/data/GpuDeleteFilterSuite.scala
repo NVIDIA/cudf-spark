@@ -15,16 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "350"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "358"}
-{"spark": "359"}
+{"spark":["350"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.iceberg.data
 
@@ -131,6 +122,118 @@ class GpuDeleteFilterSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(inputColumns.forall(_.getRefCount == 0))
     // Both the filtered table and its converted batch own the result columns.
     // Either owner leaking would retain their GPU allocations after the input closes.
+    assert(Rmm.getTotalBytesAllocated == allocatedBefore)
+  }
+
+  test("mergeColumn closes its input when column indices are invalid") {
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+    val input = filterInput(Seq(false, true, false))
+    val inputColumns = GpuColumnVector.extractBases(input)
+    intercept[IllegalArgumentException] {
+      GpuDeleteFileInfo.mergeColumn(input, 5, 0)((a, _) => a.incRefCount())
+    }
+    assert(inputColumns.forall(_.getRefCount == 0))
+    assert(Rmm.getTotalBytesAllocated == allocatedBefore)
+  }
+
+  test("close releases delete build batches when iterator is not exhausted") {
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+    val deleteFiles = Seq(eqDeleteFile(Seq(1, 3)), posDeleteFile())
+    val tableGen = new PooledTableGen(tableGenSchema(TABLE_SCHEMA, deleteFiles))
+    val deleteLoader = new TestGpuDeleteLoader(tableGen, 57,
+      Map(PooledTableGen.PooledFilePaths(0) -> Seq(1L, 3L)))
+    withResource(gpuDeleteFilterOf(TABLE_SCHEMA, deleteFiles, Some(deleteLoader))) { deleteFilter =>
+      withResource(tableGen.toColumnarBatch(NUM_ROWS)) { inputBatch =>
+        val iter = deleteFilter.filter(Iterator.single(inputBatch))
+        assert(iter != null)
+        assert(Rmm.getTotalBytesAllocated > allocatedBefore)
+      }
+    }
+    assert(Rmm.getTotalBytesAllocated == allocatedBefore)
+  }
+
+  test("partial delete load failure closes previously loaded delete batches") {
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+    val deleteFiles = Seq(eqDeleteFile(Seq(1, 3)), posDeleteFile())
+    val tableGen = new PooledTableGen(tableGenSchema(TABLE_SCHEMA, deleteFiles))
+    val baseLoader = new TestGpuDeleteLoader(tableGen, 57,
+      Map(PooledTableGen.PooledFilePaths(0) -> Seq(1L, 3L)))
+    val failingLoader = new GpuDeleteLoader {
+      override def loadDeletes(
+          deletes: Seq[DeleteFile],
+          schema: Schema,
+          sparkTypes: Array[DataType]): LazySpillableColumnarBatch = {
+        if (deletes.head.content() == FileContent.POSITION_DELETES) {
+          throw new RuntimeException("simulated pos delete load failure")
+        }
+        baseLoader.loadDeletes(deletes, schema, sparkTypes)
+      }
+    }
+    withResource(gpuDeleteFilterOf(TABLE_SCHEMA, deleteFiles, Some(failingLoader))) {
+      deleteFilter =>
+        intercept[RuntimeException] {
+          deleteFilter.filter(Iterator.empty)
+        }
+    }
+    assert(Rmm.getTotalBytesAllocated == allocatedBefore)
+  }
+
+  test("filter reuses cached delete contexts across repeated calls without reloading") {
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+    val deleteFiles = Seq(eqDeleteFile(Seq(1, 3)), posDeleteFile())
+    val deletedRows = Map(
+      PooledTableGen.PooledFilePaths(0) -> Seq(1L, 3L, 5L),
+      PooledTableGen.PooledFilePaths(1) -> Seq(2L, 4L, 7L))
+    val tableGen = new PooledTableGen(tableGenSchema(TABLE_SCHEMA, deleteFiles))
+    val baseLoader = new TestGpuDeleteLoader(tableGen, 57, deletedRows)
+    var loadCount = 0
+    val countingLoader = new GpuDeleteLoader {
+      override def loadDeletes(
+          deletes: Seq[DeleteFile],
+          schema: Schema,
+          sparkTypes: Array[DataType]): LazySpillableColumnarBatch = {
+        loadCount += 1
+        baseLoader.loadDeletes(deletes, schema, sparkTypes)
+      }
+    }
+    withResource(gpuDeleteFilterOf(TABLE_SCHEMA, deleteFiles, Some(countingLoader))) { filter =>
+      val eqColIndices = Seq(1, 3).map(fieldIndex(filter.requiredSchema, _))
+      val eqValueSet = baseLoader.loadEqDeletes(Seq(1, 3))
+      val filePathColIdx = fieldIndex(filter.requiredSchema, MetadataColumns.FILE_PATH.fieldId())
+      val rowPosColIdx = fieldIndex(filter.requiredSchema, MetadataColumns.ROW_POSITION.fieldId())
+      val isDeletedColIdx = filter.requiredSchema.columns().size()
+
+      def verifyChunk(batch: ColumnarBatch): Int = {
+        var rowsVerified = 0
+        for (resultBatch <- filter.filter(Iterator.single(batch))) {
+          withResource(resultBatch) { _ =>
+            val baseGpuVecs = GpuColumnVector.extractBases(resultBatch)
+            withResource(baseGpuVecs.safeMap(_.copyToHost())) { hostVecs =>
+              for (i <- 0 until resultBatch.numRows) {
+                val filePath = hostVecs(filePathColIdx).getJavaString(i)
+                val rowPos = hostVecs(rowPosColIdx).getLong(i)
+                val eqData = eqColIndices.map(idx => valueOf(hostVecs(idx), Integer.valueOf(i)))
+                val expectedDeleted = eqValueSet.exists(_.sameElements(eqData)) ||
+                  deletedRows.get(filePath).exists(_.contains(rowPos))
+                assert(hostVecs(isDeletedColIdx).getBoolean(i) == expectedDeleted,
+                  s"Mismatch at row $i for $filePath:$rowPos")
+                rowsVerified += 1
+              }
+            }
+          }
+        }
+        rowsVerified
+      }
+
+      val chunk1 = tableGen.toColumnarBatch(NUM_ROWS)
+      assert(verifyChunk(chunk1) == NUM_ROWS)
+      assert(loadCount == 2)
+
+      tableGen.resetFilePath(PooledTableGen.PooledFilePaths(1))
+      val chunk2 = tableGen.toColumnarBatch(NUM_ROWS)
+      assert(verifyChunk(chunk2) == NUM_ROWS)
+      assert(loadCount == 2)
+    }
     assert(Rmm.getTotalBytesAllocated == allocatedBefore)
   }
 
@@ -548,7 +651,10 @@ private object TestGpuDeleteLoader {
         SingleFile,
         tableSchema,
         None,
-        validateDeletionVectorCrc = false),
+        validateDeletionVectorCrc = false,
+        dictionaryHeaderReadBytes = 4096,
+        dictionaryMaxInitialReadBytes = 8 << 20,
+        dictionaryMaxPageBytes = 16 << 20),
       deleteFiles,
       deleteLoader)
   }

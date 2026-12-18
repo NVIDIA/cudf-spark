@@ -16,30 +16,28 @@
 package com.nvidia.spark.rapids
 
 import java.io.{File, FileOutputStream}
+import java.lang.ref.WeakReference
 import java.util
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
 
 import ai.rapids.cudf.Cuda
+import com.nvidia.spark.rapids.fileio.FileIOConfig
+import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 import com.nvidia.spark.rapids.jni.RmmSpark.OomInjectionType
-import com.nvidia.spark.rapids.jni.kudo.DumpOption
 import com.nvidia.spark.rapids.lore.{LoreId, OutputLoreId}
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkContext}
 import org.apache.spark.internal.Logging
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPrivateUtil
-import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy}
-
-object RapidsReaderType extends Enumeration {
-  type RapidsReaderType = Value
-  val AUTO, COALESCING, MULTITHREADED, PERFILE = Value
-}
+import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy, TrampolineUtil}
 
 object RapidsConf extends Logging with RapidsConfEntries {
   object RapidsShuffleManagerMode extends Enumeration {
-    val UCX, CACHE_ONLY, MULTITHREADED = Value
+    val UCX, MULTITHREADED = Value
   }
 
   object ShuffleKudoMode extends Enumeration {
@@ -54,15 +52,175 @@ object RapidsConf extends Logging with RapidsConfEntries {
     val JAVA, NATIVE, AUTO = Value
   }
 
+  object GpuDirectStorageMode extends Enumeration {
+    val OFF, ON, AUTO = Value
+  }
+
   private lazy val registeredConfs = new ListBuffer[ConfEntry[_]]()
+
+  /** Settings that no longer have any effect. Setting one under either name logs a warning. */
+  private[rapids] val retiredConfKeys: Set[String] = Set(
+    "spark.cudf.memory.gpu.pooling.enabled",
+    "spark.cudf.memory.gpu.unspill.enabled",
+    "spark.cudf.sql.decimalOverflowGuarantees",
+    "spark.cudf.sql.hasExtendedYearValues")
+  private val retiredConfNames = retiredConfKeys.flatMap(k => Seq(k, CudfConfKeys.legacyKey(k)))
+
+  /**
+   * Configuration warnings the application already logged: the deprecated namespace once, and
+   * each shadowed or retired name once. One SparkContext is active per JVM.
+   */
+  private case class LoggedConfWarnings(
+      sparkContext: WeakReference[SparkContext],
+      legacyNamespace: Boolean,
+      names: Set[String])
+
+  @volatile private var loggedConfWarnings =
+    LoggedConfWarnings(new WeakReference[SparkContext](null), legacyNamespace = false,
+      Set.empty)
 
   private def register(entry: ConfEntry[_]): Unit = {
     registeredConfs += entry
   }
 
+  /** Every documented configuration, including the private module's. */
+  private[rapids] def documentedConfs: Seq[ConfEntry[_]] =
+    registeredConfs.toList ++ RapidsPrivateUtil.getPrivateConfigs()
+
   def conf(key: String): ConfBuilder = {
     new ConfBuilder(key, register)
   }
+
+  def getOption(conf: SparkConf, key: String): Option[String] =
+    Option(CudfConfKeys.get(conf, key))
+
+  def contains(conf: SparkConf, key: String): Boolean = getOption(conf, key).isDefined
+
+  def getOption(conf: SQLConf, key: String): Option[String] = {
+    val canonicalKey = CudfConfKeys.canonicalKey(key)
+    Option(conf.getConfString(canonicalKey, null))
+      .orElse(Option(conf.getConfString(CudfConfKeys.legacyKey(canonicalKey), null)))
+  }
+
+  def contains(conf: SQLConf, key: String): Boolean = getOption(conf, key).isDefined
+
+  def isSqlExecuteOnGPU(conf: SQLConf): Boolean =
+    SQL_MODE.get(conf).equals("executeongpu")
+
+  def getShuffleManagerMode(conf: SQLConf): RapidsShuffleManagerMode.Value =
+    RapidsShuffleManagerMode.withName(SHUFFLE_MANAGER_MODE.get(conf))
+
+  def getShuffleManagerMode(conf: SparkConf): RapidsShuffleManagerMode.Value =
+    RapidsShuffleManagerMode.withName(SHUFFLE_MANAGER_MODE.get(conf))
+
+  def isShuffleKudoGpuSerializerEnabled(conf: SQLConf): Boolean =
+    SHUFFLE_KUDO_SERIALIZER_ENABLED.get(conf) &&
+      ShuffleKudoMode.withName(SHUFFLE_KUDO_WRITE_MODE.get(conf)) == ShuffleKudoMode.GPU
+
+  private def resolveLimitChunkedReaderMemoryUsage(
+      hasLimit: Option[Boolean],
+      deprecatedConf: Option[Boolean]): Boolean = {
+    if (deprecatedConf.isDefined) {
+      logWarning(s"'${CHUNKED_SUBPAGE_READER.key}' is deprecated and is replaced by " +
+        s"'${LIMIT_CHUNKED_READER_MEMORY_USAGE}'.")
+      if (hasLimit.isDefined && hasLimit.get != deprecatedConf.get) {
+        throw new IllegalStateException(s"Both '${CHUNKED_SUBPAGE_READER.key}' and " +
+          s"'${LIMIT_CHUNKED_READER_MEMORY_USAGE.key}' are set but using different values.")
+      }
+    }
+    hasLimit.getOrElse(deprecatedConf.getOrElse(true))
+  }
+
+  def isLimitChunkedReaderMemoryUsage(conf: SQLConf): Boolean =
+    resolveLimitChunkedReaderMemoryUsage(
+      LIMIT_CHUNKED_READER_MEMORY_USAGE.get(conf),
+      CHUNKED_SUBPAGE_READER.get(conf))
+
+  private[rapids] def warnAboutConfs(
+      sparkContext: SparkContext,
+      keys: Iterable[String]): Unit = {
+    val currentLogged = loggedConfWarnings
+    val sameContext = currentLogged.sparkContext.get() eq sparkContext
+    val legacyLogged = sameContext && currentLogged.legacyNamespace
+    val alreadyLoggedNames = if (sameContext) currentLogged.names else Set.empty[String]
+    var keySetCache: scala.collection.Set[String] = null
+    def containsKey(k: String): Boolean = {
+      if (keySetCache == null) {
+        keySetCache = keys match {
+          case s: scala.collection.Set[String] => s
+          case other => other.toSet
+        }
+      }
+      keySetCache.contains(k)
+    }
+
+    var needsWarn = false
+    val iter = keys.iterator
+    while (!needsWarn && iter.hasNext) {
+      val key = iter.next()
+      if (retiredConfNames.contains(key)) {
+        if (!alreadyLoggedNames.contains(key)) {
+          needsWarn = true
+        }
+      } else if (CudfConfKeys.isLegacy(key)) {
+        if (!legacyLogged ||
+            (!alreadyLoggedNames.contains(key) && containsKey(CudfConfKeys.canonicalKey(key)))) {
+          needsWarn = true
+        }
+      }
+    }
+
+    if (needsWarn) {
+      val retiredKeys = keys.filter(retiredConfNames.contains)
+      val legacyKeys = keys.filter(key => CudfConfKeys.isLegacy(key) && !retiredConfNames(key))
+      val shadowedKeys = legacyKeys.filter(key => containsKey(CudfConfKeys.canonicalKey(key)))
+      val names = (shadowedKeys ++ retiredKeys).toSet
+      def isLogged(logged: LoggedConfWarnings): Boolean =
+        (logged.sparkContext.get() eq sparkContext) &&
+          (logged.legacyNamespace || legacyKeys.isEmpty) &&
+          names.subsetOf(logged.names)
+      synchronized {
+        val logged = loggedConfWarnings
+        if (!isLogged(logged)) {
+          val sameApp = logged.sparkContext.get() eq sparkContext
+          val legacyNamespaceLogged = sameApp && logged.legacyNamespace
+          val loggedNames = if (sameApp) logged.names else Set.empty[String]
+          if (!legacyNamespaceLogged && legacyKeys.nonEmpty) {
+            val replacements = legacyKeys.toSeq.sorted
+              .map(key => s"$key -> ${CudfConfKeys.canonicalKey(key)}")
+              .mkString(", ")
+            logWarning("The spark.rapids.* configuration namespace is deprecated. " +
+              "Use the corresponding spark.cudf.* names instead. " +
+              s"Detected: $replacements")
+          }
+          val newShadowedKeys = shadowedKeys.filterNot(loggedNames).toSeq.sorted
+          if (newShadowedKeys.nonEmpty) {
+            logWarning("These spark.rapids.* settings are ignored because their spark.cudf.* " +
+              s"names are also set: ${newShadowedKeys.mkString(", ")}")
+          }
+          val newRetiredKeys = retiredKeys.filterNot(loggedNames).toSeq.sorted
+          if (newRetiredKeys.nonEmpty) {
+            logWarning("These settings no longer have any effect and are ignored: " +
+              newRetiredKeys.mkString(", "))
+          }
+          loggedConfWarnings = LoggedConfWarnings(new WeakReference(sparkContext),
+            legacyNamespaceLogged || legacyKeys.nonEmpty, loggedNames ++ names)
+        }
+      }
+    }
+  }
+
+  private[rapids] def warnAboutConfs(keys: Iterable[String]): Unit = {
+    SparkSession.getActiveSession.foreach { session =>
+      warnAboutConfs(session.sparkContext, keys)
+    }
+  }
+
+  private[rapids] def shouldExplain(explain: String): Boolean =
+    !explain.equalsIgnoreCase("NONE")
+
+  private[rapids] def shouldExplainAll(explain: String): Boolean =
+    explain.equalsIgnoreCase("ALL")
 
   // default value for the OOM injection logic (no injection, for regular operation)
   private val noInjection = OomInjectionConf(
@@ -176,15 +334,15 @@ object RapidsConf extends Logging with RapidsConfEntries {
         |On startup use: `--conf [conf key]=[conf value]`. For example:
         |
         |```
-        |${SPARK_HOME}/bin/spark-shell --jars rapids-4-spark_2.12-26.12.0-SNAPSHOT-cuda12.jar \
+        |${SPARK_HOME}/bin/spark-shell --jars cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar \
         |--conf spark.plugins=com.nvidia.spark.SQLPlugin \
-        |--conf spark.rapids.sql.concurrentGpuTasks=2
+        |--conf spark.cudf.sql.concurrentGpuTasks=2
         |```
         |
         |At runtime use: `spark.conf.set("[conf key]", [conf value])`. For example:
         |
         |```
-        |scala> spark.conf.set("spark.rapids.sql.concurrentGpuTasks", 2)
+        |scala> spark.conf.set("spark.cudf.sql.concurrentGpuTasks", 2)
         |```
         |
         | All configs can be set on startup, but some configs, especially for shuffle, will not
@@ -195,6 +353,14 @@ object RapidsConf extends Logging with RapidsConfEntries {
         |The "Since Version" column shows the first cuDF plugin release known to support
         |the config. "Unreleased" means the config exists on this branch but is not in a tagged
         |release yet. "Unknown" means the metadata has not been recorded yet.
+        |
+        |## Configuration Namespace
+        |
+        |`spark.cudf.*` is the canonical namespace for cuDF plugin configuration. The corresponding
+        |`spark.rapids.*` names are deprecated compatibility aliases. When both names of the same
+        |configuration are set, the `spark.cudf.*` value takes precedence. Spark's generic
+        |`spark.conf.get` and `spark.conf.unset` APIs continue to operate on the literal name that
+        |was set; alias resolution occurs when the cuDF plugin reads the configuration.
         |""".stripMargin)
       // scalastyle:on line.size.limit
       ConsoleOutput.writeLine("\n## General Configuration\n")
@@ -265,11 +431,11 @@ object RapidsConf extends Logging with RapidsConfEntries {
         |expression is configured as disabled, the accelerator plugin will not attempt replacement,
         |and it will run on the CPU.
         |
-        |Please leverage the [`spark.rapids.sql.explain`](#sql.explain) setting to get
+        |Please leverage the [`spark.cudf.sql.explain`](#sql.explain) setting to get
         |feedback from the plugin as to why parts of a query may not be executing on the GPU.
         |
         |**NOTE:** Setting
-        |[`spark.rapids.sql.incompatibleOps.enabled=true`](#sql.incompatibleOps.enabled)
+        |[`spark.cudf.sql.incompatibleOps.enabled=true`](#sql.incompatibleOps.enabled)
         |will enable all the settings in the table below which are not enabled by default due to
         |incompatibilities.""".stripMargin)
       // scalastyle:on line.size.limit
@@ -335,12 +501,33 @@ object RapidsConf extends Logging with RapidsConfEntries {
     val sizeEstimateThreshold = JOIN_GATHERER_SIZE_ESTIMATE_THRESHOLD.get(conf)
     JoinOptions(strategy, buildSideSelection, targetSize, logCardinality, sizeEstimateThreshold)
   }
+
+  def fileIOConfig(conf: SQLConf): FileIOConfig = {
+    val impl = FILE_IO_IMPL.get(conf)
+    if (impl == FILE_IO_IMPL.defaultValue || impl == "HadoopFileIO") {
+      new FileIOConfig(impl, util.Collections.emptyIterator())
+    } else {
+      new FileIOConfig(impl,
+        TrampolineUtil.getPrefixedSqlConfs(
+          conf, FileIOConfig.PREFIX, CudfConfKeys.legacyKey(FileIOConfig.PREFIX)).iterator.asJava)
+    }
+  }
 }
 
-class RapidsConf(conf: Map[String, String]) extends Logging {
+class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   import ConfHelper._
   import RapidsConf._
+
+  warnAboutConfs(rawConf.keys)
+
+  private val conf = rawConf
+
+  /** Resolve a plugin key by its canonical name first, then its legacy alias. */
+  private def lookup(key: String): Option[String] = {
+    val canonical = CudfConfKeys.canonicalKey(key)
+    conf.get(canonical).orElse(conf.get(CudfConfKeys.legacyKey(canonical)))
+  }
 
   def this(sqlConf: SQLConf) = {
     this(sqlConf.getAllConfs)
@@ -354,10 +541,16 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
     entry.get(conf)
   }
 
-  def getStr(key: String): Option[String] = conf.get(key)
+  def getStr(key: String): Option[String] = lookup(key)
 
-  lazy val rapidsConfMap: util.Map[String, String] = conf.filterKeys(
-    _.startsWith("spark.rapids.")).toMap.asJava
+  lazy val fileIOConfig: FileIOConfig =
+    new FileIOConfig(get(FILE_IO_IMPL), conf.iterator.asJava)
+
+  lazy val rapidsConfMap: util.Map[String, String] = {
+    val pluginConfs = conf.filterKeys(key =>
+      CudfConfKeys.isCanonical(key) || CudfConfKeys.isLegacy(key)).toMap
+    CudfConfKeys.withAliases(pluginConfs.asJava)
+  }
 
   lazy val metricsLevel: String = get(METRICS_LEVEL)
 
@@ -453,6 +646,10 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val pinnedPoolSize: Long = get(PINNED_POOL_SIZE)
 
+  lazy val pageablePoolSize: Long = get(PAGEABLE_POOL_SIZE)
+
+  lazy val pageablePoolPretouchThreads: Int = get(PAGEABLE_POOL_PRETOUCH_THREADS)
+
   lazy val pinnedPoolCuioDefault: Boolean = get(PINNED_POOL_SET_CUIO_DEFAULT)
 
   lazy val pinnedPoolParallelInitThreads: String = get(PINNED_POOL_PARALLEL_INIT_THREADS)
@@ -472,6 +669,10 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
   lazy val maxConcurrentGpuTasks: Integer = get(MAX_CONCURRENT_GPU_TASKS)
 
   lazy val isTestEnabled: Boolean = get(TEST_CONF)
+
+  lazy val inputFileNameMaxStringBytes: Long = get(TEST_INPUT_FILE_NAME_MAX_STRING_BYTES)
+
+  lazy val testingForceNonAst: Set[String] = get(TEST_FORCE_NON_AST).toSet
 
   lazy val isRetryContextCheckEnabled: Boolean = get(TEST_RETRY_CONTEXT_CHECK_ENABLED)
 
@@ -553,11 +754,22 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val partialFileBufferMemoryThreshold: Double = get(PARTIAL_FILE_BUFFER_MEMORY_THRESHOLD)
 
-  lazy val isUnspillEnabled: Boolean = get(UNSPILL)
-
-  lazy val needDecimalGuarantees: Boolean = get(NEED_DECIMAL_OVERFLOW_GUARANTEES)
-
   lazy val gpuTargetBatchSizeBytes: Long = get(GPU_BATCH_SIZE_BYTES)
+
+  lazy val historyMetricsProvider: String = get(HISTORY_METRICS_PROVIDER)
+
+  lazy val historyPlanningTimeoutMs: Int = get(HISTORY_PLANNING_TIMEOUT_MS)
+
+  lazy val historyDeclareTimeoutMs: Int = get(HISTORY_DECLARE_TIMEOUT_MS)
+
+  lazy val historyScanSplitEnabled: Boolean = get(HISTORY_SCAN_SPLIT_ENABLED)
+
+  lazy val historyScanSplitMaxAge: java.time.Duration =
+    java.time.Duration.ofDays(get(HISTORY_SCAN_SPLIT_MAX_AGE_DAYS).toLong)
+
+  lazy val historyScanSplitMaxBytes: Long = get(HISTORY_SCAN_SPLIT_MAX_BYTES)
+
+  lazy val historyScanSplitMinBytes: Long = get(HISTORY_SCAN_SPLIT_MIN_BYTES)
 
   lazy val isWindowCollectListEnabled: Boolean = get(ENABLE_WINDOW_COLLECT_LIST)
 
@@ -571,25 +783,16 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val explain: String = get(EXPLAIN)
 
-  lazy val shouldExplain: Boolean = !explain.equalsIgnoreCase("NONE")
+  lazy val shouldExplain: Boolean = RapidsConf.shouldExplain(explain)
 
-  lazy val shouldExplainAll: Boolean = explain.equalsIgnoreCase("ALL")
+  lazy val shouldExplainAll: Boolean = RapidsConf.shouldExplainAll(explain)
 
   lazy val chunkedReaderEnabled: Boolean = get(CHUNKED_READER)
 
-  lazy val limitChunkedReaderMemoryUsage: Boolean = {
-    val hasLimit = get(LIMIT_CHUNKED_READER_MEMORY_USAGE)
-    val deprecatedConf = get(CHUNKED_SUBPAGE_READER)
-    if (deprecatedConf.isDefined) {
-      logWarning(s"'${CHUNKED_SUBPAGE_READER.key}' is deprecated and is replaced by " +
-        s"'${LIMIT_CHUNKED_READER_MEMORY_USAGE}'.")
-      if (hasLimit.isDefined && hasLimit.get != deprecatedConf.get) {
-        throw new IllegalStateException(s"Both '${CHUNKED_SUBPAGE_READER.key}' and " +
-          s"'${LIMIT_CHUNKED_READER_MEMORY_USAGE.key}' are set but using different values.")
-      }
-    }
-    hasLimit.getOrElse(deprecatedConf.getOrElse(true))
-  }
+  lazy val limitChunkedReaderMemoryUsage: Boolean =
+    resolveLimitChunkedReaderMemoryUsage(
+      get(LIMIT_CHUNKED_READER_MEMORY_USAGE),
+      get(CHUNKED_SUBPAGE_READER))
 
   lazy val chunkedReaderMemoryUsageRatio: Double = get(CHUNKED_READER_MEMORY_USAGE_RATIO)
 
@@ -608,7 +811,7 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
     get(READER_USE_READ_ESTIMATE_FROM_SCHEMA) match {
       case Some(true) => false
       case Some(false) => true
-      case None => chunkedReaderEnabled
+      case None => false
     }
 
   lazy val maxGpuColumnSizeBytes: Long = get(MAX_GPU_COLUMN_SIZE_BYTES)
@@ -663,13 +866,13 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val isCastStringToTimestampEnabled: Boolean = get(ENABLE_CAST_STRING_TO_TIMESTAMP)
 
-  lazy val hasExtendedYearValues: Boolean = get(HAS_EXTENDED_YEAR_VALUES)
-
   lazy val isCastStringToFloatEnabled: Boolean = get(ENABLE_CAST_STRING_TO_FLOAT)
 
   lazy val isCastFloatToIntegralTypesEnabled: Boolean = get(ENABLE_CAST_FLOAT_TO_INTEGRAL_TYPES)
 
   lazy val isProjectAstEnabled: Boolean = get(ENABLE_PROJECT_AST)
+
+  lazy val isProjectAstJitEnabled: Boolean = get(ENABLE_PROJECT_AST_JIT)
 
   lazy val isTieredProjectEnabled: Boolean = get(ENABLE_TIERED_PROJECT)
 
@@ -714,6 +917,8 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val isParquetInt96WriteEnabled: Boolean = get(ENABLE_PARQUET_INT96_WRITE)
 
+  lazy val parquetCacheRowGroupSizeBytes: Long = get(PARQUET_CACHE_ROW_GROUP_SIZE_BYTES)
+
   lazy val parquetWriterRowGroupSizeRows: Option[Integer] =
     get(PARQUET_WRITER_ROW_GROUP_SIZE_ROWS)
 
@@ -730,6 +935,23 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
             s"${PARQUET_READER_FOOTER_TYPE.key}")
     }
   }
+
+  lazy val isParquetHybridScanEnabled: Boolean = get(PARQUET_HYBRID_SCAN_ENABLED)
+
+  lazy val testParquetHybridScanFailOnFallback: Boolean =
+    get(TEST_PARQUET_HYBRID_SCAN_FAIL_ON_FALLBACK)
+
+  lazy val hybridScanSingleStageFilterKeepThreshold: Double =
+    get(PARQUET_HYBRID_SCAN_SINGLE_STAGE_FILTER_KEEP_THRESHOLD)
+
+  lazy val readerGdsMode: GpuDirectStorageMode.Value =
+    GpuDirectStorageMode.withName(get(READER_GPU_DIRECT_STORAGE_MODE))
+
+  lazy val readerKvikioNumThreads: Option[Int] = get(READER_KVIKIO_NUM_THREADS).map(_.toInt)
+
+  lazy val hybridScanMaxH2DPackSize: Long = get(PARQUET_HYBRID_SCAN_MAX_H2D_PACK_SIZE)
+
+  lazy val hybridScanMinH2DPackSize: Long = get(PARQUET_HYBRID_SCAN_MIN_H2D_PACK_SIZE)
 
   lazy val isParquetPerFileReadEnabled: Boolean =
     RapidsReaderType.withName(get(PARQUET_READER_TYPE)) == RapidsReaderType.PERFILE
@@ -843,6 +1065,15 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
   lazy val validateIcebergDeletionVectorCrc: Boolean =
     get(VALIDATE_ICEBERG_DELETION_VECTOR_CRC)
 
+  lazy val icebergDictionaryHeaderReadBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_HEADER_READ_BYTES).toInt
+
+  lazy val icebergDictionaryMaxInitialReadBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_MAX_INITIAL_READ_BYTES).toInt
+
+  lazy val icebergDictionaryMaxPageBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_MAX_PAGE_BYTES).toInt
+
   lazy val isIcebergWriteEnabled: Boolean = get(ENABLE_ICEBERG_WRITE)
 
   lazy val isHiveDelimitedTextEnabled: Boolean = get(ENABLE_HIVE_TEXT)
@@ -884,17 +1115,20 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val shuffleUcxHostBounceBuffersCount: Int = get(SHUFFLE_UCX_BOUNCE_BUFFERS_HOST_COUNT)
 
+  lazy val shuffleUcxCleanupOnQueryEndEnabled: Boolean =
+    get(SHUFFLE_UCX_CLEANUP_ON_QUERY_END_ENABLED)
+
   lazy val shuffleMaxClientThreads: Int = get(SHUFFLE_MAX_CLIENT_THREADS)
 
-  lazy val shuffleMaxClientTasks: Int = get(SHUFFLE_MAX_CLIENT_TASKS)
-
   lazy val shuffleClientThreadKeepAliveTime: Int = get(SHUFFLE_CLIENT_THREAD_KEEPALIVE)
-
-  lazy val shuffleMaxServerTasks: Int = get(SHUFFLE_MAX_SERVER_TASKS)
 
   lazy val shuffleMaxMetadataSize: Long = get(SHUFFLE_MAX_METADATA_SIZE)
 
   lazy val shuffleCompressionCodec: String = get(SHUFFLE_COMPRESSION_CODEC)
+
+  lazy val driverlessBroadcastMaxExecutors: Int = get(DRIVERLESS_BROADCAST_MAX_EXECUTORS)
+
+  lazy val isDriverlessBroadcastEnabled: Boolean = get(DRIVERLESS_BROADCAST_ENABLED)
 
   lazy val shuffleCompressionLz4ChunkSize: Long = get(SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE)
 
@@ -924,45 +1158,6 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val shuffleAsyncReadEnabled: Boolean = get(SHUFFLE_ASYNC_READ_ENABLED)
 
-  lazy val shuffleKudoSerializerDebugMode: DumpOption = {
-    val mode = get(SHUFFLE_KUDO_SERIALIZER_DEBUG_MODE)
-    mode match {
-      case "NEVER" => DumpOption.Never
-      case "ALWAYS" => DumpOption.Always
-      case "ONFAILURE" => DumpOption.OnFailure
-      case _ => {
-        logWarning(s"Invalid value for ${SHUFFLE_KUDO_SERIALIZER_DEBUG_MODE.key}: $mode. " +
-          "Using default value: Never")
-        DumpOption.Never
-      }
-    }
-  }
-
-  lazy val shuffleKudoSerializerDebugDumpPrefix: Option[String] = {
-    val prefix = get(SHUFFLE_KUDO_SERIALIZER_DEBUG_DUMP_PREFIX)
-    shuffleKudoSerializerDebugMode match {
-      case DumpOption.Never => prefix
-      case _ => {
-        prefix match {
-          case None => {
-            logWarning("spark.rapids.shuffle.kudo.serializer.debug.dump.path.prefix is not set, " +
-              "so Kudo serializer debug will not be enabled")
-            None
-          }
-          case Some(p) => {
-            if (p.isEmpty) {
-              logWarning("spark.rapids.shuffle.kudo.serializer.debug.dump.path.prefix is empty, " +
-                "so Kudo serializer debug will not be enabled")
-              Some("")
-            } else {
-              Some(p)
-            }
-          }
-        }
-      }
-    }
-  }
-
   def isUCXShuffleManagerMode: Boolean =
     RapidsShuffleManagerMode
       .withName(get(SHUFFLE_MANAGER_MODE)) == RapidsShuffleManagerMode.UCX
@@ -972,12 +1167,6 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
       .withName(get(SHUFFLE_MANAGER_MODE)) == RapidsShuffleManagerMode.MULTITHREADED
 
   def isMultithreadedShuffleSkipMergeEnabled: Boolean = get(MULTITHREADED_SHUFFLE_SKIP_MERGE)
-
-  def isCacheOnlyShuffleManagerMode: Boolean =
-    RapidsShuffleManagerMode
-      .withName(get(SHUFFLE_MANAGER_MODE)) == RapidsShuffleManagerMode.CACHE_ONLY
-
-  def isGPUShuffle: Boolean = isUCXShuffleManagerMode || isCacheOnlyShuffleManagerMode
 
   def shuffleKudoGpuSerializerEnabled: Boolean = shuffleKudoSerializerEnabled &&
     shuffleKudoWriteMode == ShuffleKudoMode.GPU
@@ -1003,6 +1192,9 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
   lazy val allowDisableEntirePlan: Boolean = get(ALLOW_DISABLE_ENTIRE_PLAN)
 
   lazy val useArrowCopyOptimization: Boolean = get(USE_ARROW_OPT)
+
+  lazy val hostColumnarToGpuReleaseSemaphore: Boolean =
+    get(HOST_COLUMNAR_TO_GPU_RELEASE_SEMAPHORE)
 
   lazy val getCloudSchemes: Seq[String] =
     DEFAULT_CLOUD_SCHEMES ++ get(CLOUD_SCHEMES).getOrElse(Seq.empty)
@@ -1100,6 +1292,12 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   lazy val isDeltaLowShuffleMergeEnabled: Boolean = get(ENABLE_DELTA_LOW_SHUFFLE_MERGE)
 
+  lazy val deltaDvWriteMaxFilesInFlightPerTask: Int =
+    get(DELTA_DV_WRITE_MAX_FILES_IN_FLIGHT_PER_TASK)
+
+  lazy val isDeltaMergeDiscoveryDeletionVectorsEnabled: Boolean =
+    get(DELTA_MERGE_DISCOVERY_DELETION_VECTORS)
+
   lazy val testDeltaLowShuffleMergeFailOnFallback: Boolean =
     get(TEST_DELTA_LOW_SHUFFLE_MERGE_FAIL_ON_FALLBACK)
 
@@ -1135,25 +1333,25 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
     // GpuProject cost is zero (in our cost model) and we don't want to encourage moving to
     // the GPU just to do a trivial projection, so we pretend the overhead of a
     // CPU projection (beyond evaluating the expressions) is also zero
-    "spark.rapids.sql.optimizer.cpu.exec.ProjectExec" -> "0",
+    "spark.cudf.sql.optimizer.cpu.exec.ProjectExec" -> "0",
     // The cost of a GPU projection is mostly the cost of evaluating the expressions
     // to produce the projected columns
-    "spark.rapids.sql.optimizer.gpu.exec.ProjectExec" -> "0",
+    "spark.cudf.sql.optimizer.gpu.exec.ProjectExec" -> "0",
     // union does not further process data produced by its children
-    "spark.rapids.sql.optimizer.cpu.exec.UnionExec" -> "0",
-    "spark.rapids.sql.optimizer.gpu.exec.UnionExec" -> "0"
+    "spark.cudf.sql.optimizer.cpu.exec.UnionExec" -> "0",
+    "spark.cudf.sql.optimizer.gpu.exec.UnionExec" -> "0"
   )
 
   def isOperatorEnabled(key: String, incompat: Boolean, isDisabledByDefault: Boolean): Boolean = {
     val default = !(isDisabledByDefault || incompat) || (incompat && isIncompatEnabled)
-    conf.get(key).map(toBoolean(_, key)).getOrElse(default)
+    lookup(key).map(toBoolean(_, key)).getOrElse(default)
   }
 
   /**
    * Get the GPU cost of an expression, for use in the cost-based optimizer.
    */
   def getGpuExpressionCost(operatorName: String): Option[Double] = {
-    val key = s"spark.rapids.sql.optimizer.gpu.expr.$operatorName"
+    val key = s"spark.cudf.sql.optimizer.gpu.expr.$operatorName"
     getOptionalCost(key)
   }
 
@@ -1161,7 +1359,7 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
    * Get the GPU cost of an operator, for use in the cost-based optimizer.
    */
   def getGpuOperatorCost(operatorName: String): Option[Double] = {
-    val key = s"spark.rapids.sql.optimizer.gpu.exec.$operatorName"
+    val key = s"spark.cudf.sql.optimizer.gpu.exec.$operatorName"
     getOptionalCost(key)
   }
 
@@ -1169,7 +1367,7 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
    * Get the CPU cost of an expression, for use in the cost-based optimizer.
    */
   def getCpuExpressionCost(operatorName: String): Option[Double] = {
-    val key = s"spark.rapids.sql.optimizer.cpu.expr.$operatorName"
+    val key = s"spark.cudf.sql.optimizer.cpu.expr.$operatorName"
     getOptionalCost(key)
   }
 
@@ -1177,20 +1375,20 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
    * Get the CPU cost of an operator, for use in the cost-based optimizer.
    */
   def getCpuOperatorCost(operatorName: String): Option[Double] = {
-    val key = s"spark.rapids.sql.optimizer.cpu.exec.$operatorName"
+    val key = s"spark.cudf.sql.optimizer.cpu.exec.$operatorName"
     getOptionalCost(key)
   }
 
   private def getOptionalCost(key: String) = {
     // user-provided value takes precedence, then look in defaults map
-    conf.get(key).orElse(optimizerDefaults.get(key)).map(toDouble(_, key))
+    lookup(key).orElse(optimizerDefaults.get(key)).map(toDouble(_, key))
   }
 
   /**
    * To judge whether "key" is explicitly set by the users.
    */
   def isConfExplicitlySet(key: String): Boolean = {
-    conf.contains(key)
+    lookup(key).isDefined
   }
 
   // CPU-GPU Bridge Configuration accessors

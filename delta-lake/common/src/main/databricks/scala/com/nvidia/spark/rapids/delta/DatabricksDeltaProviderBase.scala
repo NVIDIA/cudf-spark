@@ -32,6 +32,7 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connector.catalog.{StagingTableCatalog, SupportsWrite}
+import org.apache.spark.sql.connector.metric.CustomMetric
 import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.command.RunnableCommand
@@ -42,10 +43,18 @@ import org.apache.spark.sql.rapids.ExternalSource
 import org.apache.spark.sql.sources.CreatableRelationProvider
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
+private[delta] object DatabricksDeltaProviderBase {
+  final val DELTA_WRITE_DISABLED_PREFIX =
+    "Delta Lake output acceleration has been disabled. To enable set "
+}
+
 /**
  * Common implementation of the DeltaProvider interface for all Databricks versions.
  */
 trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
+  protected def isNativeStagedDeltaTable(tableClass: Class[_]): Boolean = false
+  protected def isNativeStagedDeltaWriteActive: Boolean = false
+
   override def getCreatableRelationRules: Map[Class[_ <: CreatableRelationProvider],
       CreatableRelationProviderRule[_ <: CreatableRelationProvider]] = {
     Seq(
@@ -93,7 +102,9 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
   }
 
   override def isSupportedWrite(write: Class[_ <: SupportsWrite]): Boolean = {
-    write == classOf[DeltaTableV2] || classOf[GpuDeltaSupportsWrite].isAssignableFrom(write)
+    write == classOf[DeltaTableV2] ||
+      classOf[GpuDeltaSupportsWrite].isAssignableFrom(write) ||
+      isNativeStagedDeltaTable(write)
   }
 
   override def tagSupportForGpuFileSourceScan(meta: SparkPlanMeta[FileSourceScanExec]): Unit = {
@@ -116,8 +127,7 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
   }
 
   private def getWriteOptions(options: Any): Map[String, String] = {
-    // Databricks 14.3 writeOptions is a Map[String, String], while newer supported
-    // Databricks runtimes use CaseInsensitiveStringMap.
+    // Normalize Scala and Java write option maps to the format used by Delta tagging.
     options match {
       case c: CaseInsensitiveStringMap => c.asCaseSensitiveMap().asScala.toMap
       case _ => options.asInstanceOf[Map[String, String]]
@@ -129,7 +139,7 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
       meta: AtomicCreateTableAsSelectExecMeta): Unit = {
     require(isSupportedCatalog(cpuExec.catalog.getClass))
     if (!meta.conf.isDeltaWriteEnabled) {
-      meta.willNotWorkOnGpu("Delta Lake output acceleration has been disabled. To enable set " +
+      meta.willNotWorkOnGpu(DatabricksDeltaProviderBase.DELTA_WRITE_DISABLED_PREFIX +
         s"${RapidsConf.ENABLE_DELTA_WRITE} to true")
     }
     val properties = cpuExec.properties
@@ -154,7 +164,7 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
       meta: AtomicReplaceTableAsSelectExecMeta): Unit = {
     require(isSupportedCatalog(cpuExec.catalog.getClass))
     if (!meta.conf.isDeltaWriteEnabled) {
-      meta.willNotWorkOnGpu("Delta Lake output acceleration has been disabled. To enable set " +
+      meta.willNotWorkOnGpu(DatabricksDeltaProviderBase.DELTA_WRITE_DISABLED_PREFIX +
         s"${RapidsConf.ENABLE_DELTA_WRITE} to true")
     }
     val properties = cpuExec.properties
@@ -177,7 +187,9 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
   protected case class DeltaWriteV1Config(
       deltaLog: DeltaLog,
       forceOverwrite: Boolean,
-      options: mutable.HashMap[String, String])
+      options: mutable.HashMap[String, String],
+      // Only the CPU write's metric declarations, so the GPU write does not retain its builder.
+      cpuWriteMetrics: Seq[CustomMetric])
 
   private def extractWriteV1Config(
       meta: RapidsMeta[_, _, _],
@@ -210,7 +222,8 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
           f.get(outerObj).asInstanceOf[mutable.HashMap[String, String]]
         }
         if (forceOverwrite.isDefined && options.isDefined) {
-          Some(DeltaWriteV1Config(deltaLog, forceOverwrite.get, options.get))
+          Some(DeltaWriteV1Config(deltaLog, forceOverwrite.get, options.get,
+            write.supportedCustomMetrics().toSeq))
         } else {
           meta.willNotWorkOnGpu(s"write class has unsupported outer class $outerClass")
           None
@@ -228,63 +241,86 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
   override def tagForGpu(
       cpuExec: AppendDataExecV1,
       meta: AppendDataExecV1Meta): Unit = {
+    if (isNativeStagedDeltaTable(cpuExec.table.getClass) && !isNativeStagedDeltaWriteActive) {
+      meta.willNotWorkOnGpu("Native staged Delta writes require a GPU atomic CTAS/RTAS writer")
+    }
     if (!meta.conf.isDeltaWriteEnabled) {
-      meta.willNotWorkOnGpu("Delta Lake output acceleration has been disabled. To enable set " +
+      meta.willNotWorkOnGpu(DatabricksDeltaProviderBase.DELTA_WRITE_DISABLED_PREFIX +
         s"${RapidsConf.ENABLE_DELTA_WRITE} to true")
     }
-    cpuExec.write match {
-      case _: GpuDeltaV1Write => // write is already using GPU, nothing more to do
-      case write =>
-        val deltaTable = cpuExec.table.asInstanceOf[DeltaTableV2]
-        val tablePath = if (deltaTable.catalogTable.isDefined) {
-          new Path(deltaTable.catalogTable.get.location)
-        } else {
-          DeltaDataSource.parsePathIdentifier(cpuExec.session, deltaTable.path.toString,
-            deltaTable.options)._1
-        }
-        val deltaLog = DeltaLog.forTable(cpuExec.session, tablePath, deltaTable.options)
-        RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
-          deltaTable.options, cpuExec.session)
-        extractWriteV1Config(meta, deltaLog, write).foreach { writeConfig =>
-          meta.setCustomTaggingData(writeConfig)
-        }
+    // DBR 17.3 and 18.3 atomic CTAS/RTAS wrappers retain the native catalog and staged table.
+    // Their V1 writes only capture the query for the staged-table commit, so there is no
+    // DeltaTableV2 write builder to inspect here.
+    if (!isNativeStagedDeltaTable(cpuExec.table.getClass)) {
+      cpuExec.write match {
+        case _: GpuDeltaV1Write => // write is already using GPU, nothing more to do
+        case write =>
+          val deltaTable = cpuExec.table.asInstanceOf[DeltaTableV2]
+          val tablePath = if (deltaTable.catalogTable.isDefined) {
+            new Path(deltaTable.catalogTable.get.location)
+          } else {
+            DeltaDataSource.parsePathIdentifier(cpuExec.session, deltaTable.path.toString,
+              deltaTable.options)._1
+          }
+          val deltaLog = DeltaLog.forTable(cpuExec.session, tablePath, deltaTable.options)
+          RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
+            deltaTable.options, cpuExec.session)
+          extractWriteV1Config(meta, deltaLog, write).foreach { writeConfig =>
+            meta.setCustomTaggingData(writeConfig)
+          }
+      }
     }
   }
 
   override def convertToGpu(
       cpuExec: AppendDataExecV1,
       meta: AppendDataExecV1Meta): GpuExec = {
-    val gpuWrite = cpuExec.write match {
-      case write: GpuDeltaV1Write => write
-      case _ =>
-        val writeConfig = meta.getCustomTaggingData match {
-          case Some(c: DeltaWriteV1Config) => c
-          case _ => throw new IllegalStateException("Missing Delta write config from tagging pass")
-        }
-        toGpuWrite(writeConfig, meta.conf)
+    if (isNativeStagedDeltaTable(cpuExec.table.getClass)) {
+      GpuAppendDataExecV1(
+        cpuExec.table, cpuExec.plan, cpuExec.refreshCache, cpuExec.write, cpuExec.output)
+    } else {
+      val gpuWrite = cpuExec.write match {
+        case write: GpuDeltaV1Write => write
+        case _ =>
+          val writeConfig = meta.getCustomTaggingData match {
+            case Some(c: DeltaWriteV1Config) => c
+            case _ =>
+              throw new IllegalStateException("Missing Delta write config from tagging pass")
+          }
+          toGpuWrite(writeConfig, meta.conf)
+      }
+      GpuAppendDataExecV1(
+        cpuExec.table, cpuExec.plan, cpuExec.refreshCache, gpuWrite, cpuExec.output)
     }
-    GpuAppendDataExecV1(cpuExec.table, cpuExec.plan, cpuExec.refreshCache, gpuWrite)
   }
 
   override def tagForGpu(
       cpuExec: OverwriteByExpressionExecV1,
       meta: OverwriteByExpressionExecV1Meta): Unit = {
-    if (!meta.conf.isDeltaWriteEnabled) {
-      meta.willNotWorkOnGpu("Delta Lake output acceleration has been disabled. To enable set " +
-          s"${RapidsConf.ENABLE_DELTA_WRITE} to true")
-    }
-    val deltaTable = cpuExec.table.asInstanceOf[DeltaTableV2]
-    val tablePath = if (deltaTable.catalogTable.isDefined) {
-      new Path(deltaTable.catalogTable.get.location)
+    if (isNativeStagedDeltaTable(cpuExec.table.getClass)) {
+      // Only the DBR 17.3 native staged-table append path has runtime validation.
+      // Keep overwrite conservative until that path is covered; DBR 18.3 overrides
+      // this tagging for its native staged-table overwrite support.
+      meta.willNotWorkOnGpu(
+        "Delta native staged tables are only supported by AppendDataExecV1")
     } else {
-      DeltaDataSource.parsePathIdentifier(cpuExec.session, deltaTable.path.toString,
-        deltaTable.options)._1
-    }
-    val deltaLog = DeltaLog.forTable(cpuExec.session, tablePath, deltaTable.options)
-    RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
-      deltaTable.options, cpuExec.session)
-    extractWriteV1Config(meta, deltaLog, cpuExec.write).foreach { writeConfig =>
-      meta.setCustomTaggingData(writeConfig)
+      if (!meta.conf.isDeltaWriteEnabled) {
+        meta.willNotWorkOnGpu(DatabricksDeltaProviderBase.DELTA_WRITE_DISABLED_PREFIX +
+            s"${RapidsConf.ENABLE_DELTA_WRITE} to true")
+      }
+      val deltaTable = cpuExec.table.asInstanceOf[DeltaTableV2]
+      val tablePath = if (deltaTable.catalogTable.isDefined) {
+        new Path(deltaTable.catalogTable.get.location)
+      } else {
+        DeltaDataSource.parsePathIdentifier(cpuExec.session, deltaTable.path.toString,
+          deltaTable.options)._1
+      }
+      val deltaLog = DeltaLog.forTable(cpuExec.session, tablePath, deltaTable.options)
+      RapidsDeltaUtils.tagForDeltaWrite(meta, cpuExec.plan.schema, Some(deltaLog),
+        deltaTable.options, cpuExec.session)
+      extractWriteV1Config(meta, deltaLog, cpuExec.write).foreach { writeConfig =>
+        meta.setCustomTaggingData(writeConfig)
+      }
     }
   }
 
@@ -296,7 +332,8 @@ trait DatabricksDeltaProviderBase extends DeltaProviderImplBase {
       case _ => throw new IllegalStateException("Missing Delta write config from tagging pass")
     }
     val gpuWrite = toGpuWrite(writeConfig, meta.conf)
-    GpuOverwriteByExpressionExecV1(cpuExec.table, cpuExec.plan, cpuExec.refreshCache, gpuWrite)
+    GpuOverwriteByExpressionExecV1(
+      cpuExec.table, cpuExec.plan, cpuExec.refreshCache, gpuWrite, cpuExec.output)
   }
 
   protected def toGpuWrite(
@@ -319,7 +356,7 @@ class DeltaCreatableRelationProviderMeta(
 
   override def tagSelfForGpu(): Unit = {
     if (!conf.isDeltaWriteEnabled) {
-      willNotWorkOnGpu("Delta Lake output acceleration has been disabled. To enable set " +
+      willNotWorkOnGpu(DatabricksDeltaProviderBase.DELTA_WRITE_DISABLED_PREFIX +
           s"${RapidsConf.ENABLE_DELTA_WRITE} to true")
     }
     val path = saveCmd.options.get("path")

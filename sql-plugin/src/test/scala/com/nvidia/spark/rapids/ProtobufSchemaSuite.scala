@@ -18,24 +18,30 @@ package com.nvidia.spark.rapids
 
 import ai.rapids.cudf.DType
 import com.nvidia.spark.rapids.jni.Protobuf._
-import com.nvidia.spark.rapids.jni.ProtobufSchemaDescriptor
+import org.mockito.Mockito.{mock, when, withSettings}
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute,
+  AttributeReference, ElementAt, Explode, Expression, GetArrayItem, GetArrayStructFields,
+  GetStructField, GreaterThan, Inline, IsNotNull, IsNull, Literal, NamedExpression, PosExplode,
+  Size, SortOrder, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Partial}
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
+import org.apache.spark.sql.execution.{FilterExec, GenerateExec, LeafExecNode, LocalLimitExec,
+  ProjectExec, SortExec, SparkPlan}
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.rapids.protobuf._
 import org.apache.spark.sql.types._
 
 class ProtobufSchemaSuite extends AnyFunSuite {
-  private def toJniDescriptor(a: FlattenedSchemaArrays): ProtobufSchemaDescriptor =
-    new ProtobufSchemaDescriptor(a.fieldNumbers, a.parentIndices, a.depthLevels,
-      a.wireTypes, a.outputTypeIds, a.encodings, a.isRepeated, a.isRequired,
-      a.hasDefaultValue, a.isOutput, a.defaultInts, a.defaultFloats, a.defaultBools,
-      a.defaultStrings, a.enumValidValues, a.enumNames)
-
   private case class FakeMessageDescriptor(
       syntax: String,
       fields: Map[String, ProtobufFieldDescriptor],
       override val javaStringCheckUtf8: Boolean = false) extends ProtobufMessageDescriptor {
     override def findField(name: String): Option[ProtobufFieldDescriptor] = fields.get(name)
+    override def fieldNames: Seq[String] = fields.keys.toSeq
   }
 
   private case class FakeFieldDescriptor(
@@ -143,7 +149,7 @@ class ProtobufSchemaSuite extends AnyFunSuite {
       assert(schema.enumValidValues(0).sameElements(Array(0, 1)))
       assert(schema.enumNames(0).map(new String(_, "UTF-8"))
         .sameElements(Array("UNKNOWN", "EN")))
-      assert(toJniDescriptor(schema).numFields() == 1)
+      assert(schema.toJniDescriptor.numFields() == 1)
     }
   }
 
@@ -302,8 +308,8 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     assert(flat.toOption.get.enumNames
       .map(new String(_, "UTF-8"))
       .sameElements(Array("UNKNOWN", "EN")))
-    assert(toJniDescriptor(ProtobufSchemaValidator.toFlattenedSchemaArrays(
-      Array(flat.toOption.get))).numFields() == 1)
+    assert(ProtobufSchemaValidator.toFlattenedSchemaArrays(
+      Array(flat.toOption.get)).toJniDescriptor.numFields() == 1)
   }
 
   test("validator rejects enum-string field without enum metadata") {
@@ -429,12 +435,18 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     }
   }
 
-  test("extractor rejects messages, maps, proto3, and strict UTF-8 schemas") {
+  test("extractor accepts messages but rejects groups, maps, proto3, and strict UTF-8 schemas") {
     val nested = StructType(Seq(StructField("value", IntegerType)))
-    for (dataType <- Seq(nested, ArrayType(nested), MapType(StringType, IntegerType))) {
+    for (dataType <- Seq(nested, ArrayType(nested))) {
+      val repeated = dataType.isInstanceOf[ArrayType]
+      assert(ProtobufSchemaExtractor.checkFieldSupport(
+        dataType, "MESSAGE", repeated, enumsAsInts = false) == ((true, None, ENC_DEFAULT)))
       assert(!ProtobufSchemaExtractor.checkFieldSupport(
-        dataType, "MESSAGE", dataType.isInstanceOf[ArrayType], enumsAsInts = false)._1)
+        dataType, "GROUP", repeated, enumsAsInts = false)._1)
     }
+    // Spark decodes protobuf map fields, which are repeated messages, as MapType.
+    assert(!ProtobufSchemaExtractor.checkFieldSupport(
+      MapType(StringType, IntegerType), "MESSAGE", isRepeated = true, enumsAsInts = false)._1)
     val schema = StructType(Seq(StructField("value", StringType)))
     for (descriptor <- Seq(
       FakeMessageDescriptor("PROTO3", Map.empty),
@@ -448,22 +460,50 @@ class ProtobufSchemaSuite extends AnyFunSuite {
       StructField("status", StringType), field, enumsAsInts = false).toOption.get.isSupported)
   }
 
-  test("validator enforces top-level repeated-field capacity") {
+  test("nested extracted schemas satisfy the JNI descriptor contract") {
+    val childSchema = StructType(Seq(StructField("id", IntegerType)))
+    val childDescriptor = FakeMessageDescriptor("PROTO2",
+      Map("id" -> FakeFieldDescriptor("id", 1, "INT32")))
+    val schema = StructType(Seq(StructField("single", childSchema),
+      StructField("items", ArrayType(childSchema))))
+    val descriptor = FakeMessageDescriptor("PROTO2", Map(
+      "single" -> FakeFieldDescriptor("single", 1, "MESSAGE",
+        messageDescriptor = Some(childDescriptor), referencedTypeSyntax = Some("PROTO2")),
+      "items" -> FakeFieldDescriptor("items", 2, "MESSAGE", isRepeated = true,
+        messageDescriptor = Some(childDescriptor), referencedTypeSyntax = Some("PROTO2"))))
+    val infos = ProtobufSchemaExtractor.analyzeAllFields(
+      schema, descriptor, enumsAsInts = false, "test.Message").fold(fail(_), identity)
+    val childField = childSchema.fields.head
+    val childInfo = ProtobufSchemaExtractor.extractFieldInfo(childField,
+      childDescriptor.fields("id"), enumsAsInts = false).fold(fail(_), identity)
+    val fields = schema.fields.zipWithIndex.flatMap { case (field, index) =>
+      val parent = ProtobufSchemaValidator.toFlattenedFieldDescriptor(field.name,
+        field, infos(field.name), -1, 0, DType.STRUCT.getTypeId.getNativeId, isOutput = true)
+        .fold(fail(_), identity)
+      val child = ProtobufSchemaValidator.toFlattenedFieldDescriptor(s"${field.name}.id",
+        childField, childInfo, index * 2, 1, DType.INT32.getTypeId.getNativeId, isOutput = true)
+        .fold(fail(_), identity)
+      Array(parent, child)
+    }
+    val arrays = ProtobufSchemaValidator.toFlattenedSchemaArrays(fields)
+    assert(arrays.parentIndices.toSeq == Seq(-1, 0, -1, 2))
+    assert(arrays.depthLevels.toSeq == Seq(0, 1, 0, 1))
+    assert(arrays.isRepeated.toSeq == Seq(false, false, true, false))
+    assert(arrays.toJniDescriptor.numFields() == 4)
+  }
+
+  test("repeated fields per message are not capped by the occurrence-scan batch size") {
     val info = ProtobufFieldInfo(1, "INT32", ArrayType(IntegerType), ENC_DEFAULT,
       isSupported = true, None, isRequired = false, None, None, isRepeated = true)
     val flat = ProtobufSchemaValidator.toFlattenedFieldDescriptor("items",
       StructField("items", ArrayType(IntegerType)), info, -1, 0,
       DType.INT32.getTypeId.getNativeId, isOutput = true).toOption.get
-    val fields = (1 to 32).map(number => flat.copy(fieldNumber = number))
-    assert(ProtobufSchemaValidator.validateFlattenedSchema(fields).isRight)
-    assert(ProtobufSchemaValidator.validateFlattenedSchema(fields :+
-      flat.copy(fieldNumber = 33)).isLeft)
-    assert(ProtobufSchemaValidator.validateFlattenedSchema(
-      Seq(flat.copy(parentIdx = 0, depth = 1))).isLeft)
+    val fields = (1 to 33).map(number => flat.copy(fieldNumber = number))
     val arrays = ProtobufSchemaValidator.toFlattenedSchemaArrays(fields.toArray)
-    assert(arrays.fieldNumbers.toSeq == (1 to 32))
+    assert(arrays.fieldNumbers.toSeq == (1 to 33))
     assert(arrays.isRepeated.forall(identity))
     assert(arrays.parentIndices.forall(_ == -1))
+    assert(arrays.toJniDescriptor.numFields() == 33)
   }
 
   test("extractor rejects fixed32 widening to LongType") {
@@ -513,6 +553,7 @@ class ProtobufSchemaSuite extends AnyFunSuite {
       def syntax: String = "PROTO2"
       def findField(name: String): Option[ProtobufFieldDescriptor] =
         throw new UnsupportedOperationException("field lookup failed")
+      def fieldNames: Seq[String] = Seq("id")
     }
     val result = ProtobufSchemaExtractor.analyzeAllFields(
       StructType(Seq(StructField("id", IntegerType))), descriptor, false, "test.Message")
@@ -541,7 +582,6 @@ class ProtobufSchemaSuite extends AnyFunSuite {
       ProtobufSchemaValidator.toFlattenedFieldDescriptor(field.name, field, infos(field.name),
         -1, 0, dtype.getTypeId.getNativeId, isOutput = true).toOption.get
     }
-    assert(ProtobufSchemaValidator.validateFlattenedSchema(fields.toSeq).isRight)
     val arrays = ProtobufSchemaValidator.toFlattenedSchemaArrays(fields)
     assert(arrays.fieldNumbers.toSeq == Seq(1, 2, 3, 4))
     assert(arrays.defaultInts.toSeq == Seq(7L, 0L, 1L, 0L))
@@ -550,6 +590,391 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     assert(arrays.isRepeated.toSeq == Seq(false, false, false, true))
     assert(arrays.encodings.toSeq == Seq(ENC_DEFAULT, ENC_DEFAULT, ENC_ENUM_STRING, ENC_ZIGZAG))
     assert(new String(arrays.defaultStrings(2), "UTF-8") == "EN")
-    assert(toJniDescriptor(arrays).numFields() == 4)
+    assert(arrays.toJniDescriptor.numFields() == 4)
+  }
+
+  test("field reads merge paths and keep whole reads whole") {
+    import FieldReads._
+    val reads = path(Seq("a", "b")).merge(path(Seq("a", "c"))).merge(path(Seq("d")))
+    assert(reads.child("a").flatMap(_.child("b")).contains(All))
+    assert(reads.child("a").flatMap(_.child("c")).contains(All))
+    assert(reads.child("a").flatMap(_.child("e")).isEmpty)
+    assert(reads.child("d").flatMap(_.child("anything")).contains(All))
+    assert(reads.child("e").isEmpty)
+    assert(path(Seq("a")).merge(path(Seq("a", "b"))).child("a").contains(All))
+    assert(Unread.merge(path(Seq.empty)) == All)
+  }
+
+  test("a JNI schema may hide the children of an output message") {
+    // message Outer { Inner inner = 1; }  message Inner { int32 read = 1; int32 unread = 2; }
+    val fields = Seq(
+      FlattenedFieldDescriptor(1, -1, 0, WT_LEN, DType.STRUCT.getTypeId.getNativeId,
+        ENC_DEFAULT, isRepeated = false, isRequired = false, hasDefaultValue = false,
+        isOutput = true, defaultInt = 0, defaultFloat = 0, defaultBool = false,
+        defaultString = null, enumValidValues = null, enumNames = null),
+      FlattenedFieldDescriptor(1, 0, 1, WT_VARINT, DType.INT32.getTypeId.getNativeId,
+        ENC_DEFAULT, isRepeated = false, isRequired = false, hasDefaultValue = false,
+        isOutput = true, defaultInt = 0, defaultFloat = 0, defaultBool = false,
+        defaultString = null, enumValidValues = null, enumNames = null),
+      FlattenedFieldDescriptor(2, 0, 1, WT_VARINT, DType.INT32.getTypeId.getNativeId,
+        ENC_DEFAULT, isRepeated = false, isRequired = false, hasDefaultValue = false,
+        isOutput = false, defaultInt = 0, defaultFloat = 0, defaultBool = false,
+        defaultString = null, enumValidValues = null, enumNames = null))
+    val arrays = ProtobufSchemaValidator.toFlattenedSchemaArrays(fields.toArray)
+    assert(arrays.toJniDescriptor.numFields() == 3)
+  }
+
+  private case class FakeScan(override val output: Seq[Attribute]) extends LeafExecNode {
+    override protected def doExecute(): RDD[InternalRow] =
+      throw new UnsupportedOperationException("not needed")
+  }
+
+  private case class FakeDecode(
+      child: Expression,
+      override val dataType: StructType,
+      isDeterministic: Boolean = true) extends UnaryExpression {
+    override lazy val deterministic: Boolean = isDeterministic
+    override def nullable: Boolean = true
+    override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+      throw new UnsupportedOperationException("not needed")
+    override protected def withNewChildInternal(newChild: Expression): Expression =
+      copy(child = newChild)
+  }
+
+  private def analyzeReads(
+      plans: Seq[SparkPlan],
+      decode: Expression,
+      isDecode: Option[Expression => Boolean] = None): FieldReads = {
+    val pred = isDecode.getOrElse((e: Expression) => (e eq decode) || e.semanticEquals(decode))
+    FieldReads.analyzePlans(plans, pred)
+  }
+
+  private def mockAggregate(
+      grouping: Seq[NamedExpression],
+      aggregates: Seq[AggregateExpression],
+      results: Seq[NamedExpression]): SparkPlan = {
+    val aggExec = mock(classOf[SparkPlan],
+      withSettings().extraInterfaces(classOf[BaseAggregateExec]))
+      .asInstanceOf[SparkPlan with BaseAggregateExec]
+    when(aggExec.groupingExpressions).thenReturn(grouping)
+    when(aggExec.aggregateExpressions).thenReturn(aggregates)
+    when(aggExec.resultExpressions).thenReturn(results)
+    when(aggExec.output).thenReturn(results.map(_.toAttribute))
+    aggExec
+  }
+
+  private val itemStructType = StructType(Seq(
+    StructField("a", IntegerType, nullable = true),
+    StructField("b", StringType, nullable = true)))
+  private val nestedRootType = StructType(Seq(
+    StructField("top", IntegerType, nullable = true),
+    StructField("child", itemStructType, nullable = true),
+    StructField("items", ArrayType(itemStructType, containsNull = false), nullable = true)))
+
+  test("field reads trace carried struct through project, filter, sort, and aggregate") {
+    import FieldReads._
+    val bin = AttributeReference("bin", BinaryType, nullable = true)()
+    val scan = FakeScan(Seq(bin))
+    val decode = FakeDecode(bin, nestedRootType)
+    val decodedAlias = Alias(decode, "d")()
+    val d = decodedAlias.toAttribute
+    val decodeProj = ProjectExec(Seq(decodedAlias), scan)
+
+    // Project (alias) -> Project (pass-through) -> Filter -> Sort -> Project
+    val passProj = ProjectExec(Seq(d), decodeProj)
+    val itemsA = GetArrayStructFields(GetStructField(d, 2, Some("items")),
+      itemStructType("a"), 0, 2, containsNull = true)
+    val filter = FilterExec(IsNotNull(itemsA), passProj)
+    val child = GetStructField(d, 1, Some("child"))
+    val childA = GetStructField(child, 0, Some("a"))
+    val order = SortOrder(GetStructField(d, 0, Some("top")), Ascending,
+      sameOrderExpressions = Seq(childA))
+    val sort = SortExec(Seq(order), global = false, filter)
+    val topProj = ProjectExec(
+      Seq(Alias(GetStructField(child, 1, Some("b")), "cb")()), sort)
+    assert(analyzeReads(Seq(decodeProj, passProj, filter, sort, topProj), decode) ==
+      path(Seq("top")).merge(path(Seq("child", "b"))).merge(pathTo(Seq("items"), Unread)))
+
+    // Project (alias) -> BaseAggregateExec (grouping, aggregate function arg, aggregate filter).
+    // Mock BaseAggregateExec rather than constructing HashAggregateExec so the test stays
+    // independent of Spark/Databricks HashAggregateExec constructor differences.
+    val groupKey = Alias(childA, "ca")()
+    val itemsB = GetArrayStructFields(GetStructField(d, 2, Some("items")),
+      itemStructType("b"), 1, 2, containsNull = true)
+    val aggFilter = GreaterThan(GetStructField(d, 0, Some("top")), Literal(0))
+    val aggExpr = AggregateExpression(Count(Seq(itemsB)), Partial, isDistinct = false,
+      filter = Some(aggFilter))
+    val agg = mockAggregate(
+      grouping = Seq(groupKey),
+      aggregates = Seq(aggExpr),
+      results = Seq(groupKey.toAttribute, aggExpr.resultAttribute))
+    assert(analyzeReads(Seq(decodeProj, agg), decode) ==
+      path(Seq("top")).merge(path(Seq("child", "a"))).merge(path(Seq("items", "b"))))
+
+    // Whole struct as a grouping key reads every field.
+    val wholeAgg = mockAggregate(
+      grouping = Seq(d),
+      aggregates = Nil,
+      results = Seq(d))
+    assert(analyzeReads(Seq(decodeProj, wholeAgg), decode) == All)
+  }
+
+  test("field reads trace ElementAt, dynamic indices, boundaries, and non-deterministic decodes") {
+    import FieldReads._
+    val bin = AttributeReference("bin", BinaryType, nullable = true)()
+    val scan = FakeScan(Seq(bin))
+    val decode = FakeDecode(bin, nestedRootType)
+
+    // ElementAt on an array with a dynamic index that reads another field of the same struct.
+    val elemAt = new ElementAt(GetStructField(decode, 2, Some("items")),
+      GetStructField(decode, 0, Some("top")))
+    val elemProj = ProjectExec(Seq(Alias(GetStructField(elemAt, 1, Some("b")), "b")()), scan)
+    assert(analyzeReads(Seq(elemProj), decode) == path(Seq("top")).merge(path(Seq("items", "b"))))
+
+    // GetArrayItem on an array element.
+    val arrayItem = GetArrayItem(GetStructField(decode, 2, Some("items")), Literal(0),
+      failOnError = false)
+    val itemProj = ProjectExec(Seq(Alias(GetStructField(arrayItem, 0, Some("a")), "a")()), scan)
+    assert(analyzeReads(Seq(itemProj), decode) == path(Seq("items", "a")))
+
+    val decodedAlias = Alias(decode, "d")()
+    val decodeProj = ProjectExec(Seq(decodedAlias), scan)
+    // Query output and unsupported plans read the struct as a whole.
+    assert(analyzeReads(Seq(decodeProj), decode) == All)
+    assert(analyzeReads(Seq(decodeProj, LocalLimitExec(5, decodeProj)), decode) == All)
+    // Carrying the struct to a projection that drops it leaves every field unread.
+    val dropProj = ProjectExec(Seq(Alias(Literal(1), "one")()), decodeProj)
+    assert(analyzeReads(Seq(decodeProj, dropProj), decode) == Unread)
+    // Missing the plan or the decode expression in it fails closed to All.
+    assert(analyzeReads(Seq.empty, decode) == All)
+    assert(analyzeReads(Seq(elemProj), decode, isDecode = Some(_ => false)) == All)
+
+    // GetArrayStructFields must resolve the canonical schema field name via ordinal, not
+    // the query spelling carried in g.field.name (which differs under caseSensitive=false).
+    val upperField = itemStructType("a").copy(name = "A")
+    val mixedCaseArray = GetArrayStructFields(GetStructField(decode, 2, Some("ITEMS")),
+      upperField, 0, 2, containsNull = true)
+    val mixedCaseProj = ProjectExec(Seq(Alias(mixedCaseArray, "item_a")()), scan)
+    assert(analyzeReads(Seq(mixedCaseProj), decode) == path(Seq("items", "a")))
+
+    // Non-deterministic decode expressions do not match semanticEquals, so reference identity
+    // must still trace their field reads (and never fall through to Unread).
+    val nonDetDecode = FakeDecode(bin, nestedRootType, isDeterministic = false)
+    val nonDetProj = ProjectExec(
+      Seq(Alias(GetStructField(nonDetDecode, 0, Some("top")), "top")()), scan)
+    assert(analyzeReads(Seq(nonDetProj), nonDetDecode) == path(Seq("top")))
+    assert(analyzeReads(Seq(nonDetProj), nonDetDecode,
+      isDecode = Some(_.semanticEquals(nonDetDecode))) == All)
+  }
+
+  test("field reads prune unread children for IsNull, IsNotNull, and Size") {
+    import FieldReads._
+    val bin = AttributeReference("bin", BinaryType, nullable = true)()
+    val scan = FakeScan(Seq(bin))
+    val decode = FakeDecode(bin, nestedRootType)
+
+    // Root null check does not read any child field (neither in Project nor in Filter).
+    val isNotNullProj = ProjectExec(Seq(Alias(IsNotNull(decode), "ok")()), scan)
+    val isNullProj = ProjectExec(Seq(Alias(IsNull(decode), "is_null")()), scan)
+    val isNotNullFilter = FilterExec(IsNotNull(decode), scan)
+    assert(analyzeReads(Seq(isNotNullProj), decode) == Unread)
+    assert(analyzeReads(Seq(isNullProj), decode) == Unread)
+    assert(analyzeReads(Seq(isNotNullFilter), decode) == Unread)
+    // Fail-closed guard still triggers when the decode expression is absent.
+    assert(analyzeReads(Seq(isNotNullProj), decode, isDecode = Some(_ => false)) == All)
+
+    // Root null check paired with a top-level read keeps only the read field.
+    val topAndNullProj = ProjectExec(Seq(
+      Alias(GetStructField(decode, 0, Some("top")), "top")(),
+      Alias(IsNotNull(decode), "ok")()), scan)
+    assert(analyzeReads(Seq(topAndNullProj), decode) == path(Seq("top")))
+
+    // Child struct null check and array size/null check keep the container visible with
+    // Unread children so its validity/offsets are materialized without decoding subfields.
+    val childNullProj = ProjectExec(
+      Seq(Alias(IsNotNull(GetStructField(decode, 1, Some("child"))), "has_child")()), scan)
+    assert(analyzeReads(Seq(childNullProj), decode) == pathTo(Seq("child"), Unread))
+
+    val items = GetStructField(decode, 2, Some("items"))
+    val itemsSizeProj = ProjectExec(Seq(Alias(Size(items), "cnt")()), scan)
+    assert(analyzeReads(Seq(itemsSizeProj), decode) == pathTo(Seq("items"), Unread))
+
+    val itemsA = GetArrayStructFields(items, itemStructType("a"), 0, 2, containsNull = true)
+    Seq(Size(itemsA), IsNull(itemsA), IsNotNull(itemsA)).foreach { expr =>
+      val proj = ProjectExec(Seq(Alias(expr, "result")()), scan)
+      assert(analyzeReads(Seq(proj), decode) == pathTo(Seq("items"), Unread))
+    }
+    // Unlike the array itself, an individual element can be null because its field is null.
+    val firstA = GetArrayItem(itemsA, Literal(0), failOnError = false)
+    val firstNull = ProjectExec(Seq(Alias(IsNull(firstA), "is_null")()), scan)
+    assert(analyzeReads(Seq(firstNull), decode) == path(Seq("items", "a")))
+
+    // Typical Spark-generated filter pushed below Project for explode(parsed.items).
+    val explodeFilter = FilterExec(
+      And(And(IsNotNull(decode), GreaterThan(Size(items), Literal(0))), IsNotNull(items)), scan)
+    assert(analyzeReads(Seq(explodeFilter), decode) == pathTo(Seq("items"), Unread))
+
+    // Dynamic index reads inside IsNotNull(items[top]) are still recorded.
+    val elemAt = new ElementAt(items, GetStructField(decode, 0, Some("top")))
+    val elemNullProj = ProjectExec(Seq(Alias(IsNotNull(elemAt), "ok")()), scan)
+    assert(analyzeReads(Seq(elemNullProj), decode) ==
+      pathTo(Seq("items"), Unread).merge(path(Seq("top"))))
+  }
+
+  test("field reads trace carried sub-structs and GenerateExec explode/posexplode") {
+    import FieldReads._
+    val bin = AttributeReference("bin", BinaryType, nullable = true)()
+    val otherArr = AttributeReference("other", ArrayType(IntegerType), nullable = true)()
+    val scan = FakeScan(Seq(bin, otherArr))
+    val decode = FakeDecode(bin, nestedRootType)
+
+    // Carried sub-struct alias through ProjectExec -> FilterExec -> ProjectExec.
+    val childAlias = Alias(GetStructField(decode, 1, Some("child")), "c")()
+    val childAttr = childAlias.toAttribute
+    val childProj = ProjectExec(Seq(childAlias), scan)
+    val childFilter = FilterExec(IsNotNull(childAttr), childProj)
+    val childRead = ProjectExec(
+      Seq(Alias(GetStructField(childAttr, 1, Some("b")), "cb")()), childFilter)
+    assert(analyzeReads(Seq(childProj, childFilter, childRead), decode) == path(Seq("child", "b")))
+    // Carried sub-struct reaching query output reads only that sub-struct as a whole.
+    assert(analyzeReads(Seq(childProj), decode) == path(Seq("child")))
+    assert(analyzeReads(Seq(childProj, LocalLimitExec(5, childProj)), decode) ==
+      path(Seq("child")))
+    // Carried sub-struct dropped by an outer projection or null-checked in an aggregate
+    // keeps the container visible with Unread children.
+    val dropChildProj = ProjectExec(Seq(Alias(Literal(1), "one")()), childProj)
+    assert(analyzeReads(Seq(childProj, dropChildProj), decode) == pathTo(Seq("child"), Unread))
+    val childNullKey = Alias(IsNotNull(childAttr), "has_c")()
+    val aggChildNull = mockAggregate(
+      grouping = Seq(childNullKey),
+      aggregates = Seq(AggregateExpression(Count(Seq(Literal(1))), Partial, isDistinct = false)),
+      results = Seq(childNullKey.toAttribute))
+    assert(analyzeReads(Seq(childProj, aggChildNull), decode) == pathTo(Seq("child"), Unread))
+
+    // Carried array element with dynamic index preserves both the index read and element pruning.
+    val firstItemAlias = Alias(
+      new ElementAt(GetStructField(decode, 2, Some("items")),
+        GetStructField(decode, 0, Some("top"))),
+      "first_item")()
+    val firstItemProj = ProjectExec(Seq(firstItemAlias), scan)
+    val firstItemRead = ProjectExec(
+      Seq(Alias(GetStructField(firstItemAlias.toAttribute, 0, Some("a")), "fa")()), firstItemProj)
+    assert(analyzeReads(Seq(firstItemProj, firstItemRead), decode) ==
+      path(Seq("items", "a")).merge(path(Seq("top"))))
+
+    // Project([decode.items AS items]) -> GenerateExec(Explode/PosExplode, outer=false/true)
+    // -> Project([item.a]).
+    val itemsAlias = Alias(GetStructField(decode, 2, Some("items")), "items")()
+    val itemsAttr = itemsAlias.toAttribute
+    val extractProj = ProjectExec(Seq(itemsAlias, childAlias), scan)
+    assert(analyzeReads(Seq(extractProj), decode) == path(Seq("items")).merge(path(Seq("child"))))
+
+    val itemAttr = AttributeReference("item", itemStructType, nullable = false)()
+    val posAttr = AttributeReference("pos", IntegerType, nullable = false)()
+
+    for (outer <- Seq(false, true)) {
+      val genExplode = GenerateExec(Explode(itemsAttr), requiredChildOutput = Seq(childAttr),
+        outer = outer, generatorOutput = Seq(itemAttr), child = extractProj)
+      val readItemAndChild = ProjectExec(Seq(
+        Alias(GetStructField(itemAttr, 0, Some("a")), "ia")(),
+        Alias(GetStructField(childAttr, 1, Some("b")), "cb")()), genExplode)
+      assert(analyzeReads(Seq(extractProj, genExplode, readItemAndChild), decode) ==
+        path(Seq("items", "a")).merge(path(Seq("child", "b"))))
+
+      val genPosExplode = GenerateExec(PosExplode(itemsAttr), requiredChildOutput = Nil,
+        outer = outer, generatorOutput = Seq(posAttr, itemAttr), child = extractProj)
+      val readPosAndItemB = ProjectExec(Seq(
+        posAttr, Alias(GetStructField(itemAttr, 1, Some("b")), "ib")()), genPosExplode)
+      assert(analyzeReads(Seq(extractProj, genPosExplode, readPosAndItemB), decode) ==
+        path(Seq("items", "b")).merge(pathTo(Seq("child"), Unread)))
+
+      // No element fields read (e.g., count(*) after explode): keep items visible with Unread
+      // children so array lengths still determine the output row count.
+      val itemsOnlyProj = ProjectExec(Seq(itemsAlias), scan)
+      val genCount = GenerateExec(Explode(itemsAttr), requiredChildOutput = Nil,
+        outer = outer, generatorOutput = Seq(itemAttr), child = itemsOnlyProj)
+      val countProj = ProjectExec(Seq(Alias(Literal(1), "one")()), genCount)
+      assert(analyzeReads(Seq(itemsOnlyProj, genCount, countProj), decode) ==
+        pathTo(Seq("items"), Unread))
+    }
+
+    // Explode directly on decode.items without an intermediate ProjectExec.
+    val directGen = GenerateExec(Explode(GetStructField(decode, 2, Some("items"))),
+      requiredChildOutput = Nil, outer = false, generatorOutput = Seq(itemAttr), child = scan)
+    val directRead = ProjectExec(
+      Seq(Alias(GetStructField(itemAttr, 0, Some("a")), "ia")()), directGen)
+    assert(analyzeReads(Seq(directGen, directRead), decode) == path(Seq("items", "a")))
+
+    // Exploded element reaching query output reads all of items, while top/child stay pruned.
+    val itemsOnlyProj = ProjectExec(Seq(itemsAlias), scan)
+    val genOut = GenerateExec(Explode(itemsAttr), requiredChildOutput = Nil,
+      outer = false, generatorOutput = Seq(itemAttr), child = itemsOnlyProj)
+    assert(analyzeReads(Seq(itemsOnlyProj, genOut), decode) == path(Seq("items")))
+
+    // Exploding an unrelated array while carrying d through requiredChildOutput keeps pruning.
+    val dAlias = Alias(decode, "d")()
+    val dAttr = dAlias.toAttribute
+    val carryProj = ProjectExec(Seq(dAlias, otherArr), scan)
+    val unrelatedElem = AttributeReference("u", IntegerType, nullable = true)()
+    val unrelatedGen = GenerateExec(Explode(otherArr), requiredChildOutput = Seq(dAttr),
+      outer = false, generatorOutput = Seq(unrelatedElem), child = carryProj)
+    val readTop = ProjectExec(
+      Seq(Alias(GetStructField(dAttr, 0, Some("top")), "top")(), unrelatedElem), unrelatedGen)
+    assert(analyzeReads(Seq(carryProj, unrelatedGen, readTop), decode) == path(Seq("top")))
+
+    // Unsupported generator (Inline) fails closed on the referenced items subtree, keeping
+    // unrelated fields pruned.
+    val inlineGen = GenerateExec(Inline(itemsAttr), requiredChildOutput = Nil,
+      outer = false,
+      generatorOutput = Seq(
+        AttributeReference("a", IntegerType, nullable = true)(),
+        AttributeReference("b", StringType, nullable = true)()),
+      child = itemsOnlyProj)
+    val inlineProj = ProjectExec(Seq(inlineGen.generatorOutput.head), inlineGen)
+    assert(analyzeReads(Seq(itemsOnlyProj, inlineGen, inlineProj), decode) == path(Seq("items")))
+
+    // Two levels of nested repeated message explodes prune unused fields at both levels.
+    val subType = StructType(Seq(
+      StructField("k", IntegerType, nullable = true),
+      StructField("v", StringType, nullable = true)))
+    val midType = StructType(Seq(
+      StructField("mid_unused", StringType, nullable = true),
+      StructField("subs", ArrayType(subType, containsNull = false), nullable = true)))
+    val deepRootType = StructType(Seq(
+      StructField("mid_index", IntegerType, nullable = true),
+      StructField("mids", ArrayType(midType, containsNull = false), nullable = true)))
+    val deepDecode = FakeDecode(bin, deepRootType)
+    val mids = GetStructField(deepDecode, 1, Some("mids"))
+    val midsAlias = Alias(mids, "mids")()
+    val p0 = ProjectExec(Seq(midsAlias), scan)
+    val midAttr = AttributeReference("mid", midType, nullable = false)()
+    val g1 = GenerateExec(Explode(midsAlias.toAttribute), Nil, outer = false, Seq(midAttr), p0)
+    val subsAlias = Alias(GetStructField(midAttr, 1, Some("subs")), "subs")()
+    val p1 = ProjectExec(Seq(subsAlias), g1)
+    val subAttr = AttributeReference("sub", subType, nullable = false)()
+    val g2 = GenerateExec(Explode(subsAlias.toAttribute), Nil, outer = false, Seq(subAttr), p1)
+    val readK = Seq(Alias(GetStructField(subAttr, 0, Some("k")), "k")())
+    val p2 = ProjectExec(readK, g2)
+    assert(analyzeReads(Seq(p0, g1, p1, g2, p2), deepDecode) == path(Seq("mids", "subs", "k")))
+
+    // Only GenerateExec reads the index in explode(mids[mid_index].subs).
+    val midIndex = GetStructField(deepDecode, 0, Some("mid_index"))
+    val mid = GetArrayItem(mids, midIndex, failOnError = false)
+    val indexedGen = GenerateExec(Explode(GetStructField(mid, 1, Some("subs"))),
+      Nil, outer = false, Seq(subAttr), scan)
+    val indexedRead = ProjectExec(readK, indexedGen)
+    assert(analyzeReads(Seq(indexedGen, indexedRead), deepDecode) ==
+      path(Seq("mids", "subs", "k")).merge(path(Seq("mid_index"))))
+
+    // Exploding a scalar array records canonical path(Seq("nums")) (same leaf as Size/IsNotNull).
+    val scalarArrRootType = StructType(Seq(
+      StructField("nums", ArrayType(IntegerType, containsNull = false), nullable = true),
+      StructField("unused", StringType, nullable = true)))
+    val scalarArrDecode = FakeDecode(bin, scalarArrRootType)
+    val numAttr = AttributeReference("n", IntegerType, nullable = false)()
+    val scalarGen = GenerateExec(Explode(GetStructField(scalarArrDecode, 0, Some("nums"))),
+      Nil, outer = false, Seq(numAttr), scan)
+    val scalarRead = ProjectExec(Seq(numAttr), scalarGen)
+    assert(analyzeReads(Seq(scalarGen, scalarRead), scalarArrDecode) == path(Seq("nums")))
   }
 }

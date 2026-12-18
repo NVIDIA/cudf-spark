@@ -20,17 +20,20 @@ import pytest
 from asserts import assert_cpu_and_gpu_are_equal_collect_with_capture, \
     assert_equal_with_local_sort, assert_gpu_and_cpu_are_equal_collect, \
     assert_gpu_and_cpu_row_counts_equal, assert_gpu_fallback_collect, assert_spark_exception
-from conftest import is_iceberg_remote_catalog, is_iceberg_rest_catalog
+from conftest import is_iceberg_remote_catalog, is_iceberg_rest_catalog, is_not_utc
 from data_gen import *
 from iceberg import (
-    iceberg_format_versions, iceberg_read_enabled_conf, iceberg_read_format_versions,
+    iceberg_format_versions, iceberg_mor_format_versions, iceberg_read_enabled_conf,
+    iceberg_read_format_versions, runtime_iceberg_version,
     iceberg_table_properties_sql, get_full_table_name, iceberg_unsupported_mark, _build_tblprops,
     _BASE_TBLPROPS_SQL, create_iceberg_table, iceberg_write_enabled_conf, supports_iceberg_v3,
     ICEBERG_V3_UNSUPPORTED_REASON, supports_iceberg_row_lineage_inheritance,
-    ICEBERG_ROW_LINEAGE_INHERITANCE_UNSUPPORTED_REASON, row_lineage_df)
-from marks import allow_non_gpu, iceberg, ignore_order
+    ICEBERG_ROW_LINEAGE_INHERITANCE_UNSUPPORTED_REASON, row_lineage_df,
+    iceberg_variant_read_conf, setup_iceberg_variant_table)
+from marks import allow_non_gpu, allow_non_gpu_conditional, iceberg, ignore_order, iceberg_fast_test, incompat
 from spark_session import is_databricks_runtime, is_spark_35x, is_spark_400_or_later, \
-    is_spark_40x, is_spark_41x, spark_version, with_cpu_session, with_gpu_session
+    is_spark_40x, is_spark_41x, is_spark_411_or_later, spark_version, with_cpu_session, \
+    with_gpu_session, _get_plugin_conf
 
 iceberg_map_gens = [MapGen(f(nullable=False), f()) for f in [
     BooleanGen, ByteGen, ShortGen, IntegerGen, LongGen, FloatGen, DoubleGen, DateGen, TimestampGen ]] + \
@@ -55,6 +58,76 @@ rapids_reader_types = ['PERFILE', 'MULTITHREADED', 'COALESCING']
 _NO_FANOUT = _BASE_TBLPROPS_SQL
 
 pytestmark = iceberg_unsupported_mark
+
+
+def _create_small_files_table(spark_tmp_table_factory, format_version, with_deletes=False):
+    table = get_full_table_name(spark_tmp_table_factory)
+    props = {'read.split.open-file-cost': '0', 'read.split.target-size': '268435456'}
+    if with_deletes:
+        props['write.delete.mode'] = 'merge-on-read'
+
+    def file_data(spark, partition, rows):
+        return gen_df(spark, [('id', UniqueLongGen()), ('p', SetValuesGen(StringType(), [partition]))],
+                      length=rows, num_slices=1)
+
+    create_iceberg_table(table, partition_col_sql='p', table_prop=props, format_version=format_version,
+                         df_gen=lambda spark: file_data(spark, None, 0))
+
+    def populate(spark):
+        for partition, rows in [('alpha', 2), ('beta', 3), (None, 1), ('alpha', 7)]:
+            file_data(spark, partition, rows).writeTo(table).append()
+        if with_deletes:
+            # Only the beta file has a delete. The other files still have different constants.
+            spark.sql(f"DELETE FROM {table} WHERE p = 'beta' AND id = 2")
+            assert spark.table(f"{table}.delete_files").count() > 0
+
+    with_cpu_session(populate)
+    return table
+
+
+def _assert_coalesced_reads(table, reader_type, format_version):
+    conf = {**iceberg_read_enabled_conf,
+            'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.rapids.sql.reader.batchSizeRows': '5'}
+
+    constant_columns = '_spec_id, _partition'
+    # Iceberg 1.10 on Spark 3.5 also exposes the sequence number as null on v1 and v2 tables.
+    if int(format_version) >= 3 or (
+            is_spark_35x() and (runtime_iceberg_version or '').startswith('1.10.')):
+        constant_columns += ', _last_updated_sequence_number'
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.sql(f"SELECT {constant_columns}, _file, _pos FROM {table}"),
+        exist_classes='GpuBatchScanExec', conf=conf, require_non_empty=True)
+
+    # Each expression keeps a project above the scan without introducing a shuffle.
+    for projection in ('_partition.p', '_partition.p, id', 'length(p)'):
+        assert_cpu_and_gpu_are_equal_collect_with_capture(
+            lambda spark: spark.sql(f"SELECT {projection} FROM {table}"),
+            exist_classes='GpuBatchScanExec,GpuCoalesceBatches', conf=conf, require_non_empty=True)
+
+
+@iceberg
+@ignore_order(local=True)
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@pytest.mark.parametrize('format_version', iceberg_read_format_versions)
+def test_iceberg_coalesce_after_scan(
+        spark_tmp_table_factory, format_version, reader_type):
+    table = _create_small_files_table(spark_tmp_table_factory, format_version)
+    _assert_coalesced_reads(table, reader_type, format_version)
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.sql(f"SELECT id + 1 FROM {table}"),
+        exist_classes='GpuBatchScanExec,GpuProjectExec', non_exist_classes='GpuCoalesceBatches',
+        conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type},
+        require_non_empty=True)
+
+
+@iceberg
+@ignore_order(local=True)
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@pytest.mark.parametrize('format_version', iceberg_mor_format_versions)
+def test_iceberg_coalesce_after_scan_with_deletes(spark_tmp_table_factory, format_version, reader_type):
+    table = _create_small_files_table(spark_tmp_table_factory, format_version, with_deletes=True)
+    _assert_coalesced_reads(table, reader_type, format_version)
 
 
 def _is_spark_patch_at_least(version, minimum):
@@ -158,6 +231,7 @@ def _collect_with_plan_assertion(spark, query, plan_assertion):
     return result
 
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -222,6 +296,7 @@ def test_iceberg_spj_partial_clustering_distinct(format_version, spark_tmp_table
         gpu_plan_assertion=_assert_partial_clustering_spj_plan)
 
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -374,6 +449,7 @@ def _assert_partition_filter_runtime_filter_plan(plan, left_table):
         f"Expected SPJ intersection {{1, 2}}, found {planned_values}:\n{plan}"
 
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -398,6 +474,7 @@ def test_iceberg_spj_partition_filter_with_runtime_filter(spark_tmp_table_factor
         gpu_plan_assertion=assert_plan)
 
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -426,6 +503,7 @@ def test_iceberg_spj_partition_filter_with_runtime_filter_cpu_fails_gpu_succeeds
     assert_equal_with_local_sort([Row(id=1, price=40.0, value="a")], gpu_result)
 
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -536,6 +614,7 @@ _spj_reducible_transforms = [
 ]
 
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -600,6 +679,7 @@ def test_iceberg_spj_reducible_transforms(format_version, spark_tmp_table_factor
             plan, allow_compatible_transforms))
 
 
+@iceberg_fast_test
 @allow_non_gpu("BatchScanExec")
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
@@ -617,6 +697,7 @@ def test_iceberg_fallback_not_unsafe_row(format_version, spark_tmp_table_factory
     )
 
 
+@iceberg_fast_test
 @iceberg
 @pytest.mark.parametrize("format_version", iceberg_format_versions)
 def test_iceberg_scan_from_background_thread(format_version, spark_tmp_table_factory):
@@ -643,6 +724,7 @@ def test_iceberg_scan_from_background_thread(format_version, spark_tmp_table_fac
 
     with_gpu_session(scan_iceberg_table, conf=iceberg_read_enabled_conf)
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.skipif(is_databricks_runtime(),
@@ -666,6 +748,7 @@ def test_iceberg_aqe_dpp(format_version, spark_tmp_table_factory, reader_type):
               "spark.rapids.sql.format.parquet.reader.type": reader_type,
               "spark.sql.optimizer.dynamicPartitionPruning.enabled": "true"})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize("data_gens", iceberg_gens_list, ids=idfn)
@@ -687,6 +770,7 @@ def test_iceberg_parquet_read_round_trip_select_one(
         lambda spark : spark.sql(f"SELECT _c0 FROM {full_table}"),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize("data_gens", iceberg_primitive_gens_list, ids=idfn)
@@ -706,6 +790,7 @@ def test_iceberg_parquet_read_round_trip(format_version, spark_tmp_table_factory
         lambda spark : spark.sql(f"SELECT * FROM {full_table}"),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize("data_gens", iceberg_gens_list, ids=idfn)
@@ -726,6 +811,7 @@ def test_iceberg_parquet_read_round_trip_all_types(
         lambda spark : spark.sql(f"SELECT * FROM {full_table}"),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @pytest.mark.parametrize("data_gens", [[long_gen]], ids=idfn)
 @pytest.mark.parametrize("iceberg_format", ["orc", "avro"], ids=idfn)
@@ -751,6 +837,7 @@ def test_iceberg_unsupported_formats(
             conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type}),
         "UnsupportedOperationException")
 
+@iceberg_fast_test
 @iceberg
 @allow_non_gpu("BatchScanExec", "ColumnarToRowExec")
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
@@ -770,6 +857,26 @@ def test_iceberg_read_fallback(format_version, spark_tmp_table_factory, disable_
         conf = {**iceberg_read_enabled_conf, disable_conf : "false"})
 
 
+@iceberg_fast_test
+@iceberg
+@pytest.mark.skipif(not supports_iceberg_v3, reason=ICEBERG_V3_UNSUPPORTED_REASON)
+@ignore_order(local=True)
+@allow_non_gpu('BatchScanExec', 'ColumnarToRowExec')
+def test_iceberg_encryption_read_fallback(spark_tmp_table_factory):
+    table_name = get_full_table_name(spark_tmp_table_factory)
+    df_gen = lambda spark: row_lineage_df(spark, length=128)
+    create_iceberg_table(
+        table_name,
+        table_prop={"format-version": "3", "encryption.key-id": "test-key"},
+        df_gen=df_gen)
+    with_cpu_session(lambda spark: df_gen(spark).writeTo(table_name).append())
+
+    assert_gpu_fallback_collect(
+        lambda spark: spark.table(table_name),
+        "BatchScanExec", conf=iceberg_write_enabled_conf)
+
+
+@iceberg_fast_test
 @iceberg
 @pytest.mark.skipif(not supports_iceberg_v3, reason=ICEBERG_V3_UNSUPPORTED_REASON)
 @allow_non_gpu("BatchScanExec", "ColumnarToRowExec")
@@ -788,9 +895,157 @@ def test_iceberg_v3_read_fallback(spark_tmp_table_factory):
     with_cpu_session(setup_table)
     assert_gpu_fallback_collect(
         lambda spark: spark.sql(f"SELECT * FROM {table_name}"),
-        "BatchScanExec")
+        "BatchScanExec", conf={"spark.rapids.sql.format.iceberg.v3.enabled": "false"})
 
 
+@iceberg_fast_test
+@iceberg
+@ignore_order(local=True)
+@incompat
+@pytest.mark.skipif(not supports_iceberg_v3, reason=ICEBERG_V3_UNSUPPORTED_REASON)
+@pytest.mark.skipif(not is_spark_411_or_later(),
+                    reason="Iceberg Variant requires Spark 4.1.1+")
+def test_iceberg_v3_top_level_variant_read(spark_tmp_table_factory):
+    table = get_full_table_name(spark_tmp_table_factory)
+
+    with_cpu_session(
+        lambda spark: setup_iceberg_variant_table(spark, table),
+        conf=iceberg_variant_read_conf)
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: _read_iceberg_variant_table(spark, table),
+        conf=iceberg_variant_read_conf)
+
+
+@iceberg
+@ignore_order(local=True)
+@incompat
+@allow_non_gpu('BatchScanExec', 'ColumnarToRowExec', 'ProjectExec', 'VariantGet')
+@pytest.mark.skipif(not supports_iceberg_v3, reason=ICEBERG_V3_UNSUPPORTED_REASON)
+@pytest.mark.skipif(not is_spark_411_or_later(),
+                   reason="Iceberg Variant requires Spark 4.1.1+")
+def test_iceberg_v3_variant_encryption_read_fallback(spark_tmp_table_factory):
+    table = get_full_table_name(spark_tmp_table_factory)
+
+    def setup_table(spark):
+        setup_iceberg_variant_table(spark, table)
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('encryption.key-id'='test-key')")
+
+    with_cpu_session(setup_table, conf=iceberg_variant_read_conf)
+    assert_gpu_fallback_collect(
+        lambda spark: _read_iceberg_variant_table(spark, table),
+        "BatchScanExec", conf=iceberg_variant_read_conf)
+
+
+def _read_iceberg_variant_table(spark, table):
+    return spark.sql(f"""
+        SELECT id,
+          try_variant_get(v, '$.x', 'int') AS object_x,
+          try_variant_get(v, '$.s', 'string') AS object_s,
+          try_variant_get(v, '$.b', 'boolean') AS object_b,
+          try_variant_get(v, '$.d', 'double') AS object_d,
+          try_variant_get(v, '$[0]', 'int') AS array_first,
+          try_variant_get(v, '$[1].x', 'int') AS array_object_x
+        FROM {table}
+        """)
+
+
+@iceberg
+@ignore_order(local=True)
+@incompat
+@allow_non_gpu('BatchScanExec', 'ColumnarToRowExec', 'ProjectExec', 'VariantGet')
+@pytest.mark.skipif(not supports_iceberg_v3, reason=ICEBERG_V3_UNSUPPORTED_REASON)
+@pytest.mark.skipif(not is_spark_411_or_later(),
+                    reason="Iceberg Variant requires Spark 4.1.1+")
+def test_iceberg_v3_shredded_variant_read_fallback(spark_tmp_table_factory):
+    table = get_full_table_name(spark_tmp_table_factory)
+    conf = copy_and_update(
+        iceberg_variant_read_conf,
+        {"spark.sql.variant.allowReadingShredded": "true"})
+
+    def setup_table(spark):
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, v VARIANT) USING ICEBERG "
+            "TBLPROPERTIES ('format-version' = '3', "
+            "'write.parquet.shred-variants' = 'true', "
+            "'write.parquet.variant-inference-buffer-size' = '2')")
+        spark.sql(f"""
+            INSERT INTO {table}
+            SELECT id, parse_json(json)
+            FROM VALUES (0, '{{"x":7}}'), (1, '{{"x":8}}'), (2, '{{"x":9}}')
+            AS source(id, json)
+            """)
+        jvm = spark._jvm
+        iceberg_table = jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(
+            spark._jsparkSession, table)
+        files = spark.sql(f"SELECT file_path FROM {table}.files").collect()
+        assert files, "Expected shredded data files"
+        for row in files:
+            input_file = iceberg_table.io().newInputFile(row.file_path)
+            reader = jvm.org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader.open(
+                jvm.org.apache.iceberg.parquet.GpuParquetIOAccess.file(input_file))
+            try:
+                variant = reader.getFileMetaData().getSchema().getType("v").asGroupType()
+                assert variant.containsField("typed_value"), "Fixture must contain shredded Variant"
+            finally:
+                reader.close()
+        # Existing shredded files remain readable by the CPU after new shredded writes are disabled.
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('write.parquet.shred-variants'='false')")
+
+    with_cpu_session(setup_table, conf=conf)
+
+    assert_gpu_fallback_collect(
+        lambda spark: _read_iceberg_variant_table(spark, table),
+        "BatchScanExec", conf=conf)
+
+
+@iceberg
+@ignore_order(local=True)
+@incompat
+@allow_non_gpu_conditional(is_not_utc(), "ProjectExec", "VariantGet")
+@pytest.mark.skipif(not supports_iceberg_v3, reason=ICEBERG_V3_UNSUPPORTED_REASON)
+@pytest.mark.skipif(not is_spark_411_or_later(),
+                    reason="Iceberg Variant requires Spark 4.1.1+")
+def test_iceberg_v3_nested_variant_read(spark_tmp_table_factory):
+    table = get_full_table_name(spark_tmp_table_factory)
+
+    def setup_table(spark):
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, payload STRUCT<v: VARIANT>, "
+            "items ARRAY<VARIANT>, attributes MAP<STRING, VARIANT>) USING ICEBERG "
+            "TBLPROPERTIES ('format-version' = '3', 'write.parquet.shred-variants' = 'false')")
+        spark.sql(f"""
+            INSERT INTO {table}
+            SELECT id,
+              named_struct('v', parse_json(payload_json)),
+              array(parse_json(item_object_json), parse_json(item_array_json)),
+              map('object', parse_json(attribute_object_json),
+                  'array', parse_json(attribute_array_json))
+            FROM VALUES
+              (0, '{{"x":1}}', '{{"x":10}}', '[20]', '{{"x":30}}', '[40]'),
+              (1, '{{}}', 'null', '[]', '{{}}', '[]'),
+              (2, NULL, NULL, 'null', NULL, 'null')
+            AS source(id, payload_json, item_object_json, item_array_json,
+                      attribute_object_json, attribute_array_json)
+            """)
+
+    with_cpu_session(setup_table, conf=iceberg_variant_read_conf)
+
+    def read_table(spark):
+        return spark.sql(f"""
+            SELECT id,
+              try_variant_get(payload.v, '$.x', 'int') AS struct_x,
+              try_variant_get(items[0], '$.x', 'int') AS array_object_x,
+              try_variant_get(items[1], '$[0]', 'int') AS array_value,
+              try_variant_get(attributes['object'], '$.x', 'int') AS map_object_x,
+              try_variant_get(attributes['array'], '$[0]', 'int') AS map_array_value
+            FROM {table}
+            """)
+
+    assert_gpu_and_cpu_are_equal_collect(read_table, conf=iceberg_variant_read_conf)
+
+
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -835,6 +1090,7 @@ def test_iceberg_v3_row_lineage_read(spark_tmp_table_factory, reader_type):
         conf=read_conf)
 
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -868,6 +1124,7 @@ def test_iceberg_v3_row_lineage_rewrite_data_files(spark_tmp_table_factory):
         })
 
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 # Compression codec to test and whether the codec is supported by cudf
@@ -903,6 +1160,7 @@ def test_iceberg_read_parquet_compression_codec(format_version, spark_tmp_table_
     else:
         assert_gpu_and_cpu_are_equal_collect(lambda spark : spark.sql(query), conf={**iceberg_read_enabled_conf, **read_conf})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize("key_gen", [int_gen, long_gen, string_gen, boolean_gen, date_gen, timestamp_gen, decimal_gen_64bit], ids=idfn)
@@ -923,6 +1181,7 @@ def test_iceberg_read_partition_key(format_version, spark_tmp_table_factory, key
         lambda spark : spark.sql(f"SELECT a FROM {full_table}"),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -939,11 +1198,12 @@ def test_iceberg_input_meta(format_version, spark_tmp_table_factory, reader_type
             f"AS SELECT * FROM {tmpview}")
     with_cpu_session(setup_iceberg_table)
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark : spark.sql(
-            "SELECT a, input_file_name(), input_file_block_start(), input_file_block_length() " + \
+        lambda spark: spark.sql(
+            "SELECT a, _file, input_file_name(), input_file_block_start(), input_file_block_length() "
             f"FROM {full_table}"),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -961,6 +1221,7 @@ def test_iceberg_disorder_read_schema(format_version, spark_tmp_table_factory, r
         lambda spark : spark.sql(f"SELECT b,c,a FROM {full_table}"),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize("format_version", iceberg_format_versions)
@@ -979,6 +1240,7 @@ def test_iceberg_read_appended_table(format_version, spark_tmp_table_factory):
     with_cpu_session(setup_iceberg_table)
     assert_gpu_and_cpu_are_equal_collect(lambda spark : spark.sql(f"SELECT * FROM {full_table}"), conf=iceberg_read_enabled_conf)
 
+@iceberg_fast_test
 @iceberg
 # Some metadata files have types that are not supported on the GPU yet (e.g.: BinaryType)
 @allow_non_gpu("BatchScanExec", "ProjectExec")
@@ -1004,6 +1266,7 @@ def test_iceberg_read_metadata_fallback(format_version, spark_tmp_table_factory)
             lambda spark : spark.read.format("iceberg").load(f"{full_table}.{subtable}"),
             "BatchScanExec", conf=iceberg_read_enabled_conf)
 
+@iceberg_fast_test
 @iceberg
 # Some metadata files have types that are not supported on the GPU yet (e.g.: BinaryType)
 @allow_non_gpu("BatchScanExec", "ProjectExec")
@@ -1027,6 +1290,7 @@ def test_iceberg_read_metadata_count(format_version, spark_tmp_table_factory):
         assert_gpu_and_cpu_row_counts_equal(
             lambda spark : spark.read.format("iceberg").load(f"{full_table}.{subtable}"), conf=iceberg_read_enabled_conf)
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1051,6 +1315,7 @@ def test_iceberg_read_timetravel(format_version, spark_tmp_table_factory, reader
             .format("iceberg").load("{}".format(full_table)),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1082,6 +1347,7 @@ def test_iceberg_incremental_read(format_version, spark_tmp_table_factory, reade
             .format("iceberg").load("{}".format(full_table)),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1104,6 +1370,7 @@ def test_iceberg_reorder_columns(format_version, spark_tmp_table_factory, reader
         lambda spark : spark.sql("SELECT * FROM {}".format(table)),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1126,6 +1393,7 @@ def test_iceberg_rename_column(format_version, spark_tmp_table_factory, reader_t
         lambda spark : spark.sql("SELECT * FROM {}".format(table)),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1150,6 +1418,7 @@ def test_iceberg_column_names_swapped(format_version, spark_tmp_table_factory, r
         lambda spark : spark.sql("SELECT * FROM {}".format(table)),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1200,6 +1469,7 @@ def test_iceberg_alter_column_type(format_version, spark_tmp_table_factory, read
         require_non_empty=True,
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1222,6 +1492,7 @@ def test_iceberg_add_column(format_version, spark_tmp_table_factory, reader_type
         lambda spark : spark.sql("SELECT * FROM {}".format(table)),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1244,6 +1515,7 @@ def test_iceberg_remove_column(format_version, spark_tmp_table_factory, reader_t
         lambda spark : spark.sql("SELECT * FROM {}".format(table)),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1266,6 +1538,7 @@ def test_iceberg_add_partition_field(format_version, spark_tmp_table_factory, re
         lambda spark : spark.sql("SELECT * FROM {}".format(table)),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1289,6 +1562,7 @@ def test_iceberg_drop_partition_field(format_version, spark_tmp_table_factory, r
         lambda spark : spark.sql("SELECT * FROM {}".format(table)),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1306,6 +1580,7 @@ def test_iceberg_v1_delete(spark_tmp_table_factory, reader_type):
         lambda spark : spark.sql("SELECT * FROM {}".format(table)),
         conf={'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1333,7 +1608,8 @@ def test_iceberg_read_with_filecache(format_version, spark_tmp_table_factory, re
     """Create a table on CPU, read it twice on GPU with file cache enabled,
     and verify both reads match the CPU result."""
     filecache_enabled = with_gpu_session(
-        lambda spark: spark.conf.get("spark.rapids.filecache.enabled", "false"), conf=iceberg_read_enabled_conf)
+        lambda spark: _get_plugin_conf(spark.conf, "spark.cudf.filecache.enabled", "false"),
+        conf=iceberg_read_enabled_conf)
     assert filecache_enabled == "true", \
         "spark.rapids.filecache.enabled must be set to true to run this test"
     table = get_full_table_name(spark_tmp_table_factory)
@@ -1356,6 +1632,7 @@ def test_iceberg_read_with_filecache(format_version, spark_tmp_table_factory, re
     assert_equal_with_local_sort(cpu_result, gpu_result_1)
     assert_equal_with_local_sort(cpu_result, gpu_result_2)
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1398,13 +1675,14 @@ def test_iceberg_parquet_read_from_uri_invalid_s3_path(format_version, spark_tmp
 
     with_cpu_session(setup_iceberg_table)
     assert with_gpu_session(
-        lambda spark: spark.sparkContext.getConf().get(
-            'spark.rapids.perfio.s3.enabled', 'false') == 'true', conf=iceberg_read_enabled_conf), \
+        lambda spark: _get_plugin_conf(spark.sparkContext.getConf(),
+            'spark.cudf.perfio.s3.enabled', 'false') == 'true', conf=iceberg_read_enabled_conf), \
         "PerfIO S3 must be enabled at Spark startup for REST catalog tests"
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.sql(f"SELECT * FROM {table}"),
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True) # Iceberg plans with a thread pool and is not deterministic in file ordering
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1448,6 +1726,7 @@ def test_iceberg_read_metadata_columns_with_partition_evolution(
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1478,6 +1757,7 @@ def test_iceberg_read_pos_with_split_file(format_version, spark_tmp_table_factor
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1509,6 +1789,7 @@ def test_iceberg_read_mor_with_pos_deletes_split_file(spark_tmp_table_factory, r
         conf={'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
 
+@iceberg_fast_test
 @iceberg
 @ignore_order(local=True)
 @pytest.mark.parametrize('reader_type', rapids_reader_types)
@@ -1554,12 +1835,7 @@ def test_iceberg_small_file_combine_with_schema_evolution(format_version, spark_
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
 
 
-@iceberg
-@ignore_order(local=True)
-@pytest.mark.parametrize('reader_type', rapids_reader_types)
-@pytest.mark.parametrize("format_version", iceberg_read_format_versions)
-def test_iceberg_small_file_combine_with_partition_spec_evolution(
-        format_version,         spark_tmp_table_factory, reader_type):
+def _create_iceberg_partition_spec_evolution_table(format_version, spark_tmp_table_factory):
     table = get_full_table_name(spark_tmp_table_factory)
     partition_evolution_gens = [('a', long_gen), ('b', int_gen), ('c', string_gen)]
     base_seed = get_datagen_seed()
@@ -1603,18 +1879,10 @@ def test_iceberg_small_file_combine_with_partition_spec_evolution(
 
     with_cpu_session(setup_iceberg_table)
 
-    assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: spark.sql(f"SELECT a, b, c, _spec_id, _partition FROM {table}"),
-        conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
+    return table
 
 
-@iceberg
-@ignore_order(local=True)
-@pytest.mark.parametrize('reader_type', rapids_reader_types)
-@pytest.mark.skipif(is_iceberg_remote_catalog(), reason = "S3tables catalog is managed")
-@pytest.mark.parametrize("format_version", iceberg_read_format_versions)
-def test_iceberg_small_file_combine_with_add_files_identity_partition(
-        format_version,         spark_tmp_table_factory, reader_type):
+def _create_iceberg_add_files_identity_partition_table(format_version, spark_tmp_table_factory):
     target_table = get_full_table_name(spark_tmp_table_factory)
     source_table = get_full_table_name(spark_tmp_table_factory)
     create_iceberg_table(
@@ -1659,7 +1927,93 @@ def test_iceberg_small_file_combine_with_add_files_identity_partition(
 
     with_cpu_session(setup_imported_table)
 
+    return target_table
+
+
+def _set_iceberg_open_file_cost_to_zero(table):
+    def configure_scan(spark):
+        spark.sql(
+            f"ALTER TABLE {table} SET TBLPROPERTIES ('read.split.open-file-cost' = '0')")
+        spark.sql(f"REFRESH TABLE {table}")
+
+    with_cpu_session(configure_scan)
+
+
+def _assert_iceberg_metadata_only_small_file_combine(table, projection, reader_type):
+    def read_table(spark):
+        df = spark.sql(f"SELECT {projection} FROM {table}")
+        # Different per-file constants must share a scan task to exercise the split check.
+        assert df.rdd.getNumPartitions() == 1
+        return df
+
+    assert_gpu_and_cpu_are_equal_collect(
+        read_table,
+        conf={
+            **iceberg_read_enabled_conf,
+            'spark.rapids.sql.format.parquet.reader.type': reader_type,
+            'spark.rapids.sql.reader.multithreaded.combine.sizeBytes': '64m',
+            'spark.rapids.sql.reader.multithreaded.combine.waitTime': '1000'})
+
+
+@iceberg_fast_test
+@iceberg
+@ignore_order(local=True)
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@pytest.mark.parametrize("format_version", iceberg_read_format_versions)
+def test_iceberg_small_file_combine_with_partition_spec_evolution(
+        format_version, spark_tmp_table_factory, reader_type):
+    table = _create_iceberg_partition_spec_evolution_table(format_version, spark_tmp_table_factory)
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.sql(f"SELECT a, b, c, _spec_id, _partition FROM {table}"),
+        conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
+
+
+@iceberg
+@ignore_order(local=True)
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@pytest.mark.skipif(is_iceberg_remote_catalog(),
+                   reason="Requires control of Iceberg scan split planning")
+@pytest.mark.parametrize("format_version", iceberg_read_format_versions)
+def test_iceberg_metadata_only_with_partition_spec_evolution(
+        format_version, spark_tmp_table_factory, reader_type):
+    table = _create_iceberg_partition_spec_evolution_table(format_version, spark_tmp_table_factory)
+    _set_iceberg_open_file_cost_to_zero(table)
+    _assert_iceberg_metadata_only_small_file_combine(table, '_spec_id, _partition', reader_type)
+
+
+@iceberg
+@ignore_order(local=True)
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@pytest.mark.skipif(is_iceberg_remote_catalog(), reason = "S3tables catalog is managed")
+@pytest.mark.parametrize("format_version", iceberg_read_format_versions)
+def test_iceberg_small_file_combine_with_add_files_identity_partition(
+        format_version, spark_tmp_table_factory, reader_type):
+    table = _create_iceberg_add_files_identity_partition_table(format_version, spark_tmp_table_factory)
     # Imported partitioned Parquet files materialize `a` from the path, not the file payload.
     assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: spark.sql(f"SELECT a, b FROM {target_table}"),
+        lambda spark: spark.sql(f"SELECT a, b FROM {table}"),
+        conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
+
+
+@iceberg
+@ignore_order(local=True)
+@pytest.mark.parametrize('reader_type', rapids_reader_types)
+@pytest.mark.skipif(is_iceberg_remote_catalog(), reason = "S3tables catalog is managed")
+@pytest.mark.parametrize("format_version", iceberg_read_format_versions)
+def test_iceberg_metadata_only_with_add_files_identity_partition(
+        format_version, spark_tmp_table_factory, reader_type):
+    table = _create_iceberg_add_files_identity_partition_table(format_version, spark_tmp_table_factory)
+    _set_iceberg_open_file_cost_to_zero(table)
+    # Selecting only `a` requires no physical columns from the imported Parquet files.
+    _assert_iceberg_metadata_only_small_file_combine(table, 'a', reader_type)
+
+    # The imported files still supply a from partition values after the current spec drops it.
+    def evolve_spec(spark):
+        spark.sql(f"ALTER TABLE {table} DROP PARTITION FIELD a")
+        spark.sql(f"INSERT INTO {table} (a, b) VALUES (7, 'unpartitioned')")
+
+    with_cpu_session(evolve_spec)
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.sql(f"SELECT a + 1 FROM {table}"),
+        exist_classes='GpuBatchScanExec,GpuCoalesceBatches', require_non_empty=True,
         conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})

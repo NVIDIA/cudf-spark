@@ -29,7 +29,8 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
 import com.nvidia.spark.rapids.iceberg.{ColumnarBatchWithPartition, GpuIcebergPartitioner,
-  GpuIcebergSpecPartitioner, IcebergFormatVersionSupport, IcebergShimUtils, ShimUtils}
+  GpuIcebergSpecPartitioner, IcebergEncryptionSupport, IcebergFormatVersionSupport,
+  IcebergShimUtils, ShimUtils}
 import com.nvidia.spark.rapids.iceberg.utils.GpuStructProjection
 import org.apache.hadoop.mapreduce.Job
 import org.apache.iceberg._
@@ -93,7 +94,7 @@ class GpuSparkPositionDeltaWrite(cpu: DeltaWrite)
     val sparkContext: JavaSparkContext = GpuSparkWriteAccess.deltaSparkContext(cpu)
     val tableBroadcast = sparkContext.broadcast(SerializableTable.copyOf(table))
     val command = GpuSparkWriteAccess.deltaCommand(cpu)
-    val context = GpuWriteContext(GpuSparkWriteAccess.deltaContext(cpu))
+    val context = GpuWriteContext(GpuSparkWriteAccess.deltaContext(cpu), command)
     val rewritableDeletes = if (context.useDVs) {
       Option(ShimUtils.broadcastRewritableDeletes(cpuBatchWrite))
     } else {
@@ -122,9 +123,6 @@ class GpuSparkPositionDeltaWrite(cpu: DeltaWrite)
       tmpJob
     }
 
-    val dataSparkTypeWithFieldIds = GpuSparkPositionDeltaWrite.dataWriterSparkTypeFor(
-      command, context)
-
     // Iceberg's Parquet writers always encode timestamps as INT64 microseconds and preserve
     // proleptic-Gregorian values; they do not inherit Spark's Parquet timestamp or rebase settings.
     // The GPU path reuses Spark's Parquet writer, so force the equivalent physical type and rebase
@@ -134,7 +132,7 @@ class GpuSparkPositionDeltaWrite(cpu: DeltaWrite)
       SparkSession.active,
       job,
       GpuSparkWrite.translateIcebergWriteProperties(writeProps),
-      dataSparkTypeWithFieldIds,
+      context.dataSparkType,
       ParquetOutputTimestampType.TIMESTAMP_MICROS,
       DateTimeRebaseCorrected
     )
@@ -149,7 +147,6 @@ class GpuSparkPositionDeltaWrite(cpu: DeltaWrite)
       rewritableDeletes,
       command,
       context,
-      writeProps,
       outputWriterFactory,
       statsTracker,
       serializedHadoopConf)
@@ -159,19 +156,17 @@ class GpuSparkPositionDeltaWrite(cpu: DeltaWrite)
 
 
 object GpuSparkPositionDeltaWrite {
-  private[source] def dataWriterSchemaFor(command: Command, context: GpuWriteContext): Schema = {
-    if (command == Command.DELETE) {
-      DeleteSchemaUtil.pathPosSchema()
-    } else {
-      Option(context.dataSchema).getOrElse(
-        throw new IllegalStateException(s"Missing data schema for delta command: $command"))
-    }
-  }
-
   private[source] def dataWriterSparkTypeFor(
       command: Command,
-      context: GpuWriteContext): StructType = {
-    toSparkType(dataWriterSchemaFor(command, context))
+      dataSchema: Schema): StructType = {
+    if (command == Command.DELETE) {
+      positionDeleteSparkType
+    } else {
+      if (dataSchema == null) {
+        throw new IllegalStateException(s"Missing data schema for delta command: $command")
+      }
+      GpuSparkWrite.dataWriterSparkTypeFor(dataSchema)
+    }
   }
 
   def tableOf(deltaWrite: DeltaWrite): Table = {
@@ -185,21 +180,33 @@ object GpuSparkPositionDeltaWrite {
         s"but got: ${deltaWrite.getClass.getName}")
       return
     }
-    val context = GpuWriteContext(GpuSparkWriteAccess.deltaContext(deltaWrite))
+    val command = GpuSparkWriteAccess.deltaCommand(deltaWrite)
+    val cpuContext = GpuSparkWriteAccess.deltaContext(deltaWrite)
+    val deleteFormat = GpuSparkWriteAccess.contextDeleteFileFormat(cpuContext)
 
     val table: Table = tableOf(deltaWrite)
     val partitionSpec = table.spec()
 
-    IcebergFormatVersionSupport.tagForFormatVersion(table, meta)
+    // As with appends, conservatively check table write defaults even for explicit inputs:
+    // Spark resolves omitted inputs before writing, and the write context can strip defaults.
+    // Footer conversion uses the actual write schema; initial defaults do not gate writes.
+    // DELETE writes only file/position metadata, so table data defaults do not apply.
+    val defaultsSchema = if (command == Command.DELETE) {
+      GpuWriteContext.positionDeleteSchema
+    } else {
+      table.schema()
+    }
+    IcebergFormatVersionSupport.tagForWriteSchema(table, defaultsSchema, meta)
+    IcebergEncryptionSupport.tagForWrite(table, meta)
 
     // Iceberg's delta write is similar to normal write, but will write position deletes
     // additionally. Position deletes have only two data types: string + int. So it's
     // safe to use normal write tag method
     GpuSparkWrite.tagForGpuWrite(
-      Option(context.dataFileFormat),
+      Option(GpuSparkWriteAccess.contextDataFileFormat(cpuContext)),
       Option(toSparkType(table.schema())),
       Option(table.schema()),
-      Option(context.deleteFileFormat),
+      Option(deleteFormat),
       partitionSpec,
       meta)
 
@@ -207,7 +214,7 @@ object GpuSparkPositionDeltaWrite {
     // delete codec matters too.
     GpuSparkWrite.tagParquetCompressionForGpu(
       GpuSparkWriteAccess.deltaWriteProperties(deltaWrite),
-      hasDeleteFiles = !context.useDVs, meta)
+      hasDeleteFiles = !ShimUtils.isPuffinFormat(deleteFormat), meta)
   }
 
   def convert(deltaWrite: DeltaWrite): GpuSparkPositionDeltaWrite = {
@@ -220,7 +227,6 @@ class GpuPositionDeltaWriterFactory(
   val rewritableDeletesSer: Option[IcebergShimUtils.RewritableDeletes],
   val command: Command,
   val context: GpuWriteContext,
-  val writeProps: Map[String, String],
   val outputWriterFactory: ColumnarOutputWriterFactory,
   val statsTracker: GpuWriteJobStatsTracker,
   val hadoopConf: SerializableConfiguration) extends DeltaWriterFactory {
@@ -241,7 +247,7 @@ class GpuPositionDeltaWriterFactory(
     val writerFactory = new GpuSparkFileWriterFactory(
       table,
       context.dataFileFormat,
-      GpuSparkPositionDeltaWrite.dataWriterSparkTypeFor(command, context),
+      context.dataSparkType,
       table.sortOrder(),
       context.deleteFileFormat,
       positionDeleteSparkType,
@@ -326,7 +332,9 @@ trait GpuIcebergDeltaWriter extends GpuDeltaWriter {
     context: GpuWriteContext): GpuBasePositionDeltaWriter = {
 
     val dataWriter = newDataWriter(table, writerFactory, dataFileFactory, context)
-    val deleteWriter = newDeleteWriter(table, writerFactory, deleteFileFactory, context)
+    val deleteWriter = closeOnExcept(dataWriter) { _ =>
+      newDeleteWriter(table, writerFactory, deleteFileFactory, context)
+    }
     new GpuBasePositionDeltaWriter(dataWriter, deleteWriter)
   }
 
@@ -352,13 +360,14 @@ trait GpuIcebergDeltaWriter extends GpuDeltaWriter {
       .dataType()
       .asInstanceOf[StructType]
 
-    val innerCols = batch.column(ordinal)
-      .asInstanceOf[GpuColumnVector]
-      .getBase
-      .getChildColumnViews
-      .zip(structType.fields)
-      .safeMap(p => GpuColumnVector.from(p._1.copyToColumnVector(), p._2.dataType))
-      .map(_.asInstanceOf[ColumnVector])
+    val innerCols = withResource(
+      batch.column(ordinal).asInstanceOf[GpuColumnVector].getBase.getChildColumnViews) {
+      childViews =>
+        childViews
+          .zip(structType.fields)
+          .safeMap(p => GpuColumnVector.from(p._1.copyToColumnVector(), p._2.dataType))
+          .map(_.asInstanceOf[ColumnVector])
+    }
 
     new ColumnarBatch(innerCols, batch.numRows())
   }
@@ -376,14 +385,18 @@ trait GpuIcebergDeltaWriter extends GpuDeltaWriter {
   protected def newDeleteWriteContext(metadata: ColumnarBatch, rowId: ColumnarBatch)
   : DeleteWriteContext = {
     withResource(Seq(metadata, rowId)) { _ =>
-      var ret = DeleteWriteContext(spillPartValues = SpillableColumnarBatch(
-        extractToStruct(metadata, context.partitionOrdinal()),
-        ACTIVE_ON_DECK_PRIORITY))
+      val partValues = extractToStruct(metadata, context.partitionOrdinal())
+      var ret = DeleteWriteContext(spillPartValues = closeOnExcept(partValues) { _ =>
+        SpillableColumnarBatch(partValues, ACTIVE_ON_DECK_PRIORITY)
+      })
 
       ret = closeOnExcept(ret) { _ =>
-        ret.copy(spillPosDeletes = SpillableColumnarBatch(
-          extractPositionDeletes(rowId, context.fileOrdinal(), context.positionOrdinal()),
-          ACTIVE_ON_DECK_PRIORITY))
+        val posDeletes = extractPositionDeletes(
+          rowId, context.fileOrdinal(), context.positionOrdinal())
+        val spillPosDeletes = closeOnExcept(posDeletes) { _ =>
+          SpillableColumnarBatch(posDeletes, ACTIVE_ON_DECK_PRIORITY)
+        }
+        ret.copy(spillPosDeletes = spillPosDeletes)
       }
 
       ret = closeOnExcept(ret) { _ =>
@@ -576,7 +589,9 @@ trait GpuDeleteAndDataDeltaWriter extends GpuIcebergDeltaWriter {
   }
 
   override def delete(metadata: ColumnarBatch, rowId: ColumnarBatch): Unit = {
-    require(metadata != null, "Metadata batch must be non null")
+    closeOnExcept(rowId) { _ =>
+      require(metadata != null, "Metadata batch must be non null")
+    }
 
     withRetryNoSplit(newDeleteWriteContext(metadata, rowId)) { deleteWriteContext =>
       val specIdCol = deleteWriteContext.uniqueSpecIdCol
@@ -682,7 +697,9 @@ class GpuDeleteOnlyDeltaWriter(
   private var closed: Boolean = false
 
   override def delete(metadata: ColumnarBatch, rowId: ColumnarBatch): Unit = {
-    require(metadata != null, "Metadata batch must be non null for delete-only writer")
+    closeOnExcept(rowId) { _ =>
+      require(metadata != null, "Metadata batch must be non null for delete-only writer")
+    }
 
     withRetryNoSplit(newDeleteWriteContext(metadata, rowId)) { deleteWriteContext =>
       val uniqueSpecIdCol = deleteWriteContext.uniqueSpecIdCol
@@ -922,7 +939,8 @@ case class GpuWriteContext(
 }
 
 object GpuWriteContext {
-  val positionDeleteSparkType: StructType = toSparkType(DeleteSchemaUtil.pathPosSchema())
+  private[source] val positionDeleteSchema: Schema = DeleteSchemaUtil.pathPosSchema()
+  val positionDeleteSparkType: StructType = toSparkType(positionDeleteSchema)
 
   private[iceberg] val positionDeleteDataTypes = positionDeleteSparkType.fields.map(_.dataType)
   private[iceberg] val emptyPartitionData: PartitionData =
@@ -935,9 +953,9 @@ object GpuWriteContext {
   /**
    * Creates a GpuWriteContext from a CPU Context object through the root-layout helper.
    */
-  private[iceberg] def apply(cpu: AnyRef): GpuWriteContext = {
+  private[iceberg] def apply(cpu: AnyRef, command: Command): GpuWriteContext = {
     val dataSchema = GpuSparkWriteAccess.contextDataSchema(cpu)
-    val dataSparkType = GpuSparkWriteAccess.contextDataSparkType(cpu)
+    val dataSparkType = GpuSparkPositionDeltaWrite.dataWriterSparkTypeFor(command, dataSchema)
     val dataFileFormat = GpuSparkWriteAccess.contextDataFileFormat(cpu)
     val targetDataFileSize = GpuSparkWriteAccess.contextTargetDataFileSize(cpu)
     val deleteSparkType = GpuSparkWriteAccess.contextDeleteSparkType(cpu)

@@ -130,20 +130,21 @@ object CudfTestHelper {
     }
   }
 
-  /** Delegates host allocations, recording the largest request and every buffer returned. */
+  /** Delegates host allocations, recording each request and every buffer returned. */
   class RecordingHostAllocator(delegate: HostMemoryAllocator) extends HostMemoryAllocator {
     private val buffers = ArrayBuffer[HostMemoryBuffer]()
-    private var largestRequest = 0L
+    private val requested = ArrayBuffer[(Long, Option[Boolean])]()
 
     override def allocate(amount: Long, preferPinned: Boolean): HostMemoryBuffer =
-      record(amount)(delegate.allocate(amount, preferPinned))
+      record(amount, Some(preferPinned))(delegate.allocate(amount, preferPinned))
 
     override def allocate(amount: Long): HostMemoryBuffer =
-      record(amount)(delegate.allocate(amount))
+      record(amount, None)(delegate.allocate(amount))
 
-    private def record(amount: Long)(doAllocate: => HostMemoryBuffer): HostMemoryBuffer = {
+    private def record(amount: Long, preferPinned: Option[Boolean])(
+        doAllocate: => HostMemoryBuffer): HostMemoryBuffer = {
       synchronized {
-        largestRequest = math.max(largestRequest, amount)
+        requested += ((amount, preferPinned))
       }
       val buffer = doAllocate
       synchronized {
@@ -152,20 +153,31 @@ object CudfTestHelper {
       buffer
     }
 
-    def largest: Long = synchronized(largestRequest)
+    def largest: Long = synchronized(if (requested.isEmpty) 0L else requested.map(_._1).max)
+
+    /** Each request's size, and its `preferPinned` when the caller passed one. */
+    def requests: Seq[(Long, Option[Boolean])] = synchronized(requested.toList)
+
+    def count: Int = synchronized(buffers.length)
 
     def allClosed: Boolean = synchronized(buffers.forall(_.getRefCount == 0))
   }
 
-  /** Runs `body` with cuDF's default host allocator wrapped in a recorder. */
-  def withRecordedHostAllocations[T](body: RecordingHostAllocator => T): T = {
+  /** Runs `body` with cuDF's default host allocator wrapped. */
+  def withHostAllocator[A <: HostMemoryAllocator, T](wrap: HostMemoryAllocator => A)(
+      body: A => T): T = {
     val previous = DefaultHostMemoryAllocator.get()
-    val recorder = new RecordingHostAllocator(previous)
-    DefaultHostMemoryAllocator.set(recorder)
+    val allocator = wrap(previous)
+    DefaultHostMemoryAllocator.set(allocator)
     try {
-      body(recorder)
+      body(allocator)
     } finally {
       DefaultHostMemoryAllocator.set(previous)
     }
+  }
+
+  /** Runs `body` with cuDF's default host allocator wrapped in a recorder. */
+  def withRecordedHostAllocations[T](body: RecordingHostAllocator => T): T = {
+    withHostAllocator(new RecordingHostAllocator(_))(body)
   }
 }

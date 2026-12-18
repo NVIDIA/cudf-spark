@@ -195,9 +195,13 @@ trait SpillableHandle extends StoreHandle with Logging {
    * thread will win and perform the spilling, and the other thread will make
    * no modification.
    *
-   * If the disk is full, or a spill failure occurs otherwise (eg. device issues),
-   * we make no attempt to handle it or restore state, as we expect to be in a non-recoverable
-   * state at the task/executor level.
+   * If the spill fails (e.g. the disk is full or a device error occurs), the exception
+   * propagates to the caller. The handle keeps its data and can be spilled again, unless it
+   * was closed during the spill, in which case the failed spill completes the close. A failed
+   * device spill instead leaves `spilling` set, as a successful one does, and `releaseSpilled`
+   * resets it and completes any close after the post-spill synchronize. A caller that spills
+   * a device handle directly must therefore synchronize the device and call `releaseSpilled`
+   * after `spill` returns a positive size, or after it throws with `spillFailed` set.
    *
    * @note The size returned from this method is only used by the spill framework
    *       to track the approximate size. It should just return `approxSizeInBytes`, as
@@ -208,12 +212,11 @@ trait SpillableHandle extends StoreHandle with Logging {
 
   /**
    * Method used to determine whether a handle tracks an object that could be spilled.
-   * This is just a primary filtering mechanism, because there is a case where a handle
-   * will appear spillable according to this check, but then a thread will not be able to
-   * spill upon an attempt, because another thread has already started spilling the handle.
-   * However, this is not expected to cause an issue, as it only would come up with multiple
-   * threads trying to spill with overlapping spill plans. It would not, for instance,
-   * produce any false negatives.
+   * A spill plan selects handles with this check and counts their `approxSizeInBytes`
+   * toward the amount it needs. A handle that passes this check but then returns 0 from
+   * `spill` leaves the plan short of what it counted. That can still happen when another
+   * thread claims the handle between this check and `spill`. Device handles that another
+   * thread is already spilling fail this check; see `DeviceSpillableHandle.spillable`.
    *
    * @note At the level of `SpillableHandle`, the only requirement of spillability
    *       is that the size of the handle is > 0. `approxSizeInBytes` is known at
@@ -231,9 +234,24 @@ trait SpillableHandle extends StoreHandle with Logging {
   private[spill] def doClose(): Unit
 
   /**
+   * Whether a failed spill keeps `spilling` set until `releaseSpilled`, which runs after the
+   * post-spill synchronize, instead of resetting it in the spilling thread.
+   */
+  protected def failedSpillAwaitsSync: Boolean = false
+
+  /**
+   * Set while a failed spill keeps `spilling` set for `releaseSpilled`. Only the thread that
+   * owns the spill sets it, and no other spill can start until `releaseSpilled` clears it.
+   */
+  private[spill] var spillFailed: Boolean = false
+
+  /**
    * Executes a spill operation while handling exceptions.
    * If an exception occurs during spilling (e.g. InterruptedException), this method
-   * catches it, logs a warning, resets the spilling state to false, and rethrows the exception.
+   * catches it, logs a warning, resets the spilling state to false, completes any close
+   * deferred to a spill that had not yet released `spilling`, and rethrows the exception.
+   * If `failedSpillAwaitsSync` is set, it instead keeps `spilling` set and sets
+   * `spillFailed`, leaving the reset and any close to `releaseSpilled`.
    *
    * Subclasses override this method to wrap the spill operation with appropriate metrics tracking:
    * - DeviceSpillableHandle tracks spillToHostTime and memory bytes spilled
@@ -250,8 +268,21 @@ trait SpillableHandle extends StoreHandle with Logging {
       } catch {
         case e: Throwable =>
           logWarning(s"Failed to spill $this", e)
-          synchronized {
-            spilling = false
+          val closeNow = synchronized {
+            // A block that already reset spilling has also handled any deferred close.
+            val ownsSpill = spilling
+            if (ownsSpill && failedSpillAwaitsSync) {
+              spillFailed = true
+              false
+            } else {
+              spilling = false
+              ownsSpill && closed
+            }
+          }
+          if (closeNow) {
+            try doClose() catch {
+              case t: Throwable => SpillFramework.addFailure(e, t)
+            }
           }
           throw e
       }
@@ -296,8 +327,14 @@ trait DeviceStoreHandle extends SpillableHandle {
 trait DeviceSpillableHandle[T <: AutoCloseable] extends DeviceStoreHandle {
   private[spill] var dev: Option[T]
 
+  /**
+   * A device handle is not spillable while `spilling` is set. A device spill, successful or
+   * failed, keeps `spilling` set and the device data until `releaseSpilled`, which runs only
+   * after the spilling thread's post-spill synchronize. Without this check a spill plan would
+   * count those bytes again and could stop before it reaches handles that can still spill.
+   */
   private[spill] override def spillable: Boolean = synchronized {
-    super.spillable && dev.isDefined
+    super.spillable && dev.isDefined && !spilling
   }
 
   protected def releaseDeviceResource(): Unit = {
@@ -317,14 +354,19 @@ trait DeviceSpillableHandle[T <: AutoCloseable] extends DeviceStoreHandle {
    *
    * Subclasses' `spill` must leave `spilling` set on success; this method clears it and
    * completes any `close` deferred during the spill, only after the post-spill synchronize.
+   * A failed spill also leaves `spilling` set; this method then keeps the device data.
    */
   override def releaseSpilled(): Unit = {
     synchronized {
       var failure: Throwable = null
-      try {
-        releaseDeviceResource()
-      } catch {
-        case t: Throwable => failure = t
+      if (spillFailed) {
+        spillFailed = false
+      } else {
+        try {
+          releaseDeviceResource()
+        } catch {
+          case t: Throwable => failure = t
+        }
       }
       spilling = false
       if (closed) {
@@ -337,6 +379,8 @@ trait DeviceSpillableHandle[T <: AutoCloseable] extends DeviceStoreHandle {
       if (failure != null) throw failure
     }
   }
+
+  override protected def failedSpillAwaitsSync: Boolean = true
 
   // Wrap spill execution with memory spill metrics tracking
   override protected def executeSpill(block: => Long): Long = {
@@ -479,7 +523,7 @@ class SharedRecomputableHandle[T <: AutoCloseable] private[spill] (
     // All threads decide whether to build, wait, or reuse under the lock.
     val action: AcquireAction[T] = synchronized {
       if (closed) {
-        throw new IllegalStateException("attempting to materialize a closed handle")
+        throw new IllegalStateException(SpillFramework.CLOSED_HANDLE_MSG)
       }
       dev match {
         case Some(resource) =>
@@ -518,7 +562,7 @@ class SharedRecomputableHandle[T <: AutoCloseable] private[spill] (
       val lease = new Lease(this, candidate.get, rebuilt = true)
       synchronized {
         if (closed) {
-          throw new IllegalStateException("attempting to materialize a closed handle")
+          throw new IllegalStateException(SpillFramework.CLOSED_HANDLE_MSG)
         }
         SpillFramework.stores.deviceStore.track(this)
         dev = candidate
@@ -602,11 +646,10 @@ class SharedRecomputableHandle[T <: AutoCloseable] private[spill] (
     // Logically evict the object under the handle lock but do not free it yet.
     // The thread that spills removes dev and sets spilling to true so that only
     // one thread spills.
-    var evicted: Option[T] = None
     val thisThreadSpills = synchronized {
       if (!closed && dev.isDefined && pinCount == 0 && !spilling) {
         spilling = true
-        evicted = dev
+        pendingRelease = pendingRelease ++ dev.toSeq
         dev = None
         SpillFramework.removeFromDeviceStore(this)
         true
@@ -616,17 +659,7 @@ class SharedRecomputableHandle[T <: AutoCloseable] private[spill] (
     }
     // spilling remains true until releaseSpilled() so that a newly rebuilt dev
     // isn't spilled before the pendingRelease passes through post-spill device sync.
-    if (thisThreadSpills) {
-      executeSpill {
-        synchronized {
-          pendingRelease = pendingRelease ++ evicted.toSeq
-        }
-        0L
-      }
-      approxSizeInBytes
-    } else {
-      0L
-    }
+    if (thisThreadSpills) approxSizeInBytes else 0L
   }
 
   override def releaseSpilled(): Unit = {
@@ -727,7 +760,7 @@ object SpillableHostBufferHandle extends Logging {
   }
 }
 
-class SpillableHostBufferHandle private (
+class SpillableHostBufferHandle private[spill] (
     val sizeInBytes: Long,
     private[spill] override var host: Option[HostMemoryBuffer] = None,
     private[spill] var disk: Option[DiskHandle] = None)
@@ -752,7 +785,7 @@ class SpillableHostBufferHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       // after spilling, the host can get removed asynchronously, so let's
       // use disk if it's defined even if host is still present
       } else if (disk.isDefined) {
@@ -762,7 +795,7 @@ class SpillableHostBufferHandle private (
         materialized.incRefCount()
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (materialized == null) {
@@ -773,7 +806,7 @@ class SpillableHostBufferHandle private (
       com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
       try {
         materialized = closeOnExcept(HostMemoryBuffer.allocate(sizeInBytes)) { hmb =>
-          diskHandle.materializeToHostMemoryBuffer(hmb)
+          readFromDisk(diskHandle, hmb)
           hmb
         }
       } finally {
@@ -782,6 +815,10 @@ class SpillableHostBufferHandle private (
     }
     materialized
   }
+
+  /** Read this handle's spilled bytes into `hmb`, for `materialize`. */
+  protected def readFromDisk(diskHandle: DiskHandle, hmb: HostMemoryBuffer): Unit =
+    diskHandle.materializeToHostMemoryBuffer(hmb)
 
   /**
    * Copy this handle's bytes into `dst` starting at `dstOffset`, without
@@ -798,7 +835,7 @@ class SpillableHostBufferHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       // after spilling, the host can get removed asynchronously, so let's
       // use disk if it's defined even if host is still present
       } else if (disk.isDefined) {
@@ -808,7 +845,7 @@ class SpillableHostBufferHandle private (
         hostBuf.incRefCount()
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (hostBuf != null) {
@@ -902,7 +939,7 @@ class SpillableHostBufferHandle private (
         diskHandle = disk.get
       } else {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       }
     }
     if (hostBuffer != null) {
@@ -972,7 +1009,7 @@ class SpillableDeviceBufferHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       } else if (host.isDefined) {
         // since we spilled, host must be set.
         hostHandle = host.get
@@ -981,7 +1018,7 @@ class SpillableDeviceBufferHandle private (
         materialized.incRefCount()
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     // if `materialized` is null, we spilled. This is a terminal
@@ -1081,14 +1118,14 @@ class SpillableColumnarBatchHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       } else if (host.isDefined) {
         hostHandle = host.get
       } else if (dev.isDefined) {
         materialized = GpuColumnVector.incRefCounts(dev.get)
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (materialized == null) {
@@ -1232,14 +1269,14 @@ class SpillableColumnarBatchFromBufferHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       } else if (host.isDefined) {
         hostHandle = host.get
       } else if (dev.isDefined) {
         materialized = GpuColumnVector.incRefCounts(dev.get)
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (materialized == null) {
@@ -1350,14 +1387,14 @@ class SpillableCompressedColumnarBatchHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       } else if (host.isDefined) {
         hostHandle = host.get
       } else if (dev.isDefined) {
         materialized = GpuCompressedColumnVector.incRefCounts(dev.get)
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (materialized == null) {
@@ -1465,7 +1502,7 @@ class SpillableHostColumnarBatchHandle private (
     synchronized {
       if (closed) {
         throw new IllegalStateException(
-          "attempting to materialize a closed handle")
+          SpillFramework.CLOSED_HANDLE_MSG)
       // after spilling, the host can get removed asynchronously, so let's
       // use disk if it's defined even if host is still present
       } else if (disk.isDefined) {
@@ -1474,7 +1511,7 @@ class SpillableHostColumnarBatchHandle private (
         materialized = RapidsHostColumnVector.incRefCounts(host.get)
       } else {
         throw new IllegalStateException(
-          "open handle has no underlying buffer")
+          SpillFramework.OPEN_HANDLE_NO_BUFFER_MSG)
       }
     }
     if (materialized == null) {
@@ -1627,7 +1664,7 @@ class DiskHandle private(
   def materializeToHostMemoryBuffer(mb: HostMemoryBuffer): Unit = {
     withInputWrappedStream { in =>
       withResource(new HostMemoryOutputStream(mb)) { out =>
-        val len = IOUtils.copy(in, out)
+        val len = IOUtils.copyLarge(in, out)
         if (len != mb.getLength) {
           throw new IllegalStateException(
             s"Expected to read ${mb.getLength} bytes, but got $len bytes from disk")
@@ -1742,8 +1779,9 @@ trait SpillableStore[T <: SpillableHandle]
    *
    * We will build up this SpillPlan by adding spillables: handles
    * that are marked spillable given the `spillable` method returning true.
-   * The spill store will call `trySpill`, which moves handles from the
-   * `spillableHandles` array to the `spilledHandles` array.
+   * The spill store will call `trySpill`, which tries each handle added since
+   * the last call once and moves the ones it spills to the `spilledHandles` array.
+   * The store can then add more handles to the same plan and call `trySpill` again.
    *
    * At any point in time, a spill framework can call `getSpilled`
    * to obtain the list of spilled handles. The device store does this
@@ -1752,17 +1790,30 @@ trait SpillableStore[T <: SpillableHandle]
   class SpillPlan {
     private val spillableHandles = new util.ArrayList[T]()
     private val spilledHandles = new util.ArrayList[T]()
+    private var lastTryHadZeroSpill = false
 
     def add(spillable: T): Unit = {
       spillableHandles.add(spillable)
     }
 
+    /**
+     * Whether a handle tried by the last `trySpill` returned 0, so that the plan may have
+     * come up short while other handles can still be spilled.
+     */
+    private[spill] def hadZeroSpill: Boolean = lastTryHadZeroSpill
+
     def trySpill(): Long = {
       var amountSpilled = 0L
-      val it = spillableHandles.iterator()
-      while (it.hasNext) {
-        val handle = it.next()
-        val spilled = handle.spill()
+      lastTryHadZeroSpill = false
+      spillableHandles.forEach { handle =>
+        val spilled = try handle.spill() catch {
+          case t: Throwable =>
+            // postSpill calls releaseSpilled for a failed spill that awaits the synchronize
+            if (handle.synchronized(handle.spillFailed)) {
+              spilledHandles.add(handle)
+            }
+            throw t
+        }
         if (spilled > 0) {
           // this thread was successful at spilling handle.
           amountSpilled += spilled
@@ -1772,9 +1823,10 @@ trait SpillableStore[T <: SpillableHandle]
           // - this thread lost the race and the handle was closed
           // - another thread spilled it
           // - the handle isn't spillable anymore, due to ref count.
-          it.remove()
+          lastTryHadZeroSpill = true
         }
       }
+      spillableHandles.clear()
       amountSpilled
     }
 
@@ -1783,12 +1835,21 @@ trait SpillableStore[T <: SpillableHandle]
     }
   }
 
-  private def makeSpillPlan(spillNeeded: Long): SpillPlan = {
-    val plan = new SpillPlan()
+  /** A snapshot of the tracked handles that iterates in spill priority order. */
+  private[spill] def handlesInSpillOrder(): util.Iterator[T] = synchronized {
+    handles.priorityIterator()
+  }
+
+  /**
+   * Adds spillable handles from `allHandles`, a snapshot from `handlesInSpillOrder`, to `plan`
+   * until their sizes cover `spillNeeded`. The next call with the same snapshot continues from
+   * where this one stopped.
+   */
+  private[spill] def addToSpillPlan(
+      plan: SpillPlan,
+      allHandles: util.Iterator[T],
+      spillNeeded: Long): Unit = {
     var amountToSpill = 0L
-    val allHandles = synchronized {
-      handles.priorityIterator()
-    }
     // two threads could be here trying to spill and creating a list of spillables
     while (allHandles.hasNext && amountToSpill < spillNeeded) {
       val handle = allHandles.next()
@@ -1797,10 +1858,9 @@ trait SpillableStore[T <: SpillableHandle]
         plan.add(handle)
       }
     }
-    plan
   }
 
-  protected def postSpill(plan: SpillPlan): Unit = {}
+  protected def postSpill(plan: SpillPlan): Unit = { /* Optional post-spill hook */ }
 
   def spill(spillNeeded: Long): Long = {
     if (spillNeeded == 0) {
@@ -1813,9 +1873,21 @@ trait SpillableStore[T <: SpillableHandle]
         // add more overhead for only a handful of places in the code.
         com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
         try {
-          val plan = makeSpillPlan(spillNeeded)
+          val plan = new SpillPlan()
           val amountSpilled = try {
-            plan.trySpill()
+            // A selected handle can spill 0 bytes, e.g. when another thread spilled it first.
+            // Plan again for the rest, continuing the same walk over one snapshot, rather than
+            // report a short amount, or 0, while other handles can still be spilled. The walk
+            // visits each handle at most once, so the loop ends and costs at most one full walk.
+            val allHandles = handlesInSpillOrder()
+            var spilled = 0L
+            var planAgain = true
+            while (planAgain) {
+              addToSpillPlan(plan, allHandles, spillNeeded - spilled)
+              spilled += plan.trySpill()
+              planAgain = spilled < spillNeeded && plan.hadZeroSpill
+            }
+            spilled
           } catch {
             case t: Throwable =>
               try postSpill(plan) catch {
@@ -2347,7 +2419,7 @@ class SpillableTableHandle private (
     var hostHandle: SpillableHostBufferHandle = null
     synchronized {
       if (closed) {
-        throw new IllegalStateException("attempting to materialize a closed handle")
+        throw new IllegalStateException(SpillFramework.CLOSED_HANDLE_MSG)
       } else if (host.isDefined) {
         hostHandle = host.get
       } else if (dev.isDefined) {
@@ -2451,6 +2523,8 @@ object SpillableTableHandle {
 }
 
 object SpillFramework extends Logging {
+  private[spill] final val CLOSED_HANDLE_MSG = "attempting to materialize a closed handle"
+  private[spill] final val OPEN_HANDLE_NO_BUFFER_MSG = "open handle has no underlying buffer"
   /**
    * Returns the first failure, recording `t` as suppressed unless it is that same failure.
    */
@@ -2475,6 +2549,9 @@ object SpillFramework extends Logging {
     storesInternal
   }
 
+  /** Whether `initialize` ran in this JVM, and `shutdown` has not run since. */
+  def isInitialized: Boolean = storesInternal != null
+
   private var hostSpillBounceBufferPool: BounceBufferPool[HostMemoryBuffer] = _
 
   private lazy val conf: SparkConf = {
@@ -2493,7 +2570,7 @@ object SpillFramework extends Logging {
 
     val hostSpillStorageSize = if (rapidsConf.offHeapLimitEnabled) {
       // Disable the limit because it is handled by the RapidsHostMemoryStore
-      if (rapidsConf.hostSpillStorageSize == -1) {
+      if (rapidsConf.hostSpillStorageSize != -1) {
         logWarning(s"both ${RapidsConf.OFF_HEAP_LIMIT_ENABLED} and " +
           s"${RapidsConf.HOST_SPILL_STORAGE_SIZE} are set; using " +
           s"${RapidsConf.OFF_HEAP_LIMIT_SIZE} and ignoring ${RapidsConf.HOST_SPILL_STORAGE_SIZE}")

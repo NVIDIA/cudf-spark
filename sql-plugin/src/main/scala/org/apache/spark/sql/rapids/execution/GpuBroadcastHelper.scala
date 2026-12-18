@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2021-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,7 +16,7 @@
 
 package org.apache.spark.sql.rapids.execution
 
-import com.nvidia.spark.rapids.{CloseableBufferedIterator, GpuColumnVector, GpuMetric, GpuSemaphore, NvtxIdWithMetrics, NvtxRegistry, RmmRapidsRetryIterator}
+import com.nvidia.spark.rapids.{CloseableBufferedIterator, GpuColumnVector, GpuMetric, GpuSemaphore, NvtxIdWithMetrics, NvtxRegistry, RmmRapidsRetryIterator, ScalableTaskCompletion}
 import com.nvidia.spark.rapids.Arm.closeOnExcept
 import com.nvidia.spark.rapids.shims.SparkShimImpl
 
@@ -44,16 +44,22 @@ object GpuBroadcastHelper {
                         broadcastSchema: StructType): ColumnarBatch = {
     broadcastRelation.value match {
       case broadcastBatch: SerializeConcatHostBuffersDeserializeBatch =>
-        RmmRapidsRetryIterator.withRetryNoSplit {
-          NvtxRegistry.GET_BROADCAST_BATCH {
-            val spillable = broadcastBatch.batch
-            spillable.getColumnarBatch()
-          }
-        }
+        getGpuBatch(broadcastBatch)
       case v if SparkShimImpl.isEmptyRelation(v) =>
         GpuColumnVector.emptyBatch(broadcastSchema)
       case t =>
         throw new IllegalStateException(s"Invalid broadcast batch received $t")
+    }
+  }
+
+  /** The GPU batch of `broadcastBatch`, built by the first caller, for the caller to close. */
+  private def getGpuBatch(
+      broadcastBatch: SerializeConcatHostBuffersDeserializeBatch): ColumnarBatch = {
+    RmmRapidsRetryIterator.withRetryNoSplit {
+      NvtxRegistry.GET_BROADCAST_BATCH {
+        val spillable = broadcastBatch.batch
+        spillable.getColumnarBatch()
+      }
     }
   }
 
@@ -89,7 +95,9 @@ object GpuBroadcastHelper {
       case broadcastBatch: SerializeConcatHostBuffersDeserializeBatch =>
         val hostBatchRDD = sc.makeRDD(Seq(broadcastBatch), 1)
         hostBatchRDD.map { serializedBatch =>
-          serializedBatch.batch.getColumnarBatch()
+          // The task deserialized its own copy, so nothing else closes it
+          ScalableTaskCompletion.onTaskCompletion(serializedBatch.closeInternal())
+          getGpuBatch(serializedBatch)
         }
       case v if SparkShimImpl.isEmptyRelation(v) => sc.emptyRDD
       case t => throw new IllegalStateException(s"Invalid broadcast batch received $t")

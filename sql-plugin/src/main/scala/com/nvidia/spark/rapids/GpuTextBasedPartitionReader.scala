@@ -46,6 +46,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{ExceptionTimeParserPolicy, GpuToTimestamp, LegacyTimeParserPolicy}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.unsafe.types.UTF8String
 
 object HostLineBuffererFactory extends LineBuffererFactory[HostLineBufferer] {
   override def createBufferer(estimatedSize: Long,
@@ -317,10 +318,10 @@ object GpuTextBasedPartitionReader {
         .replace("[:ss]", optionalSeconds)
         .replace(":ss", optionalSeconds) // Spark always treats seconds portion as optional
         .replace("[.SSSXXX]", optionalMicros)
-        .replace("[.SSS][XXX]", optionalMicros)
-        .replace("[.SSS]", optionalMicros)
-        .replace("[.SSSSSS]", optionalMicros)
-        .replace(".SSSXXX", optionalMicros)
+        .replace(GpuTextBasedDateUtils.OPT_MILLIS_TZ_SUFFIX, optionalMicros)
+        .replace(GpuTextBasedDateUtils.OPT_MILLIS_SUFFIX, optionalMicros)
+        .replace(GpuTextBasedDateUtils.OPT_MICROS_SUFFIX, optionalMicros)
+        .replace(GpuTextBasedDateUtils.MILLIS_TZ_SUFFIX, optionalMicros)
         .replace(".SSSSSS", optionalMicros)
         .replace(".SSS", optionalMicros)
 
@@ -583,7 +584,7 @@ abstract class GpuTextBasedPartitionReader[BUFF <: LineBufferer, FACT <: LineBuf
           case dt: DecimalType =>
             castStringToDecimal(table.getColumn(i), dt)
           case DataTypes.DateType =>
-            castStringToDate(table.getColumn(i), DType.TIMESTAMP_DAYS)
+            castStringToDate(table.getColumn(i), DType.TIMESTAMP_DAYS, readSchema.fields(i))
           case DataTypes.TimestampType =>
             castStringToTimestamp(table.getColumn(i),
               timestampFormat, DType.TIMESTAMP_MICROSECONDS)
@@ -654,6 +655,9 @@ abstract class GpuTextBasedPartitionReader[BUFF <: LineBufferer, FACT <: LineBuf
 
   def dateFormat: Option[String]
   def timestampFormat: String
+
+  def castStringToDate(input: ColumnVector, dt: DType, field: StructField): ColumnVector =
+    castStringToDate(input, dt)
 
   def castStringToDate(input: ColumnVector, dt: DType): ColumnVector = {
     val cudfFormat = DateUtils.toStrf(dateFormat.getOrElse("yyyy-MM-dd"), parseString = true)
@@ -793,6 +797,15 @@ abstract class GpuTextBasedPartitionReader[BUFF <: LineBufferer, FACT <: LineBuf
 }
 
 object GpuTextBasedDateUtils {
+  private[rapids] final val OPT_MILLIS_TZ_SUFFIX = "[.SSS][XXX]"
+  private[rapids] final val OPT_MILLIS_SUFFIX = "[.SSS]"
+  private[rapids] final val OPT_MICROS_SUFFIX = "[.SSSSSS]"
+  private[rapids] final val MILLIS_TZ_SUFFIX = ".SSSXXX"
+
+  // UTF8String.trimAll changed in patch releases and can be backported independently.
+  // Probe the runtime semantics instead of maintaining a Spark version allowlist.
+  lazy val dateParsingTrimsControls: Boolean = UTF8String.fromBytes(Array(0.toByte))
+      .trimAll().numBytes() == 0
 
   private val supportedDateFormats = Set(
     "yyyy-MM-dd",
@@ -895,18 +908,18 @@ object GpuTextBasedDateUtils {
     val cudfSupportedFormat = formatRoot
       .replace("'T'", "T")
       .replace("[.SSSXXX]", "")
-      .replace("[.SSS][XXX]", "")
-      .replace("[.SSS]", "")
-      .replace("[.SSSSSS]", "")
-      .replace(".SSSXXX", "")
+      .replace(OPT_MILLIS_TZ_SUFFIX, "")
+      .replace(OPT_MILLIS_SUFFIX, "")
+      .replace(OPT_MICROS_SUFFIX, "")
+      .replace(MILLIS_TZ_SUFFIX, "")
       .replace(".SSS", "")
       .replace("[:ss]", "")
 
     val cudfFormat = toStrf(cudfSupportedFormat, parseString)
     val suffix = if (hasZsuffix) "Z" else ""
 
-    val optionalFractional = Seq("[.SSS][XXX]", "[.SSS]", "[.SSSSSS]", "[.SSS][XXX]",
-      ".SSSXXX", ".SSS")
+    val optionalFractional = Seq(OPT_MILLIS_TZ_SUFFIX, OPT_MILLIS_SUFFIX, OPT_MICROS_SUFFIX,
+      OPT_MILLIS_TZ_SUFFIX, MILLIS_TZ_SUFFIX, ".SSS")
     val baseFormats = if (optionalFractional.exists(formatRoot.endsWith)) {
       val cudfFormat1 = cudfFormat + suffix
       val cudfFormat2 = cudfFormat + ".%f" + suffix
