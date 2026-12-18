@@ -162,7 +162,8 @@ class GpuUuidSuite extends SparkQueryCompareTestSuite {
         case e: GpuExpandExec => e
       }
       assert(expandPreprojExec.isDefined)
-      assert(expandPreprojExec.get.projections.flatten.exists(_.exists(_.isInstanceOf[GpuUuid])))
+      assert(expandPreprojExec.get.projections.exists(
+        _.exists(_.exists(_.isInstanceOf[GpuUuid]))))
       assert(expandPreprojExec.get.metrics("preprojectTime").value > 0L)
       val expandPreprojById = expandPreprojBase.groupBy(_.getLong(0)).map {
         case (k, rows) => k -> rows.map(_.getString(1)).toSet
