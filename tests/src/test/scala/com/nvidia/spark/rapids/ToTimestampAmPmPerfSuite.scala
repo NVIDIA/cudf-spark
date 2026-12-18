@@ -29,13 +29,14 @@ import org.apache.spark.sql.rapids.GpuGetTimestamp
 /**
  * Opt-in performance coverage for parsing AM/PM without an hour.
  *
- * Run this suite on the baseline and proposed change, then compare the
- * TO_TIMESTAMP_AM_PM_PERF_SUMMARY rows:
- * {{
- *   mvn package -pl tests -am -Dbuildver=330 \
+ * Copy this suite unchanged to the baseline worktree, pin both worktrees to the
+ * same JNI/libcudf artifact, and disable snapshot updates. Run the same command
+ * in both worktrees, then compare the TO_TIMESTAMP_AM_PM_PERF_SUMMARY rows:
+ * {{{
+ *   mvn -nsu package -pl tests -am -Dbuildver=330 \
  *     -DwildcardSuites=com.nvidia.spark.rapids.ToTimestampAmPmPerfSuite \
  *     -DargLine="-DenableToTimestampAmPmPerf=true -DtoTimestampAmPmPerfRows=10485760"
- * }}
+ * }}}
  */
 class ToTimestampAmPmPerfSuite
     extends SparkQueryCompareTestSuite with BeforeAndAfterAll {

@@ -15,7 +15,7 @@
 import re
 import pytest
 from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_fallback_collect, assert_gpu_and_cpu_error, assert_gpu_and_cpu_are_equal_sql
-from conftest import is_utc, get_test_tz, is_databricks_runtime
+from conftest import is_utc, get_test_tz, is_databricks_runtime, spark_jvm
 from data_gen import *
 from datetime import date, datetime, timezone
 from dateutil import tz
@@ -577,6 +577,17 @@ def test_string_to_timestamp_functions_ansi_valid(parser_policy):
 
 
 # https://github.com/NVIDIA/cudf-spark/issues/17522
+am_pm_parsing_operators = [
+    ("to_unix_timestamp", "GpuToUnixTimestamp", "ToUnixTimestamp"),
+    ("unix_timestamp", "GpuUnixTimestamp", "UnixTimestamp"),
+    ("to_timestamp", "GpuGetTimestamp", "GetTimestamp"),
+    ("to_date", "GpuGetTimestamp", "GetTimestamp"),
+]
+if not is_before_spark_340():
+    am_pm_parsing_operators.append(
+        ("try_to_timestamp", "GpuGetTimestamp", "GetTimestamp"))
+
+
 @disable_ansi_mode
 @tz_sensitive_test
 def test_to_timestamp_am_pm_without_hour_corrected():
@@ -587,40 +598,114 @@ def test_to_timestamp_am_pm_without_hour_corrected():
         ("invalid", "11:11 XM"),
         (None, None),
     ]
+    expressions = [
+        "{}({}, '{}')".format(operator, column, spark_format)
+        for operator, _, _ in am_pm_parsing_operators
+        for column, spark_format in [("am_pm", "a"), ("minute_second", "mm:ss a")]
+    ]
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.createDataFrame(data, "am_pm string, minute_second string")
-            .selectExpr(
-                "am_pm",
-                "to_timestamp(am_pm, 'a')",
-                "minute_second",
-                "to_timestamp(minute_second, 'mm:ss a')"),
+            .selectExpr("am_pm", "minute_second", *expressions),
         {'spark.sql.legacy.timeParserPolicy': 'CORRECTED'})
 
 
-@disable_ansi_mode
-@tz_sensitive_test
-def test_to_timestamp_am_pm_without_hour_exception():
+@pytest.mark.parametrize('invalid,fmt', [
+    ("XM", "a"),
+    ("11:11 XM", "mm:ss a"),
+], ids=idfn)
+@pytest.mark.parametrize(
+    'operator,gpu_expression',
+    [(operator, gpu_expression)
+     for operator, gpu_expression, _ in am_pm_parsing_operators
+     if operator != "try_to_timestamp"],
+    ids=["to_unix_timestamp", "unix_timestamp", "to_timestamp", "to_date"])
+def test_to_timestamp_am_pm_without_hour_corrected_ansi_invalid(
+        invalid, fmt, operator, gpu_expression):
+    def fun(spark):
+        df = spark.createDataFrame([(invalid,)], "a string") \
+            .selectExpr("{}(a, '{}')".format(operator, fmt))
+        if spark.conf.get("spark.rapids.sql.enabled") == "true":
+            spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback.assertContains(
+                df._jdf, gpu_expression)
+        return df.collect()
+
+    assert_gpu_and_cpu_error(
+        fun,
+        conf=copy_and_update(
+            {'spark.sql.legacy.timeParserPolicy': 'CORRECTED'}, ansi_enabled_conf),
+        error_message="Exception")
+
+
+@pytest.mark.skipif(is_before_spark_340(), reason='try_to_timestamp SQL is available in Spark 3.4+')
+def test_try_to_timestamp_am_pm_without_hour_corrected_ansi_invalid():
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.createDataFrame(
-            [("AM",), ("PM",), ("am",), ("pm",), ("invalid",), (None,)], "am_pm string")
-            .selectExpr("am_pm", "to_timestamp(am_pm, 'a')"),
-        {'spark.sql.legacy.timeParserPolicy': 'EXCEPTION'})
+            [("XM", "11:11 XM"), (None, None)], "am_pm string, minute_second string")
+            .selectExpr(
+                "try_to_timestamp(am_pm, 'a')",
+                "try_to_timestamp(minute_second, 'mm:ss a')"),
+        conf=copy_and_update(
+            {'spark.sql.legacy.timeParserPolicy': 'CORRECTED'}, ansi_enabled_conf))
 
 
-@allow_non_gpu('ProjectExec', 'GetTimestamp')
+@tz_sensitive_test
+@pytest.mark.parametrize('parser_policy', ["CORRECTED", "EXCEPTION"], ids=idfn)
+def test_am_pm_without_hour_formatting(parser_policy):
+    data = [
+        (datetime(1970, 1, 1, 0, 11, 11, tzinfo=timezone.utc), 671),
+        (datetime(1970, 1, 1, 12, 11, 11, tzinfo=timezone.utc), 43871),
+        (None, None),
+    ]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, "ts timestamp, seconds long")
+            .selectExpr(
+                "date_format(ts, 'a')",
+                "date_format(ts, 'mm:ss a')",
+                "from_unixtime(seconds, 'a')",
+                "from_unixtime(seconds, 'mm:ss a')"),
+        {'spark.sql.legacy.timeParserPolicy': parser_policy})
+
+
+@allow_non_gpu('ProjectExec', 'GetTimestamp', 'ToUnixTimestamp', 'UnixTimestamp')
 @disable_ansi_mode
 @tz_sensitive_test
+@pytest.mark.parametrize(
+    'operator,cpu_expression',
+    [(operator, cpu_expression) for operator, _, cpu_expression in am_pm_parsing_operators],
+    ids=[operator for operator, _, _ in am_pm_parsing_operators])
+@pytest.mark.parametrize('input_str,spark_format', [
+    ("PM", "a"),
+    ("11:11 PM", "mm:ss a"),
+], ids=["a", "mm_ss_a"])
 @pytest.mark.parametrize('incompat_date_formats', [False, True], ids=idfn)
-def test_to_timestamp_minute_second_am_pm_exception_fallback(incompat_date_formats):
+def test_to_timestamp_am_pm_without_hour_exception_fallback(
+        incompat_date_formats, input_str, spark_format, operator, cpu_expression):
     assert_gpu_fallback_collect(
-        lambda spark: spark.createDataFrame(
-            [("11:11 AM",), ("11:11 PM",), ("11:11 pm",), (None,)],
-            "minute_second string")
-            .selectExpr("to_timestamp(minute_second, 'mm:ss a')"),
-        'GetTimestamp',
+        lambda spark: spark.createDataFrame([(input_str,), (None,)], "a string")
+            .selectExpr("{}(a, '{}')".format(operator, spark_format)),
+        cpu_expression,
         {'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
          'spark.rapids.sql.incompatibleDateFormats.enabled': incompat_date_formats,
          'spark.rapids.sql.expression.cpuBridge.enabled': False})
+
+
+@allow_non_gpu('ProjectExec', 'GetTimestamp')
+@pytest.mark.parametrize('input_str', ["PM ", "PMx", "PM1"], ids=idfn)
+def test_to_timestamp_am_pm_without_hour_exception_disagreement(input_str):
+    def fun(spark):
+        return spark.createDataFrame([(input_str,)], "a string") \
+            .selectExpr("to_timestamp(a, 'a')") \
+            .collect()
+
+    assert_gpu_and_cpu_error(
+        fun,
+        conf={
+            'spark.sql.ansi.enabled': False,
+            'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
+            'spark.rapids.sql.incompatibleDateFormats.enabled': True,
+            'spark.rapids.sql.expression.cpuBridge.enabled': False,
+        },
+        error_message="different result")
 
 
 @allow_non_gpu('ProjectExec', 'GetTimestamp')
