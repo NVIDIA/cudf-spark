@@ -109,9 +109,9 @@ Example allocating CUB scratch buffers through RMM:
 
 ```cpp
 size_t temp_storage_bytes = 0;
-cub::DeviceScan::InclusiveSum(nullptr, temp_storage_bytes, in, out, n, stream.value());
+cub::DeviceScan::InclusiveSum(nullptr, temp_storage_bytes, in, out, n, stream.get());
 rmm::device_buffer temp_storage(temp_storage_bytes, stream, cudf::get_current_device_resource_ref());
-cub::DeviceScan::InclusiveSum(temp_storage.data(), temp_storage_bytes, in, out, n, stream.value());
+cub::DeviceScan::InclusiveSum(temp_storage.data(), temp_storage_bytes, in, out, n, stream.get());
 ```
 
 ### Stream and MR Plumbing
@@ -120,22 +120,23 @@ Top-level native functions should accept stream and MR as the last two parameter
 
 ```cpp
 #include <cuda/memory_resource>
+#include <cuda/stream>
 
 std::unique_ptr<cudf::column> my_op(
     cudf::column_view const& input,
-    rmm::cuda_stream_view stream                           = cudf::get_default_stream(),
+    cuda::stream_ref stream                                = cudf::get_default_stream(),
     cuda::mr::resource_ref<cuda::mr::device_accessible> mr = cudf::get_current_device_resource_ref());
 ```
 
-Use the passed-in `mr` for the returned column and `cudf::get_current_device_resource_ref()` for short-lived temporaries. Propagate `stream` to every libcudf call, Thrust call, and kernel launch — do not introduce `rmm::cuda_stream_default` inside the implementation.
+Use the passed-in `mr` for the returned column and `cudf::get_current_device_resource_ref()` for short-lived temporaries. Propagate `stream` to every libcudf call, Thrust call, and kernel launch — do not introduce `cuda::stream_ref{cudaStreamDefault}` inside the implementation.
 
 ### Kernel Launch Discipline
 
 Always check kernel launches; silent launch failures cause downstream corruption.
 
 ```cpp
-my_kernel<<<grid, block, 0, stream.value()>>>(args);
-CUDF_CHECK_CUDA(stream.value());
+my_kernel<<<grid, block, 0, stream.get()>>>(args);
+CUDF_CHECK_CUDA(stream.get());
 ```
 
 Prefer `cuda::std::` (e.g. `cuda::std::min`, `cuda::std::sqrt`, `cuda::std::numeric_limits<T>`) over `std::` inside `__device__` and `CUDF_HOST_DEVICE` code.

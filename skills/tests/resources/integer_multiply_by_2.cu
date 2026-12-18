@@ -12,9 +12,8 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
 #include <cuda/memory_resource>
+#include <cuda/stream>
 
 #include <cstdint>
 #include <stdexcept>
@@ -33,7 +32,7 @@ __global__ void multiply_by_2_kernel(int32_t const* input, int32_t* output, cudf
 
 std::unique_ptr<cudf::column> integer_multiply_by_2(
   cudf::column_view const& input,
-  rmm::cuda_stream_view stream,
+  cuda::stream_ref stream,
   cuda::mr::resource_ref<cuda::mr::device_accessible> mr)
 {
   if (input.type().id() != cudf::type_id::INT32) {
@@ -48,9 +47,9 @@ std::unique_ptr<cudf::column> integer_multiply_by_2(
   if (row_count > 0) {
     constexpr int threads_per_block = 256;
     int const blocks = (row_count + threads_per_block - 1) / threads_per_block;
-    multiply_by_2_kernel<<<blocks, threads_per_block, 0, stream.value()>>>(
+    multiply_by_2_kernel<<<blocks, threads_per_block, 0, stream.get()>>>(
       input.data<int32_t>(), result->mutable_view().data<int32_t>(), row_count);
-    CUDF_CHECK_CUDA(stream.value());
+    CUDF_CHECK_CUDA(stream.get());
   }
 
   return result;

@@ -12,12 +12,12 @@
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/memory_resource>
 #include <cuda/std/cmath>
+#include <cuda/stream>
 
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/logical.h>
@@ -56,7 +56,7 @@ struct cosine_similarity_functor {
 
 std::unique_ptr<cudf::column> cosine_similarity(cudf::lists_column_view const& lv1,
                                                 cudf::lists_column_view const& lv2,
-                                                rmm::cuda_stream_view stream,
+                                                cuda::stream_ref stream,
                                                 cuda::mr::resource_ref<cuda::mr::device_accessible> mr)
 {
   if (!cudf::have_same_types(lv1.child(), lv2.child()) ||
