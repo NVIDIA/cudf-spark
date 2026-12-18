@@ -255,7 +255,9 @@ case class HiveHashRuleMeta(
       inputType match {
         case at: ArrayType => 1 + getMaxStackDepth(at.elementType)
         case st: StructType =>
-          1 + st.map(f => getMaxStackDepth(f.dataType)).max
+          // Start from 0 like `check_nested_depth` in hive_hash.cu, so a struct with no
+          // fields counts 1.
+          1 + st.map(f => getMaxStackDepth(f.dataType)).foldLeft(0)(math.max)
         case _ => 0 // primitive types
       }
     }
