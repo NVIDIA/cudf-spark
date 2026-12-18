@@ -473,6 +473,27 @@ class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
       }
     }
   }
+
+  test("withNoRetryContext restores context depth when block throws") {
+    val uuid = newGpuUuid()
+    withResource(buildBatch()) { cb =>
+      assertThrows[IllegalStateException] {
+        uuid.columnarEval(cb)
+      }
+      val err = intercept[RuntimeException] {
+        GpuExpressionRetryable.withNoRetryContext(Seq(uuid)) {
+          withResource(uuid.columnarEval(cb)) { col =>
+            assert(col.getRowCount == NUM_ROWS)
+          }
+          throw new RuntimeException("injected failure")
+        }
+      }
+      assert(err.getMessage == "injected failure")
+      assertThrows[IllegalStateException] {
+        uuid.columnarEval(cb)
+      }
+    }
+  }
 }
 
 /**
