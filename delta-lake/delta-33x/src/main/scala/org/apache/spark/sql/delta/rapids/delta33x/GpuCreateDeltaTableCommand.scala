@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2026, NVIDIA CORPORATION.
  *
  * This file was derived from CreateDeltaTableCommand.scala in the
  * Delta Lake project at https://github.com/delta-io/delta.
@@ -44,7 +44,8 @@ case class GpuCreateDeltaTableCommand(
     tableByPath: Boolean = false,
     override val output: Seq[Attribute] = Nil,
     protocol: Option[Protocol] = None,
-    createTableFunc: Option[CatalogTable => Unit] = None)(@transient rapidsConf: RapidsConf)
+    createTableFunc: Option[(CatalogTable, Snapshot) => Unit] = None)(
+    @transient rapidsConf: RapidsConf)
   extends GpuCreateDeltaTableCommandBase(
     table, existingTableOpt, mode, query, operation, tableByPath, output, protocol,
     createTableFunc, rapidsConf) {

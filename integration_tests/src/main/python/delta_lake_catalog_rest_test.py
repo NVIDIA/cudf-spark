@@ -23,9 +23,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 import pytest
+from pyspark.sql import functions as F
 
 from asserts import assert_cpu_and_gpu_are_equal_collect_with_capture
 from conftest import spark_jvm
+from data_gen import idfn
 from delta_lake_catalog_managed_test import (
     _assert_catalog_commit_state, _catalog_conf, _catalog_identity_state, _drop_table,
     _error_class, _new_table_name, _normalize_catalog_properties, _preserved_table_state,
@@ -310,6 +312,38 @@ def _capture_rest_plans(do_test, conf):
         callback.endCapture()
 
 
+def _assert_rest_gpu_plans(plans, callback, expected_gpu_class):
+    assert len(plans) > 0, "No execution plans captured for the Delta REST operation"
+    assert any(callback.contains(plan, expected_gpu_class) for plan in plans), \
+        f"Delta REST operation did not run {expected_gpu_class} on the GPU: " \
+        f"{[str(plan) for plan in plans]}"
+    # The data plane must not fall back to the CPU inside the delegated staged write.
+    for plan in plans:
+        for cpu_class in ("AppendDataExecV1", "OverwriteByExpressionExecV1"):
+            assert not callback.didFallBack(plan, cpu_class), \
+                f"{cpu_class} fell back to the CPU during the delegated Delta REST write"
+
+
+def _assert_rest_gpu(do_test, conf, expected_gpu_class):
+    """Require that the data plane ran on the GPU while the CPU catalog owned the control plane."""
+    result, plans, callback = _capture_rest_plans(do_test, conf)
+    _assert_rest_gpu_plans(plans, callback, expected_gpu_class)
+    return result
+
+
+def _assert_rest_gpu_failure(do_test, conf, expected_gpu_class, error_match=None):
+    """Prove an injected failure happened after the GPU data plane was selected."""
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    callback.startCapture()
+    try:
+        with pytest.raises(Exception, match=error_match):
+            with_gpu_session(do_test, conf=conf)
+        plans = callback.getResultsWithTimeout(10000)
+        _assert_rest_gpu_plans(plans, callback, expected_gpu_class)
+    finally:
+        callback.endCapture()
+
+
 def _assert_rest_fallback(do_test, conf, expected_cpu_class):
     """Require fallback before a GPU staged table or Delta transaction is constructed."""
     result, plans, callback = _capture_rest_plans(do_test, conf)
@@ -511,11 +545,13 @@ def test_delta_rest_api_client_and_routing_detection():
             enabled, managed, _routing_properties(location="/tmp/external"))
         assert not shim.shouldRouteCreate(
             enabled, path, _routing_properties())
-        assert shim.shouldRouteOrValidateReplace(
+        assert shim.shouldRouteReplace(
             enabled, managed, _routing_properties())
-        assert shim.shouldRouteOrValidateReplace(
+        assert not shim.shouldRouteReplace(
             enabled, managed, _routing_properties(external=True))
-        assert not shim.shouldRouteOrValidateReplace(
+        assert not shim.shouldRouteReplace(
+            enabled, managed, _routing_properties(location="/tmp/external"))
+        assert not shim.shouldRouteReplace(
             enabled, path, _routing_properties())
 
         # The catalog's captured session, not the active caller session, owns path routing.
@@ -546,7 +582,7 @@ def test_delta_rest_api_client_and_routing_detection():
             assert shim.isRestApiEnabled(managed_catalog)
             assert shim.shouldRouteCreate(
                 managed_catalog, path, _routing_properties())
-            assert shim.shouldRouteOrValidateReplace(
+            assert shim.shouldRouteReplace(
                 managed_catalog, path, _routing_properties())
         finally:
             jvm_session.setActiveSession(spark._jsparkSession)
@@ -556,7 +592,7 @@ def test_delta_rest_api_client_and_routing_detection():
 
 @delta_lake
 @unity_catalog
-def test_delta_rest_direct_catalog_provider_tags_ctas_and_rtas(unity_catalog_server):
+def test_delta_rest_direct_catalog_provider_delegates_routed_ctas_and_rtas(unity_catalog_server):
     conf = {**_catalog_conf(unity_catalog_server), "spark.sql.sources.default": "delta"}
 
     def check(spark):
@@ -567,15 +603,21 @@ def test_delta_rest_direct_catalog_provider_tags_ctas_and_rtas(unity_catalog_ser
         shim = spark_jvm().org.apache.spark.sql.delta.catalog.DeltaCatalogRestApiShim
         assert shim.isRestApiEnabled(delta_catalog)
 
-        # No catalog-owned feature property: the initialized REST client alone must tag both.
+        # Requests Delta routes through its REST client are delegated to it and run on the GPU.
         for replace in (False, True):
             reason = _tag_direct_delta_catalog_write(spark, delta_catalog, replace=replace)
-            assert "Unity Catalog Delta REST API operations must run on CPU" in reason, reason
-            # Delta treats only the exact lowercase "provider" key as a provider override.
+            assert "will run on GPU" in reason, reason
+            # Delta treats only the exact lowercase "provider" key as a provider override, so
+            # a differently-cased key does not make the write non-Delta.
             reason = _tag_direct_delta_catalog_write(
                 spark, delta_catalog, replace=replace, provider=None,
                 table_properties={"Provider": "parquet"})
-            assert "Unity Catalog Delta REST API operations must run on CPU" in reason, reason
+            assert "will run on GPU" in reason, reason
+            # A location bypasses Delta's REST routing, so the CPU catalog keeps the request.
+            reason = _tag_direct_delta_catalog_write(
+                spark, delta_catalog, replace=replace,
+                table_properties={"location": "/tmp/rest-external"})
+            assert "must run on CPU" in reason, reason
 
     with_cpu_session(check, conf=conf)
 
@@ -650,7 +692,7 @@ def test_delta_rest_domain_metadata_intent_reaches_catalog(unity_catalog_server)
     _, table = _new_table_name("delta_rest_domain_metadata")
     with _proxied_unity_catalog(unity_catalog_server) as (proxy, conf):
         try:
-            _assert_rest_fallback(
+            _assert_rest_gpu(
                 lambda spark: spark.sql(f"""
                     CREATE TABLE {table}
                     USING DELTA
@@ -658,10 +700,10 @@ def test_delta_rest_domain_metadata_intent_reaches_catalog(unity_catalog_server)
                     AS SELECT * FROM VALUES
                         (1L, 'one'), (2L, 'two') AS source(id, value)
                     """).collect(), conf=conf,
-                expected_cpu_class="AtomicCreateTableAsSelectExec")
+                expected_gpu_class="GpuAtomicCreateTableAsSelectExec")
 
             commit_index = proxy.commit_request_count()
-            _assert_rest_fallback(
+            _assert_rest_gpu(
                 lambda spark: spark.sql(f"""
                     REPLACE TABLE {table}
                     USING DELTA
@@ -669,7 +711,7 @@ def test_delta_rest_domain_metadata_intent_reaches_catalog(unity_catalog_server)
                     AS SELECT * FROM VALUES
                         (3L, 'three'), (4L, 'four') AS source(id, value)
                     """).collect(), conf=conf,
-                expected_cpu_class="AtomicReplaceTableAsSelectExec")
+                expected_gpu_class="GpuAtomicReplaceTableAsSelectExec")
             _assert_clustering_intent_reaches_catalog(proxy, commit_index, table, conf)
             assert _table_rows(table, conf) == [(3, "three"), (4, "four")]
             assert proxy.errors == []
@@ -709,11 +751,11 @@ def test_delta_rest_non_delta_catalog_write_stays_on_cpu(unity_catalog_server):
                *delta_meta_allow)
 @delta_lake
 @unity_catalog
-def test_delta_rest_managed_ctas_and_rtas_fall_back(unity_catalog_server):
+def test_delta_rest_managed_ctas_and_rtas_run_on_gpu(unity_catalog_server):
     _, table = _new_table_name("delta_rest_create_replace")
     with _proxied_unity_catalog(unity_catalog_server) as (proxy, conf):
         try:
-            _assert_rest_fallback(
+            _assert_rest_gpu(
                 lambda spark: spark.sql(f"""
                     CREATE TABLE {table}
                     USING DELTA
@@ -723,7 +765,7 @@ def test_delta_rest_managed_ctas_and_rtas_fall_back(unity_catalog_server):
                     AS SELECT * FROM VALUES
                         (1L, 'one'), (2L, 'two') AS source(id, value)
                     """).collect(),
-                conf=conf, expected_cpu_class="AtomicCreateTableAsSelectExec")
+                conf=conf, expected_gpu_class="GpuAtomicCreateTableAsSelectExec")
             create_paths = proxy.create_request_paths()
             assert len(create_paths) == 2, create_paths
             assert create_paths[0].endswith("/staging-tables"), create_paths
@@ -742,7 +784,7 @@ def test_delta_rest_managed_ctas_and_rtas_fall_back(unity_catalog_server):
             assert "ucTableId" not in detail["properties"]
 
             commit_index = proxy.commit_request_count()
-            _assert_rest_fallback(
+            _assert_rest_gpu(
                 lambda spark: spark.sql(f"""
                     REPLACE TABLE {table}
                     USING DELTA
@@ -750,7 +792,7 @@ def test_delta_rest_managed_ctas_and_rtas_fall_back(unity_catalog_server):
                     AS SELECT * FROM VALUES
                         (3L, 'three'), (4L, 'four') AS source(id, value)
                     """).collect(),
-                conf=conf, expected_cpu_class="AtomicReplaceTableAsSelectExec")
+                conf=conf, expected_gpu_class="GpuAtomicReplaceTableAsSelectExec")
             requests = proxy.commit_requests_since(commit_index)
             assert len(requests) == 1, f"Expected one Delta commit request, found {requests}"
             property_updates = [
@@ -796,13 +838,13 @@ def test_delta_rest_replace_validation_propagates_and_preserves_table(
             """).collect()
 
     try:
-        _assert_rest_fallback(
+        _assert_rest_gpu(
             lambda spark: spark.sql(f"""
                 CREATE TABLE {table} USING DELTA
                 TBLPROPERTIES ('user.validation.property' = 'preserved')
                 AS SELECT 1L AS id, 'original' AS value
                 """).collect(), conf=conf,
-            expected_cpu_class="AtomicCreateTableAsSelectExec")
+            expected_gpu_class="GpuAtomicCreateTableAsSelectExec")
         before_state = with_cpu_session(
             lambda spark: _preserved_table_state(spark, table), conf=conf)
         before_catalog = _catalog_identity_state(
@@ -832,13 +874,13 @@ def test_delta_rest_server_commit_rejection_propagates_and_aborts(unity_catalog_
 
     with _proxied_unity_catalog(unity_catalog_server) as (proxy, conf):
         try:
-            _assert_rest_fallback(
+            _assert_rest_gpu(
                 lambda spark: spark.sql(f"""
                     CREATE TABLE {table} USING DELTA
                     TBLPROPERTIES ('user.rejection.property' = 'preserved')
                     AS SELECT 1L AS id, 'original' AS value
                     """).collect(), conf=conf,
-                expected_cpu_class="AtomicCreateTableAsSelectExec")
+                expected_gpu_class="GpuAtomicCreateTableAsSelectExec")
             before_state = with_cpu_session(
                 lambda spark: _preserved_table_state(spark, table), conf=conf)
             before_catalog = _catalog_identity_state(
@@ -848,13 +890,13 @@ def test_delta_rest_server_commit_rejection_propagates_and_aborts(unity_catalog_
                 before_catalog["properties"])
 
             proxy.reject_next_commit()
-            _assert_rest_failure(
+            _assert_rest_gpu_failure(
                 lambda spark: spark.sql(f"""
                     REPLACE TABLE {table} USING DELTA
                     TBLPROPERTIES ('user.rejection.property' = 'preserved')
                     AS SELECT 2L AS id, 'rejected' AS value
                     """).collect(), conf=conf,
-                expected_cpu_class="AtomicReplaceTableAsSelectExec",
+                expected_gpu_class="GpuAtomicReplaceTableAsSelectExec",
                 error_match=_SERVER_REJECTION_MESSAGE)
             assert proxy.rejected_body is not None
             assert before_catalog["id"] in proxy.rejected_body
@@ -863,13 +905,13 @@ def test_delta_rest_server_commit_rejection_propagates_and_aborts(unity_catalog_
             assert _catalog_identity_state(
                 unity_catalog_server["tables_api"], table) == before_catalog
 
-            _assert_rest_fallback(
+            _assert_rest_gpu(
                 lambda spark: spark.sql(f"""
                     REPLACE TABLE {table} USING DELTA
                     TBLPROPERTIES ('user.rejection.property' = 'preserved')
                     AS SELECT 3L AS id, 'retry' AS value
                     """).collect(), conf=conf,
-                expected_cpu_class="AtomicReplaceTableAsSelectExec")
+                expected_gpu_class="GpuAtomicReplaceTableAsSelectExec")
             retry_catalog = _catalog_identity_state(
                 unity_catalog_server["tables_api"], table)
             assert retry_catalog["id"] == before_catalog["id"]
@@ -888,10 +930,17 @@ def test_delta_rest_server_commit_rejection_propagates_and_aborts(unity_catalog_
                "OverwriteByExpressionExecV1", *delta_meta_allow)
 @delta_lake
 @unity_catalog
-def test_delta_rest_metadata_changing_writes_fall_back(unity_catalog_server):
+def test_delta_rest_metadata_changing_writes(unity_catalog_server):
     _, table = _new_table_name("delta_rest_metadata_writes")
-    with _proxied_unity_catalog(unity_catalog_server) as (proxy, conf):
+    with _proxied_unity_catalog(unity_catalog_server) as (proxy, catalog_conf):
+        # Persistent-deletion-vector mutations are a separate documented CPU fallback.
+        conf = {**catalog_conf,
+                "spark.databricks.delta.delete.deletionVectors.persistent": "false",
+                "spark.databricks.delta.update.deletionVectors.persistent": "false",
+                "spark.databricks.delta.merge.deletionVectors.persistent": "false"}
         try:
+            # Partitioned Unity Catalog creates stay on the CPU, so it creates the table that the
+            # accelerated operations below modify.
             _assert_rest_fallback(
                 lambda spark: spark.sql(f"""
                     CREATE TABLE {table}
@@ -902,17 +951,24 @@ def test_delta_rest_metadata_changing_writes_fall_back(unity_catalog_server):
                         AS source(id, value, p)
                     """).collect(), conf=conf,
                 expected_cpu_class="AtomicCreateTableAsSelectExec")
-            create_high_water_mark = _row_tracking_domain_state(
-                table, conf, require_latest_action=True)
 
             def dynamic_overwrite(spark):
                 return spark.createDataFrame(
                     [(10, "ten", 0)], "id LONG, value STRING, p INT") \
                     .writeTo(table).overwritePartitions()
 
+            # Without optimized write each task writes many small files, which the GPU writer
+            # does slower than the CPU, so the overwrite stays on the CPU.
+            _assert_rest_fallback(
+                dynamic_overwrite, conf=conf,
+                expected_cpu_class="DeltaDynamicPartitionOverwriteCommand")
+            create_high_water_mark = _row_tracking_domain_state(
+                table, conf, require_latest_action=True)
+            optimized_conf = {**conf, "spark.databricks.delta.optimizeWrite.enabled": "true"}
+
             commit_index = proxy.commit_request_count()
-            _assert_rest_fallback(dynamic_overwrite, conf=conf,
-                                  expected_cpu_class="ExecutedCommandExec")
+            _assert_rest_gpu(dynamic_overwrite, conf=optimized_conf,
+                             expected_gpu_class="GpuDeltaDynamicPartitionOverwriteCommand")
             overwrite_high_water_mark = _row_tracking_domain_state(
                 table, conf, require_latest_action=True)
             assert overwrite_high_water_mark > create_high_water_mark
@@ -920,19 +976,21 @@ def test_delta_rest_metadata_changing_writes_fall_back(unity_catalog_server):
                 proxy, commit_index, table, conf, overwrite_high_water_mark)
 
             commit_index = proxy.commit_request_count()
+            # Row tracking forces the rewrite scan onto the CPU, and copying every row to the GPU
+            # is slower than rewriting on the CPU, so UPDATE stays on the CPU.
             _assert_rest_fallback(
                 lambda spark: spark.sql(
                     f"UPDATE {table} SET value = 'TEN' WHERE id = 10").collect(),
-                conf=conf, expected_cpu_class="ExecutedCommandExec")
+                conf=conf, expected_cpu_class="UpdateCommand")
             update_high_water_mark = _row_tracking_domain_state(
                 table, conf, require_latest_action=True)
             assert update_high_water_mark > overwrite_high_water_mark
             _assert_row_tracking_commit_reaches_catalog(
                 proxy, commit_index, table, conf, update_high_water_mark)
 
-            _assert_rest_fallback(
+            _assert_rest_gpu(
                 lambda spark: spark.sql(f"DELETE FROM {table} WHERE id = 2").collect(), conf=conf,
-                expected_cpu_class="ExecutedCommandExec")
+                expected_gpu_class="GpuDeleteCommand")
             assert _row_tracking_domain_state(table, conf) == update_high_water_mark
 
             def merge(spark):
@@ -947,7 +1005,7 @@ def test_delta_rest_metadata_changing_writes_fall_back(unity_catalog_server):
                     """).collect()
 
             commit_index = proxy.commit_request_count()
-            _assert_rest_fallback(merge, conf=conf, expected_cpu_class="ExecutedCommandExec")
+            _assert_rest_gpu(merge, conf=conf, expected_gpu_class="GpuMergeIntoCommand")
             merge_high_water_mark = _row_tracking_domain_state(
                 table, conf, require_latest_action=True)
             assert merge_high_water_mark > update_high_water_mark
@@ -963,6 +1021,73 @@ def test_delta_rest_metadata_changing_writes_fall_back(unity_catalog_server):
             _drop_table(table, conf)
 
 
+@allow_non_gpu("AppendDataExecV1", "AtomicCreateTableAsSelectExec",
+               "AtomicReplaceTableAsSelectExec", "OverwriteByExpressionExecV1",
+               *delta_meta_allow)
+@delta_lake
+@unity_catalog
+def test_delta_rest_partitioned_writes_without_optimized_write_fall_back(
+        unity_catalog_server):
+    _, table = _new_table_name("delta_rest_partitioned_small_files")
+    conf = {**_catalog_conf(unity_catalog_server),
+            "spark.databricks.delta.optimizeWrite.enabled": "false"}
+    source = "SELECT * FROM VALUES (1L, 'one', 0), (2L, 'two', 1) AS source(id, value, p)"
+    try:
+        _assert_rest_fallback(
+            lambda spark: spark.sql(
+                f"CREATE TABLE {table} USING DELTA PARTITIONED BY (p) AS {source}").collect(),
+            conf=conf, expected_cpu_class="AtomicCreateTableAsSelectExec")
+        _assert_rest_fallback(
+            lambda spark: spark.sql(
+                f"REPLACE TABLE {table} USING DELTA PARTITIONED BY (p) AS {source}").collect(),
+            conf=conf, expected_cpu_class="AtomicReplaceTableAsSelectExec")
+        # Appends to the partitioned table have the same small-files cost.
+        _assert_rest_fallback(
+            lambda spark: spark.sql(
+                f"INSERT INTO {table} SELECT * FROM VALUES (3L, 'three', 1) "
+                "AS source(id, value, p)").collect(),
+            conf=conf, expected_cpu_class="AppendDataExecV1")
+        assert _table_rows(table, conf) == [(1, "one", 0), (2, "two", 1), (3, "three", 1)]
+    finally:
+        _drop_table(table, conf)
+
+
+@allow_non_gpu("AppendDataExecV1", "AtomicCreateTableAsSelectExec", *delta_meta_allow)
+@delta_lake
+@unity_catalog
+@pytest.mark.parametrize("enable_via", ["session", "table_property"])
+def test_delta_rest_partitioned_ctas_and_append_with_optimized_write_run_on_gpu(
+        unity_catalog_server, enable_via):
+    """Unity Catalog tables use column mapping, which optimized write must handle."""
+    _, table = _new_table_name("delta_rest_partitioned_optimized")
+    catalog_conf = _catalog_conf(unity_catalog_server)
+    if enable_via == "session":
+        conf = {**catalog_conf, "spark.databricks.delta.optimizeWrite.enabled": "true"}
+        properties = ""
+    else:
+        conf = catalog_conf
+        properties = "TBLPROPERTIES ('delta.autoOptimize.optimizeWrite' = 'true')"
+    try:
+        _assert_rest_gpu(
+            lambda spark: spark.sql(f"""
+                CREATE TABLE {table} USING DELTA PARTITIONED BY (p) {properties}
+                AS SELECT * FROM VALUES (1L, 'one', 0), (2L, 'two', 1) AS source(id, value, p)
+                """).collect(),
+            conf=conf, expected_gpu_class="GpuAtomicCreateTableAsSelectExec")
+        _assert_rest_gpu(
+            lambda spark: spark.createDataFrame(
+                [(3, "three", 0), (4, "four", 1)], "id LONG, value STRING, p INT")
+                .writeTo(table).append(),
+            conf=conf, expected_gpu_class="GpuAppendDataExecV1")
+        assert _table_rows(table, conf) == [
+            (1, "one", 0), (2, "two", 1), (3, "three", 0), (4, "four", 1)]
+        detail = with_cpu_session(
+            lambda spark: spark.sql(f"DESCRIBE DETAIL {table}").first().asDict(), conf=conf)
+        assert "columnMapping" in detail["tableFeatures"]
+    finally:
+        _drop_table(table, conf)
+
+
 @allow_non_gpu("AppendDataExecV1", "AtomicCreateTableAsSelectExec", *delta_meta_allow)
 @delta_lake
 @unity_catalog
@@ -976,12 +1101,12 @@ def test_delta_rest_failed_ctas_does_not_publish_partial_table(
     with _proxied_unity_catalog(unity_catalog_server) as (proxy, conf):
         try:
             credential_fs.failNextCreateEndingWith(fail_suffix)
-            _assert_rest_failure(
+            _assert_rest_gpu_failure(
                 lambda spark: spark.sql(f"""
                     CREATE TABLE {table} USING DELTA
                     AS SELECT 1L AS id, 'failed' AS value
                     """).collect(), conf=conf,
-                expected_cpu_class="AtomicCreateTableAsSelectExec",
+                expected_gpu_class="GpuAtomicCreateTableAsSelectExec",
                 error_match="Injected create failure")
             create_paths = proxy.create_request_paths()
             assert len(create_paths) == 1, create_paths
@@ -993,12 +1118,12 @@ def test_delta_rest_failed_ctas_does_not_publish_partial_table(
             _assert_failed_create_did_not_publish(
                 credential_fs, unity_catalog_server["storage_root"])
 
-            _assert_rest_fallback(
+            _assert_rest_gpu(
                 lambda spark: spark.sql(f"""
                     CREATE TABLE {table} USING DELTA
                     AS SELECT 2L AS id, 'retry' AS value
                     """).collect(), conf=conf,
-                expected_cpu_class="AtomicCreateTableAsSelectExec")
+                expected_gpu_class="GpuAtomicCreateTableAsSelectExec")
             assert _table_rows(table, conf) == [(2, "retry")]
             history = with_cpu_session(
                 lambda spark: spark.sql(f"DESCRIBE HISTORY {table}").collect(), conf=conf)
@@ -1023,13 +1148,13 @@ def test_delta_rest_failed_rtas_preserves_table(
     credential_fs = spark_jvm().com.nvidia.spark.rapids.tests.delta.CredentialTestFileSystem
 
     try:
-        _assert_rest_fallback(
+        _assert_rest_gpu(
             lambda spark: spark.sql(f"""
                 CREATE TABLE {table} USING DELTA
                 TBLPROPERTIES ('user.atomicity.property' = 'preserved')
                 AS SELECT 1L AS id, 'original' AS value
                 """).collect(), conf=conf,
-            expected_cpu_class="AtomicCreateTableAsSelectExec")
+            expected_gpu_class="GpuAtomicCreateTableAsSelectExec")
         before_state = with_cpu_session(
             lambda spark: _preserved_table_state(spark, table), conf=conf)
         before_detail = with_cpu_session(
@@ -1043,13 +1168,13 @@ def test_delta_rest_failed_rtas_preserves_table(
         if failure_stage == "delta-commit":
             # A one-shot staged-commit failure is otherwise retried by Delta.
             failure_conf["spark.databricks.delta.maxNonConflictCommitAttempts"] = "0"
-        _assert_rest_failure(
+        _assert_rest_gpu_failure(
             lambda spark: spark.sql(f"""
                 REPLACE TABLE {table} USING DELTA
                 TBLPROPERTIES ('user.atomicity.property' = 'preserved')
                 AS SELECT 2L AS id, 'failed' AS value
                 """).collect(), conf=failure_conf,
-            expected_cpu_class="AtomicReplaceTableAsSelectExec",
+            expected_gpu_class="GpuAtomicReplaceTableAsSelectExec",
             error_match="Injected create failure")
         failed_uri = credential_fs.getLastFailedCreatePath()
         assert failed_uri, "The injected filesystem failure did not record its target path"
@@ -1067,13 +1192,13 @@ def test_delta_rest_failed_rtas_preserves_table(
         assert _catalog_identity_state(
             unity_catalog_server["tables_api"], table) == before_catalog
 
-        _assert_rest_fallback(
+        _assert_rest_gpu(
             lambda spark: spark.sql(f"""
                 REPLACE TABLE {table} USING DELTA
                 TBLPROPERTIES ('user.atomicity.property' = 'preserved')
                 AS SELECT 3L AS id, 'replacement' AS value
                 """).collect(), conf=conf,
-            expected_cpu_class="AtomicReplaceTableAsSelectExec")
+            expected_gpu_class="GpuAtomicReplaceTableAsSelectExec")
         assert _table_rows(table, conf) == [(3, "replacement")]
         assert _latest_version(table, conf) == before_state["identity"]["version"] + 1
     finally:
@@ -1107,3 +1232,445 @@ def test_delta_rest_external_and_path_boundaries(
             required_gpu_classes=["GpuRapidsDeltaWriteExec"], require_non_empty=True)
     finally:
         _drop_table(external_table, conf)
+
+
+_EXISTING_TABLE_INITIAL_ROWS = (
+    "SELECT * FROM VALUES (1L, 'one', 0), (2L, 'two', 1), (3L, 'three', 1) "
+    "AS source(id, value, p)")
+
+
+def _extra_row(spark):
+    return spark.createDataFrame([(5, "five", 0)], "id LONG, value STRING, p INT")
+
+
+# name -> (write, expected GPU class). Every write targets an existing partitioned managed table.
+_EXISTING_TABLE_WRITES = {
+    "insert_into_sql": (
+        lambda spark, table: spark.sql(f"INSERT INTO {table} SELECT 6L, 'six', 1").collect(),
+        "GpuAppendDataExecV1"),
+    "insert_overwrite_no_partition_clause": (
+        lambda spark, table: spark.sql(
+            f"INSERT OVERWRITE {table} SELECT 7L, 'seven', 0").collect(),
+        "GpuOverwriteByExpressionExecV1"),
+    "insert_overwrite_static_partition": (
+        lambda spark, table: spark.sql(
+            f"INSERT OVERWRITE {table} PARTITION (p = 1) SELECT 8L, 'eight'").collect(),
+        "GpuOverwriteByExpressionExecV1"),
+    "writeTo_overwrite_condition": (
+        lambda spark, table: _extra_row(spark).writeTo(table).overwrite(F.col("p") == 0),
+        "GpuOverwriteByExpressionExecV1"),
+    "v1_append_saveAsTable": (
+        lambda spark, table: _extra_row(spark).write.format("delta").mode("append")
+        .saveAsTable(table),
+        "GpuAppendDataExecV1"),
+    "v1_overwrite_saveAsTable": (
+        lambda spark, table: _extra_row(spark).write.format("delta").mode("overwrite")
+        .saveAsTable(table),
+        "GpuOverwriteByExpressionExecV1"),
+    "v1_replaceWhere": (
+        lambda spark, table: _extra_row(spark).write.format("delta").mode("overwrite")
+        .option("replaceWhere", "p = 0").saveAsTable(table),
+        "GpuOverwriteByExpressionExecV1"),
+    "insertInto": (
+        lambda spark, table: _extra_row(spark).write.insertInto(table),
+        "GpuAppendDataExecV1"),
+    "insertInto_overwrite": (
+        lambda spark, table: _extra_row(spark).write.insertInto(table, overwrite=True),
+        "GpuOverwriteByExpressionExecV1"),
+}
+
+
+@allow_non_gpu("AppendDataExecV1", "AtomicCreateTableAsSelectExec",
+               "AtomicReplaceTableAsSelectExec", "OverwriteByExpressionExecV1",
+               *delta_meta_allow)
+@delta_lake
+@unity_catalog
+@pytest.mark.parametrize("write_name", list(_EXISTING_TABLE_WRITES), ids=idfn)
+def test_delta_rest_existing_table_writes_match_cpu_and_run_on_gpu(
+        unity_catalog_server, write_name):
+    """Appends and overwrites of an existing managed table run on the GPU and match the CPU."""
+    write, expected_gpu_class = _EXISTING_TABLE_WRITES[write_name]
+    _, cpu_table = _new_table_name("delta_rest_existing_cpu")
+    _, gpu_table = _new_table_name("delta_rest_existing_gpu")
+    with _proxied_unity_catalog(unity_catalog_server) as (proxy, catalog_conf):
+        conf = {**catalog_conf, "spark.databricks.delta.optimizeWrite.enabled": "true"}
+        try:
+            for table in (cpu_table, gpu_table):
+                with_cpu_session(
+                    lambda spark, t=table: spark.sql(
+                        f"CREATE TABLE {t} USING DELTA PARTITIONED BY (p) AS "
+                        f"{_EXISTING_TABLE_INITIAL_ROWS}").collect(), conf=conf)
+            with_cpu_session(lambda spark: write(spark, cpu_table), conf=conf)
+            commit_index = proxy.commit_request_count()
+            _assert_rest_gpu(lambda spark: write(spark, gpu_table), conf=conf,
+                             expected_gpu_class=expected_gpu_class)
+            # The GPU write commits through the catalog, as the CPU write does.
+            assert len(proxy.commit_requests_since(commit_index)) == 1
+            assert _table_rows(gpu_table, conf) == _table_rows(cpu_table, conf)
+            assert proxy.errors == []
+        finally:
+            _drop_table(cpu_table, conf)
+            _drop_table(gpu_table, conf)
+
+
+@allow_non_gpu("AppendDataExecV1", "AtomicCreateTableAsSelectExec", *delta_meta_allow)
+@delta_lake
+@unity_catalog
+def test_delta_rest_dynamic_overwrite_with_table_property_optimized_write(unity_catalog_server):
+    """The delta.autoOptimize.optimizeWrite table property alone keeps the overwrite on the GPU."""
+    _, cpu_table = _new_table_name("delta_rest_dyn_prop_cpu")
+    _, gpu_table = _new_table_name("delta_rest_dyn_prop_gpu")
+    with _proxied_unity_catalog(unity_catalog_server) as (proxy, catalog_conf):
+        # The session setting is left unset: an explicit session value would override the property.
+        conf = {**catalog_conf,
+                "spark.databricks.delta.delete.deletionVectors.persistent": "false",
+                "spark.databricks.delta.update.deletionVectors.persistent": "false",
+                "spark.databricks.delta.merge.deletionVectors.persistent": "false"}
+        try:
+            for table in (cpu_table, gpu_table):
+                with_cpu_session(
+                    lambda spark, t=table: spark.sql(
+                        f"CREATE TABLE {t} USING DELTA PARTITIONED BY (p) "
+                        "TBLPROPERTIES ('delta.autoOptimize.optimizeWrite' = 'true') AS "
+                        f"{_EXISTING_TABLE_INITIAL_ROWS}").collect(), conf=conf)
+
+            def dynamic_overwrite(spark, table):
+                return spark.createDataFrame(
+                    [(10, "ten", 0)], "id LONG, value STRING, p INT") \
+                    .writeTo(table).overwritePartitions()
+
+            with_cpu_session(lambda spark: dynamic_overwrite(spark, cpu_table), conf=conf)
+            _assert_rest_gpu(lambda spark: dynamic_overwrite(spark, gpu_table), conf=conf,
+                             expected_gpu_class="GpuDeltaDynamicPartitionOverwriteCommand")
+            assert _table_rows(gpu_table, conf) == _table_rows(cpu_table, conf)
+            assert proxy.errors == []
+        finally:
+            _drop_table(cpu_table, conf)
+            _drop_table(gpu_table, conf)
+
+
+@allow_non_gpu("AppendDataExecV1", "AtomicCreateTableAsSelectExec", *delta_meta_allow)
+@delta_lake
+@unity_catalog
+def test_delta_rest_partitioned_rtas_with_optimized_write_runs_on_gpu(unity_catalog_server):
+    """A partitioned RTAS keeps the table identity, column mapping and catalog intent."""
+    _, table = _new_table_name("delta_rest_partitioned_rtas")
+    with _proxied_unity_catalog(unity_catalog_server) as (proxy, catalog_conf):
+        conf = {**catalog_conf, "spark.databricks.delta.optimizeWrite.enabled": "true"}
+        try:
+            _assert_rest_gpu(
+                lambda spark: spark.sql(f"""
+                    CREATE TABLE {table} USING DELTA PARTITIONED BY (p)
+                    TBLPROPERTIES ('user.intent.property' = 'before')
+                    AS {_EXISTING_TABLE_INITIAL_ROWS}""").collect(),
+                conf=conf, expected_gpu_class="GpuAtomicCreateTableAsSelectExec")
+            original = _catalog_identity_state(unity_catalog_server["tables_api"], table)
+            commit_index = proxy.commit_request_count()
+            _assert_rest_gpu(
+                lambda spark: spark.sql(f"""
+                    REPLACE TABLE {table} USING DELTA PARTITIONED BY (p)
+                    TBLPROPERTIES ('user.intent.property' = 'after')
+                    AS SELECT * FROM VALUES (4L, 'four', 0), (5L, 'five', 1), (6L, 'six', 1)
+                        AS source(id, value, p)""").collect(),
+                conf=conf, expected_gpu_class="GpuAtomicReplaceTableAsSelectExec")
+            requests = proxy.commit_requests_since(commit_index)
+            assert len(requests) == 1, requests
+            replaced = _catalog_identity_state(unity_catalog_server["tables_api"], table)
+            assert replaced["id"] == original["id"]
+            assert replaced["location"] == original["location"]
+            detail = with_cpu_session(
+                lambda spark: spark.sql(f"DESCRIBE DETAIL {table}").first().asDict(), conf=conf)
+            assert list(detail["partitionColumns"]) == ["p"]
+            assert "columnMapping" in detail["tableFeatures"]
+            assert detail["properties"]["user.intent.property"] == "after"
+            assert _table_rows(table, conf) == [(4, "four", 0), (5, "five", 1), (6, "six", 1)]
+            assert proxy.errors == []
+        finally:
+            _drop_table(table, conf)
+
+
+@allow_non_gpu("AppendDataExecV1", "AtomicCreateTableAsSelectExec", "CacheTableExec",
+               "InMemoryTableScanExec", *delta_meta_allow)
+@delta_lake
+@unity_catalog
+def test_delta_rest_rtas_invalidates_cached_table(unity_catalog_server):
+    """A GPU Unity Catalog RTAS drops the cache of the replaced table and reads the new data."""
+    _, table = _new_table_name("delta_rest_cached_rtas")
+    conf = _catalog_conf(unity_catalog_server)
+
+    def prepare(spark):
+        spark.sql(f"CREATE TABLE {table} USING DELTA AS "
+                  "SELECT * FROM VALUES (1L, 'original') AS source(id, value)").collect()
+        spark.sql(f"CACHE TABLE {table}").collect()
+        assert spark.catalog.isCached(table)
+        assert [tuple(r) for r in spark.table(table).collect()] == [(1, "original")]
+
+    def replace(spark):
+        assert spark.catalog.isCached(table)
+        spark.sql(f"REPLACE TABLE {table} USING DELTA AS "
+                  "SELECT * FROM VALUES (2L, 'replaced'), (3L, 'replaced') "
+                  "AS source(id, value)").collect()
+        assert not spark.catalog.isCached(table)
+        assert [tuple(r) for r in spark.table(table).orderBy("id").collect()] == [
+            (2, "replaced"), (3, "replaced")]
+
+    try:
+        # One GPU session so the cache created by prepare is visible to the captured RTAS.
+        def run(spark):
+            prepare(spark)
+            replace(spark)
+
+        _assert_rest_gpu(run, conf=conf, expected_gpu_class="GpuAtomicReplaceTableAsSelectExec")
+    finally:
+        _drop_table(table, conf)
+
+
+@allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@unity_catalog
+def test_delta_rest_delete_and_persistent_deletion_vectors(unity_catalog_server):
+    """Managed tables enable deletion vectors. DELETE rewrites files on the GPU when persistent
+    deletion vectors are off, and stays on the CPU when it is configured to write them."""
+    _, table = _new_table_name("delta_rest_dv_delete")
+    base_conf = {k: v for k, v in _catalog_conf(unity_catalog_server).items()
+                 if "deletionVectors" not in k}
+    rewrite_conf = {
+        **base_conf, "spark.databricks.delta.delete.deletionVectors.persistent": "false"}
+    persistent_conf = {
+        **base_conf, "spark.databricks.delta.delete.deletionVectors.persistent": "true"}
+
+    def deletion_vectors_added(spark):
+        row = spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first()
+        return int(row["operationMetrics"].get("numDeletionVectorsAdded", "0"))
+
+    try:
+        with_cpu_session(
+            lambda spark: spark.sql(
+                f"CREATE TABLE {table} USING DELTA AS SELECT /*+ COALESCE(1) */ * FROM VALUES "
+                "(1L, 'one'), (2L, 'two'), (3L, 'three'), (4L, 'four') AS source(id, value)"
+            ).collect(), conf=base_conf)
+        detail = with_cpu_session(
+            lambda spark: spark.sql(f"DESCRIBE DETAIL {table}").first().asDict(), conf=base_conf)
+        assert detail["properties"]["delta.enableDeletionVectors"] == "true"
+
+        _assert_rest_gpu(
+            lambda spark: spark.sql(f"DELETE FROM {table} WHERE id = 1").collect(),
+            conf=rewrite_conf, expected_gpu_class="GpuDeleteCommand")
+        assert _table_rows(table, base_conf) == [(2, "two"), (3, "three"), (4, "four")]
+        assert with_cpu_session(deletion_vectors_added, conf=base_conf) == 0
+
+        _assert_rest_fallback(
+            lambda spark: spark.sql(f"DELETE FROM {table} WHERE id = 2").collect(),
+            conf=persistent_conf, expected_cpu_class="DeleteCommand")
+        assert _table_rows(table, base_conf) == [(3, "three"), (4, "four")]
+        assert with_cpu_session(deletion_vectors_added, conf=base_conf) > 0
+
+        def merge(spark):
+            source = f"delta_rest_dv_merge_source_{uuid.uuid4().hex}"
+            spark.createDataFrame([(3, "THREE")], "id LONG, value STRING") \
+                .createOrReplaceTempView(source)
+            return spark.sql(f"""
+                MERGE INTO {table} target USING {source} source ON target.id = source.id
+                WHEN MATCHED THEN UPDATE SET value = source.value""").collect()
+
+        _assert_rest_fallback(
+            merge, conf={**base_conf, "spark.databricks.delta.merge.deletionVectors.persistent":
+                         "true"},
+            expected_cpu_class="MergeIntoCommand")
+        _assert_rest_gpu(
+            merge, conf={**base_conf, "spark.databricks.delta.merge.deletionVectors.persistent":
+                         "false"},
+            expected_gpu_class="GpuMergeIntoCommand")
+        assert _table_rows(table, base_conf) == [(3, "THREE"), (4, "four")]
+    finally:
+        _drop_table(table, base_conf)
+
+
+@allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@unity_catalog
+def test_delta_rest_dml_with_default_persistent_deletion_vector_confs_falls_back(
+        unity_catalog_server):
+    """With the persistent deletion-vector confs unset, DELETE, UPDATE and MERGE stay on the CPU
+    for a managed table, which has deletion vectors enabled."""
+    _, table = _new_table_name("delta_rest_dv_default")
+    base_conf = {k: v for k, v in _catalog_conf(unity_catalog_server).items()
+                 if "deletionVectors" not in k}
+
+    def merge(spark):
+        source = f"delta_rest_dv_default_source_{uuid.uuid4().hex}"
+        spark.createDataFrame([(3, "THREE")], "id LONG, value STRING") \
+            .createOrReplaceTempView(source)
+        return spark.sql(f"""
+            MERGE INTO {table} target USING {source} source ON target.id = source.id
+            WHEN MATCHED THEN UPDATE SET value = source.value""").collect()
+
+    try:
+        with_cpu_session(
+            lambda spark: spark.sql(
+                f"CREATE TABLE {table} USING DELTA AS SELECT /*+ COALESCE(1) */ * FROM VALUES "
+                "(1L, 'one'), (2L, 'two'), (3L, 'three'), (4L, 'four') AS source(id, value)"
+            ).collect(), conf=base_conf)
+        _assert_rest_fallback(
+            lambda spark: spark.sql(f"DELETE FROM {table} WHERE id = 1").collect(),
+            conf=base_conf, expected_cpu_class="DeleteCommand")
+        _assert_rest_fallback(
+            lambda spark: spark.sql(
+                f"UPDATE {table} SET value = 'TWO' WHERE id = 2").collect(),
+            conf=base_conf, expected_cpu_class="UpdateCommand")
+        _assert_rest_fallback(merge, conf=base_conf, expected_cpu_class="MergeIntoCommand")
+        assert _table_rows(table, base_conf) == [(2, "TWO"), (3, "THREE"), (4, "four")]
+    finally:
+        _drop_table(table, base_conf)
+
+
+@allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@unity_catalog
+def test_delta_rest_dynamic_partition_overwrite_with_persistent_deletion_vectors(
+        unity_catalog_server):
+    """Dynamic partition overwrite stays on the CPU when persistent deletion vectors are set."""
+    _, table = _new_table_name("delta_rest_dv_dpo")
+    base_conf = {k: v for k, v in _catalog_conf(unity_catalog_server).items()
+                 if "deletionVectors" not in k}
+    base_conf["spark.databricks.delta.optimizeWrite.enabled"] = "true"
+
+    def overwrite(spark):
+        return spark.createDataFrame([(10, "ten", 0)], "id LONG, value STRING, p INT") \
+            .writeTo(table).overwritePartitions()
+
+    try:
+        with_cpu_session(
+            lambda spark: spark.sql(
+                f"CREATE TABLE {table} USING DELTA PARTITIONED BY (p) AS "
+                f"{_EXISTING_TABLE_INITIAL_ROWS}").collect(), conf=base_conf)
+        _assert_rest_fallback(
+            overwrite,
+            conf={**base_conf, "spark.databricks.delta.dynamicPartitionOverwrite.enabled": "true",
+                  "spark.databricks.delta.delete.deletionVectors.persistent": "true"},
+            expected_cpu_class="DeltaDynamicPartitionOverwriteCommand")
+    finally:
+        _drop_table(table, base_conf)
+
+
+@allow_non_gpu("AppendDataExecV1", "OverwriteByExpressionExecV1", "AtomicCreateTableAsSelectExec",
+               "ExecutedCommandExec",                *delta_meta_allow)
+@delta_lake
+@unity_catalog
+def test_delta_rest_insert_overwrite_dynamic_mode_through_sql(unity_catalog_server):
+    """INSERT OVERWRITE with partitionOverwriteMode=dynamic matches the CPU and runs on the GPU."""
+    _, cpu_table = _new_table_name("delta_rest_sql_dyn_cpu")
+    _, gpu_table = _new_table_name("delta_rest_sql_dyn_gpu")
+    conf = {**_catalog_conf(unity_catalog_server),
+            "spark.databricks.delta.optimizeWrite.enabled": "true",
+            "spark.databricks.delta.delete.deletionVectors.persistent": "false",
+            "spark.databricks.delta.update.deletionVectors.persistent": "false",
+            "spark.databricks.delta.merge.deletionVectors.persistent": "false",
+            "spark.sql.sources.partitionOverwriteMode": "dynamic"}
+    write = lambda spark, table: spark.sql(
+        f"INSERT OVERWRITE {table} SELECT 7L, 'seven', 0").collect()
+    try:
+        for table in (cpu_table, gpu_table):
+            with_cpu_session(
+                lambda spark, t=table: spark.sql(
+                    f"CREATE TABLE {t} USING DELTA PARTITIONED BY (p) AS "
+                    f"{_EXISTING_TABLE_INITIAL_ROWS}").collect(), conf=conf)
+        with_cpu_session(lambda spark: write(spark, cpu_table), conf=conf)
+        _assert_rest_gpu(lambda spark: write(spark, gpu_table), conf=conf,
+                         expected_gpu_class=_DYNAMIC_MODE_GPU_CLASS)
+        rows = _table_rows(gpu_table, conf)
+        assert rows == _table_rows(cpu_table, conf)
+        # Only partition 0 was replaced.
+        assert rows == [(2, "two", 1), (3, "three", 1), (7, "seven", 0)]
+    finally:
+        _drop_table(cpu_table, conf)
+        _drop_table(gpu_table, conf)
+
+
+_DYNAMIC_MODE_GPU_CLASS = "GpuDeltaDynamicPartitionOverwriteCommand"
+
+# Overwrite forms of an existing partitioned table: name -> (write, CPU fallback class).
+_OVERWRITE_FORMS = {
+    "insert_overwrite": (
+        _EXISTING_TABLE_WRITES["insert_overwrite_no_partition_clause"][0],
+        "OverwriteByExpressionExecV1"),
+    "insert_overwrite_static_partition": (
+        _EXISTING_TABLE_WRITES["insert_overwrite_static_partition"][0],
+        "OverwriteByExpressionExecV1"),
+    "writeTo_overwrite_condition": (
+        _EXISTING_TABLE_WRITES["writeTo_overwrite_condition"][0],
+        "OverwriteByExpressionExecV1"),
+    "insertInto_overwrite": (
+        _EXISTING_TABLE_WRITES["insertInto_overwrite"][0], "OverwriteByExpressionExecV1"),
+}
+
+
+@allow_non_gpu("AppendDataExecV1", "OverwriteByExpressionExecV1", "AtomicCreateTableAsSelectExec",
+               *delta_meta_allow)
+@delta_lake
+@unity_catalog
+@pytest.mark.parametrize("form", list(_OVERWRITE_FORMS), ids=idfn)
+def test_delta_rest_partitioned_overwrite_without_optimized_write_falls_back(
+        unity_catalog_server, form):
+    write, cpu_class = _OVERWRITE_FORMS[form]
+    _, table = _new_table_name("delta_rest_overwrite_small_files")
+    conf = {**_catalog_conf(unity_catalog_server),
+            "spark.databricks.delta.optimizeWrite.enabled": "false"}
+    try:
+        with_cpu_session(
+            lambda spark: spark.sql(
+                f"CREATE TABLE {table} USING DELTA PARTITIONED BY (p) AS "
+                f"{_EXISTING_TABLE_INITIAL_ROWS}").collect(), conf=conf)
+        _assert_rest_fallback(lambda spark: write(spark, table), conf=conf,
+                              expected_cpu_class=cpu_class)
+    finally:
+        _drop_table(table, conf)
+
+
+_UNPARTITIONED_WRITES = {
+    "insert_into_sql": (
+        lambda spark, table: spark.sql(f"INSERT INTO {table} SELECT 6L, 'six'").collect(),
+        "GpuAppendDataExecV1"),
+    "insert_overwrite": (
+        lambda spark, table: spark.sql(f"INSERT OVERWRITE {table} SELECT 7L, 'seven'").collect(),
+        "GpuOverwriteByExpressionExecV1"),
+    "v1_append_saveAsTable": (
+        lambda spark, table: spark.createDataFrame([(5, "five")], "id LONG, value STRING")
+        .write.format("delta").mode("append").saveAsTable(table),
+        "GpuAppendDataExecV1"),
+    "v1_overwrite_saveAsTable": (
+        lambda spark, table: spark.createDataFrame([(5, "five")], "id LONG, value STRING")
+        .write.format("delta").mode("overwrite").saveAsTable(table),
+        "GpuOverwriteByExpressionExecV1"),
+}
+
+
+@allow_non_gpu("AppendDataExecV1", "OverwriteByExpressionExecV1", "AtomicCreateTableAsSelectExec",
+               *delta_meta_allow)
+@delta_lake
+@unity_catalog
+@pytest.mark.parametrize("write_name", list(_UNPARTITIONED_WRITES), ids=idfn)
+def test_delta_rest_unpartitioned_existing_table_writes_run_on_gpu(
+        unity_catalog_server, write_name):
+    """Appends and overwrites of an unpartitioned table run on the GPU without optimized write."""
+    write, expected_gpu_class = _UNPARTITIONED_WRITES[write_name]
+    _, cpu_table = _new_table_name("delta_rest_unpart_cpu")
+    _, gpu_table = _new_table_name("delta_rest_unpart_gpu")
+    with _proxied_unity_catalog(unity_catalog_server) as (proxy, catalog_conf):
+        conf = {**catalog_conf, "spark.databricks.delta.optimizeWrite.enabled": "false"}
+        initial = ("SELECT * FROM VALUES (1L, 'one'), (2L, 'two') AS source(id, value)")
+        try:
+            for table in (cpu_table, gpu_table):
+                with_cpu_session(
+                    lambda spark, t=table: spark.sql(
+                        f"CREATE TABLE {t} USING DELTA AS {initial}").collect(), conf=conf)
+            with_cpu_session(lambda spark: write(spark, cpu_table), conf=conf)
+            commit_index = proxy.commit_request_count()
+            _assert_rest_gpu(lambda spark: write(spark, gpu_table), conf=conf,
+                             expected_gpu_class=expected_gpu_class)
+            assert len(proxy.commit_requests_since(commit_index)) == 1
+            assert _table_rows(gpu_table, conf) == _table_rows(cpu_table, conf)
+            assert proxy.errors == []
+        finally:
+            _drop_table(cpu_table, conf)
+            _drop_table(gpu_table, conf)
