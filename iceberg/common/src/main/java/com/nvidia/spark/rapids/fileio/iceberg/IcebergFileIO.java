@@ -21,10 +21,10 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
 import org.apache.iceberg.aws.s3.IcebergS3InputFile;
 import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.io.InputFile;
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.OptionalLong;
 
 /**
  * Implementation of {@link RapidsFileIO} using the Iceberg {@link FileIO}.
@@ -50,27 +50,22 @@ public class IcebergFileIO implements RapidsFileIO {
 
   @Override
   public IcebergInputFile newInputFile(String path) throws IOException {
-    return newInputFile(delegate.newInputFile(path));
+    return IcebergS3InputFile.maybeCreate(delegate.newInputFile(path), delegate);
   }
 
   /**
-   * Wraps an existing Iceberg input file, preserving any decryption performed by Iceberg.
+   * Creates an input file with an exact, positive length.
+   * Use {@link #newInputFile(String)} when the length is unknown.
    *
-   * @param inputFile the Iceberg input file to wrap
+   * @throws IllegalArgumentException if length is zero or negative, before accessing the delegate
    */
-  public IcebergInputFile newInputFile(InputFile inputFile) {
-    Objects.requireNonNull(inputFile, "inputFile can't be null");
-    return IcebergS3InputFile.maybeCreate(inputFile, delegate);
-  }
-
-  /**
-   * Always returns a plain {@link IcebergInputFile}, bypassing the S3 PerfIO
-   * fast-path. Use this from internal call sites that need the iceberg
-   * {@link InputFile} accessor on the read side (e.g. writers re-reading the
-   * footer of a just-written file) and do not benefit from PerfIO.
-   */
-  public IcebergInputFile newIcebergInputFile(String path) throws IOException {
-    return new IcebergInputFile(delegate.newInputFile(path));
+  @Override
+  public IcebergInputFile newInputFile(String path, long length) throws IOException {
+    if (length <= 0) {
+      throw new IllegalArgumentException("length must be positive");
+    }
+    return IcebergS3InputFile.maybeCreate(
+        delegate.newInputFile(path, length), delegate, OptionalLong.of(length));
   }
 
   @Override

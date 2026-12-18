@@ -28,7 +28,7 @@ import com.nvidia.spark.rapids.GpuOverrides.pluginSupportedOrderableSig
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
-import com.nvidia.spark.rapids.shims.AggregationTagging
+import com.nvidia.spark.rapids.shims.{AggregationTagging, GpuPartitioningPreservingUnaryExecNodeShim}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
@@ -46,7 +46,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, GpuAggregateExpression}
 import org.apache.spark.sql.rapids.execution.{GpuBatchSubPartitioner, GpuShuffleMeta, TrampolineUtil}
 import org.apache.spark.sql.types._
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 
 object AggregateUtils extends Logging {
 
@@ -322,26 +322,6 @@ case class GpuHashAggregateMetrics(
     numPreSplits: GpuMetric,
     singlePassTasks: GpuMetric,
     heuristicTime: GpuMetric) {
-}
-
-/** Utility class to convey information on the aggregation modes being used */
-case class AggregateModeInfo(
-    uniqueModes: Seq[AggregateMode],
-    hasPartialMode: Boolean,
-    hasPartialMergeMode: Boolean,
-    hasFinalMode: Boolean,
-    hasCompleteMode: Boolean)
-
-object AggregateModeInfo {
-  def apply(uniqueModes: Seq[AggregateMode]): AggregateModeInfo = {
-    AggregateModeInfo(
-      uniqueModes = uniqueModes,
-      hasPartialMode = uniqueModes.contains(Partial),
-      hasPartialMergeMode = uniqueModes.contains(PartialMerge),
-      hasFinalMode = uniqueModes.contains(Final),
-      hasCompleteMode = uniqueModes.contains(Complete)
-    )
-  }
 }
 
 /**
@@ -713,12 +693,28 @@ object GpuAggregateIterator extends Logging {
             val dataTypes = (0 until numCols).map {
               c => batchesToConcat.head.column(c).dataType
             }.toArray
-            withResource(batchesToConcat.safeMap(GpuColumnVector.from)) { tbl =>
-              withResource(cudf.Table.concatenate(tbl: _*)) { concatenated =>
-                val cb = GpuColumnVector.from(concatenated, dataTypes)
-                SpillableColumnarBatch(cb,
-                  SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+            // A batch can legitimately have zero columns but a non-zero row count: an
+            // aggregate with no grouping keys whose aggregate functions were all pruned
+            // away (e.g. `df.agg(sum(x)).count()`, where only the row count is consumed)
+            // produces row-count-only batches. cuDF cannot build a Table from zero
+            // columns, so `GpuColumnVector.from` would throw here. Carry the row count
+            // forward instead. See NVIDIA/spark-rapids#8618 for the aggregate heuristics
+            // that surface this shape.
+            if (dataTypes.nonEmpty) {
+              withResource(batchesToConcat.safeMap(GpuColumnVector.from)) { tbl =>
+                withResource(cudf.Table.concatenate(tbl: _*)) { concatenated =>
+                  val cb = GpuColumnVector.from(concatenated, dataTypes)
+                  SpillableColumnarBatch(cb,
+                    SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+                }
               }
+            } else {
+              // Row-count-only batches: nothing to concatenate on the GPU, so just sum
+              // the row counts and hand back an equivalent zero-column batch.
+              val totalRowCount = batchesToConcat.map(_.numRows()).sum
+              SpillableColumnarBatch(
+                new ColumnarBatch(Array[ColumnVector](), totalRowCount),
+                SpillPriorities.ACTIVE_BATCHING_PRIORITY)
             }
           }
         }
@@ -859,7 +855,6 @@ object GpuAggFinalPassIterator {
   }
 }
 
-
 /**
  * Iterator that takes another columnar batch iterator as input and emits new columnar batches that
  * are aggregated based on the specified grouping and aggregation expressions. This iterator tries
@@ -964,7 +959,7 @@ class GpuMergeAggregateIterator(
       }
 
       // Handle the case of skipping second and third pass of aggregation
-      // This only work when spark.rapids.sql.agg.skipAggPassReductionRatio < 1
+      // This only work when spark.cudf.sql.agg.skipAggPassReductionRatio < 1
       if (!firstBatchChecked && firstPassIter.hasNext
         && allowNonFullyAggregatedOutput) {
         firstBatchChecked = true
@@ -1095,13 +1090,11 @@ class GpuMergeAggregateIterator(
     }
   }
 
-
   /** Build an iterator merging aggregated batches in each bucket. */
   private def buildBucketIterator(): Iterator[SpillableColumnarBatch] = {
     bucketIter = Some(RepartitionAggregateIterator(opTime = metrics.opTime))
     bucketIter.get
   }
-
 
   /**
    * Generates the result of a reduction-only aggregation on empty input by emitting the
@@ -1128,6 +1121,55 @@ class GpuMergeAggregateIterator(
 object GpuBaseAggregateMeta {
   private val aggPairReplaceChecked = TreeNodeTag[Boolean](
     "rapids.gpu.aggPairReplaceChecked")
+
+  /**
+   * Whether an aggregate may emit the same grouping key in more than one output row.
+   *
+   * Two GPU shortcuts produce such non-fully-aggregated output:
+   *  - skip-pass aggregation (`spark.rapids.sql.agg.skipAggPassReductionRatio`) returns the
+   *    first-pass result of each batch without merging batches together;
+   *  - single-pass partial sort aggregation sorts the input and aggregates each sorted batch
+   *    independently, so a key that spans a batch boundary is emitted once per batch.
+   *
+   * Duplicate keys are only harmless when a later aggregate merges this output again on the
+   * same grouping keys. A `Partial` aggregate function produces an aggregation buffer, not a
+   * result, so Spark always plans a later `PartialMerge` or `Final` stage that merges its
+   * buffers by the same keys. That later merge also combines the duplicate rows. We therefore
+   * require all of the following:
+   *
+   *  - At least one function is `Partial`. A stage made only of `PartialMerge` functions has no
+   *    such guarantee. In Spark's single-distinct plan
+   *    (`AggUtils.planAggregateWithOneDistinct`), the pure `PartialMerge` stage groups by
+   *    `(keys, distinct columns)` and is the one that deduplicates the distinct values. The next
+   *    stage groups by `keys` only and counts every row it receives, so a duplicate becomes an
+   *    extra distinct value (#16925). The streaming state-store merges are also pure
+   *    `PartialMerge` and need one row per key.
+   *  - Every function is `Partial` or `PartialMerge`. A `Final` or `Complete` function must
+   *    produce finished results. The mixed `{PartialMerge, Partial}` stage of the
+   *    single-distinct plan stays eligible: the `Final` stage after it merges both kinds of
+   *    buffers by the same keys.
+   *  - There are aggregate functions at all. With none, the modes cannot tell a pre-shuffle
+   *    dedup from the terminal dedup of `distinct()` or a GROUP BY without aggregates, which has
+   *    no later stage to merge its output (#15953).
+   *  - The aggregate does not require its child to be clustered by its keys. Spark plans every
+   *    map-side partial stage with `requiredChildDistributionExpressions = None`. A stage that
+   *    requires a distribution runs after a shuffle and is expected to produce one row per key.
+   *    This covers plans the modes alone do not reveal, for example Databricks fusing the first
+   *    two single-distinct stages into one post-shuffle `Partial` stage that deduplicates the
+   *    distinct values (#3178). Spark's adaptive partial aggregation (SPARK-58860) uses the same
+   *    mode and distribution checks.
+   *
+   * @param aggModes the distinct modes of the aggregate's functions
+   * @param requiredChildDistributionExpressions the CPU aggregate's required child distribution
+   * @return true if the aggregate may emit a grouping key in more than one row
+   */
+  def allowNonFullyAggregatedOutput(
+      aggModes: Set[AggregateMode],
+      requiredChildDistributionExpressions: Option[Seq[Expression]]): Boolean = {
+    requiredChildDistributionExpressions.isEmpty &&
+      aggModes.contains(Partial) &&
+      aggModes.subsetOf(Set[AggregateMode](Partial, PartialMerge))
+  }
 
   def getAggregateOfAllStages(
       currentMeta: SparkPlanMeta[_], logical: LogicalPlan): List[GpuBaseAggregateMeta[_]] = {
@@ -1208,7 +1250,7 @@ abstract class GpuBaseAggregateMeta[INPUT <: SparkPlan](
   /**
    * Tagging checks tied to configs that control the aggregation modes that are replaced.
    *
-   * The rule of replacement is determined by `spark.rapids.sql.hashAgg.replaceMode`, which
+   * The rule of replacement is determined by `spark.cudf.sql.hashAgg.replaceMode`, which
    * is a string configuration consisting of AggregateMode names in lower cases connected by
    * &(AND) and |(OR). The default value of this config is `all`, which indicates replacing all
    * aggregates if possible.
@@ -1308,15 +1350,14 @@ abstract class GpuBaseAggregateMeta[INPUT <: SparkPlan](
 
   override def convertToGpu(): GpuExec = {
     lazy val aggModes = agg.aggregateExpressions.map(_.mode).toSet
-    lazy val canUsePartialSortAgg = aggModes.forall { mode =>
-      mode == Partial || mode == PartialMerge
-    } && agg.groupingExpressions.nonEmpty // Don't do this for a reduce...
-
-    // for a aggregateExpressions.isEmpty case, we cannot distinguish between final and non-final,
-    // so don't allow it.
-    lazy val allowNonFullyAggregatedOutput = aggModes.forall { mode =>
-      mode == Partial || mode == PartialMerge
-    } && agg.aggregateExpressions.nonEmpty
+    // Both skip-pass and single-pass partial sort aggregation can emit a grouping key more than
+    // once, so both use the same eligibility check. See
+    // GpuBaseAggregateMeta.allowNonFullyAggregatedOutput for which stages may do that.
+    lazy val allowNonFullyAggregatedOutput = GpuBaseAggregateMeta.allowNonFullyAggregatedOutput(
+      aggModes, aggRequiredChildDistributionExpressions)
+    // Single-pass partial sort needs grouping keys to sort on. A reduction has one output row.
+    lazy val canUsePartialSortAgg =
+      allowNonFullyAggregatedOutput && agg.groupingExpressions.nonEmpty
 
     lazy val groupingCanBeSorted = agg.groupingExpressions.forall { expr =>
       orderable.isSupportedByPlugin(expr.dataType)
@@ -1402,7 +1443,7 @@ abstract class GpuBaseAggregateMeta[INPUT <: SparkPlan](
       allowSinglePassAgg,
       allowNonFullyAggregatedOutput,
       conf.skipAggPassReductionRatio
-    )
+    )(Some(agg.resultExpressions))
   }
 }
 
@@ -1424,8 +1465,10 @@ abstract class GpuTypedImperativeSupportedAggregateExecMeta[INPUT <: BaseAggrega
         (expr.mode == Partial || expr.mode == PartialMerge)
     }
 
-  // overriding data types of Aggregation Buffers if necessary
-  if (mayNeedAggBufferConversion) overrideAggBufTypes()
+  // Overriding data types happens before metadata tagging initializes replacement reasons, so
+  // retain any mapping failure and report it from tagPlanForGpu.
+  private val aggBufTypeOverrideFailure: Option[String] =
+    if (mayNeedAggBufferConversion) overrideAggBufTypes() else None
 
   override protected lazy val outputTypeMetas: Option[Seq[DataTypeMeta]] =
     if (mayNeedAggBufferConversion) {
@@ -1442,6 +1485,7 @@ abstract class GpuTypedImperativeSupportedAggregateExecMeta[INPUT <: BaseAggrega
 
   override def tagPlanForGpu(): Unit = {
     super.tagPlanForGpu()
+    aggBufTypeOverrideFailure.foreach(willNotWorkOnGpu)
 
     // If a typedImperativeAggregate function run across CPU and GPU (ex: Partial mode on CPU,
     // Merge mode on GPU), it will lead to a runtime crash. Because aggregation buffers produced
@@ -1489,7 +1533,7 @@ abstract class GpuTypedImperativeSupportedAggregateExecMeta[INPUT <: BaseAggrega
         forceSinglePassAgg = false,
         allowSinglePassAgg = false,
         allowNonFullyAggregatedOutput = false,
-        1)
+        1)(Some(retExpressions.map(_.wrapped.asInstanceOf[NamedExpression])))
 
     } else {
       super.convertToGpu()
@@ -1507,9 +1551,11 @@ abstract class GpuTypedImperativeSupportedAggregateExecMeta[INPUT <: BaseAggrega
    * At last, we traverse aggregateAttributes and resultExpressions, overriding data type in
    * RapidsMeta if necessary, in order to ensure TypeChecks tagging exact data types in runtime.
    */
-  private def overrideAggBufTypes(): Unit = {
+  private def overrideAggBufTypes(): Option[String] = {
     val desiredAggBufTypes = mutable.HashMap.empty[ExprId, DataType]
     val desiredInputAggBufTypes = mutable.HashMap.empty[ExprId, DataType]
+    val desiredResultOutputTypes = mutable.HashMap.empty[ExprId, DataType]
+    var mappingFailure: Option[String] = None
     // Collects exprId from TypedImperativeAggBufferAttributes, and maps them to the data type
     // of `TypedImperativeAggExprMeta.aggBufferAttribute`.
     aggregateExpressions.map(_.childExprs.head).foreach {
@@ -1523,6 +1569,36 @@ abstract class GpuTypedImperativeSupportedAggregateExecMeta[INPUT <: BaseAggrega
       case _ =>
     }
 
+    // For Partial and PartialMerge, Spark constructs resultExpressions positionally from each
+    // aggregate function's inputAggBufferAttributes.  Those attributes can retain different
+    // expression IDs after the aggregate function is copied (see SPARK-31620), so an ID-only
+    // lookup cannot reliably identify the shuffle-facing result attribute.
+    val allResultsAreAggBuffers = aggregateExpressions.forall { aggExprMeta =>
+      val mode = aggExprMeta.wrapped.asInstanceOf[AggregateExpression].mode
+      mode == Partial || mode == PartialMerge
+    }
+    if (allResultsAreAggBuffers) {
+      var resultOffset = groupingExpressions.length
+      aggregateExpressions.foreach { aggExprMeta =>
+        val aggExpr = aggExprMeta.wrapped.asInstanceOf[AggregateExpression]
+        val bufferCount = aggExpr.aggregateFunction.inputAggBufferAttributes.length
+        aggExprMeta.childExprs.head match {
+          case aggMeta: TypedImperativeAggExprMeta[_] =>
+            resultExpressions.lift(resultOffset) match {
+              case Some(resultMeta) =>
+                val resultExpr = resultMeta.wrapped.asInstanceOf[NamedExpression]
+                desiredResultOutputTypes(resultExpr.exprId) = aggMeta.aggBufferAttribute.dataType
+              case None =>
+                mappingFailure = Some(
+                  s"Typed imperative aggregate buffer result at offset $resultOffset is " +
+                    s"missing from ${resultExpressions.length} result expressions")
+            }
+          case _ =>
+        }
+        resultOffset += bufferCount
+      }
+    }
+
     // Overrides the data types of typed imperative aggregation buffers for type checking
     aggregateAttributes.foreach { attrMeta =>
       attrMeta.wrapped match {
@@ -1533,11 +1609,15 @@ abstract class GpuTypedImperativeSupportedAggregateExecMeta[INPUT <: BaseAggrega
     }
     resultExpressions.foreach { retMeta =>
       retMeta.wrapped match {
-        case ar: AttributeReference if desiredInputAggBufTypes.contains(ar.exprId) =>
-          retMeta.overrideDataType(desiredInputAggBufTypes(ar.exprId))
+        case ar: AttributeReference =>
+          desiredInputAggBufTypes.get(ar.exprId)
+            .orElse(desiredResultOutputTypes.get(ar.exprId))
+            .orElse(desiredAggBufTypes.get(ar.exprId))
+            .foreach(retMeta.overrideDataType)
         case _ =>
       }
     }
+    mappingFailure
   }
 }
 
@@ -1828,7 +1908,17 @@ class GpuHashAggregateMeta(
     parent: Option[RapidsMeta[_, _, _]],
     rule: DataFromReplacementRule)
   extends GpuBaseAggregateMeta(agg, agg.requiredChildDistributionExpressions,
-    conf, parent, rule)
+    conf, parent, rule) {
+  override def tagPlanForGpu(): Unit = {
+    // Spark implements distinct aggregations by grouping on the distinct input. Keep stages that
+    // group by an ANSI interval on the CPU because interval grouping is not supported.
+    if (agg.groupingExpressions.exists(e =>
+      TypeSig.ansiIntervals.isSupportedByPlugin(e.dataType))) {
+      willNotWorkOnGpu("ANSI interval types in grouping expressions are not supported")
+    }
+    super.tagPlanForGpu()
+  }
+}
 
 class GpuSortAggregateExecMeta(
     override val agg: SortAggregateExec,
@@ -1951,8 +2041,11 @@ case class GpuHashAggregateExec(
     forceSinglePassAgg: Boolean,
     allowSinglePassAgg: Boolean,
     allowNonFullyAggregatedOutput: Boolean,
-    skipAggPassReductionRatio: Double
-) extends GpuPartitioningPreservingUnaryExecNode with GpuExec with Logging {
+    skipAggPassReductionRatio: Double)(
+    val cpuResultExpressions: Option[Seq[NamedExpression]] = None
+) extends GpuPartitioningPreservingUnaryExecNodeShim with GpuExec with Logging {
+
+  override def otherCopyArgs: Seq[AnyRef] = cpuResultExpressions :: Nil
 
   // lifted directly from `BaseAggregateExec.inputAttributes`, edited comment.
   def inputAttributes: Seq[Attribute] =
@@ -2052,7 +2145,8 @@ case class GpuHashAggregateExec(
     }
   }
 
-  protected def outputExpressions: Seq[NamedExpression] = resultExpressions
+  override protected def cpuOutputExpressions: Seq[NamedExpression] =
+    cpuResultExpressions.getOrElse(GpuAliasAwareOutputExpressions.toCpuAliases(resultExpressions))
 
   //
   // This section is derived (copied in most cases) from HashAggregateExec
@@ -2061,37 +2155,15 @@ case class GpuHashAggregateExec(
     aggregateExpressions.flatMap(_.aggregateFunction.aggBufferAttributes)
   }
 
-  /**
-   * Override buildAttributeMap to handle aggregate output semantics.
-   */
-  override protected def buildAttributeMap(): Map[Attribute, Attribute] = {
-    resultExpressions.collect {
-      case a @ GpuAlias(child: Attribute, _) => child -> a.toAttribute
-      case a @ Alias(child: Attribute, _) => child -> a.toAttribute
-    }.toMap
-  }
-
-  protected def hasAlias: Boolean = outputExpressions.collectFirst { case _: Alias => }.isDefined
-
-  protected def replaceAliases(exprs: Seq[Expression]): Seq[Expression] = {
-    exprs.map {
-      case a: AttributeReference => replaceAlias(a).getOrElse(a)
-      case other => other
-    }
-  }
-
-  protected def replaceAlias(attr: AttributeReference): Option[Attribute] = {
-    outputExpressions.collectFirst {
-      case a@Alias(child: AttributeReference, _) if child.semanticEquals(attr) =>
-        a.toAttribute
-    }
-  }
-
-  // Used in de-duping and optimizer rules
+  // Used in de-duping and optimizer rules.
+  // Final/PartialMerge aggregates read input buffer attributes from their child. If those
+  // attrs share exprIds with child output but have different names, keep them out of this
+  // node's produced attributes so QueryPlan.references retains the required inputs.
   override def producedAttributes: AttributeSet =
-    AttributeSet(aggregateAttributes) ++
+    (AttributeSet(aggregateAttributes) ++
       AttributeSet(resultExpressions.diff(groupingExpressions).map(_.toAttribute)) ++
-      AttributeSet(aggregateBufferAttributes)
+      AttributeSet(aggregateBufferAttributes) ++
+      AttributeSet(inputAggBufferAttributes)) -- child.outputSet
 
   // AllTuples = distribution with a single partition and all tuples of the dataset are co-located.
   // Clustered = dataset with tuples co-located in the same partition if they share a specific value
@@ -2245,9 +2317,18 @@ class DynamicGpuPartialAggregateIterator(
       inputIter: Iterator[ColumnarBatch],
       preProcessAggHelper: AggHelper,
       allMetrics: Map[String, GpuMetric]): Iterator[ColumnarBatch] = {
+    // A reduction makes a row from every batch, an empty one included, and that row is not
+    // an identity for every merge: count's is null, and a decimal sum reads it as overflow.
+    val nonEmptyInputIter = if (isReductionOnly) {
+      inputIter.flatMap { cb =>
+        if (cb.numRows() > 0) Some(cb) else withResource(cb)(_ => None)
+      }
+    } else {
+      inputIter
+    }
     // We still want to split the input, because the heuristic may not be perfect and
     //  this is relatively light weight
-    val splitInputIter = new PreProjectSplitIterator(inputIter,
+    val splitInputIter = new PreProjectSplitIterator(nonEmptyInputIter,
       preProcessAggHelper.preStepBound, metrics.opTime, metrics.numPreSplits)
 
     val localInputRowsMetrics = new LocalGpuMetric

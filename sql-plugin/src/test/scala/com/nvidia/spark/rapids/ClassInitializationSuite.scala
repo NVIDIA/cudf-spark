@@ -16,7 +16,8 @@
 package com.nvidia.spark.rapids
 
 import java.io.File
-import java.util.concurrent.TimeUnit
+import java.nio.file.Files
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.io.Source
@@ -25,63 +26,86 @@ import com.nvidia.spark.rapids.shims.SparkShimImpl
 import org.scalatest.funsuite.AnyFunSuite
 
 class ClassInitializationSuite extends AnyFunSuite with FQSuiteName {
+  private val JvmOptionEnvironmentVariables =
+    Seq("_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS")
+
   test("SparkShimImpl and GpuOverrides can be initialized concurrently") {
     assume(VersionUtils.isDataBricks ||
         (VersionUtils.isSpark && VersionUtils.cmpSparkVersion(3, 4, 0) >= 0),
       "The affected shimExecs initializers are only in Databricks or Spark 3.4+")
 
-    var attempts = 0
-    var result: ChildResult = null
-    // Exit code 3 means the child missed the narrow window for suspending GpuOverrides during
-    // class initialization. Retry that harness setup race in a fresh JVM, but do not retry an
-    // observed deadlock or any other result.
-    do {
-      attempts += 1
-      result = runChild()
-    } while (result.exitCode == 3 && attempts < 3)
-
+    val result = runChild()
     assert(result.finished, s"Class-initialization reproducer timed out:\n${result.output}")
     assert(result.exitCode === 0,
       s"Class-initialization reproducer failed with exit code ${result.exitCode}:\n" +
         result.output)
   }
 
+  test("class-initialization child does not inherit JVM option environment variables") {
+    val processBuilder = new ProcessBuilder("java")
+    JvmOptionEnvironmentVariables.foreach { variable =>
+      processBuilder.environment().put(variable, "test-options")
+    }
+
+    removeInheritedJvmOptions(processBuilder)
+
+    assert(!JvmOptionEnvironmentVariables.exists(processBuilder.environment().containsKey))
+  }
+
   private def runChild(): ChildResult = {
     val java = new File(System.getProperty("java.home"), "bin/java").getAbsolutePath
     val classPath = System.getProperty("java.class.path")
     val mainClass = GpuOverridesClassInitializationReproducer.getClass.getName.stripSuffix("$")
+    // Avoid pipe backpressure while waiting and preserve diagnostics after forced termination,
+    // which closes the Process streams on some JDKs.
+    val outputFile = Files.createTempFile("class-initialization-child-", ".log")
+    try {
+      val processBuilder = new ProcessBuilder(
+        java,
+        "-Dcom.nvidia.spark.rapids.runningTests=true",
+        "-cp",
+        classPath,
+        mainClass)
 
-    val process = new ProcessBuilder(
-      java,
-      "-Dcom.nvidia.spark.rapids.runningTests=true",
-      "-cp",
-      classPath,
-      mainClass)
+      // Keep the controlled class-loading schedule isolated from agents injected through
+      // inherited JVM options.
+      removeInheritedJvmOptions(processBuilder)
+
+      val process = processBuilder
         .redirectErrorStream(true)
+        .redirectOutput(outputFile.toFile)
         .start()
 
-    val finished = process.waitFor(30, TimeUnit.SECONDS)
-    if (!finished) {
-      process.destroyForcibly()
-      process.waitFor()
-    }
+      val finished = process.waitFor(30, TimeUnit.SECONDS)
+      if (!finished) {
+        process.destroyForcibly()
+        process.waitFor()
+      }
 
-    val source = Source.fromInputStream(process.getInputStream, "UTF-8")
-    val output = try {
-      source.mkString
+      val source = Source.fromFile(outputFile.toFile, "UTF-8")
+      val output = try {
+        source.mkString
+      } finally {
+        source.close()
+      }
+
+      ChildResult(finished, process.exitValue(), output)
     } finally {
-      source.close()
+      Files.deleteIfExists(outputFile)
     }
+  }
 
-    ChildResult(finished, process.exitValue(), output)
+  private def removeInheritedJvmOptions(processBuilder: ProcessBuilder): Unit = {
+    JvmOptionEnvironmentVariables.foreach(processBuilder.environment().remove)
   }
 
   private case class ChildResult(finished: Boolean, exitCode: Int, output: String)
 }
 
 /**
- * Runs in a child JVM because JVM class initialization can only happen once. The explicit thread
- * suspension is isolated to that process and makes the production lock ordering deterministic:
+ * Runs in a child JVM because JVM class initialization can only happen once. A cooperative hook
+ * pauses the GpuOverrides initializer while it retains its class-initialization lock and makes the
+ * production lock ordering deterministic:
  *
  *  1. pause GpuOverrides while it owns its class-initialization lock;
  *  2. initialize SparkShimImpl until it waits for GpuOverrides;
@@ -93,14 +117,37 @@ object GpuOverridesClassInitializationReproducer {
   private val SparkShimImplClass = "com.nvidia.spark.rapids.shims.SparkShimImpl$"
   private val WaitForFrameSeconds = 5L
   private val WaitForCompletionSeconds = 5L
+  private val WaitForHookSeconds = 10L
 
   def main(args: Array[String]): Unit = {
     System.exit(runReproducer())
   }
 
   private def runReproducer(): Int = {
-    // Resolve the classes before suspending a thread so it cannot be paused while loading either
-    // of the two classes needed by the other initializer.
+    val overridesAtHook = new CountDownLatch(1)
+    val releaseOverrides = new CountDownLatch(1)
+    ClassInitializationTestHook.setGpuOverridesInitializerHook(new Runnable {
+      override def run(): Unit = {
+        overridesAtHook.countDown()
+        if (!releaseOverrides.await(WaitForHookSeconds, TimeUnit.SECONDS)) {
+          throw new IllegalStateException("Timed out waiting to release GpuOverrides")
+        }
+      }
+    })
+
+    try {
+      runReproducer(overridesAtHook, releaseOverrides)
+    } finally {
+      releaseOverrides.countDown()
+      ClassInitializationTestHook.clearGpuOverridesInitializerHook()
+    }
+  }
+
+  private def runReproducer(
+      overridesAtHook: CountDownLatch,
+      releaseOverrides: CountDownLatch): Int = {
+    // Resolve the classes before starting either initializer. Installing the hook above also
+    // initializes its dependency-free holder before GpuOverrides acquires its initialization lock.
     val loader = Thread.currentThread().getContextClassLoader
     Class.forName("com.nvidia.spark.rapids.GpuOverrides$", false, loader)
     Class.forName(SparkShimImplClass, false, loader)
@@ -115,73 +162,61 @@ object GpuOverridesClassInitializationReproducer {
     }
     overridesThread.start()
 
-    if (!suspendOutsideClassLoading(overridesThread,
-        "com.nvidia.spark.rapids.GpuOverrides$")) {
-      printThreads("Could not pause GpuOverrides during class initialization",
+    if (!overridesAtHook.await(WaitForHookSeconds, TimeUnit.SECONDS)) {
+      printThreads("GpuOverrides did not reach its class-initialization test hook",
         Seq(overridesThread))
       return 3
     }
 
-    var overridesSuspended = true
-    try {
-      if (!hasFrame(overridesThread, "com.nvidia.spark.rapids.GpuOverrides$")) {
-        printThreads("Missed the GpuOverrides initialization window", Seq(overridesThread))
-        return 3
-      }
-
-      val shimsFailure = new AtomicReference[Throwable]()
-      val shimsThread = daemonThread("initialize-spark-shims") {
-        try {
-          // This is the first-touch path from MultiFilePartitionReaderFactoryBase. A null
-          // partition is sufficient because SparkShimImpl must initialize before dispatching the
-          // method; after successful initialization the expected NPE is ignored.
-          SparkShimImpl.getPartitionFiles(null)
-        } catch {
-          case _: NullPointerException =>
-          case t: Throwable => shimsFailure.set(t)
-        }
-      }
-      shimsThread.start()
-
-      val shimInitializationStarted = waitForFrame(shimsThread, SparkShimImplClass)
-      if (!shimInitializationStarted && shimsThread.isAlive) {
-        printThreads("SparkShimImpl did not reach its shim initializer", Seq(shimsThread))
-        return 4
-      }
-
-      invokeThreadControl("resume", overridesThread)
-      overridesSuspended = false
-
-      val completionDeadline =
-        System.nanoTime() + TimeUnit.SECONDS.toNanos(WaitForCompletionSeconds)
-      joinUntil(overridesThread, completionDeadline)
-      joinUntil(shimsThread, completionDeadline)
-
-      if (overridesThread.isAlive && shimsThread.isAlive &&
-          hasFrame(overridesThread, "com.nvidia.spark.rapids.GpuOverrides$") &&
-          hasFrame(shimsThread, SparkShimImplClass)) {
-        printThreads("Reproduced SparkShimImpl/GpuOverrides class-initialization deadlock",
-          Seq(overridesThread, shimsThread))
-        return 2
-      }
-
-      if (overridesThread.isAlive || shimsThread.isAlive) {
-        printThreads("Class initializers did not complete", Seq(overridesThread, shimsThread))
-        return 5
-      }
-
-      val failures = Seq(overridesFailure.get(), shimsFailure.get()).filter(_ != null)
-      if (failures.nonEmpty) {
-        failures.foreach(_.printStackTrace(System.out))
-        return 6
-      }
-
-      0
-    } finally {
-      if (overridesSuspended) {
-        invokeThreadControl("resume", overridesThread)
+    val shimsFailure = new AtomicReference[Throwable]()
+    val shimsThread = daemonThread("initialize-spark-shims") {
+      try {
+        // This is the first-touch path from MultiFilePartitionReaderFactoryBase. A null partition
+        // is sufficient because SparkShimImpl must initialize before dispatching the method; after
+        // successful initialization the expected NPE is ignored.
+        SparkShimImpl.getPartitionFiles(null)
+      } catch {
+        case _: NullPointerException =>
+        case t: Throwable => shimsFailure.set(t)
       }
     }
+    shimsThread.start()
+
+    val shimInitializationStarted = waitForFrame(shimsThread, SparkShimImplClass)
+    if (!shimInitializationStarted && shimsThread.isAlive) {
+      printThreads("SparkShimImpl did not reach its shim initializer", Seq(shimsThread))
+      return 4
+    }
+
+    // SparkShimImpl has either entered its initializer or completed. Let GpuOverrides continue to
+    // expose any cyclic class-initialization dependency.
+    releaseOverrides.countDown()
+
+    val completionDeadline =
+      System.nanoTime() + TimeUnit.SECONDS.toNanos(WaitForCompletionSeconds)
+    joinUntil(overridesThread, completionDeadline)
+    joinUntil(shimsThread, completionDeadline)
+
+    if (overridesThread.isAlive && shimsThread.isAlive &&
+        hasFrame(overridesThread, "com.nvidia.spark.rapids.GpuOverrides$") &&
+        hasFrame(shimsThread, SparkShimImplClass)) {
+      printThreads("Reproduced SparkShimImpl/GpuOverrides class-initialization deadlock",
+        Seq(overridesThread, shimsThread))
+      return 2
+    }
+
+    if (overridesThread.isAlive || shimsThread.isAlive) {
+      printThreads("Class initializers did not complete", Seq(overridesThread, shimsThread))
+      return 5
+    }
+
+    val failures = Seq(overridesFailure.get(), shimsFailure.get()).filter(_ != null)
+    if (failures.nonEmpty) {
+      failures.foreach(_.printStackTrace(System.out))
+      return 6
+    }
+
+    0
   }
 
   private def daemonThread(name: String)(body: => Unit): Thread = {
@@ -210,52 +245,15 @@ object GpuOverridesClassInitializationReproducer {
     }
   }
 
-  private def suspendOutsideClassLoading(thread: Thread, className: String): Boolean = {
-    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WaitForFrameSeconds)
-    while (thread.isAlive && System.nanoTime() < deadline) {
-      if (hasSafeInitializationStack(thread, className)) {
-        invokeThreadControl("suspend", thread)
-        if (hasSafeInitializationStack(thread, className)) {
-          return true
-        }
-        invokeThreadControl("resume", thread)
-      }
-      Thread.`yield`()
-    }
-    false
-  }
-
-  private def hasSafeInitializationStack(thread: Thread, className: String): Boolean = {
-    val stack = thread.getStackTrace
-    val isInitializingTarget = stack.exists { frame =>
-      frame.getClassName == className &&
-        (frame.getMethodName == "<init>" || frame.getMethodName == "<clinit>")
-    }
-    val isLoadingClass = stack.exists { frame =>
-      val name = frame.getClassName
-      name.startsWith("java.lang.ClassLoader") ||
-        name.startsWith("java.util.jar.") ||
-        name.startsWith("java.util.zip.") ||
-        name.startsWith("jdk.internal.loader.")
-    }
-    isInitializingTarget && !isLoadingClass
-  }
-
   private def hasFrame(thread: Thread, classNamePrefix: String): Boolean = {
     thread.getStackTrace.exists(_.getClassName.startsWith(classNamePrefix))
   }
 
-  private def invokeThreadControl(methodName: String, thread: Thread): Unit = {
-    // Thread.suspend/resume are intentionally invoked reflectively to avoid using deprecated APIs
-    // in production code. This process is disposable and the parent has a hard timeout.
-    classOf[Thread].getMethod(methodName).invoke(thread)
-  }
-
   private def printThreads(message: String, threads: Seq[Thread]): Unit = {
-    System.out.println(message)
+    ConsoleOutput.writeErrorLine(message)
     threads.foreach { thread =>
-      System.out.println("\"" + thread.getName + "\" state=" + thread.getState)
-      thread.getStackTrace.foreach(frame => System.out.println(s"\tat $frame"))
+      ConsoleOutput.writeErrorLine("\"" + thread.getName + "\" state=" + thread.getState)
+      thread.getStackTrace.foreach(frame => ConsoleOutput.writeErrorLine(s"\tat $frame"))
     }
   }
 }

@@ -23,13 +23,12 @@ import com.nvidia.spark.rapids.delta.RapidsDeltaUtils
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.{IcebergCompat, RowTracking, UniversalFormat}
-import org.apache.spark.sql.delta.commands.{DeltaCommand, DeltaReorgTableCommand,
-  DeltaReorgTableMode}
-import org.apache.spark.sql.delta.rapids.GpuDeltaReorgTableCommand
+import org.apache.spark.sql.delta.commands.{DeltaReorgTableCommand, DeltaReorgTableMode}
+import org.apache.spark.sql.delta.rapids.{GpuDeltaCommandLike, GpuDeltaReorgTableCommand}
 import org.apache.spark.sql.execution.command.RunnableCommand
 
 object DeltaReorgTableCommandMeta {
-  private val optimizeCommandConfKey = "spark.rapids.sql.command.OptimizeTableCommand"
+  private val optimizeCommandConfKey = "spark.cudf.sql.command.OptimizeTableCommand"
 
   def rule: RunnableCommandRule[DeltaReorgTableCommand] = {
     new RunnableCommandRule[DeltaReorgTableCommand](
@@ -47,9 +46,9 @@ class DeltaReorgTableCommandMeta(
     conf: RapidsConf,
     parent: Option[RapidsMeta[_, _, _]],
     rule: DataFromReplacementRule)
-  extends RunnableCommandMeta[DeltaReorgTableCommand](cmd, conf, parent, rule) {
+  extends DeltaReorgTableCommandMetaBase(cmd, conf, parent, rule) {
 
-  private object DeltaCmdProxy extends DeltaCommand
+  private object DeltaCmdProxy extends GpuDeltaCommandLike
 
   override def tagSelfForGpu(): Unit = {
     if (!conf.isDeltaWriteEnabled) {

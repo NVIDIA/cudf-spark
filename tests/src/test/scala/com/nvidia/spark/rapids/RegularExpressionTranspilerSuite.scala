@@ -99,7 +99,8 @@ class RegularExpressionTranspilerSuite extends AnyFunSuite {
 
   test("choice with repetition - regexp_find") {
     val patterns = Seq("b?|a", "b*|^\t", "b+|^\t", "a|b+", "a+|b+", "a{2,3}|b+", "a*|b+",
-      "b*?|^\t", "b+?|^\t", "a|b+?", "a+?|b+?", "a{2,3}|b+?", "a*?|b+?", "[cat]{3}|dog")
+      "b*?|^\t", "b+?|^\t", "a|b+?", "a+?|b+?", "a{2,3}|b+?", "a*?|b+?", "(2|a*?)",
+      "(2|a{1,2}?)", "[cat]{3}|dog")
     assertCpuGpuMatchesRegexpFind(patterns, Seq("aaa", "bb", "a\tb", "aaaabbbb", "a\tb\ta\tb"))
   }
 
@@ -145,12 +146,70 @@ class RegularExpressionTranspilerSuite extends AnyFunSuite {
     )
   }
 
-  test("cuDF does not support possessive quantifier") {
-    val patterns = Seq("a*+", "a|(a?|a*+)")
+  test("hex- and octal-escaped line terminators before end anchors in replace mode") {
+    val patterns = Seq("\\x0A$", "\\x{A}$", "\\012$", "\\x0D\\Z")
     patterns.foreach(pattern =>
+      assertUnsupported(pattern, RegexReplaceMode,
+        "End of line/string anchor is not supported in this context"))
+  }
+
+  test("cuDF does not support possessive quantifier") {
+    val patterns = Seq(
+      "a*+" -> "*+",
+      "a++" -> "++",
+      "a?+" -> "?+",
+      "a{2}+" -> "{2}+",
+      "a{2,}+" -> "{2,}+",
+      "a{2,3}+" -> "{2,3}+",
+      "a|(a?|a*+)" -> "*+")
+    patterns.foreach { case (pattern, quantifier) =>
       assertUnsupported(pattern, RegexFindMode,
-        "Possessive quantifier *+ not supported")
-    )
+        s"Possessive quantifier $quantifier not supported")
+    }
+  }
+
+  test("cuDF repetition count limit") {
+    Seq("a{1000}", "a{1000}?", "a{1000,}?", "a{1,1000}?").foreach { pattern =>
+      assertUnsupported(pattern, RegexFindMode,
+        "cuDF does not support repetition counts greater than 999")
+    }
+
+    val reluctantError = intercept[RegexUnsupportedException] {
+      transpile("a{1000}?", RegexFindMode)
+    }
+    assert(reluctantError.getMessage.endsWith("near index 1"),
+      s"oversized reluctant quantifier reported the wrong position: $reluctantError")
+
+    assertCpuGpuMatchesRegexpFind(
+      Seq("a{999}?"),
+      Seq("", "a" * 998, "a" * 999, "a" * 1000))
+  }
+
+  test("stacked quantifiers are unsupported") {
+    Seq("a*{2,}", "a{2}{3}", "a{2}?{3}").foreach { pattern =>
+      assertUnsupported(pattern, RegexFindMode,
+        "Preceding token cannot be quantified")
+    }
+  }
+
+  test("issue-14738: bounded reluctant quantifiers") {
+    val issuePattern = "((aa|bb){0,3}?).*cc"
+    val transpiledExtract = transpile(issuePattern, groupIndex = 1)
+    assert(transpiledExtract.contains("{0,3}?"))
+
+    assertCpuGpuMatchesRegexpFind(
+      Seq("a{2}?", "a{2,}?", "a{2,3}?"),
+      Seq("", "a", "aa", "aaa", "baaa"))
+    assertCpuGpuMatchesRegexpReplace(
+      Seq("A{1,3}?"),
+      Seq("", "A", "AA", "AAAA", "BAAAB"))
+    doStringSplitTest(
+      Set("o{1,2}?"),
+      Seq("", "o", "oo", "boo:and:foo", "fooo"),
+      limit = -1)
+
+    assertUnsupported("o{0,2}?", RegexSplitMode,
+      "regexp_split on GPU does not support empty match repetition consistently with Spark")
   }
 
   test("cuDF does not support \\z") {
@@ -305,17 +364,38 @@ class RegularExpressionTranspilerSuite extends AnyFunSuite {
       "Only the case-insensitive '(?i)' inline flag is supported")
   }
 
-  test("cuDF does not support inline flags that precede a choice alternative") {
-    // a flag whose Java scope would cross '|' into a following alternative cannot be represented
-    // when branches are rewritten independently
-    assertUnsupported("(?i)a|b", RegexFindMode,
-      "Inline flags followed by a choice ('|') alternative are not supported")
-    assertUnsupported("a|(?i)b|c", RegexFindMode,
-      "Inline flags followed by a choice ('|') alternative are not supported")
-    // the toggle may appear mid-branch and still leak past '|': in Java `a(?i)b|c` makes both `b`
-    // and `c` case-insensitive (equivalent to `a[bB]|[cC]`), which we cannot fold branch by branch
-    assertUnsupported("a(?i)b|c", RegexFindMode,
-      "Inline flags followed by a choice ('|') alternative are not supported")
+  test("transpile inline flags that precede a choice alternative") {
+    // in Java a bare flag applies to the end of the enclosing group, crossing '|'
+    doTranspileTest("(?i)a|b", "[aA]|[bB]")
+    doTranspileTest("a|(?i)b|c", "a|[bB]|[cC]")
+    doTranspileTest("a(?i)b|c", "a[bB]|[cC]")
+    doTranspileTest("a|b(?i)|c", "a|b|[cC]")
+    doTranspileTest("(?i)a(?-i)b|c", "[aA]b|c")
+    doTranspileTest("(?i)a|(?-i)b|c", "[aA]|b|c")
+    doTranspileTest("a(?i)b|x|c(?-i)d", "a[bB]|[xX]|[cC]d")
+    // a group restores the outer flag state when it closes, so a flag inside it does not leak
+    doTranspileTest("(x|(?i)y)|z", "(x|[yY])|z")
+    doTranspileTest("(?i)(a|b(?-i))|c", "([aA]|[bB])|[cC]")
+    doTranspileTest("a(?i:b)|c", "a(?:[bB])|c")
+    for (mode <- Seq(RegexReplaceMode, RegexSplitMode)) {
+      doTranspileTest("(?i)a|b", "[aA]|[bB]", mode)
+    }
+    doTranspileTest("(?i)(a)|(b)", "(?:[aA])|([bB])", 2)
+  }
+
+  test("compare CPU and GPU: inline flags that precede a choice alternative") {
+    val patterns = Seq("(?i)a|b", "a|(?i)b|c", "a(?i)b|c", "(a(?i)b|c)d", "(?i)a(?-i)b|c",
+      "(x|(?i)y)|z", "((?i)a)|b", "a(?i:b)|c", "(?i)a+|b", "(?i)a|b|c", "a|b(?i)|c", "(?-i)a|b",
+      "(?i)a|(?-i)b|c", "(?i)(a|b(?-i))|c", "(?i)(?:a|(?-i)b|c)|d", "(a|(?i)b)|c",
+      "(?i)ab|cd|ef", "x(?i)(y|z)|w", "a(?i)b|c(?-i)d", "a(?i)b|x|c(?-i)d", "a(?i)b|cd|b(?-i)a",
+      raw"(?i)\w+=false\||[|]*\w+=false")
+    val inputs = Seq("", "a", "A", "b", "B", "c", "C", "d", "D", "x", "X", "y", "Y", "z", "Z",
+      "w", "W", "AB", "Ab", "aB", "cd", "Cd", "cD", "CD", "bd", "Bd", "BD", "ad", "Ad", "ba", "Ba",
+      "bA", "BA", "ABC", "abcdef", "ABCDEF", "xY", "XY", "xZ", "aaAA", "x=false|",
+      "X=FALSE|y=False", "|x=FALSE", "||Q=False", "q=true|")
+    assertCpuGpuMatchesRegexpFind(patterns, inputs)
+    assertCpuGpuMatchesRegexpReplace(patterns, inputs)
+    doStringSplitTest(patterns.toSet, inputs, -1)
   }
 
   test("transpile scoped inline flags") {
@@ -386,14 +466,37 @@ class RegularExpressionTranspilerSuite extends AnyFunSuite {
       "Case-insensitive matching is not supported for escapes that resolve to a letter")
   }
 
+  test("case-insensitive matching of Lower/Upper predefined classes is gated on the Spark " +
+      "version") {
+    // Older JDKs did not apply CASE_INSENSITIVE to the named \p{Lower}/\p{Upper} predicates
+    // (JDK-8214245), so GPU case-folding would diverge from the CPU there. Use the Spark version
+    // as a proxy for the executor JDK version to see if we need to fall back to the CPU.
+    // \P shares the code path via its class name.
+    if (VersionUtils.isSpark400OrLater) {
+      doTranspileTest(raw"(?i)\p{Lower}", "[a-zA-Z]")
+      doTranspileTest(raw"(?i)\p{Upper}", "[A-Za-z]")
+      doTranspileTest(raw"(?i)\P{Lower}", "(?:[\r]|[^a-zA-Z])")
+      doTranspileTest(raw"(?i)\P{Upper}", "(?:[\r]|[^A-Za-z])")
+    } else {
+      val patterns = Seq(raw"(?i)\p{Lower}", raw"(?i)\p{Upper}",
+        raw"(?i)\P{Lower}", raw"(?i)\P{Upper}")
+      patterns.foreach { p =>
+        assertUnsupported(p, RegexFindMode,
+          "Case-insensitive matching is not supported for Upper/Lower predefined character " +
+          "classes on this Spark version")
+      }
+    }
+    // the fallback is specific to Lower/Upper predefined classes: a hand-written range still folds
+    doTranspileTest("(?i)[a-z]", "[a-zA-Z]")
+  }
+
   test("cuDF does not support quantifier syntax when not quantifying anything") {
     // note that we could choose to transpile and escape the '{' and '}' characters
     val patterns = Seq("{1,2}", "{1,}", "{1}")
     patterns.foreach(pattern => {
       assertUnsupported(pattern, RegexFindMode,
         "Token preceding '{' is not quantifiable near index 0")
-        }
-    )
+    })
 
     val e = intercept[PatternSyntaxException] {
       parse("{2,1}")
@@ -721,6 +824,39 @@ class RegularExpressionTranspilerSuite extends AnyFunSuite {
     assertCpuGpuMatchesRegexpReplace(replacePatterns, inputs)
   }
 
+  test("quantified escaped literals") {
+    // see https://github.com/NVIDIA/cudf-spark/issues/16157
+    // escaped metacharacters stay escaped
+    Seq(raw"\|*", raw"\.+", raw"\*?", raw"\\{2}", "\\$+", raw"\^{2,}", raw"\(+", raw"\)+",
+        raw"\[+", raw"\]+", raw"\{+", raw"\}+", raw"\?+", raw"\++",
+        raw"(\.\|)+", raw"(\.|\|)+").foreach { pattern =>
+      doTranspileTest(pattern, pattern)
+    }
+    // other escaped punctuation is emitted unescaped
+    doTranspileTest(raw"\@*", "@*")
+    doTranspileTest(raw"\-+", "-+")
+    doTranspileTest(raw"\/{2}", "/{2}")
+    doTranspileTest(raw"(\~\#)+", "(~#)+")
+    // the original report: regexp_extract(col, '\\|*', 0)
+    doTranspileTest(raw"\|*", raw"\|*", 0)
+
+    // anchors, boundaries, and linebreaks are still not quantifiable
+    Seq(raw"a\A*", raw"a\Z?", raw"a\z+", raw"a\b+", raw"a\B{2}", raw"a\R+").foreach { pattern =>
+      assertUnsupported(pattern, RegexFindMode, "Preceding token cannot be quantified")
+    }
+
+    val inputs = Seq("", "a", "ab", "|", "a||b", "a|b|", "..", "a.b..c", "**", "\\\\", "$$",
+        "^^", "(())", "[[]]", "{{}}", "??", "++", "@@", "--", "//", "~#~#", ".|.|", "a\n|\r\n.")
+    val findPatterns = Seq(raw"a\|*b", raw"\|+", raw"\.{2,}", raw"\*+", raw"\\+", "\\$+",
+        raw"\^{2}", raw"\(+\)+", raw"\[+\]+", raw"\{+\}+", raw"\?+", raw"\++", raw"\@+",
+        raw"\-{2}", raw"\/+", raw"(\~\#)+", raw"(\.|\|)+", raw"(\|+)")
+    val replacePatterns = Seq(raw"\|*", raw"\.?", raw"\|+", raw"\.{2,3}", raw"\\+", "\\$+",
+        raw"\(+\)+", raw"\@+", raw"(\.|\|)+", raw"(\|+)")
+    assertCpuGpuMatchesRegexpFind(findPatterns, inputs)
+    assertCpuGpuMatchesRegexpReplace(replacePatterns, inputs)
+    doStringSplitTest(Set(raw"\|+", raw"\.{2}", raw"\@+"), inputs, limit = -1)
+  }
+
   test("dot matches CR on GPU but not on CPU") {
     // see https://github.com/rapidsai/cudf/issues/9619
     val pattern = "1."
@@ -935,6 +1071,11 @@ class RegularExpressionTranspilerSuite extends AnyFunSuite {
     test(raw"[^a\n]", raw"(?:[\r]|[^a\n])")
     test(raw"[^a\r]", raw"[^a\r]")
     test(raw"[^a\r\n]", raw"[^a\r\n]")
+    test(raw"[^\x0D]", raw"[^\r]")
+    test(raw"[^\x{D}]", raw"[^\r]")
+    test(raw"[^\015]", raw"[^\r]")
+    test(raw"\S", "[^ \u000b\\n\\t\\r\\f]")
+    test(raw"\V", "[^\u000B\u0085\u2028\u2029\\n\\f\\r]")
   }
 
   test("compare CPU and GPU: regexp replace negated character class") {
@@ -947,7 +1088,8 @@ class RegularExpressionTranspilerSuite extends AnyFunSuite {
       "[a]", "[a\r]", "[a\n]", "[a\r\n]",
       "[^b]", "[^b\r]", "[^b\n]", "[^b\r\n]",
       "[^z]", "[^\r]", "[^\n]", "[^\r]",
-      "[^\r\n]", "[^b\r]", "[^bc\r\n]", "[^\\r\\n]", "[^\r\r]", "[^\r\n\r]", "[^\n\n\r\r]")
+      "[^\r\n]", "[^b\r]", "[^bc\r\n]", "[^\\r\\n]", "[^\r\r]", "[^\r\n\r]", "[^\n\n\r\r]",
+      "[^\\x0D]", "[^\\x{D}]", "[^\\015]")
     assertCpuGpuMatchesRegexpReplace(patterns, inputs)
   }
 
@@ -1639,34 +1781,23 @@ class FuzzRegExp(suggestedChars: String, skipKnownIssues: Boolean = true,
   }
 
   private def repetition(depth: Int) = {
-    val generators = Seq(
-      () =>
-        // greedy quantifier
-        RegexRepetition(generate(depth + 1), quantifier),
-      () =>
-        // reluctant quantifier
-        RegexRepetition(RegexRepetition(generate(depth + 1), quantifier),
-          SimpleQuantifier('?')),
-      () =>
-        // possessive quantifier
-        RegexRepetition(RegexRepetition(generate(depth + 1), quantifier),
-          SimpleQuantifier('+'))
-    )
-    generators(rr.nextInt(generators.length))()
+    import RegexQuantifier._
+    val modes = Seq(Greedy, Reluctant, Possessive)
+    val mode = modes(rr.nextInt(modes.length))
+    RegexRepetition(generate(depth + 1), RegexQuantifier(quantifierBase, mode))
   }
 
-  private def quantifier: RegexQuantifier = {
-    val generators = Seq[() => RegexQuantifier](
-      () => SimpleQuantifier('+'),
-      () => SimpleQuantifier('*'),
-      () => SimpleQuantifier('?'),
-      () => QuantifierFixedLength(rr.nextInt(3)),
-      () => QuantifierVariableLength(rr.nextInt(3), None),
+  private def quantifierBase: RegexQuantifier.Base = {
+    import RegexQuantifier._
+    val generators = Seq(
+      () => OneOrMore,
+      () => ZeroOrMore,
+      () => ZeroOrOne,
+      () => Fixed(rr.nextInt(3)),
+      () => Variable(rr.nextInt(3), None),
       () => {
-        // this intentionally generates some invalid quantifiers where the maxLength
-        // is less than the minLength, such as "{2,1}" which should be handled as a
-        // literal string match on "{2,1}" rather than as a valid quantifier.
-        QuantifierVariableLength(rr.nextInt(3), Some(rr.nextInt(3)))
+        val minLength = rr.nextInt(3)
+        Variable(minLength, Some(minLength + rr.nextInt(3)))
       }
     )
     generators(rr.nextInt(generators.length))()

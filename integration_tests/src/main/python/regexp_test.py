@@ -22,7 +22,7 @@ from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_fallback_co
 from data_gen import *
 from marks import *
 from pyspark.sql.types import *
-from spark_session import is_before_spark_320, is_before_spark_350, is_before_spark_400, is_databricks_runtime, is_databricks143, is_jvm_charset_utf8, with_cpu_session, with_gpu_session
+from spark_session import is_before_spark_320, is_before_spark_350, is_before_spark_400, is_databricks_runtime, get_java_major_version, is_jvm_charset_utf8, with_cpu_session, with_gpu_session
 
 if not is_jvm_charset_utf8():
     pytestmark = [pytest.mark.regexp, pytest.mark.skip(reason=str("Current locale doesn't support UTF-8, regexp support is disabled"))]
@@ -52,6 +52,7 @@ def test_split_re_negative_limit():
             'split(a, "b[o]+", -1)',
             'split(a, "b[o]*", -1)',
             'split(a, "b[o]?", -1)',
+            'split(a, "o{1,2}?", -1)',
             'split(a, "[o]", -2)'),
             conf=_regexp_conf)
 
@@ -221,6 +222,7 @@ def test_split_unsupported_fallback():
         'string_split_table',
         'select ' +
         'split(a, "o*"),' +
+        'split(a, "o{0,2}?"),' +
         'split(a, "o?") from string_split_table')
     assert_gpu_sql_fallback_collect(
         lambda spark : unary_op_df(spark, data_gen),
@@ -320,7 +322,9 @@ def test_re_replace_repetition():
                 'REGEXP_REPLACE(a, "(A*)", "PROD")',
                 'REGEXP_REPLACE(a, "(((A*)))", "PROD")',
                 'REGEXP_REPLACE(a, "((A*)E?)", "PROD")',
-                'REGEXP_REPLACE(a, "[A-Z]?", "PROD")'
+                'REGEXP_REPLACE(a, "[A-Z]?", "PROD")',
+                'REGEXP_REPLACE(a, "A{1,3}?", "PROD")',
+                'REGEXP_REPLACE(a, "A{0,3}?", "PROD")'
             ),
         conf=_regexp_conf)
 
@@ -487,6 +491,13 @@ def test_regexp_replace():
             'regexp_replace(a, "(?i)abc", "X")',
             'regexp_replace(a, "(?i:abc)", "Y")',
             'regexp_replace(a, "(?i)a(?-i)b", "Z")',
+            # a leading (?i) applies to every choice alternative
+            'regexp_replace(a, "(?i)a|b", "X")',
+            'regexp_replace(a, "(?i)ab|cd", "X")',
+            'regexp_replace(a, "(?i)a|b|c", "X")',
+            # the flag turns on in one alternative and off in a later one
+            'regexp_replace(a, "a(?i)b|c(?-i)d", "X")',
+            'regexp_replace(a, "a(?i)b|cd|b(?-i)a", "X")',
             # $1 backref into a case-insensitive capture group
             'regexp_replace(a, "(?i)(abc)", "[$1]")',
             'regexp_replace(a, "((?i)abc)", "[$1]")',
@@ -676,7 +687,9 @@ def test_regexp_extract():
                 'regexp_extract(a, "(?i)([a-c]+)([0-9]+)", 2)',
                 # the flag turns on partway through, so only group 2 is case-insensitive
                 'regexp_extract(a, "([a-c]+)(?i)([a-c]+)", 2)',
-                'regexp_extract(a, "(?i)(abc)", 1)'),
+                'regexp_extract(a, "(?i)(abc)", 1)',
+                # the flag crosses '|' into an alternative whose capture group is extracted
+                'regexp_extract(a, "(?i)([0-9]+)|([a-c]+)", 2)'),
         conf=_regexp_conf)
 
     capture_group_gen = mk_str_gen('[abcd]{1,2}')
@@ -788,12 +801,13 @@ def test_character_classes():
             ),
         conf=_regexp_conf)
 
-@datagen_overrides(seed=0, reason="https://github.com/NVIDIA/spark-rapids/issues/10641")
 def test_regexp_choice():
     # These choice patterns transpile to many cuDF states (e.g. `(abc1a$|^ab2ab|a3abc)`
     # is ~21 states). They run on the GPU directly now that the regex complexity gate
     # has been removed (#14887).
-    gen = mk_str_gen('[abcd]{1,3}[0-9]{1,3}[abcd]{1,3}[ \n\t\r]{0,2}')
+    # Exercise the trailing CRLF capture regression from #10641 with randomized seeds.
+    gen = (mk_str_gen('[abcd]{1,3}[0-9]{1,3}[abcd]{1,3}[ \n\t\r]{0,2}')
+        .with_special_case('aab2ab\r\n'))
     assert_gpu_and_cpu_are_equal_collect(
             lambda spark: unary_op_df(spark, gen).selectExpr(
                 'rlike(a, "[abcd]|[123]")',
@@ -1013,6 +1027,44 @@ def test_regexp_quantified_digit_word():
         ),
         conf=_regexp_conf)
 
+def test_regexp_quantified_escaped_literals():
+    # https://github.com/NVIDIA/cudf-spark/issues/16157
+    gen = mk_str_gen('[a-c]{0,2}[|.*+?$^(){}\\[\\]\\\\@~/-]{0,6}[a-c]{0,2}') \
+        .with_special_case('a||b..c') \
+        .with_special_case('a\n|\r\n.')
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: unary_op_df(spark, gen).selectExpr(
+            'rlike(a, "a\\\\|*b")',
+            'rlike(a, "\\\\|+")',
+            'rlike(a, "\\\\.{2,}")',
+            'rlike(a, "\\\\*+")',
+            'rlike(a, "\\\\\\\\+")',
+            'rlike(a, "\\\\$+")',
+            'rlike(a, "\\\\^{2}")',
+            'rlike(a, "\\\\(+\\\\)+")',
+            'rlike(a, "\\\\[+\\\\]+")',
+            'rlike(a, "\\\\{+\\\\}+")',
+            'rlike(a, "\\\\?+")',
+            'rlike(a, "\\\\++")',
+            'rlike(a, "\\\\@+")',
+            'rlike(a, "\\\\-{2}")',
+            'rlike(a, "(\\\\.|\\\\|)+")',
+            'regexp_extract(a, "\\\\|*", 0)',
+            'regexp_extract(a, "\\\\.?", 0)',
+            'regexp_extract(a, "(\\\\|+)", 1)',
+            'regexp_extract(a, "([a-c]+)(\\\\.+)", 2)',
+            'regexp_extract(a, "(\\\\~\\\\/)+", 0)',
+            'regexp_replace(a, "\\\\|*", "#")',
+            'regexp_replace(a, "\\\\.?", "#")',
+            'regexp_replace(a, "\\\\|+", "#")',
+            'regexp_replace(a, "\\\\.{2,3}", "#")',
+            'regexp_replace(a, "(\\\\*|\\\\?)+", "#")',
+            'regexp_replace(a, "\\\\~+", "#")',
+            'split(a, "\\\\|+", -1)',
+            'split(a, "\\\\.{2}", -1)',
+        ),
+        conf=_regexp_conf)
+
 def test_predefined_character_classes():
     gen = mk_str_gen('[a-zA-Z]{0,2}[\r\n!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~]{0,2}[0-9]{0,2}')
     assert_gpu_and_cpu_are_equal_collect(
@@ -1062,6 +1114,10 @@ def test_rlike():
         'a rlike "(?i)[a-c]"',
         'a rlike "(?i)a(?-i)b"',
         'a rlike "(?i)(a|b)c"',
+        'a rlike "(?i)a|b"',
+        'a rlike "(?i)a|b|c"',
+        'a rlike "(?i)a(?-i)b|c"',
+        'a rlike "(a|(?i)b)|c"',
         'a rlike "(?i:abc)"',
         'a rlike "(?i:a|b)"',
         'a rlike "(?-i:a)b"',
@@ -1076,14 +1132,12 @@ def test_rlike():
         'a rlike "(?-s:abc)"',
         'a rlike "(?i-s:abc)"',
     ]
-    # Databricks 14.3 uses Java 8, which serializes Patterns with position-sensitive inline flags
-    # incorrectly (JDK-8194667), changing the CPU result. Exclude those patterns to avoid the bug.
-    # The bug is fixed in Java 11, so DBR 17.3 and Apache Spark are unaffected.
-    if not is_databricks143():
-        exprs += [
-            'a rlike "a(?i)b"',
-            'a rlike "a|(?i)b"',
-        ]
+    exprs += [
+        'a rlike "a(?i)b"',
+        'a rlike "a|(?i)b"',
+        'a rlike "a(?i)b|c"',
+        'a rlike "a|(?i)b|c"',
+    ]
     conf = _regexp_conf
     if is_databricks_runtime():
         # Databricks' SimplifyRLike optimizer rule rewrites `RLIKE '(?i)<const>'` into
@@ -1183,10 +1237,9 @@ def test_rlike_fallback_lookarounds_independent_named():
 @allow_non_gpu('ProjectExec', 'RLike')
 def test_rlike_fallback_unsupported_inline_flags():
     gen = mk_str_gen('[abcd]{1,3}')
-    # (?m)/(?s) are unsupported (positive) flags; (?i) that precedes a choice alternative cannot
-    # be folded (in Java `a(?i)b|c` makes both `b` and `c` case-insensitive); scoped groups with a
-    # positive non-case-insensitive flag are likewise unsupported
-    for pattern in ['(?m)a', '(?s)a', '(?i)a|b', '(?i)a|b|c', 'a(?i)b|c', '(?m:a)', '(?is:a)']:
+    # (?m)/(?s) are unsupported (positive) flags; scoped groups with a positive
+    # non-case-insensitive flag are likewise unsupported
+    for pattern in ['(?m)a', '(?s)a', '(?m:a)', '(?is:a)']:
         assert_gpu_fallback_collect(
             lambda spark, pattern=pattern: unary_op_df(spark, gen).selectExpr(
                 f'a rlike "{pattern}"'),
@@ -1203,6 +1256,33 @@ def test_rlike_fallback_inline_flags_with_anchors():
             lambda spark, pattern=pattern: unary_op_df(spark, gen).selectExpr(
                 f'a rlike "{pattern}"'),
             'RLike',
+            conf=_regexp_conf)
+
+@allow_non_gpu('ProjectExec', 'RLike')
+def test_rlike_fallback_case_insensitive_predefined_class():
+    # Older JDKs did not apply CASE_INSENSITIVE to the named \p{Lower}/\p{Upper} predicates
+    # (JDK-8214245), so GPU case-folding would diverge from the CPU there. Use the Spark version
+    # as a proxy for the executor JDK version to see if we need to fall back to the CPU.
+    if not is_before_spark_400():
+        pytest.skip('Spark 4.0+ (JDK 17+) folds these predefined classes on the GPU')
+    from pyspark.sql.functions import col
+    gen = mk_str_gen('[a-dA-D0-9]{1,4}')
+    for pattern in [r'(?i)\p{Lower}', r'(?i)\p{Upper}', r'(?i)\P{Lower}', r'(?i)\P{Upper}']:
+        assert_gpu_fallback_collect(
+            lambda spark, pattern=pattern: unary_op_df(spark, gen).select(col('a').rlike(pattern)),
+            'RLike',
+            conf=_regexp_conf)
+
+def test_rlike_case_insensitive_predefined_class_matches():
+    # Inverse of the above fallback test: on Spark 4.0+ (JDK 17+, past JDK-8214245) the CPU folds
+    # \p{Lower}/\p{Upper} under (?i) the same way the GPU does, so these stay on the GPU and match.
+    if is_before_spark_400():
+        pytest.skip('Spark < 4.0 may run on a pre-15 JDK and falls back for these patterns')
+    from pyspark.sql.functions import col
+    gen = mk_str_gen('[a-dA-D0-9]{1,4}')
+    for pattern in [r'(?i)\p{Lower}', r'(?i)\p{Upper}', r'(?i)\P{Lower}', r'(?i)\P{Upper}']:
+        assert_gpu_and_cpu_are_equal_collect(
+            lambda spark, pattern=pattern: unary_op_df(spark, gen).select(col('a').rlike(pattern)),
             conf=_regexp_conf)
 
 def test_regexp_extract_all_idx_zero():
@@ -1291,8 +1371,6 @@ def test_regexp_replace_unicode_support():
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: unary_op_df(spark, gen).selectExpr(
             'REGEXP_REPLACE(a, "TEST\ud720", "PROD")',
-            'REGEXP_REPLACE(a, "TEST\\\\b", "PROD")',
-            'REGEXP_REPLACE(a, "TEST\\\\B", "PROD")',
             'REGEXP_REPLACE(a, "TEST䤫", "PROD")',
             'REGEXP_REPLACE(a, "TEST[䤫]", "PROD")',
             'REGEXP_REPLACE(a, "TEST.*\\\\d", "PROD")',
@@ -1300,6 +1378,20 @@ def test_regexp_replace_unicode_support():
             'REGEXP_REPLACE(a, "TEST.+$", "PROD")',
             'REGEXP_REPLACE("TEST䤫", "TEST.+$", "PROD")',
         ),
+        conf=_regexp_conf)
+
+# JDK 19+ made \b and \B ASCII-only (JDK-8264160), while cuDF treats non-ASCII letters and digits
+# as word characters, so \b and \B next to non-ASCII text are a known GPU/CPU difference.
+@pytest.mark.skipif(get_java_major_version() >= 19,
+                    reason="\\b and \\B on non-ASCII text differ between CPU and GPU on JDK 19+")
+def test_regexp_replace_unicode_word_boundary():
+    gen = mk_str_gen('TEST[85\ud720\ud800\ud900]')\
+        .with_special_case('TEST䤫畍킱곂⬡❽ࢅ獰᳌蛫青')
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: unary_op_df(spark, gen).selectExpr(
+            'REGEXP_REPLACE(a, "TEST\\\\b", "PROD")',
+            'REGEXP_REPLACE(a, "TEST\\\\B", "PROD")'),
         conf=_regexp_conf)
 
 @allow_non_gpu('ProjectExec', 'RegExpReplace')
@@ -1338,6 +1430,7 @@ def test_unsupported_fallback_regexp_extract():
     assert_gpu_did_fallback('REGEXP_EXTRACT("PROD", "[a-z]+", num)')
     assert_gpu_did_fallback('REGEXP_EXTRACT("PROD", reg_ex, 0)')
     assert_gpu_did_fallback('REGEXP_EXTRACT("PROD", reg_ex, num)')
+    assert_gpu_did_fallback('REGEXP_EXTRACT(a, "(a{1,2}+)", 1)')
     assert_gpu_did_fallback('REGEXP_EXTRACT(a, "(3?|a)+", 0)')
     assert_gpu_did_fallback('REGEXP_EXTRACT(a, "(a|3?)+", 0)')
 
@@ -1466,12 +1559,18 @@ def test_illegal_regexp_exception():
             assert "INVALID_PARAMETER_VALUE.PATTERN" in cpu_error
             assert "Illegal" in gpu_error # GPU still uses old format
 
-@datagen_overrides(seed=0, reason='https://github.com/NVIDIA/spark-rapids/issues/9731')
 def test_re_replace_all():
     """
     regression test for https://github.com/NVIDIA/spark-rapids/issues/8323
     """
-    gen = mk_str_gen('[a-z]{0,2}\n{0,2}[a-z]{0,2}\n{0,2}')
+    # Retain the NEL regression inputs from https://github.com/NVIDIA/cudf-spark/issues/9731
+    # while allowing the rest of the input to vary with the test seed.
+    gen = mk_str_gen('[a-z]{0,2}\n{0,2}[a-z]{0,2}\n{0,2}') \
+        .with_special_case('a\u0085') \
+        .with_special_case('oNÍ[\x87\x01áe>\u0085') \
+        .with_special_case('a\u2028') \
+        .with_special_case('a\u2029') \
+        .with_special_case('a\r\n')
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: unary_op_df(spark, gen).selectExpr(
             'REGEXP_REPLACE(a, ".*$", "PROD", 1)'),
@@ -1484,4 +1583,20 @@ def test_lazy_quantifier():
             'a', r'REGEXP_EXTRACT(a, "(\".??\")")',
             r'REGEXP_EXTRACT(a, "(\".+?\")")',
             r'REGEXP_EXTRACT(a, "(\".*?\")")'),
+        conf=_regexp_conf)
+
+    bounded_reluctant_gen = StringGen('[abc]{0,8}') \
+        .with_special_case('aaaaaacc') \
+        .with_special_case('bbbbcc') \
+        .with_special_case('cc') \
+        .with_special_case('aabbcc')
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: unary_op_df(spark, bounded_reluctant_gen).selectExpr(
+            'regexp_extract(a, "((aa|bb){0,3}?).*cc", 0)',
+            'regexp_extract(a, "((aa|bb){0,3}?).*cc", 1)',
+            'regexp_extract_all(a, "(a{1,3}?)", 0)',
+            'regexp_extract_all(a, "(a{1,3}?)", 1)',
+            'regexp_extract(a, "(2|a*?)", 0)',
+            'regexp_extract(a, "(2|a{1,2}?)", 0)',
+            'rlike(a, "a[a-c]{1,3}?")'),
         conf=_regexp_conf)

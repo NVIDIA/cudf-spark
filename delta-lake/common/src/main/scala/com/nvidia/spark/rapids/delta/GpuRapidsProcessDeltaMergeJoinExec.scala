@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids.delta
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{NvtxColor, Table}
+import ai.rapids.cudf.{ColumnVector, NvtxColor, Scalar, Table}
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.AssertUtils.assertInTests
@@ -49,7 +49,8 @@ object RapidsProcessDeltaMergeJoinStrategy extends SparkStrategy {
         notMatchedBySourceConditions = p.notMatchedBySourceConditions,
         notMatchedBySourceOutputs = p.notMatchedBySourceOutputs,
         noopCopyOutput = p.noopCopyOutput,
-        deleteRowOutput = p.deleteRowOutput))
+        deleteRowOutput = p.deleteRowOutput,
+        rowDroppedColumnIndex = p.rowDroppedColumnIndex))
     case _ => Nil
   }
 }
@@ -66,7 +67,10 @@ case class RapidsProcessDeltaMergeJoin(
     notMatchedBySourceConditions: Seq[Expression],
     notMatchedBySourceOutputs: Seq[Seq[Seq[Expression]]],
     noopCopyOutput: Seq[Expression],
-    deleteRowOutput: Seq[Expression]) extends UnaryNode {
+    deleteRowOutput: Seq[Expression],
+    // Position of the row-dropped control column in every projected output row. When None, the
+    // column is located by its name in `output`, falling back to the position after `output`.
+    rowDroppedColumnIndex: Option[Int] = None) extends UnaryNode {
 
   @transient
   override lazy val references: AttributeSet = inputSet
@@ -88,7 +92,8 @@ case class RapidsProcessDeltaMergeJoinExec(
     notMatchedConditions: Seq[Expression],
     notMatchedOutputs: Seq[Seq[Seq[Expression]]],
     noopCopyOutput: Seq[Expression],
-    deleteRowOutput: Seq[Expression]) extends UnaryExecNode {
+    deleteRowOutput: Seq[Expression],
+    rowDroppedColumnIndex: Option[Int] = None) extends UnaryExecNode {
 
   override protected def doExecute(): RDD[InternalRow] = {
     throw new IllegalStateException("Should have been replaced by a GpuRapidsProcessMergeJoinExec")
@@ -122,7 +127,8 @@ class RapidsProcessDeltaMergeJoinMeta(
       notMatchedBySourceConditions = p.notMatchedBySourceConditions.map(convertExprToGpu),
       notMatchedBySourceOutputs = p.notMatchedBySourceOutputs.map(_.map(_.map(convertExprToGpu))),
       noopCopyOutput = p.noopCopyOutput.map(convertExprToGpu),
-      deleteRowOutput = p.deleteRowOutput.map(convertExprToGpu))
+      deleteRowOutput = p.deleteRowOutput.map(convertExprToGpu),
+      rowDroppedColumnIndex = p.rowDroppedColumnIndex)
   }
 
   private def convertExprToGpu(e: Expression): Expression = {
@@ -149,14 +155,11 @@ case class GpuRapidsProcessDeltaMergeJoinExec(
     notMatchedBySourceConditions: Seq[Expression],
     notMatchedBySourceOutputs: Seq[Seq[Seq[Expression]]],
     noopCopyOutput: Seq[Expression],
-    deleteRowOutput: Seq[Expression]) extends UnaryExecNode with GpuExec {
+    deleteRowOutput: Seq[Expression],
+    rowDroppedColumnIndex: Option[Int] = None) extends UnaryExecNode with GpuExec {
   require(matchedConditions.length == matchedOutputs.length)
   require(notMatchedConditions.length == notMatchedOutputs.length)
-
-  // TODO add support for notMatchedBy*
-  // see https://github.com/NVIDIA/spark-rapids/issues/8415
-  require(notMatchedBySourceConditions.isEmpty)
-  require(notMatchedBySourceOutputs.isEmpty)
+  require(notMatchedBySourceConditions.length == notMatchedBySourceOutputs.length)
 
   private lazy val inputTypes: Array[DataType] = GpuColumnVector.extractTypes(child.schema)
   private lazy val outputExprs: Seq[GpuBoundReference] = output.zipWithIndex.map {
@@ -169,6 +172,10 @@ case class GpuRapidsProcessDeltaMergeJoinExec(
   private lazy val boundMatchedOutputs = matchedOutputs.map(_.map(_.map(bindForGpu)))
   private lazy val boundNotMatchedConditions = notMatchedConditions.map(bindForGpu)
   private lazy val boundNotMatchedOutputs = notMatchedOutputs.map(_.map(_.map(bindForGpu)))
+  private lazy val boundNotMatchedBySourceConditions =
+    notMatchedBySourceConditions.map(bindForGpu)
+  private lazy val boundNotMatchedBySourceOutputs =
+    notMatchedBySourceOutputs.map(_.map(_.map(bindForGpu)))
   private lazy val boundNoopCopyOutput = noopCopyOutput.map(bindForGpu)
   private lazy val boundDeleteRowOutput = deleteRowOutput.map(bindForGpu)
 
@@ -195,8 +202,11 @@ case class GpuRapidsProcessDeltaMergeJoinExec(
     val localMatchedOutputs = boundMatchedOutputs
     val localNotMatchedConditions = boundNotMatchedConditions
     val localNotMatchedOutputs = boundNotMatchedOutputs
+    val localNotMatchedBySourceConditions = boundNotMatchedBySourceConditions
+    val localNotMatchedBySourceOutputs = boundNotMatchedBySourceOutputs
     val localNoopCopyOutput = boundNoopCopyOutput
     val localDeleteRowOutput = boundDeleteRowOutput
+    val localRowDroppedColumnIndex = rowDroppedColumnIndex
     child.executeColumnar().mapPartitions { iter =>
       new GpuRapidsProcessDeltaMergeJoinIterator(
         iter = iter,
@@ -209,9 +219,12 @@ case class GpuRapidsProcessDeltaMergeJoinExec(
         matchedOutputs = localMatchedOutputs,
         notMatchedConditions = localNotMatchedConditions,
         notMatchedOutputs = localNotMatchedOutputs,
+        notMatchedBySourceConditions = localNotMatchedBySourceConditions,
+        notMatchedBySourceOutputs = localNotMatchedBySourceOutputs,
         noopCopyOutput = localNoopCopyOutput,
         deleteRowOutput = localDeleteRowOutput,
-        allMetrics)
+        metrics = allMetrics,
+        rowDroppedColumnIndex = localRowDroppedColumnIndex)
     }
   }
 
@@ -231,15 +244,22 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
     matchedOutputs: Seq[Seq[Seq[GpuExpression]]],
     notMatchedConditions: Seq[GpuExpression],
     notMatchedOutputs: Seq[Seq[Seq[GpuExpression]]],
+    notMatchedBySourceConditions: Seq[GpuExpression],
+    notMatchedBySourceOutputs: Seq[Seq[Seq[GpuExpression]]],
     noopCopyOutput: Seq[GpuExpression],
     deleteRowOutput: Seq[GpuExpression],
-    metrics: Map[String, GpuMetric])
+    metrics: Map[String, GpuMetric],
+    rowDroppedColumnIndex: Option[Int] = None)
     extends Iterator[ColumnarBatch] with AutoCloseable {
 
   private[this] val intermediateTypes: Array[DataType] = noopCopyOutput.map(_.dataType).toArray
   private[this] var nextBatch: Option[ColumnarBatch] = None
   private[this] val opTime = metrics.getOrElse(GpuMetric.OP_TIME_LEGACY, NoopMetric)
   private[this] val numOutputRows = metrics.getOrElse(GpuMetric.NUM_OUTPUT_ROWS, NoopMetric)
+  // Whether a piece of the current batch may hold rows that ROW_DROPPED_COL drops. Without the
+  // column's position every piece is assumed to. processSingleBatch resets it for each batch and
+  // projectOutput sets it when it keeps a piece whose rows may be dropped.
+  private[this] var dropFilterNeeded = true
 
   // Don't install the callback if in a unit test
   Option(TaskContext.get()).foreach { tc =>
@@ -283,13 +303,50 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
     None
   }
 
+  // The value of an output's ROW_DROPPED_COL when it is a literal and the command gave its
+  // position.
+  private def rowDroppedLiteral(exprs: Seq[Expression]): Option[Boolean] =
+    rowDroppedColumnIndex.flatMap { i =>
+      exprs.lift(i).collect {
+        case GpuLiteral(dropped: java.lang.Boolean, _) => dropped.booleanValue
+      }
+    }
+
+  /**
+   * Projects one clause output onto the rows that take it. When the output drops every row, the
+   * rows are neither built nor kept, so they need no filtering later. Only the control columns
+   * after ROW_DROPPED_COL are evaluated then, for their row-count metric, unless they are all
+   * literals, which count nothing.
+   */
+  private def projectOutput(
+      batch: ColumnarBatch,
+      exprs: Seq[Expression],
+      results: ArrayBuffer[ColumnarBatch]): Unit = {
+    rowDroppedLiteral(exprs) match {
+      case Some(true) =>
+        val controls = exprs.drop(rowDroppedColumnIndex.get + 1)
+        if (!controls.forall(_.isInstanceOf[GpuLiteral])) {
+          withResource(GpuProjectExec.project(batch, controls))(_ => ())
+        }
+      case dropped =>
+        results.append(GpuProjectExec.project(batch, exprs))
+        if (!dropped.contains(false)) {
+          dropFilterNeeded = true
+        }
+    }
+  }
+
   private def processSingleBatch(input: ColumnarBatch): ColumnarBatch = {
+    dropFilterNeeded = rowDroppedColumnIndex.isEmpty
     val (targetNoMatchBatch, targetMatchBatch) =
       splitBatchAndClose(input, inputTypes, targetRowHasNoMatch)
-    val noopCopyBatch = closeOnExcept(targetMatchBatch) { _ =>
-      GpuProjectExec.projectAndClose(targetNoMatchBatch, noopCopyOutput, NoopMetric)
+    // Target rows without a source match are handled by the NOT MATCHED BY SOURCE clauses.
+    // A target row that satisfies none of the clause conditions is copied unchanged.
+    val targetNotMatchedBatches = closeOnExcept(targetMatchBatch) { _ =>
+      processProjectionSeries(targetNoMatchBatch,
+        notMatchedBySourceConditions, notMatchedBySourceOutputs, noopCopyOutput)
     }
-    val bigTable = withResource(noopCopyBatch) { _ =>
+    val bigTable = withResource(targetNotMatchedBatches) { _ =>
       val (sourceNoMatchBatch, sourceMatchBatch) =
         splitBatchAndClose(targetMatchBatch, inputTypes, sourceRowHasNoMatch)
       val sourceNotMatchedBatches = closeOnExcept(sourceMatchBatch) { _ =>
@@ -300,9 +357,15 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
         val sourceMatchedBatches = processProjectionSeries(sourceMatchBatch,
           matchedConditions, matchedOutputs, noopCopyOutput)
         withResource(sourceMatchedBatches) { _ =>
-          val allBatches = (noopCopyBatch +: sourceNotMatchedBatches) ++ sourceMatchedBatches
-          // annoyingly Table.concatenate does not gracefully handle the degenerate case
-          if (allBatches.size == 1) {
+          val allBatches = targetNotMatchedBatches ++ sourceNotMatchedBatches ++
+            sourceMatchedBatches
+          // annoyingly Table.concatenate does not gracefully handle the degenerate cases
+          if (allBatches.isEmpty) {
+            // every projection series skips empty inputs, so an empty input batch ends up here
+            withResource(GpuColumnVector.emptyBatchFromTypes(intermediateTypes)) { emptyBatch =>
+              GpuColumnVector.from(emptyBatch)
+            }
+          } else if (allBatches.size == 1) {
             GpuColumnVector.from(allBatches.head)
           } else {
             withResource(allBatches.safeMap(GpuColumnVector.from)) { allTables =>
@@ -313,19 +376,30 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
       }
     }
     val shouldNotDeleteBatch = withResource(bigTable) { _ =>
-      // If ROW_DROPPED_COL is not in output schema
-      // then CDC must be disabled and it's the column after our output cols
-      val shouldDeleteColumnIndex =
-        output.zipWithIndex.find(_._1.name == GpuDeltaMergeConstants.ROW_DROPPED_COL).map(_._2)
-            .getOrElse(output.size)
-      val shouldDeleteColumn = bigTable.getColumn(shouldDeleteColumnIndex)
-      withResource(shouldDeleteColumn.not()) { notDeleteColumn =>
-        withResource(bigTable.filter(notDeleteColumn)) { notDeleteTable =>
-          GpuColumnVector.from(notDeleteTable, intermediateTypes)
-        }
+      if (!dropFilterNeeded) {
+        // Every kept piece writes all of its rows.
+        GpuColumnVector.from(bigTable, intermediateTypes)
+      } else {
+        filterDroppedRows(bigTable)
       }
     }
     GpuProjectExec.projectAndClose(shouldNotDeleteBatch, outputExprs, NoopMetric)
+  }
+
+  private def filterDroppedRows(bigTable: Table): ColumnarBatch = {
+    // The command that built the plan knows where the control column sits. Without that, if
+    // ROW_DROPPED_COL is not in the output schema then CDC must be disabled and it's the column
+    // after our output cols.
+    val shouldDeleteColumnIndex = rowDroppedColumnIndex.getOrElse {
+      output.zipWithIndex.find(_._1.name == GpuDeltaMergeConstants.ROW_DROPPED_COL).map(_._2)
+          .getOrElse(output.size)
+    }
+    val shouldDeleteColumn = bigTable.getColumn(shouldDeleteColumnIndex)
+    withResource(shouldDeleteColumn.not()) { notDeleteColumn =>
+      withResource(bigTable.filter(notDeleteColumn)) { notDeleteTable =>
+        GpuColumnVector.from(notDeleteTable, intermediateTypes)
+      }
+    }
   }
 
   private def processProjectionSeries(
@@ -336,22 +410,22 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
     closeOnExcept(new ArrayBuffer[ColumnarBatch]) { results =>
       var leftOverBatch = input
       conditions.zip(outputs).foreach { case (condition, output) =>
-        closeOnExcept(leftOverBatch) { _ =>
-          if (leftOverBatch.numRows() > 0) {
-            val (matchBatch, notMatchBatch) =
-              splitBatchAndClose(leftOverBatch, inputTypes, condition)
-            leftOverBatch = notMatchBatch
+        if (leftOverBatch.numRows() > 0) {
+          // splitBatchAndClose closes the batch it is given, so only the not-matched remainder
+          // is still open if a projection below throws
+          val (matchBatch, notMatchBatch) =
+            splitBatchAndClose(leftOverBatch, inputTypes, condition)
+          leftOverBatch = notMatchBatch
+          closeOnExcept(notMatchBatch) { _ =>
             withResource(matchBatch) { _ =>
-              output.foreach { exprs =>
-                results.append(GpuProjectExec.project(matchBatch, exprs))
-              }
+              output.foreach(exprs => projectOutput(matchBatch, exprs, results))
             }
           }
         }
       }
       withResource(leftOverBatch) { _ =>
         if (leftOverBatch.numRows() > 0) {
-          results.append(GpuProjectExec.project(leftOverBatch, default))
+          projectOutput(leftOverBatch, default, results)
         }
       }
       results.toSeq
@@ -363,25 +437,83 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
       inputTypes: Array[DataType],
       predicate: Expression): (ColumnarBatch, ColumnarBatch) = {
     withResource(input) { _ =>
-      withResource(GpuColumnVector.from(input)) { inTable =>
-        val predCol = predicate.columnarEval(input)
-        val matchedBatch = closeOnExcept(predCol) { _ =>
-          withResource(inTable.filter(predCol.getBase)) { matchedTable =>
+      predicate match {
+        // A literal condition sends the whole batch to one side: nothing to evaluate or copy.
+        // A NULL literal is not a java.lang.Boolean, so it is evaluated like any condition.
+        case GpuLiteral(matches: java.lang.Boolean, _) =>
+          wholeBatchTo(matched = matches.booleanValue, input, inputTypes)
+        // An empty batch: both sides are empty, so the condition need not be evaluated.
+        case _ if input.numRows() == 0 =>
+          wholeBatchTo(matched = true, input, inputTypes)
+        case _ =>
+          splitByPredicate(input, inputTypes, predicate)
+      }
+    }
+  }
+
+  /** The batch on one side of a split and an empty batch on the other. */
+  private def wholeBatchTo(
+      matched: Boolean,
+      input: ColumnarBatch,
+      inputTypes: Array[DataType]): (ColumnarBatch, ColumnarBatch) = {
+    val whole = GpuColumnVector.incRefCounts(input)
+    closeOnExcept(whole) { _ =>
+      val empty = GpuColumnVector.emptyBatchFromTypes(inputTypes)
+      if (matched) (whole, empty) else (empty, whole)
+    }
+  }
+
+  private def splitByPredicate(
+      input: ColumnarBatch,
+      inputTypes: Array[DataType],
+      predicate: Expression): (ColumnarBatch, ColumnarBatch) = {
+    // A clause condition that evaluates to NULL is false in SQL: the row moves on to the
+    // next clause or to the default output. cuDF's filter drops rows whose mask is NULL, and
+    // NOT NULL is NULL, so without this both halves would lose the row.
+    val predCol = withResource(predicate.columnarEval(input)) { evaluated =>
+      nullsAsFalse(evaluated.getBase)
+    }
+    withResource(predCol) { _ =>
+      // No row or every row matches when every row of the batch has a match, or when a
+      // condition holds for every row that reaches it, which is common. Reducing the mask finds
+      // these cases, so the whole batch goes to one side without filtering or copying it. No
+      // row matching is checked first: it is the usual result of the no-match checks.
+      if (!anyTrue(predCol)) {
+        wholeBatchTo(matched = false, input, inputTypes)
+      } else if (allTrue(predCol)) {
+        wholeBatchTo(matched = true, input, inputTypes)
+      } else {
+        withResource(GpuColumnVector.from(input)) { inTable =>
+          val matchedBatch = withResource(inTable.filter(predCol)) { matchedTable =>
             GpuColumnVector.from(matchedTable, inputTypes)
           }
-        }
-        closeOnExcept(matchedBatch) { _ =>
-          val notPredCol = withResource(predCol) { _ =>
-            predCol.getBase.not()
-          }
-          val notMatchedBatch = withResource(notPredCol) { _ =>
-            withResource(inTable.filter(notPredCol)) { notMatchedTable =>
-              GpuColumnVector.from(notMatchedTable, inputTypes)
+          closeOnExcept(matchedBatch) { _ =>
+            val notMatchedBatch = withResource(predCol.not()) { notPredCol =>
+              withResource(inTable.filter(notPredCol)) { notMatchedTable =>
+                GpuColumnVector.from(notMatchedTable, inputTypes)
+              }
             }
+            (matchedBatch, notMatchedBatch)
           }
-          (matchedBatch, notMatchedBatch)
         }
       }
+    }
+  }
+
+  // The masks have no nulls (see nullsAsFalse), and the batches reaching them are not empty.
+  private def allTrue(mask: ColumnVector): Boolean =
+    withResource(mask.all()) { all => all.isValid && all.getBoolean }
+
+  private def anyTrue(mask: ColumnVector): Boolean =
+    withResource(mask.any()) { any => any.isValid && any.getBoolean }
+
+  private def nullsAsFalse(mask: ColumnVector): ColumnVector = {
+    if (mask.hasNulls) {
+      withResource(Scalar.fromBool(false)) { falseScalar =>
+        mask.replaceNulls(falseScalar)
+      }
+    } else {
+      mask.incRefCount()
     }
   }
 }

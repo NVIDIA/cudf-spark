@@ -39,11 +39,11 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.SchemaUtils._
 import com.nvidia.spark.rapids.filecache.FileCache
-import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.io.async._
 import com.nvidia.spark.rapids.jni.{CastStrings, GpuTimeZoneDB, RmmSpark}
-import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile
+import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
+import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, GpuOrcDataReader, NullOutputStreamShim, OrcCastingShims, OrcReadingShims, OrcShims, ShimFilePartitionReaderFactory}
 import org.apache.commons.io.IOUtils
 import org.apache.commons.io.output.CountingOutputStream
@@ -71,7 +71,6 @@ import org.apache.spark.sql.execution.datasources.rapids.OrcFiltersWrapper
 import org.apache.spark.sql.execution.datasources.v2.{EmptyPartitionReader, FileScan}
 import org.apache.spark.sql.execution.datasources.v2.orc.OrcScan
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DecimalType, MapType, StringType, StructType}
@@ -92,11 +91,11 @@ case class GpuOrcScan(
     dataFilters: Seq[Expression],
     rapidsConf: RapidsConf,
     queryUsesInputFile: Boolean = false)
-  extends FileScan with GpuScan with Logging {
+  extends FileScan with GpuScan with HistorySizedFileScan with Logging {
 
   override def isSplitable(path: Path): Boolean = true
 
-  override def createReaderFactory(): PartitionReaderFactory = {
+  override def createReaderFactory(): PartitionReaderFactory = observed {
     // Unset any serialized search argument setup by Spark's OrcScanBuilder as
     // it will be incompatible due to shading and potential ORC classifier mismatch.
     hadoopConf.unset(OrcConf.KRYO_SARG.getAttribute)
@@ -167,6 +166,23 @@ object GpuOrcScan {
     }
 
     FileFormatChecks.tag(meta, schema, OrcFormatType, ReadFileOp)
+  }
+
+  private[rapids] def failIfRequestedColumnsAreEncrypted(
+      orcReader: Reader,
+      fileIncluded: Array[Boolean]): Unit = {
+    val hasRequestedEncryptedColumns = orcReader.getColumnEncryptionKeys.exists { key =>
+      key.getEncryptionRoots.exists { variant =>
+        val root = variant.getRoot
+        (math.max(1, root.getId) to root.getMaximumId).exists(fileIncluded)
+      } && key.isAvailable
+    }
+    if (hasRequestedEncryptedColumns) {
+      throw new QueryExecutionException(
+        "The GPU does not support decrypting encrypted ORC columns. " +
+          "To read ORC files with available encryption keys, disable the GPU ORC reader via " +
+          s"${RapidsConf.ENABLE_ORC_READ.key}.")
+    }
   }
 
   private lazy val numericLevels = Seq(
@@ -277,7 +293,6 @@ object GpuOrcScan {
     }
   }
 
-
   /**
    * Cast the column to the target type for ORC schema evolution.
    * It is designed to support all the cases that `canCast` returns true.
@@ -290,7 +305,7 @@ object GpuOrcScan {
   : ColumnView = {
     val fromDt = col.getType
     val toDt = GpuColumnVector.getNonNestedRapidsType(targetType)
-    if (fromDt == toDt &&
+    if (fromDt == toDt && !DecimalUtil.narrowsPrecision(originalFromDt, targetType) &&
        !(targetType == StringType && originalFromDt.isInstanceOf[CharType])) {
       return col
     }
@@ -357,7 +372,7 @@ object GpuOrcScan {
 
       // float/double to string
       // When casting float/double to string, the result of GPU is different from CPU.
-      // We let a conf 'spark.rapids.sql.format.orc.floatTypesToString.enable' to control it's
+      // We let a conf 'spark.cudf.sql.format.orc.floatTypesToString.enable' to control it's
       // enable or not.
       case (DType.FLOAT32 | DType.FLOAT64, DType.STRING) =>
         CastStrings.fromFloat(col)
@@ -385,22 +400,25 @@ object GpuOrcScan {
         // Math.round half up can be implemented in terms of floor
         // Math.round(x) = n iff x is in [n-0.5, n+0.5) iff x+0.5 is in [n,n+1) iff floor(x+0.5) = n
         //
-        val milliseconds = withResource(col.castTo(DType.FLOAT64)) { doubleSeconds =>
-          withResource(convertOrcFloatingPointSeconds(doubleSeconds)) { convertedSeconds =>
-            withResource(Scalar.fromDouble(DateTimeConstants.MILLIS_PER_SECOND)) { thousand =>
-              // ORC applies timezone conversion while the value is still in seconds.
-              withResource(convertedSeconds.mul(thousand, DType.FLOAT64)) { doubleMillis =>
-                withResource(Scalar.fromDouble(0.5)) { half =>
-                  withResource(doubleMillis.add(half)) { doubleMillisPlusHalf =>
-                    withResource(doubleMillisPlusHalf.floor()) { millis =>
-                      withResource(getOverflowFlags(doubleMillis, millis)) { overflowFlags =>
-                        withResource(Scalar.fromNull(millis.getType)) { nullVal =>
-                          overflowFlags.ifElse(millis, nullVal)
-                        }
-                      }
-                    }
-                  }
-                }
+        val convertedSeconds = withResource(col.castTo(DType.FLOAT64)) {
+          convertOrcFloatingPointSeconds
+        }
+        val doubleMillis = withResource(convertedSeconds) { convertedSeconds =>
+          withResource(Scalar.fromDouble(DateTimeConstants.MILLIS_PER_SECOND)) { thousand =>
+            // ORC applies timezone conversion while the value is still in seconds.
+            convertedSeconds.mul(thousand, DType.FLOAT64)
+          }
+        }
+        val milliseconds = withResource(doubleMillis) { doubleMillis =>
+          val millis = withResource(Scalar.fromDouble(0.5)) { half =>
+            withResource(doubleMillis.add(half)) { doubleMillisPlusHalf =>
+              doubleMillisPlusHalf.floor()
+            }
+          }
+          withResource(millis) { millis =>
+            withResource(getOverflowFlags(doubleMillis, millis)) { overflowFlags =>
+              withResource(Scalar.fromNull(millis.getType)) { nullVal =>
+                overflowFlags.ifElse(millis, nullVal)
               }
             }
           }
@@ -414,30 +432,34 @@ object GpuOrcScan {
         withResource(milliseconds) { _ =>
           // Test whether if there is long-overflow towards positive and negative infinity
           withResource(milliseconds.max()) { maxValue =>
-            withResource(milliseconds.min()) { minValue =>
-              Seq(maxValue, minValue).foreach { extremum =>
-                if (extremum.isValid) {
-                  testLongMultiplicationOverflow(extremum.getDouble.toLong,
-                    DateTimeConstants.MICROS_PER_MILLIS)
-                }
-              }
+            if (maxValue.isValid) {
+              testLongMultiplicationOverflow(maxValue.getDouble.toLong,
+                DateTimeConstants.MICROS_PER_MILLIS)
             }
           }
-          withResource(Scalar.fromDouble(DateTimeConstants.MICROS_PER_MILLIS)) { thousand =>
-            withResource(milliseconds.mul(thousand)) { microseconds =>
-              withResource(microseconds.castTo(DType.INT64)) { longVec =>
-                withResource(longVec.castTo(DType.TIMESTAMP_MICROSECONDS)) { timestamp =>
-                  timestamp.incRefCount()
-                }
-              }
+          withResource(milliseconds.min()) { minValue =>
+            if (minValue.isValid) {
+              testLongMultiplicationOverflow(minValue.getDouble.toLong,
+                DateTimeConstants.MICROS_PER_MILLIS)
             }
+          }
+          val microseconds = withResource(
+              Scalar.fromDouble(DateTimeConstants.MICROS_PER_MILLIS)) { thousand =>
+            milliseconds.mul(thousand)
+          }
+          val longVec = withResource(microseconds) { microseconds =>
+            microseconds.castTo(DType.INT64)
+          }
+          withResource(longVec) { longVec =>
+            longVec.castTo(DType.TIMESTAMP_MICROSECONDS)
           }
         }
 
       case (f: DType, t: DType) if f.isDecimalType && t.isDecimalType =>
+        // ORC can decode into a wider type than the file schema specifies. Keep the
+        // physical source type, but use the requested precision for overflow checks.
         val fromDataType = DecimalType(f.getDecimalMaxPrecision, -f.getScale)
-        val toDataType = DecimalType(t.getDecimalMaxPrecision, -t.getScale)
-        GpuCast.doCast(col, fromDataType, toDataType)
+        GpuCast.doCast(col, fromDataType, targetType)
 
       case (DType.STRING, DType.STRING) if originalFromDt.isInstanceOf[CharType] =>
         // Trim trailing whitespace off of output strings, to match CPU output.
@@ -446,6 +468,25 @@ object GpuOrcScan {
       // TODO more types, tracked in https://github.com/NVIDIA/spark-rapids/issues/5895
       case (f, t) =>
         throw new QueryExecutionException(s"Unsupported type casting: $f -> $t")
+    }
+  }
+
+  private[rapids] def rebaseAndEvolveSchemaWithRetryAndClose(
+      table: Table,
+      tableSchema: StructType,
+      readDataSchema: StructType,
+      isSchemaCaseSensitive: Boolean,
+      writerTimezone: String,
+      writerUsedProlepticGregorian: Boolean): Table = {
+    val spillableTable = closeOnExcept(table) { _ =>
+      SpillableTable(table, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    }
+    withRetryNoSplit(spillableTable) { attempt =>
+      val attemptTable = attempt.getTable()
+      val rebased = GpuOrcTimezoneUtils.rebaseOrcDateTime(
+        attemptTable, writerTimezone, writerUsedProlepticGregorian)
+      SchemaUtils.evolveSchemaIfNeededAndClose(rebased, tableSchema,
+        readDataSchema, isSchemaCaseSensitive, Some(castColumnTo))
     }
   }
 
@@ -459,46 +500,50 @@ object GpuOrcScan {
     if (GpuOverrides.isUTCTimezone(ZoneId.systemDefault())) {
       return seconds.incRefCount()
     }
-    withResource(Scalar.fromDouble(DateTimeConstants.MICROS_PER_SECOND)) { microsPerSecond =>
-      val localTimestamp = withResource(
-          Scalar.fromDouble(DateTimeConstants.MILLIS_PER_SECOND)) { millisPerSecond =>
-        withResource(seconds.mul(millisPerSecond, DType.FLOAT64)) { doubleMillis =>
-          withResource(doubleMillis.castTo(DType.INT64)) { localMillis =>
-            withResource(localMillis.bitCastTo(DType.TIMESTAMP_MILLISECONDS)) {
-              localMillisTimestamp =>
-              localMillisTimestamp.castTo(DType.TIMESTAMP_MICROSECONDS)
-            }
+    val doubleMillis = withResource(
+        Scalar.fromDouble(DateTimeConstants.MILLIS_PER_SECOND)) { millisPerSecond =>
+      seconds.mul(millisPerSecond, DType.FLOAT64)
+    }
+    val localMillis = withResource(doubleMillis) { doubleMillis =>
+      doubleMillis.castTo(DType.INT64)
+    }
+    val localTimestamp = withResource(localMillis) { localMillis =>
+      withResource(localMillis.bitCastTo(DType.TIMESTAMP_MILLISECONDS)) {
+        localMillisTimestamp =>
+          localMillisTimestamp.castTo(DType.TIMESTAMP_MICROSECONDS)
+      }
+    }
+    val offsetLookupMicros = withResource(localTimestamp) { localTimestamp =>
+      withResource(localTimestamp.bitCastTo(DType.INT64)) { localMicros =>
+        val rawOffsetMicros = TimeZone.getDefault.getRawOffset.toLong *
+          DateTimeConstants.MICROS_PER_MILLIS
+        withResource(Scalar.fromLong(rawOffsetMicros)) { rawOffset =>
+          localMicros.sub(rawOffset)
+        }
+      }
+    }
+    val offsetSeconds = withResource(offsetLookupMicros) { offsetLookupMicros =>
+      val localAtLookup = withResource(
+          offsetLookupMicros.castTo(DType.TIMESTAMP_MICROSECONDS)) { offsetLookupTimestamp =>
+        GpuTimeZoneDB.fromUtcTimestampToTimestamp(
+          offsetLookupTimestamp, ZoneId.systemDefault().normalized())
+      }
+      val offsetMicros = withResource(localAtLookup) { localAtLookup =>
+        withResource(localAtLookup.bitCastTo(DType.INT64)) { localAtLookupMicros =>
+          localAtLookupMicros.sub(offsetLookupMicros)
+        }
+      }
+      withResource(offsetMicros) { offsetMicros =>
+        withResource(offsetMicros.castTo(DType.FLOAT64)) { doubleOffsetMicros =>
+          withResource(Scalar.fromDouble(DateTimeConstants.MICROS_PER_SECOND)) {
+            microsPerSecond =>
+              doubleOffsetMicros.div(microsPerSecond, DType.FLOAT64)
           }
         }
       }
-      withResource(localTimestamp) { _ =>
-        withResource(localTimestamp.bitCastTo(DType.INT64)) { localMicros =>
-          val rawOffsetMicros = TimeZone.getDefault.getRawOffset.toLong *
-            DateTimeConstants.MICROS_PER_MILLIS
-          withResource(Scalar.fromLong(rawOffsetMicros)) { rawOffset =>
-            withResource(localMicros.sub(rawOffset)) { offsetLookupMicros =>
-              withResource(offsetLookupMicros.castTo(DType.TIMESTAMP_MICROSECONDS)) {
-                offsetLookupTimestamp =>
-                val localAtLookup = GpuTimeZoneDB.fromUtcTimestampToTimestamp(
-                  offsetLookupTimestamp, ZoneId.systemDefault().normalized())
-                withResource(localAtLookup) { _ =>
-                  withResource(localAtLookup.bitCastTo(DType.INT64)) { localAtLookupMicros =>
-                    val offsetSeconds = withResource(
-                        localAtLookupMicros.sub(offsetLookupMicros)) { offsetMicros =>
-                      withResource(offsetMicros.castTo(DType.FLOAT64)) { doubleOffsetMicros =>
-                        doubleOffsetMicros.div(microsPerSecond, DType.FLOAT64)
-                      }
-                    }
-                    withResource(offsetSeconds) { _ =>
-                      seconds.sub(offsetSeconds, DType.FLOAT64)
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
+    }
+    withResource(offsetSeconds) { offsetSeconds =>
+      seconds.sub(offsetSeconds, DType.FLOAT64)
     }
   }
 
@@ -640,6 +685,8 @@ case class GpuOrcMultiFilePartitionReaderFactory(
     queryUsesInputFile: Boolean)
   extends MultiFilePartitionReaderFactoryBase(sqlConf, broadcastedConf, rapidsConf) {
 
+  private val broadcastedFileIO = BroadcastedFileIO(rapidsConf, broadcastedConf)
+  private def fileIO: RapidsFileIO = broadcastedFileIO.fileIO
   private val debugDumpPrefix = rapidsConf.orcDebugDumpPrefix
   private val debugDumpAlways = rapidsConf.orcDebugDumpAlways
   private val maxNumFileProcessed = rapidsConf.maxNumOrcFilesParallel
@@ -650,6 +697,7 @@ case class GpuOrcMultiFilePartitionReaderFactory(
   private val combineThresholdSize = rapidsConf.getMultithreadedCombineThreshold
   private val combineWaitTime = rapidsConf.getMultithreadedCombineWaitTime
   private val keepReadsInOrder = rapidsConf.getMultithreadedReaderKeepOrder
+  private val skipReadEstimate = rapidsConf.skipReadEstimate(useChunkedReader)
 
   // we can't use the coalescing files reader when InputFileName, InputFileBlockStart,
   // or InputFileBlockLength because we are combining all the files into a single buffer
@@ -671,9 +719,9 @@ case class GpuOrcMultiFilePartitionReaderFactory(
     val combineConf = CombineConf(combineThresholdSize, combineWaitTime)
     val poolConf = poolConfBuilder.build()
     val reader = new MultiFileCloudOrcPartitionReader(
-      conf, files, dataSchema, readDataSchema, partitionSchema,
+      conf, fileIO, files, dataSchema, readDataSchema, partitionSchema,
       maxReadBatchSizeRows, maxReadBatchSizeBytes, targetBatchSizeBytes, maxGpuColumnSizeBytes,
-      useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes, poolConf,
+      useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate, poolConf,
       maxNumFileProcessed,
       debugDumpPrefix, debugDumpAlways, filters, filterHandler, metrics, ignoreMissingFiles,
       ignoreCorruptFiles, queryUsesInputFile, keepReadsInOrder, combineConf)
@@ -694,21 +742,26 @@ case class GpuOrcMultiFilePartitionReaderFactory(
    */
   override def buildBaseColumnarReaderForCoalescing(files: Array[PartitionedFile],
       conf: Configuration): PartitionReader[ColumnarBatch] = {
-    // Coalescing reading can't coalesce orc files with different compression kind, which means
-    // we must split the different compress files into different ColumnarBatch.
-    // So here try the best to group the same compression files together before hand.
-    val compressionAndStripes = LinkedHashMap[CompressionKind, ArrayBuffer[OrcSingleStripeMeta]]()
+    // Coalescing reading can't coalesce ORC files with different compression settings, which
+    // means we must split them into different ColumnarBatches. Try to group files with the same
+    // compression kind and block size together beforehand.
+    val compressionAndStripes =
+      LinkedHashMap[(CompressionKind, Int), ArrayBuffer[OrcSingleStripeMeta]]()
 
     metrics.getOrElse(FILTER_TIME, NoopMetric).ns {
       metrics.getOrElse(SCAN_TIME, NoopMetric).ns {
         files.foreach { file =>
           try {
-            val orcPartitionReaderContext = filterHandler.filterStripes(file, dataSchema,
+            val orcPartitionReaderContext = filterHandler.filterStripes(fileIO, file, dataSchema,
               readDataSchema, partitionSchema)
             // filterStripes returns null for an empty ORC file; it has no stripes to
             // contribute, so skip it (the single-file path uses an EmptyPartitionReader).
             if (orcPartitionReaderContext != null) {
-              compressionAndStripes.getOrElseUpdate(orcPartitionReaderContext.compressionKind,
+              val compressionKey = (orcPartitionReaderContext.compressionKind,
+                OrcCommonFunctions.compressionSizeForCombining(
+                  orcPartitionReaderContext.compressionKind,
+                  orcPartitionReaderContext.compressionSize))
+              compressionAndStripes.getOrElseUpdate(compressionKey,
                 new ArrayBuffer[OrcSingleStripeMeta]) ++=
                 orcPartitionReaderContext.blockIterator.map(block =>
                   OrcSingleStripeMeta(
@@ -724,6 +777,8 @@ case class GpuOrcMultiFilePartitionReaderFactory(
           } catch {
             case e: FileNotFoundException if ignoreMissingFiles =>
               logWarning(s"Skipped missing file: ${file.filePath}", e)
+            case e: FileNotFoundException =>
+              throw GpuFileNotFoundException(file.filePath.toString, e)
           }
         }
       }
@@ -734,7 +789,7 @@ case class GpuOrcMultiFilePartitionReaderFactory(
     new MultiFileOrcPartitionReader(conf, files, clippedStripes, readDataSchema,
       debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows, maxReadBatchSizeBytes,
       targetBatchSizeBytes, maxGpuColumnSizeBytes, useChunkedReader,
-      maxChunkedReaderMemoryUsageSizeBytes,
+      maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate,
       metrics, partitionSchema, poolConf, filterHandler.isCaseSensitive)
   }
 
@@ -759,6 +814,8 @@ case class GpuOrcPartitionReaderFactory(
     @transient params: Map[String, String])
   extends ShimFilePartitionReaderFactory(params) {
 
+  private val broadcastedFileIO = BroadcastedFileIO(rapidsConf, broadcastedConf)
+  private def fileIO: RapidsFileIO = broadcastedFileIO.fileIO
   private val isCaseSensitive = sqlConf.caseSensitiveAnalysis
   private val debugDumpPrefix = rapidsConf.orcDebugDumpPrefix
   private val debugDumpAlways = rapidsConf.orcDebugDumpAlways
@@ -773,6 +830,7 @@ case class GpuOrcPartitionReaderFactory(
     } else {
       0L
     }
+  private val skipReadEstimate = rapidsConf.skipReadEstimate(useChunkedReader)
   private val filterHandler = GpuOrcFileFilterHandler(sqlConf, metrics, broadcastedConf,
     pushedFilters, rapidsConf.isOrcFloatTypesToStringEnable)
 
@@ -784,7 +842,7 @@ case class GpuOrcPartitionReaderFactory(
 
   override def buildColumnarReader(partFile: PartitionedFile): PartitionReader[ColumnarBatch] = {
     val startTime = System.nanoTime()
-    val ctx = filterHandler.filterStripes(partFile, dataSchema, readDataSchema,
+    val ctx = filterHandler.filterStripes(fileIO, partFile, dataSchema, readDataSchema,
       partitionSchema)
     metrics.get(FILTER_TIME).foreach {
       _ += (System.nanoTime() - startTime)
@@ -794,70 +852,24 @@ case class GpuOrcPartitionReaderFactory(
     } else {
       val conf = broadcastedConf.value.value
       OrcConf.IS_SCHEMA_EVOLUTION_CASE_SENSITIVE.setBoolean(conf, isCaseSensitive)
-      val reader = new PartitionReaderWithBytesRead(new GpuOrcPartitionReader(conf, partFile, ctx,
+      val reader = new GpuOrcPartitionReader(conf, partFile, ctx,
         readDataSchema, debugDumpPrefix, debugDumpAlways,  maxReadBatchSizeRows,
         maxReadBatchSizeBytes, targetBatchSizeBytes,
-        useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes,
-        metrics, filterHandler.isCaseSensitive))
+        useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate,
+        metrics, filterHandler.isCaseSensitive)
       ColumnarPartitionReaderWithPartitionValues.newReader(partFile, reader, partitionSchema,
         maxGpuColumnSizeBytes)
     }
   }
 }
 
-/**
- * This class describes a stripe that will appear in the ORC output memory file.
- *
- * @param infoBuilder builder for output stripe info that has been populated with
- *                    all fields except those that can only be known when the file
- *                    is being written (e.g.: file offset, compressed footer length)
- * @param footer stripe footer
- * @param inputDataRanges input file ranges (based at file offset 0) of stripe data
- */
-case class OrcOutputStripe(
-    infoBuilder: OrcProto.StripeInformation.Builder,
-    footer: OrcProto.StripeFooter,
-    inputDataRanges: DiskRangeList)
-
-/**
- * This class holds fields needed to read and iterate over the OrcFile
- *
- * @param filePath  ORC file path
- * @param conf      the Hadoop configuration
- * @param fileSchema the schema of the whole ORC file
- * @param updatedReadSchema read schema mapped to the file's field names
- * @param evolution  infer and track the evolution between the schema as stored in the file and
- *                   the schema that has been requested by the reader.
- * @param fileTail   the ORC FileTail
- * @param compressionSize  the ORC compression size
- * @param compressionKind  the ORC compression type
- * @param readerOpts  options for creating a RecordReader.
- * @param blockIterator an iterator over the ORC output stripes
- * @param requestedMapping the optional requested column ids
- * @param writerTimezone the resolved writer timezone from ORC stripe footers
- * @param writerUsedProlepticGregorian whether the writer used the proleptic Gregorian calendar
- */
-case class OrcPartitionReaderContext(
-    filePath: Path,
-    conf: Configuration,
-    fileSchema: TypeDescription,
-    updatedReadSchema: TypeDescription,
-    evolution: SchemaEvolution,
-    fileTail: OrcProto.FileTail,
-    compressionSize: Int,
-    compressionKind: CompressionKind,
-    readerOpts: Reader.Options,
-    blockIterator: BufferedIterator[OrcOutputStripe],
-    requestedMapping: Option[Array[Int]],
-    writerTimezone: ZoneId,
-    writerUsedProlepticGregorian: Boolean)
-
 case class OrcBlockMetaForSplitCheck(
     filePath: Path,
     typeDescription: TypeDescription,
     compressionKind: CompressionKind,
+    compressionSize: Int,
     requestedMapping: Option[Array[Int]],
-    writerTimezone: ZoneId,
+    writerTimezone: String,
     writerUsedProlepticGregorian: Boolean) {
 }
 
@@ -867,6 +879,7 @@ object OrcBlockMetaForSplitCheck {
       singleBlockMeta.filePath,
       singleBlockMeta.schema.schema,
       singleBlockMeta.dataBlock.stripeMeta.ctx.compressionKind,
+      singleBlockMeta.dataBlock.stripeMeta.ctx.compressionSize,
       singleBlockMeta.extraInfo.requestedMapping,
       singleBlockMeta.extraInfo.writerTimezone,
       singleBlockMeta.extraInfo.writerUsedProlepticGregorian)
@@ -874,11 +887,32 @@ object OrcBlockMetaForSplitCheck {
 
   def apply(filePathStr: String, typeDescription: TypeDescription,
       compressionKind: CompressionKind,
+      compressionSize: Int,
       requestedMapping: Option[Array[Int]],
-      writerTimezone: ZoneId,
+      writerTimezone: String,
       writerUsedProlepticGregorian: Boolean): OrcBlockMetaForSplitCheck = {
     OrcBlockMetaForSplitCheck(new Path(new URI(filePathStr)), typeDescription,
-      compressionKind, requestedMapping, writerTimezone, writerUsedProlepticGregorian)
+      compressionKind, compressionSize, requestedMapping, writerTimezone,
+      writerUsedProlepticGregorian)
+  }
+}
+
+private[rapids] object OrcCommonFunctions {
+  def compressionSizeForCombining(
+      compressionKind: CompressionKind,
+      compressionSize: Int): Int = {
+    if (compressionKind == CompressionKind.NONE) 0 else compressionSize
+  }
+
+  def buildPostscript(
+      sourcePostscript: OrcProto.PostScript,
+      footerLength: Long): OrcProto.PostScript = {
+    OrcProto.PostScript.newBuilder(sourcePostscript)
+      .setFooterLength(footerLength)
+      .setMetadataLength(0)
+      // Stripe statistics are not copied into the synthetic file.
+      .clearStripeStatisticsLength()
+      .build()
   }
 }
 
@@ -966,10 +1000,8 @@ trait OrcCommonFunctions extends OrcCodecWritingHelper { self: FilePartitionRead
 
     // 2) Write the PostScript (uncompressed)
     val footerLen = outStream.getPos - posBeforeFooter
-    val postscript = OrcProto.PostScript.newBuilder(ctx.fileTail.getPostscript)
-      .setFooterLength(footerLen)
-      .setMetadataLength(0)
-      .build()
+    val postscript =
+      OrcCommonFunctions.buildPostscript(ctx.fileTail.getPostscript, footerLen)
     postscript.writeTo(outStream)
     val postScriptLength = outStream.getPos - posBeforeFooter - footerLen
     if (postScriptLength > 255) {
@@ -1022,6 +1054,17 @@ trait OrcCommonFunctions extends OrcCodecWritingHelper { self: FilePartitionRead
     buffer.toArray
   }
 
+  private def hasDottedFieldName(schema: TypeDescription): Boolean = {
+    schema.getCategory match {
+      case TypeDescription.Category.STRUCT =>
+        schema.getFieldNames.asScala.exists(_.contains(".")) ||
+          schema.getChildren.asScala.exists(hasDottedFieldName)
+      case TypeDescription.Category.LIST | TypeDescription.Category.MAP =>
+        schema.getChildren.asScala.exists(hasDottedFieldName)
+      case _ => false
+    }
+  }
+
   def getORCOptionsAndSchema(
       memFileSchema: TypeDescription,
       requestedMapping: Option[Array[Int]],
@@ -1029,17 +1072,25 @@ trait OrcCommonFunctions extends OrcCodecWritingHelper { self: FilePartitionRead
     val tableSchema = buildReaderSchema(memFileSchema, requestedMapping)
     val includedColumns = tableSchema.getFieldNames.asScala.toSeq
     val decimal128Fields = filterDecimal128Fields(includedColumns.toArray, readDataSchema)
-    val parseOpts = ORCOptions.builder()
+    val builder = ORCOptions.builder()
       .withTimeUnit(DType.TIMESTAMP_MICROSECONDS)
       .withNumPyTypes(false)
-      .includeColumn(includedColumns: _*)
-      .decimal128Column(decimal128Fields: _*)
       // Read timestamps as UTC, ignoring the writer timezone in stripe footers.
       // Date/time rebase is done externally via GpuOrcTimezoneUtils.rebaseOrcDateTime,
       // which handles legacy dates and both same-TZ and cross-TZ timestamps, including DST.
       .ignoreTimezoneInStripeFooter()
-      .build()
-    (parseOpts, tableSchema)
+    // Decimal overrides also use flattened paths, so a literal dot can widen an unrelated
+    // decimal (e.g. a.b at precision 15 beside "a.b" at precision 25). Let cuDF infer widths
+    // from the prepared footer in that case; schema evolution still handles requested casts.
+    if (decimal128Fields.nonEmpty && !hasDottedFieldName(tableSchema)) {
+      builder.decimal128Column(decimal128Fields: _*)
+    }
+    // The in-memory footer already has tableSchema's columns in the required order.
+    // Avoid cuDF's ambiguous dotted-path name selector for literal dotted root names.
+    if (!includedColumns.exists(_.contains("."))) {
+      builder.includeColumn(includedColumns: _*)
+    }
+    (builder.build(), tableSchema)
   }
 
   protected final def isNeedToSplitDataBlock(
@@ -1055,6 +1106,17 @@ trait OrcCommonFunctions extends OrcCodecWritingHelper { self: FilePartitionRead
     if (nextMeta.compressionKind != curMeta.compressionKind) {
       logInfo(s"ORC File compression for the next file ${nextMeta.filePath}" +
         s" doesn't match current ${curMeta.filePath}, splitting it into another batch!")
+      return true
+    }
+
+    val currentCompressionSize = OrcCommonFunctions.compressionSizeForCombining(
+      curMeta.compressionKind, curMeta.compressionSize)
+    val nextCompressionSize = OrcCommonFunctions.compressionSizeForCombining(
+      nextMeta.compressionKind, nextMeta.compressionSize)
+    if (nextCompressionSize != currentCompressionSize) {
+      logInfo(s"ORC compression block size for the next file ${nextMeta.filePath} " +
+        s"(${nextMeta.compressionSize}) doesn't match current ${curMeta.filePath} " +
+        s"(${curMeta.compressionSize}), splitting it into another batch!")
       return true
     }
 
@@ -1079,8 +1141,9 @@ trait OrcCommonFunctions extends OrcCodecWritingHelper { self: FilePartitionRead
       return true
     }
 
-    if (!GpuOrcTimezoneUtils.writerTimezonesShareRules(
-        Seq(curMeta.writerTimezone, nextMeta.writerTimezone))) {
+    val writerTimezones = Seq(curMeta.writerTimezone, nextMeta.writerTimezone)
+      .map(GpuOrcTimezoneUtils.resolveWriterTimezone)
+    if (!GpuOrcTimezoneUtils.writerTimezonesShareRules(writerTimezones)) {
       // Compare the resolved timezones by rule-equivalence so semantically equivalent IDs
       // across files don't trigger a spurious split. Mirrors the intra-file check in
       // buildOutputStripes.
@@ -1136,7 +1199,8 @@ trait OrcPartitionReaderBase extends OrcCommonFunctions with Logging
   def populateCurrentBlockChunk(
       blockIterator: BufferedIterator[OrcOutputStripe],
       maxReadBatchSizeRows: Int,
-      maxReadBatchSizeBytes: Long): Seq[OrcOutputStripe] = {
+      maxReadBatchSizeBytes: Long,
+      skipReadEstimate: Boolean): Seq[OrcOutputStripe] = {
     val currentChunk = new ArrayBuffer[OrcOutputStripe]
 
     var numRows: Long = 0
@@ -1152,8 +1216,14 @@ trait OrcPartitionReaderBase extends OrcCommonFunctions with Logging
         }
         if (numRows == 0 ||
           numRows + peekedStripe.infoBuilder.getNumberOfRows <= maxReadBatchSizeRows) {
-          val estimatedBytes = GpuBatchUtils.estimateGpuMemory(readDataSchema,
-            peekedStripe.infoBuilder.getNumberOfRows)
+          // A chunked reader bounds its own GPU memory usage, so the estimate is redundant
+          // there. See spark.rapids.sql.reader.useReadEstimateFromSchema.
+          val estimatedBytes = if (skipReadEstimate) {
+            0L
+          } else {
+            GpuBatchUtils.estimateGpuMemory(readDataSchema,
+              peekedStripe.infoBuilder.getNumberOfRows)
+          }
           if (numBytes == 0 || numBytes + estimatedBytes <= maxReadBatchSizeBytes) {
             currentChunk += blockIterator.next()
             numRows += currentChunk.last.infoBuilder.getNumberOfRows
@@ -1286,6 +1356,7 @@ trait OrcPartitionReaderBase extends OrcCommonFunctions with Logging
  * @param useChunkedReader whether to read Parquet by chunks or read all at once
  * @param maxChunkedReaderMemoryUsageSizeBytes soft limit on the number of bytes of internal memory
  *                                             usage that the reader will use
+ * @param skipReadEstimate whether to ignore the schema based GPU memory estimate for a batch
  * @param execMetrics metrics to update during read
  * @param isCaseSensitive whether the name check should be case sensitive or not
  */
@@ -1301,6 +1372,7 @@ class GpuOrcPartitionReader(
     targetBatchSizeBytes: Long,
     useChunkedReader: Boolean,
     maxChunkedReaderMemoryUsageSizeBytes: Long,
+    skipReadEstimate: Boolean,
     execMetrics : Map[String, GpuMetric],
     isCaseSensitive: Boolean) extends FilePartitionReaderBase(conf, execMetrics)
   with OrcPartitionReaderBase {
@@ -1326,7 +1398,7 @@ class GpuOrcPartitionReader(
   private def readBatches(): Iterator[ColumnarBatch] = {
     NvtxRegistry.ORC_READ_BATCHES {
       val currentStripes = populateCurrentBlockChunk(ctx.blockIterator, maxReadBatchSizeRows,
-        maxReadBatchSizeBytes)
+        maxReadBatchSizeBytes, skipReadEstimate)
       if (ctx.updatedReadSchema.isEmpty) {
         // not reading any data, so return a degenerate ColumnarBatch with the row count
         val numRows = currentStripes.map(_.infoBuilder.getNumberOfRows).sum.toInt
@@ -1386,7 +1458,7 @@ private object OrcTools {
       metrics: Map[String, GpuMetric]): GpuOrcDataReader = {
     val fs = ctx.filePath.getFileSystem(ctx.conf)
     buildDataReader(ctx.compressionSize, ctx.compressionKind, ctx.fileSchema, ctx.readerOpts,
-      ctx.filePath, fs, ctx.conf, metrics)
+      ctx.filePath, ctx.inputFile, fs, ctx.conf, metrics)
   }
 
   /** Build a GPU ORC data reader */
@@ -1396,6 +1468,7 @@ private object OrcTools {
       fileSchema: TypeDescription,
       readerOpts: Reader.Options,
       filePath: Path,
+      inputFile: RapidsInputFile,
       fs: FileSystem,
       conf: Configuration,
       metrics: Map[String, GpuMetric]): GpuOrcDataReader = {
@@ -1415,7 +1488,7 @@ private object OrcTools {
           .withPath(filePath)
           .withZeroCopy(zeroCopy)
           .withMaxDiskRangeChunkLimit(maxDiskRangeChunkLimit)
-          .build(), conf, metrics)
+          .build(), inputFile, metrics)
     reader.open()
     reader
   }
@@ -1454,8 +1527,10 @@ private case class GpuOrcFileFilterHandler(
     isOrcFloatTypesToStringEnable: Boolean) {
 
   private[rapids] val isCaseSensitive = sqlConf.caseSensitiveAnalysis
+  private val orcFilterPushDown = sqlConf.orcFilterPushDown
 
   def filterStripes(
+      fileIO: RapidsFileIO,
       partFile: PartitionedFile,
       dataSchema: StructType,
       readDataSchema: StructType,
@@ -1466,9 +1541,10 @@ private case class GpuOrcFileFilterHandler(
 
     val filePath = new Path(new URI(partFile.filePath.toString()))
     val fs = filePath.getFileSystem(conf)
+    val inputFile = fileIO.newInputFile(filePath)
     val orcFileReaderOpts = OrcFile.readerOptions(conf)
         .filesystem(fs)
-        .orcTail(GpuOrcFileFilterHandler.getOrcTail(filePath, fs, conf,  metrics))
+        .orcTail(GpuOrcFileFilterHandler.getOrcTail(filePath, inputFile, metrics))
 
     // After getting the necessary information from ORC reader, we must close the ORC reader
     OrcShims.withReader(OrcFile.createReader(filePath, orcFileReaderOpts)) { orcReader =>
@@ -1506,11 +1582,11 @@ private case class GpuOrcFileFilterHandler(
         val readerOpts = buildOrcReaderOpts(taskConf, orcReader, partFile, fullSchema)
 
         withResource(OrcTools.buildDataReader(orcReader.getCompressionSize,
-          orcReader.getCompressionKind, orcReader.getSchema, readerOpts, filePath, fs, taskConf,
-          metrics)) {
+          orcReader.getCompressionKind, orcReader.getSchema, readerOpts, filePath, inputFile, fs,
+          taskConf, metrics)) {
           dataReader =>
-            new GpuOrcPartitionReaderUtils(filePath, taskConf, partFile, orcFileReaderOpts,
-              orcReader, readerOpts, dataReader, requestedMapping,
+            new GpuOrcPartitionReaderUtils(filePath, inputFile, taskConf, partFile,
+              orcFileReaderOpts, orcReader, readerOpts, dataReader, requestedMapping,
               readDataSchema.exists(f =>
                 GpuOverrides.isOrContainsTimestamp(f.dataType))).getOrcPartitionReaderContext
         }
@@ -1525,9 +1601,11 @@ private case class GpuOrcFileFilterHandler(
       fullSchema: StructType): Reader.Options = {
     val readerOpts = OrcInputFormat.buildOptions(
       conf, orcReader, partFile.start, partFile.length)
-    // create the search argument if we have pushed filters
-    OrcFiltersWrapper.createFilter(fullSchema, pushedFilters).foreach { f =>
-      readerOpts.searchArgument(f, fullSchema.fieldNames)
+    // Spark can pass pushed filters even when ORC predicate pushdown is disabled.
+    if (orcFilterPushDown) {
+      OrcFiltersWrapper.createFilter(fullSchema, pushedFilters).foreach { f =>
+        readerOpts.searchArgument(f, fullSchema.fieldNames)
+      }
     }
     readerOpts
   }
@@ -1537,6 +1615,7 @@ private case class GpuOrcFileFilterHandler(
    */
   private class GpuOrcPartitionReaderUtils(
       filePath: Path,
+      inputFile: RapidsInputFile,
       conf: Configuration,
       partFile: PartitionedFile,
       orcFileReaderOpts: OrcFile.ReaderOptions,
@@ -1556,6 +1635,8 @@ private case class GpuOrcFileFilterHandler(
 
       val (updatedReadSchema, fileIncluded) = checkSchemaCompatibility(orcReader.getSchema,
         readerOpts.getSchema, isCaseSensitive, isOrcFloatTypesToStringEnable)
+      val memFileIncluded = resolveMemFileIncluded(fileIncluded, requestedMapping)
+      GpuOrcScan.failIfRequestedColumnsAreEncrypted(orcReader, memFileIncluded)
       // GPU has its own read schema, so unset the reader include to read all the columns
       // specified by its read schema.
       readerOpts.include(null)
@@ -1569,12 +1650,11 @@ private case class GpuOrcFileFilterHandler(
         s.getOffset >= partFile.start && s.getOffset < partFile.start + partFile.length)
       val (stripes, writerTz) = buildOutputStripes(splitStripes.toSeq, evolution,
         sargApp, sargColumns, OrcConf.IGNORE_NON_UTF8_BLOOM_FILTERS.getBoolean(conf),
-        orcReader.getWriterVersion, updatedReadSchema,
-        resolveMemFileIncluded(fileIncluded, requestedMapping))
+        orcReader.getWriterVersion, updatedReadSchema, memFileIncluded)
       OrcPartitionReaderContext(filePath, conf, orcReader.getSchema, updatedReadSchema, evolution,
         orcReader.getFileTail, orcReader.getCompressionSize, orcReader.getCompressionKind,
         readerOpts, stripes.iterator.buffered, requestedMapping, writerTz,
-        writerUsedProlepticGregorian)
+        writerUsedProlepticGregorian, inputFile)
     }
 
     /**
@@ -1650,27 +1730,29 @@ private case class GpuOrcFileFilterHandler(
         ignoreNonUtf8BloomFilter: Boolean,
         writerVersion: OrcFile.WriterVersion,
         updatedReadSchema: TypeDescription,
-        fileIncluded: Array[Boolean]): (Seq[OrcOutputStripe], ZoneId) = {
+        fileIncluded: Array[Boolean]): (Seq[OrcOutputStripe], String) = {
       val columnMapping = columnRemap(fileIncluded)
       val outputStripes = OrcShims.filterStripes(stripes, conf, orcReader, dataReader,
         buildOutputStripe, evolution,
         sargApp, sargColumns, ignoreNonUtf8BloomFilter,
         writerVersion, fileIncluded, columnMapping).toSeq
-      val distinctTzs = if (needsTimezoneRebase) {
+      val distinctTzIds = if (needsTimezoneRebase) {
         outputStripes.map { stripe =>
           if (stripe.footer.hasWriterTimezone) stripe.footer.getWriterTimezone else ""
-        }.distinct.map(GpuOrcTimezoneUtils.resolveWriterTimezone)
+        }.distinct
       } else {
         Seq.empty
       }
       // Compare the resolved timezones by rule-equivalence so semantically equivalent IDs
       // across stripes don't trigger a spurious failure.
-      val writerTz = distinctTzs.headOption.getOrElse(ZoneId.systemDefault())
-      if (!GpuOrcTimezoneUtils.writerTimezonesShareRules(distinctTzs)) {
+      val resolvedTzs = distinctTzIds.map(GpuOrcTimezoneUtils.resolveWriterTimezone)
+      val writerTz = distinctTzIds.headOption.filter(_.nonEmpty)
+        .getOrElse(ZoneId.systemDefault().getId)
+      if (!GpuOrcTimezoneUtils.writerTimezonesShareRules(resolvedTzs)) {
         throw new IOException(
           s"ORC file has stripes with different writer timezones: " +
-          s"${distinctTzs.mkString(", ")}. This is not supported on GPU. Set " +
-          s"spark.rapids.sql.format.orc.read.enabled=false to fall back to the CPU ORC reader.")
+          s"${distinctTzIds.mkString(", ")}. This is not supported on GPU. Set " +
+          s"spark.cudf.sql.format.orc.read.enabled=false to fall back to the CPU ORC reader.")
       }
       (outputStripes, writerTz)
     }
@@ -1994,11 +2076,8 @@ private object GpuOrcFileFilterHandler {
 
   private def getOrcTail(
       filePath: Path,
-      fs: FileSystem,
-      conf: Configuration,
+      inputFile: RapidsInputFile,
       metrics: Map[String, GpuMetric]): OrcTail = {
-    val fileIO = new HadoopFileIO(conf)
-    val inputFile = fileIO.newInputFile(filePath)
     val cachedFooter = FileCache.get.getFooter(inputFile)
     val bb = cachedFooter.map { hmb =>
       // ORC can only deal with on-heap buffers
@@ -2103,10 +2182,6 @@ private object GpuOrcFileFilterHandler {
       inputFile: RapidsInputFile,
       filePath: Path,
       length: Int): Array[Byte] = {
-    val scheme = filePath.toUri.getScheme
-    if (scheme != null && scheme.startsWith("s3")) {
-      GpuTaskMetrics.get.recordPerfioS3BackendOnce()
-    }
     try {
       withResource(HostMemoryBuffer.allocate(length, false)) { hmb =>
         inputFile.readTail(length, hmb)
@@ -2238,6 +2313,7 @@ private object GpuOrcFileFilterHandler {
  * @param useChunkedReader whether to read Parquet by chunks or read all at once
  * @param maxChunkedReaderMemoryUsageSizeBytes soft limit on the number of bytes of internal memory
  *                                             usage that the reader will use
+ * @param skipReadEstimate whether to ignore the schema based GPU memory estimate for a batch
  * @param poolConf thread pool configurations
  * @param maxNumFileProcessed threshold to control the maximum file number to be
  *                            submitted to threadpool
@@ -2251,6 +2327,7 @@ private object GpuOrcFileFilterHandler {
  */
 class MultiFileCloudOrcPartitionReader(
     override val conf: Configuration,
+    fileIO: RapidsFileIO,
     files: Array[PartitionedFile],
     dataSchema: StructType,
     override val readDataSchema: StructType,
@@ -2261,6 +2338,7 @@ class MultiFileCloudOrcPartitionReader(
     maxGpuColumnSizeBytes: Long,
     useChunkedReader: Boolean,
     maxChunkedReaderMemoryUsageSizeBytes: Long,
+    skipReadEstimate: Boolean,
     poolConf: ThreadPoolConf,
     maxNumFileProcessed: Int,
     override val debugDumpPrefix: Option[String],
@@ -2296,8 +2374,9 @@ class MultiFileCloudOrcPartitionReader(
       override val bytesRead: Long,
       updatedReadSchema: TypeDescription,
       compressionKind: CompressionKind,
+      compressionSize: Int,
       requestedMapping: Option[Array[Int]],
-      writerTimezone: ZoneId,
+      writerTimezone: String,
       writerUsedProlepticGregorian: Boolean,
       override val allPartValues: Option[Array[(Long, InternalRow)]] = None)
     extends HostMemoryBuffersWithMetaDataBase
@@ -2337,7 +2416,7 @@ class MultiFileCloudOrcPartitionReader(
 
       val hostBuffers = new ArrayBuffer[SingleHMBAndMeta]
       val filterStartTime = System.nanoTime()
-      val ctx = filterHandler.filterStripes(partFile, dataSchema, readDataSchema,
+      val ctx = filterHandler.filterStripes(fileIO, partFile, dataSchema, readDataSchema,
         partitionSchema)
       val filterTime = System.nanoTime() - filterStartTime
       val bufferTimeStart = System.nanoTime()
@@ -2364,7 +2443,7 @@ class MultiFileCloudOrcPartitionReader(
             } else {
               while (blockChunkIter.hasNext) {
                 val blocksToRead = populateCurrentBlockChunk(blockChunkIter, maxReadBatchSizeRows,
-                  maxReadBatchSizeBytes)
+                  maxReadBatchSizeBytes, skipReadEstimate)
                 val (hostBuf, bufSize) = readPartFile(ctx, blocksToRead)
                 val numRows = blocksToRead.map(_.infoBuilder.getNumberOfRows).sum
                 val metas = blocksToRead.map(b => OrcDataStripe(OrcStripeWithMeta(b, ctx)))
@@ -2379,8 +2458,8 @@ class MultiFileCloudOrcPartitionReader(
                 HostMemoryEmptyMetaData(partFile, 0, bytesRead, readDataSchema)
               } else {
                 HostMemoryBuffersWithMetaData(partFile, hostBuffers.toArray, bytesRead,
-                  ctx.updatedReadSchema, ctx.compressionKind, ctx.requestedMapping,
-                  ctx.writerTimezone, ctx.writerUsedProlepticGregorian)
+                  ctx.updatedReadSchema, ctx.compressionKind, ctx.compressionSize,
+                  ctx.requestedMapping, ctx.writerTimezone, ctx.writerUsedProlepticGregorian)
               }
             }
           }
@@ -2511,7 +2590,7 @@ class MultiFileCloudOrcPartitionReader(
       isCaseSensitive: Boolean,
       partedFile: PartitionedFile,
       allPartValues: Option[Array[(Long, InternalRow)]],
-      writerTimezone: ZoneId,
+      writerTimezone: String,
       writerUsedProlepticGregorian: Boolean) : Iterator[ColumnarBatch] = {
     val (parseOpts, tableSchema) = closeOnExcept(hostBuffer) { _ =>
       getORCOptionsAndSchema(memFileSchema, requestedMapping, readDataSchema)
@@ -2662,11 +2741,12 @@ class MultiFileCloudOrcPartitionReader(
       nextMeta: HostMemoryBuffersWithMetaData): Boolean = {
     isNeedToSplitDataBlock(
       OrcBlockMetaForSplitCheck(curMeta.partitionedFile.filePath.toString(),
-        curMeta.updatedReadSchema, curMeta.compressionKind, curMeta.requestedMapping,
-        curMeta.writerTimezone, curMeta.writerUsedProlepticGregorian),
+        curMeta.updatedReadSchema, curMeta.compressionKind, curMeta.compressionSize,
+        curMeta.requestedMapping, curMeta.writerTimezone, curMeta.writerUsedProlepticGregorian),
       OrcBlockMetaForSplitCheck(nextMeta.partitionedFile.filePath.toString(),
-        nextMeta.updatedReadSchema, nextMeta.compressionKind, nextMeta.requestedMapping,
-        nextMeta.writerTimezone, nextMeta.writerUsedProlepticGregorian))
+        nextMeta.updatedReadSchema, nextMeta.compressionKind, nextMeta.compressionSize,
+        nextMeta.requestedMapping, nextMeta.writerTimezone,
+        nextMeta.writerUsedProlepticGregorian))
   }
 
   private def computeCombinedHmbMeta(
@@ -2778,12 +2858,6 @@ trait OrcCodecWritingHelper {
   }
 }
 
-// Orc schema wrapper
-private case class OrcSchemaWrapper(schema: TypeDescription) extends SchemaBase {
-
-  override def isEmpty: Boolean = schema.getFieldNames.isEmpty
-}
-
 case class OrcStripeWithMeta(stripe: OrcOutputStripe, ctx: OrcPartitionReaderContext)
     extends OrcCodecWritingHelper {
 
@@ -2809,12 +2883,6 @@ private[rapids] case class OrcDataStripe(stripeMeta: OrcStripeWithMeta) extends 
 
   override def getBlockSize: Long = stripeMeta.stripeLength
 }
-
-/** Orc extra information containing the requested column ids for the current coalescing stripes */
-case class OrcExtraInfo(
-    requestedMapping: Option[Array[Int]],
-    writerTimezone: ZoneId,
-    writerUsedProlepticGregorian: Boolean) extends ExtraInfo
 
 // Contains meta about a single stripe of an ORC file
 private case class OrcSingleStripeMeta(
@@ -2842,6 +2910,7 @@ private case class OrcSingleStripeMeta(
  * @param useChunkedReader      whether to read Parquet by chunks or read all at once
  * @param maxChunkedReaderMemoryUsageSizeBytes soft limit on the number of bytes of internal memory
  *                                             usage that the reader will use
+ * @param skipReadEstimate      whether to ignore the schema based GPU memory estimate for a batch
  * @param execMetrics           metrics
  * @param partitionSchema       schema of partitions
  * @param poolConf              the thread pool configuration
@@ -2860,13 +2929,14 @@ class MultiFileOrcPartitionReader(
     maxGpuColumnSizeBytes: Long,
     useChunkedReader: Boolean,
     maxChunkedReaderMemoryUsageSizeBytes: Long,
+    skipReadEstimate: Boolean,
     execMetrics: Map[String, GpuMetric],
     partitionSchema: StructType,
     poolConf: ThreadPoolConf,
     isCaseSensitive: Boolean)
   extends MultiFileCoalescingPartitionReaderBase(conf, clippedStripes,
-    partitionSchema, maxReadBatchSizeRows, maxReadBatchSizeBytes, maxGpuColumnSizeBytes,
-    poolConf, execMetrics)
+    partitionSchema, maxReadBatchSizeRows, maxReadBatchSizeBytes, targetBatchSizeBytes,
+    maxGpuColumnSizeBytes, skipReadEstimate, poolConf, execMetrics)
     with OrcCommonFunctions {
 
   // implicit to convert SchemaBase to Orc TypeDescription
@@ -3107,7 +3177,7 @@ object MakeOrcTableProducer extends Logging {
       splits: Array[PartitionedFile],
       debugDumpPrefix: Option[String],
       debugDumpAlways: Boolean,
-      writerTimezone: ZoneId,
+      writerTimezone: String,
       writerUsedProlepticGregorian: Boolean
   ): GpuDataProducer[Table] = {
     debugDumpPrefix.foreach { prefix =>
@@ -3149,10 +3219,10 @@ object MakeOrcTableProducer extends Logging {
         }
       }
       metrics(NUM_OUTPUT_BATCHES) += 1
-      val rebased = GpuOrcTimezoneUtils.rebaseOrcDateTime(
-        table, writerTimezone, writerUsedProlepticGregorian)
-      val evolvedSchemaTable = SchemaUtils.evolveSchemaIfNeededAndClose(rebased, tableSchema,
-        readDataSchema, isSchemaCaseSensitive, Some(GpuOrcScan.castColumnTo))
+      val evolvedSchemaTable = GpuOrcScan.rebaseAndEvolveSchemaWithRetryAndClose(
+        table, tableSchema, readDataSchema, isSchemaCaseSensitive,
+        writerTimezone, writerUsedProlepticGregorian)
+      GpuMetric.recordOutputBatchBytes(evolvedSchemaTable, metrics.get(GPU_OUTPUT_BATCH_BYTES))
       new SingleGpuDataProducer(evolvedSchemaTable)
     }
   }
@@ -3173,7 +3243,7 @@ case class OrcTableReader(
     splits: Array[PartitionedFile],
     debugDumpPrefix: Option[String],
     debugDumpAlways: Boolean,
-    writerTimezone: ZoneId,
+    writerTimezone: String,
     writerUsedProlepticGregorian: Boolean) extends GpuDataProducer[Table] with Logging {
 
   private[this] val reader = new ORCChunkedReader(chunkSizeByteLimit,
@@ -3210,10 +3280,11 @@ case class OrcTableReader(
       }
     }
     metrics(NUM_OUTPUT_BATCHES) += 1
-    val rebased = GpuOrcTimezoneUtils.rebaseOrcDateTime(
-      table, writerTimezone, writerUsedProlepticGregorian)
-    SchemaUtils.evolveSchemaIfNeededAndClose(rebased, catalystTableSchema,
-      readDataSchema, isSchemaCaseSensitive, Some(GpuOrcScan.castColumnTo))
+    val evolvedSchemaTable = GpuOrcScan.rebaseAndEvolveSchemaWithRetryAndClose(
+      table, catalystTableSchema, readDataSchema, isSchemaCaseSensitive,
+      writerTimezone, writerUsedProlepticGregorian)
+    GpuMetric.recordOutputBatchBytes(evolvedSchemaTable, metrics.get(GPU_OUTPUT_BATCH_BYTES))
+    evolvedSchemaTable
   }
 
   override def close(): Unit = {

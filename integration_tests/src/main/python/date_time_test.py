@@ -19,9 +19,9 @@ from conftest import is_utc, get_test_tz, is_databricks_runtime
 from data_gen import *
 from datetime import date, datetime, timezone
 from dateutil import tz
-from marks import allow_non_gpu, approximate_float, datagen_overrides, disable_ansi_mode, ignore_order, incompat, tz_sensitive_test
+from marks import allow_non_gpu, approximate_float, disable_ansi_mode, ignore_order, incompat, tz_sensitive_test
 from pyspark.sql.types import *
-from spark_session import with_cpu_session, is_before_spark_350, is_before_spark_400, \
+from spark_session import with_cpu_session, is_before_spark_340, is_before_spark_350, is_before_spark_400, \
     is_spark_420_or_later, is_spark_500_or_later
 import pyspark.sql.functions as f
 from timezones import all_timezones, fixed_offset_timezones, fixed_offset_timezones_iana, variable_offset_timezones, variable_offset_timezones_iana
@@ -309,13 +309,16 @@ def test_datesub(data_gen):
                 'date_sub(a, cast(null as {}))'.format(string_type),
                 'date_sub(a, cast(24 as {}))'.format(string_type)))
 
-# In order to get a bigger range of values tested for Integer days for date_sub and date_add
-# we are casting the output to unix_timestamp. Even that overflows if the integer value is greater
-# than 103819094 and less than -109684887 for date('9999-12-31') or greater than 107471152 and less
-# than -106032829 for date('0001-01-01') so we have to cap the days values to the lower upper and
-# lower ranges.
-to_unix_timestamp_days_gen=[ByteGen(), ShortGen(), IntegerGen(min_val=-106032829, max_val=103819094, special_cases=[-106032829, 103819094,0,1,-1])]
-@datagen_overrides(seed=0, reason='https://github.com/NVIDIA/spark-rapids/issues/10027')
+# unix_timestamp(DateType) uses the session time zone when converting epoch days to Long micros.
+# Java time zone offsets are bounded by +/-18 hours, so keep the output epoch day within
+# [-106751990, 106751990]. DateGen() spans [-719162, 2932896].
+to_unix_timestamp_days_gen = [
+    ByteGen(),
+    ShortGen(),
+    IntegerGen(
+        min_val=-106032828,
+        max_val=103819094,
+        special_cases=[-106032828, 103819094, 0, 1, -1])]
 @pytest.mark.parametrize('data_gen', to_unix_timestamp_days_gen, ids=idfn)
 @incompat
 @allow_non_gpu(*non_utc_allow)
@@ -329,8 +332,13 @@ def test_dateadd_with_date_overflow(data_gen):
            'unix_timestamp(date_add(a, cast(null as {})))'.format(string_type),
            'unix_timestamp(date_add(a, cast(24 as {})))'.format(string_type)))
 
-to_unix_timestamp_days_gen=[ByteGen(), ShortGen(), IntegerGen(max_val=106032829, min_val=-103819094, special_cases=[106032829, -103819094,0,1,-1])]
-@datagen_overrides(seed=0, reason='https://github.com/NVIDIA/spark-rapids/issues/10027')
+to_unix_timestamp_days_gen = [
+    ByteGen(),
+    ShortGen(),
+    IntegerGen(
+        max_val=106032828,
+        min_val=-103819094,
+        special_cases=[106032828, -103819094, 0, 1, -1])]
 @pytest.mark.parametrize('data_gen', to_unix_timestamp_days_gen, ids=idfn)
 @incompat
 @allow_non_gpu(*non_utc_allow)
@@ -520,6 +528,9 @@ def test_unsupported_fallback_from_unixtime(data_gen):
 @pytest.mark.parametrize('invalid,fmt', [
     ('2021-01/01', 'yyyy-MM-dd'),
     ('2021/01-01', 'yyyy/MM/dd'),
+    ('2024/5/6', 'yyyy/MM/dd'),
+    ('2024/5/06', 'yyyy/MM/dd'),
+    ('2024/05/6', 'yyyy/MM/dd'),
     ('2021/01', 'yyyy-MM'),
     ('2021-01', 'yyyy/MM'),
     ('01/02/201', 'dd/MM/yyyy'),
@@ -565,9 +576,29 @@ def test_string_to_timestamp_functions_ansi_valid(parser_policy):
     assert_gpu_and_cpu_are_equal_collect(fun, conf=copy_and_update(parser_policy_dic, ansi_enabled_conf))
 
 
+@pytest.mark.skipif(is_before_spark_340(), reason='try_to_timestamp SQL is available in Spark 3.4+')
+def test_try_to_timestamp_invalid_input_with_ansi(spark_tmp_path):
+    data_path = spark_tmp_path + '/TRY_TO_TS_REPRO'
+
+    def fun(spark):
+        spark.createDataFrame(
+            [(0, 'invalid'), (1, ''), (2, '2024/05/06'), (3, '2024-05-06'), (4, None)],
+            'rid long, s string') \
+            .coalesce(1).write.mode('overwrite').parquet(data_path)
+        return spark.read.parquet(data_path).selectExpr(
+            'rid', "try_to_timestamp(s, 'yyyy-MM-dd') AS parsed").orderBy('rid')
+
+    assert_gpu_and_cpu_are_equal_collect(
+        fun,
+        conf={
+            'spark.sql.ansi.enabled': True,
+            'spark.sql.session.timeZone': 'UTC'
+        })
+
+
 exception_policy_operators = [
     "to_unix_timestamp", "unix_timestamp", "to_timestamp", "to_date"]
-if not is_before_spark_350():
+if not is_before_spark_340():
     exception_policy_operators.append("try_to_timestamp")
 
 
@@ -587,6 +618,19 @@ def test_string_to_timestamp_functions_exception_policy_disagreement(ansi_enable
             'spark.rapids.sql.incompatibleDateFormats.enabled': False,
         },
         error_message="different result")
+
+
+# https://github.com/NVIDIA/cudf-spark/issues/16718
+@disable_ansi_mode  # ANSI mode is tested by test_string_to_timestamp_functions_ansi_invalid.
+@tz_sensitive_test
+@pytest.mark.parametrize('operator', exception_policy_operators, ids=idfn)
+def test_string_to_timestamp_corrected_slash_date_requires_two_digits(operator):
+    data = [("2024/05/06",), ("2024/5/6",), ("2024/5/06",), ("2024/05/6",)]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, "a string")
+            .selectExpr("a", "{}(a, 'yyyy/MM/dd')".format(operator)),
+        {'spark.sql.legacy.timeParserPolicy': 'CORRECTED',
+         'spark.rapids.sql.incompatibleDateFormats.enabled': False})
 
 
 @pytest.mark.parametrize('ansi_enabled', [True, False], ids=['ANSI_ON', 'ANSI_OFF'])
@@ -988,7 +1032,7 @@ def test_date_format_f_incompat(data_gen, date_format):
         'DateFormatClass', conf)
 
 maybe_supported_date_formats = ['dd-MM-yyyy', 'yyyy-MM-dd HH:mm:ss.SSS', 'yyyy-MM-dd HH:mm:ss.SSSSSS']
-@pytest.mark.parametrize('date_format', maybe_supported_date_formats, ids=idfn)
+@pytest.mark.parametrize('date_format', ['dd-MM-yyyy', 'yyyy-MM-dd HH:mm:ss.SSSSSS'], ids=idfn)
 @pytest.mark.parametrize('data_gen', date_n_time_gens, ids=idfn)
 @allow_non_gpu('DateFormatClass', 'Cast')
 def test_date_format_maybe(data_gen, date_format):

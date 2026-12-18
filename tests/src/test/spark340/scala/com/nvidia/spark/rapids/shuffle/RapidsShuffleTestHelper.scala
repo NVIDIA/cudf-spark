@@ -15,33 +15,9 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "340"}
-{"spark": "341"}
-{"spark": "342"}
-{"spark": "343"}
-{"spark": "344"}
-{"spark": "350"}
-{"spark": "350db143"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "358"}
-{"spark": "359"}
-{"spark": "400"}
-{"spark": "400db173"}
-{"spark": "401"}
-{"spark": "402"}
-{"spark": "403"}
-{"spark": "404"}
-{"spark": "411"}
-{"spark": "412"}
-{"spark": "413"}
-{"spark": "420"}
-{"spark": "500"}
+{"spark":["340"],"carryForward":"sameMinor"}
+{"spark":["350","400","420"],"carryForward":"all"}
+{"spark":["400db173","410db183"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids.shuffle
@@ -86,6 +62,8 @@ abstract class RapidsShuffleTestHelper
     extends RmmSparkRetrySuiteBase
       with BeforeAndAfterEach
       with MockitoSugar {
+  private val MAX_BUFFER_MISMATCHES_TO_REPORT = 10
+
   var mockTransaction: Transaction = _
   var mockConnection: MockClientConnection = _
   var mockTransport: RapidsShuffleTransport = _
@@ -123,15 +101,25 @@ abstract class RapidsShuffleTestHelper
       val len = orig.getLength.toInt
       withResource(HostMemoryBuffer.allocate(len)) { hmb =>
         hmb.copyFromDeviceBuffer(buff)
+        var mismatchCount = 0
         (0 until len by 4).foreach { b =>
-          areEqual = areEqual && hmb.getInt(b) == orig.getInt(b)
-          if (!areEqual) {
-            println(s"not equal at offset ${b} ${hmb.getInt(b)} -- ${orig.getInt(b)}")
+          val actual = hmb.getInt(b)
+          val expected = orig.getInt(b)
+          if (actual != expected) {
+            areEqual = false
+            mismatchCount += 1
+            if (mismatchCount <= MAX_BUFFER_MISMATCHES_TO_REPORT) {
+              info(s"not equal at offset $b $actual -- $expected")
+            }
           }
+        }
+        if (mismatchCount > MAX_BUFFER_MISMATCHES_TO_REPORT) {
+          info(s"${mismatchCount - MAX_BUFFER_MISMATCHES_TO_REPORT} additional " +
+            "buffer mismatches not shown")
         }
       }
     } else {
-      println(s"NOT EQUAL LENGTH ${orig} vs ${buff}")
+      info(s"NOT EQUAL LENGTH ${orig} vs ${buff}")
     }
     areEqual
   }

@@ -30,16 +30,21 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-trait GpuPartitioning extends Partitioning {
+// GpuSinglePartitioner needs this trait to be Serializable, to keep the driver's batch sizes and
+// d2hCopyTime on a map task. Those fields live in GpuSinglePartitioningBase, which is Serializable
+// only through this trait. If the trait were not Serializable, deserialization would rerun that
+// class's constructor, which reads the batch sizes from the task's conf and resets d2hCopyTime.
+// The plugin's other partitioners are Serializable whether or not this trait is.
+trait GpuPartitioning extends Partitioning with Serializable {
   private[this] val (
     maxCpuBatchSize, maxCompressionBatchSize, _useGPUShuffle,
         _useKudoGPUSlicing, _useMultiThreadedShuffle) = {
-    val rapidsConf = new RapidsConf(SQLConf.get)
-    (rapidsConf.shuffleParitioningMaxCpuBatchSize,
-      rapidsConf.shuffleCompressionMaxBatchMemory,
-      GpuShuffleEnv.useGPUShuffle(rapidsConf),
-      rapidsConf.shuffleKudoGpuSerializerEnabled,
-      GpuShuffleEnv.useMultiThreadedShuffle(rapidsConf))
+    val sqlConf = SQLConf.get
+    (RapidsConf.SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE.get(sqlConf),
+      RapidsConf.SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY.get(sqlConf),
+      GpuShuffleEnv.useGPUShuffle(sqlConf),
+      RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf),
+      GpuShuffleEnv.useMultiThreadedShuffle(sqlConf))
   }
 
   // Lift once GPU shuffle supports long (64-bit) serialized-slice offsets.
@@ -135,7 +140,7 @@ trait GpuPartitioning extends Partitioning {
     // We have to wrap the NvtxWithMetrics over both copyToHostAsync and corresponding CudaSync,
     // because the copyToHostAsync calls above are not guaranteed to be asynchronous (e.g.: when
     // the copy is from pageable memory, and we're not guaranteed to be using pinned memory).
-    val hostPartColumns = NvtxIdWithMetrics(NvtxRegistry.PARTITION_D2H, memCopyTime) {
+    val hostPartColumns = NvtxIdWithMetrics(NvtxRegistry.PARTITION_D2H, d2hCopyTime) {
       val hostColumns = withResource(partitionColumns) { _ =>
         withRetryNoSplit {
           partitionColumns.safeMap(_.copyToHostAsync(Cuda.DEFAULT_STREAM))
@@ -221,17 +226,18 @@ trait GpuPartitioning extends Partitioning {
           require(data.getLength <= maxGpuSerializedSliceBytes,
             s"GPU-serialized shuffle batch is ${data.getLength} bytes, exceeding the " +
             s"$maxGpuSerializedSliceBytes-byte (2GB) limit addressable by the Int " +
-            s"serialized-slice offsets; reduce spark.rapids.sql.batchSizeBytes")
-          closeOnExcept(Seq(HostMemoryBuffer.allocate(data.getLength),
-            HostMemoryBuffer.allocate(offsets.getLength))) { seq =>
-            val dataHost = seq(0)
-            val offsetsHost = seq(1)
-            NvtxRegistry.GPU_KUDO_COPY_TO_HOST {
-              dataHost.copyFromDeviceBufferAsync(data, Cuda.DEFAULT_STREAM)
-              offsetsHost.copyFromDeviceBufferAsync(offsets, Cuda.DEFAULT_STREAM)
-              Cuda.DEFAULT_STREAM.sync()
+            s"serialized-slice offsets; reduce spark.cudf.sql.batchSizeBytes")
+          NvtxIdWithMetrics(NvtxRegistry.PARTITION_D2H, d2hCopyTime) {
+            closeOnExcept(HostMemoryBuffer.allocate(data.getLength)) { dataHost =>
+              closeOnExcept(HostMemoryBuffer.allocate(offsets.getLength)) { offsetsHost =>
+                NvtxRegistry.GPU_KUDO_COPY_TO_HOST {
+                  dataHost.copyFromDeviceBufferAsync(data, Cuda.DEFAULT_STREAM)
+                  offsetsHost.copyFromDeviceBufferAsync(offsets, Cuda.DEFAULT_STREAM)
+                  Cuda.DEFAULT_STREAM.sync()
+                }
+                (dataHost, offsetsHost)
+              }
             }
-            (dataHost, offsetsHost)
           }
         }
       }
@@ -271,10 +277,13 @@ trait GpuPartitioning extends Partitioning {
 
   def sliceInternalGpuOrCpuAndClose(numRows: Int, partitionIndexes: Array[Int],
       partitionColumns: Array[GpuColumnVector]): Array[(ColumnarBatch, Int)] = {
-    if (usesKudoGPUSlicing) {
+    // Both GPU slicers build a cuDF Table, which cannot hold a rows-only batch. The CPU
+    // slicer cuts one by row count, and every shuffle writer accepts its zero-column slices.
+    val rowsOnly = partitionColumns.isEmpty
+    if (usesKudoGPUSlicing && !rowsOnly) {
       sliceAndSerializeOnGpu(numRows, partitionIndexes, partitionColumns)
     } else {
-      val sliceOnGpu = usesGPUShuffle
+      val sliceOnGpu = usesGPUShuffle && !rowsOnly
       val nvtxId = if (sliceOnGpu) {
         NvtxRegistry.SLICE_INTERNAL_GPU
       } else {
@@ -343,13 +352,13 @@ trait GpuPartitioning extends Partitioning {
     }
   }
 
-  private var memCopyTime: GpuMetric = NoopMetric
+  private var d2hCopyTime: GpuMetric = NoopMetric
 
   /**
    * Setup sub-metrics for the performance debugging of GpuPartition. This method is expected to
    * be called at the query planning stage. Therefore, this method is NOT thread safe.
    */
   def setupDebugMetrics(metrics: Map[String, GpuMetric]): Unit = {
-    metrics.get(GpuMetric.COPY_TO_HOST_TIME).foreach(memCopyTime = _)
+    metrics.get(GpuMetric.COPY_TO_HOST_TIME).foreach(d2hCopyTime = _)
   }
 }

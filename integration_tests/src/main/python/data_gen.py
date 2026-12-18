@@ -22,7 +22,7 @@ from pyspark.sql import Row
 from pyspark.sql.types import *
 import pyspark.sql.functions as f
 import random
-from spark_session import is_before_spark_340, with_cpu_session, is_spark_341_or_later, is_spark_400_or_later
+from spark_session import is_before_spark_340, is_before_spark_400, with_cpu_session, is_spark_341_or_later, is_spark_400_or_later, is_spark_410_or_later
 import sre_yield
 import struct
 from conftest import skip_unless_precommit_tests, get_datagen_seed, is_not_utc, is_supported_time_zone
@@ -888,7 +888,10 @@ def gen_df_help(data_gen, length, seed_value):
     data = [data_gen.gen() for index in range(0, length)]
     return data
 
-def gen_df(spark, data_gen, length=2048, seed=None, num_slices=None):
+DEFAULT_DATA_GEN_LENGTH = 2048
+
+
+def gen_df(spark, data_gen, length=DEFAULT_DATA_GEN_LENGTH, seed=None, num_slices=None):
     """Generate a spark dataframe from the given data generators."""
     if seed is None:
         seed_value = get_datagen_seed()
@@ -910,6 +913,37 @@ def gen_df(spark, data_gen, length=2048, seed=None, num_slices=None):
         SparkContext.getOrCreate().parallelize(data, numSlices=num_slices),
         src.data_type)
 
+def _date_to_iso_string(data):
+    # Due to https://bugs.python.org/issue13305 we need to zero pad for years prior to 1000,
+    # but this works for all of them.
+    return data.strftime("%Y-%m-%d").zfill(10)
+
+
+def _normalize_pyspark_scalar(data, data_type):
+    if data is None:
+        return None
+
+    if isinstance(data_type, ArrayType):
+        assert isinstance(data, (list, tuple))
+        return type(data)(_normalize_pyspark_scalar(x, data_type.elementType) for x in data)
+    elif isinstance(data_type, StructType):
+        assert isinstance(data, tuple) and len(data) == len(data_type.fields)
+        return tuple(
+            _normalize_pyspark_scalar(x, field.dataType)
+            for x, field in zip(data, data_type.fields))
+    elif isinstance(data_type, DateType):
+        return _date_to_iso_string(data)
+    elif isinstance(data_type, MapType):
+        assert isinstance(data, dict)
+        return {
+            _normalize_pyspark_scalar(key, data_type.keyType):
+                _normalize_pyspark_scalar(value, data_type.valueType)
+            for key, value in data.items()
+        }
+    else:
+        return data
+
+
 def _mark_as_lit(data, data_type):
     # To support nested types, 'data_type' is required.
     assert data_type is not None
@@ -927,9 +961,7 @@ def _mark_as_lit(data, data_type):
         children = zip(data, data_type.fields)
         return f.struct([_mark_as_lit(x, fd.dataType).alias(fd.name) for x, fd in children])
     elif isinstance(data_type, DateType):
-        # Due to https://bugs.python.org/issue13305 we need to zero pad for years prior to 1000,
-        # but this works for all of them
-        dateString = data.strftime("%Y-%m-%d").zfill(10)
+        dateString = _date_to_iso_string(data)
         return f.lit(dateString).cast(data_type)
     elif isinstance(data_type, MapType):
         assert isinstance(data, dict)
@@ -972,12 +1004,18 @@ def gen_scalar(data_gen, seed=None, force_no_nulls=False):
     return v[0]
 
 def gen_scalar_values(data_gen, count, seed=None, force_no_nulls=False):
-    """Generate scalar values."""
+    """Generate scalar values suitable for PySpark function arguments."""
     src = _gen_scalars_common(data_gen, count, seed=seed)
-    return (src.gen(force_no_nulls=force_no_nulls) for i in range(0, count))
+    data_type = src.data_type
+
+    def gen_value():
+        value = src.gen(force_no_nulls=force_no_nulls)
+        return _normalize_pyspark_scalar(value, data_type)
+
+    return (gen_value() for i in range(0, count))
 
 def gen_scalar_value(data_gen, seed=None, force_no_nulls=False):
-    """Generate a single scalar value."""
+    """Generate a single scalar value suitable for a PySpark function argument."""
     v = list(gen_scalar_values(data_gen, 1, seed=seed, force_no_nulls=force_no_nulls))
     return v[0]
 
@@ -1237,6 +1275,75 @@ simple_string_to_string_map_gen = MapGen(StringGen(pattern='key_[0-9]', nullable
 all_basic_map_gens = [MapGen(f(nullable=False), f()) for f in [BooleanGen, ByteGen, ShortGen, IntegerGen, LongGen, FloatGen, DoubleGen, DateGen, TimestampGen]] + [simple_string_to_string_map_gen]
 decimal_64_map_gens = [MapGen(key_gen=gen, value_gen=gen, nullable=False) for gen in [DecimalGen(7, 3, nullable=False), DecimalGen(12, 2, nullable=False)]]
 decimal_128_map_gens = [MapGen(key_gen=gen, value_gen=gen, nullable=False) for gen in [DecimalGen(20, 2, nullable=False)]]
+
+# Need these for set-based operations
+# See https://issues.apache.org/jira/browse/SPARK-39845
+non_neg_zero_float_special_cases = [
+    FLOAT_MIN,
+    FLOAT_MAX,
+    -1.0,
+    1.0,
+    0.0,
+    float('inf'),
+    float('-inf'),
+    float('nan'),
+    NEG_FLOAT_NAN_MAX_VALUE
+]
+
+non_neg_zero_double_special_cases = [
+    DoubleGen.make_from(1, DOUBLE_MAX_EXP, DOUBLE_MAX_FRACTION),
+    DoubleGen.make_from(0, DOUBLE_MAX_EXP, DOUBLE_MAX_FRACTION),
+    DoubleGen.make_from(1, DOUBLE_MIN_EXP, DOUBLE_MAX_FRACTION),
+    DoubleGen.make_from(0, DOUBLE_MIN_EXP, DOUBLE_MAX_FRACTION),
+    -1.0,
+    1.0,
+    0.0,
+    float('inf'),
+    float('-inf'),
+    float('nan'),
+    NEG_DOUBLE_NAN_MAX_VALUE
+]
+
+
+def _is_neg_zero(v):
+    return v == 0 and math.copysign(1.0, v) < 0
+
+
+def maps_without_neg_zero_keys_before_spark_400(map_gens, nan_too_before_spark_410=False):
+    """
+    Before Spark 4.0 (SPARK-47563) the CPU keeps 0.0 and -0.0 as two distinct map keys, while cuDF
+    treats them as the same key. PySpark then collapses them again into a single dict key, so the
+    CPU and GPU results cannot be compared when a float/double key can be either zero. On those
+    Spark versions, drop -0.0 from the special cases of float/double key generators (NaN is kept).
+
+    Some map functions (e.g. map_zip_with) also hit a CPU bug before Spark 4.1.0 where NaN keys
+    never match each other. Pass nan_too_before_spark_410=True to also drop NaN keys there.
+
+    Only plain FloatGen/DoubleGen keys are rewritten, and their other options are preserved.
+    Any other key generator is returned unchanged.
+    """
+    drop_neg_zero = is_before_spark_400()
+    drop_nan = nan_too_before_spark_410 and not is_spark_410_or_later()
+
+    def keep(case):
+        v = case[0] if isinstance(case, tuple) else case
+        return not ((drop_neg_zero and _is_neg_zero(v)) or (drop_nan and math.isnan(v)))
+
+    def fixup(gen):
+        key_gen = gen._key_gen
+        if type(key_gen) not in (FloatGen, DoubleGen):
+            return gen
+        cases = [c for c in key_gen.list_of_special_cases if keep(c)]
+        if type(key_gen) is FloatGen:
+            key_gen = FloatGen(nullable=False, no_nans=key_gen._no_nans or drop_nan,
+                               special_cases=cases)
+        elif type(key_gen) is DoubleGen:
+            key_gen = DoubleGen(key_gen._min_exp, key_gen._max_exp, key_gen._no_nans or drop_nan,
+                                False, cases)
+        return MapGen(key_gen, gen._value_gen, gen._min_length, gen._max_length, gen.nullable,
+                      gen.list_of_special_cases)
+    return [fixup(gen) for gen in map_gens] if drop_neg_zero or drop_nan else list(map_gens)
+
 
 # Some map gens, but not all because of nesting
 map_gens_sample = all_basic_map_gens + [MapGen(StringGen(pattern='key_[0-9]', nullable=False), ArrayGen(string_gen), max_length=10),

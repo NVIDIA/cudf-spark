@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,38 +18,13 @@ package org.apache.spark.sql.rapids.execution.python
 
 import java.io.DataInputStream
 
-import ai.rapids.cudf.{ArrowIPCOptions, HostBufferProvider, HostMemoryBuffer, StreamedTableReader, Table}
+import ai.rapids.cudf.{ArrowIPCOptions, StreamedTableReader, Table}
 import com.nvidia.spark.rapids.{GpuSemaphore, NvtxRegistry}
 import com.nvidia.spark.rapids.Arm.withResource
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.vectorized.ColumnarBatch
-
-
-/** A helper class to read arrow data from the input stream to host buffer. */
-private[rapids] class StreamToBufferProvider(
-    inputStream: DataInputStream) extends HostBufferProvider {
-  private[this] val tempBuffer = new Array[Byte](128 * 1024)
-
-  override def readInto(hostBuffer: HostMemoryBuffer, length: Long): Long = {
-    var amountLeft = length
-    var totalRead : Long = 0
-    while (amountLeft > 0) {
-      val amountToRead = Math.min(tempBuffer.length, amountLeft).toInt
-      val amountRead = inputStream.read(tempBuffer, 0, amountToRead)
-      if (amountRead <= 0) {
-        // Reached EOF
-        amountLeft = 0
-      } else {
-        amountLeft -= amountRead
-        hostBuffer.setBytes(totalRead, tempBuffer, 0, amountRead)
-        totalRead += amountRead
-      }
-    }
-    totalRead
-  }
-}
 
 trait GpuArrowOutput {
   /**
@@ -73,6 +48,7 @@ trait GpuArrowOutput {
 
   class GpuArrowReader extends AutoCloseable {
     private[this] var tableReader: StreamedTableReader = _
+    private[this] var bufferProvider: StreamToBufferProvider = _
     private[this] var batchLoaded: Boolean = true
 
     /** Make the reader ready to read data, should be called before reading any batch */
@@ -80,13 +56,18 @@ trait GpuArrowOutput {
       if (tableReader == null) {
         val builder = ArrowIPCOptions.builder().withCallback(
           () => GpuSemaphore.acquireIfNecessary(TaskContext.get()))
-        tableReader = Table.readArrowIPCChunked(builder.build(), new StreamToBufferProvider(stream))
+        bufferProvider = new StreamToBufferProvider(stream)
+        tableReader = Table.readArrowIPCChunked(builder.build(), bufferProvider)
       }
     }
 
     final def isStarted: Boolean = tableReader != null
 
     final def mayHasNext: Boolean = batchLoaded
+
+    private[rapids] final def totalBytesRead: Long = {
+      if (bufferProvider == null) 0 else bufferProvider.totalBytesRead
+    }
 
     final def readNext(): ColumnarBatch = {
       val table =

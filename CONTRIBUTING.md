@@ -107,7 +107,7 @@ If you want to create a jar with multiple versions we have the following options
 
 1. Build for all Apache Spark versions and CDH with no SNAPSHOT versions of Spark, only released. Use `-PnoSnapshots`.
 2. Build for all Apache Spark versions and CDH including SNAPSHOT versions of Spark we have supported for. Use `-Psnapshots`.
-3. Build for all Apache Spark versions, CDH and Databricks with no SNAPSHOT versions of Spark, only released. Use `-PnoSnaphsotsWithDatabricks`.
+3. Build for all Apache Spark versions, CDH and Databricks with no SNAPSHOT versions of Spark, only released. Use `-PnoSnapshotsWithDatabricks`.
 4. Build for all Apache Spark versions, CDH and Databricks including SNAPSHOT versions of Spark we have supported for. Use `-PsnapshotsWithDatabricks`
 5. Build for an arbitrary combination of comma-separated build versions using `-Dincluded_buildvers=<CSV list of build versions>`.
    E.g., `-Dincluded_buildvers=330,331`
@@ -127,15 +127,15 @@ mvn -pl dist -PnoSnapshots package -DskipTests
 Verify that shim-specific classes are hidden from a conventional classloader.
 
 ```bash
-$ javap -cp dist/target/rapids-4-spark_2.12-26.10.0-SNAPSHOT-cuda12.jar com.nvidia.spark.rapids.shims.SparkShimImpl
+$ javap -cp dist/target/cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar com.nvidia.spark.rapids.shims.SparkShimImpl
 Error: class not found: com.nvidia.spark.rapids.shims.SparkShimImpl
 ```
 
 However, its bytecode can be loaded if prefixed with `spark3XY` not contained in the package name
 
 ```bash
-$ javap -cp dist/target/rapids-4-spark_2.12-26.10.0-SNAPSHOT-cuda12.jar spark330.com.nvidia.spark.rapids.shims.SparkShimImpl | head -2
-Warning: File dist/target/rapids-4-spark_2.12-26.10.0-SNAPSHOT-cuda12.jar(/spark330/com/nvidia/spark/rapids/shims/SparkShimImpl.class) does not contain class spark330.com.nvidia.spark.rapids.shims.SparkShimImpl
+$ javap -cp dist/target/cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar spark330.com.nvidia.spark.rapids.shims.SparkShimImpl | head -2
+Warning: File dist/target/cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar(/spark330/com/nvidia/spark/rapids/shims/SparkShimImpl.class) does not contain class spark330.com.nvidia.spark.rapids.shims.SparkShimImpl
 Compiled from "SparkShims.scala"
 public final class com.nvidia.spark.rapids.shims.SparkShimImpl {
 ```
@@ -177,7 +177,7 @@ mvn package -pl dist -am -Dbuildver=340 -DallowConventionalDistJar=true
 Verify `com.nvidia.spark.rapids.shims.SparkShimImpl` is conventionally loadable:
 
 ```bash
-$ javap -cp dist/target/rapids-4-spark_2.12-26.10.0-SNAPSHOT-cuda12.jar com.nvidia.spark.rapids.shims.SparkShimImpl | head -2
+$ javap -cp dist/target/cudf-spark_2.12-27.02.0-SNAPSHOT-cuda12.jar com.nvidia.spark.rapids.shims.SparkShimImpl | head -2
 Compiled from "SparkShims.scala"
 public final class com.nvidia.spark.rapids.shims.SparkShimImpl {
 ```
@@ -204,11 +204,11 @@ mvn clean verify -Dbuildver=330 -Parm64
 
 When iterating on changes impacting the `dist` module artifact directly or via
 dependencies you might find the jar creation step unacceptably slow. Due to the
-current size of the artifact `rapids-4-spark_2.12` Maven Jar Plugin spends the
+current size of the artifact `cudf-spark_2.12` Maven Jar Plugin spends the
 bulk of the time compressing the artifact content.
 Since the JAR file specification focuses on the file entry layout in a ZIP
 archive without requiring file entries to be compressed it is possible to skip
-compression, and increase the speed of creating `rapids-4-spark_2.12` jar ~3x
+compression, and increase the speed of creating `cudf-spark_2.12` jar ~3x
 for a single Spark version Shim alone.
 
 To this end in a pre-production build you can set the Boolean property
@@ -224,7 +224,7 @@ The time saved is more significant if you are merely changing
 the `aggregator` module, or the `dist` module, or just incorporating changes from
 [cudf-spark-jni](https://github.com/NVIDIA/cudf-spark-jni/blob/branch-23.04/CONTRIBUTING.md#local-testing-of-cross-repo-contributions-cudf-spark-rapids-jni-and-spark-rapids)
 
-For example, to quickly repackage `rapids-4-spark` after the
+For example, to quickly repackage `cudf-spark` after the
 initial `./build/buildall` you can iterate by invoking
 ```Bash
 mvn package -pl dist -PnoSnapshots -Ddist.jar.compress=false -Drapids.jni.unpack.skip
@@ -252,17 +252,17 @@ The following acronyms may appear in directory names:
 
 |Acronym|Definition  |Example|Example Explanation                           |
 |-------|------------|-------|----------------------------------------------|
-|db     |Databricks  |350db143|Databricks Spark based on Spark 3.5.0        |
+|db     |Databricks  |400db173|Databricks Runtime 17.3 based on Spark 4.0.0 |
 |cdh    |Cloudera CDH|(removed)|Cloudera CDH shims have been removed         |
 
 The version-specific directory names have one of the following forms / use cases:
 
-* `src/main/spark${buildver}`, example: `src/main/spark350db143`
+* `src/main/spark${buildver}`, example: `src/main/spark400db173`
 * `src/test/spark${buildver}`, example: `src/test/spark340`
 
-with a special shim descriptor as a Scala/Java comment. See [shimplify.md][1]
+with a shim source selector in a Scala/Java comment. See [shims.md][1].
 
-[1]: ./docs/dev/shimplify.md
+[1]: ./docs/dev/shims.md#source-inheritance-metadata
 
 ### Setting up an Integrated Development Environment
 
@@ -289,8 +289,7 @@ profile, execute the install phase with the corresponding `buildver`, e.g. for S
 
 ##### Importing the project
 
-Our build relies on [symlink generation](./docs/dev/shimplify.md#symlinks--ide) for Spark
-release-specific sources. It is recommended to install
+Our build generates symlinks for the [selected Spark-version sources][1]. It is recommended to install
 the IDEA Resolve Symlinks plugin via `Marketplace` tab.
 
 To start working with the project in IDEA is as easy as
@@ -334,9 +333,9 @@ folders such as `tests/src/test/spark3*` manually as `Test Sources Root`
 * There is a known issue where, even after selecting a different Maven profile in the Maven submenu,
 the source folders from a previously selected profile may remain active. As a workaround,
 when switching to a different profile, go to
-`File | Project Structure ... | Modules`, select the `rapids-4-spark-sql_2.12` module,
+`File | Project Structure ... | Modules`, select the `cudf-spark-sql_2.12` module,
 click `Sources`, and delete all the shim source roots from the `Source Folders` list. Make sure
-the right test source folders are in `rapids-4-spark-sql_2.12` and `rapids-4-spark-tests_2.12`.
+the right test source folders are in `cudf-spark-sql_2.12` and `cudf-spark-tests_2.12`.
 Re-execute the steps above: reload, and `Generate Sources ...`.
 
 If you see Scala symbols unresolved (highlighted red) in IDEA please try the following steps to resolve it:
@@ -474,6 +473,13 @@ project.  For IntelliJ IDEA users, an
 This project follows the official
 [Scala style guide](https://docs.scala-lang.org/style/) and the
 [Databricks Scala guide](https://github.com/databricks/scala-style-guide), preferring the latter.
+
+Direct `println` calls should not be used in normal implementation or test code. Use project
+logging for optional diagnostics, ScalaTest `info` for meaningful test metadata, and `withClue`
+for context that should appear only when an assertion fails. `ConsoleOutput` is reserved for
+tools, CLI entry points, report generators, benchmarks, and process protocols where stdout or
+stderr is an intentional interface. If that helper is not available to a module, scope
+`scalastyle:off/on println` tightly around the intentional output block rather than an entire file.
 
 #### Java
 
@@ -650,8 +656,12 @@ If it fails, you can click the `Details` link of this check, and go to `Upload l
 find the uploaded log.
 
 Options:
-1. Skip tests run by adding `[skip ci]` to title, this should only be used for doc-only change
-2. Run build and tests in databricks runtimes by adding `[databricks]` to title, this would add around 30-40 minutes
+1. Skip tests run by adding `[skip ci]` to the title. This should only be used for doc-only changes.
+2. Run build and tests in Databricks runtimes by adding `[databricks]` to the title. This adds around 30-40 minutes.
+3. Run Scala unit tests serially by adding `[serial ut]` or `[serial-ut]` to the title. Parallel execution is the default.
+4. Reduce pre-commit integration-test parameter combinations by adding `[reduced-it]` to the title. This is appropriate for documentation, CI, build, script, and other low-risk localized changes, but should not be used when correctness may depend on parameter combinations such as types, formats, time zones, ANSI mode, code generation, or shims. Nightly runs still exercise the full parameter product.
+
+CI title tags (`[skip ci]`, `[databricks]`, `[serial ut]`/`[serial-ut]`, and `[reduced-it]`) should be placed at the end of the pull request title, separated from the subject and from each other by a single space. Category prefixes such as `[DOC]` remain at the beginning of the title.
 
 
 ### Code Review Guidelines

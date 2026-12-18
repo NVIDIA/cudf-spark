@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids
 
-import java.io.{EOFException, InputStream, IOException, OutputStream}
+import java.io.{EOFException, IOException, OutputStream}
 import java.net.URI
 import java.nio.charset.StandardCharsets
 
@@ -34,39 +34,6 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims
-
-private[rapids] class AvroSeekableInputStream(in: SeekableInput) extends InputStream
-    with SeekableInput {
-  var oneByte = new Array[Byte](1)
-
-  override def read(): Int = {
-    val n = read(oneByte, 0, 1)
-    if (n == 1) oneByte(0) & 0xff else n
-  }
-
-  override def read(b: Array[Byte]): Int = in.read(b, 0, b.length)
-
-  override def read(b: Array[Byte], off: Int, len: Int): Int = in.read(b, off, len)
-
-  override def seek(p: Long): Unit = {
-    if (p < 0) throw new IOException("Illegal seek: " + p)
-    in.seek(p)
-  }
-
-  override def tell(): Long = in.tell()
-
-  override def length(): Long = in.length()
-
-  override def close(): Unit = {
-    in.close()
-    super.close()
-  }
-
-  override def available(): Int = {
-    val remaining = in.length() - in.tell()
-    if (remaining > Int.MaxValue) Int.MaxValue else remaining.toInt
-  }
-}
 
 /**
  * The header information of an Avro file.
@@ -126,26 +93,6 @@ object Header {
     case (k, v) => h2.meta.get(k).exists(!_.sameElements(v))
   }
 }
-
-/**
- * The each Avro block information
- *
- * @param blockStart the start of block
- * @param blockSize  the whole block size = the size between two sync buffers + sync buffer
- * @param dataSize   the block data size
- * @param count      how many entries in this block
- */
-case class BlockInfo(blockStart: Long, blockSize: Long, dataSize: Long, count: Long)
-
-/**
- * The mutable version of the BlockInfo without block start.
- * This is for reusing an existing instance when accessing data in the iterator pattern.
- *
- * @param blockSize the whole block size (the size between two sync buffers + sync buffer size)
- * @param dataSize  the data size in this block
- * @param count   how many entries in this block
- */
-case class MutableBlockInfo(var blockSize: Long, var dataSize: Long, var count: Long)
 
 /** The parent of the Rapids Avro file readers */
 abstract class AvroFileReader(si: SeekableInput) extends AutoCloseable {

@@ -19,7 +19,7 @@ package com.nvidia.spark.rapids
 import java.lang.reflect.InvocationTargetException
 import java.net.URL
 import java.time.ZoneId
-import java.util.Properties
+import java.util.{HashMap, Map => JavaMap, Properties}
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.JavaConverters._
@@ -35,6 +35,8 @@ import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.filecache.{FileCache, FileCacheLocalityManager, FileCacheLocalityMsg}
 import com.nvidia.spark.rapids.io.async.TrafficController
 import com.nvidia.spark.rapids.jni.{GpuTimeZoneDB, Hash, JSONUtils, RmmSpark, TaskPriority}
+import com.nvidia.spark.rapids.parquet.HybridScanPipeline
+import com.nvidia.spark.rapids.perf.HistoryHeuristics
 import com.nvidia.spark.rapids.python.PythonWorkerSemaphore
 import com.nvidia.spark.rapids.shims.ShuffleManagerShimUtils
 import org.apache.commons.lang3.exception.ExceptionUtils
@@ -42,18 +44,14 @@ import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.spark.{ExceptionFailure, SparkConf, SparkContext, TaskContext, TaskFailedReason}
 import org.apache.spark.api.plugin.{DriverPlugin, ExecutorPlugin, PluginContext, SparkPlugin}
 import org.apache.spark.internal.Logging
-import org.apache.spark.rapids.hybrid.HybridExecutionUtils
 import org.apache.spark.serializer.{JavaSerializer, KryoSerializer}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.internal.StaticSQLConf
-import org.apache.spark.sql.rapids.{GpuShuffleEnv, ShuffleCleanupListener, XxHash64Utils}
+import org.apache.spark.sql.rapids.{GpuShuffleEnv, GpuShuffleRegistry, ShuffleCleanupListener,
+  UcxSqlEndListener, XxHash64Utils}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
-
-class PluginException(msg: String) extends RuntimeException(msg)
-
-case class CudfVersionMismatchException(errorMsg: String) extends PluginException(errorMsg)
 
 object RapidsShuffleManagerAutoConfigurator {
   private val SHUFFLE_MANAGER_KEY = "spark.shuffle.manager"
@@ -83,9 +81,9 @@ case class ColumnarOverrideRules(sparkSession: SparkSession) extends ColumnarRul
 
 object RapidsPluginUtils extends Logging {
   val CUDF_PROPS_FILENAME = "cudf-java-version-info.properties"
-  val JNI_PROPS_FILENAME = "spark-rapids-jni-version-info.properties"
+  val JNI_PROPS_FILENAME = "cudf-spark-jni-version-info.properties"
   val PLUGIN_PROPS_FILENAME = "rapids4spark-version-info.properties"
-  private val PRIVATE_PROPS_FILENAME = "rapids4spark-private-version-info.properties"
+  private val PRIVATE_PROPS_FILENAME = "cudf-spark-private-version-info.properties"
 
   private val SQL_PLUGIN_NAME = classOf[SQLExecPlugin].getName
   private val UDF_PLUGIN_NAME = "com.nvidia.spark.udf.Plugin"
@@ -129,7 +127,7 @@ object RapidsPluginUtils extends Logging {
         s"support set `${RapidsConf.SQL_ENABLED}` to false.")
 
       if (conf.explain != "NONE") {
-        logWarning(s"spark.rapids.sql.explain is set to `${conf.explain}`. Set it to 'NONE' to " +
+        logWarning(s"spark.cudf.sql.explain is set to `${conf.explain}`. Set it to 'NONE' to " +
           "suppress the diagnostics logging about the query placement on the GPU.")
       }
 
@@ -151,19 +149,16 @@ object RapidsPluginUtils extends Logging {
     }
   }
 
+  private[rapids] def isMainJarResource(url: URL, propName: String): Boolean = {
+    val path = url.toString
+    val submoduleJar = """.*(cudf-spark|rapids-4-spark)-[^/!]*_2\.(12|13)-[^/!]*\.jar!/.*"""
+    path.endsWith(s"!/$propName") && !path.matches(submoduleJar)
+  }
+
   private def detectMultipleJar(propName: String, jarName: String, conf: RapidsConf): Unit = {
     val classloader = ShimLoader.getShimClassLoader()
-    val possibleRapidsJarURLs = classloader.getResources(propName).asScala.toSet.toSeq.filter {
-      url => {
-        val urlPath = url.toString
-        // Filter out submodule jars, e.g. rapids-4-spark-aggregator_2.12-26.10.0-spark341.jar,
-        // and files stored under subdirs of '!/', e.g.
-        // rapids-4-spark_2.12-26.10.0-cuda12.jar!/spark330/rapids4spark-version-info.properties
-        // We only want to find the main jar, e.g.
-        // rapids-4-spark_2.12-26.10.0-cuda12.jar!/rapids4spark-version-info.properties
-        !urlPath.contains("rapids-4-spark-") && urlPath.endsWith("!/" + propName)
-      }
-    }
+    val possibleRapidsJarURLs = classloader.getResources(propName).asScala.toSet.toSeq
+      .filter(isMainJarResource(_, propName))
     val revisionRegex = "revision=(.*)".r
     val revisionMap: Map[String, Seq[URL]] = possibleRapidsJarURLs.map { url =>
       val versionInfo = scala.io.Source.fromURL(url).getLines().toSeq
@@ -210,8 +205,8 @@ object RapidsPluginUtils extends Logging {
   }
 
   def detectMultipleJars(conf: RapidsConf): Unit = {
-    detectMultipleJar(PLUGIN_PROPS_FILENAME, "rapids-4-spark", conf)
-    detectMultipleJar(JNI_PROPS_FILENAME, "spark-rapids-jni", conf)
+    detectMultipleJar(PLUGIN_PROPS_FILENAME, "cudf-spark", conf)
+    detectMultipleJar(JNI_PROPS_FILENAME, "cudf-spark-jni", conf)
     detectMultipleJar(CUDF_PROPS_FILENAME, "cudf", conf)
   }
 
@@ -291,10 +286,10 @@ object RapidsPluginUtils extends Logging {
     // set driver timezone
     conf.set(RapidsConf.DRIVER_TIMEZONE.key, ZoneId.systemDefault().normalized().toString)
 
-    // If spark.rapids.sql.multiThreadedRead.numThreads is not set explicitly, then we derive it
+    // If spark.cudf.sql.multiThreadedRead.numThreads is not set explicitly, then we derive it
     // from other settings. Otherwise, we keep the users' setting.
     val numThreadsKey = RapidsConf.MULTITHREAD_READ_NUM_THREADS.key
-    if (!conf.contains(numThreadsKey)) {
+    if (!RapidsConf.contains(conf, numThreadsKey)) {
       // Derive it from spark.executor.cores, since spark.executor.cores is not set on all cluster
       // managers by default, we should judge whether if it's set explicitly.
       if (conf.contains(EXECUTOR_CORES_KEY)) {
@@ -369,7 +364,6 @@ object RapidsPluginUtils extends Logging {
 
   /**
    * Find spark-rapids-extra-plugins files, and create plugin instances by reflection.
-   * Note: If Hybrid jar is not in the classpath, then will not create Hybrid plugin.
    * @return plugin instances defined in spark-rapids-extra-plugins files.
    */
   private def getExtraPlugins: Seq[SparkPlugin] = {
@@ -437,7 +431,7 @@ object RapidsPluginUtils extends Logging {
       throw new IllegalStateException(s"Compatibility check failed for GPU architecture " +
         s"$gpuArch. Supported GPU architectures by JNI: $jniSupportedGpuArchsStr and " +
         s"cuDF: $cudfSupportedGpuArchsStr. Please report this issue at $SPARK_RAPIDS_REPO_URL." +
-        s" This check can be disabled by setting `spark.rapids.skipGpuArchitectureCheck` to" +
+        s" This check can be disabled by setting `spark.cudf.skipGpuArchitectureCheck` to" +
         s" `true`, but it may lead to functional failures.")
     }
 
@@ -484,6 +478,11 @@ object RapidsPluginUtils extends Logging {
 class RapidsDriverPlugin extends DriverPlugin with Logging {
   var rapidsShuffleHeartbeatManager: RapidsShuffleHeartbeatManager = null
   var shuffleCleanupListener: ShuffleCleanupListener = null
+  var ucxReclaimListener: UcxSqlEndListener = null
+  private val historyMetricsManager = new HistoryMetricsManager
+  private var historyMetricsSparkContext: SparkContext = _
+  private var historyMetricsConfiguration: JavaMap[String, String] = _
+  private var historyMetricsProviderName: String = _
   private lazy val extraDriverPlugins =
     RapidsPluginUtils.extraPlugins.map(_.driverPlugin()).filterNot(_ == null)
 
@@ -520,6 +519,10 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
           manager.handleStats(executorId, stats)
         }
         null // No response needed for stats report
+      case m: RapidsShuffleReclaimPollMsg => UcxShuffleReclaimDriver.handlePoll(m)
+      case m: RapidsShuffleReclaimResultMsg =>
+        UcxShuffleReclaimDriver.handleResult(m)
+        null // No response needed for reclaim results
       case m => throw new IllegalStateException(s"Unknown message $m")
     }
   }
@@ -527,6 +530,7 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
   override def init(
     sc: SparkContext, pluginContext: PluginContext): java.util.Map[String, String] = {
     val sparkConf = pluginContext.conf
+    RapidsConf.warnAboutConfs(sc, sparkConf.getAll.map(_._1))
     RapidsPluginUtils.fixupConfigsOnDriver(sparkConf)
     val conf = new RapidsConf(sparkConf)
     RapidsPluginUtils.detectMultipleJars(conf)
@@ -557,8 +561,10 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
     } else if (conf.isMultiThreadedShuffleManagerMode &&
         conf.isMultithreadedShuffleSkipMergeEnabled && !conf.offHeapLimitEnabled) {
       logWarning("ShuffleCleanupManager disabled - off-heap memory limits are disabled. " +
-        "Set spark.rapids.memory.host.offHeapLimit.enabled=true to use skipMerge feature.")
+        "Set spark.cudf.memory.host.offHeapLimit.enabled=true to use skipMerge feature.")
     }
+
+    ucxReclaimListener = UcxShuffleReclaimDriver.start(sc, conf, sparkConf).orNull
 
     if (GpuShuffleEnv.isRapidsShuffleAvailable(conf)) {
       GpuShuffleEnv.initShuffleManager()
@@ -576,6 +582,13 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
     }
 
     FileCacheLocalityManager.init(sc)
+    historyMetricsSparkContext = sc
+    historyMetricsConfiguration =
+      new HashMap[String, String](sparkConf.getAll.toMap.asJava)
+    historyMetricsProviderName = conf.historyMetricsProvider
+    logInfo(s"History metrics: requested=$historyMetricsProviderName, " +
+      "activation deferred until Spark assigns the application ID")
+    HistoryHeuristics.start(sc, conf)
 
     logDebug("Loading extra driver plugins: " +
       s"${extraDriverPlugins.map(_.getClass.getName).mkString(",")}")
@@ -585,17 +598,53 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
   }
 
   override def registerMetrics(appId: String, pluginContext: PluginContext): Unit = {
+    val sc = historyMetricsSparkContext
+    if (sc != null) {
+      try {
+        val producerVersion =
+          buildInfoEvent.sparkRapidsBuildInfo.getOrElse("version", "UNKNOWN")
+        historyMetricsManager.initialize(
+          historyMetricsConfiguration,
+          appId,
+          sc.applicationAttemptId.orNull,
+          producerVersion,
+          historyMetricsProviderName,
+          HistoryHeuristics.catalog)
+      } catch {
+        case failure if HistoryMetricsManager.isContained(failure) =>
+          logError("History metrics activation failed; history-backed heuristics remain disabled",
+            failure)
+      } finally {
+        HistoryHeuristics.activate()
+        historyMetricsConfiguration = null
+        historyMetricsProviderName = null
+      }
+    }
     extraDriverPlugins.foreach(_.registerMetrics(appId, pluginContext))
   }
 
   override def shutdown(): Unit = {
+    val sc = historyMetricsSparkContext
+    historyMetricsSparkContext = null
+    historyMetricsConfiguration = null
+    historyMetricsProviderName = null
     RapidsPluginUtils.safeShutdown(
       extraDriverPlugins.map(plugin => () => plugin.shutdown()) ++
         Seq(
+          () => historyMetricsManager.shutdown(() => {
+            // Spark 4 shuts plugins down before draining the listener bus. Allow pending
+            // callbacks to record observations before removing and closing the history store.
+            Option(sc).foreach(TrampolineUtil.waitForListenerEvents(_,
+              HistoryMetricsManager.LISTENER_SHUTDOWN_TIMEOUT.toMillis))
+          }),
+          // After the drain above, so pending executions still record.
+          () => HistoryHeuristics.stop(),
           () => FileCacheLocalityManager.shutdown(),
           // Shutdown listener first to trigger cleanup for any remaining jobs
           () => Option(shuffleCleanupListener).foreach(_.shutdown()),
-          () => ShuffleCleanupManager.shutdown()))
+          () => Option(ucxReclaimListener).foreach(_.shutdown()),
+          () => ShuffleCleanupManager.shutdown(),
+          () => GpuShuffleRegistry.shutdown()))
   }
 }
 
@@ -631,6 +680,7 @@ case class ActiveTaskMetrics(
 class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
   var rapidsShuffleHeartbeatEndpoint: RapidsShuffleHeartbeatEndpoint = null
   var shuffleCleanupEndpoint: ShuffleCleanupEndpoint = null
+  var ucxReclaimEndpoint: ShuffleCleanupEndpoint = null
   private lazy val extraExecutorPlugins =
     RapidsPluginUtils.extraPlugins.map(_.executorPlugin()).filterNot(_ == null)
 
@@ -665,14 +715,9 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
       // Fail if there are multiple plugin jars in the classpath.
       RapidsPluginUtils.detectMultipleJars(conf)
 
-      // Check Hybrid jar if needed.
-      if (conf.loadHybridBackend) {
-        HybridExecutionUtils.checkHybridJarInClassPath()
-      }
-
       // Compare if the cudf version mentioned in the classpath is equal to the version which
       // plugin expects. If there is a version mismatch, throw error. This check can be disabled
-      // by setting this config spark.rapids.cudfVersionOverride=true
+      // by setting this config spark.cudf.cudfVersionOverride=true
       checkCudfVersion(conf)
       checkJniConstants()
 
@@ -711,6 +756,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
           rapidsShuffleHeartbeatEndpoint = new RapidsShuffleHeartbeatEndpoint(pluginContext, conf)
           rapidsShuffleHeartbeatEndpoint.registerShuffleHeartbeat()
         }
+        ucxReclaimEndpoint = UcxShuffleReclaimExecutor.start(pluginContext, conf, sparkConf).orNull
         if (GpuShuffleEnv.isRapidsShuffleAvailable(conf)) {
           // Initialize ShuffleCleanupEndpoint for MULTITHREADED mode when
           // MultithreadedShuffleBufferCatalog is enabled (skipMerge=true, ESS disabled,
@@ -750,7 +796,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
       // and exit immediately.
       case e: CudaException =>
         logError("Exception in the executor plugin, shutting down!", e)
-        logGpuDebugInfoAndExit(systemExitCode = 1)
+        RapidsExecutorPlugin.logGpuDebugInfoAndExit(systemExitCode = 1)
       case e: Throwable =>
         logError("Exception in the executor plugin, shutting down!", e)
         RapidsExecutorPlugin.exitWithHaltOnTimeout(1)
@@ -808,49 +854,16 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         s"JSONUtils.MAX_PATH_DEPTH (${JSONUtils.MAX_PATH_DEPTH})")
   }
 
-  // Wait for command spawned via Process
-  private def waitForProcess(cmd: Process, durationMs: Long): Option[Int] = {
-    val endTime = System.currentTimeMillis() + durationMs
-    do {
-      Thread.sleep(10)
-      if (!cmd.isAlive()) {
-        return Some(cmd.exitValue())
-      }
-    } while (System.currentTimeMillis() < endTime)
-    // Timed out
-    cmd.destroy()
-    None
-  }
-
-  // Try to run nvidia-smi when task fails due to a cuda exception.
-  private def logGpuDebugInfoAndExit(systemExitCode: Int) = synchronized {
-    try {
-      val nvidiaSmiStdout = new StringBuilder
-      val nvidiaSmiStderr = new StringBuilder
-      val cmd = "nvidia-smi -q".run(
-        ProcessLogger(s => nvidiaSmiStdout.append(s + "\n"), s => nvidiaSmiStderr.append(s + "\n")))
-      waitForProcess(cmd, 10000) match {
-        case Some(exitStatus) =>
-          if (exitStatus == 0) {
-            logWarning("nvidia-smi:\n" + nvidiaSmiStdout)
-          } else {
-            logWarning("nvidia-smi failed with: " + nvidiaSmiStdout + nvidiaSmiStderr)
-          }
-        case None => logWarning("nvidia-smi command timed out")
-      }
-    } catch {
-      case e: Throwable =>
-        logWarning("nvidia-smi process failed", e)
-    }
-    RapidsExecutorPlugin.exitWithHaltOnTimeout(systemExitCode)
-  }
-
   override def shutdown(): Unit = {
     RapidsPluginUtils.safeShutdown(
       Seq(
         () => GpuTimeZoneDB.shutdown(),
         () => GpuSemaphore.shutdown(),
         () => PythonWorkerSemaphore.shutdown(),
+        () => HybridScanPipeline.shutdown(),
+        // Closed before the device teardown, so no reclaim starts during it, and the one in
+        // flight stops at its next free, which close() waits for.
+        () => Option(ucxReclaimEndpoint).foreach(_.close()),
         () => GpuDeviceManager.shutdown(),
         () => ProfilerOnExecutor.shutdown(),
         () => if (isAsyncProfilerEnabled) {
@@ -875,8 +888,7 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
           case Some(e) if containsCudaFatalException(e) =>
             logError("Stopping the Executor based on exception being a fatal CUDA error: " +
               s"${ef.toErrorString}")
-            GpuCoreDumpHandler.waitForDump(timeoutSecs = 60)
-            logGpuDebugInfoAndExit(systemExitCode = 20)
+            RapidsExecutorPlugin.exitOnCudaFatalError(20)
           case Some(_: CudaException) =>
             logDebug(s"Executor onTaskFailed because of a non-fatal CUDA error: " +
               s"${ef.toErrorString}")
@@ -934,6 +946,62 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
 }
 
 object RapidsExecutorPlugin extends Logging {
+  private def waitForProcess(cmd: Process, durationMs: Long): Option[Int] = {
+    val endTime = System.currentTimeMillis() + durationMs
+    do {
+      Thread.sleep(10)
+      if (!cmd.isAlive()) {
+        return Some(cmd.exitValue())
+      }
+    } while (System.currentTimeMillis() < endTime)
+    cmd.destroy()
+    None
+  }
+
+  private[rapids] def exitOnCudaFatalError(exitCode: Int): Unit = {
+    waitForGpuCoreDumpThenExit(
+      GpuCoreDumpHandler.waitForDump(timeoutSecs = 60),
+      logGpuDebugInfoAndExit(exitCode))
+  }
+
+  private[rapids] def waitForGpuCoreDumpThenExit(waitForDump: => Unit, exit: => Unit): Unit = {
+    // Clear an interrupt pending on entry so it cannot skip the dump wait or diagnostics.
+    var interrupted = Thread.interrupted()
+    try {
+      waitForDump
+    } catch {
+      case error: InterruptedException =>
+        interrupted = true
+        logWarning("Interrupted while waiting for GPU core dump", error)
+      case error: Throwable =>
+        logWarning("Error while waiting for GPU core dump", error)
+    } finally {
+      try exit finally if (interrupted) Thread.currentThread().interrupt()
+    }
+  }
+
+  private[rapids] def logGpuDebugInfoAndExit(systemExitCode: Int): Unit = synchronized {
+    try {
+      val nvidiaSmiStdout = new StringBuilder
+      val nvidiaSmiStderr = new StringBuilder
+      val cmd = "nvidia-smi -q".run(
+        ProcessLogger(s => nvidiaSmiStdout.append(s + "\n"), s => nvidiaSmiStderr.append(s + "\n")))
+      waitForProcess(cmd, 10000) match {
+        case Some(exitStatus) =>
+          if (exitStatus == 0) {
+            logWarning("nvidia-smi:\n" + nvidiaSmiStdout)
+          } else {
+            logWarning("nvidia-smi failed with: " + nvidiaSmiStdout + nvidiaSmiStderr)
+          }
+        case None => logWarning("nvidia-smi command timed out")
+      }
+    } catch {
+      case e: Throwable =>
+        logWarning("nvidia-smi process failed", e)
+    }
+    exitWithHaltOnTimeout(systemExitCode)
+  }
+
   /**
    * Calling System.exit will trigger shutdown hooks to run.
    * This code is intended to let them run, but then force

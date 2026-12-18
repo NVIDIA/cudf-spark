@@ -18,7 +18,8 @@ package org.apache.iceberg.spark.source
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.rapids.{CombineConf, GpuMetric, MultiFileReaderUtils, RapidsConf, ThreadPoolConfBuilder}
+import com.nvidia.spark.rapids.{CombineConf, GpuMetric, MultiFileReaderUtils, NoopMetric, RapidsConf, ThreadPoolConfBuilder}
+import com.nvidia.spark.rapids.iceberg.ShimUtils
 import com.nvidia.spark.rapids.iceberg.ShimUtils.locationOf
 import com.nvidia.spark.rapids.iceberg.parquet.{
   MultiFile,
@@ -26,6 +27,7 @@ import com.nvidia.spark.rapids.iceberg.parquet.{
   SingleFile,
   ThreadConf
 }
+import com.nvidia.spark.rapids.perf.{ScanSplitHeuristic, SplitTotals}
 import org.apache.iceberg.{FileFormat, MetadataColumns}
 
 import org.apache.spark.sql.catalyst.InternalRow
@@ -35,7 +37,8 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuReaderFactory(private val metrics: Map[String, GpuMetric],
     @transient rapidsConf: RapidsConf,
-    queryUsesInputFile: Boolean) extends PartitionReaderFactory {
+    queryUsesInputFile: Boolean,
+    splitTotals: Option[SplitTotals]) extends PartitionReaderFactory {
 
   private val allCloudSchemes = rapidsConf.getCloudSchemes.toSet
   private val isParquetPerFileReadEnabled = rapidsConf.isParquetPerFileReadEnabled
@@ -56,7 +59,14 @@ class GpuReaderFactory(private val metrics: Map[String, GpuMetric],
     partition match {
       case gpuPartition: GpuSparkInputPartition =>
         val threadConf = calcThreadConf(gpuPartition)
-        new GpuIcebergPartitionReader(gpuPartition, threadConf, metrics)
+        val reader = new GpuIcebergPartitionReader(gpuPartition, threadConf, metrics)
+        splitTotals.fold[PartitionReader[ColumnarBatch]](reader) { totals =>
+          // Records this split's decoded and data bytes.
+          ScanSplitHeuristic.observeReader(reader,
+            GpuSparkScanAccess.dataBytes(
+              GpuSparkScanAccess.taskGroup(gpuPartition.cpuPartition).tasks()),
+            metrics.getOrElse(GpuMetric.GPU_OUTPUT_BATCH_BYTES, NoopMetric), totals)
+        }
       case _ =>
         throw new IllegalArgumentException(s"Unsupported partition type: ${partition.getClass}")
     }
@@ -75,7 +85,8 @@ class GpuReaderFactory(private val metrics: Map[String, GpuMetric],
     val hasFilePathMetadata =
       partition.expectedSchema.findField(MetadataColumns.FILE_PATH.fieldId()) != null
     val hasRowPositionMetadata =
-      partition.expectedSchema.findField(MetadataColumns.ROW_POSITION.fieldId()) != null
+      partition.expectedSchema.findField(MetadataColumns.ROW_POSITION.fieldId()) != null ||
+        partition.expectedSchema.findField(ShimUtils.rowIdFieldId()) != null
 
     val allParquet = scans.forall(_.file.format == FileFormat.PARQUET)
 
@@ -86,12 +97,12 @@ class GpuReaderFactory(private val metrics: Map[String, GpuMetric],
       }
 
       val canUseMultiThread = canUseParquetMultiThread
-      // `_pos` must be file-global. The coalescing reader's parent
+      // `_pos` and inherited `_row_id` must be file-global. The coalescing reader's parent
       // (MultiFileCoalescingPartitionReaderBase.populateCurrentBlockChunk) can merge blocks
       // from multiple Iceberg splits of the same physical Parquet file into one chunk and
       // finalize the whole chunk with the first split's per-file post-processor, which
-      // would emit wrong `_pos` for any rows past the first split. Route `_pos`-projecting
-      // scans to the multi-thread/single-file readers instead — those finalize batches per
+      // would emit wrong positions for rows past the first split. Route position-dependent scans
+      // to the multi-thread/single-file readers instead — those finalize batches per
       // `IcebergPartitionedFile`, so each split's own post-processor handles its own rows.
       val canUseCoalescing = canUseParquetCoalescing && hasNoDeletes && !queryUsesInputFile &&
         !hasRowPositionMetadata

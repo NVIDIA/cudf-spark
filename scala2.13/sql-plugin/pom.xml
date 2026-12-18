@@ -21,23 +21,30 @@
 
     <parent>
         <groupId>com.nvidia</groupId>
-        <artifactId>rapids-4-spark-shim-deps-parent_2.13</artifactId>
-        <version>26.10.0-SNAPSHOT</version>
+        <artifactId>cudf-spark-shim-deps-parent_2.13</artifactId>
+        <version>27.02.0-SNAPSHOT</version>
         <relativePath>../shim-deps/pom.xml</relativePath>
     </parent>
-    <artifactId>rapids-4-spark-sql_2.13</artifactId>
+    <artifactId>cudf-spark-sql_2.13</artifactId>
     <name>RAPIDS Accelerator for Apache Spark SQL Plugin</name>
     <description>The RAPIDS SQL plugin for Apache Spark</description>
-    <version>26.10.0-SNAPSHOT</version>
+    <version>27.02.0-SNAPSHOT</version>
 
     <properties>
         <rapids.module>sql-plugin</rapids.module>
         <rapids.compressed.artifact>false</rapids.compressed.artifact>
         <rapids.default.jar.excludePattern>**/*</rapids.default.jar.excludePattern>
         <rapids.shim.jar.phase>package</rapids.shim.jar.phase>
+        <rapids.license.resources.phase>generate-resources</rapids.license.resources.phase>
     </properties>
 
     <dependencies>
+        <dependency>
+            <groupId>com.nvidia</groupId>
+            <artifactId>cudf-spark-history-metrics-local</artifactId>
+            <version>${history-metrics.version}</version>
+            <scope>runtime</scope>
+        </dependency>
         <dependency>
             <groupId>me.bechberger</groupId>
             <artifactId>ap-loader-all</artifactId>
@@ -45,42 +52,42 @@
         </dependency>
         <dependency>
             <groupId>com.nvidia</groupId>
-            <artifactId>spark-rapids-jni</artifactId>
+            <artifactId>${cudf-spark-jni.artifactId}</artifactId>
             <classifier>${jni.classifier}</classifier>
         </dependency>
         <dependency>
             <groupId>com.nvidia</groupId>
-            <artifactId>rapids-4-spark-private_${scala.binary.version}</artifactId>
-            <version>${spark-rapids-private.version}</version>
+            <artifactId>${cudf-spark-private.artifactId}</artifactId>
+            <version>${cudf-spark-private.version}</version>
             <classifier>${spark.version.classifier}</classifier>
         </dependency>
         <dependency>
             <groupId>com.nvidia</groupId>
-            <artifactId>rapids-4-spark-sql-plugin-format_${scala.binary.version}</artifactId>
+            <artifactId>cudf-spark-sql-plugin-format_${scala.binary.version}</artifactId>
             <version>${project.version}</version>
             <classifier>${spark.version.classifier}</classifier>
         </dependency>
         <dependency>
             <groupId>com.nvidia</groupId>
-            <artifactId>rapids-4-spark-sql-plugin-fileio_${scala.binary.version}</artifactId>
+            <artifactId>cudf-spark-sql-plugin-fileio_${scala.binary.version}</artifactId>
             <version>${project.version}</version>
             <classifier>${spark.version.classifier}</classifier>
         </dependency>
         <dependency>
             <groupId>com.nvidia</groupId>
-            <artifactId>rapids-4-spark-sql-plugin-columnar_${scala.binary.version}</artifactId>
+            <artifactId>cudf-spark-sql-plugin-columnar_${scala.binary.version}</artifactId>
             <version>${project.version}</version>
             <classifier>${spark.version.classifier}</classifier>
         </dependency>
         <dependency>
             <groupId>com.nvidia</groupId>
-            <artifactId>rapids-4-spark-sql-plugin-api_${scala.binary.version}</artifactId>
+            <artifactId>cudf-spark-sql-plugin-api_${scala.binary.version}</artifactId>
             <version>${project.version}</version>
             <classifier>${spark.version.classifier}</classifier>
         </dependency>
         <dependency>
             <groupId>com.nvidia</groupId>
-            <artifactId>rapids-4-spark-sql-shims_${scala.binary.version}</artifactId>
+            <artifactId>cudf-spark-sql-shims_${scala.binary.version}</artifactId>
             <version>${project.version}</version>
             <classifier>${spark.version.classifier}</classifier>
             <scope>provided</scope>
@@ -115,13 +122,6 @@
             <artifactId>mockito-core</artifactId>
             <scope>test</scope>
         </dependency>
-
-        <dependency>
-            <groupId>com.nvidia</groupId>
-            <artifactId>rapids-4-spark-hybrid_${scala.binary.version}</artifactId>
-            <version>${spark-rapids-hybrid.version}</version>
-            <scope>provided</scope>
-        </dependency>
     </dependencies>
     <!-- #if scala-2.13 -->
     <profiles>
@@ -145,35 +145,6 @@
           </resource>
         </resources>
         <plugins>
-            <plugin>
-                <groupId>org.codehaus.mojo</groupId>
-                <artifactId>build-helper-maven-plugin</artifactId>
-                <executions>
-                    <execution>
-                        <id>add-license-notice-resources</id>
-                        <phase>generate-resources</phase>
-                        <goals>
-                            <goal>add-resource</goal>
-                        </goals>
-                        <configuration>
-                            <resources>
-                                <resource>
-                                    <directory>${spark.rapids.source.basedir}</directory>
-                                    <targetPath>META-INF</targetPath>
-                                    <includes>
-                                        <!-- The NOTICE will be taken care of by the antrun task below -->
-                                        <include>LICENSE</include>
-                                        <include>NOTICE</include>
-                                    </includes>
-                                </resource>
-                                <resource>
-                                    <directory>${spark.rapids.source.basedir}/python</directory>
-                                </resource>
-                            </resources>
-                        </configuration>
-                    </execution>
-                </executions>
-            </plugin>
             <plugin>
               <artifactId>maven-antrun-plugin</artifactId>
               <executions>
@@ -257,7 +228,7 @@
                         </goals>
                         <configuration>
                             <includeGroupIds>com.nvidia</includeGroupIds>
-                            <includeArtifactIds>rapids-4-spark-sql-shims_${scala.binary.version}</includeArtifactIds>
+                            <includeArtifactIds>cudf-spark-sql-shims_${scala.binary.version}</includeArtifactIds>
                             <excludeTransitive>true</excludeTransitive>
                             <includes>**/*.class</includes>
                             <outputDirectory>${project.build.outputDirectory}</outputDirectory>

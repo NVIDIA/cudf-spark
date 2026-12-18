@@ -127,7 +127,7 @@ The leak/double free detection and debugging is great. But it does not give us v
 what is actually happening with memory allocation. It does not let us see leaks at the C++ level.
 These should be very rare, but we have found them in the past. It also does not let us see things
 like fragmentation when we are using a pooling allocator. RMM has logging that we can enable at
-startup to help us see at a very low level what is happening. `spark.rapids.memory.gpu.debug` can
+startup to help us see at a very low level what is happening. `spark.cudf.memory.gpu.debug` can
 be set to either `STDERR` or `STDOUT` to see everything that is happening with the allocation.
 
 ```
@@ -181,8 +181,8 @@ don't need to free a nullptr if the allocation size was 0.
 ### Missing Functionality
 
 We are still missing some functionality that would be helpful with debugging issues in addition to
-tracking [Scalar](https://github.com/rapidsai/cudf/issues/8227) and
-[Table](https://github.com/rapidsai/cudf/issues/14677) values.
+tracking [Scalar](https://github.com/NVIDIA/cudf/issues/8227) and
+[Table](https://github.com/NVIDIA/cudf/issues/14677) values.
 
 We don't have any [host memory logging](https://github.com/NVIDIA/cudf-spark/issues/10102) like
 we do for RMM. This might change when/if we go to RMM for host memory allocation too, but for now

@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "420"}
+{"spark":["420"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
@@ -23,6 +23,7 @@ import scala.collection.immutable.ArraySeq
 
 import com.google.common.base.Objects
 import com.nvidia.spark.rapids.{GpuBatchScanExecMetrics, GpuMetric, GpuScan}
+import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 
 import org.apache.spark.SparkException
 import org.apache.spark.rdd.RDD
@@ -34,7 +35,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{KeyedPartitioning, SinglePa
 import org.apache.spark.sql.catalyst.util.{truncatedString, InternalRowComparableWrapper}
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.read._
-import org.apache.spark.sql.execution.datasources.v2.{DataSourceRDD, DataSourceV2ScanExecBase,
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanExecBase,
   PushDownUtils}
 import org.apache.spark.sql.execution.metric.SQLLastAttemptMetrics
 import org.apache.spark.sql.rapids.shims.RowLevelOperationTableShims
@@ -151,8 +152,12 @@ case class GpuBatchScanExec(
     val rdd = if (filteredPartitions.isEmpty && outputPartitioning == SinglePartition) {
       sparkContext.parallelize(Seq.empty[InternalRow], 1)
     } else {
-      new DataSourceRDD(sparkContext, filteredPartitions, readerFactory, supportsColumnar,
-        customMetrics)
+      new GpuDataSourceRDD(
+        sparkContext,
+        filteredPartitions.map(_.toSeq),
+        MissingFileErrorShim.wrapReaderFactory(readerFactory),
+        includeRefreshHint = false,
+        customMetricsFactory = new Spark42GpuDataSourceCustomMetricsFactory(scanCustomSQLMetrics))
     }
     postDriverMetrics(scan.reportDriverMetrics())
     rdd
@@ -164,7 +169,8 @@ case class GpuBatchScanExec(
       runtimeFilters = QueryPlan.normalizePredicates(
         runtimeFilters.filterNot(_ == DynamicPruningExpression(Literal.TrueLiteral)),
         output),
-      keyGroupedPartitioning = keyGroupedPartitioning.map(QueryPlan.normalizePredicates(_, output)))
+      keyGroupedPartitioning =
+        BatchScanCanonicalizeShims.normalizeKeyGroupedPartitioning(keyGroupedPartitioning, output))
   }
 
   override def simpleString(maxFields: Int): String = {
@@ -176,7 +182,10 @@ case class GpuBatchScanExec(
 
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     val numOutputRows = longMetric("numOutputRows")
-    inputRDD.asInstanceOf[RDD[ColumnarBatch]].map { b =>
+    val rdd = inputRDD.asInstanceOf[RDD[ColumnarBatch]]
+    // Per execution: a re-run plan reuses `inputRDD`. The partitions are planned by now.
+    HistorySizedFileScan.registerForExecution(scan, sparkContext)
+    rdd.map { b =>
       numOutputRows += b.numRows()
       b
     }

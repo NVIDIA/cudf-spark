@@ -22,7 +22,7 @@ import scala.annotation.tailrec
 
 import ai.rapids.cudf.ParquetOptions
 import com.nvidia.spark.rapids.{CachedGpuBatchIterator, DateTimeRebaseCorrected, GpuSemaphore,
-  PartitionReaderWithBytesRead, RmmRapidsRetryIterator, SpillableHostBuffer}
+  RmmRapidsRetryIterator, SpillableHostBuffer}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
 import com.nvidia.spark.rapids.iceberg.IcebergDeletionVector
@@ -33,7 +33,7 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.rapids.InputFileUtils
-import org.apache.spark.sql.types.{DataType, LongType}
+import org.apache.spark.sql.types.{DataType, LongType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuSingleThreadIcebergParquetReader(
@@ -45,7 +45,7 @@ class GpuSingleThreadIcebergParquetReader(
     override val conf: GpuIcebergParquetReaderConf) extends GpuIcebergParquetReader  {
 
   private val taskIterator = files.iterator
-  private var gpuDeleteFilter: Option[GpuDeleteFilter] = _
+  private var gpuDeleteFilter: Option[GpuDeleteFilter] = None
   private var parquetIterator: SingleFileReader = _
   private var dataIterator: Iterator[ColumnarBatch] = _
 
@@ -70,9 +70,17 @@ class GpuSingleThreadIcebergParquetReader(
       if (taskIterator.hasNext) {
         val file = taskIterator.next()
 
-        gpuDeleteFilter = gpuDeleteProvider(file)
-        parquetIterator = new SingleFileReader(rapidsFileIO, file, constantsProvider(file),
-          gpuDeleteFilter, deletionVectorProvider(file), conf)
+        val deleteFilter = gpuDeleteProvider(file)
+        val deletionVector = closeOnExcept(deleteFilter) { _ =>
+          deletionVectorProvider(file)
+        }
+        parquetIterator = closeOnExcept(deletionVector) { _ =>
+          closeOnExcept(deleteFilter) { _ =>
+            new SingleFileReader(rapidsFileIO, file, constantsProvider(file),
+              deleteFilter, deletionVector, conf)
+          }
+        }
+        gpuDeleteFilter = deleteFilter
         dataIterator = gpuDeleteFilter
           .map(_.filterAndDelete(parquetIterator))
           .getOrElse(parquetIterator)
@@ -80,9 +88,10 @@ class GpuSingleThreadIcebergParquetReader(
         InputFileUtils.setInputFileBlock(file.path.toString, file.start, file.length)
       }
     } else {
-      if (!parquetIterator.hasNext) {
+      if (!dataIterator.hasNext) {
         withResource(parquetIterator) { _ =>
           parquetIterator = null
+          dataIterator = null
           withResource(gpuDeleteFilter) { _ =>
             gpuDeleteFilter = None
           }
@@ -93,12 +102,11 @@ class GpuSingleThreadIcebergParquetReader(
   }
 
   override def close(): Unit = {
-    if (parquetIterator != null) {
-      withResource(parquetIterator) { _ =>
-        parquetIterator = null
-        withResource(gpuDeleteFilter) { _ =>
-          gpuDeleteFilter = None
-        }
+    withResource(parquetIterator) { _ =>
+      parquetIterator = null
+      dataIterator = null
+      withResource(gpuDeleteFilter) { _ =>
+        gpuDeleteFilter = None
       }
     }
   }
@@ -146,8 +154,9 @@ private class SingleFileReader(
       new Path(file.file.getDelegate.location()),
       filteredParquet.blocks,
       filteredParquet.schema,
-      conf.caseSensitive,
+      true, // Iceberg has already resolved the physical schema by field ID.
       filteredParquet.readSchema,
+      StructType(Nil), // partition values are not added by this reader
       conf.parquetDebugDumpPrefix,
       conf.parquetDebugDumpAlways,
       conf.maxBatchSizeRows,
@@ -155,6 +164,7 @@ private class SingleFileReader(
       conf.targetBatchSizeBytes,
       conf.useChunkedReader,
       conf.maxChunkedReaderMemoryUsageSizeBytes,
+      conf.skipReadEstimate,
       CpuCompressionConfig.disabled(),
       conf.metrics,
       DateTimeRebaseCorrected, // dateRebaseMode
@@ -176,7 +186,7 @@ private class SingleFileReader(
               readerConf.useChunkedReader, readerConf.maxChunkedReaderMemoryUsageSizeBytes,
               readerConf.conf, readerConf.targetBatchSizeBytes, parquetOpts, Array(hostBuffer),
               readerConf.metrics, DateTimeRebaseCorrected, DateTimeRebaseCorrected,
-              readerConf.caseSensitive,
+              true, // The deletion-vector producer also evolves the physical schema.
               useFieldId = false, filteredParquet.readSchema, filteredParquet.schema,
               Array(file.sparkPartitionedFile), readerConf.parquetDebugDumpPrefix,
               readerConf.parquetDebugDumpAlways, dv, chunkedBlocks)
@@ -186,7 +196,6 @@ private class SingleFileReader(
       }
     }
 
-    val parquetReader = new PartitionReaderWithBytesRead(parquetPartReader)
     val postProcessor = new GpuParquetReaderPostProcessor(filteredParquet,
       idToConstant,
       requiredSchema,
@@ -194,6 +203,6 @@ private class SingleFileReader(
       conf.metrics)
 
     inited = true
-    (parquetReader, postProcessor)
+    (parquetPartReader, postProcessor)
   }
 }

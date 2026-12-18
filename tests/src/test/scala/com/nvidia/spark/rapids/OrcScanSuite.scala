@@ -17,11 +17,10 @@
 package com.nvidia.spark.rapids
 
 import java.io.{File, FileNotFoundException}
-import java.nio.charset.StandardCharsets.UTF_8
 
 import org.apache.hadoop.fs.Path
-import org.apache.hadoop.hive.ql.exec.vector.{BytesColumnVector, StructColumnVector}
-import org.apache.orc.{OrcFile, TypeDescription}
+import org.apache.hadoop.hive.ql.exec.vector.StructColumnVector
+import org.apache.orc.{CompressionKind, OrcFile, OrcProto, TypeDescription}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.execution.FileSourceScanExec
@@ -35,6 +34,29 @@ class OrcScanSuite extends SparkQueryCompareTestSuite {
 
   private val fileSplitsOrc = frameFromOrc("file-splits.orc")
 
+  test("ORC compression size for combining") {
+    assertResult(0)(
+      OrcCommonFunctions.compressionSizeForCombining(CompressionKind.NONE, 64 * 1024))
+    assertResult(0)(
+      OrcCommonFunctions.compressionSizeForCombining(CompressionKind.NONE, 256 * 1024))
+    assertResult(4096)(
+      OrcCommonFunctions.compressionSizeForCombining(CompressionKind.ZLIB, 4096))
+  }
+
+  test("ORC synthetic PostScript clears stripe statistics length") {
+    val sourcePostscript = OrcProto.PostScript.newBuilder()
+      .setFooterLength(1)
+      .setMetadataLength(2)
+      .setStripeStatisticsLength(3)
+      .build()
+
+    val postscript = OrcCommonFunctions.buildPostscript(sourcePostscript, 42)
+
+    assertResult(42)(postscript.getFooterLength)
+    assertResult(0)(postscript.getMetadataLength)
+    assert(!postscript.hasStripeStatisticsLength)
+  }
+
   testSparkResultsAreEqual("Test ORC chunks", fileSplitsOrc,
     new SparkConf().set(RapidsConf.MAX_READER_BATCH_SIZE_ROWS.key, "2048")) {
     frame => frame.select(col("loan_id"), col("orig_interest_rate"), col("zip"))
@@ -46,6 +68,22 @@ class OrcScanSuite extends SparkQueryCompareTestSuite {
   testSparkResultsAreEqual("Test ORC count chunked by bytes", fileSplitsOrc,
     new SparkConf().set(RapidsConf.MAX_READER_BATCH_SIZE_BYTES.key, "100"))(frameCount)
 
+  // The read estimate is only consulted when there is no chunked reader, so the chunked reader
+  // is turned off here to keep covering the byte limit path.
+  testSparkResultsAreEqual("Test ORC count chunked by bytes using the read estimate",
+    fileSplitsOrc,
+    new SparkConf()
+      .set(RapidsConf.CHUNKED_READER.key, "false")
+      .set(RapidsConf.READER_USE_READ_ESTIMATE_FROM_SCHEMA.key, "true")
+      .set(RapidsConf.MAX_READER_BATCH_SIZE_BYTES.key, "100"))(frameCount)
+
+  testSparkResultsAreEqual("Test ORC count chunked by bytes skipping the read estimate",
+    fileSplitsOrc,
+    new SparkConf()
+      .set(RapidsConf.CHUNKED_READER.key, "false")
+      .set(RapidsConf.READER_USE_READ_ESTIMATE_FROM_SCHEMA.key, "false")
+      .set(RapidsConf.MAX_READER_BATCH_SIZE_BYTES.key, "100"))(frameCount)
+
   testSparkResultsAreEqual("schema evolution with all top-level fields missing",
     frameFromOrcWithSchema("schema-can-prune.orc", StructType(Seq(
       StructField("missing", StringType))))) { frame => frame }
@@ -54,8 +92,7 @@ class OrcScanSuite extends SparkQueryCompareTestSuite {
     assert(base.mkdirs())
     val schema = TypeDescription.createStruct().addField("name",
       TypeDescription.createStruct()
-        .addField("empty", TypeDescription.createStruct())
-        .addField("first", TypeDescription.createString()))
+        .addField("empty", TypeDescription.createStruct()))
     val writer = OrcFile.createWriter(new Path(base.getCanonicalPath, "part-00000.orc"),
       OrcFile.writerOptions(spark.sparkContext.hadoopConfiguration).setSchema(schema))
     try {
@@ -64,7 +101,6 @@ class OrcScanSuite extends SparkQueryCompareTestSuite {
       val nameVector = batch.cols(0).asInstanceOf[StructColumnVector]
       nameVector.noNulls = false
       nameVector.isNull(1) = true
-      nameVector.fields(1).asInstanceOf[BytesColumnVector].setVal(0, "Janet".getBytes(UTF_8))
       writer.addRowBatch(batch)
     } finally {
       writer.close()
@@ -75,7 +111,8 @@ class OrcScanSuite extends SparkQueryCompareTestSuite {
     file => spark => spark.read.schema(StructType(Seq(
       StructField("name", StructType(Seq(StructField("missing", StringType)))))))
       .orc(file.getCanonicalPath),
-    writeNestedEmptyStructOrc) { frame => frame }
+    writeNestedEmptyStructOrc,
+    existClasses = "GpuFileSourceScanExec") { frame => frame }
 
   testSparkResultsAreEqual("schema-can-prune dis-order read schema",
     frameFromOrcWithSchema("schema-can-prune.orc", StructType(Seq(
@@ -174,6 +211,42 @@ class OrcScanSuite extends SparkQueryCompareTestSuite {
 
     assertResult(Seq("0", "1"))(cpuResult)
     assertResult(cpuResult)(gpuResult)
+  }
+
+  test("ORC coalescing reader caps batches when no requested column is in the files") {
+    val schema = new StructType().add("b", LongType).add("c", LongType)
+    val conf = new SparkConf()
+      .set(SQLConf.USE_V1_SOURCE_LIST.key, "orc")
+      .set(RapidsConf.ORC_READER_TYPE.key, RapidsReaderType.COALESCING.toString)
+      .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "2000")
+      .set("spark.sql.adaptive.enabled", "false")
+      .set("spark.sql.files.maxPartitionBytes", "1g")
+      .set("spark.sql.files.minPartitionNum", "1")
+    withTempPath { dir =>
+      val paths = (0 until 3).map(i => s"${dir.getCanonicalPath}/f$i")
+      withCpuSparkSession { spark =>
+        paths.foreach { p =>
+          spark.range(0, 3000, 1, 1).selectExpr("CAST(0 AS INT) AS a").write.orc(p)
+        }
+      }
+      val expected = withCpuSparkSession(
+        _.read.schema(schema).orc(paths: _*).collect().map(_.toString).toSeq, conf)
+      withGpuSparkSession({ spark =>
+        val df = spark.read.schema(schema).orc(paths: _*)
+        val scan = df.queryExecution.executedPlan.collect {
+          case scan: GpuFileSourceScanExec => scan
+        }.head
+        val batchRows = scan.executeColumnar().mapPartitions(
+          _.map { b => try b.numRows() finally b.close() }).collect()
+        val rapidsConf = new RapidsConf(spark.sessionState.conf)
+        val cap = GpuNullBatchIterator.maxRows(schema, rapidsConf.maxReadBatchSizeRows,
+          rapidsConf.gpuTargetBatchSizeBytes)
+        assert(cap < 3000, s"the test needs a cap below the file size, got $cap")
+        assert(batchRows.sum == 9000L)
+        assert(batchRows.forall(_ <= cap), s"batches over the cap of $cap: ${batchRows.toSeq}")
+        assert(df.collect().map(_.toString).toSeq == expected)
+      }, conf)
+    }
   }
 
   private def causedByFileNotFound(t: Throwable): Boolean =
@@ -275,6 +348,21 @@ class OrcScanSuite extends SparkQueryCompareTestSuite {
     // both cpu and gpu should return empty
     withGpuSparkSession(check, conf)
     withCpuSparkSession(check, conf)
+  }
+
+  test("gpuOutputBatchBytes metric is recorded for ORC scan") {
+    withGpuSparkSession({ spark =>
+      val df = frameFromOrc("file-splits.orc")(spark)
+      val rows = df.collect()
+      val scan = df.queryExecution.executedPlan
+        .find(_.metrics.contains(GpuMetric.GPU_OUTPUT_BATCH_BYTES))
+      assert(scan.isDefined)
+      // Physical device width per row from cudf; variable-width types report 0.
+      val bytesPerRow = df.schema.fields
+        .map(f => GpuColumnVector.getRapidsType(f.dataType).getSizeInBytes).sum
+      val minBytes = rows.length.toLong * bytesPerRow
+      assert(scan.get.metrics(GpuMetric.GPU_OUTPUT_BATCH_BYTES).value >= minBytes)
+    })
   }
 
 }

@@ -454,6 +454,14 @@ trait GpuNumberToTimestampUnaryExpression extends GpuUnaryExpression {
 
 case class GpuSecondsToTimestamp(child: Expression) extends GpuNumberToTimestampUnaryExpression {
 
+  // Overflow and decimal rounding checks can throw even when ANSI mode is disabled.
+  override def hasSideEffects: Boolean = super.hasSideEffects || (child.dataType match {
+    case LongType => true
+    // Up to 12 integer digits fit in Long microseconds; scales above 6 may need rounding.
+    case dt: DecimalType => dt.scale > 6 || dt.precision - dt.scale > 12
+    case _ => false
+  })
+
   override def nullable: Boolean = child.dataType match {
     case _: FloatType | _: DoubleType => true
     case _ => child.nullable
@@ -556,6 +564,9 @@ case class GpuSecondsToTimestamp(child: Expression) extends GpuNumberToTimestamp
 }
 
 case class GpuMillisToTimestamp(child: Expression) extends GpuNumberToTimestampUnaryExpression {
+  override def hasSideEffects: Boolean =
+    super.hasSideEffects || child.dataType == LongType
+
   protected lazy val convertTo: GpuColumnVector => ColumnVector = child.dataType match {
     case LongType =>
       (input: GpuColumnVector) => {
@@ -565,7 +576,6 @@ case class GpuMillisToTimestamp(child: Expression) extends GpuNumberToTimestampU
     case IntegerType | ShortType | ByteType =>
       (input: GpuColumnVector) => {
         withResource(input.getBase.castTo(DType.INT64)) { longs =>
-          checkLongMultiplicationOverflow(longs, DateTimeConstants.MICROS_PER_MILLIS)
           longs.asTimestampMilliseconds()
         }
       }
@@ -593,17 +603,14 @@ case class GpuMicrosToTimestamp(child: Expression) extends GpuNumberToTimestampU
   }
 }
 
-sealed trait TimeParserPolicy extends Serializable
-object LegacyTimeParserPolicy extends TimeParserPolicy
-object ExceptionTimeParserPolicy extends TimeParserPolicy
-object CorrectedTimeParserPolicy extends TimeParserPolicy
-
 object GpuToTimestamp {
+  private[rapids] final val ISO_DATE_FORMAT = "yyyy-MM-dd"
+
   // We are compatible with Spark for these formats when the timeParserPolicy is CORRECTED
   // or EXCEPTION. It is possible that other formats may be supported but these are the only
   // ones that we have tests for.
   val CORRECTED_COMPATIBLE_FORMATS = Set(
-    "yyyy-MM-dd",
+    ISO_DATE_FORMAT,
     "yyyy/MM/dd",
     "yyyy-MM",
     "yyyy/MM",
@@ -620,11 +627,24 @@ object GpuToTimestamp {
     "MMyyyy"
   )
 
+  // These patterns use the JNI parser's fractional-second and offset tokens. Their
+  // SimpleDateFormat equivalents have different semantics, so only CORRECTED is supported.
+  val CORRECTED_TIMESTAMP_FORMATS: Set[String] = (for {
+    separator <- Set(" ", "'T'")
+    fraction <- Set("", ".SSS")
+    offset <- Set("", "X", "XX", "XXX")
+  } yield s"yyyy-MM-dd${separator}HH:mm:ss$fraction$offset") -- CORRECTED_COMPATIBLE_FORMATS
+
+  // Formatting fractions does not depend on timeParserPolicy. Offsets need a separate
+  // formatter: cuDF's %z would describe UTC even after shifting to the session timezone.
+  val CORRECTED_FORMATTING_FORMATS: Set[String] = CORRECTED_COMPATIBLE_FORMATS ++
+    CORRECTED_TIMESTAMP_FORMATS.filterNot(_.endsWith("X"))
+
   // We are compatible with Spark for these formats when the timeParserPolicy is LEGACY. It
   // is possible that other formats may be supported but these are the only ones that we have
   // tests for.
   val LEGACY_COMPATIBLE_FORMATS = Set(
-    "yyyy-MM-dd",
+    ISO_DATE_FORMAT,
     "yyyy-mm-dd",
     "yyyy/MM/dd",
     "dd-MM-yyyy",
@@ -666,12 +686,12 @@ object GpuToTimestamp {
   }
 
   // True iff the fused JNI parser handles this (sparkFormat, policy) combination.
-  // Today the JNI accepts every entry in CORRECTED_COMPATIBLE_FORMATS / LEGACY_COMPATIBLE_FORMATS.
   private def isSimpleSparkFormat(sparkFormat: String, isLegacy: Boolean): Boolean = {
     if (isLegacy) {
       LEGACY_COMPATIBLE_FORMATS.contains(sparkFormat)
     } else {
-      CORRECTED_COMPATIBLE_FORMATS.contains(sparkFormat)
+      CORRECTED_COMPATIBLE_FORMATS.contains(sparkFormat) ||
+        CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)
     }
   }
 
@@ -682,11 +702,8 @@ object GpuToTimestamp {
     // as interchangeable, but Spark's DateTimeFormatter requires an exact match.
     // We also use cuDF isTimestamp to reject truly unparseable strings.
     //
-    // NOTE: Formats like "yyyy-MM-dd HH:mm:ss.SSS" cannot be added to
-    // CORRECTED_COMPATIBLE_FORMATS because cuDF's %3f requires exactly 3
-    // fractional digits, while Java's DateTimeFormatter accepts 1-3 digits
-    // (e.g. "11:59:59.9" is valid on CPU but rejected by cuDF). The
-    // incompatible path here is the correct fallback for such formats.
+    // Compatible fractional formats use JNI for Spark's fraction-width and separator
+    // validation rather than the permissive cuDF parsing path.
     if (strfFormat.startsWith("%Y-%m-%d %H") || strfFormat.startsWith("%Y/%m/%d %H")) {
       // The 4 element-wise GPU kernels below (matchesRe, not, isTimestamp, and) add
       // negligible overhead compared to the downstream parseStringAsTimestamp which
@@ -714,7 +731,8 @@ object GpuToTimestamp {
       strfFormat: String,
       dtype: DType,
       failOnError: Boolean,
-      exceptionPolicy: Boolean): ColumnVector = {
+      exceptionPolicy: Boolean,
+      zoneId: ZoneId): ColumnVector = {
 
     // `tsVector` will be closed in replaceSpecialDates
     val tsVector = if (isSimpleSparkFormat(sparkFormat, isLegacy = false)) {
@@ -725,8 +743,13 @@ object GpuToTimestamp {
         } else {
           CastStrings.TIME_PARSER_POLICY_CORRECTED
         }
-        CastStrings.parseTimestampWithFormat(
-          lhs.getBase, sparkFormat, parserPolicy)
+        if (!exceptionPolicy && CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)) {
+          // Resolve local seconds in the session zone before checked microsecond arithmetic.
+          // Numeric offsets in the input override that zone, matching Spark's formatter.
+          CastStrings.parseTimestampWithFormatChecked(lhs.getBase, sparkFormat, zoneId)
+        } else {
+          CastStrings.parseTimestampWithFormat(lhs.getBase, sparkFormat, parserPolicy)
+        }
       } catch {
         case e: CastException =>
           throw QueryExecutionErrors.failToParseDateTimeInNewParserError(
@@ -811,6 +834,13 @@ abstract class GpuToTimestamp
 
   val failOnError: Boolean = SQLConf.get.ansiEnabled
 
+  private def usesCheckedParser: Boolean = timeParserPolicy == CorrectedTimeParserPolicy &&
+    CORRECTED_TIMESTAMP_FORMATS.contains(sparkFormat)
+
+  // Spark propagates arithmetic overflow even when ANSI is disabled or for try_to_timestamp.
+  override def hasSideEffects: Boolean = super.hasSideEffects || failOnError ||
+    (left.dataType == StringType && usesCheckedParser)
+
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuScalar): ColumnVector = {
     val tmp = lhs.dataType match {
       case StringType =>
@@ -824,9 +854,10 @@ abstract class GpuToTimestamp
             strfFormat,
             DType.TIMESTAMP_MICROSECONDS,
             failOnError,
-            timeParserPolicy == ExceptionTimeParserPolicy)
+            timeParserPolicy == ExceptionTimeParserPolicy,
+            zoneId)
         }
-        if (GpuOverrides.isUTCTimezone(zoneId)) {
+        if (GpuOverrides.isUTCTimezone(zoneId) || usesCheckedParser) {
           res
         } else {
           withResource(res) { _ =>
@@ -909,7 +940,8 @@ case class GpuGetTimestamp(
     format: Expression,
     sparkFormat: String,
     strf: String,
-    timeZoneId: Option[String] = None) extends GpuToTimestamp {
+    timeZoneId: Option[String] = None,
+    override val failOnError: Boolean = SQLConf.get.ansiEnabled) extends GpuToTimestamp {
 
   override def strfFormat = strf
   override val downScaleFactor = 1
@@ -944,7 +976,7 @@ class FromUnixTimeMeta(a: FromUnixTime,
    */
   private val FORMATS_BY_CONVERSION: Map[String, (String, FmtConverter)] = Map(
     // spark format -> (intermediate format, converter)
-    "yyyyMMdd" -> (("yyyy-MM-dd",
+    "yyyyMMdd" -> ((GpuToTimestamp.ISO_DATE_FORMAT,
       col => {
         withResource(Scalar.fromString("-")) { dashStr =>
           withResource(Scalar.fromString("")) { emptyStr =>
@@ -1341,31 +1373,39 @@ case class GpuMonthsBetween(ts1: Expression,
     }
 
     val zoneId = timeZoneId.map(s => ZoneId.of(s).normalized()).getOrElse(UTC)
-    withResource(convertToZoneAndClose(ts1.columnarEval(batch), zoneId)) { converted1 =>
+    val monthParts = withResource(convertToZoneAndClose(ts1.columnarEval(batch), zoneId)) {
+      converted1 =>
       withResource(convertToZoneAndClose(ts2.columnarEval(batch), zoneId)) { converted2 =>
-        withResource(calcMonthDiff(converted1, converted2)) { monthDiff =>
-          withResource(calcJustMonth(converted1, converted2)) { justMonthDiff =>
-            withResource(calcSecondsDiff(converted1, converted2)) { secondsDiff =>
-              val partialMonth = withResource(Scalar.fromDouble(DAYS.toSeconds(31))) {
-                secondsInMonth =>
+        val monthDiff = calcMonthDiff(converted1, converted2)
+        closeOnExcept(monthDiff) { _ =>
+          val justMonthDiff = calcJustMonth(converted1, converted2)
+          closeOnExcept(justMonthDiff) { _ =>
+            val partialMonth = withResource(calcSecondsDiff(converted1, converted2)) {
+              secondsDiff =>
+                withResource(Scalar.fromDouble(DAYS.toSeconds(31))) { secondsInMonth =>
                   secondsDiff.trueDiv(secondsInMonth)
-              }
-              val roundedPartialMonth = if (needsRoundOff.get) {
-                withResource(partialMonth) { _ =>
-                  Arithmetic.round(partialMonth, 8)
                 }
-              } else {
-                partialMonth
-              }
-              val diff = withResource(roundedPartialMonth) { _ =>
-                roundedPartialMonth.add(monthDiff)
-              }
-              withResource(diff) { _ =>
-                GpuColumnVector.from(justMonthDiff.ifElse(monthDiff, diff), dataType)
-              }
+            }
+            closeOnExcept(partialMonth) { _ =>
+              Seq(monthDiff, justMonthDiff, partialMonth)
             }
           }
         }
+      }
+    }
+    withResource(monthParts) { parts =>
+      val monthDiff = parts(0)
+      val justMonthDiff = parts(1)
+      val partialMonth = parts(2)
+      val diff = if (needsRoundOff.get) {
+        withResource(Arithmetic.round(partialMonth, 8)) { roundedPartialMonth =>
+          roundedPartialMonth.add(monthDiff)
+        }
+      } else {
+        partialMonth.add(monthDiff)
+      }
+      withResource(diff) { _ =>
+        GpuColumnVector.from(justMonthDiff.ifElse(monthDiff, diff), dataType)
       }
     }
   }

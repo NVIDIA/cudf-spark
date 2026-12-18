@@ -14,6 +14,7 @@
 
 import pytest
 import random
+import re
 
 from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_are_equal_sql, \
     assert_gpu_sql_fallback_collect, assert_gpu_fallback_collect, assert_gpu_and_cpu_error, \
@@ -24,9 +25,9 @@ from marks import *
 from pyspark.sql.types import *
 import pyspark.sql.utils
 import pyspark.sql.functions as f
-from spark_session import with_cpu_session, with_gpu_session, is_databricks104_or_later, \
-    is_databricks_version_or_later, is_before_spark_320, is_spark_400_or_later, \
-    is_before_spark_340, spark_version
+from spark_session import with_cpu_session, with_gpu_session, \
+    is_databricks173_or_later, is_before_spark_320, is_spark_400_or_later, \
+    is_before_spark_340, spark_version_tuple
 
 _regexp_conf = { 'spark.rapids.sql.regexp.enabled': 'true' }
 
@@ -395,9 +396,9 @@ def test_rtrim(data_gen):
                 'TRIM(TRAILING NULL FROM a)',
                 'TRIM(TRAILING "" FROM a)'))
 
-@pytest.mark.skipif(condition=is_spark_400_or_later() or is_databricks_version_or_later(14, 3),
+@pytest.mark.skipif(condition=is_spark_400_or_later() or is_databricks173_or_later(),
                     reason="startsWith(None)/endswith(None) seems to cause an NPE in Column.fn() on Apache Spark 4.0, "
-                           "and Databricks 14.3."
+                           "and supported Databricks runtimes."
                            "See https://issues.apache.org/jira/browse/SPARK-48995.")
 def test_startswith():
     gen = mk_str_gen('[Ab\ud720]{3}A.{0,3}Z[Ab\ud720]{3}')
@@ -423,9 +424,9 @@ def test_unsupported_fallback_startswith():
     assert_gpu_did_fallback(f.col("a").startswith(f.col("a")))
 
 
-@pytest.mark.skipif(condition=is_spark_400_or_later() or is_databricks_version_or_later(14, 3),
+@pytest.mark.skipif(condition=is_spark_400_or_later() or is_databricks173_or_later(),
                     reason="startsWith(None)/endswith(None) seems to cause an NPE in Column.fn() on Apache Spark 4.0, "
-                           "and Databricks 14.3."
+                           "and supported Databricks runtimes."
                            "See https://issues.apache.org/jira/browse/SPARK-48995.")
 def test_endswith():
     gen = mk_str_gen('[Ab\ud720]{3}A.{0,3}Z[Ab\ud720]{3}')
@@ -658,8 +659,6 @@ def test_substring_column():
             'SUBSTRING(\'abc\', b)',
             'SUBSTRING(a, b)'))
 
-@pytest.mark.skipif(is_databricks_runtime() and not is_databricks104_or_later(),
-                    reason="https://github.com/NVIDIA/spark-rapids/issues/7463")
 def test_ephemeral_substring():
     str_gen = mk_str_gen('.{0,30}')
     assert_gpu_and_cpu_are_equal_collect(
@@ -851,16 +850,60 @@ def test_like():
                 f.col('a').like('_?|}{_%'),
                 f.col('a').like('%a{3}%')))
 
-@allow_non_gpu('Like')
-def test_unsupported_fallback_like():
-    gen = StringGen('[a-z]')
-    def assert_gpu_did_fallback(sql_text):
-        assert_gpu_fallback_collect(lambda spark:
-            unary_op_df(spark, gen, length=10).selectExpr(sql_text),
-            'Like')
+def test_like_column_patterns():
+    def make_df(spark):
+        return spark.createDataFrame([
+            ('azaa', '%a'),
+            ('ababaabba', 'a%b%'),
+            ('aaxa', 'a__a'),
+            ('abc_def', 'abc\\_d%'),
+            ('abc1def', 'abc\\_d%'),
+            ('', ''),
+            ('éclair', 'é%'),
+            (None, '%'),
+            ('x', None),
+        ], 'a string, b string')
 
-    assert_gpu_did_fallback("'lit' like a")
-    assert_gpu_did_fallback("a like a")
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).selectExpr('a LIKE b', "'azaa' LIKE b"))
+
+
+def test_like_column_patterns_custom_escape():
+    def make_df(spark):
+        return spark.createDataFrame([
+            ('abc_def', 'abc#_d%'),
+            ('abc1def', 'abc#_d%'),
+            ('20%', '20#%'),
+            ('20x', '20#%'),
+            (None, 'bad#x'),
+            ('x', None),
+        ], 'a string, b string')
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).selectExpr("a LIKE b ESCAPE '#'"))
+
+
+@allow_non_gpu('Like')
+def test_like_column_patterns_non_ascii_escape_fallback():
+    def make_df(spark):
+        return spark.createDataFrame([
+            ('abc_def', 'abcé_d%'),
+            ('abc1def', 'abcé_d%'),
+        ], 'a string, b string')
+
+    assert_gpu_fallback_collect(
+        lambda spark: make_df(spark).selectExpr("a LIKE b ESCAPE 'é'"),
+        'Like')
+
+
+def test_like_column_patterns_invalid_escape():
+    def run(spark):
+        return spark.createDataFrame([
+            (None, 'bad\\x'),
+            ('abc', 'bad\\x'),
+        ], 'a string, b string').selectExpr('a LIKE b').collect()
+
+    assert_gpu_and_cpu_error(run, {}, re.compile('escape', re.IGNORECASE))
 
 
 @allow_non_gpu('RLike')
@@ -1157,11 +1200,11 @@ def test_multi_contains_conditional(ansi):
 # SPARK-57507 / #15383: reverse must clamp truncated trailing UTF-8 to the row boundary.
 # Neighbor sentinel rows make an over-read observable.
 def _cpu_reverse_has_spark_57507():
-    version = spark_version()
+    v = spark_version_tuple()
     # The fix was backported to the 4.0.4, 4.1.3, and 4.2.0 release lines.
-    return ('4.0.4' <= version < '4.1.0'
-            or '4.1.3' <= version < '4.2.0'
-            or version >= '4.2.0')
+    return ((4, 0, 4) <= v < (4, 1, 0)
+            or (4, 1, 3) <= v < (4, 2, 0)
+            or v >= (4, 2, 0))
 
 
 @ignore_order(local=True)
