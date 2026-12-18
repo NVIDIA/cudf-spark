@@ -88,7 +88,7 @@ Start with libcudf column APIs before writing custom kernels. Use custom CUDA ke
 
 ### Useful Patterns
 
-- `rmm::device_uvector<T>`: temporary device output buffers that can be released into a `cudf::column`
+- `rmm::device_uvector<T>`: temporary device buffers for intermediate scratch data (prefer libcudf column factories such as `cudf::make_numeric_column(...)` for returned columns)
 - `rmm::exec_policy_nosync(stream)`: pass the intended CUDA stream to Thrust algorithms (prefer the `_nosync` variant unless you need an implicit host-device sync)
 - `cudf::make_empty_column(...)`: return correctly typed empty outputs
 - `cudf::make_numeric_column(...)`: allocate fixed-width output columns with a null mask
