@@ -101,9 +101,9 @@ Start with libcudf column APIs before writing custom kernels. Use custom CUDA ke
 ### Memory Allocation
 
 - All device allocations must go through the active RMM memory resource.
-- Use libcudf factories or `cuda::device_buffer<T>` (backed by an RMM memory resource); avoid direct calls to `cudaMalloc`, `cudaMallocAsync`, or other ad hoc device allocators.
+- Use libcudf factories, `cuda::device_buffer<T>`, or a memory resource for allocation; avoid direct calls to `cudaMalloc`, `cudaMallocAsync`, or other ad hoc device allocators.
 - Use the output MR for returned columns when the API exposes one; use `cudf::get_current_device_resource_ref()` for short-lived temporary buffers.
-- Use RMM pinned memory for large host buffers. Small CPU-only metadata may use normal C++ containers.
+- Use pinned memory for large host buffers. Small CPU-only metadata may use normal C++ containers.
 
 Example allocating CUB scratch buffers through the current device's memory resource:
 
