@@ -401,6 +401,39 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  test("Parquet footer rejects too-short, bad-magic, and encrypted PARE files") {
+    withTempPath { root =>
+      Files.createDirectories(root.toPath)
+      val fileIO = new HadoopFileIO(new Configuration())
+
+      def writeAndRead(name: String, content: Array[Byte]): RuntimeException = {
+        val file = new File(root, name)
+        Files.write(file.toPath, content)
+        val path = new Path(file.toURI)
+        intercept[RuntimeException] {
+          ParquetColumnarInputFile.readFooterBufferFromInputFile(fileIO.newInputFile(path), path)
+        }
+      }
+
+      val tooShort = writeAndRead("short.parquet", Array.fill[Byte](8)(0))
+      assert(tooShort.getMessage.contains("too small length"))
+
+      val badMagic = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+      badMagic.put(MAGIC)
+      badMagic.position(16 - 4)
+      badMagic.put("NOPE".getBytes("US-ASCII"))
+      val badMagicErr = writeAndRead("badmagic.parquet", badMagic.array())
+      assert(badMagicErr.getMessage.contains("Expected magic number"))
+
+      val encrypted = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+      encrypted.put("PARE".getBytes("US-ASCII"))
+      encrypted.position(16 - 4)
+      encrypted.put("PARE".getBytes("US-ASCII"))
+      val encryptedErr = writeAndRead("encrypted.parquet", encrypted.array())
+      assert(encryptedErr.getMessage.contains("does not support reading encrypted Parquet files"))
+    }
+  }
+
   test("Parquet footer larger than the prefetch size reads the missing prefix separately") {
     withTempPath { root =>
       val data = new File(root, "data")
