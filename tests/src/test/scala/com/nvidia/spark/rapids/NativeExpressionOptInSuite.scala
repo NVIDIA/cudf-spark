@@ -115,7 +115,8 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
         bround(col("doubles"), 0).as("br0"), round(col("doubles"), 2).as("r2"),
         round(col("doubles"), 350).as("r_hi"), round(col("doubles"), -350).as("r_lo")))
 
-    testSparkResultsAreEqual(s"Decimal32/64/128 and negative-scale Multiply and Round ($suffix)",
+    testSparkResultsAreEqualWithCapture(
+      s"Decimal32/64/128 and negative-scale Multiply and Round ($suffix)",
       spark => {
         val rows = Seq(
           Row(0, BigDecimal("12.34"), BigDecimal("1234567.890"),
@@ -139,21 +140,70 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
         (col("d32") * col("d64")).as("p64_128"), (col("d128a") * col("d128b")).as("p128_long"),
         (col("dneg") * col("dneg")).as("pneg"), round(col("d32"), 1).as("rd1"),
         bround(col("d32"), -1).as("brd_n1"), round(col("d128a"), 4).as("rd128"),
-        round(col("d32"), 10).as("rd_noop")))
+        round(col("d32"), 10).as("rd_noop"))) { (_, plan) =>
+        assertResult(if (nativeEnabled) 8 else 0)(countNativeWrappers(Seq(plan)))
+      }
 
     testBothCpuGpuExpectedException[Exception](s"ANSI Multiply overflow ($suffix)", _ => true,
       longsDf, conf = nativeConf(nativeEnabled, ansiEnabled = true))(
       df => df.select(col("longs") * lit(4L)))
   }
 
+  testSparkResultsAreEqual("Native round returns null for a null scale", longsDf,
+    conf = nativeConf(nativeEnabled = true), repart = 2, existClasses = "GpuNativeExpression")(
+    df => df.selectExpr("round(longs, CAST(NULL AS INT))"))
+
+  private val negativeScales =
+    Map(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true")
+
   testSparkResultsAreEqual("Native opt-in falls back for product scale -50",
     spark => spark.createDataFrame(
       spark.sparkContext.parallelize(Seq(Row(new java.math.BigDecimal("2E+25")))),
       StructType(Seq(StructField("d", DecimalType(5, -25))))),
-    conf = nativeConf(nativeEnabled = true, extra = Map(
-      SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true")),
+    conf = nativeConf(true, extra = negativeScales), repart = 2,
     existClasses = "GpuDecimalMultiply", nonExistClasses = "GpuNativeExpression")(
     df => df.select(col("d") * col("d")))
+
+  for (scale <- Seq(32, -39)) {
+    test(s"Native multiply falls back for operand scale $scale") {
+      withGpuSparkSession(spark => {
+        val dt = DecimalType(if (scale == 32) 38 else 5, scale)
+        val df = spark.createDataFrame(spark.sparkContext.parallelize(Seq(
+          Row(java.math.BigDecimal.valueOf(2, dt.scale)))), StructType(Seq(StructField("d", dt))))
+        val result = df.repartition(2).select(col("d") * col("d"))
+        // Check routing without executing the legacy kernel beyond its rescale limit.
+        ExecutionPlanCaptureCallback.assertContains(result, "GpuDecimalMultiply")
+        ExecutionPlanCaptureCallback.assertNotContain(result, "GpuNativeExpression")
+      }, conf = nativeConf(true, extra = negativeScales))
+    }
+  }
+
+  test("Native decimal scale adjustment boundaries") {
+    withGpuSparkSession(_ => {
+      val conf = new RapidsConf(Map(RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key -> "true"))
+      def input(i: Int, s: Int) = GpuBoundReference(i, DecimalType(38, s), true)(
+        NamedExpression.newExprId, s"d$i")
+      def routed(l: Int, r: Int, out: Int): Boolean = {
+        val mul = GpuDecimalMultiply(input(0, l), input(1, r), DecimalType(38, out))
+        GpuNativeExpressionPlanner.wrapExpression(mul, conf).isInstanceOf[GpuNativeExpression]
+      }
+      assert(!routed(-39, 1, -38) && !routed(1, -39, -38))
+      assert(!routed(0, 0, 1) && !routed(32, 32, 6))
+      assert(routed(-38, 0, -38) && routed(38, 38, 38))
+    }, conf = nativeConf(true, extra = negativeScales))
+  }
+
+  test("Native multiply preserves isnotnull filter inference") {
+    withGpuSparkSession(spark => {
+      import spark.implicits._
+      val input = Seq((Option(1L), Option(2L))).toDF("x", "y").repartition(2)
+        .queryExecution.sparkPlan
+      val Seq(x, y) = input.output
+      val product = GpuNativeExpression(GpuMultiply(x, y)(), MultiplyNativeOp)
+      assert(x.nullable && y.nullable)
+      assert(GpuFilterExec(GpuIsNotNull(product), input)().output.forall(!_.nullable))
+    }, conf = nativeConf(true))
+  }
 
   test("Native opt-in -0.0 sign normalization") {
     withGpuSparkSession(spark => {
@@ -161,11 +211,14 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
       val df = Seq((0, -0.0f, -0.0), (1, -0.001f, -0.001), (2, -1.0f, -1.0))
         .toDF("id", "f", "d").repartition(2)
         .select(col("id"), round(col("f"), 0), round(col("f"), 2), round(col("f"), -1),
-          round(col("f"), 50), round(col("d"), 0), round(col("d"), 400), bround(col("d"), 400))
+          round(col("f"), 50), round(col("d"), 0), round(col("d"), 400), bround(col("d"), 400),
+          round(col("f"), -50))
       ExecutionPlanCaptureCallback.startCapture()
       val rows = df.collect().sortBy(_.getInt(0))
       val plans = ExecutionPlanCaptureCallback.getResultsWithTimeout()
-      assertResult(7)(countNativeWrappers(plans))
+      assertResult(8)(countNativeWrappers(plans))
+      assertResult(-1.0f)(rows(2).getFloat(4))
+      assertResult(0.0f)(rows(2).getFloat(8))
       for (i <- 1 to 4) assertResult(0)(java.lang.Float.floatToRawIntBits(rows(0).getFloat(i)))
       for (i <- 5 to 7) assertResult(0L)(java.lang.Double.doubleToRawLongBits(rows(0).getDouble(i)))
       assertResult(0)(java.lang.Float.floatToRawIntBits(rows(1).getFloat(2)))
