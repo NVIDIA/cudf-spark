@@ -16,7 +16,7 @@ import os
 import calendar, time
 from datetime import date, datetime
 from contextlib import contextmanager, ExitStack
-from conftest import is_allowing_any_non_gpu, get_non_gpu_allowed, get_validate_execs_in_gpu_plan, is_databricks_runtime, is_dataproc_serverless_runtime, is_at_least_precommit_run, get_inject_oom_conf, is_per_test_ansi_mode_enabled
+from conftest import is_allowing_any_non_gpu, get_non_gpu_allowed, get_validate_execs_in_gpu_plan, is_databricks_runtime, is_at_least_precommit_run, get_inject_oom_conf, is_per_test_ansi_mode_enabled
 from pyspark.sql import DataFrame
 from pyspark.sql.types import TimestampType, DateType, _acceptable_types
 from spark_init_internal import get_spark_i_know_what_i_am_doing, spark_version
@@ -402,15 +402,6 @@ def is_spark_332cdh():
 
 def is_spark_cdh():
     return is_spark_321cdh() or is_spark_330cdh() or is_spark_332cdh()
-
-def has_dataproc_serverless_hyperbolic_backport(func, value):
-    # Serverless backported new formulas without changing the Spark version.
-    # Evaluate a literal on the driver. The original formulas return infinity for these inputs.
-    if not is_dataproc_serverless_runtime() or spark_version_tuple() != (3, 5, 3):
-        return False
-    import math
-    from pyspark.sql.functions import lit
-    return math.isfinite(func(lit(value))._jc.expr().eval(None))
 
 def __databricks_version(major, minor):
     spark = get_spark_i_know_what_i_am_doing()
