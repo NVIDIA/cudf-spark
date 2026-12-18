@@ -248,6 +248,123 @@ class ApprovedWorkerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing run conclusion"):
             standalone.validate(self.inputs, "40", "2")
 
+    def test_pending_parent_accepts_only_verified_in_progress_attempt_job(self):
+        running = dict(id=901, name="Databricks 17.3 / BUILD_ONLY / Cell", run_id=40, run_attempt=2,
+                       head_sha=self.head, status="in_progress", conclusion=None)
+        for status in ("queued", "requested", "pending", "waiting"):
+            with (self.subTest(status=status), patch.dict(self.parent, status=status),
+                  patch.dict(self.selection_page, total_count=2, jobs=[self.selector, running]),
+                  patch.object(standalone.time, "sleep") as sleep):
+                standalone.active_copy("8", self.head, "40", "2")
+                standalone.validate(self.inputs, "40", "2")
+                sleep.assert_not_called()
+
+        # Multi-page attempt job listings corroborate when a valid in_progress job appears on a later page.
+        page1 = {"total_count": 2, "jobs": [self.selector]}
+        page2 = {"total_count": 2, "jobs": [running]}
+        with (patch.dict(self.parent, status="pending"),
+              patch.dict(self.data, {
+                  "actions/runs/40/attempts/2/jobs?per_page=100": page1,
+                  "actions/runs/40/attempts/2/jobs?per_page=100&page=2": page2,
+              }),
+              patch.object(standalone.time, "sleep") as sleep):
+            standalone.active_run("8", self.head, "40", "2")
+            sleep.assert_not_called()
+
+        # Invalid/non-matching in_progress candidates must not corroborate a pending parent run.
+        for bad_job in (
+            dict(running, head_sha=self.base),
+            dict(running, id=0),
+            dict(running, id=True),
+            {k: v for k, v in running.items() if k != "id"},
+            dict(running, conclusion="failure"),
+            {k: v for k, v in running.items() if k != "conclusion"},
+            dict(running, status="queued"),
+        ):
+            with (self.subTest(bad_job=bad_job), patch.dict(self.parent, status="pending"),
+                  patch.dict(self.selection_page, total_count=2, jobs=[self.selector, bad_job]),
+                  patch.object(standalone.time, "sleep") as sleep,
+                  self.assertRaisesRegex(ValueError, "after 6 startup checks.*pending")):
+                standalone.active_run("8", self.head, "40", "2")
+            self.assertEqual(sleep.call_count, 5)
+
+        # Malformed/mismatched attempt job pages or terminal/superseded runs fail closed immediately.
+        for bad_page in (
+            {"total_count": 2, "jobs": [self.selector, dict(running, run_id=41)]},
+            {"total_count": 2, "jobs": [self.selector, dict(running, run_attempt=1)]},
+            {"total_count": True, "jobs": [running]},
+            {"total_count": 0, "jobs": [running]},
+            {"total_count": 2, "jobs": []},
+            {"total_count": standalone.MAX_ATTEMPT_JOBS + 1, "jobs": [running]},
+        ):
+            with (self.subTest(bad_page=bad_page), patch.dict(self.parent, status="queued"),
+                  patch.dict(self.selection_page, bad_page),
+                  patch.object(standalone.time, "sleep") as sleep,
+                  self.assertRaisesRegex(ValueError, "Incomplete or mismatched jobs")):
+                standalone.active_run("8", self.head, "40", "2")
+            sleep.assert_not_called()
+
+        # Runaway pagination (> MAX_ATTEMPT_JOB_PAGES) fails closed immediately.
+        many_pages = {
+            f"actions/runs/40/attempts/2/jobs?per_page=100{'' if p == 1 else f'&page={p}'}":
+                {"total_count": standalone.MAX_ATTEMPT_JOB_PAGES + 1, "jobs": [self.selector]}
+            for p in range(1, standalone.MAX_ATTEMPT_JOB_PAGES + 2)
+        }
+        with (patch.dict(self.parent, status="queued"), patch.dict(self.data, many_pages),
+              patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "Incomplete or mismatched jobs")):
+            standalone.active_run("8", self.head, "40", "2")
+        sleep.assert_not_called()
+
+        # Extra attempt-job lookup latency is deducted from subsequent startup sleeps so dispatch_marker keeps its budget.
+        now = [0.0]
+        polls = [0]
+        def fake_monotonic():
+            return now[0]
+        def fake_sleep(seconds):
+            now[0] += seconds
+        def slow_api(path, *, timeout):
+            self.assertGreater(timeout, 0)
+            now[0] += 0.34
+            if path == "actions/runs/40":
+                polls[0] += 1
+                if polls[0] == 6:
+                    self.parent["status"] = "in_progress"
+            return self.data[path]
+        with (patch.dict(self.parent, status="pending"),
+              patch.object(standalone, "api", side_effect=slow_api),
+              patch.object(standalone.time, "monotonic", side_effect=fake_monotonic),
+              patch.object(standalone.time, "sleep", side_effect=fake_sleep),
+              patch.object(job_receipts.time, "monotonic", side_effect=fake_monotonic)):
+            standalone.validate(self.inputs, "40", "2")
+        self.assertEqual(polls[0], 6)
+        self.assertLess(now[0], 30.0)
+
+        with (patch.dict(self.parent, status="pending"),
+              patch.dict(self.data, {
+                  "actions/runs/40/attempts/2/jobs?per_page=100": {"total_count": 2, "jobs": [self.selector]},
+                  "actions/runs/40/attempts/2/jobs?per_page=100&page=2": {"total_count": 3, "jobs": [running]},
+              }),
+              patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "Inconsistent job count")):
+            standalone.active_run("8", self.head, "40", "2")
+        sleep.assert_not_called()
+
+        with (patch.dict(self.parent, status="pending", conclusion="cancelled"),
+              patch.dict(self.selection_page, total_count=2, jobs=[self.selector, running]),
+              patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "pending.*cancelled")):
+            standalone.active_run("8", self.head, "40", "2")
+        sleep.assert_not_called()
+
+        with (patch.dict(self.parent, status="pending"),
+              patch.dict(self.listing, workflow_runs=[{"id": 41}]),
+              patch.dict(self.selection_page, total_count=2, jobs=[self.selector, running]),
+              patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "latest copy run ID is 41")):
+            standalone.active_run("8", self.head, "40", "2")
+        sleep.assert_not_called()
+
     def gate(self, rows, lane, *, plan_result="success", selected_at=1, db_result="skipped", db=()):
         plan = {"result": plan_result, "outputs": {"head": self.head, "merge": self.merge, "base": self.base,
                 "policy": "0011", "branch": "main", "number": "8",
