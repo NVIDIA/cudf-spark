@@ -16,7 +16,7 @@ import pytest
 
 from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_error
 from data_gen import *
-from spark_session import is_before_spark_400
+from spark_session import is_before_spark_400, is_spark_500_or_later
 from marks import incompat, approximate_float
 from pyspark.sql.types import *
 import pyspark.sql.functions as f
@@ -87,3 +87,145 @@ def test_logical_with_side_effect(ansi_enabled, lhs_arg, int_arg, logic_op):
         assert_gpu_and_cpu_are_equal_collect(
             func=lambda spark: do_it(spark, lhs_arg, int_arg, logic_op),
             conf=ansi_conf)
+
+@pytest.mark.parametrize('condition', [
+    pytest.param('d <> 0 AND n / d > 1 AND n / d < 20', id='and'),
+    pytest.param('d = 0 OR (n / d > 1 AND n / d < 20)', id='or')])
+def test_logical_repeated_side_effect_in_conditional_rhs(condition):
+    def do_it(spark):
+        schema = StructType([
+            StructField("n", LongType()),
+            StructField("d", LongType())])
+        data = spark.sparkContext.parallelize(
+            [(1, 0), (20, 2), (1, 2), (2, None)], 1)
+        return spark.createDataFrame(data, schema=schema).filter(condition)
+
+    conf = {
+        'spark.sql.ansi.enabled': 'true',
+        'spark.rapids.sql.tiered.project.enabled': 'true'
+    }
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+
+@pytest.mark.parametrize('condition, rows', [
+    pytest.param(
+        'guard AND n / d > 1 AND n / d < 20',
+        [(None, 10, 2), (None, 1, 2), (False, 1, 0), (False, 1, 2),
+         (True, 10, 2), (True, 1, 2)],
+        id='and_nullable'),
+    pytest.param(
+        'guard OR n / d > 10 OR n / d < 0',
+        [(None, 10, 2), (None, 30, 2), (True, 1, 0), (True, 1, 2),
+         (False, 30, 2), (False, 10, 2)],
+        id='or_nullable')])
+def test_logical_repeated_side_effect_nullable_projection(condition, rows):
+    def do_it(spark):
+        schema = StructType([
+            StructField("guard", BooleanType()),
+            StructField("n", LongType()),
+            StructField("d", LongType())])
+        data = spark.sparkContext.parallelize(rows, 1)
+        return spark.createDataFrame(data, schema=schema).selectExpr(condition)
+
+    conf = {
+        'spark.sql.ansi.enabled': 'true',
+        # Prevent CPU ProjectExec CSE from hoisting division out of short-circuiting AND/OR.
+        'spark.sql.subexpressionElimination.enabled': 'false',
+        'spark.rapids.sql.tiered.project.enabled': 'true'
+    }
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+
+@pytest.mark.parametrize('condition, rows', [
+    pytest.param(
+        'b <> 0 AND a / b > 1 AND a / b < 20 '
+        'AND d <> 0 AND n / d > 1 AND n / d < 20',
+        [(1, 0, 1, 0), (20, 2, 20, 2), (1, 2, 1, 2), (2, None, 2, None)],
+        id='and'),
+    pytest.param(
+        'b = 0 OR a / b > 1 OR a / b < -20 '
+        'OR d = 0 OR n / d > 1 OR n / d < -20',
+        [(1, 0, 1, 0), (0, 2, 1, 0), (0, 2, 0, 2), (2, None, 2, None)],
+        id='or')])
+def test_logical_multiple_scoped_regions_and_duplicate_outputs(condition, rows):
+    def do_it(spark):
+        schema = StructType([
+            StructField("a", LongType()),
+            StructField("b", LongType()),
+            StructField("n", LongType()),
+            StructField("d", LongType())])
+        data = spark.sparkContext.parallelize(rows, 1)
+        df = spark.createDataFrame(data, schema=schema)
+        return df.selectExpr(
+            '{} AS first_result'.format(condition),
+            '{} AS second_result'.format(condition))
+
+    conf = {
+        'spark.sql.ansi.enabled': 'true',
+        # Prevent CPU ProjectExec CSE from hoisting division out of short-circuiting AND/OR.
+        'spark.sql.subexpressionElimination.enabled': 'false',
+        'spark.rapids.sql.tiered.project.enabled': 'true'
+    }
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+
+@pytest.mark.parametrize('condition', [
+    pytest.param(
+        'd <> 0 AND n / d > 1 AND x > 0 AND n / d < 20',
+        id='and_non_adjacent'),
+    pytest.param(
+        'd = 0 OR n / d > 1 OR x < 0 OR n / d < -20',
+        id='or_non_adjacent'),
+    pytest.param(
+        'd <> 0 AND n / d > 1 AND (n / d < 20 OR n / d = 0)',
+        id='trailing_compound'),
+    pytest.param(
+        'd <> 0 AND (n / d > 1 OR n / d < -1 '
+        'OR (b <> 0 AND a / b > 1 AND a / b < 20))',
+        id='nested_guarded_region')])
+def test_logical_nested_and_non_adjacent_scoped_regions(condition):
+    def do_it(spark):
+        schema = StructType([
+            StructField("a", LongType()),
+            StructField("b", LongType()),
+            StructField("n", LongType()),
+            StructField("d", LongType()),
+            StructField("x", LongType())])
+        rows = [
+            (1, 0, 1, 0, 1),
+            (20, 2, 20, 2, 1),
+            (1, 0, 1, 2, -1),
+            (1, 2, -20, 2, 1)]
+        return spark.createDataFrame(rows, schema=schema).selectExpr(condition)
+
+    conf = {
+        'spark.sql.ansi.enabled': 'true',
+        # Prevent CPU ProjectExec CSE from hoisting division out of short-circuiting AND/OR.
+        'spark.sql.subexpressionElimination.enabled': 'false',
+        'spark.rapids.sql.tiered.project.enabled': 'true'
+    }
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+
+@pytest.mark.skipif(
+    not is_spark_500_or_later(),
+    reason='Requires Spark 5 ConstantPropagation behavior')
+@pytest.mark.parametrize('columns, rows, condition', [
+    pytest.param(
+        ('x', 'y'),
+        [(1, 0), (10, 5)],
+        'y = 5 AND x / y > 1 AND x / y < 10',
+        id='equality_guard'),
+    pytest.param(
+        ('y', 'x'),
+        [(1, 0), (5, 0), (5, 20)],
+        '(y > 3 OR (10 / x > 1 AND 10 / x < 5)) AND y = 5',
+        id='equality_guard_over_or')])
+def test_logical_constant_propagation_with_repeated_side_effect_spark500(
+        columns, rows, condition):
+    def do_it(spark):
+        schema = StructType([StructField(column, LongType()) for column in columns])
+        data = spark.sparkContext.parallelize(rows, 1)
+        return spark.createDataFrame(data, schema=schema).filter(condition)
+
+    conf = {
+        'spark.sql.ansi.enabled': 'true',
+        'spark.rapids.sql.tiered.project.enabled': 'true'
+    }
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
