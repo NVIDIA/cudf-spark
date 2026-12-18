@@ -17,6 +17,7 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "gpu-c
     import copied
     import job_receipts
     import standalone
+    from source import api as github_api
 
 TEST_RELEASE_FLOOR = "90.12"
 TEST_RELEASE_BRANCH = f"release/{TEST_RELEASE_FLOOR}"
@@ -248,6 +249,37 @@ class ApprovedWorkerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing run conclusion"):
             standalone.validate(self.inputs, "40", "2")
 
+    def test_pending_parent_rechecks_after_attempt_jobs_404(self):
+        jobs = "actions/runs/40/attempts/2/jobs?per_page=100"
+
+        def get(path, *, timeout):
+            if path == jobs and self.parent["status"] == "pending":
+                return github_api(path, timeout=timeout)
+            return self.data[path]
+
+        def activate(_):
+            self.parent["status"] = "in_progress"
+
+        missing = subprocess.CalledProcessError(1, "gh", stderr=b"gh: Not Found (HTTP 404)")
+        with (patch.dict(self.parent, status="pending"), patch.object(standalone, "api", side_effect=get),
+              patch.object(subprocess, "check_output", side_effect=missing) as lookup,
+              patch.object(standalone.time, "sleep", side_effect=activate) as sleep):
+            self.assertEqual(standalone.validate(self.inputs, "40", "2"), (self.row, "0011"))
+        lookup.assert_called_once()
+        sleep.assert_called_once()
+
+        for code, reason, polls in ((404, "after 6 startup checks.*pending.*HTTP 404", 6), (403, "HTTP 403", 1)):
+            failure = subprocess.CalledProcessError(1, "gh", stderr=f"gh: error (HTTP {code})".encode())
+            with (self.subTest(code=code), patch.dict(self.parent, status="pending"),
+                  patch.object(standalone, "api", side_effect=get),
+                  patch.object(subprocess, "check_output", side_effect=failure) as lookup,
+                  patch.object(standalone.time, "sleep") as sleep, patch.object(standalone, "dispatch_marker") as marker,
+                  self.assertRaisesRegex(ValueError, reason)):
+                standalone.validate(self.inputs, "40", "2")
+            self.assertEqual(lookup.call_count, polls)
+            self.assertEqual(sleep.call_count, polls - 1)
+            marker.assert_not_called()
+
     def test_pending_parent_accepts_only_verified_in_progress_attempt_job(self):
         running = dict(id=901, name="Databricks 17.3 / BUILD_ONLY / Cell", run_id=40, run_attempt=2,
                        head_sha=self.head, status="in_progress", conclusion=None)
@@ -330,6 +362,8 @@ class ApprovedWorkerTest(unittest.TestCase):
                 polls[0] += 1
                 if polls[0] == 6:
                     self.parent["status"] = "in_progress"
+            if path.endswith("/jobs?per_page=100") and polls[0] <= 3:
+                raise ValueError(f"GitHub GET {path} failed (HTTP 404, attempt 1/3)")
             return self.data[path]
         with (patch.dict(self.parent, status="pending"),
               patch.object(standalone, "api", side_effect=slow_api),
@@ -688,7 +722,7 @@ class ApprovedWorkerTest(unittest.TestCase):
             self.assertEqual(get.call_count, 4)
             self.assertEqual([c.args for c in sleep.call_args_list], [(2,), (5,)])
         failed = {"total_count": 1, "jobs": [{**self.selector, "conclusion": "failure"}]}
-        for failure in (PermissionError("HTTP 403"), failed):
+        for failure in (PermissionError("HTTP 403"), ValueError("HTTP 404"), failed):
             with (self.subTest(failure=failure), patch.object(standalone, "api", side_effect=[failure]) as get,
                   patch.object(standalone.time, "sleep") as sleep):
                 with self.assertRaises((ValueError, PermissionError)):

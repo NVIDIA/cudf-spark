@@ -153,10 +153,15 @@ def active_run(number, sha, run_id, attempt):
         reason = f"run status={status!r}, conclusion={conclusion!r}"
         check(status in PENDING_STATUSES and conclusion is None, f"{label}: {reason}")
         lookup_started = time.monotonic()
-        active_job = has_active_attempt_job(int(run_id), int(attempt), sha, remaining)
+        try:
+            if has_active_attempt_job(int(run_id), int(attempt), sha, remaining):
+                return copy, deadline
+        except ValueError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+            # The run can appear before its attempt jobs. Recheck ownership on the next poll.
+            reason += f"; {exc}"
         lookup_debt += max(0.0, time.monotonic() - lookup_started)
-        if active_job:
-            return copy, deadline
     raise ValueError(f"{label}: not active after 6 startup checks ({reason})")
 
 
