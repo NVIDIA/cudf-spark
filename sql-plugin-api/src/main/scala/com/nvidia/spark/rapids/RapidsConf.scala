@@ -1110,6 +1110,9 @@ class RapidsConf(rawConf: Map[String, String]) {
   lazy val deltaDvWriteMaxFilesInFlightPerTask: Int =
     get(DELTA_DV_WRITE_MAX_FILES_IN_FLIGHT_PER_TASK)
 
+  lazy val isDeltaMergeDiscoveryDeletionVectorsEnabled: Boolean =
+    get(DELTA_MERGE_DISCOVERY_DELETION_VECTORS)
+
   lazy val testDeltaLowShuffleMergeFailOnFallback: Boolean =
     get(TEST_DELTA_LOW_SHUFFLE_MERGE_FAIL_ON_FALLBACK)
 
