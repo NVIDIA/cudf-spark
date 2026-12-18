@@ -153,6 +153,31 @@ class GpuUuidSuite extends SparkQueryCompareTestSuite {
         case (k, rows) => rows.length == 4 && rows.map(_.getString(1)).toSet == expandById(k)
       })
 
+      val expandPreprojDf = spark.range(0, 64, 1, 4).selectExpr(
+        "id",
+        "stack(2, concat(uuid(), cast(id + 1 as string)), " +
+          "concat(uuid(), cast(id + 1 as string))) as u")
+      val expandPreprojBase = expandPreprojDf.collect()
+      val expandPreprojExec = expandPreprojDf.queryExecution.executedPlan.collectFirst {
+        case e: GpuExpandExec => e
+      }
+      assert(expandPreprojExec.isDefined)
+      assert(expandPreprojExec.get.projections.flatten.exists(_.exists(_.isInstanceOf[GpuUuid])))
+      assert(expandPreprojExec.get.metrics("preprojectTime").value > 0L)
+      val expandPreprojById = expandPreprojBase.groupBy(_.getLong(0)).map {
+        case (k, rows) => k -> rows.map(_.getString(1)).toSet
+      }
+      assert(expandPreprojById.size == 64 && expandPreprojById.values.forall(_.size == 2))
+      assert(expandPreprojDf.coalesce(1).collect().groupBy(_.getLong(0)).map {
+        case (k, rows) => k -> rows.map(_.getString(1)).toSet
+      } == expandPreprojById)
+      val expandPreprojUnioned = expandPreprojDf.union(expandPreprojDf).collect()
+      assert(expandPreprojUnioned.length == 256 &&
+        expandPreprojUnioned.groupBy(_.getLong(0)).forall {
+          case (k, rows) => rows.length == 4 &&
+            rows.map(_.getString(1)).toSet == expandPreprojById(k)
+        })
+
       val aggDf = spark.range(0, 64, 1, 4)
         .groupBy("id")
         .agg(count("*").as("cnt"), expr("uuid()").as("u"))
@@ -168,7 +193,9 @@ class GpuUuidSuite extends SparkQueryCompareTestSuite {
       val aggUnioned = aggDf.union(aggDf).collect()
       assert(aggUnioned.length == 128 &&
         aggUnioned.forall(r => aggById(r.getLong(0)) == r.getString(2)))
-    }, new SparkConf().set("spark.sql.shuffle.partitions", "4"))
+    }, new SparkConf()
+      .set("spark.sql.shuffle.partitions", "4")
+      .set(RapidsConf.METRICS_LEVEL.key, "DEBUG"))
   }
 
   test("uuid mixed with non-retryable expressions works with retryContextCheck enabled") {
