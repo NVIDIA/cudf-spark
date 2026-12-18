@@ -53,6 +53,15 @@ case class GpuDriverlessBroadcastHashJoinExec(
   override def stringArgs: Iterator[Any] =
     Iterator(leftKeys, rightKeys, joinType, buildSide, condition)
 
+  override protected def doCanonicalize(): SparkPlan = {
+    val canonical = super.doCanonicalize()
+      .asInstanceOf[GpuDriverlessBroadcastHashJoinExec]
+    // The saved broadcast is not a child, so the normal traversal leaves its expression IDs
+    // unchanged. Normalize it too so independently reconstructed joins can share their work.
+    canonical.copy(fallbackBroadcast = canonical.fallbackBroadcast.canonicalized
+      .asInstanceOf[GpuBroadcastExchangeExec])
+  }
+
   override def requiredChildDistribution: Seq[Distribution] =
     Seq(UnspecifiedDistribution, UnspecifiedDistribution)
 
