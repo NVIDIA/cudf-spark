@@ -937,8 +937,8 @@ on the GPU without requiring any additional settings.
 With `CORRECTED`, timestamp parsing also supports the hourless AM/PM formats `a`
 and `mm:ss a`. The `a` format parses AM as midnight and PM as noon. The
 `mm:ss a` format preserves the parsed minute and second while applying the same
-missing-hour default. Under `EXCEPTION`, both formats fall back to CPU even when
-incompatible date formats are enabled.
+missing-hour default. Under `LEGACY` and `EXCEPTION`, both formats fall back to
+CPU even when incompatible date formats are enabled.
 
 `CORRECTED` timestamp parsing also supports `yyyy-MM-dd` followed by a space or the
 quoted literal `'T'`, then `HH:mm:ss`, optionally followed by `.SSS` and an offset

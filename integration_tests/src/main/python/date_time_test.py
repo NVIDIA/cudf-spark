@@ -595,7 +595,13 @@ def test_to_timestamp_am_pm_without_hour_corrected():
         ("AM", "11:11 AM"),
         ("PM", "11:11 PM"),
         ("am", "11:11 pm"),
+        ("Am", "00:00 AM"),
+        ("pM", "59:59 PM"),
         ("invalid", "11:11 XM"),
+        (" PM", "60:00 AM"),
+        ("PM ", "00:60 PM"),
+        ("PM1", "1:11 PM"),
+        ("", "11:11 PM "),
         (None, None),
     ]
     expressions = [
@@ -621,12 +627,16 @@ def test_to_timestamp_am_pm_without_hour_corrected():
     ids=["to_unix_timestamp", "unix_timestamp", "to_timestamp", "to_date"])
 def test_to_timestamp_am_pm_without_hour_corrected_ansi_invalid(
         invalid, fmt, operator, gpu_expression):
+    gpu_plan_verified = False
+
     def fun(spark):
+        nonlocal gpu_plan_verified
         df = spark.createDataFrame([(invalid,)], "a string") \
             .selectExpr("{}(a, '{}')".format(operator, fmt))
         if spark.conf.get("spark.rapids.sql.enabled") == "true":
             spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback.assertContains(
                 df._jdf, gpu_expression)
+            gpu_plan_verified = True
         return df.collect()
 
     assert_gpu_and_cpu_error(
@@ -634,6 +644,7 @@ def test_to_timestamp_am_pm_without_hour_corrected_ansi_invalid(
         conf=copy_and_update(
             {'spark.sql.legacy.timeParserPolicy': 'CORRECTED'}, ansi_enabled_conf),
         error_message="Exception")
+    assert gpu_plan_verified
 
 
 @pytest.mark.skipif(is_before_spark_340(), reason='try_to_timestamp SQL is available in Spark 3.4+')
@@ -644,6 +655,25 @@ def test_try_to_timestamp_am_pm_without_hour_corrected_ansi_invalid():
             .selectExpr(
                 "try_to_timestamp(am_pm, 'a')",
                 "try_to_timestamp(minute_second, 'mm:ss a')"),
+        conf=copy_and_update(
+            {'spark.sql.legacy.timeParserPolicy': 'CORRECTED'}, ansi_enabled_conf))
+
+
+@tz_sensitive_test
+def test_to_timestamp_am_pm_without_hour_corrected_ansi_valid():
+    data = [
+        ("AM", "00:00 AM"),
+        ("pM", "59:59 pM"),
+        (None, None),
+    ]
+    expressions = [
+        "{}({}, '{}')".format(operator, column, spark_format)
+        for operator, _, _ in am_pm_parsing_operators
+        for column, spark_format in [("am_pm", "a"), ("minute_second", "mm:ss a")]
+    ]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(data, "am_pm string, minute_second string")
+            .selectExpr("am_pm", "minute_second", *expressions),
         conf=copy_and_update(
             {'spark.sql.legacy.timeParserPolicy': 'CORRECTED'}, ansi_enabled_conf))
 

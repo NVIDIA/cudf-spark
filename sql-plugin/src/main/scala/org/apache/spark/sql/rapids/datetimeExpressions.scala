@@ -742,6 +742,9 @@ object GpuToTimestamp {
       exceptionPolicy: Boolean,
       zoneId: ZoneId): ColumnVector = {
 
+    require(!exceptionPolicy || !CORRECTED_ONLY_PARSING_FORMATS.contains(sparkFormat),
+      s"EXCEPTION parsing format '$sparkFormat' is not supported on the GPU")
+
     // `tsVector` will be closed in replaceSpecialDates
     val tsVector = if (isSimpleSparkFormat(sparkFormat, isLegacy = false)) {
       // Fused kernel skips the regex+length+cuDF-asTimestamp chain.
