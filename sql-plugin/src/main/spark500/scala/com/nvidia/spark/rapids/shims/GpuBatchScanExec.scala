@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "500"}
+{"spark":["500"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
@@ -23,6 +23,7 @@ import scala.collection.immutable.ArraySeq
 
 import com.google.common.base.Objects
 import com.nvidia.spark.rapids.{GpuBatchScanExecMetrics, GpuMetric, GpuScan}
+import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
@@ -33,12 +34,15 @@ import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.read._
+import org.apache.spark.sql.execution.LeafExecNode
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanExecBase,
   PushDownUtils}
 import org.apache.spark.sql.execution.metric.SQLLastAttemptMetrics
 import org.apache.spark.sql.rapids.shims.RowLevelOperationTableShims
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
+// Spark 5 CPU batch scans can own a runtime-filter child. BatchScanExecMeta rejects those scans
+// until GPU execution supports that state, so the GPU implementation remains a leaf.
 case class GpuBatchScanExec(
     output: Seq[AttributeReference],
     @transient scan: GpuScan,
@@ -46,7 +50,7 @@ case class GpuBatchScanExec(
     ordering: Option[Seq[SortOrder]] = None,
     @transient table: Table,
     keyGroupedPartitioning: Option[Seq[Expression]] = None)
-    extends DataSourceV2ScanExecBase with GpuBatchScanExecMetrics {
+    extends LeafExecNode with DataSourceV2ScanExecBase with GpuBatchScanExecMetrics {
 
   // All expressions are filter expressions used on the CPU.
   override def gpuExpressions: Seq[Expression] = Nil
@@ -78,23 +82,31 @@ case class GpuBatchScanExec(
     case other: GpuBatchScanExec =>
       this.batch != null && this.batch == other.batch &&
         this.runtimeFilters == other.runtimeFilters &&
-        this.keyGroupedPartitioning == other.keyGroupedPartitioning
+        this.prunedKeyGroupedPartitioning == other.prunedKeyGroupedPartitioning
     case _ =>
       false
   }
 
-  override def hashCode(): Int = Objects.hashCode(batch, runtimeFilters, keyGroupedPartitioning)
+  override def hashCode(): Int =
+    Objects.hashCode(batch, runtimeFilters, prunedKeyGroupedPartitioning)
+
+  // Keep in sync with Spark BatchScanExec: dangling keys after column pruning are planner
+  // metadata and must not affect equals, hashCode, or canonicalize.
+  @transient lazy val prunedKeyGroupedPartitioning: Option[Seq[Expression]] =
+    keyGroupedPartitioning.map(_.filter(_.references.subsetOf(outputSet)))
 
   @transient override lazy val inputPartitions: Seq[InputPartition] =
     ArraySeq.unsafeWrapArray(batch.planInputPartitions())
 
-  @transient protected lazy val filteredPartitions: Seq[Option[InputPartition]] =
+  @transient lazy val filteredPartitions: Seq[Option[InputPartition]] =
     PushDownUtils.replanWithRuntimeFilters(
       scan,
       runtimeFilters,
       table,
       output,
-      outputPartitioning,
+      // Full-width keys as the source reported them. outputPartitioning may project
+      // pruned key columns away and is a Partitioning, not Option[KeyedPartitioning].
+      reportedKeyedPartitioning,
       inputPartitions)
 
   override lazy val readerFactory: PartitionReaderFactory = batch.createReaderFactory()
@@ -107,8 +119,9 @@ case class GpuBatchScanExec(
       new GpuDataSourceRDD(
         sparkContext,
         filteredPartitions.map(_.toSeq),
-        readerFactory,
-        new Spark42GpuDataSourceCustomMetricsFactory(scanCustomSQLMetrics))
+        MissingFileErrorShim.wrapReaderFactory(readerFactory),
+        includeRefreshHint = false,
+        customMetricsFactory = new Spark42GpuDataSourceCustomMetricsFactory(scanCustomSQLMetrics))
     }
     postDriverMetrics(scan.reportDriverMetrics())
     rdd
@@ -120,7 +133,9 @@ case class GpuBatchScanExec(
       runtimeFilters = QueryPlan.normalizePredicates(
         runtimeFilters.filterNot(_ == DynamicPruningExpression(Literal.TrueLiteral)),
         output),
-      keyGroupedPartitioning = keyGroupedPartitioning.map(QueryPlan.normalizePredicates(_, output)))
+      // SPARK-58120: normalizeExpressions preserves key order; normalizePredicates can reorder.
+      keyGroupedPartitioning = prunedKeyGroupedPartitioning.map(
+        _.map(QueryPlan.normalizeExpressions(_, output))))
   }
 
   override def simpleString(maxFields: Int): String = {
@@ -132,7 +147,10 @@ case class GpuBatchScanExec(
 
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     val numOutputRows = longMetric("numOutputRows")
-    inputRDD.asInstanceOf[RDD[ColumnarBatch]].map { b =>
+    val rdd = inputRDD.asInstanceOf[RDD[ColumnarBatch]]
+    // Per execution: a re-run plan reuses `inputRDD`. The partitions are planned by now.
+    HistorySizedFileScan.registerForExecution(scan, sparkContext)
+    rdd.map { b =>
       numOutputRows += b.numRows()
       b
     }

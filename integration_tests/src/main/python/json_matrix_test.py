@@ -626,7 +626,6 @@ def test_json_tuple_dec_locale(std_input_path):
 ####################################################################
 
 # US is the default locale so we kind of what it to work
-@pytest.mark.xfail(reason = 'https://github.com/NVIDIA/spark-rapids/issues/10532')
 @pytest.mark.parametrize('read_func', [read_json_df]) # We don't need both they are always the same
 def test_scan_json_dec_locale_US_non_aribic(std_input_path, read_func, spark_tmp_table_factory):
     assert_gpu_and_cpu_are_equal_collect(
@@ -648,7 +647,6 @@ def test_scan_json_dec_locale_non_aribic(std_input_path, read_func, spark_tmp_ta
         'FileSourceScanExec',
         conf=_enable_all_types_json_scan_conf)
 
-@pytest.mark.xfail(reason = 'https://github.com/NVIDIA/spark-rapids/issues/10532')
 @allow_non_gpu(TEXT_INPUT_EXEC, *non_utc_allow) # https://github.com/NVIDIA/spark-rapids/issues/10453
 def test_from_json_dec_locale_US_non_aribic(std_input_path):
     schema = WITH_DEC_LOCALE_SCHEMA
@@ -1029,7 +1027,7 @@ def test_get_json_object_child_formats(std_input_path, input_file):
     "bad_whitespace.json",
     "escaped_strings.json",
     pytest.param("nested_escaped_strings.json", marks=pytest.mark.xfail(reason='https://github.com/NVIDIA/spark-rapids/issues/11387')),
-    pytest.param("repeated_columns.json", marks=pytest.mark.xfail(reason='https://github.com/NVIDIA/spark-rapids/issues/11361')),
+    "repeated_columns.json",
     "mixed_objects.json",
     "timestamp_formatted_strings.json",
     "timestamp_tz_formatted_strings.json"])
@@ -1264,6 +1262,7 @@ def test_from_json_corrected_dates(std_input_path, input_file):
     pytest.param("repeated_columns.json", marks=pytest.mark.xfail(reason='https://github.com/NVIDIA/spark-rapids/issues/11361')),
     "mixed_objects.json",
     "timestamp_formatted_strings.json",
+    "timestamp_invalid_time.json",
     pytest.param("timestamp_tz_formatted_strings.json", marks=pytest.mark.xfail(reason='https://github.com/NVIDIA/spark-rapids/issues/6846')),
     "scan_emtpy_lines.json"])
 @pytest.mark.parametrize('read_func', [read_json_df])
@@ -1298,6 +1297,7 @@ def test_scan_json_corrected_timestamps(std_input_path, read_func, spark_tmp_tab
     pytest.param("repeated_columns.json", marks=pytest.mark.xfail(reason='https://github.com/NVIDIA/spark-rapids/issues/11361')),
     "mixed_objects.json",
     "timestamp_formatted_strings.json",
+    "timestamp_invalid_time.json",
     pytest.param("timestamp_tz_formatted_strings.json", marks=pytest.mark.xfail(reason='https://github.com/NVIDIA/spark-rapids/issues/6846'))])
 @allow_non_gpu(TEXT_INPUT_EXEC, *non_utc_allow)
 def test_from_json_corrected_timestamps(std_input_path, input_file):
@@ -1438,9 +1438,9 @@ def test_from_json_string_arrays(std_input_path, input_file):
     "int_array_formatted.json",
     "int_struct_formatted.json",
     pytest.param("int_struct_formatted_problematic_rows.json", marks=pytest.mark.xfail(
-        condition=is_before_spark_342() or is_databricks_version_or_later(14, 3),
+        condition=is_before_spark_342() or is_databricks173_or_later(),
         reason='Before Spark 3.4.2? https://github.com/NVIDIA/spark-rapids/issues/10588. '
-               'Databricks 14.3 or later? https://github.com/NVIDIA/spark-rapids/issues/11711.')),
+               'Databricks? https://github.com/NVIDIA/spark-rapids/issues/11711.')),
     pytest.param("int_mixed_array_struct_formatted.json", marks=pytest.mark.xfail(condition=is_before_spark_342(),reason='https://github.com/NVIDIA/spark-rapids/issues/10588')),
     "bad_whitespace.json",
     "escaped_strings.json",
@@ -1472,9 +1472,9 @@ def test_scan_json_long_structs(std_input_path, read_func, spark_tmp_table_facto
     "int_array_formatted.json",
     "int_struct_formatted.json",
     pytest.param("int_struct_formatted_problematic_rows.json", marks=pytest.mark.xfail(
-        condition=is_before_spark_342() or is_databricks_version_or_later(14, 3),
+        condition=is_before_spark_342() or is_databricks173_or_later(),
         reason='Before Spark 3.4.2? https://github.com/NVIDIA/spark-rapids/issues/10588. '
-               'Databricks 14.3 or later? https://github.com/NVIDIA/spark-rapids/issues/11711.')),
+               'Databricks? https://github.com/NVIDIA/spark-rapids/issues/11711.')),
     pytest.param("int_mixed_array_struct_formatted.json", marks=pytest.mark.xfail(condition=is_before_spark_342(),reason='https://github.com/NVIDIA/spark-rapids/issues/10588')),
     "bad_whitespace.json",
     "escaped_strings.json",

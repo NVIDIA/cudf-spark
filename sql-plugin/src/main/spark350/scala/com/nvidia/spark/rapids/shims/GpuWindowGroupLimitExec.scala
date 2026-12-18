@@ -15,28 +15,8 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "350"}
-{"spark": "350db143"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "358"}
-{"spark": "359"}
-{"spark": "400"}
-{"spark": "400db173"}
-{"spark": "401"}
-{"spark": "402"}
-{"spark": "403"}
-{"spark": "404"}
-{"spark": "411"}
-{"spark": "412"}
-{"spark": "413"}
-{"spark": "420"}
-{"spark": "500"}
+{"spark":["350","400","420"],"carryForward":"all"}
+{"spark":["400db173","410db183"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids.shims
@@ -196,7 +176,7 @@ class GpuWindowGroupLimitExecMeta(limitExec: WindowGroupLimitExec,
    * Uses reflection to access WindowExec's window expressions because different Spark
    * versions use different method names:
    * - Apache Spark versions (3.5.0, 4.0.0, etc.) use `windowExpression`
-   * - Databricks versions (3.4.1db, 3.5.0db143, etc.) use `projectList`
+   * - Databricks runtimes use `projectList`
    *
    * This shim covers both Apache Spark and Databricks versions, so reflection is
    * necessary to handle both cases. This follows the same pattern as
@@ -270,7 +250,7 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
   extends Iterator[ColumnarBatch]
   with Logging {
 
-  override def hasNext: Boolean = input.hasNext
+  override def hasNext: Boolean = subIterator.exists(_.hasNext) || input.hasNext
 
   // Caches input column schema on first read.
   private var inputTypes: Option[Array[DataType]] = None
@@ -303,10 +283,10 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
       throw new NoSuchElementException()
     }
 
-    if (subIterator.exists(_.hasNext)) {
-      subIterator.map(_.next).get
-    }
-    else {
+    val result = if (subIterator.exists(_.hasNext)) {
+      // A split retry left more pieces of the previous input batch
+      subIterator.get.next()
+    } else {
       val iter = withRetry(readInputBatch, splitSpillableInHalfByRows) { spillableInputCB =>
         withResource(spillableInputCB.getColumnarBatch()) { inputCB =>
           val filterMap = withResource(calculateRank(rankFunction, inputCB)) { ranks =>
@@ -325,12 +305,14 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
           }
         }
       }
-      val result = iter.next()
+      val firstPiece = iter.next()
       subIterator = Some(iter)
-      numOutputBatches += 1
-      numOutputRows += result.numRows()
-      result
+      firstPiece
     }
+    // Count every piece, including the later pieces of a split batch
+    numOutputBatches += 1
+    numOutputRows += result.numRows()
+    result
   }
 
   private def hasGroupingColumns: Boolean = partByPositions.nonEmpty

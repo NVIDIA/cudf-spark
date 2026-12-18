@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -35,7 +35,7 @@ import org.apache.spark.sql.connector.expressions.{FieldReference, IdentityTrans
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, V1Write, WriteBuilder}
 import org.apache.spark.sql.delta.{DeltaErrors, DeltaLog, DeltaOptions}
 import org.apache.spark.sql.delta.catalog.{BucketTransform, DeltaCatalog}
-import org.apache.spark.sql.delta.commands.{TableCreationModes, WriteIntoDelta}
+import org.apache.spark.sql.delta.commands.TableCreationModes
 import org.apache.spark.sql.delta.sources.{DeltaSourceUtils, DeltaSQLConf}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.DataSource
@@ -45,6 +45,8 @@ import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 trait GpuDeltaCatalogBase extends StagingTableCatalog {
+  private final val CANNOT_CREATE_NON_DELTA_TABLES = "Cannot create non-Delta tables"
+
   val spark: SparkSession
 
   val cpuCatalog: DeltaCatalog
@@ -159,13 +161,14 @@ trait GpuDeltaCatalogBase extends StagingTableCatalog {
     val withDb = verifyTableAndSolidify(tableDesc, None)
 
     val writer = sourceQuery.map { df =>
-      WriteIntoDelta(
+      DeltaRuntimeShim.createCpuWrite(
         DeltaLog.forTable(spark, new Path(loc)),
         operation.mode,
         new DeltaOptions(withDb.storage.properties, spark.sessionState.conf),
         withDb.partitionColumnNames,
         withDb.properties ++ commentOpt.map("comment" -> _),
         df,
+        catalogTableOpt = None,
         schemaInCatalog = if (newSchema != schema) Some(newSchema) else None)
     }
 
@@ -205,7 +208,7 @@ trait GpuDeltaCatalogBase extends StagingTableCatalog {
         TableCreationModes.Create
       )
     } else {
-      throw new IllegalStateException(s"Cannot create non-Delta tables")
+      throw new IllegalStateException(CANNOT_CREATE_NON_DELTA_TABLES)
     }
   }
 
@@ -223,7 +226,7 @@ trait GpuDeltaCatalogBase extends StagingTableCatalog {
         TableCreationModes.Replace
       )
     } else {
-      throw new IllegalStateException(s"Cannot create non-Delta tables")
+      throw new IllegalStateException(CANNOT_CREATE_NON_DELTA_TABLES)
     }
   }
 
@@ -241,7 +244,7 @@ trait GpuDeltaCatalogBase extends StagingTableCatalog {
         TableCreationModes.CreateOrReplace
       )
     } else {
-      throw new IllegalStateException(s"Cannot create non-Delta tables")
+      throw new IllegalStateException(CANNOT_CREATE_NON_DELTA_TABLES)
     }
   }
 
@@ -259,7 +262,7 @@ trait GpuDeltaCatalogBase extends StagingTableCatalog {
         TableCreationModes.Create
       )
     } else {
-      throw new IllegalStateException(s"Cannot create non-Delta tables")
+      throw new IllegalStateException(CANNOT_CREATE_NON_DELTA_TABLES)
     }
   }
 
@@ -306,12 +309,13 @@ trait GpuDeltaCatalogBase extends StagingTableCatalog {
       val props = new util.HashMap[String, String]()
       // Options passed in through the SQL API will show up both with an "option." prefix and
       // without in Spark 3.1, so we need to remove those from the properties
+      val optionPrefix = "option."
       val optionsThroughProperties = properties.asScala.collect {
-        case (k, _) if k.startsWith("option.") => k.stripPrefix("option.")
+        case (k, _) if k.startsWith(optionPrefix) => k.stripPrefix(optionPrefix)
       }.toSet
       val sqlWriteOptions = new util.HashMap[String, String]()
       properties.asScala.foreach { case (k, v) =>
-        if (!k.startsWith("option.") && !optionsThroughProperties.contains(k)) {
+        if (!k.startsWith(optionPrefix) && !optionsThroughProperties.contains(k)) {
           // Do not add to properties
           props.put(k, v)
         } else if (optionsThroughProperties.contains(k)) {
@@ -345,7 +349,9 @@ trait GpuDeltaCatalogBase extends StagingTableCatalog {
 
     override def name(): String = ident.name()
 
-    override def abortStagedChanges(): Unit = {}
+    override def abortStagedChanges(): Unit = {
+      // Staged changes are only materialized in commitStagedChanges.
+    }
 
     override def capabilities(): util.Set[TableCapability] = Set(V1_BATCH_WRITE).asJava
 

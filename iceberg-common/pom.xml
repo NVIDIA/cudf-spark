@@ -21,40 +21,48 @@
 
     <parent>
         <groupId>com.nvidia</groupId>
-        <artifactId>rapids-4-spark-shim-deps-parent_2.12</artifactId>
-        <version>26.10.0-SNAPSHOT</version>
+        <artifactId>cudf-spark-shim-deps-parent_2.12</artifactId>
+        <version>27.02.0-SNAPSHOT</version>
         <relativePath>../shim-deps/pom.xml</relativePath>
     </parent>
 
-    <artifactId>rapids-4-spark-iceberg-common_2.12</artifactId>
+    <artifactId>cudf-spark-iceberg-common_2.12</artifactId>
     <description>Root-safe Apache Iceberg helpers for the RAPIDS Accelerator for Apache Spark</description>
-    <version>26.10.0-SNAPSHOT</version>
+    <version>27.02.0-SNAPSHOT</version>
 
     <properties>
         <rapids.module>iceberg-common</rapids.module>
         <rapids.compressed.artifact>false</rapids.compressed.artifact>
         <rapids.default.jar.excludePattern>**/*</rapids.default.jar.excludePattern>
         <rapids.shim.jar.phase>package</rapids.shim.jar.phase>
-        <rapids.shimplify.skip>true</rapids.shimplify.skip>
+        <rapids.shim.sources.skip>false</rapids.shim.sources.skip>
         <maven.scaladoc.skip>true</maven.scaladoc.skip>
+        <!--
+        Spark 4.x catalyst class files carry @Deprecated(since = "...")
+        annotations. Reading them under a Java 8 target makes javac emit
+        classfile warnings, which the project's -Werror promotes to an error.
+        Keep source warnings enabled while excluding dependency classfile
+        warnings for the conditional Java helpers in this module.
+        -->
+        <scala.javac.args>-Xlint:all,-serial,-path,-try,-processing,-options,-classfile|-Werror</scala.javac.args>
     </properties>
 
     <dependencies>
         <dependency>
             <groupId>com.nvidia</groupId>
-            <artifactId>spark-rapids-jni</artifactId>
+            <artifactId>cudf-spark-sql-plugin-api_${scala.binary.version}</artifactId>
+            <version>${project.version}</version>
+            <classifier>${spark.version.classifier}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>com.nvidia</groupId>
+            <artifactId>${cudf-spark-jni.artifactId}</artifactId>
             <classifier>${jni.classifier}</classifier>
         </dependency>
         <dependency>
             <groupId>org.apache.iceberg</groupId>
             <artifactId>iceberg-spark-runtime-${iceberg.artifact.suffix}_${scala.binary.version}</artifactId>
             <version>${iceberg.runtime.version}</version>
-            <scope>provided</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.apache.spark</groupId>
-            <artifactId>spark-sql_${scala.binary.version}</artifactId>
-            <version>${spark.version}</version>
             <scope>provided</scope>
         </dependency>
     </dependencies>

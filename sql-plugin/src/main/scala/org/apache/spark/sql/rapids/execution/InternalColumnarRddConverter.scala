@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -626,7 +626,7 @@ private class ExternalRowToColumnarIterator(
 }
 
 /**
- * Please don't use this class directly use [[com.nvidia.spark.rapids.ColumnarRdd]] instead. We had
+ * Please don't use this class directly use `com.nvidia.spark.rapids.ColumnarRdd` instead. We had
  * to place the implementation in a spark specific package to poke at the internals of spark more
  * than anyone should know about.
  *
@@ -668,6 +668,7 @@ object InternalColumnarRddConverter extends Logging {
       df.sparkSession.sqlContext.setConf(RapidsConf.EXPORT_COLUMNAR_RDD.key, "false")
     }
     var batch: Option[RDD[ColumnarBatch]] = None
+    val cannotExtractColumnarRddPrefix = "Cannot extract columnar RDD directly. "
     // If we are exporting the data we will see
     // 1) MapPartitionsRDD - which is converting an InternalRow[ObjectType[Row]] to just a Row
     // 2) SQLExecutionRDD - which is where the SQL execution starts, and tries to tie the metrics
@@ -695,23 +696,23 @@ object InternalColumnarRddConverter extends Logging {
                       case c2rRdd: GpuColumnToRowMapPartitionsRDD =>
                         batch = Some(c2rRdd.prev)
                       case rdd =>
-                        logDebug("Cannot extract columnar RDD directly. " +
+                        logDebug(cannotExtractColumnarRddPrefix +
                           s"(column to row not found $rdd)")
                     }
                   case rdd =>
-                    logDebug("Cannot extract columnar RDD directly. " +
+                    logDebug(cannotExtractColumnarRddPrefix +
                       s"(column to row not found $rdd)")
                 }
               case rdd =>
-                logDebug("Cannot extract columnar RDD directly. " +
+                logDebug(cannotExtractColumnarRddPrefix +
                   s"(Internal row to row rdd not found $rdd)")
             }
           case rdd =>
-            logDebug("Cannot extract columnar RDD directly. " +
+            logDebug(cannotExtractColumnarRddPrefix +
               s"(SQLExecutionRDD not found $rdd)")
         }
       case rdd =>
-        logDebug(s"Cannot extract columnar RDD directly. " +
+        logDebug(cannotExtractColumnarRddPrefix +
           s"(First MapPartitionsRDD not found $rdd)")
     }
     (batch, input)
@@ -723,8 +724,8 @@ object InternalColumnarRddConverter extends Logging {
     val b = batch.getOrElse({
       // We have to fall back to doing a slow transition.
       val converters = new GpuExternalRowToColumnConverter(schema)
-      val conf = new RapidsConf(df.sparkSession.sessionState.conf)
-      val goal = TargetSize(conf.gpuTargetBatchSizeBytes)
+      val goal = TargetSize(
+        RapidsConf.GPU_BATCH_SIZE_BYTES.get(df.sparkSession.sessionState.conf))
       input.mapPartitions { rowIter =>
         new ExternalRowToColumnarIterator(rowIter, schema, goal, converters)
       }

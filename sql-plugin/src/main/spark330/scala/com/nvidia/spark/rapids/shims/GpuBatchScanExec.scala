@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,11 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "330"}
-{"spark": "331"}
-{"spark": "332"}
-{"spark": "333"}
-{"spark": "334"}
+{"spark":["330"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
@@ -71,8 +67,10 @@ case class GpuBatchScanExec(
 
       originalPartitioning match {
         case p: KeyGroupedPartitioning =>
+          val partitionPreservationPrefix =
+            "Data source must have preserved the original partitioning "
           if (newPartitions.exists(!_.isInstanceOf[HasPartitionKey])) {
-            throw new SparkException("Data source must have preserved the original partitioning " +
+            throw new SparkException(partitionPreservationPrefix +
               "during runtime filtering: not all partitions implement HasPartitionKey after " +
               "filtering")
           }
@@ -82,13 +80,13 @@ case class GpuBatchScanExec(
           val oldRows = p.partitionValuesOpt.get
 
           if (oldRows.size != newRows.size) {
-            throw new SparkException("Data source must have preserved the original partitioning " +
+            throw new SparkException(partitionPreservationPrefix +
               "during runtime filtering: the number of unique partition values obtained " +
               s"through HasPartitionKey changed: before ${oldRows.size}, after ${newRows.size}")
           }
 
           if (!oldRows.forall(newRows.contains)) {
-            throw new SparkException("Data source must have preserved the original partitioning " +
+            throw new SparkException(partitionPreservationPrefix +
               "during runtime filtering: the number of unique partition values obtained " +
               s"through HasPartitionKey remain the same but do not exactly match")
           }

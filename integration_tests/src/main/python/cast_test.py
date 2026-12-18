@@ -12,14 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
+from decimal import Decimal
+
 import pytest
 
 from asserts import *
 from conftest import is_not_utc, is_supported_time_zone, is_dataproc_serverless_runtime
 from data_gen import *
 from spark_session import *
-from marks import (allow_non_gpu, approximate_float, disable_ansi_mode, tz_sensitive_test,
-                   validate_execs_in_gpu_plan)
+from marks import (allow_non_gpu, approximate_float, disable_ansi_mode, ignore_order,
+                   tz_sensitive_test, validate_execs_in_gpu_plan)
 from pyspark.sql.types import *
 from spark_init_internal import spark_version
 from datetime import date, datetime, timedelta
@@ -432,6 +435,205 @@ def test_cast_floating_point_to_decimal_ansi_on(data_gen, to_type):
         error_message="cannot be represented as Decimal")
 
 
+# These finite inputs used to wrap in an intermediate integer before the decimal bounds check.
+# Include the source column so the cast cannot be folded into a literal by the optimizer.
+_float_decimal_overflow_cases = [
+    pytest.param(43000000.0, DecimalType(9, 2), id='decimal32-integer-wrap'),
+    pytest.param(4.35, DecimalType(9, 9), id='decimal32-fraction-wrap'),
+    pytest.param(18.5, DecimalType(18, 18), id='decimal64-wrap'),
+    pytest.param(340.2823669209385, DecimalType(38, 36), id='decimal128-wrap'),
+    pytest.param(9.999, DecimalType(3, 2), id='rounding-carry'),
+    pytest.param(9e12, DecimalType(9, -3), id='negative-scale-decimal32'),
+    pytest.param(9e21, DecimalType(18, -3), id='negative-scale-decimal64'),
+    pytest.param(9e34, DecimalType(32, -2), id='negative-scale-decimal128')
+]
+
+
+def _float_decimal_conf(ansi_on=False):
+    return copy_and_update(ansi_enabled_conf if ansi_on else ansi_disabled_conf, {
+        'spark.rapids.sql.castFloatToDecimal.enabled': True,
+        'spark.sql.legacy.allowNegativeScaleOfDecimal': True
+    })
+
+
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
+@pytest.mark.parametrize('value, to_type', _float_decimal_overflow_cases)
+def test_cast_floating_point_to_decimal_wrapping_overflow(source_type, value, to_type):
+    # Both signs must produce null, while ordinary values and nonfinite inputs keep their
+    # existing behavior. Null and signed zero also exercise validity and sign handling.
+    values = [value, -value, 0.0, -0.0, None,
+              float('nan'), float('inf'), float('-inf')]
+    # At high positive scales the documented float-to-decimal rounding differences can
+    # affect even binary-exact fractions. Keep nonzero parity controls below that range.
+    if to_type.scale <= 15:
+        values.extend([0.125, -0.125])
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame([(x,) for x in values],
+            StructType([StructField('a', source_type)])).select(f.col('a').cast(to_type)),
+        conf=_float_decimal_conf())
+
+
+@pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
+@pytest.mark.parametrize('value, to_type', _float_decimal_overflow_cases)
+@pytest.mark.parametrize('sign', [1, -1], ids=['positive', 'negative'])
+def test_cast_floating_point_to_decimal_wrapping_overflow_ansi(source_type, value, to_type, sign):
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame([(sign * value,)],
+            StructType([StructField('a', source_type)])).select(
+                f.col('a').cast(to_type)).collect(),
+        conf=_float_decimal_conf(True),
+        error_message='cannot be represented as Decimal')
+
+
+@pytest.mark.skipif(not (is_spark_340_or_later() or is_databricks113_or_later()),
+                    reason='Cast with EvalMode requires Spark 3.4+ or DBR 11.3+')
+@allow_non_gpu('Cast')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
+def test_try_cast_floating_point_to_decimal_wrapping_overflow(source_type):
+    # TRY mode currently uses the CPU bridge; verify that path rather than requiring GpuCast.
+    assert_gpu_fallback_collect(
+        lambda spark: spark.createDataFrame([(43000000.0,), (-43000000.0,), (0.125,), (None,)],
+            StructType([StructField('a', source_type)])).selectExpr(
+                'try_cast(a as decimal(9,2))'),
+        'Cast', conf=copy_and_update(_float_decimal_conf(True), {
+            'spark.rapids.sql.expression.cpuBridge.enabled': True
+        }))
+
+
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('source_type, value, to_type', [
+    pytest.param(FloatType(), 9e11, DecimalType(9, -3), id='float-negative-scale'),
+    pytest.param(DoubleType(), 9e11, DecimalType(9, -3), id='double-negative-scale'),
+    pytest.param(DoubleType(), 5e39, DecimalType(38, -2), id='decimal128-negative-scale'),
+    pytest.param(DoubleType(), 1e38, DecimalType(9, -38), id='minimum-native-scale'),
+    pytest.param(DoubleType(), 0.0, DecimalType(38, 38), id='maximum-native-scale')
+])
+@pytest.mark.parametrize('ansi_on', [False, True], ids=idfn)
+def test_cast_floating_point_to_decimal_valid_scale_boundaries(
+        source_type, value, to_type, ansi_on):
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame([(value,), (-value,), (0.0,), (None,)],
+            StructType([StructField('a', source_type)])).select(f.col('a').cast(to_type)),
+        conf=_float_decimal_conf(ansi_on))
+
+
+@allow_non_gpu('Cast')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
+@pytest.mark.parametrize('nested', [False, True], ids=['scalar', 'array'])
+@pytest.mark.parametrize('to_type', [
+    DecimalType(9, -39), DecimalType(9, -50), DecimalType(9, -60), DecimalType(0, 0)
+], ids=idfn)
+def test_cast_floating_point_to_decimal_unsupported_type_cpu_bridge(source_type, nested, to_type):
+    values = [(1.0,), (-1.0,), (0.0,), (None,)]
+    if isinstance(source_type, DoubleType):
+        # Include nonzero rounded results and overflow at the extreme negative scales.
+        values.extend([(1e50,), (-1e50,), (1e60,), (-1e60,)])
+    if nested:
+        source_type = ArrayType(source_type)
+        to_type = ArrayType(to_type)
+        values = [([value],) for value, in values]
+    conf = copy_and_update(_float_decimal_conf(), {
+        'spark.rapids.sql.expression.cpuBridge.enabled': True
+    })
+    assert_gpu_fallback_collect(
+        lambda spark: spark.createDataFrame(values,
+            StructType([StructField('a', source_type)])).select(f.col('a').cast(to_type)),
+        'Cast', conf=conf)
+
+
+def _nested_decimal_cast_types(shape, source, target):
+    if shape == 'array':
+        return ArrayType(source), ArrayType(target), lambda v: [v]
+    if shape == 'map-key':
+        return MapType(source, IntegerType()), MapType(target, IntegerType()), lambda v: {v: 1}
+    if shape == 'map-value':
+        return MapType(IntegerType(), source), MapType(IntegerType(), target), lambda v: {1: v}
+    if shape == 'struct':
+        return (StructType([StructField('field', source)]),
+                StructType([StructField('field', target)]),
+                lambda v: (v,))
+    assert shape == 'scalar'
+    return source, target, lambda v: v
+
+
+@allow_non_gpu('Cast')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('shape', ['map-key', 'map-value', 'struct'])
+def test_cast_floating_point_to_decimal_nested_type_cpu_bridge(shape):
+    source, target, wrap = _nested_decimal_cast_types(shape, DoubleType(), DecimalType(9, -39))
+    # ANSI allows a cast of map keys that could otherwise become null on overflow.
+    conf = copy_and_update(_float_decimal_conf(True), {
+        'spark.rapids.sql.expression.cpuBridge.enabled': True
+    })
+    assert_gpu_fallback_collect(
+        lambda spark: spark.createDataFrame([(wrap(1e39),), (wrap(-1e39),), (None,)],
+            StructType([StructField('a', source)])).select(f.col('a').cast(target)),
+        'Cast', conf=conf)
+
+
+@allow_non_gpu('Cast')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('source_type, target_type, values', [
+    pytest.param(StringType(), DecimalType(0, 0), ['0', '0.1', '1', 'bad', None], id='string'),
+    pytest.param(IntegerType(), DecimalType(0, 0), [1, 0, -1, None], id='int'),
+    pytest.param(BooleanType(), DecimalType(0, 0), [True, False, None], id='boolean'),
+    pytest.param(ArrayType(IntegerType()), ArrayType(DecimalType(0, 0)),
+                 [[1, 0, -1, None], None], id='int-array')
+])
+def test_cast_to_zero_precision_decimal_cpu_bridge(source_type, target_type, values):
+    conf = copy_and_update(ansi_disabled_conf, {
+        'spark.rapids.sql.expression.cpuBridge.enabled': True
+    })
+    schema = StructType([StructField('a', source_type)])
+    assert_gpu_fallback_collect(
+        lambda spark: spark.createDataFrame([(value,) for value in values], schema)
+            .select(f.col('a').cast(target_type)),
+        'Cast', conf=conf)
+
+
+@allow_non_gpu(any=True)
+@ignore_order(local=True)
+@pytest.mark.parametrize('shape', ['scalar', 'array'])
+@pytest.mark.parametrize('aqe_enabled', [False, True], ids=['aqe-off', 'aqe-on'])
+def test_cast_decimal_to_zero_precision_decimal_cpu_plan(shape, aqe_enabled):
+    source, target, wrap = _nested_decimal_cast_types(shape, DecimalType(3, 1), DecimalType(0, 0))
+    # A GPU filter would change the representation of the input zeros before Spark casts them.
+    values = [(0, wrap(Decimal('0.0'))), (1, wrap(Decimal('0.1'))), (2, wrap(Decimal('1.0')))]
+    schema = StructType([StructField('id', IntegerType()), StructField('a', source)])
+    conf = copy_and_update(ansi_disabled_conf, {
+        'spark.rapids.sql.expression.cpuBridge.enabled': True,
+        'spark.sql.adaptive.enabled': aqe_enabled
+    })
+
+    def do_cast(spark):
+        # Put the shuffle after the cast so it exercises AQE without changing the cast inputs.
+        return (spark.createDataFrame(values, schema).where(f.col('id') < 2)
+            .select(f.col('a').cast(target)).repartition(1))
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_cast, exist_classes='FilterExec,ProjectExec',
+        non_exist_classes='GpuFilterExec,GpuProjectExec,GpuShuffleExchangeExec',
+        conf=conf, require_non_empty=True)
+
+
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('shape', ['scalar', 'array', 'map-value', 'struct'])
+@pytest.mark.parametrize('source_type', [FloatType(), DoubleType()], ids=idfn)
+def test_cast_floating_point_to_decimal_ansi_short_circuit(shape, source_type):
+    source, target, wrap = _nested_decimal_cast_types(shape, source_type, DecimalType(9, 2))
+    schema = StructType([StructField('use_cast', BooleanType()), StructField('v', source)])
+    cast = f'CAST(v AS {target.simpleString()})'
+    rows = [(False, wrap(43000000.0)), (True, wrap(0.125))]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+            .selectExpr(f'IF(use_cast, {cast}, NULL) AS if_result',
+                f'CASE WHEN use_cast THEN {cast} ELSE NULL END AS case_result'),
+        conf=_float_decimal_conf(True))
+
+
 # casting these types to string should be passed
 basic_gens_for_cast_to_string = [ByteGen, ShortGen, IntegerGen, LongGen, StringGen, BooleanGen, DateGen, TimestampGen]
 basic_array_struct_gens_for_cast_to_string = [f() for f in basic_gens_for_cast_to_string] + [null_gen] + decimal_gens
@@ -605,6 +807,190 @@ def test_cast_string_to_negative_scale_decimal_overflow(ansi_on):
     else:
         assert_gpu_and_cpu_are_equal_collect(test_overflow,
                                              conf=ansi_disabled_conf)
+
+
+def _decimal_scale_cast_conf(ansi_on):
+    return {
+        'spark.rapids.sql.expression.cpuBridge.enabled': 'true',
+        'spark.sql.ansi.enabled': str(ansi_on).lower(),
+        'spark.sql.legacy.allowNegativeScaleOfDecimal': 'true'
+    }
+
+
+_large_scale_decimal_type = DecimalType(1, -37)
+_int_overflow_decimal_type = DecimalType(1, -2147483647)
+_parsed_exponent_overflow_decimal_type = DecimalType(1, -2147483000)
+_regular_decimal_type = DecimalType(10, 2)
+
+
+@allow_non_gpu('Cast')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('ansi_on', [True, False], ids=idfn)
+@pytest.mark.parametrize('value', [
+    pytest.param('0e37', id='zero'),
+    pytest.param('1e37', id='nonzero')
+])
+def test_cast_large_decimal_scale_change_cpu_bridge(ansi_on, value):
+    def do_cast(spark):
+        return spark.createDataFrame([(value,)], 'a string').select(
+            f.col('a').cast(_large_scale_decimal_type)
+                .cast(_regular_decimal_type)
+                .alias('result')).collect()
+
+    assert_gpu_and_cpu_same_data_or_error(
+        do_cast, conf=_decimal_scale_cast_conf(ansi_on),
+        error_message=re.compile('(?i)(decimal|underflow|overflow)'))
+
+
+@allow_non_gpu('Cast')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('data, schema, to_type', [
+    pytest.param(
+        [([Decimal('0E+37')],)],
+        StructType([StructField('a', ArrayType(_large_scale_decimal_type))]),
+        ArrayType(_regular_decimal_type),
+        id='array'),
+    pytest.param(
+        [({Decimal('0E+37'): 'value'},)],
+        StructType([StructField(
+            'a', MapType(_large_scale_decimal_type, StringType()))]),
+        MapType(_regular_decimal_type, StringType()),
+        id='map_key'),
+    pytest.param(
+        [({'key': Decimal('0E+37')},)],
+        StructType([StructField(
+            'a', MapType(StringType(), _large_scale_decimal_type))]),
+        MapType(StringType(), _regular_decimal_type),
+        id='map_value'),
+    pytest.param(
+        [((Decimal('0E+37'),),)],
+        StructType([StructField(
+            'a', StructType([StructField('x', _large_scale_decimal_type)]))]),
+        StructType([StructField('x', _regular_decimal_type)]),
+        id='struct')
+])
+def test_cast_nested_large_decimal_scale_change_cpu_bridge(data, schema, to_type):
+    def do_cast(spark):
+        return spark.createDataFrame(data, schema).select(
+            f.col('a').cast(to_type).alias('result'))
+
+    assert_gpu_fallback_collect(
+        do_cast, 'Cast', conf=_decimal_scale_cast_conf(True))
+
+
+@allow_non_gpu('Cast')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+def test_cast_string_to_extreme_decimal_scale_cpu_bridge():
+    def do_cast(spark):
+        return spark.createDataFrame([('1e-1000',)], 'a string').select(
+            f.col('a').cast(_parsed_exponent_overflow_decimal_type)
+                .isNull()
+                .alias('result')).collect()
+
+    assert_gpu_and_cpu_same_data_or_error(
+        do_cast, conf=_decimal_scale_cast_conf(False),
+        error_message=re.compile('(?i)(decimal|underflow|overflow)'))
+
+
+@allow_non_gpu('Cast')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('data, schema, to_type', [
+    pytest.param(
+        [(['1e-1000'],)],
+        'a array<string>',
+        ArrayType(_parsed_exponent_overflow_decimal_type),
+        id='array'),
+    pytest.param(
+        [({'1e-1000': 'value'},)],
+        'a map<string,string>',
+        MapType(_parsed_exponent_overflow_decimal_type, StringType()),
+        id='map_key'),
+    pytest.param(
+        [({'key': '1e-1000'},)],
+        'a map<string,string>',
+        MapType(StringType(), _parsed_exponent_overflow_decimal_type),
+        id='map_value'),
+    pytest.param(
+        [(('1e-1000',),)],
+        'a struct<x:string>',
+        StructType([StructField('x', _parsed_exponent_overflow_decimal_type)]),
+        id='struct')
+])
+def test_cast_nested_string_to_extreme_decimal_scale_cpu_bridge(data, schema, to_type):
+    def do_cast(spark):
+        return spark.createDataFrame(data, schema).select(
+            f.col('a').cast(to_type).alias('result')).collect()
+
+    # Spark permits string-to-decimal map-key casts only in ANSI mode.
+    assert_gpu_and_cpu_same_data_or_error(
+        do_cast, conf=_decimal_scale_cast_conf(True),
+        error_message=re.compile('(?i)(decimal|underflow|overflow)'))
+
+
+@allow_non_gpu('ProjectExec', 'Cast')
+@pytest.mark.parametrize('ansi_on', [True, False], ids=idfn)
+def test_cast_int_overflow_decimal_scale_fallback(ansi_on):
+    def do_cast(spark):
+        return spark.createDataFrame(
+            [('0e2147483647',), (None,)], 'a string').select(
+            f.col('a').cast(_int_overflow_decimal_type)
+                .cast(_regular_decimal_type)
+                .alias('result'))
+
+    assert_gpu_fallback_collect(
+        do_cast, 'ProjectExec', conf=_decimal_scale_cast_conf(ansi_on))
+
+
+@allow_non_gpu('ProjectExec', 'Cast')
+@pytest.mark.parametrize('ansi_on', [True, False], ids=idfn)
+def test_cast_int_overflow_decimal_scale_nonzero(ansi_on):
+    def do_cast(spark):
+        return spark.createDataFrame([('1e2147483647',)], 'a string').select(
+            f.col('a').cast(_int_overflow_decimal_type)
+                .cast(_regular_decimal_type)
+                .alias('result')).collect()
+
+    assert_gpu_and_cpu_same_data_or_error(
+        do_cast, conf=_decimal_scale_cast_conf(ansi_on),
+        error_message=re.compile('(?i)(decimal|underflow|overflow)'))
+
+
+@allow_non_gpu('ProjectExec', 'Cast')
+@pytest.mark.parametrize('data, schema, from_type, to_type', [
+    pytest.param(
+        [(['0e2147483647'],)],
+        'a array<string>',
+        ArrayType(_int_overflow_decimal_type),
+        ArrayType(_regular_decimal_type),
+        id='array'),
+    pytest.param(
+        [({'0e2147483647': 'value'},)],
+        'a map<string,string>',
+        MapType(_int_overflow_decimal_type, StringType()),
+        MapType(_regular_decimal_type, StringType()),
+        id='map_key'),
+    pytest.param(
+        [({'key': '0e2147483647'},)],
+        'a map<string,string>',
+        MapType(StringType(), _int_overflow_decimal_type),
+        MapType(StringType(), _regular_decimal_type),
+        id='map_value'),
+    pytest.param(
+        [(('0e2147483647',),)],
+        'a struct<x:string>',
+        StructType([StructField('x', _int_overflow_decimal_type)]),
+        StructType([StructField('x', _regular_decimal_type)]),
+        id='struct')
+])
+def test_cast_nested_int_overflow_decimal_scale_fallback(
+        data, schema, from_type, to_type):
+    def do_cast(spark):
+        return spark.createDataFrame(data, schema).select(
+            f.col('a').cast(from_type).cast(to_type).alias('result'))
+
+    # Spark permits string-to-decimal map-key casts only in ANSI mode.
+    assert_gpu_fallback_collect(
+        do_cast, 'ProjectExec', conf=_decimal_scale_cast_conf(True))
 
 
 @pytest.mark.parametrize('type', [DoubleType(), FloatType()], ids=idfn)
@@ -924,8 +1310,7 @@ def test_to_pretty_string_for_date_and_test_cast_between_date_string():
 
     with_gpu_session(
         lambda spark: _query(spark),
-        {'spark.rapids.sql.hasExtendedYearValues': False,
-         'spark.sql.session.timeZone': 'America/Los_Angeles'})
+        {'spark.sql.session.timeZone': 'America/Los_Angeles'})
 
 
 def test_cast_string_to_timestamp_valid():

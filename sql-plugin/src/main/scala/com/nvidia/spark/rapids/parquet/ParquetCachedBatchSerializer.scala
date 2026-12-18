@@ -16,7 +16,6 @@
 
 package com.nvidia.spark.rapids.parquet
 
-import java.io.IOException
 import java.nio.ByteBuffer
 
 import scala.collection.JavaConverters._
@@ -26,8 +25,8 @@ import scala.collection.mutable.ListBuffer
 import ai.rapids.cudf._
 import ai.rapids.cudf.ParquetWriterOptions.StatisticsFrequency
 import com.nvidia.spark.GpuCachedBatchSerializer
-import com.nvidia.spark.rapids.{ByteBufferInputStream, ColumnCastUtil, DecimalUtil, GpuColumnVector, GpuRowToColumnConverter, GpuSemaphore, RapidsConf, RequireSingleBatch, RowToColumnarIterator, SchemaUtils}
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.{ByteBufferInputStream, CachedGpuBatchIterator, ColumnCastUtil, DecimalUtil, GpuColumnarBatchIterator, GpuColumnVector, GpuDataProducer, GpuRowToColumnConverter, GpuSemaphore, RapidsConf, RowToColumnarIterator, SchemaUtils, SingleGpuColumnarBatchIterator, SpillableHostBuffer, SpillPriorities, SQLExecPlugin, TargetSize}
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuColumnVector.GpuColumnarBatchBuilder
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
@@ -35,28 +34,25 @@ import com.nvidia.spark.rapids.shims.{LegacyBehaviorPolicyShim, ParquetVariantSh
 import com.nvidia.spark.rapids.shims.parquet.{ParquetFieldIdShims, ParquetLegacyNanoAsLongShims, ParquetTimestampNTZShims}
 import org.apache.commons.io.output.ByteArrayOutputStream
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.mapreduce.RecordWriter
 import org.apache.parquet.{HadoopReadOptions, ParquetReadOptions}
 import org.apache.parquet.column.ParquetProperties
-import org.apache.parquet.hadoop.{CodecFactory, MemoryManager, ParquetFileReader, ParquetFileWriter, ParquetInputFormat, ParquetOutputFormat, ParquetRecordWriter, ParquetWriter}
-import org.apache.parquet.hadoop.ParquetFileWriter.Mode
-import org.apache.parquet.hadoop.api.WriteSupport
-import org.apache.parquet.hadoop.metadata.CompressionCodecName
-import org.apache.parquet.io.{DelegatingPositionOutputStream, DelegatingSeekableInputStream, InputFile, OutputFile, PositionOutputStream}
+import org.apache.parquet.hadoop.{ParquetFileReader, ParquetInputFormat, ParquetOutputFormat}
+import org.apache.parquet.io.{DelegatingSeekableInputStream, InputFile, OutputFile}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GenericInternalRow, SpecializedGetters, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GenericInternalRow, SpecializedGetters}
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, GenericArrayData, MapData}
 import org.apache.spark.sql.columnar.CachedBatch
-import org.apache.spark.sql.execution.datasources.parquet.{ParquetReadSupport, ParquetToSparkSchemaConverter, ParquetWriteSupport, ShimCurrentBatchIterator}
+import org.apache.spark.sql.execution.datasources.parquet.{ParquetCVShims, ParquetReadSupport, ParquetToSparkSchemaConverter, ParquetWriteSupport, RapidsVectorizedColumnReader, ShimCurrentBatchIterator}
 import org.apache.spark.sql.execution.datasources.parquet.rapids.ParquetRecordMaterializer
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.rapids.PCBSSchemaHelper
+import org.apache.spark.sql.rapids.execution.PCBSNullSafeRowToColumnarExec
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.storage.StorageLevel
@@ -81,90 +77,82 @@ class ByteArrayInputFile(buff: Array[Byte]) extends InputFile {
   }
 }
 
-private object ByteArrayOutputFile {
-  val BLOCK_SIZE: Int = 32 * 1024 * 1024 // 32M
-}
-
-private class ByteArrayOutputFile(stream: ByteArrayOutputStream) extends OutputFile {
-  override def create(blockSizeHint: Long): PositionOutputStream = {
-    new DelegatingPositionOutputStream(stream) {
-      var pos = 0
-
-      override def getPos: Long = pos
-
-      override def write(b: Int): Unit = {
-        super.write(b)
-        pos += Integer.BYTES
-      }
-
-      override def write(b: Array[Byte]): Unit = {
-        super.write(b)
-        pos += b.length
-      }
-
-      override def write(b: Array[Byte], off: Int, len: Int): Unit = {
-        super.write(b, off, len)
-        pos += len
-      }
-    }
-  }
-
-  override def createOrOverwrite(blockSizeHint: Long): PositionOutputStream =
-    throw new UnsupportedOperationException("Don't need to overwrite")
-
-  override def supportsBlockSize(): Boolean = true
-
-  override def defaultBlockSize(): Long = ByteArrayOutputFile.BLOCK_SIZE
-}
-
 private class ParquetBufferConsumer(val numRows: Int) extends HostBufferConsumer with
     AutoCloseable {
-  @transient private[this] val offHeapBuffers = mutable.Queue[(HostMemoryBuffer, Long)]()
-  private var buffer: Array[Byte] = _
+  private val regions = mutable.ArrayBuffer.empty[(SpillableHostBuffer, Long)]
+  private var recordsCreated = false
+  private var source: Option[ParquetCachedBatchFiles.EncodedSource] = None
+  @volatile private var closed = false
+
+  Option(TaskContext.get()).foreach { tc =>
+    onTaskCompletion(tc) { close() }
+  }
 
   override def handleBuffer(buffer: HostMemoryBuffer, len: Long): Unit = {
-    offHeapBuffers += Tuple2(buffer, len)
-  }
-
-  def getBuffer: Array[Byte] = {
-    if (buffer == null) {
-      writeBuffers()
+    closeOnExcept(buffer) { _ =>
+      require(!closed && !recordsCreated, "Parquet writer callback after consumption")
+      require(len >= 0 && len <= buffer.getLength, "Invalid Parquet writer buffer length")
     }
-    buffer
-  }
-
-  def close(): Unit = {
-    if (buffer == null) {
-      writeBuffers()
+    // A slice retains the allocation without copying, but spills only the written bytes.
+    val usedBuffer = if (len < buffer.getLength) {
+      withResource(buffer)(_.slice(0, len))
+    } else {
+      buffer
     }
-  }
-
-  private def writeBuffers(): Unit = {
-    val toProcess = offHeapBuffers.dequeueAll(_ => true)
-    // We are making sure the input is smaller than 2gb so the parquet written should never be more
-    // than Int.MAX_SIZE.
-    val bytes = toProcess.map(_._2).sum
-
-    // for now assert bytes are less than Int.MaxValue
-    assert(bytes <= Int.MaxValue)
-    buffer = new Array(bytes.toInt)
-    try {
-      var offset: Int = 0
-      toProcess.foreach(ops => {
-        val origBuffer = ops._1
-        val len = ops._2.toInt
-        origBuffer.asByteBuffer().get(buffer, offset, len)
-        offset = offset + len
-      })
-    } finally {
-      toProcess.map(_._1).safeClose()
+    closeOnExcept(SpillableHostBuffer(usedBuffer, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)) {
+      spillable => regions += ((spillable, len))
     }
   }
-}
 
-private object ParquetCachedBatch {
-  def apply(parquetBuff: ParquetBufferConsumer): ParquetCachedBatch = {
-    new ParquetCachedBatch(parquetBuff.numRows, parquetBuff.getBuffer)
+  def records: Iterator[ParquetCachedBatch] = {
+    require(!closed && !recordsCreated, "Parquet writer output already consumed")
+    recordsCreated = true
+    val encodedSource = ParquetCachedBatchFiles.fromSpillableRegions(regions.toVector)
+    source = Some(encodedSource)
+    new Iterator[ParquetCachedBatch] {
+      private lazy val pieces = ParquetCachedBatchFiles.split(encodedSource)
+      private var returnedRows = 0L
+
+      override def hasNext: Boolean = {
+        if (closed) {
+          false
+        } else {
+          closeOnExcept(ParquetBufferConsumer.this) { _ =>
+            val more = pieces.hasNext
+            if (!more) {
+              require(returnedRows == numRows, "Parquet row groups differ from input row count")
+              close()
+            }
+            more
+          }
+        }
+      }
+
+      override def next(): ParquetCachedBatch = {
+        if (!hasNext) {
+          throw new NoSuchElementException("No more cached Parquet row groups")
+        }
+        closeOnExcept(ParquetBufferConsumer.this) { _ =>
+          val record = pieces.next()
+          returnedRows = Math.addExact(returnedRows, record.numRows.toLong)
+          if (!pieces.hasNext) {
+            require(returnedRows == numRows, "Parquet row groups differ from input row count")
+            close()
+          }
+          record
+        }
+      }
+    }
+  }
+
+  override def close(): Unit = synchronized {
+    if (!closed) {
+      closed = true
+      val buffers = source.toVector ++ regions.map(_._1).toVector
+      source = None
+      regions.clear()
+      buffers.safeClose()
+    }
   }
 }
 
@@ -174,34 +162,36 @@ case class ParquetCachedBatch(
   override def sizeInBytes: Long = buffer.length
 }
 
-/**
- * Spark wants the producer to close the batch. We have a listener in this iterator that will close
- * the batch after the task is completed
- */
-private case class CloseableColumnBatchIterator(iter: Iterator[ColumnarBatch]) extends
-    Iterator[ColumnarBatch] {
-  var cb: ColumnarBatch = _
-
-  private def closeCurrentBatch(): Unit = {
-    if (cb != null) {
-      cb.close()
-      cb = null
+object ParquetCachedBatchSerializer {
+  // The producer retries decoding and conversion together, after closing failed input.
+  private[parquet] def convertCachedTypesAndClose(table: Table,
+      attrs: Seq[Attribute]): Table = withResource(table) { table =>
+    withResource(new mutable.ArrayBuffer[ColumnVector]) { columns =>
+      for (i <- 0 until table.getNumberOfColumns) {
+        columns += ColumnCastUtil.ifTrueThenDeepConvertTypeAtoTypeB(table.getColumn(i),
+          attrs(i).dataType,
+          (dataType, cv) => dataType match {
+            case BinaryType if cv.getType == DType.STRING => true
+            case d: DecimalType if d.scale < 0 => true
+            case _ => false
+          },
+          (dataType, cv) => {
+            dataType match {
+              case BinaryType =>
+                ParquetSchemaUtils.convertStringToBinary(cv)
+              case d: DecimalType =>
+                withResource(cv.bitCastTo(DecimalUtil.createCudfDecimal(d))) {
+                  _.copyToColumnVector()
+                }
+              case _ =>
+                throw new IllegalStateException("We only cast STRING-backed BinaryType " +
+                    "and DecimalType with scale < 0")
+            }
+          }
+        )
+      }
+      new Table(columns.toArray: _*)
     }
-  }
-
-  // Don't install the callback if in a unit test
-  Option(TaskContext.get()).foreach { tc =>
-    onTaskCompletion(tc) {
-      closeCurrentBatch()
-    }
-  }
-
-  override def hasNext: Boolean = iter.hasNext
-
-  override def next(): ColumnarBatch = {
-    closeCurrentBatch()
-    cb = iter.next()
-    cb
   }
 }
 
@@ -212,7 +202,17 @@ private case class CloseableColumnBatchIterator(iter: Iterator[ColumnarBatch]) e
  */
 class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
 
-  override def supportsColumnarInput(schema: Seq[Attribute]): Boolean = true
+  override def supportsColumnarInput(schema: Seq[Attribute]): Boolean = {
+    // Cached AQE plans can insert a row-to-columnar transition. Only accept schemas the GPU
+    // converter can materialize, including nested types; use the row cache path otherwise.
+    schema.forall(attribute => GpuRowToColumnConverter.supportsType(attribute.dataType)) &&
+      // Without the SQL extension, Spark cannot install the NullType-safe CPU transition.
+      // Keep columnar input when it is installed so GPU NullType caching stays unchanged.
+      (!schema.exists(attribute =>
+        PCBSNullSafeRowToColumnarExec.containsNullType(attribute.dataType)) ||
+        SQLConf.get.getConfString(StaticSQLConf.SPARK_SESSION_EXTENSIONS.key, "")
+          .split(",").map(_.trim).contains(classOf[SQLExecPlugin].getName))
+  }
 
   override def supportsColumnarOutput(schema: StructType): Boolean = schema.fields.forall { f =>
     // only check spark b/c if we are on the GPU then we will be calling the gpu method regardless
@@ -248,12 +248,12 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
       storageLevel: StorageLevel,
       conf: SQLConf): RDD[CachedBatch] = {
 
-    val rapidsConf = new RapidsConf(conf)
     val useCompression = conf.useCompression
-    val bytesAllowedPerBatch = getBytesAllowedPerBatch(conf)
+    val bytesAllowedPerBatch = getGpuBytesAllowedPerBatch(conf)
+    val rowGroupSizeBytes = RapidsConf.PARQUET_CACHE_ROW_GROUP_SIZE_BYTES.get(conf)
     val (schemaWithUnambiguousNames, _) = getSupportedSchemaFromUnsupported(schema)
     val structSchema = schemaWithUnambiguousNames.toStructType
-    if (rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU &&
+    if (RapidsConf.SQL_ENABLED.get(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
         isSchemaSupportedByCudf(schema)) {
       def putOnGpuIfNeeded(batch: ColumnarBatch): ColumnarBatch = {
         if (!batch.column(0).isInstanceOf[GpuColumnVector]) {
@@ -283,7 +283,7 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
         } else {
           withResource(putOnGpuIfNeeded(batch)) { gpuCB =>
             compressColumnarBatchWithParquet(gpuCB, structSchema, schema.toStructType,
-              bytesAllowedPerBatch, useCompression)
+              bytesAllowedPerBatch, useCompression, rowGroupSizeBytes)
           }
         }
       })
@@ -302,17 +302,18 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
       schema: StructType,
       origSchema: StructType,
       bytesAllowedPerBatch: Long,
-      useCompression: Boolean): List[ParquetCachedBatch] = {
+      useCompression: Boolean,
+      rowGroupSizeBytes: Long): Iterator[ParquetCachedBatch] = {
     if (oldGpuCB.numRows() == 0) {
-      // return empty List of ParquetCachedBatch
-      return List.empty[ParquetCachedBatch]
+      // There is no encoded data to retain for an empty input.
+      return Iterator.empty
     }
     val estimatedRowSize = scala.Range(0, oldGpuCB.numCols()).map { idx =>
       oldGpuCB.column(idx).asInstanceOf[GpuColumnVector]
         .getBase.getDeviceMemorySize / oldGpuCB.numRows()
     }.sum
 
-    val columns = for (i <- 0 until oldGpuCB.numCols()) yield {
+    val columns = (0 until oldGpuCB.numCols()).safeMap { i =>
       val gpuVector = oldGpuCB.column(i).asInstanceOf[GpuColumnVector]
       var dataType = origSchema(i).dataType
       val v = ColumnCastUtil.ifTrueThenDeepConvertTypeAtoTypeB(gpuVector.getBase,
@@ -333,68 +334,102 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
       GpuColumnVector.from(v, schema(i).dataType)
     }
     withResource(new ColumnarBatch(columns.toArray, oldGpuCB.numRows())) { gpuCB =>
-      val rowsAllowedInBatch = (bytesAllowedPerBatch / estimatedRowSize).toInt
+      // A batch whose average row is larger than the budget still gets one row per slice.
+      val rowsAllowedInBatch = math.max(1, (bytesAllowedPerBatch / estimatedRowSize).toInt)
       val splitIndices = scala.Range(rowsAllowedInBatch, gpuCB.numRows(), rowsAllowedInBatch)
-      val buffers = new ListBuffer[ParquetCachedBatch]
-      if (splitIndices.nonEmpty) {
-        val splitVectors = new ListBuffer[Array[ColumnVector]]
-        try {
-          for (index <- 0 until gpuCB.numCols()) {
-            splitVectors +=
-                gpuCB.column(index).asInstanceOf[GpuColumnVector].getBase.split(splitIndices: _*)
-          }
+      val buffers = new ListBuffer[ParquetBufferConsumer]
+      closeOnExcept(buffers) { _ =>
+        if (splitIndices.nonEmpty) {
+          val splitVectors = new ListBuffer[Array[ColumnVector]]
+          try {
+            for (index <- 0 until gpuCB.numCols()) {
+              splitVectors +=
+                  gpuCB.column(index).asInstanceOf[GpuColumnVector].getBase.split(splitIndices: _*)
+            }
 
-          // Splitting the table
-          // e.g. T0 = {col1, col2,...,coln} => split columns into 'm' cols =>
-          // T00= {splitCol1(0), splitCol2(0),...,splitColn(0)}
-          // T01= {splitCol1(1), splitCol2(1),...,splitColn(1)}
-          // ...
-          // T0m= {splitCol1(m), splitCol2(m),...,splitColn(m)}
-          def makeTableForIndex(i: Int): Table = {
-            val columns = splitVectors.indices.map(j => splitVectors(j)(i))
-            new Table(columns: _*)
-          }
+            // Splitting the table
+            // e.g. T0 = {col1, col2,...,coln} => split columns into 'm' cols =>
+            // T00= {splitCol1(0), splitCol2(0),...,splitColn(0)}
+            // T01= {splitCol1(1), splitCol2(1),...,splitColn(1)}
+            // ...
+            // T0m= {splitCol1(m), splitCol2(m),...,splitColn(m)}
+            def makeTableForIndex(i: Int): Table = {
+              val columns = splitVectors.indices.map(j => splitVectors(j)(i))
+              new Table(columns: _*)
+            }
 
-          for (i <- splitVectors.head.indices) {
-            withResource(makeTableForIndex(i)) { table =>
-              val buffer = writeTableToCachedBatch(table, schema, useCompression)
-              buffers += ParquetCachedBatch(buffer)
+            for (i <- splitVectors.head.indices) {
+              withResource(makeTableForIndex(i)) { table =>
+                val buffer = writeTableToCachedBatch(table, schema, useCompression,
+                  rowGroupSizeBytes)
+                buffers += buffer
+              }
+            }
+          } finally {
+            splitVectors.foreach(array => array.safeClose())
+          }
+        } else {
+          withResource(GpuColumnVector.from(gpuCB)) { table =>
+            val buffer = writeTableToCachedBatch(table, schema, useCompression, rowGroupSizeBytes)
+            buffers += buffer
+          }
+        }
+        val encoded = buffers.iterator.flatMap(_.records)
+        new Iterator[ParquetCachedBatch] with AutoCloseable {
+          private var closed = false
+
+          override def hasNext: Boolean = {
+            if (closed) {
+              false
+            } else {
+              closeOnExcept(this) { _ =>
+                val more = encoded.hasNext
+                if (!more) close()
+                more
+              }
             }
           }
-        } finally {
-          splitVectors.foreach(array => array.safeClose())
-        }
-      } else {
-        withResource(GpuColumnVector.from(gpuCB)) { table =>
-          val buffer = writeTableToCachedBatch(table, schema, useCompression)
-          buffers += ParquetCachedBatch(buffer)
+
+          override def next(): ParquetCachedBatch = closeOnExcept(this) { _ => encoded.next() }
+
+          override def close(): Unit = {
+            if (!closed) {
+              closed = true
+              buffers.safeClose()
+            }
+          }
         }
       }
-      buffers.toList
     }
   }
 
   def getParquetWriterOptions(
       useCompression: Boolean,
-      schema: StructType): ParquetWriterOptions = {
+      schema: StructType,
+      rowGroupSizeBytes: Long): ParquetWriterOptions = {
     val compressionType = if (useCompression) CompressionType.SNAPPY else CompressionType.NONE
     SchemaUtils
         .writerOptionsFromSchema(ParquetWriterOptions.builder(), schema, nullable = false,
           writeInt96 = false)
         .withCompressionType(compressionType)
+        // Keep cache records small while encoding the large GPU input only once.
+        .withRowGroupSizeBytes(rowGroupSizeBytes)
         .withStatisticsFrequency(StatisticsFrequency.ROWGROUP).build()
   }
 
   private def writeTableToCachedBatch(
       table: Table,
       schema: StructType,
-      useCompression: Boolean): ParquetBufferConsumer = {
+      useCompression: Boolean,
+      rowGroupSizeBytes: Long): ParquetBufferConsumer = {
     val buffer = new ParquetBufferConsumer(table.getRowCount.toInt)
-    val opts = getParquetWriterOptions(useCompression, schema)
-    withResource(Table.writeParquetChunked(opts, buffer)) { writer =>
-      writer.write(table)
+    val opts = getParquetWriterOptions(useCompression, schema, rowGroupSizeBytes)
+    closeOnExcept(buffer) { _ =>
+      withResource(Table.writeParquetChunked(opts, buffer)) { writer =>
+        writer.write(table)
+      }
+      buffer
     }
-    buffer
   }
 
   /**
@@ -431,67 +466,91 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
       input,
       cachedSchemaWithNames,
       selectedSchemaWithNames,
-      selectedAttributes)
+      selectedAttributes,
+      conf)
   }
 
   private def convertCachedBatchToColumnarInternal(
       input: RDD[CachedBatch],
       cacheAttributes: Seq[Attribute],
       selectedAttributes: Seq[Attribute],
-      originalSelectedAttributes: Seq[Attribute]): RDD[ColumnarBatch] = {
+      originalSelectedAttributes: Seq[Attribute],
+      conf: SQLConf): RDD[ColumnarBatch] = {
 
-    val cbRdd: RDD[ColumnarBatch] = input.map {
-      case parquetCB: ParquetCachedBatch if parquetCB.sizeInBytes == 0 =>
-        GpuSemaphore.acquireIfNecessary(TaskContext.get())
-        // If the buffer is empty, we have cached a batch with no columns, we don't need to decode
-        // it, instead just return a ColumnarBatch with only rows
-        withResource(new GpuColumnarBatchBuilder(originalSelectedAttributes.toStructType,
-          parquetCB.numRows)) {
-          builder => builder.build(parquetCB.numRows)
+    val targetBytes = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
+    val readerMemoryBytes = if (RapidsConf.isLimitChunkedReaderMemoryUsage(conf)) {
+      (RapidsConf.CHUNKED_READER_MEMORY_USAGE_RATIO.get(conf) * targetBytes).toLong
+    } else {
+      0L
+    }
+    val outputTypes = originalSelectedAttributes.map(_.dataType).toArray
+
+    input.mapPartitions { records =>
+      val options = ParquetOptions.builder()
+        .includeColumn(selectedAttributes.map(_.name).asJavaCollection).build()
+      val reader = new ParquetCachedBatchReader(records, selectedAttributes.toStructType, options,
+        targetBytes, readerMemoryBytes,
+        table => ParquetCachedBatchSerializer.convertCachedTypesAndClose(
+          table, originalSelectedAttributes))
+      new GpuColumnarBatchIterator(true) {
+        private var current: Option[GpuColumnarBatchIterator] = None
+        private var closed = false
+
+        private def closeCurrent(): Unit = {
+          val previous = current
+          current = None
+          previous.toSeq.safeClose()
         }
-      case parquetCB: ParquetCachedBatch =>
-        GpuSemaphore.acquireIfNecessary(TaskContext.get())
-        val parquetOptions = ParquetOptions.builder()
-            .includeColumn(selectedAttributes.map(_.name).asJavaCollection).build()
-        val table = try {
-          Table.readParquet(parquetOptions, parquetCB.buffer, 0, parquetCB.sizeInBytes)
-        } catch {
-          case e: Exception =>
-            throw new IOException("Error when processing file " +
-                s"[range: 0-${parquetCB.sizeInBytes}]", e)
-        }
-        withResource(table) { table =>
-          withResource {
-            for (i <- 0 until table.getNumberOfColumns) yield {
-              ColumnCastUtil.ifTrueThenDeepConvertTypeAtoTypeB(table.getColumn(i),
-                originalSelectedAttributes(i).dataType,
-                (dataType, _) => dataType match {
-                  case d: DecimalType if d.scale < 0 => true
-                  case _ => false
-                },
-                (dataType, cv) => {
-                  dataType match {
-                    case d: DecimalType =>
-                      withResource(cv.bitCastTo(DecimalUtil.createCudfDecimal(d))) {
-                        _.copyToColumnVector()
+
+        override def hasNext: Boolean = {
+          if (closed) {
+            false
+          } else {
+            closeOnExcept(this) { _ =>
+              while (!current.exists(_.hasNext) && reader.hasNext) {
+                closeCurrent()
+                // Materialized logical-file inputs stay pinned until the native reader closes.
+                GpuSemaphore.acquireIfNecessary(TaskContext.get())
+                current = Some(withResource(reader.next()) { batch =>
+                  batch.producer match {
+                    case None =>
+                      withResource(new GpuColumnarBatchBuilder(
+                          originalSelectedAttributes.toStructType, batch.numRows)) { builder =>
+                        new SingleGpuColumnarBatchIterator(builder.build(batch.numRows))
                       }
-                    case _ =>
-                      throw new IllegalStateException("We don't cast any type besides Decimal " +
-                          "with scale < 0")
+                    case Some(producer) =>
+                      // Drain all native state before an RDD iterator may release the semaphore.
+                      // Keep the wrapper so range batching cannot stream this cache reader.
+                      CachedGpuBatchIterator(GpuDataProducer.wrap(producer)(identity[Table]),
+                        outputTypes)
                   }
-                }
-              )
-            }
-          } { col =>
-            withResource(new Table(col: _*)) { t =>
-              GpuColumnVector.from(t, originalSelectedAttributes.map(_.dataType).toArray)
+                })
+              }
+              val more = current.exists(_.hasNext)
+              if (!more) close()
+              more
             }
           }
         }
-      case _ =>
-        throw new IllegalStateException("I don't know how to convert this batch")
+
+        override def next(): ColumnarBatch = {
+          if (!hasNext) throw new NoSuchElementException("No more cached Parquet batches")
+          closeOnExcept(this) { _ =>
+            GpuSemaphore.acquireIfNecessary(TaskContext.get())
+            current.get.next()
+          }
+        }
+
+        override def doClose(): Unit = {
+          if (!closed) {
+            closed = true
+            val resources: Seq[AutoCloseable] = current.toSeq :+ reader
+            current = None
+            resources.safeClose()
+          }
+        }
+      }
     }
-    cbRdd
   }
 
   private def getSelectedSchemaFromCachedSchema(
@@ -526,13 +585,12 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
             s"Expected ParquetCachedBatch but got ${other.getClass}")
       }
     }
-    val rapidsConf = new RapidsConf(conf)
     val (cachedSchemaWithNames, selectedSchemaWithNames) =
       getSupportedSchemaFromUnsupported(cacheAttributes, selectedAttributes)
-    if (rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU &&
+    if (RapidsConf.SQL_ENABLED.get(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
         isSchemaSupportedByCudf(cachedSchemaWithNames)) {
       val batches = convertCachedBatchToColumnarInternal(input, cachedSchemaWithNames,
-        selectedSchemaWithNames, selectedAttributes)
+        selectedSchemaWithNames, selectedAttributes, conf)
       val cbRdd = batches.map(batch => {
         withResource(batch) { gpuBatch =>
           val cols = GpuColumnVector.extractColumns(gpuBatch)
@@ -738,7 +796,7 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
               } else {
                 newRow.setInterval(index, interval)
               }
-            case d: DecimalType =>
+            case d: DecimalType if d.scale < 0 =>
               if (row.isNullAt(index)) {
                 newRow.setDecimal(index, null, d.precision)
               } else {
@@ -794,18 +852,26 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
           val listBuffer = new ListBuffer[InternalRow]()
           val supportedSchema =
             PCBSSchemaHelper.getSupportedDataType(dataType).asInstanceOf[StructType]
-          arrayData.foreach(supportedSchema, (_, data) => {
-            val structRow =
-              handleStruct(data.asInstanceOf[InternalRow], s, s)
-            listBuffer += structRow.copy()
+          arrayData.foreach(supportedSchema, (i, data) => {
+            if (arrayData.isNullAt(i)) {
+              listBuffer += null
+            } else {
+              val structRow =
+                handleStruct(data.asInstanceOf[InternalRow], s, s)
+              listBuffer += structRow.copy()
+            }
           })
           new GenericArrayData(listBuffer)
 
         case ArrayType(elementType, _) =>
           val arrayList = new ListBuffer[Any]()
           scala.Range(0, arrayData.numElements()).foreach { i =>
-            val subArrayData = arrayData.getArray(i)
-            arrayList.append(handleArray(elementType, subArrayData))
+            if (arrayData.isNullAt(i)) {
+              arrayList.append(null)
+            } else {
+              val subArrayData = arrayData.getArray(i)
+              arrayList.append(handleArray(elementType, subArrayData))
+            }
           }
           new GenericArrayData(arrayList)
 
@@ -813,8 +879,12 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
           val mapList =
             new ListBuffer[Any]()
           scala.Range(0, arrayData.numElements()).foreach { i =>
-            val mapData = arrayData.getMap(i)
-            mapList.append(handleMap(m.keyType, m.valueType, mapData))
+            if (arrayData.isNullAt(i)) {
+              mapList.append(null)
+            } else {
+              val mapData = arrayData.getMap(i)
+              mapList.append(handleMap(m.keyType, m.valueType, mapData))
+            }
           }
           new GenericArrayData(mapList)
 
@@ -884,10 +954,16 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
             List(new ColumnarBatch(null, cachedBatch.numRows)).iterator
           } else {
             new ShimCurrentBatchIterator(
-              cachedBatch,
-              conf,
-              selectedAttributes,
-              options, hadoopConf)
+              new ByteArrayInputFile(cachedBatch.buffer),
+              conf, selectedAttributes, options, hadoopConf,
+              ParquetTimestampNTZShims.setupTimestampNTZConfig _,
+              ParquetCVShims.newParquetCV _,
+              (column, required, pages, writerVersion) => RapidsVectorizedColumnReader(
+                column, required, pages, null,
+                LegacyBehaviorPolicyShim.CORRECTED_STR,
+                LegacyBehaviorPolicyShim.EXCEPTION_STR,
+                LegacyBehaviorPolicyShim.EXCEPTION_STR,
+                null, writerVersion))
           }
         }
       }
@@ -896,7 +972,18 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
         // go over the batch and get the next non-degenerate iterator
         // and return if it hasNext
         while ((iter == null || !iter.hasNext) && cbIter.hasNext) {
+          iter match {
+            case closeable: AutoCloseable => closeable.close()
+            case _ =>
+          }
           iter = getIterator
+        }
+        if (iter != null && !iter.hasNext) {
+          iter match {
+            case closeable: AutoCloseable => closeable.close()
+            case _ =>
+          }
+          iter = null
         }
         iter != null && iter.hasNext
       }
@@ -925,6 +1012,29 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
     (gpuBatchSize - approxMetaDataSizeBytes).toLong
   }
 
+  // A slice's Parquet output is copied into one Java array, so the GPU writer's budget stays
+  // 10 MiB below 2 GiB however large batchSizeBytes is. The CPU writer keeps its own budget.
+  private val maxGpuBytesAllowedPerBatch = 2L * 1024 * 1024 * 1024 - 10L * 1024 * 1024
+
+  private def getGpuBytesAllowedPerBatch(conf: SQLConf): Long =
+    math.min(getBytesAllowedPerBatch(conf), maxGpuBytesAllowedPerBatch)
+
+  /** The row entry's cached batches for a schema with no columns: row counts only. */
+  private def zeroColumnBatches(iter: Iterator[InternalRow]): Iterator[CachedBatch] = {
+    new Iterator[CachedBatch] {
+      override def hasNext: Boolean = iter.hasNext
+
+      override def next(): CachedBatch = {
+        var rows = 0
+        while (rows < Int.MaxValue && iter.hasNext) {
+          iter.next()
+          rows += 1
+        }
+        ParquetCachedBatch(rows, new Array[Byte](0))
+      }
+    }
+  }
+
   /**
    * This is a private helper class to return Iterator to convert InternalRow or ColumnarBatch to
    * CachedBatch. There is no type checking so if the type of T is anything besides InternalRow
@@ -942,7 +1052,8 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
       sharedConf: Broadcast[Map[String, String]]) {
 
     val conf: SQLConf = getConfFromMap(sharedConf)
-    val bytesAllowedPerBatch = getBytesAllowedPerBatch(conf)
+    val bytesAllowedPerBatch = math.min(getBytesAllowedPerBatch(conf),
+      RapidsConf.PARQUET_CACHE_ROW_GROUP_SIZE_BYTES.get(conf))
     val hadoopConf: Configuration = getHadoopConf(cachedAttributes.toStructType, conf)
 
     def getInternalRowToCachedBatchIterator: Iterator[CachedBatch] = {
@@ -954,9 +1065,7 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
     }
 
     /**
-     * This class produces an Iterator[CachedBatch] from Iterator[InternalRow]. This is a n-1
-     * relationship. Each partition represents a single parquet file, so we encode it
-     * and return the CachedBatch when next is called.
+     * This class produces small Parquet CachedBatches from an Iterator[InternalRow].
      */
     class InternalRowToCachedBatchIterator extends Iterator[CachedBatch]() with AutoCloseable {
 
@@ -1063,139 +1172,138 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
         }
       }
 
+      private lazy val cachedBatches = if (cachedAttributes.isEmpty) {
+        zeroColumnBatches(getIterator)
+      } else {
+        convertRowIteratorToCachedBatch(getIterator)
+      }
+
       override def hasNext: Boolean = {
-        if (queue.isEmpty && !iter.hasNext) {
+        val hasMore = cachedBatches.hasNext
+        if (!hasMore) {
           // iterator has exhausted, we should clean up
           close()
         }
-        queue.nonEmpty || iter.hasNext
+        hasMore
       }
 
-      private val queue = new mutable.Queue[CachedBatch]()
-
-      //estimate the size of a row
-      val estimatedSize: Int = cachedAttributes.map { attr =>
-        attr.dataType.defaultSize
-      }.sum
-
-      override def next(): CachedBatch = {
-        if (queue.isEmpty) {
-          queue ++= convertRowIteratorToCachedBatch(getIterator)
-        }
-        if (!queue.isEmpty) {
-          queue.dequeue()
-        } else {
-          throw new IllegalStateException("Encountered an empty batch")
-        }
-      }
+      override def next(): CachedBatch = cachedBatches.next()
 
       protected def convertRowIteratorToCachedBatch(
-          rowIterator: Iterator[InternalRow]): mutable.Queue[CachedBatch] = {
-        val queue = new mutable.Queue[CachedBatch]()
-        // to store a row if we have read it but there is no room in the parquet file to put it
-        // we will put it in the next CachedBatch
-        var leftOverRow: Option[InternalRow] = None
-        while (rowIterator.hasNext || leftOverRow.nonEmpty) {
-          // Each partition will be a single parquet file
+          rowIterator: Iterator[InternalRow]): Iterator[CachedBatch] = new Iterator[CachedBatch] {
+        override def hasNext: Boolean = rowIterator.hasNext
+
+        override def next(): CachedBatch = {
+          if (!hasNext) {
+            throw new IllegalStateException("Encountered an empty batch")
+          }
           var rows = 0
-          // at least a single block
-          val stream = new ByteArrayOutputStream(ByteArrayOutputFile.BLOCK_SIZE)
+          // Allow ordinary row/footer overshoot without growing the stream. With the default
+          // target this stays below 8 MiB, including the array header (8 MiB itself is humongous).
+          val streamHeadroom = 256L * 1024
+          val stream = new ByteArrayOutputStream(math.min(ByteArrayOutputFile.BLOCK_SIZE.toLong,
+            bytesAllowedPerBatch + streamHeadroom).toInt)
           val outputFile: OutputFile = new ByteArrayOutputFile(stream)
           conf.setConfString(SparkShimImpl.parquetRebaseWriteKey,
             LegacyBehaviorPolicyShim.CORRECTED_STR)
-          if (cachedAttributes.isEmpty) {
-            // The schema is empty, most probably it is because of the edge case where there
-            // are no columns in the Dataframe but has rows so let's create an empty CachedBatch
-            // with rows
-            queue += new ParquetCachedBatch(rowIterator.size, new Array[Byte](0))
-            return queue
-          }
           val recordWriter = SQLConf.withExistingConf(conf) {
             parquetOutputFileFormat.getRecordWriter(outputFile, hadoopConf)
           }
-          var totalSize = 0
-          while ((rowIterator.hasNext || leftOverRow.nonEmpty)
-            && totalSize < bytesAllowedPerBatch) {
-
-            val row = if (leftOverRow.nonEmpty) {
-              val a = leftOverRow.get
-              leftOverRow = None // reset value
-              a
-            } else {
-              rowIterator.next()
-            }
-            totalSize += {
-              row match {
-                case r: UnsafeRow =>
-                  r.getSizeInBytes
-                case _ =>
-                  estimatedSize
-              }
-            }
-            if (totalSize <= bytesAllowedPerBatch) {
+          withResource(recordWriter) { writer =>
+            // Cap input value bytes, counted during Spark's existing write traversal for every
+            // row representation. Uncompressed Parquet output is normally comparable or smaller,
+            // but getDataSize alone omits dictionaries added at close (also for fixed-width
+            // columns), letting clustered keys add several MiB beyond the default ~7.5 MiB target.
+            // This target addresses cache-reload heap pressure from retaining many whole records;
+            // crossing 8 MiB makes a byte array humongous with 16 MiB G1 regions. It is not a hard
+            // file-size guarantee: one whole row, levels, page headers and footer can overshoot.
+            // Input sizing avoids dictionary estimates or changing Parquet's encoding policy, at
+            // the cost of more, smaller records for highly compressible data. Keep getDataSize as
+            // an additional guard for encoding overhead, but sample its column walk rather than
+            // run it per row. The input counter itself is O(1) to read.
+            val maxRowsBetweenChecks = 128L
+            var interval = 1L
+            var nextSizeCheck = 1L
+            var lastSize = 0L
+            var lastRows = 0L
+            var remaining = bytesAllowedPerBatch
+            var underBudget = true
+            while (rows < Int.MaxValue && underBudget && rowIterator.hasNext) {
+              writer.write(null, rowIterator.next())
               rows += 1
-              if (rows < 0) {
-                throw new IllegalStateException("CachedBatch doesn't support rows larger " +
-                  "than Int.MaxValue")
+              val valueBytes = writer.getWrittenValueBytes
+              underBudget = valueBytes < bytesAllowedPerBatch
+              if (underBudget && rows >= nextSizeCheck) {
+                val size = writer.getDataSize
+                underBudget = size < bytesAllowedPerBatch
+                if (underBudget) {
+                  remaining = bytesAllowedPerBatch - size
+                  val cumulative = size.toDouble / rows
+                  val recent = (size - lastSize).toDouble / (rows - lastRows)
+                  val rowBytes = math.max(1.0, math.max(cumulative, recent))
+                  val rowsUntilTarget = (remaining / rowBytes / 2).toLong
+                  interval = math.max(1L,
+                    math.min(rowsUntilTarget, math.min(interval * 2, maxRowsBetweenChecks)))
+                  lastSize = size
+                  lastRows = rows
+                  nextSizeCheck = rows.toLong + interval
+                }
               }
-              recordWriter.write(null, row)
-            } else {
-              leftOverRow = Some(if (row.isInstanceOf[UnsafeRow]) {
-                row.copy()
-              } else {
-                row
-              })
             }
           }
-          // passing null as context isn't used in this method
-          recordWriter.close(null)
-          queue += ParquetCachedBatch(rows, stream.toByteArray)
+          ParquetCachedBatch(rows, stream.toByteArray)
         }
-        queue
       }
     }
 
     /**
-     * This class produces an Iterator[CachedBatch] from Iterator[ColumnarBatch]. This is a 1-1
-     * relationship. Each ColumnarBatch is converted to a single ParquetCachedBatch when next()
-     * is called on this iterator
+     * This class produces cached records from host columnar batches using the CPU row writer.
+     * A columnar batch may produce multiple records under the cache byte budget.
      */
     class ColumnarBatchToCachedBatchIterator extends InternalRowToCachedBatchIterator
         with AutoCloseable {
-      val hostBatches = new ListBuffer[ColumnarBatch]()
+      // Spark owns CPU input vectors and may reuse them. Only retain our own GPU-to-host copy.
+      private var ownedHostBatch: Option[ColumnarBatch] = None
 
-      // Don't install the callback if in a unit test
-      Option(TaskContext.get()).foreach { tc =>
-        onTaskCompletion(tc) {
-          hostBatches.foreach(_.close())
-          hostBatches.clear()
-          close()
-        }
+      Option(TaskContext.get()).foreach(tc => onTaskCompletion(tc) { close() })
+
+      override def next(): CachedBatch = closeOnExcept(this)(_ => myIter.next())
+
+      override def hasNext: Boolean = closeOnExcept(this) { _ =>
+        val more = myIter.hasNext
+        if (!more) close()
+        more
       }
 
-      override def next(): CachedBatch = myIter.next()
-
-      override def hasNext: Boolean = myIter.hasNext
-
-      val myIter = iter.asInstanceOf[Iterator[ColumnarBatch]].flatMap { batch =>
-        val hostBatch = if (batch.column(0).isInstanceOf[GpuColumnVector]) {
-          withResource(batch) { batch =>
-            new ColumnarBatch(batch.safeMap(_.copyToHost()).toArray, batch.numRows())
-          }
-        } else {
-          batch
-        }
-        hostBatches += hostBatch
+      private val myIter = iter.asInstanceOf[Iterator[ColumnarBatch]].flatMap { batch =>
         if (batch.numCols() == 0) {
-          List(ParquetCachedBatch(batch.numRows(), new Array[Byte](0)))
+          Iterator.single(ParquetCachedBatch(batch.numRows(), new Array[Byte](0)))
         } else {
-          convertRowIteratorToCachedBatch(hostBatch.rowIterator().asScala).toList
+          val hostBatch = if (batch.column(0).isInstanceOf[GpuColumnVector]) {
+            val copy = withResource(batch) { batch =>
+              new ColumnarBatch(batch.safeMap(_.copyToHost()).toArray, batch.numRows())
+            }
+            ownedHostBatch = Some(copy)
+            copy
+          } else {
+            batch
+          }
+          val records = convertRowIteratorToCachedBatch(hostBatch.rowIterator().asScala)
+          new Iterator[CachedBatch] {
+            override def hasNext: Boolean = {
+              val more = records.hasNext
+              if (!more) ColumnarBatchToCachedBatchIterator.this.close()
+              more
+            }
+            override def next(): CachedBatch = records.next()
+          }
         }
       }
 
       override def close(): Unit = {
-        hostBatches.foreach(_.close())
-        hostBatches.clear()
+        val previous = ownedHostBatch
+        ownedHostBatch = None
+        previous.foreach(batch => withResource(batch)(_ => ()))
       }
     }
   }
@@ -1283,24 +1391,30 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
       storageLevel: StorageLevel,
       conf: SQLConf): RDD[CachedBatch] = {
 
-    val rapidsConf = new RapidsConf(conf)
     val useCompression = conf.useCompression
-    val bytesAllowedPerBatch = getBytesAllowedPerBatch(conf)
     val (schemaWithUnambiguousNames, _) = getSupportedSchemaFromUnsupported(schema)
-    if (rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU &&
+    if (RapidsConf.SQL_ENABLED.get(conf) && RapidsConf.isSqlExecuteOnGPU(conf) &&
         isSchemaSupportedByCudf(schema)) {
       val structSchema = schemaWithUnambiguousNames.toStructType
-      val converters = new GpuRowToColumnConverter(structSchema)
-      val batchSizeBytes = rapidsConf.gpuTargetBatchSizeBytes
-      val enableR2cRetry = rapidsConf.isR2cRetryEnabled
-      val columnarBatchRdd = input.mapPartitions(iter => {
-        new RowToColumnarIterator(iter, structSchema, RequireSingleBatch, batchSizeBytes,
-        converters, enableR2cRetry)
-      })
-      columnarBatchRdd.flatMap(cb => {
-        withResource(cb)(cb => compressColumnarBatchWithParquet(cb, structSchema,
-          schema.toStructType, bytesAllowedPerBatch, useCompression))
-      })
+      if (structSchema.isEmpty) {
+        input.mapPartitions(zeroColumnBatches)
+      } else {
+        val bytesAllowedPerBatch = getGpuBytesAllowedPerBatch(conf)
+        val rowGroupSizeBytes = RapidsConf.PARQUET_CACHE_ROW_GROUP_SIZE_BYTES.get(conf)
+        val converters = new GpuRowToColumnConverter(structSchema)
+        // This only sizes each batch's builders. The goal sets no size target: a partition stays
+        // one batch unless the iterator has to split it, as at a column's size limit.
+        val initialBuilderBytes = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
+        val enableR2cRetry = RapidsConf.ENABLE_R2C_RETRY.get(conf)
+        val columnarBatchRdd = input.mapPartitions(iter => {
+          new RowToColumnarIterator(iter, structSchema, TargetSize(Long.MaxValue),
+            initialBuilderBytes, converters, enableR2cRetry)
+        })
+        columnarBatchRdd.flatMap(cb => {
+          withResource(cb)(cb => compressColumnarBatchWithParquet(cb, structSchema,
+            schema.toStructType, bytesAllowedPerBatch, useCompression, rowGroupSizeBytes))
+        })
+      }
     } else {
       val broadcastedConf = SparkSession.active.sparkContext.broadcast(conf.getAllConfs)
       input.mapPartitions {
@@ -1316,62 +1430,5 @@ class ParquetCachedBatchSerializer extends GpuCachedBatchSerializer {
       cachedAttributes: Seq[Attribute]): (Int, Iterator[CachedBatch]) => Iterator[CachedBatch] = {
     //essentially a noop
     (_: Int, b: Iterator[CachedBatch]) => b
-  }
-}
-
-/**
- * Similar to ParquetFileFormat
- */
-private[rapids] class ParquetOutputFileFormat {
-
-  @scala.annotation.nowarn(
-    "msg=constructor .* in class .* is deprecated"
-  )
-  def getRecordWriter(output: OutputFile, conf: Configuration): RecordWriter[Void, InternalRow] = {
-    import ParquetOutputFormat._
-
-    val blockSize = getLongBlockSize(conf)
-    val maxPaddingSize =
-      conf.getInt(MAX_PADDING_BYTES, ParquetWriter.MAX_PADDING_SIZE_DEFAULT)
-    val validating = getValidation(conf)
-
-    val writeSupport = new ParquetWriteSupport().asInstanceOf[WriteSupport[InternalRow]]
-    val init = writeSupport.init(conf): @scala.annotation.nowarn(
-      "cat=deprecation&msg=method init in class WriteSupport is deprecated"
-    )
-    val writer = new ParquetFileWriter(output, init.getSchema,
-      Mode.CREATE, blockSize, maxPaddingSize)
-    writer.start()
-
-    val writerVersion =
-      ParquetProperties.WriterVersion.fromString(conf.get(ParquetOutputFormat.WRITER_VERSION,
-        ParquetProperties.WriterVersion.PARQUET_1_0.toString))
-
-    val codecFactory = new CodecFactory(conf, getPageSize(conf))
-
-    new ParquetRecordWriter[InternalRow](writer, writeSupport, init.getSchema,
-      init.getExtraMetaData, blockSize, getPageSize(conf),
-      codecFactory.getCompressor(CompressionCodecName.UNCOMPRESSED), getDictionaryPageSize(conf),
-      getEnableDictionary(conf), validating, writerVersion,
-      ParquetOutputFileFormat.getMemoryManager(conf))
-
-  }
-}
-
-private object ParquetOutputFileFormat {
-  var memoryManager: MemoryManager = _
-  val DEFAULT_MEMORY_POOL_RATIO: Float = 0.95f
-  val DEFAULT_MIN_MEMORY_ALLOCATION: Long = 1 * 1024 * 1024 // 1MB
-
-  def getMemoryManager(conf: Configuration): MemoryManager = {
-    synchronized {
-      if (memoryManager == null) {
-        import ParquetOutputFormat._
-        val maxLoad = conf.getFloat(MEMORY_POOL_RATIO, DEFAULT_MEMORY_POOL_RATIO)
-        val minAllocation = conf.getLong(MIN_MEMORY_ALLOCATION, DEFAULT_MIN_MEMORY_ALLOCATION)
-        memoryManager = new MemoryManager(maxLoad, minAllocation)
-      }
-    }
-    memoryManager
   }
 }

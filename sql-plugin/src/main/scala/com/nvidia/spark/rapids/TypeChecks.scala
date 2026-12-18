@@ -25,99 +25,6 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, UnaryEx
 import org.apache.spark.sql.types._
 
 /**
- * The level of support that the plugin has for a given type.  Used for documentation generation.
- */
-sealed abstract class SupportLevel {
-  def htmlTag: String
-  def text: String
-}
-
-/**
- * N/A neither spark nor the plugin supports this.
- */
-object NotApplicable extends SupportLevel {
-  override def htmlTag: String = "<td> </td>"
-  override def text: String = "NA"
-}
-
-/**
- * Spark supports this but the plugin does not.
- */
-object NotSupported extends SupportLevel {
-  override def htmlTag: String = s"<td><b>$text</b></td>"
-  override def text: String = "NS"
-}
-
-/**
- * Both Spark and the plugin support this.
- */
-class Supported() extends SupportLevel {
-  override def htmlTag: String = s"<td>$text</td>"
-  override def text: String = "S"
-}
-
-/**
- * The plugin partially supports this type.
- * @param missingChildTypes child types that are not supported
- * @param needsLitWarning true if we need to warn that we only support a literal value when Spark
- *                        does not.
- * @param note any other notes we want to include about not complete support.
- */
-class PartiallySupported(
-    val missingChildTypes: TypeEnum.ValueSet = TypeEnum.ValueSet(),
-    val needsLitWarning: Boolean = false,
-    val note: Option[String] = None) extends SupportLevel {
-  override def htmlTag: String = {
-    val typeStr = if (missingChildTypes.isEmpty) {
-      None
-    } else {
-      Some("unsupported child types " + missingChildTypes.mkString(", "))
-    }
-    val litOnly = if (needsLitWarning) {
-      Some("Literal value only")
-    } else {
-      None
-    }
-    val extraInfo = (note.toSeq ++ litOnly.toSeq ++ typeStr.toSeq).mkString(";<br/>")
-    val allText = s"$text<br/>$extraInfo"
-    s"<td><em>$allText</em></td>"
-  }
-
-  // don't include the extra info in the supported text field for now
-  // as the qualification tool doesn't use it
-  override def text: String = "PS"
-}
-
-/**
- * The Supported Types. The TypeSig API should be preferred for this, except in a few cases when
- * TypeSig asks for a TypeEnum.
- */
-object TypeEnum extends Enumeration {
-  type TypeEnum = Value
-
-  val BOOLEAN: Value = Value
-  val BYTE: Value = Value
-  val SHORT: Value = Value
-  val INT: Value = Value
-  val LONG: Value = Value
-  val FLOAT: Value = Value
-  val DOUBLE: Value = Value
-  val DATE: Value = Value
-  val TIMESTAMP: Value = Value
-  val STRING: Value = Value
-  val DECIMAL: Value = Value
-  val NULL: Value = Value
-  val BINARY: Value = Value
-  val CALENDAR: Value = Value
-  val ARRAY: Value = Value
-  val MAP: Value = Value
-  val STRUCT: Value = Value
-  val UDT: Value = Value
-  val DAYTIME: Value = Value
-  val YEARMONTH: Value = Value
-}
-
-/**
  * A type signature. This is a bit limited in what it supports right now, but can express
  * a set of base types and a separate set of types that can be nested under the base types
  * (child types). It can also express if a particular base type has to be a literal or not.
@@ -301,6 +208,7 @@ final class TypeSig private(
     case _: StructType => litOnlyTypes.contains(TypeEnum.STRUCT)
     case _: DayTimeIntervalType => litOnlyTypes.contains(TypeEnum.DAYTIME)
     case _: YearMonthIntervalType => litOnlyTypes.contains(TypeEnum.YEARMONTH)
+    case dt if GpuColumnVector.isVariantType(dt) => litOnlyTypes.contains(TypeEnum.VARIANT)
     case _ => false
   }
 
@@ -338,6 +246,7 @@ final class TypeSig private(
         }
       case _: DayTimeIntervalType => check.contains(TypeEnum.DAYTIME)
       case _: YearMonthIntervalType => check.contains(TypeEnum.YEARMONTH)
+      case dt if GpuColumnVector.isVariantType(dt) => check.contains(TypeEnum.VARIANT)
       case _ => false
     }
 
@@ -426,6 +335,8 @@ final class TypeSig private(
         basicNotSupportedMessage(dataType, TypeEnum.DAYTIME, check, isChild)
       case _: YearMonthIntervalType =>
         basicNotSupportedMessage(dataType, TypeEnum.YEARMONTH, check, isChild)
+      case dt if GpuColumnVector.isVariantType(dt) =>
+        basicNotSupportedMessage(dataType, TypeEnum.VARIANT, check, isChild)
       case _ => Seq(withChild(isChild, s"$dataType is not supported"))
     }
 
@@ -452,7 +363,7 @@ final class TypeSig private(
         note = if (note.isEmpty) {
           Some(msg)
         } else {
-          Some(note.get + ";<br/>" + msg)
+          Some(note.get + SupportedOpsDocs.HTML_NOTE_SEP + msg)
         }
       }
 
@@ -461,7 +372,7 @@ final class TypeSig private(
         note = if (note.isEmpty) {
           Some(msg)
         } else {
-          Some(note.get + ";<br/>" + msg)
+          Some(note.get + SupportedOpsDocs.HTML_NOTE_SEP + msg)
         }
       }
 
@@ -474,7 +385,7 @@ final class TypeSig private(
             note = if (note.isEmpty) {
               Some(msg)
             } else {
-              Some(note.get + ";<br/>" + msg)
+              Some(note.get + SupportedOpsDocs.HTML_NOTE_SEP + msg)
             }
           }
 
@@ -483,7 +394,7 @@ final class TypeSig private(
             note = if (note.isEmpty) {
               Some(msg)
             } else {
-              Some(note.get + ";<br/>" + msg)
+              Some(note.get + SupportedOpsDocs.HTML_NOTE_SEP + msg)
             }
           }
 
@@ -548,7 +459,11 @@ object TypeSig {
    * All types nested and not nested
    */
   val all: TypeSig = {
-    val allSupportedTypes: TypeEnum.ValueSet = TypeEnum.values
+    val allSupportedTypes = if (GpuTypeShims.supportsVariantType) {
+      TypeEnum.values
+    } else {
+      TypeEnum.values - TypeEnum.VARIANT
+    }
     new TypeSig(allSupportedTypes, DecimalType.MAX_PRECISION, allSupportedTypes)
   }
 
@@ -607,6 +522,11 @@ object TypeSig {
    * YearMonthIntervalType of Spark 3.2.0+ support
    */
   val YEARMONTH: TypeSig = new TypeSig(TypeEnum.ValueSet(TypeEnum.YEARMONTH))
+
+  /**
+   * Spark VariantType support. It is physically backed by a cudf struct column.
+   */
+  val VARIANT: TypeSig = new TypeSig(TypeEnum.ValueSet(TypeEnum.VARIANT))
 
   /**
    * A signature for types that are generally supported by the plugin/CUDF. Please make sure to
@@ -929,7 +849,7 @@ class ExecChecks private(
     val groups = namedChecks.map { case (name, pc) =>
       (name, pc.cudf.getSupportLevel(dataType, pc.spark))
     }
-    groups ++ Map("Input/Output" -> check.getSupportLevel(dataType, sparkSig))
+    groups ++ Map(SupportedOpsDocs.INPUT_OUTPUT_LABEL -> check.getSupportLevel(dataType, sparkSig))
   }
 
   def supportNotes: Map[String, List[String]] = {
@@ -1303,40 +1223,40 @@ class CastChecks extends ExprChecks {
 
   def booleanChecks: TypeSig = integral + fp + BOOLEAN + STRING + DECIMAL_128 +
     CastCheckShims.additionalTypesBooleanCanCastTo
-  def sparkBooleanSig: TypeSig = cpuNumeric + BOOLEAN + STRING +
+  def sparkBooleanSig: TypeSig = cpuNumeric + BOOLEAN + STRING + VARIANT +
     CastCheckShims.additionalTypesBooleanCanCastTo
 
   val integralChecks: TypeSig = gpuNumeric + BOOLEAN + TIMESTAMP + STRING +
       BINARY + CastCheckShims.additionalTypesIntegralCanCastTo
   val sparkIntegralSig: TypeSig = cpuNumeric + BOOLEAN + TIMESTAMP + STRING +
-      BINARY + CastCheckShims.additionalTypesIntegralCanCastTo
+      BINARY + VARIANT + CastCheckShims.additionalTypesIntegralCanCastTo
 
   val fpToStringPsNote: String = s"Conversion may produce different results and requires " +
       s"${RapidsConf.ENABLE_CAST_FLOAT_TO_STRING} to be true."
   val fpChecks: TypeSig = (gpuNumeric + BOOLEAN + TIMESTAMP + STRING)
       .withPsNote(TypeEnum.STRING, fpToStringPsNote)
-  val sparkFpSig: TypeSig = cpuNumeric + BOOLEAN + TIMESTAMP + STRING
+  val sparkFpSig: TypeSig = cpuNumeric + BOOLEAN + TIMESTAMP + STRING + VARIANT
 
   def dateChecks: TypeSig = TIMESTAMP + DATE + STRING +
     CastCheckShims.additionalTypesDateCanCastTo
-  def sparkDateSig: TypeSig = DECIMAL_128 + TIMESTAMP + DATE + STRING +
+  def sparkDateSig: TypeSig = DECIMAL_128 + TIMESTAMP + DATE + STRING + VARIANT +
     CastCheckShims.additionalTypesDateCanCastTo
 
   def timestampChecks: TypeSig = integral + fp + TIMESTAMP + DATE + STRING +
     CastCheckShims.additionalTypesTimestampCanCastTo
-  def sparkTimestampSig: TypeSig = cpuNumeric + TIMESTAMP + DATE + STRING +
+  def sparkTimestampSig: TypeSig = cpuNumeric + TIMESTAMP + DATE + STRING + VARIANT +
     CastCheckShims.additionalTypesTimestampCanCastTo
 
   val stringChecks: TypeSig = gpuNumeric + BOOLEAN + TIMESTAMP + DATE + STRING +
       BINARY + CastCheckShims.additionalTypesStringCanCastTo
   val sparkStringSig: TypeSig = cpuNumeric + BOOLEAN + TIMESTAMP + DATE + CALENDAR + STRING +
-      BINARY + CastCheckShims.additionalTypesStringCanCastTo
+      BINARY + VARIANT + CastCheckShims.additionalTypesStringCanCastTo
 
   val binaryChecks: TypeSig = STRING + BINARY
-  val sparkBinarySig: TypeSig = STRING + BINARY
+  val sparkBinarySig: TypeSig = STRING + BINARY + VARIANT
 
   val decimalChecks: TypeSig = gpuNumeric + STRING
-  val sparkDecimalSig: TypeSig = cpuNumeric + BOOLEAN + TIMESTAMP + STRING
+  val sparkDecimalSig: TypeSig = cpuNumeric + BOOLEAN + TIMESTAMP + STRING + VARIANT
 
   val calendarChecks: TypeSig = none
   val sparkCalendarSig: TypeSig = CALENDAR + STRING
@@ -1347,7 +1267,7 @@ class CastChecks extends ExprChecks {
     psNote(TypeEnum.ARRAY, "The array's child type must also support being cast to the " +
       "desired child type(s)")
 
-  val sparkArraySig: TypeSig = STRING + ARRAY.nested(all)
+  val sparkArraySig: TypeSig = STRING + VARIANT + ARRAY.nested(all)
 
   val mapChecks: TypeSig = MAP.nested(commonCudfTypes + DECIMAL_128 + NULL + ARRAY + BINARY +
       STRUCT + MAP + GpuTypeShims.additionalCommonOperatorSupportedTypes) +
@@ -1363,6 +1283,10 @@ class CastChecks extends ExprChecks {
       psNote(TypeEnum.STRUCT, "the struct's children must also support being cast to the " +
           "desired child type(s)")
   val sparkStructSig: TypeSig = STRING + STRUCT.nested(all)
+
+  val variantChecks: TypeSig = VARIANT
+  val sparkVariantSig: TypeSig = cpuNumeric + BOOLEAN + TIMESTAMP + DATE + STRING + BINARY +
+      DECIMAL_128 + VARIANT + ARRAY.nested(all) + MAP.nested(all) + STRUCT.nested(all)
 
   val udtChecks: TypeSig = none
   val sparkUdtSig: TypeSig = STRING + UDT
@@ -1389,6 +1313,7 @@ class CastChecks extends ExprChecks {
     case _: StructType => (structChecks, sparkStructSig)
     case _: DayTimeIntervalType => getChecksAndSigs(TypeEnum.DAYTIME)
     case _: YearMonthIntervalType => getChecksAndSigs(TypeEnum.YEARMONTH)
+    case dt if GpuColumnVector.isVariantType(dt) => (variantChecks, sparkVariantSig)
     case _ => getChecksAndSigs(TypeEnum.UDT) // default to UDT
   }
 
@@ -1410,6 +1335,7 @@ class CastChecks extends ExprChecks {
     case TypeEnum.UDT => (udtChecks, sparkUdtSig)
     case TypeEnum.DAYTIME => (daytimeChecks, sparkDaytimeChecks)
     case TypeEnum.YEARMONTH => (yearmonthChecks, sparkYearmonthChecks)
+    case TypeEnum.VARIANT => (variantChecks, sparkVariantSig)
   }
 
   override def tagAst(meta: BaseExprMeta[_]): Unit = {
@@ -1744,13 +1670,22 @@ object ExprChecks {
  * Used for generating the support docs.
  */
 object SupportedOpsDocs {
-  private lazy val allSupportedTypes: TypeEnum.ValueSet = TypeEnum.values
+  private[rapids] final val HTML_NOTE_SEP = ";<br/>"
+  private[rapids] final val INPUT_OUTPUT_LABEL = "Input/Output"
+  private final val TH_DESCRIPTION = "<th>Description</th>"
+  private final val TH_NOTES = "<th>Notes</th>"
+  private final val TABLE_OPEN = "<table>"
+  private final val TABLE_CLOSE = "</table>"
+  private final val TD_ROWSPAN_PREFIX = "<td rowSpan=\""
+
+  private lazy val allSupportedTypes: TypeEnum.ValueSet =
+    if (GpuTypeShims.supportsVariantType) TypeEnum.values else TypeEnum.values - TypeEnum.VARIANT
 
   private def execChecksHeaderLine(): Unit = {
     ConsoleOutput.writeLine("<tr>")
     ConsoleOutput.writeLine("<th>Executor</th>")
-    ConsoleOutput.writeLine("<th>Description</th>")
-    ConsoleOutput.writeLine("<th>Notes</th>")
+    ConsoleOutput.writeLine(TH_DESCRIPTION)
+    ConsoleOutput.writeLine(TH_NOTES)
     ConsoleOutput.writeLine("<th>Param(s)</th>")
     allSupportedTypes.foreach { t =>
       ConsoleOutput.writeLine(s"<th>$t</th>")
@@ -1783,7 +1718,7 @@ object SupportedOpsDocs {
     var count = 0
     inputs.foreach { input =>
       val named = supportNotes.get(input)
-          .map(notes => input + "<br/>(" + notes.mkString(";<br/>") + ")")
+          .map(notes => input + "<br/>(" + notes.mkString(HTML_NOTE_SEP) + ")")
           .getOrElse(input)
       ConsoleOutput.writeLine(s"<td>$named</td>")
       allSupportedTypes.foreach { dataType =>
@@ -1802,8 +1737,8 @@ object SupportedOpsDocs {
     ConsoleOutput.writeLine("<tr>")
     ConsoleOutput.writeLine("<th>Expression</th>")
     ConsoleOutput.writeLine("<th>SQL Functions(s)</th>")
-    ConsoleOutput.writeLine("<th>Description</th>")
-    ConsoleOutput.writeLine("<th>Notes</th>")
+    ConsoleOutput.writeLine(TH_DESCRIPTION)
+    ConsoleOutput.writeLine(TH_NOTES)
     ConsoleOutput.writeLine("<th>Context</th>")
     ConsoleOutput.writeLine("<th>Param/Output</th>")
     allSupportedTypes.foreach { t =>
@@ -1815,8 +1750,8 @@ object SupportedOpsDocs {
   private def partChecksHeaderLine(): Unit = {
     ConsoleOutput.writeLine("<tr>")
     ConsoleOutput.writeLine("<th>Partition</th>")
-    ConsoleOutput.writeLine("<th>Description</th>")
-    ConsoleOutput.writeLine("<th>Notes</th>")
+    ConsoleOutput.writeLine(TH_DESCRIPTION)
+    ConsoleOutput.writeLine(TH_NOTES)
     ConsoleOutput.writeLine("<th>Param</th>")
     allSupportedTypes.foreach { t =>
       ConsoleOutput.writeLine(s"<th>$t</th>")
@@ -1898,9 +1833,12 @@ object SupportedOpsDocs {
     ConsoleOutput.writeLine("Others are a part of Apache Spark itself and those are a bit harder to document.")
     ConsoleOutput.writeLine("The work of updating this to cover that support is still ongoing.")
     ConsoleOutput.writeLine()
-    ConsoleOutput.writeLine("In general though if you ever have any question about why an operation is not running")
-    ConsoleOutput.writeLine("on the GPU you may set `spark.rapids.sql.explain` to ALL and it will try to give all of")
-    ConsoleOutput.writeLine("the reasons why this particular operator or expression is on the CPU or GPU.")
+    ConsoleOutput.writeLine("For debugging, set `spark.cudf.sql.explain` to ALL to report why")
+    ConsoleOutput.writeLine("operators or expressions run on the CPU or GPU. ALL can generate")
+    ConsoleOutput.writeLine("substantial driver log output for complex or high-volume workloads,")
+    ConsoleOutput.writeLine("potentially degrading driver performance or making the driver")
+    ConsoleOutput.writeLine("unresponsive. Do not enable ALL in production; use NOT_ON_GPU")
+    ConsoleOutput.writeLine("(the default) or NONE.")
     ConsoleOutput.writeLine()
     ConsoleOutput.writeLine("# Key")
     ConsoleOutput.writeLine("## Types")
@@ -1940,7 +1878,7 @@ object SupportedOpsDocs {
     ConsoleOutput.writeLine("The nodes in this graph are instances of `SparkPlan` and represent various high")
     ConsoleOutput.writeLine("level operations like doing a filter or project. The operations that the cuDF ")
     ConsoleOutput.writeLine("plugin supports are described below.")
-    ConsoleOutput.writeLine("<table>")
+    ConsoleOutput.writeLine(TABLE_OPEN)
     execChecksHeaderLine()
     var totalCount = 0
     var nextOutputAt = headerEveryNLines
@@ -1983,7 +1921,7 @@ object SupportedOpsDocs {
       totalCount += outputExecSupport(
         exec.execName, exec.description, exec.notes, exec.checks)
     }
-    ConsoleOutput.writeLine("</table>")
+    ConsoleOutput.writeLine(TABLE_CLOSE)
     ConsoleOutput.writeLine()
     ConsoleOutput.writeLine("# Expression and SQL Functions")
     ConsoleOutput.writeLine("Inside each node in the DAG there can be one or more trees of expressions")
@@ -2019,7 +1957,7 @@ object SupportedOpsDocs {
     ConsoleOutput.writeLine("plan that Spark developed is turned into an abstract syntax tree and sent to the GPU")
     ConsoleOutput.writeLine("where it can be interpreted. The number and types of operations supported in this")
     ConsoleOutput.writeLine("are limited.")
-    ConsoleOutput.writeLine("<table>")
+    ConsoleOutput.writeLine(TABLE_OPEN)
     exprChecksHeaderLine()
     totalCount = 0
     nextOutputAt = headerEveryNLines
@@ -2044,16 +1982,16 @@ object SupportedOpsDocs {
         }.sum
         val representative = allData.values.head
         ConsoleOutput.writeLine("<tr>")
-        ConsoleOutput.writeLine("<td rowSpan=\"" + totalSpan + "\">" +
+        ConsoleOutput.writeLine(TD_ROWSPAN_PREFIX + totalSpan + "\">" +
             s"${rule.tag.runtimeClass.getSimpleName}</td>")
-        ConsoleOutput.writeLine("<td rowSpan=\"" + totalSpan + "\">" + s"${sqlFunctions.getOrElse(" ")}</td>")
-        ConsoleOutput.writeLine("<td rowSpan=\"" + totalSpan + "\">" + s"${rule.description}</td>")
-        ConsoleOutput.writeLine("<td rowSpan=\"" + totalSpan + "\">" + s"${rule.notes().getOrElse("None")}</td>")
+        ConsoleOutput.writeLine(TD_ROWSPAN_PREFIX + totalSpan + "\">" + s"${sqlFunctions.getOrElse(" ")}</td>")
+        ConsoleOutput.writeLine(TD_ROWSPAN_PREFIX + totalSpan + "\">" + s"${rule.description}</td>")
+        ConsoleOutput.writeLine(TD_ROWSPAN_PREFIX + totalSpan + "\">" + s"${rule.notes().getOrElse("None")}</td>")
         var count = 0
         representative.foreach {
           case (context, data) =>
             val contextSpan = data.size
-            ConsoleOutput.writeLine("<td rowSpan=\"" + contextSpan + "\">" + s"$context</td>")
+            ConsoleOutput.writeLine(TD_ROWSPAN_PREFIX + contextSpan + "\">" + s"$context</td>")
             data.keys.foreach { param =>
               ConsoleOutput.writeLine(s"<td>$param</td>")
               allSupportedTypes.foreach { t =>
@@ -2069,7 +2007,7 @@ object SupportedOpsDocs {
         totalCount += totalSpan
       }
     }
-    ConsoleOutput.writeLine("</table>")
+    ConsoleOutput.writeLine(TABLE_CLOSE)
     ConsoleOutput.writeLine()
     ConsoleOutput.writeLine("## Casting")
     ConsoleOutput.writeLine("The above table does not show what is and is not supported for cast.")
@@ -2090,7 +2028,7 @@ object SupportedOpsDocs {
         case Some(cc: CastChecks) =>
           ConsoleOutput.writeLine(s"### `${rule.tag.runtimeClass.getSimpleName}`")
           ConsoleOutput.writeLine()
-          ConsoleOutput.writeLine("<table>")
+          ConsoleOutput.writeLine(TABLE_OPEN)
           val numTypes = allSupportedTypes.size
           ConsoleOutput.writeLine("<tr><th rowSpan=\"2\" colSpan=\"2\"></th><th colSpan=\"" + numTypes + "\">TO</th></tr>")
           ConsoleOutput.writeLine("<tr>")
@@ -2112,7 +2050,7 @@ object SupportedOpsDocs {
               ConsoleOutput.writeLine("<tr>")
             }
           }
-          ConsoleOutput.writeLine("</table>")
+          ConsoleOutput.writeLine(TABLE_CLOSE)
           ConsoleOutput.writeLine()
         case _ => // Nothing
       }
@@ -2126,7 +2064,7 @@ object SupportedOpsDocs {
     ConsoleOutput.writeLine("hash partitioned on `a`, but all of the other columns in the same data frame")
     ConsoleOutput.writeLine("as `a` don't show up in the table. They are controlled by the rules for")
     ConsoleOutput.writeLine("`ShuffleExchangeExec` which uses the `Partitioning`.")
-    ConsoleOutput.writeLine("<table>")
+    ConsoleOutput.writeLine(TABLE_OPEN)
     partChecksHeaderLine()
     totalCount = 0
     nextOutputAt = headerEveryNLines
@@ -2147,10 +2085,10 @@ object SupportedOpsDocs {
         if (totalSpan > 0) {
           val representative = allData.values.head
           ConsoleOutput.writeLine("<tr>")
-          ConsoleOutput.writeLine("<td rowSpan=\"" + totalSpan + "\">" +
+          ConsoleOutput.writeLine(TD_ROWSPAN_PREFIX + totalSpan + "\">" +
               s"${rule.tag.runtimeClass.getSimpleName}</td>")
-          ConsoleOutput.writeLine("<td rowSpan=\"" + totalSpan + "\">" + s"${rule.description}</td>")
-          ConsoleOutput.writeLine("<td rowSpan=\"" + totalSpan + "\">" + s"${rule.notes().getOrElse("None")}</td>")
+          ConsoleOutput.writeLine(TD_ROWSPAN_PREFIX + totalSpan + "\">" + s"${rule.description}</td>")
+          ConsoleOutput.writeLine(TD_ROWSPAN_PREFIX + totalSpan + "\">" + s"${rule.notes().getOrElse("None")}</td>")
           var count = 0
           representative.keys.foreach { param =>
             ConsoleOutput.writeLine(s"<td>$param</td>")
@@ -2179,14 +2117,14 @@ object SupportedOpsDocs {
         }
       }
     }
-    ConsoleOutput.writeLine("</table>")
+    ConsoleOutput.writeLine(TABLE_CLOSE)
     ConsoleOutput.writeLine()
     ConsoleOutput.writeLine("## Input/Output")
     ConsoleOutput.writeLine("For Input and Output it is not cleanly exposed what types are supported and which are not.")
     ConsoleOutput.writeLine("This table tries to clarify that. Be aware that some types may be disabled in some")
     ConsoleOutput.writeLine("cases for either reads or writes because of processing limitations, like rebasing")
     ConsoleOutput.writeLine("dates or timestamps, or for a lack of type coercion support.")
-    ConsoleOutput.writeLine("<table>")
+    ConsoleOutput.writeLine(TABLE_OPEN)
     ioChecksHeaderLine()
     totalCount = 0
     nextOutputAt = headerEveryNLines
@@ -2213,7 +2151,7 @@ object SupportedOpsDocs {
         ConsoleOutput.writeLine("</tr>")
         totalCount += 2
     }
-    ConsoleOutput.writeLine("</table>")
+    ConsoleOutput.writeLine(TABLE_CLOSE)
     ConsoleOutput.writeLine()
     ConsoleOutput.writeLine("### Apache Iceberg Support")
     ConsoleOutput.writeLine("Support for Apache Iceberg has additional limitations. See the")
@@ -2233,7 +2171,8 @@ object SupportedOpsDocs {
 
 object SupportedOpsForTools {
 
-  private lazy val allSupportedTypes: TypeEnum.ValueSet = TypeEnum.values
+  private lazy val allSupportedTypes: TypeEnum.ValueSet =
+    if (GpuTypeShims.supportsVariantType) TypeEnum.values else TypeEnum.values - TypeEnum.VARIANT
 
   // if a string contains what we are going to use for a delimiter, replace
   // it with something else
@@ -2381,14 +2320,15 @@ object SupportedOpsForTools {
       registeredRule.foreach { rule =>
         V2WriteCommandRecognizers.all.filter(_.supports(command)).foreach { recognizer =>
           val typeSupport = types.map { dataType =>
-            recognizer.checksFor(command).support(dataType)("Input/Output").text
+            recognizer.checksFor(command).support(dataType)(SupportedOpsDocs.INPUT_OUTPUT_LABEL)
+              .text
           }
           val isConfigDisabled = rule.disabledMsg.isDefined
           val supported =
             if (typeSupport.forall(_.equals("NS")) || isConfigDisabled) "NS" else "S"
           val notes = Seq(Some(s"Source: ${recognizer.name}"), rule.notes()).flatten.mkString("; ")
-          val allCols =
-            Seq(command.execName, supported, notes, "Input/Output") ++ typeSupport
+          val allCols = Seq(
+            command.execName, supported, notes, SupportedOpsDocs.INPUT_OUTPUT_LABEL) ++ typeSupport
           ConsoleOutput.writeLine(s"${allCols.map(replaceDelimiter(_, ",")).mkString(",")}")
         }
       }

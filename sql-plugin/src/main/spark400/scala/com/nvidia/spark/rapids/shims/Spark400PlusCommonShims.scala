@@ -15,16 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "400"}
-{"spark": "401"}
-{"spark": "402"}
-{"spark": "403"}
-{"spark": "404"}
-{"spark": "411"}
-{"spark": "412"}
-{"spark": "413"}
-{"spark": "420"}
-{"spark": "500"}
+{"spark":["400","420"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids.shims
@@ -34,6 +25,7 @@ import com.nvidia.spark.rapids._
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.KnownNotContainsNull
 import org.apache.spark.sql.catalyst.expressions.objects.Invoke
+import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.rapids.shims.InvokeExprMeta
 
 /**
@@ -59,7 +51,24 @@ trait Spark400PlusCommonShims extends Spark350PlusNonDBShims {
           "replaced by Invoke(Literal(StructsToJsonEvaluator), evaluate, string_type, arguments)",
         InvokeCheck,
         InvokeExprMeta)
-        .note("The supported types are not deterministic since it's a dynamic expression")
+        .note("The supported types are not deterministic since it's a dynamic expression"),
+      GpuOverrides.expr[VariantGet](
+        "Extracts a field from a Variant value by path",
+        ExprChecks.binaryProject(
+          (TypeSig.integral + TypeSig.fp + TypeSig.BOOLEAN + TypeSig.STRING +
+            TypeSig.TIMESTAMP + TypeSig.DECIMAL_128)
+            .withPsNote(TypeEnum.DECIMAL, "Only nonnegative scales are supported"),
+          TypeSig.integral + TypeSig.fp + TypeSig.BOOLEAN + TypeSig.STRING + TypeSig.TIMESTAMP +
+            TypeSig.DECIMAL_128,
+          ("variant", TypeSig.VARIANT, TypeSig.VARIANT),
+          ("path", TypeSig.lit(TypeEnum.STRING), TypeSig.STRING)),
+        GpuVariantGetMeta)
+        .incompat("Boolean, integer, floating-point, and string targets decode exact physical " +
+          "types and may differ from Spark casts, and timestamp targets may differ from Spark " +
+          "for strings in the earliest second Spark holds or with a DEL character before the " +
+          "time zone. For targets other than decimal, " +
+          "object field ids that are unsorted or outside the metadata dictionary, which the " +
+          "Variant spec forbids, can return NULL where Spark returns a value or raises an error")
     ).map(r => (r.getClassFor.asSubclass(classOf[Expression]), r)).toMap
     super.getExprs ++ shimExprs
   }

@@ -7,7 +7,7 @@ and the code is in the `com.nvidia.spark.rapids.tests.mortgage` package.
 
 ## Unit Tests
 
-Unit tests implemented using the ScalaTest framework reside in the [tests]() directory. This is
+Unit tests implemented using the ScalaTest framework reside in the [tests](.) directory. This is
 unconventional and is done so we can run the tests on the close-to-final shaded single-shim version
 of the plugin. It also helps with how we collect code coverage.
 
@@ -83,6 +83,67 @@ Apache Spark 3.3.0 on Scala 2.13 artifacts, issue:
 mvn package -f scala2.13 -pl tests -am -Dbuildver=330 -Dsuffixes='.*CastOpSuite' -Dtests=decimal
 ```
 
+### Spark 3.3 Hive Aggregation Tests
+
+Run both Hive aggregation suites through their shared wrapper, serially:
+
+```bash
+mvn package -pl tests -am -Dbuildver=330 -Drapids.parallelUnitTests=false \
+  -DwildcardSuites=org.apache.spark.sql.rapids.suites.RapidsHiveAggregationSuite \
+  -Dmaven.repo.local=./.mvn-repo \
+  -Drapids.test.gpu.allocFraction=0.3 \
+  -Drapids.test.gpu.maxAllocFraction=0.3 -Drapids.test.gpu.minAllocFraction=0
+```
+
+The wrapper creates its children only during execution to keep their shared Hive context alive.
+It exposes no child test names during discovery, so serial `-Dsuffixes` plus `-Dtests` selection
+can silently run zero tests (for example, `verify aggregator ser/de behavior`). Use the whole-suite
+command above instead. The child suites are marked `DoNotDiscover` and should not run independently.
+The wrapper skips Hive initialization when `org.apache.spark.tags.SlowHiveTest` is excluded or
+when include tags do not select that tag.
+
+### Spark 4.2.0 Migrated Suites
+
+Spark 4.2.0 (`buildver=420`, Scala 2.13) uses the default unit-test execution and SQL configuration.
+Register inherited Spark suites in the Spark 420 `RapidsTestSettings`; Spark 330
+retains its own registry and suites. Run the suites through the existing Maven and
+ScalaTest unit-test workflow using `-f scala2.13 -Dbuildver=420`. The Scala 2.13
+premerge stage runs 350, 401 and 420 through that same workflow.
+
+### Large Host Memory Tests
+
+Some tests build host columns up to the 2 GiB limit of a cuDF column. They need a GPU and, per
+test, an estimated 3 to 12 GiB of native host memory, which `-Xmx` does not bound, so they are
+skipped, and reported as canceled, unless `spark.rapids.test.largeHostMemory.enabled=true` is
+passed through `SPARK_CONF`. They also fail unless JVM assertions are enabled (`-ea`, as the Maven
+build sets), because without them a column built past its limit corrupts memory instead of
+failing. Run them one at a time, without `-Drapids.parallelUnitTests=true`, and at a Spark 3.x
+`buildver`: the Spark 4.0 test executions set `SPARK_CONF` themselves, which replaces this one.
+
+```bash
+SPARK_CONF=spark.rapids.test.largeHostMemory.enabled=true \
+  mvn package -pl tests -am -Dbuildver=353 \
+  -DwildcardSuites=com.nvidia.spark.rapids.LargeHostMemorySuite
+```
+
+The end-to-end cache test, `test_cache_partition_with_column_over_2gib` in
+[cache_test.py](../integration_tests/src/main/python/cache_test.py), uses the `large_data_test`
+marker instead. It needs the `ParquetCachedBatchSerializer`, a single pytest worker
+(`TEST_PARALLEL=1`) and Spark local mode, where the driver whose `-ea` it checks is the JVM that
+builds the cache. It skips itself in any other mode, so leave `NUM_LOCAL_EXECS` unset. Its cached
+batch alone is about 2 GiB on the GPU, more than the fixed pool `run_pyspark_from_build.sh` sets
+by default, so raise that pool too:
+
+```bash
+TEST_PARALLEL=1 \
+PYSP_TEST_spark_sql_cache_serializer=com.nvidia.spark.ParquetCachedBatchSerializer \
+PYSP_TEST_spark_rapids_memory_gpu_allocSize=12g \
+  ./integration_tests/run_pyspark_from_build.sh --large_data_test \
+  -k test_cache_partition_with_column_over_2gib
+```
+
+Check that the log reports the test as passed, not skipped.
+
 ### Parallel Unit Tests
 
 Premerge runs the Scala unit tests in parallel, using
@@ -95,11 +156,21 @@ explicitly:
 mvn package -pl tests -am -Drapids.parallelUnitTests=true -DparallelForkCount=4
 ```
 
+- Parallel unit tests currently support at most four concurrent worker JVMs. Setting
+  `parallelForkCount` higher than four does not increase concurrency. Further UT and IT
+  parallelism tuning is tracked in [#15344](https://github.com/NVIDIA/cudf-spark/issues/15344).
 - `-Dsuffixes` and `-Dtests` are not supported; the runner fails fast. Use
   `-DwildcardSuites`, which matches fully qualified suite-name prefixes.
+- Before starting workers, the runner detects free GPU memory and reserves 1 GiB for headroom.
+  It budgets 4 GiB per worker and uses the smallest of the resulting memory limit,
+  `parallelForkCount`, four workers, and the number of suite batches. For example, 9 GiB free
+  permits two workers and 17 GiB permits four. One worker still runs all selected suites
+  sequentially; less than 5 GiB free fails before any worker starts.
 - The GPU is shared. Each worker gets
-  `rapids.test.gpu.allocFraction * 0.8 / parallelForkCount`; with the defaults, four workers each
-  get 20% of the GPU memory pool instead of the 100% available to serial execution.
+  `rapids.test.gpu.allocFraction * 0.8 / workerCount`, using the actual worker count. The default
+  minimum pool fraction is also scaled by the startup free-to-total GPU memory ratio so memory
+  already occupied by other processes does not inflate the minimum. The 4 GiB budget controls
+  scheduling; suites that explicitly configure their own pools retain those settings.
 - Each suite has a watchdog controlled by `-DparallelSuiteTimeout`, which defaults to 1800 seconds.
   On timeout, the runner captures a `jstack`, kills the worker, and fails the run.
 - The `RapidsDynamicPartitionPruningV1SuiteAEOff` and

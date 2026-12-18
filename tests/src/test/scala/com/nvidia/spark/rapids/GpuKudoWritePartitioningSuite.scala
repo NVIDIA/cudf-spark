@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,7 +25,6 @@ import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.RmmSpark
-import com.nvidia.spark.rapids.jni.kudo.DumpOption
 import com.nvidia.spark.rapids.shims.GpuHashPartitioning
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
@@ -133,8 +132,6 @@ object GpuKudoWritePartitioningSuite {
     val readOption = com.nvidia.spark.rapids.CoalesceReadOption(
       kudoEnabled = true,
       kudoMode = ShuffleKudoMode.GPU,
-      kudoDebugMode = DumpOption.Never,
-      kudoDebugDumpPrefix = None,
       useAsync = false
     )
 
@@ -235,6 +232,7 @@ class GpuKudoWritePartitioningSuite extends AnyFunSuite with BeforeAndAfterEach
       serializer,
       useGPUShuffle = false,
       useMultiThreadedShuffle = false,
+      rangeInputBatchingEnabled = false,
       metrics,
       writeMetrics,
       Map.empty,

@@ -15,21 +15,8 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "340"}
-{"spark": "341"}
-{"spark": "342"}
-{"spark": "343"}
-{"spark": "344"}
-{"spark": "350"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "358"}
-{"spark": "359"}
+{"spark":["340"],"carryForward":"sameMinor"}
+{"spark":["350"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
@@ -92,7 +79,7 @@ case class GpuBatchScanExec(
     }
 
     if (dataSourceFilters.nonEmpty) {
-      val originalPartitioning = outputPartitioning
+      val originalPartitioning = super.outputPartitioning
 
       // the cast is safe as runtime filters are only assigned if the scan can be filtered
       val filterableScan = scan.asInstanceOf[SupportsRuntimeV2Filtering]
@@ -186,7 +173,16 @@ case class GpuBatchScanExec(
                 .get
                 .map(t => (InternalRowComparableWrapper(t._1, p.expressions), t._2))
                 .toMap
-              val nestGroupedPartitions = groupedPartitions.map {
+              // SPARK-48949. Inert here: the `...v2.bucketing.partition.filter.enabled` config
+              // that makes `commonPartitionValues` an intersection instead of a union does not
+              // exist before Spark 4.0, so this filter can never drop a group on the versions
+              // this shim serves.
+              val filteredGroupedPartitions = groupedPartitions.filter {
+                case (partValues, _) =>
+                  commonPartValuesMap.keySet.contains(
+                    InternalRowComparableWrapper(partValues, p.expressions))
+              }
+              val nestGroupedPartitions = filteredGroupedPartitions.map {
                 case (partValue, splits) =>
                   // `commonPartValuesMap` should contain the part value since it's the super set.
                   val numSplits = commonPartValuesMap
@@ -247,7 +243,8 @@ case class GpuBatchScanExec(
       }
 
       // Use the finalized partitions so padded and replicated inputs match outputPartitioning.
-      new GpuDataSourceRDD(sparkContext, finalPartitions, readerFactory)
+      new GpuDataSourceRDD(
+        sparkContext, finalPartitions, readerFactory, includeRefreshHint = false)
     }
     postDriverMetrics()
     rdd
