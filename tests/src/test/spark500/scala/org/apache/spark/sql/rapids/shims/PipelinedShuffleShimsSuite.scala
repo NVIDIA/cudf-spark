@@ -39,6 +39,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RangePartitioning}
 import org.apache.spark.sql.execution.{CoalescedMapperPartitionSpec, CoalescedPartitionSpec, LocalTableScanExec, PartialMapperPartitionSpec, PartialReducerPartitionSpec, ShufflePartitionSpec}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.metric.{SQLMetrics, SQLShuffleReadMetricsReporter}
 import org.apache.spark.sql.internal.SQLConf
@@ -75,18 +76,13 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
       spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
       spark.conf.set("spark.sql.shuffle.partitions", "2")
       spark.conf.set("spark.sql.shuffle.localPipelined.enabled", "true")
-      spark.listenerManager.register(new ExecutionPlanCaptureCallback)
-      val input = spark.range(0, 20000000, 1, 2)
-      ExecutionPlanCaptureCallback.startCapture()
-      try {
-        failAfter(Span(90, Seconds)) {
-          input.join(input, "id").write.format("noop").mode("overwrite").save()
-        }
-        val plans = ExecutionPlanCaptureCallback.getResultsWithTimeout()
-        assert(plans.exists(ExecutionPlanCaptureCallback.contains(_, "GpuShuffleExchangeExec")))
-        assert(plans.exists(ExecutionPlanCaptureCallback.contains(_,
-          "GpuShuffledSymmetricHashJoinExec")))
-      } finally ExecutionPlanCaptureCallback.endCapture()
+      // Identical ranges allow exchange reuse, which disables pipelining.
+      val join = spark.range(0, 20000000, 1, 2).join(spark.range(1, 20000001, 1, 2), "id")
+      val plan = join.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+      assert(plan.initialPlan.collect { case s: ShuffleExchangeExec if s.pipelined => s }.size == 2)
+      failAfter(Span(90, Seconds)) { assert(plan.execute().count() == 19999999L) }
+      assert(ExecutionPlanCaptureCallback.contains(plan, "GpuShuffleExchangeExec"))
+      assert(ExecutionPlanCaptureCallback.contains(plan, "GpuShuffledSymmetricHashJoinExec"))
     }
   }
 
@@ -157,6 +153,7 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
         it.map(batch => withResource(batch)(b => (idx, b.numRows())))
       }.collect().sorted
       assert(rows.toSeq == Seq((0, 2), (0, 12), (1, 1), (1, 11)))
+      assert(metrics(GpuMetric.PARTITION_SIZE).value == 0L)
       spark.conf.set(RapidsConf.SHUFFLE_KUDO_READ_MODE.key, "CPU")
       spark.conf.set(RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.key, "true")
       reject(CoalescedPartitionSpec(0, 1), RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.key)
@@ -180,6 +177,31 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
       RDDCheckpointData.synchronized { serializer.serialize(shuffled) }
       assert(guard.hasSubmittedReader)
     }
+  }
+
+  test("hasNext propagates the upstream failure unchanged") {
+    val tc = new MockTaskContext(1L, 0)
+    val error = new IllegalStateException("upstream")
+    val it = new PipelinedShuffleShims.PipelinedBatches(tc, Iterator.unfold(())(_ => throw error))
+    try assert(intercept[IllegalStateException](it.hasNext) eq error) finally tc.markTaskComplete()
+  }
+
+  test("task completion interrupts and joins a producer blocked in upstream hasNext") {
+    val tc = new MockTaskContext(1L, 0)
+    val task = Thread.currentThread()
+    val entered = new CountDownLatch(1)
+    var interrupted: Thread = null
+    new PipelinedShuffleShims.PipelinedBatches(tc, Iterator.unfold(()) { _ =>
+      entered.countDown()
+      try new CountDownLatch(1).await(10, TimeUnit.SECONDS)
+      catch { case _: InterruptedException =>
+        eventually(timeout(Span(10, Seconds))) { assert(task.getState == Thread.State.WAITING) }
+        interrupted = Thread.currentThread()
+      }
+      None
+    })
+    try assert(entered.await(10, TimeUnit.SECONDS)) finally tc.markTaskComplete()
+    assert(interrupted != null && !interrupted.isAlive)
   }
 
   test("only the waiting task yields its permit; host next never acquires")(checkHandoff(false))

@@ -46,8 +46,7 @@ trait PipelinedShuffleRddMixin extends ShuffleReducePartitionMapping {
 
 object PipelinedShuffleShims {
   def tagPipelinedShuffleForGpu(
-      meta: SparkPlanMeta[ShuffleExchangeExec],
-      shuffle: ShuffleExchangeExec): Unit = {
+      meta: SparkPlanMeta[ShuffleExchangeExec], shuffle: ShuffleExchangeExec): Unit = {
     // AQE may already have marked a local exchange. Keep normal GPU conversion (blocking
     // shuffle): a GPU join waiting on a CPU channel can starve its producers of GPU permits.
     if (shuffle.pipelined && !Option(SparkEnv.get).exists(
@@ -95,7 +94,7 @@ object PipelinedShuffleShims {
 
   // Spark's hasNext can block, and its message queue doesn't include rows buffered in the
   // current frame. Hand off one host batch at a time so only an actual wait yields the GPU.
-  private class PipelinedBatches(context: TaskContext, input: Iterator[ColumnarBatch])
+  private[shims] class PipelinedBatches(context: TaskContext, input: Iterator[ColumnarBatch])
     extends Iterator[ColumnarBatch] {
     private val taskThread = Thread.currentThread()
     private var pendingBatch: ColumnarBatch = _
@@ -108,10 +107,7 @@ object PipelinedShuffleShims {
       finish()
       producer.interrupt()
       Uninterruptibles.joinUninterruptibly(producer)
-      synchronized {
-        if (pendingBatch != null) withResource(pendingBatch)(_ => ())
-        pendingBatch = null
-      }
+      synchronized { withResource(pendingBatch)(_ => pendingBatch = null) }
     }
     if (!context.isCompleted()) producer.start() else finish()
 
@@ -137,7 +133,9 @@ object PipelinedShuffleShims {
       } finally RmmSpark.poolThreadFinishedForTask(context.taskAttemptId())
       finish()
     } catch {
-      case t: Throwable => finish(t)
+      case t: Throwable =>
+        finish(t)
+        if (!scala.util.control.NonFatal(t) && !t.isInstanceOf[InterruptedException]) throw t
     } finally TrampolineUtil.unsetTaskContext()
 
     override def hasNext: Boolean = synchronized {
