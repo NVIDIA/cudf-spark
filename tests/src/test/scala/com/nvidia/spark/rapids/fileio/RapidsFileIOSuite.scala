@@ -385,19 +385,23 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
   test("corrupt Parquet footer length fails bounds check before allocating") {
     withTempPath { root =>
       Files.createDirectories(root.toPath)
-      val file = new File(root, "corrupt.parquet")
-      val bytes = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
-      bytes.put(MAGIC)
-      bytes.position(32 - 8)
-      bytes.putInt(Int.MaxValue - 16)
-      bytes.put(MAGIC)
-      Files.write(file.toPath, bytes.array())
-      val path = new Path(file.toURI)
-      val inputFile = new HadoopFileIO(new Configuration()).newInputFile(path)
-      val err = intercept[RuntimeException] {
-        ParquetColumnarInputFile.readFooterBufferFromInputFile(inputFile, path)
+      val fileIO = new HadoopFileIO(new Configuration())
+      for ((name, footerLen) <- Seq(
+          ("oversized.parquet", Int.MaxValue - 16),
+          ("negative.parquet", -16))) {
+        val file = new File(root, name)
+        val bytes = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+        bytes.put(MAGIC)
+        bytes.position(32 - 8)
+        bytes.putInt(footerLen)
+        bytes.put(MAGIC)
+        Files.write(file.toPath, bytes.array())
+        val path = new Path(file.toURI)
+        val err = intercept[RuntimeException] {
+          ParquetColumnarInputFile.readFooterBufferFromInputFile(fileIO.newInputFile(path), path)
+        }
+        assert(err.getMessage.contains("corrupted file"), s"footerLen=$footerLen")
       }
-      assert(err.getMessage.contains("corrupted file"))
     }
   }
 

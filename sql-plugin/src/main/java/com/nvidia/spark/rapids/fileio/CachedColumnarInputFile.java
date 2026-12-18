@@ -167,24 +167,22 @@ public final class CachedColumnarInputFile<F> implements ColumnarInputFile<F> {
     List<CopyRange> missedRanges = new ArrayList<>(ranges.size());
     for (CopyRange range : ranges) {
       long len = range.getLength();
-      if (len > 0) {
-        Option<SeekableByteChannel> chOpt =
-            cache.getDataRangeChannel(raw, range.getInputOffset(), len);
-        if (chOpt.isDefined()) {
-          // Read and close each cached channel immediately so at most one channel stays open.
-          long startNs = System.nanoTime();
-          try (SeekableByteChannel channel = chOpt.get()) {
-            copyFromChannel(channel, output, range.getOutputOffset(), len);
-          } finally {
-            dataRangeHits.add(1L);
-            dataRangeHitsSize.add(len);
-            dataRangeReadTime.add(System.nanoTime() - startNs);
-          }
-        } else {
-          dataRangeMisses.add(1L);
-          dataRangeMissesSize.add(len);
-          missedRanges.add(range);
+      Option<SeekableByteChannel> chOpt =
+          cache.getDataRangeChannel(raw, range.getInputOffset(), len);
+      if (chOpt.isDefined()) {
+        // Read and close each cached channel immediately so at most one channel stays open.
+        long startNs = System.nanoTime();
+        try (SeekableByteChannel channel = chOpt.get()) {
+          copyFromChannel(channel, output, range.getOutputOffset(), len);
+        } finally {
+          dataRangeHits.add(1L);
+          dataRangeHitsSize.add(len);
+          dataRangeReadTime.add(System.nanoTime() - startNs);
         }
+      } else {
+        dataRangeMisses.add(1L);
+        dataRangeMissesSize.add(len);
+        missedRanges.add(range);
       }
     }
 

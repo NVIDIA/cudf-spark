@@ -354,12 +354,6 @@ object GpuParquetScan {
     }
   }
 
-  lazy val footerPrefetchBytes: Long = {
-    val conf = Option(org.apache.spark.SparkEnv.get).map(_.conf)
-      .getOrElse(new org.apache.spark.SparkConf(false))
-    PerfIOConf.S3PERF_SUFFIX_PREFETCH_SIZE.get(conf.getAll.toMap)
-  }
-
   def throwIfRebaseNeededInExceptionMode(table: Table, dateRebaseMode: DateTimeRebaseMode,
       timestampRebaseMode: DateTimeRebaseMode): Unit = {
     (0 until table.getNumberOfColumns).foreach { i =>

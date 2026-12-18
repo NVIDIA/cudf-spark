@@ -28,10 +28,10 @@ import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.HostAlloc$;
 import com.nvidia.spark.rapids.NvtxRegistry$;
+import com.nvidia.spark.rapids.PerfIOConf$;
 import com.nvidia.spark.rapids.RapidsConf$;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
-import com.nvidia.spark.rapids.parquet.GpuParquetScan$;
 import com.nvidia.spark.rapids.parquet.HMBInputFile;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
@@ -39,6 +39,8 @@ import org.apache.parquet.format.converter.ParquetMetadataConverter.MetadataFilt
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetFileWriter;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.spark.SparkConf;
+import org.apache.spark.SparkEnv;
 import scala.collection.immutable.Map;
 
 /** Uncached {@code ColumnarInputFile} for Spark Parquet files. */
@@ -46,6 +48,7 @@ public class ParquetColumnarInputFile extends BaseColumnarInputFile<ParquetMetad
 
   public static final int FOOTER_LENGTH_SIZE = Integer.BYTES;
   private static final byte[] PARQUET_MAGIC_ENCRYPTED = "PARE".getBytes(StandardCharsets.US_ASCII);
+  private static volatile long cachedFooterPrefetchBytes = -1L;
 
   private final Path filePath;
   private final MetadataFilter metadataFilter;
@@ -118,8 +121,18 @@ public class ParquetColumnarInputFile extends BaseColumnarInputFile<ParquetMetad
   public static HostMemoryBuffer readFooterBufferFromInputFile(
       RapidsInputFile inputFile,
       Path filePath) throws IOException {
-    return readFooterBufferFromInputFile(
-        inputFile, filePath, GpuParquetScan$.MODULE$.footerPrefetchBytes());
+    return readFooterBufferFromInputFile(inputFile, filePath, footerPrefetchBytes());
+  }
+
+  private static long footerPrefetchBytes() {
+    long size = cachedFooterPrefetchBytes;
+    if (size < 0L) {
+      SparkEnv env = SparkEnv.get();
+      SparkConf conf = env != null ? env.conf() : new SparkConf(false);
+      size = ((Long) PerfIOConf$.MODULE$.S3PERF_SUFFIX_PREFETCH_SIZE().get(conf)).longValue();
+      cachedFooterPrefetchBytes = size;
+    }
+    return size;
   }
 
   public static HostMemoryBuffer readFooterBufferFromInputFile(

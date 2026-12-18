@@ -60,16 +60,7 @@ public abstract class BaseColumnarInputFile<F> implements ColumnarInputFile<F> {
     if (ranges.isEmpty()) {
       return;
     }
-    List<CopyRange> nonEmpty = new ArrayList<>(ranges.size());
-    for (CopyRange range : ranges) {
-      if (range.getLength() > 0) {
-        nonEmpty.add(range);
-      }
-    }
-    if (nonEmpty.isEmpty()) {
-      return;
-    }
-    List<CopyRange> coalesced = coalesceRanges(nonEmpty);
+    List<CopyRange> coalesced = coalesceRanges(ranges);
     long startNs = System.nanoTime();
     try {
       readCoalescedChunks(output, coalesced);

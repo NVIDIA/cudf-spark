@@ -54,12 +54,13 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
   }
 
   private def column(name: String, data: Long, dictionary: Long,
-      bytes: Long): ColumnChunkMetaData = {
+      bytes: Long, uncompressedBytes: Long = -1L): ColumnChunkMetaData = {
     val primitive = new PrimitiveType(Repetition.REQUIRED, PrimitiveTypeName.INT64, name)
     val encoding = if (dictionary > 0) Encoding.RLE_DICTIONARY else Encoding.PLAIN
+    val uncompressed = if (uncompressedBytes == -1L) bytes * 2 else uncompressedBytes
     ColumnChunkMetaData.get(ColumnPath.get(name), primitive, CompressionCodecName.UNCOMPRESSED,
       null, Collections.singleton(encoding), Statistics.createStats(primitive),
-      data, dictionary, 7L, bytes, bytes * 2)
+      data, dictionary, 7L, bytes, uncompressed)
   }
 
   private def block(columns: ColumnChunkMetaData*): BlockMetaData = {
@@ -169,14 +170,26 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
   }
 
   test("computeOutputSize and copyBlocksData reject negative sizes and buffer shortfall") {
-    val negCol = column("bad", data = 104L, dictionary = 0L, bytes = -64L)
-    val okCol = column("ok", data = 4L, dictionary = 0L, bytes = 100L)
-    val negBlock = new BlockMetaData()
-    negBlock.addColumn(okCol)
-    negBlock.addColumn(negCol)
+    val negCompressedCol = column(
+      "bad_comp", data = 104L, dictionary = 0L, bytes = -64L, uncompressedBytes = 128L)
+    val negUncompressedCol = column(
+      "bad_uncomp", data = 104L, dictionary = 0L, bytes = 64L, uncompressedBytes = -128L)
+    val okCol = column("ok", data = 4L, dictionary = 0L, bytes = 100L, uncompressedBytes = 200L)
 
+    val negCompressedBlock = new BlockMetaData()
+    negCompressedBlock.addColumn(okCol)
+    negCompressedBlock.addColumn(negCompressedCol)
     intercept[IllegalArgumentException] {
-      ParquetPartitionReader.computeOutputSize(negBlock, CpuCompressionConfig.disabled())
+      ParquetPartitionReader.computeOutputSize(
+        negCompressedBlock, CpuCompressionConfig.disabled())
+    }
+
+    val negUncompressedBlock = new BlockMetaData()
+    negUncompressedBlock.addColumn(okCol)
+    negUncompressedBlock.addColumn(negUncompressedCol)
+    intercept[IllegalArgumentException] {
+      ParquetPartitionReader.computeOutputSize(
+        negUncompressedBlock, CpuCompressionConfig.disabled())
     }
 
     var vectoredCalls = 0
@@ -213,7 +226,7 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
     withResource(HostMemoryBuffer.allocate(64, false)) { hmb =>
       val out = new HostMemoryOutputStream(hmb)
       intercept[IllegalArgumentException] {
-        reader.copy(out, Seq(negBlock))
+        reader.copy(out, Seq(negCompressedBlock))
       }
       assert(vectoredCalls == 0)
       assert(out.getPos == 0L)
