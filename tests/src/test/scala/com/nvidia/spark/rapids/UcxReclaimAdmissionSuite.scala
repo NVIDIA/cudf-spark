@@ -22,7 +22,8 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.{SparkConf, SparkContext}
-import org.apache.spark.sql.rapids.{DriverGcTrigger, GpuBroadcastCleanerListener, GpuShuffleEnv}
+import org.apache.spark.sql.rapids.{DriverGcTrigger, GpuBroadcastCleanerListener, GpuShuffleEnv,
+  GpuShuffleRegistry}
 
 /**
  * The check that both plugins run before they start the UCX shuffle reclaim. Each test changes
@@ -139,7 +140,8 @@ class UcxReclaimAdmissionSuite extends AnyFunSuite {
   private def stopDriverReclaim(): Unit =
     Seq[AutoCloseable](() => DriverGcTrigger.shutdown(),
       () => GpuBroadcastCleanerListener.shutdown(),
-      () => ShuffleCleanupManager.shutdown()).safeClose()
+      () => ShuffleCleanupManager.shutdown(),
+      () => GpuShuffleRegistry.shutdown()).safeClose()
 
   test("a driver GC delay that the key rejects fails the driver's start before it starts " +
       "anything") {
@@ -156,13 +158,15 @@ class UcxReclaimAdmissionSuite extends AnyFunSuite {
 
   test("a driver start shuts down the reclaim that another context started, with the policy " +
       "empty too, since Spark never shuts down a context whose plugin init failed") {
-    val broadcastOn = base.clone.set(gateKey, "broadcast")
+    val bothOn = base.clone.set(gateKey, "shuffle,broadcast")
     val off = base.clone.remove(gateKey)
     try {
-      UcxShuffleReclaimDriver.start(mock[SparkContext], new RapidsConf(broadcastOn), broadcastOn)
-      assert(ShuffleCleanupManager.get != null, "the broadcast part started no cleanup manager")
+      UcxShuffleReclaimDriver.start(mock[SparkContext], new RapidsConf(bothOn), bothOn)
+      assert(ShuffleCleanupManager.get != null, "the first start started no cleanup manager")
+      assert(GpuShuffleRegistry.get != null, "the shuffle part installed no registry")
       UcxShuffleReclaimDriver.start(mock[SparkContext], new RapidsConf(off), off)
       assert(ShuffleCleanupManager.get == null, "the other context's cleanup manager still runs")
+      assert(GpuShuffleRegistry.get == null, "the other context's shuffle registry remains")
     } finally {
       stopDriverReclaim()
     }

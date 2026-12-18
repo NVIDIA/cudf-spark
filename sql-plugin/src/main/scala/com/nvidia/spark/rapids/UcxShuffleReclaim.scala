@@ -109,6 +109,7 @@ private[rapids] object UcxShuffleReclaimDriver extends Logging {
     DriverGcTrigger.shutdown()
     GpuBroadcastCleanerListener.shutdown()
     ShuffleCleanupManager.shutdownIfOtherContext(sc)
+    GpuShuffleRegistry.shutdown()
     val policy = conf.queryEndReclaimPolicy
     val isDataBricks = VersionUtils.isDataBricks
     val broadcastRefusal =
