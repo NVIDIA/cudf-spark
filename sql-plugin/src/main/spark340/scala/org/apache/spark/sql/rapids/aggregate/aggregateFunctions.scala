@@ -37,7 +37,7 @@ abstract class GpuDecimalAverage(child: Expression, sumDataType: DecimalType, fa
   // This is to conform with Spark's behavior in the Average aggregate function.
   override lazy val evaluateExpression: Expression = {
     GpuCast(
-      GpuDecimalDivide(sum, GpuCast(count, DecimalType.LongDecimal)(), dataType,
+      GpuDecimalDivide(sumForEvaluate, GpuCast(count, DecimalType.LongDecimal)(), dataType,
         failOnError = failOnError, failOnDivideByZero = false), dataType, ansiMode = failOnError)()
   }
 
