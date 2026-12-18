@@ -15,8 +15,14 @@
  */
 package org.apache.spark.sql.rapids
 
-import com.nvidia.spark.rapids.ColumnarOutputWriterFactory
+import java.net.URI
+import java.util.Collections
+
+import com.nvidia.spark.rapids.{ColumnarOutputWriter, ColumnarOutputWriterFactory}
+import com.nvidia.spark.rapids.fileio.FileIOConfig
+import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.RawLocalFileSystem
 import org.apache.hadoop.mapreduce.TaskAttemptContext
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.any
@@ -24,23 +30,45 @@ import org.mockito.Mockito.{verify, when}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.internal.io.FileCommitProtocol.TaskCommitMessage
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.util.SerializableConfiguration
 
+class AttemptCheckingFileSystem extends RawLocalFileSystem {
+  override def initialize(uri: URI, conf: Configuration): Unit = {
+    super.initialize(uri, conf)
+    require(uri.getPath == "/" + conf.get("mapreduce.task.attempt.id"))
+  }
+}
+
 class GpuFileFormatWriterConfIsolationSuite extends AnyFunSuite {
 
-  test("executeTask clones description.serializableHadoopConf before setting task properties") {
+  test("committer and output FileIO see the same attempt without changing the job configuration") {
     val sharedConf = new Configuration(false)
     sharedConf.set("rapids.test.key", "original")
+    sharedConf.set("fs.check.impl", classOf[AttemptCheckingFileSystem].getName)
+    sharedConf.setBoolean("fs.check.impl.disable.cache", true)
+
+    val config = mock[Broadcast[FileIOConfig]]
+    when(config.value).thenReturn(new FileIOConfig(
+      "HadoopFileIO", Collections.emptyList[(String, String)]().iterator()))
+    val factory = mock[ColumnarOutputWriterFactory]
+    when(factory.newInstance(any(), any(), any(), any(), any(), any())).thenAnswer { call =>
+      val context = call.getArgument[TaskAttemptContext](2)
+      val io = call.getArgument[RapidsFileIO](5)
+      io.newOutputFile(s"check://local/${context.getTaskAttemptID}")
+      mock[ColumnarOutputWriter]
+    }
 
     val col = AttributeReference("a", IntegerType)()
     val description = new GpuWriteJobDescription(
       uuid = "test-job-uuid",
       serializableHadoopConf = new SerializableConfiguration(sharedConf),
-      outputWriterFactory = mock[ColumnarOutputWriterFactory],
+      broadcastedFileIOConfig = config,
+      outputWriterFactory = factory,
       allColumns = Seq(col),
       dataColumns = Seq(col),
       partitionColumns = Seq.empty,
@@ -59,8 +87,8 @@ class GpuFileFormatWriterConfIsolationSuite extends AnyFunSuite {
       description,
       "20260101000000",
       0,
-      1,
       0,
+      2,
       committer,
       Iterator.empty,
       None,
@@ -69,13 +97,15 @@ class GpuFileFormatWriterConfIsolationSuite extends AnyFunSuite {
 
     val ctxCaptor = ArgumentCaptor.forClass(classOf[TaskAttemptContext])
     verify(committer).setupTask(ctxCaptor.capture())
+    verify(factory).newInstance(any(), any(), any(), any(), any(), any())
     val taskConf = ctxCaptor.getValue.getConfiguration
 
     assert(taskConf ne sharedConf)
     assert(taskConf.get("rapids.test.key") == "original")
-    assert(taskConf.get("mapreduce.job.id") != null)
-    assert(taskConf.get("mapreduce.task.id") != null)
-    assert(taskConf.get("mapreduce.task.attempt.id") != null)
+    val attempt = ctxCaptor.getValue.getTaskAttemptID
+    assert(taskConf.get("mapreduce.job.id") == attempt.getJobID.toString)
+    assert(taskConf.get("mapreduce.task.id") == attempt.getTaskID.toString)
+    assert(taskConf.get("mapreduce.task.attempt.id") == attempt.toString)
     assert(taskConf.getBoolean("mapreduce.task.ismap", false))
     assert(taskConf.getInt("mapreduce.task.partition", -1) == 0)
 

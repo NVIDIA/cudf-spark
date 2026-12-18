@@ -81,7 +81,7 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
           None,
           false,
           false,
-          mockJobDescription.fileIO) {
+          mockJobDescription.newFileIO(context)) {
 
     // this writer (for tests) doesn't do anything and passes through the
     // batch passed to it when asked to transform, which is done to
@@ -152,7 +152,7 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
       false,
       Seq.empty,
       debugPath,
-      rapidsFileIO = mockJobDescription.fileIO) {
+      rapidsFileIO = mockJobDescription.newFileIO(mockTaskAttemptContext)) {
     override val tableWriter: TableWriter = mock[TableWriter]
     override def getOutputStream: OutputStream = nextWriterStream
     override def path(): String = null

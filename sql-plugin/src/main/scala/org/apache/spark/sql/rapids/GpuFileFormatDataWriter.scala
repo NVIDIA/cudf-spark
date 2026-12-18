@@ -30,7 +30,8 @@ import com.nvidia.spark.rapids.fileio.FileIOConfig
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import com.nvidia.spark.rapids.shims.GpuFileFormatDataWriterShim
 import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
-import org.apache.hadoop.mapreduce.TaskAttemptContext
+import org.apache.hadoop.mapred.JobConf
+import org.apache.hadoop.mapreduce.{MRJobConfig, TaskAttemptContext, TaskAttemptID}
 
 import org.apache.spark.{TaskContext, TaskOutputFileAlreadyExistException}
 import org.apache.spark.broadcast.Broadcast
@@ -127,6 +128,30 @@ abstract class GpuFileFormatDataWriter(
     taskAttemptContext: TaskAttemptContext,
     committer: FileCommitProtocol) extends DataWriter[ColumnarBatch] {
 
+  private var cachedFileIO: RapidsFileIO = _
+
+  protected final def taskFileIO: RapidsFileIO = synchronized {
+    if (cachedFileIO == null) {
+      cachedFileIO = description.newFileIO(taskAttemptContext)
+      // Fallback cleanup if writer construction fails before commit()/abort()/close() runs.
+      Option(TaskContext.get()).foreach { tc =>
+        tc.addTaskCompletionListener[Unit](_ => closeFileIO())
+      }
+    }
+    cachedFileIO
+  }
+
+  private def closeFileIO(): Unit = {
+    val toClose = synchronized {
+      val io = cachedFileIO
+      cachedFileIO = null
+      io
+    }
+    if (toClose != null) {
+      toClose.close()
+    }
+  }
+
   protected class WriterAndStatus {
     var writer: ColumnarOutputWriter = _
 
@@ -221,7 +246,7 @@ abstract class GpuFileFormatDataWriter(
   override def commit(): WriteTaskResult = {
     updateWritersNumber()
     releaseResources()
-    description.closeFileIO()
+    closeFileIO()
     val (taskCommitMessage, taskCommitTime) = TimingUtils.timeTakenMs {
       committer.commitTask(taskAttemptContext)
     }
@@ -242,7 +267,7 @@ abstract class GpuFileFormatDataWriter(
         firstError = t
     }
     try {
-      description.closeFileIO()
+      closeFileIO()
     } catch {
       case t: Throwable =>
         if (firstError == null) {
@@ -268,7 +293,7 @@ abstract class GpuFileFormatDataWriter(
   }
 
   override def close(): Unit = {
-    description.closeFileIO()
+    closeFileIO()
   }
 }
 
@@ -316,7 +341,7 @@ class GpuSingleDirectoryDataWriter(
       context = taskAttemptContext,
       statsTrackers = statsTrackers,
       debugOutputPath = debugOutputPath,
-      fileIO = description.fileIO)
+      fileIO = taskFileIO)
 
     statsTrackers.foreach(_.newFile(currentPath))
   }
@@ -793,7 +818,7 @@ class GpuDynamicPartitionDataSingleWriter(
       context = taskAttemptContext,
       statsTrackers = statsTrackers,
       debugOutputPath = debugOutputPath,
-      description.fileIO)
+      taskFileIO)
 
     statsTrackers.foreach(_.newFile(currentPath))
     outWriter
@@ -1189,29 +1214,19 @@ class GpuWriteJobDescription(
     val concurrentWriterPartitionFlushSize: Long)
   extends Serializable {
 
-  @transient private var cachedFileIO: RapidsFileIO = _
-
-  def fileIO: RapidsFileIO = synchronized {
-    if (cachedFileIO == null) {
-      cachedFileIO = broadcastedFileIOConfig.value.load(serializableHadoopConf.value)
-      // Fallback cleanup if writer construction fails before commit()/abort()/close() runs.
-      Option(TaskContext.get()).foreach { tc =>
-        tc.addTaskCompletionListener[Unit](_ => closeFileIO())
-      }
-    }
-    cachedFileIO
+  def newTaskConf(id: TaskAttemptID): JobConf = {
+    // JobContextImpl reuses a JobConf, but would copy a plain Configuration again.
+    val conf = new JobConf(serializableHadoopConf.value)
+    conf.set(MRJobConfig.ID, id.getJobID.toString)
+    conf.set(MRJobConfig.TASK_ID, id.getTaskID.toString)
+    conf.set(MRJobConfig.TASK_ATTEMPT_ID, id.toString)
+    conf.setBoolean(MRJobConfig.TASK_ISMAP, true)
+    conf.setInt(MRJobConfig.TASK_PARTITION, 0)
+    conf
   }
 
-  private[rapids] def closeFileIO(): Unit = {
-    val toClose = synchronized {
-      val io = cachedFileIO
-      cachedFileIO = null
-      io
-    }
-    if (toClose != null) {
-      toClose.close()
-    }
-  }
+  def newFileIO(context: TaskAttemptContext): RapidsFileIO =
+    broadcastedFileIOConfig.value.load(context.getConfiguration)
 
   assert(AttributeSet(allColumns) == AttributeSet(partitionColumns ++ dataColumns),
     s"""

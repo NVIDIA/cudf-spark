@@ -329,18 +329,8 @@ object GpuFileFormatWriter extends Logging {
     val taskAttemptId = new TaskAttemptID(taskId, sparkAttemptNumber)
 
     // Set up the attempt context required to use in the output committer.
-    val taskAttemptContext: TaskAttemptContext = {
-      // Clone the configuration before setting task-specific properties so shared broadcast
-      // configurations are never mutated concurrently across tasks.
-      val hadoopConf = new Configuration(description.serializableHadoopConf.value)
-      hadoopConf.set("mapreduce.job.id", jobId.toString)
-      hadoopConf.set("mapreduce.task.id", taskAttemptId.getTaskID.toString)
-      hadoopConf.set("mapreduce.task.attempt.id", taskAttemptId.toString)
-      hadoopConf.setBoolean("mapreduce.task.ismap", true)
-      hadoopConf.setInt("mapreduce.task.partition", 0)
-
-      new TaskAttemptContextImpl(hadoopConf, taskAttemptId)
-    }
+    val taskAttemptContext = new TaskAttemptContextImpl(
+      description.newTaskConf(taskAttemptId), taskAttemptId)
 
     committer.setupTask(taskAttemptContext)
 
