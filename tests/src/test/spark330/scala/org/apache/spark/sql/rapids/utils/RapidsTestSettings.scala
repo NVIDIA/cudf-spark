@@ -70,7 +70,6 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsV1WriteFallbackSuite]
   enableSuite[RapidsGlobalTempViewSuite]
   enableSuite[RapidsDataFrameJoinSuite]
-    .exclude("SPARK-24690 enables star schema detection even if CBO disabled", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14653"))
   enableSuite[RapidsBroadcastJoinSuite]
     .exclude("unsafe broadcast hash join updates peak execution memory", WONT_FIX_ISSUE("CPU memory metric test; not applicable to GPU broadcast hash join execution."))
     .exclude("unsafe broadcast hash outer join updates peak execution memory", WONT_FIX_ISSUE("CPU memory metric test; not applicable to GPU broadcast hash join execution."))

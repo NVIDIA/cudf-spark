@@ -105,7 +105,6 @@ class GpuOptimisticTransaction(deltaLog: DeltaLog,
 
       val (statsDataSchema, statsCollectionSchema) = getStatsSchema(output, partitionSchema)
 
-      val indexedCols = DeltaConfigs.DATA_SKIPPING_NUM_INDEXED_COLS.fromMetaData(metadata)
       val prefixLength =
         spark.sessionState.conf.getConf(DeltaSQLConf.DATA_SKIPPING_STRING_PREFIX_LENGTH)
       val tableSchema = {
@@ -118,15 +117,17 @@ class GpuOptimisticTransaction(deltaLog: DeltaLog,
           statsDataSchema.toStructType
         }
       }
+      val statsColumnSelection =
+        GpuStatsColumnSelection.fromMetadata(metadata, tableSchema)
 
       val statsCollection = new GpuStatisticsCollection {
         override protected def spark: SparkSession = getActiveSparkSession
         override val deletionVectorsSupported =
           DeltaRuntimeShim.unsafeVolatileSnapshotFromLog(deltaLog).protocol
             .isFeatureSupported(DeletionVectorsTableFeature)
-        override val tableDataSchema = tableSchema
+        override val tableDataSchema = statsColumnSelection.tableDataSchema
         override val dataSchema = statsDataSchema.toStructType
-        override val numIndexedCols = indexedCols
+        override val numIndexedCols = statsColumnSelection.numIndexedCols
         override val stringPrefixLength: Int = prefixLength
       }
 
