@@ -126,6 +126,7 @@ trait DeltaRuntimeShim {
 object DeltaRuntimeShim {
   private val SparkVersion = """^(\d+)\.(\d+)\.(\d+).*""".r
   private val DELTA_MAJOR_MINOR = """^(\d+)\.(\d+)\..*""".r
+  private val DELTA_411_PATCH_VERSION = """^4\.1\.1\.\d+$""".r
   private val DELTA_432_PATCH_VERSION = """^4\.3\.2\.\d+$""".r
   private val SUPPORTED_OSS_DELTA_43_VERSIONS = Set("4.3.0", "4.3.1")
 
@@ -178,7 +179,8 @@ object DeltaRuntimeShim {
     (deltaVersion, sparkVersion) match {
       case (version, SparkVersion("4", "0", _)) if version != null && version.startsWith("4.0.") =>
         Some("org.apache.spark.sql.delta.rapids.delta40x.Delta40xRuntimeShim")
-      case ("4.1.0", SparkVersion("4", "1", "0" | "1")) =>
+      case ("4.1.0", SparkVersion("4", "1", "0" | "1")) |
+           (DELTA_411_PATCH_VERSION(), SparkVersion("4", "1", "1")) =>
         Some("org.apache.spark.sql.delta.rapids.delta41x.Delta41xRuntimeShim")
       case _ => None
     }
