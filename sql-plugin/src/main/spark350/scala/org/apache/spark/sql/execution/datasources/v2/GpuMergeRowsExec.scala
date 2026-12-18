@@ -478,15 +478,20 @@ class GpuMergeBatchIterator(
         //  e.g. all cases need to update split, which leads to a result batch whose row
         //  count is twice of input batch. We need to handle this case by splitting the outputs
         // https://github.com/NVIDIA/spark-rapids/issues/13712
-        withResource(GpuBatchUtils.concatSpillBatchesAndClose(outputs.toSeq)) { spillable =>
-          spillable.get.getColumnarBatch()
-        }
+        concatAndMaterializeOutputs(outputs.toSeq)
       }
     }
     if (writeSummaryEnabled) {
       mergeMetrics.addAll(attemptMetrics)
     }
     result
+  }
+
+  protected[v2] def concatAndMaterializeOutputs(
+      outputs: Seq[SpillableColumnarBatch]): ColumnarBatch = {
+    withResource(GpuBatchUtils.concatSpillBatchesAndClose(outputs)) { spillable =>
+      spillable.get.getColumnarBatch()
+    }
   }
 
   /**

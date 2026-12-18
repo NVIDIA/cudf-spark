@@ -22,9 +22,11 @@ package org.apache.spark.sql.execution.datasources.v2
 
 import ai.rapids.cudf.Table
 import com.nvidia.spark.rapids.{GpuBoundReference, GpuColumnVector, GpuLeafExpression, GpuLiteral,
-  GpuRangeExec, GpuUuid, NoopMetric, RmmSparkRetrySuiteBase, SparkQueryCompareTestSuite}
+  GpuRangeExec, GpuUuid, NoopMetric, RmmSparkRetrySuiteBase, SparkQueryCompareTestSuite,
+  SpillableColumnarBatch}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.spill.SpillFramework
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, ExprId}
@@ -87,6 +89,57 @@ class GpuMergeBatchIteratorUuidRetrySuite extends RmmSparkRetrySuiteBase {
       withResource(it.next()) { batch =>
         if (injectOom) {
           assert(RmmSpark.getAndResetNumRetryThrow(/* taskId = */ 1) > 0)
+        }
+        withResource(batch.column(1).asInstanceOf[GpuColumnVector].copyToHost()) { h =>
+          (0 until h.getRowCount.toInt).map(i => h.getUTF8String(i).toString)
+        }
+      }
+    }
+    assert(outputs.head === outputs(1))
+    assert(outputs.head.toSet.size === 4)
+  }
+
+  test("GpuMergeBatchIterator restores GpuUuid on retry OOM during final output readback") {
+    val outputs = Seq(true, false).map { injectOom =>
+      val idRef = GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "id")
+      val insert = GpuKeep(
+        GpuLiteral.create(true, BooleanType),
+        Seq(idRef, GpuUuid(42L, doContextCheck = true)),
+        ACTION_INSERT)
+      var attempts = 0
+      var injected = false
+      val it = new GpuMergeBatchIterator(
+        Array(IntegerType),
+        Seq(buildBatch()).iterator,
+        isTargetRowPresent = GpuLiteral.create(false, BooleanType),
+        isSourceRowPresent = GpuLiteral.create(true, BooleanType),
+        matchedInstructionExecs = Nil,
+        notMatchedInstructionExecs = Seq(insert),
+        notMatchedBySourceInstructionExecs = Nil,
+        numOutputRows = NoopMetric,
+        numOutputBatches = NoopMetric,
+        opTime = NoopMetric,
+        mergeMetrics = MergeRowMetrics.NOOP) {
+        override protected[v2] def concatAndMaterializeOutputs(
+            pendingOutputs: Seq[SpillableColumnarBatch]): ColumnarBatch = {
+          attempts += 1
+          if (injectOom && !injected) {
+            injected = true
+            assert(pendingOutputs.size == 1)
+            assert(SpillFramework.stores.deviceStore.spill(Long.MaxValue) > 0)
+            RmmSpark.forceRetryOOM(
+              RmmSpark.getCurrentThreadId, 1, RmmSpark.OomInjectionType.GPU.ordinal, 0)
+          }
+          super.concatAndMaterializeOutputs(pendingOutputs)
+        }
+      }
+
+      withResource(it.next()) { batch =>
+        if (injectOom) {
+          assert(attempts === 2)
+          assert(RmmSpark.getAndResetNumRetryThrow(/* taskId = */ 1) > 0)
+        } else {
+          assert(attempts === 1)
         }
         withResource(batch.column(1).asInstanceOf[GpuColumnVector].copyToHost()) { h =>
           (0 until h.getRowCount.toInt).map(i => h.getUTF8String(i).toString)
