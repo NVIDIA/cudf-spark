@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "400db173"}
+{"spark":["400db173","410db183"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.execution.datasources.v2.rapids
 
@@ -25,7 +25,7 @@ import org.apache.spark.SparkContext
 
 /** Limits DBR's nested Delta data-writing command to a validated atomic CTAS/RTAS call stack. */
 object GpuAtomicDeltaWriteContext {
-  private val activeKey = "spark.rapids.sql.delta.atomicWrite.active"
+  private val activeKey = "spark.cudf.sql.delta.atomicWrite.active"
   private val activeToken = UUID.randomUUID().toString
 
   def isActive: Boolean = SparkContext.getActive

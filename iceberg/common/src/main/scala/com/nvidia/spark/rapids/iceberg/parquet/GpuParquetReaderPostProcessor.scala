@@ -29,7 +29,7 @@ import com.nvidia.spark.rapids.GpuColumnVector
 import com.nvidia.spark.rapids.GpuMetric.GPU_OUTPUT_BATCH_BYTES
 import com.nvidia.spark.rapids.GpuScalar
 import com.nvidia.spark.rapids.NoopMetric
-import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
+import com.nvidia.spark.rapids.RapidsPluginImplicits.{AutoCloseableColumn, AutoCloseableProducingSeq}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.SpillableColumnarBatch
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
@@ -135,6 +135,23 @@ private[iceberg] case class FetchConstant(
 
   override def display(indent: Int): String = {
     " " * indent + s"FetchConstant(fieldId=$fieldId, ${sparkType.simpleString})"
+  }
+}
+
+/** Fill a field missing from an old data file with its Iceberg initial default. */
+private[iceberg] case class FillDefault(
+    fieldId: Int,
+    value: Any,
+    sparkType: DataType
+) extends ColumnAction {
+  override def execute(ctx: ColumnActionContext): CudfColumnVector = {
+    withResource(GpuScalar.from(value, sparkType)) { scalar =>
+      CudfColumnVector.fromScalar(scalar, ctx.numRows)
+    }
+  }
+
+  override def display(indent: Int): String = {
+    " " * indent + s"FillDefault(fieldId=$fieldId, ${sparkType.simpleString})"
   }
 }
 
@@ -373,10 +390,9 @@ private[iceberg] case class ProcessStruct(
   }
 }
 
-
 /**
  * Helper object for building column actions when field is missing from file schema.
- * Shared between ActionBuildingVisitor and GpuParquetReaderPostProcessor.
+ * Shared between BaseActionBuildingVisitor and GpuParquetReaderPostProcessor.
  */
 private[iceberg] object MissingFieldActionBuilder {
   /**
@@ -384,10 +400,10 @@ private[iceberg] object MissingFieldActionBuilder {
    * Checks constants, metadata columns, and optionality.
    */
   def buildAction(
-      fieldId: Int,
+      field: Types.NestedField,
       sparkType: DataType,
-      isFieldOptional: Boolean,
       idToConstant: JMap[Integer, _]): ColumnAction = {
+    val fieldId = field.fieldId()
     // Row-lineage metadata needs per-row inheritance rather than ordinary constants.
     if (fieldId == ShimUtils.rowIdFieldId()) {
       return InheritRowId
@@ -412,11 +428,16 @@ private[iceberg] object MissingFieldActionBuilder {
       throw new UnsupportedOperationException("IS_DELETED meta column is not supported yet")
     }
 
-    // 3. Check if optional - fill null
-    if (isFieldOptional) {
+    // 3. Materialize Iceberg's initial default for data written before this field was added.
+    if (ShimUtils.hasInitialDefault(field)) {
+      return FillDefault(fieldId, ShimUtils.initialDefaultToSpark(field), sparkType)
+    }
+
+    // 4. Check if optional - fill null
+    if (field.isOptional) {
       FillNull(sparkType)
     } else {
-      // 4. Required field missing - throw error
+      // 5. Required field without an initial default is invalid.
       throw new IllegalArgumentException(s"Missing required field: $fieldId")
     }
   }
@@ -425,9 +446,9 @@ private[iceberg] object MissingFieldActionBuilder {
 /**
  * Visitor to build column action tree by comparing expected schema with file schema.
  * Uses SchemaWithPartnerVisitor where partner is the corresponding file schema type.
- * Tracks current field context to handle missing primitives properly.
+ * Tracks current field context to handle missing leaf fields and containers.
  */
-private class ActionBuildingVisitor(
+private[iceberg] class BaseActionBuildingVisitor(
     idToConstant: JMap[Integer, _]
 ) extends SchemaWithPartnerVisitor[Type, ColumnAction] {
 
@@ -478,9 +499,8 @@ private class ActionBuildingVisitor(
         return FillNull(sparkType)
       }
       return MissingFieldActionBuilder.buildAction(
-        currentField.fieldId(),
+        currentField,
         sparkType,
-        currentField.isOptional,
         idToConstant)
     }
 
@@ -516,8 +536,7 @@ private class ActionBuildingVisitor(
   override def beforeField(field: Types.NestedField, partner: Type): Unit = {
     fieldStack.push((field, partner,
       isInsideConstantStruct ||
-        (field.`type`().isStructType &&
-          idToConstant.containsKey(field.fieldId()))))
+        (field.`type`().isStructType && idToConstant.containsKey(field.fieldId()))))
   }
 
   override def afterField(field: Types.NestedField, partner: Type): Unit = {
@@ -539,9 +558,8 @@ private class ActionBuildingVisitor(
         return FillNull(sparkType)
       }
       return MissingFieldActionBuilder.buildAction(
-        currentField.fieldId(),
+        currentField,
         sparkType,
-        currentField.isOptional,
         idToConstant)
     }
 
@@ -563,9 +581,8 @@ private class ActionBuildingVisitor(
         return FillNull(sparkType)
       }
       return MissingFieldActionBuilder.buildAction(
-        currentField.fieldId(),
+        currentField,
         sparkType,
-        currentField.isOptional,
         idToConstant)
     }
 
@@ -576,10 +593,9 @@ private class ActionBuildingVisitor(
     }
   }
 
-  override def primitive(
-      primitive: Type.PrimitiveType,
-      partner: Type): ColumnAction = {
-    val expectedType = SparkSchemaUtil.convert(primitive)
+  /** Builds an action for a primitive or a logical leaf supplied by a version-specific visitor. */
+  protected def buildLeafAction(expectedType: Type, partner: Type): ColumnAction = {
+    val expectedSparkType = SparkSchemaUtil.convert(expectedType)
     val fieldId = currentField.fieldId()
 
     // Lineage columns may be physically present but contain nulls that must inherit
@@ -593,22 +609,27 @@ private class ActionBuildingVisitor(
 
     if (partner != null) {
       // Partner exists - check for type promotion
-      val fileType = SparkSchemaUtil.convert(partner.asPrimitiveType())
-      if (DataType.equalsStructurally(expectedType, fileType)) {
+      val fileSparkType = SparkSchemaUtil.convert(partner)
+      if (DataType.equalsStructurally(expectedSparkType, fileSparkType)) {
         PassThrough
       } else {
-        UpCast(fileType, expectedType)
+        UpCast(fileSparkType, expectedSparkType)
       }
     } else if (isInsideConstantStruct || isInsideMissingContainer) {
       // Children of a missing container — see struct() for rationale.
-      FillNull(expectedType)
+      FillNull(expectedSparkType)
     } else {
       MissingFieldActionBuilder.buildAction(
-        currentField.fieldId(),
-        expectedType,
-        currentField.isOptional,
+        currentField,
+        expectedSparkType,
         idToConstant)
     }
+  }
+
+  override def primitive(
+      primitive: Type.PrimitiveType,
+      partner: Type): ColumnAction = {
+    buildLeafAction(primitive, partner)
   }
 }
 
@@ -756,7 +777,7 @@ class GpuParquetReaderPostProcessor(
 
   // Pre-compute action tree by visiting expected schema with file schema as partner
   private lazy val rootAction: ColumnAction = buildActionTimeMetric.ns {
-    val visitor = new ActionBuildingVisitor(idToConstant)
+    val visitor = ShimUtils.newActionBuildingVisitor(idToConstant)
     val accessors = new FileSchemaAccessors()
     SchemaWithPartnerVisitor.visit(
       expectedSchema.asStruct(),
@@ -833,81 +854,96 @@ class GpuParquetReaderPostProcessor(
   def process(originalBatch: ColumnarBatch): ColumnarBatch = {
     require(originalBatch != null, "Columnar batch can't be null")
 
+    val passThrough = closeOnExcept(originalBatch) { _ =>
+      canPassThroughBatch
+    }
     // Fast path: if schemas match exactly, pass through without processing
-    if (canPassThroughBatch) {
+    if (passThrough) {
       currentNumRows = originalBatch.numRows()
-      return originalBatch
-    }
+      originalBatch
+    } else {
+      val (decodedBytes, spillableBatch) = closeOnExcept(originalBatch) { _ =>
+        // The DV path injects unprojected columns that get dropped below; charging them goes
+        // negative.
+        val bytes = rootAction match {
+          case ProcessStruct(_, indices) =>
+            indices.flatten.distinct.map { i =>
+              originalBatch.column(i).asInstanceOf[GpuColumnVector].getBase.getDeviceMemorySize
+            }.sum
+          case _ => GpuColumnVector.getTotalDeviceMemoryUsed(originalBatch)
+        }
+        (bytes, SpillableColumnarBatch(originalBatch, ACTIVE_ON_DECK_PRIORITY))
+      }
 
-    // The DV path injects unprojected columns that get dropped below; charging them goes negative.
-    val decodedBytes = rootAction match {
-      case ProcessStruct(_, indices) =>
-        indices.flatten.distinct.map { i =>
-          originalBatch.column(i).asInstanceOf[GpuColumnVector].getBase.getDeviceMemorySize
-        }.sum
-      case _ => GpuColumnVector.getTotalDeviceMemoryUsed(originalBatch)
-    }
+      val outputBatch = postProcessTimeMetric.ns {
+        // Snapshot the _pos counters before withRetryNoSplit. FetchRowPosition.execute commits
+        // its advance to the processor after fromLongs() succeeds, but a later field action in
+        // the same safeMap iteration (UpCast, FillNull, GpuColumnVector.from, ...) can still
+        // OOM and cause withRetryNoSplit to rerun this whole block. Without a restore, the
+        // retry would see already-advanced counters and produce wrong _pos values.
+        val snapBlockIndex = curBlockIndex
+        val snapProcessedRowCount = processedRowCount
+        val snapProcessedBlockRowCounts = processedBlockRowCounts
+        withRetryNoSplit(spillableBatch) { scb =>
+          curBlockIndex = snapBlockIndex
+          processedRowCount = snapProcessedRowCount
+          processedBlockRowCounts = snapProcessedBlockRowCounts
+          require(currentRowPositions == null, "Row-position cache leaked across retry attempts")
+          // getColumnarBatch() returns a batch with refcounts incremented.
+          // We MUST close it to balance the refcounts, even if an exception occurs.
+          withResource(scb.getColumnarBatch()) { batch =>
+            var primaryError: Throwable = null
+            try {
+              currentNumRows = batch.numRows()
+              cacheNativeRowPositions(batch)
 
-    val outputBatch = postProcessTimeMetric.ns {
-      // Snapshot the _pos counters before withRetryNoSplit. FetchRowPosition.execute commits
-      // its advance to the processor after fromLongs() succeeds, but a later field action in
-      // the same safeMap iteration (UpCast, FillNull, GpuColumnVector.from, ...) can still
-      // OOM and cause withRetryNoSplit to rerun this whole block. Without a restore, the
-      // retry would see already-advanced counters and produce wrong _pos values.
-      val snapBlockIndex = curBlockIndex
-      val snapProcessedRowCount = processedRowCount
-      val snapProcessedBlockRowCounts = processedBlockRowCounts
-      withRetryNoSplit(SpillableColumnarBatch(originalBatch, ACTIVE_ON_DECK_PRIORITY)) { scb =>
-        curBlockIndex = snapBlockIndex
-        processedRowCount = snapProcessedRowCount
-        processedBlockRowCounts = snapProcessedBlockRowCounts
-        require(currentRowPositions == null, "Row-position cache leaked across retry attempts")
-        // getColumnarBatch() returns a batch with refcounts incremented.
-        // We MUST close it to balance the refcounts, even if an exception occurs.
-        withResource(scb.getColumnarBatch()) { batch =>
-          try {
-            currentNumRows = batch.numRows()
-            cacheNativeRowPositions(batch)
+              // Execute actions on batch (rootAction must be ProcessStruct here since
+              // PassThrough is handled by canPassThroughBatch early return)
+              val (fieldActions, inputIndices) = rootAction match {
+                case ProcessStruct(actions, indices) => (actions, indices)
+                case _ => throw new IllegalStateException(
+                  "Root action must be ProcessStruct, but got: " +
+                    rootAction.getClass.getSimpleName)
+              }
 
-            // Execute actions on batch (rootAction must be ProcessStruct here since
-            // PassThrough is handled by canPassThroughBatch early return)
-            val (fieldActions, inputIndices) = rootAction match {
-              case ProcessStruct(actions, indices) => (actions, indices)
-              case _ => throw new IllegalStateException(
-                s"Root action must be ProcessStruct, but got: ${rootAction.getClass.getSimpleName}")
-            }
-
-            // Root-level columns are not wrapped in a single struct column, so we cannot execute
-            // ProcessStruct directly here. Instead we run each field action against the matching
-            // batch column (or None for generated fields) and assemble the output batch ourselves.
-            val columns: Seq[ColumnVector] =
-              fieldActions.zip(inputIndices).zipWithIndex.safeMap {
-              case ((action, inputIndex), idx) =>
-                val col = inputIndex.map(i =>
-                  batch.column(i).asInstanceOf[GpuColumnVector].getBase)
-                val ctx = new ColumnActionContext(this, col, currentNumRows)
-                val result = action.execute(ctx)
-                closeOnExcept(result) { _ =>
-                  GpuColumnVector.from(result, expectedSparkTypes(idx)).asInstanceOf[ColumnVector]
-                }
-            }
-            new ColumnarBatch(columns.toArray[ColumnVector], currentNumRows)
-          } finally {
-            if (currentRowPositions != null) {
-              currentRowPositions.close()
+              // Root-level columns are not wrapped in a single struct column, so we cannot
+              // execute ProcessStruct directly here. Instead we run each field action against
+              // the matching batch column (or None for generated fields) and assemble the output
+              // batch ourselves.
+              val columns: Seq[ColumnVector] =
+                fieldActions.zip(inputIndices).zipWithIndex.safeMap {
+                case ((action, inputIndex), idx) =>
+                  val col = inputIndex.map(i =>
+                    batch.column(i).asInstanceOf[GpuColumnVector].getBase)
+                  val ctx = new ColumnActionContext(this, col, currentNumRows)
+                  val result = action.execute(ctx)
+                  closeOnExcept(result) { _ =>
+                    GpuColumnVector.from(result, expectedSparkTypes(idx)).asInstanceOf[ColumnVector]
+                  }
+              }
+              new ColumnarBatch(columns.toArray[ColumnVector], currentNumRows)
+            } catch {
+              case t: Throwable =>
+                primaryError = t
+                throw t
+            } finally {
+              val rowPositions = currentRowPositions
               currentRowPositions = null
               currentMaxRowPosition = -1L
+              rowPositions.safeClose(primaryError)
             }
           }
         }
       }
-    }
 
-    // Pass-through columns cancel out; getTotalDeviceMemoryUsed dedupes by native view.
-    val fabricatedBytes = math.max(0L,
-      GpuColumnVector.getTotalDeviceMemoryUsed(outputBatch) - decodedBytes)
-    outputBatchBytesMetric += fabricatedBytes
-    GpuTaskMetrics.get.recordOutputBatchBytes(fabricatedBytes)
-    outputBatch
+      closeOnExcept(outputBatch) { _ =>
+        // Pass-through columns cancel out; getTotalDeviceMemoryUsed dedupes by native view.
+        val fabricatedBytes = math.max(0L,
+          GpuColumnVector.getTotalDeviceMemoryUsed(outputBatch) - decodedBytes)
+        outputBatchBytesMetric += fabricatedBytes
+        GpuTaskMetrics.get.recordOutputBatchBytes(fabricatedBytes)
+        outputBatch
+      }
+    }
   }
 }

@@ -17,7 +17,10 @@ import logging
 import os
 import pytest
 import re
+import socket
 import stat
+import subprocess
+import sys
 import traceback
 import weakref
 
@@ -29,6 +32,9 @@ logging.basicConfig(
 
 _CONF_ENV_PREFIX = 'PYSP_TEST_'
 _EXECUTOR_ENV_PREFIX = 'spark_executorEnv_'
+_DEFAULT_EXECUTOR_LC_ALL_ENV = '_SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL'
+_DEFAULT_EXECUTOR_LC_ALL_MISSING_ENV = '_SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL_MISSING'
+_EXECUTOR_LC_ALL_CONF = 'spark.executorEnv.LC_ALL'
 
 def env_for_conf(spark_conf_name):
     # escape underscores
@@ -56,6 +62,8 @@ spark_jars_env = {
 # Initialized in pytest_sessionstart; declared here so pytest_sessionfinish
 # does not raise NameError if session startup fails before assignment.
 _spark = None
+_spark_process_details = {}
+_spark_gateway_process = None
 
 _PY4J_STRONG_REF_WORKAROUND_MARKER = '_spark_rapids_strong_ref_workaround'
 
@@ -212,8 +220,10 @@ def pytest_sessionstart(session):
         _handle_event_log_dir(_sb, 'gw0')
 
     # enableHiveSupport() is needed for parquet bucket tests
-    _s = _sb.enableHiveSupport() \
-            .appName('rapids spark plugin integration tests (python)').getOrCreate()
+    _sb = _sb.enableHiveSupport() \
+            .appName('rapids spark plugin integration tests (python)')
+    _apply_default_executor_locale(_sb)
+    _s = _sb.getOrCreate()
     #TODO catch the ClassNotFound error that happens if the classpath is not set up properly and
     # make it a better error message
     _s.sparkContext.setLogLevel("WARN")
@@ -227,6 +237,51 @@ def pytest_sessionstart(session):
     _s._jvm.org.apache.spark.rapids.tests.TimeoutSparkListener.init(_s._jsc)
     global _spark
     _spark = _s
+    # Cache identity while Spark is healthy; failure diagnostics must not call a dead JVM.
+    global _spark_process_details
+    global _spark_gateway_process
+    try:
+        _spark_gateway_process = _s.sparkContext._gateway.__dict__.get('proc')
+        _spark_process_details = {
+            'worker': os.environ.get('PYTEST_XDIST_WORKER', 'gw0'),
+            'host': socket.gethostname(),
+            'python_pid': os.getpid(),
+            'jvm_pid': getattr(_spark_gateway_process, 'pid', 'externally launched'),
+            'application_id': _s.sparkContext.applicationId,
+        }
+        logger.info("Spark process identity: %s", _spark_process_details)
+    except Exception:
+        logging.warning("Spark process identity unavailable", exc_info=True)
+
+
+def _apply_default_executor_locale(sb):
+    default_locale = os.environ.get(_DEFAULT_EXECUTOR_LC_ALL_ENV)
+    missing_default = bool(os.environ.get(_DEFAULT_EXECUTOR_LC_ALL_MISSING_ENV))
+    if not default_locale and not missing_default:
+        return
+
+    import pyspark
+
+    options = getattr(sb, '_options', {})
+    if _EXECUTOR_LC_ALL_CONF in options:
+        return
+
+    boot_conf = pyspark.SparkConf(loadDefaults=False)
+    for key, value in options.items():
+        boot_conf.set(key, value)
+    pyspark.SparkContext._ensure_initialized(conf=boot_conf)
+    jvm_conf = pyspark.SparkConf(loadDefaults=True, _jvm=pyspark.SparkContext._jvm)
+    if jvm_conf.contains(_EXECUTOR_LC_ALL_CONF):
+        return
+
+    if default_locale:
+        sb.config(_EXECUTOR_LC_ALL_CONF, default_locale)
+    else:
+        raise RuntimeError(
+            'No default UTF-8 executor locale (C.UTF-8, C.utf8, or en_US.UTF-8) is installed '
+            'and spark.executorEnv.LC_ALL is not configured. Set LC_ALL, '
+            'PYSP_TEST_spark_executorEnv_LC_ALL, or spark.executorEnv.LC_ALL explicitly.'
+        )
 
 
 def _handle_derby_dir(sb, driver_opts, wid):
@@ -249,10 +304,10 @@ def _get_driver_opts_for_worker_logs(_sb, wid):
     current_directory = os.path.abspath(os.path.curdir)
     log_file = '{}/{}_worker_logs.log'.format(current_directory, wid)
 
-    from conftest import get_std_input_path
-    std_input_path = get_std_input_path()
+    local_resources = os.path.abspath(os.path.join(
+        os.path.dirname(__file__), '..', '..', 'test', 'resources'))
     # This is not going to take effect when TEST_PARALLEL=1 as it's set as a conf when calling spark-submit
-    driver_opts = ' -Dlog4j.configuration=file://{}/pytest_log4j.properties '.format(std_input_path) + \
+    driver_opts = ' -Dlog4j.configuration=file://{}/pytest_log4j.properties '.format(local_resources) + \
         ' -Dlogfile={}'.format(log_file)
 
     # Set up Logging to the WORKERID_worker_logs
@@ -334,14 +389,41 @@ def log_test_name(request):
     logger.info("Running test '{}'".format(request.node.nodeid))
 
 
-def _set_job_timeout_and_crash_when_failed(spark_timeout, dump_threads):
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error):
+    if error is None:
+        return
+    # Runs in the surviving xdist coordinator, including after an abrupt worker exit.
+    try:
+        worker_id = node.gateway.id
+        worker_info = getattr(node, 'workerinfo', {})
+        print(f"\n----- pytest worker lost: {worker_id}, "
+              f"python_pid={worker_info.get('pid', 'unknown')}, error={error} -----",
+              file=sys.stderr, flush=True)
+        log_file = os.path.join(os.getcwd(), f'{worker_id}_worker_logs.log')
+        result = subprocess.run(['tail', '-c', '65536', log_file],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors='replace', timeout=5, check=False)
+        print('\n'.join(result.stdout.splitlines()[-200:]), file=sys.stderr, flush=True)
+    except Exception as diagnostic_error:
+        logging.warning("Worker-loss diagnostics unavailable: %s", diagnostic_error)
+
+
+def _set_job_timeout_and_crash_when_failed(spark_timeout, dump_threads, test_name):
     try:
         _spark._jvm.org.apache.spark.rapids.tests.TimeoutSparkListener.setSparkJobTimeout(
             spark_timeout,
             dump_threads
         )
     except Exception as e:
+        try:
+            _spark_process_details['jvm_exit'] = (
+                _spark_gateway_process.poll() if _spark_gateway_process is not None
+                else 'unavailable')
+        except Exception:
+            _spark_process_details['jvm_exit'] = 'unavailable'
         logger.error(f"""set_spark_job_timeout: Unusable Spark Driver JVM detected!
+                     Test: {test_name}; Spark process identity: {_spark_process_details}
                      Crashing pytest worker to mitigate: {traceback.format_exc()}""")
         os._exit(os.EX_UNAVAILABLE)
 
@@ -357,11 +439,11 @@ def set_spark_job_timeout(request):
         spark_timeout = default_timeout_seconds
         dump_threads = default_dump_threads
     # before the test
-    _set_job_timeout_and_crash_when_failed(spark_timeout, dump_threads)
+    _set_job_timeout_and_crash_when_failed(spark_timeout, dump_threads, request.node.nodeid)
     # yield for test
     yield
     # after the test
-    _set_job_timeout_and_crash_when_failed(spark_timeout, dump_threads)
+    _set_job_timeout_and_crash_when_failed(spark_timeout, dump_threads, request.node.nodeid)
 
 
 @pytest.hookimpl(trylast=True)

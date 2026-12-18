@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,6 +24,7 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.format.{BufferMeta, CodecType, TableMeta}
 
 import org.apache.spark.internal.Logging
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Compressed table descriptor
@@ -71,11 +72,6 @@ trait TableCompressionCodec {
       stream: Cuda.Stream): BatchedBufferDecompressor
 }
 
-/**
- * A small case class used to carry codec-specific settings.
- */
-case class TableCompressionCodecConfig(lz4ChunkSize: Long, zstdChunkSize: Long)
-
 object TableCompressionCodec extends Logging {
   private val codecNameToId = Map(
     "copy" -> CodecType.COPY,
@@ -87,6 +83,12 @@ object TableCompressionCodec extends Logging {
     TableCompressionCodecConfig(
       rapidsConf.shuffleCompressionLz4ChunkSize,
       rapidsConf.shuffleCompressionZstdChunkSize)
+
+  /** Make a codec configuration object directly from SQLConf without constructing RapidsConf */
+  def makeCodecConfig(sqlConf: SQLConf): TableCompressionCodecConfig =
+    TableCompressionCodecConfig(
+      RapidsConf.SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE.get(sqlConf),
+      RapidsConf.SHUFFLE_COMPRESSION_ZSTD_CHUNK_SIZE.get(sqlConf))
 
   /** Get a compression codec by short name or fully qualified class name */
   def getCodec(name: String, codecConfigs: TableCompressionCodecConfig): TableCompressionCodec = {

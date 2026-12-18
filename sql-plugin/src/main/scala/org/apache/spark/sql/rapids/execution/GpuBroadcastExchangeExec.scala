@@ -19,13 +19,14 @@ package org.apache.spark.sql.rapids.execution
 import java.io._
 import java.util.UUID
 import java.util.concurrent._
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable
 import scala.concurrent.ExecutionContext
 import scala.ref.WeakReference
 import scala.util.control.NonFatal
 
-import ai.rapids.cudf.{HostMemoryBuffer, JCudfSerialization}
+import ai.rapids.cudf.{ContiguousTable, HostMemoryBuffer, JCudfSerialization}
 import ai.rapids.cudf.JCudfSerialization.HostConcatResult
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -34,11 +35,13 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.lore.{GpuLoreDumpRDD, SimpleRDD}
 import com.nvidia.spark.rapids.lore.GpuLore.LORE_DUMP_RDD_TAG
 import com.nvidia.spark.rapids.shims.{BroadcastExchangeShims, ShimBroadcastExchangeLike, ShimUnaryExecNode, SparkShimImpl}
+import com.nvidia.spark.rapids.spill.{SpillableBroadcastHostHandle, SpillFramework}
 
-import org.apache.spark.SparkException
+import org.apache.spark.{MapOutputStatistics, SparkException}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.launcher.SparkLauncher
+import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
@@ -50,7 +53,7 @@ import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNes
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.types.DataType
-import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
  * Class that is used to broadcast results (a contiguous host batch) to executors.
@@ -61,7 +64,7 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
  * to disk, this class does not subclass `AutoCloseable`. Instead we implement a `closeInternal`
  * method only to be triggered via GC.
  *
- * @param data HostConcatResult populated for a broadcast that has column, otherwise it is null.
+ * @param data host data populated for a broadcast that has column, otherwise it is null.
  *             It is transient because we want the executor to deserialize its `data` from Spark's
  *             torrent-backed input stream.
  * @param output used to find the schema for this broadcast batch
@@ -71,7 +74,7 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 // scalastyle:off no.finalize
 @SerialVersionUID(100L)
 class SerializeConcatHostBuffersDeserializeBatch(
-    @transient var data: HostConcatResult,
+    @transient private[execution] var data: BroadcastHostData,
     output: Seq[Attribute],
     var numRows: Int,
     var dataLen: Long)
@@ -82,79 +85,91 @@ class SerializeConcatHostBuffersDeserializeBatch(
   @transient private var batchInternal: SpillableColumnarBatch = null
   // executor-local cache for build-side hash join state
   @transient private var hashBuildCacheInternal: HashBuildCache = null
+  // Serializes building the GPU batch. GPU work must not hold this object's monitor, because
+  // `doWriteObject` needs the monitor while Spark holds its memory manager lock.
+  // Lock order: `materializeLock`, then this object's monitor.
+  @transient private lazy val materializeLock = new Object
 
   private def maybeGpuBatch: Option[SpillableColumnarBatch] = Option(batchInternal)
 
-  private def hashBuildCache: HashBuildCache = this.synchronized {
+  // Visible to tests in this package.
+  private[execution] def hashBuildCache: HashBuildCache = this.synchronized {
     if (hashBuildCacheInternal == null) {
       hashBuildCacheInternal = new HashBuildCache
     }
     hashBuildCacheInternal
   }
 
-  def batch: SpillableColumnarBatch = this.synchronized {
-    maybeGpuBatch.getOrElse {
-      NvtxRegistry.BROADCAST_MANIFEST_BATCH {
-        val spillable =
-          if (data == null || data.getTableHeader.getNumColumns == 0) {
-            // If `data` is null or there are no columns, this is a rows-only batch
-            SpillableColumnarBatch(
-              new ColumnarBatch(Array.empty, numRows),
-              SpillPriorities.ACTIVE_BATCHING_PRIORITY)
-          } else if (data.getTableHeader.getNumRows == 0) {
-            // If we have columns but no rows, we can use the emptyBatchFromTypes optimization
-            SpillableColumnarBatch(
-              GpuColumnVector.emptyBatchFromTypes(dataTypes),
-              SpillPriorities.ACTIVE_BATCHING_PRIORITY)
-          } else {
-            // Regular GPU batch with rows/cols
-            SpillableColumnarBatch(
-              data.toContiguousTable,
-              dataTypes,
-              SpillPriorities.ACTIVE_BATCHING_PRIORITY)
-          }
-        // At this point we no longer need the host data and should not need to touch it again.
-        // Note that we don't close this using `withResources` around the creation of the
-        // `SpillableColumnarBatch`. That is because if a retry exception is thrown we want to
-        // still be able to recreate this broadcast batch, so we can't close the host data
-        // until we are at this line.
-        data.safeClose()
-        data = null
-        batchInternal = spillable
+  /**
+   * The GPU batch, built from `data` by the first caller. `data` is kept after the GPU batch is
+   * built, so that `doWriteObject` and `hostBatch` never need the GPU.
+   */
+  def batch: SpillableColumnarBatch = this.synchronized(maybeGpuBatch).getOrElse {
+    materializeLock.synchronized {
+      this.synchronized(maybeGpuBatch).getOrElse(NvtxRegistry.BROADCAST_MANIFEST_BATCH {
+        val spillable = buildGpuBatch()
+        this.synchronized {
+          batchInternal = spillable
+        }
         spillable
+      })
+    }
+  }
+
+  /**
+   * Build the GPU batch from `data`. Called by `batch` while holding `materializeLock` but not
+   * this object's monitor. Protected for tests that pause it.
+   */
+  protected def buildGpuBatch(): SpillableColumnarBatch = {
+    if (data == null || data.getTableHeader.getNumColumns == 0) {
+      // If `data` is null or there are no columns, this is a rows-only batch
+      SpillableColumnarBatch(
+        new ColumnarBatch(Array.empty, numRows),
+        SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    } else if (data.getTableHeader.getNumRows == 0) {
+      // If we have columns but no rows, we can use the emptyBatchFromTypes optimization
+      SpillableColumnarBatch(
+        GpuColumnVector.emptyBatchFromTypes(dataTypes),
+        SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    } else {
+      // Regular GPU batch with rows/cols
+      SpillableColumnarBatch(
+        data.toContiguousTable,
+        dataTypes,
+        SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    }
+  }
+
+  /**
+   * Create host columnar batches from the serialized host buffers. This method can be safely
+   * called in both driver node and executor nodes. For now, it is used on the driver side for
+   * reusing GPU broadcast results in the CPU.
+   *
+   * NOTE: The caller is responsible to release these host columnar batches.
+   */
+  def hostBatch: ColumnarBatch = {
+    // Build without this object's monitor, which eviction waits for while Spark holds its
+    // memory manager lock: a copy on disk is read back into a new host buffer.
+    withHostData { held =>
+      NvtxRegistry.BROADCAST_MANIFEST_BATCH {
+        if (held == null) {
+          new ColumnarBatch(Array.empty, numRows)
+        } else {
+          held.toHostBatch(dataTypes)
+        }
       }
     }
   }
 
   /**
-   * Create host columnar batches from either serialized buffers or device columnar batch. This
-   * method can be safely called in both driver node and executor nodes. For now, it is used on
-   * the driver side for reusing GPU broadcast results in the CPU.
-   *
-   * NOTE: The caller is responsible to release these host columnar batches.
+   * Run `body` on `data`, or on null when there is none, holding a reference to it but not this
+   * object's monitor. The reference keeps `closeInternal` from freeing `data` while `body` runs.
    */
-  def hostBatch: ColumnarBatch = this.synchronized {
-    maybeGpuBatch.map { spillable =>
-      withResource(spillable.getColumnarBatch()) { batch =>
-        val hostColumns: Array[ColumnVector] = GpuColumnVector
-          .extractColumns(batch)
-          .safeMap(_.copyToHost())
-        new ColumnarBatch(hostColumns, numRows)
-      }
-    }.getOrElse {
-      NvtxRegistry.BROADCAST_MANIFEST_BATCH {
-        if (data == null) {
-          new ColumnarBatch(Array.empty, numRows)
-        } else {
-          val header = data.getTableHeader
-          val buffer = data.getHostBuffer
-          val hostColumns = SerializedHostTableUtils.buildHostColumns(
-            header, buffer, dataTypes)
-          val rowCount = header.getNumRows
-          new ColumnarBatch(hostColumns.toArray, rowCount)
-        }
-      }
+  private def withHostData[T](body: BroadcastHostData => T): T = {
+    val held = this.synchronized {
+      if (data == null) null else data.incRefCount()
     }
+    withResource(held)(body)
   }
 
   /**
@@ -179,8 +194,7 @@ class SerializeConcatHostBuffersDeserializeBatch(
       filterOutNulls: Boolean,
       prepareBatch: Option[ColumnarBatch => ColumnarBatch],
       metrics: HashBuildMetrics): HashBackendProvider = {
-    // Resolve the broadcast batch before capturing it in the build closure. closeInternal holds
-    // the monitor while waiting for builders, so the build must not call batch to avoid deadlock.
+    // Resolve the broadcast batch before capturing it in the build closure.
     val buildBatch = batch
     val key = HashBuildKey.fromExpressions(
       sourceProjection, boundBuiltKeys, compareNullsEqual, filterOutNulls)
@@ -190,8 +204,8 @@ class SerializeConcatHostBuffersDeserializeBatch(
       demandId,
       hashBuildCache,
       key,
-      () => HashBuildFactory.create(
-        buildBatch, boundBuiltKeys, compareNullsEqual, filterOutNulls, prepareBatch),
+      isFiltered => HashBuildFactory.create(
+        buildBatch, boundBuiltKeys, compareNullsEqual, filterOutNulls, prepareBatch, isFiltered),
       metrics)
   }
 
@@ -212,28 +226,18 @@ class SerializeConcatHostBuffersDeserializeBatch(
    * the object and, as part of the deserialization, invoke `doReadObject`.
    * This will populate `data` before any task has had a chance to call `.batch` on this class.
    *
-   * If `batchInternal` is defined we are in the executor, and there is no work to be done.
-   * This broadcast has been materialized on the GPU/spill store, and it is completely
-   * managed by the plugin.
+   * `data` is kept after the batch is loaded onto the GPU, so this method only reads host
+   * memory, or the file that the spill framework moved `data` to. Spark calls it while holding
+   * its memory manager lock, which GPU tasks may also need, so it must not wait on the GPU
+   * semaphore, a device allocation, a host allocation, or `materializeLock`.
    *
    * Public for unit tests.
    *
    * @param out the stream to write to
    */
-  def doWriteObject(out: ObjectOutputStream): Unit = this.synchronized {
-    maybeGpuBatch.map {
-      case justRows: JustRowsColumnarBatch =>
-        JCudfSerialization.writeRowsToStream(out, justRows.numRows())
-      case scb: SpillableColumnarBatch =>
-        val table = withResource(scb.getColumnarBatch()) { cb =>
-          GpuColumnVector.from(cb)
-        }
-        withResource(table) { _ =>
-          JCudfSerialization.writeToStream(table, out, 0, table.getRowCount)
-        }
-        out.writeObject(dataTypes)
-    }.getOrElse {
-      if (data == null || data.getTableHeader.getNumColumns == 0) {
+  def doWriteObject(out: ObjectOutputStream): Unit = {
+    withHostData { held =>
+      if (held == null || held.getTableHeader.getNumColumns == 0) {
         JCudfSerialization.writeRowsToStream(out, numRows)
       } else if (numRows == 0) {
         // We didn't get any data back, but we need to write out an empty table that matches
@@ -242,9 +246,7 @@ class SerializeConcatHostBuffersDeserializeBatch(
         }
         out.writeObject(dataTypes)
       } else {
-        val headers = Array(data.getTableHeader)
-        val buffers = Array(data.getHostBuffer)
-        JCudfSerialization.writeConcatedStream(headers, buffers, out)
+        held.writeTo(out)
         out.writeObject(dataTypes)
       }
     }
@@ -252,6 +254,7 @@ class SerializeConcatHostBuffersDeserializeBatch(
 
   /**
    * Deserializes a broadcast result in the host into `data`, `numRows` and `dataLen`.
+   * In a JVM with a spill framework, `data` can spill.
    *
    * Public for unit tests.
    */
@@ -259,21 +262,32 @@ class SerializeConcatHostBuffersDeserializeBatch(
     // no-op if we already have `batchInternal` or `data` set
     if (batchInternal == null && data == null) {
       NvtxRegistry.DESERIALIZE_BATCH {
-        val (header, buffer) = SerializedHostTableUtils.readTableHeaderAndBuffer(in)
-        withResource(buffer) { _ =>
-          dataTypes = if (header.getNumColumns > 0) {
-            in.readObject().asInstanceOf[Array[DataType]]
-          } else {
-            Array.empty
-          }
-          // for a rowsOnly broadcast, null out the `data` member.
-          val rowsOnly = dataTypes.isEmpty
-          numRows = header.getNumRows
-          dataLen = header.getDataLen
-          data = if (!rowsOnly) {
-            JCudfSerialization.concatToHostBuffer(Array(header), Array(buffer))
-          } else {
-            null
+        val (header, headerBytes) = SerializedHostTableUtils.readTableHeaderAndBytes(in)
+        numRows = header.getNumRows
+        dataLen = header.getDataLen
+        if (header.getNumColumns == 0) {
+          // a rowsOnly broadcast has no host data
+          withResource(SerializedHostTableUtils.readTableData(
+            in, header, HostMemoryBuffer.allocate(dataLen))) { _ => }
+          dataTypes = Array.empty
+        } else {
+          // The executor plugin starts the spill framework, so a cluster's driver has none when
+          // it deserializes its own evicted broadcast. Nothing reads a copy with no rows.
+          val spillable = numRows > 0 && SpillFramework.isInitialized
+          // Pageable first: a copy in the pinned pool would keep its pinned memory, since a full
+          // pool falls back to pageable memory rather than spill.
+          val buffer = SerializedHostTableUtils.readTableData(in, header,
+            if (spillable) HostMemoryBuffer.allocate(dataLen, false)
+            else HostMemoryBuffer.allocate(dataLen))
+          data = closeOnExcept(buffer) { _ =>
+            dataTypes = in.readObject().asInstanceOf[Array[DataType]]
+            // kept until GC finalizes this object, so we mark it as such
+            buffer.noWarnLeakExpected()
+            if (spillable) {
+              new SpillableHostData(header, headerBytes, SpillableBroadcastHostHandle(buffer))
+            } else {
+              new RefCountedHostConcatResult(new HostConcatResult(header, buffer))
+            }
           }
         }
       }
@@ -291,11 +305,19 @@ class SerializeConcatHostBuffersDeserializeBatch(
    *
    * Public for tests.
    */
-  def closeInternal(): Unit = this.synchronized {
-    Seq(hashBuildCacheInternal, data, batchInternal).safeClose()
-    data = null
-    batchInternal = null
-    hashBuildCacheInternal = null
+  def closeInternal(): Unit = {
+    // Detach the fields under both locks, then close them without the locks: closing the hash
+    // build cache waits for builds in flight, which must not stall `batch` or `doWriteObject`.
+    val detached = materializeLock.synchronized {
+      this.synchronized {
+        val held = Seq(hashBuildCacheInternal, data, batchInternal)
+        data = null
+        batchInternal = null
+        hashBuildCacheInternal = null
+        held
+      }
+    }
+    detached.safeClose()
   }
 
   @scala.annotation.nowarn("msg=method finalize in class Object is deprecated")
@@ -305,6 +327,103 @@ class SerializeConcatHostBuffersDeserializeBatch(
   }
 }
 // scalastyle:on no.finalize
+
+/**
+ * The host data of a `SerializeConcatHostBuffersDeserializeBatch`: a serialized table, which it
+ * copies to the GPU, builds on the host, or writes, without handing out its buffers. `close`
+ * drops a reference.
+ */
+private[execution] sealed trait BroadcastHostData extends AutoCloseable {
+  def getTableHeader: JCudfSerialization.SerializedTableHeader
+
+  /** Add a reference, which a call to `close` drops. */
+  def incRefCount(): BroadcastHostData
+
+  def toContiguousTable: ContiguousTable
+
+  /** The table's columns on the host, which the caller closes. */
+  def toHostBatch(dataTypes: Array[DataType]): ColumnarBatch
+
+  /** Write the table as `JCudfSerialization` serializes it: its header, then its data. */
+  def writeTo(out: OutputStream): Unit
+
+  protected final def buildHostBatch(
+      buffer: HostMemoryBuffer,
+      dataTypes: Array[DataType]): ColumnarBatch = {
+    val header = getTableHeader
+    val hostColumns = SerializedHostTableUtils.buildHostColumns(header, buffer, dataTypes)
+    new ColumnarBatch(hostColumns.toArray, header.getNumRows)
+  }
+}
+
+/**
+ * A `HostConcatResult` whose host buffer counts the references. It holds the driver's own
+ * object, which `makeBroadcastBatch` concatenated, and each copy `doReadObject` keeps plain: one
+ * read where no spill framework runs, as on a cluster's driver, or one with no rows.
+ */
+private[execution] class RefCountedHostConcatResult(result: HostConcatResult)
+    extends BroadcastHostData {
+  override def getTableHeader: JCudfSerialization.SerializedTableHeader = result.getTableHeader
+
+  override def incRefCount(): BroadcastHostData = {
+    result.getHostBuffer.incRefCount()
+    this
+  }
+
+  override def close(): Unit = result.close()
+
+  override def toContiguousTable: ContiguousTable = result.toContiguousTable
+
+  override def toHostBatch(dataTypes: Array[DataType]): ColumnarBatch =
+    buildHostBatch(result.getHostBuffer, dataTypes)
+
+  override def writeTo(out: OutputStream): Unit =
+    JCudfSerialization.writeConcatedStream(
+      Array(result.getTableHeader), Array(result.getHostBuffer), out)
+}
+
+/**
+ * What `doReadObject` read: the table's header, the header's bytes as read, and the data in a
+ * handle that the spill framework can move to disk. The header's bytes followed by the data are
+ * the bytes that were read.
+ */
+private[execution] class SpillableHostData(
+    header: JCudfSerialization.SerializedTableHeader,
+    headerBytes: Array[Byte],
+    handle: SpillableBroadcastHostHandle) extends BroadcastHostData {
+  // Atomic because a reference can be dropped on another thread than the one that took it
+  private val refCount = new AtomicInteger(1)
+
+  override def getTableHeader: JCudfSerialization.SerializedTableHeader = header
+
+  override def incRefCount(): BroadcastHostData = {
+    if (refCount.getAndUpdate(count => if (count > 0) count + 1 else count) <= 0) {
+      throw new IllegalStateException("Use after free on SpillableHostData")
+    }
+    this
+  }
+
+  // Counted here because closing a handle frees it at once, as the spill framework's shutdown
+  // expects of every handle it tracks
+  override def close(): Unit = {
+    if (refCount.decrementAndGet() == 0) {
+      handle.close()
+    }
+  }
+
+  // A copy on disk is read back into a new host buffer, which this closes
+  override def toContiguousTable: ContiguousTable =
+    withResource(new HostConcatResult(header, handle.materialize()))(_.toContiguousTable)
+
+  override def toHostBatch(dataTypes: Array[DataType]): ColumnarBatch =
+    withResource(handle.materialize())(buildHostBatch(_, dataTypes))
+
+  override def writeTo(out: OutputStream): Unit = {
+    // The bytes `doReadObject` read
+    out.write(headerBytes)
+    handle.writeTo(out)
+  }
+}
 
 // scalastyle:off no.finalize
 /**
@@ -393,10 +512,15 @@ class GpuBroadcastMeta(
   }
 
   override def convertToGpu(): GpuExec = {
-    val gpuBroadcast = GpuBroadcastExchangeExec(exchange.mode, childPlans.head.convertIfNeeded())(
+    GpuBroadcastExchangeExec(exchange.mode, childPlans.head.convertIfNeeded())(
       exchange.canonicalized.asInstanceOf[BroadcastExchangeExec])
-    GpuTransitionOverrides.copyAqeQueryStageExchangeTag(exchange, gpuBroadcast)
-    gpuBroadcast
+  }
+
+  override protected def tagConvertedPlan(converted: GpuExec): Unit = {
+    if (conf.isDriverlessBroadcastEnabled) {
+      DriverlessBroadcastEligibility.preserveBuildEstimate(
+        exchange, converted.asInstanceOf[GpuBroadcastExchangeExec])
+    }
   }
 }
 
@@ -404,13 +528,29 @@ abstract class GpuBroadcastExchangeExecBase(
     mode: BroadcastMode,
     child: SparkPlan) extends ShimBroadcastExchangeLike with ShimUnaryExecNode with GpuExec {
 
+  protected def prepareDriverlessBuild(): Option[Broadcast[Any]] = None
+
+  protected def resolveBroadcast(result: Broadcast[Any]): Broadcast[Any] = result
+
+  protected def activeBroadcastFuture: Option[Future[Broadcast[Any]]] = None
+
+  // Metrics can be inspected after the session restores a different query's configuration.
+  private val driverlessMetricsEnabled = RapidsConf.DRIVERLESS_BROADCAST_ENABLED.get(conf)
+
   override val outputRowsLevel: MetricsLevel = ESSENTIAL_LEVEL
   override val outputBatchesLevel: MetricsLevel = MODERATE_LEVEL
   override lazy val additionalMetrics = Map(
     "dataSize" -> createSizeMetric(ESSENTIAL_LEVEL, "data size"),
     COLLECT_TIME -> createNanoTimingMetric(ESSENTIAL_LEVEL, DESCRIPTION_COLLECT_TIME),
     BUILD_TIME -> createNanoTimingMetric(ESSENTIAL_LEVEL, DESCRIPTION_BUILD_TIME),
-    "broadcastTime" -> createNanoTimingMetric(ESSENTIAL_LEVEL, "time to broadcast"))
+    "broadcastTime" -> createNanoTimingMetric(ESSENTIAL_LEVEL, "time to broadcast")) ++
+    (if (driverlessMetricsEnabled) Map(
+      "driverlessBuildBytes" -> createSizeMetric(ESSENTIAL_LEVEL, "driverless build data size"),
+      "fallbackBroadcastBytes" -> createSizeMetric(DEBUG_LEVEL, "fallback broadcast data size"),
+      "driverlessStageTime" -> createNanoTimingMetric(ESSENTIAL_LEVEL,
+        "driverless shuffle build time"),
+      "driverlessStageFallbacks" -> createMetric(ESSENTIAL_LEVEL, "driverless stage fallbacks"))
+    else Map.empty[String, GpuMetric])
 
   override def outputPartitioning: Partitioning = BroadcastPartitioning(mode)
 
@@ -425,8 +565,11 @@ abstract class GpuBroadcastExchangeExecBase(
   // the value is assigned once.
   override val runId: UUID = UUID.randomUUID
 
+  override def relationFuture: Future[Broadcast[Any]] =
+    activeBroadcastFuture.getOrElse(materializationFuture)
+
   @transient
-  lazy val relationFuture: Future[Broadcast[Any]] = {
+  protected lazy val materializationFuture: Future[Broadcast[Any]] = {
     // relationFuture is used in "doExecute". Therefore we can get the execution id correctly here.
     val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
     val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
@@ -476,6 +619,14 @@ abstract class GpuBroadcastExchangeExecBase(
       // Setup a job group here so later it may get cancelled by groupId if necessary.
       sparkContext.setJobGroup(runId.toString, s"broadcast exchange (runId ${runId})",
         interruptOnCancel = true)
+      try {
+        prepareDriverlessBuild().getOrElse(buildStandardBroadcast())
+      } finally {
+        SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, metrics.values.toSeq)
+      }
+    }
+
+    def buildStandardBroadcast(): Broadcast[Any] = {
       val broadcastResult = {
         val collected =
           NvtxIdWithMetrics(NvtxRegistry.BROADCAST_COLLECT, collectTime) {
@@ -504,7 +655,6 @@ abstract class GpuBroadcastExchangeExecBase(
           // Broadcast the relation
           sparkContext.broadcast(broadcastResult)
       }
-      SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, metrics.values.toSeq)
       broadcasted
     }
 
@@ -553,7 +703,7 @@ abstract class GpuBroadcastExchangeExecBase(
 
   override protected[sql] def doExecuteBroadcast[T](): Broadcast[T] = {
     try {
-      relationFuture.get(timeout, TimeUnit.SECONDS).asInstanceOf[Broadcast[T]]
+      resolveBroadcast(relationFuture.get(timeout, TimeUnit.SECONDS)).asInstanceOf[Broadcast[T]]
     } catch {
       case ex: TimeoutException =>
         logError(s"Could not execute broadcast in $timeout secs.", ex)
@@ -573,7 +723,7 @@ abstract class GpuBroadcastExchangeExecBase(
       throw new IllegalStateException("A canonicalized plan is not supposed to be executed.")
     }
     try {
-      val ret = relationFuture.get(timeout, TimeUnit.SECONDS)
+      val ret = resolveBroadcast(relationFuture.get(timeout, TimeUnit.SECONDS))
       doLoreDump(ret)
       ret.asInstanceOf[Broadcast[T]]
     } catch {
@@ -694,8 +844,8 @@ object GpuBroadcastExchangeExecBase {
     }
   }
 
-  protected def checkSizeLimit(sizeInBytes: Long, conf: SQLConf) = {
-    // Spark restricts the size of broadcast relations
+  private[execution] def checkSizeLimit(sizeInBytes: Long, conf: SQLConf): Unit = {
+    // Spark restricts the size of broadcast relations.
     val maxBytes = BroadcastExchangeShims.getMaxBroadcastTableBytes(conf)
     if (sizeInBytes >= maxBytes) {
       throw new SparkException(
@@ -720,7 +870,7 @@ object GpuBroadcastExchangeExecBase {
     val rowsOnly = buffers.isEmpty || buffers.head.header.getNumColumns == 0
     var numRows = 0
     var dataLen: Long = 0
-    val hostConcatResult = if (rowsOnly) {
+    val data = if (rowsOnly) {
       numRows = withResource(buffers) { _ =>
         require(output.isEmpty,
           "Rows-only broadcast resolved had non-empty " +
@@ -742,7 +892,7 @@ object GpuBroadcastExchangeExecBase {
       hostConcatResult.getHostBuffer.noWarnLeakExpected()
       numRows = hostConcatResult.getTableHeader.getNumRows
       dataLen = hostConcatResult.getTableHeader.getDataLen
-      hostConcatResult
+      new RefCountedHostConcatResult(hostConcatResult)
     }
     numOutputBatches += 1
     numOutputRows += numRows
@@ -750,7 +900,7 @@ object GpuBroadcastExchangeExecBase {
 
     // create the batch we will broadcast out
     new SerializeConcatHostBuffersDeserializeBatch(
-      hostConcatResult, output, numRows, dataLen)
+      data, output, numRows, dataLen)
   }
 }
 
@@ -760,6 +910,40 @@ case class GpuBroadcastExchangeExec(
     (val cpuCanonical: BroadcastExchangeExec)
     extends GpuBroadcastExchangeExecBase(mode, child) {
   override def otherCopyArgs: Seq[AnyRef] = Seq(cpuCanonical)
+
+  @transient private lazy val driverlessStage = {
+    if (getTagValue(DriverlessBroadcastStage.eligible).contains(true) &&
+        RapidsConf.DRIVERLESS_BROADCAST_ENABLED.get(conf) && sparkContext.cleaner.nonEmpty) {
+      Some(new DriverlessBroadcastStage(this, sparkContext))
+    } else {
+      None
+    }
+  }
+
+  private[execution] def admittedDriverlessBuild:
+      Option[(GpuShuffleExchangeExec, Option[MapOutputStatistics])] =
+    driverlessStage.filter(_.isAdmitted).map(stage => (stage.shuffle, stage.mapStatistics))
+
+  private[execution] def admittedDriverlessShuffle: Option[GpuShuffleExchangeExec] =
+    admittedDriverlessBuild.map(_._1)
+
+  override protected def prepareDriverlessBuild(): Option[Broadcast[Any]] = {
+    driverlessStage.flatMap { stage =>
+      val start = System.nanoTime()
+      try {
+        stage.materialize()
+      } finally {
+        // This is driver wall time for stage preparation, separate from task operator time.
+        gpuLongMetric("driverlessStageTime") += System.nanoTime() - start
+      }
+    }
+  }
+
+  override protected def resolveBroadcast(result: Broadcast[Any]): Broadcast[Any] =
+    driverlessStage.filter(_.isAdmitted).map(_.standardBroadcast()).getOrElse(result)
+
+  override protected def activeBroadcastFuture: Option[Future[Broadcast[Any]]] =
+    driverlessStage.flatMap(_.activeBroadcastFuture)
 
   private var _isGpuPlanningComplete = false
 
@@ -796,15 +980,18 @@ object ExchangeMappingCache extends Logging {
   private val cache = new mutable.WeakHashMap[Exchange, WeakReference[Exchange]]
 
   /** Try to find a recent GPU exchange that has replaced the specified CPU canonical plan. */
-  def findGpuExchangeReplacement(cpuCanonical: Exchange): Option[Exchange] = {
+  def findGpuExchangeReplacement(cpuCanonical: Exchange): Option[Exchange] = cache.synchronized {
     cache.get(cpuCanonical).flatMap(_.get)
   }
 
   /** Add a GPU exchange to the exchange cache */
   def trackExchangeMapping(cpuCanonical: Exchange, gpuExchange: Exchange): Unit = {
-    val old = findGpuExchangeReplacement(cpuCanonical)
-    if (!old.exists(_.asInstanceOf[GpuBroadcastExchangeExec].isGpuPlanningComplete)) {
-      cache.put(cpuCanonical, WeakReference(gpuExchange))
+    // Concurrent planners share this map and a WeakHashMap is not thread safe.
+    cache.synchronized {
+      val old = findGpuExchangeReplacement(cpuCanonical)
+      if (!old.exists(_.asInstanceOf[GpuBroadcastExchangeExec].isGpuPlanningComplete)) {
+        cache.put(cpuCanonical, WeakReference(gpuExchange))
+      }
     }
   }
 }

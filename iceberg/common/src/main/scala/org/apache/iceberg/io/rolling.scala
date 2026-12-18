@@ -16,13 +16,12 @@
 
 package org.apache.iceberg.io
 
-import java.nio.ByteBuffer
 import java.util.{List => JList}
 
 import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.{GpuColumnVector, SpillableColumnarBatch}
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import org.apache.iceberg._
 import org.apache.iceberg.encryption.EncryptedOutputFile
 import org.apache.iceberg.io.GpuPositionDeleteFieldIds.FILE_AND_POS_FIELD_IDS
@@ -57,16 +56,20 @@ trait GpuRollingFileWriter[W <: FileWriter[SpillableColumnarBatch, R], R] extend
   }
 
   override def write(batch: SpillableColumnarBatch): Unit = {
-    if (closed) {
-      throw new IllegalStateException("Cannot write to a closed writer")
-    }
+    val numRows = closeOnExcept(batch) { _ =>
+      if (closed) {
+        throw new IllegalStateException("Cannot write to a closed writer")
+      }
 
-    if (currentWriter.isEmpty) {
-      openCurrentWriter()
+      if (currentWriter.isEmpty) {
+        openCurrentWriter()
+      }
+
+      batch.numRows()
     }
 
     currentWriter.get.write(batch)
-    currentFileRows += batch.numRows()
+    currentFileRows += numRows
 
     if (currentWriter.get.length() >= targetFileSize) {
       closeCurrentWriter()
@@ -177,8 +180,7 @@ class GpuPositionDeleteFileWriter(
                                    val format: FileFormat,
                                    val location: String,
                                    val spec: PartitionSpec,
-                                   val partition: StructLike,
-                                   val keyMetadata: ByteBuffer)
+                                   val partition: StructLike)
   extends FileWriter[SpillableColumnarBatch, DeleteWriteResult] {
 
   val referencedDataFiles: CharSequenceSet = CharSequenceSet.empty()
@@ -186,12 +188,14 @@ class GpuPositionDeleteFileWriter(
   private var deleteFile: DeleteFile = _
 
   override def write(t: SpillableColumnarBatch): Unit = {
-    withResource(t.getColumnarBatch()) { batch =>
-      val pathCol = batch.column(0).asInstanceOf[GpuColumnVector]
-        .copyToHost()
-      withResource(pathCol) { _ =>
-        for (row <- 0 until batch.numRows()) {
-          referencedDataFiles.add(pathCol.getUTF8String(row).toString)
+    closeOnExcept(t) { _ =>
+      withResource(t.getColumnarBatch()) { batch =>
+        val pathCol = batch.column(0).asInstanceOf[GpuColumnVector]
+          .copyToHost()
+        withResource(pathCol) { _ =>
+          for (row <- 0 until batch.numRows()) {
+            referencedDataFiles.add(pathCol.getUTF8String(row).toString)
+          }
         }
       }
     }
@@ -213,7 +217,6 @@ class GpuPositionDeleteFileWriter(
         .withFormat(format)
         .withPath(location)
         .withPartition(partition)
-        .withEncryptionKeyMetadata(keyMetadata)
         .withSplitOffsets(appender.splitOffsets())
         .withFileSizeInBytes(appender.length())
         .withMetrics(metrics())

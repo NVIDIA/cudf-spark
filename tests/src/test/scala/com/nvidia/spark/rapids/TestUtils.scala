@@ -20,7 +20,9 @@ import java.io.File
 
 import ai.rapids.cudf.{ColumnVector, DType, HostColumnVectorCore, Table}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.shims.SparkShimImpl
+import org.apache.commons.lang3.SerializationUtils
 import org.scalatest.Assertions
 
 import org.apache.spark.SparkConf
@@ -28,8 +30,9 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.rapids.execution.{SerializeBatchDeserializeHostBuffer, TrampolineUtil}
+import org.apache.spark.sql.rapids.metrics.source.{MockTaskContext, MockTaskContextBase}
+import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColumnVector}
 
 /** A collection of utility methods useful in tests. */
 object TestUtils extends Assertions {
@@ -40,9 +43,34 @@ object TestUtils extends Assertions {
     conf
   }
 
+  def isBatchPacked(batch: ColumnarBatch): Boolean =
+    batch.numCols() == 1 && batch.column(0).isInstanceOf[GpuPackedTableColumn]
+
   def getTempDir(basename: String): File = new File(
     System.getProperty("test.build.data", System.getProperty("java.io.tmpdir", "/tmp")),
     basename)
+
+  def withTaskContext[T](
+      taskContext: MockTaskContextBase,
+      completesTask: Boolean = false)(body: => T): T = {
+    TrampolineUtil.setTaskContext(taskContext)
+    try {
+      body
+    } finally {
+      try {
+        if (completesTask) {
+          taskContext.markTaskComplete()
+        }
+      } finally {
+        TrampolineUtil.unsetTaskContext()
+        ScalableTaskCompletion.reset()
+      }
+    }
+  }
+
+  def withMockTaskContext[T](completesTask: Boolean = false)(body: => T): T = {
+    withTaskContext(new MockTaskContext(taskAttemptId = 1, partitionId = 0), completesTask)(body)
+  }
 
   // Spark caches the configured serializer in a JVM-global singleton, so suites that select a
   // different serializer must reset it at suite boundaries.
@@ -60,6 +88,22 @@ object TestUtils extends Assertions {
       compareColumns(expected.getColumn(i), actual.getColumn(i))
     }
   }
+
+  /**
+   * Helper to create a host-backed ColumnarBatch from a gpu-backed ColumnarBatch
+   */
+  def toHostBatch(gpuBatch: ColumnarBatch): ColumnarBatch = {
+    val hostColumns = GpuColumnVector
+        .extractColumns(gpuBatch)
+        .safeMap(_.copyToHost().asInstanceOf[SparkColumnVector])
+    new ColumnarBatch(hostColumns, gpuBatch.numRows())
+  }
+
+  /** `batch` as an executor sends it to the driver for a broadcast, as the driver reads it. */
+  def sentToDriver(batch: ColumnarBatch): SerializeBatchDeserializeHostBuffer =
+    withResource(new SerializeBatchDeserializeHostBuffer(batch)) { obj =>
+      SerializationUtils.clone(obj)
+    }
 
   /** Compare the equality of two [[ColumnarBatch]] instances */
   def compareBatches(expected: ColumnarBatch, actual: ColumnarBatch): Unit = {

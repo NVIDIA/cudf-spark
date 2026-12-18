@@ -255,7 +255,9 @@ case class HiveHashRuleMeta(
       inputType match {
         case at: ArrayType => 1 + getMaxStackDepth(at.elementType)
         case st: StructType =>
-          1 + st.map(f => getMaxStackDepth(f.dataType)).max
+          // Start from 0 like `check_nested_depth` in hive_hash.cu, so a struct with no
+          // fields counts 1.
+          1 + st.map(f => getMaxStackDepth(f.dataType)).foldLeft(0)(math.max)
         case _ => 0 // primitive types
       }
     }
@@ -578,11 +580,6 @@ case class PercentileRuleMeta(
     r: DataFromReplacementRule)
   extends TypedImperativeAggExprMeta[Percentile](c, conf, p, r) {
   override def tagAggForGpu(): Unit = {
-    if (!SparkShimImpl.isExactPercentileInputTypeSupported(c.child.dataType)) {
-      willNotWorkOnGpu(
-        "exact percentile for floating-point inputs does not match Spark 5 interpolation semantics")
-    }
-
     // Check if the input percentage can be supported on GPU.
     GpuOverrides.extractLit(childExprs(1).wrapped.asInstanceOf[Expression]) match {
       case None =>
@@ -612,7 +609,7 @@ case class PercentileRuleMeta(
         s"Invalid aggregation context: ${exprMeta.context}")
     }
     GpuPercentile(childExprs.head, childExprs(1).asInstanceOf[GpuLiteral], childExprs(2),
-      isReduction)
+      isReduction, c.reverse)
   }
   // Declare the data type of the internal buffer so it can be serialized and
   // deserialized correctly during shuffling.
@@ -639,6 +636,14 @@ case class ApproximatePercentileRuleMeta(
     r: DataFromReplacementRule)
   extends TypedImperativeAggExprMeta[ApproximatePercentile](c, conf, p, r) {
   override def tagAggForGpu(): Unit = {
+    // The t-digest returns doubles, which are cast back to the input type for each percentile.
+    c.children.head.dataType match {
+      case dt: DecimalType if !GpuCast.isNativeDecimalTargetSupported(dt) =>
+        willNotWorkOnGpu(
+          s"approx_percentile cannot convert its result to ${dt.catalogString} on the GPU")
+      case _ =>
+    }
+
     // check if the percentile expression can be supported on GPU
     childExprs(1).wrapped match {
       case lit: Literal => lit.value match {

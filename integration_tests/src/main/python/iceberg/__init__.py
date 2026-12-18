@@ -23,9 +23,12 @@ from pyspark.sql.types import FloatType, DoubleType, BinaryType
 
 import pytest
 
+from asserts import (assert_equal_with_local_sort, assert_gpu_and_cpu_are_equal_collect,
+                     assert_gpu_fallback_write_sql)
 from conftest import is_iceberg_rest_catalog, spark_jvm
+from iceberg.defaults import assert_iceberg_default_file_parity, assert_iceberg_gpu_writer
 from data_gen import *
-from spark_session import is_iceberg_supported_spark, with_cpu_session
+from spark_session import is_iceberg_supported_spark, with_cpu_session, with_gpu_session
 
 iceberg_unsupported_mark = pytest.mark.skipif(
     not is_iceberg_supported_spark(),
@@ -42,6 +45,101 @@ supports_iceberg_row_lineage_inheritance = (
     tuple(int(part) for part in runtime_iceberg_version.split(".")[:2]) >= (1, 10))
 ICEBERG_ROW_LINEAGE_INHERITANCE_UNSUPPORTED_REASON = \
     "Iceberg row lineage inheritance requires iceberg 1.10.0 or later"
+
+# Keep format versions crossed with every existing semantic test parameter.
+_v3_unsupported_mark = pytest.mark.skipif(
+    not supports_iceberg_v3, reason=ICEBERG_V3_UNSUPPORTED_REASON)
+# Row-level COW planning can retain the CPU scan used for file pruning.
+_v3_cow_scan_mark = pytest.mark.allow_non_gpu_conditional(True, "BatchScanExec")
+iceberg_format_versions = [
+    pytest.param("2", id="v2"),
+    pytest.param("3", marks=_v3_unsupported_mark, id="v3")]
+iceberg_read_format_versions = [pytest.param("1", id="v1"), *iceberg_format_versions]
+iceberg_read_enabled_conf = {"spark.rapids.sql.format.iceberg.read.enabled": "true"}
+iceberg_variant_read_conf = {
+    "spark.rapids.sql.format.iceberg.v3.enabled": "true",
+    "spark.sql.adaptive.enabled": "false",
+    "spark.sql.variant.allowReadingShredded": "false",
+}
+iceberg_mor_format_versions = [
+    pytest.param("2", id="v2"),
+    pytest.param("3", marks=_v3_unsupported_mark, id="v3")]
+iceberg_cow_format_versions = [
+    pytest.param("2", id="v2"),
+    pytest.param("3", marks=[_v3_unsupported_mark, _v3_cow_scan_mark], id="v3")]
+
+
+def setup_iceberg_variant_table(spark, table):
+    spark.sql(
+        f"CREATE TABLE {table} (id INT, v VARIANT) USING ICEBERG "
+        "TBLPROPERTIES ('format-version' = '3', 'write.parquet.shred-variants' = 'false')")
+    spark.sql(f"""
+        INSERT INTO {table}
+        SELECT id, parse_json(json)
+        FROM VALUES
+          (0, '{{"x":7,"s":"hi","b":true,"d":2.5,"empty_array":[],"empty_object":{{}}}}'),
+          (1, '[1,{{"x":2}}]'),
+          (2, '"scalar"'),
+          (3, '3.5'),
+          (4, 'true'),
+          (5, 'null'),
+          (6, NULL),
+          (7, '{{}}'),
+          (8, '[]')
+        AS source(id, json)
+        """)
+
+
+def with_iceberg_format_versions(parameters):
+    """Prepend Iceberg v2 and v3 to every row in an existing DML parameter matrix.
+
+    Input rows may be scalar values, tuples, or ``pytest.param`` instances. Existing marks are
+    preserved, and existing IDs receive a ``v2-`` or ``v3-`` prefix. V3 rows are skipped when the
+    runtime lacks format-v3 support; copy-on-write v3 rows also allow the expected CPU
+    ``BatchScanExec`` used for file pruning.
+    """
+    result = []
+    for parameter in parameters:
+        if hasattr(parameter, "values"):
+            values, marks, case_id = parameter.values, list(parameter.marks), parameter.id
+        else:
+            values = parameter if isinstance(parameter, tuple) else (parameter,)
+            marks, case_id = [], None
+        for version in ("2", "3"):
+            version_marks = list(marks)
+            if version == "3":
+                version_marks.append(_v3_unsupported_mark)
+                if "copy-on-write" in values:
+                    version_marks.append(_v3_cow_scan_mark)
+            result.append(pytest.param(
+                version, *values, marks=version_marks,
+                id=f"v{version}-{case_id}" if case_id is not None else None))
+    return result
+
+
+def with_iceberg_dml_session(func, format_version, mode, conf,
+                             gpu_writers=("GpuWriteDeltaExec", "GpuAppendDataExec")):
+    """Require GPU deletion-vector writes for v3 MOR operations."""
+    if format_version != "3" or mode != "merge-on-read":
+        return with_gpu_session(func, conf=conf)
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    callback.startCapture()
+    try:
+        result = with_gpu_session(func, conf=conf)
+        plans = callback.getResultsWithTimeout(10000)
+        # Spark rewrites insert-only MERGE to append even on a MOR table.
+        assert not any(callback.didFallBack(plan, "WriteDeltaExec") for plan in plans), \
+            "Unexpected v3 MOR CPU delta write:\n" + "\n".join(str(plan) for plan in plans)
+        assert any(callback.contains(plan, writer) for plan in plans for writer in gpu_writers), \
+            f"Expected {' or '.join(gpu_writers)}:\n" + "\n".join(str(plan) for plan in plans)
+        return result
+    finally:
+        callback.endCapture()
+
+
+def iceberg_table_properties_sql(format_version, table_prop=None):
+    props = _build_tblprops({**(table_prop or {}), 'format-version': format_version})
+    return "TBLPROPERTIES (" + ", ".join(f"'{k}' = '{v}'" for k, v in props.items()) + ")"
 
 # iceberg supported types
 iceberg_table_gen = MappingProxyType({
@@ -281,15 +379,20 @@ def _add_eq_deletes(spark: SparkSession, eq_delete_cols: List[str], row_count: i
             f"{eq_delete_col} can't be used as eq delete column"
 
 
-    spark_warehouse_dir = spark.conf.get("spark.sql.catalog.spark_catalog.warehouse")
-
-    temp_dir = tempfile.mkdtemp(dir=spark_tmp_path)
     deletes = (spark.table(table_name)
                .select(eq_delete_cols + ["_partition"])
                .distinct()
                .orderBy(eq_delete_cols)
                .limit(row_count)
                .repartition(1))
+
+    _add_eq_deletes_from_df(spark, deletes, table_name, spark_tmp_path)
+
+
+def _add_eq_deletes_from_df(spark: SparkSession, deletes: DataFrame, table_name: str,
+                            spark_tmp_path):
+    spark_warehouse_dir = spark.conf.get("spark.sql.catalog.spark_catalog.warehouse")
+    temp_dir = tempfile.mkdtemp(dir=spark_tmp_path)
     deletes.write.parquet(temp_dir, mode='overwrite')
     parquet_files = [f for f in os.listdir(temp_dir) if f.endswith(".parquet")]
     assert len(parquet_files) == 1, "Only one delete parquet file should be created"
@@ -316,6 +419,134 @@ def get_full_table_name(spark_tmp_table_factory):
     return f"default.{spark_tmp_table_factory.get()}"
 
 
+_ROW_LINEAGE_WRITE_CONF = {
+    **iceberg_write_enabled_conf,
+    "spark.rapids.sql.format.iceberg.v3.enabled": "true"
+}
+
+
+def setup_iceberg_write_default_tables(spark_tmp_table_factory, table_properties=None):
+    """Create identical CPU/GPU tables and report whether the catalog exposes the SQL default."""
+    base = get_full_table_name(spark_tmp_table_factory)
+    cpu_table, gpu_table = f"{base}_cpu", f"{base}_gpu"
+    props = iceberg_table_properties_sql("3", table_properties)
+
+    def setup(spark):
+        iceberg = spark_jvm().org.apache.iceberg
+        for name in (cpu_table, gpu_table):
+            spark.sql(f"CREATE TABLE {name} (id BIGINT, p INT) USING ICEBERG "
+                      f"PARTITIONED BY (p) {props}")
+            spark.sql(f"INSERT INTO {name} VALUES (1, 0), (2, 1)")
+            table = iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, name)
+            table.updateSchema().addColumn(
+                "optional_added", iceberg.types.Types.StringType.get(),
+                iceberg.expressions.Literal.of("legacy")).commit()
+            table.updateSchema().updateColumnDefault(
+                "optional_added", iceberg.expressions.Literal.of("current")).commit()
+            spark.sql(f"REFRESH TABLE {name}")
+        return "CURRENT_DEFAULT" in spark.table(cpu_table).schema["optional_added"].metadata
+
+    return cpu_table, gpu_table, with_cpu_session(setup)
+
+
+def check_default_rows(expected):
+    def check(cpu_rows, gpu_rows):
+        for rows in (cpu_rows, gpu_rows):
+            assert sorted([tuple(row) for row in rows], key=repr) == sorted(expected, key=repr)
+        return cpu_rows, gpu_rows
+    return check
+
+
+def assert_iceberg_write_defaults(
+        cpu_table, gpu_table, write, expected, conf, expected_writer=None):
+    """Compare logical rows, physical Parquet values, and persisted field defaults."""
+    def write_and_read(spark):
+        table = gpu_table if spark.conf.get("spark.rapids.sql.enabled") == "true" else cpu_table
+        if expected_writer is None:
+            write(spark, table)
+        else:
+            assert_iceberg_gpu_writer(spark, lambda: write(spark, table), expected_writer)
+        return spark.table(table).orderBy("id")
+
+    assert_gpu_and_cpu_are_equal_collect(write_and_read, conf=conf)
+
+    def check_files(spark):
+        for name in (cpu_table, gpu_table):
+            assert spark.table(name).orderBy("id").collect() == expected
+        assert_iceberg_default_file_parity(spark, cpu_table, gpu_table)
+
+    with_cpu_session(check_files, conf=conf)
+
+
+def setup_iceberg_fixed_default_table(
+        spark, name, *, initial_only, table_properties=None, initial_rows=1):
+    """Add fixed[2] after the first write, with only one of the two Iceberg defaults set."""
+    props = iceberg_table_properties_sql("3", table_properties)
+    spark.sql(f"CREATE TABLE {name} (id BIGINT) USING ICEBERG {props}")
+    spark.range(1, initial_rows + 1, numPartitions=1).writeTo(name).append()
+    jvm = spark_jvm()
+    iceberg = jvm.org.apache.iceberg
+    table = iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, name)
+    fixed = iceberg.types.Types.FixedType.ofLength(2)
+    value = iceberg.expressions.Literal.of(jvm.java.nio.ByteBuffer.wrap(bytearray([1, 2]))).to(fixed)
+    update = table.updateSchema()
+    if initial_only:
+        update.addColumn("payload", fixed, value).commit()
+    else:
+        update.addColumn("payload", fixed).commit()
+    table.updateSchema().updateColumnDefault("payload", None if initial_only else value).commit()
+    spark.sql(f"REFRESH TABLE {name}")
+
+
+def assert_iceberg_write_only_default_fallback(
+        spark_tmp_table_factory, sql, fallback_exec, table_properties=None):
+    base = get_full_table_name(spark_tmp_table_factory)
+
+    def setup(spark):
+        for suffix in ("cpu", "gpu"):
+            setup_iceberg_fixed_default_table(
+                spark, f"{base}_{suffix}", initial_only=False, table_properties=table_properties)
+
+    with_cpu_session(setup)
+    assert_gpu_fallback_write_sql(
+        lambda spark, table: spark.sql(sql.format(table=table)).collect(),
+        lambda spark, table: spark.table(table), base, [fallback_exec],
+        conf=copy_and_update(iceberg_write_enabled_conf, {"spark.sql.adaptive.enabled": "false"}))
+    with_cpu_session(lambda spark: assert_iceberg_default_file_parity(
+        spark, f"{base}_cpu", f"{base}_gpu"))
+
+
+def assert_gpu_and_cpu_lineage_writes_are_equal(
+        spark_tmp_table_factory, setup_func, write_func, read_func):
+    base_table = get_full_table_name(spark_tmp_table_factory)
+    cpu_table = f"{base_table}_cpu"
+    gpu_table = f"{base_table}_gpu"
+
+    def setup_tables(spark):
+        setup_func(spark, cpu_table)
+        setup_func(spark, gpu_table)
+
+    def next_row_id(spark, table):
+        iceberg_table = spark._jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(
+            spark._jsparkSession, table)
+        return iceberg_table.operations().current().nextRowId()
+
+    with_cpu_session(setup_tables)
+    with_cpu_session(lambda spark: write_func(spark, cpu_table), conf=_ROW_LINEAGE_WRITE_CONF)
+    with_gpu_session(lambda spark: write_func(spark, gpu_table), conf=_ROW_LINEAGE_WRITE_CONF)
+
+    cpu_data = with_cpu_session(
+        lambda spark: read_func(spark, cpu_table).collect(), conf=_ROW_LINEAGE_WRITE_CONF)
+    gpu_data = with_cpu_session(
+        lambda spark: read_func(spark, gpu_table).collect(), conf=_ROW_LINEAGE_WRITE_CONF)
+    assert_equal_with_local_sort(cpu_data, gpu_data)
+    cpu_next_row_id = with_cpu_session(
+        lambda spark: next_row_id(spark, cpu_table), conf=_ROW_LINEAGE_WRITE_CONF)
+    gpu_next_row_id = with_cpu_session(
+        lambda spark: next_row_id(spark, gpu_table), conf=_ROW_LINEAGE_WRITE_CONF)
+    assert cpu_next_row_id == gpu_next_row_id
+
+
 def schema_to_ddl(spark, schema):
     return spark.sparkContext._jvm.org.apache.spark.sql.types.DataType.fromJson(schema.json()).toDDL()
 
@@ -326,8 +557,7 @@ def schema_to_ddl(spark, schema):
 _BASE_TBLPROPS = {'write.spark.fanout.enabled': False}
 
 # Older Iceberg REST clients, including 1.6.x, do not apply catalog table-default
-# properties when creating a table. Apply supported codecs directly to REST test
-# tables so writes do not fall back to gzip and then to CPU.
+# properties when creating a table. Set zstd directly to preserve the test codec.
 if is_iceberg_rest_catalog():
     _BASE_TBLPROPS.update({
         'write.parquet.compression-codec': 'zstd',
@@ -354,9 +584,8 @@ _BASE_TBLPROPS_SQL = "TBLPROPERTIES (" + \
     ", ".join(f"'{k}' = '{v}'" for k, v in _build_tblprops().items()) + ")"
 
 
-def read_parquet_codec(spark: SparkSession, path: str) -> str:
-    """Open the Parquet footer of `path` and return the codec name of the first column of
-    the first row group (uppercase, e.g. "ZSTD", "UNCOMPRESSED")."""
+def read_parquet_codecs(spark: SparkSession, path: str) -> List[str]:
+    """Return the codec of every column chunk in every row group of `path`."""
     jvm = spark_jvm()
     hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
     hadoop_path = jvm.org.apache.hadoop.fs.Path(path)
@@ -364,9 +593,24 @@ def read_parquet_codec(spark: SparkSession, path: str) -> str:
     try:
         blocks = reader.getFooter().getBlocks()
         assert blocks.size() > 0, f"Parquet file {path} has no row groups"
-        cols = blocks.get(0).getColumns()
-        assert cols.size() > 0, f"Row group 0 in {path} has no column chunks"
-        return cols.get(0).getCodec().name()
+        codecs = []
+        for row_group in blocks:
+            columns = row_group.getColumns()
+            assert columns.size() > 0, f"Parquet file {path} has a row group with no column chunks"
+            codecs.extend(column.getCodec().name() for column in columns)
+        return codecs
+    finally:
+        reader.close()
+
+
+def read_parquet_schema(spark: SparkSession, path: str) -> str:
+    """Open the Parquet footer of `path` and return its physical schema."""
+    jvm = spark_jvm()
+    hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
+    hadoop_path = jvm.org.apache.hadoop.fs.Path(path)
+    reader = jvm.org.apache.parquet.hadoop.ParquetFileReader.open(hadoop_conf, hadoop_path)
+    try:
+        return reader.getFooter().getFileMetaData().getSchema().toString()
     finally:
         reader.close()
 
@@ -379,17 +623,21 @@ def assert_iceberg_files_use_codec(spark: SparkSession, table_name: str, expecte
     assert len(file_rows) > 0, f"no files found in {table_name}.{files_table}"
     expected_footer = expected_codec.upper()
     for row in file_rows:
-        actual = read_parquet_codec(spark, row.file_path)
-        assert actual == expected_footer, \
-            f"expected codec {expected_footer} but file {row.file_path} used {actual}"
+        actual_codecs = read_parquet_codecs(spark, row.file_path)
+        assert all(codec == expected_footer for codec in actual_codecs), \
+            f"expected codec {expected_footer} but file {row.file_path} used " \
+            f"{sorted(set(actual_codecs))}"
 
 
 def create_iceberg_table(table_name: str,
                          partition_col_sql: Optional[str] = None,
                          table_prop: Optional[Dict[str, str]] = None,
-                         df_gen: Optional[Callable[[SparkSession], DataFrame]] = None) -> str:
+                         df_gen: Optional[Callable[[SparkSession], DataFrame]] = None,
+                         format_version: Optional[str] = None) -> str:
     if table_prop is None:
         table_prop = {'format-version':'1'}
+    if format_version is not None:
+        table_prop = {**table_prop, 'format-version': format_version}
     table_prop = _build_tblprops(table_prop)
 
     if df_gen is None:

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "330"}
+{"spark":["330","420"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
@@ -29,6 +29,10 @@ import com.nvidia.spark.rapids.TestStats
 import org.apache.spark.sql.rapids.utils.RapidsTestConstants.RAPIDS_TEST
 
 abstract class BackendTestSettings {
+
+  // Existing migrations include intentional CPU paths. Enable strict validation for a registry
+  // once its suites have been audited, without adding a different trait to each suite.
+  def strictGpuValidation: Boolean = false
 
   private val enabledSuites: java.util.Map[String, SuiteSettings] = new util.HashMap()
 

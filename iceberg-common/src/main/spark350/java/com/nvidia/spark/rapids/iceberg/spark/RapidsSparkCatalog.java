@@ -15,24 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "350"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "358"}
-{"spark": "359"}
-{"spark": "400"}
-{"spark": "401"}
-{"spark": "402"}
-{"spark": "403"}
-{"spark": "404"}
-{"spark": "411"}
-{"spark": "412"}
-{"spark": "413"}
+{"spark":["350","400"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids.iceberg.spark;
@@ -48,7 +31,7 @@ import org.apache.spark.sql.connector.catalog.Table;
  * {@link org.apache.iceberg.spark.source.SparkTable} returned by {@code loadTable}
  * with a {@link com.nvidia.spark.rapids.iceberg.spark.source.RapidsSparkTable}. The
  * wrapper augments scan options with session-level overrides keyed by
- * {@code spark.rapids.iceberg.<catalog>.<namespace>.<table>.}.
+ * {@code spark.cudf.iceberg.<catalog>.<namespace>.<table>.}.
  *
  * <p>Configure via:
  * <pre>{@code

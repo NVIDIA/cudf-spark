@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -34,19 +34,6 @@ import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.rapids.BasicColumnarWriteJobStatsTracker._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.SerializableConfiguration
-
-/**
- * Simple metrics collected during an instance of [[GpuFileFormatDataWriter]].
- * These were first introduced in https://github.com/apache/spark/pull/18159 (SPARK-20703).
- */
-case class BasicColumnarWriteTaskStats(
-    partitions: Seq[InternalRow],
-    numFiles: Int,
-    numWriters: Int,
-    numBytes: Long,
-    numRows: Long)
-    extends WriteTaskStats
-
 
 /**
  * Simple metrics collected during an instance of [[GpuFileFormatDataWriter]].
@@ -190,9 +177,8 @@ class BasicColumnarWriteTaskStatsTracker(
   }
 }
 
-
 /**
- * Simple [[ColumnarWriteJobStatsTracker]] implementation that's serializable,
+ * Simple `ColumnarWriteJobStatsTracker` implementation that's serializable,
  * capable of instantiating [[BasicColumnarWriteTaskStatsTracker]] on executors and processing the
  * `BasicColumnarWriteTaskStats` they produce by aggregating the metrics and posting them
  * as DriverMetricUpdates.
@@ -260,8 +246,9 @@ object BasicColumnarWriteJobStatsTracker {
 
   def metrics: Map[String, GpuMetric] = {
     val sparkContext = SparkContext.getActive.get
-    val metricsConf = MetricsLevel(sparkContext.conf.get(RapidsConf.METRICS_LEVEL.key,
-      RapidsConf.METRICS_LEVEL.defaultValue))
+    val metricsConf = MetricsLevel(RapidsConf.getOption(
+      sparkContext.conf, RapidsConf.METRICS_LEVEL.key)
+      .getOrElse(RapidsConf.METRICS_LEVEL.defaultValue))
     val metricFactory = new GpuMetricFactory(metricsConf, sparkContext)
     Map(
       NUM_FILES_KEY -> metricFactory.create(GpuMetric.ESSENTIAL_LEVEL,

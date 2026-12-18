@@ -26,15 +26,6 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
 /**
- * Scheduling priority of a CPU bridge task. Lower priority value runs first; ties break FIFO
- * by submitTime.
- */
-private[rapids] trait CpuBridgeTaskPriority {
-  def priority: Long
-  def submitTime: Long
-}
-
-/**
  * A task submitted to the CPU bridge thread pool with priority information.
  */
 case class PrioritizedCpuBridgeTask[T](
@@ -123,16 +114,15 @@ object GpuCpuBridgeThreadPool extends Logging {
    * Get the thread pool size, either from config override or calculated from task slots.
    */
   private def getThreadPoolSize: Int = {
-    val rapidsConf = new RapidsConf(SparkEnv.get.conf)
-    
+    val sparkConf = SparkEnv.get.conf
+
     // Check for explicit override first
-    rapidsConf.getCpuBridgeThreadPoolSize match {
+    RapidsConf.CPU_BRIDGE_THREAD_POOL_SIZE.get(sparkConf) match {
       case Some(overrideSize) =>
         logInfo(s"Using CPU bridge thread pool size override: $overrideSize")
-        overrideSize
+        overrideSize.toInt
       case None =>
         // Use default calculation based on task slots
-        val sparkConf = SparkEnv.get.conf
         // Use the Rapids plugin's method to estimate cores, which considers executor cores
         val estimatedCores = RapidsPluginUtils.estimateCoresOnExec(sparkConf)
         val taskSlots = sparkConf.getInt("spark.task.cpus", 1)
@@ -168,7 +158,7 @@ object GpuCpuBridgeThreadPool extends Logging {
    * Get the shared thread pool, creating it if necessary.
    * The pool size is based on configured task slots rather than CPU cores.
    * 
-   * @throws IllegalStateException if the thread pool has been shut down
+   * @throws java.lang.IllegalStateException if the thread pool has been shut down
    */
   def getThreadPool: ThreadPoolExecutor = {
     if (hasShutdown) {

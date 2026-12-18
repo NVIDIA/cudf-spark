@@ -15,26 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark": "330"}
-{"spark": "331"}
-{"spark": "332"}
-{"spark": "333"}
-{"spark": "334"}
-{"spark": "340"}
-{"spark": "341"}
-{"spark": "342"}
-{"spark": "343"}
-{"spark": "344"}
-{"spark": "350"}
-{"spark": "351"}
-{"spark": "352"}
-{"spark": "353"}
-{"spark": "354"}
-{"spark": "355"}
-{"spark": "356"}
-{"spark": "357"}
-{"spark": "358"}
-{"spark": "359"}
+{"spark":["330","350"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids
 
@@ -44,11 +25,15 @@ import org.apache.spark.SparkConf
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{Dataset, Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{DynamicPruningExpression, Expression}
-import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, InSubqueryExec, SparkPlan, SubqueryBroadcastExec}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Range}
+import org.apache.spark.sql.catalyst.plans.physical.IdentityBroadcastMode
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, InSubqueryExec, RangeExec, SparkPlan, SubqueryBroadcastExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper, BroadcastQueryStageExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.exchange.BroadcastExchangeExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{ExecutionPlanCaptureCallback, GpuFileSourceScanExec}
-import org.apache.spark.sql.rapids.execution.GpuSubqueryBroadcastExec
+import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, GpuSubqueryBroadcastExec}
 import org.apache.spark.sql.types._
 
 
@@ -57,6 +42,26 @@ class DynamicPruningSuite
     with AdaptiveSparkPlanHelper
     with FunSuiteWithTempDir
     with Logging {
+
+  test("non-AQE subquery broadcast conversion preserves exchange tags") {
+    val range = RangeExec(Range(0L, 10L, 1L, Some(1)))
+    val child = GpuRangeExec(0L, 10L, 1L, 1, range.output, 1024L)
+    val cpu = BroadcastExchangeExec(IdentityBroadcastMode, GpuColumnarToRowExec(child))
+    val opaqueTag = TreeNodeTag[String]("test.opaque.subquery.exchange.tag")
+    val logical = LocalRelation()
+    cpu.setTagValue(opaqueTag, "carried-value")
+    cpu.setLogicalLink(logical)
+    val subquery = SubqueryBroadcastExec("dpp", 0, child.output, cpu)
+    val meta = GpuOverrides.wrapPlan(subquery, new RapidsConf(Map.empty[String, String]), None)
+    meta.tagForGpu()
+    assert(meta.canThisBeReplaced)
+
+    val converted = meta.convertIfNeeded().asInstanceOf[GpuSubqueryBroadcastExec]
+    val broadcast = converted.child.asInstanceOf[GpuBroadcastExchangeExec]
+    assert(broadcast.child eq child)
+    assert(broadcast.getTagValue(opaqueTag).contains("carried-value"))
+    assert(broadcast.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).exists(_ eq logical))
+  }
 
   // Replace the GpuSubqueryBroadcastExec with a (CPU) SubqueryBroadcastExec in the plan used
   // by InSubqueryExec. This requires us replacing the underlying DynamicPruningExpression
@@ -96,11 +101,11 @@ class DynamicPruningSuite
       case BroadcastQueryStageExec(id, plan, _canonicalized) =>
         val newPlan = replaceSubquery(plan)
         BroadcastQueryStageExec(id, newPlan, _canonicalized)
-      case g @ GpuFileSourceScanExec(r, o, rs, pf, obs, oncb, df, ti, dbs, quif, rps) =>
+      case g @ GpuFileSourceScanExec(r, o, rs, pf, obs, oncb, df, ti, dbs, quif, rps, qufn) =>
         val newPartitionFilters = updatePartitionFilters(pf)
         val rc = g.rapidsConf
         GpuFileSourceScanExec(r, o, rs, newPartitionFilters,
-          obs, oncb, df, ti, dbs, quif, rps)(rc)
+          obs, oncb, df, ti, dbs, quif, rps, qufn)(rc, g.partitionPlanningScan)
       case FileSourceScanExec(r, o, rs, pf, obs, oncb, df, ti, dbs) =>
         val newPartitionFilters = updatePartitionFilters(pf)
         FileSourceScanExec(r, o, rs, newPartitionFilters, obs, oncb, df, ti, dbs)
@@ -136,7 +141,6 @@ class DynamicPruningSuite
 
       val filter = spark.sql("select filter from dim").first()(0)
 
-      ExecutionPlanCaptureCallback.startCapture()
       val df = spark.sql(s"""
           SELECT fact.key, sum(fact.value)
           FROM fact
@@ -164,7 +168,6 @@ class DynamicPruningSuite
 
       val filter = spark.sql("select filter from dim").first()(0)
 
-      ExecutionPlanCaptureCallback.startCapture()
       val df = spark.sql(s"""
           SELECT fact.key, sum(fact.value)
           FROM fact

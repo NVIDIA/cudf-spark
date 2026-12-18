@@ -28,12 +28,14 @@ import com.nvidia.spark.rapids.{
   OverwriteByExpressionExecV1Meta,
   RapidsConf,
   RunnableCommandRule,
+  ScanRule,
   ShimLoaderTemp,
   SparkPlanMeta
 }
 
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.connector.catalog.{StagingTableCatalog, SupportsWrite}
+import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan, SparkStrategy}
 import org.apache.spark.sql.execution.command.{DataWritingCommand, RunnableCommand}
 import org.apache.spark.sql.execution.datasources.{FileFormat, HadoopFsRelation}
@@ -47,6 +49,8 @@ trait DeltaProbe {
 
 /** Interfaces to avoid accessing the optional Delta Lake jars directly in common code. */
 trait DeltaProvider {
+  def getScans: Map[Class[_ <: Scan], ScanRule[_ <: Scan]] = Map.empty
+
   def getCreatableRelationRules: Map[Class[_ <: CreatableRelationProvider],
       CreatableRelationProviderRule[_ <: CreatableRelationProvider]]
 
@@ -122,6 +126,9 @@ object DeltaProvider {
 }
 
 object NoDeltaProvider extends DeltaProvider {
+  private final val CATALOG_NOT_SUPPORTED_MSG = "catalog not supported, should not be called"
+  private final val WRITE_NOT_SUPPORTED_MSG = "write not supported, should not be called"
+
   override def getCreatableRelationRules: Map[Class[_ <: CreatableRelationProvider],
       CreatableRelationProviderRule[_ <: CreatableRelationProvider]] = Map.empty
 
@@ -147,44 +154,44 @@ object NoDeltaProvider extends DeltaProvider {
   override def tagForGpu(
       cpuExec: AtomicCreateTableAsSelectExec,
       meta: AtomicCreateTableAsSelectExecMeta): Unit = {
-    throw new IllegalStateException("catalog not supported, should not be called")
+    throw new IllegalStateException(CATALOG_NOT_SUPPORTED_MSG)
   }
 
   override def convertToGpu(
       cpuExec: AtomicCreateTableAsSelectExec,
       meta: AtomicCreateTableAsSelectExecMeta): GpuExec = {
-    throw new IllegalStateException("catalog not supported, should not be called")
+    throw new IllegalStateException(CATALOG_NOT_SUPPORTED_MSG)
   }
 
   override def tagForGpu(
       cpuExec: AtomicReplaceTableAsSelectExec,
       meta: AtomicReplaceTableAsSelectExecMeta): Unit = {
-    throw new IllegalStateException("catalog not supported, should not be called")
+    throw new IllegalStateException(CATALOG_NOT_SUPPORTED_MSG)
   }
 
   override def convertToGpu(
       cpuExec: AtomicReplaceTableAsSelectExec,
       meta: AtomicReplaceTableAsSelectExecMeta): GpuExec = {
-    throw new IllegalStateException("catalog not supported, should not be called")
+    throw new IllegalStateException(CATALOG_NOT_SUPPORTED_MSG)
   }
 
   override def tagForGpu(cpuExec: AppendDataExecV1, meta: AppendDataExecV1Meta): Unit = {
-    throw new IllegalStateException("write not supported, should not be called")
+    throw new IllegalStateException(WRITE_NOT_SUPPORTED_MSG)
   }
 
   override def convertToGpu(cpuExec: AppendDataExecV1, meta: AppendDataExecV1Meta): GpuExec = {
-    throw new IllegalStateException("write not supported, should not be called")
+    throw new IllegalStateException(WRITE_NOT_SUPPORTED_MSG)
   }
 
   override def tagForGpu(
       cpuExec: OverwriteByExpressionExecV1,
       meta: OverwriteByExpressionExecV1Meta): Unit = {
-    throw new IllegalStateException("write not supported, should not be called")
+    throw new IllegalStateException(WRITE_NOT_SUPPORTED_MSG)
   }
 
   override def convertToGpu(
       cpuExec: OverwriteByExpressionExecV1,
       meta: OverwriteByExpressionExecV1Meta): GpuExec = {
-    throw new IllegalStateException("write not supported, should not be called")
+    throw new IllegalStateException(WRITE_NOT_SUPPORTED_MSG)
   }
 }

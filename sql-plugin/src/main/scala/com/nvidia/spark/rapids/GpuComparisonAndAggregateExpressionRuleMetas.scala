@@ -331,7 +331,8 @@ case class SumRuleMeta(
   override def needsAnsiCheck: Boolean = false
 
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression =
-    GpuSum(childExprs.head, a.dataType)
+    GpuSum(childExprs.head, a.dataType,
+      failOnErrorOverride = TryModeShim.getEvalMode(a) == GpuEvalMode.ANSI)
 }
 
 case class NthValueRuleMeta(
@@ -413,8 +414,9 @@ case class BRoundRuleMeta(
   extends GpuBRoundMeta(a, conf, p, r) {
   override def tagExprForGpu(): Unit = {
     a.child.dataType match {
-      case FloatType | DoubleType if !this.conf.isIncompatEnabled =>
-        willNotWorkOnGpu("rounding floating point numbers may be slightly off " +
+      case FloatType | DoubleType if !this.conf.isIncompatEnabled &&
+          !GpuRoundBase.isZeroScale(a.scale) =>
+        willNotWorkOnGpu("rounding floating point numbers at nonzero scales may be slightly off " +
             s"compared to Spark's result, to enable set ${RapidsConf.INCOMPATIBLE_OPS}")
       case _ => // NOOP
     }
@@ -429,8 +431,9 @@ case class RoundRuleMeta(
   extends GpuRoundMeta(a, conf, p, r) {
   override def tagExprForGpu(): Unit = {
     a.child.dataType match {
-      case FloatType | DoubleType if !this.conf.isIncompatEnabled =>
-        willNotWorkOnGpu("rounding floating point numbers may be slightly off " +
+      case FloatType | DoubleType if !this.conf.isIncompatEnabled &&
+          !GpuRoundBase.isZeroScale(a.scale) =>
+        willNotWorkOnGpu("rounding floating point numbers at nonzero scales may be slightly off " +
             s"compared to Spark's result, to enable set ${RapidsConf.INCOMPATIBLE_OPS}")
       case _ => // NOOP
     }

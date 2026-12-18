@@ -123,7 +123,7 @@ class SpillableColumnarBatchImpl (
 
   override def incRefCount(): SpillableColumnarBatch = {
     if (refCount <= 0) {
-      throw new IllegalStateException("Use after free on SpillableColumnarBatchImpl")
+      throw new IllegalStateException(SpillableColumnarBatch.USE_AFTER_FREE_MSG)
     }
     refCount += 1
     this
@@ -177,7 +177,7 @@ class SpillableCompressedColumnarBatchImpl(
 
   override def incRefCount(): SpillableColumnarBatch = {
     if (refCount <= 0) {
-      throw new IllegalStateException("Use after free on SpillableColumnarBatchImpl")
+      throw new IllegalStateException(SpillableColumnarBatch.USE_AFTER_FREE_MSG)
     }
     refCount += 1
     this
@@ -234,7 +234,7 @@ class SpillableColumnarBatchFromBufferImpl(
 
   override def incRefCount(): SpillableColumnarBatch = {
     if (refCount <= 0) {
-      throw new IllegalStateException("Use after free on SpillableColumnarBatchImpl")
+      throw new IllegalStateException(SpillableColumnarBatch.USE_AFTER_FREE_MSG)
     }
     refCount += 1
     this
@@ -341,6 +341,8 @@ class SpillableHostColumnarBatchImpl (
 }
 
 object SpillableColumnarBatch {
+  private[rapids] final val USE_AFTER_FREE_MSG = "Use after free on SpillableColumnarBatchImpl"
+
   /**
    * Create a new SpillableColumnarBatch.
    *
@@ -479,6 +481,13 @@ class SpillableHostBuffer(handle: SpillableHostBufferHandle,
 
   def getHostBuffer(): HostMemoryBuffer = {
     handle.materialize()
+  }
+
+  /**
+   * Copy this buffer's bytes into `dst` at `dstOffset` without allocating.
+   */
+  def materializeInto(dst: HostMemoryBuffer, dstOffset: Long): Unit = {
+    handle.materializeInto(dst, dstOffset)
   }
 
   /**
