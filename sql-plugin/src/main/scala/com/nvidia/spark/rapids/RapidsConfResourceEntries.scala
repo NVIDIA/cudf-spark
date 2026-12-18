@@ -550,6 +550,58 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
     .booleanConf
     .createWithDefault(false)
 
+  val RECLAIM_ON_QUERY_END = conf("spark.cudf.memory.cleanup.queryEnd")
+    .doc("Defines what is freed at the end of each SQL execution, and takes effect only in UCX " +
+      "shuffle mode, never on Databricks. It accepts a comma-separated list: broadcast, shuffle, " +
+      "or empty, which is the default. When these conditions are not met, it is disabled: it " +
+      "logs a warning for each part it names and frees nothing. With Spark's reference tracking " +
+      "on, freeing a GPU broadcast on the executors then takes two garbage collections, one on " +
+      "the driver and one on the executor. broadcast: each executor frees its GPU and host " +
+      "copies of a GPU broadcast within a short delay after Spark's ContextCleaner cleans it. " +
+      "The driver forces a garbage collection after SQL executions end, while a GPU broadcast " +
+      "awaits cleaning, with the delay and minimum interval that " +
+      "spark.cudf.memory.cleanup.queryEnd.driverGcDelay and " +
+      "spark.cudf.memory.cleanup.queryEnd.driverGcMinInterval set. broadcast requires " +
+      "spark.cleaner.referenceTracking and spark.cleaner.referenceTracking.blocking to be true, " +
+      "their default. shuffle: each executor frees the buffers of a GPU shuffle at the end of " +
+      "the SQL execution that wrote it, and a later action that reads the shuffle reruns its map " +
+      "stage. Use shuffle only when SQL executions run one at a time, share no DataFrame and do " +
+      "not call toLocalIterator. Otherwise a query that reads a freed shuffle can return " +
+      "duplicated or missing rows, or fail. Some shuffles are left to Spark's own cleanup, such " +
+      "as those whose rerun might not reproduce their output.")
+    .internal()
+    .startupOnly()
+    .stringConf
+    .checkValues(QueryEndReclaimPolicy.acceptedNames)
+    .toSequence
+    .createWithDefault(Nil)
+
+  val RECLAIM_ON_QUERY_END_DRIVER_GC_DELAY =
+    conf("spark.cudf.memory.cleanup.queryEnd.driverGcDelay")
+      .doc(s"When ${RECLAIM_ON_QUERY_END.key} names broadcast, how many milliseconds after a " +
+        "SQL query ends, at the earliest, the driver forces a garbage collection, so that " +
+        "Spark's ContextCleaner finds the GPU broadcasts that nothing references anymore. " +
+        "Queries that end while a collection waits share it.")
+      .internal()
+      .startupOnly()
+      .integerConf
+      .checkValue(_ >= 0, "The driver GC delay must not be negative")
+      .createWithDefault(1000)
+
+  val RECLAIM_ON_QUERY_END_DRIVER_GC_MIN_INTERVAL =
+    conf("spark.cudf.memory.cleanup.queryEnd.driverGcMinInterval")
+      .doc(s"When ${RECLAIM_ON_QUERY_END.key} names broadcast, how many milliseconds the " +
+        "driver waits from the end of the last System.gc() collection it knows of to the " +
+        "start of the next one it forces. That collection can be the driver's own or another " +
+        "caller's, such as Spark's periodic GC, which the driver learns of once it ends. A " +
+        "forced collection that comes due sooner waits until then. Another caller's can " +
+        "still start sooner, as Spark's periodic GC does on a timer of its own.")
+      .internal()
+      .startupOnly()
+      .integerConf
+      .checkValue(_ >= 0, "The driver GC minimum interval must not be negative")
+      .createWithDefault(10000)
+
   val RANGE_SHUFFLE_INPUT_BATCHING_ENABLED =
     conf("spark.cudf.sql.rangeShuffle.inputBatching.enabled")
       .doc("Enables experimental one-input-batch-at-a-time consumption for GPU range shuffles " +
