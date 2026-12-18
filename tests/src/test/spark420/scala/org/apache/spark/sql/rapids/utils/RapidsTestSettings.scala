@@ -36,4 +36,21 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsSQLFunctionSuite]
   enableSuite[RapidsSimpleMetricViewSuite]
   enableSuite[RapidsStringLiteralCoalescingSuite]
+  enableSuite[RapidsDataFrameTransposeSuite]
+  enableSuite[RapidsEmptyInSuite]
+  enableSuite[RapidsTableLocationSuite]
+  enableSuite[RapidsReplaceIntegerLiteralsWithOrdinalsDataframeSuite]
+  enableSuite[RapidsReplaceIntegerLiteralsWithOrdinalsSqlSuite]
+  enableSuite[RapidsRemoveRedundantWindowGroupLimitsSuite]
+  enableSuite[RapidsInsertSortForLimitAndOffsetSuite]
+  enableSuite[RapidsSegmentTreeWindowFunctionSuite]
+    .exclude("a -- BinaryType MIN/MAX cross-block merge",
+      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/6299; " +
+        "Recovery: re-enable when BinaryType MIN/MAX window support lands; P2"))
+    .exclude("b -- BinaryType empty/NULL/single-zero distinction",
+      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/6299; " +
+        "Recovery: re-enable when BinaryType MIN/MAX window support lands; P2"))
+    .exclude("c -- BinaryType unsigned lexicographic ordering",
+      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/6299; " +
+        "Recovery: re-enable when BinaryType MIN/MAX window support lands; P2"))
 }
