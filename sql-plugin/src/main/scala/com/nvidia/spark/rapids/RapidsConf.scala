@@ -23,6 +23,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ListBuffer
 
 import ai.rapids.cudf.Cuda
+import com.nvidia.spark.rapids.fileio.FileIOConfig
 import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 import com.nvidia.spark.rapids.jni.RmmSpark.OomInjectionType
 import com.nvidia.spark.rapids.lore.{LoreId, OutputLoreId}
@@ -32,7 +33,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.RapidsPrivateUtil
-import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy}
+import org.apache.spark.sql.rapids.execution.{JoinBuildSideSelection, JoinOptions, JoinStrategy, TrampolineUtil}
 
 object RapidsConf extends Logging with RapidsConfEntries {
   object RapidsShuffleManagerMode extends Enumeration {
@@ -103,47 +104,107 @@ object RapidsConf extends Logging with RapidsConfEntries {
 
   def contains(conf: SQLConf, key: String): Boolean = getOption(conf, key).isDefined
 
+  def isSqlExecuteOnGPU(conf: SQLConf): Boolean =
+    SQL_MODE.get(conf).equals("executeongpu")
+
+  def getShuffleManagerMode(conf: SQLConf): RapidsShuffleManagerMode.Value =
+    RapidsShuffleManagerMode.withName(SHUFFLE_MANAGER_MODE.get(conf))
+
+  def getShuffleManagerMode(conf: SparkConf): RapidsShuffleManagerMode.Value =
+    RapidsShuffleManagerMode.withName(SHUFFLE_MANAGER_MODE.get(conf))
+
+  def isShuffleKudoGpuSerializerEnabled(conf: SQLConf): Boolean =
+    SHUFFLE_KUDO_SERIALIZER_ENABLED.get(conf) &&
+      ShuffleKudoMode.withName(SHUFFLE_KUDO_WRITE_MODE.get(conf)) == ShuffleKudoMode.GPU
+
+  private def resolveLimitChunkedReaderMemoryUsage(
+      hasLimit: Option[Boolean],
+      deprecatedConf: Option[Boolean]): Boolean = {
+    if (deprecatedConf.isDefined) {
+      logWarning(s"'${CHUNKED_SUBPAGE_READER.key}' is deprecated and is replaced by " +
+        s"'${LIMIT_CHUNKED_READER_MEMORY_USAGE}'.")
+      if (hasLimit.isDefined && hasLimit.get != deprecatedConf.get) {
+        throw new IllegalStateException(s"Both '${CHUNKED_SUBPAGE_READER.key}' and " +
+          s"'${LIMIT_CHUNKED_READER_MEMORY_USAGE.key}' are set but using different values.")
+      }
+    }
+    hasLimit.getOrElse(deprecatedConf.getOrElse(true))
+  }
+
+  def isLimitChunkedReaderMemoryUsage(conf: SQLConf): Boolean =
+    resolveLimitChunkedReaderMemoryUsage(
+      LIMIT_CHUNKED_READER_MEMORY_USAGE.get(conf),
+      CHUNKED_SUBPAGE_READER.get(conf))
+
   private[rapids] def warnAboutConfs(
       sparkContext: SparkContext,
       keys: Iterable[String]): Unit = {
-    val retiredKeys = keys.filter(retiredConfNames.contains)
-    val legacyKeys = keys.filter(key => CudfConfKeys.isLegacy(key) && !retiredConfNames(key))
-    if (legacyKeys.nonEmpty || retiredKeys.nonEmpty) {
-      val keySet = keys.toSet
-      val shadowedKeys = legacyKeys.filter(key => keySet(CudfConfKeys.canonicalKey(key)))
+    val currentLogged = loggedConfWarnings
+    val sameContext = currentLogged.sparkContext.get() eq sparkContext
+    val legacyLogged = sameContext && currentLogged.legacyNamespace
+    val alreadyLoggedNames = if (sameContext) currentLogged.names else Set.empty[String]
+    var keySetCache: scala.collection.Set[String] = null
+    def containsKey(k: String): Boolean = {
+      if (keySetCache == null) {
+        keySetCache = keys match {
+          case s: scala.collection.Set[String] => s
+          case other => other.toSet
+        }
+      }
+      keySetCache.contains(k)
+    }
+
+    var needsWarn = false
+    val iter = keys.iterator
+    while (!needsWarn && iter.hasNext) {
+      val key = iter.next()
+      if (retiredConfNames.contains(key)) {
+        if (!alreadyLoggedNames.contains(key)) {
+          needsWarn = true
+        }
+      } else if (CudfConfKeys.isLegacy(key)) {
+        if (!legacyLogged ||
+            (!alreadyLoggedNames.contains(key) && containsKey(CudfConfKeys.canonicalKey(key)))) {
+          needsWarn = true
+        }
+      }
+    }
+
+    if (needsWarn) {
+      val retiredKeys = keys.filter(retiredConfNames.contains)
+      val legacyKeys = keys.filter(key => CudfConfKeys.isLegacy(key) && !retiredConfNames(key))
+      val shadowedKeys = legacyKeys.filter(key => containsKey(CudfConfKeys.canonicalKey(key)))
       val names = (shadowedKeys ++ retiredKeys).toSet
       def isLogged(logged: LoggedConfWarnings): Boolean =
         (logged.sparkContext.get() eq sparkContext) &&
           (logged.legacyNamespace || legacyKeys.isEmpty) &&
           names.subsetOf(logged.names)
-      if (!isLogged(loggedConfWarnings)) {
-        synchronized {
-          val logged = loggedConfWarnings
-          if (!isLogged(logged)) {
-            val sameApp = logged.sparkContext.get() eq sparkContext
-            val legacyNamespaceLogged = sameApp && logged.legacyNamespace
-            val loggedNames = if (sameApp) logged.names else Set.empty[String]
-            if (!legacyNamespaceLogged && legacyKeys.nonEmpty) {
-              val replacements = legacyKeys.toSeq.sorted
-                .map(key => s"$key -> ${CudfConfKeys.canonicalKey(key)}")
-                .mkString(", ")
-              logWarning("The spark.rapids.* configuration namespace is deprecated. " +
-                "Use the corresponding spark.cudf.* names instead. " +
-                s"Detected: $replacements")
-            }
-            val newShadowedKeys = shadowedKeys.filterNot(loggedNames).toSeq.sorted
-            if (newShadowedKeys.nonEmpty) {
-              logWarning("These spark.rapids.* settings are ignored because their spark.cudf.* " +
-                s"names are also set: ${newShadowedKeys.mkString(", ")}")
-            }
-            val newRetiredKeys = retiredKeys.filterNot(loggedNames).toSeq.sorted
-            if (newRetiredKeys.nonEmpty) {
-              logWarning("These settings no longer have any effect and are ignored: " +
-                newRetiredKeys.mkString(", "))
-            }
-            loggedConfWarnings = LoggedConfWarnings(new WeakReference(sparkContext),
-              legacyNamespaceLogged || legacyKeys.nonEmpty, loggedNames ++ names)
+      synchronized {
+        val logged = loggedConfWarnings
+        if (!isLogged(logged)) {
+          val sameApp = logged.sparkContext.get() eq sparkContext
+          val legacyNamespaceLogged = sameApp && logged.legacyNamespace
+          val loggedNames = if (sameApp) logged.names else Set.empty[String]
+          if (!legacyNamespaceLogged && legacyKeys.nonEmpty) {
+            val replacements = legacyKeys.toSeq.sorted
+              .map(key => s"$key -> ${CudfConfKeys.canonicalKey(key)}")
+              .mkString(", ")
+            logWarning("The spark.rapids.* configuration namespace is deprecated. " +
+              "Use the corresponding spark.cudf.* names instead. " +
+              s"Detected: $replacements")
           }
+          val newShadowedKeys = shadowedKeys.filterNot(loggedNames).toSeq.sorted
+          if (newShadowedKeys.nonEmpty) {
+            logWarning("These spark.rapids.* settings are ignored because their spark.cudf.* " +
+              s"names are also set: ${newShadowedKeys.mkString(", ")}")
+          }
+          val newRetiredKeys = retiredKeys.filterNot(loggedNames).toSeq.sorted
+          if (newRetiredKeys.nonEmpty) {
+            logWarning("These settings no longer have any effect and are ignored: " +
+              newRetiredKeys.mkString(", "))
+          }
+          loggedConfWarnings = LoggedConfWarnings(new WeakReference(sparkContext),
+            legacyNamespaceLogged || legacyKeys.nonEmpty, loggedNames ++ names)
         }
       }
     }
@@ -440,6 +501,17 @@ object RapidsConf extends Logging with RapidsConfEntries {
     val sizeEstimateThreshold = JOIN_GATHERER_SIZE_ESTIMATE_THRESHOLD.get(conf)
     JoinOptions(strategy, buildSideSelection, targetSize, logCardinality, sizeEstimateThreshold)
   }
+
+  def fileIOConfig(conf: SQLConf): FileIOConfig = {
+    val impl = FILE_IO_IMPL.get(conf)
+    if (impl == FILE_IO_IMPL.defaultValue || impl == "HadoopFileIO") {
+      new FileIOConfig(impl, util.Collections.emptyIterator())
+    } else {
+      new FileIOConfig(impl,
+        TrampolineUtil.getPrefixedSqlConfs(
+          conf, FileIOConfig.PREFIX, CudfConfKeys.legacyKey(FileIOConfig.PREFIX)).iterator.asJava)
+    }
+  }
 }
 
 class RapidsConf(rawConf: Map[String, String]) extends Logging {
@@ -470,6 +542,9 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   }
 
   def getStr(key: String): Option[String] = lookup(key)
+
+  lazy val fileIOConfig: FileIOConfig =
+    new FileIOConfig(get(FILE_IO_IMPL), conf.iterator.asJava)
 
   lazy val rapidsConfMap: util.Map[String, String] = {
     val pluginConfs = conf.filterKeys(key =>
@@ -714,19 +789,10 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val chunkedReaderEnabled: Boolean = get(CHUNKED_READER)
 
-  lazy val limitChunkedReaderMemoryUsage: Boolean = {
-    val hasLimit = get(LIMIT_CHUNKED_READER_MEMORY_USAGE)
-    val deprecatedConf = get(CHUNKED_SUBPAGE_READER)
-    if (deprecatedConf.isDefined) {
-      logWarning(s"'${CHUNKED_SUBPAGE_READER.key}' is deprecated and is replaced by " +
-        s"'${LIMIT_CHUNKED_READER_MEMORY_USAGE}'.")
-      if (hasLimit.isDefined && hasLimit.get != deprecatedConf.get) {
-        throw new IllegalStateException(s"Both '${CHUNKED_SUBPAGE_READER.key}' and " +
-          s"'${LIMIT_CHUNKED_READER_MEMORY_USAGE.key}' are set but using different values.")
-      }
-    }
-    hasLimit.getOrElse(deprecatedConf.getOrElse(true))
-  }
+  lazy val limitChunkedReaderMemoryUsage: Boolean =
+    resolveLimitChunkedReaderMemoryUsage(
+      get(LIMIT_CHUNKED_READER_MEMORY_USAGE),
+      get(CHUNKED_SUBPAGE_READER))
 
   lazy val chunkedReaderMemoryUsageRatio: Double = get(CHUNKED_READER_MEMORY_USAGE_RATIO)
 
@@ -850,6 +916,8 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   lazy val isParquetEnabled: Boolean = get(ENABLE_PARQUET)
 
   lazy val isParquetInt96WriteEnabled: Boolean = get(ENABLE_PARQUET_INT96_WRITE)
+
+  lazy val parquetCacheRowGroupSizeBytes: Long = get(PARQUET_CACHE_ROW_GROUP_SIZE_BYTES)
 
   lazy val parquetWriterRowGroupSizeRows: Option[Integer] =
     get(PARQUET_WRITER_ROW_GROUP_SIZE_ROWS)
@@ -996,6 +1064,15 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val validateIcebergDeletionVectorCrc: Boolean =
     get(VALIDATE_ICEBERG_DELETION_VECTOR_CRC)
+
+  lazy val icebergDictionaryHeaderReadBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_HEADER_READ_BYTES).toInt
+
+  lazy val icebergDictionaryMaxInitialReadBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_MAX_INITIAL_READ_BYTES).toInt
+
+  lazy val icebergDictionaryMaxPageBytes: Int =
+    get(ICEBERG_READ_DICTIONARY_MAX_PAGE_BYTES).toInt
 
   lazy val isIcebergWriteEnabled: Boolean = get(ENABLE_ICEBERG_WRITE)
 
@@ -1217,6 +1294,9 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val deltaDvWriteMaxFilesInFlightPerTask: Int =
     get(DELTA_DV_WRITE_MAX_FILES_IN_FLIGHT_PER_TASK)
+
+  lazy val isDeltaMergeDiscoveryDeletionVectorsEnabled: Boolean =
+    get(DELTA_MERGE_DISCOVERY_DELETION_VECTORS)
 
   lazy val testDeltaLowShuffleMergeFailOnFallback: Boolean =
     get(TEST_DELTA_LOW_SHUFFLE_MERGE_FAIL_ON_FALLBACK)

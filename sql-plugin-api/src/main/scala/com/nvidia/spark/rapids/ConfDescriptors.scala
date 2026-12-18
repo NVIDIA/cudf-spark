@@ -15,11 +15,11 @@
  */
 package com.nvidia.spark.rapids
 
-import scala.collection.JavaConverters._
 import scala.collection.mutable.HashMap
 
 import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 
+import org.apache.spark.SparkConf
 import org.apache.spark.network.util.{ByteUnit, JavaUtils}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.internal.SQLConf
@@ -119,7 +119,10 @@ abstract class ConfEntry[T](rawKey: String, val converter: String => T, val doc:
   val legacyKey: String = CudfConfKeys.legacyKey(key)
 
   protected final def getRaw(conf: Map[String, String]): Option[String] = {
-    Option(CudfConfKeys.get(conf.asJava, key))
+    conf.get(key) match {
+      case Some(v) => Option(v)
+      case None => conf.get(legacyKey).flatMap(Option(_))
+    }
   }
 
   protected final def getRaw(conf: SQLConf): Option[String] = {
@@ -127,8 +130,13 @@ abstract class ConfEntry[T](rawKey: String, val converter: String => T, val doc:
       .orElse(Option(conf.getConfString(legacyKey, null)))
   }
 
+  protected final def getRaw(conf: SparkConf): Option[String] = {
+    conf.getOption(key).orElse(conf.getOption(legacyKey))
+  }
+
   def get(conf: Map[String, String]): T
   def get(conf: SQLConf): T
+  def get(conf: SparkConf): T
   def help(asTable: Boolean = false): Unit
 
   protected def effectiveVersionInfo: ConfVersionInfo = {
@@ -153,6 +161,10 @@ class ConfEntryWithDefault[T](rawKey: String, converter: String => T, doc: Strin
   }
 
   override def get(conf: SQLConf): T = {
+    getRaw(conf).map(converter).getOrElse(defaultValue)
+  }
+
+  override def get(conf: SparkConf): T = {
     getRaw(conf).map(converter).getOrElse(defaultValue)
   }
 
@@ -185,6 +197,10 @@ class OptionalConfEntry[T](rawKey: String, val rawConverter: String => T, doc: S
   }
 
   override def get(conf: SQLConf): Option[T] = {
+    getRaw(conf).map(rawConverter)
+  }
+
+  override def get(conf: SparkConf): Option[T] = {
     getRaw(conf).map(rawConverter)
   }
 

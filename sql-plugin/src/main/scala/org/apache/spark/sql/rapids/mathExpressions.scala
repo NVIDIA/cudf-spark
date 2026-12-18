@@ -210,16 +210,6 @@ case class GpuAtanh(child: Expression) extends CudfUnaryMathExpression("ATANH") 
   override def outputTypeOverride: DType = DType.FLOAT64
 }
 
-object GpuFloorCeil {
-  def unboundedOutputPrecision(dt: DecimalType): Int = {
-    if (dt.scale == 0) {
-      dt.precision
-    } else {
-      dt.precision - dt.scale + 1
-    }
-  }
-}
-
 case class GpuCeil(child: Expression, outputType: DataType)
     extends CudfUnaryMathExpression("CEIL") {
   override def dataType: DataType = outputType

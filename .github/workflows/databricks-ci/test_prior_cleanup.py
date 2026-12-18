@@ -1,7 +1,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -44,7 +46,7 @@ def listing(*rows):
 class PriorCleanupTest(unittest.TestCase):
     def setUp(self):
         ref = {"full_name": guard.REPO}
-        self.current = {"id": 1, "run_attempt": 2, "status": "in_progress", "repository": ref,
+        self.current = {"id": 1, "run_attempt": 2, "status": "in_progress", "conclusion": None, "repository": ref,
                         "path": guard.NATIVE_WORKFLOW, "event": "push", "head_sha": HEAD}
         self.current.update(head_branch=BRANCH, head_repository=ref, actor={"login": "copy-pr-bot[bot]"})
         self.prior = dict(self.current, run_attempt=1, status="completed", conclusion="failure",
@@ -92,11 +94,104 @@ class PriorCleanupTest(unittest.TestCase):
         for bad in ({k: v for k, v in row.items() if k != "started_at"},
                     {k: v for k, v in row.items() if k != "runner_id"},
                     dict(row, runner_id=False), dict(row, runner_id=1), dict(row, started_at=START),
-                    dict(row, runner_name="assigned"), dict(row, conclusion="failure"), dict(row, completed_at=LATER),
+                    dict(row, runner_name="assigned"), dict(row, runner_group_name="GitHub Actions"),
+                    dict(row, conclusion="failure"), dict(row, completed_at=LATER),
                     dict(row, steps=[step(guard.BUILD, "cancelled")])):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.data[self.history] = listing(bad)
                 self.verify()
+
+    def test_cancelled_before_runner_assignment_accepts_created_at_timestamp_and_rejects_spoofing(self):
+        unassigned = dict(job(outcome="cancelled"), runner_id=0, runner_name="", runner_group_name="",
+                          created_at=START, started_at=START, completed_at=END, steps=[])
+        for valid in (unassigned,
+                      dict(unassigned, started_at="2025-01-01T00:00:00.000Z")):
+            with self.subTest(valid=valid):
+                self.data[self.history] = listing(valid)
+                self.assertEqual(self.verify(), "1:2:17.3:CI_PART1")
+
+        # Also applies to an unassigned cancelled selector before matrix expansion.
+        queued_select = dict(unassigned, name="select")
+        self.data[self.history] = listing(queued_select)
+        self.assertEqual(self.verify(), "1:2:17.3:CI_PART1")
+
+        for bad in (
+            dict(unassigned, started_at=END),
+            {k: v for k, v in unassigned.items() if k != "created_at"},
+            dict(unassigned, runner_group_name="GitHub Actions"),
+            dict(unassigned, runner_group_id=2),
+            dict(unassigned, runner_group_id=False),
+            dict(unassigned, created_at="not-a-date", started_at="not-a-date"),
+            dict(unassigned, created_at=LATER, started_at=LATER, completed_at=LATER),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.data[self.history] = listing(bad)
+                self.verify()
+
+    def test_pending_current_run_requires_active_matching_cell_job(self):
+        attempt2 = "actions/runs/1/attempts/2/jobs?per_page=100"
+        active_cell = dict(job(attempt=2, name=CELL), id=999, status="in_progress", conclusion=None)
+        for status in ("queued", "requested", "pending", "waiting"):
+            with self.subTest(status=status):
+                self.data["actions/runs/1"] = dict(self.current, status=status, conclusion=None)
+                self.data[attempt2] = listing(active_cell)
+                self.assertEqual(self.verify(), "1:2:17.3:CI_PART1")
+
+        # Missing or non-None conclusion or non-int IDs on the current run are rejected without consulting attempt jobs.
+        self.data.pop(attempt2, None)
+        no_conclusion = {k: v for k, v in self.current.items() if k != "conclusion"}
+        for bad_run in (
+            dict(no_conclusion, status="in_progress"),
+            dict(no_conclusion, status="pending"),
+            dict(self.current, status="pending", conclusion="cancelled"),
+            dict(self.current, status="in_progress", conclusion="failure"),
+            dict(self.current, id=True),
+            dict(self.current, run_attempt=True),
+        ):
+            with (self.subTest(bad_run=bad_run), patch.object(guard.time, "sleep") as sleep,
+                  self.assertRaisesRegex(ValueError, "Not the active native GPU attempt")):
+                self.data["actions/runs/1"] = bad_run
+                self.verify()
+            sleep.assert_not_called()
+
+        # Transient queued cell visibility on a pending current run polls briefly and succeeds once in_progress.
+        self.data["actions/runs/1"] = dict(self.current, status="pending", conclusion=None)
+        lagging_cell = dict(active_cell, status="queued")
+        self.data[attempt2] = listing(lagging_cell)
+        def become_active(_):
+            lagging_cell["status"] = "in_progress"
+        with patch.object(guard.time, "sleep", side_effect=become_active) as sleep:
+            self.assertEqual(self.verify(), "1:2:17.3:CI_PART1")
+        sleep.assert_called_once_with(2)
+
+        # Persistently queued cell stops after bounded polls or when the remaining deadline cannot cover the sleep.
+        self.data[attempt2] = listing(dict(active_cell, status="queued"))
+        with (patch.object(guard.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "Not the active native GPU attempt")):
+            self.verify()
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5, 5])
+        with (patch.object(guard.time, "monotonic", return_value=10.0), patch.object(guard.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "Not the active native GPU attempt")):
+            guard.verify(self.data.__getitem__, 1, 2, "17.3", "CI_PART1", BRANCH, HEAD, deadline=11.0)
+        sleep.assert_not_called()
+
+        # Non-retryable cell mismatches fail closed immediately without polling.
+        sibling = dict(active_cell, name="Databricks 18.3 / CI_PART1 / Cell")
+        for bad_jobs in (
+            listing(sibling),
+            listing(dict(active_cell, status="completed", conclusion="cancelled")),
+            listing(dict(active_cell, conclusion="failure")),
+            listing({k: v for k, v in active_cell.items() if k != "conclusion"}),
+            listing(dict(active_cell, head_sha="b" * 40)),
+            listing(dict(active_cell, id=0)),
+            listing(dict(active_cell, id=True)),
+            listing(dict(active_cell, run_attempt=1)),
+        ):
+            with (self.subTest(bad_jobs=bad_jobs), patch.object(guard.time, "sleep") as sleep,
+                  self.assertRaises(ValueError)):
+                self.data[attempt2] = bad_jobs
+                self.verify()
+            sleep.assert_not_called()
 
     def test_workflow_exports_ticket_only_for_verified_history(self):
         workflow = (Path(__file__).resolve().parents[1] / "databricks-ci.yml").read_text()
@@ -285,3 +380,81 @@ class PriorCleanupTest(unittest.TestCase):
         self.data["actions/runs/1/attempts/2"] = dict(self.prior, run_attempt=2, run_started_at=LATER, updated_at=LATER)
         with self.assertRaisesRegex(ValueError, "Inconsistent completion time"):
             self.verify(3)
+
+    def test_delta_lake_only_job_name_and_retry_ticket_guards(self):
+        delta_cell = "Databricks 17.3 / DELTA_LAKE_ONLY / Cell"
+        self.assertIsNone(guard.verify(lambda _: self.fail("unexpected GET"), 1, 1, "17.3", "DELTA_LAKE_ONLY", BRANCH, HEAD))
+        self.data[self.history] = listing(job(name=delta_cell, steps=self.steps))
+        self.assertEqual(guard.verify(self.data.__getitem__, 1, 2, "17.3", "DELTA_LAKE_ONLY", BRANCH, HEAD),
+                         "1:2:17.3:DELTA_LAKE_ONLY")
+        for runtime, mode in (("17.3", "CI_PART1"), ("17.3", "CI_PART2"), ("18.3", "DELTA_LAKE_ONLY")):
+            with self.subTest(runtime=runtime, mode=mode), self.assertRaisesRegex(ValueError, "Missing Actions record"):
+                guard.verify(self.data.__getitem__, 1, 2, runtime, mode, BRANCH, HEAD)
+        for bad_mode in ("DEFAULT", "CI_PART3", "PYARROW_ONLY"):
+            with self.subTest(bad_mode=bad_mode), self.assertRaisesRegex(ValueError, "Unknown Databricks test part"):
+                guard.verify(self.data.__getitem__, 1, 2, "17.3", bad_mode, BRANCH, HEAD)
+
+        # Preflight failure and unstarted cancelled sibling work for DELTA_LAKE_ONLY; missing removal is rejected.
+        self.data[self.history] = listing(job(name=delta_cell, steps=preflight_steps()))
+        self.assertEqual(guard.verify(self.data.__getitem__, 1, 2, "17.3", "DELTA_LAKE_ONLY", BRANCH, HEAD),
+                         "1:2:17.3:DELTA_LAKE_ONLY")
+        self.data[self.history] = listing(job(name=delta_cell, outcome="cancelled", steps=[step(guard.BUILD, "skipped")]))
+        self.assertEqual(guard.verify(self.data.__getitem__, 1, 2, "17.3", "DELTA_LAKE_ONLY", BRANCH, HEAD),
+                         "1:2:17.3:DELTA_LAKE_ONLY")
+        self.data[self.history] = listing(job(name=delta_cell, steps=[step(guard.BUILD, "failure")]))
+        with self.assertRaisesRegex(ValueError, "no new cluster"):
+            guard.verify(self.data.__getitem__, 1, 2, "17.3", "DELTA_LAKE_ONLY", BRANCH, HEAD)
+
+        # CLI accepts DELTA_LAKE_ONLY and exports DB_RETRY_SLOT, rejecting unknown modes.
+        delta_183 = "Databricks 18.3 / DELTA_LAKE_ONLY / Cell"
+        self.data[self.history] = listing(job(name=delta_183, steps=self.steps))
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "env"
+            env = dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="2", GITHUB_ENV=str(output), GITHUB_REPOSITORY=guard.REPO,
+                       GITHUB_EVENT_NAME="push", GITHUB_REF=f"refs/heads/{BRANCH}", GITHUB_REF_PROTECTED="true",
+                       GITHUB_SHA=HEAD, GITHUB_ACTOR="copy-pr-bot[bot]",
+                       GITHUB_WORKFLOW_REF=f"{guard.REPO}/{guard.NATIVE_WORKFLOW}@refs/heads/{BRANCH}")
+            def api(cmd, **kwargs):
+                return json.dumps(self.data[cmd[4].removeprefix(f"repos/{guard.REPO}/")])
+            with (patch.dict(os.environ, env, clear=True), patch.object(guard.subprocess, "check_output", api),
+                  patch.object(sys, "argv", ["prior-cleanup.py", "--runtime", "18.3", "--mode", "DELTA_LAKE_ONLY"])):
+                guard.main()
+                self.assertEqual(output.read_text(), "DB_RETRY_SLOT=1:2:18.3:DELTA_LAKE_ONLY\n")
+            with (patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()),
+                  patch.object(sys, "argv", ["prior-cleanup.py", "--runtime", "18.3", "--mode", "DEFAULT"]),
+                  self.assertRaises(SystemExit) as exited):
+                guard.main()
+            self.assertEqual(exited.exception.code, 2)
+
+    def test_targeted_and_build_only_job_names_and_retry_tickets(self):
+        for mode in ("TARGETED", "BUILD_ONLY"):
+            cell = f"Databricks 17.3 / {mode} / Cell"
+            other_mode = "BUILD_ONLY" if mode == "TARGETED" else "TARGETED"
+            with self.subTest(mode=mode):
+                self.assertIsNone(guard.verify(lambda _: self.fail("unexpected GET"), 1, 1, "17.3", mode, BRANCH, HEAD))
+                self.data[self.history] = listing(job(name=cell, steps=self.steps))
+                self.assertEqual(guard.verify(self.data.__getitem__, 1, 2, "17.3", mode, BRANCH, HEAD),
+                                 f"1:2:17.3:{mode}")
+                for runtime, wrong_mode in (("17.3", other_mode), ("17.3", "CI_PART1"), ("18.3", mode)):
+                    with self.assertRaisesRegex(ValueError, "Missing Actions record"):
+                        guard.verify(self.data.__getitem__, 1, 2, runtime, wrong_mode, BRANCH, HEAD)
+                self.data[self.history] = listing(job(name=cell, steps=preflight_steps()))
+                self.assertEqual(guard.verify(self.data.__getitem__, 1, 2, "17.3", mode, BRANCH, HEAD),
+                                 f"1:2:17.3:{mode}")
+                self.data[self.history] = listing(job(name=cell, steps=[step(guard.BUILD, "failure")]))
+                with self.assertRaisesRegex(ValueError, "no new cluster"):
+                    guard.verify(self.data.__getitem__, 1, 2, "17.3", mode, BRANCH, HEAD)
+                self.data[self.history] = listing(job(name=cell, steps=self.steps))
+                with TemporaryDirectory() as directory:
+                    output = Path(directory) / "env"
+                    env = dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="2", GITHUB_ENV=str(output),
+                               GITHUB_REPOSITORY=guard.REPO, GITHUB_EVENT_NAME="push",
+                               GITHUB_REF=f"refs/heads/{BRANCH}", GITHUB_REF_PROTECTED="true",
+                               GITHUB_SHA=HEAD, GITHUB_ACTOR="copy-pr-bot[bot]",
+                               GITHUB_WORKFLOW_REF=f"{guard.REPO}/{guard.NATIVE_WORKFLOW}@refs/heads/{BRANCH}")
+                    def api(cmd, **kwargs):
+                        return json.dumps(self.data[cmd[4].removeprefix(f"repos/{guard.REPO}/")])
+                    with (patch.dict(os.environ, env, clear=True), patch.object(guard.subprocess, "check_output", api),
+                          patch.object(sys, "argv", ["prior-cleanup.py", "--runtime", "17.3", "--mode", mode])):
+                        guard.main()
+                        self.assertEqual(output.read_text(), f"DB_RETRY_SLOT=1:2:17.3:{mode}\n")

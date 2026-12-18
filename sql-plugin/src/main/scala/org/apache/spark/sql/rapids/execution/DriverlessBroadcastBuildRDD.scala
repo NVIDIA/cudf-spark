@@ -22,6 +22,7 @@ import org.apache.spark.{Partition, ShuffleDependency, TaskContext}
 import org.apache.spark.rapids.shims.ShuffledBatchRDDUtil
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuShuffleEnv, ShuffleReadSnapshotProvider}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -33,11 +34,12 @@ private[execution] class DriverlessBroadcastBuildRDD(
     schema: StructType,
     output: Seq[Attribute],
     joinMetrics: Map[String, GpuMetric],
-    conf: RapidsConf) extends ShuffledBatchRDD(buildDependency, exchangeMetrics) {
+    conf: SQLConf) extends ShuffledBatchRDD(buildDependency, exchangeMetrics) {
 
-  private val maxExecutors = conf.driverlessBroadcastMaxExecutors
+  private val maxExecutors: Int = RapidsConf.DRIVERLESS_BROADCAST_MAX_EXECUTORS.get(conf)
   private val codecConfigs = TableCompressionCodec.makeCodecConfig(conf)
-  private val maxDecompressBatchMemory = conf.shuffleCompressionMaxBatchMemory
+  private val maxDecompressBatchMemory =
+    RapidsConf.SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY.get(conf)
   private val shuffleId = buildDependency.shuffleId
 
   // Consumers build executor-local replicas, so the shuffle producer must not attract

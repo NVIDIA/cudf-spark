@@ -318,8 +318,10 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       copy
     }
     limiter.signalFailure(new IOException("Shuffle write aborted"))
-    // Wait for any in-flight BatchMerger step to finish before map output writers are aborted.
-    batchesToCancel.foreach(_.cancelMerger())
+    // Signal cancellation to all active mergers before draining so later batches do not
+    // continue writing or complete while waiting for an earlier batch's in-flight write.
+    batchesToCancel.foreach(_.requestCancelMerger())
+    batchesToCancel.foreach(_.drainCancelledMerger())
   }
 
   // Case class for tracking partial sorted files in multi-batch scenario
@@ -387,12 +389,20 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       }
     }
 
-    def cancel(): Unit = {
+    def requestCancel(): Unit = {
       completionFuture.cancel(true)
       Option(stepFuture.get()).foreach(_.cancel(true))
+    }
+
+    def drainCancel(): Unit = {
       synchronized {
         closeOutputStreamQuietly()
       }
+    }
+
+    def cancel(): Unit = {
+      requestCancel()
+      drainCancel()
     }
 
     private def runStep(): Unit = synchronized {
@@ -568,6 +578,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     merger: BatchMerger) {
     def mergerFuture: Future[_] = merger.completionFuture
     def scheduleMerger(): Unit = merger.schedule()
+    def requestCancelMerger(): Unit = merger.requestCancel()
+    def drainCancelledMerger(): Unit = merger.drainCancel()
     def cancelMerger(): Unit = merger.cancel()
   }
 
@@ -1183,8 +1195,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       case rapidsWriter: RapidsLocalDiskShuffleMapOutputWriter =>
         // finishWritePhase() will enable spill
         rapidsWriter.finishWritePhase()
-        val handle = rapidsWriter.getPartialFileHandle().getOrElse {
-          throw new IllegalStateException("RAPIDS writer should have a handle")
+        val handle = rapidsWriter.getPartialFileHandle() match {
+          case Some(h) => h
+          case None if aborted =>
+            throw new IOException("Shuffle write aborted")
+          case None =>
+            throw new IllegalStateException("RAPIDS writer should have a handle")
         }
         val lengths = rapidsWriter.getPartitionLengths()
         (handle, lengths)

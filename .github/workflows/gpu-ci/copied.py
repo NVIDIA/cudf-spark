@@ -14,7 +14,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "databricks-ci"))
 from job_receipts import require_jobs
 from profiles import secret_names
-from source import RELEASE_VERSION, api, check, db_rows, eligible_branch, eligible_target, standalone_rows, title_policy
+from source import (MODE_SLUGS, RELEASE_VERSION, api, check, db_rows,
+                    eligible_target, standalone_rows, title_policy, validate_targets)
 from standalone import active_copy
 
 
@@ -32,10 +33,10 @@ def revision(selected=None):
     pr, rev = active_copy(ref[1], os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"],
                           os.environ["GITHUB_RUN_ATTEMPT"], selected=selected)
     branch = pr["base"]["ref"]
-    checkout = eligible_branch(branch, rev["policy"])
-    if rev["policy"][0] == "0" and re.fullmatch(rf"release/{RELEASE_VERSION}", branch):
-        # The copy's proposed floor cannot decide whether we inspect the target's policy.
-        checkout = True
+    # Pre-checkout and final gate only check branch shape and skip policy; merge catalog floor is verified after checkout.
+    checkout = rev["policy"][0] == "0" and (
+        branch == "main" or bool(re.fullmatch(rf"release/{RELEASE_VERSION}", branch))
+    )
     context = dict(**rev, number=ref[1], branch=branch, checkout=str(checkout).lower())
     if selected is None:
         # JSON keeps the verified title on one output line. Only policy flags bind the final result.
@@ -44,7 +45,7 @@ def revision(selected=None):
 
 
 def databricks_rows(candidate, rev):
-    """Use the approved copy's selection rules and the tested merge's runtime data."""
+    """Select Databricks cells using the verified merge's selection rules and runtime data."""
     title = json.loads(rev["title_json"])
     check(title_policy(title) == rev["policy"], "Databricks title policy does not match selection")
     return db_rows(candidate, rev, title)
@@ -55,7 +56,9 @@ def select():
     rev = json.loads(os.environ["REVISION"])
     rows, db = [], []
     candidate = Path("candidate").resolve()
-    if rev["checkout"] == "true" and eligible_target(candidate, rev["base"], rev["branch"], rev["policy"]):
+    if rev["checkout"] == "true" and eligible_target(
+        candidate, rev["merge"], rev["branch"], rev["policy"], base=rev["base"]
+    ):
         rows = standalone_rows(candidate, rev)
         db = databricks_rows(candidate, rev)
     output(matrix=json.dumps({"include": rows}, separators=(",", ":")),
@@ -79,9 +82,11 @@ def result():
           "Selected standalone GPU lanes did not all pass")
     steps = {}
     for row in db:
+        slug = MODE_SLUGS.get(row.get("mode"))
         check(row["kind"] == "databricks" and re.fullmatch(r"[0-9]+\.[0-9]+", row["runtime"])
-              and row["mode"] in ("CI_PART1", "CI_PART2")
-              and row["group"] == f"db-{row['runtime']}-part{row['mode'][-1]}", "Invalid Databricks group")
+              and slug is not None and row["group"] == f"db-{row['runtime']}-{slug}",
+              "Invalid Databricks group")
+        validate_targets(row.get("targets"), row["mode"])
         steps[f"Databricks {row['runtime']} / {row['mode']} / Cell"] = (
             "Verify the selected revision", "Build and test on Databricks")
     for row in rows:
