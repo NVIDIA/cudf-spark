@@ -19,14 +19,10 @@ package com.nvidia.spark.rapids
 import ai.rapids.cudf.ast
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
-import com.nvidia.spark.rapids.shims.ShimUnaryExpression
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, TaggingExpression}
+import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.types.ArrayType
 import org.apache.spark.sql.vectorized.ColumnarBatch
-
-
-trait ShimTaggingExpression extends TaggingExpression with ShimUnaryExpression
 
 /**
  * This is a TaggingExpression in spark, which gets matched in NormalizeFloatingNumbers (which is

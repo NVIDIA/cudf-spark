@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021, NVIDIA CORPORATION.
+ * Copyright (c) 2021-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -39,14 +39,13 @@ case class LogicalPlanRules() extends Rule[LogicalPlan] with Logging {
   }
 
   def attemptToReplaceExpression(plan: LogicalPlan, exp: Expression): Expression = {
-    val conf = new RapidsConf(plan.conf)
     // iterating over NamedExpression
     exp match {
       // Check if this UDF implements RapidsUDF interface. If so, the UDF has already provided a
       // columnar execution that could run on GPU, then no need to translate it to Catalyst
       // expressions. If not, compile it.
       case f: ScalaUDF if getRapidsUDFInstance(f.function).isEmpty =>
-        GpuScalaUDFLogical(f).compile(conf.isTestEnabled)
+        GpuScalaUDFLogical(f).compile(RapidsConf.TEST_CONF.get(plan.conf))
       case _ =>
         if (exp == null) {
           exp
@@ -73,8 +72,7 @@ case class LogicalPlanRules() extends Rule[LogicalPlan] with Logging {
   }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    val conf = new RapidsConf(plan.conf)
-    if (conf.isUdfCompilerEnabled) {
+    if (RapidsConf.UDF_COMPILER_ENABLED.get(plan.conf)) {
       plan match {
         case project: Project =>
           Project(project.projectList.map(e => attemptToReplaceExpression(plan, e))

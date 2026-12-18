@@ -39,6 +39,7 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{DriverlessBroadcastPlanInfoTestSupport, InputAdapter, LeafExecNode, RangeExec, SparkPlan, UnionExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ReusedExchangeExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelationBroadcastMode}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.types.LongType
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -290,6 +291,49 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
           .isInstanceOf[GpuDriverlessBroadcastHashJoinExec])
       }
       assert(GpuDriverlessBroadcastHashJoinExec.rewrite(standard, conf) eq standard)
+    }
+  }
+
+  test("driverless eligibility SQLConf overload respects hash-table reuse and GPU shuffle") {
+    session.withActive {
+      val key = AttributeReference("key", LongType)()
+      val probe = GpuRangeExec(0, 4, 1, 1, Seq(key), 1024)
+      val child = GpuRangeExec(0, 2, 1, 1, Seq(key.newInstance()), 1024)
+      val cpu = BroadcastExchangeExec(IdentityBroadcastMode, child)
+      val gpu = DriverlessBroadcastTestShim.join(probe,
+        GpuBroadcastExchangeExec(IdentityBroadcastMode, child)(cpu))
+
+      def makeSqlConf(shuffleEnabled: Boolean, hashTableReuse: Boolean): SQLConf = {
+        val sqlConf = new SQLConf()
+        sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_ENABLED.key, shuffleEnabled.toString)
+        sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_MODE.key, "UCX")
+        sqlConf.setConfString(RapidsConf.HASH_TABLE_REUSE.key, hashTableReuse.toString)
+        sqlConf
+      }
+
+      val eligibleConf = makeSqlConf(shuffleEnabled = true, hashTableReuse = false)
+      assert(GpuShuffleEnv.useGPUShuffle(eligibleConf))
+      val eligibleAnalysis = DriverlessBroadcastEligibility.analyze(gpu, eligibleConf)
+      assert(eligibleAnalysis.reasons ===
+        DriverlessBroadcastEligibility.analyze(gpu, new RapidsConf(eligibleConf)).reasons)
+      if (isDatabricks) {
+        assert(eligibleAnalysis.reasons.exists(_.contains("Databricks")))
+      } else {
+        assert(eligibleAnalysis.reasons.isEmpty)
+      }
+
+      val reuseConf = makeSqlConf(shuffleEnabled = true, hashTableReuse = true)
+      val reuseAnalysis = DriverlessBroadcastEligibility.analyze(gpu, reuseConf)
+      assert(reuseAnalysis.reasons.contains("hash-table reuse is enabled"))
+      assert(reuseAnalysis.reasons ===
+        DriverlessBroadcastEligibility.analyze(gpu, new RapidsConf(reuseConf)).reasons)
+
+      val disabledConf = makeSqlConf(shuffleEnabled = false, hashTableReuse = false)
+      assert(!GpuShuffleEnv.useGPUShuffle(disabledConf))
+      val disabledAnalysis = DriverlessBroadcastEligibility.analyze(gpu, disabledConf)
+      assert(disabledAnalysis.reasons.contains("GPU shuffle is unavailable"))
+      assert(disabledAnalysis.reasons ===
+        DriverlessBroadcastEligibility.analyze(gpu, new RapidsConf(disabledConf)).reasons)
     }
   }
 
