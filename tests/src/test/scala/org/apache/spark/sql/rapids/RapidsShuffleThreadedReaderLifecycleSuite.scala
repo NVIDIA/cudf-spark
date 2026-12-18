@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["330","350"],"carryForward":"all"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids
 
 import java.io.{ByteArrayInputStream, InputStream}
@@ -56,6 +53,8 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       extraReportedResults: Int = 0,
       batchSize: Long = 1L,
       batchesPerBlock: Int = 1,
+      firstBlockBatches: Option[Int] = None,
+      reportedResultLimit: Int = Int.MaxValue,
       budget: Long = 1024L,
       retryPreparation: Boolean = false,
       failFetchAt: Int = -1,
@@ -75,13 +74,20 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       }
     }
     private var prepareInput: Option[InputStream => InputStream] = None
-    private val opened = new AtomicInteger
+    val opened = new AtomicInteger
+    private var deserializedBlocks = 0
     private val serializer = mock(classOf[GpuColumnarBatchSerializer])
     private val instance = mock(classOf[SerializerInstance])
     when(serializer.newInstance()).thenReturn(instance)
     when(instance.deserializeStream(any(classOf[InputStream]))).thenAnswer { _ =>
+      val batchCount = if (deserializedBlocks == 0) {
+        firstBlockBatches.getOrElse(batchesPerBlock)
+      } else {
+        batchesPerBlock
+      }
+      deserializedBlocks += 1
       val batches = new BaseSerializedTableIterator {
-        private var remaining = batchesPerBlock
+        private var remaining = batchCount
         override def hasNext: Boolean = remaining > 0
         override def peekNextBatchSize(): Option[Long] = {
           if (remaining > 0) Some(batchSize) else None
@@ -122,7 +128,9 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       if (!available) onExhausted()
       available
     }
-    when(fetcher.resultCount).thenAnswer(_ => blocks - opened.get + extraReportedResults)
+    when(fetcher.resultCount).thenAnswer { _ =>
+      Math.min(reportedResultLimit, blocks - opened.get + extraReportedResults)
+    }
     when(fetcher.next()).thenAnswer { _ =>
       val id = opened.getAndIncrement()
       val stream = new ByteArrayInputStream(Array.emptyByteArray) {
@@ -235,6 +243,32 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
         intercept[NoSuchElementException](f.iterator.next())
       } finally f.complete()
       f.assertReleased(2)
+    }
+  }
+
+  test("finished paused workers resume before a slow consumer opens more streams") {
+    withReaderPool {
+      // The first block completes, while the second fills the decode budget and pauses.
+      // Keep its output queued to model a consumer slower than the decoder.
+      val f = new Fixture(blocks = 16, batchSize = 10L, batchesPerBlock = 40,
+        firstBlockBatches = Some(1), reportedResultLimit = 2, budget = 250L)
+      try {
+        assert(f.iterator.hasNext)
+        joinWorkers()
+        assert(f.opened.get == 2)
+        assert(f.decoded.get > 1 && f.decoded.get < 41)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        assert(f.opened.get == 2, "opened a fresh stream instead of resuming a paused worker")
+        var count = 1
+        while (f.iterator.hasNext) {
+          withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => count += 1 }
+        }
+        assert(count == 1 + 15 * 40)
+      } finally {
+        f.complete()
+        joinWorkers()
+      }
+      f.assertReleased(1 + 15 * 40)
     }
   }
 

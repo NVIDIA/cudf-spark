@@ -653,26 +653,29 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
   private def concatenateTablesInHost(): CoalescedHostResult = {
     val input = extractAndUpdateBatch()
 
-    if (useAsync && iter.hasNext) {
-      if (executor.isEmpty) {
-        executor =
-          Some(new ThrottlingExecutor(
-            TrampolineUtil.newDaemonCachedThreadPool(
-              "async buffer thread for " + Thread.currentThread().getName, 1, 1),
-            TrafficController.getReadInstance,
-            stat => {
-              readThrottlingMetric.add(stat.accumulatedThrottleTimeNs)
+    // Lookahead can surface a shuffle worker failure before concatenation owns the tables.
+    closeOnExcept(input) { _ =>
+      if (useAsync && iter.hasNext) {
+        if (executor.isEmpty) {
+          executor =
+            Some(new ThrottlingExecutor(
+              TrampolineUtil.newDaemonCachedThreadPool(
+                "async buffer thread for " + Thread.currentThread().getName, 1, 1),
+              TrafficController.getReadInstance,
+              stat => {
+                readThrottlingMetric.add(stat.accumulatedThrottleTimeNs)
+              }
+            ))
+        }
+        bufferingFuture = Option(executor.get.submit(
+          () => {
+            NvtxRegistry.ASYNC_SHUFFLE_BUFFER {
+              bufferNextBatch()
             }
-          ))
+          },
+          targetBatchByteSize // This is just a estimation, may overestimate.
+        ))
       }
-      bufferingFuture = Option(executor.get.submit(
-        () => {
-          NvtxRegistry.ASYNC_SHUFFLE_BUFFER {
-            bufferNextBatch()
-          }
-        },
-        targetBatchByteSize // This is just a estimation, may overestimate.
-      ))
     }
 
     concatenateTables(input)
