@@ -603,11 +603,6 @@ case class GpuMicrosToTimestamp(child: Expression) extends GpuNumberToTimestampU
   }
 }
 
-sealed trait TimeParserPolicy extends Serializable
-object LegacyTimeParserPolicy extends TimeParserPolicy
-object ExceptionTimeParserPolicy extends TimeParserPolicy
-object CorrectedTimeParserPolicy extends TimeParserPolicy
-
 object GpuToTimestamp {
   private[rapids] final val ISO_DATE_FORMAT = "yyyy-MM-dd"
 

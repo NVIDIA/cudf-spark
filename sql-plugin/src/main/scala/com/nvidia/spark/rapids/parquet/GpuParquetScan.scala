@@ -28,8 +28,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 import scala.language.implicitConversions
 
-import ai.rapids.cudf._
-import ai.rapids.cudf.{ParquetChunkedReader => JniParquetChunkedReader}
+import ai.rapids.cudf.{ParquetChunkedReader => JniParquetChunkedReader, _}
 import com.github.luben.zstd.ZstdDecompressCtx
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -1794,7 +1793,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       nextFilePath: String): Boolean = {
     // We need to ensure all files we are going to combine have the same datetime
     // rebase mode.
-    if (currentDateRebaseMode != nextDateRebaseMode &&
+    if (currentDateRebaseMode != nextDateRebaseMode ||
       currentTimestampRebaseMode != nextTimestampRebaseMode) {
       logInfo(s"datetime rebase mode for the next file ${nextFilePath} is different " +
         s"then current file ${currentFilePath}, splitting into another batch.")
@@ -2729,10 +2728,19 @@ abstract class MultiFileCoalescingParquetPartitionReaderBase(
     augmentChunkMeta(meta)
   }
 
+  override protected def onChunkFilesUpdated(meta: CurrentChunkMeta): CurrentChunkMeta = {
+    augmentChunkMeta(meta)
+  }
+
   /**
-   * Extension point called after each batch is assembled by [[populateCurrentBlockChunk():*]].
-   * Subclasses override this to inject additional per-batch metadata (e.g. DV entries) into
-   * the returned [[CurrentChunkMeta]] without touching the assembly loop.
+   * Extension point called after each batch is assembled by [[populateCurrentBlockChunk():*]],
+   * and re-invoked via [[onChunkFilesUpdated]] if one or more files in the chunk are skipped
+   * during `readPartFiles` (with `meta.currentChunk` filtered to the surviving files and
+   * `meta.extraInfo` refreshed from the first surviving block after closing any replaced
+   * `extraInfo`). Subclasses override this to inject additional per-batch metadata (e.g. DV
+   * entries) into the returned [[CurrentChunkMeta]] without touching the assembly loop.
+   * Overrides must remain idempotent and must not leak resources if the initial `extraInfo`
+   * is replaced before [[prepareForDecode]].
    * Default implementation returns the meta unchanged.
    */
   protected def augmentChunkMeta(meta: CurrentChunkMeta): CurrentChunkMeta = meta
@@ -3698,23 +3706,6 @@ object MakeParquetTableProducer extends Logging {
       new SingleGpuDataProducer(outputTable)
     }
   }
-}
-
-/**
- * An interator that reads Parquet files in chunks and produce a `Table` for each chunk.
- */
-trait ChunkedReader extends AutoCloseable {
-  def hasNext: Boolean
-  def next: Table
-}
-
-/**
- * A simple wrapper to adapt the JniParquetChunkedReader to the ChunkedReader interface.
- */
-case class ParquetChunkedReader(delegate: JniParquetChunkedReader) extends ChunkedReader {
-  override def hasNext: Boolean = delegate.hasNext
-  override def next: Table = delegate.readChunk()
-  override def close(): Unit = delegate.close()
 }
 
 abstract class AbstractParquetTableReader(

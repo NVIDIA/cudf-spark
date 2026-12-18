@@ -24,6 +24,7 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.format.{BufferMeta, CodecType, TableMeta}
 
 import org.apache.spark.internal.Logging
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Compressed table descriptor
@@ -82,6 +83,12 @@ object TableCompressionCodec extends Logging {
     TableCompressionCodecConfig(
       rapidsConf.shuffleCompressionLz4ChunkSize,
       rapidsConf.shuffleCompressionZstdChunkSize)
+
+  /** Make a codec configuration object directly from SQLConf without constructing RapidsConf */
+  def makeCodecConfig(sqlConf: SQLConf): TableCompressionCodecConfig =
+    TableCompressionCodecConfig(
+      RapidsConf.SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE.get(sqlConf),
+      RapidsConf.SHUFFLE_COMPRESSION_ZSTD_CHUNK_SIZE.get(sqlConf))
 
   /** Get a compression codec by short name or fully qualified class name */
   def getCodec(name: String, codecConfigs: TableCompressionCodecConfig): TableCompressionCodec = {
