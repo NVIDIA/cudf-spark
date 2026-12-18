@@ -377,9 +377,9 @@ def test_reading_file_written_with_fastparquet(column_gen, spark_tmp_path):
     def write_with_fastparquet(spark, data_gen):
         import fastparquet
         #  TODO: (future) Compression settings?
-        # fastparquet 2024.5.0 emits an extra definition-level group when a nullable
-        # row count is divisible by eight. Keep legacy-writer compatibility coverage
-        # on a valid page; the malformed 2,048-row page is covered separately below.
+        # Fastparquet releases before 2026.9.0 can emit an extra definition-level
+        # group when a nullable page's value count is divisible by eight. Keep this
+        # legacy-writer coverage on a valid page; the malformed page is tested below.
         dataframe = gen_df(spark, data_gen, legacy_fastparquet_valid_row_count)
         os.makedirs(name=local_base_path, exist_ok=True)
         pandas_df = dataframe.toPandas()
@@ -414,6 +414,8 @@ def test_reading_file_written_with_fastparquet(column_gen, spark_tmp_path):
 
 
 def malformed_legacy_fastparquet_read(std_input_path, ignore_corrupt_files):
+    # The fixture was written with fastparquet 2024.5.0's default fastparquet.write:
+    # a[i] = float(i) for 2,048 rows, with a[i] = NaN when i % 10 == 0.
     data_path = (
         std_input_path +
         "/fastparquet-2024.5.0-nullable-double-2048.parquet"
