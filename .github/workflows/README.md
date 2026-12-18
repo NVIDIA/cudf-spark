@@ -10,6 +10,8 @@ revision. Scheduled and post-merge jobs keep their own triggers.
 and CI helper checks on PRs to `main` or `release/YY.MM`.
 [Maven Verify](mvn-verify-check.yml) runs independently when a PR opens,
 is updated, or reopens. It does not wait for `/ok to test` or report through the CPU CI gate.
+Its `multi-shim-dist` jobs package the shim jobs' modules into one dist jar per Scala version,
+as the nightly build does, so classes at the jar root are checked to be identical across shims.
 
 ## GPU CI
 
