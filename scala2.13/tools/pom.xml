@@ -98,18 +98,18 @@
                                     </not>
                                     <then>
                                     <mkdir dir="${tools.datagen.dir}"/>
-                                    <java classname="com.nvidia.spark.rapids.SupportedOpsForTools" failonerror="true">
+                                    <java classname="com.nvidia.spark.rapids.SupportedOpsForTools" fork="true" classpathref="maven.plugin.classpath" failonerror="true">
                                         <arg value="${tools.datagen.dir}/supportedDataSource.csv"/>
                                     </java>
-                                    <java classname="com.nvidia.spark.rapids.SupportedOpsForTools" failonerror="true">
+                                    <java classname="com.nvidia.spark.rapids.SupportedOpsForTools" fork="true" classpathref="maven.plugin.classpath" failonerror="true">
                                         <arg value="${tools.datagen.dir}/operatorsScore.csv"/>
                                         <arg value="operatorScore"/>
                                     </java>
-                                    <java classname="com.nvidia.spark.rapids.SupportedOpsForTools" failonerror="true">
+                                    <java classname="com.nvidia.spark.rapids.SupportedOpsForTools" fork="true" classpathref="maven.plugin.classpath" failonerror="true">
                                         <arg value="${tools.datagen.dir}/supportedExecs.csv"/>
                                         <arg value="execs"/>
                                     </java>
-                                    <java classname="com.nvidia.spark.rapids.SupportedOpsForTools" failonerror="true">
+                                    <java classname="com.nvidia.spark.rapids.SupportedOpsForTools" fork="true" classpathref="maven.plugin.classpath" failonerror="true">
                                         <arg value="${tools.datagen.dir}/supportedExprs.csv"/>
                                         <arg value="exprs"/>
                                     </java>

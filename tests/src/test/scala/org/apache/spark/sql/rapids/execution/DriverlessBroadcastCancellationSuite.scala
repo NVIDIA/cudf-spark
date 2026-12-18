@@ -18,7 +18,7 @@ package org.apache.spark.sql.rapids.execution
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
-import com.nvidia.spark.rapids.{DatabricksShimVersion, GpuCoalesceBatches, GpuMetric, GpuRangeExec, GpuSinglePartitioning, GpuTransitionOverrides, JustRowsColumnarBatch, RapidsConf, RowBasedShuffleChecksumConf, ShimLoader, ShuffleBufferCatalog, SpillableColumnarBatch, TargetSize}
+import com.nvidia.spark.rapids.{DatabricksShimVersion, GpuCoalesceBatches, GpuMetric, GpuOverrides, GpuOverridesListener, GpuQueryStagePrepOverrides, GpuRangeExec, GpuSinglePartitioning, GpuTransitionOverrides, JustRowsColumnarBatch, RapidsConf, RowBasedShuffleChecksumConf, ShimLoader, ShuffleBufferCatalog, SpillableColumnarBatch, TargetSize}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.shims.BroadcastExchangeShims
 import org.scalatest.BeforeAndAfterAll
@@ -33,10 +33,13 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.logical.Range
 import org.apache.spark.sql.catalyst.plans.physical.IdentityBroadcastMode
-import org.apache.spark.sql.execution.{DriverlessBroadcastPlanInfoTestSupport, InputAdapter, LeafExecNode, SparkPlan, UnionExec, WholeStageCodegenExec}
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.execution.{DriverlessBroadcastPlanInfoTestSupport, InputAdapter, LeafExecNode, RangeExec, SparkPlan, UnionExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ReusedExchangeExec}
-import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelationBroadcastMode}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.types.LongType
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -167,7 +170,7 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
           }
         }
         catalog.registerShuffle(91)
-        val conf = new RapidsConf(Map("spark.rapids.shuffle.mode" -> "CACHE_ONLY"))
+        val conf = new RapidsConf(Map("spark.rapids.shuffle.mode" -> "UCX"))
         val testEnv = new GpuShuffleEnv(conf) {
           override protected def createBroadcastCache():
               ExecutorBroadcastCache[SpillableColumnarBatch] = cache
@@ -291,6 +294,49 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
     }
   }
 
+  test("driverless eligibility SQLConf overload respects hash-table reuse and GPU shuffle") {
+    session.withActive {
+      val key = AttributeReference("key", LongType)()
+      val probe = GpuRangeExec(0, 4, 1, 1, Seq(key), 1024)
+      val child = GpuRangeExec(0, 2, 1, 1, Seq(key.newInstance()), 1024)
+      val cpu = BroadcastExchangeExec(IdentityBroadcastMode, child)
+      val gpu = DriverlessBroadcastTestShim.join(probe,
+        GpuBroadcastExchangeExec(IdentityBroadcastMode, child)(cpu))
+
+      def makeSqlConf(shuffleEnabled: Boolean, hashTableReuse: Boolean): SQLConf = {
+        val sqlConf = new SQLConf()
+        sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_ENABLED.key, shuffleEnabled.toString)
+        sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_MODE.key, "UCX")
+        sqlConf.setConfString(RapidsConf.HASH_TABLE_REUSE.key, hashTableReuse.toString)
+        sqlConf
+      }
+
+      val eligibleConf = makeSqlConf(shuffleEnabled = true, hashTableReuse = false)
+      assert(GpuShuffleEnv.useGPUShuffle(eligibleConf))
+      val eligibleAnalysis = DriverlessBroadcastEligibility.analyze(gpu, eligibleConf)
+      assert(eligibleAnalysis.reasons ===
+        DriverlessBroadcastEligibility.analyze(gpu, new RapidsConf(eligibleConf)).reasons)
+      if (isDatabricks) {
+        assert(eligibleAnalysis.reasons.exists(_.contains("Databricks")))
+      } else {
+        assert(eligibleAnalysis.reasons.isEmpty)
+      }
+
+      val reuseConf = makeSqlConf(shuffleEnabled = true, hashTableReuse = true)
+      val reuseAnalysis = DriverlessBroadcastEligibility.analyze(gpu, reuseConf)
+      assert(reuseAnalysis.reasons.contains("hash-table reuse is enabled"))
+      assert(reuseAnalysis.reasons ===
+        DriverlessBroadcastEligibility.analyze(gpu, new RapidsConf(reuseConf)).reasons)
+
+      val disabledConf = makeSqlConf(shuffleEnabled = false, hashTableReuse = false)
+      assert(!GpuShuffleEnv.useGPUShuffle(disabledConf))
+      val disabledAnalysis = DriverlessBroadcastEligibility.analyze(gpu, disabledConf)
+      assert(disabledAnalysis.reasons.contains("GPU shuffle is unavailable"))
+      assert(disabledAnalysis.reasons ===
+        DriverlessBroadcastEligibility.analyze(gpu, new RapidsConf(disabledConf)).reasons)
+    }
+  }
+
   test("driverless policy follows each row-based checksum flag and its reset") {
     session.withActive {
       val conf = new RapidsConf(Map("spark.rapids.shuffle.mode" -> "UCX"))
@@ -312,6 +358,32 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
     }
   }
 
+  test("broadcast conversion preserves CPU tags before adding driverless tags") {
+    session.withActive {
+      Seq(false, true).foreach { enabled =>
+        val logical = Range(0L, 10L, 1L, Some(1))
+        val child = RangeExec(logical)
+        child.setLogicalLink(logical)
+        val cpu = BroadcastExchangeExec(IdentityBroadcastMode, child)
+        val opaqueTag = TreeNodeTag[String]("test.driverless.cpu.tag")
+        cpu.setTagValue(opaqueTag, "carried-value")
+        cpu.setTagValue(DriverlessBroadcastStage.eligible, true)
+        cpu.setTagValue(GpuTransitionOverrides.aqeQueryStageExchange, true)
+        cpu.setLogicalLink(logical)
+        val conf = new RapidsConf(Map(
+          "spark.rapids.sql.driverlessBroadcast.enabled" -> enabled.toString))
+        val meta = GpuOverrides.wrapPlan(cpu, conf, None)
+        meta.tagForGpu()
+        assert(meta.canThisBeReplaced)
+        val converted = meta.convertIfNeeded().asInstanceOf[GpuBroadcastExchangeExec]
+        assert(converted.getTagValue(opaqueTag).contains("carried-value"))
+        assert(converted.getTagValue(DriverlessBroadcastStage.eligible).contains(true))
+        assert(converted.getTagValue(GpuTransitionOverrides.aqeQueryStageExchange).contains(true))
+        assert(converted.getTagValue(SparkPlan.LOGICAL_PLAN_TAG).exists(_ eq logical))
+      }
+    }
+  }
+
   test("AQE build tagging respects platform admission before materialization") {
     val enabledSession = session.newSession()
     enabledSession.conf.set("spark.rapids.sql.driverlessBroadcast.enabled", "true")
@@ -329,6 +401,43 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
       DriverlessBroadcastStage.tagEligibleBuilds(original, converted)
       assert(cpu.getTagValue(DriverlessBroadcastStage.eligible).contains(true) == !isDatabricks)
       assert(exchange.admittedDriverlessShuffle.isEmpty)
+    }
+  }
+
+  test("GpuQueryStagePrepOverrides converts and tags builds only when AQE and driverless are on") {
+    val conversions = new AtomicInteger(0)
+    val listener: GpuOverridesListener = (_, _, _) => conversions.incrementAndGet()
+    GpuOverrides.addListener(listener)
+    try {
+      Seq((true, false), (false, true), (true, true)).foreach { case (aqe, driverless) =>
+        val testSession = session.newSession()
+        testSession.conf.set(RapidsConf.SQL_ENABLED.key, "true")
+        testSession.conf.set(RapidsConf.EXPLAIN.key, "NONE")
+        testSession.conf.set("spark.sql.adaptive.enabled", aqe.toString)
+        testSession.conf.set(RapidsConf.DRIVERLESS_BROADCAST_ENABLED.key, driverless.toString)
+        testSession.withActive {
+          val probe = RangeExec(Range(0L, 4L, 1L, Some(1)))
+          val buildInput = RangeExec(Range(0L, 4L, 1L, Some(1)))
+          val build = BroadcastExchangeExec(
+            HashedRelationBroadcastMode(buildInput.output), buildInput)
+          val join = BroadcastHashJoinExec(probe.output, build.output, Inner, BuildRight,
+            None, probe, build, false)
+          conversions.set(0)
+          val res = GpuQueryStagePrepOverrides(testSession).apply(join)
+          assert(res eq join)
+          assert(build.getTagValue(GpuTransitionOverrides.aqeQueryStageExchange).contains(true))
+          if (aqe && driverless) {
+            assert(conversions.get() == 1)
+            assert(build.getTagValue(DriverlessBroadcastStage.eligible).contains(true) ==
+              !isDatabricks)
+          } else {
+            assert(conversions.get() == 0)
+            assert(build.getTagValue(DriverlessBroadcastStage.eligible).isEmpty)
+          }
+        }
+      }
+    } finally {
+      GpuOverrides.removeListener(listener)
     }
   }
 

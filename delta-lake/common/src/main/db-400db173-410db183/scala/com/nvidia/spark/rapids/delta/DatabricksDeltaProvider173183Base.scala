@@ -55,6 +55,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Not
 }
 import org.apache.spark.sql.catalyst.plans.logical.TableSpec
+import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.write.V1Write
 import org.apache.spark.sql.execution.{
   ColumnarToRowExec,
@@ -75,6 +76,7 @@ import org.apache.spark.sql.execution.datasources.v2.rapids.{
   GpuAtomicDeltaWriteContext,
   GpuAtomicReplaceTableAsSelectExec
 }
+import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.rapids.{GpuAnd, GpuEqualTo, GpuFileSourceScanExec, GpuNot}
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims
 import org.apache.spark.sql.sources.InsertableRelation
@@ -168,8 +170,8 @@ abstract class DatabricksDeltaProvider173183Base extends DatabricksDeltaProvider
    * For discovery, the native reader maps configured COALESCING (including AUTO when coalescing
    * is eligible) to MULTITHREADED so it can produce file-relative row indexes. PERFILE discovery
    * uses the legacy row-index path. Rewrites follow normal reader-mode eligibility rules.
-   * The rewrite marker only enables the prerequisite check below; once native DV processing is
-   * enabled, marked rewrites and ordinary reads select the same reader.
+   * The unmodified-row rewrite marker enables the native-DV prerequisite check below; the
+   * changed-row retention marker also switches the native reader to keep-marked-rows mode.
    * TODO: Native PERFILE/COALESCING discovery row indexes: NVIDIA/cudf-spark#16323.
    */
   override def getReadFileFormat(
@@ -178,7 +180,8 @@ abstract class DatabricksDeltaProvider173183Base extends DatabricksDeltaProvider
     val isLowShuffleMergeDiscoveryScan =
       GpuDeltaParquetFileFormat.isLowShuffleMergeDiscoveryScan(relation.options)
     val isLowShuffleMergeRewriteScan =
-      GpuDeltaParquetFileFormat.isLowShuffleMergeRewriteScan(relation.options)
+      GpuDeltaParquetFileFormat.isLowShuffleMergeRewriteScan(relation.options) ||
+        GpuDeltaParquetFileFormat.isLowShuffleMergeRetentionScan(relation.options)
     val useNativeReader = if (!isLowShuffleMergeDiscoveryScan && !isLowShuffleMergeRewriteScan) {
       isPushDVPredicateDownEnabled(rapidsConf)
     } else {
@@ -292,6 +295,22 @@ abstract class DatabricksDeltaProvider173183Base extends DatabricksDeltaProvider
   override protected def toGpuWrite(
      writeConfig: DeltaWriteV1Config,
      rapidsConf: RapidsConf): V1Write = new GpuDeltaV1Write {
+    // Report the replaced DBR write's metrics so the V1 fallback exec returns the same
+    // (num_affected_rows, num_inserted_rows) row.
+    @volatile private var commitSqlMetrics: Map[String, SQLMetric] = Map.empty
+
+    override def supportedCustomMetrics(): Array[CustomMetric] =
+      writeConfig.cpuWriteMetrics.toArray
+
+    override def reportDriverMetrics(): Array[CustomTaskMetric] =
+      commitSqlMetrics.map { case (metricName, metric) =>
+        val metricValue = metric.value
+        new CustomTaskMetric {
+          override def name(): String = metricName
+          override def value(): Long = metricValue
+        }
+      }.toArray
+
     override def toInsertableRelation(): InsertableRelation = {
       new InsertableRelation {
         override def insert(data: DataFrame, overwrite: Boolean): Unit = {
@@ -308,7 +327,11 @@ abstract class DatabricksDeltaProvider173183Base extends DatabricksDeltaProvider
             DeltaLogShim.getMetadata(deltaLog).configuration,
             data)
           val gpuWrite = GpuWriteIntoDelta(new GpuDeltaLog(deltaLog, rapidsConf), cpuWrite)
-          gpuWrite.run(session)
+          try {
+            gpuWrite.run(session)
+          } finally {
+            commitSqlMetrics = gpuWrite.getCommitSqlMetrics
+          }
 
           // Match InsertInto behavior by refreshing cached plans that refer to this relation,
           // including the relation itself when it is cached.

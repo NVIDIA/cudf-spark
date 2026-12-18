@@ -37,7 +37,7 @@ object DeltaReorgTableCommandMeta {
     rule: com.nvidia.spark.rapids.DataFromReplacementRule) =
     new DeltaReorgTableCommandMeta(cmd, conf, parent, rule)
 
-  private val optimizeCommandConfKey = "spark.rapids.sql.command.OptimizeTableCommand"
+  private val optimizeCommandConfKey = "spark.cudf.sql.command.OptimizeTableCommand"
 
   def rule: RunnableCommandRule[DeltaReorgTableCommand] = {
     new RunnableCommandRule[DeltaReorgTableCommand](

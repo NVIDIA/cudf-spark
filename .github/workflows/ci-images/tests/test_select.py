@@ -182,6 +182,39 @@ class ImageSelectorTest(unittest.TestCase):
         self.assertCountEqual([c["image"] for c in jobs["validate"]],
                               ["spark-build", "shuffle-ubuntu-rdma"])
         self.assertEqual(jobs["publish"], [])
+        for target in ("main", RELEASE_BRANCH):
+            with self.subTest(target=target):
+                self.assertEqual(self.invoke("--pr-base", target, ref="pull-request/17",
+                                             base_ref="", payload={"before": "0" * 40}), jobs)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.invoke("--pr-base", NEXT_RELEASE_BRANCH, ref="pull-request/17")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.invoke("--pr-base", "main", ref="main")
+
+    def test_cpu_coordinator_runs_selector_tests_without_selecting_every_image(self):
+        for rel in (".github/workflows/cpu-ci.yml", ".github/workflows/cpu-ci.sh"):
+            with self.subTest(path=rel):
+                branch = "topic-" + Path(rel).name.replace(".", "-")
+                self.git("switch", "-qc", branch, "main")
+                self.write(rel, "# change a sibling CPU check\n")
+                self.commit(f"Change {rel}")
+                self.git("switch", "-q", "main")
+                self.git("merge", "--no-ff", "-qm", f"Synthetic PR merge {branch}", branch)
+                self.assertEqual(self.invoke(event="pull_request", ref="17/merge"),
+                                 {"validate": [], "publish": [], "run-tests": True})
+                self.git("reset", "--hard", "-q", "HEAD^1")
+
+    def test_cpu_ci_required_jobs_tracks_validate_matrix(self):
+        script = SOURCE.parent / "cpu-ci.sh"
+        for validate, expected in (("[]", ["select"]), ('[{"id":"spark-build-ubuntu22.04"}]', ["select", "validate"])):
+            with self.subTest(validate=validate):
+                output = self.root / "required-output"
+                output.write_text("")
+                env = dict(self.env, VALIDATE=validate, GITHUB_OUTPUT=str(output))
+                subprocess.run(["bash", str(script), "required"], cwd=self.repo, env=env, check=True,
+                               capture_output=True, text=True)
+                parsed = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(json.loads(parsed["jobs"]), expected)
 
     def test_push_selects_only_recipes_using_changed_input(self):
         before = self.git("rev-parse", "HEAD")

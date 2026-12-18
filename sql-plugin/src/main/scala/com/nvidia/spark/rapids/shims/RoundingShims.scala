@@ -24,6 +24,8 @@ import org.apache.spark.sql.rapids._
 import org.apache.spark.sql.types.DecimalType
 
 object RoundingShims {
+  private final val ROUNDING_DIFFERENCE_NOTE = "result may round slightly differently"
+
   private class RoundCeilMetaImpl(
       ceil: RoundCeil,
       conf: RapidsConf,
@@ -100,8 +102,8 @@ object RoundingShims {
       ExprChecks.binaryProject(
         TypeSig.gpuNumeric, TypeSig.cpuNumeric,
         ("value", TypeSig.gpuNumeric +
-            TypeSig.psNote(TypeEnum.FLOAT, "result may round slightly differently") +
-            TypeSig.psNote(TypeEnum.DOUBLE, "result may round slightly differently"),
+            TypeSig.psNote(TypeEnum.FLOAT, ROUNDING_DIFFERENCE_NOTE) +
+            TypeSig.psNote(TypeEnum.DOUBLE, ROUNDING_DIFFERENCE_NOTE),
             TypeSig.cpuNumeric),
         ("scale", TypeSig.lit(TypeEnum.INT), TypeSig.lit(TypeEnum.INT))),
       createRoundCeilMeta),
@@ -110,8 +112,8 @@ object RoundingShims {
       ExprChecks.binaryProject(
         TypeSig.gpuNumeric, TypeSig.cpuNumeric,
         ("value", TypeSig.gpuNumeric +
-            TypeSig.psNote(TypeEnum.FLOAT, "result may round slightly differently") +
-            TypeSig.psNote(TypeEnum.DOUBLE, "result may round slightly differently"),
+            TypeSig.psNote(TypeEnum.FLOAT, ROUNDING_DIFFERENCE_NOTE) +
+            TypeSig.psNote(TypeEnum.DOUBLE, ROUNDING_DIFFERENCE_NOTE),
             TypeSig.cpuNumeric),
         ("scale", TypeSig.lit(TypeEnum.INT), TypeSig.lit(TypeEnum.INT))),
       createRoundFloorMeta)
