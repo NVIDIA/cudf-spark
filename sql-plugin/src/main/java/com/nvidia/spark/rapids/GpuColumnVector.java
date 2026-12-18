@@ -164,6 +164,13 @@ public class GpuColumnVector extends GpuColumnVectorBase {
     /** Try to build a ColumnarBatch, it can be called multiple times in case of failures */
     public abstract ColumnarBatch tryBuild(int rows);
 
+    /**
+     * Finishes the host columns for each schema field and transfers ownership to the caller.
+     * Each field has one or more pieces covering the batch's rows in order. Safe to retry if
+     * building a column fails before ownership is transferred.
+     */
+    public abstract HostColumnVector[][] buildHostColumnPieces();
+
     public ColumnarBatch build(int rows) {
       return build(rows, this::buildAndPutOnDevice);
     }
@@ -225,6 +232,7 @@ public class GpuColumnVector extends GpuColumnVectorBase {
     private final RapidsHostColumnBuilder[] growingBuilders;
     private final long[] lastChunkBytes;
     private final long chunkLimit;
+    private boolean hostPiecesReleased = false;
 
     /**
      * A collection of builders for building up columnar data from Arrow data.
@@ -339,6 +347,25 @@ public class GpuColumnVector extends GpuColumnVectorBase {
     public ColumnarBatch tryBuild(int rows) {
       // The host pieces are kept until close, so a failed build can be retried.
       return build(rows, this::buildOnDevice);
+    }
+
+    @Override
+    public HostColumnVector[][] buildHostColumnPieces() {
+      if (hostPiecesReleased) {
+        throw new IllegalStateException("buildHostColumnPieces cannot be called more than once");
+      }
+      for (int i = 0; i < fields.length; i++) {
+        finishChunk(i);
+        finishGrowingBuilder(i);
+      }
+      HostColumnVector[][] result = new HostColumnVector[fields.length][];
+      for (int i = 0; i < fields.length; i++) {
+        List<HostColumnVector> colPieces = pieces.get(i);
+        result[i] = colPieces.toArray(new HostColumnVector[0]);
+        colPieces.clear();
+      }
+      hostPiecesReleased = true;
+      return result;
     }
 
     @Override
@@ -475,6 +502,16 @@ public class GpuColumnVector extends GpuColumnVectorBase {
       }
       HostColumnVector[] result = wipHostColumns;
       wipHostColumns = null;
+      return result;
+    }
+
+    @Override
+    public HostColumnVector[][] buildHostColumnPieces() {
+      HostColumnVector[] cols = buildHostColumns();
+      HostColumnVector[][] result = new HostColumnVector[cols.length][];
+      for (int i = 0; i < cols.length; i++) {
+        result[i] = new HostColumnVector[] { cols[i] };
+      }
       return result;
     }
 

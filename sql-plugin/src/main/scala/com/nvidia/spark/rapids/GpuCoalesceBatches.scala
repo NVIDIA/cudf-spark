@@ -308,6 +308,8 @@ abstract class AbstractGpuCoalesceIterator(
    */
   private var coalesceBatchIterator: Iterator[ColumnarBatch] = Iterator.empty
 
+  protected def hasPendingCoalesceBatches: Boolean = coalesceBatchIterator.hasNext
+
   /**
    * This is defined iff `goal` is `RequireSingleBatchWithFilter` and we have
    * reached the cuDF row-count limit.
@@ -645,12 +647,8 @@ abstract class AbstractGpuCoalesceIterator(
     new MetricRange(Seq(opTime), excludeMetric = Seq(streamTime))) { _ =>
     if (coalesceBatchIterator.hasNext) {
       val batch = coalesceBatchIterator.next()
-      if (wasLastBatch) {
-        // if the coalesce iterator is empty, and nothing is left on deck
-        if (!hasNext) {
-          GpuColumnVector.tagAsFinalBatch(batch)
-        } // else, we already marked `wasLastBatch`, will check it again
-          // next time.
+      if (wasLastBatch && !coalesceBatchIterator.hasNext) {
+        GpuColumnVector.tagAsFinalBatch(batch)
       }
       numOutputRows += batch.numRows()
       numOutputBatches += 1
@@ -675,7 +673,7 @@ abstract class AbstractGpuCoalesceIterator(
               coalesceBatchIterator = getCoalesceRetryIterator
               val batch = coalesceBatchIterator.next()
               if (isLastBatch) {
-                if (!hasNext) {
+                if (!coalesceBatchIterator.hasNext) {
                   GpuColumnVector.tagAsFinalBatch(batch)
                 } else {
                   wasLastBatch = true // but couldn't mark this one because there are leftovers

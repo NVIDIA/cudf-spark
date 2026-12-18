@@ -16,20 +16,35 @@
 
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.Rmm
+import java.nio.charset.StandardCharsets
+
+import scala.collection.mutable.ArrayBuffer
+
+import ai.rapids.cudf.{HostColumnVector, Rmm}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuColumnVector.GpuArrowColumnarBatchBuilder
-import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
 import org.apache.arrow.memory.{BufferAllocator, RootAllocator}
-import org.apache.arrow.vector.IntVector
+import org.apache.arrow.vector.{BitVector, IntVector, VarBinaryVector, VarCharVector}
 
-import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
+import org.apache.spark.sql.types.{BinaryType, BooleanType, DataType, IntegerType, StringType,
+  StructField, StructType}
 import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnVector}
 
 class HostColumnToGpuRetrySuite extends RmmSparkRetrySuiteBase {
 
   private val schema = StructType(Seq(StructField("a", IntegerType)))
   private val NUM_ROWS = 50
+  private val multiTypeSchema = StructType(Seq(
+    StructField("i", IntegerType),
+    StructField("b", BooleanType),
+    StructField("s", StringType),
+    StructField("bin", BinaryType)))
 
   private def buildArrowIntColumn(allocator: BufferAllocator): ColumnVector = {
     val intVector = new IntVector("intVector", allocator)
@@ -39,6 +54,155 @@ class HostColumnToGpuRetrySuite extends RmmSparkRetrySuiteBase {
     }
     intVector.setValueCount(NUM_ROWS)
     new ArrowColumnVector(intVector)
+  }
+
+  private def buildArrowMultiBatch(
+      allocator: BufferAllocator,
+      ints: Seq[Option[Int]],
+      bools: Seq[Option[Boolean]],
+      strs: Seq[Option[String]],
+      bins: Seq[Option[Array[Byte]]]): ColumnarBatch = {
+    val n = ints.length
+    val iv = new IntVector("i", allocator)
+    val bv = new BitVector("b", allocator)
+    val sv = new VarCharVector("s", allocator)
+    val binv = new VarBinaryVector("bin", allocator)
+    iv.allocateNew(n)
+    bv.allocateNew(n)
+    sv.allocateNew()
+    binv.allocateNew()
+    (0 until n).foreach { i =>
+      ints(i) match {
+        case Some(v) => iv.setSafe(i, v)
+        case None => iv.setNull(i)
+      }
+      bools(i) match {
+        case Some(v) => bv.setSafe(i, if (v) 1 else 0)
+        case None => bv.setNull(i)
+      }
+      strs(i) match {
+        case Some(v) => sv.setSafe(i, v.getBytes(StandardCharsets.UTF_8))
+        case None => sv.setNull(i)
+      }
+      bins(i) match {
+        case Some(v) => binv.setSafe(i, v)
+        case None => binv.setNull(i)
+      }
+    }
+    iv.setValueCount(n)
+    bv.setValueCount(n)
+    sv.setValueCount(n)
+    binv.setValueCount(n)
+    new ColumnarBatch(
+      Array[ColumnVector](
+        new ArrowColumnVector(iv),
+        new ArrowColumnVector(bv),
+        new ArrowColumnVector(sv),
+        new ArrowColumnVector(binv)),
+      n)
+  }
+
+  private def buildHostMultiBatch(
+      ints: Seq[Option[Int]],
+      bools: Seq[Option[Boolean]],
+      strs: Seq[Option[String]],
+      bins: Seq[Option[Array[Byte]]]): ColumnarBatch = {
+    val n = ints.length
+    val iv = new OnHeapColumnVector(n, IntegerType)
+    val bv = new OnHeapColumnVector(n, BooleanType)
+    val sv = new OnHeapColumnVector(n, StringType)
+    val binv = new OnHeapColumnVector(n, BinaryType)
+    (0 until n).foreach { i =>
+      ints(i) match {
+        case Some(v) => iv.putInt(i, v)
+        case None => iv.putNull(i)
+      }
+      bools(i) match {
+        case Some(v) => bv.putBoolean(i, v)
+        case None => bv.putNull(i)
+      }
+      strs(i) match {
+        case Some(v) =>
+          val bytes = v.getBytes(StandardCharsets.UTF_8)
+          sv.putByteArray(i, bytes)
+        case None => sv.putNull(i)
+      }
+      bins(i) match {
+        case Some(v) => binv.putByteArray(i, v)
+        case None => binv.putNull(i)
+      }
+    }
+    new ColumnarBatch(Array[ColumnVector](iv, bv, sv, binv), n)
+  }
+
+  private def hostCoalesceIter(
+      input: Iterator[ColumnarBatch],
+      targetSchema: StructType,
+      goal: CoalesceSizeGoal = TargetSize(1024 * 1024),
+      useArrowCopyOpt: Boolean,
+      releaseSemaphoreWhilePulling: Boolean = false): HostToGpuCoalesceIterator = {
+    new HostToGpuCoalesceIterator(
+      input,
+      goal,
+      targetSchema,
+      NoopMetric,
+      NoopMetric,
+      NoopMetric,
+      NoopMetric,
+      NoopMetric,
+      NoopMetric,
+      NoopMetric,
+      NoopMetric,
+      "HostColumnarToGpu",
+      useArrowCopyOpt,
+      HostBatchCleanupPolicy.ProducerCloses,
+      releaseSemaphoreWhilePulling)
+  }
+
+  private def collectValues(
+      batches: Seq[ColumnarBatch],
+      targetSchema: StructType): Seq[Seq[Option[Any]]] = {
+    val cols = Array.fill(targetSchema.length)(ArrayBuffer[Option[Any]]())
+    batches.foreach { batch =>
+      val rows = batch.numRows()
+      targetSchema.fields.zipWithIndex.foreach { case (field, c) =>
+        withResource(batch.column(c).asInstanceOf[GpuColumnVector].copyToHost()) { hcv =>
+          (0 until rows).foreach { r =>
+            val v: Option[Any] = if (hcv.isNullAt(r)) {
+              None
+            } else {
+              field.dataType match {
+                case IntegerType => Some(hcv.getInt(r))
+                case BooleanType => Some(hcv.getBoolean(r))
+                case StringType => Some(hcv.getUTF8String(r).toString)
+                case BinaryType => Some(hcv.getBinary(r))
+                case other: DataType =>
+                  throw new UnsupportedOperationException(s"Unsupported test type: $other")
+              }
+            }
+            cols(c) += v
+          }
+        }
+      }
+    }
+    cols.map(_.toSeq).toSeq
+  }
+
+  private def assertMultiColumnsEqual(
+      expectedInts: Seq[Option[Int]],
+      expectedBools: Seq[Option[Boolean]],
+      expectedStrs: Seq[Option[String]],
+      expectedBins: Seq[Option[Array[Byte]]],
+      actual: Seq[Seq[Option[Any]]]): Unit = {
+    assertResult(expectedInts)(actual(0))
+    assertResult(expectedBools)(actual(1))
+    assertResult(expectedStrs)(actual(2))
+    assertResult(expectedBins.length)(actual(3).length)
+    expectedBins.zip(actual(3)).foreach {
+      case (None, None) =>
+      case (Some(exp), Some(act: Array[Byte])) => assertResult(exp.toSeq)(act.toSeq)
+      case (exp, act) => fail(s"Binary mismatch: expected=$exp actual=$act")
+    }
   }
 
   test("Arrow column builder with retry OOM") {
@@ -97,6 +261,391 @@ class HostColumnToGpuRetrySuite extends RmmSparkRetrySuiteBase {
         }
         assertResult(1)(RmmSpark.getAndResetNumRetryThrow(/*taskId*/ 1))
         assertResult(allocatedBefore)(Rmm.getTotalBytesAllocated)
+      }
+    }
+  }
+
+  // Varying batch sizes and large binary payloads force different piece boundaries across columns.
+  Seq(
+    ("single split", 1, 0, Seq(10, 10)),
+    ("repeated split", 2, 0, Seq(5, 5, 10)),
+    ("mid-transfer split after first column", 1, 2, Seq(10, 10))
+  ).foreach { case (label, numOoms, skipCount, expectedRowCounts) =>
+    test(s"HostToGpuCoalesceIterator Arrow multi-piece $label with GpuSplitAndRetryOOM") {
+      val batchSizes = Seq(3, 7, 2, 5, 3)
+      val allInts = ArrayBuffer[Option[Int]]()
+      val allBools = ArrayBuffer[Option[Boolean]]()
+      val allStrs = ArrayBuffer[Option[String]]()
+      val allBins = ArrayBuffer[Option[Array[Byte]]]()
+
+      val allocatedBefore = Rmm.getTotalBytesAllocated
+      RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1)
+      withResource(new RootAllocator(Long.MaxValue)) { allocator =>
+        val inputs = batchSizes.zipWithIndex.map { case (n, b) =>
+          val ints = (0 until n).map(i => if ((b + i) % 5 == 0) None else Some(b * 100 + i))
+          val bools = (0 until n).map(i => if ((b + i) % 4 == 0) None else Some((b + i) % 2 == 0))
+          val strs = (0 until n).map { i =>
+            if ((b + i) % 3 == 0) None else if (i == 0) Some("") else Some(s"s${b}_$i" * (i + 1))
+          }
+          // Vary binary lengths sharply across batches so binary creates multiple host chunks.
+          val bins = (0 until n).map { i =>
+            if ((b + i) % 6 == 0) {
+              None
+            } else if (i == 1 && b == 1) {
+              Some(Array.emptyByteArray)
+            } else {
+              val len = if (b % 2 == 0) 64 else 1024 * 64
+              Some(Array.tabulate[Byte](len)(j => ((b * 31 + i + j) & 0xFF).toByte))
+            }
+          }
+          allInts ++= ints
+          allBools ++= bools
+          allStrs ++= strs
+          allBins ++= bins
+          buildArrowMultiBatch(allocator, ints, bools, strs, bins)
+        }
+        val outputs = ArrayBuffer[ColumnarBatch]()
+        try {
+          withResource(inputs) { _ =>
+            val iter = hostCoalesceIter(inputs.iterator, multiTypeSchema,
+              goal = TargetSize(16 * 1024 * 1024), useArrowCopyOpt = true)
+            RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, numOoms,
+              RmmSpark.OomInjectionType.GPU.ordinal, skipCount)
+            while (iter.hasNext) {
+              outputs += iter.next()
+            }
+          }
+          assertResult(expectedRowCounts)(outputs.map(_.numRows()))
+          outputs.dropRight(1).foreach { b =>
+            assert(!GpuColumnVector.isTaggedAsFinalBatch(b))
+          }
+          assert(GpuColumnVector.isTaggedAsFinalBatch(outputs.last))
+          val actual = collectValues(outputs.toSeq, multiTypeSchema)
+          assertMultiColumnsEqual(allInts.toSeq, allBools.toSeq, allStrs.toSeq, allBins.toSeq,
+            actual)
+        } finally {
+          outputs.safeClose()
+        }
+        assertResult(0L)(allocator.getAllocatedMemory)
+      }
+      assertResult(numOoms)(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1))
+      assertResult(allocatedBefore)(Rmm.getTotalBytesAllocated)
+    }
+  }
+
+  test("HostToGpuCoalesceIterator Arrow mixed bulk and row-by-row split with GpuSplitAndRetryOOM") {
+    val strSchema = StructType(Seq(StructField("s", StringType)))
+    val values = Seq(
+      Seq(Some("a"), None, Some("bc")),
+      Seq(Some("d"), None, Some("")),
+      Seq(Some("ef"), Some("g")))
+    val dirtyNullBatch = Seq(false, true, false)
+
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+    RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1)
+    withResource(new RootAllocator(Long.MaxValue)) { allocator =>
+      val inputs = values.zip(dirtyNullBatch).map { case (rows, dirty) =>
+        val sv = new VarCharVector("s", allocator)
+        sv.allocateNew()
+        rows.zipWithIndex.foreach {
+          case (None, i) if dirty =>
+            sv.setSafe(i, "dirty".getBytes(StandardCharsets.UTF_8))
+            sv.setNull(i)
+          case (None, i) => sv.setNull(i)
+          case (Some(s), i) => sv.setSafe(i, s.getBytes(StandardCharsets.UTF_8))
+        }
+        sv.setValueCount(rows.length)
+        new ColumnarBatch(Array[ColumnVector](new ArrowColumnVector(sv)), rows.length)
+      }
+      val outputs = ArrayBuffer[ColumnarBatch]()
+      try {
+        withResource(inputs) { _ =>
+          val iter = hostCoalesceIter(inputs.iterator, strSchema, useArrowCopyOpt = true)
+          RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 2,
+            RmmSpark.OomInjectionType.GPU.ordinal, 0)
+          while (iter.hasNext) {
+            outputs += iter.next()
+          }
+        }
+        assertResult(Seq(2, 2, 4))(outputs.map(_.numRows()))
+        assert(!GpuColumnVector.isTaggedAsFinalBatch(outputs.head))
+        assert(GpuColumnVector.isTaggedAsFinalBatch(outputs.last))
+        val actual = collectValues(outputs.toSeq, strSchema)
+        assertResult(values.flatten)(actual.head)
+      } finally {
+        outputs.safeClose()
+      }
+      assertResult(0L)(allocator.getAllocatedMemory)
+    }
+    assertResult(2)(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1))
+    assertResult(allocatedBefore)(Rmm.getTotalBytesAllocated)
+  }
+
+  test("HostToGpuCoalesceIterator non-Arrow split with GpuSplitAndRetryOOM") {
+    val ints = (0 until 12).map(i => if (i % 4 == 0) None else Some(i * 10))
+    val bools = (0 until 12).map(i => if (i % 3 == 0) None else Some(i % 2 == 0))
+    val strs = (0 until 12).map { i =>
+      if (i % 5 == 0) None else if (i == 1) Some("") else Some(s"v$i")
+    }
+    val bins = (0 until 12).map { i =>
+      if (i % 6 == 0) None else if (i == 2) Some(Array.emptyByteArray) else Some(Array(i.toByte))
+    }
+
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+    RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1)
+    val inputs = Seq(
+      buildHostMultiBatch(ints.take(5), bools.take(5), strs.take(5), bins.take(5)),
+      buildHostMultiBatch(ints.drop(5), bools.drop(5), strs.drop(5), bins.drop(5)))
+    val outputs = ArrayBuffer[ColumnarBatch]()
+    try {
+      withResource(inputs) { _ =>
+        val iter = hostCoalesceIter(inputs.iterator, multiTypeSchema, useArrowCopyOpt = false)
+        RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 2,
+          RmmSpark.OomInjectionType.GPU.ordinal, 0)
+        while (iter.hasNext) {
+          outputs += iter.next()
+        }
+      }
+      assertResult(Seq(3, 3, 6))(outputs.map(_.numRows()))
+      assert(!GpuColumnVector.isTaggedAsFinalBatch(outputs.head))
+      assert(GpuColumnVector.isTaggedAsFinalBatch(outputs.last))
+      val actual = collectValues(outputs.toSeq, multiTypeSchema)
+      assertMultiColumnsEqual(ints, bools, strs, bins, actual)
+    } finally {
+      outputs.safeClose()
+    }
+    assertResult(2)(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1))
+    assertResult(allocatedBefore)(Rmm.getTotalBytesAllocated)
+  }
+
+  test("HostToGpuCoalesceIterator single-row Arrow batch fails cleanly on GpuSplitAndRetryOOM") {
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+    withResource(new RootAllocator(Long.MaxValue)) { allocator =>
+      val input = buildArrowMultiBatch(allocator,
+        Seq(Some(1)), Seq(Some(true)), Seq(Some("x")), Seq(Some(Array[Byte](1, 2))))
+      withResource(input) { _ =>
+        val iter = hostCoalesceIter(Iterator.single(input), multiTypeSchema, useArrowCopyOpt = true)
+        RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+          RmmSpark.OomInjectionType.GPU.ordinal, 0)
+        assertThrows[GpuSplitAndRetryOOM] {
+          iter.next()
+        }
+      }
+      assertResult(0L)(allocator.getAllocatedMemory)
+    }
+    assertResult(allocatedBefore)(Rmm.getTotalBytesAllocated)
+  }
+
+  test("HostToGpuCoalesceIterator preserves on-deck batch when earlier coalesced batch splits") {
+    val intSchema = StructType(Seq(StructField("i", IntegerType)))
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+    withResource(new RootAllocator(Long.MaxValue)) { allocator =>
+      def intBatch(start: Int, n: Int): ColumnarBatch = {
+        val iv = new IntVector("i", allocator)
+        iv.allocateNew(n)
+        (0 until n).foreach(i => iv.setSafe(i, start + i))
+        iv.setValueCount(n)
+        new ColumnarBatch(Array[ColumnVector](new ArrowColumnVector(iv)), n)
+      }
+      // TargetSize(1) puts each input batch in its own coalesced batch, keeping batch 2 on deck.
+      val inputs = Seq(intBatch(0, 6), intBatch(6, 4))
+      val outputs = ArrayBuffer[ColumnarBatch]()
+      try {
+        withResource(inputs) { _ =>
+          val iter = hostCoalesceIter(inputs.iterator, intSchema, goal = TargetSize(1),
+            useArrowCopyOpt = true)
+          RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+            RmmSpark.OomInjectionType.GPU.ordinal, 0)
+          while (iter.hasNext) {
+            outputs += iter.next()
+          }
+        }
+        assertResult(Seq(3, 3, 4))(outputs.map(_.numRows()))
+        assertResult(Seq(false, false, true))(outputs.map(GpuColumnVector.isTaggedAsFinalBatch))
+        val actual = collectValues(outputs.toSeq, intSchema).head
+        assertResult((0 until 10).map(Some(_)))(actual)
+      } finally {
+        outputs.safeClose()
+      }
+      assertResult(0L)(allocator.getAllocatedMemory)
+    }
+    assertResult(allocatedBefore)(Rmm.getTotalBytesAllocated)
+  }
+
+  test("HostToGpuCoalesceIterator handles 0-column batch") {
+    val emptySchema = StructType(Seq.empty)
+    val iter = hostCoalesceIter(
+      Iterator.single(new ColumnarBatch(Array.empty[ColumnVector], 7)),
+      emptySchema,
+      useArrowCopyOpt = false)
+    withResource(iter.next()) { batch =>
+      assertResult(7)(batch.numRows())
+      assertResult(0)(batch.numCols())
+    }
+    assert(!iter.hasNext)
+  }
+
+  test("HostColumnarBatchWithRowRange.fromPieces spans partial and full pieces and frees host") {
+    // 4 pieces of lengths [2, 3, 2, 3] = 10 rows; splitting 3 times exercises partial-prefix +
+    // full-middle + partial-suffix overlaps as well as all-null and all-empty binary slices.
+    val pieceLengths = Seq(2, 3, 2, 3)
+    val expectedInts = Seq(Some(0), Some(1), None, Some(3), Some(4), Some(5), None,
+      Some(7), Some(8), Some(9))
+    val expectedBins = Seq(
+      Some(Array[Byte](1, 2)), Some(Array[Byte](3)),
+      None, None, None,
+      Some(Array.emptyByteArray), Some(Array.emptyByteArray),
+      Some(Array[Byte](7, 8, 9)), None, Some(Array[Byte](10)))
+    val testSchema = StructType(Seq(StructField("i", IntegerType), StructField("b", BinaryType)))
+
+    def buildPieces(): Array[Array[HostColumnVector]] = {
+      val intPieces = ArrayBuffer[HostColumnVector]()
+      val binPieces = ArrayBuffer[HostColumnVector]()
+      var offset = 0
+      pieceLengths.foreach { len =>
+        withResource(new RapidsHostColumnBuilder(
+            GpuColumnVector.convertFrom(IntegerType, true), len)) { ib =>
+          withResource(new RapidsHostColumnBuilder(
+              GpuColumnVector.convertFrom(BinaryType, true), len)) { bb =>
+            (offset until offset + len).foreach { r =>
+              expectedInts(r) match {
+                case Some(v) => ib.append(v)
+                case None => ib.appendNull()
+              }
+              expectedBins(r) match {
+                case Some(v) => bb.appendByteList(v)
+                case None => bb.appendNull()
+              }
+            }
+            intPieces += ib.build()
+            binPieces += bb.build()
+          }
+        }
+        offset += len
+      }
+      Array(intPieces.toArray, binPieces.toArray)
+    }
+
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+    val hostLimit = 1L << 30
+    HostAlloc.initialize(hostLimit)
+    try {
+      val hostUsageBefore = HostAlloc.getUsageRatio()
+      val pieces = buildPieces()
+      val hostBatch = withResource(pieces.flatten) { _ =>
+        HostColumnarBatchWithRowRange.fromPieces(pieces, 10, testSchema.fields.map(_.dataType))
+      }
+      val outputs = ArrayBuffer[ColumnarBatch]()
+      try {
+        RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 3,
+          RmmSpark.OomInjectionType.GPU.ordinal, 0)
+        val it = RmmRapidsRetryIterator.withRetry(
+            hostBatch, HostColumnarBatchWithRowRange.splitInHalf _) { batch =>
+          batch.copyToGpu()
+        }
+        while (it.hasNext) {
+          outputs += it.next()
+        }
+        // [0,1), [1,2), [2,5), [5,10) — covers single-piece slice, cross-piece, and multi-piece.
+        assertResult(Seq(1, 1, 3, 5))(outputs.map(_.numRows()))
+        val actual = collectValues(outputs.toSeq, testSchema)
+        assertResult(expectedInts)(actual(0))
+        expectedBins.zip(actual(1)).foreach {
+          case (None, None) =>
+          case (Some(exp), Some(act: Array[Byte])) => assertResult(exp.toSeq)(act.toSeq)
+          case (exp, act) => fail(s"Binary mismatch: expected=$exp actual=$act")
+        }
+      } finally {
+        outputs.safeClose()
+      }
+      assertResult(hostUsageBefore)(HostAlloc.getUsageRatio())
+    } finally {
+      HostAlloc.initialize(-1)
+    }
+    assertResult(allocatedBefore)(Rmm.getTotalBytesAllocated)
+  }
+
+  test("GpuArrowColumnarBatchBuilder.buildHostColumnPieces rejects second call") {
+    withResource(new RootAllocator()) { allocator =>
+      withResource(new GpuArrowColumnarBatchBuilder(schema)) { builder =>
+        withResource(buildArrowIntColumn(allocator)) { arrowColumn =>
+          builder.copyColumnar(arrowColumn, 0, NUM_ROWS)
+        }
+        val pieces = builder.buildHostColumnPieces()
+        withResource(pieces.flatten) { _ =>
+          assertResult(1)(pieces.length)
+          assertResult(NUM_ROWS)(pieces(0).map(_.getRowCount).sum)
+        }
+        assertThrows[IllegalStateException] {
+          builder.buildHostColumnPieces()
+        }
+      }
+    }
+  }
+
+  Seq(false, true).foreach { releaseWhilePulling =>
+    test(s"HostToGpuCoalesceIterator semaphore handling across deferred splits " +
+        s"(releaseSemaphoreWhilePulling=$releaseWhilePulling)") {
+      val spark = SparkSession.builder()
+        .master("local[1]")
+        .appName("HostColumnToGpuRetrySuite")
+        .getOrCreate()
+      val context = new MockTaskContext(taskAttemptId = 1, partitionId = 0)
+      TrampolineUtil.setTaskContext(context)
+      try {
+        val intSchema = StructType(Seq(StructField("i", IntegerType)))
+        val ints = new OnHeapColumnVector(8, IntegerType)
+        (0 until 8).foreach(i => ints.putInt(i, i))
+        var pullCount = 0
+        withResource(new ColumnarBatch(Array[ColumnVector](ints), 8)) { inputBatch =>
+          val inputIter = new Iterator[ColumnarBatch] {
+            private var consumed = false
+            override def hasNext: Boolean = !consumed
+            override def next(): ColumnarBatch = {
+              pullCount += 1
+              consumed = true
+              inputBatch
+            }
+          }
+          val iter = hostCoalesceIter(inputIter, intSchema, useArrowCopyOpt = false,
+            releaseSemaphoreWhilePulling = releaseWhilePulling)
+          RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 2,
+            RmmSpark.OomInjectionType.GPU.ordinal, 0)
+
+          // First split (2 rows): semaphore acquired before transfer.
+          withResource(iter.next()) { batch =>
+            assertResult(2)(batch.numRows())
+          }
+          assertResult(1)(pullCount)
+          val (_, releasedAfterFirst) = GpuSemaphore.getLastSemAcqAndRelTime(context)
+
+          // Second split (2 rows): serving a deferred split must not release the semaphore.
+          withResource(iter.next()) { batch =>
+            assertResult(2)(batch.numRows())
+          }
+          assertResult(1)(pullCount)
+          val (_, releasedAfterSecond) = GpuSemaphore.getLastSemAcqAndRelTime(context)
+          assertResult(releasedAfterFirst)(releasedAfterSecond)
+
+          // Simulate an operator above releasing the semaphore before the third split (4 rows).
+          GpuSemaphore.releaseIfNecessary(context)
+          val (_, releasedBeforeThird) = GpuSemaphore.getLastSemAcqAndRelTime(context)
+          assert(releasedBeforeThird > 0)
+
+          withResource(iter.next()) { batch =>
+            assertResult(4)(batch.numRows())
+            assert(GpuColumnVector.isTaggedAsFinalBatch(batch))
+          }
+          assertResult(1)(pullCount)
+          val (reacquiredAt, _) = GpuSemaphore.getLastSemAcqAndRelTime(context)
+          assert(reacquiredAt > releasedBeforeThird)
+          assert(!iter.hasNext)
+        }
+      } finally {
+        GpuSemaphore.releaseIfNecessary(context)
+        TrampolineUtil.unsetTaskContext()
+        ScalableTaskCompletion.reset()
+        spark.stop()
       }
     }
   }

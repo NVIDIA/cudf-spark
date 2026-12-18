@@ -22,7 +22,7 @@ import java.util.function.LongFunction
 import scala.collection.JavaConverters._
 
 import ai.rapids.cudf.HostColumnVector
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.shims.{GpuTypeShims, ShimUnaryExecNode}
 import org.apache.arrow.vector.{BaseFixedWidthVector, BaseVariableWidthVector, BigIntVector,
@@ -257,6 +257,7 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
 
   var batchBuilder: GpuColumnVector.GpuColumnarBatchBuilderBase = _
   var totalRows = 0
+  private val dataTypes: Array[DataType] = schema.fields.map(_.dataType)
 
   // Arrow vectors of these types are copied in bulk, see HostColumnarToGpu.arrowBulkCopy
   private def arrowTypesSupported(schema: StructType): Boolean = {
@@ -325,15 +326,27 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
   override def hasAnyToConcat: Boolean = totalRows > 0
 
   // Pulling the host batches of a GPU batch is CPU work, such as decoding a file, so next()
-  // can give up the semaphore while it does that, and concatAllAndPutOnGPU acquires it again.
-  // hasNext leaves it alone, as operators above may call it while they still use the GPU.
+  // can give up the semaphore while it does that, and getCoalesceRetryIterator /
+  // concatAllAndPutOnGPU acquires it again. hasNext leaves it alone, as operators above may call
+  // it while they still use the GPU.
   // Off by default: the released task keeps its device memory, which the GPU concurrency
   // does not account for.
   override def next(): ColumnarBatch = {
-    if (releaseSemaphoreWhilePulling) {
+    if (hasPendingCoalesceBatches) {
+      GpuSemaphore.acquireIfNecessary(TaskContext.get())
+    } else if (releaseSemaphoreWhilePulling) {
       GpuSemaphore.releaseIfNecessary(TaskContext.get())
     }
     super.next()
+  }
+
+  private def buildHostBatch(): HostColumnarBatchWithRowRange = {
+    val hostPieces = RmmRapidsRetryIterator.withRetryNoSplit {
+      batchBuilder.buildHostColumnPieces()
+    }
+    withResource(hostPieces.flatten) { _ =>
+      HostColumnarBatchWithRowRange.fromPieces(hostPieces, totalRows, dataTypes)
+    }
   }
 
   override def concatAllAndPutOnGPU(): ColumnarBatch = {
@@ -351,11 +364,17 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
     ret
   }
 
-  override val supportsRetryIterator: Boolean = false
+  override val supportsRetryIterator: Boolean = true
 
   override def getCoalesceRetryIterator: Iterator[ColumnarBatch] = {
-    throw new UnsupportedOperationException(
-      "HostColumnarToGpu iterator does not support retry iterators")
+    val hostBatch = closeOnExcept(buildHostBatch()) { batch =>
+      // About to place data back on the GPU
+      GpuSemaphore.acquireIfNecessary(TaskContext.get())
+      batch
+    }
+    RmmRapidsRetryIterator.withRetry(hostBatch, HostColumnarBatchWithRowRange.splitInHalf _) {
+      batch => batch.copyToGpu()
+    }
   }
 
   override def cleanupConcatIsDone(): Unit = {
