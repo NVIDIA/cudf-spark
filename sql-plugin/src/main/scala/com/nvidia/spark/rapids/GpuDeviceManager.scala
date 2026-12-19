@@ -455,7 +455,6 @@ object GpuDeviceManager extends Logging {
 
       val info = Cuda.memGetInfo()
       val poolAllocation = computeRmmPoolSize(conf, info)
-      memorySize = poolAllocation
       val features = new ArrayBuffer[String](3 /* 1.pool type, 2.uvm mode, 3.log sink */)
       var init = rmmModeFromConf(conf, Some(features))
 
@@ -485,7 +484,6 @@ object GpuDeviceManager extends Logging {
 
       Cuda.setDevice(gpuId)
       try {
-        poolSizeLimit = poolAllocation
         Rmm.initialize(init, logConf, poolAllocation)
       } catch {
         case firstEx: CudfException if ((init & RmmAllocationMode.CUDA_ASYNC) != 0) => {
@@ -499,19 +497,13 @@ object GpuDeviceManager extends Logging {
               logError(
                 "Failed to initialize RMM with either ASYNC or ARENA allocators. Exiting...")
               secondEx.addSuppressed(firstEx)
-              poolSizeLimit = 0L
-              memorySize = 0L
               throw secondEx
             }
           }
         }
-        case ex: Throwable => {
-          poolSizeLimit = 0L
-          memorySize = 0L
-          throw ex
-        }
       }
-
+      poolSizeLimit = poolAllocation
+      memorySize = poolAllocation
     } else if (poolSizeLimit <= 0L) {
       val existingPoolSize = Rmm.getPoolSize
       if (existingPoolSize > 0L) {

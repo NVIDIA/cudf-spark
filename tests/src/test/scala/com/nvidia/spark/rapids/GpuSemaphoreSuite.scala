@@ -17,10 +17,11 @@
 package com.nvidia.spark.rapids
 
 import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
-import java.util.concurrent.atomic.{AtomicInteger, AtomicReferenceArray}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference, AtomicReferenceArray}
 
 import scala.collection.mutable.ArrayBuffer
 
+import ai.rapids.cudf.{Rmm, RmmAllocationMode}
 import com.nvidia.spark.rapids.Arm.withResource
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito._
@@ -30,7 +31,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Seconds, Span}
 import org.scalatestplus.mockito.MockitoSugar
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
 import org.apache.spark.sql.internal.SQLConf
@@ -230,6 +231,63 @@ class GpuSemaphoreSuite extends AnyFunSuite
     conf
   }
 
+  for (path <- Seq("tryAcquire", "queued acquire", "cold wakeup")) {
+    test(s"task init: $path charges the holder before opening the gate") {
+      // Control exactly when the pool appears, without initializing it on the waiter thread.
+      SparkEnv.get.conf.set(RapidsConf.SQL_MODE.key, "explainOnly")
+      val previous = GpuDeviceManager.rmmTaskInitEnabled
+      GpuDeviceManager.setRmmTaskInitEnabled(true)
+      GpuSemaphore.initialize(0)
+      def fixed(n: Int): SQLConf = sqlConf(RapidsConf.CONCURRENT_GPU_TASKS.key -> n.toString,
+        RapidsConf.DYNAMIC_CONCURRENT_GPU_TASKS.key -> "false")
+      val (full, half) = (fixed(1), fixed(2))
+      val Seq(first, holder, probe, all) = (1 to 4).map(i => mockContext(i, i))
+      val cold = path == "cold wakeup"
+      val pool = Executors.newSingleThreadExecutor()
+      try {
+        def initPool(): Unit = Rmm.initialize(RmmAllocationMode.ARENA, null, 257L * 1024 * 1024)
+        if (path == "tryAcquire") {
+          initPool()
+          SQLConf.withExistingConf(full)(assertAcquired(GpuSemaphore.tryAcquire(holder)))
+        } else {
+          SQLConf.withExistingConf(half)(GpuSemaphore.acquireIfNecessary(first))
+          val thread = new AtomicReference[Thread]()
+          val waiter = pool.submit(new Callable[Unit] {
+            override def call(): Unit = SQLConf.withExistingConf(if (cold) half else full) {
+              thread.set(Thread.currentThread())
+              GpuSemaphore.acquireIfNecessary(holder)
+            }
+          })
+          eventually(timeout(Span(5, Seconds))) { assertWaiting(thread.get()) }
+          initPool()
+          // Re-entering completes cold init without releasing. Otherwise the queued grant
+          // is made with a visible pool but the gate still closed.
+          if (cold) assertAcquired(GpuSemaphore.tryAcquire(first))
+          else GpuSemaphore.releaseIfNecessary(first)
+          waiter.get(5, TimeUnit.SECONDS)
+        }
+        assertResult(8L)(GpuSemaphore.computeMaxPermits())
+        SQLConf.withExistingConf(half) {
+          assertNotAcquired(if (cold) 2 else 1, GpuSemaphore.tryAcquire(probe))
+        }
+        Seq(first, holder).foreach(GpuSemaphore.releaseIfNecessary)
+        SQLConf.withExistingConf(full)(assertAcquired(GpuSemaphore.tryAcquire(all)))
+      } finally {
+        pool.shutdownNow()
+        pool.awaitTermination(5, TimeUnit.SECONDS)
+        GpuDeviceManager.setRmmTaskInitEnabled(previous)
+        Seq(first, holder, probe, all).foreach(GpuSemaphore.releaseIfNecessary)
+        TaskRegistryTracker.clearRegistry()
+        if (Rmm.isInitialized) Rmm.shutdown()
+      }
+    }
+  }
+
+  private def assertWaiting(t: Thread): Unit = {
+    assert(t != null && t.getState == Thread.State.WAITING &&
+      t.getStackTrace.exists(_.getClassName == classOf[PrioritySemaphore[_]].getName))
+  }
+
   test("lazy budget initialization upgrades bootstrap permits and refreshes stage estimators") {
     GpuDeviceManager.setRmmTaskInitEnabled(false)
     GpuSemaphore.shutdown()
@@ -297,11 +355,7 @@ class GpuSemaphoreSuite extends AnyFunSuite
           })
         }
         eventually(timeout(Span(15, Seconds))) {
-          (0 until numWaiters).foreach { idx =>
-            val t = waiterThreads.get(idx)
-            assert(t != null && t.getState == Thread.State.WAITING &&
-              t.getStackTrace.exists(_.getClassName == classOf[PrioritySemaphore[_]].getName))
-          }
+          (0 until numWaiters).foreach(idx => assertWaiting(waiterThreads.get(idx)))
         }
         GpuDeviceManager.setMemorySizeForTesting(Some(24L * gib))
         SQLConf.withExistingConf(stageAConf)(GpuSemaphore.releaseIfNecessary(stageACtx))
