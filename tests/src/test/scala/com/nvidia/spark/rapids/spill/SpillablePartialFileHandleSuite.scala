@@ -16,20 +16,23 @@
 
 package com.nvidia.spark.rapids.spill
 
-import java.io.{BufferedOutputStream, File, FileOutputStream}
+import java.io.{File, FileOutputStream, IOException}
+import java.nio.ByteBuffer
+import java.nio.channels.{ClosedChannelException, FileChannel}
+import java.nio.file.Files
 import java.util.Arrays
-import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, CyclicBarrier, TimeUnit}
+import java.util.concurrent.{CountDownLatch, ExecutionException, FutureTask, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
-import ai.rapids.cudf.{HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
+import ai.rapids.cudf.{HostMemoryBuffer, MemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
 import com.nvidia.spark.rapids.{HostAlloc, RapidsConf}
 import com.nvidia.spark.rapids.Arm.withResource
+import org.mockito.Mockito.mockStatic
+import org.mockito.invocation.InvocationOnMock
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
-import org.scalatestplus.mockito.MockitoSugar
 
-class SpillablePartialFileHandleSuite
-    extends AnyFunSuite with BeforeAndAfterEach with MockitoSugar {
+class SpillablePartialFileHandleSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   // Use 1GB max buffer size for tests to avoid memory issues on test machines
   private val testMaxBufferSize = 1L * 1024 * 1024 * 1024
@@ -62,6 +65,26 @@ class SpillablePartialFileHandleSuite
       Thread.sleep(10)
     }
     assert(condition, clue)
+  }
+
+  private def hostStore: SpillableHostStore = SpillFramework.stores.hostStore
+
+  private def withRawBudget(budget: Long, pinned: Long = 0)(body: => Unit): Unit = {
+    // Set the allocator's captured limits without changing native pools used by other suites.
+    withResource(mockStatic(classOf[PageableMemoryPool])) { _ =>
+      withResource(mockStatic(classOf[PinnedMemoryPool], (invocation: InvocationOnMock) => {
+        if (invocation.getMethod.getName == "getTotalPoolSizeBytes") Long.box(pinned)
+        else invocation.callRealMethod()
+      })) { _ => HostAlloc.initialize(budget) }
+    }
+    try body finally HostAlloc.initialize(-1)
+  }
+
+  private def worker[T](name: String)(body: => T): (Thread, FutureTask[T]) = {
+    val task = new FutureTask[T](() => body)
+    val thread = new Thread(task, name)
+    thread.setDaemon(true)
+    (thread, task)
   }
 
   /**
@@ -143,33 +166,31 @@ class SpillablePartialFileHandleSuite
     }
   }
 
-  test("MEMORY_WITH_SPILL mode: buffer expansion") {
+  test("MEMORY_WITH_SPILL mode: buffer expansion replaces the tracked capacity") {
     val tempFile = File.createTempFile("test-expansion-", ".tmp")
-
     withResource(SpillablePartialFileHandle.createMemoryWithSpill(
-      initialCapacity = 64,  // Small initial size to force expansion
+      initialCapacity = 64,
       maxBufferSize = testMaxBufferSize,
       memoryThreshold = 0.5,
-      spillFile = tempFile)) { handle =>
-      
-      // Write data larger than initial capacity
-      val largeData = new Array[Byte](200)
-      (0 until 200).foreach(i => largeData(i) = (i % 256).toByte)
-      
-      handle.write(largeData, 0, largeData.length)
-      
-      // Should have expanded the buffer
+      spillFile = tempFile,
+      priority = 17L)) { handle =>
+      val stale = hostStore.handlesInSpillOrder().next()
+      val payload = Array.tabulate[Byte](200)(_.toByte)
+      handle.write(payload, 0, 64)
+      handle.write(payload, 64, 64)
+      assert(hostStore.numHandles == 1 && hostStore.totalSize == 128L)
+      handle.write(payload, 128, 72)
+      assert(hostStore.numHandles == 1 && hostStore.totalSize == 256L)
+      assert(hostStore.handlesInSpillOrder().next().taskPriority == 17L)
       handle.finishWrite()
-      
-      assert(handle.getTotalBytesWritten == largeData.length)
-      
-      // Read and verify
-      val readBuffer = new Array[Byte](largeData.length)
-      val bytesRead = handle.read(readBuffer, 0, largeData.length)
-
-      assert(!handle.isSpilled, "Should still be in memory")
-      assert(bytesRead == largeData.length)
-      assert(readBuffer.sameElements(largeData))
+      assert(stale.approxSizeInBytes == 64L && stale.spill() == 0L)
+      assert(!handle.isSpilled)
+      val readBuffer = new Array[Byte](payload.length)
+      assert(handle.read(readBuffer, 0, readBuffer.length) == payload.length)
+      assert(readBuffer.sameElements(payload))
+      assert(hostStore.spill(1L) == 256L)
+      assert(hostStore.numHandles == 0 && hostStore.totalSize == 0L)
+      assertPayload(handle, payload)
     }
   }
 
@@ -250,9 +271,7 @@ class SpillablePartialFileHandleSuite
       
       assert(!handle.isSpilled, "Should not be spilled yet")
       
-      // Manually spill
-      val spilledBytes = handle.spill()
-      assert(spilledBytes == testData.length)
+      assert(hostStore.spill(1L) == 1024L)
       assert(handle.isSpilled, "Should be spilled now")
       
       // Read from spilled file
@@ -277,7 +296,7 @@ class SpillablePartialFileHandleSuite
       val testData = "data retained until close".getBytes("UTF-8")
       handle.write(testData, 0, testData.length)
       handle.finishWrite()
-      assert(handle.host.nonEmpty)
+      assert(hostStore.numHandles == 1)
       assert(tempFile.exists())
 
       handle.synchronized {
@@ -311,7 +330,7 @@ class SpillablePartialFileHandleSuite
       assert(!closeThread.isAlive)
       assert(closeError.get() == null)
       assert(closeReturnedWithInterrupt.get())
-      assert(handle.host.isEmpty)
+      assert(hostStore.numHandles == 0)
       assert(!tempFile.exists())
     } finally {
       handle.synchronized {
@@ -536,9 +555,7 @@ class SpillablePartialFileHandleSuite
       val firstRead = handle.read(firstHalf, 0, 250)
       assert(firstRead == 250)
       
-      // Manually spill after reading first half
-      val spilledBytes = handle.spill()
-      assert(spilledBytes == testData.length)
+      assert(hostStore.spill(1L) == 1024L)
       assert(handle.isSpilled, "Should be spilled now")
       
       // Continue reading second half from spilled file
@@ -591,30 +608,13 @@ class SpillablePartialFileHandleSuite
       memoryThreshold = 0.5,
       spillFile = tempFile)) { handle =>
       
-      // During write phase, handle should not be spillable
-      assert(!handle.spillable, "Should not be spillable during write phase")
-      
-      // Write some data
       val testData = "Protected data".getBytes("UTF-8")
       handle.write(testData, 0, testData.length)
-      
-      // Still protected
-      assert(!handle.spillable, "Should still not be spillable during write")
-      
-      // Attempt to spill during write phase should do nothing
-      val spilledBytes = handle.spill()
-      assert(spilledBytes == 0, "Should not spill during write phase")
-      assert(!handle.isSpilled, "Should not be spilled")
-      
-      // Finish write phase
+      assert(hostStore.numHandles == 1)
+      assert(hostStore.spill(1L) == 0L, "Should not spill during write phase")
+      assert(!handle.isSpilled)
       handle.finishWrite()
-      
-      // After finish, should be spillable
-      assert(handle.spillable, "Should be spillable after write phase")
-      
-      // Now spill should work
-      val spilledAfterFinish = handle.spill()
-      assert(spilledAfterFinish == testData.length)
+      assert(hostStore.spill(1L) == 1024L)
       assert(handle.isSpilled, "Should be spilled now")
       
       // Verify data is still readable after spill
@@ -710,15 +710,19 @@ class SpillablePartialFileHandleSuite
 
   private def withLargeLogicalFileOnlyHandle(tempFile: File)(
       testBody: SpillablePartialFileHandle => Unit): Unit = {
-    val outputStream = mock[BufferedOutputStream]
-    withResource(SpillablePartialFileHandle.createFileOnly(
-      file = tempFile,
-      syncWrites = false,
-      bufferedOutputStreamFactory = _ => outputStream)) { handle =>
-      val ignored = new Array[Byte](1)
+    withResource(SpillablePartialFileHandle.createFileOnly(tempFile)) { handle =>
+      handle.openOutput = (file, append) => new FileOutputStream(file, append) {
+        // Count logical bytes without writing gigabytes to the fixture.
+        override def write(bytes: Array[Byte], offset: Int, length: Int): Unit = ()
+      }
+      val ignored = new Array[Byte](64 * 1024)
       val expectedLogicalSize = Int.MaxValue.toLong + 4096L
-      handle.write(ignored, 0, Int.MaxValue)
-      handle.write(ignored, 0, 4096)
+      var remaining = expectedLogicalSize
+      while (remaining > 0) {
+        val size = math.min(remaining, ignored.length.toLong).toInt
+        handle.write(ignored, 0, size)
+        remaining -= size
+      }
       handle.finishWrite()
       assert(handle.getTotalBytesWritten == expectedLogicalSize)
       testBody(handle)
@@ -834,13 +838,9 @@ class SpillablePartialFileHandleSuite
         tempFile.delete()
       }
     } else {
-      // Unregister from hostStore without acquiring handle's monitor so afterEach()
-      // SpillFramework.shutdown() -> hostStore.close() cannot hang on a stuck worker.
-      try {
-        SpillFramework.removeFromHostStore(handle)
-      } catch {
-        case _: Exception =>
-      }
+      // Replace the host store so suite shutdown does not block on a store or handle lock that a
+      // stuck worker may still hold.
+      SpillFramework.stores.hostStore = new SpillableHostStore()
     }
   }
 
@@ -909,6 +909,7 @@ class SpillablePartialFileHandleSuite
       assert(writeError.get() == null, s"in-flight write failed: ${writeError.get()}")
       assert(closeError.get() == null, s"close failed: ${closeError.get()}")
       assert(handle.isPhysicallyClosed)
+      assert(hostStore.numHandles == 0 && hostStore.totalSize == 0L)
       assert(!tempFile.exists(), "temp file should be cleaned up on close")
       assertThrows[IllegalStateException] {
         handle.write(chunk, 0, 16)
@@ -997,146 +998,24 @@ class SpillablePartialFileHandleSuite
     }
   }
 
-  test("concurrent buffer expansions under finite host-memory budget do not deadlock") {
-    // Ensure native pools cannot satisfy 256 KiB allocations behind HostAlloc's nonpinned limit.
-    assert(PinnedMemoryPool.getTotalPoolSizeBytes == 0L,
-      "test requires PinnedMemoryPool to be uninitialized so allocations enter host spill")
-    assert(PageableMemoryPool.getTotalPoolSizeBytes == 0L,
-      "test requires PageableMemoryPool to be uninitialized so allocations enter host spill")
-
-    // Two 64 KiB handles (128 KiB total, 44% < 99% threshold) concurrently request 256 KiB each
-    // under a 288 KiB budget. Even if one handle spills and frees its 64 KiB first, the other
-    // still holds its own 64 KiB during allocate(256 KiB) (320 KiB > 288 KiB), so both expansions
-    // deterministically enter SpillFramework host-spill selection regardless of scheduling order.
-    val budgetBytes = 288L * 1024L
-    HostAlloc.initialize(budgetBytes)
-    try {
-      val tempFileA = File.createTempFile("test-concurrent-expand-a-", ".tmp")
-      val tempFileB = File.createTempFile("test-concurrent-expand-b-", ".tmp")
-      var handleA: SpillablePartialFileHandle = null
-      var handleB: SpillablePartialFileHandle = null
-      var threadA: Thread = null
-      var threadB: Thread = null
-      val spillSelectionThreads = ConcurrentHashMap.newKeySet[Long]()
-      val probeHandle = new HostSpillableHandle[HostMemoryBuffer] {
-        override private[spill] var host: Option[HostMemoryBuffer] = None
-        override val approxSizeInBytes: Long = 1L
-        override private[spill] def spillable: Boolean = {
-          spillSelectionThreads.add(Thread.currentThread().getId)
-          false
-        }
-        override def spill(): Long = 0L
-        override private[spill] def doClose(): Unit = ()
+  test("growth denied by the raw arena spills only the growing partial file") {
+    withRawBudget(256, pinned = 1024) {
+      val peerFile = File.createTempFile("test-growth-peer-", ".tmp")
+      val file = File.createTempFile("test-growth-refusal-", ".tmp")
+      withResource(SpillablePartialFileHandle.createMemoryWithSpill(64, 256, 0.5, peerFile)) {
+        peer =>
+          peer.write(3)
+          peer.finishWrite()
+          withResource(SpillablePartialFileHandle.createMemoryWithSpill(64, 256, 0.5, file,
+            capacityHintProvider = Some((_, required) => required))) { handle =>
+            val payload = Array.tabulate[Byte](192)(_.toByte)
+            // 128 + 192 is below the aggregate threshold, but exceeds the raw arena.
+            handle.write(payload, 0, 16)
+            handle.write(payload, 16, 176)
+            assert(handle.isSpilled && !peer.isSpilled && hostStore.totalSize == 64L)
+            assertPayload(handle, payload)
+          }
       }
-
-      try {
-        SpillFramework.stores.hostStore.trackNoSpill(probeHandle)
-        val bothInExpand = new CyclicBarrier(2)
-        val errorA = new AtomicReference[Throwable](null)
-        val errorB = new AtomicReference[Throwable](null)
-        val chunk = new Array[Byte](256 * 1024)
-        Arrays.fill(chunk, 0x3c.toByte)
-
-        handleA = SpillablePartialFileHandle.createMemoryWithSpill(
-          initialCapacity = 64 * 1024,
-          maxBufferSize = 384 * 1024,
-          memoryThreshold = 0.99,
-          spillFile = tempFileA,
-          capacityHintProvider = Some((_, required) => {
-            bothInExpand.await(5, TimeUnit.SECONDS)
-            required
-          }))
-        handleB = SpillablePartialFileHandle.createMemoryWithSpill(
-          initialCapacity = 64 * 1024,
-          maxBufferSize = 384 * 1024,
-          memoryThreshold = 0.99,
-          spillFile = tempFileB,
-          capacityHintProvider = Some((_, required) => {
-            bothInExpand.await(5, TimeUnit.SECONDS)
-            required
-          }))
-
-        threadA = new Thread(() => {
-          try {
-            handleA.write(chunk, 0, chunk.length)
-          } catch {
-            case t: Throwable => errorA.set(t)
-          }
-        }, "partial-file-concurrent-expand-a")
-        threadB = new Thread(() => {
-          try {
-            handleB.write(chunk, 0, chunk.length)
-          } catch {
-            case t: Throwable => errorB.set(t)
-          }
-        }, "partial-file-concurrent-expand-b")
-
-        threadA.setDaemon(true)
-        threadB.setDaemon(true)
-        threadA.start()
-        threadB.start()
-        threadA.join(10000)
-        threadB.join(10000)
-        assert(!threadA.isAlive, "threadA hung during concurrent expansion under tight host budget")
-        assert(!threadB.isAlive, "threadB hung during concurrent expansion under tight host budget")
-        assert(errorA.get() == null, s"threadA failed: ${errorA.get()}")
-        assert(errorB.get() == null, s"threadB failed: ${errorB.get()}")
-
-        assert(handleA.isSpilled && handleB.isSpilled,
-          s"both handles must spill when 64 KiB + 256 KiB > 288 KiB budget " +
-            s"(spilledA=${handleA.isSpilled}, spilledB=${handleB.isSpilled})")
-        assert(
-          spillSelectionThreads.contains(threadA.getId) &&
-            spillSelectionThreads.contains(threadB.getId),
-          s"expected both expansion threads to invoke host-spill selection, " +
-            s"observed threads=$spillSelectionThreads")
-
-        handleA.finishWrite()
-        handleB.finishWrite()
-        assert(handleA.getTotalBytesWritten == chunk.length)
-        assert(handleB.getTotalBytesWritten == chunk.length)
-      } finally {
-        Option(threadA).foreach { t =>
-          t.interrupt()
-          t.join(5000)
-        }
-        Option(threadB).foreach { t =>
-          t.interrupt()
-          t.join(5000)
-        }
-        try {
-          SpillFramework.removeFromHostStore(probeHandle)
-        } catch {
-          case _: Exception =>
-        }
-        val workersStopped = !Option(threadA).exists(_.isAlive) &&
-          !Option(threadB).exists(_.isAlive)
-        if (workersStopped) {
-          Option(handleA).foreach { h =>
-            try { h.close() } catch { case _: Exception => }
-          }
-          Option(handleB).foreach { h =>
-            try { h.close() } catch { case _: Exception => }
-          }
-          if (tempFileA.exists()) {
-            tempFileA.delete()
-          }
-          if (tempFileB.exists()) {
-            tempFileB.delete()
-          }
-        } else {
-          // Unregister handles from hostStore without acquiring their monitors so afterEach()
-          // SpillFramework.shutdown() -> hostStore.close() cannot hang on a deadlocked worker.
-          Option(handleA).foreach { h =>
-            try { SpillFramework.removeFromHostStore(h) } catch { case _: Exception => }
-          }
-          Option(handleB).foreach { h =>
-            try { SpillFramework.removeFromHostStore(h) } catch { case _: Exception => }
-          }
-        }
-      }
-    } finally {
-      HostAlloc.initialize(-1)
     }
   }
 
@@ -1192,6 +1071,215 @@ class SpillablePartialFileHandleSuite
         }
       } finally {
         cleanupHandleAfterWorkers(handle, tempFile, writerThread)
+      }
+    }
+  }
+
+  private def assertPayload(handle: SpillablePartialFileHandle, payload: Array[Byte]): Unit = {
+    handle.finishWrite()
+    val actual = new Array[Byte](payload.length)
+    assert(handle.getTotalBytesWritten == payload.length)
+    assert(handle.readAt(0L, actual, 0, actual.length) == actual.length)
+    assert(actual.sameElements(payload))
+  }
+
+  test("growth rejects a projected peak equal to the threshold") {
+    withRawBudget(512) {
+      val file = File.createTempFile("test-peak-", ".tmp")
+      withResource(SpillablePartialFileHandle.createMemoryWithSpill(64, 256, 0.5, file,
+        syncWrites = true, capacityHintProvider = Some((_, required) => required))) { handle =>
+        val payload = Array.tabulate[Byte](192)(_.toByte)
+        assert(hostStore.totalSize == 64L)
+        handle.write(payload, 0, 16)
+        handle.write(payload, 16, 176)
+        assert(handle.isSpilled && hostStore.totalSize == 0L)
+        assertPayload(handle, payload)
+      }
+    }
+  }
+
+  test("growth keeps the exact-size allocation when only the hint cannot fit") {
+    // With no pinned budget, the hint fails projection. With pinned budget, only raw refuses it.
+    for (pinned <- Seq(0, 1024)) {
+      withRawBudget(512, pinned) {
+        val file = File.createTempFile("test-hint-", ".tmp")
+        withResource(SpillablePartialFileHandle.createMemoryWithSpill(64, 512, 0.5, file,
+          capacityHintProvider = Some((_, _) => 512L))) { handle =>
+          val payload = Array.tabulate[Byte](128)(_.toByte)
+          handle.write(payload, 0, 16)
+          handle.write(payload, 16, 112)
+          assert(!handle.isSpilled && hostStore.totalSize == 128L)
+          assertPayload(handle, payload)
+        }
+      }
+    }
+  }
+
+  test("invalid initial capacities are rejected before native allocation") {
+    withRawBudget(4L * Int.MaxValue) {
+      val file = File.createTempFile("test-invalid-capacity-", ".tmp")
+      try {
+        withResource(mockStatic(classOf[HostMemoryBuffer], (invocation: InvocationOnMock) => {
+          if (invocation.getMethod.getName == "allocateRaw") fail("invalid buffer was allocated")
+          invocation.callRealMethod()
+        })) { _ =>
+          for ((initial, max) <- Seq(0L -> 64L, 65L -> 64L,
+              (Int.MaxValue.toLong + 1L) -> Long.MaxValue)) {
+            assert(SpillablePartialFileHandle.tryCreateMemoryWithSpill(initial, max, 0.5, file)
+              .isEmpty)
+            assertThrows[IllegalArgumentException] {
+              SpillablePartialFileHandle.createMemoryWithSpill(initial, max, 0.5, file)
+            }
+          }
+        }
+        assert(hostStore.numHandles == 0 && HostAlloc.getUsageRatio() == 0.0)
+      } finally {
+        file.delete()
+      }
+    }
+  }
+
+  for (afterSwap <- Seq(false, true)) {
+    test(s"store close fences growth and frees both allocations (after swap: $afterSwap)") {
+      withRawBudget(1024) {
+        val store = hostStore
+        val file = File.createTempFile("test-swap-shutdown-", ".tmp")
+        val growing = new CountDownLatch(1)
+        val resume = new CountDownLatch(1)
+        def pauseGrowth(): Unit = {
+          growing.countDown()
+          assert(resume.await(5, TimeUnit.SECONDS))
+        }
+        val handle = SpillablePartialFileHandle.createMemoryWithSpill(64, 256, 0.99, file,
+          capacityHintProvider = Some((_, required) => {
+            if (!afterSwap) pauseGrowth()
+            required
+          }))
+        val (writer, writeResult) = worker("growth-writer")(
+          handle.write(new Array[Byte](128), 0, 128))
+        val (closer, closeResult) = worker("growth-shutdown")(store.close())
+        try {
+          val old = store.handlesInSpillOrder().next()
+          if (afterSwap) {
+            HostAlloc.addEventHandler(old.host.get.asInstanceOf[HostMemoryBuffer],
+              new MemoryBuffer.EventHandler {
+                override def onClosed(refCount: Int): Unit = {
+                  assert(refCount == 0)
+                  pauseGrowth()
+                }
+              })
+          }
+          writer.start()
+          assert(growing.await(5, TimeUnit.SECONDS))
+          val tracked = store.handlesInSpillOrder().next()
+          assert((tracked ne old) == afterSwap)
+          assert(store.totalSize == (if (afterSwap) 128L else 64L))
+          closer.start()
+          waitUntil(closer.getState == Thread.State.WAITING,
+            "store close did not wait for growth")
+          resume.countDown()
+          if (afterSwap) {
+            writeResult.get(5, TimeUnit.SECONDS)
+          } else {
+            val failure = intercept[ExecutionException](writeResult.get(5, TimeUnit.SECONDS))
+            assert(failure.getCause.isInstanceOf[IllegalStateException])
+            assert(failure.getCause.getMessage.contains("closed"))
+          }
+          closeResult.get(5, TimeUnit.SECONDS)
+          assert(handle.isPhysicallyClosed && !file.exists())
+          assert(SpillablePartialFileHandle.tryCreateMemoryWithSpill(64, 256, 0.5, file).isEmpty)
+          assert(store.numHandles == 0 && store.totalSize == 0L)
+          assert(HostAlloc.getUsageRatio() == 0.0)
+        } finally {
+          resume.countDown()
+          cleanupHandleAfterWorkers(handle, file, writer, closer)
+        }
+      }
+    }
+  }
+
+  for (pressureFails <- Seq(false, true)) {
+    test(s"commit waits for partial pressure output (pressure fails: $pressureFails)") {
+      val file = File.createTempFile("test-partial-commit-", ".tmp")
+      val handle = SpillablePartialFileHandle.createMemoryWithSpill(64, 64, 0.5, file)
+      val payload = Array[Byte](1, 5, 7)
+      val opened = new CountDownLatch(1)
+      val resume = new CountDownLatch(1)
+      val (pressure, spillResult) = worker("partial-pressure-spill")(hostStore.spill(1L))
+      val (committer, commitResult) = worker("partial-commit")(handle.spillForCommit())
+      try {
+        handle.write(payload, 0, payload.length)
+        handle.finishWrite()
+        assert(!handle.isFileOnly && !handle.isSpilled)
+
+        val firstOpen = new AtomicBoolean(true)
+        val failure = new IOException("injected partial spill failure")
+        handle.openOutput = (file, append) => {
+          if (firstOpen.getAndSet(false)) new FileOutputStream(file, append) {
+            override def getChannel(): FileChannel = {
+              val channel = super.getChannel()
+              assert(channel.write(ByteBuffer.wrap(payload, 0, 1)) == 1)
+              if (pressureFails) {
+                assert(channel.write(ByteBuffer.wrap(Array[Byte](42)), payload.length) == 1)
+              }
+              opened.countDown()
+              assert(resume.await(5, TimeUnit.SECONDS))
+              if (pressureFails) throw failure
+              channel.position(0L)
+              channel
+            }
+          } else new FileOutputStream(file, append)
+        }
+        pressure.start()
+        assert(opened.await(5, TimeUnit.SECONDS))
+        assert(file.length() != payload.length)
+        committer.start()
+        waitUntil(commitResult.isDone || committer.getState == Thread.State.WAITING,
+          "commit did not reach the pressure-spill fence")
+        assert(!commitResult.isDone)
+        resume.countDown()
+        if (pressureFails) {
+          assert(intercept[ExecutionException](spillResult.get(5, TimeUnit.SECONDS))
+            .getCause eq failure)
+        } else {
+          assert(spillResult.get(5, TimeUnit.SECONDS) == 64L)
+        }
+        assert(commitResult.get(5, TimeUnit.SECONDS) == (if (pressureFails) 3L else 0L))
+        assert(Files.readAllBytes(file.toPath).sameElements(payload))
+        assert(hostStore.numHandles == 0)
+      } finally {
+        resume.countDown()
+        cleanupHandleAfterWorkers(handle, file, pressure, committer)
+      }
+    }
+  }
+
+  for (buffered <- Seq(false, true)) {
+    test(s"failed final force keeps data unfinished (write-time spill: $buffered)") {
+      val file = File.createTempFile("test-final-force-", ".tmp")
+      val partial = if (buffered) {
+        SpillablePartialFileHandle.createMemoryWithSpill(64, 64, 0.5, file, syncWrites = true)
+      } else {
+        SpillablePartialFileHandle.createFileOnly(file, syncWrites = true)
+      }
+      withResource(partial) { handle =>
+        val payload = Array.tabulate[Byte](128)(_.toByte)
+        handle.openOutput = (file, append) => {
+          if (append) new FileOutputStream(file, true) {
+            override def getChannel(): FileChannel = {
+              assert(getFD.valid() && Files.readAllBytes(file.toPath).sameElements(payload))
+              val channel = super.getChannel()
+              channel.close()
+              channel
+            }
+          } else new FileOutputStream(file)
+        }
+        handle.write(payload, 0, 16)
+        handle.write(payload, 16, 112)
+        assert(handle.isFileOnly == !buffered && handle.isSpilled == buffered)
+        val failure = intercept[ClosedChannelException](handle.finishWrite())
+        assert(intercept[ClosedChannelException](handle.finishWrite()) eq failure)
+        assertThrows[IllegalStateException](handle.readAt(0L, new Array[Byte](1), 0, 1))
       }
     }
   }
