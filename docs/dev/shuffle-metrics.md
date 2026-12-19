@@ -12,8 +12,11 @@ log.  This document explains how to interpret and aggregate these events.
 
 ## Event Format
 
-Each executor posts its own event when it cleans up shuffle data. A single shuffle may have
-multiple events in the eventlog (one per executor that participated in the shuffle write).
+The driver logs each executor's reported cleanup measurements for its published map outputs.
+A shuffle can have multiple events. An executor that only published empty outputs reports zero
+bytes; an executor without a measurement does not produce an event. In particular, a missing event
+does not imply zero bytes or prove that the executor did not participate. The event has no executor
+or task attempt ID, so it cannot establish complete coverage or identify retries.
 
 Event format in eventlog (JSON):
 ```json
@@ -35,10 +38,11 @@ which point task metrics are no longer updatable.
 |-------|-------------|
 | `shuffleId` | The Spark shuffle ID |
 | `bytesFromMemory` | Bytes kept in memory and never written to disk (actual disk I/O savings) |
-| `bytesFromDisk` | Bytes spilled to disk due to memory pressure |
+| `bytesFromDisk` | Bytes spilled or written directly to disk |
 
-The sum of `bytesFromMemory` across all events should approximately match the total
-"Shuffle Bytes Written" reported in task metrics.
+For the covered outputs, `bytesFromMemory + bytesFromDisk` is the total measured volume, while
+`bytesFromMemory` alone is the measured disk savings. Do not equate event totals with the Spark task
+metrics for an application: the events may not cover all outputs, and task metrics track attempts.
 
 ## Aggregating Events
 
@@ -59,7 +63,8 @@ The cleanup mechanism uses a polling model where executors poll the driver every
 For short-running applications or scripts, the session may exit before executors have a
 chance to poll and report their statistics.
 
-To ensure all events are captured, add a short delay before exiting:
+To give executors more time to report, add a short delay before exiting. This does not guarantee
+that all events are captured:
 
 ```scala
 // After your last query completes

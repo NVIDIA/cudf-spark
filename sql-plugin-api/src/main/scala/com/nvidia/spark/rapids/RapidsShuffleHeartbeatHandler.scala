@@ -47,7 +47,7 @@ trait RapidsShuffleHeartbeatHandler {
 // ============================================================================
 
 /**
- * Statistics for a single shuffle cleanup operation.
+ * Statistics or an acknowledgment for a single shuffle cleanup operation.
  *
  * @param shuffleId the shuffle ID that was cleaned up
  * @param bytesFromMemory bytes that were read from memory (never spilled to disk)
@@ -55,6 +55,7 @@ trait RapidsShuffleHeartbeatHandler {
  * @param numExpansions number of buffer expansions that occurred
  * @param numSpills number of buffers that were spilled to disk
  * @param numForcedFileOnly number of buffers that used forced file-only mode
+ * @param acknowledgmentOnly no statistics were collected; only acknowledge the cleanup request
  */
 case class ShuffleCleanupStats(
     shuffleId: Int,
@@ -62,7 +63,13 @@ case class ShuffleCleanupStats(
     bytesFromDisk: Long,
     numExpansions: Int = 0,
     numSpills: Int = 0,
-    numForcedFileOnly: Int = 0) extends Serializable
+    numForcedFileOnly: Int = 0,
+    acknowledgmentOnly: Boolean = false) extends Serializable
+
+object ShuffleCleanupStats {
+  private[rapids] def acknowledgment(shuffleId: Int): ShuffleCleanupStats =
+    ShuffleCleanupStats(shuffleId, 0, 0, acknowledgmentOnly = true)
+}
 
 /**
  * Executor polls driver for shuffles that need to be cleaned up.
