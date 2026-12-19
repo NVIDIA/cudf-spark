@@ -117,11 +117,16 @@ final class UcxPartitionFrameCoalescer[T <: AutoCloseable](
   }
 }
 
-/** Per-peer and global in-flight byte/chunk credit controller for UCX streaming shuffle. */
+/** One chunk credit counts one outstanding send (frame), not its constituent fragments.
+ * Aligned data and wire metadata have separate budgets, so a full data frame still fits.
+ * Predicate-only cancellation is observed on the next wakeup or fallback poll. */
 final class RapidsUcxStreamingChunkController(
     val maxPeerInFlightBytes: Long = 64L << 20, val maxTotalInFlightBytes: Long = 256L << 20,
     val maxPeerInFlightChunks: Int = 8, val pollIntervalMs: Long = 25L,
-    nanoClock: () => Long = () => System.nanoTime()) extends AutoCloseable {
+    nanoClock: () => Long = () => System.nanoTime(),
+    val maxInFlightChunks: Int = 32, val maxInFlightMetaBytes: Long = 8L << 20)
+    extends AutoCloseable {
+  require(maxInFlightChunks > 0 && maxInFlightMetaBytes > 0L)
   require(maxPeerInFlightBytes > 0L && maxTotalInFlightBytes >= maxPeerInFlightBytes &&
     maxPeerInFlightChunks > 0 && pollIntervalMs > 0L,
     s"Invalid limits: peer=$maxPeerInFlightBytes, total=$maxTotalInFlightBytes")
@@ -129,12 +134,13 @@ final class RapidsUcxStreamingChunkController(
   private val peers = LongMap.empty[PeerState]
   private val lock = new Object()
   private var totalBytes = 0L
+  private var totalMetaBytes = 0L
   private var totalChunks = 0
   private var closed = false
   private var failureCause: Throwable = _
 
   final class CreditLease private[RapidsUcxStreamingChunkController] (
-      val peerId: Long, val reservedBytes: Long) extends AutoCloseable {
+      val peerId: Long, val reservedBytes: Long, val wireMetaBytes: Int) extends AutoCloseable {
     private var released = false
     override def close(): Unit = lock.synchronized {
       if (!released) {
@@ -144,6 +150,7 @@ final class RapidsUcxStreamingChunkController(
         peer.chunks -= 1
         if (peer.chunks == 0) peers.remove(peerId)
         totalBytes -= reservedBytes
+        totalMetaBytes -= wireMetaBytes
         totalChunks -= 1
         lock.notifyAll()
       }
@@ -151,25 +158,30 @@ final class RapidsUcxStreamingChunkController(
   }
 
   def totalBytesInFlight: Long = lock.synchronized(totalBytes)
+  def totalMetaBytesInFlight: Long = lock.synchronized(totalMetaBytes)
   def totalChunksInFlight: Int = lock.synchronized(totalChunks)
   def peerBytesInFlight(id: Long): Long = lock.synchronized(peers.get(id).fold(0L)(_.bytes))
   def peerChunksInFlight(id: Long): Int = lock.synchronized(peers.get(id).fold(0)(_.chunks))
 
-  def tryAcquireCredit(peerId: Long, bytes: Long): Option[CreditLease] = lock.synchronized {
+  def tryAcquireCredit(peerId: Long, bytes: Long,
+      wireMetaBytes: Int = 0): Option[CreditLease] = lock.synchronized {
+    require(wireMetaBytes >= 0 && wireMetaBytes <= maxInFlightMetaBytes)
     require(bytes >= 0L && bytes <= maxPeerInFlightBytes, s"Invalid credit request: $bytes")
     if (failureCause != null) {
       throw new IllegalStateException("UCX streaming chunk controller failed", failureCause)
     }
     if (closed) throw new IllegalStateException("UCX streaming chunk controller is closed")
-    if (totalBytes > maxTotalInFlightBytes - bytes || peers.get(peerId).exists(p =>
+    if (totalChunks >= maxInFlightChunks || totalMetaBytes > maxInFlightMetaBytes - wireMetaBytes ||
+        totalBytes > maxTotalInFlightBytes - bytes || peers.get(peerId).exists(p =>
         p.chunks >= maxPeerInFlightChunks || p.bytes > maxPeerInFlightBytes - bytes)) {
       None
     } else {
-      val lease = Some(new CreditLease(peerId, bytes))
+      val lease = Some(new CreditLease(peerId, bytes, wireMetaBytes))
       val peer = peers.getOrElseUpdate(peerId, new PeerState())
       peer.bytes += bytes
       peer.chunks += 1
       totalBytes += bytes
+      totalMetaBytes += wireMetaBytes
       totalChunks += 1
       lease
     }
@@ -177,7 +189,7 @@ final class RapidsUcxStreamingChunkController(
 
   def acquireCredit(
       peerId: Long, bytes: Long, timeoutMs: Long, isCancelled: () => Boolean = () => false,
-      onBlocked: () => Unit = () => ()): CreditLease = {
+      onBlocked: () => Unit = () => (), wireMetaBytes: Int = 0): CreditLease = {
     require(timeoutMs >= 0L)
     val start = nanoClock()
     val timeout = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
@@ -191,7 +203,7 @@ final class RapidsUcxStreamingChunkController(
         if (blocked && remaining <= 0L) {
           throw new TimeoutException(s"Timed out after ${timeoutMs}ms for $bytes B (peer $peerId)")
         }
-        val lease = tryAcquireCredit(peerId, bytes)
+        val lease = tryAcquireCredit(peerId, bytes, wireMetaBytes)
         if (blocked && lease.isEmpty) {
           TimeUnit.NANOSECONDS.timedWait(lock, math.min(poll, remaining))
         }
@@ -213,8 +225,8 @@ final class RapidsUcxStreamingChunkController(
       peerId: Long, frame: UcxStreamingFrame[T], timeoutMs: Long,
       isCancelled: () => Boolean = () => false, onBlocked: () => Unit = () => ())(
       send: (UcxStreamingFrame[T], CreditLease) => R): R = closeOnExcept(frame) { f =>
-    closeOnExcept(acquireCredit(peerId, f.alignedDataBytes, timeoutMs, isCancelled, onBlocked))(
-      lease => send(f, lease))
+    closeOnExcept(acquireCredit(peerId, f.alignedDataBytes, timeoutMs, isCancelled, onBlocked,
+      f.wireMetaBytes))(lease => send(f, lease))
   }
 
   def fail(cause: Throwable): Unit = lock.synchronized {

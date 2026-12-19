@@ -16,14 +16,18 @@
 
 package com.nvidia.spark.rapids.shuffle.ucx
 
-import java.util.concurrent.{CountDownLatch, Executors, TimeoutException, TimeUnit}
-import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import java.util.concurrent.{CompletableFuture, ExecutionException, Executors, TimeoutException,
+  TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 
 import scala.collection.mutable.ArrayBuffer
 
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.shuffle.ucx.RapidsUcxStreamingChunkController.computeSliceRanges
+import org.scalatest.concurrent.Eventually.eventually
+import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Seconds, Span}
 
 class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
   private final class TrackedResource extends AutoCloseable {
@@ -96,28 +100,102 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
     assert(slices.forall(_.closes.get() == 1))
   }
 
-  test("per-peer and global credit backpressure isolates peers and unblocks on lease close") {
-    val pool = Executors.newSingleThreadExecutor()
-    try {
-      withResource(new RapidsUcxStreamingChunkController(1024L, 1536L, 2, 5L)) { ctrl =>
-        val p1Lease1 = ctrl.acquireCredit(peerId = 1L, bytes = 1024L, timeoutMs = 1000L)
-        val blocked = new CountDownLatch(1)
-        val fut = pool.submit[ctrl.CreditLease](() =>
-          ctrl.acquireCredit(1L, 512L, 5000L, onBlocked = () => blocked.countDown()))
-        assert(blocked.await(5, TimeUnit.SECONDS))
-        withResource(ctrl.acquireCredit(peerId = 2L, bytes = 512L, timeoutMs = 1000L)) { _ =>
-          assertResult((1536L, 1))(ctrl.totalBytesInFlight -> ctrl.peerChunksInFlight(1L))
-          assert(ctrl.tryAcquireCredit(peerId = 3L, bytes = 256L).isEmpty)
+  test("ten peers cannot exceed the global send limit with metadata-only frames") {
+    withResource(new RapidsUcxStreamingChunkController(512L, 512L, 1,
+        maxInFlightChunks = 3, maxInFlightMetaBytes = 4 * 532L)) { ctrl =>
+      val parts = Array.fill(10)(chunk(0L, 496))
+      withResource(new UcxPartitionFrameCoalescer[TrackedResource](1, 0L, 512L)) { c =>
+        withResource(ArrayBuffer.empty[AutoCloseable]) { sent =>
+          parts.zipWithIndex.foreach { case (part, peer) =>
+            def dispatch(): Unit = c.offer(part) { frame =>
+              ctrl.dispatchWithCredit(peer, frame, 0L) { (f, lease) =>
+                sent += f += lease
+              }
+            }
+            if (peer < 3) dispatch() else intercept[TimeoutException](dispatch())
+          }
+          assertResult((3, 0L, 3 * 532L))(
+            (ctrl.totalChunksInFlight, ctrl.totalBytesInFlight, ctrl.totalMetaBytesInFlight))
+          assert(parts.take(3).forall(_.payload.closes.get == 0))
+          assert(parts.drop(3).forall(_.payload.closes.get == 1))
+          ctrl.fail(new RuntimeException("asynchronous send failed"))
         }
-        p1Lease1.close()
-        p1Lease1.close()
-        withResource(fut.get(5, TimeUnit.SECONDS)) { _ =>
-          assert(ctrl.peerBytesInFlight(1L) == 512L)
-        }
-        assertResult((0L, 0))(ctrl.totalBytesInFlight -> ctrl.totalChunksInFlight)
+        assert(parts.forall(_.payload.closes.get == 1))
+        assertResult((0, 0L))(ctrl.totalChunksInFlight -> ctrl.totalMetaBytesInFlight)
       }
-    } finally {
-      pool.shutdownNow()
+    }
+  }
+
+  test("empty end and mixed frames reserve wire headers separately from aligned data") {
+    intercept[IllegalArgumentException](
+      new RapidsUcxStreamingChunkController(maxInFlightChunks = 0))
+    intercept[IllegalArgumentException](
+      new RapidsUcxStreamingChunkController(maxInFlightMetaBytes = 0L))
+    withResource(new RapidsUcxStreamingChunkController(512L, 512L, 1,
+        maxInFlightMetaBytes = 64L)) { ctrl =>
+      Seq(-1, 65).foreach { n =>
+        intercept[IllegalArgumentException](ctrl.tryAcquireCredit(1L, 0L, n))
+      }
+      withResource(new UcxPartitionFrameCoalescer[TrackedResource](1, 512L, 512L)) { c =>
+        ctrl.dispatchWithCredit(1L, c.flush(atEnd = true).get, 0L) { (end, lease) =>
+          withResource(Seq[AutoCloseable](end, lease)) { _ =>
+            assertResult(20L)(ctrl.totalMetaBytesInFlight)
+            assert(ctrl.tryAcquireCredit(2L, 0L, 45).isEmpty)
+            val mixed = chunk(511L)
+            c.offer(mixed) { frame =>
+              ctrl.dispatchWithCredit(2L, frame, 0L) { (f, l) =>
+                withResource(Seq[AutoCloseable](f, l)) { _ =>
+                  assertResult((512L, 64L))(ctrl.totalBytesInFlight -> ctrl.totalMetaBytesInFlight)
+                  assert(ctrl.tryAcquireCredit(3L, 1L).isEmpty)
+                }
+              }
+            }
+            assert(mixed.payload.closes.get == 1)
+          }
+        }
+        assertResult(0L)(ctrl.totalMetaBytesInFlight)
+      }
+    }
+  }
+
+  Seq("release", "fail", "close", "cancel").foreach { action =>
+    test(s"parked acquireCredit waiter observes $action") {
+      val pool = Executors.newSingleThreadExecutor()
+      val poll = if (action == "cancel") 100L else 60000L
+      try withResource(new RapidsUcxStreamingChunkController(1024L, 1536L, 2, poll)) { ctrl =>
+        val held = ctrl.acquireCredit(1L, 1024L, 0L)
+        val blocked = new CompletableFuture[Thread]()
+        val cancelled = new AtomicBoolean()
+        val fut = pool.submit[ctrl.CreditLease](() => ctrl.acquireCredit(1L, 512L, 60000L,
+          () => cancelled.get(), () => blocked.complete(Thread.currentThread())))
+        val waiter = blocked.get(5, TimeUnit.SECONDS)
+        eventually(Timeout(Span(5, Seconds))) {
+          assert(waiter.getState == Thread.State.TIMED_WAITING)
+        }
+        val failure = new RuntimeException("send failed")
+        val start = System.nanoTime()
+        action match {
+          case "release" => held.close()
+          case "fail" => ctrl.fail(failure)
+          case "close" => ctrl.close()
+          case "cancel" => cancelled.set(true)
+        }
+        def result(): ctrl.CreditLease = {
+          val deadline = start + TimeUnit.MILLISECONDS.toNanos(500L)
+          fut.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
+        }
+        def error(): Throwable = intercept[ExecutionException](result()).getCause
+        action match {
+          case "release" => withResource(result())(_ => assert(ctrl.peerBytesInFlight(1L) == 512L))
+          case "fail" => assert(error().getCause eq failure)
+          case "close" => assert(error().isInstanceOf[IllegalStateException])
+          case "cancel" => assert(error().isInstanceOf[InterruptedException])
+        }
+        held.close()
+        assertResult((0L, 0))(ctrl.totalBytesInFlight -> ctrl.totalChunksInFlight)
+      } finally {
+        pool.shutdownNow()
+      }
     }
   }
 
@@ -141,7 +219,8 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
         c.dispatchWithCredit(1L, fFrame, 100L)((_, _) => throw new IllegalStateException("fail"))
       }
       assert(fFrame.chunks.head.payload.closes.get() == 1)
-      assertResult((0L, 0))(c.totalBytesInFlight -> c.totalChunksInFlight)
+      assertResult((0L, 0, 0L))(
+        (c.totalBytesInFlight, c.totalChunksInFlight, c.totalMetaBytesInFlight))
       c.fail(new RuntimeException("peer reset"))
       intercept[IllegalStateException](c.tryAcquireCredit(1L, 64L))
     }
