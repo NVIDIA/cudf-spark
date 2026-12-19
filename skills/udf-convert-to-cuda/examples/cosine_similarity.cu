@@ -12,13 +12,13 @@
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda/std/cmath>
+#include <cuda/stream>
 
-#include <thrust/iterator/counting_iterator.h>
 #include <thrust/logical.h>
 #include <thrust/transform.h>
 
@@ -35,7 +35,6 @@ struct cosine_similarity_functor {
     auto const v1_start_idx = v1_offsets[row_idx];
     auto const v1_num_elems = v1_offsets[row_idx + 1] - v1_start_idx;
     auto const v2_start_idx = v2_offsets[row_idx];
-    auto const v2_num_elems = v2_offsets[row_idx + 1] - v2_start_idx;
 
     double magnitude1 = 0;
     double magnitude2 = 0;
@@ -55,8 +54,8 @@ struct cosine_similarity_functor {
 
 std::unique_ptr<cudf::column> cosine_similarity(cudf::lists_column_view const& lv1,
                                                 cudf::lists_column_view const& lv2,
-                                                rmm::cuda_stream_view stream,
-                                                rmm::device_async_resource_ref mr)
+                                                cuda::stream_ref stream,
+                                                cuda::mr::resource_ref<cuda::mr::device_accessible> mr)
 {
   if (!cudf::have_same_types(lv1.child(), lv2.child()) ||
       lv1.child().type().id() != cudf::type_id::FLOAT32) {
@@ -81,8 +80,8 @@ std::unique_ptr<cudf::column> cosine_similarity(cudf::lists_column_view const& l
 
   bool const are_offsets_equal =
     thrust::all_of(rmm::exec_policy_nosync(stream),
-                   thrust::make_counting_iterator<cudf::size_type>(0),
-                   thrust::make_counting_iterator<cudf::size_type>(row_count),
+                   cuda::counting_iterator<cudf::size_type>{0},
+                   cuda::counting_iterator<cudf::size_type>{row_count},
                    [lv1_offsets_ptr, lv2_offsets_ptr, lv1_null_mask, lv2_null_mask]
                    __device__(cudf::size_type idx) -> bool {
                      bool const lv1_is_null =
@@ -99,21 +98,21 @@ std::unique_ptr<cudf::column> cosine_similarity(cudf::lists_column_view const& l
     throw std::invalid_argument("input list lengths do not match for every row");
   }
 
-  rmm::device_uvector<float> float_results(row_count, stream, mr);
+  auto [null_mask, null_count] =
+    cudf::bitmask_and(cudf::table_view({lv1.parent(), lv2.parent()}), stream, mr);
+  auto result = cudf::make_numeric_column(cudf::data_type{cudf::type_id::FLOAT32},
+                                          row_count,
+                                          std::move(null_mask),
+                                          null_count,
+                                          stream,
+                                          mr);
   thrust::transform(rmm::exec_policy_nosync(stream),
-                    thrust::make_counting_iterator<cudf::size_type>(0),
-                    thrust::make_counting_iterator<cudf::size_type>(row_count),
-                    float_results.data(),
+                    cuda::counting_iterator<cudf::size_type>{0},
+                    cuda::counting_iterator<cudf::size_type>{row_count},
+                    result->mutable_view().data<float>(),
                     cosine_similarity_functor({lv1.child().data<float>(),
                                                lv2.child().data<float>(),
                                                lv1.offsets().data<int32_t>(),
                                                lv2.offsets().data<int32_t>()}));
-
-  auto [null_mask, null_count] =
-    cudf::bitmask_and(cudf::table_view({lv1.parent(), lv2.parent()}), stream, mr);
-  return std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::FLOAT32},
-                                        row_count,
-                                        float_results.release(),
-                                        std::move(null_mask),
-                                        null_count);
+  return result;
 }
