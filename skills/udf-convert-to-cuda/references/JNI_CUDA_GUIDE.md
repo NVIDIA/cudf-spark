@@ -88,7 +88,7 @@ Start with libcudf column APIs before writing custom kernels. Use custom CUDA ke
 
 ### Useful Patterns
 
-- `cuda::device_buffer<T>` (`<cuda/buffer>`): temporary device buffers for intermediate scratch data (prefer libcudf column factories such as `cudf::make_numeric_column(...)` for returned columns)
+- `rmm::device_uvector<T>`: temporary device output buffers that can be released into a `cudf::column`
 - `rmm::exec_policy_nosync(stream)`: pass the intended CUDA stream to Thrust algorithms (prefer the `_nosync` variant unless you need an implicit host-device sync)
 - `cudf::make_empty_column(...)`: return correctly typed empty outputs
 - `cudf::make_numeric_column(...)`: allocate fixed-width output columns with a null mask
@@ -101,20 +101,16 @@ Start with libcudf column APIs before writing custom kernels. Use custom CUDA ke
 ### Memory Allocation
 
 - All device allocations must go through the active RMM memory resource.
-- Use libcudf factories, `cuda::device_buffer<T>`, or a memory resource for allocation; avoid direct calls to `cudaMalloc`, `cudaMallocAsync`, or other ad hoc device allocators.
+- Use libcudf factories, RMM types such as `rmm::device_uvector<T>` and `rmm::device_buffer`, or a memory resource for allocation; avoid direct calls to `cudaMalloc`, `cudaMallocAsync`, or other ad hoc device allocators.
 - Use the output MR for returned columns when the API exposes one; use `cudf::get_current_device_resource_ref()` for short-lived temporary buffers.
 - Use pinned memory for large host buffers. Small CPU-only metadata may use normal C++ containers.
 
 Example allocating CUB scratch buffers through the current device's memory resource:
 
 ```cpp
-#include <cuda/buffer>
-#include <cstddef>
-
 size_t temp_storage_bytes = 0;
 cub::DeviceScan::InclusiveSum(nullptr, temp_storage_bytes, in, out, n, stream.get());
-cuda::device_buffer<std::byte> temp_storage(
-  stream, cudf::get_current_device_resource_ref(), temp_storage_bytes, cuda::no_init);
+rmm::device_buffer temp_storage(temp_storage_bytes, stream, cudf::get_current_device_resource_ref());
 cub::DeviceScan::InclusiveSum(temp_storage.data(), temp_storage_bytes, in, out, n, stream.get());
 ```
 
