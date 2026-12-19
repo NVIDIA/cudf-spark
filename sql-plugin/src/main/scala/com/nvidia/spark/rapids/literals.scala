@@ -46,22 +46,24 @@ import org.apache.spark.unsafe.types.UTF8String
 
 
 
-/** One executor owns one GPU. Publish only after RMM initialization, and drain before
- * leak checking. Each entry and each borrower own independent references.
+/** Borrowers use and release their reference on the calling thread's default stream.
+ * Keep PTDS eviction on that same stream, even if other borrowers outlive eviction.
  */
 private[rapids] object GpuScalarCache {
   private case class Key(device: Int, dataType: DataType, bits: Any)
-  private val entries = new util.LinkedHashMap[Key, Scalar](16, 0.75f, true)
+  private type Lru = util.LinkedHashMap[Key, Scalar]
+  // Thread IDs can be reused. Keep bounded owner identities until executor shutdown.
+  private val maxThreads = 64
+  private val caches = new util.IdentityHashMap[Thread, Lru]()
   @volatile private var capacity = 0
 
-  def initialize(maxEntries: Int): Unit = {
-    capacity = maxEntries
-  }
+  def initialize(maxEntries: Int): Unit = capacity = maxEntries
 
   def shutdown(): Unit = synchronized {
     capacity = 0
-    val retained = entries.values().asScala.toList
-    entries.clear()
+    val retained = caches.values().asScala.iterator.flatMap(_.values().asScala).toList
+    if (retained.nonEmpty) Cuda.deviceSynchronize()
+    caches.clear()
     retained.safeClose()
   }
 
@@ -69,38 +71,38 @@ private[rapids] object GpuScalarCache {
     if (capacity <= 0) {
       create
     } else {
+      val owner = if (Cuda.isPtdsEnabled) Thread.currentThread() else null
       val key = Key(Cuda.getDevice, t, bits)
+      var entries: Lru = null
       val hit = synchronized {
-        Option(entries.get(key)).map(_.incRefCount())
+        entries = if (capacity > 0 && caches.size() < maxThreads) {
+          caches.computeIfAbsent(owner, _ => new Lru(16, 0.75f, true))
+        } else {
+          caches.get(owner)
+        }
+        Option(entries).flatMap(m => Option(m.get(key))).map(_.incRefCount())
       }
       hit.getOrElse {
         // RMM may block or request a retry. Never allocate under the cache lock.
         withResource(create) { fresh =>
-          Cuda.DEFAULT_STREAM.sync()
           var evicted: Scalar = null
           val result = synchronized {
-            val selected = Option(entries.get(key)).getOrElse {
-              if (capacity > 0) {
+            // Shutdown may have detached the map while we were allocating.
+            if (entries == null || (entries ne caches.get(owner))) {
+              fresh.incRefCount()
+            } else {
+              Option(entries.get(key)).getOrElse {
                 closeOnExcept(fresh.incRefCount())(entries.put(key, _))
                 if (entries.size() > capacity) {
                   val oldest = entries.values().iterator()
                   evicted = oldest.next()
                   oldest.remove()
                 }
-              }
-              fresh
+                fresh
+              }.incRefCount()
             }
-            selected.incRefCount()
           }
-          closeOnExcept(result) { borrowed =>
-            if (evicted != null) {
-              // Earlier borrowers may still have reads queued on other default streams.
-              withResource(evicted) { _ =>
-                if (Cuda.isPtdsEnabled) Cuda.deviceSynchronize()
-              }
-            }
-            borrowed
-          }
+          closeOnExcept(result)(borrowed => withResource(evicted)(_ => borrowed))
         }
       }
     }
@@ -342,14 +344,11 @@ object GpuScalar extends Logging {
           s" for DecimalType, expecting Decimal, Int, Long, Double, String, BigDecimal, or " +
           s" java.math.BigDecimal")
       }
-      val unscaled = convertDecimalTo(dec, decType)
-      GpuScalarCache.get(t, unscaled) {
-        unscaled match {
-          case element: Int => Scalar.fromDecimal(-decType.scale, element)
-          case element: Long => Scalar.fromDecimal(-decType.scale, element)
-          case element: BigInteger => Scalar.fromDecimal(-decType.scale, element)
-          case _ => throw new IllegalArgumentException(s"Expecting Long, Int or BigInteger")
-        }
+      convertDecimalTo(dec, decType) match {
+        case n: Int => GpuScalarCache.get(t, n)(Scalar.fromDecimal(-decType.scale, n))
+        case n: Long => GpuScalarCache.get(t, n)(Scalar.fromDecimal(-decType.scale, n))
+        case n: BigInteger => GpuScalarCache.get(t, n)(Scalar.fromDecimal(-decType.scale, n))
+        case _ => throw new IllegalArgumentException(s"Expecting Long, Int or BigInteger")
       }
     case LongType => v match {
       case l: Long => GpuScalarCache.get(t, l)(Scalar.fromLong(l))
@@ -372,10 +371,10 @@ object GpuScalar extends Logging {
       // calculations. But cuDF native does not support these for timestamp type, needing to
       // cast to long type.
       case l: Long => timestampScalar(t, l)
-      case dateTime: OffsetDateTime =>
-        val instant = dateTime.toInstant
+      case t: OffsetDateTime =>
+        val instant = t.toInstant
         val micros = instant.getEpochSecond * 1000000L + instant.getNano / 1000L
-        timestampScalar(t, micros)
+        timestampScalar(TimestampType, micros)
       case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
         s" for TimestampType, expecting Long or OffsetDateTime")
     }

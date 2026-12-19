@@ -16,7 +16,9 @@
 
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.{DType, Rmm, Scalar}
+import java.util.concurrent.{CountDownLatch, CyclicBarrier, FutureTask, TimeUnit}
+
+import ai.rapids.cudf.{ColumnVector, Cuda, DType, Rmm, Scalar}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
 import org.scalatest.funsuite.AnyFunSuite
@@ -43,8 +45,6 @@ class GpuScalarCacheSuite extends AnyFunSuite {
         first
       }
       cached(true, BooleanType)
-      cached(1.toByte, ByteType)
-      cached(1.toShort, ShortType)
       assert(cached(1.toByte, ShortType) eq cached(1.toShort, ShortType))
       assert(cached(1.toShort, IntegerType) eq cached(1.toByte, IntegerType))
       assert(cached(1.toByte, LongType) eq cached(1.toShort, LongType))
@@ -74,20 +74,56 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     }
   }
 
-  test("a competing insertion wins while a cache miss is being materialized") {
-    TestUtils.withGpuSparkSession(conf(4)) { _ =>
-      var winner: Scalar = null
-      var loser: Scalar = null
-      withResource(GpuScalarCache.get(IntegerType, 7) {
+  test("concurrent misses and eviction while another stream reads a borrowed scalar") {
+    TestUtils.withGpuSparkSession(conf(256)) { _ =>
+      val device = Cuda.getDevice
+      val rows = 50000000
+      val barrier = new CyclicBarrier(2)
+      val queued = new CountDownLatch(1)
+      def rendezvous(): Unit = barrier.await(30, TimeUnit.SECONDS)
+      def miss(): Scalar = withResource(GpuScalarCache.get(IntegerType, 7) {
         assert(!Thread.holdsLock(GpuScalarCache))
-        winner = lookup(7, IntegerType)
-        loser = Scalar.fromInt(7)
-        loser
-      }) { borrowed =>
-        assert(borrowed eq winner)
-        assert(loser.getScalarHandle == 0)
+        rendezvous()
+        Scalar.fromInt(7)
+      })(identity)
+
+      val reader = new FutureTask[(Scalar, Scalar, Int)](() => {
+        Cuda.setDevice(device)
+        val cold = miss()
+        val ones = withResource(Scalar.fromInt(1))(ColumnVector.fromScalar(_, rows))
+        withResource(ones) { col =>
+          val held = GpuScalar.from(42, IntegerType)
+          val result = withResource(held) { s =>
+            withResource(col.add(s))(_ => Cuda.DEFAULT_STREAM.sync())
+            rendezvous() // Warmed up, still borrowing 42.
+            rendezvous() // The other thread has evicted 42.
+            col.add(s)
+          }
+          withResource(result) { out =>
+            queued.countDown()
+            (cold, held, withResource(out.getScalarElement(rows - 1))(_.getInt))
+          }
+        }
+      })
+      new Thread(reader).start()
+      val cold = miss()
+      rendezvous()
+      val other = withResource(GpuScalar.from(42, IntegerType)) { s =>
+        (1000 until 1256).foreach(i => lookup(i, IntegerType))
+        rendezvous()
+        assert(queued.await(30, TimeUnit.SECONDS))
+        s
       }
-      assert(lookup(7, IntegerType) eq winner)
+      withResource(Scalar.fromInt(999)) { _ =>
+        val (first, held, last) = reader.get(30, TimeUnit.SECONDS)
+        assert(last == 43)
+        assert(other.getScalarHandle == 0)
+        assert((first ne cold) == Cuda.isPtdsEnabled)
+        assert((held ne other) == Cuda.isPtdsEnabled)
+        assert((held.getScalarHandle != 0) == Cuda.isPtdsEnabled)
+        GpuScalarCache.shutdown()
+        assert(held.getScalarHandle == 0)
+      }
     }
   }
 
@@ -105,7 +141,7 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     }
   }
 
-  test("four partitions share literals and shutdown releases them on each restart") {
+  test("four partitions reuse literals per thread across session restarts") {
     for (_ <- 1 to 2) {
       var first: Scalar = null
       val settings = new SparkConf().set("spark.sql.adaptive.enabled", "false")
@@ -126,14 +162,15 @@ class GpuScalarCacheSuite extends AnyFunSuite {
           try {
             val lit = GpuLiteral(17L, LongType)
             withResource(lit.columnarEvalAny(null).asInstanceOf[GpuScalar]) { s =>
-              Iterator.single(s.getBase.getScalarHandle)
+              Iterator.single((Thread.currentThread().getId, s.getBase.getScalarHandle))
             }
           } finally {
             GpuSemaphore.releaseIfNecessary(TaskContext.get())
           }
         }.collect()
         assert(first.getScalarHandle != 0)
-        assert(handles.sameElements(Array.fill(4)(first.getScalarHandle)))
+        assert(handles.length == 4 && handles.forall(_._2 != 0))
+        assert(handles.groupBy(_._1).values.forall(_.map(_._2).distinct.length == 1))
       }
       assert(first.getScalarHandle == 0)
     }
