@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.{CudaMemInfo, DeviceMemoryBuffer, Rmm}
+import ai.rapids.cudf.{CudaMemInfo, DeviceMemoryBuffer, Rmm, RmmAllocationMode}
 import com.nvidia.spark.rapids.Arm.withResource
 import org.scalatest.BeforeAndAfter
 import org.scalatest.funsuite.AnyFunSuite
@@ -679,5 +679,46 @@ class GpuDeviceManagerSuite extends AnyFunSuite with BeforeAndAfter {
       GpuDeviceManager.resetForceIntegratedGpuForTesting()
       TestMemoryChecker.setAvailableMemoryBytes(None)
     }
+  }
+
+  test("getInitializedRmmPoolSize and GpuSemaphore budget reflect effective RMM pool ceiling") {
+    val rawDeviceBytes = 32768L * mib
+    GpuDeviceManager.shutdown()
+    try {
+      assertResult(0L)(GpuDeviceManager.getInitializedRmmPoolSize)
+      GpuDeviceManager.setMemorySizeForTesting(Some(rawDeviceBytes))
+      assertResult(rawDeviceBytes)(GpuSemaphore.effectiveMemorySize())
+      GpuDeviceManager.setForceIntegratedGpuForTesting(false)
+      val memInfo = TestCudaMemInfo.create(total = 16384 * mib, free = 12288 * mib)
+      assertResult(5808 * mib)(executorPoolSize(ucxConf("ASYNC", "0.5", "0.9"), memInfo))
+      val smallPool = 256L * mib
+      Rmm.initialize(RmmAllocationMode.ARENA, null, smallPool)
+      try {
+        assertResult(smallPool)(GpuDeviceManager.getInitializedRmmPoolSize)
+        assertResult(smallPool)(GpuSemaphore.effectiveMemorySize())
+        assertResult(smallPool / GpuSemaphore.PERMIT_MEMORY_SIZE)(GpuSemaphore.computeMaxPermits())
+      } finally {
+        Rmm.shutdown()
+      }
+      assertResult(0L)(GpuDeviceManager.getInitializedRmmPoolSize)
+      assertResult(rawDeviceBytes)(GpuSemaphore.effectiveMemorySize())
+    } finally {
+      GpuDeviceManager.resetForceIntegratedGpuForTesting()
+      GpuDeviceManager.setMemorySizeForTesting(None)
+    }
+  }
+
+  test("initializeMemory sets effective RMM pool size and shutdown resets memorySize") {
+    val exactPoolBytes = 256L * mib
+    val conf = new SparkConf().set(RapidsConf.RMM_POOL.key, "ARENA")
+      .set(RapidsConf.RMM_EXACT_ALLOC.key, exactPoolBytes.toString)
+      .set(RapidsConf.RMM_ALLOC_MIN_FRACTION.key, "0.01")
+      .set(RapidsConf.RMM_ALLOC_RESERVE.key, "0")
+    TestUtils.withGpuSparkSession(conf) { _ =>
+      assertResult(exactPoolBytes)(GpuDeviceManager.getInitializedRmmPoolSize)
+      assertResult(exactPoolBytes)(GpuSemaphore.effectiveMemorySize())
+    }
+    assertResult(0L)(GpuDeviceManager.getInitializedRmmPoolSize)
+    assertResult(0L)(GpuDeviceManager.getMemorySize)
   }
 }

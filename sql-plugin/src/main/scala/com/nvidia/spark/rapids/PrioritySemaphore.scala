@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,8 +23,14 @@ import scala.collection.JavaConverters.asScalaIteratorConverter
 
 import org.apache.spark.sql.rapids.GpuTaskMetrics
 
-class PrioritySemaphore[T](val maxPermits: Long, val maxConcurrentGpuTasksLimit: Int)
-  (implicit ordering: Ordering[T]) {
+class PrioritySemaphore[T](
+    maxPermitsProvider: () => Long,
+    val maxConcurrentGpuTasksLimit: Int)(implicit ordering: Ordering[T]) {
+
+  def this(maxPermits: Long, maxConcurrentGpuTasksLimit: Int)(implicit ordering: Ordering[T]) =
+    this(() => maxPermits, maxConcurrentGpuTasksLimit)
+
+  def maxPermits: Long = maxPermitsProvider()
   // This lock is used to generate condition variables, which affords us the flexibility to notify
   // specific threads at a time. If we use the regular synchronized pattern, we have to either
   // notify randomly, or if we try creating condition variables not tied to a shared lock, they
@@ -51,23 +57,39 @@ class PrioritySemaphore[T](val maxPermits: Long, val maxConcurrentGpuTasksLimit:
   private val waitingQueue: PriorityQueue[ThreadInfo] =
     new PriorityQueue[ThreadInfo](priorityComp)
 
+  private def snapshotPermitsAndMax(computePermits: () => Long): (Long, Long) = {
+    val maxBefore = maxPermits
+    val requested = computePermits()
+    val maxAfter = maxPermits
+    if (maxAfter == maxBefore) (requested, maxAfter) else (computePermits(), maxPermits)
+  }
+
   def tryAcquire(numPermits: Long,
                  priority: T,
                  wasOnGpuBefore: () => Boolean,
                  taskAttemptId: Long): Boolean = {
+    tryAcquireWithPermits(() => numPermits, priority, wasOnGpuBefore, taskAttemptId).isDefined
+  }
+
+  private[rapids] def tryAcquireWithPermits(
+      computePermits: () => Long,
+      priority: T,
+      wasOnGpuBefore: () => Boolean,
+      taskAttemptId: Long): Option[Long] = {
     lock.lock()
     try {
+      val (numPermits, currentMaxPermits) = snapshotPermitsAndMax(computePermits)
       if (waitingQueue.size() > 0 &&
         priorityComp.compare(
           waitingQueue.peek(),
-          ThreadInfo(priority, null, () => numPermits, wasOnGpuBefore, taskAttemptId)
+          ThreadInfo(priority, null, computePermits, wasOnGpuBefore, taskAttemptId)
         ) < 0) {
-        false
-      } else if (!canAcquire(numPermits)) {
-        false
+        None
+      } else if (!canAcquire(numPermits, currentMaxPermits)) {
+        None
       } else {
         commitAcquire(numPermits)
-        true
+        Some(numPermits)
       }
     } finally {
       lock.unlock()
@@ -78,8 +100,8 @@ class PrioritySemaphore[T](val maxPermits: Long, val maxConcurrentGpuTasksLimit:
               priority: T, taskAttemptId: Long): Long = {
     lock.lock()
     try {
-      val numPermitsNow = computePermits()
-      if (!tryAcquire(numPermitsNow, priority, wasOnGpuBefore, taskAttemptId)) {
+      val acquired = tryAcquireWithPermits(computePermits, priority, wasOnGpuBefore, taskAttemptId)
+      if (acquired.isEmpty) {
         val condition = lock.newCondition()
         val info = ThreadInfo(priority, condition, computePermits, wasOnGpuBefore, taskAttemptId)
         try {
@@ -102,7 +124,7 @@ class PrioritySemaphore[T](val maxPermits: Long, val maxConcurrentGpuTasksLimit:
             throw e
         }
       } else {
-        numPermitsNow
+        acquired.get
       }
     } finally {
       lock.unlock()
@@ -116,17 +138,32 @@ class PrioritySemaphore[T](val maxPermits: Long, val maxConcurrentGpuTasksLimit:
     GpuTaskMetrics.get.recordConcurrentGpuTasks(currentConcurrentGpuTasksNum)
   }
 
+  private[rapids] def adjustOccupiedPermits(delta: Long): Unit = {
+    lock.lock()
+    try { occupiedSlots += delta } finally { lock.unlock() }
+  }
+
   def release(numPermits: Long): Unit = {
     lock.lock()
     try {
       occupiedSlots -= numPermits
       currentConcurrentGpuTasksNum -= 1
+      wakeUpWaiters()
+    } finally {
+      lock.unlock()
+    }
+  }
+
+  private[rapids] def wakeUpWaiters(): Unit = {
+    lock.lock()
+    try {
       // acquire and wakeup for all threads that now have enough permits
       var done = false
       while (!done && waitingQueue.size() > 0) {
         val nextThread = waitingQueue.peek()
-        val threadPermits = nextThread.computeNumPermits()
-        if (canAcquire(threadPermits)) {
+        val (threadPermits, currentMaxPermits) =
+          snapshotPermitsAndMax(nextThread.computeNumPermits)
+        if (canAcquire(threadPermits, currentMaxPermits)) {
           val popped = waitingQueue.poll()
           assert(popped eq nextThread)
           commitAcquire(threadPermits)
@@ -142,8 +179,8 @@ class PrioritySemaphore[T](val maxPermits: Long, val maxConcurrentGpuTasksLimit:
     }
   }
 
-  private def canAcquire(numPermits: Long): Boolean = {
-    val hasPermits = occupiedSlots + numPermits <= maxPermits
+  private def canAcquire(numPermits: Long, currentMaxPermits: Long): Boolean = {
+    val hasPermits = occupiedSlots + numPermits <= currentMaxPermits
     val withinTaskLimit = maxConcurrentGpuTasksLimit <= 0 ||
       currentConcurrentGpuTasksNum < maxConcurrentGpuTasksLimit
     hasPermits && withinTaskLimit
