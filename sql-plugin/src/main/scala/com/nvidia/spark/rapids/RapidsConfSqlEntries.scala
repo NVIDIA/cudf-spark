@@ -328,6 +328,13 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(true)
 
+  val SCALAR_CACHE_MAX_ENTRIES = conf("spark.cudf.sql.scalarCache.maxEntries")
+    .doc("Maximum number of fixed-width GPU scalars retained per executor. " +
+      "Set at executor startup. Non-positive values disable reuse.")
+    .internal()
+    .integerConf
+    .createWithDefault(256)
+
   val ENABLE_PROJECT_AST = conf("spark.cudf.sql.projectAstEnabled")
       .doc("Enable project operations to use cudf AST expressions when possible.")
       .internal()
