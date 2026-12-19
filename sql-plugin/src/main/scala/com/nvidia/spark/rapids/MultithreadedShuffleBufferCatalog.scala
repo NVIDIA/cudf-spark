@@ -34,8 +34,8 @@ import org.apache.spark.network.util.AbstractFileRegion
 import org.apache.spark.storage.{BlockId, ShuffleBlockBatchId, ShuffleBlockId}
 
 /**
- * A segment of data within a SpillablePartialFileHandle.
- * 
+ * A segment of data within a `SpillablePartialFileHandle`.
+ *
  * @param handle the partial file handle containing the data
  * @param offset starting offset within the handle
  * @param length number of bytes in this segment
@@ -49,65 +49,23 @@ case class PartitionSegment(
  * Owns a temporary read lease on one or more partial shuffle file handles.
  *
  * A lease is held while a buffer, stream, or file region may still read the handles. Closing the
- * lease releases every handle exactly once; each handle defers its physical close until its last
- * lease is released (see `SpillablePartialFileHandle.acquireRead`/`releaseRead`).
+ * lease releases each distinct handle once; each handle defers its physical close until its last
+ * lease is released. This class delegates to `SpillablePartialFileHandle.acquireReadLeases`, the
+ * same helper `withReadLeases` uses for the partial-file merge path; it deduplicates handles,
+ * rolls back failed acquisitions, and makes release idempotent.
  */
-private[rapids] final class ShuffleHandleLease(handles: Seq[SpillablePartialFileHandle])
+private[rapids] final class ShuffleHandleLease private (delegate: AutoCloseable)
     extends AutoCloseable {
-  private var released: Boolean = false
-
-  override def close(): Unit = {
-    val handlesToRelease = synchronized {
-      if (released) {
-        Seq.empty
-      } else {
-        released = true
-        handles
-      }
-    }
-    ShuffleHandleLease.releaseAll(handlesToRelease.reverseIterator)
-  }
+  override def close(): Unit = delegate.close()
 }
 
 private[rapids] object ShuffleHandleLease {
-  /** Acquire a read lease on every handle, rolling back the partial set if any acquire fails. */
+  /**
+   * Acquire a read lease on every distinct handle; if any acquire fails, release the handles
+   * already acquired before rethrowing.
+   */
   def acquire(handles: Seq[SpillablePartialFileHandle]): ShuffleHandleLease = {
-    val retained = new ArrayBuffer[SpillablePartialFileHandle](handles.size)
-    try {
-      handles.foreach { handle =>
-        handle.acquireRead()
-        retained += handle
-      }
-      new ShuffleHandleLease(retained.toSeq)
-    } catch {
-      case t: Throwable =>
-        try {
-          releaseAll(retained.reverseIterator)
-        } catch {
-          case releaseFailure: Throwable =>
-            t.addSuppressed(releaseFailure)
-        }
-        throw t
-    }
-  }
-
-  private def releaseAll(handles: Iterator[SpillablePartialFileHandle]): Unit = {
-    var firstFailure: Throwable = null
-    handles.foreach { handle =>
-      try {
-        handle.releaseRead()
-      } catch {
-        case t: Throwable =>
-          if (firstFailure == null) {
-            firstFailure = t
-          } else {
-            firstFailure.addSuppressed(t)
-          }
-      }
-    }
-    if (firstFailure != null) {
-      throw firstFailure
-    }
+    new ShuffleHandleLease(SpillablePartialFileHandle.acquireReadLeases(handles))
   }
 }
 
@@ -183,7 +141,7 @@ object MapOutputSegments {
       this
     }
 
-    /** Adds one segment. An empty segment is dropped, and so is its handle. */
+    /** Adds one segment; a non-positive length adds neither the segment nor the handle. */
     private[rapids] def add(
         reduceId: Int,
         handle: SpillablePartialFileHandle,
@@ -260,15 +218,14 @@ private[rapids] final class ShuffleState {
 
 /**
  * Catalog for managing shuffle data in MULTITHREADED mode without merging.
- * 
- * Instead of merging partial files into a single shuffle file, this catalog
- * stores references to segments within partial files. When a reducer requests
- * a shuffle block, the catalog dynamically assembles the data from all
- * relevant segments.
- * 
- * This approach avoids the I/O cost of merging. The data may be kept in memory
- * (MEMORY_WITH_SPILL mode) or stored directly on disk (ONLY_FILE mode) depending
- * on memory pressure - both modes work with this skip-merge design.
+ *
+ * Instead of merging partial files into a single shuffle file, this catalog stores references to
+ * segments within partial files. When a reducer requests a shuffle block, the catalog dynamically
+ * assembles the data from all relevant segments.
+ *
+ * This avoids the I/O cost of merging. Data may be kept in memory (`MEMORY_WITH_SPILL` mode) or
+ * stored directly on disk (`FILE_ONLY` mode) depending on memory pressure; both modes work with
+ * this skip-merge design.
  */
 class MultithreadedShuffleBufferCatalog extends Logging {
 
@@ -435,7 +392,6 @@ class MultithreadedShuffleBufferCatalog extends Logging {
 
     outputs.foreach { output =>
       output.handles.foreach { handle =>
-        // Only process each handle once
         if (closedHandles.add(handle)) {
           // Collect statistics before closing
           val totalBytes = handle.getTotalBytesWritten
@@ -445,7 +401,6 @@ class MultithreadedShuffleBufferCatalog extends Logging {
             bytesFromDisk += totalBytes
           }
 
-          // Collect behavior counters
           numExpansions += handle.getExpansionCount
           numSpills += handle.getSpillCount
           if (handle.isFileOnly) {
@@ -461,7 +416,7 @@ class MultithreadedShuffleBufferCatalog extends Logging {
       s"handles, bytesFromMemory=$bytesFromMemory, bytesFromDisk=$bytesFromDisk, " +
       s"numExpansions=$numExpansions, numSpills=$numSpills, numForcedFileOnly=$numForcedFileOnly")
 
-    // Return statistics if we had any data
+    // Return statistics only when the shuffle wrote data or recorded behavior counters
     if (bytesFromMemory > 0 || bytesFromDisk > 0 ||
         numExpansions > 0 || numSpills > 0 || numForcedFileOnly > 0) {
       Some(ShuffleCleanupStats(shuffleId, bytesFromMemory, bytesFromDisk,
@@ -476,9 +431,9 @@ class MultithreadedShuffleBufferCatalog extends Logging {
   }
 
   // Drop catalog ownership; retained buffers, streams, and file regions keep the handle alive
-  // through their read leases, so the physical close is deferred until the last lease is
-  // released. close() propagates failures, so catch here so one bad handle does not abort
-  // cleanup of the rest.
+  // through their read leases, so the physical close is deferred until the last lease releases.
+  // `close()` propagates failures; catch here so one bad handle does not abort cleanup of the
+  // rest.
   private def closeHandle(shuffleId: Int, handle: SpillablePartialFileHandle): Unit = {
     try {
       handle.close()
@@ -491,10 +446,10 @@ class MultithreadedShuffleBufferCatalog extends Logging {
 
 /**
  * A ManagedBuffer that reads data from multiple partition segments.
- * 
- * This buffer dynamically assembles data from multiple SpillablePartialFileHandle
- * segments when createInputStream() is called. Each segment may be in memory or
- * on disk, and the buffer handles both cases transparently.
+ *
+ * The buffer assembles data from `SpillablePartialFileHandle` segments for its access paths:
+ * `nioByteBuffer()` loads all bytes, `createInputStream()` streams them, and `convertToNetty()`
+ * returns a file region that streams the segments. Each segment may be in memory or on disk.
  */
 class MultiBatchManagedBuffer(
     segments: Seq[PartitionSegment],
@@ -523,10 +478,10 @@ class MultiBatchManagedBuffer(
   override def nioByteBuffer(): ByteBuffer = {
     val lease = translateClosedHandleToMissingData(ShuffleHandleLease.acquire(handles))
     try {
-      // This method loads all data into memory. It's required by the ManagedBuffer interface
-      // but is NOT used in the network transfer path - Spark's network layer uses
-      // convertToNetty() which returns our streaming MultiSegmentFileRegion.
-      // This method may be called by other code paths (e.g., local block reading).
+      // Loads all data into memory. ManagedBuffer requires this method, but the network
+      // transfer path uses convertToNetty() (our streaming MultiSegmentFileRegion) or, for SSL,
+      // convertToNettyForSsl() instead. Other callers, such as local block reads, may still use
+      // this method.
       val totalSize = size().toInt
       val buffer = ByteBuffer.allocate(totalSize)
       val bytes = new Array[Byte](8192) // Read buffer
@@ -580,20 +535,16 @@ class MultiBatchManagedBuffer(
   }
 
   override def convertToNetty(): AnyRef = {
-    // Return a custom FileRegion that streams data in chunks, avoiding loading all
-    // data into memory at once. This addresses concerns about large shuffle blocks.
+    // Custom FileRegion that streams data in chunks instead of loading it all into memory,
+    // which matters for large shuffle blocks.
     translateClosedHandleToMissingData(new MultiSegmentFileRegion(segments, handles))
   }
 
-  // Spark 4.0+ adds convertToNettyForSsl() abstract method.
-  // We provide this method for Spark 4.0+ compatibility. In Spark 3.x, this is just
-  // a regular method (parent class doesn't have it). In Spark 4.0+, this overrides
-  // the abstract method.
-  //
-  // SSL mode cannot use FileRegion (zero-copy) because data must be encrypted.
-  // Return ChunkedStream for streaming encryption, consistent with Spark's
-  // FileSegmentManagedBuffer.convertToNettyForSsl() implementation.
-  // Chunk size 64KB matches Spark's default (spark.network.ssl.maxEncryptedBlockSize).
+  // Spark 4.0+ declares convertToNettyForSsl() abstract; on Spark 3.x this is an ordinary
+  // method (the parent class does not have it). SSL cannot use FileRegion (zero-copy) because
+  // data must be encrypted, so return a ChunkedStream over createInputStream(), consistent with
+  // Spark's FileSegmentManagedBuffer.convertToNettyForSsl() implementation. The 64KB chunk size
+  // matches Spark's default (spark.network.ssl.maxEncryptedBlockSize).
   def convertToNettyForSsl(): AnyRef = {
     new ChunkedStream(createInputStream(), 64 * 1024)
   }

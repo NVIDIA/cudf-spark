@@ -73,39 +73,32 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   private var completedPartitionBytes: Long = 0L
 
   /**
-   * Provides capacity hints for buffer expansion based on partition write statistics.
+   * Provides capacity hints for buffer expansion from completed partition statistics.
    *
-   * The prediction logic:
-   * - If we have completed at least one partition, calculate average bytes per partition
-   * - Estimate total bytes needed as: avgBytesPerPartition * numPartitions
-   * - Add a safety margin (1.2x) to account for partition size variance
-   * - If no partitions completed yet, fall back to doubling the required capacity
+   * With at least one completed partition, predicts total bytes as the average bytes per
+   * partition times `numPartitions`, adds a 1.2x safety margin for partition size variance, and
+   * returns the larger of that estimate and `requiredCapacity`. Before any partition completes,
+   * returns twice `requiredCapacity`.
    *
-   * @param currentBytesWritten Total bytes written so far (we use completed partition
-   *                            statistics instead for more accurate prediction)
-   * @param requiredCapacity The minimum capacity needed to continue writing
-   * @return Suggested new capacity based on prediction
+   * @param currentBytesWritten unused; completed-partition bytes give a better estimate
+   * @param requiredCapacity the minimum capacity needed to continue writing
+   * @return the suggested capacity
    */
   private def capacityHintProvider(
       currentBytesWritten: Long,
       requiredCapacity: Long): Long = {
-    // Note: currentBytesWritten is unused - we use completedPartitionBytes instead
-    // for more accurate prediction based on completed partitions only
+    // currentBytesWritten is unused; completed partition bytes give the better estimate.
     val _ = currentBytesWritten
     if (completedPartitionCount > 0) {
-      // Calculate average bytes per completed partition
       val avgBytesPerPartition = completedPartitionBytes.toDouble / completedPartitionCount
-      // Estimate total needed with 1.2x safety margin for partition size variance
       val estimatedTotal = (avgBytesPerPartition * numPartitions * 1.2).toLong
-      // Return the larger of estimated total or required capacity
       val suggested = math.max(estimatedTotal, requiredCapacity)
       logDebug(s"Capacity hint: completedPartitions=$completedPartitionCount, " +
         s"completedBytes=$completedPartitionBytes, avgPerPartition=$avgBytesPerPartition, " +
         s"totalPartitions=$numPartitions, estimated=$estimatedTotal, suggested=$suggested")
       suggested
     } else {
-      // No completed partitions yet, use simple doubling strategy
-      // This happens during the first partition write
+      // Doubling until the first partition completes.
       val suggested = requiredCapacity * 2
       logDebug(s"Capacity hint: no completed partitions yet, " +
         s"suggesting $suggested (2x required=$requiredCapacity)")
@@ -203,12 +196,12 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     }
 
     try {
-      // Finish write phase to enable spilling and finalize data
+      // Finish write phase to enable spilling and finalize data.
       handleOpt.foreach { handle =>
         handle.finishWrite()
 
-        // If memory-based and not spilled yet, force spill to create file
-        // writeMetadataFileAndCommit requires a valid file
+        // Force a memory-resident handle to write its file first; non-empty output needs a
+        // valid temp file for writeMetadataFileAndCommit.
         if (handle.isMemoryBased && !handle.isSpilled) {
           handle.spillForCommit()
         }
@@ -229,8 +222,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
       blockResolver.writeMetadataFileAndCommit(
         shuffleId, mapId, partitionLengths, checksums, resolvedTmp)
 
-      // Close the partial file handle to release any remaining resources
-      // (e.g., host buffer if spill() was not called due to empty partitions)
+      // Close the partial file handle to release any remaining resources after the commit.
       handleOpt.foreach(_.close())
       synchronized {
         partialFileHandle = None
@@ -266,7 +258,13 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     }
     try {
       handleToClose.foreach(_.close())
-      if (tempFileToDelete != null && tempFileToDelete.exists() && !tempFileToDelete.delete()) {
+      // When a handle owns the temp file, its doClose() deletes the file after the last read
+      // lease releases. Deleting it here could unlink a still-leased file before a lazy reader
+      // opens it.
+      if (handleToClose.isEmpty &&
+          tempFileToDelete != null &&
+          tempFileToDelete.exists() &&
+          !tempFileToDelete.delete()) {
         logWarning(s"Failed to delete temporary shuffle file at " +
           s"${tempFileToDelete.getAbsolutePath}")
       }
@@ -286,9 +284,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     }
   }
 
-  /**
-   * Get the partial file handle for accessing data.
-   */
+  /** Get the partial file handle for accessing data. */
   def getPartialFileHandle(): Option[SpillablePartialFileHandle] = partialFileHandle
 
   /**
@@ -296,9 +292,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
    */
   def getPartitionLengths(): Array[Long] = partitionLengths
 
-  /**
-   * Finish write phase to finalize data (called before extraction).
-   */
+  /** Finish write phase to finalize data (called before extraction). */
   def finishWritePhase(): Unit = {
     partialFileHandle.foreach(_.finishWrite())
   }
