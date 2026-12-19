@@ -284,6 +284,28 @@ def test_array_contains_for_nans(data_gen):
             array_contains(col('a'), lit(float('nan')).cast(data_gen.data_type))))
 
 
+@pytest.mark.parametrize('data_gen',
+    struct_gens_sample_with_decimal128 + nested_array_gens_sample + orderable_decimal_gens + [
+        pytest.param(BinaryGen(), marks=validate_execs_in_gpu_plan('GpuProjectExec'))
+    ], ids=idfn)
+def test_array_contains_for_nested_types(data_gen):
+    # min_length=6 to make sure 'a[5]' always works, as in test_array_position.
+    arr_gen = ArrayGen(data_gen, min_length=6)
+    assert_gpu_and_cpu_are_equal_collect(lambda spark: two_col_df(spark, arr_gen, data_gen).selectExpr(
+        'array_contains(array(null), b)',
+        'array_contains(array(), b)',
+        'array_contains(a, b)',
+        'array_contains(a, a[5])'))
+
+
+@pytest.mark.parametrize('data_gen', struct_gens_sample_with_decimal128_no_list, ids=idfn)
+def test_array_contains_with_struct_literal(data_gen):
+    literal = with_cpu_session(lambda spark: gen_scalar(data_gen, force_no_nulls=True))
+    assert_gpu_and_cpu_are_equal_collect(lambda spark: two_col_df(spark, ArrayGen(data_gen), data_gen).select(
+        array_contains(col('a'), literal),
+        array_contains(array(literal, literal), col('b'))))
+
+
 # When `data_gen` is `null_gen`, Spark 3.4.0+ and Databricks runtime will throw an exception:
 # [DATATYPE_MISMATCH.NULL_TYPE] Cannot resolve "array_position(array(NULL), NULL)" due to data type mismatch:
 # Null typed values cannot be used as arguments of `array_position`.
