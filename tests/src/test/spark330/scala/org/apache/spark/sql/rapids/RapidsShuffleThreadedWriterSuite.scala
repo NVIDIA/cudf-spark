@@ -25,7 +25,8 @@ import java.lang.management.ManagementFactory
 import java.nio.ByteBuffer
 import java.util.Optional
 import java.util.UUID
-import java.util.concurrent.{CancellationException, CountDownLatch, Future, FutureTask, TimeUnit}
+import java.util.concurrent.{CancellationException, CountDownLatch, ExecutionException, Future,
+  FutureTask, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.collection.mutable
@@ -36,7 +37,8 @@ import scala.util.control.NonFatal
 import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.{MapOutputSegments, MultithreadedShuffleBufferCatalog, RapidsConf,
   SlicedSerializedColumnVector}
-import com.nvidia.spark.rapids.spill.{SpillablePartialFileHandle, SpillFramework}
+import com.nvidia.spark.rapids.spill.{ClosedPartialFileHandleException, SpillablePartialFileHandle,
+  SpillFramework}
 import org.mockito.{Mock, MockitoAnnotations}
 import org.mockito.Answers.RETURNS_SMART_NULLS
 import org.mockito.ArgumentMatchers.{any, anyInt, anyLong}
@@ -1747,6 +1749,199 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       } finally {
         catalog.unregisterShuffle(0)
       }
+    }
+  }
+
+  private def assertMergedOutput(
+      writer: RapidsShuffleThreadedWriter[Int, ColumnarBatch],
+      keysByPartition: Map[Int, Seq[Int]]): Unit = {
+    val bytes = ByteBuffer.wrap(java.nio.file.Files.readAllBytes(outputFile.toPath))
+    val lengths = writer.getPartitionLengths
+    lengths.indices.foreach { partition =>
+      val start = bytes.position()
+      keysByPartition.getOrElse(partition, Seq.empty).foreach { key =>
+        val size = 64 + key % 64
+        assert(bytes.getInt() == key)
+        assert(bytes.getInt() == 1)
+        assert(bytes.getInt() == size)
+        (0 until size).foreach { i =>
+          assert(bytes.get() == (key + i).toByte, s"partition $partition, key $key, byte $i")
+        }
+      }
+      assert(bytes.position() - start == lengths(partition), s"partition $partition length")
+    }
+    assert(!bytes.hasRemaining)
+  }
+
+  private def installMergeWriters(
+      sourceCount: Int,
+      forceFileOnly: Boolean = true,
+      beforeMerge: Seq[RapidsLocalDiskShuffleMapOutputWriter] => Unit = _ => (),
+      beforePartition: (RapidsLocalDiskShuffleMapOutputWriter, Int) => Unit):
+      ArrayBuffer[RapidsLocalDiskShuffleMapOutputWriter] = {
+    val sources = new ArrayBuffer[RapidsLocalDiskShuffleMapOutputWriter](sourceCount)
+    shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
+      conf, blockManager, blockResolver) {
+      override def createMapOutputWriter(
+          shuffleId: Int, mapTaskId: Long, numPartitions: Int): ShuffleMapOutputWriter = {
+        if (sources.size < sourceCount) {
+          val source = new RapidsLocalDiskShuffleMapOutputWriter(
+            shuffleId, mapTaskId, numPartitions, blockResolver, conf)
+          if (forceFileOnly) {
+            source.setForceFileOnlyMode()
+          }
+          sources += source
+          source
+        } else {
+          beforeMerge(sources.toSeq)
+          new RapidsLocalDiskShuffleMapOutputWriter(
+            shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
+            override def getPartitionWriter(partition: Int): ShufflePartitionWriter = {
+              beforePartition(this, partition)
+              super.getPartitionWriter(partition)
+            }
+          }
+        }
+      }
+    }
+    sources
+  }
+
+  private def withPausedMerge(
+      writer: RapidsShuffleThreadedWriter[Int, ColumnarBatch],
+      paused: CountDownLatch,
+      resume: CountDownLatch)(body: Future[Void] => Unit): Unit = {
+    val writing = new FutureTask[Void](() => {
+      // Both batches contribute partition 0, and both have later partitions.
+      writer.write(createTestRecords(Iterator(7, 6, 0, 5)))
+      null
+    })
+    val thread = new Thread(writing, "paused-shuffle-merge")
+    thread.setDaemon(true)
+    try {
+      thread.start()
+      if (!paused.await(5, TimeUnit.SECONDS)) {
+        if (writing.isDone) writing.get()
+        fail("merge did not reach the pause")
+      }
+      body(writing)
+    } finally {
+      resume.countDown()
+      cleanupThreadedWriter(writer, thread)
+    }
+  }
+
+  private def assertMergeSourcesClosed(handles: Seq[SpillablePartialFileHandle]): Unit = {
+    val byte = new Array[Byte](1)
+    handles.foreach { handle =>
+      assertThrows[ClosedPartialFileHandleException](handle.readAt(0, byte, 0, 1))
+    }
+    assert(tempDir.listFiles().toSet == Set(outputFile), "merge left temporary files behind")
+  }
+
+  for (forceFileOnly <- Seq(true, false)) {
+    val mode = if (forceFileOnly) "FILE_ONLY" else "resident"
+    test(s"mergePartialFiles holds leases through concurrent close of $mode source handles") {
+      useUncompressedShuffleOutput()
+      val initialSize = "spark.cudf.memory.host.partialFileBufferInitialSize"
+      val threshold = "spark.cudf.memory.host.partialFileBufferMemoryThreshold"
+      if (!forceFileOnly) {
+        conf.set(initialSize, "1048576")
+        conf.set(threshold, "1.0")
+      }
+      val paused = new CountDownLatch(1)
+      val resume = new CountDownLatch(1)
+      try {
+        val sources = installMergeWriters(2, forceFileOnly, beforePartition = (_, partition) => {
+          // Partition 0 has already read both sources; later copies still need both leases.
+          if (partition == 1) {
+            paused.countDown()
+            assert(resume.await(5, TimeUnit.SECONDS), "test did not resume merge")
+          }
+        })
+        val writer = createWriter()
+        withPausedMerge(writer, paused, resume) { writing =>
+          val handles = sources.map(_.getPartialFileHandle().get).toSeq
+          assert(handles.size == 2)
+          if (forceFileOnly) {
+            assert(handles.forall(_.isFileOnly))
+            handles.foreach(_.close())
+          } else {
+            assert(handles.forall(h => h.isMemoryBased && !h.isSpilled))
+            SpillFramework.stores.hostStore.close()
+          }
+          resume.countDown()
+          writing.get(5, TimeUnit.SECONDS)
+          assertMergedOutput(writer, Map(0 -> Seq(7, 0), 5 -> Seq(5), 6 -> Seq(6)))
+          assertMergeSourcesClosed(handles)
+          assert(writer.stop(true).isDefined)
+        }
+      } finally {
+        if (!forceFileOnly) {
+          conf.remove(initialSize)
+          conf.remove(threshold)
+        }
+      }
+    }
+  }
+
+  test("mergePartialFiles rolls back leases when a later source handle is closed") {
+    useUncompressedShuffleOutput()
+    val sources = installMergeWriters(3,
+      beforeMerge = writers => writers(1).getPartialFileHandle().get.close(),
+      beforePartition = (_, partition) => fail(s"merge opened partition $partition before leasing"))
+    val writer = createWriter()
+    try {
+      // Descending partitions force three batches; the middle source is closed before lease
+      // acquisition.
+      assertThrows[ClosedPartialFileHandleException] {
+        writer.write(createTestRecords(Iterator(6, 5, 4)))
+      }
+      assert(sources.size == 3)
+      assertMergeSourcesClosed(sources.map(_.getPartialFileHandle().get).toSeq)
+      verify(blockResolver, never()).writeMetadataFileAndCommit(
+        anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]())
+    } finally {
+      cleanupThreadedWriter(writer)
+    }
+  }
+
+  test("stop(false) during merge deletes the destination and leaves leased sources readable") {
+    useUncompressedShuffleOutput()
+    val paused = new CountDownLatch(1)
+    val resume = new CountDownLatch(1)
+    var sourceFiles = Set.empty[File]
+    val sources = installMergeWriters(2,
+      beforeMerge = _ => sourceFiles = tempDir.listFiles().toSet - outputFile,
+      beforePartition = (destination, partition) => {
+        if (partition == 1) {
+          assert(destination.getPartitionLengths()(0) > 0, "partition 0 did not write data")
+          paused.countDown()
+          assert(resume.await(5, TimeUnit.SECONDS), "test did not resume merge")
+        }
+      })
+    val writer = createWriter()
+    withPausedMerge(writer, paused, resume) { writing =>
+      val handles = sources.map(_.getPartialFileHandle().get).toSeq
+      assert(handles.size == 2 && sourceFiles.size == 2)
+      val newFiles = tempDir.listFiles().toSet -- sourceFiles - outputFile
+      assert(newFiles.size == 1)
+      val destinationFile = newFiles.head
+      assert(destinationFile.isFile)
+
+      assert(writer.stop(false).isEmpty)
+      assert(!destinationFile.exists(), "abort left the merge destination behind")
+      assert(sourceFiles.forall(_.isFile), "abort unlinked leased merge sources")
+      val byte = new Array[Byte](1)
+      handles.foreach(h => assert(h.readAt(0, byte, 0, 1) == 1))
+      resume.countDown()
+
+      val failure = intercept[ExecutionException](writing.get(5, TimeUnit.SECONDS)).getCause
+      assert(failure.getClass == classOf[IllegalStateException])
+      assert(failure.getMessage == "Map output writer has been aborted")
+      verify(blockResolver, never()).writeMetadataFileAndCommit(
+        anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]())
+      assertMergeSourcesClosed(handles)
     }
   }
 

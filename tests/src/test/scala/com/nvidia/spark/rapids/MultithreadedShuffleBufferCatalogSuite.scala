@@ -659,23 +659,6 @@ class MultithreadedShuffleBufferCatalogSuite
     }
   }
 
-  test("lease acquisition rolls back an earlier handle when a later handle fails") {
-    val first = createMockHandle()
-    val second = createMockHandle()
-    val failure = new IllegalStateException("later acquire failed")
-    doThrow(failure).when(second).acquireRead()
-
-    val error = intercept[IllegalStateException] {
-      ShuffleHandleLease.acquire(Seq(first, second))
-    }
-
-    assert(error eq failure)
-    verify(first).acquireRead()
-    verify(first, times(1)).releaseRead()
-    verify(second).acquireRead()
-    verify(second, never()).releaseRead()
-  }
-
   test("unconsumed handed-off buffer does not defer cleanup") {
     withFileOnlyPartition("skipmerge-abandoned-") { fixture =>
       // Creating but not retaining or consuming the buffer must leave cleanup unblocked.
