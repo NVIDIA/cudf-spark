@@ -24,35 +24,45 @@ package com.nvidia.spark.rapids
 import com.nvidia.spark.rapids.shims.GpuWindowGroupLimitExec
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Rand, RowNumber, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Descending, Rand, RowNumber, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.Range
 import org.apache.spark.sql.execution.{RangeExec, SortExec}
 import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitExec}
 
 class GpuWindowGroupLimitSuite extends SparkQueryCompareTestSuite {
-  test("Partial planning skips small inputs and nondeterministic partition or order keys") {
-    val conf = new RapidsConf(Map.empty[String, String])
+  test("Partial planning keeps Spark's limit and tags only a replaceable matching local sort") {
     val range = Range(0L, 8L, 1L, Some(2))
     val child = RangeExec(range)
     child.setLogicalLink(range)
     val order = Seq(SortOrder(child.output.head, Ascending))
     val partial = WindowGroupLimitExec(Nil, order, RowNumber(), 7, Partial, child)
-    def tagged(plan: WindowGroupLimitExec): SparkPlanMeta[WindowGroupLimitExec] = {
-      val meta = GpuOverrides.wrapPlan(plan, conf, None)
+    def tagged(
+        plan: WindowGroupLimitExec,
+        settings: Map[String, String] = Map.empty): SparkPlanMeta[WindowGroupLimitExec] = {
+      val meta = GpuOverrides.wrapPlan(plan, new RapidsConf(settings), None)
       meta.tagForGpu()
       meta
     }
-    val sorted = tagged(partial).convertIfNeeded().asInstanceOf[GpuWindowGroupLimitExec]
-    assert(sorted.partialSorter.isEmpty)
     val local = SortExec(order, global = false, child)
-    assert(tagged(partial.copy(limit = 8, child = local)).convertIfNeeded()
-      .isInstanceOf[GpuRangeExec])
-    assert(tagged(partial.copy(partitionSpec = Seq(Rand(1L)))).shouldThisBeRemoved)
-    assert(tagged(partial.copy(orderSpec = Seq(SortOrder(Rand(1L), Ascending))))
+    val small = tagged(partial.copy(limit = 8, child = local))
+    assert(small.childPlans.head.shouldThisBeRemoved)
+    val gpu = small.convertIfNeeded().asInstanceOf[GpuWindowGroupLimitExec]
+    assert(gpu.child.isInstanceOf[GpuRangeExec])
+    assert(gpu.partialSorter.isEmpty)
+    assert(!tagged(partial.copy(partitionSpec = Seq(Rand(1L)))).shouldThisBeRemoved)
+    assert(!tagged(partial.copy(orderSpec = Seq(SortOrder(Rand(1L), Ascending))))
       .shouldThisBeRemoved)
-    assert(!tagged(partial.copy(limit = 8, mode = Final)).shouldThisBeRemoved)
-    val global = partial.copy(child = SortExec(order, global = true, child))
-    assert(tagged(global).convertIfNeeded().children.head.isInstanceOf[GpuSortExec])
+    val finalLimit = tagged(partial.copy(mode = Final, child = local))
+    assert(!finalLimit.shouldThisBeRemoved && !finalLimit.childPlans.head.shouldThisBeRemoved)
+    val globalSort = partial.copy(child = local.copy(global = true))
+    assert(!tagged(globalSort).childPlans.head.shouldThisBeRemoved)
+    val differentOrder = Seq(SortOrder(child.output.head, Descending))
+    assert(!tagged(partial.copy(orderSpec = differentOrder, child = local))
+      .childPlans.head.shouldThisBeRemoved)
+    for (key <- Seq(small.confKey, small.childPlans.head.confKey)) {
+      val fallback = tagged(partial.copy(child = local.copy()), Map(key -> "false"))
+      assert(!fallback.childPlans.head.shouldThisBeRemoved)
+    }
   }
 
   private def checkParity(sql: String, enabled: Boolean): GpuWindowGroupLimitExec = {

@@ -64,14 +64,6 @@ class GpuWindowGroupLimitExecMeta(limitExec: WindowGroupLimitExec,
   private val windowOrder = limitExec.partitionSpec.map(SortOrder(_, Ascending)) ++
     limitExec.orderSpec
 
-  // EnsureRequirements has already run. Only undo its matching local sort, not a global
-  // sort (which also provides distribution) or a stronger user-specified ordering.
-  private def inputPlan: SparkPlanMeta[SparkPlan] = wrapped.child match {
-    case s: SortExec if optimizePartial && !s.global && s.sortOrder == windowOrder &&
-        childPlans.head.canThisBeReplaced => childPlans.head.childPlans.head
-    case _ => childPlans.head
-  }
-
   override def tagPlanForGpu(): Unit = {
     wrapped.rankLikeFunction match {
       case DenseRank(_) =>
@@ -82,14 +74,13 @@ class GpuWindowGroupLimitExecMeta(limitExec: WindowGroupLimitExec,
     }
 
     wrapped.mode match {
-      case Partial if optimizePartial =>
-        val child = inputPlan
-        if (!windowOrder.forall(_.deterministic) ||
-            child.wrapped.logicalLink.flatMap(_.stats.rowCount).exists(_ <= wrapped.limit)) {
-          shouldBeRemoved("Partial WindowGroupLimit needs deterministic keys and more than K rows")
-          if (child ne childPlans.head) {
-            childPlans.head.shouldBeRemoved("Partial WindowGroupLimit was removed")
-          }
+      case Partial if optimizePartial && canThisBeReplaced =>
+        val child = childPlans.head
+        // Only undo the matching local sort, not a global sort or a stronger ordering.
+        child.wrapped match {
+          case s: SortExec if !s.global && s.sortOrder == windowOrder && child.canThisBeReplaced =>
+            child.shouldBeRemoved("Partial WindowGroupLimit sorts candidates on the GPU")
+          case _ =>
         }
       case Partial =>
       case Final =>
@@ -260,7 +251,7 @@ class GpuWindowGroupLimitExecMeta(limitExec: WindowGroupLimitExec,
                             rankFunction.convertToGpu(),
                             limitExec.limit,
                             limitExec.mode,
-                            inputPlan.convertIfNeeded())(windowOrder, optimizePartial)
+                            childPlans.head.convertIfNeeded())(windowOrder, optimizePartial)
   }
 }
 
