@@ -516,6 +516,18 @@ values occurring before the transition between the Julian and Gregorian calendar
 When writing `spark.sql.legacy.parquet.datetimeRebaseModeInWrite` is currently ignored as described
 [here](https://github.com/NVIDIA/cudf-spark/issues/144).
 
+Starting with Spark 3.5.10 in the Spark 3.5 line, the CPU vectorized reader rejects a bit-packed
+run that declares more groups than are needed to encode the page's values. Fastparquet releases
+before 2026.9.0 can write such a run when a page contains nulls (fastparquet writes NaN as null by
+default) and the page's value count is a multiple of eight. Spark 4.x and the non-vectorized reader
+accept these files. The GPU reader also currently accepts them. With
+`spark.sql.files.ignoreCorruptFiles=false`, the CPU read fails while the GPU returns all of the
+file's rows. With `ignoreCorruptFiles=true`, the CPU stops reading the file at the malformed page
+and retains rows read from earlier pages, while the GPU returns all rows. Set
+[`spark.cudf.sql.format.parquet.read.enabled`](additional-functionality/advanced_configs.md#sql.format.parquet.read.enabled)
+to `false` to preserve Spark's behavior for affected files. [Issue #17333](https://github.com/NVIDIA/cudf-spark/issues/17333)
+tracks GPU reader validation for malformed Parquet pages.
+
 The plugin supports reading and writing `uncompressed`, `snappy`, `gzip` and `zstd` Parquet files.
 At this point, the plugin cannot fall back to the CPU when reading an unsupported compression
 format, and will error out in that case.
