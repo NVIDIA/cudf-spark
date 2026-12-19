@@ -519,6 +519,7 @@ object ConfVersionInfo {
     "spark.cudf.sql.metrics.level" -> V21_06_0,
     "spark.cudf.sql.mode" -> V22_02_0,
     "spark.cudf.sql.multiThreadedRead.numThreads" -> V22_08_0,
+    "spark.cudf.sql.operatorChainSelection.enabled" -> "Unreleased",
     "spark.cudf.sql.optimizer.joinReorder.enabled" -> "v23.04.0",
     "spark.cudf.sql.partitioning.HashPartitioning" -> V0_1_0,
     "spark.cudf.sql.partitioning.RangePartitioning" -> V0_1_0,
