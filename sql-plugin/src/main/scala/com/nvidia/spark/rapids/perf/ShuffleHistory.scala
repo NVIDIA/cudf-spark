@@ -16,6 +16,9 @@
 
 package com.nvidia.spark.rapids.perf
 
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
 import java.time.Duration
 
 import com.nvidia.spark.history.{DimensionSpec, DimMatch, DimValue, MetricStores, Retention}
@@ -23,24 +26,24 @@ import com.nvidia.spark.rapids.{GpuCoalesceBatches, GpuRowToColumnarExec, GpuShu
 
 import org.apache.spark.SparkContext
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.plans.physical.{RoundRobinPartitioning, SinglePartition}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.SQLShuffleWriteMetricsReporter
 import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase
+import org.apache.spark.unsafe.types.UTF8String
 
 /** One family so all three measures share a single batched lookup and planning budget. */
 object ShuffleObservation extends HistoryMetric {
   override val id: Int = 2
   override val name: String = "shuffle.exchange"
-  override val version: Int = 1
+  override val version: Int = 2
   override val retention: Retention = new Retention(Duration.ofDays(7), Duration.ofDays(14))
   override val dimensions: Seq[DimensionSpec] = Seq(
     new DimensionSpec("plan", DimValue.Kind.LONG),
-    new DimensionSpec("partitioning", DimValue.Kind.LONG),
-    new DimensionSpec("partitions", DimValue.Kind.LONG),
+    new DimensionSpec("planLo", DimValue.Kind.LONG),
     new DimensionSpec("measure", DimValue.Kind.STRING))
 }
 
@@ -53,12 +56,13 @@ object ShuffleHistory extends HistoryHeuristic with Logging {
   private val history = new MetricHistory(ShuffleObservation, () => MetricStores.current())
   override def declare(): Unit = active.foreach(history.declare)
 
-  private val learned = TreeNodeTag[ShuffleEstimates]("rapids.shuffle.estimates")
-  private val measures = Seq("bytes", "max_over_mean", "peak_rmm_bytes")
+  private val measures = Seq("bytes", "max_over_mean", "peak_rmm_bytes", "checksum")
 
   /** Inputs to per-exchange mode selection and subgroup sizing, not a transport override. */
   def estimates(exchange: GpuShuffleExchangeExecBase, static: => ShuffleEstimates)
-      : ShuffleEstimates = exchange.getTagValue(learned).getOrElse(static)
+      : ShuffleEstimates = active.flatMap { policy =>
+    keys(exchange).flatMap(lookup(_, policy))
+  }.getOrElse(static)
 
   // Only look through unlinked transitions, never past a filter or projection.
   private def producer(plan: SparkPlan): SparkPlan = plan match {
@@ -67,18 +71,52 @@ object ShuffleHistory extends HistoryHeuristic with Logging {
     case _ => plan
   }
 
-  private def keys(exchange: GpuShuffleExchangeExecBase): Option[Seq[Map[String, DimValue]]] =
-    exchange.logicalLink.orElse(producer(exchange.child).logicalLink).map { logical =>
-      val output = exchange.outputPartitioning
-      val partitioning = output match {
-        case e: Expression => QueryPlan.normalizeExpressions(e, exchange.output).semanticHash()
-        case other => other.getClass.getName.hashCode
+  // Hash typed, length-delimited canonical fields, not truncated explain text or 32-bit hashes.
+  private def fingerprint(value: Any): ByteBuffer = {
+    val digest = MessageDigest.getInstance("SHA-256")
+    def put(s: String): Unit = {
+      val bytes = s.getBytes(UTF_8)
+      digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array())
+      digest.update(bytes)
+    }
+    def add(v: Any): Unit = v match {
+      case null => put("null")
+      case a: AttributeReference => put(s"attr:${a.exprId.id}:${a.nullable}:${a.dataType.json}")
+      case mode: Enumeration#Value => put(s"enum:$mode")
+      case xs: Seq[_] =>
+        put(s"seq:${xs.size}")
+        xs.foreach(add)
+      case p: Product =>
+        put(p.getClass.getName)
+        p.productIterator.foreach(add)
+      case _: Number | _: Boolean | _: String | _: UTF8String => put(v.getClass.getName + ":" + v)
+      case _ => throw new IllegalArgumentException("Unsupported shuffle key field")
+    }
+    add(value)
+    ByteBuffer.wrap(digest.digest())
+  }
+
+  private def keys(exchange: GpuShuffleExchangeExecBase): Option[Seq[Map[String, DimValue]]] = try {
+    for {
+      logical <- exchange.logicalLink.orElse(producer(exchange.child).logicalLink)
+      partitioning <- exchange.outputPartitioning match {
+        case e: Expression => Some(QueryPlan.normalizeExpressions(e, exchange.output))
+        case p @ (_: RoundRobinPartitioning | SinglePartition) => Some(p)
+        case _ => None
       }
-      val key = Map("plan" -> DimValue.of(logical.semanticHash().toLong),
-        "partitioning" -> DimValue.of(partitioning.toLong),
-        "partitions" -> DimValue.of(output.numPartitions.toLong))
+    } yield {
+      val hash = fingerprint((logical.canonicalized, partitioning))
+      val key = Map("plan" -> DimValue.of(hash.getLong), "planLo" -> DimValue.of(hash.getLong))
       measures.map(m => key + ("measure" -> DimValue.of(m)))
     }
+  } catch {
+    case t: Throwable if MetricHistory.isContained(t) => None
+  }
+
+  // Readings expose only a Double and timestamp. Bind the tuple with an exactly representable
+  // positive 53-bit checksum in the same lookup, even when two completions share a millisecond.
+  private def checksum(values: Seq[Double]): Double =
+    (fingerprint(values).getLong >>> 11).toDouble + 1
 
   private def lookup(keys: Seq[Map[String, DimValue]], policy: HistoryPolicy)
       : Option[ShuffleEstimates] = {
@@ -89,7 +127,9 @@ object ShuffleHistory extends HistoryHeuristic with Logging {
         bytes <- results(0).headOption
         skew <- results(1).headOption
         peak <- results(2).headOption
-        if bytes.observedMs() == skew.observedMs() && bytes.observedMs() == peak.observedMs()
+        check <- results(3).headOption
+        if Seq(bytes, skew, peak).forall(_.observedMs() == check.observedMs())
+        if checksum(Seq(bytes.value(), skew.value(), peak.value())) == check.value()
         if bytes.value() >= 1 && skew.value() >= 1 && peak.value() >= 1
       } yield ShuffleEstimates(bytes.value().toLong, skew.value(), peak.value().toLong)
     }
@@ -104,7 +144,8 @@ object ShuffleHistory extends HistoryHeuristic with Logging {
         if (total > 0) {
           val skew = partitions.max.toDouble * partitions.length / total
           val now = System.currentTimeMillis()
-          keys.zip(Seq(bytes.toDouble, skew, peak.toDouble)).foreach {
+          val values = Seq(bytes.toDouble, skew, peak.toDouble)
+          keys.zip(values :+ checksum(values)).foreach {
             case (key, value) => history.record(key, value, now, policy)
           }
         }
@@ -115,22 +156,21 @@ object ShuffleHistory extends HistoryHeuristic with Logging {
   /** Called after assigning the map stage's task metrics. */
   def plan(sc: SparkContext, exchange: GpuShuffleExchangeExecBase, stage: Option[GpuTaskMetrics])(
       partitionSizes: => Option[Array[Long]]): Unit = {
-    exchange.unsetTagValue(learned)
-    active.foreach { policy =>
-      try {
-        keys(exchange).foreach { dims =>
-          lookup(dims, policy).foreach(exchange.setTagValue(learned, _))
-          for (id <- ExecutionEndCallbacks.currentExecutionId(sc); metrics <- stage) {
-            val peak = metrics.trackStagePeak(sc)
-            val written = exchange.metrics(SQLShuffleWriteMetricsReporter.SHUFFLE_BYTES_WRITTEN)
-            ExecutionEndCallbacks.register(id, () =>
-              record(dims, written.value, peak.value, partitionSizes, policy))
-          }
-        }
-      } catch {
-        case t: Throwable if MetricHistory.isContained(t) =>
-          logDebug("Shuffle history unavailable; keeping static estimates", t)
+    try {
+      for {
+        policy <- active
+        metrics <- stage
+        id <- ExecutionEndCallbacks.currentExecutionId(sc)
+        dims <- keys(exchange)
+      } {
+        val peak = metrics.trackStagePeak(sc)
+        val written = exchange.metrics(SQLShuffleWriteMetricsReporter.SHUFFLE_BYTES_WRITTEN)
+        ExecutionEndCallbacks.register(id, () =>
+          record(dims, written.value, peak.value, partitionSizes, policy))
       }
+    } catch {
+      case t: Throwable if MetricHistory.isContained(t) =>
+        logDebug("Shuffle history unavailable; keeping static estimates", t)
     }
   }
 }

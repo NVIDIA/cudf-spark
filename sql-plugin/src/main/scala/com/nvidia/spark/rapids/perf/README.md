@@ -116,12 +116,13 @@ Store errors are logged once per JVM per reason and the decision falls back to s
 
 ## Shuffle estimates
 
-With a provider installed, `ShuffleHistory` batches three lookups for each GPU shuffle with
-logical provenance. It keys on the logical plan's semantic hash, partitioning and fan-out.
+With a provider installed, `ShuffleHistory` fingerprints the canonical logical producer and
+normalized partitioning (including fan-out) together. Only the 128-bit digest is stored.
 At SQL execution end it records bytes written, largest / mean reducer size (including empty
 reducers, from Spark map output statistics) and the largest successful map task RMM footprint.
-`ShuffleHistory.estimates` returns the static inputs unless all three readings have the same
-timestamp within seven days. These are planning inputs, not a change to shuffle routing.
+Only `ShuffleHistory.estimates` requests a lookup. The three readings and their checksum must
+agree within one timestamp in the last seven days, or it returns the static inputs. No routing
+or sizing decision consumes these estimates yet, so transitions record without reading.
 
 ## Adding a heuristic
 

@@ -933,7 +933,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
     }
   }
 
-  private def insertStageLevelMetrics(plan: SparkPlan): Unit = {
+  private[rapids] def insertStageLevelMetrics(plan: SparkPlan): Unit = {
     val sc = SparkSession.active.sparkContext
     val gen = new AtomicInteger(0)
     val allMetrics = mutable.Map[Int, GpuTaskMetrics]()

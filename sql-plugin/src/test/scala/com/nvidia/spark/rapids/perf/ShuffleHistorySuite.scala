@@ -18,15 +18,15 @@ package com.nvidia.spark.rapids.perf
 
 import java.time.Duration
 
-import com.nvidia.spark.history.{DimValue, MetricStores, Observation}
-import com.nvidia.spark.rapids.{GpuCoalesceBatches, GpuFilterExec, GpuProjectExec, GpuRoundRobinPartitioning, RapidsConf, TargetSize}
+import com.nvidia.spark.history.{MetricStores, Observation}
+import com.nvidia.spark.rapids.{GpuCoalesceBatches, GpuFilterExec, GpuProjectExec, GpuRangeExec, GpuRoundRobinPartitioning, GpuTransitionOverrides, RapidsConf, TargetSize}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkContext
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.plans.logical.Range
-import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
+import org.apache.spark.sql.catalyst.plans.physical.{RoundRobinPartitioning, UnknownPartitioning}
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec, RangeExec, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
@@ -59,7 +59,7 @@ class ShuffleHistorySuite extends AnyFunSuite {
     GpuShuffleExchangeExec(GpuRoundRobinPartitioning(count), child,
       ENSURE_REQUIREMENTS)(RoundRobinPartitioning(count))
 
-  private def exchange(end: Long = 10, count: Int = 4): GpuShuffleExchangeExec = {
+  private def exchange(end: Long = 1, count: Int = 4): GpuShuffleExchangeExec = {
     val logical = Range(0L, end, 1L, Some(2))
     val gpu = shuffle(RangeExec(logical), count)
     gpu.setLogicalLink(logical)
@@ -67,7 +67,7 @@ class ShuffleHistorySuite extends AnyFunSuite {
   }
 
   test("filtered SQL looks up shuffle history by the filter or projection below coalescing") {
-    withHistory { (sc, store) =>
+    withHistory { (_, store) =>
       Seq("id", "id + 1").foreach { column =>
         val query = SparkSession.active.sql(
           s"SELECT $column FROM range(10) WHERE id > 2").queryExecution
@@ -76,10 +76,29 @@ class ShuffleHistorySuite extends AnyFunSuite {
           case p: ProjectExec => GpuProjectExec(p.projectList.toList, p.child)()
         }
         val gpu = shuffle(GpuCoalesceBatches(producer, TargetSize(4096)), 4)
-        ShuffleHistory.plan(sc, gpu, None)(fail("unused shuffle"))
-        val key = DimValue.of(query.optimizedPlan.semanticHash().toLong)
-        assert(store.lookupCalls.exists(_._1.where().get("plan").values().contains(key)))
+        store.lookupCalls.clear()
+        ShuffleHistory.estimates(gpu, static)
+        val direct = shuffle(producer, 4)
+        direct.setLogicalLink(query.optimizedPlan)
+        ShuffleHistory.estimates(direct, static)
+        val calls = store.lookupCalls.map(_._1.where())
+        assert(calls.size == 8 && calls.take(4) == calls.drop(4))
       }
+    }
+  }
+
+  test("GPU transitions register the map stage only for executions and never eagerly look up") {
+    withHistory { (sc, store) =>
+      val transitions = new GpuTransitionOverrides(SparkSession.active)
+      val logical = Range(0L, 10L, 1L, Some(2))
+      val child = GpuRangeExec(0L, 10L, 1L, 2, logical.output, 4096)
+      child.setLogicalLink(logical)
+      transitions.insertStageLevelMetrics(shuffle(child, 4))
+      assert(ExecutionEndCallbacks.trackedCount == 0)
+      sc.setLocalProperty(SQLExecution.EXECUTION_ID_KEY, "17")
+      transitions.insertStageLevelMetrics(shuffle(child, 4))
+      assert(child.getTaskMetrics.isDefined && ExecutionEndCallbacks.trackedCount == 1)
+      assert(store.lookupCalls.isEmpty)
     }
   }
 
@@ -92,8 +111,9 @@ class ShuffleHistorySuite extends AnyFunSuite {
       var sizes = Option.empty[Array[Long]]
       sc.setLocalProperty(SQLExecution.EXECUTION_ID_KEY, "17")
       ShuffleHistory.plan(sc, first, Some(stage))(sizes)
+      assert(store.lookupCalls.isEmpty)
       assert(ShuffleHistory.estimates(first, static) == static)
-      assert(store.lookupCalls.map(_._2).toList == List.fill(3)(Duration.ofMillis(37)))
+      assert(store.lookupCalls.map(_._2).toList == List.fill(4)(Duration.ofMillis(37)))
       var probed = false
       val idle = new GpuTaskMetrics
       ShuffleHistory.plan(sc, exchange(), Some(idle)) {
@@ -101,6 +121,11 @@ class ShuffleHistorySuite extends AnyFunSuite {
         sizes
       }
       idle.recordFootprint(256L)
+      val second = exchange()
+      val peer = new GpuTaskMetrics
+      ShuffleHistory.plan(sc, second, Some(peer))(Some(Array.fill(4)(1L)))
+      peer.recordFootprint(512L)
+      second.metrics("shuffleBytesWritten").add(999L)
       sc.setLocalProperty(SQLExecution.EXECUTION_ID_KEY, null)
       sc.parallelize(Seq(256L, 768L, 32L), 3).foreach(stage.recordFootprint)
       first.metrics("shuffleBytesWritten").add(123L)
@@ -110,16 +135,18 @@ class ShuffleHistorySuite extends AnyFunSuite {
       assert(store.stored.isEmpty)
       listener.onOtherEvent(SparkListenerSQLExecutionEnd(17L, 0L))
       assert(!probed, "no map output lookup for an exchange that never wrote")
-      assert(store.stored.map(_.value()).toList == List(123.0, 2.4, 768.0))
-
-      def decide(gpu: GpuShuffleExchangeExec): ShuffleEstimates = {
-        ShuffleHistory.plan(sc, gpu, None)(fail("consultation must not collect statistics"))
-        ShuffleHistory.estimates(gpu, static)
-      }
+      val concurrent = store.stored.drop(4)
+      store.stored.remove(4, 4)
+      def decide(gpu: GpuShuffleExchangeExec) = ShuffleHistory.estimates(gpu, static)
       val next = exchange()
       assert(decide(next) == ShuffleEstimates(123, 2.4, 768))
-      assert(decide(exchange(end = 11)) == static)
+      assert(decide(exchange(end = 4294967296L)) == static) // Same semanticHash as Range(0, 1).
       assert(decide(exchange(count = 8)) == static)
+      val other = GpuShuffleExchangeExec(GpuRoundRobinPartitioning(4), next.child,
+        ENSURE_REQUIREMENTS)(UnknownPartitioning(4))
+      other.setLogicalLink(next.logicalLink.get)
+      store.lookupCalls.clear()
+      assert(decide(other) == static && store.lookupCalls.isEmpty)
       store.lookupThrows = Some(new IllegalStateException("unavailable"))
       assert(decide(next) == static)
       store.lookupThrows = None
@@ -129,6 +156,15 @@ class ShuffleHistorySuite extends AnyFunSuite {
       store.stored(2) = age(peak, 1)
       assert(decide(next) == static)
       store.stored(2) = peak
+      // Replay interleaved same-key completions at one timestamp, with dropped writes.
+      for (indices <- Seq(Seq(0), Seq(0, 2, 3), Seq(0, 1, 3), Seq(1), Seq(2), Seq(3))) {
+        indices.foreach { i =>
+          val o = concurrent(i)
+          store.record(new Observation(o.metric(), o.dimensions(), o.value(), peak.timestampMs()))
+        }
+        assert(decide(next) == static)
+        store.stored.remove(4, indices.size)
+      }
       val stale = Duration.ofDays(8).toMillis
       store.stored.indices.foreach(i => store.stored(i) = age(store.stored(i), stale))
       assert(decide(next) == static)
