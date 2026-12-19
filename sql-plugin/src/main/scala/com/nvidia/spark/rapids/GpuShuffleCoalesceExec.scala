@@ -139,8 +139,6 @@ object CoalesceReadOption extends Logging {
 }
 
 object GpuShuffleCoalesceUtils {
-  private[rapids] final val NO_TABLES_TO_CONCAT_MSG = "no tables to be concatenated"
-
   /**
    * Creates a split policy that divides a sequence of tables based on target byte size.
    * splitTargetSizeInHalfGpu uses dataSize/2 when dataSize is known and smaller than
@@ -152,14 +150,21 @@ object GpuShuffleCoalesceUtils {
       tableOperator: SerializedTableOperator[T, _],
       minSize: Long): CloseableTableSeqWithTargetSize[T] =>
       Seq[CloseableTableSeqWithTargetSize[T]] = {
-    (wrapper: CloseableTableSeqWithTargetSize[T]) => {
-      val tables = wrapper
+    (wrapper: CloseableTableSeqWithTargetSize[T]) => closeOnExcept(wrapper) { _ =>
+      val tables = wrapper.tables
       if (tables.length <= 1) {
         throw new com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM(
           s"GPU OutOfMemory: a sequence of ${tables.length} tables cannot be split!")
       }
 
-      val newTargetSize = splitTargetSizeInHalfGpu(wrapper.targetSize).head
+      val effectiveTarget = if (wrapper.targetSize.dataSize > wrapper.targetSize.targetSize) {
+        withResource(wrapper.targetSize) { ts =>
+          AutoCloseableTargetSize(ts.dataSize, ts.minSize, ts.dataSize)
+        }
+      } else {
+        wrapper.targetSize
+      }
+      val newTargetSize = splitTargetSizeInHalfGpu(effectiveTarget).head
       val targetByteSize = newTargetSize.targetSize
 
       var currentSize = 0L
@@ -176,15 +181,22 @@ object GpuShuffleCoalesceUtils {
         }
       }
 
+      if (splitIndex == 0) {
+        splitIndex = tables.length / 2
+        firstHalfSize = tables.take(splitIndex).map(tableOperator.getDataLen).sum
+      }
+
       val firstHalfTables = tables.take(splitIndex)
       val secondHalfTables = tables.drop(splitIndex)
       val secondHalfSize = newTargetSize.dataSize - firstHalfSize
 
       Seq(
         CloseableTableSeqWithTargetSize(firstHalfTables,
-          AutoCloseableTargetSize(targetByteSize, newTargetSize.minSize, firstHalfSize)),
+          AutoCloseableTargetSize(
+            math.max(targetByteSize, firstHalfSize), newTargetSize.minSize, firstHalfSize)),
         CloseableTableSeqWithTargetSize(secondHalfTables,
-          AutoCloseableTargetSize(targetByteSize, newTargetSize.minSize, secondHalfSize))
+          AutoCloseableTargetSize(
+            math.max(targetByteSize, secondHalfSize), newTargetSize.minSize, secondHalfSize))
       )
     }
   }
@@ -231,7 +243,7 @@ object GpuShuffleCoalesceUtils {
       }
     } else {
       new HostShuffleCoalesceIterator(iter, targetSize, concatTimeMetric, inBatchesMetric,
-        inRowsMetric, readThrottlingMetric)
+        inRowsMetric, readThrottlingMetric, readOption.useAsync)
     }
     val maybeBufferedIter: Iterator[_ <: AutoCloseable] = if (prefetchFirstBatch) {
       val bufferedIter = new CloseableBufferedIterator(hostIter)
@@ -310,6 +322,13 @@ class JCudfCoalescedHostResult(hostConcatResult: HostConcatResult) extends Coale
   override def getDataSize: Long = hostConcatResult.getTableHeader.getDataLen
 }
 
+object EmptyHostResult extends CoalescedHostResult {
+  override def toGpuBatch(dataTypes: Array[DataType]): ColumnarBatch =
+    GpuColumnVector.emptyBatchFromTypes(dataTypes)
+  override def getDataSize: Long = 0L
+  override def close(): Unit = {}
+}
+
 class JCudfTableOperator
   extends SerializedTableOperator[SerializedTableColumn, CoalescedHostResult] {
   override def getDataLen(table: SerializedTableColumn): Long = table.header.getDataLen
@@ -317,16 +336,33 @@ class JCudfTableOperator
   override def getNumRows(table: SerializedTableColumn): Int = table.header.getNumRows
 
   override def concat(tables: Array[SerializedTableColumn]): CoalescedHostResult = {
-    assert(tables.nonEmpty, GpuShuffleCoalesceUtils.NO_TABLES_TO_CONCAT_MSG)
-    val numCols = tables.head.header.getNumColumns
-    val ret = if (numCols == 0) {
-      val totalRowsNum = tables.map(getNumRows).sum
-      cudf_utils.HostConcatResultUtil.rowsOnlyHostConcatResult(totalRowsNum)
+    if (tables.isEmpty) {
+      EmptyHostResult
     } else {
-      val (headers, buffers) = tables.map(t => (t.header, t.hostBuffer)).unzip
-      JCudfSerialization.concatToHostBuffer(headers, buffers)
+      val numCols = tables.head.header.getNumColumns
+      val ret = if (numCols == 0) {
+        val totalRowsNum = tables.map(getNumRows).sum
+        cudf_utils.HostConcatResultUtil.rowsOnlyHostConcatResult(totalRowsNum)
+      } else if (tables.length == 1) {
+        val single = tables.head
+        val dataLen = single.header.getDataLen
+        val hostBuf = if (single.hostBuffer == null) {
+          HostMemoryBuffer.allocate(0, false)
+        } else if (single.hostBuffer.getLength == dataLen) {
+          single.hostBuffer.incRefCount()
+          single.hostBuffer
+        } else {
+          single.hostBuffer.slice(0, dataLen)
+        }
+        closeOnExcept(hostBuf) { _ =>
+          new HostConcatResult(single.header, hostBuf)
+        }
+      } else {
+        val (headers, buffers) = tables.map(t => (t.header, t.hostBuffer)).unzip
+        JCudfSerialization.concatToHostBuffer(headers, buffers)
+      }
+      new JCudfCoalescedHostResult(ret)
     }
-    new JCudfCoalescedHostResult(ret)
   }
 }
 
@@ -353,9 +389,9 @@ class KudoTableOperator(kudo: Option[KudoSerializer])
     .getNumRows
 
   override def concat(columns: Array[KudoSerializedTableColumn]): CoalescedHostResult = {
-    require(columns.nonEmpty, GpuShuffleCoalesceUtils.NO_TABLES_TO_CONCAT_MSG)
-    val numCols = columns.head.spillableKudoTable.header.getNumColumns
-    if (numCols == 0) {
+    if (columns.isEmpty) {
+      EmptyHostResult
+    } else if (columns.head.spillableKudoTable.header.getNumColumns == 0) {
       val totalRowsNum = columns.map(getNumRows).sum
       RowCountOnlyMergeResult(totalRowsNum)
     } else {
@@ -380,12 +416,43 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
     column.spillableKudoTable.header
       .getNumRows
 
+  private def assembleSingleTable(skt: SpillableKudoTable): ColumnarBatch = {
+    val headerSize = skt.header.getSerializedSize
+    val dataLen = skt.header.getTotalDataLen
+    val totalDevSize = headerSize.toLong + dataLen
+    val offsetsBufSize = 16L
+    withResource(skt.makeKudoTable) { kudoTable =>
+      withResource(HostMemoryBuffer.allocate(offsetsBufSize + headerSize, false)) { metaHost =>
+        metaHost.setLong(0L, 0L)
+        metaHost.setLong(8L, totalDevSize)
+        skt.header.writeTo(metaHost, offsetsBufSize)
+        val dataDevBuf = DeviceMemoryBuffer.allocate(totalDevSize)
+        val devBuffers = closeOnExcept(dataDevBuf) { d =>
+          KudoBuffers(d, DeviceMemoryBuffer.allocate(offsetsBufSize))
+        }
+        withResource(devBuffers) { case KudoBuffers(dataDev, offsetsDev) =>
+          offsetsDev.copyFromHostBuffer(0L, metaHost, 0L, offsetsBufSize)
+          dataDev.copyFromHostBuffer(0L, metaHost, offsetsBufSize, headerSize)
+          if (dataLen > 0) {
+            dataDev.copyFromHostBuffer(headerSize, kudoTable.getBuffer, 0L, dataLen)
+          }
+          withResource(KudoGpuSerializer.assembleFromDeviceRaw(
+              GpuColumnVector.from(dataTypes), dataDev, offsetsDev)) { table =>
+            GpuColumnVector.from(table, dataTypes)
+          }
+        }
+      }
+    }
+  }
+
   override def concat(columns: Array[KudoSerializedTableColumn]): ColumnarBatch = {
-    require(columns.nonEmpty, GpuShuffleCoalesceUtils.NO_TABLES_TO_CONCAT_MSG)
-    val numCols = columns.head.spillableKudoTable.header.getNumColumns
-    if (numCols == 0) {
+    if (columns.isEmpty) {
+      GpuColumnVector.emptyBatchFromTypes(dataTypes)
+    } else if (columns.head.spillableKudoTable.header.getNumColumns == 0) {
       val totalRowsNum = columns.map(getNumRows).sum
       new ColumnarBatch(Array.empty, totalRowsNum)
+    } else if (columns.length == 1) {
+      assembleSingleTable(columns.head.spillableKudoTable)
     } else {
       // Each spilled table is copied straight into the staging buffer rather
       // than being materialized into a host buffer of its own first. That is
@@ -492,6 +559,7 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
     val allCloseables = new ArrayBuffer[AutoCloseable]()
     // Collect all serialized tables
     serializedTables.forEach(table => allCloseables += table)
+    pendingResultIter.collect { case ac: AutoCloseable => allCloseables += ac }
     // Collect all AutoCloseable results from pending iterator
     inputIter.foreach(_.foreach {
       case ac: AutoCloseable => allCloseables += ac
@@ -515,6 +583,7 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
       if (iter.hasNext) {
         Some(iter.next())
       } else {
+        pendingResultIter.collect { case ac: AutoCloseable => ac.close() }
         pendingResultIter = None
         None
       }
@@ -527,7 +596,8 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
       splitPolicy match {
         case Some(policy) =>
           val dataSize = tablesSeq.map(tableOperator.getDataLen).sum
-          val targetSizeWrapper = AutoCloseableTargetSize(targetBatchByteSize,
+          val initialTarget = math.max(targetBatchByteSize, dataSize)
+          val targetSizeWrapper = AutoCloseableTargetSize(initialTarget,
             minSplitSizeForRetry, dataSize)
           val wrapper = CloseableTableSeqWithTargetSize(tablesSeq, targetSizeWrapper)
           val wrapperIter = Iterator(wrapper)
@@ -536,17 +606,21 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
             tableOperator.concat(wrappedSeq.toArray)
           }
           // Store the iterator so we can yield results one by one if splits occurred
-          if (resultIter.hasNext) {
-            val firstResult = resultIter.next()
-            closeOnExcept(firstResult) { _ =>
-              // If there are more results, store the iterator for subsequent calls
-              if (resultIter.hasNext) {
-                pendingResultIter = Some(resultIter)
+          closeOnExcept(resultIter) { _ =>
+            if (resultIter.hasNext) {
+              val firstResult = resultIter.next()
+              closeOnExcept(firstResult) { _ =>
+                // If there are more results, store the iterator for subsequent calls
+                if (resultIter.hasNext) {
+                  pendingResultIter = Some(resultIter)
+                } else {
+                  resultIter.close()
+                }
               }
+              firstResult
+            } else {
+              throw new IllegalStateException("withRetry returned empty iterator")
             }
-            firstResult
-          } else {
-            throw new IllegalStateException("withRetry returned empty iterator")
           }
         case None =>
           withRetryNoSplit(tablesSeq) { tablesSeq =>
@@ -556,9 +630,10 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
     }
   }
 
-  protected def bufferNextBatch(): Unit = {
+  protected def bufferNextBatch(singleTableOnly: Boolean = false): Unit = {
     if (numTablesInBatch == serializedTables.size()) {
-      var batchCanGrow = batchByteSize < targetBatchByteSize
+      var batchCanGrow = numTablesInBatch == 0 ||
+        (!singleTableOnly && batchByteSize < targetBatchByteSize)
       while (batchCanGrow && iter.hasNext) {
         closeOnExcept(iter.next()) { batch =>
           inputBatchesMetric += 1
@@ -566,13 +641,16 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
           if (batch.numRows > 0) {
             inputRowsMetric += batch.numRows()
             val tableColumn = batch.column(0).asInstanceOf[T]
-            batchCanGrow = canAddToBatch(tableColumn)
+            val fitsTarget = !singleTableOnly && canAddToBatch(tableColumn)
             serializedTables.addLast(tableColumn)
             // always add the first table to the batch even if its beyond the target limits
-            if (batchCanGrow || numTablesInBatch == 0) {
+            if (fitsTarget || numTablesInBatch == 0) {
               numTablesInBatch += 1
               numRowsInBatch += tableOperator.getNumRows(tableColumn)
               batchByteSize += tableOperator.getDataLen(tableColumn)
+              batchCanGrow = !singleTableOnly && batchByteSize < targetBatchByteSize
+            } else {
+              batchCanGrow = false
             }
           } else {
             batch.close()
@@ -605,7 +683,7 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
   }
 
   protected def extractAndUpdateBatch(): ArrayBuffer[T] = {
-    val input = new ArrayBuffer[T]()
+    val input = new ArrayBuffer[T](numTablesInBatch)
     for (_ <- 0 until numTablesInBatch)
       input += serializedTables.removeFirst()
     updateBatchState()
@@ -682,12 +760,19 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
     // Check for pending results from splits first
     if (pendingResultIter.exists(_.hasNext)) {
       true
-    } else {
+    } else if (useAsync) {
       // Don't do any heavy things here to support the async read by
       // GpuShuffleAsyncCoalesceIterator.
       // Suppose "iter.hasNext" reads in only a header which should be small
       // enough to make this a very lightweight operation.
       bufferingFuture.isDefined || !serializedTables.isEmpty || iter.hasNext
+    } else {
+      if (serializedTables.isEmpty && iter.hasNext) {
+        NvtxRegistry.ASYNC_SHUFFLE_BUFFER {
+          bufferNextBatch(singleTableOnly = true)
+        }
+      }
+      !serializedTables.isEmpty
     }
   }
 
@@ -751,7 +836,12 @@ abstract class GpuCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
     if (pendingResultIter.exists(_.hasNext)) {
       true
     } else {
-      !serializedTables.isEmpty || iter.hasNext
+      if (serializedTables.isEmpty && iter.hasNext) {
+        withResource(new NvtxRange("BufferFirstNonEmptyTable", NvtxColor.ORANGE)) { _ =>
+          bufferNextBatch(singleTableOnly = true)
+        }
+      }
+      !serializedTables.isEmpty
     }
   }
 
@@ -783,9 +873,11 @@ class HostShuffleCoalesceIterator(
     concatTimeMetric: GpuMetric = NoopMetric,
     inputBatchesMetric: GpuMetric = NoopMetric,
     inputRowsMetric: GpuMetric = NoopMetric,
-    readThrottlingMetric: GpuMetric = NoopMetric)
+    readThrottlingMetric: GpuMetric = NoopMetric,
+    useAsync: Boolean = false)
   extends HostCoalesceIteratorBase[SerializedTableColumn](iter, targetBatchSize,
-    concatTimeMetric, inputBatchesMetric, inputRowsMetric, readThrottlingMetric) {
+    concatTimeMetric, inputBatchesMetric, inputRowsMetric, readThrottlingMetric,
+    useAsync = useAsync) {
   override protected val tableOperator = new JCudfTableOperator
 }
 
