@@ -1136,33 +1136,33 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       finalWriter: ShuffleMapOutputWriter): Array[Long] = {
 
     try {
-      // For each partition, copy data from all partial files in order
-      // Note: Each partial file is read sequentially from beginning to end,
-      // so no need to reset read position between partitions
-      (0 until numPartitions).foreach { partitionId =>
-        val partWriter = finalWriter.getPartitionWriter(partitionId)
+      // Keep sources alive during the copy; release the leases before source cleanup and commit.
+      SpillablePartialFileHandle.withReadLeases(partialFiles.map(_.handle)) {
+        // Each partial file is read from start to end across consecutive partitions, so its
+        // sequential read position never needs resetting.
+        (0 until numPartitions).foreach { partitionId =>
+          val partWriter = finalWriter.getPartitionWriter(partitionId)
 
-        withResource(partWriter.openStream()) { os =>
-          partialFiles.foreach { partialFile =>
-            val partitionLength = partialFile.partitionLengths(partitionId)
-            if (partitionLength > 0) {
-              val handle = partialFile.handle
+          withResource(partWriter.openStream()) { os =>
+            partialFiles.foreach { partialFile =>
+              val partitionLength = partialFile.partitionLengths(partitionId)
+              if (partitionLength > 0) {
+                val handle = partialFile.handle
 
-              // Read partition data sequentially
-              // No reset needed - handle maintains read position automatically
-              val temp = new Array[Byte](fileBufferSize)
-              var remaining = partitionLength
-              while (remaining > 0) {
-                val bytesToRead = math.min(remaining, temp.length).toInt
-                val bytesRead = handle.read(temp, 0, bytesToRead)
-                if (bytesRead > 0) {
-                  os.write(temp, 0, bytesRead)
-                  remaining -= bytesRead
-                } else {
-                  throw new IOException(
-                    s"EOF reading partition $partitionId " +
-                      s"from partial file ${partialFiles.indexOf(partialFile)}, " +
-                      s"expected $partitionLength bytes, got ${partitionLength - remaining}")
+                val temp = new Array[Byte](fileBufferSize)
+                var remaining = partitionLength
+                while (remaining > 0) {
+                  val bytesToRead = math.min(remaining, temp.length).toInt
+                  val bytesRead = handle.read(temp, 0, bytesToRead)
+                  if (bytesRead > 0) {
+                    os.write(temp, 0, bytesRead)
+                    remaining -= bytesRead
+                  } else {
+                    throw new IOException(
+                      s"EOF reading partition $partitionId " +
+                        s"from partial file ${partialFiles.indexOf(partialFile)}, " +
+                        s"expected $partitionLength bytes, got ${partitionLength - remaining}")
+                  }
                 }
               }
             }

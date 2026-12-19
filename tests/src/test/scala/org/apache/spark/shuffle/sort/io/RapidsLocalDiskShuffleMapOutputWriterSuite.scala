@@ -24,6 +24,7 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import com.nvidia.spark.rapids.ShimLoader
+import com.nvidia.spark.rapids.spill.{ClosedPartialFileHandleException, SpillablePartialFileHandle}
 import org.mockito.ArgumentMatchers.{any, anyInt, anyLong, eq => meq}
 import org.mockito.Mockito.{doAnswer, never, verify, when}
 import org.mockito.invocation.InvocationOnMock
@@ -147,6 +148,44 @@ class RapidsLocalDiskShuffleMapOutputWriterSuite extends AnyFunSuite with Mockit
         anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]())
     } finally {
       writer.abort(null)
+      directory.delete()
+    }
+  }
+
+  test("abort() does not unlink a leased temp file before lazy open") {
+    val directory = Files.createTempDirectory("shuffle-aborted-leased-").toFile
+    val blockResolver = mock[IndexShuffleBlockResolver]
+    when(blockResolver.getDataFile(1, 7L)).thenReturn(new File(directory, "shuffle.data"))
+    val writer = new RapidsLocalDiskShuffleMapOutputWriter(
+      1, 7L, 2, blockResolver, new SparkConf(false))
+    writer.setForceFileOnlyMode()
+    val payload = Array[Byte](9, 8, 7, 6, 5)
+    try {
+      val stream = writer.getPartitionWriter(0).openStream()
+      try {
+        stream.write(payload)
+      } finally {
+        stream.close()
+      }
+      writer.finishWritePhase()
+      val handle = writer.getPartialFileHandle().get
+      val tempFiles = directory.listFiles()
+      assert(tempFiles.length == 1)
+      val file = tempFiles.head
+      assert(file.length() == payload.length)
+
+      val bytes = new Array[Byte](payload.length)
+      SpillablePartialFileHandle.withReadLeases(Seq(handle)) {
+        writer.abort(null)
+        assert(file.isFile, "abort unlinked the source before its first read")
+        assert(handle.readAt(0, bytes, 0, bytes.length) == bytes.length)
+        assert(bytes.sameElements(payload))
+      }
+      assert(!file.exists(), "last lease release did not unlink the source")
+      assertThrows[ClosedPartialFileHandleException](handle.readAt(0, bytes, 0, 1))
+    } finally {
+      writer.abort(null)
+      Option(directory.listFiles()).foreach(_.foreach(_.delete()))
       directory.delete()
     }
   }
