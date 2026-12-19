@@ -66,13 +66,6 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
 
   // ENABLE/DISABLE PROCESSING
 
-  val SCALAR_CACHE_MAX_ENTRIES = conf("spark.cudf.sql.scalarCache.maxEntries")
-    .doc("Maximum number of fixed-width GPU scalars retained per executor. " +
-      "Set at executor startup. Non-positive values disable reuse.")
-    .internal()
-    .integerConf
-    .createWithDefault(256)
-
   val DRIVERLESS_BROADCAST_ENABLED = conf("spark.cudf.sql.driverlessBroadcast.enabled")
     .doc("Use executor-to-executor GPU shuffle reads for eligible broadcast hash joins. " +
       "Databricks retains its existing broadcast path even when this setting is true. " +
@@ -333,6 +326,13 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .doc("When set to true existence joins are enabled on the GPU")
       .booleanConf
       .createWithDefault(true)
+
+  val SCALAR_CACHE_MAX_ENTRIES = conf("spark.cudf.sql.scalarCache.maxEntries")
+    .doc("Maximum number of fixed-width GPU scalars retained per executor. " +
+      "Set at executor startup. Non-positive values disable reuse.")
+    .internal()
+    .integerConf
+    .createWithDefault(256)
 
   val ENABLE_PROJECT_AST = conf("spark.cudf.sql.projectAstEnabled")
       .doc("Enable project operations to use cudf AST expressions when possible.")
