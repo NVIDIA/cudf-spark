@@ -172,9 +172,7 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
       withInput(unsorted, later) { input =>
         val h = new Harness(input.map { batch =>
           closeOnExcept(batch) { cb =>
-            if (!input.hasNext) {
-              assert(SpillFramework.stores.deviceStore.spill(1) > 0)
-            }
+            if (!input.hasNext) { assert(SpillFramework.stores.deviceStore.spill(1) > 0) }
             cb
           }
         }, fn, budget = Some(8 * 12L), limit = 2)
@@ -189,13 +187,11 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
       ("all ties", (u1._1, Seq.fill(4)(1L))))) {
     test(s"Partial rank flushes $name before passing through unreduced input by identity") {
       withInput(first, unsorted) { input =>
-        var last: ColumnarBatch = null
-        val h = new Harness(input.map { cb =>
-          last = cb
-          cb
-        }, RankFunction, budget = Some(1L), limit = 1)
+        val batches = input.buffered
+        val h = new Harness(batches, RankFunction, budget = Some(1L), limit = 1)
         h.drainOne()
         assertResult(first._2)(h.out.toSeq)
+        val last = batches.head
         withResource(h.it.next())(cb => assert(cb eq last))
         assertResult(8L)(h.numOutputRows.value)
         assert(!h.it.hasNext)
@@ -213,9 +209,7 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
   }
 
   test("Partial handles empty input and empty batches between candidates") {
-    withInput() { input =>
-      assert(!new Harness(input, RankFunction, budget = largeBudget).it.hasNext)
-    }
+    assert(!new Harness(Iterator.empty, RankFunction, budget = largeBudget).it.hasNext)
     val empty = (Seq.empty[Int], Seq.empty[Long])
     withInput(empty, unsorted, empty, later) { input =>
       val h = new Harness(input, RankFunction, budget = largeBudget, limit = 2)
@@ -235,6 +229,28 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
         assertResult(if (k < 16) 4 else 2)(h.sortEvents)
         assertResult(if (k < 16) k else k + 4)(h.drain().size)
       }
+    }
+  }
+
+  test("Partial emits a full window before probing a blocking child") {
+    withInput((Seq(1, 2, 3, 1, 2), 1L to 5L), u2) { input =>
+      var emitted = false
+      val gated = input.take(1) ++ { assert(emitted, "premature hasNext"); input }
+      val h = new Harness(gated, RowNumberFunction, budget = Some(5 * 12L), limit = 1)
+      h.drainOne()
+      emitted = true
+      assertResult(Seq(1L, 2L, 3L, 5L))(h.drain())
+    }
+  }
+
+  test("Partial stops carrying when ragged batches add less than the winners") {
+    val first = ((0 until 10000).map(_ % 4900), 1L to 10000L)
+    val small = (0 until 2600, 10001L to 12600L)
+    withInput(first, small, small, small) { input =>
+      val h = new Harness(input, RowNumberFunction, budget = Some(122000L), limit = 1)
+      h.drainOne()
+      assertResult((4900, 4))((h.out.size, h.sortEvents))
+      assertResult(7500)(h.drain().size)
     }
   }
 

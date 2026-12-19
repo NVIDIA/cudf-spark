@@ -336,31 +336,32 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
     withResource(ArrayBuffer.empty[SpillableColumnarBatch]) { staging =>
       var carry = true
       while (carry) {
-        var bytes = staging.headOption.fold(0L)(_.sizeInBytes)
+        val carried = staging.headOption.fold(0L)(_.sizeInBytes)
+        var bytes = carried
         var rows = staging.headOption.fold(0L)(_.numRows().toLong)
         def fits: Boolean = {
           val batch = bufferedInput.head
           peeked = true
           bytes + batch.sizeInBytes <= budget && rows + batch.numRows() <= Int.MaxValue
         }
-        var hasUnreduced = false
+        val initialSize = staging.size
         // Always take the first batch, even if oversized. Keep the lookahead spillable.
-        while (!pieces.hasNext && bufferedInput.hasNext &&
-            (staging.isEmpty || (bytes < budget && fits))) {
+        while (!pieces.hasNext && (staging.isEmpty || bytes < budget) &&
+            bufferedInput.hasNext && (staging.isEmpty || fits)) {
           val batch = bufferedInput.next()
           peeked = false
           staging += batch
           bytes += batch.sizeInBytes
           rows += batch.numRows()
           inputRows += batch.numRows()
-          hasUnreduced = true
         }
         // If nothing fits beside the carried winners, flush them without another sort.
-        if (hasUnreduced || pieces.hasNext) {
+        carry = staging.size > initialSize || pieces.hasNext
+        if (carry) {
           staging += spillable(nextPiece(staging))
-          carry = !pieces.hasNext && staging.head.sizeInBytes < budget / 2 && bufferedInput.hasNext
-        } else {
-          carry = false
+          // Charge each re-sort to fresh input, even when ragged batches leave unused space.
+          val winners = staging.head.sizeInBytes
+          carry = !pieces.hasNext && winners < budget / 2 && winners <= bytes - carried
         }
       }
       emittedRows += staging.head.numRows()
@@ -580,10 +581,7 @@ case class GpuWindowGroupLimitExec(
                                          getRankFunctionType(rankLikeFunction),
                                          limit,
                                          numOutputBatches,
-                                         numOutputRows,
-                                         budget,
-                                         sorter,
-                                         sortTime)
+                                         numOutputRows, budget, sorter, sortTime)
     }
   }
 
