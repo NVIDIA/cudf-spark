@@ -392,6 +392,14 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .booleanConf
       .createWithDefault(true)
 
+  val ENABLE_NATIVE_EXPRESSIONS = conf("spark.cudf.sql.expression.native.enabled")
+      .doc("Enable native expression validation. DecimalMultiplyNativeOp and RoundNativeOp " +
+        "exercise cudf_spark_lib kernels. MultiplyNativeOp delegates to GpuMultiply's " +
+        "existing Arithmetic.multiply path.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   // FILE FORMATS
   val FILE_IO_IMPL = conf(FileIOConfig.IMPL_KEY)
     .doc("RapidsFileIO implementation for GPU Parquet and ORC reads, writes through the GPU " +
