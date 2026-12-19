@@ -14,14 +14,11 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
 import java.util.{Locale, TimeZone}
 
-import com.nvidia.spark.rapids.TestUtils
+import com.nvidia.spark.rapids.{TestUtils, VersionUtils}
 import org.apache.hadoop.fs.FileUtil
 import org.scalactic.source.Position
 import org.scalatest.Tag
@@ -59,6 +56,18 @@ trait RapidsSQLTestsBaseTrait extends SharedSparkSession with RapidsTestsBaseTra
       .toString
   }
 
+  // Spark 3.5.0/1 lack InMemoryTableScanLike, so AQE cannot wrap a GPU cache scan.
+  // Restrict this override to tests that require a GPU cache read (cudf-spark#10603).
+  protected def withGpuCacheScan(body: => Unit): Unit = {
+    if (VersionUtils.cmpSparkVersion(3, 5, 0) >= 0 && VersionUtils.cmpSparkVersion(3, 5, 2) < 0) {
+      withSQLConf(
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.rapids.sql.exec.InMemoryTableScanExec" -> "true")(body)
+    } else {
+      body
+    }
+  }
+
   protected def testRapids(testName: String, testTag: Tag*)(testFun: => Any)(implicit
       pos: Position): Unit = {
     test(RAPIDS_TEST + testName, testTag: _*)(testFun)
@@ -74,7 +83,8 @@ trait RapidsSQLTestsBaseTrait extends SharedSparkSession with RapidsTestsBaseTra
   }
 
   override def sparkConf: SparkConf = {
-    RapidsSQLTestsBaseTrait.nativeSparkConf(super.sparkConf, warehouse)
+    RapidsSQLTestsBaseTrait.nativeSparkConf(super.sparkConf, warehouse,
+      suiteSettings.strictGpuValidation)
   }
 
   /**
@@ -158,7 +168,10 @@ object RapidsSQLTestsBaseTrait extends Logging {
     }
   }
 
-  def nativeSparkConf(origin: SparkConf, warehouse: String): SparkConf = {
+  def nativeSparkConf(
+      origin: SparkConf,
+      warehouse: String,
+      strictGpu: Boolean): SparkConf = {
     // Add Locale setting
     Locale.setDefault(Locale.US)
     // Spark use "America/Los_Angeles" as default timezone in tests
@@ -172,9 +185,7 @@ object RapidsSQLTestsBaseTrait extends Logging {
       .set("spark.sql.warehouse.dir", warehouse)
       .set("spark.sql.cache.serializer", "com.nvidia.spark.ParquetCachedBatchSerializer")
       .set("spark.rapids.sql.explain", "ALL")
-      // Apply the target registry's validation policy to inherited tests and direct actions.
-      .set("spark.rapids.sql.test.enabled",
-        BackendTestSettings.instance.strictGpuValidation.toString)
+      .set("spark.rapids.sql.test.enabled", strictGpu.toString)
       .set("spark.rapids.sql.test.allowedNonGpu", Seq(
         // Dataset input/output serialization is a CPU boundary.
         "SerializeFromObjectExec", "DeserializeToObjectExec", "ExternalRDDScanExec",

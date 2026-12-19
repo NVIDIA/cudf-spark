@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
 import java.util
@@ -114,7 +111,7 @@ abstract class BackendTestSettings {
       this
     }
 
-    def exclude(testNames: String, reason: ExcludeReason, condition: Boolean = true): 
+    def exclude(testNames: String, reason: ExcludeReason, condition: Boolean = true):
         SuiteSettings = {
       if (condition) {
         exclusion.add(Exclude(testNames))
@@ -255,8 +252,20 @@ abstract class BackendTestSettings {
   }
 }
 
+/** A shared suite's companion registers exactly its own class during test discovery. */
+abstract class SuiteTestSettings[T <: RapidsTestsBaseTrait : ClassTag](
+    override val strictGpuValidation: Boolean) extends BackendTestSettings {
+  protected final val suite: SuiteSettings = enableSuite[T]
+
+  private[utils] final override def shouldRun(suiteName: String, testName: String): Boolean = {
+    val owner = implicitly[ClassTag[T]].runtimeClass.getCanonicalName
+    require(suiteName == owner, s"$suiteName uses suiteSettings for $owner")
+    super.shouldRun(suiteName, testName)
+  }
+}
+
 object BackendTestSettings {
-  val instance: BackendTestSettings = {
+  lazy val instance: BackendTestSettings = {
     Class
       .forName("org.apache.spark.sql.rapids.utils.RapidsTestSettings")
       .getDeclaredConstructor()
@@ -264,8 +273,8 @@ object BackendTestSettings {
       .asInstanceOf[BackendTestSettings]
   }
 
-  def shouldRun(suiteName: String, testName: String): Boolean = {
-    val v = instance.shouldRun(suiteName, testName: String)
+  def shouldRun(settings: BackendTestSettings, suiteName: String, testName: String): Boolean = {
+    val v = settings.shouldRun(suiteName, testName)
 
     if (!v) {
       TestStats.addIgnoreCaseName(testName)

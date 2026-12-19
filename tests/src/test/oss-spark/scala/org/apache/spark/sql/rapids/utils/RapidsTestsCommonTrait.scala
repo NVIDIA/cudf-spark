@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
 import com.nvidia.spark.rapids.TestStats

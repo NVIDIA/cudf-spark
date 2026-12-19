@@ -15,6 +15,7 @@
     "build/shimpler_source_resolver.py",
     "build/shimpler_source_selectors.py",
     "build/shimpler_source_targets.py",
+    "tests/src/test/oss-spark/scala/org/apache/spark/sql/rapids/suites/",
     "jenkins/databricks/"
   ],
   "cluster": {

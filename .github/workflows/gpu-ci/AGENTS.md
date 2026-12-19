@@ -35,8 +35,10 @@
     plus Scala 2.13 IT shard 2; `delta_213` -> Scala 2.13 UT and IT). Every custom owner used in
     `path_owners` must be defined here.
   - `ut_rules`: `full_only_suites`, `shim_dependencies` (extra `(scala, shim)` targets pulled in
-    by a shim, e.g. `411` -> `2.13/401`), `versioned_path_prefixes`, and `scala_suite_mixins`
+    by a shim, e.g. `411` -> `2.13/401`), `versioned_path_prefixes`, `shared_suite_roots`
+    (Maven test roots compiled for all standalone shims), and `scala_suite_mixins`
     (e.g. `RapidsTestsTrait`, `RapidsSQLTestsTrait` for AutoSparkUT targeting) consumed by `ut_impact.py`.
+    A shared wrapper must use its own typed `SuiteTestSettings` companion to be targeted.
   - `it_special_phases`: special `files`, directory `prefixes`, `markers`, `phase_only_markers`,
     and `excluded_shell_refs` consumed by `it_impact.py`.
   - `scala_suite_bases` and `pytest_decorators`: eligible leaf suite bases and bare pytest marker

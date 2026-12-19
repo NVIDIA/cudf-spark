@@ -30,7 +30,8 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.hive.test.{TestHive, TestHiveSingleton}
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.rapids.utils.{RapidsSQLTestsBaseTrait, RapidsTestsBaseTrait}
+import org.apache.spark.sql.rapids.utils.{BackendTestSettings, RapidsSQLTestsBaseTrait,
+  RapidsTestsBaseTrait}
 
 // TestHiveSingleton initializes its context in the superclass constructor, before
 // beforeAll. Scope Spark system properties to that initialization and restore them
@@ -44,7 +45,8 @@ private[suites] object RapidsHiveTestSession {
     SparkContext.getActive.foreach(_.stop())
 
     // TestHive creates and manages its own warehouse directory.
-    val conf = RapidsSQLTestsBaseTrait.nativeSparkConf(new SparkConf(false), "")
+    val conf = RapidsSQLTestsBaseTrait.nativeSparkConf(new SparkConf(false), "",
+      strictGpu = BackendTestSettings.instance.strictGpuValidation)
       .remove("spark.sql.warehouse.dir")
     val properties = conf.getAll
     val saved = properties.map { case (key, _) => key -> sys.props.get(key) }
