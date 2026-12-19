@@ -161,15 +161,23 @@ def _matching_token(tokens, start):
     return None
 
 
-def _argument_lists(tokens, index):
-    """Yield the top-level comma-separated (start, end) spans of each argument list."""
+def _argument_lists(tokens, index, blocks):
+    """Yield the top-level comma-separated (start, end) spans of each argument list.
+
+    With blocks, a brace block such as `wrap { ... }` is an argument list with one argument.
+    """
     if index < len(tokens) and tokens[index].value == "[":
         close = _matching_token(tokens, index)
         index = len(tokens) if close is None else close + 1
-    while index < len(tokens) and tokens[index].value == "(":
+    while index < len(tokens) and (tokens[index].value == "(" or
+                                   blocks and tokens[index].value == "{"):
         close = _matching_token(tokens, index)
         if close is None:
             return
+        if tokens[index].value == "{":
+            yield [(index + 1, close)]
+            index = close + 1
+            continue
         spans = []
         start = index + 1
         depth = 0
@@ -205,7 +213,7 @@ def find_helpers(token_lists):
             if tokens[index].value not in ("class", "def"):
                 continue
             name = tokens[index + 1].value
-            for list_index, spans in enumerate(_argument_lists(tokens, index + 2)):
+            for list_index, spans in enumerate(_argument_lists(tokens, index + 2, False)):
                 for arg_index, (start, end) in enumerate(spans):
                     values = [token.value for token in tokens[start:end]]
                     if any(tuple(values[i:i + 3]) == FACTORY_TYPE_END
@@ -223,8 +231,11 @@ def _named_argument(tokens, start, end):
 
 
 def _is_function_literal(tokens, start, end):
-    while start < end and tokens[start].value == "{":
+    # Look inside parentheses or braces that enclose the whole argument.
+    while (start < end and tokens[start].value in ("(", "{") and
+           _matching_token(tokens, start) == end - 1):
         start += 1
+        end -= 1
     if start >= end:
         return False
     first = tokens[start].value
@@ -256,7 +267,7 @@ def scan_tokens(path, tokens, helpers):
             continue
         names = set(param.name for param in params if param.name)
         positions = set((param.list_index, param.arg_index) for param in params)
-        for list_index, spans in enumerate(_argument_lists(tokens, index + 1)):
+        for list_index, spans in enumerate(_argument_lists(tokens, index + 1, True)):
             for arg_index, (start, end) in enumerate(spans):
                 name, value_start = _named_argument(tokens, start, end)
                 factory = name in names if name else (list_index, arg_index) in positions

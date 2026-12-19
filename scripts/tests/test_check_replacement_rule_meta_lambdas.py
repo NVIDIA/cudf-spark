@@ -106,6 +106,14 @@ class ReplacementRuleMetaFactoryLintSuite(unittest.TestCase):
           expr[A](doWrap = createFooMeta, pluginChecks = checks, desc = "reordered")
         """, [(2, "expr"), (3, "expr"), (4, "expr")])
 
+    def test_rejects_brace_and_parenthesized_function_literals(self):
+        self.assert_violations(u"""
+          rule.wrap { (a, conf, p, r) => new ExampleMeta(a, conf, p, r) }
+          rule.wrap { case (a, conf, p, r) => new ExampleMeta(a, conf, p, r) }
+          rule.wrap(((a, conf, p, r) => new ExampleMeta(a, conf, p, r)))
+          expr[A]("wrapped", checks, ({ (a, conf, p, r) => new ExampleMeta(a, conf, p, r) }))
+        """, [(2, "wrap"), (3, "wrap"), (4, "wrap"), (5, "expr")])
+
     def test_accepts_named_factories(self):
         self.assert_violations(u"""
           expr[A]("method", checks, createFooMeta)
@@ -114,6 +122,8 @@ class ReplacementRuleMetaFactoryLintSuite(unittest.TestCase):
           expr[A]("eta", checks, createFooMeta _)
           new ExprRule[A](createFooMeta, "constructor")
           rule.wrap(createWrappedMeta)
+          rule.wrap { createWrappedMeta }
+          expr[A]("parenthesized", checks, (createFooMeta))
         """, [])
 
     def test_only_checks_factory_arguments_of_helper_calls(self):
