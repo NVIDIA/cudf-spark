@@ -29,21 +29,44 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-case class GpuJsonTuple(children: Seq[Expression]) extends GpuGenerator
-  with ShimExpression {
-  override def nullable: Boolean = false // a row is always returned
-  @transient private lazy val fieldExpressions: Seq[Expression] = children.tail
+case class GpuJsonTuple(children: Seq[Expression]) extends GpuJsonTupleBase {
+  override protected def numFields: Int = children.length - 1
 
-  override def elementSchema: StructType = StructType(fieldExpressions.zipWithIndex.map {
-    case (_, idx) => StructField(s"c$idx", StringType, nullable = true)
+  override protected def fieldNames(batch: ColumnarBatch): Seq[Option[String]] =
+    children.tail.map { field =>
+      withResourceIfAllowed(field.columnarEvalAny(batch)) {
+        case scalar: GpuScalar =>
+          if (scalar.isValid) Some(scalar.getBase.getJavaString) else None
+        case _ => throw new UnsupportedOperationException("JSON field must be a scalar value")
+      }
+    }
+}
+
+// Only project the JSON column. Literal names go directly to the named-field JNI API,
+// including names which cannot be represented as JSONPaths.
+case class GpuNativeJsonTuple(json: Expression, names: Seq[Option[String]])
+    extends GpuJsonTupleBase {
+  override def children: Seq[Expression] = Seq(json)
+  override protected def numFields: Int = names.length
+  override protected def fieldNames(batch: ColumnarBatch): Seq[Option[String]] = names
+}
+
+sealed trait GpuJsonTupleBase extends GpuGenerator with ShimExpression {
+  protected def numFields: Int
+  protected def fieldNames(batch: ColumnarBatch): Seq[Option[String]]
+
+  override def nullable: Boolean = false // a row is always returned
+
+  override def elementSchema: StructType = StructType((0 until numFields).map { idx =>
+    StructField(s"c$idx", StringType, nullable = true)
   })
 
   override def prettyName: String = "json_tuple"
 
   override def checkInputDataTypes(): TypeCheckResult = {
-    if (children.length < 2) {
+    if (numFields < 1) {
       TypeCheckResult.TypeCheckFailure(
-        s"$prettyName has wrong number of auguments: expected > 1, but found ${children.length}"
+        s"$prettyName has wrong number of auguments: expected > 1, but found ${numFields + 1}"
       )
     } else if (children.forall(child => child.dataType == StringType)) {
       TypeCheckResult.TypeCheckSuccess
@@ -64,18 +87,9 @@ case class GpuJsonTuple(children: Seq[Expression]) extends GpuGenerator
       withResource(attempt.getColumnarBatch()) { inputBatch =>
         val json = inputBatch.column(generatorOffset).asInstanceOf[GpuColumnVector].getBase
 
-        val fieldInstructions = fieldExpressions.map { field =>
-          withResourceIfAllowed(field.columnarEvalAny(inputBatch)) {
-            case fieldScalar: GpuScalar =>
-              if (fieldScalar.isValid) {
-                val named = new JSONUtils.PathInstructionJni(
-                    JSONUtils.PathInstructionType.NAMED, fieldScalar.getBase.getJavaString, -1)
-                Some(Array(named))
-              } else {
-                None
-              }
-            case _ => throw new UnsupportedOperationException(s"JSON field must be a scalar value")
-          }
+        val fieldInstructions = fieldNames(inputBatch).map { name =>
+          name.map(n => Array(new JSONUtils.PathInstructionJni(
+            JSONUtils.PathInstructionType.NAMED, n, -1)))
         }
 
         // A null field name never matches, including when the JSON contains an empty key.
@@ -137,7 +151,7 @@ case class GpuJsonTuple(children: Seq[Expression]) extends GpuGenerator
     val json = inputBatch.column(generatorOffset).asInstanceOf[GpuColumnVector].getBase
 
     // we know we are going to output at most this much
-    val estimatedOutputSizeBytes = (json.getDeviceMemorySize * fieldExpressions.length).toDouble
+    val estimatedOutputSizeBytes = (json.getDeviceMemorySize * numFields).toDouble
 
     val numSplitsForTargetSize =
       math.min(inputRows, math.ceil(estimatedOutputSizeBytes / targetSizeBytes).toInt)
@@ -176,5 +190,5 @@ case class GpuJsonTupleMeta(
   }
 
   override def convertToGpuImpl(): GpuExpression =
-    GpuJsonTuple(childExprs.map(_.convertToGpu()))
+    GpuNativeExpressionPlanner.wrapGenerator(GpuJsonTuple(childExprs.map(_.convertToGpu())), conf)
 }

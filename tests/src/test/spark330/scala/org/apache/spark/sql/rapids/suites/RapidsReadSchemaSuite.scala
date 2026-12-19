@@ -20,7 +20,7 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
 import org.apache.spark.sql.execution.datasources._
-import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
+import org.apache.spark.sql.rapids.utils.{RapidsJsonConfTrait, RapidsSQLTestsTrait}
 
 /**
  * RAPIDS test suite for CSV schema evolution without header.
@@ -60,7 +60,7 @@ class RapidsHeaderCSVReadSchemaSuite
  */
 class RapidsJsonReadSchemaSuite
   extends JsonReadSchemaSuite
-  with RapidsSQLTestsTrait {
+  with RapidsSQLTestsTrait with RapidsJsonConfTrait {
   // JSON supports the widest range of schema evolution operations.
   // Exclusions for known issues will be added in RapidsTestSettings if needed.
 }
