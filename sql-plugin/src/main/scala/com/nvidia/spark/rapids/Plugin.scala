@@ -538,30 +538,24 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
     GpuCoreDumpHandler.driverInit(sc, conf)
     ProfilerOnDriver.init(sc, conf)
 
-    // Initialize ShuffleCleanupManager and listener for MULTITHREADED mode when:
-    // 1. skipMerge is enabled
-    // 2. ESS is disabled
-    // 3. Off-heap memory limits are enabled
+    // Initialize ShuffleCleanupManager and listener for MULTITHREADED mode when skipMerge is
+    // enabled and none of its requirements are unmet (GpuShuffleEnv.skipMergeBlockers).
     //
     // Spark 4.x can call DriverPlugin.init before SparkEnv/shuffleManager are fully initialized,
     // so we must avoid SparkEnv-based checks here and use SparkConf instead.
-    val isEssEnabledByConf =
-      sparkConf.getBoolean(TrampolineUtil.shuffleServiceEnabledKey, false)
-    if (conf.isMultiThreadedShuffleManagerMode && conf.isMultithreadedShuffleSkipMergeEnabled &&
-        !isEssEnabledByConf && conf.offHeapLimitEnabled) {
-      ShuffleCleanupManager.init(sc)
-      shuffleCleanupListener = new ShuffleCleanupListener()
-      sc.addSparkListener(shuffleCleanupListener)
-      logInfo("ShuffleCleanupManager and listener initialized for MULTITHREADED shuffle mode " +
-        "(skipMerge enabled, ESS disabled, off-heap limits on)")
-    } else if (conf.isMultiThreadedShuffleManagerMode &&
-        conf.isMultithreadedShuffleSkipMergeEnabled && isEssEnabledByConf) {
-      logWarning("ShuffleCleanupManager disabled - External Shuffle Service (ESS) is enabled. " +
-        "Disable ESS (spark.shuffle.service.enabled=false) to use skipMerge feature.")
-    } else if (conf.isMultiThreadedShuffleManagerMode &&
-        conf.isMultithreadedShuffleSkipMergeEnabled && !conf.offHeapLimitEnabled) {
-      logWarning("ShuffleCleanupManager disabled - off-heap memory limits are disabled. " +
-        "Set spark.cudf.memory.host.offHeapLimit.enabled=true to use skipMerge feature.")
+    if (conf.isMultiThreadedShuffleManagerMode && conf.isMultithreadedShuffleSkipMergeEnabled) {
+      val isEssEnabledByConf =
+        sparkConf.getBoolean(TrampolineUtil.shuffleServiceEnabledKey, false)
+      val blockers = GpuShuffleEnv.skipMergeBlockers(conf, sparkConf, isEssEnabledByConf)
+      if (blockers.isEmpty) {
+        ShuffleCleanupManager.init(sc)
+        shuffleCleanupListener = new ShuffleCleanupListener()
+        sc.addSparkListener(shuffleCleanupListener)
+        logInfo("ShuffleCleanupManager and listener initialized for MULTITHREADED shuffle mode " +
+          "(skipMerge enabled, ESS disabled, off-heap limits on, IO encryption off)")
+      } else {
+        logWarning("ShuffleCleanupManager disabled - " + blockers.mkString(" "))
+      }
     }
 
     ucxReclaimListener = UcxShuffleReclaimDriver.start(sc, conf, sparkConf).orNull
@@ -759,20 +753,19 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         ucxReclaimEndpoint = UcxShuffleReclaimExecutor.start(pluginContext, conf, sparkConf).orNull
         if (GpuShuffleEnv.isRapidsShuffleAvailable(conf)) {
           // Initialize ShuffleCleanupEndpoint for MULTITHREADED mode when
-          // MultithreadedShuffleBufferCatalog is enabled (skipMerge=true, ESS disabled,
-          // off-heap limits on). Uses same condition as GpuShuffleEnv.init.
-          if (conf.isMultiThreadedShuffleManagerMode && conf.isMultithreadedShuffleSkipMergeEnabled
-              && !GpuShuffleEnv.isExternalShuffleEnabled && conf.offHeapLimitEnabled) {
-            logInfo("Initializing shuffle cleanup endpoint for MULTITHREADED mode")
-            shuffleCleanupEndpoint = new ShuffleCleanupEndpoint(pluginContext)
-            shuffleCleanupEndpoint.start()
-          } else if (conf.isMultiThreadedShuffleManagerMode &&
-              conf.isMultithreadedShuffleSkipMergeEnabled &&
-              GpuShuffleEnv.isExternalShuffleEnabled) {
-            logWarning("ShuffleCleanupEndpoint disabled - ESS is enabled")
-          } else if (conf.isMultiThreadedShuffleManagerMode &&
-              conf.isMultithreadedShuffleSkipMergeEnabled && !conf.offHeapLimitEnabled) {
-            logWarning("ShuffleCleanupEndpoint disabled - off-heap memory limits are disabled")
+          // MultithreadedShuffleBufferCatalog is enabled. Uses the same condition as
+          // GpuShuffleEnv.init.
+          if (conf.isMultiThreadedShuffleManagerMode &&
+              conf.isMultithreadedShuffleSkipMergeEnabled) {
+            val blockers = GpuShuffleEnv.skipMergeBlockers(conf, sparkConf,
+              GpuShuffleEnv.isExternalShuffleEnabled)
+            if (blockers.isEmpty) {
+              logInfo("Initializing shuffle cleanup endpoint for MULTITHREADED mode")
+              shuffleCleanupEndpoint = new ShuffleCleanupEndpoint(pluginContext)
+              shuffleCleanupEndpoint.start()
+            } else {
+              logWarning("ShuffleCleanupEndpoint disabled - " + blockers.mkString(" "))
+            }
           }
         }
       }

@@ -512,13 +512,21 @@ When a buffer needs to grow:
 
 **Default behavior**: `spark.cudf.shuffle.multithreaded.skipMerge` defaults to `false`, so the original merge behavior is used by default. Users must explicitly enable skip-merge after ensuring ESS is disabled.
 
+### 10.3 IO Encryption
+
+**Limitation**: Skip-merge only works when `spark.io.encryption.enabled` is **false**.
+
+**Why**: With IO encryption, each partial file holds each partition as its own encrypted stream, with its own initialization vector. A reader decrypts a block as one stream, but the catalog would serve a block from several partial files. When the catalog is off, the final merge decrypts each segment and encrypts each partition once.
+
+**Default behavior**: The executor logs a warning and merges partial files, and the driver's cleanup manager and the executors' cleanup endpoints stay off. All three check the same requirements (`GpuShuffleEnv.skipMergeBlockers`), which also include off-heap memory limits (`spark.cudf.memory.host.offHeapLimit.enabled=true`).
+
 ## 11. Configuration
 
 ### New Configurations (Phase 2)
 
 | Config | Default | Description |
 |--------|---------|-------------|
-| `spark.cudf.shuffle.multithreaded.skipMerge` | `false` | Skip merging partial files and serve data from catalog. Requires ESS disabled. Set to `true` for better performance when shuffle data is not reused across SQL queries. |
+| `spark.cudf.shuffle.multithreaded.skipMerge` | `false` | Skip merging partial files and serve data from catalog. Requires ESS disabled, off-heap memory limits enabled, and IO encryption off. Set to `true` for better performance when shuffle data is not reused across SQL queries. |
 
 ### Changed Defaults (Phase 2)
 

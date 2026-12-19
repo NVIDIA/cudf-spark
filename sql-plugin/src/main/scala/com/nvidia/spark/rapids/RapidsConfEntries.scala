@@ -231,11 +231,13 @@ private[rapids] trait RapidsConfEntries extends RapidsConfSqlEntries {
     .doc("When using MULTITHREADED shuffle mode, skip merging partial shuffle files and " +
       "instead serve data directly from the MultithreadedShuffleBufferCatalog. " +
       "This avoids I/O overhead from merging but requires: (1) External Shuffle Service (ESS) " +
-      "to be disabled, and (2) spark.cudf.memory.host.offHeapLimit.enabled=true (off-heap " +
-      "memory limits enabled) to prevent OOM from unbounded buffer growth. " +
+      "to be disabled, (2) spark.cudf.memory.host.offHeapLimit.enabled=true (off-heap " +
+      "memory limits enabled) to prevent OOM from unbounded buffer growth, and " +
+      "(3) spark.io.encryption.enabled=false, because a shuffle reader decrypts each block " +
+      "as a single stream. " +
       "When set to false (default), partial files will be merged into a single " +
       "shuffle file per map task as in standard Spark shuffle. " +
-      "Set to true when both requirements are met and shuffle data is not reused across " +
+      "Set to true when all requirements are met and shuffle data is not reused across " +
       "SQL queries (e.g., avoid on Databricks with shuffle reuse enabled).")
     .startupOnly()
     .booleanConf

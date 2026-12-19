@@ -49,6 +49,7 @@ import org.apache.spark.{HashPartitioner, SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.executor.{ShuffleWriteMetrics, TaskMetrics}
 import org.apache.spark.internal.Logging
 import org.apache.spark.network.buffer.ManagedBuffer
+import org.apache.spark.security.CryptoStreamUtils
 import org.apache.spark.serializer._
 import org.apache.spark.shuffle.IndexShuffleBlockResolver
 import org.apache.spark.shuffle.api.{ShuffleExecutorComponents, ShuffleMapOutputWriter,
@@ -109,6 +110,24 @@ class FailKeyZeroTestColumnarBatchSerializer extends TestColumnarBatchSerializer
           } else {
             super.writeValue(value)
           }
+      }
+  }
+}
+
+// Writes nothing for the records whose key is in zeroByteKeys. The plugin's serializers write a
+// header for every batch or throw, so this only checks what the writer does if one did not.
+class ZeroByteKeysTestColumnarBatchSerializer(zeroByteKeys: Set[Int])
+    extends TestColumnarBatchSerializer {
+  override def newInstance(): SerializerInstance = new TestColumnarBatchSerializerInstance() {
+    override def serializeStream(s: OutputStream): SerializationStream =
+      new TestColumnarBatchSerializationStream(s) {
+        private var skip = false
+        override def writeKey[T: ClassTag](key: T): SerializationStream = {
+          skip = zeroByteKeys.contains(key.asInstanceOf[Int])
+          if (skip) this else super.writeKey(key)
+        }
+        override def writeValue[T: ClassTag](value: T): SerializationStream =
+          if (skip) this else super.writeValue(value)
       }
   }
 }
@@ -248,13 +267,17 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
 
   private val numWriterThreads = 2
 
-  private def createTestBatch(value: Int): ColumnarBatch = {
-    val bufferSize = 64 + (value % 64)
-    val hmb = HostMemoryBuffer.allocate(bufferSize)
-    for (i <- 0 until bufferSize) {
-      hmb.setByte(i, (value + i).toByte)
-    }
-    val cv = new SlicedSerializedColumnVector(hmb, 0, bufferSize)
+  // The bytes createTestBatch puts in its one column.
+  private def testBatchPayload(value: Int): Array[Byte] =
+    Array.tabulate(64 + (value % 64))(i => (value + i).toByte)
+
+  private def createTestBatch(value: Int): ColumnarBatch =
+    createPayloadBatch(testBatchPayload(value))
+
+  private def createPayloadBatch(payload: Array[Byte]): ColumnarBatch = {
+    val hmb = HostMemoryBuffer.allocate(payload.length)
+    hmb.setBytes(0, payload, 0, payload.length)
+    val cv = new SlicedSerializedColumnVector(hmb, 0, payload.length)
     // Save the sliced buffer (wrap) for cleanup, NOT the original hmb
     // incRefCountAndGetSize will increase wrap's refCount, we need to close it once more
     slicedBuffersToClean += cv.getWrap
@@ -458,6 +481,7 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
     TaskContext.setTaskContext(taskContext)
     MockitoAnnotations.openMocks(this).close()
     conf.set("spark.shuffle.compress", "true")
+    conf.remove("spark.io.compression.codec")
     tempDir = Utils.createTempDir()
     outputFile = File.createTempFile("shuffle", null, tempDir)
     taskMetrics = spy(new TaskMetrics)
@@ -543,25 +567,31 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
 
   // ==================== Skip-merge catalog ====================
 
-  // Runs body with the skip-merge catalog enabled through GpuShuffleEnv's own gating.
-  private def withSkipMergeCatalog(body: MultithreadedShuffleBufferCatalog => Unit): Unit = {
-    val sparkConf = new SparkConf(loadDefaults = false)
+  // Runs body with GpuShuffleEnv initialized for skip-merge, after configure adjusts its conf.
+  private def withSkipMergeEnv(configure: SparkConf => SparkConf)(body: => Unit): Unit = {
+    val sparkConf = configure(new SparkConf(loadDefaults = false)
       .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
       .set("spark.rapids.shuffle.mode", "MULTITHREADED")
       .set("spark.rapids.shuffle.multithreaded.skipMerge", "true")
-      .set("spark.rapids.memory.host.offHeapLimit.enabled", "true")
+      .set("spark.rapids.memory.host.offHeapLimit.enabled", "true"))
     val sparkEnv = mock[SparkEnv]
     when(sparkEnv.conf).thenReturn(sparkConf)
     when(sparkEnv.blockManager).thenReturn(blockManager)
     SparkEnv.set(sparkEnv)
     try {
       GpuShuffleEnv.init(new RapidsConf(sparkConf))
-      body(GpuShuffleEnv.getMultithreadedCatalog.getOrElse(fail("skip-merge catalog not enabled")))
+      body
     } finally {
       GpuShuffleEnv.shutdown()
       SparkEnv.set(null)
     }
   }
+
+  // Runs body with the skip-merge catalog enabled through GpuShuffleEnv's own gating.
+  private def withSkipMergeCatalog(body: MultithreadedShuffleBufferCatalog => Unit): Unit =
+    withSkipMergeEnv(identity) {
+      body(GpuShuffleEnv.getMultithreadedCatalog.getOrElse(fail("skip-merge catalog not enabled")))
+    }
 
   // Records the lengths the writer builds its MapStatus from, because Databricks shims return
   // MapStatusWithStats, which has no getSizeForBlock. The override's result type is left to
@@ -610,6 +640,8 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       assert(writer.stop(true).isDefined)
       assertResult(Some(Seq.fill(7)(0L)))(writer.mapStatusLengths)
       assert((0 until 7).forall(r => !catalog.hasData(ShuffleBlockId(0, 0L, r))))
+      // The metric counts what this attempt wrote, not the output the catalog kept.
+      assert(taskContext.taskMetrics().shuffleWriteMetrics.bytesWritten > 0)
       catalog.unregisterShuffle(0)
     }
   }
@@ -774,6 +806,206 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
     writer.stop(true)
     // batch1: 2,4,6; batch2: 1,3,5; batch3: 0 -> all partitions
     verifyWrite(writer, expectedRecords = 7, partitionsWithData = Set(0, 1, 2, 3, 4, 5, 6))
+  }
+
+  // ==================== IO Encryption ====================
+
+  // codec None writes uncompressed shuffle output.
+  private def useShuffleOutput(codec: Option[String], encrypted: Boolean): SerializerManager = {
+    conf.set("spark.shuffle.compress", codec.isDefined.toString)
+    codec.foreach(conf.set("spark.io.compression.codec", _))
+    val key = if (encrypted) Some(CryptoStreamUtils.createKey(conf)) else None
+    val manager = new SerializerManager(new TestColumnarBatchSerializer(), conf, key)
+    when(blockManager.serializerManager).thenReturn(manager)
+    manager
+  }
+
+  // Reads one reduce partition the way the shuffle reader does, with a single wrapStream
+  // (decrypt, then decompress) over the whole block, and checks every payload byte.
+  private def readPartitionKeysVerified(
+      writer: RapidsShuffleThreadedWriter[Int, ColumnarBatch],
+      manager: SerializerManager,
+      partitionId: Int,
+      payload: Int => Array[Byte]): Seq[Int] = {
+    val lengths = writer.getPartitionLengths
+    val bytes = new Array[Byte](lengths(partitionId).toInt)
+    val raf = new RandomAccessFile(outputFile, "r")
+    try {
+      raf.seek(lengths.take(partitionId).sum)
+      raf.readFully(bytes)
+    } finally {
+      raf.close()
+    }
+    val in = new DataInputStream(manager.wrapStream(ShuffleBlockId(0, 0L, partitionId),
+      new ByteArrayInputStream(bytes)))
+    val keys = new ArrayBuffer[Int]()
+    try {
+      var done = false
+      while (!done) {
+        val key = try in.readInt() catch { case _: EOFException => done = true; -1 }
+        if (!done) {
+          keys += key
+          assert(in.readInt() === 1, s"column count of key $key")
+          val actual = new Array[Byte](in.readInt())
+          in.readFully(actual)
+          assert(actual.toSeq === payload(key).toSeq, s"payload of key $key")
+        }
+      }
+    } finally {
+      in.close()
+    }
+    keys.toSeq
+  }
+
+  // HashPartitioner(7) sends key k to partition k % 7, in the order written. Reducers skip
+  // empty blocks, so an empty partition must stay 0 bytes long rather than hold an
+  // initialization vector. Like Spark's writers, bytesWritten counts every byte of the output.
+  private def assertOutputReadsBack(
+      writer: RapidsShuffleThreadedWriter[Int, ColumnarBatch],
+      manager: SerializerManager,
+      keys: Seq[Int],
+      payload: Int => Array[Byte] = testBatchPayload): Unit = {
+    val lengths = writer.getPartitionLengths
+    assert(lengths.sum === outputFile.length())
+    assert(taskContext.taskMetrics().shuffleWriteMetrics.bytesWritten === outputFile.length())
+    lengths.indices.foreach { partitionId =>
+      val expected = keys.filter(_ % lengths.length == partitionId)
+      if (expected.isEmpty) {
+        assert(lengths(partitionId) === 0, s"partition $partitionId should be empty")
+      } else {
+        assert(readPartitionKeysVerified(writer, manager, partitionId, payload) === expected,
+          s"partition $partitionId")
+      }
+    }
+  }
+
+  for {
+    encrypted <- Seq(false, true)
+    codec <- Seq(Some("lz4"), Some("zstd"), None)
+    (layout, keys) <- Seq(
+      "one batch, partition repeated" -> Seq(1, 1),
+      // Partition 1 after 2 starts a second batch, so partition 1 is merged from two files.
+      "two batches" -> Seq(1, 2, 1),
+      // Batches 1,3,5 | 3,4,5 | 0,1,1,6, leaving partition 2 empty.
+      "three batches with an empty partition" -> Seq(1, 3, 5, 3, 4, 5, 0, 1, 1, 6))
+  } {
+    test(s"io encryption=$encrypted: $layout, codec=${codec.getOrElse("none")}, " +
+        "each block reads back as one stream") {
+      val manager = useShuffleOutput(codec, encrypted)
+      val writer = createWriter()
+      writer.write(createTestRecords(keys.iterator))
+      writer.stop(true)
+      assertOutputReadsBack(writer, manager, keys)
+    }
+  }
+
+  // Without compression, a record the serializer writes nothing for is 0 bytes. Partition 3
+  // holds only such records, so it must stay 0 bytes rather than hold an initialization vector:
+  // a reducer fetches every non-empty block, and the threaded reader rejects one with no batch.
+  // Partition 5 mixes them with records that have data, starting with a 0-byte record.
+  for {
+    encrypted <- Seq(false, true)
+    (layout, keys) <- Seq(
+      "one batch" -> Seq(1, 3, 10, 5, 12, 19, 6),
+      // Batches 3,5 | 1,10,12,19: the first batch has only 0-byte records.
+      "two batches" -> Seq(3, 5, 1, 10, 12, 19))
+  } {
+    test(s"io encryption=$encrypted: $layout, a partition of only 0-byte records stays empty") {
+      val zeroByteKeys = Set(3, 10, 5, 19)
+      val manager = useShuffleOutput(codec = None, encrypted)
+      when(dependency.serializer).thenReturn(
+        new ZeroByteKeysTestColumnarBatchSerializer(zeroByteKeys))
+      val writer = createWriter()
+      writer.write(createTestRecords(keys.iterator))
+      writer.stop(true)
+      assertOutputReadsBack(writer, manager, keys.filterNot(zeroByteKeys))
+    }
+  }
+
+  // Pseudo-random payload of 15-25 KB, seeded by key, so compression cannot shrink it.
+  private def largePayload(key: Int): Array[Byte] = {
+    val bytes = new Array[Byte](15000 + (key * 977) % 10000)
+    new java.util.Random(key.toLong).nextBytes(bytes)
+    bytes
+  }
+
+  // Has the writer's map output writers record whether each batch's partial file is on disk
+  // when the final merge starts. Only the final merge writer is forced into file-only mode.
+  private def recordPartialFileSpillsAtMerge(): AtomicReference[Seq[Boolean]] = {
+    val spilled = new AtomicReference[Seq[Boolean]]()
+    val batchWriters = new ArrayBuffer[RapidsLocalDiskShuffleMapOutputWriter]()
+    shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
+        conf, blockManager, blockResolver) {
+      override def createMapOutputWriter(
+          shuffleId: Int,
+          mapTaskId: Long,
+          numPartitions: Int): ShuffleMapOutputWriter = {
+        val writer = new RapidsLocalDiskShuffleMapOutputWriter(
+            shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
+          override def setForceFileOnlyMode(): Unit = {
+            batchWriters.synchronized {
+              batchWriters -= this
+              spilled.set(batchWriters.map(_.getPartialFileHandle().exists(_.isSpilled)).toList)
+            }
+            super.setForceFileOnlyMode()
+          }
+        }
+        batchWriters.synchronized(batchWriters += writer)
+        writer
+      }
+    }
+    spilled
+  }
+
+  test("io encryption: large records in 3 batches, partial files spilled while written") {
+    // Partition p of batch b holds 3 records with keys p + 7 * (3 * b + r). Partition 4 is empty
+    // in every batch, and partition 2 has data only in batch 1. A partial file holds about
+    // 360 KB, so it spills past the 64 KB buffer limit and the merge reads each segment from
+    // disk in several chunks.
+    val keys = for {
+      batch <- 0 until 3
+      partition <- 0 until 7 if partition != 4 && (partition != 2 || batch == 1)
+      record <- 0 until 3
+    } yield partition + 7 * (3 * batch + record)
+    val manager = useShuffleOutput(Some("lz4"), encrypted = true)
+    conf.set("spark.cudf.memory.host.partialFileBufferInitialSize", "16384")
+    conf.set("spark.cudf.memory.host.partialFileBufferMaxSize", "65536")
+    try {
+      val spilledAtMerge = recordPartialFileSpillsAtMerge()
+      val writer = createWriter()
+      writer.write(keys.iterator.map(key => (key, createPayloadBatch(largePayload(key)))))
+      writer.stop(true)
+      assert(spilledAtMerge.get === Seq(true, true, true))
+      assertOutputReadsBack(writer, manager, keys, largePayload)
+    } finally {
+      conf.remove("spark.cudf.memory.host.partialFileBufferInitialSize")
+      conf.remove("spark.cudf.memory.host.partialFileBufferMaxSize")
+    }
+  }
+
+  test("skip-merge: IO encryption keeps the catalog off, so partial files are merged") {
+    val manager = useShuffleOutput(Some("lz4"), encrypted = true)
+    withSkipMergeEnv(_.set("spark.io.encryption.enabled", "true")) {
+      assert(GpuShuffleEnv.getMultithreadedCatalog.isEmpty)
+      val keys = Seq(1, 2, 1)
+      val writer = createWriter()
+      writer.write(createTestRecords(keys.iterator))
+      writer.stop(true)
+      assertOutputReadsBack(writer, manager, keys)
+    }
+  }
+
+  test("skip-merge: every unmet requirement is reported") {
+    def rapidsConf(offHeapLimit: Boolean) = new RapidsConf(new SparkConf(loadDefaults = false)
+      .set("spark.rapids.memory.host.offHeapLimit.enabled", offHeapLimit.toString))
+    val encrypted = new SparkConf(loadDefaults = false).set("spark.io.encryption.enabled", "true")
+    val blockers = GpuShuffleEnv.skipMergeBlockers(rapidsConf(offHeapLimit = false), encrypted,
+      isEssEnabled = true)
+    assert(blockers.size === 3, blockers)
+    Seq("spark.shuffle.service.enabled", "offHeapLimit", "spark.io.encryption.enabled")
+      .foreach(setting => assert(blockers.exists(_.contains(setting)), blockers))
+    assert(GpuShuffleEnv.skipMergeBlockers(rapidsConf(offHeapLimit = true),
+      new SparkConf(loadDefaults = false), isEssEnabled = false).isEmpty)
   }
 
   // ==================== Merger Pool Tests ====================
