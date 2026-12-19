@@ -91,6 +91,20 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     }
   }
 
+  test("shutdown releases entries and prevents a pending miss from refilling the cache") {
+    TestUtils.withGpuSparkSession(conf(4)) { _ =>
+      val cached = lookup(7, IntegerType)
+      assert(cached.getScalarHandle != 0)
+      val late = withResource(GpuScalarCache.get(IntegerType, 8) {
+        GpuScalarCache.shutdown()
+        // Check before the leak cleaner can reclaim a missed reference at session stop.
+        assert(cached.getScalarHandle == 0)
+        Scalar.fromInt(8)
+      })(identity)
+      assert(late.getScalarHandle == 0)
+    }
+  }
+
   test("four partitions share literals and shutdown releases them on each restart") {
     for (_ <- 1 to 2) {
       var first: Scalar = null
