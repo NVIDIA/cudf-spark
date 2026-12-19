@@ -24,6 +24,7 @@ import scala.collection.mutable
 import com.nvidia.spark.rapids.GpuTypedImperativeSupportedAggregateExecMeta.{preRowToColProjection, readBufferConverter}
 import com.nvidia.spark.rapids.delta.DeltaProvider
 import com.nvidia.spark.rapids.lore.GpuLore
+import com.nvidia.spark.rapids.perf.ShuffleHistory
 import com.nvidia.spark.rapids.shims.{GpuBatchScanExec, SparkShimImpl}
 
 import org.apache.spark.SparkContext
@@ -43,6 +44,7 @@ import org.apache.spark.sql.rapids.{GpuDataSourceScanExec, GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, GpuBroadcastExchangeExecBase, GpuBroadcastToRowExec, GpuCustomShuffleReaderExec, GpuHashJoin, GpuShuffleExchangeExecBase, GpuSubqueryBroadcastExec}
 import org.apache.spark.sql.rapids.execution.GpuDriverlessBroadcastHashJoinExec
 import org.apache.spark.sql.rapids.execution.PCBSNullSafeRowToColumnarExec
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types.StructType
 
 /**
@@ -948,6 +950,13 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         shuffle.children.foreach { child =>
           val newStageId = stageIdGen.getAndIncrement()
           insertStageLevelMetrics(sc, child, newStageId, stageIdGen, allMetrics)
+          shuffle match {
+            case gpu: GpuShuffleExchangeExecBase =>
+              ShuffleHistory.plan(sc, gpu, allMetrics.get(newStageId)) {
+                TrampolineUtil.completedPartitionSizes(gpu.shuffleDependencyColumnar)
+              }
+            case _ =>
+          }
         }
       case gpu: GpuExec if gpu.supportsColumnar =>
         // We only want to insert metrics for one of the execs per stage, but that can

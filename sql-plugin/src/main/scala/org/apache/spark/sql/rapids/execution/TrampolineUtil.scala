@@ -23,8 +23,8 @@ import scala.collection.mutable.ArrayBuffer
 import org.apache.hadoop.conf.Configuration
 import org.json4s.JsonAST
 
-import org.apache.spark.{MapOutputTrackerMaster, SparkConf, SparkContext, SparkEnv, SparkException,
-  SparkMasterRegex, SparkUpgradeException, TaskContext}
+import org.apache.spark.{MapOutputTrackerMaster, ShuffleDependency, SparkConf, SparkContext,
+  SparkEnv, SparkException, SparkMasterRegex, SparkUpgradeException, TaskContext}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.executor.InputMetrics
@@ -276,6 +276,14 @@ object TrampolineUtil {
 
   def waitForListenerEvents(sc: SparkContext, timeoutMillis: Long): Unit = {
     sc.listenerBus.waitUntilEmpty(timeoutMillis)
+  }
+
+  /** Read completed map outputs only. Never submit a map stage to collect history. */
+  def completedPartitionSizes(dep: ShuffleDependency[_, _, _]): Option[Array[Long]] = {
+    val tracker = SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+    tracker.findMissingPartitions(dep.shuffleId).filter(_.isEmpty).map { _ =>
+      tracker.getStatistics(dep).bytesByPartitionId
+    }
   }
 
   /**

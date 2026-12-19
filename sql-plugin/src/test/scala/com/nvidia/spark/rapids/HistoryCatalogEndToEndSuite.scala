@@ -21,7 +21,7 @@ import java.time.Duration
 import java.util
 
 import com.nvidia.spark.history._
-import com.nvidia.spark.rapids.perf.{HistoryHeuristics, ScanExpansionRatio}
+import com.nvidia.spark.rapids.perf.{HistoryHeuristics, ScanExpansionRatio, ShuffleObservation}
 import org.scalatest.funsuite.AnyFunSuite
 
 /**
@@ -51,8 +51,9 @@ class HistoryCatalogEndToEndSuite extends AnyFunSuite {
   test("the plugin's metric is declared through the real local provider and other ids are not") {
     withManager(HistoryHeuristics.catalog) {
       assert(declare(ScanExpansionRatio.schema) == SchemaStatus.Code.ACCEPTED)
+      assert(declare(ShuffleObservation.schema) == SchemaStatus.Code.ACCEPTED)
       val other = new MetricSchema(
-        new MetricVersionId(ScanExpansionRatio.id + 1, 1),
+        new MetricVersionId(65535, 1),
         util.Collections.singletonList(new DimensionSpec("table", DimValue.Kind.STRING)),
         new Retention(Duration.ofDays(7), Duration.ofDays(14)))
       assert(declare(other) == SchemaStatus.Code.INVALID_REQUEST)

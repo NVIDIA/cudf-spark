@@ -2,7 +2,7 @@
 
 Planning decisions that learn from earlier runs. A heuristic reads history when a query plans
 and records what the query did when it ends. If history is off, missing, stale or unusable, the
-static decision is used unchanged; the two are never blended. The one heuristic today sizes scan
+static decision is used unchanged; the two are never blended. The scan heuristic sizes scan
 splits for GPU file readers: v1 file sources (catalog tables and path reads, including Delta),
 Hive text tables, DSv2 file scans (Parquet, ORC, CSV, JSON, Avro), and Iceberg batch scans.
 
@@ -114,14 +114,20 @@ with its readable text (source, columns, filter shapes, literals; each part capp
 
 Store errors are logged once per JVM per reason and the decision falls back to static.
 
+## Shuffle estimates
+
+With a provider installed, `ShuffleHistory` batches three lookups for each GPU shuffle with
+logical provenance. It keys on the logical plan's semantic hash, partitioning and fan-out.
+At SQL execution end it records bytes written, largest / mean reducer size (including empty
+reducers, from Spark map output statistics) and the largest successful map task RMM footprint.
+`ShuffleHistory.estimates` returns the static inputs unless all three readings have the same
+timestamp within seven days. These are planning inputs, not a change to shuffle routing.
+
 ## Adding a heuristic
 
 Code layers: `HistoryMetric` (family contract) -> `MetricHistory` (store access, `HistoryPolicy`)
--> `ScanSplitHeuristic` (decide/observe cycle), driven by `ExecutionEndCallbacks` (runs the
+-> `HistoryHeuristic` (decide/observe cycle), driven by `ExecutionEndCallbacks` (runs the
 callbacks of a query when it ends) and `HistoryLifecycle` (start, activate, stop).
-
-There is one heuristic, so there is no shared base class yet. A second one is the point to
-extract what the two have in common, rather than to guess it now.
 
 1. Define the family: `object X extends HistoryMetric`, with a permanent `id` and `name` and its
    `dimensions`, up to eight named, typed ones, with a value for each in the key. The
@@ -132,5 +138,5 @@ extract what the two have in common, rather than to guess it now.
 2. Write the heuristic as `ScanSplitHeuristic` is written (key, static decision, formula, bounds,
    observation, and `enabled`, which reads its own `spark.cudf.sql.history.<name>.enabled`
    switch) as a singleton over `MetricStores.current()`, and add it to the list in
-   `HistoryHeuristics`, whose lifecycle is typed to `ScanSplitHeuristic` today.
-3. Call `decide` and `register` from the planning site.
+   `HistoryHeuristics`.
+3. Consult history and register observations at the planning site.
