@@ -25,10 +25,10 @@ import java.util.{List => JList, Objects}
 import scala.collection.JavaConverters._
 import scala.reflect.runtime.universe.TypeTag
 
-import ai.rapids.cudf.{ColumnVector, DType, HostColumnVector, Scalar}
+import ai.rapids.cudf.{ColumnVector, Cuda, DType, HostColumnVector, Scalar}
 import ai.rapids.cudf.ast
-import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingArray
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits.{AutoCloseableProducingArray, AutoCloseableSeq}
 import com.nvidia.spark.rapids.shims.{GpuTypeShims, SparkShimImpl}
 import org.apache.commons.codec.binary.{Hex => ApacheHex}
 import org.json4s.JsonAST.{JField, JNull, JString}
@@ -39,11 +39,73 @@ import org.apache.spark.sql.catalyst.expressions.{Literal, UnsafeArrayData}
 import org.apache.spark.sql.catalyst.util.{ArrayData, DateTimeUtils, MapData, TimestampFormatter}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.rapids.isTimestampNTZ
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
 
 
+
+/** One executor owns one GPU. Publish only after RMM initialization, and drain before
+ * leak checking. Each entry and each borrower own independent references.
+ */
+private[rapids] object GpuScalarCache {
+  private case class Key(device: Int, dataType: DataType, bits: Any)
+  private val entries = new util.LinkedHashMap[Key, Scalar](16, 0.75f, true)
+  @volatile private var capacity = 0
+
+  def initialize(maxEntries: Int): Unit = {
+    capacity = maxEntries
+  }
+
+  def shutdown(): Unit = synchronized {
+    capacity = 0
+    val retained = entries.values().asScala.toList
+    entries.clear()
+    retained.safeClose()
+  }
+
+  def get(t: DataType, bits: Any)(create: => Scalar): Scalar = {
+    if (capacity <= 0) {
+      create
+    } else {
+      val key = Key(Cuda.getDevice, t, bits)
+      val hit = synchronized {
+        Option(entries.get(key)).map(_.incRefCount())
+      }
+      hit.getOrElse {
+        // RMM may block or request a retry. Never allocate under the cache lock.
+        withResource(create) { fresh =>
+          Cuda.DEFAULT_STREAM.sync()
+          var evicted: Scalar = null
+          val result = synchronized {
+            val selected = Option(entries.get(key)).getOrElse {
+              if (capacity > 0) {
+                closeOnExcept(fresh.incRefCount())(entries.put(key, _))
+                if (entries.size() > capacity) {
+                  val oldest = entries.values().iterator()
+                  evicted = oldest.next()
+                  oldest.remove()
+                }
+              }
+              fresh
+            }
+            selected.incRefCount()
+          }
+          closeOnExcept(result) { borrowed =>
+            if (evicted != null) {
+              // Earlier borrowers may still have reads queued on other default streams.
+              withResource(evicted) { _ =>
+                if (Cuda.isPtdsEnabled) Cuda.deviceSynchronize()
+              }
+            }
+            borrowed
+          }
+        }
+      }
+    }
+  }
+}
 
 object GpuScalar extends Logging {
 
@@ -280,42 +342,47 @@ object GpuScalar extends Logging {
           s" for DecimalType, expecting Decimal, Int, Long, Double, String, BigDecimal, or " +
           s" java.math.BigDecimal")
       }
-      convertDecimalTo(dec, decType) match {
-        case element: Int => Scalar.fromDecimal(-decType.scale, element)
-        case element: Long => Scalar.fromDecimal(-decType.scale, element)
-        case element: BigInteger => Scalar.fromDecimal(-decType.scale, element)
-        case _ => throw new IllegalArgumentException(s"Expecting Long, Int or BigInteger")
+      val unscaled = convertDecimalTo(dec, decType)
+      GpuScalarCache.get(t, unscaled) {
+        unscaled match {
+          case element: Int => Scalar.fromDecimal(-decType.scale, element)
+          case element: Long => Scalar.fromDecimal(-decType.scale, element)
+          case element: BigInteger => Scalar.fromDecimal(-decType.scale, element)
+          case _ => throw new IllegalArgumentException(s"Expecting Long, Int or BigInteger")
+        }
       }
     case LongType => v match {
-      case l: Long => Scalar.fromLong(l)
-      case i: Int => Scalar.fromLong(i.toLong)
-      case s: Short => Scalar.fromLong(s.toLong)
-      case b: Byte => Scalar.fromLong(b.toLong)
+      case l: Long => GpuScalarCache.get(t, l)(Scalar.fromLong(l))
+      case i: Int => GpuScalarCache.get(t, i.toLong)(Scalar.fromLong(i.toLong))
+      case s: Short => GpuScalarCache.get(t, s.toLong)(Scalar.fromLong(s.toLong))
+      case b: Byte => GpuScalarCache.get(t, b.toLong)(Scalar.fromLong(b.toLong))
       case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
         s" for LongType, expecting Long, or Int.")
     }
     case DoubleType => v match {
-        case d: Double => Scalar.fromDouble(d)
-        case f: Float => Scalar.fromDouble(f.toDouble)
+        case d: Double => doubleScalar(d)
+        case f: Float => doubleScalar(f.toDouble)
         case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
           s" for DoubleType, expecting Double or Float.")
     }
+    case ntz if isTimestampNTZ(ntz) && v.isInstanceOf[Long] =>
+      timestampScalar(t, v.asInstanceOf[Long])
     case TimestampType => v match {
       // Usually the timestamp will be used by the `add/sub` operators for date/time related
       // calculations. But cuDF native does not support these for timestamp type, needing to
       // cast to long type.
-      case l: Long => Scalar.timestampFromLong(DType.TIMESTAMP_MICROSECONDS, l)
-      case t: OffsetDateTime =>
-        val instant = t.toInstant
+      case l: Long => timestampScalar(t, l)
+      case dateTime: OffsetDateTime =>
+        val instant = dateTime.toInstant
         val micros = instant.getEpochSecond * 1000000L + instant.getNano / 1000L
-        Scalar.timestampFromLong(DType.TIMESTAMP_MICROSECONDS, micros)
+        timestampScalar(t, micros)
       case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
         s" for TimestampType, expecting Long or OffsetDateTime")
     }
     case IntegerType => v match {
-      case i: Int =>  Scalar.fromInt(i)
-      case s: Short =>  Scalar.fromInt(s.toInt)
-      case b: Byte =>  Scalar.fromInt(b.toInt)
+      case i: Int => GpuScalarCache.get(t, i)(Scalar.fromInt(i))
+      case s: Short => GpuScalarCache.get(t, s.toInt)(Scalar.fromInt(s.toInt))
+      case b: Byte => GpuScalarCache.get(t, b.toInt)(Scalar.fromInt(b.toInt))
       case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
         s" for IntegerType, expecting Int.")
     }
@@ -323,29 +390,29 @@ object GpuScalar extends Logging {
       // Usually the days will be used by the `add/sub` operators for date/time related
       // calculations. But cuDF native does not support these for timestamp days type, needing
       // to cast to int type.
-      case i: Int =>  Scalar.timestampDaysFromInt(i)
-      case t: LocalDate => Scalar.timestampDaysFromInt(t.toEpochDay.toInt)
+      case i: Int => dateScalar(i)
+      case t: LocalDate => dateScalar(t.toEpochDay.toInt)
       case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
         s" for DateType, expecting Int or LocalDate")
     }
     case FloatType => v match {
-      case f: Float => Scalar.fromFloat(f)
+      case f: Float => GpuScalarCache.get(t, JFloat.floatToRawIntBits(f))(Scalar.fromFloat(f))
       case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
         s" for FloatType, expecting Float.")
     }
     case ShortType => v match {
-      case s: Short => Scalar.fromShort(s)
-      case b: Byte => Scalar.fromShort(b.toShort)
+      case s: Short => GpuScalarCache.get(t, s)(Scalar.fromShort(s))
+      case b: Byte => GpuScalarCache.get(t, b.toShort)(Scalar.fromShort(b.toShort))
       case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
         s" for ShortType, expecting Short.")
     }
     case ByteType => v match {
-      case b: Byte => Scalar.fromByte(b)
+      case b: Byte => GpuScalarCache.get(t, b)(Scalar.fromByte(b))
       case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
         s" for ByteType, expecting Byte.")
     }
     case BooleanType => v match {
-      case b: Boolean => Scalar.fromBool(b)
+      case b: Boolean => GpuScalarCache.get(t, b)(Scalar.fromBool(b))
       case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
         s" for BooleanType, expecting Boolean.")
     }
@@ -421,6 +488,15 @@ object GpuScalar extends Logging {
     case _ => throw new UnsupportedOperationException(s"${v.getClass} '$v' is not supported" +
         s" as a Scalar yet")
   }
+
+  private def timestampScalar(t: DataType, micros: Long): Scalar =
+    GpuScalarCache.get(t, micros)(Scalar.timestampFromLong(DType.TIMESTAMP_MICROSECONDS, micros))
+
+  private def doubleScalar(d: Double): Scalar =
+    GpuScalarCache.get(DoubleType, JDouble.doubleToRawLongBits(d))(Scalar.fromDouble(d))
+
+  private def dateScalar(days: Int): Scalar =
+    GpuScalarCache.get(DateType, days)(Scalar.timestampDaysFromInt(days))
 
   def isNan(s: Scalar): Boolean = s.getType match {
     case DType.FLOAT32 => s.isValid && s.getFloat.isNaN
