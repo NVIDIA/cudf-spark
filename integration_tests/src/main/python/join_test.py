@@ -2351,6 +2351,157 @@ def test_join_degenerate_outer(join_type):
     assert_gpu_and_cpu_are_equal_collect(do_join)
 
 
+@ignore_order(local=True)
+@pytest.mark.parametrize('join_type,strategy,projection,enabled,expected_output', [
+    ('inner', 'broadcast', 'count(*)', True, []),
+    ('inner', 'broadcast', 'count(*)', False, ['l_key', 'r_key']),
+    ('inner', 'broadcast', 'l_value', True, ['l_value']),
+    ('left_outer', 'broadcast', 'sum(r_value)', True, ['r_value']),
+    ('right_outer', 'shuffle', 'sum(l_value)', True, ['l_value']),
+    ('full_outer', 'shuffle', 'sum(r_value)', True, ['r_value']),
+    ('full_outer', 'shuffle', 'count(*)', True, []),
+    ('left_semi', 'shuffle', 'count(*)', True, []),
+    ('left_anti', 'shuffle', 'sum(l_value)', True, ['l_value']),
+], ids=['broadcast-count', 'disabled', 'conditional-project', 'left-outer', 'right-outer',
+        'full-outer', 'full-outer-count', 'semi', 'anti'])
+@pytest.mark.parametrize('aqe', ['false', 'true'])
+def test_hash_join_output_gather_pruning(
+        join_type, strategy, projection, enabled, expected_output, aqe, spark_tmp_path):
+    conf = {
+        'spark.sql.adaptive.enabled': aqe,
+        'spark.sql.autoBroadcastJoinThreshold': '-1',
+        'spark.cudf.sql.join.optimizeColumnGather': str(enabled).lower(),
+    }
+
+    def do_join(spark):
+        # Keep payloads independent of the keys: Spark can move a computed payload
+        # above a semi/anti join, changing which columns the join needs to emit.
+        left = gen_df(spark, [
+            ('l_key', RepeatSeqGen(list(range(12)), data_type=LongType())),
+            ('l_value', RepeatSeqGen([i * 3 for i in range(12)], data_type=LongType()))
+        ], length=12, num_slices=2)
+        right = gen_df(spark, [
+            ('r_key', RepeatSeqGen(list(range(5, 17)), data_type=LongType())),
+            ('r_value', RepeatSeqGen([i * 7 for i in range(5, 17)], data_type=LongType()))
+        ], length=12, num_slices=2)
+        # File scans also keep Spark 3.3 AQE from retaining a CPU exchange above an RDD scan.
+        left.write.mode('overwrite').parquet(spark_tmp_path + '/left')
+        right.write.mode('overwrite').parquet(spark_tmp_path + '/right')
+        left = spark.read.parquet(spark_tmp_path + '/left')
+        right = spark.read.parquet(spark_tmp_path + '/right')
+        if strategy == 'broadcast':
+            right = broadcast(right)
+        else:
+            left = left.hint('shuffle_hash')
+        condition = left.l_key == right.r_key
+        if projection == 'l_value':
+            condition = condition & (left.l_value < right.r_value)
+        return left.join(right, condition, join_type).selectExpr(projection)
+
+    def check_join_output(_, gpu_plan):
+        joins = [node for node in collect_plan_nodes(gpu_plan, include_wrapped=True)
+                 if node.getClass().getSimpleName().startswith('Gpu')
+                 and node.getClass().getSimpleName().endswith('HashJoinExec')]
+        assert len(joins) == 1, str(gpu_plan)
+        output = joins[0].output()
+        assert [output.apply(i).name() for i in range(output.size())] == expected_output, str(gpu_plan)
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_join, conf=conf, require_non_empty=True, gpu_plan_assertion=check_join_output)
+
+
+@ignore_order(local=True)
+# Keep one case per pruning risk; the main test above already covers AQE on/off.
+@pytest.mark.parametrize('join_type,strategy,scenario,projection,expected_output,aqe', [
+    ('inner', 'broadcast', 'self', 'r_value', ['r_value'], 'false'),
+    ('inner', 'shuffle', 'self', 'r_value, l_value, r_value', ['l_value', 'r_value'], 'true'),
+    ('inner', 'broadcast', 'residual', 'count(*)', [], 'false'),
+    ('inner', 'shuffle', 'null-safe', 'r_value', ['r_value'], 'false'),
+    ('full_outer', 'shuffle', 'filter', 'count(*)', ['l_guard', 'r_guard'], 'false'),
+    ('full_outer', 'shuffle', 'distinct', 'count(*)', [], 'false'),
+    ('left_outer', 'sized', 'nested', 'r_value', ['r_value'], 'false'),
+    ('full_outer', 'sized', 'nested', 'r_value', ['r_value'], 'false'),
+], ids=['self-right', 'self-reordered-aqe', 'residual-count', 'null-safe',
+        'filter-count', 'distinct-full-count', 'nested-asymmetric', 'nested-symmetric'])
+def test_hash_join_output_gather_pruning_edges(
+        join_type, strategy, scenario, projection, expected_output, aqe, spark_tmp_path):
+    conf = {
+        'spark.sql.adaptive.enabled': aqe,
+        'spark.sql.autoBroadcastJoinThreshold': '-1',
+        'spark.sql.shuffle.partitions': '1',
+        'spark.sql.ansi.enabled': 'false',
+        'spark.rapids.sql.batchSizeBytes': '100',
+        'spark.rapids.sql.join.useShuffledSymmetricHashJoin': str(strategy == 'sized').lower(),
+        'spark.rapids.sql.join.useShuffledAsymmetricHashJoin': str(strategy == 'sized').lower(),
+    }
+
+    def do_join(spark):
+        left = gen_df(spark, [
+            ('l_key', RepeatSeqGen([None, 1, 2, 3, 4] if scenario == 'distinct'
+                                   else [None, 1, 1, 2, 4], data_type=LongType())),
+            ('l_value', RepeatSeqGen([[1], None, [2, 3], [], [4]],
+                                    data_type=ArrayType(LongType())) if scenario == 'nested'
+             else RepeatSeqGen(['a', None, 'ccc', 'dddd', 'ee'], data_type=StringType())),
+            ('l_guard', RepeatSeqGen([0, 1, 2, 3, 4], data_type=LongType()))
+        ], length=5, num_slices=2)
+        left.write.mode('overwrite').parquet(spark_tmp_path + '/left')
+        left = spark.read.parquet(spark_tmp_path + '/left')
+        if scenario == 'self':
+            right = left.selectExpr('l_key as r_key', 'l_value as r_value', 'l_guard as r_guard')
+        else:
+            right = gen_df(spark, [
+                ('r_key', RepeatSeqGen([None, 1, 2, 3, 5] if scenario == 'distinct'
+                                       else [None, 1, 1, 3, 5], data_type=LongType())),
+                ('r_value', RepeatSeqGen([[5, 6], [], None, [7], [8]],
+                                        data_type=ArrayType(LongType())) if scenario == 'nested'
+                 else RepeatSeqGen(['vv', 'www', None, 'x', 'yyyy'], data_type=StringType())),
+                ('r_guard', RepeatSeqGen([4, 3, 2, 1, 0], data_type=LongType()))
+            ], length=5, num_slices=2)
+            right.write.mode('overwrite').parquet(spark_tmp_path + '/right')
+            right = spark.read.parquet(spark_tmp_path + '/right')
+        if strategy == 'broadcast':
+            right = broadcast(right)
+        else:
+            if join_type == 'left_outer':
+                right = right.hint('shuffle_hash')
+            else:
+                left = left.hint('shuffle_hash')
+        if scenario == 'self':
+            # Different matching keys make selecting the wrong side observable.
+            condition = left.l_key + 1 == right.r_key
+        elif scenario == 'null-safe':
+            condition = left.l_key.eqNullSafe(right.r_key)
+        else:
+            condition = left.l_key == right.r_key
+        if scenario == 'residual':
+            condition = condition & (left.l_guard < right.r_guard)
+        joined = left.join(right, condition, join_type)
+        if scenario == 'filter':
+            joined = joined.filter(left.l_guard.isNull() | right.r_guard.isNull())
+        return joined.selectExpr(projection.split(', '))
+
+    def check_join_output(_, gpu_plan):
+        joins = [node for node in collect_plan_nodes(gpu_plan, include_wrapped=True)
+                 if node.getClass().getSimpleName().startswith('Gpu')
+                 and node.getClass().getSimpleName().endswith('HashJoinExec')]
+        assert len(joins) == 1, str(gpu_plan)
+        join_class = joins[0].getClass().getSimpleName()
+        if strategy == 'broadcast':
+            assert join_class in ('GpuBroadcastHashJoinExec',
+                                  'GpuDriverlessBroadcastHashJoinExec'), str(gpu_plan)
+        elif strategy == 'sized':
+            expected_class = ('GpuShuffledSymmetricHashJoinExec' if join_type == 'full_outer'
+                              else 'GpuShuffledAsymmetricHashJoinExec')
+            assert join_class == expected_class, str(gpu_plan)
+        else:
+            assert join_class == 'GpuShuffledHashJoinExec', str(gpu_plan)
+        output = joins[0].output()
+        assert [output.apply(i).name() for i in range(output.size())] == expected_output, str(gpu_plan)
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_join, conf=conf, require_non_empty=True, gpu_plan_assertion=check_join_output)
+
+
 # Struct keys with different field names should fall back to CPU
 # https://github.com/NVIDIA/spark-rapids/issues/13100
 @ignore_order(local=True)
