@@ -873,7 +873,9 @@ case class GpuGenerateExec(
           GpuBindReferences.bindGpuReferences(requiredChildOutput, child.output, allMetrics).toArray
         val outputSchema = output.map(_.dataType).toArray
 
-        child.executeColumnar().mapPartitions { iter =>
+        child.executeColumnar().mapPartitionsWithIndex { (partIndex, iter) =>
+          GpuNondeterministic.initializeAll(boundLazyProjectList, partIndex)
+          GpuNondeterministic.initializeAll(boundOthersProjectList, partIndex)
           generator.fixedLenLazyArrayGenerate(iter,
             boundLazyProjectList,
             boundOthersProjectList,
@@ -891,9 +893,13 @@ case class GpuGenerateExec(
         val othersProjectList: Seq[GpuExpression] =
           GpuBindReferences.bindGpuReferences(requiredChildOutput, child.output, allMetrics)
 
-        child.executeColumnar().flatMap { inputFromChild =>
-          doGenerateAndClose(inputFromChild, genProjectList, othersProjectList, cbTargetSize,
-            numOutputRows, numOutputBatches, opTime)
+        child.executeColumnar().mapPartitionsWithIndex { (partIndex, iter) =>
+          GpuNondeterministic.initializeAll(genProjectList, partIndex)
+          GpuNondeterministic.initializeAll(othersProjectList, partIndex)
+          iter.flatMap { inputFromChild =>
+            doGenerateAndClose(inputFromChild, genProjectList, othersProjectList, cbTargetSize,
+              numOutputRows, numOutputBatches, opTime)
+          }
         }
     }
   }

@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.
+# Copyright (c) 2025-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -19,7 +19,8 @@ import uuid
 
 
 # GPU uuid function does not guarantee the result is the same as CPU,
-# only guarantee it produces unique UUIDs
+# only guarantee it produces unique UUIDs across independent queries
+# and reproducible UUIDs when re-evaluating the same DataFrame
 def test_uuid():
     num_rows = 2048
 
@@ -30,7 +31,9 @@ def test_uuid():
         uuid_set = set()
         for row in rows:
             # verify uuid, if it's invalid, it will raise ValueError
-            uuid.UUID(row.uuid)
+            parsed = uuid.UUID(row.uuid)
+            assert parsed.version == 4
+            assert parsed.variant == uuid.RFC_4122
             uuid_set.add(row.uuid)
         assert len(uuid_set) == len(rows), "all the UUIDs should be different"
 
@@ -40,3 +43,12 @@ def test_uuid():
     uuids_gpu = uuids_round1_gpu + uuids_round2_gpu
     assert len(uuids_gpu) == 2 * num_rows
     _verify_unique_and_format(uuids_gpu)
+
+
+def test_uuid_same_df_retry():
+    def _run(spark):
+        df = spark.range(0, 1024, 1, 4).selectExpr("id", "uuid() as uuid")
+        return df.collect(), df.collect(), df.coalesce(1).collect()
+
+    first, second, coalesced = with_gpu_session(_run)
+    assert len(first) == 1024 and first == second and sorted(coalesced) == sorted(first)
