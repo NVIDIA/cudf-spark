@@ -24,12 +24,15 @@ package com.nvidia.spark.rapids
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.Table
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.shims.{DenseRankFunction, GpuWindowGroupLimitingIterator, RankFunction, RankFunctionType, RowNumberFunction}
+import com.nvidia.spark.rapids.spill.SpillFramework
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Ascending, ExprId, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, ExprId, SortOrder}
+import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -37,8 +40,7 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * Split-and-retry tests for GpuWindowGroupLimitingIterator. A SplitAndRetryOOM must not drop
  * rows: all rows kept by the rank limit are produced exactly once, and every produced batch is
  * counted in the output metrics.
- * The limit is large (100) so that every row survives the filter regardless of how the retry
- * framework splits the batch, so the expected output is simply all input rows.
+ * The default limit (100) keeps all rows regardless of how the retry framework splits the batch.
  */
 class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
   private val taskId = 1L
@@ -97,18 +99,27 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
           }
         })
       } finally {
-        built.drop(taken).foreach(_.close())
+        built.drop(taken).safeClose()
       }
     }
   }
 
+  private val sorter = new GpuSorter(Seq(partRef, ordRef).map(SortOrder(_, Ascending)),
+    Seq(AttributeReference("p", IntegerType)(), AttributeReference("o", LongType)()),
+    Map.empty[String, GpuMetric])
+
   private class Harness(input: Iterator[ColumnarBatch], fn: RankFunctionType,
-      partitioned: Boolean) {
+      partitioned: Boolean = true, budget: Option[Long] = None, limit: Int = 100) {
     val numOutputBatches = new LocalGpuMetric
     val numOutputRows = new LocalGpuMetric
+    var sortEvents = 0
+    val sortTime = WrappedGpuMetric(new SQLMetric("nsTiming") {
+      override def add(v: Long): Unit = sortEvents += 1
+    })
     val it = new GpuWindowGroupLimitingIterator(input,
       if (partitioned) Seq(partRef) else Seq.empty,
-      Seq(SortOrder(ordRef, Ascending)), fn, 100, numOutputBatches, numOutputRows)
+      Seq(SortOrder(ordRef, Ascending)), fn, limit, numOutputBatches, numOutputRows,
+      budget, budget.map(_ => sorter), sortTime)
     val out = ArrayBuffer[Long]()
     var batchesSeen = 0
 
@@ -148,6 +159,148 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
   // Without PARTITION BY the whole input is one group, sorted by the order column.
   private val u1 = (Seq(1, 1, 1, 1), Seq(1L, 2L, 3L, 4L))
   private val u2 = (Seq(1, 1, 1, 1), Seq(5L, 6L, 7L, 8L))
+
+  private val unsorted = (Seq(2, 1, 1, 1), Seq(9L, 5L, 3L, 1L))
+  private val later = (Seq(1, 1, 2, 1), Seq(2L, 1L, 4L, 1L))
+  private val largeBudget = Some(1024L * 1024)
+
+  for ((fn, expected) <- Seq(
+      (RowNumberFunction, Seq(1L, 1L, 4L, 9L)),
+      (RankFunction, Seq(1L, 1L, 1L, 4L, 9L)),
+      (DenseRankFunction, Seq(1L, 1L, 1L, 2L, 4L, 9L)))) {
+    test(s"Partial $fn merges unsorted batches at the exact byte cap, preserving boundary ties") {
+      withInput(unsorted, later) { input =>
+        val h = new Harness(input.map { batch =>
+          closeOnExcept(batch) { cb =>
+            if (!input.hasNext) {
+              assert(SpillFramework.stores.deviceStore.spill(1) > 0)
+            }
+            cb
+          }
+        }, fn, budget = Some(8 * 12L), limit = 2)
+        assertResult(expected)(h.drain())
+        assertResult(1)(h.batchesSeen)
+        h.assertMetrics()
+      }
+    }
+  }
+
+  for ((name, first) <- Seq(("unique keys", (Seq(1, 2, 3, 4), u1._2)),
+      ("all ties", (u1._1, Seq.fill(4)(1L))))) {
+    test(s"Partial rank flushes $name before passing through unreduced input by identity") {
+      withInput(first, unsorted) { input =>
+        var last: ColumnarBatch = null
+        val h = new Harness(input.map { cb =>
+          last = cb
+          cb
+        }, RankFunction, budget = Some(1L), limit = 1)
+        h.drainOne()
+        assertResult(first._2)(h.out.toSeq)
+        withResource(h.it.next())(cb => assert(cb eq last))
+        assertResult(8L)(h.numOutputRows.value)
+        assert(!h.it.hasNext)
+      }
+    }
+  }
+
+  test("Partial reduction is cumulative across budget flushes and continues at 90%") {
+    val boundary = ((1 to 9) :+ 9, 1L to 10L)
+    withInput(boundary, u2, (Seq(1, 2, 3, 4), u1._2), u1) { input =>
+      val h = new Harness(input, RowNumberFunction, budget = Some(1L), limit = 1)
+      assertResult((1L to 9L) ++ Seq(5L, 1L, 2L, 3L, 4L, 1L))(h.drain())
+      assertResult(4)(h.batchesSeen)
+    }
+  }
+
+  test("Partial handles empty input and empty batches between candidates") {
+    withInput() { input =>
+      assert(!new Harness(input, RankFunction, budget = largeBudget).it.hasNext)
+    }
+    val empty = (Seq.empty[Int], Seq.empty[Long])
+    withInput(empty, unsorted, empty, later) { input =>
+      val h = new Harness(input, RankFunction, budget = largeBudget, limit = 2)
+      assertResult(Seq(1L, 1L, 1L, 4L, 9L))(h.drain())
+    }
+  }
+
+  test("Partial fills the budget once and carries only below half") {
+    // Two updates per sort (order and gather). Include both validity masks after gather.
+    val budget = 2 * (16 * 12L + 2 * 64)
+    for (k <- Seq(15, 16, 17)) {
+      withInput((Seq.fill(13)(u1) :+ u2): _*) { input =>
+        val h = new Harness(input, RowNumberFunction, budget = Some(budget), limit = k)
+        h.drainOne()
+        assertResult(Seq.fill(13)(u1._2).flatten.sorted.take(k))(h.out.toSeq)
+        assertResult(k >= 16)(h.it.hasNext)
+        assertResult(if (k < 16) 4 else 2)(h.sortEvents)
+        assertResult(if (k < 16) k else k + 4)(h.drain().size)
+      }
+    }
+  }
+
+  test("Partial flushes carried winners without re-sorting, then reduces oversized input") {
+    withInput(u1, (Seq.fill(33)(1), 35L to 3L by -1L)) { input =>
+      val h = new Harness(input, RowNumberFunction, budget = Some(384L), limit = 1)
+      h.drainOne()
+      assertResult(2)(h.sortEvents)
+      assertResult(Seq(1L, 3L))(h.drain())
+      assertResult(4)(h.sortEvents)
+    }
+  }
+
+  test("Partial checks the row cap before concatenating a peeked batch") {
+    withInput(u1) { input =>
+      val huge = Iterator.single(new ColumnarBatch(Array.empty, Int.MaxValue))
+      val h = new Harness(input ++ huge, RowNumberFunction, budget = largeBudget, limit = 1)
+      h.drainOne()
+      assertResult(Seq(1L))(h.out.toSeq)
+      assert(h.it.hasNext)
+    }
+  }
+
+  test("Partial pass-through drains the peek before raw input, even on early termination") {
+    val store = SpillFramework.stores.deviceStore
+    val before = store.numHandles
+    for (stop <- Seq(true, false)) {
+      withInput((Seq(1, 2, 3, 4), u1._2), unsorted, later) { input =>
+        val h = new Harness(input, RowNumberFunction, budget = Some(60L), limit = 1)
+        h.drainOne()
+        assertResult(before + 1)(store.numHandles)
+        if (!stop) {
+          assertResult(u1._2 ++ unsorted._2 ++ later._2)(h.drain())
+          assertResult(2)(h.sortEvents)
+          h.assertMetrics()
+        }
+      }
+      assertResult(before)(store.numHandles)
+    }
+  }
+
+  test("Partial split during concat halves the staged batches") {
+    withInput(unsorted, later, u1, u2) { input =>
+      val h = new Harness(input, RankFunction, budget = largeBudget)
+      inject(0)
+      h.drainOne()
+      assertResult(8)(h.out.size)
+      assertResult((unsorted._2 ++ later._2 ++ u1._2 ++ u2._2).sorted)(h.drain().sorted)
+      assertResult(2)(h.batchesSeen)
+      assertSplit()
+      h.assertMetrics()
+    }
+  }
+
+  test("Partial task completion releases unconsumed retry pieces after LIMIT") {
+    val store = SpillFramework.stores.deviceStore
+    val before = store.numHandles
+    withInput(unsorted) { input =>
+      val h = new Harness(input, DenseRankFunction, budget = largeBudget)
+      inject(0)
+      h.drainOne()
+      assertSplit()
+      assert(store.numHandles > before)
+    }
+    assertResult(before)(store.numHandles)
+  }
 
   for {
     (fnName, fn) <- Seq[(String, RankFunctionType)](
