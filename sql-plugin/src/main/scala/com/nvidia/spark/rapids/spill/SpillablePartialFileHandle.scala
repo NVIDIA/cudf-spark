@@ -20,6 +20,7 @@ import java.io.{BufferedInputStream, BufferedOutputStream, File, FileInputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 
+import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
 import ai.rapids.cudf.HostMemoryBuffer
@@ -30,17 +31,20 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
-/** Marks only the expected acquire-after-close race; other lease failures must stay visible. */
-private[rapids] final class ClosedPartialFileHandleException
-    extends IllegalStateException("Cannot acquire a read lease on a closed partial file handle")
+/**
+ * Thrown when a read or read lease targets a physically closed partial file handle. Only this
+ * expected close race is mapped to missing shuffle data; other failures must stay visible.
+ */
+final class ClosedPartialFileHandleException
+    extends IllegalStateException("Cannot read from a closed partial file handle")
 
 /**
- * A specialized spillable handle for partial files that provides unified write/read
- * interfaces for both file-based and memory-based (with spill support) storage.
+ * A spillable handle for partial files with a unified write/read interface for file-based and
+ * memory-based (with spill support) storage.
  *
- * This handle is designed for scenarios where:
- * 1. When memory is scarce (usage > threshold), use file-based storage directly
- * 2. When memory is sufficient, use host memory buffer with automatic spill support
+ * The handle supports two storage modes: file-based from the start (`FILE_ONLY`, used when memory
+ * is scarce) and a host memory buffer with automatic spill support (`MEMORY_WITH_SPILL`, used
+ * when memory is sufficient).
  *
  * Features:
  * - Unified write/read interface regardless of storage mode
@@ -59,11 +63,9 @@ private[rapids] final class ClosedPartialFileHandleException
  * @param priority Spill priority for memory-based mode
  * @param syncWrites Whether to force outstanding writes to disk
  * @param bufferedOutputStreamFactory Creates buffered streams for file writes
- * @param capacityHintProvider Optional function that provides capacity hints based on
- *                             current bytes written and required capacity. When provided,
- *                             buffer expansion will use this hint instead of simple doubling.
- *                             The function signature is:
- *                             `(currentBytesWritten, requiredCapacity) => suggestedCapacity`
+ * @param capacityHintProvider Optional `(currentBytesWritten, requiredCapacity) =>
+ *                             suggestedCapacity` function; expansion uses the hint instead of
+ *                             doubling, which supports predictive sizing from write statistics
  */
 class SpillablePartialFileHandle private (
     storageMode: PartialFileStorageMode.Value,
@@ -97,8 +99,9 @@ class SpillablePartialFileHandle private (
   @volatile private var spillCount: Int = 0
 
   // Shuffle read-lease reference counting. Active consumers (retained buffers, input streams,
-  // Netty file regions) hold leases so the physical close can be deferred until they finish.
-  // Guarded by this handle's monitor; `closed` (from StoreHandle) marks the physical close.
+  // Netty file regions, and the partial-file merge) hold leases so the physical close can be
+  // deferred until they finish. Guarded by this handle's monitor; `closed` (from StoreHandle)
+  // marks the physical close.
   private var readRefCount: Int = 0
   private var closeRequested: Boolean = false
   // Guarded by this handle's monitor. Set during write() so doClose() waits before freeing `host`
@@ -140,38 +143,28 @@ class SpillablePartialFileHandle private (
     }
   }
 
-  /**
-   * Check if we should use file for IO (either FILE_ONLY mode or spilled).
-   */
+  /** True when I/O uses the file: FILE_ONLY mode or after spilling. */
   private def shouldUseFile: Boolean = {
     storageMode == PartialFileStorageMode.FILE_ONLY || spilledToDisk
   }
 
   /**
-   * Expand host buffer capacity to meet required capacity.
+   * Grow the host buffer to hold at least `requiredCapacity` bytes, using the hint provider when
+   * present and doubling otherwise. Spills to the file instead when the required capacity exceeds
+   * `maxBufferSize` or `Int.MaxValue`, when host memory usage is not below `memoryThreshold`, or
+   * when allocating or copying the larger buffer fails.
    *
-   * When a capacityHintProvider is available, it will be used to predict the optimal
-   * capacity based on current write statistics. Otherwise, falls back to doubling
-   * until reaching required size.
-   *
-   * Conditions checked before expansion:
-   * 1. New capacity does not exceed configured max buffer size limit
-   * 2. Current memory usage is below configured threshold
-   *
-   * @param requiredCapacity The minimum capacity needed
-   * @return true if successfully expanded, false if spilled to file instead
+   * @param requiredCapacity the minimum capacity needed
+   * @return true if the buffer was expanded, false if the handle spilled to the file instead
    */
   private def expandBuffer(requiredCapacity: Long): Boolean = {
     host match {
       case Some(currentBuffer) =>
         val oldCapacity = currentBufferCapacity
 
-        // Calculate new capacity using hint provider if available, otherwise double
         var newCapacity = capacityHintProvider match {
           case Some(provider) =>
-            // Use predictive capacity from hint provider
             val hintedCapacity = provider(writePosition, requiredCapacity)
-            // Ensure the hint is at least requiredCapacity and reasonable
             val boundedHint = math.max(hintedCapacity, requiredCapacity)
             logDebug(s"Capacity hint provider suggested $hintedCapacity bytes, " +
               s"bounded to $boundedHint bytes (required=$requiredCapacity)")
@@ -185,10 +178,8 @@ class SpillablePartialFileHandle private (
             cap
         }
 
-        // Ensure newCapacity doesn't exceed maxBufferSize
         newCapacity = math.min(newCapacity, maxBufferSize)
 
-        // Check if new capacity is still insufficient after expansion
         if (newCapacity < requiredCapacity) {
           logDebug(s"Buffer expansion cannot meet required capacity " +
             s"(need $requiredCapacity bytes, max limit is $maxBufferSize bytes), " +
@@ -214,7 +205,6 @@ class SpillablePartialFileHandle private (
           return false
         }
 
-        // Check if memory usage is still below threshold
         if (!HostAlloc.isUsageBelowThreshold(memoryThreshold)) {
           logDebug(s"Memory usage above ${memoryThreshold * 100}% threshold, " +
             s"spilling to disk instead of expanding")
@@ -222,13 +212,13 @@ class SpillablePartialFileHandle private (
           return false
         }
 
-        // Only fall back to spilling currentBuffer for failures before newBuffer takes ownership.
+        // Spill currentBuffer only if newBuffer never took ownership; closeOnExcept closes any
+        // partial allocation above.
         val newBufferOpt = try {
           // Allocate new larger buffer outside this handle's monitor so spill selection
           // triggered by HostAlloc cannot cycle with another handle's monitor.
           val allocated = ai.rapids.cudf.HostMemoryBuffer.allocate(newCapacity, false)
           closeOnExcept(allocated) { _ =>
-            // Copy existing data
             allocated.copyFromHostBuffer(0, currentBuffer, 0, writePosition)
           }
           Some(allocated)
@@ -431,15 +421,16 @@ class SpillablePartialFileHandle private (
   }
 
   /**
-   * Read bytes from the partial file sequentially.
-   * Returns number of bytes actually read, or -1 if EOF.
+   * Read bytes from the partial file sequentially, returning the number of bytes read or -1 at
+   * EOF or for a zero-length read. Reading before `finishWrite()` throws IllegalStateException,
+   * and `length` must be non-negative. Not thread-safe: designed for single-threaded sequential
+   * reads in the shuffle merge phase (see `RapidsShuffleInternalManagerBase.mergePartialFiles`).
    *
-   * Note: This method is NOT thread-safe. Concurrent reads from multiple threads
-   * are not supported. This class is designed for single-threaded sequential reads
-   * in the shuffle merge phase (see RapidsShuffleInternalManagerBase.mergePartialFiles).
-   *
-   * Internal synchronization only protects against concurrent spill operations,
-   * not concurrent read operations.
+   * Internal synchronization only coordinates with spill and close state, not concurrent reads.
+   * Disk open/seek/read run outside the handle monitor and rely on the caller holding a read
+   * lease to defer `close()` while the read is in flight. EOF and zero-length reads return -1
+   * before the closed check; a valid unread range on a physically closed handle throws
+   * `ClosedPartialFileHandleException`.
    */
   def read(bytes: Array[Byte], offset: Int, length: Int): Int = {
     if (!writeFinished) {
@@ -452,8 +443,16 @@ class SpillablePartialFileHandle private (
 
     val actualLength = SpillablePartialFileHandle.boundedReadLengthAsInt(
       length, totalBytesWritten - readPosition)
+    if (actualLength <= 0) {
+      return -1
+    }
 
     def readFromFile(): Int = {
+      // The caller's read lease defers close(), so the file open/seek/read below can run
+      // without holding this handle's monitor.
+      if (isPhysicallyClosed) {
+        throw new ClosedPartialFileHandleException
+      }
       ensureFileInputStreamOpen()
       val bytesRead = bufferedInputStream.get.read(bytes, offset, actualLength)
       if (bytesRead > 0) {
@@ -474,41 +473,55 @@ class SpillablePartialFileHandle private (
     }
 
     // Try to read from memory buffer with lock protection
-    synchronized {
-      // Double-check after acquiring lock
+    val readFromDisk = synchronized {
+      if (closed) {
+        throw new ClosedPartialFileHandleException
+      }
       if (spilledToDisk) {
-        // Spilled while waiting for lock, read from file instead
+        // Spilled while waiting for lock, read from file after dropping the lock
         // (file is guaranteed to be complete before spilledToDisk is set)
-        return readFromFile()
+        true
+      } else {
+        // Still in memory, read with lock held to prevent concurrent spill
+        host match {
+          case Some(buffer) =>
+            buffer.getBytes(bytes, offset, readPosition, actualLength)
+            readPosition += actualLength
+            false
+          case None =>
+            throw new IllegalStateException(
+              "Host buffer is null but spilledToDisk is false")
+        }
       }
-
-      // Still in memory, read with lock held to prevent concurrent spill
-      host match {
-        case Some(buffer) =>
-          buffer.getBytes(bytes, offset, readPosition, actualLength)
-          readPosition += actualLength
-          actualLength
-        case None =>
-          throw new IllegalStateException(
-            "Host buffer is null but spilledToDisk is false")
-      }
+    }
+    if (readFromDisk) {
+      readFromFile()
+    } else {
+      actualLength
     }
   }
 
   /**
-   * Read bytes from a specific position into a byte array.
-   * Thread-safe for concurrent reads from different positions.
+   * Read bytes from a specific position into a byte array. Thread-safe for concurrent reads.
+   * Reading before `finishWrite()` throws IllegalStateException, and `length` must be
+   * non-negative.
    *
    * This is the primary read interface for this handle, used by:
    * - MultiSegmentInputStream for streaming reads
    * - MultiSegmentFileRegion for network transfer
    * - nioByteBuffer() for ManagedBuffer interface
    *
+   * Disk open/read run outside the handle monitor and rely on the caller holding a read lease to
+   * defer `close()` while the read is in flight. Out-of-range positions, EOF, and zero-length
+   * reads return -1 before the closed check; a valid unread range on a physically closed handle
+   * throws `ClosedPartialFileHandleException`.
+   *
    * @param position starting position to read from (0-based)
    * @param bytes destination buffer
    * @param offset offset in destination buffer
-   * @param length number of bytes to read
-   * @return number of bytes actually read, or -1 if position >= totalBytesWritten
+   * @param length number of bytes to read (non-negative)
+   * @return number of bytes actually read, or -1 if position is negative,
+   *         position >= totalBytesWritten, or length is 0
    */
   def readAt(position: Long, bytes: Array[Byte], offset: Int, length: Int): Int = {
     if (!writeFinished) {
@@ -526,6 +539,11 @@ class SpillablePartialFileHandle private (
     }
 
     def readFromFileChannel(): Int = {
+      // The caller's read lease defers close(), so the channel open/read below can run
+      // without holding this handle's monitor.
+      if (isPhysicallyClosed) {
+        throw new ClosedPartialFileHandleException
+      }
       ensureFileChannelOpen()
       val buf = ByteBuffer.wrap(bytes, offset, actualLength)
       fileChannel.get.read(buf, position)
@@ -543,30 +561,43 @@ class SpillablePartialFileHandle private (
     }
 
     // Try to read from memory buffer with lock protection
-    synchronized {
-      // Double-check after acquiring lock
+    val readFromDisk = synchronized {
+      if (closed) {
+        throw new ClosedPartialFileHandleException
+      }
       if (spilledToDisk) {
-        // Spilled while waiting for lock, read from file instead
-        return readFromFileChannel()
+        // Spilled while waiting for lock, read from file after dropping the lock
+        // (file is guaranteed to be complete before spilledToDisk is set)
+        true
+      } else {
+        // Still in memory, read with lock held to prevent concurrent spill
+        host match {
+          case Some(buffer) =>
+            buffer.getBytes(bytes, offset, position, actualLength)
+            false
+          case None =>
+            throw new IllegalStateException(
+              "Host buffer is null but spilledToDisk is false")
+        }
       }
-
-      // Still in memory, read with lock held to prevent concurrent spill
-      host match {
-        case Some(buffer) =>
-          buffer.getBytes(bytes, offset, position, actualLength)
-          actualLength
-        case None =>
-          throw new IllegalStateException(
-            "Host buffer is null but spilledToDisk is false")
-      }
+    }
+    if (readFromDisk) {
+      readFromFileChannel()
+    } else {
+      actualLength
     }
   }
 
+  // Guards lazy creation of the random-access read channel. Kept separate from the handle monitor
+  // so opening the file never holds the monitor that close()/doClose() need.
+  private val readChannelLock = new Object
+
   /**
-   * Ensure FileChannel is open for random access reading.
-   * Thread-safe: uses synchronized to prevent duplicate channel creation.
+   * Ensure the FileChannel is open for random access reading. Opening the file is disk I/O and
+   * runs outside the handle monitor; callers are serialized on `readChannelLock`, and a read lease
+   * defers close() while the channel is in use.
    */
-  private def ensureFileChannelOpen(): Unit = synchronized {
+  private def ensureFileChannelOpen(): Unit = readChannelLock.synchronized {
     if (fileChannel.isEmpty) {
       val raf = new RandomAccessFile(file, "r")
       randomAccessFile = Some(raf)
@@ -579,9 +610,7 @@ class SpillablePartialFileHandle private (
    */
   def getTotalBytesWritten: Long = totalBytesWritten
 
-  /**
-   * Check if this handle is using MEMORY_WITH_SPILL mode.
-   */
+  /** Check if this handle is using MEMORY_WITH_SPILL mode. */
   def isMemoryBased: Boolean = storageMode == PartialFileStorageMode.MEMORY_WITH_SPILL
 
   /**
@@ -606,9 +635,9 @@ class SpillablePartialFileHandle private (
   def getSpillCount: Int = spillCount
 
   /**
-   * Override spillable to add write phase protection and actual state checks.
-   * Since approxSizeInBytes is now a fixed val, we need to check actual state here.
-   * No lock needed: protectedFromSpill is volatile.
+   * Override `spillable` to add write-phase protection and current-state checks. Since
+   * `approxSizeInBytes` is a fixed val, the actual state is checked here. No lock is needed:
+   * `protectedFromSpill` and `spilledToDisk` are volatile.
    */
   override private[spill] def spillable: Boolean = {
     !protectedFromSpill && !spilledToDisk && super.spillable && host.nonEmpty
@@ -617,31 +646,24 @@ class SpillablePartialFileHandle private (
   // Flag to prevent concurrent spill attempts (only accessed within synchronized blocks)
   private var spillInProgress: Boolean = false
 
-  /**
-   * Spill memory buffer to disk, as part of the shuffle commit
-   */
+  /** Spill the memory buffer to disk as part of the shuffle commit. */
   def spillForCommit(): Long = {
     spillInternal(commit = true)
   }
 
-  /**
-   * Spill memory buffer to disk, as part of memory pressure
-   */
+  /** Spill the memory buffer to disk under memory pressure. */
   override def spill(): Long = {
     spillInternal(commit = false)
   }
 
   /**
-   * This method spills this handle to disk, and optionally tracks the time
-   * and bytes written as a spill metric given it is caused by memory pressure,
-   * which is signaled by commit = false.
+   * Spill this handle to disk. When `commit` is false, the spill is caused by memory pressure
+   * and its time and bytes are recorded in the spill metrics; commit spills are not.
    *
-   * Following SpillFramework pattern: all state checks inside synchronized block.
-   * IO operations are performed outside the synchronized block to allow
-   * concurrent read() access to the buffer during the file write.
+   * All state checks and transitions run under the handle monitor; the file I/O runs outside it
+   * so `read()` can still read the memory buffer during the write.
    *
-   * @param commit if true, the spill is happening due to a shuffle commit phase
-   *               do not track the time/bytes in our spill metric.
+   * @param commit true for a shuffle commit spill, which skips spill metric accounting
    * @return the number of bytes written to disk, or 0 if spilling was skipped
    */
   private def spillInternal(commit: Boolean): Long = {
@@ -668,8 +690,7 @@ class SpillablePartialFileHandle private (
     if (commit) {
       doSpill(bufferToSpill)
     } else {
-      // we are spilling due to memory pressure. Lets measure the doSpill
-      // time since it's not part of the regular shuffle commit.
+      // Memory-pressure spill: time doSpill here because it is not part of the shuffle commit.
       GpuTaskMetrics.get.spillToDiskTime {
         doSpill(bufferToSpill)
       }
@@ -706,8 +727,8 @@ class SpillablePartialFileHandle private (
     }
   }
 
-  // Performs IO outside lock - read() can still access buffer during this time
-  // Only to be called from spillInternal!
+  // Performs I/O outside the lock; read() can still access the buffer while this runs.
+  // Only called from spillInternal.
   private def doSpill(bufferToSpill: HostMemoryBuffer): Unit = {
     try {
       val fos = new FileOutputStream(file)
@@ -726,7 +747,7 @@ class SpillablePartialFileHandle private (
       }
     } catch {
       case e: Exception =>
-        // IO failed, reset flag and propagate
+        // I/O failed: clear spillInProgress, wake waiters, and propagate.
         synchronized {
           spillInProgress = false
           notifyAll() // Wake up any waiting doClose()
@@ -748,8 +769,9 @@ class SpillablePartialFileHandle private (
   }
 
   /**
-   * Ensure file input stream is open for reading.
-   * No lock needed: read() is single-threaded by design.
+   * Ensure the file input stream is open for reading. Opening the file and skipping to
+   * `readPosition` are disk I/O and run outside the handle monitor; read() is single-threaded,
+   * and a read lease defers close() during the read.
    */
   private def ensureFileInputStreamOpen(): Unit = {
     if (fileInputStream.isEmpty) {
@@ -771,15 +793,17 @@ class SpillablePartialFileHandle private (
   }
 
   // ----- Shuffle read-lease lifecycle ----------------------------------------------------------
-  // Shuffle cleanup (`MultithreadedShuffleBufferCatalog.unregisterShuffle`) can request a close
-  // while retained buffers, input streams, or Netty file regions are still reading this handle.
-  // `acquireRead`/`releaseRead` reference-count those active consumers, and `close()` requests the
-  // physical close but defers it until the last lease is released. The physical close is
-  // `doClose()`, which coordinates with an in-progress spill via `spillInProgress` (this handle
-  // does not use the base `spilling` flag).
+  // Shuffle cleanup (`MultithreadedShuffleBufferCatalog.unregisterShuffle`) or writer teardown
+  // (`abort`/`stop(false)`) can request a close while retained buffers, input streams, Netty file
+  // regions, or a partial-file merge are still reading this handle. `acquireRead`/`releaseRead`
+  // reference-count those active consumers, and `close()` requests the physical close but defers
+  // it until the last lease is released. The physical close is `doClose()`, which coordinates
+  // with an in-progress spill via `spillInProgress` (this handle does not use the base `spilling`
+  // flag).
 
   /**
-   * Acquire a read lease. Throws if the handle has already been physically closed.
+   * Acquire a read lease. Throws `ClosedPartialFileHandleException` if the handle has already
+   * been physically closed.
    */
   private[rapids] def acquireRead(): Unit = synchronized {
     if (closed) {
@@ -813,9 +837,9 @@ class SpillablePartialFileHandle private (
 
   /**
    * Request close of this handle. If no read leases are active it closes immediately; otherwise
-   * the physical close is deferred until the last `releaseRead()`. A close failure here
-   * propagates to the caller, per the normal `AutoCloseable` convention (the catalog and
-   * writer/merge call sites wrap it). The quiet path is `releaseRead()`, used on consumer cleanup.
+   * the physical close is deferred until the last `releaseRead()`. A failure here propagates to
+   * the caller, per the normal `AutoCloseable` convention; the quiet path is `releaseRead()`,
+   * used on consumer cleanup, which logs and swallows close failures.
    */
   override def close(): Unit = {
     val performClose = synchronized {
@@ -830,7 +854,7 @@ class SpillablePartialFileHandle private (
   /**
    * Decide, under the handle monitor, whether the physical close should run now, setting `closed`
    * atomically with the decision so a concurrent `acquireRead` cannot slip in after we commit to
-   * closing. Returns true iff the caller should run the physical close outside the lock.
+   * closing. Returns true when the caller should run the physical close outside the lock.
    */
   private def markCloseIfReady(): Boolean = {
     if (closeRequested && readRefCount == 0 && !closed) {
@@ -861,7 +885,7 @@ class SpillablePartialFileHandle private (
   }
 
   /**
-   * Close and cleanup resources.
+   * Close and clean up resources.
    * This is where we record disk write savings: only if data was never spilled to disk
    * throughout the entire lifecycle (write phase + read phase), we count it as saved.
    */
@@ -959,6 +983,120 @@ object SpillablePartialFileHandle extends Logging {
   }
 
   /**
+   * Acquire a read lease on every distinct handle, deduplicating repeated handles by identity.
+   * If any acquire fails, release the leases already acquired in reverse order and rethrow the
+   * original failure, adding any release failure as suppressed.
+   *
+   * The returned lease releases each acquired handle once in reverse acquisition order when
+   * closed, and closing it again is a no-op. A release failure does not skip the remaining
+   * releases; it is thrown with any other release failures suppressed after all were attempted.
+   */
+  def acquireReadLeases(handles: Seq[SpillablePartialFileHandle]): AutoCloseable = {
+    val uniqueHandles = distinctByReference(handles)
+    val acquired = new ArrayBuffer[SpillablePartialFileHandle](uniqueHandles.size)
+    try {
+      uniqueHandles.foreach { handle =>
+        handle.acquireRead()
+        acquired += handle
+      }
+      new ReadLease(acquired.toSeq)
+    } catch {
+      case t: Throwable =>
+        try {
+          releaseReadLeases(acquired.toSeq)
+        } catch {
+          case releaseFailure: Throwable =>
+            t.addSuppressed(releaseFailure)
+        }
+        throw t
+    }
+  }
+
+  /**
+   * Run `body` while holding a read lease on every distinct handle (see `acquireReadLeases`);
+   * an acquire failure propagates before `body` runs. When `body` finishes, the lease is
+   * released. If release fails after `body` returned normally, that failure propagates; if
+   * `body` threw too, the release failure is added as suppressed to `body`'s failure.
+   */
+  def withReadLeases[T](handles: Seq[SpillablePartialFileHandle])(body: => T): T = {
+    val lease = acquireReadLeases(handles)
+    var primary: Throwable = null
+    try {
+      body
+    } catch {
+      case t: Throwable =>
+        primary = t
+        throw t
+    } finally {
+      if (primary == null) {
+        lease.close()
+      } else {
+        try {
+          lease.close()
+        } catch {
+          case releaseFailure: Throwable =>
+            primary.addSuppressed(releaseFailure)
+        }
+      }
+    }
+  }
+
+  /** Deduplicates handles by object identity, preserving first-seen order. */
+  private def distinctByReference(
+      handles: Seq[SpillablePartialFileHandle]): Seq[SpillablePartialFileHandle] = {
+    val seen = java.util.Collections.newSetFromMap(
+      new java.util.IdentityHashMap[SpillablePartialFileHandle, java.lang.Boolean]())
+    val unique = new ArrayBuffer[SpillablePartialFileHandle](handles.size)
+    handles.foreach { handle =>
+      if (seen.add(handle)) {
+        unique += handle
+      }
+    }
+    unique.toSeq
+  }
+
+  /**
+   * Releases every handle in reverse order, attempting all even if one fails. Throws the first
+   * failure with later failures suppressed.
+   */
+  private def releaseReadLeases(handles: Seq[SpillablePartialFileHandle]): Unit = {
+    var firstFailure: Throwable = null
+    handles.reverseIterator.foreach { handle =>
+      try {
+        handle.releaseRead()
+      } catch {
+        case t: Throwable =>
+          if (firstFailure == null) {
+            firstFailure = t
+          } else {
+            firstFailure.addSuppressed(t)
+          }
+      }
+    }
+    if (firstFailure != null) {
+      throw firstFailure
+    }
+  }
+
+  /** Idempotent lease that releases its acquired handles once in reverse acquisition order. */
+  private final class ReadLease(handles: Seq[SpillablePartialFileHandle])
+      extends AutoCloseable {
+    private var released: Boolean = false
+
+    override def close(): Unit = {
+      val handlesToRelease = synchronized {
+        if (released) {
+          Seq.empty
+        } else {
+          released = true
+          handles
+        }
+      }
+      SpillablePartialFileHandle.releaseReadLeases(handlesToRelease)
+    }
+  }
+
+  /**
    * Create a file-only handle.
    * Data is written directly to disk without using host memory.
    *
@@ -997,24 +1135,19 @@ object SpillablePartialFileHandle extends Logging {
   }
 
   /**
-   * Create a memory-with-spill handle.
-   * Data is initially written to host memory buffer and can be spilled to disk
-   * if needed. The buffer will automatically expand when needed (up to
-   * maxBufferSize limit).
+   * Create a memory-with-spill handle. Data is initially written to a host memory buffer and
+   * spilled to disk if needed; the buffer expands when needed up to `maxBufferSize`. If the
+   * initial buffer cannot be allocated, the handle falls back to file-based storage.
    *
-   * @param initialCapacity Initial size of host memory buffer to allocate
+   * @param initialCapacity Initial size of the host memory buffer to allocate
    * @param maxBufferSize Maximum buffer size before spilling to disk
-   * @param memoryThreshold Host memory usage threshold for buffer expansion
-   *                        decisions
-   * @param spillFile File to use when spilling is required
+   * @param memoryThreshold Host memory usage threshold for buffer expansion decisions
+   * @param spillFile File used as the spill target
    * @param priority Spill priority
    * @param syncWrites Whether to force outstanding writes to disk
-   * @param capacityHintProvider Optional function that provides capacity hints.
-   *                             Signature: (currentBytesWritten, requiredCapacity) =>
-   *                             suggestedCapacity. When provided, buffer expansion will
-   *                             use this hint instead of simple doubling strategy.
-   *                             This is useful for predictive sizing based on partition
-   *                             write statistics.
+   * @param capacityHintProvider Optional predictive sizing function
+   *                             `(currentBytesWritten, requiredCapacity) => suggestedCapacity`;
+   *                             when present, expansion uses it instead of doubling
    */
   def createMemoryWithSpill(
       initialCapacity: Long,

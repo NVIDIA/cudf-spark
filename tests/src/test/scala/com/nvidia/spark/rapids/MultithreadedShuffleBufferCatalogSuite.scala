@@ -650,7 +650,8 @@ class MultithreadedShuffleBufferCatalogSuite
       catalog.registerShuffle(1)
       publish(catalog, 1, 0L, (0, handle, 0L, 100L))
 
-      // Only acquire-after-close means missing data. Other failures can expose broken invariants.
+      // Only `ClosedPartialFileHandleException` maps to missing data; other failures can expose
+      // broken invariants.
       val buffer = catalog.getMergedBuffer(blockId)
       val error = intercept[IllegalStateException](buffer.retain())
       assert(error eq failure)
@@ -674,6 +675,15 @@ class MultithreadedShuffleBufferCatalogSuite
     verify(first, times(1)).releaseRead()
     verify(second).acquireRead()
     verify(second, never()).releaseRead()
+  }
+
+  test("ShuffleHandleLease deduplicates repeated handles through the shared helper") {
+    val handle = createMockHandle()
+    val lease = ShuffleHandleLease.acquire(Seq(handle, handle))
+    lease.close()
+    lease.close()
+    verify(handle, times(1)).acquireRead()
+    verify(handle, times(1)).releaseRead()
   }
 
   test("unconsumed handed-off buffer does not defer cleanup") {

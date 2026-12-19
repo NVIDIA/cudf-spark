@@ -16,14 +16,21 @@
 
 package com.nvidia.spark.rapids.spill
 
-import java.io.{BufferedOutputStream, File, FileOutputStream}
+import java.io.{BufferedInputStream, BufferedOutputStream, File, FileInputStream, FileOutputStream,
+  InputStream}
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.util.Arrays
 import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, CyclicBarrier, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import ai.rapids.cudf.{HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
 import com.nvidia.spark.rapids.{HostAlloc, RapidsConf}
 import com.nvidia.spark.rapids.Arm.withResource
+import org.mockito.ArgumentMatchers.{any, anyLong}
+import org.mockito.Mockito.{doAnswer, doThrow, inOrder, never, times, verify}
+import org.mockito.invocation.InvocationOnMock
+import org.mockito.stubbing.Answer
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar
@@ -1193,6 +1200,561 @@ class SpillablePartialFileHandleSuite
       } finally {
         cleanupHandleAfterWorkers(handle, tempFile, writerThread)
       }
+    }
+  }
+
+  // ----- Closed read guards and grouped read leases --------------------------------------------
+
+  /**
+   * Asserts that `read` and `readAt` over the unread remainder of a closed handle throw
+   * `ClosedPartialFileHandleException` with the expected message.
+   */
+  private def assertClosedReads(
+      handle: SpillablePartialFileHandle,
+      sequentialOffset: Int,
+      readAtPosition: Int,
+      totalBytes: Int): Unit = {
+    val sequential = new Array[Byte](totalBytes - sequentialOffset)
+    val readFailure = intercept[ClosedPartialFileHandleException] {
+      handle.read(sequential, 0, sequential.length)
+    }
+    assertResult("Cannot read from a closed partial file handle")(readFailure.getMessage)
+    val positional = new Array[Byte](totalBytes - readAtPosition)
+    val readAtFailure = intercept[ClosedPartialFileHandleException] {
+      handle.readAt(readAtPosition, positional, 0, positional.length)
+    }
+    assertResult("Cannot read from a closed partial file handle")(readAtFailure.getMessage)
+  }
+
+  test("closed read guard: MEMORY_WITH_SPILL resident read and readAt throw closed exception") {
+    val tempFile = File.createTempFile("test-closed-resident-", ".tmp")
+    val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 1024,
+      maxBufferSize = testMaxBufferSize,
+      memoryThreshold = 0.5,
+      spillFile = tempFile)
+    val data = "resident handle closed mid-read".getBytes("UTF-8")
+    try {
+      handle.write(data, 0, data.length)
+      handle.finishWrite()
+      assert(!handle.isSpilled)
+      val prefixLength = 5
+      val prefix = new Array[Byte](prefixLength)
+      assert(handle.read(prefix, 0, prefixLength) == prefixLength)
+      handle.close()
+      assert(handle.isPhysicallyClosed)
+      assertClosedReads(handle, prefixLength, prefixLength, data.length)
+    } finally {
+      handle.close()
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    }
+  }
+
+  test("closed read guard: FILE_ONLY read and readAt throw closed exception") {
+    val tempFile = File.createTempFile("test-closed-file-only-", ".tmp")
+    val handle = SpillablePartialFileHandle.createFileOnly(tempFile)
+    val data = "file only handle closed mid-read".getBytes("UTF-8")
+    try {
+      handle.write(data, 0, data.length)
+      handle.finishWrite()
+      val prefixLength = 4
+      val prefix = new Array[Byte](prefixLength)
+      assert(handle.read(prefix, 0, prefixLength) == prefixLength)
+      handle.close()
+      assert(handle.isPhysicallyClosed)
+      assert(!tempFile.exists())
+      assertClosedReads(handle, prefixLength, prefixLength, data.length)
+    } finally {
+      handle.close()
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    }
+  }
+
+  test("closed read guard: spilled handle read and readAt throw closed exception") {
+    val tempFile = File.createTempFile("test-closed-spilled-", ".tmp")
+    val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 1024,
+      maxBufferSize = testMaxBufferSize,
+      memoryThreshold = 0.5,
+      spillFile = tempFile)
+    val data = "spilled handle closed mid-read".getBytes("UTF-8")
+    try {
+      handle.write(data, 0, data.length)
+      handle.finishWrite()
+      assert(handle.spill() == data.length)
+      assert(handle.isSpilled)
+      val prefixLength = 6
+      val prefix = new Array[Byte](prefixLength)
+      assert(handle.read(prefix, 0, prefixLength) == prefixLength)
+      handle.close()
+      assert(handle.isPhysicallyClosed)
+      assert(!tempFile.exists())
+      assertClosedReads(handle, prefixLength, prefixLength, data.length)
+    } finally {
+      handle.close()
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    }
+  }
+
+  test("closed read precedence: zero-length and out-of-range reads return -1 before closed guard") {
+    val data = "closed precedence".getBytes("UTF-8")
+    withFinishedFileOnlyHandle(data) { (handle, _) =>
+      handle.close()
+      assert(handle.isPhysicallyClosed)
+      val buf = new Array[Byte](data.length)
+      assert(handle.read(buf, 0, 0) == -1)
+      assert(handle.readAt(0, buf, 0, 0) == -1)
+      assert(handle.readAt(1, buf, 0, 0) == -1)
+      assert(handle.readAt(-1, buf, 0, 1) == -1)
+      assert(handle.readAt(data.length, buf, 0, 1) == -1)
+      assert(handle.readAt(data.length + 5L, buf, 0, 1) == -1)
+    }
+  }
+
+  test("closed read precedence: EOF and empty finished handles return -1 after close") {
+    val data = "eof before closed".getBytes("UTF-8")
+    withFinishedFileOnlyHandle(data) { (handle, _) =>
+      val buf = new Array[Byte](data.length)
+      assert(handle.read(buf, 0, data.length) == data.length)
+      handle.close()
+      assert(handle.read(buf, 0, 1) == -1)
+      assert(handle.readAt(data.length.toLong, buf, 0, 1) == -1)
+    }
+
+    val emptyFile = File.createTempFile("test-closed-empty-", ".tmp")
+    val emptyHandle = SpillablePartialFileHandle.createFileOnly(emptyFile)
+    try {
+      emptyHandle.finishWrite()
+      emptyHandle.close()
+      assert(emptyHandle.isPhysicallyClosed)
+      val buf = new Array[Byte](1)
+      assert(emptyHandle.read(buf, 0, 1) == -1)
+      assert(emptyHandle.readAt(0, buf, 0, 1) == -1)
+    } finally {
+      emptyHandle.close()
+      if (emptyFile.exists()) {
+        emptyFile.delete()
+      }
+    }
+  }
+
+  test("closed read precedence: read before writeFinished throws IllegalStateException") {
+    val tempFile = File.createTempFile("test-closed-unfinished-", ".tmp")
+    val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 1024,
+      maxBufferSize = testMaxBufferSize,
+      memoryThreshold = 0.5,
+      spillFile = tempFile)
+    val buf = new Array[Byte](4)
+    try {
+      handle.write(buf, 0, buf.length)
+      handle.close()
+      assert(handle.isPhysicallyClosed)
+      val readFailure = intercept[IllegalStateException] {
+        handle.read(buf, 0, buf.length)
+      }
+      assert(!readFailure.isInstanceOf[ClosedPartialFileHandleException])
+      assertResult("Cannot read before write is finished")(readFailure.getMessage)
+      val readAtFailure = intercept[IllegalStateException] {
+        handle.readAt(0, buf, 0, buf.length)
+      }
+      assert(!readAtFailure.isInstanceOf[ClosedPartialFileHandleException])
+      assertResult("Cannot read before write is finished")(readAtFailure.getMessage)
+    } finally {
+      handle.close()
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    }
+  }
+
+  test("acquireReadLeases deduplicates repeated handles") {
+    withFinishedFileOnlyHandle() { (handle, tempFile) =>
+      val lease = SpillablePartialFileHandle.acquireReadLeases(Seq(handle, handle))
+      try {
+        handle.close()
+        assert(!handle.isPhysicallyClosed, "close must defer while the deduped lease is held")
+        assert(tempFile.exists())
+      } finally {
+        lease.close()
+      }
+      assert(handle.isPhysicallyClosed, "release must close after the single deduped lease")
+      assert(!tempFile.exists())
+    }
+  }
+
+  test("acquireReadLeases close is idempotent and releases in reverse acquisition order") {
+    val first = mock[SpillablePartialFileHandle]
+    val second = mock[SpillablePartialFileHandle]
+    val third = mock[SpillablePartialFileHandle]
+    val lease = SpillablePartialFileHandle.acquireReadLeases(Seq(first, second, third))
+    lease.close()
+    lease.close()
+
+    verify(first, times(1)).acquireRead()
+    verify(second, times(1)).acquireRead()
+    verify(third, times(1)).acquireRead()
+    val order = inOrder(third, second, first)
+    order.verify(third).releaseRead()
+    order.verify(second).releaseRead()
+    order.verify(first).releaseRead()
+  }
+
+  test("acquireReadLeases rolls back in reverse order and stops at the failed acquire") {
+    val first = mock[SpillablePartialFileHandle]
+    val second = mock[SpillablePartialFileHandle]
+    val third = mock[SpillablePartialFileHandle]
+    val fourth = mock[SpillablePartialFileHandle]
+    val failure = new IllegalStateException("third acquire failed")
+    doThrow(failure).when(third).acquireRead()
+
+    val error = intercept[IllegalStateException] {
+      SpillablePartialFileHandle.acquireReadLeases(Seq(first, second, third, fourth))
+    }
+    assert(error eq failure)
+    val order = inOrder(first, second, third, fourth)
+    order.verify(first).acquireRead()
+    order.verify(second).acquireRead()
+    order.verify(third).acquireRead()
+    order.verify(second).releaseRead()
+    order.verify(first).releaseRead()
+    verify(third, never()).releaseRead()
+    verify(fourth, never()).acquireRead()
+    verify(fourth, never()).releaseRead()
+  }
+
+  test("lease release attempts every handle and suppresses later failures") {
+    val first = mock[SpillablePartialFileHandle]
+    val second = mock[SpillablePartialFileHandle]
+    val third = mock[SpillablePartialFileHandle]
+    val thirdFailure = new IllegalStateException("third release failed")
+    val secondFailure = new IllegalStateException("second release failed")
+    doThrow(thirdFailure).when(third).releaseRead()
+    doThrow(secondFailure).when(second).releaseRead()
+
+    val lease = SpillablePartialFileHandle.acquireReadLeases(Seq(first, second, third))
+    val error = intercept[IllegalStateException](lease.close())
+    assert(error eq thirdFailure)
+    assertResult(List(secondFailure))(error.getSuppressed.toList)
+    val order = inOrder(third, second, first)
+    order.verify(third).releaseRead()
+    order.verify(second).releaseRead()
+    order.verify(first).releaseRead()
+
+    lease.close()
+    verify(first, times(1)).releaseRead()
+    verify(second, times(1)).releaseRead()
+    verify(third, times(1)).releaseRead()
+  }
+
+  test("withReadLeases preserves a primary failure when lease release fails") {
+    val handle = mock[SpillablePartialFileHandle]
+    val primary = new IllegalStateException("primary failure")
+    val releaseFailure = new IllegalStateException("release failure")
+    doThrow(releaseFailure).when(handle).releaseRead()
+
+    val error = intercept[IllegalStateException] {
+      SpillablePartialFileHandle.withReadLeases(Seq(handle)) {
+        throw primary
+      }
+    }
+    assert(error eq primary)
+    assertResult(List(releaseFailure))(error.getSuppressed.toList)
+  }
+
+  test("withReadLeases propagates a release failure when the body succeeds") {
+    val handle = mock[SpillablePartialFileHandle]
+    val releaseFailure = new IllegalStateException("release failure")
+    doThrow(releaseFailure).when(handle).releaseRead()
+
+    val error = intercept[IllegalStateException] {
+      SpillablePartialFileHandle.withReadLeases(Seq(handle)) { () }
+    }
+    assert(error eq releaseFailure)
+  }
+
+  test("read lease: acquireRead accepts a close request that is deferred by an active lease") {
+    withFinishedFileOnlyHandle() { (handle, tempFile) =>
+      handle.acquireRead()
+      try {
+        handle.close()
+        assert(!handle.isPhysicallyClosed)
+        handle.acquireRead()
+        handle.releaseRead()
+        assert(!handle.isPhysicallyClosed, "second lease must stay valid until released")
+      } finally {
+        handle.releaseRead()
+      }
+      assert(handle.isPhysicallyClosed)
+      assert(!tempFile.exists())
+    }
+  }
+
+  test("spill while leased: remainder reads from disk and close defers until lease release") {
+    val tempFile = File.createTempFile("test-spill-while-leased-", ".tmp")
+    val payload = new Array[Byte](4096)
+    (0 until payload.length).foreach(i => payload(i) = (i * 31 + 7).toByte)
+    val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = payload.length,
+      maxBufferSize = testMaxBufferSize,
+      memoryThreshold = 0.5,
+      spillFile = tempFile)
+    val prefixLength = 1000
+    val prefixRead = new CountDownLatch(1)
+    val spillFinished = new CountDownLatch(1)
+    val spillError = new AtomicReference[Throwable](null)
+    val spiller = new Thread(() => {
+      try {
+        if (!prefixRead.await(5, TimeUnit.SECONDS)) {
+          throw new IllegalStateException("prefix read did not complete")
+        }
+        handle.spill()
+      } catch {
+        case t: Throwable => spillError.set(t)
+      } finally {
+        spillFinished.countDown()
+      }
+    }, "partial-file-spill-while-leased")
+    spiller.setDaemon(true)
+    var lease: AutoCloseable = null
+    try {
+      handle.write(payload, 0, payload.length)
+      handle.finishWrite()
+      assert(!handle.isSpilled)
+      lease = SpillablePartialFileHandle.acquireReadLeases(Seq(handle))
+
+      spiller.start()
+      val first = new Array[Byte](prefixLength)
+      assert(handle.read(first, 0, prefixLength) == prefixLength)
+      assert(Arrays.equals(first, payload.slice(0, prefixLength)))
+      prefixRead.countDown()
+      assert(spillFinished.await(5, TimeUnit.SECONDS), "spill did not finish")
+      assert(spillError.get() == null, s"spill failed: ${spillError.get()}")
+      assert(handle.isSpilled, "spill must be allowed while a read lease is held")
+
+      handle.close()
+      assert(!handle.isPhysicallyClosed, "lease must defer physical close")
+      assert(tempFile.exists(), "spilled file must remain while leased")
+
+      val rest = new Array[Byte](payload.length - prefixLength)
+      var offset = 0
+      while (offset < rest.length) {
+        val bytesRead = handle.read(rest, offset, rest.length - offset)
+        assert(bytesRead > 0, "unexpected EOF reading spilled remainder")
+        offset += bytesRead
+      }
+      assert(Arrays.equals(rest, payload.slice(prefixLength, payload.length)))
+      val positional = new Array[Byte](payload.length)
+      assert(handle.readAt(0, positional, 0, positional.length) == positional.length)
+      assert(Arrays.equals(positional, payload))
+
+      lease.close()
+      lease = null
+      assert(handle.isPhysicallyClosed)
+      assert(!tempFile.exists())
+    } finally {
+      prefixRead.countDown()
+      if (lease != null) {
+        try {
+          lease.close()
+        } catch {
+          case _: Exception =>
+        }
+      }
+      spiller.join(5000)
+      handle.close()
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    }
+  }
+
+  private def setHandleField(
+      handle: SpillablePartialFileHandle,
+      name: String,
+      value: AnyRef): Unit = {
+    val field = classOf[SpillablePartialFileHandle].getDeclaredField(name)
+    field.setAccessible(true)
+    field.set(handle, value)
+  }
+
+  /** Replaces the handle's buffered input stream with one whose read blocks until released. */
+  private def injectBlockingInputStream(
+      handle: SpillablePartialFileHandle,
+      tempFile: File,
+      payload: Array[Byte],
+      enteredRead: CountDownLatch,
+      releaseRead: CountDownLatch): Unit = {
+    val blockingInput = new InputStream {
+      override def read(): Int =
+        throw new UnsupportedOperationException("single-byte read is not used")
+
+      override def read(bytes: Array[Byte], offset: Int, length: Int): Int = {
+        enteredRead.countDown()
+        if (!releaseRead.await(5, TimeUnit.SECONDS)) {
+          throw new IllegalStateException("blocked read was not released")
+        }
+        val count = math.min(length, payload.length)
+        System.arraycopy(payload, 0, bytes, offset, count)
+        count
+      }
+    }
+    setHandleField(handle, "fileInputStream", Some(new FileInputStream(tempFile)))
+    setHandleField(handle, "bufferedInputStream",
+      Some(new BufferedInputStream(blockingInput, 64 * 1024)))
+  }
+
+  /** Replaces the handle's file channel with a mock whose positional read blocks until released. */
+  private def injectBlockingFileChannel(
+      handle: SpillablePartialFileHandle,
+      tempFile: File,
+      payload: Array[Byte],
+      enteredRead: CountDownLatch,
+      releaseRead: CountDownLatch): Unit = {
+    assert(tempFile.isFile, "handle backing file must exist before the disk read")
+    val channel = mock[FileChannel]
+    doAnswer(new Answer[java.lang.Integer] {
+      override def answer(invocation: InvocationOnMock): java.lang.Integer = {
+        val buffer = invocation.getArgument[ByteBuffer](0)
+        enteredRead.countDown()
+        if (!releaseRead.await(5, TimeUnit.SECONDS)) {
+          throw new IllegalStateException("blocked read was not released")
+        }
+        val count = math.min(buffer.remaining(), payload.length)
+        buffer.put(payload, 0, count)
+        java.lang.Integer.valueOf(count)
+      }
+    }).when(channel).read(any[ByteBuffer](), anyLong())
+    setHandleField(handle, "fileChannel", Some(channel))
+  }
+
+  /**
+   * Injects a blocking disk read on a leased handle after a late spill, then asserts that
+   * close() returns without waiting for the blocked read while the lease defers physical close,
+   * that the read completes with the payload, and that releasing the lease deletes the file.
+   */
+  private def verifyBlockedDiskReadDoesNotHoldHandleMonitor(
+      injectBlockingReader: (SpillablePartialFileHandle, File, Array[Byte],
+        CountDownLatch, CountDownLatch) => Unit)(
+      readOperation: (SpillablePartialFileHandle, Array[Byte]) => Int): Unit = {
+    val tempFile = File.createTempFile("test-blocked-disk-read-", ".tmp")
+    val payload = "blocked disk read payload".getBytes("UTF-8")
+    val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 1024,
+      maxBufferSize = testMaxBufferSize,
+      memoryThreshold = 0.5,
+      spillFile = tempFile)
+    val enteredRead = new CountDownLatch(1)
+    val releaseRead = new CountDownLatch(1)
+    val target = new Array[Byte](payload.length)
+    val readResult = new AtomicInteger(-1)
+    val readError = new AtomicReference[Throwable](null)
+    val closeReturned = new CountDownLatch(1)
+    val closeError = new AtomicReference[Throwable](null)
+    var readerThread: Thread = null
+    var closeThread: Thread = null
+    var lease: AutoCloseable = null
+    try {
+      handle.write(payload, 0, payload.length)
+      handle.finishWrite()
+      assert(!handle.isSpilled)
+      lease = SpillablePartialFileHandle.acquireReadLeases(Seq(handle))
+      injectBlockingReader(handle, tempFile, payload, enteredRead, releaseRead)
+
+      readerThread = new Thread(() => {
+        try {
+          readResult.set(readOperation(handle, target))
+        } catch {
+          case t: Throwable => readError.set(t)
+        }
+      }, "partial-file-blocked-disk-reader")
+      readerThread.setDaemon(true)
+
+      // Hold the monitor so the reader's fast spill check sees a resident handle and blocks on
+      // the monitor. Spill while still holding it so the recheck must drop the monitor before
+      // doing disk I/O.
+      handle.synchronized {
+        readerThread.start()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (readerThread.getState != Thread.State.BLOCKED &&
+            System.nanoTime() < deadline) {
+          Thread.`yield`()
+        }
+        assert(readerThread.getState == Thread.State.BLOCKED,
+          s"reader did not block on the handle monitor, state=${readerThread.getState}")
+        assert(handle.spill() == payload.length)
+      }
+      assert(enteredRead.await(5, TimeUnit.SECONDS), "disk read did not start")
+
+      closeThread = new Thread(() => {
+        try {
+          handle.close()
+        } catch {
+          case t: Throwable => closeError.set(t)
+        } finally {
+          closeReturned.countDown()
+        }
+      }, "partial-file-blocked-disk-closer")
+      closeThread.setDaemon(true)
+      closeThread.start()
+      assert(closeReturned.await(5, TimeUnit.SECONDS),
+        "close() blocked behind an in-progress disk read")
+      assert(closeError.get() == null, s"close failed: ${closeError.get()}")
+      assert(!handle.isPhysicallyClosed, "lease must defer physical close")
+      assert(tempFile.exists(), "spill file must stay alive while the lease is held")
+
+      releaseRead.countDown()
+      readerThread.join(5000)
+      assert(!readerThread.isAlive, "reader did not finish")
+      assert(readError.get() == null, s"read failed: ${readError.get()}")
+      assert(readResult.get() == payload.length)
+      assert(Arrays.equals(target, payload))
+
+      lease.close()
+      lease = null
+      assert(handle.isPhysicallyClosed, "physical close must run after the lease releases")
+      assert(!tempFile.exists(), "deferred close must delete the spill file")
+      closeThread.join(5000)
+      assert(!closeThread.isAlive, "closer did not finish")
+    } finally {
+      releaseRead.countDown()
+      if (lease != null) {
+        try {
+          lease.close()
+        } catch {
+          case _: Exception =>
+        }
+      }
+      if (readerThread != null) {
+        readerThread.join(5000)
+      }
+      if (closeThread != null) {
+        closeThread.join(5000)
+      }
+      handle.close()
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    }
+  }
+
+  test("blocked disk read() on late spill does not block close() while lease is held") {
+    verifyBlockedDiskReadDoesNotHoldHandleMonitor(
+      (h, f, p, e, r) => injectBlockingInputStream(h, f, p, e, r)) { (handle, out) =>
+      handle.read(out, 0, out.length)
+    }
+  }
+
+  test("blocked disk readAt() on late spill does not block close() while lease is held") {
+    verifyBlockedDiskReadDoesNotHoldHandleMonitor(
+      (h, f, p, e, r) => injectBlockingFileChannel(h, f, p, e, r)) { (handle, out) =>
+      handle.readAt(0, out, 0, out.length)
     }
   }
 }

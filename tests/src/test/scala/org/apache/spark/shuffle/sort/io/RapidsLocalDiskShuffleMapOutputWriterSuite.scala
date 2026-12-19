@@ -24,6 +24,7 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import com.nvidia.spark.rapids.ShimLoader
+import com.nvidia.spark.rapids.spill.{ClosedPartialFileHandleException, SpillablePartialFileHandle}
 import org.mockito.ArgumentMatchers.{any, anyInt, anyLong, eq => meq}
 import org.mockito.Mockito.{doAnswer, never, verify, when}
 import org.mockito.invocation.InvocationOnMock
@@ -147,6 +148,61 @@ class RapidsLocalDiskShuffleMapOutputWriterSuite extends AnyFunSuite with Mockit
         anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]())
     } finally {
       writer.abort(null)
+      directory.delete()
+    }
+  }
+
+  test("abort() does not unlink a leased temp file before lazy open") {
+    val directory = Files.createTempDirectory("shuffle-aborted-leased-").toFile
+    val blockResolver = mock[IndexShuffleBlockResolver]
+    when(blockResolver.getDataFile(1, 7L)).thenReturn(new File(directory, "shuffle.data"))
+    val writer = new RapidsLocalDiskShuffleMapOutputWriter(
+      1, 7L, 2, blockResolver, new SparkConf(false))
+    writer.setForceFileOnlyMode()
+    val payload = Array[Byte](9, 8, 7, 6, 5)
+    var handle: SpillablePartialFileHandle = null
+    var lease: AutoCloseable = null
+
+    try {
+      val partWriter = writer.getPartitionWriter(0)
+      val stream = partWriter.openStream()
+      stream.write(payload, 0, payload.length)
+      stream.close()
+      writer.finishWritePhase()
+      handle = writer.getPartialFileHandle.get
+      val tempFiles = Option(directory.listFiles()).getOrElse(Array.empty)
+      assert(tempFiles.length == 1,
+        s"expected one temporary shuffle file, found ${tempFiles.mkString(", ")}")
+      val tempFile = tempFiles.head
+      assert(tempFile.length() == payload.length.toLong)
+
+      // The handle has not opened its read stream or channel yet. Hold a lease like an
+      // in-progress shuffle merge would, so abort() must defer deletion and physical close.
+      lease = SpillablePartialFileHandle.acquireReadLeases(Seq(handle))
+      writer.abort(null)
+
+      assert(tempFile.exists(), "abort() deleted a temp file still leased for reading")
+      val readBack = new Array[Byte](payload.length)
+      assert(handle.readAt(0, readBack, 0, readBack.length) == payload.length)
+      assert(Arrays.equals(readBack, payload),
+        "leased disk input became unreadable after abort()")
+
+      lease.close()
+      lease = null
+      assert(!tempFile.exists(), "releasing the last lease must let doClose() delete the file")
+      assertThrows[ClosedPartialFileHandleException] {
+        handle.readAt(0, readBack, 0, readBack.length)
+      }
+    } finally {
+      if (lease != null) {
+        try {
+          lease.close()
+        } catch {
+          case _: Exception =>
+        }
+      }
+      writer.abort(null)
+      Option(directory.listFiles()).foreach(_.foreach(_.delete()))
       directory.delete()
     }
   }
