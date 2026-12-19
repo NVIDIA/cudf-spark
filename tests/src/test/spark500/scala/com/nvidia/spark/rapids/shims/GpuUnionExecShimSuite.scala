@@ -31,7 +31,7 @@ import org.apache.spark.sql.types.{IntegerType, LongType}
 
 class GpuUnionExecShimSuite extends AnyFunSuite {
 
-  private def newConf(enabled: Boolean = true): SQLConf = {
+  private def newConf(enabled: Boolean): SQLConf = {
     val conf = new SQLConf()
     conf.setConf(SQLConf.UNION_OUTPUT_PARTITIONING, enabled)
     conf
