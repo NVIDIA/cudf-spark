@@ -28,9 +28,11 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object GpuShuffleRegistry {
   @volatile private var shuffleIds: JSet[Int] = _
+  @volatile private var pipelinedIds: JSet[Int] = _
 
   /** Installs an empty registry, when the driver plugin admits the reclaim. */
   def init(): Unit = {
+    pipelinedIds = ConcurrentHashMap.newKeySet[Int]()
     shuffleIds = ConcurrentHashMap.newKeySet[Int]()
   }
 
@@ -40,7 +42,12 @@ object GpuShuffleRegistry {
   /** Removes the registry, when the driver plugin shuts down. */
   def shutdown(): Unit = {
     shuffleIds = null
+    pipelinedIds = null
   }
+
+  def registerPipelinedShuffle(id: Int): Boolean = Option(pipelinedIds).exists(_.add(id))
+  def unregisterPipelinedShuffle(id: Int): Boolean = Option(pipelinedIds).exists(_.remove(id))
+  def isPipelinedShuffle(id: Int): Boolean = Option(pipelinedIds).exists(_.contains(id))
 
   /** Makes a shuffle a candidate, if a registry exists. */
   def add(shuffleId: Int): Unit = {

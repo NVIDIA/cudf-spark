@@ -42,14 +42,14 @@ import org.apache.spark.storage.ShuffleBlockId
 class ShuffleCatalogReclaimIsolationSuite
     extends AnyFunSuite with MockitoSugar with BeforeAndAfterEach {
   override def afterEach(): Unit = {
-    UcxShuffleReclaim.clearPipelinedShuffles()
     GpuShuffleRegistry.shutdown()
     super.afterEach()
   }
-  private def trackMock(catalog: ShuffleBufferCatalog, blockId: ShuffleBlockId) = {
+  private def trackMock(catalog: ShuffleBufferCatalog, blockId: ShuffleBlockId,
+      onClose: () => Unit = () => ()) = {
     val (closes, handle) = (new AtomicInteger(0), mock[SpillableDeviceBufferHandle])
     when(handle.sizeInBytes).thenReturn(1024L)
-    doAnswer(_ => { closes.incrementAndGet(); null }).when(handle).close()
+    doAnswer(_ => { closes.incrementAndGet(); onClose(); null }).when(handle).close()
     (catalog.registerCachedHandle(blockId)(_ => (handle, mock[TableMeta])), handle, closes)
   }
 
@@ -95,6 +95,39 @@ class ShuffleCatalogReclaimIsolationSuite
     assertResult((0, 0, 0))(catalog.bookkeepingSizes)
   }
 
+  test("map cleanup never detaches a replacement registered during the first close") {
+    Seq(ShuffleStageMode.Materialized, ShuffleStageMode.Pipelined).foreach { mode =>
+      val catalog = new ShuffleBufferCatalog(mapIdsCanRepeat = true)
+      catalog.registerPipelinedShuffle(1, 1L)
+      val blocks = Seq(0, 1).map(ShuffleBlockId(1, 1L, _))
+      var replaced = false
+      val kept = new ArrayBuffer[(ShuffleBufferId, SpillableDeviceBufferHandle, AtomicInteger)]()
+      val old = blocks.map(b => trackMock(catalog, b, () => if (!replaced) {
+        replaced = true
+        assert(catalog.unregisterShuffle(1, ShuffleStageMode.Pipelined))
+        catalog.registerShuffle(1, 2L, mode)
+        blocks.foreach(id => kept += trackMock(catalog, id))
+      }))
+      assertResult(2)(catalog.removeMapBlocks(1, 1L))
+      assert(old.forall(_._3.get == 1) && kept.size == 2)
+      kept.foreach { case (id, handle, closes) =>
+        assert(closes.get == 0 && (catalog.getShuffleBufferHandle(id.tableId).spillable eq handle))
+      }
+      assert(catalog.unregisterShuffle(1, mode) && kept.forall(_._3.get == 1))
+      assertResult((0, 0, 0))(catalog.bookkeepingSizes)
+    }
+  }
+
+  test("map cleanup attempts every close even when both throw") {
+    val catalog = new ShuffleBufferCatalog()
+    catalog.registerPipelinedShuffle(1)
+    val old = Seq(0, 1).map(r => trackMock(catalog, ShuffleBlockId(1, 1L, r),
+      () => throw new IllegalStateException(s"close $r")))
+    val failure = intercept[IllegalStateException](catalog.removeMapBlocks(1, 1L))
+    assert(failure.getSuppressed.length == 1 && old.forall(_._3.get == 1))
+    assertResult((0, 0, 0))(catalog.bookkeepingSizes)
+  }
+
   test("concurrent reclaim, chunk eviction and map retry isolate sibling maps and stages") {
     val catalog = new ShuffleBufferCatalog()
     catalog.registerPipelinedShuffle(10, 1L)
@@ -125,7 +158,12 @@ class ShuffleCatalogReclaimIsolationSuite
     assertResult((1, 1, 0, 0))(
       (failed0Closes.get, failed1Closes.get, retryCloses.get, reusedCloses.get))
     assert(catalog.getShuffleBufferHandle(retryId.tableId).spillable eq retry)
-    assert(catalog.unregisterShuffle(10, ShuffleStageMode.Pipelined))
+    val reader = catalog.getColumnarBatchIterator(retryId.blockId, Array.empty)
+    doAnswer(_ => {
+      assert(catalog.unregisterShuffle(10, ShuffleStageMode.Pipelined))
+      throw new IllegalStateException("cancelled during materialization")
+    }).when(retry).materialize()
+    assertThrows[ShuffleOutputGoneException](withResource(reader.next())(_ => ()))
     assertThrows[ShuffleOutputGoneException](catalog.getShuffleBufferHandle(retryId.tableId))
     assertResult((1, 0))((retryCloses.get, reusedCloses.get))
     assert(catalog.getShuffleBufferHandle(reusedId.tableId).spillable eq reused)
@@ -137,7 +175,8 @@ class ShuffleCatalogReclaimIsolationSuite
     import UcxReclaimEventBuilder._
     GpuShuffleRegistry.init()
     Seq(40, 41, 42).foreach(GpuShuffleRegistry.add)
-    assert(UcxShuffleReclaim.registerPipelinedShuffle(41))
+    assert(GpuShuffleRegistry.registerPipelinedShuffle(41))
+    assert(!UcxShuffleReclaim.isReclaimCandidate(41))
     val handed = new ArrayBuffer[(Long, Seq[Int], Long)]()
     val listener = new UcxSqlEndListener(UcxShuffleReclaim.isReclaimCandidate, (eid, sids, w) => {
       val kept = UcxShuffleReclaim.filterReclaimable(sids)
@@ -148,14 +187,21 @@ class ShuffleCatalogReclaimIsolationSuite
       listener.onStageSubmitted(stageSubmitted(mapStage(st, sid), 9L))
     }
     listener.onTaskStart(taskStart(stageId = 1, taskId = 50L))
-    UcxShuffleReclaim.registerPipelinedShuffle(42)
+    GpuShuffleRegistry.registerPipelinedShuffle(42)
     listener.onExecutionEnd(9L)
     assertResult(Seq((9L, Seq(40), 50L)))(handed)
-    assert(UcxShuffleReclaim.unregisterPipelinedShuffle(41))
-    assert(!UcxShuffleReclaim.isPipelinedShuffle(41) && UcxShuffleReclaim.isReclaimCandidate(41))
+    assert(GpuShuffleRegistry.unregisterPipelinedShuffle(41))
+    assert(UcxShuffleReclaim.isReclaimCandidate(41))
+    GpuShuffleRegistry.remove(42)
+    assert(GpuShuffleRegistry.isPipelinedShuffle(42))
+    GpuShuffleRegistry.shutdown()
+    assert(!GpuShuffleRegistry.isPipelinedShuffle(42))
+    GpuShuffleRegistry.init()
+    GpuShuffleRegistry.add(42)
+    assert(UcxShuffleReclaim.isReclaimCandidate(42))
   }
 
-  test("BufferReceiveState balances task associations across partial cancellation and OOM") {
+  test("BufferReceiveState balances partial cancellation, finish failures and OOM") {
     def req(size: Long, taskId: Long): PendingTransferRequest = {
       val (m, bm, h) = (mock[TableMeta], mock[BufferMeta], mock[RapidsShuffleFetchHandler])
       when(bm.size()).thenReturn(size)
@@ -178,7 +224,10 @@ class ShuffleCatalogReclaimIsolationSuite
           buf
         }
         override protected def onShuffleTasksWorking(ids: Array[Long]): Unit = working ++= ids
-        override protected def onShuffleTasksFinished(ids: Array[Long]): Unit = finished ++= ids
+        override protected def onShuffleTasksFinished(ids: Array[Long]): Unit = {
+          finished ++= ids
+          if (ids.head == 88L) throw new IllegalStateException("finish")
+        }
       }
       (state, working, finished, closes)
     }
@@ -188,11 +237,21 @@ class ShuffleCatalogReclaimIsolationSuite
       assert(brs.consumeWindow().isEmpty && (w1.toSeq, f1.toSeq) == ((Seq(77L), Seq(77L))))
     }
     assertResult(Seq(1))(c1.map(_.get).toSeq)
-    val (oomState, w2, f2, c2) = makeState(1024L, Seq(req(256L, 88L), req(256L, 89L)), true)
-    withResource(oomState) { brs =>
-      brs.getBufferWhenReady(_ => (), 512L)
-      assertThrows[GpuSplitAndRetryOOM](brs.consumeWindow().map(_.contigBuffer).safeClose())
+    Seq(false, true).foreach { oom =>
+      val ids = Seq(88L, 89L)
+      val (state, started, finished, closes) = makeState(1024L, ids.map(req(256L, _)), oom)
+      withResource(state) { brs =>
+        brs.getBufferWhenReady(_ => (), 512L)
+        def consume(): Unit = brs.consumeWindow().map(_.contigBuffer).safeClose()
+        if (oom) {
+          val error = intercept[GpuSplitAndRetryOOM](consume())
+          assertResult(Seq("finish"))(error.getSuppressed.map(_.getMessage).toSeq)
+        } else {
+          assertResult("finish")(intercept[IllegalStateException](consume()).getMessage)
+        }
+      }
+      assert(started.toSeq == ids && finished.toSeq == ids)
+      assertResult(if (oom) Seq(1) else Seq(1, 1))(closes.map(_.get).toSeq)
     }
-    assertResult((Seq(88L, 89L), Seq(88L, 89L), Seq(1)))((w2.toSeq, f2.toSeq, c2.map(_.get).toSeq))
   }
 }

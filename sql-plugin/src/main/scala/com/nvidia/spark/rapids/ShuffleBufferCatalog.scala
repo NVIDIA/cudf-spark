@@ -118,12 +118,24 @@ class ShuffleBufferCatalog(val mapIdsCanRepeat: Boolean = false) extends Logging
     if (detached == null) 0 else removeAndCloseBuffers(detached)._1
   }
 
-  def removeMapBlocks(shuffleId: Int, mapId: Long): Int =
-    Option(activeShuffles.get(shuffleId)).fold(0) { info =>
-      val matchingBlocks = new ArrayBuffer[ShuffleBlockId]()
-      info.blocks.forEachKey(Long.MaxValue, id => if (id.mapId == mapId) matchingBlocks += id)
-      matchingBlocks.map(removeBlock).sum
-    }
+  def removeMapBlocks(shuffleId: Int, mapId: Long): Int = {
+    GpuDeviceManager.getDeviceId().foreach(Cuda.setDevice)
+    val detached = new ArrayBuffer[ShuffleBufferId]()
+    // Pin the registration until all detaches finish. A block can still be replaced
+    // independently, so take only the very list seen by the traversal.
+    activeShuffles.computeIfPresent(shuffleId, (_, info) => {
+      info.blocks.forEach((id, listed) => if (id.mapId == mapId) {
+        info.blocks.computeIfPresent(id, (_, current) => {
+          if (current eq listed) {
+            detached ++= current
+            null
+          } else current
+        })
+      })
+      info
+    })
+    removeAndCloseBuffers(detached)._1
+  }
 
   /**
    * Removes the lookup entries of buffers already detached from their blocks, then closes

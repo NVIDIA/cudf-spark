@@ -19,12 +19,13 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids
 
+import com.nvidia.spark.rapids.RapidsConf
 import org.mockito.ArgumentMatchers.{anyInt, anyLong}
 import org.mockito.Mockito.{never, verify, when}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar
 
-import org.apache.spark.{HashPartitioner, SparkConf, TaskContext}
+import org.apache.spark.{HashPartitioner, SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.shuffle.{BaseShuffleHandle, IndexShuffleBlockResolver,
   ShuffleBlockResolver, ShuffleWriteMetricsReporter}
 import org.apache.spark.shuffle.api.ShuffleExecutorComponents
@@ -69,6 +70,27 @@ class RapidsShuffleManagerUnregisterSuite extends AnyFunSuite with MockitoSugar 
     .set("spark.rapids.shuffle.mode", "MULTITHREADED")
     .set("spark.rapids.shuffle.multiThreaded.writer.threads", "0")
     .set("spark.rapids.shuffle.multiThreaded.reader.threads", "0")
+
+  test("materialized unregister leaves the pipelined owner's catalog entry intact") {
+    val conf = newConf().set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
+    val manager = new TestableRapidsShuffleManager(conf, mock[IndexShuffleBlockResolver])
+    val previous = SparkEnv.get
+    val env = mock[SparkEnv]
+    when(env.conf).thenReturn(conf)
+    SparkEnv.set(env)
+    try {
+      GpuShuffleEnv.init(new RapidsConf(conf))
+      val catalog = GpuShuffleEnv.getCatalog
+      catalog.registerPipelinedShuffle(1)
+      catalog.registerShuffle(2)
+      manager.unregisterGpuShuffle(1)
+      manager.unregisterGpuShuffle(2)
+      assert(catalog.hasActiveShuffle(1) && !catalog.hasActiveShuffle(2))
+    } finally {
+      GpuShuffleEnv.shutdown()
+      SparkEnv.set(previous)
+    }
+  }
 
   test("unregisterShuffle removes data via wrapped IndexShuffleBlockResolver " +
        "when using GpuShuffleBlockResolver (issue #14695)") {

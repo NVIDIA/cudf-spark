@@ -263,13 +263,14 @@ class BufferReceiveState(
     toConsume -= 1
     NvtxRegistry.CONSUME_WINDOW {
       advance()
-      val workingTaskBatches = new ArrayBuffer[Array[Long]](currentBlocks.size)
-      try closeOnExcept(new ArrayBuffer[DeviceMemoryBuffer]()) { toClose =>
+      val finishes = new ArrayBuffer[AutoCloseable](currentBlocks.size)
+      val toClose = new ArrayBuffer[DeviceMemoryBuffer]()
+      def copyWindow(): Seq[ConsumedBatchFromBounceBuffer] = {
         val results = currentBlocks.flatMap { b =>
           val pendingTransferRequest = b.block.request
           val taskIds = pendingTransferRequest.handler.getTaskIds
           onShuffleTasksWorking(taskIds)
-          workingTaskBatches.append(taskIds)
+          finishes += (() => onShuffleTasksFinished(taskIds))
           val fullSize = pendingTransferRequest.tableMeta.bufferMeta().size()
 
           var contigBuffer: DeviceMemoryBuffer = null
@@ -326,7 +327,12 @@ class BufferReceiveState(
         // We need to synchronize, because we can't ask ucx to overwrite our bounce buffer
         // unless all that data has truly moved to our final buffer in our stream
         if (stream != null) stream.sync()
+        results
+      }
 
+      closeOnExcept(toClose) { _ =>
+        val results = closeOnExcept(finishes)(_ => copyWindow())
+        finishes.safeClose()
         received += results.size
 
         // cpu is in sync, we can recycle the bounce buffer
@@ -336,8 +342,6 @@ class BufferReceiveState(
         }
 
         results
-      } finally {
-        workingTaskBatches.foreach(onShuffleTasksFinished)
       }
     }
   }

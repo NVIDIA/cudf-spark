@@ -2318,7 +2318,7 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
       val catalog = GpuShuffleEnv.getCatalog
       if (catalog != null) {
         logInfo(s"Unregistering shuffle $shuffleId from shuffle buffer catalog")
-        catalog.unregisterShuffle(shuffleId)
+        catalog.unregisterShuffle(shuffleId, ShuffleStageMode.Materialized)
       }
     }
     // For MultithreadedShuffleBufferCatalog:

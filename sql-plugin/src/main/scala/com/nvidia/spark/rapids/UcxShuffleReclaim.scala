@@ -16,8 +16,6 @@
 
 package com.nvidia.spark.rapids
 
-import java.util.concurrent.ConcurrentHashMap
-
 import org.apache.spark.{SparkConf, SparkContext}
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.internal.Logging
@@ -25,17 +23,12 @@ import org.apache.spark.sql.rapids.{GpuShuffleEnv, GpuShuffleRegistry, UcxSqlEnd
 
 /** The check that decides whether the UCX shuffle reclaim runs. */
 private[rapids] object UcxShuffleReclaim {
-  private val pipelinedShuffleIds = ConcurrentHashMap.newKeySet[Int]()
-  def registerPipelinedShuffle(shuffleId: Int): Boolean = pipelinedShuffleIds.add(shuffleId)
-  def unregisterPipelinedShuffle(shuffleId: Int): Boolean = pipelinedShuffleIds.remove(shuffleId)
-  def isPipelinedShuffle(shuffleId: Int): Boolean = pipelinedShuffleIds.contains(shuffleId)
-  def clearPipelinedShuffles(): Unit = pipelinedShuffleIds.clear()
   def isReclaimCandidate(shuffleId: Int): Boolean = {
     val ids = GpuShuffleRegistry.get
-    ids != null && ids.contains(shuffleId) && !pipelinedShuffleIds.contains(shuffleId)
+    ids != null && ids.contains(shuffleId) && !GpuShuffleRegistry.isPipelinedShuffle(shuffleId)
   }
   def filterReclaimable(shuffleIds: Seq[Int]): Seq[Int] =
-    shuffleIds.filterNot(pipelinedShuffleIds.contains)
+    shuffleIds.filterNot(GpuShuffleRegistry.isPipelinedShuffle)
 
   /**
    * Why the UCX shuffle reclaim must not run, or None when it may. The driver plugin and the
