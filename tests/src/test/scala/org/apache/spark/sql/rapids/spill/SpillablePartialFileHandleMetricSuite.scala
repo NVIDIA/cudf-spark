@@ -90,7 +90,9 @@ class SpillablePartialFileHandleMetricSuite extends AnyFunSuite with BeforeAndAf
 
           val flushed = handle.spillForCommit()
           assert(flushed == testData.length)
+          assert(handle.spillForCommit() == 0L)
           assert(handle.isSpilled)
+          assert(SpillFramework.stores.hostStore.numHandles == 0)
 
           assert(taskMetrics.diskBytesSpilled == 0L,
             s"spillForCommit should not increment diskBytesSpilled, " +
@@ -120,8 +122,8 @@ class SpillablePartialFileHandleMetricSuite extends AnyFunSuite with BeforeAndAf
 
           assert(taskMetrics.diskBytesSpilled == 0L)
 
-          val spilled = handle.spill()
-          assert(spilled == testData.length)
+          val spilled = SpillFramework.stores.hostStore.spill(1L)
+          assert(spilled == 1024L)
           assert(handle.isSpilled)
 
           assert(taskMetrics.diskBytesSpilled == testData.length.toLong,
@@ -131,6 +133,31 @@ class SpillablePartialFileHandleMetricSuite extends AnyFunSuite with BeforeAndAf
       }
     } finally {
       tempFile.delete()
+    }
+  }
+
+  test("empty finished handle frees its capacity without spilling a peer or charging disk bytes") {
+    val empty = File.createTempFile("test-empty-spill-", ".tmp")
+    val peer = File.createTempFile("test-peer-spill-", ".tmp")
+    val capacity = 64L
+    try {
+      withTaskContext { metrics =>
+        withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+          capacity, capacity, 0.5, empty, priority = Long.MinValue)) { emptyHandle =>
+          withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+            capacity, capacity, 0.5, peer, priority = 1L)) { peerHandle =>
+            emptyHandle.finishWrite()
+            peerHandle.write(3)
+            peerHandle.finishWrite()
+            assert(SpillFramework.stores.hostStore.spill(capacity) == capacity)
+            assert(emptyHandle.isSpilled && !peerHandle.isSpilled)
+            assert(metrics.diskBytesSpilled == 0L)
+          }
+        }
+      }
+    } finally {
+      empty.delete()
+      peer.delete()
     }
   }
 }

@@ -20,6 +20,7 @@ import java.io.{File, IOException, OutputStream}
 import java.nio.ByteBuffer
 import java.nio.channels.WritableByteChannel
 import java.util.Optional
+import java.util.concurrent.atomic.AtomicBoolean
 
 import com.nvidia.spark.rapids.{HostAlloc, RapidsConf}
 import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
@@ -31,10 +32,23 @@ import org.apache.spark.shuffle.api.{ShuffleMapOutputWriter, ShufflePartitionWri
 import org.apache.spark.shuffle.api.metadata.MapOutputCommitMessage
 import org.apache.spark.util.Utils
 
+object RapidsLocalDiskShuffleMapOutputWriter extends Logging {
+  private val warnedOffHeapLimitDisabled = new AtomicBoolean(false)
+
+  private def warnOffHeapLimitDisabledOnce(): Unit = {
+    if (warnedOffHeapLimitDisabled.compareAndSet(false, true)) {
+      logWarning("Partial-file host buffering is disabled because " +
+        s"${RapidsConf.OFF_HEAP_LIMIT_ENABLED.key} is false or the host off-heap limit is " +
+        "unlimited. Shuffle map outputs will be written directly to disk. Set " +
+        s"${RapidsConf.OFF_HEAP_LIMIT_ENABLED.key}=true and configure " +
+        s"${RapidsConf.OFF_HEAP_LIMIT_SIZE.key} to enable host memory buffering for partial files.")
+    }
+  }
+}
+
 /**
- * RAPIDS-optimized ShuffleMapOutputWriter that writes to host memory first
- * (if sufficient memory is available), then spills to disk if needed.
- * Particularly useful for partial sorted files in multi-batch scenarios.
+ * ShuffleMapOutputWriter for partial sorted files. Buffers in host memory only with an enabled,
+ * finite off-heap limit and an admitted initial allocation; otherwise writes directly to disk.
  */
 class RapidsLocalDiskShuffleMapOutputWriter(
     shuffleId: Int,
@@ -146,36 +160,22 @@ class RapidsLocalDiskShuffleMapOutputWriter(
         val handle = SpillablePartialFileHandle.createFileOnly(
           outputTempFile, syncWrites)
         partialFileHandle = Some(handle)
-      } else if (HostAlloc.isUsageBelowThreshold(memoryThreshold)) {
-        // Memory sufficient: use MEMORY_WITH_SPILL mode with predictive sizing
-        try {
-          val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+      } else {
+        if (RapidsConf.OFF_HEAP_LIMIT_ENABLED.get(sparkConf) && !HostAlloc.isUnlimited) {
+          partialFileHandle = SpillablePartialFileHandle.tryCreateMemoryWithSpill(
             initialCapacity = initialBufferSize,
             maxBufferSize = maxBufferSize,
             memoryThreshold = memoryThreshold,
             spillFile = outputTempFile,
-            priority = Long.MinValue,
             syncWrites = syncWrites,
             capacityHintProvider = Some(capacityHintProvider))
-          partialFileHandle = Some(handle)
-          logDebug(s"Using memory-with-spill mode for shuffle $shuffleId map $mapId " +
-            s"with predictive sizing (initial=${initialBufferSize / 1024 / 1024}MB, " +
-            s"max=${maxBufferSize / 1024 / 1024}MB, numPartitions=$numPartitions)")
-        } catch {
-          case e: Exception =>
-            logWarning(s"Failed to create memory buffer, " +
-              s"falling back to file-only", e)
-            val handle = SpillablePartialFileHandle.createFileOnly(
-              outputTempFile, syncWrites)
-            partialFileHandle = Some(handle)
+        } else {
+          RapidsLocalDiskShuffleMapOutputWriter.warnOffHeapLimitDisabledOnce()
         }
-      } else {
-        // Memory scarce: use FILE_ONLY mode
-        logDebug(s"Host memory usage high, using file-only mode for shuffle " +
-          s"$shuffleId map $mapId")
-        val handle = SpillablePartialFileHandle.createFileOnly(
-          outputTempFile, syncWrites)
-        partialFileHandle = Some(handle)
+        if (partialFileHandle.isEmpty) {
+          val handle = SpillablePartialFileHandle.createFileOnly(outputTempFile, syncWrites)
+          partialFileHandle = Some(handle)
+        }
       }
     }
   }
@@ -206,12 +206,8 @@ class RapidsLocalDiskShuffleMapOutputWriter(
       // Finish write phase to enable spilling and finalize data
       handleOpt.foreach { handle =>
         handle.finishWrite()
-
-        // If memory-based and not spilled yet, force spill to create file
-        // writeMetadataFileAndCommit requires a valid file
-        if (handle.isMemoryBased && !handle.isSpilled) {
-          handle.spillForCommit()
-        }
+        // Wait for pressure I/O before letting the resolver rename the temp file.
+        if (handle.isMemoryBased) handle.spillForCommit()
       }
 
       val resolvedTmp = if (tempFile != null && tempFile.isFile) {

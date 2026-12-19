@@ -135,9 +135,8 @@ import org.apache.spark.storage.BlockId
  *
  * Notes on locking:
  *
- * All stores use a concurrent hash map to store instances of `StoreHandle`. The only store
- * with extra locking is the `SpillableHostStore`, to maintain a `totalSize` number that is
- * used to figure out cheaply when it is full.
+ * All stores keep their `StoreHandle` instances in a priority queue guarded by the store lock.
+ * `SpillableHostStore` also tracks `totalSize` under that lock.
  *
  * All handles, except for disk handles, hold a reference to an object in their respective store:
  * `SpillableDeviceBufferHandle` has a `dev` reference that holds a `DeviceMemoryBuffer`, and a
@@ -1763,11 +1762,15 @@ trait HandleStore[T <: StoreHandle] extends AutoCloseable with Logging {
     val handlesToClose = synchronized {
       val list = new util.ArrayList[T](handles)
       handles.clear()
+      onStoreClosed()
       list
     }
     // Close handles outside the store lock to avoid deadlock
     handlesToClose.forEach(_.close())
   }
+
+  /** Hook run under the store lock on close so subclasses can reset derived accounting. */
+  protected def onStoreClosed(): Unit = ()
 }
 
 trait SpillableStore[T <: SpillableHandle]
@@ -1939,32 +1942,29 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
   extends SpillableStore[HostSpillableHandle[_]]
     with Logging {
 
+  // Sum of approxSizeInBytes over tracked handles; guarded by this store's monitor.
   private[spill] var totalSize: Long = 0L
+  private var storeClosed: Boolean = false  // Guarded by the store monitor.
 
-  private def tryTrack(handle: HostSpillableHandle[_]): Boolean = {
+  private def tryTrack(handle: HostSpillableHandle[_]): Boolean = synchronized {
     if (maxSize.isEmpty || handle.approxSizeInBytes == 0) {
-      super.doTrack(handle)
-      // for now, keep this totalSize part, we technically
-      // do not need to track `totalSize` if we don't have a limit
-      synchronized {
-        totalSize += handle.approxSizeInBytes
-      }
+      trackWithoutEviction(handle)
       true
     } else {
-      synchronized {
-        val storeMaxSize = maxSize.get
-        if (totalSize > 0 && totalSize + handle.approxSizeInBytes > storeMaxSize) {
-          // we want to try to make room for this buffer
-          false
-        } else {
-          // it fits
-          if (super.doTrack(handle)) {
-            totalSize += handle.approxSizeInBytes
-          }
-          true
-        }
+      val storeMaxSize = maxSize.get
+      if (totalSize > 0 && totalSize + handle.approxSizeInBytes > storeMaxSize) {
+        // we want to try to make room for this buffer
+        false
+      } else {
+        trackWithoutEviction(handle)
+        true
       }
     }
+  }
+
+  override protected def onStoreClosed(): Unit = {
+    storeClosed = true
+    totalSize = 0L
   }
 
   override def track(handle: HostSpillableHandle[_]): Unit = {
@@ -2027,11 +2027,40 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
    * how the stores used to work in the past, and is only called from factory
    * methods that are used by client code.
    */
-  def trackNoSpill(handle: HostSpillableHandle[_]): Unit = {
-    synchronized {
-      if (doTrack(handle)) {
-        totalSize += handle.approxSizeInBytes
-      }
+  def trackNoSpill(handle: HostSpillableHandle[_]): Unit = synchronized {
+    trackWithoutEviction(handle)
+  }
+
+  /**
+   * Track a partial-file generation without eviction. Returns false if the store is closed or
+   * the handle is already tracked.
+   */
+  private[spill] def tryTrackNoSpill(handle: HostSpillableHandle[_]): Boolean = synchronized {
+    !storeClosed && trackWithoutEviction(handle)
+  }
+
+  private def trackWithoutEviction(handle: HostSpillableHandle[_]): Boolean = {
+    val size = handle.approxSizeInBytes
+    val tracked = doTrack(handle)
+    if (tracked) totalSize += size
+    tracked
+  }
+
+  /**
+   * Swap a tracked generation for a fresh one under the store lock so snapshots see only one
+   * generation. Returns false and leaves the store unchanged when closed, when `oldHandle` is
+   * untracked, when `newHandle` is already tracked, or when insertion fails.
+   */
+  private[spill] def replace(
+      oldHandle: HostSpillableHandle[_],
+      newHandle: HostSpillableHandle[_]): Boolean = synchronized {
+    // Insert first so a declined insertion cannot lose the old entry.
+    if (!storeClosed && handles.contains(oldHandle) && handles.offer(newHandle)) {
+      handles.remove(oldHandle)
+      totalSize += newHandle.approxSizeInBytes - oldHandle.approxSizeInBytes
+      true
+    } else {
+      false
     }
   }
 
@@ -2640,6 +2669,13 @@ object SpillFramework extends Logging {
   }
 
   var chunkedPackBounceBufferPool: BounceBufferPool[DeviceMemoryBuffer] = _
+
+  // Return the host store if the stores are initialized, or null; read storesInternal once
+  // under this lock instead of using the throwing `stores` accessor.
+  private[spill] def hostStoreIfInitialized: SpillableHostStore = synchronized {
+    val current = storesInternal
+    if (current == null) null else current.hostStore
+  }
 
   // if the stores have already shut down, we don't want to create them here
   // so we use `storesInternal` directly in these remove functions.

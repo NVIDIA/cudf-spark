@@ -34,8 +34,8 @@ import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{MapOutputSegments, MultithreadedShuffleBufferCatalog, RapidsConf,
-  SlicedSerializedColumnVector}
+import com.nvidia.spark.rapids.{HostAlloc, MapOutputSegments, MultithreadedShuffleBufferCatalog,
+  RapidsConf, SlicedSerializedColumnVector}
 import com.nvidia.spark.rapids.spill.{SpillablePartialFileHandle, SpillFramework}
 import org.mockito.{Mock, MockitoAnnotations}
 import org.mockito.Answers.RETURNS_SMART_NULLS
@@ -648,6 +648,45 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
   }
 
   // ==================== Multi-batch: Basic Scenarios ====================
+
+  for (buffered <- Seq(false, true)) {
+    test(s"non-catalog merge retains partition payloads (buffered: $buffered)") {
+      useUncompressedShuffleOutput()
+      val writerConf = conf.clone()
+        .set(RapidsConf.OFF_HEAP_LIMIT_ENABLED.key, buffered.toString)
+        .set(RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE.key, "4096")
+      var partials = 0
+      shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
+        writerConf, blockManager, blockResolver) {
+        override def createMapOutputWriter(
+            shuffleId: Int, mapTaskId: Long, numPartitions: Int): ShuffleMapOutputWriter = {
+          new RapidsLocalDiskShuffleMapOutputWriter(
+            shuffleId, mapTaskId, numPartitions, blockResolver, writerConf) {
+            override def finishWritePhase(): Unit = {
+              val handle = getPartialFileHandle().get
+              assert(handle.isFileOnly == !buffered && !handle.isSpilled)
+              partials += 1
+              super.finishWritePhase()
+            }
+          }
+        }
+      }
+      HostAlloc.initialize(1024 * 1024)
+      val writer = createWriter()
+      try {
+        assert(GpuShuffleEnv.getMultithreadedCatalog.isEmpty)
+        writer.write(createTestRecords(Iterator(0, 5, 7, 6)))
+        writer.stop(true)
+        assert(partials == 2)
+        verifyWrite(writer, expectedRecords = 4, partitionsWithData = Set(0, 5, 6))
+        assert(readPartitionKeys(writer, 0) == Seq(0, 7))
+        assert(readPartitionKeys(writer, 5) == Seq(5))
+        assert(readPartitionKeys(writer, 6) == Seq(6))
+      } finally {
+        try writer.stop(false) finally HostAlloc.initialize(-1)
+      }
+    }
+  }
 
   test("multi-batch: batch2 fills batch1 gaps") {
     // Batch1: 1,3,5 (odd partitions)

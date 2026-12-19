@@ -23,9 +23,12 @@ import java.util.Arrays
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
-import com.nvidia.spark.rapids.ShimLoader
+import ai.rapids.cudf.{HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
+import com.nvidia.spark.rapids.{HostAlloc, RapidsConf, ShimLoader}
+import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.spill.SpillFramework
 import org.mockito.ArgumentMatchers.{any, anyInt, anyLong, eq => meq}
-import org.mockito.Mockito.{doAnswer, never, verify, when}
+import org.mockito.Mockito.{doAnswer, mockStatic, never, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar
@@ -156,7 +159,7 @@ class RapidsLocalDiskShuffleMapOutputWriterSuite extends AnyFunSuite with Mockit
     val blockResolver = mock[IndexShuffleBlockResolver]
     when(blockResolver.getDataFile(1, 5L)).thenReturn(new File(directory, "shuffle.data"))
     val writer = new RapidsLocalDiskShuffleMapOutputWriter(
-      1, 5L, 2, blockResolver, new SparkConf(false))
+      1, 5L, 2, blockResolver, new SparkConf(false).set("spark.shuffle.sync", "true"))
 
     try {
       val msg = writer.commitAllPartitions(Array.emptyLongArray)
@@ -249,5 +252,107 @@ class RapidsLocalDiskShuffleMapOutputWriterSuite extends AnyFunSuite with Mockit
     assert(abortError.get() == null, s"abort failed: ${abortError.get()}")
     assert(Arrays.equals(observedBytes.get(), payload),
       "temp data file was modified or deleted before resolver completed")
+  }
+
+  private def bufferingConf(enabled: Boolean = true): SparkConf = {
+    val conf = new SparkConf(false)
+      .set(RapidsConf.PARTIAL_FILE_BUFFER_INITIAL_SIZE.key, "64")
+      .set(RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE.key, "256")
+    if (enabled) conf.set(RapidsConf.OFF_HEAP_LIMIT_ENABLED.key, "true")
+    conf
+  }
+
+  private def withWriter(conf: SparkConf, rawBudget: Long, pinnedBudget: Long = 0L)(
+      body: (RapidsLocalDiskShuffleMapOutputWriter, IndexShuffleBlockResolver) => Unit): Unit = {
+    val directory = Files.createTempDirectory("shuffle-admission-").toFile
+    val resolver = mock[IndexShuffleBlockResolver]
+    when(resolver.getDataFile(1, 2L)).thenReturn(new File(directory, "shuffle.data"))
+    val initialize = !SpillFramework.isInitialized
+    try {
+      if (initialize) SpillFramework.initialize(new RapidsConf(conf))
+      // Capture deterministic limits without shutting down JVM-wide native pools.
+      withResource(mockStatic(classOf[PageableMemoryPool])) { _ =>
+        withResource(mockStatic(classOf[PinnedMemoryPool], (invocation: InvocationOnMock) => {
+          if (invocation.getMethod.getName == "getTotalPoolSizeBytes") Long.box(pinnedBudget)
+          else invocation.callRealMethod()
+        })) { _ => HostAlloc.initialize(rawBudget) }
+      }
+      val writer = new RapidsLocalDiskShuffleMapOutputWriter(1, 2L, 2, resolver, conf)
+      try body(writer, resolver) finally writer.abort(null)
+    } finally {
+      try {
+        if (initialize) SpillFramework.shutdown()
+      } finally {
+        HostAlloc.initialize(-1)
+        directory.delete()
+      }
+    }
+  }
+
+  private def assertCommittedBytes(
+      writer: RapidsLocalDiskShuffleMapOutputWriter,
+      resolver: IndexShuffleBlockResolver,
+      fileOnly: Boolean): Unit = {
+    val payload = Array[Byte](1, 3, 5, 7)
+    val observed = new AtomicReference[Array[Byte]]()
+    doAnswer((invocation: InvocationOnMock) => {
+      observed.set(Files.readAllBytes(invocation.getArgument[File](4).toPath))
+      null
+    }).when(resolver).writeMetadataFileAndCommit(
+      anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]())
+    withResource(writer.getPartitionWriter(0).openStream())(_.write(payload))
+    val handle = writer.getPartialFileHandle().get
+    assert(handle.isFileOnly == fileOnly && !handle.isSpilled)
+    val result = writer.commitAllPartitions(Array.emptyLongArray)
+    assert(result.getPartitionLengths.sameElements(Array[Long](4, 0)))
+    assert(Arrays.equals(observed.get(), payload))
+  }
+
+  test("partial-file buffering requires an enabled finite budget and room for the allocation") {
+    val synced = bufferingConf(enabled = false).set("spark.shuffle.sync", "true")
+    val tooSmall = bufferingConf().set(RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE.key, "32")
+    for ((label, conf, budget, forced, fileOnly) <- Seq(
+        ("disabled with shuffle sync", synced, 1024L, false, true),
+        ("unlimited", bufferingConf(), -1L, false, true),
+        ("eligible", bufferingConf(), 1024L, false, false),
+        ("forced", bufferingConf(), 1024L, true, true),
+        ("initial allocation reaches the threshold", bufferingConf(), 128L, false, true),
+        ("initial allocation exceeds the configured maximum", tooSmall, 1024L, false, true))) {
+      withClue(s"$label: ") {
+        withWriter(conf, budget) { (writer, resolver) =>
+          if (forced) writer.setForceFileOnlyMode()
+          assertCommittedBytes(writer, resolver, fileOnly)
+          assert(HostAlloc.getUsageRatio() == 0.0)
+        }
+      }
+    }
+  }
+
+  test("initial allocation denied by the non-pinned arena falls back to file-only") {
+    withWriter(bufferingConf(), rawBudget = 64, pinnedBudget = 1024) { (writer, resolver) =>
+      withResource(HostAlloc.alloc(32, preferPinned = false)) { _ =>
+        assertCommittedBytes(writer, resolver, fileOnly = true)
+      }
+    }
+  }
+
+  test("raw allocation refusal falls back and unexpected failures propagate, both without leaks") {
+    val refusal = new OutOfMemoryError("injected raw allocation refusal")
+    val unexpected = new IllegalStateException("injected allocator failure")
+    for (failure <- Seq(refusal, unexpected)) {
+      withWriter(bufferingConf(), rawBudget = 1024) { (writer, resolver) =>
+        withResource(mockStatic(classOf[HostMemoryBuffer], (invocation: InvocationOnMock) => {
+          if (invocation.getMethod.getName == "allocateRaw") throw failure
+          invocation.callRealMethod()
+        })) { _ =>
+          if (failure eq refusal) assertCommittedBytes(writer, resolver, fileOnly = true)
+          else assert(intercept[IllegalStateException](writer.getPartitionWriter(0)) eq unexpected)
+          assert(HostAlloc.getUsageRatio() == 0.0)
+        }
+        withResource(HostAlloc.alloc(1024, preferPinned = false)) { buffer =>
+          assert(buffer.getLength == 1024L)
+        }
+      }
+    }
   }
 }

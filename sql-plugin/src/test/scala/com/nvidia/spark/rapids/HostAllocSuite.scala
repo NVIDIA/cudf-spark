@@ -889,4 +889,54 @@ class HostAllocSuite extends AnyFunSuite with BeforeAndAfterEach with
       }
     }
   }
+
+  test("one non-spilling attempt uses the available non-pinned arena") {
+    for (budget <- Seq(-1L, 1024L)) {
+      HostAlloc.initialize(budget)
+      assert(HostAlloc.isUnlimited == (budget < 0))
+      withResource(HostAlloc.tryAllocNonPinnedNoSpill(1024)) { result =>
+        assert(result.get.getLength == 1024L)
+        if (budget > 0) assert(HostAlloc.tryAllocNonPinnedNoSpill(1).isEmpty)
+      }
+      assert(HostAlloc.getUsageRatio() == 0.0)
+    }
+
+    PageableMemoryPool.initialize(1024, 1)
+    try {
+      HostAlloc.initialize(0)
+      withResource(HostAlloc.tryAllocNonPinnedNoSpill(1024)) { result =>
+        assert(result.get.getLength == 1024L)
+        assert(HostAlloc.tryAllocNonPinnedNoSpill(1).isEmpty)
+        assert(HostAlloc.tryAllocNonPinnedNoSpill(1025).isEmpty)
+      }
+    } finally {
+      PageableMemoryPool.shutdown()
+      HostAlloc.initialize(-1)
+    }
+  }
+
+  test("projected usage includes the full request without overflow") {
+    HostAlloc.initialize(1024)
+    withResource(HostAlloc.tryAllocNonPinnedNoSpill(512)) { result =>
+      assert(result.isDefined)
+      assert(HostAlloc.isUsageBelowThreshold(0.75, 255L))
+      assert(!HostAlloc.isUsageBelowThreshold(0.75, 256L))
+      assert(!HostAlloc.isUsageBelowThreshold(0.75, 257L))
+      assert(!HostAlloc.isUsageBelowThreshold(0.75, Long.MaxValue))
+    }
+    HostAlloc.initialize(0)
+    assert(!HostAlloc.isUsageBelowThreshold(1.0, 0L))
+    HostAlloc.initialize(-1)
+    assert(HostAlloc.isUsageBelowThreshold(0.5, Long.MaxValue))
+    assert(!HostAlloc.isUsageBelowThreshold(0.0, 1L))
+
+    PageableMemoryPool.initialize(1024, 1)
+    try {
+      HostAlloc.initialize(Long.MaxValue)
+      assert(HostAlloc.isUsageBelowThreshold(0.5, 1L))
+    } finally {
+      PageableMemoryPool.shutdown()
+      HostAlloc.initialize(-1)
+    }
+  }
 }
