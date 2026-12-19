@@ -133,6 +133,8 @@ object GetJsonObjectShim {
   private lazy val activeParserUsesFixedSemantics =
     Option(SparkEnv.get).exists(env => useFixedParser(env.conf))
 
+  def allowQuotedQuestionMark: Boolean = activeParserUsesFixedSemantics
+
   private[rapids] def parse(str: String, conf: SparkConf): Option[List[PathInstruction]] = {
     if (useFixedParser(conf)) {
       FixedJsonPathParser.parse(str)

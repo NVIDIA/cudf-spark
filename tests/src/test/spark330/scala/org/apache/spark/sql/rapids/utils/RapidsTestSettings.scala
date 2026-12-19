@@ -390,6 +390,9 @@ class RapidsTestSettings extends BackendTestSettings {
       ADJUST_UT("Inherited test also exercises unsupported root ArrayType and " +
         "MapType[String, StructType]; supported root StructType cases use testRapids"))
   enableSuite[RapidsJsonSuite]
+  enableSuite[RapidsJsonLegacyTimeParserSuite]
+  enableSuite[RapidsJsonV1Suite]
+  enableSuite[RapidsJsonV2Suite]
   enableSuite[RapidsMathExpressionsSuite]
     .exclude("round/bround/floor/ceil", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/13747"))
   enableSuite[RapidsMathFunctionsSuite]

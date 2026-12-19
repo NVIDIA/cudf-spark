@@ -24,8 +24,13 @@ import org.scalatest.{BeforeAndAfterAll, Suite}
 import org.apache.spark.sql.internal.SQLConf
 
 trait RapidsJsonConfTrait extends BeforeAndAfterAll { this: Suite =>
+  private val nativeKey = "spark.cudf.sql.expression.native.enabled"
+  private var previousNative: Option[String] = None
+
   override def beforeAll(): Unit = {
     super.beforeAll()
+    previousNative = SQLConf.get.getAllConfs.get(nativeKey)
+    SQLConf.get.setConfString(nativeKey, "true")
     SQLConf.get.setConfString("spark.rapids.sql.expression.GetJsonObject", true.toString)
     SQLConf.get.setConfString("spark.rapids.sql.expression.JsonToStructs", true.toString)
     SQLConf.get.setConfString("spark.rapids.sql.expression.StructsToJson", true.toString)
@@ -35,6 +40,10 @@ trait RapidsJsonConfTrait extends BeforeAndAfterAll { this: Suite =>
     SQLConf.get.unsetConf("spark.rapids.sql.expression.GetJsonObject")
     SQLConf.get.unsetConf("spark.rapids.sql.expression.JsonToStructs")
     SQLConf.get.unsetConf("spark.rapids.sql.expression.StructsToJson")
+    previousNative match {
+      case Some(value) => SQLConf.get.setConfString(nativeKey, value)
+      case None => SQLConf.get.unsetConf(nativeKey)
+    }
     super.afterAll()
   }
 }

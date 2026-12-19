@@ -78,6 +78,8 @@ object GetJsonObjectShim {
     }
   }
 
+  def allowQuotedQuestionMark: Boolean = true
+
   private[rapids] def parse(
       str: String,
       _conf: SparkConf): Option[List[PathInstruction]] = {
