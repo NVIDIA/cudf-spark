@@ -42,7 +42,7 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
     asyncReadTimeMetric: GpuMetric = NoopMetric,
     opTimeMetric: GpuMetric = NoopMetric,
     readThrottlingMetric: GpuMetric = NoopMetric,
-) extends Iterator[ColumnarBatch] {
+) extends Iterator[ColumnarBatch] with AutoCloseable {
 
   // Don't install the callback if in a unit test
   Option(TaskContext.get()).foreach { tc =>
@@ -59,7 +59,7 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
       }
     )
 
-  def close(): Unit = {
+  override def close(): Unit = {
     executor.shutdownNow(10, TimeUnit.SECONDS)
   }
 
@@ -112,11 +112,7 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
             // Prefetch and concatenate the next one asynchronously.
             readFutureOpt = Some(executor.submit(
               readCallable,
-              // This is just a estimation, may overestimate.
-              // Why not targetBatchSize * 2 (1 targetBatchSize for prefetch and 1 targetBatchSize
-              // for concatenate) ? Because this executor actually only accounts for
-              // concatenate step, the overhead of prefetch itself will be accounted by
-              // HostCoalesceIteratorBase.executor
+              // One reservation covers the host read and concatenation.
               targetBatchSize
             ))
           } else {

@@ -233,17 +233,20 @@ object GpuShuffleCoalesceUtils {
     val outRowsMetric = metricsMap(GpuMetric.NUM_OUTPUT_ROWS)
     val opTimeMetric = metricsMap(GpuMetric.OP_TIME_LEGACY)
     val readThrottlingMetric = metricsMap(GpuMetric.READ_THROTTLING_TIME)
+    // The outer async reader owns the reservation. Keep host hasNext header-only, but
+    // never wait for another reservation from inside that reader.
     val hostIter: Iterator[_ <: AutoCloseable] = if (readOption.kudoEnabled) {
       if (readOption.kudoMode == RapidsConf.ShuffleKudoMode.GPU) {
         new KudoGpuShuffleCoalesceIterator(iter, targetSize, dataTypes, concatTimeMetric,
           inBatchesMetric, inRowsMetric, readThrottlingMetric, readOption, minSplitSize)
       } else {
         new KudoHostShuffleCoalesceIterator(iter, targetSize, dataTypes, concatTimeMetric,
-          inBatchesMetric, inRowsMetric, readThrottlingMetric, readOption, minSplitSize)
+          inBatchesMetric, inRowsMetric, readThrottlingMetric, readOption, minSplitSize,
+          prefetch = false)
       }
     } else {
       new HostShuffleCoalesceIterator(iter, targetSize, concatTimeMetric, inBatchesMetric,
-        inRowsMetric, readThrottlingMetric, readOption.useAsync)
+        inRowsMetric, readThrottlingMetric, readOption.useAsync, prefetch = false)
     }
     val maybeBufferedIter: Iterator[_ <: AutoCloseable] = if (prefetchFirstBatch) {
       val bufferedIter = new CloseableBufferedIterator(hostIter)
@@ -705,6 +708,7 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
     inputRowsMetric: GpuMetric,
     readThrottlingMetric: GpuMetric,
     useAsync: Boolean = false,
+    prefetch: Boolean = true,
     minSplitSize: Long = 10L * 1024 * 1024 // 10 MB default
 ) extends CoalesceIteratorBase[T, CoalescedHostResult](
     iter, targetBatchByteSize, concatTimeMetric, inputBatchesMetric,
@@ -730,8 +734,12 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
 
   private def concatenateTablesInHost(): CoalescedHostResult = {
     val input = extractAndUpdateBatch()
+    closeOnExcept(input)(_ => prefetchNextBatch())
+    concatenateTables(input)
+  }
 
-    if (useAsync && iter.hasNext) {
+  private def prefetchNextBatch(): Unit = {
+    if (useAsync && prefetch && iter.hasNext) {
       if (executor.isEmpty) {
         executor =
           Some(new ThrottlingExecutor(
@@ -752,8 +760,6 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
         targetBatchByteSize // This is just a estimation, may overestimate.
       ))
     }
-
-    concatenateTables(input)
   }
 
   override def hasNext: Boolean = {
@@ -874,10 +880,11 @@ class HostShuffleCoalesceIterator(
     inputBatchesMetric: GpuMetric = NoopMetric,
     inputRowsMetric: GpuMetric = NoopMetric,
     readThrottlingMetric: GpuMetric = NoopMetric,
-    useAsync: Boolean = false)
+    useAsync: Boolean = false,
+    prefetch: Boolean = true)
   extends HostCoalesceIteratorBase[SerializedTableColumn](iter, targetBatchSize,
     concatTimeMetric, inputBatchesMetric, inputRowsMetric, readThrottlingMetric,
-    useAsync = useAsync) {
+    useAsync = useAsync, prefetch = prefetch) {
   override protected val tableOperator = new JCudfTableOperator
 }
 
@@ -890,11 +897,12 @@ class KudoHostShuffleCoalesceIterator(
     inputRowsMetric: GpuMetric = NoopMetric,
     readThrottlingMetric: GpuMetric = NoopMetric,
     readOption: CoalesceReadOption,
-    minSplitSize: Long = 10L * 1024 * 1024 // 10 MB default
+    minSplitSize: Long = 10L * 1024 * 1024, // 10 MB default
+    prefetch: Boolean = true
     )
   extends HostCoalesceIteratorBase[KudoSerializedTableColumn](iter,
     targetBatchSize, concatTimeMetric, inputBatchesMetric, inputRowsMetric,
-    readThrottlingMetric, readOption.useAsync, minSplitSize) {
+    readThrottlingMetric, readOption.useAsync, prefetch, minSplitSize) {
 
   override protected val tableOperator = {
     val kudoSer = if (dataTypes.nonEmpty) {
@@ -1017,4 +1025,3 @@ class GpuShuffleCoalesceIterator(iter: Iterator[CoalescedHostResult],
     }
   }
 }
-
