@@ -30,6 +30,7 @@ private[rapids] trait RapidsConfResourceEntries {
 
   val SHUFFLE_MULTITHREADED_CODEC_WORKSPACE_ACCOUNTING_ENABLED =
     conf("spark.cudf.shuffle.multiThreaded.codecWorkspaceAccounting.enabled")
+      .internal()
       .sinceVersion("27.02.0")
       .doc("Include estimated codec decoder workspace in the threaded shuffle reader's " +
         "maxBytesInFlight admission budget when shuffle compression and more than one reader " +

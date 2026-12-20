@@ -17,8 +17,10 @@
 package org.apache.spark.sql.rapids
 
 import java.io.{ByteArrayInputStream, EOFException, IOException}
+import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
 
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.LogCaptureUtils
 import org.scalatest.funsuite.AnyFunSuite
 
 class ZstdWorkspaceEstimatorSuite extends AnyFunSuite {
@@ -57,7 +59,9 @@ class ZstdWorkspaceEstimatorSuite extends AnyFunSuite {
       override def read(buffer: Array[Byte], offset: Int, length: Int): Int =
         super.read(buffer, offset, math.min(length, 2))
     }
-    withResource(estimator.estimate(stream).input) { in =>
+    val result = estimator.estimate(stream)
+    assert(result.bytes == 100L)
+    withResource(result.input) { in =>
       assert(bytes.map(_ => in.read()).sameElements(bytes.map(_.toInt)))
       assert(in.read() == -1)
     }
@@ -122,6 +126,49 @@ class ZstdWorkspaceEstimatorSuite extends AnyFunSuite {
       val thrown = intercept[Throwable](
         estimator.estimate(new ByteArrayInputStream(Array.emptyByteArray)))
       assert(thrown eq failure)
+    }
+  }
+
+  test("fallback warnings are once per category across concurrent estimator instances") {
+    val linkageLogged = ZstdWorkspaceEstimator.linkageWarningLogged
+    val estimationLogged = ZstdWorkspaceEstimator.estimationWarningLogged
+    val previousLinkage = linkageLogged.getAndSet(false)
+    val previousEstimation = estimationLogged.getAndSet(false)
+    val pool = Executors.newFixedThreadPool(8)
+    try {
+      val messages = LogCaptureUtils.captureLogsFrom(
+          Seq(ZstdWorkspaceEstimator.getClass.getName.stripSuffix("$")), "WARN") {
+        for (failure <- Seq[Throwable](new UnsatisfiedLinkError("missing estimator"),
+            new IOException("bad header"))) {
+          val ready = new CountDownLatch(8)
+          val start = new CountDownLatch(1)
+          val results = (1 to 8).map { _ =>
+            pool.submit(new Callable[Unit] {
+              override def call(): Unit = {
+                ready.countDown()
+                assert(start.await(10, TimeUnit.SECONDS))
+                val estimator = new ZstdWorkspaceEstimator((_, _) => throw failure)
+                val result = estimator.estimate(new ByteArrayInputStream(Array[Byte](1, 2)))
+                assert(result.bytes == ZstdWorkspaceEstimator.FALLBACK_BYTES)
+                withResource(result.input) { in =>
+                  assert(in.read() == 1)
+                  assert(in.read() == 2)
+                  assert(in.read() == -1)
+                }
+              }
+            })
+          }
+          assert(ready.await(10, TimeUnit.SECONDS))
+          start.countDown()
+          results.foreach(_.get(10, TimeUnit.SECONDS))
+        }
+      }
+      assert(messages.count(_.contains("Unable to link the Zstd workspace estimator")) == 1)
+      assert(messages.count(_.contains("Unable to estimate Zstd decoder workspace")) == 1)
+    } finally {
+      pool.shutdownNow()
+      linkageLogged.set(previousLinkage)
+      estimationLogged.set(previousEstimation)
     }
   }
 

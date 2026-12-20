@@ -25,6 +25,13 @@ import org.apache.spark.sql.internal.SQLConf
 class RapidsConfSuite extends AnyFunSuite {
 
   test("Codec workspace accounting defaults on and accepts canonical and legacy switches") {
+    val entry = RapidsConf.SHUFFLE_MULTITHREADED_CODEC_WORKSPACE_ACCOUNTING_ENABLED
+    assert(entry.isInternal)
+    val help = new ByteArrayOutputStream()
+    Console.withOut(help) {
+      entry.help(asTable = true)
+    }
+    assert(help.size() == 0)
     val key = "spark.cudf.shuffle.multiThreaded.codecWorkspaceAccounting.enabled"
     val legacy = "spark.rapids.shuffle.multiThreaded.codecWorkspaceAccounting.enabled"
     assert(new RapidsConf(Map.empty[String, String])
