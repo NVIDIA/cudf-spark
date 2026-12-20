@@ -17,7 +17,7 @@
 package com.nvidia.spark.rapids
 
 import java.io.{FileNotFoundException, IOException}
-import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, ExecutionException, Executor, ExecutorCompletionService, Future, LinkedBlockingQueue}
+import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, ExecutionException, Executor, ExecutorCompletionService, Future, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable.ArrayBuffer
@@ -222,6 +222,62 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         }
         field("fcs").set(this, new ExecutorCompletionService[AsyncResult[BufferInfo]](
           executor, completed))
+      }
+    }
+  }
+
+  Seq(true, false).foreach { ordered =>
+    test(s"failed eager initialization releases an in-flight host result, ordered=$ordered") {
+      val tc = new MockTaskContext(1L, 0)
+      val files = Array("first", "second").map { name =>
+        PartitionedFileUtilsShim.newPartitionedFile(InternalRow.empty, s"file:///$name", 0, 1)
+      }
+      val ready = new CountDownLatch(1)
+      val publish = new CountDownLatch(1)
+      val released = new CountDownLatch(1)
+      val host = HostMemoryBuffer.allocate(1)
+      val buffer = SpillableHostBuffer(host, 1, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+      val result = new HostMemoryBuffersWithMetaDataBase {
+        override val partitionedFile: PartitionedFile = files.head
+        override val memBuffersAndSizes: Array[SingleHMBAndMeta] =
+          Array(SingleHMBAndMeta(Array(buffer), 1, 1, Seq.empty))
+        override val bytesRead: Long = 1
+      }
+      result.addReleaseResourceCallback(() => released.countDown())
+      val failure = new IOException("second reader failed")
+      TrampolineUtil.setTaskContext(tc)
+      try {
+        withResource(result) { _ =>
+          val reader = new MultiFileCloudPartitionReaderBase(
+              new Configuration(false), files, DefaultThreadPoolConf(2, false),
+              2, Array.empty, Map.empty, 1000, 1L << 20, keepReadsInOrder = ordered) {
+            override def getFileFormatShortName: String = "test"
+            override def readBatches(meta: BufferInfo): Iterator[ColumnarBatch] =
+              throw new IllegalStateException("unexpected decode")
+
+            override def getBatchRunner(ctx: TaskContext, file: PartitionedFile,
+                conf: Configuration, filters: Array[Filter]): AsyncRunner[BufferInfo] = {
+              if (file == files.last) {
+                require(ready.await(10, TimeUnit.SECONDS))
+                throw failure
+              }
+              AsyncRunner.newUnboundedTask(() => {
+                ready.countDown()
+                require(publish.await(10, TimeUnit.SECONDS))
+                result
+              })
+            }
+          }
+          try {
+            assert(intercept[IOException](reader.eagerPrefetchInit()) eq failure)
+          } finally {
+            publish.countDown()
+          }
+          assert(released.await(10, TimeUnit.SECONDS))
+          assert(host.getRefCount == 0)
+        }
+      } finally {
+        TrampolineUtil.unsetTaskContext()
       }
     }
   }
