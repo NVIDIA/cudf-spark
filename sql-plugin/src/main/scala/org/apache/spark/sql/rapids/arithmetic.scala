@@ -331,7 +331,53 @@ case class GpuAbs(child: Expression, failOnError: Boolean) extends CudfUnaryExpr
   }
 }
 
-abstract class GpuAddBase extends CudfBinaryArithmetic with Serializable {
+abstract class GpuAddSubBase extends CudfBinaryArithmetic with Serializable {
+  protected def do128BitOperation(lhs: ColumnView, rhs: ColumnView, outputScale: Int): Table
+
+  def decimal128Eval(
+      batch: ColumnarBatch,
+      resultType: DecimalType,
+      ansi: Boolean): GpuColumnVector = {
+    val castLhs = withResource(left.columnarEval(batch)) { lhs =>
+      lhs.getBase.castTo(DType.create(DType.DTypeEnum.DECIMAL128, lhs.getBase.getType.getScale))
+    }
+    val retTab = withResource(castLhs) { castLhs =>
+      val castRhs = withResource(right.columnarEval(batch)) { rhs =>
+        rhs.getBase.castTo(DType.create(DType.DTypeEnum.DECIMAL128, rhs.getBase.getType.getScale))
+      }
+      withResource(castRhs) { castRhs =>
+        do128BitOperation(castLhs, castRhs, -resultType.scale)
+      }
+    }
+    val retCol = withResource(retTab) { retTab =>
+      val overflowed = retTab.getColumn(0)
+      val sum = retTab.getColumn(1)
+      if (ansi) {
+        withResource(overflowed.any()) { anyOverflow =>
+          if (anyOverflow.isValid && anyOverflow.getBoolean) {
+            throw new ArithmeticException(GpuCast.INVALID_INPUT_MESSAGE)
+          }
+        }
+        sum.incRefCount()
+      } else {
+        withResource(GpuScalar.from(null, resultType)) { nullVal =>
+          overflowed.ifElse(nullVal, sum)
+        }
+      }
+    }
+    GpuColumnVector.from(retCol, resultType)
+  }
+}
+
+abstract class GpuAddBase extends GpuAddSubBase {
+
+  override protected def do128BitOperation(
+      castLhs: ColumnView,
+      castRhs: ColumnView,
+      outputScale: Int): Table = {
+    com.nvidia.spark.rapids.jni.DecimalUtils.add128(castLhs, castRhs, outputScale)
+  }
+
   override def inputType: AbstractDataType = TypeCollection.NumericAndInterval
 
   override def symbol: String = "+"
@@ -372,7 +418,15 @@ abstract class GpuAddBase extends CudfBinaryArithmetic with Serializable {
   }
 }
 
-abstract class GpuSubtractBase extends CudfBinaryArithmetic with Serializable {
+abstract class GpuSubtractBase extends GpuAddSubBase {
+
+  override protected def do128BitOperation(
+      castLhs: ColumnView,
+      castRhs: ColumnView,
+      outputScale: Int): Table = {
+    com.nvidia.spark.rapids.jni.DecimalUtils.subtract128(castLhs, castRhs, outputScale)
+  }
+
   override def inputType: AbstractDataType = TypeCollection.NumericAndInterval
 
   override def symbol: String = "-"
