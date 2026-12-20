@@ -391,6 +391,73 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     }
   }
 
+  test("completion claims a queued submission after a task kill interrupts the reader's wait") {
+    withReaderPool {
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val blocker = RapidsShuffleInternalManagerBase.queueReadTask(new Callable[Unit] {
+        override def call(): Unit = {
+          entered.countDown()
+          await(release)
+        }
+      })
+      await(entered)
+      val f = new Fixture
+      try {
+        Thread.currentThread().interrupt()
+        intercept[InterruptedException](f.iterator.hasNext)
+        // The future was dequeued before the interrupted wait. The active-task sweep
+        // must still claim the queued operation even though it cannot cancel that future.
+        f.complete()
+        assert(f.limiter.getBytesInFlight == 0)
+        assert(f.streamCloses.get == 1)
+        release.countDown()
+        blocker.get(timeoutSeconds, TimeUnit.SECONDS)
+        joinWorkers()
+        assert(f.decoded.get == 0)
+        f.assertReleased(0)
+      } finally {
+        Thread.interrupted()
+        release.countDown()
+        blocker.get(timeoutSeconds, TimeUnit.SECONDS)
+        joinWorkers()
+        f.complete()
+      }
+    }
+  }
+
+  test("completion leaves a running decode to its worker after a task kill interrupts the reader") {
+    withReaderPool {
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val reader = Thread.currentThread()
+      val f = new Fixture(decode = () => {
+        entered.countDown()
+        reader.interrupt()
+        await(release)
+      })
+      try {
+        intercept[InterruptedException](f.iterator.hasNext)
+        await(entered)
+        // This future also left the queue; cleanup arbitration must leave its running
+        // worker responsible for closing the stream and its late-published batch.
+        f.complete()
+        assert(f.streamCloses.get == 0, "cleanup closed a stream still owned by a worker")
+        assert(f.limiter.getBytesInFlight == 101L)
+        release.countDown()
+        joinWorkers()
+        assert(f.decoded.get == 1)
+        assert(f.context.fetchFailed.isEmpty)
+        f.assertReleased(1)
+      } finally {
+        Thread.interrupted()
+        release.countDown()
+        joinWorkers()
+        f.complete()
+      }
+    }
+  }
+
   test("cancelled decoding keeps its stream until late publication closes batch and stream once") {
     withReaderPool {
       val entered = new CountDownLatch(1)
