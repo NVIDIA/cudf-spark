@@ -23,9 +23,11 @@ import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.shims.SparkShimImpl
 import org.apache.commons.lang3.SerializationUtils
+import org.mockito.Mockito.when
 import org.scalatest.Assertions
+import org.scalatestplus.mockito.MockitoSugar.mock
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkEnv}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
@@ -49,6 +51,27 @@ object TestUtils extends Assertions {
   def getTempDir(basename: String): File = new File(
     System.getProperty("test.build.data", System.getProperty("java.io.tmpdir", "/tmp")),
     basename)
+
+  /** A mocked `SparkEnv` whose executor ID is `executorId`. */
+  private[rapids] def mockSparkEnv(executorId: String): SparkEnv = {
+    val env = mock[SparkEnv]
+    when(env.executorId).thenReturn(executorId)
+    env
+  }
+
+  /**
+   * Runs `body` with `env` as the current `SparkEnv`, restoring the previous one afterward.
+   * Serializes on `SparkEnv` because the current environment is global.
+   */
+  private[rapids] def withSparkEnv[T](env: SparkEnv)(body: => T): T = SparkEnv.synchronized {
+    val previousEnv = SparkEnv.get
+    SparkEnv.set(env)
+    try {
+      body
+    } finally {
+      SparkEnv.set(previousEnv)
+    }
+  }
 
   def withTaskContext[T](
       taskContext: MockTaskContextBase,

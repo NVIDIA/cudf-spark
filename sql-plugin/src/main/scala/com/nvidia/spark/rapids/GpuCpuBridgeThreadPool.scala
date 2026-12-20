@@ -203,10 +203,10 @@ object GpuCpuBridgeThreadPool extends Logging {
               
               threadPool = Some(newPool)
               
-              // Register JVM shutdown hook only once
+              // Register the JVM shutdown hook once; it reads the process role when it runs.
               if (!shutdownHookRegistered) {
                 Runtime.getRuntime.addShutdownHook(new Thread("gpu-cpu-bridge-shutdown") {
-                  override def run(): Unit = shutdown()
+                  override def run(): Unit = runShutdownHook { shutdown() }
                 })
                 shutdownHookRegistered = true
               }
@@ -273,6 +273,17 @@ object GpuCpuBridgeThreadPool extends Logging {
     }
   }
   
+  /**
+   * Runs `stopPool` unless this JVM is a cluster executor, where tasks can still use the shared
+   * pool while the process exits. The environment is read when the hook runs because this
+   * singleton registers its hook once.
+   */
+  private[rapids] def runShutdownHook(stopPool: => Unit): Unit = {
+    if (!TrampolineUtil.isClusterExecutor(SparkEnv.get)) {
+      stopPool
+    }
+  }
+
   /**
    * Shutdown the thread pool gracefully.
    * After calling this method, any attempts to get the thread pool will throw an exception.

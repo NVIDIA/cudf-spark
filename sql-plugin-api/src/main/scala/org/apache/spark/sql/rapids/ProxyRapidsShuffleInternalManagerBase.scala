@@ -23,8 +23,7 @@ import org.apache.spark.shuffle._
 
 
 /**
- * Trait that makes it easy to check whether we are dealing with the
- * a RAPIDS Shuffle Manager
+ * Trait that makes it easy to check whether we are dealing with a RAPIDS Shuffle Manager.
  */
 trait RapidsShuffleManagerLike {
   def isDriver: Boolean
@@ -65,10 +64,15 @@ class ProxyRapidsShuffleInternalManagerBase(
     override val isDriver: Boolean
 ) extends RapidsShuffleManagerLike with ShuffleManager {
 
-  // touched in the plugin code after the shim initialization
-  // is complete
-  protected lazy val realImpl = ShimLoader.newInternalShuffleManager(conf, isDriver)
-    .asInstanceOf[ShuffleManager]
+  // Set once `realImpl` exists so `stop()` can tell an initialized manager from one never loaded.
+  @volatile private var realImplInitialized = false
+
+  // Touched in the plugin code after the shim initialization is complete.
+  protected lazy val realImpl: ShuffleManager = {
+    val impl = ShimLoader.newInternalShuffleManager(conf, isDriver).asInstanceOf[ShuffleManager]
+    realImplInitialized = true
+    impl
+  }
 
   // This function touches the lazy val `realImpl` so we actually instantiate
   // the manager. This is called from both the driver and executor.
@@ -136,5 +140,14 @@ class ProxyRapidsShuffleInternalManagerBase(
 
   def shuffleBlockResolver: ShuffleBlockResolver = realShuffleBlockResolver
 
-  def stop(): Unit = realImpl.stop()
+  def stop(): Unit = {
+    // Spark may stop a manager it never initialized, so read the flag without forcing `realImpl`.
+    // Stop outside the monitor so a slow teardown does not hold this proxy's lock.
+    val impl = synchronized {
+      if (realImplInitialized) realImpl else null
+    }
+    if (impl != null) {
+      impl.stop()
+    }
+  }
 }
