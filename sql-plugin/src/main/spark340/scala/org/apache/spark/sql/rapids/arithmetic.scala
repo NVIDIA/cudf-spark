@@ -81,7 +81,7 @@ abstract class CudfBinaryArithmetic extends CudfBinaryOperator with NullIntolera
   }
 }
 
-trait GpuAddSub extends CudfBinaryArithmetic {
+trait GpuAddSub extends GpuAddSubBase {
   override def outputTypeOverride: DType = GpuColumnVector.getNonNestedRapidsType(dataType)
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
@@ -124,7 +124,7 @@ trait GpuAddSub extends CudfBinaryArithmetic {
             }
           } else {
             // call the kernel to add 128-bit numbers
-            prepareInputAndExecute(batch, resultType)
+            decimal128Eval(batch, resultType, failOnError)
           }
         case _ => throw new IllegalStateException("Both operands should be Decimal")
       }
@@ -149,44 +149,6 @@ trait GpuAddSub extends CudfBinaryArithmetic {
       DecimalType.bounded(resultPrecision, resultScale)
     }
   }
-
-  protected def prepareInputAndExecute(
-      batch: ColumnarBatch,
-      resultType: DecimalType): GpuColumnVector = {
-    val castLhs = withResource(left.columnarEval(batch)) { lhs =>
-      lhs.getBase.castTo(DType.create(DType.DTypeEnum.DECIMAL128, lhs.getBase.getType.getScale))
-    }
-    val retTab = withResource(castLhs) { castLhs =>
-      val castRhs = withResource(right.columnarEval(batch)) { rhs =>
-        rhs.getBase.castTo(DType.create(DType.DTypeEnum.DECIMAL128, rhs.getBase.getType.getScale))
-      }
-      withResource(castRhs) { castRhs =>
-        do128BitOperation(castLhs, castRhs, -resultType.scale)
-      }
-    }
-    val retCol = withResource(retTab) { retTab =>
-      val overflowed = retTab.getColumn(0)
-      val sum = retTab.getColumn(1)
-      if (failOnError) {
-        withResource(overflowed.any()) { anyOverflow =>
-          if (anyOverflow.isValid && anyOverflow.getBoolean) {
-            throw new ArithmeticException(GpuCast.INVALID_INPUT_MESSAGE)
-          }
-        }
-        sum.incRefCount()
-      } else {
-        withResource(GpuScalar.from(null, resultType)) { nullVal =>
-          overflowed.ifElse(nullVal, sum)
-        }
-      }
-    }
-    GpuColumnVector.from(retCol, resultType)
-  }
-
-  protected def do128BitOperation(
-      castLhs: ColumnView,
-      castRhs: ColumnView,
-      outputScale: Int): Table
 }
 
 case class GpuAdd(
@@ -196,13 +158,6 @@ case class GpuAdd(
     override val origin: Origin = CurrentOrigin.get)
     extends GpuAddBase with GpuAddSub {
   override def otherCopyArgs: Seq[AnyRef] = origin :: Nil
-
-  def do128BitOperation(
-      castLhs: ColumnView,
-      castRhs: ColumnView,
-      outputScale: Int): Table = {
-    com.nvidia.spark.rapids.jni.DecimalUtils.add128(castLhs, castRhs, outputScale)
-  }
 }
 
 case class GpuSubtract(
@@ -212,13 +167,6 @@ case class GpuSubtract(
     override val origin: Origin = CurrentOrigin.get)
     extends GpuSubtractBase with GpuAddSub {
   override def otherCopyArgs: Seq[AnyRef] = origin :: Nil
-
-  def do128BitOperation(
-      castLhs: ColumnView,
-      castRhs: ColumnView,
-      outputScale: Int): Table = {
-    com.nvidia.spark.rapids.jni.DecimalUtils.subtract128(castLhs, castRhs, outputScale)
-  }
 }
 
 case class GpuRemainder(
