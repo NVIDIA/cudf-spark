@@ -16,12 +16,13 @@
 
 package com.nvidia.spark.rapids
 
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, ScheduledThreadPoolExecutor,
-  TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, ScheduledExecutorService,
+  ScheduledThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.collection.JavaConverters._
 
+import com.nvidia.spark.rapids.TestUtils.{mockSparkEnv, withSparkEnv}
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{doAnswer, times, verify, when}
 import org.scalatest.funsuite.AnyFunSuite
@@ -203,6 +204,20 @@ class ShuffleCleanupEndpointSuite extends AnyFunSuite {
     withEndpoint(ctx, None, newScheduler()) { endpoint =>
       // the hook stays registered in this JVM, and finds the endpoint closed at exit
       assert(endpoint.isShutdownHookAdded)
+    }
+  }
+
+  test("the shuffle cleanup hook runs final cleanup only outside a cluster executor") {
+    val ctx = mock[PluginContext]
+    when(ctx.executorID()).thenReturn("1")
+    val endpoint = new ShuffleCleanupEndpoint(ctx, executorService = mock[ScheduledExecutorService])
+    Seq((mockSparkEnv("1"), false), (mockSparkEnv("driver"), true), (null, true)).foreach {
+      case (env, expected) =>
+        var cleaned = false
+        withSparkEnv(env) {
+          endpoint.runShutdownHook { cleaned = true }
+        }
+        assert(cleaned == expected)
     }
   }
 

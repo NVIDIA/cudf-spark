@@ -16,9 +16,100 @@
 
 package com.nvidia.spark.rapids
 
+import java.util.Collections
+
+import scala.collection.mutable.ArrayBuffer
+
+import com.nvidia.spark.rapids.TestUtils.{mockSparkEnv, withSparkEnv}
+import org.mockito.Mockito.verifyNoInteractions
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatestplus.mockito.MockitoSugar.mock
+
+import org.apache.spark.SparkEnv
+import org.apache.spark.api.plugin.PluginContext
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
 class RapidsExecutorPluginSuite extends AnyFunSuite {
+  /** Records which shutdown paths run instead of touching real profilers or GPU state. */
+  private class RecordingExecutorPlugin extends RapidsExecutorPlugin {
+    val calls = new ArrayBuffer[String]()
+
+    override private[rapids] def initializeExecutor(
+        pluginContext: PluginContext,
+        extraConf: java.util.Map[String, String]): Unit = ()
+
+    override private[rapids] def shutdownInProcess(): Unit = {
+      calls += "teardown"
+    }
+
+    override private[rapids] def shutdownProfiler(): Unit = {
+      calls += "profiler"
+    }
+
+    override private[rapids] def shutdownAsyncProfilerIfEnabled(): Unit = {
+      calls += "async profiler"
+    }
+  }
+
+  test("only non-empty, non-driver executor IDs identify cluster executors") {
+    assert(!TrampolineUtil.isClusterExecutor(null))
+    Seq((null, false), ("", false), ("driver", false), ("0", true), ("1", true))
+      .foreach { case (id, expected) =>
+        withClue(s"executor ID $id: ") {
+          assert(TrampolineUtil.isClusterExecutor(mockSparkEnv(id)) == expected)
+        }
+      }
+  }
+
+  test("cluster executor shutdown flushes both profilers without in-process teardown") {
+    val plugin = new RecordingExecutorPlugin
+    withSparkEnv(mockSparkEnv("1")) {
+      plugin.shutdown()
+    }
+    assert(plugin.calls.toSeq == Seq("profiler", "async profiler"))
+  }
+
+  test("executor shutdown runs in-process teardown in local mode or without a SparkEnv") {
+    Seq(mockSparkEnv("driver"), null).foreach { env =>
+      val plugin = new RecordingExecutorPlugin
+      withSparkEnv(env) {
+        plugin.shutdown()
+      }
+      assert(plugin.calls.toSeq == Seq("teardown"))
+    }
+  }
+
+  test("cluster executor shutdown and leak checks stay guarded after SparkEnv is cleared") {
+    val plugin = new RecordingExecutorPlugin
+    val checkLeaks = mock[Runnable]
+    withSparkEnv(mockSparkEnv("1")) {
+      plugin.init(mock[PluginContext], Collections.emptyMap[String, String]())
+      SparkEnv.set(null)
+      plugin.shutdown()
+      plugin.wrapCheckLeakHook(checkLeaks).run()
+    }
+    assert(plugin.calls.toSeq == Seq("profiler", "async profiler"))
+    verifyNoInteractions(checkLeaks)
+  }
+
+  test("the leak check hook reads the live environment when no cluster executor was captured") {
+    val plugin = new RecordingExecutorPlugin
+    var checks = 0
+    val hook = plugin.wrapCheckLeakHook(() => { checks += 1 })
+    withSparkEnv(mockSparkEnv("1")) {
+      hook.run()
+      assert(checks == 0)
+    }
+    withSparkEnv(mockSparkEnv("driver")) {
+      hook.run()
+      assert(checks == 1)
+    }
+    withSparkEnv(null) {
+      hook.run()
+      assert(checks == 2)
+    }
+  }
+
   test("fatal CUDA exit runs after an interrupted GPU core dump wait") {
     var exited = false
     try {

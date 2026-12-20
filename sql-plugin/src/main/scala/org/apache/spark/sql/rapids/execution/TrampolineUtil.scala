@@ -85,6 +85,13 @@ object TrampolineUtil {
   }
 
   /**
+   * True only for a cluster executor with a non-empty, non-driver executor ID. A null
+   * environment, the driver, or a null or empty ID keeps local-mode teardown behavior.
+   */
+  def isClusterExecutor(env: SparkEnv): Boolean =
+    env != null && env.executorId != null && env.executorId.nonEmpty && !isDriver(env)
+
+  /**
    * Return true if the provided predicate function returns true for any
    * type node within the datatype tree.
    */
