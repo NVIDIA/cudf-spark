@@ -329,7 +329,12 @@ case class GpuCpuBridgeExpression(
 
     override def close(): Unit = spillableInputRef.close()
 
-    override def call(): SpillableColumnarBatch = {
+    override def call(): SpillableColumnarBatch =
+      GpuCpuBridgeExpression.withThreadContextClassLoader(taskClassLoader) {
+        evaluateSubBatch()
+      }
+
+    private def evaluateSubBatch(): SpillableColumnarBatch = {
       val subBatchSize = endRow - startRow
 
       // Retry is owned by the operator evaluating this expression. Do not add a retry boundary
@@ -557,6 +562,27 @@ case class GpuCpuBridgeExpression(
 }
 
 object GpuCpuBridgeExpression {
+  private[rapids] def withThreadContextClassLoader[T](
+      classLoader: ClassLoader)(body: => T): T = {
+    if (classLoader == null) {
+      body
+    } else {
+      val thread = Thread.currentThread()
+      val previousClassLoader = thread.getContextClassLoader
+      val updateContextClassLoader = previousClassLoader ne classLoader
+      if (updateContextClassLoader) {
+        thread.setContextClassLoader(classLoader)
+      }
+      try {
+        body
+      } finally {
+        if (updateContextClassLoader) {
+          thread.setContextClassLoader(previousClassLoader)
+        }
+      }
+    }
+  }
+
   /**
    * State that must survive Spark expression copies without changing bridge semantics.
    *

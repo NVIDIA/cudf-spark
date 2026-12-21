@@ -166,6 +166,31 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
     assert(bridgeExpr.prettyName == "gpu_cpu_bridge")
   }
 
+  test("CPU bridge worker binds and restores the task context classloader") {
+    val thread = Thread.currentThread()
+    val originalClassLoader = thread.getContextClassLoader
+    val staleWorkerClassLoader = new ClassLoader(originalClassLoader) {}
+    val taskClassLoader = new ClassLoader(originalClassLoader) {}
+
+    try {
+      thread.setContextClassLoader(staleWorkerClassLoader)
+      GpuCpuBridgeExpression.withThreadContextClassLoader(taskClassLoader) {
+        assert(thread.getContextClassLoader eq taskClassLoader)
+      }
+      assert(thread.getContextClassLoader eq staleWorkerClassLoader)
+
+      intercept[IllegalStateException] {
+        GpuCpuBridgeExpression.withThreadContextClassLoader(taskClassLoader) {
+          assert(thread.getContextClassLoader eq taskClassLoader)
+          throw new IllegalStateException("expected")
+        }
+      }
+      assert(thread.getContextClassLoader eq staleWorkerClassLoader)
+    } finally {
+      thread.setContextClassLoader(originalClassLoader)
+    }
+  }
+
   test("Bridge allow-list error reports allowed and disallowed CPU expressions") {
     val cpuExpression = Add(
       Abs(BoundReference(0, IntegerType, nullable = true)),
