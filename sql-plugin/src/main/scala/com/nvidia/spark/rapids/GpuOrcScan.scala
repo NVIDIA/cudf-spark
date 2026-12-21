@@ -2475,6 +2475,9 @@ class MultiFileCloudOrcPartitionReader(
     if (queryUsesInputFile) {
       logDebug("Can't use combine mode because query uses 'input_file_xxx' function(s)")
       false
+    } else if (ignoreCorruptFiles) {
+      logDebug("Can't use combine mode because corrupt files are ignored")
+      false
     } else {
       val canUse = combineConf.combineThresholdSize > 0
       if (!canUse) {
