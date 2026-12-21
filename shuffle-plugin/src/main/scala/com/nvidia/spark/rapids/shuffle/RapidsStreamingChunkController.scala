@@ -28,8 +28,10 @@ import com.nvidia.spark.rapids.shuffle.RapidsStreamingChunkController._
 
 final case class StreamingSliceRange(offset: Long, length: Long)
 
-final case class StreamingPayloadChunk[T <: AutoCloseable](
-    dataBytes: Long, metaBytes: Array[Byte], payload: T) extends AutoCloseable {
+/** The opaque transform record is empty when the payload needs no decoding. */
+final case class StreamingPayloadChunk[T <: AutoCloseable](dataBytes: Long,
+    metaBytes: Array[Byte], payload: T, transformRecordBytes: Array[Byte] = Array.emptyByteArray)
+    extends AutoCloseable {
   require(dataBytes >= 0L && metaBytes != null, s"Invalid chunk: dataBytes=$dataBytes")
   private val closed = new AtomicBoolean(false)
   override def close(): Unit = if (closed.compareAndSet(false, true)) payload.safeClose()
@@ -38,6 +40,7 @@ final case class StreamingPayloadChunk[T <: AutoCloseable](
 final case class StreamingFrame[T <: AutoCloseable](
     partitionId: Int, chunks: Array[StreamingPayloadChunk[T]], alignedOffsets: Array[Long],
     alignedDataBytes: Long, wireMetaBytes: Int, atEnd: Boolean) extends AutoCloseable {
+  def formatVersion: Byte = FRAME_FORMAT_VERSION
   override def close(): Unit = chunks.safeClose()
 }
 
@@ -77,16 +80,18 @@ final class StreamingPartitionFrameCoalescer[T <: AutoCloseable](
   def offer(chunk: StreamingPayloadChunk[T])(emit: StreamingFrame[T] => Unit): Unit =
     closeOnExcept(chunk) { c =>
       ensureOpen()
-      require(c.metaBytes.length <= maxMetaPayloadBytes - CHUNK_META_ENTRY_HEADER_BYTES)
+      require(c.transformRecordBytes != null, "Transform record must not be null")
+      val cMeta = CHUNK_META_ENTRY_HEADER_BYTES.toLong + c.metaBytes.length +
+        c.transformRecordBytes.length
+      require(cMeta <= maxMetaPayloadBytes, s"Chunk metadata exceeds $maxMetaPayloadBytes bytes")
       val cAligned = alignUp(c.dataBytes)
       require(c.dataBytes <= maxFrameBytes && cAligned <= maxFrameBytes)
-      val cMeta = CHUNK_META_ENTRY_HEADER_BYTES + c.metaBytes.length
       if (pendingAligned + cAligned > maxFrameBytes || pendingMeta > maxMetaPayloadBytes - cMeta) {
         closeOnExcept(buildAndReset(atEnd = false))(emit)
       }
       pending += c
       pendingAligned += cAligned
-      pendingMeta += cMeta
+      pendingMeta += cMeta.toInt
       if (pendingAligned >= minFrameBytes || pending.length == maxChunksPerFrame ||
           pendingMeta == maxMetaPayloadBytes) {
         closeOnExcept(buildAndReset(atEnd = false))(emit)
@@ -243,8 +248,9 @@ final class RapidsStreamingChunkController(
 object RapidsStreamingChunkController {
   final val CHUNK_ALIGNMENT_BYTES = 256L
   final val DEFAULT_MAX_CHUNK_BYTES = 32L << 20
-  final val FRAME_HEADER_BYTES = 20
-  final val CHUNK_META_ENTRY_HEADER_BYTES = 16
+  final val FRAME_FORMAT_VERSION: Byte = 1
+  final val FRAME_HEADER_BYTES = 20 + java.lang.Byte.BYTES // format version
+  final val CHUNK_META_ENTRY_HEADER_BYTES = 16 + Integer.BYTES // transform record length
 
   @inline def alignUp(bytes: Long): Long =
     if (bytes <= 0L) 0L else ((bytes - 1L) | (CHUNK_ALIGNMENT_BYTES - 1L)) + 1L

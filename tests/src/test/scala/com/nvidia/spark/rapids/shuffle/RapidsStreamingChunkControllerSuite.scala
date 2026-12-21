@@ -37,25 +37,32 @@ class RapidsStreamingChunkControllerSuite extends AnyFunSuite {
 
   private def chunk(bytes: Long, metaLen: Int = 8): StreamingPayloadChunk[TrackedResource] =
     StreamingPayloadChunk(bytes, new Array[Byte](metaLen), new TrackedResource)
+  private def encoded(bytes: Long, record: Array[Byte]) =
+    StreamingPayloadChunk(bytes, new Array[Byte](8), new TrackedResource, record)
 
   test("computeSliceRanges aligns stride to 256 bytes and handles empty payloads") {
     assertResult(Seq(StreamingSliceRange(0L, 0L)))(computeSliceRanges(0L, 1024L).toSeq)
-    val exp = Seq(StreamingSliceRange(0L, 768L), StreamingSliceRange(768L, 768L),
-      StreamingSliceRange(1536L, 464L))
-    assertResult(exp)(computeSliceRanges(2000L, 1000L).toSeq)
+    assertResult(Seq(StreamingSliceRange(0L, 768L), StreamingSliceRange(768L, 768L),
+      StreamingSliceRange(1536L, 464L)))(computeSliceRanges(2000L, 1000L).toSeq)
     intercept[IllegalArgumentException](computeSliceRanges(-1L, 512L))
   }
 
-  test("even the first chunk must fit; metadata pressure flushes pending fragments") {
-    withResource(new StreamingPartitionFrameCoalescer[TrackedResource](1, 512L, 512L, 4, 32)) { c =>
-      Seq(chunk(513L), chunk(1L, 17)).foreach { bad =>
+  test("chunk limits include the transform length and opaque codec record") {
+    val codec = Array[Byte](1, 2, 3, 4)
+    withResource(new StreamingPartitionFrameCoalescer[TrackedResource](1, 768L, 768L, 4, 56)) { c =>
+      Seq(chunk(769L), chunk(1L, 37), encoded(1L, null), encoded(1L, new Array(29))).foreach { bad =>
         intercept[IllegalArgumentException](c.offer(bad)(_ => fail()))
         assert(bad.payload.closes.get() == 1)
       }
       c.offer(chunk(1L))(_ => fail())
-      val sizes = ArrayBuffer.empty[Int]
-      c.offer(chunk(1L, 16))(frame => withResource(frame)(f => sizes += f.wireMetaBytes))
-      assertResult(Seq(44, 52))(sizes.toSeq)
+      withResource(ArrayBuffer.empty[StreamingFrame[TrackedResource]]) { frames =>
+        c.offer(encoded(1L, codec))(frames += _) // 28 + 32 exceeds the metadata budget
+        c.offer(chunk(1L, 4))(frames += _) // 32 + 24 exactly fills it
+        assertResult(Seq(49, 77))(frames.map(_.wireMetaBytes).toSeq)
+        assert(frames.forall(_.formatVersion == 1))
+        assert(frames.head.chunks.head.transformRecordBytes.isEmpty)
+        assert(frames.last.chunks.head.transformRecordBytes.sameElements(codec))
+      }
     }
   }
 
@@ -64,7 +71,7 @@ class RapidsStreamingChunkControllerSuite extends AnyFunSuite {
       val chunks = Seq(chunk(100L, 4), chunk(0L, 4), chunk(700L, 8))
       chunks.init.foreach(part => c.offer(part)(_ => fail()))
       c.offer(chunks.last)(frame => withResource(frame) { f =>
-        assertResult((3, Seq(0L, -1L, 256L), 1024L, 20 + 3 * 16 + 16, false))(
+        assertResult((3, Seq(0L, -1L, 256L), 1024L, 21 + 3 * 20 + 16, false))(
           (f.partitionId, f.alignedOffsets.toSeq, f.alignedDataBytes, f.wireMetaBytes, f.atEnd))
       })
       assert(chunks.forall(_.payload.closes.get() == 1) && c.flush(atEnd = false).isEmpty)
@@ -103,8 +110,8 @@ class RapidsStreamingChunkControllerSuite extends AnyFunSuite {
 
   test("ten peers cannot exceed the global send limit with metadata-only frames") {
     withResource(new RapidsStreamingChunkController(512L, 512L, 1,
-        maxInFlightChunks = 3, maxInFlightMetaBytes = 4 * 532L)) { ctrl =>
-      val parts = Array.fill(10)(chunk(0L, 496))
+        maxInFlightChunks = 3, maxInFlightMetaBytes = 4 * 533L)) { ctrl =>
+      val parts = Array.fill(10)(chunk(0L, 492))
       withResource(new StreamingPartitionFrameCoalescer[TrackedResource](1, 0L, 512L)) { c =>
         withResource(ArrayBuffer.empty[AutoCloseable]) { sent =>
           parts.zipWithIndex.foreach { case (part, peer) =>
@@ -115,7 +122,7 @@ class RapidsStreamingChunkControllerSuite extends AnyFunSuite {
             }
             if (peer < 3) dispatch() else intercept[TimeoutException](dispatch())
           }
-          assertResult((3, 0L, 3 * 532L))(
+          assertResult((3, 0L, 3 * 533L))(
             (ctrl.totalChunksInFlight, ctrl.totalBytesInFlight, ctrl.totalMetaBytesInFlight))
           assert(parts.take(3).forall(_.payload.closes.get == 0))
           assert(parts.drop(3).forall(_.payload.closes.get == 1))
@@ -133,20 +140,19 @@ class RapidsStreamingChunkControllerSuite extends AnyFunSuite {
     intercept[IllegalArgumentException](
       new RapidsStreamingChunkController(maxInFlightMetaBytes = 0L))
     withResource(new RapidsStreamingChunkController(512L, 512L, 1,
-        maxInFlightMetaBytes = 64L)) { ctrl =>
-      Seq(-1, 65).foreach { n =>
-        intercept[IllegalArgumentException](ctrl.tryAcquireCredit(1L, 0L, n))
-      }
+        maxInFlightMetaBytes = 72L)) { ctrl =>
+      intercept[IllegalArgumentException](ctrl.tryAcquireCredit(1L, 0L, -1))
+      intercept[IllegalArgumentException](ctrl.tryAcquireCredit(1L, 0L, 73))
       withResource(new StreamingPartitionFrameCoalescer[TrackedResource](1, 512L, 512L)) { c =>
         ctrl.dispatchWithCredit(1L, c.flush(atEnd = true).get, 0L) { (end, lease) =>
           withResource(Seq[AutoCloseable](end, lease)) { _ =>
-            assertResult(20L)(ctrl.totalMetaBytesInFlight)
-            assert(ctrl.tryAcquireCredit(2L, 0L, 45).isEmpty)
-            val mixed = chunk(511L)
+            assertResult(21L)(ctrl.totalMetaBytesInFlight)
+            assert(ctrl.tryAcquireCredit(2L, 0L, 52).isEmpty)
+            val mixed = encoded(511L, Array[Byte](1, 2))
             c.offer(mixed) { frame =>
               ctrl.dispatchWithCredit(2L, frame, 0L) { (f, l) =>
                 withResource(Seq[AutoCloseable](f, l)) { _ =>
-                  assertResult((512L, 64L))(ctrl.totalBytesInFlight -> ctrl.totalMetaBytesInFlight)
+                  assertResult((512L, 72L))(ctrl.totalBytesInFlight -> ctrl.totalMetaBytesInFlight)
                   assert(ctrl.tryAcquireCredit(3L, 1L).isEmpty)
                 }
               }
@@ -207,7 +213,7 @@ class RapidsStreamingChunkControllerSuite extends AnyFunSuite {
       intercept[IllegalArgumentException](c.tryAcquireCredit(1L, 513L))
       val held = c.acquireCredit(1L, 0L, 100L)
       assert(c.tryAcquireCredit(1L, 0L).isEmpty)
-      def frame(size: Long) = StreamingFrame(0, Array(chunk(size)), Array(0L), size, 44, false)
+      def frame(size: Long) = StreamingFrame(0, Array(chunk(size)), Array(0L), size, 49, false)
       val tFrame = frame(512L)
       intercept[TimeoutException](c.dispatchWithCredit(1L, tFrame, timeoutMs = 30L)((_, _) => ()))
       assertResult(1)(tFrame.chunks.head.payload.closes.get())
