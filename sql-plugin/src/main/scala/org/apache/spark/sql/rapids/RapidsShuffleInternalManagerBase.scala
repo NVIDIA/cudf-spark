@@ -16,7 +16,7 @@
 
 package org.apache.spark.sql.rapids
 
-import java.io.{IOException, OutputStream}
+import java.io.{InputStream, IOException, OutputStream}
 import java.util.concurrent.{Callable, CompletableFuture, ConcurrentHashMap, ConcurrentLinkedQueue,
   ExecutionException, Executors, ExecutorService, Future, FutureTask, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
@@ -34,6 +34,7 @@ import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.jni.kudo.OpenByteArrayOutputStream
 import com.nvidia.spark.rapids.shuffle.{CatalogShuffleRequestHandler, RapidsShuffleServer, RapidsShuffleTransport}
 import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
+import org.apache.commons.io.IOUtils
 
 import org.apache.spark.{InterruptibleIterator, MapOutputTracker, ShuffleDependency, SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.executor.ShuffleWriteMetrics
@@ -345,6 +346,52 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     quotaToRelease: AtomicLong)
 
   /**
+   * Opens a stream for one partition's data. With IO encryption, the shuffle reader decrypts
+   * each block as a single stream, so a partition's data must be one encrypted stream rather
+   * than a concatenation of separately encrypted pieces. Only call this for a partition with
+   * data: the encrypted stream writes its initialization vector as soon as it is opened.
+   */
+  private def openPartitionStream(writer: ShuffleMapOutputWriter, partitionId: Int):
+      OutputStream = {
+    closeOnExcept(writer.getPartitionWriter(partitionId).openStream()) { os =>
+      blockManager.serializerManager.wrapForEncryption(os)
+    }
+  }
+
+  /**
+   * Reads the next `length` bytes of a partial file. With IO encryption, wrap it with
+   * `SerializerManager.wrapForEncryption` to decrypt one partition's segment of that file.
+   */
+  private class PartialFileSegmentInputStream(
+      handle: SpillablePartialFileHandle,
+      length: Long,
+      partitionId: Int,
+      partialFileIndex: Int) extends InputStream {
+    private var remaining = length
+
+    override def read(): Int = {
+      val b = new Array[Byte](1)
+      if (read(b, 0, 1) == -1) -1 else b(0) & 0xFF
+    }
+
+    override def read(b: Array[Byte], off: Int, len: Int): Int = {
+      if (remaining == 0) {
+        -1
+      } else if (len == 0) {
+        0
+      } else {
+        val bytesRead = handle.read(b, off, math.min(len.toLong, remaining).toInt)
+        if (bytesRead <= 0) {
+          throw new IOException(s"EOF reading partition $partitionId from partial file " +
+            s"$partialFileIndex, expected $length bytes, got ${length - remaining}")
+        }
+        remaining -= bytesRead
+        bytesRead
+      }
+    }
+  }
+
+  /**
    * Cooperatively writes one GPU batch without occupying a merger thread while waiting for work.
    * At most one step is scheduled for this merger. A step drains all currently ready records and
    * yields when it reaches an empty queue or an unfinished compression future.
@@ -420,11 +467,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
               writer.getPartitionWriter(currentPartitionToWrite).openStream().close()
               currentPartitionToWrite += 1
             case ReadyRecord(recordQueue) =>
-              if (outputStream == null) {
-                outputStream = writer.getPartitionWriter(currentPartitionToWrite).openStream()
-              }
               writeRecord(recordQueue)
             case FinishedPartition =>
+              if (outputStream == null) {
+                // No record of this partition had bytes, so it stays empty.
+                writer.getPartitionWriter(currentPartitionToWrite).openStream().close()
+              }
               closeOutputStream()
               partitionRecords.remove(currentPartitionToWrite)
               currentPartitionToWrite += 1
@@ -489,6 +537,11 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         record = queue.peek().get()
         buffer = record.buffer
         if (record.compressedSize > 0) {
+          // Opened at the first bytes, since an encrypted stream writes its IV when opened and
+          // the threaded reader rejects a non-empty block with no batch.
+          if (outputStream == null) {
+            outputStream = openPartitionStream(writer, currentPartitionToWrite)
+          }
           outputStream.write(buffer.getBuf, 0, record.compressedSize.toInt)
         }
         queue.poll()
@@ -521,22 +574,27 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     }
 
     private def fail(t: Throwable): Unit = {
-      closeOutputStreamQuietly()
-      completionFuture.completeExceptionally(t)
-      // Signal the limiter so any producer blocked in acquireOrBlock wakes up and
-      // throws, allowing the write loop to exit and cleanupBatch to release all quotas.
-      limiter.signalFailure(t)
-      // Also release quota for already-completed futures that writeRecord will never see.
-      partitionRecords.values().asScala.foreach { recordQueue =>
-        recordQueue.forEach { future =>
-          if (future != null && future.isDone && !future.isCancelled) {
-            try {
-              val toRelease = future.get().quotaToRelease.getAndSet(0)
-              if (toRelease > 0) {
-                limiter.release(toRelease)
+      try {
+        // Closing an encrypting stream flushes it, so it can throw an Error that the quiet
+        // close does not catch. Fail the batch regardless.
+        closeOutputStreamQuietly()
+      } finally {
+        completionFuture.completeExceptionally(t)
+        // Signal the limiter so any producer blocked in acquireOrBlock wakes up and
+        // throws, allowing the write loop to exit and cleanupBatch to release all quotas.
+        limiter.signalFailure(t)
+        // Also release quota for already-completed futures that writeRecord will never see.
+        partitionRecords.values().asScala.foreach { recordQueue =>
+          recordQueue.forEach { future =>
+            if (future != null && future.isDone && !future.isCancelled) {
+              try {
+                val toRelease = future.get().quotaToRelease.getAndSet(0)
+                if (toRelease > 0) {
+                  limiter.release(toRelease)
+                }
+              } catch {
+                case _: Exception => // quota was released in the compression catch block
               }
-            } catch {
-              case _: Exception => // quota was released in the compression catch block
             }
           }
         }
@@ -730,8 +788,6 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
 
     // Track timing for metrics
     val writeStartTime = System.nanoTime()
-    // Track total written size (compressed size)
-    val totalCompressedSize = new AtomicLong(0L)
     var waitTimeOnLimiterNs: Long = 0L
     var inputFetchTimeNs: Long = 0L
 
@@ -837,8 +893,9 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                 // The buffer is closed by the merger thread after writing to disk.
                 val buffer = new OpenByteArrayOutputStream()
 
-                // Serialize + compress + encryption to memory buffer
-                val compressedOutputStream = blockManager.serializerManager.wrapStream(
+                // Serialize + compress to memory buffer. IO encryption is applied once per
+                // partition where records are written out (see openPartitionStream).
+                val compressedOutputStream = blockManager.serializerManager.wrapForCompression(
                   ShuffleBlockId(shuffleId, mapId, reducePartitionId), buffer)
 
                 val serializationStream = serializerInstance.serializeStream(
@@ -848,9 +905,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                   serializer.writeValue(value.asInstanceOf[Any])
                 }
 
-                // Track total written data size (compressed size)
                 val compressedSize = buffer.getCount.toLong
-                totalCompressedSize.addAndGet(compressedSize)
 
                 // Release excess quota immediately after compression.
                 // Data is now in OpenByteArrayOutputStream (heap), only need to hold
@@ -967,9 +1022,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         }
       }
 
-      // Update write metrics (except writeTime which is calculated at the end)
+      // Update write metrics (bytesWritten and writeTime are known once the output is final)
       writeMetrics.incRecordsWritten(recordsWritten)
-      writeMetrics.incBytesWritten(totalCompressedSize.get())
       limiterWaitTimeMetric.foreach(_ += waitTimeOnLimiterNs)
       serializationWaitTimeMetric.foreach(_ += totalSerializationWaitTimeNs)
       inputFetchTimeMetric.foreach(_ += inputFetchTimeNs)
@@ -1028,8 +1082,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       // Handle final output
       val mtCatalog = GpuShuffleEnv.getMultithreadedCatalog
 
-      val result = mtCatalog match {
+      // bytesWritten counts the bytes this attempt wrote to its output, initialization vectors
+      // included under IO encryption, as Spark's shuffle writers do.
+      val (result, bytesWritten) = mtCatalog match {
         case Some(catalog) =>
+          // The catalog may keep an earlier attempt's output, so count this attempt's files.
+          val partialFileBytes = partialFiles.map(_.partitionLengths.sum).sum
           // Store data in MultithreadedShuffleBufferCatalog instead of merging.
           // Hand off ownership atomically against concurrent stop(false) so abort() cannot close
           // published handles and a stopped writer cannot publish aborted handles.
@@ -1038,10 +1096,10 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
             storePartialFilesInCatalog(catalog, partialFiles.toSeq)
           }
           handlesTransferred = true
-          lengths
+          (lengths, partialFileBytes)
         case None =>
           // Fallback to original merge behavior
-          if (isMultiBatch) {
+          val lengths = if (isMultiBatch) {
             // Multi-batch: create NEW writer for final merge
             val finalMergeWriter = shuffleExecutorComponents.createMapOutputWriter(
               shuffleId,
@@ -1056,13 +1114,15 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
             }
 
             // mergePartialFiles closes handles in its finally block
-            val lengths = mergePartialFiles(partialFiles.toSeq, finalMergeWriter)
+            val mergedLengths = mergePartialFiles(partialFiles.toSeq, finalMergeWriter)
             handlesTransferred = true
-            lengths
+            mergedLengths
           } else {
             getPartitionLengths
           }
+          (lengths, lengths.sum)
       }
+      writeMetrics.incBytesWritten(bytesWritten)
 
       // Update write time: total time from start minus input fetch time
       val totalWriteTime = System.nanoTime() - writeStartTime
@@ -1130,40 +1190,36 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
    *   partition 1 data from partial file 0
    *   partition 1 data from partial file 1
    *   ...
+   *
+   * With IO encryption, each partial file's segment is a separate encrypted stream. They are
+   * decrypted and the merged partition is encrypted once, as Spark's
+   * UnsafeShuffleWriter.mergeSpillsWithFileStream does.
    */
   private def mergePartialFiles(
       partialFiles: Seq[PartialFile],
       finalWriter: ShuffleMapOutputWriter): Array[Long] = {
 
+    val serializerManager = blockManager.serializerManager
     try {
+      val temp = new Array[Byte](fileBufferSize)
       // For each partition, copy data from all partial files in order
       // Note: Each partial file is read sequentially from beginning to end,
       // so no need to reset read position between partitions
       (0 until numPartitions).foreach { partitionId =>
-        val partWriter = finalWriter.getPartitionWriter(partitionId)
+        val segments = partialFiles.zipWithIndex.filter { case (partialFile, _) =>
+          partialFile.partitionLengths(partitionId) > 0
+        }
 
-        withResource(partWriter.openStream()) { os =>
-          partialFiles.foreach { partialFile =>
-            val partitionLength = partialFile.partitionLengths(partitionId)
-            if (partitionLength > 0) {
-              val handle = partialFile.handle
-
-              // Read partition data sequentially
+        if (segments.isEmpty) {
+          finalWriter.getPartitionWriter(partitionId).openStream().close()
+        } else {
+          withResource(openPartitionStream(finalWriter, partitionId)) { os =>
+            segments.foreach { case (partialFile, partialFileIndex) =>
               // No reset needed - handle maintains read position automatically
-              val temp = new Array[Byte](fileBufferSize)
-              var remaining = partitionLength
-              while (remaining > 0) {
-                val bytesToRead = math.min(remaining, temp.length).toInt
-                val bytesRead = handle.read(temp, 0, bytesToRead)
-                if (bytesRead > 0) {
-                  os.write(temp, 0, bytesRead)
-                  remaining -= bytesRead
-                } else {
-                  throw new IOException(
-                    s"EOF reading partition $partitionId " +
-                      s"from partial file ${partialFiles.indexOf(partialFile)}, " +
-                      s"expected $partitionLength bytes, got ${partitionLength - remaining}")
-                }
+              val segment = new PartialFileSegmentInputStream(partialFile.handle,
+                partialFile.partitionLengths(partitionId), partitionId, partialFileIndex)
+              withResource(serializerManager.wrapForEncryption(segment)) { in =>
+                IOUtils.copyLarge(in, os, temp)
               }
             }
           }

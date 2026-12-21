@@ -487,7 +487,7 @@ After all records processed:
 │  │ Step 2: Writer Thread Pool (for each task, parallel)                │    │
 │  │                                                                     │    │
 │  │   1. Get/create buffer for this partition                           │    │
-│  │   2. Wrap buffer with SerializerManager (compression + encryption)  │    │
+│  │   2. Wrap buffer with SerializerManager compression (no encryption) │    │
 │  │   3. Serialize key + value to buffer                                │    │
 │  │   4. Return (uncompressedSize, compressedSize)                      │    │
 │  └─────────────────────────────────────────────────────────────────────┘    │
@@ -498,6 +498,7 @@ After all records processed:
 │  │                                                                     │    │
 │  │   1. Drain ready futures from the head of the partition queue       │    │
 │  │   2. Incrementally write buffer content to OutputStream             │    │
+│  │      (IO encryption: one encrypted stream per non-empty partition)  │    │
 │  │   3. Release limiter for each completed future                      │    │
 │  │   4. Yield when the next future or producer work is not ready       │    │
 │  │   5. Reschedule on enqueue, future completion, or finalization      │    │
