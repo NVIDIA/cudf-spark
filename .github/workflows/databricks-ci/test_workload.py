@@ -1522,6 +1522,41 @@ sys.exit(1)
             self.assertNotIn(leak, rendered_xml)
         self.assertIn("AssertionError: visible after block", rendered_xml)
 
+        # Complete oversized (>4096 B) benign pytest row dumps must not hide later assertions,
+        # while >4096 B secret openers still suppress their multiline block.
+        huge_row = "row = [" + ("a" * 5000) + "]"
+        huge_secret_open = "token = '" + ("x" * 5000)
+        oversized_items = [
+            (
+                "integration_tests.src.main.python.parquet_test::test_huge_row",
+                "failure",
+                "AssertionError",
+                "AssertionError: mismatch",
+                f"def test_huge_row():\n{huge_row}\nE       assert gpu_val == cpu_val\n"
+                "integration_tests/src/main/python/parquet_test.py:88: AssertionError",
+            ),
+            (
+                "integration_tests.src.main.python.parquet_test::test_huge_secret_open",
+                "failure",
+                "AssertionError",
+                "AssertionError: auth failed",
+                f"{huge_secret_open}\nsecret-after-huge-opener\n'\n"
+                "E       assert status == 200\n"
+                "integration_tests/src/main/python/parquet_test.py:99: AssertionError",
+            ),
+        ]
+        oversized_summary = driver._format_junit_failure_summary([("pytest (CI_PART1)", oversized_items)])
+        (self.tmp / "junit_failures.txt").write_text(oversized_summary, encoding="utf-8")
+        snap_big = snapshot(self.tmp, True, False)
+        with redirect_stdout(io.StringIO()) as out_big:
+            workload.report_console(snap_big, "test", 1)
+        rendered_big = out_big.getvalue()
+        self.assertIn("E       assert gpu_val == cpu_val", rendered_big)
+        self.assertIn("integration_tests/src/main/python/parquet_test.py:88: AssertionError", rendered_big)
+        self.assertNotIn("secret-after-huge-opener", rendered_big)
+        self.assertIn("E       assert status == 200", rendered_big)
+        self.assertIn("integration_tests/src/main/python/parquet_test.py:99: AssertionError", rendered_big)
+
 
 if __name__ == "__main__":
     unittest.main()

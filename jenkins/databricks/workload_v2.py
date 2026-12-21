@@ -296,7 +296,7 @@ def _strip_private_blocks(lines):
             continue
         if armor:
             continue
-        if len(line.encode("utf-8")) > 4096 or _PRIVATE_TRUNCATED.fullmatch(line):
+        if _PRIVATE_TRUNCATED.fullmatch(line):
             clipped = True
             continue
         if until is not None:
@@ -332,6 +332,10 @@ def _strip_private_blocks(lines):
         if clipped and (not _PRIVATE_RECORD.match(line) or _PRIVATE_ENCODED_RECORD.fullmatch(line)):
             continue
         clipped = False
+        if len(line.encode("utf-8")) > 4096:
+            # Complete oversized non-secret line (e.g. bulky pytest Row dump): omit it without
+            # poisoning later assertions, since all secret/trace checks already ran on the full line.
+            continue
         kept.append(line.rstrip())
     return kept
 
