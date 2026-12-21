@@ -50,7 +50,8 @@ class RapidsStreamingChunkControllerSuite extends AnyFunSuite {
   test("chunk limits include the transform length and opaque codec record") {
     val codec = Array[Byte](1, 2, 3, 4)
     withResource(new StreamingPartitionFrameCoalescer[TrackedResource](1, 768L, 768L, 4, 56)) { c =>
-      Seq(chunk(769L), chunk(1L, 37), encoded(1L, null), encoded(1L, new Array(29))).foreach { bad =>
+      val invalid = Seq(chunk(769L), chunk(1L, 37), encoded(1L, null), encoded(1L, new Array(29)))
+      invalid.foreach { bad =>
         intercept[IllegalArgumentException](c.offer(bad)(_ => fail()))
         assert(bad.payload.closes.get() == 1)
       }
