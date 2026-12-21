@@ -14,10 +14,11 @@
 
 import pytest
 
-from asserts import assert_gpu_and_cpu_are_equal_collect
 from conftest import is_databricks_runtime
 from spark_session import (
     is_spark_35x,
+    is_spark_40x,
+    is_spark_41x,
     spark_version_tuple,
     with_cpu_session,
     with_gpu_session,
@@ -163,7 +164,15 @@ EXPECTED_VALID_PREFIX_VALUES = {
 }
 
 
-def _has_spark_3510_parquet_hardening():
+def _has_spark_parquet_page_hardening():
+    version = spark_version_tuple()
+    return ((is_spark_35x() and version >= (3, 5, 10))
+            or (is_spark_40x() and version >= (4, 0, 5))
+            or (is_spark_41x() and version >= (4, 1, 4))
+            or version >= (4, 2, 1))
+
+
+def _has_spark_3510_rle_run_count_hardening():
     return is_spark_35x() and spark_version_tuple() >= (3, 5, 10)
 
 
@@ -227,11 +236,7 @@ def _cpu_read_conf(v1_enabled_list="parquet", ignore_corrupt_files=False, extra=
 
 
 def _is_decode_rejection(message):
-    return (
-        "CudfException" in message
-        or "ParquetDecodingException" in message
-        or "Error when processing path" in message
-    )
+    return "CudfException" in message or "ParquetDecodingException" in message
 
 
 def _assert_not_timeout_or_fallback(message):
@@ -286,10 +291,13 @@ def test_malformed_parquet_page_catalog_complete():
 
 @pytest.mark.spark_job_timeout(seconds=READ_TIMEOUT_SECONDS)
 @pytest.mark.skipif(
-    not _has_spark_3510_parquet_hardening(),
-    reason="Spark 3.5.10 introduced strict vectorized Parquet page validation")
+    not _has_spark_parquet_page_hardening(),
+    reason="Spark 3.5.10+/4.0.5+/4.1.4+/4.2.1+ introduced strict vectorized Parquet page validation")
 @pytest.mark.parametrize("case_name", ALL_MALFORMED_CASES)
 def test_cpu_rejects_malformed_parquet_page(spark_tmp_path, case_name):
+    if (case_name == "rle_run_exceeds_page_value_count"
+            and not _has_spark_3510_rle_run_count_hardening()):
+        pytest.skip("Only Spark 3.5.10+ rejects RLE runs exceeding page value count")
     data_path = f"{spark_tmp_path}/{case_name}.parquet"
     _write_case(data_path, case_name)
     with pytest.raises(Exception, match="ParquetDecodingException"):
@@ -332,8 +340,8 @@ def test_gpu_rejects_malformed_parquet_page_v1_v2_and_footer(
 
 @pytest.mark.spark_job_timeout(seconds=READ_TIMEOUT_SECONDS)
 @pytest.mark.skipif(
-    not _has_spark_3510_parquet_hardening(),
-    reason="Spark 3.5.10 introduced strict vectorized Parquet skip validation")
+    not _has_spark_parquet_page_hardening(),
+    reason="Spark 3.5.10+/4.0.5+/4.1.4+/4.2.1+ introduced strict vectorized Parquet skip validation")
 @pytest.mark.parametrize("case_name", SKIP_CASES)
 def test_cpu_rejects_malformed_parquet_skip_path(spark_tmp_path, case_name):
     data_path = f"{spark_tmp_path}/{case_name}.parquet"
@@ -409,10 +417,13 @@ def test_ignore_corrupt_files_preserves_valid_file_rows(
 
     assert [row["value"] for row in gpu_rows] == expected_valid
 
-    if _has_spark_3510_parquet_hardening():
-        assert_gpu_and_cpu_are_equal_collect(
-            lambda spark: spark.read.parquet(data_dir),
-            conf=conf)
+    if _has_spark_parquet_page_hardening():
+        cpu_rows = with_cpu_session(
+            lambda spark: spark.read.parquet(data_dir).collect(),
+            conf=_cpu_read_conf(
+                v1_enabled_list=v1_enabled_list,
+                ignore_corrupt_files=True))
+        assert [row["value"] for row in cpu_rows] == expected_valid
 
 
 @pytest.mark.spark_job_timeout(seconds=READ_TIMEOUT_SECONDS)
@@ -421,30 +432,133 @@ def test_ignore_corrupt_files_preserves_valid_file_rows(
     reason="Databricks does not support ignoreCorruptFiles")
 @pytest.mark.parametrize("reader_type", READER_TYPES)
 @pytest.mark.parametrize("case_name", REPRESENTATIVE_FAMILY_CASE_PARAMS)
-def test_valid_page_before_malformed_page(spark_tmp_path, case_name, reader_type):
-    data_path = f"{spark_tmp_path}/multipage_{case_name}_{reader_type}.parquet"
+def test_ignore_corrupt_files_same_partition_preserves_valid_file_rows(
+        spark_tmp_path, case_name, reader_type):
+    data_dir = f"{spark_tmp_path}/mixed_same_part_{case_name}_{reader_type}"
+    _write_valid_file(f"{data_dir}/part-00000-valid.parquet", case_name)
+    _write_case(f"{data_dir}/part-00001-malformed.parquet", case_name)
+
+    single_partition_conf = {
+        "spark.sql.files.openCostInBytes": "0",
+        "spark.sql.files.maxPartitionNum": "1",
+    }
+    assert with_cpu_session(
+        lambda spark: spark.read.parquet(data_dir).rdd.getNumPartitions(),
+        conf=_cpu_read_conf(ignore_corrupt_files=True, extra=single_partition_conf)) == 1
+
+    conf = _gpu_read_conf(
+        reader_type=reader_type,
+        ignore_corrupt_files=True,
+        extra={
+            "spark.sql.parquet.enableVectorizedReader": "true",
+            **single_partition_conf,
+        })
+
+    defect = _KNOWN_DIRECT_GPU_DEFECTS.get(case_name)
+    expected_valid = _expected_valid_values(case_name)
+    expect_combine_drop = defect is None and reader_type in ("MULTITHREADED", "COALESCING")
+
+    try:
+        gpu_rows = with_gpu_session(
+            lambda spark: spark.read.parquet(data_dir).collect(),
+            conf=conf)
+    except Exception as exc:
+        message = str(exc)
+        _assert_not_timeout_or_fallback(message)
+        if defect is not None and defect[0] == "exception" and defect[1] in message:
+            pytest.xfail(defect[2])
+        raise
+
+    if defect is not None:
+        kind, expected, reason = defect
+        if kind == "row_count" and len(gpu_rows) == expected + len(expected_valid):
+            pytest.xfail(reason)
+        if [row["value"] for row in gpu_rows] == expected_valid:
+            pytest.fail(
+                f"Known GPU defect for {case_name} under same-partition ignoreCorruptFiles=true "
+                "appears fixed; remove it from known defects")
+
+    if expect_combine_drop:
+        if gpu_rows == []:
+            pytest.xfail(
+                "MULTITHREADED/COALESCING combine mode drops valid file rows in the same "
+                "partition under ignoreCorruptFiles=true; "
+                "see https://github.com/NVIDIA/cudf-spark/issues/17620")
+        if [row["value"] for row in gpu_rows] == expected_valid:
+            pytest.fail(
+                f"Known combine-mode defect for {case_name} ({reader_type}) under same-partition "
+                "ignoreCorruptFiles=true appears fixed; remove the #17620 xfail")
+
+    assert [row["value"] for row in gpu_rows] == expected_valid
+
+    if _has_spark_parquet_page_hardening():
+        cpu_rows = with_cpu_session(
+            lambda spark: spark.read.parquet(data_dir).collect(),
+            conf=_cpu_read_conf(ignore_corrupt_files=True, extra=single_partition_conf))
+        assert [row["value"] for row in cpu_rows] == expected_valid
+
+
+@pytest.mark.spark_job_timeout(seconds=READ_TIMEOUT_SECONDS)
+@pytest.mark.parametrize(
+    "ignore_corrupt_files",
+    [
+        pytest.param(False, id="raised"),
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                is_databricks_runtime(),
+                reason="Databricks does not support ignoreCorruptFiles"),
+            id="ignored"),
+    ],
+)
+@pytest.mark.parametrize("reader_type", READER_TYPES)
+@pytest.mark.parametrize("case_name", REPRESENTATIVE_FAMILY_CASE_PARAMS)
+def test_valid_page_before_malformed_page(
+        spark_tmp_path, case_name, reader_type, ignore_corrupt_files):
+    data_path = (
+        f"{spark_tmp_path}/multipage_{case_name}_{reader_type}_{ignore_corrupt_files}.parquet"
+    )
     _write_valid_then_malformed(data_path, case_name)
 
     expected_valid = _expected_valid_values(case_name)
     defect = _KNOWN_DIRECT_GPU_DEFECTS.get(case_name)
 
-    # With ignoreCorruptFiles=false, GPU must fail fast during decode on the second page.
-    _assert_gpu_rejects_decode(
-        lambda spark: spark.read.parquet(data_path).collect(),
-        conf=_gpu_read_conf(reader_type=reader_type, ignore_corrupt_files=False),
-        case_name=case_name,
-        defect=defect,
-        row_count_offset=len(expected_valid))
+    if not ignore_corrupt_files:
+        # With ignoreCorruptFiles=false, GPU must fail fast during decode on the second page.
+        _assert_gpu_rejects_decode(
+            lambda spark: spark.read.parquet(data_path).collect(),
+            conf=_gpu_read_conf(reader_type=reader_type, ignore_corrupt_files=False),
+            case_name=case_name,
+            defect=defect,
+            row_count_offset=len(expected_valid))
+        return
 
     # With ignoreCorruptFiles=true, GPU skips the corrupt single-chunk file at
     # row-group/chunk decode granularity and does not return corrupted rows from
     # the malformed second page.
-    gpu_rows = with_gpu_session(
-        lambda spark: spark.read.parquet(data_path).collect(),
-        conf=_gpu_read_conf(reader_type=reader_type, ignore_corrupt_files=True))
+    try:
+        gpu_rows = with_gpu_session(
+            lambda spark: spark.read.parquet(data_path).collect(),
+            conf=_gpu_read_conf(reader_type=reader_type, ignore_corrupt_files=True))
+    except Exception as exc:
+        message = str(exc)
+        _assert_not_timeout_or_fallback(message)
+        if defect is not None and defect[0] == "exception" and defect[1] in message:
+            pytest.xfail(defect[2])
+        raise
+
+    if defect is not None:
+        kind, expected, reason = defect
+        if kind == "row_count" and len(gpu_rows) == expected + len(expected_valid):
+            pytest.xfail(reason)
+        if gpu_rows == []:
+            pytest.fail(
+                f"Known GPU defect for {case_name} under multi-page ignoreCorruptFiles=true "
+                "appears fixed; remove it from known defects")
+
     assert gpu_rows == []
 
-    if _has_spark_3510_parquet_hardening():
+    if _has_spark_parquet_page_hardening():
         cpu_rows = with_cpu_session(
             lambda spark: spark.read.parquet(data_path).collect(),
             conf=_cpu_read_conf(

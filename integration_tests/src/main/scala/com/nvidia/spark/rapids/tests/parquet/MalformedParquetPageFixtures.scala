@@ -316,7 +316,7 @@ object MalformedParquetPageFixtures {
       session: SparkSession,
       schema: MessageType,
       path: Path)(body: ParquetFileWriter => T): T = {
-    val delegate = HadoopOutputFile.fromPath(path, session.sparkContext.hadoopConfiguration)
+    val delegate = HadoopOutputFile.fromPath(path, session.sessionState.newHadoopConf())
     var stream: PositionOutputStream = null
     val trackedOutput = new OutputFile {
       override def create(blockSizeHint: Long): PositionOutputStream = {
@@ -369,7 +369,7 @@ object MalformedParquetPageFixtures {
 
   private def prepareOutputPath(session: SparkSession, outputPath: String): Path = {
     val path = new Path(outputPath)
-    val conf = session.sparkContext.hadoopConfiguration
+    val conf = session.sessionState.newHadoopConf()
     val fileSystem = path.getFileSystem(conf)
     if (path.getParent != null) {
       fileSystem.mkdirs(path.getParent)

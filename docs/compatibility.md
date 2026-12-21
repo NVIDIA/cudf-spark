@@ -516,26 +516,34 @@ values occurring before the transition between the Julian and Gregorian calendar
 When writing `spark.sql.legacy.parquet.datetimeRebaseModeInWrite` is currently ignored as described
 [here](https://github.com/NVIDIA/cudf-spark/issues/144).
 
-Starting with Spark 3.5.10 in the Spark 3.5 line, the CPU vectorized reader rejects malformed
+Starting with Spark 3.5.10, 4.0.5, 4.1.4, and 4.2.1, the CPU vectorized reader rejects malformed
 Parquet data pages across `DELTA_BINARY_PACKED`, `RLE`/bit-packed, `DELTA_BYTE_ARRAY`,
-`DELTA_LENGTH_BYTE_ARRAY`, and `PLAIN` encodings with `ParquetDecodingException`. The GPU reader
-uses libcudf decoders, which differ on malformed pages as follows:
+`DELTA_LENGTH_BYTE_ARRAY`, and `PLAIN` encodings with `ParquetDecodingException` (Spark 4.0.5+,
+4.1.4+, and 4.2.1+ still accept legacy fastparquet extra bit-packed groups within available page
+bytes and `RLE` runs exceeding `pageValueCount`). The GPU reader uses libcudf decoders, which
+differ on malformed pages as follows:
 
 - `DELTA_BINARY_PACKED` invalid headers, `DELTA_BYTE_ARRAY` invalid prefix lengths or mismatched
   prefix/suffix counts, `DELTA_LENGTH_BYTE_ARRAY` pages with fewer lengths than declared values,
   and `PLAIN` `BINARY` negative or out-of-page lengths are rejected during GPU decoding with a
   `CudfException` instead of `ParquetDecodingException`. With `spark.sql.files.ignoreCorruptFiles=true`,
   the GPU reader skips the corrupt chunk and remaining content in that file (retaining valid files
-  in the same scan as well as any earlier row-group chunks already emitted before the corrupt
-  chunk), whereas the CPU reader may retain rows already decoded from earlier valid pages within
-  the same row group.
+  in separate partitions or under `PERFILE`, as well as any earlier row-group chunks already
+  emitted before the corrupt chunk), whereas the CPU reader may retain rows already decoded from
+  earlier valid pages within the same row group. However, when a valid file and a corrupt file
+  share a partition under `MULTITHREADED` or `COALESCING` with combine mode enabled, combine mode
+  can merge both files into a single buffer and drop the valid file's rows as well
+  ([#17620](https://github.com/NVIDIA/cudf-spark/issues/17620)).
 - `RLE` / bit-packed pages: fastparquet releases before 2026.9.0 can write a bit-packed run that
   declares more groups than are needed to encode a nullable page when the value count is a multiple
-  of eight (fastparquet writes NaN as null by default). Spark 4.x and the non-vectorized reader
-  accept these files, and the GPU reader currently accepts oversized `RLE`/bit-packed group counts
-  and runs as well (returning rows under both `ignoreCorruptFiles=false` and `true`). In addition,
-  a truncated `RLE` varint header can hang GPU decoding
-  ([#17613](https://github.com/NVIDIA/cudf-spark/issues/17613)).
+  of eight (fastparquet writes NaN as null by default). Spark 4.0.5+, 4.1.4+, and 4.2.1+ still
+  accept these legacy fastparquet extra groups within available page bytes and `RLE` runs exceeding
+  `pageValueCount`, while rejecting overflowing or out-of-bytes bit-packed group counts and
+  truncated varints (`SPARK-59832`); Spark 3.5.10 rejects legacy fastparquet files too, whereas the
+  non-vectorized reader accepts them. The GPU reader currently accepts overflowing/out-of-bytes
+  bit-packed group counts and oversized `RLE` runs as well (returning rows under both
+  `ignoreCorruptFiles=false` and `true`). In addition, a truncated `RLE` varint header can hang GPU
+  decoding ([#17613](https://github.com/NVIDIA/cudf-spark/issues/17613)).
 - `DELTA_LENGTH_BYTE_ARRAY` negative or oversized value lengths are not rejected during GPU
   decoding: oversized lengths silently return rows, while negative lengths can fail downstream in
   `ColumnarToRow` with `NegativeArraySizeException` (bypassing `ignoreCorruptFiles=true`) or return
