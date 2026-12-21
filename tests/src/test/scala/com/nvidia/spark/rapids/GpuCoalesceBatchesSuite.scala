@@ -39,8 +39,10 @@ import org.apache.arrow.vector.types.{DateUnit, FloatingPointPrecision, TimeUnit
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType}
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.catalyst.expressions.ExprId
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Attribute, ExprId}
+import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.columnar.{DefaultCachedBatchSerializer, InMemoryRelation,
   InMemoryTableScanExec}
 import org.apache.spark.sql.execution.metric.SQLMetric
@@ -53,6 +55,35 @@ import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch}
 
 class GpuCoalesceBatchesSuite extends SparkQueryCompareTestSuite {
   val rapidsConf = new RapidsConf(Map.empty[String, String])
+
+  private case class RowsOnlyExec(counts: Seq[Int]) extends LeafExecNode {
+    override def output: Seq[Attribute] = Nil
+    override def supportsColumnar: Boolean = true
+    override protected def doExecute(): RDD[InternalRow] =
+      throw new UnsupportedOperationException("Columnar only")
+    override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
+      sparkContext.parallelize(counts, 1).map(n => new ColumnarBatch(Array.empty, n))
+  }
+
+  test("rows-only coalescing respects the batch row limit") {
+    withGpuSparkSession { _ =>
+      def coalesce(goal: CoalesceGoal, counts: Int*): List[Int] = {
+        val rdd = GpuCoalesceBatches(RowsOnlyExec(counts), goal).executeColumnar()
+        val context = new MockTaskContext(taskAttemptId = 1, partitionId = 0)
+        rdd.compute(rdd.partitions.head, context).map(cb => withResource(cb)(_.numRows())).toList
+      }
+      val max = Int.MaxValue
+      val target = TargetSize(1024)
+      assert(coalesce(target) == List(0))
+      assert(coalesce(target, 4, 0, 7) == List(11))
+      assert(coalesce(RequireSingleBatch, max - 1, 1) == List(max))
+      assert(coalesce(target, max, max, 8) == List(max, max, 8))
+      val error = intercept[IllegalArgumentException] {
+        coalesce(RequireSingleBatch, max, 1)
+      }
+      assert(error.getMessage.contains("Cannot concatenate"))
+    }
+  }
 
   test("coalesce preserves child output ordering") {
     withGpuSparkSession { spark =>

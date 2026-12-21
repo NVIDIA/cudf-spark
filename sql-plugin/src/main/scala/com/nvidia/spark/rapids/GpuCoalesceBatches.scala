@@ -984,8 +984,18 @@ private[rapids] object GpuCoalesceBatchesRddHelper {
     val outputSchema = plan.schema
     val batches = plan.child.executeColumnar()
     if (outputSchema.isEmpty) {
-      GpuRddUtils.mapPartitionsNoClean(batches, (_, _, iter: Iterator[ColumnarBatch]) =>
-        Iterator.single(new ColumnarBatch(Array.empty, iter.map(_.numRows).sum)))
+      val canSplit = plan.goal.isInstanceOf[SplittableGoal]
+      GpuRddUtils.mapPartitionsNoClean(batches, (_, _, iter: Iterator[ColumnarBatch]) => {
+        val rows = iter.foldLeft(0L) { (total, cb) =>
+          Math.addExact(total, withResource(cb)(_.numRows().toLong))
+        }
+        if (rows <= Int.MaxValue) {
+          Iterator.single(new ColumnarBatch(Array.empty, rows.toInt))
+        } else {
+          require(canSplit, s"Cannot concatenate $rows rows into one batch")
+          GpuNullBatchIterator(new StructType(), rows, Int.MaxValue)
+        }
+      })
     } else {
       plan.goal match {
         case sizeGoal: CoalesceSizeGoal =>
