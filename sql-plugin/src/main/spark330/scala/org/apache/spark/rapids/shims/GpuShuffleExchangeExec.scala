@@ -27,17 +27,29 @@ import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.{ShufflePartitionSpec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.{ShuffleExchangeLike, ShuffleOrigin}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.{GpuShuffleExchangeExecBaseWithMetrics, ShuffledBatchRDD}
 
 case class GpuShuffleExchangeExec(
     gpuOutputPartitioning: GpuPartitioning,
     child: SparkPlan,
     shuffleOrigin: ShuffleOrigin,
-    advisoryPartitionSize: Option[Long] = None)(
+    requestedAdvisoryPartitionSize: Option[Long] = None)(
     cpuOutputPartitioning: Partitioning)
     extends GpuShuffleExchangeExecBaseWithMetrics(gpuOutputPartitioning, child)
         with ShuffleExchangeLike {
   def shuffleId: Int = shuffleDependencyColumnar.shuffleId
+
+  /**
+   * The advisory size AQE uses for this shuffle (read by Spark 3.5+): the requested size, or
+   * `spark.sql.adaptive.advisoryPartitionSizeInBytes`, times this shuffle's
+   * uncompressed/compressed ratio once its map stage has finished.
+   */
+  def advisoryPartitionSize: Option[Long] = {
+    val base = requestedAdvisoryPartitionSize.getOrElse(
+      conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES))
+    ratioScaledAdvisory(base).orElse(requestedAdvisoryPartitionSize)
+  }
 
   override def otherCopyArgs: Seq[AnyRef] = cpuOutputPartitioning :: Nil
 
