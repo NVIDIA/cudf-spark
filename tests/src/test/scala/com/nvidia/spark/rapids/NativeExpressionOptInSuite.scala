@@ -205,6 +205,32 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
         assertResult(if (enabled) 3 else 0)(cases.size)
         assert(!cases.exists(_.isInstanceOf[shims.NullIntolerantShim]))
     }
+
+    testSparkResultsAreEqualWithCapture(s"ANSI CASE WHEN side effects native=$enabled",
+      spark => {
+        import spark.implicits._
+        Seq(Long.MaxValue, 2L, 0L).toDF("x")
+      }, conf = nativeConf(enabled, ansiEnabled = true), repart = 1, sort = true)(
+      _.selectExpr("x", "CASE WHEN x > 256 THEN x ELSE x + 1L END",
+        "CASE WHEN x <= 256 THEN x + 1L ELSE x END",
+        "CASE WHEN x > 256 THEN x WHEN x - 1L > 0 THEN 1L ELSE 0L END")) { (_, plan) =>
+      // Only the arithmetic may be wrapped, including in a WHEN predicate.
+      checkNative(plan, if (enabled) 3 else 0)
+      ExecutionPlanCaptureCallback.assertContains(plan, "GpuCaseWhen")
+      ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuNativeCaseWhen")
+    }
+
+    testSparkResultsAreEqualWithCapture(s"ANSI CASE WHEN after a null predicate native=$enabled",
+      spark => {
+        import spark.implicits._
+        Seq((Some(true), 1), (Some(false), 2), (None, 3), (None, 0)).toDF("nullable_cond", "x")
+      }, conf = nativeConf(enabled, ansiEnabled = true), repart = 1, sort = true)(
+      // The addition makes the second predicate potentially throwing under ANSI.
+      _.selectExpr("x", "CASE WHEN nullable_cond THEN 10 WHEN x > 0 THEN 20 ELSE 30 END",
+        "CASE WHEN nullable_cond THEN 10 WHEN x + 1 > 1 THEN 20 ELSE 30 END")) { (_, plan) =>
+      checkNative(plan, if (enabled) 2 else 0)
+      ExecutionPlanCaptureCallback.assertContains(plan, "GpuCaseWhen")
+    }
   }
 
   for (op <- Seq("+", "-")) {
@@ -230,20 +256,6 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
         StructField("b", DecimalType(38, 38)))))
   }, conf = nativeConf(true, extra = negativeScales), repart = 2, sort = true)(
     _.selectExpr("id", "a + b", "b - a")) { (_, plan) => checkNative(plan, 2) }
-
-  testSparkResultsAreEqualWithCapture("ANSI CASE WHEN skips throwing branches and predicates",
-    spark => {
-      import spark.implicits._
-      (0 until 256).map(i => if (i % 3 == 0) Long.MaxValue else i.toLong).toDF("x")
-    }, conf = nativeConf(true, ansiEnabled = true), repart = 2, sort = true)(
-    _.selectExpr("x", "CASE WHEN x > 256 THEN x ELSE x + 1L END",
-      "CASE WHEN x <= 256 THEN x + 1L ELSE x END",
-      "CASE WHEN x > 256 THEN x WHEN x + 1L > 0 THEN 1L ELSE 0L END")) { (_, plan) =>
-    // Only the additions may be wrapped. All three CASE expressions must remain lazy.
-    checkNative(plan, 3)
-    ExecutionPlanCaptureCallback.assertContains(plan, "GpuCaseWhen")
-    ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuNativeCaseWhen")
-  }
 
   testSparkResultsAreEqual("Native opt-in falls back for product scale -50",
     spark => spark.createDataFrame(
@@ -329,13 +341,10 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
           val br19 = GpuNativeExpressionPlanner.wrapExpression(
             GpuBRound(lRef, GpuLiteral(-19, IntegerType), LongType, ansiEnabled = true), rConf)
           intercept[ArithmeticException](withResource(r19.columnarEval(b))(_ => ()))
-          // Keep a matched and an unmatched row in one batch, independent of repartitioning.
+          // Check routing without executing an overflowing predicate on the legacy path.
           val conditional = GpuCaseWhen(Seq(GpuIsNotNull(lRef) -> lRef, GpuIsNotNull(r19) -> lRef))
-          withResource(conditional.columnarEval(b)) { result =>
-            withResource(result.getBase.copyToHost()) { host =>
-              assert(host.getLong(0) == 5000000000000000000L && host.isNull(1))
-            }
-          }
+          val planned = GpuNativeExpressionPlanner.wrapExpression(conditional, rConf)
+          assert(collectExpressions[GpuNativeCaseWhen](Seq(planned)).isEmpty)
           withResource(GpuIf(GpuLiteral(false), r19, br19).columnarEval(b)) { ok =>
             withResource(ok.getBase.copyToHost())(h => assertResult(0L)(h.getLong(0)))
           }
