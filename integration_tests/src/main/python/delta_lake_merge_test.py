@@ -22,7 +22,7 @@ from delta_lake_merge_common import *
 from marks import *
 from parquet_test_utils import parquet_row_group_midpoints
 from pyspark.sql.types import *
-from spark_session import (is_before_spark_320, is_databricks_runtime, spark_version,
+from spark_session import (is_before_spark_320, is_databricks_runtime, is_before_spark_332,
                            supports_delta_lake_deletion_vectors, is_before_spark_353,
                            is_spark_400_or_later,
                            is_databricks173_or_later, is_spark_41x,
@@ -431,7 +431,7 @@ def test_delta_merge_fallback_with_deletion_vectors(spark_tmp_path, spark_tmp_ta
 @allow_non_gpu("ExecutedCommandExec,BroadcastHashJoinExec,ColumnarToRowExec,BroadcastExchangeExec,DataWritingCommandExec", delta_write_fallback_allow, *delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(is_databricks_runtime() and spark_version() < "3.3.2", reason="NOT MATCHED BY SOURCE added in DBR 12.2")
+@pytest.mark.skipif(is_databricks_runtime() and is_before_spark_332(), reason="NOT MATCHED BY SOURCE added in DBR 12.2")
 @pytest.mark.skipif((not is_databricks_runtime()) and is_before_spark_340(), reason="NOT MATCHED BY SOURCE added in Delta Lake 2.4")
 @pytest.mark.skipif(is_oss_delta_lake_41_to_43(),
                     reason="NOT MATCHED BY SOURCE is supported on the GPU with OSS Delta 4.1+")

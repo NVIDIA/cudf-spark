@@ -497,16 +497,17 @@ trait GpuDecimalMultiplyBase extends GpuExpression {
     }
   }
 
-  def longMultiply(batch: ColumnarBatch): GpuColumnVector = {
-    val castLhs = withResource(left.columnarEval(batch)) { lhs =>
-      lhs.getBase.castTo(DType.create(DType.DTypeEnum.DECIMAL128, lhs.getBase.getType.getScale))
+  private[rapids] def widenToDecimal128(input: Expression, batch: ColumnarBatch): ColumnVector =
+    withResource(input.columnarEval(batch)) { value =>
+      val cv = value.getBase
+      if (cv.getType.getTypeId == DType.DTypeEnum.DECIMAL128) cv.incRefCount()
+      else cv.castTo(DType.create(DType.DTypeEnum.DECIMAL128, cv.getType.getScale))
     }
-    val retTab = withResource(castLhs) { castLhs =>
-      val castRhs = withResource(right.columnarEval(batch)) { rhs =>
-        rhs.getBase.castTo(DType.create(DType.DTypeEnum.DECIMAL128, rhs.getBase.getType.getScale))
-      }
-      withResource(castRhs) { castRhs =>
-        DecimalMultiply128(castLhs, castRhs, -dataType.scale)
+
+  def longMultiply(batch: ColumnarBatch): GpuColumnVector = {
+    val retTab = withResource(widenToDecimal128(left, batch)) { lhs =>
+      withResource(widenToDecimal128(right, batch)) { rhs =>
+        DecimalMultiply128(lhs, rhs, -dataType.scale)
       }
     }
     val retCol = withResource(retTab) { retTab =>
@@ -518,12 +519,19 @@ trait GpuDecimalMultiplyBase extends GpuExpression {
         }
         retTab.getColumn(1).incRefCount()
       } else {
-        withResource(GpuScalar.from(null, dataType)) { nullVal =>
+        withResource(Scalar.fromNull(retTab.getColumn(1).getType)) { nullVal =>
           retTab.getColumn(0).ifElse(nullVal, retTab.getColumn(1))
         }
       }
     }
-    GpuColumnVector.from(retCol, dataType)
+    // The native planner also uses this path for results narrower than Decimal128.
+    val result = if (dataType.precision < DType.DECIMAL128_MAX_PRECISION) {
+      withResource(retCol) { product =>
+        GpuCast.doCast(product, DecimalType(DType.DECIMAL128_MAX_PRECISION, dataType.scale),
+          dataType, CastOptions.getArithmeticCastOptions(failOnError))
+      }
+    } else retCol
+    GpuColumnVector.from(result, dataType)
   }
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
