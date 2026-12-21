@@ -20,9 +20,10 @@ import java.io.{ByteArrayInputStream, ByteArrayOutputStream, IOException}
 import java.nio.ByteBuffer
 import java.util.Random
 
+import org.scalatest.funsuite.AnyFunSuite
+
 import org.apache.spark.SparkConf
 import org.apache.spark.io.{CompressionCodec, LZ4CompressionCodec, ZStdCompressionCodec}
-import org.scalatest.funsuite.AnyFunSuite
 
 /** GsmCodec.decompress reverses compress and decodes Spark's own LZ4 and ZSTD streams, and Spark's
  *  codecs decode GSM's blocks (Spark's LZ4 reader verifies each chunk's checksum). */
