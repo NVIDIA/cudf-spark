@@ -525,8 +525,10 @@ uses libcudf decoders, which differ on malformed pages as follows:
   prefix/suffix counts, `DELTA_LENGTH_BYTE_ARRAY` pages with fewer lengths than declared values,
   and `PLAIN` `BINARY` negative or out-of-page lengths are rejected during GPU decoding with a
   `CudfException` instead of `ParquetDecodingException`. With `spark.sql.files.ignoreCorruptFiles=true`,
-  the GPU reader skips the entire corrupt file (retaining valid files in the same scan), whereas
-  the CPU reader may retain rows already decoded from earlier valid pages in the same file.
+  the GPU reader skips the corrupt chunk and remaining content in that file (retaining valid files
+  in the same scan as well as any earlier row-group chunks already emitted before the corrupt
+  chunk), whereas the CPU reader may retain rows already decoded from earlier valid pages within
+  the same row group.
 - `RLE` / bit-packed pages: fastparquet releases before 2026.9.0 can write a bit-packed run that
   declares more groups than are needed to encode a nullable page when the value count is a multiple
   of eight (fastparquet writes NaN as null by default). Spark 4.x and the non-vectorized reader

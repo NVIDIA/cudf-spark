@@ -30,6 +30,7 @@ import org.apache.parquet.hadoop.{ParquetFileWriter, ParquetWriter}
 import org.apache.parquet.hadoop.ParquetFileWriter.Mode
 import org.apache.parquet.hadoop.metadata.CompressionCodecName
 import org.apache.parquet.hadoop.util.HadoopOutputFile
+import org.apache.parquet.io.{OutputFile, PositionOutputStream}
 import org.apache.parquet.schema.{MessageType, Types}
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 
@@ -248,33 +249,33 @@ object MalformedParquetPageFixtures {
     val valueStats: Statistics[_] = Statistics.createStats(valueField)
     val rowCount = fixture.malformedPage.valueCount
 
-    val writer = newFileWriter(session, schema, path)
-    writer.start()
-    writer.startBlock(rowCount)
+    withFileWriter(session, schema, path) { writer =>
+      writer.start()
+      writer.startBlock(rowCount)
 
-    writer.startColumn(idDescriptor, rowCount, CompressionCodecName.UNCOMPRESSED)
-    writer.writeDataPage(
-      2, idPage0.length, BytesInput.from(idPage0), idStats0, 2L,
-      Encoding.RLE, Encoding.RLE, Encoding.PLAIN)
-    writer.writeDataPage(
-      2, idPage1.length, BytesInput.from(idPage1), idStats1, 2L,
-      Encoding.RLE, Encoding.RLE, Encoding.PLAIN)
-    writer.endColumn()
+      writer.startColumn(idDescriptor, rowCount, CompressionCodecName.UNCOMPRESSED)
+      writer.writeDataPage(
+        2, idPage0.length, BytesInput.from(idPage0), idStats0, 2L,
+        Encoding.RLE, Encoding.RLE, Encoding.PLAIN)
+      writer.writeDataPage(
+        2, idPage1.length, BytesInput.from(idPage1), idStats1, 2L,
+        Encoding.RLE, Encoding.RLE, Encoding.PLAIN)
+      writer.endColumn()
 
-    writer.startColumn(valueDescriptor, rowCount, CompressionCodecName.UNCOMPRESSED)
-    writer.writeDataPage(
-      rowCount,
-      fixture.malformedPage.payload.length,
-      BytesInput.from(fixture.malformedPage.payload),
-      valueStats,
-      rowCount.toLong,
-      Encoding.RLE,
-      Encoding.RLE,
-      fixture.malformedPage.encoding)
-    writer.endColumn()
+      writer.startColumn(valueDescriptor, rowCount, CompressionCodecName.UNCOMPRESSED)
+      writer.writeDataPage(
+        rowCount,
+        fixture.malformedPage.payload.length,
+        BytesInput.from(fixture.malformedPage.payload),
+        valueStats,
+        rowCount.toLong,
+        Encoding.RLE,
+        Encoding.RLE,
+        fixture.malformedPage.encoding)
+      writer.endColumn()
 
-    writer.endBlock()
-    writer.end(Collections.emptyMap[String, String]())
+      writer.endBlock()
+    }
     outputPath
   }
 
@@ -289,42 +290,81 @@ object MalformedParquetPageFixtures {
     val path = prepareOutputPath(session, outputPath)
     val totalValues = pages.map(_.valueCount.toLong).sum
 
-    val writer = newFileWriter(session, schema, path)
-    writer.start()
-    writer.startBlock(totalValues)
-    writer.startColumn(descriptor, totalValues, CompressionCodecName.UNCOMPRESSED)
-    pages.foreach { page =>
-      val stats: Statistics[_] = Statistics.createStats(field)
-      writer.writeDataPage(
-        page.valueCount,
-        page.payload.length,
-        BytesInput.from(page.payload),
-        stats,
-        page.valueCount.toLong,
-        Encoding.RLE,
-        Encoding.RLE,
-        page.encoding)
+    withFileWriter(session, schema, path) { writer =>
+      writer.start()
+      writer.startBlock(totalValues)
+      writer.startColumn(descriptor, totalValues, CompressionCodecName.UNCOMPRESSED)
+      pages.foreach { page =>
+        val stats: Statistics[_] = Statistics.createStats(field)
+        writer.writeDataPage(
+          page.valueCount,
+          page.payload.length,
+          BytesInput.from(page.payload),
+          stats,
+          page.valueCount.toLong,
+          Encoding.RLE,
+          Encoding.RLE,
+          page.encoding)
+      }
+      writer.endColumn()
+      writer.endBlock()
     }
-    writer.endColumn()
-    writer.endBlock()
-    writer.end(Collections.emptyMap[String, String]())
     outputPath
   }
 
-  private def newFileWriter(
+  private def withFileWriter[T](
       session: SparkSession,
       schema: MessageType,
-      path: Path): ParquetFileWriter = {
-    val outputFile = HadoopOutputFile.fromPath(path, session.sparkContext.hadoopConfiguration)
-    new ParquetFileWriter(
-      outputFile,
-      schema,
-      Mode.OVERWRITE,
-      ParquetWriter.DEFAULT_BLOCK_SIZE.toLong,
-      ParquetWriter.MAX_PADDING_SIZE_DEFAULT,
-      ParquetProperties.DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH,
-      ParquetProperties.DEFAULT_STATISTICS_TRUNCATE_LENGTH,
-      false)
+      path: Path)(body: ParquetFileWriter => T): T = {
+    val delegate = HadoopOutputFile.fromPath(path, session.sparkContext.hadoopConfiguration)
+    var stream: PositionOutputStream = null
+    val trackedOutput = new OutputFile {
+      override def create(blockSizeHint: Long): PositionOutputStream = {
+        stream = delegate.create(blockSizeHint)
+        stream
+      }
+      override def createOrOverwrite(blockSizeHint: Long): PositionOutputStream = {
+        stream = delegate.createOrOverwrite(blockSizeHint)
+        stream
+      }
+      override def supportsBlockSize(): Boolean = delegate.supportsBlockSize()
+      override def defaultBlockSize(): Long = delegate.defaultBlockSize()
+      override def getPath(): String = delegate.getPath()
+    }
+    var ended = false
+    var primary: Throwable = null
+    try {
+      val writer = new ParquetFileWriter(
+        trackedOutput,
+        schema,
+        Mode.OVERWRITE,
+        ParquetWriter.DEFAULT_BLOCK_SIZE.toLong,
+        ParquetWriter.MAX_PADDING_SIZE_DEFAULT,
+        ParquetProperties.DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH,
+        ParquetProperties.DEFAULT_STATISTICS_TRUNCATE_LENGTH,
+        false)
+      val result = body(writer)
+      writer.end(Collections.emptyMap[String, String]())
+      ended = true
+      result
+    } catch {
+      case t: Throwable =>
+        primary = t
+        throw t
+    } finally {
+      if (!ended && stream != null) {
+        try {
+          stream.close()
+        } catch {
+          case closeErr: Throwable =>
+            if (primary != null) {
+              primary.addSuppressed(closeErr)
+            } else {
+              throw closeErr
+            }
+        }
+      }
+    }
   }
 
   private def prepareOutputPath(session: SparkSession, outputPath: String): Path = {

@@ -67,47 +67,72 @@ SKIP_CASES = [
 ]
 
 # Known libcudf Parquet decoder defects isolated into focused tracking bugs.
-_GPU_CASE_MARKS = {
+# Only the GPU kernel hang uses a parameter-level skip; non-hanging defects are
+# checked against their exact observed GPU outcome inside the test body so that
+# fixture errors, unexpected CPU fallbacks, or new regressions still fail loudly.
+_GPU_SKIP_MARKS = {
     "rle_truncated_varint_header": pytest.mark.skip(
         reason="GPU ParquetChunkedReader hangs indefinitely on truncated RLE varint header; "
                "see https://github.com/NVIDIA/cudf-spark/issues/17613"),
-    "rle_packed_overflowing_group_count": pytest.mark.xfail(
-        strict=True,
-        reason="GPU silently returns rows for oversized RLE/bit-packed group counts; "
-               "see https://github.com/NVIDIA/cudf-spark/issues/17613"),
-    "rle_packed_group_count_exceeds_bytes": pytest.mark.xfail(
-        strict=True,
-        reason="GPU silently returns rows for oversized RLE/bit-packed group counts; "
-               "see https://github.com/NVIDIA/cudf-spark/issues/17613"),
-    "rle_run_exceeds_page_value_count": pytest.mark.xfail(
-        strict=True,
-        reason="GPU silently returns rows for RLE runs exceeding page value count; "
-               "see https://github.com/NVIDIA/cudf-spark/issues/17613"),
-    "delta_length_byte_array_negative_length": pytest.mark.xfail(
-        strict=True,
-        reason="GPU does not reject negative DELTA_LENGTH_BYTE_ARRAY lengths during decode; "
-               "see https://github.com/NVIDIA/cudf-spark/issues/17615"),
-    "delta_length_byte_array_oversized_length": pytest.mark.xfail(
-        strict=True,
-        reason="GPU silently returns rows for oversized DELTA_LENGTH_BYTE_ARRAY lengths; "
-               "see https://github.com/NVIDIA/cudf-spark/issues/17615"),
-    "plain_int32_truncated_page": pytest.mark.xfail(
-        strict=True,
-        reason="GPU silently returns rows for truncated PLAIN fixed-width pages; "
-               "see https://github.com/NVIDIA/cudf-spark/issues/17614"),
-    "skip_plain_int32_short_page": pytest.mark.xfail(
-        strict=True,
-        reason="GPU silently returns rows for truncated PLAIN fixed-width pages on skip paths; "
-               "see https://github.com/NVIDIA/cudf-spark/issues/17614"),
-    "skip_delta_length_byte_array_negative_length": pytest.mark.xfail(
-        strict=True,
-        reason="GPU silently returns corrupted bytes for negative DELTA_LENGTH_BYTE_ARRAY lengths "
-               "on skip paths; see https://github.com/NVIDIA/cudf-spark/issues/17615"),
+}
+
+_KNOWN_DIRECT_GPU_DEFECTS = {
+    "rle_packed_overflowing_group_count": (
+        "row_count",
+        1024,
+        "GPU silently returns rows for oversized RLE/bit-packed group counts; "
+        "see https://github.com/NVIDIA/cudf-spark/issues/17613",
+    ),
+    "rle_packed_group_count_exceeds_bytes": (
+        "row_count",
+        1024,
+        "GPU silently returns rows for oversized RLE/bit-packed group counts; "
+        "see https://github.com/NVIDIA/cudf-spark/issues/17613",
+    ),
+    "rle_run_exceeds_page_value_count": (
+        "row_count",
+        1024,
+        "GPU silently returns rows for RLE runs exceeding page value count; "
+        "see https://github.com/NVIDIA/cudf-spark/issues/17613",
+    ),
+    "delta_length_byte_array_negative_length": (
+        "exception",
+        "NegativeArraySizeException",
+        "GPU does not reject negative DELTA_LENGTH_BYTE_ARRAY lengths during decode; "
+        "see https://github.com/NVIDIA/cudf-spark/issues/17615",
+    ),
+    "delta_length_byte_array_oversized_length": (
+        "values",
+        [bytearray(b"ab"), bytearray(b"cd")],
+        "GPU silently returns rows for oversized DELTA_LENGTH_BYTE_ARRAY lengths; "
+        "see https://github.com/NVIDIA/cudf-spark/issues/17615",
+    ),
+    "plain_int32_truncated_page": (
+        "values",
+        [1, 2, 0],
+        "GPU silently returns rows for truncated PLAIN fixed-width pages; "
+        "see https://github.com/NVIDIA/cudf-spark/issues/17614",
+    ),
+}
+
+_KNOWN_SKIP_GPU_DEFECTS = {
+    "skip_plain_int32_short_page": (
+        "id_values",
+        [(10, 0), (11, 0)],
+        "GPU silently returns rows for truncated PLAIN fixed-width pages on skip paths; "
+        "see https://github.com/NVIDIA/cudf-spark/issues/17614",
+    ),
+    "skip_delta_length_byte_array_negative_length": (
+        "id_values",
+        [(10, bytearray(b"bo")), (11, bytearray(b"khi"))],
+        "GPU silently returns corrupted bytes for negative DELTA_LENGTH_BYTE_ARRAY lengths "
+        "on skip paths; see https://github.com/NVIDIA/cudf-spark/issues/17615",
+    ),
 }
 
 
 def _gpu_case_param(case_name):
-    mark = _GPU_CASE_MARKS.get(case_name)
+    mark = _GPU_SKIP_MARKS.get(case_name)
     if mark is not None:
         return pytest.param(case_name, marks=mark, id=case_name)
     return pytest.param(case_name, id=case_name)
@@ -201,18 +226,55 @@ def _cpu_read_conf(v1_enabled_list="parquet", ignore_corrupt_files=False, extra=
     return conf
 
 
-def _assert_gpu_rejects_decode(read_fn, conf):
-    """Assert that GPU Parquet decoding itself rejects the malformed page promptly."""
-    with pytest.raises(Exception) as exc_info:
-        with_gpu_session(read_fn, conf=conf)
-    message = str(exc_info.value)
-    assert "exceeded the timeout" not in message and "cancelled" not in message.lower(), (
-        f"GPU read timed out or was cancelled instead of failing fast: {message}")
-    assert (
+def _is_decode_rejection(message):
+    return (
         "CudfException" in message
         or "ParquetDecodingException" in message
         or "Error when processing path" in message
-    ), f"Expected Parquet decode failure, got downstream exception: {message}"
+    )
+
+
+def _assert_not_timeout_or_fallback(message):
+    assert "exceeded the timeout" not in message and "cancelled" not in message.lower(), (
+        f"GPU read timed out or was cancelled instead of failing fast: {message}")
+    assert "Part of the plan is not columnar" not in message, (
+        f"GPU Parquet read unexpectedly fell back to CPU: {message}")
+
+
+def _assert_gpu_rejects_decode(read_fn, conf, case_name, defect=None, row_count_offset=0):
+    """Assert that GPU Parquet decoding itself rejects the malformed page promptly.
+
+    When `defect` is provided, only the exact documented buggy outcome is turned into
+    `pytest.xfail(...)`; timeouts, unexpected CPU fallbacks, different exceptions, or
+    an unexpected fix still fail the test explicitly.
+    """
+    try:
+        rows = with_gpu_session(read_fn, conf=conf)
+    except Exception as exc:
+        message = str(exc)
+        _assert_not_timeout_or_fallback(message)
+        if _is_decode_rejection(message):
+            if defect is not None:
+                pytest.fail(
+                    f"Known GPU defect for {case_name} now fails during decode "
+                    f"(appears fixed); remove it from known defects: {message}")
+            return
+        if defect is not None and defect[0] == "exception" and defect[1] in message:
+            pytest.xfail(defect[2])
+        raise AssertionError(
+            f"Expected Parquet decode failure for {case_name}, got: {message}") from exc
+
+    if defect is not None:
+        kind, expected, reason = defect
+        if kind == "row_count" and len(rows) == expected + row_count_offset:
+            pytest.xfail(reason)
+        if kind == "values" and [row["value"] for row in rows] == expected:
+            pytest.xfail(reason)
+        if kind == "id_values" and [(row["id"], row["value"]) for row in rows] == expected:
+            pytest.xfail(reason)
+    pytest.fail(
+        f"Expected GPU Parquet decode failure for {case_name}, "
+        f"but read succeeded with {len(rows)} row(s): {rows[:5]}")
 
 
 def test_malformed_parquet_page_catalog_complete():
@@ -245,7 +307,9 @@ def test_gpu_rejects_malformed_parquet_page_across_readers(
     _write_case(data_path, case_name)
     _assert_gpu_rejects_decode(
         lambda spark: spark.read.parquet(data_path).collect(),
-        conf=_gpu_read_conf(reader_type=reader_type))
+        conf=_gpu_read_conf(reader_type=reader_type),
+        case_name=case_name,
+        defect=_KNOWN_DIRECT_GPU_DEFECTS.get(case_name))
 
 
 @pytest.mark.spark_job_timeout(seconds=READ_TIMEOUT_SECONDS)
@@ -261,7 +325,9 @@ def test_gpu_rejects_malformed_parquet_page_v1_v2_and_footer(
         conf=_gpu_read_conf(
             reader_type="PERFILE",
             footer_type=footer_type,
-            v1_enabled_list=v1_enabled_list))
+            v1_enabled_list=v1_enabled_list),
+        case_name=case_name,
+        defect=_KNOWN_DIRECT_GPU_DEFECTS.get(case_name))
 
 
 @pytest.mark.spark_job_timeout(seconds=READ_TIMEOUT_SECONDS)
@@ -294,7 +360,9 @@ def test_gpu_rejects_malformed_parquet_skip_path(spark_tmp_path, case_name, read
     }
     _assert_gpu_rejects_decode(
         lambda spark: spark.read.parquet(data_path).filter("id >= 10").collect(),
-        conf=_gpu_read_conf(reader_type=reader_type, extra=extra))
+        conf=_gpu_read_conf(reader_type=reader_type, extra=extra),
+        case_name=case_name,
+        defect=_KNOWN_SKIP_GPU_DEFECTS.get(case_name))
 
 
 @pytest.mark.spark_job_timeout(seconds=READ_TIMEOUT_SECONDS)
@@ -316,15 +384,35 @@ def test_ignore_corrupt_files_preserves_valid_file_rows(
         ignore_corrupt_files=True,
         extra={"spark.sql.parquet.enableVectorizedReader": "true"})
 
+    defect = _KNOWN_DIRECT_GPU_DEFECTS.get(case_name)
+    expected_valid = _expected_valid_values(case_name)
+
+    try:
+        gpu_rows = with_gpu_session(
+            lambda spark: spark.read.parquet(data_dir).collect(),
+            conf=conf)
+    except Exception as exc:
+        message = str(exc)
+        _assert_not_timeout_or_fallback(message)
+        if defect is not None and defect[0] == "exception" and defect[1] in message:
+            pytest.xfail(defect[2])
+        raise
+
+    if defect is not None:
+        kind, expected, reason = defect
+        if kind == "row_count" and len(gpu_rows) == expected + len(expected_valid):
+            pytest.xfail(reason)
+        if [row["value"] for row in gpu_rows] == expected_valid:
+            pytest.fail(
+                f"Known GPU defect for {case_name} under ignoreCorruptFiles=true "
+                "appears fixed; remove it from known defects")
+
+    assert [row["value"] for row in gpu_rows] == expected_valid
+
     if _has_spark_3510_parquet_hardening():
         assert_gpu_and_cpu_are_equal_collect(
             lambda spark: spark.read.parquet(data_dir),
             conf=conf)
-
-    gpu_rows = with_gpu_session(
-        lambda spark: spark.read.parquet(data_dir).collect(),
-        conf=conf)
-    assert [row["value"] for row in gpu_rows] == _expected_valid_values(case_name)
 
 
 @pytest.mark.spark_job_timeout(seconds=READ_TIMEOUT_SECONDS)
@@ -337,13 +425,20 @@ def test_valid_page_before_malformed_page(spark_tmp_path, case_name, reader_type
     data_path = f"{spark_tmp_path}/multipage_{case_name}_{reader_type}.parquet"
     _write_valid_then_malformed(data_path, case_name)
 
+    expected_valid = _expected_valid_values(case_name)
+    defect = _KNOWN_DIRECT_GPU_DEFECTS.get(case_name)
+
     # With ignoreCorruptFiles=false, GPU must fail fast during decode on the second page.
     _assert_gpu_rejects_decode(
         lambda spark: spark.read.parquet(data_path).collect(),
-        conf=_gpu_read_conf(reader_type=reader_type, ignore_corrupt_files=False))
+        conf=_gpu_read_conf(reader_type=reader_type, ignore_corrupt_files=False),
+        case_name=case_name,
+        defect=defect,
+        row_count_offset=len(expected_valid))
 
-    # With ignoreCorruptFiles=true, GPU skips the corrupt file at row-group/chunk decode
-    # granularity and does not return corrupted rows from the malformed second page.
+    # With ignoreCorruptFiles=true, GPU skips the corrupt single-chunk file at
+    # row-group/chunk decode granularity and does not return corrupted rows from
+    # the malformed second page.
     gpu_rows = with_gpu_session(
         lambda spark: spark.read.parquet(data_path).collect(),
         conf=_gpu_read_conf(reader_type=reader_type, ignore_corrupt_files=True))
@@ -355,4 +450,4 @@ def test_valid_page_before_malformed_page(spark_tmp_path, case_name, reader_type
             conf=_cpu_read_conf(
                 ignore_corrupt_files=True,
                 extra={"spark.sql.parquet.columnarReaderBatchSize": "4"}))
-        assert [row["value"] for row in cpu_rows] == _expected_valid_values(case_name)
+        assert [row["value"] for row in cpu_rows] == expected_valid
