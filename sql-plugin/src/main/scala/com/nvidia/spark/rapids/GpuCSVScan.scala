@@ -27,6 +27,7 @@ import ai.rapids.cudf.{ColumnVector, DType, HostMemoryBuffer, Scalar, Schema, Ta
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.{CastStrings, GpuSplitAndRetryOOM}
+import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, ShimFilePartitionReaderFactory}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
@@ -45,6 +46,7 @@ import org.apache.spark.sql.execution.datasources.v2._
 import org.apache.spark.sql.execution.datasources.v2.csv.CSVScan
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{CorrectedTimeParserPolicy, LegacyTimeParserPolicy}
+import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -349,7 +351,10 @@ case class GpuCSVScan(
     maxReaderBatchSizeRows: Integer,
     maxReaderBatchSizeBytes: Long,
     maxGpuColumnSizeBytes: Long)
-  extends TextBasedFileScan(sparkSession, options) with GpuScan {
+  extends TextBasedFileScan(sparkSession, options) with GpuScan with HistorySizedFileScan {
+
+  /** The GPU CSV reader takes no data source filters. */
+  override def pushedFilters: Array[Filter] = Array.empty
 
   private lazy val parsedOptions: CSVOptions = new CSVOptions(
     options.asScala.toMap,
@@ -370,7 +375,7 @@ case class GpuCSVScan(
     }
   }
 
-  override def createReaderFactory(): PartitionReaderFactory = {
+  override def createReaderFactory(): PartitionReaderFactory = observed {
     val caseSensitiveMap = options.asCaseSensitiveMap.asScala.toMap
     // Hadoop Configurations are case sensitive.
     val hadoopConf = sparkSession.sessionState.newHadoopConfWithOptions(caseSensitiveMap)

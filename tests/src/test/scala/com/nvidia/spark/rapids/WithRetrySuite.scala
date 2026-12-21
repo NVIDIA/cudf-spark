@@ -109,6 +109,11 @@ class WithRetrySuite
 
   private var rmmWasInitialized = false
 
+  private def resetRetryTestState(): Unit = {
+    ScalableTaskCompletion.reset()
+    TaskRegistryTracker.clearRegistry()
+  }
+
   override def beforeEach(): Unit = {
     SparkSession.getActiveSession.foreach(_.stop())
     SparkSession.clearActiveSession()
@@ -116,6 +121,8 @@ class WithRetrySuite
       rmmWasInitialized = true
       Rmm.initialize(RmmAllocationMode.CUDA_DEFAULT, null, 512 * 1024 * 1024)
     }
+    // Parallel test workers reuse their JVM, task IDs, and native thread IDs across suites.
+    resetRetryTestState()
     SpillFramework.initialize(new RapidsConf(new SparkConf))
     val mockEventHandler = new BaseRmmEventHandler()
     RmmSpark.setEventHandler(mockEventHandler)
@@ -123,11 +130,15 @@ class WithRetrySuite
   }
 
   override def afterEach(): Unit = {
-    SpillFramework.shutdown()
-    RmmSpark.removeAllCurrentThreadAssociation()
-    RmmSpark.clearEventHandler()
-    if (rmmWasInitialized) {
-      Rmm.shutdown()
+    try {
+      resetRetryTestState()
+    } finally {
+      SpillFramework.shutdown()
+      RmmSpark.removeAllCurrentThreadAssociation()
+      RmmSpark.clearEventHandler()
+      if (rmmWasInitialized) {
+        Rmm.shutdown()
+      }
     }
   }
 
@@ -360,6 +371,31 @@ class WithRetrySuite
     assert(restoreCount == 1)
     assert(successfulValues == Seq(0L, 1L))
     assert(closed)
+  }
+
+  test("cached producer closes drained batches when a later chunk fails") {
+    var nextIndex = 0
+    var closed = false
+    val producer = new GpuDataProducer[Table] {
+      override def hasNext: Boolean = nextIndex < 3
+
+      override def next: Table = {
+        nextIndex += 1
+        if (nextIndex == 3) {
+          throw new IllegalStateException("in tests")
+        }
+        new Table.TestBuilder().column(Array[java.lang.Long](nextIndex.toLong): _*).build()
+      }
+
+      override def close(): Unit = closed = true
+    }
+
+    val handlesBefore = SpillFramework.stores.deviceStore.numHandles
+    assertThrows[IllegalStateException] {
+      CachedGpuBatchIterator(producer, Array[DataType](LongType))
+    }
+    assert(closed)
+    assert(SpillFramework.stores.deviceStore.numHandles == handlesBefore)
   }
 
   test("withRestoreOnRetry restores state on retry") {

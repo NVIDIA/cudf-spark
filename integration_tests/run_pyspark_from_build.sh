@@ -66,6 +66,29 @@
 
 set -ex
 
+find_rapids_jars() {
+    local jar_dir=$1
+    local jar_suffix=$2
+    local error_message=$3
+    local allow_missing=${4:-0}
+    local jars
+
+    # Follow symlinks, ignore directories, and prefer renamed artifacts.
+    jars=$(find -L "$jar_dir" -maxdepth 1 -type f -name "cudf-spark$jar_suffix" \
+        2>/dev/null | sort || true)
+    if [[ -z "$jars" ]]; then
+        jars=$(find -L "$jar_dir" -maxdepth 1 -type f -name "rapids-4-spark$jar_suffix" \
+            2>/dev/null | sort || true)
+    fi
+
+    if [[ -z "$jars" && "$allow_missing" == "0" ]]; then
+        printf 'ERROR: %s; searched %s and %s\n' "$error_message" \
+            "$jar_dir/cudf-spark$jar_suffix" "$jar_dir/rapids-4-spark$jar_suffix" >&2
+        return 1
+    fi
+    printf '%s' "$jars"
+}
+
 print_spark_failure_diagnostics() {
     local started=$1
     shift
@@ -169,6 +192,17 @@ is_databricks_runtime_arg() {
     [[ "${runtime_env,,}" == "databricks" ]]
 }
 
+select_utf8_locale() {
+    local candidate charmap
+    for candidate in "$@"; do
+        if charmap=$(LC_ALL="$candidate" locale charmap 2>/dev/null) && [[ "$charmap" == "UTF-8" ]]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 SCRIPTPATH="$( cd "$(dirname "$0")" >/dev/null 2>&1 ; pwd -P )"
 cd "$SCRIPTPATH"
 
@@ -184,6 +218,30 @@ then
     >&2 echo "SPARK_HOME IS NOT SET CANNOT RUN PYTHON INTEGRATION TESTS..."
 else
     echo "WILL RUN TESTS WITH SPARK_HOME: ${SPARK_HOME}"
+    # Default PySpark integration tests to a UTF-8 locale so driver and executor JVMs
+    # share UTF-8 charset and filename encoding. Preserve explicit LC_ALL and Spark
+    # executorEnv.LC_ALL overrides, and derive automatic executor defaults from a
+    # common worker UTF-8 locale rather than forwarding an arbitrary driver LANG.
+    caller_lc_all="${LC_ALL:-}"
+    if [[ -z "$caller_lc_all" && "$(locale charmap 2>/dev/null || true)" != "UTF-8" ]]; then
+        if utf8_locale=$(select_utf8_locale en_US.UTF-8 C.UTF-8 C.utf8); then
+            export LC_ALL="$utf8_locale"
+        else
+            echo "Set LC_ALL to an installed UTF-8 locale before running integration tests." >&2
+            exit 1
+        fi
+    fi
+    unset _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL_MISSING
+    if [[ -z "${PYSP_TEST_spark_executorEnv_LC_ALL+x}" ]]; then
+        if [[ -n "$caller_lc_all" ]]; then
+            export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL="$caller_lc_all"
+        elif executor_locale=$(select_utf8_locale C.UTF-8 C.utf8 en_US.UTF-8); then
+            export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL="$executor_locale"
+        else
+            export _SPARK_RAPIDS_DEFAULT_EXECUTOR_LC_ALL_MISSING=1
+        fi
+    fi
+
     [[ ! -x "$(command -v zip)" ]] && { echo "fail to find zip command in $PATH"; exit 1; }
     PY4J_TMP=("${SPARK_HOME}"/python/lib/py4j-*-src.zip)
     PY4J_FILE=${PY4J_TMP[0]}
@@ -212,7 +270,8 @@ else
     if [ -d "$LOCAL_JAR_PATH" ]; then
         AVRO_JARS=$(echo "$LOCAL_JAR_PATH"/spark-avro*.jar)
         PROTOBUF_JARS=$(echo "$LOCAL_JAR_PATH"/spark-protobuf*.jar)
-        PLUGIN_JAR=$(echo "$LOCAL_JAR_PATH"/rapids-4-spark_*.jar)
+        # Prefer renamed artifacts while accepting legacy JARs supplied by existing jobs.
+        PLUGIN_JAR=$(find_rapids_jars "$LOCAL_JAR_PATH" '_*.jar' 'No plugin JAR found')
         if [ -f $(echo $LOCAL_JAR_PATH/parquet-hadoop*.jar) ]; then
             export INCLUDE_PARQUET_HADOOP_TEST_JAR=true
             PARQUET_HADOOP_TESTS=$(echo $LOCAL_JAR_PATH/parquet-hadoop*.jar)
@@ -224,7 +283,11 @@ else
             PARQUET_HADOOP_TESTS=
         fi
         # the integration-test-spark3xx.jar, should not include the integration-test-spark3xxtest.jar
-        TEST_JARS=$(echo "$LOCAL_JAR_PATH"/rapids-4-spark-integration-tests*-$INTEGRATION_TEST_VERSION.jar)
+        # Integration-test helper JARs are optional for spark-shell smoke tests.
+        TEST_JARS=$(find_rapids_jars "$LOCAL_JAR_PATH" \
+            "-integration-tests*-$INTEGRATION_TEST_VERSION.jar" \
+            "No integration-tests JAR found for $INTEGRATION_TEST_VERSION" \
+            "${SPARK_SHELL_SMOKE_TEST:-0}")
     else
         [[ "$SCALA_VERSION" != "2.12"  ]] && TARGET_DIR=${TARGET_DIR/integration_tests/scala$SCALA_VERSION\/integration_tests}
         AVRO_JARS=$(echo "$TARGET_DIR"/dependency/spark-avro*.jar)
@@ -237,9 +300,14 @@ else
         # Make sure we have Parquet version >= 1.12 in the dependency
         LOWEST_PARQUET_JAR=$(echo -e "$MIN_PARQUET_JAR\n$PARQUET_HADOOP_TESTS" | sort -V | head -1)
         export INCLUDE_PARQUET_HADOOP_TEST_JAR=$([[ "$LOWEST_PARQUET_JAR" == "$MIN_PARQUET_JAR" ]] && echo true || echo false)
-        PLUGIN_JAR=${PLUGIN_JAR:-$(echo "$TARGET_DIR"/../../dist/target/rapids-4-spark_*.jar)}
+        PLUGIN_JAR=${PLUGIN_JAR:-$(find_rapids_jars "$TARGET_DIR/../../dist/target" \
+            '_*.jar' 'No plugin JAR found')}
         # the integration-test-spark3xx.jar, should not include the integration-test-spark3xxtest.jar
-        TEST_JARS=$(echo "$TARGET_DIR"/rapids-4-spark-integration-tests*-$INTEGRATION_TEST_VERSION.jar)
+        # Integration-test helper JARs are optional for spark-shell smoke tests.
+        TEST_JARS=$(find_rapids_jars "$TARGET_DIR" \
+            "-integration-tests*-$INTEGRATION_TEST_VERSION.jar" \
+            "No integration-tests JAR found for $INTEGRATION_TEST_VERSION" \
+            "${SPARK_SHELL_SMOKE_TEST:-0}")
     fi
 
     # `./run_pyspark_from_build.sh` runs all the tests excluding the avro tests in 'avro_test.py'.
@@ -768,12 +836,13 @@ else
         esac
 
         CONNECT_CLIENT_VENV="${RUN_DIR}/connect_client_venv"
-        python -m venv "$CONNECT_CLIENT_VENV"
-        "$CONNECT_CLIENT_VENV/bin/python" -m pip install --upgrade pip >/dev/null
-        "$CONNECT_CLIENT_VENV/bin/python" -m pip install --no-cache-dir "$CONNECT_PIP_PACKAGE==${VERSION_STRING}" > /dev/null
+        # The server's PYTHONPATH can shadow the venv's PySpark and gRPC during both install and import.
+        PYTHONPATH='' python -m venv "$CONNECT_CLIENT_VENV"
+        PYTHONPATH='' "$CONNECT_CLIENT_VENV/bin/python" -m pip install --upgrade pip >/dev/null
+        PYTHONPATH='' "$CONNECT_CLIENT_VENV/bin/python" -m pip install --no-cache-dir "$CONNECT_PIP_PACKAGE==${VERSION_STRING}" > /dev/null
 
         # Run a simple query using the Connect client and assert expected result and GPU operator in the plan
-        output=$(CONNECT_URL="$CONNECT_SERVER_URL" \
+        output=$(PYTHONPATH='' CONNECT_URL="$CONNECT_SERVER_URL" \
             timeout 120s "$CONNECT_CLIENT_VENV/bin/python" - <<'PY'
 import os
 from pyspark.sql import SparkSession

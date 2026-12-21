@@ -28,6 +28,7 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
 import com.nvidia.spark.rapids.jni.CastStrings
+import com.nvidia.spark.rapids.perf.{PlanKey, ScanSplitHeuristic, SplitTotals}
 import com.nvidia.spark.rapids.shims.{ShimFilePartitionReaderFactory, ShimSparkPlan, SparkShimImpl}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, Path}
@@ -204,7 +205,6 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
 
   private def buildReader(sqlConf: SQLConf,
                           broadcastConf: Broadcast[SerializableConfiguration],
-                          rapidsConf: RapidsConf,
                           dataSchema: StructType,
                           partitionSchema: StructType,
                           readSchema: StructType,
@@ -217,9 +217,9 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
       partitionSchema = partitionSchema,
       requestedOutputDataSchema = readSchema,
       requestedAttributes = requestedAttributes,
-      maxReaderBatchSizeRows = rapidsConf.maxReadBatchSizeRows,
-      maxReaderBatchSizeBytes = rapidsConf.maxReadBatchSizeBytes,
-      maxGpuColumnSizeBytes = rapidsConf.maxGpuColumnSizeBytes,
+      maxReaderBatchSizeRows = RapidsConf.MAX_READER_BATCH_SIZE_ROWS.get(sqlConf),
+      maxReaderBatchSizeBytes = RapidsConf.MAX_READER_BATCH_SIZE_BYTES.get(sqlConf),
+      maxGpuColumnSizeBytes = RapidsConf.MAX_GPU_COLUMN_SIZE_BYTES.get(sqlConf),
       metrics = allMetrics,
       params = options
     )
@@ -272,17 +272,27 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
         PartitionDirectory(partValues, dirContents)
     }.toArray
 
-    val maxSplitBytes      = FilePartition.maxSplitBytes(sparkSession, selectedPartitions)
+    val maxSplitBytes      = ScanSplitHeuristic.learnedFileSplit(historyKey, sparkSession,
+      selectedPartitions.map(_.files.map(_.getLen).sum).sum,
+      FilePartition.maxSplitBytes(sparkSession, selectedPartitions))
 
     val splitFiles = FilePartitionShims.splitFiles(sparkSession, hadoopConf,
       selectedPartitions, maxSplitBytes)
 
     val filePartitions = FilePartition.getFilePartitions(sparkSession, splitFiles, maxSplitBytes)
+    splitBytes.foreach { _ =>
+      plannedSplits = filePartitions.map(p => FilePartitionShims.getFiles(p).length).sum
+      plannedListedBytes =
+        filePartitions.map(p => FilePartitionShims.getFiles(p).map(_.length).sum).sum
+    }
 
     // TODO [future]: Handle small-file optimization.
     //                (https://github.com/NVIDIA/spark-rapids/issues/7017)
     //                Currently assuming per-file reading.
-    SparkShimImpl.getFileScanRDD(sparkSession, readFile, filePartitions, readSchema)
+    SparkShimImpl.getFileScanRDD(sparkSession,
+                                 ScanSplitHeuristic.observeFileRead(readFile, splitBytes,
+                                   gpuLongMetric(GPU_OUTPUT_BATCH_BYTES)),
+                                 filePartitions, readSchema)
                  .asInstanceOf[RDD[ColumnarBatch]]
   }
 
@@ -333,6 +343,22 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
       dirsWithPartValues, readSchema, sparkSession, hadoopConf)
   }
 
+  @transient private lazy val historyKey: Option[PlanKey] =
+    ScanSplitHeuristic.historyKey(PlanKey.forFileScan(
+      Some(hiveTableRelation.tableMeta.identifier.unquotedString), Nil,
+      StructType(requestedAttributes.map(a => StructField(a.name, a.dataType, a.nullable))),
+      partitionPruningPredicate, Seq.empty))
+
+  /** Decoded bytes and partitions read. */
+  @transient private lazy val splitBytes: Option[SplitTotals] =
+    historyKey.map(_ => SplitTotals.create(sparkContext))
+
+  /** Files planned to be read; 0 while history is off. */
+  @transient private var plannedSplits: Int = 0
+
+  /** On-disk bytes of the planned reads, the size of the recorded key; 0 while history is off. */
+  @transient private var plannedListedBytes: Long = 0L
+
   lazy val inputRDD: RDD[ColumnarBatch] = {
     // Assume Delimited text.
     val options                   = hiveTableRelation.tableMeta.properties ++
@@ -344,13 +370,11 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
     val broadcastHadoopConf       = sparkSession.sparkContext.broadcast(
                                       new SerializableConfiguration(hadoopConf))
     val sqlConf                   = sparkSession.sessionState.conf
-    val rapidsConf                = new RapidsConf(sqlConf)
     val requestedOutputDataSchema = getRequestedOutputDataSchema(hiveTableRelation.tableMeta.schema,
                                                                  partitionAttributes,
                                                                  requestedAttributes)
     val reader                    = buildReader(sqlConf,
                                                 broadcastHadoopConf,
-                                                rapidsConf,
                                                 hiveTableRelation.tableMeta.dataSchema,
                                                 hiveTableRelation.tableMeta.partitionSchema,
                                                 requestedOutputDataSchema,
@@ -369,7 +393,12 @@ case class GpuHiveTableScanExec(requestedAttributes: Seq[Attribute],
   override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val scanTime = gpuLongMetric(SCAN_TIME)
-    inputRDD.mapPartitionsInternal { batches =>
+    // `inputRDD` sets `plannedSplits`, so it is built before the registration reads it.
+    val rdd = inputRDD
+    // Per execution: a re-run plan reuses `inputRDD`.
+    ScanSplitHeuristic.registerFileScan(historyKey, plannedSplits, plannedListedBytes,
+      splitBytes, sparkContext)
+    rdd.mapPartitionsInternal { batches =>
       new Iterator[ColumnarBatch] {
 
         override def hasNext: Boolean = {

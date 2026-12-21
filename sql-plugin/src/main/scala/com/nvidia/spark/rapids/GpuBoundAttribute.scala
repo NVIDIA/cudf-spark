@@ -42,18 +42,28 @@ trait GpuBind {
 
 object GpuBindReferences extends Logging {
 
+  private[rapids] def formatFinalProjectAstExplanation(
+      tieredProject: GpuTieredProject,
+      conf: SQLConf,
+      enableAstJit: Boolean): String = {
+    val explain = RapidsConf.EXPLAIN.get(conf)
+    if (RapidsConf.shouldExplain(explain)) {
+      GpuAstJitExpression.explainFinalSelections(
+        tieredProject.exprTiers, RapidsConf.shouldExplainAll(explain),
+        RapidsConf.ENABLE_PROJECT_AST_JIT_MULTI_OUTPUT.get(conf), enableAstJit,
+        includeSummary = true)
+    } else {
+      ""
+    }
+  }
+
   private def explainFinalProjectAstSelection(
       tieredProject: GpuTieredProject,
       conf: SQLConf,
       enableAstJit: Boolean): Unit = {
-    val explain = RapidsConf.EXPLAIN.get(conf)
-    if (RapidsConf.shouldExplain(explain)) {
-      val explanation = GpuAstJitExpression.explainFinalSelections(
-        tieredProject.exprTiers, RapidsConf.shouldExplainAll(explain),
-        RapidsConf.ENABLE_PROJECT_AST_JIT_MULTI_OUTPUT.get(conf), enableAstJit)
-      if (explanation.nonEmpty) {
-        logWarning(s"FINAL PROJECT AST SELECTION\n$explanation")
-      }
+    val explanation = formatFinalProjectAstExplanation(tieredProject, conf, enableAstJit)
+    if (explanation.nonEmpty) {
+      logWarning(s"FINAL PROJECT AST SELECTION\n$explanation")
     }
   }
 
@@ -306,7 +316,7 @@ case class GpuBoundReference(ordinal: Int, dataType: DataType, nullable: Boolean
     (val exprId: ExprId, val name: String)
   extends GpuLeafExpression with ShimExpression {
 
-  override def selfSupportsAstJit: Boolean = true
+  override def selfSupportsAstJit: Boolean = GpuAstJitExpression.isSupportedDataType(dataType)
 
   override def toString: String =
     s"input[$ordinal, ${dataType.simpleString}, $nullable]($name#${exprId.id})"
@@ -322,6 +332,8 @@ case class GpuBoundReference(ordinal: Int, dataType: DataType, nullable: Boolean
       case cv: GpuColumnVector => cv.incRefCount()
     }
   }
+
+  override def selfConvertsToAst: Boolean = true
 
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
     // Spark treats all inputs as a single sequence of columns. For example, a join will put all

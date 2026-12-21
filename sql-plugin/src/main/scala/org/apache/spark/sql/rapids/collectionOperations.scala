@@ -27,8 +27,8 @@ import com.nvidia.spark.rapids.BoolUtils.isAllValidTrue
 import com.nvidia.spark.rapids.GpuListUtils
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.{GpuListSliceUtils, MapUtils, StringUtils}
-import com.nvidia.spark.rapids.shims.{GetSequenceSize, NullIntolerantShim, ShimExpression,
-  SparkShimImpl}
+import com.nvidia.spark.rapids.shims.{ArraySetOpsShims, GetSequenceSize, NullIntolerantShim,
+  ShimExpression, SparkShimImpl}
 
 import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, TypeCoercion}
 import org.apache.spark.sql.catalyst.expressions.{ArraySort, ElementAt, ExpectsInputTypes, Expression,
@@ -125,6 +125,23 @@ case class GpuSlice(x: Expression, start: Expression, length: Expression)
   override def second: Expression = start
   override def third: Expression = length
 
+  // The zero-start and negative-length checks below throw, so this expression must be reported
+  // as having side effects unless both arguments are literals that are known to pass them.
+  // Without this, GpuIf/GpuCaseWhen evaluate the whole batch and fail on rows their predicate
+  // never selects, while Spark on the CPU never evaluates slice for those rows at all.
+  override def hasSideEffects: Boolean =
+    super.hasSideEffects || !(isNonZeroLiteral(start) && isNonNegativeLiteral(length))
+
+  private def isNonZeroLiteral(e: Expression): Boolean = e match {
+    case GpuLiteral(s: Int, _) => s != 0
+    case _ => false
+  }
+
+  private def isNonNegativeLiteral(e: Expression): Boolean = e match {
+    case GpuLiteral(l: Int, _) => l >= 0
+    case _ => false
+  }
+
   override def doColumnar(numRows: Int, listS: GpuScalar, startS: GpuScalar,
       lengthS: GpuScalar): ColumnVector = {
     // When either start or length is null, return all nulls like the CPU does.
@@ -200,18 +217,24 @@ case class GpuSlice(x: Expression, start: Expression, length: Expression)
     } else {
       val list = listCol.getBase
       val start = startS.getValue.asInstanceOf[Int]
-      if (start == 0) {
-        throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
-      }
-      // keep null as original, or null it out if `list[i]`  is null
+      // keep null as original, or null it out if `list[i]` is null
       withResource(NullUtilities.mergeNulls(lengthCol.getBase, list)) { length =>
-        withResource(length.min()) { minLen =>
-          if (minLen.isValid && minLen.getInt < 0) {
-            throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName,
-              minLen.getInt)
+        // If all rows are null after merging (complementary nulls), return all nulls
+        // without checking start == 0, matching CPU behavior
+        if (length.getNullCount == length.getRowCount) {
+          GpuColumnVector.columnVectorFromNull(listCol.getRowCount.toInt, dataType)
+        } else {
+          if (start == 0) {
+            throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
           }
+          withResource(length.min()) { minLen =>
+            if (minLen.isValid && minLen.getInt < 0) {
+              throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName,
+                minLen.getInt)
+            }
+          }
+          GpuListSliceUtils.listSlice(list, start, length, false)
         }
-        GpuListSliceUtils.listSlice(list, start, length, false)
       }
     }
   }
@@ -227,18 +250,27 @@ case class GpuSlice(x: Expression, start: Expression, length: Expression)
       val list = listCol.getBase
       val start = startCol.getBase
       val length = lengthS.getValue.asInstanceOf[Int]
-      withResource(Scalar.fromInt(0)) { zero =>
-        if (start.contains(zero)) {
-          throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
+      // null out the start of the rows the CPU never evaluates, so that neither the check
+      // below nor the slice itself sees a start value Spark would have ignored
+      withResource(NullUtilities.mergeNulls(start, list)) { checkedStart =>
+        // If all rows are null after merging (complementary nulls), return all nulls
+        // without checking start == 0 or length < 0, matching CPU behavior
+        if (checkedStart.getNullCount == checkedStart.getRowCount) {
+          GpuColumnVector.columnVectorFromNull(listCol.getRowCount.toInt, dataType)
+        } else {
+          withResource(Scalar.fromInt(0)) { zero =>
+            if (checkedStart.contains(zero)) {
+              throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
+            }
+          }
+          if (length < 0) {
+            // checkedStart above is not all null, so for _some_ row the list and start are
+            // non-null, and length is scalar: that row gets a guaranteed negative index.
+            throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName, length)
+          }
+          GpuListSliceUtils.listSlice(list, checkedStart, length, false)
         }
       }
-      if (length < 0) {
-        // we know not all rows in list/start are nulls since we checked for that at the
-        // beginning of this function, and length is scalar: for _some_ rows we will have
-        // non-null list/start, and a guaranteed negative index.
-        throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName, length)
-      }
-      GpuListSliceUtils.listSlice(list, start, length, false)
     }
   }
 
@@ -252,20 +284,30 @@ case class GpuSlice(x: Expression, start: Expression, length: Expression)
     } else {
       val list = listCol.getBase
       val start = startCol.getBase
-      withResource(Scalar.fromInt(0)) { zero =>
-        if (start.contains(zero)) {
-          throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
-        }
-      }
-      // keep null as original, or null it out if `list[i]` or `start[i]` is null
-      withResource(NullUtilities.mergeNulls(lengthCol.getBase, list, start)) { length =>
-        withResource(length.min()) { minLen =>
-          if (minLen.isValid && minLen.getInt < 0) {
-            throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName,
-              minLen.getInt)
+      // null out the start of the rows the CPU never evaluates, so that neither the check
+      // below nor the slice itself sees a start value Spark would have ignored
+      withResource(NullUtilities.mergeNulls(start, list, lengthCol.getBase)) { checkedStart =>
+        // If all rows are null after merging (complementary nulls), return all nulls
+        // without checking start == 0 or length < 0, matching CPU behavior
+        if (checkedStart.getNullCount == checkedStart.getRowCount) {
+          GpuColumnVector.columnVectorFromNull(listCol.getRowCount.toInt, dataType)
+        } else {
+          withResource(Scalar.fromInt(0)) { zero =>
+            if (checkedStart.contains(zero)) {
+              throw RapidsErrorUtils.unexpectedValueForStartInFunctionError(prettyName)
+            }
+          }
+          // keep null as original, or null it out if `list[i]` or `start[i]` is null
+          withResource(NullUtilities.mergeNulls(lengthCol.getBase, checkedStart)) { length =>
+            withResource(length.min()) { minLen =>
+              if (minLen.isValid && minLen.getInt < 0) {
+                throw RapidsErrorUtils.unexpectedValueForLengthInFunctionError(prettyName,
+                  minLen.getInt)
+              }
+            }
+            GpuListSliceUtils.listSlice(list, checkedStart, length, false)
           }
         }
-        GpuListSliceUtils.listSlice(list, start, length, false)
       }
     }
   }
@@ -982,42 +1024,47 @@ case class GpuFloatArrayMin(child: Expression) extends GpuArrayMin(child) {
     val base = input.getBase()
 
     withResource(base.getChildColumnView(0)) { child =>
-      withResource(child.isNan()){ childIsNan =>
+      val (allNanOrNull, anyNan) = withResource(child.isNan()) { childIsNan =>
         // if all values in each list are nans or nulls
         val allNanOrNull = {
           val childIsNanOrNull = withResource(child.isNull()) {_.or(childIsNan)}
-          withResource(childIsNanOrNull) { newChild =>
-            withResource(base.replaceListChild(newChild)) {
+          withResource(childIsNanOrNull) { _ =>
+            withResource(base.replaceListChild(childIsNanOrNull)) {
               _.listReduce(listAll)
             }
           }
         }
-        withResource(allNanOrNull){ allNanOrNull =>
-          // return nan if the list contains nan, else return null
-          val trueOption = {
-            val anyNan = withResource(base.replaceListChild(childIsNan)) {
-              _.listReduce(listAny)
-            }
-            withResource(anyNan) { anyNan =>
-              withResource(getNanScalar) { nanScalar =>
-                withResource(getNullScalar) { nullScalar =>
-                  anyNan.ifElse(nanScalar, nullScalar)
-                }
-              }
+        closeOnExcept(allNanOrNull) { _ =>
+          val anyNan = withResource(base.replaceListChild(childIsNan)) {
+            _.listReduce(listAny)
+          }
+          (allNanOrNull, anyNan)
+        }
+      }
+      // The per-element NaN mask is no longer needed after the two reductions.
+      withResource(allNanOrNull) { _ =>
+        // return nan if the list contains nan, else return null
+        val trueOption = withResource(anyNan) { _ =>
+          withResource(getNanScalar) { nanScalar =>
+            // The child view borrows data; allNanOrNull is needed by the final ifElse.
+            // with-resource-lint: allow-deep-nesting -- #15997 other owners are ifElse operands.
+            withResource(getNullScalar) { nullScalar =>
+              anyNan.ifElse(nanScalar, nullScalar)
             }
           }
-          withResource(trueOption){ trueOption =>
-            // replace all nans to nulls, and then find the min value.
-            val falseOption = withResource(child.nansToNulls()) { nanToNullChild =>
-              withResource(base.replaceListChild(nanToNullChild)) { nanToNullList =>
-                nanToNullList.listReduce(SegmentedReductionAggregation.min())
-              }
+        }
+        withResource(trueOption) { _ =>
+          // replace all nans to nulls, and then find the min value.
+          val falseOption = withResource(child.nansToNulls()) { nanToNullChild =>
+            // Both result columns are needed by the final ifElse; the child view borrows data.
+            // with-resource-lint: allow-deep-nesting -- #15997 normalized child backs this view.
+            withResource(base.replaceListChild(nanToNullChild)) { nanToNullList =>
+              nanToNullList.listReduce(SegmentedReductionAggregation.min())
             }
-            // if a list contains values other than nan or null
-            // return `trueOption`, else return `falseOption`.
-            withResource(falseOption){ falseOption =>
-              allNanOrNull.ifElse(trueOption, falseOption)
-            }
+          }
+          // All-NaN/null lists use the NaN/null option; other lists use the minimum.
+          withResource(falseOption) { _ =>
+            allNanOrNull.ifElse(trueOption, falseOption)
           }
         }
       }
@@ -1341,20 +1388,28 @@ case class GpuArraysZip(children: Seq[Expression]) extends GpuExpression with Sh
     withResource(padded.safeMap(_.getChildColumnView(0))) { children =>
       // Put them into a struct column view
       withResource(ColumnView.makeStructView(children: _*)) { structView =>
-        // Make the struct a list using the input's offsets and validity
-        // in the cheapest way possible.
-        val proto = padded.head
-        withResource(proto.getValid) { valid =>
-          withResource(proto.getOffsets) { offsets =>
-            withResource(new ColumnView(DType.LIST, proto.getRowCount,
-              java.util.Optional.of[java.lang.Long](proto.getNullCount),
-              valid, offsets, Array(structView))) { retView =>
-              // Finally copy the result out to a ColumnVector so we can return it
-              retView.copyToColumnVector()
-            }
-          }
+        // Reuse the input's offsets and validity, then copy into an owning result.
+        withResource(padded.head.replaceListChild(structView)) { retView =>
+          retView.copyToColumnVector()
         }
       }
+    }
+  }
+}
+
+private object GpuArraySetOps {
+  def normalizeFloatingPointOutputIfNeeded(
+      result: ColumnVector,
+      dataType: DataType): ColumnVector = {
+    if (ArraySetOpsShims.shouldNormalizeFloatingPointOutput) {
+      withResource(result) { result =>
+        ColumnCastUtil.deepTransform(result, Some(dataType)) {
+          case (cv, Some(FloatType | DoubleType)) =>
+            cv.normalizeNANsAndZeros()
+        }
+      }
+    } else {
+      result
     }
   }
 }
@@ -1413,7 +1468,9 @@ case class GpuArrayExcept(left: Expression, right: Expression)
   override def nullable: Boolean = true
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuColumnVector): ColumnVector = {
-    ColumnView.listsDifferenceDistinct(lhs.getBase, rhs.getBase)
+    GpuArraySetOps.normalizeFloatingPointOutputIfNeeded(
+      ColumnView.listsDifferenceDistinct(lhs.getBase, rhs.getBase),
+      dataType)
   }
 
   override def doColumnar(lhs: GpuScalar, rhs: GpuColumnVector): ColumnVector = {
@@ -1458,7 +1515,9 @@ case class GpuArrayIntersect(left: Expression, right: Expression)
   override def nullable: Boolean = true
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuColumnVector): ColumnVector = {
-    ColumnView.listsIntersectDistinct(lhs.getBase, rhs.getBase)
+    GpuArraySetOps.normalizeFloatingPointOutputIfNeeded(
+      ColumnView.listsIntersectDistinct(lhs.getBase, rhs.getBase),
+      dataType)
   }
 
   override def doColumnar(lhs: GpuScalar, rhs: GpuColumnVector): ColumnVector = {
@@ -1503,7 +1562,9 @@ case class GpuArrayUnion(left: Expression, right: Expression)
   override def nullable: Boolean = true
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuColumnVector): ColumnVector = {
-    ColumnView.listsUnionDistinct(lhs.getBase, rhs.getBase)
+    GpuArraySetOps.normalizeFloatingPointOutputIfNeeded(
+      ColumnView.listsUnionDistinct(lhs.getBase, rhs.getBase),
+      dataType)
   }
 
   override def doColumnar(lhs: GpuScalar, rhs: GpuColumnVector): ColumnVector = {
@@ -1783,26 +1844,30 @@ case class GpuArrayRemove(left: Expression, right: Expression) extends GpuBinary
 
   private def constructBooleanMask(lhs: ColumnView, rhs: ColumnView,
                                    offSets: ColumnView, rowCount: Long): ColumnVector = {
-    withResource(lhs) { lhs =>
-      withResource(rhs) { rhs =>
-        val boolMaskNoNans = lhs.equalToNullAware(rhs)
-        val boolMaskWithNans = if (lhs.getType == DType.FLOAT32 || lhs.getType == DType.FLOAT64) {
+    withResource(offSets) { _ =>
+      val boolMaskWithNans = withResource(lhs) { _ =>
+        withResource(rhs) { _ =>
+          val boolMaskNoNans = lhs.equalToNullAware(rhs)
+          if (lhs.getType == DType.FLOAT32 || lhs.getType == DType.FLOAT64) {
             // Compare NaN values for arrays with float or double type
-            withResource(booleanMaskNansOnly(lhs, rhs)) { boolMaskNansOnly =>
-              withResource(boolMaskNoNans) { boolMaskNoNans =>
+            withResource(boolMaskNoNans) { _ =>
+              // Offsets borrow input data. Splitting the comparisons would require passing
+              // both masks out together and separately protecting them on exceptions.
+              // with-resource-lint: allow-deep-nesting -- #15997 keep comparison cleanup together.
+              withResource(booleanMaskNansOnly(lhs, rhs)) { boolMaskNansOnly =>
                 boolMaskNoNans.or(boolMaskNansOnly)
               }
             }
           } else {
             boolMaskNoNans
           }
-        withResource(boolMaskWithNans) { boolMaskWithNans =>
-          withResource(boolMaskWithNans.not) { boolMaskToKeep =>
-            withResource(offSets) { offSets =>
-              boolMaskToKeep.makeListFromOffsets(rowCount, offSets)
-            }
-          }
         }
+      }
+      val boolMaskToKeep = withResource(boolMaskWithNans) { _ =>
+        boolMaskWithNans.not
+      }
+      withResource(boolMaskToKeep) { _ =>
+        boolMaskToKeep.makeListFromOffsets(rowCount, offSets)
       }
     }
   }
@@ -1861,7 +1926,9 @@ case class GpuArrayDistinct(child: Expression) extends GpuUnaryExpression with N
   override def dataType: DataType = child.dataType
 
   override def doColumnar(input: GpuColumnVector): ColumnVector = {
-    input.getBase.dropListDuplicates(DuplicateKeepOption.KEEP_FIRST)
+    GpuArraySetOps.normalizeFloatingPointOutputIfNeeded(
+      input.getBase.dropListDuplicates(DuplicateKeepOption.KEEP_FIRST),
+      dataType)
   }
 }
 

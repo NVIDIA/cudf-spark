@@ -16,7 +16,6 @@
 
 /*** spark-rapids-shim-json-lines
 {"spark":["330","350"],"carryForward":"all"}
-{"spark":["350db143"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.shims
 
@@ -36,4 +35,9 @@ object SparkSessionUtils {
   def withActiveSession[T](ss: SparkSession)(body: => T): T = {
     ss.withActive(body)
   }
+
+  def cloneSession(ss: SparkSession): SparkSession = ss.cloneSession()
+
+  // Spark 3.x has no per-session artifact state to release.
+  def releaseClonedSession(ss: SparkSession): Unit = {}
 }

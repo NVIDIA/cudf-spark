@@ -66,6 +66,8 @@ final class NoRuleDataFromReplacementRule extends DataFromReplacementRule {
 
 object RapidsMeta {
   val gpuSupportedTag = TreeNodeTag[Set[String]]("rapids.gpu.supported")
+  private[rapids] final val NOT_ALL_EXPRS_REPLACEABLE_MSG = "not all expressions can be replaced"
+  private[rapids] final val CANNOT_CONVERT_TO_GPU_MSG = "Cannot be converted to GPU"
 
   def noNeedToReplaceReason(klass: Class[_]) = s"there is no need to replace $klass"
 }
@@ -355,7 +357,7 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
 
   // Hook for subclasses to run expression-level optimizations at the appropriate layer.
   // Default no-op so non-plan metas do not run bridge optimization.
-  protected def runChildExprBridgeOptimization(): Unit = {}
+  protected def runChildExprBridgeOptimization(): Unit = { /* Default no-op */ }
 
   /**
    * Do any extra checks and tag yourself if you are compatible or not.  Be aware that this may
@@ -512,12 +514,12 @@ abstract class PartMeta[INPUT <: Partitioning](part: INPUT,
   override final def tagSelfForGpu(): Unit = {
     rule.getChecks.foreach(_.tag(this))
     if (!canExprTreeBeReplaced) {
-      willNotWorkOnGpu("not all expressions can be replaced")
+      willNotWorkOnGpu(RapidsMeta.NOT_ALL_EXPRS_REPLACEABLE_MSG)
     }
     tagPartForGpu()
   }
 
-  def tagPartForGpu(): Unit = {}
+  def tagPartForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
 
   override protected def runChildExprBridgeOptimization(): Unit = {
     GpuCpuBridgeOptimizer.checkAndOptimizeExpressionMetas(childExprs)
@@ -538,7 +540,7 @@ final class RuleNotFoundPartMeta[INPUT <: Partitioning](
   }
 
   override def convertToGpu(): GpuPartitioning =
-    throw new IllegalStateException("Cannot be converted to GPU")
+    throw new IllegalStateException(RapidsMeta.CANNOT_CONVERT_TO_GPU_MSG)
 }
 
 /**
@@ -556,7 +558,7 @@ abstract class ScanMeta[INPUT <: Scan](scan: INPUT,
   override val childParts: Seq[PartMeta[_]] = Seq.empty
   override val childDataWriteCmds: Seq[DataWritingCommandMeta[_]] = Seq.empty
 
-  override def tagSelfForGpu(): Unit = {}
+  override def tagSelfForGpu(): Unit = { /* Default no-op for scans without extra checks */ }
 
   def supportsRuntimeFilters: Boolean = false
 }
@@ -575,7 +577,7 @@ final class RuleNotFoundScanMeta[INPUT <: Scan](
   }
 
   override def convertToGpu(): GpuScan =
-    throw new IllegalStateException("Cannot be converted to GPU")
+    throw new IllegalStateException(RapidsMeta.CANNOT_CONVERT_TO_GPU_MSG)
 }
 
 /**
@@ -604,7 +606,7 @@ abstract class DataWritingCommandMeta[INPUT <: DataWritingCommand](
     tagSelfForGpuInternal()
   }
 
-  protected def tagSelfForGpuInternal(): Unit = {}
+  protected def tagSelfForGpuInternal(): Unit = { /* Default no-op */ }
 
   // Check whether data type of intput/output contains timestamp type, which
   // is related to time zone.
@@ -637,7 +639,7 @@ final class RuleNotFoundDataWritingCommandMeta[INPUT <: DataWritingCommand](
   }
 
   override def convertToGpu(): GpuDataWritingCommand =
-    throw new IllegalStateException("Cannot be converted to GPU")
+    throw new IllegalStateException(RapidsMeta.CANNOT_CONVERT_TO_GPU_MSG)
 }
 
 /**
@@ -683,7 +685,7 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
     val newExprReplaceVal = canExprTreeBeReplaced
     if (previousExprReplaceVal != newExprReplaceVal &&
         !newExprReplaceVal) {
-      willNotWorkOnGpu("not all expressions can be replaced")
+      willNotWorkOnGpu(RapidsMeta.NOT_ALL_EXPRS_REPLACEABLE_MSG)
     }
   }
 
@@ -819,11 +821,19 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
     }
   }
 
+  private def requiresCpuDecimalInputs(expr: BaseExprMeta[_]): Boolean = expr match {
+    case cast: CastExprMetaBase[_] if cast.requiresCpuDecimalInputs => true
+    case _ => expr.childExprs.exists(requiresCpuDecimalInputs)
+  }
+
   override final def tagSelfForGpu(): Unit = {
     rule.getChecks.foreach(_.tag(this))
 
     if (!canExprTreeBeReplaced) {
-      willNotWorkOnGpu("not all expressions can be replaced")
+      willNotWorkOnGpu(RapidsMeta.NOT_ALL_EXPRS_REPLACEABLE_MSG)
+      if (childExprs.exists(requiresCpuDecimalInputs)) {
+        entirePlanWillNotWork("Casting decimals to nonpositive precision requires CPU inputs")
+      }
     }
 
     if (!canScansBeReplaced) {
@@ -870,11 +880,20 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
    * one of its children please take special care to update the comment inside
    * `tagSelfForGpu` so we don't end up with something that could be cyclical.
    */
-  def tagPlanForGpu(): Unit = {}
+  def tagPlanForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
+
+  /**
+   * Add or update tags on the converted GPU plan after Spark tags have been copied from `wrapped`.
+   * Set custom tags here rather than in `convertToGpu`: Spark's `copyTagsFrom` skips a destination
+   * that already has tags. Conversion can return an existing node, whose tags are preserved by
+   * that copy; implementations should take care when updating such a node.
+   */
+  protected def tagConvertedPlan(converted: GpuExec): Unit = {}
 
   /**
    * If this is enabled to be converted to a GPU version convert it and return the result, else
    * do what is needed to possibly convert the rest of the plan.
+   * Plan conversion callers should use this entry point so replacement nodes preserve Spark tags.
    */
   final def convertIfNeeded(): SparkPlan = {
     if (shouldThisBeRemoved) {
@@ -886,7 +905,12 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
       childPlans.head.convertIfNeeded()
     } else {
       if (canThisBeReplaced) {
-        convertToGpu()
+        val converted = convertToGpu()
+        // Match Spark's tree rewrites: carry tags to a fresh replacement, while preserving
+        // the tags of an existing node when conversion returns one (for example, a child).
+        converted.copyTagsFrom(wrapped)
+        tagConvertedPlan(converted)
+        converted
       } else {
         convertToCpu()
       }
@@ -971,7 +995,7 @@ final class RuleNotFoundSparkPlanMeta[INPUT <: SparkPlan](
     willNotWorkOnGpu(s"GPU does not currently support the operator ${plan.getClass}")
 
   override def convertToGpu(): GpuExec =
-    throw new IllegalStateException("Cannot be converted to GPU")
+    throw new IllegalStateException(RapidsMeta.CANNOT_CONVERT_TO_GPU_MSG)
 }
 
 /**
@@ -990,7 +1014,7 @@ final class DoNotReplaceOrWarnSparkPlanMeta[INPUT <: SparkPlan](
     willNotWorkOnGpu(noNeedToReplaceReason(plan.getClass))
 
   override def convertToGpu(): GpuExec =
-    throw new IllegalStateException("Cannot be converted to GPU")
+    throw new IllegalStateException(RapidsMeta.CANNOT_CONVERT_TO_GPU_MSG)
 }
 
 sealed abstract class ExpressionContext
@@ -1270,7 +1294,7 @@ abstract class BaseExprMeta[INPUT <: Expression](
    * Called to verify that this expression will work on the GPU. For most expressions without
    * extra checks all of the checks should have already been done.
    */
-  def tagExprForGpu(): Unit = {}
+  def tagExprForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
 
   final def willNotWorkInAst(because: String): Unit = cannotBeAstReasons.add(because)
 
@@ -1423,7 +1447,7 @@ abstract class BaseExprMeta[INPUT <: Expression](
       CurrentOrigin.withOrigin(wrapped.origin) {
         val converted = convertToGpuImpl()
         if (conf.isProjectAstEnabled) {
-          GpuProjectAstPlanner.tagLegacySupport(converted, canSelfBeAst)
+          GpuProjectAstPlanner.tagConvertedLegacySupport(wrapped, converted, canSelfBeAst)
         }
         converted
       }
@@ -1813,7 +1837,7 @@ abstract class AggExprMeta[INPUT <: AggregateFunction](
   }
 
   // not all aggs overwrite this
-  def tagAggForGpu(): Unit = {}
+  def tagAggForGpu(): Unit = { /* Default no-op when generic checks suffice */ }
 
   override final def convertToGpuImpl(): GpuExpression =
     convertToGpu(childExprs.map(_.convertToGpu()))
@@ -2031,5 +2055,5 @@ final class RuleNotFoundRunnableCommandMeta[INPUT <: RunnableCommand](
     willNotWorkOnGpu(s"GPU does not currently support the command ${cmd.getClass}")
 
   override def convertToGpu(): RunnableCommand =
-    throw new IllegalStateException("Cannot be converted to GPU")
+    throw new IllegalStateException(RapidsMeta.CANNOT_CONVERT_TO_GPU_MSG)
 }

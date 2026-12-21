@@ -25,18 +25,44 @@ import com.nvidia.spark.rapids.parquet.ParquetCachedBatchSerializer
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
+import org.apache.spark.sql.rapids.execution.PCBSNullSafeRowToColumnarExec
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.types.{LongType, StructField, StructType, VariantType}
+import org.apache.spark.sql.types.{LongType, MetadataBuilder, StructField, StructType, VariantType}
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 import org.apache.spark.storage.StorageLevel.MEMORY_ONLY
 
 class CachedBatchWriterVariantSuite extends SparkQueryCompareTestSuite {
   import CachedBatchWriterVariantSuite._
 
-  // ColumnarBatchRow.copy() does not take Variant on Spark 4.0 and 4.1.0-4.1.1, so the
-  // columnar entry has to carry its row into the next batch without copying it.
-  test("columnar entry carries a Variant row into the next batch with its own values") {
-    // Each row is estimated at 2056 bytes, so a 16 KiB budget holds seven of them.
+  test("CPU columnar cache transition preserves Variant alongside NullType") {
+    withCpuSparkSession { spark =>
+      val source = spark.range(0, 4, 1, 2).selectExpr("id",
+        """parse_json(format_string('{"id": %d}', id)) as v""", "null as n")
+        .withMetadata("n", new MetadataBuilder().putString("origin", "null cache").build())
+      val plan = source.queryExecution.executedPlan
+      val expected = plan.executeCollect().map { row =>
+        val v = row.getVariant(1)
+        (row.getLong(0), v.getValue.toSeq, v.getMetadata.toSeq, row.isNullAt(2))
+      }.sortBy(_._1)
+      val transition = PCBSNullSafeRowToColumnarExec(plan)
+      assert(transition.schema == source.schema)
+      val actual = transition.executeColumnar().mapPartitions { batches =>
+        batches.flatMap { batch =>
+          (0 until batch.numRows()).iterator.map { index =>
+            val v = batch.column(1).getVariant(index)
+            (batch.column(0).getLong(index), v.getValue.toSeq, v.getMetadata.toSeq,
+              batch.column(2).isNullAt(index))
+          }
+        }
+      }.collect().sortBy(_._1)
+      assert(actual.toSeq == expected.toSeq)
+    }
+  }
+
+  // Exercise Variant values across CPU cache record boundaries without copying input rows:
+  // ColumnarBatchRow.copy() does not support Variant on Spark 4.0 and 4.1.0-4.1.1.
+  test("columnar entry preserves Variant values across cache record boundaries") {
+    // Distinct 4 KiB payloads exceed the 16 KiB buffered-data budget across several records.
     val numRows = 30
     val attrs = Seq(AttributeReference("id", LongType, nullable = false)(),
       AttributeReference("v", VariantType, nullable = false)())
@@ -44,7 +70,7 @@ class CachedBatchWriterVariantSuite extends SparkQueryCompareTestSuite {
     withCpuSparkSession(spark => {
       // Spark's parse_json makes the Variant values, as no builder API exists on every runtime.
       val sources = spark.range(0, numRows, 1, 1).selectExpr("id",
-        """parse_json(format_string('{"id": %d, "s": "%04d"}', id, id))""")
+        """parse_json(format_string('{"id": %d, "s": "%04096d"}', id, id))""")
         .queryExecution.executedPlan.executeCollect()
         .map(r => (r.getLong(0), r.getVariant(1).getValue, r.getVariant(1).getMetadata))
       val ser = new ParquetCachedBatchSerializer

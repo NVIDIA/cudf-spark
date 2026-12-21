@@ -137,6 +137,8 @@ case class GpuAcoshCompat(child: Expression) extends GpuUnaryMathExpression("ACO
     }
   }
 
+  override def selfConvertsToAst: Boolean = true
+
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
     // Typically we would just use UnaryOp.ARCCOSH, but there are corner cases where cudf
     // produces a better result (it does not overflow) than spark does, but our goal is
@@ -206,16 +208,6 @@ case class GpuAtan(child: Expression) extends CudfUnaryMathExpression("ATAN") {
 case class GpuAtanh(child: Expression) extends CudfUnaryMathExpression("ATANH") {
   override def unaryOp: UnaryOp = UnaryOp.ARCTANH
   override def outputTypeOverride: DType = DType.FLOAT64
-}
-
-object GpuFloorCeil {
-  def unboundedOutputPrecision(dt: DecimalType): Int = {
-    if (dt.scale == 0) {
-      dt.precision
-    } else {
-      dt.precision - dt.scale + 1
-    }
-  }
 }
 
 case class GpuCeil(child: Expression, outputType: DataType)
@@ -480,6 +472,8 @@ case class GpuCot(child: Expression) extends GpuUnaryMathExpression("COT") {
     }
   }
 
+  override def selfConvertsToAst: Boolean = true
+
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
     new ast.BinaryOperation(ast.BinaryOperator.DIV, ast.Literal.ofDouble(1),
       new ast.UnaryOperation(ast.UnaryOperator.TAN,
@@ -625,6 +619,14 @@ abstract class CudfBinaryMathExpression(name: String) extends CudfBinaryExpressi
   override def dataType: DataType = DoubleType
 }
 
+object GpuRoundBase {
+  // At scale zero the rounding boundaries are exactly representable half-integers.
+  // Decimal conversion cannot move a round-tripping value across one of these boundaries;
+  // larger floating-point values are already integral. Only signed zero needs normalization.
+  def isZeroScale(scale: Expression): Boolean =
+    GpuOverrides.extractLit(scale).exists(_.value == 0)
+}
+
 // Due to SPARK-39226, the dataType of round-like functions differs by Spark versions.
 abstract class GpuRoundBase(
     child: Expression,
@@ -642,8 +644,10 @@ abstract class GpuRoundBase(
 
   override def inputTypes: Seq[AbstractDataType] = Seq(NumericType, IntegerType)
 
-  override def doColumnar(value: GpuColumnVector, scale: GpuScalar): ColumnVector = {
+  override def doColumnar(value: GpuColumnVector, scale: GpuScalar): ColumnVector =
+    roundColumn(value, scale, native = false)
 
+  def roundColumn(value: GpuColumnVector, scale: GpuScalar, native: Boolean): ColumnVector = {
     val lhsValue = value.getBase
     val scaleVal = scale.getValue.asInstanceOf[Int]
 
@@ -667,19 +671,19 @@ abstract class GpuRoundBase(
       case IntegerType =>
         fixUpOverflowInts(() => Scalar.fromInt(0), scaleVal, lhsValue)
       case LongType =>
-        fixUpOverflowInts(() => Scalar.fromLong(0L), scaleVal, lhsValue)
+        fixUpOverflowInts(() => Scalar.fromLong(0L), scaleVal, lhsValue, native)
       case FloatType =>
         fpZeroReplacement(
           () => Scalar.fromFloat(0.0f),
           () => Scalar.fromFloat(Float.PositiveInfinity),
           () => Scalar.fromFloat(Float.NegativeInfinity),
-          scaleVal, lhsValue)
+          scaleVal, lhsValue, native)
       case DoubleType =>
         fpZeroReplacement(
           () => Scalar.fromDouble(0.0),
           () => Scalar.fromDouble(Double.PositiveInfinity),
           () => Scalar.fromDouble(Double.NegativeInfinity),
-          scaleVal, lhsValue)
+          scaleVal, lhsValue, native)
       case _ =>
         throw new IllegalArgumentException(s"Round operator doesn't support $dataType")
     }
@@ -695,15 +699,18 @@ abstract class GpuRoundBase(
   // For scales equaling to max digits, we need to perform round. Fortunately, round up
   // will NOT occur on the max digits of numeric types except LongType. Therefore, we only
   // need to handle round down for most of types, through returning zero values.
-  private def fixUpOverflowInts(zeroFn: () => Scalar,
+  private[rapids] def fixUpOverflowInts(zeroFn: () => Scalar,
       scale: Int,
-      lhs: ColumnVector): ColumnVector = {
+      lhs: ColumnVector,
+      native: Boolean = false): ColumnVector = {
     // Rounding on the max digit of long values, which should be specialized handled since
     // it may be needed to round up, which will produce inconsistent results because of
     // overflow. Otherwise, we only need to handle round down situations.
-    if (-scale == 19 && lhs.getType == DType.INT64) {
+    val atLongBound = scale == -19 && lhs.getType == DType.INT64
+    // In ANSI mode let the native kernel check overflow at the INT64 boundary.
+    if (atLongBound && !(native && ansiEnabled)) {
       fixUpInt64OnBounds(lhs)
-    } else if (-scale >= lhs.getType.getPrecisionForInt) {
+    } else if (!atLongBound && -scale >= lhs.getType.getPrecisionForInt) {
       withResource(zeroFn()) { s =>
         withResource(ColumnVector.fromScalar(s, lhs.getRowCount.toInt)) { zero =>
           // set null mask if necessary
@@ -791,12 +798,22 @@ abstract class GpuRoundBase(
   // circumstance, cuDF produces different results to Spark.
   // Compared to integral values, fixing up round overflow of float points needs to take care
   // of some special values: nan, inf, -inf.
-  def fpZeroReplacement(zeroFn: () => Scalar,
+  private[rapids] def fpZeroReplacement(zeroFn: () => Scalar,
       infFn: () => Scalar,
       negInfFn: () => Scalar,
       scale: Int,
-      lhs: ColumnVector): ColumnVector = {
+      lhs: ColumnVector,
+      native: Boolean): ColumnVector = {
     val maxDigits = if (dataType == FloatType) 39 else 309
+    def normalizeZero(result: ColumnVector): ColumnVector = {
+      // Spark rounds via BigDecimal, which loses the sign of zero. IEEE rounding retains it.
+      // Adding positive zero normalizes either zero sign without changing other rounded values.
+      withResource(result) { rounded =>
+        withResource(zeroFn()) { zero =>
+          rounded.add(zero)
+        }
+      }
+    }
     if (-scale >= maxDigits) {
       // replaces common values (!Null AND !Nan AND !Inf And !-Inf) with zero, while keeps
       // all the special values unchanged
@@ -818,11 +835,10 @@ abstract class GpuRoundBase(
           cond.ifElse(zero, lhs)
         }
       }
-    } else if (scale >= maxDigits) {
-      // just returns the original values
-      lhs.incRefCount()
     } else {
-      Arithmetic.round(lhs, scale, roundMode)
+      val result = if (scale >= maxDigits) lhs.incRefCount()
+      else Arithmetic.round(lhs, scale, roundMode)
+      if (native || scale == 0) normalizeZero(result) else result
     }
   }
 

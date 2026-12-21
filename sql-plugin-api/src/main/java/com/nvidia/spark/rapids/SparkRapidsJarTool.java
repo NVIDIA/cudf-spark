@@ -63,8 +63,13 @@ public final class SparkRapidsJarTool {
   private static final String NATIVE_DEP_UTIL = "ai.rapids.cudf.NativeDepUtil";
   private static final String NATIVE_DEP_UTIL_CLASS =
       "ai/rapids/cudf/NativeDepUtil.class";
-  private static final Pattern SPARK_SHIM = Pattern.compile("spark(\\d)(\\d)(\\d)(.*)");
+  private static final Pattern SPARK_SHIM =
+      Pattern.compile("spark(\\d)(\\d)(\\d{1,2})([a-z][a-z0-9]*)?");
   private static final int COPY_BUFFER_SIZE = 128 * 1024;
+  static final String ZSTD_INPUT_STREAM = "com.github.luben.zstd.ZstdInputStreamNoFinalizer";
+  private static final String EXTRACT_COMMAND =
+      "java -cp \"<dist.jar>" + File.pathSeparator + "<zstd-jni.jar>\" " +
+          "com.nvidia.spark.rapids.SparkRapidsJarTool extract <library-name> <destination>";
 
   private SparkRapidsJarTool() {
   }
@@ -100,8 +105,7 @@ public final class SparkRapidsJarTool {
       return 0;
     }
     if (args.length == 3 && "extract".equals(args[0])) {
-      extractNativeDependency(args);
-      return 0;
+      return extractNativeDependency(args, err);
     }
 
     err.println("Invalid arguments");
@@ -109,13 +113,22 @@ public final class SparkRapidsJarTool {
     return 2;
   }
 
-  private static void extractNativeDependency(String[] args) throws IOException {
+  private static int extractNativeDependency(String[] args, PrintStream err) throws IOException {
     String os = System.getProperty("os.name");
     String hostArchitecture = System.getProperty("os.arch");
     String packagedArchitecture;
     try (JarFile jar = new JarFile(getJarPath())) {
       packagedArchitecture = selectNativeArchitecture(
           nativeLibrariesByArchitecture(jar, os), args[1], hostArchitecture);
+      String manifest = packagedArchitecture + "/" + os + "/" +
+          System.mapLibraryName(args[1]) + CHUNK_MANIFEST_SUFFIX;
+      if (requiresZstd(jar, manifest)) {
+        String problem = initializeZstd(SparkRapidsJarTool.class.getClassLoader());
+        if (problem != null) {
+          err.println(problem);
+          return 1;
+        }
+      }
     }
     if (hostArchitecture.equals(packagedArchitecture)) {
       NativeDepUtil.main(args);
@@ -126,6 +139,37 @@ public final class SparkRapidsJarTool {
       } finally {
         System.setProperty("os.arch", hostArchitecture);
       }
+    }
+    return 0;
+  }
+
+  static boolean requiresZstd(JarFile jar, String manifest) throws IOException {
+    JarEntry entry = jar.getJarEntry(manifest);
+    if (entry == null) {
+      return false;
+    }
+    Properties properties = new Properties();
+    try (InputStream in = jar.getInputStream(entry)) {
+      properties.load(in);
+    }
+    return "zstd".equals(properties.getProperty("chunk.compression", "none").trim());
+  }
+
+  /**
+   * Load zstd-jni's native library for the host before extraction may override os.arch,
+   * which zstd-jni uses to select that library.
+   *
+   * @return null when zstd-jni is ready, otherwise a message explaining why it is not
+   */
+  static String initializeZstd(ClassLoader loader) {
+    try {
+      Class.forName(ZSTD_INPUT_STREAM, true, loader);
+      return null;
+    } catch (ClassNotFoundException e) {
+      return "Zstd native extraction needs zstd-jni on the classpath. Run:" +
+          System.lineSeparator() + "  " + EXTRACT_COMMAND;
+    } catch (LinkageError e) {
+      return "zstd-jni could not load its native library: " + e;
     }
   }
 
@@ -344,7 +388,7 @@ public final class SparkRapidsJarTool {
   }
 
   private static Set<String> findSparkShims(JarFile jar) throws IOException {
-    Set<String> shims = new TreeSet<>();
+    Set<String> shims = new TreeSet<>(SparkRapidsJarTool::compareSparkShims);
     JarEntry services = jar.getJarEntry(SHIM_SERVICES);
     if (services != null) {
       try (BufferedReader reader = new BufferedReader(new InputStreamReader(
@@ -365,13 +409,38 @@ public final class SparkRapidsJarTool {
     return shims;
   }
 
-  private static String formatSparkShim(String shim) {
+  static int compareSparkShims(String left, String right) {
+    Matcher leftMatcher = SPARK_SHIM.matcher(left);
+    Matcher rightMatcher = SPARK_SHIM.matcher(right);
+    boolean leftMatches = leftMatcher.matches();
+    boolean rightMatches = rightMatcher.matches();
+    if (leftMatches != rightMatches) {
+      return leftMatches ? -1 : 1;
+    }
+    if (!leftMatches) {
+      return left.compareTo(right);
+    }
+    for (int group = 1; group <= 3; group++) {
+      int result = Integer.compare(
+          Integer.parseInt(leftMatcher.group(group)),
+          Integer.parseInt(rightMatcher.group(group)));
+      if (result != 0) {
+        return result;
+      }
+    }
+    String leftSuffix = leftMatcher.group(4) == null ? "" : leftMatcher.group(4);
+    String rightSuffix = rightMatcher.group(4) == null ? "" : rightMatcher.group(4);
+    int suffixResult = leftSuffix.compareTo(rightSuffix);
+    return suffixResult != 0 ? suffixResult : left.compareTo(right);
+  }
+
+  static String formatSparkShim(String shim) {
     Matcher matcher = SPARK_SHIM.matcher(shim);
     if (!matcher.matches()) {
       return shim;
     }
     String version = matcher.group(1) + "." + matcher.group(2) + "." + matcher.group(3);
-    String suffix = matcher.group(4);
+    String suffix = matcher.group(4) == null ? "" : matcher.group(4);
     if (suffix.startsWith("db") && suffix.length() > 2) {
       version += "-databricks-" + suffix.substring(2);
     } else if (!suffix.isEmpty()) {
@@ -410,7 +479,7 @@ public final class SparkRapidsJarTool {
     }
     if (extractionAvailable) {
       out.println("Extract one with:");
-      out.println("  java -jar <dist.jar> extract <library-name> <destination>");
+      out.println("  " + EXTRACT_COMMAND);
     } else {
       out.println("Native extraction unavailable: missing " + NATIVE_DEP_UTIL);
     }
@@ -450,7 +519,7 @@ public final class SparkRapidsJarTool {
     out.println("  java -jar <dist.jar> [info]");
     out.println("  java -jar <dist.jar> checksum");
     if (extractionAvailable) {
-      out.println("  java -jar <dist.jar> extract <library-name> <destination>");
+      out.println("  " + EXTRACT_COMMAND);
     }
     out.println("  java -jar <dist.jar> help");
   }

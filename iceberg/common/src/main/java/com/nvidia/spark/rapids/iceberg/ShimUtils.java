@@ -16,15 +16,14 @@
 
 package com.nvidia.spark.rapids.iceberg;
 
-import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.RapidsConf;
 import com.nvidia.spark.rapids.ShimLoader;
-import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile;
 import com.nvidia.spark.rapids.iceberg.parquet.ColumnAction;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuRowGroupFilter;
+import com.nvidia.spark.rapids.iceberg.parquet.GpuRowGroupFilterBuilder;
 import com.nvidia.spark.rapids.iceberg.parquet.converter.ParquetUnshader;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 
-import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
@@ -39,11 +38,11 @@ import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.io.PartitioningWriter;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.schema.SchemaWithPartnerVisitor;
-import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType;
 import org.apache.iceberg.spark.source.GpuSparkScan;
 import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.Types;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.read.Scan;
 import org.apache.spark.sql.connector.write.DeltaBatchWrite;
@@ -90,6 +89,35 @@ public class ShimUtils {
 
     public static int formatVersion(Table table) {
         return IMPL.formatVersion(table);
+    }
+
+    public static boolean hasInitialDefault(Types.NestedField field) {
+        return IMPL.hasInitialDefault(field);
+    }
+
+    public static Object initialDefaultToSpark(Types.NestedField field) {
+        return IMPL.initialDefaultToSpark(field);
+    }
+
+    public static MessageType pruneColumns(
+            MessageType fileSchema, Schema requiredSchema, boolean useFallbackIds) {
+        return IMPL.pruneColumns(fileSchema, requiredSchema, useFallbackIds);
+    }
+
+    public static GpuRowGroupFilter rowGroupFilter(GpuRowGroupFilterBuilder builder) {
+        return IMPL.rowGroupFilter(builder);
+    }
+
+    public static int bloomFilterLength(ColumnChunkMetaData column) {
+        return IMPL.bloomFilterLength(column);
+    }
+
+    public static boolean hasWriteDefault(Types.NestedField field) {
+        return IMPL.hasWriteDefault(field);
+    }
+
+    public static IcebergDefaultAccessor newDefaultAccessor() {
+        return IMPL.newDefaultAccessor();
     }
 
     public static int rowIdFieldId() {
@@ -144,14 +172,6 @@ public class ShimUtils {
 
     public static Map<String, Map<String, String>> storageCredentialOverlays(FileIO fileIO) {
         return IMPL.storageCredentialOverlays(fileIO);
-    }
-
-    public static ParquetFileReader openParquetReader(
-            IcebergInputFile inputFile,
-            Path filePath,
-            ParquetReadOptions options,
-            scala.collection.immutable.Map<String, GpuMetric> metrics) throws IOException {
-        return IMPL.openParquetReader(inputFile, filePath, options, metrics);
     }
 
     public static GpuSparkScan newCopyOnWriteScan(
