@@ -31,31 +31,6 @@ import org.apache.spark.sql.execution.datasources.FilePartition
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-private[rapids] trait GpuDataSourceCustomMetrics extends Serializable {
-  def readerOpened(reader: PartitionReader[ColumnarBatch]): Unit
-
-  def readerProgress(reader: PartitionReader[ColumnarBatch]): Unit
-
-  def readerFinished(reader: PartitionReader[ColumnarBatch]): Unit
-}
-
-private[rapids] abstract class GpuDataSourceCustomMetricsFactory extends Serializable {
-  def create(): GpuDataSourceCustomMetrics
-}
-
-private object NoopGpuDataSourceCustomMetrics extends GpuDataSourceCustomMetrics {
-  override def readerOpened(reader: PartitionReader[ColumnarBatch]): Unit = { /* No-op */ }
-
-  override def readerProgress(reader: PartitionReader[ColumnarBatch]): Unit = { /* No-op */ }
-
-  override def readerFinished(reader: PartitionReader[ColumnarBatch]): Unit = { /* No-op */ }
-}
-
-private object NoopGpuDataSourceCustomMetricsFactory
-    extends GpuDataSourceCustomMetricsFactory {
-  override def create(): GpuDataSourceCustomMetrics = NoopGpuDataSourceCustomMetrics
-}
-
 /**
  * A replacement for DataSourceRDD that combines task-thread filesystem bytes with explicit
  * bytes reported by multithreaded GPU readers. Unlike Spark's DataSourceRDD, task-thread bytes

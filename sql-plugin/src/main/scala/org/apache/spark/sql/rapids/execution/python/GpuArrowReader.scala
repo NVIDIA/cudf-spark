@@ -18,42 +18,13 @@ package org.apache.spark.sql.rapids.execution.python
 
 import java.io.DataInputStream
 
-import ai.rapids.cudf.{ArrowIPCOptions, HostBufferProvider, HostMemoryBuffer, StreamedTableReader, Table}
+import ai.rapids.cudf.{ArrowIPCOptions, StreamedTableReader, Table}
 import com.nvidia.spark.rapids.{GpuSemaphore, NvtxRegistry}
 import com.nvidia.spark.rapids.Arm.withResource
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.vectorized.ColumnarBatch
-
-
-/** A helper class to read arrow data from the input stream to host buffer. */
-private[rapids] class StreamToBufferProvider(
-    inputStream: DataInputStream) extends HostBufferProvider {
-  private[this] val tempBuffer = new Array[Byte](128 * 1024)
-  private[this] var totalReadBytes: Long = 0
-
-  private[rapids] def totalBytesRead: Long = totalReadBytes
-
-  override def readInto(hostBuffer: HostMemoryBuffer, length: Long): Long = {
-    var amountLeft = length
-    var totalRead : Long = 0
-    while (amountLeft > 0) {
-      val amountToRead = Math.min(tempBuffer.length, amountLeft).toInt
-      val amountRead = inputStream.read(tempBuffer, 0, amountToRead)
-      if (amountRead <= 0) {
-        // Reached EOF
-        amountLeft = 0
-      } else {
-        amountLeft -= amountRead
-        hostBuffer.setBytes(totalRead, tempBuffer, 0, amountRead)
-        totalRead += amountRead
-        totalReadBytes += amountRead
-      }
-    }
-    totalRead
-  }
-}
 
 trait GpuArrowOutput {
   /**
