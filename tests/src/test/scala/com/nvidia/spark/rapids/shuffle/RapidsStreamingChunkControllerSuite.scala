@@ -50,19 +50,19 @@ class RapidsStreamingChunkControllerSuite extends AnyFunSuite {
   test("chunk limits include the transform length and opaque codec record") {
     val codec = Array[Byte](1, 2, 3, 4)
     withResource(new StreamingPartitionFrameCoalescer[TrackedResource](1, 768L, 768L, 4, 56)) { c =>
-      val invalid = Seq(chunk(769L), chunk(1L, 37), encoded(1L, null), encoded(1L, new Array(29)))
-      invalid.foreach { bad =>
-        intercept[IllegalArgumentException](c.offer(bad)(_ => fail()))
-        assert(bad.payload.closes.get() == 1)
+      Seq(chunk(769L), chunk(1L, 37), encoded(1L, null), encoded(1L, new Array(29))).foreach { b =>
+        intercept[IllegalArgumentException](c.offer(b)(_ => fail()))
+        assert(b.payload.closes.get() == 1)
       }
       c.offer(chunk(1L))(_ => fail())
       withResource(ArrayBuffer.empty[StreamingFrame[TrackedResource]]) { frames =>
         c.offer(encoded(1L, codec))(frames += _) // 28 + 32 exceeds the metadata budget
         c.offer(chunk(1L, 4))(frames += _) // 32 + 24 exactly fills it
-        assertResult(Seq(49, 77))(frames.map(_.wireMetaBytes).toSeq)
+        c.offer(encoded(1L, new Array(28)))(frames += _) // one entry exactly fills it
+        assertResult(Seq(49, 77, 77))(frames.map(_.wireMetaBytes).toSeq)
         assert(frames.forall(_.formatVersion == 1))
         assert(frames.head.chunks.head.transformRecordBytes.isEmpty)
-        assert(frames.last.chunks.head.transformRecordBytes.sameElements(codec))
+        assert(frames(1).chunks.head.transformRecordBytes.sameElements(codec))
       }
     }
   }
@@ -177,21 +177,17 @@ class RapidsStreamingChunkControllerSuite extends AnyFunSuite {
         val fut = pool.submit[ctrl.CreditLease](() => ctrl.acquireCredit(1L, 512L, 60000L,
           () => cancelled.get(), () => blocked.complete(Thread.currentThread())))
         val waiter = blocked.get(5, TimeUnit.SECONDS)
-        eventually(Timeout(Span(5, Seconds))) {
-          assert(waiter.getState == Thread.State.TIMED_WAITING)
-        }
+        eventually(Timeout(Span(5, Seconds)))(assert(waiter.getState == Thread.State.TIMED_WAITING))
         val failure = new RuntimeException("send failed")
-        val start = System.nanoTime()
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500L)
         action match {
           case "release" => held.close()
           case "fail" => ctrl.fail(failure)
           case "close" => ctrl.close()
           case "cancel" => cancelled.set(true)
         }
-        def result(): ctrl.CreditLease = {
-          val deadline = start + TimeUnit.MILLISECONDS.toNanos(500L)
+        def result(): ctrl.CreditLease =
           fut.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
-        }
         def error(): Throwable = intercept[ExecutionException](result()).getCause
         action match {
           case "release" => withResource(result())(_ => assert(ctrl.peerBytesInFlight(1L) == 512L))
@@ -223,9 +219,8 @@ class RapidsStreamingChunkControllerSuite extends AnyFunSuite {
         c.acquireCredit(1L, 256L, 1000L, () => cancelled, () => cancelled = true))
       held.close()
       val fFrame = frame(256L)
-      intercept[IllegalStateException] {
-        c.dispatchWithCredit(1L, fFrame, 100L)((_, _) => throw new IllegalStateException("fail"))
-      }
+      intercept[IllegalStateException](
+        c.dispatchWithCredit(1L, fFrame, 100L)((_, _) => throw new IllegalStateException("fail")))
       assert(fFrame.chunks.head.payload.closes.get() == 1)
       assertResult((0L, 0, 0L))(
         (c.totalBytesInFlight, c.totalChunksInFlight, c.totalMetaBytesInFlight))
