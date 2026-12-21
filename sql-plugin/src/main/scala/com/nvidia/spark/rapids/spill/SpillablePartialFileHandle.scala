@@ -23,8 +23,8 @@ import java.nio.channels.FileChannel
 import scala.util.control.NonFatal
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.HostAlloc
 import com.nvidia.spark.rapids.Arm.closeOnExcept
+import com.nvidia.spark.rapids.HostAlloc
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.GpuTaskMetrics
@@ -989,7 +989,9 @@ object SpillablePartialFileHandle {
       capacityHintProvider: Option[(Long, Long) => Long] = None):
   Option[SpillablePartialFileHandle] = {
     if (!canSpillCapacity(initialCapacity, maxBufferSize) ||
-        !HostAlloc.isUsageBelowThreshold(memoryThreshold, initialCapacity)) return None
+        !HostAlloc.isUsageBelowThreshold(memoryThreshold, initialCapacity)) {
+      return None
+    }
 
     val handle = new SpillablePartialFileHandle(PartialFileStorageMode.MEMORY_WITH_SPILL,
       spillFile, maxBufferSize, memoryThreshold, priority, syncWrites, capacityHintProvider)
