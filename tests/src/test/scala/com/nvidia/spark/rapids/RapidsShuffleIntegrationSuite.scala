@@ -538,6 +538,8 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
   private def startUcxReclaimSession(
       gateOn: Boolean,
       extraConf: Map[String, String]): RapidsShuffleIntegrationSuite.ReclaimTestListener = {
+    // UcxShuffleReclaim.refusal keeps the reclaim off on Databricks.
+    assume(!gateOn || !VersionUtils.isDataBricks, "UCX shuffle reclaim does not run on Databricks")
     val conf = new SparkConf()
       .setMaster("local[2]")
       .setAppName("RapidsShuffleIntegrationTest")

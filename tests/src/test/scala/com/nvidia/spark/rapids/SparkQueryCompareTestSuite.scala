@@ -2368,6 +2368,16 @@ trait SparkQueryCompareTestSuite extends AnyFunSuite with BeforeAndAfterAll {
     (!SQLConf.get.ansiEnabled, s"ANSI mode is not supported in this test: ${issue}")
   }
 
+  // SparkSession => (Boolean, String)
+  def ignoreDatabricks(issue: String)(spark: SparkSession): (Boolean, String) = {
+    (!VersionUtils.isDataBricks, s"Databricks is not supported in this test: ${issue}")
+  }
+
+  def skipIfDatabricks(issue: String): Unit = {
+    val (isNotDatabricks, skipReason) = ignoreDatabricks(issue)(null)
+    assume(isNotDatabricks, skipReason)
+  }
+
   def skipIfAnsiEnabled(issue: String): Unit = {
     // Initialize SparkSessionHolder.sparkSession to ensure environment variables from SPARK_CONF
     // are properly loaded before checking ANSI settings

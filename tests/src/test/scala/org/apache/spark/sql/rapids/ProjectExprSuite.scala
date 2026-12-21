@@ -108,6 +108,10 @@ class ProjectExprSuite extends SparkQueryCompareTestSuite {
   }
 
   test("project metadata matches Spark for computed expressions and alias candidate limits") {
+    TestUtils.withSparkEnv(checkComputedExpressionMetadata())
+  }
+
+  private def checkComputedExpressionMetadata(): Unit = {
     val limits = if (isSpark340OrLater) Seq(1, 2) else Seq(100)
     limits.foreach { limit =>
       withSQLConf("spark.sql.optimizer.expressionProjectionCandidateLimit" -> limit.toString) {
@@ -169,6 +173,10 @@ class ProjectExprSuite extends SparkQueryCompareTestSuite {
   }
 
   test("project rewrites retain CPU metadata only for unchanged GPU expressions") {
+    TestUtils.withSparkEnv(checkRewriteMetadata())
+  }
+
+  private def checkRewriteMetadata(): Unit = {
     val id = AttributeReference("id", LongType, nullable = false)()
     val range = GpuRangeExec(0L, 100L, 1L, 16, Seq(id), 1024L * 1024)
     val cpuExpression = Add(id, Literal(1L))

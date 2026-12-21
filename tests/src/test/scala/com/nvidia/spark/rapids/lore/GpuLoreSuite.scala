@@ -24,7 +24,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{functions, DataFrame, SparkSession}
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec, QueryStageExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastHashJoinExecBase, GpuCustomShuffleReaderExec}
@@ -164,7 +164,8 @@ class GpuLoreSuite extends SparkQueryCompareTestSuite with FunSuiteWithTempDir w
     // The max value and number of values make it so that SUM will not overflow, so ANIS is good
     doTestReplayForNode {
       case p: GpuProjectExec if p.child.isInstanceOf[GpuBroadcastHashJoinExecBase] &&
-          p.child.children.exists(_.isInstanceOf[BroadcastQueryStageExec]) => true
+          // Databricks reads the build side of an executor broadcast from a shuffle stage.
+          p.child.children.exists(_.isInstanceOf[QueryStageExec]) => true
     } { spark =>
       spark.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "true")
 

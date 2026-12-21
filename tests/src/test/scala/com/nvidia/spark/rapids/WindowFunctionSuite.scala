@@ -106,7 +106,13 @@ class WindowFunctionSuite extends SparkQueryCompareTestSuite {
       repart = 0,
       execsAllowedNonGpu = if (fallsBack) Seq("WindowExec") else Seq.empty,
       existClasses = if (fallsBack) "WindowExec" else "GpuBatchedBoundedWindowExec",
-      nonExistClasses = if (fallsBack) "GpuBatchedBoundedWindowExec" else "WindowExec") {
+      nonExistClasses = if (fallsBack) "GpuBatchedBoundedWindowExec" else "WindowExec",
+      // Databricks sums the unscaled value of a small decimal in a child projection.
+      assumeCondition = if (inputType == "DECIMAL(8, 0)") {
+        ignoreDatabricks("https://github.com/NVIDIA/cudf-spark/issues/17072")
+      } else {
+        null
+      }) {
       df => boundedSum(df)
     }
   }
@@ -246,7 +252,8 @@ class WindowFunctionSuite extends SparkQueryCompareTestSuite {
                 "row_num", "count_all")
     }
 
-  testSparkResultsAreEqual("[Window] [ROWS] [-2, 3] ", windowTestDfOrc) {
+  testSparkResultsAreEqual("[Window] [ROWS] [-2, 3] ", windowTestDfOrc,
+    assumeCondition = ignoreDatabricks("https://github.com/NVIDIA/cudf-spark/issues/17072")) {
     val rowsWindow = Window.partitionBy("uid")
                            .orderBy("uid", "dateLong", "dollars")
                            .rowsBetween(-2, 3)
