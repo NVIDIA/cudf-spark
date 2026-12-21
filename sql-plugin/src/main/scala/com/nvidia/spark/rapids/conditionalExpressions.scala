@@ -148,6 +148,15 @@ trait GpuConditionalExpression extends ComplexTypeMergingExpression with GpuExpr
 
   protected def computeIfElse(
       batch: ColumnarBatch,
+      predExpr: Expression,
+      trueExpr: Expression,
+      falseValue: Any): GpuColumnVector = {
+    computeIfElse(batch, predExpr.columnarEval(batch), trueExpr, falseValue)
+  }
+
+  // Take the predicate by name so falseValue is owned even if evaluation fails.
+  protected def computeIfElse(
+      batch: ColumnarBatch,
       predicate: => GpuColumnVector,
       trueExpr: Expression,
       falseValue: Any): GpuColumnVector = {
@@ -325,6 +334,13 @@ case class GpuCaseWhen(
     branches.map(_._2.dataType) ++ elseValue.map(_.dataType)
   }
 
+  private lazy val haveSideEffects =
+    branches.exists(_._2.asInstanceOf[GpuExpression].hasSideEffects) ||
+      elseValue.exists(_.asInstanceOf[GpuExpression].hasSideEffects)
+
+  override protected def selfSplitRetryable: Boolean =
+    !(haveSideEffects && branches.drop(1).exists(b => !b._1.deterministic))
+
   override def nullable: Boolean = {
     // Result is nullable if any of the branch is nullable, or if the else value is nullable
     branches.exists(_._2.nullable) || elseValue.forall(_.nullable)
@@ -355,28 +371,30 @@ case class GpuCaseWhen(
     }
   }
 
-  private def firstTrueIndex(batch: ColumnarBatch): ColumnVector = {
-    withResource(branches.safeMap(_._1.columnarEval(batch).getBase).toArray) { predicates =>
-      CaseWhen.selectFirstTrueIndex(predicates)
-    }
-  }
-
   private[rapids] def nativeEval(batch: ColumnarBatch): GpuColumnVector = {
     if (useFusion) {
       columnarEval(batch)
     } else {
-      withResource(firstTrueIndex(batch)) { indices =>
-        evaluateBranches(batch) { (_, i) =>
-          withResource(Scalar.fromInt(i)) { index =>
-            GpuColumnVector.from(indices.equalTo(index), BooleanType)
-          }
+      val predicates = branches.safeMap(_._1.columnarEval(batch).getBase).toArray
+      val firstTrue = withResource(predicates)(CaseWhen.selectFirstTrueIndex(_))
+      withResource(firstTrue) { indices =>
+        def matches(i: Int): GpuColumnVector = withResource(Scalar.fromInt(i)) { index =>
+          GpuColumnVector.from(indices.equalTo(index), BooleanType)
         }
+
+        val indexed = branches.zipWithIndex
+        val elseRet = elseValue.map(_.columnarEvalAny(batch)).getOrElse(GpuScalar(null, dataType))
+        val result = indexed.foldRight[Any](elseRet) {
+          case (((_, value), i), falseRet) =>
+            computeIfElse(batch, matches(i), value, falseRet)
+        }
+        GpuExpressionsUtils.resolveColumnVector(result, batch.numRows())
       }
     }
   }
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-    if (hasSideEffects) {
+    if (haveSideEffects) {
       columnarEvalWithSideEffects(batch)
     } else {
       if (useFusion) {
@@ -390,7 +408,12 @@ case class GpuCaseWhen(
         //  case when bool result column 0: true,  false, false
         //  case when bool result column 1: false, true,  false
         //  result is: [0, 1, 2]
-        withResource(firstTrueIndex(batch)) { firstTrueIndex =>
+        val whenBoolCols = branches.safeMap(_._1.columnarEval(batch).getBase).toArray
+        val firstTrueIndex: ColumnVector = withResource(whenBoolCols) { _ =>
+          CaseWhen.selectFirstTrueIndex(whenBoolCols)
+        }
+
+        withResource(firstTrueIndex) { _ =>
           val thenElseScalars = (branches.map(_._2) ++ elseValue).map(_.columnarEvalAny(batch)
               .asInstanceOf[GpuScalar])
           // 2. copy scalar values into an owning column so the scalars can close before gather
@@ -411,21 +434,18 @@ case class GpuCaseWhen(
           }
         }
       } else {
-        evaluateBranches(batch)((expr, _) => expr.columnarEval(batch))
+        // execute from tail to front recursively
+        // `elseRet` will be closed in `computeIfElse`.
+        val elseRet = elseValue
+          .map(_.columnarEvalAny(batch))
+          .getOrElse(GpuScalar(null, branches.last._2.dataType))
+        val any = branches.foldRight[Any](elseRet) {
+          case ((predicateExpr, trueExpr), falseRet) =>
+            computeIfElse(batch, predicateExpr, trueExpr, falseRet)
+        }
+        GpuExpressionsUtils.resolveColumnVector(any, batch.numRows())
       }
     }
-  }
-
-  private def evaluateBranches(batch: ColumnarBatch)(
-      predicate: (Expression, Int) => GpuColumnVector): GpuColumnVector = {
-    // computeIfElse owns the previous result, including on predicate evaluation failure.
-    val indexed = branches.zipWithIndex
-    val elseRet = elseValue.map(_.columnarEvalAny(batch)).getOrElse(GpuScalar(null, dataType))
-    val result = indexed.foldRight[Any](elseRet) {
-      case (((condition, value), i), falseRet) =>
-        computeIfElse(batch, predicate(condition, i), value, falseRet)
-    }
-    GpuExpressionsUtils.resolveColumnVector(result, batch.numRows())
   }
 
   /**
@@ -447,16 +467,8 @@ case class GpuCaseWhen(
       // iterate over the WHEN THEN branches first
       branches.foreach {
         case (whenExpr, thenExpr) =>
-          // A later predicate may itself throw on rows matched by an earlier branch.
-          val predicate = cumulativePred match {
-            case Some(prev) if whenExpr.asInstanceOf[GpuExpression].hasSideEffects =>
-              withResource(boolInverted(prev.getBase)) { remaining =>
-                GpuColumnVector.from(
-                  filterEvaluateWhenThen(colTypes, batch, remaining, whenExpr), BooleanType)
-              }
-            case _ => whenExpr.columnarEval(batch)
-          }
-          withResource(predicate) { whenBool =>
+          // evaluate the WHEN predicate
+          withResource(whenExpr.columnarEval(batch)) { whenBool =>
             // we only want to evaluate where this WHEN is true and no previous WHEN has been true
             val firstTrueWhen = isFirstTrueWhen(cumulativePred, whenBool)
 
