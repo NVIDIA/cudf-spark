@@ -106,7 +106,7 @@ case class GpuWriteFilesExec(
     if (isCanonicalizedPlan) {
       throw SparkException.internalError("A canonicalized plan is not supposed to be executed.")
     }
-    doExecuteColumnarWrite(writeFilesSpec)
+    withCachedCallSite(child)(doExecuteColumnarWrite(writeFilesSpec))
   }
 
   /**

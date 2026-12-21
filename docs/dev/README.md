@@ -320,6 +320,11 @@ in the driver options, e.g.:
 The Spark process will wait upon launch for a remote debugger to attach via
 port 5005.
 
+Several RDDs in a GPU columnar plan can show the same creation site in the Spark UI.
+The driver reuses the outer call site while building nested RDDs to avoid repeated
+stack walks. Use the SQL operator scopes to distinguish these RDDs. An explicit
+`SparkContext.setCallSite` still takes precedence.
+
 You can also use [Compute Sanitizer](compute_sanitizer.md) to debug CUDA memory errors.
 
 ### Memory Debugging

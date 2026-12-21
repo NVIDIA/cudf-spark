@@ -16,12 +16,20 @@
 
 package org.apache.spark.sql.rapids.execution
 
-import com.nvidia.spark.rapids.{GpuFilterExec, GpuProjectExec, RapidsConf, SparkQueryCompareTestSuite}
+import java.util.Properties
+import java.util.concurrent.ConcurrentLinkedQueue
 
-import org.apache.spark.SparkConf
+import com.nvidia.spark.rapids.{GpuCoalesceExec, GpuFilterExec, GpuLocalLimitExec, GpuProjectExec,
+  GpuRangeExec, RapidsConf, SparkQueryCompareTestSuite, TestUtils}
+
+import org.apache.spark.{SparkConf, SparkContext}
+import org.apache.spark.rdd.RDD
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.functions.{col, lit, monotonically_increasing_id, rand}
-import org.apache.spark.sql.rapids.GpuFileSourceScanExec
+import org.apache.spark.sql.rapids.{GpuFileSourceScanExec, GpuInMemoryTableScanExec}
+import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.util.CallSite
 
 class GpuRangeBoundaryPlanSuite extends SparkQueryCompareTestSuite {
   private val conf = new SparkConf()
@@ -209,6 +217,120 @@ class GpuRangeBoundaryPlanSuite extends SparkQueryCompareTestSuite {
       assert(rows.length === 100)
       assert(rows.forall(_.getString(1) == "payload"))
     }, conf)
+  }
+
+  test("GpuExec shares the outer call site across operators and restores the caller") {
+    withGpuSparkSession({ spark =>
+      val plan = spark.range(10).selectExpr("id + 1").queryExecution.executedPlan
+      val rdd = plan.collectFirst { case p: GpuProjectExec => p.executeColumnar() }.get
+      val ancestors = rdd.getNarrowAncestors
+      assert(ancestors.nonEmpty && ancestors.forall(_.creationSite == rdd.creationSite))
+      assert(spark.sparkContext.getLocalProperty(CallSite.SHORT_FORM) == null)
+      assert(spark.sparkContext.getLocalProperty(CallSite.LONG_FORM) == null)
+    }, conf)
+  }
+
+  private def checkJobCallSites(result: DataFrame): Unit = {
+    // Require a nested job in addition to collect.
+    checkJobCallSites(result.sparkSession.sparkContext, 2) {
+      assert(result.collect().map(_.getLong(0)).sorted.toSeq == (1L to 100L))
+    }
+  }
+
+  private def checkJobCallSites(sc: SparkContext, minJobs: Int)(run: => Unit): Unit = {
+    val jobs = new ConcurrentLinkedQueue[Properties]()
+    val listener = new SparkListener {
+      override def onJobStart(event: SparkListenerJobStart): Unit = jobs.add(event.properties)
+    }
+    val caller = "RDD construction test"
+    val prevShort = sc.getLocalProperty(CallSite.SHORT_FORM)
+    val prevLong = sc.getLocalProperty(CallSite.LONG_FORM)
+    val timeoutMs = 10000L
+    TrampolineUtil.waitForListenerEvents(sc, timeoutMs)
+    sc.addSparkListener(listener)
+    try {
+      // Supply only the short form. A leaked cache would also supply a stack trace.
+      sc.setCallSite(caller)
+      sc.setLocalProperty(CallSite.LONG_FORM, null)
+      run
+      TrampolineUtil.waitForListenerEvents(sc, timeoutMs)
+      assert(jobs.size() >= minJobs)
+      jobs.forEach { props =>
+        assert(props.getProperty(CallSite.SHORT_FORM) == caller)
+        assert(props.getProperty(CallSite.LONG_FORM) == null)
+      }
+    } finally {
+      sc.removeSparkListener(listener)
+      sc.setLocalProperty(CallSite.SHORT_FORM, prevShort)
+      sc.setLocalProperty(CallSite.LONG_FORM, prevLong)
+    }
+  }
+
+  test("RDD construction preserves job properties for an unprepared child subquery") {
+    withGpuSparkSession({ spark =>
+      val df = spark.sql("SELECT id + (SELECT max(id) FROM range(7)) FROM range(0, 20, 1, 2)")
+        .coalesce(1)
+      val plan = df.queryExecution.executedPlan.collectFirst { case c: GpuCoalesceExec => c }.get
+      // Skip the outer executeQuery: the child's executeColumnar must start the subquery.
+      checkJobCallSites(spark.sparkContext, 1) { plan.doExecuteColumnar() }
+    }, conf)
+  }
+
+  test("RDD construction preserves job properties for custom GPU operators") {
+    withGpuSparkSession({ spark =>
+      val range = spark.range(4).queryExecution.executedPlan.collectFirst {
+        case r: GpuRangeExec => r
+      }.get
+      val custom = new GpuCoalesceExec(1, range) {
+        override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
+          sparkContext.parallelize(Seq(1), 1).count()
+          super.internalDoExecuteColumnar()
+        }
+      }
+      checkJobCallSites(spark.sparkContext, 1) { GpuLocalLimitExec(1, custom).executeColumnar() }
+    }, conf)
+  }
+
+  test("range sampling jobs do not inherit a temporary RDD call site") {
+    withGpuSparkSession({ spark =>
+      val result = spark.range(0L, 100L, 1L, 2).repartitionByRange(4, col("id"))
+        .selectExpr("id + 1 AS key")
+      rangeExchange(result)
+      checkJobCallSites(result)
+    }, conf)
+  }
+
+  test("cold cache sampling and parallel file listing preserve the caller's job properties") {
+    withTempPath { path =>
+      val scanConf = conf.clone()
+        .set("spark.sql.cache.serializer", "com.nvidia.spark.ParquetCachedBatchSerializer")
+        .set("spark.sql.catalogImplementation", "in-memory")
+        .set("spark.sql.warehouse.dir", path.getCanonicalPath)
+        .set("spark.sql.hive.filesourcePartitionFileCacheSize", "0")
+        .set("spark.sql.sources.parallelPartitionDiscovery.threshold", "1")
+      TestUtils.clearCachedBatchSerializer()
+      try {
+        TestUtils.withGpuSparkSession(scanConf) { spark =>
+          val cached = spark.range(0L, 100L, 1L, 2).repartitionByRange(4, col("id")).cache()
+          try {
+            val cold = cached.selectExpr("id + 1 AS key")
+            withClue("cold cache: ") { checkJobCallSites(cold) }
+            val plan = cold.queryExecution.executedPlan
+            assert(plan.exists(_.isInstanceOf[GpuInMemoryTableScanExec]))
+          } finally {
+            cached.unpersist(blocking = true)
+          }
+
+          spark.range(100).selectExpr("id", "id % 4 AS part")
+            .write.partitionBy("part").format("parquet").saveAsTable("call_site_test")
+          val files = spark.table("call_site_test").selectExpr("id + 1 AS key")
+          withClue("parallel listing: ") { checkJobCallSites(files) }
+          assert(files.queryExecution.executedPlan.exists(_.isInstanceOf[GpuFileSourceScanExec]))
+        }
+      } finally {
+        TestUtils.clearCachedBatchSerializer()
+      }
+    }
   }
 
   test("seeded random range keys preserve values and range ordering with a narrow scan") {
