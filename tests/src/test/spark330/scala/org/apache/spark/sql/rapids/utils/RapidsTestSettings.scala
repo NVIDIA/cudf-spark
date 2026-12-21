@@ -46,8 +46,8 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("disable bucketing when the output doesn't contain all bucketing columns", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15452; Recovery: add GPU scan-aware bucketing assertions; P1"))
     .exclude("SPARK-29655 Read bucketed tables obeys spark.sql.shuffle.partitions", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15452; Recovery: replace CPU SortMergeJoinExec assertion with a GPU join contract; P1"))
     .exclude("SPARK-32767 Bucket join should work if SHUFFLE_PARTITIONS larger than bucket number", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15452; Recovery: replace CPU SortMergeJoinExec assertion with a GPU join contract; P1"))
-    .exclude("bucket coalescing eliminates shuffle", ADJUST_UT("Replaced by Spark 3.5.10 GPU coverage that checks CPU/GPU parity, GPU joins, no parent shuffle, and stream-side coalesced-bucket metadata. See https://github.com/NVIDIA/cudf-spark/issues/17332."))
-    .exclude("bucket coalescing is applied when join expressions match with partitioning expressions", ADJUST_UT("Replaced by Spark 3.5.10 GPU coverage that checks matching join keys coalesce only the streamed GpuFileSourceScanExec. See https://github.com/NVIDIA/cudf-spark/issues/17332."))
+    .exclude("bucket coalescing eliminates shuffle", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15452; Recovery: replace CPU SortMergeJoinExec assertion with a GPU join contract; P1"))
+    .exclude("bucket coalescing is applied when join expressions match with partitioning expressions", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15452; Recovery: add GPU scan-aware coalesced bucket assertions; P1"))
   enableSuite[RapidsInMemoryColumnarQuerySuite]
     .exclude("primitive type with nullability:true", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15452; Recovery: adapt CPU CachedBatch serializer assertions for RAPIDS cache; P1"))
     .exclude("primitive type with nullability:false", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15452; Recovery: adapt CPU CachedBatch serializer assertions for RAPIDS cache; P1"))
