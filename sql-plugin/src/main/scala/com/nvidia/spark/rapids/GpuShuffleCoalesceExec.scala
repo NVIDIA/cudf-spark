@@ -36,7 +36,7 @@ import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
@@ -91,31 +91,8 @@ case class GpuShuffleCoalesceExec(child: SparkPlan, targetBatchByteSize: Long)
     throw new IllegalStateException("ROW BASED PROCESSING IS NOT SUPPORTED")
   }
 
-  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
-    val metricsMap = allMetrics
-    val targetSize = targetBatchByteSize
-    val dataTypes = GpuColumnVector.extractTypes(schema)
-    val readOption = CoalesceReadOption(conf)
-
-    GpuShuffleCoalesceRddHelper.executeShuffleCoalesceRdd(
-      child.executeColumnar(), targetSize, dataTypes, readOption, metricsMap)
-  }
-}
-
-private[rapids] object GpuShuffleCoalesceRddHelper {
-  def executeShuffleCoalesceRdd(
-      rdd: RDD[ColumnarBatch],
-      targetSize: Long,
-      dataTypes: Array[DataType],
-      readOption: CoalesceReadOption,
-      metricsMap: Map[String, GpuMetric]): RDD[ColumnarBatch] = {
-    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
-      rdd,
-      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
-        GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
-          iter, targetSize, dataTypes, readOption, metricsMap)
-      })
-  }
+  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] =
+    GpuShuffleCoalesceUtils.execute(this)
 }
 
 /** A case class to pack some options. */
@@ -200,6 +177,16 @@ object GpuShuffleCoalesceUtils {
           AutoCloseableTargetSize(targetByteSize, newTargetSize.minSize, secondHalfSize))
       )
     }
+  }
+
+  private[rapids] def execute(plan: GpuShuffleCoalesceExec): RDD[ColumnarBatch] = {
+    val metricsMap = plan.allMetrics
+    val targetSize = plan.targetBatchByteSize
+    val dataTypes = GpuColumnVector.extractTypes(plan.schema)
+    val readOption = CoalesceReadOption(plan.conf)
+    val rdd = plan.child.executeColumnar()
+    GpuRddUtils.mapPartitionsNoClean(rdd, (_, _, iter: Iterator[ColumnarBatch]) =>
+      getGpuShuffleCoalesceIterator(iter, targetSize, dataTypes, readOption, metricsMap))
   }
 
   /**
@@ -938,4 +925,3 @@ class GpuShuffleCoalesceIterator(iter: Iterator[CoalescedHostResult],
     }
   }
 }
-
