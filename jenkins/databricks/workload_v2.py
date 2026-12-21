@@ -243,6 +243,97 @@ _JUNIT_ASSERT_RE = re.compile(
 _JUNIT_PROJECT_RE = re.compile(
     r"(?:com\.nvidia\.spark\.rapids\.|org\.apache\.spark\.sql\.rapids\.|_test\.py:\d+:|Suite\.scala:\d+)"
 )
+# Mirror console_filter.public_lines multiline private-block boundaries so excerpt selection
+# never detaches a secret continuation line from its opening delimiter before controller filtering.
+_PRIVATE_SECRET = re.compile(
+    r"(?:\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:|\bBearer\s+[\w+/=-]+|"
+    r"\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}\b|"
+    r"(?<![a-z0-9])(?:password|passwd|pwd|passphrase|(?:client[_-]?)?secret|api[_-]?key|"
+    r"(?:secret[_-]?)?access[_-]?key(?:[_-]?id)?|sig(?:nature)?|(?:sharedaccess)?signature|"
+    r"(?:storage)?account[_-]?key|fs\.azure\.account\.key(?:\.[\w.-]+)?|credential[s]?|"
+    r"x-amz-security-token|(?:access|refresh|session|id)[_-]?token)[\"']?\s*[:=]|"
+    r"token\s*=|[\"']token[\"']\s*:|^\s*token\s*:|--(?:password|token|secret|api-key)\s+\S|"
+    r"<(?:password|passphrase|privateKey|secret|token)\b|"
+    r"\b(?:gh[pousr]_\w{12,}|github_pat_\w+|glpat-[\w-]{10,}|dapi[\da-f]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+    r"xox[baprs]-[\w-]+|eyJ[\w-]{6,}\.[\w-]+\.[\w-]+|ssh-(?:rsa|ed25519)\s+\S+)|"
+    r"^\s*(?:machine\s+\S+\s+|(?:login|password|passwd)\s+\S)|\b(?:Proc-Type|DEK-Info):)", re.I
+)
+_PRIVATE_COMMAND = re.compile(
+    r"^(?:\s*\[[A-Z]+\]\s*)?\s*(?:::[\w-]+(?:[ :]|$)|##(?:vso)?\[|"
+    r"(?:export\s+|declare -x\s+)?[A-Z_][A-Z_0-9]*=)"
+)
+_PRIVATE_ARMOR = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]+-----")
+_PRIVATE_RECORD = re.compile(
+    r"^(?:\[(?:INFO|WARN(?:ING)?|ERROR|DEBUG|FATAL|JUnit|driver|GPU)\b|"
+    r"\d{2,4}[-/]\d\d[-/]\d\d[ T]|=== |Traceback \(|(?:FAIL|ERROR): |"
+    r"={5,}\s+(?:FAILURES|ERRORS|short test summary info|"
+    r"(?:\d+\s+[a-z]+,\s*)*\d+\s+(?:failed|error|errors|passed|skipped)"
+    r"(?:,\s*\d+\s+[a-z]+)*\s+in\s+[0-9.]+s(?:\s+\([0-9:]+\))?)\s+={5,}\s*$)"
+)
+_PRIVATE_HEREDOC = re.compile(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?")
+_PRIVATE_XML = re.compile(r"<(/?)(password|passphrase|privateKey|secret|token)>", re.I)
+_PRIVATE_TRACE = re.compile(r"^\s*(?:\[[A-Z]+\]\s*)?(?:\++\s|\$\s|>>>\s|(?:Environment|Environment variables):\s*$)")
+_PRIVATE_ENCODED_RECORD = re.compile(r"\[[A-Z]+\]\s+[A-Za-z0-9_+/=-]+\s*")
+_PRIVATE_TRUNCATED = re.compile(r"\[\.\.\. \d+ bytes omitted \.\.\.\]")
+
+
+def _strip_private_blocks(lines):
+    """Drop secret, trace, command, and multiline private-block lines before non-contiguous excerpting."""
+    kept = []
+    clipped = False
+    armor = False
+    until = None
+    private_indent = None
+    for raw in lines:
+        line = raw.rstrip("\r")
+        markers = _PRIVATE_ARMOR.findall(line)
+        if markers:
+            for marker in markers:
+                if marker == "END" and not armor:
+                    kept.clear()
+                armor = marker == "BEGIN"
+            clipped = False
+            continue
+        if armor:
+            continue
+        if len(line.encode("utf-8")) > 4096 or _PRIVATE_TRUNCATED.fullmatch(line):
+            clipped = True
+            continue
+        if until is not None:
+            if until.fullmatch(line.strip()):
+                until = None
+            continue
+        indent = len(line) - len(line.lstrip())
+        if private_indent is not None:
+            if not line.strip() or indent > private_indent:
+                continue
+            private_indent = None
+        xml = _PRIVATE_XML.search(line)
+        if xml and xml[1] == "/":
+            kept.clear()
+            clipped = False
+            continue
+        trace = _PRIVATE_TRACE.search(line)
+        if trace or _PRIVATE_SECRET.search(line) or _PRIVATE_COMMAND.search(line):
+            if trace or line.rstrip().endswith((":", "=")):
+                clipped = True
+            heredoc = _PRIVATE_HEREDOC.search(line)
+            if heredoc:
+                until = re.compile(re.escape(heredoc[1]))
+            elif xml and "</" + xml[2].lower() + ">" not in line.lower():
+                until = re.compile(r".*</" + re.escape(xml[2]) + r">.*", re.I)
+            elif line.count("'") % 2 or line.count('"') % 2:
+                quote = "'" if line.count("'") % 2 else '"'
+                until = re.compile(r".*" + quote + r"[,;)]?")
+            elif re.search(r"[:=]\s*[|>][+-]?\s*$", line) or re.match(
+                    r"\s*(?:proxy-authorization|authorization|cookie|set-cookie)\s*:", line, re.I):
+                private_indent = indent
+            continue
+        if clipped and (not _PRIVATE_RECORD.match(line) or _PRIVATE_ENCODED_RECORD.fullmatch(line)):
+            continue
+        clipped = False
+        kept.append(line.rstrip())
+    return kept
 
 
 def _utf8_line_bytes(line):
@@ -292,7 +383,10 @@ def _compact_one_line(text, limit=180):
 
 def _select_context_lines(text, *, max_lines, max_bytes, line_prefix=""):
     """Select diagnostic context lines prioritizing causes, assertions, and project frames under line and byte caps."""
-    raw_lines = [line.rstrip() for line in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    if isinstance(text, list):
+        raw_lines = list(text)
+    else:
+        raw_lines = _strip_private_blocks((text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"))
     while raw_lines and not raw_lines[0].strip():
         raw_lines.pop(0)
     while raw_lines and not raw_lines[-1].strip():
@@ -402,7 +496,7 @@ def _extract_junit_failures(reports, root_dir):
             for tag in ("system-err", "system-out"):
                 extra = suite.find(tag)
                 if extra is not None and (extra.text or "").strip():
-                    suite_stream_text = extra.text.strip()
+                    suite_stream_text = (extra.text or "").strip("\r\n")
                     break
             suite_stream_used = False
             suite_case_failures = 0
@@ -422,13 +516,13 @@ def _extract_junit_failures(reports, root_dir):
                 else:
                     ident = classname or name or suite_name
                 exc_type = (prob.get("type") or "").strip()
-                message = (prob.get("message") or "").strip()
-                body = (prob.text or "").strip()
+                message = (prob.get("message") or "").strip("\r\n") if (prob.get("message") or "").strip() else ""
+                body = (prob.text or "").strip("\r\n") if (prob.text or "").strip() else ""
                 if not body:
                     for tag in ("system-err", "system-out"):
                         extra = case.find(tag)
                         if extra is not None and (extra.text or "").strip():
-                            body = extra.text.strip()
+                            body = (extra.text or "").strip("\r\n")
                             break
                 if not message and not body and suite_stream_text and not suite_stream_used:
                     body = suite_stream_text
@@ -450,8 +544,10 @@ def _extract_junit_failures(reports, root_dir):
                     else:
                         kind = "suite error" if suite_errors > 0 else "suite failure"
                 exc_type = (prob.get("type") or "").strip() if prob is not None else ""
-                message = (prob.get("message") or "").strip() if prob is not None else ""
-                body = (prob.text or "").strip() if prob is not None else ""
+                raw_msg = (prob.get("message") or "") if prob is not None else ""
+                message = raw_msg.strip("\r\n") if raw_msg.strip() else ""
+                raw_body = (prob.text or "") if prob is not None else ""
+                body = raw_body.strip("\r\n") if raw_body.strip() else ""
                 if not body and suite_stream_text:
                     body = suite_stream_text
                 if not message and not body:
@@ -531,15 +627,20 @@ def _format_junit_failure_summary(sections):
     numbered = []
     for label, items in non_empty:
         prefix = f"[{label}] " if len(non_empty) > 1 else ""
-        for item in items:
-            numbered.append((prefix, item))
+        for ident, kind, exc_type, message, body in items:
+            safe_type = " ".join(_strip_private_blocks((exc_type or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")))
+            safe_msg = _strip_private_blocks((message or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+            safe_body = _strip_private_blocks((body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+            numbered.append((prefix, ident, kind, safe_type, safe_msg, safe_body))
     index_used = sum(_utf8_line_bytes(line) for line in lines)
     omitted_reserve = _utf8_line_bytes(f"[JUnit]   ... and {total_failed} more failed cases omitted")
     listed = 0
-    for idx, (prefix, (ident, kind, exc_type, message, body)) in enumerate(numbered[:_JUNIT_FAILURE_MAX_INDEX], 1):
+    for idx, (prefix, ident, kind, safe_type, safe_msg, safe_body) in enumerate(numbered[:_JUNIT_FAILURE_MAX_INDEX], 1):
         short_id = _compact_one_line(ident, 200)
-        short_type = _compact_one_line(exc_type, 100)
-        brief = _compact_one_line(message or (body.splitlines()[0] if body else ""), 140)
+        short_type = _compact_one_line(safe_type, 100)
+        first_msg = next((line for line in safe_msg if line.strip()), "")
+        first_body = next((line for line in safe_body if line.strip()), "")
+        brief = _compact_one_line(first_msg or first_body, 140)
         if short_type and short_type not in brief:
             brief = f"{short_type}: {brief}" if brief else short_type
         suffix = f" - {brief}" if brief else ""
@@ -564,28 +665,28 @@ def _format_junit_failure_summary(sections):
     per_case_lines = max(8, min(_JUNIT_FAILURE_MAX_CASE_LINES, _JUNIT_FAILURE_MAX_DETAIL_LINES // count))
     per_case_bytes = max(384, min(_JUNIT_FAILURE_MAX_CASE_BYTES, avail_bytes // count))
     rendered = 0
-    for idx, (prefix, (ident, kind, exc_type, message, body)) in enumerate(detail_items, 1):
+    for idx, (prefix, ident, kind, safe_type, safe_msg, safe_body) in enumerate(detail_items, 1):
         block = [
             f"=== Failure [{idx}/{total_failed}] ===",
             f"Case: {prefix}{_compact_one_line(ident, 320)} [{kind}]",
         ]
-        if exc_type:
-            block.append(f"Type: {_compact_one_line(exc_type, 200)}")
+        if safe_type:
+            block.append(f"Type: {_compact_one_line(safe_type, 200)}")
         header_bytes = sum(_utf8_line_bytes(line) for line in block) + 1
         msg_budget = max(128, min(1024, (per_case_bytes - header_bytes) // 3))
-        if message:
+        if safe_msg:
             for i, mline in enumerate(
-                _select_context_lines(message, max_lines=4, max_bytes=msg_budget, line_prefix="Message: ")
+                _select_context_lines(safe_msg, max_lines=4, max_bytes=msg_budget, line_prefix="Message: ")
             ):
                 block.append(f"Message: {mline}" if i == 0 else f"  {mline}")
-        body_text = body
-        if body_text and message and body_text.strip() == message.strip():
-            body_text = ""
+        body_lines_in = safe_body
+        if body_lines_in and safe_msg and "\n".join(body_lines_in).strip() == "\n".join(safe_msg).strip():
+            body_lines_in = []
         header_bytes = sum(_utf8_line_bytes(line) for line in block) + 1
-        if body_text:
+        if body_lines_in:
             body_lines = max(4, per_case_lines - len(block))
             body_bytes = max(128, per_case_bytes - header_bytes)
-            for cline in _select_context_lines(body_text, max_lines=body_lines, max_bytes=body_bytes, line_prefix="  "):
+            for cline in _select_context_lines(body_lines_in, max_lines=body_lines, max_bytes=body_bytes, line_prefix="  "):
                 block.append(f"  {cline}")
         block.append("")
         block_bytes = sum(_utf8_line_bytes(line) for line in block)

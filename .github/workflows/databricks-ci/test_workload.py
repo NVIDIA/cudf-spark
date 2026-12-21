@@ -910,7 +910,21 @@ print('orphan-xml-secret')
 print('</password>')
 print('-----BEGIN PRIVATE KEY-----')
 print('orphan-pem-secret')
+print('[ERROR] capture-pem-secret')
 print('-----END PRIVATE KEY-----')
+print('token: |')
+print('  OutOfMemoryError')
+print('  capture-yaml-secret')
+print('<password>')
+print('Caused by: capture-xml-secret')
+print('</password>')
+print('Authorization:')
+print('  [wave-1-worker-4] - fake *** FAILED ***')
+print('  capture-header-secret')
+print('+ echo $SECRET')
+print('OutOfMemoryError')
+print('capture-xtrace-secret')
+print('[INFO] after header')
 print('[wave-1-worker-2] START com.nvidia.spark.rapids.NativeExpressionOptInSuite')
 print('[wave-1-worker-2] - opt-in expression should match CPU *** FAILED ***')
 for i in range(6):
@@ -921,6 +935,7 @@ print('[wave-1-worker-2]   Cause: java.lang.IllegalStateException: unexpected fa
 print('[wave-1-worker-2]     at com.nvidia.spark.rapids.NativeExpressionOptInSuite.run(NativeExpressionOptInSuite.scala:142)')
 print('[wave-1-worker-2] PASS com.nvidia.spark.rapids.NextSuite')
 print('+ /usr/local/bin/mvn -B -f scala2.13/pom.xml package', file=sys.stderr)
+print('[ERROR] Parallel unit test runner exited with status 1', file=sys.stderr)
 print('Exception in thread "main" java.lang.IllegalStateException: Parallel unit tests failed: wave-1 NativeExpressionOptInSuite failed in worker-2', file=sys.stderr)
 print('    at com.nvidia.spark.rapids.ParallelUnitTestRunner$.run(ParallelUnitTestRunner.scala:184)', file=sys.stderr)
 sys.exit(1)
@@ -931,7 +946,9 @@ sys.exit(1)
             workload.report_console(snap, "build", 1)
         text = out.getvalue()
         for leak in ("orphan-colon-secret", "orphan-encoded-token", "orphan-yaml-secret",
-                     "orphan-header-secret", "orphan-xml-secret", "orphan-pem-secret"):
+                     "orphan-header-secret", "orphan-xml-secret", "orphan-pem-secret",
+                     "capture-pem-secret", "capture-yaml-secret", "capture-xml-secret",
+                     "capture-header-secret", "capture-xtrace-secret"):
             self.assertNotIn(leak, text)
         self.assertIn("driver diagnostics | [wave-1-worker-2] - opt-in expression should match CPU *** FAILED ***", text)
         self.assertIn("driver diagnostics | [wave-1-worker-2]   Cause: java.lang.IllegalStateException: unexpected fallback", text)
@@ -1374,6 +1391,136 @@ sys.exit(1)
                 diag = "\n".join(snap["diagnostics"])
                 self.assertIn("com.nvidia.spark.rapids.EmptyFailSuite::only_suite_log [failure]", diag)
                 self.assertIn("suite-level context line", diag)
+
+    def test_junit_excerpt_preserves_multiline_secret_boundaries_through_report_console(self):
+        secret_bodies = [
+            (
+                "token: |\n"
+                "  filler-before\n"
+                "  Cause: secret-yaml-cause\n"
+                "  at com.nvidia.spark.rapids.SecretSuite.run(SecretSuite.scala:10)\n"
+                "  filler-after\n"
+                "  secret-yaml-tail-value"
+            ),
+            (
+                "  token: |\n"
+                "    Cause: secret-indented-cause\n"
+                "    at com.nvidia.spark.rapids.SecretSuite.run(SecretSuite.scala:11)\n"
+                "    secret-indented-tail-value"
+            ),
+            (
+                "Authorization:\n"
+                "  Cause: secret-header-cause\n"
+                "  at com.nvidia.spark.rapids.SecretSuite.run(SecretSuite.scala:12)\n"
+                "  secret-header-tail-value"
+            ),
+            (
+                "-----BEGIN PRIVATE KEY-----\n"
+                "Cause: secret-pem-cause\n"
+                "at com.nvidia.spark.rapids.SecretSuite.run(SecretSuite.scala:13)\n"
+                "secret-pem-tail-value\n"
+                "-----END PRIVATE KEY-----"
+            ),
+            (
+                "<password>\n"
+                "Cause: secret-xml-cause\n"
+                "at com.nvidia.spark.rapids.SecretSuite.run(SecretSuite.scala:14)\n"
+                "secret-xml-tail-value\n"
+                "</password>"
+            ),
+            (
+                'token = "\n'
+                "Cause: secret-quoted-cause\n"
+                "at com.nvidia.spark.rapids.SecretSuite.run(SecretSuite.scala:15)\n"
+                'secret-quoted-tail-value\n"'
+            ),
+            (
+                "+ cat <<EOF\n"
+                "Cause: secret-heredoc-cause\n"
+                "at com.nvidia.spark.rapids.SecretSuite.run(SecretSuite.scala:16)\n"
+                "secret-heredoc-tail-value\n"
+                "EOF"
+            ),
+            (
+                "password:\n"
+                "Cause: secret-colon-cause\n"
+                "at com.nvidia.spark.rapids.SecretSuite.run(SecretSuite.scala:17)\n"
+                "secret-colon-tail-value"
+            ),
+            (
+                "+ echo $SECRET\n"
+                "Cause: secret-xtrace-cause\n"
+                "at com.nvidia.spark.rapids.SecretSuite.run(SecretSuite.scala:18)\n"
+                "secret-xtrace-tail-value"
+            ),
+            (
+                "token: |\n"
+                "  secret-mixed-value\n"
+                "  Cause: secret-mixed-cause\n"
+                "AssertionError: real mismatch after secret block\n"
+                "integration_tests/src/main/python/filter_test.py:42: AssertionError"
+            ),
+        ]
+        # 128 failures with populated type and message force the tight 4-line body budget per case.
+        items = []
+        for i in range(128):
+            body = secret_bodies[i] if i < len(secret_bodies) else secret_bodies[0]
+            msg = "token: |\n  secret-msg-value" if i == 0 else f"AssertionError: case {i} failed"
+            items.append((
+                f"com.nvidia.spark.rapids.SecretBoundarySuite::case_{i:03d}",
+                "failure",
+                "org.scalatest.exceptions.TestFailedException",
+                msg,
+                body,
+            ))
+        summary = driver._format_junit_failure_summary([("Scala unit tests", items)])
+        self.assertEqual(capture_console.capture(self.tmp / "console.json", [sys.executable, "-c", "pass"]), 0)
+        (self.tmp / "junit_failures.txt").write_text(summary, encoding="utf-8")
+        snap = snapshot(self.tmp, True, False)
+        with redirect_stdout(io.StringIO()) as out:
+            workload.report_console(snap, "test", 1)
+        rendered = out.getvalue()
+        leaks = (
+            "secret-yaml-cause", "secret-yaml-tail-value",
+            "secret-indented-cause", "secret-indented-tail-value",
+            "secret-header-cause", "secret-header-tail-value",
+            "secret-pem-cause", "secret-pem-tail-value",
+            "secret-xml-cause", "secret-xml-tail-value",
+            "secret-quoted-cause", "secret-quoted-tail-value",
+            "secret-heredoc-cause", "secret-heredoc-tail-value",
+            "secret-colon-cause", "secret-colon-tail-value",
+            "secret-xtrace-cause", "secret-xtrace-tail-value",
+            "secret-mixed-value", "secret-mixed-cause",
+            "secret-msg-value",
+        )
+        for leak in leaks:
+            self.assertNotIn(leak, rendered)
+        self.assertIn("AssertionError: real mismatch after secret block", rendered)
+        self.assertIn("integration_tests/src/main/python/filter_test.py:42: AssertionError", rendered)
+        # Also exercise XML extraction directly to ensure leading indentation on line 0 is preserved.
+        xml_root = self.tmp / "xml_secret"
+        xml_root.mkdir()
+        xml_file = xml_root / "TEST-secret.xml"
+        xml_file.write_text(
+            '<testsuite name="SecretSuite" tests="1" failures="1">'
+            '<testcase classname="SecretSuite" name="indented_yaml">'
+            '<failure type="AssertionError" message="token: |&#10;  xml-msg-secret">'
+            '\n    token: |\n      Cause: xml-body-cause-secret\n      xml-body-tail-secret\n'
+            '    AssertionError: visible after block\n'
+            '</failure>'
+            '</testcase></testsuite>',
+            encoding="utf-8",
+        )
+        extracted = driver._extract_junit_failures([xml_file], xml_root)
+        xml_summary = driver._format_junit_failure_summary([("Scala unit tests", extracted)])
+        (self.tmp / "junit_failures.txt").write_text(xml_summary, encoding="utf-8")
+        snap_xml = snapshot(self.tmp, True, False)
+        with redirect_stdout(io.StringIO()) as out_xml:
+            workload.report_console(snap_xml, "build", 1)
+        rendered_xml = out_xml.getvalue()
+        for leak in ("xml-msg-secret", "xml-body-cause-secret", "xml-body-tail-secret"):
+            self.assertNotIn(leak, rendered_xml)
+        self.assertIn("AssertionError: visible after block", rendered_xml)
 
 
 if __name__ == "__main__":
