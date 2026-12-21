@@ -27,6 +27,7 @@ import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.expressions.{Abs, Add, BoundReference, Literal,
   NamedExpression, ScalaUDF}
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.functions.{col, sum, udf}
 import org.apache.spark.sql.types.{DataTypes, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -316,6 +317,36 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
     assertPlanHasCpuBridge(gpuPlan)
   }
 
+  testSparkResultsAreEqualWithCapture(
+    "CPU bridge preserves serialized UDF state through aggregate common expressions",
+    spark => spark.range(0, 1000, 1, 4).selectExpr("cast(id % 100 + 1 as int) AS x"),
+    conf = cpuBridgeUdfConf(),
+    execsAllowedNonGpu = Seq("ScalaUDF", "Add")
+  ) { df =>
+    df.sparkSession.udf.register(
+      "doubling_agg", new ReadObjectDoublingJavaUDF(10), DataTypes.IntegerType)
+    df.selectExpr(
+      "sum(doubling_agg(x + 1)) AS udf_sum",
+      "sum(x + 1) AS plain_sum")
+  } { (_, gpuPlan) =>
+    assertPlanHasCpuBridge(gpuPlan)
+  }
+
+  testSparkResultsAreEqualWithCapture(
+    "CPU bridge distinguishes anonymous UDFs over the same aggregate input",
+    spark => spark.range(0, 1000, 1, 4).selectExpr("cast(id % 100 + 1 as int) AS x"),
+    conf = cpuBridgeUdfConf(),
+    execsAllowedNonGpu = Seq("ScalaUDF", "KnownNotNull")
+  ) { df =>
+    val plusOne = udf((x: Int) => x + 1)
+    val plusHundred = udf((x: Int) => x + 100)
+    df.agg(
+      sum(plusOne(col("x"))).as("plus_one_sum"),
+      sum(plusHundred(col("x"))).as("plus_hundred_sum"))
+  } { (_, gpuPlan) =>
+    assertPlanHasCpuBridge(gpuPlan)
+  }
+
   test("GpuCpuBridgeExpression re-serialization preserves original driver UDF bytes") {
     val udf = ScalaUDF(
       new ReadObjectDoublingScalaUDF(10),
@@ -344,6 +375,58 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
             assert(hostResult.getInt(0) == 21)
             assert(hostResult.getInt(1) == 41)
             assert(hostResult.getInt(2) == 61)
+          }
+        }
+      }
+    }
+  }
+
+  test("serialized UDF state survives tree rewrites and participates in equality") {
+    val sharedGpuInput = GpuBoundReference(0, IntegerType, nullable = false)(
+      NamedExpression.newExprId, "x")
+
+    def bridge(k: Int): GpuCpuBridgeExpression = {
+      val udf = ScalaUDF(
+        new ReadObjectDoublingScalaUDF(k),
+        IntegerType,
+        Seq(BoundReference(0, IntegerType, nullable = false)))
+      GpuCpuBridgeExpression(Seq(sharedGpuInput), udf, IntegerType, outputNullable = true)
+    }
+
+    val serializer = new JavaSerializer(new SparkConf()).newInstance()
+    def roundTrip(expr: GpuCpuBridgeExpression): GpuCpuBridgeExpression =
+      serializer.deserialize[GpuCpuBridgeExpression](serializer.serialize(expr))
+
+    val first = roundTrip(bridge(10))
+    val sameBytes = roundTrip(first)
+    val differentUdf = roundTrip(bridge(100))
+
+    assert(first == sameBytes)
+    assert(first.hashCode() == sameBytes.hashCode())
+    assert(first.semanticEquals(sameBytes))
+    assert(first.gpuInputs == differentUdf.gpuInputs)
+    assert(first.cpuExpression == differentUdf.cpuExpression)
+    assert(first != differentUdf)
+    assert(!first.semanticEquals(differentUdf))
+
+    val replacementInput = GpuBoundReference(0, IntegerType, nullable = false)(
+      NamedExpression.newExprId, "rewritten_x")
+    val rewritten = first.mapChildren {
+      case _: GpuBoundReference => replacementInput
+      case child => child
+    }.asInstanceOf[GpuCpuBridgeExpression]
+    val canonicalized = first.canonicalized.asInstanceOf[GpuCpuBridgeExpression]
+
+    Seq(rewritten, canonicalized).foreach { expr =>
+      withResource(ColumnVector.fromInts(1, 2, 3)) { cv =>
+        val inputCol = GpuColumnVector.from(cv.incRefCount(), IntegerType)
+        withResource(new ColumnarBatch(Array(inputCol), 3)) { batch =>
+          withResource(expr.columnarEval(batch)) { result =>
+            withResource(result.copyToHost()) { hostResult =>
+              assert(hostResult.getInt(0) == 21)
+              assert(hostResult.getInt(1) == 41)
+              assert(hostResult.getInt(2) == 61)
+            }
           }
         }
       }

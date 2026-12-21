@@ -218,7 +218,19 @@ object BridgeHostColumnProjection
     val serializer = bridgeSerializer
     val buf = ByteBuffer.wrap(bytes)
     if (classLoader != null) {
-      serializer.deserialize[Array[AnyRef]](buf, classLoader)
+      val thread = Thread.currentThread()
+      val previousClassLoader = thread.getContextClassLoader
+      val updateContextClassLoader = previousClassLoader ne classLoader
+      if (updateContextClassLoader) {
+        thread.setContextClassLoader(classLoader)
+      }
+      try {
+        serializer.deserialize[Array[AnyRef]](buf, classLoader)
+      } finally {
+        if (updateContextClassLoader) {
+          thread.setContextClassLoader(previousClassLoader)
+        }
+      }
     } else {
       serializer.deserialize[Array[AnyRef]](buf)
     }
@@ -274,7 +286,12 @@ object BridgeHostColumnProjection
       case udf: ScalaUDF =>
         val func = nextUdfFunction match {
           case Some(next) => next()
-          case None => cloneFunction(udf.function)
+          case None =>
+            if (udf.function == null) {
+              throw new IllegalStateException(
+                "ScalaUDF function is missing and no serialized driver bytes were provided")
+            }
+            cloneFunction(udf.function)
         }
         udf.copy(function = func)
     }
