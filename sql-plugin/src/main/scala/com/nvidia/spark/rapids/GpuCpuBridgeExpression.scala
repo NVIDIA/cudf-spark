@@ -65,6 +65,36 @@ case class GpuCpuBridgeExpression(
   private var cpuBridgeProcessingTime: Option[GpuMetric] = None
   private var cpuBridgeWaitTime: Option[GpuMetric] = None
 
+  // Driver-serialized ScalaUDF function bytes populated when this expression is serialized for
+  // executor execution. Null on the driver or when cpuExpression contains no ScalaUDF.
+  private var serializedUdfFunctions: Array[Byte] = null
+
+  private def writeReplace(): AnyRef = {
+    if (serializedUdfFunctions != null) {
+      GpuCpuBridgeExpression.SerializedGpuCpuBridgeExpression(
+        gpuInputs,
+        cpuExpression,
+        outputDataType,
+        outputNullable,
+        cpuBridgeProcessingTime,
+        cpuBridgeWaitTime,
+        serializedUdfFunctions)
+    } else if (BridgeHostColumnProjection.containsScalaUdf(cpuExpression)) {
+      val (strippedCpuExpression, udfBytes) =
+        BridgeHostColumnProjection.extractAndSerializeScalaUdfs(cpuExpression)
+      GpuCpuBridgeExpression.SerializedGpuCpuBridgeExpression(
+        gpuInputs,
+        strippedCpuExpression,
+        outputDataType,
+        outputNullable,
+        cpuBridgeProcessingTime,
+        cpuBridgeWaitTime,
+        udfBytes)
+    } else {
+      this
+    }
+  }
+
   /**
    * Inject metrics into this expression. Called after binding but before execution.
    */
@@ -102,9 +132,10 @@ case class GpuCpuBridgeExpression(
     }
     val boundExpression = GpuCpuBridgeExpression(boundGpuInputs, cpuExpression,
       outputDataType, outputNullable)
-    // Preserve metrics when binding
+    // Preserve metrics and driver-serialized UDF bytes when binding
     boundExpression.cpuBridgeProcessingTime = this.cpuBridgeProcessingTime
     boundExpression.cpuBridgeWaitTime = this.cpuBridgeWaitTime
+    boundExpression.serializedUdfFunctions = this.serializedUdfFunctions
     boundExpression
   }
 
@@ -120,12 +151,12 @@ case class GpuCpuBridgeExpression(
   private def currentTaskAttemptId: Long =
     Option(org.apache.spark.TaskContext.get()).map(_.taskAttemptId()).getOrElse(Long.MinValue)
 
-  private def getThreadLocalProjection(): BridgeHostColumnProjection = {
+  private def getThreadLocalProjection(classLoader: ClassLoader): BridgeHostColumnProjection = {
     val taskAttemptId = currentTaskAttemptId
     val cached = threadLocalProjection.get()
     if (cached == null || cached._1 != taskAttemptId) {
       threadLocalProjection.remove()
-      val projection = createCodeGeneratedProjection()
+      val projection = createCodeGeneratedProjection(classLoader)
       threadLocalProjection.set((taskAttemptId, projection))
       projection
     } else {
@@ -134,9 +165,6 @@ case class GpuCpuBridgeExpression(
   }
 
   private def clearThreadLocalProjection(): Unit = threadLocalProjection.remove()
-  
-  @transient private lazy val evaluationFunction: (Iterator[InternalRow], Int) => GpuColumnVector =
-    createEvaluationFunction()
 
   // One input attribute per gpuInput, carrying its data type and nullability.
   @transient private lazy val inputAttrs: Seq[Attribute] = gpuInputs.zipWithIndex.map {
@@ -196,8 +224,9 @@ case class GpuCpuBridgeExpression(
         )
       }
 
+      val taskClassLoader = Thread.currentThread().getContextClassLoader
       withResource(rowIterator) { rowIterator =>
-        evaluationFunction(rowIterator.map(makeInputToUnsafe()), numRows)
+        evaluateRows(rowIterator.map(makeInputToUnsafe()), numRows, taskClassLoader)
       }
     }
   }
@@ -278,11 +307,12 @@ case class GpuCpuBridgeExpression(
       processingTimeNs: LongAdder,
       abortRequested: AtomicBoolean): Seq[SubmittedSubBatchTask] = {
     val submittedTasks = scala.collection.mutable.ArrayBuffer[SubmittedSubBatchTask]()
+    val taskClassLoader = Thread.currentThread().getContextClassLoader
     try {
       ranges.foreach { case (startRow, endRow) =>
         val submittedTask = closeOnExcept(sharedInput.acquire()) { inputRef =>
           val task = new SpillableSubBatchEvaluationTask(inputRef, startRow, endRow,
-            processingTimeNs, abortRequested)
+            processingTimeNs, abortRequested, taskClassLoader)
           closeOnExcept(task) { task =>
             SubmittedSubBatchTask(task, GpuCpuBridgeThreadPool.submitPrioritizedTask(task))
           }
@@ -305,7 +335,8 @@ case class GpuCpuBridgeExpression(
       startRow: Int,
       endRow: Int,
       processingTimeNs: LongAdder,
-      abortRequested: AtomicBoolean)
+      abortRequested: AtomicBoolean,
+      taskClassLoader: ClassLoader)
       extends Callable[SpillableColumnarBatch] with AutoCloseable {
 
     private final val SUB_BATCH_ABORTED_MSG = "Sub-batch evaluation aborted"
@@ -349,7 +380,7 @@ case class GpuCpuBridgeExpression(
             // Time the actual CPU processing on this thread
             val processingStartTime = System.nanoTime()
             val result = try {
-              evaluationFunction(rowIterator.map(makeInputToUnsafe()), subBatchSize)
+              evaluateRows(rowIterator.map(makeInputToUnsafe()), subBatchSize, taskClassLoader)
             } finally {
               processingTimeNs.add(System.nanoTime() - processingStartTime)
             }
@@ -499,36 +530,61 @@ case class GpuCpuBridgeExpression(
   }
 
   /**
-   * Creates an evaluation function for the CPU expression.
-   * Takes an iterator of rows and the expected row count, produces a complete 
-   * GpuColumnVector result.
-   * 
+   * Evaluates the CPU expression over `rowIterator` and produces a GpuColumnVector result.
+   *
    * Uses code generation by default. If codegen fails, Spark's CodeGeneratorWithInterpretedFallback
    * will automatically create an InterpretedBridgeHostColumnProjection instead.
    */
-  private def createEvaluationFunction(): (Iterator[InternalRow], Int) => GpuColumnVector = {
-    (rowIterator: Iterator[InternalRow], numRows: Int) => {
-      withResource(new RapidsHostColumnBuilder(resultType, numRows)) { builder =>
-        // Get thread-local projection - each thread has its own to avoid memory conflicts
-        // but the projection is reused across batches within the same thread for performance
-        val projection = getThreadLocalProjection()
-        
-        // Stream through the iterator without caching - preserves memory efficiency
-        projection.apply(rowIterator, Array(builder))
+  private def evaluateRows(
+      rowIterator: Iterator[InternalRow],
+      numRows: Int,
+      classLoader: ClassLoader): GpuColumnVector = {
+    withResource(new RapidsHostColumnBuilder(resultType, numRows)) { builder =>
+      // Get thread-local projection - each thread has its own to avoid memory conflicts
+      // but the projection is reused across batches within the same thread for performance
+      val projection = getThreadLocalProjection(classLoader)
 
-        // Build the result column and put it on the GPU
-        closeOnExcept(builder.buildAndPutOnDevice()) { resultCol =>
-          GpuColumnVector.from(resultCol, dataType)
-        }
+      // Stream through the iterator without caching - preserves memory efficiency
+      projection.apply(rowIterator, Array(builder))
+
+      // Build the result column and put it on the GPU
+      closeOnExcept(builder.buildAndPutOnDevice()) { resultCol =>
+        GpuColumnVector.from(resultCol, dataType)
       }
     }
   }
-  
+
   /**
-   * Creates a code-generated projection for the CPU expression using a 
+   * Creates a code-generated projection for the CPU expression using a
    * modified version of Spark's code generation.
    * This provides much better performance than interpreted evaluation.
    */
-  private def createCodeGeneratedProjection(): BridgeHostColumnProjection =
-    BridgeHostColumnProjection.create(Seq(cpuExpression))
+  private def createCodeGeneratedProjection(
+      classLoader: ClassLoader): BridgeHostColumnProjection = {
+    if (serializedUdfFunctions != null) {
+      BridgeHostColumnProjection.create(Seq(cpuExpression), serializedUdfFunctions, classLoader)
+    } else {
+      BridgeHostColumnProjection.create(Seq(cpuExpression))
+    }
+  }
+}
+
+object GpuCpuBridgeExpression {
+  private case class SerializedGpuCpuBridgeExpression(
+      gpuInputs: Seq[Expression],
+      cpuExpression: Expression,
+      outputDataType: DataType,
+      outputNullable: Boolean,
+      cpuBridgeProcessingTime: Option[GpuMetric],
+      cpuBridgeWaitTime: Option[GpuMetric],
+      serializedUdfFunctions: Array[Byte]) {
+
+    private def readResolve(): AnyRef = {
+      val expr = GpuCpuBridgeExpression(gpuInputs, cpuExpression, outputDataType, outputNullable)
+      expr.cpuBridgeProcessingTime = cpuBridgeProcessingTime
+      expr.cpuBridgeWaitTime = cpuBridgeWaitTime
+      expr.serializedUdfFunctions = serializedUdfFunctions
+      expr
+    }
+  }
 }

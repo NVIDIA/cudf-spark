@@ -16,9 +16,57 @@
 
 package com.nvidia.spark.rapids
 
+import java.io.ObjectInputStream
+
+import ai.rapids.cudf.ColumnVector
+import com.nvidia.spark.rapids.Arm.withResource
+
+import org.apache.spark.SparkConf
+import org.apache.spark.serializer.JavaSerializer
+import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.expressions.{Abs, Add, BoundReference, Literal,
-  NamedExpression}
-import org.apache.spark.sql.types.{IntegerType, LongType}
+  NamedExpression, ScalaUDF}
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.types.{DataTypes, IntegerType, LongType}
+import org.apache.spark.sql.vectorized.ColumnarBatch
+
+private class ReadObjectDoublingJavaUDF(private var k: Int) extends UDF1[Integer, Integer] {
+  private def readObject(in: ObjectInputStream): Unit = {
+    in.defaultReadObject()
+    k = k * 2
+  }
+
+  override def call(x: Integer): Integer = {
+    if (x == null) null else k * x + 1
+  }
+}
+
+private class NonSerializableJavaUDF1(k: Int) extends UDF1[Integer, Integer] {
+  // Forces NotSerializableException if anything attempts to re-serialize the resolved runtime UDF.
+  private val nonSerializable = new Object()
+
+  override def call(x: Integer): Integer = {
+    if (nonSerializable == null || x == null) null else k * x + 1
+  }
+}
+
+private class ReadResolveNonSerializableJavaUDF(k: Int) extends UDF1[Integer, Integer] {
+  private def readResolve(): AnyRef = new NonSerializableJavaUDF1(k * 2)
+
+  override def call(x: Integer): Integer = {
+    if (x == null) null else k * x + 1
+  }
+}
+
+private class ReadObjectDoublingScalaUDF(private var k: Int) extends (Any => Any)
+    with Serializable {
+  private def readObject(in: ObjectInputStream): Unit = {
+    in.defaultReadObject()
+    k = k * 2
+  }
+
+  override def apply(x: Any): Any = x.asInstanceOf[Int] * k + 1
+}
 
 /**
  * Unit tests for the CPU Bridge expression functionality.
@@ -187,5 +235,118 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
     // With no config set, bridge should be enabled by default (feature is complete)
     val conf = new RapidsConf(Map.empty[String, String])
     assert(conf.isCpuBridgeEnabled)
+  }
+
+  // ============================================================================
+  // ScalaUDF Serialization Tests
+  // ============================================================================
+
+  private def assertPlanHasCpuBridge(plan: SparkPlan): Unit = {
+    val hasBridge = plan.exists { node =>
+      node.expressions.exists(_.exists(_.isInstanceOf[GpuCpuBridgeExpression]))
+    }
+    assert(hasBridge, s"Expected GpuCpuBridgeExpression in plan:\n$plan")
+  }
+
+  private def cpuBridgeUdfConf(extra: (String, String)*): SparkConf = {
+    val conf = new SparkConf()
+      .set(RapidsConf.ENABLE_CPU_BRIDGE.key, "true")
+      .set(RapidsConf.ENABLE_CPU_BASED_UDF.key, "false")
+    extra.foreach { case (k, v) => conf.set(k, v) }
+    conf
+  }
+
+  testSparkResultsAreEqualWithCapture(
+    "CPU bridge does not double-deserialize non-idempotent Java UDF (sequential)",
+    spark => spark.range(0, 1000, 1, 4).selectExpr("cast(id % 100 + 1 as int) AS x"),
+    conf = cpuBridgeUdfConf(),
+    repart = 4,
+    execsAllowedNonGpu = Seq("ScalaUDF")
+  ) { df =>
+    // k=10 on driver -> k=20 after single task deserialization: doubling(1) = 21.
+    df.sparkSession.udf.register(
+      "doubling_seq", new ReadObjectDoublingJavaUDF(10), DataTypes.IntegerType)
+    df.selectExpr("x", "doubling_seq(1) AS d1", "doubling_seq(x) AS dx")
+      .selectExpr("min(d1) AS min_d1", "count_if(dx <> 20 * x + 1) AS wrong_rows",
+        "count(*) AS total")
+  } { (_, gpuPlan) =>
+    assertPlanHasCpuBridge(gpuPlan)
+  }
+
+  testSparkResultsAreEqualWithCapture(
+    "CPU bridge does not double-deserialize non-idempotent Java UDF (parallel)",
+    spark => spark.range(0, 500001, 1, 1).selectExpr("cast(id % 1000 + 1 as int) AS x"),
+    conf = cpuBridgeUdfConf(RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "268435456"),
+    execsAllowedNonGpu = Seq("ScalaUDF")
+  ) { df =>
+    df.sparkSession.udf.register(
+      "doubling_par", new ReadObjectDoublingJavaUDF(10), DataTypes.IntegerType)
+    df.selectExpr("x", "doubling_par(1) AS d1", "doubling_par(x) AS dx")
+      .selectExpr("min(d1) AS min_d1", "count_if(dx <> 20 * x + 1) AS wrong_rows",
+        "count(*) AS total")
+  } { (_, gpuPlan) =>
+    assertPlanHasCpuBridge(gpuPlan)
+  }
+
+  testSparkResultsAreEqualWithCapture(
+    "CPU bridge supports UDF with readResolve returning non-serializable object",
+    spark => spark.range(0, 1000, 1, 4).selectExpr("cast(id % 100 + 1 as int) AS x"),
+    conf = cpuBridgeUdfConf(),
+    execsAllowedNonGpu = Seq("ScalaUDF")
+  ) { df =>
+    df.sparkSession.udf.register(
+      "read_resolve_udf", new ReadResolveNonSerializableJavaUDF(10), DataTypes.IntegerType)
+    df.selectExpr("x", "read_resolve_udf(1) AS d1", "read_resolve_udf(x) AS dx")
+      .selectExpr("min(d1) AS min_d1", "count_if(dx <> 20 * x + 1) AS wrong_rows")
+  } { (_, gpuPlan) =>
+    assertPlanHasCpuBridge(gpuPlan)
+  }
+
+  testSparkResultsAreEqualWithCapture(
+    "CPU bridge handles nested and multiple non-idempotent UDFs in one expression",
+    spark => spark.range(0, 1000, 1, 4).selectExpr("cast(id % 50 + 1 as int) AS x"),
+    conf = cpuBridgeUdfConf(),
+    execsAllowedNonGpu = Seq("ScalaUDF", "Add")
+  ) { df =>
+    df.sparkSession.udf.register(
+      "doubling_nested", new ReadObjectDoublingJavaUDF(10), DataTypes.IntegerType)
+    df.selectExpr(
+      "doubling_nested(doubling_nested(x)) + doubling_nested(x) AS combined")
+  } { (_, gpuPlan) =>
+    assertPlanHasCpuBridge(gpuPlan)
+  }
+
+  test("GpuCpuBridgeExpression re-serialization preserves original driver UDF bytes") {
+    val udf = ScalaUDF(
+      new ReadObjectDoublingScalaUDF(10),
+      IntegerType,
+      Seq(BoundReference(0, IntegerType, nullable = false)),
+      udfName = Some("doubling_scala"))
+    val gpuInput = GpuBoundReference(0, IntegerType, nullable = false)(
+      NamedExpression.newExprId, "x")
+    val bridgeExpr = GpuCpuBridgeExpression(Seq(gpuInput), udf, IntegerType, outputNullable = true)
+
+    val serializer = new JavaSerializer(new SparkConf()).newInstance()
+    val firstDeser = serializer.deserialize[GpuCpuBridgeExpression](
+      serializer.serialize(bridgeExpr))
+    val secondDeser = serializer.deserialize[GpuCpuBridgeExpression](
+      serializer.serialize(firstDeser))
+
+    assert(secondDeser.toString.contains("doubling_scala"))
+    assert(secondDeser.sql.contains("doubling_scala"))
+
+    withResource(ColumnVector.fromInts(1, 2, 3)) { cv =>
+      val inputCol = GpuColumnVector.from(cv.incRefCount(), IntegerType)
+      withResource(new ColumnarBatch(Array(inputCol), 3)) { batch =>
+        withResource(secondDeser.columnarEval(batch)) { result =>
+          withResource(result.copyToHost()) { hostResult =>
+            // k=10 doubled once on deserialization -> k=20: 20*x + 1 = [21, 41, 61]
+            assert(hostResult.getInt(0) == 21)
+            assert(hostResult.getInt(1) == 41)
+            assert(hostResult.getInt(2) == 61)
+          }
+        }
+      }
+    }
   }
 }

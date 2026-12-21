@@ -16,6 +16,8 @@
 
 package org.apache.spark.sql.rapids
 
+import java.nio.ByteBuffer
+
 import com.nvidia.spark.rapids.RapidsHostColumnBuilder
 
 import org.apache.spark.{SparkConf, SparkEnv}
@@ -184,6 +186,44 @@ object BridgeHostColumnProjection
   private def cloneFunction(function: AnyRef): AnyRef =
     org.apache.spark.util.Utils.clone[AnyRef](function, bridgeSerializer)
 
+  /**
+   * Returns true if the expression tree contains any `ScalaUDF`.
+   */
+  def containsScalaUdf(expr: Expression): Boolean =
+    expr.exists(_.isInstanceOf[ScalaUDF])
+
+  /**
+   * Extracts all `ScalaUDF` function objects from `expr` in `transformUp` order, returning
+   * a copy of `expr` with those function references cleared and the serialized function bytes.
+   *
+   * Used during task serialization so per-projection UDF copies on executors are deserialized
+   * directly from the driver's bytes instead of round-tripping an already-deserialized object.
+   */
+  def extractAndSerializeScalaUdfs(expr: Expression): (Expression, Array[Byte]) = {
+    val functions = scala.collection.mutable.ArrayBuffer[AnyRef]()
+    val stripped = expr.transformUp {
+      case udf: ScalaUDF =>
+        functions += udf.function
+        udf.copy(function = null)
+    }
+    val buf = bridgeSerializer.serialize(functions.toArray)
+    val bytes = new Array[Byte](buf.remaining())
+    buf.get(bytes)
+    (stripped, bytes)
+  }
+
+  private def deserializeUdfFunctions(
+      bytes: Array[Byte],
+      classLoader: ClassLoader): Array[AnyRef] = {
+    val serializer = bridgeSerializer
+    val buf = ByteBuffer.wrap(bytes)
+    if (classLoader != null) {
+      serializer.deserialize[Array[AnyRef]](buf, classLoader)
+    } else {
+      serializer.deserialize[Array[AnyRef]](buf)
+    }
+  }
+
   private def containsSubquery(arg: Any): Boolean = arg match {
     case _: ExecSubqueryExpression => true
     case e: Expression => e.productIterator.exists(containsSubquery)
@@ -227,9 +267,16 @@ object BridgeHostColumnProjection
     }
   }
 
-  private def cloneForBridge(expr: Expression): Expression = {
+  private def cloneForBridge(
+      expr: Expression,
+      nextUdfFunction: Option[() => AnyRef]): Expression = {
     refreshLambdaVariables(cloneExpressionPreservingSubqueries(expr)).transformUp {
-      case udf: ScalaUDF => udf.copy(function = cloneFunction(udf.function))
+      case udf: ScalaUDF =>
+        val func = nextUdfFunction match {
+          case Some(next) => next()
+          case None => cloneFunction(udf.function)
+        }
+        udf.copy(function = func)
     }
   }
 
@@ -240,7 +287,36 @@ object BridgeHostColumnProjection
     // Each projection instance owns its expression tree. Some Spark expressions keep transient
     // interpreter caches even when they are not marked stateful, and ScalaUDF carries a user
     // function object that must not be shared by worker-thread-local projections.
-    createObject(exprs.map(cloneForBridge))
+    createObject(exprs.map(cloneForBridge(_, None)))
+  }
+
+  /**
+   * Returns a projection for the given sequence of bound Expressions, deserializing `ScalaUDF`
+   * function objects directly from driver-serialized bytes produced by
+   * [[extractAndSerializeScalaUdfs]].
+   */
+  def create(
+      exprs: Seq[Expression],
+      serializedUdfFunctions: Array[Byte],
+      classLoader: ClassLoader = Thread.currentThread().getContextClassLoader
+  ): BridgeHostColumnProjection = {
+    val functions = deserializeUdfFunctions(serializedUdfFunctions, classLoader)
+    var idx = 0
+    val nextFn: () => AnyRef = () => {
+      if (idx >= functions.length) {
+        throw new IllegalStateException(
+          s"Expected at most ${functions.length} ScalaUDF instances, found more")
+      }
+      val fn = functions(idx)
+      idx += 1
+      fn
+    }
+    val prepared = exprs.map(cloneForBridge(_, Some(nextFn)))
+    if (idx != functions.length) {
+      throw new IllegalStateException(
+        s"Expected ${functions.length} ScalaUDF instances, found $idx")
+    }
+    createObject(prepared)
   }
 
   def create(expr: Expression): BridgeHostColumnProjection = create(Seq(expr))
