@@ -158,21 +158,30 @@ class GpuCoalesceBatchesSuite extends SparkQueryCompareTestSuite {
           val coalesce = GpuCoalesceBatches(grouped, TargetSize(1))
           val rdd = coalesce.doExecuteColumnar()
           assertResult(taskPartitions)(rdd.getNumPartitions)
-          val rowsByTask = rdd.mapPartitions { batches =>
+          val resultsByTask = rdd.mapPartitions { batches =>
             val rows = Vector.newBuilder[Long]
+            val finalBatchTags = Vector.newBuilder[Boolean]
             while (batches.hasNext) {
               withResource(batches.next()) { batch =>
+                finalBatchTags += GpuColumnVector.isTaggedAsFinalBatch(batch)
                 withResource(GpuColumnVector.extractBases(batch).head.copyToHost()) { host =>
                   (0 until batch.numRows()).foreach { row => rows += host.getLong(row) }
                 }
               }
             }
-            Iterator.single(rows.result())
+            Iterator.single((rows.result(), finalBatchTags.result()))
           }.collect().toVector
 
+          val rowsByTask = resultsByTask.map(_._1)
           assertResult(taskPartitions)(rowsByTask.size)
           assert(rowsByTask.forall(_.size == numRows / taskPartitions))
           assertResult((0L until numRows).toVector)(rowsByTask.flatten.sorted)
+          resultsByTask.foreach { case (_, finalBatchTags) =>
+            val expectedFinalTags = finalBatchTags.indices.map { index =>
+              !enabled && index == finalBatchTags.size - 1
+            }.toVector
+            assertResult(expectedFinalTags)(finalBatchTags)
+          }
           val inputBatches = coalesce.metrics(GpuMetric.NUM_INPUT_BATCHES).value
           assertResult(numRows)(inputBatches)
           assertResult(numRows)(coalesce.metrics(GpuMetric.NUM_OUTPUT_ROWS).value)
