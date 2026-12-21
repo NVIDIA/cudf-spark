@@ -23,7 +23,7 @@ from pyspark.sql.types import *
 from pyspark.sql.types import DateType, TimestampType, NumericType
 from pyspark.sql.window import Window
 import pyspark.sql.functions as f
-from spark_session import is_before_spark_320, is_databricks113_or_later, \
+from spark_session import is_before_spark_320, is_before_spark_321, is_databricks113_or_later, \
     is_spark_350_or_later, spark_version, with_cpu_session, \
     is_scala212, is_spark_340_or_later, is_spark_420_or_later
 import warnings
@@ -1395,7 +1395,7 @@ def test_rows_based_running_window_unpartitioned(b_gen, batch_size):
         query_parts.append('sum(b) over (order by a rows between UNBOUNDED PRECEDING AND CURRENT ROW) as sum_col')
 
     # The option to IGNORE NULLS in NTH_VALUE is not available prior to Spark 3.2.1.
-    if spark_version() >= "3.2.1":
+    if not is_before_spark_321():
         query_parts.append('NTH_VALUE(b, 1) IGNORE NULLS OVER '
                            '(ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS nth_1_ignore_nulls')
 
@@ -1458,7 +1458,7 @@ def test_running_window_without_partitions_runs_batched(a_gen, batch_size):
     if must_test_sum_aggregation(a_gen):
         query_parts.append('SUM(a) OVER (ORDER BY a RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS sum_col')
 
-    if spark_version() >= "3.2.1":
+    if not is_before_spark_321():
         query_parts.append('NTH_VALUE(a, 1) IGNORE NULLS OVER '
                            '(ORDER BY a RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS nth_1_ignore_nulls')
 
@@ -1631,7 +1631,7 @@ def test_rows_based_running_window_partitioned(b_gen, c_gen, batch_size):
         query_parts.append('sum(c) over (partition by b order by a rows between UNBOUNDED PRECEDING AND CURRENT ROW) as sum_col')
 
     # The option to IGNORE NULLS in NTH_VALUE is not available prior to Spark 3.2.1.
-    if spark_version() >= "3.2.1":
+    if not is_before_spark_321():
         query_parts.append('NTH_VALUE(c, 1) IGNORE NULLS OVER '
                            '(PARTITION BY b ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS nth_1_ignore_nulls')
 
@@ -1703,7 +1703,7 @@ def test_range_running_window_runs_batched(part_gen, order_gen, batch_size):
         query_parts.append('SUM(oby) OVER ' + window + ' AS sum_col')
 
     # The option to IGNORE NULLS in NTH_VALUE is not available prior to Spark 3.2.1.
-    if spark_version() >= "3.2.1":
+    if not is_before_spark_321():
         query_parts.append('NTH_VALUE(oby, 1) IGNORE NULLS OVER ' + window + ' AS nth_1_ignore_nulls')
 
     assert_gpu_and_cpu_are_equal_sql(

@@ -101,4 +101,24 @@ class RapidsConfSuite extends AnyFunSuite {
 
     assertResult(ConfVersionInfo.UNKNOWN_VERSION)(entry.versionInfo.sinceVersion)
   }
+
+  test("native expressions opt-in config supports canonical and legacy keys") {
+    assertResult("spark.cudf.sql.expression.native.enabled")(
+      RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key)
+    assertResult("spark.rapids.sql.expression.native.enabled")(
+      RapidsConf.ENABLE_NATIVE_EXPRESSIONS.legacyKey)
+    assert(!new RapidsConf(Map.empty[String, String]).isNativeExpressionsEnabled)
+
+    assert(new RapidsConf(
+      Map("spark.cudf.sql.expression.native.enabled" -> "true")).isNativeExpressionsEnabled)
+    assert(new RapidsConf(
+      Map("spark.rapids.sql.expression.native.enabled" -> "true")).isNativeExpressionsEnabled)
+
+    val sqlConf = new SQLConf()
+    assert(!RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(sqlConf))
+    sqlConf.setConfString("spark.rapids.sql.expression.native.enabled", "true")
+    assert(RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(sqlConf))
+    sqlConf.setConfString("spark.cudf.sql.expression.native.enabled", "false")
+    assert(!RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(sqlConf))
+  }
 }

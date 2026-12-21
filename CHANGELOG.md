@@ -1,11 +1,12 @@
 # Change log
-Generated on 2026-12-16
+Generated on 2026-12-18
 
 ## Release 26.12
 
 ### Features
 |||
 |:---|:---|
+|[#17559](https://github.com/NVIDIA/cudf-spark/issues/17559)|The Delta 4.1 shim rejects patch releases newer than 4.1.0|
 |[#11919](https://github.com/NVIDIA/cudf-spark/issues/11919)|[FEA][AUDIT][SPARK-50315][SQL] Support custom metrics for V1Fallback writes|
 |[#17367](https://github.com/NVIDIA/cudf-spark/issues/17367)|[FEA] allow IPC handoff of a GPU buffer to an external process|
 |[#16016](https://github.com/NVIDIA/cudf-spark/issues/16016)|[FEA] Alias spark.rapids.* configurations under spark.cudf.*|
@@ -250,6 +251,8 @@ Generated on 2026-12-16
 ### PRs
 |||
 |:---|:---|
+|[#17564](https://github.com/NVIDIA/cudf-spark/pull/17564)|Restore GPU acceleration for Delta Lake 4.1.1.x on Spark 4.1.1|
+|[#17389](https://github.com/NVIDIA/cudf-spark/pull/17389)|Update changelog for the v26.12 release [skip ci]|
 |[#17500](https://github.com/NVIDIA/cudf-spark/pull/17500)|Report V1 write metrics and Databricks INSERT row counts from GPU V1 fallback writes|
 |[#17497](https://github.com/NVIDIA/cudf-spark/pull/17497)|Fix DBR Delta writes with explicit statistics columns|
 |[#17478](https://github.com/NVIDIA/cudf-spark/pull/17478)|Fall back for DBR Delta CTAS, RTAS, and OPTIMIZE with expression statistics|

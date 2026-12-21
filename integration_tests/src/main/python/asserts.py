@@ -553,12 +553,13 @@ def assert_gpu_fallback_write_sql(write_func,
         jvm.org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback.endCapture()
 
 
-def collect_plan_nodes(plan, include_wrapped=False, deduplicate=False):
+def collect_plan_nodes(plan, include_wrapped=False, deduplicate=False, include_subqueries=False):
     """Flatten a JVM SparkPlan, parents before children.
 
     include_wrapped follows final adaptive plans, query stages and reused exchanges.
     By default a shared producer is visited once per consumer; deduplicate visits
-    each (node class, plan ID) once. Existing callers retain plain children traversal.
+    each (node class, plan ID) once. include_subqueries follows subquery plans and reuse.
+    Existing callers retain plain children traversal.
     """
     nodes = []
     seen = set()
@@ -577,10 +578,16 @@ def collect_plan_nodes(plan, include_wrapped=False, deduplicate=False):
             visit(node.plan())
         elif include_wrapped and name == 'ReusedExchangeExec':
             visit(node.child())
+        elif include_subqueries and name == 'ReusedSubqueryExec':
+            visit(node.child())
         else:
             children = node.children().iterator()
             while children.hasNext():
                 visit(children.next())
+        if include_subqueries:
+            subqueries = node.subqueries().iterator()
+            while subqueries.hasNext():
+                visit(subqueries.next())
 
     visit(plan)
     return nodes

@@ -880,6 +880,8 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val isRlikeRegexRewriteEnabled: Boolean = get(ENABLE_RLIKE_REGEX_REWRITE)
 
+  lazy val isNativeExpressionsEnabled: Boolean = get(ENABLE_NATIVE_EXPRESSIONS)
+
   lazy val isExpandPreprojectEnabled: Boolean = get(ENABLE_EXPAND_PREPROJECT)
 
   lazy val isCoalesceAfterExpandEnabled: Boolean = get(ENABLE_COALESCE_AFTER_EXPAND)
@@ -1297,6 +1299,9 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
 
   lazy val deltaDvWriteMaxFilesInFlightPerTask: Int =
     get(DELTA_DV_WRITE_MAX_FILES_IN_FLIGHT_PER_TASK)
+
+  lazy val isDeltaMergeDiscoveryDeletionVectorsEnabled: Boolean =
+    get(DELTA_MERGE_DISCOVERY_DELETION_VECTORS)
 
   lazy val testDeltaLowShuffleMergeFailOnFallback: Boolean =
     get(TEST_DELTA_LOW_SHUFFLE_MERGE_FAIL_ON_FALLBACK)

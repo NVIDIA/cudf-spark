@@ -24,7 +24,6 @@ from spark_session import *
 from marks import (allow_non_gpu, approximate_float, disable_ansi_mode, ignore_order,
                    tz_sensitive_test, validate_execs_in_gpu_plan)
 from pyspark.sql.types import *
-from spark_init_internal import spark_version
 from datetime import date, datetime, timedelta
 import pytz
 
@@ -783,7 +782,7 @@ def test_cast_struct_with_unmatched_element_to_string(data_gen, legacy):
 
 # The bug SPARK-37451 only affects the following versions
 def is_neg_dec_scale_bug_version():
-    return "3.2.0" <= spark_version() < "3.2.1"
+    return (3, 2, 0) <= spark_version_tuple() < (3, 2, 1)
 
 @pytest.mark.skipif(is_neg_dec_scale_bug_version(), reason="RAPIDS doesn't support casting string to decimal for negative scale decimal in this version of Spark because of SPARK-37451")
 def test_cast_string_to_negative_scale_decimal():

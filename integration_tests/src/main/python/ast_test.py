@@ -17,9 +17,9 @@ import pytest
 from asserts import assert_cpu_and_gpu_are_equal_collect_with_capture, assert_gpu_and_cpu_are_equal_collect
 from data_gen import *
 from marks import approximate_float, datagen_overrides, ignore_order, disable_ansi_mode
-from spark_session import with_cpu_session, is_databricks_version, is_spark_359, \
+from spark_session import with_cpu_session, is_databricks_version, is_spark_35x, \
     is_spark_403_through_405, is_spark_412_or_later, is_spark_420_or_later, \
-    has_dataproc_serverless_hyperbolic_backport
+    has_dataproc_serverless_hyperbolic_backport, spark_version_tuple
 import pyspark.sql.functions as f
 
 # Each descriptor contains a list of data generators and a corresponding boolean
@@ -62,11 +62,12 @@ ast_descrs = [
 
 ast_boolean_descr = [(boolean_gen, True)]
 ast_double_descr = [(double_gen, True)]
-# AST is not expressive enough to support the ACOSH Spark emulation expression in Spark 3.5.9,
-# Spark 4.0.3 through Spark 4.0.5, DBR 18.3, and Spark 4.1.2+.
+# AST is not expressive enough to support the ACOSH Spark emulation expression in Spark 3.5.9
+# and later 3.5.x releases, Spark 4.0.3 through Spark 4.0.5, DBR 18.3, and Spark 4.1.2+.
 ast_acosh_descr = [(
     double_gen,
-    not (is_spark_359() or is_spark_403_through_405() or is_databricks_version(18, 3) or
+    not ((is_spark_35x() and spark_version_tuple() >= (3, 5, 9)) or
+         is_spark_403_through_405() or is_databricks_version(18, 3) or
          is_spark_412_or_later()))]
 
 _project_ast_enabled_conf = {"spark.rapids.sql.projectAstEnabled": "true"}
