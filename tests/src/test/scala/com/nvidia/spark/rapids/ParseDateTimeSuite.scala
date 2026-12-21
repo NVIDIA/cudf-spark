@@ -134,8 +134,6 @@ class ParseDateTimeSuite extends SparkQueryCompareTestSuite with BeforeAndAfterE
   testSparkResultsAreEqual("to_date default pattern",
     datesAsStrings,
     CORRECTED_TIME_PARSER_POLICY
-        // All of the dates being parsed are valid for all of the versions of Spark supported.
-        .set(RapidsConf.HAS_EXTENDED_YEAR_VALUES.key, "false")
         .set("spark.sql.ansi.enabled", "false")) {
     df => df.withColumn("c1", to_date(col("c0")))
   }

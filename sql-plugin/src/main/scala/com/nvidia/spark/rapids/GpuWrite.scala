@@ -16,19 +16,10 @@
 
 package com.nvidia.spark.rapids
 
-import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.connector.write.{DataWriter, DataWriterFactory, Write}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.connector.write.Write
 
 trait GpuWrite extends Write {
   var metrics: Map[String, GpuMetric] = Map.empty
-}
-
-trait GpuDataWriterFactory extends DataWriterFactory {
-  def createWriter(
-      partitionId: Int,
-      taskId: Long,
-      metadataSchema: StructType): DataWriter[InternalRow]
 }
 
 // Allows use of GpuWrite from Java code

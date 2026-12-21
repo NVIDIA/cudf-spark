@@ -452,9 +452,8 @@ case class HostColumnarToGpu(
 
     val batches = child.executeColumnar()
 
-    val rapidsConf = new RapidsConf(child.conf)
-    val confUseArrow = rapidsConf.useArrowCopyOptimization
-    val releaseSemaphore = rapidsConf.hostColumnarToGpuReleaseSemaphore
+    val confUseArrow = RapidsConf.USE_ARROW_OPT.get(child.conf)
+    val releaseSemaphore = RapidsConf.HOST_COLUMNAR_TO_GPU_RELEASE_SEMAPHORE.get(child.conf)
     batches.mapPartitions { iter =>
       new HostToGpuCoalesceIterator(iter, coalesceGoal, outputSchema,
         numInputRows, numInputBatches, numOutputRows, numOutputBatches,

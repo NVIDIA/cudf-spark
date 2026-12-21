@@ -21,7 +21,7 @@ from pyspark.sql.functions import lit
 
 from asserts import assert_equal_with_local_sort
 from spark_init_internal import get_spark_i_know_what_i_am_doing
-from spark_session import with_cpu_session, with_gpu_session
+from spark_session import _get_plugin_conf, with_cpu_session, with_gpu_session
 
 
 PATH_VALUES = ('a b', 'a+b', 'a%20b', 'a%2Fb', '路径')
@@ -65,14 +65,14 @@ def _expected_backend(spark, files, requested):
     # expectation for remote reads rather than predicting opportunistic startup.
     if scheme in ('s3', 's3a', 's3n', 'gs', 'gcs'):
         storage = 's3' if scheme.startswith('s3') else 'gcs'
-        enabled = startup.get('spark.rapids.perfio.' + storage + '.enabled', None)
+        enabled = _get_plugin_conf(startup, 'spark.cudf.perfio.' + storage + '.enabled')
         assert enabled is not None and enabled.lower() in ('true', 'false'), (
             'Remote path tests require --path_backend or an explicit startup '
             'spark.rapids.perfio.' + storage + '.enabled=true/false', files)
         if enabled.lower() == 'true':
             if storage == 'gcs':
                 return 'gcs-http'
-            client = startup.get('spark.rapids.perfio.s3.httpClient', 'NETTY').lower()
+            client = _get_plugin_conf(startup, 'spark.cudf.perfio.s3.httpClient', 'NETTY').lower()
             assert client in ('netty', 'crt'), ('Unsupported S3 HTTP client', client)
             return 's3-' + client
     return 'hadoop'
@@ -176,8 +176,8 @@ def path_character_data(request):
     base = request.config.getoption('tmp_path') or '/tmp/pyspark_tests'
     root = base.rstrip('/') + '/path-characters-' + uuid.uuid4().hex
     spark = get_spark_i_know_what_i_am_doing()
-    file_cache_enabled = spark.sparkContext.getConf().get(
-        'spark.rapids.filecache.enabled', 'false').lower() == 'true'
+    file_cache_enabled = _get_plugin_conf(spark.sparkContext.getConf(),
+        'spark.cudf.filecache.enabled', 'false').lower() == 'true'
     path = spark._jvm.org.apache.hadoop.fs.Path(root)
     fs = path.getFileSystem(spark.sparkContext._jsc.hadoopConfiguration())
     cache = {}

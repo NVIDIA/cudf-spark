@@ -391,6 +391,14 @@ class AnsiCastOpSuite extends GpuExpressionTestSuite {
     frame => testCastTo(DataTypes.IntegerType)(frame)
   }
 
+  test("floating-point to decimal casts in map keys have side effects only in ANSI mode") {
+    val input = GpuBoundReference(0, MapType(DoubleType, IntegerType), nullable = false)(
+      NamedExpression.newExprId, "input")
+    val target = MapType(DecimalType(9, 2), IntegerType)
+    assert(GpuCast(input, target, ansiMode = true)().hasSideEffects)
+    assert(!GpuCast(input, target, ansiMode = false)().hasSideEffects)
+  }
+
   test("ansi_cast whitespace-padded string to decimal overflow") {
     val expected = "cannot be represented as Decimal(3, 0)"
     val castToDecimal = (spark: SparkSession) => {

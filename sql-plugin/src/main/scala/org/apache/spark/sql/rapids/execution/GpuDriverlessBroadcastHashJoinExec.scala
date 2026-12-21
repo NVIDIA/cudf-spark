@@ -74,7 +74,6 @@ case class GpuDriverlessBroadcastHashJoinExec(
     // Both upstreams belong to this RDD graph. The scheduler can submit independent map
     // stages together; constructing this plan must not wait for the build map stage.
     val stream = streamedPlan.executeColumnar()
-    val rapidsConf = new RapidsConf(conf)
     val schema = buildPlan.schema
     val output = buildPlan.output
     val localMetrics = allMetrics
@@ -84,7 +83,7 @@ case class GpuDriverlessBroadcastHashJoinExec(
     val streamTime = gpuLongMetric(STREAM_TIME)
     val joinTime = gpuLongMetric(JOIN_TIME)
     val joinOptions = RapidsConf.getJoinOptions(conf, RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf))
-    val build = exchange.executeDriverlessBroadcastBuild(schema, output, localMetrics, rapidsConf)
+    val build = exchange.executeDriverlessBroadcastBuild(schema, output, localMetrics, conf)
     new GpuDriverlessBroadcastJoinRDD[ColumnarBatch, ColumnarBatch, ColumnarBatch](
       stream, build, (input, openBuild) => {
         val streamIter = new CollectTimeIterator(

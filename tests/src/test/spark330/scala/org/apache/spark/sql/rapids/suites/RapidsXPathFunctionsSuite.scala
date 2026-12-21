@@ -33,7 +33,11 @@ class RapidsXPathFunctionsSuite
     withSQLConf("spark.rapids.sql.enabled" -> "false") {
       val cpu = query
       val expected = cpu.collect().toSeq
-      withSQLConf("spark.rapids.sql.enabled" -> "true") {
+      val allowedNonGpu = "spark.rapids.sql.test.allowedNonGpu"
+      withSQLConf("spark.rapids.sql.enabled" -> "true",
+        "spark.rapids.sql.test.enabled" -> "true",
+        // This test deliberately runs XPath and its argument in a CPU bridge.
+        allowedNonGpu -> s"${spark.conf.get(allowedNonGpu)},XPathString,If,EqualTo") {
         val gpu = query
         checkAnswer(gpu, expected)
         assert(gpu.schema == cpu.schema)

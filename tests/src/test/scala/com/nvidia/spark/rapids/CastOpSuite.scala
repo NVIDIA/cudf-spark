@@ -223,8 +223,6 @@ class CastOpSuite extends GpuExpressionTestSuite {
       .set(RapidsConf.EXPLAIN.key, "ALL")
       .set(RapidsConf.INCOMPATIBLE_DATE_FORMATS.key, "true")
       .set(RapidsConf.ENABLE_CAST_STRING_TO_FLOAT.key, "true")
-      // Tests that this is not true for are skipped in 3.2.0+
-      .set(RapidsConf.HAS_EXTENDED_YEAR_VALUES.key, "false")
 
     val tryGpu = Try(withGpuSparkSession(castDf, gpuConf)
       .sortBy(_.getInt(INDEX_ID)))
@@ -269,7 +267,6 @@ class CastOpSuite extends GpuExpressionTestSuite {
         .set(RapidsConf.ENABLE_CAST_FLOAT_TO_STRING.key, "true")
         .set(RapidsConf.ENABLE_CAST_STRING_TO_FLOAT.key, "true")
         .set("spark.sql.ansi.enabled", String.valueOf(ansiEnabled))
-        .set(RapidsConf.HAS_EXTENDED_YEAR_VALUES.key, "false")
 
       val checks = getCastChecks(ansiEnabled)
       typeMatrix.foreach {

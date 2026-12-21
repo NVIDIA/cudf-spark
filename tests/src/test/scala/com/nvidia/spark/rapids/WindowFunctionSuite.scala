@@ -17,8 +17,10 @@
 package com.nvidia.spark.rapids
 
 import org.apache.spark.SparkConf
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.expressions.{Window, WindowSpec}
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
 import org.apache.spark.sql.types.DecimalType
 
@@ -26,6 +28,162 @@ class WindowFunctionSuite extends SparkQueryCompareTestSuite {
   // The logical plan optimizer in Spark 3.0.x is non-deterministic when planning windows
   // over the same range, so avoid trying to compare canonicalized plans on Spark 3.0.x
   private val skipRangeCanon = cmpSparkVersion(3, 1, 1) < 0
+
+  private def boundedSumInput(first: Long, second: Long, third: Long,
+      withNulls: Boolean = false): SparkSession => DataFrame = spark => {
+    val (size, secondId, thirdId) = if (withNulls) (5L, 2, 4) else (3L, 1, 2)
+    spark.range(0L, size, 1L, 1).selectExpr("id",
+      s"CASE id WHEN 0 THEN ${first}L WHEN $secondId THEN ${second}L " +
+        s"WHEN $thirdId THEN ${third}L ELSE CAST(NULL AS BIGINT) END AS x")
+  }
+
+  private def boundedSum(df: DataFrame, bound: Long = 2L): DataFrame =
+    df.select(col("id"), sum("x").over(Window.orderBy("id")
+      .rowsBetween(-bound, bound)).as("s"))
+
+  private def boundedSumConf(ansi: Boolean): SparkConf = new SparkConf()
+    .set("spark.sql.ansi.enabled", ansi.toString)
+    .set("spark.sql.adaptive.enabled", "false")
+
+  private def isOverflowException(e: Throwable): Boolean =
+    Iterator.iterate(e)(_.getCause).takeWhile(_ != null).exists {
+      case a: ArithmeticException => a.getMessage.toLowerCase.contains("overflow")
+      case _ => false
+    }
+
+  for (first <- Seq(Long.MaxValue, Long.MinValue)) {
+    val step = if (first > 0) 1L else -1L
+    for (withNulls <- Seq(false, true)) {
+      testBothCpuGpuExpectedException[Exception](
+        s"[Window] ANSI bounded SUM intermediate overflow first=$first nulls=$withNulls",
+        isOverflowException,
+        boundedSumInput(first, step, -step, withNulls),
+        conf = boundedSumConf(ansi = true),
+        repart = 0,
+        execsAllowedNonGpu = Seq("WindowExec")) { df =>
+        val result = boundedSum(df, if (withNulls) 4L else 2L)
+        if (df.sparkSession.conf.get("spark.rapids.sql.enabled").toBoolean) {
+          ExecutionPlanCaptureCallback.assertDidFallBack(result.queryExecution.executedPlan,
+            "WindowExec")
+        }
+        result
+      }
+    }
+
+    for (withNulls <- Seq(false, true)) {
+      testGpuFallback(
+        s"[Window] ANSI bounded SUM cancels before overflow first=$first nulls=$withNulls",
+        "WindowExec",
+        boundedSumInput(first, -step, step, withNulls),
+        conf = boundedSumConf(ansi = true),
+        repart = 0,
+        execsAllowedNonGpu = Seq("WindowExec")) { df =>
+        boundedSum(df, if (withNulls) 4L else 2L)
+      }
+    }
+
+    for (cancelFirst <- Seq(false, true)) {
+      val second = if (cancelFirst) -step else step
+      testSparkResultsAreEqual(
+        s"[Window] non-ANSI bounded SUM stays on GPU first=$first cancelFirst=$cancelFirst",
+        boundedSumInput(first, second, -second),
+        conf = boundedSumConf(ansi = false),
+        repart = 0,
+        existClasses = "GpuBatchedBoundedWindowExec",
+        nonExistClasses = "WindowExec") { df => boundedSum(df) }
+    }
+  }
+
+  for (inputType <- Seq("TINYINT", "SMALLINT", "INT", "BIGINT", "DOUBLE",
+      "DECIMAL(8, 0)", "DECIMAL(18, 0)")) {
+    val fallsBack = inputType == "BIGINT"
+    testSparkResultsAreEqual(
+      s"[Window] ANSI bounded SUM fallback scope $inputType",
+      spark => spark.range(0L, 3L, 1L, 1)
+        .selectExpr("id", s"CAST(id AS $inputType) AS x"),
+      conf = boundedSumConf(ansi = true)
+        .set("spark.rapids.sql.variableFloatAgg.enabled", "true"),
+      repart = 0,
+      execsAllowedNonGpu = if (fallsBack) Seq("WindowExec") else Seq.empty,
+      existClasses = if (fallsBack) "WindowExec" else "GpuBatchedBoundedWindowExec",
+      nonExistClasses = if (fallsBack) "GpuBatchedBoundedWindowExec" else "WindowExec") {
+      df => boundedSum(df)
+    }
+  }
+
+  testSparkResultsAreEqual("[Window] ANSI single-row SUM stays on GPU",
+    boundedSumInput(Long.MaxValue, 1L, -1L),
+    conf = boundedSumConf(ansi = true),
+    repart = 0,
+    existClasses = "GpuBatchedBoundedWindowExec",
+    nonExistClasses = "WindowExec") { df => boundedSum(df, 0L) }
+
+  testSparkResultsAreEqual("[Window] ANSI running SUM stays on GPU",
+    boundedSumInput(Long.MaxValue, -1L, 1L),
+    conf = boundedSumConf(ansi = true),
+    repart = 0,
+    existClasses = "GpuRunningWindowExec",
+    nonExistClasses = "WindowExec") { df =>
+    df.select(col("id"), sum("x").over(Window.orderBy("id")
+      .rowsBetween(Window.unboundedPreceding, Window.currentRow)).as("s"))
+  }
+
+  testBothCpuGpuExpectedException[Exception](
+    "[Window] analyzed ANSI bounded SUM still falls back after disabling ANSI",
+    isOverflowException,
+    boundedSumInput(Long.MaxValue, 1L, -1L),
+    conf = boundedSumConf(ansi = true),
+    repart = 0,
+    execsAllowedNonGpu = Seq("WindowExec")) { df =>
+    val result = boundedSum(df)
+    result.queryExecution.analyzed
+    df.sparkSession.conf.set("spark.sql.ansi.enabled", "false")
+    if (df.sparkSession.conf.get("spark.rapids.sql.enabled").toBoolean) {
+      ExecutionPlanCaptureCallback.assertDidFallBack(result.queryExecution.executedPlan,
+        "WindowExec")
+    }
+    result
+  }
+
+  testBothCpuGpuExpectedException[Exception](
+    "[Window] analyzed ANSI running SUM honors analyzed mode after disabling ANSI",
+    isOverflowException,
+    boundedSumInput(Long.MaxValue, 1L, -1L),
+    conf = boundedSumConf(ansi = true),
+    repart = 0) { df =>
+    val result = df.select(col("id"), sum("x").over(Window.orderBy("id")
+      .rowsBetween(Window.unboundedPreceding, Window.currentRow)).as("s"))
+    result.queryExecution.analyzed
+    df.sparkSession.conf.set("spark.sql.ansi.enabled", "false")
+    if (df.sparkSession.conf.get("spark.rapids.sql.enabled").toBoolean) {
+      ExecutionPlanCaptureCallback.assertContains(result.queryExecution.executedPlan,
+        "GpuRunningWindowExec")
+      ExecutionPlanCaptureCallback.assertNotContain(result.queryExecution.executedPlan,
+        "WindowExec")
+    }
+    result
+  }
+
+  test("[Window] analyzed non-ANSI bounded SUM stays on GPU after enabling ANSI") {
+    def runQuery(spark: SparkSession, checkGpuPlan: Boolean): Array[Row] = {
+      val result = boundedSum(boundedSumInput(Long.MaxValue, 1L, -1L)(spark))
+      result.queryExecution.analyzed
+      spark.conf.set("spark.sql.ansi.enabled", "true")
+      if (checkGpuPlan) {
+        ExecutionPlanCaptureCallback.assertContains(result.queryExecution.executedPlan,
+          "GpuBatchedBoundedWindowExec")
+        ExecutionPlanCaptureCallback.assertNotContain(result.queryExecution.executedPlan,
+          "WindowExec")
+      }
+      result.collect()
+    }
+
+    val cpuRows = withCpuSparkSession(runQuery(_, checkGpuPlan = false),
+      boundedSumConf(ansi = false))
+    val gpuRows = withGpuSparkSession(runQuery(_, checkGpuPlan = true),
+      boundedSumConf(ansi = false))
+    assertResult(cpuRows.toSeq)(gpuRows.toSeq)
+  }
 
   def windowAggregationTester(windowSpec: WindowSpec): DataFrame => DataFrame =
     (df : DataFrame) => df.select(
@@ -441,6 +599,231 @@ class WindowFunctionSuite extends SparkQueryCompareTestSuite {
           |
           |""".stripMargin)
       // scalastyle:on line.size.limit
+    }
+  }
+
+  for (frameType <- Seq("ROWS", "RANGE");
+      partitioned <- Seq(false, true); negative <- Seq(false, true)) {
+    val initial = if (negative) Long.MaxValue else Long.MinValue
+    val later = if (negative) Long.MinValue else Long.MaxValue
+    val last = if (negative) -1L else 1L
+    val partitionBy = if (partitioned) "PARTITION BY p " else ""
+    // RANGE must retain every peer in the current order-by group, including near a batch edge.
+    val orderBy = if (frameType == "RANGE") "id DIV 2" else "id"
+    testSparkResultsAreEqual(
+      s"[Window] ANSI running sum valid prefixes: $frameType " +
+        s"partitioned=$partitioned negative=$negative",
+      spark => spark.range(0L, 10005L, 1L, 1).selectExpr(
+        "id", "CASE WHEN id < 10000 THEN 0 ELSE 1 END AS p",
+        s"CASE WHEN id = 0 THEN CAST('$initial' AS BIGINT) " +
+          s"WHEN id = 9998 THEN CAST('$later' AS BIGINT) " +
+          s"WHEN id = 9999 THEN CAST('$last' AS BIGINT) ELSE 0L END AS x"),
+      conf = new SparkConf()
+        .set("spark.sql.ansi.enabled", "true")
+        .set("spark.sql.adaptive.enabled", "false")
+        .set("spark.rapids.sql.batchSizeBytes", "64k"),
+      sort = frameType == "RANGE",
+      existClasses = "GpuRunningWindowExec") { df =>
+      df.selectExpr("id", s"SUM(x) OVER (${partitionBy}ORDER BY $orderBy " +
+        s"$frameType BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running")
+    }
+  }
+
+  private def hasArithmeticCause(t: Throwable): Boolean = {
+    var cur = t
+    while (cur != null) {
+      if (cur.isInstanceOf[ArithmeticException]) {
+        return true
+      }
+      cur = cur.getCause
+    }
+    false
+  }
+
+  for (partitioned <- Seq(false, true); negative <- Seq(false, true)) {
+    val carry = if (negative) 1L else -1L
+    val edge = if (negative) Long.MinValue else Long.MaxValue
+    val over = if (negative) -2L else 2L
+    // Peer total is carry + edge + over + cancel == edge (valid), so only the intra-peer
+    // intermediate prefix carry + edge + over overflows.
+    val cancel = carry
+    val partitionBy = if (partitioned) "PARTITION BY p " else ""
+    val sortCols = if (partitioned) Seq("p", "k", "id") else Seq("k", "id")
+    val ansiConf = new SparkConf()
+      .set("spark.sql.ansi.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.batchSizeBytes", "64k")
+
+    test(s"[Window] ANSI running RANGE sum rejects intra-peer overflow: " +
+        s"partitioned=$partitioned negative=$negative") {
+      def buildQuery(spark: SparkSession): DataFrame = {
+        val base = spark.range(0L, 10005L, 1L, 1).selectExpr(
+          "id",
+          "0 AS p",
+          "CASE WHEN id IN (9998, 9999, 10000) THEN 5000L ELSE id END AS k",
+          s"CASE WHEN id = 0 THEN CAST('$carry' AS BIGINT) " +
+            s"WHEN id = 9998 THEN CAST('$edge' AS BIGINT) " +
+            s"WHEN id = 9999 THEN CAST('$over' AS BIGINT) " +
+            s"WHEN id = 10000 THEN CAST('$cancel' AS BIGINT) ELSE 0L END AS x")
+          .sortWithinPartitions(sortCols.head, sortCols.tail: _*)
+        base.selectExpr("id", s"SUM(x) OVER (${partitionBy}ORDER BY k " +
+          "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running")
+      }
+
+      val cpuErr = intercept[Exception] {
+        withCpuSparkSession(spark => buildQuery(spark).collect(), ansiConf)
+      }
+      assert(hasArithmeticCause(cpuErr), s"Expected CPU overflow, got: $cpuErr")
+
+      val gpuErr = intercept[Exception] {
+        withGpuSparkSession({ spark =>
+          val df = buildQuery(spark)
+          ExecutionPlanCaptureCallback.assertContains(df.queryExecution.executedPlan,
+            "GpuRunningWindowExec")
+          ExecutionPlanCaptureCallback.assertNotContain(df.queryExecution.executedPlan,
+            "WindowExec")
+          df.collect()
+        }, ansiConf)
+      }
+      assert(hasArithmeticCause(gpuErr), s"Expected GPU overflow, got: $gpuErr")
+    }
+
+    testSparkResultsAreEqual(
+      s"[Window] ANSI running RANGE sum valid intra-peer ordering: " +
+        s"partitioned=$partitioned negative=$negative",
+      spark => spark.range(0L, 10005L, 1L, 1).selectExpr(
+        "id",
+        "0 AS p",
+        "CASE WHEN id IN (9998, 9999, 10000) THEN 5000L ELSE id END AS k",
+        s"CASE WHEN id = 0 THEN CAST('$carry' AS BIGINT) " +
+          s"WHEN id = 9998 THEN CAST('$edge' AS BIGINT) " +
+          s"WHEN id = 9999 THEN CAST('$cancel' AS BIGINT) " +
+          s"WHEN id = 10000 THEN CAST('$over' AS BIGINT) ELSE 0L END AS x")
+        .sortWithinPartitions(sortCols.head, sortCols.tail: _*),
+      conf = ansiConf,
+      repart = 0,
+      sort = true,
+      existClasses = "GpuRunningWindowExec") { df =>
+      df.selectExpr("id", s"SUM(x) OVER (${partitionBy}ORDER BY k " +
+        "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running")
+    }
+  }
+
+  test("[Window] ANSI running RANGE sum in non-batched GpuWindowExec rejects intra-peer overflow") {
+    val ansiConf = new SparkConf()
+      .set("spark.sql.ansi.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "false")
+
+    def buildQuery(spark: SparkSession): DataFrame = {
+      val base = spark.range(0L, 6L, 1L, 1).selectExpr(
+        "id",
+        "0 AS p",
+        "CASE WHEN id IN (1, 2, 3) THEN 10L ELSE id END AS k",
+        s"CASE WHEN id = 0 THEN -1L " +
+          s"WHEN id = 1 THEN CAST('${Long.MaxValue}' AS BIGINT) " +
+          s"WHEN id = 2 THEN 2L " +
+          s"WHEN id = 3 THEN -1L ELSE 0L END AS x")
+        .sortWithinPartitions("p", "k", "id")
+      // Pairing with a bounded RANGE window forces non-batched GpuWindowExec.
+      base.selectExpr(
+        "id",
+        "SUM(x) OVER (PARTITION BY p ORDER BY k " +
+          "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum",
+        "COUNT(x) OVER (PARTITION BY p ORDER BY k " +
+          "RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS bounded_cnt")
+    }
+
+    val cpuErr = intercept[Exception] {
+      withCpuSparkSession(spark => buildQuery(spark).collect(), ansiConf)
+    }
+    assert(hasArithmeticCause(cpuErr), s"Expected CPU overflow, got: $cpuErr")
+
+    val gpuErr = intercept[Exception] {
+      withGpuSparkSession({ spark =>
+        val df = buildQuery(spark)
+        ExecutionPlanCaptureCallback.assertContains(df.queryExecution.executedPlan,
+          "GpuWindowExec")
+        ExecutionPlanCaptureCallback.assertNotContain(df.queryExecution.executedPlan,
+          "GpuRunningWindowExec")
+        ExecutionPlanCaptureCallback.assertNotContain(df.queryExecution.executedPlan,
+          "WindowExec")
+        df.collect()
+      }, ansiConf)
+    }
+    assert(hasArithmeticCause(gpuErr), s"Expected GPU overflow, got: $gpuErr")
+  }
+
+  testSparkResultsAreEqual(
+    "[Window] ANSI running RANGE sum in non-batched GpuWindowExec projects peers accurately",
+    spark => spark.range(0L, 6L, 1L, 1).selectExpr(
+      "id",
+      "0 AS p",
+      "CASE WHEN id IN (1, 2, 3) THEN 10L ELSE id END AS k",
+      s"CASE WHEN id = 0 THEN -1L " +
+        s"WHEN id = 1 THEN CAST('${Long.MaxValue}' AS BIGINT) " +
+        s"WHEN id = 2 THEN -1L " +
+        s"WHEN id = 3 THEN 2L ELSE 0L END AS x")
+      .sortWithinPartitions("p", "k", "id"),
+    conf = new SparkConf()
+      .set("spark.sql.ansi.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "false"),
+    repart = 0,
+    sort = true,
+    existClasses = "GpuWindowExec") { df =>
+    df.selectExpr(
+      "id",
+      "SUM(x) OVER (PARTITION BY p ORDER BY k " +
+        "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum",
+      "COUNT(x) OVER (PARTITION BY p ORDER BY k " +
+        "RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS bounded_cnt")
+  }
+
+  testSparkResultsAreEqual(
+    "[Window] ANSI running ROWS and RANGE sum together with multi-column DESC and nulls",
+    spark => spark.range(0L, 20L, 1L, 1).selectExpr(
+      "id",
+      "CASE WHEN id < 10 THEN CAST(NULL AS INT) ELSE 1 END AS p",
+      "CASE WHEN id % 5 = 0 THEN CAST(NULL AS INT) ELSE CAST(id DIV 3 AS INT) END AS k1",
+      "CASE WHEN id % 4 = 0 THEN CAST(NULL AS INT) ELSE CAST(id % 2 AS INT) END AS k2",
+      "CASE WHEN id % 3 = 0 THEN CAST(NULL AS BIGINT) ELSE id * 10L END AS x")
+      .sortWithinPartitions(
+        col("p").asc_nulls_first,
+        col("k1").desc_nulls_first,
+        col("k2").asc_nulls_last,
+        col("id").asc),
+    conf = new SparkConf()
+      .set("spark.sql.ansi.enabled", "true")
+      .set("spark.sql.adaptive.enabled", "false")
+      .set("spark.rapids.sql.batchSizeBytes", "256"),
+    repart = 0,
+    sort = true,
+    existClasses = "GpuRunningWindowExec") { df =>
+    df.selectExpr(
+      "id",
+      "SUM(x) OVER (PARTITION BY p ORDER BY k1 DESC NULLS FIRST, k2 ASC NULLS LAST " +
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rows_sum",
+      "SUM(x) OVER (PARTITION BY p ORDER BY k1 DESC NULLS FIRST, k2 ASC NULLS LAST " +
+        "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS range_sum")
+  }
+
+  for (ansi <- Seq(false, true)) {
+    val negNine = "-9" + "0" * 37
+    val six = "6" + "0" * 37
+    testSparkResultsAreEqual(
+      s"[Window] decimal running sum valid prefixes: RANGE ansi=$ansi",
+      spark => spark.range(0L, 10005L, 1L, 1).selectExpr(
+        "id", "CASE WHEN id < 10000 THEN 0 ELSE 1 END AS p",
+        s"CASE WHEN id = 0 THEN CAST('$negNine' AS DECIMAL(38, 0)) " +
+          s"WHEN id IN (9998, 9999) THEN CAST('$six' AS DECIMAL(38, 0)) " +
+          "ELSE CAST(0 AS DECIMAL(38, 0)) END AS x"),
+      conf = new SparkConf()
+        .set("spark.sql.ansi.enabled", ansi.toString)
+        .set("spark.sql.adaptive.enabled", "false")
+        .set("spark.rapids.sql.batchSizeBytes", "64k"),
+      sort = true,
+      existClasses = "GpuRunningWindowExec") { df =>
+      df.selectExpr("id", "SUM(x) OVER (PARTITION BY p ORDER BY id DIV 2 " +
+        "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running")
     }
   }
 

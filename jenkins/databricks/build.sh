@@ -70,26 +70,44 @@ initialize()
         JAR_FILE_NAME=${JAR_FILE_NAME:-"apache-maven-3.8.1-bin.tar.gz"}
         MAVEN_CACHE_FILE=${MAVEN_CACHE_FILE:-"$DBFS_CACHE_DIR/$JAR_FILE_NAME"}
         MAVEN_URL=${MAVEN_URL:-"https://archive.apache.org/dist/maven/maven-3/3.8.1/binaries/$JAR_FILE_NAME"}
-        # Create cache directory if it doesn't exist
-        mkdir -p "$DBFS_CACHE_DIR"        
-        # Check if file exists in DBFS cache
-        if [[ -f "$MAVEN_CACHE_FILE" ]]; then
-            echo "Found Maven in DBFS cache, copying to /tmp..."
-            cp "$MAVEN_CACHE_FILE" "/tmp/$JAR_FILE_NAME"
-        else
-            echo "Maven not found in DBFS cache, downloading from archive.apache.org..."
-            if wget "$MAVEN_URL" -P /tmp; then
-                echo "Download successful, caching to DBFS..."
-                cp "/tmp/$JAR_FILE_NAME" "$MAVEN_CACHE_FILE" || true
+        (
+            stage=$(mktemp -d "$HOME/.maven-install.XXXXXXXX")
+            tmp_cache=""
+            trap 'rm -rf -- "$stage"; if [[ -n "$tmp_cache" ]]; then rm -f -- "$tmp_cache" || true; fi' EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            mkdir "$stage/cached"
+            if [[ -f "$MAVEN_CACHE_FILE" ]] && tar -xzf "$MAVEN_CACHE_FILE" -C "$stage/cached" &&
+                    [[ -f "$stage/cached/apache-maven-3.8.1/bin/mvn" && -x "$stage/cached/apache-maven-3.8.1/bin/mvn" ]]; then
+                echo "Using cached Maven distribution"
+                mv -- "$stage/cached/apache-maven-3.8.1" "$HOME/"
             else
-                echo "Download failed"
-                exit 1
+                # A truncated cache may have extracted some files. Start the download in a clean directory.
+                rm -rf -- "$stage/cached"
+                mkdir "$stage/download"
+                echo "Cached Maven distribution missing or unusable; downloading from $MAVEN_URL..."
+                wget --tries=3 --timeout=60 --waitretry=5 -O "$stage/archive" "$MAVEN_URL"
+                tar -xzf "$stage/archive" -C "$stage/download"
+                [[ -f "$stage/download/apache-maven-3.8.1/bin/mvn" && -x "$stage/download/apache-maven-3.8.1/bin/mvn" ]]
+                mv -- "$stage/download/apache-maven-3.8.1" "$HOME/"
+                cache_dir=$(dirname -- "$MAVEN_CACHE_FILE")
+                if [[ ! -d "$MAVEN_CACHE_FILE" ]] && mkdir -p -- "$cache_dir" &&
+                        tmp_cache=$(mktemp "$cache_dir/.maven-cache.XXXXXXXX"); then
+                    if cp -- "$stage/archive" "$tmp_cache" &&
+                            { mv -f -- "$tmp_cache" "$MAVEN_CACHE_FILE" ||
+                              { rm -f -- "$MAVEN_CACHE_FILE" && mv -- "$tmp_cache" "$MAVEN_CACHE_FILE"; }; }; then
+                        tmp_cache=""
+                    else
+                        rm -f -- "$tmp_cache" || true
+                        tmp_cache=""
+                        echo "Could not cache Maven in DBFS; using the downloaded distribution" >&2
+                    fi
+                else
+                    echo "Could not cache Maven in DBFS; using the downloaded distribution" >&2
+                fi
             fi
-        fi
-        
-        tar xf "/tmp/$JAR_FILE_NAME" -C $HOME
-        rm -f "/tmp/$JAR_FILE_NAME"
-        sudo ln -s $HOME/apache-maven-3.8.1/bin/mvn /usr/local/bin/mvn
+        )
+        sudo ln -sf -- "$HOME/apache-maven-3.8.1/bin/mvn" /usr/local/bin/mvn
     fi
 
     # Set JDK 17 as the default for nightly builds across both:

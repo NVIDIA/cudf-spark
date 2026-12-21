@@ -1,4 +1,4 @@
-# Copyright (c) 2023-2025, NVIDIA CORPORATION.
+# Copyright (c) 2023-2026, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,7 +14,9 @@
 
 import pytest
 
-from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_fallback_collect, assert_gpu_and_cpu_are_equal_sql
+from asserts import (assert_gpu_and_cpu_are_equal_collect, assert_gpu_fallback_collect,
+                     assert_gpu_and_cpu_are_equal_sql,
+                     assert_cpu_and_gpu_are_equal_collect_with_capture)
 from data_gen import *
 from marks import allow_non_gpu
 
@@ -114,3 +116,35 @@ def test_json_tuple_with_slash_backslash():
         lambda spark: spark.createDataFrame(data, schema).selectExpr(
             'json_tuple(jsonStr, "url", "info")'),
         conf={'spark.sql.parser.escapedStringLiterals': 'true'})
+
+@pytest.mark.parametrize('fields', [
+    "CAST(NULL AS STRING), '', 'k'",
+    "'', CAST(NULL AS STRING), 'k'",
+    "'', 'k', CAST(NULL AS STRING)",
+    "CAST(NULL AS STRING), '', CAST(NULL AS STRING), 'k', ''",
+    "CAST(NULL AS STRING)",
+    "CAST(NULL AS STRING), CAST(NULL AS STRING)",
+    "'', 'k', '', 'k', 'missing'",
+], ids=['null-first', 'null-middle', 'null-last', 'multiple-nulls',
+        'null-only', 'all-null', 'valid-duplicates'])
+@pytest.mark.parametrize('batch_size', [1024, 1024 * 1024])
+def test_json_tuple_null_field_names(fields, batch_size):
+    # SQL NULL must not match the empty key; preserve every requested output position.
+    # Duplicate keys also retain json_tuple's last-non-null matching policy.
+    data = [
+        ('{"":"empty key","k":"ordinary"}',),
+        ('{"k":"ordinary"}',),
+        (None,),
+        ('{"":"first","":"last","":null,"k":"ordinary"}',),
+        ('{"":null,"k":null}',),
+        ('{}',),
+        ('not json',),
+        ('{"":{"nested":1},"k":[1,2]}',),
+    ] * 32
+    schema = StructType([StructField('j', StringType())])
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.createDataFrame(data, schema).selectExpr(
+            'j', 'json_tuple(j, {})'.format(fields)),
+        exist_classes='GpuGenerateExec',
+        conf={'spark.rapids.sql.batchSizeBytes': str(batch_size)},
+        require_non_empty=True)

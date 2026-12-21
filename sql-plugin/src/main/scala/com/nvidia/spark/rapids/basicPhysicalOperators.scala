@@ -62,7 +62,8 @@ class GpuProjectExecMeta(
 
   override def convertToGpu(): GpuExec = {
     // Force list to avoid recursive Java serialization of lazy list Seq implementation
-    val gpuExprs = childExprs.map(_.convertToGpu().asInstanceOf[NamedExpression]).toList
+    val gpuExprs = GpuNativeExpressionPlanner.wrapProjectList(
+      childExprs.map(_.convertToGpu().asInstanceOf[NamedExpression]).toList, conf)
     val gpuChild = childPlans.head.convertIfNeeded()
     val projectList = GpuProjectAstPlanner.wrapProjectOutputs(
       gpuExprs, proj.conf, conf.isProjectAstEnabled, conf.isProjectAstJitEnabled)
@@ -1325,7 +1326,8 @@ case class GpuFilterExecMeta(
   rule: DataFromReplacementRule
 ) extends SparkPlanMeta[FilterExec](filter, conf, parentMetaOpt, rule) {
   override def convertToGpu(): GpuExec = {
-    GpuFilterExec(childExprs.head.convertToGpu(),
+    GpuFilterExec(
+      GpuNativeExpressionPlanner.wrapExpression(childExprs.head.convertToGpu(), conf),
       childPlans.head.convertIfNeeded())()
   }
 }
