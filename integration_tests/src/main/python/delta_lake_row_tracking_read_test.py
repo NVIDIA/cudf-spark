@@ -48,14 +48,18 @@ _CONF = {
 
 
 @pytest.fixture
-def row_tracking_table(spark_tmp_path):
+def row_tracking_table(spark_tmp_path, request):
     path = spark_tmp_path + "/delta"
+    partitioned = getattr(request, "param", "partitioned") == "partitioned"
+    partition_column = ", p INT" if partitioned else ""
+    partition_clause = "PARTITIONED BY (p)" if partitioned else ""
 
     def setup(spark):
         spark.sql(f"""
             CREATE TABLE delta.`{path}`
-                (id BIGINT, row_id BIGINT, base_row_id BIGINT, row_commit_version BIGINT, p INT)
-            USING DELTA PARTITIONED BY (p)
+                (id BIGINT, row_id BIGINT, base_row_id BIGINT,
+                 row_commit_version BIGINT{partition_column})
+            USING DELTA {partition_clause}
             TBLPROPERTIES (delta.enableRowTracking = true, delta.enableDeletionVectors = true)
         """)
         jvm = spark.sparkContext._jvm
@@ -100,7 +104,8 @@ def row_tracking_table(spark_tmp_path):
             elif start == end:
                 assert not midpoints
             action = delta.actions.Action.fromJson(json.dumps({"add": {
-                "path": relative, "partitionValues": {"p": str(p)}, "size": file.getLen(),
+                "path": relative, "partitionValues": {"p": str(p)} if partitioned else {},
+                "size": file.getLen(),
                 "modificationTime": file.getModificationTime(), "dataChange": True,
                 "stats": json.dumps({"numRecords": end - start}),
             }}))
@@ -194,6 +199,53 @@ def test_delta_row_tracking_perfile(row_tracking_table, dv_pushdown):
     assert len({row.tracking_id for row in all_tracking}) == len(all_tracking) == len(expected)
     assert {(row.tracking_id, row.tracking_version) for row in all_tracking} == {
         (row_id, version) for row_id, version, _ in expected.values()}
+
+
+def test_delta_row_tracking_commit_version_only(row_tracking_table):
+    _, _, expected, _ = row_tracking_table
+
+    def query(spark):
+        return _read(spark, row_tracking_table).select("_metadata.row_commit_version")
+
+    def assert_commit_version_scan(_, gpu_plan):
+        scan = _get_gpu_file_scan(gpu_plan)
+        assert not scan.relation().partitionSchema().isEmpty()
+        file_format = scan.relation().fileFormat()
+        assert file_format.getClass().getSimpleName() == "GpuDelta43xRowTrackingRead"
+        assert list(file_format.fileConstants().fieldNames()) == ["default_row_commit_version"]
+        assert "_tmp_metadata_row_index" not in scan.requiredSchema().fieldNames()
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, exist_classes="GpuFileSourceScanExec", non_exist_classes="FileSourceScanExec",
+        conf=_CONF, require_non_empty=True, gpu_plan_assertion=assert_commit_version_scan)
+    rows = with_cpu_session(lambda spark: query(spark).collect(), conf=_CONF)
+    assert sorted(row.row_commit_version for row in rows) == sorted(
+        version for _, version, _ in expected.values())
+
+
+@pytest.mark.parametrize("row_tracking_table", ["unpartitioned"], indirect=True)
+def test_delta_row_tracking_unpartitioned(row_tracking_table):
+    _, _, expected, _ = row_tracking_table
+
+    def query(spark):
+        return _read(spark, row_tracking_table).select(
+            "id", "_metadata.row_id", "_metadata.row_commit_version")
+
+    def assert_unpartitioned_scan(_, gpu_plan):
+        scan = _get_gpu_file_scan(gpu_plan)
+        assert scan.relation().partitionSchema().isEmpty()
+        file_format = scan.relation().fileFormat()
+        assert file_format.getClass().getSimpleName() == "GpuDelta43xRowTrackingRead"
+        assert {"base_row_id", "default_row_commit_version"} <= set(
+            file_format.fileConstants().fieldNames())
+        assert "_tmp_metadata_row_index" in scan.requiredSchema().fieldNames()
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, exist_classes="GpuFileSourceScanExec", non_exist_classes="FileSourceScanExec",
+        conf=_CONF, require_non_empty=True, gpu_plan_assertion=assert_unpartitioned_scan)
+    rows = with_cpu_session(lambda spark: query(spark).collect(), conf=_CONF)
+    assert sorted(tuple(row) for row in rows) == sorted(
+        (i, row_id, version) for i, (row_id, version, _) in expected.items())
 
 
 @pytest.mark.parametrize("field,expected_index", [("row_id", 0), ("row_commit_version", 1)])
