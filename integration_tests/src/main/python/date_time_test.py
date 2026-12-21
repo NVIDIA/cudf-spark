@@ -1173,7 +1173,7 @@ def test_timestamp_seconds_decimal_exact_long_boundaries():
         '9223372036854.7758070', '-9223372036854.7758080', '0.0000010', '-0.0000010')]
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.createDataFrame(values, 'a decimal(20,7)')
-            .selectExpr("unix_micros(timestamp_seconds(a))"))
+            .selectExpr("cast(timestamp_seconds(a) as long)"))
 
 @pytest.mark.parametrize('data_gen', [DecimalGen(19, 6), DecimalGen(20, 6)], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
