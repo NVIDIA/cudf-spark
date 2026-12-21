@@ -953,6 +953,9 @@ class RapidsConf(rawConf: Map[String, String]) {
 
   lazy val shuffleCompressionMaxBatchMemory: Long = get(SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY)
 
+  lazy val shuffleMultiThreadedCodecWorkspaceAccountingEnabled: Boolean =
+    get(SHUFFLE_MULTITHREADED_CODEC_WORKSPACE_ACCOUNTING_ENABLED)
+
   lazy val shuffleMultiThreadedMaxBytesInFlight: Long =
     get(SHUFFLE_MULTITHREADED_MAX_BYTES_IN_FLIGHT)
 
