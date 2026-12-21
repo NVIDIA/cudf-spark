@@ -56,6 +56,8 @@ import org.apache.spark.sql.types._
  * @param failOnErrors If true, throw on malformed data; otherwise return null for malformed rows
  * @param malformedRowsAsNullFields Return a struct of null fields instead of null for malformed
  *                                  rows, like Spark without SPARK-46275 in PERMISSIVE mode
+ * @param repairInvalidUtf8 If true, repair invalid UTF-8 sequences in string fields to U+FFFD;
+ *                          if false, preserve raw bytes verbatim in string columns
  * @param child BinaryType expression containing serialized protobuf messages
  */
 case class GpuFromProtobuf(
@@ -63,6 +65,7 @@ case class GpuFromProtobuf(
     schema: FlattenedSchemaArrays,
     failOnErrors: Boolean,
     malformedRowsAsNullFields: Boolean,
+    repairInvalidUtf8: Boolean,
     child: Expression)
   extends GpuUnaryExpression with ExpectsInputTypes with NullIntolerantShim {
 
@@ -81,7 +84,7 @@ case class GpuFromProtobuf(
     // Input null mask is propagated to the output struct by the C++ decoder,
     // so no mergeAndSetValidity call is needed here.
     val decoded = try {
-      Protobuf.decodeToStruct(input.getBase, protobufSchema, failOnErrors)
+      Protobuf.decodeToStruct(input.getBase, protobufSchema, failOnErrors, repairInvalidUtf8)
     } catch {
       case e: CudfColumnSizeOverflowException => throw e
       // The decoder reports malformed input and its own limits through the same exception type.

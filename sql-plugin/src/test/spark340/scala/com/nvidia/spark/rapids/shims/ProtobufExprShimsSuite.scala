@@ -23,7 +23,7 @@ spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
 import ai.rapids.cudf.DType
-import com.nvidia.spark.rapids.{GpuLiteral, VersionUtils}
+import com.nvidia.spark.rapids.{GpuLiteral, RapidsConf, VersionUtils}
 import com.nvidia.spark.rapids.jni.Protobuf.ENC_DEFAULT
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -339,24 +339,40 @@ class ProtobufExprShimsSuite extends AnyFunSuite {
 
   test("GpuFromProtobuf semantic equality is content-based for schema arrays") {
     val expr1 = GpuFromProtobuf(outputSchema, twoFieldSchemaArrays(), failOnErrors = true,
-      malformedRowsAsNullFields = false, FakeExprChild())
+      malformedRowsAsNullFields = false, repairInvalidUtf8 = true, FakeExprChild())
     val expr2 = GpuFromProtobuf(outputSchema, twoFieldSchemaArrays(), failOnErrors = true,
-      malformedRowsAsNullFields = false, FakeExprChild())
+      malformedRowsAsNullFields = false, repairInvalidUtf8 = true, FakeExprChild())
+    val exprNoRepair = GpuFromProtobuf(outputSchema, twoFieldSchemaArrays(), failOnErrors = true,
+      malformedRowsAsNullFields = false, repairInvalidUtf8 = false, FakeExprChild())
 
     assert(expr1 == expr2)
     assert(expr1.hashCode() == expr2.hashCode())
     assert(scala.collection.immutable.HashSet(expr1).contains(expr2))
     assert(expr1.semanticEquals(expr2))
     assert(expr1.semanticHash() == expr2.semanticHash())
+    assert(!expr1.semanticEquals(exprNoRepair))
   }
 
   test("GpuFromProtobuf has side effects only when malformed input throws") {
     def expr(failOnErrors: Boolean) = GpuFromProtobuf(
       outputSchema, twoFieldSchemaArrays(), failOnErrors, malformedRowsAsNullFields = false,
-      GpuLiteral(null, BinaryType))
+      repairInvalidUtf8 = true, GpuLiteral(null, BinaryType))
 
     assert(expr(failOnErrors = true).hasSideEffects)
     assert(!expr(failOnErrors = false).hasSideEffects)
+  }
+
+  test("protobufRepairInvalidUtf8 config defaults to true and respects canonical and alias keys") {
+    val defaultConf = new RapidsConf(Map.empty[String, String])
+    assert(defaultConf.protobufRepairInvalidUtf8)
+
+    val canonicalFalse = new RapidsConf(Map(RapidsConf.PROTOBUF_REPAIR_INVALID_UTF8.key -> "false"))
+    assert(!canonicalFalse.protobufRepairInvalidUtf8)
+
+    val aliasKey = RapidsConf.PROTOBUF_REPAIR_INVALID_UTF8.key
+      .replaceFirst("^spark\\.cudf\\.", "spark.rapids.")
+    val aliasFalse = new RapidsConf(Map(aliasKey -> "false"))
+    assert(!aliasFalse.protobufRepairInvalidUtf8)
   }
 
   private case class FakeProtobufExpr(
