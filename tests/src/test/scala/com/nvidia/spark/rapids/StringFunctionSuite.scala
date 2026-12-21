@@ -18,6 +18,7 @@ package com.nvidia.spark.rapids
 
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.functions.{col, lower, upper}
 import org.apache.spark.sql.rapids.GpuRegExpUtils
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
@@ -185,6 +186,56 @@ object TestCodepoints {
 }
 
 class StringOperatorsSuite extends SparkQueryCompareTestSuite {
+  testGpuFallback("coalesce skips substring_index with the minimum count on non-null rows",
+      "ProjectExec", nullableStringsFromCsv,
+      execsAllowedNonGpu = Seq("ProjectExec", "Alias", "Coalesce", "SubstringIndex",
+        "AttributeReference", "Literal")) { frame =>
+    frame.selectExpr("coalesce(strings, substring_index(strings, 'a', -2147483648))")
+  }
+
+  testGpuFallback("limit above a second projection skips substring_index on later rows",
+      "CollectLimitExec", spark => spark.range(0, 2, 1, 1).toDF(), repart = 0,
+      conf = new SparkConf().set("spark.cudf.sql.exec.CollectLimitExec", "true"),
+      execsAllowedNonGpu = Seq("CollectLimitExec", "ProjectExec", "Alias", "SubstringIndex",
+        "If", "EqualTo", "AttributeReference", "Literal", "Concat")) { frame =>
+    // Referencing v twice keeps a second projection between substring_index and the limit.
+    frame.selectExpr("substring_index(if(id = 0, null, 'a'), 'a', -2147483648) as v")
+      .selectExpr("concat(v, v)").limit(1)
+  }
+
+  testGpuFallback("local limit stops before substring_index can throw under an aggregate",
+      "LocalLimitExec", spark => spark.range(0, 2, 1, 1).toDF(), repart = 0,
+      execsAllowedNonGpu = Seq("GlobalLimitExec", "LocalLimitExec", "ProjectExec", "Alias",
+        "SubstringIndex", "If", "EqualTo", "AttributeReference", "Literal")) { frame =>
+    frame.selectExpr("substring_index(if(id = 0, null, 'a'), 'a', -2147483648) as v")
+      .limit(1).selectExpr("max(v)")
+  }
+
+  testGpuFallback("the outer limit can stop before the inner limit",
+      "FilterExec", spark => spark.range(0, 3, 1, 1).toDF(), repart = 0,
+      execsAllowedNonGpu = Seq("CollectLimitExec", "GlobalLimitExec", "LocalLimitExec",
+        "FilterExec", "GreaterThanOrEqual", "ProjectExec", "Alias", "SubstringIndex",
+        "If", "EqualTo", "AttributeReference", "Literal")) { frame =>
+    frame.selectExpr("id", "substring_index(if(id = 0, null, 'a'), 'a', -2147483648) as v")
+      .limit(2).where("id >= 0").limit(1)
+  }
+
+  if (isSpark340OrLater) {
+    // Spark 3.4+ can stop after the first row of an already sorted partition.
+    testGpuFallback("ordered limit skips substring_index on later rows of a sorted input",
+        "TakeOrderedAndProjectExec", spark => spark.range(0, 2, 1, 1).toDF(), repart = 0,
+        execsAllowedNonGpu = Seq("TakeOrderedAndProjectExec", "SortOrder", "ProjectExec",
+          "Alias", "SubstringIndex", "If", "EqualTo", "AttributeReference", "Literal")) { frame =>
+      frame.selectExpr("id", "substring_index(if(id = 0, null, 'a'), 'a', -2147483648) as v")
+        .orderBy("id").limit(1)
+    }
+  }
+
+  testSparkResultsAreEqual("nested substring_index with the adjacent count stays on GPU",
+      nullableStringsFromCsv, existClasses = "GpuSubstringIndex") { frame =>
+    frame.selectExpr("coalesce(strings, substring_index(strings, 'a', -2147483647))")
+  }
+
   INCOMPAT_testSparkResultsAreEqual("Test compatible values upper case modifier",
     TestCodepoints.uppercaseCompatibleCharsDF) {
     frame => frame.select(upper(col("strings")))
