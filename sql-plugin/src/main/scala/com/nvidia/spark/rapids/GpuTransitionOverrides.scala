@@ -41,6 +41,7 @@ import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, ENSURE_RE
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.rapids.{GpuDataSourceScanExec, GpuFileSourceScanExec, GpuShuffleEnv, GpuTaskMetrics}
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, GpuBroadcastExchangeExecBase, GpuBroadcastToRowExec, GpuCustomShuffleReaderExec, GpuHashJoin, GpuShuffleExchangeExecBase, GpuSubqueryBroadcastExec}
+import com.nvidia.spark.rapids.chain.OperatorChainRule
 import org.apache.spark.sql.rapids.execution.GpuDriverlessBroadcastHashJoinExec
 import org.apache.spark.sql.rapids.execution.PCBSNullSafeRowToColumnarExec
 import org.apache.spark.sql.types.StructType
@@ -1004,6 +1005,13 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
           updatedPlan = shuffledHashJoinOptimizeShuffle(updatedPlan)
         }
         updatedPlan = GpuDriverlessBroadcastHashJoinExec.rewrite(updatedPlan, rapidsConf)
+        // The chain hook runs AFTER the driverless rewrite so every transition pass has
+        // completed: nothing downstream inserts GpuCoalesceBatches or a columnar transition
+        // between chain-linked nodes, and the driverless rewrite had its chance at the same
+        // joins first (Design C's late hook placement).
+        if (rapidsConf.isOperatorChainSelectionEnabled) {
+          updatedPlan = OperatorChainRule.apply(updatedPlan)
+        }
         if (rapidsConf.exportColumnarRdd) {
           updatedPlan = detectAndTagFinalColumnarOutput(updatedPlan)
         }
