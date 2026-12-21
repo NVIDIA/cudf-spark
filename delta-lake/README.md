@@ -19,6 +19,7 @@ and directory contains the corresponding support code.
 | 3.3.x              | Spark 3.5.[3-]  | `delta-33x`        |
 | 4.0.x              | Spark 4.0.x     | `delta-40x`        |
 | 4.1.0              | Spark 4.1.0, 4.1.1 | `delta-41x`     |
+| 4.1.1.x            | Spark 4.1.1     | `delta-41x`        |
 | 4.2.0              | Spark 4.0.1, 4.1.1 | `delta-42x`     |
 | 4.3.0, 4.3.1, 4.3.2.x | Spark 4.0.1, 4.1.1 | `delta-43x` |
 | Databricks 17.3    | Databricks 17.3 | `delta-spark400db173` |

@@ -39,12 +39,12 @@ trait GpuPartitioning extends Partitioning with Serializable {
   private[this] val (
     maxCpuBatchSize, maxCompressionBatchSize, _useGPUShuffle,
         _useKudoGPUSlicing, _useMultiThreadedShuffle) = {
-    val rapidsConf = new RapidsConf(SQLConf.get)
-    (rapidsConf.shuffleParitioningMaxCpuBatchSize,
-      rapidsConf.shuffleCompressionMaxBatchMemory,
-      GpuShuffleEnv.useGPUShuffle(rapidsConf),
-      rapidsConf.shuffleKudoGpuSerializerEnabled,
-      GpuShuffleEnv.useMultiThreadedShuffle(rapidsConf))
+    val sqlConf = SQLConf.get
+    (RapidsConf.SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE.get(sqlConf),
+      RapidsConf.SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY.get(sqlConf),
+      GpuShuffleEnv.useGPUShuffle(sqlConf),
+      RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf),
+      GpuShuffleEnv.useMultiThreadedShuffle(sqlConf))
   }
 
   // Lift once GPU shuffle supports long (64-bit) serialized-slice offsets.
