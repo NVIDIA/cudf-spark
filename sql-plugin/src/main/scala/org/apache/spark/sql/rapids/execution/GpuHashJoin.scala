@@ -570,6 +570,8 @@ object JoinImpl {
 }
 
 object GpuHashJoin {
+  private[execution] final val INNER_HASH_WITH_POST_STRATEGY = "INNER_HASH_WITH_POST strategy"
+
   /**
    * Captures the normalized join condition and child plans after extracting any non-AST
    * expressions that can be safely computed on one side of the join.
@@ -1501,7 +1503,7 @@ class HashJoinIterator(
     val leftRowCount = leftKeys.getRowCount
     val rightRowCount = rightKeys.getRowCount
     val result = convertInnerJoinMapsToTargetType(innerMaps, leftRowCount, rightRowCount,
-      joinType, "INNER_HASH_WITH_POST strategy")
+      joinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
@@ -1616,7 +1618,7 @@ class ConditionalHashJoinIterator(
     }
 
     val result = convertInnerJoinMapsToTargetType(filteredMaps, leftRowCount, rightRowCount,
-      joinType, "INNER_HASH_WITH_POST strategy")
+      joinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
@@ -1836,7 +1838,7 @@ class HashJoinStreamSideIterator(
     val rightRowCount = rightKeys.getRowCount
 
     val result = convertInnerJoinMapsToTargetType(innerMaps, leftRowCount, rightRowCount,
-      subJoinType, "INNER_HASH_WITH_POST strategy")
+      subJoinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
@@ -1899,7 +1901,7 @@ class HashJoinStreamSideIterator(
     val rightRowCount = rightTable.getRowCount
 
     val result = convertInnerJoinMapsToTargetType(filteredMaps, leftRowCount, rightRowCount,
-      subJoinType, "INNER_HASH_WITH_POST strategy")
+      subJoinType, GpuHashJoin.INNER_HASH_WITH_POST_STRATEGY)
     logJoinCompletion()
     result
   }
@@ -2077,12 +2079,12 @@ class HashJoinStreamSideIterator(
     }
     // Update all hits in the gather map with false (no longer needed) in the tracking table
     val updatedTrackingTable = withResource(filteredGatherMap) { filteredMap =>
-      // Get the current tracking table, or all true table to start with
+      // Get the current tracking table, or all true table to start with. The current tracker
+      // must stay open until the new one is installed below: this runs inside a retry block
+      // that does not restore the tracker, so a retry has to be able to read it again.
       val builtTrackingTable = builtSideTracker.map { spillableBatch =>
-        withResource(spillableBatch) { scb =>
-          withResource(scb.getColumnarBatch()) { trackingBatch =>
-            GpuColumnVector.from(trackingBatch)
-          }
+        withResource(spillableBatch.getColumnarBatch()) { trackingBatch =>
+          GpuColumnVector.from(trackingBatch)
         }
       }.getOrElse {
         trueColumnTable(built.numRows)
@@ -2094,10 +2096,11 @@ class HashJoinStreamSideIterator(
       }
     }
     val previousTracker = builtSideTracker
-    builtSideTracker = withResource(updatedTrackingTable) { _ =>
-      Some(SpillableColumnarBatch(
-        GpuColumnVector.from(updatedTrackingTable, Array[DataType](DataTypes.BooleanType)),
-        SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+    builtSideTracker = withResource(updatedTrackingTable) { trackingTable =>
+      closeOnExcept(GpuColumnVector.from(
+        trackingTable, Array[DataType](DataTypes.BooleanType))) { trackingBatch =>
+        Some(SpillableColumnarBatch(trackingBatch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+      }
     }
     // If we throw above, we should not close the existing tracker
     previousTracker.foreach(_.close())

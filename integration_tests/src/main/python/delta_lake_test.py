@@ -19,7 +19,7 @@ import pytest
 from conftest import spark_jvm
 from pyspark.sql import Row
 from asserts import assert_gpu_fallback_collect, assert_gpu_and_cpu_are_equal_collect, \
-    assert_cpu_and_gpu_are_equal_collect_with_capture
+    assert_cpu_and_gpu_are_equal_collect_with_capture, collect_plan_nodes, plan_metric
 from data_gen import *
 import delta_lake_utils
 from delta_lake_utils import delta_meta_allow, setup_delta_dest_table, \
@@ -31,7 +31,7 @@ from parquet_test_utils import parquet_row_group_midpoints
 from spark_session import with_cpu_session, with_gpu_session, is_databricks_runtime, \
     is_spark_320_or_later, is_spark_340_or_later, is_spark_350_or_later, \
     supports_delta_lake_deletion_vectors, is_spark_412_or_later, \
-    gpu_supports_delta_dv_scan, is_before_spark_353, is_databricks173_or_later
+    gpu_supports_delta_dv_scan, is_before_spark_353, is_databricks173_or_later, _get_plugin_conf
 
 _conf = {'spark.rapids.sql.explain': 'ALL'}
 
@@ -53,8 +53,9 @@ def _db_delta_sql_with_gpu_scan_assert(spark, sql):
 
 
 def _db173_native_dv_read_enabled(conf):
-    return str(conf.get("spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled",
-                        "true")).lower() == "true" and \
+    return str(_get_plugin_conf(conf,
+                                "spark.cudf.sql.delta.deletionVectors.predicatePushdown.enabled",
+                                "true")).lower() == "true" and \
         str(conf.get("spark.databricks.delta.deletionVectors.useMetadataRowIndex",
                      "true")).lower() == "true"
 
@@ -192,6 +193,11 @@ def test_delta_deletion_vector_combine_files_missing_all_requested_cols(
         'spark.sql.files.maxPartitionBytes': '1G',
         'spark.sql.files.openCostInBytes': '1',
         'spark.sql.files.minPartitionNum': '1',
+        # Databricks background compaction after a DELETE can asynchronously rewrite the
+        # DV files and change the file count asserted below.
+        'spark.databricks.delta.autoCompact.enabled': 'false',
+        'spark.databricks.delta.properties.defaults.autoOptimize.autoCompact': 'false',
+        'spark.databricks.delta.delete.enableForceBackgroundAutoCompact': 'false',
     }
 
     def setup_tables(spark):
@@ -210,6 +216,7 @@ def test_delta_deletion_vector_combine_files_missing_all_requested_cols(
         spark.sql(f'DELETE FROM delta.`{data_path}` WHERE a >= 20 AND a % 5 = 0').collect()
         metrics = _latest_delta_history(spark, data_path)['operationMetrics']
         assert int(metrics.get('numDeletionVectorsAdded', '0')) == 1
+        _assert_no_delta_optimize(spark, data_path)
         assert len(spark.read.format('delta').load(data_path).inputFiles()) == 3
 
     with_cpu_session(setup_tables, conf=conf)
@@ -451,6 +458,13 @@ def _latest_delta_history(spark, data_path):
     return spark.sql(
         f"DESCRIBE HISTORY delta.`{data_path}` LIMIT 1"
     ).select("version", "operationMetrics").first()
+
+
+def _assert_no_delta_optimize(spark, data_path):
+    # Background compaction commits an OPTIMIZE that rewrites the files asserted on by callers.
+    operations = [r.operation for r in spark.sql(
+        f"DESCRIBE HISTORY delta.`{data_path}`").select("operation").collect()]
+    assert "OPTIMIZE" not in operations, f"Unexpected compaction in Delta history: {operations}"
 
 
 def _commit_delta_cdf_mixed_filter_delete(spark, data_path, delete_condition):
@@ -1073,6 +1087,61 @@ def test_delta_read_column_mapping(spark_tmp_path, reader_confs, mapping, enable
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: _assert_db173_gpu_delta_scan_if_enabled(
             spark, spark.read.format("delta").load(data_path)), conf=confs)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(not is_databricks_runtime() and is_before_spark_353(),
+                    reason="Mapped filter pushdown requires OSS Delta 3.3 or later")
+def test_delta_renamed_column_range_or_null_pushdown(spark_tmp_path):
+    path = spark_tmp_path + "/renamed_column"
+    conf = {
+        "spark.sql.parquet.filterPushdown": "true",
+        "spark.rapids.sql.format.parquet.reader.type": "PERFILE",
+        "spark.rapids.sql.metrics.level": "MODERATE",
+    }
+
+    def setup(spark):
+        rows = [(1, None), (2, 9), (3, 10), (4, 15), (5, 20), (6, 25)]
+        # Each file contains one row group. Disable Delta statistics so only Parquet
+        # predicate pushdown can rule out the three nonmatching groups.
+        spark.createDataFrame(rows, "id int, score int").coalesce(1).write.format("delta") \
+            .option("delta.columnMapping.mode", "name") \
+            .option("delta.enableDeletionVectors", "false") \
+            .option("delta.dataSkippingNumIndexedCols", 0) \
+            .option("maxRecordsPerFile", 1).save(path)
+        spark.sql(f"ALTER TABLE delta.`{path}` RENAME COLUMN score TO rating")
+        files = spark.read.format("delta").load(path).inputFiles()
+        assert len(files) == len(rows)
+        jvm = spark.sparkContext._jvm
+        footer = jvm.org.apache.parquet.hadoop.ParquetFileReader.readFooter(
+            spark.sparkContext._jsc.hadoopConfiguration(), jvm.org.apache.hadoop.fs.Path(files[0]))
+        physical_columns = {field.getName()
+                            for field in footer.getFileMetaData().getSchema().getFields()}
+        assert {"score", "rating"}.isdisjoint(physical_columns), physical_columns
+
+    with_cpu_session(setup, conf=conf)
+
+    def read(spark):
+        return spark.read.format("delta").load(path) \
+            .where("rating IS NULL OR (rating >= 10 AND rating < 20)").select("id")
+
+    expected = [Row(id=1), Row(id=3), Row(id=4)]
+    assert sorted(with_cpu_session(lambda spark: read(spark).collect(), conf=conf)) == expected
+
+    def check_pushdown(_cpu_plan, gpu_plan):
+        scans = [node for node in collect_plan_nodes(gpu_plan)
+                 if node.getClass().getSimpleName() == "GpuFileSourceScanExec"]
+        assert len(scans) == 1, gpu_plan
+        scan = scans[0]
+        pushed = scan.metadata().apply("PushedFilters").replace(" ", "")
+        assert "Or(IsNull(rating),And(GreaterThanOrEqual(rating,10),LessThan(rating,20)))" in pushed
+        assert plan_metric(scan, "numFiles") == 6
+        assert plan_metric(scan, "rowGroupsFetched") == 3
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        read, conf=conf, gpu_plan_assertion=check_pushdown)
 
 
 @allow_non_gpu(*delta_meta_allow)
@@ -2130,6 +2199,11 @@ def test_delta_deletion_vector_count_star_after_empty_batch(
         "parquet.block.size": "4096",
         "parquet.page.size": "1024",
         "parquet.enable.dictionary": "false",
+        # Databricks background compaction after the DELETE can asynchronously rewrite the
+        # DV files and change the file count asserted below.
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.properties.defaults.autoOptimize.autoCompact": "false",
+        "spark.databricks.delta.delete.enableForceBackgroundAutoCompact": "false",
     })
 
     def setup_tables(spark):
@@ -2191,6 +2265,7 @@ def test_delta_deletion_vector_count_star_after_empty_batch(
         spark.range(num_rows, num_rows + appended_rows, 1, 2) \
             .selectExpr("id", "id AS payload1", "id AS payload2") \
             .write.format("delta").mode("append").save(data_path)
+        _assert_no_delta_optimize(spark, data_path)
         assert len(spark.read.format("delta").load(data_path).inputFiles()) == 6
         expected_ids = set(range(num_rows + appended_rows)) - deleted_ids
         actual_ids = {r.id for r in spark.read.format("delta").load(data_path).collect()}
@@ -2221,36 +2296,59 @@ def test_delta_deletion_vector_count_star_after_empty_batch(
 
 @delta_lake
 @pytest.mark.parametrize(
-    "version,is_db,expected_43,expected_42_or_43,expected_41_to_43,expected_40_to_43", [
-        ("4.0.1", False, False, False, False, True),
-        ("4.1.0", False, False, False, True, True),
-        ("4.2.0", False, False, True, True, True),
-        ("4.3.0", False, True, True, True, True),
-        ("4.3.1", False, True, True, True, True),
-        ("4.3.2.0", False, True, True, True, True),
-        ("4.3.2.2", False, True, True, True, True),
-        ("4.3.2.3", False, True, True, True, True),
-        ("4.3.2.10", False, True, True, True, True),
-        ("4.3.2", False, False, False, False, False),
-        ("4.3.2.", False, False, False, False, False),
-        ("4.3.2.x", False, False, False, False, False),
-        ("4.3.2.\u0663", False, False, False, False, False),
-        ("4.3.2.2-SNAPSHOT", False, False, False, False, False),
-        ("4.3.2.2.1", False, False, False, False, False),
-        ("4.3.3", False, False, False, False, False),
-        ("4.3.", False, False, False, False, False),
-        ("4.3.x", False, False, False, False, False),
-        ("4.4.0", False, False, False, False, False),
-        (None, False, False, False, False, False),
-        ("4.3.0", True, False, False, False, False),
-        ("4.3.2.3", True, False, False, False, False),
+    "version,is_db,expected_43,expected_42_or_43,expected_41_to_43,expected_40_to_43,"
+    "expected_33_to_43", [
+        ("3.3.0", False, False, False, False, False, True),
+        ("3.3.1", False, False, False, False, False, True),
+        ("3.3.2", False, False, False, False, False, True),
+        ("3.3.3", False, False, False, False, False, True),
+        ("3.3.3-SNAPSHOT", False, False, False, False, False, False),
+        ("3.3.4", False, False, False, False, False, False),
+        ("3.3.", False, False, False, False, False, False),
+        ("3.3.x", False, False, False, False, False, False),
+        ("4.0.1", False, False, False, False, True, True),
+        ("4.1.0", False, False, False, True, True, True),
+        ("4.1.1.0", False, False, False, True, True, True),
+        ("4.1.1.3", False, False, False, True, True, True),
+        ("4.1.1.10", False, False, False, True, True, True),
+        ("4.1.1", False, False, False, False, False, False),
+        ("4.1.1.", False, False, False, False, False, False),
+        ("4.1.1.x", False, False, False, False, False, False),
+        ("4.1.1.\u0663", False, False, False, False, False, False),
+        ("4.1.1.3-SNAPSHOT", False, False, False, False, False, False),
+        ("4.1.1.3.1", False, False, False, False, False, False),
+        ("4.1.2.3", False, False, False, False, False, False),
+        ("4.1.1.3", True, False, False, False, False, False),
+        ("4.2.0", False, False, True, True, True, True),
+        ("4.3.0", False, True, True, True, True, True),
+        ("4.3.1", False, True, True, True, True, True),
+        ("4.3.2.0", False, True, True, True, True, True),
+        ("4.3.2.2", False, True, True, True, True, True),
+        ("4.3.2.3", False, True, True, True, True, True),
+        ("4.3.2.10", False, True, True, True, True, True),
+        ("4.3.2", False, False, False, False, False, False),
+        ("4.3.2.", False, False, False, False, False, False),
+        ("4.3.2.x", False, False, False, False, False, False),
+        ("4.3.2.\u0663", False, False, False, False, False, False),
+        ("4.3.2.2-SNAPSHOT", False, False, False, False, False, False),
+        ("4.3.2.2.1", False, False, False, False, False, False),
+        ("4.3.3", False, False, False, False, False, False),
+        ("4.3.", False, False, False, False, False, False),
+        ("4.3.x", False, False, False, False, False, False),
+        ("4.4.0", False, False, False, False, False, False),
+        (None, False, False, False, False, False, False),
+        ("3.3.3", True, False, False, False, False, False),
+        ("4.3.0", True, False, False, False, False, False),
+        ("4.3.2.3", True, False, False, False, False, False),
     ])
 def test_oss_delta_lake_version_classifiers(
         monkeypatch, version, is_db,
-        expected_43, expected_42_or_43, expected_41_to_43, expected_40_to_43):
+        expected_43, expected_42_or_43, expected_41_to_43, expected_40_to_43,
+        expected_33_to_43):
     monkeypatch.setattr(delta_lake_utils, "is_databricks_runtime", lambda: is_db)
     monkeypatch.setattr(delta_lake_utils, "_loaded_delta_lake_version", lambda: version)
     assert delta_lake_utils.is_supported_oss_delta_lake_43() is expected_43
     assert delta_lake_utils.is_oss_delta_lake_42_or_43() is expected_42_or_43
     assert delta_lake_utils.is_oss_delta_lake_41_to_43() is expected_41_to_43
     assert delta_lake_utils.is_oss_delta_lake_40_to_43() is expected_40_to_43
+    assert delta_lake_utils.is_oss_delta_lake_33_to_43() is expected_33_to_43

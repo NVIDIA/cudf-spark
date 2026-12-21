@@ -214,9 +214,25 @@ class GpuMultiThreadIcebergParquetReader(
           // need Iceberg post-processing to match the expected output schema.
           postProcessor.process(batch)
         }
-        deleteFilterProvider(icebergFile)
-          .map(_.filterAndDelete(postProcessed))
-          .getOrElse(postProcessed)
+        val isLastChunk = currentFileHostBuffers.isEmpty
+        deleteFilterProvider(icebergFile).map { deleteFilter =>
+          val filtered = deleteFilter.filterAndDelete(postProcessed)
+          if (isLastChunk) {
+            new Iterator[ColumnarBatch] {
+              override def hasNext: Boolean = {
+                val more = filtered.hasNext
+                if (!more) {
+                  deleteFilter.close()
+                }
+                more
+              }
+
+              override def next(): ColumnarBatch = filtered.next()
+            }
+          } else {
+            filtered
+          }
+        }.getOrElse(postProcessed)
       }
     }
   }
@@ -246,6 +262,8 @@ class GpuMultiThreadIcebergParquetReader(
         projection.postProcessorFileSchema(shadedFileReadSchema, constants),
         conf.metrics)
 
+      require(!postProcessors.containsKey(icebergFile),
+        "Iceberg parquet partition file post processor already exists!")
       deletionVector.foreach { dv =>
         val oldVector = deletionVectors.put(icebergFile, dv)
         require(oldVector == null,

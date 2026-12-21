@@ -26,6 +26,53 @@ contains_shim() {
     return 1
 }
 
+ensure_utf8_locale() {
+    # Default premerge unit and integration tests to a UTF-8 locale unless the caller
+    # explicitly pinned LC_ALL (e.g., LC_ALL=C for non-UTF-8 fallback tests).
+    if [[ -z "${LC_ALL:-}" && "$(locale charmap 2>/dev/null || true)" != "UTF-8" ]]; then
+        local candidate charmap
+        for candidate in en_US.UTF-8 C.UTF-8 C.utf8; do
+            if charmap=$(LC_ALL="$candidate" locale charmap 2>/dev/null) && [[ "$charmap" == "UTF-8" ]]; then
+                export LC_ALL="$candidate"
+                return 0
+            fi
+        done
+        echo "ERROR: Set LC_ALL to an installed UTF-8 locale before running premerge tests." >&2
+        return 1
+    fi
+}
+
+run_non_utf8_regexp_tests() {
+    local project="${1:-.}"
+    local target_dir run_dir
+    mkdir -p "$project/integration_tests/target"
+    target_dir="$(cd "$project/integration_tests/target" && pwd -P)"
+    while true; do
+        run_dir="$(mktemp -p "$target_dir" -d "run_dir-regexp-no-unicode-$(date +%Y%m%d%H%M%S)-XXXX")"
+        # Reject generated names that can trigger SPARK-44242.
+        if [[ ! "${run_dir##*/}" =~ [xX][mM][xXsS] ]]; then
+            break
+        fi
+        rmdir "$run_dir"
+    done
+    SPARK_HOME="${SPARK_HOME:?}" PYTHONPATH="${PYTHONPATH:-}" \
+        LC_ALL=C RUN_DIR="$run_dir" TEST='' TESTS="regexp_no_unicode_test.py" RANDOM_SELECT='' \
+        ./integration_tests/run_pyspark_from_build.sh
+    python3 - "$run_dir" <<'PY'
+import pathlib, sys, xml.etree.ElementTree as ET
+reports = sorted(pathlib.Path(sys.argv[1]).glob("TEST-pytest-*.xml"))
+if not reports:
+    raise SystemExit("regexp_no_unicode_test.py produced no JUnit XML report")
+cases = [tc for r in reports for tc in ET.parse(r).getroot().iter("testcase")]
+executed = sum(tc.find("skipped") is None for tc in cases)
+if not cases or executed != len(cases):
+    raise SystemExit(
+        f"Expected all regexp_no_unicode_test.py cases to execute under LC_ALL=C, "
+        f"got {executed}/{len(cases)} executed"
+    )
+PY
+}
+
 run_unit_shim() {
     local mode=$1 shim=$2 project=${3:-.}
     local pom_args=()
@@ -179,11 +226,13 @@ rapids_shuffle_smoke_test() {
     # basic ucx check
     ucx_info -d
 
+    ensure_utf8_locale
+
     # run in standalone mode
     export SPARK_MASTER_HOST=localhost
-    export SPARK_MASTER=spark://$SPARK_MASTER_HOST:7077
-    $SPARK_HOME/sbin/start-master.sh -h $SPARK_MASTER_HOST
-    $SPARK_HOME/sbin/spark-daemon.sh start org.apache.spark.deploy.worker.Worker 1 $SPARK_MASTER
+    local -x PYSP_TEST_spark_master="spark://${SPARK_MASTER_HOST}:7077"
+    "$SPARK_HOME/sbin/start-master.sh" -h "$SPARK_MASTER_HOST"
+    "$SPARK_HOME/sbin/spark-daemon.sh" start org.apache.spark.deploy.worker.Worker 1 "$PYSP_TEST_spark_master"
 
     # using UCX shuffle
     invoke_shuffle_integration_test UCX ./integration_tests/run_pyspark_from_build.sh premerge $SPARK_VER
@@ -276,6 +325,7 @@ ci_2() {
     INCLUDE_SPARK_AVRO_JAR=true TEST='avro_test.py' ./integration_tests/run_pyspark_from_build.sh
     # export 'LC_ALL' to set locale with UTF-8 so regular expressions are enabled
     LC_ALL="en_US.UTF-8" TEST="regexp_test.py" ./integration_tests/run_pyspark_from_build.sh
+    run_non_utf8_regexp_tests .
 
     # put some mvn tests here to balance durations of parallel stages
     echo "Run mvn package..."
@@ -323,6 +373,7 @@ ci_scala213() {
     # export 'LC_ALL' to set locale with UTF-8 so regular expressions are enabled
     SPARK_HOME=$SPARK_HOME PYTHONPATH=$PYTHONPATH \
         LC_ALL="en_US.UTF-8" TEST="regexp_test.py" ./integration_tests/run_pyspark_from_build.sh
+    run_non_utf8_regexp_tests scala2.13
 
     run_premerge_unity_catalog_tests "$SPARK_VER"
 
@@ -438,6 +489,8 @@ echo "Parallel unit tests: enabled=$PARALLEL_UT, \
 forks=${PARALLEL_UT_FORK_COUNT:-Maven default}"
 
 nvidia-smi
+
+ensure_utf8_locale
 
 if [[ "$BUILD_TYPE" == ci_unit ]]; then
     ci_unit

@@ -12,16 +12,25 @@ import time
 
 # The workflow uses python -I and checks out this directory from trusted main.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from attempts import Failure, MANAGER, PROVIDERS, REPO, WORKFLOW, absent_from_inventory, managed_tags
+from attempts import (Failure, LEGACY_MANAGER, LEGACY_WORKFLOW, MANAGER, PROVIDERS, REPO, WORKFLOW,
+                      absent_from_inventory, managed_tags)
 from runtimes import RUNTIME
 from workload import creator_name, profile_config
 
 
-# A previously supported DBR can still own an orphan after its shim is retired.
-OWNER = re.compile(r"gha-([1-9][0-9]{0,19})-([1-9][0-9]{0,3})-"
-                   rf"({RUNTIME})-CI_PART[12]-(aws2|aws|azure3)-[12]")
+PROVIDER_RE = "|".join(re.escape(p) for p in PROVIDERS)
+# A previously supported DBR or future test mode can still own a managed cluster.
+OWNER = re.compile(
+    rf"(?:gha|gpu-ci)-([1-9][0-9]{{0,19}})-([1-9][0-9]{{0,3}})-({RUNTIME})-"
+    rf"[A-Z][A-Z0-9_]{{1,63}}-({PROVIDER_RE})-[12]"
+)
 TERMINAL = {"success", "failure", "cancelled", "timed_out", "skipped", "neutral", "action_required",
             "stale", "startup_failure"}
+
+
+def owner_workflow(tag):
+    """Distinguish original main-controller names from native GPU job names."""
+    return LEGACY_WORKFLOW if tag.startswith("gha-") else WORKFLOW
 
 
 class SweepError(Exception):
@@ -44,7 +53,7 @@ def ownership(info, profile, creator, *, listing=False):
         tags = {}
     if not isinstance(tags, dict):
         raise SweepError("Invalid cluster tags")
-    if tags.get("CI_MANAGED_BY") != MANAGER:
+    if tags.get("CI_MANAGED_BY") not in (LEGACY_MANAGER, MANAGER):
         name = info.get("cluster_name")
         if isinstance(name, str) and OWNER.fullmatch(name):
             raise SweepError("CI-named cluster is missing its management tag")
@@ -52,7 +61,7 @@ def ownership(info, profile, creator, *, listing=False):
     tag = tags.get("CI_BUILD_TAG")
     match = OWNER.fullmatch(tag) if isinstance(tag, str) else None
     if (not match or info.get("cluster_name") != tag
-            or any(tags.get(k) != v for k, v in managed_tags(match[4], tag).items())):
+            or any(tags.get(k) != v for k, v in managed_tags(match[4], tag, owner_workflow(tag)).items())):
         raise SweepError("Incomplete or inconsistent managed-cluster identity")
     if match[4] != profile:  # Two configured profiles can point at the same workspace.
         return None
@@ -61,14 +70,24 @@ def ownership(info, profile, creator, *, listing=False):
     return tag, int(match[1]), int(match[2])
 
 
-def terminal_attempt(github, workflow_id, run_id, attempt):
+def terminal_attempt(github, workflow, run_id, attempt):
     """Verify the owning workflow attempt and report whether it has finished."""
     run = github(f"actions/runs/{run_id}/attempts/{attempt}")
     if (not isinstance(run, dict) or any(not isinstance(run.get(k), dict) or run[k].get("full_name") != REPO
-                                         for k in ("repository", "head_repository")) or run.get("event") != "workflow_run"
-            or run.get("head_branch") != "main" or run.get("path") != WORKFLOW
+                                         for k in ("repository", "head_repository"))
             or any(type(run.get(k)) is not int or run[k] != v for k, v in
-                   (("id", run_id), ("run_attempt", attempt), ("workflow_id", workflow_id)))):
+                   (("id", run_id), ("run_attempt", attempt)))):
+        raise SweepError("GitHub run attempt identity does not match the cluster owner")
+    # Older clusters belong to the main controller; new ones belong to the copy bot's GPU run.
+    if run.get("path") != workflow["path"]:
+        raise SweepError("Cluster name does not match its GitHub workflow")
+    if run["path"] == WORKFLOW and run.get("event") == "push":
+        if (not isinstance(run.get("head_branch"), str) or not re.fullmatch(r"pull-request/[1-9][0-9]*", run["head_branch"])
+                or not isinstance(run.get("actor"), dict) or run["actor"].get("login") != "copy-pr-bot[bot]"):
+            raise SweepError("GitHub GPU run is not a copy-bot push")
+    elif (run["path"], run.get("head_branch"), run.get("event")) != (LEGACY_WORKFLOW, "main", "workflow_run"):
+        raise SweepError("Unrecognized cluster-owning workflow or ref")
+    if type(run.get("workflow_id")) is not int or run["workflow_id"] != workflow["id"]:
         raise SweepError("GitHub run attempt identity does not match the cluster owner")
     if run.get("status") == "completed" and run.get("conclusion") in TERMINAL:
         return True
@@ -79,9 +98,9 @@ def terminal_attempt(github, workflow_id, run_id, attempt):
 
 
 def candidates(db, profile, creator):
-    """Collect matching clusters across all inventory pages before deleting any."""
+    """Collect matching clusters across all inventory pages before deleting any, isolating per-cluster errors."""
     # Finish pagination before deleting; mutation can change the contents of later pages.
-    result, tokens = {}, set()
+    result, tainted, tokens, errors = {}, set(), set(), 0
     params = {"page_size": 100}
     for _ in range(100):
         page = db("GET", "list", params)
@@ -89,11 +108,16 @@ def candidates(db, profile, creator):
         if not isinstance(entries, list):
             raise SweepError("Invalid clusters/list response")
         for info in entries:
-            owner = ownership(info, profile, creator, listing=True)
-            if owner:
-                cid = info.get("cluster_id")
+            cid = info.get("cluster_id") if isinstance(info, dict) else None
+            label = cid if isinstance(cid, str) and cid else "<unknown>"
+            try:
+                owner = ownership(info, profile, creator, listing=True)
+                if not owner:
+                    continue
                 if not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", cid):
                     raise SweepError("Invalid managed cluster ID")
+                if cid in tainted:
+                    continue
                 if info.get("creator_user_name") != creator:
                     detail = db("GET", "get", {"cluster_id": cid})
                     if detail is None:
@@ -106,10 +130,15 @@ def candidates(db, profile, creator):
                     if ownership(detail, profile, creator) != owner:
                         raise SweepError("Cannot confirm inventory ownership")
                 if result.setdefault(cid, owner) != owner:
+                    result.pop(cid, None)
+                    tainted.add(cid)
                     raise SweepError("Inconsistent managed cluster in workspace listing")
+            except SweepError as exc:
+                errors += 1
+                print(f"::warning::{profile}: cluster {label}: {exc}", file=sys.stderr)
         token = page.get("next_page_token")
         if token is None or token == "":
-            return result
+            return result, errors
         if not isinstance(token, str) or token in tokens:
             raise SweepError("Invalid or repeated clusters/list page token")
         tokens.add(token)
@@ -164,21 +193,26 @@ def remove(db, profile, creator, cid, owner):
 
 def sweep(db, github, profile, creator):
     """Remove clusters owned by finished attempts and return the matched and removed counts."""
-    matches = candidates(db, profile, creator)
-    if not matches:
+    matches, errors = candidates(db, profile, creator)
+    if not matches and not errors:
         return 0, 0
-    wf = github("actions/workflows/databricks-ci.yml")
-    if wf.get("path") != WORKFLOW or type(wf.get("id")) is not int or wf["id"] <= 0:
-        raise SweepError("Cannot verify the canonical Databricks workflow")
-    deleted = errors = 0
+    workflows = {}
+    deleted = 0
     for cid, owner in matches.items():
-        _, run, attempt = owner
+        tag, run, attempt = owner
         try:
-            if terminal_attempt(github, wf["id"], run, attempt):
+            path = owner_workflow(tag)
+            if path not in workflows:
+                wf = github("actions/workflows/" + path.rsplit("/", 1)[1])
+                if (not isinstance(wf, dict) or wf.get("path") != path
+                        or type(wf.get("id")) is not int or wf["id"] <= 0):
+                    raise SweepError("Cannot verify the cluster-owning workflow")
+                workflows[path] = wf
+            if terminal_attempt(github, workflows[path], run, attempt):
                 deleted += int(remove(db, profile, creator, cid, owner))
         except SweepError as exc:
             errors += 1
-            print(f"::warning::{profile}: {exc}", file=sys.stderr)
+            print(f"::warning::{profile}: cluster {cid}: {exc}", file=sys.stderr)
     if errors:
         raise SweepError(f"{errors} managed cluster(s) could not be verified or cleaned; retry on next sweep")
     return len(matches), deleted

@@ -324,26 +324,6 @@ case class GpuHashAggregateMetrics(
     heuristicTime: GpuMetric) {
 }
 
-/** Utility class to convey information on the aggregation modes being used */
-case class AggregateModeInfo(
-    uniqueModes: Seq[AggregateMode],
-    hasPartialMode: Boolean,
-    hasPartialMergeMode: Boolean,
-    hasFinalMode: Boolean,
-    hasCompleteMode: Boolean)
-
-object AggregateModeInfo {
-  def apply(uniqueModes: Seq[AggregateMode]): AggregateModeInfo = {
-    AggregateModeInfo(
-      uniqueModes = uniqueModes,
-      hasPartialMode = uniqueModes.contains(Partial),
-      hasPartialMergeMode = uniqueModes.contains(PartialMerge),
-      hasFinalMode = uniqueModes.contains(Final),
-      hasCompleteMode = uniqueModes.contains(Complete)
-    )
-  }
-}
-
 /**
  * Internal class used in `computeAggregates` for the pre, agg, and post steps
  *
@@ -875,7 +855,6 @@ object GpuAggFinalPassIterator {
   }
 }
 
-
 /**
  * Iterator that takes another columnar batch iterator as input and emits new columnar batches that
  * are aggregated based on the specified grouping and aggregation expressions. This iterator tries
@@ -1111,13 +1090,11 @@ class GpuMergeAggregateIterator(
     }
   }
 
-
   /** Build an iterator merging aggregated batches in each bucket. */
   private def buildBucketIterator(): Iterator[SpillableColumnarBatch] = {
     bucketIter = Some(RepartitionAggregateIterator(opTime = metrics.opTime))
     bucketIter.get
   }
-
 
   /**
    * Generates the result of a reduction-only aggregation on empty input by emitting the
@@ -2340,9 +2317,18 @@ class DynamicGpuPartialAggregateIterator(
       inputIter: Iterator[ColumnarBatch],
       preProcessAggHelper: AggHelper,
       allMetrics: Map[String, GpuMetric]): Iterator[ColumnarBatch] = {
+    // A reduction makes a row from every batch, an empty one included, and that row is not
+    // an identity for every merge: count's is null, and a decimal sum reads it as overflow.
+    val nonEmptyInputIter = if (isReductionOnly) {
+      inputIter.flatMap { cb =>
+        if (cb.numRows() > 0) Some(cb) else withResource(cb)(_ => None)
+      }
+    } else {
+      inputIter
+    }
     // We still want to split the input, because the heuristic may not be perfect and
     //  this is relatively light weight
-    val splitInputIter = new PreProjectSplitIterator(inputIter,
+    val splitInputIter = new PreProjectSplitIterator(nonEmptyInputIter,
       preProcessAggHelper.preStepBound, metrics.opTime, metrics.numPreSplits)
 
     val localInputRowsMetrics = new LocalGpuMetric
