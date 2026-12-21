@@ -19,7 +19,8 @@ import pytest
 import pyspark.sql.functions as F
 from pyspark.sql.types import ArrayType, BinaryType, TimestampType
 
-from asserts import (assert_cpu_and_gpu_are_equal_collect_with_capture,
+from asserts import (assert_consistent_gpu_cpu_behavior,
+                     assert_cpu_and_gpu_are_equal_collect_with_capture,
                      assert_equal_with_local_sort, assert_gpu_and_cpu_are_equal_collect,
                      assert_gpu_fallback_collect, assert_gpu_fallback_write,
                      assert_gpu_fallback_write_sql, collect_plan_nodes)
@@ -28,7 +29,8 @@ from data_gen import gen_df, copy_and_update, long_gen, RepeatSeqGen
 from iceberg import (
     iceberg_format_versions, create_iceberg_table, iceberg_base_table_cols, iceberg_gens_list,
     iceberg_full_gens_list, get_full_table_name, iceberg_write_enabled_conf,
-    iceberg_unsupported_mark, _build_tblprops, ctas_partition_transforms, supports_iceberg_v3,
+    iceberg_unsupported_mark, _build_tblprops, _BASE_TBLPROPS_SQL, ctas_partition_transforms,
+    supports_iceberg_v3,
     ICEBERG_V3_UNSUPPORTED_REASON, supports_iceberg_row_lineage_inheritance,
     ICEBERG_ROW_LINEAGE_INHERITANCE_UNSUPPORTED_REASON, row_lineage_df, read_parquet_schema)
 from marks import (iceberg, ignore_order, allow_non_gpu, allow_non_gpu_conditional,
@@ -48,6 +50,19 @@ _BINARY_CTAS_GEN_LISTS = [
         [[bytearray(b"")], [bytearray(b"a"), bytearray(b"")], [], None, [bytearray(b"xyz")]],
         data_type=ArrayType(BinaryType())))]
 ]
+
+
+@iceberg_fast_test
+@iceberg
+@allow_non_gpu("AtomicCreateTableAsSelectExec", "AppendDataExec")
+def test_iceberg_ctas_empty_struct(spark_tmp_table_factory):
+    def write(spark):
+        table = get_full_table_name(spark_tmp_table_factory)
+        spark.sql(f"CREATE TABLE {table} USING iceberg {_BASE_TBLPROPS_SQL} AS "
+                  "SELECT id, if(id > 0, array(struct(), struct()), array()) AS c FROM range(3)")
+
+    assert_consistent_gpu_cpu_behavior(
+        write, iceberg_write_enabled_conf, "Cannot write a schema with an empty group")
 
 
 def _props_to_sql(table_prop: Dict[str, str]) -> str:

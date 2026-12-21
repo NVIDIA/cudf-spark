@@ -34,6 +34,7 @@ import org.apache.parquet.hadoop.{ParquetFileReader, ParquetOutputFormat, Parque
 import org.apache.spark.SparkConf
 import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
 import org.apache.spark.sql.functions.input_file_name
 import org.apache.spark.sql.hive.rapids.GpuHiveParquetFileFormat
@@ -41,7 +42,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.ParquetOutputTimestampType
 import org.apache.spark.sql.rapids.BasicColumnarWriteJobStatsTracker
 import org.apache.spark.sql.rapids.shims.SparkUpgradeExceptionShims
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, MapType, StructType}
 
 /**
  * Tests for writing Parquet files with the GPU.
@@ -50,6 +51,47 @@ import org.apache.spark.sql.types.StructType
   "msg=method readFooters in class ParquetFileReader is deprecated"
 )
 class ParquetWriterSuite extends SparkQueryCompareTestSuite {
+  test("empty structs prevent GPU writes only for Parquet-backed formats") {
+    val conf = new RapidsConf(Map.empty[String, String])
+    def supported(schema: StructType, format: FileFormatType, op: FileFormatOp): Boolean = {
+      val meta = GpuOverrides.wrapExpr(AttributeReference("col", schema)(), conf, None)
+      meta.initReasons()
+      FileFormatChecks.tag(meta, schema, format, op)
+      meta.canThisBeReplaced
+    }
+
+    val empty = StructType(Nil)
+    def column(dt: DataType): StructType = new StructType().add("c", dt)
+    val invalid = Seq(empty, column(empty), column(column(empty)), column(ArrayType(empty)),
+      column(MapType(empty, IntegerType)), column(MapType(IntegerType, empty)),
+      column(ArrayType(MapType(IntegerType, column(empty)))))
+    for (format <- Seq(ParquetFormatType, DeltaFormatType, IcebergFormatType)) {
+      for (schema <- invalid) {
+        withClue(s"$format: $schema") {
+          assert(!supported(schema, format, WriteFileOp))
+          assert(supported(schema, format, ReadFileOp))
+        }
+      }
+      assert(supported(column(ArrayType(column(IntegerType))), format, WriteFileOp))
+    }
+    assert(supported(column(empty), OrcFormatType, WriteFileOp))
+  }
+
+  testGpuWriteFallback(
+      "Parquet rejects empty structs inside arrays on both CPU and GPU",
+      "DataWritingCommandExec",
+      spark => spark.range(3).selectExpr("id",
+        "if(id > 0, array(struct(), struct()), array()) as c"),
+      repart = 0,
+      execsAllowedNonGpu = Seq("DataWritingCommandExec", "WriteFilesExec")) { df =>
+    withTempPath { path =>
+      val error = intercept[Exception] {
+        df.write.parquet(path.getAbsolutePath)
+      }
+      assert(exceptionContains(error, "Cannot write a schema with an empty group"), error)
+    }
+  }
+
   test("file metadata") {
     val tempFile = File.createTempFile("stats", ".parquet")
     try {

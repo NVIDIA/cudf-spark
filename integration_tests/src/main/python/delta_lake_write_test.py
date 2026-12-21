@@ -16,6 +16,7 @@ import json
 import os
 from contextlib import contextmanager
 from datetime import datetime as _datetime  # data_gen star-import rebinds datetime
+from uuid import uuid4
 import pytz
 import pyspark.sql.functions as f
 import pytest
@@ -88,6 +89,18 @@ delta_part_write_gens = [
 _delta_confs = copy_and_update(writer_confs, delta_writes_enabled_conf,
                                {"spark.sql.legacy.parquet.datetimeRebaseModeInRead": "CORRECTED",
                                 "spark.sql.legacy.parquet.int96RebaseModeInRead": "CORRECTED"})
+
+
+@delta_lake
+@allow_non_gpu(*delta_meta_allow, delta_write_fallback_allow)
+def test_delta_write_empty_struct(spark_tmp_path):
+    def write(spark):
+        df = spark.range(3).selectExpr("id", "map(id, if(id > 0, struct(), null)) AS m")
+        # A failed Delta write may leave a log directory. Give each attempt a fresh path.
+        df.write.format("delta").save(f"{spark_tmp_path}/{uuid4()}")
+
+    assert_consistent_gpu_cpu_behavior(
+        write, _delta_confs, "Cannot write a schema with an empty group")
 
 
 def _physical_parquet_schema(spark, table):

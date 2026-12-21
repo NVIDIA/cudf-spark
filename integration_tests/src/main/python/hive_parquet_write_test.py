@@ -14,13 +14,15 @@
 
 import pytest
 
-from asserts import assert_gpu_and_cpu_sql_writes_are_equal_collect, assert_equal_with_local_sort
+from asserts import (assert_consistent_gpu_cpu_behavior, assert_gpu_and_cpu_sql_writes_are_equal_collect,
+                     assert_equal_with_local_sort)
 from conftest import is_databricks_runtime
 from data_gen import *
 from hive_write_test import _restricted_timestamp
 from marks import allow_non_gpu, ignore_order
 from parquet_test_utils import assert_parquet_files_use_codec
-from spark_session import with_cpu_session, with_gpu_session, is_before_spark_320, is_spark_350_or_later, is_spark_330_or_later, is_databricks122_or_later
+from spark_session import (with_cpu_session, with_gpu_session, is_before_spark_320, is_spark_350_or_later,
+                           is_spark_330_or_later, is_databricks122_or_later, is_hive_available)
 
 # Disable the meta conversion from Hive write to FrameData write in Spark, to test
 # "GpuInsertIntoHiveTable" for Parquet write.
@@ -90,6 +92,18 @@ def read_single_bucket(table, bucket_id):
         .filter(f.col('file_name').contains(bucket_segment))
         .drop('file_name')  # need to drop the file_name column for comparison.
         .collect())
+
+
+@allow_non_gpu("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
+@pytest.mark.skipif(not is_hive_available(), reason="Hive is missing")
+def test_hive_parquet_ctas_empty_struct(spark_tmp_table_factory):
+    def write(spark):
+        table = spark_tmp_table_factory.get()
+        spark.sql(f"CREATE TABLE {table} STORED AS PARQUET AS "
+                  "SELECT id, if(id > 0, struct(), null) AS s FROM range(3)")
+
+    assert_consistent_gpu_cpu_behavior(
+        write, _write_to_hive_conf, "Cannot write a schema with an empty group")
 
 
 @allow_non_gpu(*(non_utc_allow))
