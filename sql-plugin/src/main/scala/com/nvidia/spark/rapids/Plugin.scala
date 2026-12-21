@@ -53,10 +53,6 @@ import org.apache.spark.sql.rapids.{GpuShuffleEnv, GpuShuffleRegistry, ShuffleCl
   UcxSqlEndListener, XxHash64Utils}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
-class PluginException(msg: String) extends RuntimeException(msg)
-
-case class CudfVersionMismatchException(errorMsg: String) extends PluginException(errorMsg)
-
 object RapidsShuffleManagerAutoConfigurator {
   private val SHUFFLE_MANAGER_KEY = "spark.shuffle.manager"
   private val SHUFFLE_DATA_IO_PLUGIN_KEY = "spark.shuffle.sort.io.plugin.class"

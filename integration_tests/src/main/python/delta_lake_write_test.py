@@ -130,6 +130,111 @@ def test_delta_write_statistics_quoted_column_names(spark_tmp_path):
     with_cpu_session(lambda spark: assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path))
 
 
+@allow_non_gpu("CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(
+    not is_oss_delta_lake_33_to_43(),
+    reason="Explicit statistics columns require OSS Delta 3.3+")
+@pytest.mark.parametrize("column_mapping", [None, "name"], ids=["no_mapping", "name_mapping"])
+@pytest.mark.parametrize("stats_columns,whole_struct", [
+    pytest.param("NeStEd.HiGh,SeLeCtEd,nEsTeD.LoW", False, id="nested_paths"),
+    pytest.param("NeStEd,SeLeCtEd", True, id="whole_struct"),
+])
+def test_delta_write_explicit_stats_columns(
+        spark_tmp_path, column_mapping, stats_columns, whole_struct):
+    data_path = spark_tmp_path + "/EXPLICIT_COLUMN_STATISTICS"
+    properties = [
+        f"'delta.dataSkippingStatsColumns' = '{stats_columns}'",
+        "'delta.dataSkippingNumIndexedCols' = '1'",
+    ]
+    if column_mapping is not None:
+        properties.append(f"'delta.columnMapping.mode' = '{column_mapping}'")
+    property_sql = ", ".join(properties)
+
+    def write(spark, path):
+        spark.sql(
+            f"CREATE TABLE delta.`{path}` ("
+            "first BIGINT, selected BIGINT, "
+            "nested STRUCT<low: BIGINT, high: BIGINT, ignored: BIGINT, flag: BOOLEAN>) "
+            f"USING DELTA TBLPROPERTIES ({property_sql})").collect()
+        spark.sql(
+            f"INSERT INTO delta.`{path}` "
+            "SELECT /*+ COALESCE(1) */ id AS first, id + 1000L AS selected, "
+            "named_struct("
+            "'low', IF(id = 0, CAST(NULL AS BIGINT), id + 2000L), "
+            "'high', id + 3000L, 'ignored', id + 4000L, 'flag', id % 2 = 0) AS nested "
+            "FROM range(60)").collect()
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        write, read_delta_path, data_path, conf=_delta_confs)
+
+    def check(spark):
+        def normalize_values(values, schema):
+            fields_by_physical_name = {
+                field.metadata.get("delta.columnMapping.physicalName", field.name): field
+                for field in schema.fields
+            }
+            normalized = {}
+            for physical_name, value in values.items():
+                field = fields_by_physical_name.get(physical_name)
+                if field is None:
+                    normalized[physical_name] = value
+                else:
+                    if isinstance(value, dict) and isinstance(field.dataType, StructType):
+                        value = normalize_values(value, field.dataType)
+                    normalized[field.name] = value
+            return normalized
+
+        def read_stats(path):
+            logs = read_delta_logs(spark, path + "/_delta_log/*.json")
+            metadata_actions = [
+                action["metaData"]
+                for _, actions in sorted(logs.items())
+                for action in actions
+                if "metaData" in action
+            ]
+            assert metadata_actions
+            schema = StructType.fromJson(json.loads(metadata_actions[-1]["schemaString"]))
+            stats = []
+            for actions in logs.values():
+                for action in actions:
+                    if "add" not in action:
+                        continue
+                    file_stats = json.loads(action["add"]["stats"])
+                    for key in ("minValues", "maxValues", "nullCount"):
+                        file_stats[key] = normalize_values(file_stats[key], schema)
+                    stats.append(file_stats)
+            return sorted(stats, key=lambda value: json.dumps(value, sort_keys=True))
+
+        cpu_stats = read_stats(data_path + "/CPU")
+        gpu_stats = read_stats(data_path + "/GPU")
+        assert cpu_stats == gpu_stats
+        assert len(gpu_stats) == 1
+        file_stats = gpu_stats[0]
+        expected_min_values = {
+            "selected": 1000,
+            "nested": {"low": 2001, "high": 3000},
+        }
+        expected_max_values = {
+            "selected": 1059,
+            "nested": {"low": 2059, "high": 3059},
+        }
+        expected_null_count = {
+            "selected": 0,
+            "nested": {"low": 1, "high": 0},
+        }
+        if whole_struct:
+            expected_min_values["nested"]["ignored"] = 4000
+            expected_max_values["nested"]["ignored"] = 4059
+            expected_null_count["nested"].update({"ignored": 0, "flag": 0})
+        assert file_stats["minValues"] == expected_min_values
+        assert file_stats["maxValues"] == expected_max_values
+        assert file_stats["nullCount"] == expected_null_count
+
+    with_cpu_session(check, conf=_delta_confs)
+
+
 def _create_table(spark, path, schema, partitioned_by=None, enable_deletion_vectors=False):
     q = f"CREATE TABLE delta.`{path}` ({schema}) USING DELTA"
     if partitioned_by:
