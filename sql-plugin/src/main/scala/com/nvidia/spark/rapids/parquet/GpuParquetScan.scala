@@ -602,6 +602,7 @@ protected case class GpuParquetFileFilterHandler(
   private val int96RebaseMode = SparkShimImpl.int96ParquetRebaseRead(sqlConf)
   private val readUseFieldId = ParquetSchemaClipShims.useFieldId(sqlConf)
   private val ignoreMissingParquetFieldId = ParquetSchemaClipShims.ignoreMissingIds(sqlConf)
+  private val dictFilterPrefetch = RapidsConf.PARQUET_DICTIONARY_FILTER_PREFETCH.get(sqlConf)
   private val returnNullStructIfAllFieldsMissing =
     ParquetMissingStructShims.returnNullStructIfAllFieldsMissing(sqlConf)
 
@@ -686,6 +687,33 @@ protected case class GpuParquetFileFilterHandler(
     }
   }
 
+  private def hostBytes(hmb: HostMemoryBuffer): Array[Byte] = {
+    val bytes = new Array[Byte](Math.toIntExact(hmb.getLength))
+    hmb.getBytes(bytes, 0, 0, bytes.length)
+    bytes
+  }
+
+  /** Reads byte ranges of `columnarFile` with one chunked read, for ParquetDictFilterPrefetch. */
+  private def rangeReader(
+      columnarFile: ColumnarInputFile[ParquetMetadata]): ParquetDictFilterPrefetch.RangeReader = {
+    ranges => {
+      val copyRanges = new java.util.ArrayList[CopyRange](ranges.size)
+      var outOffset = 0L
+      ranges.foreach { case (offset, length) =>
+        copyRanges.add(new CopyRange(offset, length, outOffset))
+        outOffset += length
+      }
+      withResource(HostAlloc.alloc(outOffset, preferPinned = false)) { hmb =>
+        columnarFile.readChunks(hmb, copyRanges)
+        copyRanges.asScala.map { r =>
+          val bytes = new Array[Byte](Math.toIntExact(r.getLength))
+          hmb.getBytes(bytes, 0, r.getOutputOffset, r.getLength)
+          bytes
+        }.toList
+      }
+    }
+  }
+
   @scala.annotation.nowarn
   def filterBlocks(
       fileIO: RapidsFileIO,
@@ -708,10 +736,14 @@ protected case class GpuParquetFileFilterHandler(
       val metadataFilter = ParquetMetadataConverter.range(file.start, file.start + file.length)
       val columnarFile: ColumnarInputFile[ParquetMetadata] = CachedColumnarInputFile.wrap(
         new ParquetColumnarInputFile(inputFile, filePath, metadataFilter, metrics), metrics)
+      val useNativeFooter =
+        GpuParquetFileFilterHandler.useNativeFooterReader(footerReader, readDataSchema)
+      // the footer as a minimal parquet file, for dictionary filtering without parquet-mr IO
+      val keepFooter = dictFilterPrefetch && enableParquetFilterPushDown && filters.nonEmpty
+      var footerFile: Array[Byte] = null
       val footer: ParquetMetadata = try {
         footerReader match {
-          case reader
-              if GpuParquetFileFilterHandler.useNativeFooterReader(reader, readDataSchema) =>
+          case _ if useNativeFooter =>
             val (serialized, rowIndexOffsets) = withResource(readAndFilterFooter(columnarFile, file,
               readDataSchema)) { tableFooter =>
                 if (tableFooter.getNumColumns <= 0) {
@@ -738,6 +770,9 @@ protected case class GpuParquetFileFilterHandler(
                 (tableFooter.serializeThriftFile(), tableFooter.getRowIndexOffsets)
             }
             val footer = withResource(serialized) { serialized =>
+              if (keepFooter) {
+                footerFile = hostBytes(serialized)
+              }
               NvtxRegistry.PARQUET_READ_FILTERED_FOOTER {
                 val inputFile = new HMBInputFile(serialized)
 
@@ -764,7 +799,12 @@ protected case class GpuParquetFileFilterHandler(
             }
             footer
           case _ =>
-            columnarFile.readFooter()
+            withResource(columnarFile.readFooterBuffer()) { hmb =>
+              if (keepFooter) {
+                footerFile = hostBytes(hmb)
+              }
+              columnarFile.parseFooter(hmb)
+            }
         }
       } catch {
         case e if GpuParquetCrypto.isColumnarCryptoException(e) =>
@@ -792,10 +832,24 @@ protected case class GpuParquetFileFilterHandler(
         NvtxRegistry.PARQUET_GET_BLOCKS_WITH_FILTER {
           // Use the ParquetFileReader to perform dictionary-level filtering
           ParquetInputFormat.setFilterPredicate(conf, pushedFilters.get)
-          //noinspection ScalaDeprecation
-          withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
-            footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
-            parquetReader.getRowGroups
+          val pathBasedFilter = () => {
+            //noinspection ScalaDeprecation
+            withResource(new ParquetFileReader(conf, footer.getFileMetaData, filePath,
+              footer.getBlocks, Collections.emptyList[ColumnDescriptor])) { parquetReader =>
+              parquetReader.getRowGroups
+            }
+          }
+          if (footerFile != null) {
+            // the native footer holds exactly footer.getBlocks, the java one the whole file
+            val range = if (useNativeFooter) None else Some((file.start, file.start + file.length))
+            val filterColumns = filters.flatMap(_.references)
+              .map(_.replace("`", "").split('.').head.toLowerCase(Locale.ROOT)).toSet
+            ParquetDictFilterPrefetch.rowGroups(conf, filePath, footerFile,
+              () => columnarFile.getLength, range,
+              footer.getBlocks, pushedFilters.get, filterColumns, rangeReader(columnarFile),
+              pathBasedFilter)
+          } else {
+            pathBasedFilter()
           }
         }
       } else {
