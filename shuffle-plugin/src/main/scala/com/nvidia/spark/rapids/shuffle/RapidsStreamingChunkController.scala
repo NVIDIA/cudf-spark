@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.nvidia.spark.rapids.shuffle.ucx
+package com.nvidia.spark.rapids.shuffle
 
 import java.util.concurrent.{TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
@@ -24,25 +24,25 @@ import scala.collection.mutable.{ArrayBuffer, LongMap}
 
 import com.nvidia.spark.rapids.Arm.closeOnExcept
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
-import com.nvidia.spark.rapids.shuffle.ucx.RapidsUcxStreamingChunkController._
+import com.nvidia.spark.rapids.shuffle.RapidsStreamingChunkController._
 
-final case class UcxSliceRange(offset: Long, length: Long)
+final case class StreamingSliceRange(offset: Long, length: Long)
 
-final case class UcxPayloadChunk[T <: AutoCloseable](
+final case class StreamingPayloadChunk[T <: AutoCloseable](
     dataBytes: Long, metaBytes: Array[Byte], payload: T) extends AutoCloseable {
   require(dataBytes >= 0L && metaBytes != null, s"Invalid chunk: dataBytes=$dataBytes")
   private val closed = new AtomicBoolean(false)
   override def close(): Unit = if (closed.compareAndSet(false, true)) payload.safeClose()
 }
 
-final case class UcxStreamingFrame[T <: AutoCloseable](
-    partitionId: Int, chunks: Array[UcxPayloadChunk[T]], alignedOffsets: Array[Long],
+final case class StreamingFrame[T <: AutoCloseable](
+    partitionId: Int, chunks: Array[StreamingPayloadChunk[T]], alignedOffsets: Array[Long],
     alignedDataBytes: Long, wireMetaBytes: Int, atEnd: Boolean) extends AutoCloseable {
   override def close(): Unit = chunks.safeClose()
 }
 
-/** Buffers tiny post-filter fragments up to `minFrameBytes` within bounded UCX frames. */
-final class UcxPartitionFrameCoalescer[T <: AutoCloseable](
+/** Buffers tiny post-filter fragments up to `minFrameBytes` within bounded frames. */
+final class StreamingPartitionFrameCoalescer[T <: AutoCloseable](
     val partitionId: Int, val minFrameBytes: Long = 1L << 20,
     val maxFrameBytes: Long = DEFAULT_MAX_CHUNK_BYTES, val maxChunksPerFrame: Int = 128,
     val maxMetaPayloadBytes: Int = 192 << 10) extends AutoCloseable {
@@ -50,7 +50,7 @@ final class UcxPartitionFrameCoalescer[T <: AutoCloseable](
   require(maxFrameBytes >= CHUNK_ALIGNMENT_BYTES && maxFrameBytes <= Int.MaxValue)
   require(maxMetaPayloadBytes >= CHUNK_META_ENTRY_HEADER_BYTES &&
     maxMetaPayloadBytes <= Int.MaxValue - FRAME_HEADER_BYTES)
-  private val pending = new ArrayBuffer[UcxPayloadChunk[T]]()
+  private val pending = new ArrayBuffer[StreamingPayloadChunk[T]]()
   private var pendingAligned = 0L
   private var pendingMeta = 0
   private var closed = false
@@ -58,7 +58,7 @@ final class UcxPartitionFrameCoalescer[T <: AutoCloseable](
   private def ensureOpen(): Unit =
     if (closed) throw new IllegalStateException(s"Coalescer for partition $partitionId is closed")
 
-  private def buildAndReset(atEnd: Boolean): UcxStreamingFrame[T] = {
+  private def buildAndReset(atEnd: Boolean): StreamingFrame[T] = {
     val chunks = pending.toArray
     var cursor = 0L
     val offsets = chunks.map { c =>
@@ -66,7 +66,7 @@ final class UcxPartitionFrameCoalescer[T <: AutoCloseable](
       cursor += alignUp(c.dataBytes)
       off
     }
-    val frame = UcxStreamingFrame(partitionId, chunks, offsets,
+    val frame = StreamingFrame(partitionId, chunks, offsets,
       pendingAligned, FRAME_HEADER_BYTES + pendingMeta, atEnd)
     pending.clear()
     pendingAligned = 0L
@@ -74,7 +74,7 @@ final class UcxPartitionFrameCoalescer[T <: AutoCloseable](
     frame
   }
 
-  def offer(chunk: UcxPayloadChunk[T])(emit: UcxStreamingFrame[T] => Unit): Unit =
+  def offer(chunk: StreamingPayloadChunk[T])(emit: StreamingFrame[T] => Unit): Unit =
     closeOnExcept(chunk) { c =>
       ensureOpen()
       require(c.metaBytes.length <= maxMetaPayloadBytes - CHUNK_META_ENTRY_HEADER_BYTES)
@@ -97,15 +97,15 @@ final class UcxPartitionFrameCoalescer[T <: AutoCloseable](
    * because earlier frames may already be in flight. */
   def sliceAndOffer(totalBytes: Long)(
       sliceFn: (Long, Long, Int) => (T, Array[Byte]))(
-      emit: UcxStreamingFrame[T] => Unit): Unit = closeOnExcept(this) { _ =>
+      emit: StreamingFrame[T] => Unit): Unit = closeOnExcept(this) { _ =>
     ensureOpen()
     computeSliceRanges(totalBytes, maxFrameBytes).zipWithIndex.foreach { case (range, i) =>
       val (payload, meta) = sliceFn(range.offset, range.length, i)
-      offer(closeOnExcept(payload)(p => UcxPayloadChunk(range.length, meta, p)))(emit)
+      offer(closeOnExcept(payload)(p => StreamingPayloadChunk(range.length, meta, p)))(emit)
     }
   }
 
-  def flush(atEnd: Boolean): Option[UcxStreamingFrame[T]] = {
+  def flush(atEnd: Boolean): Option[StreamingFrame[T]] = {
     ensureOpen()
     if (pending.nonEmpty || atEnd) Some(buildAndReset(atEnd)) else None
   }
@@ -120,7 +120,7 @@ final class UcxPartitionFrameCoalescer[T <: AutoCloseable](
 /** One chunk credit counts one outstanding send (frame), not its constituent fragments.
  * Aligned data and wire metadata have separate budgets, so a full data frame still fits.
  * Predicate-only cancellation is observed on the next wakeup or fallback poll. */
-final class RapidsUcxStreamingChunkController(
+final class RapidsStreamingChunkController(
     val maxPeerInFlightBytes: Long = 64L << 20, val maxTotalInFlightBytes: Long = 256L << 20,
     val maxPeerInFlightChunks: Int = 8, val pollIntervalMs: Long = 25L,
     nanoClock: () => Long = () => System.nanoTime(),
@@ -139,7 +139,7 @@ final class RapidsUcxStreamingChunkController(
   private var closed = false
   private var failureCause: Throwable = _
 
-  final class CreditLease private[RapidsUcxStreamingChunkController] (
+  final class CreditLease private[RapidsStreamingChunkController] (
       val peerId: Long, val reservedBytes: Long, val wireMetaBytes: Int) extends AutoCloseable {
     private var released = false
     override def close(): Unit = lock.synchronized {
@@ -168,9 +168,9 @@ final class RapidsUcxStreamingChunkController(
     require(wireMetaBytes >= 0 && wireMetaBytes <= maxInFlightMetaBytes)
     require(bytes >= 0L && bytes <= maxPeerInFlightBytes, s"Invalid credit request: $bytes")
     if (failureCause != null) {
-      throw new IllegalStateException("UCX streaming chunk controller failed", failureCause)
+      throw new IllegalStateException("Streaming chunk controller failed", failureCause)
     }
-    if (closed) throw new IllegalStateException("UCX streaming chunk controller is closed")
+    if (closed) throw new IllegalStateException("Streaming chunk controller is closed")
     if (totalChunks >= maxInFlightChunks || totalMetaBytes > maxInFlightMetaBytes - wireMetaBytes ||
         totalBytes > maxTotalInFlightBytes - bytes || peers.get(peerId).exists(p =>
         p.chunks >= maxPeerInFlightChunks || p.bytes > maxPeerInFlightBytes - bytes)) {
@@ -196,7 +196,7 @@ final class RapidsUcxStreamingChunkController(
     val poll = TimeUnit.MILLISECONDS.toNanos(pollIntervalMs)
     @tailrec def acquire(blocked: Boolean): CreditLease = {
       if (Thread.currentThread().isInterrupted || isCancelled()) {
-        throw new InterruptedException("Interrupted waiting for UCX streaming chunk credit")
+        throw new InterruptedException("Interrupted waiting for streaming chunk credit")
       }
       val result = lock.synchronized {
         val remaining = timeout - (nanoClock() - start)
@@ -219,12 +219,12 @@ final class RapidsUcxStreamingChunkController(
     acquire(blocked = false)
   }
 
-  /** One credit slot per UCX send, even for metadata-only frames. Success transfers ownership
+  /** One credit slot per send, even for metadata-only frames. Success transfers ownership
    * of both frame and lease to the sender until completion. */
   def dispatchWithCredit[T <: AutoCloseable, R](
-      peerId: Long, frame: UcxStreamingFrame[T], timeoutMs: Long,
+      peerId: Long, frame: StreamingFrame[T], timeoutMs: Long,
       isCancelled: () => Boolean = () => false, onBlocked: () => Unit = () => ())(
-      send: (UcxStreamingFrame[T], CreditLease) => R): R = closeOnExcept(frame) { f =>
+      send: (StreamingFrame[T], CreditLease) => R): R = closeOnExcept(frame) { f =>
     closeOnExcept(acquireCredit(peerId, f.alignedDataBytes, timeoutMs, isCancelled, onBlocked,
       f.wireMetaBytes))(lease => send(f, lease))
   }
@@ -240,7 +240,7 @@ final class RapidsUcxStreamingChunkController(
   }
 }
 
-object RapidsUcxStreamingChunkController {
+object RapidsStreamingChunkController {
   final val CHUNK_ALIGNMENT_BYTES = 256L
   final val DEFAULT_MAX_CHUNK_BYTES = 32L << 20
   final val FRAME_HEADER_BYTES = 20
@@ -249,15 +249,15 @@ object RapidsUcxStreamingChunkController {
   @inline def alignUp(bytes: Long): Long =
     if (bytes <= 0L) 0L else ((bytes - 1L) | (CHUNK_ALIGNMENT_BYTES - 1L)) + 1L
 
-  def computeSliceRanges(
-      totalBytes: Long, maxChunkBytes: Long = DEFAULT_MAX_CHUNK_BYTES): Iterator[UcxSliceRange] = {
+  def computeSliceRanges(totalBytes: Long,
+      maxChunkBytes: Long = DEFAULT_MAX_CHUNK_BYTES): Iterator[StreamingSliceRange] = {
     require(totalBytes >= 0L && maxChunkBytes >= CHUNK_ALIGNMENT_BYTES,
       s"Invalid slice input: totalBytes=$totalBytes, maxChunkBytes=$maxChunkBytes")
     val stride = maxChunkBytes & ~(CHUNK_ALIGNMENT_BYTES - 1L)
     val count = if (totalBytes == 0L) 1 else Math.toIntExact((totalBytes - 1L) / stride + 1L)
     Iterator.tabulate(count) { i =>
       val offset = i.toLong * stride
-      UcxSliceRange(offset, math.min(stride, totalBytes - offset))
+      StreamingSliceRange(offset, math.min(stride, totalBytes - offset))
     }
   }
 }

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package com.nvidia.spark.rapids.shuffle.ucx
+package com.nvidia.spark.rapids.shuffle
 
 import java.util.concurrent.{CompletableFuture, ExecutionException, Executors, TimeoutException,
   TimeUnit}
@@ -23,30 +23,31 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import scala.collection.mutable.ArrayBuffer
 
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.shuffle.ucx.RapidsUcxStreamingChunkController.computeSliceRanges
+import com.nvidia.spark.rapids.shuffle.RapidsStreamingChunkController.computeSliceRanges
 import org.scalatest.concurrent.Eventually.eventually
 import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Seconds, Span}
 
-class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
+class RapidsStreamingChunkControllerSuite extends AnyFunSuite {
   private final class TrackedResource extends AutoCloseable {
     val closes = new AtomicInteger(0)
     override def close(): Unit = closes.incrementAndGet()
   }
 
-  private def chunk(bytes: Long, metaLen: Int = 8): UcxPayloadChunk[TrackedResource] =
-    UcxPayloadChunk(bytes, new Array[Byte](metaLen), new TrackedResource)
+  private def chunk(bytes: Long, metaLen: Int = 8): StreamingPayloadChunk[TrackedResource] =
+    StreamingPayloadChunk(bytes, new Array[Byte](metaLen), new TrackedResource)
 
   test("computeSliceRanges aligns stride to 256 bytes and handles empty payloads") {
-    assertResult(Seq(UcxSliceRange(0L, 0L)))(computeSliceRanges(0L, 1024L).toSeq)
-    val exp = Seq(UcxSliceRange(0L, 768L), UcxSliceRange(768L, 768L), UcxSliceRange(1536L, 464L))
+    assertResult(Seq(StreamingSliceRange(0L, 0L)))(computeSliceRanges(0L, 1024L).toSeq)
+    val exp = Seq(StreamingSliceRange(0L, 768L), StreamingSliceRange(768L, 768L),
+      StreamingSliceRange(1536L, 464L))
     assertResult(exp)(computeSliceRanges(2000L, 1000L).toSeq)
     intercept[IllegalArgumentException](computeSliceRanges(-1L, 512L))
   }
 
   test("even the first chunk must fit; metadata pressure flushes pending fragments") {
-    withResource(new UcxPartitionFrameCoalescer[TrackedResource](1, 512L, 512L, 4, 32)) { c =>
+    withResource(new StreamingPartitionFrameCoalescer[TrackedResource](1, 512L, 512L, 4, 32)) { c =>
       Seq(chunk(513L), chunk(1L, 17)).foreach { bad =>
         intercept[IllegalArgumentException](c.offer(bad)(_ => fail()))
         assert(bad.payload.closes.get() == 1)
@@ -59,7 +60,7 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
   }
 
   test("coalescer buffers tiny fragments to minFrameBytes and enforces frame limits") {
-    withResource(new UcxPartitionFrameCoalescer[TrackedResource](3, 1024L, 1536L, 4)) { c =>
+    withResource(new StreamingPartitionFrameCoalescer[TrackedResource](3, 1024L, 1536L, 4)) { c =>
       val chunks = Seq(chunk(100L, 4), chunk(0L, 4), chunk(700L, 8))
       chunks.init.foreach(part => c.offer(part)(_ => fail()))
       c.offer(chunks.last)(frame => withResource(frame) { f =>
@@ -73,7 +74,7 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
 
   test("sliceAndOffer hands off each full frame before slicing again and retains the tail") {
     val slices = Array.fill(3)(new TrackedResource)
-    withResource(new UcxPartitionFrameCoalescer[TrackedResource](1, 512L, 1024L)) { c =>
+    withResource(new StreamingPartitionFrameCoalescer[TrackedResource](1, 512L, 1024L)) { c =>
       c.sliceAndOffer(2300L) { (_, _, i) =>
         if (i > 0) assert(slices(i - 1).closes.get() == 1)
         (slices(i), Array(i.toByte))
@@ -85,8 +86,8 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
 
   test("failed slicing closes buffered chunks, not dispatched frames, and rejects retries") {
     val slices = Array.fill(2)(new TrackedResource)
-    withResource(new UcxPartitionFrameCoalescer[TrackedResource](1, 1000L, 1000L)) { c =>
-      withResource(ArrayBuffer.empty[UcxStreamingFrame[TrackedResource]]) { sent =>
+    withResource(new StreamingPartitionFrameCoalescer[TrackedResource](1, 1000L, 1000L)) { c =>
+      withResource(ArrayBuffer.empty[StreamingFrame[TrackedResource]]) { sent =>
         intercept[OutOfMemoryError] {
           c.sliceAndOffer(2000L) { (_, _, i) =>
             if (i == 2) throw new OutOfMemoryError("Direct buffer memory")
@@ -101,10 +102,10 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
   }
 
   test("ten peers cannot exceed the global send limit with metadata-only frames") {
-    withResource(new RapidsUcxStreamingChunkController(512L, 512L, 1,
+    withResource(new RapidsStreamingChunkController(512L, 512L, 1,
         maxInFlightChunks = 3, maxInFlightMetaBytes = 4 * 532L)) { ctrl =>
       val parts = Array.fill(10)(chunk(0L, 496))
-      withResource(new UcxPartitionFrameCoalescer[TrackedResource](1, 0L, 512L)) { c =>
+      withResource(new StreamingPartitionFrameCoalescer[TrackedResource](1, 0L, 512L)) { c =>
         withResource(ArrayBuffer.empty[AutoCloseable]) { sent =>
           parts.zipWithIndex.foreach { case (part, peer) =>
             def dispatch(): Unit = c.offer(part) { frame =>
@@ -128,15 +129,15 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
 
   test("empty end and mixed frames reserve wire headers separately from aligned data") {
     intercept[IllegalArgumentException](
-      new RapidsUcxStreamingChunkController(maxInFlightChunks = 0))
+      new RapidsStreamingChunkController(maxInFlightChunks = 0))
     intercept[IllegalArgumentException](
-      new RapidsUcxStreamingChunkController(maxInFlightMetaBytes = 0L))
-    withResource(new RapidsUcxStreamingChunkController(512L, 512L, 1,
+      new RapidsStreamingChunkController(maxInFlightMetaBytes = 0L))
+    withResource(new RapidsStreamingChunkController(512L, 512L, 1,
         maxInFlightMetaBytes = 64L)) { ctrl =>
       Seq(-1, 65).foreach { n =>
         intercept[IllegalArgumentException](ctrl.tryAcquireCredit(1L, 0L, n))
       }
-      withResource(new UcxPartitionFrameCoalescer[TrackedResource](1, 512L, 512L)) { c =>
+      withResource(new StreamingPartitionFrameCoalescer[TrackedResource](1, 512L, 512L)) { c =>
         ctrl.dispatchWithCredit(1L, c.flush(atEnd = true).get, 0L) { (end, lease) =>
           withResource(Seq[AutoCloseable](end, lease)) { _ =>
             assertResult(20L)(ctrl.totalMetaBytesInFlight)
@@ -162,7 +163,7 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
     test(s"parked acquireCredit waiter observes $action") {
       val pool = Executors.newSingleThreadExecutor()
       val poll = if (action == "cancel") 100L else 60000L
-      try withResource(new RapidsUcxStreamingChunkController(1024L, 1536L, 2, poll)) { ctrl =>
+      try withResource(new RapidsStreamingChunkController(1024L, 1536L, 2, poll)) { ctrl =>
         val held = ctrl.acquireCredit(1L, 1024L, 0L)
         val blocked = new CompletableFuture[Thread]()
         val cancelled = new AtomicBoolean()
@@ -201,12 +202,12 @@ class RapidsUcxStreamingChunkControllerSuite extends AnyFunSuite {
 
   test("cancellation, timeout, fail, and dispatchWithCredit closeOnExcept safety") {
     val fakeClock = new AtomicLong(0L)
-    withResource(new RapidsUcxStreamingChunkController(
+    withResource(new RapidsStreamingChunkController(
         512L, 512L, 1, 5L, () => fakeClock.addAndGet(TimeUnit.MILLISECONDS.toNanos(20L)))) { c =>
       intercept[IllegalArgumentException](c.tryAcquireCredit(1L, 513L))
       val held = c.acquireCredit(1L, 0L, 100L)
       assert(c.tryAcquireCredit(1L, 0L).isEmpty)
-      def frame(size: Long) = UcxStreamingFrame(0, Array(chunk(size)), Array(0L), size, 44, false)
+      def frame(size: Long) = StreamingFrame(0, Array(chunk(size)), Array(0L), size, 44, false)
       val tFrame = frame(512L)
       intercept[TimeoutException](c.dispatchWithCredit(1L, tFrame, timeoutMs = 30L)((_, _) => ()))
       assertResult(1)(tFrame.chunks.head.payload.closes.get())
