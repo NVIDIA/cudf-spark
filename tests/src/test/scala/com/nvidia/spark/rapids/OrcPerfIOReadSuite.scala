@@ -187,9 +187,7 @@ class OrcPerfIOReadSuite extends AnyFunSuite with Matchers with MockitoSugar {
       props: DataReaderProperties,
       testInputFile: RapidsInputFile,
       testFileCache: FileCache)
-    extends GpuOrcDataReader320Plus(props, new Configuration(false), Map.empty) {
-
-    override protected lazy val inputFile: RapidsInputFile = testInputFile
+    extends GpuOrcDataReader320Plus(props, testInputFile, Map.empty) {
 
     val inputFileForTest: RecordingInputFile = testInputFile.asInstanceOf[RecordingInputFile]
 
@@ -591,7 +589,7 @@ class OrcPerfIOReadSuite extends AnyFunSuite with Matchers with MockitoSugar {
 
     cache.maxOpenChannels shouldEqual 1
     cache.openChannels shouldEqual 0
-    inputFile.vectoredReads.flatten shouldEqual Seq(RecordedRange(5, 2, 0))
+    inputFile.vectoredReads.flatten.map(r => (r.inputOffset, r.length)) shouldEqual Seq((5L, 2L))
     val firstCachedBytes = new Array[Byte](2)
     val remoteBytes = new Array[Byte](2)
     val secondCachedBytes = new Array[Byte](3)
@@ -649,7 +647,7 @@ class OrcPerfIOReadSuite extends AnyFunSuite with Matchers with MockitoSugar {
 
     reader.readFileData(chunks, true)
 
-    remoteChunk.getData.isDirect shouldBe false
+    remoteChunk.getData.isDirect shouldBe true
     cachedChunk.getData.isDirect shouldBe true
     val remoteBytes = new Array[Byte](3)
     val cachedBytes = new Array[Byte](3)

@@ -33,7 +33,7 @@ SHIM_COMMENT = re.compile(r'/\*\*\* spark-rapids-shim-json-lines\s*\n(.*?)\n'
 SourceVariant = namedtuple('SourceVariant', 'logical_path physical_path selectors')
 SourceSelection = namedtuple('SourceSelection',
                              'logical_path physical_path introduced_at selector_kind ancestry_path')
-VERSIONED_PATH = re.compile(r'^spark[0-9]{3}(?:[a-z][a-z0-9]*)?$')
+VERSIONED_PATH = re.compile(r'^spark[0-9]{3,4}(?:[a-z][a-z0-9]*)?$')
 SOURCE_LANGUAGE_PATH = re.compile(r'^(?:java|scala(?:-[0-9]+\.[0-9]+)?)$')
 
 
