@@ -59,8 +59,8 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     GpuSparkScanAccess.dataBytes(GpuSparkScanAccess.tasks(scan))
 
   private def regroup(scan: Scan, decide: (Long, Long) => Long) =
-    GpuSparkBatch.regroup(scan, GpuSparkScanAccess.toBatch(scan),
-      split => decide(listedOf(scan), split))
+    TaskGroupPlanner.regroup(scan, GpuSparkScanAccess.toBatch(scan),
+      () => (_, tasks, split) => decide(GpuSparkScanAccess.dataBytes(tasks), split))
 
   private def groupsOf(parts: Array[InputPartition]) =
     parts.toSeq.map(p => GpuSparkScanAccess.taskGroup(p))
@@ -118,7 +118,8 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
         val tasks = GpuSparkScanAccess.tasks(scan).asScala.toSeq
         val expected = (listedOf(scan) + tasks.size * 4096L) / 7
         val original = GpuSparkScanAccess.splitSize(scan)
-        assert(GpuSparkBatch.fileSplitBytes(spark, tasks ++ tasks, original) == expected)
+        val policy = TaskGroupingPolicy.SPARK_ADAPTIVE
+        assert(policy.splitSize(spark, (tasks ++ tasks).asJava, original) == expected)
         val atTarget = GpuSparkScanAccess.planInputPartitions(scan,
           GpuSparkScanAccess.toBatch(scan), expected)
         val actual = gpuPartitions(gpu)
@@ -133,15 +134,15 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
   }
 
   test("the adaptive target respects Spark's open cost floor and maximum partition size") {
-    val tasks = GpuSparkScanAccess.tasks(scanOf(spark.table("local.db.t"))).asScala
+    val tasks = GpuSparkScanAccess.tasks(scanOf(spark.table("local.db.t")))
     withSqlConf("spark.sql.files.openCostInBytes" -> "4096",
         "spark.sql.files.maxPartitionBytes" -> "65536") {
       withSqlConf("spark.sql.files.minPartitionNum" -> "100000") {
-        assert(GpuSparkBatch.fileSplitBytes(spark, tasks, 1L) == 4096L)
+        assert(TaskGroupingPolicy.SPARK_ADAPTIVE.splitSize(spark, tasks, 1L) == 4096L)
       }
       withSqlConf("spark.sql.files.minPartitionNum" -> "1") {
-        assert(GpuSparkBatch.fileSplitBytes(spark, tasks, 1L) == 65536L)
-        assert(GpuSparkBatch.fileSplitBytes(spark, Nil, 1024L) == 1024L)
+        assert(TaskGroupingPolicy.SPARK_ADAPTIVE.splitSize(spark, tasks, 1L) == 65536L)
+        assert(TaskGroupingPolicy.SPARK_ADAPTIVE.splitSize(spark, Nil.asJava, 1024L) == 1024L)
       }
     }
   }
@@ -200,7 +201,7 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
 
   test("a session-level split size does not keep Iceberg's groups") {
     withSqlConf("spark.sql.iceberg.read.split-size" -> (64 * kb).toString) {
-      assert(regroup(scanOf(spark.table("local.db.t")), (_, split) => split / 2).isDefined)
+      assert(regroup(scanOf(spark.table("local.db.t")), (_, split) => split / 2).isPresent)
     }
   }
 
@@ -209,8 +210,8 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     // A split-size read option keeps Iceberg's groups, but the scan is still recorded.
     assert(GpuSparkScan.sizable(
       scanOf(spark.read.option("split-size", (64 * kb).toString).table("local.db.t"))))
-    assert(GpuSparkBatch.withoutDeletes(scanOf(spark.table("local.db.t"))))
-    assert(!GpuSparkBatch.withoutDeletes(scanOf(spark.table("local.db.mor"))))
+    assert(TaskGroupPlanner.withoutDeletes(scanOf(spark.table("local.db.t"))))
+    assert(!TaskGroupPlanner.withoutDeletes(scanOf(spark.table("local.db.mor"))))
     withSqlConf("spark.sql.iceberg.planning.preserve-data-grouping" -> "true") {
       val scan = scanOf(spark.table("local.db.t"))
       assert(!GpuSparkScanAccess.groupingKeyType(scan).fields().isEmpty,
@@ -222,7 +223,7 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
   test("Iceberg's groups are kept when there is nothing to regroup by or it is not safe") {
     val notAsked: (Long, Long) => Long = (_, _) => fail("the decision must not be asked")
     def table = scanOf(spark.table("local.db.t"))
-    val cases: Seq[(String, () => Option[Array[InputPartition]])] = Seq(
+    val cases: Seq[(String, () => java.util.Optional[Array[InputPartition]])] = Seq(
       "no learned split" -> (() => regroup(table, (_, split) => split)),
       "a failing decision" -> (() =>
         regroup(table, (_, _) => throw new IllegalStateException("history store down"))),
@@ -230,7 +231,7 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
         scanOf(spark.read.option("SPLIT-SIZE", (64 * kb).toString).table("local.db.t")),
         notAsked)))
     for ((name, run) <- cases) {
-      assert(run().isEmpty, name)
+      assert(!run().isPresent, name)
     }
   }
 
