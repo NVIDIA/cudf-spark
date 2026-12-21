@@ -204,7 +204,10 @@ def _suite_header_info(source, package, name, bases, mixins=(), *, require_setti
     by_mixin = bool(mixins and any(trait in mixins for trait in with_traits))
     if not (by_base or by_mixin):
         return None
-    if companion and (not by_mixin or "SharedSuite" not in with_traits):
+    is_shared = "SharedSuite" in with_traits
+    if is_shared and not companion:
+        return None
+    if companion and (not by_mixin or not is_shared):
         return None
     if "." in declaration[1] and not companion:
         return None

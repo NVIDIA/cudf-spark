@@ -1789,11 +1789,12 @@ def test_impact_zero():
                     })
 
     def test_versioned_shared_spark_suites_target_their_own_settings(self):
-        # Versioned SharedSuite wrappers are not helper_tests entries; avoid literal
-        # suite names here because affected_suites greps the repo for external refs.
+        # Avoid literal full suite names here because affected_suites greps the repo
+        # for external refs.
         repo = source.HERE.parents[2]
         package = "org.apache.spark.sql.rapids.suites"
         base = self.init_catalog_repo()
+        helper_tests = json.loads((repo / select_impact.DB_RULES_PATH).read_text())["helper_tests"]
         cluster_impact = runpy.run_path(str(source.HERE / "select-impact.py"))["cluster_impact"]
         wrappers = {
             p.relative_to(repo).as_posix(): p.read_text()
@@ -1803,6 +1804,17 @@ def test_impact_zero():
         }
         shim_dirs = {Path(path).parts[3] for path in wrappers}
         self.assertTrue({"spark340", "spark420"} <= shim_dirs, sorted(shim_dirs))
+        expected_shims = {
+            ("spark340", "Rapids" + "FileMetadataStructRowIndex" + "Suite"): [
+                ["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"],
+            ],
+            ("spark420", "Rapids" + "SimpleMetricView" + "Suite"): [
+                ["2.13", "420"],
+            ],
+        }
+        self.assertTrue(
+            set(expected_shims) <= {(Path(p).parts[3], Path(p).stem) for p in wrappers},
+            sorted(wrappers))
         seed = self.commit_from(base, {
             **wrappers,
             ".github/workflows/databricks-ci/test_source.py": Path(__file__).read_text(),
@@ -1813,21 +1825,17 @@ def test_impact_zero():
                                  lambda m: m[1] + ("false" if m[2] == "true" else "true"), wrapper)
                 self.assertNotEqual(changed, wrapper)
                 edited = self.commit_from(seed, {path: changed})
+                self.assertEqual(self.git("--literal-pathspecs", "diff", "--name-only",
+                                          seed, edited, "--", *helper_tests), path)
                 self.assertFalse(cluster_impact([os.fsencode(path)], repo=self.root, merge=edited))
                 result = self.plan(seed, edited)
                 self.assertEqual(
                     {k: v for k, v in result.items() if k != "unit_shims"},
                     {"unit": [f"{package}.{Path(path).stem}"], "integration": {}},
                 )
-                if '"spark":["420"]' in wrapper and '"carryForward":"all"' in wrapper:
-                    self.assertEqual(result["unit_shims"], [["2.13", "420"]])
-                elif '"spark":["340","350","400","420"]' in wrapper and '"carryForward":"all"' in wrapper:
-                    self.assertEqual(
-                        result["unit_shims"],
-                        [["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"]],
-                    )
-                else:
-                    self.assertTrue(result.get("unit_shims"), path)
+                key = (Path(path).parts[3], Path(path).stem)
+                self.assertIn(key, expected_shims, f"Missing expected unit_shims mapping for {path}")
+                self.assertEqual(result["unit_shims"], expected_shims[key])
 
     def test_ut_shared_and_versioned_companions(self):
         base = self.init_catalog_repo()
@@ -1901,6 +1909,19 @@ def test_impact_zero():
         ):
             with self.subTest(fallback=label):
                 self.assertEqual(self.plan(seed, self.commit_from(seed, changes)), full_ut)
+        # Versioned SharedSuite wrappers need their own SuiteTestSettings companion too:
+        # dropping it (or adding a companion-less wrapper) fails safe to full UT on that shim.
+        new_metric = path.format("spark420", "NewMetricFooSuite")
+        versioned_full_ut = {"unit": None, "integration": {}, "unit_shims": [["2.13", "420"]]}
+        for label, changes in (
+            ("versioned missing companion",
+             {metric: files[metric].split("object MetricFooSuite")[0]}),
+            ("versioned new missing companion",
+             {new_metric: wrapper("NewMetricFooSuite", "FooSuite", ["420"])
+                 .split("object NewMetricFooSuite")[0]}),
+        ):
+            with self.subTest(fallback=label):
+                self.assertEqual(self.plan(seed, self.commit_from(seed, changes)), versioned_full_ut)
         self.assertEqual(self.plan(seed, self.commit_from(seed, {
             shared: edit[shared], "sql-plugin/src/main/scala/Prod.scala": "object Prod",
         })), self.full)

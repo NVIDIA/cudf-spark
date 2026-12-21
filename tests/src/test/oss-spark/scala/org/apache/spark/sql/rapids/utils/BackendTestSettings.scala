@@ -274,6 +274,8 @@ object BackendTestSettings {
   }
 
   def shouldRun(settings: BackendTestSettings, suiteName: String, testName: String): Boolean = {
+    require(settings != null,
+      s"$suiteName returned null suiteSettings (override with def, not val)")
     val v = settings.shouldRun(suiteName, testName)
 
     if (!v) {

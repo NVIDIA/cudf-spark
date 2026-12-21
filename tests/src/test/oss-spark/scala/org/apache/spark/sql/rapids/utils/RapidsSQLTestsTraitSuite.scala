@@ -40,6 +40,14 @@ class RapidsSQLTestsTraitSuite extends QueryTest with RapidsSQLTestsTrait {
     assert(error.getMessage.contains("suiteSettings"))
   }
 
+  test("null suiteSettings fails with a clear message") {
+    val error = intercept[IllegalArgumentException] {
+      BackendTestSettings.shouldRun(null, "ValSettingsSuite", "inherited case")
+    }
+    assert(error.getMessage.contains("ValSettingsSuite"))
+    assert(error.getMessage.contains("override with def, not val"))
+  }
+
   test("shared settings register their own suite and preserve explicit exclusions") {
     val settings = new SuiteTestSettings[RapidsSQLTestsTraitSuite](strictGpuValidation = false) {
       suite.exclude("excluded", ADJUST_UT("exclusion for the registration test"))

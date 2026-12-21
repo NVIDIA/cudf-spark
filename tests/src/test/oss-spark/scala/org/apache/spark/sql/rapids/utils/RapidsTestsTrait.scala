@@ -19,7 +19,7 @@ package org.apache.spark.sql.rapids.utils
 import java.io.File
 import java.util.TimeZone
 
-import com.nvidia.spark.rapids.{ ExprChecksImpl, GpuOverrides, GpuProjectExec, ProjectExprContext, TestStats, TypeEnum, TypeSig}
+import com.nvidia.spark.rapids.{ExprChecksImpl, GpuCpuBridgeExpression, GpuOverrides, GpuProjectExec, ProjectExprContext, TestStats, TypeEnum, TypeSig}
 import org.apache.commons.io.{FileUtils => fu}
 import org.apache.commons.math3.util.Precision
 import org.scalactic.TripleEqualsSupport.Spread
@@ -364,8 +364,17 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
         case p: GpuProjectExec => p
       }
       if (projectTransformer.size == 1) {
-        TestStats.offloadRapidsUnitNumber += 1
-        logInfo("Offload to native backend in the test.\n")
+        val bridgedExprs = projectTransformer.head.expressions.flatMap(_.collect {
+          case bridge: GpuCpuBridgeExpression => bridge.cpuExpression
+        })
+        if (bridgedExprs.isEmpty) {
+          TestStats.offloadRapidsUnitNumber += 1
+          logInfo("Offload to native backend in the test.\n")
+        } else {
+          logInfo("Partially bridged to CPU in the test.\n")
+          shouldNotFallback(
+            s"GpuCpuBridgeExpression for $expression (${bridgedExprs.mkString(", ")})")
+        }
       } else {
         logInfo("Not supported in native backend, fall back to vanilla spark in the test.\n")
         shouldNotFallback(s"missing GpuProjectExec for $expression")
@@ -433,7 +442,7 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
     false
   }
 
-  def shouldNotFallback(): Unit = shouldNotFallback("")
+  final def shouldNotFallback(): Unit = shouldNotFallback("")
 
   def shouldNotFallback(reason: String): Unit = {
     TestStats.offloadRapids = false
