@@ -248,8 +248,14 @@ object BatchWithPartitionDataUtils {
    * ]
    * }}}
    *
+   * @param partitionRowData      Ordered per-partition row counts and partition values.
+   * @param partSchema            Spark schema of the partition columns.
+   * @param maxGpuColumnSizeBytes Maximum allowed byte size per variable-width GPU column in a
+   *                              single output batch.
    * @return An array of batches, containing (row counts, partition values) pairs,
    *         such that each batch's size is less than column size limit.
+   * @throws IllegalArgumentException if any single non-null variable-width partition value (or
+   *                                  nested struct child) exceeds `maxGpuColumnSizeBytes`.
    */
   def splitPartitionDataIntoGroups(
       partitionRowData: Array[PartitionRowData],

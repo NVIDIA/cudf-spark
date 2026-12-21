@@ -76,6 +76,15 @@ case class IcebergPartitionedFile(
 
   def sparkPartitionedFile: PartitionedFile = sparkPartitionedFile(InternalRow.empty)
 
+  /**
+   * Converts this Iceberg file split into a Spark [[PartitionedFile]] with the given partition
+   * values attached.
+   *
+   * @param partitionValues Spark internal row of partition values matching the base Parquet
+   *                        reader's `partitionSchema`.
+   * @return Spark [[PartitionedFile]] spanning this file's split range (or the entire file when
+   *         `split` is `None`) with `partitionValues` attached.
+   */
   def sparkPartitionedFile(partitionValues: InternalRow): PartitionedFile = {
     split match {
       case Some((start, length)) =>
@@ -162,11 +171,23 @@ case class GpuIcebergParquetReaderConf(
  * A pushed field can be absent from a file's constants after partition spec evolution. That file
  * gets a null placeholder in the partition slot, and the field is resolved from the Parquet file
  * by the post-processor as before.
+ *
+ * @param fields          Ordered top-level Iceberg fields from `expectedSchema` pushed into the
+ *                        base Parquet reader's `partitionSchema` because at least one file in the
+ *                        task provides a value for them in its constants map.
+ * @param partitionSchema Spark `StructType` corresponding 1-to-1 with `fields` and passed to the
+ *                        base Parquet reader. All fields are marked nullable so files lacking a
+ *                        constant for a slot after partition spec evolution can supply `null`.
  */
 private[iceberg] final class IcebergPartitionProjection private (
     fields: Seq[Types.NestedField],
     val partitionSchema: StructType) {
 
+  /**
+   * Returns whether any fields are pushed into `partitionSchema`.
+   *
+   * @return `true` if no fields are pushed; `false` otherwise.
+   */
   def isEmpty: Boolean = fields.isEmpty
 
   private lazy val partitionParquetFields: Seq[ShadedType] =
@@ -175,14 +196,35 @@ private[iceberg] final class IcebergPartitionProjection private (
   private def activeFieldIds(constants: JMap[Integer, _]): Set[Int] =
     fields.iterator.map(_.fieldId()).filter(constants.containsKey(_)).toSet
 
-  /** Values are already in Spark's internal form; `GpuScalar.from` handles type promotion. */
+  /**
+   * Builds the per-file `InternalRow` of partition values aligned with `partitionSchema`. Values
+   * in `constants` are already in Spark's internal representation, and `GpuScalar.from` handles
+   * type-promotion widening when the base reader materializes the partition columns.
+   *
+   * @param constants Per-file map from Iceberg field ID to Spark-internal constant value.
+   * @return `InternalRow.empty` when `isEmpty` is `true`; otherwise a `GenericInternalRow`
+   *         containing each pushed field's constant value, or `null` when absent from `constants`.
+   * @throws NullPointerException if `constants` is `null` and this projection is non-empty.
+   */
   def partitionValues(constants: JMap[Integer, _]): InternalRow = if (isEmpty) {
     InternalRow.empty
   } else {
     new GenericInternalRow(fields.map(f => constants.get(f.fieldId()): Any).toArray)
   }
 
-  /** Drops fields supplied as partition values so Parquet does not decode them. */
+  /**
+   * Drops top-level fields supplied as partition values for this file from `requiredSchema` so
+   * the Parquet reader does not decode them from the physical file.
+   *
+   * @param requiredSchema Full Iceberg schema required for reading this file (including any
+   *                       columns needed by delete filters).
+   * @param constants      Per-file map from Iceberg field ID to Spark-internal constant value.
+   * @return `requiredSchema` without the pushed fields present in `constants`, or `requiredSchema`
+   *         unchanged if no pushed field is active for this file.
+   * @throws NullPointerException if `constants` is `null` when this projection is non-empty, or if
+   *                              `requiredSchema` is `null` when at least one pushed field is
+   *                              active.
+   */
   def parquetRequiredSchema(requiredSchema: Schema, constants: JMap[Integer, _]): Schema = {
     val active = activeFieldIds(constants)
     if (active.isEmpty) {
@@ -193,8 +235,21 @@ private[iceberg] final class IcebergPartitionProjection private (
   }
 
   /**
-   * Appends the partition columns that the base reader adds after the decoded Parquet columns,
-   * so the post-processor binds them as file columns. Inactive slots get unused field IDs.
+   * Appends the shaded Parquet definitions for the partition columns that the base reader appends
+   * after the decoded Parquet columns, so [[GpuParquetReaderPostProcessor]] binds active partition
+   * columns as file columns. Inactive slots (absent from `constants` after partition spec
+   * evolution) receive optional `INT32` placeholders with fresh unused field IDs so positional
+   * column indices stay aligned while the post-processor ignores those slots.
+   *
+   * @param fileReadSchema Shaded Parquet read schema decoded from the data file.
+   * @param constants      Per-file map from Iceberg field ID to Spark-internal constant value.
+   * @return `fileReadSchema` unchanged when `isEmpty` is `true`; otherwise a new
+   *         `ShadedMessageType` with the partition columns (or unused placeholders) appended in
+   *         `partitionSchema` order.
+   * @throws NullPointerException          if `fileReadSchema` or `constants` is `null` and this
+   *                                       projection is non-empty.
+   * @throws UnsupportedOperationException if `ParquetSchemaUtil.convert` encounters a pushed
+   *                                       Iceberg type that cannot be converted to Parquet.
    */
   def postProcessorFileSchema(fileReadSchema: ShadedMessageType,
       constants: JMap[Integer, _]): ShadedMessageType = if (isEmpty) {
@@ -225,7 +280,16 @@ private[iceberg] final class IcebergPartitionProjection private (
       (fileReadSchema.getFields.asScala ++ appended).asJava)
   }
 
-  /** Removes constants supplied as partition values so the post-processor reads the columns. */
+  /**
+   * Removes pushed field IDs that are active for this file from `constants` so
+   * [[GpuParquetReaderPostProcessor]] reads those columns from the batch instead of synthesizing
+   * them from constants.
+   *
+   * @param constants Per-file map from Iceberg field ID to Spark-internal constant value.
+   * @return A copy of `constants` with active pushed field IDs removed, or `constants` unchanged
+   *         if no pushed field is active for this file.
+   * @throws NullPointerException if `constants` is `null` and this projection is non-empty.
+   */
   def postProcessorConstants(constants: JMap[Integer, _]): JMap[Integer, _] = {
     val active = activeFieldIds(constants)
     if (active.isEmpty) {
@@ -239,6 +303,7 @@ private[iceberg] final class IcebergPartitionProjection private (
 }
 
 private[iceberg] object IcebergPartitionProjection {
+  /** No-op projection that pushes no fields into `partitionSchema`. */
   val empty: IcebergPartitionProjection =
     new IcebergPartitionProjection(Seq.empty, new StructType())
 
@@ -251,6 +316,19 @@ private[iceberg] object IcebergPartitionProjection {
       !isEmptyStruct
   }
 
+  /**
+   * Creates an [[IcebergPartitionProjection]] for all eligible top-level fields in
+   * `expectedSchema` that appear in at least one file's constants map. Row-lineage fields
+   * (inherited per row) and empty struct fields (such as `_partition` on an unpartitioned table,
+   * which Parquet cannot represent) are excluded and remain in [[GpuParquetReaderPostProcessor]].
+   *
+   * @param expectedSchema Iceberg schema expected by the scan.
+   * @param fileConstants  Per-file constants maps for all files assigned to the reader task.
+   * @return [[empty]] if no eligible field appears in `fileConstants`; otherwise a projection
+   *         covering all matching fields in `expectedSchema` order.
+   * @throws NullPointerException if `expectedSchema`, `fileConstants`, or any map in
+   *                              `fileConstants` is `null`.
+   */
   def create(
       expectedSchema: Schema,
       fileConstants: Iterable[JMap[Integer, _]]): IcebergPartitionProjection = {
@@ -458,6 +536,29 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
       blocks.map(unshader.unshade).asJava)
   }
 
+  /**
+   * Reads a file's Parquet footer, projects its physical schema, filters row groups using the
+   * file's Iceberg filter, and computes file-global starting row indices when row positions or
+   * deletion vectors are required.
+   *
+   * @param file                     Iceberg Parquet file (with optional split range and filter).
+   * @param requiredSchema           Full Iceberg schema required for row-group filtering and
+   *                                 row-position/lineage detection.
+   * @param hasDeletionVector        Whether a deletion vector is applied to this file; forces a
+   *                                 physical carrier column on metadata-only reads and computes
+   *                                 file-global row indices.
+   * @param parquetRequiredSchemaOpt Optional reduced Iceberg schema to project physically from
+   *                                 Parquet (for example, after dropping fields supplied via
+   *                                 `partitionSchema`); defaults to `requiredSchema`.
+   * @return A pair `(ParquetFileInfoWithBlockMeta, ShadedMessageType)` containing the clipped
+   *         block metadata for the base Parquet reader and the shaded Parquet file read schema
+   *         for [[GpuParquetReaderPostProcessor]].
+   * @throws IllegalStateException if a filtered row group's offset cannot be matched in the full
+   *                               Parquet footer while computing file-global row indices for a
+   *                               split file.
+   * @throws java.io.IOException   if opening or reading the Parquet footer or filter metadata
+   *                               fails.
+   */
   def filterParquetBlocks(file: IcebergPartitionedFile,
       requiredSchema: Schema,
       hasDeletionVector: Boolean = false,
