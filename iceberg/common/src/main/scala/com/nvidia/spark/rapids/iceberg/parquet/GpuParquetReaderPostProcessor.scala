@@ -698,54 +698,54 @@ class GpuParquetReaderPostProcessor(
 
   private def planRowPositions(numRows: Int): RowPositionPlan = {
     if (numRows == 0) {
-      return RowPositionPlan(
+      RowPositionPlan(
         Array.empty, curBlockIndex, processedRowCount, processedBlockRowCounts)
-    }
+    } else {
+      // Predicate filtering can remove row groups, so ranges use file-global positions.
+      val positionRanges = new ArrayBuffer[(Long, Int)]
 
-    // Predicate filtering can remove row groups, so ranges use file-global positions.
-    val positionRanges = new ArrayBuffer[(Long, Int)]
+      // Advance state in locals and commit only after position materialization succeeds.
+      // process() restores the matching snapshot when withRetryNoSplit retries a later allocation.
+      var localBlockIndex = curBlockIndex
+      var localProcessedRowCount = processedRowCount
+      var localProcessedBlockRowCounts = processedBlockRowCounts
 
-    // Advance state in locals and commit only after position materialization succeeds.
-    // process() restores the matching snapshot when withRetryNoSplit retries a later allocation.
-    var localBlockIndex = curBlockIndex
-    var localProcessedRowCount = processedRowCount
-    var localProcessedBlockRowCounts = processedBlockRowCounts
+      var curBlockRowCount = parquetInfo.blocks(localBlockIndex).getRowCount
+      var curBlockRowStart = parquetInfo.blocksFirstRowIndices(localBlockIndex)
+      var curBlockRowEnd = curBlockRowStart + curBlockRowCount
+      var curRowPos = curBlockRowStart + localProcessedRowCount - localProcessedBlockRowCounts
 
-    var curBlockRowCount = parquetInfo.blocks(localBlockIndex).getRowCount
-    var curBlockRowStart = parquetInfo.blocksFirstRowIndices(localBlockIndex)
-    var curBlockRowEnd = curBlockRowStart + curBlockRowCount
-    var curRowPos = curBlockRowStart + localProcessedRowCount - localProcessedBlockRowCounts
+      var remainingRows = numRows
+      while (remainingRows > 0) {
+        while (curRowPos >= curBlockRowEnd) {
+          localBlockIndex += 1
+          localProcessedBlockRowCounts += curBlockRowCount
+          curRowPos = parquetInfo.blocksFirstRowIndices(localBlockIndex)
 
-    var remainingRows = numRows
-    while (remainingRows > 0) {
-      while (curRowPos >= curBlockRowEnd) {
-        localBlockIndex += 1
-        localProcessedBlockRowCounts += curBlockRowCount
-        curRowPos = parquetInfo.blocksFirstRowIndices(localBlockIndex)
+          curBlockRowCount = parquetInfo.blocks(localBlockIndex).getRowCount
+          curBlockRowStart = parquetInfo.blocksFirstRowIndices(localBlockIndex)
+          curBlockRowEnd = curBlockRowStart + curBlockRowCount
+        }
 
-        curBlockRowCount = parquetInfo.blocks(localBlockIndex).getRowCount
-        curBlockRowStart = parquetInfo.blocksFirstRowIndices(localBlockIndex)
-        curBlockRowEnd = curBlockRowStart + curBlockRowCount
+        val rangeLength = Math.min(remainingRows.toLong, curBlockRowEnd - curRowPos).toInt
+        if (positionRanges.nonEmpty &&
+            positionRanges.last._1 + positionRanges.last._2 == curRowPos) {
+          val (start, length) = positionRanges.last
+          positionRanges(positionRanges.length - 1) = (start, length + rangeLength)
+        } else {
+          positionRanges += ((curRowPos, rangeLength))
+        }
+        curRowPos += rangeLength
+        localProcessedRowCount += rangeLength
+        remainingRows -= rangeLength
       }
 
-      val rangeLength = Math.min(remainingRows.toLong, curBlockRowEnd - curRowPos).toInt
-      if (positionRanges.nonEmpty &&
-          positionRanges.last._1 + positionRanges.last._2 == curRowPos) {
-        val (start, length) = positionRanges.last
-        positionRanges(positionRanges.length - 1) = (start, length + rangeLength)
-      } else {
-        positionRanges += ((curRowPos, rangeLength))
-      }
-      curRowPos += rangeLength
-      localProcessedRowCount += rangeLength
-      remainingRows -= rangeLength
+      RowPositionPlan(
+        positionRanges.toArray,
+        localBlockIndex,
+        localProcessedRowCount,
+        localProcessedBlockRowCounts)
     }
-
-    RowPositionPlan(
-      positionRanges.toArray,
-      localBlockIndex,
-      localProcessedRowCount,
-      localProcessedBlockRowCounts)
   }
 
   private def materializePositionPlan(
@@ -793,7 +793,7 @@ class GpuParquetReaderPostProcessor(
     }
   }
 
-  private[iceberg] def checkRowIdRange(firstRowId: Long): Unit = {
+  private def checkRowIdRange(firstRowId: Long): Unit = {
     if (currentMaxRowPosition < 0 && currentRowPositions != null &&
         currentRowPositions.getRowCount > 0) {
       // Native row indices are emitted in file order, so the last retained row has the maximum

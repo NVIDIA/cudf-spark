@@ -50,6 +50,11 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColu
  */
 class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
 
+  private lazy val supportsRowLineageInheritance: Boolean = {
+    val majorMinor = IcebergProvider.detectedVersion.split("\\.").take(2).mkString(".")
+    Set("1.10", "1.11").contains(majorMinor)
+  }
+
   private def createBlockMetaData(rowCount: Long): BlockMetaData = {
     val block = new BlockMetaData()
     block.setRowCount(rowCount)
@@ -124,9 +129,11 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
     // withRetryNoSplit catches it and reruns the whole block; snapshot/restore must reset
     // position counters back to their pre-block values so the rerun uses 500..799, not
     // 800..1099.
+    RmmSpark.getAndResetNumRetryThrow(1)
     RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
       RmmSpark.OomInjectionType.GPU.ordinal, 1)
     withResource(processor.process(emptyBatch(300))) { batch =>
+      assert(RmmSpark.getAndResetNumRetryThrow(1) == 1)
       assert(batch.numRows() == 300)
       assertColumnRange(batch, offset + 500L)
     }
@@ -135,6 +142,7 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
     // successful 300-row call would leave them. If the snapshot/restore double-restored or
     // failed to re-advance, the next batch's start would be wrong.
     withResource(processor.process(emptyBatch(200))) { batch =>
+      assert(RmmSpark.getAndResetNumRetryThrow(1) == 0)
       assert(batch.numRows() == 200)
       assertColumnRange(batch, offset + 800L)
     }
@@ -145,10 +153,76 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
   }
 
   test("Inherited row ID counters survive a retry when a later action OOMs") {
-    val majorMinor = IcebergProvider.detectedVersion.split("\\.").take(2).mkString(".")
-    assume(Set("1.10", "1.11").contains(majorMinor),
+    assume(supportsRowLineageInheritance,
       "The selected Iceberg runtime does not support row lineage inheritance")
     assertCountersSurviveRetry(ShimUtils.rowIdFieldId(), "_row_id", offset = 1000L)
+  }
+
+  test("Shared _row_id and _pos counters survive a retry after positions are cached") {
+    assume(supportsRowLineageInheritance,
+      "The selected Iceberg runtime does not support row lineage inheritance")
+    val rowIdFieldId = ShimUtils.rowIdFieldId()
+    val rowPosId = MetadataColumns.ROW_POSITION.fieldId()
+    val firstRowId = 1000L
+    val parquetSchema = new ShadedMessageType("test", Seq.empty[ShadedType].asJava)
+    val expectedSchema = new Schema(
+      Types.NestedField.optional(rowIdFieldId, "_row_id", Types.LongType.get()),
+      Types.NestedField.optional(rowPosId, "_pos", Types.LongType.get())
+    )
+
+    val blockRowCounts = Seq(500L, 400L)
+    val blocks = blockRowCounts.map(createBlockMetaData)
+    val firstRowIndices = blockRowCounts.scanLeft(500L)(_ + _).dropRight(1)
+    val parquetInfo = ParquetFileInfoWithBlockMeta(
+      filePath = new Path("/test/file.parquet"),
+      blocks = blocks,
+      partValues = InternalRow.empty,
+      schema = ShimUtils.getParquetUnshader().unshade(parquetSchema),
+      readSchema = StructType(Seq.empty),
+      dateRebaseMode = null,
+      timestampRebaseMode = null,
+      hasInt96Timestamps = false,
+      blocksFirstRowIndices = firstRowIndices
+    )
+    val constants = new JHashMap[Integer, Any]()
+    constants.put(rowIdFieldId, firstRowId)
+    val processor = new GpuParquetReaderPostProcessor(
+      parquetInfo, constants, expectedSchema, parquetSchema, Map.empty)
+
+    def emptyBatch(rows: Int): ColumnarBatch =
+      new ColumnarBatch(Array.empty[SparkColumnVector], rows)
+
+    def assertColumnRange(batch: ColumnarBatch, colIdx: Int, expectedStart: Long): Unit = {
+      val column = batch.column(colIdx).asInstanceOf[GpuColumnVector]
+      withResource(column.copyToHost()) { hostCol =>
+        val base = hostCol.getBase
+        var i = 0
+        while (i < batch.numRows()) {
+          assert(base.getLong(i) == expectedStart + i)
+          i += 1
+        }
+      }
+    }
+
+    // Skip 1 GPU allocation (getRowPositions' RangeSequence output, which caches
+    // currentRowPositions and commits counters), then OOM on the next GPU allocation while
+    // computing _row_id.
+    RmmSpark.getAndResetNumRetryThrow(1)
+    RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+      RmmSpark.OomInjectionType.GPU.ordinal, 1)
+    withResource(processor.process(emptyBatch(300))) { batch =>
+      assert(RmmSpark.getAndResetNumRetryThrow(1) == 1)
+      assert(batch.numRows() == 300)
+      assertColumnRange(batch, 0, firstRowId + 500L)
+      assertColumnRange(batch, 1, 500L)
+    }
+
+    withResource(processor.process(emptyBatch(200))) { batch =>
+      assert(RmmSpark.getAndResetNumRetryThrow(1) == 0)
+      assert(batch.numRows() == 200)
+      assertColumnRange(batch, 0, firstRowId + 800L)
+      assertColumnRange(batch, 1, 800L)
+    }
   }
 
   test("FetchRowPosition retries range metadata allocation across a row-group gap") {
@@ -197,9 +271,11 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
 
     // Skip output and starts allocations, then fail the ends metadata allocation.
     // Position counters must remain unchanged until the whole column is generated.
+    RmmSpark.getAndResetNumRetryThrow(1)
     RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
       RmmSpark.OomInjectionType.GPU.ordinal, 2)
     withResource(processor.process(emptyBatch(batchRows))) { batch =>
+      assert(RmmSpark.getAndResetNumRetryThrow(1) == 1)
       assertPositions(batch,
         (500L until 500L + rowsPerFullBlock) ++
           (secondBlockStart until secondBlockStart + rowsPerFullBlock))
@@ -207,6 +283,7 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
 
     // Verify that the successful retry committed the counters exactly once.
     withResource(processor.process(emptyBatch(50))) { batch =>
+      assert(RmmSpark.getAndResetNumRetryThrow(1) == 0)
       assertPositions(batch,
         secondBlockStart + rowsPerFullBlock until secondBlockStart + rowsPerFullBlock + 50L)
     }
