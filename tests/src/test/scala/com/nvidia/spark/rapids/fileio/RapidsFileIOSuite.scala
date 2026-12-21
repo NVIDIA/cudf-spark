@@ -640,6 +640,31 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       }
     }
 
+    test(s"a partitioned $format write constructs FileIO lazily once per task and closes on end") {
+      withTempPath { root =>
+        Files.createDirectories(root.toPath)
+        val conf = new SparkConf()
+          .set(prefix + "impl", classOf[TaskConstructedNonSerializableFileIO].getName)
+          .set(prefix + "recordDir", root.getPath)
+        val data = new File(root, "data").getPath
+        withGpuSparkSession(spark =>
+          spark.range(0, 12, 1, 2)
+            .selectExpr("id", "cast(id % 3 as int) as p")
+            .write.partitionBy("p").format(format).save(data), conf)
+        val constructed = root.listFiles().filter(_.getName.startsWith("constructed-"))
+        assert(constructed.length == 2)
+        val closed = root.listFiles().filter(_.getName.startsWith("closed-"))
+        assert(closed.length == 2)
+        val partDirs = new File(data).listFiles().filter(_.getName.startsWith("p="))
+        assert(partDirs.length == 3)
+        assert(new File(root, "write").isFile)
+        val actual = withCpuSparkSession(spark =>
+          spark.read.format(format).load(data)
+            .collect().map(r => (r.getLong(0), r.getInt(1))).sorted.toSeq)
+        assert(actual == (0L until 12L).map(i => (i, (i % 3).toInt)))
+      }
+    }
+
     test(s"a $format write closes FileIO before commitTask so close failure aborts cleanly") {
       withTempPath { root =>
         Files.createDirectories(root.toPath)
