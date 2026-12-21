@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright (c) 2026, NVIDIA CORPORATION.
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<!--
+  GSM (GpuShuffleManager) map output store: ingest, per-partition compression,
+  compressed-memory LRU and disk drain. Java only, no Spark plugin or shuffle manager code.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.nvidia</groupId>
+        <artifactId>cudf-spark-parent_2.13</artifactId>
+        <version>27.02.0-SNAPSHOT</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>cudf-spark-gpu-shuffle</artifactId>
+    <name>GpuShuffleManager (GSM) store</name>
+    <version>27.02.0-SNAPSHOT</version>
+
+    <properties>
+        <rapids.module>gpu-shuffle</rapids.module>
+    </properties>
+
+    <dependencies>
+        <!-- HostMemoryBuffer, PinnedMemoryPool, PageableMemoryPool, NvtxRange. -->
+        <dependency>
+            <groupId>com.nvidia</groupId>
+            <artifactId>${cudf-spark-jni.artifactId}</artifactId>
+            <version>${cudf-spark-jni.version}</version>
+            <classifier>${jni.classifier}</classifier>
+            <scope>provided</scope>
+        </dependency>
+        <!-- Netty ByteBuf, Spark's network utils, Dropwizard metrics, lz4-java and zstd-jni:
+             all supplied by the Spark the store runs in. -->
+        <dependency>
+            <groupId>org.apache.spark</groupId>
+            <artifactId>spark-core_${scala.binary.version}</artifactId>
+            <version>${spark.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.scalatest</groupId>
+            <artifactId>scalatest_${scala.binary.version}</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>net.alchim31.maven</groupId>
+                <artifactId>scala-maven-plugin</artifactId>
+                <configuration>
+                    <release conf.combine="override">8</release>
+                    <target combine.self="override"/>
+                    <addJavacArgs conf.combine="override">-Xlint:all,-serial,-path,-try,-processing,-deprecation,-rawtypes,-unchecked,-cast,-static</addJavacArgs>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.rat</groupId>
+                <artifactId>apache-rat-plugin</artifactId>
+            </plugin>
+            <!-- Classpath for bench/run-write-bench.sh, written by every build of this module. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>bench-classpath</id>
+                        <phase>process-test-classes</phase>
+                        <goals>
+                            <goal>build-classpath</goal>
+                        </goals>
+                        <configuration>
+                            <outputFile>${project.build.directory}/bench.classpath</outputFile>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- disable surefire as we are using scalatest only -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <skipTests>true</skipTests>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.scalatest</groupId>
+                <artifactId>scalatest-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>
