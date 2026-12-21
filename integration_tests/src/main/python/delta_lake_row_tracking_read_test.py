@@ -16,7 +16,8 @@ import json
 
 import pytest
 
-from asserts import (assert_cpu_and_gpu_are_equal_collect_with_capture,
+from asserts import (assert_consistent_gpu_cpu_behavior,
+                     assert_cpu_and_gpu_are_equal_collect_with_capture,
                      assert_gpu_fallback_collect, collect_plan_nodes, plan_metric)
 from conftest import spark_jvm
 from delta_lake_utils import (ROW_TRACKING_COLUMN_NAME_KEYS, delta_meta_allow,
@@ -244,6 +245,28 @@ def test_delta_row_tracking_metadata_filter_not_pushed(row_tracking_table):
 
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         query, conf=_CONF, require_non_empty=True, gpu_plan_assertion=check_pushdown)
+
+
+def test_delta_row_tracking_rejects_reserved_row_index_column(spark_tmp_path):
+    path = spark_tmp_path + "/delta"
+    row_index_column = "_tmp_metadata_row_index"
+
+    def setup(spark):
+        (spark.range(1, numPartitions=1).toDF(row_index_column).write.format("delta")
+         .option("delta.enableRowTracking", "true")
+         .option("delta.enableDeletionVectors", "false")
+         .save(path))
+
+    with_cpu_session(setup)
+
+    def query(spark):
+        return (spark.read.format("delta").load(path)
+                .select(row_index_column, "_metadata.row_id").collect())
+
+    assert_consistent_gpu_cpu_behavior(
+        query, conf=_CONF,
+        error_message=f"{row_index_column} is a reserved column name that cannot be read "
+        "in combination with _metadata.row_index column.")
 
 
 @pytest.mark.parametrize("unsupported", ["file_path", "row_index", "chunked", "multithreaded"])
