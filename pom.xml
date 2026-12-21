@@ -2257,6 +2257,27 @@ This will force full Scala code rebuild in downstream modules.
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.6.1</version>
+                <!-- parent-pom only executions -->
+                <inherited>false</inherited>
+                <executions>
+                    <execution>
+                        <!-- check_deprecation_policy.py in scalastyle-all-modules reads the Scala
+                             compiler from the local repository. The root project verifies before any
+                             module resolves it, so fetch it here for clean repositories. -->
+                        <id>fetch-deprecation-policy-compiler</id>
+                        <phase>package</phase>
+                        <goals><goal>get</goal></goals>
+                        <configuration>
+                            <skip>${maven.scalastyle.skip}</skip>
+                            <artifact>org.scala-lang:scala-compiler:${scala.version}</artifact>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-antrun-plugin</artifactId>
                 <!-- parent-pom only executions -->
                 <inherited>false</inherited>
