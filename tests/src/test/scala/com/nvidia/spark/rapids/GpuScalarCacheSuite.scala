@@ -158,13 +158,13 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     val cached = lookup(7, IntegerType)
     assert(cached.getScalarHandle != 0)
     val late = withResource(GpuScalarCache.get(IntegerType, 8) {
-      val device = Cuda.getDevice
-      var selected = device + 1
+      var selected = Cuda.getDevice + 1
       GpuScalarCache.shutdown { id =>
         selected = id
         throw new IllegalStateException("Simulated unavailable device")
       }
-      assert(selected == device && cached.getScalarHandle == 0)
+      assert(selected == Cuda.getDevice && cached.getScalarHandle == 0)
+      GpuScalarCache.initialize(4) // The pending miss must not refill a detached LRU.
       Scalar.fromInt(8)
     })(identity)
     assert(late.getScalarHandle == 0)
