@@ -605,7 +605,7 @@ def test_to_timestamp_am_pm_without_hour_corrected():
         (None, None),
     ]
     expressions = [
-        "{}({}, '{}')".format(operator, column, spark_format)
+        f"{operator}({column}, '{spark_format}')"
         for operator, _, _ in am_pm_parsing_operators
         for column, spark_format in [("am_pm", "a"), ("minute_second", "mm:ss a")]
     ]
@@ -632,7 +632,7 @@ def test_to_timestamp_am_pm_without_hour_corrected_ansi_invalid(
     def fun(spark):
         nonlocal gpu_plan_verified
         df = spark.createDataFrame([(invalid,)], "a string") \
-            .selectExpr("{}(a, '{}')".format(operator, fmt))
+            .selectExpr(f"{operator}(a, '{fmt}')")
         if spark.conf.get("spark.rapids.sql.enabled") == "true":
             spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback.assertContains(
                 df._jdf, gpu_expression)
@@ -667,7 +667,7 @@ def test_to_timestamp_am_pm_without_hour_corrected_ansi_valid():
         (None, None),
     ]
     expressions = [
-        "{}({}, '{}')".format(operator, column, spark_format)
+        f"{operator}({column}, '{spark_format}')"
         for operator, _, _ in am_pm_parsing_operators
         for column, spark_format in [("am_pm", "a"), ("minute_second", "mm:ss a")]
     ]
@@ -708,13 +708,14 @@ def test_am_pm_without_hour_formatting(parser_policy):
     ("11:11 PM", "mm:ss a"),
 ], ids=["a", "mm_ss_a"])
 @pytest.mark.parametrize('incompat_date_formats', [False, True], ids=idfn)
-def test_to_timestamp_am_pm_without_hour_exception_fallback(
-        incompat_date_formats, input_str, spark_format, operator, cpu_expression):
+@pytest.mark.parametrize('parser_policy', ["LEGACY", "EXCEPTION"], ids=idfn)
+def test_to_timestamp_am_pm_without_hour_policy_fallback(
+        parser_policy, incompat_date_formats, input_str, spark_format, operator, cpu_expression):
     assert_gpu_fallback_collect(
         lambda spark: spark.createDataFrame([(input_str,), (None,)], "a string")
-            .selectExpr("{}(a, '{}')".format(operator, spark_format)),
+            .selectExpr(f"{operator}(a, '{spark_format}')"),
         cpu_expression,
-        {'spark.sql.legacy.timeParserPolicy': 'EXCEPTION',
+        {'spark.sql.legacy.timeParserPolicy': parser_policy,
          'spark.rapids.sql.incompatibleDateFormats.enabled': incompat_date_formats,
          'spark.rapids.sql.expression.cpuBridge.enabled': False})
 

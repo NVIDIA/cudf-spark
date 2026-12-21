@@ -23,7 +23,7 @@ import org.scalatest.BeforeAndAfterAll
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{DataFrame, FileUtils => SparkFileUtils, SparkSession}
-import org.apache.spark.sql.functions.{col, hash, lit, sum, to_timestamp, when}
+import org.apache.spark.sql.functions.{col, count, lit, to_timestamp, when}
 import org.apache.spark.sql.rapids.GpuGetTimestamp
 
 /**
@@ -93,7 +93,7 @@ class ToTimestampAmPmPerfSuite
   private def aggregate(spark: SparkSession, perfCase: PerfCase): DataFrame = {
     val parsed = to_timestamp(col(perfCase.inputColumn), perfCase.sparkFormat)
     spark.read.parquet(path.getCanonicalPath)
-      .agg(sum(hash(parsed)).alias("hash_sum"))
+      .agg(count(parsed).alias("parsed_count"))
   }
 
   private def assertGpuTimestampParser(query: DataFrame): Unit = {
@@ -109,8 +109,8 @@ class ToTimestampAmPmPerfSuite
     val start = System.nanoTime()
     val result = query.collect()
     val elapsed = System.nanoTime() - start
-    assert(result.length === 1 && !result.head.isNullAt(0),
-      s"${perfCase.name} did not fully consume the parsed timestamps")
+    assert(result.length === 1 && result.head.getLong(0) === numRows,
+      s"${perfCase.name} did not parse every input as a non-null timestamp")
     elapsed
   }
 
