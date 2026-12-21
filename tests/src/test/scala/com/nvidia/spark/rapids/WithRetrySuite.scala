@@ -373,6 +373,31 @@ class WithRetrySuite
     assert(closed)
   }
 
+  test("cached producer closes drained batches when a later chunk fails") {
+    var nextIndex = 0
+    var closed = false
+    val producer = new GpuDataProducer[Table] {
+      override def hasNext: Boolean = nextIndex < 3
+
+      override def next: Table = {
+        nextIndex += 1
+        if (nextIndex == 3) {
+          throw new IllegalStateException("in tests")
+        }
+        new Table.TestBuilder().column(Array[java.lang.Long](nextIndex.toLong): _*).build()
+      }
+
+      override def close(): Unit = closed = true
+    }
+
+    val handlesBefore = SpillFramework.stores.deviceStore.numHandles
+    assertThrows[IllegalStateException] {
+      CachedGpuBatchIterator(producer, Array[DataType](LongType))
+    }
+    assert(closed)
+    assert(SpillFramework.stores.deviceStore.numHandles == handlesBefore)
+  }
+
   test("withRestoreOnRetry restores state on retry") {
     val initialValue = 5
     val increment = 5

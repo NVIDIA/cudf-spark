@@ -35,6 +35,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -56,9 +57,9 @@ public class TestSparkRapidsJarTool {
       Map<String, byte[]> rapidsEntries = entries(
           "Rapids-Plugin", "26.10.0-SNAPSHOT", new byte[] {1, 2, 3, 4});
       Map<String, byte[]> renamedEntries = entries(
-          "cuDF-Plugin", "26.12.0-SNAPSHOT", new byte[] {1, 2, 3, 4});
+          "cuDF-Plugin", "27.02.0-SNAPSHOT", new byte[] {1, 2, 3, 4});
       Map<String, byte[]> changedPayloadEntries = entries(
-          "cuDF-Plugin", "26.12.0-SNAPSHOT", new byte[] {1, 2, 3, 5});
+          "cuDF-Plugin", "27.02.0-SNAPSHOT", new byte[] {1, 2, 3, 5});
 
       writeJar(rapidsJar, rapidsEntries, false, 1_600_000_000_000L);
       writeJar(renamedJar, reverse(renamedEntries), true, 1_700_000_000_000L);
@@ -87,6 +88,20 @@ public class TestSparkRapidsJarTool {
       assertThrows(IOException.class, () -> title(missingManifestJar));
       assertThrows(IOException.class, () -> title(blankTitleJar));
     });
+  }
+
+  @Test
+  public void testSparkShimVersionFormattingAndOrdering() {
+    assertEquals("3.5.10 (spark3510)", SparkRapidsJarTool.formatSparkShim("spark3510"));
+    assertEquals("4.0.0-databricks-173 (spark400db173)",
+        SparkRapidsJarTool.formatSparkShim("spark400db173"));
+    assertEquals("not-a-shim", SparkRapidsJarTool.formatSparkShim("not-a-shim"));
+
+    List<String> shims = Arrays.asList(
+        "spark400db173", "spark3510", "spark400", "spark359");
+    shims.sort(SparkRapidsJarTool::compareSparkShims);
+    assertEquals(Arrays.asList(
+        "spark359", "spark3510", "spark400", "spark400db173"), shims);
   }
 
   @Test

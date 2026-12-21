@@ -19,9 +19,21 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
-import org.apache.spark.sql.rapids.suites.{RapidsConditionalExpressionSuite, RapidsDataFrameTungstenSuite}
+import org.apache.spark.sql.rapids.suites._
 
 class RapidsTestSettings extends BackendTestSettings {
+  override def strictGpuValidation: Boolean = true
+
   enableSuite[RapidsConditionalExpressionSuite]
   enableSuite[RapidsDataFrameTungstenSuite]
+  enableSuite[RapidsDatasetUnpivotSuite]
+  enableSuite[RapidsSubqueryHintPropagationSuite]
+  enableSuite[RapidsOptimizeExpandQuerySuite]
+  enableSuite[RapidsPushDownJoinThroughUnionSuite]
+  enableSuite[RapidsInlineTableParsingImprovementsSuite]
+  enableSuite[RapidsLateralColumnAliasSuite]
+  enableSuite[RapidsParametersSuite]
+  enableSuite[RapidsSQLFunctionSuite]
+  enableSuite[RapidsSimpleMetricViewSuite]
+  enableSuite[RapidsStringLiteralCoalescingSuite]
 }

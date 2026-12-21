@@ -127,22 +127,19 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
     case _ => true
   }
 
-  private def areGpuStringToDecimalScalesSupported(
+  private def decimalCastTargetsSatisfy(
       fromType: DataType,
-      toType: DataType): Boolean = (fromType, toType) match {
-    case (StringType, to: DecimalType) =>
-      // CastStrings performs Int arithmetic between the parsed exponent and the cuDF scale.
-      // Limit the scale to Spark's decimal precision range so extreme, but otherwise valid,
-      // DecimalTypes cannot overflow that arithmetic.
-      math.abs(to.scale.toLong) <= DecimalType.MAX_PRECISION
+      toType: DataType)(
+      check: (DataType, DecimalType) => Boolean): Boolean = (fromType, toType) match {
+    case (_, to: DecimalType) => check(fromType, to)
     case (ArrayType(from, _), ArrayType(to, _)) =>
-      areGpuStringToDecimalScalesSupported(from, to)
+      decimalCastTargetsSatisfy(from, to)(check)
     case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
-      areGpuStringToDecimalScalesSupported(fromKey, toKey) &&
-          areGpuStringToDecimalScalesSupported(fromValue, toValue)
+      decimalCastTargetsSatisfy(fromKey, toKey)(check) &&
+          decimalCastTargetsSatisfy(fromValue, toValue)(check)
     case (from: StructType, to: StructType) =>
       from.zip(to).forall { case (fromField, toField) =>
-        areGpuStringToDecimalScalesSupported(fromField.dataType, toField.dataType)
+        decimalCastTargetsSatisfy(fromField.dataType, toField.dataType)(check)
       }
     case _ => true
   }
@@ -153,13 +150,27 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
     areGpuDecimalScalesSupported(fromType) &&
         areGpuDecimalScalesSupported(toType) &&
         areGpuDecimalScaleChangesSupported(fromType, toType) &&
-        areGpuStringToDecimalScalesSupported(fromType, toType)
+        decimalCastTargetsSatisfy(fromType, toType) {
+          case (StringType | FloatType | DoubleType, to) =>
+            GpuCast.isNativeDecimalTargetSupported(to)
+          case (_, to) => to.precision > 0
+        }
   }
+
+  // Spark can return different results for compact and BigDecimal-backed inputs when
+  // casting to precision zero. GPU-to-row conversions, including the bridge, can change
+  // the input's representation, so let Spark run the input plan as well as the cast.
+  private[rapids] lazy val requiresCpuDecimalInputs: Boolean =
+    !decimalCastTargetsSatisfy(fromType, toType) {
+      case (_: DecimalType, to) => to.precision > 0
+      case _ => true
+    }
 
   override def isBridgeCompatible: Boolean = {
     super.isBridgeCompatible &&
         areGpuDecimalScalesSupported(fromType) &&
-        areGpuDecimalScalesSupported(toType)
+        areGpuDecimalScalesSupported(toType) &&
+        !requiresCpuDecimalInputs
   }
 
   override def isTimeZoneSupported: Boolean = {
@@ -185,7 +196,7 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
       willNotWorkOnGpu(s"Casting child type $fromDataType to $toDataType is not supported")
     }
     if (depth == 0 && !isGpuDecimalCastSupported(fromDataType, toDataType)) {
-      willNotWorkOnGpu(s"Casting $fromDataType to $toDataType requires decimal scale arithmetic " +
+      willNotWorkOnGpu(s"Casting $fromDataType to $toDataType uses a decimal type or scale " +
           "that is not supported on the GPU")
     }
 
@@ -363,6 +374,25 @@ class CastOptions(
 }
 
 object GpuCast {
+  // Use Spark for nonpositive precision. The JNI conversions also require scales in [-38, 38].
+  private[rapids] def isNativeDecimalTargetSupported(decimalType: DecimalType): Boolean =
+    decimalType.precision > 0 && math.abs(decimalType.scale.toLong) <= DecimalType.MAX_PRECISION
+
+  private def hasFloatingPointToDecimalCast(from: DataType, to: DataType): Boolean =
+    (from, to) match {
+      case (FloatType | DoubleType, _: DecimalType) => true
+      case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
+        hasFloatingPointToDecimalCast(fromElement, toElement)
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+        hasFloatingPointToDecimalCast(fromKey, toKey) ||
+            hasFloatingPointToDecimalCast(fromValue, toValue)
+      case (fromStruct: StructType, toStruct: StructType) =>
+        fromStruct.zip(toStruct).exists { case (fromField, toField) =>
+          hasFloatingPointToDecimalCast(fromField.dataType, toField.dataType)
+        }
+      case _ => false
+    }
+
   private val BIG_DECIMAL_LONG_MIN = BigDecimal(Long.MinValue)
   private val BIG_DECIMAL_LONG_MAX = BigDecimal(Long.MaxValue)
 
@@ -1728,7 +1758,8 @@ case class GpuCast(
         timeZoneId = timeZoneId)
 
   // when ansi mode is enabled, some cast expressions can throw exceptions on invalid inputs
-  override def hasSideEffects: Boolean = super.hasSideEffects || {
+  override def hasSideEffects: Boolean = super.hasSideEffects ||
+      (ansiMode && GpuCast.hasFloatingPointToDecimalCast(child.dataType, dataType)) || {
     (child.dataType, dataType) match {
       case (StringType, _) if ansiMode => true
       case (TimestampType, ByteType | ShortType | IntegerType) if ansiMode => true

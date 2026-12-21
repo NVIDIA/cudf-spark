@@ -18,26 +18,43 @@ package org.apache.iceberg.io
 
 import java.util.function.{BiFunction, Consumer, Supplier}
 
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.SpillableColumnarBatch
 import org.apache.iceberg.{DataFile, DeleteFile, PartitionSpec, StructLike}
 import org.apache.iceberg.relocated.com.google.common.collect.Lists
 import org.apache.iceberg.spark.source.GpuSparkFileWriterFactory
 import org.apache.iceberg.util.CharSequenceSet
 
-private[io] abstract class GpuClusteredWriter[R] extends
+private[io] trait GpuPartitioningWriter[R] extends
     PartitioningWriter[SpillableColumnarBatch, R] {
   protected def newWriter(partitionSpec: PartitionSpec, partition: StructLike):
       FileWriter[SpillableColumnarBatch, R]
   protected def addResult(result: R): Unit
   protected def aggregatedResult(): R
+  protected def createDelegate(
+      writerFactory: BiFunction[PartitionSpec, StructLike, FileWriter[SpillableColumnarBatch, R]],
+      resultConsumer: Consumer[R],
+      resultSupplier: Supplier[R]): PartitioningWriter[SpillableColumnarBatch, R]
 
-  private val delegate: PartitioningWriter[SpillableColumnarBatch, R] =
-    new GpuClusteredWriterBridge[SpillableColumnarBatch, R](
+  private var batchHandedOff = false
+
+  private lazy val delegate: PartitioningWriter[SpillableColumnarBatch, R] =
+    createDelegate(
       new BiFunction[PartitionSpec, StructLike, FileWriter[SpillableColumnarBatch, R]] {
         override def apply(
             partitionSpec: PartitionSpec,
-            partition: StructLike): FileWriter[SpillableColumnarBatch, R] =
-          newWriter(partitionSpec, partition)
+            partition: StructLike): FileWriter[SpillableColumnarBatch, R] = {
+          val writer = newWriter(partitionSpec, partition)
+          new FileWriter[SpillableColumnarBatch, R] {
+            override def write(row: SpillableColumnarBatch): Unit = {
+              batchHandedOff = true
+              writer.write(row)
+            }
+            override def length(): Long = writer.length()
+            override def result(): R = writer.result()
+            override def close(): Unit = writer.close()
+          }
+        }
       },
       new Consumer[R] {
         override def accept(result: R): Unit = addResult(result)
@@ -50,7 +67,16 @@ private[io] abstract class GpuClusteredWriter[R] extends
       batch: SpillableColumnarBatch,
       partitionSpec: PartitionSpec,
       partition: StructLike): Unit = {
-    delegate.write(batch, partitionSpec, partition)
+    batchHandedOff = false
+    try {
+      delegate.write(batch, partitionSpec, partition)
+    } catch {
+      case t: Throwable =>
+        if (!batchHandedOff) {
+          batch.safeClose(t)
+        }
+        throw t
+    }
   }
 
   override def close(): Unit = {
@@ -59,6 +85,16 @@ private[io] abstract class GpuClusteredWriter[R] extends
 
   override def result(): R = {
     delegate.result()
+  }
+}
+
+private[io] abstract class GpuClusteredWriter[R] extends GpuPartitioningWriter[R] {
+  override protected def createDelegate(
+      writerFactory: BiFunction[PartitionSpec, StructLike, FileWriter[SpillableColumnarBatch, R]],
+      resultConsumer: Consumer[R],
+      resultSupplier: Supplier[R]): PartitioningWriter[SpillableColumnarBatch, R] = {
+    new GpuClusteredWriterBridge[SpillableColumnarBatch, R](
+      writerFactory, resultConsumer, resultSupplier)
   }
 }
 

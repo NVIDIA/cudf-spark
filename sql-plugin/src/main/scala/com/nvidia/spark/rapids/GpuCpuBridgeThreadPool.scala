@@ -114,16 +114,15 @@ object GpuCpuBridgeThreadPool extends Logging {
    * Get the thread pool size, either from config override or calculated from task slots.
    */
   private def getThreadPoolSize: Int = {
-    val rapidsConf = new RapidsConf(SparkEnv.get.conf)
-    
+    val sparkConf = SparkEnv.get.conf
+
     // Check for explicit override first
-    rapidsConf.getCpuBridgeThreadPoolSize match {
+    RapidsConf.CPU_BRIDGE_THREAD_POOL_SIZE.get(sparkConf) match {
       case Some(overrideSize) =>
         logInfo(s"Using CPU bridge thread pool size override: $overrideSize")
-        overrideSize
+        overrideSize.toInt
       case None =>
         // Use default calculation based on task slots
-        val sparkConf = SparkEnv.get.conf
         // Use the Rapids plugin's method to estimate cores, which considers executor cores
         val estimatedCores = RapidsPluginUtils.estimateCoresOnExec(sparkConf)
         val taskSlots = sparkConf.getInt("spark.task.cpus", 1)

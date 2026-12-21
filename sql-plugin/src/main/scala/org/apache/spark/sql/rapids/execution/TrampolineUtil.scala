@@ -18,6 +18,8 @@ package org.apache.spark.sql.rapids.execution
 
 import java.util.concurrent.{ExecutorService, ScheduledExecutorService, ThreadPoolExecutor}
 
+import scala.collection.mutable.ArrayBuffer
+
 import org.apache.hadoop.conf.Configuration
 import org.json4s.JsonAST
 
@@ -47,6 +49,9 @@ import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.util.{ShutdownHookManager, ThreadUtils, Utils}
 
 object TrampolineUtil {
+  /** `text` redacted by `spark.sql.redaction.string.regex`. */
+  def redact(text: String): String = Utils.redact(SQLConf.get.stringRedactionPattern, text)
+
   def doExecuteBroadcast[T](child: SparkPlan): Broadcast[T] = child.doExecuteBroadcast()
 
   def isSupportedRelation(mode: BroadcastMode): Boolean =
@@ -189,6 +194,22 @@ object TrampolineUtil {
 
   def getSparkConf(spark: SparkSession): SQLConf = {
     spark.sessionState.conf
+  }
+
+  def getPrefixedSqlConfs(conf: SQLConf, prefixes: String*): Seq[(String, String)] = {
+    val settings = conf.settings
+    settings.synchronized {
+      val matched = ArrayBuffer.empty[(String, String)]
+      val iter = settings.entrySet().iterator()
+      while (iter.hasNext) {
+        val entry = iter.next()
+        val key = entry.getKey
+        if (prefixes.exists(key.startsWith)) {
+          matched += ((key, entry.getValue))
+        }
+      }
+      matched.toSeq
+    }
   }
 
   def setExecutorEnv(sc: SparkContext, key: String, value: String): Unit = {

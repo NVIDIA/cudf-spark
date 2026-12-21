@@ -43,6 +43,12 @@ warm_cli_plugins() (
     else
         goals+=("$dependency_plugin:help")
     fi
+    if [[ "${WARM_PREMERGE:-false}" == true ]]; then
+        # Maven 3.8.2 in spark-build uses these plugin versions during clean install.
+        goals+=(org.apache.maven.plugins:maven-clean-plugin:2.5:help
+                org.apache.maven.plugins:maven-resources-plugin:2.6:help
+                org.apache.maven.plugins:maven-dependency-plugin:2.8:help)
+    fi
     if [[ "$SCALA_VER" == 2.12 ]]; then
         # The install matrix generates a wrapper. Running the goal also resolves its scripts ZIP.
         wrapper_dir=$(mktemp -d "${TMPDIR:-/tmp}/maven-wrapper.XXXXXXXX") || exit $?

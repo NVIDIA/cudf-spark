@@ -21,6 +21,7 @@ import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, CompiledExpression}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.ProjectAstTestUtils.collectExpressions
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import org.mockito.Mockito.{doThrow, mock, times, verify, when}
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -29,10 +30,12 @@ import org.apache.spark.sql.catalyst.expressions.{Abs, Attribute, AttributeRefer
   Expression, NamedExpression}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuAbs, GpuAdd, GpuBitwiseAnd, GpuGreatest, GpuMultiply,
-  GpuSubtract, GpuUnaryMinus}
+  GpuSubtract, GpuUnaryMinus, GpuUnaryPositive}
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
-import org.apache.spark.sql.types.{ByteType, DataType, DoubleType, FloatType, IntegerType,
-  LongType, ShortType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, ByteType, DataType, DateType,
+  Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType,
+  TimestampType}
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.TaskCompletionListener
 
 class GpuProjectAstJitSuite extends AnyFunSuite {
@@ -963,8 +966,358 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
         }
       }
     }
-
   }
 
+  test("post-CSE Project backend summary counts mixed backends and honors explain modes") {
+    val left = reference(0, IntegerType)
+    val right = reference(1, IntegerType)
+    val third = reference(2, IntegerType)
+    val fourth = reference(3, IntegerType)
+    val shared = GpuAdd(left, right, failOnError = false)()
+    val expressions = Seq(
+      alias(GpuGreatest(Seq(shared, third)), "first"),
+      alias(GpuGreatest(Seq(shared, fourth)), "second"))
 
+    val conf = projectConf()
+    val tiered = bindProject(expressions, Seq(left, right, third, fourth), conf)
+    // Tier 0 has 1 shared JIT expression (+ forwarded refs); tier 1 has 2 regular outputs.
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 1, legacyAst = 0, regular = 2))(
+      GpuAstJitExpression.countFinalBackends(tiered.exprTiers))
+
+    conf.setConfString(RapidsConf.EXPLAIN.key, "NONE")
+    assertResult("")(
+      GpuBindReferences.formatFinalProjectAstExplanation(tiered, conf, enableAstJit = true))
+
+    conf.setConfString(RapidsConf.EXPLAIN.key, "NOT_ON_GPU")
+    val notOnGpu = GpuBindReferences.formatFinalProjectAstExplanation(
+      tiered, conf, enableAstJit = true)
+    assertResult("  SUMMARY ast_jit=1 legacy_ast=0 regular=2\n")(notOnGpu)
+
+    conf.setConfString(RapidsConf.EXPLAIN.key, "ALL")
+    val all = GpuBindReferences.formatFinalProjectAstExplanation(tiered, conf, enableAstJit = true)
+    assert(all.startsWith("  SUMMARY ast_jit=1 legacy_ast=0 regular=2\n"), all)
+    assert(all.contains("TIER 0"), all)
+    assert(all.contains("TIER 1"), all)
+
+    // Mixed JIT, legacy AST, and regular GPU in a single tier.
+    val jitNode = wrapOutputs(Seq(alias(GpuAdd(left, right, failOnError = false)(), "j"))).head
+    val legacyNode = GpuProjectAstExpression.wrap(
+      alias(GpuSubtract(GpuAdd(left, right, failOnError = false)(), third,
+        failOnError = false)(), "l"))
+    val regularNode = alias(GpuGreatest(Seq(left, right)), "r")
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 1, legacyAst = 1, regular = 1))(
+      GpuAstJitExpression.countFinalBackends(Seq(Seq(jitNode, legacyNode, regularNode))))
+  }
+
+  test("post-CSE Project backend count skips intermediate pass-throughs but counts final ones") {
+    val forwarded = alias(boundRef(0, IntegerType), "forwarded")
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 0, legacyAst = 0, regular = 1))(
+      GpuAstJitExpression.countFinalBackends(Seq(Seq(forwarded), Seq(forwarded))))
+  }
+
+  test("post-CSE Project backend summary isolates explain emission conditions") {
+    val left = reference(0, IntegerType)
+    val right = reference(1, IntegerType)
+    val third = reference(2, IntegerType)
+    val floatLeft = reference(0, FloatType)
+    val floatRight = reference(1, FloatType)
+    val floatThird = reference(2, FloatType)
+
+    def explain(
+        tiered: GpuTieredProject,
+        mode: String,
+        enableAstJit: Boolean = true): String = {
+      val conf = projectConf(jit = enableAstJit, legacy = true)
+      conf.setConfString(RapidsConf.EXPLAIN.key, mode)
+      GpuBindReferences.formatFinalProjectAstExplanation(tiered, conf, enableAstJit)
+    }
+
+    // Regular-only: silent under NOT_ON_GPU, emits summary and tier details under ALL.
+    val regularOnly = bindProject(
+      Seq(alias(GpuGreatest(Seq(left, right)), "r")), Seq(left, right), projectConf())
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 0, legacyAst = 0, regular = 1))(
+      GpuAstJitExpression.countFinalBackends(regularOnly.exprTiers))
+    assertResult("")(explain(regularOnly, "NOT_ON_GPU"))
+    val regularAll = explain(regularOnly, "ALL")
+    assert(regularAll.startsWith("  SUMMARY ast_jit=0 legacy_ast=0 regular=1\n"), regularAll)
+    assert(regularAll.contains("TIER 0"), regularAll)
+
+    // Empty projection isolates the `all` guard when hasAstOrJit is false and tierDetails is empty.
+    val emptyProject = GpuTieredProject(Seq(Seq.empty))
+    assertResult("")(explain(emptyProject, "NOT_ON_GPU"))
+    assertResult("  SUMMARY ast_jit=0 legacy_ast=0 regular=0\n")(explain(emptyProject, "ALL"))
+
+    // Non-JIT float legacy AST isolates legacyAst > 0 without producing unselected-JIT details.
+    val legacyExpr = GpuProjectAstExpression.wrap(
+      alias(GpuSubtract(GpuAdd(floatLeft, floatRight, failOnError = false)(), floatThird,
+        failOnError = false)(), "legacy"))
+    val legacyOnly = bindProject(
+      Seq(legacyExpr), Seq(floatLeft, floatRight, floatThird), projectConf(legacy = true))
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 0, legacyAst = 1, regular = 0))(
+      GpuAstJitExpression.countFinalBackends(legacyOnly.exprTiers))
+    assertResult("  SUMMARY ast_jit=0 legacy_ast=1 regular=0\n")(
+      explain(legacyOnly, "NOT_ON_GPU", enableAstJit = true))
+    assertResult("  SUMMARY ast_jit=0 legacy_ast=1 regular=0\n")(
+      explain(legacyOnly, "NOT_ON_GPU", enableAstJit = false))
+
+    // Unselected JIT candidate isolates tierDetails.nonEmpty when hasAstOrJit is false.
+    val unselectedJit = bindProject(
+      Seq(alias(GpuGreatest(Seq(GpuAdd(left, right, failOnError = false)(), third)), "g")),
+      Seq(left, right, third), projectConf(tiered = false))
+    assertResult(GpuAstJitExpression.BackendCounts(jit = 0, legacyAst = 0, regular = 1))(
+      GpuAstJitExpression.countFinalBackends(unselectedJit.exprTiers))
+    val unselectedNotOnGpu = explain(unselectedJit, "NOT_ON_GPU", enableAstJit = true)
+    assert(unselectedNotOnGpu.startsWith("  SUMMARY ast_jit=0 legacy_ast=0 regular=1\n"),
+      unselectedNotOnGpu)
+    assert(unselectedNotOnGpu.contains("TIER 0"), unselectedNotOnGpu)
+    assert(unselectedNotOnGpu.contains("final backend: the regular GPU projection"),
+      unselectedNotOnGpu)
+    assertResult("")(explain(unselectedJit, "NOT_ON_GPU", enableAstJit = false))
+  }
+
+  test("AST JIT guards unsupported leaf types and converts null string and decimal literals") {
+    assert(!GpuBoundReference(0, BinaryType, nullable = true)(
+      AttributeReference("b", BinaryType)().exprId, "b").selfSupportsAstJit)
+    assert(!GpuBoundReference(0, ArrayType(IntegerType), nullable = true)(
+      AttributeReference("a", ArrayType(IntegerType))().exprId, "a").selfSupportsAstJit)
+    assert(!GpuLiteral(null, BinaryType).selfSupportsAstJit)
+    assert(GpuLiteral(null, StringType).selfSupportsAstJit)
+    assert(GpuLiteral(null, DecimalType(10, 2)).selfSupportsAstJit)
+
+    // Legacy selfConvertsToAst is capped at DECIMAL64 while AST JIT also supports DECIMAL128.
+    val maxLegacyDecType = DecimalType(Decimal.MAX_LONG_DIGITS, 2)
+    val minDec128Type = DecimalType(Decimal.MAX_LONG_DIGITS + 1, 2)
+    assert(GpuLiteral(null, maxLegacyDecType).selfConvertsToAst)
+    assert(GpuLiteral(Decimal(12345L, Decimal.MAX_LONG_DIGITS, 2), maxLegacyDecType)
+      .selfConvertsToAst)
+    assert(GpuLiteral(null, maxLegacyDecType).selfSupportsAstJit)
+    assert(!GpuLiteral(null, minDec128Type).selfConvertsToAst)
+    assert(!GpuLiteral(Decimal(BigDecimal("123.45"), Decimal.MAX_LONG_DIGITS + 1, 2),
+      minDec128Type).selfConvertsToAst)
+    assert(GpuLiteral(null, minDec128Type).selfSupportsAstJit)
+
+    // Execute literal AST JIT trees via AstJitProgram.computeTable and verify types, scales,
+    // values, and nulls across String, DECIMAL32/64/128, Date, and Timestamp.
+    val dec32Type = DecimalType(9, 2)
+    val dec64Type = DecimalType(18, 3)
+    val dec128Type = DecimalType(25, 2)
+    val dec128Expected = new java.math.BigDecimal("123456789012345678901.23")
+    val mismatchedDec32 = Decimal(1)
+    val mismatchedDec128 = Decimal(1)
+    val literalExprs = Seq(
+      GpuLiteral(null, StringType),
+      GpuLiteral(UTF8String.fromString("hello"), StringType),
+      GpuLiteral(null, dec32Type),
+      GpuLiteral(Decimal(12345, 9, 2), dec32Type),
+      GpuLiteral(mismatchedDec32, dec32Type),
+      GpuLiteral(null, dec64Type),
+      GpuLiteral(Decimal(123456789012L, 18, 3), dec64Type),
+      GpuLiteral(null, dec128Type),
+      GpuLiteral(Decimal(BigDecimal(dec128Expected), 25, 2), dec128Type),
+      GpuLiteral(mismatchedDec128, dec128Type),
+      GpuLiteral(null, DateType),
+      GpuLiteral(null, TimestampType))
+    withResource(gpuTable(
+        ColumnVector.fromBoxedInts(1, 2), ColumnVector.fromBoxedInts(3, 4))) { input =>
+      withResource(literalExprs.safeMap(_.convertToAst(Int.MaxValue).compileJit())) { compiled =>
+        withResource(AstJitProgram.compile(input, compiled: _*)) { program =>
+          withResource(program.computeTable(input)) { result =>
+            def checkAllNull(colIdx: Int, expectedType: DType): Unit = {
+              val cv = result.getColumn(colIdx)
+              assertResult(expectedType)(cv.getType)
+              withResource(cv.copyToHost()) { h =>
+                assertResult(2L)(h.getRowCount)
+                assert(h.isNull(0) && h.isNull(1))
+              }
+            }
+            checkAllNull(0, DType.STRING)
+            assertResult(DType.STRING)(result.getColumn(1).getType)
+            withResource(result.getColumn(1).copyToHost()) { h =>
+              assertResult(Seq("hello", "hello"))(Seq(h.getJavaString(0), h.getJavaString(1)))
+            }
+            checkAllNull(2, DType.create(DType.DTypeEnum.DECIMAL32, -2))
+            assertResult(DType.create(DType.DTypeEnum.DECIMAL32, -2))(result.getColumn(3).getType)
+            withResource(result.getColumn(3).copyToHost()) { h =>
+              assertResult(Seq(12345, 12345))(Seq(h.getInt(0), h.getInt(1)))
+            }
+            assertResult(DType.create(DType.DTypeEnum.DECIMAL32, -2))(result.getColumn(4).getType)
+            withResource(result.getColumn(4).copyToHost()) { h =>
+              assertResult(Seq(100, 100))(Seq(h.getInt(0), h.getInt(1)))
+            }
+            checkAllNull(5, DType.create(DType.DTypeEnum.DECIMAL64, -3))
+            assertResult(DType.create(DType.DTypeEnum.DECIMAL64, -3))(result.getColumn(6).getType)
+            withResource(result.getColumn(6).copyToHost()) { h =>
+              assertResult(Seq(123456789012L, 123456789012L))(Seq(h.getLong(0), h.getLong(1)))
+            }
+            checkAllNull(7, DType.create(DType.DTypeEnum.DECIMAL128, -2))
+            assertResult(DType.create(DType.DTypeEnum.DECIMAL128, -2))(result.getColumn(8).getType)
+            withResource(result.getColumn(8).copyToHost()) { h =>
+              assertResult(Seq(dec128Expected, dec128Expected))(
+                Seq(h.getBigDecimal(0), h.getBigDecimal(1)))
+            }
+            assertResult(DType.create(DType.DTypeEnum.DECIMAL128, -2))(result.getColumn(9).getType)
+            withResource(result.getColumn(9).copyToHost()) { h =>
+              val onePointZero = new java.math.BigDecimal("1.00")
+              assertResult(Seq(onePointZero, onePointZero))(
+                Seq(h.getBigDecimal(0), h.getBigDecimal(1)))
+            }
+            checkAllNull(10, DType.TIMESTAMP_DAYS)
+            checkAllNull(11, DType.TIMESTAMP_MICROSECONDS)
+          }
+        }
+      }
+    }
+    // Normalization must operate on a copy and reject rounding or precision overflow.
+    assertResult(0)(mismatchedDec32.scale)
+    assertResult(1L)(mismatchedDec32.toUnscaledLong)
+    assertResult(0)(mismatchedDec128.scale)
+    assertResult(1L)(mismatchedDec128.toUnscaledLong)
+    intercept[IllegalArgumentException] {
+      GpuLiteral(Decimal(123, 3, 2), DecimalType(9, 1)).convertToAst(Int.MaxValue)
+    }
+    intercept[IllegalArgumentException] {
+      GpuLiteral(Decimal(12345678, 8, 0), DecimalType(9, 2)).convertToAst(Int.MaxValue)
+    }
+
+    // Transparent wrappers pass through AST JIT without triggering compilation on their own.
+    withResource(gpuTable(
+        ColumnVector.fromBoxedInts(1, null, -5),
+        ColumnVector.fromBoxedInts(0, 0, 0))) { input =>
+      val intRef = boundRef(0, IntegerType)
+      assert(!GpuAstJitExpression.canUseAstJit(GpuKnownNotNull(intRef)))
+      assert(!GpuAstJitExpression.canUseAstJit(GpuUnaryPositive(intRef)))
+      assert(!GpuAstJitExpression.canUseAstJit(GpuAlias(intRef, "inner")()))
+      assert(!GpuAlias(BoundReference(0, IntegerType, nullable = true), "non_gpu")()
+        .supportsAstJit)
+
+      val wrapped = GpuKnownNotNull(GpuUnaryPositive(GpuAlias(
+        GpuAdd(GpuAlias(intRef, "inner_ref")(), GpuLiteral(2, IntegerType), failOnError = false)(),
+        "inner_add")()))
+      assert(GpuAstJitExpression.canUseAstJit(wrapped))
+      assert(GpuAstJitExpression.extractTopLevel(
+        wrapOutputs(Seq(alias(wrapped, "wrapped_out"))).head).isDefined)
+      assertResult(Seq(longs(3L, null, -3L)))(jitOnly(Seq(wrapped), input))
+    }
+
+    val normalizedDoubleValues: Seq[java.lang.Double] = Seq(
+      java.lang.Double.valueOf(1.5),
+      null,
+      java.lang.Double.valueOf(-2.25),
+      java.lang.Double.valueOf(Double.NaN),
+      java.lang.Double.valueOf(Double.PositiveInfinity),
+      java.lang.Double.valueOf(Double.NegativeInfinity),
+      java.lang.Double.valueOf(0.0),
+      java.lang.Double.valueOf(Double.MaxValue),
+      java.lang.Double.valueOf(-Double.MaxValue),
+      java.lang.Double.valueOf(Double.MinPositiveValue),
+      java.lang.Double.valueOf(-Double.MinPositiveValue))
+    withResource(ColumnVector.fromBoxedDoubles(normalizedDoubleValues: _*)) { doubleCol =>
+      withResource(new Table(doubleCol)) { input =>
+        val doubleRef = boundRef(0, DoubleType)
+        val normalizedDouble = GpuKnownFloatingPointNormalized(doubleRef)
+        val triggerOverNorm = TestAstJitUnaryOp(normalizedDouble, DoubleType)
+        assert(normalizedDouble.supportsAstJit)
+        assert(!GpuAstJitExpression.canUseAstJit(normalizedDouble))
+        assert(GpuAstJitExpression.canUseAstJit(triggerOverNorm))
+        assert(GpuAstJitExpression.extractTopLevel(
+          wrapOutputs(Seq(alias(triggerOverNorm, "norm_out"))).head).isDefined)
+        val expectedBits = normalizedDoubleValues.map { v =>
+          if (v == null) None else Some(java.lang.Double.doubleToRawLongBits(v))
+        }
+        withResource(GpuAstJitExpression(normalizedDouble)) { root =>
+          withResource(root.getJitProgram(Seq(root), input).computeTable(input)) { result =>
+            assertResult(DType.FLOAT64)(result.getColumn(0).getType)
+            withResource(result.getColumn(0).copyToHost()) { h =>
+              val actualBits = (0 until h.getRowCount.toInt).map { row =>
+                if (h.isNull(row)) {
+                  None
+                } else {
+                  Some(java.lang.Double.doubleToRawLongBits(h.getDouble(row)))
+                }
+              }
+              assertResult(expectedBits)(actualBits)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("AST JIT planner allows StringType outputs and guards AttributeReference inputs") {
+    val strAttr = reference(0, StringType)
+    val binAttr = reference(1, BinaryType)
+    val arrAttr = reference(2, ArrayType(IntegerType))
+    val intAttr = reference(3, IntegerType)
+
+    // StringType output gate through canUseAstJit, wrapOutputs, and multi-tier planning.
+    val strOp = TestAstJitUnaryOp(strAttr, StringType)
+    assert(GpuAstJitExpression.canUseAstJit(strOp))
+    val wrappedStr = wrapOutputs(Seq(alias(strOp, "str_out")))
+    assert(GpuAstJitExpression.extractTopLevel(wrappedStr.head).exists(_.child == strOp))
+
+    val regularStr = GpuGreatest(Seq(strAttr, GpuLiteral(UTF8String.fromString("a"), StringType)))
+    val strRegion = TestAstJitUnaryOp(GpuKnownNotNull(regularStr), StringType)
+    val tieredStr = bindProject(Seq(alias(strRegion, "str_region")), Seq(strAttr), projectConf())
+    assertResult(2)(tieredStr.exprTiers.size)
+    assert(collectExpressions[GpuGreatest](tieredStr.exprTiers.head).nonEmpty)
+    assert(GpuAstJitExpression.extractTopLevel(tieredStr.exprTiers.last.head)
+      .exists(_.child.find(_.isInstanceOf[GpuKnownNotNull]).isDefined))
+
+    // Inner GpuAlias over an unbound AttributeReference stays AST-JIT-eligible during planning.
+    val unboundAliasedAttr = GpuAlias(intAttr, "inner_attr")()
+    val unboundAliasedAdd = GpuAdd(
+      unboundAliasedAttr, GpuLiteral(2, IntegerType), failOnError = false)()
+    assert(unboundAliasedAttr.supportsAstJit)
+    assert(!GpuAstJitExpression.canUseAstJit(unboundAliasedAttr))
+    assert(GpuAstJitExpression.canUseAstJit(unboundAliasedAdd))
+    assert(GpuAstJitExpression.extractTopLevel(
+      wrapOutputs(Seq(alias(unboundAliasedAdd, "aliased_out"))).head).isDefined)
+    for (tiered <- Seq(true, false)) {
+      val bound = bindProject(
+        Seq(alias(unboundAliasedAdd, "aliased_out")), Seq(intAttr), projectConf(tiered = tiered))
+      assertResult(1)(bound.exprTiers.size)
+      assertResult(1)(collectExpressions[GpuAstJitExpression](bound.exprTiers.head).size)
+    }
+    val nonGpuChildAlias = GpuAdd(
+      GpuAlias(BoundReference(0, IntegerType, nullable = true), "non_gpu")(),
+      GpuLiteral(2, IntegerType), failOnError = false)()
+    assert(!nonGpuChildAlias.supportsAstJit)
+    assert(!GpuAstJitExpression.canUseAstJit(nonGpuChildAlias))
+    assert(GpuAstJitExpression.extractTopLevel(
+      wrapOutputs(Seq(alias(nonGpuChildAlias, "non_gpu_out"))).head).isEmpty)
+
+    // Unsupported output type is rejected even with a supported AttributeReference child.
+    val binaryOut = TestAstJitUnaryOp(strAttr, BinaryType)
+    assert(!GpuAstJitExpression.canUseAstJit(binaryOut))
+    assert(GpuAstJitExpression.extractTopLevel(
+      wrapOutputs(Seq(alias(binaryOut, "bin_out"))).head).isEmpty)
+    assert(collectExpressions[GpuAstJitExpression](
+      bindProject(Seq(alias(binaryOut, "bin_out")), Seq(strAttr), projectConf())
+        .exprTiers.flatten).isEmpty)
+
+    // Unsupported AttributeReference children are rejected even with a supported output type.
+    val overBinary = TestAstJitUnaryOp(binAttr, StringType)
+    val overArray = TestAstJitUnaryOp(arrAttr, IntegerType)
+    val overAliasedBinary = TestAstJitUnaryOp(GpuAlias(binAttr, "bin_alias")(), StringType)
+    assert(!overBinary.supportsAstJit)
+    assert(!GpuAstJitExpression.canUseAstJit(overBinary))
+    assert(GpuAstJitExpression.extractTopLevel(
+      wrapOutputs(Seq(alias(overBinary, "bin_in"))).head).isEmpty)
+    assert(!overArray.supportsAstJit)
+    assert(!GpuAstJitExpression.canUseAstJit(overArray))
+    assert(GpuAstJitExpression.extractTopLevel(
+      wrapOutputs(Seq(alias(overArray, "arr_in"))).head).isEmpty)
+    assert(!overAliasedBinary.supportsAstJit)
+    assert(!GpuAstJitExpression.canUseAstJit(overAliasedBinary))
+    assert(GpuAstJitExpression.extractTopLevel(
+      wrapOutputs(Seq(alias(overAliasedBinary, "bin_alias_in"))).head).isEmpty)
+  }
+}
+
+private case class TestAstJitUnaryOp(
+    child: Expression,
+    dataType: DataType) extends GpuUnevaluableUnaryExpression {
+  override def nullable: Boolean = child.nullable
+  override def selfSupportsAstJit: Boolean = true
+  override def selfIsAstJitOperator: Boolean = true
 }

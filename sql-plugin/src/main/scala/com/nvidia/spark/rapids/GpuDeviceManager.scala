@@ -108,8 +108,7 @@ object GpuDeviceManager extends Logging {
 
   // Never split below 100 MiB (but this is really just for testing)
   def getSplitUntilSize: Long = {
-    val conf = new RapidsConf(SQLConf.get)
-    conf.splitUntilSizeOverride
+    RapidsConf.SPLIT_UNTIL_SIZE_OVERRIDE.get(SQLConf.get)
         .getOrElse(Math.max(poolSizeLimit / 8, 100 * 1024 * 1024))
   }
 
@@ -157,9 +156,9 @@ object GpuDeviceManager extends Logging {
     addr
   }
 
-  def getGPUAddrFromResources(resources: Map[String, ResourceInformation],
-      conf: RapidsConf): Option[Int] = {
-    val sparkGpuResourceName = conf.getSparkGpuResourceName
+  private def getGPUAddrFromResources(
+      resources: Map[String, ResourceInformation],
+      sparkGpuResourceName: String): Option[Int] = {
     if (resources.contains(sparkGpuResourceName)) {
       logDebug(s"Spark resources contain: $sparkGpuResourceName")
       val addrs = resources(sparkGpuResourceName).addresses
@@ -176,10 +175,22 @@ object GpuDeviceManager extends Logging {
     }
   }
 
+  def getGPUAddrFromResources(resources: Map[String, ResourceInformation],
+      conf: RapidsConf): Option[Int] = {
+    getGPUAddrFromResources(resources, conf.getSparkGpuResourceName)
+  }
+
   // Initializes the GPU if Spark assigned one.
   // Returns either the GPU addr Spark assigned or None if Spark didn't assign one.
   def initializeGpu(resources: Map[String, ResourceInformation], conf: RapidsConf): Option[Int] = {
     getGPUAddrFromResources(resources, conf).map(setGpuDeviceAndAcquire(_))
+  }
+
+  private def initializeGpu(
+      resources: Map[String, ResourceInformation],
+      sparkConf: SparkConf): Option[Int] = {
+    getGPUAddrFromResources(resources, RapidsConf.SPARK_GPU_RESOURCE_NAME.get(sparkConf))
+      .map(setGpuDeviceAndAcquire(_))
   }
 
   def initializeGpuAndMemory(resources: Map[String, ResourceInformation],
@@ -239,13 +250,14 @@ object GpuDeviceManager extends Logging {
   def initializeFromTask(): Unit = {
     if (threadGpuInitialized.get() == false) {
       val resources = getResourcesFromTaskContext
-      val conf = new RapidsConf(SparkEnv.get.conf)
+      val sparkConf = SparkEnv.get.conf
       if (rmmTaskInitEnabled) {
-        val numCores = RapidsPluginUtils.estimateCoresOnExec(SparkEnv.get.conf)
+        val conf = new RapidsConf(sparkConf)
+        val numCores = RapidsPluginUtils.estimateCoresOnExec(sparkConf)
         initializeGpuAndMemory(resources, conf, numCores)
       } else {
         // just set the device if provided so task thread uses right GPU
-        initializeGpu(resources, conf)
+        initializeGpu(resources, sparkConf)
       }
       threadGpuInitialized.set(true)
     }
@@ -386,13 +398,6 @@ object GpuDeviceManager extends Logging {
   def rmmModeFromConf(
       conf: RapidsConf,
       features: Option[ArrayBuffer[String]] = None): Int = {
-    // Old config warning
-    val oldPoolConfKey = "spark.rapids.memory.gpu.pooling.enabled"
-    if (conf.rapidsConfMap.containsKey(oldPoolConfKey)) {
-      logWarning(s"Found '$oldPoolConfKey' is being used, but it will be ignored " +
-        s"since it is completely dropped now.")
-    }
-
     var init = conf.rmmPool match {
       case c if "default".equalsIgnoreCase(c) =>
         if (Cuda.isPtdsEnabled) {
@@ -545,7 +550,7 @@ object GpuDeviceManager extends Logging {
       // nonPinnedLimit == -1 means off-heap limit tracking is disabled (unlimited).
       // Derive a concrete total from hardware so the MT read limit is still meaningful.
       // Note: this feature is off by default
-      // (spark.rapids.sql.multiThreadedRead.memoryLimit.enabled defaults to false), so the risk
+      // (spark.cudf.sql.multiThreadedRead.memoryLimit.enabled defaults to false), so the risk
       // of this approximation affecting users is low. The
       // underlying hardware-derived calculation has known limitations — in particular, it may not
       // account correctly for spark.memory.offHeap.size in all environments (see

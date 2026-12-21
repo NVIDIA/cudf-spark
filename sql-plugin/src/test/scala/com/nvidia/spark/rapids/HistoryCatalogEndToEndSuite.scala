@@ -37,7 +37,7 @@ class HistoryCatalogEndToEndSuite extends AnyFunSuite {
     val manager = new HistoryMetricsManager
     try {
       manager.initialize(
-        configuration, "application-1", "attempt-1", "26.12.0-test", "local", catalog)
+        configuration, "application-1", "attempt-1", "27.02.0-test", "local", catalog)
       body
     } finally {
       manager.shutdown()
