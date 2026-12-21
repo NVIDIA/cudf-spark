@@ -211,11 +211,6 @@ if [ -n "$EXTRA_ENVS" ]; then
     export ${EXTRA_ENVS//','/' '}
 fi
 
-if [[ -f /databricks/DBR_VERSION ]]; then
-    echo "TEMP validation: skipping Maven build to exercise fast Databricks failure diagnostics"
-    exit 0
-fi
-
 initialize
 ./build/prepare-common-submodule.sh
 generate_dependencies
