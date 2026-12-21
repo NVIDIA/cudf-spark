@@ -440,6 +440,7 @@ def test_ignore_corrupt_files_same_partition_preserves_valid_file_rows(
 
     single_partition_conf = {
         "spark.sql.files.openCostInBytes": "0",
+        "spark.sql.files.minPartitionNum": "1",
         "spark.sql.files.maxPartitionNum": "1",
     }
     assert with_cpu_session(
