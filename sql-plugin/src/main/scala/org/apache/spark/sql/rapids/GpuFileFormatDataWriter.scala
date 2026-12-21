@@ -133,9 +133,11 @@ abstract class GpuFileFormatDataWriter(
   protected final def taskFileIO: RapidsFileIO = synchronized {
     if (cachedFileIO == null) {
       cachedFileIO = description.newFileIO(taskAttemptContext)
-      // Fallback cleanup if writer construction fails before commit()/abort()/close() runs.
-      Option(TaskContext.get()).foreach { tc =>
-        tc.addTaskCompletionListener[Unit](_ => closeFileIO())
+      if (cachedFileIO != null) {
+        // Fallback cleanup if writer construction fails before commit()/abort()/close() runs.
+        Option(TaskContext.get()).foreach { tc =>
+          tc.addTaskCompletionListener[Unit](_ => closeFileIO())
+        }
       }
     }
     cachedFileIO
