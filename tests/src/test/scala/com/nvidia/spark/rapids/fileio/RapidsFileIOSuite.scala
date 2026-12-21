@@ -34,7 +34,6 @@ import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile, RapidsOutputFile, SeekableInputStream}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
-import com.nvidia.spark.rapids.parquet.ParquetFooterUtils
 import org.apache.commons.lang3.SerializationUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, FSDataInputStream, Path, RawLocalFileSystem}
@@ -386,19 +385,56 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
   test("corrupt Parquet footer length fails bounds check before allocating") {
     withTempPath { root =>
       Files.createDirectories(root.toPath)
-      val file = new File(root, "corrupt.parquet")
-      val bytes = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
-      bytes.put(MAGIC)
-      bytes.position(32 - 8)
-      bytes.putInt(Int.MaxValue - 16)
-      bytes.put(MAGIC)
-      Files.write(file.toPath, bytes.array())
-      val path = new Path(file.toURI)
-      val inputFile = new HadoopFileIO(new Configuration()).newInputFile(path)
-      val err = intercept[RuntimeException] {
-        ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, path)
+      val fileIO = new HadoopFileIO(new Configuration())
+      for ((name, footerLen) <- Seq(
+          ("oversized.parquet", Int.MaxValue - 16),
+          ("negative.parquet", -16))) {
+        val file = new File(root, name)
+        val bytes = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+        bytes.put(MAGIC)
+        bytes.position(32 - 8)
+        bytes.putInt(footerLen)
+        bytes.put(MAGIC)
+        Files.write(file.toPath, bytes.array())
+        val path = new Path(file.toURI)
+        val err = intercept[RuntimeException] {
+          ParquetColumnarInputFile.readFooterBufferFromInputFile(fileIO.newInputFile(path), path)
+        }
+        assert(err.getMessage.contains("corrupted file"), s"footerLen=$footerLen")
       }
-      assert(err.getMessage.contains("corrupted file"))
+    }
+  }
+
+  test("Parquet footer rejects too-short, bad-magic, and encrypted PARE files") {
+    withTempPath { root =>
+      Files.createDirectories(root.toPath)
+      val fileIO = new HadoopFileIO(new Configuration())
+
+      def writeAndRead(name: String, content: Array[Byte]): RuntimeException = {
+        val file = new File(root, name)
+        Files.write(file.toPath, content)
+        val path = new Path(file.toURI)
+        intercept[RuntimeException] {
+          ParquetColumnarInputFile.readFooterBufferFromInputFile(fileIO.newInputFile(path), path)
+        }
+      }
+
+      val tooShort = writeAndRead("short.parquet", Array.fill[Byte](8)(0))
+      assert(tooShort.getMessage.contains("too small length"))
+
+      val badMagic = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+      badMagic.put(MAGIC)
+      badMagic.position(16 - 4)
+      badMagic.put("NOPE".getBytes("US-ASCII"))
+      val badMagicErr = writeAndRead("badmagic.parquet", badMagic.array())
+      assert(badMagicErr.getMessage.contains("Expected magic number"))
+
+      val encrypted = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+      encrypted.put("PARE".getBytes("US-ASCII"))
+      encrypted.position(16 - 4)
+      encrypted.put("PARE".getBytes("US-ASCII"))
+      val encryptedErr = writeAndRead("encrypted.parquet", encrypted.array())
+      assert(encryptedErr.getMessage.contains("does not support reading encrypted Parquet files"))
     }
   }
 
@@ -416,7 +452,7 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
       val expected = MAGIC ++ bytes.takeRight(footerLen + 8)
       val fileIO = new HadoopFileIO(new Configuration())
       for (prefetch <- Seq(0L, 8L, footerLen.toLong, bytes.length.toLong)) {
-        withResource(ParquetFooterUtils.readFooterBufferFromInputFile(
+        withResource(ParquetColumnarInputFile.readFooterBufferFromInputFile(
             fileIO.newInputFile(path), path, prefetch)) { buf =>
           val actual = new Array[Byte](buf.getLength.toInt)
           buf.getBytes(actual, 0, 0, actual.length)

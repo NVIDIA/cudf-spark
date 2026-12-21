@@ -29,7 +29,7 @@ import java.util.function.Function;
 import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.HostMemoryInputStream;
-import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
+import com.nvidia.spark.rapids.fileio.ColumnarInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions;
 import org.apache.iceberg.shaded.org.apache.parquet.bytes.BytesInput;
@@ -45,9 +45,9 @@ import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnChunkM
 import org.apache.iceberg.shaded.org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.iceberg.shaded.org.apache.parquet.io.ParquetDecodingException;
 
-/** Owns decoded dictionary pages loaded directly through PerfIO for one row group. */
+/** Owns decoded dictionary pages loaded directly through ColumnarInputFile for one row group. */
 public final class GpuParquetDictionaryPageReadStore implements DictionaryPageReadStore, Closeable {
-  private final RapidsInputFile inputFile;
+  private final ColumnarInputFile<?> inputFile;
   private final ParquetReadOptions options;
   private final ParquetMetadataConverter converter;
   private final GpuMetric localDictLoadTime;
@@ -59,7 +59,7 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
   private final List<ByteBuffer> buffers = new ArrayList<>();
   private final Map<ColumnPath, ColumnChunkMetaData> columns = new HashMap<>();
 
-  private GpuParquetDictionaryPageReadStore(RapidsInputFile inputFile,
+  private GpuParquetDictionaryPageReadStore(ColumnarInputFile<?> inputFile,
       ParquetReadOptions options, BlockMetaData block, GpuMetric localDictLoadTime,
       int headerReadBytes, int maxInitialReadBytes, int maxPageBytes) {
     this.inputFile = inputFile;
@@ -198,7 +198,7 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
     rangeEnd(size, offset, length);
     HostMemoryBuffer output = HostMemoryBuffer.allocate(length, false);
     try {
-      inputFile.readVectored(output, Collections.singletonList(new CopyRange(offset, length, 0)));
+      inputFile.readChunks(output, Collections.singletonList(new CopyRange(offset, length, 0)));
       return output;
     } catch (Throwable failure) {
       output.close();
@@ -231,7 +231,7 @@ public final class GpuParquetDictionaryPageReadStore implements DictionaryPageRe
    * Uses a per-file LocalGpuMetric so multithreaded scan workers do not share timer state.
    */
   public static Function<BlockMetaData, GpuParquetDictionaryPageReadStore> factory(
-      RapidsInputFile inputFile, ParquetReadOptions options, GpuMetric localDictLoadTime,
+      ColumnarInputFile<?> inputFile, ParquetReadOptions options, GpuMetric localDictLoadTime,
       int headerReadBytes, int maxInitialReadBytes, int maxPageBytes) {
     return block -> new GpuParquetDictionaryPageReadStore(inputFile, options, block,
         localDictLoadTime, headerReadBytes, maxInitialReadBytes, maxPageBytes);
