@@ -92,6 +92,71 @@ class ParquetWriterSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  test("Parquet SQL CTAS and INSERT INTO with empty struct fall back and match CPU error") {
+    val execsAllowed = Seq("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
+    val conf = new SparkConf()
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key, execsAllowed.mkString(","))
+    val shapes = Seq(
+      "if(id > 0, struct(), null)",
+      "if(id > 0, array(struct(), struct()), array())",
+      "if(id > 0, map(struct(), id), map())")
+    withGpuSparkSession(spark => {
+      shapes.zipWithIndex.foreach { case (expr, idx) =>
+        val ctasTable = s"empty_struct_ctas_$idx"
+        val insertTable = s"empty_struct_insert_$idx"
+        spark.sql(s"DROP TABLE IF EXISTS $ctasTable")
+        spark.sql(s"DROP TABLE IF EXISTS $insertTable")
+        try {
+          val ctasError = intercept[Exception] {
+            spark.sql(
+              s"CREATE TABLE $ctasTable USING parquet AS SELECT id, $expr AS c FROM range(3)")
+          }
+          assert(exceptionContains(ctasError, "Cannot write a schema with an empty group"),
+            ctasError)
+
+          val schema = spark.range(1).selectExpr("id", s"$expr AS c").schema
+          val ddl = schema.fields.map(f => s"${f.name} ${f.dataType.sql}").mkString(", ")
+          spark.sql(s"CREATE TABLE $insertTable ($ddl) USING parquet")
+          val insertError = intercept[Exception] {
+            spark.sql(s"INSERT INTO $insertTable SELECT id, $expr AS c FROM range(3)")
+          }
+          assert(exceptionContains(insertError, "Cannot write a schema with an empty group"),
+            insertError)
+        } finally {
+          spark.sql(s"DROP TABLE IF EXISTS $ctasTable")
+          spark.sql(s"DROP TABLE IF EXISTS $insertTable")
+        }
+      }
+    }, conf)
+  }
+
+  test("Parquet legacy allowEmptySchemaWrite falls back for empty struct and zero cols") {
+    assume(isSpark340OrLater,
+      "spark.sql.legacy.allowEmptySchemaWrite requires Spark 3.4+")
+    val execsAllowed = Seq("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
+    val conf = new SparkConf()
+      .set("spark.sql.legacy.allowEmptySchemaWrite", "true")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key, execsAllowed.mkString(","))
+    withGpuSparkSession(spark => {
+      withTempPath { path =>
+        val emptyStructDf = spark.range(3).selectExpr("if(id > 0, struct(), null) AS s")
+        val error = intercept[Exception] {
+          emptyStructDf.write.parquet(path.getAbsolutePath)
+        }
+        assert(exceptionContains(error, "Cannot write a schema with an empty group"), error)
+      }
+      withTempPath { path =>
+        val zeroColDf = spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(org.apache.spark.sql.Row.empty)),
+          StructType(Nil))
+        val error = intercept[Exception] {
+          zeroColDf.write.parquet(path.getAbsolutePath)
+        }
+        assert(exceptionContains(error, "Cannot write a schema with an empty group"), error)
+      }
+    }, conf)
+  }
+
   test("file metadata") {
     val tempFile = File.createTempFile("stats", ".parquet")
     try {

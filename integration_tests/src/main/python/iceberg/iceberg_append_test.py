@@ -19,13 +19,14 @@ from pyspark.sql.types import DoubleType, FloatType, LongType, StructField, Stru
 
 from asserts import assert_equal_with_local_sort, assert_gpu_and_cpu_are_equal_collect, \
     collect_data_or_exception, \
-    assert_gpu_fallback_collect, assert_gpu_fallback_write_sql, collect_plan_nodes, plan_metric
+    assert_gpu_fallback_collect, assert_gpu_fallback_write_error, assert_gpu_fallback_write_sql, \
+    collect_plan_nodes, plan_metric
 from conftest import is_iceberg_remote_catalog, is_not_utc, spark_jvm
 from data_gen import DEFAULT_DATA_GEN_LENGTH, gen_df, copy_and_update
 from iceberg import (
     assert_gpu_and_cpu_lineage_writes_are_equal, iceberg_format_versions, create_iceberg_table,
     iceberg_base_table_cols, iceberg_gens_list, get_full_table_name, iceberg_full_gens_list,
-    iceberg_write_enabled_conf, iceberg_unsupported_mark, _build_tblprops,
+    iceberg_write_enabled_conf, iceberg_unsupported_mark, _build_tblprops, _BASE_TBLPROPS_SQL,
     full_coverage_partition_transforms, assert_iceberg_files_use_codec, supports_iceberg_v3,
     ICEBERG_V3_UNSUPPORTED_REASON, supports_iceberg_row_lineage_inheritance,
     ICEBERG_ROW_LINEAGE_INHERITANCE_UNSUPPORTED_REASON, iceberg_table_properties_sql,
@@ -974,3 +975,27 @@ def test_iceberg_variant_write_fallback(spark_tmp_table_factory):
 
     assert_gpu_fallback_write_sql(
         append_data, read_data, base_table, ['AppendDataExec'], conf=conf)
+
+
+@iceberg_fast_test
+@iceberg
+@allow_non_gpu("AppendDataExec", "ExecutedCommandExec", "DataWritingCommandExec", "WriteFilesExec")
+def test_iceberg_insert_into_empty_struct(spark_tmp_table_factory):
+    exprs = [
+        "if(id > 0, struct(), null)",
+        "if(id > 0, array(struct(), struct()), array())",
+        "map(id, if(id > 0, struct(), null))",
+    ]
+    for expr in exprs:
+        def setup_table(spark, tbl, e=expr):
+            schema = spark.range(1).selectExpr("id", f"{e} AS c").schema
+            ddl = ", ".join(f"{field.name} {field.dataType.simpleString()}" for field in schema)
+            spark.sql(f"CREATE TABLE {tbl} ({ddl}) USING iceberg {_BASE_TBLPROPS_SQL}")
+        assert_gpu_fallback_write_error(
+            lambda spark, tbl, e=expr: spark.sql(
+                f"INSERT INTO {tbl} SELECT id, {e} AS c FROM range(3)"),
+            get_full_table_name(spark_tmp_table_factory),
+            ["AppendDataExec", "ExecutedCommandExec", "DataWritingCommandExec", "WriteFilesExec"],
+            "Cannot write a schema with an empty group",
+            conf=iceberg_write_enabled_conf,
+            setup_func=setup_table)

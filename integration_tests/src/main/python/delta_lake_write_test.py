@@ -91,16 +91,64 @@ _delta_confs = copy_and_update(writer_confs, delta_writes_enabled_conf,
                                 "spark.sql.legacy.parquet.int96RebaseModeInRead": "CORRECTED"})
 
 
-@delta_lake
-@allow_non_gpu(*delta_meta_allow, delta_write_fallback_allow)
-def test_delta_write_empty_struct(spark_tmp_path):
-    def write(spark):
-        df = spark.range(3).selectExpr("id", "map(id, if(id > 0, struct(), null)) AS m")
-        # A failed Delta write may leave a log directory. Give each attempt a fresh path.
-        df.write.format("delta").save(f"{spark_tmp_path}/{uuid4()}")
+_DELTA_EMPTY_STRUCT_EXPRS = [
+    ("top_level", "if(id > 0, struct(), null)"),
+    ("array_of_empty_struct", "if(id > 0, array(struct(), struct()), array())"),
+    ("map_value", "map(id, if(id > 0, struct(), null))"),
+]
 
-    assert_consistent_gpu_cpu_behavior(
-        write, _delta_confs, "Cannot write a schema with an empty group")
+_DELTA_EMPTY_STRUCT_FALLBACK_CLASSES = [
+    "ExecutedCommandExec",
+    "DataWritingCommandExec",
+    "WriteFilesExec",
+    "AtomicCreateTableAsSelectExec",
+    "AppendDataExecV1",
+    "AppendDataExec",
+]
+
+
+@delta_lake
+@allow_non_gpu(*delta_meta_allow, delta_write_fallback_allow, delta_optimized_write_fallback_allow,
+               "DataWritingCommandExec", "WriteFilesExec")
+def test_delta_write_empty_struct(spark_tmp_path):
+    for name, expr in _DELTA_EMPTY_STRUCT_EXPRS:
+        def write(spark, path, e=expr):
+            # A failed Delta write may leave a log directory. Give each attempt a fresh path.
+            spark.range(3).selectExpr("id", f"{e} AS c").write.format("delta").save(f"{path}/{uuid4()}")
+        assert_gpu_fallback_write_error(
+            write,
+            f"{spark_tmp_path}/empty_struct_{name}",
+            _DELTA_EMPTY_STRUCT_FALLBACK_CLASSES,
+            "Cannot write a schema with an empty group",
+            conf=_delta_confs)
+
+
+@delta_lake
+@allow_non_gpu(*delta_meta_allow, delta_write_fallback_allow, delta_optimized_write_fallback_allow,
+               "DataWritingCommandExec", "WriteFilesExec", "AtomicCreateTableAsSelectExec",
+               "AppendDataExecV1", "AppendDataExec")
+def test_delta_sql_write_empty_struct(spark_tmp_table_factory):
+    for _, expr in _DELTA_EMPTY_STRUCT_EXPRS:
+        assert_gpu_fallback_write_error(
+            lambda spark, tbl, e=expr: spark.sql(
+                f"CREATE TABLE {tbl} USING delta AS SELECT id, {e} AS c FROM range(3)"),
+            spark_tmp_table_factory.get(),
+            _DELTA_EMPTY_STRUCT_FALLBACK_CLASSES,
+            "Cannot write a schema with an empty group",
+            conf=_delta_confs)
+
+        def setup_insert(spark, tbl, e=expr):
+            schema = spark.range(1).selectExpr("id", f"{e} AS c").schema
+            ddl = ", ".join(f"{field.name} {field.dataType.simpleString()}" for field in schema)
+            spark.sql(f"CREATE TABLE {tbl} ({ddl}) USING delta")
+        assert_gpu_fallback_write_error(
+            lambda spark, tbl, e=expr: spark.sql(
+                f"INSERT INTO {tbl} SELECT id, {e} AS c FROM range(3)"),
+            spark_tmp_table_factory.get(),
+            _DELTA_EMPTY_STRUCT_FALLBACK_CLASSES,
+            "Cannot write a schema with an empty group",
+            conf=_delta_confs,
+            setup_func=setup_insert)
 
 
 def _physical_parquet_schema(spark, table):

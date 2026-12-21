@@ -19,11 +19,11 @@ import pytest
 import pyspark.sql.functions as F
 from pyspark.sql.types import ArrayType, BinaryType, TimestampType
 
-from asserts import (assert_consistent_gpu_cpu_behavior,
-                     assert_cpu_and_gpu_are_equal_collect_with_capture,
+from asserts import (assert_cpu_and_gpu_are_equal_collect_with_capture,
                      assert_equal_with_local_sort, assert_gpu_and_cpu_are_equal_collect,
                      assert_gpu_fallback_collect, assert_gpu_fallback_write,
-                     assert_gpu_fallback_write_sql, collect_plan_nodes)
+                     assert_gpu_fallback_write_error, assert_gpu_fallback_write_sql,
+                     collect_plan_nodes)
 from conftest import is_iceberg_remote_catalog, spark_jvm
 from data_gen import gen_df, copy_and_update, long_gen, RepeatSeqGen
 from iceberg import (
@@ -54,15 +54,24 @@ _BINARY_CTAS_GEN_LISTS = [
 
 @iceberg_fast_test
 @iceberg
-@allow_non_gpu("AtomicCreateTableAsSelectExec", "AppendDataExec")
+@allow_non_gpu("AtomicCreateTableAsSelectExec", "AppendDataExec", "ExecutedCommandExec",
+               "DataWritingCommandExec", "WriteFilesExec")
 def test_iceberg_ctas_empty_struct(spark_tmp_table_factory):
-    def write(spark):
-        table = get_full_table_name(spark_tmp_table_factory)
-        spark.sql(f"CREATE TABLE {table} USING iceberg {_BASE_TBLPROPS_SQL} AS "
-                  "SELECT id, if(id > 0, array(struct(), struct()), array()) AS c FROM range(3)")
-
-    assert_consistent_gpu_cpu_behavior(
-        write, iceberg_write_enabled_conf, "Cannot write a schema with an empty group")
+    exprs = [
+        "if(id > 0, struct(), null)",
+        "if(id > 0, array(struct(), struct()), array())",
+        "map(id, if(id > 0, struct(), null))",
+    ]
+    for expr in exprs:
+        assert_gpu_fallback_write_error(
+            lambda spark, tbl, e=expr: spark.sql(
+                f"CREATE TABLE {tbl} USING iceberg {_BASE_TBLPROPS_SQL} AS "
+                f"SELECT id, {e} AS c FROM range(3)"),
+            get_full_table_name(spark_tmp_table_factory),
+            ["AtomicCreateTableAsSelectExec", "AppendDataExec", "ExecutedCommandExec",
+             "DataWritingCommandExec", "WriteFilesExec"],
+            "Cannot write a schema with an empty group",
+            conf=iceberg_write_enabled_conf)
 
 
 def _props_to_sql(table_prop: Dict[str, str]) -> str:
