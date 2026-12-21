@@ -74,7 +74,7 @@ private object DriverlessScanBarrier {
 class GpuDriverlessBroadcastBuildOrderSuite extends AnyFunSuite with BeforeAndAfterEach {
   private var spark: SparkSession = _
 
-  private def start(bounded: Boolean = false): Unit = {
+  private def start(bounded: Boolean = false, hybrid: Boolean = false): Unit = {
     assume(!ShimLoader.getShimVersion.isInstanceOf[DatabricksShimVersion],
       "Databricks plans no driverless broadcast")
     assume(Cuda.isEnvCompatibleForTesting, "CUDA device is unavailable")
@@ -99,6 +99,12 @@ class GpuDriverlessBroadcastBuildOrderSuite extends AnyFunSuite with BeforeAndAf
       .set(RapidsConf.METRICS_LEVEL.key, "DEBUG")
       .set(RapidsConf.PARQUET_READER_TYPE.key, "MULTITHREADED")
       .set(RapidsConf.MULTITHREAD_READ_MEMORY_LIMIT_ENABLED.key, bounded.toString)
+    if (hybrid) {
+      conf.set(RapidsConf.PARQUET_HYBRID_SCAN_ENABLED.key, "true")
+        .set(RapidsConf.TEST_PARQUET_HYBRID_SCAN_FAIL_ON_FALLBACK.key, "true")
+        .set(RapidsConf.CHUNKED_READER.key, "false")
+        .set(RapidsConf.READER_GPU_DIRECT_STORAGE_MODE.key, "ON")
+    }
     spark = SparkSession.builder().config(conf).getOrCreate()
   }
 
@@ -142,9 +148,9 @@ class GpuDriverlessBroadcastBuildOrderSuite extends AnyFunSuite with BeforeAndAf
     }.collect().sorted.toSeq
   }
 
-  Seq(false, true).foreach { bounded =>
-    test(s"Parquet host reads at build acquisition, memory limit enabled=$bounded") {
-      start(bounded)
+  for (hybrid <- Seq(false, true); bounded <- Seq(false, true)) {
+    test(s"Parquet prefetch at build acquisition, hybrid=$hybrid, memory limit enabled=$bounded") {
+      start(bounded, hybrid)
       val dir = Utils.createTempDir()
       try {
         val path = dir.getCanonicalPath + "/probe"
@@ -155,10 +161,19 @@ class GpuDriverlessBroadcastBuildOrderSuite extends AnyFunSuite with BeforeAndAf
         val scan = join.left.collectFirst { case s: GpuFileSourceScanExec => s }.get
         val submitted = scan.metrics("numPartedFiles")
         val decoded = scan.metrics(GpuMetric.NUM_OUTPUT_BATCHES)
+        // GDS is requested, not required: even a device-capable reader must defer device reads.
+        val deviceBytes = if (hybrid) {
+          Some(scan.metrics(GpuMetric.HYBRID_SCAN_DEVICE_BYTES_READ))
+        } else {
+          None
+        }
         DriverlessScanBarrier.ready = new CountDownLatch(2)
         val keys = collectProbeKeys(join, () => {
           require((submitted.value > 0) == !bounded, s"files at build: ${submitted.value}")
           require(decoded.value == 0)
+          deviceBytes.foreach { bytes =>
+            require(bytes.isZero, s"device bytes at build: ${bytes.value}")
+          }
           require(GpuSemaphore.getLastSemAcqAndRelTime(TaskContext.get())._1 == 0)
           // Both task slots must reach the build with only one GPU permit available.
           DriverlessScanBarrier.ready.countDown()
@@ -167,6 +182,9 @@ class GpuDriverlessBroadcastBuildOrderSuite extends AnyFunSuite with BeforeAndAf
         assert(keys == (0L until 32L))
         assert(submitted.value == 2)
         assert(decoded.value > 0)
+        if (hybrid) {
+          assert(scan.metrics(GpuMetric.HYBRID_SCAN_SPLITS).value == 2)
+        }
       } finally {
         Utils.deleteRecursively(dir)
       }
