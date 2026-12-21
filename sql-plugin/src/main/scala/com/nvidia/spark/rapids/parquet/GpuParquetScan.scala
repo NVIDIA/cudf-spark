@@ -1676,9 +1676,10 @@ case class GpuParquetPartitionReaderFactory(
     sqlConf, broadcastedConf, dataSchema, readDataSchema, constantSchema,
     rapidsConf, metrics, params) with Logging {
 
-  // Only set for an eligible read.
+  // Only the parquet-mr reader populates generated row indexes.
   private val hybridScanConfig = HybridScanPipeline.configFor(
-    rapidsConf, sqlConf, broadcastedConf.value.value, hybridScanAllowed, readDataSchema, filters,
+    rapidsConf, sqlConf, broadcastedConf.value.value,
+    hybridScanAllowed && rowIndexColumnIndex < 0, readDataSchema, filters,
     useChunkedReader, compressCfg, readUseFieldId)
 
   override protected def buildBaseColumnarParquetReader(
