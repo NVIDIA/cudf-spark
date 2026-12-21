@@ -18,7 +18,7 @@
 {"spark":["350"],"carryForward":"sameMinor"}
 {"spark":["400"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
-package org.apache.iceberg.spark.source
+package org.apache.iceberg.spark.source.grouping
 
 import scala.annotation.nowarn
 import scala.collection.JavaConverters._
@@ -26,6 +26,8 @@ import scala.collection.JavaConverters._
 import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.perf.PlanKey
 import org.apache.iceberg.ContentFile
+import org.apache.iceberg.spark.source.{GpuSparkBatchQueryScan, GpuSparkInputPartition,
+  GpuSparkScan, GpuSparkScanAccess, IcebergPlanKey, IcebergSplitTables}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.DataFrame
@@ -42,6 +44,7 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
 
   private val kb = 1024L
+  private val adaptive = new SparkAdaptiveGroupingPolicy
 
   override protected def padColumn: String = "md5(cast(id as string))"
 
@@ -118,8 +121,7 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
         val tasks = GpuSparkScanAccess.tasks(scan).asScala.toSeq
         val expected = (listedOf(scan) + tasks.size * 4096L) / 7
         val original = GpuSparkScanAccess.splitSize(scan)
-        val policy = TaskGroupingPolicy.SPARK_ADAPTIVE
-        assert(policy.splitSize(spark, (tasks ++ tasks).asJava, original) == expected)
+        assert(adaptive.splitSize(spark, (tasks ++ tasks).asJava, original) == expected)
         val atTarget = GpuSparkScanAccess.planInputPartitions(scan,
           GpuSparkScanAccess.toBatch(scan), expected)
         val actual = gpuPartitions(gpu)
@@ -138,11 +140,11 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     withSqlConf("spark.sql.files.openCostInBytes" -> "4096",
         "spark.sql.files.maxPartitionBytes" -> "65536") {
       withSqlConf("spark.sql.files.minPartitionNum" -> "100000") {
-        assert(TaskGroupingPolicy.SPARK_ADAPTIVE.splitSize(spark, tasks, 1L) == 4096L)
+        assert(adaptive.splitSize(spark, tasks, 1L) == 4096L)
       }
       withSqlConf("spark.sql.files.minPartitionNum" -> "1") {
-        assert(TaskGroupingPolicy.SPARK_ADAPTIVE.splitSize(spark, tasks, 1L) == 65536L)
-        assert(TaskGroupingPolicy.SPARK_ADAPTIVE.splitSize(spark, Nil.asJava, 1024L) == 1024L)
+        assert(adaptive.splitSize(spark, tasks, 1L) == 65536L)
+        assert(adaptive.splitSize(spark, Nil.asJava, 1024L) == 1024L)
       }
     }
   }

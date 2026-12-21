@@ -19,6 +19,7 @@ package org.apache.iceberg.spark.source
 import java.util.Objects
 
 import org.apache.iceberg.SchemaParser
+import org.apache.iceberg.spark.source.grouping.TaskGroupPlanner
 
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory}

@@ -14,13 +14,15 @@
  * limitations under the License.
  */
 
-package org.apache.iceberg.spark.source;
+package org.apache.iceberg.spark.source.grouping;
 
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 import com.nvidia.spark.rapids.perf.PlanKey;
+import org.apache.iceberg.spark.source.GpuSparkScan;
+import org.apache.iceberg.spark.source.GpuSparkScanAccess;
 import org.apache.spark.sql.connector.read.Batch;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.Scan;
@@ -29,14 +31,17 @@ import org.slf4j.LoggerFactory;
 import scala.Option;
 
 /** Applies a grouping policy to the current planning of a GPU Iceberg batch scan. */
-final class TaskGroupPlanner {
+public final class TaskGroupPlanner {
   private static final Logger LOG = LoggerFactory.getLogger(TaskGroupPlanner.class);
   private static final AtomicBoolean WARNED = new AtomicBoolean();
+
+  private static final TaskGroupingPolicy ICEBERG = new IcebergGroupingPolicy();
+  private static final TaskGroupingPolicy SPARK_ADAPTIVE = new SparkAdaptiveGroupingPolicy();
 
   private TaskGroupPlanner() {
   }
 
-  static InputPartition[] planInputPartitions(GpuSparkScan parent, Batch batch) {
+  public static InputPartition[] planInputPartitions(GpuSparkScan parent, Batch batch) {
     Scan scan = parent.cpuScan();
     // Runtime filters can change the file set, deletes, and history key between plannings.
     if (!parent.sizable() || !withoutDeletes(scan)) {
@@ -47,16 +52,16 @@ final class TaskGroupPlanner {
     // Recording and lookup must use the same data bytes, excluding synthetic open costs.
     long listedBytes = key.isDefined()
         ? GpuSparkScanAccess.dataBytes(GpuSparkScanAccess.tasks(scan)) : 0L;
-    InputPartition[] partitions = regroup(scan, batch, () ->
-        TaskGroupingPolicy.withHistory(defaultPolicy(scan), key, listedBytes))
+    InputPartition[] partitions = regroup(scan, batch, () -> selectPolicy(scan, key, listedBytes))
         .orElseGet(batch::planInputPartitions);
     parent.notePlanning(partitions.length, () -> listedBytes, key);
     return partitions;
   }
 
-  private static TaskGroupingPolicy defaultPolicy(Scan scan) {
-    return GpuSparkScanAccess.usesAdaptiveSplitSize(scan)
-        ? TaskGroupingPolicy.SPARK_ADAPTIVE : TaskGroupingPolicy.ICEBERG;
+  private static TaskGroupingPolicy selectPolicy(Scan scan, Option<PlanKey> key, long listedBytes) {
+    TaskGroupingPolicy fallback = GpuSparkScanAccess.usesAdaptiveSplitSize(scan)
+        ? SPARK_ADAPTIVE : ICEBERG;
+    return key.isDefined() ? new HistoryGroupingPolicy(fallback, key, listedBytes) : fallback;
   }
 
   static boolean withoutDeletes(Scan scan) {
@@ -75,8 +80,7 @@ final class TaskGroupPlanner {
       if (GpuSparkScanAccess.hasExplicitSplitSize(scan)) {
         return Optional.empty();
       }
-      TaskGroupingPolicy policy = selectPolicy.get();
-      return policy == TaskGroupingPolicy.ICEBERG ? Optional.empty() : policy.regroup(scan, batch);
+      return selectPolicy.get().regroup(scan, batch);
     } catch (RuntimeException e) {
       if (WARNED.compareAndSet(false, true)) {
         LOG.warn("Keeping Iceberg's groups after a planning failure. Later failures are logged " +
