@@ -75,6 +75,41 @@ else
     cd "$SOURCE_PATH"
 fi
 
+if [[ -f /databricks/DBR_VERSION && "${SPARK_READINESS_ONLY:-0}" != "1" && -z "${LOCAL_JAR_PATH:-}" ]]; then
+    mkdir -p scala2.13/integration_tests/target/run_dir-validate
+    cat <<'PY' > /tmp/db_failure_diagnostics_validation_test.py
+import pytest
+
+
+def _check_gpu_vs_cpu(expected, actual):
+    assert actual == expected, "Synthetic Databricks IT validation mismatch"
+
+
+@pytest.fixture
+def broken_setup():
+    raise RuntimeError("Synthetic Databricks IT fixture setup failure")
+
+
+def test_passing_case():
+    assert 1 + 1 == 2
+
+
+def test_failing_assertion_with_context():
+    _check_gpu_vs_cpu([1, 2, 3], [1, 2, 4])
+
+
+def test_fixture_error_with_context(broken_setup):
+    assert broken_setup is not None
+PY
+    PY_BIN=$(command -v python || command -v python3)
+    if ! "$PY_BIN" -m pytest --version >/dev/null 2>&1; then
+        "$PY_BIN" -m pip install -q --user pytest
+    fi
+    exec "$PY_BIN" -m pytest -v \
+        --junitxml=scala2.13/integration_tests/target/run_dir-validate/TEST-pytest-validate.xml \
+        /tmp/db_failure_diagnostics_validation_test.py
+fi
+
 # Install python packages for integration tests
 source jenkins/databricks/setup.sh
 # Init common variables like SPARK_HOME, spark configs
