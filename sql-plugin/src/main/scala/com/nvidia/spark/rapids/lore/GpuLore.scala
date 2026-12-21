@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -33,36 +33,12 @@ import org.apache.spark.SparkEnv
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{BaseSubqueryExec, ExecSubqueryExpression, ReusedSubqueryExec, SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastExchangeExec, GpuCustomShuffleReaderExec}
 import org.apache.spark.sql.rapids.shims.SparkSessionUtils
-import org.apache.spark.sql.types.DataType
 import org.apache.spark.util.SerializableConfiguration
-
-case class LoreRDDMeta(numPartitions: Int, outputPartitions: Seq[Int], attrs: Seq[Attribute])
-
-case class LoreRDDPartitionMeta(numBatches: Int, dataType: Seq[DataType])
-
-trait GpuLoreRDD {
-  def rootPath: Path
-
-  def pathOfMeta: Path = new Path(rootPath, "rdd.meta")
-
-  def pathOfPartition(partitionIndex: Int): Path = {
-    new Path(rootPath, s"partition-$partitionIndex")
-  }
-
-  def pathOfPartitionMeta(partitionIndex: Int): Path = {
-    new Path(pathOfPartition(partitionIndex), "partition.meta")
-  }
-
-  def pathOfBatch(partitionIndex: Int, batchIndex: Int): Path = {
-    new Path(pathOfPartition(partitionIndex), s"batch-$batchIndex.parquet")
-  }
-}
 
 object GpuLore extends Logging {
   /**

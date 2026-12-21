@@ -69,6 +69,11 @@
           "version": "3.5.9",
           "supported": false,
           "reason": "The Iceberg 1.6.x integration module is not packaged for Spark 3.5.4 and later"
+        },
+        {
+          "version": "3.5.10",
+          "supported": false,
+          "reason": "The Iceberg 1.6.x integration module is not packaged for Spark 3.5.4 and later"
         }
       ]
     },
@@ -107,6 +112,10 @@
         },
         {
           "version": "3.5.9",
+          "supported": true
+        },
+        {
+          "version": "3.5.10",
           "supported": true
         }
       ]
@@ -148,6 +157,10 @@
         },
         {
           "version": "3.5.9",
+          "supported": true
+        },
+        {
+          "version": "3.5.10",
           "supported": true
         },
         {
@@ -197,6 +210,11 @@
         },
         {
           "version": "3.5.9",
+          "supported": false,
+          "reason": "The Iceberg 1.11.x integration module is not currently packaged for Spark 3.5.x"
+        },
+        {
+          "version": "3.5.10",
           "supported": false,
           "reason": "The Iceberg 1.11.x integration module is not currently packaged for Spark 3.5.x"
         },

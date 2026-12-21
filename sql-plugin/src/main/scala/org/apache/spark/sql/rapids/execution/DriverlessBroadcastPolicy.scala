@@ -15,23 +15,16 @@
  */
 package org.apache.spark.sql.rapids.execution
 
-import scala.collection.mutable
-
 import com.nvidia.spark.rapids.{DatabricksShimVersion, RapidsConf, ShimLoader, ShimVersion}
 
 import org.apache.spark.{SparkContext, SparkEnv, SparkException}
 import org.apache.spark.internal.Logging
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.storage.BlockManagerId
 
 /** Application transport settings are immutable; SQL policy limits are captured per query. */
 private[execution] object DriverlessBroadcastPolicy extends Logging {
-  private val configurations = mutable.WeakHashMap.empty[SparkEnv, RapidsConf]
-
-  private def applicationConf(env: SparkEnv): RapidsConf = configurations.synchronized {
-    configurations.getOrElseUpdate(env, new RapidsConf(env.conf))
-  }
-
   private[execution] def executorIds(managers: Iterator[BlockManagerId]): Set[String] =
     managers
       .filterNot(_.executorId == SparkContext.DRIVER_IDENTIFIER).map(_.executorId).toSet
@@ -50,12 +43,13 @@ private[execution] object DriverlessBroadcastPolicy extends Logging {
     case _ => None
   }
 
-  def rejections(conf: RapidsConf): Seq[String] = Option(SparkEnv.get).map { env =>
-    val startup = applicationConf(env)
+  private def rejections(maxExecutors: => Int): Seq[String] = Option(SparkEnv.get).map { env =>
+    val isUcxMode =
+      RapidsConf.getShuffleManagerMode(env.conf) == RapidsConf.RapidsShuffleManagerMode.UCX
     Seq(
       platformRejection(ShimLoader.getShimVersion),
       // The build reader consumes GPU shuffle blocks, not disk-shuffle ManagedBuffers.
-      if (!startup.isUCXShuffleManagerMode) Some("UCX GPU shuffle mode is required") else None,
+      if (!isUcxMode) Some("UCX GPU shuffle mode is required") else None,
       // Row-based checksums select SortShuffleManager even in UCX mode. Its reader returns
       // serialized host batches, which the driverless GPU build assembler cannot consume.
       // Spark 4.2 enables these checksums by default.
@@ -65,9 +59,14 @@ private[execution] object DriverlessBroadcastPolicy extends Logging {
       if (env.conf.getBoolean("spark.dynamicAllocation.enabled", false)) {
         Some("dynamic allocation is unsupported by driverless broadcast")
       } else None,
-      executorRejection(executors(env), conf.driverlessBroadcastMaxExecutors)
+      executorRejection(executors(env), maxExecutors)
     ).flatten
   }.getOrElse(Seq("SparkEnv is not initialized"))
+
+  def rejections(conf: RapidsConf): Seq[String] = rejections(conf.driverlessBroadcastMaxExecutors)
+
+  def rejections(conf: SQLConf): Seq[String] =
+    rejections(RapidsConf.DRIVERLESS_BROADCAST_MAX_EXECUTORS.get(conf))
 
   def checkExecutorLimit(limit: Int): Unit = {
     val env = SparkEnv.get
