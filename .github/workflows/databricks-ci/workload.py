@@ -115,11 +115,12 @@ def report_console(snapshot, phase, rc):
             continue
         # The remote formatter is not a security boundary. Filter again locally before publishing.
         lines = public_lines([s.encode() for s in snapshot[channel]], hidden)
-        lines = lines[-(10 if rc and channel != "diagnostics" else 1000):]
+        lines = lines[-(80 if rc and channel != "diagnostics" else 1000):]
         if not lines:
             continue
         marker = secrets.token_hex(24)
-        if not rc:
+        grouped = channel != "diagnostics"
+        if grouped:
             print(f"::group::Databricks {phase} {channel}", flush=True)
         print(f"::stop-commands::{marker}", flush=True)
         try:
@@ -127,7 +128,7 @@ def report_console(snapshot, phase, rc):
                 print(f"driver {channel} | {line}", flush=True)
         finally:
             print(f"::{marker}::", flush=True)
-            if not rc:
+            if grouped:
                 print("::endgroup::", flush=True)
 
 
