@@ -28,7 +28,7 @@ import scala.reflect.runtime.universe.TypeTag
 import ai.rapids.cudf.{ColumnVector, Cuda, DType, HostColumnVector, Scalar}
 import ai.rapids.cudf.ast
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.RapidsPluginImplicits.{AutoCloseableProducingArray, AutoCloseableSeq}
+import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingArray
 import com.nvidia.spark.rapids.shims.{GpuTypeShims, SparkShimImpl}
 import org.apache.commons.codec.binary.{Hex => ApacheHex}
 import org.json4s.JsonAST.{JField, JNull, JString}
@@ -39,58 +39,83 @@ import org.apache.spark.sql.catalyst.expressions.{Literal, UnsafeArrayData}
 import org.apache.spark.sql.catalyst.util.{ArrayData, DateTimeUtils, MapData, TimestampFormatter}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.rapids.isTimestampNTZ
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
 
 
 
-/** Borrowers use and release their reference on the calling thread's default stream.
- * Keep PTDS eviction on that same stream, even if other borrowers outlive eviction.
- */
-private[rapids] object GpuScalarCache {
+/** Keep borrows and eviction on the same default stream. Only detached LRUs need a fence. */
+private[rapids] object GpuScalarCache extends Logging {
   private case class Key(device: Int, dataType: DataType, bits: Any)
-  private type Lru = util.LinkedHashMap[Key, Scalar]
-  // Thread IDs can be reused. Keep bounded owner identities until executor shutdown.
+  private class Lru extends util.LinkedHashMap[Key, Scalar](16, 0.75f, true) {
+    val owner = if (ptdsEnabled) Thread.currentThread() else null
+    @volatile var closed = false
+    def detach(): List[(Key, Scalar)] = synchronized {
+      closed = true
+      val retained = this.asScala.toList
+      clear()
+      retained
+    }
+  }
+  private lazy val ptdsEnabled: Boolean = Cuda.isPtdsEnabled
   private val maxThreads = 64
-  private val caches = new util.IdentityHashMap[Thread, Lru]()
+  private val local = new ThreadLocal[Lru]
+  private var caches = List.empty[Lru]
   @volatile private var capacity = 0
 
-  def initialize(maxEntries: Int): Unit = capacity = maxEntries
+  def initialize(maxEntries: Int): Unit = synchronized { capacity = maxEntries }
 
-  def shutdown(): Unit = synchronized {
+  private def release(expired: List[Lru], select: Int => Unit): Unit = {
+    expired.flatMap(_.detach()).groupBy(_._1.device).foreach { case (device, retained) =>
+      try {
+        withResource(retained.map(_._2)) { _ =>
+          select(device)
+          Cuda.deviceSynchronize()
+        }
+      } catch {
+        case e: Exception => logWarning(s"Failed to drain scalars on device $device", e)
+      }
+    }
+  }
+
+  def shutdown(select: Int => Unit = Cuda.setDevice): Unit = synchronized {
     capacity = 0
-    val retained = caches.values().asScala.iterator.flatMap(_.values().asScala).toList
-    if (retained.nonEmpty) Cuda.deviceSynchronize()
-    caches.clear()
-    retained.safeClose()
+    val retained = caches
+    caches = Nil
+    release(retained, select)
+  }
+
+  private def register(device: Int): Lru = {
+    val (entries, expired) = synchronized {
+      val (dead, live) = caches.partition(c => ptdsEnabled && !c.owner.isAlive)
+      caches = live
+      if (capacity <= 0 || live.size >= maxThreads) (null, dead) else {
+        if (ptdsEnabled || live.isEmpty) caches = new Lru :: live
+        (caches.head, dead)
+      }
+    }
+    if (expired.nonEmpty) {
+      try release(expired, Cuda.setDevice) finally Cuda.setDevice(device)
+    }
+    local.set(entries)
+    entries
   }
 
   def get(t: DataType, bits: Any)(create: => Scalar): Scalar = {
-    if (capacity <= 0) {
-      create
-    } else {
-      val owner = if (Cuda.isPtdsEnabled) Thread.currentThread() else null
+    val entries = if (capacity <= 0) null else {
+      val current = local.get()
+      if (current == null || current.closed) register(Cuda.getDevice) else current
+    }
+    if (entries == null) create else {
       val key = Key(Cuda.getDevice, t, bits)
-      var entries: Lru = null
-      val hit = synchronized {
-        entries = if (capacity > 0 && caches.size() < maxThreads) {
-          caches.computeIfAbsent(owner, _ => new Lru(16, 0.75f, true))
-        } else {
-          caches.get(owner)
-        }
-        Option(entries).flatMap(m => Option(m.get(key))).map(_.incRefCount())
-      }
+      val hit = entries.synchronized { Option(entries.get(key)).map(_.incRefCount()) }
       hit.getOrElse {
         // RMM may block or request a retry. Never allocate under the cache lock.
         withResource(create) { fresh =>
           var evicted: Scalar = null
-          val result = synchronized {
-            // Shutdown may have detached the map while we were allocating.
-            if (entries == null || (entries ne caches.get(owner))) {
-              fresh.incRefCount()
-            } else {
+          val result = entries.synchronized {
+            if (entries.closed) fresh.incRefCount() else {
               Option(entries.get(key)).getOrElse {
                 closeOnExcept(fresh.incRefCount())(entries.put(key, _))
                 if (entries.size() > capacity) {
@@ -364,17 +389,15 @@ object GpuScalar extends Logging {
         case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
           s" for DoubleType, expecting Double or Float.")
     }
-    case ntz if isTimestampNTZ(ntz) && v.isInstanceOf[Long] =>
-      timestampScalar(t, v.asInstanceOf[Long])
     case TimestampType => v match {
       // Usually the timestamp will be used by the `add/sub` operators for date/time related
       // calculations. But cuDF native does not support these for timestamp type, needing to
       // cast to long type.
-      case l: Long => timestampScalar(t, l)
+      case l: Long => timestampScalar(l)
       case t: OffsetDateTime =>
         val instant = t.toInstant
         val micros = instant.getEpochSecond * 1000000L + instant.getNano / 1000L
-        timestampScalar(TimestampType, micros)
+        timestampScalar(micros)
       case _ => throw new IllegalArgumentException(s"'$v: ${v.getClass}' is not supported" +
         s" for TimestampType, expecting Long or OffsetDateTime")
     }
@@ -488,8 +511,10 @@ object GpuScalar extends Logging {
         s" as a Scalar yet")
   }
 
-  private def timestampScalar(t: DataType, micros: Long): Scalar =
-    GpuScalarCache.get(t, micros)(Scalar.timestampFromLong(DType.TIMESTAMP_MICROSECONDS, micros))
+  private def timestampScalar(micros: Long): Scalar =
+    GpuScalarCache.get(TimestampType, micros) {
+      Scalar.timestampFromLong(DType.TIMESTAMP_MICROSECONDS, micros)
+    }
 
   private def doubleScalar(d: Double): Scalar =
     GpuScalarCache.get(DoubleType, JDouble.doubleToRawLongBits(d))(Scalar.fromDouble(d))

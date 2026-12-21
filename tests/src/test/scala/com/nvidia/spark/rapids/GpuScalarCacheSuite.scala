@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids
 
-import java.util.concurrent.{CountDownLatch, CyclicBarrier, FutureTask, TimeUnit}
+import java.util.concurrent.{CyclicBarrier, FutureTask, TimeUnit}
 
 import ai.rapids.cudf.{ColumnVector, Cuda, DType, Rmm, Scalar}
 import com.nvidia.spark.rapids.Arm.withResource
@@ -27,8 +27,10 @@ import org.apache.spark.{SparkConf, TaskContext}
 import org.apache.spark.sql.types._
 
 class GpuScalarCacheSuite extends AnyFunSuite {
-  private def conf(size: Int): SparkConf =
-    new SparkConf().set(RapidsConf.SCALAR_CACHE_MAX_ENTRIES.key, size.toString)
+  private def cacheTest(size: Int, name: String)(body: => Unit): Unit = test(name) {
+    val conf = new SparkConf().set(RapidsConf.SCALAR_CACHE_MAX_ENTRIES.key, size.toString)
+    TestUtils.withGpuSparkSession(conf)(_ => body)
+  }
 
   // Observe identity and native lifetime after releasing the caller's reference.
   private def lookup(value: Any, t: DataType): Scalar =
@@ -39,9 +41,7 @@ class GpuScalarCacheSuite extends AnyFunSuite {
       def cached(v: Any, t: DataType): Scalar = {
         val first = lookup(v, t)
         assert(first.getScalarHandle != 0)
-        withResource(GpuScalar(v, t)) { other =>
-          assert(other.getBase eq first)
-        }
+        withResource(GpuScalar(v, t))(other => assert(other.getBase eq first))
         first
       }
       cached(true, BooleanType)
@@ -55,7 +55,6 @@ class GpuScalarCacheSuite extends AnyFunSuite {
       val ts = cached(1L, TimestampType)
       assert(ts.getType == DType.TIMESTAMP_MICROSECONDS)
       assert(ts ne cached(1L, LongType))
-      assert(ts ne cached(1L, DataType.fromJson("\"timestamp_ntz\"")))
       assert(1.0 / cached(-0.0, DoubleType).getDouble == Double.NegativeInfinity)
       assert(1.0 / cached(0.0, DoubleType).getDouble == Double.PositiveInfinity)
       assert(cached(-0.0f, FloatType) ne cached(0.0f, FloatType))
@@ -74,71 +73,101 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     }
   }
 
-  test("concurrent misses and eviction while another stream reads a borrowed scalar") {
-    TestUtils.withGpuSparkSession(conf(256)) { _ =>
-      val device = Cuda.getDevice
-      val rows = 50000000
-      val barrier = new CyclicBarrier(2)
-      val queued = new CountDownLatch(1)
-      def rendezvous(): Unit = barrier.await(30, TimeUnit.SECONDS)
-      def miss(): Scalar = withResource(GpuScalarCache.get(IntegerType, 7) {
-        assert(!Thread.holdsLock(GpuScalarCache))
-        rendezvous()
-        Scalar.fromInt(7)
-      })(identity)
+  private def withWorker[T](work: => T)(check: FutureTask[T] => Unit): Unit = {
+    val device = Cuda.getDevice
+    val task = new FutureTask[T](() => {
+      Cuda.setDevice(device)
+      work
+    })
+    val worker = new Thread(task)
+    worker.start()
+    try check(task) finally {
+      worker.interrupt()
+      worker.join(30000)
+      assert(!worker.isAlive)
+    }
+  }
 
-      val reader = new FutureTask[(Scalar, Scalar, Int)](() => {
-        Cuda.setDevice(device)
-        val cold = miss()
-        val ones = withResource(Scalar.fromInt(1))(ColumnVector.fromScalar(_, rows))
-        withResource(ones) { col =>
+  cacheTest(1, "exited workers release their scalars and later workers still hit") {
+    val before = Rmm.getTotalBytesAllocated
+    var previous: Scalar = null
+    for (_ <- 1 to 80) {
+      withWorker {
+        val s = lookup(7, IntegerType)
+        assert(s.getScalarHandle != 0 && (s eq lookup(7, IntegerType)))
+        s
+      } { task =>
+        val next = task.get(30, TimeUnit.SECONDS)
+        if (previous != null) assert((previous.getScalarHandle == 0) == Cuda.isPtdsEnabled)
+        previous = next
+      }
+    }
+    GpuScalarCache.shutdown()
+    assert(previous.getScalarHandle == 0 && Rmm.getTotalBytesAllocated == before)
+  }
+
+  cacheTest(1, "concurrent misses and same-stream eviction after an async read") {
+    val rows = 50000000
+    val barrier = new CyclicBarrier(2)
+    def meet(): Unit = barrier.await(30, TimeUnit.SECONDS)
+    def miss(): Scalar = withResource(GpuScalarCache.get(IntegerType, 7) {
+      assert(!Thread.holdsLock(GpuScalarCache))
+      meet()
+      Scalar.fromInt(7)
+    })(identity)
+
+    withWorker {
+      val cold = miss()
+      withResource(Scalar.fromInt(1)) { one =>
+        withResource(ColumnVector.fromScalar(one, rows)) { col =>
           val held = GpuScalar.from(42, IntegerType)
           val result = withResource(held) { s =>
             withResource(col.add(s))(_ => Cuda.DEFAULT_STREAM.sync())
-            rendezvous() // Warmed up, still borrowing 42.
-            rendezvous() // The other thread has evicted 42.
+            meet()
+            meet() // The other thread has evicted its copy.
             col.add(s)
           }
           withResource(result) { out =>
-            queued.countDown()
-            (cold, held, withResource(out.getScalarElement(rows - 1))(_.getInt))
+            withResource(GpuScalarCache.get(IntegerType, 1)(one.incRefCount()))(_ => ())
+            withResource(Scalar.fromInt(999)) { _ =>
+              meet()
+              (cold, held, withResource(out.getScalarElement(rows - 1))(_.getInt))
+            }
           }
         }
-      })
-      new Thread(reader).start()
+      }
+    } { reader =>
       val cold = miss()
-      rendezvous()
+      meet()
       val other = withResource(GpuScalar.from(42, IntegerType)) { s =>
-        (1000 until 1256).foreach(i => lookup(i, IntegerType))
-        rendezvous()
-        assert(queued.await(30, TimeUnit.SECONDS))
+        lookup(9, IntegerType)
+        meet()
+        meet()
         s
       }
       withResource(Scalar.fromInt(999)) { _ =>
         val (first, held, last) = reader.get(30, TimeUnit.SECONDS)
-        assert(last == 43)
-        assert(other.getScalarHandle == 0)
+        assert(last == 43 && other.getScalarHandle == 0 && held.getScalarHandle == 0)
         assert((first ne cold) == Cuda.isPtdsEnabled)
         assert((held ne other) == Cuda.isPtdsEnabled)
-        assert((held.getScalarHandle != 0) == Cuda.isPtdsEnabled)
-        GpuScalarCache.shutdown()
-        assert(held.getScalarHandle == 0)
       }
     }
   }
 
-  test("shutdown releases entries and prevents a pending miss from refilling the cache") {
-    TestUtils.withGpuSparkSession(conf(4)) { _ =>
-      val cached = lookup(7, IntegerType)
-      assert(cached.getScalarHandle != 0)
-      val late = withResource(GpuScalarCache.get(IntegerType, 8) {
-        GpuScalarCache.shutdown()
-        // Check before the leak cleaner can reclaim a missed reference at session stop.
-        assert(cached.getScalarHandle == 0)
-        Scalar.fromInt(8)
-      })(identity)
-      assert(late.getScalarHandle == 0)
-    }
+  cacheTest(4, "shutdown drains even when selecting the cached device fails") {
+    val cached = lookup(7, IntegerType)
+    assert(cached.getScalarHandle != 0)
+    val late = withResource(GpuScalarCache.get(IntegerType, 8) {
+      val device = Cuda.getDevice
+      var selected = device + 1
+      GpuScalarCache.shutdown { id =>
+        selected = id
+        throw new IllegalStateException("Simulated unavailable device")
+      }
+      assert(selected == device && cached.getScalarHandle == 0)
+      Scalar.fromInt(8)
+    })(identity)
+    assert(late.getScalarHandle == 0)
   }
 
   test("four partitions reuse literals per thread across session restarts") {
@@ -176,68 +205,57 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     }
   }
 
-  test("non-positive capacity disables retention") {
-    for (size <- Seq(0, -1)) {
-      TestUtils.withGpuSparkSession(conf(size)) { _ =>
-        assert(lookup(1, IntegerType).getScalarHandle == 0)
-      }
+  for (size <- Seq(0, -1)) {
+    cacheTest(size, s"capacity $size disables retention") {
+      assert(lookup(1, IntegerType).getScalarHandle == 0)
     }
   }
 
-  test("eviction drops only the cache reference to the least recently used scalar") {
-    TestUtils.withGpuSparkSession(conf(4)) { _ =>
-      def get(i: Int): Scalar = lookup(i, IntegerType)
-      val first = get(1)
-      val evicted = withResource(GpuScalar.from(2, IntegerType)) { held =>
-        assert(get(2) eq held)
-        get(3)
-        get(4)
-        assert(get(1) eq first)
-        assert(held.getScalarHandle != 0)
-        get(5)
-        assert(get(1) eq first)
-        assert(get(2) ne held)
-        assert(held.getInt == 2)
-        held
-      }
-      assert(evicted.getScalarHandle == 0)
+  cacheTest(2, "eviction preserves a borrow of the least recently used scalar") {
+    def get(i: Int): Scalar = lookup(i, IntegerType)
+    val first = get(1)
+    val evicted = withResource(GpuScalar.from(2, IntegerType)) { held =>
+      assert(get(2) eq held)
+      assert(get(1) eq first)
+      get(3)
+      assert((get(1) eq first) && (get(2) ne held) && held.getInt == 2)
+      held
     }
+    assert(evicted.getScalarHandle == 0)
   }
 
-  test("retry and split retry release projection references") {
-    TestUtils.withGpuSparkSession(conf(4)) { _ =>
-      RmmSpark.currentThreadIsDedicatedToTask(1)
-      try {
-        for (split <- Seq(false, true)) {
-          val scalar = lookup(42, IntegerType)
-          val before = Rmm.getTotalBytesAllocated
-          var attempts = 0
-          val pieces = GpuProjectExec.runStreamingWithSplitRetry(
-            new JustRowsColumnarBatch(8), Seq.empty, batch => {
-              attempts += 1
-              if (attempts == 1) {
-                if (split) RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId)
-                else RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId)
-              }
-              GpuProjectExec.project(batch, Seq(GpuLiteral(42, IntegerType)))
-            })
-          val sizes = pieces.map { piece =>
-            withResource(piece) { output =>
-              val col = output.column(0).asInstanceOf[GpuColumnVector]
-              withResource(col.getBase.getScalarElement(0))(s => assert(s.getInt == 42))
-              output.numRows()
+  cacheTest(4, "retry and split retry release projection references") {
+    RmmSpark.currentThreadIsDedicatedToTask(1)
+    try {
+      for (split <- Seq(false, true)) {
+        val scalar = lookup(42, IntegerType)
+        val before = Rmm.getTotalBytesAllocated
+        var attempts = 0
+        val pieces = GpuProjectExec.runStreamingWithSplitRetry(
+          new JustRowsColumnarBatch(8), Seq.empty, batch => {
+            attempts += 1
+            if (attempts == 1) {
+              if (split) RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId)
+              else RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId)
             }
-          }.toList
-          assert(attempts == (if (split) 3 else 2))
-          assert(sizes == (if (split) List(4, 4) else List(8)))
-          assert(lookup(42, IntegerType) eq scalar)
-          assert(Rmm.getTotalBytesAllocated == before)
-          (1 to 4).foreach(i => lookup(i, IntegerType))
-          assert(scalar.getScalarHandle == 0)
-        }
-      } finally {
-        RmmSpark.removeAllCurrentThreadAssociation()
+            GpuProjectExec.project(batch, Seq(GpuLiteral(42, IntegerType)))
+          })
+        val sizes = pieces.map { piece =>
+          withResource(piece) { output =>
+            val col = output.column(0).asInstanceOf[GpuColumnVector]
+            withResource(col.getBase.getScalarElement(0))(s => assert(s.getInt == 42))
+            output.numRows()
+          }
+        }.toList
+        assert(attempts == (if (split) 3 else 2))
+        assert(sizes == (if (split) List(4, 4) else List(8)))
+        assert(lookup(42, IntegerType) eq scalar)
+        assert(Rmm.getTotalBytesAllocated == before)
+        (1 to 4).foreach(i => lookup(i, IntegerType))
+        assert(scalar.getScalarHandle == 0)
       }
+    } finally {
+      RmmSpark.removeAllCurrentThreadAssociation()
     }
   }
 }

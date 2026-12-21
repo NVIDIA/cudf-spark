@@ -329,10 +329,10 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
 
   val SCALAR_CACHE_MAX_ENTRIES = conf("spark.cudf.sql.scalarCache.maxEntries")
     .doc("Maximum cached GPU scalars per default stream at executor startup. Non-positive " +
-      "values disable caching. With per-thread default streams, only the first 64 threads " +
-      "cache entries. Otherwise all threads share one cache. Supports BooleanType, ByteType, " +
-      "ShortType, IntegerType, LongType, FloatType, DoubleType, DecimalType, DateType, " +
-      "TimestampType and TimestampNTZType. DayTimeIntervalType, YearMonthIntervalType, " +
+      "values disable caching. Up to 64 live threads cache separately with per-thread " +
+      "default streams. Otherwise all threads share one cache. Supports BooleanType, " +
+      "ByteType, ShortType, IntegerType, LongType, FloatType, DoubleType, DecimalType, " +
+      "DateType and TimestampType. DayTimeIntervalType, YearMonthIntervalType, " +
       "unsigned types, nulls, strings, binary and nested values bypass the cache.")
     .internal()
     .integerConf
