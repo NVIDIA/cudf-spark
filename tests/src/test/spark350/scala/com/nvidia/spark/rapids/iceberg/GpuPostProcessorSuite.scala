@@ -31,7 +31,7 @@ import com.nvidia.spark.rapids.iceberg.parquet._
 import com.nvidia.spark.rapids.parquet.ParquetFileInfoWithBlockMeta
 import com.nvidia.spark.rapids.spill.SpillFramework
 import org.apache.hadoop.fs.Path
-import org.apache.iceberg.{MetadataColumns, Schema}
+import org.apache.iceberg.{MetadataColumns, PartitionSpec, Schema}
 import org.apache.iceberg.shaded.org.apache.parquet.schema.{
   MessageType => ShadedMessageType,
   Type => ShadedType,
@@ -1904,11 +1904,12 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     import com.nvidia.spark.rapids.FuzzerUtils
     import org.apache.spark.sql.types.{IntegerType, StructField}
 
+    val dataField = Types.NestedField.optional(1, "data_col", Types.LongType.get())
     val partField = Types.NestedField.optional(2, "part_col", Types.IntegerType.get())
-    val expected = new Schema(
-      Types.NestedField.optional(1, "data_col", Types.LongType.get()),
-      partField,
-      MetadataColumns.SPEC_ID)
+    val tableSchema = new Schema(dataField, partField)
+    val specWithPart = PartitionSpec.builderFor(tableSchema).identity("part_col").build()
+    val unpartSpec = PartitionSpec.unpartitioned()
+    val expected = new Schema(dataField, partField, MetadataColumns.SPEC_ID)
     val specId = MetadataColumns.SPEC_ID.fieldId()
     def constants(entries: (Int, Any)*): JHashMap[Integer, Any] = {
       val map = new JHashMap[Integer, Any]()
@@ -1919,7 +1920,7 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     val day2 = constants(2 -> 2451546, specId -> 1)
     // After partition spec evolution, part_col has no partition value in this file.
     val unpartitioned = constants(specId -> 1)
-    val projection = IcebergPartitionProjection.create(expected, Seq(day1, day2, unpartitioned))
+    val projection = IcebergPartitionProjection.create(expected, Seq(specWithPart, unpartSpec))
     assert(projection.partitionSchema.fieldNames.toSeq == Seq("part_col", "_spec_id"))
     def requiredNames(consts: JHashMap[Integer, Any]): Seq[String] =
       projection.parquetRequiredSchema(expected, consts).columns().asScala.map(_.name()).toSeq
@@ -1985,6 +1986,26 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
       assert(hostInts(out, 1) == expectedPart)
       assert(hostInts(out, 2) == expectedSpec)
     }
+
+    // `_partition` with reassigned child field IDs (as built by SparkScanBuilder) binds cleanly.
+    val partExpected = new Schema(
+      Types.NestedField.optional(MetadataColumns.PARTITION_COLUMN_ID, "_partition",
+        Types.StructType.of(
+          Types.NestedField.optional(3, "a_bucket", Types.IntegerType.get()),
+          Types.NestedField.optional(4, "b_bucket", Types.IntegerType.get()))))
+    val partProj = IcebergPartitionProjection.create(partExpected, Seq(unpartSpec))
+    val partStruct = partProj.partitionSchema.fields.head.dataType.asInstanceOf[StructType]
+    assert(partStruct.fieldNames.toSeq == Seq("a_bucket", "b_bucket"))
+    val partConst = constants(MetadataColumns.PARTITION_COLUMN_ID -> InternalRow(10, 20))
+    val emptyFile = new ShadedMessageType("test", Seq.empty[ShadedType].asJava)
+    val (emptyInfo, _) = createParquetInfo(emptyFile)
+    val partProc = new GpuParquetReaderPostProcessor(
+      emptyInfo,
+      partProj.postProcessorConstants(partConst),
+      partExpected,
+      partProj.postProcessorFileSchema(emptyFile, partConst),
+      Map.empty)
+    assert(partProc.displayActionPlan() == "PassThrough")
   }
 
 }

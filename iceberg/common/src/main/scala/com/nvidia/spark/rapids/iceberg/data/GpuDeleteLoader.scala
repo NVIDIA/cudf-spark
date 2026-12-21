@@ -98,7 +98,8 @@ class DefaultDeleteLoader(
       files: Seq[IcebergPartitionedFile]): GpuIcebergParquetReader = {
     val newConf = parquetConf.copy(
       expectedSchema = schema,
-      threadConf = updateThreadConf(schema))
+      threadConf = updateThreadConf(schema),
+      partitionProjection = IcebergPartitionProjection.empty)
     newConf.threadConf match {
       case SingleFile =>
         new GpuSingleThreadIcebergParquetReader(

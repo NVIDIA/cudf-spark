@@ -22,6 +22,7 @@ import com.nvidia.spark.rapids.{DateTimeRebaseMode, ExtraInfo, GpuColumnVector, 
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
 import com.nvidia.spark.rapids.parquet._
 
+import org.apache.spark.sql.execution.datasources.PartitionedFile
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuCoalescingIcebergParquetReader(
@@ -56,17 +57,16 @@ class GpuCoalescingIcebergParquetReader(
   private def createParquetReader() = {
     val multiFileConf = conf.threadConf.asInstanceOf[MultiFile]
     val hasFilePathMetadata = multiFileConf.hasFilePathMetadata
-    val fileConstants = files.map(constantsProvider)
     val partProjection = if (hasFilePathMetadata) {
       IcebergPartitionProjection.empty
     } else {
-      IcebergPartitionProjection.create(conf.expectedSchema, fileConstants)
+      conf.partitionProjection
     }
-    val sparkPartitionedFiles = files.zip(fileConstants).map { case (file, constants) =>
-      file.sparkPartitionedFile(partProjection.partitionValues(constants))
-    }.toArray
-    val clippedBlocks = files.zip(fileConstants).flatMap { case (file, constants) =>
+    val sparkPartitionedFiles = new Array[PartitionedFile](files.length)
+    val clippedBlocks = files.zipWithIndex.flatMap { case (file, idx) =>
+      val constants = constantsProvider(file)
       val partValues = partProjection.partitionValues(constants)
+      sparkPartitionedFiles(idx) = file.sparkPartitionedFile(partValues)
       val (info, shadedFileReadSchema) = super.filterParquetBlocks(
         file,
         conf.expectedSchema,

@@ -32,7 +32,7 @@ import com.nvidia.spark.rapids.iceberg.parquet._
 import com.nvidia.spark.rapids.parquet.HostMemoryEmptyMetaData
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileUtil, Path}
-import org.apache.iceberg.{MetadataColumns, Schema}
+import org.apache.iceberg.{MetadataColumns, PartitionSpec, Schema}
 import org.apache.iceberg.hadoop.HadoopFileIO
 import org.apache.iceberg.types.Types
 import org.apache.parquet.example.data.simple.SimpleGroupFactory
@@ -101,15 +101,24 @@ class GpuMultiThreadIcebergParquetReaderSuite
           val firstConstant = 10L
           val secondConstant = if (sameConstants) firstConstant else 20L
           val constants = files.zip(Seq(firstConstant, secondConstant)).toMap
+          val tablePartType =
+            Types.StructType.of(Types.NestedField.optional(1000, "p", Types.StringType.get()))
           val expectedSchema = if (metadataColumns) {
             new Schema(
               Types.NestedField.required(MetadataColumns.PARTITION_COLUMN_ID, "_partition",
-                Types.StructType.of(Types.NestedField.optional(1000, "p", Types.StringType.get()))),
+                tablePartType),
               MetadataColumns.SPEC_ID,
               Types.NestedField.optional(7, "missing", Types.StringType.get()))
           } else {
             new Schema(Types.NestedField.optional(partitionFieldId, "a", Types.LongType.get()))
           }
+          val partitionSpec = if (metadataColumns) {
+            PartitionSpec.unpartitioned()
+          } else {
+            PartitionSpec.builderFor(expectedSchema).identity("a").build()
+          }
+          val partProjection = IcebergPartitionProjection.create(
+            expectedSchema, Seq(partitionSpec))
           val conf = GpuIcebergParquetReaderConf(
             caseSensitive = true,
             hadoopConf,
@@ -135,7 +144,8 @@ class GpuMultiThreadIcebergParquetReaderSuite
             validateDeletionVectorCrc = false,
             dictionaryHeaderReadBytes = 4096,
             dictionaryMaxInitialReadBytes = 8 << 20,
-            dictionaryMaxPageBytes = 16 << 20)
+            dictionaryMaxPageBytes = 16 << 20,
+            partitionProjection = partProjection)
 
           withResource(new GpuMultiThreadIcebergParquetReader(
               rapidsFileIO, files, file => {
@@ -259,11 +269,19 @@ class GpuMultiThreadIcebergParquetReaderSuite
           val partValuesByFile = files.zip(intPartValues).toMap
           val partField = Types.NestedField.optional(partitionFieldId, "a", Types.LongType.get())
           val dataField = Types.NestedField.optional(payloadFieldId, "b", Types.LongType.get())
+          val unprojectedPart = Types.NestedField.optional(99, "u", Types.StringType.get())
+          val tableSchema = new Schema(partField, dataField, unprojectedPart)
+          val tableSpec = PartitionSpec.builderFor(tableSchema)
+            .identity("a")
+            .identity("u")
+            .build()
           val expectedSchema = if (partFirst) {
             new Schema(partField, dataField)
           } else {
             new Schema(dataField, partField)
           }
+          val partProjection = IcebergPartitionProjection.create(
+            expectedSchema, Seq(tableSpec))
           val poolBuilder = new ThreadPoolConfBuilder(2, true, 1L << 20, 10000L, false)
           val threadConf: ThreadConf = if (useCoalescing) {
             MultiFile(poolBuilder, hasFilePathMetadata = false, hasRowPositionMetadata = false)
@@ -295,7 +313,8 @@ class GpuMultiThreadIcebergParquetReaderSuite
             validateDeletionVectorCrc = false,
             dictionaryHeaderReadBytes = 4096,
             dictionaryMaxInitialReadBytes = 8 << 20,
-            dictionaryMaxPageBytes = 16 << 20)
+            dictionaryMaxPageBytes = 16 << 20,
+            partitionProjection = partProjection)
 
           val constantsProvider: IcebergPartitionedFile => java.util.Map[Integer, _] = file => {
             val map = new JHashMap[Integer, Any]()

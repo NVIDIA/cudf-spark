@@ -33,7 +33,7 @@ import com.nvidia.spark.rapids.shims.PartitionedFileUtilsShim
 import com.nvidia.spark.rapids.shims.parquet.GpuParquetUtilsShims
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
-import org.apache.iceberg.{MetadataColumns, Schema}
+import org.apache.iceberg.{MetadataColumns, PartitionSpec, Schema, Table}
 import org.apache.iceberg.expressions.Expression
 import org.apache.iceberg.mapping.NameMapping
 import org.apache.iceberg.parquet._
@@ -158,6 +158,7 @@ case class GpuIcebergParquetReaderConf(
     dictionaryHeaderReadBytes: Int,
     dictionaryMaxInitialReadBytes: Int,
     dictionaryMaxPageBytes: Int,
+    partitionProjection: IcebergPartitionProjection = IcebergPartitionProjection.empty,
 )
 
 /**
@@ -173,13 +174,14 @@ case class GpuIcebergParquetReaderConf(
  * by the post-processor as before.
  *
  * @param fields          Ordered top-level Iceberg fields from `expectedSchema` pushed into the
- *                        base Parquet reader's `partitionSchema` because at least one file in the
- *                        task provides a value for them in its constants map.
+ *                        base Parquet reader's `partitionSchema` because they can be supplied by
+ *                        Iceberg's per-file partition or metadata constants across the table's
+ *                        partition specs.
  * @param partitionSchema Spark `StructType` corresponding 1-to-1 with `fields` and passed to the
  *                        base Parquet reader. All fields are marked nullable so files lacking a
  *                        constant for a slot after partition spec evolution can supply `null`.
  */
-private[iceberg] final class IcebergPartitionProjection private (
+final class IcebergPartitionProjection private (
     fields: Seq[Types.NestedField],
     val partitionSchema: StructType) {
 
@@ -302,38 +304,63 @@ private[iceberg] final class IcebergPartitionProjection private (
   }
 }
 
-private[iceberg] object IcebergPartitionProjection {
+object IcebergPartitionProjection {
   /** No-op projection that pushes no fields into `partitionSchema`. */
   val empty: IcebergPartitionProjection =
     new IcebergPartitionProjection(Seq.empty, new StructType())
 
-  private def canPush(field: Types.NestedField): Boolean = {
-    val id = field.fieldId()
-    // Parquet cannot represent an empty group, e.g. `_partition` of an unpartitioned table.
-    val isEmptyStruct =
-      field.`type`().isStructType && field.`type`().asStructType().fields().isEmpty
-    id != ShimUtils.rowIdFieldId() && id != ShimUtils.lastUpdatedSequenceNumberFieldId() &&
-      !isEmptyStruct
-  }
-
   /**
-   * Creates an [[IcebergPartitionProjection]] for all eligible top-level fields in
-   * `expectedSchema` that appear in at least one file's constants map. Row-lineage fields
-   * (inherited per row) and empty struct fields (such as `_partition` on an unpartitioned table,
-   * which Parquet cannot represent) are excluded and remain in [[GpuParquetReaderPostProcessor]].
+   * Creates an [[IcebergPartitionProjection]] for all required top-level fields in
+   * `expectedSchema` that can be supplied from Iceberg's per-file partition or metadata constants
+   * across all partition spec versions of `table`.
    *
    * @param expectedSchema Iceberg schema expected by the scan.
-   * @param fileConstants  Per-file constants maps for all files assigned to the reader task.
-   * @return [[empty]] if no eligible field appears in `fileConstants`; otherwise a projection
-   *         covering all matching fields in `expectedSchema` order.
-   * @throws NullPointerException if `expectedSchema`, `fileConstants`, or any map in
-   *                              `fileConstants` is `null`.
+   * @param table          Iceberg table providing all partition spec versions (`table.specs()`).
+   * @return [[empty]] if no required top-level field can be supplied from partition constants;
+   *         otherwise a projection covering all matching fields in `expectedSchema` order.
+   * @throws NullPointerException if `expectedSchema` or `table` is `null`.
    */
   def create(
       expectedSchema: Schema,
-      fileConstants: Iterable[JMap[Integer, _]]): IcebergPartitionProjection = {
+      table: Table): IcebergPartitionProjection = {
+    create(expectedSchema, table.specs().values().asScala)
+  }
+
+  /**
+   * Creates an [[IcebergPartitionProjection]] for all required top-level fields in
+   * `expectedSchema` that can be supplied from Iceberg's per-file partition or metadata constants:
+   *  - Top-level columns whose field ID is the source ID of an identity `PartitionField` in any
+   *    spec in `partitionSpecs` (files whose spec omits that field receive `null` in the partition
+   *    slot and resolve the column from Parquet).
+   *  - `MetadataColumns.SPEC_ID` (`_spec_id`), which is constant per file.
+   *  - `MetadataColumns.PARTITION_COLUMN_ID` (`_partition`) whenever its struct type is non-empty
+   *    (Parquet cannot represent an empty struct). Iceberg's `SparkScanBuilder` already populates
+   *    `_partition` in `expectedSchema` with the combined `Partitioning.partitionType(table)`
+   *    struct and reassigned non-colliding child field IDs.
+   *
+   * Row-lineage metadata columns (`_row_id`, `_last_updated_sequence_number`) are computed per row
+   * and remain in [[GpuParquetReaderPostProcessor]].
+   *
+   * @param expectedSchema Iceberg schema expected by the scan.
+   * @param partitionSpecs All partition spec versions applicable to the table.
+   * @return [[empty]] if no required top-level field can be supplied from partition constants;
+   *         otherwise a projection covering all matching fields in `expectedSchema` order.
+   * @throws NullPointerException if `expectedSchema` or `partitionSpecs` is `null`.
+   */
+  def create(
+      expectedSchema: Schema,
+      partitionSpecs: Iterable[PartitionSpec]): IcebergPartitionProjection = {
+    val identitySourceIds: Set[Int] = partitionSpecs.iterator.flatMap { spec =>
+      spec.fields().asScala.iterator
+        .filter(_.transform().isIdentity())
+        .map(_.sourceId())
+    }.toSet
     val fields = expectedSchema.columns().asScala.filter { field =>
-      canPush(field) && fileConstants.exists(_.containsKey(field.fieldId()))
+      val id = field.fieldId()
+      id == MetadataColumns.SPEC_ID.fieldId() ||
+        identitySourceIds.contains(id) ||
+        (id == MetadataColumns.PARTITION_COLUMN_ID &&
+          field.`type`().isStructType && !field.`type`().asStructType().fields().isEmpty)
     }.toSeq
     if (fields.isEmpty) {
       empty

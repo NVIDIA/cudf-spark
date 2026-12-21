@@ -2032,7 +2032,7 @@ _iceberg_partition_value_combine_scenarios = {
     # Bucket partitions with spec evolution reach the output only through metadata columns.
     'transform_spec_evolution': (
         _create_iceberg_partition_spec_evolution_table,
-        ['a, b, c, _spec_id, _partition', '_partition, c, _spec_id'],
+        ['a, b, c, _spec_id, _partition', '_partition, c, _spec_id', '_partition.b_bucket_10, _spec_id, c'],
         True),
     # `c` is missing, then an identity partition value, then physical as the spec evolves.
     'identity_spec_evolution': (
