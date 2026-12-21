@@ -16,17 +16,17 @@
 
 package com.nvidia.spark.rapids
 
-import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
-import java.util.concurrent.atomic.{AtomicInteger, AtomicReference, AtomicReferenceArray}
+import java.util.concurrent.{CyclicBarrier, Executors, ExecutorService, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{Rmm, RmmAllocationMode}
+import ai.rapids.cudf.Rmm
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.jni.RmmSpark
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito._
 import org.scalatest.BeforeAndAfterEach
-import org.scalatest.concurrent.{Eventually, TimeLimitedTests, TimeLimits}
+import org.scalatest.concurrent.{TimeLimitedTests, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Seconds, Span}
 import org.scalatestplus.mockito.MockitoSugar
@@ -34,21 +34,18 @@ import org.scalatestplus.mockito.MockitoSugar
 import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuSemaphoreSuite extends AnyFunSuite
-    with BeforeAndAfterEach with Eventually with MockitoSugar
-    with TimeLimits with TimeLimitedTests {
+    with BeforeAndAfterEach with MockitoSugar with TimeLimits  with TimeLimitedTests {
   // SparkSession startup can exceed 10 seconds when multiple isolated test JVMs start together.
   val timeLimit: Span = Span(30, Seconds)
 
   override def beforeEach(): Unit = {
     ScalableTaskCompletion.reset()
     GpuSemaphore.shutdown()
-    GpuDeviceManager.setMemorySizeForTesting(None)
     // semaphore tests depend on a SparkEnv being available
     val activeSession = SparkSession.getActiveSession
     if (activeSession.isDefined) {
@@ -66,21 +63,157 @@ class GpuSemaphoreSuite extends AnyFunSuite
   override def afterEach(): Unit = {
     ScalableTaskCompletion.reset()
     GpuSemaphore.shutdown()
-    GpuDeviceManager.setMemorySizeForTesting(None)
     SparkSession.getActiveSession.foreach(_.stop())
     SparkSession.clearActiveSession()
   }
 
-  def mockContext(taskAttemptId: Long, stageId: Int = 0): TaskContext = {
+  def mockContext(taskAttemptId: Long): TaskContext = {
     val context = mock[TaskContext]
     when(context.taskAttemptId()).thenReturn(taskAttemptId)
-    when(context.stageId()).thenReturn(stageId)
     context
   }
 
   test("Releasing before acquiring is not an error") {
     val context = mockContext(1)
     GpuSemaphore.releaseIfNecessary(context)
+  }
+
+  test("executor initialization constructs the backing semaphore eagerly") {
+    val previous = GpuDeviceManager.rmmTaskInitEnabled
+    try {
+      GpuDeviceManager.setRmmTaskInitEnabled(false)
+      withResource(mockConstruction(classOf[PrioritySemaphore[Long]])) { built =>
+        GpuSemaphore.initialize(0)
+        assert(built.constructed().size() == 1)
+      }
+    } finally {
+      GpuDeviceManager.setRmmTaskInitEnabled(previous)
+    }
+  }
+
+  test("executor init: only a successful acquire sets the task thread's device") {
+    val previous = GpuDeviceManager.rmmTaskInitEnabled
+    val worker = Executors.newSingleThreadExecutor()
+    try {
+      GpuDeviceManager.setRmmTaskInitEnabled(false)
+      GpuSemaphore.initialize(1)
+      val holder = mockContext(1)
+      GpuSemaphore.acquireIfNecessary(holder)
+      worker.submit[Unit](() => {
+        val context = spy(new MockTaskContext(taskAttemptId = 2, partitionId = 0))
+        TestUtils.withTaskContext(context, completesTask = true) {
+          assertNotAcquired(1, GpuSemaphore.tryAcquire(context))
+          verify(context, never()).resources()
+          GpuSemaphore.releaseIfNecessary(holder)
+          assertAcquired(GpuSemaphore.tryAcquire(context))
+          verify(context).resources()
+          GpuSemaphore.releaseIfNecessary(context)
+        }
+      }).get(15, TimeUnit.SECONDS)
+    } finally {
+      worker.shutdownNow()
+      GpuDeviceManager.setRmmTaskInitEnabled(previous)
+      assert(worker.awaitTermination(5, TimeUnit.SECONDS))
+    }
+  }
+
+  private def withTaskInit(body: ExecutorService => Unit): Unit = {
+    assert(!Rmm.isInitialized)
+    val previous = GpuDeviceManager.rmmTaskInitEnabled
+    // Device initialization is thread-local. Use fresh threads for each executor lifetime.
+    val workers = Executors.newFixedThreadPool(3)
+    try {
+      GpuDeviceManager.setRmmTaskInitEnabled(true)
+      SparkEnv.get.conf.set(RapidsConf.RMM_POOL.key, "ARENA")
+        .set(RapidsConf.RMM_EXACT_ALLOC.key, "256m")
+        .set(RapidsConf.CHUNKED_PACK_POOL_SIZE.key, "0")
+      val conf = SparkSession.getActiveSession.get.conf
+      conf.set(RapidsConf.CONCURRENT_GPU_TASKS.key, "2")
+      conf.set(RapidsConf.DYNAMIC_CONCURRENT_GPU_TASKS.key, "false")
+      body(workers)
+    } finally {
+      workers.shutdownNow()
+      GpuDeviceManager.setRmmTaskInitEnabled(previous)
+      assert(workers.awaitTermination(5, TimeUnit.SECONDS))
+      ScalableTaskCompletion.reset()
+      GpuSemaphore.shutdown()
+      if (Rmm.isInitialized) {
+        GpuDeviceManager.shutdown()
+      }
+    }
+  }
+
+  test("task init: release and shutdown without an acquire leave RMM untouched") {
+    withTaskInit { workers =>
+      workers.submit[Unit](() => {
+        withResource(mockConstruction(classOf[PrioritySemaphore[Long]])) { built =>
+          withResource(mockStatic(classOf[RmmSpark])) { rmm =>
+            GpuSemaphore.initialize(0)
+            GpuSemaphore.releaseIfNecessary(mockContext(1))
+            GpuSemaphore.shutdown()
+            assert(built.constructed().isEmpty)
+            assert(!Rmm.isInitialized)
+            rmm.verifyNoInteractions()
+          }
+        }
+      }).get(15, TimeUnit.SECONDS)
+    }
+  }
+
+  for (blocking <- Seq(true, false)) {
+    val method = if (blocking) "acquireIfNecessary" else "tryAcquire"
+    test(s"task init: $method retries after failure with the initialized stage budget") {
+      withTaskInit { workers =>
+        GpuSemaphore.initialize(0)
+        workers.submit[Unit](() => {
+          def acquire(ctx: TaskContext): Unit = {
+            if (blocking) GpuSemaphore.acquireIfNecessary(ctx)
+            else assertAcquired(GpuSemaphore.tryAcquire(ctx))
+          }
+
+          val conf = SparkEnv.get.conf
+          conf.set(RapidsConf.RMM_POOL.key, "invalid")
+          val failed = mockContext(1)
+          val error = intercept[IllegalArgumentException](acquire(failed))
+          assert(error.getMessage.contains("RMM pool set to 'invalid'"))
+          assert(!Rmm.isInitialized)
+          verify(failed, never()).addTaskCompletionListener[Unit](any())
+          GpuSemaphore.releaseIfNecessary(failed)
+
+          // Retry on the same thread and stage, with a different pool size. Each task
+          // must reserve half of the new pool, including the first successful caller.
+          conf.set(RapidsConf.RMM_POOL.key, "ARENA")
+            .set(RapidsConf.RMM_EXACT_ALLOC.key, "512m")
+          val Seq(first, second, third) = (2L to 4L).map(mockContext)
+          acquire(first)
+          assert(Rmm.isInitialized)
+          assert(Rmm.getPoolSize == 512L * 1024 * 1024)
+          assertAcquired(GpuSemaphore.tryAcquire(second))
+          assertNotAcquired(2, GpuSemaphore.tryAcquire(third))
+          GpuSemaphore.releaseIfNecessary(first)
+          assertAcquired(GpuSemaphore.tryAcquire(third))
+        }).get(15, TimeUnit.SECONDS)
+      }
+    }
+  }
+
+  test("task init: concurrent first callers share one pool budget across cold stages") {
+    withTaskInit { workers =>
+      GpuSemaphore.initialize(0)
+      val start = new CyclicBarrier(3)
+      val attempts = (1 to 3).map { id =>
+        val context = mockContext(id)
+        when(context.stageId()).thenReturn(id)
+        workers.submit[TryAcquireResult](() => {
+          start.await(10, TimeUnit.SECONDS)
+          GpuSemaphore.tryAcquire(context)
+        })
+      }
+      val results = attempts.map(_.get(15, TimeUnit.SECONDS))
+      assert(Rmm.isInitialized)
+      assert(results.count(_ == SemaphoreAcquired) == 2)
+      assert(results.count(_ == AcquireFailed(2)) == 1)
+    }
   }
 
   test("Double release is not an error") {
@@ -220,160 +353,6 @@ class GpuSemaphoreSuite extends AnyFunSuite
       GpuSemaphore.releaseIfNecessary(context2)
       TaskRegistryTracker.clearRegistry()
       produced.foreach(_.close())
-    }
-  }
-
-  private val gib = 1024L * 1024 * 1024
-
-  private def sqlConf(entries: (String, String)*): SQLConf = {
-    val conf = new SQLConf()
-    entries.foreach { case (k, v) => conf.setConfString(k, v) }
-    conf
-  }
-
-  for (path <- Seq("tryAcquire", "queued acquire", "cold wakeup")) {
-    test(s"task init: $path charges the holder before opening the gate") {
-      // Control exactly when the pool appears, without initializing it on the waiter thread.
-      SparkEnv.get.conf.set(RapidsConf.SQL_MODE.key, "explainOnly")
-      val previous = GpuDeviceManager.rmmTaskInitEnabled
-      GpuDeviceManager.setRmmTaskInitEnabled(true)
-      GpuSemaphore.initialize(0)
-      def fixed(n: Int): SQLConf = sqlConf(RapidsConf.CONCURRENT_GPU_TASKS.key -> n.toString,
-        RapidsConf.DYNAMIC_CONCURRENT_GPU_TASKS.key -> "false")
-      val (full, half) = (fixed(1), fixed(2))
-      val Seq(first, holder, probe, all) = (1 to 4).map(i => mockContext(i, i))
-      val cold = path == "cold wakeup"
-      val pool = Executors.newSingleThreadExecutor()
-      try {
-        def initPool(): Unit = Rmm.initialize(RmmAllocationMode.ARENA, null, 257L * 1024 * 1024)
-        if (path == "tryAcquire") {
-          initPool()
-          SQLConf.withExistingConf(full)(assertAcquired(GpuSemaphore.tryAcquire(holder)))
-        } else {
-          SQLConf.withExistingConf(half)(GpuSemaphore.acquireIfNecessary(first))
-          val thread = new AtomicReference[Thread]()
-          val waiter = pool.submit(new Callable[Unit] {
-            override def call(): Unit = SQLConf.withExistingConf(if (cold) half else full) {
-              thread.set(Thread.currentThread())
-              GpuSemaphore.acquireIfNecessary(holder)
-            }
-          })
-          eventually(timeout(Span(5, Seconds))) { assertWaiting(thread.get()) }
-          initPool()
-          // Re-entering completes cold init without releasing. Otherwise the queued grant
-          // is made with a visible pool but the gate still closed.
-          if (cold) assertAcquired(GpuSemaphore.tryAcquire(first))
-          else GpuSemaphore.releaseIfNecessary(first)
-          waiter.get(5, TimeUnit.SECONDS)
-        }
-        assertResult(8L)(GpuSemaphore.computeMaxPermits())
-        SQLConf.withExistingConf(half) {
-          assertNotAcquired(if (cold) 2 else 1, GpuSemaphore.tryAcquire(probe))
-        }
-        Seq(first, holder).foreach(GpuSemaphore.releaseIfNecessary)
-        SQLConf.withExistingConf(full)(assertAcquired(GpuSemaphore.tryAcquire(all)))
-      } finally {
-        pool.shutdownNow()
-        pool.awaitTermination(5, TimeUnit.SECONDS)
-        GpuDeviceManager.setRmmTaskInitEnabled(previous)
-        Seq(first, holder, probe, all).foreach(GpuSemaphore.releaseIfNecessary)
-        TaskRegistryTracker.clearRegistry()
-        if (Rmm.isInitialized) Rmm.shutdown()
-      }
-    }
-  }
-
-  private def assertWaiting(t: Thread): Unit = {
-    assert(t != null && t.getState == Thread.State.WAITING &&
-      t.getStackTrace.exists(_.getClassName == classOf[PrioritySemaphore[_]].getName))
-  }
-
-  test("lazy budget initialization upgrades bootstrap permits and refreshes stage estimators") {
-    GpuDeviceManager.setRmmTaskInitEnabled(false)
-    GpuSemaphore.shutdown()
-    GpuSemaphore.initialize(0)
-    val stageAConf = sqlConf(RapidsConf.CONCURRENT_GPU_TASKS.key -> "1",
-      RapidsConf.DYNAMIC_CONCURRENT_GPU_TASKS.key -> "true")
-    val stageBConf = sqlConf(RapidsConf.CONCURRENT_GPU_TASKS.key -> "2",
-      RapidsConf.DYNAMIC_CONCURRENT_GPU_TASKS.key -> "false")
-    val coldConf = sqlConf(RapidsConf.DYNAMIC_CONCURRENT_GPU_TASKS.key -> "true",
-      RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "1g")
-    val (ctxA, ctxB) = (mockContext(1L, stageId = 50), mockContext(2L, stageId = 51))
-    val coldContexts = (10L to 14L).map(id => mockContext(id, stageId = 52))
-    try {
-      SQLConf.withExistingConf(stageAConf)(assertAcquired(GpuSemaphore.tryAcquire(ctxA)))
-      SQLConf.withExistingConf(stageBConf)(assertNotAcquired(1, GpuSemaphore.tryAcquire(ctxB)))
-      GpuDeviceManager.setMemorySizeForTesting(Some(24L * gib))
-      SQLConf.withExistingConf(stageAConf)(assertAcquired(GpuSemaphore.tryAcquire(ctxA)))
-      SQLConf.withExistingConf(stageBConf)(assertNotAcquired(1, GpuSemaphore.tryAcquire(ctxB)))
-      GpuSemaphore.releaseIfNecessary(ctxA)
-      SQLConf.withExistingConf(coldConf) {
-        coldContexts.take(4).foreach(ctx => assertAcquired(GpuSemaphore.tryAcquire(ctx)))
-        assertNotAcquired(4, GpuSemaphore.tryAcquire(coldContexts(4)))
-      }
-    } finally {
-      (Seq(ctxA, ctxB) ++ coldContexts).foreach(GpuSemaphore.releaseIfNecessary)
-      TaskRegistryTracker.clearRegistry()
-    }
-  }
-
-  test("queued tasks from another stage refresh zero-budget estimates before release admission") {
-    GpuDeviceManager.setRmmTaskInitEnabled(false)
-    val scenarios = Seq((Some("1"), "true", 4, 1), (Some("2"), "false", 4, 2), (None, "true", 6, 4))
-    scenarios.foreach { case (concurrentOpt, dynamicStr, numWaiters, expectedMax) =>
-      GpuSemaphore.shutdown()
-      GpuDeviceManager.setMemorySizeForTesting(None)
-      GpuSemaphore.initialize(0)
-      val stageAConf = sqlConf(RapidsConf.DYNAMIC_CONCURRENT_GPU_TASKS.key -> "true",
-        RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "1g")
-      val stageBConf = sqlConf((Seq(RapidsConf.DYNAMIC_CONCURRENT_GPU_TASKS.key -> dynamicStr,
-        RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "1g") ++
-        concurrentOpt.map(RapidsConf.CONCURRENT_GPU_TASKS.key -> _)): _*)
-      val (stageACtx, probeCtx) = (mockContext(1L, stageId = 60), mockContext(999L, stageId = 61))
-      val stageBContexts = (0 until numWaiters).map(i => mockContext(100L + i, stageId = 61))
-      val waiterThreads = new AtomicReferenceArray[Thread](numWaiters)
-      val (waveLatch, holdLatch) = (new CountDownLatch(expectedMax), new CountDownLatch(1))
-      val (activeCount, peakConcurrent) = (new AtomicInteger(0), new AtomicInteger(0))
-      val pool = Executors.newFixedThreadPool(numWaiters)
-      try {
-        SQLConf.withExistingConf(stageAConf)(GpuSemaphore.acquireIfNecessary(stageACtx))
-        val futures = (0 until numWaiters).map { idx =>
-          pool.submit(new Callable[Unit] {
-            override def call(): Unit = SQLConf.withExistingConf(stageBConf) {
-              waiterThreads.set(idx, Thread.currentThread())
-              GpuSemaphore.acquireIfNecessary(stageBContexts(idx))
-              try {
-                peakConcurrent.accumulateAndGet(activeCount.incrementAndGet(), math.max)
-                waveLatch.countDown()
-                assert(holdLatch.await(15, TimeUnit.SECONDS))
-              } finally {
-                activeCount.decrementAndGet()
-                GpuSemaphore.releaseIfNecessary(stageBContexts(idx))
-                TaskRegistryTracker.clearRegistry()
-              }
-            }
-          })
-        }
-        eventually(timeout(Span(15, Seconds))) {
-          (0 until numWaiters).foreach(idx => assertWaiting(waiterThreads.get(idx)))
-        }
-        GpuDeviceManager.setMemorySizeForTesting(Some(24L * gib))
-        SQLConf.withExistingConf(stageAConf)(GpuSemaphore.releaseIfNecessary(stageACtx))
-        assert(waveLatch.await(15, TimeUnit.SECONDS))
-        assertResult(expectedMax)(activeCount.get())
-        SQLConf.withExistingConf(stageBConf) {
-          assertNotAcquired(expectedMax, GpuSemaphore.tryAcquire(probeCtx))
-        }
-        holdLatch.countDown()
-        futures.foreach(_.get(15, TimeUnit.SECONDS))
-        assertResult(expectedMax)(peakConcurrent.get())
-      } finally {
-        holdLatch.countDown()
-        (Seq(stageACtx, probeCtx) ++ stageBContexts).foreach(GpuSemaphore.releaseIfNecessary)
-        pool.shutdownNow()
-        pool.awaitTermination(10, TimeUnit.SECONDS)
-        TaskRegistryTracker.clearRegistry()
-      }
     }
   }
 }

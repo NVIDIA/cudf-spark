@@ -16,10 +16,8 @@
 
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.{CudaMemInfo, CudfException, DeviceMemoryBuffer, Rmm, RmmAllocationMode}
+import ai.rapids.cudf.{CudaMemInfo, DeviceMemoryBuffer, Rmm}
 import com.nvidia.spark.rapids.Arm.withResource
-import org.mockito.Mockito.{mock, mockStatic}
-import org.mockito.invocation.InvocationOnMock
 import org.scalatest.BeforeAndAfter
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -681,67 +679,5 @@ class GpuDeviceManagerSuite extends AnyFunSuite with BeforeAndAfter {
       GpuDeviceManager.resetForceIntegratedGpuForTesting()
       TestMemoryChecker.setAvailableMemoryBytes(None)
     }
-  }
-
-  test("getInitializedRmmPoolSize and GpuSemaphore budget reflect effective RMM pool ceiling") {
-    val rawDeviceBytes = 32768L * mib
-    GpuDeviceManager.shutdown()
-    try {
-      assertResult(0L)(GpuDeviceManager.getInitializedRmmPoolSize)
-      GpuDeviceManager.setMemorySizeForTesting(Some(rawDeviceBytes))
-      assertResult(rawDeviceBytes)(GpuSemaphore.effectiveMemorySize())
-      GpuDeviceManager.setForceIntegratedGpuForTesting(false)
-      val memInfo = TestCudaMemInfo.create(total = 16384 * mib, free = 12288 * mib)
-      assertResult(5808 * mib)(executorPoolSize(ucxConf("ASYNC", "0.5", "0.9"), memInfo))
-      val smallPool = 256L * mib
-      Rmm.initialize(RmmAllocationMode.ARENA, null, smallPool)
-      try {
-        assertResult(smallPool)(GpuDeviceManager.getInitializedRmmPoolSize)
-        assertResult(smallPool)(GpuSemaphore.effectiveMemorySize())
-        assertResult(smallPool / GpuSemaphore.PERMIT_MEMORY_SIZE)(GpuSemaphore.computeMaxPermits())
-      } finally {
-        Rmm.shutdown()
-      }
-      assertResult(0L)(GpuDeviceManager.getInitializedRmmPoolSize)
-      assertResult(rawDeviceBytes)(GpuSemaphore.effectiveMemorySize())
-    } finally {
-      GpuDeviceManager.resetForceIntegratedGpuForTesting()
-      GpuDeviceManager.setMemorySizeForTesting(None)
-    }
-  }
-
-  test("initializeMemory publishes only a successful pool and resets it on shutdown") {
-    val exactPoolBytes = 256L * mib
-    val conf = new SparkConf().set(RapidsConf.RMM_POOL.key, "ASYNC")
-      .set(RapidsConf.CHUNKED_PACK_POOL_SIZE.key, "0")
-      .set(RapidsConf.RMM_EXACT_ALLOC.key, exactPoolBytes.toString)
-    def init(): Unit = GpuDeviceManager.initializeMemory(None, Some(new RapidsConf(conf)))
-    def assertUnpublished(): Unit = {
-      assertResult(0L)(GpuDeviceManager.getInitializedRmmPoolSize)
-      assertResult(0L)(GpuDeviceManager.getMemorySize)
-    }
-    SparkSession.builder().master("local[1]").getOrCreate()
-    try {
-      conf.set(RapidsConf.UVM_ENABLED.key, "true")
-      assert(intercept[IllegalArgumentException](init()).getMessage.contains("CUDA_ASYNC"))
-      assertUnpublished()
-      conf.set(RapidsConf.UVM_ENABLED.key, "false")
-      val failure = mock(classOf[CudfException])
-      withResource(mockStatic(classOf[Rmm], (call: InvocationOnMock) => {
-        if (call.getMethod.getName != "initialize") call.callRealMethod()
-        else if (call.getArgument[Int](0) == RmmAllocationMode.CUDA_ASYNC) throw failure
-        else throw new IllegalStateException("failed fallback")
-      })) { _ =>
-        assertResult(Seq(failure))(intercept[IllegalStateException](init()).getSuppressed.toSeq)
-      }
-      assertUnpublished()
-      conf.set(RapidsConf.RMM_POOL.key, "ARENA")
-      init()
-      assertResult(exactPoolBytes)(GpuDeviceManager.getInitializedRmmPoolSize)
-      assertResult(exactPoolBytes)(GpuDeviceManager.getMemorySize)
-    } finally {
-      GpuDeviceManager.shutdown()
-    }
-    assertUnpublished()
   }
 }

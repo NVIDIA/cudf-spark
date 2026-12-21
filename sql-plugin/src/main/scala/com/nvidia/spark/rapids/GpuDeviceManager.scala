@@ -57,14 +57,9 @@ object GpuDeviceManager extends Logging {
    */
   def getNumCores: Int = numCores
 
-  @volatile private var memorySize = 0L
-  @volatile private var memorySizeOverrideForTesting: Option[Long] = None
+  private var memorySize = 0L
 
-  def getMemorySize: Long = memorySizeOverrideForTesting.getOrElse(memorySize)
-
-  private[rapids] def setMemorySizeForTesting(bytes: Option[Long]): Unit = {
-    memorySizeOverrideForTesting = bytes
-  }
+  def getMemorySize: Long = memorySize
 
   // Memory resource used only for cudf::chunked_pack to allocate scratch space
   // during spill to host. This is done to set aside some memory for this operation
@@ -107,17 +102,6 @@ object GpuDeviceManager extends Logging {
    */
   private def isIntegratedGpu: Boolean = {
     forceIntegratedGpu.getOrElse(DeviceAttr.isIntegratedGPU == 1)
-  }
-
-  /** Effective ceiling in bytes of the initialized RMM pool, or 0L if RMM is uninitialized. */
-  def getInitializedRmmPoolSize: Long = {
-    val rmmInitialized =
-      try { Rmm.isInitialized } catch { case NonFatal(_) | _: LinkageError => false }
-    if (!rmmInitialized) 0L else {
-      val rmmPool = Rmm.getPoolSize
-      if (rmmPool > 0L && poolSizeLimit > 0L) math.min(rmmPool, poolSizeLimit)
-      else math.max(rmmPool, math.max(poolSizeLimit, 0L))
-    }
   }
 
   @volatile private var poolSizeLimit = 0L
@@ -222,7 +206,6 @@ object GpuDeviceManager extends Logging {
     chunkedPackMemoryResource.foreach(_.close)
     chunkedPackMemoryResource = None
     poolSizeLimit = 0L
-    memorySize = 0L
 
     GpuShuffleEnv.closeBroadcastCacheAndThen {
       SpillFramework.shutdown()
@@ -455,6 +438,7 @@ object GpuDeviceManager extends Logging {
 
       val info = Cuda.memGetInfo()
       val poolAllocation = computeRmmPoolSize(conf, info)
+      memorySize = poolAllocation
       val features = new ArrayBuffer[String](3 /* 1.pool type, 2.uvm mode, 3.log sink */)
       var init = rmmModeFromConf(conf, Some(features))
 
@@ -484,6 +468,7 @@ object GpuDeviceManager extends Logging {
 
       Cuda.setDevice(gpuId)
       try {
+        poolSizeLimit = poolAllocation
         Rmm.initialize(init, logConf, poolAllocation)
       } catch {
         case firstEx: CudfException if ((init & RmmAllocationMode.CUDA_ASYNC) != 0) => {
@@ -497,19 +482,13 @@ object GpuDeviceManager extends Logging {
               logError(
                 "Failed to initialize RMM with either ASYNC or ARENA allocators. Exiting...")
               secondEx.addSuppressed(firstEx)
+              poolSizeLimit = 0L
               throw secondEx
             }
           }
         }
       }
-      poolSizeLimit = poolAllocation
-      memorySize = poolAllocation
-    } else if (poolSizeLimit <= 0L) {
-      val existingPoolSize = Rmm.getPoolSize
-      if (existingPoolSize > 0L) {
-        poolSizeLimit = existingPoolSize
-        memorySize = existingPoolSize
-      }
+
     }
   }
 
