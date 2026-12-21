@@ -19,13 +19,13 @@ Update these properties together:
 - `<cudf.git.branch>`
 - `<rapids.cmake.branch>`
 
-The template defaults to `26.06.0` with `rapids-4-spark_${scala.binary.version}`. When selecting `26.12.0-SNAPSHOT` built from the renamed sources, also set `rapids4spark.artifactId` to `cudf-spark_${scala.binary.version}` in the generated POM. Changing only `rapids4spark.version` does not change the Maven artifact ID.
+The template defaults to `26.06.0` with `rapids-4-spark_${scala.binary.version}`. When selecting `27.02.0-SNAPSHOT` built from the renamed sources, also set `rapids4spark.artifactId` to `cudf-spark_${scala.binary.version}` in the generated POM. Changing only `rapids4spark.version` does not change the Maven artifact ID.
 
 For example, to test a locally installed Scala 2.12 snapshot:
 
 ```bash
 mvn test -Dsuites=com.udf.UnitTest \
-  -Drapids4spark.version=26.12.0-SNAPSHOT \
+  -Drapids4spark.version=27.02.0-SNAPSHOT \
   -Drapids4spark.artifactId=cudf-spark_2.12
 ```
 

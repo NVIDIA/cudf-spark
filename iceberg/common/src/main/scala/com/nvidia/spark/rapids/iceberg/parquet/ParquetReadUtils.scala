@@ -16,17 +16,14 @@
 
 package com.nvidia.spark.rapids.iceberg.parquet
 
-import java.util.Collections
-import java.util.function.IntPredicate
+import java.util.{Arrays, Collections}
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.rapids.GpuMetric
 import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.iceberg.Schema
 import org.apache.iceberg.expressions.{Binder, Expression}
-import org.apache.iceberg.parquet.{ParquetBloomRowGroupFilter, ParquetDictionaryRowGroupFilter, ParquetMetricsRowGroupFilter, ParquetSchemaUtil}
-import org.apache.iceberg.shaded.org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.iceberg.parquet.ParquetSchemaUtil
 import org.apache.iceberg.shaded.org.apache.parquet.schema.MessageType
 
 /** Compatibility implementations used by Iceberg shims before 1.12. */
@@ -43,31 +40,27 @@ object ParquetReadUtils {
     ParquetSchemaProjection.preserveStructValidity(fileSchema, projected, requiredSchema)
   }
 
-  def rowGroupFilter(
-      reader: ParquetFileReader,
-      requiredSchema: Schema,
-      fileSchema: MessageType,
-      filter: Expression,
-      caseSensitive: Boolean,
-      dictFilterTime: GpuMetric): IntPredicate = {
+  def rowGroupFilter(builder: GpuRowGroupFilterBuilder): GpuRowGroupFilter = {
+    val reader = builder.getReader
+    val requiredSchema = builder.getRequiredSchema
+    val fileSchema = builder.getFileSchema
+    val filter = builder.getFilter
+    val caseSensitive = builder.isCaseSensitive
+    val metrics = builder.getMetrics
+    val recordTimeMetric = builder.getRecordTimeMetric
     // Older filters treat absent columns as null, ignoring initial defaults. Spark must
     // evaluate these residuals after defaults are materialized, so retain every row group.
     if (hasMissingDefaultFilter(fileSchema, requiredSchema, filter, caseSensitive)) {
-      (_: Int) => true
+      GpuRowGroupFilter.ACCEPT_ALL
     } else {
-      val stats = new ParquetMetricsRowGroupFilter(requiredSchema, filter, caseSensitive)
-      val dictionary = new ParquetDictionaryRowGroupFilter(requiredSchema, filter, caseSensitive)
-      val bloom = new ParquetBloomRowGroupFilter(requiredSchema, filter, caseSensitive)
-      val blocks = reader.getRowGroups
-      val shouldRead: IntPredicate = (index: Int) => {
-        val block = blocks.get(index)
-        stats.shouldRead(fileSchema, block) &&
-          dictFilterTime.ns {
-            dictionary.shouldRead(fileSchema, block, reader.getDictionaryReader(block))
-          } &&
-          bloom.shouldRead(fileSchema, block, reader.getBloomFilterDataReader(block))
-      }
-      shouldRead
+      new GpuCompositeRowGroupFilter(Arrays.asList(
+        new GpuStatsRowGroupFilter(fileSchema, requiredSchema, filter, caseSensitive),
+        new GpuDictionaryRowGroupFilter(
+          reader, fileSchema, requiredSchema, filter, caseSensitive, metrics, recordTimeMetric,
+          builder.getDictHeaderReadBytes, builder.getDictMaxInitialReadBytes,
+          builder.getDictMaxPageBytes),
+        new GpuBloomRowGroupFilter(
+          reader, fileSchema, requiredSchema, filter, caseSensitive, metrics, recordTimeMetric)))
     }
   }
 

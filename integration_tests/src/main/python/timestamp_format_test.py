@@ -35,6 +35,94 @@ _OFFSET_FORMAT = "yyyy-MM-dd'T'HH:mm:ss.SSSXXX"
 _TIMEZONES = ['UTC', 'Asia/Shanghai', 'America/New_York']
 
 
+@incompat
+@allow_non_gpu(*non_utc_allow)
+@pytest.mark.parametrize('zone', _TIMEZONES)
+@pytest.mark.parametrize('pattern,values', [
+    ('yyyy-MM-dd hh a', [
+        '2009-12-12 01 am',
+        '2009-12-12 12 am',
+        '2009-12-12 01 pm',
+        '2009-12-12 12 pm',
+    ]),
+    ('yyyy hh:mm:ss', [
+        '2009 11:30:01',
+        '2019 10:10:10',
+        '2019 12:00:00',
+    ]),
+    ('hh:mm a', [
+        *['{:02d}:11 AM'.format(hour) for hour in range(1, 13)],
+        *['{:02d}:11 PM'.format(hour) for hour in range(1, 13)],
+        '01:11 am',
+        '11:11 pm',
+        None,
+    ]),
+    ('a hh:mm', [
+        *['AM {:02d}:11'.format(hour) for hour in range(1, 13)],
+        *['PM {:02d}:11'.format(hour) for hour in range(1, 13)],
+        'am 01:11',
+        'pm 11:11',
+        None,
+    ]),
+    ('yyyy-MM-dd hh:mm:ss a', [
+        '2024-01-01 12:00:00 AM',
+        '2024-01-01 12:00:00 PM',
+        '2024-01-01 01:02:03 AM',
+        '2024-01-01 11:59:59 PM',
+        '2024-01-01 01:02:03 am',
+        '2024-01-01 11:59:59 pm',
+        None,
+    ]),
+])
+def test_timestamp_twelve_hour_parsing(zone, pattern, values):
+    def query(spark):
+        df = spark.createDataFrame([(value,) for value in values], 'a string')
+        return df.select(
+            'a',
+            f.to_timestamp('a', pattern),
+            f.unix_timestamp('a', pattern),
+            f.to_date('a', pattern),
+            f.expr('to_unix_timestamp(a, "{}")'.format(pattern)))
+
+    conf = dict(_CONF, **{
+        'spark.cudf.sql.incompatibleDateFormats.enabled': True,
+        'spark.sql.session.timeZone': zone,
+    })
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, exist_classes='GpuGetTimestamp,GpuUnixTimestamp,GpuToUnixTimestamp',
+        non_exist_classes='GpuCpuBridgeExpression', conf=conf)
+
+
+@incompat
+@allow_non_gpu(*non_utc_allow)
+@pytest.mark.parametrize('zone', _TIMEZONES)
+@pytest.mark.parametrize('pattern', [
+    'yyyy-MM-dd hh:mm:ss a',
+    'a hh:mm',
+])
+def test_timestamp_twelve_hour_formatting(zone, pattern):
+    values = [
+        '2024-01-01 00:00:00',
+        '2024-01-01 01:02:03',
+        '2024-01-01 11:59:59',
+        '2024-01-01 12:00:00',
+        '2024-01-01 13:02:03',
+        '2024-01-01 23:59:59',
+        None,
+    ]
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.createDataFrame([(value,) for value in values], 'a string').select(
+            'a',
+            f.date_format(f.col('a').cast('timestamp'), pattern),
+            f.from_unixtime(f.col('a').cast('timestamp').cast('long'), pattern)),
+        exist_classes='GpuDateFormatClass,GpuFromUnixTime',
+        non_exist_classes='GpuCpuBridgeExpression',
+        conf=dict(_CONF, **{
+            'spark.cudf.sql.incompatibleDateFormats.enabled': True,
+            'spark.sql.session.timeZone': zone,
+        }))
+
+
 @allow_non_gpu(*non_utc_allow)
 @pytest.mark.parametrize('separator', [' ', "'T'"])
 @pytest.mark.parametrize('fraction', ['', '.SSS'])

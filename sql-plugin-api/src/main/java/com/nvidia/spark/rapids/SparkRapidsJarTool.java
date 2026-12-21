@@ -63,7 +63,8 @@ public final class SparkRapidsJarTool {
   private static final String NATIVE_DEP_UTIL = "ai.rapids.cudf.NativeDepUtil";
   private static final String NATIVE_DEP_UTIL_CLASS =
       "ai/rapids/cudf/NativeDepUtil.class";
-  private static final Pattern SPARK_SHIM = Pattern.compile("spark(\\d)(\\d)(\\d)(.*)");
+  private static final Pattern SPARK_SHIM =
+      Pattern.compile("spark(\\d)(\\d)(\\d{1,2})([a-z][a-z0-9]*)?");
   private static final int COPY_BUFFER_SIZE = 128 * 1024;
   static final String ZSTD_INPUT_STREAM = "com.github.luben.zstd.ZstdInputStreamNoFinalizer";
   private static final String EXTRACT_COMMAND =
@@ -387,7 +388,7 @@ public final class SparkRapidsJarTool {
   }
 
   private static Set<String> findSparkShims(JarFile jar) throws IOException {
-    Set<String> shims = new TreeSet<>();
+    Set<String> shims = new TreeSet<>(SparkRapidsJarTool::compareSparkShims);
     JarEntry services = jar.getJarEntry(SHIM_SERVICES);
     if (services != null) {
       try (BufferedReader reader = new BufferedReader(new InputStreamReader(
@@ -408,13 +409,38 @@ public final class SparkRapidsJarTool {
     return shims;
   }
 
-  private static String formatSparkShim(String shim) {
+  static int compareSparkShims(String left, String right) {
+    Matcher leftMatcher = SPARK_SHIM.matcher(left);
+    Matcher rightMatcher = SPARK_SHIM.matcher(right);
+    boolean leftMatches = leftMatcher.matches();
+    boolean rightMatches = rightMatcher.matches();
+    if (leftMatches != rightMatches) {
+      return leftMatches ? -1 : 1;
+    }
+    if (!leftMatches) {
+      return left.compareTo(right);
+    }
+    for (int group = 1; group <= 3; group++) {
+      int result = Integer.compare(
+          Integer.parseInt(leftMatcher.group(group)),
+          Integer.parseInt(rightMatcher.group(group)));
+      if (result != 0) {
+        return result;
+      }
+    }
+    String leftSuffix = leftMatcher.group(4) == null ? "" : leftMatcher.group(4);
+    String rightSuffix = rightMatcher.group(4) == null ? "" : rightMatcher.group(4);
+    int suffixResult = leftSuffix.compareTo(rightSuffix);
+    return suffixResult != 0 ? suffixResult : left.compareTo(right);
+  }
+
+  static String formatSparkShim(String shim) {
     Matcher matcher = SPARK_SHIM.matcher(shim);
     if (!matcher.matches()) {
       return shim;
     }
     String version = matcher.group(1) + "." + matcher.group(2) + "." + matcher.group(3);
-    String suffix = matcher.group(4);
+    String suffix = matcher.group(4) == null ? "" : matcher.group(4);
     if (suffix.startsWith("db") && suffix.length() > 2) {
       version += "-databricks-" + suffix.substring(2);
     } else if (!suffix.isEmpty()) {

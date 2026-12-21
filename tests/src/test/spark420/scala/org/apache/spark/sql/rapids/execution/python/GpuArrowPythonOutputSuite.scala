@@ -22,7 +22,6 @@ package org.apache.spark.sql.rapids.execution.python
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream}
 import java.util.Collections
-import java.util.concurrent.atomic.AtomicBoolean
 
 import ai.rapids.cudf.Table
 import com.nvidia.spark.rapids.Arm.withResource
@@ -55,21 +54,7 @@ class GpuArrowPythonOutputSuite extends RmmSparkRetrySuiteBase {
       timeZoneId = "UTC",
       conf = Map.empty,
       maxBatchSize = 1024,
-      pythonOutSchema = schema) {
-
-    def newTestReader(stream: DataInputStream): Iterator[ColumnarBatch] = {
-      setMinReadTargetNumRows(1)
-      val writer = newWriter(null, null, Iterator.empty, 0, null)
-      newReaderIterator(
-        stream,
-        writer,
-        0L,
-        null,
-        null,
-        None,
-        new AtomicBoolean(true),
-        null)
-    }
+      pythonOutSchema = schema) with GpuArrowPythonOutputTestShim {
 
     def batchesProcessed(reader: Iterator[ColumnarBatch]): Long = {
       readerMetric(reader, "batchesProcessed")
@@ -94,7 +79,7 @@ class GpuArrowPythonOutputSuite extends RmmSparkRetrySuiteBase {
     withTestSparkEnv {
       val runner = new TestRunner
       val reader = runner.newTestReader(new DataInputStream(
-        new ByteArrayInputStream(arrowStreamWithEndSignals())))
+        new ByteArrayInputStream(arrowStreamWithEndSignals(runner))))
 
       assert(reader.hasNext)
       withResource(reader.next()) { batch =>
@@ -123,9 +108,10 @@ class GpuArrowPythonOutputSuite extends RmmSparkRetrySuiteBase {
     }
   }
 
-  private def arrowStreamWithEndSignals(): Array[Byte] = {
+  private def arrowStreamWithEndSignals(runner: TestRunner): Array[Byte] = {
     val output = new ByteArrayOutputStream()
     val dataOut = new DataOutputStream(output)
+    runner.writeInitResponsePrefix(dataOut)
     dataOut.writeInt(SpecialLengths.START_ARROW_STREAM)
     withResource(GpuArrowWriter(schema, 1024)) { writer =>
       writer.start(dataOut)

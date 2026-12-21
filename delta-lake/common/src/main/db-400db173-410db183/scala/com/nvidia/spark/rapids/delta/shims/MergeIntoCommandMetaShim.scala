@@ -25,9 +25,10 @@ import com.databricks.sql.transaction.tahoe.sources.DeltaSQLConf
 import com.nvidia.spark.rapids.{RapidsConf, RapidsMeta}
 import com.nvidia.spark.rapids.delta.{MergeIntoCommandEdgeMeta, MergeIntoCommandMeta}
 
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.execution.command.RunnableCommand
 
-object MergeIntoCommandMetaShim {
+object MergeIntoCommandMetaShim extends Logging {
   def tagForGpu(meta: MergeIntoCommandMeta, mergeCmd: MergeIntoCommand): Unit = {
     tagForGpuCommon(meta, mergeCmd)
   }
@@ -52,8 +53,28 @@ object MergeIntoCommandMetaShim {
     }
   }
 
+  /**
+   * Low shuffle merge rewrites the touched files, while classic GPU merge can write persistent
+   * deletion vectors and leave unmodified rows in place. Choose classic GPU merge whenever the
+   * MERGE writes persistent deletion vectors.
+   */
+  private def useLowShuffleMerge(mergeCmd: MergeIntoCommandBase, conf: RapidsConf): Boolean = {
+    if (!conf.isDeltaLowShuffleMergeEnabled) {
+      false
+    } else if (PersistentDeletionVectorMetaShim.writesPersistentDeletionVectors(
+        mergeCmd.conf,
+        mergeCmd.targetFileIndex.deltaLog.unsafeVolatileSnapshot,
+        DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS)) {
+      logWarning("Persistent deletion vector writes are not supported by low shuffle merge, " +
+        "using classic GPU merge.")
+      false
+    } else {
+      true
+    }
+  }
+
   def convertToGpu(mergeCmd: MergeIntoCommand, conf: RapidsConf): RunnableCommand = {
-    if (conf.isDeltaLowShuffleMergeEnabled) {
+    if (useLowShuffleMerge(mergeCmd, conf)) {
       GpuLowShuffleMergeCommand(
         mergeCmd.source,
         mergeCmd.target,
@@ -85,7 +106,7 @@ object MergeIntoCommandMetaShim {
   }
 
   def convertToGpu(mergeCmd: MergeIntoCommandEdge, conf: RapidsConf): RunnableCommand = {
-    if (conf.isDeltaLowShuffleMergeEnabled) {
+    if (useLowShuffleMerge(mergeCmd, conf)) {
       GpuLowShuffleMergeCommand(
         mergeCmd.source,
         mergeCmd.target,

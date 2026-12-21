@@ -255,7 +255,9 @@ case class HiveHashRuleMeta(
       inputType match {
         case at: ArrayType => 1 + getMaxStackDepth(at.elementType)
         case st: StructType =>
-          1 + st.map(f => getMaxStackDepth(f.dataType)).max
+          // Start from 0 like `check_nested_depth` in hive_hash.cu, so a struct with no
+          // fields counts 1.
+          1 + st.map(f => getMaxStackDepth(f.dataType)).foldLeft(0)(math.max)
         case _ => 0 // primitive types
       }
     }
@@ -634,6 +636,14 @@ case class ApproximatePercentileRuleMeta(
     r: DataFromReplacementRule)
   extends TypedImperativeAggExprMeta[ApproximatePercentile](c, conf, p, r) {
   override def tagAggForGpu(): Unit = {
+    // The t-digest returns doubles, which are cast back to the input type for each percentile.
+    c.children.head.dataType match {
+      case dt: DecimalType if !GpuCast.isNativeDecimalTargetSupported(dt) =>
+        willNotWorkOnGpu(
+          s"approx_percentile cannot convert its result to ${dt.catalogString} on the GPU")
+      case _ =>
+    }
+
     // check if the percentile expression can be supported on GPU
     childExprs(1).wrapped match {
       case lit: Literal => lit.value match {

@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.python.EvalPythonExec
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuFileSourceScanExec, GpuShuffleEnv}
 import org.apache.spark.sql.rapids.catalyst.expressions.GpuRand
 import org.apache.spark.sql.rapids.execution.python.GpuArrowEvalPythonExec
@@ -70,11 +71,12 @@ private[rapids] object GpuRangeBoundaryPlan {
   // batches: coalesce device batches under the RAPIDS shuffle, otherwise coalesce the
   // host-serialized read as it comes back onto the GPU.
   private def wrapPostShuffleCoalesce(
-      terminal: SparkPlan, rapidsConf: RapidsConf): SparkPlan = {
-    if (GpuShuffleEnv.useGPUShuffle(rapidsConf)) {
-      GpuCoalesceBatches(terminal, TargetSize(rapidsConf.gpuTargetBatchSizeBytes))
+      terminal: SparkPlan, sqlConf: SQLConf): SparkPlan = {
+    val targetSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sqlConf)
+    if (GpuShuffleEnv.useGPUShuffle(sqlConf)) {
+      GpuCoalesceBatches(terminal, TargetSize(targetSize))
     } else {
-      GpuShuffleCoalesceExec(terminal, rapidsConf.gpuTargetBatchSizeBytes)
+      GpuShuffleCoalesceExec(terminal, targetSize)
     }
   }
 
@@ -94,10 +96,10 @@ private[rapids] object GpuRangeBoundaryPlan {
     if (required.isEmpty) {
       None
     } else {
-      val rapidsConf = new RapidsConf(plan.conf)
+      val sqlConf = plan.conf
       val pruneThroughOperators =
-        RapidsConf.RANGE_PARTITIONING_PRUNE_THROUGH_OPERATORS.get(plan.conf)
-      prune(plan, required, Set.empty, pruneThroughOperators, rapidsConf).flatMap { pruned =>
+        RapidsConf.RANGE_PARTITIONING_PRUNE_THROUGH_OPERATORS.get(sqlConf)
+      prune(plan, required, Set.empty, pruneThroughOperators, sqlConf).flatMap { pruned =>
         val selected = pruned.output.filter(attr => required.contains(attr.exprId))
         if (selected.map(_.exprId).toSet != required) {
           None
@@ -166,7 +168,7 @@ private[rapids] object GpuRangeBoundaryPlan {
       required: Set[ExprId],
       deterministicRequired: Set[ExprId],
       pruneThroughOperators: Boolean,
-      rapidsConf: RapidsConf): Option[SparkPlan] = plan match {
+      sqlConf: SQLConf): Option[SparkPlan] = plan match {
     case project: GpuProjectExec =>
       val childOutputIds = project.child.output.map(_.exprId).toSet
       val projectOutputIds = project.projectList.map(_.exprId).toSet
@@ -177,7 +179,7 @@ private[rapids] object GpuRangeBoundaryPlan {
         val childRequired = referencedExprIds(selected) -- localOutputIds
         val childDeterministicRequired = referencedExprIds(deterministicSelected) -- localOutputIds
         prune(project.child, childRequired, childDeterministicRequired, pruneThroughOperators,
-          rapidsConf).map { child =>
+          sqlConf).map { child =>
           project.withProjectList(selected.toList, newChild = child)
         }
       }
@@ -186,7 +188,7 @@ private[rapids] object GpuRangeBoundaryPlan {
       val filterRequired = referencedExprIds(Seq(filter.condition))
       val childRequired = required ++ filterRequired
       prune(filter.child, childRequired, deterministicRequired ++ filterRequired,
-        pruneThroughOperators, rapidsConf).map { child =>
+        pruneThroughOperators, sqlConf).map { child =>
         filter.withNewChildren(Seq(child))
       }
 
@@ -194,7 +196,7 @@ private[rapids] object GpuRangeBoundaryPlan {
     // otherwise stack two batch boundaries on the sampling path.
     case coalesce: GpuCoalesceBatches =>
       prune(coalesce.child, required, deterministicRequired, pruneThroughOperators,
-        rapidsConf).map { child =>
+        sqlConf).map { child =>
         child match {
           case inner: GpuCoalesceBatches =>
             GpuCoalesceBatches(inner.child,
@@ -210,7 +212,7 @@ private[rapids] object GpuRangeBoundaryPlan {
     // it lets the prune continue into the exchange and the map-side plan (islands included).
     case shuffleCoalesce: GpuShuffleCoalesceExec if pruneThroughOperators =>
       prune(shuffleCoalesce.child, required, deterministicRequired, pruneThroughOperators,
-        rapidsConf)
+        sqlConf)
 
     // A reader only changes how its child stage's output is partitioned and read. Sampling it
     // preserves the key set but not the key multiset: repeated partition specs (the non-split
@@ -219,12 +221,12 @@ private[rapids] object GpuRangeBoundaryPlan {
     // the Python island that produced the stage input.
     case reader: GpuCustomShuffleReaderExec if pruneThroughOperators &&
         isGpuShuffleStage(reader.child) =>
-      Some(wrapPostShuffleCoalesce(reader, rapidsConf))
+      Some(wrapPostShuffleCoalesce(reader, sqlConf))
 
     // Sampling a materialized stage conserves the key multiset and skips everything upstream
     // of it: the island, join, or map-side plan that produced the stage's input.
     case stage: ShuffleQueryStageExec if pruneThroughOperators && isGpuShuffleStage(stage) =>
-      Some(wrapPostShuffleCoalesce(stage, rapidsConf))
+      Some(wrapPostShuffleCoalesce(stage, sqlConf))
 
     // A row-boundary island, R2C(EvalPython(C2R(child))), arrives here as the CPU base
     // EvalPythonExec node, batch or arrow depending on the evaluator the fallback picked; the
@@ -236,27 +238,27 @@ private[rapids] object GpuRangeBoundaryPlan {
     // executions must agree on the keys.
     case python: EvalPythonExec if pruneThroughOperators &&
         required.intersect(python.resultAttrs.map(_.exprId).toSet).isEmpty =>
-      prune(python.child, required, deterministicRequired, pruneThroughOperators, rapidsConf)
+      prune(python.child, required, deterministicRequired, pruneThroughOperators, sqlConf)
 
     // Same pass-through for the Arrow-batched Python island, so key-only collection also
     // composes with Arrow-optimized Python UDFs.
     case arrow: GpuArrowEvalPythonExec if pruneThroughOperators &&
         required.intersect(arrow.resultAttrs.map(_.exprId).toSet).isEmpty =>
-      prune(arrow.child, required, deterministicRequired, pruneThroughOperators, rapidsConf)
+      prune(arrow.child, required, deterministicRequired, pruneThroughOperators, sqlConf)
 
     // The island's conversion nodes are dropped, not rewrapped: the sampler takes columnar
     // batches, so keeping them would only add a column-to-row-to-column round-trip, and a
     // kept GpuColumnarToRowExec has no columnar output at all.
     case r2c: GpuRowToColumnarExec if pruneThroughOperators =>
-      prune(r2c.child, required, deterministicRequired, pruneThroughOperators, rapidsConf)
+      prune(r2c.child, required, deterministicRequired, pruneThroughOperators, sqlConf)
 
     case c2r: GpuColumnarToRowExec if pruneThroughOperators =>
-      prune(c2r.child, required, deterministicRequired, pruneThroughOperators, rapidsConf)
+      prune(c2r.child, required, deterministicRequired, pruneThroughOperators, sqlConf)
 
     // A GPU shuffle conserves rows, so the boundary plan can drop the exchange and sample its
     // map-side child directly instead of re-shuffling inside the auxiliary subquery.
     case exch: GpuShuffleExchangeExecBase if pruneThroughOperators =>
-      prune(exch.child, required, deterministicRequired, pruneThroughOperators, rapidsConf)
+      prune(exch.child, required, deterministicRequired, pruneThroughOperators, sqlConf)
 
     // LeftOuter keeps every unmatched left row and repeats each matched left row once per
     // matching right row, so the key set stays the left leg's and duplicate right-side keys
@@ -265,7 +267,7 @@ private[rapids] object GpuRangeBoundaryPlan {
     case join: GpuShuffledAsymmetricHashJoinExec if pruneThroughOperators &&
         join.joinType == LeftOuter &&
         required.subsetOf(join.left.output.map(_.exprId).toSet) =>
-      prune(join.left, required, deterministicRequired, pruneThroughOperators, rapidsConf)
+      prune(join.left, required, deterministicRequired, pruneThroughOperators, sqlConf)
 
     case scan: GpuFileSourceScanExec =>
       pruneFileScan(scan, required)

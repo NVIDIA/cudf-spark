@@ -60,14 +60,14 @@ rm -rf $DEST_PATH && mkdir -p $DEST_PATH
 # - warmup_maven_repo: exposes external dependencies fetched through internal Artifactory as a
 #   file-based remote repository.
 # - validation_maven_repos: combines the repository under test and the warmup repository for the
-#   final plain-Maven dependency checks.
+#   final dependency checks.
 remote_maven_repo=$SERVER_ID::default::$SERVER_URL
 warmup_maven_repo=warmup-cache::default::file://$WARMUP_REPO
 validation_maven_repos=$remote_maven_repo,$warmup_maven_repo
 
 # Step 1: Initialize $M2_CACHE by downloading the Maven Dependency Plugin through the internal
 # settings.
-# The final plain-Maven command cannot use warmup_maven_repo until this plugin has been loaded.
+# The final dependency check uses this version of the plugin.
 $MVN -B dependency:get \
     -Dmaven.repo.local="$M2_CACHE" \
     -Dartifact=org.apache.maven.plugins:maven-dependency-plugin:2.8
@@ -75,7 +75,7 @@ $MVN -B dependency:get \
 # Step 2: Resolve the artifact POM and its parent/dependency graph transitively through the original
 # settings, downloading external dependencies from internal Artifactory into $WARMUP_REPO.
 # All entries in $ARTIFACT_FILE share this POM, so resolving it transitively also caches common
-# dependencies through the internal Maven repository before validation runs with plain Maven.
+# dependencies through the internal Maven repository before validation.
 IFS=: read -r group_id artifact_id version _ < "$ARTIFACT_FILE"
 pom_artifact="$group_id:$artifact_id:$version:pom"
 $MVN -B dependency:get \
@@ -87,16 +87,43 @@ $MVN -B dependency:get \
 # available without allowing artifacts under test to resolve from the internal repository.
 rm -rf "$WARMUP_REPO/com/nvidia"
 
-# Step 4: Run the actual dependency checks with plain Maven against two remote repositories: the
-# repository under test and the file-based warmup repository. Do not use $MVN_SETTINGS here,
-# because temporary or test NVIDIA artifacts from internal Artifactory must not satisfy validation.
+# Step 4: Use only file repositories and the staging host. Adding repositories to dependency:get
+# alone still lets Maven try Central first, even when all dependencies are already warmed.
+# Keep staging credentials and plugin settings, but don't let a profile's artifact repository
+# (in particular "snapshots") take precedence over the explicitly supplied staging repository.
+validation_dir=$(mktemp -d)
+trap 'rm -rf "$validation_dir"' EXIT
+# The checkout POM also declares repositories. Validate the staged artifact, not the checkout.
+cat > "$validation_dir/pom.xml" <<'XML'
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>local</groupId><artifactId>dependency-check</artifactId><version>1</version>
+</project>
+XML
+python3 - "$MVN_SETTINGS" "$validation_dir/settings.xml" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+settings = ET.parse(sys.argv[1])
+namespace = settings.getroot().tag.partition("}")[0].lstrip("{")
+if namespace:
+    ET.register_namespace("", namespace)
+for profile in settings.findall("./{*}profiles/{*}profile"):
+    for repos in profile.findall("{*}repositories"):
+        profile.remove(repos)
+settings.write(sys.argv[2], encoding="utf-8", xml_declaration=True)
+PY
+stage_host=$(python3 -c 'from urllib.parse import urlsplit; import sys; print(urlsplit(sys.argv[1]).hostname or "")' "$SERVER_URL")
 while read -r line; do
     artifact=$line # artifact=groupId:artifactId:version:[[packaging]:classifier]
     # Clean up $M2_CACHE to avoid side-effect of previous dependency:get
     rm -rf $M2_CACHE/com/nvidia
-    # Dependency checks should run without -s $MVN_SETTINGS, because we do not want to download temporary or test JARs from the internal Maven repository.
-    # These internal JARs will not be released, and we only want to check dependency issues for release JARs. Using -s $MVN_SETTINGS may interfere with the check.
-    mvn -B dependency:get -DremoteRepositories=$validation_maven_repos -Dmaven.repo.local=$M2_CACHE -Dartifact=$artifact -Ddest=$DEST_PATH
+    ART_URL="file://$WARMUP_REPO" \
+        mvn -f "$validation_dir/pom.xml" -s "$validation_dir/settings.xml" -B -o \
+            -Daether.offline.protocols=file -Daether.offline.hosts="$stage_host" \
+            org.apache.maven.plugins:maven-dependency-plugin:2.8:get \
+            -DremoteRepositories="$validation_maven_repos" -Dmaven.repo.local="$M2_CACHE" \
+            -Dartifact="$artifact" -Ddest="$DEST_PATH"
 done < $ARTIFACT_FILE
 
 ls -l $DEST_PATH

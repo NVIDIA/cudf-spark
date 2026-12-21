@@ -86,7 +86,7 @@ abstract class GpuShuffleBlockResolverBase(
           case None =>
         }
 
-        // Check UCX/CACHE_ONLY catalog
+        // Check UCX catalog
         if (catalog != null && catalog.hasActiveShuffle(sbid.shuffleId)) {
           throw new IllegalStateException(s"The block $blockId is being managed by the catalog")
         }
@@ -102,7 +102,7 @@ abstract class GpuShuffleBlockResolverBase(
           case _ =>
         }
 
-        // Check UCX/CACHE_ONLY catalog
+        // Check UCX catalog
         if (catalog != null && catalog.hasActiveShuffle(sbbid.shuffleId)) {
           throw new IllegalStateException(s"The block $blockId is being managed by the catalog")
         }
@@ -164,8 +164,8 @@ object RapidsShuffleInternalManagerBase extends Logging {
 
   // this is set by the executor on startup, when the MULTITHREADED
   // shuffle mode is utilized, as per these configs:
-  //   spark.rapids.shuffle.multiThreaded.writer.threads
-  //   spark.rapids.shuffle.multiThreaded.reader.threads
+  //   spark.cudf.shuffle.multiThreaded.writer.threads
+  //   spark.cudf.shuffle.multiThreaded.reader.threads
   private var writerPool: ExecutorService = _
   private var readerPool: ExecutorService = _
   private var mergerPool: ExecutorService = _
@@ -306,6 +306,24 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
 
   private var shuffleWriteRange: NvtxId = NvtxRegistry.THREADED_WRITER_WRITE.push()
 
+  private val activeBatchesLock = new Object
+  private val activeBatches = new mutable.HashMap[Int, BatchState]()
+  @volatile private var aborted = false
+
+  override protected def onAbort(): Unit = {
+    val batchesToCancel = activeBatchesLock.synchronized {
+      aborted = true
+      val copy = activeBatches.values.toArray
+      activeBatches.clear()
+      copy
+    }
+    limiter.signalFailure(new IOException("Shuffle write aborted"))
+    // Signal cancellation to all active mergers before draining so later batches do not
+    // continue writing or complete while waiting for an earlier batch's in-flight write.
+    batchesToCancel.foreach(_.requestCancelMerger())
+    batchesToCancel.foreach(_.drainCancelledMerger())
+  }
+
   // Case class for tracking partial sorted files in multi-batch scenario
   private case class PartialFile(
       handle: SpillablePartialFileHandle,
@@ -371,12 +389,20 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       }
     }
 
-    def cancel(): Unit = {
+    def requestCancel(): Unit = {
       completionFuture.cancel(true)
       Option(stepFuture.get()).foreach(_.cancel(true))
+    }
+
+    def drainCancel(): Unit = {
       synchronized {
         closeOutputStreamQuietly()
       }
+    }
+
+    def cancel(): Unit = {
+      requestCancel()
+      drainCancel()
     }
 
     private def runStep(): Unit = synchronized {
@@ -552,6 +578,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     merger: BatchMerger) {
     def mergerFuture: Future[_] = merger.completionFuture
     def scheduleMerger(): Unit = merger.schedule()
+    def requestCancelMerger(): Unit = merger.requestCancel()
+    def drainCancelledMerger(): Unit = merger.drainCancel()
     def cancelMerger(): Unit = merger.cancel()
   }
 
@@ -614,12 +642,26 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     val maxPartitionIdQueued = new AtomicInteger(-1)
     val merger = new BatchMerger(writer, partitionRecords, maxPartitionIdQueued)
 
-    BatchState(
+    val batch = BatchState(
       batchId,
       writer,
       partitionRecords,
       maxPartitionIdQueued,
       merger)
+    beforeRegisterActiveBatch(batchId)
+    val alreadyAborted = activeBatchesLock.synchronized {
+      if (aborted) {
+        true
+      } else {
+        activeBatches.put(batch.batchId, batch)
+        false
+      }
+    }
+    if (alreadyAborted) {
+      batch.cancelMerger()
+      throw new IOException("Shuffle write aborted")
+    }
+    batch
   }
 
   override def write(records: Iterator[Product2[K, V]]): Unit = {
@@ -627,15 +669,17 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       shuffleId,
       mapId,
       numPartitions)
-    mapOutputWriters += mapOutputWriter  // Track for cleanup
+    registerMapOutputWriter(mapOutputWriter)  // Track for cleanup
 
     val partLengths = if (!records.hasNext) {
       val lengths = commitAllPartitions(mapOutputWriter, true)
       // An empty attempt follows the catalog's rules too: a map id published earlier keeps its
       // output and lengths, and a shuffle already cleaned up fails the task.
       GpuShuffleEnv.getMultithreadedCatalog.map { catalog =>
-        catalog.publishMapOutputOrFail(shuffleId, mapId, new MapOutputSegments.Builder().build(),
-          numPartitions)
+        transferMapOutputWritersIfNotStopping {
+          catalog.publishMapOutputOrFail(shuffleId, mapId, new MapOutputSegments.Builder().build(),
+            numPartitions)
+        }
       }.getOrElse(lengths)
     } else {
       writePartitionedGpuBatches(records, mapOutputWriter)
@@ -655,7 +699,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
    *
    * Data flow for each record:
    * 1. ColumnarBatch (already copied to host memory, may be split from GPU batches based on
-   *    spark.rapids.shuffle.partitioning.maxCpuBatchSize) -> Main thread acquires limiter quota
+   *    spark.cudf.shuffle.partitioning.maxCpuBatchSize) -> Main thread acquires limiter quota
    * 2. Writer thread: serialize + compress -> OpenByteArrayOutputStream (JVM heap)
    * 3. Writer thread: release excess quota (recordSize - compressedSize)
    * 4. Merger step: heap buffer -> ShuffleMapOutputWriter (via SpillablePartialFileHandle)
@@ -703,7 +747,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
 
     try {
       var inputFetchStart = System.nanoTime()
-      while (records.hasNext) {
+      while (!aborted && records.hasNext) {
         val record = records.next()
         inputFetchTimeNs += System.nanoTime() - inputFetchStart
 
@@ -743,7 +787,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
             shuffleId,
             mapId,
             numPartitions)
-          mapOutputWriters += newWriter  // Track for cleanup
+          registerMapOutputWriter(newWriter)  // Track for cleanup
           currentBatch = createBatchState(currentBatchId, newWriter)
 
           // Reset to -1 for new batch. This ensures the first record of the new batch
@@ -886,6 +930,10 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       // Account for the final hasNext call that returned false
       inputFetchTimeNs += System.nanoTime() - inputFetchStart
 
+      if (aborted) {
+        throw new IOException("Shuffle write aborted")
+      }
+
       // Mark end of last batch by setting maxPartitionIdQueued to numPartitions.
       // This signals the merger that all partitions have been queued.
       currentBatch.maxPartitionIdQueued.set(numPartitions)
@@ -929,8 +977,13 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     } finally {
       // Helper to cleanup a single batch
       def cleanupBatch(batch: BatchState): Unit = {
-        // Cancel merger completion and any currently scheduled step.
+        // Cancel merger completion and drain any in-flight step before removing from
+        // activeBatches so a concurrent stop(false) cannot omit this batch and abort
+        // mapOutputWriters while its merger is still running.
         batch.cancelMerger()
+        activeBatchesLock.synchronized {
+          activeBatches.remove(batch.batchId)
+        }
 
         // Cancel pending futures and close their buffers
         batch.partitionRecords.values().asScala.foreach { recordQueue =>
@@ -978,8 +1031,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       val result = mtCatalog match {
         case Some(catalog) =>
           // Store data in MultithreadedShuffleBufferCatalog instead of merging.
-          // The catalog takes ownership of the handles.
-          val lengths = storePartialFilesInCatalog(catalog, partialFiles.toSeq)
+          // Hand off ownership atomically against concurrent stop(false) so abort() cannot close
+          // published handles and a stopped writer cannot publish aborted handles.
+          beforeCatalogPublish()
+          val lengths = transferMapOutputWritersIfNotStopping {
+            storePartialFilesInCatalog(catalog, partialFiles.toSeq)
+          }
           handlesTransferred = true
           lengths
         case None =>
@@ -990,7 +1047,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
               shuffleId,
               mapId,
               numPartitions)
-            mapOutputWriters += finalMergeWriter
+            registerMapOutputWriter(finalMergeWriter)
 
             finalMergeWriter match {
               case rapidsWriter: RapidsLocalDiskShuffleMapOutputWriter =>
@@ -1026,6 +1083,15 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     }
   }
 
+  /** Test hook invoked after a batch writer is registered and before active batch tracking. */
+  private[rapids] def beforeRegisterActiveBatch(batchId: Int): Unit = ()
+
+  /** Test hook invoked after partial files are finalized and before catalog ownership transfer. */
+  private[rapids] def beforeCatalogPublish(): Unit = ()
+
+  /** Test hook invoked right after catalog publication succeeds while holding writer ownership. */
+  private[rapids] def afterCatalogPublish(): Unit = ()
+
   /**
    * Store partial files in MultithreadedShuffleBufferCatalog instead of merging.
    * This avoids the I/O cost of merging while keeping data in memory when possible.
@@ -1046,7 +1112,9 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     // Published whole, so readers never see part of a map output. The catalog owns the handles
     // from here and closes them itself if it does not keep this output.
     // Disk write savings are recorded by the reducer when reading the data
-    catalog.publishMapOutputOrFail(shuffleId, mapId, output, numPartitions)
+    val lengths = catalog.publishMapOutputOrFail(shuffleId, mapId, output, numPartitions)
+    afterCatalogPublish()
+    lengths
   }
 
   /**
@@ -1127,8 +1195,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       case rapidsWriter: RapidsLocalDiskShuffleMapOutputWriter =>
         // finishWritePhase() will enable spill
         rapidsWriter.finishWritePhase()
-        val handle = rapidsWriter.getPartialFileHandle().getOrElse {
-          throw new IllegalStateException("RAPIDS writer should have a handle")
+        val handle = rapidsWriter.getPartialFileHandle() match {
+          case Some(h) => h
+          case None if aborted =>
+            throw new IOException("Shuffle write aborted")
+          case None =>
+            throw new IllegalStateException("RAPIDS writer should have a handle")
         }
         val lengths = rapidsWriter.getPartitionLengths()
         (handle, lengths)
@@ -1273,6 +1345,18 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     private val futures = new mutable.Queue[Future[Option[BlockState]]]()
     private val serializerInstance = serializer.newInstance()
     private val limiter = new BytesInFlightLimiter(maxBytesInFlight)
+
+    // Only the threaded writer's blocks reach this reader, as getReaderImpl makes sure.
+    // Every serializer writes a header for each batch or throws. One that wrote nothing would
+    // still leave the codec's frame when shuffle compression is on, so its map task would succeed
+    // with a non-empty block that holds no batch. Reading on would hang or drop that batch's rows.
+    private def requireBatch(blockId: BlockId, batches: Iterator[_]): Unit = {
+      if (!batches.hasNext) {
+        throw new IllegalStateException(s"Shuffle block $blockId is not empty but holds no " +
+          "batch. Its map task wrote nothing for a batch, so that batch's rows are lost")
+      }
+    }
+
     private val fallbackIter: Iterator[(Any, Any)] with AutoCloseable =
       if (numReaderThreads == 1) {
         // this is the non-optimized case, where we add metrics to capture the blocked
@@ -1295,11 +1379,12 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             var readBlockedTime = 0L
             if (currentIter == null || !currentIter.hasNext) {
               val readBlockedStart = System.nanoTime()
-              val (_, stream) = fetcherIterator.next()
+              val (blockId, stream) = fetcherIterator.next()
               readBlockedTime = System.nanoTime() - readBlockedStart
               // this is stored only to call close on it
               currentStream = stream
               currentIter = serializerInstance.deserializeStream(stream).asKeyValueIterator
+              requireBatch(blockId, currentIter)
             }
             val res = currentIter.next()
             val fetchTime = System.nanoTime() - fetchTimeStart
@@ -1602,6 +1687,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
               val batchIter = deserStream.asKeyValueIterator
                 .asInstanceOf[BaseSerializedTableIterator]
               val blockState = BlockState(blockId, batchIter, inputStream)
+              requireBatch(blockId, blockState)
               // get the next known batch size (there could be multiple batches)
               val nextBatchSize = blockState.getNextBatchSize
               limiterAcquireCount.foreach(_ += 1)
@@ -1837,20 +1923,24 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
 
   private[this] val transportEnabledMessage =
     if (!rapidsConf.isUCXShuffleManagerMode) {
-      if (rapidsConf.isCacheOnlyShuffleManagerMode) {
-        "Transport disabled (local cached blocks only)"
-      } else {
-        val numWriteThreads = rapidsConf.shuffleMultiThreadedWriterThreads
-        val numReadThreads = rapidsConf.shuffleMultiThreadedReaderThreads
-        s"Multi-threaded shuffle mode " +
-          s"(write threads=$numWriteThreads, read threads=$numReadThreads)"
-      }
+      val numWriteThreads = rapidsConf.shuffleMultiThreadedWriterThreads
+      val numReadThreads = rapidsConf.shuffleMultiThreadedReaderThreads
+      s"Multi-threaded shuffle mode " +
+        s"(write threads=$numWriteThreads, read threads=$numReadThreads)"
+    } else if (isDriver && Utils.isLocalMaster(conf)) {
+      // a local master's tasks run in the driver, which builds no transport
+      "Transport not started (a local master reads every block locally)"
     } else {
-      s"Transport enabled (remote fetches will use ${rapidsConf.shuffleTransportClassName}"
+      s"Transport enabled (remote fetches will use ${rapidsConf.shuffleTransportClassName})"
     }
 
-  logWarning(s"Rapids Shuffle Plugin enabled. ${transportEnabledMessage}. To disable the " +
-    s"RAPIDS Shuffle Manager set `${RapidsConf.SHUFFLE_MANAGER_ENABLED}` to false")
+  if (rapidsConf.shuffleManagerEnabled) {
+    logWarning(s"Rapids Shuffle Plugin enabled. ${transportEnabledMessage}. To disable the " +
+      s"RAPIDS Shuffle Manager set `${RapidsConf.SHUFFLE_MANAGER_ENABLED}` to false")
+  } else {
+    logWarning(s"Rapids Shuffle Plugin disabled: `${RapidsConf.SHUFFLE_MANAGER_ENABLED}` is " +
+      "false, so shuffles use Spark's sort shuffle unless a session sets it to true")
+  }
 
   //Many of these values like blockManager are not initialized when the constructor is called,
   // so they all need to be lazy values that are executed when things are first called
@@ -1953,7 +2043,7 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
   }
 
   private[this] lazy val server: Option[RapidsShuffleServer] = {
-    if (rapidsConf.isGPUShuffle && !isDriver) {
+    if (rapidsConf.isUCXShuffleManagerMode && !isDriver) {
       val catalog = getCatalogOrThrow
       val requestHandler = new CatalogShuffleRequestHandler(catalog)
       val server = transport.get.makeServer(requestHandler)
@@ -2128,8 +2218,12 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
         //   would need to be made to deal with missing metrics, for example, for a regular
         //   Exchange node.
         baseHandle.dependency match {
+          // Read only what the threaded writer wrote. With 0 writer threads Spark's writer wrote
+          // the shuffle, and it can leave an empty partition as a non-empty block that holds no
+          // batch, which only Spark's reader reads as empty.
           case gpuDep: GpuShuffleDependency[K, C, C]
-              if gpuDep.useMultiThreadedShuffle && !gpuDep.checksumFallback =>
+              if gpuDep.useMultiThreadedShuffle && !gpuDep.checksumFallback &&
+                rapidsConf.shuffleMultiThreadedWriterThreads > 0 =>
             // We want to use batch fetch in the non-push shuffle case. Spark
             // checks for a config to see if batch fetch is enabled (this check), and
             // it also checks when getting (potentially merged) map status from

@@ -191,7 +191,6 @@ def root_safe_module_class_members(classifier):
 artifacts = attributes.get('artifact_csv').split(',')
 buildver_list = re.sub(r'\s+', '', project.getProperty('included_buildvers'),
                        flags=re.UNICODE).split(',')
-buildver_list = sorted(buildver_list, reverse=True)
 source_basedir = project.getProperty('spark.rapids.source.basedir')
 project_basedir = project.getProperty('spark.rapids.project.basedir')
 project_version = project.getProperty('project.version')
@@ -203,6 +202,9 @@ art_url = project.getProperty('env.ART_URL')
 jenkins_settings = os.sep.join([source_basedir, 'jenkins', 'settings.xml'])
 maven_repository = project.getProperty('maven.local.repository')
 dist_dir = os.sep.join([source_basedir, 'dist'])
+buildver_tools = {}
+execfile(os.path.join(dist_dir, 'build', 'buildver.py'), buildver_tools)
+buildver_list = sorted(buildver_list, key=buildver_tools['buildver_sort_key'], reverse=True)
 iceberg_runtime = {}
 execfile(os.path.join(dist_dir, 'build', 'iceberg_runtime.py'), iceberg_runtime)
 build_info = {}

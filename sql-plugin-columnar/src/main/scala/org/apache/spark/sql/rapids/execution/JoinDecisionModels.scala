@@ -143,13 +143,6 @@ object JoinStrategy extends Enumeration {
    */
   val INNER_HASH_WITH_POST = Value("INNER_HASH_WITH_POST")
   /**
-   * INNER_SORT_WITH_POST: Force inner sort-merge join with post-processing to convert to other
-   * join types and apply join filtering. This performs an inner sort-merge join first, then
-   * applies post-processing transformations to produce the desired join type. Falls back to
-   * INNER_HASH_WITH_POST when ARRAY or STRUCT key types are present.
-   */
-  val INNER_SORT_WITH_POST = Value("INNER_SORT_WITH_POST")
-  /**
    * HASH_ONLY: Force the use of traditional hash join only.
    */
   val HASH_ONLY = Value("HASH_ONLY")
@@ -286,8 +279,7 @@ object JoinBuildSideSelection extends Enumeration {
 
 /**
  * Options to control join behavior.
- * @param strategy the join strategy to use (AUTO, INNER_HASH_WITH_POST, INNER_SORT_WITH_POST,
- *                 or HASH_ONLY)
+ * @param strategy the join strategy to use (AUTO, INNER_HASH_WITH_POST, or HASH_ONLY)
  * @param buildSideSelection the build side selection strategy (AUTO, FIXED, or SMALLEST)
  * @param targetSize the target batch size in bytes for the join operation
  * @param logCardinalityEnabled whether to log cardinality statistics for debugging

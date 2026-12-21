@@ -100,7 +100,7 @@ private[rapids] class GpuTaskMetricsRegistrationRDD(
     gpuMetrics: GpuTaskMetrics) extends RDD[ColumnarBatch](prev) {
   override def compute(split: Partition, context: TaskContext): Iterator[ColumnarBatch] = {
     gpuMetrics.makeSureRegistered()
-    firstParent[ColumnarBatch].compute(split, context)
+    firstParent[ColumnarBatch].iterator(split, context)
   }
 
   override def getPartitions: Array[Partition] = firstParent[ColumnarBatch].partitions

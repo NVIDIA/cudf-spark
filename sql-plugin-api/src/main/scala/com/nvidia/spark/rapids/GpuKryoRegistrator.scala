@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2023, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,6 +24,7 @@ import org.apache.spark.serializer.KryoRegistrator
 class GpuKryoRegistrator extends KryoRegistrator {
   override def registerClasses(kryo: Kryo): Unit = {
     val allClassesToRegister = Seq(
+      "com.nvidia.spark.rapids.fileio.FileIOConfig",
       "org.apache.spark.sql.rapids.execution.SerializeConcatHostBuffersDeserializeBatch",
       "org.apache.spark.sql.rapids.execution.SerializeBatchDeserializeHostBuffer")
     allClassesToRegister.foreach { classToRegister =>

@@ -373,6 +373,23 @@ class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
     }
   }
 
+  test("host originated: get a host memory buffer over 2 GiB after spill to disk") {
+    // Past Integer.MAX_VALUE bytes, a copy count that is an Int no longer fits
+    val len = (1L << 31) + 1
+    val spillableBuffer = closeOnExcept(HostMemoryBuffer.allocate(len)) { hmb =>
+      writePattern(hmb)
+      SpillableHostBuffer(hmb, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    }
+    withResource(spillableBuffer) { _ =>
+      assertResult(len)(SpillFramework.stores.hostStore.spill(len))
+      assertResult(1)(SpillFramework.stores.diskStore.numHandles)
+      withResource(spillableBuffer.getHostBuffer()) { memoryBuffer =>
+        assertResult(len)(memoryBuffer.getLength)
+        assertPattern(memoryBuffer)
+      }
+    }
+  }
+
   test("host originated: materializeInto copies into a caller buffer at an offset") {
     val len = 1L * 1024
     val hmb = HostMemoryBuffer.allocate(len)
@@ -595,6 +612,27 @@ class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
     }
   }
 
+  test("the off-heap limit warns that spillStorageSize is ignored only when it is set") {
+    val ignored = s"ignoring ${RapidsConf.HOST_SPILL_STORAGE_SIZE.key}"
+    def warningsOnInitialize(sc: SparkConf): Array[String] = {
+      SpillFramework.shutdown()
+      sc.set(RapidsConf.OFF_HEAP_LIMIT_ENABLED.key, "true")
+      LogCaptureUtils.captureLogsFrom(
+          Seq("com.nvidia.spark.rapids.spill.SpillFramework"), "WARN") {
+        SpillFramework.initialize(new RapidsConf(sc))
+      }
+    }
+    try {
+      val whenSet = warningsOnInitialize(
+        new SparkConf().set(RapidsConf.HOST_SPILL_STORAGE_SIZE.key, "16MB"))
+      assert(whenSet.exists(_.contains(ignored)), whenSet.mkString("\n"))
+      val whenUnset = warningsOnInitialize(new SparkConf())
+      assert(!whenUnset.exists(_.contains(ignored)), whenUnset.mkString("\n"))
+    } finally {
+      SpillFramework.shutdown()
+    }
+  }
+
   test("direct spill to disk: when buffer exceeds maximum size") {
     var (bigTable, sparkTypes) = buildTableOfLongs(2 * 1024 * 1024)
     closeOnExcept(bigTable) { _ =>
@@ -755,11 +793,7 @@ class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
   } {
     test(s"disk spill with compression=$compressionEnabled encryption=$encryptionEnabled " +
         s"batches=$numBatches") {
-      val conf = new SparkConf(false)
-        .set(RapidsConf.TEST_IO_ENCRYPTION.key, encryptionEnabled.toString)
-        .set("spark.io.compression.codec", "zstd")
-        .set("spark.shuffle.spill.compress", compressionEnabled.toString)
-      readWriteTestWithBatches(conf, numBatches)
+      readWriteTestWithBatches(spillConf(compressionEnabled, encryptionEnabled), numBatches)
     }
   }
 
