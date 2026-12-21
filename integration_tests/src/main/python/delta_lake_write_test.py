@@ -235,6 +235,60 @@ def test_delta_write_explicit_stats_columns(
     with_cpu_session(check, conf=_delta_confs)
 
 
+@allow_non_gpu("CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(
+    not (is_oss_delta_lake_33_to_43() or is_databricks173_or_later()),
+    reason="Explicit statistics-column coverage requires OSS Delta 3.3+ or DBR 17.3+")
+@pytest.mark.parametrize("stats_property", [
+    pytest.param(
+        "'delta.dataSkippingNumIndexedCols' = '3'",
+        id="indexed_columns"),
+    pytest.param(
+        "'delta.dataSkippingStatsColumns' = 'a,nested'",
+        id="explicit_columns"),
+])
+def test_delta_write_missing_struct_stats_column(spark_tmp_path, stats_property):
+    data_path = spark_tmp_path + "/MISSING_STRUCT_COLUMN_STATISTICS"
+    conf = copy_and_update(_delta_confs, {
+        "spark.databricks.delta.stats.collect.using.tableSchema": "true",
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+    })
+
+    def write(spark, path):
+        spark.sql(
+            f"CREATE TABLE delta.`{path}` ("
+            "a BIGINT, nested STRUCT<low: BIGINT, high: BIGINT>) "
+            f"USING DELTA TBLPROPERTIES ({stats_property})").collect()
+        (spark.range(5).selectExpr("id AS a").coalesce(1).write.format("delta")
+         .mode("append").save(path))
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        write, read_delta_path, data_path, conf=conf)
+
+    def check(spark):
+        assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path)
+        logs = read_delta_logs(spark, data_path + "/GPU/_delta_log/*.json")
+        stats = [
+            json.loads(action["add"]["stats"])
+            for actions in logs.values()
+            for action in actions
+            if "add" in action
+        ]
+        assert len(stats) == 1
+        assert stats[0]["numRecords"] == 5
+        assert stats[0]["minValues"] == {"a": 0}
+        assert stats[0]["maxValues"] == {"a": 4}
+        assert stats[0]["nullCount"] == {
+            "a": 0,
+            "nested": {"low": 5, "high": 5},
+        }
+
+    with_cpu_session(check, conf=conf)
+
+
 def _create_table(spark, path, schema, partitioned_by=None, enable_deletion_vectors=False):
     q = f"CREATE TABLE delta.`{path}` ({schema}) USING DELTA"
     if partitioned_by:
