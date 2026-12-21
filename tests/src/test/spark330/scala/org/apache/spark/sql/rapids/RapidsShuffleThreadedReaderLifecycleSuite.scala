@@ -238,6 +238,52 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     }
   }
 
+  test("queued decoded batches retain their byte charge until dequeue") {
+    withReaderPool {
+      // Two batches fill the budget; the third pauses until a dequeue releases a charge.
+      val f = new Fixture(blocks = 1, batchesPerBlock = 3, batchSize = 10L, budget = 20L,
+        estimatorEnabled = false)
+      try {
+        assert(f.iterator.hasNext)
+        assert(f.decoded.get == 2)
+        assert(f.limiter.getBytesInFlight == 20L)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        joinWorkers()
+        assert(f.decoded.get == 3)
+        assert(f.limiter.getBytesInFlight == 20L)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        assert(f.limiter.getBytesInFlight == 10L)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        assert(f.limiter.getBytesInFlight == 0L)
+        assert(!f.iterator.hasNext)
+        assert(f.limiter.getBytesInFlight == 0L)
+      } finally f.complete()
+      f.assertReleased(3)
+    }
+  }
+
+  test("exception in a later batch releases only its unpublished charge") {
+    withReaderPool {
+      val decodeCalls = new AtomicInteger
+      val f = new Fixture(blocks = 1, batchesPerBlock = 2, batchSize = 10L, budget = 1024L,
+        estimatorEnabled = false, decode = () => {
+          if (decodeCalls.incrementAndGet() == 2) {
+            throw new IllegalStateException("decode failed")
+          }
+        })
+      try {
+        val thrown = intercept[IllegalStateException](f.iterator.hasNext)
+        assert(thrown.getMessage == "decode failed")
+        assert(f.decoded.get == 1)
+        // The first batch was already published, so its charge stays held until dequeue.
+        assert(f.limiter.getBytesInFlight == 10L)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        assert(f.limiter.getBytesInFlight == 0L)
+      } finally f.complete()
+      f.assertReleased(1)
+    }
+  }
+
   test("worker fetch failure is unwrapped and registered on the consuming task") {
     withReaderPool {
       val failure = new java.util.concurrent.atomic.AtomicReference[FetchFailedException]
@@ -261,6 +307,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       try {
         assert(f.iterator.hasNext)
         joinWorkers()
+        assert(f.limiter.getBytesInFlight == 1L)
       } finally f.complete()
       assert(!f.iterator.hasNext)
       f.assertReleased(1)
@@ -349,6 +396,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       val f = new Fixture(blocks = 2, closeBatch = () => throw failure)
       assert(f.iterator.hasNext)
       joinWorkers()
+      assert(f.limiter.getBytesInFlight == 2L)
       val thrown = intercept[Exception](f.complete())
       assert(thrown.getMessage.contains("batch close failed"))
       f.assertReleased(2)
