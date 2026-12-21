@@ -16,6 +16,7 @@
 
 /*** spark-rapids-shim-json-lines
 {"spark":["3510"],"carryForward":"sameMinor"}
+{"spark":["500"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids
 
@@ -111,6 +112,21 @@ class RapidsCoalesceBucketsInJoinSuite extends SparkQueryCompareTestSuite {
   private val allTables = Seq(
     build16, build100, inner100a, inner100b,
     stream12, stream16, stream64, stream100, other8)
+
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    withCpuSparkSession(setupTables)
+  }
+
+  override def afterAll(): Unit = {
+    try {
+      withCpuSparkSession { spark =>
+        allTables.foreach(table => spark.sql(s"DROP TABLE IF EXISTS $table"))
+      }
+    } finally {
+      super.afterAll()
+    }
+  }
 
   private def testConf(
       aqeEnabled: Boolean,
@@ -221,6 +237,7 @@ class RapidsCoalesceBucketsInJoinSuite extends SparkQueryCompareTestSuite {
       expectNoShuffle: Boolean,
       nestedJoin: NestedJoin,
       buildSide: NestedBuildSide,
+      parentJoin: ParentJoin,
       expectedShuffledJoinCount: Int = 1): Unit = {
     val planHelper = ShimLoaderTemp.newAdaptiveSparkPlanHelperShim()
     val gpuScans = planHelper.collect(plan) {
@@ -249,6 +266,20 @@ class RapidsCoalesceBucketsInJoinSuite extends SparkQueryCompareTestSuite {
     }
     assert(shuffledJoins.size == expectedShuffledJoinCount,
       s"Expected $expectedShuffledJoinCount GPU shuffled join(s):\n$plan")
+
+    // Sized joins (GpuShuffledAsymmetricHashJoinExec / GpuShuffledSymmetricHashJoinExec)
+    // select their build side dynamically at runtime and do not expose a static buildSide.
+    // Assert buildSide on the outer parent join whenever GPU conversion emits
+    // GpuShuffledHashJoinExec.
+    (parentJoin, shuffledJoins.head) match {
+      case (ShuffledHashBuildRight, join: GpuShuffledHashJoinExec) =>
+        assert(join.buildSide == GpuBuildRight,
+          s"Expected GPU parent join with GpuBuildRight:\n$plan")
+      case (ShuffledHashBuildLeft, join: GpuShuffledHashJoinExec) =>
+        assert(join.buildSide == GpuBuildLeft,
+          s"Expected GPU parent join with GpuBuildLeft:\n$plan")
+      case _ =>
+    }
 
     val nestedBuildSides = nestedJoin match {
       case BroadcastHash =>
@@ -304,7 +335,8 @@ class RapidsCoalesceBucketsInJoinSuite extends SparkQueryCompareTestSuite {
       assert(actual.length == 1 && !actual.head.isNullAt(2),
         s"Matching row was lost or null-padded:\n$gpuPlan")
       validateCpuParentJoin(cpuPlan, parentJoin)
-      validateGpuPlan(gpuPlan, expectedScans, scenario.expectNoShuffle, nestedJoin, buildSide)
+      validateGpuPlan(
+        gpuPlan, expectedScans, scenario.expectNoShuffle, nestedJoin, buildSide, parentJoin)
     }
   }
 
@@ -319,37 +351,29 @@ class RapidsCoalesceBucketsInJoinSuite extends SparkQueryCompareTestSuite {
       coalesceEnabled = true, maxBucketRatio = 16,
       expectedStreamBuckets = None, expectNoShuffle = false)
 
-    try {
-      withCpuSparkSession(setupTables)
+    for {
+      aqeEnabled <- Seq(false, true)
+      parentJoin <- Seq(SortMerge, ShuffledHashBuildRight)
+      nestedJoin <- Seq(BroadcastHash, BroadcastNestedLoop)
+      buildSide <- Seq(NestedBuildLeft, NestedBuildRight)
+    } {
+      runCase(valid, nestedJoin, buildSide, parentJoin, aqeEnabled)
+    }
 
-      for {
-        aqeEnabled <- Seq(false, true)
-        parentJoin <- Seq(SortMerge, ShuffledHashBuildRight)
-        nestedJoin <- Seq(BroadcastHash, BroadcastNestedLoop)
-        buildSide <- Seq(NestedBuildLeft, NestedBuildRight)
-      } {
-        runCase(valid, nestedJoin, buildSide, parentJoin, aqeEnabled)
-      }
+    for {
+      aqeEnabled <- Seq(false, true)
+      nestedJoin <- Seq(BroadcastHash, BroadcastNestedLoop)
+      buildSide <- Seq(NestedBuildLeft, NestedBuildRight)
+    } {
+      runCase(shjBuildLeft, nestedJoin, buildSide, ShuffledHashBuildLeft, aqeEnabled)
+    }
 
-      for {
-        aqeEnabled <- Seq(false, true)
-        nestedJoin <- Seq(BroadcastHash, BroadcastNestedLoop)
-        buildSide <- Seq(NestedBuildLeft, NestedBuildRight)
-      } {
-        runCase(shjBuildLeft, nestedJoin, buildSide, ShuffledHashBuildLeft, aqeEnabled)
-      }
-
-      for {
-        aqeEnabled <- Seq(false, true)
-        parentJoin <- Seq(SortMerge, ShuffledHashBuildRight)
-        nestedJoin <- Seq(BroadcastHash, BroadcastNestedLoop)
-      } {
-        runCase(corrupting, nestedJoin, NestedBuildLeft, parentJoin, aqeEnabled)
-      }
-    } finally {
-      withCpuSparkSession { spark =>
-        allTables.foreach(table => spark.sql(s"DROP TABLE IF EXISTS $table"))
-      }
+    for {
+      aqeEnabled <- Seq(false, true)
+      parentJoin <- Seq(SortMerge, ShuffledHashBuildRight)
+      nestedJoin <- Seq(BroadcastHash, BroadcastNestedLoop)
+    } {
+      runCase(corrupting, nestedJoin, NestedBuildLeft, parentJoin, aqeEnabled)
     }
   }
 
@@ -367,51 +391,44 @@ class RapidsCoalesceBucketsInJoinSuite extends SparkQueryCompareTestSuite {
       stream16 -> Some(8),
       other8 -> None)
 
-    try {
-      withCpuSparkSession(setupTables)
+    for {
+      aqeEnabled <- Seq(false, true)
+      parentJoin <- Seq(SortMerge, ShuffledHashBuildRight)
+      nestedJoin <- Seq(BroadcastHash, BroadcastNestedLoop)
+      buildSide <- Seq(NestedBuildLeft, NestedBuildRight)
+    } {
+      val sqlText = query(innerBucketedJoin, stream16, nestedJoin, buildSide, parentJoin)
+      val conf = testConf(aqeEnabled, coalesceEnabled = true, maxBucketRatio = 4)
+      val (expected, cpuPlan) = withCpuSparkSession({ spark =>
+        val df = spark.sql(sqlText)
+        (df.collect(), df.queryExecution.executedPlan)
+      }, conf)
+      val (actual, gpuPlan) = withGpuSparkSession({ spark =>
+        val df = spark.sql(sqlText)
+        (df.collect(), df.queryExecution.executedPlan)
+      }, conf)
 
-      for {
-        aqeEnabled <- Seq(false, true)
-        parentJoin <- Seq(SortMerge, ShuffledHashBuildRight)
-        nestedJoin <- Seq(BroadcastHash, BroadcastNestedLoop)
-        buildSide <- Seq(NestedBuildLeft, NestedBuildRight)
-      } {
-        val sqlText = query(innerBucketedJoin, stream16, nestedJoin, buildSide, parentJoin)
-        val conf = testConf(aqeEnabled, coalesceEnabled = true, maxBucketRatio = 4)
-        val (expected, cpuPlan) = withCpuSparkSession({ spark =>
-          val df = spark.sql(sqlText)
-          (df.collect(), df.queryExecution.executedPlan)
-        }, conf)
-        val (actual, gpuPlan) = withGpuSparkSession({ spark =>
-          val df = spark.sql(sqlText)
-          (df.collect(), df.queryExecution.executedPlan)
-        }, conf)
-
-        withClue(
-          s"inner-bucketed-build, ${nestedJoin.name}, ${buildSide.name}, " +
-            s"${parentJoin.name}, aqe=$aqeEnabled: ") {
-          compareResults(sort = true, floatEpsilon = 0.0, expected, actual)
-          assert(actual.length == 1 && !actual.head.isNullAt(2),
-            s"Matching row was lost or null-padded:\n$gpuPlan")
-          val expectedCpuSmjCount = if (parentJoin == SortMerge) 2 else 1
-          validateCpuParentJoin(cpuPlan, parentJoin, expectedCpuSmjCount)
-          validateGpuPlan(
-            gpuPlan,
-            expectedScans,
-            expectNoShuffle = true,
-            nestedJoin = nestedJoin,
-            buildSide = buildSide,
-            expectedShuffledJoinCount = 2)
-        }
-      }
-    } finally {
-      withCpuSparkSession { spark =>
-        allTables.foreach(table => spark.sql(s"DROP TABLE IF EXISTS $table"))
+      withClue(
+        s"inner-bucketed-build, ${nestedJoin.name}, ${buildSide.name}, " +
+          s"${parentJoin.name}, aqe=$aqeEnabled: ") {
+        compareResults(sort = true, floatEpsilon = 0.0, expected, actual)
+        assert(actual.length == 1 && !actual.head.isNullAt(2),
+          s"Matching row was lost or null-padded:\n$gpuPlan")
+        val expectedCpuSmjCount = if (parentJoin == SortMerge) 2 else 1
+        validateCpuParentJoin(cpuPlan, parentJoin, expectedCpuSmjCount)
+        validateGpuPlan(
+          gpuPlan,
+          expectedScans,
+          expectNoShuffle = true,
+          nestedJoin = nestedJoin,
+          buildSide = buildSide,
+          parentJoin = parentJoin,
+          expectedShuffledJoinCount = 2)
       }
     }
   }
 
-  test("bucket coalescing rejects disabled, non-divisible, and ratio-exceeded cases") {
+  test("bucket coalescing enforces enabled, divisibility, and maxBucketRatio boundary") {
     val scenarios = Seq(
       Scenario("disabled", build100, stream16,
         coalesceEnabled = false, maxBucketRatio = 4,
@@ -419,22 +436,22 @@ class RapidsCoalesceBucketsInJoinSuite extends SparkQueryCompareTestSuite {
       Scenario("non-divisible", build100, stream12,
         coalesceEnabled = true, maxBucketRatio = 4,
         expectedStreamBuckets = None, expectNoShuffle = false),
+      Scenario("ratio-equal-boundary", build100, stream16,
+        coalesceEnabled = true, maxBucketRatio = 2,
+        expectedStreamBuckets = Some(8), expectNoShuffle = true),
+      Scenario("ratio-just-exceeded", build100, stream16,
+        coalesceEnabled = true, maxBucketRatio = 1,
+        expectedStreamBuckets = None, expectNoShuffle = false),
       Scenario("ratio-exceeded", build100, stream64,
         coalesceEnabled = true, maxBucketRatio = 4,
         expectedStreamBuckets = None, expectNoShuffle = false))
 
-    try {
-      withCpuSparkSession(setupTables)
-      for {
-        scenario <- scenarios
-        parentJoin <- Seq(SortMerge, ShuffledHashBuildRight)
-      } {
-        runCase(scenario, BroadcastHash, NestedBuildLeft, parentJoin, aqeEnabled = false)
-      }
-    } finally {
-      withCpuSparkSession { spark =>
-        allTables.foreach(table => spark.sql(s"DROP TABLE IF EXISTS $table"))
-      }
+    for {
+      aqeEnabled <- Seq(false, true)
+      scenario <- scenarios
+      parentJoin <- Seq(SortMerge, ShuffledHashBuildRight)
+    } {
+      runCase(scenario, BroadcastHash, NestedBuildLeft, parentJoin, aqeEnabled)
     }
   }
 }
