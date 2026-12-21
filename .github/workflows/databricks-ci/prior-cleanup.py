@@ -25,6 +25,7 @@ CONFIRMED = "Confirm cluster cleanup"
 UNCONFIRMED = "Report unconfirmed cluster cleanup"
 TEARDOWN_STEPS = {TEARDOWN, CONFIRMED, UNCONFIRMED, REMOVAL, PREFLIGHT}
 UNSUCCESSFUL = {"failure", "cancelled", "timed_out"}
+PENDING_STATUSES = {"queued", "requested", "pending", "waiting"}
 TERMINAL = {"success", "failure", "cancelled", "skipped", "timed_out", "action_required",
             "neutral", "stale", "startup_failure"}
 
@@ -48,8 +49,10 @@ def jobs(get, run, attempt):
     result = get(f"actions/runs/{run}/attempts/{attempt}/jobs?per_page=100")
     rows = result["jobs"]
     # These workflows have fewer than 100 jobs. Never infer absence from a truncated page.
-    require(isinstance(rows, list) and len(rows) == result["total_count"] <= 100 and
-            all(j["run_id"] == run and j.get("run_attempt") == attempt and j["name"] for j in rows),
+    require(isinstance(rows, list) and type(result["total_count"]) is int and len(rows) == result["total_count"] <= 100
+            and all(isinstance(j, dict) and type(j.get("run_id")) is int and j["run_id"] == run
+                    and type(j.get("run_attempt")) is int and j["run_attempt"] == attempt and j.get("name")
+                    for j in rows),
             f"Incomplete or mismatched jobs for run {run}, attempt {attempt}")
     return rows
 
@@ -79,9 +82,18 @@ def attempt_window(get, run, attempt):
 
 def never_assigned(row):
     """Recognize an explicit Actions cancellation before a runner started the job."""
-    return (completed(row, "cancelled") and type(row.get("runner_id")) is int and row["runner_id"] == 0
-            and not row.get("runner_name") and "started_at" in row and row["started_at"] is None
-            and row.get("steps") == [])
+    group_id = row.get("runner_group_id")
+    if not (completed(row, "cancelled") and type(row.get("runner_id")) is int and row["runner_id"] == 0
+            and not row.get("runner_name") and not row.get("runner_group_name")
+            and (group_id is None or (type(group_id) is int and group_id == 0))
+            and row.get("steps") == [] and "started_at" in row):
+        return False
+    if row["started_at"] is None:
+        return True
+    try:
+        return timestamp(row["started_at"]) == timestamp(row.get("created_at"))
+    except ValueError:
+        return False
 
 
 def verify_receipt(get, run, attempt, row, head):
@@ -90,7 +102,7 @@ def verify_receipt(get, run, attempt, row, head):
             f"Wrong or missing job identity for {row['name']}, attempt {attempt}")
     start, end = attempt_window(get, run, attempt)
     finished = timestamp(row["completed_at"])
-    started = start if never_assigned(row) else timestamp(row.get("started_at"))
+    started = start if never_assigned(row) and row["started_at"] is None else timestamp(row.get("started_at"))
     require(start <= started <= finished <= end, f"Inconsistent completion time for {row['name']}, attempt {attempt}")
 
 
@@ -104,20 +116,44 @@ def inherited_selector(get, run, attempt, row, head):
     return timestamp(row.get("started_at")) <= timestamp(row.get("completed_at")) < boundary
 
 
-def verify(get, run, attempt, runtime, mode, branch, head):
+def verify_current_attempt(get, run, attempt, cell, head, branch, deadline=None):
+    """Verify the current native GPU run attempt, polling briefly if cell visibility lags."""
+    for delay in (0, 2, 5, 5):
+        if delay:
+            if deadline is not None and deadline - time.monotonic() <= delay:
+                break
+            time.sleep(delay)
+        current = get(f"actions/runs/{run}")
+        require(type(current.get("id")) is int and current["id"] == run
+                and type(current.get("run_attempt")) is int and current["run_attempt"] == attempt
+                and current["path"] == NATIVE_WORKFLOW and current["event"] == "push" and current["head_sha"] == head
+                and current["head_branch"] == branch and current["actor"]["login"] == "copy-pr-bot[bot]"
+                and current["repository"]["full_name"] == current["head_repository"]["full_name"] == REPO,
+                "Not the active native GPU attempt")
+        status = current.get("status")
+        has_null_conclusion = "conclusion" in current and current["conclusion"] is None
+        if status == "in_progress" and has_null_conclusion:
+            return
+        require(status in PENDING_STATUSES and has_null_conclusion, "Not the active native GPU attempt")
+        running = named(jobs(get, run, attempt), cell)
+        valid_cell = (type(running.get("id")) is int and running["id"] > 0
+                      and running.get("head_sha") == head
+                      and "conclusion" in running and running["conclusion"] is None)
+        if valid_cell and running.get("status") == "in_progress":
+            return
+        require(valid_cell and running.get("status") in PENDING_STATUSES, "Not the active native GPU attempt")
+    raise ValueError("Not the active native GPU attempt")
+
+
+def verify(get, run, attempt, runtime, mode, branch, head, *, deadline=None):
     """Authorize a scheduled cell retry from its own receipts; never schedule or count missing work."""
     require(run > 0 and 1 <= attempt <= 32, "Invalid run or more than 31 previous attempts to check")
     runtime_label(runtime)
     require(mode in VALID_MODES, "Unknown Databricks test part")
     if attempt == 1:
         return None
-    current = get(f"actions/runs/{run}")
-    require(current["id"] == run and current["run_attempt"] == attempt and current["status"] == "in_progress"
-            and current["path"] == NATIVE_WORKFLOW and current["event"] == "push" and current["head_sha"] == head
-            and current["head_branch"] == branch and current["actor"]["login"] == "copy-pr-bot[bot]"
-            and current["repository"]["full_name"] == current["head_repository"]["full_name"] == REPO,
-            "Not the active native GPU attempt")
     cell = f"Databricks {runtime} / {mode} / Cell"
+    verify_current_attempt(get, run, attempt, cell, head, branch, deadline=deadline)
     retryable = False
     for n in range(1, attempt):
         history = jobs(get, run, n)
@@ -178,7 +214,7 @@ def main():
                                                   timeout=min(15, remaining)))
 
     slot = verify(get, int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]), args.runtime, args.mode,
-                  branch, os.environ["GITHUB_SHA"])
+                  branch, os.environ["GITHUB_SHA"], deadline=deadline)
     if slot:
         with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
             print(f"DB_RETRY_SLOT={slot}", file=env)

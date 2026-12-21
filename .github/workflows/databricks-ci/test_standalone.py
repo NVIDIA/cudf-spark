@@ -17,6 +17,7 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "gpu-c
     import copied
     import job_receipts
     import standalone
+    from source import api as github_api
 
 TEST_RELEASE_FLOOR = "90.12"
 TEST_RELEASE_BRANCH = f"release/{TEST_RELEASE_FLOOR}"
@@ -143,13 +144,13 @@ class ApprovedWorkerTest(unittest.TestCase):
         self.parent["status"] = "queued"
         for check in (copied.revision, lambda: self.gate([], "skipped")):
             with (self.subTest(check=check), patch.object(standalone.time, "sleep"),
-                  self.assertRaisesRegex(ValueError, "after 3 startup checks.*queued")):
+                  self.assertRaisesRegex(ValueError, "after 6 startup checks.*queued")):
                 check()
         for status in ("queued", "requested", "pending", "waiting"):
             with (self.subTest(status=status), patch.dict(self.parent, status=status),
                   patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="41", GITHUB_RUN_ATTEMPT="1"),
                   patch.object(standalone.time, "sleep"),
-                  self.assertRaisesRegex(ValueError, f"after 3 startup checks.*{status}")):
+                  self.assertRaisesRegex(ValueError, f"after 6 startup checks.*{status}")):
                 standalone.validate(self.inputs, "40", "2")
         self.receipts.assert_not_called()
 
@@ -199,10 +200,23 @@ class ApprovedWorkerTest(unittest.TestCase):
             standalone.validate(self.inputs, "40", "2")
             self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5])
 
-        with (patch.dict(self.parent, status="queued"), patch.object(standalone.time, "sleep") as sleep,
-              self.assertRaisesRegex(ValueError, "after 3 startup checks.*queued")):
+        # Reusable workflow fan-out can keep the parent run in 'pending' beyond 7s before flipping to in_progress.
+        sleeps = 0
+        def activate_on_fourth(_):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == 3:
+                self.parent["status"] = "in_progress"
+
+        with (patch.dict(self.parent, status="pending"),
+              patch.object(standalone.time, "sleep", side_effect=activate_on_fourth) as sleep):
             standalone.validate(self.inputs, "40", "2")
-        self.assertEqual(sleep.call_count, 2)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5, 5])
+
+        with (patch.dict(self.parent, status="queued"), patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "after 6 startup checks.*queued")):
+            standalone.validate(self.inputs, "40", "2")
+        self.assertEqual(sleep.call_count, 5)
 
         with (patch.dict(self.listing, workflow_runs=[]), patch.object(standalone.time, "monotonic", side_effect=[0, 1, 2, 3, 29]),
               patch.object(standalone.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, "timed out.*no matching")):
@@ -234,6 +248,156 @@ class ApprovedWorkerTest(unittest.TestCase):
         del self.parent["conclusion"]
         with self.assertRaisesRegex(ValueError, "missing run conclusion"):
             standalone.validate(self.inputs, "40", "2")
+
+    def test_pending_parent_rechecks_after_attempt_jobs_404(self):
+        jobs = "actions/runs/40/attempts/2/jobs?per_page=100"
+
+        def get(path, *, timeout):
+            if path == jobs and self.parent["status"] == "pending":
+                return github_api(path, timeout=timeout)
+            return self.data[path]
+
+        def activate(_):
+            self.parent["status"] = "in_progress"
+
+        missing = subprocess.CalledProcessError(1, "gh", stderr=b"gh: Not Found (HTTP 404)")
+        with (patch.dict(self.parent, status="pending"), patch.object(standalone, "api", side_effect=get),
+              patch.object(subprocess, "check_output", side_effect=missing) as lookup,
+              patch.object(standalone.time, "sleep", side_effect=activate) as sleep):
+            self.assertEqual(standalone.validate(self.inputs, "40", "2"), (self.row, "0011"))
+        lookup.assert_called_once()
+        sleep.assert_called_once()
+
+        for code, reason, polls in ((404, "after 6 startup checks.*pending.*HTTP 404", 6), (403, "HTTP 403", 1)):
+            failure = subprocess.CalledProcessError(1, "gh", stderr=f"gh: error (HTTP {code})".encode())
+            with (self.subTest(code=code), patch.dict(self.parent, status="pending"),
+                  patch.object(standalone, "api", side_effect=get),
+                  patch.object(subprocess, "check_output", side_effect=failure) as lookup,
+                  patch.object(standalone.time, "sleep") as sleep, patch.object(standalone, "dispatch_marker") as marker,
+                  self.assertRaisesRegex(ValueError, reason)):
+                standalone.validate(self.inputs, "40", "2")
+            self.assertEqual(lookup.call_count, polls)
+            self.assertEqual(sleep.call_count, polls - 1)
+            marker.assert_not_called()
+
+    def test_pending_parent_accepts_only_verified_in_progress_attempt_job(self):
+        running = dict(id=901, name="Databricks 17.3 / BUILD_ONLY / Cell", run_id=40, run_attempt=2,
+                       head_sha=self.head, status="in_progress", conclusion=None)
+        for status in ("queued", "requested", "pending", "waiting"):
+            with (self.subTest(status=status), patch.dict(self.parent, status=status),
+                  patch.dict(self.selection_page, total_count=2, jobs=[self.selector, running]),
+                  patch.object(standalone.time, "sleep") as sleep):
+                standalone.active_copy("8", self.head, "40", "2")
+                standalone.validate(self.inputs, "40", "2")
+                sleep.assert_not_called()
+
+        # Multi-page attempt job listings corroborate when a valid in_progress job appears on a later page.
+        page1 = {"total_count": 2, "jobs": [self.selector]}
+        page2 = {"total_count": 2, "jobs": [running]}
+        with (patch.dict(self.parent, status="pending"),
+              patch.dict(self.data, {
+                  "actions/runs/40/attempts/2/jobs?per_page=100": page1,
+                  "actions/runs/40/attempts/2/jobs?per_page=100&page=2": page2,
+              }),
+              patch.object(standalone.time, "sleep") as sleep):
+            standalone.active_run("8", self.head, "40", "2")
+            sleep.assert_not_called()
+
+        # Invalid/non-matching in_progress candidates must not corroborate a pending parent run.
+        for bad_job in (
+            dict(running, head_sha=self.base),
+            dict(running, id=0),
+            dict(running, id=True),
+            {k: v for k, v in running.items() if k != "id"},
+            dict(running, conclusion="failure"),
+            {k: v for k, v in running.items() if k != "conclusion"},
+            dict(running, status="queued"),
+        ):
+            with (self.subTest(bad_job=bad_job), patch.dict(self.parent, status="pending"),
+                  patch.dict(self.selection_page, total_count=2, jobs=[self.selector, bad_job]),
+                  patch.object(standalone.time, "sleep") as sleep,
+                  self.assertRaisesRegex(ValueError, "after 6 startup checks.*pending")):
+                standalone.active_run("8", self.head, "40", "2")
+            self.assertEqual(sleep.call_count, 5)
+
+        # Malformed/mismatched attempt job pages or terminal/superseded runs fail closed immediately.
+        for bad_page in (
+            {"total_count": 2, "jobs": [self.selector, dict(running, run_id=41)]},
+            {"total_count": 2, "jobs": [self.selector, dict(running, run_attempt=1)]},
+            {"total_count": True, "jobs": [running]},
+            {"total_count": 0, "jobs": [running]},
+            {"total_count": 2, "jobs": []},
+            {"total_count": standalone.MAX_ATTEMPT_JOBS + 1, "jobs": [running]},
+        ):
+            with (self.subTest(bad_page=bad_page), patch.dict(self.parent, status="queued"),
+                  patch.dict(self.selection_page, bad_page),
+                  patch.object(standalone.time, "sleep") as sleep,
+                  self.assertRaisesRegex(ValueError, "Incomplete or mismatched jobs")):
+                standalone.active_run("8", self.head, "40", "2")
+            sleep.assert_not_called()
+
+        # Runaway pagination (> MAX_ATTEMPT_JOB_PAGES) fails closed immediately.
+        many_pages = {
+            f"actions/runs/40/attempts/2/jobs?per_page=100{'' if p == 1 else f'&page={p}'}":
+                {"total_count": standalone.MAX_ATTEMPT_JOB_PAGES + 1, "jobs": [self.selector]}
+            for p in range(1, standalone.MAX_ATTEMPT_JOB_PAGES + 2)
+        }
+        with (patch.dict(self.parent, status="queued"), patch.dict(self.data, many_pages),
+              patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "Incomplete or mismatched jobs")):
+            standalone.active_run("8", self.head, "40", "2")
+        sleep.assert_not_called()
+
+        # Extra attempt-job lookup latency is deducted from subsequent startup sleeps so dispatch_marker keeps its budget.
+        now = [0.0]
+        polls = [0]
+        def fake_monotonic():
+            return now[0]
+        def fake_sleep(seconds):
+            now[0] += seconds
+        def slow_api(path, *, timeout):
+            self.assertGreater(timeout, 0)
+            now[0] += 0.34
+            if path == "actions/runs/40":
+                polls[0] += 1
+                if polls[0] == 6:
+                    self.parent["status"] = "in_progress"
+            if path.endswith("/jobs?per_page=100") and polls[0] <= 3:
+                raise ValueError(f"GitHub GET {path} failed (HTTP 404, attempt 1/3)")
+            return self.data[path]
+        with (patch.dict(self.parent, status="pending"),
+              patch.object(standalone, "api", side_effect=slow_api),
+              patch.object(standalone.time, "monotonic", side_effect=fake_monotonic),
+              patch.object(standalone.time, "sleep", side_effect=fake_sleep),
+              patch.object(job_receipts.time, "monotonic", side_effect=fake_monotonic)):
+            standalone.validate(self.inputs, "40", "2")
+        self.assertEqual(polls[0], 6)
+        self.assertLess(now[0], 30.0)
+
+        with (patch.dict(self.parent, status="pending"),
+              patch.dict(self.data, {
+                  "actions/runs/40/attempts/2/jobs?per_page=100": {"total_count": 2, "jobs": [self.selector]},
+                  "actions/runs/40/attempts/2/jobs?per_page=100&page=2": {"total_count": 3, "jobs": [running]},
+              }),
+              patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "Inconsistent job count")):
+            standalone.active_run("8", self.head, "40", "2")
+        sleep.assert_not_called()
+
+        with (patch.dict(self.parent, status="pending", conclusion="cancelled"),
+              patch.dict(self.selection_page, total_count=2, jobs=[self.selector, running]),
+              patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "pending.*cancelled")):
+            standalone.active_run("8", self.head, "40", "2")
+        sleep.assert_not_called()
+
+        with (patch.dict(self.parent, status="pending"),
+              patch.dict(self.listing, workflow_runs=[{"id": 41}]),
+              patch.dict(self.selection_page, total_count=2, jobs=[self.selector, running]),
+              patch.object(standalone.time, "sleep") as sleep,
+              self.assertRaisesRegex(ValueError, "latest copy run ID is 41")):
+            standalone.active_run("8", self.head, "40", "2")
+        sleep.assert_not_called()
 
     def gate(self, rows, lane, *, plan_result="success", selected_at=1, db_result="skipped", db=()):
         plan = {"result": plan_result, "outputs": {"head": self.head, "merge": self.merge, "base": self.base,
@@ -364,7 +528,8 @@ class ApprovedWorkerTest(unittest.TestCase):
 
     def test_selected_standalone_lane_needs_no_registration_lookup(self):
         rev = copied.revision()
-        with (patch.dict(os.environ, REVISION=json.dumps(rev)), patch.object(copied, "standalone_rows", return_value=[self.row]),
+        with (patch.dict(os.environ, REVISION=json.dumps(rev)), patch.object(copied, "eligible_target", return_value=True),
+              patch.object(copied, "standalone_rows", return_value=[self.row]),
               patch.object(copied, "databricks_rows", return_value=[]), patch.object(copied, "output") as emit):
             copied.select()
         self.assertEqual({key: json.loads(value) for key, value in emit.call_args.kwargs.items()},
@@ -376,6 +541,7 @@ class ApprovedWorkerTest(unittest.TestCase):
         rev = copied.revision()
         rev["profile_keys"] = {"aws2": "OTHER_SECRET", "extra": "OTHER_SECRET"}
         with (patch.dict(os.environ, REVISION=json.dumps(rev), OTHER_SECRET="unused", DATABRICKS_AWS2_TOKEN="dummy"),
+              patch.object(copied, "eligible_target", return_value=True),
               patch.object(copied, "standalone_rows", return_value=[]),
               patch.object(copied, "databricks_rows", return_value=[{"group": "db-99.1-part1"}]),
               patch.object(copied, "output") as emit):
@@ -430,14 +596,14 @@ class ApprovedWorkerTest(unittest.TestCase):
             tree = git("write-tree")
             head = git("commit-tree", tree, "-p", base, "-m", "docs")
             merge = git("commit-tree", tree, "-p", base, "-p", head, "-m", "merge")
-            # The tested merge supplies runtime metadata. Selection code comes from the approved copy.
+            # Candidate supplies merge rules and runtime metadata; copied.select() imports only sibling modules next to itself.
             untrusted = Path("candidate/.github/workflows/databricks-ci/source.py")
             untrusted.parent.mkdir(parents=True)
             untrusted.write_text("raise AssertionError('executed candidate selector')\n")
             policy = sys.modules["source"].title_policy
 
-            def matrix(title, branch="main"):
-                rev = dict(base=base, head=head, merge=merge, branch=branch, checkout="true",
+            def matrix(title, branch="main", merge_sha=merge, head_sha=head):
+                rev = dict(base=base, head=head_sha, merge=merge_sha, branch=branch, checkout="true",
                            policy=policy(title), title_json=json.dumps(title))
                 with (patch.dict(os.environ, REVISION=json.dumps(rev)),
                       patch.object(copied, "standalone_rows", return_value=[]), patch.object(copied, "output") as emit):
@@ -452,12 +618,17 @@ class ApprovedWorkerTest(unittest.TestCase):
             self.assertTrue(expected)
             self.assertEqual(matrix("docs"), [])
             self.assertEqual(matrix("docs [databricks] [reduced-it]"), expected)
-            copy_policy = Path(tmp, "copy-policy.json")
-            with patch.object(sys.modules["source"], "GPU_POLICY", copy_policy):
-                copy_policy.write_text(json.dumps({"minimum_release": "91.01"}))
+            # Release eligibility reads strictly from the verified PR merge catalog, ignoring control GPU_POLICY.
+            with patch.object(sys.modules["source"], "GPU_POLICY", Path(tmp, "missing-copy-policy.json")):
                 self.assertEqual(matrix("[Databricks]", TEST_RELEASE_BRANCH), expected)
-                copy_policy.write_text(json.dumps({"minimum_release": "90.01"}))
                 self.assertEqual(matrix("[databricks]", "release/90.11"), [])
+            # A PR raising minimum_release on merge takes effect immediately on release branches.
+            catalog.write_text(json.dumps({"minimum_release": "91.01"}))
+            git("add", ".github/gpu-ci-suites.json")
+            raised_tree = git("write-tree")
+            raised_head = git("commit-tree", raised_tree, "-p", base, "-m", "raise floor")
+            raised_merge = git("commit-tree", raised_tree, "-p", base, "-p", raised_head, "-m", "merge raise floor")
+            self.assertEqual(matrix("[Databricks]", TEST_RELEASE_BRANCH, merge_sha=raised_merge, head_sha=raised_head), [])
             self.assertEqual(matrix("[skip ci] [databricks]"), [])
             self.receipts.assert_not_called()
 
@@ -465,7 +636,8 @@ class ApprovedWorkerTest(unittest.TestCase):
         """Keep the tested merge even if GitHub has refreshed, or is rebuilding, its synthetic merge."""
         for current_merge in (self.merge, "e" * 40, None):
             with (self.subTest(current_merge=current_merge), patch.dict(self.pr["base"], sha="f" * 40),
-                  patch.dict(self.pr, merge_commit_sha=current_merge, mergeable=None)):
+                  patch.dict(self.pr, title="[WIP] Reworded title [reduced-it] [serial-ut]",
+                             merge_commit_sha=current_merge, mergeable=None)):
                 standalone.validate(self.inputs, "40", "2")
                 self.gate([], "skipped")
                 with self.assertRaisesRegex(ValueError, "did not all pass"):
@@ -550,7 +722,7 @@ class ApprovedWorkerTest(unittest.TestCase):
             self.assertEqual(get.call_count, 4)
             self.assertEqual([c.args for c in sleep.call_args_list], [(2,), (5,)])
         failed = {"total_count": 1, "jobs": [{**self.selector, "conclusion": "failure"}]}
-        for failure in (PermissionError("HTTP 403"), failed):
+        for failure in (PermissionError("HTTP 403"), ValueError("HTTP 404"), failed):
             with (self.subTest(failure=failure), patch.object(standalone, "api", side_effect=[failure]) as get,
                   patch.object(standalone.time, "sleep") as sleep):
                 with self.assertRaises((ValueError, PermissionError)):
@@ -755,6 +927,28 @@ class ApprovedWorkerTest(unittest.TestCase):
             proc, out = run_verify(m_suite, targeted_row)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(out.strip(), 'targets=["example.VerifySuite"]')
+
+            # 2b. PR adding a scala_suite_bases entry in impact-rules.json + matching suite passes verify-group.sh replay.
+            git(root, "checkout", "-q", base)
+            pr_rules = json.loads((root / ".github/workflows/gpu-ci/impact-rules.json").read_text())
+            pr_rules["scala_suite_bases"].append("CustomLeafBase")
+            (root / ".github/workflows/gpu-ci/impact-rules.json").write_text(json.dumps(pr_rules))
+            custom_suite = "tests/src/test/scala/example/CustomBaseSuite.scala"
+            (root / custom_suite).write_text(
+                "package example\nclass CustomBaseSuite extends CustomLeafBase {\n"
+                '  test("ok") { assert(true) }\n}\n'
+            )
+            git(root, "add", "--", ".github/workflows/gpu-ci/impact-rules.json", custom_suite)
+            git(root, "commit", "-qm", "pr scala_suite_bases + CustomBaseSuite")
+            m_pr_rules = git(root, "rev-parse", "HEAD")
+            pr_targeted_row = {
+                "kind": "unit", "group": "unit-213-1", "scala": "2.13",
+                "shims": [{"shim": "401", "unit-group": "scala213"}],
+                "targets": ["example.CustomBaseSuite"],
+            }
+            proc, out = run_verify(m_pr_rules, pr_targeted_row)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(out.strip(), 'targets=["example.CustomBaseSuite"]')
 
             # 3. Spoofed / unverified narrowed shims fail verification.
             m_prod = commit_change("sql-plugin/src/main/scala/Product.scala", "object Product\n")
